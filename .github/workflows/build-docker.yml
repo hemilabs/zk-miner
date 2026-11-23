@@ -16,6 +16,16 @@ on:
         description: 'Build only these targets (space-separated, e.g. "dist-intel dist-sp1-server-sycl"); empty builds them all'
         type: string
         default: ''
+      # The SP1 fork build check (scripts/ci/sp1-fork-check.sh, hemilabs/sp1 docs/metal-port/C1.md):
+      # the sp1-gpu-server targets build this hemilabs/sp1 commit instead of the one Cargo.lock pins.
+      sp1_server_rev:
+        description: 'sp1-gpu-server targets: build this hemilabs/sp1 commit (40 hex digits) instead of Cargo.lock''s; empty keeps Cargo.lock''s'
+        type: string
+        default: ''
+      sp1_server_git:
+        description: 'sp1-gpu-server targets: the repository that commit is in (a git URL the runner can fetch); empty is https://github.com/hemilabs/sp1'
+        type: string
+        default: ''
   # Callable from release.yml so a tagged release builds the SAME binaries this
   # workflow already validates, instead of a second copy of the build that can drift.
   workflow_call:
@@ -231,9 +241,17 @@ jobs:
           # shipped compiler (the same IGC that compiles them ahead of time) builds for the card in
           # the worker's warm-up, once, before the miner claims a risc0 job, and caches on disk.
           INTEL_TARGETS: ${{ (matrix.large && vars.ZKMINER_LARGE_RUNNER) && 'all' || 'spir64' }}
+          # Empty except in a dispatched SP1 fork build check (the inputs above).
+          SP1_SERVER_REV: ${{ inputs.sp1_server_rev }}
+          SP1_SERVER_GIT: ${{ inputs.sp1_server_git }}
         run: |
           set -euo pipefail
           [ "$INTEL_TARGETS" = all ] && INTEL_TARGETS=
+          # A fork build check reads the cache and never writes it: its layers are not the release's.
+          if [ -n "$SP1_SERVER_REV$SP1_SERVER_GIT" ]; then
+            WRITE=false
+            echo "SP1 fork build check (commit: ${SP1_SERVER_REV:-as Cargo.lock pins}, repository: ${SP1_SERVER_GIT:-hemilabs/sp1 on GitHub}): reading the cache only"
+          fi
           from=(--cache-from "type=registry,ref=$CACHE:$TARGET")
           for also in $ALSO; do from+=(--cache-from "type=registry,ref=$CACHE:$also"); done
           for stage in $CHECKPOINTS; do
@@ -247,6 +265,8 @@ jobs:
               --build-arg NVCC_THREADS="$NVCC_THREADS" \
               --build-arg HIP_PARALLEL_JOBS="$HIP_PARALLEL_JOBS" \
               ${INTEL_TARGETS:+--build-arg RISC0_INTEL_SYCL_TARGETS="$INTEL_TARGETS"} \
+              ${SP1_SERVER_REV:+--build-arg SP1_SERVER_REV="$SP1_SERVER_REV"} \
+              ${SP1_SERVER_GIT:+--build-arg SP1_SERVER_GIT="$SP1_SERVER_GIT"} \
               --secret id=github_token,env=GITHUB_TOKEN \
               "${from[@]}" "$@" .
           }

@@ -1,0 +1,3 @@
+The sp1-fork build stage of Dockerfile.build, when no local hemilabs/sp1 checkout is passed for it.
+scripts/ci/sp1-fork-check.sh passes one with --build-context sp1-fork=DIR. Keep this file unchanged:
+the sp1-gpu-server stages mount it, so any edit rebuilds them.

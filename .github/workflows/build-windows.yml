@@ -24,6 +24,19 @@ on:
         description: 'Intel workers (SYCL)'
         type: boolean
         default: true
+      # The SP1 fork build check (scripts/ci/sp1-fork-check.sh, hemilabs/sp1 docs/metal-port/C1.md).
+      sp1_server_only:
+        description: 'Build only sp1-gpu-server (per vendor above), nothing else and no zip'
+        type: boolean
+        default: false
+      sp1_server_rev:
+        description: 'sp1-gpu-server: build this hemilabs/sp1 commit (40 hex digits) instead of Cargo.lock''s; empty keeps Cargo.lock''s'
+        type: string
+        default: ''
+      sp1_server_git:
+        description: 'sp1-gpu-server: the repository that commit is in (a git URL the runner can fetch); empty is https://github.com/hemilabs/sp1'
+        type: string
+        default: ''
 
   # NO tag trigger: release.yml owns the tag path. Wiring these zips into releases is a separate
   # change, once this has run green.
@@ -89,6 +102,8 @@ jobs:
   # CLI — cross-compiled from Linux, the C runtime linked statically
   # -----------------------------------------------------------------------
   cli-windows:
+    # Not in an SP1 fork build check, which builds sp1-gpu-server alone.
+    if: ${{ !inputs.sp1_server_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
@@ -133,6 +148,8 @@ jobs:
   # Host crates' unit tests on Windows (the runner has no GPU)
   # -----------------------------------------------------------------------
   test-windows:
+    # Not in an SP1 fork build check, which builds sp1-gpu-server alone.
+    if: ${{ !inputs.sp1_server_only }}
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
@@ -159,6 +176,8 @@ jobs:
   # Guests — built on Linux, where rzup and Succinct's toolchain run
   # -----------------------------------------------------------------------
   risc0-guests:
+    # Not in an SP1 fork build check, which builds sp1-gpu-server alone.
+    if: ${{ !inputs.sp1_server_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
@@ -209,6 +228,8 @@ jobs:
           retention-days: 7
 
   sp1-guests:
+    # Not in an SP1 fork build check, which builds sp1-gpu-server alone.
+    if: ${{ !inputs.sp1_server_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
@@ -441,7 +462,7 @@ jobs:
   # same whichever OS compiled them.
   # -----------------------------------------------------------------------
   intel-ocloc-record:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_intel }}
+    if: ${{ !inputs.sp1_server_only && (github.event_name != 'workflow_dispatch' || inputs.build_intel) }}
     runs-on: ${{ vars.ZKMINER_LARGE_WINDOWS_RUNNER || 'windows-2022' }}
     timeout-minutes: 240
     steps:
@@ -830,6 +851,9 @@ jobs:
           SP1_GPU_BACKEND: ${{ matrix.backend }}
           GOPROXY: 'https://proxy.golang.org,direct'
           CARGO_TARGET_DIR: target-sp1-server
+          # Empty except in a dispatched SP1 fork build check (the inputs above).
+          SP1_SERVER_REV: ${{ inputs.sp1_server_rev }}
+          SP1_SERVER_GIT: ${{ inputs.sp1_server_git }}
         run: |
           set -euo pipefail
           case "${{ matrix.backend }}" in
@@ -837,11 +861,12 @@ jobs:
             hip)  export HIP_ARCHS ;;
             sycl) export SP1_SYCL_TARGETS='spir64_gen,intel_gpu_acm_g10,spir64' SP1_SYCL_DEVICE='bmg-g21,bmg-g31' ;;
           esac
-          rev=$(grep -o 'git+https://github.com/hemilabs/sp1?[^#"]*#[0-9a-f]\{40\}' Cargo.lock | head -1 | cut -d'#' -f2)
-          test -n "$rev"
-          echo "building sp1-gpu-server ($SP1_GPU_BACKEND) at hemilabs/sp1 $rev"
+          rev=${SP1_SERVER_REV:-$(grep -o 'git+https://github.com/hemilabs/sp1?[^#"]*#[0-9a-f]\{40\}' Cargo.lock | head -1 | cut -d'#' -f2)}
+          printf '%s\n' "$rev" | grep -qx '[0-9a-f]\{40\}'
+          git=${SP1_SERVER_GIT:-https://github.com/hemilabs/sp1}
+          echo "building sp1-gpu-server ($SP1_GPU_BACKEND) at $git $rev"
           start=$(date +%s)
-          cargo install --locked --root sp1-server --git https://github.com/hemilabs/sp1 --rev "$rev" sp1-gpu-server
+          cargo install --locked --root sp1-server --git "$git" --rev "$rev" sp1-gpu-server
           echo "::notice title=sp1-gpu-server ${{ matrix.backend }} build::$(( ($(date +%s) - start) / 60 )) min"
           # SP1's GPU Groth16 prover, which the CUDA server runs for the final wrap (else gnark on
           # the CPU: on an RTX 4090, 21.3 -> 16.2 s per chacha-mix proof). Its own target dir, so
@@ -850,7 +875,7 @@ jobs:
           if [ "${{ matrix.backend }}" = cuda ]; then
             start=$(date +%s)
             CARGO_TARGET_DIR=target-sp1-helper cargo install --locked --root sp1-server \
-              --git https://github.com/hemilabs/sp1 --rev "$rev" sp1-recursion-gnark-ffi \
+              --git "$git" --rev "$rev" sp1-recursion-gnark-ffi \
               --bin groth16_gpu_helper --features native,cuda
             echo "::notice title=groth16_gpu_helper build::$(( ($(date +%s) - start) / 60 )) min"
           fi
@@ -916,7 +941,7 @@ jobs:
   # -----------------------------------------------------------------------
   package-windows:
     needs: [cli-windows, risc0-windows, risc0-windows-intel, sp1-worker-windows, sp1-server-windows]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.sp1_server_only }}
     strategy:
       fail-fast: false
       matrix:
