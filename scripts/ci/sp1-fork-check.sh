@@ -137,7 +137,7 @@ check_linux() {
   local mirror=$work/sp1.git tree objects snap
   tree=$(git -C "$fork" rev-parse --verify "$sha^{tree}")
   objects=$(git -C "$fork" rev-parse --path-format=absolute --git-common-dir)/objects
-  run mkdir -p "$work" "$out"
+  run mkdir -p "$work"
   [ -d "$mirror" ] || run git init --quiet --bare "$mirror"
   if $dry; then
     snap=SNAPSHOT
@@ -163,6 +163,7 @@ check_linux() {
   fi
 
   local b target bin start secs status summary=$out/summary.txt.new
+  run mkdir -p "$out"
   $dry && summary=/dev/stdout
   {
     echo "sp1-fork-check linux $(date -u +%Y-%m-%dT%H:%M:%SZ)"

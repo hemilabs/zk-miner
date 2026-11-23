@@ -258,6 +258,7 @@ with tempfile.TemporaryDirectory() as tmp:
     work = os.path.join(tmp, 'work')
     p = sh('--fork', shallow, '--work', work, '--prepare-only', 'linux', cwd=tmp)
     check('prepare-only on a shallow clone: exit 0', p.returncode, 0)
+    check('prepare-only: no --out directory made', os.path.exists(os.path.join(tmp, 'sp1-fork-check')), False)
     mirror = os.path.join(work, 'sp1.git')
     snap = git('rev-parse', 'refs/heads/sp1-fork-check', cwd=mirror)
     check('snapshot: same tree', git('rev-parse', snap + '^{tree}', cwd=mirror), git('rev-parse', 'HEAD^{tree}', cwd=shallow))
