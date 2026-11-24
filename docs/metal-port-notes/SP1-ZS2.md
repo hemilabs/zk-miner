@@ -23,8 +23,9 @@ a Mac. It now does all three on macOS, with libproc (`proc_listallpids`, `proc_p
    (always under the dispatcher, which spawns workers with `process_group(0)`), else over the
    worker and its descendants (`--benchmark` from a shell). That is the worker, `sp1-gpu-server-metal`
    and its helper: the figure the dispatcher already reads (`memory::anon_memory_of_pid`). The
-   Execute path's `peak_host_bytes` on macOS is now the peak of that figure sampled every 50 ms
-   (was 0, "unknown").
+   Execute path's `peak_host_bytes` on macOS is now how far the worker grew during the execute,
+   sampled every 50 ms (was 0, "unknown"): the larger of the group footprint's growth and the malloc
+   zones' in-use growth over their values when the execute started (fix round 1, below).
 3. **Self-cap and exit 137 like risc0.** A guard thread (as the risc0 Metal worker's M6 guard) reads
    `ZKMINER_WORKER_MAX_FOOTPRINT_BYTES` (the dispatcher already hands it to every macOS worker:
    RAM less the 3 GiB reserve, 33 GiB on this 36 GB Mac), polls the group's footprint every 50 ms,
@@ -50,18 +51,30 @@ key setup per failed proof, never a restart.
   user: measured, `sysctl(KERN_PROCARGS2)` on our own child returns its arguments and an empty
   environment, and `ps -E` shows none. So the macOS reaper removes this worker's own card's socket
   (`/tmp/<SP1_GPU_SERVER_NAME or sp1-cuda>-<device>.sock`, the SDK's `socket_path`, device 0 on a
-  Mac), after the orphans have finished exiting, which is when a stale socket is harmless anyway.
+  Mac), right after the SIGKILLs and before the wait for them to finish exiting, as Linux does: a
+  killed server that is still exiting may accept a connect, and with the path gone no new client
+  reaches it. At worker start the wait is zero, and no new server exists yet.
 - **Not while a live worker's server runs.** Found during this item's end-to-end check: another
   agent's live benchmark server (parent alive, not an orphan) was listening on `/tmp/sp1-cuda-0.sock`,
   the same path this worker's own socket rule names. Removing it would have cut that server off. The
   reaper now leaves the socket in place (and says so) when any non-orphan server process of this user
   is running. On a product Mac there is one SP1 worker, so this changes nothing there.
-- **Execute peak is absolute, not a delta.** On a Mac the executor runs in the worker (portable
-  executor), so the sampled figure is the whole worker's footprint during the execute. A delta over a
-  pre-execute baseline would under-count after a previous execute's freed memory stays mapped
-  (`MallocLargeCache`, V5), and the host's `host_want` treats this number as a lower bound. The
-  over-count (the measure worker's own baseline) is the safe direction. Not measured on a real
-  guest here (see Open items).
+- **Execute peak is growth over the execute's start (changed in fix round 1).** The first version
+  reported the worker's absolute footprint. Reviewers measured that on the real worker (measure-only,
+  debug build): about 7 GiB for every guest, almost all of it the `CpuProver` that `cpu_prover`
+  builds before the execute, which the host's H1 claim gate (`sp1_execute_provable_beside_server`:
+  peak + max(server, 18 GiB floor) + 3 GiB <= RAM) would have turned into a refusal of every SP1 job
+  on a 24 GB Mac, and which `host_want` adds on top of the warm server (counting a warm server twice
+  when Execute falls back to a prove worker). Now the sampler takes the group footprint and the
+  malloc zones' in-use bytes (`malloc_zone_statistics`, all zones) when the execute starts, and
+  reports the larger growth of the two. The heap term is there for the case the first version was
+  worried about: a previous execute's large blocks freed into libmalloc's large cache stay in the
+  footprint and are reused without growing it, but they leave and re-enter the in-use count
+  (measured with a C probe, `r1fix/st.c`: 4 x 1 GiB touched, freed, re-allocated: footprint
+  4099 MiB throughout, in-use 4096 -> 0 -> 4096 MiB; `malloc_zone_pressure_relief` released 0 bytes,
+  so the cache cannot simply be flushed first, `r1fix/pr.c`). The worker's `MallocLargeCache` stays
+  as the dispatcher spawns it; no dispatcher change. Memory the executor maps without malloc is in
+  the footprint term. Now the figure stands where Linux has the executor child's RSS.
 - **Constants not shared by `#[path]`.** The risc0 worker compiles `metal_sizing.rs` in; this worker
   would get dead-code warnings for all of it. It defines `WORKER_MAX_FOOTPRINT_ENV` and
   `FOOTPRINT_EXIT_CODE` itself, and `the_footprint_contract_is_the_hosts` holds them to
@@ -87,13 +100,33 @@ key setup per failed proof, never a restart.
   - new test module `macos_zs2_tests` (macOS only).
 - `crates/zkminer-prover/tests/worker_lifecycle.rs` (shared): one macOS-only test appended after the
   lost-server test.
-- No `Cargo.toml`/`Cargo.lock` change, no new crate. No change to the dispatcher, kit scripts or CI
-  (the TEMPORARY CI skip lines are untouched).
+- No `Cargo.toml`/`Cargo.lock` change, no new crate (`malloc_zone_statistics` is in `libc` 0.2.191,
+  already a dependency). No change to the dispatcher, kit scripts or CI (the TEMPORARY CI skip lines
+  are untouched).
 - The repo is not rustfmt-clean at base, and `cargo fmt -p` reformats ~15 unrelated files; those
-  hunks were reverted so the merge sees only this item's lines. The new module is rustfmt-clean, and
-  every added block in `main.rs` is rustfmt output.
+  hunks were reverted so the merge sees only this item's lines. In round 1 the three that had stayed
+  in `main.rs` (the `PATH` `split_paths` call, the `anyhow::bail!` in `run_proof`, and the
+  `// Not the runner:` comment in `shm_reaper_tests`) were reverted too: `git diff sp1-metal-int --
+  main.rs` now holds no line this item does not need. `cargo fmt --check` still lists those three
+  among the base's pre-existing ones; checked that none of its diffs touches a line this item adds
+  (`r1fix/fmt-minus.txt` vs `r1fix/mine-plus.txt`). The new module is rustfmt-clean.
 
 ## Tests and gates (all run on this Mac, M5 Max 36 GB, macOS 27.2)
+
+Fix round 1, after merging `sp1-metal-int` (ZS1 and ZS8) into this branch; logs in
+`scratch/sp1/W4/ZS2/r1fix/`:
+
+| Gate | Result | Log (`r1fix/`) |
+|---|---|---|
+| `cargo test -p zkminer-prove-sp1 --bin zkminer-prove-sp1` (all, macOS, with ZS1's tests) | 70 passed, 2 ignored, 0 failed | `test-bin-all-r1.log` |
+| the macOS tests (`-- macos`), 3 repeats | 24/24 each | `test-macos-r1-{1,2,3}.log` |
+| `worker_lifecycle` (zkminer-prover, `--features testing`) | 45 passed, 3 ignored, 0 failed | `test-lifecycle-r1.log` |
+| Real worker binary (debug, measure-only, `HOME` in scratch), driven over the bincode protocol by the reviewers' `review-perf-r1/drv/drive.py`: Execute `peak_host_bytes` | fibonacci n=10: **5 MiB**, n=1000: **3 MiB** (was 7023 / 7076 MiB); memory-merkle n=1000 (13,503,358 cycles), twice in one worker: **42 MiB**, then **37 MiB** after the first execute's memory was freed (was 7198 MiB). Idle footprint after: 7155 / 7066 MB | `drv-fib.{out,err}`, `drv-merkle.{out,err}` |
+| `cargo check --target x86_64-unknown-linux-gnu -p zkminer-prove-sp1` bin and `--tests` | pass | `xcheck-linux-r1.log`, `xcheck-linux-tests-r1.log` |
+| `cargo check --target x86_64-pc-windows-msvc -p zkminer-prove-sp1` (bin) | pass; 2 dead-code warnings, both in untouched code | `xcheck-win-r1.log` |
+| clippy (macOS, `--all-targets`) | no finding in `macos_procs.rs` or changed lines; pre-existing warnings as before | `clippy-mac-r1.log` |
+
+Round 0:
 
 | Gate | Result | Log (`scratch/sp1/W4/ZS2/`) |
 |---|---|---|
@@ -114,7 +147,11 @@ What the new tests prove (macOS):
   server is touched);
 - the guard, end to end in a child process, both as a group leader and not: over a 1 MiB ceiling it
   exits 137 and its stand-in server does not outlive it;
-- the sampled peak sees a 512 MiB allocation touched inside the window;
+- the sampled figure sees a 512 MiB allocation touched inside the window but not a 2 GiB buffer
+  resident before it (`the_sampled_figure_sees_an_allocation_but_not_the_baseline`), and still sees
+  it when the window reuses memory a previous one freed into the large cache
+  (`memory_reused_from_the_large_cache_is_still_counted`); the `growth` rule itself
+  (`the_execute_figure_is_growth_over_the_start`);
 - decision tables: ceiling parsing, verdicts (137 / 1 / quiet), orphan rule (launchd, uid, zombie,
   name), finished-exiting rule (gone, zombie, pid reuse), descendants through generations and a
   cyclic snapshot, group-vs-tree choice;
@@ -142,7 +179,9 @@ GPU: none of the above used the GPU. memguard was running throughout.
 
 ## Numbers
 
-No performance figure is claimed. Measured here: the ceiling the real worker logged under the
+No performance figure is claimed. Measured in round 1 (debug build, this Mac): Execute
+`peak_host_bytes` 3-5 MiB for fibonacci and 37-42 MiB for memory-merkle n=1000 (table above); the
+measure worker's idle footprint after the `CpuProver` is built is 7.05-7.16 GB (debug build). Measured here: the ceiling the real worker logged under the
 dispatcher's figure for this Mac, 33.0 GiB (35,433,480,192 bytes); the guard and sampler poll at 50 ms;
 the reaper's end-to-end pass (scan, two kills, socket decision) logged its last line 1 ms after the guard's start line (stand-ins, no wait, as at worker start).
 
@@ -160,6 +199,32 @@ the reaper's end-to-end pass (scan, two kills, socket decision) logged its last 
    (E-W3b-4), so it fits; confirm no 137 on the full suite.
 
 ## Hand-offs
+
+Added in fix round 1 (from the reviews):
+
+- **ZS3 / ZS12 (H1 claim gate on a 24 GB Mac).** With the growth figure a real guest now reports a
+  small known peak instead of 0, so `sp1_execute_provable_beside_server` gates it: peak +
+  max(Σ SP1 server resident, `unmeasured_peak_for(sp1)` = the Linux 18 GiB floor) + 3 GiB <= RAM. On a
+  24 GB Mac that leaves about 3 GiB of execute growth before every SP1 job is skipped at claim, with a
+  floor taken from the Linux CUDA server (17.6 GiB anon); the Metal server's group resident is 12.9
+  GiB at 2^27 (V6/E-W3b-4). The Mac floor should be the tier's measured server figure, not the Linux
+  one. Not changed here (dispatcher, ZS3's sizing).
+- **ZS3 / ZS3d (measure workers in the tier budget).** The dispatcher keeps a pool of SP1 measure
+  workers (`ZKMINER_SP1_MEASURE_WORKERS`, default 2), each holding its `CpuProver` for its life: 7.05-
+  7.16 GB idle each in this item's debug runs (release not measured: no release binary here, and 10-15
+  GiB of disk free). On a 24 GB Mac two of them plus the 18.2 GiB Groth16 group peak exceed the RAM,
+  so the available-memory tier choice and its reserve must count them (or the Mac pool must be 1, or
+  the measure workers recycled before a prove). Existing dispatcher behaviour, not ZS2's.
+- **ZS3 / ZS4 (release figures).** Measure on a release build and on a heavy real guest: the
+  `CpuProver` baseline, and the Execute growth figure, with the dispatcher's own spawn (where
+  `MallocLargeCache` is on unless the opt-in R2 table is used). This item measured debug only.
+- **ZS3 (start-time tier choice after the reap).** When an orphan is still exiting after
+  `ORPHAN_EXIT_WAIT` (10 s, stuck in the driver), `build_prover` goes ahead, as on Linux, while the
+  orphan may still hold its 12.9-20.5 GiB of unified memory. ZS3's choice of 2^27 / 2^28 from
+  available memory must read that memory after `reap_orphaned_gpu_servers` returns, not before, so a
+  dying orphan's memory is not counted as free.
+
+Round 0:
 
 - **ZS3 / ZS3d:** `macos_procs::worker_footprint()` is the group figure to adapt on (it already counts
   the helper). The guard's ceiling is fixed; planned restarts between proofs are ZS3d's, and nothing
@@ -181,7 +246,30 @@ the reaper's end-to-end pass (scan, two kills, socket decision) logged its last 
 ## Open items
 
 - The real-server checks above (owner steps 1-3).
-- The Execute `peak_host_bytes` on macOS was not measured on a real guest (the sampler is tested on a
-  synthetic 512 MiB allocation only).
+- The Execute `peak_host_bytes` on macOS is measured on real guests in a debug build only (round 1);
+  release and heavy guests are ZS3/ZS4's (hand-off above). (Round 0 said this needed the Metal pin; it
+  does not: the measure-only worker executes on the current pin.)
 - `tests/server_faults.rs` (the stand-in-server harness) cannot run on macOS at the current pin (the
   SDK panics on arm64 before reaching the stand-in).
+
+## Fix round 1
+
+What the reviews raised and what changed:
+
+- **major, Execute figure counted the `CpuProver` (about 7 GiB) for every guest**: now growth over
+  the execute's start, footprint and heap (see Decisions). Measured 3-42 MiB on real guests, against
+  7023-7198 MiB before. This also ends the double count of a warm server when Execute falls back to a
+  prove worker (the server's resident is in the baseline). Hand-offs for the 18 GiB floor and the
+  measure-worker pool are above.
+- **minor, socket order in the text**: the code removes this card's socket right after the SIGKILLs,
+  before the wait (as Linux); the `main.rs` comment, the `reap_orphaned_servers` doc and this note now
+  say so.
+- **minor, misleading "still exiting" warning**: when the live-server rule left the socket in place,
+  the warning now says so, and that a client may still reach the dying server until it exits; it says
+  "removed" only when it was.
+- **minor, guard read the footprint with no ceiling**: `limit.and_then(|_| worker_footprint())`, so
+  no process-table walk per poll without a ceiling.
+- **minor, rustfmt churn**: the three remaining hunks in `main.rs` reverted (see Files).
+- **minor hand-offs** (measure-worker pool, reap-then-measure ordering, release measurement):
+  recorded under Hand-offs.
+

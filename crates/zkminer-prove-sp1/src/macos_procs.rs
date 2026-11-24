@@ -224,30 +224,72 @@ pub(crate) fn worker_footprint() -> Option<u64> {
     found.then_some(total)
 }
 
-/// Run `f` while a thread samples [`worker_footprint`] every 50 ms, and return `f`'s result and
-/// the highest sample (Z8; the Linux arm samples the executor child's RSS). On a Mac the executor
-/// runs in this process (the portable executor), so the figure is the whole worker's footprint
-/// during the execute, not the execute's growth alone: memory a previous execute freed and the
-/// allocator kept would hide that growth, and over-counting is the safe direction for the host's
-/// admission (`host_want`). `0` if nothing could be read ("unknown" to the host).
+/// The bytes this process's malloc zones hand out now (`malloc_zone_statistics`, all zones): live
+/// allocations only. Unlike `phys_footprint`, it falls when memory is freed into libmalloc's large
+/// cache (`MallocLargeCache`, on by default) and rises again when that memory is reused, so growth in
+/// it is seen even where the footprint does not move.
+pub(crate) fn malloc_in_use() -> u64 {
+    // SAFETY: a zeroed plain-data struct the call fills; a null zone means every zone.
+    let mut stats: libc::malloc_statistics_t = unsafe { std::mem::zeroed() };
+    unsafe { libc::malloc_zone_statistics(std::ptr::null_mut(), &mut stats) };
+    stats.size_in_use as u64
+}
+
+/// The growth of a sampled window over its start, in bytes: the larger of the group footprint's
+/// growth and the malloc zones' growth ([`with_peak_footprint_sampling`]). `0` when the footprint
+/// could never be read.
+pub(crate) fn growth(
+    footprint_start: Option<u64>,
+    footprint_peak: Option<u64>,
+    heap_start: u64,
+    heap_peak: u64,
+) -> u64 {
+    let (Some(start), Some(peak)) = (footprint_start, footprint_peak) else {
+        return 0;
+    };
+    peak.saturating_sub(start)
+        .max(heap_peak.saturating_sub(heap_start))
+}
+
+/// Run `f` while a thread samples [`worker_footprint`] and [`malloc_in_use`] every 50 ms, and
+/// return `f`'s result and how far the worker grew during it (Z8; the Linux arm samples the
+/// executor child's RSS): the largest of the group footprint's growth over its value when `f`
+/// started and the malloc zones' growth over theirs ([`growth`]). `0` if the footprint could not be
+/// read ("unknown" to the host).
+///
+/// Growth, not the absolute footprint (review r1 of ZS2): on a Mac the executor runs in this
+/// process (the portable executor), so the footprint at the start already holds the `CpuProver`
+/// (about 7 GiB, measured on a debug build: `cpu_prover` builds it before the execute) and, on a
+/// prove worker, the warm server. Neither is the execute's: a prove worker re-runs the execute
+/// beside a server it already has, and the host adds that server's resident itself (`host_want`).
+/// The heap term covers what the footprint misses: memory a previous execute freed into libmalloc's
+/// large cache stays in the footprint and is reused without growing it, but it leaves and re-enters
+/// the zones' in-use count.
 pub(crate) fn with_peak_footprint_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
-    let peak = Arc::new(AtomicU64::new(0));
+    // `u64::MAX` = no footprint read yet.
+    let peak = Arc::new(AtomicU64::new(u64::MAX));
+    let heap_peak = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
-    let sample = |peak: &AtomicU64| {
+    let sample = |peak: &AtomicU64, heap_peak: &AtomicU64| {
+        heap_peak.fetch_max(malloc_in_use(), Ordering::Relaxed);
         if let Some(now) = worker_footprint() {
-            peak.fetch_max(now, Ordering::Relaxed);
+            let _ = peak.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |p| {
+                Some(if p == u64::MAX { now } else { p.max(now) })
+            });
         }
     };
-    sample(&peak);
+    let footprint_start = worker_footprint();
+    let heap_start = malloc_in_use();
+    sample(&peak, &heap_peak);
     let handle = {
-        let (peak, stop) = (peak.clone(), stop.clone());
+        let (peak, heap_peak, stop) = (peak.clone(), heap_peak.clone(), stop.clone());
         std::thread::Builder::new()
             .name("footprint-sampler".into())
             .spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
-                    sample(&peak);
+                    sample(&peak, &heap_peak);
                     std::thread::sleep(Duration::from_millis(50));
                 }
             })
@@ -270,8 +312,18 @@ pub(crate) fn with_peak_footprint_sampling<T>(f: impl FnOnce() -> T) -> (T, u64)
     let guard = Stop { stop, handle };
     let out = f();
     drop(guard);
-    sample(&peak);
-    (out, peak.load(Ordering::Relaxed))
+    sample(&peak, &heap_peak);
+    let footprint_peak = match peak.load(Ordering::Relaxed) {
+        u64::MAX => None,
+        p => Some(p),
+    };
+    let grew = growth(
+        footprint_start,
+        footprint_peak,
+        heap_start,
+        heap_peak.load(Ordering::Relaxed),
+    );
+    (out, grew)
 }
 
 // ---- Ending the server ----
@@ -329,9 +381,13 @@ pub(crate) struct Reaped {
 }
 
 /// Kill every orphaned server whose executable name starts with `name_prefix`
-/// ([`is_orphaned_server`]) and everything it started (its Groth16 helper), remove `own_socket` if
-/// a server was killed and no server of a live worker is running, and wait up to `wait` for them
-/// to finish exiting.
+/// ([`is_orphaned_server`]) and everything it started (its Groth16 helper), then at once remove
+/// `own_socket` if a server was killed and no server of a live worker is running, and then wait up
+/// to `wait` for them to finish exiting.
+///
+/// The socket goes right after the SIGKILLs, before the wait, as on Linux: a killed server stops
+/// answering, but until it has finished exiting it may still accept a connect, and with the path
+/// gone the next client cannot reach it.
 ///
 /// The socket. Linux reads the orphan's socket from its environment (`/proc/<pid>/environ`); macOS
 /// does not hand one process's environment to another, not even of the same user (measured on
@@ -432,10 +488,19 @@ pub(crate) fn reap_orphaned_servers(
         }
         if started.elapsed() >= wait {
             let pids: Vec<i32> = pending.iter().map(|p| p.pid).collect();
-            tracing::warn!(
-                "orphaned server pid(s) {pids:?} still exiting after {wait:?}, probably stuck in \
-                 the GPU driver; going ahead, as this card's socket is removed"
-            );
+            if reaped.sockets.is_empty() {
+                tracing::warn!(
+                    "orphaned server pid(s) {pids:?} still exiting after {wait:?}, probably stuck \
+                     in the GPU driver; going ahead, but this card's socket was left in place \
+                     (see above), so a client may still reach the dying server until it exits"
+                );
+            } else {
+                tracing::warn!(
+                    "orphaned server pid(s) {pids:?} still exiting after {wait:?}, probably stuck \
+                     in the GPU driver; going ahead, as this card's socket was removed; its \
+                     unified memory is not yet free"
+                );
+            }
             return reaped;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -526,7 +591,8 @@ pub(crate) fn start_guard(watch_parent: bool) {
         let spawned = std::thread::Builder::new()
             .name("footprint-guard".into())
             .spawn(move || loop {
-                let now = limit.and(worker_footprint());
+                // Read only under a ceiling: outside a group it walks the whole process table.
+                let now = limit.and_then(|_| worker_footprint());
                 // SAFETY: getppid has no preconditions.
                 let ppid = unsafe { libc::getppid() };
                 if let Some(v) = guard_verdict(now, limit, parent, ppid, watch_parent) {
@@ -969,24 +1035,61 @@ mod tests {
         }
     }
 
-    /// A sampled peak sees memory touched inside the window.
+    const MIB: usize = 1 << 20;
+
+    /// Serialises the tests that measure this process's memory, so one's allocation is not seen by
+    /// another's window.
+    static MEMORY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Allocate and touch `mib` MiB, hold it a few samples long, and free it.
+    fn touch_and_free(mib: usize) {
+        let mut v = vec![0u8; mib * MIB];
+        for i in (0..v.len()).step_by(4096) {
+            v[i] = 1;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        std::hint::black_box(&v);
+    }
+
+    /// The figure is growth over the window's start, the larger of footprint and heap growth, and
+    /// unknown (0) without a footprint.
     #[test]
-    fn the_sampled_peak_sees_an_allocation() {
-        const MIB: usize = 1 << 20;
-        let (before, _) = pid_footprint(std::process::id() as i32).unwrap();
-        let ((), peak) = with_peak_footprint_sampling(|| {
-            let mut v = vec![0u8; 512 * MIB];
-            for i in (0..v.len()).step_by(4096) {
-                v[i] = 1;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-            std::hint::black_box(&v);
-        });
-        assert!(
-            peak >= before + 500 * MIB as u64,
-            "peak {} MiB, before {} MiB",
-            peak >> 20,
-            before >> 20
-        );
+    fn the_execute_figure_is_growth_over_the_start() {
+        const G: u64 = 1 << 30;
+        // A 7 GiB baseline (the CpuProver) and 1 GiB of growth: 1 GiB, not 8.
+        assert_eq!(growth(Some(7 * G), Some(8 * G), 6 * G, 6 * G), G);
+        // Reused large-cache memory: the footprint does not move, the heap does.
+        assert_eq!(growth(Some(7 * G), Some(7 * G), 3 * G, 5 * G), 2 * G);
+        // Nothing grew.
+        assert_eq!(growth(Some(7 * G), Some(7 * G), 3 * G, 3 * G), 0);
+        // No footprint could be read: unknown.
+        assert_eq!(growth(None, Some(8 * G), 0, G), 0);
+        assert_eq!(growth(Some(7 * G), None, 0, G), 0);
+    }
+
+    /// A sampled window sees memory touched inside it, and not what was already resident when it
+    /// started (review r1 of ZS2: the CpuProver's baseline).
+    #[test]
+    fn the_sampled_figure_sees_an_allocation_but_not_the_baseline() {
+        let _lock = MEMORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // A resident baseline the window must not count.
+        let mut baseline = vec![0u8; 2048 * MIB];
+        for i in (0..baseline.len()).step_by(4096) {
+            baseline[i] = 1;
+        }
+        let ((), grew) = with_peak_footprint_sampling(|| touch_and_free(512));
+        std::hint::black_box(&baseline);
+        assert!(grew >= 500 * MIB as u64, "grew {} MiB", grew >> 20);
+        assert!(grew < 1536 * MIB as u64, "grew {} MiB", grew >> 20);
+    }
+
+    /// Memory a previous window freed into libmalloc's large cache stays in the footprint; when the
+    /// next window reuses it, the footprint does not grow but the heap does, so it is still seen.
+    #[test]
+    fn memory_reused_from_the_large_cache_is_still_counted() {
+        let _lock = MEMORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        touch_and_free(512);
+        let ((), grew) = with_peak_footprint_sampling(|| touch_and_free(512));
+        assert!(grew >= 500 * MIB as u64, "grew {} MiB", grew >> 20);
     }
 }

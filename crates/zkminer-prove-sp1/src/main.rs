@@ -561,9 +561,7 @@ fn main() {
         let lib = server.with_file_name(format!("{}-lib", warmup::server_name()));
         if lib.is_dir() {
             let mut dirs = vec![lib];
-            dirs.extend(std::env::split_paths(
-                &std::env::var_os("PATH").unwrap_or_default(),
-            ));
+            dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
             if let Ok(path) = std::env::join_paths(dirs) {
                 std::env::set_var("PATH", path);
             }
@@ -1105,7 +1103,7 @@ fn reap_orphaned_gpu_servers(our_device: Option<u32>, wait: Duration) {
     let _ = (our_device, wait);
     // macOS (ZS2, Z5): no `/proc`; the same rule through libproc (`macos_procs`). An orphan's
     // parent is launchd. macOS shows no process another's environment, so the socket removed is
-    // this card's (a Mac has one GPU), after the orphan has finished exiting.
+    // this card's (a Mac has one GPU), right after the SIGKILL and before the wait, as on Linux.
     #[cfg(target_os = "macos")]
     {
         // Our own card's socket too, as below: the SDK names it from this process's
@@ -3061,8 +3059,10 @@ fn with_peak_rss_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
     (out, peak_kb.load(Ordering::Relaxed).saturating_mul(1024))
 }
 
-/// macOS (ZS2, Z8): the peak footprint of the worker's whole group during `f`
-/// (`macos_procs::with_peak_footprint_sampling`): the portable executor runs in this process.
+/// macOS (ZS2, Z8): how far the worker's whole group grew during `f`, over its footprint when `f`
+/// started (`macos_procs::with_peak_footprint_sampling`). The portable executor runs in this
+/// process, so the growth stands where Linux has the executor child's RSS: not the `CpuProver`
+/// built before it, nor a warm server the host already counts.
 #[cfg(target_os = "macos")]
 fn with_peak_rss_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
     macos_procs::with_peak_footprint_sampling(f)
@@ -3379,9 +3379,7 @@ fn run_proof(
                 None => {
                     // The SDK returned a vkey string we can't parse to 32 bytes; refuse rather than
                     // prove an unverifiable binding (a legit program's vkey always parses).
-                    anyhow::bail!(
-                        "could not parse SP1 vkey hash for programId binding — refusing to prove"
-                    );
+                    anyhow::bail!("could not parse SP1 vkey hash for programId binding — refusing to prove");
                 }
             }
         }
@@ -5319,7 +5317,7 @@ mod shm_reaper_tests {
         assert!(is_sp1_executor_runner_comm("sp1-native-runner-bin-abc123")); // untruncated form
         assert!(is_sp1_executor_runner_comm("sp1-core-execut")); // override binary, truncated
         assert!(is_sp1_executor_runner_comm("sp1-native-runn\n")); // trailing newline from /proc
-                                                                   // Not the runner:
+        // Not the runner:
         assert!(!is_sp1_executor_runner_comm("sp1-gpu-server"));
         assert!(!is_sp1_executor_runner_comm("zkminer-prove-s"));
         assert!(!is_sp1_executor_runner_comm(""));
