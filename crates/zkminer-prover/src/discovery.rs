@@ -2075,23 +2075,32 @@ fn sp1_server_for(worker: &Path, install: bool, home: Option<&Path>) -> Option<P
 
 /// The `sp1-gpu-server` build an SP1 worker runs on a card of `gpu_tag`, or `None` for a card no
 /// SP1 build drives. The CUDA build keeps the SDK's default name; hemilabs/sp1's HIP and SYCL builds
-/// (#19) are installed beside it under their own names and chosen with `SP1_GPU_SERVER_NAME`.
+/// (#19) are installed beside it under their own names and chosen with `SP1_GPU_SERVER_NAME`, and so
+/// is the Metal build for an Apple GPU (SP1 Metal port V0: `sp1-gpu-server-metal`, whose socket is
+/// then `/tmp/sp1-gpu-server-metal-<id>.sock`).
 pub fn sp1_server_name(gpu_tag: &str) -> Option<&'static str> {
     match gpu_tag {
         "cuda" => Some("sp1-gpu-server"),
         "rocm" => Some("sp1-gpu-server-hip"),
         "intel" => Some("sp1-gpu-server-sycl"),
+        "metal" => Some(SP1_METAL_SERVER_NAME),
         _ => None,
     }
 }
 
+/// The Metal build of `sp1-gpu-server` (SP1 Metal port V0), for an Apple GPU. The SP1 SDK's own
+/// default on an Apple Silicon Mac is this name too (`sp1-cuda`'s `platform_server_name`).
+pub const SP1_METAL_SERVER_NAME: &str = "sp1-gpu-server-metal";
+
 /// Whether the SP1 worker at `worker` can drive a card of `gpu_tag`: always a CUDA card (the SDK
-/// downloads a CUDA server when none is shipped); an AMD or Intel card only when its vendor's server
-/// is shipped beside the worker or installed in `~/.sp1/bin`, since nothing downloads those.
+/// downloads a CUDA server when none is shipped); an AMD or Intel card, or (on macOS) the Apple GPU,
+/// only when its server is shipped beside the worker or installed in `~/.sp1/bin`, since nothing
+/// downloads those (the Metal build is never downloaded: SP1 Metal port V0, S1).
 fn sp1_serves_card(gpu_tag: &str, worker: &Path) -> bool {
     match gpu_tag {
         "cuda" => true,
-        "rocm" | "intel" => {
+        "metal" if !cfg!(target_os = "macos") => false,
+        "rocm" | "intel" | "metal" => {
             let install = std::env::var(zkminer_prover_protocol::types::SP1_SERVER_INSTALL_ENV)
                 .map_or(true, |v| v.trim() != "0");
             sp1_server_name(gpu_tag).is_some_and(|name| {
@@ -2857,12 +2866,51 @@ mod tests {
             infer_gpu_tag(Path::new("/x/zkminer-prove-risc0-metal-old")),
             "generic"
         );
-        // No SP1 build drives an Apple GPU, so SP1 is never expanded onto one.
-        assert_eq!(sp1_server_name("metal"), None);
+        // The Metal build of the SP1 server drives an Apple GPU (SP1 Metal port ZS1), under its own
+        // name; SP1 is expanded onto the GPU only when that server is there (nothing downloads it).
+        assert_eq!(sp1_server_name("metal"), Some("sp1-gpu-server-metal"));
         assert!(!sp1_serves_card(
             "metal",
             Path::new("/nonexistent/zkminer-prove-sp1")
         ));
+    }
+
+    /// SP1 on an Apple GPU (SP1 Metal port ZS1, Z12/Z13): the worker is expanded onto the GPU only
+    /// when the Metal server is shipped beside it (or installed in `~/.sp1/bin`), and only on macOS.
+    #[test]
+    fn sp1_serves_the_apple_gpu_only_with_its_metal_server_shipped() {
+        if std::env::var_os(zkminer_prover_protocol::types::SP1_SERVER_INSTALL_ENV).is_some() {
+            // The shipped server is then not what decides; the case below assumes the default.
+            return;
+        }
+        let tmp =
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let root = tmp.join(format!(
+            "zk-sp1-metal-server-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let worker = root.join(worker_file_name("zkminer-prove-sp1"));
+        std::fs::write(&worker, b"x").unwrap();
+        let metal = |install| sp1_named_server_for(SP1_METAL_SERVER_NAME, &worker, install, None);
+        // Only the CUDA and HIP builds beside it: no SP1 build for the Apple GPU (each vendor's card
+        // wants its own build). `home` is `None` so this Mac's own `~/.sp1/bin` cannot answer.
+        for other in ["sp1-gpu-server", "sp1-gpu-server-hip"] {
+            std::fs::write(root.join(worker_file_name(other)), b"x").unwrap();
+        }
+        assert_eq!(metal(true), None);
+        // The Metal build shipped beside the worker: served, on a Mac only.
+        let shipped = root.join(worker_file_name(SP1_METAL_SERVER_NAME));
+        std::fs::write(&shipped, b"x").unwrap();
+        assert_eq!(metal(true), Some(shipped.clone()));
+        // `ZKMINER_SP1_SERVER_INSTALL=0`: only an installed one counts, and there is none.
+        assert_eq!(metal(false), None);
+        assert_eq!(sp1_serves_card("metal", &worker), cfg!(target_os = "macos"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

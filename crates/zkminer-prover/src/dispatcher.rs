@@ -3439,6 +3439,16 @@ impl WorkerPool {
             }
             _ => {}
         }
+        // SP1 on the Apple GPU (SP1 Metal port ZS1): the worker drives the Metal build of the server,
+        // `sp1-gpu-server-metal`, named here as the HIP and SYCL builds are below, so the worker, the
+        // SDK and the server agree on its binary and its socket (`/tmp/sp1-gpu-server-metal-<id>.sock`).
+        // The Metal sizing and budget variables are ZS3's and ZS4's; only the name is set here.
+        #[cfg(target_os = "macos")]
+        if crate::discovery::drives_cuda_without_visibility_pin(backend) && gpu_tag == "metal" {
+            if let Some(name) = crate::discovery::sp1_server_name(gpu_tag) {
+                env.insert(SP1_GPU_SERVER_NAME_ENV.into(), name.into());
+            }
+        }
         // SP1 on an AMD or Intel card (hemilabs/sp1 #19): the same worker drives that vendor's own
         // build of `sp1-gpu-server`, named by `SP1_GPU_SERVER_NAME`, which pins itself through the
         // HIP_VISIBLE_DEVICES / ZE_AFFINITY_MASK set above (it drops the CUDA_VISIBLE_DEVICES the SDK
@@ -14105,6 +14115,29 @@ mod tests {
         // An explicitly configured binary (no device index) gets nothing: its own env stands.
         let explicit = WorkerPool::gpu_env("risc0", "metal", None, None);
         assert!(explicit.is_empty(), "{explicit:?}");
+    }
+
+    /// SP1 on the Apple GPU runs the Metal build of the server, named for the worker and the SDK
+    /// (SP1 Metal port ZS1); risc0 on the same GPU gets no SP1 variable.
+    #[test]
+    fn gpu_env_sp1_metal_names_the_metal_server() {
+        let sp1 = WorkerPool::gpu_env("sp1", "metal", Some("apple-gpu0"), Some(0));
+        let want = cfg!(target_os = "macos").then_some("sp1-gpu-server-metal");
+        assert_eq!(
+            sp1.get(SP1_GPU_SERVER_NAME_ENV).map(String::as_str),
+            want,
+            "{sp1:?}"
+        );
+        // Still no device pin of any vendor.
+        assert!(
+            sp1.keys().all(|k| !k.ends_with("_VISIBLE_DEVICES")),
+            "{sp1:?}"
+        );
+        let risc0 = WorkerPool::gpu_env("risc0", "metal", Some("apple-gpu0"), Some(0));
+        assert!(!risc0.contains_key(SP1_GPU_SERVER_NAME_ENV), "{risc0:?}");
+        // A CUDA card's SP1 worker keeps the SDK's default server (no name set).
+        let cuda = WorkerPool::gpu_env("sp1", "cuda", Some("0000:01:00.0"), Some(0));
+        assert!(!cuda.contains_key(SP1_GPU_SERVER_NAME_ENV), "{cuda:?}");
     }
 
     #[test]
