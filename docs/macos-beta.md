@@ -302,6 +302,116 @@ what a kit with archives would ship, if one is built on a Mac. Shipping one is a
   nothing more. The READMEs tell users to download from the GitHub release over HTTPS and compare
   the tarball's SHA-256 with the release's `SHA256SUMS` before unpacking.
 
+## SP1 on Metal: confinement, quarantine, shared Macs
+
+SP1 on Metal is not in the kit yet. The SP1 Metal port's Wave 4 adds it, behind a kill switch that is
+off by default (KS1). This section covers the security-relevant differences from Linux for the new
+worker and server. It is meant to stay true once the kit ships them. Evidence and the hand-offs to the
+items that make the code changes are in `docs/metal-port-notes/SP1-ZS8.md`. The server's own review is
+`deps/sp1-metal` `sp1-gpu/docs/metal-port/notes/SEC1.md`.
+
+### No confinement on a Mac (parity with RISC Zero)
+
+- **Linux.** An SP1 worker confines itself before the first command that runs a guest or reaches the
+  server (`zkminer-prove-sp1/src/confinement.rs`, `zkminer_witness_sandbox::confine`: Landlock and
+  seccomp, no new socket, writes only to a private `TMPDIR`). It starts `sp1-gpu-server` through a
+  confining shim (`zkminer-confined-<name>`, socket `/tmp/zkminer-confined-<name>-<id>.sock`). The
+  miner puts every worker in a cgroup of its own, with a reaper and a mount watch
+  (`zkminer-prover/src/containment.rs`), and sets `PR_SET_PDEATHSIG`.
+- **macOS: none of that.** On macOS `confinement::confine` returns `Ok`, `is_confined` is `false`, and
+  `prepare` does nothing. The shim, `route_server_through_shim` and `server_routed_through_shim` are
+  compiled only on Linux. `zkminer-witness-sandbox` does not build on macOS, and `containment` is
+  `cfg(target_os = "linux")`. The worker runs every guest unconfined. Its server runs unconfined as
+  `~/.sp1/bin/sp1-gpu-server-metal`, socket `/tmp/sp1-gpu-server-metal-<id>.sock`. This matches the
+  RISC Zero Metal worker (W11-ON37, "What a Mac miner does with #37's features today") and Windows.
+  Nothing uses `sandbox-exec`, App Sandbox or any other macOS confinement.
+- **What still applies on a Mac.**
+  - A guest runs inside SP1's executor (the portable executor on a Mac, as risc0's guests run in
+    its executor). To escape, it has to exploit an executor or prover bug.
+  - The worker environment is rebuilt without `ZKMINER_PRIVATE_KEY`, without the remote-prover and
+    dev-mode variables, and without the guest-visible ones (`zkminer-prover/src/worker.rs`
+    `worker_env`).
+  - The worker is its own process-group leader (`process_group(0)`), so the miner's watchdogs and
+    shutdown can kill the whole group.
+  - The miner verifies every proof before it submits it.
+  - The server accepts connections only from its own user, with its socket at mode 0600 (SEC1 S2).
+  - The network guard for requester connections (`docs/netguard-macos.md`) is the miner's, and it
+    applies on a Mac as it does everywhere.
+- **What is weaker than Linux.** Through an executor bug, a guest could read and write anything the
+  miner's user can: the home directory, `~/.zkminer`, any key file the operator keeps there, and the
+  network. On Linux, a confined worker and its server could not. Witness jobs, the other
+  confined path, are never served on a Mac (W11-ON37). The SP1 server's orphan reaper and the
+  server-group footprint cap on macOS belong to ZS2, not this section.
+- **What an operator can do.** Run the miner under a dedicated macOS user account. Give the signing key
+  to the miner only through `ZKMINER_PRIVATE_KEY`, which no worker inherits, rather than in a file
+  that account's workers could read. Turn SP1 on Metal off with the kill switch (KS1) on any Mac where that
+  isolation matters more than SP1 jobs.
+
+### The SP1 server binary: unsigned, quarantine
+
+- **Same rules as the kit's other binaries.** `sp1-gpu-server-metal` is linker-signed ad hoc
+  (`codesign -dv`: `flags=0x20002(adhoc,linker-signed)`), and `spctl -a -t exec` rejects it (measured,
+  ZS8). Any post-link step, such as `strip` or `install_name_tool`, invalidates that signature, so the
+  kit has to sign it ad hoc again after such a step (SEC1 → ZS6).
+- **A quarantined server dies at once, with no output.** Measured on macOS 27.2.1 over SSH (ZS8): a
+  copy of the W3b-gate server marked `com.apple.quarantine` was SIGKILLed when started with
+  `--version`. It exited with 137 after 0.02 s and printed nothing. After
+  `xattr -d com.apple.quarantine`, the same file printed `6.8.1`. This differs from the hang
+  described above for `zkminer help` over SSH. SEC1 also measured exit 137.
+- **The flag can carry over.** `bundled_server::install` copies the server shipped beside the worker into
+  `~/.sp1/bin` with `std::fs::copy`. On macOS that copies extended attributes, including
+  `com.apple.quarantine` (measured with rustc 1.97.1, ZS8; `cp` does the same). It reinstalls only
+  when the bytes differ, so a quarantined copy that is already installed stays quarantined. The kit
+  must therefore clear the flag from the server as well: `install.sh`'s `place` and its check loop, the
+  README's manual `xattr -d` line, and `macos-smoke.sh`'s exit-8 check (hand-off ZS6).
+- **What the user sees.** zk-miner's handshake runs `--capabilities` on the server
+  (`metal_capability_of`, ZS1). A SIGKILLed probe comes back as a failed run with empty stderr, so the
+  worker declines SP1 with "… is not the Metal build of sp1-gpu-server …: it is older than
+  --capabilities ()". The worker therefore claims nothing it cannot prove, but the text points the
+  user the wrong way (found by reading; hand-off ZS6/ZS1: name the quarantine, as the fork's
+  `check_installed_server` does since SEC1 S4). Nothing strips the flag automatically, and nothing
+  should.
+
+### Shared Macs: the final-wrap queue and the server socket
+
+A Mac often has more than one user account, and `/private/tmp` is shared by all of them.
+
+- **The final-wrap queue.** The server takes a host-wide slot (`.sp1_groth16_slot<i>.lock`, an
+  exclusive `flock`) before each Groth16 or PLONK wrap (the fork's `gnark-ffi/src/groth16_queue.rs`).
+  On macOS the default directory is `/private/tmp`, and zk-miner does not set
+  `SP1_GROTH16_QUEUE_DIR` for a Metal worker today (it does for an NVIDIA card: `~/.zkminer/locks`,
+  `dispatcher.rs` `gpu_env`). Another local user can then do either of two things there:
+  - **Plant a slot file the server cannot open** (for example mode 0000, owned by that user) or a hard
+    link (SEC1 S1 refuses it). This works only before this user's server has created that slot file:
+    `/private/tmp` is sticky, and the files stay until a reboot. One such file makes the whole queue unusable, because `acquire_in`
+    opens every slot first. The server then warns once ("proving without the host-wide final-wrap
+    queue in /private/tmp") and wraps unqueued. The queue orders wraps across processes: this
+    server's wraps, its Groth16 helper's one-time `--prepare` (about 14 GB at peak), and other users'
+    provers. With one SP1 server per Mac, losing the queue removes a memory guard but does not fail a
+    proof. RISC Zero's Metal wrap never used this queue, and zk-miner's own memory admission (the
+    dispatcher's ledger) is separate from it.
+  - **Hold a slot.** Slot files are mode 0666, and `flock` works on a read-only descriptor (measured,
+    ZS8), so another user can hold slot 0 for as long as they like. The server's wrap then waits
+    without end (`acquire_in` polls and logs every 60 s), until the job's proving deadline, if one is
+    set, lets the dispatcher's watchdog kill the worker. That costs the claim. This is the more
+    serious case.
+  - **Fix (hand-off ZS4/ZS3, whichever adds the SP1 Metal environment to `gpu_env`).** Set
+    `SP1_GROTH16_QUEUE_DIR` for the Metal worker as for an NVIDIA card, and on macOS create that
+    directory with mode 0700 first. `install.sh` creates `~/.zkminer` with `mkdir -p` (0755 under the
+    usual umask 022, measured), home directories are `drwxr-x---` with group `staff`, and the queue
+    creates missing directories 0755. So `~/.zkminer/locks` alone would still let a `staff` user open a
+    0666 slot file. A private queue covers only this user's provers, but one zk-miner per home
+    directory (`miner.lock`) and one GPU per Mac make that the useful scope. Until then, an operator on a
+    shared Mac can do it by hand: `mkdir -m 700 -p ~/.zkminer/locks` and export
+    `SP1_GROTH16_QUEUE_DIR=$HOME/.zkminer/locks` for the miner (workers inherit it).
+- **The server socket.** Since SEC1 S2, the client and the server accept only a peer of their own
+  user, the socket is 0600, and the server refuses to bind over another user's file. A forged proof or a
+  leaked job input is therefore no longer possible. A denial of service still is: another user who
+  creates `/tmp/sp1-gpu-server-metal-0.sock` first stops this user's server from starting, so SP1
+  does not prove on that Mac until the file is gone (the server's refusal names it). A reboot clears
+  `/tmp`, and the other user can create it again. The only defence is to keep untrusted accounts off
+  a mining Mac.
+
 ## Debug-only environment variables
 
 These work in release builds, zk-miner never sets them, and an operator should not set them on a
