@@ -2088,6 +2088,50 @@ pub fn sp1_server_name(gpu_tag: &str) -> Option<&'static str> {
     }
 }
 
+/// `prover.sp1_metal` from the config, as the miner loaded it: 0 unset, 1 false, 2 true.
+static SP1_METAL_CONFIG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Hands discovery and the dispatcher the config's `prover.sp1_metal` (SP1 Metal port KS1). The
+/// miner calls it once it has loaded its config, before it discovers workers; until then, and in a
+/// process that never calls it, the config does not say.
+pub fn set_sp1_metal_config(value: Option<bool>) {
+    let v = match value {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    SP1_METAL_CONFIG.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// SP1 on Metal's kill switch for this host (SP1 Metal port KS1, owner decision D5):
+/// `ZKMINER_SP1_METAL`, else the config's `prover.sp1_metal`, else the release's default, which is
+/// off. Only macOS acts on it.
+pub fn sp1_metal_switch() -> zkminer_prover_protocol::Sp1MetalSwitch {
+    let config = match SP1_METAL_CONFIG.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    };
+    let env = match std::env::var(zkminer_prover_protocol::SP1_METAL_ENV) {
+        Ok(v) => Some(v),
+        Err(std::env::VarError::NotPresent) => None,
+        // Not UTF-8: neither on nor off, so off.
+        Err(std::env::VarError::NotUnicode(_)) => Some("\u{FFFD}".to_string()),
+    };
+    zkminer_prover_protocol::Sp1MetalSwitch::resolve(env.as_deref(), config)
+}
+
+/// Says once per process that the Apple GPU gets no SP1 slot because of the switch.
+fn log_sp1_metal_off() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            "{}; SP1 gets no slot on the Apple GPU",
+            sp1_metal_switch().describe()
+        );
+    });
+}
+
 /// The Metal build of `sp1-gpu-server` (SP1 Metal port V0), for an Apple GPU. The SP1 SDK's own
 /// default on an Apple Silicon Mac is this name too (`sp1-cuda`'s `platform_server_name`).
 pub const SP1_METAL_SERVER_NAME: &str = "sp1-gpu-server-metal";
@@ -2096,10 +2140,18 @@ pub const SP1_METAL_SERVER_NAME: &str = "sp1-gpu-server-metal";
 /// downloads a CUDA server when none is shipped); an AMD or Intel card, or (on macOS) the Apple GPU,
 /// only when its server is shipped beside the worker or installed in `~/.sp1/bin`, since nothing
 /// downloads those (the Metal build is never downloaded: SP1 Metal port V0, S1).
+///
+/// On a Mac the kill switch decides first (SP1 Metal port KS1, `sp1_metal_switch`): while SP1 on
+/// Metal is off, the Apple GPU gets no SP1 slot, and the SP1 worker stays the generic entry, whose
+/// handshake declines with the switch's reason.
 fn sp1_serves_card(gpu_tag: &str, worker: &Path) -> bool {
     match gpu_tag {
         "cuda" => true,
         "metal" if !cfg!(target_os = "macos") => false,
+        "metal" if !sp1_metal_switch().enabled => {
+            log_sp1_metal_off();
+            false
+        }
         "rocm" | "intel" | "metal" => {
             let install = std::env::var(zkminer_prover_protocol::types::SP1_SERVER_INSTALL_ENV)
                 .map_or(true, |v| v.trim() != "0");
@@ -2909,7 +2961,12 @@ mod tests {
         assert_eq!(metal(true), Some(shipped.clone()));
         // `ZKMINER_SP1_SERVER_INSTALL=0`: only an installed one counts, and there is none.
         assert_eq!(metal(false), None);
-        assert_eq!(sp1_serves_card("metal", &worker), cfg!(target_os = "macos"));
+        // And only while the kill switch is on (SP1 Metal port KS1; off by default, so here unless
+        // `ZKMINER_SP1_METAL=1` is set). No test in this binary changes the config's value.
+        assert_eq!(
+            sp1_serves_card("metal", &worker),
+            cfg!(target_os = "macos") && sp1_metal_switch().enabled
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

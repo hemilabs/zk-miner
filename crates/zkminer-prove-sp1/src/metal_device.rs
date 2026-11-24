@@ -134,6 +134,22 @@ pub(crate) fn support() -> &'static Result<AppleGpu, String> {
     })
 }
 
+/// Why SP1 on Metal is off on this host, if it is: the kill switch (SP1 Metal port KS1, owner
+/// decision D5), from `ZKMINER_SP1_METAL` (`env`; the dispatcher always sets it for the workers it
+/// starts, from the environment, the config and the default) or, for a worker started by hand
+/// without it, the release's default, which is off until the owner ships SP1 on Metal.
+pub(crate) fn switch_refusal(env: Option<&str>) -> Option<String> {
+    let switch = zkminer_prover_protocol::Sp1MetalSwitch::resolve(env, None);
+    (!switch.enabled).then(|| switch.describe())
+}
+
+/// [`switch_refusal`] for this process's environment (a value that is not UTF-8 is off).
+pub(crate) fn switch_refusal_here() -> Option<String> {
+    let env = std::env::var_os(zkminer_prover_protocol::SP1_METAL_ENV)
+        .map(|v| v.into_string().unwrap_or_else(|_| "\u{FFFD}".to_string()));
+    switch_refusal(env.as_deref())
+}
+
 /// Why the server this worker is told to run (`warmup::server_name`) cannot run on a Mac, if it
 /// cannot: only the Metal build does.
 pub(crate) fn server_refusal(name: &str) -> Option<String> {
@@ -170,6 +186,20 @@ mod tests {
             translated,
             brand: brand.map(str::to_string),
         }
+    }
+
+    /// The kill switch (SP1 Metal port KS1): off by default (D5), and off for a typo; on only when
+    /// it says so. The reason names the variable to set.
+    #[test]
+    fn the_kill_switch_is_off_unless_turned_on() {
+        let off = switch_refusal(None).expect("off by default");
+        assert!(off.contains("ZKMINER_SP1_METAL=1"), "{off}");
+        assert!(switch_refusal(Some("")).is_some());
+        assert!(switch_refusal(Some("0")).is_some_and(|m| m.contains("is off")));
+        assert!(switch_refusal(Some("enable"))
+            .is_some_and(|m| m.contains("neither on (1, true) nor off")));
+        assert_eq!(switch_refusal(Some("1")), None);
+        assert_eq!(switch_refusal(Some("true")), None);
     }
 
     #[test]

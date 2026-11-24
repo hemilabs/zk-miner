@@ -2552,6 +2552,8 @@ pub async fn run(
     watch: Option<WatchOnly>,
 ) -> Result<()> {
     let config = ZkMinerConfig::load(config_path)?;
+    // SP1 on Metal's kill switch from the config (SP1 Metal port KS1), before any worker is found.
+    zkminer_prover::discovery::set_sp1_metal_config(config.prover.sp1_metal);
     config.validate_for_chain()?;
     if let Some(banner) = config.dev_mode_banner() {
         tracing::warn!("{banner}");
