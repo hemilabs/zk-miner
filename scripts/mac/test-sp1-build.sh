@@ -152,6 +152,30 @@ if cc -c -mmacosx-version-min=26.0 -o "$L/a.o" "$L/a.c" 2>/dev/null && cc -c -mm
   { cat "$L/good.json"; bse "copied 1" '"static=ok2"' "\"native=$L/other\""; } > "$L/outside.json"
   out=$("$link" 26.0 "$L/bin26" "$L/outside.json" "$L/target" 2>&1); check $? 0 "link: an archive outside the target dir is checked and passes"
   check "$(grep -c "archives outside $L/target were linked" <<<"$out")" 1 "link: reports archives outside the target dir"
+  # Other spellings of the binary's path than cargo's (it prints the normalized absolute one).
+  ln -s "$L" "$L-link"
+  "$link" 26.0 "$L//bin26" "$L/good.json" >/dev/null 2>&1; check $? 0 "link: a doubled / in the binary's path matches cargo's path"
+  "$link" 26.0 "$L-link/bin26" "$L/good.json" >/dev/null 2>&1; check $? 0 "link: a symlinked spelling of the binary's dir matches"
+  (cd "$L" && "$link" 26.0 bin26 good.json >/dev/null 2>&1); check $? 0 "link: a relative binary path matches"
+  out=$("$link" 26.0 "$L/bin26" "$L/foreign.json" 2>&1)
+  check "$(grep -c 'does not name .*bin26 in a compiler-artifact message' <<<"$out")" 1 "link: says the messages do not name the binary"
+  # An archive whose path has a space.
+  mkdir -p "$L/has space"; cp "$L/out27/libnew.a" "$L/has space/"
+  { cat "$L/good.json"; bse "sp 1" '"static=new"' "\"native=$L/has space\""; } > "$L/space.json"
+  out=$("$link" 26.0 "$L/bin26" "$L/space.json" 2>&1); check $? 1 "link: a too-new archive in a dir with a space fails"
+  check "$(grep -c "has space/libnew.a(b.o) is built for macOS 27.0" <<<"$out")" 1 "link: names that member whole"
+  # The crate graph's archives (compiler-artifact filenames): an rlib-like archive with a bundled
+  # too-new native object, a 26.0 one, and one cargo names that is missing.
+  ar rcs "$L/libbundled.rlib" "$L/a.o" "$L/b.o"; ar rcs "$L/libfine.rlib" "$L/a.o"
+  art() { printf '{"reason":"compiler-artifact","package_id":"%s","filenames":["%s","%s.rmeta"],"executable":null}\n' "$1" "$2" "${2%.rlib}"; }
+  { cat "$L/good.json"; art "fine 1" "$L/libfine.rlib"; } > "$L/rlib-ok.json"
+  out=$("$link" 26.0 "$L/bin26" "$L/rlib-ok.json" 2>&1); check $? 0 "link: a 26.0 crate archive passes"
+  check "$(grep -c '1 crate archives and 1 native archives' <<<"$out")" 1 "link: counts crate and native archives"
+  { cat "$L/good.json"; art "bundles 1" "$L/libbundled.rlib"; } > "$L/rlib-new.json"
+  out=$("$link" 26.0 "$L/bin26" "$L/rlib-new.json" 2>&1); check $? 1 "link: a crate archive with a bundled 27.0 object fails"
+  check "$(grep -c "libbundled.rlib(b.o) is built for macOS 27.0, newer than the minimum 26.0 (bundles 1)" <<<"$out")" 1 "link: names the bundled member and its crate"
+  { cat "$L/good.json"; art "gone 2" "$L/libgone.rlib"; } > "$L/rlib-gone.json"
+  "$link" 26.0 "$L/bin26" "$L/rlib-gone.json" >/dev/null 2>&1; check $? 1 "link: a crate archive cargo names but that is missing fails"
   "$link" 26.0 "$L/nobin" "$L/good.json" >/dev/null 2>&1; check $? 1 "link: a missing binary fails"
   "$link" 26.0 "$L/bin26" >/dev/null 2>&1; check $? 2 "link: usage error exits 2"
 else

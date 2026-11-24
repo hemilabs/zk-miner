@@ -23,8 +23,11 @@
 #   mac-install-sp1     Install both into $(PROVERS_DIR), the server also into $(SP1_BIN_DIR). Until
 #                       the SP1-on-Metal kill switch lands (item KS1, owner decision D5: off by
 #                       default), it refuses the miner's default dirs ($(HOME)/.zkminer/provers and
-#                       $(HOME)/.sp1/bin), where an installed server turns SP1 on for the miner's GPU
-#                       (item ZS1's discovery); SP1_INSTALL_UNGATED=1 installs there anyway
+#                       $(HOME)/.sp1/bin, also by a symlink or another case), where an installed
+#                       server turns SP1 on for the miner's GPU (item ZS1's discovery), before
+#                       anything is built; SP1_INSTALL_UNGATED=1 installs there anyway. It does not
+#                       know the other dirs the miner searches (PATH, the zkminer binary's dir, the
+#                       config's worker_search_paths): an install there turns SP1 on too
 # The guests are never compiled here (owner decision D4: no Succinct toolchain on the Mac): the
 # worker embeds the prebuilt ELFs in ZKMINER_SP1_GUESTS_DIR (default <root>/fixtures/sp1/elf), which
 # must match scripts/mac/sp1-guests.sha256 (scripts/mac/sp1-guests.sh fetches them from CI).
@@ -40,11 +43,15 @@
 # The SP1 recipes build with the kit's minimum macOS (ZKMINER_MACOS_MIN, default 26.0) for Rust,
 # cc and cgo objects alike (scripts/mac/sp1-build-env.sh), so the worker has its own target dir and
 # the risc0 recipes' builds are not invalidated by the other flags. After each link,
-# scripts/mac/sp1-check-link.sh reads the binary and every native archive it links (otool) and fails
-# the build, removing the binary, when one was built for a newer macOS (rustc hides ld's warning).
-# The SP1 checkout must be clean (git status, tracked files): the worker's stamp and the server's
-# commit= name its HEAD, so a dirty tree would give two binaries that claim one commit and differ.
-# SP1_ALLOW_DIRTY=1 builds and installs a dirty tree, tagged <HEAD>+dirty.<hash of git diff HEAD>.
+# scripts/mac/sp1-check-link.sh reads the binary, every crate archive (.rlib, with the native objects
+# rustc bundles) and every native archive a build script links (otool), and fails the build, removing
+# the binary, when one was built for a newer macOS (rustc hides ld's warning). Objects passed to the
+# linker by other means (cargo:rustc-link-arg) are not seen; the kit's builds have none today.
+# The SP1 checkout must be clean (git status: tracked files, and untracked ones under crates/,
+# sp1-gpu/ and slop/): the worker's stamp and the server's commit= name its HEAD, so a dirty tree
+# would give two binaries that claim one commit and differ. SP1_ALLOW_DIRTY=1 builds and installs
+# a dirty tree, tagged <HEAD>+dirty.<hash of the changes>. mac-build-sp1 builds the worker, then the
+# server, one at a time also under make -j.
 # Disk: the worker target took 6.5 GB here; budget tens of GB more for the server target
 # (mac-prereqs-sp1 warns below 40 GiB free; RELEASE-DEPS.md).
 #
@@ -147,15 +154,20 @@ END {
 endef
 export RISC0_LOCAL_LOCK_AWK
 
-# A recipe that swaps Cargo.lock starts only from the committed one: a lock left swapped by a killed
-# recipe would otherwise be saved as "the committed one" and kept.
-LOCK_CLEAN_CHECK = if git -C "$(MAKEFILE_DIR)" rev-parse --git-dir >/dev/null 2>&1 && ! git -C "$(MAKEFILE_DIR)" diff --quiet HEAD -- Cargo.lock; then \
-	echo "Makefile.mac: Cargo.lock differs from HEAD (a local-mode recipe that was killed leaves it swapped, its saved copy in target/.Cargo.lock.saved.*): 'git checkout Cargo.lock' restores it" >&2; exit 1; fi;
+# A recipe that swaps Cargo.lock starts only from a lock in its git form: a lock left swapped by a
+# recipe that was killed (it lacks the hemilabs/risc0 or hemilabs/sp1 git source lines that every
+# swap drops) would otherwise be saved as "the committed one" and kept. Any other uncommitted lock
+# edit (a dependency bump in progress) is saved and restored around the recipe, as before.
+LOCK_CLEAN_CHECK = if { [ -n "$(RISC0_REV)" ] && ! grep -qxF 'source = "git+https://github.com/hemilabs/risc0?rev=$(RISC0_REV)\#$(RISC0_REV)"' "$(MAKEFILE_DIR)/Cargo.lock"; } \
+	|| { [ -n "$(SP1_REV)" ] && ! grep -qxF 'source = "git+https://github.com/hemilabs/sp1?rev=$(SP1_REV)\#$(SP1_REV)"' "$(MAKEFILE_DIR)/Cargo.lock"; }; then \
+	echo "Makefile.mac: Cargo.lock is in a local-mode form (it has no hemilabs/risc0 or hemilabs/sp1 git source lines): a local-mode recipe that was killed left it swapped. Move its saved copy back first, the newest of: $$(ls -t "$(MAKEFILE_DIR)"/target/.Cargo.lock.saved.* 2>/dev/null | tr '\n' ' ' || true)(mv -f <it> Cargo.lock), or 'git checkout Cargo.lock' when you had no lock edits of your own" >&2; exit 1; fi;
 
 ifeq ($(RISC0_MODE),local)
 # Swap in the local lock; the EXIT trap moves the committed one back when the recipe ends, fails or
-# is interrupted (INT, TERM and HUP exit through it). A SIGKILL cannot be trapped: the next recipe
-# then finds Cargo.lock modified and refuses to start until `git checkout Cargo.lock`.
+# is interrupted (INT, TERM and HUP exit through it). bash runs a trap only once its foreground
+# command returns: Ctrl-C (a signal to the whole process group) stops cargo and restores the lock at
+# once, but a signal sent to make or the recipe shell alone takes effect when cargo finishes. A
+# SIGKILL cannot be trapped: the next recipe then finds the lock swapped and refuses to start.
 RISC0_LOCAL_BEGIN = [ -f "$(RISC0_DIR)/risc0/zkvm/Cargo.toml" ] || { echo "Makefile.mac: RISC0_SRC=local but no risc0 checkout at $(RISC0_DIR)" >&2; exit 1; }; \
 	$(LOCK_CLEAN_CHECK) \
 	r0_saved=$$(mkdir -p "$(MAKEFILE_DIR)/target" && mktemp "$(MAKEFILE_DIR)/target/.Cargo.lock.saved.XXXXXX"); cp "$(MAKEFILE_DIR)/Cargo.lock" "$$r0_saved"; \
@@ -239,6 +251,11 @@ ZKMINER_SP1_GUESTS_DIR ?= $(ZKMINER_ROOT)/fixtures/sp1/elf
 SP1_TARGET_DIR         ?= $(MAKEFILE_DIR)/target/sp1
 SP1_SERVER_TARGET_DIR  ?= $(MAKEFILE_DIR)/target/sp1-server
 SP1_BIN_DIR            ?= $(HOME)/.sp1/bin
+# Absolute, normalized (no trailing or doubled /): cargo reports the binary it built at its
+# normalized absolute path, which the link check compares, and the server builds in $(SP1_DIR).
+override SP1_TARGET_DIR        := $(abspath $(SP1_TARGET_DIR))
+override SP1_SERVER_TARGET_DIR := $(abspath $(SP1_SERVER_TARGET_DIR))
+SP1_MAKEFILE    := $(abspath $(lastword $(MAKEFILE_LIST)))
 SP1_WORKER      := zkminer-prove-sp1
 SP1_SERVER      := sp1-gpu-server-metal
 SP1_WORKER_BIN  := $(SP1_TARGET_DIR)/release/$(SP1_WORKER)
@@ -266,14 +283,19 @@ SP1_PATCHED := sp1-sdk:crates/sdk sp1-build:crates/build sp1-cuda:crates/cuda sp
 SP1_ABS := $(abspath $(SP1_DIR))
 SP1_ALLOW_DIRTY     ?= 0
 SP1_INSTALL_UNGATED ?= 0
-# Sets $$head and $$tag for the SP1 checkout: tag is its HEAD, or with uncommitted changes to tracked
-# files <HEAD>+dirty.<first 12 hex of sha256(git diff HEAD)>, which is refused unless SP1_ALLOW_DIRTY=1.
-# Two builds tag alike only from the same commit and the same diff. Untracked files are not seen.
+# Sets $$head and $$tag for the SP1 checkout: tag is its HEAD, or with uncommitted changes
+# <HEAD>+dirty.<first 12 hex of sha256(git diff HEAD, then the name and sha256 of every untracked file)>,
+# which is refused unless SP1_ALLOW_DIRTY=1. Changes are those to tracked files, and untracked files
+# (not ignored) under the dirs the SP1 workspace builds from ($(SP1_TREE_DIRS)); untracked files
+# elsewhere (a scratch target dir at the top, say) are not seen. Two builds tag alike only from the
+# same commit and the same changes.
+SP1_TREE_DIRS := crates sp1-gpu slop
 SP1_TREE = head=$$(git -C "$(SP1_DIR)" rev-parse HEAD) || { echo "Makefile.mac: $(SP1_DIR) is not a git checkout" >&2; exit 1; }; tag=$$head; \
-	if [ -n "$$(git -C "$(SP1_DIR)" status --porcelain --untracked-files=no)" ]; then \
-	  tag="$$head+dirty.$$(git -C "$(SP1_DIR)" diff HEAD | shasum -a 256 | cut -c1-12)"; \
+	untracked=$$(cd "$(SP1_DIR)" && git ls-files --others --exclude-standard -z -- $(SP1_TREE_DIRS) | xargs -0 shasum -a 256 --); \
+	if [ -n "$$(git -C "$(SP1_DIR)" status --porcelain --untracked-files=no)" ] || [ -n "$$untracked" ]; then \
+	  tag="$$head+dirty.$$( { git -C "$(SP1_DIR)" diff HEAD; [ -z "$$untracked" ] || printf '%s\n' "$$untracked"; } | shasum -a 256 | cut -c1-12)"; \
 	  if [ "$(SP1_ALLOW_DIRTY)" = 1 ]; then echo "Makefile.mac: warning: $(SP1_DIR) has uncommitted changes; building it as $$tag (SP1_ALLOW_DIRTY=1)" >&2; \
-	  else echo "Makefile.mac: $(SP1_DIR) has uncommitted changes (git status): the build would not be the commit it names. Commit or stash them, or SP1_ALLOW_DIRTY=1 builds it as $$tag" >&2; exit 1; fi; fi;
+	  else echo "Makefile.mac: $(SP1_DIR) has uncommitted changes (git status; untracked files under $(SP1_TREE_DIRS) count): the build would not be the commit it names. Commit or stash them, or SP1_ALLOW_DIRTY=1 builds it as $$tag" >&2; exit 1; fi; fi;
 # Cargo.lock for the SP1 recipes: risc0's local form when RISC0_MODE is local (as for the other
 # recipes), then, when SP1_MODE is local, without the hemilabs/sp1 git source lines, which is what
 # cargo writes for the fork's path crates (the Metal fork's dependency graph equals the pin's for
@@ -328,7 +350,7 @@ SP1_MINER = source "$(MAKEFILE_DIR)/scripts/mac/sp1-build-env.sh" || exit 1; \
 	mac-test-risc0-recursion mac-test-risc0-keccak mac-test-risc0-groth16 mac-test-miner \
 	mac-build-worker mac-build-aot mac-install-worker mac-bench \
 	mac-prereqs-sp1 mac-check-sp1 mac-test-sp1 mac-build-sp1 mac-build-sp1-worker mac-build-sp1-server \
-	mac-install-sp1 mac-install-sp1-gate
+	mac-install-sp1
 
 help:
 	@echo "Apple Silicon (Metal) targets (make -f Makefile.mac <target>):"
@@ -534,7 +556,7 @@ mac-prereqs-sp1:
 	  ok "local checkout $(SP1_DIR) ($$(git -C "$(SP1_DIR)" rev-parse --abbrev-ref HEAD 2>/dev/null) $${head:0:9}; Cargo.toml pins $(SP1_REV))"; \
 	  [ -f "$(SP1_DIR)/sp1-gpu/scripts/metal-env.sh" ] && ok "Metal backend (sp1-gpu/scripts/metal-env.sh)" \
 	    || bad "$(SP1_DIR) has no Metal backend (sp1-gpu/scripts/metal-env.sh): not the zkminer/metal branch"; \
-	  [ -z "$$(git -C "$(SP1_DIR)" status --porcelain --untracked-files=no 2>/dev/null)" ] || warn "the checkout has uncommitted changes: the build recipes refuse it (the server's commit= would not show them) unless SP1_ALLOW_DIRTY=1"; \
+	  [ -z "$$(git -C "$(SP1_DIR)" status --porcelain --untracked-files=no 2>/dev/null)$$(cd "$(SP1_DIR)" && git ls-files --others --exclude-standard -- $(SP1_TREE_DIRS) 2>/dev/null)" ] || warn "the checkout has uncommitted changes (or untracked files under $(SP1_TREE_DIRS)): the build recipes refuse it (the server's commit= would not show them) unless SP1_ALLOW_DIRTY=1"; \
 	else bad "SP1_SRC=local but no SP1 checkout at $(SP1_DIR)"; fi; \
 	echo "SP1 guests (ZKMINER_SP1_GUESTS_DIR):"; \
 	if out=$$("$(MAKEFILE_DIR)/scripts/mac/sp1-guests.sh" verify "$(SP1_GUESTS_ABS)" 2>&1); then ok "$${out#sp1-guests: }"; \
@@ -562,15 +584,18 @@ mac-test-sp1:
 	@$(CARGO_ENV) $(SP1_MINER) \
 	$(SP1_MCARGO) test $(SP1_LOCKED) --release -j $(JOBS) -p $(SP1_WORKER) --bin $(SP1_WORKER) -- --test-threads=1
 
-mac-build-sp1: mac-build-sp1-worker mac-build-sp1-server
+# One after the other, also under make -j: never two heavy SP1 builds at once.
+mac-build-sp1:
+	@$(MAKE) -f "$(SP1_MAKEFILE)" mac-build-sp1-worker
+	@$(MAKE) -f "$(SP1_MAKEFILE)" mac-build-sp1-server
 
 # The stamp (<bin>.sp1-commit) is removed first and written only after the build and its link check.
 mac-build-sp1-worker:
 	@$(CARGO_ENV) $(SP1_MINER) $(SP1_WORKER_TAG) \
-	rm -f "$(SP1_WORKER_BIN).sp1-commit"; msgs="$(SP1_TARGET_DIR)/sp1-worker-build.json"; \
+	rm -f "$(SP1_WORKER_BIN).sp1-commit"; mkdir -p "$(SP1_TARGET_DIR)"; msgs="$(SP1_TARGET_DIR)/sp1-worker-build.json"; \
 	$(SP1_MCARGO) build $(SP1_LOCKED) --release -j $(JOBS) -p $(SP1_WORKER) --bin $(SP1_WORKER) --message-format=json-render-diagnostics > "$$msgs"; \
 	if [ "$$ZKMINER_MACOS_MIN" != sdk ] && ! "$(MAKEFILE_DIR)/scripts/mac/sp1-check-link.sh" "$$ZKMINER_MACOS_MIN" "$(SP1_WORKER_BIN)" "$$msgs" "$(SP1_TARGET_DIR)"; then \
-	  rm -f "$(SP1_WORKER_BIN)"; echo "Makefile.mac: removed $(SP1_WORKER_BIN): it links objects for another macOS than $$ZKMINER_MACOS_MIN (above)" >&2; exit 1; fi; \
+	  rm -f "$(SP1_WORKER_BIN)"; echo "Makefile.mac: removed $(SP1_WORKER_BIN): the minimum-macOS link check (macOS $$ZKMINER_MACOS_MIN) failed, the reason is above" >&2; exit 1; fi; \
 	echo "$$tag" > "$(SP1_WORKER_BIN).sp1-commit"; \
 	echo "$(SP1_WORKER_BIN): SDK from hemilabs/sp1 $$tag"; ls -l "$(SP1_WORKER_BIN)"
 
@@ -598,7 +623,7 @@ mac-build-sp1-server:
 	echo "Makefile.mac: sp1-gpu-server (Metal) from $(SP1_DIR) at $${tag:0:9}$${tag:40}, CARGO_TARGET_DIR=$$CARGO_TARGET_DIR (log: $$log)" >&2; \
 	cargo build --locked --release -j $(JOBS) -p sp1-gpu-server --message-format=json-render-diagnostics 2>&1 > "$$msgs" | tee "$$log"; \
 	if [ "$$ZKMINER_MACOS_MIN" != sdk ] && ! "$(MAKEFILE_DIR)/scripts/mac/sp1-check-link.sh" "$$ZKMINER_MACOS_MIN" "$(SP1_SERVER_BIN)" "$$msgs" "$$CARGO_TARGET_DIR"; then \
-	  rm -f "$(SP1_SERVER_BIN)"; echo "Makefile.mac: removed $(SP1_SERVER_BIN): it links objects for another macOS than $$ZKMINER_MACOS_MIN (above)" >&2; exit 1; fi; \
+	  rm -f "$(SP1_SERVER_BIN)"; echo "Makefile.mac: removed $(SP1_SERVER_BIN): the minimum-macOS link check (macOS $$ZKMINER_MACOS_MIN) failed, the reason is above" >&2; exit 1; fi; \
 	v=$$("$(SP1_SERVER_BIN)" --version); \
 	[ "$$v" = "$(SP1_SDK_VERSION)" ] || { echo "Makefile.mac: $(SP1_SERVER_BIN) --version says '$$v', the worker's SDK is $(SP1_SDK_VERSION): sp1-cuda would refuse it" >&2; exit 1; }; \
 	caps=$$("$(SP1_SERVER_BIN)" --capabilities); \
@@ -618,13 +643,27 @@ mac-build-sp1-server:
 # old files (a running process keeps its file), so a full disk or an unwritable dir installs
 # nothing. Then each installed file is compared with its build output.
 # Until item KS1's kill switch (D5) lands, the miner's default dirs are refused (see the header).
-SP1_DEFAULT_DIRS := $(abspath $(HOME)/.zkminer/provers) $(abspath $(HOME)/.sp1/bin)
-SP1_INSTALL_AT_DEFAULT := $(filter $(SP1_DEFAULT_DIRS),$(abspath $(PROVERS_DIR)) $(abspath $(SP1_BIN_DIR)))
-mac-install-sp1-gate:
-	@if [ -n "$(SP1_INSTALL_AT_DEFAULT)" ] && [ "$(SP1_INSTALL_UNGATED)" != 1 ]; then \
-	  echo "mac-install-sp1: not installing into $(SP1_INSTALL_AT_DEFAULT): there the miner finds the SP1 worker and sp1-gpu-server-metal and proves SP1 on this Mac's GPU, and the kill switch that keeps SP1 on Metal off by default (item KS1, owner decision D5) has not landed. Pass PROVERS_DIR=<dir> SP1_BIN_DIR=<dir> elsewhere, or SP1_INSTALL_UNGATED=1 to install there anyway" >&2; exit 1; fi
+# The gate runs when make reads this file, so with mac-install-sp1 among the goals nothing is built,
+# also under make -j. Both sides are compared physically (symlinks resolved, through the deepest dir
+# that exists) and in lower case (APFS is case-insensitive by default; on a case-sensitive volume this
+# refuses more, never less). It knows only these two dirs: the miner also finds a worker, with the
+# server beside it, in a dir on PATH, in the zkminer binary's own dir and in the config's
+# worker_search_paths (discovery.rs), and an install there turns SP1 on just the same.
+ifneq ($(filter mac-install-sp1,$(MAKECMDGOALS)),)
+SP1_CANON = $(shell d='$(abspath $(1))'; s=; n=0; while [ $$n -lt 64 ]; do n=$$((n + 1)); \
+	if [ -L "$$d" ]; then t=$$(readlink "$$d"); if [ "$${t\#/}" = "$$t" ]; then t=$$(dirname "$$d")/$$t; fi; d=$$t; continue; fi; \
+	if [ -d "$$d" ] || [ "$$d" = / ]; then break; fi; s="/$${d\#\#*/}$$s"; d=$$(dirname "$$d"); done; \
+	p=$$(cd "$$d" && pwd -P); printf '%s%s' "$${p%/}" "$$s" | tr '[:upper:]' '[:lower:]')
+SP1_DEFAULT_DIRS := $(call SP1_CANON,$(HOME)/.zkminer/provers) $(call SP1_CANON,$(HOME)/.sp1/bin)
+SP1_INSTALL_AT_DEFAULT := $(filter $(SP1_DEFAULT_DIRS),$(call SP1_CANON,$(PROVERS_DIR)) $(call SP1_CANON,$(SP1_BIN_DIR)))
+ifneq ($(SP1_INSTALL_AT_DEFAULT),)
+ifneq ($(SP1_INSTALL_UNGATED),1)
+$(error mac-install-sp1: not installing into $(SP1_INSTALL_AT_DEFAULT) (PROVERS_DIR=$(PROVERS_DIR) SP1_BIN_DIR=$(SP1_BIN_DIR)): there the miner finds the SP1 worker and sp1-gpu-server-metal and proves SP1 on this Mac's GPU, and the kill switch that keeps SP1 on Metal off by default (item KS1, owner decision D5) has not landed. Pass PROVERS_DIR=<dir> SP1_BIN_DIR=<dir> naming dirs the miner does not search: not these, not a dir on PATH, not the zkminer binary's own dir, not one in the config's worker_search_paths (this check knows only the two defaults). Or SP1_INSTALL_UNGATED=1 installs there anyway)
+endif
+endif
+endif
 
-mac-install-sp1: mac-install-sp1-gate mac-build-sp1
+mac-install-sp1: mac-build-sp1
 	@set -eo pipefail; \
 	want=$$(cat "$(SP1_WORKER_BIN).sp1-commit" 2>/dev/null || true); \
 	srv=$$(cat "$(SP1_SERVER_BIN).sp1-commit" 2>/dev/null || true); \
@@ -637,6 +676,7 @@ mac-install-sp1: mac-install-sp1-gate mac-build-sp1
 	dsts=("$(PROVERS_DIR)/$(SP1_WORKER)" "$(PROVERS_DIR)/$(SP1_SERVER)" "$(SP1_BIN_DIR)/$(SP1_SERVER)"); \
 	tmps=(); for i in 0 1 2; do tmps+=("$$(dirname "$${dsts[$$i]}")/.$$(basename "$${dsts[$$i]}").tmp.$$$$"); done; \
 	unstage() { for t in "$${tmps[@]}"; do [ ! -e "$$t" ] || rm -f "$$t" || true; done; }; \
+	trap unstage EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP; \
 	for i in 0 1 2; do \
 	  if ! { mkdir -p "$$(dirname "$${dsts[$$i]}")" && cp "$${srcs[$$i]}" "$${tmps[$$i]}" && chmod 755 "$${tmps[$$i]}"; }; then \
 	    unstage; echo "mac-install-sp1: could not copy $${srcs[$$i]} to $$(dirname "$${dsts[$$i]}") (disk full? not writable?): nothing installed" >&2; exit 1; fi; \

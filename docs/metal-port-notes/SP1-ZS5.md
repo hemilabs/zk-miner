@@ -26,10 +26,10 @@ Logs: `/Users/user/zkminer/scratch/sp1/W4/ZS5/`. Measured on the M5 Max (36 GB, 
 | Z16 | `scripts/mac/sp1-guests.sha256` (new) | The SHA-256 of the 7 guests `build.rs` embeds (`EMBEDDED_GUESTS`): the CI artifact `sp1-guests` of run 45012929735, the fixtures of record (`~/zkminer/fixtures/sp1/elf/SHA256SUMS`, PROVENANCE.md). It pins the bytes the Mac embeds to the ones every other platform scores with. |
 | Z16 | `scripts/mac/sp1-guests.sh` (new) | `verify <dir>`: the dir holds every embedded guest and each matches the sums (other files in the dir are ignored, and say so: `build.rs` embeds only the named ELFs). It also checks that the sums file names exactly `build.rs`'s `EMBEDDED_GUESTS`, so a guest added to `build.rs` without a sum fails. `fetch <run-id> <dir>`: `gh run download <run> -R hemilabs/zk-miner -n sp1-guests` into a temporary dir inside `<dir>`, verify, then install (0644). A mismatching artifact leaves `<dir>` as it was. `names`. No Succinct toolchain. |
 | Z18, E-W0-9 | `scripts/mac/sp1-build-env.sh` (new) | Sourced by the SP1 recipes. From `ZKMINER_MACOS_MIN` (default 26.0; `sdk` sets nothing) it sets `CFLAGS/CXXFLAGS_aarch64_apple_darwin`, `CGO_CFLAGS/CGO_LDFLAGS` (keeping Go's `-g -O2`) and the Rust link flags. These are the same strings as the fork's `metal-env.sh` and the kit's `assemble-macos.sh`, and each is added only once. It refuses `MACOSX_DEPLOYMENT_TARGET` and a set `RUSTFLAGS`. `--go` also requires Go ≥ 1.24. |
-| Z18 | `Makefile.mac` (**shared**, additive) | New SP1 section (variables after `FORK`, recipes at the end, help and header lines). The risc0 recipes are unchanged: `make -n` of `mac-check`, `mac-prereqs`, `mac-test-miner`, `mac-test-risc0`, `mac-build-worker`, `mac-install-worker` and `mac-bench` expands byte for byte as before. Targets and source modes are below. |
+| Z18 | `Makefile.mac` (**shared**, additive) | New SP1 section (variables after `FORK`, recipes at the end, help and header lines). With `RISC0_SRC=git`, the risc0 recipes expand byte for byte as on `sp1-metal-int` (`make -n` of `mac-check`, `mac-test-miner`, `mac-test-risc0`, `mac-build-worker`, `mac-build-aot`, `mac-install-worker` and `mac-bench`; fix round 2, `risc0-expansions.log`). With `RISC0_SRC=local` they do **not**: fix round 1 changed the shared `RISC0_LOCAL_BEGIN` prefix (lock check, saved copy in `target/`, INT/TERM/HUP traps), and fix round 2 narrowed that check; see "Shared files". Targets and source modes are below. |
 | docs | `RELEASE-DEPS.md` (**shared**, additive) | New section "SP1 on Metal (development build)": Go, the guests, the SP1 source and lock swap, the minimum macOS. |
-| E-W0-9 | `scripts/mac/sp1-check-link.sh` (new, fix round 1) | The minimum-macOS gate of both SP1 builds. It reads cargo's `--message-format=json-render-diagnostics` stdout. It requires a `compiler-artifact` message naming the binary (an empty or foreign file fails). It checks that the binary's `LC_BUILD_VERSION` minos equals the minimum. Every static library a build script links (`build-script-executed`: `linked_libs` `static=`/plain names resolved to `lib<name>.a` in `linked_paths`) is read with `otool -l`, and the gate fails if any member's minos/`LC_VERSION_MIN_MACOSX` is newer. Cargo replays these messages for fresh crates, so a rerun checks the same archives. It notes archives outside the target dir. Needs `jq` (`/usr/bin/jq`). |
-| tests | `scripts/mac/test-sp1-build.sh` (new) | 65 checks, run by `mac-test-sp1` (below). |
+| E-W0-9 | `scripts/mac/sp1-check-link.sh` (new, fix round 1) | The minimum-macOS gate of both SP1 builds. It reads cargo's `--message-format=json-render-diagnostics` stdout. It requires a `compiler-artifact` message naming the binary (an empty or foreign file fails; since fix round 2 compared by physical path, so a symlinked, relative or `//` spelling matches cargo's normalized one). It checks that the binary's `LC_BUILD_VERSION` minos equals the minimum. Since fix round 2 it also reads every `.rlib`/`.a` of the crate graph (`compiler-artifact` filenames: the Rust objects and the native objects rustc bundles for `#[link(kind = "static")]`). Every static library a build script links (`build-script-executed`: `linked_libs` `static=`/plain names resolved to `lib<name>.a` in `linked_paths`) is read with `otool -l`, and the gate fails if any member's minos/`LC_VERSION_MIN_MACOSX` is newer. Cargo replays these messages for fresh crates, so a rerun checks the same archives. It notes archives outside the target dir. Needs `jq` (`/usr/bin/jq`). |
+| tests | `scripts/mac/test-sp1-build.sh` (new) | 76 checks since fix round 2 (65 in round 1), run by `mac-test-sp1` (below). |
 
 ### Makefile.mac SP1 targets
 
@@ -54,9 +54,13 @@ Logs: `/Users/user/zkminer/scratch/sp1/W4/ZS5/`. Measured on the M5 Max (36 GB, 
   - `commit=` is not the checkout's HEAD.
   In git mode it also fails unless `SP1_DIR` is at the pinned rev. Last it writes the tree's tag to
   `sp1-gpu-server.sp1-commit` (removed at the start).
-- `mac-build-sp1`: both builds.
-- `mac-install-sp1`: first `mac-install-sp1-gate` refuses the miner's default dirs
-  (`~/.zkminer/provers`, `~/.sp1/bin`) unless `SP1_INSTALL_UNGATED=1`. There, with ZS1 merged, the
+- `mac-build-sp1`: both builds, the worker then the server, through two sub-makes, so they never
+  run at once, also under `make -j` (fix round 2).
+- `mac-install-sp1`: when it is among the goals, make refuses the miner's default dirs
+  (`~/.zkminer/provers`, `~/.sp1/bin`, also through a symlink or in another case) while it reads
+  the file, so nothing is built, also under `make -j` (fix round 2), unless `SP1_INSTALL_UNGATED=1`.
+  It does not know the other dirs where discovery finds a worker with the server beside it (a dir on
+  `PATH`, the zkminer binary's own dir, the config's `worker_search_paths`); the refusal says so. There, with ZS1 merged, the
   miner would find the server and prove SP1 on the Mac's GPU, and the KS1 kill switch (D5, off by
   default) has not landed. It refuses a worker and a server from two SP1 trees: the worker's stamp
   must equal the server's, and the server stamp's commit must equal `--capabilities` `commit=`. It
@@ -75,15 +79,21 @@ Logs: `/Users/user/zkminer/scratch/sp1/W4/ZS5/`. Measured on the M5 Max (36 GB, 
   - It swaps in a Cargo.lock without the 50 `hemilabs/sp1` source lines. When `RISC0_MODE` is local,
     that lock is first put in risc0's local form, as the other recipes do.
   - It runs `--locked`, and an EXIT trap restores the committed lock, also on INT, TERM and HUP
-    (traps that exit through it). It refuses to start when Cargo.lock differs from HEAD, because a
-    SIGKILLed recipe leaves it swapped (`git checkout Cargo.lock`). The saved copy is kept in
+    (traps that exit through it). bash runs those traps only when its foreground command returns:
+    a signal to the process group (Ctrl-C) stops cargo and restores the lock at once, a signal to
+    make or the recipe shell alone takes effect when cargo ends. It refuses to start when Cargo.lock
+    is in a swapped form (no `hemilabs/risc0` or no `hemilabs/sp1` git source line), because a
+    SIGKILLed recipe leaves it so; the message lists the saved copies. Other uncommitted lock edits
+    are saved and restored around the recipe (fix round 2; round 1 refused any diff from HEAD). The saved copy is kept in
     `target/.Cargo.lock.saved.*`, not `$TMPDIR`. `SP1_LOCAL_LOCKED=0` is for a checkout whose graph
     differs.
   - **Dirty trees.** The worker's stamp and the server's `commit=` name the checkout's HEAD, but
     both are built from the working tree. The worker (local mode) and server recipes therefore
     refuse uncommitted changes to tracked files. With `SP1_ALLOW_DIRTY=1` they tag the build
     `<HEAD>+dirty.<12 hex of sha256(git diff HEAD)>`, so the pairing check matches only builds of
-    the same diff. Untracked files are not seen.
+    the same diff. Since fix round 2 untracked files (not ignored) under `crates/`, `sp1-gpu/` and
+    `slop/` count too, by name and content; untracked files elsewhere (the fork's top-level
+    `target-merge/`) are not seen.
   - **git** builds and checks against the pin. The pin's sp1-cuda has no macOS server path, so that
     worker cannot prove, and the recipes say so.
 - The worker builds into its own `SP1_TARGET_DIR` (`target/sp1`), because the minimum-macOS flags
@@ -108,7 +118,7 @@ Logs: `/Users/user/zkminer/scratch/sp1/W4/ZS5/`. Measured on the M5 Max (36 GB, 
 | Installed worker's guest | `gpu-run -- zkminer-prove-sp1 --export-guest zkop-mix <path>` (`export-guest.log`) | exit 0, 14.07 s, 8.38 GB max RSS (CPU setup). The exported ELF's sha256 is `6d9fda28…bf91` = `sp1-guests.sha256`. vkey `0x008506c4…0b37`, the same as in the W3 V6 Groth16 logs. |
 | Z22, graph unchanged | `cargo tree --locked --offline --target T -p zkminer-cli --features sp1-demo -e normal`, before vs after (`tree-cli-*`) | **identical** for `x86_64-unknown-linux-gnu` (884 lines), `x86_64-pc-windows-msvc` (870) and `aarch64-apple-darwin` (866). `cargo metadata --locked --offline` passes, and Cargo.lock is unchanged (`git diff` empty). |
 | Linux compile | `cargo check --target x86_64-unknown-linux-gnu -p zkminer-cli --features sp1-demo` (`check-linux-cli.log`) | **cannot run on this Mac**: `ring`'s build script needs a Linux C cross compiler, as I1/V0 recorded. The only change outside macOS-only files is the CLI's dependency spec, whose resolved graph is identical on all three targets (above). |
-| Risc0 recipes unchanged | `make -n` of the old vs new Makefile.mac for 7 targets | identical expansions. |
+| Risc0 recipes, git mode | `make -n` of `sp1-metal-int`'s vs this Makefile.mac for 7 targets, `RISC0_SRC=git` (fix round 2, `fix-r2/risc0-expansions.log`) | identical expansions. With `RISC0_SRC=local` 6 of the 7 differ (all but `mac-test-risc0`, which uses `FORK`, not the swap): the lock-swap prefix, by design (see "Shared files"). |
 | fmt / clippy | — | no Rust source changed. |
 | CI skip lines | `.github/workflows` | untouched. |
 
@@ -157,10 +167,14 @@ Logs: `/Users/user/zkminer/scratch/sp1/W4/ZS5/`. Measured on the M5 Max (36 GB, 
 - `Cargo.toml`: two comment lines in the SP1 patch block, nothing else.
 - `crates/zkminer-cli/Cargo.toml`: the `sp1-sdk` line and its comment.
 - `Makefile.mac`: additive, except fix round 1's change to the existing `RISC0_LOCAL_BEGIN` macro
-  (the lock swap of the risc0 local recipes, before this item). It now refuses a Cargo.lock that
-  differs from HEAD, traps INT/TERM/HUP, and saves the copy in `target/`. A new `LOCK_CLEAN_CHECK`
-  macro sits just before `ifeq ($(RISC0_MODE),local)`. So `make -n` of the risc0 recipes now differs
-  from the base in that prefix only. Also:
+  (the lock swap of the risc0 local recipes, before this item). **This changes the risc0 local-mode
+  recipes for developers** (`mac-check`, `mac-test-miner`, `mac-build-worker`, `mac-build-aot`,
+  `mac-install-worker`, `mac-bench` with `RISC0_SRC=local`): they refuse to start on a Cargo.lock in
+  a swapped form (fix round 2 narrowed this from round 1's "any diff from HEAD": a pending lock edit
+  such as a dependency bump is saved and restored as before), they trap INT/TERM/HUP, and they save
+  the copy in `target/.Cargo.lock.saved.*` instead of `$TMPDIR`. A new `LOCK_CLEAN_CHECK` macro sits
+  just before `ifeq ($(RISC0_MODE),local)`. `make -n` of the risc0 recipes is identical to the base
+  in git mode and differs in that prefix only in local mode. Also:
   - header lines;
   - one block after `FORK = …` (all new `SP1_*` variables);
   - `.PHONY` continuation lines;
@@ -191,10 +205,43 @@ Merged `sp1-metal-int` at `5b399a1` (ZS1: discovery serves the Apple GPU when `s
 
 Gates in this round: `test-sp1-build.sh` 65/65; shellcheck `-S warning` on the three scripts plus `sp1-check-link.sh`: clean; `mac-prereqs-sp1`; `mac-build-sp1-worker` and `mac-build-sp1-server` (no-op cargo, gate run); `mac-install-sp1` into scratch dirs; `bash -n` of the `make -n` expansion of 8 recipes; `make help`. No Rust source changed in this round (fmt, clippy and the Linux check not affected). The worker unit tests were not rerun: other agents' heavy SP1 processes were running (a Z0 server proof and a ZS2 test run), and no Rust or test recipe changed except the shared lock-swap prefix, which the signal tests exercised. `.github/workflows` untouched.
 
+## Fix round 2 (2026-11-24)
+
+Merged `sp1-metal-int` at `c4443ad` (ZS8 docs: `docs/macos-beta.md`, `SP1-ZS8.md`). No conflict.
+Logs and scripts: `/Users/user/zkminer/scratch/sp1/W4/ZS5/fix-r2/`. Changed files: `Makefile.mac`,
+`scripts/mac/sp1-check-link.sh`, `scripts/mac/test-sp1-build.sh`, `RELEASE-DEPS.md` (**shared**: the lock-check, dirty-tree and link-check sentences of its SP1 section), this note. No Rust source.
+
+| Review finding | Fix | Test (log) |
+|---|---|---|
+| **major**: on a fresh checkout `mac-build-sp1-worker` fails before cargo (the `> target/sp1/sp1-worker-build.json` redirect has no dir) | `mkdir -p "$(SP1_TARGET_DIR)"` before the redirect. | `mk-tests.log` §1: a `git ls-files` copy of the worktree with no `target/`, a stand-in cargo. The recipe reaches cargo, and Cargo.lock is restored. Before the fix, the same reproduction failed with `No such file or directory` (review). |
+| minor ×2: a relative, trailing-slash, `//` or symlinked target dir makes the link gate fail and delete a good binary | `SP1_TARGET_DIR` and `SP1_SERVER_TARGET_DIR` are `override … := $(abspath …)`. This also keeps a relative server target from landing inside `SP1_DIR`, where the server recipe runs cargo. `sp1-check-link.sh` compares the binary with each `compiler-artifact` `.executable` by physical path. | `test-sp1-build.sh`: `//`, a symlinked dir and a relative path all match. `mk-tests.log` §2: `SP1_TARGET_DIR=target/rel/` expands to the absolute normalized path. Real messages (`real-check.log`): relative and `//` spellings of the real worker pass. |
+| minor: the recipe says "it links objects for another macOS" for every gate failure | Now: "removed <bin>: the minimum-macOS link check (macOS 26.0) failed, the reason is above". The script's own line for a foreign file now says the messages "do not name" the binary. | `mk-tests.log` §1 (no binary from the stand-in cargo); `test-sp1-build.sh` |
+| minor: a too-new archive in a path with a space passes | `versions()` prints `<version>\t<member>` and the readers split at the tab, so the member path stays whole. | `test-sp1-build.sh`: a 27.0 `libnew.a` in `has space/` fails, and the member is named whole. |
+| minor: the gate sees only build-script archives | It also reads every `.rlib`/`.a` in `compiler-artifact` filenames: Rust objects, and the native objects rustc bundles for `#[link(kind = "static")]` or a build script's static lib. A file cargo names but which is missing fails the gate. `cargo:rustc-link-arg` objects are still not seen (the header and the hand-off to ZS6/ZS7 say so). | `test-sp1-build.sh`: an rlib-like archive with a bundled 27.0 object fails, naming member and crate. A 26.0 one passes. A missing one fails. Real builds (`build-worker.log`, `build-server.log`, no-op cargo): worker 656 crate archives + 4 native, 4159 objects; server 705 + 6, 2280 objects; all at most 26.0. This equals the reviewer's otool cross-check (4107+26 and 2190+45, plus the bundled natives counted a second time in their build-script archives). The check now takes 30-40 s per binary (otool over every rlib). At `ZKMINER_MACOS_MIN=25.0` the worker fails on ring's 26.0 objects (`real-check.log`). |
+| minor ×2: `LOCK_CLEAN_CHECK` refuses any uncommitted lock edit (a dependency bump), with no override, and its hint throws the edit away | Narrowed. It refuses only a lock in a swapped form, one that lacks the pinned `hemilabs/risc0` or `hemilabs/sp1` git source line (every swap drops one of them). Any other edit is saved and restored around the recipe, as before ZS5. The message lists the saved copies (`mv -f <it> Cargo.lock`) and says `git checkout Cargo.lock` only "when you had no lock edits of your own". No escape variable is needed. | `mk-tests.log` §3/§4c: a pending lock edit runs the SP1 worker recipe and the risc0 `mac-build-worker` in local mode, and the edit is kept. §4/§4b: SP1-swapped and risc0-swapped locks are refused. `lock-signal-tests.log` (round 1's script, rerun): INT/TERM/HUP to the group give make rc 2/143/129, the lock is clean and no saved copy is left. After a KILL the lock stays swapped, and the next recipe is refused with the new message naming the saved copy. |
+| minor: the note says the risc0 recipes expand as before | Corrected (What changed, gates table, Shared files): identical in git mode, and the prefix differs in local mode. | `risc0-expansions.log`: git mode, 7/7 identical to `sp1-metal-int`; local mode, 6 differ (the prefix) and `mac-test-risc0` is identical. |
+| minor: traps deferred while cargo runs (signal to make alone) | Documented in the Makefile comment and above: bash runs a trap only when its foreground command returns. A group signal (Ctrl-C) acts at once; a signal to make or the shell alone acts when cargo ends. The worker stamp is gone by then, so install refuses the result. Not changed: running cargo in the background with `wait` would alter every risc0 recipe. | review `locktest.sh` (read); `install-signal-tests.log` shell-TERM case shows the same deferral for `cp` |
+| minor ×2: no trap around the install's staged files | `trap unstage EXIT` plus INT/TERM/HUP traps that exit through it, set as soon as the staged paths are known. | `install-signal-tests.log`, with a stand-in `cp` that sleeps after the second staged copy: group INT → rc 130, group TERM → rc 143, TERM to the recipe shell alone → rc 2 once that `cp` returned. All three leave 0 `.tmp` files and install nothing. An uninterrupted install succeeds with 0 `.tmp`. `install-fail-tests.log` (round 1's cases, rerun): all as before. |
+| minor ×2: under `make -j` the gate does not stop the builds, and worker and server builds may overlap | The gate is now evaluated when make reads Makefile.mac, if `mac-install-sp1` is among the goals (`$(error …)`), so nothing starts. `mac-build-sp1` runs two sub-makes in sequence. | `mk-tests.log` §5: 9 refused spellings under `-j3`, each with 0 cargo calls. §6: `-j4 -n mac-build-sp1` shows the worker make, then the server make. |
+| minor: the gate compares spellings only, and says "elsewhere" | Both sides are canonicalized physically, through the deepest existing dir. Dangling symlinks are followed, so a link to a default dir that does not exist yet (`~/.sp1/bin` does not exist here) is caught. The comparison is in lower case. The message lists the dirs the miner also searches (`PATH`, the zkminer binary's dir, `worker_search_paths`), and says the check knows only the two defaults. | `mk-tests.log` §5: refused: both default, default `SP1_BIN_DIR` only, a symlink to `~/.zkminer/provers`, a dangling symlink to `~/.sp1/bin`, a symlink to `~/.sp1` plus `/bin`, `/users/user/...`, a trailing `/`, `./x/../`. Passed: a symlink to a scratch dir, and scratch dirs. |
+| minor: untracked files escape the dirty-tree tag | Untracked, not-ignored files under `crates/`, `sp1-gpu/` and `slop/` (the workspace's sources) now count, and are hashed by name and content into `+dirty.<hash>`. Elsewhere they do not count: the fork has an untracked top-level `target-merge/`. | `mk-tests.log` §7 (scratch repo): a top-level untracked dir → clean tag. An untracked `crates/sdk/untracked.rs` → refused. Allowed → `+dirty.820bf96414dd`; other content → `+dirty.5e646d754fa9`; once ignored → clean. §8: the real fork → `6da29d44a…`, clean. |
+| minor: round 1's lock-signal log showed an older message | Rerun with the final text (`fix-r2/lock-signal-tests.log`). | — |
+
+Gates in this round:
+- `test-sp1-build.sh`: 76/76. 10 of the 11 new link checks fail against round 1's script (the 11th, a 26.0 crate archive passing, passes on both) (`mutant/old-script-vs-new-tests.log`; that copy's guest checks fail only because it runs outside the repo).
+- shellcheck `-S warning`: clean on the four scripts (`shellcheck.log`; `sp1-build-env.sh` with `-s bash`, as it is sourced).
+- Real no-op `mac-build-sp1-worker` (30 s) and `mac-build-sp1-server` (2 min 20 s, under `gpu-run --light`), new gate: both pass (`build-*.log`). They also rewrote the `.sp1-commit` stamps, which round 1's lock-signal script had left removed.
+- The `mk-tests.sh`, `install-signal-tests.sh`, `install-fail-tests.sh` and `lock-signal-tests.sh` scenarios above.
+- `make help`. The `make -n` comparison of the risc0 recipes.
+
+No Rust changed, so cargo fmt, clippy, the Linux check and the worker unit tests are not affected. `.github/workflows` is untouched. Disk: 10-15 GiB free during this round, so there was no fresh build (owner step 0 stands).
+
 ## Hand-offs
 
-- **KS1 (kill switch):** when the switch lands (default off, D5), drop or relax `mac-install-sp1-gate`
-  (`SP1_DEFAULT_DIRS`/`SP1_INSTALL_UNGATED` in Makefile.mac): until then the default dirs are refused.
+- **KS1 (kill switch):** when the switch lands (default off, D5), drop or relax the parse-time
+  install gate (`SP1_CANON`, `SP1_DEFAULT_DIRS`, `SP1_INSTALL_AT_DEFAULT`, `SP1_INSTALL_UNGATED` in
+  Makefile.mac): until then the default dirs are refused. The gate knows only the two default dirs,
+  not `PATH`, the zkminer binary's dir or `worker_search_paths`; the switch itself is the real fix.
 - **ZS6 (kit):** call `scripts/mac/sp1-check-link.sh` on the kit's SP1 binaries too (with the messages
   of the cargo run that built them), since a grep of ld warnings cannot see them; the recipes'
   dirty-tree refusal and the `.sp1-commit` stamps of both binaries are the BUILDINFO source.
@@ -217,6 +264,12 @@ Gates in this round: `test-sp1-build.sh` 65/65; shellcheck `-S warning` on the t
   - **Source.** Decide git vs local for the kit, and record that the pinned rev cannot prove on Mac
     until Cargo.toml's pin moves to a hemilabs/sp1 commit that contains `zkminer/metal`. Moving the
     pin is an owner step: push, then bump; C1 must be green first.
+- **ZS6/ZS7 (minimum macOS, by construction):** the link gate reads every archive cargo names
+  (crate archives and build-script libs) but not an object passed with `cargo:rustc-link-arg` or a
+  `-l` in RUSTFLAGS (none today; the review's cross-check over all 705/656 archives matched the gate's
+  counts). On a runner with enough disk, link both binaries once with `-W linker-info` (or
+  `-C link-arg=-Wl,-fatal_warnings`) to confirm there are zero ld deployment-target warnings, and keep
+  that link in CI if ld's other warnings allow it. A rebuild of both targets: not done on this Mac.
 - **ZS7 (CI):**
   - **Durable ELF source** (E-W0-16, P1-ELF): `build-windows.yml` `sp1-guests` keeps
     `retention-days: 7`, and the artifact of record expires **2026-11-29**. Use
@@ -252,8 +305,11 @@ make -f Makefile.mac mac-check-sp1                       # SP1_SRC=git for the p
 ~/zkminer/bin/gpu-run -- make -f Makefile.mac mac-test-sp1
 make -f Makefile.mac mac-build-sp1                       # worker into target/sp1, server into target/sp1-server
 make -f Makefile.mac mac-install-sp1 PROVERS_DIR=<dir> SP1_BIN_DIR=<dir>   # default dirs need SP1_INSTALL_UNGATED=1 until KS1
-bash /Users/user/zkminer/scratch/sp1/W4/ZS5/fix-r1/install-fail-tests.sh   # install failure paths
-bash /Users/user/zkminer/scratch/sp1/W4/ZS5/fix-r1/lock-signal-tests.sh    # lock swap under signals (leaves Cargo.lock swapped after its KILL case: git checkout Cargo.lock)
+bash /Users/user/zkminer/scratch/sp1/W4/ZS5/fix-r2/mk-tests.sh              # fresh checkout, lock check, install gate, -j order, tree tag (stand-in cargo)
+bash /Users/user/zkminer/scratch/sp1/W4/ZS5/fix-r2/install-signal-tests.sh    # install interrupted while staging
+bash /Users/user/zkminer/scratch/sp1/W4/ZS5/fix-r2/install-fail-tests.sh      # install failure paths (needs both .sp1-commit stamps)
+bash /Users/user/zkminer/scratch/sp1/W4/ZS5/fix-r2/lock-signal-tests.sh       # lock swap under signals; restores the lock at the end, but
+                                                                               # its killed real worker recipe removes the worker stamp: rerun mac-build-sp1-worker
 ```
 Target dirs to delete at merge: `target/sp1` and `target/sp1-server` (the latter started as an
 APFS clone of `deps/sp1-metal/target-merge/release`).
