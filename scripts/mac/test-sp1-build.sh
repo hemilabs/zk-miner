@@ -37,6 +37,9 @@ SP1_GUESTS_SUMS="$T/sums-short" bash "$guests" verify "$T/elf" >/dev/null 2>&1; 
 SP1_GUESTS_SUMS="$T/sums-extra" bash "$guests" verify "$T/elf" >/dev/null 2>&1; check $? 1 "verify: a sums file with an extra guest fails"
 sed '1s/  /   /' "$T/sums" > "$T/sums-bad"
 SP1_GUESTS_SUMS="$T/sums-bad" bash "$guests" verify "$T/elf" >/dev/null 2>&1; check $? 1 "verify: a malformed sums line fails"
+cp -R "$T/elf" "$T/extra"; echo rogue > "$T/extra/rogue-sp1-guest"
+out=$(bash "$guests" verify "$T/extra" 2>&1); check $? 0 "verify: other files beside the pinned guests are ignored (build.rs embeds only the pinned ones)"
+check "$(grep -c 'other files there are not embedded' <<<"$out")" 1 "verify: says that other files are not embedded"
 bash "$guests" bogus >/dev/null 2>&1; check $? 2 "usage error exits 2"
 
 # ---- fetch, with a stand-in gh that 'downloads' $FAKE_ARTIFACT ----
@@ -116,6 +119,44 @@ o=$(PATH="$T/go1.26.11:$PATH" run_env --go); check "$(field st "$o")" 0 "env --g
 o=$(PATH="$T/go2.0.1:$PATH" run_env --go); check "$(field st "$o")" 0 "env --go: Go 2.0 accepted"
 o=$(PATH="$nogo" run_env --go); check "$(field st "$o")" 1 "env --go: no Go refused"
 o=$(PATH="$nogo" run_env ""); check "$(field st "$o")" 0 "env without --go: no Go needed"
+
+# ---- sp1-check-link.sh, on real objects (cc, ar, otool) and stand-in cargo messages ----
+link="$here/sp1-check-link.sh"
+L=$T/link; mkdir -p "$L/out26" "$L/out27" "$L/other" "$L/target"
+echo 'int f26(void) { return 26; }' > "$L/a.c"; echo 'int f27(void) { return 27; }' > "$L/b.c"
+echo 'int main(void) { return 0; }' > "$L/m.c"
+if cc -c -mmacosx-version-min=26.0 -o "$L/a.o" "$L/a.c" 2>/dev/null && cc -c -mmacosx-version-min=27.0 -o "$L/b.o" "$L/b.c" 2>/dev/null \
+  && cc -mmacosx-version-min=26.0 -o "$L/bin26" "$L/m.c" 2>/dev/null && cc -mmacosx-version-min=15.0 -o "$L/bin15" "$L/m.c" 2>/dev/null; then
+  ar rcs "$L/out26/libok.a" "$L/a.o"; ar rcs "$L/out27/libnew.a" "$L/b.o"; ar rcs "$L/other/libok2.a" "$L/a.o"
+  # One build-script-executed line per script, as cargo prints them (and replays them when fresh).
+  bse() { printf '{"reason":"build-script-executed","package_id":"%s","linked_libs":[%s],"linked_paths":[%s],"cfgs":[],"env":[],"out_dir":"x"}\n' "$@"; }
+  { bse "ring 0.17" '"static=ok"' "\"native=$L/out26\""
+    bse "sys 1" '"framework=Security","dylib=c++","System"' '"framework=/System/Library/Frameworks"'
+    echo '{"reason":"compiler-artifact","package_id":"x","executable":null}'
+    for b in bin26 bin15; do printf '{"reason":"compiler-artifact","package_id":"w","executable":"%s"}\n' "$L/$b"; done; } > "$L/good.json"
+  : > "$L/empty.json"
+  "$link" 26.0 "$L/bin26" "$L/empty.json" >/dev/null 2>&1; check $? 1 "link: empty messages (an interrupted build) fail"
+  grep -v '"w"' "$L/good.json" > "$L/foreign.json"
+  "$link" 26.0 "$L/bin26" "$L/foreign.json" >/dev/null 2>&1; check $? 1 "link: messages that do not name the binary fail"
+  "$link" 26.0 "$L/bin26" "$L/good.json" >/dev/null 2>&1; check $? 0 "link: a 26.0 binary with 26.0 archives passes"
+  "$link" 27.0 "$L/bin26" "$L/good.json" >/dev/null 2>&1; check $? 1 "link: the binary's minos must equal the minimum"
+  "$link" 26.0 "$L/bin15" "$L/good.json" >/dev/null 2>&1; check $? 1 "link: a binary with an older minos than asked fails"
+  { cat "$L/good.json"; bse "gnark-ffi 6" '"static:+whole-archive=new"' "\"$L/out27\""; } > "$L/new.json"
+  out=$("$link" 26.0 "$L/bin26" "$L/new.json" 2>&1); check $? 1 "link: a linked archive member built for 27.0 fails the gate"
+  check "$(grep -c "libnew.a(b.o) is built for macOS 27.0, newer than the minimum 26.0 (gnark-ffi 6)" <<<"$out")" 1 "link: names the member, its macOS and the package"
+  "$link" 27.0 "$L/bin26" "$L/new.json" >/dev/null 2>&1; check $? 1 "link: still fails at 27.0 (binary minos 26.0)"
+  { cat "$L/good.json"; bse "cc 1" '"new"' "\"native=$L/out27\""; } > "$L/plain.json"
+  "$link" 26.0 "$L/bin26" "$L/plain.json" >/dev/null 2>&1; check $? 1 "link: a plain lib name that resolves to an archive is checked"
+  { cat "$L/good.json"; bse "nolibs 1" "" ""; bse "gone 1" '"static=missing"' "\"native=$L/out26\""; } > "$L/missing.json"
+  "$link" 26.0 "$L/bin26" "$L/missing.json" >/dev/null 2>&1; check $? 1 "link: a static lib not found in its search dirs fails"
+  { cat "$L/good.json"; bse "copied 1" '"static=ok2"' "\"native=$L/other\""; } > "$L/outside.json"
+  out=$("$link" 26.0 "$L/bin26" "$L/outside.json" "$L/target" 2>&1); check $? 0 "link: an archive outside the target dir is checked and passes"
+  check "$(grep -c "archives outside $L/target were linked" <<<"$out")" 1 "link: reports archives outside the target dir"
+  "$link" 26.0 "$L/nobin" "$L/good.json" >/dev/null 2>&1; check $? 1 "link: a missing binary fails"
+  "$link" 26.0 "$L/bin26" >/dev/null 2>&1; check $? 2 "link: usage error exits 2"
+else
+  echo "FAIL link: could not build the test objects with cc"; fail=1
+fi
 
 [ "$fail" = 0 ] && echo "all SP1 build script tests passed" || echo "SP1 build script tests FAILED"
 exit $fail

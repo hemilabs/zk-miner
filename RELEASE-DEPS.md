@@ -203,12 +203,24 @@ and CI do not include them yet (items ZS6 and ZS7). What they need beyond the ri
   the path crates: the fork's graph equals the pin's for every crate this workspace builds), runs
   `--locked`, and moves the committed lock back. `SP1_LOCAL_LOCKED=0` is for a checkout whose graph
   differs. The server is built in `SP1_DIR` (its own workspace and lock) from the same checkout, so
-  the worker's SDK and the server always come from one commit. `mac-install-sp1` refuses to install
-  a pair from two commits.
+  the worker's SDK and the server always come from one commit. The build recipes refuse a checkout
+  with uncommitted changes to tracked files (`SP1_ALLOW_DIRTY=1` builds it, tagged
+  `<HEAD>+dirty.<hash of the diff>`), and `mac-install-sp1` refuses to install a pair from two
+  trees. A recipe that swaps Cargo.lock refuses to start when Cargo.lock differs from HEAD (a killed
+  recipe leaves it swapped; `git checkout Cargo.lock` restores it).
+- **jq** (`/usr/bin/jq` on macOS 15 and later), for the link check below.
+- **Disk.** The worker's target dir (`target/sp1`) took 6.5 GB here. The server's (`target/sp1-server`)
+  needs tens of GB more; the only size measured is 26 GB apparent for a target copied from the fork's
+  (20 GB of it in `release/build`), not a fresh build. `mac-prereqs-sp1` warns below 40 GiB free.
+  An install that runs out of disk fails and installs nothing.
 - **The minimum macOS** (`ZKMINER_MACOS_MIN`, default 26.0) for the Rust link, the `cc` objects and
   the cgo objects alike (`scripts/mac/sp1-build-env.sh`; the server build also sources the fork's
-  `sp1-gpu/scripts/metal-env.sh`). The link then has no "built for newer macOS version" warning, and
-  `mac-build-sp1-server` fails on one. Because of these flags the worker has its own target dir,
+  `sp1-gpu/scripts/metal-env.sh`). After each build `scripts/mac/sp1-check-link.sh` reads the
+  binary and every native archive a build script links (`otool -l`, from cargo's JSON messages,
+  which are replayed for fresh crates) and fails the build, removing the binary, when the binary's
+  minos is not the minimum or any object is newer. A grep for ld's "built for newer 'macOS'
+  version" warning cannot work: rustc hides linker output on a successful link (the
+  allow-by-default `linker-info` lint). Because of these flags the worker has its own target dir,
   `target/sp1`, so the risc0 recipes' builds are not invalidated.
 
 ## Testing the git build before the branch is pushed

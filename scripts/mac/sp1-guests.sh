@@ -2,8 +2,9 @@
 # The SP1 guest ELFs the macOS build of zkminer-prove-sp1 embeds (SP1 Metal port, item ZS5; owner
 # decision D4: prebuilt files or CI artifacts, never Succinct's toolchain on the Mac).
 #
-#   sp1-guests.sh verify <dir>          check that <dir> holds exactly the guests build.rs embeds
-#                                       (EMBEDDED_GUESTS), each matching sp1-guests.sha256
+#   sp1-guests.sh verify <dir>          check that <dir> holds every guest build.rs embeds
+#                                       (EMBEDDED_GUESTS), each matching sp1-guests.sha256; other
+#                                       files there are ignored (build.rs embeds only these)
 #   sp1-guests.sh fetch <run-id> <dir>  download the `sp1-guests` artifact of a zk-miner CI run
 #                                       (build-windows.yml, job sp1-guests) with `gh`, check it, and
 #                                       put the ELFs into <dir> (created; files there are replaced)
@@ -60,7 +61,7 @@ verify() {
     fi
   done < "$sums"
   [ "$bad" = 0 ] || die "$dir does not hold the pinned SP1 guests (sp1-guests.sh fetch <run-id> <dir> restores them)"
-  echo "sp1-guests: $dir holds the $(wc -l < "$sums" | tr -d ' ') pinned guests"
+  echo "sp1-guests: $dir holds the $(wc -l < "$sums" | tr -d ' ') pinned guests (other files there are not embedded)"
 }
 
 fetch() {
