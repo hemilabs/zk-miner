@@ -181,6 +181,50 @@ from. In local mode that is the checkout. In git mode it is a copy of cargo's ch
 `target/aot-risc0-<rev>`, with the two LFS pointers replaced by the crates.io tarballs, each checked
 against its pointer's sha256. Cargo's own checkout is never modified.
 
+## SP1 on Metal (development build; SP1 Metal port item ZS5)
+
+The SP1 worker (`zkminer-prove-sp1`) and its Metal server (`sp1-gpu-server-metal`) build with
+Makefile.mac's SP1 targets (`make -f Makefile.mac help`; `docs/metal-port-notes/SP1-ZS5.md`). The kit
+and CI do not include them yet (items ZS6 and ZS7). What they need beyond the risc0 build:
+
+- **Go 1.24 or newer** on `PATH`, for the server only: gnark-ffi's build script runs `go build`
+  (cgo) for the native Groth16 prover, a static library the server links with the CoreFoundation and
+  Security frameworks. The worker needs no Go. `mac-prereqs-sp1` checks it.
+- **The guest ELFs, prebuilt** (no Succinct toolchain on the Mac): `ZKMINER_SP1_GUESTS_DIR` (default
+  `../fixtures/sp1/elf`) must hold the 7 guests `build.rs` embeds, matching the committed
+  `scripts/mac/sp1-guests.sha256`. Those are the bytes CI's `sp1-guests` job built (the Windows worker
+  embeds the same artifact). `scripts/mac/sp1-guests.sh fetch <run-id> <dir>` downloads a run's
+  artifact with `gh` and installs it only if it matches. CI keeps the artifact for 7 days, so a
+  durable source (a release asset, or a longer retention) is still open for ZS7.
+- **The SP1 source.** The pinned hemilabs/sp1 rev has no Metal backend, and its `sp1-cuda` cannot
+  start a server on Apple Silicon. `SP1_SRC=local` (the default when `SP1_DIR`, `../deps/sp1-metal`,
+  holds a checkout) patches the Metal fork's crates in with `cargo --config`, as `RISC0_SRC=local`
+  does. It swaps in a Cargo.lock without the 50 `hemilabs/sp1` source lines (what cargo writes for
+  the path crates: the fork's graph equals the pin's for every crate this workspace builds), runs
+  `--locked`, and moves the committed lock back. `SP1_LOCAL_LOCKED=0` is for a checkout whose graph
+  differs. The server is built in `SP1_DIR` (its own workspace and lock) from the same checkout, so
+  the worker's SDK and the server always come from one commit. The build recipes refuse a checkout
+  with uncommitted changes to tracked files, or untracked files under `crates/`, `sp1-gpu/` or
+  `slop/` (`SP1_ALLOW_DIRTY=1` builds it, tagged `<HEAD>+dirty.<hash of the changes>`), and
+  `mac-install-sp1` refuses to install a pair from two trees. A recipe that swaps Cargo.lock refuses
+  to start on a lock left in its swapped form (a killed recipe leaves it so; the message names the
+  saved copy in `target/.Cargo.lock.saved.*` to move back); other lock edits are kept.
+- **jq** (`/usr/bin/jq` on macOS 15 and later), for the link check below.
+- **Disk.** The worker's target dir (`target/sp1`) took 6.5 GB here. The server's (`target/sp1-server`)
+  needs tens of GB more; the only size measured is 26 GB apparent for a target copied from the fork's
+  (20 GB of it in `release/build`), not a fresh build. `mac-prereqs-sp1` warns below 40 GiB free.
+  An install that runs out of disk fails and installs nothing.
+- **The minimum macOS** (`ZKMINER_MACOS_MIN`, default 26.0) for the Rust link, the `cc` objects and
+  the cgo objects alike (`scripts/mac/sp1-build-env.sh`; the server build also sources the fork's
+  `sp1-gpu/scripts/metal-env.sh`). After each build `scripts/mac/sp1-check-link.sh` reads the
+  binary, every crate archive (`.rlib`, with the native objects rustc bundles) and every native
+  archive a build script links (`otool -l`, from cargo's JSON messages, which are replayed for fresh
+  crates; an object passed by `cargo:rustc-link-arg` is not seen) and fails the build, removing the binary, when the binary's
+  minos is not the minimum or any object is newer. A grep for ld's "built for newer 'macOS'
+  version" warning cannot work: rustc hides linker output on a successful link (the
+  allow-by-default `linker-info` lint). Because of these flags the worker has its own target dir,
+  `target/sp1`, so the risc0 recipes' builds are not invalidated.
+
 ## Testing the git build before the branch is pushed
 
 Point the git URL at a local mirror. The second rule matters: `https://github.com/hemilabs/risc0` is
