@@ -221,6 +221,98 @@ fn sdk_error(e: SdkError) -> anyhow::Error {
     }
 }
 
+/// An SDK error from a request to the server, as [`sdk_error`] reports it, and on macOS also a
+/// [`ServerLost`] when the server's Metal device has failed (SEC1 S6, ZS2).
+///
+/// A Metal device failure (a failed command buffer, a kernel's fault word) is sticky for the server
+/// process, as a fault is for a CUDA context: the server keeps running and answers every later
+/// request with an error, so a worker that keeps it would lose every job after. As a `ServerLost`
+/// the worker gives no answer and exits [`WORKER_EXIT_SERVER_LOST`], which ends its server, and the
+/// host retries on a fresh worker and server.
+///
+/// The error's text cannot be trusted for that alone: a guest's text can reach the server's errors
+/// (`a_guests_text_cannot_claim_the_server_is_lost`). So the text only makes the worker ask the
+/// server again with a request no guest has a part in, the setup of the embedded Fibonacci guest
+/// ([`probe_server`]); only a Metal device error (or a lost connection) in that answer counts. A
+/// submitter who forges the words costs this worker one key setup per failed proof of theirs.
+///
+/// [`WORKER_EXIT_SERVER_LOST`]: zkminer_prover_protocol::types::WORKER_EXIT_SERVER_LOST
+fn server_error(prover: &sp1_sdk::blocking::CudaProver, e: SdkError) -> anyhow::Error {
+    #[cfg(not(target_os = "macos"))]
+    let _ = prover;
+    let e = sdk_error(e);
+    #[cfg(target_os = "macos")]
+    if !e.is::<ServerLost>() {
+        let detail = format!("{e:#}");
+        if let Some(confirmed) = device_failure_confirmed(&detail, || probe_server(prover)) {
+            tracing::error!(
+                "sp1-gpu-server-metal's device has failed, which lasts for the server's life \
+                 ({confirmed}); ending this worker so a fresh one starts a new server"
+            );
+            return anyhow::Error::new(ServerLost {
+                detail: format!("its Metal device failed ({confirmed}): {detail}"),
+            });
+        }
+    }
+    e
+}
+
+/// What every error of the Metal runtime in the server starts with (sp1-gpu `sys/src/metal`:
+/// `"sp1-gpu (Metal): stream .. command buffer .. failed"`, `"sp1-gpu (Metal): kernel .. raised
+/// fault word .."`).
+#[cfg(target_os = "macos")]
+const METAL_ERROR_MARKER: &str = "sp1-gpu (Metal)";
+
+/// What a guest-free request found the server to be ([`probe_server`]).
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ServerProbe {
+    /// It answered the request.
+    Healthy,
+    /// It answered with a Metal device error, or no longer answers: the text says which.
+    DeviceFailed(String),
+    /// Another error, which does not say the device failed.
+    Other(String),
+}
+
+/// Whether `detail`, an error of a request that may have carried a guest, is a Metal device
+/// failure: only if it names the Metal runtime and `probe` then finds the device failed. Returns
+/// what the probe found.
+#[cfg(target_os = "macos")]
+fn device_failure_confirmed(detail: &str, probe: impl FnOnce() -> ServerProbe) -> Option<String> {
+    if !detail.contains(METAL_ERROR_MARKER) {
+        return None;
+    }
+    match probe() {
+        ServerProbe::DeviceFailed(found) => Some(found),
+        ServerProbe::Healthy | ServerProbe::Other(_) => None,
+    }
+}
+
+/// Set up the embedded Fibonacci guest's key on the server and destroy it again: a request with no
+/// guest input, which a server with a failed device answers with its sticky error.
+#[cfg(target_os = "macos")]
+fn probe_server(prover: &sp1_sdk::blocking::CudaProver) -> ServerProbe {
+    use sp1_sdk::blocking::{Elf, Prover};
+    match prover.setup(Elf::from(FIBONACCI_SP1_GUEST_ELF)) {
+        Ok(pk) => match evict_key(pk) {
+            Ok(()) => ServerProbe::Healthy,
+            Err(e) => ServerProbe::DeviceFailed(format!("{e:#}")),
+        },
+        Err(e) => classify_probe_error(&e.to_string()),
+    }
+}
+
+/// [`probe_server`]'s reading of its setup's error text, which no guest wrote.
+#[cfg(target_os = "macos")]
+fn classify_probe_error(text: &str) -> ServerProbe {
+    if text.contains(METAL_ERROR_MARKER) || says_server_lost(text) {
+        ServerProbe::DeviceFailed(text.to_string())
+    } else {
+        ServerProbe::Other(text.to_string())
+    }
+}
+
 /// LRU map bounded by capacity. Generic over the value so the eviction-order logic is unit-testable
 /// without a real (unconstructible) `CudaPk`. `insert` returns the values it evicted so the caller
 /// can drop them in whatever context they require (for `CudaPk`, inside a tokio runtime).
@@ -296,6 +388,8 @@ use zkminer_prover_protocol::{
 
 mod bundled_server;
 mod confinement;
+#[cfg(target_os = "macos")]
+mod macos_procs;
 #[cfg(target_os = "macos")]
 mod metal_device;
 #[cfg(target_os = "linux")]
@@ -403,6 +497,13 @@ fn main() {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+
+    // macOS (ZS2): the per-worker footprint ceiling the dispatcher hands every Mac worker, enforced
+    // on the worker's whole group (it, sp1-gpu-server-metal and its Groth16 helper), and the exit
+    // when the dispatcher is gone: there is no cgroup and no PR_SET_PDEATHSIG here. Not watching the
+    // parent under `--benchmark`, which runs from a shell that may exit.
+    #[cfg(target_os = "macos")]
+    macos_procs::start_guard(!args.iter().any(|a| a == "--benchmark"));
 
     // Which card this worker drives, set by the dispatcher. Read here as well as in the worker loop
     // because the orphan reaping below must be scoped to it: there is one SP1 worker per card now,
@@ -905,7 +1006,7 @@ fn has_finished_exiting(stat: &str) -> bool {
 ///
 /// `None` for a name no socket could have: this comes from a process's environment and ends up
 /// being unlinked.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn server_socket_path(server_name: &str, device: u32) -> Option<std::path::PathBuf> {
     if server_name.contains('/') {
         return None;
@@ -998,8 +1099,23 @@ fn server_still_exiting(pid: i32) -> bool {
 /// `wait` is zero at startup, inside the handshake's budget, and [`ORPHAN_EXIT_WAIT`] just before a
 /// server starts, where the scan finds again whatever is still exiting.
 fn reap_orphaned_gpu_servers(our_device: Option<u32>, wait: Duration) {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = (our_device, wait);
+    // macOS (ZS2, Z5): no `/proc`; the same rule through libproc (`macos_procs`). An orphan's
+    // parent is launchd. macOS shows no process another's environment, so the socket removed is
+    // this card's (a Mac has one GPU), right after the SIGKILL and before the wait, as on Linux.
+    #[cfg(target_os = "macos")]
+    {
+        // Our own card's socket too, as below: the SDK names it from this process's
+        // `SP1_GPU_SERVER_NAME`. A measure-only worker starts no server and has no card.
+        let own = (!sp1_measure_only())
+            .then(|| {
+                let name = std::env::var("SP1_GPU_SERVER_NAME").unwrap_or_default();
+                server_socket_path(&name, our_device.unwrap_or(0))
+            })
+            .flatten();
+        macos_procs::reap_orphaned_servers(macos_procs::SERVER_NAME_PREFIX, own, wait);
+    }
     #[cfg(target_os = "linux")]
     {
         let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -2949,7 +3065,16 @@ fn with_peak_rss_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
     (out, peak_kb.load(Ordering::Relaxed).saturating_mul(1024))
 }
 
-#[cfg(not(target_os = "linux"))]
+/// macOS (ZS2, Z8): how far the worker's whole group grew during `f`, over its footprint when `f`
+/// started (`macos_procs::with_peak_footprint_sampling`). The portable executor runs in this
+/// process, so the growth stands where Linux has the executor child's RSS: not the `CpuProver`
+/// built before it, nor a warm server the host already counts.
+#[cfg(target_os = "macos")]
+fn with_peak_rss_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
+    macos_procs::with_peak_footprint_sampling(f)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn with_peak_rss_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
     (f(), 0)
 }
@@ -3216,7 +3341,9 @@ fn run_proof(
     if pk_cache.contains(&key) {
         pk_cache.touch(&key);
     } else {
-        let pk = prover.setup(Elf::from(elf)).map_err(sdk_error)?;
+        let pk = prover
+            .setup(Elf::from(elf))
+            .map_err(|e| server_error(prover, e))?;
         // LRU-evict to bound host RAM + VRAM; free each evicted key's GPU memory in a runtime.
         for evicted in pk_cache.insert(key, pk) {
             tracing::info!(
@@ -3267,7 +3394,11 @@ fn run_proof(
     // Generate Groth16 proof for on-chain verification.
     // The SP1 on-chain verifier expects: vkey_hash[0..4] || encoded_groth16_proof
     let start = Instant::now();
-    let proof = prover.prove(pk, stdin).groth16().run().map_err(sdk_error)?;
+    let proof = prover
+        .prove(pk, stdin)
+        .groth16()
+        .run()
+        .map_err(|e| server_error(prover, e))?;
     let duration_secs = start.elapsed().as_secs_f64();
 
     // The proof must be of THIS job's input, which `verify` below cannot say: a valid proof of another
@@ -3465,7 +3596,11 @@ fn benchmark_program(
     let started = Instant::now();
     // At once into `keys`, which is released in a runtime however this ends. A local here would be
     // dropped outside one by a panic, panicking again while unwinding, which aborts.
-    keys.push(prover.setup(Elf::from(elf)).map_err(sdk_error)?);
+    keys.push(
+        prover
+            .setup(Elf::from(elf))
+            .map_err(|e| server_error(prover, e))?,
+    );
     let pk = keys.last().expect("just pushed");
     let setup_secs = started.elapsed().as_secs_f64();
 
@@ -3477,7 +3612,7 @@ fn benchmark_program(
         .prove(pk, stdin.clone())
         .compressed()
         .run()
-        .map_err(|e| sdk_error(e).context("prove failed"))?;
+        .map_err(|e| server_error(prover, e).context("prove failed"))?;
     let duration_secs = started.elapsed().as_secs_f64();
 
     // Verify the proof locally — catches GPU output corruption before polluting
@@ -3517,7 +3652,7 @@ fn benchmark_program(
                 }
             }
             Err(e) => {
-                let e = sdk_error(e);
+                let e = server_error(prover, e);
                 tracing::error!("{name}: Groth16 prove failed — not reporting a wrap time: {e}");
                 if e.is::<ServerLost>() {
                     *server_lost = Some(e);
@@ -5226,4 +5361,141 @@ mod shm_reaper_tests {
         assert!(!is_sp1_executor_runner_comm("zkminer-prove-s"));
         assert!(!is_sp1_executor_runner_comm(""));
     }
+}
+
+/// ZS2 on macOS: a sticky Metal device failure ends the worker (SEC1 S6), confirmed by a request no
+/// guest had a part in; and the macOS reaper, guard and footprint sampling are where the Linux ones
+/// are.
+#[cfg(all(test, target_os = "macos"))]
+mod macos_zs2_tests {
+    use super::{classify_probe_error, device_failure_confirmed, ServerProbe};
+
+    const STICKY: &str = "CudaClientError: Prover error: sp1-gpu (Metal): stream 3 command buffer \
+                          41 failed: Caused GPU Timeout Error";
+
+    #[test]
+    fn a_metal_error_is_a_device_failure_only_when_the_probe_agrees() {
+        let failed = || ServerProbe::DeviceFailed("sp1-gpu (Metal): kernel x raised".into());
+        assert_eq!(
+            device_failure_confirmed(STICKY, failed).as_deref(),
+            Some("sp1-gpu (Metal): kernel x raised")
+        );
+        // A guest that writes the words, on a healthy server: one probe, no restart.
+        assert_eq!(
+            device_failure_confirmed(STICKY, || ServerProbe::Healthy),
+            None
+        );
+        assert_eq!(
+            device_failure_confirmed(STICKY, || ServerProbe::Other("budget".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn errors_that_do_not_name_the_metal_runtime_never_probe() {
+        for text in [
+            "CudaClientError: Prover error: proving failed",
+            "CudaClientError: Server error: CUDA_ERROR_OUT_OF_MEMORY",
+            "sp1-gpu (CUDA): stream 3 failed",
+        ] {
+            assert_eq!(
+                device_failure_confirmed(text, || panic!("probed for {text:?}")),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn the_probe_reads_a_metal_error_or_a_lost_connection_as_failed() {
+        assert!(matches!(
+            classify_probe_error(STICKY),
+            ServerProbe::DeviceFailed(_)
+        ));
+        assert!(matches!(
+            classify_probe_error("CudaClientError: Failed to read the response: early eof"),
+            ServerProbe::DeviceFailed(_)
+        ));
+        assert!(matches!(
+            classify_probe_error("CudaClientError: Prover error: something else"),
+            ServerProbe::Other(_)
+        ));
+    }
+
+    /// Every request that reaches the server on a proving path goes through `server_error`, so
+    /// none can leave the worker holding a server with a failed device.
+    #[test]
+    fn every_server_request_on_the_proving_paths_is_checked_for_a_device_failure() {
+        let source = include_str!("main.rs");
+        for f in ["\nfn run_proof(", "\nfn benchmark_program("] {
+            let body = source.split_once(f).unwrap().1;
+            let body = &body[..body.find("\n}\n").unwrap()];
+            assert!(!body.contains("map_err(sdk_error)"), "{f}");
+            assert!(!body.contains("sdk_error(e)"), "{f}");
+            assert!(body.contains("server_error(prover, e)"), "{f}");
+        }
+    }
+
+    /// The macOS arms exist where the Linux ones run: the guard starts in `main` before anything
+    /// can start a server, the reaper has a macOS arm, and the execute is sampled.
+    #[test]
+    fn the_macos_arms_are_wired_in() {
+        let source = include_str!("main.rs");
+        let main_fn = source.split_once("\nfn main() {").unwrap().1;
+        let main_fn = &main_fn[..main_fn.find("\nfn ").unwrap()];
+        let guard = main_fn
+            .find("macos_procs::start_guard(")
+            .expect("main starts the guard");
+        let reap = main_fn
+            .find("reap_orphaned_gpu_servers(our_cuda_device, Duration::ZERO)")
+            .expect("main reaps");
+        assert!(guard < reap);
+        let reaper = source
+            .split_once("\nfn reap_orphaned_gpu_servers(")
+            .unwrap()
+            .1;
+        let reaper = &reaper[..reaper.find("\nfn ").unwrap()];
+        assert!(reaper.contains("macos_procs::reap_orphaned_servers("));
+        assert!(source.contains("macos_procs::with_peak_footprint_sampling(f)"));
+    }
+
+    /// The socket the macOS reaper removes is named as the SDK names it, for the Metal build's
+    /// name and the default one.
+    #[test]
+    fn the_metal_servers_socket_is_named_as_the_sdk_names_it() {
+        assert_eq!(
+            super::server_socket_path("sp1-gpu-server-metal", 0)
+                .unwrap()
+                .display()
+                .to_string(),
+            "/tmp/sp1-gpu-server-metal-0.sock"
+        );
+        assert_eq!(
+            super::server_socket_path("", 0)
+                .unwrap()
+                .display()
+                .to_string(),
+            "/tmp/sp1-cuda-0.sock"
+        );
+        assert_eq!(super::server_socket_path("../x", 0), None);
+        // The SDK's own rule, for the same names (its `socket_path` reads the variable).
+        let _env = crate::macos_zs2_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var("SP1_GPU_SERVER_NAME").ok();
+        for name in ["sp1-gpu-server-metal", "", "sp1-gpu-server"] {
+            std::env::set_var("SP1_GPU_SERVER_NAME", name);
+            assert_eq!(
+                super::server_socket_path(name, 0).unwrap(),
+                sp1_cuda::client::socket_path(0),
+                "{name:?}"
+            );
+        }
+        match saved {
+            Some(v) => std::env::set_var("SP1_GPU_SERVER_NAME", v),
+            None => std::env::remove_var("SP1_GPU_SERVER_NAME"),
+        }
+    }
+
+    /// Serialises the tests here that set process environment variables.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 }
