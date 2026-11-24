@@ -390,6 +390,8 @@ mod bundled_server;
 mod confinement;
 #[cfg(target_os = "macos")]
 mod macos_procs;
+#[cfg(target_os = "macos")]
+mod metal_device;
 #[cfg(target_os = "linux")]
 mod runner;
 mod warmup;
@@ -943,7 +945,21 @@ fn server_needs_no_download() -> std::result::Result<(), String> {
                 server.display()
             )),
         },
-        #[cfg(not(target_os = "linux"))]
+        // On a Mac, that it is the Metal build, likewise (SP1 Metal port ZS1).
+        #[cfg(target_os = "macos")]
+        _ => match server_capability(&server, PROBE_TIMEOUT) {
+            Capability::Present => Ok(()),
+            Capability::Absent(why) => Err(format!(
+                "{}: {why}",
+                zkminer_prover_protocol::types::WORKER_DECLINED
+            )),
+            Capability::Unknown(why) => Err(format!(
+                "could not tell whether {} is the Metal build of sp1-gpu-server ({why}), so this \
+                 worker starts no server",
+                server.display()
+            )),
+        },
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         _ => Ok(()),
     }
 }
@@ -1597,6 +1613,18 @@ fn sp1_usability() -> Result<(), String> {
     // the kernel driver's own /proc entries agree.
     // An AMD or Intel card's build of the server (`SP1_GPU_SERVER_NAME`) has its own pins and needs no
     // NVIDIA GPU; its --version is still checked below.
+    //
+    // On a Mac the worker drives the Apple GPU through the Metal build of the server instead (SP1
+    // Metal port ZS1, Z2): an Apple Silicon Mac and that build, or a decline that says why.
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(why) = metal_device::server_refusal(&warmup::server_name()) {
+            return Err(why);
+        }
+        if let Err(why) = metal_device::support() {
+            return Err(why.clone());
+        }
+    }
     let (gpu_available, _) = detect_gpu();
     if warmup::drives_cuda() && !gpu_available && !nvidia_gpu_in_proc() {
         return Err(
@@ -1658,7 +1686,26 @@ fn sp1_usability() -> Result<(), String> {
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        // On a Mac: that it is the Metal build (SP1 Metal port V0's `--capabilities`).
+        #[cfg(target_os = "macos")]
+        Outcome::Ran { success: true, .. } => {
+            let timeout = PROBE_TIMEOUT
+                .saturating_sub(probed.elapsed())
+                .max(Duration::from_secs(1));
+            match server_capability(&server, timeout) {
+                Capability::Present => Ok(()),
+                Capability::Absent(why) => Err(why),
+                Capability::Unknown(why) => {
+                    tracing::warn!(
+                        "could not tell whether {} is the Metal build of sp1-gpu-server ({why}); \
+                         leaving SP1 advertised, and checking again before its server starts",
+                        server.display()
+                    );
+                    Ok(())
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         Outcome::Ran { success: true, .. } => {
             let _ = probed;
             Ok(())
@@ -1749,9 +1796,11 @@ fn sp1_usability() -> Result<(), String> {
 /// names in `/dev/shm`. The confinement gives no SP1 process `/dev/shm`, so a server without it
 /// fails every proof, after the job is claimed. A server built before the flag reports the same
 /// `--version` and refuses `--capabilities`.
+#[cfg(target_os = "linux")]
 const SERVER_CAPABILITY: &str = "fd-shared-memory";
 
-/// Whether the server has [`SERVER_CAPABILITY`].
+/// Whether the server has [`SERVER_CAPABILITY`] (on a Mac: `metal_device::SERVER_CAPABILITIES`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, PartialEq)]
 enum Capability {
     Present,
@@ -1773,6 +1822,7 @@ fn server_capability(server: &std::path::Path, timeout: Duration) -> Capability 
 }
 
 /// [`server_capability`]'s verdict on what the probe gave.
+#[cfg(target_os = "linux")]
 fn capability_of(server: &std::path::Path, outcome: Outcome, stdout: &str) -> Capability {
     let lacks = |detail: String| {
         Capability::Absent(format!(
@@ -1789,6 +1839,54 @@ fn capability_of(server: &std::path::Path, outcome: Outcome, stdout: &str) -> Ca
             } else {
                 lacks(format!(
                     "its --capabilities do not include {SERVER_CAPABILITY}"
+                ))
+            }
+        }
+        Outcome::Ran { stderr, .. } => lacks(format!(
+            "it is older than --capabilities ({})",
+            stderr.lines().next().unwrap_or("").trim()
+        )),
+        Outcome::SpawnFailed {
+            err,
+            transient: false,
+        } => lacks(format!("it cannot be run ({err})")),
+        Outcome::SpawnFailed { err, .. } => Capability::Unknown(err.to_string()),
+        Outcome::TimedOut { .. } => Capability::Unknown("--capabilities timed out".to_string()),
+        Outcome::Unsettled(e) => Capability::Unknown(e.to_string()),
+    }
+}
+
+/// Runs `server --capabilities`, bounded by `timeout`, and checks it is the Metal build: it lists
+/// every one of `metal_device::SERVER_CAPABILITIES` (SP1 Metal port V0, ZS1).
+#[cfg(target_os = "macos")]
+fn server_capability(server: &std::path::Path, timeout: Duration) -> Capability {
+    let (outcome, stdout) = proc::output_with_timeout_capturing_stdout(
+        std::process::Command::new(server).arg("--capabilities"),
+        timeout,
+        PROBE_STDERR_CAP,
+    );
+    metal_capability_of(server, outcome, &stdout)
+}
+
+/// The macOS [`server_capability`]'s verdict on what the probe gave.
+#[cfg(target_os = "macos")]
+fn metal_capability_of(server: &std::path::Path, outcome: Outcome, stdout: &str) -> Capability {
+    let lacks = |detail: String| {
+        Capability::Absent(format!(
+            "{} is not the Metal build of sp1-gpu-server, which is the only one that runs on a \
+             Mac: {detail}. Install the sp1-gpu-server-metal this release ships",
+            server.display()
+        ))
+    };
+    match outcome {
+        Outcome::Ran { success: true, .. } => {
+            let missing = metal_device::missing_capabilities(stdout);
+            if missing.is_empty() {
+                Capability::Present
+            } else {
+                lacks(format!(
+                    "its --capabilities do not include {}",
+                    missing.join(", ")
                 ))
             }
         }
@@ -2747,6 +2845,12 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
 }
 
 fn detect_gpu() -> (bool, Option<String>) {
+    // A Mac has no nvidia-smi to ask: its one GPU is the Apple GPU, which the Metal build of the
+    // server drives (SP1 Metal port ZS1). An unsupported Mac reports none; `metal_device` says why.
+    #[cfg(target_os = "macos")]
+    if let Ok(gpu) = metal_device::support() {
+        return (true, Some(gpu.name.clone()));
+    }
     // Bounded, because this is the OTHER fork inside the Hello handshake and the one most
     // likely to hang: `nvidia-smi` blocks in the driver after an Xid, a bus fall-off or an
     // ECC remap. Bounding the `sp1-gpu-server` probe while leaving this unbounded would have
@@ -4282,6 +4386,147 @@ mod usability_tests {
 }
 
 /// What the worker asks of its server and of its own executor before it offers SP1.
+/// The macOS device and server checks (SP1 Metal port ZS1, Z2).
+#[cfg(all(test, target_os = "macos"))]
+mod metal_capability_tests {
+    use super::{metal_capability_of, server_capability, Capability, Outcome};
+    use std::path::Path;
+    use std::time::Duration;
+
+    fn ran(success: bool, stderr: &str) -> Outcome {
+        Outcome::Ran {
+            success,
+            stderr: stderr.to_string(),
+        }
+    }
+
+    /// What the V0 server prints for `--capabilities`.
+    const METAL_LISTING: &str =
+        "backend=metal\nexecutor=portable\ncommit=c268e0b452b59ed6e457fddfdde995e15ef35fc6\n";
+
+    #[test]
+    fn only_the_metal_build_passes() {
+        let server = Path::new("/x/sp1-gpu-server-metal");
+        assert_eq!(
+            metal_capability_of(server, ran(true, ""), METAL_LISTING),
+            Capability::Present
+        );
+        // A CUDA build (its own list), a half list, nothing, a version.
+        for stdout in [
+            "fd-shared-memory\ncommit=abc\n",
+            "backend=metal\n",
+            "executor=portable\n",
+            "",
+            "6.8.1\n",
+        ] {
+            match metal_capability_of(server, ran(true, ""), stdout) {
+                Capability::Absent(why) => {
+                    assert!(why.contains("not the Metal build"), "{why}")
+                }
+                other => panic!("{stdout:?} is not refused: {other:?}"),
+            }
+        }
+        let old = "error: unexpected argument '--capabilities' found";
+        match metal_capability_of(server, ran(false, old), "") {
+            Capability::Absent(why) => assert!(why.contains("older"), "{why}"),
+            other => panic!("an old server is not refused: {other:?}"),
+        }
+        // A server that prints the list but fails is not trusted with it either.
+        assert!(matches!(
+            metal_capability_of(server, ran(false, ""), METAL_LISTING),
+            Capability::Absent(_)
+        ));
+        let not_exec = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            metal_capability_of(
+                server,
+                Outcome::SpawnFailed {
+                    err: not_exec,
+                    transient: false
+                },
+                ""
+            ),
+            Capability::Absent(_)
+        ));
+        let busy = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+        assert!(matches!(
+            metal_capability_of(
+                server,
+                Outcome::SpawnFailed {
+                    err: busy,
+                    transient: true
+                },
+                ""
+            ),
+            Capability::Unknown(_)
+        ));
+        assert!(matches!(
+            metal_capability_of(
+                server,
+                Outcome::TimedOut {
+                    stderr: String::new()
+                },
+                ""
+            ),
+            Capability::Unknown(_)
+        ));
+    }
+
+    /// The probe runs the binary: a stand-in server that prints V0's list passes, one that prints a
+    /// CUDA build's list does not.
+    #[test]
+    fn the_probe_runs_the_server() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::warmup::TestDir::new();
+        let stand_in = |name: &str, listing: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = --capabilities ] && printf '{}' && exit 0\nexit 2\n",
+                    listing.replace('\n', "\\n")
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let metal = stand_in("sp1-gpu-server-metal", METAL_LISTING);
+        assert_eq!(
+            server_capability(&metal, Duration::from_secs(5)),
+            Capability::Present
+        );
+        let cuda = stand_in("sp1-gpu-server", "fd-shared-memory\ncommit=abc\n");
+        assert!(matches!(
+            server_capability(&cuda, Duration::from_secs(5)),
+            Capability::Absent(_)
+        ));
+    }
+
+    /// The real Metal server (SP1 Metal port V0), named by `ZKMINER_SP1_METAL_SERVER`. `--capabilities`
+    /// touches no GPU. Run by hand:
+    /// `ZKMINER_SP1_METAL_SERVER=<path> cargo test -p zkminer-prove-sp1 real_metal_server -- --ignored`.
+    #[test]
+    #[ignore]
+    fn the_real_metal_server_passes() {
+        let server = std::env::var("ZKMINER_SP1_METAL_SERVER")
+            .expect("ZKMINER_SP1_METAL_SERVER names the built sp1-gpu-server-metal");
+        assert_eq!(
+            server_capability(Path::new(&server), Duration::from_secs(10)),
+            Capability::Present
+        );
+        // And it is the version this worker's SDK wants, so nothing would download another.
+        let out = std::process::Command::new(&server)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            sp1_primitives::SP1_CRATE_VERSION
+        );
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod capability_tests {
     use super::{capability_of, Capability, Outcome};
