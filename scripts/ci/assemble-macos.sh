@@ -8,16 +8,24 @@
 # - zkminer-<version>-macos-arm64.tar.gz, which unpacks into zkminer-<version>-macos-arm64/:
 #     zkminer                            the CLI
 #     provers/zkminer-prove-risc0-metal  the Metal worker
+#     provers/zkminer-prove-sp1          with KIT_SP1=1: the SP1 worker (SP1 on Metal, off by default:
+#                                        kill switch KS1, ZKMINER_SP1_METAL)
+#     provers/sp1-gpu-server-metal       with KIT_SP1=1: its Metal sp1-gpu-server (hemilabs/sp1)
 #     metal-aot/                         the offline (AOT) Metal archive set of that worker, for the GPU
 #                                        families in AOT_ARCHES (manifest.jsonl, SHA256SUMS, WORKER)
 #     install.sh                         installs into ~/.zkminer (packaging/macos/install.sh)
 #     tools/                             install-metal-aot.sh and build-metal-aot.sh (scripts/mac),
-#                                        macos-smoke.sh (scripts/ci: launch, device probe, one proof)
-#     README.md                          packaging/macos/README.md
+#                                        macos-smoke.sh (scripts/ci: launch, device probe, one proof);
+#                                        with KIT_SP1=1 also sp1-groth16.sh and sp1-groth16.sha256
+#                                        (scripts/mac: SP1's Groth16 circuit, pinned file by file)
+#     README.md                          packaging/macos/README.md, its <!-- kit:sp1 --> or
+#                                        <!-- kit:no-sp1 --> blocks kept as the kit has SP1 or not
 #     LICENSE, BUILDINFO                 what was built from what, and what install.sh checks
 #     SHA256SUMS                         over every file above
 # - SHA256SUMS over the tarball.
-# The risc0-groth16 component (2.4 GB) is never in the kit: the worker downloads it, pinned by its
+# The risc0-groth16 component (2.4 GB) and SP1's Groth16 circuit (8.4 GB) are never in the kit
+# (install.sh --with-sp1-groth16 or the SP1 worker's warm-up fetch the latter). The risc0 worker
+# downloads its component, pinned by its
 # SHA-256, at its first warm-up (install.sh --with-groth16 fetches it ahead). The kit is unsigned
 # (no Developer ID, not notarized): install.sh clears com.apple.quarantine from what it installs.
 # check-macos-release.sh checks the tarball at the end (Mach-O libraries, minimum macOS, metallib
@@ -52,6 +60,16 @@
 # - AOT_SRC              a prebuilt set for exactly this worker instead of building one (e.g. made on a
 #                        Mac with a GPU when the build host has none; the digests are checked)
 # - RISC0_SRC            passed to Makefile.mac (default git: the hemilabs/risc0 rev Cargo.toml pins)
+# - KIT_SP1              1: build (Makefile.mac mac-build-sp1) and ship the SP1 worker and its Metal
+#                        server (SP1 Metal port ZS6); 0 (default): the RISC Zero kit as before, so
+#                        CI's macOS build, which has no SP1 checkout and no Go, is unchanged (ZS7
+#                        moves CI). SP1 on Metal in the kit is off until the miner is told otherwise
+#                        (kill switch KS1, owner decision D5): the worker must carry the switch.
+#                        Makefile.mac reads SP1_SRC (auto: local when SP1_DIR holds a checkout),
+#                        SP1_DIR (default <repo>/../deps/sp1-metal), SP1_TARGET_DIR,
+#                        SP1_SERVER_TARGET_DIR and SP1_ALLOW_DIRTY from the environment; they also
+#                        tell this script where the binaries are. The kit's minimum macOS reaches
+#                        the SP1 builds as ZKMINER_MACOS_MIN.
 # - ZKMINER_VERSION      default [workspace.package].version of Cargo.toml
 # - ASSEMBLE_SKIP_BUILD=1  package target/release as it is (it must have been built by this script's
 #                        settings, which the checks verify)
@@ -87,6 +105,13 @@ risc0_src=${RISC0_SRC:-git}
 name=zkminer-$version-macos-arm64
 worker=$repo/target/release/zkminer-prove-risc0-metal
 cli=$repo/target/release/zkminer
+kit_sp1=${KIT_SP1:-0}
+case "$kit_sp1" in 0|1) ;; *) die "KIT_SP1 must be 0 or 1 (got '$kit_sp1')" ;; esac
+sp1_dir=${SP1_DIR:-$(dirname "$repo")/deps/sp1-metal}
+sp1_worker=${SP1_TARGET_DIR:-$repo/target/sp1}/release/zkminer-prove-sp1
+sp1_server=${SP1_SERVER_TARGET_DIR:-$repo/target/sp1-server}/release/sp1-gpu-server
+sp1_bins=()
+[ "$kit_sp1" = 0 ] || sp1_bins=("$sp1_worker" "$sp1_server")
 
 # Makefile.mac sources env.sh (the Metal toolchain on PATH) in every recipe, and env.sh sets METAL_TC,
 # which would replace the compiler chosen below: source it here, once, and tell make there is none.
@@ -156,18 +181,27 @@ trap 'rm -rf "$work"' EXIT
 echo "== build (Makefile.mac, RISC0_SRC=$risc0_src)"
 if [ "${ASSEMBLE_SKIP_BUILD:-0}" != 1 ]; then
   mk mac-build-worker
+  if [ "$kit_sp1" = 1 ]; then
+    echo "== build the SP1 worker and server (Makefile.mac mac-build-sp1, SP1_DIR=$sp1_dir)"
+    ZKMINER_MACOS_MIN=$macos_min mk SP1_DIR="$sp1_dir" \
+      SP1_TARGET_DIR="$(dirname "$(dirname "$sp1_worker")")" SP1_SERVER_TARGET_DIR="$(dirname "$(dirname "$sp1_server")")" \
+      mac-build-sp1
+  fi
 fi
 [ -x "$worker" ] && [ -x "$cli" ] || die "missing $worker or $cli"
+for f in ${sp1_bins[@]+"${sp1_bins[@]}"}; do
+  [ -x "$f" ] || die "missing $f (KIT_SP1=1: make -f Makefile.mac mac-build-sp1, or this script without ASSEMBLE_SKIP_BUILD=1)"
+done
 
 # The build's minimum macOS: LC_BUILD_VERSION of both binaries and the target OS of every metallib
 # the worker embeds; a Mac must satisfy both (dyld refuses an older macOS than minos, Metal a library
 # for a newer macOS than the Mac's). check-macos-release.sh repeats this on the tarball.
 if [ "$macos_min" != sdk ]; then
-  "$ci/check-macos-release.sh" --binaries "$macos_min" "$worker" "$cli" \
+  "$ci/check-macos-release.sh" --binaries "$macos_min" "$worker" "$cli" ${sp1_bins[@]+"${sp1_bins[@]}"} \
     || die "the build is not for macOS $macos_min (ASSEMBLE_SKIP_BUILD=1 with a build of other settings?)"
   bin_minos=$macos_min metal_target=$macos_min
 else
-  read -r bin_minos metal_target < <("$ci/check-macos-release.sh" --requirements "$worker" "$cli") \
+  read -r bin_minos metal_target < <("$ci/check-macos-release.sh" --requirements "$worker" "$cli" ${sp1_bins[@]+"${sp1_bins[@]}"}) \
     || die "cannot read the build's minos and metallib target"
   [ "$metal_target" != none ] || die "$worker embeds no metallib"
 fi
@@ -177,8 +211,10 @@ echo "== minimum macOS $expect_os (binaries: minos $bin_minos; Metal libraries: 
 # The compiler that built the metallibs, as their AIR names it (not as the compiler on PATH says: a
 # build reused from another compiler would be mislabelled). One compiler, the wrapped one (when this
 # script chose it), and the validated one unless METAL_COMPILER_UNVALIDATED=1.
-metal_version=$("$ci/check-macos-release.sh" --compilers "$worker") || die "cannot read the compiler of $worker's metallibs: $metal_version"
-[ "$(grep -c . <<<"$metal_version")" = 1 ] || die "$worker embeds metallibs of more than one compiler: $(echo $metal_version)"
+# The SP1 server's metallib too: one compiler for every GPU kernel in the kit.
+kernels=("$worker"); [ "$kit_sp1" = 0 ] || kernels+=("$sp1_server")
+metal_version=$("$ci/check-macos-release.sh" --compilers "${kernels[@]}") || die "cannot read the compiler of the metallibs in ${kernels[*]}: $metal_version"
+[ "$(grep -c . <<<"$metal_version")" = 1 ] || die "${kernels[*]} embed metallibs of more than one compiler: $(echo $metal_version)"
 if [ -n "${real_metal:-}" ]; then
   want=$("$real_metal" --version 2>/dev/null | head -1)
   [ "$metal_version" = "$want" ] || die "$worker's metallibs were built by '$metal_version', not by $real_metal ('$want'): a stale build (cargo clean -p the kernel crates, or a fresh target dir)"
@@ -191,6 +227,51 @@ if [ "$metal_version" != "$VALIDATED_METAL_COMPILER" ]; then
   metal_validated=no
 fi
 echo "== Metal compiler: $metal_version"
+
+# SP1 (KIT_SP1=1): a worker and a server from one SP1 tree (Makefile.mac's .sp1-commit stamps, the
+# server's own commit=), the server the SDK accepts (--version = Cargo.lock's sp1-sdk) and a Metal
+# build, a worker with the kill switch (KS1: without it SP1 on Metal would be on in the kit, against
+# owner decision D5), and the pins of the Groth16 circuit this SP1 tree uses.
+if [ "$kit_sp1" = 1 ]; then
+  sp1_tag=$(cat "$sp1_worker.sp1-commit" 2>/dev/null || true)
+  sp1_server_tag=$(cat "$sp1_server.sp1-commit" 2>/dev/null || true)
+  [ -n "$sp1_tag" ] || die "$sp1_worker has no .sp1-commit stamp (Makefile.mac mac-build-sp1-worker writes it after its checks)"
+  [ "$sp1_tag" = "$sp1_server_tag" ] || die "the SP1 worker's SDK is from hemilabs/sp1 '$sp1_tag', the server from '$sp1_server_tag': not one tree"
+  sp1_commit=${sp1_tag%%+*}
+  [[ "$sp1_commit" =~ ^[0-9a-f]{40}$ ]] || die "the SP1 stamp '$sp1_tag' names no commit"
+  sp1_dirty=no
+  if [ "$sp1_tag" != "$sp1_commit" ]; then
+    [ "${SP1_ALLOW_DIRTY:-0}" = 1 ] || die "the SP1 worker and server were built from uncommitted SP1 changes ($sp1_tag); SP1_ALLOW_DIRTY=1 packages them anyway"
+    sp1_dirty=yes
+  fi
+  caps=$("$sp1_server" --capabilities) || die "$sp1_server --capabilities failed"
+  grep -qx 'backend=metal' <<<"$caps" || die "$sp1_server is not a Metal build (--capabilities: $(echo $caps))"
+  [ "$(sed -n 's/^commit=//p' <<<"$caps")" = "$sp1_commit" ] || die "$sp1_server names commit '$(sed -n 's/^commit=//p' <<<"$caps")', its stamp $sp1_commit"
+  sp1_sdk=$(awk '$0 == "name = \"sp1-sdk\"" { getline; gsub(/"/, "", $3); print $3; exit }' "$repo/Cargo.lock")
+  sp1_server_version=$("$sp1_server" --version) || die "$sp1_server --version failed"
+  [ -n "$sp1_sdk" ] && [ "$sp1_server_version" = "$sp1_sdk" ] || die "$sp1_server --version says '$sp1_server_version', Cargo.lock's sp1-sdk is '$sp1_sdk': the worker's SDK would refuse it"
+  LC_ALL=C grep -aqF ZKMINER_SP1_METAL "$sp1_worker" \
+    || die "$sp1_worker has no SP1-on-Metal kill switch (ZKMINER_SP1_METAL, item KS1): in the kit SP1 on Metal would be on by default"
+  # The circuit: the version and the verifying key of this SP1 tree, and the pins of that version.
+  [ -f "$sp1_dir/SP1_CIRCUIT_VERSION" ] || die "no $sp1_dir/SP1_CIRCUIT_VERSION (SP1_DIR must be the tree the SP1 binaries were built from)"
+  if git -C "$sp1_dir" rev-parse HEAD > /dev/null 2>&1; then
+    [ "$(git -C "$sp1_dir" rev-parse HEAD)" = "$sp1_commit" ] || die "$sp1_dir is at $(git -C "$sp1_dir" rev-parse HEAD), the SP1 binaries were built at $sp1_commit"
+  fi
+  sp1_circuit=$(tr -d ' \n' < "$sp1_dir/SP1_CIRCUIT_VERSION")
+  sp1_pins=$repo/scripts/mac/sp1-groth16-$sp1_circuit.sha256
+  [ -f "$sp1_pins" ] || die "no $sp1_pins: hash SP1's Groth16 circuit $sp1_circuit file by file (as scripts/mac/sp1-groth16-v6.1.0.sha256 was) before packaging it"
+  vk=$sp1_dir/crates/verifier/vk-artifacts/groth16_vk.bin
+  [ -f "$vk" ] && [ "$(shasum -a 256 "$vk" | cut -d' ' -f1)" = "$(awk '$2 == "groth16_vk.bin" { print $1 }' "$sp1_pins")" ] \
+    || die "$sp1_pins does not pin the Groth16 verifying key SP1's verifier embeds ($vk)"
+  sp1_url_base=https://sp1-circuits.s3-us-east-2.amazonaws.com
+  LC_ALL=C grep -aqF "$sp1_url_base" "$sp1_worker" || die "$sp1_worker does not name $sp1_url_base (another SDK?)"
+  # Makefile.mac's SP1_SRC=auto: local when SP1_DIR holds a checkout.
+  sp1_src=${SP1_SRC:-auto}
+  if [ "$sp1_src" = auto ]; then
+    [ -f "$sp1_dir/crates/sdk/Cargo.toml" ] && sp1_src=local || sp1_src=git
+  fi
+  echo "== SP1: hemilabs/sp1 $sp1_tag ($sp1_src), sp1-gpu-server $sp1_server_version (Metal), circuit $sp1_circuit"
+fi
 if [ "${ASSEMBLE_BUILD_ONLY:-0}" = 1 ]; then
   echo "== ASSEMBLE_BUILD_ONLY=1: built and checked; no archives, no kit"
   exit 0
@@ -243,9 +324,24 @@ cp "$cli" "$kit/zkminer"
 cp "$worker" "$kit/provers/"
 cp -R "$aot" "$kit/metal-aot"
 cp "$repo/packaging/macos/install.sh" "$kit/install.sh"
-cp "$repo/packaging/macos/README.md" "$kit/README.md"
+# The README's SP1 and no-SP1 blocks (marker lines of their own): the kit's kind stays, the other
+# goes, and so do the markers. A marker out of place stops the kit (check-macos-kit.py rechecks).
+readme_kind=$([ "$kit_sp1" = 1 ] && echo sp1 || echo no-sp1)
+awk -v keep="$readme_kind" '
+  /^<!-- kit:(sp1|no-sp1) -->$/ { if (blk != "") bad = 1; blk = $0; sub(/^<!-- kit:/, "", blk); sub(/ -->$/, "", blk); next }
+  /^<!-- \/kit:(sp1|no-sp1) -->$/ { t = $0; sub(/^<!-- \/kit:/, "", t); sub(/ -->$/, "", t); if (t != blk) bad = 1; blk = ""; next }
+  /<!-- \/?kit:/ { bad = 1 }
+  blk == "" || blk == keep { print }
+  END { if (bad || blk != "") exit 1 }' "$repo/packaging/macos/README.md" > "$kit/README.md" \
+  || die "packaging/macos/README.md: its <!-- kit:sp1 --> / <!-- kit:no-sp1 --> blocks do not nest (each opens and closes on a line of its own)"
 cp "$repo/scripts/mac/install-metal-aot.sh" "$repo/scripts/mac/build-metal-aot.sh" "$kit/tools/"
 cp "$repo/scripts/ci/macos-smoke.sh" "$kit/tools/"
+if [ "$kit_sp1" = 1 ]; then
+  cp "$sp1_worker" "$kit/provers/zkminer-prove-sp1"
+  cp "$sp1_server" "$kit/provers/sp1-gpu-server-metal"
+  cp "$repo/scripts/mac/sp1-groth16.sh" "$kit/tools/"
+  cp "$sp1_pins" "$kit/tools/sp1-groth16.sha256"
+fi
 cp "$repo/LICENSE" "$kit/LICENSE"
 
 # The Groth16 component the worker downloads (crates/zkminer-prove-risc0/src/groth16_component.rs),
@@ -285,6 +381,23 @@ groth16_version=$g16_version
 groth16_sha256=$g16_sha
 groth16_url=$g16_url
 EOF
+if [ "$kit_sp1" = 1 ]; then
+  cat >> "$kit/BUILDINFO" <<EOF
+sp1=yes
+sp1_rev=$sp1_commit
+sp1_rev_dirty=$sp1_dirty
+sp1_tree=$sp1_tag
+sp1_src=$sp1_src
+sp1_sdk_version=$sp1_sdk
+sp1_server=sp1-gpu-server $sp1_server_version, backend=metal
+sp1_metal_default=off
+sp1_aot=none
+sp1_circuit_version=$sp1_circuit
+sp1_groth16_url=$sp1_url_base/$sp1_circuit-groth16.tar.gz
+EOF
+else
+  echo "sp1=no" >> "$kit/BUILDINFO"
+fi
 cat "$kit/BUILDINFO"
 
 # Modes as a release ships them, a fixed mtime (the commit's), and no macOS metadata in the tarball
@@ -293,6 +406,7 @@ cat "$kit/BUILDINFO"
 find "$kit" -type d -exec chmod 0755 {} +
 find "$kit" -type f -exec chmod 0644 {} +
 chmod 0755 "$kit/zkminer" "$kit/provers/zkminer-prove-risc0-metal" "$kit/install.sh" "$kit/tools/"*.sh
+[ "$kit_sp1" = 0 ] || chmod 0755 "$kit/provers/zkminer-prove-sp1" "$kit/provers/sp1-gpu-server-metal"
 xattr -cr "$kit" 2>/dev/null || true
 (cd "$kit" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$f"; done > SHA256SUMS)
 chmod 0644 "$kit/SHA256SUMS"

@@ -3,7 +3,7 @@
 # supports before tagging, and in CI's metal-probe job.
 #
 #   macos-smoke.sh [--worker PATH] [--cli PATH] [--prefix DIR] [--receipt-dir DIR] [--try-paravirtual]
-#                  [--no-proof]
+#                  [--no-proof] [--sp1] [--sp1-worker PATH]
 #
 #   In a downloaded kit, run it after ./install.sh --with-groth16:  tools/macos-smoke.sh
 #
@@ -16,6 +16,15 @@
 #                       risc0's tools/stock_verify31; STOCK_VERIFY=<its binary> runs it here)
 #   --try-paravirtual   also prove on a paravirtual (virtual machine) Metal device
 #   --no-proof          launch checks and device probe only
+#   --sp1               also SP1 on Metal (a kit with SP1; SP1 Metal port ZS6): its launch checks,
+#                       then, after the RISC Zero proof, the SP1 worker's own benchmark with SP1
+#                       turned on for that run (ZKMINER_SP1_METAL=1): every SP1 benchmark program
+#                       proved and verified on the GPU. Needs 24 GB of RAM or more, SP1's Groth16
+#                       circuit (install.sh --with-sp1-groth16) and no other heavy GPU work
+#                       meanwhile (stop zkminer run first)
+#   --sp1-worker PATH   the SP1 worker (default: as for --worker, zkminer-prove-sp1); the server it
+#                       runs is ~/.sp1/bin/sp1-gpu-server-metal, which the worker first replaces with
+#                       the sp1-gpu-server-metal beside it when they differ
 #
 # Steps:
 #   1. launch: `zkminer --help` and `worker --metal-arch` start (dyld: missing libraries or symbols, a
@@ -27,6 +36,12 @@
 #      lift and join, Groth16 wrap, then the worker verifies the Groth16 receipt). The first run on a
 #      Mac compiles the GPU pipelines unless the kit's offline archives cover this Mac (about a
 #      minute on an M5 Max, longer on smaller Macs); the risc0-groth16 component must be installed (install.sh --with-groth16).
+#   4. (--sp1) SP1: the server's --version and --capabilities (backend=metal) and the worker's start
+#      (--export-guest of no guest: it answers before it does anything) in step 1; after step 3, the
+#      stripped Groth16 circuit (built once, as the worker's warm-up does), then
+#      ZKMINER_SP1_METAL=1 zkminer-prove-sp1 --benchmark: exit 0 and no FAILED row.
+#   Whenever an SP1 worker is installed (or --sp1), its server copies are checked for the quarantine
+#   flag too (exit 8): macOS kills a quarantined sp1-gpu-server-metal at its start, with no message.
 #
 # Exit status:
 #   0  launched, an Apple Silicon GPU, the proof verified
@@ -36,9 +51,11 @@
 #   4  a paravirtual (virtual machine) or otherwise non-Apple-Silicon Metal device: launch and probe
 #      passed; the proof was skipped (or, with --try-paravirtual, its result is informational). GPU
 #      results from such a device say nothing about a real Mac.
-#   5  the worker refuses this Mac (e.g. less than 12 GiB of RAM): launch and probe passed, no proof
+#   5  the worker refuses this Mac (e.g. less than 12 GiB of RAM; with --sp1, less than 24 GiB for
+#      SP1): launch and probe passed, no proof (no SP1 proof)
 #   6  a binary did not launch (dyld, signature, minimum macOS): a blocker for this macOS release
-#   7  the risc0-groth16 component is missing (install.sh --with-groth16)
+#   7  the risc0-groth16 component is missing (install.sh --with-groth16); with --sp1, or SP1's
+#      Groth16 circuit (install.sh --with-sp1-groth16)
 #   8  the chosen worker or CLI is quarantined (com.apple.quarantine, set on every file of a kit
 #      downloaded with a browser; macOS kills such an unsigned binary): nothing was launched. Run the
 #      kit's ./install.sh (it clears the flag on the installed copies) and run this script again, or
@@ -50,7 +67,7 @@
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 worker= cli= receipts= try_pv=0 proof=1 prefix=$HOME/.zkminer
-worker_given=0 cli_given=0
+worker_given=0 cli_given=0 sp1=0 sp1_worker='' sp1_worker_given=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --worker) worker=${2:?}; worker_given=1; shift ;;
@@ -59,6 +76,8 @@ while [ $# -gt 0 ]; do
     --receipt-dir) receipts=${2:?}; shift ;;
     --try-paravirtual) try_pv=1 ;;
     --no-proof) proof=0 ;;
+    --sp1) sp1=1 ;;
+    --sp1-worker) sp1_worker=${2:?}; sp1_worker_given=1; sp1=1; shift ;;
     -h|--help) sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
     *) echo "macos-smoke.sh: unknown option $1 (--help)" >&2; exit 2 ;;
   esac
@@ -83,21 +102,40 @@ done
 [ -n "$cli" ] || cli=$(pick "$kit_cli" "$prefix/zkminer" "$here/../../target/release/zkminer")
 [ -n "$worker" ] && [ -x "$worker" ] || { echo "macos-smoke.sh: no worker found (--worker)" >&2; exit 2; }
 [ -n "$cli" ] && [ -x "$cli" ] || { echo "macos-smoke.sh: no zkminer CLI found (--cli)" >&2; exit 2; }
+# SP1: the worker the same way; its server is the one beside it, which the worker installs as
+# ~/.sp1/bin/sp1-gpu-server-metal (bundled_server.rs) and then runs from there.
+kit_sp1_worker=
+[ -n "$kit_worker" ] && [ -x "$(dirname "$kit_worker")/zkminer-prove-sp1" ] && kit_sp1_worker=$(dirname "$kit_worker")/zkminer-prove-sp1
+[ -n "$sp1_worker" ] || sp1_worker=$(pick "$kit_sp1_worker" "$prefix/provers/zkminer-prove-sp1" "$here/../../target/sp1/release/zkminer-prove-sp1")
+sp1_home_server=$HOME/.sp1/bin/sp1-gpu-server-metal
+sp1_check=$sp1
+[ -x "$prefix/provers/zkminer-prove-sp1" ] && sp1_check=1
+if [ $sp1 = 1 ]; then
+  [ -n "$sp1_worker" ] && [ -x "$sp1_worker" ] || { echo "macos-smoke.sh: --sp1: no SP1 worker found (--sp1-worker; a kit with SP1 installs provers/zkminer-prove-sp1)" >&2; exit 2; }
+  [ -x "$(dirname "$sp1_worker")/sp1-gpu-server-metal" ] || [ -x "$sp1_home_server" ] \
+    || { echo "macos-smoke.sh: --sp1: no sp1-gpu-server-metal beside $sp1_worker nor in $(dirname "$sp1_home_server")" >&2; exit 2; }
+fi
 log=$(mktemp -d "${TMPDIR:-/tmp}/zkminer-smoke.XXXXXX")
 stamp=$log/.start; : > "$stamp"
 say() { printf '%s\n' "$*"; }
 crashes() {
   local d
   for d in "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports; do
-    [ -d "$d" ] && find "$d" -newer "$stamp" -type f \( -name 'zkminer*' -o -name '*prove-risc0*' -o -name 'osascript*' \) 2>/dev/null
+    [ -d "$d" ] && find "$d" -newer "$stamp" -type f \( -name 'zkminer*' -o -name '*prove-risc0*' -o -name '*prove-sp1*' -o -name 'sp1-gpu-server*' -o -name 'osascript*' \) 2>/dev/null
   done
 }
 say "== macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m), $(( $(sysctl -n hw.memsize) >> 30 )) GiB RAM, $(sysctl -n hw.ncpu) CPUs"
 say "   model $(sysctl -n hw.model 2>/dev/null), chip $(sysctl -n machdep.cpu.brand_string 2>/dev/null)"
 say "   worker $worker"
 say "   cli    $cli"
+say "   sp1    ${sp1_worker:-none}$([ $sp1 = 1 ] || echo ' (not tested; --sp1 tests it)')"
 q=
 for f in "$cli" "$worker"; do quarantined "$f" && q="$q $f"; done
+if [ $sp1_check = 1 ]; then
+  for f in ${sp1_worker:+"$sp1_worker" "$(dirname "$sp1_worker")/sp1-gpu-server-metal"} "$sp1_home_server"; do
+    [ -f "$f" ] && quarantined "$f" && q="$q $f"
+  done
+fi
 if [ -n "$q" ]; then
   say "== quarantined (com.apple.quarantine; macOS would kill these unsigned binaries, so none was launched):"
   for f in $q; do say "   $f: $(xattr -p com.apple.quarantine "$f" 2>/dev/null)"; done
@@ -118,6 +156,11 @@ fi
 other=
 [ "$worker_given" = 1 ] || { [ -n "$kit_worker" ] && [ "$worker" != "$kit_worker" ] && ! cmp -s "$worker" "$kit_worker" && other="$other worker:$worker"; }
 [ "$cli_given" = 1 ] || { [ -n "$kit_cli" ] && [ -f "$kit_cli" ] && [ "$cli" != "$kit_cli" ] && ! cmp -s "$cli" "$kit_cli" && other="$other cli:$cli"; }
+if [ $sp1 = 1 ] && [ "$sp1_worker_given" = 0 ] && [ -n "$kit_sp1_worker" ] && [ "$sp1_worker" != "$kit_sp1_worker" ]; then
+  cmp -s "$sp1_worker" "$kit_sp1_worker" || other="$other sp1-worker:$sp1_worker"
+  cmp -s "$(dirname "$sp1_worker")/sp1-gpu-server-metal" "$(dirname "$kit_sp1_worker")/sp1-gpu-server-metal" \
+    || other="$other sp1-server:$(dirname "$sp1_worker")/sp1-gpu-server-metal"
+fi
 if [ -n "$other" ]; then
   say "== not this kit's build (nothing was launched):"
   for f in $other; do say "   ${f%%:*} ${f#*:} differs from this kit's $(basename "${f#*:}")"; done
@@ -139,6 +182,25 @@ case $rc in
   2) say "== launch: worker started; it found no Metal device architecture ($(head -1 "$log/metal-arch.log"))" ;;
   *) say "== launch: worker --metal-arch FAILED (exit $rc):"; sed 's/^/   /' "$log/metal-arch.log" | head -20; launch_fail=1 ;;
 esac
+if [ $sp1 = 1 ]; then
+  sp1_srv=$(dirname "$sp1_worker")/sp1-gpu-server-metal
+  [ -x "$sp1_srv" ] || sp1_srv=$sp1_home_server
+  v=$("$sp1_srv" --version 2> "$log/sp1-server.log"); rc=$?; [ $rc != 137 ] || killed=1
+  caps=$("$sp1_srv" --capabilities 2>> "$log/sp1-server.log"); rc2=$?; [ $rc2 != 137 ] || killed=1
+  if [ $rc = 0 ] && [ $rc2 = 0 ] && grep -qx 'backend=metal' <<<"$caps"; then
+    say "== launch: sp1-gpu-server-metal ok: $v, $(echo $caps)"
+  else
+    say "== launch: $sp1_srv FAILED (--version exit $rc, --capabilities exit $rc2: $(echo $caps)):"; sed 's/^/   /' "$log/sp1-server.log" | head -20; launch_fail=1
+  fi
+  # `--export-guest` of an unknown guest answers (exit 2) before the worker does anything else.
+  "$sp1_worker" --export-guest no-such-guest /dev/null > "$log/sp1-worker.log" 2>&1; rc=$?; [ $rc != 137 ] || killed=1
+  if [ $rc = 2 ] && grep -q 'unknown guest' "$log/sp1-worker.log"; then
+    say "== launch: zkminer-prove-sp1 ok"
+  else
+    say "== launch: $sp1_worker FAILED (exit $rc):"; sed 's/^/   /' "$log/sp1-worker.log" | head -20; launch_fail=1
+  fi
+  if grep -qE 'dyld|Library not loaded|Symbol not found|built for macOS|code signature' "$log/sp1-server.log" "$log/sp1-worker.log"; then launch_fail=1; fi
+fi
 if grep -qE 'dyld|Library not loaded|Symbol not found|built for macOS|code signature' "$log/cli-help.log" "$log/metal-arch.log"; then launch_fail=1; fi
 if [ $launch_fail = 1 ]; then
   say "crash reports: $(crashes | tr '\n' ' ')"
@@ -188,6 +250,47 @@ if [ $paravirtual = 1 ]; then
   say "         The kit's GPU results here say nothing about a real Mac; run this script on Apple Silicon."
 fi
 
+# --- 4. SP1 (--sp1): the worker's own benchmark, SP1 on for this run --------------------------------
+sp1_proof() {
+  local cdir ver mem srv rc secs
+  mem=$(sysctl -n hw.memsize)
+  if [ "$mem" -lt $((24 << 30)) ]; then
+    say "RESULT: RISC Zero ok; SP1 on Metal needs 24 GB of RAM or more, this Mac has $((mem >> 30)) GiB (exit 5)"; exit 5
+  fi
+  ver=
+  for d in "$(dirname "$sp1_worker")/.." "$here/.."; do
+    [ -f "$d/BUILDINFO" ] && ver=$(sed -n 's/^sp1_circuit_version=//p' "$d/BUILDINFO") && [ -n "$ver" ] && break
+  done
+  ver=${ver:-v6.1.0}
+  cdir=${SP1_GROTH16_CIRCUIT_PATH:-$HOME/.sp1/circuits/groth16}/$ver
+  if [ ! -f "$cdir/.complete" ] || [ ! -s "$cdir/groth16_pk.bin" ]; then
+    say "RESULT: RISC Zero ok; SP1's Groth16 circuit $ver is not in $cdir: run the kit's install.sh --with-sp1-groth16 first (exit 7)"; exit 7
+  fi
+  srv=$(dirname "$sp1_worker")/sp1-gpu-server-metal
+  [ -x "$srv" ] || srv=$sp1_home_server
+  if "$srv" --sp1-groth16-cpu-helper --help 2>/dev/null | grep -q "Runs gnark's CPU Groth16 prover"; then
+    say "== SP1: the stripped Groth16 circuit (built once: ~30 s, up to ~14 GiB; then cached)"
+    if ! "$srv" --sp1-groth16-cpu-helper --prepare --build-dir "$cdir" > "$log/sp1-prepare.log" 2>&1 < /dev/null; then
+      say "   building it failed:"; tail -15 "$log/sp1-prepare.log" | sed 's/^/   /'
+      say "RESULT: RISC Zero ok; SP1's Groth16 preparation FAILED (exit 1; logs in $log)"; exit 1
+    fi
+  fi
+  say "== SP1 proof: ZKMINER_SP1_METAL=1 $sp1_worker --benchmark (log $log/sp1.log)"
+  t0=$(date +%s)
+  ZKMINER_SP1_METAL=1 "$sp1_worker" --benchmark > "$log/sp1.log" 2>&1 < /dev/null; rc=$?
+  secs=$(( $(date +%s) - t0 ))
+  sed 's/\x1b\[[0-9;]*m//g' "$log/sp1.log" | grep -E '^[a-z0-9-]+ +[0-9]+ cycles|^FAILED' | sed 's/^/   /'
+  if [ $rc = 0 ] && ! grep -q '^FAILED' "$log/sp1.log" && grep -qE ' cycles ' "$log/sp1.log"; then
+    say "   SP1 wall ${secs} s"
+    [ -z "$(crashes | tr '\n' ' ')" ] || say "   crash reports: $(crashes | tr '\n' ' ')"
+    rm -rf "$log"
+    say "RESULT: ok, RISC Zero and SP1 (exit 0)"; exit 0
+  fi
+  say "   last lines of the log:"; sed 's/\x1b\[[0-9;]*m//g' "$log/sp1.log" | tail -15 | sed 's/^/   /'
+  say "RESULT: RISC Zero ok; the SP1 benchmark FAILED (worker exit $rc; exit 1; logs in $log)"
+  exit 1
+}
+
 # --- 3. one tiny proof --------------------------------------------------------------------------
 if [ $proof = 0 ] || { [ $paravirtual = 1 ] && [ $try_pv = 0 ]; }; then
   [ $paravirtual = 1 ] && { say "RESULT: paravirtual device, proof skipped (exit 4; --try-paravirtual proves anyway)"; exit 4; }
@@ -227,6 +330,7 @@ if [ $ok = 1 ]; then
     say "   wall ${secs} s (GPU pipelines from the offline archives or macOS's shader cache: ${pso} s)"
   fi
   [ $paravirtual = 1 ] && { say "RESULT: proof verified on a paravirtual device (exit 4: informational)"; exit 4; }
+  [ $sp1 = 0 ] || sp1_proof
   rm -rf "$log"
   say "RESULT: ok (exit 0)"; exit 0
 fi

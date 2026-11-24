@@ -576,11 +576,13 @@ mac-check-sp1: mac-prereqs-sp1
 	$(SP1_MCARGO) check $(SP1_LOCKED) -p $(SP1_WORKER) --bin $(SP1_WORKER)
 
 # The worker's unit tests on macOS (its integration tests are Linux-only), and the tests of the
-# SP1 build scripts (sp1-guests.sh, sp1-build-env.sh; no cargo, no GPU). One test at a time: the
+# SP1 build scripts (sp1-guests.sh, sp1-build-env.sh) and of the kit's circuit installer
+# (sp1-groth16.sh, ZS6; no cargo, no GPU, no network). One test at a time: the
 # pk_cache tests each run a guest on SP1's CPU executor client, several GiB apiece, which together
 # exceed what a 24 or 36 GB Mac has free (four at once were killed by the memory guard).
 mac-test-sp1:
 	@bash "$(MAKEFILE_DIR)/scripts/mac/test-sp1-build.sh"
+	@bash "$(MAKEFILE_DIR)/scripts/mac/test-sp1-groth16.sh"
 	@$(CARGO_ENV) $(SP1_MINER) \
 	$(SP1_MCARGO) test $(SP1_LOCKED) --release -j $(JOBS) -p $(SP1_WORKER) --bin $(SP1_WORKER) -- --test-threads=1
 
