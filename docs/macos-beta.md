@@ -441,6 +441,31 @@ A Mac often has more than one user account, and `/private/tmp` is shared by all 
   `/tmp`, and the other user can create it again. The only defence is to keep untrusted accounts off
   a mining Mac.
 
+### The SP1-on-Metal kill switch (KS1)
+
+SP1 on the Apple GPU is **off by default** until the owner's ship decision (PLAN D5). RISC Zero on
+Metal is not affected by it. Per host, in this order (the first one that says wins):
+
+1. `ZKMINER_SP1_METAL=1` (or `true`, `on`, `yes`) turns it on and `0` (or `false`, `off`, `no`) turns
+   it off, for the miner and for every worker it starts. Any other non-empty value means **off**, so a
+   typo can never turn it on.
+2. `[prover] sp1_metal = true` / `false` in `~/.zkminer/config.toml`. `zkminer init` does not write
+   this line.
+3. The release's default, `zkminer_prover_protocol::SP1_METAL_DEFAULT_ENABLED` (`false`). Changing it
+   to `true` is the ship decision.
+
+While it is off:
+- discovery gives SP1 no slot on the Apple GPU, even with `sp1-gpu-server-metal` beside the worker or
+  in `~/.sp1/bin`;
+- the SP1 worker declines its handshake with the reason (for example "SP1 on Metal is off by default on
+  this release (set ZKMINER_SP1_METAL=1 ...)"), so nothing is claimed for SP1 and `zkminer benchmark`
+  reports SP1 as declined;
+- the miner hands every SP1 worker it starts on a Mac the value it resolved, in `ZKMINER_SP1_METAL`.
+  A worker started by hand without that variable uses the release's default, and is therefore off.
+
+The miner reads the config at start. A change takes effect after a restart of the miner, or for the
+environment variable, of the worker. Linux and Windows ignore both the variable and the config key.
+
 ## Debug-only environment variables
 
 These work in release builds, zk-miner never sets them, and an operator should not set them on a

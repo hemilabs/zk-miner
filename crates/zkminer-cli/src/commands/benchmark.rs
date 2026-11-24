@@ -23,6 +23,8 @@ pub async fn run(config_path: Option<&Path>, json: bool, calibrate: bool) -> Res
     // `ZkMinerConfig::load` returns defaults when the file is absent, so a missing
     // config degrades to the default worker search paths rather than failing.
     let config = ZkMinerConfig::load(config_path)?;
+    // SP1 on Metal's kill switch from the config (SP1 Metal port KS1), before any worker is found.
+    zkminer_prover::discovery::set_sp1_metal_config(config.prover.sp1_metal);
     let benchmark_timeout = config.prover.benchmark_timeout();
     let mut pool = WorkerPool::new(
         config

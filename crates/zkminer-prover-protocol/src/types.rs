@@ -939,6 +939,104 @@ pub fn sp1_groth16_queue_dir(home: &std::path::Path) -> std::path::PathBuf {
 /// a worker will run, to check that the card can run its GPU code.
 pub const SP1_SERVER_INSTALL_ENV: &str = "ZKMINER_SP1_SERVER_INSTALL";
 
+/// The kill switch for SP1 on the Apple GPU (SP1 Metal port KS1, owner decision D5): `1` turns SP1
+/// on Metal on for this host, `0` turns it off. It overrides `prover.sp1_metal` in the config, which
+/// overrides `SP1_METAL_DEFAULT_ENABLED`. Read by the miner's discovery (no SP1 slot on the GPU when
+/// off) and by the SP1 worker itself (it declines its handshake when off), so a worker started by
+/// hand obeys it too. The dispatcher hands every SP1 worker it starts on a Mac the resolved value.
+/// Only macOS reads it: no other platform has an SP1 Metal path.
+pub const SP1_METAL_ENV: &str = "ZKMINER_SP1_METAL";
+
+/// Whether SP1 on Metal is on when neither `ZKMINER_SP1_METAL` nor `prover.sp1_metal` says. OFF
+/// until the owner's ship decision (PLAN D5): flipping this constant is that decision.
+pub const SP1_METAL_DEFAULT_ENABLED: bool = false;
+
+/// Where the SP1-on-Metal decision came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sp1MetalSource {
+    /// `ZKMINER_SP1_METAL`.
+    Env,
+    /// `ZKMINER_SP1_METAL` set to something that is neither on nor off: off, since this is a kill
+    /// switch and a typo must not turn it on.
+    InvalidEnv,
+    /// `prover.sp1_metal` in the config.
+    Config,
+    /// `SP1_METAL_DEFAULT_ENABLED`.
+    Default,
+}
+
+/// The SP1-on-Metal kill switch, resolved (see `SP1_METAL_ENV`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sp1MetalSwitch {
+    pub enabled: bool,
+    pub source: Sp1MetalSource,
+}
+
+impl Sp1MetalSwitch {
+    /// The switch from the environment's value (`None` when unset; an empty value counts as unset)
+    /// and the config's (`None` when the config does not say).
+    pub fn resolve(env: Option<&str>, config: Option<bool>) -> Self {
+        if let Some(raw) = env.map(str::trim).filter(|v| !v.is_empty()) {
+            return match parse_switch(raw) {
+                Some(enabled) => Self {
+                    enabled,
+                    source: Sp1MetalSource::Env,
+                },
+                None => Self {
+                    enabled: false,
+                    source: Sp1MetalSource::InvalidEnv,
+                },
+            };
+        }
+        match config {
+            Some(enabled) => Self {
+                enabled,
+                source: Sp1MetalSource::Config,
+            },
+            None => Self {
+                enabled: SP1_METAL_DEFAULT_ENABLED,
+                source: Sp1MetalSource::Default,
+            },
+        }
+    }
+
+    /// The value the dispatcher hands a worker in `ZKMINER_SP1_METAL`.
+    pub fn env_value(&self) -> &'static str {
+        if self.enabled {
+            "1"
+        } else {
+            "0"
+        }
+    }
+
+    /// Why SP1 on Metal is on or off, for a log line or a declined handshake.
+    pub fn describe(&self) -> String {
+        let state = if self.enabled { "on" } else { "off" };
+        match self.source {
+            Sp1MetalSource::Env => format!("SP1 on Metal is {state} ({SP1_METAL_ENV})"),
+            Sp1MetalSource::InvalidEnv => format!(
+                "SP1 on Metal is off: {SP1_METAL_ENV} is set to a value that is neither on \
+                 (1, true) nor off (0, false)"
+            ),
+            Sp1MetalSource::Config => {
+                format!("SP1 on Metal is {state} (prover.sp1_metal in the config)")
+            }
+            Sp1MetalSource::Default => format!(
+                "SP1 on Metal is {state} by default on this release (set {SP1_METAL_ENV}=1 or \
+                 prover.sp1_metal = true to turn it on, 0 or false to turn it off)"
+            ),
+        }
+    }
+}
+
+fn parse_switch(raw: &str) -> Option<bool> {
+    match raw.to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// Host budget the STOCK SP1 defaults are assumed to need.
 ///
 /// A lower bound turned into a working figure. The defaults were measured dying at 25.0 GiB against
@@ -1821,6 +1919,69 @@ mod zkop_mix_tests {
         assert_eq!(zkops_from_stark_secs(10.0), ZKOP_MIX_SP1_CYCLES as f64 / 10.0);
         assert_eq!(zkops_from_stark_secs(0.0), 0.0);
         assert_eq!(zkops_from_stark_secs(f64::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod sp1_metal_switch_tests {
+    use super::{Sp1MetalSource, Sp1MetalSwitch};
+
+    /// The kill switch (SP1 Metal port KS1): the environment over the config over the default, which
+    /// is off until the owner's ship decision (D5); a value that is neither on nor off is off.
+    #[test]
+    fn the_environment_wins_then_the_config_then_the_default_which_is_off() {
+        let r = Sp1MetalSwitch::resolve;
+        // D5: off until the owner ships it (`SP1_METAL_DEFAULT_ENABLED`); flipping the default is
+        // that decision, and changes this line.
+        assert_eq!(
+            r(None, None),
+            Sp1MetalSwitch {
+                enabled: false,
+                source: Sp1MetalSource::Default
+            }
+        );
+        assert_eq!(r(Some(""), None).source, Sp1MetalSource::Default);
+        assert_eq!(r(Some("  "), Some(true)).source, Sp1MetalSource::Config);
+        for on in ["1", "true", "ON", " yes "] {
+            assert_eq!(
+                r(Some(on), Some(false)),
+                Sp1MetalSwitch {
+                    enabled: true,
+                    source: Sp1MetalSource::Env
+                },
+                "{on:?}"
+            );
+        }
+        for off in ["0", "false", "Off", "no"] {
+            assert_eq!(
+                r(Some(off), Some(true)),
+                Sp1MetalSwitch {
+                    enabled: false,
+                    source: Sp1MetalSource::Env
+                },
+                "{off:?}"
+            );
+        }
+        for typo in ["2", "enable", "tru", "\u{FFFD}"] {
+            assert_eq!(
+                r(Some(typo), Some(true)),
+                Sp1MetalSwitch {
+                    enabled: false,
+                    source: Sp1MetalSource::InvalidEnv
+                },
+                "{typo:?}"
+            );
+        }
+        assert!(r(None, Some(true)).enabled);
+        assert!(!r(None, Some(false)).enabled);
+        assert_eq!(r(None, Some(true)).env_value(), "1");
+        assert_eq!(r(None, None).env_value(), "0");
+        // Every reason names how to change it.
+        assert!(r(None, None).describe().contains("ZKMINER_SP1_METAL=1"));
+        assert!(r(Some("x"), None)
+            .describe()
+            .contains("neither on (1, true) nor off"));
+        assert!(r(None, Some(false)).describe().contains("prover.sp1_metal"));
     }
 }
 

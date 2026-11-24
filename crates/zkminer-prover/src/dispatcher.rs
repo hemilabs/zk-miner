@@ -3449,6 +3449,16 @@ impl WorkerPool {
                 env.insert(SP1_GPU_SERVER_NAME_ENV.into(), name.into());
             }
         }
+        // SP1 on Metal's kill switch (SP1 Metal port KS1): every SP1 worker started on a Mac, on the
+        // GPU or as the generic entry, is told the miner's resolved value (environment, config,
+        // default), so the worker's own check agrees with discovery's.
+        #[cfg(target_os = "macos")]
+        if crate::discovery::drives_cuda_without_visibility_pin(backend) {
+            env.insert(
+                zkminer_prover_protocol::SP1_METAL_ENV.into(),
+                crate::discovery::sp1_metal_switch().env_value().into(),
+            );
+        }
         // SP1 on an AMD or Intel card (hemilabs/sp1 #19): the same worker drives that vendor's own
         // build of `sp1-gpu-server`, named by `SP1_GPU_SERVER_NAME`, which pins itself through the
         // HIP_VISIBLE_DEVICES / ZE_AFFINITY_MASK set above (it drops the CUDA_VISIBLE_DEVICES the SDK
@@ -14138,6 +14148,24 @@ mod tests {
         // A CUDA card's SP1 worker keeps the SDK's default server (no name set).
         let cuda = WorkerPool::gpu_env("sp1", "cuda", Some("0000:01:00.0"), Some(0));
         assert!(!cuda.contains_key(SP1_GPU_SERVER_NAME_ENV), "{cuda:?}");
+    }
+
+    /// SP1 on Metal's kill switch (SP1 Metal port KS1): on a Mac every SP1 worker is told the miner's
+    /// resolved value; risc0 is not, and nothing is set off macOS.
+    #[test]
+    fn gpu_env_hands_sp1_workers_the_metal_switch() {
+        let key = zkminer_prover_protocol::SP1_METAL_ENV;
+        let want = cfg!(target_os = "macos")
+            .then(|| crate::discovery::sp1_metal_switch().env_value().to_string());
+        for (tag, pci, dev) in [
+            ("metal", Some("apple-gpu0"), Some(0)),
+            ("generic", None, None),
+        ] {
+            let sp1 = WorkerPool::gpu_env("sp1", tag, pci, dev);
+            assert_eq!(sp1.get(key), want.as_ref(), "{tag}: {sp1:?}");
+            let risc0 = WorkerPool::gpu_env("risc0", tag, pci, dev);
+            assert!(!risc0.contains_key(key), "{tag}: {risc0:?}");
+        }
     }
 
     #[test]

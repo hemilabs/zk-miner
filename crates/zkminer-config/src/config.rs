@@ -485,6 +485,13 @@ pub struct ProverConfig {
     /// to start claiming jobs immediately on fresh installs.
     #[serde(default = "default_skip_benchmark_gate")]
     pub skip_benchmark_gate: bool,
+    /// SP1 on the Apple GPU (macOS only; SP1 Metal port KS1): `true` turns it on for this host,
+    /// `false` turns it off. Unset, the release's default applies, which is OFF until SP1 on Metal is
+    /// declared ready (`zkminer_prover_protocol::SP1_METAL_DEFAULT_ENABLED`). The environment
+    /// variable `ZKMINER_SP1_METAL` (`1`/`0`) overrides it. Ignored on Linux and Windows. Not
+    /// written when unset, so `zkminer init` leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sp1_metal: Option<bool>,
 }
 
 fn default_skip_benchmark_gate() -> bool {
@@ -576,6 +583,7 @@ impl Default for ProverConfig {
             risc0_groth16_selector: None,
             risc0_job_po2: HashMap::new(),
             skip_benchmark_gate: default_skip_benchmark_gate(),
+            sp1_metal: None,
         }
     }
 }
@@ -912,6 +920,25 @@ mod validation_tests {
 
     fn parse(toml_text: &str) -> Result<ZkMinerConfig> {
         Ok(toml::from_str(toml_text)?)
+    }
+
+    /// SP1 on Metal's kill switch (SP1 Metal port KS1): unset by default and not written, so the
+    /// release's default (off) applies; `true` and `false` read back.
+    #[test]
+    fn sp1_metal_is_unset_by_default_and_unwritten() {
+        let c = ZkMinerConfig::default();
+        assert_eq!(c.prover.sp1_metal, None);
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("sp1_metal"), "{text}");
+        assert_eq!(parse("[prover]\n").unwrap().prover.sp1_metal, None);
+        for (line, want) in [("true", Some(true)), ("false", Some(false))] {
+            let c = parse(&format!("[prover]\nsp1_metal = {line}\n")).unwrap();
+            assert_eq!(c.prover.sp1_metal, want, "{line}");
+            let again: ZkMinerConfig =
+                toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+            assert_eq!(again.prover.sp1_metal, want, "{line}");
+        }
+        assert!(parse("[prover]\nsp1_metal = \"yes\"\n").is_err());
     }
 
     #[test]

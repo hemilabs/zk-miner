@@ -1457,6 +1457,12 @@ fn sp1_measure_only() -> bool {
 static SERVER_ROUTE_FAILURE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 fn sp1_usability() -> Result<(), String> {
+    // First, on a Mac, the kill switch (SP1 Metal port KS1): while SP1 on Metal is off on this host,
+    // the worker declines with the switch's reason, whatever else holds.
+    #[cfg(target_os = "macos")]
+    if let Some(why) = metal_device::switch_refusal_here() {
+        return Err(why);
+    }
     if let Some(e) = SERVER_ROUTE_FAILURE.get() {
         return Err(format!("sp1-gpu-server cannot be started confined: {e}"));
     }
@@ -4364,6 +4370,39 @@ mod metal_capability_tests {
             server_capability(&cuda, Duration::from_secs(5)),
             Capability::Absent(_)
         ));
+    }
+
+    /// The kill switch in the handshake check (SP1 Metal port KS1): off (unset, `0`, a typo), the
+    /// worker declines with the switch's reason before anything else; on, the switch is not the
+    /// reason for whatever the rest of the check says. The only test in this binary that touches
+    /// `ZKMINER_SP1_METAL`.
+    #[test]
+    fn the_handshake_declines_while_the_kill_switch_is_off() {
+        let key = zkminer_prover_protocol::SP1_METAL_ENV;
+        let saved = std::env::var_os(key);
+        let mut seen = Vec::new();
+        for value in [None, Some("0"), Some("maybe"), Some("1")] {
+            match value {
+                Some(v) => unsafe { std::env::set_var(key, v) },
+                None => unsafe { std::env::remove_var(key) },
+            }
+            seen.push((value, super::sp1_usability()));
+        }
+        match saved {
+            Some(v) => unsafe { std::env::set_var(key, v) },
+            None => unsafe { std::env::remove_var(key) },
+        }
+        for (value, r) in seen {
+            let off = value != Some("1");
+            match r {
+                Err(why) if off => {
+                    assert!(why.starts_with("SP1 on Metal is off"), "{value:?}: {why}")
+                }
+                Ok(()) if off => panic!("{value:?}: offered while the switch is off"),
+                Err(why) => assert!(!why.contains("SP1 on Metal is"), "{value:?}: {why}"),
+                Ok(()) => {}
+            }
+        }
     }
 
     /// The real Metal server (SP1 Metal port V0), named by `ZKMINER_SP1_METAL_SERVER`. `--capabilities`
