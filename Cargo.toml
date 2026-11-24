@@ -266,8 +266,8 @@ sppark = { git = "https://github.com/hemilabs/risc0-sppark", rev = "5f68eb3eb9e4
 # SDK downloads is upstream's CUDA build without the fork's fixes. Dockerfile.build builds the CUDA
 # one from the commit Cargo.lock records here, and the release ships it beside `zkminer-prove-sp1`,
 # which installs it. A commit rather than a branch, so that a moved branch can never pair an SDK with
-# a different server. Keep `crates/zkminer-cli/Cargo.toml`, which names the commit directly, in step
-# with this.
+# a different server. This is the only place the commit is named: every SP1 dependency in the
+# workspace (zkminer-cli's optional sp1-sdk too) is by version, through this patch.
 sp1-sdk = { git = "https://github.com/hemilabs/sp1", rev = "d20bbb645838b35ac967c2cd4df05fa88eb42f41" }
 sp1-build = { git = "https://github.com/hemilabs/sp1", rev = "d20bbb645838b35ac967c2cd4df05fa88eb42f41" }
 sp1-cuda = { git = "https://github.com/hemilabs/sp1", rev = "d20bbb645838b35ac967c2cd4df05fa88eb42f41" }

@@ -181,6 +181,36 @@ from. In local mode that is the checkout. In git mode it is a copy of cargo's ch
 `target/aot-risc0-<rev>`, with the two LFS pointers replaced by the crates.io tarballs, each checked
 against its pointer's sha256. Cargo's own checkout is never modified.
 
+## SP1 on Metal (development build; SP1 Metal port item ZS5)
+
+The SP1 worker (`zkminer-prove-sp1`) and its Metal server (`sp1-gpu-server-metal`) build with
+Makefile.mac's SP1 targets (`make -f Makefile.mac help`; `docs/metal-port-notes/SP1-ZS5.md`). The kit
+and CI do not include them yet (items ZS6 and ZS7). What they need beyond the risc0 build:
+
+- **Go 1.24 or newer** on `PATH`, for the server only: gnark-ffi's build script runs `go build`
+  (cgo) for the native Groth16 prover, a static library the server links with the CoreFoundation and
+  Security frameworks. The worker needs no Go. `mac-prereqs-sp1` checks it.
+- **The guest ELFs, prebuilt** (no Succinct toolchain on the Mac): `ZKMINER_SP1_GUESTS_DIR` (default
+  `../fixtures/sp1/elf`) must hold the 7 guests `build.rs` embeds, matching the committed
+  `scripts/mac/sp1-guests.sha256`. Those are the bytes CI's `sp1-guests` job built (the Windows worker
+  embeds the same artifact). `scripts/mac/sp1-guests.sh fetch <run-id> <dir>` downloads a run's
+  artifact with `gh` and installs it only if it matches. CI keeps the artifact for 7 days, so a
+  durable source (a release asset, or a longer retention) is still open for ZS7.
+- **The SP1 source.** The pinned hemilabs/sp1 rev has no Metal backend, and its `sp1-cuda` cannot
+  start a server on Apple Silicon. `SP1_SRC=local` (the default when `SP1_DIR`, `../deps/sp1-metal`,
+  holds a checkout) patches the Metal fork's crates in with `cargo --config`, as `RISC0_SRC=local`
+  does. It swaps in a Cargo.lock without the 50 `hemilabs/sp1` source lines (what cargo writes for
+  the path crates: the fork's graph equals the pin's for every crate this workspace builds), runs
+  `--locked`, and moves the committed lock back. `SP1_LOCAL_LOCKED=0` is for a checkout whose graph
+  differs. The server is built in `SP1_DIR` (its own workspace and lock) from the same checkout, so
+  the worker's SDK and the server always come from one commit. `mac-install-sp1` refuses to install
+  a pair from two commits.
+- **The minimum macOS** (`ZKMINER_MACOS_MIN`, default 26.0) for the Rust link, the `cc` objects and
+  the cgo objects alike (`scripts/mac/sp1-build-env.sh`; the server build also sources the fork's
+  `sp1-gpu/scripts/metal-env.sh`). The link then has no "built for newer macOS version" warning, and
+  `mac-build-sp1-server` fails on one. Because of these flags the worker has its own target dir,
+  `target/sp1`, so the risc0 recipes' builds are not invalidated.
+
 ## Testing the git build before the branch is pushed
 
 Point the git URL at a local mirror. The second rule matters: `https://github.com/hemilabs/risc0` is
