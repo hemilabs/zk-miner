@@ -131,20 +131,39 @@ pub(crate) fn server_path() -> Result<PathBuf> {
 }
 
 /// The build of `sp1-gpu-server` this worker's SDK runs: `SP1_GPU_SERVER_NAME` (set by the dispatcher
-/// for an AMD or Intel card, hemilabs/sp1 #19), else the SDK's default, the CUDA build.
+/// for an AMD or Intel card, hemilabs/sp1 #19, and for the Apple GPU), else the platform's default:
+/// the CUDA build, or on macOS the Metal build ([`METAL_SERVER_NAME`]), as the SDK of the SP1 Metal
+/// port defaults to on an Apple Silicon Mac (V0).
 ///
 /// Once a proving worker routes the SDK through its confining shim (`confinement`), the variable
 /// names the shim, `zkminer-confined-<build>`: this is still the build's own name.
 pub(crate) fn server_name() -> String {
-    let name = std::env::var("SP1_GPU_SERVER_NAME")
-        .ok()
+    server_name_from(std::env::var("SP1_GPU_SERVER_NAME").ok())
+}
+
+/// [`server_name`] for a given `SP1_GPU_SERVER_NAME`, without reading the environment.
+fn server_name_from(var: Option<String>) -> String {
+    let name = var
         .filter(|name| !name.is_empty() && !name.contains('/'))
-        .unwrap_or_else(|| "sp1-gpu-server".to_string());
+        .unwrap_or_else(|| DEFAULT_SERVER_NAME.to_string());
     match name.strip_prefix(crate::confinement::SHIM_PREFIX) {
         Some(real) if !real.is_empty() => real.to_string(),
         _ => name,
     }
 }
+
+/// The Metal build of `sp1-gpu-server` (SP1 Metal port V0), for the Apple GPU of an Apple Silicon Mac.
+/// Nothing downloads it: the release ships it beside the worker.
+#[cfg(target_os = "macos")]
+pub(crate) const METAL_SERVER_NAME: &str = "sp1-gpu-server-metal";
+
+/// The server a worker runs when `SP1_GPU_SERVER_NAME` names none.
+#[cfg(not(target_os = "macos"))]
+const DEFAULT_SERVER_NAME: &str = "sp1-gpu-server";
+/// The server a worker runs when `SP1_GPU_SERVER_NAME` names none: on a Mac only the Metal build
+/// can run (an Intel Mac is refused by `metal_device`, by name, rather than over a missing NVIDIA GPU).
+#[cfg(target_os = "macos")]
+const DEFAULT_SERVER_NAME: &str = METAL_SERVER_NAME;
 
 /// Whether this worker drives a CUDA card (the default server), rather than the HIP or SYCL build.
 pub(crate) fn drives_cuda() -> bool {
@@ -474,6 +493,33 @@ impl Drop for TestDir {
 
 #[cfg(test)]
 mod tests {
+    /// The server a worker runs: the variable's, else the platform's (SP1 Metal port ZS1: the Metal
+    /// build on a Mac, the CUDA build elsewhere), and the build behind the confining shim's name.
+    #[test]
+    fn the_server_name_defaults_to_the_platforms_build() {
+        use super::server_name_from as name;
+        let default = if cfg!(target_os = "macos") {
+            "sp1-gpu-server-metal"
+        } else {
+            "sp1-gpu-server"
+        };
+        assert_eq!(name(None), default);
+        assert_eq!(name(Some(String::new())), default);
+        assert_eq!(name(Some("a/b".into())), default);
+        for build in [
+            "sp1-gpu-server",
+            "sp1-gpu-server-hip",
+            "sp1-gpu-server-sycl",
+            "sp1-gpu-server-metal",
+        ] {
+            assert_eq!(name(Some(build.into())), build);
+            assert_eq!(
+                name(Some(format!("{}{build}", crate::confinement::SHIM_PREFIX))),
+                build
+            );
+        }
+    }
+
     /// The size the progress bar divides by, from the real server. Run by hand:
     /// `cargo test -p zkminer-prove-sp1 archive_size -- --ignored`.
     #[test]
