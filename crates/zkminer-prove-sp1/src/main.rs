@@ -1040,6 +1040,12 @@ fn prewarm_server(
             return None;
         }
         Err(message) => {
+            // macOS (ZS3d fix round 2): a refusal while paused for memory is the pause working.
+            #[cfg(target_os = "macos")]
+            if metal_tier::is_paused_refusal(&message) {
+                tracing::info!("SP1 server prewarm: no server while paused ({message})");
+                return None;
+            }
             tracing::warn!("SP1 server prewarm: no server ({message})");
             return None;
         }
@@ -1265,12 +1271,24 @@ fn spawn_command_reader() -> std::sync::mpsc::Receiver<
     rx
 }
 
+/// Log why a job or benchmark found no server: at ERROR, except a refusal while SP1 on Metal is
+/// paused for memory (ZS3d), which is the pause working and is logged at INFO (fix round 2).
+fn log_server_refusal(message: &str) {
+    #[cfg(target_os = "macos")]
+    if metal_tier::is_paused_refusal(message) {
+        tracing::info!("{message}");
+        return;
+    }
+    tracing::error!("{message}");
+}
+
 /// Act on the runtime adaptation's level between jobs (macOS, ZS3d; `metal_tier::between_jobs`):
 /// restart the server with the new level (a downshift, or when idle an upshift), end it (and drop
-/// a CPU prover held) while paused, or prewarm one when the pause ends. Never during a proof: the worker loop calls this
-/// only while it waits for a command (`urgent_only` false) and before it starts a job (`true`: an
-/// upshift waits for an idle moment). The restart is `retire_server` then `start_prewarm` (ZS9's
-/// planned restart), so the next job finds the new server warm.
+/// a CPU prover held) while paused, or prewarm one when the pause ends. Never during a proof: the
+/// worker loop calls this only while it waits for a command (`urgent_only` false) and before it
+/// starts a job (`true`: an upshift waits for an idle moment, for at most
+/// `metal_tier::UPSHIFT_MAX_DEFERRED_JOBS` jobs). The restart is `retire_server` then
+/// `start_prewarm` (ZS9's planned restart), so the next job finds the new server warm.
 #[cfg(target_os = "macos")]
 fn adapt_between_jobs(
     held: &mut ServerHolders,
@@ -3123,7 +3141,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                         }
                     }
                     Err(message) => {
-                        tracing::error!("{message}");
+                        log_server_refusal(&message);
                         let resp = WorkerResponse::Error {
                             request_id: 0,
                             kind: ErrorKind::Internal,
@@ -3190,7 +3208,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                     Err(message) => {
                         // A DECLINE, answered on the protocol, rather than a panic the dispatcher can
                         // only read as "the worker vanished". See `build_prover`.
-                        tracing::error!("{message}");
+                        log_server_refusal(&message);
                         let resp = WorkerResponse::Error {
                             request_id,
                             kind: ErrorKind::Internal,
@@ -3353,7 +3371,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 };
                 if keep_server {
                     if let Err(message) = get_prover!(held.prover) {
-                        tracing::error!("{message}");
+                        log_server_refusal(&message);
                         write_message(
                             &mut stdout,
                             &WorkerResponse::Error {
@@ -3493,7 +3511,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 };
                 if keep_server {
                     if let Err(message) = get_prover!(held.prover) {
-                        tracing::error!("{message}");
+                        log_server_refusal(&message);
                         write_message(
                             &mut stdout,
                             &WorkerResponse::Error {

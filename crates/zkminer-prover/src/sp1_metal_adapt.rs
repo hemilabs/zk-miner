@@ -15,10 +15,14 @@
 //!   when it is not short on consecutive ones), or on one sample at critical memory pressure, the
 //!   level drops to what fits now: `2^28` to `2^27`, or to [`Level::Paused`] (no SP1 job is taken;
 //!   the server is ended so its memory is given back) when neither does.
-//! - **Samples during a proof** ([`Sample::busy`]) count only against the level: the Groth16
-//!   helper's phase makes the reading (free + inactive + the own server group's footprint) rise
-//!   above its idle value, so a fitting sample then proves nothing. It neither takes a misfit back
-//!   nor counts towards a rise.
+//! - **Samples during a proof** ([`Sample::busy`]) count only against the level, and only by more
+//!   than the proof's own use: the Groth16 helper's phase makes the reading (free + inactive + the
+//!   own server group's footprint) rise above its idle value, so a fitting sample then proves
+//!   nothing (it neither takes a misfit back nor counts towards a rise); the core phase on a warm
+//!   server makes it fall 0.4-1.4 GiB below its idle value (memory the proof uses outside the
+//!   group's footprint, inside the reserve the lines already hold), so a busy sample is a misfit
+//!   only when it misses the line by more than [`Config::busy_allowance`]. Without that, a level
+//!   that fits idle by less than the dip paused itself on its own back-to-back proofs (fix round 2).
 //! - **Upshift slowly, one step at a time.** `2^27` rises to `2^28` only after `2^28` has fitted
 //!   with [`Config::margin`] on condition 1 on **every** sample for [`Config::up_hold`], at normal
 //!   pressure, and at least [`Config::dwell`] after the last change. A pause ends after
@@ -38,7 +42,8 @@
 //! same slot inherits (so a respawn does not undo a recent drop).
 //!
 //! **Shared.** The SP1 worker compiles this file into itself with `#[path]`, as it does
-//! `sp1_metal_sizing.rs`, so it uses `std` only, and every non-test item is used by that worker.
+//! `sp1_metal_sizing.rs`, so it uses `std` and (on macOS, for [`writer_alive`]) `libc` only, both
+//! crates having it, and every non-test item is used by that worker.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -146,6 +151,11 @@ pub struct Config {
     pub dwell: Duration,
     /// The extra free memory condition 1 must show for a rise or a resume (hysteresis).
     pub margin: u64,
+    /// How far below the running level's line a sample taken during a proof may read before it
+    /// counts as a misfit: the proof's own use outside the server group's footprint (measured on
+    /// a warm server, M5 Max: 0.4-1.4 GiB at 2^27, 0.3-1.05 GiB at 2^28). Within the 3 GiB reserve
+    /// every line holds; ZS2's footprint guard stays the emergency stop.
+    pub busy_allowance: u64,
     /// How far back a rise looks at what the RISC Zero workers held.
     pub risc0_horizon: Duration,
     /// A drop this soon after a rise doubles the holds; each such window without a drop halves
@@ -162,14 +172,15 @@ pub struct Config {
 }
 
 /// The variables [`Config::from_lookup`] reads, with the field each sets: seconds, except the
-/// margin (a byte count, `1G` style) and the sample count.
-pub const CONFIG_ENVS: [(&str, &str); 9] = [
+/// margin and the busy allowance (byte counts, `1G` style) and the sample count.
+pub const CONFIG_ENVS: [(&str, &str); 10] = [
     ("ZKMINER_SP1_METAL_ADAPT_SAMPLE_SECS", "sample"),
     ("ZKMINER_SP1_METAL_ADAPT_DOWN_SAMPLES", "down_samples"),
     ("ZKMINER_SP1_METAL_ADAPT_UP_SECS", "up_hold"),
     ("ZKMINER_SP1_METAL_ADAPT_RESUME_SECS", "resume_hold"),
     ("ZKMINER_SP1_METAL_ADAPT_DWELL_SECS", "dwell"),
     ("ZKMINER_SP1_METAL_ADAPT_MARGIN", "margin"),
+    ("ZKMINER_SP1_METAL_ADAPT_BUSY_ALLOWANCE", "busy_allowance"),
     ("ZKMINER_SP1_METAL_ADAPT_RISC0_SECS", "risc0_horizon"),
     ("ZKMINER_SP1_METAL_ADAPT_FLAP_SECS", "flap_window"),
     ("ZKMINER_SP1_METAL_ADAPT_SETTLE_SECS", "settle"),
@@ -177,8 +188,9 @@ pub const CONFIG_ENVS: [(&str, &str); 9] = [
 
 impl Config {
     /// Downshift after 3 samples (15 s), upshift after 5 minutes at 1 GiB of margin and 10 minutes
-    /// after any change, resume after 1 minute; RISC Zero looked back on for 30 minutes; 30 s of
-    /// settling after each server start.
+    /// after any change, resume after 1 minute; a sample during a proof a misfit only 2 GiB under
+    /// the line; RISC Zero looked back on for 30 minutes; 30 s of settling after each server
+    /// start.
     pub const DEFAULT: Config = Config {
         sample: Duration::from_secs(5),
         down_samples: 3,
@@ -186,6 +198,7 @@ impl Config {
         resume_hold: Duration::from_secs(60),
         dwell: Duration::from_secs(600),
         margin: sizing::GIB,
+        busy_allowance: 2 * sizing::GIB,
         risc0_horizon: Duration::from_secs(1800),
         flap_window: Duration::from_secs(1800),
         max_backoff: 4,
@@ -202,14 +215,19 @@ impl Config {
             let Some(text) = get(name) else { continue };
             let secs = || text.trim().parse::<u64>().ok();
             let ok = match field {
-                "margin" => {
-                    // 0 is a valid margin, which `parse_bytes` reads as malformed.
+                "margin" | "busy_allowance" => {
+                    // 0 is a valid byte count, which `parse_bytes` reads as malformed.
                     let m = if text.trim() == "0" {
                         Some(0)
                     } else {
                         sizing::parse_bytes(&text)
                     };
-                    m.map(|m| cfg.margin = m).is_some()
+                    match (m, field) {
+                        (Some(m), "margin") => cfg.margin = m,
+                        (Some(m), _) => cfg.busy_allowance = m,
+                        (None, _) => {}
+                    }
+                    m.is_some()
                 }
                 "down_samples" => secs()
                     .and_then(|n| u32::try_from(n.max(1)).ok())
@@ -451,7 +469,16 @@ impl Adapter {
         let gib = |b: u64| b as f64 / sizing::GIB as f64;
         match level {
             Level::Run(running) => {
-                let misfit = sizing::misfit(&m, running, 0, 0);
+                // During a proof the proof's own use is allowed for (`Config::busy_allowance`).
+                let judged = if s.busy {
+                    HostMemory {
+                        available: m.available.saturating_add(self.cfg.busy_allowance),
+                        ..m
+                    }
+                } else {
+                    m
+                };
+                let misfit = sizing::misfit(&judged, running, 0, 0);
                 if misfit.is_some() || s.pressure == Pressure::Critical {
                     self.good_since = None;
                     self.good_floor = None;
@@ -464,7 +491,7 @@ impl Adapter {
                     if self.bad < needed {
                         return None;
                     }
-                    let to = match sizing::choose(&m, 0) {
+                    let to = match sizing::choose(&judged, 0) {
                         Ok(fits) if fits < running => Level::Run(fits),
                         // Critical pressure with the figures still fitting: one step down.
                         Ok(_) if running == Setting::Pow28 => Level::Run(Setting::Pow27),
@@ -474,8 +501,17 @@ impl Adapter {
                         Some(r) => r.message(),
                         None => "macOS reports critical memory pressure".to_string(),
                     };
+                    let during = if s.busy {
+                        format!(
+                            " (during a proof, with {:.2} GiB allowed for it)",
+                            gib(self.cfg.busy_allowance)
+                        )
+                    } else {
+                        String::new()
+                    };
                     let reason = format!(
-                        "{} no longer fits ({} misfit sample(s) more than fitting ones): {why}",
+                        "{} no longer fits ({} misfit sample(s) more than fitting ones){during}: \
+                         {why}",
                         running.selector(),
                         self.bad
                     );
@@ -573,14 +609,30 @@ impl Adapter {
     /// change times (converted to the adapter's clock: `now` on it, `wall` the Unix time then, so
     /// each keeps its age) and backoff, so that a respawn does not undo a recent drop. Ignored when
     /// stale or from the future. Whether it was taken.
-    pub fn inherit(&mut self, r: &Record, now: Duration, wall: Duration) -> bool {
+    ///
+    /// A pause is taken over only from a writer that is still alive (`writer_alive`, see
+    /// [`writer_alive`]): the dispatcher stops claiming on a paused record only while its writer
+    /// lives, so a respawn after the paused worker was ended (an idle eviction, room made for RISC
+    /// Zero) would otherwise refuse a job the dispatcher had just claimed. From a dead writer the
+    /// level is taken as `2^27` (its times and backoff kept), so 2^28 still waits for the up hold
+    /// and the dwell, and the next server start pauses again if 2^27 does not fit.
+    pub fn inherit(
+        &mut self,
+        r: &Record,
+        now: Duration,
+        wall: Duration,
+        writer_alive: bool,
+    ) -> bool {
         if !r.is_fresh(wall) {
             return false;
         }
         let ours = |s: u64| {
             (s > 0).then(|| now.saturating_sub(wall.saturating_sub(Duration::from_secs(s))))
         };
-        self.level = Some(r.level);
+        self.level = Some(match r.level {
+            Level::Paused if !writer_alive => Level::Run(Setting::Pow27),
+            level => level,
+        });
         self.last_change = ours(r.changed);
         self.last_drop = ours(r.dropped);
         self.last_rise = ours(r.risen);
@@ -667,6 +719,42 @@ impl Record {
     }
 }
 
+/// Whether the process `pid` that wrote a [`Record`] is still a live worker of the same miner: it
+/// exists, is not a zombie (exited, not reaped yet), and its parent is `parent` (the dispatcher that
+/// spawned every worker of the slot, so a pid reused by an unrelated process does not count). On
+/// macOS from `proc_pidinfo`; elsewhere nothing writes a record, so it is `false`.
+#[cfg(target_os = "macos")]
+pub fn writer_alive(pid: u32, parent: u32) -> bool {
+    let Ok(pid) = libc::c_int::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: an all-zero `proc_bsdinfo` is a valid value (plain integers and byte arrays).
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>();
+    let Ok(size_c) = libc::c_int::try_from(size) else {
+        return false;
+    };
+    // SAFETY: `info` is a writable buffer of `size` bytes, the size this flavor fills.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            std::ptr::addr_of_mut!(info).cast(),
+            size_c,
+        )
+    };
+    got == size_c && info.pbi_status != libc::SZOMB && info.pbi_ppid == parent
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn writer_alive(_pid: u32, _parent: u32) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,6 +794,7 @@ mod tests {
             resume_hold: Duration::from_secs(30),
             dwell: Duration::from_secs(120),
             margin: GIB,
+            busy_allowance: 2 * GIB,
             risc0_horizon: Duration::from_secs(600),
             flap_window: Duration::from_secs(900),
             max_backoff: 4,
@@ -1096,7 +1185,8 @@ mod tests {
         assert!(b.inherit(
             &back,
             Duration::from_secs(1_250),
-            Duration::from_secs(1_250)
+            Duration::from_secs(1_250),
+            true
         ));
         assert_eq!(b.level(), Some(Level::Run(Setting::Pow27)));
         assert_eq!(b.cap(Setting::Pow28), Some(Setting::Pow27));
@@ -1104,7 +1194,8 @@ mod tests {
         assert!(!c.inherit(
             &back,
             Duration::from_secs(9_999),
-            Duration::from_secs(9_999)
+            Duration::from_secs(9_999),
+            true
         ));
         assert_eq!(c.level(), None);
     }
@@ -1228,16 +1319,19 @@ mod tests {
     /// The Groth16 helper's phase inflates the reading (own server group credited, free + inactive
     /// not down by as much): those fitting samples during a proof do not take misfits back, so a
     /// shortage that starts during back-to-back short proofs still drops (reviewer's p2 series:
-    /// ~2 misfit core-phase samples, then inflated helper-phase ones).
+    /// ~2 misfit core-phase samples, then inflated helper-phase ones). Fix round 2: a real shortage
+    /// is one that misses the line by more than the busy allowance during the proof (the core
+    /// phase's own dip, about 1.2 GiB, on top of an idle reading 1 GiB under the line).
     #[test]
     fn inflated_samples_during_a_proof_do_not_hide_a_shortage() {
         let mut a = Adapter::new(quick());
         a.started(Duration::ZERO, Setting::Pow28);
         let mut t = 0;
         let mut dropped = None;
-        // Proofs back to back: 2 core samples below 2^28's line (24.95), 2 helper samples at 36 GiB.
+        // Proofs back to back: 2 core samples 2.2 GiB below 2^28's line (24.95), 2 helper samples
+        // at 36 GiB.
         'outer: for _ in 0..10 {
-            for (u, busy) in [(24.6, true), (24.6, true), (36.0, true), (36.0, true)] {
+            for (u, busy) in [(22.75, true), (22.75, true), (36.0, true), (36.0, true)] {
                 t += 5;
                 if let Some(c) = a.observe(&sample(t, u, busy)) {
                     dropped = Some((t, c.to));
@@ -1251,7 +1345,7 @@ mod tests {
         b.started(Duration::ZERO, Setting::Pow28);
         let mut t = 0;
         for _ in 0..10 {
-            for u in [24.6, 24.6, 36.0, 36.0] {
+            for u in [22.75, 22.75, 36.0, 36.0] {
                 t += 5;
                 assert!(b.observe(&sample(t, u, false)).is_none());
             }
@@ -1313,7 +1407,12 @@ mod tests {
         assert_eq!((r.at, r.changed, r.dropped), (10_000, 9_900, 9_900));
         // The successor starts 10 s later (Unix 10_010), its clock at 7 s: the change is 110 s old.
         let mut b = Adapter::new(quick());
-        assert!(b.inherit(&r, Duration::from_secs(7_000), Duration::from_secs(10_010)));
+        assert!(b.inherit(
+            &r,
+            Duration::from_secs(7_000),
+            Duration::from_secs(10_010),
+            true
+        ));
         assert_eq!(b.last_change, Some(Duration::from_secs(7_000 - 110)));
         // A dwell of 120 s since that change then ends 10 s later on the successor's clock.
         assert_eq!(
@@ -1327,5 +1426,132 @@ mod tests {
             .changed,
             9_900
         );
+    }
+
+    /// Back-to-back proofs on a warm server (fix round 2, the reviewer's simulation): each proof
+    /// 25 s, its core phase reading `dip` GiB below the idle figure for its first 10 s (memory the
+    /// proof uses outside the server group's footprint), then the Groth16 helper's inflated
+    /// reading; `gap` seconds idle between proofs; samples every 5 s at the defaults after a
+    /// settled start. Returns the changes over 40 proofs and the time spent paused.
+    fn warm_proofs(start: Setting, idle: f64, dip: f64, gap: u64) -> (Vec<(u64, Change)>, u64) {
+        let cfg = Config {
+            settle: Duration::ZERO,
+            ..Config::DEFAULT
+        };
+        let mut a = Adapter::new(cfg);
+        a.started(Duration::ZERO, start);
+        // When proofs run: from t = 5 s, every 25 + gap s (the start is settled: settle 0).
+        let period = 25 + gap;
+        let first = 5;
+        let end = first + 40 * period;
+        let mut ch = Vec::new();
+        let mut paused = 0;
+        for t in (5..end).step_by(5) {
+            let into = t.checked_sub(first).map(|d| d % period);
+            let (u, busy) = match into {
+                Some(d) if d < 10 => (idle - dip, true),
+                Some(d) if d < 25 => (idle + 4.0, true),
+                _ => (idle, false),
+            };
+            if let Some(c) = a.observe(&sample(t, u, busy)) {
+                ch.push((t, c));
+            }
+            if a.level() == Some(Level::Paused) {
+                paused += 5;
+            }
+        }
+        (ch, paused)
+    }
+
+    /// The worker's own proofs do not pause it: a level that fits idle by less than the core
+    /// phase's dip (2^27's line is 23.45 GiB; idle 24.3 or 24.6 GiB, dip 1.2 GiB, gaps of 0-5 s)
+    /// stays put, where before fix round 2 it was paused for ~88% of 40 proofs; likewise 2^28
+    /// (line 24.95 GiB) with idle 25.5-25.8 GiB and a 0.9 GiB dip does not drop to 2^27.
+    #[test]
+    fn back_to_back_proofs_on_a_warm_server_do_not_pause_it() {
+        for idle in [23.6, 24.3, 24.6, 25.0] {
+            for gap in [0, 2, 5, 10] {
+                let (ch, paused) = warm_proofs(Setting::Pow27, idle, 1.2, gap);
+                assert!(ch.is_empty(), "idle {idle} gap {gap}: {:?}", levels(&ch));
+                assert_eq!(paused, 0);
+            }
+        }
+        for idle in [25.5, 25.8] {
+            for gap in [0, 5] {
+                let (ch, _) = warm_proofs(Setting::Pow28, idle, 0.9, gap);
+                assert!(ch.is_empty(), "idle {idle} gap {gap}: {:?}", levels(&ch));
+            }
+        }
+        // Memory that really falls during back-to-back proofs still drops the level: idle 1 GiB
+        // under 2^27's line, the dip on top of it misses by more than the allowance.
+        let (ch, _) = warm_proofs(Setting::Pow27, 22.45, 1.2, 0);
+        assert_eq!(levels(&ch).first().map(|c| c.1), Some("paused"), "{ch:?}");
+        assert!(
+            ch[0].1.reason.contains("during a proof"),
+            "{}",
+            ch[0].1.reason
+        );
+        // ... and an idle shortage drops it whatever the proofs do (the idle samples between them).
+        let (ch, _) = warm_proofs(Setting::Pow28, 24.5, 0.0, 10);
+        assert_eq!(levels(&ch).first().map(|c| c.1), Some("2^27"), "{ch:?}");
+    }
+
+    /// A pause is inherited only from a writer that is alive; from a dead one the successor starts
+    /// at 2^27 with the predecessor's times and backoff (fix round 2).
+    #[test]
+    fn a_pause_is_not_inherited_from_a_dead_writer() {
+        let r = Record {
+            level: Level::Paused,
+            pid: 4242,
+            at: 10_000,
+            changed: 9_990,
+            dropped: 9_990,
+            risen: 9_000,
+            backoff: 2,
+            reason: "seeded".into(),
+        };
+        let (now, wall) = (Duration::from_secs(500), Duration::from_secs(10_005));
+        let mut live = Adapter::new(quick());
+        assert!(live.inherit(&r, now, wall, true));
+        assert_eq!(live.level(), Some(Level::Paused));
+        let mut dead = Adapter::new(quick());
+        assert!(dead.inherit(&r, now, wall, false));
+        assert_eq!(dead.level(), Some(Level::Run(Setting::Pow27)));
+        assert_eq!(dead.cap(Setting::Pow28), Some(Setting::Pow27));
+        assert_eq!(dead.backoff, 2);
+        assert_eq!(dead.last_drop, Some(Duration::from_secs(500 - 15)));
+        // A dead writer's 2^28 or 2^27 is taken as it is.
+        let mut b = Adapter::new(quick());
+        assert!(b.inherit(
+            &Record {
+                level: Level::Run(Setting::Pow28),
+                ..r.clone()
+            },
+            now,
+            wall,
+            false
+        ));
+        assert_eq!(b.level(), Some(Level::Run(Setting::Pow28)));
+    }
+
+    /// The liveness probe: this process's child is alive until it exits (a zombie is not), and a
+    /// process that is not the expected parent's child is not this miner's worker.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_writer_probe_sees_zombies_and_strangers() {
+        let me = std::process::id();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        assert!(writer_alive(child.id(), me));
+        assert!(!writer_alive(child.id(), me + 1));
+        child.kill().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!writer_alive(child.id(), me), "a zombie is not alive");
+        child.wait().unwrap();
+        assert!(!writer_alive(child.id(), me));
+        assert!(!writer_alive(1, me));
+        assert!(!writer_alive(0, me));
     }
 }

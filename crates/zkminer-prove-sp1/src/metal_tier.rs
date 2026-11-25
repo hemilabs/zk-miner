@@ -739,6 +739,8 @@ struct State {
     adapter: Option<Adapter>,
     /// The level the worker loop last acted on ([`between_jobs`]).
     applied: Option<Level>,
+    /// Jobs that started with an upshift decided but deferred ([`between_jobs`]).
+    upshift_deferred: u32,
     /// Why the level is what it is (the last change's reason), for the state file.
     reason: String,
     /// The state file the dispatcher handed this worker (`sp1_metal_adapt::STATE_FILE_ENV`).
@@ -756,6 +758,7 @@ static STATE: std::sync::Mutex<State> = std::sync::Mutex::new(State {
     cpu_prover_coming: false,
     adapter: None,
     applied: None,
+    upshift_deferred: 0,
     reason: String::new(),
     state_file: None,
     written_at: None,
@@ -868,7 +871,12 @@ pub(crate) fn choose_for_server_start() -> Result<Setting, String> {
             Ok(setting)
         }
         Decision::Refuse { message, permanent } => {
-            tracing::error!("SP1 Metal: not starting the server: {message}");
+            // Fix round 2: a refusal while paused is the adaptation working, not a fault.
+            if !permanent && is_paused_refusal(&message) {
+                tracing::info!("SP1 Metal: not starting the server: {message}");
+            } else {
+                tracing::error!("SP1 Metal: not starting the server: {message}");
+            }
             Err(if permanent {
                 format!(
                     "{}: {message}",
@@ -1027,12 +1035,21 @@ pub(crate) fn pressure_now() -> Pressure {
         .map_or(Pressure::Normal, Pressure::from_sysctl)
 }
 
+/// The words every refusal while paused carries ([`paused_message`], [`is_paused_refusal`]).
+const PAUSED_MARK: &str = "SP1 on Metal is paused for memory";
+
 /// The message refusing a server start while the adaptation is paused.
 fn paused_message(reason: &str) -> String {
     format!(
-        "SP1 on Metal is paused for memory ({reason}); it takes SP1 jobs again once a setting has \
-         fitted for a while; retry later"
+        "{PAUSED_MARK} ({reason}); it takes SP1 jobs again once a setting has fitted for a while; \
+         retry later"
     )
+}
+
+/// Whether a server-start refusal is the adaptation's pause (an expected state, logged at INFO,
+/// not a fault).
+pub(crate) fn is_paused_refusal(message: &str) -> bool {
+    message.contains(PAUSED_MARK)
 }
 
 /// [`choose_for_server_start`]'s decision under the adaptation's level (pure apart from the
@@ -1212,23 +1229,38 @@ pub(crate) fn adapt_start() -> bool {
                 .ok()
                 .and_then(|text| Record::parse(&text));
             if let Some(r) = inherited {
-                if adapter.inherit(&r, clock(), now_unix()) {
-                    tracing::info!(
-                        "SP1 Metal adaptation: level {} inherited from worker {} ({})",
-                        r.level.name(),
-                        r.pid,
-                        r.reason
-                    );
+                // The predecessor is a sibling: the same dispatcher spawned it (fix round 2: a
+                // pause is not taken over from a worker that has exited, as the dispatcher stops
+                // holding claims for it then).
+                let alive = adapt::writer_alive(r.pid, std::os::unix::process::parent_id());
+                if adapter.inherit(&r, clock(), now_unix(), alive) {
+                    let taken = adapter.level().map_or("none", Level::name);
+                    if taken == r.level.name() {
+                        tracing::info!(
+                            "SP1 Metal adaptation: level {taken} inherited from worker {} ({})",
+                            r.pid,
+                            r.reason
+                        );
+                    } else {
+                        tracing::info!(
+                            "SP1 Metal adaptation: worker {} was {} and has exited: starting at \
+                             {taken} with its change times ({})",
+                            r.pid,
+                            r.level.name(),
+                            r.reason
+                        );
+                    }
                     inherited_reason = Some(r.reason);
                 }
             }
         }
         tracing::info!(
-            "SP1 Metal adaptation on: sampling every {}s; down after {} sample(s), up after {}s \
-             with a {:.2} GiB margin and {}s after any change, resume after {}s, {}s of settling \
-             after a server start",
+            "SP1 Metal adaptation on: sampling every {}s; down after {} sample(s) ({:.2} GiB allowed \
+             for a running proof), up after {}s with a {:.2} GiB margin and {}s after any change, \
+             resume after {}s, {}s of settling after a server start",
             cfg.sample.as_secs(),
             cfg.down_samples,
+            gib(cfg.busy_allowance),
             cfg.up_hold.as_secs(),
             gib(cfg.margin),
             cfg.dwell.as_secs(),
@@ -1241,6 +1273,9 @@ pub(crate) fn adapt_start() -> bool {
             // before its prewarm) is the adaptation's first start.
             if let Some(running) = st.chosen {
                 adapter.started(clock(), running);
+            }
+            if let Some(applied) = inherited_applied(adapter.level(), st.chosen) {
+                st.applied = Some(applied);
             }
             st.adapter = Some(adapter);
             st.state_file = state_file;
@@ -1266,6 +1301,14 @@ pub(crate) fn adapt_start() -> bool {
         }
         true
     })
+}
+
+/// What the worker loop has in effect at the adaptation's start: an inherited pause with no server
+/// running is the loop's state already (the handshake's prewarm is refused), so that when the pause
+/// ends [`step_for`] prewarms the server instead of leaving the first job a cold start (fix round
+/// 2). `None` otherwise (the first server start sets the level).
+fn inherited_applied(level: Option<Level>, chosen: Option<Setting>) -> Option<Level> {
+    (level == Some(Level::Paused) && chosen.is_none()).then_some(Level::Paused)
 }
 
 /// The sampler thread: the pressure level every second, a full sample every `every` or at once
@@ -1435,22 +1478,60 @@ pub(crate) fn step_for(
     (step, Some(level))
 }
 
+/// An upshift waits for an idle moment of the worker loop (no command for a second), but for at
+/// most this many jobs: under jobs sent back to back with no such moment, it is then applied
+/// before the next job (that job waits for the restart and the new server's setup, about 4-5 s
+/// measured on a warm shader cache) rather than never (fix round 2).
+pub(crate) const UPSHIFT_MAX_DEFERRED_JOBS: u32 = 3;
+
 /// Between jobs (the worker loop, idle or about to start a job): the step the adaptation's level
 /// asks for, if any ([`step_for`]). `server_up`: a server is up or being prewarmed.
+/// `urgent_only` (a job is about to start) defers an upshift, for at most
+/// [`UPSHIFT_MAX_DEFERRED_JOBS`] jobs.
 pub(crate) fn between_jobs(server_up: bool, urgent_only: bool) -> Option<Step> {
     let mut st = state();
     let level = st.adapter.as_ref()?.level()?;
     let running = st.chosen.filter(|_| server_up);
-    let (step, applied) = step_for(
+    let (step, applied, deferred) = step_bounded(
         level,
         st.applied,
         running,
         server_up,
         urgent_only,
+        st.upshift_deferred,
         &st.reason,
     );
     st.applied = applied;
+    st.upshift_deferred = deferred;
     step
+}
+
+/// [`step_for`] with the deferral bound: `deferred` jobs have started with this upshift deferred so
+/// far; returns the step, the level acted on and the new count.
+fn step_bounded(
+    level: Level,
+    applied: Option<Level>,
+    running: Option<Setting>,
+    server_up: bool,
+    urgent_only: bool,
+    deferred: u32,
+    reason: &str,
+) -> (Option<Step>, Option<Level>, u32) {
+    let urgent = urgent_only && deferred < UPSHIFT_MAX_DEFERRED_JOBS;
+    let (step, now_applied) = step_for(level, applied, running, server_up, urgent, reason);
+    if now_applied != Some(level) {
+        // The upshift was deferred (the only case `step_for` leaves the level unapplied).
+        return (step, now_applied, deferred + 1);
+    }
+    if urgent_only && !urgent {
+        if let Some(Step::Restart(why)) = &step {
+            tracing::info!(
+                "SP1 Metal adaptation: {why}; applied before a job after {deferred} job(s) with \
+                 no idle moment"
+            );
+        }
+    }
+    (step, now_applied, 0)
 }
 
 #[cfg(test)]
@@ -2132,6 +2213,7 @@ mod tests {
             cpu_prover_coming: false,
             adapter,
             applied: None,
+            upshift_deferred: 0,
             reason: "why".into(),
             state_file: None,
             written_at: None,
@@ -2287,5 +2369,55 @@ mod tests {
         assert_eq!(step_for(p27, Some(p28), None, true, false, "r").0, None);
         // The running setting already at the level: nothing.
         assert_eq!(step_for(p27, None, s27, true, false, "r").0, None);
+    }
+
+    /// Fix round 2: an upshift waits for an idle moment for at most `UPSHIFT_MAX_DEFERRED_JOBS`
+    /// jobs, then is applied before the next one; a downshift never waits; idle resets the count.
+    #[test]
+    fn an_upshift_is_deferred_for_a_bounded_number_of_jobs() {
+        let (p27, p28) = (Level::Run(Setting::Pow27), Level::Run(Setting::Pow28));
+        let s27 = Some(Setting::Pow27);
+        let mut applied = Some(p27);
+        let mut deferred = 0;
+        let mut jobs = 0;
+        loop {
+            let (s, a, d) = step_bounded(p28, applied, s27, true, true, deferred, "r");
+            jobs += 1;
+            applied = a;
+            deferred = d;
+            if s.is_some() {
+                assert!(
+                    matches!(&s, Some(Step::Restart(w)) if w.starts_with("upshift")),
+                    "{s:?}"
+                );
+                break;
+            }
+            assert!(jobs <= UPSHIFT_MAX_DEFERRED_JOBS, "never applied");
+        }
+        assert_eq!(jobs, UPSHIFT_MAX_DEFERRED_JOBS + 1);
+        assert_eq!((applied, deferred), (Some(p28), 0));
+        // An idle tick applies it at once and resets the count.
+        let (s, a, d) = step_bounded(p28, Some(p27), s27, true, false, 2, "r");
+        assert!(s.is_some() && a == Some(p28) && d == 0);
+        // A downshift before a job is not counted as deferred.
+        let (s, _, d) = step_bounded(p27, Some(p28), Some(Setting::Pow28), true, true, 0, "r");
+        assert!(s.is_some() && d == 0);
+    }
+
+    /// Fix round 2: an inherited pause with no server is the loop's applied state, so its end
+    /// prewarms; anything else leaves it to the first server start.
+    #[test]
+    fn an_inherited_pause_ends_with_a_prewarm() {
+        let p27 = Level::Run(Setting::Pow27);
+        let applied = inherited_applied(Some(Level::Paused), None);
+        assert_eq!(applied, Some(Level::Paused));
+        let (s, _) = step_for(p27, applied, None, false, true, "r");
+        assert!(matches!(s, Some(Step::Prewarm(_))), "{s:?}");
+        assert_eq!(inherited_applied(Some(p27), None), None);
+        assert_eq!(
+            inherited_applied(Some(Level::Paused), Some(Setting::Pow27)),
+            None
+        );
+        assert_eq!(inherited_applied(None, None), None);
     }
 }

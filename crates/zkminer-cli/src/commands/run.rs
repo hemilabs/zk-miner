@@ -5043,7 +5043,6 @@ fn spawn_sp1_warmup() {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// SP1 on Metal (ZS3d): the dashboard line for a change of `backend`'s pause (`pause` is the
 /// reason while paused), or `None` when nothing changed since the last call: once when a pause
 /// starts or its reason changes, once when it ends. Only `sp1` is tracked.
@@ -5067,6 +5066,7 @@ fn sp1_metal_pause_note(backend: &str, pause: Option<&str>) -> Option<String> {
     Some(line)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn miner_brain(
     client: ChainClient,
     state: zkminer_tui::state::SharedState,

@@ -8192,6 +8192,21 @@ impl WorkerPool {
         self.reserve_host_memory(want, key)
     }
 
+    /// SP1 on Metal (ZS3d): why no `backend` job may be claimed now, when an SP1 Metal worker of
+    /// this dispatcher has paused for memory (its state file; fails open: no file, a stale or
+    /// unreadable one, or a writer that is gone). A paused worker refuses every SP1 job until
+    /// memory returns, and a CPU SP1 proof would need more memory still, so every `sp1` claim waits.
+    /// Always `None` for other backends and off macOS. The caller reports it as a pause, not as a
+    /// box too small (`backend_fits_for_claim`).
+    pub fn sp1_metal_paused(&self, backend: &str) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        if backend == zkminer_prover_protocol::BACKEND_SP1 {
+            return crate::sp1_metal_state::paused_now();
+        }
+        let _ = backend;
+        None
+    }
+
     /// Could this host run the concurrent set that claiming one more `backend` job implies?
     ///
     /// For the CLAIM decision, and the question is deliberately NOT "does one more peak fit on top
@@ -8213,21 +8228,6 @@ impl WorkerPool {
     /// `outstanding` counts claims not yet finished, spawned or not. Those already spawned are also
     /// in `reserved_host_memory`, which is why the committed term below uses the concurrency bound
     /// rather than adding the two together.
-    /// SP1 on Metal (ZS3d): why no `backend` job may be claimed now, when an SP1 Metal worker of
-    /// this dispatcher has paused for memory (its state file; fails open: no file, a stale or
-    /// unreadable one, or a writer that is gone). A paused worker refuses every SP1 job until
-    /// memory returns, and a CPU SP1 proof would need more memory still, so every `sp1` claim waits.
-    /// Always `None` for other backends and off macOS. The caller reports it as a pause, not as a
-    /// box too small (`backend_fits_for_claim`).
-    pub fn sp1_metal_paused(&self, backend: &str) -> Option<String> {
-        #[cfg(target_os = "macos")]
-        if backend == zkminer_prover_protocol::BACKEND_SP1 {
-            return crate::sp1_metal_state::paused_now();
-        }
-        let _ = backend;
-        None
-    }
-
     pub fn backend_fits_for_claim(
         &self,
         expected_peak: u64,

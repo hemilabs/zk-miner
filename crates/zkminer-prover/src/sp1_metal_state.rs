@@ -59,9 +59,17 @@ pub fn paused(dir: &Path, dispatcher_pid: u32, now: Duration) -> Option<String> 
     None
 }
 
-/// Whether process `pid` exists (a signal-0 probe; `EPERM` means it exists). Elsewhere than Unix
-/// always true: nothing there writes a record.
-#[cfg(unix)]
+/// Whether the record's writer `pid` is a live worker of this dispatcher. On macOS (where the
+/// records are written): it exists, is not a zombie (exited and not reaped yet) and is this
+/// process's child, so neither a dead worker nor a pid reused by another process holds claims
+/// (`sp1_metal_adapt::writer_alive`). Elsewhere on Unix a signal-0 probe (`EPERM` means it
+/// exists), and always true off Unix: nothing there writes a record.
+#[cfg(target_os = "macos")]
+fn alive(pid: u32) -> bool {
+    crate::sp1_metal_adapt::writer_alive(pid, std::process::id())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 fn alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
@@ -92,11 +100,33 @@ mod tests {
     use super::*;
     use crate::sp1_metal_sizing::Setting;
 
-    fn record(level: Level, at: u64) -> Record {
+    /// A live writer: a child of this test process (on macOS a record's writer must be the
+    /// dispatcher's child, alive and not a zombie, to hold claims). Killed and reaped on drop.
+    #[cfg(unix)]
+    struct Writer(std::process::Child);
+
+    #[cfg(unix)]
+    impl Drop for Writer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    fn writer() -> Writer {
+        Writer(
+            std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn record(level: Level, at: u64, pid: u32) -> Record {
         Record {
             level,
-            // A process that exists (this test's): a record's writer must be alive to hold claims.
-            pid: std::process::id(),
+            pid,
             at,
             changed: at,
             dropped: at,
@@ -112,6 +142,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let now = Duration::from_secs(1_000_000);
+        #[cfg(unix)]
+        let live = writer();
+        #[cfg(unix)]
+        let pid = live.0.id();
+        // Off Unix every writer counts as alive.
+        #[cfg(not(unix))]
+        let pid = std::process::id();
         assert_eq!(paused(&dir, 5, now), None);
         let path = state_file(&dir, 5, "sp1:metal/0");
         assert!(path
@@ -122,14 +159,14 @@ mod tests {
             .ends_with("sp1_metal_0.state"));
         std::fs::write(
             &path,
-            record(Level::Run(Setting::Pow27), 1_000_000).to_line(),
+            record(Level::Run(Setting::Pow27), 1_000_000, pid).to_line(),
         )
         .unwrap();
         assert_eq!(paused(&dir, 5, now), None);
-        std::fs::write(&path, record(Level::Paused, 1_000_000).to_line()).unwrap();
+        std::fs::write(&path, record(Level::Paused, 1_000_000, pid).to_line()).unwrap();
         let why = paused(&dir, 5, now).expect("paused");
         assert!(
-            why.contains(&std::process::id().to_string()) && why.contains("not enough memory"),
+            why.contains(&pid.to_string()) && why.contains("not enough memory"),
             "{why}"
         );
         // A record whose writer has exited does not hold claims (a child that has been reaped).
@@ -138,13 +175,26 @@ mod tests {
             let mut gone = std::process::Command::new("true").spawn().unwrap();
             let gone_pid = gone.id();
             gone.wait().unwrap();
-            let dead = Record {
-                pid: gone_pid,
-                ..record(Level::Paused, 1_000_000)
-            };
+            let dead = record(Level::Paused, 1_000_000, gone_pid);
             std::fs::write(&path, dead.to_line()).unwrap();
             assert_eq!(paused(&dir, 5, now), None);
-            std::fs::write(&path, record(Level::Paused, 1_000_000).to_line()).unwrap();
+            std::fs::write(&path, record(Level::Paused, 1_000_000, pid).to_line()).unwrap();
+        }
+        // Fix round 2, on macOS: a writer that has exited but is not reaped yet (a zombie), and a
+        // live process that is not this dispatcher's child (a reused pid), hold no claims either.
+        #[cfg(target_os = "macos")]
+        {
+            let mut zombie = std::process::Command::new("true").spawn().unwrap();
+            let zpid = zombie.id();
+            std::thread::sleep(Duration::from_millis(500));
+            std::fs::write(&path, record(Level::Paused, 1_000_000, zpid).to_line()).unwrap();
+            assert_eq!(paused(&dir, 5, now), None);
+            zombie.wait().unwrap();
+            // launchd (pid 1) exists and is nobody's child here.
+            std::fs::write(&path, record(Level::Paused, 1_000_000, 1).to_line()).unwrap();
+            assert_eq!(paused(&dir, 5, now), None);
+            std::fs::write(&path, record(Level::Paused, 1_000_000, pid).to_line()).unwrap();
+            assert!(paused(&dir, 5, now).is_some());
         }
         // Another dispatcher's file, a stale one and garbage are ignored.
         assert_eq!(paused(&dir, 6, now), None);
