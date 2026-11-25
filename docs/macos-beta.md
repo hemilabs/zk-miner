@@ -581,7 +581,7 @@ proofs**, never during one (`docs/metal-port-notes/SP1-ZS3d.md`):
 
 - **Down fast.** When the running setting does not fit on 3 samples more than it fits (a leaky
   count, so memory that is short on most samples drops too; one sample at critical pressure is
-  enough, even in the 30 s after a server start), the worker ends its server between jobs and starts
+  enough between proofs, even in the 30 s after a server start), the worker ends its server between jobs and starts
   one with `2^27`; when neither fits it **pauses**: it ends the server (and drops a CPU prover it
   holds), refuses SP1 proofs with a "paused for memory" error (not a decline: the handshake stands),
   and the miner claims no SP1 job meanwhile: the dashboard says "Not claiming sp1 jobs: SP1 on Metal
@@ -591,10 +591,19 @@ proofs**, never during one (`docs/metal-port-notes/SP1-ZS3d.md`):
   like any job that could not get memory). A Prove that reaches the worker anyway (sent in the
   instant before its state file said paused, or whose own server start finds too little memory) is
   refused with an ordinary error and costs that job one prove attempt; mapping it to a wait is
-  ZS4/ZS11's.
+  ZS4/ZS11's. A worker started after a paused one has exited (the miner ended it for memory, or
+  recycled it) does not take the pause over: it starts at `2^27`, which it pauses again only if its
+  own samples say so. The worker logs a pause and the refusals it causes at INFO, not as errors.
 - **Samples during a proof** count only against the running setting: the Groth16 helper's phase
-  makes the memory figure look larger than it is, so a fitting sample then proves nothing.
-- **Up slowly, one step at a time.** `2^27` rises to `2^28` only after `2^28` has fitted with 1 GiB
+  makes the memory figure look larger than it is, so a fitting sample then proves nothing. They
+  also allow for the proof's own use: on a warm server a proof reads 0.4-1.5 GiB under the idle
+  figure, and for a moment up to 4.7 GiB as the Groth16 helper starts (measured on an M5 Max), so
+  a sample taken during a proof counts against the setting only when it is more than 2 GiB short
+  and the one before it was too; critical memory pressure during a proof counts the same way. A
+  Mac whose memory fits the setting between proofs is therefore not paused by its own proofs.
+- **Up slowly, one step at a time** (between proofs: when jobs arrive back to back with no idle
+  second between them, a decided rise waits for at most 3 jobs, then the 4th waits for the
+  restart). `2^27` rises to `2^28` only after `2^28` has fitted with 1 GiB
   to spare on every sample for 5 minutes, and at least 10 minutes after the last change. A pause
   ends after `2^27` has fitted with 1 GiB to spare for 1 minute, and always to `2^27`; `2^28` then
   follows by the rule above, so leaving a pause never reaches `2^28` sooner than a downshift does.
@@ -603,12 +612,14 @@ proofs**, never during one (`docs/metal-port-notes/SP1-ZS3d.md`):
   at the most it held over the last 30 minutes, so SP1 does not grow into memory RISC Zero just used.
   The waits run on a monotonic clock that stands still while the Mac sleeps: a sleep or a clock
   change never counts as time memory was free.
-- **Cost of a switch:** ending the server (well under a second) and starting the new one in the
-  background (server and key setup, about 4-5 s on a warm shader cache), measured on an M5 Max.
+- **Cost of a switch:** ending the server (well under a second), waiting for its memory to come
+  back (0.1-2 s) and starting the new one in the background (server and key setup, about 4.2 s on
+  a warm shader cache): 4.3-6.2 s in all, measured on an M5 Max.
 - `ZKMINER_SP1_METAL_ADAPT=off` keeps whatever each server start chose; `SP1_METAL_TIER_SETTINGS=2^27`
   or `2^28` (the operator's own choice) also turns the adaptation off. The waits can be set with
   `ZKMINER_SP1_METAL_ADAPT_{SAMPLE,UP,RESUME,DWELL,SETTLE,RISC0,FLAP}_SECS`,
-  `ZKMINER_SP1_METAL_ADAPT_DOWN_SAMPLES` and `ZKMINER_SP1_METAL_ADAPT_MARGIN` (for tests).
+  `ZKMINER_SP1_METAL_ADAPT_DOWN_SAMPLES`, `ZKMINER_SP1_METAL_ADAPT_MARGIN` and
+  `ZKMINER_SP1_METAL_ADAPT_BUSY_ALLOWANCE` (for tests).
 - If the worker cannot write its state file it warns once ("could not write the state file"); the
   miner then does not see a pause and may hand it SP1 jobs that it refuses.
 - ZS2's footprint guard stays the emergency stop: a proof whose group passes the worker's ceiling is
