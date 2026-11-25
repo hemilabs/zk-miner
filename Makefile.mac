@@ -71,7 +71,7 @@
 # Don't run two local-mode recipes in one checkout at once (they share Cargo.lock).
 # Override any of ZKMINER_ROOT, ENV_SH, RISC0_DIR, RISC0_SRC, PROVERS_DIR, JOBS on the command line,
 # and for SP1 any of SP1_DIR, SP1_SRC, ZKMINER_SP1_GUESTS_DIR, SP1_TARGET_DIR, SP1_SERVER_TARGET_DIR,
-# SP1_BIN_DIR, ZKMINER_MACOS_MIN, SP1_ALLOW_DIRTY, SP1_INSTALL_UNGATED.
+# SP1_BIN_DIR, SP1_SERVER_RUST, ZKMINER_MACOS_MIN, SP1_ALLOW_DIRTY, SP1_INSTALL_UNGATED.
 
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
@@ -251,6 +251,9 @@ ZKMINER_SP1_GUESTS_DIR ?= $(ZKMINER_ROOT)/fixtures/sp1/elf
 SP1_TARGET_DIR         ?= $(MAKEFILE_DIR)/target/sp1
 SP1_SERVER_TARGET_DIR  ?= $(MAKEFILE_DIR)/target/sp1-server
 SP1_BIN_DIR            ?= $(HOME)/.sp1/bin
+# The Rust the server is built with (ZS7): this repository's rust-toolchain.toml channel, as in CI
+# (scripts/ci/macos-sp1.sh), not the hemilabs/sp1 tree's own unpinned "stable".
+SP1_SERVER_RUST        ?= $(shell sed -n 's/^channel = "\(.*\)"/\1/p' "$(MAKEFILE_DIR)/rust-toolchain.toml")
 # Absolute, normalized (no trailing or doubled /): cargo reports the binary it built at its
 # normalized absolute path, which the link check compares, and the server builds in $(SP1_DIR).
 override SP1_TARGET_DIR        := $(abspath $(SP1_TARGET_DIR))
@@ -580,11 +583,13 @@ mac-check-sp1: mac-prereqs-sp1
 # (sp1-groth16.sh, ZS6; no cargo, no GPU, no network). One test at a time: the
 # pk_cache tests each run a guest on SP1's CPU executor client, several GiB apiece, which together
 # exceed what a 24 or 36 GB Mac has free (four at once were killed by the memory guard).
+# SP1_TEST_ARGS: more arguments for the test binary (CI, ZS7: --skip <test> for the host tests).
+SP1_TEST_ARGS ?=
 mac-test-sp1:
 	@bash "$(MAKEFILE_DIR)/scripts/mac/test-sp1-build.sh"
 	@bash "$(MAKEFILE_DIR)/scripts/mac/test-sp1-groth16.sh"
 	@$(CARGO_ENV) $(SP1_MINER) \
-	$(SP1_MCARGO) test $(SP1_LOCKED) --release -j $(JOBS) -p $(SP1_WORKER) --bin $(SP1_WORKER) -- --test-threads=1
+	$(SP1_MCARGO) test $(SP1_LOCKED) --release -j $(JOBS) -p $(SP1_WORKER) --bin $(SP1_WORKER) -- --test-threads=1 $(SP1_TEST_ARGS)
 
 # One after the other, also under make -j: never two heavy SP1 builds at once.
 mac-build-sp1:
@@ -617,12 +622,15 @@ mac-build-sp1-server:
 	if [ "$(SP1_MODE)" = git ] && [ "$$head" != "$(SP1_REV)" ]; then \
 	  echo "Makefile.mac: SP1_SRC=git: the server must be built from the commit the worker's SDK pins ($(SP1_REV)), and $(SP1_DIR) is at $$head (SP1_SRC=local builds both from it)" >&2; exit 1; fi; \
 	[ -f "$(SP1_DIR)/sp1-gpu/scripts/metal-env.sh" ] || { echo "Makefile.mac: $(SP1_DIR) at $${head:0:9} has no Metal backend (sp1-gpu/scripts/metal-env.sh; hemilabs/sp1 zkminer/metal has it)" >&2; exit 1; }; \
+	[ -n "$(SP1_SERVER_RUST)" ] || { echo "Makefile.mac: no channel in $(MAKEFILE_DIR)/rust-toolchain.toml (pass SP1_SERVER_RUST=...)" >&2; exit 1; }; \
 	cd "$(SP1_DIR)"; source sp1-gpu/scripts/metal-env.sh || exit 1; \
 	source "$(MAKEFILE_DIR)/scripts/mac/sp1-build-env.sh" --go || exit 1; \
+	export RUSTUP_TOOLCHAIN="$(SP1_SERVER_RUST)"; \
+	rv=$$(rustc -V) || { echo "Makefile.mac: rustc $(SP1_SERVER_RUST) does not run (rustup toolchain install $(SP1_SERVER_RUST))" >&2; exit 1; }; \
 	export CARGO_TARGET_DIR="$(SP1_SERVER_TARGET_DIR)"; mkdir -p "$$CARGO_TARGET_DIR"; \
 	log="$$CARGO_TARGET_DIR/sp1-server-build.log"; msgs="$$CARGO_TARGET_DIR/sp1-server-build.json"; \
 	rm -f "$(SP1_SERVER_BIN).sp1-commit"; \
-	echo "Makefile.mac: sp1-gpu-server (Metal) from $(SP1_DIR) at $${tag:0:9}$${tag:40}, CARGO_TARGET_DIR=$$CARGO_TARGET_DIR (log: $$log)" >&2; \
+	echo "Makefile.mac: sp1-gpu-server (Metal) from $(SP1_DIR) at $${tag:0:9}$${tag:40}, CARGO_TARGET_DIR=$$CARGO_TARGET_DIR, $$rv (log: $$log)" >&2; \
 	cargo build --locked --release -j $(JOBS) -p sp1-gpu-server --message-format=json-render-diagnostics 2>&1 > "$$msgs" | tee "$$log"; \
 	if [ "$$ZKMINER_MACOS_MIN" != sdk ] && ! "$(MAKEFILE_DIR)/scripts/mac/sp1-check-link.sh" "$$ZKMINER_MACOS_MIN" "$(SP1_SERVER_BIN)" "$$msgs" "$$CARGO_TARGET_DIR"; then \
 	  rm -f "$(SP1_SERVER_BIN)"; echo "Makefile.mac: removed $(SP1_SERVER_BIN): the minimum-macOS link check (macOS $$ZKMINER_MACOS_MIN) failed, the reason is above" >&2; exit 1; fi; \

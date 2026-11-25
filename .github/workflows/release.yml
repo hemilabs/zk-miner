@@ -18,6 +18,11 @@ on:
         description: 'Mine with the release on every GPU of the self-hosted runner first'
         type: boolean
         default: true
+      macos_sp1:
+        description: 'The macOS kit with SP1 on Metal (build-macos.yml sp1: on; off by default in the kit, D5); off: the RISC Zero kit. A tag reads the repository variable ZKMINER_MACOS_SP1 (default off)'
+        type: choice
+        options: [ 'off', 'on' ]
+        default: 'off'
 
 permissions:
   contents: read
@@ -74,6 +79,10 @@ jobs:
   # (build-macos.yml, docs/ci-macos.md). Its metal-probe job is informational
   # and not run here: the kit's GPU validation is the user checklist on real
   # Macs (docs/macos-beta.md, docs/metal-port-notes/B9-M26.md).
+  # With SP1 (input macos_sp1, on a tag the variable ZKMINER_MACOS_SP1; ZS7) the
+  # kit also has the SP1 worker and its Metal server, built from the
+  # hemilabs/sp1 commit Cargo.toml pins only (assemble-release.sh refuses any
+  # other), with SP1 on Metal off by default (owner decision D5).
   # ---------------------------------------------------------------------------
   macos:
     needs: check-version
@@ -83,6 +92,7 @@ jobs:
     with:
       retention_days: 30
       metal_probe: false
+      sp1: ${{ inputs.macos_sp1 || vars.ZKMINER_MACOS_SP1 || 'off' }}
 
   # ---------------------------------------------------------------------------
   # Native Windows. The CUDA prover cannot be cross-compiled (it needs MSVC +
@@ -219,6 +229,14 @@ jobs:
         # runner and needs no action entry.
         run: |
           set -euo pipefail
+          # The macOS kit's BUILDINFO says whether it has SP1 (ZS7); its row below says so too.
+          macos_sp1=$(python3 -I -c 'import glob, sys, tarfile
+          kits = glob.glob("release/zkminer-*-macos-arm64.tar.gz")
+          if len(kits) != 1: sys.exit(f"want one macOS kit in release/, found {kits}")
+          with tarfile.open(kits[0]) as t:
+              m = next(m for m in t.getmembers() if m.name.count("/") == 1 and m.name.endswith("/BUILDINFO"))
+              bi = dict(l.split("=", 1) for l in t.extractfile(m).read().decode().splitlines() if "=" in l)
+          print(bi.get("sp1", "no"))')
           cat > notes.md <<'NOTES'
           ## zkminer ${{ github.ref_name }}
 
@@ -262,6 +280,21 @@ jobs:
           The native Windows CUDA prover is not included - see the release workflow
           for why.
           NOTES
+          if [ "$macos_sp1" = yes ]; then
+            python3 -I - notes.md <<'SP1'
+          import sys
+          p = sys.argv[1]
+          old = "the miner CLI and the RISC Zero prover for Apple Silicon GPUs (Metal), with `install.sh`, for Macs with 16 GB of memory or more."
+          new = ("the miner CLI, the RISC Zero prover and the SP1 prover for Apple Silicon GPUs (Metal), with `install.sh`: "
+                 "RISC Zero for Macs with 16 GB of memory or more, SP1 for Macs with 24 GB or more. SP1 on Metal is off "
+                 "until it is turned on (`ZKMINER_SP1_METAL=1`, the kit's README.md); `./install.sh --with-sp1-groth16` "
+                 "also downloads SP1's Groth16 circuit (6.2 GB).")
+          t = open(p).read()
+          if t.count(old) != 1:
+              sys.exit("release notes: the macOS row to extend for SP1 is not there once")
+          open(p, "w").write(t.replace(old, new))
+          SP1
+          fi
           gh release create "${GITHUB_REF_NAME}" \
             --title "zkminer ${GITHUB_REF_NAME}" \
             --notes-file notes.md \

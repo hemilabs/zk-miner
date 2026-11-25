@@ -186,7 +186,9 @@ against its pointer's sha256. Cargo's own checkout is never modified.
 The SP1 worker (`zkminer-prove-sp1`) and its Metal server (`sp1-gpu-server-metal`) build with
 Makefile.mac's SP1 targets (`make -f Makefile.mac help`; `docs/metal-port-notes/SP1-ZS5.md`). The kit
 includes them when it is built with `KIT_SP1=1` (item ZS6, `docs/macos-beta.md` "The kit with SP1");
-CI does not yet (item ZS7). What they need beyond the risc0 build:
+CI builds that kit when its SP1 setting is on (item ZS7: `build-macos.yml`'s sp1 job, `docs/ci-macos.md`
+"SP1 on Metal"; off by default, and it needs a pinned hemilabs/sp1 commit with the Metal port). What
+they need beyond the risc0 build:
 
 - **Go 1.24 or newer** on `PATH`, for the server only: gnark-ffi's build script runs `go build`
   (cgo) for the native Groth16 prover, a static library the server links with the CoreFoundation and
@@ -195,8 +197,10 @@ CI does not yet (item ZS7). What they need beyond the risc0 build:
   `../fixtures/sp1/elf`) must hold the 7 guests `build.rs` embeds, matching the committed
   `scripts/mac/sp1-guests.sha256`. Those are the bytes CI's `sp1-guests` job built (the Windows worker
   embeds the same artifact). `scripts/mac/sp1-guests.sh fetch <run-id> <dir>` downloads a run's
-  artifact with `gh` and installs it only if it matches. CI keeps the artifact for 7 days, so a
-  durable source (a release asset, or a longer retention) is still open for ZS7.
+  artifact with `gh` and installs it only if it matches. CI keeps that artifact for 7 days. The macOS
+  CI does not need it: its `sp1-guests` job rebuilds the guests the same way in every run with SP1
+  on, and the sp1 job takes them only when they match the pins (ZS7). For local builds the fixtures
+  stay the copy of record.
 - **The SP1 source.** The pinned hemilabs/sp1 rev has no Metal backend, and its `sp1-cuda` cannot
   start a server on Apple Silicon. `SP1_SRC=local` (the default when `SP1_DIR`, `../deps/sp1-metal`,
   holds a checkout) patches the Metal fork's crates in with `cargo --config`, as `RISC0_SRC=local`
@@ -213,7 +217,9 @@ CI does not yet (item ZS7). What they need beyond the risc0 build:
 - **jq** (`/usr/bin/jq` on macOS 15 and later), for the link check below.
 - **Disk.** The worker's target dir (`target/sp1`) took 6.5 GB here. The server's (`target/sp1-server`)
   needs tens of GB more; the only size measured is 26 GB apparent for a target copied from the fork's
-  (20 GB of it in `release/build`), not a fresh build. `mac-prereqs-sp1` warns below 40 GiB free.
+  (20 GB of it in `release/build`), not a fresh build. Fresh builds with CI's settings
+  (`CARGO_INCREMENTAL=0`, `CARGO_PROFILE_RELEASE_DEBUG=0`; ZS7, 2026-11-24): worker 2.7 GB, server
+  2.9 GB plus 0.27 GB of Go build cache. `mac-prereqs-sp1` warns below 40 GiB free.
   An install that runs out of disk fails and installs nothing.
 - **The minimum macOS** (`ZKMINER_MACOS_MIN`, default 26.0) for the Rust link, the `cc` objects and
   the cgo objects alike (`scripts/mac/sp1-build-env.sh`; the server build also sources the fork's

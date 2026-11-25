@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Checks the macOS beta kit tarball on any OS, without macOS tools (B9-CI).
 
-    check-macos-kit.py [--version V] [--commit SHA] [--require-validated] <zkminer-<version>-macos-arm64.tar.gz>...
+    check-macos-kit.py [--version V] [--commit SHA] [--require-validated] [--require-sp1-pin REV]
+                       <zkminer-<version>-macos-arm64.tar.gz>...
 
 The release's assemble job runs on Linux, where otool, lipo and codesign do not exist, so this reads
 the Mach-O load commands itself. It is the Mach-O counterpart of check-release-libs-inside.sh's ldd
@@ -33,6 +34,10 @@ For each tarball:
   SP1_TEXT and not NO_SP1_TEXT; with sp1=no (or no sp1 line, an older kit) none of those files is
   there and the README says NO_SP1_TEXT and not SP1_TEXT. No README keeps a <!-- kit: --> marker
   (assemble-macos.sh keeps the blocks of the kit's kind and drops the markers).
+  With --require-sp1-pin REV (the release, ZS7: REV is the hemilabs/sp1 commit Cargo.toml pins), a
+  kit with SP1 must have been built from that commit and nothing else: BUILDINFO sp1_rev=REV,
+  sp1_rev_dirty=no and sp1_src=git (the worker's SDK from the pinned git source, not a local
+  checkout). A kit without SP1 passes it.
 Exit 0 when every check passes; each failure is printed as a FAIL line.
 """
 import hashlib
@@ -130,7 +135,7 @@ def macho(name, data):
     return info
 
 
-def check_tarball(path, want_version, want_commit, require_validated=False):
+def check_tarball(path, want_version, want_commit, require_validated=False, sp1_pin=None):
     m = re.search(r'(?:^|/)(zkminer-([0-9][0-9A-Za-z.+-]*)-macos-arm64)\.tar\.gz$', path)
     if not m:
         fail(f'{path}: not a zkminer-<version>-macos-arm64.tar.gz')
@@ -210,7 +215,7 @@ def check_tarball(path, want_version, want_commit, require_validated=False):
     if sp1 not in ('yes', 'no'):
         fail(f'{path}: BUILDINFO sp1={sp1}, want yes or no')
     programs_wanted = PROGRAMS + (SP1_PROGRAMS if sp1 == 'yes' else ())
-    check_sp1(path, files, bi, sp1)
+    check_sp1(path, files, bi, sp1, sp1_pin)
     # Mach-O files
     programs = 0
     archives = 0
@@ -268,8 +273,9 @@ def check_tarball(path, want_version, want_commit, require_validated=False):
     print(f'{path}: version {version}, {len(files)} files, {programs} programs, {archives} GPU binary archives')
 
 
-def check_sp1(path, files, bi, sp1):
-    """A kit with SP1 has its files, the kill switch and the off default; one without has none."""
+def check_sp1(path, files, bi, sp1, sp1_pin=None):
+    """A kit with SP1 has its files, the kill switch and the off default; one without has none.
+    With sp1_pin, a kit with SP1 must be a clean build of that hemilabs/sp1 commit from git."""
     if sp1 != 'yes':
         present = [f for f in SP1_FILES if f in files]
         if present:
@@ -286,6 +292,11 @@ def check_sp1(path, files, bi, sp1):
     for key in ('sp1_rev', 'sp1_sdk_version', 'sp1_circuit_version', 'sp1_groth16_url'):
         if not bi.get(key):
             fail(f'{path}: BUILDINFO sp1=yes, but no {key}')
+    if sp1_pin is not None:
+        for key, want in (('sp1_rev', sp1_pin), ('sp1_rev_dirty', 'no'), ('sp1_src', 'git')):
+            if bi.get(key) != want:
+                fail(f'{path}: BUILDINFO {key}={bi.get(key)}, but a release ships SP1 only from the commit '
+                     f'Cargo.toml pins, from git and clean ({key}={want})')
 
 
 def check_readme(path, files, archives, sp1=False):
@@ -319,6 +330,7 @@ def check_readme(path, files, archives, sp1=False):
 def main(argv):
     want_version = want_commit = None
     require_validated = False
+    sp1_pin = None
     args = []
     i = 0
     while i < len(argv):
@@ -334,16 +346,25 @@ def main(argv):
             require_validated = True
             i += 1
             continue
+        if a == '--require-sp1-pin' and i + 1 < len(argv):
+            sp1_pin = argv[i + 1]
+            if not re.fullmatch(r'[0-9a-f]{40}', sp1_pin):
+                print(f'check-macos-kit.py: --require-sp1-pin needs a full commit (40 hex digits), not {sp1_pin!r}',
+                      file=sys.stderr)
+                return 2
+            i += 2
+            continue
         if a in ('-h', '--help'):
             print(__doc__)
             return 0
         args.append(a)
         i += 1
     if not args:
-        print('usage: check-macos-kit.py [--version V] [--commit SHA] [--require-validated] <kit tarball>...', file=sys.stderr)
+        print('usage: check-macos-kit.py [--version V] [--commit SHA] [--require-validated] [--require-sp1-pin REV] '
+              '<kit tarball>...', file=sys.stderr)
         return 2
     for p in args:
-        check_tarball(p, want_version, want_commit, require_validated)
+        check_tarball(p, want_version, want_commit, require_validated, sp1_pin)
     if fails:
         print(f'{len(fails)} check(s) failed')
         return 1

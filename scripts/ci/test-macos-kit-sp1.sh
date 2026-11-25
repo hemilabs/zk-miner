@@ -44,7 +44,11 @@
 #     ~/.sp1/bin server is exit 8, also without --sp1 once SP1 is installed. (Runs the RISC Zero
 #     worker's --metal-arch and the Metal device probe, so it needs a Mac with a GPU; run it under
 #     gpu-run --light.)
+#     KIT_SP1_TEST_SKIP_GPU=1 (CI, ZS7: a runner may have no Apple GPU) leaves out 6a, the one
+#     case that probes the device; 6b-6d need none.
 # KEEP_KITS=<dir> copies the two kits of cases 1 and 2 there (for test-check-macos-kit.sh).
+# SP1_TEST_TREE=<dir>: the hemilabs/sp1 tree whose crates/verifier/vk-artifacts/groth16_vk.bin the
+# stand-in SP1 tree takes (default <repo>/../deps/sp1-metal; CI: the job's checkout).
 # Needs about 1.5 GB in TMPDIR (point TMPDIR at persistent scratch) and a few minutes.
 set -euo pipefail
 ci=$(cd "$(dirname "$0")" && pwd)
@@ -115,10 +119,10 @@ fake_repo() { # <dir>: what assemble-macos.sh reads, the binaries in place, a st
   # version and the verifier's key.
   mkdir -p "$r/sp1/crates/verifier/vk-artifacts"
   echo v6.1.0 > "$r/sp1/SP1_CIRCUIT_VERSION"
-  cp "$repo/../deps/sp1-metal/crates/verifier/vk-artifacts/groth16_vk.bin" "$r/sp1/crates/verifier/vk-artifacts/" 2>/dev/null \
+  cp "${SP1_TEST_TREE:-$repo/../deps/sp1-metal}/crates/verifier/vk-artifacts/groth16_vk.bin" "$r/sp1/crates/verifier/vk-artifacts/" 2>/dev/null \
     || python3 -I - "$r" <<'PY'
 import sys
-sys.exit('need hemilabs/sp1 at <repo>/../deps/sp1-metal for crates/verifier/vk-artifacts/groth16_vk.bin')
+sys.exit('need hemilabs/sp1 at SP1_TEST_TREE (default <repo>/../deps/sp1-metal) for crates/verifier/vk-artifacts/groth16_vk.bin')
 PY
 }
 assemble() { # <repo> <out> [VAR=value ...]
@@ -334,7 +338,9 @@ fi
 
 # --- 6. macos-smoke.sh ------------------------------------------------------------------------
 if [ -n "$sp1_kit" ] && [ -x "$P/provers/zkminer-prove-sp1" ]; then
-  if inst "$k5/tools/macos-smoke.sh" --prefix "$P" --sp1 --no-proof > "$T/s1.log" 2>&1 \
+  if [ "${KIT_SP1_TEST_SKIP_GPU:-0}" = 1 ]; then
+    echo "SKIP 6a: macos-smoke.sh --sp1 --no-proof probes the Metal device (KIT_SP1_TEST_SKIP_GPU=1)"
+  elif inst "$k5/tools/macos-smoke.sh" --prefix "$P" --sp1 --no-proof > "$T/s1.log" 2>&1 \
      && grep -q 'launch: sp1-gpu-server-metal ok' "$T/s1.log" && grep -q 'launch: zkminer-prove-sp1 ok' "$T/s1.log"; then
     ok "6a: macos-smoke.sh --sp1 --no-proof: the SP1 launch checks pass ($(grep -m1 'sp1-gpu-server-metal ok' "$T/s1.log" | cut -c1-90))"
   else no "6a: smoke --sp1 --no-proof (exit $?):"; tail -8 "$T/s1.log" | sed 's/^/    /'; fi

@@ -18,6 +18,11 @@
 #    proof is informational: it says nothing about a real Mac's GPU. The worker's Groth16
 #    coefficient cache (343 MB) goes to <work dir>/g16-cache (RISC0_G16_CACHE_DIR), deleted at the
 #    end: on a persistent runner nothing of the probe stays in the runner user's HOME.
+# A kit with SP1 (BUILDINFO sp1=yes; ZS7): step 2 also runs the SP1 launch checks (--sp1, with the
+# kit's own SP1 worker and the server beside it: --version, --capabilities backend=metal, the
+# worker's start), and install.sh gets --no-sp1, so nothing goes to the runner user's ~/.sp1. Never
+# an SP1 proof or SP1's Groth16 circuit (6.2 GB; 24 GB of RAM): GPU work in CI stays this
+# informational probe.
 # Exit: 0 when nothing points at a kit defect (smoke exit 0, 3 no Metal device, 4 paravirtual,
 # 5 the worker refuses this runner, or the proof skipped for disk); the smoke script's code for a
 # real failure (1 proof failed, 6 a binary did not launch, 7 no Groth16 component, 8 quarantined,
@@ -57,12 +62,17 @@ note ""
 note "- runner: macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(sysctl -n hw.ncpu) CPUs, $(( $(sysctl -n hw.memsize) >> 30 )) GiB RAM, $(df -h "$work" | awk 'NR==2{print $4}') free"
 note "- kit: $(basename "$tarball"), $(grep -E '^(commit|min_macos|metal_compiler|aot_os_keys)=' "$kit/BUILDINFO" | tr '\n' ' ')"
 
-"$kit/install.sh" --prefix "$work/prefix" || { echo "::error::install.sh failed"; exit 2; }
+sp1=()
+if [ "$(sed -n 's/^sp1=//p' "$kit/BUILDINFO")" = yes ]; then
+  sp1=(--sp1-worker "$kit/provers/zkminer-prove-sp1")
+  note "- SP1: $(grep -E '^(sp1_rev|sp1_src|sp1_server)=' "$kit/BUILDINFO" | tr '\n' ' ')(launch checks only)"
+fi
+"$kit/install.sh" --prefix "$work/prefix" ${sp1[@]+--no-sp1} || { echo "::error::install.sh failed"; exit 2; }
 
 echo "== launch checks and device probe"
-"$kit/tools/macos-smoke.sh" --prefix "$work/prefix" --no-proof 2>&1 | tee "$work/probe.log"
+"$kit/tools/macos-smoke.sh" --prefix "$work/prefix" --no-proof ${sp1[@]+"${sp1[@]}"} 2>&1 | tee "$work/probe.log"
 rc=${PIPESTATUS[0]}
-note "- device: $(grep -E 'Metal device|architecture|recommendedMaxWorkingSetSize|RESULT' "$work/probe.log" | sed 's/^ *//' | tr '\n' ';' | cut -c1-400)"
+note "- device: $(grep -E 'Metal device|architecture|recommendedMaxWorkingSetSize|launch: (sp1|zkminer-prove-sp1)|RESULT' "$work/probe.log" | sed 's/^ *//' | tr '\n' ';' | cut -c1-400)"
 note "- launch and probe: exit $rc ($(meaning "$rc"))"
 
 if [ "$proof" = 1 ] && { [ "$rc" = 0 ] || [ "$rc" = 4 ]; }; then
