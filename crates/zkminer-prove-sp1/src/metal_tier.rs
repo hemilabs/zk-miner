@@ -2,26 +2,35 @@
 //!
 //! Before the SDK starts `sp1-gpu-server-metal` (`build_prover`, after the orphan reaper has
 //! returned, so a dying orphan's memory is not counted as free), the worker reads what the Mac has
-//! available now ([`read_host_memory`]), applies the shared rule
-//! (`sp1_metal_sizing::choose`: 2^28 if its peak plus the 3 GiB reserve fits, else 2^27, else a
+//! available now ([`read_host_memory`]), applies the shared rule (`sp1_metal_sizing::choose`: the
+//! larger setting that fits live, committed and under the ceiling, else the smaller, else a
 //! refusal; below 24 GB always a refusal) and passes the result to the server through the fork's
 //! selector, `SP1_METAL_TIER_SETTINGS` (item Z0), which the server inherits from this process and
 //! reads once at Setup. It logs the choice and every figure it was made from.
 //!
+//! At the handshake ([`static_refusal`]) the worker declines a Mac on which even the best case
+//! (installed RAM less macOS's wired memory) cannot fit the smaller setting, so that such a Mac is
+//! refused cleanly once instead of failing every proof. Before a proving worker builds its CPU
+//! prover beside a running server (`Execute`, `ProgramId`), [`cpu_executor_fits`] checks that the
+//! 7 GiB it adds still leaves the server's peak room.
+//!
 //! What the worker reads, and where from:
-//! - available memory: `host_statistics64(HOST_VM_INFO64)` free + inactive pages times
-//!   `hw.pagesize`, the figure the SP1 fork's V2 reads on macOS (`gnark-ffi` `macos_host::available`);
+//! - available memory and wired memory: `host_statistics64(HOST_VM_INFO64)` free + inactive pages,
+//!   and wired pages, times `hw.pagesize` (free + inactive is the figure the SP1 fork's V2 reads on
+//!   macOS, `gnark-ffi` `macos_host::available`);
 //! - the server's working-set budget: the Metal device's `recommendedMaxWorkingSetSize` (through
 //!   the Objective-C runtime, no crate), or `SP1_METAL_MAX_WORKING_SET_BYTES` /
 //!   `RISC0_METAL_MAX_WORKING_SET_BYTES` capped at it, the server's own rule;
 //! - what the RISC Zero workers hold: the `phys_footprint` of every process group led by this user's
-//!   `zkminer-prove-risc0` (the dispatcher spawns each worker as a group leader);
+//!   `zkminer-prove-risc0` (the dispatcher spawns each worker as a group leader), and their wired
+//!   bytes;
+//! - this worker's own footprint, and its group's (ZS2's `macos_procs`);
 //! - the worker's footprint ceiling (`ZKMINER_WORKER_MAX_FOOTPRINT_BYTES`, ZS2's guard).
 //!
-//! `ZKMINER_SP1_METAL_AVAILABLE_BYTES` and `ZKMINER_SP1_METAL_HOST_RAM_BYTES` replace the first and
-//! the RAM figure, to try the choice on one Mac. An operator's own `SP1_METAL_TIER_SETTINGS=2^27` or
-//! `2^28` forces that setting (logged, with a warning when it does not fit); `auto` or unset lets the
-//! worker choose.
+//! `ZKMINER_SP1_METAL_AVAILABLE_BYTES` and `ZKMINER_SP1_METAL_HOST_RAM_BYTES` lower the available
+//! and RAM figures, to try the choice on one Mac (never raise them). An operator's own
+//! `SP1_METAL_TIER_SETTINGS=2^27` or `2^28` forces that setting (logged, with a warning naming why
+//! it would not be chosen); `auto` or unset lets the worker choose.
 //!
 //! macOS only, `std` and `libc` only.
 
@@ -39,14 +48,14 @@ extern "C" {
     static mach_task_self_: u32;
 }
 
-/// The words of `vm_statistics64` up to and including `inactive_count`: the kernel must have written
-/// at least these for the figure to be used.
-const VM_STATS_MIN_WORDS: u32 = 3;
+/// The words of `vm_statistics64` up to and including `wire_count` (free, active, inactive, wire):
+/// the kernel must have written at least these for the figures to be used.
+const VM_STATS_MIN_WORDS: u32 = 4;
 
-/// Mach's free + inactive pages, in bytes: what macOS can hand out without compressing or swapping
-/// (`vm_stat`'s "Pages free" + "Pages speculative" + "Pages inactive"; `free_count` already holds
-/// the speculative pages). `None` if the call fails.
-pub(crate) fn mach_available_bytes() -> Option<u64> {
+/// Mach's page counts, in bytes: free + inactive (what macOS can hand out without compressing or
+/// swapping: `vm_stat`'s "Pages free" + "Pages speculative" + "Pages inactive"; `free_count`
+/// already holds the speculative pages) and wired ("Pages wired down"). `None` if the call fails.
+pub(crate) fn mach_vm_bytes() -> Option<VmBytes> {
     let page = sysctl_u64("hw.pagesize").filter(|&p| p > 0)?;
     // SAFETY: plain old data, filled by the call.
     let mut stats: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
@@ -70,8 +79,23 @@ pub(crate) fn mach_available_bytes() -> Option<u64> {
         return None;
     }
     // By value: the struct is packed.
-    let (free, inactive) = (stats.free_count, stats.inactive_count);
-    Some((u64::from(free) + u64::from(inactive)).saturating_mul(page))
+    let (free, inactive, wired) = (stats.free_count, stats.inactive_count, stats.wire_count);
+    Some(VmBytes {
+        available: (u64::from(free) + u64::from(inactive)).saturating_mul(page),
+        wired: u64::from(wired).saturating_mul(page),
+    })
+}
+
+/// [`mach_vm_bytes`]'s two figures.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VmBytes {
+    pub(crate) available: u64,
+    pub(crate) wired: u64,
+}
+
+/// Mach's free + inactive pages, in bytes ([`mach_vm_bytes`]).
+pub(crate) fn mach_available_bytes() -> Option<u64> {
+    mach_vm_bytes().map(|v| v.available)
 }
 
 fn sysctl_u64(name: &str) -> Option<u64> {
@@ -140,20 +164,48 @@ pub(crate) fn recommended_working_set() -> Option<u64> {
     })
 }
 
-// ---- RISC Zero workers ----
+// ---- zk-miner's workers ----
 
 /// The executable name of the RISC Zero worker (one per GPU slot, each its own process group).
 const RISC0_WORKER_NAME: &str = "zkminer-prove-risc0";
 
-/// The summed `phys_footprint` of this user's RISC Zero worker groups now: every process of each
-/// group that a `zkminer-prove-risc0` leads, or the worker and its descendants when it leads none
-/// (started from a shell).
-pub(crate) fn risc0_held_bytes() -> u64 {
+/// `(phys_footprint, wired bytes)` of `pid` (`proc_pid_rusage(RUSAGE_INFO_V4)`).
+fn pid_footprint_and_wired(pid: i32) -> Option<(u64, u64)> {
+    // SAFETY: plain old data; the call fills at most one `rusage_info_v4`.
+    let mut ri: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    // SAFETY: `ri` is a writable `rusage_info_v4`, the flavour asked for.
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V4,
+            (&mut ri as *mut libc::rusage_info_v4).cast(),
+        )
+    };
+    (rc == 0).then_some((ri.ri_phys_footprint, ri.ri_wired_size))
+}
+
+/// What zk-miner's workers hold now, in bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Held {
+    /// The summed `phys_footprint` of this user's RISC Zero worker groups.
+    pub(crate) risc0: u64,
+    /// This worker's own `phys_footprint`.
+    pub(crate) worker: u64,
+    /// This worker's group less the worker (its server and Groth16 helper).
+    pub(crate) own_server: u64,
+    /// The wired bytes of all of these: memory that is not macOS's own.
+    pub(crate) wired: u64,
+}
+
+/// [`Held`] now: every process of each group that a `zkminer-prove-risc0` of this user leads (or
+/// the worker and its descendants when it leads none, started from a shell), and this worker's
+/// group (`macos_procs::worker_members`).
+pub(crate) fn held_now() -> Held {
     use crate::macos_procs as procs;
     // SAFETY: no preconditions.
-    let uid = unsafe { libc::getuid() };
+    let (uid, me) = unsafe { (libc::getuid(), libc::getpid()) };
+    let mut held = Held::default();
     let mut groups: Vec<i32> = Vec::new();
-    let mut total = 0u64;
     for pid in procs::all_pids() {
         let Some(p) = procs::proc_info(pid) else {
             continue;
@@ -178,12 +230,29 @@ pub(crate) fn risc0_held_bytes() -> u64 {
             tree
         };
         for member in members {
-            if let Some((now, _)) = procs::pid_footprint(member) {
-                total = total.saturating_add(now);
+            if let Some((footprint, wired)) = pid_footprint_and_wired(member) {
+                held.risc0 = held.risc0.saturating_add(footprint);
+                held.wired = held.wired.saturating_add(wired);
             }
         }
     }
-    total
+    for member in procs::worker_members() {
+        if let Some((footprint, wired)) = pid_footprint_and_wired(member) {
+            if member == me {
+                held.worker = footprint;
+            } else {
+                held.own_server = held.own_server.saturating_add(footprint);
+            }
+            held.wired = held.wired.saturating_add(wired);
+        }
+    }
+    held
+}
+
+/// The summed `phys_footprint` of this user's RISC Zero worker groups now ([`held_now`]).
+#[cfg(test)]
+pub(crate) fn risc0_held_bytes() -> u64 {
+    held_now().risc0
 }
 
 // ---- The reading and the choice ----
@@ -197,32 +266,72 @@ fn env_bytes(name: &str) -> Option<u64> {
     parsed
 }
 
-/// The Mac's memory now, for `sizing::choose`. `None` when a figure that cannot be replaced is
-/// unknown (no Metal device, or Mach's statistics fail).
-pub(crate) fn read_host_memory() -> Option<HostMemory> {
-    let host_ram = env_bytes(sizing::HOST_RAM_ENV).or_else(|| sysctl_u64("hw.memsize"))?;
-    let available = env_bytes(sizing::AVAILABLE_ENV).or_else(mach_available_bytes)?;
+/// `real`, lowered to the simulation variable `name` when that is set (never raised, so that a
+/// simulation cannot take a Mac past its real figure, D2 included). `None` when `real` is.
+fn lowered(real: Option<u64>, name: &str) -> Option<u64> {
+    let real = real?;
+    Some(env_bytes(name).map_or(real, |sim| sim.min(real)))
+}
+
+fn host_ram() -> Option<u64> {
+    lowered(sysctl_u64("hw.memsize"), sizing::HOST_RAM_ENV)
+}
+
+fn working_set() -> Option<u64> {
     let [primary, alias] = sizing::MAX_WORKING_SET_ENVS.map(|k| std::env::var(k).ok());
-    let working_set = sizing::working_set_budget(
+    Some(sizing::working_set_budget(
         recommended_working_set()?,
         primary.as_deref(),
         alias.as_deref(),
-    );
+    ))
+}
+
+/// The Mac's memory now, for `sizing::choose`, with what this worker's own server holds counted as
+/// freed by a restart (`own_server_held`: 0 when no server runs). `None` when a figure that cannot
+/// be replaced is unknown (no Metal device, or Mach's statistics fail).
+pub(crate) fn read_host_memory() -> Option<HostMemory> {
+    let host_ram = host_ram()?;
+    let available = lowered(mach_available_bytes(), sizing::AVAILABLE_ENV)?;
+    let working_set = working_set()?;
+    let held = held_now();
     Some(HostMemory {
         host_ram,
         available,
         working_set,
-        risc0_held: risc0_held_bytes(),
-        own_server_held: 0,
+        risc0_held: held.risc0,
+        own_server_held: held.own_server,
+        worker_held: held.worker,
         ceiling: crate::macos_procs::ceiling(),
     })
 }
 
-/// D2 at the handshake: why this Mac is refused for its installed RAM alone, if it is. Reads only
-/// `hw.memsize` (or [`sizing::HOST_RAM_ENV`]), touching no GPU.
-pub(crate) fn host_ram_refusal() -> Option<String> {
-    let host_ram = env_bytes(sizing::HOST_RAM_ENV).or_else(|| sysctl_u64("hw.memsize"))?;
-    (host_ram < sizing::MIN_HOST_RAM_BYTES).then(|| Refusal::HostTooSmall { host_ram }.message())
+/// At the handshake: why SP1 can never run on this Mac, if it cannot. D2 by installed RAM first
+/// (touching no GPU), then [`sizing::never_fits`] on the Mac's best case: RAM less the wired memory
+/// that is macOS's own (the wired total less zk-miner's workers'), the working-set budget and the
+/// ceiling. A figure that cannot be read refuses nothing here; the server start then refuses.
+pub(crate) fn static_refusal() -> Option<String> {
+    let host_ram = host_ram()?;
+    if host_ram < sizing::MIN_HOST_RAM_BYTES {
+        return Some(Refusal::HostTooSmall { host_ram }.message());
+    }
+    let wired = mach_vm_bytes()?.wired;
+    let system_wired = wired.saturating_sub(held_now().wired);
+    let best = HostMemory::best_case(
+        host_ram,
+        working_set()?,
+        crate::macos_procs::ceiling(),
+        system_wired,
+    );
+    let refusal = sizing::never_fits(&best)?;
+    let message = refusal.message();
+    tracing::error!(
+        "SP1 Metal: declining: {message} (RAM {:.2} GiB, wired by macOS {:.2} GiB, working set \
+         {:.2} GiB)",
+        gib(host_ram),
+        gib(system_wired),
+        gib(best.working_set)
+    );
+    Some(message)
 }
 
 /// `SP1_METAL_TIER_SETTINGS` as the operator set it, read before this worker first sets it itself.
@@ -231,23 +340,62 @@ fn operator_setting() -> &'static Option<String> {
     VALUE.get_or_init(|| std::env::var(sizing::TIER_SETTINGS_ENV).ok())
 }
 
+/// The placeholder [`prepare_environment`] gives `SP1_METAL_TIER_SETTINGS` when the operator did not
+/// set it: the server's own `auto`, as long as both selectors, so that every later
+/// [`choose_for_server_start`] overwrites an existing value of the same length.
+const PLACEHOLDER: &str = "auto";
+
+/// At startup, before any thread is spawned (`main`, ahead of ZS2's footprint guard): read and keep
+/// the operator's `SP1_METAL_TIER_SETTINGS`, and when it is unset or shorter than a selector, set it
+/// to [`PLACEHOLDER`]. The variable then exists, holding at least four bytes, for the rest of the
+/// worker's life: what `set_var` does later is overwrite one value with another no longer than it
+/// (the selectors are four bytes), never add a variable to the environment.
+pub(crate) fn prepare_environment() {
+    let operator = operator_setting();
+    if operator
+        .as_deref()
+        .is_none_or(|v| v.len() < PLACEHOLDER.len())
+    {
+        // SAFETY: single-threaded startup: no other thread exists yet (`main` calls this before it
+        // starts the footprint guard, the first thread it spawns).
+        unsafe { std::env::set_var(sizing::TIER_SETTINGS_ENV, PLACEHOLDER) };
+    }
+}
+
+fn gib(bytes: u64) -> f64 {
+    bytes as f64 / sizing::GIB as f64
+}
+
 /// One line with every figure, for the log.
 pub(crate) fn describe(m: &HostMemory) -> String {
-    let gib = |b: u64| b as f64 / sizing::GIB as f64;
+    let need = |s: Setting| {
+        if m.working_set < s.min_working_set() {
+            "budget too small".to_string()
+        } else {
+            format!(
+                "{:.2} GiB available, {:.2} GiB of RAM committed",
+                gib(m.need(s, 0, 0)),
+                gib(m.committed(s, 0))
+            )
+        }
+    };
     format!(
-        "RAM {:.2} GiB, available {:.2} GiB (free + inactive), RISC Zero workers {:.2} GiB, usable \
-         {:.2} GiB, working set {:.2} GiB, footprint ceiling {}; need 2^28 {:.2} GiB, 2^27 {:.2} \
-         GiB (peak + {:.0} GiB reserve)",
+        "RAM {:.2} GiB, available {:.2} GiB (free + inactive), own server {:.2} GiB, usable {:.2} \
+         GiB; worker {:.2} GiB, RISC Zero workers {:.2} GiB; working set {:.2} GiB, footprint \
+         ceiling {}; 2^28 needs {}, 2^27 needs {} (the measured peaks of server, Groth16 helper and \
+         worker, plus the {:.0} GiB reserve)",
         gib(m.host_ram),
         gib(m.available),
-        gib(m.risc0_held),
+        gib(m.own_server_held),
         gib(m.usable()),
+        gib(m.worker_held),
+        gib(m.risc0_held),
         gib(m.working_set),
         m.ceiling
             .map(|c| format!("{:.2} GiB", gib(c)))
             .unwrap_or_else(|| "none".into()),
-        gib(sizing::need_bytes(Setting::Pow28, m.working_set, 0)),
-        gib(sizing::need_bytes(Setting::Pow27, m.working_set, 0)),
+        need(Setting::Pow28),
+        need(Setting::Pow27),
         gib(sizing::RESERVE_BYTES),
     )
 }
@@ -260,6 +408,11 @@ pub(crate) enum Decision {
     /// Do not start it: the message, and whether the refusal is permanent (a decline).
     Refuse { message: String, permanent: bool },
 }
+
+/// The message for a start without a reading.
+const NO_READING: &str = "could not read this Mac's available memory or its Metal working set, so \
+                          the SP1 Metal server's settings cannot be chosen; retry, or set \
+                          SP1_METAL_TIER_SETTINGS=2^27 or 2^28 to start one anyway";
 
 /// The decision for a server start, as a pure function of the operator's value and the reading
 /// (`None`: the memory could not be read).
@@ -274,12 +427,17 @@ pub(crate) fn decide(operator: Option<&str>, memory: Option<&HostMemory>) -> Dec
         }
     };
     let Some(m) = memory else {
-        // Without a reading the worker cannot apply the rule. An operator's forced setting still
-        // runs; otherwise the smaller setting, which the server's own floor still guards: the
-        // same as a start with no selection, minus the risk of 2^28.
-        return Decision::Start {
-            setting: forced.unwrap_or(Setting::Pow27),
-            forced: forced.is_some(),
+        // Without a reading the rule cannot be applied: only an operator's explicit setting starts
+        // a server; otherwise a transient refusal (the reading may work next time).
+        return match forced {
+            Some(setting) => Decision::Start {
+                setting,
+                forced: true,
+            },
+            None => Decision::Refuse {
+                message: NO_READING.to_string(),
+                permanent: false,
+            },
         };
     };
     match (sizing::choose(m, 0), forced) {
@@ -305,6 +463,35 @@ pub(crate) fn decide(operator: Option<&str>, memory: Option<&HostMemory>) -> Dec
     }
 }
 
+/// Why the operator's `forced` setting is not the one the rule would start, for the warning:
+/// `None` when it is.
+pub(crate) fn forced_warning(forced: Setting, m: &HostMemory) -> Option<String> {
+    let chosen = sizing::choose(m, 0);
+    if chosen == Ok(forced) {
+        return None;
+    }
+    let why = match sizing::misfit(m, forced, 0, 0) {
+        Some(Refusal::WorkingSetTooSmall { working_set }) => format!(
+            "the working-set budget ({:.2} GiB) is below the {:.0} GiB {} is measured from, so it \
+             runs unmeasured",
+            gib(working_set),
+            gib(forced.min_working_set()),
+            forced.selector()
+        ),
+        Some(r) => r.message(),
+        // It fits, but the rule would start the larger one.
+        None => "it fits, but the larger setting does too".to_string(),
+    };
+    let rule = match chosen {
+        Ok(s) => format!("the rule would start {}", s.selector()),
+        Err(_) => "the rule would start none".to_string(),
+    };
+    Some(format!("{why}; {rule}"))
+}
+
+/// The setting of the server this worker started, while it runs ([`server_started`]).
+static RUNNING: std::sync::Mutex<Option<Setting>> = std::sync::Mutex::new(None);
+
 /// At a server start (`build_prover`): read the Mac, decide, log it, and on a start set
 /// `SP1_METAL_TIER_SETTINGS` for the server the SDK is about to spawn. `Err` is the message to
 /// refuse with, already prefixed with `WORKER_DECLINED` when the refusal is permanent.
@@ -313,50 +500,59 @@ pub(crate) fn choose_for_server_start() -> Result<Setting, String> {
     let memory = read_host_memory();
     match &memory {
         Some(m) => tracing::info!("SP1 Metal memory: {}", describe(m)),
-        None => tracing::warn!(
-            "SP1 Metal memory: could not read this Mac's available memory or its Metal working set"
-        ),
+        None => tracing::warn!("SP1 Metal memory: {NO_READING}"),
     }
     match decide(operator, memory.as_ref()) {
         Decision::Start { setting, forced } => {
-            let fits = memory.as_ref().map(|m| sizing::choose(m, 0));
             if forced {
-                if let Some(Ok(chosen)) = fits.filter(|f| f.as_ref().ok() != Some(&setting)) {
-                    tracing::warn!(
-                        "SP1 Metal: {}={} set by the operator, where the memory now would choose {}",
+                match &memory {
+                    Some(m) => {
+                        if let Some(why) = forced_warning(setting, m) {
+                            tracing::warn!(
+                                "SP1 Metal: {}={} set by the operator, although {why}",
+                                sizing::TIER_SETTINGS_ENV,
+                                setting.selector()
+                            );
+                        }
+                    }
+                    None => tracing::warn!(
+                        "SP1 Metal: {}={} set by the operator, started without a memory reading",
                         sizing::TIER_SETTINGS_ENV,
-                        setting.selector(),
-                        chosen.selector()
-                    );
-                } else if let Some(Err(r)) = fits {
-                    tracing::warn!(
-                        "SP1 Metal: {}={} set by the operator, although {}",
-                        sizing::TIER_SETTINGS_ENV,
-                        setting.selector(),
-                        r.message()
-                    );
+                        setting.selector()
+                    ),
                 }
             }
-            let peak = memory
-                .as_ref()
-                .map(|m| setting.peak_bytes(m.working_set) as f64 / sizing::GIB as f64);
             tracing::info!(
                 "SP1 Metal: starting the server with {}={} ({}{})",
                 sizing::TIER_SETTINGS_ENV,
                 setting.selector(),
                 if forced {
                     "forced by the operator"
-                } else if memory.is_some() {
-                    "chosen from the memory available now"
                 } else {
-                    "the smaller setting, as the memory could not be read"
+                    "chosen from the memory available now"
                 },
-                peak.map(|p| format!(", measured group peak {p:.2} GiB"))
+                memory
+                    .as_ref()
+                    .map(|m| format!(
+                        "; table figures: server and Groth16 helper {:.2} GiB, worker {:.2} GiB, \
+                         {:.2} GiB needed of {:.2} GiB usable",
+                        gib(setting.peak_bytes(m.working_set)),
+                        gib(m.worker_peak(0)),
+                        gib(m.need(setting, 0, 0)),
+                        gib(m.usable())
+                    ))
                     .unwrap_or_default(),
             );
-            // SAFETY: the server is spawned by the SDK after this, from this thread, and inherits
-            // the environment. No other thread of this worker reads or writes the environment while
-            // it runs (the footprint guard read its ceiling at start).
+            // SAFETY: not single-threaded any more (ZS2's footprint guard runs, and Metal's
+            // framework threads may, from `recommended_working_set`), so the argument is narrower.
+            // Rust's own readers take std's environment lock, which `set_var` holds. The variable
+            // was set at startup, before any thread (`prepare_environment`), to a value at least as
+            // long as either selector, so this call overwrites an existing value with one no longer
+            // than it: macOS's libc (BSD `setenv`) copies such a value in place, without
+            // reallocating the environment array or freeing the old string, so a foreign `getenv`
+            // racing with it reads a valid pointer. (That libc behaviour is BSD's documented one,
+            // not re-verified here against Apple's source.) Nothing in this process but the SDK's
+            // server spawn, which follows on this thread, reads this variable.
             unsafe { std::env::set_var(sizing::TIER_SETTINGS_ENV, setting.selector()) };
             Ok(setting)
         }
@@ -374,6 +570,43 @@ pub(crate) fn choose_for_server_start() -> Result<Setting, String> {
     }
 }
 
+/// Records that the server `setting` was started with is up (`build_prover`, after the SDK built
+/// its client), for [`cpu_executor_fits`].
+pub(crate) fn server_started(setting: Setting) {
+    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = Some(setting);
+}
+
+/// Before a proving worker builds its CPU prover (`Execute` / `ProgramId` with its server up): the
+/// prover adds `sizing::CPU_PROVER_BYTES` for the worker's life, beside a server whose setting was
+/// chosen without it. `Err` (transient) when the running setting no longer fits with that growth:
+/// the server's peak (less what it holds now) and the CPU prover in what is available, the group
+/// under the ceiling and within RAM with the RISC Zero workers. `Ok` when no server runs (its start
+/// then counts the CPU prover in the worker's footprint).
+pub(crate) fn cpu_executor_fits() -> Result<(), String> {
+    let Some(setting) = *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return Ok(());
+    };
+    let Some(m) = read_host_memory() else {
+        return Err(format!(
+            "not building the SP1 CPU prover beside the running Metal server: {NO_READING}"
+        ));
+    };
+    match sizing::misfit(&m, setting, sizing::CPU_PROVER_BYTES, 0) {
+        None => Ok(()),
+        Some(r) => {
+            let message = format!(
+                "not building the SP1 CPU prover ({:.2} GiB, held for the worker's life) beside \
+                 the running Metal server ({}), counted in what follows: {}",
+                gib(sizing::CPU_PROVER_BYTES),
+                setting.selector(),
+                r.message()
+            );
+            tracing::warn!("SP1 Metal: {message} ({})", describe(&m));
+            Err(message)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,6 +619,7 @@ mod tests {
             working_set: 30_150_672_384,
             risc0_held: 0,
             own_server_held: 0,
+            worker_held: 2 << 20,
             ceiling: Some(ram - 3 * GIB),
         }
     }
@@ -421,9 +655,55 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // No reading: the smaller setting, or the operator's.
-        assert_eq!(decide(None, None), start(Setting::Pow27, false));
+        // No reading: a transient refusal, unless the operator forced a setting.
+        match decide(None, None) {
+            Decision::Refuse { message, permanent } => {
+                assert!(!permanent);
+                assert!(message.contains("could not read"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            decide(Some("auto"), None),
+            Decision::Refuse {
+                permanent: false,
+                ..
+            }
+        ));
         assert_eq!(decide(Some("2^28"), None), start(Setting::Pow28, true));
+    }
+
+    /// The operator's warning names what decides: the budget, the memory, or neither.
+    #[test]
+    fn the_forced_warning_names_the_reason() {
+        let roomy = mac(36 * GIB, 30 * GIB);
+        assert_eq!(forced_warning(Setting::Pow28, &roomy), None);
+        let w = forced_warning(Setting::Pow27, &roomy).unwrap();
+        assert!(
+            w.contains("larger setting does too") && w.contains("would start 2^28"),
+            "{w}"
+        );
+        // The reviewer's case: 2^28 forced at a 16 GiB budget, plenty of memory.
+        let mut small_budget = roomy;
+        small_budget.working_set = 16 * GIB;
+        let w = forced_warning(Setting::Pow28, &small_budget).unwrap();
+        assert!(
+            w.contains("working-set budget (16.00 GiB)")
+                && w.contains("24 GiB 2^28 is measured from")
+                && w.contains("would start 2^27"),
+            "{w}"
+        );
+        assert!(!w.contains("memory available"), "{w}");
+        // Short of memory: the memory's figures.
+        let tight = mac(36 * GIB, 23 * GIB);
+        let w = forced_warning(Setting::Pow28, &tight).unwrap();
+        assert!(
+            w.contains("not enough memory") && w.contains("would start 2^27"),
+            "{w}"
+        );
+        let short = mac(36 * GIB, 12 * GIB);
+        let w = forced_warning(Setting::Pow27, &short).unwrap();
+        assert!(w.contains("would start none"), "{w}");
     }
 
     #[test]
@@ -470,15 +750,33 @@ mod tests {
         for _ in 0..1000 {
             assert!(mach_available_bytes().is_some());
         }
+        let vm = mach_vm_bytes().unwrap();
+        assert!(vm.wired > 0 && vm.wired < ram, "{vm:?}");
+        // This test process holds memory of its own, and is in its group.
+        let held = held_now();
+        assert!(held.worker > 0, "{held:?}");
         let line = describe(&HostMemory {
             host_ram: ram,
             available,
             working_set: ws,
-            risc0_held: risc0_held_bytes(),
+            risc0_held: held.risc0,
             own_server_held: 0,
+            worker_held: 0,
             ceiling: None,
         });
-        assert!(line.contains("need 2^28 23.75 GiB"), "{line}");
+        assert!(line.contains("2^28 needs 25.00 GiB available"), "{line}");
+        // This Mac is not declined at the handshake (36 GB, 2.3 GiB wired) at its own budget; under
+        // `gpu-run --light` (a 2 GiB budget) it is, for the budget.
+        if std::env::var_os(sizing::HOST_RAM_ENV).is_none() {
+            match working_set() {
+                Some(budget) if budget >= 24 * GIB => assert_eq!(static_refusal(), None),
+                Some(budget) if budget < sizing::MIN_WORKING_SET_BYTES => {
+                    let why = static_refusal().expect("a budget below the floor");
+                    assert!(why.contains("working-set budget"), "{why}");
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Mach's figure agrees with `vm_stat`'s free + speculative + inactive pages within 256 MiB
@@ -568,11 +866,33 @@ mod tests {
 
     #[test]
     fn the_handshake_refuses_a_small_mac_by_its_ram() {
-        // This Mac (36 GB) is not refused.
-        if std::env::var_os(sizing::HOST_RAM_ENV).is_none() {
-            assert_eq!(host_ram_refusal(), None);
-        }
         let r = Refusal::HostTooSmall { host_ram: 16 * GIB }.message();
         assert!(r.contains("D2"), "{r}");
+    }
+
+    /// The simulation variables only lower the real figure.
+    #[test]
+    fn simulations_only_lower_the_figures() {
+        // A name no other test sets.
+        const SIM: &str = "ZKMINER_ZS3_TEST_LOWERED";
+        assert_eq!(lowered(Some(36 * GIB), SIM), Some(36 * GIB));
+        // SAFETY: this test alone uses the variable; no other thread reads it.
+        unsafe { std::env::set_var(SIM, "16G") };
+        assert_eq!(lowered(Some(36 * GIB), SIM), Some(16 * GIB));
+        assert_eq!(lowered(Some(8 * GIB), SIM), Some(8 * GIB));
+        assert_eq!(lowered(None, SIM), None);
+        // SAFETY: as above.
+        unsafe { std::env::set_var(SIM, "64G") };
+        assert_eq!(lowered(Some(16 * GIB), SIM), Some(16 * GIB));
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(SIM) };
+    }
+
+    /// With no server started, building the CPU prover needs no check.
+    #[test]
+    fn no_server_no_cpu_prover_check() {
+        if RUNNING.lock().unwrap().is_none() {
+            assert_eq!(cpu_executor_fits(), Ok(()));
+        }
     }
 }

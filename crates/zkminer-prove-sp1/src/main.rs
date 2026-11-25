@@ -510,6 +510,10 @@ fn main() {
     // on the worker's whole group (it, sp1-gpu-server-metal and its Groth16 helper), and the exit
     // when the dispatcher is gone: there is no cgroup and no PR_SET_PDEATHSIG here. Not watching the
     // parent under `--benchmark`, which runs from a shell that may exit.
+    // macOS (ZS3): the operator's SP1_METAL_TIER_SETTINGS is read, and the variable given a value,
+    // while this is the only thread, so that choosing the server's settings later only overwrites it.
+    #[cfg(target_os = "macos")]
+    metal_tier::prepare_environment();
     #[cfg(target_os = "macos")]
     macos_procs::start_guard(!args.iter().any(|a| a == "--benchmark"));
 
@@ -717,8 +721,8 @@ fn build_prover(
     // returned so a dying orphan's memory is not counted as free, and passed to the server through
     // `SP1_METAL_TIER_SETTINGS`. A refusal starts no server.
     #[cfg(target_os = "macos")]
-    metal_tier::choose_for_server_start()?;
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let setting = metal_tier::choose_for_server_start()?;
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         tracing::info!("Initializing SP1 CUDA prover...");
         let builder = sp1_sdk::blocking::ProverClient::builder().cuda();
         let builder = match cuda_device_id {
@@ -742,7 +746,11 @@ fn build_prover(
                 .map(|d| d.to_string())
                 .unwrap_or_else(|| "default".to_string()),
         )
-    })
+    })?;
+    // macOS (ZS3): the running setting, for the check before a CPU prover is built beside it.
+    #[cfg(target_os = "macos")]
+    metal_tier::server_started(setting);
+    Ok(built)
 }
 
 /// Workers that run requester guests are confined. Before the first command that runs one or reaches
@@ -1641,9 +1649,10 @@ fn sp1_usability() -> Result<(), String> {
         if let Err(why) = metal_device::support() {
             return Err(why.clone());
         }
-        // D2 (ZS3): a Mac below 24 GB is declined here, by its installed RAM alone; how much is
-        // available is decided when the server starts (`build_prover`).
-        if let Some(why) = metal_tier::host_ram_refusal() {
+        // D2 (ZS3): a Mac below 24 GB is declined here, by its installed RAM, and so is one on
+        // which even the best case (RAM less macOS's wired memory) cannot fit the server's smaller
+        // settings; how much is available now is decided when the server starts (`build_prover`).
+        if let Some(why) = metal_tier::static_refusal() {
             return Err(why);
         }
     }
@@ -2630,6 +2639,22 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                         )?;
                         continue;
                     }
+                    // macOS (ZS3): the CPU prover this arm builds adds about 7 GiB beside a server
+                    // whose setting was chosen without it; refused while that would not fit.
+                    #[cfg(target_os = "macos")]
+                    if cpu_executor.is_none() {
+                        if let Err(message) = metal_tier::cpu_executor_fits() {
+                            write_message(
+                                &mut stdout,
+                                &WorkerResponse::Error {
+                                    request_id,
+                                    kind: ErrorKind::ResourceExhausted,
+                                    message,
+                                },
+                            )?;
+                            continue;
+                        }
+                    }
                 }
                 if let Err(refused) = guest_may_run(request_id, keep_server) {
                     write_message(&mut stdout, &refused)?;
@@ -2753,6 +2778,22 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                             },
                         )?;
                         continue;
+                    }
+                    // macOS (ZS3): the CPU prover this arm builds adds about 7 GiB beside a server
+                    // whose setting was chosen without it; refused while that would not fit.
+                    #[cfg(target_os = "macos")]
+                    if cpu_executor.is_none() {
+                        if let Err(message) = metal_tier::cpu_executor_fits() {
+                            write_message(
+                                &mut stdout,
+                                &WorkerResponse::Error {
+                                    request_id,
+                                    kind: ErrorKind::ResourceExhausted,
+                                    message,
+                                },
+                            )?;
+                            continue;
+                        }
                     }
                 }
                 if let Err(refused) = guest_may_run(request_id, keep_server) {

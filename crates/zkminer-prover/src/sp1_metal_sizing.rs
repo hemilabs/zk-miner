@@ -11,21 +11,38 @@
 //!   this M5 Max's 28.08 GiB budget;
 //! - `2^27`: the 24 GB tier's full settings, 22.50-22.65 s at the same budget, with a smaller peak.
 //!
-//! [`choose`] picks the larger one whose measured peak plus [`RESERVE_BYTES`] fits in what is usable
-//! now, else the smaller one, else refuses: a pure function of a [`HostMemory`] reading, so the
-//! worker's start-time choice (ZS3) and its runtime adaptation between proofs (ZS3d, which adds a
-//! hysteresis margin) use the same rule. Macs below 24 GB are always refused (D2).
+//! [`choose`] picks the larger one that fits, else the smaller one, else refuses. A setting fits when
+//! three conditions hold, the two of the dispatcher's `memory::can_admit` plus its footprint ceiling:
+//!
+//! 1. **live:** what the worker's group will still add (the server group's peak, plus whatever the
+//!    worker itself may still grow) plus [`RESERVE_BYTES`] is in what is available now (Mach's free +
+//!    inactive pages, plus what a restart of the worker's own server frees);
+//! 2. **committed:** the whole group's peak, plus what the RISC Zero workers hold, plus
+//!    [`RESERVE_BYTES`], is within installed RAM. The RISC Zero term is here and not in (1): their
+//!    active and wired pages are already missing from free + inactive;
+//! 3. **ceiling:** the whole group's peak (worker, server, Groth16 helper: what ZS2's guard measures)
+//!    is under the worker's footprint ceiling.
+//!
+//! A pure function of a [`HostMemory`] reading, so the worker's start-time choice (ZS3) and its
+//! runtime adaptation between proofs (ZS3d, which adds a hysteresis margin) use the same rule. Macs
+//! below 24 GB are always refused (D2), and so is a Mac on which even the best case
+//! ([`HostMemory::best_case`]: nothing running but macOS's wired memory) cannot fit the smaller
+//! setting ([`never_fits`]): that refusal is permanent and made at the handshake.
 //!
 //! **Shared.** The SP1 worker (`zkminer-prove-sp1`), which starts the server, compiles this file into
 //! itself with `#[path]` (it does not depend on this crate), so it uses `std` only, and every item
 //! is used by that worker (it has no dead-code allowance).
 //!
-//! The figures are the SP1 fork's measurements on the 36 GB M5 Max (sp1-gpu
-//! `docs/metal-port/notes/Z0.md`, "Numbers for zk-miner's selection"; the 24 GB tier's from V8 and
-//! the W3b gate, PLAN "Errata after Wave 3b" E-W3b-4). Other Macs are owner hardware (ZS12).
+//! The figures are measured on the 36 GB M5 Max: the server group's by the SP1 fork (sp1-gpu
+//! `docs/metal-port/notes/Z0.md`, V8, the W3b gate, PLAN E-W3b-4) and by zk-miner's ZS3 through the
+//! real worker (`docs/metal-port-notes/SP1-ZS3.md`, "Numbers"); the worker's by ZS3. Other Macs are
+//! owner hardware (ZS12).
 
 /// One GiB.
 pub const GIB: u64 = 1 << 30;
+
+/// A quarter GiB, the rounding step of the figures.
+const Q: u64 = GIB / 4;
 
 /// The server's selector (SP1 fork item Z0): `2^27`, `2^28` or `auto` (the budget's own tier).
 /// Read once at the server's Setup, so a server's setting is fixed for its life.
@@ -35,7 +52,7 @@ pub const TIER_SETTINGS_ENV: &str = "SP1_METAL_TIER_SETTINGS";
 /// (`tier-settings=2^27,2^28,auto`). An older server ignores the variable.
 pub const TIER_SETTINGS_CAPABILITY: &str = "tier-settings";
 
-/// What the host keeps free beside the server group's peak (the same 3 GiB as the dispatcher's
+/// What the host keeps free beside the worker group's growth (the same 3 GiB as the dispatcher's
 /// `memory::DEFAULT_HOST_RESERVE_BYTES` and the macOS footprint ceiling's reserve).
 pub const RESERVE_BYTES: u64 = 3 * GIB;
 
@@ -53,14 +70,25 @@ pub const MIN_WORKING_SET_BYTES: u64 = 14 * GIB;
 pub const WORKING_SET_2P28_MIN_BYTES: u64 = 24 * GIB;
 
 /// The working-set budget at and below which the `2^27` settings' 24 GB-tier figure applies
-/// ([`Setting::peak_bytes`]): V8 and the W3b gate measured them at a 16 GiB budget.
+/// ([`Setting::peak_bytes`]): measured at a 16 GiB budget.
 pub const WORKING_SET_24GB_TIER_MAX_BYTES: u64 = 16 * GIB;
 
-/// Simulation and test override of the memory available now (bytes, `4G` style accepted): unset,
-/// the worker reads Mach's free + inactive pages. For trying the choice on one Mac.
+/// The SP1 worker's own peak `phys_footprint` over a proof when it has no CPU prover: 54-55 MiB
+/// measured (release build, Hello then Prove with Groth16, both settings), rounded up to a quarter
+/// GiB. The SDK's `CudaProver` client holds little; the guest runs in the server.
+pub const WORKER_BYTES: u64 = Q;
+
+/// What the worker adds when it builds its CPU prover (`Execute` / `ProgramId`, which a proving
+/// worker answers only before the dispatcher's measure pool exists): 7.16 GiB measured (release,
+/// held for the worker's life; 7.11 GiB in the ZS3 review), rounded up to a quarter GiB.
+pub const CPU_PROVER_BYTES: u64 = 29 * Q;
+
+/// Simulation and test override of the memory available now (bytes, `4G` style accepted). It can
+/// only lower the reading (the smaller of the two is used): for trying the choice on one Mac.
 pub const AVAILABLE_ENV: &str = "ZKMINER_SP1_METAL_AVAILABLE_BYTES";
 
-/// Simulation and test override of the installed RAM: unset, `hw.memsize`.
+/// Simulation and test override of the installed RAM, which likewise can only lower `hw.memsize`,
+/// so it cannot take a 16 GB Mac past D2.
 pub const HOST_RAM_ENV: &str = "ZKMINER_SP1_METAL_HOST_RAM_BYTES";
 
 /// The server's working-set budget variable (the fork's `MAX_WORKING_SET_ENV`) and its alias, read
@@ -100,27 +128,25 @@ impl Setting {
         }
     }
 
-    /// The admission figure: the server group's peak `phys_footprint` (the server with its GPU
-    /// allocations, plus its Groth16 CPU helper) over compressed proofs and a Groth16, at a
-    /// working-set budget of `working_set`, rounded up to a quarter GiB. The larger of the server's
-    /// own lifetime maximum and the 1 s sampled group peak (Z0 note):
+    /// The server group's peak `phys_footprint` (the server with its GPU allocations, plus its
+    /// Groth16 CPU helper; not the worker) over compressed proofs and a Groth16, at a working-set
+    /// budget of `working_set`: the largest measured, rounded up to a quarter GiB.
     ///
-    /// | Setting | Budget | Measured | Figure |
+    /// | Setting | Budget | Measured (server + helper) | Figure |
     /// |---|---|---|---|
-    /// | `2^28` | 28.08 GiB | server max 20.55, group 20.60 GiB (Z0, 6 processes) | 20.75 GiB |
-    /// | `2^27` | 28.08 GiB | server max 16.10, group 19.04 GiB (Z0) | 19.25 GiB |
-    /// | `2^27` | 16 GiB | server max 15.23, Groth16 group 18.2 GiB (V8, W3b gate) | 18.25 GiB |
+    /// | `2^28` | 28.08 GiB | 21.69 GiB (ZS3, Groth16, helper Go heap 15 GiB), 20.31 (ZS3); server max 20.55, group 20.60 (Z0, zkop-mix) | 21.75 GiB |
+    /// | `2^27` | 28.08 GiB | 19.29 GiB (ZS3, helper heap 14 GiB); server max 16.10, group 19.04 (Z0) | 19.50 GiB |
+    /// | `2^27` | 16 GiB | 18.84 GiB (ZS3, helper heap 12 GiB); server max 15.23, group 18.2 (V8, W3b gate) | 19.00 GiB |
     ///
+    /// The group peaks at Groth16, where the gnark helper sizes its Go heap from the memory then
+    /// available (12-15 GiB measured), so its peak follows the memory left, not only the setting.
     /// Between 16 and 28.08 GiB the 2^27 figure is the 28.08 GiB one (the larger). Above 28.08 GiB
-    /// nothing is measured: the same figures are assumed (ZS12 on owner hardware). The 2^28 row caps
-    /// the allocator's cache at 4 GiB whatever the budget; the 2^27 row's cache is half the budget,
-    /// which did not raise its peak between 16 and 28.08 GiB by more than 0.9 GiB.
+    /// nothing is measured: the same figures are assumed (ZS12 on owner hardware).
     pub fn peak_bytes(self, working_set: u64) -> u64 {
-        const Q: u64 = GIB / 4;
         match self {
-            Setting::Pow28 => 83 * Q,
-            Setting::Pow27 if working_set <= WORKING_SET_24GB_TIER_MAX_BYTES => 73 * Q,
-            Setting::Pow27 => 77 * Q,
+            Setting::Pow28 => 87 * Q,
+            Setting::Pow27 if working_set <= WORKING_SET_24GB_TIER_MAX_BYTES => 76 * Q,
+            Setting::Pow27 => 78 * Q,
         }
     }
 
@@ -148,30 +174,79 @@ pub struct HostMemory {
     /// Installed RAM (`hw.memsize`).
     pub host_ram: u64,
     /// Available now: Mach's free + inactive pages (`host_statistics64(HOST_VM_INFO64)`, as the SP1
-    /// fork's V2 reads it), the memory macOS can hand out without compressing or swapping.
+    /// fork's V2 reads it), the memory macOS can hand out without compressing or swapping. Wired
+    /// and active pages (macOS's own, and those of every running process) are not in it.
     pub available: u64,
     /// The server's working-set budget: `recommendedMaxWorkingSetSize`, or
     /// [`MAX_WORKING_SET_ENVS`] when set (capped at it).
     pub working_set: u64,
-    /// The `phys_footprint` of the RISC Zero worker groups now. Subtracted from `available` as the
-    /// owner's rule says: on a Mac the inactive queue also holds idle anonymous pages, which such a
-    /// worker reclaims at its next proof, so this errs on the safe side.
+    /// The `phys_footprint` of the RISC Zero worker groups now. Charged against installed RAM
+    /// (condition 2), not against `available`, which already lacks their active and wired pages.
     pub risc0_held: u64,
     /// What a restart of this worker's own server would free (its group's footprint less the
     /// worker's): 0 at the first start; ZS3d's reading while a server runs.
     pub own_server_held: u64,
-    /// The worker's footprint ceiling (`ZKMINER_WORKER_MAX_FOOTPRINT_BYTES`), if any: a setting
-    /// whose peak is above it would be ended by the worker's own guard.
+    /// The SP1 worker's own `phys_footprint` now (its CPU prover included once built).
+    pub worker_held: u64,
+    /// The worker's footprint ceiling (`ZKMINER_WORKER_MAX_FOOTPRINT_BYTES`), if any: ZS2's guard
+    /// ends the worker when its whole group's footprint passes it.
     pub ceiling: Option<u64>,
 }
 
 impl HostMemory {
-    /// What the server may use: available, plus what its own restart frees, less what the RISC
-    /// Zero workers hold.
+    /// The best this Mac can ever read: everything but `system_wired` (the memory macOS keeps
+    /// wired, without zk-miner's workers) free, no RISC Zero worker, a fresh worker. Free + inactive
+    /// can never exceed RAM less the wired pages.
+    pub fn best_case(
+        host_ram: u64,
+        working_set: u64,
+        ceiling: Option<u64>,
+        system_wired: u64,
+    ) -> HostMemory {
+        HostMemory {
+            host_ram,
+            available: host_ram.saturating_sub(system_wired),
+            working_set,
+            risc0_held: 0,
+            own_server_held: 0,
+            worker_held: 0,
+            ceiling,
+        }
+    }
+
+    /// What the worker's group may grow into: available, plus what its own server's restart frees.
     pub fn usable(&self) -> u64 {
-        self.available
-            .saturating_add(self.own_server_held)
-            .saturating_sub(self.risc0_held)
+        self.available.saturating_add(self.own_server_held)
+    }
+
+    /// The worker's own peak while `setting`'s server runs: what it holds (at least
+    /// [`WORKER_BYTES`]) plus `growth`, what it may still add ([`CPU_PROVER_BYTES`] when the caller
+    /// is about to build its CPU prover; 0 otherwise).
+    pub fn worker_peak(&self, growth: u64) -> u64 {
+        self.worker_held.max(WORKER_BYTES).saturating_add(growth)
+    }
+
+    /// The whole group's peak (worker, server and Groth16 helper) with `setting`'s server.
+    pub fn group_peak(&self, setting: Setting, growth: u64) -> u64 {
+        setting
+            .peak_bytes(self.working_set)
+            .saturating_add(self.worker_peak(growth))
+    }
+
+    /// Condition 1's figure: what the group will still add, plus [`RESERVE_BYTES`] and `margin`.
+    pub fn need(&self, setting: Setting, growth: u64, margin: u64) -> u64 {
+        setting
+            .peak_bytes(self.working_set)
+            .saturating_add(self.worker_peak(growth).saturating_sub(self.worker_held))
+            .saturating_add(RESERVE_BYTES)
+            .saturating_add(margin)
+    }
+
+    /// Condition 2's figure: the group's peak, the RISC Zero workers and [`RESERVE_BYTES`].
+    pub fn committed(&self, setting: Setting, growth: u64) -> u64 {
+        self.group_peak(setting, growth)
+            .saturating_add(self.risc0_held)
+            .saturating_add(RESERVE_BYTES)
     }
 }
 
@@ -182,17 +257,36 @@ pub enum Refusal {
     HostTooSmall { host_ram: u64 },
     /// The working-set budget is below the server's floor. Permanent for this budget.
     WorkingSetTooSmall { working_set: u64 },
-    /// Every setting's peak is above the worker's footprint ceiling. Permanent for this ceiling.
+    /// Every setting's group peak is above the worker's footprint ceiling. Permanent for this
+    /// ceiling.
     CeilingTooLow { ceiling: u64, need: u64 },
-    /// Not enough memory available now for the smaller setting: transient (pause, then retry).
-    NotEnoughAvailable { usable: u64, need: u64 },
+    /// Even the best case ([`HostMemory::best_case`]) cannot fit the smaller setting: `bound` is the
+    /// most this Mac can ever have usable, `need` what the setting needs. Permanent ([`never_fits`]).
+    NeverFits { bound: u64, need: u64 },
+    /// Not enough memory available now for `setting` (the smaller one, from [`choose`]): transient
+    /// (pause, then retry).
+    NotEnoughAvailable {
+        setting: Setting,
+        usable: u64,
+        need: u64,
+    },
+    /// `setting`'s group peak, the RISC Zero workers and the reserve exceed RAM: transient (they may
+    /// stop holding memory).
+    TooMuchCommitted {
+        setting: Setting,
+        committed: u64,
+        host_ram: u64,
+    },
 }
 
 impl Refusal {
     /// Whether this holds for as long as the Mac and its configuration do (the worker then
     /// declines SP1), as opposed to a shortage that passes.
     pub fn permanent(&self) -> bool {
-        !matches!(self, Refusal::NotEnoughAvailable { .. })
+        !matches!(
+            self,
+            Refusal::NotEnoughAvailable { .. } | Refusal::TooMuchCommitted { .. }
+        )
     }
 
     /// The message the worker refuses with.
@@ -213,35 +307,85 @@ impl Refusal {
             ),
             Refusal::CeilingTooLow { ceiling, need } => format!(
                 "the worker's footprint ceiling ({:.2} GiB, ZKMINER_WORKER_MAX_FOOTPRINT_BYTES) is \
-                 below the SP1 server group's measured peak at its smallest settings ({:.2} GiB): \
-                 every proof would be ended by it",
+                 below the SP1 worker group's measured peak at its smallest settings ({:.2} GiB: \
+                 server, Groth16 helper and worker): every proof would be ended by it",
                 gib(ceiling),
                 gib(need)
             ),
-            Refusal::NotEnoughAvailable { usable, need } => format!(
+            Refusal::NeverFits { bound, need } => format!(
+                "this Mac can never have the {:.2} GiB free that the SP1 Metal server's smallest \
+                 settings need (the measured peak plus the {:.0} GiB reserve): at most {:.2} GiB \
+                 can be free (installed RAM less what macOS keeps wired)",
+                gib(need),
+                gib(RESERVE_BYTES),
+                gib(bound)
+            ),
+            Refusal::NotEnoughAvailable {
+                setting,
+                usable,
+                need,
+            } => format!(
                 "not enough memory available for the SP1 Metal server now: {:.2} GiB usable \
-                 (free + inactive, less what RISC Zero workers hold), {:.2} GiB needed for the \
-                 2^27 settings (peak plus the {:.0} GiB reserve); retry when memory is free",
+                 (free + inactive), {:.2} GiB needed for the {} settings (measured peaks plus the \
+                 {:.0} GiB reserve); retry when memory is free",
                 gib(usable),
                 gib(need),
+                setting.selector(),
                 gib(RESERVE_BYTES)
+            ),
+            Refusal::TooMuchCommitted {
+                setting,
+                committed,
+                host_ram,
+            } => format!(
+                "the SP1 Metal server's {} settings, what the RISC Zero workers hold and the {:.0} \
+                 GiB reserve come to {:.2} GiB, more than this Mac's {:.2} GiB; retry when the \
+                 RISC Zero workers have given memory back",
+                setting.selector(),
+                gib(RESERVE_BYTES),
+                gib(committed),
+                gib(host_ram)
             ),
         }
     }
 }
 
-/// What `setting` needs usable to start, with `margin` on top: its peak plus [`RESERVE_BYTES`].
-pub fn need_bytes(setting: Setting, working_set: u64, margin: u64) -> u64 {
-    setting
-        .peak_bytes(working_set)
-        .saturating_add(RESERVE_BYTES)
-        .saturating_add(margin)
+/// Why `setting` does not fit `m` with the worker growing by `growth` and `margin` on condition 1,
+/// if it does not: the budget, the ceiling (3), installed RAM (2), then the memory available (1).
+/// D2 and the server's floor are [`choose`]'s.
+pub fn misfit(m: &HostMemory, setting: Setting, growth: u64, margin: u64) -> Option<Refusal> {
+    if m.working_set < setting.min_working_set() {
+        return Some(Refusal::WorkingSetTooSmall {
+            working_set: m.working_set,
+        });
+    }
+    let group = m.group_peak(setting, growth);
+    if let Some(ceiling) = m.ceiling.filter(|&c| group > c) {
+        return Some(Refusal::CeilingTooLow {
+            ceiling,
+            need: group,
+        });
+    }
+    let committed = m.committed(setting, growth);
+    if committed > m.host_ram {
+        return Some(Refusal::TooMuchCommitted {
+            setting,
+            committed,
+            host_ram: m.host_ram,
+        });
+    }
+    let need = m.need(setting, growth, margin);
+    (m.usable() < need).then_some(Refusal::NotEnoughAvailable {
+        setting,
+        usable: m.usable(),
+        need,
+    })
 }
 
-/// The setting the server starts with: `2^28` if the working-set budget allows it and its peak plus
-/// [`RESERVE_BYTES`] plus `margin` fits in [`HostMemory::usable`], else `2^27` likewise, else a
-/// [`Refusal`]. Below 24 GB of RAM always a refusal (D2). A setting whose peak is above the
-/// worker's footprint ceiling is never chosen.
+/// The setting the server starts with: `2^28` if it fits ([`misfit`] finds nothing, with the worker
+/// as it is now and `margin` on condition 1), else `2^27` likewise, else a [`Refusal`]: the
+/// smaller setting's, permanent when it is the budget or the ceiling. Below 24 GB of RAM always a
+/// refusal (D2).
 ///
 /// `margin` is 0 for a start (ZS3). ZS3d passes its hysteresis margin when it considers an upshift,
 /// so that a reading just above a setting's line does not flip the server back and forth.
@@ -256,28 +400,35 @@ pub fn choose(m: &HostMemory, margin: u64) -> Result<Setting, Refusal> {
             working_set: m.working_set,
         });
     }
-    let budget_allows = |s: &Setting| m.working_set >= s.min_working_set();
-    let under_ceiling = |s: &Setting| m.ceiling.is_none_or(|c| s.peak_bytes(m.working_set) <= c);
-    let Some(smallest) = Setting::LARGEST_FIRST
-        .into_iter()
-        .filter(budget_allows)
-        .rfind(under_ceiling)
-    else {
-        return Err(Refusal::CeilingTooLow {
-            ceiling: m.ceiling.unwrap_or(0),
-            need: Setting::Pow27.peak_bytes(m.working_set),
-        });
-    };
-    let usable = m.usable();
-    Setting::LARGEST_FIRST
-        .into_iter()
-        .filter(budget_allows)
-        .filter(under_ceiling)
-        .find(|&s| usable >= need_bytes(s, m.working_set, margin))
-        .ok_or(Refusal::NotEnoughAvailable {
-            usable,
-            need: need_bytes(smallest, m.working_set, margin),
-        })
+    let mut refusal = None;
+    for setting in Setting::LARGEST_FIRST {
+        match misfit(m, setting, 0, margin) {
+            None => return Ok(setting),
+            Some(r) => refusal = Some(r),
+        }
+    }
+    // The smaller setting's reason (it is tried last). A budget too small for it is ruled out above.
+    Err(refusal.unwrap_or(Refusal::WorkingSetTooSmall {
+        working_set: m.working_set,
+    }))
+}
+
+/// Why this Mac can never run the SP1 Metal server, judged on its best case (`best`, from
+/// [`HostMemory::best_case`]): D2, the budget, the ceiling, or [`Refusal::NeverFits`] when even
+/// then the smaller setting does not fit. `None` when it can.
+pub fn never_fits(best: &HostMemory) -> Option<Refusal> {
+    match choose(best, 0) {
+        Ok(_) => None,
+        Err(Refusal::NotEnoughAvailable { usable, need, .. }) => Some(Refusal::NeverFits {
+            bound: usable,
+            need,
+        }),
+        Err(Refusal::TooMuchCommitted { committed, .. }) => Some(Refusal::NeverFits {
+            bound: best.host_ram,
+            need: committed,
+        }),
+        Err(r) => Some(r),
+    }
 }
 
 /// A byte count with an optional binary suffix (`K`, `M`, `G`, `T`, optionally followed by `iB` or
@@ -334,6 +485,7 @@ mod tests {
     /// This M5 Max: 36 GiB of RAM, `recommendedMaxWorkingSetSize` 30,150,672,384 B (28.08 GiB).
     const THIS_MAC_WS: u64 = 30_150_672_384;
 
+    /// A fresh worker (no CPU prover, 2 MiB) on a Mac with the dispatcher's ceiling (RAM - 3 GiB).
     fn mac(host_ram: u64, available: u64, working_set: u64) -> HostMemory {
         HostMemory {
             host_ram,
@@ -341,6 +493,7 @@ mod tests {
             working_set,
             risc0_held: 0,
             own_server_held: 0,
+            worker_held: 2 << 20,
             ceiling: Some(host_ram.saturating_sub(RESERVE_BYTES)),
         }
     }
@@ -350,18 +503,27 @@ mod tests {
     }
 
     #[test]
-    fn the_figures_are_z0s_rounded_up() {
-        let q = GIB / 4;
-        assert_eq!(Setting::Pow28.peak_bytes(THIS_MAC_WS), 83 * q); // 20.75
-        assert_eq!(Setting::Pow27.peak_bytes(THIS_MAC_WS), 77 * q); // 19.25
-        assert_eq!(Setting::Pow27.peak_bytes(16 * GIB), 73 * q); // 18.25
-        assert!(Setting::Pow28.peak_bytes(THIS_MAC_WS) >= gib(20.60));
-        assert!(Setting::Pow27.peak_bytes(THIS_MAC_WS) >= gib(19.04));
-        assert!(Setting::Pow27.peak_bytes(16 * GIB) >= gib(18.2));
-        // Need = peak + 3 GiB: Z0's "about 23.6 / 22.0 GiB" plus the rounding.
-        assert_eq!(need_bytes(Setting::Pow28, THIS_MAC_WS, 0), gib(23.75));
-        assert_eq!(need_bytes(Setting::Pow27, THIS_MAC_WS, 0), gib(22.25));
-        assert_eq!(need_bytes(Setting::Pow27, 16 * GIB, 0), gib(21.25));
+    fn the_figures_are_the_measurements_rounded_up() {
+        assert_eq!(Setting::Pow28.peak_bytes(THIS_MAC_WS), gib(21.75));
+        assert_eq!(Setting::Pow27.peak_bytes(THIS_MAC_WS), gib(19.5));
+        assert_eq!(Setting::Pow27.peak_bytes(16 * GIB), gib(19.0));
+        // Never below a measurement (ZS3's own, Z0's, V8's).
+        for (s, ws, measured) in [
+            (Setting::Pow28, THIS_MAC_WS, [21.69, 20.31, 20.60]),
+            (Setting::Pow27, THIS_MAC_WS, [19.29, 19.04, 16.10]),
+            (Setting::Pow27, 16 * GIB, [18.84, 18.2, 15.23]),
+        ] {
+            for m in measured {
+                assert!(s.peak_bytes(ws) >= gib(m), "{s:?} {ws} {m}");
+            }
+        }
+        const { assert!(WORKER_BYTES >= 55 << 20) };
+        assert!(CPU_PROVER_BYTES >= gib(7.16));
+        // Need now = server group + the worker's quarter GiB + 3 GiB, for a fresh worker.
+        let m = mac(36 * GIB, 0, THIS_MAC_WS);
+        let fresh = WORKER_BYTES - m.worker_held;
+        assert_eq!(m.need(Setting::Pow28, 0, 0), gib(24.75) + fresh);
+        assert_eq!(m.need(Setting::Pow27, 0, 0), gib(22.5) + fresh);
         // The 2^28 peak is above 2^27's at every budget, and 2^28 needs the larger budget.
         for ws in [14 * GIB, 16 * GIB, 17 * GIB, THIS_MAC_WS, 48 * GIB] {
             assert!(Setting::Pow28.peak_bytes(ws) > Setting::Pow27.peak_bytes(ws));
@@ -369,15 +531,15 @@ mod tests {
         assert!(Setting::Pow28.min_working_set() > Setting::Pow27.min_working_set());
     }
 
-    /// The owner's example on this Mac, over the whole range of available memory: 2^28 from 23.75
-    /// GiB usable, 2^27 from 22.25, a refusal below; the step is exactly at the line.
+    /// This Mac over the whole range of available memory: 2^28 from its line, 2^27 from its line, a
+    /// transient refusal below; the step is exactly at each line.
     #[test]
     fn this_mac_by_available_memory() {
         let ram = 36 * GIB;
-        let line28 = need_bytes(Setting::Pow28, THIS_MAC_WS, 0);
-        let line27 = need_bytes(Setting::Pow27, THIS_MAC_WS, 0);
-        let mut step = 0;
-        while step <= 36 * 8 {
+        let base = mac(ram, 0, THIS_MAC_WS);
+        let line28 = base.need(Setting::Pow28, 0, 0);
+        let line27 = base.need(Setting::Pow27, 0, 0);
+        for step in 0..=36 * 8 {
             let available = step * GIB / 8;
             let got = choose(&mac(ram, available, THIS_MAC_WS), 0);
             let want = if available >= line28 {
@@ -386,39 +548,24 @@ mod tests {
                 Ok(Setting::Pow27)
             } else {
                 Err(Refusal::NotEnoughAvailable {
+                    setting: Setting::Pow27,
                     usable: available,
                     need: line27,
                 })
             };
             assert_eq!(got, want, "available {available}");
-            step += 1;
         }
-        assert_eq!(
-            choose(&mac(ram, line28, THIS_MAC_WS), 0),
-            Ok(Setting::Pow28)
-        );
-        assert_eq!(
-            choose(&mac(ram, line28 - 1, THIS_MAC_WS), 0),
-            Ok(Setting::Pow27)
-        );
-        assert_eq!(
-            choose(&mac(ram, line27, THIS_MAC_WS), 0),
-            Ok(Setting::Pow27)
-        );
-        assert!(choose(&mac(ram, line27 - 1, THIS_MAC_WS), 0).is_err());
-        // Typical readings: a quiet Mac (~30 GiB free + inactive, Z0's admissions 23-31 GiB).
-        assert_eq!(
-            choose(&mac(ram, gib(30.9), THIS_MAC_WS), 0),
-            Ok(Setting::Pow28)
-        );
-        assert_eq!(
-            choose(&mac(ram, gib(23.2), THIS_MAC_WS), 0),
-            Ok(Setting::Pow27)
-        );
+        let at = |a| choose(&mac(ram, a, THIS_MAC_WS), 0);
+        assert_eq!(at(line28), Ok(Setting::Pow28));
+        assert_eq!(at(line28 - 1), Ok(Setting::Pow27));
+        assert_eq!(at(line27), Ok(Setting::Pow27));
+        assert!(!at(line27 - 1).unwrap_err().permanent());
+        // This round's real readings: 28.8-31.7 GiB free + inactive on a quiet Mac.
+        assert_eq!(at(gib(28.8)), Ok(Setting::Pow28));
+        assert_eq!(at(gib(23.0)), Ok(Setting::Pow27));
     }
 
-    /// D2: a Mac below 24 GB is refused whatever it has free, permanently; a 24 GB Mac is not
-    /// refused over rounding.
+    /// D2: a Mac below 24 GB is refused whatever it has free, permanently.
     #[test]
     fn below_24_gb_is_always_refused() {
         for ram in [8 * GIB, 16 * GIB, 18 * GIB, MIN_HOST_RAM_BYTES - 1] {
@@ -427,6 +574,11 @@ mod tests {
                     let got = choose(&mac(ram, available, ws), 0);
                     assert_eq!(got, Err(Refusal::HostTooSmall { host_ram: ram }));
                     assert!(got.unwrap_err().permanent());
+                    let best = HostMemory::best_case(ram, ws, None, 0);
+                    assert_eq!(
+                        never_fits(&best),
+                        Some(Refusal::HostTooSmall { host_ram: ram })
+                    );
                 }
             }
         }
@@ -435,44 +587,58 @@ mod tests {
             msg.contains("at least 24 GB") && msg.contains("16.0 GiB"),
             "{msg}"
         );
-        // A 24 GB Mac with everything free and a 16 GiB budget: the 24 GB tier.
-        assert_eq!(
-            choose(&mac(24 * GIB, 24 * GIB, 16 * GIB), 0),
-            Ok(Setting::Pow27)
-        );
     }
 
-    /// A 24 GB Mac (budget about 16-18 GiB): 2^28 is never chosen (budget below 24 GiB), and 2^27
-    /// needs 21.25 GiB usable at 16 GiB, 22.25 above.
+    /// A 24 GB Mac at its 16 GiB budget needs 22.25 GiB free + inactive for 2^27, which only a Mac
+    /// with at most 1.75 GiB wired could ever have. With this Mac's 2.31 GiB of wired memory the
+    /// best case cannot fit: a permanent refusal at the handshake (reviewer's finding; the 24 GB
+    /// tier is PENDING OWNER). 2^28 is never chosen there (budget below 24 GiB).
     #[test]
     fn a_24_gb_mac() {
         let ram = 24 * GIB;
-        for ws in [14 * GIB, 16 * GIB, 17 * GIB, 18 * GIB] {
-            for available in [0, 12 * GIB, 20 * GIB, 22 * GIB, 23 * GIB, 24 * GIB] {
-                let got = choose(&mac(ram, available, ws), 0);
-                assert_ne!(got, Ok(Setting::Pow28), "{ws} {available}");
-                let need = need_bytes(Setting::Pow27, ws, 0);
-                if available >= need {
-                    assert_eq!(got, Ok(Setting::Pow27));
-                } else {
-                    assert_eq!(
-                        got,
-                        Err(Refusal::NotEnoughAvailable {
-                            usable: available,
-                            need
-                        })
-                    );
-                    assert!(!got.unwrap_err().permanent());
-                }
+        let ws = 16 * GIB;
+        let fresh = mac(ram, 0, ws);
+        assert_eq!(
+            fresh.need(Setting::Pow27, 0, 0),
+            gib(22.25) - fresh.worker_held
+        );
+        // Best cases by wired memory.
+        let best = |wired| HostMemory::best_case(ram, ws, Some(ram - RESERVE_BYTES), wired);
+        assert_eq!(never_fits(&best(gib(1.75))), None);
+        let refused = never_fits(&best(gib(2.31))).expect("this Mac's wired figure");
+        assert_eq!(
+            refused,
+            Refusal::NeverFits {
+                bound: ram - gib(2.31),
+                need: gib(22.25)
+            }
+        );
+        assert!(refused.permanent());
+        assert!(refused
+            .message()
+            .contains("can never have the 22.25 GiB free"));
+        // At any reading, never 2^28; a 2^27 start only from the line.
+        for available in [0, 12 * GIB, 20 * GIB, gib(22.25), 23 * GIB, 24 * GIB] {
+            for budget in [14 * GIB, 16 * GIB, 17 * GIB, 18 * GIB] {
+                let m = mac(ram, available, budget);
+                let got = choose(&m, 0);
+                assert_ne!(got, Ok(Setting::Pow28), "{budget} {available}");
+                assert_eq!(got.is_ok(), available >= m.need(Setting::Pow27, 0, 0));
             }
         }
-        // 16 GiB budget: the 24 GB tier's measured figure, 21.25 GiB needed.
-        assert_eq!(need_bytes(Setting::Pow27, 16 * GIB, 0), gib(21.25));
-        assert!(choose(&mac(ram, gib(21.2), 16 * GIB), 0).is_err());
-        assert_eq!(
-            choose(&mac(ram, gib(21.25), 16 * GIB), 0),
-            Ok(Setting::Pow27)
-        );
+        // The ceiling (21 GiB) is above the whole group's peak (19 + 0.25), the committed sum
+        // (22.25) within RAM: only the live condition stands in the way.
+        let roomy = mac(ram, ram, ws);
+        assert_eq!(roomy.ceiling, Some(21 * GIB));
+        assert_eq!(choose(&roomy, 0), Ok(Setting::Pow27));
+        // With the CPU prover built (a worker that was sent Execute), the group's peak passes
+        // the ceiling: the setting is refused, permanently for that ceiling.
+        let mut warm = roomy;
+        warm.worker_held = CPU_PROVER_BYTES;
+        assert!(matches!(
+            choose(&warm, 0),
+            Err(Refusal::CeilingTooLow { .. })
+        ));
     }
 
     /// A 16 GB Mac's budget (10.7 GiB) is refused even if the RAM figure were larger (a simulated
@@ -501,134 +667,191 @@ mod tests {
         // A 64 GB+ Mac (48 GiB budget) gets 2^28 too: the owner's two settings, not the fork's
         // unmeasured high-end row.
         assert_eq!(got(48 * GIB), Ok(Setting::Pow28));
-    }
-
-    /// What the RISC Zero workers hold is not usable; what the worker's own server holds is (a
-    /// restart frees it, ZS3d). Neither underflows.
-    #[test]
-    fn risc0_holdings_and_the_own_server() {
-        let mut m = mac(36 * GIB, 30 * GIB, THIS_MAC_WS);
-        assert_eq!(choose(&m, 0), Ok(Setting::Pow28));
-        m.risc0_held = 7 * GIB; // usable 23: 2^27
-        assert_eq!(m.usable(), 23 * GIB);
-        assert_eq!(choose(&m, 0), Ok(Setting::Pow27));
-        m.risc0_held = 10 * GIB; // usable 20: refused
         assert_eq!(
-            choose(&m, 0),
-            Err(Refusal::NotEnoughAvailable {
-                usable: 20 * GIB,
-                need: gib(22.25)
+            misfit(&mac(64 * GIB, 64 * GIB, 20 * GIB), Setting::Pow28, 0, 0),
+            Some(Refusal::WorkingSetTooSmall {
+                working_set: 20 * GIB
             })
         );
+    }
+
+    /// What the RISC Zero workers hold is charged against RAM (condition 2), not against free +
+    /// inactive, which already lacks their active and wired pages: no double count.
+    #[test]
+    fn risc0_holdings_count_against_ram_once() {
+        let mut m = mac(36 * GIB, 26 * GIB, THIS_MAC_WS);
+        assert_eq!(choose(&m, 0), Ok(Setting::Pow28));
+        // The reviewer's example: RISC Zero holding 4 GiB active, 26 GiB available. Before: 22
+        // GiB usable, refused. Now: 2^28 commits 21.75 + 0.25 + 4 + 3 = 29 <= 36.
+        m.risc0_held = 4 * GIB;
+        assert_eq!(m.usable(), 26 * GIB);
+        assert_eq!(choose(&m, 0), Ok(Setting::Pow28));
+        // A RISC Zero group holding 12 GiB: 2^28 would commit 37 GiB > 36, 2^27 34.75 fits.
+        m.risc0_held = 12 * GIB;
+        assert_eq!(choose(&m, 0), Ok(Setting::Pow27));
+        // 14 GiB: 2^27 commits 36.75 > 36: transient.
+        m.risc0_held = 14 * GIB;
+        let got = choose(&m, 0).unwrap_err();
+        assert_eq!(
+            got,
+            Refusal::TooMuchCommitted {
+                setting: Setting::Pow27,
+                committed: gib(19.5) + WORKER_BYTES + 14 * GIB + RESERVE_BYTES,
+                host_ram: 36 * GIB
+            }
+        );
+        assert!(!got.permanent());
+        assert!(got.message().contains("RISC Zero"), "{}", got.message());
+        m.risc0_held = u64::MAX;
+        assert!(matches!(
+            choose(&m, 0),
+            Err(Refusal::TooMuchCommitted { .. })
+        ));
+    }
+
+    /// What the worker's own server holds is usable (a restart frees it, ZS3d); what the worker
+    /// itself holds is in the group's peak (ceiling, RAM) but not grown again (condition 1).
+    #[test]
+    fn the_own_server_and_the_worker() {
+        let mut m = mac(36 * GIB, 20 * GIB, THIS_MAC_WS);
+        assert!(choose(&m, 0).is_err());
         m.own_server_held = 13 * GIB; // a running 2^28 server's steady footprint: 33 usable
         assert_eq!(m.usable(), 33 * GIB);
         assert_eq!(choose(&m, 0), Ok(Setting::Pow28));
-        m.risc0_held = u64::MAX;
-        assert_eq!(m.usable(), 0);
-        m.available = u64::MAX;
-        m.own_server_held = u64::MAX;
-        m.risc0_held = 0;
-        assert_eq!(m.usable(), u64::MAX);
-        assert_eq!(choose(&m, 0), Ok(Setting::Pow28));
+        // A worker holding its CPU prover: nothing more to grow, but 7.25 GiB more in the group.
+        let mut w = mac(36 * GIB, 25 * GIB, THIS_MAC_WS);
+        w.worker_held = CPU_PROVER_BYTES;
+        assert_eq!(w.need(Setting::Pow28, 0, 0), gib(24.75));
+        assert_eq!(w.group_peak(Setting::Pow28, 0), gib(29.0));
+        assert_eq!(choose(&w, 0), Ok(Setting::Pow28));
+        // ... and about to build it beside a running server (`growth`): 7.25 GiB more needed.
+        let fresh = mac(36 * GIB, 30 * GIB, THIS_MAC_WS);
+        assert_eq!(
+            fresh.need(Setting::Pow28, CPU_PROVER_BYTES, 0),
+            fresh.need(Setting::Pow28, 0, 0) + CPU_PROVER_BYTES
+        );
+        assert!(misfit(&fresh, Setting::Pow28, CPU_PROVER_BYTES, 0).is_some());
+        assert_eq!(misfit(&fresh, Setting::Pow27, CPU_PROVER_BYTES, 0), None);
+        // Saturation, never a wrap into a yes.
+        let mut huge = fresh;
+        huge.available = u64::MAX;
+        huge.own_server_held = u64::MAX;
+        assert_eq!(huge.usable(), u64::MAX);
+        assert_eq!(choose(&huge, 0), Ok(Setting::Pow28));
+        huge.worker_held = u64::MAX;
+        assert!(choose(&huge, 0).is_err());
     }
 
-    /// A setting whose peak is above the footprint ceiling is never chosen; with none under it the
-    /// refusal is permanent and names the ceiling.
+    /// The ceiling bounds the whole group's peak, worker included: a ceiling just above the server
+    /// group's peak but below it plus the worker refuses the setting.
     #[test]
-    fn the_footprint_ceiling_bounds_the_choice() {
+    fn the_footprint_ceiling_bounds_the_whole_group() {
         let mut m = mac(36 * GIB, 36 * GIB, THIS_MAC_WS);
         assert_eq!(m.ceiling, Some(33 * GIB)); // the dispatcher's figure for this Mac
         assert_eq!(choose(&m, 0), Ok(Setting::Pow28));
-        m.ceiling = Some(Setting::Pow28.peak_bytes(THIS_MAC_WS) - 1);
+        m.ceiling = Some(Setting::Pow28.peak_bytes(THIS_MAC_WS)); // the worker's quarter is over
         assert_eq!(choose(&m, 0), Ok(Setting::Pow27));
-        m.ceiling = Some(Setting::Pow27.peak_bytes(THIS_MAC_WS) - 1);
+        m.ceiling = Some(m.group_peak(Setting::Pow27, 0) - 1);
         let got = choose(&m, 0);
         assert_eq!(
             got,
             Err(Refusal::CeilingTooLow {
-                ceiling: Setting::Pow27.peak_bytes(THIS_MAC_WS) - 1,
-                need: Setting::Pow27.peak_bytes(THIS_MAC_WS)
+                ceiling: m.group_peak(Setting::Pow27, 0) - 1,
+                need: m.group_peak(Setting::Pow27, 0)
             })
         );
         assert!(got.unwrap_err().permanent());
         m.ceiling = None;
         assert_eq!(choose(&m, 0), Ok(Setting::Pow28));
-        // A 24 GB Mac's ceiling (21 GiB) is above its 2^27 peak.
-        let small = mac(24 * GIB, 24 * GIB, 16 * GIB);
-        assert_eq!(small.ceiling, Some(21 * GIB));
-        assert_eq!(choose(&small, 0), Ok(Setting::Pow27));
+        // The reviewer's case: a ceiling within 1 GiB above a setting's server peak. With the
+        // CPU prover held, 21.75 + 7.25 = 29 GiB must be under it.
+        m.ceiling = Some(gib(22.5));
+        m.worker_held = CPU_PROVER_BYTES;
+        assert!(matches!(choose(&m, 0), Err(Refusal::CeilingTooLow { .. })));
     }
 
-    /// ZS3d's margin moves both lines up by itself, and nothing else.
+    /// ZS3d's margin moves condition 1's lines up by itself, and nothing else.
     #[test]
     fn the_margin_shifts_the_lines() {
         let margin = GIB;
+        let base = mac(36 * GIB, 0, THIS_MAC_WS);
+        let (l28, l27) = (
+            base.need(Setting::Pow28, 0, 0),
+            base.need(Setting::Pow27, 0, 0),
+        );
         let at = |available| choose(&mac(36 * GIB, available, THIS_MAC_WS), margin);
-        assert_eq!(at(gib(23.75)), Ok(Setting::Pow27));
-        assert_eq!(at(gib(24.75)), Ok(Setting::Pow28));
+        assert_eq!(at(l28), Ok(Setting::Pow27));
+        assert_eq!(at(l28 + margin), Ok(Setting::Pow28));
         assert_eq!(
-            at(gib(23.0)),
+            at(l27),
             Err(Refusal::NotEnoughAvailable {
-                usable: gib(23.0),
-                need: gib(23.25)
+                setting: Setting::Pow27,
+                usable: l27,
+                need: l27 + margin
             })
         );
-        assert_eq!(at(gib(23.25)), Ok(Setting::Pow27));
+        assert_eq!(at(l27 + margin), Ok(Setting::Pow27));
         assert_eq!(
             choose(&mac(36 * GIB, 36 * GIB, THIS_MAC_WS), u64::MAX),
             Err(Refusal::NotEnoughAvailable {
+                setting: Setting::Pow27,
                 usable: 36 * GIB,
                 need: u64::MAX
             })
         );
-        // The need saturates rather than wrapping.
         assert_eq!(
             choose(&mac(36 * GIB, u64::MAX, THIS_MAC_WS), u64::MAX),
             Ok(Setting::Pow28)
         );
     }
 
-    /// Many readings at once: the chosen setting always fits with the reserve, is allowed by the
-    /// budget and the ceiling, and is the largest that does; a refusal means none fits.
+    /// Many readings at once: the chosen setting satisfies all three conditions, is allowed by the
+    /// budget and is the largest that does; a refusal means none does, and is permanent exactly
+    /// when the best case of the same Mac cannot fit either.
     #[test]
     fn the_choice_is_the_largest_that_fits_everywhere() {
         let rams = [16, 18, 24, 32, 36, 48, 64, 96, 128].map(|g| g * GIB);
         let fractions = [0.0, 0.3, 0.5, 0.6, 0.65, 0.7, 0.75, 0.8, 0.9, 1.0];
-        let mut seen = [0usize; 3];
+        let mut seen = [0usize; 4];
         for &ram in &rams {
             for &wf in &[0.6667, 0.75] {
                 let ws = (ram as f64 * wf) as u64;
                 for &af in &fractions {
                     for held in [0, 2 * GIB, 8 * GIB] {
-                        for ceiling in [None, Some(ram.saturating_sub(RESERVE_BYTES))] {
-                            let m = HostMemory {
-                                host_ram: ram,
-                                available: (ram as f64 * af) as u64,
-                                working_set: ws,
-                                risc0_held: held,
-                                own_server_held: 0,
-                                ceiling,
-                            };
-                            let fits = |s: Setting| {
-                                ram >= MIN_HOST_RAM_BYTES
-                                    && ws >= s.min_working_set()
-                                    && ceiling.is_none_or(|c| s.peak_bytes(ws) <= c)
-                                    && m.usable() >= s.peak_bytes(ws) + RESERVE_BYTES
-                            };
-                            match choose(&m, 0) {
-                                Ok(s) => {
-                                    assert!(fits(s), "{m:?} -> {s:?}");
-                                    if s == Setting::Pow27 {
-                                        assert!(!fits(Setting::Pow28), "{m:?}");
+                        for worker in [2 << 20, CPU_PROVER_BYTES] {
+                            for ceiling in [None, Some(ram.saturating_sub(RESERVE_BYTES))] {
+                                let m = HostMemory {
+                                    host_ram: ram,
+                                    available: (ram as f64 * af) as u64,
+                                    working_set: ws,
+                                    risc0_held: held,
+                                    own_server_held: 0,
+                                    worker_held: worker,
+                                    ceiling,
+                                };
+                                let fits = |s: Setting| {
+                                    let group = s.peak_bytes(ws) + worker.max(WORKER_BYTES);
+                                    ram >= MIN_HOST_RAM_BYTES
+                                        && ws >= s.min_working_set()
+                                        && ceiling.is_none_or(|c| group <= c)
+                                        && group + held + RESERVE_BYTES <= ram
+                                        && m.available >= group - worker.min(group) + RESERVE_BYTES
+                                };
+                                match choose(&m, 0) {
+                                    Ok(s) => {
+                                        assert!(fits(s), "{m:?} -> {s:?}");
+                                        if s == Setting::Pow27 {
+                                            assert!(!fits(Setting::Pow28), "{m:?}");
+                                        }
+                                        seen[s as usize] += 1;
                                     }
-                                    seen[s as usize] += 1;
-                                }
-                                Err(r) => {
-                                    assert!(
-                                        !fits(Setting::Pow27) && !fits(Setting::Pow28),
-                                        "{m:?} -> {r:?}"
-                                    );
-                                    seen[2] += 1;
+                                    Err(r) => {
+                                        assert!(
+                                            !fits(Setting::Pow27) && !fits(Setting::Pow28),
+                                            "{m:?} -> {r:?}"
+                                        );
+                                        seen[2 + usize::from(r.permanent())] += 1;
+                                    }
                                 }
                             }
                         }
@@ -637,6 +860,46 @@ mod tests {
             }
         }
         assert!(seen.iter().all(|&n| n > 0), "{seen:?}");
+    }
+
+    /// The best case: free + inactive can be at most RAM less the wired pages.
+    #[test]
+    fn the_best_case_of_each_mac() {
+        // This Mac (2.31 GiB wired): 2^28 fits at best, so it is never declined.
+        let this = HostMemory::best_case(36 * GIB, THIS_MAC_WS, Some(33 * GIB), gib(2.31));
+        assert_eq!(this.available, 36 * GIB - gib(2.31));
+        assert_eq!(never_fits(&this), None);
+        assert_eq!(choose(&this, 0), Ok(Setting::Pow28));
+        // A 32 GB Mac (budget about 21.3 GiB, 2^27 only): 22.75 GiB needed of at most ~29.7.
+        let m32 = HostMemory::best_case(32 * GIB, gib(21.33), Some(29 * GIB), gib(2.31));
+        assert_eq!(never_fits(&m32), None);
+        // Wired memory that leaves too little: declined permanently with both figures.
+        let wired = HostMemory::best_case(36 * GIB, THIS_MAC_WS, None, 14 * GIB);
+        assert_eq!(
+            never_fits(&wired),
+            Some(Refusal::NeverFits {
+                bound: 22 * GIB,
+                need: gib(22.75)
+            })
+        );
+        // A budget or a ceiling that never allows it stays its own (permanent) reason.
+        let low = HostMemory::best_case(36 * GIB, 10 * GIB, None, 0);
+        assert!(matches!(
+            never_fits(&low),
+            Some(Refusal::WorkingSetTooSmall { .. })
+        ));
+        let tight = HostMemory::best_case(36 * GIB, THIS_MAC_WS, Some(18 * GIB), 0);
+        assert!(matches!(
+            never_fits(&tight),
+            Some(Refusal::CeilingTooLow { .. })
+        ));
+        // `never_fits` never refuses what `choose` would start at its best.
+        for ram in [24, 32, 36, 48, 64].map(|g| g * GIB) {
+            for wired in [0, GIB, 2 * GIB, 4 * GIB, 8 * GIB] {
+                let best = HostMemory::best_case(ram, ram * 2 / 3, None, wired);
+                assert_eq!(never_fits(&best).is_none(), choose(&best, 0).is_ok());
+            }
+        }
     }
 
     #[test]
@@ -703,14 +966,22 @@ mod tests {
     #[test]
     fn refusal_messages_carry_the_numbers() {
         let m = Refusal::NotEnoughAvailable {
+            setting: Setting::Pow27,
             usable: gib(20.5),
-            need: gib(22.25),
+            need: gib(22.5),
         }
         .message();
         assert!(
-            m.contains("20.50 GiB usable") && m.contains("22.25 GiB needed"),
+            m.contains("20.50 GiB usable") && m.contains("22.50 GiB needed for the 2^27 settings"),
             "{m}"
         );
+        let m = Refusal::NotEnoughAvailable {
+            setting: Setting::Pow28,
+            usable: gib(31.02),
+            need: gib(32.22),
+        }
+        .message();
+        assert!(m.contains("needed for the 2^28 settings"), "{m}");
         let w = Refusal::WorkingSetTooSmall {
             working_set: gib(10.7),
         }
@@ -718,9 +989,25 @@ mod tests {
         assert!(w.contains("10.70 GiB") && w.contains("14 GiB"), "{w}");
         let c = Refusal::CeilingTooLow {
             ceiling: 18 * GIB,
-            need: gib(19.25),
+            need: gib(19.75),
         }
         .message();
-        assert!(c.contains("18.00 GiB") && c.contains("19.25 GiB"), "{c}");
+        assert!(
+            c.contains("18.00 GiB") && c.contains("19.75 GiB") && c.contains("worker"),
+            "{c}"
+        );
+        let n = Refusal::NeverFits {
+            bound: gib(21.69),
+            need: gib(22.25),
+        }
+        .message();
+        assert!(n.contains("22.25 GiB") && n.contains("21.69 GiB"), "{n}");
+        let t = Refusal::TooMuchCommitted {
+            setting: Setting::Pow27,
+            committed: gib(36.75),
+            host_ram: 36 * GIB,
+        }
+        .message();
+        assert!(t.contains("36.75 GiB") && t.contains("36.00 GiB"), "{t}");
     }
 }
