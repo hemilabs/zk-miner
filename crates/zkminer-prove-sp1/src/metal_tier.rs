@@ -104,7 +104,7 @@ pub(crate) fn mach_available_bytes() -> Option<u64> {
     mach_vm_bytes().map(|v| v.available)
 }
 
-fn sysctl_u64(name: &str) -> Option<u64> {
+pub(crate) fn sysctl_u64(name: &str) -> Option<u64> {
     let cname = std::ffi::CString::new(name).ok()?;
     let mut buf = [0u8; 8];
     let mut len: libc::size_t = buf.len();
@@ -279,11 +279,11 @@ fn lowered(real: Option<u64>, name: &str) -> Option<u64> {
     Some(env_bytes(name).map_or(real, |sim| sim.min(real)))
 }
 
-fn host_ram() -> Option<u64> {
+pub(crate) fn host_ram() -> Option<u64> {
     lowered(sysctl_u64("hw.memsize"), sizing::HOST_RAM_ENV)
 }
 
-fn working_set() -> Option<u64> {
+pub(crate) fn working_set() -> Option<u64> {
     let [primary, alias] = sizing::MAX_WORKING_SET_ENVS.map(|k| std::env::var(k).ok());
     Some(sizing::working_set_budget(
         recommended_working_set()?,
@@ -294,7 +294,7 @@ fn working_set() -> Option<u64> {
 
 /// Where the working-set budget came from, for a refusal over it: the variable that was read (the
 /// first of `sizing::MAX_WORKING_SET_ENVS` that parses, the server's rule) or the device's figure.
-fn budget_origin() -> String {
+pub(crate) fn budget_origin() -> String {
     let values = sizing::MAX_WORKING_SET_ENVS.map(|k| std::env::var(k).ok());
     budget_origin_of(&values)
 }
@@ -443,7 +443,7 @@ pub(crate) fn static_refusal() -> Option<String> {
 }
 
 /// `SP1_METAL_TIER_SETTINGS` as the operator set it, read before this worker first sets it itself.
-fn operator_setting() -> &'static Option<String> {
+pub(crate) fn operator_setting() -> &'static Option<String> {
     static VALUE: OnceLock<Option<String>> = OnceLock::new();
     VALUE.get_or_init(|| std::env::var(sizing::TIER_SETTINGS_ENV).ok())
 }

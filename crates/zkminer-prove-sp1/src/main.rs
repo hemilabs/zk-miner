@@ -392,6 +392,10 @@ mod confinement;
 mod macos_procs;
 #[cfg(target_os = "macos")]
 mod metal_device;
+/// `--sp1-metal-memory`: this Mac's SP1 Metal memory figures and its row of the measured-Macs
+/// table (SP1 Metal port ZS12).
+#[cfg(target_os = "macos")]
+mod metal_report;
 /// The SP1 Metal server's start-time settings choice (SP1 Metal port ZS3).
 #[cfg(target_os = "macos")]
 mod metal_tier;
@@ -399,6 +403,11 @@ mod metal_tier;
 mod runner;
 #[cfg(target_os = "macos")]
 mod server_lifecycle;
+/// The Macs the sizing figures were measured on (ZS12), shared with the host like the sizing
+/// table below.
+#[cfg(target_os = "macos")]
+#[path = "../../zkminer-prover/src/sp1_metal_macs.rs"]
+mod sp1_metal_macs;
 /// The SP1 Metal sizing table and its selection rule, shared with the host (`zkminer-prover`). The
 /// worker does not depend on that crate, so it compiles the dependency-free file into itself.
 #[cfg(target_os = "macos")]
@@ -521,6 +530,12 @@ fn main() {
     // while this is the only thread, so that choosing the server's settings later only overwrites it.
     #[cfg(target_os = "macos")]
     metal_tier::prepare_environment();
+    // macOS (ZS12): `--sp1-metal-memory` reports this Mac's figures and exits, before the guard,
+    // the orphan reaper or anything else that acts on processes: it starts nothing.
+    #[cfg(target_os = "macos")]
+    if args.iter().any(|a| a == metal_report::FLAG) {
+        std::process::exit(metal_report::run());
+    }
     #[cfg(target_os = "macos")]
     macos_procs::start_guard(!args.iter().any(|a| a == "--benchmark"));
 

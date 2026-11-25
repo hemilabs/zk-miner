@@ -561,6 +561,26 @@ and server (`docs/metal-port-notes/SP1-ZS9.md`):
 - Which lifecycle should be the default (D12 in the SP1 Metal plan) is the owner's decision; the
   miner's idle reclaim (ZS11) is what frees a persistent server's memory when RISC Zero needs it.
 
+### SP1 on small Macs (ZS12)
+
+- **16 and 18 GB Macs** are declined at the handshake (owner decision D2), whatever
+  `SP1_METAL_TIER_SETTINGS` says: "this Mac has 16.0 GiB of memory: SP1 on Metal needs a Mac with
+  at least 24 GB". `--benchmark` refuses the same way, and no server is started. `install.sh` does
+  not install the SP1 prover there. A working-set budget below the server's 14 GiB floor (a 16 GB
+  Mac has about 10.7 GiB) is declined too, naming the variable it was read from.
+- **24 GB Macs** are declined by the best case unless macOS keeps at most 1.75 GiB wired: the 2^27
+  settings need 22.25 GiB free (19.00 GiB server and Groth16 helper, 0.25 GiB worker, the 3 GiB
+  reserve). Whether the 24 GB tier should run (a smaller reserve, the reserve against RAM only, or a
+  32 GB minimum) is still the owner's decision (`docs/metal-port-notes/SP1-ZS3.md`). An operator's
+  `SP1_METAL_TIER_SETTINGS=2^27` runs it: measured here with a simulated 24 GB Mac, the whole
+  benchmark suite and its Groth16 proof completed and verified (`docs/metal-port-notes/SP1-ZS12.md`).
+- **`zkminer-prove-sp1 --sp1-metal-memory`** prints what a Mac gives the sizing rule: model, RAM,
+  `recommendedMaxWorkingSetSize`, wired and free memory, the handshake's verdict and the start-time
+  decision in the current environment, and the Mac's row of the measured-Macs table
+  (`crates/zkminer-prover/src/sp1_metal_macs.rs`), or the row to add. It starts nothing; exit 0
+  when SP1 would be advertised, 3 when declined, 1 when a figure cannot be read. It is the first
+  step of the feedback procedure for new Macs (SP1-ZS12.md).
+
 ## Debug-only environment variables
 
 These work in release builds, zk-miner never sets them, and an operator should not set them on a
