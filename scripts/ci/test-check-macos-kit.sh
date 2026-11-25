@@ -13,6 +13,10 @@
 #    kernels were not compiled by the validated Metal compiler, and a README.md that does not
 #    describe the kit: one that claims offline archives the kit lacks (or, for a kit with archives,
 #    denies them), one that says there are none while metal-aot/ holds one, and a wrong kit size.
+# 3. --require-sp1-pin (the release's SP1 rule, ZS7): a kit without SP1 passes it; a kit with SP1
+#    passes it only as a clean git build of that commit (BUILDINFO sp1_rev, sp1_rev_dirty=no,
+#    sp1_src=git), and fails for another commit, a dirty build and a local-checkout build; a short
+#    REV is a usage error.
 # Each broken kit gets a correct SHA256SUMS (except the cases about it), so only the case's own
 # defect can fail it. Needs python3, tar and, for the signature and universal cases, codesign and lipo.
 set -euo pipefail
@@ -152,6 +156,34 @@ fi
 variant readme_size; readme_edit "$T/readme_size/$name/README.md" "__import__('re').sub(r'About [0-9.]+ GB for the kit', 'About 9.5 GB for the kit', t)"
 resum "$T/readme_size/$name"; pack readme_size
 expect_fail "2m: a README with a wrong kit size" 'About 9.5 GB for the kit' "$T/readme_size/$name.tar.gz"
+
+# 3.
+bi_set() { # <case> <key> <value>: a copy of the kit with BUILDINFO <key>=<value>, packed
+  variant "$1"; local b=$T/$1/$name/BUILDINFO
+  sed -i.bak "s/^$2=.*/$2=$3/" "$b"; rm -f "$b.bak"
+  grep -qx "$2=$3" "$b" || { echo "BUILDINFO has no $2 line" >&2; return 1; }
+  resum "$T/$1/$name"; pack "$1"
+}
+zero=0000000000000000000000000000000000000000
+if [ "$(tar -xzOf "$tarball" "$name/BUILDINFO" | sed -n 's/^sp1=//p')" = yes ]; then
+  rev=$(tar -xzOf "$tarball" "$name/BUILDINFO" | sed -n 's/^sp1_rev=//p')
+  bi_set pin_git sp1_src git
+  if check --require-sp1-pin "$rev" "$T/pin_git/$name.tar.gz"; then ok "3a: a clean git SP1 build of the pinned commit passes --require-sp1-pin"
+  else no "3a: rejected:"; sed 's/^/    /' "$T/out"; fi
+  expect_fail "3b: SP1 from another commit" "sp1_rev=$rev, but a release ships SP1 only from the commit" --require-sp1-pin "$zero" "$T/pin_git/$name.tar.gz"
+  bi_set pin_local sp1_src local
+  expect_fail "3c: SP1 from a local checkout" 'sp1_src=local, but a release' --require-sp1-pin "$rev" "$T/pin_local/$name.tar.gz"
+  bi_set pin_dirty sp1_rev_dirty yes
+  sed -i.bak 's/^sp1_src=.*/sp1_src=git/' "$T/pin_dirty/$name/BUILDINFO"; rm -f "$T/pin_dirty/$name/BUILDINFO.bak"
+  resum "$T/pin_dirty/$name"; pack pin_dirty
+  expect_fail "3d: a dirty SP1 build" 'sp1_rev_dirty=yes, but a release' --require-sp1-pin "$rev" "$T/pin_dirty/$name.tar.gz"
+else
+  if check --require-sp1-pin "$zero" "$tarball"; then ok "3a: a kit without SP1 passes --require-sp1-pin"
+  else no "3a: the kit without SP1 fails --require-sp1-pin:"; sed 's/^/    /' "$T/out"; fi
+fi
+if check --require-sp1-pin d20bbb645 "$tarball"; then no "3e: a short --require-sp1-pin accepted"
+elif grep -q 'needs a full commit' "$T/out"; then ok "3e: a short --require-sp1-pin is a usage error"
+else no "3e: a short --require-sp1-pin failed otherwise:"; sed 's/^/    /' "$T/out"; fi
 
 echo "test-check-macos-kit: $pass passed, $fails failed"
 [ $fails = 0 ]

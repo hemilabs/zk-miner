@@ -112,7 +112,11 @@ done
 # The build job's own checksum line, then the kit itself (version, commit, Mach-O, SHA256SUMS).
 (cd "$in/dist-macos" && grep -E "^[0-9a-f]{64}  $mac\$" SHA256SUMS | sha256sum -c -) \
   || { echo "::error::$mac does not match dist-macos/SHA256SUMS" >&2; exit 1; }
-python3 -I "$ci/check-macos-kit.py" --require-validated --version "$version" ${EXPECT_COMMIT:+--commit "$EXPECT_COMMIT"} "$in/dist-macos/$mac"
+# A kit with SP1 (build-macos.yml sp1: on, ZS7) only from the hemilabs/sp1 commit Cargo.toml pins,
+# built from git and clean (check-macos-kit.py --require-sp1-pin; a kit without SP1 passes it).
+sp1_pin=$(sed -n 's/^sp1-sdk = { git = "https:\/\/github.com\/hemilabs\/sp1", rev = "\([0-9a-f]*\)" }.*/\1/p' "$ci/../../Cargo.toml")
+[ -n "$sp1_pin" ] || { echo "::error::no hemilabs/sp1 rev in Cargo.toml's sp1-sdk patch" >&2; exit 1; }
+python3 -I "$ci/check-macos-kit.py" --require-validated --require-sp1-pin "$sp1_pin" --version "$version" ${EXPECT_COMMIT:+--commit "$EXPECT_COMMIT"} "$in/dist-macos/$mac"
 cp "$in/dist-macos/$mac" "$out/"
 chmod 0644 "$out/$mac"
 
