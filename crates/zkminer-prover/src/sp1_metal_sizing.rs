@@ -137,14 +137,16 @@ impl Setting {
     /// |---|---|---|---|---|
     /// | `2^28` | 28.08 GiB | 20.0-20.6 GiB (Z0); 12.0-12.41 (ZS3 runs and reviews) | 21.74, 21.69 (ZS3 r1, helper Go heap 15 GiB), 20.07-20.40 (ZS3 r1-r2), 19.83, 19.84 (ZS3 review r3); 19.5-20.6 (Z0) | 21.75 GiB |
     /// | `2^27` | 28.08 GiB | 15.87-16.10 GiB (Z0); 11.0-12.06 (ZS3) | **20.01** (ZS3 review r3, x-exec), 19.84, 19.65 (review r3), 19.64 (review r1), 19.45, 19.29 (ZS3 r1), 18.0-18.79 (review r2); 18.3-19.0 (Z0) | 20.25 GiB |
-    /// | `2^27` | 16 GiB | 15.23 GiB (V8, W3b gate) | 18.84 (ZS3 r1, helper heap 12 GiB), 18.04 (ZS3 r1); 18.2 (V8, W3b gate) | 19.00 GiB |
+    /// | `2^27` | 16 GiB | 15.23 GiB (V8, W3b gate); 16.29, 16.76 (ZS12, the whole benchmark suite) | 18.84 (ZS3 r1, helper heap 12 GiB), 18.78, 18.54 (ZS12 `--benchmark`, helper heap 12 GiB, the second with 12 GiB of other memory held), 18.04 (ZS3 r1); 18.2 (V8, W3b gate) | 19.00 GiB |
     ///
     /// The Groth16 phase is the larger at every row: there the gnark helper sizes its Go heap from
     /// the memory then available (12-15 GiB measured) beside the server's steady 5.3-5.8 GiB, so the
     /// peak follows the memory left, not only the setting. A run whose helper sees more free memory
     /// than any measured one can therefore pass these figures (not measured): such a run is bounded
-    /// by ZS2's footprint guard, not by this table; the 2^27 run on a real 24 GB Mac, whose helper
-    /// sees less, is owner hardware (ZS12).
+    /// by ZS2's footprint guard, not by this table. At a 16 GiB budget the helper's heap is at its
+    /// 12 GiB floor whatever the Mac has free (the fork's Metal prover answers the helper's memory
+    /// query from the budget: 4.67 GiB there in ZS12's runs), so that row is the floor's, and a
+    /// real 24 GB Mac's run is owner hardware (ZS12).
     /// Between 16 and 28.08 GiB the 2^27 figure is the 28.08 GiB one (the larger); the W4 gate's
     /// 2^27 run at a 22.00 GiB budget peaked at 18.18 GiB (summed RSS, whole group), under it.
     /// Above 28.08 GiB nothing is measured: the same figures are assumed (ZS12 on owner hardware).
@@ -548,7 +550,7 @@ mod tests {
         let p27 = [
             20.01, 19.84, 19.65, 19.64, 19.45, 19.29, 18.79, 18.64, 19.04, 19.0, 16.10, 12.06,
         ];
-        let p27_16 = [18.84, 18.04, 18.2, 15.23];
+        let p27_16 = [18.84, 18.78, 18.54, 18.04, 18.2, 16.76, 16.29, 15.23];
         for (s, ws, measured) in [
             (Setting::Pow28, THIS_MAC_WS, &p28[..]),
             (Setting::Pow27, THIS_MAC_WS, &p27[..]),
