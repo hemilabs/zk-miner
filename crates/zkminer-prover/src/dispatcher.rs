@@ -3660,6 +3660,23 @@ impl WorkerPool {
             if let Some(name) = crate::discovery::sp1_server_name(gpu_tag) {
                 env.insert(SP1_GPU_SERVER_NAME_ENV.into(), name.into());
             }
+            // ZS3d: where the worker writes its runtime-adaptation level, which
+            // `WorkerPool::sp1_metal_paused` reads (no SP1 claim while it is paused) and a respawned
+            // worker of the same slot inherits.
+            let slot = format!(
+                "{gpu_tag}-{}",
+                device_index.map_or("x".to_string(), |d| d.to_string())
+            );
+            env.insert(
+                crate::sp1_metal_adapt::STATE_FILE_ENV.into(),
+                crate::sp1_metal_state::state_file(
+                    &std::env::temp_dir(),
+                    std::process::id(),
+                    &slot,
+                )
+                .to_string_lossy()
+                .into_owned(),
+            );
             // ZS4 (SEC1's hand-off through ZS8): the server's host-wide final-wrap queue in the
             // miner's own `~/.zkminer/locks`, as for the other SP1 GPU arms, instead of the server's
             // default in the world-writable `/private/tmp`, where another local user can plant or
@@ -8175,6 +8192,21 @@ impl WorkerPool {
         self.reserve_host_memory(want, key)
     }
 
+    /// SP1 on Metal (ZS3d): why no `backend` job may be claimed now, when an SP1 Metal worker of
+    /// this dispatcher has paused for memory (its state file; fails open: no file, a stale or
+    /// unreadable one, or a writer that is gone). A paused worker refuses every SP1 job until
+    /// memory returns, and a CPU SP1 proof would need more memory still, so every `sp1` claim waits.
+    /// Always `None` for other backends and off macOS. The caller reports it as a pause, not as a
+    /// box too small (`backend_fits_for_claim`).
+    pub fn sp1_metal_paused(&self, backend: &str) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        if backend == zkminer_prover_protocol::BACKEND_SP1 {
+            return crate::sp1_metal_state::paused_now();
+        }
+        let _ = backend;
+        None
+    }
+
     /// Could this host run the concurrent set that claiming one more `backend` job implies?
     ///
     /// For the CLAIM decision, and the question is deliberately NOT "does one more peak fit on top
@@ -9778,6 +9810,22 @@ impl WorkerPool {
             abort_at.is_some(),
         ) {
             return Err(anyhow::Error::new(shortage));
+        }
+        // SP1 on Metal (ZS3d): a job claimed before its worker paused for memory waits for memory
+        // like any admission refusal (free, no attempt spent) instead of reaching a worker that
+        // refuses it with an error.
+        #[cfg(target_os = "macos")]
+        if let Some(why) = self.sp1_metal_paused(key.split(':').next().unwrap_or(key)) {
+            tracing::info!("{key}: not dispatching: {why}");
+            return Err(anyhow::Error::new(
+                zkminer_prover_protocol::types::HostMemoryShortage {
+                    attempted: false,
+                    slot_key: key.to_string(),
+                    needed: self.host_want(key, po2, execute_peak_bytes),
+                    reserved: self.reserved_host_memory(),
+                    available: crate::memory::mem_available_bytes().unwrap_or(0),
+                },
+            ));
         }
 
         // Is enough of this card's VRAM free for this backend? See `check_vram_budget`, which also
@@ -14411,6 +14459,24 @@ mod tests {
             let risc0 = WorkerPool::gpu_env("risc0", tag, pci, dev);
             assert!(!risc0.contains_key(key), "{tag}: {risc0:?}");
         }
+    }
+
+    /// ZS3d: a Mac's SP1 Metal worker is handed its state file, under this dispatcher's pid and
+    /// its slot; risc0 and the generic entry are not, and nothing is set off macOS.
+    #[test]
+    fn gpu_env_hands_the_sp1_metal_worker_its_state_file() {
+        let key = crate::sp1_metal_adapt::STATE_FILE_ENV;
+        let sp1 = WorkerPool::gpu_env("sp1", "metal", Some("apple-gpu0"), Some(0));
+        let want = cfg!(target_os = "macos").then(|| {
+            crate::sp1_metal_state::state_file(&std::env::temp_dir(), std::process::id(), "metal-0")
+                .to_string_lossy()
+                .into_owned()
+        });
+        assert_eq!(sp1.get(key), want.as_ref(), "{sp1:?}");
+        assert!(
+            !WorkerPool::gpu_env("risc0", "metal", Some("apple-gpu0"), Some(0)).contains_key(key)
+        );
+        assert!(!WorkerPool::gpu_env("sp1", "generic", None, None).contains_key(key));
     }
 
     #[test]

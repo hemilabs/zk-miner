@@ -230,6 +230,14 @@ on. RISC Zero on Metal is not affected by the switch. The first of these that is
   `zkop-mix` program (50 M cycles) proved compressed in 23.5 s (2.1 M cycles/s); the GPU held up to
   12.9 GiB and the server's footprint reached 15.2 GiB. A Groth16 proof of a small program needed
   up to 18.2 GiB for the server and its CPU Groth16 helper together.
+- **It follows the memory available.** The SP1 worker picks the faster `2^28` settings or the smaller
+  `2^27` ones from the memory free when it starts its server, and switches between them between
+  proofs as other programs (RISC Zero included) take or give back memory: down within about 15 s,
+  up to `2^28` only after 5 minutes with memory to spare and 10 minutes after the last switch. When
+  neither fits it pauses (the dashboard says "SP1 on Metal is paused for memory") and takes no SP1
+  job until memory returns; it then resumes with `2^27` (after a minute), and `2^28` follows as
+  above. A switch restarts the SP1 server (about 5 s). `ZKMINER_SP1_METAL_ADAPT=off` turns this
+  off.
 - **Check it** with `tools/macos-smoke.sh --sp1` after `./install.sh --with-sp1-groth16` (see
   Troubleshooting).
 

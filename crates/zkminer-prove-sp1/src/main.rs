@@ -406,6 +406,12 @@ mod metal_tier;
 mod runner;
 #[cfg(target_os = "macos")]
 mod server_lifecycle;
+/// The runtime adaptation's state machine (SP1 Metal port ZS3d), shared with the host
+/// (`zkminer-prover`), which reads the state file it writes.
+#[cfg(target_os = "macos")]
+#[path = "../../zkminer-prover/src/sp1_metal_adapt.rs"]
+mod sp1_metal_adapt;
+
 /// The Macs the sizing figures were measured on (ZS12), shared with the host like the sizing
 /// table below.
 #[cfg(target_os = "macos")]
@@ -1034,6 +1040,12 @@ fn prewarm_server(
             return None;
         }
         Err(message) => {
+            // macOS (ZS3d fix round 2): a refusal while paused for memory is the pause working.
+            #[cfg(target_os = "macos")]
+            if metal_tier::is_paused_refusal(&message) {
+                tracing::info!("SP1 server prewarm: no server while paused ({message})");
+                return None;
+            }
             tracing::warn!("SP1 server prewarm: no server ({message})");
             return None;
         }
@@ -1220,6 +1232,126 @@ fn retire_server(held: &mut ServerHolders, why: &str) {
              kernel?): the next server may start beside it",
             server_lifecycle::RETIRE_WAIT
         );
+    }
+}
+
+/// How often an idle worker loop looks at the runtime adaptation's level (macOS, ZS3d).
+#[cfg(target_os = "macos")]
+const ADAPT_TICK: Duration = Duration::from_secs(1);
+
+/// How long a tier switch waits for the ended server's memory to come back before the new start
+/// reads the Mac (macOS, ZS3d; `metal_tier::wait_for_freed`).
+#[cfg(target_os = "macos")]
+const ADAPT_FREED_WAIT: Duration = Duration::from_secs(10);
+
+/// The commands from the host, read on a thread of their own (macOS, ZS3d), so that the worker loop
+/// can act between jobs while it waits for the next one ([`adapt_between_jobs`]). The frames are
+/// read exactly as before, in order; the thread ends after the first error (EOF included), which
+/// the loop receives as the last item.
+#[cfg(target_os = "macos")]
+fn spawn_command_reader() -> std::sync::mpsc::Receiver<
+    std::result::Result<WorkerCommand, zkminer_prover_protocol::FrameError>,
+> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("ipc-commands".into())
+        .spawn(move || {
+            let mut stdin = BufReader::new(io::stdin().lock());
+            loop {
+                let next = read_message::<_, WorkerCommand>(&mut stdin);
+                let last = next.is_err();
+                if tx.send(next).is_err() || last {
+                    break;
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::error!("could not start the command reader thread: {e}");
+    }
+    rx
+}
+
+/// Log why a job or benchmark found no server: at ERROR, except a refusal while SP1 on Metal is
+/// paused for memory (ZS3d), which is the pause working and is logged at INFO (fix round 2).
+fn log_server_refusal(message: &str) {
+    #[cfg(target_os = "macos")]
+    if metal_tier::is_paused_refusal(message) {
+        tracing::info!("{message}");
+        return;
+    }
+    tracing::error!("{message}");
+}
+
+/// Act on the runtime adaptation's level between jobs (macOS, ZS3d; `metal_tier::between_jobs`):
+/// restart the server with the new level (a downshift, or when idle an upshift), end it (and drop
+/// a CPU prover held) while paused, or prewarm one when the pause ends. Never during a proof: the
+/// worker loop calls this only while it waits for a command (`urgent_only` false) and before it
+/// starts a job (`true`: an upshift waits for an idle moment, for at most
+/// `metal_tier::UPSHIFT_MAX_DEFERRED_JOBS` jobs). The restart is `retire_server` then
+/// `start_prewarm` (ZS9's planned restart), so the next job finds the new server warm.
+#[cfg(target_os = "macos")]
+fn adapt_between_jobs(
+    held: &mut ServerHolders,
+    prewarm: &mut server_lifecycle::Prewarm<sp1_sdk::blocking::CudaProver>,
+    cpu_executor: &mut Option<sp1_sdk::blocking::CpuProver>,
+    lifecycle: server_lifecycle::Lifecycle,
+    cuda_device_id: Option<u32>,
+    urgent_only: bool,
+) {
+    let server_up = prewarm.is_pending()
+        || held.prover.is_some()
+        || !held.pk_cache.is_empty()
+        || !held.benchmark_keys.is_empty();
+    let Some(step) = metal_tier::between_jobs(server_up, urgent_only) else {
+        return;
+    };
+    match step {
+        metal_tier::Step::Restart(why) => {
+            let started = Instant::now();
+            let before = metal_tier::before_restart();
+            prewarm.abandon(&why);
+            retire_server(held, &why);
+            let ended = started.elapsed();
+            // The ended server's pages come back to free + inactive after it has exited: the new
+            // start must not read them as missing.
+            let (waited, back) = metal_tier::wait_for_freed(before, ADAPT_FREED_WAIT);
+            tracing::info!(
+                "SP1 Metal adaptation: {why}; the old server ended in {:.2}s, its memory {} after \
+                 {:.2}s more; starting the new one",
+                ended.as_secs_f64(),
+                if back { "was back" } else { "was not all back" },
+                waited.as_secs_f64()
+            );
+            start_prewarm(
+                held,
+                prewarm,
+                lifecycle,
+                cuda_device_id,
+                "after a tier switch",
+                true,
+            );
+        }
+        metal_tier::Step::Retire(why) => {
+            prewarm.abandon(&why);
+            retire_server(held, &why);
+            // A CPU prover this worker holds (about 5.6 GiB, ZS3) is dropped too: nothing proves
+            // while paused, and the next `Execute` / `ProgramId` rebuilds it. malloc keeps part of
+            // what it held (ZS3: 7.11 -> 5.63 GiB), so only a respawn frees all of it (hand-off).
+            if cpu_executor.take().is_some() {
+                tracing::info!("SP1 Metal adaptation: dropped the CPU prover while paused");
+            }
+        }
+        metal_tier::Step::Prewarm(why) => {
+            tracing::info!("SP1 Metal adaptation: {why}");
+            start_prewarm(
+                held,
+                prewarm,
+                lifecycle,
+                cuda_device_id,
+                "after the pause ended",
+                true,
+            );
+        }
     }
 }
 
@@ -2543,7 +2675,11 @@ fn apply_sp1_element_threshold(scale: f64, available_vram: Option<u64>) {
 }
 
 fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
+    // macOS (ZS3d): read on a thread of its own, so the loop can adapt between jobs.
+    #[cfg(not(target_os = "macos"))]
     let mut stdin = BufReader::new(io::stdin().lock());
+    #[cfg(target_os = "macos")]
+    let commands = spawn_command_reader();
     let mut stdout = BufWriter::new(ipc_stdout);
 
     // Lazy-init the CUDA prover on first Prove/Benchmark command, not at startup.
@@ -2791,7 +2927,28 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
     }
 
     loop {
-        let cmd: WorkerCommand = match read_message(&mut stdin) {
+        // macOS (ZS3d): while no command is waiting, act on the runtime adaptation (a tier switch,
+        // a pause, a resume): between jobs, never during one.
+        #[cfg(target_os = "macos")]
+        let next = loop {
+            match commands.recv_timeout(ADAPT_TICK) {
+                Ok(next) => break next,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => adapt_between_jobs(
+                    &mut held,
+                    &mut prewarm,
+                    &mut cpu_executor,
+                    lifecycle,
+                    cuda_device_id,
+                    false,
+                ),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err(zkminer_prover_protocol::FrameError::UnexpectedEof)
+                }
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let next = read_message(&mut stdin);
+        let cmd: WorkerCommand = match next {
             Ok(cmd) => cmd,
             Err(zkminer_prover_protocol::FrameError::UnexpectedEof) => {
                 tracing::info!("Host closed stdin, shutting down");
@@ -2845,6 +3002,13 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 // macOS (ZS9): the handshake passed (the kill switch and the Mac checks of
                 // `sp1_usability`), so start the server in the background now: the first job then
                 // finds it running, its prover built and its pipeline states made.
+                // macOS (ZS3d): adapt the server's settings to the memory available from now on (a
+                // proving worker only; off when the operator forced a setting). Before the prewarm,
+                // so that its server start is the adaptation's first.
+                #[cfg(target_os = "macos")]
+                if !sp1_measure_only() {
+                    metal_tier::adapt_start();
+                }
                 #[cfg(target_os = "macos")]
                 start_prewarm(
                     &held,
@@ -2905,8 +3069,22 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 }
                 #[cfg(target_os = "macos")]
                 metal_start::log_power_state("benchmark");
+                // macOS (ZS3d): a downshift or a pause decided while idle is applied first.
+                #[cfg(target_os = "macos")]
+                adapt_between_jobs(
+                    &mut held,
+                    &mut prewarm,
+                    &mut cpu_executor,
+                    lifecycle,
+                    cuda_device_id,
+                    true,
+                );
                 #[cfg(target_os = "macos")]
                 release_cpu_prover_in_the_way(&mut held, &mut prewarm, &mut cpu_executor);
+                // macOS (ZS3d): from here to the end of the job the adaptation's samples count only
+                // against the level (the Groth16 helper's phase inflates the reading).
+                #[cfg(target_os = "macos")]
+                let _proof_running = metal_tier::proof_running();
                 match get_prover!(held.prover) {
                     Ok(p) => {
                         if let Err(refused) = guest_may_run(0, true) {
@@ -2963,7 +3141,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                         }
                     }
                     Err(message) => {
-                        tracing::error!("{message}");
+                        log_server_refusal(&message);
                         let resp = WorkerResponse::Error {
                             request_id: 0,
                             kind: ErrorKind::Internal,
@@ -3008,15 +3186,29 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 }
                 // macOS (ZS3): a CPU prover held from an earlier `Execute` is dropped first when it is
                 // what keeps every server setting out.
+                // macOS (ZS3d): a downshift or a pause decided while idle is applied first.
+                #[cfg(target_os = "macos")]
+                adapt_between_jobs(
+                    &mut held,
+                    &mut prewarm,
+                    &mut cpu_executor,
+                    lifecycle,
+                    cuda_device_id,
+                    true,
+                );
                 #[cfg(target_os = "macos")]
                 release_cpu_prover_in_the_way(&mut held, &mut prewarm, &mut cpu_executor);
+                // macOS (ZS3d): from here to the end of the job the adaptation's samples count only
+                // against the level (the Groth16 helper's phase inflates the reading).
+                #[cfg(target_os = "macos")]
+                let _proof_running = metal_tier::proof_running();
                 // The server first, then the confinement: once confined, this worker can start none.
                 let prover_for_proof = match get_prover!(held.prover) {
                     Ok(p) => p,
                     Err(message) => {
                         // A DECLINE, answered on the protocol, rather than a panic the dispatcher can
                         // only read as "the worker vanished". See `build_prover`.
-                        tracing::error!("{message}");
+                        log_server_refusal(&message);
                         let resp = WorkerResponse::Error {
                             request_id,
                             kind: ErrorKind::Internal,
@@ -3179,7 +3371,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 };
                 if keep_server {
                     if let Err(message) = get_prover!(held.prover) {
-                        tracing::error!("{message}");
+                        log_server_refusal(&message);
                         write_message(
                             &mut stdout,
                             &WorkerResponse::Error {
@@ -3319,7 +3511,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 };
                 if keep_server {
                     if let Err(message) = get_prover!(held.prover) {
-                        tracing::error!("{message}");
+                        log_server_refusal(&message);
                         write_message(
                             &mut stdout,
                             &WorkerResponse::Error {
@@ -4790,6 +4982,139 @@ mod macos_zs9_tests {
             "vkey_matches_program_id(&vk_hash, &pid)",
             ".prove(pk, stdin)"
         ));
+    }
+}
+
+/// ZS3d (SP1 Metal port): the runtime adaptation acts only between jobs, where the worker loop
+/// waits for a command or is about to start a job, and switches through ZS9's planned restart.
+#[cfg(all(test, target_os = "macos"))]
+mod macos_zs3d_tests {
+    fn body_of<'a>(source: &'a str, name: &str) -> &'a str {
+        let body = source
+            .split_once(&format!("\nfn {name}("))
+            .unwrap_or_else(|| panic!("no fn {name}"))
+            .1;
+        &body[..body.find("\n}\n").unwrap()]
+    }
+
+    fn arm_of<'a>(worker_loop: &'a str, arm: &str) -> &'a str {
+        let body = worker_loop.split_once(arm).unwrap().1;
+        &body[..body
+            .find("\n            WorkerCommand::")
+            .unwrap_or(body.len())]
+    }
+
+    fn before(text: &str, first: &str, second: &str) -> bool {
+        match (text.find(first), text.find(second)) {
+            (Some(a), Some(b)) => a < b,
+            _ => false,
+        }
+    }
+
+    /// The loop adapts only while no command is waiting (the receive timed out) and at the start
+    /// of a Prove or Benchmark, before it takes or starts a server; never inside an arm after that.
+    #[test]
+    fn the_adaptation_runs_only_between_jobs() {
+        let lp = body_of(include_str!("main.rs"), "run_worker_loop");
+        let calls = lp.matches("adapt_between_jobs(").count();
+        assert_eq!(calls, 3, "the wait, Prove, Benchmark");
+        let wait = &lp[..lp.find("let cmd: WorkerCommand = match next").unwrap()];
+        assert!(before(
+            wait,
+            "RecvTimeoutError::Timeout",
+            "adapt_between_jobs("
+        ));
+        let idle = wait.split_once("adapt_between_jobs(").unwrap().1;
+        let idle = &idle[..idle.find(')').unwrap()];
+        assert!(
+            idle.trim_end().trim_end_matches(',').ends_with("false"),
+            "idle: every step: {idle}"
+        );
+        for arm in ["WorkerCommand::Prove {", "WorkerCommand::Benchmark {"] {
+            let body = arm_of(lp, arm);
+            assert!(
+                body.contains("cuda_device_id,\n                    true,\n                );"),
+                "{arm}: urgent only"
+            );
+            // The proof marks the samples busy, after the step, for the rest of the arm.
+            assert!(before(
+                body,
+                "adapt_between_jobs(",
+                "let _proof_running = metal_tier::proof_running();"
+            ));
+            assert!(before(
+                body,
+                "let _proof_running = metal_tier::proof_running();",
+                "get_prover!("
+            ));
+            assert!(before(body, "adapt_between_jobs(", "get_prover!("), "{arm}");
+            assert_eq!(body.matches("adapt_between_jobs(").count(), 1, "{arm}");
+        }
+        // The other arms do not adapt.
+        for arm in [
+            "WorkerCommand::Execute {",
+            "WorkerCommand::ProgramId {",
+            "WorkerCommand::Hello {",
+        ] {
+            assert!(!arm_of(lp, arm).contains("adapt_between_jobs("), "{arm}");
+        }
+    }
+
+    /// A switch ends the old server (prewarm abandoned, then `retire_server`, which waits for its
+    /// processes) before it starts the new one; a pause ends it; the end of a pause prewarms.
+    #[test]
+    fn a_switch_is_a_planned_restart() {
+        let f = body_of(include_str!("main.rs"), "adapt_between_jobs");
+        let restart = f
+            .split_once("metal_tier::Step::Restart(why) => {")
+            .unwrap()
+            .1;
+        let restart = &restart[..restart.find("metal_tier::Step::Retire").unwrap()];
+        assert!(before(restart, "prewarm.abandon(", "retire_server(held"));
+        assert!(before(restart, "retire_server(held", "start_prewarm("));
+        // The memory read before the end, waited for after it, before the new start.
+        assert!(before(restart, "before_restart()", "retire_server(held"));
+        assert!(before(restart, "retire_server(held", "wait_for_freed("));
+        assert!(before(restart, "wait_for_freed(", "start_prewarm("));
+        let retire = f
+            .split_once("metal_tier::Step::Retire(why) => {")
+            .unwrap()
+            .1;
+        let retire = &retire[..retire.find("metal_tier::Step::Prewarm").unwrap()];
+        assert!(retire.contains("retire_server(held") && !retire.contains("start_prewarm("));
+        assert!(retire.contains("cpu_executor.take()"));
+        assert!(f
+            .split_once("metal_tier::Step::Prewarm(why) => {")
+            .unwrap()
+            .1
+            .contains("start_prewarm("));
+    }
+
+    /// The adaptation starts after the handshake passed, in a proving worker only.
+    #[test]
+    fn the_adaptation_starts_after_the_handshake_in_a_proving_worker() {
+        let lp = body_of(include_str!("main.rs"), "run_worker_loop");
+        let hello = arm_of(lp, "WorkerCommand::Hello {");
+        assert!(before(
+            hello,
+            "WorkerResponse::HelloAck",
+            "metal_tier::adapt_start()"
+        ));
+        let guard = &hello[..hello.find("metal_tier::adapt_start()").unwrap()];
+        assert!(
+            guard.trim_end().ends_with("if !sp1_measure_only() {"),
+            "{guard}"
+        );
+        // Before the prewarm, whose server start is then the adaptation's first.
+        assert!(before(hello, "metal_tier::adapt_start()", "start_prewarm("));
+    }
+
+    /// The command reader reads frames as the loop did, and stops after the first error.
+    #[test]
+    fn the_command_reader_reads_frames_in_order_and_ends_on_an_error() {
+        let f = body_of(include_str!("main.rs"), "spawn_command_reader");
+        assert!(f.contains("read_message::<_, WorkerCommand>(&mut stdin)"));
+        assert!(f.contains("if tx.send(next).is_err() || last {"));
     }
 }
 

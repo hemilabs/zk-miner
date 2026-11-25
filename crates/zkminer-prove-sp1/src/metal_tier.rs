@@ -42,7 +42,9 @@
 
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::OnceLock;
+use std::time::Duration;
 
+use crate::sp1_metal_adapt::{self as adapt, Adapter, Level, Pressure, Record, Sample};
 use crate::sp1_metal_sizing::{self as sizing, HostMemory, Refusal, Setting};
 
 // ---- Mach: available memory ----
@@ -725,7 +727,7 @@ pub(crate) fn forced_warning(forced: Setting, m: &HostMemory) -> Option<String> 
 /// and a CPU command's check see each other: a choice made before the CPU command flagged its CPU
 /// prover is checked by that command ([`cpu_prover_coming`]); one made after counts the CPU prover
 /// as growth.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug)]
 struct State {
     /// The setting of the last server start that was decided, until that server ends
     /// ([`server_ended`]).
@@ -733,11 +735,35 @@ struct State {
     /// A CPU command is about to build the CPU prover ([`cpu_prover_coming`]); cleared when the
     /// next command arrives ([`command_arrived`]).
     cpu_prover_coming: bool,
+    /// ZS3d: the runtime adaptation, once started ([`adapt_start`]); `None` while it is off.
+    adapter: Option<Adapter>,
+    /// The level the worker loop last acted on ([`between_jobs`]).
+    applied: Option<Level>,
+    /// Jobs that started with an upshift decided but deferred ([`between_jobs`]).
+    upshift_deferred: u32,
+    /// Why the level is what it is (the last change's reason), for the state file.
+    reason: String,
+    /// The state file the dispatcher handed this worker (`sp1_metal_adapt::STATE_FILE_ENV`).
+    state_file: Option<std::path::PathBuf>,
+    /// When the state file was last written ([`clock`]).
+    written_at: Option<Duration>,
+    /// The last write of the state file failed (warned once until one succeeds).
+    write_failed: bool,
+    /// A proof (or benchmark) is running in the worker loop ([`proof_running`]).
+    busy: bool,
 }
 
 static STATE: std::sync::Mutex<State> = std::sync::Mutex::new(State {
     chosen: None,
     cpu_prover_coming: false,
+    adapter: None,
+    applied: None,
+    upshift_deferred: 0,
+    reason: String::new(),
+    state_file: None,
+    written_at: None,
+    write_failed: false,
+    busy: false,
 });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
@@ -782,6 +808,9 @@ pub(crate) fn choose_for_server_start() -> Result<Setting, String> {
         budget_origin: &origin,
     };
     let decision = decide(operator, reading);
+    // ZS3d: the runtime adaptation's level caps what the rule chose (an operator's forced setting
+    // turns the adaptation off, so it is never capped), and learns what the start used.
+    let decision = apply_level(&mut state, decision);
     state.chosen = match decision {
         Decision::Start { setting, .. } => Some(setting),
         Decision::Refuse { .. } => None,
@@ -842,7 +871,12 @@ pub(crate) fn choose_for_server_start() -> Result<Setting, String> {
             Ok(setting)
         }
         Decision::Refuse { message, permanent } => {
-            tracing::error!("SP1 Metal: not starting the server: {message}");
+            // Fix round 2: a refusal while paused is the adaptation working, not a fault.
+            if !permanent && is_paused_refusal(&message) {
+                tracing::info!("SP1 Metal: not starting the server: {message}");
+            } else {
+                tracing::error!("SP1 Metal: not starting the server: {message}");
+            }
             Err(if permanent {
                 format!(
                     "{}: {message}",
@@ -957,6 +991,547 @@ pub(crate) fn cpu_prover_in_the_way() -> Option<String> {
 /// Why `setting`'s running server and the CPU prover do not fit `m` together, if they do not.
 pub(crate) fn cpu_prover_misfit(m: &HostMemory, setting: Setting) -> Option<Refusal> {
     sizing::misfit(m, setting, sizing::CPU_PROVER_BYTES, 0)
+}
+
+// ---- ZS3d: runtime adaptation between proofs ----
+
+/// Unix time now (the state file's time).
+fn now_unix() -> Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+/// The adaptation's clock: monotonic (`Instant`, which on macOS stands still while the Mac
+/// sleeps), from the Unix time at its first use. A wall-clock step or a sleep therefore never
+/// counts as time a setting has fitted; the state file gets Unix times through
+/// `Adapter::record` / `Adapter::inherit`, which keep each change's age.
+fn clock() -> Duration {
+    static ANCHOR: OnceLock<(std::time::Instant, Duration)> = OnceLock::new();
+    let (instant, unix) = ANCHOR.get_or_init(|| (std::time::Instant::now(), now_unix()));
+    unix.saturating_add(instant.elapsed())
+}
+
+/// While the value lives, a proof (or a benchmark) is running: the adaptation's samples then count
+/// only against the level (`Sample::busy`: the Groth16 helper's phase inflates the reading).
+pub(crate) struct ProofRunning(());
+
+impl Drop for ProofRunning {
+    fn drop(&mut self) {
+        state().busy = false;
+    }
+}
+
+/// Mark a proof (or benchmark) running in the worker loop until the value is dropped.
+pub(crate) fn proof_running() -> ProofRunning {
+    state().busy = true;
+    ProofRunning(())
+}
+
+/// macOS's memory-pressure level now (`kern.memorystatus_vm_pressure_level`); normal when it
+/// cannot be read.
+pub(crate) fn pressure_now() -> Pressure {
+    sysctl_u64("kern.memorystatus_vm_pressure_level")
+        .map_or(Pressure::Normal, Pressure::from_sysctl)
+}
+
+/// The words every refusal while paused carries ([`paused_message`], [`is_paused_refusal`]).
+const PAUSED_MARK: &str = "SP1 on Metal is paused for memory";
+
+/// The message refusing a server start while the adaptation is paused.
+fn paused_message(reason: &str) -> String {
+    format!(
+        "{PAUSED_MARK} ({reason}); it takes SP1 jobs again once a setting has fitted for a while; \
+         retry later"
+    )
+}
+
+/// Whether a server-start refusal is the adaptation's pause (an expected state, logged at INFO,
+/// not a fault).
+pub(crate) fn is_paused_refusal(message: &str) -> bool {
+    message.contains(PAUSED_MARK)
+}
+
+/// [`choose_for_server_start`]'s decision under the adaptation's level (pure apart from the
+/// state): a start the rule chose is capped at the level, refused while paused, and recorded; a
+/// transient refusal pauses. Forced starts pass unchanged (the adaptation is off then).
+fn apply_level(state: &mut State, decision: Decision) -> Decision {
+    let at = clock();
+    let Some(adapter) = state.adapter.as_mut() else {
+        return decision;
+    };
+    let (decision, change) = match decision {
+        Decision::Start {
+            setting,
+            forced: false,
+        } => match adapter.cap(setting) {
+            None => (
+                Decision::Refuse {
+                    message: paused_message(&state.reason),
+                    permanent: false,
+                },
+                None,
+            ),
+            Some(capped) => {
+                if capped < setting {
+                    tracing::info!(
+                        "SP1 Metal adaptation: the rule would start {}, the level is {}: starting {}",
+                        setting.selector(),
+                        capped.selector(),
+                        capped.selector()
+                    );
+                }
+                let change = adapter.started(at, capped);
+                (
+                    Decision::Start {
+                        setting: capped,
+                        forced: false,
+                    },
+                    change,
+                )
+            }
+        },
+        Decision::Refuse {
+            message,
+            permanent: false,
+        } => {
+            let was_paused = adapter.level() == Some(Level::Paused);
+            let change = adapter.start_refused(at, &message);
+            let message = if was_paused {
+                format!("{message}; {}", paused_message(&state.reason))
+            } else {
+                message
+            };
+            (
+                Decision::Refuse {
+                    message,
+                    permanent: false,
+                },
+                change,
+            )
+        }
+        other => (other, None),
+    };
+    if let Some(change) = change {
+        note_change(state, &change, None);
+    }
+    decision
+}
+
+/// Log a level change and write it to the state file.
+fn note_change(state: &mut State, change: &adapt::Change, m: Option<&HostMemory>) {
+    let figures = m.map(|m| format!(" ({})", describe(m))).unwrap_or_default();
+    let from = change.from.map_or("none", Level::name);
+    if change.is_drop() {
+        tracing::warn!(
+            "SP1 Metal adaptation: {from} -> {}: {}{figures}",
+            change.to.name(),
+            change.reason
+        );
+    } else {
+        tracing::info!(
+            "SP1 Metal adaptation: {from} -> {}: {}{figures}",
+            change.to.name(),
+            change.reason
+        );
+    }
+    state.reason = change.reason.clone();
+    write_record(state, clock());
+}
+
+/// Write the state file (when the dispatcher gave one): whole, by a rename over it. `at` is on
+/// [`clock`]. A failure is a warning (once until a write succeeds): the dispatcher then does not
+/// see a pause and may hand this worker SP1 jobs it refuses.
+fn write_record(state: &mut State, at: Duration) {
+    let (Some(path), Some(adapter)) = (state.state_file.as_ref(), state.adapter.as_ref()) else {
+        return;
+    };
+    let Some(record) = adapter.record(at, now_unix(), std::process::id(), &state.reason) else {
+        return;
+    };
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let written = std::fs::write(&tmp, record.to_line()).and_then(|()| std::fs::rename(&tmp, path));
+    match written {
+        Ok(()) => {
+            state.written_at = Some(at);
+            state.write_failed = false;
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            if !state.write_failed {
+                tracing::warn!(
+                    "SP1 Metal adaptation: could not write the state file {}: {e}; the miner does \
+                     not see this worker's level (a pause included) until a write succeeds",
+                    path.display()
+                );
+            }
+            state.write_failed = true;
+            // Retried at the next sample, not only at the next heartbeat.
+            state.written_at = None;
+        }
+    }
+}
+
+/// The state file the dispatcher handed this worker, if any.
+fn state_file_of_env() -> Option<std::path::PathBuf> {
+    std::env::var_os(adapt::STATE_FILE_ENV)
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// The adaptation is off in this worker: a predecessor's record in its slot is nobody's any more
+/// (it would hold the dispatcher's SP1 claims back until it went stale), so it is removed.
+fn forget_record(path: Option<&std::path::Path>) {
+    if let Some(path) = path {
+        if std::fs::remove_file(path).is_ok() {
+            tracing::info!(
+                "SP1 Metal adaptation off: removed the slot's earlier state file {}",
+                path.display()
+            );
+        }
+    }
+}
+
+/// Start the runtime adaptation (once per worker; a proving worker, after its handshake passed):
+/// unless the operator forced a setting or set `ZKMINER_SP1_METAL_ADAPT=off`. It inherits a
+/// predecessor's fresh state file, then samples the Mac in a background thread every
+/// `Config::sample` and whenever the memory-pressure level changes. Whether it runs.
+pub(crate) fn adapt_start() -> bool {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    *STARTED.get_or_init(|| {
+        if let Ok(Some(forced)) = Setting::from_operator(operator_setting().as_deref()) {
+            tracing::info!(
+                "SP1 Metal adaptation off: the operator forced {}={}",
+                sizing::TIER_SETTINGS_ENV,
+                forced.selector()
+            );
+            forget_record(state_file_of_env().as_deref());
+            return false;
+        }
+        let (on, warning) = adapt::enabled_of(std::env::var(adapt::ADAPT_ENV).ok().as_deref());
+        if let Some(w) = warning {
+            tracing::warn!("{w}");
+        }
+        if !on {
+            tracing::info!("SP1 Metal adaptation off ({}=off)", adapt::ADAPT_ENV);
+            forget_record(state_file_of_env().as_deref());
+            return false;
+        }
+        let (cfg, warnings) = adapt::Config::from_lookup(|k| std::env::var(k).ok());
+        for w in warnings {
+            tracing::warn!("{w}");
+        }
+        let mut adapter = Adapter::new(cfg);
+        let state_file = state_file_of_env();
+        let mut inherited_reason = None;
+        if let Some(path) = &state_file {
+            let inherited = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| Record::parse(&text));
+            if let Some(r) = inherited {
+                // The predecessor is a sibling: the same dispatcher spawned it (fix round 2: a
+                // pause is not taken over from a worker that has exited, as the dispatcher stops
+                // holding claims for it then).
+                let alive = adapt::writer_alive(r.pid, std::os::unix::process::parent_id());
+                if adapter.inherit(&r, clock(), now_unix(), alive) {
+                    let taken = adapter.level().map_or("none", Level::name);
+                    if taken == r.level.name() {
+                        tracing::info!(
+                            "SP1 Metal adaptation: level {taken} inherited from worker {} ({})",
+                            r.pid,
+                            r.reason
+                        );
+                    } else {
+                        tracing::info!(
+                            "SP1 Metal adaptation: worker {} was {} and has exited: starting at \
+                             {taken} with its change times ({})",
+                            r.pid,
+                            r.level.name(),
+                            r.reason
+                        );
+                    }
+                    inherited_reason = Some(r.reason);
+                }
+            }
+        }
+        tracing::info!(
+            "SP1 Metal adaptation on: sampling every {}s; down after {} sample(s) ({:.2} GiB allowed \
+             for a running proof), up after {}s with a {:.2} GiB margin and {}s after any change, \
+             resume after {}s, {}s of settling after a server start",
+            cfg.sample.as_secs(),
+            cfg.down_samples,
+            gib(cfg.busy_allowance),
+            cfg.up_hold.as_secs(),
+            gib(cfg.margin),
+            cfg.dwell.as_secs(),
+            cfg.resume_hold.as_secs(),
+            cfg.settle.as_secs()
+        );
+        {
+            let mut st = state();
+            // A server started before this (none should: the handshake starts the adaptation
+            // before its prewarm) is the adaptation's first start.
+            if let Some(running) = st.chosen {
+                adapter.started(clock(), running);
+            }
+            if let Some(applied) = inherited_applied(adapter.level(), st.chosen) {
+                st.applied = Some(applied);
+            }
+            st.adapter = Some(adapter);
+            st.state_file = state_file;
+            if let Some(reason) = inherited_reason {
+                st.reason = reason;
+            }
+            write_record(&mut st, clock());
+        }
+        let spawned = std::thread::Builder::new()
+            .name("sp1-metal-adapt".into())
+            .spawn(move || sampler(cfg.sample));
+        if let Err(e) = spawned {
+            // Without samples a pause could never end and the record would go stale: off, as with
+            // `ZKMINER_SP1_METAL_ADAPT=off`.
+            tracing::warn!("SP1 Metal adaptation off: no sampler thread ({e})");
+            let mut st = state();
+            st.adapter = None;
+            st.applied = None;
+            let path = st.state_file.take();
+            drop(st);
+            forget_record(path.as_deref());
+            return false;
+        }
+        true
+    })
+}
+
+/// What the worker loop has in effect at the adaptation's start: an inherited pause with no server
+/// running is the loop's state already (the handshake's prewarm is refused), so that when the pause
+/// ends [`step_for`] prewarms the server instead of leaving the first job a cold start (fix round
+/// 2). `None` otherwise (the first server start sets the level).
+fn inherited_applied(level: Option<Level>, chosen: Option<Setting>) -> Option<Level> {
+    (level == Some(Level::Paused) && chosen.is_none()).then_some(Level::Paused)
+}
+
+/// The sampler thread: the pressure level every second, a full sample every `every` or at once
+/// when the level changes.
+fn sampler(every: Duration) {
+    let tick = Duration::from_secs(1);
+    let mut last_pressure = pressure_now();
+    let mut last_sample: Option<std::time::Instant> = None;
+    loop {
+        std::thread::sleep(tick);
+        let pressure = pressure_now();
+        let due = last_sample.is_none_or(|t| t.elapsed() >= every);
+        if pressure != last_pressure {
+            tracing::info!(
+                "SP1 Metal adaptation: memory pressure {last_pressure:?} -> {pressure:?}"
+            );
+        }
+        if due || pressure != last_pressure {
+            last_pressure = pressure;
+            last_sample = Some(std::time::Instant::now());
+            adapt_sample(pressure);
+        }
+    }
+}
+
+/// One sample: read the Mac, feed the adapter, log and record a change, and rewrite the state
+/// file at least every `HEARTBEAT`.
+fn adapt_sample(pressure: Pressure) {
+    let mut st = state();
+    if st.adapter.is_none() {
+        return;
+    }
+    let memory = read_host_memory();
+    let at = clock();
+    let sample = Sample {
+        at,
+        memory,
+        pressure,
+        busy: st.busy,
+    };
+    let change = st.adapter.as_mut().and_then(|a| a.observe(&sample));
+    if let Some(m) = &memory {
+        tracing::debug!(
+            "SP1 Metal adaptation sample: level {}, pressure {pressure:?}, {}",
+            st.adapter
+                .as_ref()
+                .and_then(Adapter::level)
+                .map_or("none", Level::name),
+            describe(m)
+        );
+    }
+    match change {
+        Some(change) => note_change(&mut st, &change, memory.as_ref()),
+        None => {
+            if st
+                .written_at
+                .is_none_or(|w| at.saturating_sub(w) >= adapt::HEARTBEAT)
+            {
+                write_record(&mut st, at);
+            }
+        }
+    }
+}
+
+/// What a server restart should give back: Mach's available memory and this worker's server group
+/// footprint now, before the server is ended ([`wait_for_freed`]).
+pub(crate) fn before_restart() -> Option<(u64, u64)> {
+    Some((mach_available_bytes()?, held_now().own_server))
+}
+
+/// How much of an ended server's footprint must be back in free + inactive before the next server
+/// start reads the Mac: all of it less this slack (other processes move too).
+const FREED_SLACK: u64 = sizing::GIB / 2;
+
+/// After a restart ended the server: wait (at most `timeout`) until Mach's available memory has
+/// risen by the server group's footprint (less [`FREED_SLACK`]), so that the start that follows
+/// does not read the dying server's pages as missing. Measured (ZS3d E2E): 54 ms after the old
+/// server had exited, free + inactive was still 3 GiB short, the start was refused and the
+/// adaptation paused. Stops early once free + inactive no longer rises. Returns how long it waited
+/// and whether the memory came back in full.
+pub(crate) fn wait_for_freed(before: Option<(u64, u64)>, timeout: Duration) -> (Duration, bool) {
+    let started = std::time::Instant::now();
+    let Some((available, own)) = before else {
+        return (Duration::ZERO, true);
+    };
+    let want = available.saturating_add(own.saturating_sub(FREED_SLACK));
+    // Settled: free + inactive has not risen by [`FREED_STEP`] over the last second (other
+    // processes may have taken what the server gave back; measured, an upshift right after the
+    // memory hog was freed waited the whole 10 s for a figure that never came).
+    let mut mark = (
+        std::time::Instant::now(),
+        mach_available_bytes().unwrap_or(0),
+    );
+    loop {
+        let now = mach_available_bytes();
+        if now.is_some_and(|now| now >= want) {
+            return (started.elapsed(), true);
+        }
+        if started.elapsed() >= timeout {
+            return (started.elapsed(), false);
+        }
+        let now = now.unwrap_or(0);
+        if now >= mark.1.saturating_add(FREED_STEP) {
+            mark = (std::time::Instant::now(), now);
+        } else if mark.0.elapsed() >= Duration::from_secs(1) {
+            return (started.elapsed(), false);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// What free + inactive must rise by within a second for [`wait_for_freed`] to keep waiting.
+const FREED_STEP: u64 = 64 << 20;
+
+/// What the worker loop does between jobs for the adaptation ([`between_jobs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// End the server and start one with the new level (a downshift or an upshift).
+    Restart(String),
+    /// End the server: paused.
+    Retire(String),
+    /// Prewarm a server: the pause ended.
+    Prewarm(String),
+}
+
+/// The step the level asks for, as a pure function: `level` against `applied` (what the loop last
+/// acted on), the server's setting (`running`, when one is up) and `server_up`. `urgent_only` (a
+/// job is about to start) defers an upshift, leaving it for an idle moment; `None` in the second
+/// field then means "not acted on yet".
+pub(crate) fn step_for(
+    level: Level,
+    applied: Option<Level>,
+    running: Option<Setting>,
+    server_up: bool,
+    urgent_only: bool,
+    reason: &str,
+) -> (Option<Step>, Option<Level>) {
+    if applied == Some(level) {
+        return (None, applied);
+    }
+    let step = match level {
+        Level::Paused => server_up.then(|| Step::Retire(format!("paused for memory: {reason}"))),
+        Level::Run(to) => match running {
+            Some(from) if from > to => Some(Step::Restart(format!(
+                "downshift {} -> {}: {reason}",
+                from.selector(),
+                to.selector()
+            ))),
+            Some(from) if from < to => {
+                if urgent_only {
+                    return (None, applied);
+                }
+                Some(Step::Restart(format!(
+                    "upshift {} -> {}: {reason}",
+                    from.selector(),
+                    to.selector()
+                )))
+            }
+            Some(_) => None,
+            None if applied == Some(Level::Paused) && !server_up => Some(Step::Prewarm(format!(
+                "the pause ended ({}): {reason}",
+                to.selector()
+            ))),
+            None => None,
+        },
+    };
+    (step, Some(level))
+}
+
+/// An upshift waits for an idle moment of the worker loop (no command for a second), but for at
+/// most this many jobs: under jobs sent back to back with no such moment, it is then applied
+/// before the next job (that job waits for the restart and the new server's setup, about 4-5 s
+/// measured on a warm shader cache) rather than never (fix round 2).
+pub(crate) const UPSHIFT_MAX_DEFERRED_JOBS: u32 = 3;
+
+/// Between jobs (the worker loop, idle or about to start a job): the step the adaptation's level
+/// asks for, if any ([`step_for`]). `server_up`: a server is up or being prewarmed.
+/// `urgent_only` (a job is about to start) defers an upshift, for at most
+/// [`UPSHIFT_MAX_DEFERRED_JOBS`] jobs.
+pub(crate) fn between_jobs(server_up: bool, urgent_only: bool) -> Option<Step> {
+    let mut st = state();
+    let level = st.adapter.as_ref()?.level()?;
+    let running = st.chosen.filter(|_| server_up);
+    let (step, applied, deferred) = step_bounded(
+        level,
+        st.applied,
+        running,
+        server_up,
+        urgent_only,
+        st.upshift_deferred,
+        &st.reason,
+    );
+    st.applied = applied;
+    st.upshift_deferred = deferred;
+    step
+}
+
+/// [`step_for`] with the deferral bound: `deferred` jobs have started with this upshift deferred so
+/// far; returns the step, the level acted on and the new count.
+fn step_bounded(
+    level: Level,
+    applied: Option<Level>,
+    running: Option<Setting>,
+    server_up: bool,
+    urgent_only: bool,
+    deferred: u32,
+    reason: &str,
+) -> (Option<Step>, Option<Level>, u32) {
+    let urgent = urgent_only && deferred < UPSHIFT_MAX_DEFERRED_JOBS;
+    let (step, now_applied) = step_for(level, applied, running, server_up, urgent, reason);
+    if now_applied != Some(level) {
+        // The upshift was deferred (the only case `step_for` leaves the level unapplied).
+        return (step, now_applied, deferred + 1);
+    }
+    if urgent_only && !urgent {
+        if let Some(Step::Restart(why)) = &step {
+            tracing::info!(
+                "SP1 Metal adaptation: {why}; applied before a job after {deferred} job(s) with \
+                 no idle moment"
+            );
+        }
+    }
+    (step, now_applied, 0)
 }
 
 #[cfg(test)]
@@ -1628,5 +2203,221 @@ mod tests {
             &alias,
         );
         assert!(msg.contains("4.00 GiB") && msg.contains("RISC0_METAL_MAX_WORKING_SET_BYTES=4G"));
+    }
+
+    // ---- ZS3d ----
+
+    fn st(adapter: Option<Adapter>) -> State {
+        State {
+            chosen: None,
+            cpu_prover_coming: false,
+            adapter,
+            applied: None,
+            upshift_deferred: 0,
+            reason: "why".into(),
+            state_file: None,
+            written_at: None,
+            write_failed: false,
+            busy: false,
+        }
+    }
+
+    /// The adaptation's clock is monotonic and Unix-aligned at its start; the samples, the cap at
+    /// server starts and the heartbeat use it, never the wall clock (fix round 1: a wall-clock step
+    /// or a sleep used to satisfy the up hold and the dwell in one sample).
+    #[test]
+    fn the_adaptation_runs_on_the_monotonic_clock() {
+        let a = clock();
+        let b = clock();
+        assert!(b >= a);
+        assert!(now_unix().abs_diff(a) < Duration::from_secs(60));
+        let src = include_str!("metal_tier.rs");
+        let body = |name: &str| {
+            let f = src.split_once(&format!("\nfn {name}(")).unwrap().1;
+            f[..f.find("\n}\n").unwrap()].to_string()
+        };
+        assert!(body("adapt_sample").contains("let at = clock();"));
+        assert!(body("apply_level").contains("let at = clock();"));
+        assert!(!body("adapt_sample").contains("now_unix()"));
+        assert!(!body("apply_level").contains("now_unix()"));
+        // The wall clock only for the record's Unix times.
+        assert!(body("write_record").contains("adapter.record(at, now_unix(),"));
+    }
+
+    /// A proof marks the samples busy for exactly as long as it runs.
+    #[test]
+    fn a_proof_marks_the_samples_busy() {
+        assert!(!state().busy);
+        {
+            let _p = proof_running();
+            assert!(state().busy);
+        }
+        assert!(!state().busy);
+    }
+
+    /// The level caps the rule's choice, a pause refuses (transient), a transient refusal pauses,
+    /// and with no adapter (off, or an operator's forced setting) nothing changes.
+    #[test]
+    fn the_level_caps_and_pauses_server_starts() {
+        let start = |setting, forced| Decision::Start { setting, forced };
+        let mut off = st(None);
+        assert_eq!(
+            apply_level(&mut off, start(Setting::Pow28, false)),
+            start(Setting::Pow28, false)
+        );
+        let mut on = st(Some(Adapter::new(adapt::Config::DEFAULT)));
+        // The first start sets the level.
+        assert_eq!(
+            apply_level(&mut on, start(Setting::Pow28, false)),
+            start(Setting::Pow28, false)
+        );
+        assert_eq!(
+            on.adapter.as_ref().unwrap().level(),
+            Some(Level::Run(Setting::Pow28))
+        );
+        // A start that found only 2^27 lowers it; a later 2^28 choice is capped at 2^27.
+        apply_level(&mut on, start(Setting::Pow27, false));
+        assert_eq!(
+            apply_level(&mut on, start(Setting::Pow28, false)),
+            start(Setting::Pow27, false)
+        );
+        // A forced setting is never capped (the adaptation is off for it anyway).
+        assert_eq!(
+            apply_level(&mut on, start(Setting::Pow28, true)),
+            start(Setting::Pow28, true)
+        );
+        // A transient refusal pauses; then every start is refused, transiently, naming the pause.
+        let refuse = Decision::Refuse {
+            message: "short".into(),
+            permanent: false,
+        };
+        assert_eq!(apply_level(&mut on, refuse.clone()), refuse);
+        assert_eq!(on.adapter.as_ref().unwrap().level(), Some(Level::Paused));
+        // Refused again while paused: the message says so.
+        match apply_level(&mut on, refuse.clone()) {
+            Decision::Refuse {
+                message,
+                permanent: false,
+            } => assert!(
+                message.starts_with("short; ") && message.contains("paused for memory"),
+                "{message}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        match apply_level(&mut on, start(Setting::Pow27, false)) {
+            Decision::Refuse {
+                message,
+                permanent: false,
+            } => {
+                assert!(message.contains("paused for memory"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+        // A permanent refusal does not pause (the worker declines SP1 instead).
+        let mut on = st(Some(Adapter::new(adapt::Config::DEFAULT)));
+        let decline = Decision::Refuse {
+            message: "D2".into(),
+            permanent: true,
+        };
+        assert_eq!(apply_level(&mut on, decline.clone()), decline);
+        assert_eq!(on.adapter.as_ref().unwrap().level(), None);
+    }
+
+    /// What the worker loop does for each level against the running server: a downshift restarts
+    /// at once, also before a job; an upshift only when idle; a pause ends the server; the end of a
+    /// pause prewarms; each level is acted on once.
+    #[test]
+    fn the_steps_between_jobs() {
+        let (p27, p28) = (Level::Run(Setting::Pow27), Level::Run(Setting::Pow28));
+        let (s27, s28) = (Some(Setting::Pow27), Some(Setting::Pow28));
+        let restart = |s: &Option<Step>| matches!(s, Some(Step::Restart(_)));
+        // Downshift: before a job too.
+        for urgent in [false, true] {
+            let (s, a) = step_for(p27, Some(p28), s28, true, urgent, "r");
+            assert!(restart(&s), "{s:?}");
+            assert_eq!(a, Some(p27));
+        }
+        // Upshift: idle only; deferred (not marked acted on) before a job.
+        let (s, a) = step_for(p28, Some(p27), s27, true, true, "r");
+        assert_eq!((s, a), (None, Some(p27)));
+        let (s, a) = step_for(p28, Some(p27), s27, true, false, "r");
+        assert!(
+            matches!(&s, Some(Step::Restart(w)) if w.starts_with("upshift 2^27 -> 2^28")),
+            "{s:?}"
+        );
+        assert_eq!(a, Some(p28));
+        // Acted on once.
+        assert_eq!(
+            step_for(p28, Some(p28), s27, true, false, "r"),
+            (None, Some(p28))
+        );
+        // Pause: the server ends; without a server nothing to do.
+        let (s, _) = step_for(Level::Paused, Some(p27), s27, true, true, "r");
+        assert!(matches!(s, Some(Step::Retire(_))), "{s:?}");
+        assert_eq!(
+            step_for(Level::Paused, Some(p27), None, false, false, "r"),
+            (None, Some(Level::Paused))
+        );
+        // The pause ends: prewarm when no server is up; nothing when one already is.
+        let (s, _) = step_for(p27, Some(Level::Paused), None, false, false, "r");
+        assert!(matches!(s, Some(Step::Prewarm(_))), "{s:?}");
+        assert_eq!(
+            step_for(p27, Some(Level::Paused), None, true, false, "r").0,
+            None
+        );
+        // No server running (per-job, or a prewarm that has not chosen yet): the cap does it.
+        assert_eq!(step_for(p27, Some(p28), None, true, false, "r").0, None);
+        // The running setting already at the level: nothing.
+        assert_eq!(step_for(p27, None, s27, true, false, "r").0, None);
+    }
+
+    /// Fix round 2: an upshift waits for an idle moment for at most `UPSHIFT_MAX_DEFERRED_JOBS`
+    /// jobs, then is applied before the next one; a downshift never waits; idle resets the count.
+    #[test]
+    fn an_upshift_is_deferred_for_a_bounded_number_of_jobs() {
+        let (p27, p28) = (Level::Run(Setting::Pow27), Level::Run(Setting::Pow28));
+        let s27 = Some(Setting::Pow27);
+        let mut applied = Some(p27);
+        let mut deferred = 0;
+        let mut jobs = 0;
+        loop {
+            let (s, a, d) = step_bounded(p28, applied, s27, true, true, deferred, "r");
+            jobs += 1;
+            applied = a;
+            deferred = d;
+            if s.is_some() {
+                assert!(
+                    matches!(&s, Some(Step::Restart(w)) if w.starts_with("upshift")),
+                    "{s:?}"
+                );
+                break;
+            }
+            assert!(jobs <= UPSHIFT_MAX_DEFERRED_JOBS, "never applied");
+        }
+        assert_eq!(jobs, UPSHIFT_MAX_DEFERRED_JOBS + 1);
+        assert_eq!((applied, deferred), (Some(p28), 0));
+        // An idle tick applies it at once and resets the count.
+        let (s, a, d) = step_bounded(p28, Some(p27), s27, true, false, 2, "r");
+        assert!(s.is_some() && a == Some(p28) && d == 0);
+        // A downshift before a job is not counted as deferred.
+        let (s, _, d) = step_bounded(p27, Some(p28), Some(Setting::Pow28), true, true, 0, "r");
+        assert!(s.is_some() && d == 0);
+    }
+
+    /// Fix round 2: an inherited pause with no server is the loop's applied state, so its end
+    /// prewarms; anything else leaves it to the first server start.
+    #[test]
+    fn an_inherited_pause_ends_with_a_prewarm() {
+        let p27 = Level::Run(Setting::Pow27);
+        let applied = inherited_applied(Some(Level::Paused), None);
+        assert_eq!(applied, Some(Level::Paused));
+        let (s, _) = step_for(p27, applied, None, false, true, "r");
+        assert!(matches!(s, Some(Step::Prewarm(_))), "{s:?}");
+        assert_eq!(inherited_applied(Some(p27), None), None);
+        assert_eq!(
+            inherited_applied(Some(Level::Paused), Some(Setting::Pow27)),
+            None
+        );
+        assert_eq!(inherited_applied(None, None), None);
     }
 }
