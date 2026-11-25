@@ -46,7 +46,7 @@ fn the_real_worker_obeys_the_kill_switch() {
         "#!/bin/sh\n\
          case \"$1\" in\n\
          --version) echo 6.8.1 ;;\n\
-         --capabilities) printf 'backend=metal\\nexecutor=portable\\ncommit=ks1-stand-in\\n' ;;\n\
+         --capabilities) printf 'backend=metal\\nexecutor=portable\\ntier-settings=2^27,2^28,auto\\ncommit=ks1-stand-in\\n' ;;\n\
          *) exit 2 ;;\n\
          esac\n",
     )
@@ -62,6 +62,12 @@ fn the_real_worker_obeys_the_kill_switch() {
             ),
             // The stand-in must stay what runs.
             ("ZKMINER_SP1_SERVER_INSTALL".to_string(), "0".to_string()),
+            // A budget the handshake accepts (ZS3 declines one below the server's 14 GiB floor),
+            // whatever `gpu-run --light` exports (2 GiB).
+            (
+                "SP1_METAL_MAX_WORKING_SET_BYTES".to_string(),
+                "24G".to_string(),
+            ),
         ]);
         if let Some(v) = switch {
             env.insert(

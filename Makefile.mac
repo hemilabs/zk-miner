@@ -638,6 +638,8 @@ mac-build-sp1-server:
 	[ "$$v" = "$(SP1_SDK_VERSION)" ] || { echo "Makefile.mac: $(SP1_SERVER_BIN) --version says '$$v', the worker's SDK is $(SP1_SDK_VERSION): sp1-cuda would refuse it" >&2; exit 1; }; \
 	caps=$$("$(SP1_SERVER_BIN)" --capabilities); \
 	grep -qx 'backend=metal' <<<"$$caps" || { echo "Makefile.mac: $(SP1_SERVER_BIN) is not a Metal build (--capabilities: $$(echo $$caps))" >&2; exit 1; }; \
+	ts=" $$(sed -n 's/^[[:space:]]*tier-settings=//p' <<<"$$caps" | tr ',' ' ') "; \
+	for s in '2^27' '2^28'; do case "$$ts" in *" $$s "*) ;; *) echo "Makefile.mac: $(SP1_SERVER_BIN) does not take SP1_METAL_TIER_SETTINGS=$$s (--capabilities has no tier-settings line with it; hemilabs/sp1 zkminer/metal has it from item Z0), which the worker requires to choose the server's settings (ZS3)" >&2; exit 1;; esac; done; \
 	commit=$$(sed -n 's/^commit=//p' <<<"$$caps"); \
 	[ "$$commit" = "$$head" ] || { echo "Makefile.mac: $(SP1_SERVER_BIN) names commit '$$commit', $(SP1_DIR) is at $$head" >&2; exit 1; }; \
 	echo "$$tag" > "$(SP1_SERVER_BIN).sp1-commit"; \

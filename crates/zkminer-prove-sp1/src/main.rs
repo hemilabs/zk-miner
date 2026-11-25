@@ -392,10 +392,18 @@ mod confinement;
 mod macos_procs;
 #[cfg(target_os = "macos")]
 mod metal_device;
+/// The SP1 Metal server's start-time settings choice (SP1 Metal port ZS3).
+#[cfg(target_os = "macos")]
+mod metal_tier;
 #[cfg(target_os = "linux")]
 mod runner;
 #[cfg(target_os = "macos")]
 mod server_lifecycle;
+/// The SP1 Metal sizing table and its selection rule, shared with the host (`zkminer-prover`). The
+/// worker does not depend on that crate, so it compiles the dependency-free file into itself.
+#[cfg(target_os = "macos")]
+#[path = "../../zkminer-prover/src/sp1_metal_sizing.rs"]
+mod sp1_metal_sizing;
 mod warmup;
 #[cfg(windows)]
 mod windows_job;
@@ -509,6 +517,10 @@ fn main() {
     // Metal pipeline states in the background from its first device use (`server_lifecycle`).
     #[cfg(target_os = "macos")]
     server_lifecycle::apply_server_prewarm_env();
+    // macOS (ZS3): the operator's SP1_METAL_TIER_SETTINGS is read, and the variable given a value,
+    // while this is the only thread, so that choosing the server's settings later only overwrites it.
+    #[cfg(target_os = "macos")]
+    metal_tier::prepare_environment();
     #[cfg(target_os = "macos")]
     macos_procs::start_guard(!args.iter().any(|a| a == "--benchmark"));
 
@@ -712,7 +724,12 @@ fn build_prover(
     })?;
     server_needs_no_download()?;
     reap_orphaned_gpu_servers(cuda_device_id, ORPHAN_EXIT_WAIT);
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    // macOS (ZS3): the server's settings from the memory available now, read after the reaper has
+    // returned so a dying orphan's memory is not counted as free, and passed to the server through
+    // `SP1_METAL_TIER_SETTINGS`. A refusal starts no server.
+    #[cfg(target_os = "macos")]
+    metal_tier::choose_for_server_start()?;
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         tracing::info!("Initializing SP1 CUDA prover...");
         let builder = sp1_sdk::blocking::ProverClient::builder().cuda();
         let builder = match cuda_device_id {
@@ -736,7 +753,14 @@ fn build_prover(
                 .map(|d| d.to_string())
                 .unwrap_or_else(|| "default".to_string()),
         )
-    })
+    });
+    // macOS (ZS3): the choice recorded the setting for the check before a CPU prover is built
+    // beside the server; a start that failed after it leaves none running.
+    #[cfg(target_os = "macos")]
+    if built.is_err() {
+        metal_tier::server_ended();
+    }
+    built
 }
 
 /// The background start of the handshake (macOS, ZS9; `server_lifecycle`): the server, then the
@@ -790,6 +814,7 @@ fn prewarm_server(
             let servers = server_lifecycle::server_processes(macos_procs::SERVER_NAME_PREFIX);
             drop_on_runtime(prover);
             server_lifecycle::end_processes(&servers, server_lifecycle::RETIRE_WAIT);
+            metal_tier::server_ended();
             None
         }
         ServerProbe::Other(text) => {
@@ -845,11 +870,68 @@ fn start_prewarm(
     }
 }
 
+/// Before a proving worker builds its CPU prover (`Execute` / `ProgramId`, `building`: it has none
+/// yet; macOS, ZS3): flag it ([`metal_tier::cpu_prover_coming`]), so that a server start from now on
+/// counts its 7 GiB, and when the server that is up or starting was chosen without it and the two
+/// do not fit together, end that server now, between jobs (a planned restart: the next start, the
+/// prewarm that follows or the next `Prove`, chooses again with the CPU prover counted). The CPU
+/// command is then answered, not refused: a refusal reaches the dispatcher's `Execute` path as an
+/// untyped error, which blacklists the job.
+#[cfg(target_os = "macos")]
+fn make_room_for_cpu_prover(
+    held: &mut ServerHolders,
+    prewarm: &mut server_lifecycle::Prewarm<sp1_sdk::blocking::CudaProver>,
+    building: bool,
+) {
+    if !building {
+        return;
+    }
+    let server_up = prewarm.is_pending()
+        || held.prover.is_some()
+        || !held.pk_cache.is_empty()
+        || !held.benchmark_keys.is_empty();
+    if let Err(why) = metal_tier::cpu_prover_coming(server_up) {
+        tracing::warn!(
+            "SP1 Metal: ending this worker's server before its CPU prover is built: {why}"
+        );
+        prewarm.abandon("the CPU prover does not fit beside its server");
+        retire_server(held, "the CPU prover does not fit beside it");
+    }
+}
+
+/// Before a proving worker starts a server for a `Prove` or `Benchmark` (macOS, ZS3): drop the CPU
+/// prover it holds (about 7 GiB, from an earlier `Execute` / `ProgramId`) when that is what keeps
+/// every server setting from fitting ([`metal_tier::cpu_prover_in_the_way`]), so that the job starts
+/// a server rather than be refused for as long as this worker lives. A pending prewarm is taken
+/// first (as `get_prover!` would): only a worker left with no server is checked. The next CPU
+/// command builds the CPU prover again (seconds).
+#[cfg(target_os = "macos")]
+fn release_cpu_prover_in_the_way(
+    held: &mut ServerHolders,
+    prewarm: &mut server_lifecycle::Prewarm<sp1_sdk::blocking::CudaProver>,
+    cpu_executor: &mut Option<sp1_sdk::blocking::CpuProver>,
+) {
+    if cpu_executor.is_none() || held.prover.is_some() {
+        return;
+    }
+    if prewarm.is_pending() {
+        if let Some(prewarmed) = prewarm.take() {
+            held.prover = Some(prewarmed);
+            return;
+        }
+    }
+    if let Some(why) = metal_tier::cpu_prover_in_the_way() {
+        tracing::warn!("SP1 Metal: dropping the CPU prover before the server starts: {why}");
+        drop(cpu_executor.take());
+    }
+}
+
 /// End every server process of this worker (and its Groth16 helper) and wait until they are gone:
 /// how an abandoned prewarm's server is ended (macOS, ZS9). Only called while no client in `held`
 /// exists (a prewarm is started only then, and taken before one is built).
 #[cfg(target_os = "macos")]
 fn end_server_processes() {
+    metal_tier::server_ended();
     let servers = server_lifecycle::server_processes(macos_procs::SERVER_NAME_PREFIX);
     if !servers.is_empty() {
         let left = server_lifecycle::end_processes(&servers, server_lifecycle::RETIRE_WAIT);
@@ -876,6 +958,7 @@ fn retire_server(held: &mut ServerHolders, why: &str) {
     let servers = server_lifecycle::server_processes(macos_procs::SERVER_NAME_PREFIX);
     let started = Instant::now();
     drop(std::mem::replace(held, ServerHolders::new()));
+    metal_tier::server_ended();
     let left = server_lifecycle::end_processes(&servers, server_lifecycle::RETIRE_WAIT);
     if left.is_empty() {
         tracing::info!(
@@ -1789,6 +1872,12 @@ fn sp1_usability() -> Result<(), String> {
         if let Err(why) = metal_device::support() {
             return Err(why.clone());
         }
+        // D2 (ZS3): a Mac below 24 GB is declined here, by its installed RAM, and so is one on
+        // which even the best case (RAM less macOS's wired memory) cannot fit the server's smaller
+        // settings; how much is available now is decided when the server starts (`build_prover`).
+        if let Some(why) = metal_tier::static_refusal() {
+            return Err(why);
+        }
     }
     let (gpu_available, _) = detect_gpu();
     if warmup::drives_cuda() && !gpu_available && !nvidia_gpu_in_proc() {
@@ -2345,6 +2434,18 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
     /// `set_var` is sound here: this runs once, before any prover or server exists, on the single
     /// thread that has not yet spawned anything.
     fn apply_sp1_worker_tuning(scale: f64, available_vram: Option<u64>) {
+        // On a Mac the Metal server's settings own these knobs (SP1 Metal port ZS3, Z10: one
+        // budget for unified memory). The CUDA tables' element-threshold cap and the scaled
+        // `SP1_WORKER_*` counts would override the 2^27 / 2^28 rows whose measured footprints the
+        // choice at server start is made from. What an operator set by hand still reaches the
+        // server, which reads it.
+        if cfg!(target_os = "macos") {
+            tracing::info!(
+                "SP1 on Metal: the CUDA host and VRAM tuning is not applied; the server's Metal \
+                 settings (SP1_METAL_TIER_SETTINGS, chosen at server start) size it"
+            );
+            return;
+        }
         // The element threshold is settled FIRST and unconditionally, because the two inputs are
         // independent: a host with plenty of RAM gives `scale >= 1.0` and no host-derived threshold,
         // while the card it is attached to may still be half full. Returning early on `scale` alone —
@@ -2454,6 +2555,9 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 break;
             }
         };
+        // macOS (ZS3): a CPU prover the previous command flagged is built by now, or not coming.
+        #[cfg(target_os = "macos")]
+        metal_tier::command_arrived();
 
         match cmd {
             WorkerCommand::Hello { protocol_version } => {
@@ -2538,6 +2642,8 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                     write_message(&mut stdout, &resp)?;
                     continue;
                 }
+                #[cfg(target_os = "macos")]
+                release_cpu_prover_in_the_way(&mut held, &mut prewarm, &mut cpu_executor);
                 match get_prover!(held.prover) {
                     Ok(p) => {
                         if let Err(refused) = guest_may_run(0, true) {
@@ -2637,6 +2743,10 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                     write_message(&mut stdout, &resp)?;
                     continue;
                 }
+                // macOS (ZS3): a CPU prover held from an earlier `Execute` is dropped first when it is
+                // what keeps every server setting out.
+                #[cfg(target_os = "macos")]
+                release_cpu_prover_in_the_way(&mut held, &mut prewarm, &mut cpu_executor);
                 // The server first, then the confinement: once confined, this worker can start none.
                 let prover_for_proof = match get_prover!(held.prover) {
                     Ok(p) => p,
@@ -2793,6 +2903,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 // persistent worker with no server prewarms in the background instead, if it fits.
                 #[cfg(target_os = "macos")]
                 let keep_server = keep_server && {
+                    make_room_for_cpu_prover(&mut held, &mut prewarm, cpu_executor.is_none());
                     start_prewarm(
                         &held,
                         &mut prewarm,
@@ -2932,6 +3043,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 // persistent worker with no server prewarms in the background instead, if it fits.
                 #[cfg(target_os = "macos")]
                 let keep_server = keep_server && {
+                    make_room_for_cpu_prover(&mut held, &mut prewarm, cpu_executor.is_none());
                     start_prewarm(
                         &held,
                         &mut prewarm,
@@ -4837,9 +4949,9 @@ mod metal_capability_tests {
         }
     }
 
-    /// What the V0 server prints for `--capabilities`.
-    const METAL_LISTING: &str =
-        "backend=metal\nexecutor=portable\ncommit=c268e0b452b59ed6e457fddfdde995e15ef35fc6\n";
+    /// What the Z0 server prints for `--capabilities` (V0's list plus the tier-settings line).
+    const METAL_LISTING: &str = "backend=metal\nexecutor=portable\ntier-settings=2^27,2^28,auto\n\
+                                 commit=bf7fa259aa640de78304e8f20a3c6802571ea4b9\n";
 
     #[test]
     fn only_the_metal_build_passes() {
@@ -4848,13 +4960,15 @@ mod metal_capability_tests {
             metal_capability_of(server, ran(true, ""), METAL_LISTING),
             Capability::Present
         );
-        // A CUDA build (its own list), a half list, nothing, a version.
+        // A CUDA build (its own list), a half list, nothing, a version, and the V0 server's list
+        // (before Z0: no tier-settings line, so it would ignore the worker's choice, ZS3).
         for stdout in [
             "fd-shared-memory\ncommit=abc\n",
             "backend=metal\n",
             "executor=portable\n",
             "",
             "6.8.1\n",
+            "backend=metal\nexecutor=portable\ncommit=c268e0b452b59ed6e457fddfdde995e15ef35fc6\n",
         ] {
             match metal_capability_of(server, ran(true, ""), stdout) {
                 Capability::Absent(why) => {
