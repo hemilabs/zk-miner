@@ -273,7 +273,7 @@ ZS7 merge (ZS7 touches no crate; re-checked after it, see the last row).
 | rustfmt | `rustfmt --check` on `sp1_metal_sizing.rs`, `metal_tier.rs`, `lib.rs`; `main.rs` by hunk | Clean. `main.rs` keeps 16 base-file diffs that `cargo fmt` would change; none is in a ZS3 hunk, so `cargo fmt` was not applied. |
 | Linux type-check | `tools/xcheck.sh x86_64-unknown-linux-gnu`: `-p zkminer-prover --lib --tests`; `-p zkminer-prove-sp1 --bins --tests` (`xcheck-linux-*.log`) | **rc 0** both; no warning in this item's files. Type-check only. |
 | Windows type-check | `x86_64-pc-windows-msvc -p zkminer-prover -p zkminer-prove-sp1 --lib --bins` (`xcheck-win-bins.log`) | **rc 0**; its warnings are base ones. |
-| After the ZS7 merge | see "After the ZS7 merge" below | — |
+| After the ZS7 merge (`b128796`) | `git diff 62f4e7c b128796 -- crates` | Clean merge; **no crate file changed**, so the crate gates above stand for the merged head. `Makefile.mac` merged with ZS7's lines (`SP1_SERVER_RUST`, `SP1_TEST_ARGS`); ZS3's `tier-settings` check is intact. |
 
 ## Tests and gates (M5 Max 36 GB, macOS 27.2; memguard running; round 1)
 
