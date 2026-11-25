@@ -21,8 +21,12 @@
 //!   nothing (it neither takes a misfit back nor counts towards a rise); the core phase on a warm
 //!   server makes it fall 0.4-1.4 GiB below its idle value (memory the proof uses outside the
 //!   group's footprint, inside the reserve the lines already hold), so a busy sample is a misfit
-//!   only when it misses the line by more than [`Config::busy_allowance`]. Without that, a level
-//!   that fits idle by less than the dip paused itself on its own back-to-back proofs (fix round 2).
+//!   only when it misses the line by more than [`Config::busy_allowance`], and counts only when the
+//!   busy sample before it missed too: as the Groth16 helper starts, one reading can fall 2-5 GiB
+//!   for a moment (its pages are allocated faster than the group's footprint is read; measured,
+//!   ZS3d E2E `e10`), which is no shortage. Without these, a level that fits idle by less than the
+//!   dip paused itself on its own back-to-back proofs (fix round 2). A real shortage during
+//!   back-to-back proofs still counts, from its second sample in a row.
 //! - **Upshift slowly, one step at a time.** `2^27` rises to `2^28` only after `2^28` has fitted
 //!   with [`Config::margin`] on condition 1 on **every** sample for [`Config::up_hold`], at normal
 //!   pressure, and at least [`Config::dwell`] after the last change. A pause ends after
@@ -299,6 +303,9 @@ pub struct Adapter {
     level: Option<Level>,
     /// The leaky count of samples on which the level did not fit.
     bad: u32,
+    /// The last sample was taken during a proof and missed the line by more than the allowance
+    /// (a busy miss counts only after another one).
+    busy_miss: bool,
     /// The start of the current run of samples on which the next level up fitted with the margin,
     /// and the smallest setting that fitted over it (for a resume).
     good_since: Option<Duration>,
@@ -319,6 +326,7 @@ impl Adapter {
             cfg,
             level: None,
             bad: 0,
+            busy_miss: false,
             good_since: None,
             good_floor: None,
             last_change: None,
@@ -385,6 +393,7 @@ impl Adapter {
         self.level = Some(to);
         self.last_change = Some(at);
         self.bad = 0;
+        self.busy_miss = false;
         self.good_since = None;
         self.good_floor = None;
         Change { from, to, reason }
@@ -397,6 +406,7 @@ impl Adapter {
         self.last_start = Some(at);
         // Misfits counted against the previous server do not carry over to this one.
         self.bad = 0;
+        self.busy_miss = false;
         let to = Level::Run(setting);
         match self.level {
             Some(Level::Run(cap)) if setting >= cap => None,
@@ -479,7 +489,21 @@ impl Adapter {
                     m
                 };
                 let misfit = sizing::misfit(&judged, running, 0, 0);
-                if misfit.is_some() || s.pressure == Pressure::Critical {
+                let critical = s.pressure == Pressure::Critical;
+                // During a proof one missing sample is a transient; two in a row count.
+                let counts = if s.busy && !critical {
+                    let counts = misfit.is_some() && self.busy_miss;
+                    self.busy_miss = misfit.is_some();
+                    if misfit.is_some() && !counts {
+                        self.good_since = None;
+                        return None;
+                    }
+                    counts
+                } else {
+                    self.busy_miss = false;
+                    misfit.is_some()
+                };
+                if counts || critical {
                     self.good_since = None;
                     self.good_floor = None;
                     self.bad += 1;
@@ -1339,7 +1363,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(dropped, Some((25, Level::Run(Setting::Pow27))));
+        // Each proof's two core samples count once (the second, after the first): 3 counts by the
+        // third proof's second sample.
+        assert_eq!(dropped, Some((50, Level::Run(Setting::Pow27))));
         // The same samples marked idle would hide it for ever (what the reviewer saw).
         let mut b = Adapter::new(quick());
         b.started(Duration::ZERO, Setting::Pow28);
@@ -1434,6 +1460,18 @@ mod tests {
     /// reading; `gap` seconds idle between proofs; samples every 5 s at the defaults after a
     /// settled start. Returns the changes over 40 proofs and the time spent paused.
     fn warm_proofs(start: Setting, idle: f64, dip: f64, gap: u64) -> (Vec<(u64, Change)>, u64) {
+        warm_proofs_spiked(start, idle, dip, 0.0, gap)
+    }
+
+    /// [`warm_proofs`] with the Groth16 helper's start transient: the first helper-phase sample
+    /// of each proof reads `spike` GiB below the idle figure (measured up to 4.7 GiB, `e10`).
+    fn warm_proofs_spiked(
+        start: Setting,
+        idle: f64,
+        dip: f64,
+        spike: f64,
+        gap: u64,
+    ) -> (Vec<(u64, Change)>, u64) {
         let cfg = Config {
             settle: Duration::ZERO,
             ..Config::DEFAULT
@@ -1450,6 +1488,7 @@ mod tests {
             let into = t.checked_sub(first).map(|d| d % period);
             let (u, busy) = match into {
                 Some(d) if d < 10 => (idle - dip, true),
+                Some(10) if spike > 0.0 => (idle - spike, true),
                 Some(d) if d < 25 => (idle + 4.0, true),
                 _ => (idle, false),
             };
@@ -1494,6 +1533,15 @@ mod tests {
         // ... and an idle shortage drops it whatever the proofs do (the idle samples between them).
         let (ch, _) = warm_proofs(Setting::Pow28, 24.5, 0.0, 10);
         assert_eq!(levels(&ch).first().map(|c| c.1), Some("2^27"), "{ch:?}");
+        // The helper's start transient (one sample per proof, 4.7 GiB under idle) on top of the
+        // core dip: no drop or pause either, back to back or with gaps.
+        for idle in [23.6, 24.3, 24.6] {
+            for gap in [0, 5] {
+                let (ch, paused) = warm_proofs_spiked(Setting::Pow27, idle, 1.2, 4.7, gap);
+                assert!(ch.is_empty(), "idle {idle} gap {gap}: {:?}", levels(&ch));
+                assert_eq!(paused, 0);
+            }
+        }
     }
 
     /// A pause is inherited only from a writer that is alive; from a dead one the successor starts
@@ -1553,5 +1601,43 @@ mod tests {
         assert!(!writer_alive(child.id(), me));
         assert!(!writer_alive(1, me));
         assert!(!writer_alive(0, me));
+    }
+
+    /// A measured proof (ZS3d E2E `e10`, proof 3 at 2^27 on a warm server, a sample every 2 s:
+    /// each figure is the reading less the idle one before the proof) replayed back to back at a
+    /// tight idle level (0.65 GiB over 2^27's line), with no idle sample between proofs: the core
+    /// phase's dip and the helper's start transient (-2.08, -4.73 GiB) never drop the level. The
+    /// rule of fix round 1 (any busy miss at margin 0) paused on the first proof.
+    #[test]
+    fn a_measured_proof_replayed_at_a_tight_level_does_not_drop() {
+        const E10_P3: [f64; 18] = [
+            -1.35, -1.37, -1.37, -1.37, -1.37, -0.3, -2.08, -4.73, -1.67, -1.35, -0.79, -0.8,
+            -0.74, -1.08, -0.52, 0.17, 1.88, 6.38,
+        ];
+        let (_, l27) = lines();
+        let idle = l27 + 0.65;
+        for allowance in [2 * GIB, 0] {
+            let mut a = Adapter::new(Config {
+                busy_allowance: allowance,
+                ..quick()
+            });
+            a.started(Duration::ZERO, Setting::Pow27);
+            let mut t = 0;
+            let mut first = None;
+            for _ in 0..20 {
+                for d in E10_P3 {
+                    t += 2;
+                    if let Some(c) = a.observe(&sample(t, idle + d, true)) {
+                        first.get_or_insert((t, c.to));
+                    }
+                }
+            }
+            if allowance > 0 {
+                assert_eq!(first, None);
+            } else {
+                // Without the allowance (two misses in a row still needed) it pauses at once.
+                assert_eq!(first.map(|f| f.1), Some(Level::Paused), "{first:?}");
+            }
+        }
     }
 }
