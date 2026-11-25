@@ -613,6 +613,13 @@ fn recycle_after_proofs() -> u32 {
 /// recycle therefore costs one first-job penalty (~0.3 s) and buys nothing measurable. 200 keeps a
 /// backstop; the growth net below catches a real leak long before it. Overridable with
 /// `ZKMINER_METAL_RECYCLE_AFTER_PROOFS` (20 restores the old behaviour, 0 disables the count).
+///
+/// The SP1 worker on the Apple GPU gets the same figure (SP1 Metal port ZS4): its Metal server keeps
+/// no CUDA context either, its footprint between proofs stays flat (14.49 GiB between the scored
+/// zkop-mix proofs at the 24 GB tier, W3b gate, with V5's `MallocLargeCache=0`), and a recycle
+/// restarts that server (3.9-4.7 s of start and Setup, W3b gate) for nothing measured. Its memory
+/// is guarded by ZS2's group ceiling in the worker, and the worker ends itself (exit 75) after a
+/// confirmed device failure (ZS2), so the count stays a backstop there too.
 const METAL_RECYCLE_AFTER_PROOFS: u32 = 200;
 
 /// W7-M10 revert knob: `ZKMINER_METAL_RESPAWN_EARLY=0` respawns a due Metal worker before the next
@@ -648,6 +655,26 @@ fn recycle_after_proofs_for(gpu_tag: &str) -> u32 {
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(METAL_RECYCLE_AFTER_PROOFS)
     })
+}
+
+/// Whether a slot on an Apple GPU takes the RISC Zero Metal worker's own paths (SP1 Metal port ZS4,
+/// finding Z14): every `metal` slot but an SP1 one (the test pools' mock worker stands in for the
+/// RISC Zero worker, as before).
+///
+/// The Metal paths below were written for the RISC Zero worker alone (M9, W7-M10), and an SP1 worker
+/// on the Apple GPU has the same `metal` tag, so each one says which of the two it serves:
+/// - **RISC Zero only**: M9's growth net (it reads the worker process's own `phys_footprint`, the
+///   right figure for the RISC Zero worker, which proves in process; the SP1 worker holds 55 MiB
+///   and proves in its `sp1-gpu-server-metal` child, whose group ZS2's guard caps in the worker
+///   itself) and W7-M10's owner-active tier (it respawns the worker at a smaller
+///   `ZKMINER_CUDA_VRAM_BYTES`, the figure the RISC Zero worker sizes its segments from; the SP1
+///   worker sizes its server from the memory available at the server's start, ZS3, and a respawn
+///   for nothing restarts its server: 3.9-4.7 s plus the warm-up).
+/// - **Both**: the count-based recycle ([`METAL_RECYCLE_AFTER_PROOFS`]) and its early respawn
+///   right after the last proof, and the benchmark deadline's rule (each step's configured bound;
+///   only RISC Zero's suite is scaled, [`metal_benchmark_timeout`]).
+fn is_risc0_metal(backend: &str, gpu_tag: &str) -> bool {
+    gpu_tag == "metal" && backend != zkminer_prover_protocol::BACKEND_SP1
 }
 
 /// M9's memory-growth safety net for a long-lived Metal worker. Before each proof the dispatcher
@@ -1262,7 +1289,7 @@ impl WorkerSlot {
         // A Metal worker's footprint as its proof ends (one `proc_pid_rusage`): the fresh reading
         // the growth net judges a later mid-reclaim one on.
         #[cfg(target_os = "macos")]
-        let footprint = (kind == UseKind::Proof && self.gpu_tag == "metal")
+        let footprint = (kind == UseKind::Proof && is_risc0_metal(&self.backend, &self.gpu_tag))
             .then(|| self.handle.as_ref().map(|h| h.pid()))
             .flatten()
             .and_then(crate::memory::macos_pid_footprint)
@@ -2941,6 +2968,80 @@ fn sp1_queue_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|home| zkminer_prover_protocol::types::sp1_groth16_queue_dir(&home))
 }
 
+/// The SP1 worker's final-wrap queue directory on a Mac, made private before the worker starts (SP1
+/// Metal port ZS4, SEC1's and ZS8's hand-off): `env`'s `SP1_GROTH16_QUEUE_DIR`, when `gpu_env` set
+/// it (an operator's own value, inherited, is not in `env` and is left as it is). The queue's slot
+/// files are mode 0666 and `flock` works on a read-only descriptor, so only the directory's mode
+/// keeps another user of the Mac from planting or holding them.
+///
+/// The directory is created with mode 0700 (parents too, where missing). One that exists must be a
+/// directory, not a symbolic link, and owned by this user; one with group or other access (an
+/// earlier run, or `mkdir -p` under umask 022, leaves 0755) is tightened to 0700. When that cannot
+/// be done the variable is removed from `env`, with a warning: the server then falls back to its own
+/// default queue (`/private/tmp`), as before this change, which can delay a wrap but not fail a proof.
+#[cfg(target_os = "macos")]
+pub(crate) fn prepare_private_queue_dir(env: &mut HashMap<String, String>) {
+    let Some(dir) = env.get(SP1_QUEUE_DIR_ENV).map(PathBuf::from) else {
+        return;
+    };
+    if let Err(e) = make_private_dir(&dir) {
+        tracing::warn!(
+            "SP1's final-wrap queue directory {} cannot be made private ({e}); the SP1 server uses \
+             its default queue in /private/tmp instead, which other users of this Mac can reach",
+            dir.display()
+        );
+        env.remove(SP1_QUEUE_DIR_ENV);
+    }
+}
+
+/// `env` for a worker of `backend` about to be spawned on a Mac: an SP1 worker's with its queue
+/// directory prepared ([`prepare_private_queue_dir`]), any other's as it is. `WorkerHandle`'s one
+/// spawn path calls it, so every spawn and respawn gets it.
+#[cfg(target_os = "macos")]
+pub(crate) fn with_private_queue_dir(
+    backend: &str,
+    env: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut env = env.clone();
+    if backend == zkminer_prover_protocol::BACKEND_SP1 {
+        prepare_private_queue_dir(&mut env);
+    }
+    env
+}
+
+/// Creates `dir` (mode 0700) or checks and tightens it: see [`prepare_private_queue_dir`].
+#[cfg(target_os = "macos")]
+fn make_private_dir(dir: &std::path::Path) -> std::result::Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("create: {e}"))?;
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("stat: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("not a directory (a symbolic link or another file)".to_string());
+    }
+    // SAFETY: no arguments; reads this process's effective user id.
+    let uid = unsafe { libc::geteuid() };
+    if meta.uid() != uid {
+        return Err(format!(
+            "owned by uid {}, not this user ({uid})",
+            meta.uid()
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod 700: {e}"))?;
+        tracing::info!(
+            "SP1's final-wrap queue directory {} had mode {:o}; now 0700",
+            dir.display(),
+            meta.mode() & 0o777
+        );
+    }
+    Ok(())
+}
+
 /// Pool of worker processes, keyed by compound slot key.
 pub struct WorkerPool {
     /// What a proof on each backend is expected to peak at in host memory, in bytes.
@@ -3447,6 +3548,17 @@ impl WorkerPool {
         if crate::discovery::drives_cuda_without_visibility_pin(backend) && gpu_tag == "metal" {
             if let Some(name) = crate::discovery::sp1_server_name(gpu_tag) {
                 env.insert(SP1_GPU_SERVER_NAME_ENV.into(), name.into());
+            }
+            // ZS4 (SEC1's hand-off through ZS8): the server's host-wide final-wrap queue in the
+            // miner's own `~/.zkminer/locks`, as for the other SP1 GPU arms, instead of the server's
+            // default in the world-writable `/private/tmp`, where another local user can plant or
+            // hold the slot files (docs/macos-beta.md, "SP1 on Metal on a shared Mac"). The
+            // directory is made private (0700) as the worker is spawned: see
+            // `prepare_private_queue_dir`. An operator's own setting, inherited, wins.
+            if std::env::var_os(SP1_QUEUE_DIR_ENV).is_none() {
+                if let Some(dir) = sp1_queue_dir() {
+                    env.insert(SP1_QUEUE_DIR_ENV.into(), dir.display().to_string());
+                }
             }
         }
         // SP1 on Metal's kill switch (SP1 Metal port KS1): every SP1 worker started on a Mac, on the
@@ -8312,7 +8424,9 @@ impl WorkerPool {
             self.respawn_metal_now(key, &mut slot, entry, &why, tier);
             return;
         }
-        if metal_net_config(&slot.spawn_env, entry.vram_bytes).margin == 0 {
+        if !is_risc0_metal(&slot.backend, &slot.gpu_tag)
+            || metal_net_config(&slot.spawn_env, entry.vram_bytes).margin == 0
+        {
             return;
         }
         drop(slot);
@@ -8542,9 +8656,12 @@ impl WorkerPool {
     }
 
     /// The Metal slot's idle figure (its `vram_bytes`) and the figure its live worker was spawned
-    /// with, or `None` for a slot that is not an enumerated Apple GPU (no figure to scale).
+    /// with, or `None` for a slot that is not an enumerated Apple GPU (no figure to scale), and for
+    /// an SP1 slot on one, which has no owner tier (SP1 Metal port ZS4, see `is_risc0_metal`):
+    /// every owner-tier step (the job's tier, the respawn in the idle gap, the benchmark's idle
+    /// tier, the per-tier job counts) starts here.
     fn metal_figures(slot: &WorkerSlot, entry: &WorkerEntry) -> Option<(u64, u64)> {
-        if slot.gpu_tag != "metal" {
+        if !is_risc0_metal(&slot.backend, &slot.gpu_tag) {
             return None;
         }
         let idle = entry.vram_bytes?;
@@ -8874,6 +8991,12 @@ impl WorkerPool {
     /// The benchmark deadline for one slot: the configured `benchmark_timeout`, except on an Apple
     /// GPU, whose risc0 suite takes ~19 minutes on a 32-core M5 Max and longer on smaller Macs, so it
     /// gets `metal_benchmark_timeout` (M6).
+    ///
+    /// SP1 on the Apple GPU keeps the configured bound (SP1 Metal port ZS4): it bounds each step
+    /// (1800 s by default), and SP1's slowest step on the M5 Max is sha256-chain at 91.7 s, then the
+    /// chacha-mix step with its Groth16 wrap at about 41 s (W4 gate, `zkminer benchmark`); the first
+    /// step also pays the server's start, about 30 s with a cold shader cache (V8). A 7-core Mac at
+    /// a quarter of the speed stays several times inside the bound.
     fn benchmark_timeout_for(&self, key: &str) -> Option<Duration> {
         let mut parts = key.split(':');
         let (backend, tag) = (parts.next(), parts.next());
@@ -9641,8 +9764,9 @@ impl WorkerPool {
             })
         };
         let time_to_recycle = time_left();
-        // M9: a Metal worker is also recycled when its idle footprint outgrows its baseline.
-        let outgrown = (slot.gpu_tag == "metal")
+        // M9: a RISC Zero Metal worker is also recycled when its idle footprint outgrows its
+        // baseline (not an SP1 one: see `is_risc0_metal`).
+        let outgrown = is_risc0_metal(&slot.backend, &slot.gpu_tag)
             .then(|| slot.handle.as_ref().map(|h| h.pid()))
             .flatten()
             .and_then(|pid| {
@@ -14822,6 +14946,139 @@ mod declined_backend_tests {
             figure(&pool);
             assert_eq!(pool.owner_tier(), OwnerTier::Idle);
         }
+    }
+
+    /// SP1 Metal port ZS4 (Z14): an SP1 slot on the Apple GPU gets none of the RISC Zero Metal
+    /// worker's paths that measure or size that worker (the owner tier, M9's growth net), and the
+    /// ones both share (the recycle count, the benchmark deadline) stay as they are.
+    #[test]
+    fn an_sp1_metal_slot_takes_no_risc0_metal_path() {
+        use crate::metal_sizing::{OwnerForce, OwnerTier};
+        // Every Metal slot but SP1's (the test pools' `mock` stands in for RISC Zero).
+        for backend in ["risc0", "mock"] {
+            assert!(is_risc0_metal(backend, "metal"), "{backend}");
+        }
+        for (backend, tag) in [("sp1", "metal"), ("risc0", "cuda"), ("sp1", "cuda")] {
+            assert!(!is_risc0_metal(backend, tag), "{backend}:{tag}");
+        }
+        let gib = 1u64 << 30;
+        let idle = metal_vram_budget_bytes(24 * gib).unwrap();
+        let mut sp1 = slot(None, 0);
+        sp1.gpu_tag = "metal".into();
+        let mut risc0 = slot(None, 0);
+        risc0.backend = "risc0".into();
+        risc0.gpu_tag = "metal".into();
+        let mut pool = pool_with(vec![("sp1:metal:0", sp1), ("risc0:metal:0", risc0)]);
+        for key in ["sp1:metal:0", "risc0:metal:0"] {
+            pool.workers.get_mut(key).unwrap().vram_bytes = Some(idle);
+        }
+        pool.test_force_owner(Some(OwnerForce::Active));
+        let tier = |key: &str| {
+            let entry = &pool.workers[key];
+            let mut slot = entry.slot.lock().unwrap();
+            let figures = WorkerPool::metal_figures(&slot, entry);
+            let job = pool
+                .metal_job_tier(key, &slot, entry, Some(18))
+                .map(|t| t.tier);
+            let moved = WorkerPool::set_metal_spawn_tier(&mut slot, entry, OwnerTier::Active);
+            (figures, job, moved, slot.spawn_env.clone())
+        };
+        // RISC Zero: the owner tier applies (its figures exist and the job gets a tier; which tier
+        // and figure depends on the table and any budget in the environment, pinned elsewhere).
+        let (figures, job, _, _) = tier("risc0:metal:0");
+        assert_eq!(figures, Some((idle, idle)));
+        assert!(job.is_some());
+        // SP1: no figure, so no tier, no respawn, and its spawn environment is left alone.
+        let (figures, job, moved, env) = tier("sp1:metal:0");
+        assert_eq!((figures, job, moved), (None, None, false));
+        assert!(
+            !env.contains_key(zkminer_prover_protocol::types::CUDA_VRAM_BYTES_ENV),
+            "{env:?}"
+        );
+        // The benchmark's idle-tier step leaves an SP1 slot's live worker alone too.
+        {
+            let entry = &pool.workers["sp1:metal:0"];
+            let mut slot = entry.slot.lock().unwrap();
+            WorkerPool::metal_idle_tier_for_benchmark(&mut slot, entry, "sp1:metal:0");
+            assert!(slot.spawn_env.is_empty(), "{:?}", slot.spawn_env);
+        }
+        // M9's fresh footprint reading at a proof's end is the RISC Zero worker's only (macOS: no
+        // other platform reads one).
+        #[cfg(target_os = "macos")]
+        {
+            let mut slot = pool.workers["sp1:metal:0"].slot.lock().unwrap();
+            slot.note_used(UseKind::Proof);
+            assert_eq!(slot.last_use.and_then(|u| u.footprint), None);
+        }
+        // Shared: the Metal recycle count and the configured benchmark bound.
+        assert_eq!(
+            pool.recycle_after_for_slot("sp1:metal:0", "metal"),
+            pool.recycle_after_for_slot("risc0:metal:0", "metal")
+        );
+        pool.benchmark_timeout = Some(Duration::from_secs(1800));
+        assert_eq!(
+            pool.benchmark_timeout_for("sp1:metal:0"),
+            Some(Duration::from_secs(1800))
+        );
+    }
+
+    /// ZS4 (SEC1 / ZS8 hand-off): SP1 on the Apple GPU gets the miner's own final-wrap queue
+    /// directory, as the other SP1 GPU arms do; RISC Zero gets none.
+    #[test]
+    fn gpu_env_gives_sp1_metal_the_miners_queue_dir() {
+        let sp1 = WorkerPool::gpu_env("sp1", "metal", Some("apple-gpu0"), Some(0));
+        let risc0 = WorkerPool::gpu_env("risc0", "metal", Some("apple-gpu0"), Some(0));
+        assert!(!risc0.contains_key(SP1_QUEUE_DIR_ENV), "{risc0:?}");
+        let want = (cfg!(target_os = "macos") && std::env::var_os(SP1_QUEUE_DIR_ENV).is_none())
+            .then(|| sp1_queue_dir().unwrap().display().to_string());
+        assert_eq!(sp1.get(SP1_QUEUE_DIR_ENV), want.as_ref(), "{sp1:?}");
+    }
+
+    /// ZS4: the queue directory is created 0700, an existing one is tightened, and one that is a
+    /// symbolic link is refused (the variable is then dropped and the server keeps its default).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_sp1_queue_dir_is_made_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let root = tempfile::tempdir().unwrap();
+        let env_for = |p: &std::path::Path| {
+            HashMap::from([(SP1_QUEUE_DIR_ENV.to_string(), p.display().to_string())])
+        };
+        // Missing, with a missing parent: both created 0700.
+        let fresh = root.path().join("home/.zkminer/locks");
+        let env = with_private_queue_dir("sp1", &env_for(&fresh));
+        assert_eq!(
+            env.get(SP1_QUEUE_DIR_ENV),
+            env_for(&fresh).get(SP1_QUEUE_DIR_ENV)
+        );
+        assert_eq!(mode(&fresh), 0o700);
+        assert_eq!(mode(fresh.parent().unwrap()), 0o700);
+        // Existing at 0755 (what `mkdir -p` leaves): tightened.
+        let open = root.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = with_private_queue_dir("sp1", &env_for(&open));
+        assert!(env.contains_key(SP1_QUEUE_DIR_ENV));
+        assert_eq!(mode(&open), 0o700);
+        // A symbolic link to a directory: refused, the variable dropped, the target untouched.
+        let target = root.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let env = with_private_queue_dir("sp1", &env_for(&link));
+        assert!(!env.contains_key(SP1_QUEUE_DIR_ENV), "{env:?}");
+        assert_eq!(mode(&target), 0o755);
+        // A file where the directory should be: refused too.
+        let file = root.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(make_private_dir(&file).is_err());
+        // Not an SP1 worker, or no variable: nothing is touched.
+        let other = root.path().join("risc0");
+        let env = with_private_queue_dir("risc0", &env_for(&other));
+        assert!(env.contains_key(SP1_QUEUE_DIR_ENV) && !other.exists());
+        assert!(with_private_queue_dir("sp1", &HashMap::new()).is_empty());
     }
 
     /// A worker that exited `WORKER_EXIT_DECLINED` after its handshake leaves its slot declined, as

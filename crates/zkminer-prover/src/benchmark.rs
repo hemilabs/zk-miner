@@ -1725,6 +1725,19 @@ fn note_unexplained_empty_run(failures: &mut Vec<crate::dispatcher::SlotBenchmar
     }
 }
 
+/// The "Memory" of an SP1 row on an Apple GPU whose figure is `vram` (`hw.memsize` less the host
+/// reserve): the SP1 server group's peak for the larger setting that figure admits as a working-set
+/// budget (`2^28` from 24 GiB, else `2^27`), from ZS3's table (SP1 Metal port ZS4).
+fn sp1_metal_row_memory(vram: u64) -> u64 {
+    use crate::sp1_metal_sizing::{Setting, WORKING_SET_2P28_MIN_BYTES};
+    let setting = if vram >= WORKING_SET_2P28_MIN_BYTES {
+        Setting::Pow28
+    } else {
+        Setting::Pow27
+    };
+    setting.peak_bytes(vram)
+}
+
 /// The failure of a run whose workers started but none of which could benchmark.
 const NO_PROVING_WORKER: &str = "prover workers started, but none of them could run the benchmark \
      (no proving worker is up; see the log above for why it did not start)";
@@ -1740,6 +1753,31 @@ pub fn benchmark_failure_advice(gpu_tag: &str) -> &'static str {
             "Check the worker's log lines above, then run the worker's own benchmark by hand \
              (`<worker binary> --benchmark`) to see the error on its own."
         }
+    }
+}
+
+/// What to try after an SP1 slot on the Apple GPU failed its benchmark (SP1 Metal port ZS4): the kit's
+/// SP1 check, which proves the SP1 suite with the worker's own `--benchmark`.
+pub const SP1_METAL_BENCHMARK_ADVICE: &str =
+    "Run tools/macos-smoke.sh --sp1 from the macOS kit folder: it checks the SP1 worker and \
+     sp1-gpu-server-metal and proves and verifies the SP1 programs, and says what failed. See \
+     Troubleshooting in the kit's README.md.";
+
+/// What to try when the SP1 worker on the Apple GPU could not start (SP1 Metal port ZS4): its two
+/// copies of the server can each still carry the browser's quarantine mark (SP1 Metal port ZS8).
+pub const SP1_METAL_START_ADVICE: &str =
+    "The SP1 prover could not start. If it was copied out of the kit by hand, or macOS blocked it, \
+     run ./install.sh from the kit folder again: the installed copies have no \
+     com.apple.quarantine mark (see Gatekeeper in the kit's README.md; check with `xattr -l \
+     ~/.zkminer/provers/zkminer-prove-sp1 ~/.sp1/bin/sp1-gpu-server-metal`).";
+
+/// What to try after a slot of `backend` on a card of `gpu_tag` failed its benchmark: an SP1 slot on
+/// the Apple GPU gets the kit's SP1 check, anything else [`benchmark_failure_advice`].
+pub fn benchmark_failure_advice_for(backend: &str, gpu_tag: &str) -> &'static str {
+    if backend == zkminer_prover_protocol::BACKEND_SP1 && gpu_tag == "metal" {
+        SP1_METAL_BENCHMARK_ADVICE
+    } else {
+        benchmark_failure_advice(gpu_tag)
     }
 }
 
@@ -1761,17 +1799,25 @@ pub fn describe_failures(failures: &[crate::dispatcher::SlotBenchmarkFailure]) -
             .map(|g| format!(" ({g})"))
             .unwrap_or_default();
         lines.push(format!("{}{on}: {}", f.slot_key, f.error));
-        let a = benchmark_failure_advice(&f.gpu_tag);
+        // The slot key names the backend (`sp1:metal:0`): an SP1 slot on the Apple GPU gets SP1's
+        // advice, not the RISC Zero worker's (SP1 Metal port ZS4).
+        let backend = f.slot_key.split(':').next().unwrap_or_default();
+        let a = benchmark_failure_advice_for(backend, &f.gpu_tag);
         if !advice.contains(&a) {
             advice.push(a);
         }
         // A Metal worker that never started: the likeliest cause on an unsigned beta is a copy that
         // still carries the browser's quarantine mark, which Gatekeeper kills at exec (W10-BFIX).
+        let start = if backend == zkminer_prover_protocol::BACKEND_SP1 {
+            SP1_METAL_START_ADVICE
+        } else {
+            METAL_START_ADVICE
+        };
         if f.gpu_tag == "metal"
             && f.error.starts_with(crate::dispatcher::COULD_NOT_START)
-            && !advice.contains(&METAL_START_ADVICE)
+            && !advice.contains(&start)
         {
-            advice.push(METAL_START_ADVICE);
+            advice.push(start);
         }
     }
     lines.extend(advice.into_iter().map(str::to_string));
@@ -2181,6 +2227,15 @@ fn build_gpu_device_benchmarks_with(
                 let po2 = metal_job_po2(vram_bytes);
                 (po2, crate::metal_sizing::stark_peak_bytes(po2))
             }
+            // SP1 on an Apple GPU (SP1 Metal port ZS4): the memory is the SP1 server group's
+            // measured peak (`sp1_metal_sizing`, ZS3) for the setting this Mac's figure admits when
+            // nothing else runs, not a segment estimate. The worker picks the setting from the
+            // memory available as its server starts, so a busy Mac may run the smaller one. SP1
+            // has no segment size; the po2 column keeps the discrete-card rule, as for SP1 on CUDA.
+            Some(vram) if vram > 0 && r.gpu_tag == "metal" && backend == "sp1" => (
+                find_optimal_po2(vram, backend, true).0,
+                sp1_metal_row_memory(vram),
+            ),
             Some(vram) if vram > 0 => find_optimal_po2(vram, backend, true),
             _ => {
                 tracing::warn!(
@@ -5797,6 +5852,65 @@ mod failure_cache_tests {
         assert_eq!(lines.len(), 5, "{lines:?}");
         assert!(lines[3].contains("tools/macos-smoke.sh") && lines[3].contains("Troubleshooting"));
         assert!(lines[4].contains("--benchmark"));
+    }
+
+    /// SP1 Metal port ZS4: an SP1 row on an Apple GPU shows the SP1 server group's figure for the
+    /// setting the Mac admits (ZS3's table), not a segment estimate.
+    #[test]
+    fn an_sp1_metal_row_shows_the_sp1_figure() {
+        use crate::sp1_metal_sizing::Setting;
+        let gib = 1u64 << 30;
+        // This Mac (36 GB, 28 GiB figure): the 2^28 settings' 21.75 GiB.
+        assert_eq!(
+            sp1_metal_row_memory(28 * gib),
+            Setting::Pow28.peak_bytes(28 * gib)
+        );
+        // A 24 GB Mac (16 GiB figure): the 24 GB tier's 2^27 figure.
+        assert_eq!(
+            sp1_metal_row_memory(16 * gib),
+            Setting::Pow27.peak_bytes(16 * gib)
+        );
+        assert!(sp1_metal_row_memory(16 * gib) < sp1_metal_row_memory(28 * gib));
+    }
+
+    /// SP1 Metal port ZS4: an SP1 slot on the Apple GPU gets the kit's SP1 check and SP1's own
+    /// quarantine advice, not the RISC Zero worker's, and both workers' lines stay distinct.
+    #[test]
+    fn an_sp1_metal_failure_gets_sp1_advice() {
+        let sp1 = crate::dispatcher::SlotBenchmarkFailure {
+            slot_key: "sp1:metal:0".to_string(),
+            gpu_name: Some("Apple M5 Max".to_string()),
+            gpu_tag: "metal".to_string(),
+            error: "the benchmark is incomplete: no result for programs: zkop-mix".to_string(),
+        };
+        let lines = describe_failures(std::slice::from_ref(&sp1));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("sp1:metal:0 (Apple M5 Max): the benchmark is incomplete"));
+        assert!(lines[1].contains("macos-smoke.sh --sp1"), "{lines:?}");
+        // A worker that never started: SP1's two installed copies, not the RISC Zero worker's.
+        let down = crate::dispatcher::SlotBenchmarkFailure {
+            error: format!("{}the worker exited", crate::dispatcher::COULD_NOT_START),
+            ..sp1.clone()
+        };
+        let lines = describe_failures(&[down, failure("metal")]);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("sp1-gpu-server-metal") && l.contains("xattr")),
+            "{lines:?}"
+        );
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("tools/macos-smoke.sh from")));
+        assert!(lines.iter().any(|l| l.contains("--sp1")));
+        assert_eq!(
+            benchmark_failure_advice_for("risc0", "metal"),
+            benchmark_failure_advice("metal")
+        );
+        assert_eq!(
+            benchmark_failure_advice_for("sp1", "cuda"),
+            benchmark_failure_advice("cuda")
+        );
     }
 
     /// The simulated stand-ins never carry a score, and a run with no worker at all is the only one
