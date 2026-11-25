@@ -60,11 +60,66 @@ Settings (environment):
 | `RISC0_SRC` | `git` | `local` builds a risc0 checkout (`RELEASE-DEPS.md`) |
 | `ZKMINER_VERSION` | `[workspace.package].version` | |
 | `ASSEMBLE_SKIP_BUILD=1` | | package `target/release` as it is (the checks still apply) |
+| `KIT_SP1` | `0` | `1` = the kit with SP1 on Metal (below, SP1 Metal port ZS6); `0` = the RISC Zero kit, byte for byte the README and file set of before (CI builds this one until ZS7) |
+| `SP1_DIR`, `SP1_SRC`, `SP1_TARGET_DIR`, `SP1_SERVER_TARGET_DIR`, `SP1_ALLOW_DIRTY` | as in `Makefile.mac` | with `KIT_SP1=1`: the SP1 tree and the two SP1 target dirs (`RELEASE-DEPS.md` "SP1 on Metal") |
 
 Wall time on the M5 Max (W10-DOC, `AOT_ARCHES=none`, risc0 through the local mirror, warm risc0 kernel
 cache): 69 s for the CLI and 194 s for the worker from an empty `target/`, then 71 s for
 `assemble-macos.sh` itself (cargo no-op, checks, packing). The kit is 121 MB packed and 192 MB
 unpacked. A kit with an archive set adds the dump tests and 11 archives (113 s, B9-PKG note).
+
+### The kit with SP1 (`KIT_SP1=1`)
+
+```sh
+KIT_SP1=1 AOT_ARCHES=none scripts/ci/assemble-macos.sh dist/macos   # needs Go and the SP1 fork (RELEASE-DEPS.md)
+```
+
+What `KIT_SP1=1` adds (SP1 Metal port ZS6, `docs/metal-port-notes/SP1-ZS6.md`):
+
+1. **Build.** After the RISC Zero build, `make -f Makefile.mac mac-build-sp1` with the kit's
+   `ZKMINER_MACOS_MIN`: the worker into `target/sp1/release/zkminer-prove-sp1` and the Metal
+   `sp1-gpu-server` into `target/sp1-server/release`, each through `sp1-check-link.sh` (no object
+   newer than the minimum in the binary or any archive it links) and each with its `.sp1-commit`
+   stamp (ZS5).
+2. **Checks.** Both SP1 binaries pass the same binary checks as the others (arm64, minos, system
+   libraries only, signature, every metallib for `metal_target`). The server's metallib must come
+   from the same, validated compiler as the RISC Zero worker's. The two stamps must name one SP1
+   tree, the server's `--capabilities` `commit=` that tree's commit and `backend=metal`, and its
+   `--version` Cargo.lock's `sp1-sdk` (the worker's SDK refuses another). A `+dirty` tree needs
+   `SP1_ALLOW_DIRTY=1` (`BUILDINFO` `sp1_rev_dirty=yes`). `SP1_DIR`, when it is a git checkout,
+   must still be at that commit. **The worker must carry the kill switch** (`ZKMINER_SP1_METAL`,
+   KS1): without it SP1 on Metal would be on in the kit, against owner decision D5. The circuit
+   version comes from `SP1_DIR/SP1_CIRCUIT_VERSION`, and `scripts/mac/sp1-groth16-<version>.sha256`
+   must exist and pin the `groth16_vk.bin` that SP1's verifier embeds
+   (`crates/verifier/vk-artifacts/groth16_vk.bin`).
+3. **Stage.** `provers/zkminer-prove-sp1`, `provers/sp1-gpu-server-metal` (the server under the name
+   discovery and `bundled_server.rs` use), `tools/sp1-groth16.sh` and the pins as
+   `tools/sp1-groth16.sha256`. The README keeps its `<!-- kit:sp1 -->` blocks and drops the
+   `<!-- kit:no-sp1 -->` ones (the reverse without SP1); the marker lines go either way.
+   `check-macos-kit.py` fails a README with a marker left, an SP1 kit's README without "SP1 on
+   Metal is off by default" or with "SP1 and OpenVM jobs are not proven on a Mac", and the reverse.
+4. **BUILDINFO** gets `sp1=yes`, `sp1_rev` (the hemilabs/sp1 commit), `sp1_rev_dirty`, `sp1_tree`,
+   `sp1_src`, `sp1_sdk_version`, `sp1_server`, `sp1_metal_default=off`, `sp1_aot=none`,
+   `sp1_circuit_version` and `sp1_groth16_url`. The RISC Zero kit gets `sp1=no`; a kit without the
+   line (before ZS6) reads as `sp1=no`.
+
+Not in the kit: SP1's Groth16 circuit (6.2 GB download, 8.4 GB unpacked). `install.sh
+--with-sp1-groth16` or the SP1 worker's first warm-up fetch it from
+`sp1-circuits.s3-us-east-2.amazonaws.com`. Succinct publishes no digest and the SDK checks none, so
+the kit pins every unpacked file (`scripts/mac/sp1-groth16-v6.1.0.sha256`, hashed from the install the
+W3 Metal Groth16 proofs verified with), and `tools/sp1-groth16.sh` installs only matching files. It
+installs as the worker does (`warmup.rs` `ensure_installed`: the same lock file, staging directory
+and `.complete` marker), so either may come first. The worker's own download still checks no
+digest (hand-off in SP1-ZS6.md). No offline archives for the SP1 server yet (PLAN O8): its first
+start compiles the pipelines, 28.5-31.5 s measured cold on the M5 Max (W3 V8).
+
+`install.sh` installs the SP1 worker and server only on a Mac with at least 24 GiB of RAM (D2;
+`--force` overrides), into `provers/` and the server also into `~/.sp1/bin`, quarantine cleared on
+all three (ZS8). When it does not install SP1 (a smaller Mac, `--no-sp1`, a kit without SP1) it
+removes an earlier install's SP1 worker and server from `provers/`, so the miner never pairs this
+kit's RISC Zero worker with another kit's SP1 worker. `tools/macos-smoke.sh --sp1` adds SP1's launch
+checks and the SP1 worker's own `--benchmark` with `ZKMINER_SP1_METAL=1`; whenever an SP1 worker is
+installed, a quarantined SP1 server copy is exit 8 in every mode.
 
 ## Kit layout
 
@@ -78,14 +133,19 @@ zkminer-<version>-macos-arm64/
 ├── install.sh                           packaging/macos/install.sh
 ├── tools/install-metal-aot.sh           scripts/mac (install.sh uses it)
 ├── tools/build-metal-aot.sh             scripts/mac (its --worker-digests)
-├── tools/macos-smoke.sh                 scripts/ci (launch, device probe, one proof)
+├── tools/macos-smoke.sh                 scripts/ci (launch, device probe, one proof; --sp1: SP1 too)
+├── provers/zkminer-prove-sp1            KIT_SP1=1: SP1 worker  -> ~/.zkminer/provers/ (24 GiB+ Macs)
+├── provers/sp1-gpu-server-metal         KIT_SP1=1: its Metal server -> ~/.zkminer/provers/ and ~/.sp1/bin/
+├── tools/sp1-groth16.sh                 KIT_SP1=1: scripts/mac (install.sh --with-sp1-groth16 uses it)
+├── tools/sp1-groth16.sha256             KIT_SP1=1: scripts/mac/sp1-groth16-<circuit version>.sha256
 ├── README.md                            packaging/macos/README.md (says "This kit has no offline GPU
 │                                        pipeline archives" exactly when metal-aot/ has none, and
 │                                        "About <x> GB for the kit"; check-macos-kit.py checks both)
 ├── LICENSE
 ├── BUILDINFO                            version, commit, risc0 rev, min_macos (the newer of
 │                                        binaries_minos and metal_target), Metal compiler,
-│                                        aot_arches, aot_validated, groth16_{version,sha256,url}
+│                                        aot_arches, aot_validated, groth16_{version,sha256,url},
+│                                        sp1=yes|no and (KIT_SP1=1) the sp1_* lines
 └── SHA256SUMS                           every file above
 ```
 
@@ -304,8 +364,8 @@ what a kit with archives would ship, if one is built on a Mac. Shipping one is a
 
 ## SP1 on Metal: confinement, quarantine, shared Macs
 
-SP1 on Metal is not in the kit yet. The SP1 Metal port's Wave 4 adds it, behind a kill switch that is
-off by default (KS1). This section covers the security-relevant differences from Linux for the new
+SP1 on Metal is in the kit built with `KIT_SP1=1` (ZS6, "The kit with SP1" above), behind a kill
+switch that is off by default (KS1); the release kit CI builds has no SP1 until ZS7. This section covers the security-relevant differences from Linux for the new
 worker and server. It is meant to stay true once the kit ships them. Evidence and the hand-offs to the
 items that make the code changes are in `docs/metal-port-notes/SP1-ZS8.md`. The server's own review is
 `deps/sp1-metal` `sp1-gpu/docs/metal-port/notes/SEC1.md`.
@@ -387,8 +447,10 @@ items that make the code changes are in `docs/metal-port-notes/SP1-ZS8.md`. The 
   error is on the first Prove after a claim, and that claim is lost. (Found by reading; the kill
   itself is measured. Hand-off ZS6/ZS1: decline at the handshake in that `--version` arm when the
   server is quarantined, and name the quarantine in both messages.) Nothing strips the flag
-  automatically, and nothing should: the kit's `install.sh` is the place to clear it, once ZS6 adds the
-  server to it.
+  automatically, and nothing should: the kit's `install.sh` is the place to clear it, and since ZS6
+  it does (its `place` and check loop cover the worker and both server copies, and
+  `tools/macos-smoke.sh` stops with exit 8 on a quarantined one). The worker-side half (decline at the
+  handshake, name the quarantine) is still open.
 
 ### Shared Macs: the final-wrap queue and the server socket
 

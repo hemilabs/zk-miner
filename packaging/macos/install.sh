@@ -1,7 +1,8 @@
 #!/bin/bash
 # zk-miner macOS beta (Apple Silicon, Metal): installs this kit into ~/.zkminer.
 #
-#   ./install.sh [--prefix DIR] [--no-aot] [--with-groth16] [--warm] [--force]
+#   ./install.sh [--prefix DIR] [--no-aot] [--with-groth16] [--with-sp1-groth16] [--no-sp1] [--warm]
+#                [--force]
 #   ./install.sh --uninstall [--prefix DIR]
 #
 #   --prefix DIR     install into DIR instead of ~/.zkminer (the miner looks for its workers in
@@ -13,9 +14,14 @@
 #                    disk, checked against its pinned SHA-256) instead of at the worker's first warm-up
 #   --warm           afterwards prove one small program with the worker (builds its GPU pipelines;
 #                    needs the risc0-groth16 component, so it implies --with-groth16)
-#   --force          install on a Mac the worker will refuse (less than 12 GiB of RAM)
+#   --with-sp1-groth16  (a kit with SP1, BUILDINFO sp1=yes) download SP1's Groth16 circuit now
+#                    (6.2 GB download, 8.4 GB on disk in ~/.sp1/circuits/groth16, every file checked
+#                    against tools/sp1-groth16.sha256) instead of at the SP1 worker's first warm-up
+#   --no-sp1         do not install the kit's SP1 worker and server (and remove an earlier install's)
+#   --force          install on a Mac the worker will refuse (less than 12 GiB of RAM), and the SP1
+#                    worker on a Mac with less than 24 GiB, which SP1 on Metal does not support
 #   --uninstall      remove what this script installs (not ~/.zkminer/config.toml, keys, caches,
-#                    ~/.zkminer/risc0-segments or the risc0-groth16 component)
+#                    ~/.zkminer/risc0-segments, the risc0-groth16 component or SP1's circuit)
 #
 # What it installs:
 #   <prefix>/zkminer                              the CLI
@@ -23,6 +29,12 @@
 #   <prefix>/provers/metal-aot/                   this Mac's offline Metal archives, only when its GPU
 #                                                 family is one validated on hardware (BUILDINFO) and
 #                                                 the kit has a set for its macOS major version
+#   <prefix>/provers/zkminer-prove-sp1            the SP1 worker, and
+#   <prefix>/provers/sp1-gpu-server-metal         its Metal server, also as
+#   ~/.sp1/bin/sp1-gpu-server-metal               where the worker runs it from: only from a kit with
+#                                                 SP1 (BUILDINFO sp1=yes), on a Mac with 24 GiB of RAM
+#                                                 or more; SP1 on Metal stays off until it is turned
+#                                                 on (ZKMINER_SP1_METAL=1, README.md)
 # Every file is checked against the kit's SHA256SUMS first. The kit is not signed or notarized
 # (beta), so macOS marks a downloaded copy as quarantined; this script removes the
 # com.apple.quarantine attribute from the files it installs, and only from those.
@@ -30,13 +42,15 @@ set -euo pipefail
 
 kit=$(cd "$(dirname "$0")" && pwd)
 prefix=$HOME/.zkminer
-aot=1 groth16=0 warm=0 force=0 uninstall=0
+aot=1 groth16=0 sp1_groth16=0 no_sp1=0 warm=0 force=0 uninstall=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --prefix) prefix=${2:?--prefix needs a directory}; shift ;;
     --prefix=*) prefix=${1#--prefix=} ;;
     --no-aot) aot=0 ;;
     --with-groth16) groth16=1 ;;
+    --with-sp1-groth16) sp1_groth16=1 ;;
+    --no-sp1) no_sp1=1 ;;
     --warm) warm=1; groth16=1 ;;
     --force) force=1 ;;
     --uninstall) uninstall=1 ;;
@@ -46,7 +60,14 @@ while [ $# -gt 0 ]; do
   shift
 done
 # Not created before the checks below: a refused install leaves nothing behind.
-set_prefix() { [ -d "$prefix" ] && prefix=$(cd "$prefix" && pwd); provers=$prefix/provers; worker=$provers/zkminer-prove-risc0-metal; }
+set_prefix() {
+  [ -d "$prefix" ] && prefix=$(cd "$prefix" && pwd)
+  provers=$prefix/provers; worker=$provers/zkminer-prove-risc0-metal
+  sp1_worker=$provers/zkminer-prove-sp1; sp1_server=$provers/sp1-gpu-server-metal
+}
+# The SP1 worker runs its server from here, whatever the prefix (crates/zkminer-prove-sp1/src/
+# warmup.rs server_path), and copies the one beside it here when they differ (bundled_server.rs).
+sp1_bin=$HOME/.sp1/bin/sp1-gpu-server-metal
 set_prefix
 
 say() { printf '%s\n' "$*"; }
@@ -54,10 +75,11 @@ die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 info() { sed -n "s/^$1=//p" "$kit/BUILDINFO"; }
 
 if [ $uninstall = 1 ]; then
-  for f in "$prefix/zkminer" "$worker" "$provers/metal-aot"; do
+  for f in "$prefix/zkminer" "$worker" "$provers/metal-aot" "$sp1_worker" "$sp1_server" "$sp1_bin"; do
     [ -e "$f" ] && rm -rf "$f" && say "removed $f"
   done
   say "Left in place: ~/.zkminer/config.toml and keys, ~/.risc0 (the risc0-groth16 component, 5.8 GB),"
+  say "$HOME/.sp1/circuits (SP1's Groth16 circuit, 8.4 GB, and its stripped copy, 1.5 GB, when installed),"
   say "~/Library/Caches/com.risczero.RISC-Zero.risc0 (compiled GPU pipelines) and ~/.zkminer/risc0-segments"
   say "(temporary proof files; normally empty). Remove them by hand if wanted (the segments only while the miner is stopped)."
   exit 0
@@ -92,6 +114,13 @@ if [ "$mem" -lt $((12 << 30)) ]; then
   [ $force = 1 ] && say "warning: $msg (--force: installing anyway)" || die "$msg (--force installs anyway)"
 fi
 
+if [ $sp1_groth16 = 1 ] && [ "$(info sp1)" != yes ]; then
+  die "--with-sp1-groth16: this kit has no SP1 prover (BUILDINFO sp1=$(info sp1))"
+fi
+if [ $sp1_groth16 = 1 ] && [ $no_sp1 = 1 ]; then
+  die "--with-sp1-groth16 and --no-sp1 contradict each other"
+fi
+
 # --- the kit --------------------------------------------------------------------------------
 say "checking the kit ($(info version), commit $(info commit | cut -c1-12))"
 (cd "$kit" && shasum -a 256 -c --quiet SHA256SUMS) || die "the kit's files do not match its SHA256SUMS: download it again"
@@ -120,6 +149,48 @@ for f in "$prefix/zkminer" "$worker"; do
 done
 say "installed $prefix/zkminer"
 say "installed $worker"
+
+# --- SP1 on Metal ---------------------------------------------------------------------------
+# A kit with SP1 (BUILDINFO sp1=yes) has its worker and Metal server. Installed on a Mac with at
+# least 24 GiB of RAM (PLAN D2: SP1 on Metal refuses 16 GB Macs), and off until the miner is told to
+# use it (ZKMINER_SP1_METAL=1 or [prover] sp1_metal = true; kill switch KS1). The server goes beside
+# the worker (the release layout) and into ~/.sp1/bin, where the worker runs it: placed here with
+# the quarantine flag cleared, so the worker's own copy step finds the same bytes and copies nothing
+# (it would carry the flag over, docs/macos-beta.md). When SP1 is not installed, an earlier
+# install's worker and server are removed from provers/, so the miner never pairs this kit's RISC
+# Zero worker with another kit's SP1 worker.
+sp1_installed=0
+if [ "$(info sp1)" = yes ]; then
+  sp1_skip=
+  if [ $no_sp1 = 1 ]; then
+    sp1_skip="--no-sp1"
+  elif [ "$mem" -lt $((24 << 30)) ]; then
+    if [ $force = 1 ]; then
+      say "warning: this Mac has $((mem >> 30)) GiB of RAM; SP1 on Metal needs a Mac with at least 24 GB and refuses this one (--force: installing it anyway)"
+    else
+      sp1_skip="this Mac has $((mem >> 30)) GiB of RAM, and SP1 on Metal needs at least 24 GB (--force installs it anyway)"
+    fi
+  fi
+  if [ -z "$sp1_skip" ]; then
+    mkdir -p "$(dirname "$sp1_bin")"
+    place "$kit/provers/zkminer-prove-sp1" "$sp1_worker"
+    place "$kit/provers/sp1-gpu-server-metal" "$sp1_server"
+    place "$kit/provers/sp1-gpu-server-metal" "$sp1_bin"
+    for f in "$sp1_worker" "$sp1_server" "$sp1_bin"; do
+      if xattr -p com.apple.quarantine "$f" >/dev/null 2>&1; then die "could not clear com.apple.quarantine on $f"; fi
+      say "installed $f"
+    done
+    sp1_installed=1
+  fi
+else
+  sp1_skip="this kit has no SP1 prover"
+fi
+if [ $sp1_installed = 0 ]; then
+  for f in "$sp1_worker" "$sp1_server"; do
+    [ -e "$f" ] && rm -f "$f" && say "removed $f (an earlier install's SP1 prover)"
+  done
+  [ "$(info sp1)" = yes ] && say "SP1 on Metal not installed: $sp1_skip"
+fi
 
 # --- offline Metal archives -----------------------------------------------------------------
 # tools/install-metal-aot.sh copies only this Mac's family, only a validated one, each file checked
@@ -210,6 +281,18 @@ if [ $groth16 = 1 ]; then
   fi
 fi
 
+# --- SP1's Groth16 circuit ------------------------------------------------------------------
+# tools/sp1-groth16.sh installs it the way the SP1 worker's warm-up does (same lock, staging and
+# marker), so either can come first; it installs only files that match tools/sp1-groth16.sha256.
+if [ $sp1_groth16 = 1 ]; then
+  if [ $sp1_installed = 1 ]; then
+    bash "$kit/tools/sp1-groth16.sh" install "$(info sp1_circuit_version)" "$(info sp1_groth16_url)" "$kit/tools/sp1-groth16.sha256" \
+      || die "SP1's Groth16 circuit was not installed (the reason is above; the rest of the kit is installed)"
+  else
+    say "--with-sp1-groth16: SP1 is not installed on this Mac ($sp1_skip), so its circuit is not downloaded"
+  fi
+fi
+
 # --- warm-up --------------------------------------------------------------------------------
 if [ $warm = 1 ]; then
   say "warming the GPU pipelines (BENCH_ONLY=fibonacci $worker --benchmark)"
@@ -237,5 +320,11 @@ else
   say "  $prefix/zkminer benchmark      # its first run downloads the risc0-groth16 component (2.4 GB)"
 fi
 say "  $prefix/zkminer run"
+if [ $sp1_installed = 1 ]; then
+  say "SP1 on Metal is installed and OFF (the release default): RISC Zero jobs only. To try SP1 jobs on"
+  say "  this Mac's GPU too, set ZKMINER_SP1_METAL=1 for zkminer, or [prover] sp1_metal = true in"
+  say "  ~/.zkminer/config.toml. The SP1 worker's first warm-up downloads SP1's Groth16 circuit (6.2 GB)"
+  say "  unless ./install.sh --with-sp1-groth16 already did. See SP1 on Metal in README.md."
+fi
 say "Neither binary has --version: this kit's version and commit are in $kit/BUILDINFO."
 say "See README.md in this kit (memory tiers, first start, Gatekeeper, uninstall)."
