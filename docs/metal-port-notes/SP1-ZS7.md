@@ -148,7 +148,9 @@ deleted my own targets (`target/sp1`, `target/sp1-server`, `target/go-cache`).
 2. **First run with SP1 on**: `workflow_dispatch` of build-macos.yml with `sp1: on` (before step 1,
    with `sp1_ref: <the pushed zkminer/metal commit>`). Check in the log: the guests verify (bit-identical
    rebuild), each `macos-disk.sh` line (the runner's real peak; the derived figure is about 5 GB at
-   the server build, fix round 1), that `~/.rustup/toolchains` holds no `stable-*` afterwards, the unit tests' memory on 14 GB, and the job's time on 5 cores. Record them
+   the server build, fix round 1), that `~/.rustup/toolchains` holds no `stable-*` afterwards, the unit tests' memory on 14 GB, the job's time on 5 cores, and that the server step passes with the
+   runner's minimal 1.97.1 (no rust-src; fix round 2). Then one proof with that kit's 1.97.1 server
+   on a 24 GB+ Mac (`stark_secs`, against the W3b gate's 1.100.0 server). Record them
    in this note.
 3. Then decide `ZKMINER_MACOS_SP1` (`on` makes push, PR and tag releases build the kit with SP1). D5
    still governs the kit's default.
@@ -207,12 +209,56 @@ Hand-offs of this round:
   `test-macos-sp1.sh`, `macos-go.sh`, `test-workflow-expressions.py`, `docs/ci-macos.md`, this
   note). No shared file.
 
+## Fix round 2
+
+**Merge first:** `sp1-metal-int` had moved to `a6c34aa` (Merge ZS9: the SP1 worker's server
+lifecycle, `main.rs`, `server_lifecycle.rs`, `docs/macos-beta.md`, `SP1-ZS9.md`). It was merged
+into `sp1int/ZS7` (`git merge --no-ff`, no conflict; ZS9 touches no CI file) before the fixes.
+
+Reviewer findings: 2 major (the same one from two reviewers), 7 minor.
+
+| Finding | Fix |
+|---|---|
+| **major** (two reviewers): `test-macos-sp1.sh` failed whenever `TMPDIR` ends in `/`, macOS's default (`/var/folders/.../T/`), so the sp1 job's "hemilabs/sp1" step and the `lint-workflows.sh` gate failed in a default shell. `mktemp -d "$TMPDIR/..."` kept the `//`, and `macos-sp1.sh source` writes `SP1_DIR` canonical (`cd && pwd`). There since round 0; round 1's runs passed only because `ci-env.sh` set a TMPDIR without the slash | The test's dir is canonical: `T=$(cd "$(mktemp -d ...)" && pwd)`. The test then runs itself once more with `TMPDIR=$T/slash/` and counts that as one case (it must pass in full). Checked: under this session's default `TMPDIR=/var/folders/rf/.../T/` the test gives **37/37** (the nested run 36/36); the old `T=` line in a copy of the new test fails 2 cases under that TMPDIR (the reviewers' `GITHUB_ENV: SP1_DIR=...//co` case, and the nested run). `lint-workflows.sh` under the default TMPDIR: rc 0. The other scripts the sp1 job runs that put dirs under TMPDIR were run once under the default TMPDIR too (`r2/`): `assemble-macos.sh` (the RISC Zero kit of this commit, rc 0), `macos-sp1.sh kit` (rc 0), `macos-sp1.sh kit-tests` (rc 0: 21/21, 43/43). |
+| The toolchain guard was only in `build-server` | `guarded()` in `macos-sp1.sh`: `build-worker`, `unit-tests`, `build-server`, `kit` (its `assemble-macos.sh` call) and `kit-tests` (its `test-macos-kit-sp1.sh` call) all fail, and uninstall it again, when rustup's toolchain list grew during the step. New tests: `build-worker` with a stand-in make that installs `stable` fails and uninstalls it; `build-worker` runs make with the pinned Rust. |
+| `build-server` probed `RUSTUP_TOOLCHAIN=$ch rustc -V` before checking that the channel is non-empty | `need_channel` (sets `ch` or dies: "no channel in .../rust-toolchain.toml") runs before the probe, in `mk` and in `guarded`. `MACOS_SP1_TOOLCHAIN_TOML` stands in for the file in the test. New test: a `rust-toolchain.toml` with no channel fails `build-server` before rustc or make runs. |
+| Local and CI kits built the server with different Rust (1.100.0 local, 1.97.1 CI) | **`Makefile.mac` (shared, additive):** `SP1_SERVER_RUST ?=` this repository's `rust-toolchain.toml` channel; `mac-build-sp1-server` fails if it is empty, exports it as `RUSTUP_TOOLCHAIN` after the env scripts, prints its `rustc -V` in the build line, and `SP1_SERVER_RUST=stable` gives the old behaviour back. `macos-sp1.sh`'s `mk` passes `SP1_SERVER_RUST=$ch` as well. Checked with the real recipe and a stand-in `cargo` first on PATH (`ENV_SH=/nonexistent`, the local-run SP1 tree, `r2-make/make.log`): cargo ran with `RUSTUP_TOOLCHAIN=1.97.1` and `rustc 1.97.1 (8bab26f4f 2026-07-14)`; with `SP1_SERVER_RUST=` the recipe stops with "no channel". A real build through this recipe with 1.97.1 was round 1's (`r1-server/build.log`, the same `RUSTUP_TOOLCHAIN`, then exported by `macos-sp1.sh`). **Still not done: no proof has run with a 1.97.1 server** (CI never proves; every W3 gate figure is a 1.100.0 server's). From this commit on, a local kit's server is a 1.97.1 build, so the next owner or ZS10 RC proof measures it; that is the owner step below. |
+| The runner's unit-test memory (about 8 GB RSS in ZS5) on 14 GB/5 cores, the bit-identical guest rebuild, the real disk peak (about 5 GB, derived) | Unchanged: assumed, and Owner step 2 (the first `sp1: on` run) records them. Not measured here either: the data volume had 32-37 GiB free this round, under the 40 GiB build rule, and I have no stale target of my own big enough to free it. |
+| The rust-src component: this Mac's 1.97.1 has it, the runner's (`--profile minimal` + rustfmt + clippy) does not | Not tested by a build without it (I cannot remove a component of the shared toolchain here). Searched again: no `build.rs` in the SP1 tree or in this repository mentions `rust-src`, `build-std`, `llvm-tools` or `rustc-dev`. Assumed, and part of Owner step 2 (the server step passing on the runner shows it). |
+| The sp1 job's own cache key saves a second ~1 GB archive in the 10 GB Actions cache | Documented in `docs/ci-macos.md` (step 2 of the sp1 job): the cost, when it happens (either lock changes, SP1 on), and that LRU eviction can push out the build job's entry sooner. No change to the keys. |
+| The note said `sp1-metal-int` had not moved | Merged (above). |
+
+**Process slip this round:** my first check of the `Makefile.mac` recipe with a stand-in `cargo` ran
+with the default `ENV_SH`. `env.sh` put the real cargo back first on PATH, and a real server build ran
+for about 2 minutes outside `gpu-run`, with memguard running, until the command's timeout stopped it.
+I deleted its partial target (2.8 GB in `scratch/sp1/W4/ZS7/r2-make/target`) at once and reran the
+check with `ENV_SH=/nonexistent`. No other heavy SP1 process was running at the time (checked with
+`pgrep`).
+
+Tests and gates of this round (logs in `scratch/sp1/W4/ZS7/r2/`, under the default
+`TMPDIR=/var/folders/rf/.../T/`): `lint-workflows.sh` rc 0 (actionlint 1.7.12 with shellcheck 0.11.0 clean,
+test-workflow-expressions 1865/1865, test-sp1-fork-check 172/172, test-macos-sp1 **37/37**);
+`shellcheck -S warning` on `macos-sp1.sh` and `test-macos-sp1.sh` clean; `assemble-macos.sh` (the RISC
+Zero kit of `05677c5`, `ASSEMBLE_SKIP_BUILD=1`), `macos-sp1.sh kit` and `kit-tests` rc 0 (`check-macos-kit.py` ok, `test-check-macos-kit.sh` 21/21, `test-macos-kit-sp1.sh` 43/43 with 6a skipped), the 1.97.1 server and worker of round 1.
+The worker, unit-test and server builds were not rerun (disk; their commands are unchanged apart
+from the guard, which the stand-in tests cover). Linux/Windows: no Rust, workflow or Linux/Windows
+script changed; `Makefile.mac` is macOS-only.
+
+Hand-offs of this round:
+- **ZS10 / owner:** the first proof with a 1.97.1 server (any local kit from this commit on, or a CI
+  kit from an `sp1: on` run): `stark_secs` of zkop-mix(3202) at the 24 GB tier, to compare with the
+  W3b gate's 23.547 s (a 1.100.0 server).
+- **Merge:** shared file `Makefile.mac` (round 2: `SP1_SERVER_RUST`, 3 lines at the SP1 variables, 3
+  in `mac-build-sp1-server`, 1 word in the header's override list; round 0: 2 lines in
+  `mac-test-sp1`). Everything else this round is CI files and docs (`macos-sp1.sh`,
+  `test-macos-sp1.sh`, `docs/ci-macos.md`, this note).
+
 ## How to rerun
 
 ```bash
 cd /Users/user/zkminer/zk-miner-wt-sp1-ZS7
-S=/Users/user/zkminer/scratch/sp1/W4/ZS7; L=$S/local-run; export TMPDIR=$S/tmp
-PATH=~/zkminer/bin:$PATH scripts/ci/lint-workflows.sh
+S=/Users/user/zkminer/scratch/sp1/W4/ZS7; L=$S/local-run
+PATH=~/zkminer/bin:$PATH scripts/ci/lint-workflows.sh    # any TMPDIR, with or without a trailing / (fix round 2)
 source $L/ci-env.sh            # the sp1 job's env; SP1_DIR from: SP1_GIT_URL=file://<sp1 mirror> scripts/ci/macos-sp1.sh source $L/sp1 <rev>
 ~/zkminer/bin/gpu-run --light -- scripts/ci/macos-sp1.sh build-worker
 ~/zkminer/bin/gpu-run --huge --wait 300 -- scripts/ci/macos-sp1.sh unit-tests
