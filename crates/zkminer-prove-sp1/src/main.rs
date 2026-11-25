@@ -394,6 +394,8 @@ mod macos_procs;
 mod metal_device;
 #[cfg(target_os = "linux")]
 mod runner;
+#[cfg(target_os = "macos")]
+mod server_lifecycle;
 mod warmup;
 #[cfg(windows)]
 mod windows_job;
@@ -502,6 +504,11 @@ fn main() {
     // on the worker's whole group (it, sp1-gpu-server-metal and its Groth16 helper), and the exit
     // when the dispatcher is gone: there is no cgroup and no PR_SET_PDEATHSIG here. Not watching the
     // parent under `--benchmark`, which runs from a shell that may exit.
+    //
+    // ZS9: and first, while this process has one thread, have the server it starts create its
+    // Metal pipeline states in the background from its first device use (`server_lifecycle`).
+    #[cfg(target_os = "macos")]
+    server_lifecycle::apply_server_prewarm_env();
     #[cfg(target_os = "macos")]
     macos_procs::start_guard(!args.iter().any(|a| a == "--benchmark"));
 
@@ -730,6 +737,160 @@ fn build_prover(
                 .unwrap_or_else(|| "default".to_string()),
         )
     })
+}
+
+/// The background start of the handshake (macOS, ZS9; `server_lifecycle`): the server, then the
+/// embedded Fibonacci guest's key set up and destroyed again ([`probe_server`]), which builds the
+/// server's prover (its sizing, the tier settings it reads at its first `Setup`, its trace buffers)
+/// and creates the pipeline states that setup needs, beside the ones `SP1_METAL_PREWARM` creates.
+/// No requester's guest has a part in it.
+///
+/// A server whose device has failed is ended at once (SEC1 S6: it would keep every block it frees
+/// and fail every job); the first command that needs a server then starts a fresh one. Any other
+/// setup error (on a Mac below the 24 GB tier, the server's clean refusal) is left to that command,
+/// which reports it as it always has.
+#[cfg(target_os = "macos")]
+fn prewarm_server(
+    cuda_device_id: Option<u32>,
+    given_up: &std::sync::atomic::AtomicBool,
+) -> Option<sp1_sdk::blocking::CudaProver> {
+    use std::sync::atomic::Ordering;
+    let started = Instant::now();
+    let prover = match build_prover(cuda_device_id) {
+        Ok(prover) => prover,
+        Err(message) if given_up.load(Ordering::SeqCst) => {
+            tracing::info!("SP1 server prewarm given up on while its server started ({message})");
+            return None;
+        }
+        Err(message) => {
+            tracing::warn!("SP1 server prewarm: no server ({message})");
+            return None;
+        }
+    };
+    let up = started.elapsed();
+    let probe = probe_server(&prover);
+    // Given up on (`Prewarm::abandon`): its server was ended under it, which is no failure. What
+    // it built is discarded by the caller.
+    if given_up.load(Ordering::SeqCst) {
+        return Some(prover);
+    }
+    match probe {
+        ServerProbe::Healthy => {
+            tracing::info!(
+                "SP1 server prewarm: server up in {:.1}s, prover built and a key set up in {:.1}s",
+                up.as_secs_f64(),
+                (started.elapsed() - up).as_secs_f64()
+            );
+            Some(prover)
+        }
+        ServerProbe::DeviceFailed(found) => {
+            tracing::error!(
+                "SP1 server prewarm: the server's Metal device failed ({found}); ending that server"
+            );
+            let servers = server_lifecycle::server_processes(macos_procs::SERVER_NAME_PREFIX);
+            drop_on_runtime(prover);
+            server_lifecycle::end_processes(&servers, server_lifecycle::RETIRE_WAIT);
+            None
+        }
+        ServerProbe::Other(text) => {
+            tracing::warn!("SP1 server prewarm: the server is up but its setup failed: {text}");
+            Some(prover)
+        }
+    }
+}
+
+/// Start the background prewarm ([`prewarm_server`]) if this worker should have one now (macOS,
+/// ZS9): a persistent, proving worker with the prewarm on, no server and no prewarm pending, and
+/// a host that has the prewarmed server's footprint available beyond the reserve, read now
+/// (`server_lifecycle::prewarm_fits`). `when` is logged; a skip is logged at info when `loud`
+/// (the handshake, after a warm-up) and at debug otherwise (every `Execute`).
+#[cfg(target_os = "macos")]
+fn start_prewarm(
+    held: &ServerHolders,
+    prewarm: &mut server_lifecycle::Prewarm<sp1_sdk::blocking::CudaProver>,
+    lifecycle: server_lifecycle::Lifecycle,
+    cuda_device_id: Option<u32>,
+    when: &str,
+    loud: bool,
+) {
+    if prewarm.is_pending()
+        || held.prover.is_some()
+        || !held.pk_cache.is_empty()
+        || !held.benchmark_keys.is_empty()
+        || !server_lifecycle::prewarm_at_handshake(
+            lifecycle,
+            server_lifecycle::prewarm_enabled(),
+            sp1_measure_only(),
+        )
+    {
+        return;
+    }
+    match server_lifecycle::prewarm_fits(server_lifecycle::available_bytes()) {
+        Ok(available) => {
+            tracing::info!(
+                "SP1 server prewarm ({when}): starting the server in the background ({:.1} GiB \
+                 available)",
+                available as f64 / (1u64 << 30) as f64
+            );
+            prewarm.start(
+                move |given_up| prewarm_server(cuda_device_id, given_up),
+                drop_on_runtime::<sp1_sdk::blocking::CudaProver>,
+                end_server_processes,
+            );
+        }
+        Err(why) if loud => tracing::info!(
+            "SP1 server prewarm ({when}) skipped: {why}; the server starts with the first job"
+        ),
+        Err(why) => tracing::debug!("SP1 server prewarm ({when}) skipped: {why}"),
+    }
+}
+
+/// End every server process of this worker (and its Groth16 helper) and wait until they are gone:
+/// how an abandoned prewarm's server is ended (macOS, ZS9). Only called while no client in `held`
+/// exists (a prewarm is started only then, and taken before one is built).
+#[cfg(target_os = "macos")]
+fn end_server_processes() {
+    let servers = server_lifecycle::server_processes(macos_procs::SERVER_NAME_PREFIX);
+    if !servers.is_empty() {
+        let left = server_lifecycle::end_processes(&servers, server_lifecycle::RETIRE_WAIT);
+        if !left.is_empty() {
+            let pids: Vec<i32> = left.iter().map(|p| p.pid).collect();
+            tracing::warn!(
+                "prewarmed sp1-gpu-server {pids:?} still exiting (stuck in the kernel?)"
+            );
+        }
+    }
+}
+
+/// End this worker's server between jobs (macOS, ZS9): drop everything that holds the client (the
+/// prover and every key), which makes the SDK SIGKILL `sp1-gpu-server-metal`, then end its Groth16
+/// helper if one is left and wait until both have finished exiting, so the next server never runs
+/// beside this one and no client reaches it while it dies. Never during a proof. `why` is logged.
+///
+/// Not for a server whose device failed during a job: the worker ends then (`server_error`).
+#[cfg(target_os = "macos")]
+fn retire_server(held: &mut ServerHolders, why: &str) {
+    if held.prover.is_none() && held.pk_cache.is_empty() && held.benchmark_keys.is_empty() {
+        return;
+    }
+    let servers = server_lifecycle::server_processes(macos_procs::SERVER_NAME_PREFIX);
+    let started = Instant::now();
+    drop(std::mem::replace(held, ServerHolders::new()));
+    let left = server_lifecycle::end_processes(&servers, server_lifecycle::RETIRE_WAIT);
+    if left.is_empty() {
+        tracing::info!(
+            "ended sp1-gpu-server ({why}): {} process(es) gone in {:.2}s",
+            servers.len(),
+            started.elapsed().as_secs_f64()
+        );
+    } else {
+        let pids: Vec<i32> = left.iter().map(|p| p.pid).collect();
+        tracing::warn!(
+            "ended sp1-gpu-server ({why}), but {pids:?} still exiting after {:?} (stuck in the \
+             kernel?): the next server may start beside it",
+            server_lifecycle::RETIRE_WAIT
+        );
+    }
 }
 
 /// Workers that run requester guests are confined. Before the first command that runs one or reaches
@@ -2058,6 +2219,13 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
     // fresh GPU-resident key per proof (the old code mem::forget'd the key each time). VRAM is now
     // bounded to O(unique ELFs) instead of O(proofs).
     let mut held = ServerHolders::new();
+    // macOS (ZS9): when the server runs (persistent or per job), and the server the handshake
+    // starts in the background. See `server_lifecycle`.
+    #[cfg(target_os = "macos")]
+    let lifecycle = server_lifecycle::lifecycle();
+    #[cfg(target_os = "macos")]
+    let mut prewarm: server_lifecycle::Prewarm<sp1_sdk::blocking::CudaProver> =
+        server_lifecycle::Prewarm::idle();
     // Lazy CPU prover used ONLY for the pre-claim EXECUTE (cycle-measurement) path. SP1 execution is
     // pure CPU emulation, so measuring on a `CpuProver` yields the identical cycle count the CUDA
     // prover would while never spinning up `sp1-gpu-server` — keeping the sizing path as cheap as
@@ -2255,10 +2423,21 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
         ($p:expr) => {
             match $p {
                 Some(ref mut p) => Ok(p),
-                None => match build_prover(cuda_device_id) {
-                    Ok(built) => Ok($p.insert(built)),
-                    Err(msg) => Err(msg),
-                },
+                None => {
+                    // macOS (ZS9): the server the handshake started in the background, waited
+                    // for; a fresh start only if it gave none.
+                    #[cfg(target_os = "macos")]
+                    let built = match prewarm.take() {
+                        Some(prewarmed) => Ok(prewarmed),
+                        None => build_prover(cuda_device_id),
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let built = build_prover(cuda_device_id);
+                    match built {
+                        Ok(built) => Ok($p.insert(built)),
+                        Err(msg) => Err(msg),
+                    }
+                }
             }
         };
     }
@@ -2312,6 +2491,18 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                     worker_version: WORKER_VERSION.to_string(),
                 };
                 write_message(&mut stdout, &resp)?;
+                // macOS (ZS9): the handshake passed (the kill switch and the Mac checks of
+                // `sp1_usability`), so start the server in the background now: the first job then
+                // finds it running, its prover built and its pipeline states made.
+                #[cfg(target_os = "macos")]
+                start_prewarm(
+                    &held,
+                    &mut prewarm,
+                    lifecycle,
+                    cuda_device_id,
+                    "after the handshake",
+                    true,
+                );
             }
 
             WorkerCommand::Capabilities => {
@@ -2395,6 +2586,11 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                         if let Some(lost) = run.server_lost {
                             server_lost = Some(lost);
                             break;
+                        }
+                        // macOS (ZS9): a per-job worker ends its server after each job.
+                        #[cfg(target_os = "macos")]
+                        if server_lifecycle::retire_after_job(lifecycle) {
+                            retire_server(&mut held, "per-job lifecycle, after a benchmark");
                         }
                     }
                     Err(message) => {
@@ -2549,6 +2745,11 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                         write_message(&mut stdout, &resp)?;
                     }
                 }
+                // macOS (ZS9): a per-job worker ends its server after each job, once answered.
+                #[cfg(target_os = "macos")]
+                if server_lifecycle::retire_after_job(lifecycle) {
+                    retire_server(&mut held, "per-job lifecycle, after a proof");
+                }
             }
 
             WorkerCommand::Cancel { request_id } => {
@@ -2587,6 +2788,21 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 // A worker that proves starts its server before it confines itself (which takes
                 // `connect` away); one that only measures keeps no socket at all.
                 let keep_server = !sp1_measure_only();
+                // macOS (ZS9): not confined, so it needs no server first, and it neither starts
+                // one nor waits for the prewarm (a CPU command must not wait for a GPU setup). A
+                // persistent worker with no server prewarms in the background instead, if it fits.
+                #[cfg(target_os = "macos")]
+                let keep_server = keep_server && {
+                    start_prewarm(
+                        &held,
+                        &mut prewarm,
+                        lifecycle,
+                        cuda_device_id,
+                        "beside a CPU command",
+                        false,
+                    );
+                    false
+                };
                 if keep_server {
                     if let Err(message) = get_prover!(held.prover) {
                         tracing::error!("{message}");
@@ -2711,6 +2927,21 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 // A worker that proves starts its server before it confines itself (which takes
                 // `connect` away); one that only measures keeps no socket at all.
                 let keep_server = !sp1_measure_only();
+                // macOS (ZS9): not confined, so it needs no server first, and it neither starts
+                // one nor waits for the prewarm (a CPU command must not wait for a GPU setup). A
+                // persistent worker with no server prewarms in the background instead, if it fits.
+                #[cfg(target_os = "macos")]
+                let keep_server = keep_server && {
+                    start_prewarm(
+                        &held,
+                        &mut prewarm,
+                        lifecycle,
+                        cuda_device_id,
+                        "beside a CPU command",
+                        false,
+                    );
+                    false
+                };
                 if keep_server {
                     if let Err(message) = get_prover!(held.prover) {
                         tracing::error!("{message}");
@@ -2798,6 +3029,15 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
             }
 
             WorkerCommand::Warmup { request_id } => {
+                // macOS (ZS9): the circuit preparation below (12-14 GiB at peak on a host that
+                // has not built the stripped circuit yet) never runs beside a server (8.1 GiB
+                // prewarmed, 5.1 GiB after a job): a prewarm in flight is ended without waiting for
+                // its setup, and a held server is retired. Both are prewarmed again after.
+                #[cfg(target_os = "macos")]
+                {
+                    prewarm.abandon("before the warm-up's circuit preparation");
+                    retire_server(&mut held, "before the warm-up's circuit preparation");
+                }
                 // Outside any proof's watchdog: the artifact download alone can take minutes.
                 tracing::info!("warming up: Groth16 circuit artifacts and helper setup");
                 let resp = match warmup::warm_up(&mut |status, done_bytes, total_bytes| {
@@ -2830,6 +3070,15 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                     }
                 };
                 write_message(&mut stdout, &resp)?;
+                #[cfg(target_os = "macos")]
+                start_prewarm(
+                    &held,
+                    &mut prewarm,
+                    lifecycle,
+                    cuda_device_id,
+                    "after the warm-up",
+                    true,
+                );
             }
 
             WorkerCommand::Shutdown => {
@@ -2839,6 +3088,11 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
         }
     }
 
+    // macOS (ZS9): a server still starting in the background is ended without waiting for its
+    // setup (the dispatcher's shutdown waits 5 s before it kills the group). An error return
+    // above ends it the same way, when `prewarm` is dropped.
+    #[cfg(target_os = "macos")]
+    prewarm.abandon("the worker is exiting");
     // `held` is dropped on the way out, which releases the GPU, and ends the server: without that,
     // a clean exit would leave it running, holding ~18.6 GB of VRAM. After a lost connection too,
     // as a server can close its connection and live on.
@@ -3965,6 +4219,185 @@ mod orphan_exit_tests {
             let gpu = body.find("get_prover!(").expect(arm);
             assert!(gpu < confine, "{arm}");
         }
+    }
+}
+
+/// ZS9 (SP1 Metal port): the server lifecycle is wired where `server_lifecycle` says it is.
+#[cfg(all(test, target_os = "macos"))]
+mod macos_zs9_tests {
+    /// The body of `fn <name>(` up to the next top-level item.
+    fn body_of<'a>(source: &'a str, name: &str) -> &'a str {
+        let body = source
+            .split_once(&format!("\nfn {name}("))
+            .unwrap_or_else(|| panic!("no fn {name}"))
+            .1;
+        &body[..body.find("\n}\n").unwrap()]
+    }
+
+    /// The text of the worker loop's arm `arm`, up to the next arm.
+    fn arm_of<'a>(worker_loop: &'a str, arm: &str) -> &'a str {
+        let body = worker_loop
+            .split_once(arm)
+            .unwrap_or_else(|| panic!("no arm {arm}"))
+            .1;
+        &body[..body
+            .find("\n            WorkerCommand::")
+            .unwrap_or(body.len())]
+    }
+
+    fn worker_loop() -> &'static str {
+        body_of(include_str!("main.rs"), "run_worker_loop")
+    }
+
+    fn before(text: &str, first: &str, second: &str) -> bool {
+        match (text.find(first), text.find(second)) {
+            (Some(a), Some(b)) => a < b,
+            _ => false,
+        }
+    }
+
+    /// The server's prewarm variable is set while `main` has one thread, before the guard's.
+    #[test]
+    fn the_prewarm_variable_is_set_before_any_thread() {
+        let main_fn = body_of(include_str!("main.rs"), "main");
+        assert!(before(
+            main_fn,
+            "server_lifecycle::apply_server_prewarm_env()",
+            "macos_procs::start_guard("
+        ));
+    }
+
+    /// The background start comes after the handshake's answer, which a declined worker (the kill
+    /// switch, an unsupported Mac) never reaches, and only as the lifecycle allows.
+    #[test]
+    fn the_handshake_starts_the_prewarm_only_after_it_passed() {
+        let hello = arm_of(worker_loop(), "WorkerCommand::Hello {");
+        assert!(before(hello, "sp1_usability()", "WorkerResponse::HelloAck"));
+        assert!(before(hello, "return Ok(());", "WorkerResponse::HelloAck"));
+        assert!(before(hello, "WorkerResponse::HelloAck", "start_prewarm("));
+        // Only as the lifecycle and the knob allow, never in a measuring worker, and only into
+        // the memory available then.
+        let start = body_of(include_str!("main.rs"), "start_prewarm");
+        assert!(before(start, "prewarm_at_handshake(", "prewarm.start("));
+        assert!(start.contains("sp1_measure_only()"));
+        assert!(before(
+            start,
+            "prewarm_fits(server_lifecycle::available_bytes())",
+            "prewarm.start("
+        ));
+        // Never beside a client of `held` (so ending an abandoned prewarm's servers ends no other).
+        assert!(before(start, "held.prover.is_some()", "prewarm.start("));
+        assert!(before(start, "held.pk_cache.is_empty()", "prewarm.start("));
+    }
+
+    /// A command that needs the server takes the prewarmed one before it would start another.
+    #[test]
+    fn a_command_takes_the_prewarmed_server_first() {
+        let lp = worker_loop();
+        let mac = lp.split_once("macro_rules! get_prover").unwrap().1;
+        assert!(before(
+            mac,
+            "prewarm.take()",
+            "build_prover(cuda_device_id)"
+        ));
+    }
+
+    /// A per-job worker ends its server after each proof and benchmark, once answered. The CPU-only
+    /// commands neither start a server nor wait for the prewarm (they may start one in the
+    /// background).
+    #[test]
+    fn a_per_job_worker_ends_its_server_after_each_job() {
+        let lp = worker_loop();
+        let prove = arm_of(lp, "WorkerCommand::Prove {");
+        let retire = prove
+            .rfind("retire_server(&mut held")
+            .expect("Prove retires");
+        assert!(prove.rfind("write_message(").unwrap() < retire);
+        assert!(prove.find("run_proof(").unwrap() < retire);
+        assert!(prove[..retire].contains("retire_after_job(lifecycle)"));
+        let bench = arm_of(lp, "WorkerCommand::Benchmark {");
+        assert!(before(bench, "BenchmarkResult", "retire_server(&mut held"));
+        assert!(before(
+            bench,
+            "server_lost = Some(lost);",
+            "retire_server(&mut held"
+        ));
+        for arm in ["WorkerCommand::Execute {", "WorkerCommand::ProgramId {"] {
+            let body = arm_of(lp, arm);
+            let mac = body
+                .split_once("let keep_server = keep_server && {")
+                .unwrap_or_else(|| panic!("{arm}: no macOS keep_server"))
+                .1;
+            let mac = &mac[..mac.find("};").unwrap()];
+            assert!(mac.contains("start_prewarm("), "{arm}");
+            assert!(mac.trim_end().ends_with("false"), "{arm}");
+            assert!(
+                before(body, "keep_server && {", "if keep_server {"),
+                "{arm}"
+            );
+        }
+    }
+
+    /// The Warmup's circuit preparation never runs beside a server: a prewarm in flight is ended
+    /// and a held server retired before it, and the server is prewarmed again after it. The exit
+    /// ends a prewarm without waiting for its setup.
+    #[test]
+    fn the_warmup_runs_without_a_server_and_the_exit_ends_the_prewarm() {
+        let lp = worker_loop();
+        let warmup = lp
+            .split_once("WorkerCommand::Warmup { request_id } => {")
+            .unwrap()
+            .1;
+        let warmup = &warmup[..warmup.find("WorkerCommand::Shutdown").unwrap()];
+        assert!(before(warmup, "prewarm.abandon(", "warmup::warm_up("));
+        assert!(before(
+            warmup,
+            "retire_server(&mut held",
+            "warmup::warm_up("
+        ));
+        assert!(before(warmup, "warmup::warm_up(", "start_prewarm("));
+        let tail = &lp[lp
+            .rfind("prewarm.abandon(\"the worker is exiting\")")
+            .unwrap()..];
+        assert!(tail.contains("match server_lost"));
+        assert!(!lp.contains("adopt_prewarm"));
+    }
+
+    /// A retirement reads the server processes before it ends them, and waits for them after.
+    #[test]
+    fn a_retirement_waits_for_the_servers_it_ends() {
+        let retire = body_of(include_str!("main.rs"), "retire_server");
+        assert!(before(
+            retire,
+            "server_processes(",
+            "std::mem::replace(held"
+        ));
+        assert!(before(retire, "std::mem::replace(held", "end_processes("));
+    }
+
+    /// SEC1 S6: a server whose device failed at the prewarm's setup is ended, never kept.
+    #[test]
+    fn the_prewarm_never_keeps_a_server_whose_device_failed() {
+        let prewarm = body_of(include_str!("main.rs"), "prewarm_server");
+        let failed = prewarm
+            .split_once("ServerProbe::DeviceFailed(found) => {")
+            .unwrap()
+            .1;
+        let failed = &failed[..failed.find("ServerProbe::Other").unwrap()];
+        assert!(failed.contains("drop_on_runtime(prover)"));
+        assert!(failed.contains("end_processes("));
+        assert!(failed.contains("\n            None\n"));
+    }
+
+    /// The vkey binding is unchanged: checked against the job's programId before the proof.
+    #[test]
+    fn the_vkey_is_still_bound_to_the_program_id_before_proving() {
+        let run = body_of(include_str!("main.rs"), "run_proof");
+        assert!(before(
+            run,
+            "vkey_matches_program_id(&vk_hash, &pid)",
+            ".prove(pk, stdin)"
+        ));
     }
 }
 
