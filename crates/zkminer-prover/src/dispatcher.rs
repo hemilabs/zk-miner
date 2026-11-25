@@ -3448,6 +3448,23 @@ impl WorkerPool {
             if let Some(name) = crate::discovery::sp1_server_name(gpu_tag) {
                 env.insert(SP1_GPU_SERVER_NAME_ENV.into(), name.into());
             }
+            // ZS3d: where the worker writes its runtime-adaptation level, which
+            // `backend_fits_for_claim` reads (no SP1 claim while it is paused) and a respawned
+            // worker of the same slot inherits.
+            let slot = format!(
+                "{gpu_tag}-{}",
+                device_index.map_or("x".to_string(), |d| d.to_string())
+            );
+            env.insert(
+                crate::sp1_metal_adapt::STATE_FILE_ENV.into(),
+                crate::sp1_metal_state::state_file(
+                    &std::env::temp_dir(),
+                    std::process::id(),
+                    &slot,
+                )
+                .to_string_lossy()
+                .into_owned(),
+            );
         }
         // SP1 on Metal's kill switch (SP1 Metal port KS1): every SP1 worker started on a Mac, on the
         // GPU or as the generic entry, is told the miner's resolved value (environment, config,
@@ -7980,6 +7997,15 @@ impl WorkerPool {
         outstanding: usize,
         max_concurrent: usize,
     ) -> bool {
+        // SP1 on Metal (ZS3d): a worker that has paused for memory refuses every SP1 job until
+        // memory returns, so none is claimed meanwhile (its state file; fails open).
+        #[cfg(target_os = "macos")]
+        if backend == "sp1" {
+            if let Some(why) = crate::sp1_metal_state::paused_now() {
+                tracing::debug!("not claiming an SP1 job: {why}");
+                return false;
+            }
+        }
         let (Some(available), Some(total)) = (
             crate::memory::mem_available_bytes(),
             crate::memory::mem_total_bytes(),
@@ -14166,6 +14192,24 @@ mod tests {
             let risc0 = WorkerPool::gpu_env("risc0", tag, pci, dev);
             assert!(!risc0.contains_key(key), "{tag}: {risc0:?}");
         }
+    }
+
+    /// ZS3d: a Mac's SP1 Metal worker is handed its state file, under this dispatcher's pid and
+    /// its slot; risc0 and the generic entry are not, and nothing is set off macOS.
+    #[test]
+    fn gpu_env_hands_the_sp1_metal_worker_its_state_file() {
+        let key = crate::sp1_metal_adapt::STATE_FILE_ENV;
+        let sp1 = WorkerPool::gpu_env("sp1", "metal", Some("apple-gpu0"), Some(0));
+        let want = cfg!(target_os = "macos").then(|| {
+            crate::sp1_metal_state::state_file(&std::env::temp_dir(), std::process::id(), "metal-0")
+                .to_string_lossy()
+                .into_owned()
+        });
+        assert_eq!(sp1.get(key), want.as_ref(), "{sp1:?}");
+        assert!(
+            !WorkerPool::gpu_env("risc0", "metal", Some("apple-gpu0"), Some(0)).contains_key(key)
+        );
+        assert!(!WorkerPool::gpu_env("sp1", "generic", None, None).contains_key(key));
     }
 
     #[test]
