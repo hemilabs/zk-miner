@@ -225,11 +225,13 @@ on. RISC Zero on Metal is not affected by the switch. The first of these that is
 - **First start.** This kit has no offline GPU pipeline archives for SP1. The SP1 server compiles its
   GPU pipelines at its first start: about 30 s on an M5 Max (28.5-31.5 s measured), against about
   4 s once macOS has cached them.
-- **Speed and memory, measured on an M5 Max (36 GB)** with the 24 GB tier's settings (a 16 GiB
-  GPU budget), by the fork's test of the worker's benchmark (not by `zkminer benchmark`): the
-  `zkop-mix` program (50 M cycles) proved compressed in 23.5 s (2.1 M cycles/s); the GPU held up to
-  12.9 GiB and the server's footprint reached 15.2 GiB. A Groth16 proof of a small program needed
-  up to 18.2 GiB for the server and its CPU Groth16 helper together.
+- **Speed and memory, measured on an M5 Max (36 GB).** `zkminer benchmark` with this beta's kit,
+  SP1 alone, on an idle Mac: the worker chose `2^28` and proved the `zkop-mix` program (50 M
+  cycles) compressed in 18.5 s, a median over four benchmark runs (2.7 M cycles/s). The Groth16
+  wrap added 21-22 s. The server and its CPU Groth16 helper reached 20.5 GiB together. With the
+  smaller `2^27` settings (the 24 GB tier's, a 16 GiB GPU budget), the fork's own test of the
+  worker's benchmark measured 23.5 s (2.1 M cycles/s). There a Groth16 proof of a small program
+  needed up to 18.2 GiB for the server and its helper.
 - **It follows the memory available.** The SP1 worker picks the faster `2^28` settings or the smaller
   `2^27` ones from the memory free when it starts its server, and switches between them between
   proofs as other programs (RISC Zero included) take or give back memory: down within about 15 s,

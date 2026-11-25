@@ -969,6 +969,41 @@ const ORPHAN_EXIT_WAIT: Duration = Duration::from_secs(10);
 /// build a prover otherwise. It is built before the worker confines itself (which takes `connect`
 /// away), so a worker that is already confined cannot start one: a fresh worker does. A server the SDK
 /// would download first (absent, or another version) is refused too, in so many words.
+/// The likely cause [`build_prover`] names when the SDK could not reach `sp1-gpu-server`. Off a Mac,
+/// the CUDA server's VRAM floor. On a Mac (SP1 Metal port ZS10) there is no VRAM floor: the Metal
+/// server refuses a too-small budget in words of its own at Setup (after this). What fails here is
+/// a server that did not come up or answer: one ended while it started (a warm-up or a planned
+/// restart retires it), one macOS killed (a quarantined copy), or one that died at start.
+#[cfg(not(target_os = "macos"))]
+const BUILD_FAILURE_CAUSE: &str = "The most likely cause is a card below sp1-gpu-server's hard \
+     VRAM floor (16 GB in the pinned fork, 24 GB upstream), which no proving option can change.";
+#[cfg(target_os = "macos")]
+const BUILD_FAILURE_CAUSE: &str = "sp1-gpu-server-metal did not come up or did not answer: it was \
+     ended while it started (a warm-up or a planned restart does that, and the next start is \
+     normal), macOS killed it (a copy still marked com.apple.quarantine: xattr -l \
+     ~/.sp1/bin/sp1-gpu-server-metal), or it failed at start (its output just above says why).";
+
+#[cfg(test)]
+mod zs10_build_failure_tests {
+    use super::BUILD_FAILURE_CAUSE;
+
+    /// ZS10: a Mac is never told about a VRAM floor it does not have; other hosts keep the old text.
+    #[test]
+    fn the_build_failure_cause_fits_the_host() {
+        if cfg!(target_os = "macos") {
+            assert!(!BUILD_FAILURE_CAUSE.contains("VRAM"));
+            assert!(BUILD_FAILURE_CAUSE.contains("sp1-gpu-server-metal"));
+            assert!(BUILD_FAILURE_CAUSE.contains("com.apple.quarantine"));
+        } else {
+            assert_eq!(
+                BUILD_FAILURE_CAUSE,
+                "The most likely cause is a card below sp1-gpu-server's hard VRAM floor (16 GB in \
+                 the pinned fork, 24 GB upstream), which no proving option can change."
+            );
+        }
+    }
+}
+
 fn build_prover(
     cuda_device_id: Option<u32>,
 ) -> std::result::Result<sp1_sdk::blocking::CudaProver, String> {
@@ -1006,13 +1041,12 @@ fn build_prover(
             .or_else(|| e.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "panic with no message".to_string());
         format!(
-            "{}: could not initialise the SP1 CUDA prover on device {}: {detail}. The most \
-             likely cause is a card below sp1-gpu-server's hard VRAM floor (16 GB in the pinned \
-             fork, 24 GB upstream), which no proving option can change.",
+            "{}: could not initialise the SP1 CUDA prover on device {}: {detail}. {}",
             zkminer_prover_protocol::types::WORKER_DECLINED,
             cuda_device_id
                 .map(|d| d.to_string())
                 .unwrap_or_else(|| "default".to_string()),
+            BUILD_FAILURE_CAUSE,
         )
     });
     // macOS (ZS3): the choice recorded the setting for the check before a CPU prover is built
