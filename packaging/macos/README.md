@@ -272,7 +272,9 @@ kit folder. It checks the SP1 worker and server like the RISC Zero ones (the sam
 then runs the SP1 worker's own benchmark on the GPU with SP1 turned on for that run: the programs
 `zkminer benchmark` proves for SP1, each proved and verified. It needs at least 24 GB of RAM and
 nothing else heavy on the GPU meanwhile (stop `zkminer run` first). Exit 7 means SP1's Groth16
-circuit is missing (`./install.sh --with-sp1-groth16`).
+circuit is missing (`./install.sh --with-sp1-groth16`). The same applies when `zkminer benchmark` says
+`BENCHMARK FAILED` for `sp1:metal:0`: as for RISC Zero, nothing was saved or used for pricing. A
+benchmark is refused while `SP1_METAL_HYBRID` is set (unset it).
 <!-- /kit:sp1 -->
 
 ## Gatekeeper (unsigned beta)

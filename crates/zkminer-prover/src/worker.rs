@@ -838,6 +838,10 @@ impl WorkerHandle {
         // `env_clear()` alone, so PATH / HOME / LD_LIBRARY_PATH / CUDA_* and everything the worker
         // genuinely needs are preserved. The dispatcher's explicit overrides are applied last.
         cmd.env_clear();
+        // macOS (SP1 Metal port ZS4): an SP1 worker's final-wrap queue directory is made private
+        // first (`dispatcher::prepare_private_queue_dir`).
+        #[cfg(target_os = "macos")]
+        let env_overrides = &crate::dispatcher::with_private_queue_dir(backend, env_overrides);
         cmd.envs(worker_env(backend, std::env::vars_os(), env_overrides));
 
         // The worker's memory ceiling, and (Linux) what ends everything it starts: a cgroup of its
