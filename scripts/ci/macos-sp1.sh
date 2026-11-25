@@ -19,9 +19,7 @@
 #                                              without MACOS_SP1_HOST_TESTS), then the worker's
 #                                              target dir down to the binary and its stamp
 #   macos-sp1.sh build-server                  Makefile.mac mac-build-sp1-server, then its target
-#                                              dir down to the binary and its stamp; it fails
-#                                              (and uninstalls it) if the build made rustup
-#                                              install a toolchain
+#                                              dir down to the binary and its stamp
 #   macos-sp1.sh kit <RISC Zero kit> <out dir> the kit with SP1: the RISC Zero kit's two programs and
 #                                              the SP1 binaries through assemble-macos.sh
 #                                              (KIT_SP1=1, ASSEMBLE_SKIP_BUILD=1); then every file
@@ -37,7 +35,10 @@
 # guest ELFs, checked against scripts/mac/sp1-guests.sha256 by Makefile.mac), ZKMINER_MACOS_MIN
 # (default 26.0, the kit's), RISC0_SRC (default git), SP1_GIT_URL (default
 # https://github.com/hemilabs/sp1), METAL_TC (the Metal compiler; macos-metal-toolchain.sh), and for
-# test-macos-sp1.sh only MACOS_SP1_PIN (stands in for the commit Cargo.toml pins).
+# test-macos-sp1.sh only MACOS_SP1_PIN (stands in for the commit Cargo.toml pins) and
+# MACOS_SP1_TOOLCHAIN_TOML (stands in for <repo>/rust-toolchain.toml).
+# build-worker, unit-tests, build-server, kit and kit-tests fail (and uninstall it again) when the
+# step made rustup install a toolchain; a rust-toolchain.toml without a channel fails them first.
 # Every cargo run goes through rust-toolchain.toml's Rust (RUSTUP_TOOLCHAIN): the hemilabs/sp1 tree's
 # own rust-toolchain.toml names an unpinned "stable" (with llvm-tools and rustc-dev), which rustup
 # would otherwise install by itself into the runner user's ~/.rustup (1.1 GB, kept between jobs)
@@ -59,8 +60,25 @@ worker_bin=$sp1_target/release/zkminer-prove-sp1
 server_bin=$server_target/release/sp1-gpu-server
 export ZKMINER_MACOS_MIN=${ZKMINER_MACOS_MIN:-26.0}
 export SP1_METAL_CACHE_DIR=off
-rust_channel() { sed -n 's/^channel = "\(.*\)"/\1/p' "$repo/rust-toolchain.toml"; }
+toolchain_toml=${MACOS_SP1_TOOLCHAIN_TOML:-$repo/rust-toolchain.toml}
+# Sets ch to rust-toolchain.toml's channel, or fails: an empty RUSTUP_TOOLCHAIN would let rustup
+# fall back to the SP1 tree's unpinned "stable".
+need_channel() { ch=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$toolchain_toml" 2>/dev/null); [ -n "$ch" ] || die "no channel in $toolchain_toml"; }
 toolchains() { rustup toolchain list 2>/dev/null | sed 's/ (.*//' | LC_ALL=C sort; }
+# <step command...>: runs it, and fails (uninstalling it again) if it made rustup install a
+# toolchain. Every step that runs cargo or a build script goes through it.
+guarded() {
+  local before new t rc=0
+  need_channel
+  before=$(toolchains)
+  "$@" || rc=$?
+  new=$(LC_ALL=C comm -13 <(echo "$before") <(toolchains))
+  if [ -n "$new" ]; then
+    for t in $new; do rustup toolchain uninstall "$t" >&2 || true; done
+    die "$cmd made rustup install $(echo "$new" | tr '\n' ' ')(uninstalled again): every cargo run must use RUSTUP_TOOLCHAIN=$ch"
+  fi
+  return "$rc"
+}
 
 # The SP1 tests that read this host (its CPU's name): a CI runner (a VM) may differ from a Mac.
 MACOS_SP1_HOST_TESTS=(
@@ -70,8 +88,8 @@ MACOS_SP1_HOST_TESTS=(
 need_env() { local v; for v; do [ -n "${!v:-}" ] || die "$v is not set (macos-sp1.sh source sets SP1_DIR and SP1_SRC)"; done; }
 mk() {
   need_env SP1_DIR SP1_SRC ZKMINER_SP1_GUESTS_DIR
-  local ch; ch=$(rust_channel); [ -n "$ch" ] || die "no channel in $repo/rust-toolchain.toml"
-  RUSTUP_TOOLCHAIN=$ch make -C "$repo" -f Makefile.mac ENV_SH=/nonexistent RISC0_SRC="${RISC0_SRC:-git}" \
+  local ch; need_channel
+  RUSTUP_TOOLCHAIN=$ch make -C "$repo" -f Makefile.mac ENV_SH=/nonexistent RISC0_SRC="${RISC0_SRC:-git}" SP1_SERVER_RUST="$ch" \
     SP1_SRC="$SP1_SRC" SP1_DIR="$SP1_DIR" ZKMINER_SP1_GUESTS_DIR="$ZKMINER_SP1_GUESTS_DIR" \
     SP1_TARGET_DIR="$sp1_target" SP1_SERVER_TARGET_DIR="$server_target" "$@"
 }
@@ -135,30 +153,23 @@ case $cmd in
     ;;
 
   build-worker)
-    mk mac-build-sp1-worker
+    guarded mk mac-build-sp1-worker || exit $?
     ;;
 
   unit-tests)
     [ -x "$worker_bin" ] && [ -f "$worker_bin.sp1-commit" ] || die "no $worker_bin with its stamp (macos-sp1.sh build-worker first)"
     skips=(); for t in "${MACOS_SP1_HOST_TESTS[@]}"; do skips+=(--skip "$t"); done
     echo "== zkminer-prove-sp1's unit tests (without ${MACOS_SP1_HOST_TESTS[*]})"
-    mk mac-test-sp1 SP1_TEST_ARGS="${skips[*]}"
+    guarded mk mac-test-sp1 SP1_TEST_ARGS="${skips[*]}" || exit $?
     prune "$sp1_target" release/zkminer-prove-sp1 release/zkminer-prove-sp1.sp1-commit
     ;;
 
   build-server)
     need_env SP1_DIR
-    ch=$(rust_channel)
+    need_channel
     v=$(cd "$SP1_DIR" && RUSTUP_TOOLCHAIN=$ch rustc -V) || die "rustc $ch does not run in $SP1_DIR (macos-toolchains.sh installs it)"
     echo "macos-sp1: the SP1 server is built with $v (RUSTUP_TOOLCHAIN=$ch; $SP1_DIR/rust-toolchain.toml says $(sed -n 's/^channel = //p' "$SP1_DIR/rust-toolchain.toml" 2>/dev/null | tr -d '"'))"
-    before=$(toolchains)
-    rc=0; mk mac-build-sp1-server || rc=$?
-    new=$(LC_ALL=C comm -13 <(echo "$before") <(toolchains))
-    if [ -n "$new" ]; then
-      for t in $new; do rustup toolchain uninstall "$t" >&2 || true; done
-      die "the SP1 server build made rustup install $(echo "$new" | tr '\n' ' ')(uninstalled again): every cargo run must use RUSTUP_TOOLCHAIN=$ch"
-    fi
-    [ "$rc" = 0 ] || exit "$rc"
+    guarded mk mac-build-sp1-server || exit $?
     prune "$server_target" release/sp1-gpu-server release/sp1-gpu-server.sp1-commit
     ;;
 
@@ -179,9 +190,9 @@ case $cmd in
     cp "$k0/zkminer" "$repo/target/release/zkminer"
     cp "$k0/provers/zkminer-prove-risc0-metal" "$repo/target/release/zkminer-prove-risc0-metal"
     chmod 0755 "$repo/target/release/zkminer" "$repo/target/release/zkminer-prove-risc0-metal"
-    KIT_SP1=1 ASSEMBLE_SKIP_BUILD=1 AOT_ARCHES=none ENV_SH=/nonexistent \
+    guarded env KIT_SP1=1 ASSEMBLE_SKIP_BUILD=1 AOT_ARCHES=none ENV_SH=/nonexistent \
       SP1_DIR="$SP1_DIR" SP1_SRC="$SP1_SRC" SP1_TARGET_DIR="$sp1_target" SP1_SERVER_TARGET_DIR="$server_target" \
-      "$ci/assemble-macos.sh" "$out"
+      "$ci/assemble-macos.sh" "$out" || exit $?
     kit=$(echo "$out"/zkminer-*-macos-arm64.tar.gz)
     [ -f "$kit" ] || die "assemble-macos.sh left no kit in $out"
     tar -xzf "$kit" -C "$w/sp1"
@@ -214,7 +225,7 @@ case $cmd in
     echo "== test-check-macos-kit.sh on the SP1 kit"
     "$ci/test-check-macos-kit.sh" "$kit" "$head"
     echo "== test-macos-kit-sp1.sh (the real worker and server; no GPU case)"
-    KIT_SP1_TEST_SKIP_GPU=1 SP1_TEST_TREE="$SP1_DIR" "$ci/test-macos-kit-sp1.sh" "$r0" "$server_bin" "$worker_bin"
+    guarded env KIT_SP1_TEST_SKIP_GPU=1 SP1_TEST_TREE="$SP1_DIR" "$ci/test-macos-kit-sp1.sh" "$r0" "$server_bin" "$worker_bin" || exit $?
     ;;
 
   *) usage ;;

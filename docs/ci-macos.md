@@ -156,7 +156,11 @@ every platform's worker change together, never one of them alone).
    `macos-cargo-sp1-<the build job's hash>-<SP1_CARGO_LOCK>`, restored from the newest
    `macos-cargo-sp1-` cache, else the build job's `macos-cargo-` one. (With the build job's key the
    restore was always an exact hit, and an exact hit saves nothing, so the crates only SP1 needs were
-   never cached.) Then the toolchains and Go (`scripts/ci/macos-go.sh`: go1.26.11 darwin-arm64,
+   never cached.) The cost: whenever either lock changes, this job saves a second registry/git-db
+   archive (about 1 GB: the build job's roughly 0.8 GB plus the server's crates, about 0.2 GB
+   compressed) beside the build job's `macos-cargo-<hash>`, in the repository's 10 GB Actions cache,
+   so least-recently-used eviction can push out the build job's entry sooner. With SP1 off the job
+   does not run and saves nothing. Then the toolchains and Go (`scripts/ci/macos-go.sh`: go1.26.11 darwin-arm64,
    SHA-256 pinned, with `GOPATH`, `GOCACHE` under `RUNNER_TEMP`, `GOTOOLCHAIN=local`);
 3. the guests from `sp1-guests`, verified;
 4. `macos-sp1.sh build-worker` (`Makefile.mac mac-build-sp1-worker`: the kit's minimum macOS, the
@@ -172,8 +176,11 @@ every platform's worker change together, never one of them alone).
    `rustc-dev`, `clippy`), and rustup installs a toolchain file's channel by itself. Without the
    override every run would build the kit's server with whatever stable was current when the runner
    first installed it, and leave that toolchain (1.1 GB with those components, measured) in the
-   runner user's `~/.rustup`, which `macos-clean-home.sh` keeps. The step fails, and uninstalls it
-   again, if rustup's toolchain list grew during the build;
+   runner user's `~/.rustup`, which `macos-clean-home.sh` keeps. A `rust-toolchain.toml` without a
+   channel fails the step before any `rustc` runs. Local builds pin the same Rust:
+   `Makefile.mac`'s `SP1_SERVER_RUST` (default: that channel; `SP1_SERVER_RUST=stable` gives the
+   tree's own choice back), so a local kit's server and the CI kit's are built with one Rust.
+   Every step from 4 to 8 fails, and uninstalls it again, if rustup's toolchain list grew during it;
 7. `macos-sp1.sh kit`: the RISC Zero kit's two programs and the SP1 binaries through
    `assemble-macos.sh` (`KIT_SP1=1`, `ASSEMBLE_SKIP_BUILD=1`). Then every file of the RISC Zero kit but
    `README.md`, `BUILDINFO` and `SHA256SUMS` must be in the new kit unchanged, the new files must be
@@ -340,8 +347,9 @@ need to, today).
   `if:` lines, the sp1-guests job against `build-windows.yml`'s, and runs `release.yml`'s publish
   script with a stand-in `gh` for a kit with and without SP1 (ZS7).
 - `scripts/ci/test-macos-sp1.sh` tests `macos-sp1.sh check` and `source` against a scratch git
-  repository (no network, seconds), and `build-server`'s Rust pin and toolchain guard with stand-ins
-  for `rustup`, `rustc` and `make`. `lint-workflows.sh` and the sp1 job run it.
+  repository (no network, seconds), and the Rust pin and toolchain guard of `build-server` and
+  `build-worker` with stand-ins for `rustup`, `rustc` and `make`; it then runs itself once more
+  with a `TMPDIR` ending in `/` (macOS's default). `lint-workflows.sh` and the sp1 job run it.
 - The sp1 job's steps run on a Mac as they run there: `docs/metal-port-notes/SP1-ZS7.md`, "How to
   rerun".
 

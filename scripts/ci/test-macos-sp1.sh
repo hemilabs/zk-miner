@@ -15,10 +15,14 @@
 # and a tree without one is refused.
 # build-server, with stand-ins for rustup, rustc and make on PATH: make runs with RUSTUP_TOOLCHAIN set
 # to rust-toolchain.toml's channel, and a build that leaves rustup with a new toolchain fails and
-# uninstalls it.
+# uninstalls it; build-worker has the same guard; a rust-toolchain.toml without a channel fails
+# build-server before any rustc runs.
+# The test then runs itself once more with TMPDIR ending in "/" (macOS's default, launchd's
+# /var/folders/.../T/), which must pass too.
 set -euo pipefail
 ci=$(cd "$(dirname "$0")" && pwd)
-T=$(mktemp -d "${TMPDIR:-/tmp}/zkminer-test-macos-sp1.XXXXXX")
+# Canonical (no "//"): macos-sp1.sh source writes SP1_DIR as `cd <dir> && pwd`.
+T=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/zkminer-test-macos-sp1.XXXXXX")" && pwd)
 trap 'rm -rf "$T"' EXIT
 pass=0 fails=0
 ok() { echo "PASS $*"; pass=$((pass + 1)); }
@@ -91,6 +95,7 @@ printf '#!/usr/bin/env bash\necho "rustc ${RUSTUP_TOOLCHAIN:-none}"\n' > "$b/rus
 cat > "$b/make" <<'STUB'
 #!/usr/bin/env bash
 echo "${RUSTUP_TOOLCHAIN:-unset}" > "$TC_DIR.make"
+echo "make: $*"
 mkdir -p "$MACOS_SP1_TARGET/sp1-server/release"
 touch "$MACOS_SP1_TARGET/sp1-server/release/sp1-gpu-server" "$MACOS_SP1_TARGET/sp1-server/release/sp1-gpu-server.sp1-commit" "$MACOS_SP1_TARGET/sp1-server/junk"
 [ -z "${MAKE_INSTALLS:-}" ] || touch "$TC_DIR/$MAKE_INSTALLS"
@@ -101,13 +106,29 @@ bs() { rm -rf "$T/tc" "$T/tc.log" "$T/tc.make" "$T/target"; mkdir -p "$T/tc"; to
   PATH="$b:$PATH" TC_DIR=$T/tc MACOS_SP1_TARGET=$T/target SP1_DIR=$T/sp1d SP1_SRC=local ZKMINER_SP1_GUESTS_DIR=$T expect "$@"; }
 bs "build-server uses rust-toolchain.toml's Rust" 0 "built with rustc $channel .*says stable" build-server
 [ "$(cat "$T/tc.make" 2>/dev/null)" = "$channel" ] && ok "  make ran with RUSTUP_TOOLCHAIN=$channel" || no "  make ran with RUSTUP_TOOLCHAIN=$(cat "$T/tc.make" 2>/dev/null)"
+grep -q "^make: .* SP1_SERVER_RUST=$channel .*mac-build-sp1-server$" "$T/out" && ok "  and Makefile.mac's SP1_SERVER_RUST=$channel" || no "  make args: $(grep '^make:' "$T/out")"
 [ -e "$T/target/sp1-server/release/sp1-gpu-server" ] && [ ! -e "$T/target/sp1-server/junk" ] && ok "  the target is cut to the binary and its stamp" || no "  target: $(find "$T/target" -type f)"
 MAKE_INSTALLS=stable-aarch64-apple-darwin bs "a build that installs a toolchain fails" 1 'made rustup install stable-aarch64-apple-darwin' build-server
 [ ! -e "$T/tc/stable-aarch64-apple-darwin" ] && grep -qx 'uninstalled stable-aarch64-apple-darwin' "$T/tc.log" && [ -e "$T/tc/$channel-aarch64-apple-darwin" ] \
   && ok "  and uninstalls it, keeping $channel" || no "  toolchains left: $(ls "$T/tc")"
 MAKE_RC=7 bs "a failing build fails with its exit code" 1 "built with rustc $channel" build-server
+MAKE_INSTALLS=stable-aarch64-apple-darwin bs "build-worker: a build that installs a toolchain fails" 1 'build-worker made rustup install stable-aarch64-apple-darwin' build-worker
+[ ! -e "$T/tc/stable-aarch64-apple-darwin" ] && grep -qx 'uninstalled stable-aarch64-apple-darwin' "$T/tc.log" \
+  && ok "  and uninstalls it" || no "  toolchains left: $(ls "$T/tc")"
+bs "build-worker runs make with the pinned Rust" 0 '^make: .* mac-build-sp1-worker$' build-worker
+[ "$(cat "$T/tc.make" 2>/dev/null)" = "$channel" ] && ok "  make ran with RUSTUP_TOOLCHAIN=$channel" || no "  make ran with RUSTUP_TOOLCHAIN=$(cat "$T/tc.make" 2>/dev/null)"
+printf '[toolchain]\ncomponents = ["rustfmt"]\n' > "$T/nochannel.toml"
+MACOS_SP1_TOOLCHAIN_TOML=$T/nochannel.toml bs "a rust-toolchain.toml without a channel fails build-server" 1 "no channel in $T/nochannel.toml" build-server
+! grep -q 'built with rustc' "$T/out" && [ ! -e "$T/tc.make" ] && ok "  before rustc or make ran" || no "  rustc or make ran: $(cat "$T/out")"
 # The pin of this checkout is the one Makefile.mac reads.
 want=$(sed -n 's/^sp1-sdk = { git = "https:\/\/github.com\/hemilabs\/sp1", rev = "\([0-9a-f]*\)" }.*/\1/p' "$ci/../../Cargo.toml")
 [[ "$want" =~ ^[0-9a-f]{40}$ ]] && ok "Cargo.toml pins hemilabs/sp1 $want" || no "no pin in Cargo.toml"
+# Once more with TMPDIR ending in "/" (the default on macOS, where mktemp keeps the "//").
+if [ -z "${TEST_MACOS_SP1_NESTED:-}" ]; then
+  mkdir -p "$T/slash"
+  if TEST_MACOS_SP1_NESTED=1 TMPDIR=$T/slash/ bash "$0" > "$T/nested.out" 2>&1; then
+    ok "with TMPDIR=<dir>/ ($(tail -1 "$T/nested.out"))"
+  else no "with TMPDIR=<dir>/:"; grep -E '^FAIL|^    ' "$T/nested.out" | sed 's/^/    /'; fi
+fi
 echo "test-macos-sp1: $pass passed, $fails failed"
 [ $fails = 0 ]
