@@ -19,16 +19,19 @@ Branch `sp1int/ZS3`, worktree `/Users/user/zkminer/zk-miner-wt-sp1-ZS3`. Round 0
 on `sp1-metal-int` @ `b9f6276`. **Fix round 1** first merged `sp1-metal-int` @ `a1684a1` (ZS6) cleanly
 (`2bb0d27`), then made the changes below (`40d7142`, `ed9b59b`). **Fix round 2** merged `sp1-metal-int`
 @ `a6c34aa` (ZS9; conflict in `main.rs`, both sides kept: `cfb91e4`), made the changes in "Fix round 2",
-then merged `sp1-metal-int` @ `70e25b4` (ZS7).
+then merged `sp1-metal-int` @ `70e25b4` (ZS7). **Fix round 3** merged `sp1-metal-int` @ `b01f5ae` (the
+first W4 gate report, docs only, clean) and made the changes in "Fix round 3".
 
 Logs and runs:
 - round 0: `/Users/user/zkminer/scratch/sp1/W4/ZS3/{logs,runs,tools}`;
 - round 1: `/Users/user/zkminer/scratch/sp1/W4/ZS3/r1/{logs,runs,tools}`;
 - round 2: `/Users/user/zkminer/scratch/sp1/W4/ZS3/r2/{logs,runs,tools}`;
+- round 3: `/Users/user/zkminer/scratch/sp1/W4/ZS3/r4/{logs,runs}` (tools reused from `r2/tools` and
+  `review-perf-r3/tools`);
 - the reviewers': `review-perf-r1/`, `review-tests-r1/`, `review-perf-r2/`, `review-spec-r2/`,
-  `review-tests-r2/`.
+  `review-tests-r2/`, `review-perf-r3/`, `review-tests-r3/`.
 
-## The rule (after fix round 2)
+## The rule (after fix round 3)
 
 When the SP1 worker is about to start `sp1-gpu-server-metal`, it reads the Mac, applies one pure rule and
 passes the result to the server through Z0's selector `SP1_METAL_TIER_SETTINGS`. The start point is
@@ -44,6 +47,7 @@ group_peak(s) = server+helper peak(s, budget) + max(worker now, 0.25 GiB) [+ 7.2
 3 ceiling    group_peak(s)                                                               <=  ZKMINER_WORKER_MAX_FOOTPRINT_BYTES (when set)
 RAM < 23 GiB -> refuse, permanent (D2)           budget < 14 GiB -> refuse, permanent (server floor)
 2^28 also needs a budget >= 24 GiB               none fits -> refuse: transient for 1 and 2, permanent for 3
+forced 2^27: starts past 1, 2, 3 (warning)       forced 2^28: must pass budget, 1, 2, 3 itself (round 3)
                                                  (3 is transient when a fresh worker, without the CPU prover, fits)
 ```
 
@@ -58,9 +62,21 @@ If even that cannot fit 2^27 (`sizing::never_fits`), the worker declines SP1 the
 with the numbers. The same holds for D2, a budget below the floor, a ceiling under every setting's
 group peak, and a malformed `SP1_METAL_TIER_SETTINGS` (round 2). Free + inactive can never exceed RAM
 less the wired pages, so the refusal is never wrong for as long as macOS's wired memory does not shrink.
-An operator's forced `2^27` / `2^28` passes the never-fits and ceiling checks (round 2), with a warning;
-D2, the budget floor and a malformed value decline whatever the operator says. The verdict is the pure
-`metal_tier::handshake_verdict`.
+An operator's forced `2^27` passes the never-fits and ceiling checks (round 2), with a warning;
+D2, the budget floor and a malformed value decline whatever the operator says. A forced `2^28` is
+declined when the best case does not fit 2^28 itself (budget below 24 GiB, ceiling, RAM, or never
+enough free; round 3). The verdict is the pure `metal_tier::handshake_verdict`.
+
+**A forced `2^28`** (round 3, owner-side choice after the W4 gate: zk-miner's admission is the guard,
+because the server accepts 2^28 at any budget). At a server start `decide` refuses it wherever
+`forced_2p28_misfit` (= `sizing::misfit(m, 2^28, growth, 0)`, the rule's own conditions) finds a
+reason: **permanently** for a budget below 24 GiB, or a ceiling that even a fresh worker's 2^28 group
+passes; **transiently** for memory (1, 2) and for a ceiling only this worker's CPU prover passes; and
+transiently without a full reading (it cannot be checked; a budget read on its own below 24 GiB is
+still permanent). It never falls back to 2^27 behind the operator's back: the message says "set 2^27
+or auto". A worker holding its CPU prover drops it before a forced-2^28 start when that is what keeps
+2^28 out (`cpu_prover_blocks_start(m, true)`). A forced `2^27` keeps the round-2 contract (it starts
+through a shortage, bounded by ZS2's guard), so a 24 GB Mac can still be measured through the worker.
 
 **The CPU prover** (round 2). Since ZS9, `Execute` / `ProgramId` on macOS never start a server; they
 may start the background prewarm. Before a proving worker builds its CPU prover there,
@@ -83,24 +99,46 @@ group_peak, best_case}`. `margin` is ZS3d's hysteresis. The worker side's pure f
 `metal_tier::{decide, handshake_verdict, pending_growth, cpu_prover_misfit, cpu_prover_blocks_start}`.
 
 The figures (`Setting::peak_bytes`, `WORKER_BYTES`, `CPU_PROVER_BYTES`) are the largest measured,
-rounded up to a quarter GiB. They are **not upper bounds**: the Groth16 helper sizes its Go heap from
+rounded up to a quarter GiB. Since round 3 each server + helper figure is the maximum of the setting's
+**compressed-phase** peak (server alone) and its **Groth16-phase** peak (server + helper, sampled
+together), over every measurement on record: Z0's, V8's and the W3b gate's, ZS3's rounds 0-2 and the
+ZS3 reviews r1-r3. The Groth16 phase is the larger in every row. They are **not upper bounds**: the Groth16 helper sizes its Go heap from
 the memory free at that moment, so a run with more free memory than any measured one can pass them
 (see "Assumed"). ZS2's footprint guard, not this table, bounds such a run.
 
-| Term | Budget | Measured | Figure |
-|---|---|---|---|
-| server + helper, `2^28` | 28.08 GiB | **21.69 GiB** (r1 `exec28`, helper Go heap 15 GiB), 20.31 (`prove28`), 20.40 (`e1-auto`); Z0: server max 20.55, group 20.60 (zkop-mix) | **21.75 GiB** (was 20.75) |
-| server + helper, `2^27` | 28.08 GiB | **19.29 GiB** (r1 `prove27`, heap 14 GiB), 19.45 (`e3-avail23`); Z0: server 16.10, group 19.04 | **19.50 GiB** (was 19.25) |
-| server + helper, `2^27` | 16 GiB | **18.84 GiB** (r1 `prove27ws16`, heap 12 GiB); V8/W3b gate 18.2 | **19.00 GiB** (was 18.25) |
+| Term | Budget | Compressed phase (server) | Groth16 phase (server + helper) | Figure |
+|---|---|---|---|---|
+| server + helper, `2^28` | 28.08 GiB | Z0 footprint 20.0-20.6 GiB; ZS3 runs 12.0-12.41 | **21.74 GiB** (r1 `exec28-footprint1`), 21.69 (r1 `exec28`, helper Go heap 15 GiB), 20.07-20.40 (r1, review-perf-r2), 19.83 / 19.84 (review-perf-r3 `o-kill18`, `p-auto`); Z0 sampled 19.5-20.6 | **21.75 GiB** (unchanged; covers all) |
+| server + helper, `2^27` | 28.08 GiB | Z0 15.87-16.10 GiB; ZS3 runs 11.0-12.06 | **20.01 GiB** (review-perf-r3 `x-exec`, server 5.8 + helper 14.2-14.7), 19.84 (`m-hog5`), 19.65 (`m-hog5b`), 19.64 (review-perf-r1 `run1`), 19.45 (r1 `e3-avail23`), 19.29 (r1 `prove27`), 18.0-18.79 (review-perf-r2); Z0 sampled 18.3-19.0 | **20.25 GiB** (was 19.50; round 3) |
+| server + helper, `2^27` | 16 GiB | V8 / W3b gate 15.23 GiB | **18.84 GiB** (r1 `prove27ws16`, heap 12 GiB), 18.04 (r1), 18.06 (r2 `p2-24gb-forced27`); V8 / W3b gate 18.2 | **19.00 GiB** (unchanged; covers all) |
+
+Between a 16 and a 28.08 GiB budget the 2^27 figure is the 28.08 GiB one: the W4 gate's 2^27 run at a
+22.00 GiB budget peaked at 18.18 GiB (summed `ps` RSS of the whole group), under it.
 | worker, no CPU prover | any | **54-55 MiB** (release, Hello then Prove, 8 runs) | **0.25 GiB** |
 | worker's CPU prover (Execute / ProgramId) | any | **7.16 GiB** (r1 `exec28`, release); 7.11 GiB (review run1) | **7.25 GiB** |
 
 The lines that follow on this Mac (36 GiB RAM, 28.08 GiB budget, fresh worker) are:
 - **2^28: 25.00 GiB free + inactive**, and 25.00 GiB committed;
-- **2^27: 22.75 GiB**.
+- **2^27: 23.50 GiB** (22.75 before round 3).
 
 On the 24 GB tier (16 GiB budget) 2^27 needs **22.25 GiB**. Z0 reported **FIT** for 2^28, so both rows
 are live.
+
+## Fix round 3: findings and what was done
+
+Review round 3 left one major finding (perf; also in the first W4 gate report,
+`docs/metal-port-notes/SP1-W4-GATE.md`, `b01f5ae`), with the owner-side choice given in the task: keep the
+full 3 GiB reserve.
+
+| # | Finding | What was done |
+|---|---|---|
+| 1a | **The 2^27 figure (19.50 GiB at 28.08 GiB) is below measured group use at 2^27** (`review-perf-r3/runs/`: 20.01 `x-exec`, 19.84 `m-hog5`, 19.65 `m-hog5b`), so the reserve shrank to about 2.5 GiB at the boundary (major) | Fixed. `Setting::peak_bytes(Pow27)` above a 16 GiB budget is now **20.25 GiB** (81 quarters): the largest measurement, 20.01, rounded up to a quarter GiB. Recomputed from the reviewers' sample files: per-sample server + helper maxima `x-exec` 20.01 (its Prove ran on the 2^27 server started after the Execute; the first 2^28 server was ended for the CPU prover), `m-hog5` 19.84, `m-hog5b` 19.65, all 2^27 per their `Metal tier settings:` lines. Lines on this Mac: 2^27 **23.50 GiB** free + inactive (was 22.75), 2^28 unchanged 25.00. |
+| 1b | Every figure = max(compressed phase, Groth16 phase) over all measurements on record | Done, and stated in `peak_bytes`'s doc table and here (table above, now with a column per phase). Every `*.samples` file under `scratch/sp1/W4/ZS3/` (rounds 0-2, reviews r1-r3) was rescanned for per-sample server + helper maxima and server-alone maxima, and joined with Z0's, V8's and the W3b gate's figures. The Groth16 phase is the larger everywhere; the compressed phase peaks at 20.6 GiB (Z0, 2^28), 16.10 (Z0, 2^27), 15.23 (V8, 16 GiB). **2^28's 21.75 still covers every measurement** (largest 21.74, r1 `exec28-footprint1`; 21.69 `exec28`; review r3 19.83-19.84). **2^27 at 16 GiB, 19.00, still covers** (largest 18.84). Test `the_figures_are_the_measurements_rounded_up` now lists every measurement per row, and checks that the 2^27 figure is 20.01 rounded up. |
+| 1c | zk-miner's admission must guard a forced 2^28 below its figure (the server accepts it) | Done (`metal_tier::forced_2p28_misfit`, `forced_2p28_message`; `decide`, `handshake_verdict`, `cpu_prover_blocks_start(m, forced_2p28)`; rule above). A forced 2^28 must pass the rule's own conditions for 2^28: budget >= 24 GiB, ceiling, committed RAM, memory available, with the CPU prover to come counted. Below them it is refused (permanent for the budget and for a ceiling a fresh worker cannot pass; otherwise transient), never silently swapped for 2^27. A forced 2^27 is unchanged. Tests: `the_worker_chooses_unless_the_operator_forces` (tight, short, exactly at the line and a byte below, a 16 GiB budget, CPU prover growth, ceilings), `d2_holds_for_a_forced_setting_without_a_reading`, `the_handshake_honours_a_forced_setting` (24 GB Mac declined, this Mac advertised, 12 GiB wired declined with "25.00 GiB free that the 2^28 settings need"), `the_cpu_prover_is_dropped_only_when_it_blocks_the_start`. E2E below. |
+
+Also changed: test inputs that sat between the old and new 2^27 lines (23.0 GiB available, 30 GiB with
+the CPU prover to come, the RISC Zero committed sums, the best-case figures) were moved to the new
+lines; comments naming 19.25 / 22.75 were updated.
 
 ## Fix round 1: findings and what was done
 
@@ -131,7 +169,7 @@ are live.
 | 6 | Execute / ProgramId start the server at growth 0, pick 2^28, then refuse; misleading "retry" text (minor, raised twice) | Fixed by (5) and by `choose_with_growth`: since ZS9 those arms start no server themselves, and a start decided while a CPU prover is coming counts it. Test `a_start_beside_the_cpu_prover_counts_it` (30.88 GiB usable: 2^28 alone, 2^27 with the CPU prover); `the_cpu_prover_to_come_is_counted`. The "retry" message for the worker's own server no longer exists. |
 | 7 | `RISC0_METAL_MAX_WORKING_SET_BYTES` (the kit's RISC Zero cap) declines SP1 under a message naming only the SP1 variable (minor) | Fixed. A budget refusal names where the budget was read (`budget_origin`): "[budget read from RISC0_METAL_MAX_WORKING_SET_BYTES=4G, the RISC Zero cap, which the SP1 server also reads while SP1_METAL_MAX_WORKING_SET_BYTES is unset: set SP1_METAL_MAX_WORKING_SET_BYTES to give SP1 its own budget]". `h6-alias4g`. Kit docs: `packaging/macos/README.md` gains a paragraph (additive). Test `the_budget_origin_names_the_variable_read`. |
 | 8 | Ceiling refusal permanent when only this worker's CPU prover causes it (minor) | Fixed: `Refusal::permanent_for(&m)` makes `CeilingTooLow` transient when a fresh worker fits under the same ceiling; the message says so. Tests in `a_24_gb_mac` and `a_ceiling_misfit_from_the_cpu_prover_is_transient`. |
-| 9 | 2^27 figure is not an upper bound (minor) | Documented as such in `peak_bytes` and here; not raised (a raise would be an estimate). Bounded at run time by ZS2's guard. |
+| 9 | 2^27 figure is not an upper bound (minor) | Documented as such in `peak_bytes` and here; not raised (a raise would be an estimate). Bounded at run time by ZS2's guard. Round 3 raised it to 20.25 GiB from the review's measurements (not an estimate). |
 | 10 | `lib.rs` moved `pub mod worker;` (minor) | Fixed: the only `lib.rs` change is now the one `pub mod sp1_metal_sizing;` line (rustfmt does not reorder it). |
 | 11 | Measure pool (2 x 7 GiB) blocks SP1 starts on a 36 GB Mac (hand-off) | Kept on ZS11's checklist (hand-offs). |
 | 12 | E2E binary older than the committed sources (minor) | The round-2 release worker was rebuilt by `make -f Makefile.mac mac-build-sp1-worker` from the round-2 tree after its last code edit (19:31); every round-2 E2E run used that binary or the 19:29 one, whose code differs only in comments and in a malloc call that was added and removed again (see "Verified"). |
@@ -187,7 +225,7 @@ Round 0 and round 1 together, relative to `sp1-metal-int`:
 |---|---|---|
 | `crates/zkminer-prover/src/sp1_metal_sizing.rs` (**new**, std only) | The table (`Setting::{Pow27, Pow28}`, `peak_bytes`, `min_working_set`, `selector`). `WORKER_BYTES`, `CPU_PROVER_BYTES`. `HostMemory` (adds `worker_held`; `usable`, `worker_peak`, `group_peak`, `need`, `committed`, `best_case`). `Refusal` (adds `NeverFits`, `TooMuchCommitted`; the shortage variants name their setting; `permanent_for`, round 2). `misfit`, `choose`, `choose_with_growth` (round 2), `never_fits`. `Setting::from_operator`, `working_set_budget`, `parse_bytes`, `server_takes_tier_settings`. **17 unit tests.** Shared with the worker by `#[path]` (no dead-code allowance). | A pure module, compiled everywhere as `metal_sizing.rs` is; nothing outside macOS calls it. |
 | `crates/zkminer-prover/src/lib.rs` (**shared, additive**) | `pub mod sp1_metal_sizing;` | — |
-| `crates/zkminer-prove-sp1/src/metal_tier.rs` (**new**, `cfg(target_os = "macos")` via its `mod`) | Readers: `mach_vm_bytes` (free + inactive **and wired**, `host_statistics64`); `recommended_working_set`; `held_now` (RISC Zero groups' footprint, this worker's footprint, its server group's, and their wired bytes, via `proc_pid_rusage` V4); `read_host_memory` (overrides only lower; available capped at RAM); `budget_origin`. `handshake_verdict` (pure) / `static_refusal` (handshake). `prepare_environment` (startup). `decide(operator, Reading)` (pure). `forced_warning`. `choose_for_server_start` (records the chosen setting under the shared lock). Round 2: `cpu_prover_coming` / `command_arrived` / `server_ended` / `pending_growth` / `cpu_prover_misfit` (the CPU prover beside a server), `cpu_prover_in_the_way` / `cpu_prover_blocks_start` / `without_cpu_prover` (dropping it before a start). **19 tests** (one is the ignored stand-in of another). | Not compiled. |
+| `crates/zkminer-prove-sp1/src/metal_tier.rs` (**new**, `cfg(target_os = "macos")` via its `mod`) | Readers: `mach_vm_bytes` (free + inactive **and wired**, `host_statistics64`); `recommended_working_set`; `held_now` (RISC Zero groups' footprint, this worker's footprint, its server group's, and their wired bytes, via `proc_pid_rusage` V4); `read_host_memory` (overrides only lower; available capped at RAM); `budget_origin`. `handshake_verdict` (pure) / `static_refusal` (handshake). `prepare_environment` (startup). `decide(operator, Reading)` (pure). `forced_warning`. `choose_for_server_start` (records the chosen setting under the shared lock). Round 2: `cpu_prover_coming` / `command_arrived` / `server_ended` / `pending_growth` / `cpu_prover_misfit` (the CPU prover beside a server), `cpu_prover_in_the_way` / `cpu_prover_blocks_start` / `without_cpu_prover` (dropping it before a start). **19 tests** (one is the ignored stand-in of another). Round 3: `forced_2p28_misfit`, `forced_2p28_message`, the forced-2^28 guard in `decide` / `handshake_verdict`, `cpu_prover_blocks_start(m, forced_2p28)`; four tests extended. | Not compiled. |
 | `crates/zkminer-prove-sp1/src/main.rs` | All `#[cfg(target_os = "macos")]` hunks:<br>- `mod metal_tier` and `#[path] mod sp1_metal_sizing`;<br>- `main`: `metal_tier::prepare_environment()` before `start_guard`;<br>- `build_prover`: choose after the reaper; `server_ended()` when the SDK's build fails after it (round 2: the build result is returned rather than `?`-ed, the same on every OS);<br>- `sp1_usability`: `static_refusal()` (was `host_ram_refusal()`);<br>- round 2: the worker loop calls `command_arrived()` per command; the `Execute` and `ProgramId` arms' macOS block calls `make_room_for_cpu_prover` before `start_prewarm` (the round-1 `cpu_executor_fits` check, dead on macOS since ZS9, is gone); `Prove` and `Benchmark` call `release_cpu_prover_in_the_way` before `get_prover!`; `retire_server`, `end_server_processes` and a device-failed prewarm call `server_ended()`;<br>- merge with ZS9: `mod server_lifecycle` and `apply_server_prewarm_env()` kept beside ZS3's lines;<br>- `apply_sp1_worker_tuning`: on macOS returns at once (round 0, Z10);<br>- the test listing of the Metal server is Z0's. | The cfg hunks are compiled out; `cfg!(target_os = "macos")` is false there, so the tuning runs as before. |
 | `crates/zkminer-prove-sp1/src/metal_device.rs` | `missing_capabilities` also wants `tier-settings=` with `2^27` and `2^28` (round 0). | Not compiled. |
 | `crates/zkminer-prover/tests/sp1_metal_kill_switch.rs` (**shared, additive**) | The stand-in's `--capabilities` gains `tier-settings=…` (round 0). The spawned worker gets `SP1_METAL_MAX_WORKING_SET_BYTES=24G` (round 1), because the handshake now declines `gpu-run --light`'s 2 GiB budget. | The test is macOS-only and ignored by default. |
@@ -203,7 +241,7 @@ There is no clippy allow attribute.
 
 **Operator override:** `SP1_METAL_TIER_SETTINGS=2^27|2^28` forces that setting, with a warning that names
 the reason it would not be chosen, at the handshake and at every server start (round 2: the handshake
-honours it too). D2 and the budget floor still refuse, also without a full memory reading (round 2).
+honours it too). Round 3: a forced `2^28` is started only where 2^28 fits its own figures (above). D2 and the budget floor still refuse, also without a full memory reading (round 2).
 `auto`, empty or unset lets the worker choose. Any other value is a permanent refusal, now at the
 handshake (round 2).
 
@@ -221,6 +259,9 @@ then [Execute] then Prove fibonacci Groth16, scratch HOME, `phys_footprint` of e
   the CPU prover; dropping a held CPU prover before a Prove start;
 - the handshake declines for D2, the ceiling, never-fits, a malformed selector and the RISC Zero
   budget alias, and a forced setting passing never-fits and the ceiling (round 2);
+- round 3: a forced 2^28 declined at the handshake for a 16 GiB budget, advertised and started at
+  28 GiB, and refused (transient, no server started, no `WORKER_DECLINED`) at a Prove with 20 GiB
+  available;
 - the transient refusal with no server started;
 - overrides that cannot raise.
 
@@ -234,7 +275,7 @@ The `footprint(1)` tool rounds to whole GB above 10 GB. The first three runs use
   A heavier guest's compressed phase has not been measured through this worker.
 - **The gnark helper's heap.** It sizes its Go heap from the memory available at Groth16 (12, 14 or 15
   GiB seen), so the Groth16 phase follows the memory left. A 2^27 run whose helper sees about 17 GiB
-  free would reach about 21.7 GiB like `exec28`'s 2^28 run, above the 19.50 figure. The helper takes
+  free would reach about 21.7 GiB like `exec28`'s 2^28 run, above the 20.25 figure (an extrapolation). The helper takes
   only what is free, so that excess comes out of available memory, not out of the reserve. Against a
   tight ceiling it could matter.
 - **Budgets other than 16 and 28.08 GiB.** The figures above 28.08 GiB, and between 16 and 28.08 GiB for
@@ -253,6 +294,25 @@ The `footprint(1)` tool rounds to whole GB above 10 GB. The first three runs use
   not kept. `without_cpu_prover` assumes the whole CPU prover is freed, so the start after a drop may
   still refuse (it did in `p1b`: 22.03 GiB usable, 22.50 needed). The real remedy is a fresh worker
   (hand-off to ZS3d / ZS11).
+
+## Tests and gates, round 3 (M5 Max 36 GB, macOS 27.2; memguard running)
+
+Logs in `/Users/user/zkminer/scratch/sp1/W4/ZS3/r4/logs`, runs in `r4/runs`. Disk before the builds: 63 GiB
+free on `/System/Volumes/Data`.
+
+| Gate | Command | Result |
+|---|---|---|
+| Shared table, unit | `cargo test -p zkminer-prover --lib sp1_metal_sizing` | **17/17 pass**. |
+| Host lib suite | `cargo test -p zkminer-prover --lib` (`unit-prover-lib.log`) | **333 pass**, 0 fail, 1 ignored. |
+| Worker, targeted | `gpu-run --light cargo test -p zkminer-prove-sp1 --bin zkminer-prove-sp1 -- metal_tier sp1_metal_sizing metal_device metal_capability threshold every_guest_command server_lifecycle prewarm per_job warmup_runs` (`unit-targeted.log`; `ZKMINER_SP1_GUESTS_DIR` = the D4 fixtures) | **71 pass**, 2 ignored. |
+| Worker, full unit suite | `gpu-run cargo test -p zkminer-prove-sp1 --bin zkminer-prove-sp1 -- --test-threads=1` (`unit-sp1-full.log`) | **133 pass**, 0 fail, 3 ignored (239 s). |
+| Release worker | `make -f Makefile.mac mac-build-sp1-worker` (`build-worker.log`), after the last code edit | rc 0; `sp1-check-link` minos 26.0. |
+| KS1 handshake, real worker | `ZKMINER_SP1_WORKER=target/sp1/release/zkminer-prove-sp1 gpu-run --light cargo test -p zkminer-prover --test sp1_metal_kill_switch -- --ignored` (`ks1-real-worker.log`) | **pass**. |
+| Handshake E2E, forced 2^28 | `r2/tools/hello.py` under `gpu-run --light` | `h8-forced28-ws16` (`2^28`, budget 16G): **declined**, variant 8, "SP1_METAL_TIER_SETTINGS=2^28 is set, but the GPU working-set budget (16.00 GiB) is below the 24 GiB the 2^28 settings are measured from [budget read from SP1_METAL_MAX_WORKING_SET_BYTES=16G]". `h9-forced28` (budget 28G): advertised, prewarm "starting the server with SP1_METAL_TIER_SETTINGS=2^28 (forced by the operator; … 25.00 GiB needed of 30.29 GiB usable)", given up at Shutdown. `h10-forced28-avail20`, `h11-forced27-ws16`: advertised (prewarm skipped by ZS9's own check). |
+| Prove E2E, forced 2^28 short of memory | `review-perf-r3/tools/drive.py <worker> fixtures/sp1/elf/zkop-mix-sp1-guest <home> r4/runs/p3-forced28-avail20 prove SP1_METAL_TIER_SETTINGS=2^28 ZKMINER_SP1_METAL_AVAILABLE_BYTES=20G` under `gpu-run --huge --no-budget` | Prove answered variant 8 in 0.06 s: "SP1_METAL_TIER_SETTINGS=2^28 is set, but not enough memory available … 20.00 GiB usable, 25.00 GiB needed for the 2^28 settings …; … set 2^27 or auto". Not `WORKER_DECLINED` (transient); no server started, no leftover process. |
+| clippy (macOS) | `cargo clippy -p zkminer-prove-sp1 -p zkminer-prover --all-targets --no-deps -- -D warnings` (`clippy-macos.log`) | **No finding in this item's files**. The 30 errors are the base's, in the same files as round 2 (`dispatcher.rs`, `memory.rs`, `discovery.rs`, `worker.rs`, `benchmark.rs`, `engine.rs`, `confinement.rs`, `warmup.rs`, `main.rs:3333`, `zkminer-netguard`). |
+| Linux type-check | `scratch/sp1/W4/ZS3/tools/xcheck.sh x86_64-unknown-linux-gnu <log> -p zkminer-prover --lib --tests` and `… -p zkminer-prove-sp1 --bins --tests` (`xcheck-linux-*.log`) | **rc 0** both; no warning in this item's files. Type-check only. Windows not re-run (no Windows-reachable line changed: both files are macOS-only or pure). |
+| rustfmt | `rustfmt --edition 2021` on `sp1_metal_sizing.rs`, `metal_tier.rs` | Applied; clean. |
 
 ## Tests and gates, round 2 (M5 Max 36 GB, macOS 27.2; memguard running)
 
@@ -320,15 +380,18 @@ Every Prove answered with a proof (response variant 4). No server was left behin
 
 ## Numbers
 
-- Figures: 2^28 21.75 GiB, 2^27 19.50 GiB (19.00 at a ≤16 GiB budget) for server + helper; worker 0.25
+- Figures: 2^28 21.75 GiB, 2^27 20.25 GiB (19.00 at a ≤16 GiB budget; 19.50 before round 3) for server + helper; worker 0.25
   GiB; CPU prover 7.25 GiB; reserve 3 GiB. Each is the largest measurement rounded up (table above),
   not a new estimate.
 - This Mac during round 1:
   - free + inactive 28.8-31.7 GiB at the start of each run, while other agents worked;
   - `recommendedMaxWorkingSetSize` 28.08 GiB;
   - wired 2.07-2.31 GiB (`vm_stat` 144,873-151,505 pages of 16 KiB).
-- The lines that follow on this Mac, with a fresh worker: 2^28 25.00 GiB, 2^27 22.75 GiB. That is 2^28 on
-  every quiet reading of this round.
+- The lines that follow on this Mac, with a fresh worker: 2^28 25.00 GiB, 2^27 23.50 GiB (22.75 before
+  round 3). That is 2^28 on every quiet reading of round 1. With the CPU prover held or about to be
+  built: 2^28 32.25 GiB, 2^27 30.75 GiB.
+- Round 3: no new proof was run (the figures come from the reviewers' existing samples). Handshake
+  readings: free + inactive 30.29 GiB (`h9`), budget 28.00 GiB (`SP1_METAL_MAX_WORKING_SET_BYTES=28G`).
 - Prove times are listed above, but they are not a benchmark: fibonacci, a loaded machine, a single run
   each.
 - Round 2 (this Mac, sampled every 0.25 s): wired by macOS 2.09 GiB at each handshake; free + inactive
@@ -349,9 +412,11 @@ Every Prove answered with a proof (response variant 4). No server was left behin
      (the 19.00 GiB figure) and the helper's "limiting its Go heap to" line.
 2. **16 GB Mac:** the handshake and `--benchmark` must refuse with the D2 message, and no server may start.
 3. **32 GB and 48 GB+ Macs:** the same line. Then one run each with `SP1_METAL_TIER_SETTINGS=2^28` and
-   `2^27`, recording the whole group's peak, to replace the figures assumed above 28.08 GiB.
+   `2^27`, recording the whole group's peak, to replace the figures assumed above 28.08 GiB. Since round
+   3 the worker refuses a forced 2^28 below a 24 GiB budget (a 32 GB Mac's is about 21.3 GiB): measure
+   2^28 there, if wanted, with the server alone as Z0 did, not through zk-miner.
 4. **A heavy guest** (zkop-mix or a real job's) through the worker, sampled as in `r1/tools/drive.py`, to
-   check the compressed phase against 21.75 / 19.50 GiB.
+   check the compressed phase against 21.75 / 20.25 GiB.
 
 ## Hand-offs
 

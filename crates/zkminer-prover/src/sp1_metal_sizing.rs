@@ -129,30 +129,30 @@ impl Setting {
     }
 
     /// The server group's peak `phys_footprint` (the server with its GPU allocations, plus its
-    /// Groth16 CPU helper; not the worker) over compressed proofs and a Groth16, at a working-set
-    /// budget of `working_set`: the largest measured, rounded up to a quarter GiB. **Not an upper
-    /// bound**: see below.
+    /// Groth16 CPU helper; not the worker) at a working-set budget of `working_set`: the maximum of
+    /// its compressed-phase and its Groth16-phase peaks over every measurement on record, rounded up
+    /// to a quarter GiB. **Not an upper bound**: see below.
     ///
-    /// | Setting | Budget | Measured (server + helper) | Figure |
-    /// |---|---|---|---|
-    /// | `2^28` | 28.08 GiB | 21.69 GiB (ZS3, Groth16, helper Go heap 15 GiB), 20.31 (ZS3); server max 20.55, group 20.60 (Z0, zkop-mix) | 21.75 GiB |
-    /// | `2^27` | 28.08 GiB | 19.29 GiB (ZS3, helper heap 14 GiB); server max 16.10, group 19.04 (Z0) | 19.50 GiB |
-    /// | `2^27` | 16 GiB | 18.84 GiB (ZS3, helper heap 12 GiB); server max 15.23, group 18.2 (V8, W3b gate) | 19.00 GiB |
+    /// | Setting | Budget | Compressed phase (server) | Groth16 phase (server + helper) | Figure |
+    /// |---|---|---|---|---|
+    /// | `2^28` | 28.08 GiB | 20.0-20.6 GiB (Z0); 12.0-12.41 (ZS3 runs and reviews) | 21.74, 21.69 (ZS3 r1, helper Go heap 15 GiB), 20.07-20.40 (ZS3 r1-r2), 19.83, 19.84 (ZS3 review r3); 19.5-20.6 (Z0) | 21.75 GiB |
+    /// | `2^27` | 28.08 GiB | 15.87-16.10 GiB (Z0); 11.0-12.06 (ZS3) | **20.01** (ZS3 review r3, x-exec), 19.84, 19.65 (review r3), 19.64 (review r1), 19.45, 19.29 (ZS3 r1), 18.0-18.79 (review r2); 18.3-19.0 (Z0) | 20.25 GiB |
+    /// | `2^27` | 16 GiB | 15.23 GiB (V8, W3b gate) | 18.84 (ZS3 r1, helper heap 12 GiB), 18.04 (ZS3 r1); 18.2 (V8, W3b gate) | 19.00 GiB |
     ///
-    /// The group peaks at Groth16, where the gnark helper sizes its Go heap from the memory then
-    /// available (12-15 GiB measured), so its peak follows the memory left, not only the setting.
-    /// A run whose helper sees more free memory than any measured one can therefore pass these
-    /// figures: a 2^27 run whose helper saw about 17 GiB free would reach about 21.7 GiB by the same
-    /// pattern (an extrapolation, not measured). Such a run is bounded by ZS2's footprint guard,
-    /// not by this table; the 2^27 run on a real 24 GB Mac, whose helper sees less, is owner
-    /// hardware (ZS12).
-    /// Between 16 and 28.08 GiB the 2^27 figure is the 28.08 GiB one (the larger). Above 28.08 GiB
-    /// nothing is measured: the same figures are assumed (ZS12 on owner hardware).
+    /// The Groth16 phase is the larger at every row: there the gnark helper sizes its Go heap from
+    /// the memory then available (12-15 GiB measured) beside the server's steady 5.3-5.8 GiB, so the
+    /// peak follows the memory left, not only the setting. A run whose helper sees more free memory
+    /// than any measured one can therefore pass these figures (not measured): such a run is bounded
+    /// by ZS2's footprint guard, not by this table; the 2^27 run on a real 24 GB Mac, whose helper
+    /// sees less, is owner hardware (ZS12).
+    /// Between 16 and 28.08 GiB the 2^27 figure is the 28.08 GiB one (the larger); the W4 gate's
+    /// 2^27 run at a 22.00 GiB budget peaked at 18.18 GiB (summed RSS, whole group), under it.
+    /// Above 28.08 GiB nothing is measured: the same figures are assumed (ZS12 on owner hardware).
     pub fn peak_bytes(self, working_set: u64) -> u64 {
         match self {
             Setting::Pow28 => 87 * Q,
             Setting::Pow27 if working_set <= WORKING_SET_24GB_TIER_MAX_BYTES => 76 * Q,
-            Setting::Pow27 => 78 * Q,
+            Setting::Pow27 => 81 * Q,
         }
     }
 
@@ -538,25 +538,41 @@ mod tests {
     #[test]
     fn the_figures_are_the_measurements_rounded_up() {
         assert_eq!(Setting::Pow28.peak_bytes(THIS_MAC_WS), gib(21.75));
-        assert_eq!(Setting::Pow27.peak_bytes(THIS_MAC_WS), gib(19.5));
+        assert_eq!(Setting::Pow27.peak_bytes(THIS_MAC_WS), gib(20.25));
         assert_eq!(Setting::Pow27.peak_bytes(16 * GIB), gib(19.0));
-        // Never below a measurement (ZS3's own, Z0's, V8's).
+        // Never below a measurement on record, compressed phase (server) or Groth16 phase (server +
+        // helper): ZS3's runs and reviews (r1-r3), Z0's, V8's and the W3b gate's.
+        let p28 = [
+            21.74, 21.69, 20.40, 20.31, 20.21, 20.20, 20.15, 20.07, 19.84, 19.83, 20.6, 12.41,
+        ];
+        let p27 = [
+            20.01, 19.84, 19.65, 19.64, 19.45, 19.29, 18.79, 18.64, 19.04, 19.0, 16.10, 12.06,
+        ];
+        let p27_16 = [18.84, 18.04, 18.2, 15.23];
         for (s, ws, measured) in [
-            (Setting::Pow28, THIS_MAC_WS, [21.69, 20.31, 20.60]),
-            (Setting::Pow27, THIS_MAC_WS, [19.29, 19.04, 16.10]),
-            (Setting::Pow27, 16 * GIB, [18.84, 18.2, 15.23]),
+            (Setting::Pow28, THIS_MAC_WS, &p28[..]),
+            (Setting::Pow27, THIS_MAC_WS, &p27[..]),
+            (Setting::Pow27, 16 * GIB, &p27_16[..]),
+            // Between 16 and 28.08 GiB the 28.08 GiB figure: the W4 gate's 22 GiB run (18.18).
+            (Setting::Pow27, 22 * GIB, &[18.18][..]),
         ] {
-            for m in measured {
+            for &m in measured {
                 assert!(s.peak_bytes(ws) >= gib(m), "{s:?} {ws} {m}");
             }
         }
+        // The largest 2^27 measurement at 28.08 GiB, rounded up to a quarter GiB, is the figure:
+        // the full 3 GiB reserve stands at the boundary (perf review round 3).
+        assert_eq!(
+            Setting::Pow27.peak_bytes(THIS_MAC_WS),
+            gib(20.01).div_ceil(Q) * Q
+        );
         const { assert!(WORKER_BYTES >= 55 << 20) };
         assert!(CPU_PROVER_BYTES >= gib(7.16));
         // Need now = server group + the worker's quarter GiB + 3 GiB, for a fresh worker.
         let m = mac(36 * GIB, 0, THIS_MAC_WS);
         let fresh = WORKER_BYTES - m.worker_held;
         assert_eq!(m.need(Setting::Pow28, 0, 0), gib(24.75) + fresh);
-        assert_eq!(m.need(Setting::Pow27, 0, 0), gib(22.5) + fresh);
+        assert_eq!(m.need(Setting::Pow27, 0, 0), gib(23.25) + fresh);
         // The 2^28 peak is above 2^27's at every budget, and 2^28 needs the larger budget.
         for ws in [14 * GIB, 16 * GIB, 17 * GIB, THIS_MAC_WS, 48 * GIB] {
             assert!(Setting::Pow28.peak_bytes(ws) > Setting::Pow27.peak_bytes(ws));
@@ -595,7 +611,8 @@ mod tests {
         assert!(!at(line27 - 1).unwrap_err().permanent());
         // This round's real readings: 28.8-31.7 GiB free + inactive on a quiet Mac.
         assert_eq!(at(gib(28.8)), Ok(Setting::Pow28));
-        assert_eq!(at(gib(23.0)), Ok(Setting::Pow27));
+        assert_eq!(at(gib(23.5)), Ok(Setting::Pow27));
+        assert!(at(gib(23.25)).is_err());
     }
 
     /// D2: a Mac below 24 GB is refused whatever it has free, permanently.
@@ -759,17 +776,17 @@ mod tests {
         m.risc0_held = 4 * GIB;
         assert_eq!(m.usable(), 26 * GIB);
         assert_eq!(choose(&m, 0), Ok(Setting::Pow28));
-        // A RISC Zero group holding 12 GiB: 2^28 would commit 37 GiB > 36, 2^27 34.75 fits.
+        // A RISC Zero group holding 12 GiB: 2^28 would commit 37 GiB > 36, 2^27 35.5 fits.
         m.risc0_held = 12 * GIB;
         assert_eq!(choose(&m, 0), Ok(Setting::Pow27));
-        // 14 GiB: 2^27 commits 36.75 > 36: transient.
+        // 14 GiB: 2^27 commits 37.5 > 36: transient.
         m.risc0_held = 14 * GIB;
         let got = choose(&m, 0).unwrap_err();
         assert_eq!(
             got,
             Refusal::TooMuchCommitted {
                 setting: Setting::Pow27,
-                committed: gib(19.5) + WORKER_BYTES + 14 * GIB + RESERVE_BYTES,
+                committed: gib(20.25) + WORKER_BYTES + 14 * GIB + RESERVE_BYTES,
                 host_ram: 36 * GIB
             }
         );
@@ -798,7 +815,7 @@ mod tests {
         assert_eq!(w.group_peak(Setting::Pow28, 0), gib(29.0));
         assert_eq!(choose(&w, 0), Ok(Setting::Pow28));
         // ... and about to build it beside a running server (`growth`): 7.25 GiB more needed.
-        let fresh = mac(36 * GIB, 30 * GIB, THIS_MAC_WS);
+        let fresh = mac(36 * GIB, 31 * GIB, THIS_MAC_WS);
         assert_eq!(
             fresh.need(Setting::Pow28, CPU_PROVER_BYTES, 0),
             fresh.need(Setting::Pow28, 0, 0) + CPU_PROVER_BYTES
@@ -943,7 +960,7 @@ mod tests {
         assert_eq!(this.available, 36 * GIB - gib(2.31));
         assert_eq!(never_fits(&this), None);
         assert_eq!(choose(&this, 0), Ok(Setting::Pow28));
-        // A 32 GB Mac (budget about 21.3 GiB, 2^27 only): 22.75 GiB needed of at most ~29.7.
+        // A 32 GB Mac (budget about 21.3 GiB, 2^27 only): 23.5 GiB needed of at most ~29.7.
         let m32 = HostMemory::best_case(32 * GIB, gib(21.33), Some(29 * GIB), gib(2.31));
         assert_eq!(never_fits(&m32), None);
         // Wired memory that leaves too little: declined permanently with both figures.
@@ -952,7 +969,7 @@ mod tests {
             never_fits(&wired),
             Some(Refusal::NeverFits {
                 bound: 22 * GIB,
-                need: gib(22.75)
+                need: gib(23.5)
             })
         );
         // A budget or a ceiling that never allows it stays its own (permanent) reason.

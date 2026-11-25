@@ -11,8 +11,9 @@
 //! At the handshake ([`static_refusal`]) the worker declines a Mac on which even the best case
 //! (installed RAM less macOS's wired memory) cannot fit the smaller setting, and a malformed
 //! `SP1_METAL_TIER_SETTINGS`, so that such a Mac is refused cleanly once instead of failing every
-//! proof; an operator's forced setting passes the best-case and ceiling checks (not D2 or the
-//! budget floor). Before a proving worker builds its CPU prover (`Execute`, `ProgramId`),
+//! proof; an operator's forced `2^27` passes the best-case and ceiling checks (not D2 or the
+//! budget floor), and a forced `2^28` passes nothing the rule checks for it ([`forced_2p28_misfit`]:
+//! the server accepts 2^28 at any budget, so zk-miner's check is the guard). Before a proving worker builds its CPU prover (`Execute`, `ProgramId`),
 //! [`cpu_prover_coming`] flags it, so that a server start from then on counts its 7 GiB, and checks
 //! a server already chosen without it; the worker ends that server between jobs when the two do
 //! not fit together, rather than refuse the CPU command.
@@ -33,7 +34,9 @@
 //! `ZKMINER_SP1_METAL_AVAILABLE_BYTES` and `ZKMINER_SP1_METAL_HOST_RAM_BYTES` lower the available
 //! and RAM figures, to try the choice on one Mac (never raise them). An operator's own
 //! `SP1_METAL_TIER_SETTINGS=2^27` or `2^28` forces that setting (logged, with a warning naming why
-//! it would not be chosen); `auto` or unset lets the worker choose.
+//! it would not be chosen); `auto` or unset lets the worker choose. A forced `2^28` still has to fit
+//! its own figures (budget, ceiling, RAM, memory available): below them the worker refuses it
+//! rather than start the larger setting unmeasured or into a shortage.
 //!
 //! macOS only, `std` and `libc` only.
 
@@ -354,10 +357,11 @@ pub(crate) enum Handshake {
 
 /// The handshake's verdict, as a pure function: D2 by installed RAM, then the operator's value (a
 /// malformed one is a permanent misconfiguration, declined here rather than at every server start),
-/// then [`sizing::never_fits`] on the Mac's best case (`best`; `None` when a figure could not be
+/// then, for a forced `2^28`, whether the best case fits 2^28 ([`forced_2p28_misfit`]), then
+/// [`sizing::never_fits`] on the Mac's best case (`best`; `None` when a figure could not be
 /// read, which declines nothing here: the server start then decides). The budget floor and D2 hold
 /// whatever the operator says; the best case not fitting (`NeverFits`) and the ceiling
-/// (`CeilingTooLow`) do not decline a forced setting, which is the operator's call, as at a server
+/// (`CeilingTooLow`) do not decline a forced `2^27`, which is the operator's call, as at a server
 /// start ([`decide`]), so that a 24 GB Mac can be measured through the worker.
 pub(crate) fn handshake_verdict(
     operator: Option<&str>,
@@ -372,6 +376,12 @@ pub(crate) fn handshake_verdict(
         Ok(forced) => forced,
         Err(message) => return Handshake::Decline(message),
     };
+    if forced == Some(Setting::Pow28) {
+        // The best case not fitting 2^28 lasts as long as the Mac and its configuration do.
+        if let Some(r) = best.and_then(|b| forced_2p28_misfit(b, 0)) {
+            return Handshake::Decline(forced_2p28_message(&r, budget_origin, true));
+        }
+    }
     let Some(refusal) = best.and_then(sizing::never_fits) else {
         return Handshake::Advertise;
     };
@@ -512,6 +522,54 @@ const NO_READING: &str = "could not read this Mac's available memory or its Meta
                           the SP1 Metal server's settings cannot be chosen; retry, or set \
                           SP1_METAL_TIER_SETTINGS=2^27 or 2^28 to start one anyway";
 
+/// The message for a forced `2^28` start without a reading.
+const NO_READING_2P28: &str = "could not read this Mac's memory or its Metal working set, so \
+                               SP1_METAL_TIER_SETTINGS=2^28 cannot be checked against the 2^28 \
+                               settings' figures and is not started; retry, or set 2^27 or auto";
+
+/// Why a forced `2^28` does not fit `m` with the worker growing by `growth`, if it does not: the same
+/// conditions as the rule's own ([`sizing::misfit`]: the 24 GiB budget 2^28 is measured from, the
+/// ceiling, installed RAM, the memory available), with no margin.
+pub(crate) fn forced_2p28_misfit(m: &HostMemory, growth: u64) -> Option<Refusal> {
+    sizing::misfit(m, Setting::Pow28, growth, 0)
+}
+
+/// The message refusing a forced `2^28` over `r` ([`forced_2p28_misfit`]); `best_case` when `r` was
+/// found on the Mac's best case (the handshake), where a shortage can never pass.
+fn forced_2p28_message(r: &Refusal, origin: &str, best_case: bool) -> String {
+    let env = sizing::TIER_SETTINGS_ENV;
+    let advice = "zk-miner does not start the 2^28 settings below their measured figures (the \
+                  server itself would accept them); set 2^27 or auto";
+    match *r {
+        Refusal::WorkingSetTooSmall { working_set } => format!(
+            "{env}=2^28 is set, but the GPU working-set budget ({:.2} GiB) is below the {:.0} GiB \
+             the 2^28 settings are measured from [budget {origin}]; {advice}",
+            gib(working_set),
+            gib(Setting::Pow28.min_working_set())
+        ),
+        Refusal::NotEnoughAvailable { usable, need, .. } if best_case => format!(
+            "{env}=2^28 is set, but this Mac can never have the {:.2} GiB free that the 2^28 \
+             settings need (the measured peak plus the {:.0} GiB reserve): at most {:.2} GiB can be \
+             free (installed RAM less what macOS keeps wired); {advice}",
+            gib(need),
+            gib(sizing::RESERVE_BYTES),
+            gib(usable)
+        ),
+        Refusal::TooMuchCommitted {
+            committed,
+            host_ram,
+            ..
+        } if best_case => format!(
+            "{env}=2^28 is set, but the 2^28 settings' measured peak and the {:.0} GiB reserve \
+             come to {:.2} GiB, more than this Mac's {:.2} GiB; {advice}",
+            gib(sizing::RESERVE_BYTES),
+            gib(committed),
+            gib(host_ram)
+        ),
+        ref r => format!("{env}=2^28 is set, but {}; {advice}", r.message()),
+    }
+}
+
 /// What [`decide`] reads beside the operator's value.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Reading<'a> {
@@ -529,7 +587,11 @@ pub(crate) struct Reading<'a> {
 
 /// The decision for a server start, as a pure function of the operator's value and the reading.
 /// D2 and the budget floor refuse whatever the operator says (from the full reading, or from the
-/// RAM and budget figures alone when it failed); any other misfit does not stop a forced setting.
+/// RAM and budget figures alone when it failed); any other misfit does not stop a forced `2^27`.
+/// A forced `2^28` is refused wherever 2^28 does not fit ([`forced_2p28_misfit`]: permanently for a
+/// budget below 24 GiB or a ceiling a fresh worker does not fit under, else transiently, as
+/// without a reading), because the server accepts 2^28 at any budget and zk-miner's admission is
+/// the only guard (W4 gate, owner decision after ZS3 review round 3).
 pub(crate) fn decide(operator: Option<&str>, r: Reading<'_>) -> Decision {
     let forced = match Setting::from_operator(operator) {
         Ok(forced) => forced,
@@ -560,6 +622,24 @@ pub(crate) fn decide(operator: Option<&str>, r: Reading<'_>) -> Decision {
             return refuse_floor(f);
         }
         return match forced {
+            // 2^28 is started only where its figures are known to fit (the server would accept it
+            // at any budget): a budget read below its own is permanent, anything else unknown waits.
+            Some(Setting::Pow28) => match r.working_set {
+                Some(working_set) if working_set < Setting::Pow28.min_working_set() => {
+                    Decision::Refuse {
+                        message: forced_2p28_message(
+                            &Refusal::WorkingSetTooSmall { working_set },
+                            r.budget_origin,
+                            false,
+                        ),
+                        permanent: true,
+                    }
+                }
+                _ => Decision::Refuse {
+                    message: NO_READING_2P28.to_string(),
+                    permanent: false,
+                },
+            },
             Some(setting) => Decision::Start {
                 setting,
                 forced: true,
@@ -572,6 +652,25 @@ pub(crate) fn decide(operator: Option<&str>, r: Reading<'_>) -> Decision {
     };
     if let Some(f) = floors(Some(m.host_ram), Some(m.working_set)) {
         return refuse_floor(f);
+    }
+    if forced == Some(Setting::Pow28) {
+        if let Some(refusal) = forced_2p28_misfit(m, r.growth) {
+            let permanent = match refusal {
+                Refusal::CeilingTooLow { ceiling, .. } => {
+                    // Permanent when a fresh worker's group would not fit under it either.
+                    let fresh = HostMemory {
+                        worker_held: 0,
+                        ..*m
+                    };
+                    fresh.group_peak(Setting::Pow28, 0) > ceiling
+                }
+                r => r.permanent(),
+            };
+            return Decision::Refuse {
+                message: forced_2p28_message(&refusal, r.budget_origin, false),
+                permanent,
+            };
+        }
     }
     match (sizing::choose_with_growth(m, r.growth, 0), forced) {
         (_, Some(setting)) => Decision::Start {
@@ -819,27 +918,37 @@ pub(crate) fn without_cpu_prover(m: &HostMemory) -> HostMemory {
 }
 
 /// Whether a worker that holds its CPU prover (`m.worker_held` counts it) should drop it before a
-/// server start: no setting fits with it, one would without it. A pure function of the reading.
-pub(crate) fn cpu_prover_blocks_start(m: &HostMemory) -> bool {
+/// server start: no setting fits with it, one would without it. With a forced `2^28` (`forced_2p28`),
+/// the same for 2^28 alone, the only setting that start may use. A pure function of the reading.
+pub(crate) fn cpu_prover_blocks_start(m: &HostMemory, forced_2p28: bool) -> bool {
+    if forced_2p28 {
+        return forced_2p28_misfit(m, 0).is_some()
+            && forced_2p28_misfit(&without_cpu_prover(m), 0).is_none();
+    }
     sizing::choose(m, 0).is_err() && sizing::choose(&without_cpu_prover(m), 0).is_ok()
 }
 
 /// Before a proving worker that holds its CPU prover starts a server (`Prove`, `Benchmark`): the
 /// reason to drop that CPU prover first, if it is what keeps every setting from fitting
 /// ([`cpu_prover_blocks_start`]). It is rebuilt by the next `Execute` / `ProgramId`, which the
-/// dispatcher sends to its measure pool once that exists. `None` when the operator forced a setting
-/// (it starts whatever is read) or the memory cannot be read.
+/// dispatcher sends to its measure pool once that exists. `None` when the operator forced `2^27`
+/// (it starts whatever is read), set a malformed value, or the memory cannot be read. A forced
+/// `2^28` is judged by 2^28's figures alone.
 pub(crate) fn cpu_prover_in_the_way() -> Option<String> {
-    if !matches!(
-        Setting::from_operator(operator_setting().as_deref()),
-        Ok(None)
-    ) {
-        return None;
-    }
+    let forced_2p28 = match Setting::from_operator(operator_setting().as_deref()) {
+        Ok(None) => false,
+        Ok(Some(Setting::Pow28)) => true,
+        Ok(Some(Setting::Pow27)) | Err(_) => return None,
+    };
     let m = read_host_memory()?;
-    cpu_prover_blocks_start(&m).then(|| {
+    cpu_prover_blocks_start(&m, forced_2p28).then(|| {
         format!(
-            "no setting fits beside the CPU prover this worker holds ({})",
+            "{} beside the CPU prover this worker holds ({})",
+            if forced_2p28 {
+                "the forced 2^28 settings do not fit"
+            } else {
+                "no setting fits"
+            },
             describe(&m)
         )
     })
@@ -881,7 +990,7 @@ mod tests {
     fn the_worker_chooses_unless_the_operator_forces() {
         let start = |setting, forced| Decision::Start { setting, forced };
         let roomy = mac(36 * GIB, 30 * GIB);
-        let tight = mac(36 * GIB, 23 * GIB);
+        let tight = mac(36 * GIB, 24 * GIB);
         let short = mac(36 * GIB, 12 * GIB);
         assert_eq!(decide(None, rd(Some(&roomy))), start(Setting::Pow28, false));
         assert_eq!(
@@ -893,14 +1002,95 @@ mod tests {
             start(Setting::Pow27, true)
         );
         assert_eq!(
-            decide(Some("2^28"), rd(Some(&tight))),
+            decide(Some("2^28"), rd(Some(&roomy))),
             start(Setting::Pow28, true)
         );
-        // A forced setting runs through a shortage (the operator's call; the guard still caps it).
+        // A forced 2^27 runs through a shortage (the operator's call; the guard still caps it).
         assert_eq!(
-            decide(Some("2^28"), rd(Some(&short))),
+            decide(Some("2^27"), rd(Some(&short))),
+            start(Setting::Pow27, true)
+        );
+        // A forced 2^28 does not (W4 gate, after review round 3): below its figures it is
+        // refused, transiently for memory, as an automatic choice would wait.
+        for m in [&tight, &short] {
+            match decide(Some("2^28"), rd(Some(m))) {
+                Decision::Refuse { message, permanent } => {
+                    assert!(!permanent, "{message}");
+                    assert!(
+                        message.contains("SP1_METAL_TIER_SETTINGS=2^28 is set")
+                            && message.contains("not enough memory")
+                            && message.contains("needed for the 2^28 settings")
+                            && message.contains("set 2^27 or auto"),
+                        "{message}"
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // Exactly at 2^28's line it starts; a byte below, it is refused.
+        let line = mac(36 * GIB, 0).need(Setting::Pow28, 0, 0);
+        assert_eq!(
+            decide(Some("2^28"), rd(Some(&mac(36 * GIB, line)))),
             start(Setting::Pow28, true)
         );
+        assert!(matches!(
+            decide(Some("2^28"), rd(Some(&mac(36 * GIB, line - 1)))),
+            Decision::Refuse {
+                permanent: false,
+                ..
+            }
+        ));
+        // A budget below 2^28's 24 GiB (the server would accept it): permanent, with the budget.
+        let mut small_budget = roomy;
+        small_budget.working_set = 16 * GIB;
+        match decide(Some("2^28"), rd(Some(&small_budget))) {
+            Decision::Refuse { message, permanent } => {
+                assert!(permanent, "{message}");
+                assert!(
+                    message.contains("budget (16.00 GiB) is below the 24 GiB")
+                        && message.contains("[budget test]"),
+                    "{message}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            decide(Some("2^27"), rd(Some(&small_budget))),
+            start(Setting::Pow27, true)
+        );
+        // The CPU prover about to be built counts for a forced 2^28 too.
+        let growing = Reading {
+            growth: sizing::CPU_PROVER_BYTES,
+            ..rd(Some(&roomy))
+        };
+        assert!(matches!(
+            decide(Some("2^28"), growing),
+            Decision::Refuse {
+                permanent: false,
+                ..
+            }
+        ));
+        // A ceiling 2^28's group never fits under, even fresh: permanent; one only this worker's
+        // CPU prover passes: transient.
+        let mut low_ceiling = roomy;
+        low_ceiling.ceiling = Some(21 * GIB);
+        assert!(matches!(
+            decide(Some("2^28"), rd(Some(&low_ceiling))),
+            Decision::Refuse {
+                permanent: true,
+                ..
+            }
+        ));
+        let mut warm = mac(36 * GIB, 36 * GIB);
+        warm.worker_held = sizing::CPU_PROVER_BYTES;
+        warm.ceiling = Some(25 * GIB);
+        assert!(matches!(
+            decide(Some("2^28"), rd(Some(&warm))),
+            Decision::Refuse {
+                permanent: false,
+                ..
+            }
+        ));
         match decide(None, rd(Some(&short))) {
             Decision::Refuse { message, permanent } => {
                 assert!(!permanent);
@@ -923,7 +1113,15 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(decide(Some("2^28"), rd(None)), start(Setting::Pow28, true));
+        assert_eq!(decide(Some("2^27"), rd(None)), start(Setting::Pow27, true));
+        // A forced 2^28 is not started unchecked.
+        match decide(Some("2^28"), rd(None)) {
+            Decision::Refuse { message, permanent } => {
+                assert!(!permanent);
+                assert!(message.contains("cannot be checked"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// The operator's warning names what decides: the budget, the memory, or neither.
@@ -948,7 +1146,7 @@ mod tests {
         );
         assert!(!w.contains("memory available"), "{w}");
         // Short of memory: the memory's figures.
-        let tight = mac(36 * GIB, 23 * GIB);
+        let tight = mac(36 * GIB, 24 * GIB);
         let w = forced_warning(Setting::Pow28, &tight).unwrap();
         assert!(
             w.contains("not enough memory") && w.contains("would start 2^27"),
@@ -1192,18 +1390,28 @@ mod tests {
         let freed = without_cpu_prover(&m);
         assert_eq!(freed.worker_held, 0);
         assert!(freed.available > 27 * GIB);
-        assert!(cpu_prover_blocks_start(&m));
+        assert!(cpu_prover_blocks_start(&m, false));
         // Roomy: it fits with the CPU prover, nothing is dropped.
         let mut roomy = m;
         roomy.available = 30 * GIB;
-        assert!(!cpu_prover_blocks_start(&roomy));
+        assert!(!cpu_prover_blocks_start(&roomy, false));
         // Short even without it: dropping would not help.
         let mut short = m;
         short.available = 10 * GIB;
-        assert!(!cpu_prover_blocks_start(&short));
+        assert!(!cpu_prover_blocks_start(&short, false));
         // A fresh worker: nothing to free.
         let fresh = mac(36 * GIB, 10 * GIB);
-        assert!(!cpu_prover_blocks_start(&fresh));
+        assert!(!cpu_prover_blocks_start(&fresh, false));
+        // A forced 2^28 is judged by 2^28 alone: 2^27 fits beside the CPU prover (no drop for
+        // the rule), 2^28 only without it (dropped for the forced setting).
+        let mut mid = m;
+        mid.available = 24 * GIB;
+        assert_eq!(sizing::choose(&mid, 0), Ok(Setting::Pow27));
+        assert!(!cpu_prover_blocks_start(&mid, false));
+        assert!(cpu_prover_blocks_start(&mid, true));
+        assert!(cpu_prover_blocks_start(&m, true));
+        assert!(!cpu_prover_blocks_start(&short, true));
+        assert!(!cpu_prover_blocks_start(&fresh, true));
     }
 
     /// A ceiling misfit caused by this worker's CPU prover is transient (a fresh worker fits); one
@@ -1254,14 +1462,32 @@ mod tests {
                 }
                 other => panic!("{other:?}"),
             }
+        }
+        // A forced 2^27 starts on what was read; a forced 2^28 waits for a full reading, and a
+        // budget read below its 24 GiB refuses it permanently.
+        for (host_ram, working_set) in [(Some(36 * GIB), Some(28 * GIB)), (None, None)] {
             assert!(matches!(
-                decide(Some(forced), partial(Some(36 * GIB), Some(28 * GIB))),
+                decide(Some("2^27"), partial(host_ram, working_set)),
                 Decision::Start { forced: true, .. }
             ));
             assert!(matches!(
-                decide(Some(forced), partial(None, None)),
-                Decision::Start { forced: true, .. }
+                decide(Some("2^28"), partial(host_ram, working_set)),
+                Decision::Refuse {
+                    permanent: false,
+                    ..
+                }
             ));
+        }
+        assert!(matches!(
+            decide(Some("2^27"), partial(Some(36 * GIB), Some(16 * GIB))),
+            Decision::Start { forced: true, .. }
+        ));
+        match decide(Some("2^28"), partial(Some(36 * GIB), Some(16 * GIB))) {
+            Decision::Refuse { message, permanent } => {
+                assert!(permanent);
+                assert!(message.contains("below the 24 GiB"), "{message}");
+            }
+            other => panic!("{other:?}"),
         }
         // Unforced, no reading: transient, unless D2 already refuses.
         assert!(matches!(
@@ -1300,19 +1526,38 @@ mod tests {
                 other => panic!("{op:?}: {other:?}"),
             }
         }
-        for (op, setting) in [
-            (Some("2^27"), Setting::Pow27),
-            (Some("2^28"), Setting::Pow28),
-        ] {
-            match v(op, Some(&best)) {
-                Handshake::AdvertiseForced { setting: s, why } => {
-                    assert_eq!(s, setting);
-                    assert!(why.contains("can never have"), "{why}");
-                }
-                other => panic!("{op:?}: {other:?}"),
+        match v(Some("2^27"), Some(&best)) {
+            Handshake::AdvertiseForced { setting, why } => {
+                assert_eq!(setting, Setting::Pow27);
+                assert!(why.contains("can never have"), "{why}");
             }
+            other => panic!("{other:?}"),
         }
-        // The ceiling (19 GiB, below 2^27's 19.25 GiB group) likewise.
+        // A forced 2^28 there is declined: its budget (16 GiB) is below its 24 GiB.
+        match v(Some("2^28"), Some(&best)) {
+            Handshake::Decline(m) => assert!(
+                m.contains("SP1_METAL_TIER_SETTINGS=2^28 is set") && m.contains("below the 24 GiB"),
+                "{m}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        // On this Mac's best case a forced 2^28 is advertised; with so much wired that 2^28 can
+        // never fit (but 2^27 can), declined with the best case's figures.
+        let this = HostMemory::best_case(36 * GIB, 30_150_672_384, Some(33 * GIB), 2 * GIB);
+        assert_eq!(v(Some("2^28"), Some(&this)), Handshake::Advertise);
+        let wired = HostMemory::best_case(36 * GIB, 30_150_672_384, Some(33 * GIB), 12 * GIB);
+        assert_eq!(sizing::never_fits(&wired), None);
+        match v(Some("2^28"), Some(&wired)) {
+            Handshake::Decline(m) => assert!(
+                m.contains("can never have the 25.00 GiB free that the 2^28 settings need"),
+                "{m}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(v(None, Some(&wired)), Handshake::Advertise);
+        // No reading: advertised (the server start decides).
+        assert_eq!(v(Some("2^28"), None), Handshake::Advertise);
+        // The ceiling (19 GiB, below 2^27's 20.5 GiB group) likewise.
         let mut low = mac(36 * GIB, 30 * GIB);
         low.ceiling = Some(19 * GIB);
         let low = HostMemory::best_case(36 * GIB, low.working_set, low.ceiling, 2 * GIB);
