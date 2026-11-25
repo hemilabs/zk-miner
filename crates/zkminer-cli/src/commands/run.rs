@@ -7021,6 +7021,9 @@ async fn miner_brain(
                                 );
                             }
                             if sp1_pause.is_some() {
+                                // ZS11: an SP1 job waits; idle RISC Zero memory that keeps the
+                                // pause is given back (rate-limited, logged; no-op off macOS).
+                                let _ = pool.make_room_for_paused_sp1();
                                 continue;
                             }
                             if !pool.backend_fits_for_claim(

@@ -45,7 +45,8 @@
 #     worker's --metal-arch and the Metal device probe, so it needs a Mac with a GPU; run it under
 #     gpu-run --light.)
 #     KIT_SP1_TEST_SKIP_GPU=1 (CI, ZS7: a runner may have no Apple GPU) leaves out 6a, the one
-#     case that probes the device; 6b-6d need none.
+#     case that probes the device; 6b-6e need none. 6e (ZS11): --sp1 with a proof is refused (exit
+#     10) while a process named zkminer of this user runs.
 # KEEP_KITS=<dir> copies the two kits of cases 1 and 2 there (for test-check-macos-kit.sh).
 # SP1_TEST_TREE=<dir>: the hemilabs/sp1 tree whose crates/verifier/vk-artifacts/groth16_vk.bin the
 # stand-in SP1 tree takes (default <repo>/../deps/sp1-metal; CI: the job's checkout).
@@ -351,6 +352,16 @@ if [ -n "$sp1_kit" ] && [ -x "$P/provers/zkminer-prove-sp1" ]; then
   inst "$k5/tools/macos-smoke.sh" --prefix "$P" --no-proof > "$T/s3.log" 2>&1 && r=0 || r=$?
   [ $r = 8 ] && ok "6c: the same without --sp1 (SP1 is installed): exit 8" || { no "6c: exit $r"; tail -5 "$T/s3.log" | sed 's/^/    /'; }
   xattr -d com.apple.quarantine "$H/.sp1/bin/sp1-gpu-server-metal"
+  # ZS11: an SP1 proof is refused beside a running zkminer process (a program named zkminer that
+  # sleeps stands in for the miner; a copy of /bin/sleep is killed by macOS), before anything is
+  # launched; --no-proof is not.
+  printf '#include <unistd.h>\nint main(void) { sleep(60); return 0; }\n' | cc -x c -o "$T/zkminer" -
+  "$T/zkminer" & fake=$!
+  inst "$k5/tools/macos-smoke.sh" --prefix "$P" --sp1 > "$T/s4.log" 2>&1 && r=0 || r=$?
+  [ $r = 10 ] && grep -q "($fake zkminer)" "$T/s4.log" && ! grep -q '== launch' "$T/s4.log" \
+    && ok "6e: --sp1 with a proof beside a running zkminer: exit 10, named, nothing launched" \
+    || { no "6e: exit $r"; tail -5 "$T/s4.log" | sed 's/^/    /'; }
+  kill "$fake" 2>/dev/null; wait "$fake" 2>/dev/null || true
   inst "$k5/install.sh" --uninstall --prefix "$P" > "$T/u.log" 2>&1
   [ ! -e "$P/provers/zkminer-prove-sp1" ] && [ ! -e "$P/provers/sp1-gpu-server-metal" ] && [ ! -e "$H/.sp1/bin/sp1-gpu-server-metal" ] \
     && [ -f "$T/circuits/v6.1.0/.complete" ] && grep -q 'SP1.s Groth16 circuit' "$T/u.log" \

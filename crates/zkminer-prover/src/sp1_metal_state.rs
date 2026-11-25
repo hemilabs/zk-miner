@@ -30,6 +30,26 @@ fn prefix(dispatcher_pid: u32) -> String {
     format!("zkminer-sp1-metal-{dispatcher_pid}-")
 }
 
+/// The `slot` part of [`state_file`]'s name for a dispatcher slot key (`sp1:metal:0` ->
+/// `metal-0`), as `gpu_env` names it when it spawns the worker; `None` for a key without a GPU tag.
+pub fn slot_of_key(key: &str) -> Option<String> {
+    let mut parts = key.splitn(3, ':');
+    let _backend = parts.next()?;
+    let gpu_tag = parts.next()?;
+    Some(format!("{gpu_tag}-{}", parts.next().unwrap_or("x")))
+}
+
+/// SP1 Metal port ZS11: the busy marker of GPU `gpu` (`metal-0`) of the dispatcher
+/// `dispatcher_pid` (`crate::sp1_metal_coexist`). Not a `*.state` file, so [`paused`] never reads
+/// it as a worker's record.
+pub fn busy_file(dir: &Path, dispatcher_pid: u32, gpu: &str) -> PathBuf {
+    let gpu: String = gpu
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    dir.join(format!("zkminer-metal-busy-{dispatcher_pid}-{gpu}.marker"))
+}
+
 /// Why an SP1 worker of `dispatcher_pid` is paused, if a fresh record in `dir` says one is (at
 /// `now`, Unix time).
 pub fn paused(dir: &Path, dispatcher_pid: u32, now: Duration) -> Option<String> {
@@ -57,6 +77,18 @@ pub fn paused(dir: &Path, dispatcher_pid: u32, now: Duration) -> Option<String> 
         }
     }
     None
+}
+
+/// SP1 Metal port ZS11: the record in the state file `path` (one slot's), if it is fresh at `now`
+/// (Unix time) and its writer is a live worker of this dispatcher. Fails open like [`paused`]:
+/// `None` means "not known".
+pub fn record_in(path: &Path, now: Duration) -> Option<Record> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let r = Record::parse(&std::fs::read_to_string(path).ok()?)?;
+    (r.is_fresh(now) && alive(r.pid)).then_some(r)
 }
 
 /// Whether the record's writer `pid` is a live worker of this dispatcher. On macOS (where the
@@ -134,6 +166,24 @@ mod tests {
             backoff: 0,
             reason: "not enough memory".into(),
         }
+    }
+
+    /// ZS11: the slot part of a key is `gpu_env`'s, and the busy marker is never a state record.
+    #[test]
+    fn the_busy_marker_is_named_per_dispatcher_and_gpu_and_is_no_state_record() {
+        assert_eq!(slot_of_key("sp1:metal:0").as_deref(), Some("metal-0"));
+        assert_eq!(slot_of_key("sp1:metal").as_deref(), Some("metal-x"));
+        assert_eq!(slot_of_key("sp1"), None);
+        let dir = Path::new("/d");
+        let busy = busy_file(dir, 7, "metal-0");
+        assert_eq!(busy, Path::new("/d/zkminer-metal-busy-7-metal_0.marker"));
+        assert!(!busy.to_str().unwrap().ends_with(".state"));
+        assert_ne!(busy_file(dir, 8, "metal-0"), busy);
+        // The worker's state file of the same slot, and its starting marker beside it.
+        let state = state_file(dir, 7, &slot_of_key("sp1:metal:0").unwrap());
+        assert_eq!(state, Path::new("/d/zkminer-sp1-metal-7-metal_0.state"));
+        let starting = crate::sp1_metal_coexist::starting_file(&state);
+        assert!(!starting.to_str().unwrap().ends_with(".state"));
     }
 
     #[test]

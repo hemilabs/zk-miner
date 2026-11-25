@@ -1423,6 +1423,14 @@ pub(crate) fn wait_for_freed(before: Option<(u64, u64)>, timeout: Duration) -> (
 /// What free + inactive must rise by within a second for [`wait_for_freed`] to keep waiting.
 const FREED_STEP: u64 = 64 << 20;
 
+/// Whether the adaptation holds this worker paused now (SP1 Metal port ZS11): no server is started
+/// in the background then (`start_prewarm` in `main.rs`). The pause's end prewarms one
+/// ([`Step::Prewarm`]), which needs no other prewarm pending: a background start refused as paused
+/// would stay pending, giving nothing, and that prewarm would never come.
+pub(crate) fn paused_now() -> bool {
+    state().adapter.as_ref().and_then(Adapter::level) == Some(Level::Paused)
+}
+
 /// What the worker loop does between jobs for the adaptation ([`between_jobs`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Step {

@@ -3289,6 +3289,336 @@ impl MeasureSetupError {
     }
 }
 
+/// SP1 Metal port ZS11: how long the SP1 worker must have been paused for memory before an SP1 job
+/// waiting for it recycles idle RISC Zero workers ([`WorkerPool::make_room_for_paused_sp1`]): the
+/// adaptation's resume hold (`sp1_metal_adapt::Config::resume_hold`, 60 s), so a pause that ends by
+/// itself (the tail of a RISC Zero proof) costs no warm worker.
+#[cfg(target_os = "macos")]
+const SP1_PAUSED_RECLAIM_AFTER: Duration = Duration::from_secs(60);
+
+/// SP1 Metal port ZS11: at most one such recycle per this long: the adaptation's dwell
+/// (`sp1_metal_adapt::Config::dwell`, 10 min), so the two backends do not take turns at the pace of
+/// the claim loop.
+#[cfg(target_os = "macos")]
+const SP1_PAUSED_RECLAIM_EVERY: Duration = Duration::from_secs(600);
+
+/// SP1 Metal port ZS11: the host-memory figure an SP1 proof on a Mac is charged at least, from ZS3's
+/// sizing table (`sp1_metal_sizing`): the whole group's peak (worker, server and its Groth16
+/// helper) of the setting the worker runs, `level` (its ZS3d record), else the one the operator
+/// forced, else the larger one the working-set budget `working_set` allows (what ZS3 would start
+/// with plenty of memory), so the figure is never below what that worker can use. A paused worker
+/// is charged the setting it resumes at (`2^27`).
+#[cfg(target_os = "macos")]
+fn sp1_metal_floor_bytes(
+    level: Option<crate::sp1_metal_adapt::Level>,
+    forced: Option<crate::sp1_metal_sizing::Setting>,
+    working_set: u64,
+) -> u64 {
+    use crate::sp1_metal_adapt::Level;
+    use crate::sp1_metal_sizing::{Setting, WORKER_BYTES};
+    let setting = match (level, forced) {
+        (_, Some(forced)) => forced,
+        (Some(Level::Run(s)), None) => s,
+        (Some(Level::Paused), None) => Setting::Pow27,
+        (None, None) if working_set >= Setting::Pow28.min_working_set() => Setting::Pow28,
+        (None, None) => Setting::Pow27,
+    };
+    setting.peak_bytes(working_set).saturating_add(WORKER_BYTES)
+}
+
+/// SP1 Metal port ZS11: which idle workers ([`WorkerPool::make_room_for_paused_sp1`]) to recycle,
+/// largest first, so that `available` plus what they hold reaches `need`, and what they hold; `None`
+/// when it is reached already (the pause ends by itself) or not even with all of them (they stay
+/// warm for nothing otherwise).
+#[cfg(target_os = "macos")]
+fn plan_paused_sp1_reclaim(
+    available: u64,
+    need: u64,
+    holdings: &mut [(String, u64)],
+) -> Option<(Vec<String>, u64)> {
+    if available >= need {
+        return None;
+    }
+    holdings.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut freed = 0u64;
+    let mut victims = Vec::new();
+    for (k, held) in holdings.iter() {
+        if available.saturating_add(freed) >= need {
+            break;
+        }
+        freed = freed.saturating_add(*held);
+        victims.push(k.clone());
+    }
+    (available.saturating_add(freed) >= need).then_some((victims, freed))
+}
+
+/// SP1 Metal port ZS11: the busy marker of RISC Zero work on the Apple GPU
+/// (`crate::sp1_metal_coexist`), removed when this is dropped: when the proof, benchmark or
+/// calibration that holds the GPU ends, on every path.
+#[cfg(target_os = "macos")]
+struct MetalBusy {
+    path: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MetalBusy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl WorkerPool {
+    /// The keys of this pool's SP1 slots on the Apple GPU.
+    fn sp1_metal_keys(&self) -> impl Iterator<Item = &String> {
+        self.workers.keys().filter(|k| {
+            let mut parts = k.split(':');
+            parts.next() == Some(zkminer_prover_protocol::BACKEND_SP1)
+                && parts.next() == Some("metal")
+        })
+    }
+
+    /// The ZS3d state file of SP1 slot `key` (the path `gpu_env` hands its worker).
+    fn sp1_metal_state_file(key: &str) -> Option<PathBuf> {
+        Some(crate::sp1_metal_state::state_file(
+            &std::env::temp_dir(),
+            std::process::id(),
+            &crate::sp1_metal_state::slot_of_key(key)?,
+        ))
+    }
+
+    /// The busy marker the SP1 workers on the Apple GPU read (one GPU: `metal-0`).
+    fn metal_busy_file() -> PathBuf {
+        crate::sp1_metal_state::busy_file(&std::env::temp_dir(), std::process::id(), "metal-0")
+    }
+
+    /// While RISC Zero work holds the Apple GPU (`key` is a RISC Zero Metal slot and the caller
+    /// holds the `metal` GPU guard), the busy marker that keeps every SP1 worker of this pool from
+    /// starting a server in the background; `bytes` is what that work reserved. `None` for any other
+    /// slot, or a pool with no SP1 slot on the Apple GPU (nobody reads it). A marker that cannot be
+    /// written is logged and the work goes on (it is a courtesy, not a guard: the SP1 worker's own
+    /// sizing still reads the memory then).
+    fn metal_busy_marker(&self, key: &str, bytes: u64) -> Option<MetalBusy> {
+        let mut parts = key.split(':');
+        let backend = parts.next()?;
+        if !is_risc0_metal(backend, parts.next()?) || self.sp1_metal_keys().next().is_none() {
+            return None;
+        }
+        let path = Self::metal_busy_file();
+        let marker = crate::sp1_metal_coexist::Marker {
+            kind: crate::sp1_metal_coexist::Kind::Busy,
+            pid: std::process::id(),
+            at: crate::sp1_metal_coexist::now_unix().as_secs().max(1),
+            bytes,
+            what: key.to_string(),
+        };
+        match crate::sp1_metal_coexist::write(&path, &marker) {
+            Ok(()) => Some(MetalBusy { path }),
+            Err(e) => {
+                tracing::warn!(
+                    "{key}: could not write the Apple GPU's busy marker {} ({e}); an SP1 worker may \
+                     start its server in the background during this work",
+                    path.display()
+                );
+                None
+            }
+        }
+    }
+
+    /// What each SP1 slot's server start under way will still add (its worker's starting marker:
+    /// the footprint the server grows to, less what the slot's group holds now), for slots whose
+    /// marker is fresh and written by their live worker. Empty when none starts.
+    fn sp1_metal_growth(&self) -> Vec<(String, u64)> {
+        let now = crate::sp1_metal_coexist::now_unix();
+        self.sp1_metal_keys()
+            .filter_map(|key| {
+                let state = Self::sp1_metal_state_file(key)?;
+                let m = crate::sp1_metal_coexist::read(
+                    &crate::sp1_metal_coexist::starting_file(&state),
+                    crate::sp1_metal_coexist::Kind::Starting,
+                    now,
+                )?;
+                let pid = self.workers.get(key)?.pid.load(Ordering::Acquire);
+                if pid == 0
+                    || m.pid != pid
+                    || !crate::sp1_metal_adapt::writer_alive(m.pid, std::process::id())
+                {
+                    return None;
+                }
+                let held = self.current_host_bytes_for_slot(key).unwrap_or(0);
+                let to_come = m.bytes.saturating_sub(held);
+                (to_come > 0).then(|| (key.clone(), to_come))
+            })
+            .collect()
+    }
+
+    /// [`sp1_metal_floor_bytes`] for this pool: `None` without an SP1 slot on the Apple GPU. The
+    /// level is the first slot's record (a Mac has one GPU, so one SP1 Metal slot); the working set
+    /// is what the SP1 server's own budget rule gives (`sp1_metal_sizing::working_set_budget`) from
+    /// the slot's GPU figure (`hw.memsize` less 8 GiB, within 0.1 GiB of
+    /// `recommendedMaxWorkingSetSize` on the Macs measured) and the budget variables of this process,
+    /// which the worker inherits.
+    fn sp1_metal_host_floor(&self) -> Option<u64> {
+        use crate::sp1_metal_sizing as sizing;
+        let key = self.sp1_metal_keys().min()?;
+        let recommended = self
+            .workers
+            .get(key)?
+            .vram_bytes
+            .or_else(|| crate::memory::mem_total_bytes().and_then(metal_vram_budget_bytes))?;
+        let [primary, alias] = sizing::MAX_WORKING_SET_ENVS.map(|v| std::env::var(v).ok());
+        let working_set =
+            sizing::working_set_budget(recommended, primary.as_deref(), alias.as_deref());
+        let forced = sizing::Setting::from_operator(
+            std::env::var(sizing::TIER_SETTINGS_ENV).ok().as_deref(),
+        )
+        .ok()
+        .flatten();
+        let level = Self::sp1_metal_state_file(key)
+            .and_then(|f| {
+                crate::sp1_metal_state::record_in(&f, crate::sp1_metal_coexist::now_unix())
+            })
+            .map(|r| r.level);
+        let floor = sp1_metal_floor_bytes(level, forced, working_set);
+        // Never past what the ledger's committed term can ever admit (RAM less the reserve): a Mac
+        // on which the figure cannot fit at all is declined by the worker at the handshake (ZS3),
+        // and an operator's forced setting there must not be refused forever by the floor instead.
+        Some(match crate::memory::mem_total_bytes() {
+            Some(total) => {
+                floor.min(total.saturating_sub(crate::memory::DEFAULT_HOST_RESERVE_BYTES))
+            }
+            None => floor,
+        })
+    }
+
+    /// The idle SP1 measure workers (`{backend}:measure:{i}`) and what each holds: on a Mac each one
+    /// keeps its CPU prover (about 7 GiB, ZS3) for its life, in the same unified memory the GPU
+    /// proofs use. A proof of either backend may recycle them (`make_host_room`): a measure worker
+    /// holds no GPU state and is started again by the next measurement (`measure_slot`).
+    fn idle_measure_holdings(&self) -> Vec<(String, u64)> {
+        self.measure_workers
+            .iter()
+            .flat_map(|(backend, pool)| {
+                pool.iter()
+                    .enumerate()
+                    .map(move |(i, e)| (format!("{backend}:measure:{i}"), e))
+            })
+            .filter(|(_, e)| e.slot.try_lock().is_ok_and(|slot| slot.handle.is_some()))
+            .filter_map(|(key, e)| {
+                let pid = e.pid.load(Ordering::Acquire);
+                (pid != 0)
+                    .then(|| crate::memory::anon_memory_of_pid(pid, None))
+                    .flatten()
+                    .map(|held| (key, held))
+            })
+            .collect()
+    }
+
+    /// [`WorkerPool::make_room_for_paused_sp1`] on a Mac: see there. `holds_gpu`: the caller holds
+    /// the Apple GPU's guard already (an SP1 dispatch), so nothing else proves on it.
+    fn reclaim_for_paused_sp1(&self, holds_gpu: bool) -> Option<String> {
+        use crate::sp1_metal_adapt::Level;
+        // One dispatcher per process: the rate limit is the process's.
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        if self.closing.load(Ordering::Acquire) {
+            return None;
+        }
+        let key = self.sp1_metal_keys().min()?.clone();
+        let now = crate::sp1_metal_coexist::now_unix();
+        let record = crate::sp1_metal_state::record_in(&Self::sp1_metal_state_file(&key)?, now)?;
+        if record.level != Level::Paused
+            || now.as_secs().saturating_sub(record.changed) < SP1_PAUSED_RECLAIM_AFTER.as_secs()
+        {
+            return None;
+        }
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < SP1_PAUSED_RECLAIM_EVERY) {
+            return None;
+        }
+        // Only while nothing proves on the Apple GPU, and nothing starts to while this runs.
+        let gpu = self.gpu_lock_for(&key)?;
+        let _gpu = if holds_gpu {
+            None
+        } else {
+            Some(gpu.try_lock().ok()?)
+        };
+        let mut holdings: Vec<(String, u64)> = self
+            .idle_host_holdings_except(zkminer_prover_protocol::BACKEND_SP1)
+            .into_iter()
+            .filter(|(k, held)| {
+                *held >= MIN_RECLAIMABLE_HOST
+                    && (k.contains(":measure:") || {
+                        let mut parts = k.split(':');
+                        matches!((parts.next(), parts.next()), (Some(b), Some(t)) if is_risc0_metal(b, t))
+                    })
+            })
+            .collect();
+        if holdings.is_empty() {
+            return None;
+        }
+        let available = crate::memory::mem_available_bytes()?;
+        // The pause ends at 2^27 (the floor of a paused worker), once that fits with the
+        // adaptation's margin (`Config::margin`) beside the reserve.
+        let need = self
+            .sp1_metal_host_floor()?
+            .saturating_add(crate::sp1_metal_sizing::RESERVE_BYTES)
+            .saturating_add(crate::sp1_metal_adapt::Config::DEFAULT.margin);
+        let (victims, freed) = plan_paused_sp1_reclaim(available, need, &mut holdings)?;
+        let gone = self.evict_idle_siblings(&key, &victims, "host RAM for SP1 to resume");
+        if gone.is_empty() {
+            return None;
+        }
+        *last = Some(Instant::now());
+        drop(last);
+        Some(format!(
+            "SP1 on Metal has been paused for memory for {} s with SP1 jobs waiting: recycled the \
+             idle {} ({:.1} GiB, {:.1} GiB available, {:.1} GiB needed for 2^27 with the margin), \
+             so it can resume; again at most every {} min",
+            now.as_secs().saturating_sub(record.changed),
+            gone.join(", "),
+            freed as f64 / (1u64 << 30) as f64,
+            available as f64 / (1u64 << 30) as f64,
+            need as f64 / (1u64 << 30) as f64,
+            SP1_PAUSED_RECLAIM_EVERY.as_secs() / 60
+        ))
+    }
+
+    /// `idle_host_holdings_except`'s Mac part: an SP1 slot's server start under way adds what it
+    /// will still take (for another backend's proof), and the idle SP1 measure workers join.
+    fn with_macos_idle_holdings(
+        &self,
+        backend: &str,
+        mut holdings: Vec<(String, u64)>,
+    ) -> Vec<(String, u64)> {
+        if backend != zkminer_prover_protocol::BACKEND_SP1 {
+            for (key, to_come) in self.sp1_metal_growth() {
+                if let Some((_, held)) = holdings.iter_mut().find(|(k, _)| *k == key) {
+                    *held = held.saturating_add(to_come);
+                }
+            }
+        }
+        holdings.extend(self.idle_measure_holdings());
+        holdings
+    }
+
+    /// Why SP1 slot `key`'s worker refused a proof while paused for memory, when its record says it
+    /// is paused now (ZS3d): its own server start found too little memory (which pauses it), or the
+    /// pause began in the instant before the dispatch. Read from the worker's state file, never from
+    /// the error's text, which a guest can write. `None` for other slots or no pause.
+    fn sp1_metal_refused_while_paused(&self, key: &str) -> Option<String> {
+        self.sp1_metal_keys().find(|k| k.as_str() == key)?;
+        let state = Self::sp1_metal_state_file(key)?;
+        match crate::sp1_metal_state::record_in(&state, crate::sp1_metal_coexist::now_unix())?.level
+        {
+            crate::sp1_metal_adapt::Level::Paused => Some(format!(
+                "its worker's state file {} says paused",
+                state.display()
+            )),
+            crate::sp1_metal_adapt::Level::Run(_) => None,
+        }
+    }
+}
+
 impl WorkerPool {
     /// Create a new pool. Does NOT discover or spawn workers yet.
     /// `benchmark_timeout` sets the per-suite benchmark deadline (None = no timeout).
@@ -3673,6 +4003,18 @@ impl WorkerPool {
                     &std::env::temp_dir(),
                     std::process::id(),
                     &slot,
+                )
+                .to_string_lossy()
+                .into_owned(),
+            );
+            // ZS11: the Apple GPU's busy marker, which the dispatcher keeps while RISC Zero work
+            // holds the GPU; the worker starts no server in the background while it is there.
+            env.insert(
+                crate::sp1_metal_coexist::BUSY_FILE_ENV.into(),
+                crate::sp1_metal_state::busy_file(
+                    &std::env::temp_dir(),
+                    std::process::id(),
+                    "metal-0",
                 )
                 .to_string_lossy()
                 .into_owned(),
@@ -4754,6 +5096,13 @@ impl WorkerPool {
             None,
             self.benchmark_timeout_for(key),
         )?;
+        // SP1 Metal port ZS11: no SP1 server start in the background during a RISC Zero
+        // calibration proof.
+        #[cfg(target_os = "macos")]
+        let _metal_busy = self.metal_busy_marker(
+            key,
+            self.expected_host_peak(key.split(':').next().unwrap_or(key)),
+        );
 
         // Size the segment to what is actually free, rather than refusing the card.
         //
@@ -5346,6 +5695,12 @@ impl WorkerPool {
         // suite's sizing is chosen inside the worker from its spawn environment, which is where the
         // available-VRAM figure is handed to it.
         let _vram_budget = self.check_vram_budget(key, None)?;
+        // SP1 Metal port ZS11: no SP1 server start in the background during a RISC Zero benchmark.
+        #[cfg(target_os = "macos")]
+        let _metal_busy = self.metal_busy_marker(
+            key,
+            self.expected_host_peak(key.split(':').next().unwrap_or(key)),
+        );
 
         let entry = self
             .workers
@@ -5753,6 +6108,12 @@ impl WorkerPool {
         // suite's sizing is chosen inside the worker from its spawn environment, which is where the
         // available-VRAM figure is handed to it.
         let _vram_budget = self.check_vram_budget(key, None)?;
+        // SP1 Metal port ZS11: no SP1 server start in the background during a RISC Zero benchmark.
+        #[cfg(target_os = "macos")]
+        let _metal_busy = self.metal_busy_marker(
+            key,
+            self.expected_host_peak(key.split(':').next().unwrap_or(key)),
+        );
 
         let entry = self
             .workers
@@ -7461,17 +7822,35 @@ impl WorkerPool {
     /// anything is admitted, so an unbenchmarked 2-GPU box would sit idle reporting only that it
     /// "cannot fit it right now". Same reason `unmeasured_peak_for` exists at all.
     pub fn expected_host_peak(&self, backend: &str) -> u64 {
-        self.expected_peaks
+        let stored = self
+            .expected_peaks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(backend)
-            .copied()
-            .unwrap_or_else(|| {
-                crate::memory::admissible_unmeasured_peak_for(
-                    backend,
-                    crate::memory::mem_total_bytes().unwrap_or(u64::MAX),
-                )
-            })
+            .copied();
+        let default = || {
+            crate::memory::admissible_unmeasured_peak_for(
+                backend,
+                crate::memory::mem_total_bytes().unwrap_or(u64::MAX),
+            )
+        };
+        // SP1 on a Mac (SP1 Metal port ZS11, the ZS2/ZS3/ZS4/ZS12 hand-off): never below ZS3's
+        // table figure for the setting its worker runs, which the Linux-measured 18 GiB default (and
+        // `max_admissible_budget`'s clamp, 15 GiB on a 24 GB Mac) undercut, so a RISC Zero worker
+        // beside it was not recycled when the SP1 proof needed its memory. A stored figure below
+        // what the benchmark path can produce (it floors at the default) is a test's explicit one
+        // and is kept.
+        #[cfg(target_os = "macos")]
+        if backend == zkminer_prover_protocol::BACKEND_SP1 {
+            if let Some(floor) = self.sp1_metal_host_floor() {
+                let figure = stored.unwrap_or_else(default);
+                if figure >= default() {
+                    return figure.max(floor);
+                }
+                return figure;
+            }
+        }
+        stored.unwrap_or_else(default)
     }
 
     /// As `expected_host_peak`, scaled to the segment size the proof will actually use.
@@ -7528,6 +7907,9 @@ impl WorkerPool {
         // the full peak on top would count the same pages twice — see `can_admit`'s `resident`.
         // Zero when unreadable, which is the conservative reading.
         let resident = self.current_host_bytes_for_slot(slot_key).unwrap_or(0);
+        // SP1 Metal port ZS11: less what an SP1 server start under way will still take (macOS).
+        let available = self
+            .available_beside_sp1_starts(slot_key.split(':').next().unwrap_or(slot_key), available);
         self.memory_ledger.try_reserve(
             expected_peak,
             resident,
@@ -7934,9 +8316,15 @@ impl WorkerPool {
     /// Host RAM held by each IDLE worker of a backend other than `backend`: a live worker whose slot
     /// is free right now, so nothing is running on it. What `make_host_room` may recycle, and so what
     /// the claim gate may count on getting back.
+    ///
+    /// On a Mac (SP1 Metal port ZS11) also: an SP1 slot whose server start is under way holds what
+    /// that start will still add (it is taken off the free figure, `available_beside_sp1_starts`,
+    /// and recycling the worker ends the start), and the idle SP1 measure workers, whatever
+    /// `backend` is (`idle_measure_holdings`).
     #[cfg(unix)]
     fn idle_host_holdings_except(&self, backend: &str) -> Vec<(String, u64)> {
-        self.workers
+        let holdings: Vec<(String, u64)> = self
+            .workers
             .iter()
             .filter(|(key, _)| key.split(':').next() != Some(backend))
             .filter(|(_, entry)| {
@@ -7946,7 +8334,10 @@ impl WorkerPool {
                     .is_ok_and(|slot| slot.handle.is_some())
             })
             .filter_map(|(key, _)| Some((key.clone(), self.current_host_bytes_for_slot(key)?)))
-            .collect()
+            .collect();
+        #[cfg(target_os = "macos")]
+        let holdings = self.with_macos_idle_holdings(backend, holdings);
+        holdings
     }
 
     #[cfg(not(unix))]
@@ -8160,6 +8551,8 @@ impl WorkerPool {
             return None;
         };
         let resident = self.current_host_bytes_for_slot(key).unwrap_or(0);
+        // SP1 Metal port ZS11: less what an SP1 server start under way will still take (macOS).
+        let available = self.available_beside_sp1_starts(backend, available);
         let plan = crate::memory::plan_host_room(
             want,
             resident,
@@ -8207,6 +8600,48 @@ impl WorkerPool {
         None
     }
 
+    /// SP1 on a Mac (SP1 Metal port ZS11), called where an SP1 job waits because its worker is
+    /// paused for memory (the claim gate, and a claimed job's dispatch): when the pause has lasted
+    /// [`SP1_PAUSED_RECLAIM_AFTER`], nothing proves on the Apple GPU, and recycling idle RISC Zero
+    /// Metal workers and idle SP1 measure workers (each holding at least `MIN_RECLAIMABLE_HOST`)
+    /// gives back enough for the pause to end (2^27 with the adaptation's margin, by the
+    /// dispatcher's free figure), recycle them, largest first, at most once per
+    /// [`SP1_PAUSED_RECLAIM_EVERY`]. Without it an idle RISC Zero worker's warm memory alone could
+    /// keep SP1 paused for as long as no RISC Zero proof needed more: the idle-reclaim that gives an
+    /// idle SP1 group's memory to a RISC Zero proof (`make_host_room`), the other way round. The
+    /// recycled workers start again on their next job; RISC Zero keeps the first claim on the
+    /// memory (SP1 gives way when it falls, ZS3d, and its own proofs recycle an idle SP1 group).
+    /// What was done, for the log; `None` when nothing was (and always off macOS).
+    pub fn make_room_for_paused_sp1(&self) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        {
+            let done = self.reclaim_for_paused_sp1(false);
+            if let Some(done) = &done {
+                tracing::info!("{done}");
+            }
+            done
+        }
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
+    /// The host memory `backend`'s proof on a Mac may count as free: `available` less what SP1
+    /// server starts already under way will still take (SP1 Metal port ZS11, the starting markers of
+    /// `crate::sp1_metal_coexist`). SP1's own proofs are not charged it (a starting server is the one
+    /// the proof will use, already in its figure). `available` unchanged off macOS.
+    fn available_beside_sp1_starts(&self, backend: &str, available: u64) -> u64 {
+        #[cfg(target_os = "macos")]
+        if backend != zkminer_prover_protocol::BACKEND_SP1 {
+            let to_come = self
+                .sp1_metal_growth()
+                .iter()
+                .fold(0u64, |sum, (_, g)| sum.saturating_add(*g));
+            return available.saturating_sub(to_come);
+        }
+        let _ = backend;
+        available
+    }
+
     /// Could this host run the concurrent set that claiming one more `backend` job implies?
     ///
     /// For the CLAIM decision, and the question is deliberately NOT "does one more peak fit on top
@@ -8242,6 +8677,8 @@ impl WorkerPool {
             // Fail OPEN, matching `reserve_host_memory`. See the note there.
             return true;
         };
+        // SP1 Metal port ZS11: less what an SP1 server start under way will still take (macOS).
+        let available = self.available_beside_sp1_starts(backend, available);
         let reserve = crate::memory::DEFAULT_HOST_RESERVE_BYTES;
         // How many of this backend's proofs could be running at once if we take this one.
         let concurrent = outstanding.saturating_add(1).min(max_concurrent.max(1)) as u64;
@@ -8335,6 +8772,17 @@ impl WorkerPool {
         // coincide, so the sum can overstate — and overstating is the safe direction.
         let live =
             crate::memory::process_group_peak_bytes(std::path::Path::new("/proc"), pid as i32)?;
+        // SP1 on a Mac (SP1 Metal port ZS11, ZS4's hand-off): the helper's peak is not the CUDA-era
+        // 16 GiB stand-in added on top, which counted it twice against ZS3's table (whose group
+        // figure contains the helper's Groth16 phase, measured beside the server): the live group's
+        // high-water mark, at least that table figure.
+        #[cfg(target_os = "macos")]
+        if backend == zkminer_prover_protocol::BACKEND_SP1 && key.split(':').nth(1) == Some("metal")
+        {
+            if let Some(floor) = self.sp1_metal_host_floor() {
+                return Some(live.max(floor));
+            }
+        }
         // Except for a process that has already exited, whose high-water mark went with it: SP1's
         // Groth16 helper, where its server runs one (see `warm_up`). Its typical peak stands in.
         if backend == zkminer_prover_protocol::BACKEND_SP1
@@ -9368,6 +9816,15 @@ impl WorkerPool {
         })
     }
 
+    /// The measure-pool entry of `key` (`{backend}:measure:{i}`), if it names one. Only host-RAM
+    /// room on a Mac (SP1 Metal port ZS11, `idle_measure_holdings`) plans measure keys.
+    fn measure_entry(&self, key: &str) -> Option<&WorkerEntry> {
+        let (backend, idx) = key.split_once(":measure:")?;
+        self.measure_workers
+            .get(backend)?
+            .get(idx.parse::<usize>().ok()?)
+    }
+
     /// Recycle the idle workers of `keys` so the `what` they hold (VRAM, or host RAM) comes back for
     /// `for_key`'s proof. Returns the keys whose worker is now gone: recycled here, or found already
     /// gone (its memory, read a moment ago under its pid, is then on its way back too, and worth
@@ -9391,7 +9848,7 @@ impl WorkerPool {
     fn evict_idle_siblings(&self, for_key: &str, keys: &[String], what: &str) -> Vec<String> {
         let mut held = Vec::with_capacity(keys.len());
         for key in keys {
-            let Some(entry) = self.workers.get(key) else {
+            let Some(entry) = self.workers.get(key).or_else(|| self.measure_entry(key)) else {
                 continue;
             };
             let give_up_at = Instant::now() + SIBLING_LOCK_WAIT;
@@ -9817,6 +10274,11 @@ impl WorkerPool {
         #[cfg(target_os = "macos")]
         if let Some(why) = self.sp1_metal_paused(key.split(':').next().unwrap_or(key)) {
             tracing::info!("{key}: not dispatching: {why}");
+            // ZS11: the job waits; if idle RISC Zero memory is what keeps the pause, give it back
+            // (this dispatch holds the Apple GPU's guard).
+            if let Some(done) = self.reclaim_for_paused_sp1(true) {
+                tracing::info!("{done}");
+            }
             return Err(anyhow::Error::new(
                 zkminer_prover_protocol::types::HostMemoryShortage {
                     attempted: false,
@@ -10162,6 +10624,12 @@ impl WorkerPool {
             }
         };
 
+        // SP1 Metal port ZS11: RISC Zero work holds the Apple GPU from here to the end of this
+        // function, so no SP1 worker of this pool starts a server in the background meanwhile (the
+        // busy marker, removed on every return path).
+        #[cfg(target_os = "macos")]
+        let _metal_busy = self.metal_busy_marker(key, want);
+
         // Reset intentional_kill before starting the proof
         entry.intentional_kill.store(false, Ordering::Release);
 
@@ -10415,6 +10883,30 @@ impl WorkerPool {
                 }))
             }
             WorkerResponse::Error { kind, message, .. } => {
+                // SP1 on a Mac (SP1 Metal port ZS11, the ZS3 / ZS3d / ZS4 hand-off): a worker that
+                // refused this proof because it is paused for memory (its own server start found
+                // too little, which pauses it, or the pause began in the instant before this
+                // dispatch, which checked it) ran nothing, so the job waits for memory like any
+                // admission refusal (free, no attempt spent) instead of losing an attempt. Told by
+                // the worker's state file, never by `message`, which a guest can write.
+                #[cfg(target_os = "macos")]
+                if matches!(kind, ErrorKind::Internal) {
+                    if let Some(why) = self.sp1_metal_refused_while_paused(key) {
+                        tracing::info!(
+                            "{key}: the SP1 worker refused this proof while paused for memory \
+                             ({why}): waiting for memory, no attempt spent"
+                        );
+                        return Err(anyhow::Error::new(
+                            zkminer_prover_protocol::types::HostMemoryShortage {
+                                attempted: false,
+                                slot_key: key.to_string(),
+                                needed: want,
+                                reserved: self.reserved_host_memory(),
+                                available: crate::memory::mem_available_bytes().unwrap_or(0),
+                            },
+                        ));
+                    }
+                }
                 // TYPED, carrying the worker's own `kind`, so the caller does not classify this by
                 // searching the formatted string, which embeds `message` — text that can originate in
                 // the guest ELF of an on-chain job. See `WorkerProofError`.
@@ -11255,6 +11747,19 @@ impl WorkerPool {
     /// `evict_idle_siblings`, for tests that drive it against real worker processes.
     pub fn test_evict_idle_siblings(&self, for_key: &str, keys: &[String]) -> Vec<String> {
         self.evict_idle_siblings(for_key, keys, "VRAM")
+    }
+
+    /// `idle_host_holdings_except`: what a proof of `backend` may recycle for host RAM (SP1 Metal
+    /// port ZS11's tests: the idle SP1 measure workers on a Mac).
+    #[cfg(unix)]
+    pub fn test_idle_host_holdings_except(&self, backend: &str) -> Vec<(String, u64)> {
+        self.idle_host_holdings_except(backend)
+    }
+
+    /// `make_host_room` for a proof on `key` that needs `want` bytes, without a deadline: whether it
+    /// made the room (the reservation it took is released at once).
+    pub fn test_make_host_room(&self, key: &str, want: u64) -> bool {
+        self.make_host_room(key, want, None).is_some()
     }
 
     /// Get consecutive_failures for a worker slot (test inspection).
@@ -16092,5 +16597,249 @@ mod benchmark_run_tests {
         assert_eq!(keys(&run.not_benchmarked), ["openvm:cuda:0"]);
         assert_eq!(keys(&run.failures), ["openvm:cuda:1"]);
         assert_eq!(run.results.len(), 1);
+    }
+}
+
+/// SP1 Metal port ZS11: RISC Zero and SP1 sharing the Apple GPU (see `sp1_metal_coexist`). The
+/// pool-level paths with real worker processes are in `tests/sp1_metal_coexistence.rs`.
+#[cfg(all(test, target_os = "macos"))]
+mod sp1_metal_coexist_tests {
+    use super::*;
+    use crate::sp1_metal_adapt::Level;
+    use crate::sp1_metal_coexist::{self as coexist, Kind, Marker};
+    use crate::sp1_metal_sizing::{Setting, GIB};
+
+    const Q: u64 = GIB / 4;
+
+    /// A pool with stub slots (no live worker), as `tests::pool_with_keys`.
+    fn pool_with(keys: &[&str]) -> WorkerPool {
+        let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+        for &key in keys {
+            let mut parts = key.split(':');
+            let backend = parts.next().unwrap().to_string();
+            let gpu_tag = parts.next().unwrap_or("generic").to_string();
+            pool.workers.insert(
+                key.to_string(),
+                WorkerEntry {
+                    slot: Mutex::new(WorkerSlot {
+                        handle: None,
+                        path: PathBuf::from("/dev/null"),
+                        backend,
+                        gpu_tag,
+                        device_index: Some(0),
+                        pci_bus_id: None,
+                        gpu_name: None,
+                        spawn_env: HashMap::new(),
+                        consecutive_failures: 0,
+                        last_failure: None,
+                        declined: None,
+                        last_spawn_error: None,
+                        decline_retry: DeclineRetry::default(),
+                        proofs_since_spawn: 0,
+                        last_use: None,
+                    }),
+                    vram_bytes: Some(28 * GIB),
+                    pci_bus_id: None,
+                    pid: Arc::new(AtomicU32::new(0)),
+                    pid_starttime: Arc::new(AtomicU64::new(0)),
+                    intentional_kill: Arc::new(AtomicBool::new(false)),
+                    build: WorkerBuild::default(),
+                },
+            );
+        }
+        pool
+    }
+
+    /// The floor is ZS3's table figure (server group plus the worker) of the setting the worker
+    /// runs, else the forced one, else the larger the budget allows; a pause resumes at 2^27.
+    #[test]
+    fn the_sp1_floor_is_the_table_figure_of_the_running_setting() {
+        let ws36 = 30_150_672_384; // this M5 Max's recommendedMaxWorkingSetSize
+        let ws24 = 16 * GIB;
+        let run = |s| Some(Level::Run(s));
+        // 2^28: 21.75 + 0.25 GiB; 2^27 at 28 GiB: 20.25 + 0.25; at 16 GiB: 19.00 + 0.25.
+        assert_eq!(sp1_metal_floor_bytes(None, None, ws36), 88 * Q);
+        assert_eq!(
+            sp1_metal_floor_bytes(run(Setting::Pow28), None, ws36),
+            88 * Q
+        );
+        assert_eq!(
+            sp1_metal_floor_bytes(run(Setting::Pow27), None, ws36),
+            82 * Q
+        );
+        assert_eq!(
+            sp1_metal_floor_bytes(Some(Level::Paused), None, ws36),
+            82 * Q
+        );
+        assert_eq!(sp1_metal_floor_bytes(None, None, ws24), 77 * Q);
+        assert_eq!(
+            sp1_metal_floor_bytes(run(Setting::Pow28), Some(Setting::Pow27), ws36),
+            82 * Q,
+            "the operator's forced setting wins"
+        );
+        assert_eq!(
+            sp1_metal_floor_bytes(None, Some(Setting::Pow28), ws24),
+            88 * Q
+        );
+        // Every figure is above the Linux 18 GiB default it replaces.
+        for ws in [ws24, ws36] {
+            assert!(
+                sp1_metal_floor_bytes(None, None, ws) > crate::memory::unmeasured_peak_for("sp1")
+            );
+        }
+    }
+
+    /// An SP1 slot on the Apple GPU raises SP1's charge to the floor; without one, or for another
+    /// backend, nothing changes; a test's pin below the benchmark path's lowest figure is kept.
+    #[test]
+    fn the_sp1_charge_on_a_mac_is_at_least_the_floor() {
+        let total = crate::memory::mem_total_bytes().unwrap();
+        let default = crate::memory::admissible_unmeasured_peak_for("sp1", total);
+        let none = pool_with(&["risc0:metal:0"]);
+        assert_eq!(none.expected_host_peak("sp1"), default);
+        let pool = pool_with(&["risc0:metal:0", "sp1:metal:0"]);
+        let floor = pool.sp1_metal_host_floor().expect("an SP1 Metal slot");
+        // At least the smallest table figure (2^27 at a 16 GiB budget or below: gpu-run --light
+        // exports a 2 GiB one), unless the RAM caps it.
+        assert!(floor >= 77 * Q || floor == total - crate::memory::DEFAULT_HOST_RESERVE_BYTES);
+        assert_eq!(pool.expected_host_peak("sp1"), default.max(floor));
+        assert_eq!(
+            pool.expected_host_peak("risc0"),
+            none.expected_host_peak("risc0")
+        );
+        // A measured budget above the floor stands; one below it is raised.
+        pool.test_set_expected_host_peak("sp1", floor + GIB);
+        assert_eq!(pool.expected_host_peak("sp1"), floor + GIB);
+        pool.test_set_expected_host_peak("sp1", default);
+        assert_eq!(pool.expected_host_peak("sp1"), default.max(floor));
+        // A test's pin (below anything the benchmark path stores) is kept.
+        pool.test_set_expected_host_peak("sp1", 64 << 20);
+        assert_eq!(pool.expected_host_peak("sp1"), 64 << 20);
+    }
+
+    /// Idle workers are recycled for a paused SP1 only when that ends the pause, fewest first.
+    #[test]
+    fn a_paused_sp1_recycles_only_what_ends_the_pause() {
+        let mut h = vec![
+            ("sp1:measure:0".to_string(), 7 * GIB),
+            ("risc0:metal:0".to_string(), 5 * GIB),
+            ("sp1:measure:1".to_string(), 2 * GIB),
+        ];
+        // Fits already: nothing.
+        assert_eq!(plan_paused_sp1_reclaim(25 * GIB, 24 * GIB, &mut h), None);
+        // 4 GiB short: the largest one alone.
+        assert_eq!(
+            plan_paused_sp1_reclaim(20 * GIB, 24 * GIB, &mut h),
+            Some((vec!["sp1:measure:0".to_string()], 7 * GIB))
+        );
+        // 10 GiB short: the two largest.
+        assert_eq!(
+            plan_paused_sp1_reclaim(14 * GIB, 24 * GIB, &mut h),
+            Some((
+                vec!["sp1:measure:0".to_string(), "risc0:metal:0".to_string()],
+                12 * GIB
+            ))
+        );
+        // Short by more than all of them hold: none (they would go for nothing).
+        assert_eq!(plan_paused_sp1_reclaim(9 * GIB, 24 * GIB, &mut h), None);
+        assert_eq!(plan_paused_sp1_reclaim(9 * GIB, 24 * GIB, &mut []), None);
+    }
+
+    /// Without a paused SP1 record, or off a pool with an SP1 Metal slot, nothing is recycled.
+    #[test]
+    fn no_recycle_without_a_lasting_pause() {
+        let pool = pool_with(&["risc0:metal:0"]);
+        assert_eq!(pool.make_room_for_paused_sp1(), None);
+        let pool = pool_with(&["risc0:metal:0", "sp1:metal:0"]);
+        let _ = std::fs::remove_file(WorkerPool::sp1_metal_state_file("sp1:metal:0").unwrap());
+        assert_eq!(pool.make_room_for_paused_sp1(), None);
+    }
+
+    /// The busy marker is written for RISC Zero work on the Apple GPU of a pool that has an SP1
+    /// slot there, names it, and goes when its guard does; nothing for any other slot.
+    #[test]
+    fn the_busy_marker_is_written_for_risc0_metal_work_only() {
+        let path = WorkerPool::metal_busy_file();
+        let _ = std::fs::remove_file(&path);
+        let pool = pool_with(&["risc0:metal:0", "sp1:metal:0", "risc0:cuda:0"]);
+        assert!(pool.metal_busy_marker("sp1:metal:0", GIB).is_none());
+        assert!(pool.metal_busy_marker("risc0:cuda:0", GIB).is_none());
+        assert!(!path.exists());
+        let guard = pool
+            .metal_busy_marker("risc0:metal:0", 5 * GIB)
+            .expect("written");
+        let m = coexist::read(&path, Kind::Busy, coexist::now_unix()).expect("a busy marker");
+        assert_eq!(m.pid, std::process::id());
+        assert_eq!(m.bytes, 5 * GIB);
+        assert_eq!(m.what, "risc0:metal:0");
+        drop(guard);
+        assert!(!path.exists());
+        // No SP1 slot on the GPU: nobody reads it, none is written.
+        let alone = pool_with(&["risc0:metal:0"]);
+        assert!(alone.metal_busy_marker("risc0:metal:0", GIB).is_none());
+        assert!(!path.exists());
+    }
+
+    /// A starting marker of the SP1 slot's live worker takes what the server will still add off the
+    /// free figure for another backend's proof (and adds it to that slot's holding), not for SP1's;
+    /// a marker of anyone else, or a stale one, counts nothing.
+    #[test]
+    fn a_server_start_under_way_is_counted_for_risc0_only() {
+        use std::os::unix::process::CommandExt;
+        let pool = pool_with(&["risc0:metal:0", "sp1:metal:0"]);
+        let state = WorkerPool::sp1_metal_state_file("sp1:metal:0").unwrap();
+        let path = coexist::starting_file(&state);
+        let _ = std::fs::remove_file(&path);
+        assert!(pool.sp1_metal_growth().is_empty());
+        // The slot's worker: a child of this process leading its own group, as a worker does.
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        pool.workers["sp1:metal:0"]
+            .pid
+            .store(pid, Ordering::Release);
+        let marker = |pid, at| Marker {
+            kind: Kind::Starting,
+            pid,
+            at,
+            bytes: 8 * GIB + GIB / 2,
+            what: "after the handshake".into(),
+        };
+        let now = coexist::now_unix().as_secs();
+        coexist::write(&path, &marker(pid, now)).unwrap();
+        let growth = pool.sp1_metal_growth();
+        assert_eq!(growth.len(), 1);
+        assert_eq!(growth[0].0, "sp1:metal:0");
+        // The sleeping child's own footprint (under a MiB) moves by pages between readings.
+        let near = |a: u64, b: u64| a.abs_diff(b) < (1 << 20);
+        let held = pool.current_host_bytes_for_slot("sp1:metal:0").unwrap_or(0);
+        assert!(held < (8 << 20), "{held}");
+        assert!(near(growth[0].1, (8 * GIB + GIB / 2) - held), "{growth:?}");
+        let a = 20 * GIB;
+        assert!(near(
+            pool.available_beside_sp1_starts("risc0", a),
+            a - (8 * GIB + GIB / 2) + held
+        ));
+        assert_eq!(pool.available_beside_sp1_starts("sp1", a), a);
+        let holdings = pool.with_macos_idle_holdings("risc0", vec![("sp1:metal:0".into(), held)]);
+        assert_eq!(holdings.len(), 1);
+        assert!(near(holdings[0].1, 8 * GIB + GIB / 2), "{holdings:?}");
+        let own = pool.with_macos_idle_holdings("sp1", vec![("sp1:metal:0".into(), held)]);
+        assert_eq!(own, vec![("sp1:metal:0".to_string(), held)]);
+        // Another process's marker, and a stale one: nothing.
+        coexist::write(&path, &marker(1, now)).unwrap();
+        assert!(pool.sp1_metal_growth().is_empty());
+        coexist::write(&path, &marker(pid, now - 3600)).unwrap();
+        assert!(pool.sp1_metal_growth().is_empty());
+        // A slot with no live worker: nothing.
+        coexist::write(&path, &marker(pid, now)).unwrap();
+        pool.workers["sp1:metal:0"].pid.store(0, Ordering::Release);
+        assert!(pool.sp1_metal_growth().is_empty());
+        let _ = std::fs::remove_file(&path);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
