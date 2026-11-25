@@ -14,9 +14,9 @@ pub mod sp1_metal_sizing;
 mod windows_gpu_memory;
 #[cfg(windows)]
 pub mod windows_telemetry;
+pub mod worker;
 #[cfg(target_os = "linux")]
 pub mod witness_exec;
-pub mod worker;
 
 #[cfg(feature = "risc0")]
 pub mod risc0;

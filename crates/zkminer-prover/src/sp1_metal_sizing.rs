@@ -130,7 +130,8 @@ impl Setting {
 
     /// The server group's peak `phys_footprint` (the server with its GPU allocations, plus its
     /// Groth16 CPU helper; not the worker) over compressed proofs and a Groth16, at a working-set
-    /// budget of `working_set`: the largest measured, rounded up to a quarter GiB.
+    /// budget of `working_set`: the largest measured, rounded up to a quarter GiB. **Not an upper
+    /// bound**: see below.
     ///
     /// | Setting | Budget | Measured (server + helper) | Figure |
     /// |---|---|---|---|
@@ -140,6 +141,11 @@ impl Setting {
     ///
     /// The group peaks at Groth16, where the gnark helper sizes its Go heap from the memory then
     /// available (12-15 GiB measured), so its peak follows the memory left, not only the setting.
+    /// A run whose helper sees more free memory than any measured one can therefore pass these
+    /// figures: a 2^27 run whose helper saw about 17 GiB free would reach about 21.7 GiB by the same
+    /// pattern (an extrapolation, not measured). Such a run is bounded by ZS2's footprint guard,
+    /// not by this table; the 2^27 run on a real 24 GB Mac, whose helper sees less, is owner
+    /// hardware (ZS12).
     /// Between 16 and 28.08 GiB the 2^27 figure is the 28.08 GiB one (the larger). Above 28.08 GiB
     /// nothing is measured: the same figures are assumed (ZS12 on owner hardware).
     pub fn peak_bytes(self, working_set: u64) -> u64 {
@@ -258,7 +264,7 @@ pub enum Refusal {
     /// The working-set budget is below the server's floor. Permanent for this budget.
     WorkingSetTooSmall { working_set: u64 },
     /// Every setting's group peak is above the worker's footprint ceiling. Permanent for this
-    /// ceiling.
+    /// ceiling, unless only this worker's own growth puts it there ([`Refusal::permanent_for`]).
     CeilingTooLow { ceiling: u64, need: u64 },
     /// Even the best case ([`HostMemory::best_case`]) cannot fit the smaller setting: `bound` is the
     /// most this Mac can ever have usable, `need` what the setting needs. Permanent ([`never_fits`]).
@@ -289,6 +295,25 @@ impl Refusal {
         )
     }
 
+    /// [`Refusal::permanent`] for the reading `m` the refusal was made from: a ceiling refusal is
+    /// transient when a fresh worker (no CPU prover, nothing grown) would fit under the same ceiling,
+    /// because then it is this worker's state (it holds its CPU prover) and not the Mac's
+    /// configuration that is too large: a fresh worker does not decline SP1 for the whole run.
+    pub fn permanent_for(&self, m: &HostMemory) -> bool {
+        match self {
+            Refusal::CeilingTooLow { ceiling, .. } => {
+                let fresh = HostMemory {
+                    worker_held: 0,
+                    ..*m
+                };
+                Setting::LARGEST_FIRST
+                    .iter()
+                    .all(|&s| fresh.group_peak(s, 0) > *ceiling)
+            }
+            r => r.permanent(),
+        }
+    }
+
     /// The message the worker refuses with.
     pub fn message(&self) -> String {
         let gib = |b: u64| b as f64 / GIB as f64;
@@ -301,7 +326,9 @@ impl Refusal {
             Refusal::WorkingSetTooSmall { working_set } => format!(
                 "the GPU working-set budget is {:.2} GiB, below the {:.0} GiB the SP1 Metal server \
                  needs for its smallest settings (recommendedMaxWorkingSetSize, or \
-                 SP1_METAL_MAX_WORKING_SET_BYTES when set)",
+                 SP1_METAL_MAX_WORKING_SET_BYTES when set, else its alias \
+                 RISC0_METAL_MAX_WORKING_SET_BYTES, the RISC Zero cap, which the SP1 server reads \
+                 too)",
                 gib(working_set),
                 gib(MIN_WORKING_SET_BYTES)
             ),
@@ -390,6 +417,12 @@ pub fn misfit(m: &HostMemory, setting: Setting, growth: u64, margin: u64) -> Opt
 /// `margin` is 0 for a start (ZS3). ZS3d passes its hysteresis margin when it considers an upshift,
 /// so that a reading just above a setting's line does not flip the server back and forth.
 pub fn choose(m: &HostMemory, margin: u64) -> Result<Setting, Refusal> {
+    choose_with_growth(m, 0, margin)
+}
+
+/// [`choose`] with the worker still to grow by `growth` beside the server ([`CPU_PROVER_BYTES`]
+/// when it is about to build its CPU prover and has not yet): counted in all three conditions.
+pub fn choose_with_growth(m: &HostMemory, growth: u64, margin: u64) -> Result<Setting, Refusal> {
     if m.host_ram < MIN_HOST_RAM_BYTES {
         return Err(Refusal::HostTooSmall {
             host_ram: m.host_ram,
@@ -402,7 +435,7 @@ pub fn choose(m: &HostMemory, margin: u64) -> Result<Setting, Refusal> {
     }
     let mut refusal = None;
     for setting in Setting::LARGEST_FIRST {
-        match misfit(m, setting, 0, margin) {
+        match misfit(m, setting, growth, margin) {
             None => return Ok(setting),
             Some(r) => refusal = Some(r),
         }
@@ -632,13 +665,53 @@ mod tests {
         assert_eq!(roomy.ceiling, Some(21 * GIB));
         assert_eq!(choose(&roomy, 0), Ok(Setting::Pow27));
         // With the CPU prover built (a worker that was sent Execute), the group's peak passes
-        // the ceiling: the setting is refused, permanently for that ceiling.
+        // the ceiling: the setting is refused. Not permanently: a fresh worker fits under the same
+        // ceiling, so it is this worker's state, not the Mac's (review round 2).
         let mut warm = roomy;
         warm.worker_held = CPU_PROVER_BYTES;
-        assert!(matches!(
-            choose(&warm, 0),
-            Err(Refusal::CeilingTooLow { .. })
-        ));
+        let got = choose(&warm, 0).unwrap_err();
+        assert!(matches!(got, Refusal::CeilingTooLow { .. }), "{got:?}");
+        assert!(got.permanent());
+        assert!(!got.permanent_for(&warm));
+        // The same growth still to come (a CPU prover about to be built) is refused alike.
+        let got = choose_with_growth(&roomy, CPU_PROVER_BYTES, 0).unwrap_err();
+        assert!(matches!(got, Refusal::CeilingTooLow { .. }), "{got:?}");
+        // A ceiling that a fresh worker does not fit under either stays permanent.
+        let mut low = warm;
+        low.ceiling = Some(19 * GIB);
+        let got = choose(&low, 0).unwrap_err();
+        assert!(got.permanent_for(&low), "{got:?}");
+        // Every other refusal is as permanent as `permanent` says.
+        for r in [
+            Refusal::HostTooSmall { host_ram: 16 * GIB },
+            Refusal::NotEnoughAvailable {
+                setting: Setting::Pow27,
+                usable: 0,
+                need: 1,
+            },
+        ] {
+            assert_eq!(r.permanent_for(&warm), r.permanent());
+        }
+    }
+
+    /// The worker's growth still to come (its CPU prover) moves the choice down: on this Mac at a
+    /// quiet reading 2^28 alone fits, 2^28 with the CPU prover does not, 2^27 with it does (the
+    /// review's Execute-before-Prove run: 30.88 GiB usable).
+    #[test]
+    fn the_cpu_prover_to_come_is_counted() {
+        let m = mac(36 * GIB, gib(30.88), THIS_MAC_WS);
+        assert_eq!(choose(&m, 0), Ok(Setting::Pow28));
+        assert_eq!(choose_with_growth(&m, 0, 0), Ok(Setting::Pow28));
+        assert_eq!(
+            choose_with_growth(&m, CPU_PROVER_BYTES, 0),
+            Ok(Setting::Pow27)
+        );
+        assert!(misfit(&m, Setting::Pow28, CPU_PROVER_BYTES, 0).is_some());
+        assert!(misfit(&m, Setting::Pow27, CPU_PROVER_BYTES, 0).is_none());
+        // Short of even that: a transient refusal for 2^27.
+        let tight = mac(36 * GIB, 26 * GIB, THIS_MAC_WS);
+        let got = choose_with_growth(&tight, CPU_PROVER_BYTES, 0).unwrap_err();
+        assert!(!got.permanent_for(&tight), "{got:?}");
     }
 
     /// A 16 GB Mac's budget (10.7 GiB) is refused even if the RAM figure were larger (a simulated

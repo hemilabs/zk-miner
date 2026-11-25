@@ -58,6 +58,11 @@ You can set a lower cap yourself with `RISC0_METAL_MAX_WORKING_SET_BYTES` (for e
 that would go over the cap fails early with "Metal working-set budget exceeded" and does not swap.
 Below 4 GiB no Groth16 wrap fits.
 
+The SP1 prover reads that variable too while `SP1_METAL_MAX_WORKING_SET_BYTES` is unset, and needs
+at least 14 GiB: a lower RISC Zero cap turns SP1 off ("sp1 unavailable on this host: the GPU
+working-set budget is ..."). To cap RISC Zero only, also set `SP1_METAL_MAX_WORKING_SET_BYTES`
+(for example to the device's figure in the table above).
+
 These figures were measured on an M5 Max (36 GB): memory-merkle at po2 20 runs at ~880K cycles/s.
 The 16 and 24 GB rows were simulated with the budget variable on that Mac. A base chip with fewer
 GPU cores is slower.

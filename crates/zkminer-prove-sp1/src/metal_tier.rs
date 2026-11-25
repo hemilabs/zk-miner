@@ -9,10 +9,13 @@
 //! reads once at Setup. It logs the choice and every figure it was made from.
 //!
 //! At the handshake ([`static_refusal`]) the worker declines a Mac on which even the best case
-//! (installed RAM less macOS's wired memory) cannot fit the smaller setting, so that such a Mac is
-//! refused cleanly once instead of failing every proof. Before a proving worker builds its CPU
-//! prover beside a running server (`Execute`, `ProgramId`), [`cpu_executor_fits`] checks that the
-//! 7 GiB it adds still leaves the server's peak room.
+//! (installed RAM less macOS's wired memory) cannot fit the smaller setting, and a malformed
+//! `SP1_METAL_TIER_SETTINGS`, so that such a Mac is refused cleanly once instead of failing every
+//! proof; an operator's forced setting passes the best-case and ceiling checks (not D2 or the
+//! budget floor). Before a proving worker builds its CPU prover (`Execute`, `ProgramId`),
+//! [`cpu_prover_coming`] flags it, so that a server start from then on counts its 7 GiB, and checks
+//! a server already chosen without it; the worker ends that server between jobs when the two do
+//! not fit together, rather than refuse the CPU command.
 //!
 //! What the worker reads, and where from:
 //! - available memory and wired memory: `host_statistics64(HOST_VM_INFO64)` free + inactive pages,
@@ -286,12 +289,44 @@ fn working_set() -> Option<u64> {
     ))
 }
 
+/// Where the working-set budget came from, for a refusal over it: the variable that was read (the
+/// first of `sizing::MAX_WORKING_SET_ENVS` that parses, the server's rule) or the device's figure.
+fn budget_origin() -> String {
+    let values = sizing::MAX_WORKING_SET_ENVS.map(|k| std::env::var(k).ok());
+    budget_origin_of(&values)
+}
+
+/// [`budget_origin`] for the values of `sizing::MAX_WORKING_SET_ENVS`.
+fn budget_origin_of(values: &[Option<String>; 2]) -> String {
+    let [primary, alias] = sizing::MAX_WORKING_SET_ENVS;
+    match values {
+        [Some(v), _] if sizing::parse_bytes(v).is_some() => {
+            format!("read from {primary}={v}")
+        }
+        [_, Some(v)] if sizing::parse_bytes(v).is_some() => format!(
+            "read from {alias}={v}, the RISC Zero cap, which the SP1 server also reads while \
+             {primary} is unset: set {primary} to give SP1 its own budget"
+        ),
+        _ => "this Mac's recommendedMaxWorkingSetSize".to_string(),
+    }
+}
+
+/// `r`'s message, with the budget's origin named when the budget is what refuses.
+fn refusal_message(r: &Refusal, origin: &str) -> String {
+    match r {
+        Refusal::WorkingSetTooSmall { .. } => format!("{} [budget {origin}]", r.message()),
+        r => r.message(),
+    }
+}
+
 /// The Mac's memory now, for `sizing::choose`, with what this worker's own server holds counted as
 /// freed by a restart (`own_server_held`: 0 when no server runs). `None` when a figure that cannot
 /// be replaced is unknown (no Metal device, or Mach's statistics fail).
 pub(crate) fn read_host_memory() -> Option<HostMemory> {
     let host_ram = host_ram()?;
-    let available = lowered(mach_available_bytes(), sizing::AVAILABLE_ENV)?;
+    // Never more than the RAM: under a simulated smaller RAM (`HOST_RAM_ENV`), the real free memory
+    // of the larger Mac would otherwise exceed it.
+    let available = lowered(mach_available_bytes(), sizing::AVAILABLE_ENV)?.min(host_ram);
     let working_set = working_set()?;
     let held = held_now();
     Some(HostMemory {
@@ -305,33 +340,96 @@ pub(crate) fn read_host_memory() -> Option<HostMemory> {
     })
 }
 
-/// At the handshake: why SP1 can never run on this Mac, if it cannot. D2 by installed RAM first
-/// (touching no GPU), then [`sizing::never_fits`] on the Mac's best case: RAM less the wired memory
-/// that is macOS's own (the wired total less zk-miner's workers'), the working-set budget and the
-/// ceiling. A figure that cannot be read refuses nothing here; the server start then refuses.
+/// What the handshake does with SP1 ([`handshake_verdict`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Handshake {
+    /// Advertise SP1.
+    Advertise,
+    /// Advertise SP1 although the best case does not fit, because the operator forced a setting:
+    /// the reason, for the warning.
+    AdvertiseForced { setting: Setting, why: String },
+    /// Decline SP1: the message.
+    Decline(String),
+}
+
+/// The handshake's verdict, as a pure function: D2 by installed RAM, then the operator's value (a
+/// malformed one is a permanent misconfiguration, declined here rather than at every server start),
+/// then [`sizing::never_fits`] on the Mac's best case (`best`; `None` when a figure could not be
+/// read, which declines nothing here: the server start then decides). The budget floor and D2 hold
+/// whatever the operator says; the best case not fitting (`NeverFits`) and the ceiling
+/// (`CeilingTooLow`) do not decline a forced setting, which is the operator's call, as at a server
+/// start ([`decide`]), so that a 24 GB Mac can be measured through the worker.
+pub(crate) fn handshake_verdict(
+    operator: Option<&str>,
+    host_ram: u64,
+    best: Option<&HostMemory>,
+    budget_origin: &str,
+) -> Handshake {
+    if host_ram < sizing::MIN_HOST_RAM_BYTES {
+        return Handshake::Decline(Refusal::HostTooSmall { host_ram }.message());
+    }
+    let forced = match Setting::from_operator(operator) {
+        Ok(forced) => forced,
+        Err(message) => return Handshake::Decline(message),
+    };
+    let Some(refusal) = best.and_then(sizing::never_fits) else {
+        return Handshake::Advertise;
+    };
+    match (refusal, forced) {
+        (Refusal::NeverFits { .. } | Refusal::CeilingTooLow { .. }, Some(setting)) => {
+            Handshake::AdvertiseForced {
+                setting,
+                why: refusal.message(),
+            }
+        }
+        (r, _) => Handshake::Decline(refusal_message(&r, budget_origin)),
+    }
+}
+
+/// At the handshake: why SP1 can never run on this Mac, if it cannot ([`handshake_verdict`] on this
+/// Mac's figures: its best case is RAM less the wired memory that is macOS's own, the wired total
+/// less zk-miner's workers', with the working-set budget and the ceiling). Touches no GPU before
+/// D2 has passed.
 pub(crate) fn static_refusal() -> Option<String> {
     let host_ram = host_ram()?;
-    if host_ram < sizing::MIN_HOST_RAM_BYTES {
-        return Some(Refusal::HostTooSmall { host_ram }.message());
+    let operator = operator_setting().as_deref();
+    let mut system_wired = None;
+    let best = if host_ram < sizing::MIN_HOST_RAM_BYTES {
+        None
+    } else {
+        mach_vm_bytes().zip(working_set()).map(|(vm, working_set)| {
+            let wired = vm.wired.saturating_sub(held_now().wired);
+            system_wired = Some(wired);
+            HostMemory::best_case(host_ram, working_set, crate::macos_procs::ceiling(), wired)
+        })
+    };
+    let figures = || {
+        format!(
+            "RAM {:.2} GiB, wired by macOS {}, working set {}",
+            gib(host_ram),
+            system_wired
+                .map(|w| format!("{:.2} GiB", gib(w)))
+                .unwrap_or_else(|| "unread".into()),
+            best.map(|b| format!("{:.2} GiB", gib(b.working_set)))
+                .unwrap_or_else(|| "unread".into()),
+        )
+    };
+    match handshake_verdict(operator, host_ram, best.as_ref(), &budget_origin()) {
+        Handshake::Advertise => None,
+        Handshake::AdvertiseForced { setting, why } => {
+            tracing::warn!(
+                "SP1 Metal: advertising SP1 only because the operator set {}={}: {why} ({})",
+                sizing::TIER_SETTINGS_ENV,
+                setting.selector(),
+                figures()
+            );
+            None
+        }
+        Handshake::Decline(message) => {
+            tracing::error!("SP1 Metal: declining: {message} ({})", figures());
+            Some(message)
+        }
     }
-    let wired = mach_vm_bytes()?.wired;
-    let system_wired = wired.saturating_sub(held_now().wired);
-    let best = HostMemory::best_case(
-        host_ram,
-        working_set()?,
-        crate::macos_procs::ceiling(),
-        system_wired,
-    );
-    let refusal = sizing::never_fits(&best)?;
-    let message = refusal.message();
-    tracing::error!(
-        "SP1 Metal: declining: {message} (RAM {:.2} GiB, wired by macOS {:.2} GiB, working set \
-         {:.2} GiB)",
-        gib(host_ram),
-        gib(system_wired),
-        gib(best.working_set)
-    );
-    Some(message)
 }
 
 /// `SP1_METAL_TIER_SETTINGS` as the operator set it, read before this worker first sets it itself.
@@ -414,9 +512,25 @@ const NO_READING: &str = "could not read this Mac's available memory or its Meta
                           the SP1 Metal server's settings cannot be chosen; retry, or set \
                           SP1_METAL_TIER_SETTINGS=2^27 or 2^28 to start one anyway";
 
-/// The decision for a server start, as a pure function of the operator's value and the reading
-/// (`None`: the memory could not be read).
-pub(crate) fn decide(operator: Option<&str>, memory: Option<&HostMemory>) -> Decision {
+/// What [`decide`] reads beside the operator's value.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Reading<'a> {
+    /// The full reading, `None` when a figure of it could not be read.
+    pub(crate) memory: Option<&'a HostMemory>,
+    /// Installed RAM and the working-set budget on their own, for D2 and the budget floor when
+    /// `memory` is `None` (each `None` when it, too, could not be read).
+    pub(crate) host_ram: Option<u64>,
+    pub(crate) working_set: Option<u64>,
+    /// What the worker will still add beside the server (its CPU prover, about to be built).
+    pub(crate) growth: u64,
+    /// Where the budget came from ([`budget_origin`]), for a refusal over it.
+    pub(crate) budget_origin: &'a str,
+}
+
+/// The decision for a server start, as a pure function of the operator's value and the reading.
+/// D2 and the budget floor refuse whatever the operator says (from the full reading, or from the
+/// RAM and budget figures alone when it failed); any other misfit does not stop a forced setting.
+pub(crate) fn decide(operator: Option<&str>, r: Reading<'_>) -> Decision {
     let forced = match Setting::from_operator(operator) {
         Ok(forced) => forced,
         Err(message) => {
@@ -426,9 +540,25 @@ pub(crate) fn decide(operator: Option<&str>, memory: Option<&HostMemory>) -> Dec
             }
         }
     };
-    let Some(m) = memory else {
-        // Without a reading the rule cannot be applied: only an operator's explicit setting starts
-        // a server; otherwise a transient refusal (the reading may work next time).
+    let floors = |host_ram: Option<u64>, working_set: Option<u64>| {
+        if let Some(host_ram) = host_ram.filter(|&h| h < sizing::MIN_HOST_RAM_BYTES) {
+            return Some(Refusal::HostTooSmall { host_ram });
+        }
+        working_set
+            .filter(|&w| w < sizing::MIN_WORKING_SET_BYTES)
+            .map(|working_set| Refusal::WorkingSetTooSmall { working_set })
+    };
+    let refuse_floor = |f: Refusal| Decision::Refuse {
+        message: refusal_message(&f, r.budget_origin),
+        permanent: true,
+    };
+    let Some(m) = r.memory else {
+        // Without a full reading the rule cannot be applied: D2 and the floor from what was read,
+        // then only an operator's explicit setting starts a server; otherwise a transient refusal
+        // (the reading may work next time).
+        if let Some(f) = floors(r.host_ram, r.working_set) {
+            return refuse_floor(f);
+        }
         return match forced {
             Some(setting) => Decision::Start {
                 setting,
@@ -440,14 +570,10 @@ pub(crate) fn decide(operator: Option<&str>, memory: Option<&HostMemory>) -> Dec
             },
         };
     };
-    match (sizing::choose(m, 0), forced) {
-        // D2 and the server's floor hold whatever the operator says.
-        (Err(r @ (Refusal::HostTooSmall { .. } | Refusal::WorkingSetTooSmall { .. })), _) => {
-            Decision::Refuse {
-                message: r.message(),
-                permanent: true,
-            }
-        }
+    if let Some(f) = floors(Some(m.host_ram), Some(m.working_set)) {
+        return refuse_floor(f);
+    }
+    match (sizing::choose_with_growth(m, r.growth, 0), forced) {
         (_, Some(setting)) => Decision::Start {
             setting,
             forced: true,
@@ -456,10 +582,17 @@ pub(crate) fn decide(operator: Option<&str>, memory: Option<&HostMemory>) -> Dec
             setting,
             forced: false,
         },
-        (Err(r), None) => Decision::Refuse {
-            message: r.message(),
-            permanent: r.permanent(),
-        },
+        (Err(refusal), None) => {
+            let permanent = refusal.permanent_for(m);
+            let mut message = refusal_message(&refusal, r.budget_origin);
+            if matches!(refusal, Refusal::CeilingTooLow { .. }) && !permanent {
+                message.push_str(&format!(
+                    "; a fresh SP1 worker fits under it, this one holds {:.2} GiB (its CPU prover)",
+                    gib(m.worker_held.max(r.growth))
+                ));
+            }
+            Decision::Refuse { message, permanent }
+        }
     }
 }
 
@@ -489,20 +622,73 @@ pub(crate) fn forced_warning(forced: Setting, m: &HostMemory) -> Option<String> 
     Some(format!("{why}; {rule}"))
 }
 
-/// The setting of the server this worker started, while it runs ([`server_started`]).
-static RUNNING: std::sync::Mutex<Option<Setting>> = std::sync::Mutex::new(None);
+/// What the server start and the CPU commands share, under one lock so that a server start's choice
+/// and a CPU command's check see each other: a choice made before the CPU command flagged its CPU
+/// prover is checked by that command ([`cpu_prover_coming`]); one made after counts the CPU prover
+/// as growth.
+#[derive(Debug, Clone, Copy, Default)]
+struct State {
+    /// The setting of the last server start that was decided, until that server ends
+    /// ([`server_ended`]).
+    chosen: Option<Setting>,
+    /// A CPU command is about to build the CPU prover ([`cpu_prover_coming`]); cleared when the
+    /// next command arrives ([`command_arrived`]).
+    cpu_prover_coming: bool,
+}
+
+static STATE: std::sync::Mutex<State> = std::sync::Mutex::new(State {
+    chosen: None,
+    cpu_prover_coming: false,
+});
+
+fn state() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The growth a server start counts for a CPU prover about to be built: [`sizing::CPU_PROVER_BYTES`]
+/// while one is flagged and the worker's footprint does not hold it yet (once built, it is in
+/// `worker_held`, so it is not counted twice).
+pub(crate) fn pending_growth(cpu_prover_coming: bool, worker_held: u64) -> u64 {
+    if cpu_prover_coming && worker_held < sizing::CPU_PROVER_BYTES {
+        sizing::CPU_PROVER_BYTES
+    } else {
+        0
+    }
+}
 
 /// At a server start (`build_prover`): read the Mac, decide, log it, and on a start set
 /// `SP1_METAL_TIER_SETTINGS` for the server the SDK is about to spawn. `Err` is the message to
 /// refuse with, already prefixed with `WORKER_DECLINED` when the refusal is permanent.
 pub(crate) fn choose_for_server_start() -> Result<Setting, String> {
     let operator = operator_setting().as_deref();
+    let mut state = state();
     let memory = read_host_memory();
+    let growth = pending_growth(state.cpu_prover_coming, memory.map_or(0, |m| m.worker_held));
     match &memory {
         Some(m) => tracing::info!("SP1 Metal memory: {}", describe(m)),
         None => tracing::warn!("SP1 Metal memory: {NO_READING}"),
     }
-    match decide(operator, memory.as_ref()) {
+    if growth > 0 {
+        tracing::info!(
+            "SP1 Metal: counting the CPU prover about to be built ({:.2} GiB) in the choice",
+            gib(growth)
+        );
+    }
+    let origin = budget_origin();
+    let reading = Reading {
+        memory: memory.as_ref(),
+        host_ram: host_ram(),
+        working_set: working_set(),
+        growth,
+        budget_origin: &origin,
+    };
+    let decision = decide(operator, reading);
+    state.chosen = match decision {
+        Decision::Start { setting, .. } => Some(setting),
+        Decision::Refuse { .. } => None,
+    };
+    drop(state);
+    match decision {
         Decision::Start { setting, forced } => {
             if forced {
                 match &memory {
@@ -537,8 +723,8 @@ pub(crate) fn choose_for_server_start() -> Result<Setting, String> {
                         "; table figures: server and Groth16 helper {:.2} GiB, worker {:.2} GiB, \
                          {:.2} GiB needed of {:.2} GiB usable",
                         gib(setting.peak_bytes(m.working_set)),
-                        gib(m.worker_peak(0)),
-                        gib(m.need(setting, 0, 0)),
+                        gib(m.worker_peak(growth)),
+                        gib(m.need(setting, growth, 0)),
                         gib(m.usable())
                     ))
                     .unwrap_or_default(),
@@ -570,33 +756,43 @@ pub(crate) fn choose_for_server_start() -> Result<Setting, String> {
     }
 }
 
-/// Records that the server `setting` was started with is up (`build_prover`, after the SDK built
-/// its client), for [`cpu_executor_fits`].
-pub(crate) fn server_started(setting: Setting) {
-    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = Some(setting);
+/// This worker's server ended, or its start failed after the choice (`build_prover`,
+/// `retire_server`, an abandoned or failed prewarm): no setting is running.
+pub(crate) fn server_ended() {
+    state().chosen = None;
 }
 
-/// Before a proving worker builds its CPU prover (`Execute` / `ProgramId` with its server up): the
-/// prover adds `sizing::CPU_PROVER_BYTES` for the worker's life, beside a server whose setting was
-/// chosen without it. `Err` (transient) when the running setting no longer fits with that growth:
-/// the server's peak (less what it holds now) and the CPU prover in what is available, the group
-/// under the ceiling and within RAM with the RISC Zero workers. `Ok` when no server runs (its start
-/// then counts the CPU prover in the worker's footprint).
-pub(crate) fn cpu_executor_fits() -> Result<(), String> {
-    let Some(setting) = *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) else {
+/// A new command has arrived: a CPU prover flagged by the previous one is built by now or not
+/// coming.
+pub(crate) fn command_arrived() {
+    state().cpu_prover_coming = false;
+}
+
+/// Before a proving worker builds its CPU prover (`Execute` / `ProgramId`, no CPU prover yet): flag
+/// it, so that a server start decided from now on counts it as growth, and check a server that is
+/// up or starting (`server_up`) whose setting was chosen without it. `Err` (with the reason) when
+/// that setting no longer fits with the CPU prover beside it: the server's peak (less what it holds
+/// now) and the CPU prover in what is available, the group under the ceiling and within RAM with
+/// the RISC Zero workers. The caller then ends that server between jobs (a planned restart: the
+/// next start chooses again, with the CPU prover counted), so the CPU command is answered rather
+/// than refused. `Ok` when no server is up, or its setting was not decided yet (it then counts the
+/// CPU prover), or the memory cannot be read (nothing to judge by; the CPU prover was built
+/// unchecked before ZS3 too).
+pub(crate) fn cpu_prover_coming(server_up: bool) -> Result<(), String> {
+    let mut state = state();
+    state.cpu_prover_coming = true;
+    let Some(setting) = state.chosen.filter(|_| server_up) else {
         return Ok(());
     };
     let Some(m) = read_host_memory() else {
-        return Err(format!(
-            "not building the SP1 CPU prover beside the running Metal server: {NO_READING}"
-        ));
+        return Ok(());
     };
-    match sizing::misfit(&m, setting, sizing::CPU_PROVER_BYTES, 0) {
+    match cpu_prover_misfit(&m, setting) {
         None => Ok(()),
         Some(r) => {
             let message = format!(
-                "not building the SP1 CPU prover ({:.2} GiB, held for the worker's life) beside \
-                 the running Metal server ({}), counted in what follows: {}",
+                "the CPU prover ({:.2} GiB, held for the worker's life) does not fit beside this \
+                 worker's running {} server: {}",
                 gib(sizing::CPU_PROVER_BYTES),
                 setting.selector(),
                 r.message()
@@ -605,6 +801,53 @@ pub(crate) fn cpu_executor_fits() -> Result<(), String> {
             Err(message)
         }
     }
+}
+
+/// `m` as it would read once the worker has dropped its CPU prover: the worker back to its own
+/// figure, and what the CPU prover held (beyond that) free again. An optimistic estimate, for the
+/// decision to drop it only: measured, the worker's footprint fell from 7.11 to 5.63 GiB in the
+/// 56 ms after the drop (malloc keeps most of the freed small blocks for reuse), so the server
+/// start that follows, which reads the Mac again, may still refuse.
+pub(crate) fn without_cpu_prover(m: &HostMemory) -> HostMemory {
+    HostMemory {
+        worker_held: 0,
+        available: m
+            .available
+            .saturating_add(m.worker_held.saturating_sub(sizing::WORKER_BYTES)),
+        ..*m
+    }
+}
+
+/// Whether a worker that holds its CPU prover (`m.worker_held` counts it) should drop it before a
+/// server start: no setting fits with it, one would without it. A pure function of the reading.
+pub(crate) fn cpu_prover_blocks_start(m: &HostMemory) -> bool {
+    sizing::choose(m, 0).is_err() && sizing::choose(&without_cpu_prover(m), 0).is_ok()
+}
+
+/// Before a proving worker that holds its CPU prover starts a server (`Prove`, `Benchmark`): the
+/// reason to drop that CPU prover first, if it is what keeps every setting from fitting
+/// ([`cpu_prover_blocks_start`]). It is rebuilt by the next `Execute` / `ProgramId`, which the
+/// dispatcher sends to its measure pool once that exists. `None` when the operator forced a setting
+/// (it starts whatever is read) or the memory cannot be read.
+pub(crate) fn cpu_prover_in_the_way() -> Option<String> {
+    if !matches!(
+        Setting::from_operator(operator_setting().as_deref()),
+        Ok(None)
+    ) {
+        return None;
+    }
+    let m = read_host_memory()?;
+    cpu_prover_blocks_start(&m).then(|| {
+        format!(
+            "no setting fits beside the CPU prover this worker holds ({})",
+            describe(&m)
+        )
+    })
+}
+
+/// Why `setting`'s running server and the CPU prover do not fit `m` together, if they do not.
+pub(crate) fn cpu_prover_misfit(m: &HostMemory, setting: Setting) -> Option<Refusal> {
+    sizing::misfit(m, setting, sizing::CPU_PROVER_BYTES, 0)
 }
 
 #[cfg(test)]
@@ -624,31 +867,41 @@ mod tests {
         }
     }
 
+    fn rd(memory: Option<&HostMemory>) -> Reading<'_> {
+        Reading {
+            memory,
+            host_ram: None,
+            working_set: None,
+            growth: 0,
+            budget_origin: "test",
+        }
+    }
+
     #[test]
     fn the_worker_chooses_unless_the_operator_forces() {
         let start = |setting, forced| Decision::Start { setting, forced };
         let roomy = mac(36 * GIB, 30 * GIB);
         let tight = mac(36 * GIB, 23 * GIB);
         let short = mac(36 * GIB, 12 * GIB);
-        assert_eq!(decide(None, Some(&roomy)), start(Setting::Pow28, false));
+        assert_eq!(decide(None, rd(Some(&roomy))), start(Setting::Pow28, false));
         assert_eq!(
-            decide(Some("auto"), Some(&tight)),
+            decide(Some("auto"), rd(Some(&tight))),
             start(Setting::Pow27, false)
         );
         assert_eq!(
-            decide(Some("2^27"), Some(&roomy)),
+            decide(Some("2^27"), rd(Some(&roomy))),
             start(Setting::Pow27, true)
         );
         assert_eq!(
-            decide(Some("2^28"), Some(&tight)),
+            decide(Some("2^28"), rd(Some(&tight))),
             start(Setting::Pow28, true)
         );
         // A forced setting runs through a shortage (the operator's call; the guard still caps it).
         assert_eq!(
-            decide(Some("2^28"), Some(&short)),
+            decide(Some("2^28"), rd(Some(&short))),
             start(Setting::Pow28, true)
         );
-        match decide(None, Some(&short)) {
+        match decide(None, rd(Some(&short))) {
             Decision::Refuse { message, permanent } => {
                 assert!(!permanent);
                 assert!(message.contains("not enough memory"), "{message}");
@@ -656,7 +909,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // No reading: a transient refusal, unless the operator forced a setting.
-        match decide(None, None) {
+        match decide(None, rd(None)) {
             Decision::Refuse { message, permanent } => {
                 assert!(!permanent);
                 assert!(message.contains("could not read"), "{message}");
@@ -664,13 +917,13 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(matches!(
-            decide(Some("auto"), None),
+            decide(Some("auto"), rd(None)),
             Decision::Refuse {
                 permanent: false,
                 ..
             }
         ));
-        assert_eq!(decide(Some("2^28"), None), start(Setting::Pow28, true));
+        assert_eq!(decide(Some("2^28"), rd(None)), start(Setting::Pow28, true));
     }
 
     /// The operator's warning names what decides: the budget, the memory, or neither.
@@ -710,7 +963,7 @@ mod tests {
     fn d2_and_bad_values_are_permanent_refusals_even_when_forced() {
         let small = mac(16 * GIB, 15 * GIB);
         for operator in [None, Some("2^27"), Some("2^28"), Some("auto")] {
-            match decide(operator, Some(&small)) {
+            match decide(operator, rd(Some(&small))) {
                 Decision::Refuse { message, permanent } => {
                     assert!(permanent);
                     assert!(message.contains("at least 24 GB"), "{message}");
@@ -721,13 +974,13 @@ mod tests {
         let mut low_budget = mac(36 * GIB, 30 * GIB);
         low_budget.working_set = 10 * GIB;
         assert!(matches!(
-            decide(Some("2^27"), Some(&low_budget)),
+            decide(Some("2^27"), rd(Some(&low_budget))),
             Decision::Refuse {
                 permanent: true,
                 ..
             }
         ));
-        match decide(Some("2^29"), Some(&mac(36 * GIB, 30 * GIB))) {
+        match decide(Some("2^29"), rd(Some(&mac(36 * GIB, 30 * GIB)))) {
             Decision::Refuse { message, permanent } => {
                 assert!(permanent);
                 assert!(message.contains("SP1_METAL_TIER_SETTINGS"), "{message}");
@@ -888,11 +1141,247 @@ mod tests {
         unsafe { std::env::remove_var(SIM) };
     }
 
-    /// With no server started, building the CPU prover needs no check.
+    /// With no server up, or none chosen, the CPU prover needs no check, and it is flagged.
     #[test]
     fn no_server_no_cpu_prover_check() {
-        if RUNNING.lock().unwrap().is_none() {
-            assert_eq!(cpu_executor_fits(), Ok(()));
+        assert_eq!(cpu_prover_coming(false), Ok(()));
+        assert!(state().cpu_prover_coming);
+        command_arrived();
+        assert!(!state().cpu_prover_coming);
+    }
+
+    /// The CPU prover to come is counted once: while flagged and not yet in the footprint.
+    #[test]
+    fn the_pending_cpu_prover_is_counted_once() {
+        assert_eq!(pending_growth(false, 0), 0);
+        assert_eq!(pending_growth(true, 2 << 20), sizing::CPU_PROVER_BYTES);
+        assert_eq!(pending_growth(true, sizing::CPU_PROVER_BYTES), 0);
+        assert_eq!(pending_growth(true, 8 * GIB), 0);
+    }
+
+    /// Review round 2: a server start with the CPU prover to come chooses the smaller setting where
+    /// it alone fits (the Execute-before-Prove run: 30.88 GiB usable), and a 2^28 server chosen
+    /// without it does not fit beside it.
+    #[test]
+    fn a_start_beside_the_cpu_prover_counts_it() {
+        let m = mac(36 * GIB, 30 * GIB + 900 * (1 << 20));
+        let with = |growth| Reading {
+            growth,
+            ..rd(Some(&m))
+        };
+        let start = |setting| Decision::Start {
+            setting,
+            forced: false,
+        };
+        assert_eq!(decide(None, with(0)), start(Setting::Pow28));
+        assert_eq!(
+            decide(None, with(sizing::CPU_PROVER_BYTES)),
+            start(Setting::Pow27)
+        );
+        assert!(cpu_prover_misfit(&m, Setting::Pow28).is_some());
+        assert!(cpu_prover_misfit(&m, Setting::Pow27).is_none());
+    }
+
+    /// A worker holding its CPU prover drops it before a server start only when it is what keeps
+    /// every setting out (the review round 2 run: 20.73 GiB usable with 7.12 GiB held).
+    #[test]
+    fn the_cpu_prover_is_dropped_only_when_it_blocks_the_start() {
+        let mut m = mac(36 * GIB, 20 * GIB + 750 * (1 << 20));
+        m.worker_held = 7 * GIB + 120 * (1 << 20);
+        assert!(sizing::choose(&m, 0).is_err());
+        let freed = without_cpu_prover(&m);
+        assert_eq!(freed.worker_held, 0);
+        assert!(freed.available > 27 * GIB);
+        assert!(cpu_prover_blocks_start(&m));
+        // Roomy: it fits with the CPU prover, nothing is dropped.
+        let mut roomy = m;
+        roomy.available = 30 * GIB;
+        assert!(!cpu_prover_blocks_start(&roomy));
+        // Short even without it: dropping would not help.
+        let mut short = m;
+        short.available = 10 * GIB;
+        assert!(!cpu_prover_blocks_start(&short));
+        // A fresh worker: nothing to free.
+        let fresh = mac(36 * GIB, 10 * GIB);
+        assert!(!cpu_prover_blocks_start(&fresh));
+    }
+
+    /// A ceiling misfit caused by this worker's CPU prover is transient (a fresh worker fits); one
+    /// that a fresh worker does not fit under either declines.
+    #[test]
+    fn a_ceiling_misfit_from_the_cpu_prover_is_transient() {
+        let mut m = mac(24 * GIB, 24 * GIB);
+        m.working_set = 16 * GIB;
+        m.worker_held = sizing::CPU_PROVER_BYTES;
+        match decide(None, rd(Some(&m))) {
+            Decision::Refuse { message, permanent } => {
+                assert!(!permanent, "{message}");
+                assert!(message.contains("a fresh SP1 worker fits"), "{message}");
+            }
+            other => panic!("{other:?}"),
         }
+        m.ceiling = Some(19 * GIB);
+        assert!(matches!(
+            decide(None, rd(Some(&m))),
+            Decision::Refuse {
+                permanent: true,
+                ..
+            }
+        ));
+    }
+
+    /// Review round 2: without a full reading, D2 and the budget floor still refuse a forced
+    /// setting, from the RAM and budget figures read on their own.
+    #[test]
+    fn d2_holds_for_a_forced_setting_without_a_reading() {
+        let partial = |host_ram, working_set| Reading {
+            host_ram,
+            working_set,
+            ..rd(None)
+        };
+        for forced in ["2^27", "2^28"] {
+            match decide(Some(forced), partial(Some(16 * GIB), None)) {
+                Decision::Refuse { message, permanent } => {
+                    assert!(permanent);
+                    assert!(message.contains("at least 24 GB"), "{message}");
+                }
+                other => panic!("{other:?}"),
+            }
+            match decide(Some(forced), partial(Some(36 * GIB), Some(4 * GIB))) {
+                Decision::Refuse { message, permanent } => {
+                    assert!(permanent);
+                    assert!(message.contains("[budget test]"), "{message}");
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(matches!(
+                decide(Some(forced), partial(Some(36 * GIB), Some(28 * GIB))),
+                Decision::Start { forced: true, .. }
+            ));
+            assert!(matches!(
+                decide(Some(forced), partial(None, None)),
+                Decision::Start { forced: true, .. }
+            ));
+        }
+        // Unforced, no reading: transient, unless D2 already refuses.
+        assert!(matches!(
+            decide(None, partial(Some(36 * GIB), None)),
+            Decision::Refuse {
+                permanent: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            decide(None, partial(Some(16 * GIB), None)),
+            Decision::Refuse {
+                permanent: true,
+                ..
+            }
+        ));
+    }
+
+    /// The handshake (review round 2): D2, a malformed selector and the budget floor decline
+    /// whatever the operator says; the best case not fitting and the ceiling decline an automatic
+    /// choice but not a forced setting, as at a server start.
+    #[test]
+    fn the_handshake_honours_a_forced_setting() {
+        // A 24 GB Mac with 2.16 GiB wired: the best case (21.84 GiB) is short of 22.25 GiB.
+        let ram = 24 * GIB;
+        let wired = 2 * GIB + 160 * (1 << 20);
+        let best = HostMemory::best_case(ram, 16 * GIB, Some(ram - 3 * GIB), wired);
+        assert!(matches!(
+            sizing::never_fits(&best),
+            Some(Refusal::NeverFits { .. })
+        ));
+        let v = |op, best: Option<&HostMemory>| handshake_verdict(op, ram, best, "test");
+        for op in [None, Some("auto"), Some("")] {
+            match v(op, Some(&best)) {
+                Handshake::Decline(m) => assert!(m.contains("can never have"), "{m}"),
+                other => panic!("{op:?}: {other:?}"),
+            }
+        }
+        for (op, setting) in [
+            (Some("2^27"), Setting::Pow27),
+            (Some("2^28"), Setting::Pow28),
+        ] {
+            match v(op, Some(&best)) {
+                Handshake::AdvertiseForced { setting: s, why } => {
+                    assert_eq!(s, setting);
+                    assert!(why.contains("can never have"), "{why}");
+                }
+                other => panic!("{op:?}: {other:?}"),
+            }
+        }
+        // The ceiling (19 GiB, below 2^27's 19.25 GiB group) likewise.
+        let mut low = mac(36 * GIB, 30 * GIB);
+        low.ceiling = Some(19 * GIB);
+        let low = HostMemory::best_case(36 * GIB, low.working_set, low.ceiling, 2 * GIB);
+        assert!(matches!(v(None, Some(&low)), Handshake::Decline(_)));
+        assert!(matches!(
+            v(Some("2^27"), Some(&low)),
+            Handshake::AdvertiseForced { .. }
+        ));
+        // A malformed selector: declined at once, even with no reading.
+        for best in [Some(&low), None] {
+            match v(Some("2^29"), best) {
+                Handshake::Decline(m) => assert!(m.contains("SP1_METAL_TIER_SETTINGS"), "{m}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        // D2 and the budget floor: declined even when forced.
+        for op in [Some("2^27"), Some("2^28")] {
+            assert!(matches!(
+                handshake_verdict(op, 16 * GIB, None, "test"),
+                Handshake::Decline(m) if m.contains("at least 24 GB")
+            ));
+            let small_budget = HostMemory::best_case(36 * GIB, 4 * GIB, None, 2 * GIB);
+            match v(op, Some(&small_budget)) {
+                Handshake::Decline(m) => {
+                    assert!(
+                        m.contains("working-set budget") && m.contains("[budget test]"),
+                        "{m}"
+                    )
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // This Mac's best case: advertised.
+        let this = HostMemory::best_case(36 * GIB, 30_150_672_384, Some(33 * GIB), 2 * GIB);
+        assert_eq!(v(None, Some(&this)), Handshake::Advertise);
+        assert_eq!(v(None, None), Handshake::Advertise);
+    }
+
+    /// The budget's origin names the variable that was read (review round 2: the kit's RISC Zero
+    /// cap, `RISC0_METAL_MAX_WORKING_SET_BYTES=4G`, declined SP1 under a message naming only the
+    /// SP1 variable).
+    #[test]
+    fn the_budget_origin_names_the_variable_read() {
+        let o = |p: Option<&str>, a: Option<&str>| {
+            budget_origin_of(&[p.map(String::from), a.map(String::from)])
+        };
+        assert_eq!(o(None, None), "this Mac's recommendedMaxWorkingSetSize");
+        let alias = o(None, Some("4G"));
+        assert!(
+            alias.contains("RISC0_METAL_MAX_WORKING_SET_BYTES=4G")
+                && alias.contains("set SP1_METAL_MAX_WORKING_SET_BYTES"),
+            "{alias}"
+        );
+        assert_eq!(
+            o(Some("20G"), Some("4G")),
+            "read from SP1_METAL_MAX_WORKING_SET_BYTES=20G"
+        );
+        // A malformed primary falls through to the alias, as the server's rule does.
+        assert!(o(Some("lots"), Some("4G")).contains("RISC0_METAL"));
+        assert_eq!(
+            o(Some("lots"), None),
+            "this Mac's recommendedMaxWorkingSetSize"
+        );
+        let msg = refusal_message(
+            &Refusal::WorkingSetTooSmall {
+                working_set: 4 * GIB,
+            },
+            &alias,
+        );
+        assert!(msg.contains("4.00 GiB") && msg.contains("RISC0_METAL_MAX_WORKING_SET_BYTES=4G"));
     }
 }
