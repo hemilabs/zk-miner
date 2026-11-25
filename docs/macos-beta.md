@@ -60,7 +60,7 @@ Settings (environment):
 | `RISC0_SRC` | `git` | `local` builds a risc0 checkout (`RELEASE-DEPS.md`) |
 | `ZKMINER_VERSION` | `[workspace.package].version` | |
 | `ASSEMBLE_SKIP_BUILD=1` | | package `target/release` as it is (the checks still apply) |
-| `KIT_SP1` | `0` | `1` = the kit with SP1 on Metal (below, SP1 Metal port ZS6); `0` = the RISC Zero kit, byte for byte the README and file set of before (CI builds this one until ZS7) |
+| `KIT_SP1` | `0` | `1` = the kit with SP1 on Metal (below, SP1 Metal port ZS6); `0` = the RISC Zero kit, byte for byte the README and file set of before (CI builds this one unless its SP1 setting is on: `docs/ci-macos.md`, ZS7) |
 | `SP1_DIR`, `SP1_SRC`, `SP1_TARGET_DIR`, `SP1_SERVER_TARGET_DIR`, `SP1_ALLOW_DIRTY` | as in `Makefile.mac` | with `KIT_SP1=1`: the SP1 tree and the two SP1 target dirs (`RELEASE-DEPS.md` "SP1 on Metal") |
 
 Wall time on the M5 Max (W10-DOC, `AOT_ARCHES=none`, risc0 through the local mirror, warm risc0 kernel
@@ -365,7 +365,8 @@ what a kit with archives would ship, if one is built on a Mac. Shipping one is a
 ## SP1 on Metal: confinement, quarantine, shared Macs
 
 SP1 on Metal is in the kit built with `KIT_SP1=1` (ZS6, "The kit with SP1" above), behind a kill
-switch that is off by default (KS1); the release kit CI builds has no SP1 until ZS7. This section covers the security-relevant differences from Linux for the new
+switch that is off by default (KS1); CI builds the kit with SP1 only when its SP1 setting is on (ZS7,
+`docs/ci-macos.md`), which is off by default. This section covers the security-relevant differences from Linux for the new
 worker and server. It is meant to stay true once the kit ships them. Evidence and the hand-offs to the
 items that make the code changes are in `docs/metal-port-notes/SP1-ZS8.md`. The server's own review is
 `deps/sp1-metal` `sp1-gpu/docs/metal-port/notes/SEC1.md`.

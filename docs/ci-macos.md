@@ -17,6 +17,11 @@ How GitHub Actions builds, tests and releases the macOS beta kit `zkminer-<versi
 | `build` | yes | builds the worker and the CLI, packages the kit, checks it, uploads the artifact `dist-macos` (the tarball and its `SHA256SUMS`) |
 | `cpu-tests` | yes | the tests that need no GPU, built with the kit's settings |
 | `metal-probe` | no (`continue-on-error`) | what the runner's GPU can do: device facts and one tiny proof. Never a gate |
+| `sp1-guests` | only with SP1 on | (ubuntu-latest) the SP1 guest ELFs, built as `build-windows.yml` builds them; artifact `macos-sp1-guests` |
+| `sp1` | only with SP1 on | the SP1 worker and its Metal server, the worker's unit tests, the kit with SP1 (from the build job's RISC Zero kit) and its checks; uploads it as `dist-macos` |
+
+With SP1 on, the build job's RISC Zero kit is uploaded as `dist-macos-risc0`, and `dist-macos` (what
+`metal-probe` tests and `release.yml` ships) is the sp1 job's kit with SP1. See "SP1 on Metal" below.
 
 A pull request from a fork never runs on the self-hosted runner: both required jobs carry an `if:` that
 skips them. `metal-probe` runs on push, same-repository pull request, a manual run and a call that does
@@ -113,6 +118,80 @@ The job summary gets the facts and the exit code's meaning. The job fails only o
 the kit: 1 (proof failed), 6 (did not launch), 7, 8 or 2. Codes 3 (no device), 4 (paravirtual) and 5
 (worker refuses) pass.
 
+### SP1 on Metal: `sp1-guests` and `sp1` (SP1 Metal port ZS7)
+
+**The setting.** `MACOS_SP1` = input `sp1` (manual run: `off` by default; a call: `release.yml`
+passes it), else the repository variable `ZKMINER_MACOS_SP1`, else `off`. Only `on` turns the two jobs
+on; the build job's first step fails a run whose setting is neither `on` nor `off`
+(`macos-sp1.sh check`). Push and pull request therefore build SP1 only while the variable says `on`.
+A pull request from a fork never runs either job.
+
+**Which SP1.** By default the hemilabs/sp1 commit `Cargo.toml` pins (`SP1_SRC=git`: the worker's SDK
+from cargo's git source, the server from a one-commit-deep checkout of the same commit). Until that
+pin is moved to a commit with the Metal port, the sp1 job fails at "hemilabs/sp1" with a message
+saying so: the pinned commit has no `sp1-gpu/scripts/metal-env.sh`. Moving it is an owner step (push
+`zkminer/metal`, C1 green, bump `Cargo.toml`). A manual run can build another pushed commit with
+`sp1_ref` (40 hex digits; `SP1_SRC=local`: both binaries from that checkout through Makefile.mac's
+`--config` patches). Such a kit says `sp1_src=local`, and a release refuses it. A tag refuses
+`sp1_ref`.
+
+**`sp1-guests`** (ubuntu-latest) builds the seven guest ELFs with Succinct's `sp1up` 6.0.1, the same
+steps as `build-windows.yml`'s `sp1-guests` job (`test-workflow-expressions.py` compares the two jobs'
+steps and checks the guest list against `build.rs`'s `EMBEDDED_GUESTS`). The sp1 job takes them only
+when they are the pinned bytes, `scripts/mac/sp1-guests.sh verify` against `scripts/mac/sp1-guests.sha256`.
+So CI does not depend on the 7-day `sp1-guests` artifact of record (PLAN E-W0-16). If a rebuild ever
+gives other bytes, the job fails there and names the guest (the pinned bytes, the cycle constant and
+every platform's worker change together, never one of them alone).
+
+**`sp1`** (needs `build` and `sp1-guests`), on the macOS runner:
+
+1. the Metal toolchain (the same pinned compiler as the build job: the kit's RISC Zero and SP1
+   kernels must come from one compiler, `assemble-macos.sh` checks it), the cargo cache, the toolchains
+   and Go (`scripts/ci/macos-go.sh`: go1.26.11 darwin-arm64, SHA-256 pinned, with `GOPATH`, `GOCACHE`
+   under `RUNNER_TEMP`, `GOTOOLCHAIN=local`);
+2. `test-macos-sp1.sh`, then `macos-sp1.sh check` and `macos-sp1.sh source` (the checkout, 150 MB);
+3. the guests from `sp1-guests`, verified;
+4. `macos-sp1.sh build-worker` (`Makefile.mac mac-build-sp1-worker`: the kit's minimum macOS, the
+   link check);
+5. `macos-sp1.sh unit-tests`: `Makefile.mac mac-test-sp1` (the SP1 build-script tests, the circuit
+   installer's tests, the worker's unit tests one at a time, without the host test
+   `metal_device::tests::this_mac_is_supported`), then the worker's target down to the binary;
+6. `macos-sp1.sh build-server` (`mac-build-sp1-server`: the Metal kernels compiled by this build,
+   `SP1_METAL_CACHE_DIR=off`; the link check, `--version`, `backend=metal`, `commit=`), then its target
+   down to the binary;
+7. `macos-sp1.sh kit`: the RISC Zero kit's two programs and the SP1 binaries through
+   `assemble-macos.sh` (`KIT_SP1=1`, `ASSEMBLE_SKIP_BUILD=1`). Then every file of the RISC Zero kit but
+   `README.md`, `BUILDINFO` and `SHA256SUMS` must be in the new kit unchanged, the new files must be
+   exactly the four SP1 ones, and `BUILDINFO` must be the RISC Zero kit's plus the SP1 lines;
+8. `macos-sp1.sh kit-tests`: `check-macos-kit.py` with the version and commit,
+   `test-check-macos-kit.sh` on the kit with SP1, and `test-macos-kit-sp1.sh` with the real worker
+   and server (`KIT_SP1_TEST_SKIP_GPU=1` leaves out its one device case, 6a);
+9. upload `dist-macos`, delete the builds, unmount the toolchain, clean HOME.
+
+Never SP1's Groth16 circuit (6.2 GB download, 8.4 GB on disk) and never an SP1 proof: SP1 needs a
+24 GB Mac (owner decision D2), and the runner has 14 GB. With a kit with SP1, `metal-probe` installs
+it with `--no-sp1` (nothing in the runner user's `~/.sp1`) and adds the SP1 launch checks
+(`macos-smoke.sh --sp1 --no-proof`: the server's `--version` and `--capabilities`, the worker's start)
+to its device probe; informational, like the rest of the probe.
+
+**Disk.** Measured on the dev Mac (M5 Max, 2026-11-24) with the job's settings
+(`CARGO_INCREMENTAL=0`, `CARGO_PROFILE_RELEASE_DEBUG=0`, a fresh target dir each), not on the runner:
+
+| item | size | time on the M5 Max (18 cores) |
+|---|---|---|
+| SP1 worker target (`target/sp1`) | 2.7 GB; with the unit-test build 2.8 GB; pruned to 53 MB | 2 min 57 s build, about 1 min 10 s test build, the tests 7.4 s |
+| SP1 server target (`target/sp1-server`, with `sp1-native-bins` 0.86 GB) | 2.9 GB; pruned to 82 MB | 2 min 35 s - 3 min 08 s |
+| Go build cache, module cache | 0.27 GB, 0.09 GB | |
+| Go 1.26.11 | 0.26 GB unpacked (65 MB download) | |
+| hemilabs/sp1 checkout, one commit | 0.15 GB | about 1.5 s from a local mirror |
+| kit with SP1 | 177 MB unpacked (RISC Zero kit 128 MB) | |
+
+Each target is cut down to its binary before the next build, so the job's largest single item is
+about 3 GB, against the build job's 7.1 GB `target/`. The rest of the job's disk is what every job
+here has (toolchains in HOME, the toolchain disk image). On the runner's 5 cores the builds take
+longer; the runner's own figures are printed by `macos-disk.sh` after every heavy step (owner step:
+the first run with SP1 on).
+
 ## The runner
 
 `zk-runner-mac-new`: macOS 26, 5 cores, 14 GB of RAM, 14 GB of disk, most likely a VM.
@@ -175,7 +254,9 @@ need to, today).
 
 ## Release wiring
 
-- `release.yml` job `macos` calls `build-macos.yml` with `retention_days: 30` and `metal_probe: false`.
+- `release.yml` job `macos` calls `build-macos.yml` with `retention_days: 30`, `metal_probe: false` and
+  `sp1`: the manual input `macos_sp1` (`off` by default), on a tag the variable `ZKMINER_MACOS_SP1`,
+  else `off`.
 - The job `assemble` needs `[check-version, linux, macos]`.
 - `scripts/ci/assemble-release.sh` copies `dist-macos/zkminer-<version>-macos-arm64.tar.gz` into the
   release:
@@ -185,6 +266,9 @@ need to, today).
   - then it runs `check-macos-kit.py --require-validated --version <version> --commit <github.sha>`.
     `--require-validated` fails a kit whose `BUILDINFO` does not say `metal_compiler_validated=yes`, so
     a kit built with the `xcode` compiler cannot be released even without a tag;
+  - and `--require-sp1-pin <the hemilabs/sp1 commit Cargo.toml pins>`: a kit with SP1 must say
+    `sp1_rev=<that commit>`, `sp1_rev_dirty=no` and `sp1_src=git` (ZS7), so a manual `sp1_ref` build
+    never reaches a release. A kit without SP1 passes it;
   - a kit of another version in the artifact fails it.
 - `scripts/ci/check-release-libs.sh` now also checks the macOS kit with `check-macos-kit.py` on the
   Linux host, since `ldd` cannot read Mach-O:
@@ -213,6 +297,8 @@ need to, today).
 | rzup | built from the pinned hemilabs/risc0 rev (`Cargo.toml`), `--locked` |
 | RISC Zero guest toolchain | 1.97.0 (rzup checks it against RISC Zero's manifest) |
 | protoc | 36.2, `protoc-36.2-osx-aarch_64.zip` SHA-256 `9cd98a53…e23466` |
+| Go (sp1 job) | 1.26.11, `go1.26.11.darwin-arm64.tar.gz` SHA-256 `e3a42e67…cdff57` (`macos-go.sh`; the Go every Metal server of the port was built with) |
+| SP1 | the `Cargo.toml` rev of hemilabs/sp1 (or a manual run's `sp1_ref`); `sp1up` 6.0.1 for the guests, its script pinned as in `build-windows.yml` |
 | risc0 | the `Cargo.toml` rev of hemilabs/risc0, which must be pushed before CI can build (RELEASE-DEPS.md) |
 
 ## Local checks
@@ -227,6 +313,14 @@ need to, today).
   and with `release.yml`'s `with:`). It covers which jobs run, `METAL_TOOLCHAIN`, `PROBE_PROOF` and the
   concurrency groups. `lint-workflows.sh` runs it.
 - The B9-CI note has the harness that runs the jobs' steps locally in a 14 GB disk image.
+- `test-workflow-expressions.py` also schedules the jobs as GitHub does (`needs` and their results)
+  for the SP1 setting per event, variable and input, with failing jobs; checks the TEMPORARY skip
+  `if:` lines, the sp1-guests job against `build-windows.yml`'s, and runs `release.yml`'s publish
+  script with a stand-in `gh` for a kit with and without SP1 (ZS7).
+- `scripts/ci/test-macos-sp1.sh` tests `macos-sp1.sh check` and `source` against a scratch git
+  repository (no network, seconds). `lint-workflows.sh` and the sp1 job run it.
+- The sp1 job's steps run on a Mac as they run there: `docs/metal-port-notes/SP1-ZS7.md`, "How to
+  rerun".
 
 ## Knobs
 
@@ -235,6 +329,10 @@ need to, today).
 | `vars.ZKMINER_MACOS_RUNNER` | repository variable | another runner label |
 | `metal_toolchain` | `workflow_dispatch` input | `pinned` (default) or `xcode` (unvalidated, not on a tag) |
 | `metal_probe`, `probe_proof` | inputs | skip the probe job, or its proof |
+| `sp1` | `workflow_dispatch` / `workflow_call` input | `on`: the kit with SP1 (the sp1-guests and sp1 jobs); `off` (default) |
+| `vars.ZKMINER_MACOS_SP1` | repository variable | `on` or `off` for push, pull request, a call without `sp1`, and `release.yml` on a tag |
+| `sp1_ref` | `workflow_dispatch` input | with `sp1: on`, build this pushed hemilabs/sp1 commit instead of the pinned one (never a release) |
+| `macos_sp1` | `release.yml` `workflow_dispatch` input | the release's SP1 setting (default `off`) |
 | `PROBE_MIN_FREE_GIB` | `macos-probe.sh` env | the proof needs this much free disk for the Groth16 download (default 7) |
 | `ASSEMBLE_BUILD_ONLY`, `ASSEMBLE_ENV_OUT`, `ASSEMBLE_ENV_ONLY` | `assemble-macos.sh` env | build without packaging; write the build environment (and stop) |
 | `ZKMINER_VERSION`, `EXPECT_COMMIT` | `assemble-release.sh` env | what the macOS kit must say |
