@@ -5044,6 +5044,29 @@ fn spawn_sp1_warmup() {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// SP1 on Metal (ZS3d): the dashboard line for a change of `backend`'s pause (`pause` is the
+/// reason while paused), or `None` when nothing changed since the last call: once when a pause
+/// starts or its reason changes, once when it ends. Only `sp1` is tracked.
+fn sp1_metal_pause_note(backend: &str, pause: Option<&str>) -> Option<String> {
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    if backend != zkminer_prover_protocol::BACKEND_SP1 {
+        return None;
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_deref() == pause {
+        return None;
+    }
+    let line = match pause {
+        Some(why) => format!(
+            "Not claiming sp1 jobs: SP1 on Metal is paused for memory ({why}). It takes SP1 jobs \
+             again on its own once memory has been free for a while."
+        ),
+        None => "SP1 on Metal is no longer paused for memory: claiming sp1 jobs again.".to_string(),
+    };
+    *last = pause.map(str::to_string);
+    Some(line)
+}
+
 async fn miner_brain(
     client: ChainClient,
     state: zkminer_tui::state::SharedState,
@@ -6980,6 +7003,25 @@ async fn miner_brain(
                                 if waiting > room.max(1) {
                                     continue;
                                 }
+                            }
+                            // SP1 on Metal (ZS3d): a worker paused for memory takes no job until
+                            // memory returns. Said as such, once per change, not as the box being
+                            // too small (below). Always `None` off macOS.
+                            let sp1_pause = pool.sp1_metal_paused(backend);
+                            if let Some(line) = sp1_metal_pause_note(backend, sp1_pause.as_deref())
+                            {
+                                tracing::warn!("{line}");
+                                state.write().await.add_log(
+                                    if sp1_pause.is_some() {
+                                        LogLevel::Warn
+                                    } else {
+                                        LogLevel::Info
+                                    },
+                                    line,
+                                );
+                            }
+                            if sp1_pause.is_some() {
+                                continue;
                             }
                             if !pool.backend_fits_for_claim(
                                 want,
@@ -16359,5 +16401,32 @@ mod r2_sizing_tests {
         // More sizes than workers.
         assert_eq!(measure_admits(0, 3, 2), 2);
         assert_eq!(measure_admits(3, 1, 2), 0);
+    }
+}
+
+/// SP1 on Metal (ZS3d): the pause is reported once per change, as a pause.
+#[cfg(test)]
+mod sp1_metal_pause_note_tests {
+    use super::sp1_metal_pause_note;
+
+    #[test]
+    fn a_pause_is_reported_once_per_change() {
+        assert_eq!(sp1_metal_pause_note("sp1", None), None);
+        let line = sp1_metal_pause_note("sp1", Some("SP1 worker 7 is paused: short")).unwrap();
+        assert!(
+            line.contains("paused for memory (SP1 worker 7 is paused: short)"),
+            "{line}"
+        );
+        assert!(!line.contains("box cannot run"), "{line}");
+        assert_eq!(
+            sp1_metal_pause_note("sp1", Some("SP1 worker 7 is paused: short")),
+            None
+        );
+        assert!(sp1_metal_pause_note("sp1", Some("SP1 worker 8 is paused: short")).is_some());
+        assert_eq!(sp1_metal_pause_note("risc0", None), None);
+        assert!(sp1_metal_pause_note("sp1", None)
+            .unwrap()
+            .contains("no longer paused"));
+        assert_eq!(sp1_metal_pause_note("sp1", None), None);
     }
 }

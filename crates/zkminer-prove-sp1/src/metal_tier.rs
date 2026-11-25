@@ -743,8 +743,12 @@ struct State {
     reason: String,
     /// The state file the dispatcher handed this worker (`sp1_metal_adapt::STATE_FILE_ENV`).
     state_file: Option<std::path::PathBuf>,
-    /// When the state file was last written.
+    /// When the state file was last written ([`clock`]).
     written_at: Option<Duration>,
+    /// The last write of the state file failed (warned once until one succeeds).
+    write_failed: bool,
+    /// A proof (or benchmark) is running in the worker loop ([`proof_running`]).
+    busy: bool,
 }
 
 static STATE: std::sync::Mutex<State> = std::sync::Mutex::new(State {
@@ -755,6 +759,8 @@ static STATE: std::sync::Mutex<State> = std::sync::Mutex::new(State {
     reason: String::new(),
     state_file: None,
     written_at: None,
+    write_failed: false,
+    busy: false,
 });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
@@ -981,11 +987,37 @@ pub(crate) fn cpu_prover_misfit(m: &HostMemory, setting: Setting) -> Option<Refu
 
 // ---- ZS3d: runtime adaptation between proofs ----
 
-/// Unix time now (the adaptation's clock and the state file's).
+/// Unix time now (the state file's time).
 fn now_unix() -> Duration {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
+}
+
+/// The adaptation's clock: monotonic (`Instant`, which on macOS stands still while the Mac
+/// sleeps), from the Unix time at its first use. A wall-clock step or a sleep therefore never
+/// counts as time a setting has fitted; the state file gets Unix times through
+/// `Adapter::record` / `Adapter::inherit`, which keep each change's age.
+fn clock() -> Duration {
+    static ANCHOR: OnceLock<(std::time::Instant, Duration)> = OnceLock::new();
+    let (instant, unix) = ANCHOR.get_or_init(|| (std::time::Instant::now(), now_unix()));
+    unix.saturating_add(instant.elapsed())
+}
+
+/// While the value lives, a proof (or a benchmark) is running: the adaptation's samples then count
+/// only against the level (`Sample::busy`: the Groth16 helper's phase inflates the reading).
+pub(crate) struct ProofRunning(());
+
+impl Drop for ProofRunning {
+    fn drop(&mut self) {
+        state().busy = false;
+    }
+}
+
+/// Mark a proof (or benchmark) running in the worker loop until the value is dropped.
+pub(crate) fn proof_running() -> ProofRunning {
+    state().busy = true;
+    ProofRunning(())
 }
 
 /// macOS's memory-pressure level now (`kern.memorystatus_vm_pressure_level`); normal when it
@@ -1007,7 +1039,7 @@ fn paused_message(reason: &str) -> String {
 /// state): a start the rule chose is capped at the level, refused while paused, and recorded; a
 /// transient refusal pauses. Forced starts pass unchanged (the adaptation is off then).
 fn apply_level(state: &mut State, decision: Decision) -> Decision {
-    let at = now_unix();
+    let at = clock();
     let Some(adapter) = state.adapter.as_mut() else {
         return decision;
     };
@@ -1087,25 +1119,56 @@ fn note_change(state: &mut State, change: &adapt::Change, m: Option<&HostMemory>
         );
     }
     state.reason = change.reason.clone();
-    write_record(state, now_unix());
+    write_record(state, clock());
 }
 
-/// Write the state file (when the dispatcher gave one): whole, by a rename over it.
+/// Write the state file (when the dispatcher gave one): whole, by a rename over it. `at` is on
+/// [`clock`]. A failure is a warning (once until a write succeeds): the dispatcher then does not
+/// see a pause and may hand this worker SP1 jobs it refuses.
 fn write_record(state: &mut State, at: Duration) {
     let (Some(path), Some(adapter)) = (state.state_file.as_ref(), state.adapter.as_ref()) else {
         return;
     };
-    let Some(record) = adapter.record(at, std::process::id(), &state.reason) else {
+    let Some(record) = adapter.record(at, now_unix(), std::process::id(), &state.reason) else {
         return;
     };
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     let written = std::fs::write(&tmp, record.to_line()).and_then(|()| std::fs::rename(&tmp, path));
     match written {
-        Ok(()) => state.written_at = Some(at),
+        Ok(()) => {
+            state.written_at = Some(at);
+            state.write_failed = false;
+        }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
-            tracing::debug!(
-                "SP1 Metal adaptation: could not write {}: {e}",
+            if !state.write_failed {
+                tracing::warn!(
+                    "SP1 Metal adaptation: could not write the state file {}: {e}; the miner does \
+                     not see this worker's level (a pause included) until a write succeeds",
+                    path.display()
+                );
+            }
+            state.write_failed = true;
+            // Retried at the next sample, not only at the next heartbeat.
+            state.written_at = None;
+        }
+    }
+}
+
+/// The state file the dispatcher handed this worker, if any.
+fn state_file_of_env() -> Option<std::path::PathBuf> {
+    std::env::var_os(adapt::STATE_FILE_ENV)
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// The adaptation is off in this worker: a predecessor's record in its slot is nobody's any more
+/// (it would hold the dispatcher's SP1 claims back until it went stale), so it is removed.
+fn forget_record(path: Option<&std::path::Path>) {
+    if let Some(path) = path {
+        if std::fs::remove_file(path).is_ok() {
+            tracing::info!(
+                "SP1 Metal adaptation off: removed the slot's earlier state file {}",
                 path.display()
             );
         }
@@ -1125,6 +1188,7 @@ pub(crate) fn adapt_start() -> bool {
                 sizing::TIER_SETTINGS_ENV,
                 forced.selector()
             );
+            forget_record(state_file_of_env().as_deref());
             return false;
         }
         let (on, warning) = adapt::enabled_of(std::env::var(adapt::ADAPT_ENV).ok().as_deref());
@@ -1133,6 +1197,7 @@ pub(crate) fn adapt_start() -> bool {
         }
         if !on {
             tracing::info!("SP1 Metal adaptation off ({}=off)", adapt::ADAPT_ENV);
+            forget_record(state_file_of_env().as_deref());
             return false;
         }
         let (cfg, warnings) = adapt::Config::from_lookup(|k| std::env::var(k).ok());
@@ -1140,21 +1205,21 @@ pub(crate) fn adapt_start() -> bool {
             tracing::warn!("{w}");
         }
         let mut adapter = Adapter::new(cfg);
-        let state_file = std::env::var_os(adapt::STATE_FILE_ENV)
-            .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from);
+        let state_file = state_file_of_env();
+        let mut inherited_reason = None;
         if let Some(path) = &state_file {
             let inherited = std::fs::read_to_string(path)
                 .ok()
                 .and_then(|text| Record::parse(&text));
             if let Some(r) = inherited {
-                if adapter.inherit(&r, now_unix()) {
+                if adapter.inherit(&r, clock(), now_unix()) {
                     tracing::info!(
                         "SP1 Metal adaptation: level {} inherited from worker {} ({})",
                         r.level.name(),
                         r.pid,
                         r.reason
                     );
+                    inherited_reason = Some(r.reason);
                 }
             }
         }
@@ -1175,19 +1240,29 @@ pub(crate) fn adapt_start() -> bool {
             // A server started before this (none should: the handshake starts the adaptation
             // before its prewarm) is the adaptation's first start.
             if let Some(running) = st.chosen {
-                adapter.started(now_unix(), running);
+                adapter.started(clock(), running);
             }
             st.adapter = Some(adapter);
             st.state_file = state_file;
-            write_record(&mut st, now_unix());
+            if let Some(reason) = inherited_reason {
+                st.reason = reason;
+            }
+            write_record(&mut st, clock());
         }
         let spawned = std::thread::Builder::new()
             .name("sp1-metal-adapt".into())
             .spawn(move || sampler(cfg.sample));
         if let Err(e) = spawned {
-            tracing::warn!(
-                "SP1 Metal adaptation: no sampler thread ({e}); adapting at starts only"
-            );
+            // Without samples a pause could never end and the record would go stale: off, as with
+            // `ZKMINER_SP1_METAL_ADAPT=off`.
+            tracing::warn!("SP1 Metal adaptation off: no sampler thread ({e})");
+            let mut st = state();
+            st.adapter = None;
+            st.applied = None;
+            let path = st.state_file.take();
+            drop(st);
+            forget_record(path.as_deref());
+            return false;
         }
         true
     })
@@ -1224,11 +1299,12 @@ fn adapt_sample(pressure: Pressure) {
         return;
     }
     let memory = read_host_memory();
-    let at = now_unix();
+    let at = clock();
     let sample = Sample {
         at,
         memory,
         pressure,
+        busy: st.busy,
     };
     let change = st.adapter.as_mut().and_then(|a| a.observe(&sample));
     if let Some(m) = &memory {
@@ -2059,7 +2135,42 @@ mod tests {
             reason: "why".into(),
             state_file: None,
             written_at: None,
+            write_failed: false,
+            busy: false,
         }
+    }
+
+    /// The adaptation's clock is monotonic and Unix-aligned at its start; the samples, the cap at
+    /// server starts and the heartbeat use it, never the wall clock (fix round 1: a wall-clock step
+    /// or a sleep used to satisfy the up hold and the dwell in one sample).
+    #[test]
+    fn the_adaptation_runs_on_the_monotonic_clock() {
+        let a = clock();
+        let b = clock();
+        assert!(b >= a);
+        assert!(now_unix().abs_diff(a) < Duration::from_secs(60));
+        let src = include_str!("metal_tier.rs");
+        let body = |name: &str| {
+            let f = src.split_once(&format!("\nfn {name}(")).unwrap().1;
+            f[..f.find("\n}\n").unwrap()].to_string()
+        };
+        assert!(body("adapt_sample").contains("let at = clock();"));
+        assert!(body("apply_level").contains("let at = clock();"));
+        assert!(!body("adapt_sample").contains("now_unix()"));
+        assert!(!body("apply_level").contains("now_unix()"));
+        // The wall clock only for the record's Unix times.
+        assert!(body("write_record").contains("adapter.record(at, now_unix(),"));
+    }
+
+    /// A proof marks the samples busy for exactly as long as it runs.
+    #[test]
+    fn a_proof_marks_the_samples_busy() {
+        assert!(!state().busy);
+        {
+            let _p = proof_running();
+            assert!(state().busy);
+        }
+        assert!(!state().busy);
     }
 
     /// The level caps the rule's choice, a pause refuses (transient), a transient refusal pauses,

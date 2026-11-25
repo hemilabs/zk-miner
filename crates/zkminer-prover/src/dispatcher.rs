@@ -7990,6 +7990,21 @@ impl WorkerPool {
     /// `outstanding` counts claims not yet finished, spawned or not. Those already spawned are also
     /// in `reserved_host_memory`, which is why the committed term below uses the concurrency bound
     /// rather than adding the two together.
+    /// SP1 on Metal (ZS3d): why no `backend` job may be claimed now, when an SP1 Metal worker of
+    /// this dispatcher has paused for memory (its state file; fails open: no file, a stale or
+    /// unreadable one, or a writer that is gone). A paused worker refuses every SP1 job until
+    /// memory returns, and a CPU SP1 proof would need more memory still, so every `sp1` claim waits.
+    /// Always `None` for other backends and off macOS. The caller reports it as a pause, not as a
+    /// box too small (`backend_fits_for_claim`).
+    pub fn sp1_metal_paused(&self, backend: &str) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        if backend == zkminer_prover_protocol::BACKEND_SP1 {
+            return crate::sp1_metal_state::paused_now();
+        }
+        let _ = backend;
+        None
+    }
+
     pub fn backend_fits_for_claim(
         &self,
         expected_peak: u64,
@@ -7997,15 +8012,6 @@ impl WorkerPool {
         outstanding: usize,
         max_concurrent: usize,
     ) -> bool {
-        // SP1 on Metal (ZS3d): a worker that has paused for memory refuses every SP1 job until
-        // memory returns, so none is claimed meanwhile (its state file; fails open).
-        #[cfg(target_os = "macos")]
-        if backend == "sp1" {
-            if let Some(why) = crate::sp1_metal_state::paused_now() {
-                tracing::debug!("not claiming an SP1 job: {why}");
-                return false;
-            }
-        }
         let (Some(available), Some(total)) = (
             crate::memory::mem_available_bytes(),
             crate::memory::mem_total_bytes(),
@@ -9570,6 +9576,22 @@ impl WorkerPool {
             abort_at.is_some(),
         ) {
             return Err(anyhow::Error::new(shortage));
+        }
+        // SP1 on Metal (ZS3d): a job claimed before its worker paused for memory waits for memory
+        // like any admission refusal (free, no attempt spent) instead of reaching a worker that
+        // refuses it with an error.
+        #[cfg(target_os = "macos")]
+        if let Some(why) = self.sp1_metal_paused(key.split(':').next().unwrap_or(key)) {
+            tracing::info!("{key}: not dispatching: {why}");
+            return Err(anyhow::Error::new(
+                zkminer_prover_protocol::types::HostMemoryShortage {
+                    attempted: false,
+                    slot_key: key.to_string(),
+                    needed: self.host_want(key, po2, execute_peak_bytes),
+                    reserved: self.reserved_host_memory(),
+                    available: crate::memory::mem_available_bytes().unwrap_or(0),
+                },
+            ));
         }
 
         // Is enough of this card's VRAM free for this backend? See `check_vram_budget`, which also

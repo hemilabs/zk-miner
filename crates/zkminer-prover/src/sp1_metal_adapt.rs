@@ -9,15 +9,21 @@
 //! ([`Sample`]: the same [`HostMemory`] reading ZS3 chooses from, which counts the worker group's
 //! own footprint, plus macOS's memory-pressure level):
 //!
-//! - **Downshift fast.** When the running level ([`Level`]) no longer fits (its
-//!   [`sizing::misfit`] with no margin) on [`Config::down_samples`] consecutive samples, or on one
-//!   sample at critical memory pressure, the level drops to what fits now: `2^28` to `2^27`, or
-//!   to [`Level::Paused`] (no SP1 job is taken; the server is ended so its memory is given back)
-//!   when neither does.
-//! - **Upshift slowly.** `2^27` rises to `2^28` only after `2^28` has fitted with
-//!   [`Config::margin`] on condition 1 on **every** sample for [`Config::up_hold`], at normal
-//!   pressure, and at least [`Config::dwell`] after the last change. A pause ends (to the smallest
-//!   setting that fitted over the window) after [`Config::resume_hold`] likewise.
+//! - **Downshift fast.** When the running level ([`Level`]) does not fit (its [`sizing::misfit`]
+//!   with no margin) on [`Config::down_samples`] samples, counted by a leaky counter (a misfit adds
+//!   one, a fitting idle sample takes one back, so memory that is short on most samples drops even
+//!   when it is not short on consecutive ones), or on one sample at critical memory pressure, the
+//!   level drops to what fits now: `2^28` to `2^27`, or to [`Level::Paused`] (no SP1 job is taken;
+//!   the server is ended so its memory is given back) when neither does.
+//! - **Samples during a proof** ([`Sample::busy`]) count only against the level: the Groth16
+//!   helper's phase makes the reading (free + inactive + the own server group's footprint) rise
+//!   above its idle value, so a fitting sample then proves nothing. It neither takes a misfit back
+//!   nor counts towards a rise.
+//! - **Upshift slowly, one step at a time.** `2^27` rises to `2^28` only after `2^28` has fitted
+//!   with [`Config::margin`] on condition 1 on **every** sample for [`Config::up_hold`], at normal
+//!   pressure, and at least [`Config::dwell`] after the last change. A pause ends after
+//!   [`Config::resume_hold`] likewise, always to `2^27`: `2^28` then follows through the up hold
+//!   and the dwell, so a deeper drop never comes back to the top setting sooner than a shallow one.
 //! - **No flapping.** A drop within [`Config::flap_window`] of a rise doubles both holds (up to
 //!   2^[`Config::max_backoff`] times), and the doubling decays by one step per quiet flap window.
 //! - **Beside RISC Zero.** A rise is judged with the RISC Zero workers charged at the most they
@@ -111,11 +117,16 @@ impl Pressure {
 /// One reading for [`Adapter::observe`].
 #[derive(Debug, Clone, Copy)]
 pub struct Sample {
-    /// When it was taken (any monotonic clock the caller keeps; the worker uses Unix time).
+    /// When it was taken, on a monotonic clock the caller keeps (the worker's runs from its start
+    /// and stands still while the Mac sleeps, so a wall-clock step or a sleep never counts as time
+    /// a setting has fitted). [`Adapter::record`] / [`Adapter::inherit`] convert to Unix time.
     pub at: Duration,
     /// The Mac's memory (`None` when it could not be read: the sample then decides nothing).
     pub memory: Option<HostMemory>,
     pub pressure: Pressure,
+    /// A proof (or its Groth16 helper) was running when it was taken: the sample can only count
+    /// against the level (see the module documentation).
+    pub busy: bool,
 }
 
 /// The adaptation's knobs. [`Config::DEFAULT`] unless the environment sets them
@@ -124,11 +135,12 @@ pub struct Sample {
 pub struct Config {
     /// How often the worker samples (it also samples at once when the pressure level changes).
     pub sample: Duration,
-    /// Consecutive samples on which the running level does not fit before it drops.
+    /// Samples on which the running level does not fit before it drops (a leaky count: each
+    /// fitting idle sample takes one back).
     pub down_samples: u32,
     /// How long 2^28 must fit with [`Config::margin`] on every sample before 2^27 rises to it.
     pub up_hold: Duration,
-    /// How long a setting must fit with [`Config::margin`] before a pause ends.
+    /// How long 2^27 must fit with [`Config::margin`] before a pause ends (to 2^27).
     pub resume_hold: Duration,
     /// The least time from any change to a rise to 2^28.
     pub dwell: Duration,
@@ -144,7 +156,8 @@ pub struct Config {
     /// For this long after a server start the samples neither count towards a drop nor towards a
     /// rise: a starting server's footprint and the memory macOS spends beside it (its pipeline
     /// states, file-backed pages) move by about a GiB for a few seconds (ZS3d E2E), which would
-    /// otherwise read as a shortage right after a downshift.
+    /// otherwise read as a shortage right after a downshift. Critical memory pressure is the
+    /// exception: it acts on its one sample, settling or not.
     pub settle: Duration,
 }
 
@@ -198,7 +211,10 @@ impl Config {
                     };
                     m.map(|m| cfg.margin = m).is_some()
                 }
-                "down_samples" => secs().map(|n| cfg.down_samples = n.max(1) as u32).is_some(),
+                "down_samples" => secs()
+                    .and_then(|n| u32::try_from(n.max(1)).ok())
+                    .map(|n| cfg.down_samples = n)
+                    .is_some(),
                 _ => match secs() {
                     Some(n) => {
                         let d = Duration::from_secs(n);
@@ -263,7 +279,7 @@ impl Change {
 pub struct Adapter {
     cfg: Config,
     level: Option<Level>,
-    /// Consecutive samples on which the level did not fit.
+    /// The leaky count of samples on which the level did not fit.
     bad: u32,
     /// The start of the current run of samples on which the next level up fitted with the margin,
     /// and the smallest setting that fitted over it (for a resume).
@@ -361,6 +377,8 @@ impl Adapter {
     /// it before any level exists. A change only when the level moved.
     pub fn started(&mut self, at: Duration, setting: Setting) -> Option<Change> {
         self.last_start = Some(at);
+        // Misfits counted against the previous server do not carry over to this one.
+        self.bad = 0;
         let to = Level::Run(setting);
         match self.level {
             Some(Level::Run(cap)) if setting >= cap => None,
@@ -419,10 +437,12 @@ impl Adapter {
         self.record_risc0(s.at, m.risc0_held);
         // Before the first server start ZS3's rule decides; there is nothing to adapt yet.
         let level = self.level?;
-        // A server that has just started: its memory is still moving (see `Config::settle`).
-        if self
-            .last_start
-            .is_some_and(|t| s.at.saturating_sub(t) < self.cfg.settle)
+        // A server that has just started: its memory is still moving (see `Config::settle`); only
+        // critical pressure acts meanwhile.
+        if s.pressure != Pressure::Critical
+            && self
+                .last_start
+                .is_some_and(|t| s.at.saturating_sub(t) < self.cfg.settle)
         {
             self.good_since = None;
             self.good_floor = None;
@@ -455,13 +475,16 @@ impl Adapter {
                         None => "macOS reports critical memory pressure".to_string(),
                     };
                     let reason = format!(
-                        "{} no longer fits on {} consecutive sample(s): {why}",
+                        "{} no longer fits ({} misfit sample(s) more than fitting ones): {why}",
                         running.selector(),
                         self.bad
                     );
                     return Some(self.set_level(s.at, to, reason));
                 }
-                self.bad = 0;
+                // A fitting sample during a proof proves nothing (see `Sample::busy`).
+                if !s.busy {
+                    self.bad = self.bad.saturating_sub(1);
+                }
                 if running == Setting::Pow28 {
                     return None;
                 }
@@ -470,6 +493,10 @@ impl Adapter {
                     && sizing::choose(&charged, self.cfg.margin) == Ok(Setting::Pow28);
                 if !fits_up {
                     self.good_since = None;
+                    return None;
+                }
+                if s.busy {
+                    // Neither a step towards the rise nor a break in its window.
                     return None;
                 }
                 let since = *self.good_since.get_or_insert(s.at);
@@ -501,6 +528,8 @@ impl Adapter {
                     return None;
                 };
                 let since = *self.good_since.get_or_insert(s.at);
+                // A pause ends at 2^27 at most: 2^28 follows through the up hold and the dwell.
+                let fits = fits.min(Setting::Pow27);
                 let floor = self.good_floor.map_or(fits, |f| f.min(fits));
                 self.good_floor = Some(floor);
                 let held = s.at.saturating_sub(since);
@@ -508,7 +537,8 @@ impl Adapter {
                     return None;
                 }
                 let reason = format!(
-                    "{} has fitted with a {:.2} GiB margin for {}s",
+                    "{} has fitted with a {:.2} GiB margin for {}s (2^28 only after the up hold and \
+                     the dwell)",
                     floor.selector(),
                     gib(self.cfg.margin),
                     held.as_secs()
@@ -518,32 +548,42 @@ impl Adapter {
         }
     }
 
-    /// The record of this state at `at` (Unix time), for the state file.
-    pub fn record(&self, at: Duration, pid: u32, reason: &str) -> Option<Record> {
+    /// The record of this state for the state file: `now` on the adapter's clock, `wall` the Unix
+    /// time at that moment. The change times are written as Unix times, each the same age as on
+    /// the adapter's clock.
+    pub fn record(&self, now: Duration, wall: Duration, pid: u32, reason: &str) -> Option<Record> {
+        let unix = |t: Option<Duration>| {
+            t.map_or(0, |t| {
+                wall.saturating_sub(now.saturating_sub(t)).as_secs().max(1)
+            })
+        };
         Some(Record {
             level: self.level?,
             pid,
-            at: at.as_secs(),
-            changed: self.last_change.map_or(0, |c| c.as_secs()),
-            dropped: self.last_drop.map_or(0, |d| d.as_secs()),
-            risen: self.last_rise.map_or(0, |r| r.as_secs()),
+            at: wall.as_secs(),
+            changed: unix(self.last_change),
+            dropped: unix(self.last_drop),
+            risen: unix(self.last_rise),
             backoff: self.backoff,
             reason: reason.to_string(),
         })
     }
 
-    /// Take over a predecessor's fresh record at `at` (a worker respawned in the same slot): its
-    /// level, change times and backoff, so that a respawn does not undo a recent drop. Ignored when
+    /// Take over a predecessor's fresh record (a worker respawned in the same slot): its level,
+    /// change times (converted to the adapter's clock: `now` on it, `wall` the Unix time then, so
+    /// each keeps its age) and backoff, so that a respawn does not undo a recent drop. Ignored when
     /// stale or from the future. Whether it was taken.
-    pub fn inherit(&mut self, r: &Record, at: Duration) -> bool {
-        if !r.is_fresh(at) {
+    pub fn inherit(&mut self, r: &Record, now: Duration, wall: Duration) -> bool {
+        if !r.is_fresh(wall) {
             return false;
         }
-        let secs = |s: u64| (s > 0).then(|| Duration::from_secs(s));
+        let ours = |s: u64| {
+            (s > 0).then(|| now.saturating_sub(wall.saturating_sub(Duration::from_secs(s))))
+        };
         self.level = Some(r.level);
-        self.last_change = secs(r.changed);
-        self.last_drop = secs(r.dropped);
-        self.last_rise = secs(r.risen);
+        self.last_change = ours(r.changed);
+        self.last_drop = ours(r.dropped);
+        self.last_rise = ours(r.risen);
         self.backoff = r.backoff.min(self.cfg.max_backoff);
         true
     }
@@ -685,6 +725,7 @@ mod tests {
                 at,
                 memory: Some(mac(u)),
                 pressure: Pressure::Normal,
+                busy: false,
             };
             if let Some(c) = a.observe(&s) {
                 out.push((at.as_secs(), c));
@@ -719,7 +760,7 @@ mod tests {
             ch[0]
                 .1
                 .reason
-                .contains("2^28 no longer fits on 3 consecutive"),
+                .contains("2^28 no longer fits (3 misfit sample(s)"),
             "{}",
             ch[0].1.reason
         );
@@ -741,6 +782,7 @@ mod tests {
                 at,
                 memory: Some(mac(u)),
                 pressure: Pressure::Normal,
+                busy: false,
             };
             if let Some(c) = a.observe(&s) {
                 ch.push((at.as_secs(), c));
@@ -767,6 +809,7 @@ mod tests {
                 at,
                 memory: Some(mac(*u)),
                 pressure: Pressure::Normal,
+                busy: false,
             };
             if let Some(c) = a.observe(&s) {
                 got = Some((at.as_secs(), c.to));
@@ -847,16 +890,16 @@ mod tests {
         );
     }
 
-    /// A single dip shorter than the down count changes nothing; a reading that fails changes
-    /// nothing and breaks a rise's window.
+    /// A dip shorter than the down count changes nothing; a reading that fails changes nothing and
+    /// breaks a rise's window.
     #[test]
     fn dips_and_missing_readings() {
         let (_, ch) = run(
             quick(),
             Setting::Pow28,
-            &[28.0, 20.0, 20.0, 28.0, 20.0, 20.0, 28.0],
+            &[28.0, 20.0, 20.0, 28.0, 28.0, 28.0, 20.0, 20.0, 28.0],
         );
-        assert!(ch.is_empty());
+        assert!(ch.is_empty(), "{:?}", levels(&ch));
         let mut a = Adapter::new(quick());
         a.started(Duration::ZERO, Setting::Pow27);
         let mut rose = None;
@@ -868,6 +911,7 @@ mod tests {
                 at,
                 memory,
                 pressure: Pressure::Normal,
+                busy: false,
             }) {
                 rose = Some((at.as_secs(), c));
             }
@@ -887,6 +931,7 @@ mod tests {
             at: Duration::from_secs(t),
             memory: Some(mac(u)),
             pressure: Pressure::Normal,
+            busy: false,
         };
         // 2^27's line is 23.45 GiB: four samples under it within 10 s of the start, then fine.
         for t in [2, 4, 6, 8] {
@@ -922,6 +967,7 @@ mod tests {
             at: Duration::from_secs(t),
             memory: Some(mac(30.0)),
             pressure: p,
+            busy: false,
         };
         assert!(a.observe(&s(5, Pressure::Warning)).is_none());
         let c = a.observe(&s(10, Pressure::Critical)).expect("drop");
@@ -957,6 +1003,7 @@ mod tests {
                 at,
                 memory: Some(m),
                 pressure: Pressure::Normal,
+                busy: false,
             }) {
                 first_rise.get_or_insert((at.as_secs(), c));
             }
@@ -979,6 +1026,7 @@ mod tests {
                 at,
                 memory: Some(m),
                 pressure: Pressure::Normal,
+                busy: false,
             }) {
                 rose.get_or_insert(at.as_secs());
                 let _ = c;
@@ -1009,7 +1057,14 @@ mod tests {
         let mut a = Adapter::new(quick());
         a.started(Duration::from_secs(1_000), Setting::Pow28);
         a.started(Duration::from_secs(1_100), Setting::Pow27);
-        let r = a.record(Duration::from_secs(1_200), 4242, "a\nb").unwrap();
+        let r = a
+            .record(
+                Duration::from_secs(1_200),
+                Duration::from_secs(1_200),
+                4242,
+                "a\nb",
+            )
+            .unwrap();
         let line = r.to_line();
         assert!(
             line.ends_with('\n') && line.matches('\n').count() == 1,
@@ -1038,11 +1093,19 @@ mod tests {
         assert!(!back.is_fresh(Duration::from_secs(1_200 + 121)));
         assert!(!back.is_fresh(Duration::from_secs(1_000)));
         let mut b = Adapter::new(quick());
-        assert!(b.inherit(&back, Duration::from_secs(1_250)));
+        assert!(b.inherit(
+            &back,
+            Duration::from_secs(1_250),
+            Duration::from_secs(1_250)
+        ));
         assert_eq!(b.level(), Some(Level::Run(Setting::Pow27)));
         assert_eq!(b.cap(Setting::Pow28), Some(Setting::Pow27));
         let mut c = Adapter::new(quick());
-        assert!(!c.inherit(&back, Duration::from_secs(9_999)));
+        assert!(!c.inherit(
+            &back,
+            Duration::from_secs(9_999),
+            Duration::from_secs(9_999)
+        ));
         assert_eq!(c.level(), None);
     }
 
@@ -1064,10 +1127,205 @@ mod tests {
         assert_eq!(cfg.margin, 512 << 20);
         assert_eq!(cfg.down_samples, Config::DEFAULT.down_samples);
         assert_eq!(w.len(), 1, "{w:?}");
+        // A count past u32 is refused with a warning, not wrapped.
+        let (cfg, w) = Config::from_lookup(|k| {
+            (k == "ZKMINER_SP1_METAL_ADAPT_DOWN_SAMPLES").then(|| "99999999999".to_string())
+        });
+        assert_eq!(cfg.down_samples, Config::DEFAULT.down_samples);
+        assert_eq!(w.len(), 1, "{w:?}");
         assert_eq!(enabled_of(None), (true, None));
         assert_eq!(enabled_of(Some(" OFF ")), (false, None));
         assert!(enabled_of(Some("maybe")).1.is_some());
         assert_eq!(Pressure::from_sysctl(4), Pressure::Critical);
         assert_eq!(Pressure::from_sysctl(1), Pressure::Normal);
+    }
+
+    fn sample(t: u64, usable: f64, busy: bool) -> Sample {
+        Sample {
+            at: Duration::from_secs(t),
+            memory: Some(mac(usable)),
+            pressure: Pressure::Normal,
+            busy,
+        }
+    }
+
+    /// Fix round 1: a pause ends at 2^27 even when 2^28 fits, and 2^28 then waits for the up hold
+    /// and the dwell, exactly as after a one-step downshift (defaults, no settling).
+    #[test]
+    fn a_pause_ends_at_2p27_and_2p28_waits_for_the_hold_and_the_dwell() {
+        let cfg = Config {
+            settle: Duration::ZERO,
+            ..Config::DEFAULT
+        };
+        let mut a = Adapter::new(cfg);
+        a.started(Duration::ZERO, Setting::Pow28);
+        let mut ch = Vec::new();
+        // 22 GiB (neither fits) for 2 minutes, then 30 GiB (2^28 with the margin) for an hour.
+        for t in (5..3600).step_by(5) {
+            let u = if t < 120 { 22.0 } else { 30.0 };
+            if let Some(c) = a.observe(&sample(t, u, false)) {
+                ch.push((t, c));
+            }
+        }
+        // Paused after 3 samples (t=15); 2^27 after the 60 s resume hold from t=120; 2^28 600 s
+        // (the dwell, longer than the 300 s up hold) after that.
+        assert_eq!(
+            levels(&ch),
+            vec![(15, "paused"), (180, "2^27"), (780, "2^28")]
+        );
+        assert!(
+            ch[1].1.reason.contains("2^28 only after"),
+            "{}",
+            ch[1].1.reason
+        );
+    }
+
+    /// The staircase holds on the way up: a 3-minute square wave over 2 hours, between "2^28 fits"
+    /// and "neither fits" (through a pause) or "2^27 only" (one step), from 2^28 (reviewer's probe,
+    /// defaults).
+    #[test]
+    fn a_deep_square_wave_does_not_cycle_through_the_pause() {
+        let count = |low: f64| {
+            let mut a = Adapter::new(Config {
+                settle: Duration::ZERO,
+                ..Config::DEFAULT
+            });
+            a.started(Duration::ZERO, Setting::Pow28);
+            let mut n = 0;
+            let mut tops = 0;
+            for t in (5..7200).step_by(5) {
+                let u = if (t / 180) % 2 == 0 { 30.0 } else { low };
+                if let Some(c) = a.observe(&sample(t, u, false)) {
+                    n += 1;
+                    tops += usize::from(c.to == Level::Run(Setting::Pow28));
+                }
+            }
+            (n, tops)
+        };
+        let (shallow, shallow_tops) = count(24.0);
+        let (deep, deep_tops) = count(22.0);
+        // Neither path comes back to 2^28 (the 300 s up hold is longer than a 180 s high phase);
+        // before the fix the paused path rose to 2^28 4 times (9 changes, all through 2^28).
+        assert_eq!((shallow, shallow_tops), (1, 0));
+        assert_eq!(deep_tops, 0);
+        // The paused path's 2^27 <-> paused cycles are what the memory asks for (2^27 does not fit
+        // on a low phase); each resume followed by a pause doubles the resume hold (60, 120, 240 s),
+        // so they stop once it outlasts a high phase and come back once per decayed flap window:
+        // measured here, pauses at 190, 550, 910, 3070, 5230 s, resumes at 420, 840, 3000, 5160 s.
+        assert!(deep <= 9, "deep {deep}");
+    }
+
+    /// Memory short on 2 samples of every 3 drops (the counter is leaky, not "consecutive").
+    #[test]
+    fn mostly_short_memory_drops() {
+        let mut trace = vec![28.0];
+        trace.extend([20.0, 20.0, 28.0].repeat(10));
+        let (_, ch) = run(quick(), Setting::Pow28, &trace);
+        assert_eq!(ch.len(), 1, "{:?}", levels(&ch));
+        assert!(ch[0].1.is_drop());
+    }
+
+    /// The Groth16 helper's phase inflates the reading (own server group credited, free + inactive
+    /// not down by as much): those fitting samples during a proof do not take misfits back, so a
+    /// shortage that starts during back-to-back short proofs still drops (reviewer's p2 series:
+    /// ~2 misfit core-phase samples, then inflated helper-phase ones).
+    #[test]
+    fn inflated_samples_during_a_proof_do_not_hide_a_shortage() {
+        let mut a = Adapter::new(quick());
+        a.started(Duration::ZERO, Setting::Pow28);
+        let mut t = 0;
+        let mut dropped = None;
+        // Proofs back to back: 2 core samples below 2^28's line (24.95), 2 helper samples at 36 GiB.
+        'outer: for _ in 0..10 {
+            for (u, busy) in [(24.6, true), (24.6, true), (36.0, true), (36.0, true)] {
+                t += 5;
+                if let Some(c) = a.observe(&sample(t, u, busy)) {
+                    dropped = Some((t, c.to));
+                    break 'outer;
+                }
+            }
+        }
+        assert_eq!(dropped, Some((25, Level::Run(Setting::Pow27))));
+        // The same samples marked idle would hide it for ever (what the reviewer saw).
+        let mut b = Adapter::new(quick());
+        b.started(Duration::ZERO, Setting::Pow28);
+        let mut t = 0;
+        for _ in 0..10 {
+            for u in [24.6, 24.6, 36.0, 36.0] {
+                t += 5;
+                assert!(b.observe(&sample(t, u, false)).is_none());
+            }
+        }
+        // Busy samples never count towards a rise either: 2^27 with 2^28 fitting only while busy.
+        let mut c = Adapter::new(quick());
+        c.started(Duration::ZERO, Setting::Pow27);
+        for t in (5..2000).step_by(5) {
+            assert!(c.observe(&sample(t, 30.0, true)).is_none(), "{t}");
+        }
+    }
+
+    /// Misfits counted before a server start do not carry over to the new server.
+    #[test]
+    fn a_start_resets_the_misfit_count() {
+        let mut a = Adapter::new(quick());
+        a.started(Duration::ZERO, Setting::Pow28);
+        assert!(a.observe(&sample(5, 20.0, false)).is_none());
+        assert!(a.observe(&sample(10, 20.0, false)).is_none());
+        assert!(a.started(Duration::from_secs(12), Setting::Pow28).is_none());
+        assert!(a.observe(&sample(15, 20.0, false)).is_none());
+        assert!(a.observe(&sample(20, 20.0, false)).is_none());
+        assert!(a.observe(&sample(25, 20.0, false)).is_some());
+    }
+
+    /// Critical pressure acts during the settling time too.
+    #[test]
+    fn critical_pressure_acts_while_settling() {
+        let mut cfg = quick();
+        cfg.settle = Duration::from_secs(30);
+        let mut a = Adapter::new(cfg);
+        a.started(Duration::ZERO, Setting::Pow28);
+        let mut s = sample(5, 30.0, false);
+        s.pressure = Pressure::Warning;
+        assert!(a.observe(&s).is_none());
+        s.pressure = Pressure::Critical;
+        assert_eq!(
+            a.observe(&s).map(|c| c.to),
+            Some(Level::Run(Setting::Pow27))
+        );
+    }
+
+    /// The record carries ages across clocks: a predecessor's change 100 s before it wrote the
+    /// record is 100 s old on the successor's clock, whatever that clock reads.
+    #[test]
+    fn the_record_keeps_ages_across_clocks() {
+        let mut a = Adapter::new(quick());
+        // The predecessor's clock reads 50 s at the change and 150 s at the record, at Unix 10_000.
+        a.started(Duration::from_secs(50), Setting::Pow28);
+        a.started(Duration::from_secs(50), Setting::Pow27);
+        let r = a
+            .record(
+                Duration::from_secs(150),
+                Duration::from_secs(10_000),
+                1,
+                "x",
+            )
+            .unwrap();
+        assert_eq!((r.at, r.changed, r.dropped), (10_000, 9_900, 9_900));
+        // The successor starts 10 s later (Unix 10_010), its clock at 7 s: the change is 110 s old.
+        let mut b = Adapter::new(quick());
+        assert!(b.inherit(&r, Duration::from_secs(7_000), Duration::from_secs(10_010)));
+        assert_eq!(b.last_change, Some(Duration::from_secs(7_000 - 110)));
+        // A dwell of 120 s since that change then ends 10 s later on the successor's clock.
+        assert_eq!(
+            b.record(
+                Duration::from_secs(7_000),
+                Duration::from_secs(10_010),
+                2,
+                ""
+            )
+            .unwrap()
+            .changed,
+            9_900
+        );
     }
 }

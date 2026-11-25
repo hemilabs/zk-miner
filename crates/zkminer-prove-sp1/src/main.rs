@@ -1034,8 +1034,8 @@ fn spawn_command_reader() -> std::sync::mpsc::Receiver<
 }
 
 /// Act on the runtime adaptation's level between jobs (macOS, ZS3d; `metal_tier::between_jobs`):
-/// restart the server with the new level (a downshift, or when idle an upshift), end it while
-/// paused, or prewarm one when the pause ends. Never during a proof: the worker loop calls this
+/// restart the server with the new level (a downshift, or when idle an upshift), end it (and drop
+/// a CPU prover held) while paused, or prewarm one when the pause ends. Never during a proof: the worker loop calls this
 /// only while it waits for a command (`urgent_only` false) and before it starts a job (`true`: an
 /// upshift waits for an idle moment). The restart is `retire_server` then `start_prewarm` (ZS9's
 /// planned restart), so the next job finds the new server warm.
@@ -1043,6 +1043,7 @@ fn spawn_command_reader() -> std::sync::mpsc::Receiver<
 fn adapt_between_jobs(
     held: &mut ServerHolders,
     prewarm: &mut server_lifecycle::Prewarm<sp1_sdk::blocking::CudaProver>,
+    cpu_executor: &mut Option<sp1_sdk::blocking::CpuProver>,
     lifecycle: server_lifecycle::Lifecycle,
     cuda_device_id: Option<u32>,
     urgent_only: bool,
@@ -1083,6 +1084,12 @@ fn adapt_between_jobs(
         metal_tier::Step::Retire(why) => {
             prewarm.abandon(&why);
             retire_server(held, &why);
+            // A CPU prover this worker holds (about 5.6 GiB, ZS3) is dropped too: nothing proves
+            // while paused, and the next `Execute` / `ProgramId` rebuilds it. malloc keeps part of
+            // what it held (ZS3: 7.11 -> 5.63 GiB), so only a respawn frees all of it (hand-off).
+            if cpu_executor.take().is_some() {
+                tracing::info!("SP1 Metal adaptation: dropped the CPU prover while paused");
+            }
         }
         metal_tier::Step::Prewarm(why) => {
             tracing::info!("SP1 Metal adaptation: {why}");
@@ -2676,9 +2683,14 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
         let next = loop {
             match commands.recv_timeout(ADAPT_TICK) {
                 Ok(next) => break next,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    adapt_between_jobs(&mut held, &mut prewarm, lifecycle, cuda_device_id, false)
-                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => adapt_between_jobs(
+                    &mut held,
+                    &mut prewarm,
+                    &mut cpu_executor,
+                    lifecycle,
+                    cuda_device_id,
+                    false,
+                ),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     break Err(zkminer_prover_protocol::FrameError::UnexpectedEof)
                 }
@@ -2793,9 +2805,20 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 }
                 // macOS (ZS3d): a downshift or a pause decided while idle is applied first.
                 #[cfg(target_os = "macos")]
-                adapt_between_jobs(&mut held, &mut prewarm, lifecycle, cuda_device_id, true);
+                adapt_between_jobs(
+                    &mut held,
+                    &mut prewarm,
+                    &mut cpu_executor,
+                    lifecycle,
+                    cuda_device_id,
+                    true,
+                );
                 #[cfg(target_os = "macos")]
                 release_cpu_prover_in_the_way(&mut held, &mut prewarm, &mut cpu_executor);
+                // macOS (ZS3d): from here to the end of the job the adaptation's samples count only
+                // against the level (the Groth16 helper's phase inflates the reading).
+                #[cfg(target_os = "macos")]
+                let _proof_running = metal_tier::proof_running();
                 match get_prover!(held.prover) {
                     Ok(p) => {
                         if let Err(refused) = guest_may_run(0, true) {
@@ -2899,9 +2922,20 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 // what keeps every server setting out.
                 // macOS (ZS3d): a downshift or a pause decided while idle is applied first.
                 #[cfg(target_os = "macos")]
-                adapt_between_jobs(&mut held, &mut prewarm, lifecycle, cuda_device_id, true);
+                adapt_between_jobs(
+                    &mut held,
+                    &mut prewarm,
+                    &mut cpu_executor,
+                    lifecycle,
+                    cuda_device_id,
+                    true,
+                );
                 #[cfg(target_os = "macos")]
                 release_cpu_prover_in_the_way(&mut held, &mut prewarm, &mut cpu_executor);
+                // macOS (ZS3d): from here to the end of the job the adaptation's samples count only
+                // against the level (the Groth16 helper's phase inflates the reading).
+                #[cfg(target_os = "macos")]
+                let _proof_running = metal_tier::proof_running();
                 // The server first, then the confinement: once confined, this worker can start none.
                 let prover_for_proof = match get_prover!(held.prover) {
                     Ok(p) => p,
@@ -4710,15 +4744,26 @@ mod macos_zs3d_tests {
         let idle = wait.split_once("adapt_between_jobs(").unwrap().1;
         let idle = &idle[..idle.find(')').unwrap()];
         assert!(
-            idle.trim_end().ends_with("false"),
+            idle.trim_end().trim_end_matches(',').ends_with("false"),
             "idle: every step: {idle}"
         );
         for arm in ["WorkerCommand::Prove {", "WorkerCommand::Benchmark {"] {
             let body = arm_of(lp, arm);
             assert!(
-                body.contains("cuda_device_id, true);"),
+                body.contains("cuda_device_id,\n                    true,\n                );"),
                 "{arm}: urgent only"
             );
+            // The proof marks the samples busy, after the step, for the rest of the arm.
+            assert!(before(
+                body,
+                "adapt_between_jobs(",
+                "let _proof_running = metal_tier::proof_running();"
+            ));
+            assert!(before(
+                body,
+                "let _proof_running = metal_tier::proof_running();",
+                "get_prover!("
+            ));
             assert!(before(body, "adapt_between_jobs(", "get_prover!("), "{arm}");
             assert_eq!(body.matches("adapt_between_jobs(").count(), 1, "{arm}");
         }
@@ -4754,6 +4799,7 @@ mod macos_zs3d_tests {
             .1;
         let retire = &retire[..retire.find("metal_tier::Step::Prewarm").unwrap()];
         assert!(retire.contains("retire_server(held") && !retire.contains("start_prewarm("));
+        assert!(retire.contains("cpu_executor.take()"));
         assert!(f
             .split_once("metal_tier::Step::Prewarm(why) => {")
             .unwrap()

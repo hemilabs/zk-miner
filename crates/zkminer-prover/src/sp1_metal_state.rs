@@ -7,7 +7,9 @@
 //! The worker replaces it whole (write, then rename) at every change and at least every
 //! [`crate::sp1_metal_adapt::HEARTBEAT`]; a record older than
 //! [`crate::sp1_metal_adapt::STALE_AFTER`] is not believed (the worker is gone or hung), so a
-//! stale file never stops claims. Reading it fails open: no file, or one that does not parse,
+//! stale file never stops claims, and neither does one whose writer has exited (a worker ended by
+//! the dispatcher, recycled or reclaimed, leaves its record for a respawn in the slot to inherit,
+//! but claims do not wait for it). Reading it fails open: no file, or one that does not parse,
 //! claims as before.
 
 use std::path::{Path, PathBuf};
@@ -49,12 +51,32 @@ pub fn paused(dir: &Path, dispatcher_pid: u32, now: Duration) -> Option<String> 
             continue;
         };
         if let Some(r) = Record::parse(&text) {
-            if r.level == Level::Paused && r.is_fresh(now) {
+            if r.level == Level::Paused && r.is_fresh(now) && alive(r.pid) {
                 return Some(format!("SP1 worker {} is paused: {}", r.pid, r.reason));
             }
         }
     }
     None
+}
+
+/// Whether process `pid` exists (a signal-0 probe; `EPERM` means it exists). Elsewhere than Unix
+/// always true: nothing there writes a record.
+#[cfg(unix)]
+fn alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 sends nothing; it only checks that the process exists.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn alive(_pid: u32) -> bool {
+    true
 }
 
 /// [`paused`] for this dispatcher now, in the temporary directory.
@@ -73,7 +95,8 @@ mod tests {
     fn record(level: Level, at: u64) -> Record {
         Record {
             level,
-            pid: 77,
+            // A process that exists (this test's): a record's writer must be alive to hold claims.
+            pid: std::process::id(),
             at,
             changed: at,
             dropped: at,
@@ -106,9 +129,23 @@ mod tests {
         std::fs::write(&path, record(Level::Paused, 1_000_000).to_line()).unwrap();
         let why = paused(&dir, 5, now).expect("paused");
         assert!(
-            why.contains("77") && why.contains("not enough memory"),
+            why.contains(&std::process::id().to_string()) && why.contains("not enough memory"),
             "{why}"
         );
+        // A record whose writer has exited does not hold claims (a child that has been reaped).
+        #[cfg(unix)]
+        {
+            let mut gone = std::process::Command::new("true").spawn().unwrap();
+            let gone_pid = gone.id();
+            gone.wait().unwrap();
+            let dead = Record {
+                pid: gone_pid,
+                ..record(Level::Paused, 1_000_000)
+            };
+            std::fs::write(&path, dead.to_line()).unwrap();
+            assert_eq!(paused(&dir, 5, now), None);
+            std::fs::write(&path, record(Level::Paused, 1_000_000).to_line()).unwrap();
+        }
         // Another dispatcher's file, a stale one and garbage are ignored.
         assert_eq!(paused(&dir, 6, now), None);
         assert_eq!(paused(&dir, 5, now + Duration::from_secs(121)), None);
