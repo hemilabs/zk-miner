@@ -7035,8 +7035,18 @@ async fn miner_brain(
                                         let state = state.clone();
                                         let runtime = tokio::runtime::Handle::current();
                                         tokio::task::spawn_blocking(move || {
-                                            let done = pool.make_room_for_paused_sp1();
-                                            RECLAIMING.store(false, Ordering::Release);
+                                            // Cleared on every exit, a panic included (fix
+                                            // round 2): else the recycle never ran again.
+                                            struct Done;
+                                            impl Drop for Done {
+                                                fn drop(&mut self) {
+                                                    RECLAIMING.store(false, Ordering::Release);
+                                                }
+                                            }
+                                            let done = {
+                                                let _done = Done;
+                                                pool.make_room_for_paused_sp1()
+                                            };
                                             if let Some(line) = done {
                                                 runtime.spawn(async move {
                                                     state

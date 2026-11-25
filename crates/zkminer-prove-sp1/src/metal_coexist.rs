@@ -26,8 +26,7 @@ static DEFERRED: AtomicBool = AtomicBool::new(false);
 /// dispatcher `parent` (this worker's parent: a marker of any other process, a stale one or none
 /// is no work). `None` when the GPU is not busy.
 pub(crate) fn gpu_busy_in(path: &Path, parent: u32, now: Duration) -> Option<String> {
-    let m = coexist::read(path, Kind::Busy, now)?;
-    (m.pid == parent).then(|| {
+    gpu_busy_marker_in(path, parent, now).map(|m| {
         format!(
             "{} holds the Apple GPU ({:.1} GiB reserved)",
             m.what,
@@ -36,17 +35,34 @@ pub(crate) fn gpu_busy_in(path: &Path, parent: u32, now: Duration) -> Option<Str
     })
 }
 
-/// [`gpu_busy_in`] for this worker: the marker the dispatcher named ([`BUSY_FILE_ENV`]), written
-/// by its parent. `None` when no marker is named (a worker started by hand).
-pub(crate) fn gpu_busy() -> Option<String> {
+/// The busy marker itself ([`gpu_busy_in`]): its `bytes` are what the dispatcher reserved for that
+/// RISC Zero work.
+fn gpu_busy_marker_in(path: &Path, parent: u32, now: Duration) -> Option<Marker> {
+    let m = coexist::read(path, Kind::Busy, now)?;
+    (m.pid == parent).then_some(m)
+}
+
+/// Where this worker's busy marker is (the one the dispatcher named, [`BUSY_FILE_ENV`]) and who
+/// must have written it (its parent). `None` when no marker is named (a worker started by hand).
+fn busy_source() -> Option<(PathBuf, u32)> {
     let path = std::env::var_os(BUSY_FILE_ENV)?;
     // SAFETY: no preconditions.
     let parent = unsafe { libc::getppid() };
-    gpu_busy_in(
-        Path::new(&path),
-        u32::try_from(parent).ok()?,
-        coexist::now_unix(),
-    )
+    Some((PathBuf::from(path), u32::try_from(parent).ok()?))
+}
+
+/// [`gpu_busy_in`] for this worker ([`busy_source`]).
+pub(crate) fn gpu_busy() -> Option<String> {
+    let (path, parent) = busy_source()?;
+    gpu_busy_in(&path, parent, coexist::now_unix())
+}
+
+/// What the dispatcher reserved for the RISC Zero work that holds the Apple GPU now (the busy
+/// marker's bytes), or `None` when the GPU is not busy (ZS11 fix round 2: the ZS3d sampler skips a
+/// sample only while RISC Zero stays within this).
+pub(crate) fn gpu_busy_reserved() -> Option<u64> {
+    let (path, parent) = busy_source()?;
+    gpu_busy_marker_in(&path, parent, coexist::now_unix()).map(|m| m.bytes)
 }
 
 /// Remember that a background server start was skipped because the GPU was busy, so the idle loop
@@ -173,8 +189,14 @@ mod tests {
             why.contains("risc0:metal:0") && why.contains("12.0 GiB"),
             "{why}"
         );
+        // The reservation the sampler compares RISC Zero's groups with (fix round 2).
+        assert_eq!(
+            gpu_busy_marker_in(&path, 77, now).map(|m| m.bytes),
+            Some(12 << 30)
+        );
         // Another dispatcher's (a pid reused after a crash, or a stray file): not ours.
         assert_eq!(gpu_busy_in(&path, 78, now), None);
+        assert!(gpu_busy_marker_in(&path, 78, now).is_none());
         // Stale: a dispatcher killed before it could remove it.
         assert_eq!(
             gpu_busy_in(

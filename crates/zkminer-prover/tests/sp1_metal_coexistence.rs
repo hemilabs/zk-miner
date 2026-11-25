@@ -12,6 +12,8 @@
 //!   respawned before the proof (fix round 1);
 //! - a lasting SP1 pause that only an idle RISC Zero worker's memory keeps recycles that worker,
 //!   once per rate-limit period (fix round 1);
+//! - the early RISC Zero respawn after a proof holds the Apple GPU's guard and the busy marker, or
+//!   is left to the next job while another proof holds the GPU (fix round 2);
 //! - an idle SP1 measure worker holding memory (its CPU prover on a Mac) is something a proof may
 //!   recycle for host RAM, and `make_host_room` does recycle it when that makes the proof fit.
 //!
@@ -308,6 +310,104 @@ fn the_busy_marker_is_there_while_the_admitted_risc0_worker_respawns() {
         "first seen after {first:?}"
     );
     assert!(!busy_file().exists(), "the marker outlived the proof");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Fix round 2 (review r2): the early respawn of a RISC Zero Metal worker after its proof
+/// (`respawn_early_in_background`, here its count-recycle branch; the growth net's respawn goes
+/// through the same `respawn_metal_beside_sp1`) is left to the next job while another proof holds
+/// the Apple GPU, and otherwise brings the new worker up holding the GPU's guard with the busy
+/// marker there (a 2 s slow-starting RISC Zero mock, so the respawn can be watched).
+#[test]
+fn the_early_risc0_respawn_holds_the_apple_gpu() {
+    use std::os::unix::fs::PermissionsExt;
+    let _serial = serial();
+    let _ = std::fs::remove_file(state_file());
+    let dir = std::env::temp_dir().join(format!("zkminer-zs11-early-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let slow = dir.join("slow-risc0");
+    std::fs::write(
+        &slow,
+        format!("#!/bin/sh\nsleep 2\nexec '{}' \"$@\"\n", mock().display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let key = "risc0:metal:0";
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), Some(Duration::from_secs(30)));
+    pool.insert_test_worker(key, "risc0", slow, env(&[("MOCK_BACKEND", "risc0")]))
+        .expect("slow mock RISC Zero worker");
+    pool.test_set_gpu_tag(key, "metal");
+    pool.insert_test_worker(
+        "sp1:metal:0",
+        "sp1",
+        mock(),
+        env(&[("MOCK_BACKEND", "sp1")]),
+    )
+    .expect("mock SP1 worker");
+    pool.test_set_gpu_tag("sp1:metal:0", "metal");
+    pool.test_set_expected_host_peak("risc0", 64 << 20);
+    pool.test_set_expected_host_peak("sp1", 64 << 20);
+    // One proof with no count recycle, then a threshold of one: the respawn after it is due.
+    pool.test_set_recycle_after(key, 0);
+    pool.prove("risc0", &[], &[], None, Some(Duration::from_secs(30)), None)
+        .expect("the mock proof");
+    let pid = pool.test_pid(key).expect("pid");
+    assert_ne!(pid, 0);
+    // The proof recorded the RISC Zero group's high-water mark (fix round 2).
+    assert!(pool.test_risc0_metal_high_water() > 0);
+    pool.test_set_recycle_after(key, 1);
+    let _ = std::fs::remove_file(busy_file());
+
+    // Another proof holds the Apple GPU: left to the next job, the worker kept.
+    let gpu = pool.test_gpu_lock(key).expect("the Apple GPU's guard");
+    {
+        let _held = gpu.lock().unwrap();
+        let t0 = Instant::now();
+        pool.test_respawn_early_in_background(key, pid, 1, None);
+        let waited = t0.elapsed();
+        assert!(
+            waited >= Duration::from_millis(400) && waited < Duration::from_secs(2),
+            "{waited:?}"
+        );
+        assert_eq!(
+            pool.test_pid(key),
+            Some(pid),
+            "respawned beside another proof"
+        );
+        assert!(!busy_file().exists());
+    }
+
+    // The GPU is free: the respawn holds its guard and the busy marker while the worker starts.
+    let mut marker_seen = None;
+    let mut guard_free_while_respawning = false;
+    std::thread::scope(|s| {
+        let t0 = Instant::now();
+        let respawn = s.spawn(|| pool.test_respawn_early_in_background(key, pid, 1, None));
+        while !respawn.is_finished() && t0.elapsed() < Duration::from_secs(10) {
+            if let Some(m) = coexist::read(&busy_file(), Kind::Busy, coexist::now_unix()) {
+                marker_seen.get_or_insert((t0.elapsed(), m.what));
+                if t0.elapsed() > Duration::from_millis(300) && gpu.try_lock().is_ok() {
+                    guard_free_while_respawning = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        respawn.join().unwrap();
+    });
+    eprintln!("ZS11: early respawn's busy marker first seen {marker_seen:?}");
+    let (first, what) = marker_seen.expect("no busy marker during the early respawn");
+    assert!(
+        first < Duration::from_millis(500),
+        "first seen after {first:?}"
+    );
+    assert_eq!(what, key);
+    assert!(
+        !guard_free_while_respawning,
+        "the respawn did not hold the GPU's guard"
+    );
+    let new_pid = pool.test_pid(key).expect("pid");
+    assert!(new_pid != 0 && new_pid != pid, "not respawned: {new_pid}");
+    assert!(!busy_file().exists(), "the marker outlived the respawn");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

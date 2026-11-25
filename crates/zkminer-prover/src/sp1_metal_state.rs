@@ -170,6 +170,15 @@ fn dead_candidate_pid(name: &str) -> Option<u32> {
         };
     let (pid, tail) = rest.split_once('-')?;
     let pid: u32 = pid.parse().ok().filter(|p| *p > 0)?;
+    // The SP1 worker's own temporary state file (`<slot>.tmp-<writer pid>`, ZS3d's
+    // `write_record`; fix round 2).
+    if suffixes.contains(&".state") {
+        if let Some((_, writer)) = tail.rsplit_once(".tmp-") {
+            if !writer.is_empty() && writer.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(pid);
+            }
+        }
+    }
     // `<marker>` or `<marker>.<writer pid>.tmp`.
     let tail = match tail.rsplit_once('.') {
         Some((head, "tmp")) => head.rsplit_once('.').map(|(head, _writer)| head)?,
@@ -179,8 +188,9 @@ fn dead_candidate_pid(name: &str) -> Option<u32> {
 }
 
 /// [`sweep_dead`] in the temporary directory, for the dispatchers that no longer run (a pid that
-/// exists, whoever runs it now, keeps its files: the readers' own checks ignore those). Called once
-/// when a dispatcher with an SP1 Metal slot starts.
+/// exists, whoever runs it now, keeps its files: the readers' own checks ignore those). Called by
+/// every dispatcher on a Mac at the start of `discover_and_spawn`, with SP1 on Metal or not (KS1
+/// is off by default; the files of a dispatcher that ran with it on are removed all the same).
 #[cfg(unix)]
 pub fn sweep_dead_now() -> usize {
     sweep_dead(&std::env::temp_dir(), |pid| {
@@ -191,6 +201,16 @@ pub fn sweep_dead_now() -> usize {
         let rc = unsafe { libc::kill(pid, 0) };
         rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     })
+}
+
+/// SP1 Metal port ZS11, fix round 2: remove this dispatcher's own files ([`sweep_dead`]'s set, for
+/// this process's pid only) when it closes its pool after its workers have ended (`WorkerPool::
+/// close`, the miner's pool only), so a clean exit leaves none behind for the next start's sweep.
+/// Returns how many were removed.
+#[cfg(unix)]
+pub fn remove_own_now() -> usize {
+    let me = std::process::id();
+    sweep_dead(&std::env::temp_dir(), |pid| pid != me)
 }
 
 #[cfg(test)]
@@ -335,12 +355,15 @@ mod tests {
             "zkminer-sp1-metal-11-metal_0.state.starting",
             "zkminer-sp1-metal-11-metal_0.state.starting.98.tmp",
             "zkminer-sp1-metal-11-metal_0.state.refused",
+            "zkminer-sp1-metal-11-metal_0.tmp-4321",
         ];
         let kept = [
             "zkminer-metal-busy-22-metal_0.marker",
             "zkminer-sp1-metal-22-metal_0.state",
             "zkminer-sp1-metal-22-metal_0.state.starting",
             "zkminer-sp1-metal-11-metal_0.log",
+            "zkminer-sp1-metal-11-metal_0.tmp-",
+            "zkminer-sp1-metal-11-metal_0.tmp-x1",
             "zkminer-other-11.state",
             "unrelated",
         ];

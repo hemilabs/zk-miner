@@ -3235,6 +3235,12 @@ pub struct WorkerPool {
     recycle_override: Mutex<HashMap<String, u32>>,
     /// Metal proofs completed at the idle and at the owner-active tier (W7-M10).
     metal_tier_jobs: [AtomicU64; 2],
+    /// SP1 Metal port ZS11 (fix round 2): the largest group high-water mark (`phys_footprint`'s
+    /// lifetime peak, the worker and its children) a RISC Zero Metal worker of this pool has
+    /// reached by the end of one of its proofs, kept across that worker's recycles. On a Mac with
+    /// an SP1 slot RISC Zero is charged at least this (`expected_host_peak`).
+    #[cfg(target_os = "macos")]
+    risc0_metal_high_water: Arc<AtomicU64>,
     /// Why workers could not start, in words for the operator. See [`Self::startup_problems`].
     startup_problems: Vec<String>,
     /// The slots `discover_and_spawn` found but could not start, and whether each declined (W10-BFIX).
@@ -3378,6 +3384,29 @@ impl Drop for MetalBusy {
     }
 }
 
+/// SP1 Metal port ZS11 (fix round 2): at the end of a RISC Zero Metal proof (when this is dropped),
+/// the worker group's high-water mark is folded into the pool's
+/// (`WorkerPool::risc0_metal_high_water`). The worker's pid is read then, not at the start: the
+/// dispatch may respawn it first. A worker that died with the proof (pid 0) gives nothing.
+#[cfg(target_os = "macos")]
+struct Risc0MetalPeak {
+    pid: Arc<AtomicU32>,
+    high_water: Arc<AtomicU64>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Risc0MetalPeak {
+    fn drop(&mut self) {
+        let pid = self.pid.load(Ordering::Acquire);
+        if pid == 0 {
+            return;
+        }
+        if let Some(f) = crate::memory::macos_group_footprint(pid as i32) {
+            self.high_water.fetch_max(f.peak, Ordering::AcqRel);
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 impl WorkerPool {
     /// The keys of this pool's SP1 slots on the Apple GPU.
@@ -3436,6 +3465,37 @@ impl WorkerPool {
         }
     }
 
+    /// For a RISC Zero Metal slot's proof in a pool with an SP1 slot on the Apple GPU: the guard that
+    /// records the worker group's high-water mark when the proof ends ([`Risc0MetalPeak`]). `None`
+    /// otherwise.
+    fn risc0_metal_peak_note(&self, key: &str) -> Option<Risc0MetalPeak> {
+        let mut parts = key.split(':');
+        if !is_risc0_metal(parts.next()?, parts.next()?) || self.sp1_metal_keys().next().is_none() {
+            return None;
+        }
+        Some(Risc0MetalPeak {
+            pid: self.workers.get(key)?.pid.clone(),
+            high_water: self.risc0_metal_high_water.clone(),
+        })
+    }
+
+    /// What a RISC Zero proof on a Mac with an SP1 slot on the Apple GPU is charged at least
+    /// (review r2 of ZS11): the largest group high-water mark a RISC Zero Metal worker of this pool
+    /// reached in its proofs, capped at RAM less the reserve. Unmeasured, RISC Zero is charged the
+    /// Linux-era 6 GiB while its group reached 12.1-12.7 GiB on fib(1.5M) on a Mac (review r2's
+    /// run); an SP1 group kept warm beside that charge and the proof's real use then overran the
+    /// Mac with nothing reacting. `None` without an SP1 Metal slot or before any such proof.
+    fn risc0_metal_observed_floor(&self) -> Option<u64> {
+        self.sp1_metal_keys().next()?;
+        let seen = self.risc0_metal_high_water.load(Ordering::Acquire);
+        (seen > 0).then(|| match crate::memory::mem_total_bytes() {
+            Some(total) => {
+                seen.min(total.saturating_sub(crate::memory::DEFAULT_HOST_RESERVE_BYTES))
+            }
+            None => seen,
+        })
+    }
+
     /// What each SP1 slot's server start under way will still add (its worker's starting marker:
     /// the footprint the server grows to, less what the slot's group holds now), for slots whose
     /// marker is fresh and written by their live worker. Empty when none starts.
@@ -3450,13 +3510,21 @@ impl WorkerPool {
                     now,
                 )?;
                 let pid = self.workers.get(key)?.pid.load(Ordering::Acquire);
-                if pid == 0
-                    || m.pid != pid
+                // Fix round 2 (review r2): a worker whose pid is not published yet (being spawned
+                // outside the GPU guard, e.g. `retry_due_declines`, which publishes it after the
+                // handshake its prewarm follows) is counted too: the marker's writer is then a live
+                // child of this dispatcher (the file is this dispatcher's and this slot's), and all
+                // of what it grows to is still to come. A published pid must be the writer.
+                if (pid != 0 && m.pid != pid)
                     || !crate::sp1_metal_adapt::writer_alive(m.pid, std::process::id())
                 {
                     return None;
                 }
-                let held = self.current_host_bytes_for_slot(key).unwrap_or(0);
+                let held = if pid == 0 {
+                    0
+                } else {
+                    self.current_host_bytes_for_slot(key).unwrap_or(0)
+                };
                 let to_come = m.bytes.saturating_sub(held);
                 (to_come > 0).then(|| (key.clone(), to_come))
             })
@@ -3672,6 +3740,8 @@ impl WorkerPool {
             enforce_override: Mutex::new(None),
             recycle_override: Mutex::new(HashMap::new()),
             metal_tier_jobs: [AtomicU64::new(0), AtomicU64::new(0)],
+            #[cfg(target_os = "macos")]
+            risc0_metal_high_water: Arc::new(AtomicU64::new(0)),
             startup_problems: Vec::new(),
             not_started: Vec::new(),
             setup_status: Mutex::new(HashMap::new()),
@@ -7884,6 +7954,18 @@ impl WorkerPool {
                 return figure;
             }
         }
+        // RISC Zero beside SP1 on a Mac (ZS11, fix round 2): never below the group high-water mark
+        // its proofs reached here, with the same rule for a test's pinned figure.
+        #[cfg(target_os = "macos")]
+        if backend == zkminer_prover_protocol::BACKEND_RISC0 {
+            if let Some(seen) = self.risc0_metal_observed_floor() {
+                let figure = stored.unwrap_or_else(default);
+                if figure >= default() {
+                    return figure.max(seen);
+                }
+                return figure;
+            }
+        }
         stored.unwrap_or_else(default)
     }
 
@@ -9046,52 +9128,7 @@ impl WorkerPool {
             return;
         }
         if let Some((why, tier)) = self.early_respawn_due(key, &slot, entry, po2) {
-            // SP1 Metal port ZS11, fix round 1: on a Mac with an SP1 slot on the Apple GPU, the
-            // replacement RISC Zero worker (its GPU init) is brought up only while nothing proves on
-            // the GPU, holding its guard (bounded: `try_lock`, after the slot, as
-            // `evict_idle_siblings` does) and the busy marker, so it neither lands on an SP1 proof
-            // admitted meanwhile nor meets an SP1 background server start. When an SP1 proof holds
-            // the GPU it is left to the next RISC Zero dispatch, whose `ensure_alive` respawns it
-            // under the guard.
-            #[cfg(target_os = "macos")]
-            let gpu = self
-                .gpu_lock_for(key)
-                .filter(|_| is_risc0_metal(&slot.backend, &slot.gpu_tag))
-                .filter(|_| self.sp1_metal_keys().next().is_some());
-            // The proof that just ended may still be letting the guard go (it drops the slot
-            // first): polled briefly, then given up.
-            #[cfg(target_os = "macos")]
-            let _gpu_guard = match gpu.as_ref() {
-                None => None,
-                Some(g) => {
-                    let polled = Instant::now();
-                    loop {
-                        match g.try_lock() {
-                            Ok(guard) => break Some(guard),
-                            Err(std::sync::TryLockError::Poisoned(p)) => {
-                                break Some(p.into_inner())
-                            }
-                            Err(std::sync::TryLockError::WouldBlock)
-                                if polled.elapsed() < EARLY_RESPAWN_GPU_POLL =>
-                            {
-                                std::thread::sleep(Duration::from_millis(2));
-                            }
-                            Err(std::sync::TryLockError::WouldBlock) => {
-                                tracing::info!(
-                                    "{key}: early respawn ({why}) left to the next job: another \
-                                     proof holds the Apple GPU"
-                                );
-                                return;
-                            }
-                        }
-                    }
-                }
-            };
-            #[cfg(target_os = "macos")]
-            let _metal_busy = gpu
-                .as_ref()
-                .and_then(|_| self.metal_busy_marker(key, self.expected_host_peak(&slot.backend)));
-            self.respawn_metal_now(key, &mut slot, entry, &why, tier);
+            self.respawn_metal_beside_sp1(key, &mut slot, entry, &why, tier);
             return;
         }
         if !is_risc0_metal(&slot.backend, &slot.gpu_tag)
@@ -9184,6 +9221,63 @@ impl WorkerPool {
         crate::metal_sizing::same_for_job(a, b, po2, enforced)
     }
 
+    /// [`Self::respawn_metal_now`] for a respawn that no proof holds the Apple GPU for (the early
+    /// respawn and the growth net's check after a proof, on their own thread; the caller holds the
+    /// slot). SP1 Metal port ZS11: on a Mac with an SP1 slot on the Apple GPU, the replacement RISC
+    /// Zero worker (its GPU init) is brought up only while nothing proves on the GPU, holding its
+    /// guard (bounded: `try_lock`, after the slot, as `evict_idle_siblings` does, so the lock order
+    /// cannot form a cycle) and the busy marker, so it neither lands on an SP1 proof admitted
+    /// meanwhile nor meets an SP1 background server start. When another proof holds the GPU the
+    /// respawn is left to the next RISC Zero dispatch, whose checks recycle or respawn the worker
+    /// under the guard (`prove_on_slot`'s `ensure_alive`). Fix round 1 covered the early respawn
+    /// only; fix round 2 the growth net's too (review r2). Elsewhere: `respawn_metal_now`.
+    fn respawn_metal_beside_sp1(
+        &self,
+        key: &str,
+        slot: &mut WorkerSlot,
+        entry: &WorkerEntry,
+        why: &str,
+        tier: Option<crate::metal_sizing::OwnerTier>,
+    ) {
+        #[cfg(target_os = "macos")]
+        let gpu = self
+            .gpu_lock_for(key)
+            .filter(|_| is_risc0_metal(&slot.backend, &slot.gpu_tag))
+            .filter(|_| self.sp1_metal_keys().next().is_some());
+        // The proof that just ended may still be letting the guard go (it drops the slot first):
+        // polled briefly, then given up.
+        #[cfg(target_os = "macos")]
+        let _gpu_guard = match gpu.as_ref() {
+            None => None,
+            Some(g) => {
+                let polled = Instant::now();
+                loop {
+                    match g.try_lock() {
+                        Ok(guard) => break Some(guard),
+                        Err(std::sync::TryLockError::Poisoned(p)) => break Some(p.into_inner()),
+                        Err(std::sync::TryLockError::WouldBlock)
+                            if polled.elapsed() < EARLY_RESPAWN_GPU_POLL =>
+                        {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            tracing::info!(
+                                "{key}: early respawn ({why}) left to the next job: another proof \
+                                 holds the Apple GPU"
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        #[cfg(target_os = "macos")]
+        let _metal_busy = gpu
+            .as_ref()
+            .and_then(|_| self.metal_busy_marker(key, self.expected_host_peak(&slot.backend)));
+        self.respawn_metal_now(key, slot, entry, why, tier);
+    }
+
     /// Kills the slot's worker and spawns its replacement now, at `tier`'s figure (`None`: the
     /// figure it has).
     fn respawn_metal_now(
@@ -9257,7 +9351,7 @@ impl WorkerPool {
             tracing::warn!(
                 "Recycling worker {key} after {proofs} proofs, before the next job: {why}"
             );
-            self.respawn_metal_now(key, &mut slot, entry, &why, None);
+            self.respawn_metal_beside_sp1(key, &mut slot, entry, &why, None);
         }
     }
 
@@ -10342,6 +10436,10 @@ impl WorkerPool {
         // `ensure_alive` before, a start in between was neither deferred nor counted.
         #[cfg(target_os = "macos")]
         let _metal_busy = self.metal_busy_marker(key, self.host_want(key, po2, execute_peak_bytes));
+        // ZS11 fix round 2: the RISC Zero group's high-water mark when this proof ends, which the
+        // next RISC Zero proof is charged at least (`expected_host_peak`).
+        #[cfg(target_os = "macos")]
+        let _risc0_peak = self.risc0_metal_peak_note(key);
 
         // Host memory is reserved further down, after the slot mutex (see there), but
         // the VRAM budget just below may recycle a warm same-card sibling to make room. If the proofs
@@ -11503,6 +11601,17 @@ impl WorkerPool {
     pub fn close(&self) {
         self.closing.store(true, Ordering::SeqCst);
         self.shutdown_all();
+        // SP1 Metal port ZS11, fix round 2 (review r2): the miner's pool removes its own state and
+        // marker files once its workers have ended, so a clean exit leaves none in the user's
+        // temporary directory (the next start's sweep removed them before). Not another pool of
+        // this process (tests share the pid and the file names).
+        #[cfg(target_os = "macos")]
+        if crate::engine::worker_pool().is_some_and(|p| std::ptr::eq(p, self)) {
+            let removed = crate::sp1_metal_state::remove_own_now();
+            if removed > 0 {
+                tracing::debug!("removed {removed} SP1 Metal state or marker file(s) at shutdown");
+            }
+        }
     }
 
     /// Shutdown all workers.
@@ -11831,6 +11940,36 @@ impl WorkerPool {
         self.workers
             .get(key)
             .is_some_and(|e| matches!(e.slot.try_lock(), Err(std::sync::TryLockError::WouldBlock)))
+    }
+
+    /// SP1 Metal port ZS11 (fix round 2): the background half of the early respawn after a proof
+    /// (`respawn_early_in_background`), run on the caller's thread, for the worker `pid` that has
+    /// `proofs` proofs since its spawn (`test_pid`, the proofs run). `po2`: the ended proof's.
+    pub fn test_respawn_early_in_background(
+        &self,
+        key: &str,
+        pid: u32,
+        proofs: u32,
+        po2: Option<u8>,
+    ) {
+        self.respawn_early_in_background(key, pid, proofs, po2)
+    }
+
+    /// ZS11 fix round 2: the RISC Zero Metal high-water mark this pool has recorded (0: none).
+    #[cfg(target_os = "macos")]
+    pub fn test_risc0_metal_high_water(&self) -> u64 {
+        self.risc0_metal_high_water.load(Ordering::Acquire)
+    }
+
+    /// ZS11 fix round 2: set that high-water mark, as if a RISC Zero proof had reached it.
+    #[cfg(target_os = "macos")]
+    pub fn test_set_risc0_metal_high_water(&self, bytes: u64) {
+        self.risc0_metal_high_water.store(bytes, Ordering::Release);
+    }
+
+    /// The per-GPU guard of `key` (`gpu_lock_for`), so a test can hold the GPU as a proof does.
+    pub fn test_gpu_lock(&self, key: &str) -> Option<Arc<Mutex<()>>> {
+        self.gpu_lock_for(key)
     }
 
     /// `evict_idle_siblings`, for tests that drive it against real worker processes.
@@ -16873,6 +17012,68 @@ mod sp1_metal_coexist_tests {
     /// A starting marker of the SP1 slot's live worker takes what the server will still add off the
     /// free figure for another backend's proof (and adds it to that slot's holding), not for SP1's;
     /// a marker of anyone else, or a stale one, counts nothing.
+    /// Fix round 2 (review r2): on a Mac with an SP1 Metal slot, RISC Zero is charged at least the
+    /// group high-water mark its proofs reached here (capped at RAM less the reserve); a pinned
+    /// test figure below the default is kept; without an SP1 slot nothing changes.
+    #[test]
+    fn risc0_beside_sp1_is_charged_its_high_water_mark() {
+        let pool = pool_with(&["risc0:metal:0", "sp1:metal:0"]);
+        let default = pool.expected_host_peak("risc0");
+        assert!(pool.risc0_metal_observed_floor().is_none());
+        pool.risc0_metal_high_water
+            .store(default + 4 * GIB, Ordering::Release);
+        assert_eq!(pool.expected_host_peak("risc0"), default + 4 * GIB);
+        pool.risc0_metal_high_water
+            .store(default / 2, Ordering::Release);
+        assert_eq!(pool.expected_host_peak("risc0"), default);
+        let total = crate::memory::mem_total_bytes().unwrap();
+        pool.risc0_metal_high_water
+            .store(u64::MAX, Ordering::Release);
+        assert_eq!(
+            pool.expected_host_peak("risc0"),
+            default.max(total - crate::memory::DEFAULT_HOST_RESERVE_BYTES)
+        );
+        // A test's pinned figure below the default is kept.
+        pool.risc0_metal_high_water
+            .store(default + 4 * GIB, Ordering::Release);
+        pool.expected_peaks
+            .lock()
+            .unwrap()
+            .insert("risc0".into(), 64 << 20);
+        assert_eq!(pool.expected_host_peak("risc0"), 64 << 20);
+        // No SP1 slot on the Apple GPU: the figure as before.
+        let alone = pool_with(&["risc0:metal:0"]);
+        alone
+            .risc0_metal_high_water
+            .store(default + 4 * GIB, Ordering::Release);
+        assert_eq!(alone.expected_host_peak("risc0"), default);
+        // Only a RISC Zero Metal slot's proof records it, and only beside SP1.
+        assert!(pool.risc0_metal_peak_note("risc0:metal:0").is_some());
+        assert!(pool.risc0_metal_peak_note("sp1:metal:0").is_none());
+        assert!(alone.risc0_metal_peak_note("risc0:metal:0").is_none());
+        // A note for a live worker (leading its own group, as a worker does) records its group's
+        // peak when dropped; one whose worker died (pid 0) records nothing.
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        pool.risc0_metal_high_water.store(0, Ordering::Release);
+        let note = pool.risc0_metal_peak_note("risc0:metal:0");
+        drop(note);
+        assert_eq!(pool.risc0_metal_high_water.load(Ordering::Acquire), 0);
+        let note = pool.risc0_metal_peak_note("risc0:metal:0");
+        // Published after the note was taken (a respawn during the dispatch): read at the drop.
+        pool.workers["risc0:metal:0"]
+            .pid
+            .store(child.id(), Ordering::Release);
+        drop(note);
+        assert!(pool.risc0_metal_high_water.load(Ordering::Acquire) > 0);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
     #[test]
     fn a_server_start_under_way_is_counted_for_risc0_only() {
         use std::os::unix::process::CommandExt;
@@ -16924,12 +17125,22 @@ mod sp1_metal_coexist_tests {
         assert!(pool.sp1_metal_growth().is_empty());
         coexist::write(&path, &marker(pid, now - 3600)).unwrap();
         assert!(pool.sp1_metal_growth().is_empty());
-        // A slot with no live worker: nothing.
+        // Fix round 2: a worker being spawned (pid not published yet) whose marker's writer is a
+        // live child of this dispatcher: all of it is to come.
         coexist::write(&path, &marker(pid, now)).unwrap();
         pool.workers["sp1:metal:0"].pid.store(0, Ordering::Release);
+        assert_eq!(
+            pool.sp1_metal_growth(),
+            vec![("sp1:metal:0".to_string(), 8 * GIB + GIB / 2)]
+        );
+        // A published pid that is not the writer: nothing.
+        pool.workers["sp1:metal:0"].pid.store(1, Ordering::Release);
         assert!(pool.sp1_metal_growth().is_empty());
-        let _ = std::fs::remove_file(&path);
+        // No live writer (the slot's worker gone): nothing.
+        pool.workers["sp1:metal:0"].pid.store(0, Ordering::Release);
         let _ = child.kill();
         let _ = child.wait();
+        assert!(pool.sp1_metal_growth().is_empty());
+        let _ = std::fs::remove_file(&path);
     }
 }
