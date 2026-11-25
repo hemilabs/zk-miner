@@ -58,10 +58,12 @@ You can set a lower cap yourself with `RISC0_METAL_MAX_WORKING_SET_BYTES` (for e
 that would go over the cap fails early with "Metal working-set budget exceeded" and does not swap.
 Below 4 GiB no Groth16 wrap fits.
 
+<!-- kit:sp1 -->
 The SP1 prover reads that variable too while `SP1_METAL_MAX_WORKING_SET_BYTES` is unset, and needs
 at least 14 GiB: a lower RISC Zero cap turns SP1 off ("sp1 unavailable on this host: the GPU
 working-set budget is ..."). To cap RISC Zero only, also set `SP1_METAL_MAX_WORKING_SET_BYTES`
 (for example to the device's figure in the table above).
+<!-- /kit:sp1 -->
 
 These figures were measured on an M5 Max (36 GB): memory-merkle at po2 20 runs at ~880K cycles/s.
 The 16 and 24 GB rows were simulated with the budget variable on that Mac. A base chip with fewer
@@ -208,7 +210,11 @@ on. RISC Zero on Metal is not affected by the switch. The first of these that is
 3. Otherwise it is off.
 
 - **Macs.** 24 GB of RAM or more. A Mac with less is not supported, and `install.sh` does not
-  install the SP1 prover there.
+  install the SP1 prover there. On a 24 GB Mac the SP1 worker may still decline SP1 at start
+  ("this Mac can never have the 22.25 GiB free ..."): its smallest settings need that much memory
+  free beside macOS, and whether 24 GB Macs are to run SP1 is still open in this beta.
+  `provers/zkminer-prove-sp1 --sp1-metal-memory` prints what your Mac has, the worker's verdict and
+  why, without proving anything.
 - **Its Groth16 circuit.** Every SP1 proof the miner submits ends in a Groth16 wrap, which needs
   SP1's circuit, the version `BUILDINFO` `sp1_circuit_version` names (6.2 GB download, 8.4 GB in
   `~/.sp1/circuits/groth16`). The SP1 worker downloads it at its first warm-up, or

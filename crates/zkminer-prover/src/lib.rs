@@ -10,6 +10,7 @@ pub mod memory;
 pub mod metal_sizing;
 pub mod registry;
 pub mod sp1_metal_adapt;
+pub mod sp1_metal_macs;
 pub mod sp1_metal_sizing;
 pub mod sp1_metal_state;
 #[cfg(windows)]
