@@ -4,15 +4,21 @@
 //!
 //! - while a RISC Zero proof holds the Apple GPU, the busy marker the SP1 workers read is there,
 //!   naming that proof, and it is gone when the proof has ended (also when it failed);
-//! - an SP1 proof the worker refused because it paused for memory in the meantime (its record says
-//!   so) waits for memory for free (`HostMemoryShortage`, nothing attempted), while the same error
-//!   without a pause stays the worker's error;
+//! - an SP1 proof the worker refused because it paused for memory in the meantime (its refused
+//!   marker for that request says so) waits for memory for free (`HostMemoryShortage`, nothing
+//!   attempted), while the same error without the marker stays the worker's error, also when the
+//!   worker's record says paused (a pause written after a real failure, fix round 1);
+//! - the busy marker is there from the start of a RISC Zero dispatch, also while its worker is
+//!   respawned before the proof (fix round 1);
+//! - a lasting SP1 pause that only an idle RISC Zero worker's memory keeps recycles that worker,
+//!   once per rate-limit period (fix round 1);
 //! - an idle SP1 measure worker holding memory (its CPU prover on a Mac) is something a proof may
 //!   recycle for host RAM, and `make_host_room` does recycle it when that makes the proof fit.
 //!
-//! macOS only (the paths are macOS-gated). One process-wide state file directory per test binary:
-//! run with `--test-threads=1`:
-//!   cargo test -p zkminer-prover --features testing --test sp1_metal_coexistence -- --test-threads=1
+//! macOS only (the paths are macOS-gated). The tests share this process's state file, busy marker
+//! and the paused-reclaim rate limit, so each takes [`serial`] first (fix round 1: a plain parallel
+//! `cargo test` failed otherwise):
+//!   cargo test -p zkminer-prover --features testing --test sp1_metal_coexistence
 #![cfg(all(feature = "testing", target_os = "macos"))]
 
 use std::collections::HashMap;
@@ -24,6 +30,12 @@ use zkminer_prover::sp1_metal_adapt::{Level, Record};
 use zkminer_prover::sp1_metal_coexist::{self as coexist, Kind};
 
 const GIB: u64 = 1 << 30;
+
+/// One test at a time: they share this process's marker and state files.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn mock() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_mock-worker"))
@@ -70,6 +82,8 @@ fn state_file() -> PathBuf {
 
 #[test]
 fn the_busy_marker_lasts_as_long_as_the_risc0_proof() {
+    let _serial = serial();
+    let _ = std::fs::remove_file(state_file());
     let pool = metal_pool(&[("MOCK_PROVE_DELAY_SECS", "3")], &[]);
     let _ = std::fs::remove_file(busy_file());
     std::thread::scope(|s| {
@@ -111,9 +125,16 @@ fn the_busy_marker_lasts_as_long_as_the_risc0_proof() {
     });
 }
 
+fn refused_file() -> PathBuf {
+    coexist::refused_file(&state_file())
+}
+
 #[test]
 fn a_proof_refused_by_a_worker_that_paused_meanwhile_waits_for_free() {
+    let _serial = serial();
     let _ = std::fs::remove_file(state_file());
+    let _ = std::fs::remove_file(refused_file());
+    let refused = refused_file().to_string_lossy().into_owned();
     let fail = [
         ("MOCK_FAIL_ON", "prove"),
         ("MOCK_PROVE_DELAY_SECS", "2"),
@@ -122,24 +143,27 @@ fn a_proof_refused_by_a_worker_that_paused_meanwhile_waits_for_free() {
             "SP1 on Metal is paused for memory (test)",
         ),
     ];
-    // Control: no record, so the worker's error is the job's (it costs an attempt).
+    let not_free = |e: &anyhow::Error| {
+        assert!(
+            e.downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
+                .is_none(),
+            "{e:#}"
+        );
+        assert!(
+            e.downcast_ref::<zkminer_prover_protocol::types::WorkerProofError>()
+                .is_some(),
+            "{e:#}"
+        );
+    };
+    // Control: no marker, so the worker's error is the job's (it costs an attempt).
     let pool = metal_pool(&[], &fail);
     let e = pool
         .prove("sp1", &[], &[], None, Some(Duration::from_secs(30)), None)
         .expect_err("the mock refuses");
-    assert!(
-        e.downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
-            .is_none(),
-        "{e:#}"
-    );
-    assert!(
-        e.downcast_ref::<zkminer_prover_protocol::types::WorkerProofError>()
-            .is_some(),
-        "{e:#}"
-    );
+    not_free(&e);
 
-    // The worker's record turns paused while the proof is in flight (after the dispatch, which
-    // checks it): the refusal is a free wait for memory.
+    // Fix round 1: the worker's record turns paused while the proof is in flight, but the worker
+    // did not mark this refusal (a real failure, then a pause): the error stays the job's.
     let pool = metal_pool(&[], &fail);
     let pid = pool.test_pid("sp1:metal:0").expect("pid");
     assert!(pid > 0);
@@ -161,29 +185,210 @@ fn a_proof_refused_by_a_worker_that_paused_meanwhile_waits_for_free() {
         std::fs::write(state_file(), paused.to_line()).unwrap();
         proof.join().unwrap().expect_err("the mock refuses")
     });
+    not_free(&e);
+    let _ = std::fs::remove_file(state_file());
+
+    // The worker marks its refusal for this request before it sends it: a free wait for memory,
+    // and the marker is consumed.
+    let mut marked = fail.to_vec();
+    marked.push(("MOCK_REFUSED_FILE", refused.as_str()));
+    let pool = metal_pool(&[], &marked);
+    let e = pool
+        .prove("sp1", &[], &[], None, Some(Duration::from_secs(30)), None)
+        .expect_err("the mock refuses");
     let shortage = e
         .downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
         .unwrap_or_else(|| panic!("not a free wait: {e:#}"));
     assert!(!shortage.attempted);
     assert_eq!(shortage.slot_key, "sp1:metal:0");
+    assert!(!refused_file().exists(), "the marker was not consumed");
 
-    // A record whose writer is not the slot's live worker holds nothing: the error stays.
-    let gone = Record { pid: 1, ..paused };
-    std::fs::write(state_file(), gone.to_line()).unwrap();
-    let pool = metal_pool(&[], &fail);
-    let e = pool
-        .prove("sp1", &[], &[], None, Some(Duration::from_secs(30)), None)
-        .expect_err("the mock refuses");
-    assert!(
-        e.downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
-            .is_none(),
-        "{e:#}"
-    );
+    // A marker for another request, or of another process, is not this refusal's.
+    for (pid, what) in [(1, None), (0, Some("0"))] {
+        let pool = metal_pool(&[], &fail);
+        let worker = pool.test_pid("sp1:metal:0").expect("pid");
+        let marker = coexist::Marker {
+            kind: Kind::Refused,
+            pid: if pid == 0 { worker } else { pid },
+            at: coexist::now_unix().as_secs(),
+            bytes: 0,
+            what: what.unwrap_or("1").to_string(),
+        };
+        let e = std::thread::scope(|s| {
+            let proof =
+                s.spawn(|| pool.prove("sp1", &[], &[], None, Some(Duration::from_secs(30)), None));
+            std::thread::sleep(Duration::from_millis(700));
+            coexist::write(&refused_file(), &marker).unwrap();
+            proof.join().unwrap().expect_err("the mock refuses")
+        });
+        not_free(&e);
+        let _ = std::fs::remove_file(refused_file());
+    }
+}
+
+/// Fix round 1 (review r1's race): the busy marker is written as the RISC Zero dispatch takes the
+/// Apple GPU, before its host memory is reserved and before its worker is respawned (2 s here, a
+/// slow-starting worker), so an SP1 background start in that window is deferred.
+#[test]
+fn the_busy_marker_is_there_while_the_admitted_risc0_worker_respawns() {
+    use std::os::unix::fs::PermissionsExt;
+    let _serial = serial();
     let _ = std::fs::remove_file(state_file());
+    let dir = std::env::temp_dir().join(format!("zkminer-zs11-slow-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let slow = dir.join("slow-risc0");
+    std::fs::write(
+        &slow,
+        format!("#!/bin/sh\nsleep 2\nexec '{}' \"$@\"\n", mock().display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), Some(Duration::from_secs(30)));
+    pool.insert_test_worker(
+        "risc0:metal:0",
+        "risc0",
+        slow,
+        env(&[("MOCK_BACKEND", "risc0"), ("MOCK_PROVE_DELAY_SECS", "2")]),
+    )
+    .expect("slow mock RISC Zero worker");
+    pool.test_set_gpu_tag("risc0:metal:0", "metal");
+    pool.insert_test_worker(
+        "sp1:metal:0",
+        "sp1",
+        mock(),
+        env(&[("MOCK_BACKEND", "sp1")]),
+    )
+    .expect("mock SP1 worker");
+    pool.test_set_gpu_tag("sp1:metal:0", "metal");
+    pool.test_set_expected_host_peak("risc0", 64 << 20);
+    pool.test_set_expected_host_peak("sp1", 64 << 20);
+    // The RISC Zero worker was recycled (as for SP1), so the dispatch respawns it.
+    let gone = pool.test_evict_idle_siblings("sp1:metal:0", &["risc0:metal:0".to_string()]);
+    assert_eq!(gone, vec!["risc0:metal:0".to_string()]);
+    assert_eq!(pool.test_has_handle("risc0:metal:0"), Some(false));
+    let _ = std::fs::remove_file(busy_file());
+
+    let mut reserved_without_marker = Duration::ZERO;
+    let mut first_marker = None;
+    std::thread::scope(|s| {
+        let t0 = Instant::now();
+        let proof =
+            s.spawn(|| pool.prove("risc0", &[], &[], None, Some(Duration::from_secs(30)), None));
+        let mut last = Instant::now();
+        while t0.elapsed() < Duration::from_secs(5) {
+            let marker = coexist::read(&busy_file(), Kind::Busy, coexist::now_unix()).is_some();
+            let reserved = pool.reserved_host_memory() > 0;
+            let dt = last.elapsed();
+            last = Instant::now();
+            if reserved && !marker {
+                reserved_without_marker += dt;
+            }
+            if marker && first_marker.is_none() {
+                first_marker = Some(t0.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        proof.join().unwrap().expect("the mock proof");
+    });
+    eprintln!(
+        "ZS11: reserved with no busy marker for {:.2} s; busy marker first seen {first_marker:?} \
+         after prove()",
+        reserved_without_marker.as_secs_f64()
+    );
+    // One poll interval of slack: the reservation and the marker are read at different instants.
+    assert!(
+        reserved_without_marker <= Duration::from_millis(100),
+        "{:.2} s reserved with no busy marker",
+        reserved_without_marker.as_secs_f64()
+    );
+    let first = first_marker.expect("no busy marker");
+    assert!(
+        first < Duration::from_millis(500),
+        "first seen after {first:?}"
+    );
+    assert!(!busy_file().exists(), "the marker outlived the proof");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Fix round 1 (rule 6 with live workers, review r1's mock): an SP1 worker paused for 120 s with an
+/// idle RISC Zero Metal worker whose memory is what keeps the pause is given that memory once; a
+/// second call inside the 10 min rate limit does nothing. The RISC Zero mock holds what this Mac
+/// has free beyond the 2^27 need plus 3 GiB, so the free figure falls below the need.
+#[test]
+fn a_lasting_pause_recycles_the_idle_risc0_worker_once() {
+    use zkminer_prover::sp1_metal_adapt::Config;
+    let _serial = serial();
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), Some(Duration::from_secs(30)));
+    pool.insert_test_worker(
+        "sp1:metal:0",
+        "sp1",
+        mock(),
+        env(&[("MOCK_BACKEND", "sp1")]),
+    )
+    .expect("mock SP1 worker");
+    pool.test_set_gpu_tag("sp1:metal:0", "metal");
+    let sp1_pid = pool.test_pid("sp1:metal:0").expect("pid");
+    let now = coexist::now_unix().as_secs();
+    let record = |at| Record {
+        level: Level::Paused,
+        pid: sp1_pid,
+        at,
+        changed: now - 120,
+        dropped: now - 120,
+        risen: 0,
+        backoff: 0,
+        reason: "test".into(),
+    };
+    std::fs::write(state_file(), record(now).to_line()).unwrap();
+    let need = pool.expected_host_peak("sp1")
+        + zkminer_prover::sp1_metal_sizing::RESERVE_BYTES
+        + Config::DEFAULT.margin;
+    let available = zkminer_prover::memory::mem_available_bytes().expect("readable");
+    assert!(
+        available > need,
+        "this Mac has {:.1} GiB available, the test needs more than {:.1} GiB",
+        available as f64 / GIB as f64,
+        need as f64 / GIB as f64
+    );
+    let hold_mib = ((available - need + 3 * GIB) >> 20).to_string();
+    pool.insert_test_worker(
+        "risc0:metal:0",
+        "risc0",
+        mock(),
+        env(&[("MOCK_BACKEND", "risc0"), ("MOCK_HOLD_MIB", &hold_mib)]),
+    )
+    .expect("mock RISC Zero worker");
+    pool.test_set_gpu_tag("risc0:metal:0", "metal");
+    let t0 = Instant::now();
+    while zkminer_prover::memory::mem_available_bytes().unwrap_or(0) >= need
+        && t0.elapsed() < Duration::from_secs(15)
+    {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::fs::write(
+        state_file(),
+        record(coexist::now_unix().as_secs()).to_line(),
+    )
+    .unwrap();
+    let done = pool.make_room_for_paused_sp1();
+    eprintln!("ZS11: hold {hold_mib} MiB; first call: {done:?}");
+    let alive = pool.test_has_handle("risc0:metal:0");
+    let again = pool.make_room_for_paused_sp1();
+    let _ = std::fs::remove_file(state_file());
+    let done = done.expect("no recycle for a lasting pause");
+    assert!(
+        done.contains("recycled the idle risc0:metal:0") && done.contains("so it can resume"),
+        "{done}"
+    );
+    assert_eq!(alive, Some(false), "the RISC Zero worker still runs");
+    assert_eq!(again, None, "the rate limit did not hold");
 }
 
 #[test]
 fn an_idle_measure_worker_holding_memory_is_recycled_for_a_proof() {
+    let _serial = serial();
+    let _ = std::fs::remove_file(state_file());
     const HOLD_MIB: u64 = 4096;
     let mut pool = metal_pool(&[], &[]);
     pool.insert_test_measure_worker(

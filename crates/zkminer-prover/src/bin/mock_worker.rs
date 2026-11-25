@@ -13,7 +13,8 @@
 //!   stays up), as a real worker does when its GPU pipelines fail to build (W10-BENCH). The message is
 //!   `MOCK_FAIL_MESSAGE` (default "mock: forced failure"). `"prove"` answers a Prove (after
 //!   `MOCK_PROVE_DELAY_SECS`) with an `Internal` error, as the SP1 worker refuses a proof when its
-//!   server cannot start (SP1 Metal port ZS11).
+//!   server cannot start (SP1 Metal port ZS11). With `MOCK_REFUSED_FILE` set, it first writes the
+//!   refused marker for that request there, as the SP1 worker does for a refusal while paused.
 //! - `MOCK_HOLD_MIB`: at start, allocate and touch this many MiB and hold them for the worker's
 //!   life, as SP1's measure worker holds its CPU prover on a Mac (SP1 Metal port ZS11).
 //! - `MOCK_BENCH_ROWS`: `"all"` answers each `Benchmark` request with one made-up row per requested
@@ -232,6 +233,23 @@ fn main() {
                 }
                 std::thread::sleep(prove_delay);
                 if fail_on == "prove" {
+                    // As the SP1 worker marks a refusal while paused before it sends it (ZS11).
+                    if let Some(path) = std::env::var_os("MOCK_REFUSED_FILE") {
+                        let marker = zkminer_prover::sp1_metal_coexist::Marker {
+                            kind: zkminer_prover::sp1_metal_coexist::Kind::Refused,
+                            pid: std::process::id(),
+                            at: zkminer_prover::sp1_metal_coexist::now_unix()
+                                .as_secs()
+                                .max(1),
+                            bytes: 0,
+                            what: request_id.to_string(),
+                        };
+                        zkminer_prover::sp1_metal_coexist::write(
+                            std::path::Path::new(&path),
+                            &marker,
+                        )
+                        .unwrap();
+                    }
                     let resp = WorkerResponse::Error {
                         request_id,
                         kind: zkminer_prover_protocol::types::ErrorKind::Internal,

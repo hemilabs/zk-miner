@@ -590,8 +590,8 @@ proofs**, never during one (`docs/metal-port-notes/SP1-ZS3d.md`):
   for any host-memory wait: if the pause outlasts the job's deadline budget the job is released
   like any job that could not get memory). A Prove that reaches the worker anyway (sent in the
   instant before its state file said paused, or whose own server start finds too little memory) is
-  refused with an ordinary error and costs that job one prove attempt; mapping it to a wait is
-  ZS4/ZS11's. A worker started after a paused one has exited (the miner ended it for memory, or
+  refused by the worker; the miner then waits for memory for that job too, with no attempt spent
+  (ZS11). A worker started after a paused one has exited (the miner ended it for memory, or
   recycled it) does not take the pause over: it starts at `2^27`, which it pauses again only if its
   own samples say so. The worker logs a pause and the refusals it causes at INFO, not as errors.
 - **Samples during a proof** count only against the running setting: the Groth16 helper's phase
@@ -628,7 +628,10 @@ proofs**, never during one (`docs/metal-port-notes/SP1-ZS3d.md`):
 ### RISC Zero and SP1 on the one GPU (ZS11)
 
 A Mac has one GPU and one pool of memory for both backends. The miner proves on it one job at a time
-(RISC Zero or SP1), and it keeps the two from holding their memory at once:
+(RISC Zero or SP1), and it does not start a proof in memory that the other backend's idle worker
+holds: when the two do not fit together, the idle one is ended first. When they do fit, both stay
+warm side by side (a prewarmed SP1 server beside a RISC Zero proof, or an idle RISC Zero worker
+beside an SP1 proof), so neither pays a restart for nothing:
 
 - **Before a proof**, an idle worker of the other backend whose memory the proof needs is ended
   first (it starts again on its next job): for a RISC Zero proof the SP1 worker with its server and
@@ -637,25 +640,36 @@ A Mac has one GPU and one pool of memory for both backends. The miner proves on 
   each, are ended the same way for a proof of either backend. An SP1 proof is charged the SP1 Metal
   sizing table's figure for the setting its worker runs (`2^28` 22.0 GiB, `2^27` 20.5 GiB on a
   28 GiB working set, 19.25 GiB at 16 GiB), never less, so a RISC Zero worker beside it is ended
-  when the two would not fit together.
-- **While a RISC Zero proof runs** (and during a RISC Zero benchmark or calibration), the SP1 worker
-  starts no server in the background: its prewarm, a tier switch's new server and the end of a pause
-  wait until the proof has ended ("SP1 server prewarm (...) deferred: risc0:metal:0 holds the Apple
+  when the two would not fit together. While the SP1 worker is down (ended for memory, or not yet
+  started) SP1 jobs are charged the `2^27` figure, the smallest setting it can start with; its own
+  start-time choice still takes `2^28` when that fits.
+- **While a RISC Zero proof runs** (from the moment it takes the GPU, also while its worker is
+  being restarted for it, and during a RISC Zero benchmark or calibration), the SP1 worker starts no
+  server in the background: its prewarm, a tier switch's new server and the end of a pause wait
+  until the proof has ended ("SP1 server prewarm (...) deferred: risc0:metal:0 holds the Apple
   GPU"), then start within a second. While SP1 is paused for memory it starts none at all; the end
   of the pause does. A server start the SP1 worker had begun just before a RISC Zero proof is
-  counted as the 8.5 GiB it grows to, and ended with its worker if the proof needs that memory.
-- **SP1 gives way and comes back.** SP1's own adaptation (above) drops to `2^27` or pauses when a
-  RISC Zero proof takes the memory. If it stays paused for a minute while SP1 jobs are waiting, and
-  ending the idle RISC Zero worker (or SP1's measuring workers) would give it enough to resume, the
-  miner ends them, at most once every 10 minutes ("recycled the idle risc0:metal:0 ... so it can
-  resume"). RISC Zero keeps the first claim: a RISC Zero proof ends an idle SP1 server whenever it
-  needs the memory.
+  counted as what it grows to (8.5 GiB at `2^27`, 9.5 GiB at `2^28`), and ended with its worker if
+  the proof needs that memory. SP1's adaptation does not judge the memory while a RISC Zero proof
+  runs (that proof's own use is passing), unless macOS reports critical memory pressure. A RISC
+  Zero worker the miner restarts right after a proof (fresh GPU state every so many proofs, or a
+  new memory tier) is restarted only while no SP1 proof holds the GPU; otherwise its next job does
+  it.
+- **SP1 gives way and comes back.** SP1's own adaptation (above) drops to `2^27` or pauses when the
+  memory it needs is taken. If it stays paused for a minute while SP1 jobs are waiting, and ending
+  the idle RISC Zero worker (or SP1's measuring workers) would give it enough to resume, the miner
+  ends them, at most once every 10 minutes ("recycled the idle risc0:metal:0 ... so it can resume",
+  also in the dashboard's log). RISC Zero keeps the first claim: a RISC Zero proof ends an idle SP1
+  server whenever it needs the memory.
+- **A job that reaches a paused SP1 worker** (it paused in the instant after the miner checked) is
+  refused by the worker and waits for memory, with no attempt spent; any other failure costs the
+  attempt as usual.
 
-Measured on an M5 Max (36 GB) with both real workers (`docs/metal-port-notes/SP1-ZS11.md`): a
-RISC Zero proof beside a prewarmed SP1 server that left too little memory (a memory hog took the
-rest) ended the SP1 group (9.3 GiB) and proved in 3.1-3.7 s; an SP1 Groth16 proof with too little
-memory beside the idle RISC Zero worker ended it and proved in 32.6-36.5 s; during a 20 s RISC Zero
-proof the SP1 group held 0.01 GiB, and its server came back after the proof.
+Measured on an M5 Max (36 GB) with both real workers (`docs/metal-port-notes/SP1-ZS11.md`, record
+runs `e4`, `e5`, `e8`): a RISC Zero proof beside a prewarmed SP1 server that left too little memory
+(a memory hog took the rest) ended the SP1 group (9.3 GiB) and proved in 3.3-3.7 s; an SP1 Groth16
+proof with too little memory beside the idle RISC Zero worker ended it and proved in 35.5-36.5 s;
+during a 20 s RISC Zero proof the SP1 group held 0.01 GiB, and its server came back after the proof.
 
 `tools/macos-smoke.sh --sp1` (with a proof) refuses to run while any zkminer process of yours runs
 (exit 10): stop `zkminer run` first.

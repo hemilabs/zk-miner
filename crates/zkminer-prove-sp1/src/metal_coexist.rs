@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use crate::sp1_metal_adapt::STATE_FILE_ENV;
 use crate::sp1_metal_coexist::{self as coexist, Kind, Marker, BUSY_FILE_ENV};
+use crate::sp1_metal_sizing::Setting;
 
 /// A background server start was deferred because the GPU was busy (see [`defer`]).
 static DEFERRED: AtomicBool = AtomicBool::new(false);
@@ -58,6 +59,44 @@ pub(crate) fn defer() {
 /// again).
 pub(crate) fn take_deferred() -> bool {
     DEFERRED.swap(false, Ordering::SeqCst)
+}
+
+/// What a prewarmed, idle server of `2^28` holds: 9.34 GiB measured in all three ZS11 record runs
+/// (e4, e5, e8: "SP1 group prewarmed, 9.34 GiB", M5 Max 36 GB), rounded up.
+const PREWARM_IDLE_BYTES_2P28: u64 = 9 * (1 << 30) + (1 << 29);
+
+/// The footprint a background server start of `setting` grows to, for its starting marker:
+/// `server_lifecycle::PREWARM_IDLE_BYTES` (8.5 GiB, ZS9's 24 GB-tier figure) for `2^27`,
+/// [`PREWARM_IDLE_BYTES_2P28`] for `2^28` (fix round 1: 8.5 GiB for both before, 0.9 GiB short).
+pub(crate) fn starting_bytes(setting: Setting) -> u64 {
+    match setting {
+        Setting::Pow27 => crate::server_lifecycle::PREWARM_IDLE_BYTES,
+        Setting::Pow28 => PREWARM_IDLE_BYTES_2P28,
+    }
+}
+
+/// Just before this worker refuses `Prove` `request_id` because it is paused for memory (fix round
+/// 1): the refused marker beside its state file, by which the dispatcher tells this refusal (free,
+/// no attempt spent) from a proof that ran and failed. Logged when it cannot be written (the
+/// dispatcher then spends the attempt, as for any failure).
+pub(crate) fn note_refused_while_paused(request_id: u64) {
+    let Some(state) = std::env::var_os(STATE_FILE_ENV) else {
+        return;
+    };
+    let path = coexist::refused_file(Path::new(&state));
+    let marker = Marker {
+        kind: Kind::Refused,
+        pid: std::process::id(),
+        at: coexist::now_unix().as_secs().max(1),
+        bytes: 0,
+        what: request_id.to_string(),
+    };
+    if let Err(e) = coexist::write(&path, &marker) {
+        tracing::warn!(
+            "SP1 Metal: could not write the refused marker {} ({e})",
+            path.display()
+        );
+    }
 }
 
 /// The starting marker of a background server start, removed when this is dropped (when the
@@ -173,6 +212,14 @@ mod tests {
         // An unwritable place: no marker and no guard, nothing else happens.
         assert!(Starting::at(d.join("absent").join("x.starting"), 1, "x").is_none());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A start of `2^28` is marked with its measured footprint, `2^27` with ZS9's.
+    #[test]
+    fn the_starting_marker_carries_the_settings_footprint() {
+        assert_eq!(starting_bytes(Setting::Pow27), 17 << 29, "8.5 GiB");
+        assert_eq!(starting_bytes(Setting::Pow28), 19 << 29, "9.5 GiB");
+        assert!(starting_bytes(Setting::Pow28) > 9 * (1 << 30) + 340 * (1 << 20));
     }
 
     #[test]

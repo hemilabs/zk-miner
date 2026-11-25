@@ -56,30 +56,42 @@ What was missing, found by reading the code and by the E2E below:
 | `docs/macos-beta.md`, `packaging/macos/README.md` | "RISC Zero and SP1 on the one GPU (ZS11)"; the kit README's SP1 block: stop `zkminer run` before the smoke test, the GPU is shared | — |
 
 No `Cargo.toml` / `Cargo.lock` change, no new crate, no clippy (or other lint) allow, no protocol
-change (the paused mapping reads the state file, not a new error kind), no `.github/workflows`
-change (the temporary CI skip lines are as they were).
+change (the paused mapping reads a marker file, not a new error kind), no `.github/workflows`
+change (the temporary CI skip lines are as they were). Fix round 1's changes are listed in "Fix
+round 1" below; the rules here describe the code after it.
 
 ### The rules
 
 - **SP1's charge on a Mac** (`expected_host_peak("sp1")` when the pool has an `sp1:metal:*` slot):
   at least ZS3's table figure of the whole group (server + helper + worker,
   `HostMemory::group_peak`) for the setting the worker runs (its ZS3d record), else the operator's
-  forced one, else the larger the working-set budget allows (`2^28` from 24 GiB; the budget is the
-  server's own rule, `working_set_budget`, on the slot's GPU figure): 22.0 GiB (`2^28`), 20.5 GiB
-  (`2^27`, 28 GiB budget), 19.25 GiB (`2^27`, 16 GiB). A paused worker is charged `2^27` (it resumes
-  there). Capped at RAM less the 3 GiB reserve (a forced setting on a Mac that can never fit is ZS3's
+  forced one, else `2^27` (the budget is the server's own rule, `working_set_budget`, on the slot's
+  GPU figure): 22.0 GiB (`2^28`), 20.5 GiB (`2^27`, 28 GiB budget), 19.25 GiB (`2^27`, 16 GiB). A
+  paused worker is charged `2^27` (it resumes there), and so is a slot with no live record (worker
+  down, recycled, or before its first server start; fix round 1: `2^28` before, which refused SP1
+  claims between about 23.5 and 25 GiB available, where `2^27` fits, with no worker up to write the
+  record that would lower the charge). A worker that then starts `2^28` does so by its own
+  start-time reading (ZS3) and records it. Capped at RAM less the 3 GiB reserve (a forced setting on a Mac that can never fit is ZS3's
   handshake decline, not a permanent dispatcher refusal). A stored figure below what the benchmark
   path can produce (it floors at the default) is a test's pin and is kept. The stored peak on a Mac
   is `max(live group high-water mark, that figure)`, no 16 GiB stand-in.
-- **Busy marker.** Written for a RISC Zero Metal slot's proof (after its host reservation), benchmark
-  and calibration (after the GPU guard), in a pool that has an SP1 Metal slot; removed by the guard's
-  drop on every path. The SP1 worker believes it only when its pid is the worker's parent and it is
+- **Busy marker.** Written for a RISC Zero Metal slot's proof, benchmark and calibration right after
+  the GPU guard (fix round 1 for the proof: it was written after the host reservation and
+  `ensure_alive` before, so a background SP1 start in between, e.g. while the RISC Zero worker was
+  respawned, was neither deferred nor counted), and for an early RISC Zero respawn after a proof
+  (which now holds the GPU guard too, see below), in a pool that has an SP1 Metal slot; removed by
+  the guard's drop on every path. The SP1 worker believes it only when its pid is the worker's parent and it is
   fresh. While it is there the worker starts no server in the background ("SP1 server prewarm (...)
   deferred: risc0:metal:0 holds the Apple GPU (6.0 GiB reserved)") and starts the deferred one from
   the idle tick (1 s) once it is gone.
 - **Starting marker.** From the start of a background server start to its end the worker keeps
-  `<state file>.starting` with `PREWARM_IDLE_BYTES` (8.5 GiB, ZS9's measured prewarm footprint
-  rounded up). For a proof of another backend the dispatcher takes what is still to come (8.5 GiB
+  `<state file>.starting` with the footprint of the largest setting the start may use
+  (`metal_tier::largest_start_setting`: the forced one, else `2^27` when the level caps it there or
+  the budget does not reach `2^28`, else `2^28`): 8.5 GiB for `2^27` (`PREWARM_IDLE_BYTES`, ZS9),
+  9.5 GiB for `2^28` (the 9.34 GiB of this item's record runs rounded up; fix round 1: 8.5 GiB for
+  both before). The worker writes it **before** it reads the busy marker and drops it when the GPU
+  is busy; the dispatcher writes the busy marker before it reads the starting markers (in
+  `reserve_host_memory`), so of a start and a RISC Zero dispatch at least one sees the other. For a proof of another backend the dispatcher takes what is still to come (8.5 GiB
   less the group's footprint now) off the free figure (`reserve_host_memory`, `make_host_room`, the
   claim gate) and adds it to that slot's recyclable holding (recycling the worker ends the start).
 - **Measure workers.** On a Mac every idle SP1 measure worker (`sp1:measure:<i>`, its group's
@@ -87,11 +99,15 @@ change (the temporary CI skip lines are as they were).
   worker is never a proof's warm sibling). `make_host_room`'s plan already skips holdings under 1 GiB,
   so a measure worker without its CPU prover is never recycled. The next measurement starts it again
   (`measure_slot` revives a down entry).
-- **A refusal while paused** (`prove_on_slot`, `Error` of kind `Internal` from an SP1 Metal slot whose
-  record now says paused, read from the state file with a live writer) becomes
-  `HostMemoryShortage { attempted: false }`: a free wait, as ZS3d's pre-dispatch check gives. The
-  dispatch itself checked the record first, so the pause began after it, which is what a refused
-  server start does (`start_refused` pauses). Never decided from the error's text.
+- **A refusal while paused** (`prove_on_slot`, `Error` of kind `Internal` from an SP1 Metal slot)
+  becomes `HostMemoryShortage { attempted: false }` (a free wait, as ZS3d's pre-dispatch check
+  gives) only when the worker's **refused marker** (`<state file>.refused`, kind `refused`) names
+  this request id and was written by the slot's worker (the pid the request went to); the
+  dispatcher consumes it. The worker writes it just before it sends a refusal of a `Prove` whose
+  server start was refused while paused or paused the adaptation (`metal_tier::refused_as_paused`;
+  never a decline). Fix round 1: decided by the state file's level before, which a pause written by
+  the worker's idle tick after a real failure's error was sent also matched (an attempt not spent
+  for a proof that ran). Never decided from the error's text.
 - **A pause kept by idle RISC Zero memory** (`make_room_for_paused_sp1`, called by the claim gate
   where it skips an SP1 job for the pause, and by a claimed SP1 job's dispatch that finds the pause):
   when the record has said paused for `SP1_PAUSED_RECLAIM_AFTER` = 60 s (the resume hold), nothing
@@ -101,6 +117,27 @@ change (the temporary CI skip lines are as they were).
   `SP1_PAUSED_RECLAIM_EVERY` = 600 s (the dwell). Not when they would not be enough (they would go
   for nothing). RISC Zero keeps the first claim: its proofs recycle an idle SP1 group whenever they
   need the memory, and SP1's adaptation gives way (ZS3d).
+
+## Fix round 1
+
+Review r1's findings and what was done (all macOS-only code; Linux and Windows unchanged, checked by
+the cross type-checks below):
+
+| # | Finding (severity) | Done |
+|---|---|---|
+| 1 | The RISC Zero proof's busy marker was written after the host reservation and `ensure_alive` (major, two reviewers): an SP1 background start in between (deferred retry, end of a pause, tier switch, a respawned worker's handshake prewarm) was neither deferred nor counted; the worker checked busy before writing its starting marker | `prove_on_slot` writes the marker right after the GPU guard (as `benchmark_slot` / `calibrate_slot_po2`), before `host_side_refusal`, the reservation and `ensure_alive`. The worker writes its starting marker first, then reads the busy marker and drops its own and defers when busy. Each side writes before it reads the other's, so at least one sees the other. Test `the_busy_marker_is_there_while_the_admitted_risc0_worker_respawns` (review r1's race test with a 2 s slow-starting RISC Zero mock): 0.00 s reserved without a marker, marker first seen 25-28 ms after `prove()` (it was 2.02 s / 2.05 s before); source-order test in `macos_zs11_tests`. Real workers: `r1-e9` phase A, the respawned SP1 worker's handshake prewarm came while the RISC Zero worker was being respawned for its proof and was deferred |
+| 2 | SP1 charged `2^28` (22 GiB) with no live record (major): claims refused between about 23.5 and 25 GiB available although `2^27` fits | no live record is charged `2^27` (`sp1_metal_floor_bytes`; unit test updated). `r1-e9` phase C: charged 20.50 GiB with the worker down (22.00 GiB in `e4`-`e8`) |
+| 3 | Starting marker 8.5 GiB for `2^28` too (minor, two reviewers) | `metal_coexist::starting_bytes(metal_tier::largest_start_setting())`: 9.5 GiB when the start may take `2^28` (9.34 GiB measured), 8.5 GiB for `2^27`; unit test |
+| 4 | A failed SP1 proof became a free wait whenever the record said paused when read (minor): a pause written after a real failure's error also matched | a **refused** marker (`<state>.refused`, kind `refused`, the request id), written by the worker just before it sends a refusal while paused (or a refusal that paused it; never a decline: `metal_tier::refused_as_paused`), and consumed by the dispatcher only for that request id and the worker pid the request went to. Mock tests: no marker -> error (also with a paused record written mid-proof), marker -> free wait and consumed, marker of another pid or another request -> error. Source test that the marker is written before the refusal is sent |
+| 5 | Rule 6 (paused SP1 recycles idle RISC Zero / measure workers) never ran with live workers (minor, two reviewers) | mock test `a_lasting_pause_recycles_the_idle_risc0_worker_once` (review r1's): live SP1 and RISC Zero mock children, a paused record 120 s old, the RISC Zero mock holding what this Mac has free beyond the need + 3 GiB (11.1-11.2 GiB): the first call recycles it ("recycled the idle risc0:metal:0 (10.9 GiB, 20.2 GiB available, 23.2 GiB needed for 2^27 with the margin)"), the second is rate-limited. Real workers: still not exercised (`r1-e9` phase D: SP1 did not pause under the hog); owner step 1 now asks for that log line |
+| 6 | `make_room_for_paused_sp1` ran inline in the async claim loop; its message was not in the TUI log (minor) | `run.rs`: run on `spawn_blocking`, one at a time (an `AtomicBool`), and its line goes to the TUI log at INFO (the pause note's neighbour). CLI tests pass; not exercised with a real claim loop |
+| 7 | SP1 paused for about a minute after each large RISC Zero proof (minor) | the ZS3d sampler does not judge a sample while a fresh busy marker of its dispatcher exists, unless the pressure is critical (heartbeat kept); source test. `r1-e9` phase A: no pause during the 20.2 s RISC Zero proof, the deferred prewarm started 0.3 s after it at `2^28` and the group was 9.35 GiB 5 s after the proof (`e5`/`e8`: paused, resumed at `2^27` 56-57 s later) |
+| 8 | The early RISC Zero respawn after a proof (count recycle, W7-M10 retier) brought up a worker without the GPU guard or a marker (minor, not analysed) | `respawn_early_in_background`: on a Mac with an SP1 Metal slot it takes the GPU guard (bounded `try_lock` after the slot, polled for at most 500 ms: the ended proof lets the guard go just after the slot) and the busy marker for the respawn; when another proof holds the GPU it is left to the next RISC Zero dispatch (whose `ensure_alive` respawns under the guard). Not covered: the respawned worker's M9 first-job prewarm that runs after the respawn returns (hand-off below). No test of this path (it needs `metal_respawn_early` and a pool registered as the engine's; reviewed by reading) |
+| 9 | Marker files never swept (minor) | `sp1_metal_state::sweep_dead_now`, at `discover_and_spawn` on a Mac: removes busy markers, SP1 state files, starting / refused markers and their temporaries of dispatcher pids that no longer exist (`kill(pid, 0)`), small regular files only; unit test. `r1-e9`: "removed 9 SP1 Metal state or marker file(s) left by dispatchers that no longer run" |
+| 10 | Marker temp file written with `fs::write` on a predictable name (minor) | `O_CREAT|O_EXCL`, mode 0600, a leftover of our own removed first (a symlink is removed, never followed); unit test with a planted symlink |
+| 11 | `tests/sp1_metal_coexistence.rs` failed under the default parallel runner (minor, two reviewers) | a process-wide serial guard in each test, state files removed at start; passes twice with plain `cargo test` (5/5) |
+| 12 | Record claims overstated; e4 listed as a phase-A pass; ranges differed; user docs said "never both hold" (minor) | phase table and Numbers now give the record runs' ranges only (`e4`, `e5`, `e8`), `e4`'s phase A after the proof marked as before the finding-6 fix; `e6`/`e7` separately; `docs/macos-beta.md` says what the code does: the idle one is ended when the two do not fit, both stay warm when they do |
+| 13 | A refused start at the moment of pausing logs at ERROR (minor) | still handed to ZS3d (its log rule); unchanged |
 
 ## Tests and gates (M5 Max 36 GB, macOS 27.2, memguard running)
 
@@ -124,6 +161,15 @@ sp1-native-bins,riscv-guest,x86_64-*}`, then the item's builds).
 | kit SP1 test | `gpu-run --light bash scripts/ci/test-macos-kit-sp1.sh <w10/rc2 kit> <bf7fa259a server> <this item's release worker>` (`kit-sp1.log`, `kit-sp1-final.log` after the README edit) | **45/45** (44 + the new 6e) |
 | smoke refusal by hand | `macos-smoke.sh --sp1` beside a stand-in `zkminer` (`scratch/sp1/W4/ZS11/smoke`) | exit 10, "zkminer processes of this user are running (85289 zkminer)"; with `--no-proof` the launch checks run as before |
 | real-worker E2E | below | pass (B, C, A); D not exercised |
+| **fix round 1:** prover lib | `gpu-run --light cargo test --offline --locked -p zkminer-prover --features testing --lib` (`logs/r1/unit-prover-lib.log`) | **383 pass**, 0 fail, 1 ignored (+2: the planted-symlink and sweep tests) |
+| fix round 1: coexistence, parallel | `gpu-run --light cargo test ... --test sp1_metal_coexistence -- --nocapture` (no `--test-threads`), twice (`logs/r1/coex-parallel-{1,2}.log`) | **5/5** both times |
+| fix round 1: prover integration | `... --tests --no-fail-fast -- --skip test_` (`logs/r1/unit-prover-all.log`) | every binary passes (`worker_lifecycle` 45, `orphan_reaping` 4, `sp1_metal_discovery` 3, `w12_rebase_resolutions` 6, `witness_dispatch` 3, ...) |
+| fix round 1: CLI | `cargo test -p zkminer-cli --bin zkminer` (`logs/r1/unit-cli-bin.log`) | **213 pass** |
+| fix round 1: SP1 worker, targeted | `gpu-run --light make -f Makefile.mac mac-test-sp1 SP1_TEST_ARGS="metal_coexist macos_zs metal_tier server_lifecycle"` (`logs/r1/unit-sp1-targeted.log`) | 72 pass, 1 fail (the known base defect `a_risc0_worker_group_is_counted`), 1 ignored; the 6 new tests pass |
+| fix round 1: clippy | prover + CLI `--tests` (`logs/r1/clippy-prover.log`): one finding on a new line (`question_mark` in `sp1_metal_state.rs`), fixed; every other site is a base line by `git blame`. Worker: `RUSTC_WORKSPACE_WRAPPER=clippy-driver make -f Makefile.mac mac-check-sp1` (`logs/r1/clippy-sp1.log`): the same 4 base sites | clean on this item's lines |
+| fix round 1: fmt | `rustfmt` on the new files, `tools/fmt_hunks.py` on the shared ones | clean |
+| fix round 1: Linux / Windows | `tools/xcheck.sh x86_64-unknown-linux-gnu -p zkminer-prover -p zkminer-prove-sp1 -p zkminer-cli --all-targets`, `x86_64-pc-windows-msvc -p zkminer-prover -p zkminer-prove-sp1 --lib --bins` (`logs/r1/xcheck-{linux,win}.log`) | rc 0 both; no warning on an uncommitted or ZS11 line |
+| fix round 1: real-worker E2E | `runs/r1-e9` (new release SP1 worker of this tree, sha256 in `runs/r1-e9/binaries.sha256`; RISC Zero worker and server as `e8`) | pass (B, C, A); D not exercised |
 
 ### The real-worker E2E (`tests/sp1_metal_coexistence_live.rs`)
 
@@ -135,16 +181,16 @@ Metal server of the W4 gate (`bf7fa259a`, Z0's merge); copies in `scratch/sp1/W4
 `.sp1/bin`), `ZKMINER_SP1_METAL=1`, fibonacci guests, the ZS12 hog (`tools/hog.py`, incompressible
 memory), `GPU_RUN_SP1_CEILING=0 gpu-run --huge --no-budget`, default ZS3d knobs. Runs `e1`-`e8` in
 `runs/`; `e1`-`e3` were the test's own bugs and finding 6 (below), `e4`, `e5`, `e8` are the record
-(`e6`, `e7` the same plus the first tries of D).
+(`e6`, `e7` the same plus the first tries of D; RISC Zero 3.1 s in B and SP1 32.6-36.5 s in C there). Fix round 1 adds `r1-e9`.
 
 | Phase | What | `e4` / `e5` / `e8` |
 |---|---|---|
-| start | SP1 prewarms after the handshake | group 8.27-9.34 GiB after 3.9 s |
-| **B** | a hog leaves 4.8-6.2 GiB free; a RISC Zero proof (6 GiB charged, its idle worker credited) does not fit beside the prewarmed SP1 group without recycling | claim gate **admits**; `risc0:metal:0: recycling sp1:metal:0's idle worker`; RISC Zero proved in **3.3-3.7 s**; SP1 pid -> 0, group 9.34 -> 0.00 GiB |
-| **C** | a hog of 5.0 GiB; an SP1 Groth16 proof, charged **22.00 GiB** (the new floor; 18 GiB before), does not fit beside the idle RISC Zero worker (2.27 GiB) | `sp1:metal:0: recycling risc0:metal:0's idle worker`; SP1 proof **proved** (356-byte seal) in **35.5-36.5 s**; RISC Zero pid -> 0 |
+| start | SP1 prewarms after the handshake (at `2^28`) | group 9.34 GiB after 3.9 s |
+| **B** | a hog leaves 4.8-6.2 GiB free; a RISC Zero proof (6 GiB charged, its idle worker credited) does not fit beside the prewarmed SP1 group without recycling | claim gate **admits**; `risc0:metal:0: recycling sp1:metal:0's idle worker`; RISC Zero proved in **3.3-3.7 s**; SP1 pid -> 0, group 9.34 -> 0.00 GiB (`r1-e9`: 2.5 s) |
+| **C** | a hog of 5.0 GiB; an SP1 Groth16 proof, charged **22.00 GiB** (the new floor; 18 GiB before), does not fit beside the idle RISC Zero worker (2.27 GiB) | `sp1:metal:0: recycling risc0:metal:0's idle worker`; SP1 proof **proved** (356-byte seal) in **35.5-36.2 s**; RISC Zero pid -> 0 (`r1-e9`: charged **20.50 GiB**, `2^27` with the worker down, fix round 1; proved in 36.0 s) |
 | **A** | a 20 s RISC Zero proof (fib 1.5M); during it the SP1 warm-up retires the server and asks for a new one at once; the respawned SP1 worker's handshake prewarm too | both starts **deferred** ("holds the Apple GPU (6.0 GiB reserved)"); SP1 group max **0.01 GiB** during the proof; no start during it; busy marker gone after it |
-| A, after | SP1's adaptation paused during the proof (2^28 no longer fitted beside RISC Zero's 11-12 GiB); the deferred start, 0.1 s after the proof (`e5`, `e8`: "not started: paused for memory; it starts when the pause ends") | pause ended (`paused -> 2^27`, 1 min hold) **56-57 s** after the proof; prewarm at 2^27 then, server up in 4.2 s |
-| **D** | a hog meant to pause SP1 while leaving it short by less than the idle RISC Zero worker holds (then `make_room_for_paused_sp1` every 5 s) | **not exercised**: at those hog sizes SP1 did not pause (`e6`-`e8`); the rule is covered by `plan_paused_sp1_reclaim`'s unit test and the no-pause test |
+| A, after | `e5`, `e8`: SP1's adaptation paused during the proof (2^28 no longer fitted beside RISC Zero's 11-12 GiB); the deferred start, 0.1 s after the proof ("not started: paused for memory; it starts when the pause ends"). `e4` predates the finding-6 fix: SP1 was never prewarmed again in the 151 s after the proof (not a pass of this line) | `e5`, `e8`: pause ended (`paused -> 2^27`, 1 min hold) **56-57 s** after the proof; prewarm at 2^27 then, server up in 4.2 s. **`r1-e9`** (fix round 1, the sampler does not judge samples during RISC Zero work): no pause; the deferred prewarm started 0.3 s after the proof at `2^28`; group 9.35 GiB 5 s after it |
+| **D** | a hog meant to pause SP1 while leaving it short by less than the idle RISC Zero worker holds (then `make_room_for_paused_sp1` every 5 s) | **not exercised**: at those hog sizes SP1 did not pause (`e6`-`e8`, `r1-e9`); the rule is covered by `plan_paused_sp1_reclaim`'s unit test, the no-pause test and (fix round 1) the live-mock test `a_lasting_pause_recycles_the_idle_risc0_worker_once` |
 
 No proof failed or was interrupted, no server was left after a run (`pgrep` empty), memguard took no
 action.
@@ -163,38 +209,55 @@ start logged at ERROR ("SP1 Metal: not starting the server", hand-off below).
   one follows the proof (or the pause's end); the busy marker lives exactly as long as the RISC Zero
   work; the respawned SP1 worker and the dispatcher agree on the files.
 - **Verified with mock workers:** the busy marker on success and on a crashed proof, none for an SP1
-  proof; an `Internal` refusal after the worker's record turned paused is a free wait, and stays an
-  error without a record or with a dead writer's; a measure worker holding 4 GiB is a recyclable
+  proof; (before fix round 1) an `Internal` refusal after the worker's record turned paused is a
+  free wait, and stays an error without a record or with a dead writer's (now: see the refused
+  marker below); a measure worker holding 4 GiB is a recyclable
   holding for either backend and `make_host_room` recycles it.
+- **Verified with mock workers (fix round 1):** the busy marker from the start of a RISC Zero dispatch
+  whose worker respawns (2 s); the refused marker's mapping (only for its request and worker); the
+  paused-SP1 recycle with live mock children, and its rate limit.
 - **Unit-level only:** the starting marker's effect on admission (`a_server_start_under_way_is_counted_for_risc0_only`;
-  in the E2E the starts were deferred instead, none overlapped a dispatch); the paused-SP1 recycle
-  (`plan_paused_sp1_reclaim`; phase D did not pause SP1); the floor's setting rule (records,
-  forced, budgets).
-- **Assumed:** `PREWARM_IDLE_BYTES` (8.5 GiB) for a `2^28` prewarm (ZS9: not measured; this run's
-  2^28 prewarms held 9.34 GiB, so a start under way at 2^28 is undercounted by up to 0.9 GiB);
+  in the E2E the starts were deferred instead, none overlapped a dispatch); the floor's setting
+  rule (records, forced, budgets); the sweep; the planted-symlink refusal. The early RISC Zero
+  respawn under the GPU guard and the claim loop's off-thread recycle were reviewed by reading only.
+- **Assumed:** the starting marker's 9.5 GiB for a `2^28` start (9.34-9.35 GiB in the four record
+  runs, one Mac) and 8.5 GiB for `2^27` (ZS9); with no live record the dispatcher charges `2^27`
+  while a respawned worker may inherit its predecessor's `2^28` level and start it when its own
+  reading says it fits (`r1-e9` C: charged 20.50 GiB, the server started at `2^28`): the worker's
+  start-time rule is what guards that start, the charge only decides recycling and claims;
   the dispatcher's free figure (free + file-backed + purgeable) and the worker's (free + inactive)
   differ by a GiB or two in either direction, so the paused-SP1 recycle can end a pause a little
   early or late; other Macs, a 24 GB Mac with both backends, real claims.
 
 ## Numbers (measured; all on this M5 Max)
 
-- RISC Zero proof beside a prewarmed SP1 group it did not fit beside: 3.1-3.7 s (`e4`-`e8`), SP1
-  group 8.27-9.34 GiB ended; the 1.6-5.7 s `wait_for_reclaim` after a recycle is inside those times.
-- SP1 Groth16 fibonacci beside an idle RISC Zero worker it did not fit beside: 32.6-36.5 s including
-  the respawn, prewarm and key setup.
-- SP1 group during a 20.2 s RISC Zero fib(1.5M) proof after a warm-up: max 0.01 GiB (`e4`-`e8`);
+Record runs `e4`, `e5`, `e8` (before fix round 1) and `r1-e9` (after it), stated separately:
+
+- RISC Zero proof beside a prewarmed SP1 group it did not fit beside: 3.3-3.7 s (`e4`, `e5`, `e8`),
+  2.5 s (`r1-e9`); SP1 group 9.34-9.35 GiB ended; the 1.6-5.7 s `wait_for_reclaim` after a recycle
+  is inside those times. (`e6`, `e7`: 3.1 s.)
+- SP1 Groth16 fibonacci beside an idle RISC Zero worker it did not fit beside: 35.5-36.2 s (`e4`,
+  `e5`, `e8`), 36.0 s (`r1-e9`), including the respawn, prewarm and key setup. (`e6`, `e7`: 36.5 s,
+  32.6 s.)
+- SP1 group during a 20.2-20.3 s RISC Zero fib(1.5M) proof after a warm-up: max 0.01 GiB (all runs);
   RISC Zero's group 11.9 GiB during fib(3M) (`e1`, ZS3d's sample line).
-- From the RISC Zero proof's end to SP1's resume at 2^27: 56-57 s (the 60 s resume hold counted from
-  the first fitting sample); then the prewarm, 4.2 s.
+- From the RISC Zero proof's end to SP1's next prewarm: 56-57 s at `2^27` after a pause (`e5`,
+  `e8`); 0.3 s at `2^28`, no pause (`r1-e9`, fix round 1); then the start, about 4 s.
+- Prewarm footprint at `2^28`: 9.34-9.35 GiB (`e4`, `e5`, `e8`, `r1-e9`).
+- Busy marker on a dispatch whose RISC Zero worker respawns for 2 s (mock): first seen 25-28 ms after
+  `prove()`, 0.00 s reserved without it (2.05 s and 2.02 s before the fix, review r1).
 
 ## Owner steps (owner hardware)
 
 1. **24 GB Mac, both backends, real `zkminer run` with claims** (ZS10's RC check): watch for
    "recycling sp1:metal:0's idle worker", "recycling risc0:metal:0's idle worker", "SP1 server
-   prewarm (...) deferred" and "recycled the idle ... so it can resume" in the log; no proof should
-   fail for memory and the Mac should not swap.
-2. **36 / 48 GB Macs:** the same; note how long SP1 stays paused after RISC Zero proofs (here about a
-   minute after each one that took 11-12 GiB).
+   prewarm (...) deferred" in the log, and **watch explicitly for "recycled the idle ... so it can
+   resume"** (the paused-SP1 recycle, rule 6, which has run with mock workers only; it also appears
+   in the dashboard's log): note when it came, what it recycled, and whether SP1 resumed after it;
+   no proof should fail for memory and the Mac should not swap.
+2. **36 / 48 GB Macs:** the same; note whether SP1 pauses around RISC Zero proofs (after fix round
+   1 it no longer did here: samples during RISC Zero work are not judged unless the pressure is
+   critical).
 3. **Decide** whether SP1's charge on a Mac should be the table figure (this item) or the benchmark's
    doubled figure when that is larger (kept: the larger wins), and whether the 10-minute rate limit
    of the paused-SP1 recycle suits a miner that takes both kinds of jobs.
@@ -205,7 +268,7 @@ start logged at ERROR ("SP1 Metal: not starting the server", hand-off below).
 |---|---|---|
 | ZS2 | the idle reclaim reads the group (`anon_memory_of_pid`) | confirmed (E2E B: the 9.34 GiB group was the holding) |
 | ZS3 r2 #11, ZS3 notes | measure pool (2 x 7 GiB) blocks SP1 starts; charge or recycle the measure workers | recyclable for proofs of either backend and for a paused SP1 (mock-tested) |
-| ZS3, ZS3d, ZS4 | transient start refusal / refusal while paused reaches the job as `Internal` | free `HostMemoryShortage` when the record says paused (mock-tested) |
+| ZS3, ZS3d, ZS4 | transient start refusal / refusal while paused reaches the job as `Internal` | free `HostMemoryShortage` when the worker's refused marker names the request (fix round 1; the record's level before; mock-tested) |
 | ZS3, ZS4 | `Execute`'s untyped "cycle measurement failed" for a host shortage | nothing to map now: since ZS3 r2 the worker no longer refuses `Execute` for memory (it ends its server first), and on a Mac `Execute` goes to the measure workers, which do not refuse for memory. Left as is |
 | ZS3, ZS4, ZS12 | the claim-time SP1 floor is Linux's 18 GiB; the stored Mac peak double-counts the helper | the Mac floor from the table; no stand-in on a Mac |
 | ZS3 | the dispatcher's macOS free figure is not Mach's free + inactive | kept (the ledger's figure); documented where it matters (the paused recycle) |
@@ -222,10 +285,15 @@ start logged at ERROR ("SP1 Metal: not starting the server", hand-off below).
 - **ZS10 (RC):** owner step 1; the claim loop's call (`run.rs`) is wired but only the pool side
   ran here. Run `tests/sp1_metal_coexistence_live.rs` on each test Mac (command in its header; set
   `ZKMINER_TEST_RISC0_FIB_N` for a longer phase A).
-- **ZS3d / owner (the resume line after RISC Zero proofs):** on this Mac SP1 pauses during a RISC Zero
-  proof of 11-12 GiB and resumes about a minute after it; with jobs of both kinds back to back SP1
-  takes jobs only in the gaps. Whether that is the wanted share is the owner's (ZS3d's knobs, or this
-  item's recycle constants).
+- **ZS3d (fix round 1 touched its sampler):** `adapt_sample` skips judging a sample while the
+  dispatcher's busy marker is fresh (unless the pressure is critical), so SP1 no longer pauses for a
+  RISC Zero proof's transient and does not wait out the resume hold after it. ZS3d to confirm this
+  suits its rules (an external hog that appears during a RISC Zero proof is now judged only after
+  that proof).
+- **RISC Zero respawn (M9 first-job prewarm):** the early respawn after a RISC Zero proof now holds the
+  GPU guard and the busy marker while the worker is respawned, and is skipped while an SP1 proof
+  holds the GPU; a first-job prewarm the respawned RISC Zero worker runs after its handshake is not
+  covered by either (it outlives the respawn call). The RISC Zero side's (W7/M9) to mark or bound.
 - **ZS3d (log level):** a server start refused at the moment the level drops to paused logs
   "SP1 Metal: not starting the server" at ERROR (`e2`); refusals while already paused are INFO. With
   `paused_now` a background start no longer reaches that path, but a `Prove` can.
@@ -234,8 +302,8 @@ start logged at ERROR ("SP1 Metal: not starting the server", hand-off below).
   it. The analogue of this item's SP1 floor for RISC Zero would be `metal_sizing`'s.
 - **ZS3 (base defect, still open):** `metal_tier::tests::a_risc0_worker_group_is_counted` fails in the
   release build `mac-test-sp1` uses (ZS4's hand-off).
-- **Starting marker bytes:** if ZS9 measures a 2^28 prewarm (9.34 GiB here), raise
-  `PREWARM_IDLE_BYTES` or pass the setting's own figure.
+- **Starting marker bytes:** done in fix round 1 (9.5 GiB for a `2^28` start); ZS9 may replace the
+  figure with one measured on more Macs.
 
 ## Shared files (for the merge)
 
@@ -248,6 +316,14 @@ All additive:
   `backend_fits_for_claim`; `idle_host_holdings_except` (the Mac extension at its end); the busy
   marker in four functions; the paused mapping and the reclaim call in `prove_on_slot`; the
   `BUSY_FILE_ENV` insert in `gpu_env`'s macOS SP1 block; two test hooks; one test module at the end.
+- Fix round 1, also additive: `dispatcher.rs` (the busy marker moved up in `prove_on_slot`, the
+  `worker_pid` capture and refused-marker call in its `Error` arm, the floor's `None` arm,
+  `EARLY_RESPAWN_GPU_POLL` and the guard in `respawn_early_in_background`, the sweep at the top of
+  `discover_and_spawn`), `sp1_metal_state.rs` (`sweep_dead`, `sweep_dead_now`, a test),
+  `sp1_metal_coexist.rs` (`Kind::Refused`, `refused_file`, the exclusive temp file), `mock_worker.rs`
+  (`MOCK_REFUSED_FILE`), `run.rs` (the off-thread recycle block), the worker's `main.rs`
+  (`start_prewarm` order, the refused marker), `metal_tier.rs` (`largest_start_setting`,
+  `refused_as_paused`, the sampler skip), `metal_coexist.rs`, `docs/macos-beta.md`.
 - `crates/zkminer-prover/src/lib.rs`: one `pub mod` line.
 - `crates/zkminer-prover/src/sp1_metal_state.rs`: three functions and one test.
 - `crates/zkminer-prover/src/bin/mock_worker.rs`: two knobs.

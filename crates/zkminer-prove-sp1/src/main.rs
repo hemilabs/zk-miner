@@ -1126,10 +1126,19 @@ fn start_prewarm(
         );
         return;
     }
+    // ZS11: the memory this start is about to take (the footprint of the largest setting it may
+    // start with), for a RISC Zero proof the dispatcher admits before it has: kept until the start
+    // has ended. Written BEFORE the busy marker is read (fix round 1): the dispatcher writes its
+    // busy marker before it reads this one, so of the two at least one sees the other.
+    let starting = metal_coexist::Starting::begin(
+        metal_coexist::starting_bytes(metal_tier::largest_start_setting()),
+        when,
+    );
     // ZS11: not while RISC Zero work holds the Apple GPU (the dispatcher's busy marker): that work
     // was admitted with the memory this server would take. Deferred to the idle loop, which starts
-    // it once the GPU is free (`prewarm_if_deferred`).
+    // it once the GPU is free (`prewarm_if_deferred`); the starting marker goes with `starting`.
     if let Some(busy) = metal_coexist::gpu_busy() {
+        drop(starting);
         metal_coexist::defer();
         tracing::info!(
             "SP1 server prewarm ({when}) deferred: {busy}; it starts when that work has ended"
@@ -1143,10 +1152,6 @@ fn start_prewarm(
                  available)",
                 available as f64 / (1u64 << 30) as f64
             );
-            // ZS11: the memory this start is about to take, for a RISC Zero proof the dispatcher
-            // admits before it has: kept until the start has ended.
-            let starting =
-                metal_coexist::Starting::begin(server_lifecycle::PREWARM_IDLE_BYTES, when);
             prewarm.start(
                 move |given_up| {
                     let _starting = starting;
@@ -3275,6 +3280,14 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                         // A DECLINE, answered on the protocol, rather than a panic the dispatcher can
                         // only read as "the worker vanished". See `build_prover`.
                         log_server_refusal(&message);
+                        // macOS (ZS11, fix round 1): a refusal while the adaptation is paused (it
+                        // was, or this very start's refusal paused it; not a decline) is marked for
+                        // the dispatcher before it is sent, so it is a free wait there. Told by this
+                        // worker's own state, not by the message's text alone.
+                        #[cfg(target_os = "macos")]
+                        if metal_tier::refused_as_paused(&message) {
+                            metal_coexist::note_refused_while_paused(request_id);
+                        }
                         let resp = WorkerResponse::Error {
                             request_id,
                             kind: ErrorKind::Internal,
@@ -5089,6 +5102,20 @@ mod macos_zs11_tests {
         let busy = f.split_once("metal_coexist::gpu_busy()").unwrap().1;
         let busy = &busy[..busy.find("return;").unwrap()];
         assert!(busy.contains("metal_coexist::defer()"), "{busy}");
+        assert!(busy.contains("drop(starting)"), "{busy}");
+        // Fix round 1: the starting marker is written before the busy marker is read (each side
+        // writes its own before it reads the other's), and after the pause check.
+        assert!(before(
+            f,
+            "metal_coexist::Starting::begin(",
+            "metal_coexist::gpu_busy()"
+        ));
+        assert!(before(
+            f,
+            "metal_tier::paused_now()",
+            "metal_coexist::Starting::begin("
+        ));
+        assert!(f.contains("metal_coexist::starting_bytes(metal_tier::largest_start_setting())"));
         assert!(before(
             f,
             "metal_coexist::Starting::begin(",
@@ -5099,6 +5126,26 @@ mod macos_zs11_tests {
             start,
             "let _starting = starting;",
             "prewarm_server("
+        ));
+    }
+
+    /// Fix round 1: a `Prove` refused while paused is marked for the dispatcher before the refusal
+    /// is sent (the dispatcher's free wait needs the marker for this request).
+    #[test]
+    fn a_refusal_while_paused_is_marked_before_it_is_sent() {
+        let lp = body_of(include_str!("main.rs"), "run_worker_loop");
+        let prove = lp.split_once("WorkerCommand::Prove {").unwrap().1;
+        let refusal = prove.split_once("Err(message) => {").unwrap().1;
+        let refusal = &refusal[..refusal.find("continue;").unwrap()];
+        assert!(before(
+            refusal,
+            "metal_tier::refused_as_paused(&message)",
+            "metal_coexist::note_refused_while_paused(request_id)"
+        ));
+        assert!(before(
+            refusal,
+            "metal_coexist::note_refused_while_paused(request_id)",
+            "write_message(&mut stdout, &resp)"
         ));
     }
 

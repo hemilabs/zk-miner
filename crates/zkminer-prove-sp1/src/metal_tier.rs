@@ -1052,6 +1052,15 @@ pub(crate) fn is_paused_refusal(message: &str) -> bool {
     message.contains(PAUSED_MARK)
 }
 
+/// Whether a server-start refusal `message` (from [`choose_for_server_start`]) leaves this worker
+/// paused for memory (ZS11, fix round 1): refused as paused, or a transient refusal that paused the
+/// adaptation (`apply_level`); never a decline. The SP1 worker then marks the refused `Prove` for
+/// the dispatcher (`metal_coexist::note_refused_while_paused`).
+pub(crate) fn refused_as_paused(message: &str) -> bool {
+    !message.starts_with(zkminer_prover_protocol::types::WORKER_DECLINED)
+        && (is_paused_refusal(message) || paused_now())
+}
+
 /// [`choose_for_server_start`]'s decision under the adaptation's level (pure apart from the
 /// state): a start the rule chose is capped at the level, refused while paused, and recorded; a
 /// transient refusal pauses. Forced starts pass unchanged (the adaptation is off then).
@@ -1337,8 +1346,26 @@ fn sampler(every: Duration) {
 /// One sample: read the Mac, feed the adapter, log and record a change, and rewrite the state
 /// file at least every `HEARTBEAT`.
 fn adapt_sample(pressure: Pressure) {
+    // ZS11 (fix round 1): while RISC Zero work holds the Apple GPU (the dispatcher's busy marker)
+    // the reading carries that work's transient (11-12 GiB for a large RISC Zero proof), which the
+    // dispatcher admitted beside what this worker holds; judged, it paused SP1 at every such proof
+    // and the resume hold kept it paused for a minute after (e8). So such a sample is not judged,
+    // except under critical pressure (the Mac is short whoever holds the memory). The heartbeat
+    // still keeps the record fresh.
+    let risc0_busy = pressure != Pressure::Critical && crate::metal_coexist::gpu_busy().is_some();
     let mut st = state();
     if st.adapter.is_none() {
+        return;
+    }
+    if risc0_busy {
+        let at = clock();
+        tracing::debug!("SP1 Metal adaptation sample skipped: RISC Zero work holds the Apple GPU");
+        if st
+            .written_at
+            .is_none_or(|w| at.saturating_sub(w) >= adapt::HEARTBEAT)
+        {
+            write_record(&mut st, at);
+        }
         return;
     }
     let memory = read_host_memory();
@@ -1429,6 +1456,23 @@ const FREED_STEP: u64 = 64 << 20;
 /// would stay pending, giving nothing, and that prewarm would never come.
 pub(crate) fn paused_now() -> bool {
     state().adapter.as_ref().and_then(Adapter::level) == Some(Level::Paused)
+}
+
+/// The largest setting a server started now may use (ZS11's starting marker,
+/// `metal_coexist::starting_bytes`): the operator's forced one, else `2^27` when the adaptation's
+/// level caps the start there ([`choose_for_server_start`] applies it) or the working-set budget
+/// does not reach `2^28`, else `2^28`. An upper bound: the start's own choice may still take `2^27`.
+pub(crate) fn largest_start_setting() -> Setting {
+    if let Ok(Some(forced)) = Setting::from_operator(operator_setting().as_deref()) {
+        return forced;
+    }
+    if state().adapter.as_ref().and_then(Adapter::level) == Some(Level::Run(Setting::Pow27)) {
+        return Setting::Pow27;
+    }
+    match working_set() {
+        Some(ws) if ws >= Setting::Pow28.min_working_set() => Setting::Pow28,
+        _ => Setting::Pow27,
+    }
 }
 
 /// What the worker loop does between jobs for the adaptation ([`between_jobs`]).
@@ -2250,6 +2294,39 @@ mod tests {
         assert!(!body("apply_level").contains("now_unix()"));
         // The wall clock only for the record's Unix times.
         assert!(body("write_record").contains("adapter.record(at, now_unix(),"));
+    }
+
+    /// ZS11 fix round 1: a refusal as paused is marked for the dispatcher, a decline never.
+    #[test]
+    fn a_refusal_as_paused_is_never_a_decline() {
+        let paused = paused_message("test");
+        assert!(refused_as_paused(&paused));
+        let declined = format!(
+            "{}: {paused}",
+            zkminer_prover_protocol::types::WORKER_DECLINED
+        );
+        assert!(!refused_as_paused(&declined));
+    }
+
+    /// ZS11 fix round 1: a sample while RISC Zero holds the Apple GPU is not judged (unless the
+    /// pressure is critical), and the busy marker is read before the state lock is taken.
+    #[test]
+    fn a_sample_during_risc0_work_is_not_judged() {
+        let src = include_str!("metal_tier.rs");
+        let f = src.split_once("\nfn adapt_sample(").unwrap().1;
+        let f = &f[..f.find("\n}\n").unwrap()];
+        let busy = f
+            .find("crate::metal_coexist::gpu_busy()")
+            .expect("reads the marker");
+        assert!(busy < f.find("let mut st = state();").unwrap());
+        assert!(f[..busy].contains("pressure != Pressure::Critical"));
+        let skip = f.find("if risc0_busy {").unwrap();
+        assert!(skip < f.find("a.observe(&sample)").unwrap());
+        assert!(f[skip..]
+            .split_once("return;")
+            .unwrap()
+            .0
+            .contains("write_record("));
     }
 
     /// A proof marks the samples busy for exactly as long as it runs.

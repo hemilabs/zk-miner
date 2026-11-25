@@ -7022,8 +7022,32 @@ async fn miner_brain(
                             }
                             if sp1_pause.is_some() {
                                 // ZS11: an SP1 job waits; idle RISC Zero memory that keeps the
-                                // pause is given back (rate-limited, logged; no-op off macOS).
-                                let _ = pool.make_room_for_paused_sp1();
+                                // pause is given back (rate-limited; no-op off macOS). Off this
+                                // loop (fix round 1): a recycle waits up to 5 s per worker it
+                                // ends, which must not stall the claim loop; one at a time, and
+                                // what it did goes to the TUI log as the pause note does.
+                                #[cfg(target_os = "macos")]
+                                {
+                                    static RECLAIMING: std::sync::atomic::AtomicBool =
+                                        std::sync::atomic::AtomicBool::new(false);
+                                    use std::sync::atomic::Ordering;
+                                    if !RECLAIMING.swap(true, Ordering::AcqRel) {
+                                        let state = state.clone();
+                                        let runtime = tokio::runtime::Handle::current();
+                                        tokio::task::spawn_blocking(move || {
+                                            let done = pool.make_room_for_paused_sp1();
+                                            RECLAIMING.store(false, Ordering::Release);
+                                            if let Some(line) = done {
+                                                runtime.spawn(async move {
+                                                    state
+                                                        .write()
+                                                        .await
+                                                        .add_log(LogLevel::Info, line);
+                                                });
+                                            }
+                                        });
+                                    }
+                                }
                                 continue;
                             }
                             if !pool.backend_fits_for_claim(

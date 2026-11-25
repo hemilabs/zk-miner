@@ -40,6 +40,9 @@ const MAGIC: &str = "zkminer-metal-coexist/1";
 /// The starting marker's file name: the SP1 worker's state file name plus this.
 const STARTING_SUFFIX: &str = ".starting";
 
+/// The refused marker's file name: the SP1 worker's state file name plus this.
+const REFUSED_SUFFIX: &str = ".refused";
+
 /// A busy marker older than this is not believed. The dispatcher removes it when the RISC Zero work
 /// ends (the marker's guard is dropped on every path); this only bounds what a dispatcher killed
 /// before it could remove it leaves behind, beyond the parent check below. Longer than the longest
@@ -50,6 +53,10 @@ pub const BUSY_STALE_AFTER: Duration = Duration::from_secs(4 * 3600);
 /// and 20-31.5 s with a cold shader cache (ZS9, V8), and the worker removes the marker when it ends.
 pub const STARTING_STALE_AFTER: Duration = Duration::from_secs(180);
 
+/// A refused marker older than this is not believed: the dispatcher reads it as soon as the
+/// refusal it goes with arrives (the worker writes it just before it sends that refusal).
+pub const REFUSED_STALE_AFTER: Duration = Duration::from_secs(600);
+
 /// Which marker a line is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -59,6 +66,11 @@ pub enum Kind {
     /// Written by the SP1 worker while it starts a server in the background. `pid` is the worker's;
     /// `bytes` the footprint the started server grows to; `what` why it starts.
     Starting,
+    /// Written by the SP1 worker just before it refuses a `Prove` because it is paused for memory
+    /// (fix round 1). `pid` is the worker's; `bytes` 0; `what` the refused request's id. The
+    /// dispatcher turns that refusal into a free wait for memory only with this marker, so a proof
+    /// that ran and failed is never mistaken for one (a pause written after its error was sent).
+    Refused,
 }
 
 impl Kind {
@@ -66,6 +78,7 @@ impl Kind {
         match self {
             Kind::Busy => "busy",
             Kind::Starting => "starting",
+            Kind::Refused => "refused",
         }
     }
 
@@ -73,6 +86,7 @@ impl Kind {
         match name {
             "busy" => Some(Kind::Busy),
             "starting" => Some(Kind::Starting),
+            "refused" => Some(Kind::Refused),
             _ => None,
         }
     }
@@ -81,6 +95,7 @@ impl Kind {
         match self {
             Kind::Busy => BUSY_STALE_AFTER,
             Kind::Starting => STARTING_STALE_AFTER,
+            Kind::Refused => REFUSED_STALE_AFTER,
         }
     }
 }
@@ -158,6 +173,13 @@ pub fn starting_file(state_file: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The SP1 worker's refused marker, beside its ZS3d state file.
+pub fn refused_file(state_file: &Path) -> PathBuf {
+    let mut name = state_file.as_os_str().to_os_string();
+    name.push(REFUSED_SUFFIX);
+    PathBuf::from(name)
+}
+
 /// Unix time now (0 if the clock is before 1970).
 pub fn now_unix() -> Duration {
     std::time::SystemTime::now()
@@ -167,14 +189,31 @@ pub fn now_unix() -> Duration {
 
 /// Replace `path` with `marker` whole: written to a temporary file beside it, then renamed, so a
 /// reader sees the old line or the new one, never part of one.
+///
+/// The temporary file is created new (`O_CREAT | O_EXCL`, owner-only on Unix), never opened through
+/// whatever already has its name: `O_EXCL` does not follow a symlink, so one planted at that
+/// predictable name in a shared temporary directory (`/tmp`, when `TMPDIR` is unset) makes the
+/// write fail instead of writing through it (fix round 1). A leftover of our own (a crash between
+/// the write and the rename) is removed first; removing a symlink removes the link only. The rename
+/// replaces `path` itself, a symlink there included, without following it.
 pub fn write(path: &Path, marker: &Marker) -> std::io::Result<()> {
+    use std::io::Write as _;
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(format!(".{}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, marker.to_line())?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    let _ = std::fs::remove_file(&tmp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = options
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(marker.to_line().as_bytes()));
+    written
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 /// The marker in `path` if it is one of `kind` and fresh at `now`; `None` for no file, another
@@ -204,7 +243,7 @@ mod tests {
 
     #[test]
     fn a_marker_reads_back_and_nothing_else_parses() {
-        for kind in [Kind::Busy, Kind::Starting] {
+        for kind in [Kind::Busy, Kind::Starting, Kind::Refused] {
             let m = marker(kind, 1_000_000);
             assert_eq!(Marker::parse(&m.to_line()), Some(m.clone()));
         }
@@ -288,6 +327,32 @@ mod tests {
             std::os::unix::fs::symlink(&real, &path).unwrap();
             assert_eq!(read(&path, Kind::Busy, now), None);
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Fix round 1: the temporary file is never written through a symlink planted at its name.
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_is_never_written_through_a_planted_symlink() {
+        let dir = std::env::temp_dir().join(format!("zkminer-zs11-plant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "keep\n").unwrap();
+        let path = dir.join("zkminer-metal-busy-7-metal_0.marker");
+        let tmp = dir.join(format!(
+            "zkminer-metal-busy-7-metal_0.marker.{}.tmp",
+            std::process::id()
+        ));
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        let now = now_unix();
+        write(&path, &marker(Kind::Busy, now.as_secs())).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\n");
+        assert!(read(&path, Kind::Busy, now).is_some());
+        assert!(
+            std::fs::symlink_metadata(&tmp).is_err(),
+            "no temporary left"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
