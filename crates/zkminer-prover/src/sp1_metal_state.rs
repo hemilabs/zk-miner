@@ -30,6 +30,26 @@ fn prefix(dispatcher_pid: u32) -> String {
     format!("zkminer-sp1-metal-{dispatcher_pid}-")
 }
 
+/// The `slot` part of [`state_file`]'s name for a dispatcher slot key (`sp1:metal:0` ->
+/// `metal-0`), as `gpu_env` names it when it spawns the worker; `None` for a key without a GPU tag.
+pub fn slot_of_key(key: &str) -> Option<String> {
+    let mut parts = key.splitn(3, ':');
+    let _backend = parts.next()?;
+    let gpu_tag = parts.next()?;
+    Some(format!("{gpu_tag}-{}", parts.next().unwrap_or("x")))
+}
+
+/// SP1 Metal port ZS11: the busy marker of GPU `gpu` (`metal-0`) of the dispatcher
+/// `dispatcher_pid` (`crate::sp1_metal_coexist`). Not a `*.state` file, so [`paused`] never reads
+/// it as a worker's record.
+pub fn busy_file(dir: &Path, dispatcher_pid: u32, gpu: &str) -> PathBuf {
+    let gpu: String = gpu
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    dir.join(format!("zkminer-metal-busy-{dispatcher_pid}-{gpu}.marker"))
+}
+
 /// Why an SP1 worker of `dispatcher_pid` is paused, if a fresh record in `dir` says one is (at
 /// `now`, Unix time).
 pub fn paused(dir: &Path, dispatcher_pid: u32, now: Duration) -> Option<String> {
@@ -57,6 +77,18 @@ pub fn paused(dir: &Path, dispatcher_pid: u32, now: Duration) -> Option<String> 
         }
     }
     None
+}
+
+/// SP1 Metal port ZS11: the record in the state file `path` (one slot's), if it is fresh at `now`
+/// (Unix time) and its writer is a live worker of this dispatcher. Fails open like [`paused`]:
+/// `None` means "not known".
+pub fn record_in(path: &Path, now: Duration) -> Option<Record> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let r = Record::parse(&std::fs::read_to_string(path).ok()?)?;
+    (r.is_fresh(now) && alive(r.pid)).then_some(r)
 }
 
 /// Whether the record's writer `pid` is a live worker of this dispatcher. On macOS (where the
@@ -93,6 +125,92 @@ pub fn paused_now() -> Option<String> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?;
     paused(&std::env::temp_dir(), std::process::id(), now)
+}
+
+/// SP1 Metal port ZS11, fix round 1: remove what dispatchers that are gone left in `dir`: their
+/// busy markers (`zkminer-metal-busy-<pid>-*.marker`), their SP1 workers' state files
+/// (`zkminer-sp1-metal-<pid>-*.state`), starting and refused markers (`*.state.starting`,
+/// `*.state.refused`), and the
+/// temporary files of either (`*.tmp`), for every `<pid>` that `alive` says is not running. Each
+/// reader ignores them already (the pid checks); this only keeps them from piling up in the
+/// user's temporary directory. Only small regular files are touched (never a symlink or a
+/// directory). Returns how many were removed.
+pub fn sweep_dead(dir: &Path, alive: impl Fn(u32) -> bool) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(pid) = dead_candidate_pid(name) else {
+            continue;
+        };
+        if alive(pid) {
+            continue;
+        }
+        let path = entry.path();
+        let small_file = std::fs::symlink_metadata(&path)
+            .is_ok_and(|m| m.file_type().is_file() && m.len() <= 4096);
+        if small_file && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// The dispatcher pid in the name of one of the files [`sweep_dead`] removes, else `None`.
+fn dead_candidate_pid(name: &str) -> Option<u32> {
+    let (rest, suffixes): (&str, &[&str]) =
+        if let Some(rest) = name.strip_prefix("zkminer-metal-busy-") {
+            (rest, &[".marker"])
+        } else {
+            let rest = name.strip_prefix("zkminer-sp1-metal-")?;
+            (rest, &[".state", ".state.starting", ".state.refused"])
+        };
+    let (pid, tail) = rest.split_once('-')?;
+    let pid: u32 = pid.parse().ok().filter(|p| *p > 0)?;
+    // The SP1 worker's own temporary state file (`<slot>.tmp-<writer pid>`, ZS3d's
+    // `write_record`; fix round 2).
+    if suffixes.contains(&".state") {
+        if let Some((_, writer)) = tail.rsplit_once(".tmp-") {
+            if !writer.is_empty() && writer.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(pid);
+            }
+        }
+    }
+    // `<marker>` or `<marker>.<writer pid>.tmp`.
+    let tail = match tail.rsplit_once('.') {
+        Some((head, "tmp")) => head.rsplit_once('.').map(|(head, _writer)| head)?,
+        _ => tail,
+    };
+    suffixes.iter().any(|s| tail.ends_with(s)).then_some(pid)
+}
+
+/// [`sweep_dead`] in the temporary directory, for the dispatchers that no longer run (a pid that
+/// exists, whoever runs it now, keeps its files: the readers' own checks ignore those). Called by
+/// every dispatcher on a Mac at the start of `discover_and_spawn`, with SP1 on Metal or not (KS1
+/// is off by default; the files of a dispatcher that ran with it on are removed all the same).
+#[cfg(unix)]
+pub fn sweep_dead_now() -> usize {
+    sweep_dead(&std::env::temp_dir(), |pid| {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: signal 0 sends nothing; it only checks that the process exists.
+        let rc = unsafe { libc::kill(pid, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    })
+}
+
+/// SP1 Metal port ZS11, fix round 2: remove this dispatcher's own files ([`sweep_dead`]'s set, for
+/// this process's pid only) when it closes its pool after its workers have ended (`WorkerPool::
+/// close`, the miner's pool only), so a clean exit leaves none behind for the next start's sweep.
+/// Returns how many were removed.
+#[cfg(unix)]
+pub fn remove_own_now() -> usize {
+    let me = std::process::id();
+    sweep_dead(&std::env::temp_dir(), |pid| pid != me)
 }
 
 #[cfg(test)]
@@ -134,6 +252,24 @@ mod tests {
             backoff: 0,
             reason: "not enough memory".into(),
         }
+    }
+
+    /// ZS11: the slot part of a key is `gpu_env`'s, and the busy marker is never a state record.
+    #[test]
+    fn the_busy_marker_is_named_per_dispatcher_and_gpu_and_is_no_state_record() {
+        assert_eq!(slot_of_key("sp1:metal:0").as_deref(), Some("metal-0"));
+        assert_eq!(slot_of_key("sp1:metal").as_deref(), Some("metal-x"));
+        assert_eq!(slot_of_key("sp1"), None);
+        let dir = Path::new("/d");
+        let busy = busy_file(dir, 7, "metal-0");
+        assert_eq!(busy, Path::new("/d/zkminer-metal-busy-7-metal_0.marker"));
+        assert!(!busy.to_str().unwrap().ends_with(".state"));
+        assert_ne!(busy_file(dir, 8, "metal-0"), busy);
+        // The worker's state file of the same slot, and its starting marker beside it.
+        let state = state_file(dir, 7, &slot_of_key("sp1:metal:0").unwrap());
+        assert_eq!(state, Path::new("/d/zkminer-sp1-metal-7-metal_0.state"));
+        let starting = crate::sp1_metal_coexist::starting_file(&state);
+        assert!(!starting.to_str().unwrap().ends_with(".state"));
     }
 
     #[test]
@@ -203,6 +339,48 @@ mod tests {
         assert_eq!(paused(&dir, 5, now), None);
         // No directory: claims as before.
         assert_eq!(paused(&dir.join("absent"), 5, now), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Fix round 1: only the files of dispatchers that are gone are swept, and only ours.
+    #[test]
+    fn the_sweep_removes_only_dead_dispatchers_files() {
+        let dir = std::env::temp_dir().join(format!("zkminer-zs11-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dead = [
+            "zkminer-metal-busy-11-metal_0.marker",
+            "zkminer-metal-busy-11-metal_0.marker.99.tmp",
+            "zkminer-sp1-metal-11-metal_0.state",
+            "zkminer-sp1-metal-11-metal_0.state.starting",
+            "zkminer-sp1-metal-11-metal_0.state.starting.98.tmp",
+            "zkminer-sp1-metal-11-metal_0.state.refused",
+            "zkminer-sp1-metal-11-metal_0.tmp-4321",
+        ];
+        let kept = [
+            "zkminer-metal-busy-22-metal_0.marker",
+            "zkminer-sp1-metal-22-metal_0.state",
+            "zkminer-sp1-metal-22-metal_0.state.starting",
+            "zkminer-sp1-metal-11-metal_0.log",
+            "zkminer-sp1-metal-11-metal_0.tmp-",
+            "zkminer-sp1-metal-11-metal_0.tmp-x1",
+            "zkminer-other-11.state",
+            "unrelated",
+        ];
+        for name in dead.iter().chain(kept.iter()) {
+            std::fs::write(dir.join(name), "x\n").unwrap();
+        }
+        // A directory with a dead pid's name is not touched.
+        std::fs::create_dir(dir.join("zkminer-sp1-metal-11-x.state")).unwrap();
+        assert_eq!(sweep_dead(&dir, |pid| pid == 22), dead.len());
+        for name in dead {
+            assert!(!dir.join(name).exists(), "{name}");
+        }
+        for name in kept {
+            assert!(dir.join(name).exists(), "{name}");
+        }
+        assert!(dir.join("zkminer-sp1-metal-11-x.state").is_dir());
+        assert_eq!(sweep_dead(&dir.join("absent"), |_| false), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

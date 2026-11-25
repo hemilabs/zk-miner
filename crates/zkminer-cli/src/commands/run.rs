@@ -7021,6 +7021,43 @@ async fn miner_brain(
                                 );
                             }
                             if sp1_pause.is_some() {
+                                // ZS11: an SP1 job waits; idle RISC Zero memory that keeps the
+                                // pause is given back (rate-limited; no-op off macOS). Off this
+                                // loop (fix round 1): a recycle waits up to 5 s per worker it
+                                // ends, which must not stall the claim loop; one at a time, and
+                                // what it did goes to the TUI log as the pause note does.
+                                #[cfg(target_os = "macos")]
+                                {
+                                    static RECLAIMING: std::sync::atomic::AtomicBool =
+                                        std::sync::atomic::AtomicBool::new(false);
+                                    use std::sync::atomic::Ordering;
+                                    if !RECLAIMING.swap(true, Ordering::AcqRel) {
+                                        let state = state.clone();
+                                        let runtime = tokio::runtime::Handle::current();
+                                        tokio::task::spawn_blocking(move || {
+                                            // Cleared on every exit, a panic included (fix
+                                            // round 2): else the recycle never ran again.
+                                            struct Done;
+                                            impl Drop for Done {
+                                                fn drop(&mut self) {
+                                                    RECLAIMING.store(false, Ordering::Release);
+                                                }
+                                            }
+                                            let done = {
+                                                let _done = Done;
+                                                pool.make_room_for_paused_sp1()
+                                            };
+                                            if let Some(line) = done {
+                                                runtime.spawn(async move {
+                                                    state
+                                                        .write()
+                                                        .await
+                                                        .add_log(LogLevel::Info, line);
+                                                });
+                                            }
+                                        });
+                                    }
+                                }
                                 continue;
                             }
                             if !pool.backend_fits_for_claim(

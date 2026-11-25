@@ -390,6 +390,9 @@ mod bundled_server;
 mod confinement;
 #[cfg(target_os = "macos")]
 mod macos_procs;
+/// Sharing the Apple GPU with the RISC Zero worker (SP1 Metal port ZS11).
+#[cfg(target_os = "macos")]
+mod metal_coexist;
 #[cfg(target_os = "macos")]
 mod metal_device;
 /// `--sp1-metal-memory`: this Mac's SP1 Metal memory figures and its row of the measured-Macs
@@ -411,6 +414,11 @@ mod server_lifecycle;
 #[cfg(target_os = "macos")]
 #[path = "../../zkminer-prover/src/sp1_metal_adapt.rs"]
 mod sp1_metal_adapt;
+/// The markers by which the SP1 and RISC Zero Metal workers share the Apple GPU (ZS11), shared with
+/// the host, which writes the busy marker and reads the starting one.
+#[cfg(target_os = "macos")]
+#[path = "../../zkminer-prover/src/sp1_metal_coexist.rs"]
+mod sp1_metal_coexist;
 
 /// The Macs the sizing figures were measured on (ZS12), shared with the host like the sizing
 /// table below.
@@ -1109,6 +1117,34 @@ fn start_prewarm(
     {
         return;
     }
+    // ZS11: not while paused for memory: the pause's end prewarms (a start refused as paused would
+    // stay pending and keep that prewarm from coming).
+    if metal_tier::paused_now() {
+        tracing::info!(
+            "SP1 server prewarm ({when}) not started: paused for memory; it starts when the pause \
+             ends"
+        );
+        return;
+    }
+    // ZS11: the memory this start is about to take (the footprint of the largest setting it may
+    // start with), for a RISC Zero proof the dispatcher admits before it has: kept until the start
+    // has ended. Written BEFORE the busy marker is read (fix round 1): the dispatcher writes its
+    // busy marker before it reads this one, so of the two at least one sees the other.
+    let starting = metal_coexist::Starting::begin(
+        metal_coexist::starting_bytes(metal_tier::largest_start_setting()),
+        when,
+    );
+    // ZS11: not while RISC Zero work holds the Apple GPU (the dispatcher's busy marker): that work
+    // was admitted with the memory this server would take. Deferred to the idle loop, which starts
+    // it once the GPU is free (`prewarm_if_deferred`); the starting marker goes with `starting`.
+    if let Some(busy) = metal_coexist::gpu_busy() {
+        drop(starting);
+        metal_coexist::defer();
+        tracing::info!(
+            "SP1 server prewarm ({when}) deferred: {busy}; it starts when that work has ended"
+        );
+        return;
+    }
     match server_lifecycle::prewarm_fits(server_lifecycle::available_bytes()) {
         Ok(available) => {
             tracing::info!(
@@ -1117,7 +1153,10 @@ fn start_prewarm(
                 available as f64 / (1u64 << 30) as f64
             );
             prewarm.start(
-                move |given_up| prewarm_server(cuda_device_id, given_up),
+                move |given_up| {
+                    let _starting = starting;
+                    prewarm_server(cuda_device_id, given_up)
+                },
                 drop_on_runtime::<sp1_sdk::blocking::CudaProver>,
                 end_server_processes,
             );
@@ -1127,6 +1166,34 @@ fn start_prewarm(
         ),
         Err(why) => tracing::debug!("SP1 server prewarm ({when}) skipped: {why}"),
     }
+}
+
+/// The idle loop's half of ZS11's deferral: a background server start that `start_prewarm` skipped
+/// because RISC Zero work held the Apple GPU starts once the GPU is free (and is deferred again
+/// while it is not). `start_prewarm` still applies its other conditions: a server already up, a job
+/// that started one meanwhile, the memory available.
+#[cfg(target_os = "macos")]
+fn prewarm_if_deferred(
+    held: &ServerHolders,
+    prewarm: &mut server_lifecycle::Prewarm<sp1_sdk::blocking::CudaProver>,
+    lifecycle: server_lifecycle::Lifecycle,
+    cuda_device_id: Option<u32>,
+) {
+    if !metal_coexist::take_deferred() {
+        return;
+    }
+    if metal_coexist::gpu_busy().is_some() {
+        metal_coexist::defer();
+        return;
+    }
+    start_prewarm(
+        held,
+        prewarm,
+        lifecycle,
+        cuda_device_id,
+        "after the RISC Zero work ended",
+        true,
+    );
 }
 
 /// Before a proving worker builds its CPU prover (`Execute` / `ProgramId`, `building`: it has none
@@ -2933,14 +3000,18 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
         let next = loop {
             match commands.recv_timeout(ADAPT_TICK) {
                 Ok(next) => break next,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => adapt_between_jobs(
-                    &mut held,
-                    &mut prewarm,
-                    &mut cpu_executor,
-                    lifecycle,
-                    cuda_device_id,
-                    false,
-                ),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    adapt_between_jobs(
+                        &mut held,
+                        &mut prewarm,
+                        &mut cpu_executor,
+                        lifecycle,
+                        cuda_device_id,
+                        false,
+                    );
+                    // ZS11: a background start deferred while RISC Zero held the GPU.
+                    prewarm_if_deferred(&held, &mut prewarm, lifecycle, cuda_device_id);
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     break Err(zkminer_prover_protocol::FrameError::UnexpectedEof)
                 }
@@ -3209,6 +3280,14 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                         // A DECLINE, answered on the protocol, rather than a panic the dispatcher can
                         // only read as "the worker vanished". See `build_prover`.
                         log_server_refusal(&message);
+                        // macOS (ZS11, fix round 1): a refusal while the adaptation is paused (it
+                        // was, or this very start's refusal paused it; not a decline) is marked for
+                        // the dispatcher before it is sent, so it is a free wait there. Told by this
+                        // worker's own state, not by the message's text alone.
+                        #[cfg(target_os = "macos")]
+                        if metal_tier::refused_as_paused(&message) {
+                            metal_coexist::note_refused_while_paused(request_id);
+                        }
                         let resp = WorkerResponse::Error {
                             request_id,
                             kind: ErrorKind::Internal,
@@ -4987,6 +5066,108 @@ mod macos_zs9_tests {
 
 /// ZS3d (SP1 Metal port): the runtime adaptation acts only between jobs, where the worker loop
 /// waits for a command or is about to start a job, and switches through ZS9's planned restart.
+/// SP1 Metal port ZS11: no background server start while RISC Zero work holds the Apple GPU, and
+/// the starting marker for the one under way.
+#[cfg(all(test, target_os = "macos"))]
+mod macos_zs11_tests {
+    fn body_of<'a>(source: &'a str, name: &str) -> &'a str {
+        let body = source
+            .split_once(&format!("\nfn {name}("))
+            .unwrap_or_else(|| panic!("no fn {name}"))
+            .1;
+        &body[..body.find("\n}\n").unwrap()]
+    }
+
+    fn before(text: &str, first: &str, second: &str) -> bool {
+        match (text.find(first), text.find(second)) {
+            (Some(a), Some(b)) => a < b,
+            _ => false,
+        }
+    }
+
+    /// `start_prewarm` defers before it reads the memory or starts anything, and a start it makes
+    /// carries its starting marker into the prewarm thread (dropped when the start has ended).
+    #[test]
+    fn a_background_start_waits_for_the_gpu_and_is_marked_while_it_runs() {
+        let f = body_of(include_str!("main.rs"), "start_prewarm");
+        // Not while paused either (before anything is read or started).
+        assert!(before(
+            f,
+            "metal_tier::paused_now()",
+            "metal_coexist::gpu_busy()"
+        ));
+        assert!(before(f, "metal_tier::paused_now()", "prewarm.start("));
+        assert!(before(f, "metal_coexist::gpu_busy()", "prewarm_fits("));
+        assert!(before(f, "metal_coexist::gpu_busy()", "prewarm.start("));
+        let busy = f.split_once("metal_coexist::gpu_busy()").unwrap().1;
+        let busy = &busy[..busy.find("return;").unwrap()];
+        assert!(busy.contains("metal_coexist::defer()"), "{busy}");
+        assert!(busy.contains("drop(starting)"), "{busy}");
+        // Fix round 1: the starting marker is written before the busy marker is read (each side
+        // writes its own before it reads the other's), and after the pause check.
+        assert!(before(
+            f,
+            "metal_coexist::Starting::begin(",
+            "metal_coexist::gpu_busy()"
+        ));
+        assert!(before(
+            f,
+            "metal_tier::paused_now()",
+            "metal_coexist::Starting::begin("
+        ));
+        assert!(f.contains("metal_coexist::starting_bytes(metal_tier::largest_start_setting())"));
+        assert!(before(
+            f,
+            "metal_coexist::Starting::begin(",
+            "prewarm.start("
+        ));
+        let start = f.split_once("prewarm.start(").unwrap().1;
+        assert!(before(
+            start,
+            "let _starting = starting;",
+            "prewarm_server("
+        ));
+    }
+
+    /// Fix round 1: a `Prove` refused while paused is marked for the dispatcher before the refusal
+    /// is sent (the dispatcher's free wait needs the marker for this request).
+    #[test]
+    fn a_refusal_while_paused_is_marked_before_it_is_sent() {
+        let lp = body_of(include_str!("main.rs"), "run_worker_loop");
+        let prove = lp.split_once("WorkerCommand::Prove {").unwrap().1;
+        let refusal = prove.split_once("Err(message) => {").unwrap().1;
+        let refusal = &refusal[..refusal.find("continue;").unwrap()];
+        assert!(before(
+            refusal,
+            "metal_tier::refused_as_paused(&message)",
+            "metal_coexist::note_refused_while_paused(request_id)"
+        ));
+        assert!(before(
+            refusal,
+            "metal_coexist::note_refused_while_paused(request_id)",
+            "write_message(&mut stdout, &resp)"
+        ));
+    }
+
+    /// The idle loop starts a deferred start after the adaptation's step, and only there.
+    #[test]
+    fn a_deferred_start_is_retried_by_the_idle_loop_only() {
+        let src = include_str!("main.rs");
+        let lp = body_of(src, "run_worker_loop");
+        assert_eq!(lp.matches("prewarm_if_deferred(").count(), 1);
+        let wait = &lp[..lp.find("let cmd: WorkerCommand = match next").unwrap()];
+        assert!(before(
+            wait,
+            "RecvTimeoutError::Timeout",
+            "adapt_between_jobs("
+        ));
+        assert!(before(wait, "adapt_between_jobs(", "prewarm_if_deferred("));
+        let retry = body_of(src, "prewarm_if_deferred");
+        assert!(before(retry, "take_deferred()", "gpu_busy()"));
+        assert!(before(retry, "gpu_busy()", "start_prewarm("));
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod macos_zs3d_tests {
     fn body_of<'a>(source: &'a str, name: &str) -> &'a str {

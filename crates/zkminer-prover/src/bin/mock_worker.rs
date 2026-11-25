@@ -11,7 +11,12 @@
 //!   immediately with code 1 on the specified command type, simulating a worker crash.
 //! - `MOCK_FAIL_ON`: `"warmup"` or `"benchmark"` — answers that command with an `Error` (the worker
 //!   stays up), as a real worker does when its GPU pipelines fail to build (W10-BENCH). The message is
-//!   `MOCK_FAIL_MESSAGE` (default "mock: forced failure").
+//!   `MOCK_FAIL_MESSAGE` (default "mock: forced failure"). `"prove"` answers a Prove (after
+//!   `MOCK_PROVE_DELAY_SECS`) with an `Internal` error, as the SP1 worker refuses a proof when its
+//!   server cannot start (SP1 Metal port ZS11). With `MOCK_REFUSED_FILE` set, it first writes the
+//!   refused marker for that request there, as the SP1 worker does for a refusal while paused.
+//! - `MOCK_HOLD_MIB`: at start, allocate and touch this many MiB and hold them for the worker's
+//!   life, as SP1's measure worker holds its CPU prover on a Mac (SP1 Metal port ZS11).
 //! - `MOCK_BENCH_ROWS`: `"all"` answers each `Benchmark` request with one made-up row per requested
 //!   program (1M cycles in 1 s), as a worker on which everything proved; unset = no rows (W10-BENCH).
 //!   `MOCK_BENCH_DROP`: comma-separated program names left out of those rows, as a real worker leaves
@@ -91,6 +96,12 @@ fn main() {
             held.push(vec![1u8; 16 * 1024 * 1024]);
         }
     }
+    // Held (and written, so it is resident) until the process exits.
+    let held: Vec<u8> = std::env::var("MOCK_HOLD_MIB")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map_or_else(Vec::new, |mib| vec![1u8; mib << 20]);
+    let _held = std::hint::black_box(held);
     let hang_on = std::env::var("MOCK_HANG_ON").unwrap_or_default();
     let crash_on = std::env::var("MOCK_CRASH_ON").unwrap_or_default();
     let crash_code: i32 = std::env::var("MOCK_CRASH_CODE")
@@ -221,6 +232,32 @@ fn main() {
                     }
                 }
                 std::thread::sleep(prove_delay);
+                if fail_on == "prove" {
+                    // As the SP1 worker marks a refusal while paused before it sends it (ZS11).
+                    if let Some(path) = std::env::var_os("MOCK_REFUSED_FILE") {
+                        let marker = zkminer_prover::sp1_metal_coexist::Marker {
+                            kind: zkminer_prover::sp1_metal_coexist::Kind::Refused,
+                            pid: std::process::id(),
+                            at: zkminer_prover::sp1_metal_coexist::now_unix()
+                                .as_secs()
+                                .max(1),
+                            bytes: 0,
+                            what: request_id.to_string(),
+                        };
+                        zkminer_prover::sp1_metal_coexist::write(
+                            std::path::Path::new(&path),
+                            &marker,
+                        )
+                        .unwrap();
+                    }
+                    let resp = WorkerResponse::Error {
+                        request_id,
+                        kind: zkminer_prover_protocol::types::ErrorKind::Internal,
+                        message: fail_message.clone(),
+                    };
+                    write_message(&mut stdout, &resp).unwrap();
+                    continue;
+                }
                 // A witness proof whose run did not reproduce its bundle: what the run committed is the
                 // input path's bytes, so a test sees the bundle reached the worker.
                 if let Some(w) = witness

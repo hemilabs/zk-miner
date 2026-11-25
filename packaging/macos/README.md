@@ -239,7 +239,12 @@ on. RISC Zero on Metal is not affected by the switch. The first of these that is
   above. A switch restarts the SP1 server (about 5 s). `ZKMINER_SP1_METAL_ADAPT=off` turns this
   off.
 - **Check it** with `tools/macos-smoke.sh --sp1` after `./install.sh --with-sp1-groth16` (see
-  Troubleshooting).
+  Troubleshooting). Stop `zkminer run` first: with a proof it refuses to run beside any zkminer
+  process of yours (exit 10).
+- **RISC Zero and SP1 share the GPU and its memory.** The miner proves one job at a time on it and
+  ends the idle worker of the other backend when a proof needs its memory; while a RISC Zero proof
+  runs the SP1 server is not started in the background (`docs/macos-beta.md`, "RISC Zero and SP1 on
+  the one GPU").
 
 <!-- /kit:sp1 -->
 ## Troubleshooting

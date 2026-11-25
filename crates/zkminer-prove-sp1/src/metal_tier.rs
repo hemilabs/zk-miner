@@ -257,8 +257,8 @@ pub(crate) fn held_now() -> Held {
     held
 }
 
-/// The summed `phys_footprint` of this user's RISC Zero worker groups now ([`held_now`]).
-#[cfg(test)]
+/// The summed `phys_footprint` of this user's RISC Zero worker groups now ([`held_now`]). Also
+/// [`adapt_sample`]'s during RISC Zero work (ZS11 fix round 2; test-only before).
 pub(crate) fn risc0_held_bytes() -> u64 {
     held_now().risc0
 }
@@ -1052,6 +1052,19 @@ pub(crate) fn is_paused_refusal(message: &str) -> bool {
     message.contains(PAUSED_MARK)
 }
 
+/// Whether a server-start refusal `message` (from [`choose_for_server_start`]) leaves this worker
+/// paused for memory (ZS11, fix round 1): refused as paused, or a transient refusal that paused the
+/// adaptation (`apply_level` gives both the pause's words); never a decline. The SP1 worker then
+/// marks the refused `Prove` for the dispatcher (`metal_coexist::note_refused_while_paused`).
+///
+/// Fix round 2 (review r2): decided by the message alone. `paused_now()` was accepted too, so a
+/// start that failed for another reason (a server crash at Setup, a `build_prover` failure after
+/// the choice) while the sampler thread paused the adaptation became a free wait.
+pub(crate) fn refused_as_paused(message: &str) -> bool {
+    !message.starts_with(zkminer_prover_protocol::types::WORKER_DECLINED)
+        && is_paused_refusal(message)
+}
+
 /// [`choose_for_server_start`]'s decision under the adaptation's level (pure apart from the
 /// state): a start the rule chose is capped at the level, refused while paused, and recorded; a
 /// transient refusal pauses. Forced starts pass unchanged (the adaptation is off then).
@@ -1097,8 +1110,18 @@ fn apply_level(state: &mut State, decision: Decision) -> Decision {
         } => {
             let was_paused = adapter.level() == Some(Level::Paused);
             let change = adapter.start_refused(at, &message);
+            // ZS11 fix round 2: a refusal that paused the adaptation carries the pause's words as
+            // well as one refused while already paused, so the message alone says the worker is
+            // paused for memory (`refused_as_paused`; logged at INFO, the pause's own WARN line
+            // says it paused).
             let message = if was_paused {
                 format!("{message}; {}", paused_message(&state.reason))
+            } else if adapter.level() == Some(Level::Paused) {
+                // The pause this refusal causes (its reason, `start_refused`'s).
+                format!(
+                    "{message}; {}",
+                    paused_message("a server start was refused")
+                )
             } else {
                 message
             };
@@ -1150,7 +1173,8 @@ fn write_record(state: &mut State, at: Duration) {
         return;
     };
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let written = std::fs::write(&tmp, record.to_line()).and_then(|()| std::fs::rename(&tmp, path));
+    let written =
+        write_private(&tmp, record.to_line().as_bytes()).and_then(|()| std::fs::rename(&tmp, path));
     match written {
         Ok(()) => {
             state.written_at = Some(at);
@@ -1170,6 +1194,21 @@ fn write_record(state: &mut State, at: Duration) {
             state.written_at = None;
         }
     }
+}
+
+/// Write `bytes` to a new file `tmp`, readable by this user only (ZS11 fix round 2, review r2: the
+/// state file was 0644, unlike ZS11's 0600 markers): a leftover of our own at that name is removed
+/// first (a symlink is removed, never followed), and the file is created exclusively.
+fn write_private(tmp: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let _ = std::fs::remove_file(tmp);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(tmp)
+        .and_then(|mut f| f.write_all(bytes))
 }
 
 /// The state file the dispatcher handed this worker, if any.
@@ -1337,8 +1376,35 @@ fn sampler(every: Duration) {
 /// One sample: read the Mac, feed the adapter, log and record a change, and rewrite the state
 /// file at least every `HEARTBEAT`.
 fn adapt_sample(pressure: Pressure) {
+    // ZS11 (fix round 1): while RISC Zero work holds the Apple GPU (the dispatcher's busy marker)
+    // the reading carries that work's transient (11-12 GiB for a large RISC Zero proof); judged, it
+    // paused SP1 at every such proof and the resume hold kept it paused for a minute after (e8). So
+    // such a sample is not judged, except under critical pressure (the Mac is short whoever holds
+    // the memory). The heartbeat still keeps the record fresh.
+    //
+    // Fix round 2 (review r2): only while the RISC Zero groups stay within what the dispatcher
+    // reserved for that work (the marker's bytes), the memory it admitted beside what this worker
+    // holds. Past it (an unmeasured RISC Zero proof is charged 6 GiB and reached 12.1-12.7 GiB on
+    // fib(1.5M)), the sample is judged as before fix round 1: SP1 pausing then retires its idle
+    // server, its only reaction to memory the dispatcher did not count.
+    let risc0_busy = skip_sample_for_risc0(
+        pressure,
+        crate::metal_coexist::gpu_busy_reserved(),
+        risc0_held_bytes,
+    );
     let mut st = state();
     if st.adapter.is_none() {
+        return;
+    }
+    if risc0_busy {
+        let at = clock();
+        tracing::debug!("SP1 Metal adaptation sample skipped: RISC Zero work holds the Apple GPU");
+        if st
+            .written_at
+            .is_none_or(|w| at.saturating_sub(w) >= adapt::HEARTBEAT)
+        {
+            write_record(&mut st, at);
+        }
         return;
     }
     let memory = read_host_memory();
@@ -1371,6 +1437,34 @@ fn adapt_sample(pressure: Pressure) {
             }
         }
     }
+}
+
+/// Whether [`adapt_sample`] leaves a sample unjudged for RISC Zero work (ZS11): the Apple GPU is
+/// busy with it (`reserved`: the dispatcher's reservation for it, from the busy marker), the
+/// pressure is not critical, and the RISC Zero worker groups of this user (`held`, read only then)
+/// hold no more than that reservation.
+fn skip_sample_for_risc0(
+    pressure: Pressure,
+    reserved: Option<u64>,
+    held: impl FnOnce() -> u64,
+) -> bool {
+    let Some(reserved) = reserved else {
+        return false;
+    };
+    if pressure == Pressure::Critical {
+        return false;
+    }
+    let held = held();
+    if held > reserved {
+        tracing::debug!(
+            "SP1 Metal adaptation sample judged during RISC Zero work: its groups hold {:.1} GiB, \
+             past the {:.1} GiB the dispatcher reserved",
+            gib(held),
+            gib(reserved)
+        );
+        return false;
+    }
+    true
 }
 
 /// What a server restart should give back: Mach's available memory and this worker's server group
@@ -1422,6 +1516,31 @@ pub(crate) fn wait_for_freed(before: Option<(u64, u64)>, timeout: Duration) -> (
 
 /// What free + inactive must rise by within a second for [`wait_for_freed`] to keep waiting.
 const FREED_STEP: u64 = 64 << 20;
+
+/// Whether the adaptation holds this worker paused now (SP1 Metal port ZS11): no server is started
+/// in the background then (`start_prewarm` in `main.rs`). The pause's end prewarms one
+/// ([`Step::Prewarm`]), which needs no other prewarm pending: a background start refused as paused
+/// would stay pending, giving nothing, and that prewarm would never come.
+pub(crate) fn paused_now() -> bool {
+    state().adapter.as_ref().and_then(Adapter::level) == Some(Level::Paused)
+}
+
+/// The largest setting a server started now may use (ZS11's starting marker,
+/// `metal_coexist::starting_bytes`): the operator's forced one, else `2^27` when the adaptation's
+/// level caps the start there ([`choose_for_server_start`] applies it) or the working-set budget
+/// does not reach `2^28`, else `2^28`. An upper bound: the start's own choice may still take `2^27`.
+pub(crate) fn largest_start_setting() -> Setting {
+    if let Ok(Some(forced)) = Setting::from_operator(operator_setting().as_deref()) {
+        return forced;
+    }
+    if state().adapter.as_ref().and_then(Adapter::level) == Some(Level::Run(Setting::Pow27)) {
+        return Setting::Pow27;
+    }
+    match working_set() {
+        Some(ws) if ws >= Setting::Pow28.min_working_set() => Setting::Pow28,
+        _ => Setting::Pow27,
+    }
+}
 
 /// What the worker loop does between jobs for the adaptation ([`between_jobs`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2244,6 +2363,88 @@ mod tests {
         assert!(body("write_record").contains("adapter.record(at, now_unix(),"));
     }
 
+    /// ZS11 fix round 2: the state file's temporary is this user's only, and a planted symlink at
+    /// its name is removed, not followed.
+    #[test]
+    fn the_state_file_is_written_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("zkminer-zs11-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target");
+        std::fs::write(&target, "keep").unwrap();
+        let tmp = dir.join("x.tmp-1");
+        std::os::unix::fs::symlink(&target, &tmp).unwrap();
+        write_private(&tmp, b"line\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        let meta = std::fs::symlink_metadata(&tmp).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// ZS11 fix round 1: a refusal as paused is marked for the dispatcher, a decline never.
+    #[test]
+    fn a_refusal_as_paused_is_never_a_decline() {
+        let paused = paused_message("test");
+        assert!(refused_as_paused(&paused));
+        let declined = format!(
+            "{}: {paused}",
+            zkminer_prover_protocol::types::WORKER_DECLINED
+        );
+        assert!(!refused_as_paused(&declined));
+        // Fix round 2: any other failure is the worker's error, whatever the level is now.
+        assert!(!refused_as_paused("sp1-gpu-server exited during Setup"));
+    }
+
+    /// ZS11 fix round 1: a sample while RISC Zero holds the Apple GPU is not judged (unless the
+    /// pressure is critical), and the busy marker is read before the state lock is taken.
+    #[test]
+    fn a_sample_during_risc0_work_is_not_judged() {
+        let src = include_str!("metal_tier.rs");
+        let f = src.split_once("\nfn adapt_sample(").unwrap().1;
+        let f = &f[..f.find("\n}\n").unwrap()];
+        let busy = f
+            .find("crate::metal_coexist::gpu_busy_reserved()")
+            .expect("reads the marker");
+        assert!(busy < f.find("let mut st = state();").unwrap());
+        assert!(f[..busy].contains("skip_sample_for_risc0("));
+        let skip = f.find("if risc0_busy {").unwrap();
+        assert!(skip < f.find("a.observe(&sample)").unwrap());
+        assert!(f[skip..]
+            .split_once("return;")
+            .unwrap()
+            .0
+            .contains("write_record("));
+    }
+
+    /// ZS11 fix round 2 (review r2): a sample during RISC Zero work is skipped only while the RISC
+    /// Zero groups stay within the dispatcher's reservation, never under critical pressure, never
+    /// without the busy marker (and the groups are not read then).
+    #[test]
+    fn a_risc0_proof_past_its_reservation_is_judged() {
+        const G: u64 = 1 << 30;
+        let never = || -> u64 { panic!("read without a busy marker") };
+        assert!(!skip_sample_for_risc0(Pressure::Normal, None, never));
+        assert!(skip_sample_for_risc0(Pressure::Normal, Some(6 * G), || 5 * G));
+        assert!(skip_sample_for_risc0(
+            Pressure::Warning,
+            Some(6 * G),
+            || 6 * G
+        ));
+        // Review r2's run: charged 6.00 GiB, the group reached 12.14 GiB.
+        assert!(!skip_sample_for_risc0(
+            Pressure::Normal,
+            Some(6 * G),
+            || 12 * G
+        ));
+        assert!(!skip_sample_for_risc0(
+            Pressure::Critical,
+            Some(6 * G),
+            || 0
+        ));
+    }
+
     /// A proof marks the samples busy for exactly as long as it runs.
     #[test]
     fn a_proof_marks_the_samples_busy() {
@@ -2291,7 +2492,18 @@ mod tests {
             message: "short".into(),
             permanent: false,
         };
-        assert_eq!(apply_level(&mut on, refuse.clone()), refuse);
+        // ZS11 fix round 2: the refusal that pauses names the pause too (`refused_as_paused`
+        // decides by the message alone).
+        match apply_level(&mut on, refuse.clone()) {
+            Decision::Refuse {
+                message,
+                permanent: false,
+            } => assert!(
+                message.starts_with("short; ") && refused_as_paused(&message),
+                "{message}"
+            ),
+            other => panic!("{other:?}"),
+        }
         assert_eq!(on.adapter.as_ref().unwrap().level(), Some(Level::Paused));
         // Refused again while paused: the message says so.
         match apply_level(&mut on, refuse.clone()) {

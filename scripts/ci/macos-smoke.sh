@@ -21,7 +21,8 @@
 #                       turned on for that run (ZKMINER_SP1_METAL=1): every SP1 benchmark program
 #                       proved and verified on the GPU. Needs 24 GB of RAM or more, SP1's Groth16
 #                       circuit (install.sh --with-sp1-groth16) and no other heavy GPU work
-#                       meanwhile (stop zkminer run first)
+#                       meanwhile: refused (exit 10) while a zkminer process of this user runs
+#                       (stop zkminer run first)
 #   --sp1-worker PATH   the SP1 worker (default: as for --worker, zkminer-prove-sp1); the server it
 #                       runs is ~/.sp1/bin/sp1-gpu-server-metal, which the worker first replaces with
 #                       the sp1-gpu-server-metal beside it when they differ
@@ -64,6 +65,9 @@
 #      --prefix, or target/release) is another build than this kit's: nothing was launched, so no
 #      other build's result is reported as this kit's. Run this kit's ./install.sh first, or pass
 #      --worker/--cli to test that build on purpose.
+#  10  --sp1 with a proof while zkminer processes of this user run (zkminer run or benchmark, a
+#      prover worker, an sp1-gpu-server): nothing was launched. The SP1 proof needs the unified
+#      memory they use (SP1 Metal port ZS11); stop zkminer run first.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 worker= cli= receipts= try_pv=0 proof=1 prefix=$HOME/.zkminer
@@ -114,6 +118,17 @@ if [ $sp1 = 1 ]; then
   [ -n "$sp1_worker" ] && [ -x "$sp1_worker" ] || { echo "macos-smoke.sh: --sp1: no SP1 worker found (--sp1-worker; a kit with SP1 installs provers/zkminer-prove-sp1)" >&2; exit 2; }
   [ -x "$(dirname "$sp1_worker")/sp1-gpu-server-metal" ] || [ -x "$sp1_home_server" ] \
     || { echo "macos-smoke.sh: --sp1: no sp1-gpu-server-metal beside $sp1_worker nor in $(dirname "$sp1_home_server")" >&2; exit 2; }
+fi
+# SP1 Metal port ZS11: never beside the miner's own work. Its RISC Zero and SP1 workers and their
+# servers use the same unified memory the SP1 proof needs (two heavy GPU workloads at once on one
+# Mac), so the proof is refused before anything is launched. Names, not command lines: this
+# script's own command line may name the SP1 worker.
+if [ $sp1 = 1 ] && [ $proof = 1 ]; then
+  busy=$(pgrep -l -u "$(id -u)" '^(zkminer|sp1-gpu-server)' 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+  if [ -n "$busy" ]; then
+    echo "macos-smoke.sh: --sp1: zkminer processes of this user are running ($busy): stop zkminer run (or the benchmark) first, the SP1 proof needs the memory they use (exit 10)" >&2
+    exit 10
+  fi
 fi
 log=$(mktemp -d "${TMPDIR:-/tmp}/zkminer-smoke.XXXXXX")
 stamp=$log/.start; : > "$stamp"
