@@ -25,7 +25,14 @@ For each tarball:
   counted, and the kit's README.md must say what the kit has (BETA-FIX): a kit without archives
   carries the sentence NO_ARCHIVES_TEXT (every Mac then compiles its pipelines at first start), a
   kit with archives must not; the README's "About <x> GB for the kit" must be within a factor of
-  two of the unpacked kit.
+  two of the unpacked kit;
+- SP1 (SP1 Metal port ZS6): with BUILDINFO sp1=yes, provers/zkminer-prove-sp1 and
+  provers/sp1-gpu-server-metal are Mach-O programs like the others (and tools/sp1-groth16.sh and
+  tools/sp1-groth16.sha256 are there), the SP1 worker carries the kill switch (ZKMINER_SP1_METAL,
+  KS1) and BUILDINFO sp1_metal_default=off (owner decision D5), and the README says
+  SP1_TEXT and not NO_SP1_TEXT; with sp1=no (or no sp1 line, an older kit) none of those files is
+  there and the README says NO_SP1_TEXT and not SP1_TEXT. No README keeps a <!-- kit: --> marker
+  (assemble-macos.sh keeps the blocks of the kit's kind and drops the markers).
 Exit 0 when every check passes; each failure is printed as a FAIL line.
 """
 import hashlib
@@ -51,6 +58,13 @@ PLATFORM_MACOS = 1
 SYSTEM_PREFIXES = ('/usr/lib/', '/System/Library/')
 MAX_KIT = 1 << 30
 PROGRAMS = ('zkminer', 'provers/zkminer-prove-risc0-metal')
+SP1_PROGRAMS = ('provers/zkminer-prove-sp1', 'provers/sp1-gpu-server-metal')
+SP1_FILES = SP1_PROGRAMS + ('tools/sp1-groth16.sh', 'tools/sp1-groth16.sha256')
+# What the SP1 worker reads to turn SP1 on Metal on (zkminer_prover_protocol SP1_METAL_ENV, KS1).
+SP1_KILL_SWITCH = b'ZKMINER_SP1_METAL'
+# The README of a kit with SP1, and of one without (packaging/macos/README.md's two blocks).
+SP1_TEXT = 'SP1 on Metal is off by default'
+NO_SP1_TEXT = 'SP1 and OpenVM jobs are not proven on a Mac'
 # The kit README's statement that the kit has no offline Metal archives (packaging/macos/README.md).
 NO_ARCHIVES_TEXT = 'This kit has no offline GPU pipeline archives'
 KIT_SIZE_RE = re.compile(r'About ([0-9]+(?:\.[0-9]+)?) GB for the kit')
@@ -192,13 +206,18 @@ def check_tarball(path, want_version, want_commit, require_validated=False):
     want_minos = bi.get('binaries_minos')
     if not want_minos:
         fail(f'{path}: BUILDINFO has no binaries_minos')
+    sp1 = bi.get('sp1', 'no')
+    if sp1 not in ('yes', 'no'):
+        fail(f'{path}: BUILDINFO sp1={sp1}, want yes or no')
+    programs_wanted = PROGRAMS + (SP1_PROGRAMS if sp1 == 'yes' else ())
+    check_sp1(path, files, bi, sp1)
     # Mach-O files
     programs = 0
     archives = 0
     for rel in sorted(files):
         info = macho(rel, files[rel])
         if info is None:
-            if rel in PROGRAMS:
+            if rel in programs_wanted:
                 fail(f'{path}: {rel} is not a Mach-O file')
             continue
         where = f'{path}: {rel}'
@@ -218,7 +237,7 @@ def check_tarball(path, want_version, want_commit, require_validated=False):
         if info['filetype'] not in (MH_EXECUTE, MH_DYLIB, MH_BUNDLE):
             fail(f'{where}: Mach-O file type {info["filetype"]}, want a program or library')
             continue
-        if rel in PROGRAMS and info['filetype'] != MH_EXECUTE:
+        if rel in programs_wanted and info['filetype'] != MH_EXECUTE:
             fail(f'{where}: not an executable (file type {info["filetype"]})')
         if info['filetype'] == MH_EXECUTE:
             programs += 1
@@ -242,19 +261,47 @@ def check_tarball(path, want_version, want_commit, require_validated=False):
         libs = len(info['dylibs'])
         b = info['build']
         print(f'  {rel}: arm64, minos {b[1] if b else "?"} (sdk {b[2] if b else "?"}), {libs} system libraries, signed={info["signed"]}')
-    for p in PROGRAMS:
+    for p in programs_wanted:
         if p not in files:
             fail(f'{path}: no {p}')
-    check_readme(path, files, archives)
+    check_readme(path, files, archives, sp1 == 'yes')
     print(f'{path}: version {version}, {len(files)} files, {programs} programs, {archives} GPU binary archives')
 
 
-def check_readme(path, files, archives):
-    """The kit README must describe this kit: whether it has offline archives, and its size."""
+def check_sp1(path, files, bi, sp1):
+    """A kit with SP1 has its files, the kill switch and the off default; one without has none."""
+    if sp1 != 'yes':
+        present = [f for f in SP1_FILES if f in files]
+        if present:
+            fail(f'{path}: BUILDINFO sp1={bi.get("sp1", "(none)")}, but the kit has {present}')
+        return
+    for f in SP1_FILES:
+        if f not in files:
+            fail(f'{path}: BUILDINFO sp1=yes, but the kit has no {f}')
+    worker = files.get('provers/zkminer-prove-sp1')
+    if worker is not None and SP1_KILL_SWITCH not in worker:
+        fail(f'{path}: provers/zkminer-prove-sp1 has no SP1-on-Metal kill switch ({SP1_KILL_SWITCH.decode()}, KS1)')
+    if bi.get('sp1_metal_default') != 'off':
+        fail(f'{path}: BUILDINFO sp1_metal_default={bi.get("sp1_metal_default")}: SP1 on Metal ships off (owner decision D5)')
+    for key in ('sp1_rev', 'sp1_sdk_version', 'sp1_circuit_version', 'sp1_groth16_url'):
+        if not bi.get(key):
+            fail(f'{path}: BUILDINFO sp1=yes, but no {key}')
+
+
+def check_readme(path, files, archives, sp1=False):
+    """The kit README must describe this kit: offline archives, SP1, and its size."""
     if 'README.md' not in files:
         fail(f'{path}: no README.md')
         return
-    text = ' '.join(files['README.md'].decode('utf-8', 'replace').split())
+    raw = files['README.md'].decode('utf-8', 'replace')
+    if '<!-- kit:' in raw or '<!-- /kit:' in raw:
+        fail(f'{path}: README.md keeps a <!-- kit: --> marker (assemble-macos.sh removes them)')
+    text = ' '.join(raw.split())
+    if sp1 and (SP1_TEXT not in text or NO_SP1_TEXT in text):
+        fail(f'{path}: the kit has SP1 (BUILDINFO sp1=yes), but README.md does not say "{SP1_TEXT}"'
+             f' or still says "{NO_SP1_TEXT}"')
+    if not sp1 and (NO_SP1_TEXT not in text or SP1_TEXT in text):
+        fail(f'{path}: the kit has no SP1, but README.md does not say "{NO_SP1_TEXT}" or says "{SP1_TEXT}"')
     says_none = NO_ARCHIVES_TEXT in text
     if archives == 0 and not says_none:
         fail(f'{path}: README.md does not say "{NO_ARCHIVES_TEXT}", but the kit has no metal-aot/*.binarchive '
