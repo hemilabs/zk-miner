@@ -9,15 +9,19 @@
 #                                              a tag (REF_TYPE=tag); prints the setting
 #   macos-sp1.sh source <dir> [<rev>]          fetch hemilabs/sp1 at <rev> (default: the commit
 #                                              Cargo.toml pins) into <dir>, one commit deep, and
-#                                              check it has the Metal backend; SP1_DIR and SP1_SRC
-#                                              (git for the pin, local for another commit) go to
-#                                              GITHUB_ENV, or are printed as export lines
+#                                              check it has the Metal backend; SP1_DIR, SP1_SRC
+#                                              (git for the pin, local for another commit) and
+#                                              SP1_CARGO_LOCK (the SHA-256 of its Cargo.lock, for
+#                                              the job's cache key) go to GITHUB_ENV, or are
+#                                              printed as export lines
 #   macos-sp1.sh build-worker                  Makefile.mac mac-build-sp1-worker
 #   macos-sp1.sh unit-tests                    the worker's unit tests (Makefile.mac mac-test-sp1,
 #                                              without MACOS_SP1_HOST_TESTS), then the worker's
 #                                              target dir down to the binary and its stamp
 #   macos-sp1.sh build-server                  Makefile.mac mac-build-sp1-server, then its target
-#                                              dir down to the binary and its stamp
+#                                              dir down to the binary and its stamp; it fails
+#                                              (and uninstalls it) if the build made rustup
+#                                              install a toolchain
 #   macos-sp1.sh kit <RISC Zero kit> <out dir> the kit with SP1: the RISC Zero kit's two programs and
 #                                              the SP1 binaries through assemble-macos.sh
 #                                              (KIT_SP1=1, ASSEMBLE_SKIP_BUILD=1); then every file
@@ -34,8 +38,13 @@
 # (default 26.0, the kit's), RISC0_SRC (default git), SP1_GIT_URL (default
 # https://github.com/hemilabs/sp1), METAL_TC (the Metal compiler; macos-metal-toolchain.sh), and for
 # test-macos-sp1.sh only MACOS_SP1_PIN (stands in for the commit Cargo.toml pins).
+# Every cargo run goes through rust-toolchain.toml's Rust (RUSTUP_TOOLCHAIN): the hemilabs/sp1 tree's
+# own rust-toolchain.toml names an unpinned "stable" (with llvm-tools and rustc-dev), which rustup
+# would otherwise install by itself into the runner user's ~/.rustup (1.1 GB, kept between jobs)
+# and build the kit's server with whatever stable was current then. The fork's rust-version is 1.88.
 # The builds compile every Metal kernel themselves (SP1_METAL_CACHE_DIR=off: no library from an
-# earlier job's cache in the runner user's HOME). Targets: <repo>/target/sp1 and target/sp1-server.
+# earlier job's cache in the runner user's HOME). Targets: <repo>/target/sp1 and target/sp1-server
+# (MACOS_SP1_TARGET replaces <repo>/target, for test-macos-sp1.sh).
 set -euo pipefail
 ci=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$ci/../.." && pwd)
@@ -43,12 +52,15 @@ die() { echo "::error::macos-sp1: $*" >&2; exit 1; }
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' >&2; exit 2; }
 info() { sed -n "s/^$2=//p" "$1"; }
 pin() { [ -z "${MACOS_SP1_PIN:-}" ] || { echo "$MACOS_SP1_PIN"; return; }; sed -n 's/^sp1-sdk = { git = "https:\/\/github.com\/hemilabs\/sp1", rev = "\([0-9a-f]*\)" }.*/\1/p' "$repo/Cargo.toml"; }
-sp1_target=$repo/target/sp1
-server_target=$repo/target/sp1-server
+targets=${MACOS_SP1_TARGET:-$repo/target}
+sp1_target=$targets/sp1
+server_target=$targets/sp1-server
 worker_bin=$sp1_target/release/zkminer-prove-sp1
 server_bin=$server_target/release/sp1-gpu-server
 export ZKMINER_MACOS_MIN=${ZKMINER_MACOS_MIN:-26.0}
 export SP1_METAL_CACHE_DIR=off
+rust_channel() { sed -n 's/^channel = "\(.*\)"/\1/p' "$repo/rust-toolchain.toml"; }
+toolchains() { rustup toolchain list 2>/dev/null | sed 's/ (.*//' | LC_ALL=C sort; }
 
 # The SP1 tests that read this host (its CPU's name): a CI runner (a VM) may differ from a Mac.
 MACOS_SP1_HOST_TESTS=(
@@ -58,7 +70,8 @@ MACOS_SP1_HOST_TESTS=(
 need_env() { local v; for v; do [ -n "${!v:-}" ] || die "$v is not set (macos-sp1.sh source sets SP1_DIR and SP1_SRC)"; done; }
 mk() {
   need_env SP1_DIR SP1_SRC ZKMINER_SP1_GUESTS_DIR
-  make -C "$repo" -f Makefile.mac ENV_SH=/nonexistent RISC0_SRC="${RISC0_SRC:-git}" \
+  local ch; ch=$(rust_channel); [ -n "$ch" ] || die "no channel in $repo/rust-toolchain.toml"
+  RUSTUP_TOOLCHAIN=$ch make -C "$repo" -f Makefile.mac ENV_SH=/nonexistent RISC0_SRC="${RISC0_SRC:-git}" \
     SP1_SRC="$SP1_SRC" SP1_DIR="$SP1_DIR" ZKMINER_SP1_GUESTS_DIR="$ZKMINER_SP1_GUESTS_DIR" \
     SP1_TARGET_DIR="$sp1_target" SP1_SERVER_TARGET_DIR="$server_target" "$@"
 }
@@ -112,10 +125,12 @@ case $cmd in
       echo "::warning::SP1 from hemilabs/sp1 $rev, not the commit Cargo.toml pins ($p): the kit says sp1_src=local, and a release refuses it"
     fi
     echo "macos-sp1: hemilabs/sp1 $rev ($mode; Cargo.toml pins $p) in $dir, $(du -sh "$dir" | cut -f1), circuit $(tr -d ' \n' < "$dir/SP1_CIRCUIT_VERSION")"
+    [ -f "$dir/Cargo.lock" ] || die "$dir has no Cargo.lock"
+    lock=$(shasum -a 256 "$dir/Cargo.lock" | cut -d' ' -f1)
     if [ -n "${GITHUB_ENV:-}" ]; then
-      printf '%s\n' "SP1_DIR=$dir" "SP1_SRC=$mode" >> "$GITHUB_ENV"
+      printf '%s\n' "SP1_DIR=$dir" "SP1_SRC=$mode" "SP1_CARGO_LOCK=$lock" >> "$GITHUB_ENV"
     else
-      printf 'export SP1_DIR=%q SP1_SRC=%s\n' "$dir" "$mode"
+      printf 'export SP1_DIR=%q SP1_SRC=%s SP1_CARGO_LOCK=%s\n' "$dir" "$mode" "$lock"
     fi
     ;;
 
@@ -132,7 +147,18 @@ case $cmd in
     ;;
 
   build-server)
-    mk mac-build-sp1-server
+    need_env SP1_DIR
+    ch=$(rust_channel)
+    v=$(cd "$SP1_DIR" && RUSTUP_TOOLCHAIN=$ch rustc -V) || die "rustc $ch does not run in $SP1_DIR (macos-toolchains.sh installs it)"
+    echo "macos-sp1: the SP1 server is built with $v (RUSTUP_TOOLCHAIN=$ch; $SP1_DIR/rust-toolchain.toml says $(sed -n 's/^channel = //p' "$SP1_DIR/rust-toolchain.toml" 2>/dev/null | tr -d '"'))"
+    before=$(toolchains)
+    rc=0; mk mac-build-sp1-server || rc=$?
+    new=$(LC_ALL=C comm -13 <(echo "$before") <(toolchains))
+    if [ -n "$new" ]; then
+      for t in $new; do rustup toolchain uninstall "$t" >&2 || true; done
+      die "the SP1 server build made rustup install $(echo "$new" | tr '\n' ' ')(uninstalled again): every cargo run must use RUSTUP_TOOLCHAIN=$ch"
+    fi
+    [ "$rc" = 0 ] || exit "$rc"
     prune "$server_target" release/sp1-gpu-server release/sp1-gpu-server.sp1-commit
     ;;
 

@@ -123,8 +123,12 @@ the kit: 1 (proof failed), 6 (did not launch), 7, 8 or 2. Codes 3 (no device), 4
 **The setting.** `MACOS_SP1` = input `sp1` (manual run: `off` by default; a call: `release.yml`
 passes it), else the repository variable `ZKMINER_MACOS_SP1`, else `off`. Only `on` turns the two jobs
 on; the build job's first step fails a run whose setting is neither `on` nor `off`
-(`macos-sp1.sh check`). Push and pull request therefore build SP1 only while the variable says `on`.
-A pull request from a fork never runs either job.
+(`macos-sp1.sh check`), and `sp1-guests` runs the same check as its first step, so a run the check
+rejects stops there within seconds instead of after the guest builds (GitHub's `==` ignores case,
+so a variable `ON` starts `sp1-guests`, whose check then fails). Push and pull request therefore build
+SP1 only while the variable says `on`. A pull request from a fork never runs either job, and
+`sp1-guests`, which needs no other job, carries the build job's TEMPORARY skip of the beta branches
+too (`sp1` needs `build`, so it is skipped with it).
 
 **Which SP1.** By default the hemilabs/sp1 commit `Cargo.toml` pins (`SP1_SRC=git`: the worker's SDK
 from cargo's git source, the server from a one-commit-deep checkout of the same commit). Until that
@@ -146,10 +150,14 @@ every platform's worker change together, never one of them alone).
 **`sp1`** (needs `build` and `sp1-guests`), on the macOS runner:
 
 1. the Metal toolchain (the same pinned compiler as the build job: the kit's RISC Zero and SP1
-   kernels must come from one compiler, `assemble-macos.sh` checks it), the cargo cache, the toolchains
-   and Go (`scripts/ci/macos-go.sh`: go1.26.11 darwin-arm64, SHA-256 pinned, with `GOPATH`, `GOCACHE`
-   under `RUNNER_TEMP`, `GOTOOLCHAIN=local`);
-2. `test-macos-sp1.sh`, then `macos-sp1.sh check` and `macos-sp1.sh source` (the checkout, 150 MB);
+   kernels must come from one compiler, `assemble-macos.sh` checks it);
+2. `test-macos-sp1.sh`, then `macos-sp1.sh check` and `macos-sp1.sh source` (the checkout, 150 MB;
+   `SP1_CARGO_LOCK`, the SHA-256 of its `Cargo.lock`); then the cargo cache under its own key,
+   `macos-cargo-sp1-<the build job's hash>-<SP1_CARGO_LOCK>`, restored from the newest
+   `macos-cargo-sp1-` cache, else the build job's `macos-cargo-` one. (With the build job's key the
+   restore was always an exact hit, and an exact hit saves nothing, so the crates only SP1 needs were
+   never cached.) Then the toolchains and Go (`scripts/ci/macos-go.sh`: go1.26.11 darwin-arm64,
+   SHA-256 pinned, with `GOPATH`, `GOCACHE` under `RUNNER_TEMP`, `GOTOOLCHAIN=local`);
 3. the guests from `sp1-guests`, verified;
 4. `macos-sp1.sh build-worker` (`Makefile.mac mac-build-sp1-worker`: the kit's minimum macOS, the
    link check);
@@ -158,7 +166,14 @@ every platform's worker change together, never one of them alone).
    `metal_device::tests::this_mac_is_supported`), then the worker's target down to the binary;
 6. `macos-sp1.sh build-server` (`mac-build-sp1-server`: the Metal kernels compiled by this build,
    `SP1_METAL_CACHE_DIR=off`; the link check, `--version`, `backend=metal`, `commit=`), then its target
-   down to the binary;
+   down to the binary. **The server is built with `rust-toolchain.toml`'s Rust** (`RUSTUP_TOOLCHAIN`,
+   which `macos-sp1.sh` sets for every `make` it runs), the one `macos-toolchains.sh` installs: the
+   hemilabs/sp1 tree's own `rust-toolchain.toml` says `channel = "stable"` (with `llvm-tools`,
+   `rustc-dev`, `clippy`), and rustup installs a toolchain file's channel by itself. Without the
+   override every run would build the kit's server with whatever stable was current when the runner
+   first installed it, and leave that toolchain (1.1 GB with those components, measured) in the
+   runner user's `~/.rustup`, which `macos-clean-home.sh` keeps. The step fails, and uninstalls it
+   again, if rustup's toolchain list grew during the build;
 7. `macos-sp1.sh kit`: the RISC Zero kit's two programs and the SP1 binaries through
    `assemble-macos.sh` (`KIT_SP1=1`, `ASSEMBLE_SKIP_BUILD=1`). Then every file of the RISC Zero kit but
    `README.md`, `BUILDINFO` and `SHA256SUMS` must be in the new kit unchanged, the new files must be
@@ -180,17 +195,24 @@ to its device probe; informational, like the rest of the probe.
 | item | size | time on the M5 Max (18 cores) |
 |---|---|---|
 | SP1 worker target (`target/sp1`) | 2.7 GB; with the unit-test build 2.8 GB; pruned to 53 MB | 2 min 57 s build, about 1 min 10 s test build, the tests 7.4 s |
-| SP1 server target (`target/sp1-server`, with `sp1-native-bins` 0.86 GB) | 2.9 GB; pruned to 82 MB | 2 min 35 s - 3 min 08 s |
+| SP1 server target (`target/sp1-server`, with `sp1-native-bins` 0.86 GB) | 2.9-3.0 GB; pruned to 82 MB | 2 min 31 s - 3 min 08 s (2 min 31 s with Rust 1.97.1, fix round 1) |
+| the server's crates in an empty `CARGO_HOME` | `registry/src` 1.1 GB unpacked, `registry/cache` 124 MB, `registry/index` 49 MB, `git/db` 23 MB, `git/checkouts` 65 MB | |
 | Go build cache, module cache | 0.27 GB, 0.09 GB | |
 | Go 1.26.11 | 0.26 GB unpacked (65 MB download) | |
 | hemilabs/sp1 checkout, one commit | 0.15 GB | about 1.5 s from a local mirror |
 | kit with SP1 | 177 MB unpacked (RISC Zero kit 128 MB) | |
 
-Each target is cut down to its binary before the next build, so the job's largest single item is
-about 3 GB, against the build job's 7.1 GB `target/`. The rest of the job's disk is what every job
-here has (toolchains in HOME, the toolchain disk image). On the runner's 5 cores the builds take
-longer; the runner's own figures are printed by `macos-disk.sh` after every heavy step (owner step:
-the first run with SP1 on).
+Each target is cut down to its binary before the next build. The job's peak is during the server
+build: its 3.0 GB target, the server's crate sources unpacked in `~/.cargo/registry/src` and
+`git/checkouts` (1.2 GB; on top, the worker-only crates the worker build unpacked earlier in the
+job, not measured separately), Go (0.26 GB unpacked, 0.09 GB module cache, 0.27 GB build cache), the
+SP1 checkout (0.15 GB) and the pruned worker (53 MB): about 5 GB, derived from these figures, not
+measured as one peak. The build job's own peak is 11.76 GB of 13.79 GB with its 7.1 GB `target/`,
+and checkout clears the build job's `target/` before this job starts. Besides that, the job has what
+every job here has (the toolchains in HOME, the toolchain disk image) and nothing more: the server
+is built with the same Rust (above), so no second toolchain lands in `~/.rustup`. On the runner's
+5 cores the builds take longer; the runner's own figures are printed by `macos-disk.sh` after every
+heavy step (owner step: the first run with SP1 on).
 
 ## The runner
 
@@ -318,7 +340,8 @@ need to, today).
   `if:` lines, the sp1-guests job against `build-windows.yml`'s, and runs `release.yml`'s publish
   script with a stand-in `gh` for a kit with and without SP1 (ZS7).
 - `scripts/ci/test-macos-sp1.sh` tests `macos-sp1.sh check` and `source` against a scratch git
-  repository (no network, seconds). `lint-workflows.sh` and the sp1 job run it.
+  repository (no network, seconds), and `build-server`'s Rust pin and toolchain guard with stand-ins
+  for `rustup`, `rustc` and `make`. `lint-workflows.sh` and the sp1 job run it.
 - The sp1 job's steps run on a Mac as they run there: `docs/metal-port-notes/SP1-ZS7.md`, "How to
   rerun".
 

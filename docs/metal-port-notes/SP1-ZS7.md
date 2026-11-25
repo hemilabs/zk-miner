@@ -21,7 +21,7 @@ derived, and marked so.
 
 | Finding | File | Change |
 |---|---|---|
-| Z20 | `.github/workflows/build-macos.yml` | **An SP1 setting**, `MACOS_SP1` = input `sp1` (manual: choice, default `off`; call: string), else the repository variable `ZKMINER_MACOS_SP1`, else `off`. The build job's new first step "SP1 setting" (`macos-sp1.sh check`) fails a run whose setting is neither `on` nor `off`, an `sp1_ref` without SP1 and an `sp1_ref` on a tag. With SP1 on, the build job uploads its RISC Zero kit as `dist-macos-risc0` (else `dist-macos`, as before). **New job `sp1-guests`** (ubuntu-latest): the guest ELFs, the same steps as `build-windows.yml`'s `sp1-guests` (pinned `sp1up` script, 6.0.1, the 7 guests), artifact `macos-sp1-guests`. **New job `sp1`** (needs `build`, `sp1-guests`; the macOS runner): the pinned Metal toolchain, the cargo cache, `macos-toolchains.sh` and `macos-go.sh`, `test-macos-sp1.sh`, the hemilabs/sp1 checkout, the guests verified against the pins, the SP1 worker, its unit tests, the Metal server, the kit with SP1 from the RISC Zero kit, its checks, upload as `dist-macos`, cleanup. **metal-probe** needs `build` and `sp1`, and runs after the build when SP1 is off, and only after a successful sp1 job when it is on. New manual input `sp1_ref`. Header comment. The **TEMPORARY skip `if:` lines of `build` and `cpu-tests` are unchanged** (byte for byte; a test checks them). The new jobs carry no skip line of their own: `sp1` needs `build`, so it is skipped whenever `build` is. |
+| Z20 | `.github/workflows/build-macos.yml` | **An SP1 setting**, `MACOS_SP1` = input `sp1` (manual: choice, default `off`; call: string), else the repository variable `ZKMINER_MACOS_SP1`, else `off`. The build job's new first step "SP1 setting" (`macos-sp1.sh check`) fails a run whose setting is neither `on` nor `off`, an `sp1_ref` without SP1 and an `sp1_ref` on a tag. With SP1 on, the build job uploads its RISC Zero kit as `dist-macos-risc0` (else `dist-macos`, as before). **New job `sp1-guests`** (ubuntu-latest): the guest ELFs, the same steps as `build-windows.yml`'s `sp1-guests` (pinned `sp1up` script, 6.0.1, the 7 guests), artifact `macos-sp1-guests`. **New job `sp1`** (needs `build`, `sp1-guests`; the macOS runner): the pinned Metal toolchain, the cargo cache, `macos-toolchains.sh` and `macos-go.sh`, `test-macos-sp1.sh`, the hemilabs/sp1 checkout, the guests verified against the pins, the SP1 worker, its unit tests, the Metal server, the kit with SP1 from the RISC Zero kit, its checks, upload as `dist-macos`, cleanup. **metal-probe** needs `build` and `sp1`, and runs after the build when SP1 is off, and only after a successful sp1 job when it is on. New manual input `sp1_ref`. Header comment. The **TEMPORARY skip `if:` lines of `build` and `cpu-tests` are unchanged** (byte for byte; a test checks them). `sp1` needs `build`, so it is skipped whenever `build` is; `sp1-guests` needs no job, so (fix round 1) it carries the same skip condition and comment itself. |
 | Z21 | `.github/workflows/release.yml` | New manual input `macos_sp1` (choice, default `off`). The `macos` job passes `sp1: ${{ inputs.macos_sp1 \|\| vars.ZKMINER_MACOS_SP1 \|\| 'off' }}` (a tag reads the variable). The publish script reads the kit's `BUILDINFO` (python, from the tarball) and, for a kit with SP1, replaces the macOS row's RISC Zero sentence with one naming the SP1 prover (24 GB, off until `ZKMINER_SP1_METAL=1`, `--with-sp1-groth16`, 6.2 GB); it fails when that sentence is not there exactly once. A RISC Zero kit's notes are unchanged. |
 | Z21 | `scripts/ci/assemble-release.sh` | Reads the hemilabs/sp1 pin from `Cargo.toml` and passes `--require-sp1-pin <it>` to `check-macos-kit.py`. |
 | Z21 | `scripts/ci/check-macos-kit.py` | `--require-sp1-pin REV`: a kit with SP1 must say `sp1_rev=REV`, `sp1_rev_dirty=no`, `sp1_src=git`; a kit without SP1 passes; a REV that is not 40 hex digits is a usage error (2). So a manual `sp1_ref` build (local) never reaches a release. |
@@ -95,10 +95,10 @@ Assumed (not run, nothing pushed):
   `vars` in a workflow-level `env:` and in a called workflow (they are the caller repository's
   variables), and fetching a commit by SHA from github.com (`git fetch --depth 1 origin <sha>`, which
   GitHub serves for reachable commits) are documented behaviour, not observed here.
-- **The runner's disk and memory for the sp1 job.** Derived, not measured: the largest single item is
-  about 3 GB (each target is cut before the next build), against the build job's 7.1 GB; the HOME
-  toolchains and the toolchain image are the same as the build job's. The worker's unit tests' RSS on
-  a 14 GB runner is not measured (their CPU-prover tests took about 8 GB in ZS5's run).
+- **The runner's disk and memory for the sp1 job.** Derived, not measured; corrected in fix round 1
+  (below): the original "about 3 GB at a time, the HOME toolchains the same as the build job's" was
+  wrong on both counts. The worker's unit tests' RSS on a 14 GB runner is not measured (their
+  CPU-prover tests took about 8 GB in ZS5's run).
 - **Bit-identical guest rebuilds.** `sp1-guests.sh` records that two CI runs built the same bytes; a
   third (this job) is expected to, and the job fails with the guest's name if not.
 - `assemble-release.sh` was not run (it needs every Linux artifact); its new lines are the sed that
@@ -147,8 +147,8 @@ deleted my own targets (`target/sp1`, `target/sp1-server`, `target/go-cache`).
    an SP1 run fails at "hemilabs/sp1" by design.
 2. **First run with SP1 on**: `workflow_dispatch` of build-macos.yml with `sp1: on` (before step 1,
    with `sp1_ref: <the pushed zkminer/metal commit>`). Check in the log: the guests verify (bit-identical
-   rebuild), each `macos-disk.sh` line (the runner's real peak; the derived figure is about 3 GB of
-   SP1 target at a time), the unit tests' memory on 14 GB, and the job's time on 5 cores. Record them
+   rebuild), each `macos-disk.sh` line (the runner's real peak; the derived figure is about 5 GB at
+   the server build, fix round 1), that `~/.rustup/toolchains` holds no `stable-*` afterwards, the unit tests' memory on 14 GB, and the job's time on 5 cores. Record them
    in this note.
 3. Then decide `ZKMINER_MACOS_SP1` (`on` makes push, PR and tag releases build the kit with SP1). D5
    still governs the kit's default.
@@ -173,6 +173,40 @@ deleted my own targets (`target/sp1`, `target/sp1-server`, `target/go-cache`).
 - **Merge:** shared files `Makefile.mac` (2 lines in `mac-test-sp1`), `RELEASE-DEPS.md`,
   `docs/macos-beta.md` (2 sentences); the rest are CI files only this item edits in W4.
 
+## Fix round 1
+
+Reviewer findings (1 major, 10 minor; several were the same finding from two reviewers) and what
+was done. `sp1-metal-int` had not moved (still `a1684a1`), so nothing was merged.
+
+| Finding | Fix |
+|---|---|
+| **major**: the server was built with the hemilabs/sp1 tree's unpinned `stable` (its `rust-toolchain.toml`), which rustup installs by itself into the runner's persistent `~/.rustup` (1.1 GB; it would halve the build job's ~2 GB of free disk) and which made release kits depend on whatever stable was current | `macos-sp1.sh` runs every `make` with `RUSTUP_TOOLCHAIN=<rust-toolchain.toml's channel>` (1.97.1, what `macos-toolchains.sh` installs; the fork's `rust-version` is 1.88). `build-server` prints the rustc it uses, compares `rustup toolchain list` before and after, and on a new toolchain uninstalls it and fails. Verified: a fresh server build with CI's settings through `macos-sp1.sh build-server` used 1.97.1 (the binary carries `/rustc/8bab26f4f…` 84 times, 1.97.1's commit; none of stable 1.100.0's `0ef1bc386…`), toolchain list unchanged, link check, `--version` 6.8.1, `backend=metal`, 167 s, target 3.0 GB → 82 MB (`r1-server/build.log`). Not verified: the CI toolchain has only `--profile minimal` + rustfmt + clippy, this Mac's 1.97.1 also has rust-src and four more std targets; nothing in the server's crates uses `build-std` or `rustc_private` (grep), so those are not expected to matter. |
+| sp1-guests had no TEMPORARY skip (two reviewers) | Same condition and comment as `build`/`cpu-tests` appended to its `if:`; the existing lines are unchanged. Test cases: same-repo PRs from each of the three branches with the variable on run no job; from another branch, all five. |
+| sp1-guests ran even when the setting check would reject the run (bad `sp1_ref`, `ref` on a tag, `ON`, which `==` matches ignoring case) | sp1-guests' first step after checkout is the build job's "SP1 setting" step (same env and script; a test compares them), so such a run stops within seconds. `needs: build` was not used: it would serialize up to 60 min of Linux build behind the macOS build. |
+| the sp1 job's cache used the build job's key: always an exact hit, never saved, so the SP1-only crates were never cached (two reviewers) | `macos-sp1.sh source` also writes `SP1_CARGO_LOCK` (SHA-256 of the SP1 tree's `Cargo.lock`; a tree without one is refused). The cache step moved after the "hemilabs/sp1" step and before the toolchains (so `cargo install rzup` on an empty runner also gets it), key `macos-cargo-sp1-<build job's hash>-${{ env.SP1_CARGO_LOCK }}`, restore-keys `macos-cargo-sp1-` then `macos-cargo-`. The build job's `macos-cargo-` restore prefix can now also restore an SP1 cache (a superset: more to download, nothing missing). |
+| three wiring mutants survived | New checks in test-workflow-expressions §6b: the build job's check step (and its position), sp1-guests' copy of it, the sp1 job's check, the guest `verify` line and its order before the worker build, the sp1 cache key/restore-keys/position, and `assemble-release.sh`'s every `check-macos-kit.py` call carrying `--require-sp1-pin "$sp1_pin"` with `sp1_pin` evaluating to the Cargo.toml pin. Mutants (`r1-mutants/run.sh`, `mutants.log`): the reviewers' three (no-check-step, no-guest-verify, assemble-no-pin) and five more (sp1-guests without the skip, without its check step, sp1 back on the shared key, the key without the lock hash, sp1 without its check) are all caught; the unmutated copy passes. |
+| `macos-go.sh` left `go.tar.gz` after a SHA-256 mismatch | Removed on a mismatch and on a failed download (checked with a junk `file://` URL and a missing one: the tools dir is empty afterwards). |
+| the disk figures left out the crate sources, Go, the checkout and the toolchain | Measured the server's crates with an empty `CARGO_HOME`: `registry/src` 1.1 GB, `git/checkouts` 65 MB, `registry/cache` 124 MB, `registry/index` 49 MB, `git/db` 23 MB. `docs/ci-macos.md` now gives the peak at the server build as about 5 GB (derived from those figures, not measured as one peak; the worker-only sources are not separated out), and no second Rust toolchain. |
+
+Tests and gates of this round: `lint-workflows.sh` (actionlint + shellcheck over every workflow
+clean; test-workflow-expressions **1865/1865**; test-sp1-fork-check 172/172; test-macos-sp1
+**29/29**, with 8 new: `SP1_CARGO_LOCK`, the no-lock refusal, build-server's Rust pin, the target
+pruning, the toolchain guard with uninstall, a failing build's exit code; `r1-lint-workflows.log`);
+`shellcheck -S warning` on the three scripts touched, clean; the server build above under
+`gpu-run --light` with memguard running. The worker, unit tests and kit steps were not rerun: this
+round does not change them (`mk` now sets `RUSTUP_TOOLCHAIN` for them too, to the channel the
+zk-miner tree's own `rust-toolchain.toml` already selects).
+
+Hand-offs of this round:
+- **ZS5/ZS6 (local builds):** `Makefile.mac mac-build-sp1-server` itself still takes the fork's
+  `stable` (1.100.0 on the dev Mac), so a local kit's server and the CI kit's server are built with
+  different Rust (1.100.0 and 1.97.1). The W3 gate figures were measured with the former; nothing
+  here measures a proof with a 1.97.1 server (CI never proves). Pinning `Makefile.mac` too
+  (`RUSTUP_TOOLCHAIN` in the recipe) is a one-line change, left to the owner of that recipe.
+- **Merge:** this round touches CI files and docs only (`build-macos.yml`, `macos-sp1.sh`,
+  `test-macos-sp1.sh`, `macos-go.sh`, `test-workflow-expressions.py`, `docs/ci-macos.md`, this
+  note). No shared file.
+
 ## How to rerun
 
 ```bash
@@ -183,6 +217,8 @@ source $L/ci-env.sh            # the sp1 job's env; SP1_DIR from: SP1_GIT_URL=fi
 ~/zkminer/bin/gpu-run --light -- scripts/ci/macos-sp1.sh build-worker
 ~/zkminer/bin/gpu-run --huge --wait 300 -- scripts/ci/macos-sp1.sh unit-tests
 ~/zkminer/bin/gpu-run --light -- scripts/ci/macos-sp1.sh build-server
+# fix round 1: the server with the pinned Rust and an empty CARGO_HOME (sizes): $S/r1-server/run.sh
+# the round's mutants: $S/r1-mutants/run.sh "$PWD" $S/r1-mutants
 scripts/ci/macos-sp1.sh kit <RISC Zero kit of HEAD> $L/dist
 scripts/ci/macos-sp1.sh kit-tests <RISC Zero kit of HEAD> $L/dist/zkminer-*-macos-arm64.tar.gz
 ~/zkminer/bin/gpu-run --light -- env HOME=$L/home PROBE_PROOF=0 scripts/ci/macos-probe.sh $L/dist/zkminer-*-macos-arm64.tar.gz $L/probe

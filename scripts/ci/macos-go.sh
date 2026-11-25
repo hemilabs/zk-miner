@@ -29,8 +29,9 @@ if [ "$("$go" env GOVERSION 2>/dev/null || true)" != "go$GO_VERSION" ]; then
   echo "== Go $GO_VERSION ($GO_URL)"
   rm -rf "$tools/go" "$tools/go.tar.gz"
   curl -fsSL --connect-timeout 30 --speed-limit 102400 --speed-time 60 --retry 5 --retry-delay 5 \
-    --retry-all-errors -o "$tools/go.tar.gz" "$GO_URL" || die "download failed: $GO_URL"
-  [ "$(sha "$tools/go.tar.gz")" = "$GO_SHA256" ] || die "$GO_URL: SHA-256 $(sha "$tools/go.tar.gz"), want $GO_SHA256"
+    --retry-all-errors -o "$tools/go.tar.gz" "$GO_URL" || { rm -f "$tools/go.tar.gz"; die "download failed: $GO_URL"; }
+  got=$(sha "$tools/go.tar.gz")
+  [ "$got" = "$GO_SHA256" ] || { rm -f "$tools/go.tar.gz"; die "$GO_URL: SHA-256 $got, want $GO_SHA256"; }
   tar -xzf "$tools/go.tar.gz" -C "$tools"
   rm -f "$tools/go.tar.gz"
 fi

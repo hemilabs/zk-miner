@@ -314,13 +314,29 @@ jobs:
   # ---------------------------------------------------------------------------
   sp1-guests:
     name: SP1 guests (Linux)
-    if: ${{ (inputs.sp1 || vars.ZKMINER_MACOS_SP1 || 'off') == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    # It needs no other job (it runs beside the build job), so it repeats the build job's guards: no
+    # pull request from a fork, and the TEMPORARY skip below.
+    # TEMPORARY: no automatic CI on PRs from metal-3.1 while it is tested by hand on the other
+    # platforms; run it with workflow_dispatch instead. To re-enable, drop "&& !contains(fromJSON('["metal-3.1","metal-3.1-v2","netguard-mac-v2"]'), github.head_ref)".
+    if: ${{ (inputs.sp1 || vars.ZKMINER_MACOS_SP1 || 'off') == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !contains(fromJSON('["metal-3.1","metal-3.1-v2","netguard-mac-v2"]'), github.head_ref) }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           persist-credentials: false
+
+      # The build job's check, first, so a run it rejects (a setting such as ON, which `==` above
+      # matches because GitHub compares strings ignoring case; a bad sp1_ref, or one on a tag) stops
+      # here within seconds instead of after the guest builds.
+      - name: SP1 setting
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          SP1_REF: ${{ inputs.sp1_ref }}
+        run: |
+          set -euo pipefail
+          setting=$(scripts/ci/macos-sp1.sh check "$MACOS_SP1" "$SP1_REF")
+          echo "SP1 on Metal: $setting"
 
       - name: Install Rust
         run: |
@@ -414,25 +430,6 @@ jobs:
           scripts/ci/macos-metal-toolchain.sh "$RUNNER_TEMP/metal-tc" "$METAL_TOOLCHAIN"
           scripts/ci/macos-disk.sh "after the Metal toolchain"
 
-      - name: "Cache the cargo registry and git databases"
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: macos-cargo-${{ hashFiles('Cargo.lock', 'crates/zkminer-prover/guests/**/Cargo.lock') }}
-          restore-keys: macos-cargo-
-
-      - name: "Rust, the RISC Zero guest toolchain, protoc, Go"
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          scripts/ci/macos-toolchains.sh "$RUNNER_TEMP/tools"
-          scripts/ci/macos-go.sh "$RUNNER_TEMP/tools"
-          scripts/ci/macos-disk.sh "after the toolchains"
-
       # The commit Cargo.toml pins (SP1_SRC=git), or a manual run's sp1_ref (SP1_SRC=local). A
       # commit without the Metal backend (the pin until it moves to the Metal port) fails here.
       - name: "hemilabs/sp1"
@@ -444,6 +441,33 @@ jobs:
           scripts/ci/test-macos-sp1.sh
           scripts/ci/macos-sp1.sh check "$MACOS_SP1" "$SP1_REF"
           scripts/ci/macos-sp1.sh source "$RUNNER_TEMP/sp1" "$SP1_REF"
+
+      # Its own key: the build job's key plus the hash of the SP1 tree's Cargo.lock (SP1_CARGO_LOCK,
+      # from the step above), so this job saves the crates and git databases only the SP1 builds
+      # fetch (the build job's key is always an exact hit here, and an exact hit saves nothing). It
+      # starts from the newest SP1 cache, else the build job's.
+      - name: "Cache the cargo registry and git databases"
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: macos-cargo-sp1-${{ hashFiles('Cargo.lock', 'crates/zkminer-prover/guests/**/Cargo.lock') }}-${{ env.SP1_CARGO_LOCK }}
+          restore-keys: |
+            macos-cargo-sp1-
+            macos-cargo-
+
+      # rust-toolchain.toml's Rust builds the SP1 server too (macos-sp1.sh sets RUSTUP_TOOLCHAIN): the
+      # hemilabs/sp1 tree names an unpinned "stable", which rustup would install by itself.
+      - name: "Rust, the RISC Zero guest toolchain, protoc, Go"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          scripts/ci/macos-toolchains.sh "$RUNNER_TEMP/tools"
+          scripts/ci/macos-go.sh "$RUNNER_TEMP/tools"
+          scripts/ci/macos-disk.sh "after the toolchains"
 
       - name: "Download the SP1 guests"
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4

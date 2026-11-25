@@ -22,8 +22,11 @@ finding (`inputs.metal_probe != false` skips the probe on push).
 SP1 on Metal (ZS7): the jobs are scheduled as GitHub does (simulate(): `needs` order, the `needs`
 context, success() only when every needed job succeeded), per event, input sp1 and repository
 variable ZKMINER_MACOS_SP1, also with a failing job; which artifact is the kit; what release.yml
-passes as sp1; that the build and cpu-tests jobs keep their TEMPORARY skip `if:` exactly; that the
-sp1-guests job builds the guests as build-windows.yml's does, every guest build.rs embeds; and
+passes as sp1; that the build and cpu-tests jobs keep their TEMPORARY skip `if:` exactly, and
+sp1-guests carries the same skip; that the sp1-guests job builds the guests as build-windows.yml's
+does, every guest build.rs embeds; the checks' wiring (the SP1 setting check first in build and
+sp1-guests, again in sp1; the guests verified before the worker build; the sp1 job's own cache key
+after the SP1 checkout; assemble-release.sh's --require-sp1-pin); and
 release.yml's publish script, run with a stand-in gh, writes the macOS row with SP1 exactly when
 the kit's BUILDINFO says sp1=yes.
 
@@ -468,7 +471,8 @@ def declared_inputs(wf, event):
     return {k: (v or {}).get('default') for k, v in (t.get('inputs') or {}).items()}
 
 
-def context(wf, event, given=None, fork=False, ref_type='branch', repo='hemilabs/zk-miner', variables=None):
+def context(wf, event, given=None, fork=False, ref_type='branch', repo='hemilabs/zk-miner', variables=None,
+            head_ref='feature'):
     """GitHub's contexts for `event`: inputs are empty on push and pull_request, the declared
     defaults overlaid with `given` on workflow_dispatch and workflow_call."""
     if event in ('workflow_dispatch', 'workflow_call'):
@@ -484,6 +488,7 @@ def context(wf, event, given=None, fork=False, ref_type='branch', repo='hemilabs
     if event == 'pull_request':
         gh['event'] = {'pull_request': {'head': {'repo': {'full_name': 'someone/zk-miner' if fork else repo}}}}
         gh['ref'] = 'refs/pull/1/merge'
+        gh['head_ref'] = head_ref
     if event == 'workflow_call':
         gh['workflow'] = 'Release'
     return {'inputs': inputs, 'github': gh, 'vars': dict(variables or {}), 'secrets': {'GITHUB_TOKEN': '***'},
@@ -651,8 +656,14 @@ def main(argv):
         ('workflow_call sp1=on', 'workflow_call', {'sp1': 'on'}, False, {}, (), 'on', on_jobs, 'dist-macos-risc0'),
         ('workflow_call sp1=yes (not a setting)', 'workflow_call', {'sp1': 'yes'}, False, {}, (), 'yes', off_jobs, 'dist-macos'),
     ]
-    for label, event, given, fork, variables, failing, setting, ran, artifact in sp1_cases:
-        ctx = context(wf, event, given, fork, variables=variables)
+    # The TEMPORARY skip (beta branches): no job at all, sp1-guests (which needs no other job) included.
+    for b in ('metal-3.1', 'metal-3.1-v2', 'netguard-mac-v2'):
+        sp1_cases.append((f'pull_request (same repo) from {b}, variable on', 'pull_request', None, False,
+                          {'ZKMINER_MACOS_SP1': 'on'}, (), 'on', [], 'dist-macos-risc0', b))
+    sp1_cases.append(('pull_request (same repo) from metal-3.2, variable on', 'pull_request', None, False,
+                      {'ZKMINER_MACOS_SP1': 'on'}, (), 'on', on_jobs, 'dist-macos-risc0', 'metal-3.2'))
+    for label, event, given, fork, variables, failing, setting, ran, artifact, *head in sp1_cases:
+        ctx = context(wf, event, given, fork, variables=variables, **({'head_ref': head[0]} if head else {}))
         check(f'SP1 {label}: MACOS_SP1', env_value(render(wf['env']['MACOS_SP1'], ctx)), setting)
         ctx['env'] = {'MACOS_SP1': env_value(render(wf['env']['MACOS_SP1'], ctx))}
         res = simulate(wf, ctx, failing)
@@ -688,6 +699,12 @@ def main(argv):
             "&& !contains(fromJSON('[\"metal-3.1\",\"metal-3.1-v2\",\"netguard-mac-v2\"]'), github.head_ref) }}")
     for j in ('build', 'cpu-tests'):
         check(f'{j}: the TEMPORARY skip if: is unchanged', jobs[j].get('if'), skip)
+    # sp1-guests needs no job, so it carries the same skip (and the fork guard) itself.
+    skip_tail = "&& !contains(fromJSON('[\"metal-3.1\",\"metal-3.1-v2\",\"netguard-mac-v2\"]'), github.head_ref) }}"
+    check('sp1-guests: carries the TEMPORARY skip', jobs['sp1-guests'].get('if', '').endswith(skip_tail), True)
+    check('sp1-guests: carries the fork guard',
+          "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
+          in jobs['sp1-guests'].get('if', ''), True)
 
     # 6. build-macos.yml's sp1-guests job builds the guests exactly as build-windows.yml's does, and
     #    builds every guest the worker embeds (scripts/mac/sp1-guests.sh names; build.rs).
@@ -710,6 +727,47 @@ def main(argv):
     guest_upload = next(st for st in mg['steps'] if 'upload-artifact' in str(st.get('uses')))
     check('sp1-guests: uploads macos-sp1-guests', guest_upload['with']['name'], 'macos-sp1-guests')
     check('sp1: downloads macos-sp1-guests', step(jobs['sp1'], 'Download the SP1 guests')['with']['name'], 'macos-sp1-guests')
+
+    # 6b. The wiring of the checks (ZS7 round 1): the SP1 setting check runs first in the build job
+    #     and in sp1-guests (so a rejected run stops before the guest builds), and again in the sp1
+    #     job; the sp1 job verifies the downloaded guests before any build; the release checks the kit
+    #     against the SP1 pin; the sp1 job has its own cache key, set after the SP1 checkout.
+    def runs(st):
+        return [ln.strip() for ln in (st.get('run') or '').splitlines() if ln.strip() and not ln.strip().startswith('#')]
+    check_line = 'setting=$(scripts/ci/macos-sp1.sh check "$MACOS_SP1" "$SP1_REF")'
+    b_set = step(jobs['build'], 'SP1 setting')
+    check('build: "SP1 setting" runs macos-sp1.sh check', check_line in runs(b_set), True)
+    check('build: "SP1 setting" right after the HOME clean',
+          [st.get('name') for st in jobs['build']['steps']].index('SP1 setting'), 2)
+    g_set = step(mg, 'SP1 setting')
+    check('sp1-guests: "SP1 setting" is the build job\'s step', (g_set.get('env'), runs(g_set)), (b_set.get('env'), runs(b_set)))
+    check('sp1-guests: "SP1 setting" right after the checkout', mg['steps'].index(g_set), 1)
+    sp_names = [st.get('name') for st in jobs['sp1']['steps']]
+    check('sp1: "hemilabs/sp1" runs macos-sp1.sh check',
+          'scripts/ci/macos-sp1.sh check "$MACOS_SP1" "$SP1_REF"' in runs(step(jobs['sp1'], 'hemilabs/sp1')), True)
+    check('sp1: the guests are verified', 'scripts/mac/sp1-guests.sh verify "$RUNNER_TEMP/sp1-guests"'
+          in runs(step(jobs['sp1'], 'The SP1 guests are the pinned ones')), True)
+    check('sp1: download, verify, then build the guests\' worker',
+          sp_names.index('Download the SP1 guests') < sp_names.index('The SP1 guests are the pinned ones') < sp_names.index('Build the SP1 worker'), True)
+    def cache(job):
+        return next(st for st in job['steps'] if 'actions/cache' in str(st.get('uses')))
+    sp_cache = cache(jobs['sp1'])
+    check('sp1: its own cache key (not the build job\'s)', sp_cache['with']['key'] != cache(jobs['build'])['with']['key'], True)
+    check('sp1: the cache key names the SP1 Cargo.lock', '${{ env.SP1_CARGO_LOCK }}' in sp_cache['with']['key'], True)
+    check('sp1: the cache key starts with macos-cargo-sp1-', sp_cache['with']['key'].startswith('macos-cargo-sp1-'), True)
+    check('sp1: restores an SP1 cache, else the build job\'s', sp_cache['with']['restore-keys'].split(), ['macos-cargo-sp1-', 'macos-cargo-'])
+    check('sp1: the cache after the SP1 checkout, before the toolchains',
+          sp_names.index('hemilabs/sp1') < sp_names.index(sp_cache.get('name')) < sp_names.index('Rust, the RISC Zero guest toolchain, protoc, Go'), True)
+    ar = [ln for ln in open(os.path.join(repo, 'scripts/ci/assemble-release.sh')).read().splitlines()
+          if ln.strip() and not ln.lstrip().startswith('#')]
+    calls = [ln for ln in ar if 'check-macos-kit.py' in ln]
+    check('assemble-release.sh: checks the macOS kit', len(calls) >= 1, True)
+    check('assemble-release.sh: every kit check takes --require-sp1-pin "$sp1_pin"',
+          all('--require-sp1-pin "$sp1_pin"' in ln for ln in calls), True)
+    pin_line = next((ln for ln in ar if ln.startswith('sp1_pin=')), '')
+    pin = subprocess.run(['bash', '-c', f'ci={repo}/scripts/ci; {pin_line}; echo "$sp1_pin"'],
+                         capture_output=True, text=True).stdout.strip()
+    check('assemble-release.sh: sp1_pin is the commit Cargo.toml pins', bool(re.fullmatch(r'[0-9a-f]{40}', pin)), True)
 
     # 7. release.yml's release notes: the macOS row names SP1 exactly when the kit has it (ZS7). The
     #    publish step's script runs here, rendered for a tag, with a stand-in gh that keeps the notes.
