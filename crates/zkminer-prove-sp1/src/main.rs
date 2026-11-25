@@ -392,8 +392,16 @@ mod confinement;
 mod macos_procs;
 #[cfg(target_os = "macos")]
 mod metal_device;
+/// The SP1 Metal server's start-time settings choice (SP1 Metal port ZS3).
+#[cfg(target_os = "macos")]
+mod metal_tier;
 #[cfg(target_os = "linux")]
 mod runner;
+/// The SP1 Metal sizing table and its selection rule, shared with the host (`zkminer-prover`). The
+/// worker does not depend on that crate, so it compiles the dependency-free file into itself.
+#[cfg(target_os = "macos")]
+#[path = "../../zkminer-prover/src/sp1_metal_sizing.rs"]
+mod sp1_metal_sizing;
 mod warmup;
 #[cfg(windows)]
 mod windows_job;
@@ -705,6 +713,11 @@ fn build_prover(
     })?;
     server_needs_no_download()?;
     reap_orphaned_gpu_servers(cuda_device_id, ORPHAN_EXIT_WAIT);
+    // macOS (ZS3): the server's settings from the memory available now, read after the reaper has
+    // returned so a dying orphan's memory is not counted as free, and passed to the server through
+    // `SP1_METAL_TIER_SETTINGS`. A refusal starts no server.
+    #[cfg(target_os = "macos")]
+    metal_tier::choose_for_server_start()?;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         tracing::info!("Initializing SP1 CUDA prover...");
         let builder = sp1_sdk::blocking::ProverClient::builder().cuda();
@@ -1628,6 +1641,11 @@ fn sp1_usability() -> Result<(), String> {
         if let Err(why) = metal_device::support() {
             return Err(why.clone());
         }
+        // D2 (ZS3): a Mac below 24 GB is declined here, by its installed RAM alone; how much is
+        // available is decided when the server starts (`build_prover`).
+        if let Some(why) = metal_tier::host_ram_refusal() {
+            return Err(why);
+        }
     }
     let (gpu_available, _) = detect_gpu();
     if warmup::drives_cuda() && !gpu_available && !nvidia_gpu_in_proc() {
@@ -2177,6 +2195,18 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
     /// `set_var` is sound here: this runs once, before any prover or server exists, on the single
     /// thread that has not yet spawned anything.
     fn apply_sp1_worker_tuning(scale: f64, available_vram: Option<u64>) {
+        // On a Mac the Metal server's settings own these knobs (SP1 Metal port ZS3, Z10: one
+        // budget for unified memory). The CUDA tables' element-threshold cap and the scaled
+        // `SP1_WORKER_*` counts would override the 2^27 / 2^28 rows whose measured footprints the
+        // choice at server start is made from. What an operator set by hand still reaches the
+        // server, which reads it.
+        if cfg!(target_os = "macos") {
+            tracing::info!(
+                "SP1 on Metal: the CUDA host and VRAM tuning is not applied; the server's Metal \
+                 settings (SP1_METAL_TIER_SETTINGS, chosen at server start) size it"
+            );
+            return;
+        }
         // The element threshold is settled FIRST and unconditionally, because the two inputs are
         // independent: a host with plenty of RAM gives `scale >= 1.0` and no host-derived threshold,
         // while the card it is attached to may still be half full. Returning early on `scale` alone —
@@ -4404,9 +4434,9 @@ mod metal_capability_tests {
         }
     }
 
-    /// What the V0 server prints for `--capabilities`.
-    const METAL_LISTING: &str =
-        "backend=metal\nexecutor=portable\ncommit=c268e0b452b59ed6e457fddfdde995e15ef35fc6\n";
+    /// What the Z0 server prints for `--capabilities` (V0's list plus the tier-settings line).
+    const METAL_LISTING: &str = "backend=metal\nexecutor=portable\ntier-settings=2^27,2^28,auto\n\
+                                 commit=bf7fa259aa640de78304e8f20a3c6802571ea4b9\n";
 
     #[test]
     fn only_the_metal_build_passes() {
@@ -4415,13 +4445,15 @@ mod metal_capability_tests {
             metal_capability_of(server, ran(true, ""), METAL_LISTING),
             Capability::Present
         );
-        // A CUDA build (its own list), a half list, nothing, a version.
+        // A CUDA build (its own list), a half list, nothing, a version, and the V0 server's list
+        // (before Z0: no tier-settings line, so it would ignore the worker's choice, ZS3).
         for stdout in [
             "fd-shared-memory\ncommit=abc\n",
             "backend=metal\n",
             "executor=portable\n",
             "",
             "6.8.1\n",
+            "backend=metal\nexecutor=portable\ncommit=c268e0b452b59ed6e457fddfdde995e15ef35fc6\n",
         ] {
             match metal_capability_of(server, ran(true, ""), stdout) {
                 Capability::Absent(why) => {

@@ -46,7 +46,7 @@ fn the_real_worker_obeys_the_kill_switch() {
         "#!/bin/sh\n\
          case \"$1\" in\n\
          --version) echo 6.8.1 ;;\n\
-         --capabilities) printf 'backend=metal\\nexecutor=portable\\ncommit=ks1-stand-in\\n' ;;\n\
+         --capabilities) printf 'backend=metal\\nexecutor=portable\\ntier-settings=2^27,2^28,auto\\ncommit=ks1-stand-in\\n' ;;\n\
          *) exit 2 ;;\n\
          esac\n",
     )

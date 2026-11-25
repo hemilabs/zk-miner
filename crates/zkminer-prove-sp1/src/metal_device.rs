@@ -10,7 +10,8 @@
 //! - the server it is told to run is the Metal build, since no other build runs on a Mac.
 //!
 //! How much memory a Mac needs (24 GB minimum, a clean refusal on 16 GB, owner decision D2) is the
-//! SP1 Metal sizing's question (ZS3), not this module's.
+//! SP1 Metal sizing's question (ZS3, `metal_tier`), not this module's. This module only requires a
+//! server that takes the sizing's choice (`tier-settings=` in `--capabilities`, SP1 fork item Z0).
 
 use std::sync::OnceLock;
 
@@ -167,13 +168,23 @@ pub(crate) fn server_refusal(name: &str) -> Option<String> {
 /// executor's memfd sharing, which a Mac has neither of, and is not wanted here.
 pub(crate) const SERVER_CAPABILITIES: [&str; 2] = ["backend=metal", "executor=portable"];
 
-/// The [`SERVER_CAPABILITIES`] that `--capabilities` output `stdout` lacks (empty: none lacks).
+/// How [`missing_capabilities`] names a server that does not read `SP1_METAL_TIER_SETTINGS` with
+/// both settings (SP1 Metal port Z0's `tier-settings=2^27,2^28,auto`). The worker chooses the
+/// server's settings at start (ZS3); an older server would ignore the choice and take its own tier.
+pub(crate) const TIER_SETTINGS_WANTED: &str = "tier-settings=2^27,2^28";
+
+/// The [`SERVER_CAPABILITIES`] that `--capabilities` output `stdout` lacks, then
+/// [`TIER_SETTINGS_WANTED`] when it lacks that (empty: none lacks).
 pub(crate) fn missing_capabilities(stdout: &str) -> Vec<&'static str> {
-    SERVER_CAPABILITIES
+    let mut missing: Vec<&'static str> = SERVER_CAPABILITIES
         .iter()
         .copied()
         .filter(|want| !stdout.lines().any(|line| line.trim() == *want))
-        .collect()
+        .collect();
+    if !crate::sp1_metal_sizing::server_takes_tier_settings(stdout) {
+        missing.push(TIER_SETTINGS_WANTED);
+    }
+    missing
 }
 
 #[cfg(test)]
@@ -258,25 +269,41 @@ mod tests {
 
     #[test]
     fn the_metal_servers_capabilities_are_checked_by_line() {
-        // What the V0 server prints.
-        assert!(
-            missing_capabilities("backend=metal\nexecutor=portable\ncommit=c268e0b45\n").is_empty()
+        // What the Z0 server prints.
+        assert!(missing_capabilities(
+            "backend=metal\nexecutor=portable\ntier-settings=2^27,2^28,auto\ncommit=bf7fa259a\n"
+        )
+        .is_empty());
+        assert!(missing_capabilities(
+            "  backend=metal \n executor=portable\n tier-settings=2^28,2^27 \n"
+        )
+        .is_empty());
+        // The V0 / W3b-gate server, before Z0: it would ignore the worker's choice (ZS3).
+        assert_eq!(
+            missing_capabilities("backend=metal\nexecutor=portable\ncommit=c268e0b45\n"),
+            vec![TIER_SETTINGS_WANTED]
         );
-        assert!(missing_capabilities("  backend=metal \n executor=portable\n").is_empty());
         // A CUDA build's list.
         assert_eq!(
             missing_capabilities("fd-shared-memory\ncommit=abc\n"),
-            vec!["backend=metal", "executor=portable"]
+            vec!["backend=metal", "executor=portable", TIER_SETTINGS_WANTED]
         );
         // Only whole lines count.
         assert_eq!(
-            missing_capabilities("backend=metal-old\nexecutor=portable\n"),
+            missing_capabilities(
+                "backend=metal-old\nexecutor=portable\ntier-settings=2^27,2^28,auto\n"
+            ),
             vec!["backend=metal"]
         );
         assert_eq!(
-            missing_capabilities("backend=metal\n"),
+            missing_capabilities("backend=metal\ntier-settings=2^27,2^28,auto\n"),
             vec!["executor=portable"]
         );
-        assert_eq!(missing_capabilities("").len(), 2);
+        // Both settings must be listed.
+        assert_eq!(
+            missing_capabilities("backend=metal\nexecutor=portable\ntier-settings=2^27,auto\n"),
+            vec![TIER_SETTINGS_WANTED]
+        );
+        assert_eq!(missing_capabilities("").len(), 3);
     }
 }
