@@ -985,6 +985,11 @@ fn retire_server(held: &mut ServerHolders, why: &str) {
 #[cfg(target_os = "macos")]
 const ADAPT_TICK: Duration = Duration::from_secs(1);
 
+/// How long a tier switch waits for the ended server's memory to come back before the new start
+/// reads the Mac (macOS, ZS3d; `metal_tier::wait_for_freed`).
+#[cfg(target_os = "macos")]
+const ADAPT_FREED_WAIT: Duration = Duration::from_secs(10);
+
 /// The commands from the host, read on a thread of their own (macOS, ZS3d), so that the worker loop
 /// can act between jobs while it waits for the next one ([`adapt_between_jobs`]). The frames are
 /// read exactly as before, in order; the thread ends after the first error (EOF included), which
@@ -1036,11 +1041,19 @@ fn adapt_between_jobs(
     match step {
         metal_tier::Step::Restart(why) => {
             let started = Instant::now();
+            let before = metal_tier::before_restart();
             prewarm.abandon(&why);
             retire_server(held, &why);
+            let ended = started.elapsed();
+            // The ended server's pages come back to free + inactive after it has exited: the new
+            // start must not read them as missing.
+            let (waited, back) = metal_tier::wait_for_freed(before, ADAPT_FREED_WAIT);
             tracing::info!(
-                "SP1 Metal adaptation: {why}; the old server ended in {:.2}s, starting the new one",
-                started.elapsed().as_secs_f64()
+                "SP1 Metal adaptation: {why}; the old server ended in {:.2}s, its memory {} after \
+                 {:.2}s more; starting the new one",
+                ended.as_secs_f64(),
+                if back { "was back" } else { "was not all back" },
+                waited.as_secs_f64()
             );
             start_prewarm(
                 held,
@@ -4680,7 +4693,10 @@ mod macos_zs3d_tests {
         ));
         let idle = wait.split_once("adapt_between_jobs(").unwrap().1;
         let idle = &idle[..idle.find(')').unwrap()];
-        assert!(idle.trim_end().ends_with("false"), "idle: every step: {idle}");
+        assert!(
+            idle.trim_end().ends_with("false"),
+            "idle: every step: {idle}"
+        );
         for arm in ["WorkerCommand::Prove {", "WorkerCommand::Benchmark {"] {
             let body = arm_of(lp, arm);
             assert!(
@@ -4712,6 +4728,10 @@ mod macos_zs3d_tests {
         let restart = &restart[..restart.find("metal_tier::Step::Retire").unwrap()];
         assert!(before(restart, "prewarm.abandon(", "retire_server(held"));
         assert!(before(restart, "retire_server(held", "start_prewarm("));
+        // The memory read before the end, waited for after it, before the new start.
+        assert!(before(restart, "before_restart()", "retire_server(held"));
+        assert!(before(restart, "retire_server(held", "wait_for_freed("));
+        assert!(before(restart, "wait_for_freed(", "start_prewarm("));
         let retire = f
             .split_once("metal_tier::Step::Retire(why) => {")
             .unwrap()

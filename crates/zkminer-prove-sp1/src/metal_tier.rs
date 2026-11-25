@@ -1046,7 +1046,13 @@ fn apply_level(state: &mut State, decision: Decision) -> Decision {
             message,
             permanent: false,
         } => {
+            let was_paused = adapter.level() == Some(Level::Paused);
             let change = adapter.start_refused(at, &message);
+            let message = if was_paused {
+                format!("{message}; {}", paused_message(&state.reason))
+            } else {
+                message
+            };
             (
                 Decision::Refuse {
                     message,
@@ -1247,6 +1253,56 @@ fn adapt_sample(pressure: Pressure) {
         }
     }
 }
+
+/// What a server restart should give back: Mach's available memory and this worker's server group
+/// footprint now, before the server is ended ([`wait_for_freed`]).
+pub(crate) fn before_restart() -> Option<(u64, u64)> {
+    Some((mach_available_bytes()?, held_now().own_server))
+}
+
+/// How much of an ended server's footprint must be back in free + inactive before the next server
+/// start reads the Mac: all of it less this slack (other processes move too).
+const FREED_SLACK: u64 = sizing::GIB / 2;
+
+/// After a restart ended the server: wait (at most `timeout`) until Mach's available memory has
+/// risen by the server group's footprint (less [`FREED_SLACK`]), so that the start that follows
+/// does not read the dying server's pages as missing. Measured (ZS3d E2E): 54 ms after the old
+/// server had exited, free + inactive was still 3 GiB short, the start was refused and the
+/// adaptation paused. Stops early once free + inactive no longer rises. Returns how long it waited
+/// and whether the memory came back in full.
+pub(crate) fn wait_for_freed(before: Option<(u64, u64)>, timeout: Duration) -> (Duration, bool) {
+    let started = std::time::Instant::now();
+    let Some((available, own)) = before else {
+        return (Duration::ZERO, true);
+    };
+    let want = available.saturating_add(own.saturating_sub(FREED_SLACK));
+    // Settled: free + inactive has not risen by [`FREED_STEP`] over the last second (other
+    // processes may have taken what the server gave back; measured, an upshift right after the
+    // memory hog was freed waited the whole 10 s for a figure that never came).
+    let mut mark = (
+        std::time::Instant::now(),
+        mach_available_bytes().unwrap_or(0),
+    );
+    loop {
+        let now = mach_available_bytes();
+        if now.is_some_and(|now| now >= want) {
+            return (started.elapsed(), true);
+        }
+        if started.elapsed() >= timeout {
+            return (started.elapsed(), false);
+        }
+        let now = now.unwrap_or(0);
+        if now >= mark.1.saturating_add(FREED_STEP) {
+            mark = (std::time::Instant::now(), now);
+        } else if mark.0.elapsed() >= Duration::from_secs(1) {
+            return (started.elapsed(), false);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// What free + inactive must rise by within a second for [`wait_for_freed`] to keep waiting.
+const FREED_STEP: u64 = 64 << 20;
 
 /// What the worker loop does between jobs for the adaptation ([`between_jobs`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2044,6 +2100,17 @@ mod tests {
         };
         assert_eq!(apply_level(&mut on, refuse.clone()), refuse);
         assert_eq!(on.adapter.as_ref().unwrap().level(), Some(Level::Paused));
+        // Refused again while paused: the message says so.
+        match apply_level(&mut on, refuse.clone()) {
+            Decision::Refuse {
+                message,
+                permanent: false,
+            } => assert!(
+                message.starts_with("short; ") && message.contains("paused for memory"),
+                "{message}"
+            ),
+            other => panic!("{other:?}"),
+        }
         match apply_level(&mut on, start(Setting::Pow27, false)) {
             Decision::Refuse {
                 message,
