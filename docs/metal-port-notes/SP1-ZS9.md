@@ -8,7 +8,7 @@ restart or exit"), PLAN §2.1 ("cold start must be warmed at install or start, n
 deadline"), §3.6 (`SP1_METAL_PREWARM`), H1d's hand-off (prewarm at worker start), and the owner's tier
 decision of 2026-11-24 (a tier switch is a planned server restart between proofs: ZS3/ZS3d).
 
-Branch `sp1int/ZS9` from `sp1-metal-int` @ `b9f6276`. Worktree `/Users/user/zkminer/zk-miner-wt-sp1-ZS9`.
+Branch `sp1int/ZS9` from `sp1-metal-int` @ `b9f6276`; `sp1-metal-int` @ `a1684a1` (ZS6) merged in afterwards, no conflict, worker tests rerun (zs2/zs9 14/14, server_lifecycle 11/11). Worktree `/Users/user/zkminer/zk-miner-wt-sp1-ZS9`.
 Logs, scripts and E2E records: `/Users/user/zkminer/scratch/sp1/W4/ZS9/`.
 
 ## What changed (macOS only; Linux and Windows behaviour unchanged)
@@ -95,6 +95,8 @@ harness `tests/server_faults.rs` on macOS (the pinned SDK panics on arm64, as ZS
   5.05-5.06 GiB.
 - The prewarmed, idle server holds 8.1 GiB footprint (warm and cold), the server after any Groth16 job
   5.05-5.06 GiB. Sampled server peak during a job 18.05-19.06 GiB (server + Groth16 helper).
+- memguard took no action during these runs (its log has no stop or kill after 16:10 local; the runs
+  were 16:53-17:22).
 - Warmup waited 4.3 s for the in-flight prewarm, then ran (its circuit preparation was already done).
 - Worker log lines: `SP1 server prewarm: server up in 0.3s, prover built and a key set up in 4.1s`,
   `ended sp1-gpu-server (per-job lifecycle, after a proof): 1 process(es) gone in 0.00s`.
