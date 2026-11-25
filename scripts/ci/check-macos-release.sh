@@ -34,6 +34,12 @@
 #   pinned one (B9-M26 review);
 # - no risc0-groth16 component file is in the kit, and the worker pins the Groth16 blob BUILDINFO
 #   names (install.sh --with-groth16 downloads that one);
+# - SP1 (BUILDINFO sp1=yes, SP1 Metal port ZS6): the SP1 worker and its Metal server are there and
+#   executable, with the tools that install SP1's Groth16 circuit; the server is a Metal build of
+#   BUILDINFO's sp1_rev and sp1_sdk_version, its metallib by the kit's one compiler; the worker carries
+#   the kill switch (ZKMINER_SP1_METAL, KS1: SP1 on Metal is off by default, owner decision D5) and
+#   the circuit's URL base; the circuit's pins name groth16_vk.bin, and no circuit file is in the kit.
+#   A kit without SP1 (sp1=no, or no sp1 line in an older kit) has none of these files;
 # - install.sh and the tools parse (bash -n).
 set -euo pipefail
 ci=$(cd "$(dirname "$0")" && pwd)
@@ -163,6 +169,18 @@ for f in zkminer provers/zkminer-prove-risc0-metal install.sh tools/install-meta
   [ -x "$k/$f" ] || bad "$f is not executable"
 done
 info() { sed -n "s/^$1=//p" "$k/BUILDINFO"; }
+sp1_files="provers/zkminer-prove-sp1 provers/sp1-gpu-server-metal tools/sp1-groth16.sh tools/sp1-groth16.sha256"
+sp1=$(info sp1)
+case "${sp1:-no}" in
+  yes)
+    for f in $sp1_files; do [ -f "$k/$f" ] || bad "BUILDINFO sp1=yes, but the kit has no $f"; done
+    for f in provers/zkminer-prove-sp1 provers/sp1-gpu-server-metal tools/sp1-groth16.sh; do
+      [ ! -f "$k/$f" ] || [ -x "$k/$f" ] || bad "$f is not executable"
+    done ;;
+  no)
+    for f in $sp1_files; do [ ! -e "$k/$f" ] || bad "BUILDINFO sp1=${sp1:-(none)}, but the kit has $f"; done ;;
+  *) bad "BUILDINFO sp1=$sp1, want yes or no" ;;
+esac
 min=$(info min_macos)
 [ -n "$min" ] || bad "BUILDINFO has no min_macos"
 bin_minos=$(info binaries_minos); metal_target=$(info metal_target)
@@ -177,10 +195,11 @@ done < <(find "$k" -type f ! -name '*.binarchive')
 
 echo "Metal compiler:"
 w=$k/provers/zkminer-prove-risc0-metal
-built_by=$("$ci/check-macos-release.sh" --compilers "$w" 2>&1) || bad "$built_by"
+kernels=("$w"); [ "$sp1" != yes ] || [ ! -f "$k/provers/sp1-gpu-server-metal" ] || kernels+=("$k/provers/sp1-gpu-server-metal")
+built_by=$("$ci/check-macos-release.sh" --compilers "${kernels[@]}" 2>&1) || bad "$built_by"
 claimed=$(info metal_compiler)
 if [ "$(grep -c . <<<"$built_by")" != 1 ]; then
-  bad "the worker's metallibs were built by more than one compiler: $(echo $built_by)"
+  bad "the kit's metallibs ($(for x in "${kernels[@]}"; do basename "$x"; done | tr '\n' ' ')) were built by more than one compiler: $(echo $built_by)"
 elif [ "$built_by" != "$claimed" ]; then
   bad "the worker's metallibs were built by '$built_by', BUILDINFO metal_compiler says '$claimed'"
 fi
@@ -257,9 +276,42 @@ sha=$(info groth16_sha256); url=$(info groth16_url)
 LC_ALL=C grep -aqF "$url" "$w" || bad "the worker does not pin $url (BUILDINFO and the worker disagree)"
 echo "  not bundled; the worker and install.sh --with-groth16 fetch v$(info groth16_version), sha256 ${sha:0:16}..."
 
+if [ "$sp1" = yes ]; then
+  echo "SP1:"
+  sw=$k/provers/zkminer-prove-sp1 ss=$k/provers/sp1-gpu-server-metal
+  if [ -x "$ss" ]; then
+    v=$("$ss" --version 2>&1) || bad "sp1-gpu-server-metal --version failed: $v"
+    [ "$v" = "$(info sp1_sdk_version)" ] || bad "sp1-gpu-server-metal --version says '$v', BUILDINFO sp1_sdk_version '$(info sp1_sdk_version)'"
+    caps=$("$ss" --capabilities 2>&1) || bad "sp1-gpu-server-metal --capabilities failed: $caps"
+    grep -qx 'backend=metal' <<<"$caps" || bad "sp1-gpu-server-metal is not a Metal build: $(echo $caps)"
+    [ "$(sed -n 's/^commit=//p' <<<"$caps")" = "$(info sp1_rev)" ] \
+      || bad "sp1-gpu-server-metal names commit '$(sed -n 's/^commit=//p' <<<"$caps")', BUILDINFO sp1_rev '$(info sp1_rev)'"
+  fi
+  if [ -f "$sw" ]; then
+    LC_ALL=C grep -aqF ZKMINER_SP1_METAL "$sw" || bad "zkminer-prove-sp1 has no SP1-on-Metal kill switch (ZKMINER_SP1_METAL)"
+  fi
+  [ "$(info sp1_metal_default)" = off ] || bad "BUILDINFO sp1_metal_default=$(info sp1_metal_default): SP1 on Metal ships off (owner decision D5)"
+  cv=$(info sp1_circuit_version); su=$(info sp1_groth16_url)
+  [[ "$cv" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || bad "BUILDINFO sp1_circuit_version '$cv' is not v<major>.<minor>.<patch>"
+  base=${su%/*}
+  [ "$su" = "$base/$cv-groth16.tar.gz" ] || bad "BUILDINFO sp1_groth16_url '$su' is not <base>/$cv-groth16.tar.gz"
+  [ ! -f "$sw" ] || LC_ALL=C grep -aqF "$base" "$sw" || bad "zkminer-prove-sp1 does not name $base, where BUILDINFO says its circuit is"
+  pins=$k/tools/sp1-groth16.sha256
+  if [ -f "$pins" ]; then
+    grep -Eq '^[0-9a-f]{64}  groth16_vk\.bin$' "$pins" || bad "tools/sp1-groth16.sha256 pins no groth16_vk.bin"
+    if grep -Evq '^(#.*|[0-9a-f]{64}  [A-Za-z0-9._-]+)?$' "$pins"; then bad "tools/sp1-groth16.sha256 has a line that is no pin"; fi
+  fi
+  g=$(find "$k" -type f \( -name 'groth16_pk.bin' -o -name 'groth16_circuit.bin' -o -name 'constraints.json' \
+        -o -name 'groth16_circuit_stripped.bin' -o -name "$cv-groth16.tar.gz" \) | sed "s|^$k/||")
+  [ -z "$g" ] || bad "the kit holds SP1 Groth16 circuit files (install.sh --with-sp1-groth16 downloads them): $g"
+  echo "  hemilabs/sp1 $(info sp1_rev | cut -c1-12), sp1-gpu-server $(info sp1_sdk_version) (Metal), kill switch, circuit $cv not bundled (pinned file by file)"
+fi
+
 echo "scripts:"
-for s in install.sh tools/install-metal-aot.sh tools/build-metal-aot.sh tools/macos-smoke.sh; do
-  bash -n "$k/$s" || bad "$s does not parse"
+scripts="install.sh tools/install-metal-aot.sh tools/build-metal-aot.sh tools/macos-smoke.sh"
+[ "$sp1" != yes ] || scripts="$scripts tools/sp1-groth16.sh"
+for s in $scripts; do
+  [ ! -f "$k/$s" ] || bash -n "$k/$s" || bad "$s does not parse"
 done
 echo "  parse"
 size=$(stat -f %z "$tarball")

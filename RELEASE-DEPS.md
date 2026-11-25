@@ -185,7 +185,8 @@ against its pointer's sha256. Cargo's own checkout is never modified.
 
 The SP1 worker (`zkminer-prove-sp1`) and its Metal server (`sp1-gpu-server-metal`) build with
 Makefile.mac's SP1 targets (`make -f Makefile.mac help`; `docs/metal-port-notes/SP1-ZS5.md`). The kit
-and CI do not include them yet (items ZS6 and ZS7). What they need beyond the risc0 build:
+includes them when it is built with `KIT_SP1=1` (item ZS6, `docs/macos-beta.md` "The kit with SP1");
+CI does not yet (item ZS7). What they need beyond the risc0 build:
 
 - **Go 1.24 or newer** on `PATH`, for the server only: gnark-ffi's build script runs `go build`
   (cgo) for the native Groth16 prover, a static library the server links with the CoreFoundation and

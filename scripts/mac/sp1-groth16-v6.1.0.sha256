@@ -1,0 +1,14 @@
+# SP1's Groth16 circuit artifacts v6.1.0 (hemilabs/sp1 SP1_CIRCUIT_VERSION): every file of
+# https://sp1-circuits.s3-us-east-2.amazonaws.com/v6.1.0-groth16.tar.gz once unpacked. Read by
+# scripts/mac/sp1-groth16.sh (SP1 Metal port ZS6), which installs nothing that differs. Hashed on
+# 2026-11-24 from the install the W3 Metal Groth16 proofs verified with; groth16_vk.bin equals
+# hemilabs/sp1 crates/verifier/vk-artifacts/groth16_vk.bin, the key SP1's verifier embeds.
+# archive v6.1.0-groth16.tar.gz 6211807514
+# unpacked 8414995033
+d5e777120d9f675aefcc8c0c8786d4043acb8e063646e60818564b44fb2ec457  Groth16Verifier.sol
+48e1db5baca3b102242ebd88280b3689a088076688146cd0d98876f5dacb76d0  SP1VerifierGroth16.sol
+1fb0b3d5f59c45b8f41973b111604aba2402db3c8e887074300ab8d164def92b  constraints.json
+d6a66be2702206e2b1a20bebf7096142864feac9e399a309e5e6e00353264cbc  groth16_circuit.bin
+c3760e0e3b58487f8704680d5b3ad32a9fbca9f3cb0749d69055c4f1271ca167  groth16_pk.bin
+4388a21c687fdd5f218d7e3d13190cac4c5355818d3605fd5fb811df468ee696  groth16_vk.bin
+ee2ac8e094712a87ec3b0dc50ed39704aa90ee066ce4c5bf6160d54f04014c94  groth16_witness.json
