@@ -466,6 +466,29 @@ While it is off:
 The miner reads the config at start. A change takes effect after a restart of the miner, or for the
 environment variable, of the worker. Linux and Windows ignore both the variable and the config key.
 
+### When the SP1 server runs (ZS9)
+
+The SP1 worker on a Mac starts `sp1-gpu-server-metal` and keeps it, by default, for the worker's life
+(`ZKMINER_SP1_SERVER_LIFECYCLE=persistent`). Right after a successful handshake it starts the server in
+the background and has it build its prover with a key setup of the embedded Fibonacci guest, and it
+sets `SP1_METAL_PREWARM=1` for the server, so the first job finds warm pipeline states. Measured on an
+M5 Max (36 GB) at the 16 GiB budget, Fibonacci Groth16 proofs through the real worker and server
+(`docs/metal-port-notes/SP1-ZS9.md`):
+
+| | first job, warm shader cache | first job, cold shader cache | server between jobs |
+|---|---|---|---|
+| persistent, prewarm on (default) | 26.4 s | 28.0 s | 8.1 GiB after the prewarm, 5.1 GiB after a job |
+| persistent, `ZKMINER_SP1_PREWARM=off` | 30.2 s | 61.6 s | none until the first job, 5.1 GiB after it |
+| `ZKMINER_SP1_SERVER_LIFECYCLE=per-job` | 30.2 s, and 29.5 s for the next job (a warm persistent server: 25.8-26.7 s) | not measured | none: the server ends after each job |
+
+- `ZKMINER_SP1_SERVER_LIFECYCLE=per-job` starts the server for each proof or benchmark and ends it
+  after the answer (the worker waits until it and its Groth16 helper have exited). An idle SP1 worker
+  then holds no server memory. `Execute` and `ProgramId` never start a server in this mode.
+- `ZKMINER_SP1_PREWARM=off` (or `0`, `false`, `no`) turns off both the background start and
+  `SP1_METAL_PREWARM`. A value of `SP1_METAL_PREWARM` you set yourself is never changed.
+- Which one should be the default (D12 in the SP1 Metal plan) is the owner's decision; the miner's idle
+  reclaim (ZS11) is what frees a persistent server's memory when RISC Zero needs it.
+
 ## Debug-only environment variables
 
 These work in release builds, zk-miner never sets them, and an operator should not set them on a
