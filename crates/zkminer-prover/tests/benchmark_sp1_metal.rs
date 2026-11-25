@@ -34,6 +34,9 @@ fn a_short_sp1_metal_suite_is_a_failed_uncached_suite_with_sp1_advice() {
     )
     .expect("mock SP1 worker");
     pool.test_set_gpu_tag("sp1:metal:0", "metal");
+    // The mock holds a few MiB: reserve that, not SP1's 18 GiB floor, so this host's free memory
+    // never refuses the slot before the worker answers (the test is of what it answers).
+    pool.test_set_expected_host_peak("sp1", 64 << 20);
     zkminer_prover::engine::init_worker_pool(pool);
 
     let dir = std::env::temp_dir().join(format!("zs4-bench-sp1-metal-{}", std::process::id()));
@@ -66,24 +69,17 @@ fn a_short_sp1_metal_suite_is_a_failed_uncached_suite_with_sp1_advice() {
         assert_eq!(suite.failures.len(), 1, "{name}: {:?}", suite.failures);
         assert_eq!(suite.failures[0].slot_key, "sp1:metal:0");
         assert_eq!(suite.failures[0].gpu_tag, "metal");
-        // The benchmark takes a host-memory reservation like a proof (18 GiB for SP1: the floor of
-        // `memory::budget_from_measurement`, measured or not), so on a busy Mac the slot fails that
-        // way instead: still a failure with the same advice, never a simulated suite.
+        // The short suite itself, never a host-memory refusal (see `test_set_expected_host_peak`).
         let error = &suite.failures[0].error;
-        if error.starts_with("host RAM is short") {
-            eprintln!("{name}: refused for host memory on this busy Mac: {error}");
-        } else {
-            assert!(error.contains("zkop-mix"), "{name}: {error}");
-            assert!(
-                suite
-                    .results
-                    .iter()
-                    .any(|r| r.program_name == "memory-merkle"),
-                "{name}: the rows that proved are kept to be shown: {:?}",
-                suite.results
-            );
-            eprintln!("{name}: the short suite, as intended");
-        }
+        assert!(error.contains("zkop-mix"), "{name}: {error}");
+        assert!(
+            suite
+                .results
+                .iter()
+                .any(|r| r.program_name == "memory-merkle"),
+            "{name}: the rows that proved are kept to be shown: {:?}",
+            suite.results
+        );
         let lines = benchmark::describe_failures(&suite.failures);
         assert!(
             lines.iter().any(|l| l.contains("macos-smoke.sh --sp1")),

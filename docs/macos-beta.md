@@ -483,9 +483,14 @@ A Mac often has more than one user account, and `/private/tmp` is shared by all 
   - **Fix (ZS4).** The dispatcher sets `SP1_GROTH16_QUEUE_DIR` to `~/.zkminer/locks` for the Metal
     worker (`gpu_env`; an operator's own value, inherited, wins) and, as it spawns any SP1 worker on a
     Mac, makes that directory private (`dispatcher::prepare_private_queue_dir`): created with mode
-    0700 (missing parents too), an existing one with group or other access tightened to 0700 (logged),
-    and one that is a symbolic link, not a directory, or owned by another user refused: the variable
-    is then dropped with a warning and the server keeps its `/private/tmp` default. `install.sh`
+    0700 (missing parents too), an existing one with group or other access tightened to 0700 and an
+    extended ACL on it (`chmod +a`, which grants access whatever the mode says) removed (both logged),
+    and one that is a symbolic link, not a directory, or owned by another user refused. The server is
+    given the directory's real path (symbolic links among its parents resolved), and every directory
+    above that real path must be owned by this user or root and not writable by group or other unless
+    sticky, so no other user can move it or swap in another. When a check fails the variable is
+    dropped with a warning and the server keeps its `/private/tmp` default. ACLs on the parents are
+    not read (only their owner and mode). `install.sh`
     creates `~/.zkminer` with `mkdir -p` (0755 under the usual umask 022, measured), home directories
     are `drwxr-x---` with group `staff`, and the queue creates missing directories 0755, so without
     the mode check `~/.zkminer/locks` alone would still let a `staff` user open a 0666 slot file. A
@@ -577,11 +582,20 @@ SP1's own:
   that never started to check both installed SP1 copies for the quarantine mark
   (`~/.zkminer/provers/zkminer-prove-sp1`, `~/.sp1/bin/sp1-gpu-server-metal`).
 - **Only Metal compress scores (PLAN R2).** With `SP1_METAL_HYBRID=1` the worker answers the
-  benchmark with an error naming the variable, and its `--benchmark` exits 1, before any server
-  starts: the hybrid's CPU compress is slower than the whole Metal proof, so its rate would price every
-  job wrong.
-- **The warm-up counts.** The SP1 worker's own `--benchmark` used to discard its warm-up's result;
-  a failed warm-up now fails the run (exit 1), as the RISC Zero worker's does.
+  benchmark with an error naming the variable (nothing is measured or saved), and its `--benchmark`
+  exits 1 before it starts any server. The hybrid's CPU compress is slower than the whole Metal proof,
+  so its rate would price every job wrong. Under the miner the worker's background prewarm (after the
+  handshake and after the warm-up) still starts the hybrid server for jobs, so a refused benchmark
+  can find one running; the refusal does not use it.
+- **The warm-up counts (a Mac only).** The SP1 worker's own `--benchmark` used to discard its
+  warm-up's result; on a Mac a failed warm-up now fails the run (exit 1, `BENCHMARK FAILED: ...`), as
+  the RISC Zero worker's does. `BENCH_ONLY` and `ZKMINER_TEST_FORCE_FAIL` are read by the SP1 worker
+  on a Mac only. Off a Mac the SP1 worker (CUDA and the CPU entry) behaves as before ZS4.
+- **The Memory column.** An SP1 row on the Apple GPU shows the SP1 server's figure for the largest
+  setting the Mac admits (2^28 from a 24 GiB working-set budget, else 2^27; ZS3's table), not the
+  setting the run used: the worker picks 2^27 or 2^28 from the memory available when its server
+  starts and does not tell the miner. `zkminer benchmark` says so under its table; the worker's log
+  line "starting the server with SP1_METAL_TIER_SETTINGS=..." names the setting.
 - **Power state.** The worker logs Low Power Mode, battery and the thermal state at start and at each
   benchmark, and every SP1 row carries them (`BenchmarkEntry::power_state`), so the miner marks an
   SP1 row measured below full speed as it marks a RISC Zero one (W7-M11).
@@ -632,12 +646,12 @@ own data or local checks only.
   requires identical seals (a validation aid, slow). The noise is keyed from a 256-bit OS seed
   (B9-SEC), so ZK holds.
 - `ZKMINER_TEST_FORCE_FAIL=<step>[,<step>...]` (W10-BENCH test aid; the SP1 worker reads it too
-  since ZS4) makes the named benchmark steps fail on purpose without touching the GPU: `warmup` (the
+  since ZS4, on a Mac only) makes the named benchmark steps fail on purpose without touching the GPU: `warmup` (the
   IPC warm-up and the `--benchmark` warm-up proof) or a program name (`memory-merkle`, `zkop-mix`,
   ...). It is read only on the warm-up and benchmark paths, never on a job's proof. A leftover value
   shows as "forced failure (ZKMINER_TEST_FORCE_FAIL=...)" in the failure `zkminer benchmark`
   reports, and `--benchmark` warns at start; unset it.
-- `BENCH_ONLY=<program>` (both workers' `--benchmark`; the SP1 worker since ZS4) runs the warm-up and
+- `BENCH_ONLY=<program>` (both workers' `--benchmark`; the SP1 worker since ZS4, on a Mac only) runs the warm-up and
   that one program (`zkop-mix`: only the score; `fibonacci`: only the warm-up). A name that is not a
   benchmark program exits 2 before any GPU work.
 - `SP1_METAL_HYBRID=1` (the SP1 fork's bring-up hybrid: Metal core, CPU compress, shrink and wrap)

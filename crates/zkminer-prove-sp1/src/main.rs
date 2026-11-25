@@ -392,13 +392,13 @@ mod confinement;
 mod macos_procs;
 #[cfg(target_os = "macos")]
 mod metal_device;
-/// Proving QoS and the power state on a Mac (SP1 Metal port ZS4).
-#[cfg(target_os = "macos")]
-mod metal_start;
 /// `--sp1-metal-memory`: this Mac's SP1 Metal memory figures and its row of the measured-Macs
 /// table (SP1 Metal port ZS12).
 #[cfg(target_os = "macos")]
 mod metal_report;
+/// Proving QoS and the power state on a Mac (SP1 Metal port ZS4).
+#[cfg(target_os = "macos")]
+mod metal_start;
 /// The SP1 Metal server's start-time settings choice (SP1 Metal port ZS3).
 #[cfg(target_os = "macos")]
 mod metal_tier;
@@ -661,11 +661,12 @@ fn main() {
 /// to stderr. Returns the exit code,
 /// which is non-zero unless every program produced its row, so a script can tell.
 ///
-/// `BENCH_ONLY=<name>` runs the warm-up and that one program of it (or only the score, for
-/// `zkop-mix`; only the warm-up, for `fibonacci`). A failed warm-up fails the run (SP1 Metal port
-/// ZS4, the RISC Zero worker's W10-BENCH rule): it used to be discarded, failure included.
+/// On a Mac only (SP1 Metal port ZS4, [`ZS4_BENCH_RULES`]): `BENCH_ONLY=<name>` runs the warm-up
+/// and that one program of it (or only the score, for `zkop-mix`; only the warm-up, for
+/// `fibonacci`), and a failed warm-up fails the run (the RISC Zero worker's W10-BENCH rule). Off a
+/// Mac the warm-up's result is discarded, failure included, and `BENCH_ONLY` is not read, as before.
 fn run_benchmarks_by_hand(device: Option<u32>) -> i32 {
-    let only = std::env::var(BENCH_ONLY_ENV).ok().filter(|o| !o.trim().is_empty());
+    let only = bench_only();
     if let Some(only) = &only {
         if !bench_only_is_known(only) {
             eprintln!(
@@ -712,13 +713,13 @@ fn run_benchmarks_by_hand(device: Option<u32>) -> i32 {
     // Discarded, as under a host: see `warmup_spec`. Its failure fails the run.
     let warmup = [zkminer_prover_protocol::warmup_spec(BACKEND_SP1)];
     let warmed = run_benchmarks(prover, &mut held.benchmark_keys, &warmup, &mut |_, _, _| {});
-    let mut run = if let Some(lost) = warmed.server_lost {
+    let mut run = if ZS4_BENCH_RULES && warmed.server_lost.is_some() {
         BenchmarkRun {
             results: Vec::new(),
             failed: warmed.failed,
-            server_lost: Some(lost),
+            server_lost: warmed.server_lost,
         }
-    } else if !warmed.failed.is_empty() {
+    } else if ZS4_BENCH_RULES && !warmed.failed.is_empty() {
         BenchmarkRun {
             results: Vec::new(),
             failed: warmed
@@ -728,16 +729,20 @@ fn run_benchmarks_by_hand(device: Option<u32>) -> i32 {
                 .collect(),
             server_lost: None,
         }
-    } else if only.as_deref().is_some_and(|o| {
-        o.eq_ignore_ascii_case(zkminer_prover_protocol::BENCH_WARMUP)
-    }) {
+    } else if only
+        .as_deref()
+        .is_some_and(|o| o.eq_ignore_ascii_case(zkminer_prover_protocol::BENCH_WARMUP))
+    {
         // The warm-up alone (the smoke test's one proof): its row is the result.
         warmed
     } else {
         let programs: Vec<BenchmarkProgramSpec> =
             zkminer_prover_protocol::benchmark_suite(BACKEND_SP1)
                 .into_iter()
-                .filter(|p| only.as_deref().is_none_or(|o| p.name.eq_ignore_ascii_case(o)))
+                .filter(|p| {
+                    only.as_deref()
+                        .is_none_or(|o| p.name.eq_ignore_ascii_case(o))
+                })
                 .collect();
         let mut run = run_benchmarks(
             prover,
@@ -770,20 +775,38 @@ fn run_benchmarks_by_hand(device: Option<u32>) -> i32 {
     if run.failed.is_empty() && !run.results.is_empty() {
         0
     } else {
-        eprintln!(
-            "BENCHMARK FAILED: {} did not prove and verify",
-            if run.failed.is_empty() {
-                "nothing".to_string()
-            } else {
-                run.failed
-                    .iter()
-                    .map(|f| f.split(':').next().unwrap_or(f).to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            }
-        );
+        if ZS4_BENCH_RULES {
+            eprintln!(
+                "BENCHMARK FAILED: {} did not prove and verify",
+                if run.failed.is_empty() {
+                    "nothing".to_string()
+                } else {
+                    run.failed
+                        .iter()
+                        .map(|f| f.split(':').next().unwrap_or(f).to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            );
+        }
         1
     }
+}
+
+/// Whether the worker runs SP1 Metal port ZS4's benchmark rules: on a Mac only, so the Linux,
+/// Windows and CUDA SP1 worker behaves as before. They are `BENCH_ONLY` (exit 2 on an unknown
+/// name), a failed warm-up failing `--benchmark` with a `BENCHMARK FAILED: ...` line, and the
+/// `ZKMINER_TEST_FORCE_FAIL` test aid ([`FORCE_FAIL_ENV`]).
+const ZS4_BENCH_RULES: bool = cfg!(target_os = "macos");
+
+/// `BENCH_ONLY`, when set and not blank, on a Mac ([`ZS4_BENCH_RULES`]); `None` elsewhere.
+fn bench_only() -> Option<String> {
+    if !ZS4_BENCH_RULES {
+        return None;
+    }
+    std::env::var(BENCH_ONLY_ENV)
+        .ok()
+        .filter(|o| !o.trim().is_empty())
 }
 
 /// The variable `--benchmark` reads to run one program (as the RISC Zero worker's).
@@ -813,10 +836,13 @@ fn bench_only_is_known(only: &str) -> bool {
 /// the GPU, so the miner's handling of a broken SP1 worker can be checked on a working Mac. `warmup`
 /// fails the IPC `Warmup` and the warm-up proof (`fibonacci`); a program name (`memory-merkle`,
 /// `zkop-mix`, ...) fails that benchmark program. Nothing on the job path (`Prove`, `Execute`) reads
-/// it.
+/// it. Read on a Mac only ([`ZS4_BENCH_RULES`]): elsewhere it is ignored, as before ZS4.
 const FORCE_FAIL_ENV: &str = "ZKMINER_TEST_FORCE_FAIL";
 
 fn force_fail_knob() -> Option<String> {
+    if !ZS4_BENCH_RULES {
+        return None;
+    }
     std::env::var(FORCE_FAIL_ENV).ok()
 }
 
@@ -2863,8 +2889,10 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                     write_message(&mut stdout, &resp)?;
                     continue;
                 }
-                // R2 (ZS4): only Metal compress is benchmarked. Refused before any server starts, so
-                // the host fails this slot's benchmark with the reason instead of pricing it.
+                // R2 (ZS4): only Metal compress is benchmarked. Refused before this arm builds a
+                // prover, so the host fails this slot's benchmark with the reason instead of pricing
+                // it. The worker's background prewarm (after the handshake and after the warm-up)
+                // may already have started the hybrid server for jobs; it is not used here.
                 if let Some(why) = hybrid_benchmark_refusal() {
                     tracing::error!("{why}");
                     let resp = WorkerResponse::Error {
@@ -3387,21 +3415,22 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 }
                 // Outside any proof's watchdog: the artifact download alone can take minutes.
                 tracing::info!("warming up: Groth16 circuit artifacts and helper setup");
-                // Test aid (ZS4): `ZKMINER_TEST_FORCE_FAIL=warmup` fails it before any work.
+                // Test aid (ZS4, a Mac only): `ZKMINER_TEST_FORCE_FAIL=warmup` fails it before any
+                // work. Elsewhere `force_fail_knob` is `None` and the warm-up runs as before.
                 let forced = forced_failure_in(force_fail_knob().as_deref(), "warmup");
                 let warmed = match forced {
                     Some(forced) => Err(anyhow::anyhow!("{forced}")),
                     None => warmup::warm_up(&mut |status, done_bytes, total_bytes| {
-                    // A closed pipe is reported by the final answer's write below.
-                    let _ = write_message(
-                        &mut stdout,
-                        &WorkerResponse::SetupProgress {
-                            request_id,
-                            status: status.to_string(),
-                            done_bytes,
-                            total_bytes,
-                        },
-                    );
+                        // A closed pipe is reported by the final answer's write below.
+                        let _ = write_message(
+                            &mut stdout,
+                            &WorkerResponse::SetupProgress {
+                                request_id,
+                                status: status.to_string(),
+                                done_bytes,
+                                total_bytes,
+                            },
+                        );
                     }),
                 };
                 let resp = match warmed {
@@ -4185,7 +4214,7 @@ fn benchmark_program(
 ) -> Result<BenchmarkEntry> {
     use sp1_sdk::blocking::{Elf, ProveRequest, Prover, SP1Stdin};
 
-    // Test aid (ZS4): fail this step before the GPU sees it. See `FORCE_FAIL_ENV`.
+    // Test aid (ZS4, a Mac only): fail this step before the GPU sees it. See `FORCE_FAIL_ENV`.
     if let Some(forced) = forced_benchmark_failure(force_fail_knob().as_deref(), name) {
         anyhow::bail!("{forced}");
     }
@@ -6337,12 +6366,38 @@ mod zs4_bench_tests {
 
     #[test]
     fn bench_only_names_are_checked() {
-        for n in ["fibonacci", "sha256-chain", "Memory-Merkle", "zkop-mix", "chacha-mix"] {
+        for n in [
+            "fibonacci",
+            "sha256-chain",
+            "Memory-Merkle",
+            "zkop-mix",
+            "chacha-mix",
+        ] {
             assert!(bench_only_is_known(n), "{n}");
         }
         for n in ["memroy-merkle", "fib", "all"] {
             assert!(!bench_only_is_known(n), "{n}");
         }
+    }
+
+    /// ZS4's benchmark rules are a Mac's only: off a Mac `BENCH_ONLY` and the test aid are not read,
+    /// and the warm-up's result stays discarded, so the Linux, Windows and CUDA worker is unchanged.
+    #[test]
+    fn the_zs4_rules_are_a_macs_only() {
+        assert_eq!(ZS4_BENCH_RULES, cfg!(target_os = "macos"));
+        let src = include_str!("main.rs");
+        for f in ["fn bench_only() ", "fn force_fail_knob() "] {
+            let body = &src[src.find(f).unwrap()..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            assert!(body.contains("if !ZS4_BENCH_RULES {"), "{f}");
+        }
+        let by_hand = &src[src.find("fn run_benchmarks_by_hand(").unwrap()..];
+        let by_hand = &by_hand[..by_hand.find("\n}\n").unwrap()];
+        assert!(by_hand.contains("ZS4_BENCH_RULES && warmed.server_lost.is_some()"));
+        assert!(by_hand.contains("ZS4_BENCH_RULES && !warmed.failed.is_empty()"));
+        assert!(by_hand.contains(
+            "if ZS4_BENCH_RULES {\n            eprintln!(\n                \"BENCHMARK FAILED"
+        ));
     }
 
     /// The knob is read on the benchmark paths only: never in the Prove or Execute arms of the

@@ -1728,6 +1728,11 @@ fn note_unexplained_empty_run(failures: &mut Vec<crate::dispatcher::SlotBenchmar
 /// The "Memory" of an SP1 row on an Apple GPU whose figure is `vram` (`hw.memsize` less the host
 /// reserve): the SP1 server group's peak for the larger setting that figure admits as a working-set
 /// budget (`2^28` from 24 GiB, else `2^27`), from ZS3's table (SP1 Metal port ZS4).
+///
+/// It is the most that setting's server takes, not the setting the benchmark ran: the worker
+/// chooses 2^27 or 2^28 from the memory available as its server starts (ZS3) and does not report
+/// the choice to the host (no protocol field carries it), so a busy Mac can run 2^27 under a 2^28
+/// figure. The CLI says so under the table ([`SP1_METAL_MEMORY_NOTE`]).
 fn sp1_metal_row_memory(vram: u64) -> u64 {
     use crate::sp1_metal_sizing::{Setting, WORKING_SET_2P28_MIN_BYTES};
     let setting = if vram >= WORKING_SET_2P28_MIN_BYTES {
@@ -1736,6 +1741,20 @@ fn sp1_metal_row_memory(vram: u64) -> u64 {
         Setting::Pow27
     };
     setting.peak_bytes(vram)
+}
+
+/// What the CLI prints under its device table when a row is SP1 on an Apple GPU (SP1 Metal port
+/// ZS4): what that row's Memory is ([`sp1_metal_row_memory`]) and where the setting that ran is.
+pub const SP1_METAL_MEMORY_NOTE: &str =
+    "SP1 on Metal: Memory is the SP1 server's figure for the largest setting this Mac admits (2^28 \
+     from a 24 GiB working-set budget, else 2^27). The worker picks 2^27 or 2^28 from the memory \
+     available when its server starts, so a busy Mac may have run 2^27: the worker's log line \
+     \"starting the server with SP1_METAL_TIER_SETTINGS=...\" says which.";
+
+/// Whether `d` is an SP1 row on an Apple GPU (its device id is `gpu-metal<n>`, see
+/// `WorkerPool::gpu_device_id`).
+pub fn is_sp1_metal_row(d: &DeviceBenchmark) -> bool {
+    d.prover_backend == zkminer_prover_protocol::BACKEND_SP1 && d.device_id.starts_with("gpu-metal")
 }
 
 /// The failure of a run whose workers started but none of which could benchmark.
@@ -5871,6 +5890,27 @@ mod failure_cache_tests {
             Setting::Pow27.peak_bytes(16 * gib)
         );
         assert!(sp1_metal_row_memory(16 * gib) < sp1_metal_row_memory(28 * gib));
+        // The CLI's note is for those rows only: the id `gpu_device_id` gives an Apple GPU.
+        let row = |id: &str, backend: &str| DeviceBenchmark {
+            program_stages: Vec::new(),
+            device_id: id.to_string(),
+            device_label: id.to_string(),
+            prover_backend: backend.to_string(),
+            throughput: 1.0,
+            power_watts: 0.0,
+            optimal_po2: 21,
+            memory_usage_bytes: 0,
+            max_feasible_po2: 21,
+            program_throughputs: std::collections::HashMap::new(),
+            pci_bus_id: String::new(),
+            po2_samples: Vec::new(),
+            host_peak_bytes: None,
+        };
+        let metal = crate::dispatcher::WorkerPool::gpu_device_id("metal", "0");
+        assert!(is_sp1_metal_row(&row(&metal, "sp1")));
+        assert!(!is_sp1_metal_row(&row(&metal, "risc0")));
+        assert!(!is_sp1_metal_row(&row("gpu0", "sp1")));
+        assert!(SP1_METAL_MEMORY_NOTE.contains("SP1_METAL_TIER_SETTINGS"));
     }
 
     /// SP1 Metal port ZS4: an SP1 slot on the Apple GPU gets the kit's SP1 check and SP1's own

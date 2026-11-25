@@ -383,6 +383,14 @@ fn print_results(results: &benchmark::BenchmarkSuite) {
             );
         }
         println!("{}", "─".repeat(90));
+        // SP1 Metal port ZS4: an SP1 row on an Apple GPU shows its largest setting's figure.
+        if results
+            .device_benchmarks
+            .iter()
+            .any(benchmark::is_sp1_metal_row)
+        {
+            println!("{}", benchmark::SP1_METAL_MEMORY_NOTE);
+        }
         println!();
     }
 

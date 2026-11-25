@@ -2976,21 +2976,31 @@ fn sp1_queue_dir() -> Option<PathBuf> {
 ///
 /// The directory is created with mode 0700 (parents too, where missing). One that exists must be a
 /// directory, not a symbolic link, and owned by this user; one with group or other access (an
-/// earlier run, or `mkdir -p` under umask 022, leaves 0755) is tightened to 0700. When that cannot
-/// be done the variable is removed from `env`, with a warning: the server then falls back to its own
+/// earlier run, or `mkdir -p` under umask 022, leaves 0755) is tightened to 0700, and an extended
+/// ACL on it (`chmod +a`, which grants access whatever the mode says) is removed. Its real path
+/// (symbolic links in the parents resolved) is what `env` then names, and every directory above that
+/// real path must be owned by this user or by root and not writable by group or other unless it is
+/// sticky, so no other user can move the directory or put another in its place. When any of that
+/// fails the variable is removed from `env`, with a warning: the server then falls back to its own
 /// default queue (`/private/tmp`), as before this change, which can delay a wrap but not fail a proof.
 #[cfg(target_os = "macos")]
 pub(crate) fn prepare_private_queue_dir(env: &mut HashMap<String, String>) {
     let Some(dir) = env.get(SP1_QUEUE_DIR_ENV).map(PathBuf::from) else {
         return;
     };
-    if let Err(e) = make_private_dir(&dir) {
-        tracing::warn!(
-            "SP1's final-wrap queue directory {} cannot be made private ({e}); the SP1 server uses \
-             its default queue in /private/tmp instead, which other users of this Mac can reach",
-            dir.display()
-        );
-        env.remove(SP1_QUEUE_DIR_ENV);
+    match make_private_dir(&dir) {
+        Ok(real) => {
+            env.insert(SP1_QUEUE_DIR_ENV.into(), real.display().to_string());
+        }
+        Err(e) => {
+            tracing::warn!(
+                "SP1's final-wrap queue directory {} cannot be made private ({e}); the SP1 server \
+                 uses its default queue in /private/tmp instead, which other users of this Mac can \
+                 reach",
+                dir.display()
+            );
+            env.remove(SP1_QUEUE_DIR_ENV);
+        }
     }
 }
 
@@ -3009,9 +3019,10 @@ pub(crate) fn with_private_queue_dir(
     env
 }
 
-/// Creates `dir` (mode 0700) or checks and tightens it: see [`prepare_private_queue_dir`].
+/// Creates `dir` (mode 0700) or checks and tightens it, and returns its real path: see
+/// [`prepare_private_queue_dir`].
 #[cfg(target_os = "macos")]
-fn make_private_dir(dir: &std::path::Path) -> std::result::Result<(), String> {
+fn make_private_dir(dir: &std::path::Path) -> std::result::Result<PathBuf, String> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -3030,16 +3041,116 @@ fn make_private_dir(dir: &std::path::Path) -> std::result::Result<(), String> {
             meta.uid()
         ));
     }
+    let real = std::fs::canonicalize(dir).map_err(|e| format!("real path: {e}"))?;
+    for parent in real.ancestors().skip(1) {
+        let m = std::fs::metadata(parent).map_err(|e| format!("stat {}: {e}", parent.display()))?;
+        if m.uid() != uid && m.uid() != 0 {
+            return Err(format!(
+                "{} is owned by uid {}, not this user or root",
+                parent.display(),
+                m.uid()
+            ));
+        }
+        if m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0 {
+            return Err(format!(
+                "{} can be written by other users (mode {:o})",
+                parent.display(),
+                m.mode() & 0o7777
+            ));
+        }
+    }
     if meta.mode() & 0o077 != 0 {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("chmod 700: {e}"))?;
         tracing::info!(
             "SP1's final-wrap queue directory {} had mode {:o}; now 0700",
-            dir.display(),
+            real.display(),
             meta.mode() & 0o777
         );
     }
-    Ok(())
+    if macos_acl::has_extended_acl(&real)? {
+        macos_acl::clear_extended_acl(&real)?;
+        if macos_acl::has_extended_acl(&real)? {
+            return Err("its ACL could not be removed".to_string());
+        }
+        tracing::info!(
+            "SP1's final-wrap queue directory {} had an access control list; removed",
+            real.display()
+        );
+    }
+    Ok(real)
+}
+
+/// The extended ACL of a directory on a Mac (`chmod +a` / `chmod -N`), through libSystem's POSIX.1e
+/// ACL calls (SP1 Metal port ZS4: the queue directory's privacy check). The libc crate does not bind
+/// them, and they are part of libSystem, which every Mac binary links.
+#[cfg(target_os = "macos")]
+mod macos_acl {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    /// `acl_type_t` `ACL_TYPE_EXTENDED` (`<sys/acl.h>`).
+    const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+    /// `ACL_FIRST_ENTRY` (`<sys/acl.h>`).
+    const ACL_FIRST_ENTRY: c_int = 0;
+
+    extern "C" {
+        fn acl_get_link_np(path: *const c_char, ty: c_int) -> *mut c_void;
+        fn acl_set_link_np(path: *const c_char, ty: c_int, acl: *mut c_void) -> c_int;
+        fn acl_init(count: c_int) -> *mut c_void;
+        fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry: *mut *mut c_void) -> c_int;
+        fn acl_free(obj: *mut c_void) -> c_int;
+    }
+
+    fn c_path(path: &Path) -> Result<CString, String> {
+        CString::new(path.as_os_str().as_bytes()).map_err(|_| "a NUL in the path".to_string())
+    }
+
+    /// Whether `path` carries an extended ACL with at least one entry.
+    pub(super) fn has_extended_acl(path: &Path) -> Result<bool, String> {
+        let p = c_path(path)?;
+        // SAFETY: `p` is a NUL-terminated path that outlives the call; a null result is handled.
+        let acl = unsafe { acl_get_link_np(p.as_ptr(), ACL_TYPE_EXTENDED) };
+        if acl.is_null() {
+            let e = std::io::Error::last_os_error();
+            // ENOENT: no extended ACL on the file.
+            return match e.raw_os_error() {
+                Some(libc::ENOENT) => Ok(false),
+                _ => Err(format!("read its ACL: {e}")),
+            };
+        }
+        let mut entry: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `acl` is a live ACL from `acl_get_link_np`, `entry` a valid out-pointer; the ACL
+        // is freed once, after its last use.
+        let any = unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) } == 0;
+        // SAFETY: as above.
+        unsafe { acl_free(acl) };
+        Ok(any)
+    }
+
+    /// Replaces the extended ACL of `path` with an empty one (`chmod -N`).
+    pub(super) fn clear_extended_acl(path: &Path) -> Result<(), String> {
+        let p = c_path(path)?;
+        // SAFETY: allocates an empty ACL; a null result is handled.
+        let empty = unsafe { acl_init(0) };
+        if empty.is_null() {
+            return Err(format!(
+                "remove its ACL: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `p` is a NUL-terminated path and `empty` a live ACL, freed once after the call.
+        let rc = unsafe { acl_set_link_np(p.as_ptr(), ACL_TYPE_EXTENDED, empty) };
+        let e = std::io::Error::last_os_error();
+        // SAFETY: as above.
+        unsafe { acl_free(empty) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!("remove its ACL: {e}"))
+        }
+    }
 }
 
 /// Pool of worker processes, keyed by compound slot key.
@@ -11113,6 +11224,16 @@ impl WorkerPool {
             .map(|e| e.intentional_kill.load(Ordering::Acquire))
     }
 
+    /// Tests: the host-memory figure a proof or benchmark of `backend` reserves, in place of what a
+    /// suite would publish (`set_expected_host_peaks`), so a test of what a worker answers is not
+    /// refused by this host's free memory first (SP1 Metal port ZS4).
+    pub fn test_set_expected_host_peak(&self, backend: &str, bytes: u64) {
+        self.expected_peaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(backend.to_string(), bytes);
+    }
+
     /// Set a test worker's GPU tag (e.g. `metal`, whose recycle policy differs; M9).
     pub fn test_set_gpu_tag(&self, key: &str, tag: &str) {
         if let Some(mut s) = self.workers.get(key).and_then(|e| e.slot.lock().ok()) {
@@ -15034,8 +15155,10 @@ mod declined_backend_tests {
         assert_eq!(sp1.get(SP1_QUEUE_DIR_ENV), want.as_ref(), "{sp1:?}");
     }
 
-    /// ZS4: the queue directory is created 0700, an existing one is tightened, and one that is a
-    /// symbolic link is refused (the variable is then dropped and the server keeps its default).
+    /// ZS4: the queue directory is created 0700, an existing one is tightened and loses any ACL, one
+    /// that is a symbolic link, owned by someone else or under a parent other users can write is
+    /// refused (the variable is then dropped and the server keeps its default), and the variable
+    /// names the directory's real path.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_sp1_queue_dir_is_made_private() {
@@ -15046,11 +15169,14 @@ mod declined_backend_tests {
             HashMap::from([(SP1_QUEUE_DIR_ENV.to_string(), p.display().to_string())])
         };
         // Missing, with a missing parent: both created 0700.
+        // The variable then names its real path (the temporary directory is under `/var`, a
+        // symbolic link to `/private/var`).
         let fresh = root.path().join("home/.zkminer/locks");
         let env = with_private_queue_dir("sp1", &env_for(&fresh));
+        let real = std::fs::canonicalize(&fresh).unwrap();
         assert_eq!(
             env.get(SP1_QUEUE_DIR_ENV),
-            env_for(&fresh).get(SP1_QUEUE_DIR_ENV)
+            Some(&real.display().to_string())
         );
         assert_eq!(mode(&fresh), 0o700);
         assert_eq!(mode(fresh.parent().unwrap()), 0o700);
@@ -15074,6 +15200,57 @@ mod declined_backend_tests {
         let file = root.path().join("file");
         std::fs::write(&file, b"x").unwrap();
         assert!(make_private_dir(&file).is_err());
+        // An extended ACL on a 0700 directory (it grants access whatever the mode says): removed.
+        let acl = root.path().join("acl");
+        std::fs::create_dir(&acl).unwrap();
+        std::fs::set_permissions(&acl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let st = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow list,add_file,search,delete_child"])
+            .arg(&acl)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(macos_acl::has_extended_acl(&acl).unwrap());
+        let env = with_private_queue_dir("sp1", &env_for(&acl));
+        assert!(env.contains_key(SP1_QUEUE_DIR_ENV), "{env:?}");
+        assert!(!macos_acl::has_extended_acl(&acl).unwrap());
+        let ls = std::process::Command::new("/bin/ls")
+            .arg("-led")
+            .arg(&acl)
+            .output()
+            .unwrap();
+        let ls = String::from_utf8_lossy(&ls.stdout);
+        assert!(!ls.contains("allow"), "{ls}");
+        // A symbolic link among the parents: resolved, and the real path is what the server gets.
+        let real_home = root.path().join("real-home");
+        std::fs::create_dir(&real_home).unwrap();
+        let linked_home = root.path().join("linked-home");
+        std::os::unix::fs::symlink(&real_home, &linked_home).unwrap();
+        let env = with_private_queue_dir("sp1", &env_for(&linked_home.join("locks")));
+        let real = std::fs::canonicalize(real_home.join("locks")).unwrap();
+        assert_eq!(
+            env.get(SP1_QUEUE_DIR_ENV),
+            Some(&real.display().to_string())
+        );
+        // A parent other users can write to (not sticky): refused, whatever the directory's mode.
+        let shared = root.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let env = with_private_queue_dir("sp1", &env_for(&shared.join("locks")));
+        assert!(!env.contains_key(SP1_QUEUE_DIR_ENV), "{env:?}");
+        let e = make_private_dir(&shared.join("locks")).unwrap_err();
+        assert!(e.contains("can be written by other users"), "{e}");
+        // The same parent made sticky (as `/private/tmp`): other users cannot move what is ours.
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert!(make_private_dir(&shared.join("locks")).is_ok());
+        // Through a symbolic link into that writable parent: the real path's parents are checked.
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let to_shared = root.path().join("to-shared");
+        std::os::unix::fs::symlink(&shared, &to_shared).unwrap();
+        assert!(make_private_dir(&to_shared.join("other")).is_err());
+        // A directory owned by another user (root here): refused.
+        let e = make_private_dir(std::path::Path::new("/usr/share")).unwrap_err();
+        assert!(e.contains("owned by uid 0"), "{e}");
         // Not an SP1 worker, or no variable: nothing is touched.
         let other = root.path().join("risc0");
         let env = with_private_queue_dir("risc0", &env_for(&other));
