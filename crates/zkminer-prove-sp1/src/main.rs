@@ -2711,6 +2711,13 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 // macOS (ZS9): the handshake passed (the kill switch and the Mac checks of
                 // `sp1_usability`), so start the server in the background now: the first job then
                 // finds it running, its prover built and its pipeline states made.
+                // macOS (ZS3d): adapt the server's settings to the memory available from now on (a
+                // proving worker only; off when the operator forced a setting). Before the prewarm,
+                // so that its server start is the adaptation's first.
+                #[cfg(target_os = "macos")]
+                if !sp1_measure_only() {
+                    metal_tier::adapt_start();
+                }
                 #[cfg(target_os = "macos")]
                 start_prewarm(
                     &held,
@@ -2720,12 +2727,6 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                     "after the handshake",
                     true,
                 );
-                // macOS (ZS3d): and adapt the server's settings to the memory available from now
-                // on (a proving worker only; off when the operator forced a setting).
-                #[cfg(target_os = "macos")]
-                if !sp1_measure_only() {
-                    metal_tier::adapt_start();
-                }
             }
 
             WorkerCommand::Capabilities => {
@@ -4677,10 +4678,9 @@ mod macos_zs3d_tests {
             "RecvTimeoutError::Timeout",
             "adapt_between_jobs("
         ));
-        assert!(
-            wait.contains("false,\n                ),"),
-            "idle: every step"
-        );
+        let idle = wait.split_once("adapt_between_jobs(").unwrap().1;
+        let idle = &idle[..idle.find(')').unwrap()];
+        assert!(idle.trim_end().ends_with("false"), "idle: every step: {idle}");
         for arm in ["WorkerCommand::Prove {", "WorkerCommand::Benchmark {"] {
             let body = arm_of(lp, arm);
             assert!(
@@ -4740,6 +4740,8 @@ mod macos_zs3d_tests {
             guard.trim_end().ends_with("if !sp1_measure_only() {"),
             "{guard}"
         );
+        // Before the prewarm, whose server start is then the adaptation's first.
+        assert!(before(hello, "metal_tier::adapt_start()", "start_prewarm("));
     }
 
     /// The command reader reads frames as the loop did, and stops after the first error.

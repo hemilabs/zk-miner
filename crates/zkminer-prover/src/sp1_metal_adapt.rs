@@ -141,11 +141,16 @@ pub struct Config {
     pub flap_window: Duration,
     /// The holds are at most `2^max_backoff` times their base.
     pub max_backoff: u32,
+    /// For this long after a server start the samples neither count towards a drop nor towards a
+    /// rise: a starting server's footprint and the memory macOS spends beside it (its pipeline
+    /// states, file-backed pages) move by about a GiB for a few seconds (ZS3d E2E), which would
+    /// otherwise read as a shortage right after a downshift.
+    pub settle: Duration,
 }
 
 /// The variables [`Config::from_lookup`] reads, with the field each sets: seconds, except the
 /// margin (a byte count, `1G` style) and the sample count.
-pub const CONFIG_ENVS: [(&str, &str); 8] = [
+pub const CONFIG_ENVS: [(&str, &str); 9] = [
     ("ZKMINER_SP1_METAL_ADAPT_SAMPLE_SECS", "sample"),
     ("ZKMINER_SP1_METAL_ADAPT_DOWN_SAMPLES", "down_samples"),
     ("ZKMINER_SP1_METAL_ADAPT_UP_SECS", "up_hold"),
@@ -154,11 +159,13 @@ pub const CONFIG_ENVS: [(&str, &str); 8] = [
     ("ZKMINER_SP1_METAL_ADAPT_MARGIN", "margin"),
     ("ZKMINER_SP1_METAL_ADAPT_RISC0_SECS", "risc0_horizon"),
     ("ZKMINER_SP1_METAL_ADAPT_FLAP_SECS", "flap_window"),
+    ("ZKMINER_SP1_METAL_ADAPT_SETTLE_SECS", "settle"),
 ];
 
 impl Config {
     /// Downshift after 3 samples (15 s), upshift after 5 minutes at 1 GiB of margin and 10 minutes
-    /// after any change, resume after 1 minute; RISC Zero looked back on for 30 minutes.
+    /// after any change, resume after 1 minute; RISC Zero looked back on for 30 minutes; 30 s of
+    /// settling after each server start.
     pub const DEFAULT: Config = Config {
         sample: Duration::from_secs(5),
         down_samples: 3,
@@ -169,6 +176,7 @@ impl Config {
         risc0_horizon: Duration::from_secs(1800),
         flap_window: Duration::from_secs(1800),
         max_backoff: 4,
+        settle: Duration::from_secs(30),
     };
 
     /// [`Config::DEFAULT`] with what `get` returns for [`CONFIG_ENVS`] (the worker passes the
@@ -200,6 +208,7 @@ impl Config {
                             "resume_hold" => cfg.resume_hold = d,
                             "dwell" => cfg.dwell = d,
                             "risc0_horizon" => cfg.risc0_horizon = d,
+                            "settle" => cfg.settle = d,
                             _ => cfg.flap_window = d,
                         }
                         true
@@ -263,6 +272,8 @@ pub struct Adapter {
     last_change: Option<Duration>,
     last_rise: Option<Duration>,
     last_drop: Option<Duration>,
+    /// The last server start ([`Adapter::started`]), for [`Config::settle`].
+    last_start: Option<Duration>,
     backoff: u32,
     /// What the RISC Zero workers held at each sample within the horizon.
     risc0: VecDeque<(Duration, u64)>,
@@ -279,6 +290,7 @@ impl Adapter {
             last_change: None,
             last_rise: None,
             last_drop: None,
+            last_start: None,
             backoff: 0,
             risc0: VecDeque::new(),
         }
@@ -348,6 +360,7 @@ impl Adapter {
     /// it is lower than the level (a start that found less memory than the samples), and is set by
     /// it before any level exists. A change only when the level moved.
     pub fn started(&mut self, at: Duration, setting: Setting) -> Option<Change> {
+        self.last_start = Some(at);
         let to = Level::Run(setting);
         match self.level {
             Some(Level::Run(cap)) if setting >= cap => None,
@@ -406,6 +419,15 @@ impl Adapter {
         self.record_risc0(s.at, m.risc0_held);
         // Before the first server start ZS3's rule decides; there is nothing to adapt yet.
         let level = self.level?;
+        // A server that has just started: its memory is still moving (see `Config::settle`).
+        if self
+            .last_start
+            .is_some_and(|t| s.at.saturating_sub(t) < self.cfg.settle)
+        {
+            self.good_since = None;
+            self.good_floor = None;
+            return None;
+        }
         let gib = |b: u64| b as f64 / sizing::GIB as f64;
         match level {
             Level::Run(running) => {
@@ -647,6 +669,7 @@ mod tests {
             risc0_horizon: Duration::from_secs(600),
             flap_window: Duration::from_secs(900),
             max_backoff: 4,
+            settle: Duration::ZERO,
         }
     }
 
@@ -850,6 +873,44 @@ mod tests {
             }
         }
         assert!(rose.is_none(), "{rose:?}");
+    }
+
+    /// A dip right after a server start (the restart's own transient) does not drop the level; one
+    /// that outlasts the settling time does.
+    #[test]
+    fn a_start_settles_before_its_samples_count() {
+        let mut cfg = quick();
+        cfg.settle = Duration::from_secs(10);
+        let mut a = Adapter::new(cfg);
+        a.started(Duration::ZERO, Setting::Pow27);
+        let s = |t, u| Sample {
+            at: Duration::from_secs(t),
+            memory: Some(mac(u)),
+            pressure: Pressure::Normal,
+        };
+        // 2^27's line is 23.45 GiB: four samples under it within 10 s of the start, then fine.
+        for t in [2, 4, 6, 8] {
+            assert!(a.observe(&s(t, 22.9)).is_none(), "{t}");
+        }
+        assert!(a.observe(&s(10, 24.0)).is_none());
+        assert_eq!(a.level(), Some(Level::Run(Setting::Pow27)));
+        // A shortage that goes on past the settling time pauses as usual (3 samples).
+        assert!(a.observe(&s(12, 22.9)).is_none());
+        assert!(a.observe(&s(14, 22.9)).is_none());
+        assert_eq!(a.observe(&s(16, 22.9)).map(|c| c.to), Some(Level::Paused));
+        // A rise does not count the settling samples either: started at 2^27 at t=100, 2^28 fits
+        // from t=100 on, the 60 s hold counts from t=110.
+        let mut b = Adapter::new(cfg);
+        b.started(Duration::from_secs(100), Setting::Pow27);
+        let mut rose = None;
+        for t in (102..300).step_by(2) {
+            if let Some(c) = b.observe(&s(t, 30.0)) {
+                rose = Some((t, c.to));
+                break;
+            }
+        }
+        // ... and the 120 s dwell from the start at t=100 holds it until t=220.
+        assert_eq!(rose, Some((220, Level::Run(Setting::Pow28))));
     }
 
     /// Critical pressure drops one step on one sample; warning pressure stops a rise.

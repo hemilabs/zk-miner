@@ -1154,16 +1154,23 @@ pub(crate) fn adapt_start() -> bool {
         }
         tracing::info!(
             "SP1 Metal adaptation on: sampling every {}s; down after {} sample(s), up after {}s \
-             with a {:.2} GiB margin and {}s after any change, resume after {}s",
+             with a {:.2} GiB margin and {}s after any change, resume after {}s, {}s of settling \
+             after a server start",
             cfg.sample.as_secs(),
             cfg.down_samples,
             cfg.up_hold.as_secs(),
             gib(cfg.margin),
             cfg.dwell.as_secs(),
-            cfg.resume_hold.as_secs()
+            cfg.resume_hold.as_secs(),
+            cfg.settle.as_secs()
         );
         {
             let mut st = state();
+            // A server started before this (none should: the handshake starts the adaptation
+            // before its prewarm) is the adaptation's first start.
+            if let Some(running) = st.chosen {
+                adapter.started(now_unix(), running);
+            }
             st.adapter = Some(adapter);
             st.state_file = state_file;
             write_record(&mut st, now_unix());

@@ -561,6 +561,32 @@ and server (`docs/metal-port-notes/SP1-ZS9.md`):
 - Which lifecycle should be the default (D12 in the SP1 Metal plan) is the owner's decision; the
   miner's idle reclaim (ZS11) is what frees a persistent server's memory when RISC Zero needs it.
 
+### The SP1 server's settings follow the memory available (ZS3, ZS3d)
+
+At each server start the SP1 worker chooses the server's settings, `2^28` (faster) or `2^27`
+(smaller), from the memory available then (ZS3). While it runs it keeps sampling the Mac (free +
+inactive memory, its own server group's footprint, the RISC Zero workers', macOS's memory-pressure
+level; every 5 s and at once when the pressure level changes) and moves between them **between
+proofs**, never during one (`docs/metal-port-notes/SP1-ZS3d.md`):
+
+- **Down fast.** When the running setting no longer fits on 3 samples in a row (one at critical
+  pressure), the worker ends its server between jobs and starts one with `2^27`; when neither fits it
+  **pauses**: it ends the server, refuses SP1 proofs with a "paused for memory" error (not a decline:
+  the handshake stands) and the miner claims no SP1 job meanwhile.
+- **Up slowly.** Back to `2^28`, or out of a pause, only after the setting has fitted with 1 GiB to
+  spare on every sample for 5 minutes (1 minute for a pause), and at least 10 minutes after the last
+  change. Each drop soon after a rise doubles those waits (up to 16 times), so memory that comes and
+  goes does not make the server restart over and over. A RISC Zero worker is charged at the most it
+  held over the last 30 minutes, so SP1 does not grow into memory RISC Zero just used.
+- **Cost of a switch:** ending the server (well under a second) and starting the new one in the
+  background (server and key setup, about 4-5 s on a warm shader cache), measured on an M5 Max.
+- `ZKMINER_SP1_METAL_ADAPT=off` keeps whatever each server start chose; `SP1_METAL_TIER_SETTINGS=2^27`
+  or `2^28` (the operator's own choice) also turns the adaptation off. The waits can be set with
+  `ZKMINER_SP1_METAL_ADAPT_{SAMPLE,UP,RESUME,DWELL,SETTLE,RISC0,FLAP}_SECS`,
+  `ZKMINER_SP1_METAL_ADAPT_DOWN_SAMPLES` and `ZKMINER_SP1_METAL_ADAPT_MARGIN` (for tests).
+- ZS2's footprint guard stays the emergency stop: a proof whose group passes the worker's ceiling is
+  still ended (exit 137), whatever the setting.
+
 ## Debug-only environment variables
 
 These work in release builds, zk-miner never sets them, and an operator should not set them on a
