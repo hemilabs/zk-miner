@@ -4,15 +4,18 @@
 //! The workers are discovered and spawned as `zkminer run` spawns them, with the kill switch on for
 //! this process only (`ZKMINER_SP1_METAL=1`, KS1). The job is built here:
 //! - an SP1 Groth16 job (`proofSystemId` = `sp1.groth16.v1`) for the fibonacci guest;
-//! - its `programId` derived by the miner's own pre-claim step (`WorkerPool::derive_program_id`, the
-//!   SP1 verifying-key hash);
+//! - its `programId` given in `ZKMINER_TEST_SP1_PROGRAM_ID` (as a job carries it to `zkminer run`,
+//!   whose measure worker checks the ELF against it), or else derived on a measure worker as
+//!   `zkminer simulate` derives it (`WorkerPool::derive_program_id`, the SP1 verifying-key hash);
 //! - its input a `u32`;
 //! - bound by a FULL journal hash, and in a second descriptor by a FIELDS range.
 //!
 //! The steps follow `run.rs`'s `process_job_lifecycle`, minus the chain:
-//! 1. **Pre-claim.** The program id is derived, then `Execute` runs on a measure worker
-//!    (`execute_cycles`, with the job's `programId`). The measured journal must satisfy both
-//!    descriptors' bindings (`check_journal_binding`); a wrong-journal descriptor must fail it.
+//! 1. **Pre-claim, for every job.** `Execute` runs on a measure worker (`execute_cycles`, with the
+//!    job's `programId`). A host-memory refusal is transient for the miner, so it is retried every
+//!    10 s for up to `ZKMINER_TEST_SP1_MEASURE_WAIT_SECS` (default 180), and each refusal is
+//!    reported. The measured journal must satisfy both descriptors' bindings
+//!    (`check_journal_binding`); a wrong-journal descriptor must fail it.
 //! 2. **The claim gate.** `backend_fits_for_claim` admits the job at the pool's SP1 charge (ZS3's
 //!    table figure on a Mac), and SP1 is not paused (`sp1_metal_paused`, ZS3d). The claim
 //!    transaction itself is **simulated**: nothing is sent.
@@ -44,7 +47,9 @@
 //! Other knobs:
 //! - `ZKMINER_TEST_SP1_FIB_N` (default 1000), the job's input;
 //! - `ZKMINER_TEST_SP1_JOBS` (default 2), how many jobs are proved one after the other. Each one gets
-//!   its own job id, and all of them go through steps 3-5;
+//!   its own job id, and all of them go through steps 1-5;
+//! - `ZKMINER_TEST_SP1_UNCLAIMED` (default 0): that many jobs are measured first (steps 1 and 2) and
+//!   then not claimed, as the miner screens jobs it does not take;
 //! - `ZKMINER_SP1_SERVER_LIFECYCLE=per-job` and `MTL_SHADER_CACHE_SIZE=0` (a cold shader cache) are
 //!   passed to the workers as they are.
 //!
@@ -251,86 +256,48 @@ fn an_sp1_job_goes_through_the_claim_path_on_metal_with_no_chain() {
         "no {SP1} (connected: {connected:?})"
     );
 
-    // 1. Pre-claim: the program id, the measurement, the bindings.
-    let t = Instant::now();
-    let derived = pool
-        .derive_program_id("sp1", &elf, Some(Duration::from_secs(600)))
-        .expect("derive the SP1 program id");
-    let program_id = B256::from(derived.program_id);
-    eprintln!(
-        "RESULT programId {program_id} (SP1 vkey hash) derived in {:.1}s",
-        t.elapsed().as_secs_f64()
-    );
-    // A host-RAM shortage is transient for the miner (`measure_cycles`: no strike, the job is tried
-    // again on a later pass), so it is retried here too, every 10 s for up to
-    // `ZKMINER_TEST_SP1_MEASURE_WAIT_SECS` (default 180), and each refusal is reported.
-    let wait = Duration::from_secs(
-        std::env::var("ZKMINER_TEST_SP1_MEASURE_WAIT_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(180),
-    );
-    let t = Instant::now();
-    let measured = loop {
-        match pool.execute_cycles(
-            "sp1",
-            &elf,
-            &input,
-            Some(Duration::from_secs(300)),
-            Some(program_id.0),
-            None,
-        ) {
-            Ok(m) => break m,
-            Err(e)
-                if e.downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
-                    .is_some()
-                    && t.elapsed() < wait =>
-            {
-                eprintln!(
-                    "RESULT measurement refused after {:.1}s (transient, tried again in 10 s): {e:#}",
-                    t.elapsed().as_secs_f64()
-                );
-                std::thread::sleep(Duration::from_secs(10));
-            }
-            Err(e) => panic!(
-                "execute (pre-claim measurement) after {:.1}s: {e:#}",
+    // The job's programId: given (`ZKMINER_TEST_SP1_PROGRAM_ID`, as a job carries it: `zkminer run`
+    // derives nothing, its measure worker checks the ELF against it), or derived by the measure worker
+    // as `zkminer simulate` derives it.
+    let program_id: B256 = match std::env::var("ZKMINER_TEST_SP1_PROGRAM_ID") {
+        Ok(id) => id
+            .parse()
+            .expect("ZKMINER_TEST_SP1_PROGRAM_ID is a 0x-hex bytes32"),
+        Err(_) => {
+            let t = Instant::now();
+            let derived = pool
+                .derive_program_id("sp1", &elf, Some(Duration::from_secs(600)))
+                .expect("derive the SP1 program id");
+            eprintln!(
+                "RESULT programId {} (SP1 vkey hash) derived in {:.1}s",
+                B256::from(derived.program_id),
                 t.elapsed().as_secs_f64()
-            ),
+            );
+            B256::from(derived.program_id)
         }
     };
-    let journal = measured
-        .journal
-        .clone()
-        .expect("the worker reports the whole journal");
-    eprintln!(
-        "RESULT executed: {} cycles, journal {} bytes, peak {} bytes, {:.1}s",
-        measured.cycles,
-        journal.len(),
-        measured.peak_host_bytes,
-        t.elapsed().as_secs_f64()
-    );
-    assert_eq!(journal, want_journal, "fib({n}) as the guest commits it");
     let psid = sp1_groth16_v1_id();
     let first_8 = {
         let mut f = B256::ZERO;
         f.0[..4].copy_from_slice(&8u32.to_be_bytes());
         f
     };
+    // The submitter binds the journal its input commits.
     let full = descriptor(
         program_id,
         &input,
-        full_hash(psid, program_id, &journal),
+        full_hash(psid, program_id, &want_journal),
         B256::ZERO,
         "zkminer ZS10 full",
     );
     let fields = descriptor(
         program_id,
         &input,
-        fields_hash(&journal, first_8),
+        fields_hash(&want_journal, first_8),
         first_8,
         "zkminer ZS10 fields",
     );
-    let mut wrong = journal.clone();
+    let mut wrong = want_journal.clone();
     wrong[0] ^= 1;
     let wrong_job = descriptor(
         program_id,
@@ -340,26 +307,86 @@ fn an_sp1_job_goes_through_the_claim_path_on_metal_with_no_chain() {
         "zkminer ZS10 wrong journal",
     );
     let job_id = |k: usize| keccak256(format!("zkminer ZS10 simulated SP1 job {k}"));
-    for d in [&full, &fields] {
-        check_journal_binding(d, &journal, job_id(0), PROVER)
-            .expect("the measured journal satisfies the binding: the miner would claim");
-    }
-    assert!(
-        check_journal_binding(&wrong_job, &journal, job_id(0), PROVER).is_err(),
-        "a job bound to another journal must be refused before the claim"
+    // A host-RAM shortage is transient for the miner (`measure_cycles`: no strike, the job is tried
+    // again on a later pass), so it is retried here too, every 10 s for up to
+    // `ZKMINER_TEST_SP1_MEASURE_WAIT_SECS` (default 180), and each refusal is reported.
+    let wait = Duration::from_secs(
+        std::env::var("ZKMINER_TEST_SP1_MEASURE_WAIT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(180),
     );
-
-    // 2. The claim gate, then the (simulated) claim.
-    let charge = pool.expected_host_peak("sp1");
-    let fits = pool.backend_fits_for_claim(charge, "sp1", 0, 1);
-    let paused = pool.sp1_metal_paused("sp1");
-    eprintln!(
-        "RESULT claim gate: SP1 charged {:.2} GiB, {}; paused: {paused:?}; claim simulated (nothing sent)",
-        charge as f64 / (1u64 << 30) as f64,
-        if fits { "admits" } else { "refuses" }
-    );
-    assert!(fits, "the claim gate refused the SP1 job on an idle Mac");
-    assert!(paused.is_none(), "SP1 paused on an idle Mac: {paused:?}");
+    // 1 and 2 for job `k`: the pre-claim measurement and bindings, then the claim gate and the
+    // (simulated) claim. Every job is measured before its claim, as the miner measures it.
+    let pre_claim = |k: usize| {
+        let t = Instant::now();
+        let measured = loop {
+            match pool.execute_cycles(
+                "sp1",
+                &elf,
+                &input,
+                Some(Duration::from_secs(300)),
+                Some(program_id.0),
+                None,
+            ) {
+                Ok(m) => break m,
+                Err(e)
+                    if e.downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
+                        .is_some()
+                        && t.elapsed() < wait =>
+                {
+                    eprintln!(
+                        "RESULT job {k}: measurement refused after {:.1}s (transient, tried again \
+                         in 10 s): {e:#}",
+                        t.elapsed().as_secs_f64()
+                    );
+                    std::thread::sleep(Duration::from_secs(10));
+                }
+                Err(e) => panic!(
+                    "job {k}: execute (pre-claim measurement) after {:.1}s: {e:#}",
+                    t.elapsed().as_secs_f64()
+                ),
+            }
+        };
+        let journal = measured
+            .journal
+            .clone()
+            .expect("the worker reports the whole journal");
+        eprintln!(
+            "RESULT job {k}: executed: {} cycles, journal {} bytes, peak {} bytes, {:.1}s",
+            measured.cycles,
+            journal.len(),
+            measured.peak_host_bytes,
+            t.elapsed().as_secs_f64()
+        );
+        assert_eq!(journal, want_journal, "fib({n}) as the guest commits it");
+        for d in [&full, &fields] {
+            check_journal_binding(d, &journal, job_id(k), PROVER)
+                .expect("the measured journal satisfies the binding: the miner would claim");
+        }
+        assert!(
+            check_journal_binding(&wrong_job, &journal, job_id(k), PROVER).is_err(),
+            "a job bound to another journal must be refused before the claim"
+        );
+        let charge = pool.expected_host_peak("sp1");
+        let fits = pool.backend_fits_for_claim(charge, "sp1", 0, 1);
+        let paused = pool.sp1_metal_paused("sp1");
+        eprintln!(
+            "RESULT job {k}: claim gate: SP1 charged {:.2} GiB, {}; paused: {paused:?}; claim \
+             simulated (nothing sent)",
+            charge as f64 / (1u64 << 30) as f64,
+            if fits { "admits" } else { "refuses" }
+        );
+        assert!(
+            fits,
+            "job {k}: the claim gate refused the SP1 job on an idle Mac"
+        );
+        assert!(
+            paused.is_none(),
+            "job {k}: SP1 paused on an idle Mac: {paused:?}"
+        );
+        (measured, journal)
+    };
 
     let evm = LocalEvm::start();
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -385,7 +412,18 @@ fn an_sp1_job_goes_through_the_claim_path_on_metal_with_no_chain() {
         );
     });
 
+    // Jobs the miner measures and then does not claim (a screen it refuses on price, say): each one
+    // still takes a measurement, and nothing is proved for it.
+    let unclaimed: usize = std::env::var("ZKMINER_TEST_SP1_UNCLAIMED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    for u in 0..unclaimed {
+        let _ = pre_claim(1000 + u);
+        eprintln!("RESULT job {}: measured, not claimed", 1000 + u);
+    }
     for k in 0..jobs {
+        let (measured, journal) = pre_claim(k);
         // 3. Prove, as the miner's lifecycle calls it.
         let t = Instant::now();
         let mut used = None;
