@@ -569,21 +569,38 @@ inactive memory, its own server group's footprint, the RISC Zero workers', macOS
 level; every 5 s and at once when the pressure level changes) and moves between them **between
 proofs**, never during one (`docs/metal-port-notes/SP1-ZS3d.md`):
 
-- **Down fast.** When the running setting no longer fits on 3 samples in a row (one at critical
-  pressure), the worker ends its server between jobs and starts one with `2^27`; when neither fits it
-  **pauses**: it ends the server, refuses SP1 proofs with a "paused for memory" error (not a decline:
-  the handshake stands) and the miner claims no SP1 job meanwhile.
-- **Up slowly.** Back to `2^28`, or out of a pause, only after the setting has fitted with 1 GiB to
-  spare on every sample for 5 minutes (1 minute for a pause), and at least 10 minutes after the last
-  change. Each drop soon after a rise doubles those waits (up to 16 times), so memory that comes and
-  goes does not make the server restart over and over. A RISC Zero worker is charged at the most it
-  held over the last 30 minutes, so SP1 does not grow into memory RISC Zero just used.
+- **Down fast.** When the running setting does not fit on 3 samples more than it fits (a leaky
+  count, so memory that is short on most samples drops too; one sample at critical pressure is
+  enough, even in the 30 s after a server start), the worker ends its server between jobs and starts
+  one with `2^27`; when neither fits it **pauses**: it ends the server (and drops a CPU prover it
+  holds), refuses SP1 proofs with a "paused for memory" error (not a decline: the handshake stands),
+  and the miner claims no SP1 job meanwhile: the dashboard says "Not claiming sp1 jobs: SP1 on Metal
+  is paused for memory (...)" once, and "no longer paused" when it ends. A job the miner had already
+  claimed waits for memory instead of reaching the paused worker (a free wait, no attempt spent, as
+  for any host-memory wait: if the pause outlasts the job's deadline budget the job is released
+  like any job that could not get memory). A Prove that reaches the worker anyway (sent in the
+  instant before its state file said paused, or whose own server start finds too little memory) is
+  refused with an ordinary error and costs that job one prove attempt; mapping it to a wait is
+  ZS4/ZS11's.
+- **Samples during a proof** count only against the running setting: the Groth16 helper's phase
+  makes the memory figure look larger than it is, so a fitting sample then proves nothing.
+- **Up slowly, one step at a time.** `2^27` rises to `2^28` only after `2^28` has fitted with 1 GiB
+  to spare on every sample for 5 minutes, and at least 10 minutes after the last change. A pause
+  ends after `2^27` has fitted with 1 GiB to spare for 1 minute, and always to `2^27`; `2^28` then
+  follows by the rule above, so leaving a pause never reaches `2^28` sooner than a downshift does.
+  Each drop soon after a rise (a resume counts) doubles those waits (up to 16 times), so memory
+  that comes and goes does not make the server restart over and over. A RISC Zero worker is charged
+  at the most it held over the last 30 minutes, so SP1 does not grow into memory RISC Zero just used.
+  The waits run on a monotonic clock that stands still while the Mac sleeps: a sleep or a clock
+  change never counts as time memory was free.
 - **Cost of a switch:** ending the server (well under a second) and starting the new one in the
   background (server and key setup, about 4-5 s on a warm shader cache), measured on an M5 Max.
 - `ZKMINER_SP1_METAL_ADAPT=off` keeps whatever each server start chose; `SP1_METAL_TIER_SETTINGS=2^27`
   or `2^28` (the operator's own choice) also turns the adaptation off. The waits can be set with
   `ZKMINER_SP1_METAL_ADAPT_{SAMPLE,UP,RESUME,DWELL,SETTLE,RISC0,FLAP}_SECS`,
   `ZKMINER_SP1_METAL_ADAPT_DOWN_SAMPLES` and `ZKMINER_SP1_METAL_ADAPT_MARGIN` (for tests).
+- If the worker cannot write its state file it warns once ("could not write the state file"); the
+  miner then does not see a pause and may hand it SP1 jobs that it refuses.
 - ZS2's footprint guard stays the emergency stop: a proof whose group passes the worker's ceiling is
   still ended (exit 137), whatever the setting.
 

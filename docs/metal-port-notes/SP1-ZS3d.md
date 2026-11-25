@@ -23,12 +23,14 @@ memory-pressure level (`kern.memorystatus_vm_pressure_level`). Level: `2^28 > 2^
 
 | Transition | Condition (defaults) |
 |---|---|
-| down (2^28 -> 2^27, or -> paused when 2^27 does not fit either) | the running level's `sizing::misfit(m, level, 0, 0)` on `down_samples` = **3** consecutive samples (15 s at the 5 s sample), or **one** sample at critical pressure (then one step down even if the figures fit) |
-| up (2^27 -> 2^28) | `sizing::choose(m, margin) == 2^28` with `margin` = **1 GiB** on condition 1, on **every** sample for `up_hold` = **300 s**, normal pressure, and >= `dwell` = **600 s** since the last change |
-| resume (paused -> the smallest setting that fitted over the window) | a setting fits with the margin on every sample for `resume_hold` = **60 s**, normal pressure |
-| anti-flap | a drop within `flap_window` = 1800 s of a rise doubles both holds (up to 16x); one step decays per quiet flap window |
+| down (2^28 -> 2^27, or -> paused when 2^27 does not fit either) | the running level's `sizing::misfit(m, level, 0, 0)` on `down_samples` = **3** samples by a **leaky count** (a misfit adds one, a fitting idle sample takes one back; 15 s at the 5 s sample when consecutive), or **one** sample at critical pressure (then one step down even if the figures fit) |
+| busy (a proof or benchmark running, `Sample::busy`) | a misfit counts as above; a fitting sample neither takes a misfit back nor counts towards a rise (the Groth16 helper's phase inflates "usable", review-perf-r1 p2); a sample where 2^28 + margin does not fit still breaks a rise's window |
+| up (2^27 -> 2^28) | `sizing::choose(m, margin) == 2^28` with `margin` = **1 GiB** on condition 1, on **every** idle sample for `up_hold` = **300 s**, normal pressure, and >= `dwell` = **600 s** since the last change |
+| resume (paused -> **2^27**, always) | 2^27 fits with the margin on every sample for `resume_hold` = **60 s**, normal pressure; 2^28 then needs the up hold and the dwell like any rise (fix round 1: before, a pause ended straight at 2^28 after 60 s) |
+| anti-flap | a drop within `flap_window` = 1800 s of a rise (a resume counts) doubles both holds (up to 16x); one step decays per quiet flap window |
 | RISC Zero | a rise / resume charges the RISC Zero groups at the **most they held over 1800 s** (`risc0_horizon`), a drop uses the reading as is: SP1 never grows into memory RISC Zero used recently |
-| settle | samples within `settle` = **30 s** of a server start count neither towards a drop nor a rise (E2E finding below) |
+| settle | samples within `settle` = **30 s** of a server start count neither towards a drop nor a rise, **except critical pressure**, which acts on its one sample; a server start also resets the misfit count |
+| clock | monotonic (`Instant`, which stands still in sleep) from the Unix time at the worker's first use (`metal_tier::clock`); the state file gets Unix times by age (`Adapter::record` / `inherit`), so a wall-clock step or a sleep never satisfies a hold |
 | no reading | the sample decides nothing and breaks a rise's window |
 
 Knobs (for tests; defaults above): `ZKMINER_SP1_METAL_ADAPT=off`,
@@ -61,8 +63,14 @@ unchanged).
   dispatcher hands each SP1 Metal worker `ZKMINER_SP1_METAL_STATE_FILE` =
   `$TMPDIR/zkminer-sp1-metal-<dispatcher pid>-metal-<dev>.state` (`gpu_env`); the worker writes its
   level there (`Record`, one line, write + rename, at every change and every 30 s); 
-  `backend_fits_for_claim` claims **no SP1 job while a fresh (< 120 s) record says paused** (fails
-  open: no file, garbage, stale -> claims as before). A respawned worker in the same slot inherits a
+  the miner claims **no SP1 job while a fresh (< 120 s) record of a live writer says paused**
+  (`WorkerPool::sp1_metal_paused`, checked in `run.rs` before `backend_fits_for_claim`, which shows
+  "Not claiming sp1 jobs: SP1 on Metal is paused for memory (<reason>)" on the dashboard once per
+  change and "no longer paused" when it ends, instead of the generic "box cannot run" warning;
+  fails open: no file, garbage, stale, or a writer pid that no longer exists -> claims as before).
+  Every `sp1` claim waits, the generic / CPU SP1 entry's included: a CPU SP1 proof would need more
+  memory still. A job already claimed is refused in `prove_on_slot` before dispatch with
+  `HostMemoryShortage { attempted: false }` (a free wait in `run.rs`, no attempt spent). A respawned worker in the same slot inherits a
   fresh record (level, change times, backoff), so a dispatcher recycle / idle-reclaim respawn does
   not undo a recent drop. With the RISC Zero look-back above, the two backends' decisions do not
   fight: SP1 gives way when memory falls (down/pause frees its memory), never rises into memory
@@ -74,21 +82,43 @@ unchanged).
 
 | File | Change | Linux / Windows |
 |---|---|---|
-| `crates/zkminer-prover/src/sp1_metal_adapt.rs` (**new**) | `Level`, `Pressure`, `Sample`, `Config` (+ env parsing), `Adapter` (`observe`, `started`, `start_refused`, `cap`, `record`, `inherit`), `Record` (`to_line`, `parse`, `is_fresh`), `enabled_of`. **14 tests** | pure, compiled everywhere as a pub module; only macOS code calls it |
-| `crates/zkminer-prover/src/sp1_metal_state.rs` (**new**) | `state_file`, `paused`, `paused_now`. 1 test | pure std; called only under `cfg(target_os = "macos")` |
+| `crates/zkminer-prover/src/sp1_metal_adapt.rs` (**new**) | `Level`, `Pressure`, `Sample` (with `busy`), `Config` (+ env parsing), `Adapter` (`observe`, `started`, `start_refused`, `cap`, `record`, `inherit`), `Record` (`to_line`, `parse`, `is_fresh`), `enabled_of`. **20 tests** | pure, compiled everywhere as a pub module; only macOS code calls it |
+| `crates/zkminer-prover/src/sp1_metal_state.rs` (**new**) | `state_file`, `paused` (fresh, paused, writer alive: `kill(pid, 0)` under `cfg(unix)`), `paused_now`. 1 test | pure std + libc (already a unix dependency); called only under `cfg(target_os = "macos")` |
 | `crates/zkminer-prover/src/lib.rs` (**shared, additive**) | two `pub mod` lines | — |
-| `crates/zkminer-prover/src/dispatcher.rs` (**shared, additive**) | `gpu_env`: the state-file env inside ZS1's existing macOS sp1/metal block; `backend_fits_for_claim`: a macOS-only early `return false` for `sp1` while paused; one test | both hunks `#[cfg(target_os = "macos")]` |
-| `crates/zkminer-prove-sp1/src/metal_tier.rs` | `State` gains adapter / applied / reason / state file; `apply_level` in `choose_for_server_start`; `adapt_start`, `sampler`, `adapt_sample`, `pressure_now`, `note_change`, `write_record`, `Step`, `step_for`, `between_jobs`. 2 tests | macOS-only module |
-| `crates/zkminer-prove-sp1/src/main.rs` (**shared, additive**) | `#[path] mod sp1_metal_adapt`; `ADAPT_TICK`, `spawn_command_reader`, `adapt_between_jobs`; worker loop: stdin on a thread + idle tick (macOS; `cfg(not(macos))` keeps `read_message(&mut stdin)` exactly); Hello: `adapt_start` before the prewarm; Prove/Benchmark: urgent step first; test module `macos_zs3d_tests` (4) | every new line `cfg(target_os = "macos")`; the non-macOS loop is textually the old one |
+| `crates/zkminer-prover/src/dispatcher.rs` (**shared, additive**) | `gpu_env`: the state-file env inside ZS1's existing macOS sp1/metal block; new `WorkerPool::sp1_metal_paused` (body `cfg(target_os = "macos")`, `None` elsewhere); `prove_on_slot`: a macOS-only `HostMemoryShortage` while paused, after `host_side_refusal`; one test. (Fix round 1 removed the earlier hunk in `backend_fits_for_claim`.) | macOS-only hunks; the method returns `None` off macOS |
+| `crates/zkminer-cli/src/commands/run.rs` (**shared, additive**, fix round 1) | before `backend_fits_for_claim`: `pool.sp1_metal_paused(backend)` -> `sp1_metal_pause_note` (once per change, Warn / Info on the dashboard) and `continue`; `sp1_metal_pause_note` fn; 1 test | `sp1_metal_paused` is `None` off macOS, so the loop is unchanged there |
+| `crates/zkminer-prove-sp1/src/metal_tier.rs` | `State` gains adapter / applied / reason / state file / write_failed / busy; `apply_level` in `choose_for_server_start`; `adapt_start` (inherits the record's reason; off -> removes the slot's record; no sampler thread -> off), `sampler`, `adapt_sample`, `pressure_now`, `clock`, `ProofRunning` / `proof_running`, `note_change`, `write_record` (warns once on failure), `Step`, `step_for`, `between_jobs`. 4 tests | macOS-only module |
+| `crates/zkminer-prove-sp1/src/main.rs` (**shared, additive**) | `#[path] mod sp1_metal_adapt`; `ADAPT_TICK`, `spawn_command_reader`, `adapt_between_jobs` (pause also drops a held CPU prover); worker loop: stdin on a thread + idle tick (macOS; `cfg(not(macos))` keeps `read_message(&mut stdin)` exactly); Hello: `adapt_start` before the prewarm; Prove/Benchmark: urgent step first, then `let _proof_running = metal_tier::proof_running();` for the rest of the arm; test module `macos_zs3d_tests` (4) | every new line `cfg(target_os = "macos")`; the non-macOS loop is textually the old one |
 | `docs/macos-beta.md`, `packaging/macos/README.md` (**shared, additive**) | one subsection; one bullet in the `kit:sp1` block | — |
 
 No `Cargo.toml` / `Cargo.lock` change, no new crate, no clippy allow, no `.github/workflows` change
-(TEMPORARY CI skip lines untouched), no SP1-fork change.
+(TEMPORARY CI skip lines untouched), no SP1-fork change, no kit script change.
 
 Also in the worker (found by the E2E, see below): a switch reads Mach's available memory and the
 server group's footprint before ending the server and **waits for that memory to come back**
 (`metal_tier::wait_for_freed`, at most 10 s, stopping once free + inactive stops rising for 1 s)
 before the new server starts; and a start refused while paused says "paused for memory".
+
+## Fix round 1 (review of `d1d9c36`)
+
+Merged `sp1-metal-int` @ `1c8be2b` (ZS12) first (`bd507d7`): conflicts in `main.rs` (mod lines),
+`lib.rs` (mod lines) and `docs/macos-beta.md` (two subsections), all resolved by keeping both sides.
+Code fixes in `3f71d6a`; every gate below re-run on the merged tree.
+
+| Finding | Resolution |
+|---|---|
+| (major) a pause ended straight at 2^28 after 60 s, no up hold / dwell; docs said the opposite | a pause ends at **2^27** always; 2^28 follows through the up hold and the dwell. Tests `a_pause_ends_at_2p27_and_2p28_waits_for_the_hold_and_the_dwell` (defaults: paused t=15, 2^27 t=180, 2^28 t=780) and `a_deep_square_wave_does_not_cycle_through_the_pause` (reviewer's 3-min square wave, 2 h, defaults: 0 rises to 2^28 on either path, was 4 on the paused path; the paused path's 2^27 <-> paused cycles, which the memory does ask for, are 9 changes, bounded by the backoff). E2E `e8`: `paused -> 2^27`, then `2^27 -> 2^28` after hold + dwell. Docs corrected |
+| (major) Groth16 helper phase inflates usable and reset the down count | `Sample::busy` (set by `metal_tier::proof_running()` for the Prove / Benchmark arm): busy fitting samples neither take misfits back nor count towards a rise; and the down count is leaky. Test `inflated_samples_during_a_proof_do_not_hide_a_shortage` (reviewer's pattern: 2 misfit core samples + 2 inflated helper samples per proof, back to back: drops on the 3rd misfit; the same samples unmarked never drop) |
+| (major) dashboard showed "box cannot run" while paused | `WorkerPool::sp1_metal_paused` checked in `run.rs` before `backend_fits_for_claim`: "Not claiming sp1 jobs: SP1 on Metal is paused for memory (<reason>) ..." once per change (Warn), "no longer paused" (Info) once. Test `a_pause_is_reported_once_per_change` |
+| (minor) the note said pressure never left normal | corrected below: warning was reached (e4, e6, e7, e8), critical never |
+| (minor) state-file write failure only at debug; settle hid critical; merge conflicts | write failure is a warning, once until a write succeeds, and retried at the next sample; critical pressure acts while settling (`critical_pressure_acts_while_settling`); merged |
+| (minor) ZS3 hand-off: paused worker holding its CPU prover | the pause now drops the CPU prover (`adapt_between_jobs` Retire step); malloc keeps part of it, so a respawn is still what frees all of it: handed to ZS11 below |
+| (minor) wall clock | monotonic `metal_tier::clock()`; records by age (`the_record_keeps_ages_across_clocks`, `the_adaptation_runs_on_the_monotonic_clock`) |
+| (minor) inherited reason lost | `adapt_start` keeps the inherited record's reason. Real release worker (`e8` binary, reviewer's `rt_drive.py inherit`): refusal "paused for memory (reviewer seeded)", state file rewritten by the new pid with the reason kept (`runs/r1-rt/inherit.json`) |
+| (minor) bad count survived a start; 2-in-3 misfits never dropped | `started` resets the count (`a_start_resets_the_misfit_count`); leaky count (`mostly_short_memory_drops`) |
+| (minor) DOWN_SAMPLES wrap; ADAPT=off left the record; gate blocks the generic SP1 entry | `u32::try_from` with a warning (`the_knobs`); off removes the slot's record (real worker: `runs/r1-rt/off.json`, file gone); the generic entry is held on purpose (documented above) |
+| (minor) paused record outlived its worker; no sampler thread | the dispatcher ignores a record whose writer pid no longer exists (`kill(pid, 0)`; the record stays for a respawn to inherit); a failed sampler spawn turns the adaptation off and removes the record |
+| (minor) a job claimed before a pause is refused with `Internal` | `prove_on_slot` returns `HostMemoryShortage { attempted: false }` while paused (a free wait); the residual (a Prove that reaches the worker in the instant before the record says paused, or whose own start is refused) and its user impact are stated in `docs/macos-beta.md` |
 
 ## E2E on this Mac: memory hog, downshift, upshift, pause, resume
 
@@ -105,7 +135,8 @@ timings (the defaults would take 15+ minutes per cycle): sample 2 s, down 3 samp
 resume 15 s, dwell 30 s, settle 10 s; margin 1 GiB, flap window 1800 s (defaults). Load 5-12 (other
 agents' builds and runs), so not a quiet Mac.
 
-**Record run `runs/e7`** (`e7.err` worker log with every sample, `e7.events`, `e7.samples` at
+**First record run `runs/e7`** (before fix round 1; its `paused -> 2^28` is the behaviour the
+review found) (`e7.err` worker log with every sample, `e7.events`, `e7.samples` at
 0.5 s, `e7.state`): **verdict ok**.
 
 | t (s) | Event | Level | Proof (wall, answer) |
@@ -129,7 +160,33 @@ worker verifies each proof before it answers, `run_proof`); no server left after
 2^28 and 19.59 GiB at 2^27, under ZS3's 22.00 / 20.50 GiB group figures. State file at the end:
 `level=2^28 ... backoff=1`.
 
-**Switch cost (measured, warm shader cache):** server end 0.01 s + memory back 0.12-1.44 s + new
+**Fix-round-1 record run `runs/e8`** (release worker built from `3f71d6a`, sha256 `0afe2b27...892f`
+in `runs/e8.worker-sha256`; driver `tools/adapt_e2e_r1.py`, which also requires the resume to be to
+2^27 and then an upshift; same Z0 server, knobs, hog and `gpu-run --huge --no-budget`; load about
+5): **verdict ok**.
+
+| t (s) | Event | Level | Proof (wall, answer) |
+|---|---|---|---|
+| 0-5 | Hello; prewarm (server up 0.3 s, prover + key 4.0 s); `none -> 2^28` | 2^28 | |
+| 5-30 | proof 1 | 2^28 | 24.44 s, ProofResult, 356-byte seal |
+| 42-56 | hog grown: usable 24.72 < 24.95 GiB on 3 samples -> `2^28 -> 2^27` | 2^27 | |
+| 56-61 | downshift restart: ended 0.01 s, memory back, up 0.3 s + 3.9 s | 2^27 | |
+| 61-90 | proof 2 (macOS memory pressure Normal -> Warning -> Normal twice, 06:02:17-06:02:23) | 2^27 | 28.49 s, ProofResult |
+| 90-118 | hog released: `2^27 -> 2^28` after 20 s; restart ended 0.01 s, memory settled 1.46 s, up 0.3 + 3.9 s | 2^28 | |
+| 118-142 | proof 3 | 2^28 | 23.83 s, ProofResult |
+| 142-163 | hog to 12 GiB: usable 21.95 GiB -> `2^28 -> paused`; server ended | paused | |
+| 163 | proof 4 while paused | paused | refused in 0.05 s, `Error` (`Internal`), "... SP1 on Metal is paused for memory (2^28 no longer fits ...)", no server |
+| 163-198 | hog released: **`paused -> 2^27`** after 30 s (15 s doubled: backoff); prewarm 0.3 + 3.9 s | 2^27 | |
+| 198-222 | proof 5 | 2^27 | 23.62 s, ProofResult |
+| 222-268 | **`2^27 -> 2^28`** 68 s after the resume (40 s up hold = 20 s doubled, 30 s dwell); restart ended 0.01 s, memory back 0.23 s, up 0.3 + 3.9 s | 2^28 | |
+| 268-293 | proof 6 | 2^28 | 24.38 s, ProofResult |
+
+Five level changes, each single; every proof verified by the worker before it answered; exit rc 0,
+no server left. Group footprint peaks (worker + server + helper): 19.82 / 20.29 / 20.19 GiB at 2^28,
+19.45 / 19.48 GiB at 2^27. **Switch cost (fix-round-1 binary):** end 0.01 s + memory back
+0.23-1.46 s + server up 0.3 s + prover and key 3.9 s = **4.4-5.7 s**, between proofs.
+
+**Switch cost (measured, warm shader cache, `e4`-`e7`):** server end 0.01 s + memory back 0.12-1.44 s + new
 server up 0.3 s + prover build and key setup 3.9 s = **4.3-5.7 s** per switch, outside any proof
 (done while idle; the next proof found the server prewarmed). Earlier runs: 3.9-4.0 s setup
 (`e4`, `e6`). A cold shader cache would add the first-start PSO cost (ZS9: about 20 s), not
@@ -149,23 +206,25 @@ re-measured here.
 
 ## Tests and gates (M5 Max 36 GB, macOS 27.2, memguard running)
 
-Logs in `/Users/user/zkminer/scratch/sp1/W4/ZS3d/logs`.
+Fix round 1, on the merged tree (`3f71d6a` + docs): logs in
+`/Users/user/zkminer/scratch/sp1/W4/ZS3d/logs/r1` (the first round's in `logs/`).
 
 | Gate | Command | Result |
 |---|---|---|
-| State machine, simulated traces | `cargo test -p zkminer-prover --lib -- sp1_metal_adapt sp1_metal_state gpu_env_hands` | **16/16**: falling (2^28 -> 2^27 -> paused, 15 s each), rising (resume, then upshift after hold + dwell), oscillating (3 patterns around 2^28's line and one across the upshift line: at most one drop, never a rise), slow square wave (drops prompt; rises at 60/120/240/480 s, then none: backoff; decays with a short flap window), dips and missing readings, pressure, RISC Zero look-back, settle, cap, record round trip / inherit / staleness, knobs, dispatcher pause gate, `gpu_env` state file |
-| Host lib suite | `cargo test -p zkminer-prover --lib` (`unit-prover-lib.log`) | **348 pass**, 0 fail, 1 ignored (base 333 + 15) |
-| Worker, targeted | `gpu-run --light cargo test -p zkminer-prove-sp1 --bin zkminer-prove-sp1 -- metal_tier sp1_metal_sizing sp1_metal_adapt macos_zs3d metal_device metal_capability threshold every_guest_command server_lifecycle prewarm per_job warmup_runs macos_zs9` (`unit-targeted.log`) | **92 pass**, 2 ignored (before the last two code rounds; the full suite below is after them) |
-| Worker, full | `gpu-run cargo test -p zkminer-prove-sp1 --bin zkminer-prove-sp1 -- --test-threads=1` (`unit-sp1-full.log`) | **152 pass**, 0 fail, 3 ignored (240 s), at `c22539a` + no code change since |
-| Worker lifecycle (dispatcher) | `gpu-run --light --no-budget cargo test -p zkminer-prover --features testing --test worker_lifecycle` | **45 pass**, 3 ignored |
-| KS1 handshake, real worker | `ZKMINER_SP1_WORKER=target/sp1/release/zkminer-prove-sp1 gpu-run --light cargo test -p zkminer-prover --test sp1_metal_kill_switch -- --ignored` | **pass** |
+| State machine, simulated traces | `cargo test -p zkminer-prover --lib -- sp1_metal_adapt sp1_metal_state gpu_env_hands` | **23/23** (20 adapter, 1 state file, 2 `gpu_env`): falling, rising, oscillating (3 patterns + across the upshift line), slow square wave (backoff), deep square wave through the pause, pause -> 2^27 -> 2^28 at the defaults, busy (Groth16-inflated) samples, leaky count, start resets the count, critical while settling, dips / missing readings, pressure, RISC Zero look-back, settle, cap, record round trip / inherit / staleness / ages across clocks, knobs (overflow), dispatcher gate incl. a dead writer |
+| Host lib suite | `cargo test -p zkminer-prover --lib` (`unit-prover-lib.log`) | **361 pass**, 0 fail, 1 ignored |
+| CLI pause note | `cargo test -p zkminer-cli --bin zkminer -- sp1_metal_pause_note` | **1/1** |
+| Worker, targeted | `gpu-run --light cargo test -p zkminer-prove-sp1 --bin zkminer-prove-sp1 -- metal_tier sp1_metal_sizing sp1_metal_adapt macos_zs3d metal_device metal_capability threshold every_guest_command server_lifecycle prewarm per_job warmup_runs macos_zs9` (`unit-targeted.log`) | **101 pass**, 2 ignored |
+| Worker, full | `gpu-run cargo test -p zkminer-prove-sp1 --bin zkminer-prove-sp1 -- --test-threads=1` (`unit-sp1-full.log`) | **171 pass**, 0 fail, 3 ignored (254 s) |
+| Worker lifecycle (dispatcher) | `gpu-run --light --no-budget cargo test -p zkminer-prover --features testing --test worker_lifecycle` (`test-lifecycle.log`) | **45 pass**, 3 ignored |
+| KS1 handshake + ZS12 small Mac, real worker | `ZKMINER_SP1_WORKER=target/sp1/release/zkminer-prove-sp1 gpu-run --light cargo test -p zkminer-prover --test sp1_metal_kill_switch --test sp1_metal_small_mac -- --include-ignored` (`ks1-small-mac.log`) | **1 + 4 pass** |
 | Release worker | `make -f Makefile.mac mac-build-sp1-worker` (`build-worker.log`) | rc 0, `sp1-check-link` minos 26.0 |
-| E2E | above | **pass** (`runs/e7`) |
-| clippy (macOS) | `cargo clippy -p zkminer-prove-sp1 -p zkminer-prover --all-targets --no-deps -- -D warnings` | **no finding in this item's files or hunks**; the 30 errors are the base's (as ZS3 recorded) |
-| Linux type-check | `tools/xcheck.sh x86_64-unknown-linux-gnu`: `-p zkminer-prover --lib --tests`, `-p zkminer-prove-sp1 --bins --tests` | **rc 0** both, no warning in this item's files. Type-check only (stub C compilers); nothing run on Linux |
-| Windows type-check | `x86_64-pc-windows-msvc -p zkminer-prover -p zkminer-prove-sp1 --lib --bins` | **rc 0**, warnings are base ones |
-| rustfmt | new files and `metal_tier.rs` whole; `main.rs`, `dispatcher.rs` by hunk (`tools/fmt_hunks.py`) | clean; the base's 16 / 16 pre-existing diffs left alone |
-| Kit README checker | `scripts/ci/test-check-macos-kit.sh` needs a kit tarball | **not run** (text added inside a `kit:sp1` block only; the checker's rules are on markers, SP1 text and size) |
+| E2E | above | **pass** (`runs/e8`); real-worker inherit / off probes `runs/r1-rt` |
+| clippy (macOS) | `cargo clippy -p zkminer-prove-sp1 -p zkminer-prover --all-targets --no-deps -- -D warnings` (`clippy.log`); `-p zkminer-cli` alone (`clippy-cli.log`) | **no finding in this item's files or hunks**; the 30 (prover, worker) and the CLI's errors are the base's |
+| Linux type-check | `tools/xcheck.sh x86_64-unknown-linux-gnu`: `-p zkminer-prover --lib --tests`, `-p zkminer-prove-sp1 --bins --tests`, `-p zkminer-cli --bins --tests` | **rc 0** all three, no warning in this item's files. Type-check only (stub C compilers); nothing run on Linux |
+| Windows type-check | `x86_64-pc-windows-msvc -p zkminer-prover -p zkminer-prove-sp1 --lib --bins` | **rc 0** |
+| rustfmt | new files and `metal_tier.rs` whole; `main.rs`, `dispatcher.rs`, `run.rs` by hunk (`tools/fmt_hunks.py`) | clean; the base's pre-existing diffs left alone |
+| Kit README checker | `scripts/ci/test-check-macos-kit.sh` needs a kit tarball | **not run** (text changed inside the `kit:sp1` block only) |
 
 ## Verified vs assumed
 
@@ -179,9 +238,17 @@ Logs in `/Users/user/zkminer/scratch/sp1/W4/ZS3d/logs`.
     E2E); the dispatcher-side pause gate by a unit test of the file reader and of `gpu_env` (no full
     miner run with claims). ZS11 / ZS10 should run both together.
   - The server holds about 0.4-0.9 GiB outside its `phys_footprint` (free + inactive rose by more
-    than its footprint when it ended, `e1`), so `usable` is conservative while a server runs.
-  - Pressure handling: `kern.memorystatus_vm_pressure_level` was read (normal throughout); warning /
-    critical were never reached here.
+    than its footprint when it ended, `e1`), so `usable` is conservative while a server idles. It
+    is **not** during the Groth16 helper's phase, where it rose well above its idle value
+    (review-perf-r1 p2: up to 38.1 GiB against 26.4-27.4 idle; e7: 30.0 -> 35.6 GiB): hence the busy
+    rule. Busy samples still count misfits, so a core-phase reading lower than the idle one could
+    drop a level that idle samples would keep (not seen in e7 / e8: no drop happened during a proof).
+  - Pressure handling: `kern.memorystatus_vm_pressure_level` was read; **warning was reached** in
+    the E2E runs (e4: 2, e6: 4, e7: 2, e8: 4 transition lines, during proofs at 2^27 with the hog),
+    with no effect (only critical acts). **Critical was never reached here**: its one-sample drop
+    is unit-tested only.
+  - The monotonic clock's behaviour across a real sleep / wake was not exercised (no sleep was
+    triggered); it rests on `Instant` being `CLOCK_UPTIME_RAW` on macOS.
   - Inheriting a predecessor's record across a dispatcher respawn: unit-tested, not exercised by a
     real dispatcher.
   - A forced `SP1_METAL_TIER_SETTINGS` turns the adaptation off (operator's choice): unit/source
@@ -199,11 +266,18 @@ Logs in `/Users/user/zkminer/scratch/sp1/W4/ZS3d/logs`.
 
 ## Hand-offs
 
+- **ZS11 (respawn of a paused worker holding its CPU prover; ZS3 hand-off):** the pause drops the
+  CPU prover, but malloc keeps part of it (ZS3: 7.11 -> 5.63 GiB after a drop), so the worker can
+  stay larger than a fresh one while paused, and no Prove reaches it to change that (the claim gate
+  holds). A respawn frees it all; the respawned worker inherits the paused record. ZS11 should
+  consider recycling a paused SP1 worker whose footprint exceeds a fresh worker's.
 - **ZS11 (coexistence):** the SP1 side now gives way (down / pause frees its memory), never rises into
   memory RISC Zero used in the last 30 min, and publishes its level (state file). ZS11 can read
   `sp1_metal_state` beside `make_host_room` (e.g. do not evict a paused SP1 worker for nothing: it
-  holds no server; count a prewarming one). The paused worker still answers a Prove routed to it
-  with a transient `Internal` error (ZS3's existing mapping): mapping it to a retry is ZS4/ZS11's.
+  holds no server; count a prewarming one). The dispatcher now turns a Prove for a paused slot into a
+  free `HostMemoryShortage` wait before dispatch; a Prove that still reaches the worker (the instant
+  before its record, or a refused own start) gets a transient `Internal` error (ZS3's mapping):
+  mapping that to a retry is ZS4/ZS11's.
 - **ZS4:** `zkminer benchmark` runs through the same loop; a benchmark started while paused is
   refused like a Prove. Benchmarks on a busy Mac may therefore see "paused for memory".
 - **ZS10:** include a real miner run with a RISC Zero worker beside the SP1 worker, and the default
@@ -211,11 +285,13 @@ Logs in `/Users/user/zkminer/scratch/sp1/W4/ZS3d/logs`.
 - `paused_now()` lists `$TMPDIR` per SP1 claim candidate; cheap here, could be cached if a dispatcher
   sees many candidates. State files are left in `$TMPDIR` after the dispatcher exits (one small
   file per dispatcher run; macOS cleans `$TMPDIR`).
-- **Merge:** shared files touched additively: `crates/zkminer-prover/src/lib.rs` (2 lines),
-  `dispatcher.rs` (2 macOS-only hunks + 1 test), `crates/zkminer-prove-sp1/src/main.rs` (mod line,
-  3 functions, loop read / tick, Hello / Prove / Benchmark lines, test module), `docs/macos-beta.md`
-  (1 subsection), `packaging/macos/README.md` (1 bullet). No `Cargo.toml` / `Cargo.lock`, no kit
-  script, no workflow change.
+- **Merge:** shared files touched additively: `crates/zkminer-prover/src/lib.rs` (2 lines, beside
+  ZS12's `sp1_metal_macs`), `dispatcher.rs` (`gpu_env` hunk, `sp1_metal_paused` method,
+  `prove_on_slot` hunk, 1 test), `crates/zkminer-cli/src/commands/run.rs` (1 hunk before
+  `backend_fits_for_claim`, 1 fn, 1 test module at the end), `crates/zkminer-prove-sp1/src/main.rs`
+  (mod line beside ZS12's, 3 functions, loop read / tick, Hello / Prove / Benchmark lines, test
+  module), `docs/macos-beta.md` (1 subsection, after ZS12's), `packaging/macos/README.md` (1
+  bullet). No `Cargo.toml` / `Cargo.lock`, no kit script, no workflow change.
 - **Disk:** this worktree's `target/` is APFS clones of `zk-miner-wt-sp1/target/{debug,sp1,x86_64-*}`
   plus this item's builds; delete at merge. `scratch/sp1/W4/ZS3d/runs/zkminer-prove-sp1.e*` are
   56 MB clones each.
