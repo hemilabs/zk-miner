@@ -12,8 +12,8 @@
 //! - **Downshift fast.** When the running level ([`Level`]) does not fit (its [`sizing::misfit`]
 //!   with no margin) on [`Config::down_samples`] samples, counted by a leaky counter (a misfit adds
 //!   one, a fitting idle sample takes one back, so memory that is short on most samples drops even
-//!   when it is not short on consecutive ones), or on one sample at critical memory pressure, the
-//!   level drops to what fits now: `2^28` to `2^27`, or to [`Level::Paused`] (no SP1 job is taken;
+//!   when it is not short on consecutive ones), or on one idle sample at critical memory pressure
+//!   (during a proof critical pressure counts as a miss, below), the level drops to what fits now: `2^28` to `2^27`, or to [`Level::Paused`] (no SP1 job is taken;
 //!   the server is ended so its memory is given back) when neither does.
 //! - **Samples during a proof** ([`Sample::busy`]) count only against the level, and only by more
 //!   than the proof's own use: the Groth16 helper's phase makes the reading (free + inactive + the
@@ -26,7 +26,10 @@
 //!   for a moment (its pages are allocated faster than the group's footprint is read; measured,
 //!   ZS3d E2E `e10`), which is no shortage. Without these, a level that fits idle by less than the
 //!   dip paused itself on its own back-to-back proofs (fix round 2). A real shortage during
-//!   back-to-back proofs still counts, from its second sample in a row.
+//!   back-to-back proofs still counts, from its second sample in a row. Critical memory pressure
+//!   during a proof is a miss under the same rule, not a drop on one sample: on a tight Mac the
+//!   proof's own Groth16 phase can bring it for a few seconds (measured, `e12`); critical pressure
+//!   that outlasts the proof acts on its first idle sample.
 //! - **Upshift slowly, one step at a time.** `2^27` rises to `2^28` only after `2^28` has fitted
 //!   with [`Config::margin`] on condition 1 on **every** sample for [`Config::up_hold`], at normal
 //!   pressure, and at least [`Config::dwell`] after the last change. A pause ends after
@@ -490,24 +493,27 @@ impl Adapter {
                 };
                 let misfit = sizing::misfit(&judged, running, 0, 0);
                 let critical = s.pressure == Pressure::Critical;
-                // During a proof one missing sample is a transient; two in a row count.
-                let counts = if s.busy && !critical {
-                    let counts = misfit.is_some() && self.busy_miss;
-                    self.busy_miss = misfit.is_some();
-                    if misfit.is_some() && !counts {
+                let missed = misfit.is_some() || critical;
+                // During a proof one missing sample is a transient; two in a row count, and
+                // critical pressure counts as a miss, not at once (the proof's own Groth16 phase
+                // can bring it on a tight Mac; measured, ZS3d E2E `e12`).
+                let counts = if s.busy {
+                    let counts = missed && self.busy_miss;
+                    self.busy_miss = missed;
+                    if missed && !counts {
                         self.good_since = None;
                         return None;
                     }
                     counts
                 } else {
                     self.busy_miss = false;
-                    misfit.is_some()
+                    missed
                 };
-                if counts || critical {
+                if counts {
                     self.good_since = None;
                     self.good_floor = None;
                     self.bad += 1;
-                    let needed = if s.pressure == Pressure::Critical {
+                    let needed = if critical && !s.busy {
                         1
                     } else {
                         self.cfg.down_samples
@@ -1071,7 +1077,7 @@ mod tests {
         assert_eq!(rose, Some((220, Level::Run(Setting::Pow28))));
     }
 
-    /// Critical pressure drops one step on one sample; warning pressure stops a rise.
+    /// Critical pressure drops one step on one idle sample; warning pressure stops a rise.
     #[test]
     fn memory_pressure() {
         let mut a = Adapter::new(quick());
@@ -1639,5 +1645,56 @@ mod tests {
                 assert_eq!(first.map(|f| f.1), Some(Level::Paused), "{first:?}");
             }
         }
+    }
+
+    /// Fix round 2 (`e12`): critical pressure during a proof is a busy miss (two in a row count,
+    /// three counts drop), not a drop on one sample; once the proof is over one critical sample
+    /// acts as before.
+    #[test]
+    fn critical_pressure_during_a_proof_counts_as_a_miss() {
+        let crit = |t, busy| Sample {
+            pressure: Pressure::Critical,
+            ..sample(t, 30.0, busy)
+        };
+        let mut a = Adapter::new(quick());
+        a.started(Duration::ZERO, Setting::Pow27);
+        // The measured shape: 3 critical samples inside the helper's phase, then warning, then the
+        // proof ends; repeated over back-to-back proofs with idle samples between: no drop.
+        let mut t = 0;
+        for _ in 0..10 {
+            for (p, busy) in [
+                (Pressure::Normal, true),
+                (Pressure::Critical, true),
+                (Pressure::Critical, true),
+                (Pressure::Critical, true),
+                (Pressure::Warning, true),
+                (Pressure::Normal, false),
+                (Pressure::Normal, false),
+            ] {
+                t += 2;
+                let s = Sample {
+                    pressure: p,
+                    ..sample(t, 30.0, busy)
+                };
+                assert!(a.observe(&s).is_none(), "{t}");
+            }
+        }
+        // Critical through a whole proof: three counts drop it.
+        let mut b = Adapter::new(quick());
+        b.started(Duration::ZERO, Setting::Pow28);
+        assert!(b.observe(&crit(2, true)).is_none());
+        assert!(b.observe(&crit(4, true)).is_none());
+        assert!(b.observe(&crit(6, true)).is_none());
+        let c = b.observe(&crit(8, true)).expect("drop");
+        assert_eq!(c.to, Level::Run(Setting::Pow27));
+        assert!(c.reason.contains("during a proof"), "{}", c.reason);
+        // After the proof one idle critical sample acts at once.
+        let mut d = Adapter::new(quick());
+        d.started(Duration::ZERO, Setting::Pow28);
+        assert!(d.observe(&crit(2, true)).is_none());
+        assert_eq!(
+            d.observe(&crit(4, false)).map(|c| c.to),
+            Some(Level::Run(Setting::Pow27))
+        );
     }
 }
