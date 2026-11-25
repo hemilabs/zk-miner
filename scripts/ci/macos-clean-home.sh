@@ -15,7 +15,9 @@
 #   ~/.cache/risc0-groth16; 343 MB after a proof): macos-probe.sh keeps its own in its work dir, this
 #   removes one an older probe or a manual run left;
 # - risc0-build-kernel's kernel cache (~/Library/Caches/com.risczero.RISC-Zero.risc0): the kernels are
-#   compiled again by every build, so a release never reuses an earlier job's kernel objects.
+#   compiled again by every build, so a release never reuses an earlier job's kernel objects;
+# - sp1-gpu's Metal library cache (SP1_METAL_CACHE_DIR's default, ~/Library/Caches/sp1-gpu; ZS7):
+#   the sp1 job builds with SP1_METAL_CACHE_DIR=off, this removes one a manual build left.
 # Kept: ~/.cargo/registry/{index,cache}, ~/.cargo/git/db (the cached downloads), ~/.rustup and
 # ~/.risc0 (the pinned toolchains, checked and reused by macos-toolchains.sh).
 # One runner per user account: two runners sharing a HOME would delete each other's sources mid-build.
@@ -25,7 +27,7 @@ cargo_home=${CARGO_HOME:-$HOME/.cargo}
 g16=${RISC0_G16_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/risc0-groth16}
 echo "== clean the runner user's caches: $label"
 for p in "$cargo_home/registry/src" "$cargo_home/git/checkouts" "$g16" \
-         "$HOME/Library/Caches/com.risczero.RISC-Zero.risc0"; do
+         "$HOME/Library/Caches/com.risczero.RISC-Zero.risc0" "$HOME/Library/Caches/sp1-gpu"; do
   [ -e "$p" ] || continue
   echo "  delete $(du -sh "$p" 2>/dev/null | cut -f1) $p"
   if ! rm -rf "$p" 2>/dev/null; then

@@ -580,11 +580,13 @@ mac-check-sp1: mac-prereqs-sp1
 # (sp1-groth16.sh, ZS6; no cargo, no GPU, no network). One test at a time: the
 # pk_cache tests each run a guest on SP1's CPU executor client, several GiB apiece, which together
 # exceed what a 24 or 36 GB Mac has free (four at once were killed by the memory guard).
+# SP1_TEST_ARGS: more arguments for the test binary (CI, ZS7: --skip <test> for the host tests).
+SP1_TEST_ARGS ?=
 mac-test-sp1:
 	@bash "$(MAKEFILE_DIR)/scripts/mac/test-sp1-build.sh"
 	@bash "$(MAKEFILE_DIR)/scripts/mac/test-sp1-groth16.sh"
 	@$(CARGO_ENV) $(SP1_MINER) \
-	$(SP1_MCARGO) test $(SP1_LOCKED) --release -j $(JOBS) -p $(SP1_WORKER) --bin $(SP1_WORKER) -- --test-threads=1
+	$(SP1_MCARGO) test $(SP1_LOCKED) --release -j $(JOBS) -p $(SP1_WORKER) --bin $(SP1_WORKER) -- --test-threads=1 $(SP1_TEST_ARGS)
 
 # One after the other, also under make -j: never two heavy SP1 builds at once.
 mac-build-sp1:

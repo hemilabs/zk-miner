@@ -8,6 +8,16 @@ name: macOS Build
 # the repository variable ZKMINER_MACOS_RUNNER names): 5 cores, 14 GB of RAM, 14 GB of disk, most
 # likely a VM without a usable Apple GPU. So the build and test jobs need no GPU, and the
 # metal-probe job, which reports what the runner's GPU can do, is never a required check.
+#
+# SP1 on Metal (hemilabs/sp1 sp1-gpu/docs/metal-port/PLAN.md, item ZS7): with the SP1 setting on
+# (input sp1, else the repository variable ZKMINER_MACOS_SP1; off when neither says on), the sp1-guests
+# job builds the SP1 guest ELFs on Linux as build-windows.yml does, and the sp1 job builds the SP1
+# worker and its Metal server from hemilabs/sp1 (the commit Cargo.toml pins, or a manual run's
+# sp1_ref), puts the kit with SP1 together from them and the build job's RISC Zero kit, and runs
+# the SP1 tests that need no GPU. The kit with SP1 is then the dist-macos artifact (the RISC Zero
+# kit is dist-macos-risc0). Never SP1's Groth16 circuit (6.2 GB) and never an SP1 proof: the
+# metal-probe job runs the SP1 launch checks only. SP1 on Metal in the kit stays off by default
+# (the kill switch, owner decision D5).
 on:
   push:
     branches: [ "main" ]
@@ -49,6 +59,15 @@ on:
         description: 'metal-probe: also try one tiny proof (downloads the 2.4 GB risc0-groth16 component once)'
         type: boolean
         default: true
+      sp1:
+        description: 'SP1 on Metal: on builds the kit with SP1 (the sp1-guests and sp1 jobs); off the RISC Zero kit only'
+        type: choice
+        options: [ 'off', 'on' ]
+        default: 'off'
+      sp1_ref:
+        description: 'With sp1 on: build this hemilabs/sp1 commit (40 hex digits, pushed) instead of the one Cargo.toml pins; never for a release (the kit says sp1_src=local)'
+        type: string
+        default: ''
   # Called by release.yml, so a release ships the kit this workflow builds and checks.
   workflow_call:
     inputs:
@@ -64,6 +83,11 @@ on:
       probe_proof:
         type: boolean
         default: true
+        required: false
+      # on or off; empty: the repository variable ZKMINER_MACOS_SP1, else off.
+      sp1:
+        type: string
+        default: ''
         required: false
 
 permissions:
@@ -87,6 +111,8 @@ env:
   # the job's timeout: under 1 KB/s for 2 minutes.
   GIT_HTTP_LOW_SPEED_LIMIT: '1000'
   GIT_HTTP_LOW_SPEED_TIME: '120'
+  # SP1 on Metal (ZS7): on or off. The jobs' if: repeat this expression (no env context there).
+  MACOS_SP1: ${{ inputs.sp1 || vars.ZKMINER_MACOS_SP1 || 'off' }}
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -114,6 +140,16 @@ jobs:
       # A persistent runner keeps HOME between jobs: what an earlier job unpacked there goes first.
       - name: "Clean the runner user's caches"
         run: scripts/ci/macos-clean-home.sh "start of the job"
+
+      # ZS7: a setting other than on or off, or an sp1_ref without SP1 or on a tag, fails the run here.
+      - name: "SP1 setting"
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          SP1_REF: ${{ inputs.sp1_ref }}
+        run: |
+          set -euo pipefail
+          setting=$(scripts/ci/macos-sp1.sh check "$MACOS_SP1" "$SP1_REF")
+          echo "SP1 on Metal: $setting"
 
       # B9-M26: the kernels are compiled with the validated Metal Toolchain 27B47 (SHA-256 pinned
       # download from Apple's CDN), never with the runner's Xcode compiler, which is only reported.
@@ -178,10 +214,12 @@ jobs:
           ls -l dist/macos
           scripts/ci/macos-disk.sh "after packaging"
 
+      # With SP1 on, the sp1 job uploads the kit with SP1 as dist-macos (what release.yml ships and
+      # metal-probe tests), from this RISC Zero kit.
       - name: "Upload the kit"
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: dist-macos
+          name: ${{ env.MACOS_SP1 == 'on' && 'dist-macos-risc0' || 'dist-macos' }}
           path: dist/macos/
           if-no-files-found: error
           retention-days: ${{ inputs.retention_days || 14 }}
@@ -267,18 +305,230 @@ jobs:
         run: scripts/ci/macos-clean-home.sh "end of the job"
 
   # ---------------------------------------------------------------------------
+  # SP1 on Metal (ZS7), only with the SP1 setting on. The guest ELFs the SP1
+  # worker embeds, built on Linux exactly as build-windows.yml's sp1-guests job
+  # builds them (Succinct's toolchain runs there, never on the Mac: owner
+  # decision D4); the sp1 job takes them only if they are the pinned bytes
+  # (scripts/mac/sp1-guests.sha256). test-workflow-expressions.py checks that
+  # the two jobs stay the same.
+  # ---------------------------------------------------------------------------
+  sp1-guests:
+    name: SP1 guests (Linux)
+    if: ${{ (inputs.sp1 || vars.ZKMINER_MACOS_SP1 || 'off') == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal
+          rustup default "$channel"
+
+      # The version Dockerfile.build's build-sp1 installs. sp1up comes straight from Succinct's
+      # repository, pinned: sp1up.succinct.xyz, which only installed this same script, is gone.
+      - name: Install the SP1 toolchain
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SP1UP_SCRIPT_REV: 749b0c63f226063c471a6238a94101f930c14a13
+          SP1UP_SCRIPT_SHA256: 55d4f6ef8e79e04a7ccd064f75c6a6b44a1694b21cd41aa8e7d0d53eb880a71d
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.sp1/bin
+          curl -fsSL "https://raw.githubusercontent.com/succinctlabs/sp1/$SP1UP_SCRIPT_REV/sp1up/sp1up" -o ~/.sp1/bin/sp1up
+          echo "$SP1UP_SCRIPT_SHA256  $HOME/.sp1/bin/sp1up" | sha256sum -c -
+          chmod +x ~/.sp1/bin/sp1up
+          # Its downloads have failed with a bad archive that a retry gets past.
+          for attempt in 1 2 3; do
+            ~/.sp1/bin/sp1up --version 6.0.1 && break
+            [ "$attempt" -lt 3 ] || exit 1
+            sleep 30
+          done
+
+      # What sp1_build does from the worker's build script on Linux: each guest is its own
+      # workspace, and its ELF lands in its target/elf-compilation.
+      - name: Build the guests
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.sp1/bin:$PATH"
+          mkdir -p sp1-guests
+          for guest in fibonacci sha256-chain ecdsa-verify bigint-mul memory-merkle chacha-mix zkop-mix; do
+            (cd "crates/zkminer-prover/guests/sp1/$guest" && cargo prove build)
+            cp "crates/zkminer-prover/guests/sp1/$guest/target/elf-compilation/riscv64im-succinct-zkvm-elf/release/$guest-sp1-guest" sp1-guests/
+          done
+          ls -l sp1-guests
+          (cd sp1-guests && sha256sum ./*)
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-sp1-guests
+          path: sp1-guests/
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention_days || 14 }}
+
+  # ---------------------------------------------------------------------------
+  # SP1 on Metal (ZS7): the SP1 worker and its Metal server (Makefile.mac
+  # mac-build-sp1-worker and mac-build-sp1-server, the kit's minimum macOS and
+  # the pinned Metal compiler, Go for gnark-ffi), the worker's unit tests, the
+  # kit with SP1 from them and the build job's RISC Zero kit, and the kit's SP1
+  # tests. No GPU, no circuit download, no proof. Measured on the dev Mac with
+  # these settings: worker target 2.7 GB, server target 2.9 GB plus 0.27 GB of
+  # Go build cache (docs/ci-macos.md); each target is cut down to its binary
+  # before the next build.
+  # ---------------------------------------------------------------------------
+  sp1:
+    name: macOS kit with SP1 (build, package, check)
+    needs: [ build, sp1-guests ]
+    if: ${{ (inputs.sp1 || vars.ZKMINER_MACOS_SP1 || 'off') == 'on' }}
+    runs-on: ${{ vars.ZKMINER_MACOS_RUNNER || 'zk-runner-mac-new' }}
+    timeout-minutes: 240
+    concurrency:
+      group: build-macos-sp1-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    env:
+      METAL_TOOLCHAIN: ${{ inputs.metal_toolchain || 'pinned' }}
+    steps:
+      - name: "Checkout repository"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+
+      # A persistent runner keeps HOME between jobs: what an earlier job unpacked there goes first.
+      - name: "Clean the runner user's caches"
+        run: scripts/ci/macos-clean-home.sh "start of the job"
+
+      # The same compiler as the build job's: the kit's kernels, RISC Zero's and SP1's, come from one
+      # compiler (assemble-macos.sh checks it).
+      - name: "Runner and Metal toolchain"
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" = tag ] && [ "$METAL_TOOLCHAIN" != pinned ]; then
+            echo "::error::a tag builds with the pinned Metal toolchain only"; exit 1
+          fi
+          scripts/ci/macos-metal-toolchain.sh "$RUNNER_TEMP/metal-tc" "$METAL_TOOLCHAIN"
+          scripts/ci/macos-disk.sh "after the Metal toolchain"
+
+      - name: "Cache the cargo registry and git databases"
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: macos-cargo-${{ hashFiles('Cargo.lock', 'crates/zkminer-prover/guests/**/Cargo.lock') }}
+          restore-keys: macos-cargo-
+
+      - name: "Rust, the RISC Zero guest toolchain, protoc, Go"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          scripts/ci/macos-toolchains.sh "$RUNNER_TEMP/tools"
+          scripts/ci/macos-go.sh "$RUNNER_TEMP/tools"
+          scripts/ci/macos-disk.sh "after the toolchains"
+
+      # The commit Cargo.toml pins (SP1_SRC=git), or a manual run's sp1_ref (SP1_SRC=local). A
+      # commit without the Metal backend (the pin until it moves to the Metal port) fails here.
+      - name: "hemilabs/sp1"
+        env:
+          SP1_REF: ${{ inputs.sp1_ref }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          scripts/ci/test-macos-sp1.sh
+          scripts/ci/macos-sp1.sh check "$MACOS_SP1" "$SP1_REF"
+          scripts/ci/macos-sp1.sh source "$RUNNER_TEMP/sp1" "$SP1_REF"
+
+      - name: "Download the SP1 guests"
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: macos-sp1-guests
+          path: ${{ runner.temp }}/sp1-guests
+
+      - name: "The SP1 guests are the pinned ones"
+        run: |
+          set -euo pipefail
+          scripts/mac/sp1-guests.sh verify "$RUNNER_TEMP/sp1-guests"
+          echo "ZKMINER_SP1_GUESTS_DIR=$RUNNER_TEMP/sp1-guests" >> "$GITHUB_ENV"
+
+      - name: "Build the SP1 worker"
+        run: |
+          set -euo pipefail
+          scripts/ci/macos-sp1.sh build-worker
+          scripts/ci/macos-disk.sh "after the SP1 worker"
+
+      - name: "The SP1 worker's unit tests and the SP1 script tests"
+        run: |
+          set -euo pipefail
+          scripts/ci/macos-sp1.sh unit-tests
+          scripts/ci/macos-disk.sh "after the SP1 tests"
+
+      - name: "Build the SP1 Metal server"
+        run: |
+          set -euo pipefail
+          scripts/ci/macos-sp1.sh build-server
+          scripts/ci/macos-disk.sh "after the SP1 server"
+
+      - name: "Download the RISC Zero kit"
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dist-macos-risc0
+          path: ${{ runner.temp }}/dist-macos-risc0
+
+      - name: "Package and check the kit with SP1"
+        run: |
+          set -euo pipefail
+          r0=$(echo "$RUNNER_TEMP"/dist-macos-risc0/zkminer-*-macos-arm64.tar.gz)
+          scripts/ci/macos-sp1.sh kit "$r0" dist/macos
+          scripts/ci/macos-sp1.sh kit-tests "$r0" "$(echo dist/macos/zkminer-*-macos-arm64.tar.gz)"
+          ls -l dist/macos
+          scripts/ci/macos-disk.sh "after packaging"
+
+      - name: "Upload the kit with SP1"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist-macos
+          path: dist/macos/
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention_days || 14 }}
+
+      # Before the cache is saved at the end of the job, which needs room for its archive.
+      - name: "Delete the SP1 builds"
+        if: ${{ always() }}
+        run: |
+          rm -rf target "$RUNNER_TEMP/sp1" "$RUNNER_TEMP/sp1-guests" "$RUNNER_TEMP/dist-macos-risc0"
+          scripts/ci/macos-disk.sh "after deleting the SP1 builds"
+
+      - name: "Unmount the Metal toolchain"
+        if: ${{ always() }}
+        run: scripts/ci/macos-metal-toolchain.sh --cleanup "$RUNNER_TEMP/metal-tc" "$RUNNER_TEMP/tools"
+
+      - name: "Clean the runner user's caches (end)"
+        if: ${{ always() }}
+        run: scripts/ci/macos-clean-home.sh "end of the job"
+
+  # ---------------------------------------------------------------------------
   # What the runner's GPU can do with the kit: MTLCreateSystemDefaultDevice's
   # name, family and recommendedMaxWorkingSetSize, then one tiny proof
   # (scripts/ci/macos-probe.sh, the kit's tools/macos-smoke.sh). Informational
-  # only: on a VM's paravirtual GPU it proves nothing about a real Mac.
+  # only: on a VM's paravirtual GPU it proves nothing about a real Mac. With SP1
+  # on, the kit with SP1 (the sp1 job's dist-macos) and its SP1 launch checks.
   # ---------------------------------------------------------------------------
   metal-probe:
     name: metal-probe (informational)
-    needs: build
+    needs: [ build, sp1 ]
     # On push and pull_request the inputs context is empty, and GitHub compares null and false as
     # equal (both coerce to 0), so the inputs are compared as text: absent means the default (true).
-    # scripts/ci/test-workflow-expressions.py evaluates this per event.
-    if: ${{ format('{0}', inputs.metal_probe) != 'false' }}
+    # With SP1 on, only after the sp1 job succeeded (it uploads dist-macos then; a failed sp1-guests
+    # job leaves sp1 skipped, not failed); with SP1 off, sp1 is skipped and the build job's kit is
+    # dist-macos. scripts/ci/test-workflow-expressions.py evaluates this per event.
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.sp1.result == 'success' || (inputs.sp1 || vars.ZKMINER_MACOS_SP1 || 'off') != 'on') && format('{0}', inputs.metal_probe) != 'false' }}
     continue-on-error: true
     runs-on: ${{ vars.ZKMINER_MACOS_RUNNER || 'zk-runner-mac-new' }}
     timeout-minutes: 60
