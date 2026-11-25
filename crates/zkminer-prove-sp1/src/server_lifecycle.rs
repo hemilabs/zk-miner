@@ -11,12 +11,15 @@
 //!   needs it.
 //! - **[`Lifecycle::PerJob`]** (`ZKMINER_SP1_SERVER_LIFECYCLE=per-job`). The server is started for
 //!   each `Prove` or `Benchmark` and ended right after it, so an idle SP1 worker holds no server
-//!   memory at all, at the cost of a server start, its prover build and a key setup per job. A
-//!   per-job worker never starts a server for `Execute` or `ProgramId`, which run on the CPU
-//!   prover (on macOS the worker is not confined, so it needs no server first).
+//!   memory at all, at the cost of a server start, its prover build and a key setup per job.
 //!
-//! The same retirement ([`server_processes`], [`end_processes`], `retire_server` in `main.rs`) is
-//! the planned server restart between proofs that a change of the server's start-time settings
+//! In neither lifecycle do `Execute` and `ProgramId` start the server or wait for one: they run on
+//! the CPU prover, and on macOS the worker is not confined, so it needs no server first (on Linux it
+//! starts one before its confinement). A persistent worker with no server starts the background
+//! prewarm there instead, if it fits.
+//!
+//! The same retirement ([`server_processes`], [`end_processes`], `retire_server` in `main.rs`),
+//! followed by a new prewarm (`start_prewarm` in `main.rs`), is the planned server restart between proofs that a change of the server's start-time settings
 //! needs (the 2^27 / 2^28 tier settings are read once, at the server's first `Setup`: ZS3/ZS3d).
 //! It never runs while a proof is in flight; the only thing that ever ends a proof for memory is
 //! the footprint guard (`macos_procs::start_guard`, ZS2).
@@ -29,9 +32,15 @@
 //!   handshake (so the kill switch and the Mac checks of `sp1_usability` have passed) and has it
 //!   build its prover with a guest-free key setup, the embedded Fibonacci guest's (`probe_server`),
 //!   so the first job does not pay the server start, the prover build or cold pipeline states
-//!   (28.5-31.5 s first setup with a cold shader cache, V8). The first command that needs the server
-//!   waits for it ([`Prewarm::take`]); a `Warmup` waits too, so its Groth16 circuit preparation never
-//!   runs beside the server's setup.
+//!   (28.5-31.5 s first setup with a cold shader cache, V8). The prewarmed server holds about
+//!   8.1-8.3 GiB, so it is started only when the host has that much available beyond a reserve
+//!   ([`prewarm_fits`], read just before the start); otherwise the server starts lazily, as before.
+//!   The first `Prove` or `Benchmark` waits for it ([`Prewarm::take`], at most
+//!   [`PREWARM_TAKE_WAIT`]); `Execute` and `ProgramId` never wait for it (they run on the CPU). A
+//!   `Warmup`, the worker's exit, and a dropped [`Prewarm`] (an early error return) end it
+//!   ([`Prewarm::abandon`]) instead of waiting for its setup: a `Warmup`'s circuit preparation
+//!   (12-14 GiB) must not run beside a server's 8 GiB, so the server is ended first and prewarmed
+//!   again after it.
 //!
 //! Sticky device errors (SEC1 S6). A server whose Metal device failed keeps every block it frees
 //! and answers every request with an error. The worker never keeps one: a confirmed failure during
@@ -40,7 +49,8 @@
 //! new one. Every retirement waits until the old server has finished exiting before the next starts,
 //! so two servers never hold memory at once and no client reaches a dying one.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -50,8 +60,30 @@ use crate::macos_procs::{self, Proc};
 pub(crate) const LIFECYCLE_ENV: &str = "ZKMINER_SP1_SERVER_LIFECYCLE";
 
 /// `0`, `off`, `false` or `no` turns the worker's prewarm off: no background server start at the
-/// handshake and no `SP1_METAL_PREWARM` for the server. Anything else, or unset: on.
+/// handshake and no `SP1_METAL_PREWARM` for the server. Unset, empty, `1`, `on`, `true` or `yes`:
+/// on. Anything else is on, with a warning.
 pub(crate) const PREWARM_ENV: &str = "ZKMINER_SP1_PREWARM";
+
+/// What the host has available, in bytes, in place of the reading (as ZS3: to try the decision on
+/// one Mac).
+pub(crate) const AVAILABLE_ENV: &str = "ZKMINER_SP1_METAL_AVAILABLE_BYTES";
+
+const GIB: u64 = 1 << 30;
+
+/// What a prewarmed, idle server holds: 8.14-8.26 GiB `phys_footprint` measured (ZS9, 24 GB tier),
+/// rounded up.
+pub(crate) const PREWARM_IDLE_BYTES: u64 = 8 * GIB + GIB / 2;
+
+/// What must stay available beside the prewarmed server (ZS3's reserve for the OS and the rest).
+pub(crate) const PREWARM_RESERVE_BYTES: u64 = 3 * GIB;
+
+/// How long the first command that needs the server waits for the prewarm before it ends it and
+/// starts a server itself: well past the 20.1 s measured with a cold shader cache (and V8's
+/// 28.5-31.5 s first setup), so it only runs out on a server that hangs in its setup.
+pub(crate) const PREWARM_TAKE_WAIT: Duration = Duration::from_secs(120);
+
+/// How long [`Prewarm::abandon`] waits for the prewarm thread to return once its server is ended.
+pub(crate) const PREWARM_ABANDON_WAIT: Duration = Duration::from_secs(10);
 
 /// The server's own pipeline-state prewarm switch (sp1-gpu `sys/src/metal/pso.rs`).
 pub(crate) const SERVER_PREWARM_ENV: &str = "SP1_METAL_PREWARM";
@@ -100,22 +132,41 @@ pub(crate) fn lifecycle() -> Lifecycle {
     })
 }
 
-/// Whether a knob value turns the prewarm off.
-fn value_is_off(v: &str) -> bool {
-    matches!(
-        v.trim().to_ascii_lowercase().as_str(),
-        "0" | "off" | "false" | "no"
-    )
+/// Whether the worker prewarms, from [`PREWARM_ENV`]'s value, and a warning for a value that is
+/// neither on nor off (which is then on, said so rather than taken silently).
+pub(crate) fn prewarm_of(value: Option<&str>) -> (bool, Option<String>) {
+    let Some(raw) = value else {
+        return (true, None);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => (false, None),
+        "" | "1" | "on" | "true" | "yes" => (true, None),
+        _ => (
+            true,
+            Some(format!(
+                "{PREWARM_ENV}={raw:?} is not on (1, on, true, yes) or off (0, off, false, no): \
+                 prewarming"
+            )),
+        ),
+    }
 }
 
 /// Whether the worker prewarms, from [`PREWARM_ENV`]'s value.
 pub(crate) fn prewarm_enabled_of(value: Option<&str>) -> bool {
-    !value.is_some_and(value_is_off)
+    prewarm_of(value).0
 }
 
-/// This process's [`prewarm_enabled_of`].
+/// This process's [`prewarm_of`], read once (and its warning logged once). Not called before the
+/// log is set up.
 pub(crate) fn prewarm_enabled() -> bool {
-    prewarm_enabled_of(std::env::var(PREWARM_ENV).ok().as_deref())
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let (on, warning) = prewarm_of(std::env::var(PREWARM_ENV).ok().as_deref());
+        if let Some(warning) = warning {
+            tracing::warn!("{warning}");
+        }
+        on
+    })
 }
 
 /// The value to give [`SERVER_PREWARM_ENV`], if any: `1` when the worker prewarms and the operator
@@ -151,12 +202,64 @@ pub(crate) fn prewarm_at_handshake(
     lifecycle == Lifecycle::Persistent && prewarm && !measure_only
 }
 
-/// Whether `Execute` and `ProgramId` start the server before they run the guest on the CPU prover.
-/// Linux needs that, because the worker confines itself there and could start none after
-/// (`confine_worker`); a Mac worker is not confined, so this is only the persistent lifecycle's
-/// warm start, and a per-job worker does not start a server it would hold until its next job.
-pub(crate) fn guest_commands_start_server(lifecycle: Lifecycle) -> bool {
-    lifecycle == Lifecycle::Persistent
+/// Whether the prewarm fits in what the host has `available` now: the prewarmed server's idle
+/// footprint ([`PREWARM_IDLE_BYTES`]) plus [`PREWARM_RESERVE_BYTES`]. `Err` says why not (an
+/// unreadable figure is a no: the prewarm is only a speed-up, the server then starts lazily).
+pub(crate) fn prewarm_fits(available: Option<u64>) -> Result<u64, String> {
+    let need = PREWARM_IDLE_BYTES + PREWARM_RESERVE_BYTES;
+    match available {
+        None => Err("the host's available memory cannot be read".to_string()),
+        Some(a) if a < need => Err(format!(
+            "{:.1} GiB available, {:.1} GiB needed (the prewarmed server's {:.1} GiB + {:.1} GiB \
+             reserve)",
+            a as f64 / GIB as f64,
+            need as f64 / GIB as f64,
+            PREWARM_IDLE_BYTES as f64 / GIB as f64,
+            PREWARM_RESERVE_BYTES as f64 / GIB as f64
+        )),
+        Some(a) => Ok(a),
+    }
+}
+
+/// What the host has available now, in bytes: [`AVAILABLE_ENV`] if set, else free + file-backed
+/// (page cache) + purgeable pages, the dispatcher's figure on macOS (`memory::mem_available_bytes`:
+/// what can be handed out without compressing or swapping anyone's anonymous memory). `None`
+/// when it cannot be read.
+pub(crate) fn available_bytes() -> Option<u64> {
+    if let Ok(v) = std::env::var(AVAILABLE_ENV) {
+        return v.trim().parse().ok();
+    }
+    let page = sysctl_u64("vm.pagesize").filter(|&p| p > 0)?;
+    let pages = sysctl_u64("vm.page_free_count")?
+        .saturating_add(sysctl_u64("vm.page_pageable_external_count")?)
+        .saturating_add(sysctl_u64("vm.page_purgeable_count").unwrap_or(0));
+    let bytes = pages.saturating_mul(page);
+    Some(match sysctl_u64("hw.memsize").filter(|&m| m > 0) {
+        Some(total) => bytes.min(total),
+        None => bytes,
+    })
+}
+
+/// An integer `sysctl` by name, 32 or 64 bits.
+fn sysctl_u64(name: &str) -> Option<u64> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    let mut buf = [0u8; 8];
+    let mut len: libc::size_t = buf.len();
+    // SAFETY: a NUL-terminated name and an 8-byte out buffer with its length; nothing is set.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            cname.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    match (rc, len) {
+        (0, 4) => Some(u32::from_ne_bytes(buf[..4].try_into().ok()?) as u64),
+        (0, 8) => Some(u64::from_ne_bytes(buf)),
+        _ => None,
+    }
 }
 
 /// Whether the server is ended after a `Prove` or `Benchmark`.
@@ -164,11 +267,38 @@ pub(crate) fn retire_after_job(lifecycle: Lifecycle) -> bool {
     lifecycle == Lifecycle::PerJob
 }
 
+/// What the prewarm thread and the worker loop share.
+struct Slot<P> {
+    /// What the start built, once it returned (and was not abandoned).
+    built: Option<P>,
+    /// The start returned.
+    done: bool,
+    /// The worker gave up on it: the thread discards what it builds.
+    abandoned: bool,
+}
+
+struct Running<P> {
+    handle: JoinHandle<()>,
+    shared: Arc<(Mutex<Slot<P>>, Condvar)>,
+    /// Set first when it is abandoned, for the start to read (so it does not report the server it
+    /// sees ended as a failure).
+    given_up: Arc<AtomicBool>,
+    started: Instant,
+    discard: fn(P),
+    end: fn(),
+}
+
 /// A server being started in the background, and what it gave.
 ///
-/// Generic over what the start returns, so it is tested without a real server.
-pub(crate) struct Prewarm<P> {
-    running: Option<(JoinHandle<Option<P>>, Instant)>,
+/// Generic over what the start returns, so it is tested without a real server. `discard` releases
+/// a built value nobody will use (for the SDK's client: on a tokio runtime, which its drop needs),
+/// on whichever thread ends up holding it; `end` ends every server the start may have started, so
+/// a start that is given up on returns at once (its setup fails on a closed connection).
+///
+/// Dropping a pending one abandons it ([`Prewarm::abandon`]), so no exit path, an error return
+/// included, leaves its server running or drops its client outside a runtime.
+pub(crate) struct Prewarm<P: Send + 'static> {
+    running: Option<Running<P>>,
 }
 
 impl<P: Send + 'static> Prewarm<P> {
@@ -177,34 +307,106 @@ impl<P: Send + 'static> Prewarm<P> {
         Self { running: None }
     }
 
+    /// Whether a start is pending (not yet taken or abandoned).
+    pub(crate) fn is_pending(&self) -> bool {
+        self.running.is_some()
+    }
+
     /// Run `start` on a thread of its own, unless one is already pending. `start` returns what it
-    /// built, or `None` when it built nothing (it logs why).
-    pub(crate) fn start(&mut self, start: impl FnOnce() -> Option<P> + Send + 'static) {
+    /// built, or `None` when it built nothing (it logs why); the flag it is given is set once the
+    /// worker has given up on it.
+    pub(crate) fn start(
+        &mut self,
+        start: impl FnOnce(&AtomicBool) -> Option<P> + Send + 'static,
+        discard: fn(P),
+        end: fn(),
+    ) {
         if self.running.is_some() {
             return;
         }
+        let shared = Arc::new((
+            Mutex::new(Slot {
+                built: None,
+                done: false,
+                abandoned: false,
+            }),
+            Condvar::new(),
+        ));
+        let theirs = Arc::clone(&shared);
+        let given_up = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&given_up);
         let spawned = std::thread::Builder::new()
             .name("sp1-server-prewarm".to_string())
-            .spawn(start);
+            .spawn(move || {
+                let built =
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| start(&flag))) {
+                        Ok(built) => built,
+                        Err(_) => {
+                            tracing::warn!(
+                            "the SP1 server prewarm panicked; the server starts when needed instead"
+                        );
+                            None
+                        }
+                    };
+                let (lock, ready) = &*theirs;
+                let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                if slot.abandoned {
+                    drop(slot);
+                    if let Some(built) = built {
+                        discard(built);
+                    }
+                    return;
+                }
+                slot.built = built;
+                slot.done = true;
+                ready.notify_all();
+            });
         match spawned {
-            Ok(handle) => self.running = Some((handle, Instant::now())),
+            Ok(handle) => {
+                self.running = Some(Running {
+                    handle,
+                    shared,
+                    given_up,
+                    started: Instant::now(),
+                    discard,
+                    end,
+                })
+            }
             // The first command then starts the server, as without the prewarm.
             Err(e) => tracing::warn!("cannot start the SP1 server prewarm thread: {e}"),
         }
     }
 
-    /// Wait for a pending start and return what it built: `None` when none was started, it built
-    /// nothing, or it panicked (logged). Each start is taken once.
+    /// Wait for a pending start, at most [`PREWARM_TAKE_WAIT`], and return what it built.
     pub(crate) fn take(&mut self) -> Option<P> {
-        let (handle, started) = self.running.take()?;
+        self.take_within(PREWARM_TAKE_WAIT)
+    }
+
+    /// Wait for a pending start, at most `wait`, and return what it built: `None` when none was
+    /// started, it built nothing, it panicked, or it was not done in time (then it is abandoned).
+    /// Each start is taken once.
+    pub(crate) fn take_within(&mut self, wait: Duration) -> Option<P> {
+        let running = self.running.take()?;
         let waited = Instant::now();
-        let built = match handle.join() {
-            Ok(built) => built,
-            Err(_) => {
-                tracing::warn!("the SP1 server prewarm panicked; the server starts now instead");
-                None
-            }
+        let slot = {
+            let (lock, ready) = &*running.shared;
+            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let (mut slot, _) = ready
+                .wait_timeout_while(guard, wait, |s| !s.done)
+                .unwrap_or_else(PoisonError::into_inner);
+            slot.done.then(|| slot.built.take())
         };
+        let Some(built) = slot else {
+            tracing::warn!(
+                "SP1 server prewarm not ready after {:.0}s: ending it, the server starts now \
+                 instead",
+                wait.as_secs_f64()
+            );
+            Self::abandon_running(running, "not ready in time");
+            return None;
+        };
+        // Returned already (it set `done` last).
+        let _ = running.handle.join();
         tracing::info!(
             "SP1 server prewarm {} ({:.1}s after it started, {:.1}s waited)",
             if built.is_some() {
@@ -212,10 +414,60 @@ impl<P: Send + 'static> Prewarm<P> {
             } else {
                 "gave nothing"
             },
-            started.elapsed().as_secs_f64(),
+            running.started.elapsed().as_secs_f64(),
             waited.elapsed().as_secs_f64(),
         );
         built
+    }
+
+    /// Give up on a pending start without waiting for its setup: what it built is discarded and
+    /// every server it started is ended (repeatedly while it runs, so one it starts after the first
+    /// end is ended too), then the thread is waited for, at most [`PREWARM_ABANDON_WAIT`]. A thread
+    /// still running after that discards what it builds itself. `why` is logged.
+    pub(crate) fn abandon(&mut self, why: &str) {
+        if let Some(running) = self.running.take() {
+            Self::abandon_running(running, why);
+        }
+    }
+
+    fn abandon_running(running: Running<P>, why: &str) {
+        let started = Instant::now();
+        running.given_up.store(true, Ordering::SeqCst);
+        let built = {
+            let (lock, _) = &*running.shared;
+            let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.abandoned = true;
+            slot.built.take()
+        };
+        if let Some(built) = built {
+            (running.discard)(built);
+        }
+        let deadline = started + PREWARM_ABANDON_WAIT;
+        while !running.handle.is_finished() && Instant::now() < deadline {
+            (running.end)();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if running.handle.is_finished() {
+            let _ = running.handle.join();
+            // What its discarded client left (the SDK SIGKILLs its server on drop), waited for.
+            (running.end)();
+            tracing::info!(
+                "SP1 server prewarm ended ({why}) in {:.2}s",
+                started.elapsed().as_secs_f64()
+            );
+        } else {
+            tracing::warn!(
+                "SP1 server prewarm ({why}) still running after {:.0}s; it discards its server \
+                 when it returns",
+                PREWARM_ABANDON_WAIT.as_secs_f64()
+            );
+        }
+    }
+}
+
+impl<P: Send + 'static> Drop for Prewarm<P> {
+    fn drop(&mut self) {
+        self.abandon("the worker loop ended");
     }
 }
 
@@ -307,12 +559,51 @@ mod tests {
     #[test]
     fn the_prewarm_is_on_unless_turned_off() {
         assert!(prewarm_enabled_of(None));
-        for v in ["1", "on", "true", "", "yes", "auto"] {
-            assert!(prewarm_enabled_of(Some(v)), "{v:?}");
+        for v in ["1", "on", "true", "", " ", "yes", " YES "] {
+            assert_eq!(prewarm_of(Some(v)), (true, None), "{v:?}");
         }
         for v in ["0", "off", "false", "no", " OFF ", "False"] {
-            assert!(!prewarm_enabled_of(Some(v)), "{v:?}");
+            assert_eq!(prewarm_of(Some(v)), (false, None), "{v:?}");
         }
+    }
+
+    #[test]
+    fn an_unknown_prewarm_value_is_on_with_a_warning() {
+        for v in ["auto", "of", "2", "enabled"] {
+            let (on, warning) = prewarm_of(Some(v));
+            assert!(on, "{v:?}");
+            let warning = warning.expect("a warning");
+            assert!(
+                warning.contains(PREWARM_ENV) && warning.contains(v),
+                "{warning}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_prewarm_needs_its_footprint_and_the_reserve_available() {
+        let need = PREWARM_IDLE_BYTES + PREWARM_RESERVE_BYTES;
+        assert_eq!(need, 23 * GIB / 2, "8.5 + 3 GiB");
+        assert_eq!(prewarm_fits(Some(need)), Ok(need));
+        assert_eq!(prewarm_fits(Some(30 * GIB)), Ok(30 * GIB));
+        let why = prewarm_fits(Some(need - 1)).unwrap_err();
+        assert!(
+            why.contains("available") && why.contains("11.5 GiB needed"),
+            "{why}"
+        );
+        assert!(prewarm_fits(Some(4 * GIB)).is_err());
+        assert!(prewarm_fits(None).unwrap_err().contains("cannot be read"));
+    }
+
+    /// The reading is the host's, within its RAM (not a test of the figure, which moves).
+    #[test]
+    fn the_available_memory_is_read_and_within_the_ram() {
+        if std::env::var_os(AVAILABLE_ENV).is_some() {
+            return;
+        }
+        let available = available_bytes().expect("readable on a Mac");
+        let ram = sysctl_u64("hw.memsize").unwrap();
+        assert!(available > 0 && available <= ram, "{available} of {ram}");
     }
 
     #[test]
@@ -336,40 +627,183 @@ mod tests {
     }
 
     #[test]
-    fn a_per_job_worker_starts_its_server_only_for_a_job_and_ends_it_after() {
-        assert!(guest_commands_start_server(Lifecycle::Persistent));
-        assert!(!guest_commands_start_server(Lifecycle::PerJob));
+    fn a_per_job_worker_ends_its_server_after_each_job() {
         assert!(!retire_after_job(Lifecycle::Persistent));
         assert!(retire_after_job(Lifecycle::PerJob));
     }
 
+    fn keep(_: u32) {}
+
     #[test]
     fn a_prewarm_is_taken_once_and_waits_for_its_start() {
         let mut p: Prewarm<u32> = Prewarm::idle();
+        assert!(!p.is_pending());
         assert_eq!(p.take(), None, "nothing started");
-        p.start(|| {
-            std::thread::sleep(Duration::from_millis(200));
-            Some(7)
-        });
+        p.start(
+            |_| {
+                std::thread::sleep(Duration::from_millis(200));
+                Some(7)
+            },
+            keep,
+            || {},
+        );
+        assert!(p.is_pending());
         // A second start while one is pending is ignored.
-        p.start(|| Some(8));
+        p.start(|_| Some(8), keep, || {});
         let t = Instant::now();
         assert_eq!(p.take(), Some(7));
         assert!(t.elapsed() >= Duration::from_millis(150), "take waits");
+        assert!(!p.is_pending());
         assert_eq!(p.take(), None, "taken once");
         // After a take, a new start runs.
-        p.start(|| Some(9));
+        p.start(|_| Some(9), keep, || {});
         assert_eq!(p.take(), Some(9));
     }
 
     #[test]
     fn a_prewarm_that_builds_nothing_or_panics_gives_nothing() {
         let mut p: Prewarm<u32> = Prewarm::idle();
-        p.start(|| None);
+        p.start(|_| None, keep, || {});
         assert_eq!(p.take(), None);
-        p.start(|| panic!("the server start panicked"));
+        p.start(|_| panic!("the server start panicked"), keep, || {});
         assert_eq!(p.take(), None);
         assert_eq!(p.take(), None);
+    }
+
+    /// A stand-in start that runs until its "server" is ended, as a real setup fails at once on a
+    /// closed connection. Each test has its own statics (the tests run in parallel).
+    macro_rules! stand_in {
+        ($ended:ident, $discarded:ident, $start:ident, $end:ident, $discard:ident) => {
+            static $ended: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            static $discarded: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            fn $start(_: &AtomicBool) -> Option<u32> {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !$ended.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Some(1)
+            }
+            fn $end() {
+                $ended.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            fn $discard(_: u32) {
+                $discarded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
+    }
+
+    /// Abandoning a running start ends its server, so it returns at once, and what it built is
+    /// discarded, never handed out.
+    #[test]
+    fn an_abandoned_prewarm_ends_its_server_and_discards_what_it_built() {
+        use std::sync::atomic::Ordering;
+        stand_in!(ENDED, DISCARDED, start, end, discard);
+        let mut p: Prewarm<u32> = Prewarm::idle();
+        p.start(start, discard, end);
+        std::thread::sleep(Duration::from_millis(50));
+        let t = Instant::now();
+        p.abandon("test");
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(ENDED.load(Ordering::SeqCst));
+        assert_eq!(DISCARDED.load(Ordering::SeqCst), 1);
+        assert!(!p.is_pending());
+        assert_eq!(p.take(), None);
+    }
+
+    /// Abandoning one that has finished discards what it built on the abandoning thread.
+    #[test]
+    fn an_abandoned_finished_prewarm_is_discarded() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static DISCARDED: AtomicU32 = AtomicU32::new(0);
+        fn discard(_: u32) {
+            DISCARDED.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut p: Prewarm<u32> = Prewarm::idle();
+        p.start(|_| Some(3), discard, || {});
+        std::thread::sleep(Duration::from_millis(100));
+        p.abandon("test");
+        assert_eq!(DISCARDED.load(Ordering::SeqCst), 1);
+    }
+
+    /// Dropping a pending prewarm (an error return out of the worker loop) abandons it.
+    #[test]
+    fn a_dropped_prewarm_is_abandoned() {
+        use std::sync::atomic::Ordering;
+        stand_in!(ENDED, DISCARDED, start, end, discard);
+        let mut p: Prewarm<u32> = Prewarm::idle();
+        p.start(start, discard, end);
+        std::thread::sleep(Duration::from_millis(50));
+        let t = Instant::now();
+        drop(p);
+        assert!(t.elapsed() < Duration::from_secs(2));
+        assert!(ENDED.load(Ordering::SeqCst));
+        assert_eq!(DISCARDED.load(Ordering::SeqCst), 1);
+    }
+
+    /// A start that is not done in time is abandoned by the take, which returns nothing.
+    #[test]
+    fn a_take_gives_up_on_a_prewarm_that_hangs() {
+        use std::sync::atomic::Ordering;
+        stand_in!(ENDED, DISCARDED, start, end, discard);
+        let mut p: Prewarm<u32> = Prewarm::idle();
+        p.start(start, discard, end);
+        let t = Instant::now();
+        assert_eq!(p.take_within(Duration::from_millis(200)), None);
+        assert!(t.elapsed() >= Duration::from_millis(200));
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        assert!(ENDED.load(Ordering::SeqCst));
+        assert_eq!(DISCARDED.load(Ordering::SeqCst), 1);
+        assert!(!p.is_pending());
+    }
+
+    /// The start is told it was given up on before its server is ended.
+    #[test]
+    fn an_abandoned_start_is_told() {
+        let mut p: Prewarm<u32> = Prewarm::idle();
+        p.start(
+            |given_up| {
+                while !given_up.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Some(1)
+            },
+            keep,
+            || {},
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        let t = Instant::now();
+        p.abandon("test");
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    }
+
+    /// A thread still running when the abandon's wait runs out discards what it builds itself.
+    #[test]
+    fn a_prewarm_that_outlives_its_abandon_discards_its_own_result() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static DISCARDED: AtomicU32 = AtomicU32::new(0);
+        fn discard(_: u32) {
+            DISCARDED.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut p: Prewarm<u32> = Prewarm::idle();
+        // Ignores `end` and outlives PREWARM_ABANDON_WAIT.
+        p.start(
+            |_| {
+                std::thread::sleep(PREWARM_ABANDON_WAIT + Duration::from_millis(500));
+                Some(4)
+            },
+            discard,
+            || {},
+        );
+        p.abandon("test");
+        assert_eq!(DISCARDED.load(Ordering::SeqCst), 0, "not yet returned");
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(
+            DISCARDED.load(Ordering::SeqCst),
+            1,
+            "discarded by its thread"
+        );
     }
 
     /// Stand-in server for the retirement test, run from a copy of this test binary under a
