@@ -3028,6 +3028,83 @@ static SET_ASIDE: std::sync::Mutex<Option<std::collections::HashMap<B256, std::t
 
 /// Back a job off for `wait` (see [`note_job_retry_after`]) on a verdict that lasts, so it also
 /// ranks last in the Open set (see [`open_rank`]).
+/// Why a job the evaluator declined (`eval`: not feasible by its deadline, or too risky) is set aside,
+/// or `None` if the verdict does not last. `eval` was judged on the window the queue ahead leaves
+/// (`queue_wait` seconds shorter than its own), which lasts only as long as the queue: such a job is
+/// set aside only if its whole window (`whole_window`, evaluated only then) declines it too.
+/// Otherwise a busy queue set it aside for ten minutes, past a window that held it once the queue
+/// drained.
+fn lasting_decline(
+    eval: &zkminer_strategy::evaluator::JobEvaluation,
+    queue_wait: u64,
+    whole_window: impl FnOnce() -> zkminer_strategy::evaluator::JobEvaluation,
+) -> Option<&'static str> {
+    let declined = |e: &zkminer_strategy::evaluator::JobEvaluation| {
+        !e.deadline_feasible || e.risk_level == zkminer_strategy::evaluator::RiskLevel::High
+    };
+    if !declined(eval) {
+        return None;
+    }
+    let lasting = if queue_wait == 0 {
+        eval.clone()
+    } else {
+        whole_window()
+    };
+    declined(&lasting).then_some(if lasting.deadline_feasible {
+        "set aside: too risky to claim"
+    } else {
+        "set aside: cannot be proved by its deadline"
+    })
+}
+
+#[cfg(test)]
+mod lasting_decline_tests {
+    use super::lasting_decline;
+    use zkminer_strategy::evaluator::{JobEvaluation, Recommendation, RiskLevel};
+
+    fn eval(feasible: bool, risk: RiskLevel) -> JobEvaluation {
+        JobEvaluation {
+            recommendation: Recommendation::WatchAndWait,
+            estimated_reward_usd: 0.0,
+            estimated_cost_usd: 0.0,
+            estimated_profit_usd: 0.0,
+            estimated_profit_hemi_per_day: 0.0,
+            estimated_proving_time_secs: 0.0,
+            deadline_feasible: feasible,
+            collateral_sufficient: true,
+            risk_level: risk,
+        }
+    }
+
+    #[test]
+    fn a_decline_the_queue_causes_does_not_set_the_job_aside() {
+        let late = || eval(false, RiskLevel::High);
+        // Starting on a free card: the verdict is the job's own.
+        assert_eq!(
+            lasting_decline(&late(), 0, || unreachable!()),
+            Some("set aside: cannot be proved by its deadline")
+        );
+        // Behind a queue: only if its whole window declines it too.
+        assert_eq!(
+            lasting_decline(&late(), 600, || eval(true, RiskLevel::Low)),
+            None
+        );
+        assert_eq!(
+            lasting_decline(&late(), 600, || eval(true, RiskLevel::High)),
+            Some("set aside: too risky to claim")
+        );
+        assert_eq!(
+            lasting_decline(&late(), 600, late),
+            Some("set aside: cannot be proved by its deadline")
+        );
+        // Not declined at all: nothing to set aside, and nothing re-evaluated.
+        assert_eq!(
+            lasting_decline(&eval(true, RiskLevel::Low), 600, || unreachable!()),
+            None
+        );
+    }
+}
+
 fn set_job_aside(job_id: B256, wait: Duration, why: &'static str) {
     note_job_retry_after(job_id, wait, why);
     let mut g = SET_ASIDE.lock().unwrap_or_else(|p| p.into_inner());
@@ -10399,6 +10476,9 @@ async fn miner_brain(
                 rates.sort_by(|x, y| y.total_cmp(x));
                 rates
             };
+            // What the queue ahead of this job takes off its window (0 when it starts on a free card),
+            // kept to tell a verdict this tick's queue causes from one that holds.
+            let queue_wait;
             let prove_window = {
                 let backend = backend_opt.unwrap_or("");
                 let mut cards: Vec<&str> = device_backend_throughputs
@@ -10429,7 +10509,8 @@ async fn miner_brain(
                         |b| fixed_proving_allowance_secs(b) as f64,
                     )
                 };
-                prove_window.saturating_sub(wait)
+                queue_wait = wait.min(prove_window);
+                prove_window - queue_wait
             };
 
             // H1 provability gate (SP1 only). A guest measured feasible on the SERVER-LESS measure
@@ -10797,21 +10878,26 @@ async fn miner_brain(
             // A verdict that holds while the job stays Open: its window is fixed until it is claimed,
             // and its cycles are measured (or declared at or above the floor, which binds the sizing
             // too). Set it aside rather than let it hold a slot of the per-tick cut every tick.
-            if (!eval.deadline_feasible
-                || eval.risk_level == zkminer_strategy::evaluator::RiskLevel::High)
-                && !benchmarks.is_simulated()
+            if !benchmarks.is_simulated()
                 && (measured_for_job.is_some()
                     || snapshot.expected_cycles >= FALLBACK_ESTIMATED_CYCLES)
             {
-                set_job_aside(
-                    jid,
-                    DETERMINISTIC_SKIP_TTL,
-                    if eval.deadline_feasible {
-                        "set aside: too risky to claim"
-                    } else {
-                        "set aside: cannot be proved by its deadline"
-                    },
-                );
+                let whole_window = || {
+                    let unqueued = JobParams {
+                        time_remaining: prove_window + queue_wait,
+                        ..params.clone()
+                    };
+                    evaluate_job(
+                        &benchmarks,
+                        &cost_params,
+                        &unqueued,
+                        min_profit_threshold,
+                        deadline_safety_margin,
+                    )
+                };
+                if let Some(why) = lasting_decline(&eval, queue_wait, whole_window) {
+                    set_job_aside(jid, DETERMINISTIC_SKIP_TTL, why);
+                }
             }
             // Count + remember the cheapest job blocked SOLELY by collateral —
             // i.e. under-collateralized but otherwise on-time. Requiring
