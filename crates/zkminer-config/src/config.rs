@@ -422,9 +422,6 @@ pub struct ProverConfig {
     /// margin) and at most 100.
     #[serde(default = "default_deadline_safety")]
     pub deadline_safety_margin: f64,
-    /// "auto", "aggressive", "conservative"
-    #[serde(default = "default_strategy")]
-    pub strategy: String,
     /// Electricity cost in USD/kWh for cost modeling.
     #[serde(default = "default_electricity_cost")]
     pub electricity_cost_kwh: f64,
@@ -518,9 +515,6 @@ fn default_min_profit() -> f64 {
 fn default_deadline_safety() -> f64 {
     1.5
 }
-fn default_strategy() -> String {
-    "auto".to_string()
-}
 fn default_electricity_cost() -> f64 {
     0.12
 }
@@ -594,7 +588,6 @@ impl Default for ProverConfig {
             queue_horizon_secs: 0, // look-ahead off by default: preserves one-job-per-GPU
             min_profit_threshold: default_min_profit(),
             deadline_safety_margin: default_deadline_safety(),
-            strategy: default_strategy(),
             electricity_cost_kwh: default_electricity_cost(),
             system_power_watts: default_system_watts(),
             token_price_usd: default_token_price(),
@@ -1192,6 +1185,13 @@ mod validation_tests {
         ] {
             assert!(!rpc_on_loopback(url), "{url}");
         }
+    }
+
+    /// `prover.strategy` was parsed and shown but never read; it is gone, and a config that still
+    /// sets it loads.
+    #[test]
+    fn a_config_that_still_sets_the_old_strategy_loads() {
+        assert!(parse("[prover]\nstrategy = \"aggressive\"\n").is_ok());
     }
 
     #[test]

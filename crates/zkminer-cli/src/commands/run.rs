@@ -4324,7 +4324,6 @@ pub async fn run(
 
         s.runtime_settings.min_profit_threshold = config.prover.min_profit_threshold;
         s.runtime_settings.deadline_safety_margin = config.prover.deadline_safety_margin;
-        s.runtime_settings.strategy = config.prover.strategy.clone();
         s.runtime_settings.electricity_cost_kwh = config.prover.electricity_cost_kwh;
         s.runtime_settings.system_power_watts = config.prover.system_power_watts;
         s.runtime_settings.token_price_usd = config.prover.token_price_usd;
