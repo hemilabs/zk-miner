@@ -336,9 +336,9 @@ impl ChainClient {
         // `elf_hash` is the ONE field that is NOT immutable at registration: `registerProgram` takes no
         // elfHash argument (the chain cannot keccak an off-chain ELF), so the hash is set by a LATER
         // call. A brand-new legit SP1 program therefore reads `elfHash == ZERO` in the window between
-        // registration and the hash being set. SP1 REQUIRES the hash to size/claim, and this cache has
-        // no TTL/invalidation, so caching a None for an SP1 program would pin that transient absence for
-        // the whole process lifetime and permanently over-block the program even after its hash appears.
+        // registration and the hash being set. SP1 REQUIRES the hash to size/claim, and this cache
+        // keeps an entry for `PROGRAM_INFO_TTL` (10 min), so caching a None for an SP1 program would pin
+        // that transient absence that long and over-block the program after its hash appears.
         // So do NOT cache a None elf_hash for an SP1 program — re-read it until the hash is set, then
         // cache normally. (The SP1 measure gate re-checks on a self-healing TTL, so this re-read is
         // bounded, not per-tick.) risc0 legitimately has no registry elf_hash — it is bound by its

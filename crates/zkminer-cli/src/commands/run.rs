@@ -9393,7 +9393,7 @@ async fn miner_brain(
                 // No benchmarks yet — evaluator can't make a safe decision.
                 publish_claim_hold(
                     &state,
-                    "no benchmark results yet (run `zkminer benchmark`)".into(),
+                    "no benchmark results yet (run `zkminer benchmark --calibrate` with the miner stopped)".into(),
                     &mut last_claim_summary,
                 )
                 .await;
@@ -10840,8 +10840,8 @@ async fn miner_brain(
             //   * horizon 0 is the documented default and must behave exactly as before;
             //   * `device_throughputs` is EMPTY in three shipped configurations — a fresh
             //     install (skip_benchmark_gate defaults true, so the synthetic suite carries
-            //     no device rows and nothing auto-benchmarks headless), a CPU-only rig, and
-            //     any cached suite predating the field.
+            //     no device rows until the startup benchmark of the missing rows saves), a
+            //     CPU-only rig, and any cached suite predating the field.
             // Without this, `plan_admission` returned NoUsableDevice for every job forever and
             // the miner claimed NOTHING, at the default config, visible only in a debug line.
             // Never queue AHEAD on a job whose cycle count we do not know.

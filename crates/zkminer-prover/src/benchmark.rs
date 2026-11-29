@@ -2370,14 +2370,15 @@ pub fn power_redo_cause(suite: &BenchmarkSuite) -> Option<String> {
 /// operator's command, not discount**. A row measured in Low Power Mode or on battery stays in use
 /// as measured: it is what the Mac proves at in that state, so it only claims less and never
 /// over-promises. When the host is at full power again the miner advises a re-benchmark (the
-/// TUI's `[b]` or `zkminer benchmark`), and the full-power result replaces the suite when saved.
+/// TUI's `[b]` or `zkminer benchmark --calibrate`; a plain `zkminer benchmark` saves nothing), and
+/// the full-power result replaces the suite when saved.
 /// A discount would need a slowdown factor per state, which nothing here measured (no laptop; Low
 /// Power Mode needs sudo).
 ///
-/// The miner does not re-benchmark by itself: auto-benchmark at startup is disabled in
-/// `zkminer run` (GPU proving in passthrough VMs freezes the host), and no caller benchmarks when
-/// the cache is missing. So the cached suite is never dropped for its power marks (W7-M11 fix
-/// round 2: dropping it left the miner on placeholder prices with no measurement running).
+/// The miner does not re-benchmark a measured row by itself: at startup it benchmarks only the
+/// cards and provers the saved suite has no row for (`start_benchmark_if_incomplete`). So the
+/// cached suite is never dropped for its power marks (W7-M11 fix round 2: dropping it left the
+/// miner on placeholder prices with no measurement running).
 ///
 /// Returns the advice, or `None` when there is nothing to advise:
 /// - no row carries a redo cause ([`power_redo_cause`]: a thermal mark alone never asks);
@@ -2406,8 +2407,8 @@ pub fn power_redo_reason(
         .unwrap_or_default();
     Some(format!(
         "{row} was benchmarked in reduced power ({cause}) and this host is at full power now: \
-         re-benchmark (press [b] on the Benchmark screen, or run `zkminer benchmark`) to price at \
-         full speed; until then it is priced as measured"
+         re-benchmark (press [b] on the Benchmark screen, or run `zkminer benchmark --calibrate` \
+         with the miner stopped) to price at full speed; until then it is priced as measured"
     ))
 }
 
