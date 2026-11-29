@@ -15665,10 +15665,12 @@ impl WorkerPool {
         if let Some(last_failure) = slot.last_failure {
             let backoff_idx = (slot.consecutive_failures as usize).min(RESPAWN_BACKOFF.len() - 1);
             let required_wait = RESPAWN_BACKOFF[backoff_idx];
-            if last_failure.elapsed() < required_wait {
+            // Read once: a second `elapsed()` past `required_wait` panicked the subtraction.
+            let elapsed = last_failure.elapsed();
+            if elapsed < required_wait {
                 bail!(
                     "Backoff: waiting {:?} before respawning {}",
-                    required_wait - last_failure.elapsed(),
+                    required_wait - elapsed,
                     slot.path.display()
                 );
             }
