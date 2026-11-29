@@ -281,7 +281,9 @@ pub struct ChainConfig {
     #[serde(default)]
     pub fulfill_gas_limit: Option<u64>,
     /// Key-wide ceiling (gwei) for the fulfil and release fee ladders (handoff §10): an unmined
-    /// fulfil is re-published at the same nonce with both fees raised >= 12.5% up to this ceiling.
+    /// fulfil is re-published at the same nonce with both fees raised >= 12.5%, its tip up to this
+    /// ceiling or to 8 x the nonce's first max fee where that is higher (its max fee only to what
+    /// the node admits).
     /// Size it from what the cheapest lock this key takes is worth: `(price + lockedCollateral) x
     /// ETH-per-HEMI / ~643k gas` (about 3.6-4.7 gwei for 15-50 HEMI jobs at 50,000 HEMI/ETH). A low
     /// ceiling makes holding our fulfil out of blocks cheap; fund the key for `fulfil gas limit x
