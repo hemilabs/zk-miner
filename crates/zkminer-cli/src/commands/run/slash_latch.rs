@@ -221,7 +221,10 @@ impl ProverLatch {
     /// first reading of a field only records it: a missing baseline is never a slash.
     pub(crate) fn observe(&mut self, obs: &Observation, now: u64) -> Option<Event> {
         let mut event = None;
-        if let Some(n) = obs.jobs_slashed {
+        // A replica behind the last reading would show an older stake, and then the newer one
+        // again as a fall; and an older `jobsSlashed`, and then the newer one again as a slash.
+        let older = matches!((obs.block, self.block_seen), (Some(b), Some(seen)) if b < seen);
+        if let Some(n) = obs.jobs_slashed.filter(|_| !older) {
             if let Some(seen) = self.jobs_slashed_seen {
                 if n > seen {
                     event = Some(Event {
@@ -236,9 +239,6 @@ impl ProverLatch {
             self.jobs_slashed_seen = Some(n);
         }
         if let (Some(total), Some(unstake)) = (obs.total_staked, obs.unstake) {
-            // A replica behind the last reading would show an older stake, and then the newer one
-            // again as a fall.
-            let older = matches!((obs.block, self.block_seen), (Some(b), Some(seen)) if b < seen);
             if !older {
                 self.own_penalties
                     .retain(|p| now.saturating_sub(p.at) <= CREDIT_KEEP_SECS);
@@ -1511,6 +1511,20 @@ mod tests {
         // A stake added (`zkminer stake` between runs) is the new baseline.
         assert_eq!(l.observe(&reading(0, 1_400 * H, 0, 21), 130), None);
         assert_eq!(l.total_staked_seen, Some(1_400 * H));
+    }
+
+    /// A slash seen, tripped and cleared is not seen again because a lagging replica answered once
+    /// from before it: the older `jobsSlashed` is not taken as the baseline.
+    #[test]
+    fn an_older_block_does_not_rewind_jobs_slashed_into_a_second_trip() {
+        let mut l = ProverLatch::default();
+        l.observe(&reading(0, 1_000 * H, 0, 20), 100);
+        assert!(l.observe(&reading(1, 1_000 * H, 0, 21), 115).is_some());
+        assert!(l.clear().is_some());
+        assert_eq!(l.observe(&reading(0, 1_000 * H, 0, 20), 130), None);
+        assert_eq!(l.jobs_slashed_seen, Some(1));
+        assert_eq!(l.observe(&reading(1, 1_000 * H, 0, 22), 145), None);
+        assert!(l.tripped.is_none());
     }
 
     #[test]
