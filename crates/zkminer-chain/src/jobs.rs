@@ -1330,9 +1330,12 @@ impl ChainClient {
                 Ok(false)
             }
             None => {
-                if let Ok((rec, _)) = self.read_job_record(job_id, None).await {
+                // The lock is gone, most likely to this very slash mining just after the wait:
+                // settle, not abort, as `grace_release_job` does — recycling a mined nonce hands
+                // the next reservation a "nonce too low".
+                if let Ok((rec, at)) = self.read_job_record(job_id, None).await {
                     if rec.prover != self.address {
-                        self.abort_nonce(nonce);
+                        self.settle_nonce(nonce, Some(at)).await;
                         return Ok(true);
                     }
                 }
@@ -2744,6 +2747,10 @@ impl ChainClient {
                         extra_gas += FULFIL_GAS_BUMP;
                         tracing::warn!("{what} {tx_hash:?} reverted {reason} — resending with +{FULFIL_GAS_BUMP} gas");
                         nonce = self.reserve_nonce().await?;
+                        // Nothing of ours is out at the fresh nonce (the reverted one mined): a large
+                        // fulfil's first send there keeps the DA rule, and one that never goes out is
+                        // recycled, not stashed.
+                        published = false;
                         continue;
                     }
                     return Err(fail(class, name, format!("mined revert: {reason}"), true));
@@ -3033,8 +3040,8 @@ impl ChainClient {
         // `active_jobs ∪ journal`) can never see the lock again. So "gone" needs evidence
         // (`lock_gone_on_evidence`), before a broadcast and after; without it the release is sent,
         // and its typed revert says what happened.
-        let mut broadcast = false;
-        // The nonce our release last went out at (see `lock_gone_on_evidence`).
+        // The nonce our release last went out at (see `lock_gone_on_evidence`); `None` while none
+        // went out.
         let mut sent: Option<u64> = None;
 
         for attempt in 1..=MAX_ATTEMPTS {
@@ -3143,7 +3150,7 @@ impl ChainClient {
 
             let pending = match send_result {
                 Ok(p) => {
-                    broadcast = true; // a ZERO read may now legitimately be our release
+                    // A ZERO read may now legitimately be our release.
                     sent = Some(nonce);
                                       // The read above is HALF the mechanism; without this write it is
                                       // incomplete. With a floor present, `max()` pins every attempt to the
@@ -3396,8 +3403,10 @@ impl ChainClient {
         }
         // Gave up without confirmation. A nonce that carries our broadcast release may still mine it:
         // leave it visible to the healer but do NOT offer it to reservers, whose next claim or fulfil
-        // would out-bid and evict the very tx that can still save this lock.
-        if broadcast {
+        // would out-bid and evict the very tx that can still save this lock. Only the nonce our
+        // release last went out at: one taken fresh after it (cap exhausted, nonce error) and never
+        // sent carries nothing, and held back it would wait for the healer to fill it.
+        if sent == Some(nonce) {
             self.note_nonce_unresolved(nonce);
         } else {
             self.abort_nonce(nonce);

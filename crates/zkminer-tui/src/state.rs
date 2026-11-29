@@ -236,7 +236,6 @@ pub struct RuntimeSettings {
     /// Seconds of work to keep queued ahead per GPU. 0 = look-ahead off (one job per GPU).
     pub queue_horizon_secs: u64,
     pub min_profit_threshold: f64,
-    pub strategy: String,
     pub electricity_cost_kwh: f64,
     pub system_power_watts: f64,
     pub deadline_safety_margin: f64,
@@ -264,7 +263,6 @@ impl Default for RuntimeSettings {
             max_concurrent_proofs: 1,
             queue_horizon_secs: 0, // look-ahead off by default: one job per GPU
             min_profit_threshold: 10.0,
-            strategy: "auto".to_string(),
             electricity_cost_kwh: 0.12,
             system_power_watts: 75.0,
             deadline_safety_margin: 1.5,

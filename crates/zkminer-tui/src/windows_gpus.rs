@@ -19,7 +19,7 @@ pub(crate) fn intel_and_amd_gpus(first_index: u32) -> Vec<GpuInfo> {
             };
             let vram_total_bytes = match vendor {
                 GpuVendor::Intel => {
-                    zkminer_prover::discovery::intel_vram_bytes(gpu.device_index).unwrap_or(0)
+                    zkminer_prover::discovery::intel_vram_bytes(&gpu.pci_bus_id).unwrap_or(0)
                 }
                 _ => 0,
             };

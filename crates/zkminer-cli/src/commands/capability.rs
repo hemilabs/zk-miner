@@ -83,13 +83,19 @@ fn card_label(gpu_tag: &str, index: Option<u32>, name: Option<&str>, vram: Optio
 
 /// Whether the dispatcher can read how much of a `gpu_tag` card's VRAM is in use, which its SP1
 /// free-VRAM gate needs (`WorkerPool::read_card`): `nvidia-smi` for NVIDIA cards everywhere, the
-/// amdgpu / xe drivers' sysfs and DRM figures for AMD and Intel cards on Linux only. Where it
-/// cannot, the gate is skipped and the card gets SP1 work whatever its size.
-/// `vram_known`: whether the card's size could be read, which on Linux comes from the same driver
-/// query as its occupancy (an Arc card on i915 has neither).
+/// amdgpu / xe drivers' sysfs and DRM figures for AMD and Intel cards on Linux, and Windows'
+/// counters for AMD cards on Windows (Intel cards there are left unread). Where it cannot, the gate
+/// is skipped and the card gets SP1 work whatever its size.
+/// `vram_known`: whether the card's size could be read, which comes from the same query as its
+/// occupancy (an Arc card on i915 has neither).
 fn free_vram_checked(gpu_tag: &str, vram_known: bool) -> bool {
     gpu_tag == "cuda"
-        || (cfg!(target_os = "linux") && matches!(gpu_tag, "rocm" | "intel") && vram_known)
+        || (vram_known
+            && match gpu_tag {
+                "rocm" => cfg!(any(target_os = "linux", windows)),
+                "intel" => cfg!(target_os = "linux"),
+                _ => false,
+            })
 }
 
 /// Whether the miner mines OpenVM jobs (`ZKMINER_ENABLE_OPENVM=1`; see `resolve_backend`).
@@ -131,14 +137,22 @@ fn running_verdict(
                         (None, false) => "",
                     }
                 )),
-                // A size to suggest: on NVIDIA the smallest measured one, if the card holds its
-                // peak at all; elsewhere one nothing has measured.
+                // A size to suggest: on NVIDIA and AMD the vendor's smallest measured one, if the
+                // card holds its peak at all; elsewhere one nothing has measured.
                 None => {
-                    let smallest = zkminer_prover::benchmark::RISC0_GPU_MEASURED_PEAK_MIB[0];
-                    let suggestion = match (slot.gpu_tag.as_str(), slot.vram_bytes) {
-                        ("cuda", Some(v)) if smallest.1 << 20 >= v => None,
-                        ("cuda", _) => Some(smallest.0),
-                        _ => Some(19),
+                    let measured = match slot.gpu_tag.as_str() {
+                        "cuda" => Some(zkminer_prover::benchmark::RISC0_GPU_MEASURED_PEAK_MIB),
+                        "rocm" => Some(zkminer_prover::benchmark::RISC0_AMD_MEASURED_PEAK_MIB),
+                        _ => None,
+                    };
+                    let smallest = measured.map_or(
+                        zkminer_prover::benchmark::RISC0_GPU_MEASURED_PEAK_MIB[0],
+                        |t| t[0],
+                    );
+                    let suggestion = match (measured, slot.vram_bytes) {
+                        (Some(_), Some(v)) if smallest.1 << 20 >= v => None,
+                        (Some(_), _) => Some(smallest.0),
+                        (None, _) => Some(19),
                     };
                     let min = zkminer_prover::benchmark::risc0_job_min_vram_bytes(&slot.gpu_tag);
                     Verdict::Idle(match suggestion {
@@ -475,6 +489,48 @@ mod tests {
         };
         assert!(!why.contains("gpu3 ="), "{why}");
         assert!(why.contains("more than this card has"), "{why}");
+        // An AMD card is measured against the AMD table: an 8 GB card cannot hold its smallest size
+        // (2^18 at 8,442 MiB), so it is told no size; a 12 GB one is told that smallest size.
+        let amd = |index: u32, vram_gib: u64| {
+            let mut s = slot(BACKEND_RISC0, index, vram_gib, SlotOutcome::Started);
+            s.gpu_tag = "rocm".into();
+            s
+        };
+        let amd_gpu = |index: u32, name: &str| DetectedGpu {
+            gpu_tag: "rocm".into(),
+            compute_cap: None,
+            ..gpu(index, name)
+        };
+        let survey = WorkerSurvey {
+            gpus: vec![amd_gpu(0, "RX 7600"), amd_gpu(1, "RX 7700 XT")],
+            slots: vec![amd(0, 8), amd(1, 12)],
+            searched: vec![],
+        };
+        let rows = super::rows(&survey, &[BACKEND_RISC0], &HashMap::new(), None);
+        let Verdict::Idle(why) = verdict(&rows, "AMD GPU 0", "RISC Zero") else {
+            panic!("{rows:#?}")
+        };
+        assert!(!why.contains("gpu-rocm0 ="), "{why}");
+        assert!(why.contains("(2^18) needs 8.2 GiB"), "{why}");
+        let Verdict::Idle(why) = verdict(&rows, "AMD GPU 1", "RISC Zero") else {
+            panic!("{rows:#?}")
+        };
+        assert!(why.contains("gpu-rocm1 = 18"), "{why}");
+    }
+
+    /// The SP1 free-VRAM gate reads AMD cards under Windows as well as Linux, and Intel cards only
+    /// under Linux; NVIDIA everywhere. A card of unknown size is never read.
+    #[test]
+    fn free_vram_is_checked_where_the_dispatcher_reads_it() {
+        assert!(free_vram_checked("cuda", false));
+        assert_eq!(
+            free_vram_checked("rocm", true),
+            cfg!(any(target_os = "linux", windows))
+        );
+        assert_eq!(free_vram_checked("intel", true), cfg!(target_os = "linux"));
+        assert!(!free_vram_checked("rocm", false));
+        assert!(!free_vram_checked("intel", false));
+        assert!(!free_vram_checked("metal", true));
     }
 
     /// A card with no worker says where the binary was looked for; a refused one says why.

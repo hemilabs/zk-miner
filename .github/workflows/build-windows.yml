@@ -871,7 +871,7 @@ jobs:
 
       # The server goes beside the SP1 worker under its vendor's name, with sp1gnark.dll (gnark's
       # Groth16 prover, which the server loads from beside itself) and, for HIP and SYCL, its
-      # libraries in `<name>-lib/`, which the worker installs with it and puts on its PATH.
+      # libraries in `<name>-lib/`, which the worker puts on the PATH of the server it starts.
       - name: Collect the server and its DLLs
         if: steps.want.outputs.build == 'true'
         shell: pwsh

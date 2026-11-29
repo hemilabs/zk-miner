@@ -23,10 +23,16 @@ pub fn load_signer(config: &WalletConfig) -> Result<PrivateKeySigner> {
 }
 
 fn load_from_env(env_var: &str) -> Result<PrivateKeySigner> {
-    let key_hex = Zeroizing::new(
-        std::env::var(env_var)
-            .with_context(|| format!("Environment variable '{}' not set", env_var))?,
-    );
+    // Not `with_context` on `env::var`'s error: `VarError::NotUnicode` displays the value, which
+    // would put the key in the error a caller prints.
+    let key_hex = Zeroizing::new(match std::env::var(env_var) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => bail!("Environment variable '{env_var}' not set"),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            std::env::remove_var(env_var);
+            bail!("Environment variable '{env_var}' is not valid Unicode (its value is not shown)")
+        }
+    });
 
     // Remove the key from THIS process's environment the moment it is read, so no child we
     // later spawn (prover workers, the SP1 gpu-server) can inherit it — whatever the variable
@@ -59,6 +65,16 @@ fn load_from_file(path: Option<&str>) -> Result<PrivateKeySigner> {
                 path,
             );
         }
+    }
+    // The same check on Windows, where only `generate` and `import` read the ACL: a key file whose
+    // ACL lets other users read it (or inherits a folder's that does) loaded without a word.
+    #[cfg(windows)]
+    if let Some(problems) = windows_key_acl_problems(std::path::Path::new(path)) {
+        tracing::warn!(
+            "Key file {path} is not private to this user ({}). Fix with, as its owner or an \
+             administrator: icacls \"{path}\" /inheritance:r /grant:r \"%USERNAME%\":F SYSTEM:F",
+            problems.join("; "),
+        );
     }
 
     let content = Zeroizing::new(
@@ -233,6 +249,16 @@ fn check_private(path: &std::path::Path) -> Result<()> {
     #[cfg(not(any(unix, windows)))]
     let _ = path;
     Ok(())
+}
+
+/// Windows: what makes the key file at `path` not private to this user (`key_acl_problems`), or
+/// `None` when nothing does or its ACL cannot be read (reading the key then reports the error).
+#[cfg(windows)]
+fn windows_key_acl_problems(path: &std::path::Path) -> Option<Vec<String>> {
+    let user = current_user_sid().ok()?;
+    let sddl = win_security::sddl(path, win_security::OWNER | win_security::DACL).ok()?;
+    let problems = key_acl_problems(&sddl, &user, &win_security::resolve_alias);
+    (!problems.is_empty()).then_some(problems)
 }
 
 /// Windows: the owner of the file at `path`, as a SID string, for a report.
@@ -755,6 +781,32 @@ pub fn current_user_sid() -> std::io::Result<String> {
 mod tests {
     use super::*;
 
+    /// A key variable that is not valid Unicode is refused without its value in the error (which
+    /// `VarError::NotUnicode` displays), and removed from the environment as a read one is.
+    #[test]
+    fn a_non_unicode_key_variable_is_not_echoed() {
+        let name = format!("ZKMINER_TEST_NON_UNICODE_KEY_{}", std::process::id());
+        #[cfg(unix)]
+        let value: std::ffi::OsString = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(b"0xab\xffSECRETMARK".to_vec())
+        };
+        #[cfg(windows)]
+        let value: std::ffi::OsString = {
+            use std::os::windows::ffi::OsStringExt;
+            let mut wide: Vec<u16> = "0xabSECRETMARK".encode_utf16().collect();
+            wide.insert(4, 0xD800);
+            std::ffi::OsString::from_wide(&wide)
+        };
+        std::env::set_var(&name, &value);
+        let err = format!("{:#}", load_from_env(&name).unwrap_err());
+        assert!(!err.contains("SECRETMARK"), "{err}");
+        assert!(err.contains("not valid Unicode"), "{err}");
+        assert!(std::env::var_os(&name).is_none());
+        let err = format!("{:#}", load_from_env(&name).unwrap_err());
+        assert!(err.contains("not set"), "{err}");
+    }
+
     #[test]
     fn a_generated_key_loads_back_and_is_never_overwritten() {
         let dir = std::env::temp_dir().join(format!("zkminer-keygen-{}", std::process::id()));
@@ -1024,6 +1076,39 @@ mod tests {
             .to_string();
         assert!(e.contains("inherits"), "{e}");
         assert_eq!(file_owner_sid(&everyone).as_deref(), Some(user.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// At load, as at `generate`/`import`: a key file others may open is named (the load warns and
+    /// goes on, as a unix mode does), and a private one is not.
+    #[cfg(windows)]
+    #[test]
+    fn a_loaded_key_file_others_can_open_is_named() {
+        let dir = temp_dir("keyacl-load");
+        let user = current_user_sid().unwrap();
+        let everyone = dir.join("everyone");
+        let private = dir.join("private");
+        for (path, sddl) in [
+            (
+                &everyone,
+                format!("O:{user}D:P(A;;FA;;;{user})(A;;FR;;;WD)"),
+            ),
+            (&private, format!("O:{user}D:P(A;;FA;;;{user})")),
+        ] {
+            use std::io::Write;
+            let mut f = create_with_sddl(path, &sddl).unwrap();
+            f.write_all(TEST_KEY.as_bytes()).unwrap();
+        }
+        let problems = windows_key_acl_problems(&everyone).expect("named");
+        assert!(
+            problems.iter().any(|p| p.contains("S-1-1-0")),
+            "{problems:?}"
+        );
+        assert_eq!(windows_key_acl_problems(&private), None);
+        assert!(
+            load_from_file(everyone.to_str()).is_ok(),
+            "a warning, not a refusal"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -40,6 +40,8 @@ include!(concat!(env!("OUT_DIR"), "/methods.rs"));
 
 #[cfg(all(feature = "rocm", windows))]
 mod hip;
+#[cfg(feature = "intel")]
+mod ze;
 
 const WORKER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -291,6 +293,14 @@ fn main() {
     #[cfg(all(feature = "rocm", windows))]
     if std::env::args().any(|a| a == "--list-hip-devices") {
         hip::print_devices();
+        return;
+    }
+
+    // The Level Zero devices, for the host's GPU discovery: which index `ZE_AFFINITY_MASK` gives
+    // each card (an integrated GPU takes one too).
+    #[cfg(feature = "intel")]
+    if std::env::args().any(|a| a == "--list-ze-devices") {
+        ze::print_devices();
         return;
     }
 
@@ -1339,8 +1349,8 @@ fn execute_max_rss_bytes() -> Option<u64> {
     }
 }
 
-/// This process's current resident set (VmRSS) in bytes, from `/proc/self/status`. `None` off-Linux or
-/// on a read error (→ the self-guard simply does not fire, same as having no bound).
+/// This process's current resident set (VmRSS) in bytes, from `/proc/self/status` (macOS and Windows
+/// below). `None` on a read error (→ the self-guard simply does not fire, same as having no bound).
 #[cfg(target_os = "linux")]
 fn self_vmrss_bytes() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -1375,7 +1385,53 @@ fn self_vmrss_bytes() -> Option<u64> {
     (kr == libc::KERN_SUCCESS).then_some(info.resident_size)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// Windows: the process's private working set, the RAM the host charges a worker by
+/// (`memory::sys::Process::memory`), with the whole working set before Windows 10 1809, where the
+/// private one reads 0. Without it the self-guard never fired here, and a guest could balloon past
+/// what the host reserved for its execute.
+#[cfg(windows)]
+fn self_vmrss_bytes() -> Option<u64> {
+    /// `PROCESS_MEMORY_COUNTERS_EX2`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
+        private_working_set_size: usize,
+        shared_commit_usage: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            counters: *mut Counters,
+            cb: u32,
+        ) -> i32;
+    }
+    let mut counters = Counters {
+        cb: std::mem::size_of::<Counters>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the pseudo-handle of this process needs no closing; `counters` is sized by `cb`.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    let ram = match counters.private_working_set_size {
+        0 => counters.working_set_size,
+        private => private,
+    };
+    (ok != 0).then_some(ram as u64)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn self_vmrss_bytes() -> Option<u64> {
     None
 }
@@ -3054,6 +3110,26 @@ fn run_po2_calibration(request_id: u64, po2: u8) -> Result<WorkerResponse> {
 fn serial_guest_execution() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod rss_self_guard_tests {
+    /// The self-guard reads this process's RAM on every platform the miner runs proofs on, and the
+    /// reading follows memory the process touches: a guard that reads nothing never fires.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn the_guard_reads_this_process_and_sees_it_grow() {
+        let before = super::self_vmrss_bytes().expect("no reading of this process");
+        assert!(before > 0);
+        const MIB: usize = 1024 * 1024;
+        let held = vec![1u8; 256 * MIB];
+        let after = super::self_vmrss_bytes().expect("no reading of this process");
+        assert!(
+            after >= before + 128 * MIB as u64,
+            "{before} -> {after} after touching 256 MiB"
+        );
+        drop(held);
+    }
 }
 
 #[cfg(test)]

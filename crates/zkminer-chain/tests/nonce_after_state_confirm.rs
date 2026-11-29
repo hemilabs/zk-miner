@@ -78,6 +78,8 @@ fn handle(req: &Value, stub: &Stub) -> Value {
         "eth_blockNumber" => reply(id, hex_u64(HEAD)),
         "eth_gasPrice" | "eth_maxPriorityFeePerGas" => reply(id, json!("0x3b9aca00")),
         "eth_getBalance" => reply(id, json!("0xde0b6b3a7640000")),
+        // A self-slash is sent with no explicit gas.
+        "eth_estimateGas" => reply(id, json!("0x186a0")),
         "eth_getTransactionCount" => {
             let tag = params[1].as_str().unwrap_or("latest");
             let count = match (sent, tag) {
@@ -310,4 +312,45 @@ async fn a_claim_confirmed_by_state_poll_spends_its_nonce() {
         "the claim's mined nonce {N} was recycled"
     );
     assert_eq!(client.reserve_nonce().await.unwrap(), N + 1);
+}
+
+/// The self-slash has the same shape: no receipt, then `jobs()` shows the lock gone (reopened). Our
+/// slash at the nonce is what cleared it, so the nonce is spent, as in the grace release beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_self_slash_confirmed_by_state_poll_spends_its_nonce() {
+    let client = client_for(Scenario {
+        before: (JOB_STATUS_LOCKED, true),
+        after: (JOB_STATUS_OPEN, false),
+        count_at_head: N + 1,
+        count_latest: N + 1,
+    })
+    .await;
+    let gone = client
+        .slash_own_expired_lock(B256::repeat_byte(0x44))
+        .await
+        .expect("the state poll shows the lock gone");
+    assert!(gone);
+    assert!(
+        !client.nonce_is_freed(N),
+        "the self-slash's mined nonce {N} was recycled"
+    );
+    assert_eq!(client.reserve_nonce().await.unwrap(), N + 1);
+}
+
+/// And when nothing at our nonce mined (the lock went another way), the nonce is still refilled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_self_slash_whose_nonce_did_not_mine_recycles_it() {
+    let client = client_for(Scenario {
+        before: (JOB_STATUS_LOCKED, true),
+        after: (JOB_STATUS_OPEN, false),
+        count_at_head: N,
+        count_latest: N,
+    })
+    .await;
+    assert!(client
+        .slash_own_expired_lock(B256::repeat_byte(0x45))
+        .await
+        .expect("the state poll shows the lock gone"));
+    assert!(client.nonce_is_freed(N), "nonce {N} never mined");
+    assert_eq!(client.reserve_nonce().await.unwrap(), N);
 }

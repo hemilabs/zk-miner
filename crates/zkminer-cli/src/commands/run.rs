@@ -1443,12 +1443,14 @@ struct Measured {
     /// off-Linux, portable executor) or an unmeasurable verdict. Read at the claim gate and threaded
     /// into the prove reservation (finding RH2).
     peak_host_bytes: u64,
-    /// For a WALL-CLOCK-TIMEOUT unmeasurable verdict — the ONLY strike-out that is plausibly caused by
-    /// transient host load rather than the program itself — the instant after which the entry is
-    /// dropped and the pair re-measured. `None` for everything else: a real measurement, AND every
-    /// submitter-REACHABLE / deterministic infeasible verdict (cycle-cap trip, image-id/vkey mismatch,
-    /// over-cap payload, guest panic/trap, ELF-fetch failure/timeout), which stays permanent because a
-    /// retry TTL on a submitter-craftable failure reopens a perpetual re-measurement DoS. This is the
+    /// For a WALL-CLOCK-TIMEOUT unmeasurable verdict — a strike-out plausibly caused by transient host
+    /// load rather than the program itself — the instant after which the entry is dropped and the
+    /// pair re-measured; and for a miner's ELF-fetch strike-out, which a storage outage causes too and
+    /// whose re-fetches its program's no-source mark bounds (`strike_out_fetch_failure`). `None` for
+    /// everything else: a real measurement, AND every other submitter-REACHABLE / deterministic
+    /// infeasible verdict (cycle-cap trip, image-id/vkey mismatch, over-cap payload, guest
+    /// panic/trap), which stays permanent because a retry TTL on a submitter-craftable failure reopens
+    /// a perpetual re-measurement DoS. This is the
     /// UNMEASURABLE TTL (finding: UNMEASURABLE had no TTL), scoped down after review to the one
     /// non-submitter-controllable case. A real measurement whose worker reported no journal expires
     /// too (`MEASURED_NO_JOURNAL_TTL`), so its journal-bound jobs are re-measured rather than wait on
@@ -1836,10 +1838,48 @@ fn insert_measurement(
     );
 }
 
+/// Record the ELF-fetch strike-out of `program_id`'s `input_hash` at each of the sizes still to be
+/// measured (`missing`). Permanent for the watch-only inspector (`paces_claims` false), as other
+/// verdicts the submitter can cause. For a miner, for `UNMEASURABLE_RETRY_TTL`: its program is also
+/// marked as having no ELF source (`mark_program_no_elf_source`, 10 min), which keeps every input of
+/// it from being fetched meanwhile, so a host that withholds its ELF still costs about three fetches
+/// per program per ten minutes, as before. Made permanent per input, a short outage of a new
+/// program's storage (one no cached ELF covers yet) ruled out every input measured during it for the
+/// life of the process.
+fn strike_out_fetch_failure(
+    measured: &MeasuredCache,
+    measure_strikes: &MeasureStrikes,
+    backend: &str,
+    missing: &[u8],
+    program_id: alloy::primitives::B256,
+    input_hash: alloy::primitives::B256,
+    paces_claims: bool,
+) {
+    for &p in missing {
+        if paces_claims {
+            insert_unmeasurable(measured, backend, p, program_id, input_hash);
+        } else {
+            insert_measured(
+                measured,
+                backend,
+                p,
+                program_id,
+                input_hash,
+                UNMEASURABLE_CYCLES,
+            );
+        }
+        clear_measure_strikes(measure_strikes, backend, p, program_id, input_hash);
+    }
+    if paces_claims {
+        mark_program_no_elf_source(program_id);
+    }
+}
+
 /// Insert a WALL-CLOCK-TIMEOUT UNMEASURABLE verdict with a retry deadline `UNMEASURABLE_RETRY_TTL`
 /// out, so a job that only timed out under transient host load is re-measured rather than blacklisted
-/// forever (the UNMEASURABLE TTL). Used ONLY for the wall-clock-timeout strike-out — every
-/// deterministic / submitter-reachable verdict uses permanent [`insert_measured`] instead. (The SP1
+/// forever (the UNMEASURABLE TTL). Used for the wall-clock-timeout strike-out and a miner's ELF-fetch
+/// strike-out (`strike_out_fetch_failure`); every other deterministic / submitter-reachable verdict
+/// uses permanent [`insert_measured`] instead. (The SP1
 /// "no registry elf_hash yet" decline is self-healing too, but via the program-keyed
 /// [`SP1_ELF_HASH_MISSING`] cooldown checked before the descriptor scan, not this (program,input) entry.)
 fn insert_unmeasurable(
@@ -3028,6 +3068,83 @@ static SET_ASIDE: std::sync::Mutex<Option<std::collections::HashMap<B256, std::t
 
 /// Back a job off for `wait` (see [`note_job_retry_after`]) on a verdict that lasts, so it also
 /// ranks last in the Open set (see [`open_rank`]).
+/// Why a job the evaluator declined (`eval`: not feasible by its deadline, or too risky) is set aside,
+/// or `None` if the verdict does not last. `eval` was judged on the window the queue ahead leaves
+/// (`queue_wait` seconds shorter than its own), which lasts only as long as the queue: such a job is
+/// set aside only if its whole window (`whole_window`, evaluated only then) declines it too.
+/// Otherwise a busy queue set it aside for ten minutes, past a window that held it once the queue
+/// drained.
+fn lasting_decline(
+    eval: &zkminer_strategy::evaluator::JobEvaluation,
+    queue_wait: u64,
+    whole_window: impl FnOnce() -> zkminer_strategy::evaluator::JobEvaluation,
+) -> Option<&'static str> {
+    let declined = |e: &zkminer_strategy::evaluator::JobEvaluation| {
+        !e.deadline_feasible || e.risk_level == zkminer_strategy::evaluator::RiskLevel::High
+    };
+    if !declined(eval) {
+        return None;
+    }
+    let lasting = if queue_wait == 0 {
+        eval.clone()
+    } else {
+        whole_window()
+    };
+    declined(&lasting).then_some(if lasting.deadline_feasible {
+        "set aside: too risky to claim"
+    } else {
+        "set aside: cannot be proved by its deadline"
+    })
+}
+
+#[cfg(test)]
+mod lasting_decline_tests {
+    use super::lasting_decline;
+    use zkminer_strategy::evaluator::{JobEvaluation, Recommendation, RiskLevel};
+
+    fn eval(feasible: bool, risk: RiskLevel) -> JobEvaluation {
+        JobEvaluation {
+            recommendation: Recommendation::WatchAndWait,
+            estimated_reward_usd: 0.0,
+            estimated_cost_usd: 0.0,
+            estimated_profit_usd: 0.0,
+            estimated_profit_hemi_per_day: 0.0,
+            estimated_proving_time_secs: 0.0,
+            deadline_feasible: feasible,
+            collateral_sufficient: true,
+            risk_level: risk,
+        }
+    }
+
+    #[test]
+    fn a_decline_the_queue_causes_does_not_set_the_job_aside() {
+        let late = || eval(false, RiskLevel::High);
+        // Starting on a free card: the verdict is the job's own.
+        assert_eq!(
+            lasting_decline(&late(), 0, || unreachable!()),
+            Some("set aside: cannot be proved by its deadline")
+        );
+        // Behind a queue: only if its whole window declines it too.
+        assert_eq!(
+            lasting_decline(&late(), 600, || eval(true, RiskLevel::Low)),
+            None
+        );
+        assert_eq!(
+            lasting_decline(&late(), 600, || eval(true, RiskLevel::High)),
+            Some("set aside: too risky to claim")
+        );
+        assert_eq!(
+            lasting_decline(&late(), 600, late),
+            Some("set aside: cannot be proved by its deadline")
+        );
+        // Not declined at all: nothing to set aside, and nothing re-evaluated.
+        assert_eq!(
+            lasting_decline(&eval(true, RiskLevel::Low), 600, || unreachable!()),
+            None
+        );
+    }
+}
+
 fn set_job_aside(job_id: B256, wait: Duration, why: &'static str) {
     note_job_retry_after(job_id, wait, why);
     let mut g = SET_ASIDE.lock().unwrap_or_else(|p| p.into_inner());
@@ -4324,12 +4441,12 @@ pub async fn run(
 
         s.runtime_settings.min_profit_threshold = config.prover.min_profit_threshold;
         s.runtime_settings.deadline_safety_margin = config.prover.deadline_safety_margin;
-        s.runtime_settings.strategy = config.prover.strategy.clone();
         s.runtime_settings.electricity_cost_kwh = config.prover.electricity_cost_kwh;
         s.runtime_settings.system_power_watts = config.prover.system_power_watts;
         s.runtime_settings.token_price_usd = config.prover.token_price_usd;
         s.runtime_settings.gas_cost_usd = config.prover.gas_cost_usd;
-        s.runtime_settings.proving_timeout_secs = config.prover.proving_timeout_secs();
+        // As the brain and the witness runtime take it: under 60 is 60.
+        s.runtime_settings.proving_timeout_secs = config.prover.proving_timeout_secs().max(60);
         s.runtime_settings.risc0_job_po2_config = config.prover.risc0_job_po2.clone();
         // Default TRUE: every open-market job is journal-bound, and each is claimed only when the
         // journal its (program, input) measured satisfies its binding.
@@ -8834,6 +8951,10 @@ async fn miner_brain(
                 .proving_timeout_secs
                 .max(60),
         );
+        // The witness runtime sizes and proves its jobs under the same cap.
+        if let Some(w) = &witness_rt {
+            w.note_proving_timeout(proving_timeout);
+        }
         // Raised: the jobs set aside as too long for the old cap are looked at again now, not when
         // their set-aside runs out half an hour later.
         if proving_timeout > previous_timeout {
@@ -9393,7 +9514,7 @@ async fn miner_brain(
                 // No benchmarks yet — evaluator can't make a safe decision.
                 publish_claim_hold(
                     &state,
-                    "no benchmark results yet (run `zkminer benchmark`)".into(),
+                    "no benchmark results yet (run `zkminer benchmark --calibrate` with the miner stopped)".into(),
                     &mut last_claim_summary,
                 )
                 .await;
@@ -10395,6 +10516,9 @@ async fn miner_brain(
                 rates.sort_by(|x, y| y.total_cmp(x));
                 rates
             };
+            // What the queue ahead of this job takes off its window (0 when it starts on a free card),
+            // kept to tell a verdict this tick's queue causes from one that holds.
+            let queue_wait;
             let prove_window = {
                 let backend = backend_opt.unwrap_or("");
                 let mut cards: Vec<&str> = device_backend_throughputs
@@ -10425,7 +10549,8 @@ async fn miner_brain(
                         |b| fixed_proving_allowance_secs(b) as f64,
                     )
                 };
-                prove_window.saturating_sub(wait)
+                queue_wait = wait.min(prove_window);
+                prove_window - queue_wait
             };
 
             // H1 provability gate (SP1 only). A guest measured feasible on the SERVER-LESS measure
@@ -10793,21 +10918,26 @@ async fn miner_brain(
             // A verdict that holds while the job stays Open: its window is fixed until it is claimed,
             // and its cycles are measured (or declared at or above the floor, which binds the sizing
             // too). Set it aside rather than let it hold a slot of the per-tick cut every tick.
-            if (!eval.deadline_feasible
-                || eval.risk_level == zkminer_strategy::evaluator::RiskLevel::High)
-                && !benchmarks.is_simulated()
+            if !benchmarks.is_simulated()
                 && (measured_for_job.is_some()
                     || snapshot.expected_cycles >= FALLBACK_ESTIMATED_CYCLES)
             {
-                set_job_aside(
-                    jid,
-                    DETERMINISTIC_SKIP_TTL,
-                    if eval.deadline_feasible {
-                        "set aside: too risky to claim"
-                    } else {
-                        "set aside: cannot be proved by its deadline"
-                    },
-                );
+                let whole_window = || {
+                    let unqueued = JobParams {
+                        time_remaining: prove_window + queue_wait,
+                        ..params.clone()
+                    };
+                    evaluate_job(
+                        &benchmarks,
+                        &cost_params,
+                        &unqueued,
+                        min_profit_threshold,
+                        deadline_safety_margin,
+                    )
+                };
+                if let Some(why) = lasting_decline(&eval, queue_wait, whole_window) {
+                    set_job_aside(jid, DETERMINISTIC_SKIP_TTL, why);
+                }
             }
             // Count + remember the cheapest job blocked SOLELY by collateral —
             // i.e. under-collateralized but otherwise on-time. Requiring
@@ -10840,8 +10970,8 @@ async fn miner_brain(
             //   * horizon 0 is the documented default and must behave exactly as before;
             //   * `device_throughputs` is EMPTY in three shipped configurations — a fresh
             //     install (skip_benchmark_gate defaults true, so the synthetic suite carries
-            //     no device rows and nothing auto-benchmarks headless), a CPU-only rig, and
-            //     any cached suite predating the field.
+            //     no device rows until the startup benchmark of the missing rows saves), a
+            //     CPU-only rig, and any cached suite predating the field.
             // Without this, `plan_admission` returned NoUsableDevice for every job forever and
             // the miner claimed NOTHING, at the default config, visible only in a debug line.
             // Never queue AHEAD on a job whose cycle count we do not know.
@@ -10884,8 +11014,21 @@ async fn miner_brain(
             // on every attempt and released at a penalty, however long its window: the deadline gates
             // only compare to the window. Skip it (not evict: a raised `proving_timeout` heals it).
             if let Some(cycles) = measured_for_job {
-                if slowest_eligible > 0.0 {
-                    let est_secs = (cycles as f64 / slowest_eligible) * deadline_safety_margin
+                // On the cards it may be sent to; when none finishes inside the window (a busy queue
+                // shortened it), sizing fell back to every card, and judging the attempt on the slowest
+                // of those set aside a job a free fast card proves in time. It is too long for the
+                // timeout only if no card fits it then.
+                let gate_rate = if eligible_rows.is_empty() {
+                    genuine_rows
+                        .iter()
+                        .map(|(_, r)| *r)
+                        .filter(|r| r.is_finite() && *r > 0.0)
+                        .fold(0.0, f64::max)
+                } else {
+                    slowest_eligible
+                };
+                if gate_rate > 0.0 {
+                    let est_secs = (cycles as f64 / gate_rate) * deadline_safety_margin
                         + backend_opt.map(fixed_proving_allowance_secs).unwrap_or(0) as f64
                         + execute_allowance as f64;
                     if est_secs >= proving_timeout.as_secs_f64() {
@@ -10895,9 +11038,8 @@ async fn miner_brain(
                             short_id(jid),
                             proving_timeout.as_secs()
                         );
-                        // Deterministic for this (program, input) — an unmeasurable guest lands here
-                        // too — so set the job aside rather than let it hold a slot of the per-tick
-                        // candidate cut on every tick.
+                        // Deterministic for this (program, input) on these cards, so set the job aside
+                        // rather than let it hold a slot of the per-tick candidate cut on every tick.
                         set_job_aside(jid, UNMEASURABLE_RETRY_TTL, TOO_LONG_FOR_PROVING_TIMEOUT);
                         declines.note(jid, TOO_LONG_FOR_PROVING_TIMEOUT);
                         continue;
@@ -15817,18 +15959,16 @@ async fn measure_cycles(
             .max()
             .unwrap_or(0)
     };
-    let strike_out_missing = || {
-        for &p in &missing {
-            insert_measured(
-                measured,
-                backend,
-                p,
-                program_id,
-                input_hash,
-                UNMEASURABLE_CYCLES,
-            );
-            clear_measure_strikes(measure_strikes, backend, p, program_id, input_hash);
-        }
+    let strike_out_fetch_failure = || {
+        strike_out_fetch_failure(
+            measured,
+            measure_strikes,
+            backend,
+            &missing,
+            program_id,
+            input_hash,
+            paces_claims,
+        )
     };
 
     // Bound the pre-claim ELF fetch by wall-clock time, like the descriptor fetch above.
@@ -15896,10 +16036,10 @@ async fn measure_cycles(
             // every tick forever, starving the measure budget and all claiming. Strike-count it per
             // (program, input) exactly like the execute-failure path below — a genuinely transient
             // failure clears on the next success, while a repeatable one is negative-cached
-            // UNMEASURABLE after MEASURE_TIMEOUT_STRIKES so it stops being re-selected. (Trade-off,
-            // identical to the execute path: a sustained >3-tick outage of a LEGITIMATE program also
-            // retires it until restart; the on-disk ELF cache means a once-fetched program never hits
-            // this, so it bites only a never-yet-cached program whose host is down during measurement.)
+            // UNMEASURABLE after MEASURE_TIMEOUT_STRIKES so it stops being re-selected: for a miner
+            // for `UNMEASURABLE_RETRY_TTL`, with the program marked meanwhile (see
+            // `strike_out_fetch_failure`), so a sustained outage of a LEGITIMATE program's storage
+            // delays its never-yet-cached inputs instead of retiring them until restart.
             let strikes = strike_missing();
             if strikes >= MEASURE_TIMEOUT_STRIKES {
                 tracing::warn!(
@@ -15909,20 +16049,14 @@ async fn measure_cycles(
                     MEASURE_TIMEOUT_STRIKES,
                     zkminer_chain::programs::sanitize_log(&format!("{e:#}"))
                 );
-                // PERMANENT: an ELF-fetch failure is submitter-REACHABLE — a hostile submitter serves a
-                // failing/withheld ELF deterministically — so a retry TTL would let it re-trigger a
-                // fresh fetch (a scarce measure-budget slot) every TTL for each of up to 100k distinct
-                // (program, input) pairs, a perpetual sizing DoS. Keep it permanent, as at HEAD. The
-                // genuinely-transient case (a legitimate program whose storage blips during its
-                // never-yet-cached measurement) is narrow — the on-disk ELF cache means a once-fetched
-                // program never hits this — and is the accepted trade-off the strike bound already made.
-                strike_out_missing();
-                // And the PROGRAM, for a while: where its ELF comes from is the program's (its
-                // registry URIs), not the input's, so every other input of it would fetch and fail
-                // three times too (seen: one program struck out every 15 s). Self-healing after the TTL.
-                if paces_claims {
-                    mark_program_no_elf_source(program_id);
-                }
+                // An ELF-fetch failure is submitter-REACHABLE (a hostile submitter serves a failing or
+                // withheld ELF deterministically), so a bare retry TTL per (program, input) would let
+                // it re-trigger a fetch for each of up to 100k pairs. The PROGRAM is marked too, for a
+                // while: where its ELF comes from is the program's (its registry URIs), not the
+                // input's, so every other input of it would fetch and fail three times too (seen: one
+                // program struck out every 15 s). With that mark bounding the fetches, the input's
+                // verdict is retried after a while too (see `strike_out_fetch_failure`).
+                strike_out_fetch_failure();
             } else {
                 tracing::debug!(
                     "measure {}: ELF fetch failed #{strikes} (< {}, may be transient): {}",
@@ -15946,14 +16080,9 @@ async fn measure_cycles(
                     MEASURE_FETCH_BUDGET.as_secs(),
                     MEASURE_TIMEOUT_STRIKES
                 );
-                // PERMANENT: an ELF-fetch wall-clock timeout is likewise submitter-REACHABLE (a
-                // deliberately stalling ELF host), so a retry TTL would reopen the same per-pair
-                // re-fetch DoS. Keep it permanent, as at HEAD (see the fetch-failure arm above).
-                strike_out_missing();
-                // The program too, for a while (see the fetch-failure arm above).
-                if paces_claims {
-                    mark_program_no_elf_source(program_id);
-                }
+                // Likewise submitter-REACHABLE (a deliberately stalling ELF host): as the fetch-failure
+                // arm above.
+                strike_out_fetch_failure();
             } else {
                 tracing::debug!(
                     "measure {}: ELF fetch exceeded the {}s budget #{strikes} (< {}) — a later tick \
@@ -21812,6 +21941,28 @@ mod r2_sizing_tests {
     /// RP1 regression: a registrant flips its program's `elf_hash` once and keeps serving the old
     /// bytes. Before, every measure fetch was a free back-off for the life of the process; now the
     /// (program, input) strikes out by the fifth fetch (two free answers, then three strikes).
+    /// An ELF fetch that struck out: a miner retries the input after `UNMEASURABLE_RETRY_TTL`, with
+    /// the program held off meanwhile; the watch-only inspector keeps the verdict.
+    #[test]
+    fn a_miners_fetch_strike_out_is_retried_and_holds_the_program_off() {
+        let (measured, _) = fresh();
+        let strikes: MeasureStrikes = Default::default();
+        let (prog, input) = (keccak256(b"fetch-outage"), keccak256(b"fetch-outage-in"));
+        strike_out_fetch_failure(&measured, &strikes, "risc0", &[R0], prog, input, true);
+        let key = (backend_tag("risc0"), R0, prog, input);
+        let entry = measured.lock().unwrap()[&key].clone();
+        assert_eq!(entry.cycles, UNMEASURABLE_CYCLES);
+        assert!(entry.retry_after.is_some(), "retried after a while");
+        assert!(program_has_no_elf_source(prog), "its other inputs wait");
+
+        let (measured, _) = fresh();
+        let prog = keccak256(b"fetch-outage-watch");
+        strike_out_fetch_failure(&measured, &strikes, "risc0", &[R0], prog, input, false);
+        let key = (backend_tag("risc0"), R0, prog, input);
+        assert!(measured.lock().unwrap()[&key].retry_after.is_none());
+        assert!(!program_has_no_elf_source(prog));
+    }
+
     #[test]
     fn a_flip_with_the_old_bytes_still_served_strikes_out_by_the_fifth_fetch() {
         use zkminer_chain::programs::ElfHashMismatch;
@@ -22191,8 +22342,8 @@ mod r2_sizing_tests {
     }
 
     // UNMEASURABLE TTL: a wall-clock-timeout verdict is dropped and re-measured after its TTL; every
-    // deterministic / submitter-reachable one (cap trip / mismatch / over-cap / guest panic / ELF
-    // fetch) is permanent.
+    // deterministic / submitter-reachable one (cap trip / mismatch / over-cap / guest panic) is
+    // permanent. (A miner's ELF-fetch strike-out expires too; see `strike_out_fetch_failure`.)
     #[test]
     fn a_nondeterministic_unmeasurable_expires_a_deterministic_one_is_permanent() {
         let (measured, desc_input) = fresh();

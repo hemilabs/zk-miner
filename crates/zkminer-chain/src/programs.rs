@@ -91,9 +91,9 @@ pub struct ElfFetcher {
     client: GuardedClient,
 }
 
-/// Whether the network guard's near-hop check can work on this host, or why not (Windows: its TCP
-/// never reports a router's time exceeded). Where it cannot, public mode refuses every requester
-/// connection; `zkminer doctor` says so without connecting to a chain.
+/// Whether the network guard's near-hop check can work on this host, or why not (a Mac without
+/// its ICMP socket, a Windows host without the ICMP API, the BSDs). Where it cannot, public mode
+/// refuses every requester connection; `zkminer doctor` says so without connecting to a chain.
 pub fn near_hop_supported() -> Result<(), String> {
     zkminer_netguard::nearhop::supported()
 }
@@ -154,8 +154,8 @@ impl ElfFetcher {
             .map(|why| format!("network guard: {why}"))
             .into_iter()
             .collect();
-        // The near-hop check cannot find anything far here (Windows; a Mac without its ICMP
-        // socket): every requester connection is refused.
+        // The near-hop check cannot find anything far here (a Mac without its ICMP socket, a
+        // Windows host without the ICMP API): every requester connection is refused.
         if lines.is_empty() {
             if let Err(why) = zkminer_netguard::nearhop::supported() {
                 lines.push(format!("network guard: {why}"));
@@ -336,9 +336,9 @@ impl ChainClient {
         // `elf_hash` is the ONE field that is NOT immutable at registration: `registerProgram` takes no
         // elfHash argument (the chain cannot keccak an off-chain ELF), so the hash is set by a LATER
         // call. A brand-new legit SP1 program therefore reads `elfHash == ZERO` in the window between
-        // registration and the hash being set. SP1 REQUIRES the hash to size/claim, and this cache has
-        // no TTL/invalidation, so caching a None for an SP1 program would pin that transient absence for
-        // the whole process lifetime and permanently over-block the program even after its hash appears.
+        // registration and the hash being set. SP1 REQUIRES the hash to size/claim, and this cache
+        // keeps an entry for `PROGRAM_INFO_TTL` (10 min), so caching a None for an SP1 program would pin
+        // that transient absence that long and over-block the program after its hash appears.
         // So do NOT cache a None elf_hash for an SP1 program — re-read it until the hash is set, then
         // cache normally. (The SP1 measure gate re-checks on a self-healing TTL, so this re-read is
         // bounded, not per-tick.) risc0 legitimately has no registry elf_hash — it is bound by its

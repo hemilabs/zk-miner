@@ -281,7 +281,9 @@ pub struct ChainConfig {
     #[serde(default)]
     pub fulfill_gas_limit: Option<u64>,
     /// Key-wide ceiling (gwei) for the fulfil and release fee ladders (handoff §10): an unmined
-    /// fulfil is re-published at the same nonce with both fees raised >= 12.5% up to this ceiling.
+    /// fulfil is re-published at the same nonce with both fees raised >= 12.5%, its tip up to this
+    /// ceiling or to 8 x the nonce's first max fee where that is higher (its max fee only to what
+    /// the node admits).
     /// Size it from what the cheapest lock this key takes is worth: `(price + lockedCollateral) x
     /// ETH-per-HEMI / ~643k gas` (about 3.6-4.7 gwei for 15-50 HEMI jobs at 50,000 HEMI/ETH). A low
     /// ceiling makes holding our fulfil out of blocks cheap; fund the key for `fulfil gas limit x
@@ -416,12 +418,10 @@ pub struct ProverConfig {
     /// A proof taking T hours must net at least (threshold × T/24) HEMI after electricity costs.
     #[serde(default = "default_min_profit")]
     pub min_profit_threshold: f64,
-    /// Multiplier for estimated proving time to set safety margin before deadline.
+    /// Multiplier for estimated proving time to set safety margin before deadline: at least 1 (no
+    /// margin) and at most 100.
     #[serde(default = "default_deadline_safety")]
     pub deadline_safety_margin: f64,
-    /// "auto", "aggressive", "conservative"
-    #[serde(default = "default_strategy")]
-    pub strategy: String,
     /// Electricity cost in USD/kWh for cost modeling.
     #[serde(default = "default_electricity_cost")]
     pub electricity_cost_kwh: f64,
@@ -443,7 +443,7 @@ pub struct ProverConfig {
     #[serde(default = "default_gas_cost")]
     pub gas_cost_usd: f64,
     /// Maximum time (seconds) for a single proof. Worker is killed after this.
-    /// 0 = no timeout (not recommended for production).
+    /// Values under 60, 0 included, are taken as 60: a proof always has a timeout.
     #[serde(default = "default_proving_timeout")]
     pub proving_timeout_secs: u64,
     /// Maximum time (seconds) for one step of a worker's benchmark: its warm-up, each program,
@@ -514,9 +514,6 @@ fn default_min_profit() -> f64 {
 }
 fn default_deadline_safety() -> f64 {
     1.5
-}
-fn default_strategy() -> String {
-    "auto".to_string()
 }
 fn default_electricity_cost() -> f64 {
     0.12
@@ -591,7 +588,6 @@ impl Default for ProverConfig {
             queue_horizon_secs: 0, // look-ahead off by default: preserves one-job-per-GPU
             min_profit_threshold: default_min_profit(),
             deadline_safety_margin: default_deadline_safety(),
-            strategy: default_strategy(),
             electricity_cost_kwh: default_electricity_cost(),
             system_power_watts: default_system_watts(),
             token_price_usd: default_token_price(),
@@ -895,6 +891,16 @@ impl ZkMinerConfig {
                  share of the stake every lock held at once may come to; omit it for the default 0.5"
             );
         }
+        // At least 1: under it the deadline check shrinks the estimate and claims jobs that cannot
+        // finish. Finite and bounded: it multiplies a duration (`Duration::from_secs_f64` panics on a
+        // negative, NaN or overflowing product).
+        let m = self.prover.deadline_safety_margin;
+        if !(m.is_finite() && (1.0..=100.0).contains(&m)) {
+            anyhow::bail!(
+                "prover.deadline_safety_margin must be from 1 to 100 (got {m}): the factor a proof's \
+                 estimated time is multiplied by against its deadline; omit it for the default 1.5"
+            );
+        }
         if self.contracts.hemi_prove.is_empty() {
             anyhow::bail!(
                 "hemi_prove address not set. Run `zkminer init` and edit ~/.zkminer/config.toml"
@@ -905,7 +911,7 @@ impl ZkMinerConfig {
                 "hemi_token address not set. Run `zkminer init` and edit ~/.zkminer/config.toml"
             );
         }
-        if self.prover.token_price_usd <= 0.0 {
+        if !(self.prover.token_price_usd.is_finite() && self.prover.token_price_usd > 0.0) {
             anyhow::bail!(
                 "token_price_usd must be positive (used as divisor in profitability calculation)"
             );
@@ -971,6 +977,32 @@ mod validation_tests {
         for f in [0.01, 0.5, 1.0] {
             assert!(!refused(f), "{f}");
         }
+    }
+
+    /// The deadline safety margin is from 1 (no margin) to 100: under 1 it would claim jobs that
+    /// cannot finish, and a NaN, negative or huge one would panic the evaluator.
+    #[test]
+    fn deadline_safety_margin_is_held_to_its_range() {
+        let refused = |m: f64| {
+            let mut c = ZkMinerConfig::default();
+            c.prover.deadline_safety_margin = m;
+            c.validate_for_chain()
+                .err()
+                .is_some_and(|e| e.to_string().contains("deadline_safety_margin"))
+        };
+        for m in [0.0, 0.9, -1.0, 101.0, 1e300, f64::NAN, f64::INFINITY] {
+            assert!(refused(m), "{m}");
+        }
+        for m in [1.0, 1.5, 5.0, 100.0] {
+            assert!(!refused(m), "{m}");
+        }
+        let mut c = ZkMinerConfig::default();
+        c.contracts.hemi_prove = "0x00000000000000000000000000000000000000CC".into();
+        c.contracts.hemi_token = "0x00000000000000000000000000000000000000AA".into();
+        assert!(c.validate_for_chain().is_ok());
+        c.prover.token_price_usd = f64::NAN;
+        let err = c.validate_for_chain().unwrap_err().to_string();
+        assert!(err.contains("token_price_usd"), "{err}");
     }
 
     #[test]
@@ -1153,6 +1185,13 @@ mod validation_tests {
         ] {
             assert!(!rpc_on_loopback(url), "{url}");
         }
+    }
+
+    /// `prover.strategy` was parsed and shown but never read; it is gone, and a config that still
+    /// sets it loads.
+    #[test]
+    fn a_config_that_still_sets_the_old_strategy_loads() {
+        assert!(parse("[prover]\nstrategy = \"aggressive\"\n").is_ok());
     }
 
     #[test]

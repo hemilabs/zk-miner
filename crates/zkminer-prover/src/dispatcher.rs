@@ -1275,6 +1275,12 @@ struct WorkerSlot {
     /// the accumulated GPU context / buffer pool / persistent stream is reset to a
     /// clean slate. Reset to 0 on every (re)spawn.
     proofs_since_spawn: u32,
+    /// Workers of this slot that died mid-proof (not killed on purpose, not for want of host
+    /// memory) since its last completed proof (`note_death_mid_proof`). Kept apart from
+    /// `consecutive_failures`, which a worker that passes its handshake clears: a card whose
+    /// worker starts fine and dies in every proof never reached `MAX_RESPAWN_FAILURES`, and was
+    /// sent job after job.
+    deaths_without_proof: u32,
     /// When this slot's last exchange with its worker (a proof, benchmark, warm-up or
     /// measurement) ended: M9's growth net tells a settled idle footprint by it.
     last_use: Option<LastUse>,
@@ -2499,7 +2505,7 @@ fn gpu_vram_bytes(
     if gpu_tag == "intel" {
         // Windows has no xe query: the size comes from the adapter's driver key (discovery).
         if cfg!(windows) {
-            return crate::discovery::intel_vram_bytes(idx);
+            return crate::discovery::intel_vram_bytes(pci_bus_id?);
         }
         // The driver's own count of the card's device memory (sysfs has none), from xe or i915:
         // see `discovery::intel_vram`.
@@ -5930,6 +5936,7 @@ impl WorkerPool {
                                 last_spawn_error: None,
                                 decline_retry: DeclineRetry::default(),
                                 proofs_since_spawn: 0,
+                                deaths_without_proof: 0,
                                 last_use: None,
                             }),
                             vram_bytes: gpu_vram_bytes(
@@ -5986,6 +5993,7 @@ impl WorkerPool {
                         decline_retry: DeclineRetry::default(),
                         last_spawn_error: Some(msg),
                         proofs_since_spawn: 0,
+                        deaths_without_proof: 0,
                         last_use: None,
                     };
                     if let Some(reason) = declined {
@@ -6097,6 +6105,7 @@ impl WorkerPool {
                         last_spawn_error: None,
                         decline_retry: DeclineRetry::default(),
                         proofs_since_spawn: 0,
+                        deaths_without_proof: 0,
                         last_use: None,
                     }),
                     vram_bytes: None,
@@ -6205,6 +6214,7 @@ impl WorkerPool {
                         last_spawn_error: None,
                         decline_retry: DeclineRetry::default(),
                         proofs_since_spawn: 0,
+                        deaths_without_proof: 0,
                         last_use: None,
                     }),
                     vram_bytes: None,
@@ -7160,13 +7170,28 @@ impl WorkerPool {
             .workers
             .get(key)
             .ok_or_else(|| anyhow::anyhow!("No worker registered for '{key}'"))?;
-        let mut slot = entry.slot.lock().unwrap_or_else(|e| {
-            tracing::warn!(
-                "worker slot {key} was poisoned by an earlier panic; recovering it rather \
-                 than retiring the slot"
-            );
-            e.into_inner()
-        });
+        // Inside a claimed proof (`ensure_warmed`), bounded like the proof's own take of the slot: a
+        // cycle measurement on a prove slot holds it for up to two minutes without the card guard.
+        let give_up_at = abort_at.map(|at| at.checked_sub(MIN_ABORT_START_BUDGET).unwrap_or(at));
+        let mut slot = Self::lock_slot_bounded(entry, key, give_up_at, "warm-up")?;
+        // And what is left after the waits for the card and the slot, not what was left before.
+        let timeout = match give_up_at {
+            None => timeout,
+            Some(at) => match at.checked_duration_since(Instant::now()) {
+                Some(left) if !left.is_zero() => left.min(timeout),
+                _ => {
+                    return Err(anyhow::Error::new(
+                        zkminer_prover_protocol::types::ProofDeadlineReached {
+                            detail: format!(
+                                "{key} has not warmed up, and too little of the job's time is \
+                                 left for it"
+                            ),
+                            before_start: true,
+                        },
+                    ))
+                }
+            },
+        };
 
         // Building SP1's stripped circuit reads the full one, as much host memory as a proof's
         // wrap, so it is charged like one. No GPU work: no per-card guard or VRAM budget.
@@ -10807,11 +10832,11 @@ impl WorkerPool {
             (&self.learned_commit, commit_published),
         ] {
             let mut learned = learned.lock().unwrap_or_else(|e| e.into_inner());
-            let peak = learned
-                .entry(card.clone())
-                .or_default()
-                .entry(at)
-                .or_insert(0);
+            let card_peaks = learned.entry(card.clone()).or_default();
+            // From what the card is charged at `at` now: a figure learned at a larger po2 charges
+            // this one too (`memory::learned_host_peak`), and a new entry seeded from 0 would hide it.
+            let charged = card_peaks.range(at..).next().map_or(0, |(_, &p)| p);
+            let peak = card_peaks.entry(at).or_insert(charged);
             *peak = (*peak / 8 * 9).max(published);
         }
         self.save_host_peaks();
@@ -14493,6 +14518,18 @@ impl WorkerPool {
             }
         }
 
+        // A dead slot that cannot run now (retired, declined, or inside its respawn backoff; a
+        // single slot's shortcut dispatches even to one) fails in `ensure_alive` without starting
+        // anything. It fails there now, before host admission recycles other backends' idle workers
+        // or preempts a measurement for a proof that would not start: as `check_vram_budget`
+        // gives such a slot no room on the card.
+        // (Not the spawn below: for such a slot it starts nothing, and it returns the reason.)
+        if slot.handle.is_none() && !Self::slot_dispatchable(&slot) {
+            if let Err(cannot_run) = self.ensure_alive(&mut slot, entry) {
+                return Err(cannot_run);
+            }
+        }
+
         // Host memory admission, taken AFTER the slot guard so a contender blocked on the mutex is
         // not holding a reservation for a slot it cannot use. Taken earlier, every waiter
         // over-charged the ledger by a whole proof, which then refused legitimate proofs on other,
@@ -14913,11 +14950,15 @@ impl WorkerPool {
                          time). Not held against the job, and its card's figure is not raised."
                     );
                 }
-                // As below: the card's learned figure did not cover this job.
-                self.raise_learned_after_shortage(key, po2);
+                // As below: the card's learned figure did not cover this job, unless the proof
+                // stayed within it (the shortage came from elsewhere): raise it then, not otherwise.
+                if !outside {
+                    self.raise_learned_after_shortage(key, po2);
+                }
                 Self::mark_slot_dead(&mut slot, entry);
             } else {
                 Self::mark_slot_failed(&mut slot, entry);
+                Self::note_death_mid_proof(&mut slot, key);
             }
 
             // Report it to the CALLER as a memory shortage, not as a prover failure, so the retry
@@ -14989,6 +15030,7 @@ impl WorkerPool {
         }
         // How long its stage after the STARK took, for the next proof's expected end here.
         if let Ok(WorkerResponse::ProofResult { .. }) = &proof_response {
+            slot.deaths_without_proof = 0;
             let began = eta_track
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -15046,7 +15088,9 @@ impl WorkerPool {
                 Ok(SlotProof::Proved(ProofOutput {
                     journal,
                     seal,
-                    duration: Duration::from_secs_f64(duration_secs),
+                    // The worker's figure: a negative or NaN one would panic `from_secs_f64`, and
+                    // a zero duration teaches nothing (`observed_rate`).
+                    duration: Duration::try_from_secs_f64(duration_secs).unwrap_or_default(),
                     cycles,
                 }))
             }
@@ -15292,6 +15336,27 @@ impl WorkerPool {
         // PID before handle — see `mark_slot_failed`.
         pid.clear();
         slot.handle = None;
+    }
+
+    /// Count a worker that died mid-proof (after `mark_slot_failed`), and retire the slot once
+    /// `MAX_RESPAWN_FAILURES` of them died with no completed proof between: it is then ineligible
+    /// until `RETIRE_COOLDOWN` has passed since this death, when `respawn` tries it again with a
+    /// fresh count. `consecutive_failures` alone never got there, as each worker that passed its
+    /// handshake cleared it.
+    fn note_death_mid_proof(slot: &mut WorkerSlot, key: &str) {
+        slot.deaths_without_proof += 1;
+        if slot.deaths_without_proof < MAX_RESPAWN_FAILURES {
+            return;
+        }
+        tracing::error!(
+            "Worker {key} died in each of its last {} proofs without completing one; the card is \
+             set aside for {} min and then tried again",
+            slot.deaths_without_proof,
+            RETIRE_COOLDOWN.as_secs() / 60
+        );
+        slot.deaths_without_proof = 0;
+        slot.consecutive_failures = slot.consecutive_failures.max(MAX_RESPAWN_FAILURES);
+        slot.last_failure = Some(Instant::now());
     }
 
     /// Records that the slot's worker exited declined (`WorkerHandle::exited_declined`): it cannot
@@ -15660,10 +15725,12 @@ impl WorkerPool {
         if let Some(last_failure) = slot.last_failure {
             let backoff_idx = (slot.consecutive_failures as usize).min(RESPAWN_BACKOFF.len() - 1);
             let required_wait = RESPAWN_BACKOFF[backoff_idx];
-            if last_failure.elapsed() < required_wait {
+            // Read once: a second `elapsed()` past `required_wait` panicked the subtraction.
+            let elapsed = last_failure.elapsed();
+            if elapsed < required_wait {
                 bail!(
                     "Backoff: waiting {:?} before respawning {}",
-                    required_wait - last_failure.elapsed(),
+                    required_wait - elapsed,
                     slot.path.display()
                 );
             }
@@ -16148,6 +16215,7 @@ impl WorkerPool {
                     last_spawn_error: None,
                     decline_retry: DeclineRetry::default(),
                     proofs_since_spawn: 0,
+                    deaths_without_proof: 0,
                     last_use: None,
                 }),
                 vram_bytes: None,
@@ -16193,6 +16261,7 @@ impl WorkerPool {
                     decline_retry: DeclineRetry::default(),
                     last_spawn_error: None,
                     proofs_since_spawn: 0,
+                    deaths_without_proof: 0,
                     last_use: None,
                 }),
                 vram_bytes: None,
@@ -16251,6 +16320,7 @@ impl WorkerPool {
                 last_spawn_error: None,
                 decline_retry: DeclineRetry::default(),
                 proofs_since_spawn: 0,
+                deaths_without_proof: 0,
                 last_use: None,
             }),
             vram_bytes: None,
@@ -17589,6 +17659,7 @@ mod tests {
             last_failure: None,
             declined: None,
             proofs_since_spawn: 0,
+            deaths_without_proof: 0,
             last_spawn_error: None,
             last_use: None,
         };
@@ -18036,6 +18107,7 @@ mod tests {
                         last_spawn_error: None,
                         decline_retry: DeclineRetry::default(),
                         proofs_since_spawn: 0,
+                        deaths_without_proof: 0,
                         last_use: None,
                     }),
                     vram_bytes: None,
@@ -21100,8 +21172,44 @@ mod tests {
             last_spawn_error: None,
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
+            deaths_without_proof: 0,
             last_use: None,
         }
+    }
+
+    /// A worker that passes its handshake and dies in every proof: each respawn clears
+    /// `consecutive_failures`, so only the deaths since the last completed proof can retire the
+    /// slot, which they do at `MAX_RESPAWN_FAILURES`, for `RETIRE_COOLDOWN`.
+    #[test]
+    fn a_card_whose_worker_dies_in_every_proof_is_set_aside() {
+        let mut slot = slot_with(0, None, false);
+        for _ in 1..MAX_RESPAWN_FAILURES {
+            // What `mark_slot_failed` and then a successful respawn leave behind.
+            slot.consecutive_failures = 0;
+            slot.last_failure = None;
+            WorkerPool::note_death_mid_proof(&mut slot, "risc0:cuda:0");
+            assert!(WorkerPool::slot_eligible(&slot));
+        }
+        slot.consecutive_failures = 1;
+        slot.last_failure = Some(Instant::now());
+        WorkerPool::note_death_mid_proof(&mut slot, "risc0:cuda:0");
+        assert!(!WorkerPool::slot_eligible(&slot), "retired");
+        assert_eq!(slot.deaths_without_proof, 0, "counted afresh");
+        slot.last_failure = Some(Instant::now() - RETIRE_COOLDOWN - Duration::from_secs(1));
+        assert!(WorkerPool::slot_eligible(&slot), "after the cooldown");
+
+        // Wired where a worker died on its own mid-proof, and cleared by a completed proof.
+        let src = include_str!("dispatcher.rs");
+        let body = src.split_once("    fn prove_on_slot(").unwrap().1;
+        let body = &body[..body.find("\n    fn ").unwrap()];
+        assert!(body.contains(concat!(
+            "Self::mark_slot_failed(&mut slot, entry);\n",
+            "                Self::note_death_mid_proof(&mut slot, key);"
+        )));
+        assert!(body.contains(concat!(
+            "if let Ok(WorkerResponse::ProofResult { .. }) = &proof_response {\n",
+            "            slot.deaths_without_proof = 0;"
+        )));
     }
 
     /// A dead slot inside its own respawn backoff window must not be considered dispatchable:
@@ -21249,6 +21357,7 @@ mod tests {
             last_spawn_error: None,
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
+            deaths_without_proof: 0,
             last_use: None,
         };
         let result = WorkerPool::respawn(&mut slot);
@@ -21277,6 +21386,7 @@ mod tests {
             last_spawn_error: None,
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
+            deaths_without_proof: 0,
             last_use: None,
         };
         // With consecutive_failures=1, backoff is RESPAWN_BACKOFF[1] = 5s.
@@ -21304,6 +21414,7 @@ mod tests {
             last_spawn_error: None,
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
+            deaths_without_proof: 0,
             last_use: None,
         };
         let result = WorkerPool::respawn(&mut slot);
@@ -21395,6 +21506,7 @@ mod tests {
             last_spawn_error: None,
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
+            deaths_without_proof: 0,
             last_use: None,
         };
         let result = pool.ensure_alive(&mut slot, &pid);
@@ -21427,6 +21539,7 @@ mod tests {
             last_spawn_error: None,
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
+            deaths_without_proof: 0,
             last_use: None,
         };
         let result = pool.ensure_alive(&mut slot, &pid);
@@ -21456,6 +21569,42 @@ mod tests {
                 .is_some(),
             "the bounded wait must surface ProofDeadlineReached, not block or a different error"
         );
+    }
+
+    /// A warm-up inside a claimed proof (`ensure_warmed`, an Intel card that is not warmed yet)
+    /// takes the slot as boundedly as the proof itself: a measurement holding it no longer parks the
+    /// claimed job past its release margin.
+    #[test]
+    fn a_warm_up_inside_a_proof_gives_up_on_a_held_slot_at_the_deadline() {
+        let pool = pool_with_keys(&["risc0:cuda:0"]);
+        let entry = pool.workers.get("risc0:cuda:0").expect("entry present");
+        // Hold the slot, as a measurement would.
+        let _held = entry.slot.lock().unwrap();
+        let abort_at = Instant::now() + MIN_ABORT_START_BUDGET + Duration::from_millis(300);
+        let started = Instant::now();
+        let err = pool
+            .warm_up_slot("risc0:cuda:0", WARMUP_TIMEOUT, Some(abort_at), false)
+            .expect_err("a held slot past the deadline is not waited for");
+        assert!(
+            err.downcast_ref::<zkminer_prover_protocol::types::ProofDeadlineReached>()
+                .is_some(),
+            "{err:#}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A dead slot that cannot run fails before host admission can recycle other backends' idle
+    /// workers or preempt a measurement for it (as `check_vram_budget` gives it no room).
+    #[test]
+    fn a_slot_that_cannot_run_fails_before_making_host_room() {
+        let src = include_str!("dispatcher.rs");
+        let body = src.split_once("    fn prove_on_slot(").unwrap().1;
+        let body = &body[..body.find("\n    fn ").unwrap()];
+        let early = body
+            .find("if slot.handle.is_none() && !Self::slot_dispatchable(&slot) {")
+            .expect("the early check");
+        let room = body.find(".or_else(|| self.make_host_room(").unwrap();
+        assert!(early < room);
     }
 
     #[test]
@@ -21554,6 +21703,7 @@ mod declined_backend_tests {
             last_spawn_error: None,
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
+            deaths_without_proof: 0,
             last_use: None,
         }
     }
@@ -21857,6 +22007,7 @@ impl WorkerSlot {
             last_spawn_error: self.last_spawn_error.clone(),
             decline_retry: self.decline_retry,
             proofs_since_spawn: self.proofs_since_spawn,
+            deaths_without_proof: 0,
             last_use: self.last_use,
         }
     }
@@ -21879,6 +22030,7 @@ impl WorkerSlot {
             decline_retry: DeclineRetry::default(),
             last_spawn_error: None,
             proofs_since_spawn: 0,
+            deaths_without_proof: 0,
             last_use: None,
         }
     }
@@ -21917,6 +22069,7 @@ mod bus_id_locking_tests {
                     last_spawn_error: None,
                     decline_retry: DeclineRetry::default(),
                     proofs_since_spawn: 0,
+                    deaths_without_proof: 0,
                     last_use: None,
                 }),
                 vram_bytes: None,
@@ -22380,6 +22533,7 @@ mod spill_and_cap_tests {
                         last_failure: None,
                         declined: None,
                         proofs_since_spawn: 0,
+                        deaths_without_proof: 0,
                         last_spawn_error: None,
                         last_use: None,
                     }),
@@ -23024,6 +23178,7 @@ mod learned_host_peak_tests {
                 last_failure: None,
                 declined: None,
                 proofs_since_spawn: 0,
+                deaths_without_proof: 0,
                 last_spawn_error: None,
                 last_use: None,
             }),
@@ -23354,6 +23509,46 @@ mod learned_host_peak_tests {
         );
         pool.raise_learned_after_shortage("risc0:cuda:1", Some(19));
         assert!(pool.slot_commit_peak("risc0:cuda:1", Some(19)) >= after);
+        // A card whose only figure is at a larger po2 is charged that figure at a smaller one; a
+        // shortage there raises from it, not from nothing (which hid it behind the published one).
+        crate::memory::note_learned_peak(
+            pool.learned_commit
+                .lock()
+                .unwrap()
+                .entry("risc0:cuda:0".to_string())
+                .or_default(),
+            Some(21),
+            40 * GIB,
+        );
+        let before = pool.slot_commit_peak("risc0:cuda:0", Some(20));
+        pool.raise_learned_after_shortage("risc0:cuda:0", Some(20));
+        let after = pool.slot_commit_peak("risc0:cuda:0", Some(20));
+        assert!(
+            after > before || before == crate::memory::max_admissible_budget(total),
+            "a shortage at po2 20 lowered the charge from {before} to {after}"
+        );
+    }
+
+    /// A worker that died while the host was out of memory raises its card's figure only when the
+    /// proof went over what it was charged: a shortage from elsewhere leaves the figure alone (it
+    /// only ever rises, so each such raise would stay for good), as the out-of-memory error path does.
+    #[test]
+    fn a_shortage_from_outside_does_not_raise_the_cards_figure() {
+        let src = include_str!("dispatcher.rs");
+        let src = &src[..src
+            .find("fn a_shortage_from_outside_does_not_raise_the_cards_figure")
+            .unwrap()];
+        let raise = "self.raise_learned_after_shortage(key, po2);";
+        let calls: Vec<usize> = src.match_indices(raise).map(|(i, _)| i).collect();
+        assert_eq!(calls.len(), 2, "one raise per shortage path");
+        for at in calls {
+            let before = &src[..at];
+            let gate = before.rfind("if !outside {").expect("each raise is gated");
+            assert!(
+                !before[gate..].contains('}'),
+                "the raise at byte {at} is not inside `if !outside`"
+            );
+        }
     }
 
     /// A job is started only on a slot where its estimate ends by its cutoff; with no estimate, or
@@ -23812,6 +24007,7 @@ mod recycle_tests {
                         declined: None,
                         decline_retry: DeclineRetry::default(),
                         proofs_since_spawn: 0,
+                        deaths_without_proof: 0,
                         last_spawn_error: None,
                         last_use: None,
                     }),

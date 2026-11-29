@@ -63,7 +63,7 @@ async fn ordinary_public_hosts_are_admitted_on_this_host() {
         for a in all.iter().filter(|a| a.is_ipv4()) {
             assert_eq!(policy.admit(*a), Ok(()), "{name}: {a}");
         }
-        // Where the near-hop check cannot find anything far (Windows), every vet refuses.
+        // Where the near-hop check cannot find anything far, every vet refuses.
         if let Err(why) = zkminer_netguard::nearhop::supported() {
             skipped(format!(
                 "the near-hop check refuses every destination here: {why}"

@@ -42,8 +42,6 @@ pub enum SettingsAction {
 
 const BACKENDS: &[(&str, &str)] = &[("risc0", "RISC Zero"), ("sp1", "SP1"), ("openvm", "OpenVM")];
 
-const STRATEGIES: &[&str] = &["conservative", "auto", "aggressive"];
-
 /// Width allocated for each backend column in the grid.
 const COL_WIDTH: usize = 14;
 
@@ -363,7 +361,6 @@ fn render_parameters(f: &mut Frame, area: Rect, state: &MinerState, focused: boo
             "Min Profit Rate",
             format!("{:.1} HEMI/day", rs.min_profit_threshold),
         ),
-        ("Strategy", rs.strategy.clone()),
         (
             "Electricity Cost",
             format!("${:.2}/kWh", rs.electricity_cost_kwh),
@@ -1871,7 +1868,7 @@ fn toggle_grid_cell(state: &mut MinerState) {
 /// Rows in the Parameters section; `render_parameters` lists exactly this many, and both the box's
 /// height and the selection use it. Each was a bare 8 while the section listed 9, so the last row
 /// (Gas Cost) was cut off the bottom of the box and could never be selected.
-const PARAMETER_ROWS: usize = 10;
+const PARAMETER_ROWS: usize = 9;
 
 /// The Proving Timeout row's step and range, in seconds: 10 minutes to 4 hours.
 const PROVING_TIMEOUT_STEP_SECS: u64 = 600;
@@ -1895,40 +1892,28 @@ fn adjust_param(state: &mut MinerState, dir: i32) {
             rs.min_profit_threshold = (rs.min_profit_threshold + dir as f64).clamp(0.0, 1000.0);
         }
         3 => {
-            let current_idx = STRATEGIES
-                .iter()
-                .position(|s| *s == rs.strategy)
-                .unwrap_or(1);
-            let new_idx = if dir > 0 {
-                (current_idx + 1) % STRATEGIES.len()
-            } else {
-                (current_idx + STRATEGIES.len() - 1) % STRATEGIES.len()
-            };
-            rs.strategy = STRATEGIES[new_idx].to_string();
-        }
-        4 => {
             rs.electricity_cost_kwh =
                 ((rs.electricity_cost_kwh + dir as f64 * 0.01) * 100.0).round() / 100.0;
             rs.electricity_cost_kwh = rs.electricity_cost_kwh.clamp(0.0, 1.0);
         }
-        5 => {
+        4 => {
             let v = rs.system_power_watts + dir as f64 * 50.0;
             rs.system_power_watts = v.clamp(50.0, 5000.0);
         }
-        6 => {
+        5 => {
             rs.deadline_safety_margin =
                 ((rs.deadline_safety_margin + dir as f64 * 0.1) * 10.0).round() / 10.0;
             rs.deadline_safety_margin = rs.deadline_safety_margin.clamp(1.0, 5.0);
         }
-        7 => {
+        6 => {
             rs.token_price_usd = ((rs.token_price_usd + dir as f64 * 0.05) * 100.0).round() / 100.0;
             rs.token_price_usd = rs.token_price_usd.clamp(0.01, 100.0);
         }
-        8 => {
+        7 => {
             rs.gas_cost_usd = ((rs.gas_cost_usd + dir as f64 * 0.005) * 1000.0).round() / 1000.0;
             rs.gas_cost_usd = rs.gas_cost_usd.clamp(0.0, 10.0);
         }
-        9 => {
+        8 => {
             // Onto the 10-minute grid first, so a configured 900 steps to 1200 or 600, not 1500.
             let (lo, hi) = PROVING_TIMEOUT_RANGE_SECS;
             let step = PROVING_TIMEOUT_STEP_SECS as i64;
@@ -1983,13 +1968,13 @@ mod param_row_tests {
     use super::*;
     use crate::state::MinerState;
 
-    /// Row 9 moves the proving timeout and nothing else, on a 10-minute grid within 10 min to 4 h;
+    /// Row 8 moves the proving timeout and nothing else, on a 10-minute grid within 10 min to 4 h;
     /// a configured value off the grid steps onto it.
     #[test]
     fn the_proving_timeout_row_steps_on_its_grid() {
         let mut st = MinerState::default();
         let before = st.runtime_settings.clone();
-        st.settings_ui.row_index = 9;
+        st.settings_ui.row_index = 8;
         adjust_param(&mut st, 1);
         assert_eq!(st.runtime_settings.proving_timeout_secs, 4200);
         assert_eq!(st.runtime_settings.gas_cost_usd, before.gas_cost_usd);

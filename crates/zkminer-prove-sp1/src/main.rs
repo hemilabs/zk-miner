@@ -490,18 +490,18 @@ fn main() {
         }
     }
 
-    // Windows: every build's own DLLs (the MSVC runtime; HIP's or SYCL's runtime) are installed in
-    // `<name>-lib/` beside it, which goes on the PATH the server inherits: Windows looks there for
-    // a DLL that is not beside the executable.
+    // Windows: a build's own DLLs (the MSVC runtime; HIP's or SYCL's runtime) are in its
+    // `<name>-lib/` (`bundled_server::server_lib_dir`: shipped beside this worker, used in place, else
+    // beside the installed server), which goes first on the PATH the server inherits: Windows looks
+    // there for a DLL that is not beside the executable. Only the installed server's directory was
+    // looked at, which nothing creates since the shipped one stopped being copied there: a fresh
+    // install never loaded the shipped runtime, and an old copy left there shadowed the new one.
     #[cfg(windows)]
-    if let Ok(server) = warmup::server_path() {
-        let lib = server.with_file_name(format!("{}-lib", warmup::server_name()));
-        if lib.is_dir() {
-            let mut dirs = vec![lib];
-            dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
-            if let Ok(path) = std::env::join_paths(dirs) {
-                std::env::set_var("PATH", path);
-            }
+    if let Some(lib) = bundled_server::server_lib_dir() {
+        let mut dirs = vec![lib];
+        dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        if let Ok(path) = std::env::join_paths(dirs) {
+            std::env::set_var("PATH", path);
         }
     }
 

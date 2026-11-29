@@ -872,9 +872,9 @@ impl FactsCell {
 /// kernel's route for each destination ([`crate::KernelRoutes`]) and the routing table are read on
 /// Linux, Android, macOS and Windows only. Elsewhere (the BSDs) the guard fails closed: every
 /// requester-caused connection is refused, so ELF, IPFS and Arweave downloads and `artifact
-/// publish` cannot work. `None` where routes are read. Windows reads routes but still cannot run
-/// public mode: its near-hop check never finds a public destination far, so it refuses each one
-/// ([`crate::nearhop::supported`] says why, at start and in `zkminer status`).
+/// publish` cannot work. `None` where routes are read. A host whose near-hop check cannot work
+/// refuses every requester connection too ([`crate::nearhop::supported`] says why, at start and
+/// in `zkminer status`).
 pub fn public_mode_unsupported() -> Option<&'static str> {
     if cfg!(any(
         target_os = "linux",

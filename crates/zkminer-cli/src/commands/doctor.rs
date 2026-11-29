@@ -1092,8 +1092,8 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
 }
 
 /// Whether the network guard's near-hop check can work here (public mode only: developer mode
-/// does not run it). Where it cannot (Windows), every requester connection is refused: ELF, IPFS
-/// and Arweave downloads and `artifact publish`.
+/// does not run it). Where it cannot, every requester connection is refused: ELF, IPFS and
+/// Arweave downloads and `artifact publish`.
 fn near_hop_finding(
     private_network: bool,
     supported: Result<(), String>,
@@ -1101,6 +1101,8 @@ fn near_hop_finding(
     match supported {
         Ok(()) => None,
         Err(_) if private_network => None,
+        // A reason that already says what is refused: not twice.
+        Err(why) if why.contains("refuses every requester connection") => Some((Level::Warn, why)),
         Err(why) => Some((
             Level::Warn,
             format!(
@@ -1590,9 +1592,20 @@ mod tests {
             "{detail}"
         );
         assert!(detail.ends_with(": why"), "{detail}");
-        // This host's own answer: Windows cannot run public mode.
+        // A reason that already says it is said once.
+        let (_, detail) = near_hop_finding(
+            false,
+            Err("finds nothing far: public mode refuses every requester connection".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            detail.matches("refuses every requester connection").count(),
+            1,
+            "{detail}"
+        );
+        // This host's own answer: Linux, macOS and Windows run public mode.
         let here = near_hop_finding(false, zkminer_chain::programs::near_hop_supported());
-        assert_eq!(here.is_some(), cfg!(windows));
+        assert!(here.is_none(), "{here:?}");
     }
 
     #[test]

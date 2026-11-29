@@ -2285,7 +2285,8 @@ fn benchmark_entry_to_result(entry: &zkminer_prover_protocol::BenchmarkEntry) ->
         program_name: entry.program_name.clone(),
         prover_backend: entry.prover_backend.clone(),
         cycles: entry.cycles,
-        duration: Duration::from_secs_f64(entry.duration_secs),
+        // A worker's figure: a negative or NaN one would panic `from_secs_f64`.
+        duration: Duration::try_from_secs_f64(entry.duration_secs).unwrap_or_default(),
         throughput: entry.throughput,
         weight: program.map(|p| p.weight).unwrap_or(0.0),
         precompile: program.map(|p| p.precompile).unwrap_or(false),
@@ -2370,14 +2371,15 @@ pub fn power_redo_cause(suite: &BenchmarkSuite) -> Option<String> {
 /// operator's command, not discount**. A row measured in Low Power Mode or on battery stays in use
 /// as measured: it is what the Mac proves at in that state, so it only claims less and never
 /// over-promises. When the host is at full power again the miner advises a re-benchmark (the
-/// TUI's `[b]` or `zkminer benchmark`), and the full-power result replaces the suite when saved.
+/// TUI's `[b]` or `zkminer benchmark --calibrate`; a plain `zkminer benchmark` saves nothing), and
+/// the full-power result replaces the suite when saved.
 /// A discount would need a slowdown factor per state, which nothing here measured (no laptop; Low
 /// Power Mode needs sudo).
 ///
-/// The miner does not re-benchmark by itself: auto-benchmark at startup is disabled in
-/// `zkminer run` (GPU proving in passthrough VMs freezes the host), and no caller benchmarks when
-/// the cache is missing. So the cached suite is never dropped for its power marks (W7-M11 fix
-/// round 2: dropping it left the miner on placeholder prices with no measurement running).
+/// The miner does not re-benchmark a measured row by itself: at startup it benchmarks only the
+/// cards and provers the saved suite has no row for (`start_benchmark_if_incomplete`). So the
+/// cached suite is never dropped for its power marks (W7-M11 fix round 2: dropping it left the
+/// miner on placeholder prices with no measurement running).
 ///
 /// Returns the advice, or `None` when there is nothing to advise:
 /// - no row carries a redo cause ([`power_redo_cause`]: a thermal mark alone never asks);
@@ -2406,8 +2408,8 @@ pub fn power_redo_reason(
         .unwrap_or_default();
     Some(format!(
         "{row} was benchmarked in reduced power ({cause}) and this host is at full power now: \
-         re-benchmark (press [b] on the Benchmark screen, or run `zkminer benchmark`) to price at \
-         full speed; until then it is priced as measured"
+         re-benchmark (press [b] on the Benchmark screen, or run `zkminer benchmark --calibrate` \
+         with the miner stopped) to price at full speed; until then it is priced as measured"
     ))
 }
 
@@ -3372,7 +3374,59 @@ struct SavedBenchmark {
     #[serde(default)]
     suite_version: String,
     hardware_fingerprint: String,
+    /// Which card each GPU device id named when the suite was measured (`gpu_placement`). Empty in
+    /// a cache written before it was recorded, which is then not checked against it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    gpu_placement: Vec<PlacedGpu>,
     suite: BenchmarkSuite,
+}
+
+/// One GPU as discovery numbered it: the device id its benchmark rows are keyed by, the card's PCI
+/// address and its name.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+struct PlacedGpu {
+    device_id: String,
+    pci_bus_id: String,
+    name: String,
+}
+
+/// The GPUs `live` (discovery) names, by the device id benchmark rows are keyed by.
+///
+/// The hardware fingerprint lists NVIDIA models and Linux AMD models, sorted, and nothing else: it
+/// did not change when two cards swapped slots (each row then priced the other card), when a
+/// Windows AMD or Intel card or a Linux Intel card was replaced, or when discovery renumbered the
+/// cards. This records the device id -> card mapping for every vendor, so `placement_change` can
+/// tell.
+fn gpu_placement(live: &[crate::discovery::DetectedGpu]) -> Vec<PlacedGpu> {
+    let mut placed: Vec<PlacedGpu> = live
+        .iter()
+        .map(|gpu| PlacedGpu {
+            device_id: crate::dispatcher::WorkerPool::gpu_device_id(
+                &gpu.gpu_tag,
+                &gpu.device_index.to_string(),
+            ),
+            pci_bus_id: crate::discovery::normalize_pci_bus_id(&gpu.pci_bus_id),
+            name: gpu.name.trim().to_string(),
+        })
+        .collect();
+    placed.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    placed
+}
+
+/// How a device id that both placements know now names another card (another PCI address or
+/// another model), or `None` if none does. A device id only one side has is no change: a card
+/// added has no rows to misprice, and one gone (or one discovery missed this time, such as after a
+/// GPU tool timed out) prices nothing.
+fn placement_change(saved: &[PlacedGpu], current: &[PlacedGpu]) -> Option<String> {
+    current.iter().find_map(|now| {
+        let then = saved.iter().find(|s| s.device_id == now.device_id)?;
+        (then.pci_bus_id != now.pci_bus_id || then.name != now.name).then(|| {
+            format!(
+                "{} was the {} at {} and is now the {} at {}",
+                now.device_id, then.name, then.pci_bus_id, now.name, now.pci_bus_id
+            )
+        })
+    })
 }
 
 /// Build a hardware fingerprint from CPU, RAM, and GPU information.
@@ -3537,6 +3591,87 @@ fn same_hardware(saved: &str, current: &str) -> bool {
 }
 
 #[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    fn gpu(tag: &str, index: u32, pci: &str, name: &str) -> crate::discovery::DetectedGpu {
+        crate::discovery::DetectedGpu {
+            gpu_tag: tag.into(),
+            device_index: index,
+            pci_bus_id: pci.into(),
+            name: name.into(),
+            compute_cap: None,
+        }
+    }
+
+    /// Two cards swapping slots, a Windows AMD card replaced and an Intel card renumbered all
+    /// leave the hardware fingerprint as it was; the placement sees each.
+    #[test]
+    fn the_placement_sees_what_the_fingerprint_does_not() {
+        let saved = gpu_placement(&[
+            gpu("cuda", 0, "0000:01:00.0", "RTX 5080"),
+            gpu("cuda", 1, "0000:02:00.0", "TITAN V"),
+            gpu("rocm", 0, "0000:0a:00.0", "AMD Radeon RX 9070 XT"),
+            gpu("intel", 0, "0000:05:00.0", "Arc B580"),
+        ]);
+        assert_eq!(placement_change(&saved, &saved), None);
+        // Swapped slots.
+        let swapped = gpu_placement(&[
+            gpu("cuda", 0, "0000:01:00.0", "TITAN V"),
+            gpu("cuda", 1, "0000:02:00.0", "RTX 5080"),
+        ]);
+        let change = placement_change(&saved, &swapped).expect("a swap");
+        assert!(change.contains("gpu0 was the RTX 5080"), "{change}");
+        // Another AMD model in the same slot.
+        let replaced = gpu_placement(&[gpu("rocm", 0, "0000:0a:00.0", "AMD Radeon RX 7900 XTX")]);
+        assert!(placement_change(&saved, &replaced).is_some());
+        // The same model under the same index at another address: another card's rows.
+        let renumbered = gpu_placement(&[gpu("intel", 0, "0000:06:00.0", "Arc B580")]);
+        assert!(placement_change(&saved, &renumbered).is_some());
+        // A card added, or one discovery missed this time: no change.
+        let added = gpu_placement(&[
+            gpu("cuda", 0, "0000:01:00.0", "RTX 5080"),
+            gpu("cuda", 2, "0000:03:00.0", "RTX 4070"),
+        ]);
+        assert_eq!(placement_change(&saved, &added), None);
+        // A cache from before the placement was recorded is not checked.
+        assert_eq!(placement_change(&[], &swapped), None);
+    }
+
+    /// The wiring: a cache whose placement no longer matches does not load, and one written
+    /// without a placement still does.
+    #[test]
+    fn a_cache_for_moved_gpus_is_not_loaded() {
+        let dir = std::env::temp_dir().join(format!("zkminer-placement-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("benchmarks.json");
+        let then = [
+            gpu("cuda", 0, "0000:01:00.0", "RTX 5080"),
+            gpu("cuda", 1, "0000:02:00.0", "TITAN V"),
+        ];
+        let now = [
+            gpu("cuda", 0, "0000:01:00.0", "TITAN V"),
+            gpu("cuda", 1, "0000:02:00.0", "RTX 5080"),
+        ];
+        let write = |gpu_placement: Vec<PlacedGpu>| {
+            let saved = SavedBenchmark {
+                suite_version: "v".into(),
+                hardware_fingerprint: "fp".into(),
+                gpu_placement,
+                suite: BenchmarkSuite::default(),
+            };
+            std::fs::write(&path, serde_json::to_string(&saved).unwrap()).unwrap();
+        };
+        write(gpu_placement(&then));
+        assert!(load_cached_benchmark_for_gpus(&path, "v", "fp", &then).is_some());
+        assert!(load_cached_benchmark_for_gpus(&path, "v", "fp", &now).is_none());
+        write(Vec::new());
+        assert!(load_cached_benchmark_for_gpus(&path, "v", "fp", &now).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod fingerprint_ram_tests {
     use super::same_hardware;
 
@@ -3652,6 +3787,21 @@ pub(crate) fn load_cached_benchmark_from(
     current_version: &str,
     current_fp: &str,
 ) -> Option<BenchmarkSuite> {
+    load_cached_benchmark_for_gpus(
+        path,
+        current_version,
+        current_fp,
+        &crate::discovery::detect_all_gpus(),
+    )
+}
+
+/// [`load_cached_benchmark_from`] against the GPUs discovery found (`live`).
+fn load_cached_benchmark_for_gpus(
+    path: &std::path::Path,
+    current_version: &str,
+    current_fp: &str,
+    live: &[crate::discovery::DetectedGpu],
+) -> Option<BenchmarkSuite> {
     let data = match std::fs::read_to_string(path) {
         Ok(d) => d,
         Err(_) => return None,
@@ -3685,6 +3835,11 @@ pub(crate) fn load_cached_benchmark_from(
         return None;
     }
 
+    if let Some(change) = placement_change(&saved.gpu_placement, &gpu_placement(live)) {
+        tracing::info!("GPUs moved or changed ({change}), re-benchmarking needed");
+        return None;
+    }
+
     let mut suite = saved.suite;
     // W10-BENCH: a simulated suite cached before that was refused (the TUI's full benchmark saved
     // one when no worker answered) prices nothing.
@@ -3695,7 +3850,7 @@ pub(crate) fn load_cached_benchmark_from(
         );
         return None;
     }
-    migrate_device_identity(&mut suite);
+    migrate_device_identity(&mut suite, live);
     floor_implausible_gpu_power(&mut suite);
     drop_cpu_device_rows(&mut suite);
     // From the saved proofs, so a change to how GPUs are scored needs no new benchmark.
@@ -3778,13 +3933,12 @@ fn floor_implausible_gpu_power(suite: &mut BenchmarkSuite) {
 /// exactly one current card and one legacy row agree -- on a box with two
 /// identical cards the name is ambiguous, and guessing there would reintroduce
 /// the very misattribution this is fixing.
-fn migrate_device_identity(suite: &mut BenchmarkSuite) {
-    let live = crate::discovery::detect_all_gpus();
+fn migrate_device_identity(suite: &mut BenchmarkSuite, live: &[crate::discovery::DetectedGpu]) {
     if live.is_empty() {
         return;
     }
 
-    for gpu in &live {
+    for gpu in live {
         let want = normalize_gpu_name_for_match(&gpu.name);
         if want.is_empty() {
             continue;
@@ -3852,7 +4006,14 @@ fn normalize_gpu_name_for_match(s: &str) -> String {
 /// Save benchmark results to disk alongside the current hardware fingerprint.
 pub fn save_benchmark(suite: &BenchmarkSuite) {
     let path = benchmark_cache_path();
-    match save_benchmark_to(&path, &suite_version(), &hardware_fingerprint(), suite) {
+    let placement = gpu_placement(&crate::discovery::detect_all_gpus());
+    match save_benchmark_placed(
+        &path,
+        &suite_version(),
+        &hardware_fingerprint(),
+        placement,
+        suite,
+    ) {
         Ok(()) => tracing::info!("Saved benchmarks to {}", path.display()),
         Err(e) if suite.not_cacheable().is_some() => tracing::warn!("{e}"),
         Err(e) => tracing::error!("{e}"),
@@ -3861,10 +4022,22 @@ pub fn save_benchmark(suite: &BenchmarkSuite) {
 
 /// The body of [`save_benchmark`], with the path and identity injected (W7-M11, for the power-state
 /// tests).
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn save_benchmark_to(
     path: &std::path::Path,
     current_version: &str,
     current_fp: &str,
+    suite: &BenchmarkSuite,
+) -> Result<(), String> {
+    save_benchmark_placed(path, current_version, current_fp, Vec::new(), suite)
+}
+
+/// [`save_benchmark_to`], recording which card each device id names (`gpu_placement`).
+fn save_benchmark_placed(
+    path: &std::path::Path,
+    current_version: &str,
+    current_fp: &str,
+    gpu_placement: Vec<PlacedGpu>,
     suite: &BenchmarkSuite,
 ) -> Result<(), String> {
     // W10-BENCH: only a complete, measured run is priced from. Callers check too; this is the gate.
@@ -3877,6 +4050,7 @@ pub(crate) fn save_benchmark_to(
     let saved = SavedBenchmark {
         suite_version: current_version.to_string(),
         hardware_fingerprint: current_fp.to_string(),
+        gpu_placement,
         suite: suite.clone(),
     };
     write_saved_benchmark(path, &saved)
@@ -6655,6 +6829,7 @@ mod power_state_tests {
         let saved = SavedBenchmark {
             suite_version: "v-test".to_string(),
             hardware_fingerprint: "fp-test".to_string(),
+            gpu_placement: Vec::new(),
             suite,
         };
         std::fs::write(&path, serde_json::to_string(&saved).unwrap()).unwrap();
@@ -6897,6 +7072,7 @@ mod failure_cache_tests {
         let saved = SavedBenchmark {
             suite_version: "v-test".to_string(),
             hardware_fingerprint: "fp-test".to_string(),
+            gpu_placement: Vec::new(),
             suite: BenchmarkSuite {
                 results: run_simulated_benchmarks(),
                 zkops: 3_022_602.0,
