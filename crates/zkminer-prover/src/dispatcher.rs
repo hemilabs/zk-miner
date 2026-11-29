@@ -2621,38 +2621,6 @@ fn rocm_scratch_limit(vram: Option<u64>, max_scratch: Option<u64>) -> u64 {
         .unwrap_or(ROCM_SCRATCH_LIMIT_FALLBACK)
 }
 
-/// risc0's switch for a page-locked host copy of the Groth16 proving key (hemilabs/risc0
-/// `groth16-sys/kernels/cuda/pinned_file.cuh`, Windows only). On a card that releases the key after
-/// every proof (`RELEASE_GROTH16_CACHE_BELOW_BYTES` in the risc0 worker), each wrap reads the key
-/// again, from the pageable file; from the pinned copy the upload is DMA. The HIP build makes the
-/// copy by default, the CUDA build only when this is `1` (from the key's second load, so a card that
-/// keeps the key never makes one) or `first`.
-const RISC0_PINNED_KEY_ENV: &str = "RISC0_GROTH16_PINNED_KEY";
-
-/// Hosts with less RAM than this leave the pinned Groth16 key off: the copy holds ~5 GB of
-/// page-locked memory per risc0 worker for the life of the worker, which a smaller host needs for
-/// the proofs themselves.
-const RISC0_PINNED_KEY_MIN_HOST_BYTES: u64 = 64 * 1024 * 1024 * 1024;
-
-/// What a risc0 CUDA worker gets for [`RISC0_PINNED_KEY_ENV`]: `1` under Windows on a host with at
-/// least [`RISC0_PINNED_KEY_MIN_HOST_BYTES`] of RAM, nothing elsewhere, on a smaller or unreadable
-/// host, or when the operator set it (inherited from this process, it wins).
-///
-/// Measured with `zkminer benchmark` (median wrap of 5 programs, 3 rounds each way): on an RTX 5080
-/// the wrap ran 1.94 s with the key read from the file and 0.79 s from the pinned copy, on a TITAN V
-/// 3.12 s and 2.30 s; the STARK rates were unchanged and every proof verified. Each worker held ~5 GB
-/// more: private bytes 17.3 -> 22.4 GiB and 14.5 -> 19.8 GiB, inside the commit an unmeasured risc0
-/// proof is charged (`memory::unmeasured_commit_for`), and working set 3.5-5.1 -> 8.5-8.7 GiB, just
-/// above its 8 GiB of RAM, which the first measured proof with the copy raises (`learn_host_peak`).
-fn risc0_pinned_key_env(
-    windows: bool,
-    operator_set: bool,
-    host_total: Option<u64>,
-) -> Option<&'static str> {
-    (windows && !operator_set && host_total.is_some_and(|t| t >= RISC0_PINNED_KEY_MIN_HOST_BYTES))
-        .then_some("1")
-}
-
 /// An AMD card's total VRAM in bytes, from the amdgpu driver's sysfs entry for its PCI bus id.
 fn amd_vram_bytes(pci_bus_id: &str) -> Option<u64> {
     // Windows has no amdgpu sysfs: the size the HIP runtime reported at discovery.
@@ -5637,12 +5605,12 @@ impl WorkerPool {
                             );
                         }
                         if backend == zkminer_prover_protocol::BACKEND_RISC0 {
-                            if let Some(v) = risc0_pinned_key_env(
+                            if let Some(v) = crate::memory::risc0_pinned_key_env(
                                 cfg!(windows),
-                                std::env::var_os(RISC0_PINNED_KEY_ENV).is_some(),
+                                std::env::var_os(crate::memory::RISC0_PINNED_KEY_ENV).is_some(),
                                 crate::memory::mem_total_bytes(),
                             ) {
-                                env.insert(RISC0_PINNED_KEY_ENV.into(), v.into());
+                                env.insert(crate::memory::RISC0_PINNED_KEY_ENV.into(), v.into());
                             }
                         }
                     }
@@ -18918,33 +18886,18 @@ mod tests {
     }
 
     #[test]
-    fn risc0_cuda_workers_pin_the_groth16_key_on_large_windows_hosts() {
-        let gib = 1u64 << 30;
-        // This repo's measurement host (93.6 GiB) and the threshold itself: on.
-        assert_eq!(risc0_pinned_key_env(true, false, Some(94 * gib)), Some("1"));
-        assert_eq!(
-            risc0_pinned_key_env(true, false, Some(RISC0_PINNED_KEY_MIN_HOST_BYTES)),
-            Some("1")
-        );
-        // A smaller or unreadable host, an operator's own setting, or not Windows: left alone.
-        assert_eq!(risc0_pinned_key_env(true, false, Some(32 * gib)), None);
-        assert_eq!(risc0_pinned_key_env(true, false, None), None);
-        assert_eq!(risc0_pinned_key_env(true, true, Some(94 * gib)), None);
-        assert_eq!(risc0_pinned_key_env(false, false, Some(94 * gib)), None);
-    }
-
-    #[test]
     fn gpu_env_gives_only_risc0_cuda_workers_the_pinned_key_switch() {
         // SP1's CUDA worker never gets it, whatever the host.
         let sp1 = WorkerPool::gpu_env("sp1", "cuda", None, Some(0));
-        assert!(!sp1.contains_key(RISC0_PINNED_KEY_ENV));
+        let key = crate::memory::RISC0_PINNED_KEY_ENV;
+        assert!(!sp1.contains_key(key));
         let risc0 = WorkerPool::gpu_env("risc0", "cuda", None, Some(0));
-        let want = risc0_pinned_key_env(
+        let want = crate::memory::risc0_pinned_key_env(
             cfg!(windows),
-            std::env::var_os(RISC0_PINNED_KEY_ENV).is_some(),
+            std::env::var_os(key).is_some(),
             crate::memory::mem_total_bytes(),
         );
-        assert_eq!(risc0.get(RISC0_PINNED_KEY_ENV).map(String::as_str), want);
+        assert_eq!(risc0.get(key).map(String::as_str), want);
     }
 
     #[test]

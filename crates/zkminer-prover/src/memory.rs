@@ -1804,6 +1804,59 @@ pub fn plan_measure_preemption(
     None
 }
 
+/// risc0's switch for a page-locked host copy of the Groth16 proving key (hemilabs/risc0
+/// `groth16-sys/kernels/cuda/pinned_file.cuh`, Windows only). On a card that releases the key after
+/// every proof (`RELEASE_GROTH16_CACHE_BELOW_BYTES` in the risc0 worker), each wrap reads the key
+/// again, from the pageable file; from the pinned copy the upload is DMA. The HIP build makes the
+/// copy by default, the CUDA build only when this is `1` (from the key's second load, so a card that
+/// keeps the key never makes one) or `first`.
+pub const RISC0_PINNED_KEY_ENV: &str = "RISC0_GROTH16_PINNED_KEY";
+
+/// Hosts with less RAM than this leave the pinned Groth16 key off: the copy holds ~5 GB of
+/// page-locked memory per risc0 worker for the life of the worker, which a smaller host needs for
+/// the proofs themselves.
+pub const RISC0_PINNED_KEY_MIN_HOST_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+/// What a risc0 CUDA worker gets for [`RISC0_PINNED_KEY_ENV`]: `1` under Windows on a host with at
+/// least [`RISC0_PINNED_KEY_MIN_HOST_BYTES`] of RAM, nothing elsewhere, on a smaller or unreadable
+/// host, or when the operator set it (inherited from this process, it wins).
+///
+/// Measured with `zkminer benchmark` (median wrap of 5 programs, 3 rounds each way): on an RTX 5080
+/// the wrap ran 1.94 s with the key read from the file and 0.79 s from the pinned copy, on a TITAN V
+/// 3.12 s and 2.30 s; the STARK rates were unchanged and every proof verified. Each worker held ~5 GB
+/// more: private bytes 17.3 -> 22.4 GiB and 14.5 -> 19.8 GiB, inside the commit an unmeasured risc0
+/// proof is charged ([`unmeasured_commit_for`]), and working set 3.5-5.1 -> 8.5-8.7 GiB, just
+/// above the 8 GiB of RAM it was charged: [`unmeasured_peak_for`] charges 10 GiB where the workers
+/// keep the copy ([`risc0_pins_groth16_key`]), until a proof on the card has been measured.
+pub fn risc0_pinned_key_env(
+    windows: bool,
+    operator_set: bool,
+    host_total: Option<u64>,
+) -> Option<&'static str> {
+    (windows && !operator_set && host_total.is_some_and(|t| t >= RISC0_PINNED_KEY_MIN_HOST_BYTES))
+        .then_some("1")
+}
+
+/// Whether this host's risc0 CUDA workers keep the pinned Groth16 key: by the miner's default
+/// ([`risc0_pinned_key_env`]), or by the operator's own `1` or `first`. Windows only.
+pub fn risc0_pins_groth16_key() -> bool {
+    risc0_pins_key(
+        cfg!(windows),
+        std::env::var(RISC0_PINNED_KEY_ENV).ok().as_deref(),
+        mem_total_bytes(),
+    )
+}
+
+/// [`risc0_pins_groth16_key`] from its inputs: the operator's setting (`None` when unset) and the
+/// host's RAM.
+fn risc0_pins_key(windows: bool, operator: Option<&str>, host_total: Option<u64>) -> bool {
+    windows
+        && match operator {
+            Some(v) => matches!(v.trim(), "1" | "first"),
+            None => risc0_pinned_key_env(windows, false, host_total).is_some(),
+        }
+}
+
 /// What to assume a proof costs in host RAM when nothing has measured it, PER BACKEND.
 ///
 /// An unmeasured backend must look expensive, because assuming it is free is what permits the
@@ -1832,6 +1885,9 @@ pub fn unmeasured_peak_for(backend: &str) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     if cfg!(windows) {
         return match backend {
+            // ~5 GB more in RAM where the workers keep the Groth16 key pinned (measured 8.5-8.7 GiB
+            // against 3.5-5.1 GiB without the copy; `risc0_pinned_key_env`).
+            "risc0" if risc0_pins_groth16_key() => 10 * GIB,
             "risc0" | "openvm" => 8 * GIB,
             "mock" => 64 * 1024 * 1024,
             _ => 40 * GIB,
@@ -2601,6 +2657,51 @@ pub fn windows_failure_is_host_shortage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn risc0_cuda_workers_pin_the_groth16_key_on_large_windows_hosts() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // This repo's measurement host (93.6 GiB) and the threshold itself: on.
+        assert_eq!(risc0_pinned_key_env(true, false, Some(94 * GIB)), Some("1"));
+        assert_eq!(
+            risc0_pinned_key_env(true, false, Some(RISC0_PINNED_KEY_MIN_HOST_BYTES)),
+            Some("1")
+        );
+        // A smaller or unreadable host, an operator's own setting, or not Windows: left alone.
+        assert_eq!(risc0_pinned_key_env(true, false, Some(32 * GIB)), None);
+        assert_eq!(risc0_pinned_key_env(true, false, None), None);
+        assert_eq!(risc0_pinned_key_env(true, true, Some(94 * GIB)), None);
+        assert_eq!(risc0_pinned_key_env(false, false, Some(94 * GIB)), None);
+    }
+
+    #[test]
+    fn the_pinned_key_is_kept_by_the_default_or_the_operators_own_switch() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // The miner's default, on a large host only.
+        assert!(risc0_pins_key(true, None, Some(94 * GIB)));
+        assert!(!risc0_pins_key(true, None, Some(32 * GIB)));
+        // The operator's setting decides either way, whatever the host.
+        assert!(risc0_pins_key(true, Some("1"), Some(32 * GIB)));
+        assert!(risc0_pins_key(true, Some("first"), None));
+        assert!(!risc0_pins_key(true, Some("0"), Some(94 * GIB)));
+        assert!(!risc0_pins_key(true, Some("yes"), Some(94 * GIB)));
+        // Only Windows' builds make the copy.
+        assert!(!risc0_pins_key(false, Some("1"), Some(94 * GIB)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unmeasured_risc0_proof_is_charged_the_pinned_key_where_it_is_kept() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let want = if risc0_pins_groth16_key() {
+            10 * GIB
+        } else {
+            8 * GIB
+        };
+        assert_eq!(unmeasured_peak_for("risc0"), want);
+        // openvm never runs risc0's Groth16 wrap.
+        assert_eq!(unmeasured_peak_for("openvm"), 8 * GIB);
+    }
 
     #[test]
     fn sp1_measure_cap_is_the_default_within_the_budget() {
