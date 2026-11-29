@@ -29,19 +29,50 @@ fn load_from_env(env_var: &str) -> Result<PrivateKeySigner> {
         Ok(value) => value,
         Err(std::env::VarError::NotPresent) => bail!("Environment variable '{env_var}' not set"),
         Err(std::env::VarError::NotUnicode(_)) => {
-            std::env::remove_var(env_var);
+            scrub_env_var(env_var);
             bail!("Environment variable '{env_var}' is not valid Unicode (its value is not shown)")
         }
     });
 
     // Remove the key from THIS process's environment the moment it is read, so no child we
     // later spawn (prover workers, the SP1 gpu-server) can inherit it — whatever the variable
-    // is named. This covers a non-standard `key_env_var`; the worker-side secret-name filter
-    // (`is_secret_env_name`) remains as a second layer. Called once at startup, before any
-    // worker or env-reading thread exists, so the process-global mutation is safe here.
-    std::env::remove_var(env_var);
+    // is named — and its bytes leave the process image. This covers a non-standard
+    // `key_env_var`; the worker-side secret-name filter (`is_secret_env_name`) remains as a
+    // second layer.
+    scrub_env_var(env_var);
 
     parse_private_key(&key_hex)
+}
+
+/// Zero an environment variable's value bytes in place, then unset it.
+///
+/// `std::env::remove_var` only drops the variable from `environ[]`: on Linux its `NAME=VALUE` bytes
+/// stay in the process image, readable through `/proc/<pid>/environ` by any process of the same
+/// user for the life of the process, and in a core dump. A private key read from the environment
+/// must not stay there, so its value bytes are overwritten first.
+///
+/// The bytes are the C library's own string for the variable, which it never frees (the
+/// exec-time environment, or a copy only a later `set_var` of this same variable would replace),
+/// so writing them is memory-safe from any thread. The only race is with a concurrent read of
+/// this variable, which may see part of the value zeroed. Only the first entry for the name is
+/// zeroed; an environment that repeats a name is not one a shell or service manager produces.
+pub fn scrub_env_var(name: &str) {
+    #[cfg(unix)]
+    {
+        if let Ok(c_name) = std::ffi::CString::new(name) {
+            // SAFETY: `getenv` returns null or a pointer to the value of the variable's
+            // NUL-terminated `NAME=VALUE` string; only bytes up to that NUL are written, and the
+            // string is not freed (see above).
+            unsafe {
+                let mut value = libc::getenv(c_name.as_ptr());
+                while !value.is_null() && *value != 0 {
+                    *value = 0;
+                    value = value.add(1);
+                }
+            }
+        }
+    }
+    std::env::remove_var(name);
 }
 
 fn load_from_file(path: Option<&str>) -> Result<PrivateKeySigner> {
@@ -779,6 +810,41 @@ pub fn current_user_sid() -> std::io::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A key read from the environment leaves `/proc/self/environ`, which still shows the exec-time
+    /// value after `remove_var` alone. In a child process (this test, run again), so the secret is
+    /// in its exec-time environment.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_scrubbed_variable_leaves_the_process_image() {
+        const CHILD: &str = "ZKMINER_TEST_SCRUB_CHILD";
+        const VAR: &str = "ZKMINER_TEST_SCRUB_SECRET";
+        const SECRET: &[u8] = b"0x6c0ffee6c0ffee6c0ffee6c0ffee";
+        let contains = |hay: &[u8]| hay.windows(SECRET.len()).any(|w| w == SECRET);
+        if std::env::var_os(CHILD).is_some() {
+            let before = std::fs::read("/proc/self/environ").unwrap();
+            assert!(contains(&before), "the child was not given the secret");
+            super::scrub_env_var(VAR);
+            assert!(std::env::var_os(VAR).is_none());
+            let after = std::fs::read("/proc/self/environ").unwrap();
+            assert!(
+                !contains(&after),
+                "the secret is still in /proc/self/environ"
+            );
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wallet::tests::a_scrubbed_variable_leaves_the_process_image",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env(VAR, std::str::from_utf8(SECRET).unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success(), "the child's check failed");
+    }
+
     use super::*;
 
     /// A key variable that is not valid Unicode is refused without its value in the error (which
