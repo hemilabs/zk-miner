@@ -1275,6 +1275,12 @@ struct WorkerSlot {
     /// the accumulated GPU context / buffer pool / persistent stream is reset to a
     /// clean slate. Reset to 0 on every (re)spawn.
     proofs_since_spawn: u32,
+    /// Workers of this slot that died mid-proof (not killed on purpose, not for want of host
+    /// memory) since its last completed proof (`note_death_mid_proof`). Kept apart from
+    /// `consecutive_failures`, which a worker that passes its handshake clears: a card whose
+    /// worker starts fine and dies in every proof never reached `MAX_RESPAWN_FAILURES`, and was
+    /// sent job after job.
+    deaths_without_proof: u32,
     /// When this slot's last exchange with its worker (a proof, benchmark, warm-up or
     /// measurement) ended: M9's growth net tells a settled idle footprint by it.
     last_use: Option<LastUse>,
@@ -5930,6 +5936,7 @@ impl WorkerPool {
                                 last_spawn_error: None,
                                 decline_retry: DeclineRetry::default(),
                                 proofs_since_spawn: 0,
+                                deaths_without_proof: 0,
                                 last_use: None,
                             }),
                             vram_bytes: gpu_vram_bytes(
@@ -5986,6 +5993,7 @@ impl WorkerPool {
                         decline_retry: DeclineRetry::default(),
                         last_spawn_error: Some(msg),
                         proofs_since_spawn: 0,
+                        deaths_without_proof: 0,
                         last_use: None,
                     };
                     if let Some(reason) = declined {
@@ -6097,6 +6105,7 @@ impl WorkerPool {
                         last_spawn_error: None,
                         decline_retry: DeclineRetry::default(),
                         proofs_since_spawn: 0,
+                        deaths_without_proof: 0,
                         last_use: None,
                     }),
                     vram_bytes: None,
@@ -6205,6 +6214,7 @@ impl WorkerPool {
                         last_spawn_error: None,
                         decline_retry: DeclineRetry::default(),
                         proofs_since_spawn: 0,
+                        deaths_without_proof: 0,
                         last_use: None,
                     }),
                     vram_bytes: None,
@@ -14921,6 +14931,7 @@ impl WorkerPool {
                 Self::mark_slot_dead(&mut slot, entry);
             } else {
                 Self::mark_slot_failed(&mut slot, entry);
+                Self::note_death_mid_proof(&mut slot, key);
             }
 
             // Report it to the CALLER as a memory shortage, not as a prover failure, so the retry
@@ -14992,6 +15003,7 @@ impl WorkerPool {
         }
         // How long its stage after the STARK took, for the next proof's expected end here.
         if let Ok(WorkerResponse::ProofResult { .. }) = &proof_response {
+            slot.deaths_without_proof = 0;
             let began = eta_track
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -15297,6 +15309,27 @@ impl WorkerPool {
         // PID before handle — see `mark_slot_failed`.
         pid.clear();
         slot.handle = None;
+    }
+
+    /// Count a worker that died mid-proof (after `mark_slot_failed`), and retire the slot once
+    /// `MAX_RESPAWN_FAILURES` of them died with no completed proof between: it is then ineligible
+    /// until `RETIRE_COOLDOWN` has passed since this death, when `respawn` tries it again with a
+    /// fresh count. `consecutive_failures` alone never got there, as each worker that passed its
+    /// handshake cleared it.
+    fn note_death_mid_proof(slot: &mut WorkerSlot, key: &str) {
+        slot.deaths_without_proof += 1;
+        if slot.deaths_without_proof < MAX_RESPAWN_FAILURES {
+            return;
+        }
+        tracing::error!(
+            "Worker {key} died in each of its last {} proofs without completing one; the card is \
+             set aside for {} min and then tried again",
+            slot.deaths_without_proof,
+            RETIRE_COOLDOWN.as_secs() / 60
+        );
+        slot.deaths_without_proof = 0;
+        slot.consecutive_failures = slot.consecutive_failures.max(MAX_RESPAWN_FAILURES);
+        slot.last_failure = Some(Instant::now());
     }
 
     /// Records that the slot's worker exited declined (`WorkerHandle::exited_declined`): it cannot
@@ -16155,6 +16188,7 @@ impl WorkerPool {
                     last_spawn_error: None,
                     decline_retry: DeclineRetry::default(),
                     proofs_since_spawn: 0,
+                    deaths_without_proof: 0,
                     last_use: None,
                 }),
                 vram_bytes: None,
@@ -16200,6 +16234,7 @@ impl WorkerPool {
                     decline_retry: DeclineRetry::default(),
                     last_spawn_error: None,
                     proofs_since_spawn: 0,
+                    deaths_without_proof: 0,
                     last_use: None,
                 }),
                 vram_bytes: None,
@@ -16258,6 +16293,7 @@ impl WorkerPool {
                 last_spawn_error: None,
                 decline_retry: DeclineRetry::default(),
                 proofs_since_spawn: 0,
+                deaths_without_proof: 0,
                 last_use: None,
             }),
             vram_bytes: None,
@@ -17596,6 +17632,7 @@ mod tests {
             last_failure: None,
             declined: None,
             proofs_since_spawn: 0,
+            deaths_without_proof: 0,
             last_spawn_error: None,
             last_use: None,
         };
@@ -18043,6 +18080,7 @@ mod tests {
                         last_spawn_error: None,
                         decline_retry: DeclineRetry::default(),
                         proofs_since_spawn: 0,
+                        deaths_without_proof: 0,
                         last_use: None,
                     }),
                     vram_bytes: None,
@@ -21107,8 +21145,44 @@ mod tests {
             last_spawn_error: None,
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
+            deaths_without_proof: 0,
             last_use: None,
         }
+    }
+
+    /// A worker that passes its handshake and dies in every proof: each respawn clears
+    /// `consecutive_failures`, so only the deaths since the last completed proof can retire the
+    /// slot, which they do at `MAX_RESPAWN_FAILURES`, for `RETIRE_COOLDOWN`.
+    #[test]
+    fn a_card_whose_worker_dies_in_every_proof_is_set_aside() {
+        let mut slot = slot_with(0, None, false);
+        for _ in 1..MAX_RESPAWN_FAILURES {
+            // What `mark_slot_failed` and then a successful respawn leave behind.
+            slot.consecutive_failures = 0;
+            slot.last_failure = None;
+            WorkerPool::note_death_mid_proof(&mut slot, "risc0:cuda:0");
+            assert!(WorkerPool::slot_eligible(&slot));
+        }
+        slot.consecutive_failures = 1;
+        slot.last_failure = Some(Instant::now());
+        WorkerPool::note_death_mid_proof(&mut slot, "risc0:cuda:0");
+        assert!(!WorkerPool::slot_eligible(&slot), "retired");
+        assert_eq!(slot.deaths_without_proof, 0, "counted afresh");
+        slot.last_failure = Some(Instant::now() - RETIRE_COOLDOWN - Duration::from_secs(1));
+        assert!(WorkerPool::slot_eligible(&slot), "after the cooldown");
+
+        // Wired where a worker died on its own mid-proof, and cleared by a completed proof.
+        let src = include_str!("dispatcher.rs");
+        let body = src.split_once("    fn prove_on_slot(").unwrap().1;
+        let body = &body[..body.find("\n    fn ").unwrap()];
+        assert!(body.contains(concat!(
+            "Self::mark_slot_failed(&mut slot, entry);\n",
+            "                Self::note_death_mid_proof(&mut slot, key);"
+        )));
+        assert!(body.contains(concat!(
+            "if let Ok(WorkerResponse::ProofResult { .. }) = &proof_response {\n",
+            "            slot.deaths_without_proof = 0;"
+        )));
     }
 
     /// A dead slot inside its own respawn backoff window must not be considered dispatchable:
@@ -21256,6 +21330,7 @@ mod tests {
             last_spawn_error: None,
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
+            deaths_without_proof: 0,
             last_use: None,
         };
         let result = WorkerPool::respawn(&mut slot);
@@ -21284,6 +21359,7 @@ mod tests {
             last_spawn_error: None,
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
+            deaths_without_proof: 0,
             last_use: None,
         };
         // With consecutive_failures=1, backoff is RESPAWN_BACKOFF[1] = 5s.
@@ -21311,6 +21387,7 @@ mod tests {
             last_spawn_error: None,
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
+            deaths_without_proof: 0,
             last_use: None,
         };
         let result = WorkerPool::respawn(&mut slot);
@@ -21402,6 +21479,7 @@ mod tests {
             last_spawn_error: None,
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
+            deaths_without_proof: 0,
             last_use: None,
         };
         let result = pool.ensure_alive(&mut slot, &pid);
@@ -21434,6 +21512,7 @@ mod tests {
             last_spawn_error: None,
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
+            deaths_without_proof: 0,
             last_use: None,
         };
         let result = pool.ensure_alive(&mut slot, &pid);
@@ -21561,6 +21640,7 @@ mod declined_backend_tests {
             last_spawn_error: None,
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
+            deaths_without_proof: 0,
             last_use: None,
         }
     }
@@ -21864,6 +21944,7 @@ impl WorkerSlot {
             last_spawn_error: self.last_spawn_error.clone(),
             decline_retry: self.decline_retry,
             proofs_since_spawn: self.proofs_since_spawn,
+            deaths_without_proof: 0,
             last_use: self.last_use,
         }
     }
@@ -21886,6 +21967,7 @@ impl WorkerSlot {
             decline_retry: DeclineRetry::default(),
             last_spawn_error: None,
             proofs_since_spawn: 0,
+            deaths_without_proof: 0,
             last_use: None,
         }
     }
@@ -21924,6 +22006,7 @@ mod bus_id_locking_tests {
                     last_spawn_error: None,
                     decline_retry: DeclineRetry::default(),
                     proofs_since_spawn: 0,
+                    deaths_without_proof: 0,
                     last_use: None,
                 }),
                 vram_bytes: None,
@@ -22387,6 +22470,7 @@ mod spill_and_cap_tests {
                         last_failure: None,
                         declined: None,
                         proofs_since_spawn: 0,
+                        deaths_without_proof: 0,
                         last_spawn_error: None,
                         last_use: None,
                     }),
@@ -23031,6 +23115,7 @@ mod learned_host_peak_tests {
                 last_failure: None,
                 declined: None,
                 proofs_since_spawn: 0,
+                deaths_without_proof: 0,
                 last_spawn_error: None,
                 last_use: None,
             }),
@@ -23859,6 +23944,7 @@ mod recycle_tests {
                         declined: None,
                         decline_retry: DeclineRetry::default(),
                         proofs_since_spawn: 0,
+                        deaths_without_proof: 0,
                         last_spawn_error: None,
                         last_use: None,
                     }),
