@@ -436,11 +436,16 @@ pub fn is_global(ip: IpAddr) -> bool {
 /// each judged the same way. The recursion only descends towards boundaries, so it is bounded by
 /// their number times the address width.
 pub fn prefix_is_global(p: Prefix) -> bool {
+    prefix_is_global_under(p, &crate::nat64::current())
+}
+
+/// [`prefix_is_global`] with `nsps` the NAT64 network-specific prefixes in force.
+fn prefix_is_global_under(p: Prefix, nsps: &[Prefix]) -> bool {
     let p = Prefix::new(p.addr, p.len);
     // A prefix that meets a NAT64 network-specific prefix in force: holding all of it, it holds
     // `<NSP>::10.0.0.1`; inside it, it must fix a zero u octet and carry a global IPv4 prefix.
     if p.addr.is_ipv6() {
-        for n in crate::nat64::current().iter() {
+        for n in nsps.iter() {
             let len = p.len.min(n.len);
             if mask(p.addr, len) != mask(n.addr, len) {
                 continue;
@@ -1057,7 +1062,9 @@ mod tests {
             ("fc00::/7", false),
             ("4000::/2", false),
         ] {
-            assert_eq!(prefix_is_global(pfx(s)), global, "{s}");
+            // With no NSP in force: the registry is process-wide, and other tests install
+            // prefixes under 2a00::/8 in it while this one runs.
+            assert_eq!(prefix_is_global_under(pfx(s), &[]), global, "{s}");
         }
     }
 
