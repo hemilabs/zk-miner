@@ -10807,11 +10807,11 @@ impl WorkerPool {
             (&self.learned_commit, commit_published),
         ] {
             let mut learned = learned.lock().unwrap_or_else(|e| e.into_inner());
-            let peak = learned
-                .entry(card.clone())
-                .or_default()
-                .entry(at)
-                .or_insert(0);
+            let card_peaks = learned.entry(card.clone()).or_default();
+            // From what the card is charged at `at` now: a figure learned at a larger po2 charges
+            // this one too (`memory::learned_host_peak`), and a new entry seeded from 0 would hide it.
+            let charged = card_peaks.range(at..).next().map_or(0, |(_, &p)| p);
+            let peak = card_peaks.entry(at).or_insert(charged);
             *peak = (*peak / 8 * 9).max(published);
         }
         self.save_host_peaks();
@@ -14913,8 +14913,11 @@ impl WorkerPool {
                          time). Not held against the job, and its card's figure is not raised."
                     );
                 }
-                // As below: the card's learned figure did not cover this job.
-                self.raise_learned_after_shortage(key, po2);
+                // As below: the card's learned figure did not cover this job, unless the proof
+                // stayed within it (the shortage came from elsewhere): raise it then, not otherwise.
+                if !outside {
+                    self.raise_learned_after_shortage(key, po2);
+                }
                 Self::mark_slot_dead(&mut slot, entry);
             } else {
                 Self::mark_slot_failed(&mut slot, entry);
@@ -23354,6 +23357,46 @@ mod learned_host_peak_tests {
         );
         pool.raise_learned_after_shortage("risc0:cuda:1", Some(19));
         assert!(pool.slot_commit_peak("risc0:cuda:1", Some(19)) >= after);
+        // A card whose only figure is at a larger po2 is charged that figure at a smaller one; a
+        // shortage there raises from it, not from nothing (which hid it behind the published one).
+        crate::memory::note_learned_peak(
+            pool.learned_commit
+                .lock()
+                .unwrap()
+                .entry("risc0:cuda:0".to_string())
+                .or_default(),
+            Some(21),
+            40 * GIB,
+        );
+        let before = pool.slot_commit_peak("risc0:cuda:0", Some(20));
+        pool.raise_learned_after_shortage("risc0:cuda:0", Some(20));
+        let after = pool.slot_commit_peak("risc0:cuda:0", Some(20));
+        assert!(
+            after > before || before == crate::memory::max_admissible_budget(total),
+            "a shortage at po2 20 lowered the charge from {before} to {after}"
+        );
+    }
+
+    /// A worker that died while the host was out of memory raises its card's figure only when the
+    /// proof went over what it was charged: a shortage from elsewhere leaves the figure alone (it
+    /// only ever rises, so each such raise would stay for good), as the out-of-memory error path does.
+    #[test]
+    fn a_shortage_from_outside_does_not_raise_the_cards_figure() {
+        let src = include_str!("dispatcher.rs");
+        let src = &src[..src
+            .find("fn a_shortage_from_outside_does_not_raise_the_cards_figure")
+            .unwrap()];
+        let raise = "self.raise_learned_after_shortage(key, po2);";
+        let calls: Vec<usize> = src.match_indices(raise).map(|(i, _)| i).collect();
+        assert_eq!(calls.len(), 2, "one raise per shortage path");
+        for at in calls {
+            let before = &src[..at];
+            let gate = before.rfind("if !outside {").expect("each raise is gated");
+            assert!(
+                !before[gate..].contains('}'),
+                "the raise at byte {at} is not inside `if !outside`"
+            );
+        }
     }
 
     /// A job is started only on a slot where its estimate ends by its cutoff; with no estimate, or
