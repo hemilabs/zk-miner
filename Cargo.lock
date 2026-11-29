@@ -10653,6 +10653,7 @@ dependencies = [
  "chrono",
  "dirs 6.0.0",
  "hex",
+ "libc",
  "serde",
  "thiserror 2.0.18",
  "toml",

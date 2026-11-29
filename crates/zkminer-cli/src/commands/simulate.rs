@@ -1681,7 +1681,7 @@ pub async fn run(config_path: Option<&Path>, opts: SimulateOptions) -> Result<()
     super::run::protect_secrets(&config);
     // No key is read (the client signs with a throwaway one), so none must reach a worker either.
     if config.wallet.key_source == "env" {
-        std::env::remove_var(&config.wallet.key_env_var);
+        zkminer_config::wallet::scrub_env_var(&config.wallet.key_env_var);
     }
     let root = cache_root(&opts.cache_dir)?;
     // An ELF cache of its own, like watch-only's: pruning the shared one could cost a miner on this

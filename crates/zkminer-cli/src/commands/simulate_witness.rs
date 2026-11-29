@@ -1469,7 +1469,7 @@ fn prepare(config_path: Option<&Path>, opts: &WitnessSimOptions) -> Result<Prepa
     }
     if config.wallet.key_source == "env" {
         // No key is used; none must reach a sandbox either.
-        std::env::remove_var(&config.wallet.key_env_var);
+        zkminer_config::wallet::scrub_env_var(&config.wallet.key_env_var);
     }
     let file = DescriptorFile::load(&opts.descriptor)?;
     let descriptor = file.descriptor();

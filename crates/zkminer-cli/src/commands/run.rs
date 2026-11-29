@@ -4075,7 +4075,7 @@ pub async fn run(
                     // No key is read, so `load_signer` does not scrub its variable: do it here, so
                     // no worker (whatever the variable is named) inherits it.
                     if config.wallet.key_source == "env" {
-                        std::env::remove_var(&config.wallet.key_env_var);
+                        zkminer_config::wallet::scrub_env_var(&config.wallet.key_env_var);
                     }
                     a
                 }
