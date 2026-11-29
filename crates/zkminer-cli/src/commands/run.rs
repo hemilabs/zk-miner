@@ -1443,12 +1443,14 @@ struct Measured {
     /// off-Linux, portable executor) or an unmeasurable verdict. Read at the claim gate and threaded
     /// into the prove reservation (finding RH2).
     peak_host_bytes: u64,
-    /// For a WALL-CLOCK-TIMEOUT unmeasurable verdict — the ONLY strike-out that is plausibly caused by
-    /// transient host load rather than the program itself — the instant after which the entry is
-    /// dropped and the pair re-measured. `None` for everything else: a real measurement, AND every
-    /// submitter-REACHABLE / deterministic infeasible verdict (cycle-cap trip, image-id/vkey mismatch,
-    /// over-cap payload, guest panic/trap, ELF-fetch failure/timeout), which stays permanent because a
-    /// retry TTL on a submitter-craftable failure reopens a perpetual re-measurement DoS. This is the
+    /// For a WALL-CLOCK-TIMEOUT unmeasurable verdict — a strike-out plausibly caused by transient host
+    /// load rather than the program itself — the instant after which the entry is dropped and the
+    /// pair re-measured; and for a miner's ELF-fetch strike-out, which a storage outage causes too and
+    /// whose re-fetches its program's no-source mark bounds (`strike_out_fetch_failure`). `None` for
+    /// everything else: a real measurement, AND every other submitter-REACHABLE / deterministic
+    /// infeasible verdict (cycle-cap trip, image-id/vkey mismatch, over-cap payload, guest
+    /// panic/trap), which stays permanent because a retry TTL on a submitter-craftable failure reopens
+    /// a perpetual re-measurement DoS. This is the
     /// UNMEASURABLE TTL (finding: UNMEASURABLE had no TTL), scoped down after review to the one
     /// non-submitter-controllable case. A real measurement whose worker reported no journal expires
     /// too (`MEASURED_NO_JOURNAL_TTL`), so its journal-bound jobs are re-measured rather than wait on
@@ -1836,10 +1838,48 @@ fn insert_measurement(
     );
 }
 
+/// Record the ELF-fetch strike-out of `program_id`'s `input_hash` at each of the sizes still to be
+/// measured (`missing`). Permanent for the watch-only inspector (`paces_claims` false), as other
+/// verdicts the submitter can cause. For a miner, for `UNMEASURABLE_RETRY_TTL`: its program is also
+/// marked as having no ELF source (`mark_program_no_elf_source`, 10 min), which keeps every input of
+/// it from being fetched meanwhile, so a host that withholds its ELF still costs about three fetches
+/// per program per ten minutes, as before. Made permanent per input, a short outage of a new
+/// program's storage (one no cached ELF covers yet) ruled out every input measured during it for the
+/// life of the process.
+fn strike_out_fetch_failure(
+    measured: &MeasuredCache,
+    measure_strikes: &MeasureStrikes,
+    backend: &str,
+    missing: &[u8],
+    program_id: alloy::primitives::B256,
+    input_hash: alloy::primitives::B256,
+    paces_claims: bool,
+) {
+    for &p in missing {
+        if paces_claims {
+            insert_unmeasurable(measured, backend, p, program_id, input_hash);
+        } else {
+            insert_measured(
+                measured,
+                backend,
+                p,
+                program_id,
+                input_hash,
+                UNMEASURABLE_CYCLES,
+            );
+        }
+        clear_measure_strikes(measure_strikes, backend, p, program_id, input_hash);
+    }
+    if paces_claims {
+        mark_program_no_elf_source(program_id);
+    }
+}
+
 /// Insert a WALL-CLOCK-TIMEOUT UNMEASURABLE verdict with a retry deadline `UNMEASURABLE_RETRY_TTL`
 /// out, so a job that only timed out under transient host load is re-measured rather than blacklisted
-/// forever (the UNMEASURABLE TTL). Used ONLY for the wall-clock-timeout strike-out — every
-/// deterministic / submitter-reachable verdict uses permanent [`insert_measured`] instead. (The SP1
+/// forever (the UNMEASURABLE TTL). Used for the wall-clock-timeout strike-out and a miner's ELF-fetch
+/// strike-out (`strike_out_fetch_failure`); every other deterministic / submitter-reachable verdict
+/// uses permanent [`insert_measured`] instead. (The SP1
 /// "no registry elf_hash yet" decline is self-healing too, but via the program-keyed
 /// [`SP1_ELF_HASH_MISSING`] cooldown checked before the descriptor scan, not this (program,input) entry.)
 fn insert_unmeasurable(
@@ -15919,18 +15959,16 @@ async fn measure_cycles(
             .max()
             .unwrap_or(0)
     };
-    let strike_out_missing = || {
-        for &p in &missing {
-            insert_measured(
-                measured,
-                backend,
-                p,
-                program_id,
-                input_hash,
-                UNMEASURABLE_CYCLES,
-            );
-            clear_measure_strikes(measure_strikes, backend, p, program_id, input_hash);
-        }
+    let strike_out_fetch_failure = || {
+        strike_out_fetch_failure(
+            measured,
+            measure_strikes,
+            backend,
+            &missing,
+            program_id,
+            input_hash,
+            paces_claims,
+        )
     };
 
     // Bound the pre-claim ELF fetch by wall-clock time, like the descriptor fetch above.
@@ -15998,10 +16036,10 @@ async fn measure_cycles(
             // every tick forever, starving the measure budget and all claiming. Strike-count it per
             // (program, input) exactly like the execute-failure path below — a genuinely transient
             // failure clears on the next success, while a repeatable one is negative-cached
-            // UNMEASURABLE after MEASURE_TIMEOUT_STRIKES so it stops being re-selected. (Trade-off,
-            // identical to the execute path: a sustained >3-tick outage of a LEGITIMATE program also
-            // retires it until restart; the on-disk ELF cache means a once-fetched program never hits
-            // this, so it bites only a never-yet-cached program whose host is down during measurement.)
+            // UNMEASURABLE after MEASURE_TIMEOUT_STRIKES so it stops being re-selected: for a miner
+            // for `UNMEASURABLE_RETRY_TTL`, with the program marked meanwhile (see
+            // `strike_out_fetch_failure`), so a sustained outage of a LEGITIMATE program's storage
+            // delays its never-yet-cached inputs instead of retiring them until restart.
             let strikes = strike_missing();
             if strikes >= MEASURE_TIMEOUT_STRIKES {
                 tracing::warn!(
@@ -16011,20 +16049,14 @@ async fn measure_cycles(
                     MEASURE_TIMEOUT_STRIKES,
                     zkminer_chain::programs::sanitize_log(&format!("{e:#}"))
                 );
-                // PERMANENT: an ELF-fetch failure is submitter-REACHABLE — a hostile submitter serves a
-                // failing/withheld ELF deterministically — so a retry TTL would let it re-trigger a
-                // fresh fetch (a scarce measure-budget slot) every TTL for each of up to 100k distinct
-                // (program, input) pairs, a perpetual sizing DoS. Keep it permanent, as at HEAD. The
-                // genuinely-transient case (a legitimate program whose storage blips during its
-                // never-yet-cached measurement) is narrow — the on-disk ELF cache means a once-fetched
-                // program never hits this — and is the accepted trade-off the strike bound already made.
-                strike_out_missing();
-                // And the PROGRAM, for a while: where its ELF comes from is the program's (its
-                // registry URIs), not the input's, so every other input of it would fetch and fail
-                // three times too (seen: one program struck out every 15 s). Self-healing after the TTL.
-                if paces_claims {
-                    mark_program_no_elf_source(program_id);
-                }
+                // An ELF-fetch failure is submitter-REACHABLE (a hostile submitter serves a failing or
+                // withheld ELF deterministically), so a bare retry TTL per (program, input) would let
+                // it re-trigger a fetch for each of up to 100k pairs. The PROGRAM is marked too, for a
+                // while: where its ELF comes from is the program's (its registry URIs), not the
+                // input's, so every other input of it would fetch and fail three times too (seen: one
+                // program struck out every 15 s). With that mark bounding the fetches, the input's
+                // verdict is retried after a while too (see `strike_out_fetch_failure`).
+                strike_out_fetch_failure();
             } else {
                 tracing::debug!(
                     "measure {}: ELF fetch failed #{strikes} (< {}, may be transient): {}",
@@ -16048,14 +16080,9 @@ async fn measure_cycles(
                     MEASURE_FETCH_BUDGET.as_secs(),
                     MEASURE_TIMEOUT_STRIKES
                 );
-                // PERMANENT: an ELF-fetch wall-clock timeout is likewise submitter-REACHABLE (a
-                // deliberately stalling ELF host), so a retry TTL would reopen the same per-pair
-                // re-fetch DoS. Keep it permanent, as at HEAD (see the fetch-failure arm above).
-                strike_out_missing();
-                // The program too, for a while (see the fetch-failure arm above).
-                if paces_claims {
-                    mark_program_no_elf_source(program_id);
-                }
+                // Likewise submitter-REACHABLE (a deliberately stalling ELF host): as the fetch-failure
+                // arm above.
+                strike_out_fetch_failure();
             } else {
                 tracing::debug!(
                     "measure {}: ELF fetch exceeded the {}s budget #{strikes} (< {}) — a later tick \
@@ -21914,6 +21941,28 @@ mod r2_sizing_tests {
     /// RP1 regression: a registrant flips its program's `elf_hash` once and keeps serving the old
     /// bytes. Before, every measure fetch was a free back-off for the life of the process; now the
     /// (program, input) strikes out by the fifth fetch (two free answers, then three strikes).
+    /// An ELF fetch that struck out: a miner retries the input after `UNMEASURABLE_RETRY_TTL`, with
+    /// the program held off meanwhile; the watch-only inspector keeps the verdict.
+    #[test]
+    fn a_miners_fetch_strike_out_is_retried_and_holds_the_program_off() {
+        let (measured, _) = fresh();
+        let strikes: MeasureStrikes = Default::default();
+        let (prog, input) = (keccak256(b"fetch-outage"), keccak256(b"fetch-outage-in"));
+        strike_out_fetch_failure(&measured, &strikes, "risc0", &[R0], prog, input, true);
+        let key = (backend_tag("risc0"), R0, prog, input);
+        let entry = measured.lock().unwrap()[&key].clone();
+        assert_eq!(entry.cycles, UNMEASURABLE_CYCLES);
+        assert!(entry.retry_after.is_some(), "retried after a while");
+        assert!(program_has_no_elf_source(prog), "its other inputs wait");
+
+        let (measured, _) = fresh();
+        let prog = keccak256(b"fetch-outage-watch");
+        strike_out_fetch_failure(&measured, &strikes, "risc0", &[R0], prog, input, false);
+        let key = (backend_tag("risc0"), R0, prog, input);
+        assert!(measured.lock().unwrap()[&key].retry_after.is_none());
+        assert!(!program_has_no_elf_source(prog));
+    }
+
     #[test]
     fn a_flip_with_the_old_bytes_still_served_strikes_out_by_the_fifth_fetch() {
         use zkminer_chain::programs::ElfHashMismatch;
@@ -22293,8 +22342,8 @@ mod r2_sizing_tests {
     }
 
     // UNMEASURABLE TTL: a wall-clock-timeout verdict is dropped and re-measured after its TTL; every
-    // deterministic / submitter-reachable one (cap trip / mismatch / over-cap / guest panic / ELF
-    // fetch) is permanent.
+    // deterministic / submitter-reachable one (cap trip / mismatch / over-cap / guest panic) is
+    // permanent. (A miner's ELF-fetch strike-out expires too; see `strike_out_fetch_failure`.)
     #[test]
     fn a_nondeterministic_unmeasurable_expires_a_deterministic_one_is_permanent() {
         let (measured, desc_input) = fresh();
