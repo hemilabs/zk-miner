@@ -2499,7 +2499,7 @@ fn gpu_vram_bytes(
     if gpu_tag == "intel" {
         // Windows has no xe query: the size comes from the adapter's driver key (discovery).
         if cfg!(windows) {
-            return crate::discovery::intel_vram_bytes(idx);
+            return crate::discovery::intel_vram_bytes(pci_bus_id?);
         }
         // The driver's own count of the card's device memory (sysfs has none), from xe or i915:
         // see `discovery::intel_vram`.

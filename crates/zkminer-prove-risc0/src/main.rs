@@ -40,6 +40,8 @@ include!(concat!(env!("OUT_DIR"), "/methods.rs"));
 
 #[cfg(all(feature = "rocm", windows))]
 mod hip;
+#[cfg(feature = "intel")]
+mod ze;
 
 const WORKER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -291,6 +293,14 @@ fn main() {
     #[cfg(all(feature = "rocm", windows))]
     if std::env::args().any(|a| a == "--list-hip-devices") {
         hip::print_devices();
+        return;
+    }
+
+    // The Level Zero devices, for the host's GPU discovery: which index `ZE_AFFINITY_MASK` gives
+    // each card (an integrated GPU takes one too).
+    #[cfg(feature = "intel")]
+    if std::env::args().any(|a| a == "--list-ze-devices") {
+        ze::print_devices();
         return;
     }
 
