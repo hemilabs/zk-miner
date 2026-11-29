@@ -547,7 +547,9 @@ pub(crate) struct WitnessRuntime {
     brain: Mutex<Option<BrainLink>>,
     sim_slots: Arc<tokio::sync::Semaphore>,
     classify_slots: Arc<tokio::sync::Semaphore>,
-    proving_timeout: Duration,
+    /// The per-attempt proving cap in seconds: the startup value, then the brain's each pass
+    /// (`note_proving_timeout`), which reads the Settings screen's. Read through `proving_timeout`.
+    proving_timeout_secs: AtomicU64,
     keccak_po2: u8,
     scan_complete: AtomicBool,
     /// Jobs a one-off notice was logged for (not admitted, needs claim_predicate_jobs).
@@ -713,7 +715,7 @@ impl WitnessRuntime {
             brain: Mutex::new(None),
             sim_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SIMULATIONS)),
             classify_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CLASSIFICATIONS)),
-            proving_timeout,
+            proving_timeout_secs: AtomicU64::new(proving_timeout.as_secs()),
             keccak_po2,
             scan_complete: AtomicBool::new(false),
             noticed: Mutex::new(HashSet::new()),
@@ -1115,6 +1117,18 @@ impl WitnessRuntime {
     /// The brain's view of the cards this tick: inline jobs still needing a card, the concurrency
     /// cap, and the cards (benchmark device ids) inline jobs are proving on. A witness lock is taken
     /// only while a card is free for it (see [`card_room`] and [`take_card`]).
+    /// The per-attempt proving cap the brain uses this pass (the Settings screen can change it while
+    /// the miner runs): what a witness job is sized against and proven under from now on. A proof
+    /// already running keeps the cap it started with, as an inline one does.
+    pub(crate) fn note_proving_timeout(&self, timeout: Duration) {
+        self.proving_timeout_secs.store(timeout.as_secs(), Ordering::Relaxed);
+    }
+
+    /// The per-attempt proving cap now (see `proving_timeout_secs`).
+    fn proving_timeout(&self) -> Duration {
+        Duration::from_secs(self.proving_timeout_secs.load(Ordering::Relaxed))
+    }
+
     pub(crate) fn note_cards(&self, inline_needing: usize, max_concurrent: usize, busy: Vec<String>) {
         *lock(&self.busy_cards) = busy;
         *lock(&self.cards) = Some((inline_needing, max_concurrent));
@@ -1595,7 +1609,7 @@ impl WitnessRuntime {
             execute_binary: serving.execute_binary.clone(),
             host_maxima: zkminer_witness_host::pipeline::host_maxima(
                 w,
-                w.max_guest_cycles.unwrap_or_else(|| plan.max_guest_cycles(self.proving_timeout.as_secs())),
+                w.max_guest_cycles.unwrap_or_else(|| plan.max_guest_cycles(self.proving_timeout().as_secs())),
             ),
             po2s,
             // Any of its cards may prove the job: over the cap at one is a skip.
@@ -2076,7 +2090,7 @@ impl WitnessRuntime {
             }
             // The proving time: every attempt inside the watchdog, and the margin before D, on the
             // cards this job fits (the dispatcher sends it to no other when it is proven).
-            let timeout = self.proving_timeout.as_secs();
+            let timeout = self.proving_timeout().as_secs();
             let (plan, fits) = plan.for_job(cycles, c.execute_secs_per_po2, timeout, |need| {
                 let (fulfil, attempt) = (run::DEADLINE_FULFILL_MARGIN_SECS, run::MIN_ATTEMPT_BUDGET_SECS);
                 deadline_fits(rec.fulfillment_timeout, need, fulfil, attempt)
@@ -2867,7 +2881,7 @@ impl WitnessRuntime {
             // estimate: a watchdog kill costs a witness lock its proof. The claim gate admitted the
             // lock only if its realistic estimate (the CPU wrap included) fits this cap; the deadline
             // budget (`abort_at`) still bounds every attempt.
-            let timeout = self.proving_timeout;
+            let timeout = self.proving_timeout();
             // The cards it fits in the time left, fastest first: the dispatcher sends it to no other
             // (none fits: any card, as before).
             let fits: Vec<String> = {
@@ -3064,15 +3078,15 @@ impl WitnessRuntime {
         let (plan, _) = self.prove_plan(&[po2]).await.for_job(
             dv.cycles,
             execute_secs,
-            self.proving_timeout.as_secs(),
+            self.proving_timeout().as_secs(),
             |need| budget.is_none_or(|b| need <= b),
         );
         let need = estimate_prove_secs(dv.cycles, &plan, execute_secs);
-        if !watchdog_admits(need, self.proving_timeout.as_secs()) {
+        if !watchdog_admits(need, self.proving_timeout().as_secs()) {
             bail!(
                 "the diverged execution ({} cycles, ~{need} s) does not fit the {} s proving timeout",
                 dv.cycles,
-                self.proving_timeout.as_secs()
+                self.proving_timeout().as_secs()
             );
         }
         if run::deadline_proof_budget(self.proving_cutoff(l)).is_some_and(|b| b.as_secs() < need) {

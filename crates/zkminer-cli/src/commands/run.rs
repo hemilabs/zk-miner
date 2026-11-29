@@ -8834,6 +8834,10 @@ async fn miner_brain(
                 .proving_timeout_secs
                 .max(60),
         );
+        // The witness runtime sizes and proves its jobs under the same cap.
+        if let Some(w) = &witness_rt {
+            w.note_proving_timeout(proving_timeout);
+        }
         // Raised: the jobs set aside as too long for the old cap are looked at again now, not when
         // their set-aside runs out half an hour later.
         if proving_timeout > previous_timeout {
