@@ -7170,13 +7170,28 @@ impl WorkerPool {
             .workers
             .get(key)
             .ok_or_else(|| anyhow::anyhow!("No worker registered for '{key}'"))?;
-        let mut slot = entry.slot.lock().unwrap_or_else(|e| {
-            tracing::warn!(
-                "worker slot {key} was poisoned by an earlier panic; recovering it rather \
-                 than retiring the slot"
-            );
-            e.into_inner()
-        });
+        // Inside a claimed proof (`ensure_warmed`), bounded like the proof's own take of the slot: a
+        // cycle measurement on a prove slot holds it for up to two minutes without the card guard.
+        let give_up_at = abort_at.map(|at| at.checked_sub(MIN_ABORT_START_BUDGET).unwrap_or(at));
+        let mut slot = Self::lock_slot_bounded(entry, key, give_up_at, "warm-up")?;
+        // And what is left after the waits for the card and the slot, not what was left before.
+        let timeout = match give_up_at {
+            None => timeout,
+            Some(at) => match at.checked_duration_since(Instant::now()) {
+                Some(left) if !left.is_zero() => left.min(timeout),
+                _ => {
+                    return Err(anyhow::Error::new(
+                        zkminer_prover_protocol::types::ProofDeadlineReached {
+                            detail: format!(
+                                "{key} has not warmed up, and too little of the job's time is \
+                                 left for it"
+                            ),
+                            before_start: true,
+                        },
+                    ))
+                }
+            },
+        };
 
         // Building SP1's stripped circuit reads the full one, as much host memory as a proof's
         // wrap, so it is charged like one. No GPU work: no per-card guard or VRAM budget.
@@ -14503,6 +14518,18 @@ impl WorkerPool {
             }
         }
 
+        // A dead slot that cannot run now (retired, declined, or inside its respawn backoff; a
+        // single slot's shortcut dispatches even to one) fails in `ensure_alive` without starting
+        // anything. It fails there now, before host admission recycles other backends' idle workers
+        // or preempts a measurement for a proof that would not start: as `check_vram_budget`
+        // gives such a slot no room on the card.
+        // (Not the spawn below: for such a slot it starts nothing, and it returns the reason.)
+        if slot.handle.is_none() && !Self::slot_dispatchable(&slot) {
+            if let Err(cannot_run) = self.ensure_alive(&mut slot, entry) {
+                return Err(cannot_run);
+            }
+        }
+
         // Host memory admission, taken AFTER the slot guard so a contender blocked on the mutex is
         // not holding a reservation for a slot it cannot use. Taken earlier, every waiter
         // over-charged the ledger by a whole proof, which then refused legitimate proofs on other,
@@ -21542,6 +21569,42 @@ mod tests {
                 .is_some(),
             "the bounded wait must surface ProofDeadlineReached, not block or a different error"
         );
+    }
+
+    /// A warm-up inside a claimed proof (`ensure_warmed`, an Intel card that is not warmed yet)
+    /// takes the slot as boundedly as the proof itself: a measurement holding it no longer parks the
+    /// claimed job past its release margin.
+    #[test]
+    fn a_warm_up_inside_a_proof_gives_up_on_a_held_slot_at_the_deadline() {
+        let pool = pool_with_keys(&["risc0:cuda:0"]);
+        let entry = pool.workers.get("risc0:cuda:0").expect("entry present");
+        // Hold the slot, as a measurement would.
+        let _held = entry.slot.lock().unwrap();
+        let abort_at = Instant::now() + MIN_ABORT_START_BUDGET + Duration::from_millis(300);
+        let started = Instant::now();
+        let err = pool
+            .warm_up_slot("risc0:cuda:0", WARMUP_TIMEOUT, Some(abort_at), false)
+            .expect_err("a held slot past the deadline is not waited for");
+        assert!(
+            err.downcast_ref::<zkminer_prover_protocol::types::ProofDeadlineReached>()
+                .is_some(),
+            "{err:#}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A dead slot that cannot run fails before host admission can recycle other backends' idle
+    /// workers or preempt a measurement for it (as `check_vram_budget` gives it no room).
+    #[test]
+    fn a_slot_that_cannot_run_fails_before_making_host_room() {
+        let src = include_str!("dispatcher.rs");
+        let body = src.split_once("    fn prove_on_slot(").unwrap().1;
+        let body = &body[..body.find("\n    fn ").unwrap()];
+        let early = body
+            .find("if slot.handle.is_none() && !Self::slot_dispatchable(&slot) {")
+            .expect("the early check");
+        let room = body.find(".or_else(|| self.make_host_room(").unwrap();
+        assert!(early < room);
     }
 
     #[test]
