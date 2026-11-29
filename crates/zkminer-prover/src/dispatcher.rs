@@ -5604,6 +5604,15 @@ impl WorkerPool {
                                 vram.to_string(),
                             );
                         }
+                        if backend == zkminer_prover_protocol::BACKEND_RISC0 {
+                            if let Some(v) = crate::memory::risc0_pinned_key_env(
+                                cfg!(windows),
+                                std::env::var_os(crate::memory::RISC0_PINNED_KEY_ENV).is_some(),
+                                crate::memory::mem_total_bytes(),
+                            ) {
+                                env.insert(crate::memory::RISC0_PINNED_KEY_ENV.into(), v.into());
+                            }
+                        }
                     }
                 }
             }
@@ -18874,6 +18883,21 @@ mod tests {
         assert_eq!(rocm_scratch_limit(Some(24 * gib), None), 24 * gib);
         assert_eq!(rocm_scratch_limit(None, Some(8 * gib)), 8 * gib);
         assert_eq!(rocm_scratch_limit(None, None), ROCM_SCRATCH_LIMIT_FALLBACK);
+    }
+
+    #[test]
+    fn gpu_env_gives_only_risc0_cuda_workers_the_pinned_key_switch() {
+        // SP1's CUDA worker never gets it, whatever the host.
+        let sp1 = WorkerPool::gpu_env("sp1", "cuda", None, Some(0));
+        let key = crate::memory::RISC0_PINNED_KEY_ENV;
+        assert!(!sp1.contains_key(key));
+        let risc0 = WorkerPool::gpu_env("risc0", "cuda", None, Some(0));
+        let want = crate::memory::risc0_pinned_key_env(
+            cfg!(windows),
+            std::env::var_os(key).is_some(),
+            crate::memory::mem_total_bytes(),
+        );
+        assert_eq!(risc0.get(key).map(String::as_str), want);
     }
 
     #[test]
