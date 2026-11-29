@@ -15049,7 +15049,9 @@ impl WorkerPool {
                 Ok(SlotProof::Proved(ProofOutput {
                     journal,
                     seal,
-                    duration: Duration::from_secs_f64(duration_secs),
+                    // The worker's figure: a negative or NaN one would panic `from_secs_f64`, and
+                    // a zero duration teaches nothing (`observed_rate`).
+                    duration: Duration::try_from_secs_f64(duration_secs).unwrap_or_default(),
                     cycles,
                 }))
             }

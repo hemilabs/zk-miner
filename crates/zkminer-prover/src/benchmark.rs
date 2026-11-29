@@ -2285,7 +2285,8 @@ fn benchmark_entry_to_result(entry: &zkminer_prover_protocol::BenchmarkEntry) ->
         program_name: entry.program_name.clone(),
         prover_backend: entry.prover_backend.clone(),
         cycles: entry.cycles,
-        duration: Duration::from_secs_f64(entry.duration_secs),
+        // A worker's figure: a negative or NaN one would panic `from_secs_f64`.
+        duration: Duration::try_from_secs_f64(entry.duration_secs).unwrap_or_default(),
         throughput: entry.throughput,
         weight: program.map(|p| p.weight).unwrap_or(0.0),
         precompile: program.map(|p| p.precompile).unwrap_or(false),

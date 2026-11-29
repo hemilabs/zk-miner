@@ -194,13 +194,15 @@ pub(crate) fn install_artifacts_at_medium(
         .with_context(|| format!("cannot run {} to install its artifacts", path.display()))?;
     let pid = child.id();
     let started = crate::memory::pid_starttime(pid);
-    // Its last lines, for a failure; read to the end, so it never blocks on a full pipe.
+    // Its last lines, for a failure; read to the end, so it never blocks on a full pipe: the first
+    // 16 MiB kept (as text, whatever its encoding), the rest drained.
     let tail = child.stderr.take().map(|stderr| {
         std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = std::io::BufReader::new(stderr)
-                .take(16 * 1024 * 1024)
-                .read_to_string(&mut text);
+            let mut stderr = std::io::BufReader::new(stderr);
+            let mut bytes = Vec::new();
+            let _ = (&mut stderr).take(16 * 1024 * 1024).read_to_end(&mut bytes);
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+            let text = String::from_utf8_lossy(&bytes);
             let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
             lines[lines.len().saturating_sub(4)..]
                 .iter()
@@ -242,9 +244,14 @@ pub(crate) fn install_artifacts_at_medium(
             Err(e) => break Err(format!("no answer ({e})")),
         }
     };
+    // Reaped under the watchdog: a child that hangs on its way out is ended at `timeout` like one
+    // that hangs before answering. Its stdout is closed first, so one still writing (a worker of
+    // another build, whose frames did not parse) gets a broken pipe rather than blocking on a full
+    // one that nothing reads.
+    drop(stdout);
+    let status = child.wait();
     done.store(true, Ordering::Release);
     let timed_out = watchdog.join().unwrap_or(false);
-    let status = child.wait();
     let tail = tail.and_then(|t| t.join().ok()).unwrap_or_default();
     match answer {
         Ok(summary) => {
@@ -1633,7 +1640,8 @@ impl WorkerHandle {
                     }
                     if !cancel_clone.load(Ordering::Relaxed) {
                         tracing::error!(
-                            "Handshake watchdog: worker {backend} (PID {child_pid}) did not                              respond within {HANDSHAKE_TIMEOUT:?}, killing"
+                            "Handshake watchdog: worker {backend} (PID {child_pid}) did not \
+                             respond within {HANDSHAKE_TIMEOUT:?}, killing"
                         );
                         crate::memory::terminate_if_our_worker(child_pid, Some(start));
                     }
