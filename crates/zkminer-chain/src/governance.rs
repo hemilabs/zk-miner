@@ -57,6 +57,13 @@ pub const DEFAULT_MAX_CHUNKS_PER_POLL: u32 = 8;
 pub const PER_JOB_MARKS_CAP: usize = 16_384;
 /// A cached head that has not moved for this long is re-read live (the monitor may not be running).
 const HEAD_STALL: Duration = Duration::from_secs(60);
+/// Blocks behind the scanned block each poll reads again (`poll_once`). The head comes from the
+/// job monitor's cache and the logs from whichever replica a load-balanced endpoint picks: one that
+/// has not yet seen a block answers its range with no logs, not an error, and without the overlap
+/// the scan moved past those blocks for good. A missed `BidSubmitted`, `JobCancelled` or foreign
+/// `JobClaimed` is never recovered (the views do not carry per-job marks). About six minutes of
+/// Hemi's 12-s blocks.
+pub const RESCAN_OVERLAP_BLOCKS: u64 = 32;
 /// Abort broadcast capacity; a lagging subscriber sees `RecvError::Lagged` and should re-query.
 const ABORT_CHANNEL_CAP: usize = 1024;
 /// AdapterStatus.Disabled (Types.sol: Unregistered, Active, Deprecated, Disabled).
@@ -881,6 +888,23 @@ pub struct GovernanceWatcher {
     /// `(head, when it was last seen to move or read live)` for the stalled-cache fallback.
     head_seen: Mutex<(u64, Instant)>,
     last_resync: Mutex<Instant>,
+    /// What [`RESCAN_OVERLAP_BLOCKS`] reads again: the first block the start-up read covered (no
+    /// re-read goes below it), and the logs already applied in the overlap, by `(block hash, log
+    /// index)` with their block, so each is applied once.
+    rescan: Mutex<Rescan>,
+}
+
+#[derive(Default)]
+struct Rescan {
+    floor: u64,
+    seen: HashMap<(B256, u64), u64>,
+}
+
+/// One decoded governance log: its block, and its identity where the node gave one.
+struct FetchedLog {
+    event: GovEvent,
+    block: Option<u64>,
+    key: Option<(B256, u64)>,
 }
 
 /// What one [`GovernanceWatcher::poll_once`] did.
@@ -910,6 +934,7 @@ impl GovernanceWatcher {
             cfg,
             head_seen: Mutex::new((0, now)),
             last_resync: Mutex::new(now),
+            rescan: Mutex::new(Rescan::default()),
         }
     }
 
@@ -931,7 +956,7 @@ impl GovernanceWatcher {
     }
 
     /// One bounded `eth_getLogs`, decoded, in chain order.
-    async fn fetch_range(&self, from: u64, to: u64) -> Result<Vec<(GovEvent, Option<u64>)>> {
+    async fn fetch_range(&self, from: u64, to: u64) -> Result<Vec<FetchedLog>> {
         let mut logs = self
             .client
             .provider
@@ -942,8 +967,30 @@ impl GovernanceWatcher {
         let (router, registry) = (self.client.hemi_prove, self.client.hemi_prove_registry);
         Ok(logs
             .iter()
-            .filter_map(|l| decode_governance_log(l, router, registry).map(|e| (e, l.block_number)))
+            .filter_map(|l| {
+                decode_governance_log(l, router, registry).map(|event| FetchedLog {
+                    event,
+                    block: l.block_number,
+                    key: l.block_hash.zip(l.log_index),
+                })
+            })
             .collect())
+    }
+
+    /// Whether `log`, read by a poll whose scan had reached `through`, is applied: once per
+    /// `(block hash, log index)` (the overlap reads it again; see [`RESCAN_OVERLAP_BLOCKS`]), and,
+    /// for a log the node gave no identity, only past `through`, as before the overlap.
+    fn first_sight(&self, log: &FetchedLog, through: u64) -> bool {
+        match (log.key, log.block) {
+            (Some(key), block) => self
+                .rescan
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .seen
+                .insert(key, block.unwrap_or(through))
+                .is_none(),
+            (None, block) => block.is_some_and(|b| b > through),
+        }
     }
 
     /// Read every view at `block` (each `None` a failed read).
@@ -1020,10 +1067,20 @@ impl GovernanceWatcher {
         if !snap.complete() {
             bail!("governance views at block {head} did not all read: {snap:?}");
         }
+        // History the first polls read again is not applied a second time, as live.
+        {
+            let mut rescan = self.rescan.lock().unwrap_or_else(|e| e.into_inner());
+            rescan.floor = from;
+            rescan.seen = events
+                .iter()
+                .filter_map(|l| Some((l.key?, l.block?)))
+                .filter(|(_, block)| block + RESCAN_OVERLAP_BLOCKS > head)
+                .collect();
+        }
         let mut inner = self.shared.lock();
         let mut state = GovernanceState::new(self.cfg.prover);
-        for (ev, block) in &events {
-            state.apply(ev, false, *block);
+        for log in &events {
+            state.apply(&log.event, false, log.block);
         }
         state.apply_views(&snap);
         inner.state = state;
@@ -1058,7 +1115,8 @@ impl GovernanceWatcher {
     /// One incremental poll: scan up to [`GovernanceConfig::max_chunks_per_poll`] ranges past the
     /// last scanned block, applying events live (and broadcasting their aborts), advancing per range;
     /// then, once caught up and [`GovernanceConfig::resync_interval`] has passed, re-read the views
-    /// at the scanned block. Errors leave the progress made so far.
+    /// at the scanned block. The first range also reads the [`RESCAN_OVERLAP_BLOCKS`] before it
+    /// again, applying only logs not applied yet. Errors leave the progress made so far.
     pub async fn poll_once(&self) -> Result<PollOutcome> {
         let Some(mut through) = self.shared.lock().scanned_through else {
             bail!("governance watcher polled before init");
@@ -1067,25 +1125,38 @@ impl GovernanceWatcher {
         let chunk = self.cfg.chunk_blocks.max(1);
         let mut applied = 0;
         let mut aborts = 0;
-        for _ in 0..self.cfg.max_chunks_per_poll.max(1) {
+        for i in 0..self.cfg.max_chunks_per_poll.max(1) {
             if through >= head {
                 break;
             }
-            let start = through + 1;
-            let end = start.saturating_add(chunk - 1).min(head);
+            let end = (through + 1).saturating_add(chunk - 1).min(head);
+            let start = if i == 0 {
+                let floor = self.rescan.lock().unwrap_or_else(|e| e.into_inner()).floor;
+                (through + 1)
+                    .saturating_sub(RESCAN_OVERLAP_BLOCKS)
+                    .max(floor)
+            } else {
+                through + 1
+            };
             let events = self.fetch_range(start, end).await?;
             let mut inner = self.shared.lock();
-            for (ev, block) in &events {
-                if let Some(a) = inner.state.apply(ev, true, *block) {
+            for log in events.iter().filter(|l| self.first_sight(l, through)) {
+                if let Some(a) = inner.state.apply(&log.event, true, log.block) {
                     aborts += 1;
                     // No subscriber is fine: the sticky marks still answer `abort_reason`.
                     let _ = self.shared.aborts.send(a);
                 }
+                applied += 1;
             }
-            applied += events.len();
             inner.scanned_through = Some(end);
             through = end;
         }
+        // Only the overlap's logs can be read again.
+        self.rescan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .seen
+            .retain(|_, block| *block + RESCAN_OVERLAP_BLOCKS > through);
         if through >= head {
             self.shared.lock().synced_at = Some(Instant::now());
             let due = self
