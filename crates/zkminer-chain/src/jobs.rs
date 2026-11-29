@@ -1330,9 +1330,12 @@ impl ChainClient {
                 Ok(false)
             }
             None => {
-                if let Ok((rec, _)) = self.read_job_record(job_id, None).await {
+                // The lock is gone, most likely to this very slash mining just after the wait:
+                // settle, not abort, as `grace_release_job` does — recycling a mined nonce hands
+                // the next reservation a "nonce too low".
+                if let Ok((rec, at)) = self.read_job_record(job_id, None).await {
                     if rec.prover != self.address {
-                        self.abort_nonce(nonce);
+                        self.settle_nonce(nonce, Some(at)).await;
                         return Ok(true);
                     }
                 }
