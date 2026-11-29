@@ -1,0 +1,14 @@
+# zk-miner builds SP1's portable executor on every platform, x86-64 Linux included (where SP1's own
+# default is its native x86-64 executor; Windows, macOS and ARM already build the portable one).
+#
+# SP1 reads this variable at BUILD time, in the build script of sp1-core-executor and of the two
+# runner crates, and bakes the choice into a cfg: a built binary's executor cannot be changed by its
+# runtime environment. It is a variable rather than a cargo feature because those three build scripts
+# must agree, and a feature on a build-dependency does not unify with the same crate as a normal
+# dependency under resolver v2; every build script sees the same environment.
+#
+# `force = true`: this holds even when the invoking shell sets the variable. The SP1 worker refuses to
+# start if it was built with the native executor anyway (`zkminer-prove-sp1`'s startup check), and the
+# release's sp1-gpu-server builds set the same variable (Dockerfile.build).
+[env]
+SP1_USE_PORTABLE_EXECUTOR = { value = "1", force = true }

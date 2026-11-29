@@ -11380,8 +11380,8 @@ impl WorkerPool {
     /// `reserve_host_memory` reads back — makes the committed term reflect the execute window when the
     /// server is WARM, refusing a concurrent other-backend proof that would OOM during it, while a
     /// COLD server (resident ≈ 0) collapses it to the steady estimate, so a first proof is not
-    /// over-declined. Only SP1 stages an execute beside a warm server; a 0 peak (unknown, or the
-    /// portable executor) leaves the estimate as it is.
+    /// over-declined. Only SP1 stages an execute beside a warm server; a 0 peak (unknown: an older
+    /// worker, or off Linux) leaves the estimate as it is.
     fn host_want(&self, key: &str, po2: Option<u8>, execute_peak_bytes: u64) -> u64 {
         let backend = key.split(':').next().unwrap_or(key);
         let want = self.slot_host_peak(key, po2);
@@ -14242,7 +14242,7 @@ impl WorkerPool {
         // so the prove's true transient peak is `server + execute`, which can exceed the steady prove
         // estimate; this lets `prove_on_slot` charge that spike to the host ledger so a concurrent
         // other-backend proof is not admitted into memory the execute window will consume. 0 (older
-        // path, non-SP1, or portable executor with no server-stacking) leaves the charge unchanged.
+        // path, non-SP1, or a peak the worker could not tell) leaves the charge unchanged.
         execute_peak_bytes: u64,
     ) -> Result<SlotProof> {
         // Resolve the segment size now that the card is known: a job's size on THIS slot, else the

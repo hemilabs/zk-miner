@@ -296,6 +296,7 @@ use zkminer_prover_protocol::{
 
 mod bundled_server;
 mod confinement;
+mod executor_build;
 #[cfg(target_os = "linux")]
 mod runner;
 mod warmup;
@@ -691,8 +692,11 @@ fn build_prover(
 ///
 /// An error means no guest may run: the caller answers the command with it.
 fn confine_worker(keep_server: bool) -> Result<(), String> {
+    // SP1's native executor runs guests in a runner it unpacks and makes executable, which a confined
+    // worker may not do, so the runner is put in place first (`runner`). The portable executor, which
+    // zk-miner builds (`executor_build`), runs them in this process and has no runner.
     #[cfg(target_os = "linux")]
-    if !confinement::is_confined() {
+    if sp1_core_executor::USES_NATIVE_X86_EXECUTOR && !confinement::is_confined() {
         let started = Instant::now();
         let path = runner::place_executor_runner(&std::env::temp_dir())?;
         tracing::info!(
@@ -1556,6 +1560,11 @@ fn sp1_usability() -> Result<(), String> {
             server.display()
         ));
     }
+    // A server built with SP1's native executor would run the guest of every proof with it
+    // (`executor_build`). Nothing repairs that: the SDK replaces a server only of another version,
+    // and the one this release ships was installed above if it could be.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    executor_build::check_server(&server)?;
     // Decline ONLY on an UNREPAIRABLE failure. Being stricter than this disables hosts
     // the SDK can fix by itself.
     //
@@ -2366,23 +2375,30 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 // Deliberately not a new HelloAck field: the codec is bincode, which is
                 // not self-describing, so adding one is a wire break between a new host
                 // and an older worker. This uses existing protocol surface.
-                // A measure-only worker never proves (it sizes on the CPU executor), so the GPU
-                // usability probe is irrelevant and must not gate — or forkserver-probe from — its
-                // handshake. A normal (proving) worker is still gated by the probe.
-                if !sp1_measure_only() {
-                    if let Err(reason) = sp1_usability() {
-                        tracing::error!(
-                            "SP1 is NOT usable on this host, so this worker will not \
-                             advertise it: {reason}"
-                        );
-                        let resp = WorkerResponse::Error {
-                            request_id: 0,
-                            kind: ErrorKind::ResourceExhausted,
-                            message: format!("sp1 unavailable on this host: {reason}"),
-                        };
-                        write_message(&mut stdout, &resp)?;
-                        return Ok(());
+                // Every worker runs guests, so every worker must have been built with the executor
+                // zk-miner runs (`executor_build`). A measure-only worker never proves (it sizes on
+                // the CPU executor), so the GPU usability probe is irrelevant and must not gate — or
+                // forkserver-probe from — its handshake. A normal (proving) worker is still gated by
+                // the probe.
+                let usable = executor_build::check_worker().and_then(|()| {
+                    if sp1_measure_only() {
+                        Ok(())
+                    } else {
+                        sp1_usability()
                     }
+                });
+                if let Err(reason) = usable {
+                    tracing::error!(
+                        "SP1 is NOT usable on this host, so this worker will not \
+                         advertise it: {reason}"
+                    );
+                    let resp = WorkerResponse::Error {
+                        request_id: 0,
+                        kind: ErrorKind::ResourceExhausted,
+                        message: format!("sp1 unavailable on this host: {reason}"),
+                    };
+                    write_message(&mut stdout, &resp)?;
+                    return Ok(());
                 }
                 let resp = WorkerResponse::HelloAck {
                     protocol_version: PROTOCOL_VERSION,
@@ -3085,41 +3101,73 @@ fn sp1_executor_child_rss_kb(our_pid: u32) -> u64 {
             continue;
         }
         if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmRSS:") {
-                    if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok())
-                    {
-                        sum = sum.saturating_add(kb);
-                    }
-                    break;
-                }
-            }
+            sum = sum.saturating_add(vmrss_kb(&status).unwrap_or(0));
         }
     }
     sum
 }
 
-/// Run `f` while a background thread samples the peak resident footprint of the SP1 executor child
-/// (see `sp1_executor_child_rss_kb`), and return `(f's result, peak_host_bytes)`. The host reserves
-/// this peak PLUS the warm `sp1-gpu-server`'s resident before claiming, so a guest whose execute is
-/// too heavy to prove beside the server is declined at claim time rather than OOM-ing the box at prove
-/// time (finding H1). Off-Linux / portable executor: no child, returns 0 = "unknown, do not gate".
+/// The `VmRSS` line of a `/proc/<pid>/status`, in KiB.
+#[cfg(target_os = "linux")]
+fn vmrss_kb(status: &str) -> Option<u64> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|kb| kb.parse().ok())
+}
+
+/// This worker's own resident set in KiB (0 when it cannot be read: then only the runner child's
+/// counts, as before).
+#[cfg(target_os = "linux")]
+fn own_rss_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| vmrss_kb(&status))
+        .unwrap_or(0)
+}
+
+/// Hands the heap's free memory back to the system (glibc keeps what a guest freed, and the next
+/// guest's growth would then not show in the resident set: `with_peak_rss_sampling`).
+#[cfg(target_os = "linux")]
+fn release_free_heap() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: `malloc_trim` takes the allocator's own locks; it only returns free pages.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+/// Run `f` while a background thread samples the peak resident footprint of the guest, and return
+/// `(f's result, peak_host_bytes)`. The host reserves this peak PLUS the warm `sp1-gpu-server`'s
+/// resident before claiming, so a guest whose execute is too heavy to prove beside the server is
+/// declined at claim time rather than OOM-ing the box at prove time (finding H1). Off-Linux: returns 0
+/// = "unknown, do not gate".
+///
+/// Where the guest runs depends on SP1's executor: the portable one (what zk-miner builds:
+/// `executor_build`) runs it in this process, and the native one in a runner child
+/// (`sp1_executor_child_rss_kb`). The footprint is the larger of the child's resident set and what
+/// this process's grew by while `f` ran.
 #[cfg(target_os = "linux")]
 fn with_peak_rss_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
     let our_pid = std::process::id();
+    release_free_heap();
+    let baseline_kb = own_rss_kb();
+    let sample =
+        move || sp1_executor_child_rss_kb(our_pid).max(own_rss_kb().saturating_sub(baseline_kb));
     let peak_kb = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let sampler = {
         let (peak_kb, stop) = (peak_kb.clone(), stop.clone());
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                peak_kb.fetch_max(sp1_executor_child_rss_kb(our_pid), Ordering::Relaxed);
+                peak_kb.fetch_max(sample(), Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(50));
             }
-            // One final sample after the stop flag, to catch a peak reached just before the child exits.
-            peak_kb.fetch_max(sp1_executor_child_rss_kb(our_pid), Ordering::Relaxed);
+            // One final sample after the stop flag, to catch a peak reached just before `f` returns.
+            peak_kb.fetch_max(sample(), Ordering::Relaxed);
         })
     };
     // Stop + join via Drop, so a PANIC out of `f` (hostile ELFs panic SP1's parser/executor, which the
@@ -3150,6 +3198,8 @@ fn with_peak_rss_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
     if let Some(h) = guard.handle.take() {
         let _ = h.join();
     }
+    // What the guest freed, back to the system rather than kept by an idle worker.
+    release_free_heap();
     (out, peak_kb.load(Ordering::Relaxed).saturating_mul(1024))
 }
 
@@ -5482,6 +5532,52 @@ mod shm_reaper_tests {
         assert!(!is_sp1_executor_runner_comm("sp1-gpu-server"));
         assert!(!is_sp1_executor_runner_comm("zkminer-prove-s"));
         assert!(!is_sp1_executor_runner_comm(""));
+    }
+
+    /// SP1's portable executor runs the guest in the worker: the peak counts what the worker's own
+    /// resident set grows by, also when an earlier guest's memory was freed (and kept by the heap)
+    /// just before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_peak_counts_memory_the_worker_itself_takes() {
+        // In a process of its own: the resident set is the whole process's, and the tests running
+        // beside this one take and free memory too.
+        const CHILD: &str = "ZKMINER_TEST_PEAK_RSS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "shm_reaper_tests::the_peak_counts_memory_the_worker_itself_takes";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        const MIB: u64 = 1 << 20;
+        let guest = || {
+            // Touched in 1 MiB pieces, as a guest's pages are, and held for a few samples.
+            let pieces: Vec<Vec<u8>> = (0..256).map(|i| vec![i as u8 | 1; 1 << 20]).collect();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            pieces.iter().map(|p| p[0] as u64).sum::<u64>()
+        };
+        // Three times: from the second on, the heap holds what the run before freed.
+        for run in 0..3 {
+            let (_, peak) = super::with_peak_rss_sampling(guest);
+            assert!(peak >= 200 * MIB, "run {run}: peak {} MiB", peak / MIB);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reads_vmrss_from_a_status_file() {
+        let status = "Name:\tzkminer\nVmPeak:\t  999 kB\nVmRSS:\t   12345 kB\nRssAnon:\t 1 kB\n";
+        assert_eq!(super::vmrss_kb(status), Some(12345));
+        assert_eq!(super::vmrss_kb("Name:\tx\n"), None);
     }
 }
 
