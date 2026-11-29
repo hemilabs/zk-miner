@@ -10885,8 +10885,21 @@ async fn miner_brain(
             // on every attempt and released at a penalty, however long its window: the deadline gates
             // only compare to the window. Skip it (not evict: a raised `proving_timeout` heals it).
             if let Some(cycles) = measured_for_job {
-                if slowest_eligible > 0.0 {
-                    let est_secs = (cycles as f64 / slowest_eligible) * deadline_safety_margin
+                // On the cards it may be sent to; when none finishes inside the window (a busy queue
+                // shortened it), sizing fell back to every card, and judging the attempt on the slowest
+                // of those set aside a job a free fast card proves in time. It is too long for the
+                // timeout only if no card fits it then.
+                let gate_rate = if eligible_rows.is_empty() {
+                    genuine_rows
+                        .iter()
+                        .map(|(_, r)| *r)
+                        .filter(|r| r.is_finite() && *r > 0.0)
+                        .fold(0.0, f64::max)
+                } else {
+                    slowest_eligible
+                };
+                if gate_rate > 0.0 {
+                    let est_secs = (cycles as f64 / gate_rate) * deadline_safety_margin
                         + backend_opt.map(fixed_proving_allowance_secs).unwrap_or(0) as f64
                         + execute_allowance as f64;
                     if est_secs >= proving_timeout.as_secs_f64() {
@@ -10896,9 +10909,8 @@ async fn miner_brain(
                             short_id(jid),
                             proving_timeout.as_secs()
                         );
-                        // Deterministic for this (program, input) — an unmeasurable guest lands here
-                        // too — so set the job aside rather than let it hold a slot of the per-tick
-                        // candidate cut on every tick.
+                        // Deterministic for this (program, input) on these cards, so set the job aside
+                        // rather than let it hold a slot of the per-tick candidate cut on every tick.
                         set_job_aside(jid, UNMEASURABLE_RETRY_TTL, TOO_LONG_FOR_PROVING_TIMEOUT);
                         declines.note(jid, TOO_LONG_FOR_PROVING_TIMEOUT);
                         continue;
