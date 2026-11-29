@@ -1101,6 +1101,8 @@ fn near_hop_finding(
     match supported {
         Ok(()) => None,
         Err(_) if private_network => None,
+        // Windows' reason already says what is refused: not twice.
+        Err(why) if why.contains("refuses every requester connection") => Some((Level::Warn, why)),
         Err(why) => Some((
             Level::Warn,
             format!(
@@ -1590,9 +1592,16 @@ mod tests {
             "{detail}"
         );
         assert!(detail.ends_with(": why"), "{detail}");
-        // This host's own answer: Windows cannot run public mode.
+        // This host's own answer: Windows cannot run public mode, said once.
         let here = near_hop_finding(false, zkminer_chain::programs::near_hop_supported());
         assert_eq!(here.is_some(), cfg!(windows));
+        if let Some((_, detail)) = here {
+            assert_eq!(
+                detail.matches("refuses every requester connection").count(),
+                1,
+                "{detail}"
+            );
+        }
     }
 
     #[test]
