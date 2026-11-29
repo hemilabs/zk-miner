@@ -66,6 +66,16 @@ fn load_from_file(path: Option<&str>) -> Result<PrivateKeySigner> {
             );
         }
     }
+    // The same check on Windows, where only `generate` and `import` read the ACL: a key file whose
+    // ACL lets other users read it (or inherits a folder's that does) loaded without a word.
+    #[cfg(windows)]
+    if let Some(problems) = windows_key_acl_problems(std::path::Path::new(path)) {
+        tracing::warn!(
+            "Key file {path} is not private to this user ({}). Fix with, as its owner or an \
+             administrator: icacls \"{path}\" /inheritance:r /grant:r \"%USERNAME%\":F SYSTEM:F",
+            problems.join("; "),
+        );
+    }
 
     let content = Zeroizing::new(
         std::fs::read_to_string(path)
@@ -239,6 +249,16 @@ fn check_private(path: &std::path::Path) -> Result<()> {
     #[cfg(not(any(unix, windows)))]
     let _ = path;
     Ok(())
+}
+
+/// Windows: what makes the key file at `path` not private to this user (`key_acl_problems`), or
+/// `None` when nothing does or its ACL cannot be read (reading the key then reports the error).
+#[cfg(windows)]
+fn windows_key_acl_problems(path: &std::path::Path) -> Option<Vec<String>> {
+    let user = current_user_sid().ok()?;
+    let sddl = win_security::sddl(path, win_security::OWNER | win_security::DACL).ok()?;
+    let problems = key_acl_problems(&sddl, &user, &win_security::resolve_alias);
+    (!problems.is_empty()).then_some(problems)
 }
 
 /// Windows: the owner of the file at `path`, as a SID string, for a report.
@@ -1056,6 +1076,39 @@ mod tests {
             .to_string();
         assert!(e.contains("inherits"), "{e}");
         assert_eq!(file_owner_sid(&everyone).as_deref(), Some(user.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// At load, as at `generate`/`import`: a key file others may open is named (the load warns and
+    /// goes on, as a unix mode does), and a private one is not.
+    #[cfg(windows)]
+    #[test]
+    fn a_loaded_key_file_others_can_open_is_named() {
+        let dir = temp_dir("keyacl-load");
+        let user = current_user_sid().unwrap();
+        let everyone = dir.join("everyone");
+        let private = dir.join("private");
+        for (path, sddl) in [
+            (
+                &everyone,
+                format!("O:{user}D:P(A;;FA;;;{user})(A;;FR;;;WD)"),
+            ),
+            (&private, format!("O:{user}D:P(A;;FA;;;{user})")),
+        ] {
+            use std::io::Write;
+            let mut f = create_with_sddl(path, &sddl).unwrap();
+            f.write_all(TEST_KEY.as_bytes()).unwrap();
+        }
+        let problems = windows_key_acl_problems(&everyone).expect("named");
+        assert!(
+            problems.iter().any(|p| p.contains("S-1-1-0")),
+            "{problems:?}"
+        );
+        assert_eq!(windows_key_acl_problems(&private), None);
+        assert!(
+            load_from_file(everyone.to_str()).is_ok(),
+            "a warning, not a refusal"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
