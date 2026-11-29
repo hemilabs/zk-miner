@@ -4329,7 +4329,8 @@ pub async fn run(
         s.runtime_settings.system_power_watts = config.prover.system_power_watts;
         s.runtime_settings.token_price_usd = config.prover.token_price_usd;
         s.runtime_settings.gas_cost_usd = config.prover.gas_cost_usd;
-        s.runtime_settings.proving_timeout_secs = config.prover.proving_timeout_secs();
+        // As the brain and the witness runtime take it: under 60 is 60.
+        s.runtime_settings.proving_timeout_secs = config.prover.proving_timeout_secs().max(60);
         s.runtime_settings.risc0_job_po2_config = config.prover.risc0_job_po2.clone();
         // Default TRUE: every open-market job is journal-bound, and each is claimed only when the
         // journal its (program, input) measured satisfies its binding.
