@@ -619,7 +619,11 @@ denies; Android at all. `NHA_GATEWAY` from a real dump ran live (`r6-cross/vm-r6
 
 **Open for the owner.**
 - **Windows and ICMP time exceeded** in `SYN-SENT`: measured on Windows 11, not surfaced (see
-  above); every public host is refused there and public mode is unsupported on Windows.
+  above). The far evidence there comes from an ICMP echo of each probe's hop limit (the ICMP
+  API), admitted only beside a SYN of that hop limit that got no answer (`nearhop::with_echoes`).
+  Measured on Windows 11 26300: 1.1.1.1, 8.8.8.8 and 2606:4700:4700::1111 far at 2 hops (a
+  router's Time Exceeded for the echo), the default gateway near on ports 80, 443 and a closed
+  one (an answer, or the echo answered). This evidence source wants its own review.
 - **S3's positive control**: the control connection refuses a peer that never acknowledges a
   bare FIN (every AWS S3 front end); the last probe attempt makes S3 pass when its first hops
   answer ICMP (20/20 here), but behind first hops that never send ICMP S3 is refused every time.

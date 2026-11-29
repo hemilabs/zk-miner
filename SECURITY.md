@@ -235,13 +235,18 @@ Every connection a requester can cause goes through one guard
   kernel's matching of the ICMP error to the probe (on macOS through a private `TCP_INFO`
   layout). A box that hides hops (a second NAT router behind the ISP's, a VM's NAT, a VPN, a
   userspace NAT64) moves the limit: at `near_hop_limit` 2 it then does not reach the ISP's first
-  box. Paths whose first hops send no "time exceeded" refuse every destination. **Public mode
-  is not supported on Windows:** Windows TCP does not end a connect on a router's Time Exceeded
-  (measured on Windows 11 with `TCP_FAIL_CONNECT_ON_ICMP_ERROR` / `TCP_ICMP_ERROR_INFO`: every
-  hop-limited SYN to a public host times out, though `tracert` shows the routers answer), so
-  every decision there refuses: ELF, IPFS and Arweave downloads and `artifact publish` cannot
-  work, and each is refused at once with that reason. The miner says so at start and in
-  `zkminer status`. Run public mode on Linux or macOS. Developer mode (`[dev]
+  box. Paths whose first hops send no "time exceeded" refuse every destination. **On Windows**
+  TCP does not end a connect on a router's Time Exceeded (measured on Windows 11 with
+  `TCP_FAIL_CONNECT_ON_ICMP_ERROR` / `TCP_ICMP_ERROR_INFO`: every hop-limited SYN to a public
+  host times out, though `tracert` shows the routers answer). So beside each hop-limited SYN the
+  check sends an ICMP echo of the same hop limit, to the same destination, from the same source
+  address, through the ICMP API (`IcmpSendEcho2Ex` / `Icmp6SendEcho2`: unprivileged, the kernel
+  matches the reply to the request). An echo the destination answers is an answer at its hop
+  limit (near); a router's Time Exceeded for the echo at hop limit `N` or more is far evidence
+  only where the SYN of the same hop limit got no answer, and nothing answered at that hop limit
+  or below. What this adds to the assumptions above: a router that expires the echo but forwards
+  the SYN of the same hop limit to a near destination that drops it silently, while the real
+  connection gets through. Developer mode (`[dev]
   private_network`) is no substitute on a shared market, the Hemi testnet included: it lets
   every requester reach this host's network (below). See "The near-hop probe's own limits" below and
   [docs/netguard-hardening.md](docs/netguard-hardening.md), "Near-hop rule: positive evidence".

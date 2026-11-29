@@ -82,13 +82,25 @@
 //! sender), judged by the same rule. In practice Windows TCP does not end a connect on a Time
 //! Exceeded at all (measured on Windows 11: SYNs with hop limits 1 to 5 to public IPv4 and IPv6
 //! hosts all time out, while an unprivileged `tracert` from the same host, and the ICMPv6
-//! firewall rule, show the routers do answer: the firewall is not the cause), so every probe ends
-//! in silence and every decision refuses. [`supported`] therefore reports Windows as unable to
-//! run public mode, said at start and in `zkminer status`: run public mode on Linux or macOS
-//! (`[dev] private_network` is for a local test chain only, never a shared market). Each public
-//! address is refused at once, nothing sent ([`TtlProbe`]); a local one is still probed. A new
-//! evidence source (an ICMP echo with a hop limit, say) needs its own review. There is no
-//! interface pin on Windows; the probes and the connection share the source address.
+//! firewall rule, show the routers do answer: the firewall is not the cause). So the far
+//! evidence on Windows comes from a second probe at each hop limit ([`with_echoes`]): an ICMP echo
+//! with the same hop limit, to the same destination, from the same source address, sent through
+//! the ICMP API (`IcmpSendEcho2Ex`, `Icmp6SendEcho2`; unprivileged, as `tracert` sends them),
+//! which matches the router's reply to its request. Its evidence is admitted under one more
+//! condition than a TCP probe's, because an echo is not the connection's own packet and a router
+//! may route or filter it otherwise:
+//!
+//! - an echo the destination answered is an answer at its hop limit, as a TCP probe's;
+//! - an echo's Time Exceeded at hop limit `t >= N`, from a router that is not the destination,
+//!   counts only when the TCP probe at the same hop limit, which left from the same address at
+//!   the same moment, ended in silence. Had the TCP path reached the destination within `t`
+//!   hops, that SYN would have been answered (or the connection to come would be dropped too);
+//! - then, as everywhere, nothing (TCP probe or echo) may have answered at `t` hops or fewer.
+//!
+//! What this adds to the assumptions above: a router that sends Time Exceeded for an echo and
+//! forwards the SYN of the same hop limit to a near destination that drops it silently, while
+//! the connection that follows gets through. There is no interface pin on Windows; the probes and
+//! the connection share the source address.
 //!
 //! **What it cannot help:** a probe that connects still reaches a near host (a SYN, a handshake,
 //! a reset; never data) before the refusal; a transparent proxy within the limit answers for every
@@ -134,6 +146,8 @@ pub enum ProbeOutcome {
     Icmp { kind: u8, code: u8, from: IpAddr },
     /// `EHOSTUNREACH` / `ENETUNREACH` with no matched ICMP message to say why.
     Unreachable,
+    /// The destination answered an ICMP echo of this hop limit (Windows: [`with_echoes`]).
+    Echoed,
     /// No answer within the round's time.
     TimedOut,
     /// A local failure, or anything else (what it was).
@@ -145,7 +159,10 @@ impl ProbeOutcome {
     pub fn answered(&self) -> bool {
         matches!(
             self,
-            ProbeOutcome::Connected | ProbeOutcome::Refused | ProbeOutcome::Reset
+            ProbeOutcome::Connected
+                | ProbeOutcome::Refused
+                | ProbeOutcome::Reset
+                | ProbeOutcome::Echoed
         )
     }
 
@@ -154,6 +171,7 @@ impl ProbeOutcome {
         match self {
             ProbeOutcome::Connected => "accepted a connection",
             ProbeOutcome::Refused => "refused a connection",
+            ProbeOutcome::Echoed => "answered an echo",
             _ => "reset a connection",
         }
     }
@@ -391,13 +409,6 @@ impl NearProbe for TtlProbe {
         if wait.is_zero() {
             return Err(OUT_OF_TIME.into());
         }
-        // Windows: TCP never reports the Time Exceeded the rule needs ([`supported`]), so a round
-        // to a public address could only time out and be refused as silence. Refuse it at once,
-        // with the reason, and send nothing. (A local address is still probed: it answers, near.)
-        #[cfg(windows)]
-        if crate::is_global(addr.ip()) {
-            return Err(WINDOWS_REFUSED.into());
-        }
         observe(addr, hops, extra, pin, wait)
     }
 }
@@ -457,11 +468,12 @@ pub fn supported() -> Result<(), String> {
     }
     // Windows: TCP does not end a connect on an ICMP time exceeded, with or without
     // `TCP_FAIL_CONNECT_ON_ICMP_ERROR` (measured on Windows 11 26300: SYNs with hop limits 1 to 5
-    // to public hosts, whose routers answer tracert, all time out, both families), so no probe is
-    // ever found far and every decision refuses. Said at start and in `zkminer status`.
+    // to public hosts, whose routers answer tracert, all time out, both families); the far
+    // evidence comes from ICMP echoes of the same hop limits ([`with_echoes`]), which need an ICMP
+    // handle.
     #[cfg(windows)]
     {
-        Err(WINDOWS_NO_TIME_EXCEEDED.into())
+        win::echoes_supported()
     }
     #[cfg(not(any(
         target_os = "linux",
@@ -1047,6 +1059,57 @@ fn settle(end: Option<ProbeOutcome>, icmp: &[(u8, u8, IpAddr)]) -> ProbeOutcome 
     }
 }
 
+/// What one ICMP echo of a round saw (Windows: [`with_echoes`]).
+#[cfg(any(test, windows))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Echo {
+    /// An echo reply, from this address.
+    Reply(IpAddr),
+    /// A Time Exceeded in transit (ICMP 11/0, ICMPv6 3/0), from this address.
+    Expired(IpAddr),
+    /// No reply within the round's time.
+    Silent,
+    /// Any other ICMP error, or a local failure (what it was).
+    Other(String),
+}
+
+/// The round's TCP probes (`tcp`) with what the ICMP echoes of the same hop limits saw (`echoes`),
+/// as the rule reads them (see the module doc, Windows): an echo the destination answered is an
+/// answer at its hop limit; an echo's Time Exceeded is the evidence of the TCP probe of the same
+/// hop limit only where that probe ended in silence, and from its address. Anything else an echo
+/// saw is no evidence either way.
+#[cfg(any(test, windows))]
+fn with_echoes(dst: IpAddr, mut tcp: Vec<Obs>, echoes: &[(u8, Echo)]) -> Vec<Obs> {
+    let (te, te_code) = time_exceeded(dst);
+    let mut seen = Vec::new();
+    for (ttl, echo) in echoes {
+        let probe = tcp.iter().find(|o| o.ttl == *ttl);
+        match echo {
+            Echo::Reply(from) if *from == dst => seen.push(Obs {
+                ttl: *ttl,
+                outcome: ProbeOutcome::Echoed,
+                local: probe.and_then(|o| o.local),
+            }),
+            Echo::Expired(from) => {
+                if let Some(probe) = probe.filter(|o| o.outcome == ProbeOutcome::TimedOut) {
+                    seen.push(Obs {
+                        ttl: *ttl,
+                        outcome: ProbeOutcome::Icmp {
+                            kind: te,
+                            code: te_code,
+                            from: *from,
+                        },
+                        local: probe.local,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    tcp.extend(seen);
+    tcp
+}
+
 /// Whether what the probes of a round saw so far (`None`: not yet ended) already decides it, so
 /// the round ends at once and the connection can follow its probe closely: an answer within the
 /// limit (near), or a far verdict whose every probe at or below its hop limit has ended (no later
@@ -1572,12 +1635,11 @@ fn observe(
 }
 
 /// Windows: one round as [`observe`] reads it elsewhere, from what Windows gives in place of an
-/// error queue (see the module doc): each probe sets `TCP_FAIL_CONNECT_ON_ICMP_ERROR`, so its
-/// connect ends on an ICMP error instead of retrying the SYN, and the error Windows matched to
-/// the connection is read from `TCP_ICMP_ERROR_INFO` (type, code, sender). Far only on a matched
-/// Time Exceeded, as everywhere ([`rule`]); a probe whose ICMP message never reaches TCP (every
-/// Time Exceeded on the Windows 11 hosts measured, see the module doc; or a Windows whose
-/// `WSAPoll` does not report a failed connect) times out: silence, refused.
+/// error queue (see the module doc): each TCP probe sets `TCP_FAIL_CONNECT_ON_ICMP_ERROR`, so its
+/// connect ends on an ICMP error instead of retrying the SYN, and the error Windows matched to the
+/// connection is read from `TCP_ICMP_ERROR_INFO` (type, code, sender); and an ICMP echo goes out
+/// with each, of the same hop limit and from the same address, whose Time Exceeded is the far
+/// evidence Windows TCP never reports ([`with_echoes`]). Far only by [`rule`], as everywhere.
 #[cfg(windows)]
 fn observe(
     addr: SocketAddr,
@@ -1593,6 +1655,19 @@ fn observe(
                 .map_err(|e| format!("a probe could not be sent: {e}"))?,
         );
     }
+    // The echoes leave from the address the probes left from (the pin's, or the kernel's choice
+    // for this destination), each waited for in its own thread while the probes are polled.
+    let source = pin.source.or_else(|| probes.first().map(|p| p.local.ip()));
+    let echoes: Vec<(u8, std::thread::JoinHandle<Echo>)> = probes
+        .iter()
+        .map(|p| {
+            let ttl = p.ttl;
+            (
+                ttl,
+                std::thread::spawn(move || win::echo(addr, source, ttl, wait)),
+            )
+        })
+        .collect();
     let end = Instant::now() + wait;
     loop {
         let left = end.saturating_duration_since(Instant::now());
@@ -1608,14 +1683,30 @@ fn observe(
         }
         win::poll(&mut probes, left)?;
     }
-    Ok(probes
+    let tcp: Vec<Obs> = probes
         .into_iter()
         .map(|p| Obs {
             ttl: p.ttl,
             outcome: settle(p.end, &p.icmp),
             local: Some(p.local),
         })
-        .collect())
+        .collect();
+    // Near on the probes alone: no echo can change that (an answer within the limit decides
+    // first), so the round does not wait for them; their threads end on their own.
+    if matches!(rule(addr.ip(), hops, &tcp), Verdict::Near(_)) {
+        return Ok(tcp);
+    }
+    let echoes: Vec<(u8, Echo)> = echoes
+        .into_iter()
+        .map(|(ttl, h)| {
+            (
+                ttl,
+                h.join()
+                    .unwrap_or_else(|_| Echo::Other("the echo's thread panicked".into())),
+            )
+        })
+        .collect();
+    Ok(with_echoes(addr.ip(), tcp, &echoes))
 }
 
 #[cfg(windows)]
@@ -1634,7 +1725,14 @@ mod win {
         WSAETIMEDOUT, WSAEWOULDBLOCK, WSAPOLLFD,
     };
 
-    use super::{new_socket, pin_socket, set_hops, Pin, ProbeOutcome};
+    use windows_sys::Win32::Foundation::{GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        Icmp6CreateFile, IcmpCloseHandle, IcmpCreateFile, ICMPV6_ECHO_REPLY_LH, ICMP_ECHO_REPLY,
+        IP_OPTION_INFORMATION, IP_REQ_TIMED_OUT, IP_SUCCESS, IP_TTL_EXPIRED_TRANSIT,
+    };
+    use windows_sys::Win32::Networking::WinSock::SOCKADDR_IN6;
+
+    use super::{new_socket, pin_socket, set_hops, Echo, Pin, ProbeOutcome};
 
     /// One probe of a round.
     pub(super) struct Probe {
@@ -1735,6 +1833,183 @@ mod win {
         Ok(())
     }
 
+    // The ICMP API calls (`echo`) that the crate's `windows-sys` features leave out (they take an
+    // APC routine, from `Win32_System_IO`; none is passed).
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn IcmpSendEcho2Ex(
+            icmp: HANDLE,
+            event: HANDLE,
+            apc_routine: *const core::ffi::c_void,
+            apc_context: *const core::ffi::c_void,
+            source: u32,
+            destination: u32,
+            request: *const core::ffi::c_void,
+            request_size: u16,
+            options: *const IP_OPTION_INFORMATION,
+            reply: *mut core::ffi::c_void,
+            reply_size: u32,
+            timeout_ms: u32,
+        ) -> u32;
+        fn Icmp6SendEcho2(
+            icmp: HANDLE,
+            event: HANDLE,
+            apc_routine: *const core::ffi::c_void,
+            apc_context: *const core::ffi::c_void,
+            source: *const SOCKADDR_IN6,
+            destination: *const SOCKADDR_IN6,
+            request: *const core::ffi::c_void,
+            request_size: u16,
+            options: *const IP_OPTION_INFORMATION,
+            reply: *mut core::ffi::c_void,
+            reply_size: u32,
+            timeout_ms: u32,
+        ) -> u32;
+    }
+
+    /// An ICMP handle of `addr`'s family, closed on drop.
+    struct IcmpHandle(HANDLE);
+
+    impl IcmpHandle {
+        pub(super) fn open(v6: bool) -> io::Result<Self> {
+            // SAFETY: no arguments; returns a handle or INVALID_HANDLE_VALUE.
+            let h = unsafe {
+                if v6 {
+                    Icmp6CreateFile()
+                } else {
+                    IcmpCreateFile()
+                }
+            };
+            if h == INVALID_HANDLE_VALUE || h.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(h))
+        }
+    }
+
+    impl Drop for IcmpHandle {
+        fn drop(&mut self) {
+            // SAFETY: a handle IcmpCreateFile / Icmp6CreateFile returned, closed once.
+            unsafe { IcmpCloseHandle(self.0) };
+        }
+    }
+
+    /// Whether this host can send the echoes (an ICMP handle of each family opens).
+    pub(super) fn echoes_supported() -> Result<(), String> {
+        IcmpHandle::open(false).map_err(|e| format!("IcmpCreateFile: {e}"))?;
+        // An IPv6 handle where IPv6 is off is no loss: no IPv6 probe is sent then.
+        let _ = IcmpHandle::open(true);
+        Ok(())
+    }
+
+    /// One ICMP echo to `addr`'s address with hop limit `ttl`, from `source` (the stack's choice
+    /// when `None`), waited for at most `wait`: what came back ([`super::with_echoes`]).
+    pub(super) fn echo(addr: SocketAddr, source: Option<IpAddr>, ttl: u8, wait: Duration) -> Echo {
+        let timeout = wait.as_millis().clamp(1, u32::MAX as u128) as u32;
+        let options = IP_OPTION_INFORMATION {
+            Ttl: ttl,
+            Tos: 0,
+            Flags: 0,
+            OptionsSize: 0,
+            OptionsData: std::ptr::null_mut(),
+        };
+        let request = [0u8; 8];
+        // Room for the reply, its echoed data and the IO_STATUS_BLOCK the call keeps there;
+        // 8-aligned, for the reply structures read from it.
+        let mut reply = [0u64; 64];
+        let reply_size = std::mem::size_of_val(&reply) as u32;
+        let handle = match IcmpHandle::open(addr.is_ipv6()) {
+            Ok(h) => h,
+            Err(e) => return Echo::Other(format!("an ICMP handle: {e}")),
+        };
+        let (n, err, status, from) = match addr {
+            SocketAddr::V4(dst) => {
+                let src = match source {
+                    Some(IpAddr::V4(s)) => u32::from_ne_bytes(s.octets()),
+                    _ => 0,
+                };
+                // SAFETY: a valid handle; request, options and reply valid for the sizes given;
+                // no event or APC routine, so the call returns when the reply or timeout came.
+                let n = unsafe {
+                    IcmpSendEcho2Ex(
+                        handle.0,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        src,
+                        u32::from_ne_bytes(dst.ip().octets()),
+                        request.as_ptr().cast(),
+                        request.len() as u16,
+                        &options,
+                        reply.as_mut_ptr().cast(),
+                        reply_size,
+                        timeout,
+                    )
+                };
+                // SAFETY: no arguments; this thread's last error, right after the call.
+                let err = unsafe { GetLastError() };
+                // SAFETY: the buffer is 8-aligned, larger than the reply, and was zeroed.
+                let r: ICMP_ECHO_REPLY = unsafe { std::ptr::read(reply.as_ptr().cast()) };
+                (n, err, r.Status, IpAddr::from(r.Address.to_ne_bytes()))
+            }
+            SocketAddr::V6(dst) => {
+                let sockaddr = |ip: std::net::Ipv6Addr, scope: u32| {
+                    // SAFETY: plain data; every field the call reads is set below.
+                    let mut a: SOCKADDR_IN6 = unsafe { std::mem::zeroed() };
+                    a.sin6_family = AF_INET6;
+                    a.sin6_addr.u.Byte = ip.octets();
+                    a.Anonymous.sin6_scope_id = scope;
+                    a
+                };
+                let src = match source {
+                    Some(IpAddr::V6(s)) => sockaddr(s, 0),
+                    _ => sockaddr(std::net::Ipv6Addr::UNSPECIFIED, 0),
+                };
+                let dst = sockaddr(*dst.ip(), dst.scope_id());
+                // SAFETY: as for IPv4 above, with the addresses as SOCKADDR_IN6.
+                let n = unsafe {
+                    Icmp6SendEcho2(
+                        handle.0,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        &src,
+                        &dst,
+                        request.as_ptr().cast(),
+                        request.len() as u16,
+                        &options,
+                        reply.as_mut_ptr().cast(),
+                        reply_size,
+                        timeout,
+                    )
+                };
+                // SAFETY: as above.
+                let err = unsafe { GetLastError() };
+                // SAFETY: as above; the address is copied out of the packed structure.
+                let r: ICMPV6_ECHO_REPLY_LH = unsafe { std::ptr::read(reply.as_ptr().cast()) };
+                let words = r.Address.sin6_addr;
+                let mut bytes = [0u8; 16];
+                for (i, w) in words.iter().enumerate() {
+                    bytes[2 * i..2 * i + 2].copy_from_slice(&w.to_ne_bytes());
+                }
+                (n, err, r.Status, IpAddr::from(bytes))
+            }
+        };
+        // A reply (an echo reply or an ICMP error) is in the buffer whether or not the call
+        // counted it; with none there, the call's own error says what happened.
+        let status = if n == 0 && status == IP_SUCCESS && from.is_unspecified() {
+            err
+        } else {
+            status
+        };
+        match status {
+            IP_SUCCESS => Echo::Reply(from),
+            IP_TTL_EXPIRED_TRANSIT => Echo::Expired(from),
+            IP_REQ_TIMED_OUT => Echo::Silent,
+            other => Echo::Other(format!("ICMP status {other} from {from}")),
+        }
+    }
+
     /// How a probe's socket ended, from its pending error.
     pub(super) fn ended(e: &io::Error) -> ProbeOutcome {
         match e.raw_os_error() {
@@ -1814,20 +2089,6 @@ mod win {
         }
     }
 }
-
-/// Why no destination is found far on Windows ([`supported`]).
-#[cfg(windows)]
-const WINDOWS_NO_TIME_EXCEEDED: &str = "Windows TCP does not report a router's ICMP time exceeded \
-     to a connecting socket (with or without TCP_FAIL_CONNECT_ON_ICMP_ERROR), so the near-hop \
-     check never finds a destination far: public mode refuses every requester connection on \
-     Windows (ELF, IPFS and Arweave downloads, artifact publish). Run public mode on Linux or \
-     macOS; `[dev] private_network` is for a local test chain only, never a shared market (it lets requesters reach this host's network)";
-
-/// The near-hop check's refusal of a public address on Windows ([`TtlProbe::round`]): short, as
-/// a round's failure is quoted in at most 160 characters.
-#[cfg(windows)]
-const WINDOWS_REFUSED: &str = "public mode is not supported on Windows: its TCP never reports a \
-     router's time exceeded, so the near-hop check finds nothing far (see `zkminer status`)";
 
 /// Why no destination is found far on this platform.
 #[cfg(not(any(
@@ -2159,7 +2420,7 @@ mod tests {
 
     /// Windows: a listener on loopback is zero hops away, so the probes connect (near); a loopback
     /// port with nothing listening is never far (Windows retries a connect a reset answered for
-    /// about two seconds, so the probe may time out: silence, refused).
+    /// about two seconds, so the probe may time out, and loopback answers the echoes: near).
     #[cfg(windows)]
     #[test]
     fn a_local_listener_is_near_on_windows() {
@@ -2171,22 +2432,137 @@ mod tests {
         );
         drop(l);
         let v = decide(&TtlProbe, addr, 2);
-        assert!(refused(&v), "{v:?}");
+        assert!(!matches!(v, Verdict::Far(_)), "{v:?}");
     }
 
-    /// Windows: a public address is refused at once, with the reason, and nothing is sent (no
-    /// round could find it far there: [`supported`]).
+    /// Windows' echo evidence ([`with_echoes`]) through the rule: a router's Time Exceeded for an
+    /// echo is far only where the TCP probe of the same hop limit got no answer, and never against
+    /// an answer at or below its hop limit, the echo's own included.
+    #[test]
+    fn an_echos_time_exceeded_is_far_only_beside_a_silent_probe() {
+        use ProbeOutcome::*;
+        let dst: IpAddr = "192.0.2.1".parse().unwrap();
+        let router: IpAddr = "198.51.100.7".parse().unwrap();
+        let local: SocketAddr = "10.0.0.5:50000".parse().unwrap();
+        let tcp = |outcomes: [ProbeOutcome; 3]| -> Vec<Obs> {
+            outcomes
+                .into_iter()
+                .zip(2u8..)
+                .map(|(outcome, ttl)| Obs {
+                    ttl,
+                    outcome,
+                    local: Some(local),
+                })
+                .collect()
+        };
+        let silent = || tcp([TimedOut, TimedOut, TimedOut]);
+        // The usual far path: the SYNs are silent, the routers expire the echoes.
+        let obs = with_echoes(
+            dst,
+            silent(),
+            &[(2, Echo::Expired(router)), (3, Echo::Silent)],
+        );
+        assert_eq!(
+            rule(dst, 2, &obs),
+            Verdict::Far(FarEvidence {
+                ttl: 2,
+                from: router,
+                local: Some(local)
+            })
+        );
+        // The SYN of that hop limit was answered: the TCP path reaches it, near.
+        let obs = with_echoes(
+            dst,
+            tcp([Refused, TimedOut, TimedOut]),
+            &[(2, Echo::Expired(router))],
+        );
+        assert_eq!(rule(dst, 2, &obs), Verdict::Near("refused a connection"));
+        // The SYN ended some other way (a Destination Unreachable Windows matched): no evidence.
+        let unreachable = Icmp {
+            kind: 3,
+            code: 1,
+            from: router,
+        };
+        let obs = with_echoes(
+            dst,
+            tcp([unreachable, TimedOut, TimedOut]),
+            &[(2, Echo::Expired(router))],
+        );
+        assert!(matches!(rule(dst, 2, &obs), Verdict::NoEvidence(_)));
+        // The destination answered an echo within the limit: near, whatever else expired.
+        let obs = with_echoes(
+            dst,
+            silent(),
+            &[(2, Echo::Reply(dst)), (3, Echo::Expired(router))],
+        );
+        assert_eq!(rule(dst, 2, &obs), Verdict::Near("answered an echo"));
+        // An echo answered at 3 hops and expired at 3: inconsistent, refused.
+        let obs = with_echoes(
+            dst,
+            silent(),
+            &[(3, Echo::Reply(dst)), (3, Echo::Expired(router))],
+        );
+        assert!(matches!(rule(dst, 2, &obs), Verdict::Failed(_)));
+        // Expired by the destination itself, or by a router below the limit: not far.
+        let obs = with_echoes(dst, silent(), &[(2, Echo::Expired(dst))]);
+        assert!(matches!(rule(dst, 2, &obs), Verdict::NoEvidence(_)));
+        let mut below = silent();
+        below.push(Obs {
+            ttl: 1,
+            outcome: TimedOut,
+            local: Some(local),
+        });
+        let obs = with_echoes(dst, below, &[(1, Echo::Expired(router))]);
+        assert!(matches!(rule(dst, 2, &obs), Verdict::NoEvidence(_)));
+        // A reply from another address, an ICMP error or silence is no evidence either way.
+        let other: IpAddr = "203.0.113.9".parse().unwrap();
+        let obs = with_echoes(
+            dst,
+            silent(),
+            &[
+                (2, Echo::Reply(other)),
+                (3, Echo::Other("ICMP status 11003".into())),
+                (4, Echo::Silent),
+            ],
+        );
+        assert!(matches!(rule(dst, 2, &obs), Verdict::NoEvidence(_)));
+        // IPv6: the evidence is ICMPv6's Time Exceeded.
+        let dst6: IpAddr = "2001:db8::1".parse().unwrap();
+        let router6: IpAddr = "2001:db8:ffff::1".parse().unwrap();
+        let obs = with_echoes(dst6, silent(), &[(2, Echo::Expired(router6))]);
+        assert!(
+            matches!(rule(dst6, 2, &obs), Verdict::Far(FarEvidence { from, .. }) if from == router6)
+        );
+    }
+
+    /// Windows: the ICMP API this host would send the echoes through is there.
     #[cfg(windows)]
     #[test]
-    fn a_public_address_is_refused_at_once_on_windows() {
-        let addr: SocketAddr = "1.1.1.1:443".parse().unwrap();
-        let t = Instant::now();
-        let v = decide(&TtlProbe, addr, 2);
-        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
-        assert!(
-            matches!(&v, Verdict::Failed(w) if w == WINDOWS_REFUSED),
-            "{v:?}"
-        );
+    fn windows_can_send_the_echoes() {
+        assert_eq!(supported(), Ok(()));
+    }
+
+    /// Windows, live (sends probes to a public address; run by hand): a host on the internet is
+    /// found far, from a router's Time Exceeded for an echo, and a loopback listener stays near.
+    /// `cargo test -p zkminer-netguard -- --ignored a_public_host_is_found_far_on_windows`
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "sends probes to a public address"]
+    fn a_public_host_is_found_far_on_windows() {
+        for addr in ["1.1.1.1:443", "8.8.8.8:443"] {
+            let addr: SocketAddr = addr.parse().unwrap();
+            let v = decide(&TtlProbe, addr, 2);
+            assert!(matches!(v, Verdict::Far(_)), "{addr}: {v:?}");
+        }
+        // IPv6 too, where the host has a route for it.
+        let addr: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+        if std::net::UdpSocket::bind("[::]:0")
+            .and_then(|s| s.connect(addr))
+            .is_ok()
+        {
+            let v = decide(&TtlProbe, addr, 2);
+            assert!(matches!(v, Verdict::Far(_)), "{addr}: {v:?}");
+        }
     }
 
     /// The S3 review's lab cases (rounds 1-3: `S3REV/r1-measure`, `r2-evidence/lab2.sh`,

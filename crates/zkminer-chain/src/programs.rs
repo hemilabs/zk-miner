@@ -91,9 +91,9 @@ pub struct ElfFetcher {
     client: GuardedClient,
 }
 
-/// Whether the network guard's near-hop check can work on this host, or why not (Windows: its TCP
-/// never reports a router's time exceeded). Where it cannot, public mode refuses every requester
-/// connection; `zkminer doctor` says so without connecting to a chain.
+/// Whether the network guard's near-hop check can work on this host, or why not (a Mac without
+/// its ICMP socket, a Windows host without the ICMP API, the BSDs). Where it cannot, public mode
+/// refuses every requester connection; `zkminer doctor` says so without connecting to a chain.
 pub fn near_hop_supported() -> Result<(), String> {
     zkminer_netguard::nearhop::supported()
 }
@@ -154,8 +154,8 @@ impl ElfFetcher {
             .map(|why| format!("network guard: {why}"))
             .into_iter()
             .collect();
-        // The near-hop check cannot find anything far here (Windows; a Mac without its ICMP
-        // socket): every requester connection is refused.
+        // The near-hop check cannot find anything far here (a Mac without its ICMP socket, a
+        // Windows host without the ICMP API): every requester connection is refused.
         if lines.is_empty() {
             if let Err(why) = zkminer_netguard::nearhop::supported() {
                 lines.push(format!("network guard: {why}"));
