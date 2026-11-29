@@ -23,10 +23,16 @@ pub fn load_signer(config: &WalletConfig) -> Result<PrivateKeySigner> {
 }
 
 fn load_from_env(env_var: &str) -> Result<PrivateKeySigner> {
-    let key_hex = Zeroizing::new(
-        std::env::var(env_var)
-            .with_context(|| format!("Environment variable '{}' not set", env_var))?,
-    );
+    // Not `with_context` on `env::var`'s error: `VarError::NotUnicode` displays the value, which
+    // would put the key in the error a caller prints.
+    let key_hex = Zeroizing::new(match std::env::var(env_var) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => bail!("Environment variable '{env_var}' not set"),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            std::env::remove_var(env_var);
+            bail!("Environment variable '{env_var}' is not valid Unicode (its value is not shown)")
+        }
+    });
 
     // Remove the key from THIS process's environment the moment it is read, so no child we
     // later spawn (prover workers, the SP1 gpu-server) can inherit it — whatever the variable
@@ -754,6 +760,32 @@ pub fn current_user_sid() -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key variable that is not valid Unicode is refused without its value in the error (which
+    /// `VarError::NotUnicode` displays), and removed from the environment as a read one is.
+    #[test]
+    fn a_non_unicode_key_variable_is_not_echoed() {
+        let name = format!("ZKMINER_TEST_NON_UNICODE_KEY_{}", std::process::id());
+        #[cfg(unix)]
+        let value: std::ffi::OsString = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(b"0xab\xffSECRETMARK".to_vec())
+        };
+        #[cfg(windows)]
+        let value: std::ffi::OsString = {
+            use std::os::windows::ffi::OsStringExt;
+            let mut wide: Vec<u16> = "0xabSECRETMARK".encode_utf16().collect();
+            wide.insert(4, 0xD800);
+            std::ffi::OsString::from_wide(&wide)
+        };
+        std::env::set_var(&name, &value);
+        let err = format!("{:#}", load_from_env(&name).unwrap_err());
+        assert!(!err.contains("SECRETMARK"), "{err}");
+        assert!(err.contains("not valid Unicode"), "{err}");
+        assert!(std::env::var_os(&name).is_none());
+        let err = format!("{:#}", load_from_env(&name).unwrap_err());
+        assert!(err.contains("not set"), "{err}");
+    }
 
     #[test]
     fn a_generated_key_loads_back_and_is_never_overwritten() {
