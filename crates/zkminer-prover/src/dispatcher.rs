@@ -2691,6 +2691,78 @@ const MIN_EVICTABLE_HOLDING: u64 = 1024 * 1024 * 1024;
 /// transiently starve honest measurements — bounded (no job loss), not eliminated.
 const MEASURE_EVICT_COOLDOWN: Duration = Duration::from_secs(60);
 
+/// The default size of the SP1 measure pool (`ZKMINER_SP1_MEASURE_WORKERS` overrides it): 2, and 1
+/// on macOS (SP1 Metal port ZS13, F1, owner decision 2). On a Mac a second measure worker would build
+/// a second 7.25 GiB CPU prover in the unified memory the GPU proofs use, for a look-ahead
+/// measurement; with one, a hung measurement holds SP1 sizing for at most its 120 s bound.
+fn sp1_measure_pool_default() -> usize {
+    if cfg!(target_os = "macos") {
+        1
+    } else {
+        2
+    }
+}
+
+/// SP1 Metal port ZS13 (F1): which idle prove workers to recycle so an SP1 measurement fits on a Mac.
+/// `holdings` are the idle prove workers and what each holds (already filtered to the evictable
+/// ones); `caller` is the measurement's own slot, never chosen; `fits(freed)` is the full admission
+/// test with `freed` more bytes available.
+///
+/// - `Some(empty)`: it fits already, recycle nothing.
+/// - `Some(victims)`: recycle exactly these. Every other backend's idle worker (an idle RISC Zero
+///   worker holds 2.3-2.7 GiB) is taken before any SP1 prove worker (the idle `sp1-gpu-server`
+///   holds ~11.3 GiB and serves the very job being sized), and within each group the smallest
+///   holding that closes the gap, else the largest and on. Victims the final set does not need are
+///   then dropped, so the set is the smallest that fits.
+/// - `None`: not even all of them would make it fit; recycle nothing (all or nothing).
+#[cfg(any(target_os = "macos", test))]
+fn plan_mac_sp1_measure_room(
+    caller: &str,
+    holdings: &[(String, u64)],
+    fits: impl Fn(u64) -> bool,
+) -> Option<Vec<String>> {
+    if fits(0) {
+        return Some(Vec::new());
+    }
+    let is_sp1 = |k: &str| k.split(':').next() == Some(zkminer_prover_protocol::BACKEND_SP1);
+    let mut groups: [Vec<(String, u64)>; 2] = [Vec::new(), Vec::new()];
+    for (k, held) in holdings.iter().filter(|(k, _)| k != caller) {
+        groups[usize::from(is_sp1(k))].push((k.clone(), *held));
+    }
+    let mut picked: Vec<(String, u64)> = Vec::new();
+    let mut freed = 0u64;
+    'groups: for mut group in groups {
+        group.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        while !group.is_empty() {
+            let pick = group
+                .iter()
+                .position(|(_, held)| fits(freed.saturating_add(*held)))
+                .unwrap_or(group.len() - 1);
+            let (k, held) = group.remove(pick);
+            freed = freed.saturating_add(held);
+            picked.push((k, held));
+            if fits(freed) {
+                break 'groups;
+            }
+        }
+    }
+    if !fits(freed) {
+        return None;
+    }
+    // Drop what the final set does not need, in the order taken (other backends first).
+    let mut i = 0;
+    while i < picked.len() {
+        let without = freed.saturating_sub(picked[i].1);
+        if fits(without) {
+            freed = without;
+            picked.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    Some(picked.into_iter().map(|(k, _)| k).collect())
+}
+
 /// Slack when waiting for recycled workers' VRAM to come back: `memory.used` and the per-process
 /// figures are separate readings in whole MiB, so "all of it back" is tested to within this.
 const RECLAIM_SLACK: u64 = 64 * 1024 * 1024;
@@ -3328,7 +3400,7 @@ const SP1_PAUSED_RECLAIM_EVERY: Duration = Duration::from_secs(600);
 /// claims in the band where `2^27` fits and `2^28` does not, with no SP1 worker up to write the
 /// record that would lower the charge.
 #[cfg(target_os = "macos")]
-fn sp1_metal_floor_bytes(
+pub(crate) fn sp1_metal_floor_bytes(
     level: Option<crate::sp1_metal_adapt::Level>,
     forced: Option<crate::sp1_metal_sizing::Setting>,
     working_set: u64,
@@ -4625,7 +4697,8 @@ impl WorkerPool {
         // cannot serialize ALL SP1 sizing (and spreads the single-point-of-failure risk). SP1 only:
         // risc0 measures on its own prove worker, which keeps no warm child.
         //
-        // POLICY DEFAULT: pool size = ZKMINER_SP1_MEASURE_WORKERS or 2, clamped to [1,8]. This is a
+        // POLICY DEFAULT: pool size = ZKMINER_SP1_MEASURE_WORKERS or `sp1_measure_pool_default()`
+        // (2; 1 on macOS), clamped to [1,8]. This is a
         // host-RAM/CPU-vs-measurement-concurrency trade-off — each worker is a CpuProver (a
         // multi-threaded tokio runtime), and they run concurrent CPU executions alongside GPU proofs;
         // host-RAM admission on the measure path (added separately) bounds the aggregate.
@@ -4640,11 +4713,13 @@ impl WorkerPool {
             let pool_size = std::env::var("ZKMINER_SP1_MEASURE_WORKERS")
                 .ok()
                 .and_then(|s| s.trim().parse::<usize>().ok())
-                .unwrap_or(2)
+                .unwrap_or_else(sp1_measure_pool_default)
                 .clamp(1, 8);
-            // Layer-A enforced execute cap (locked #1): `min(24 GiB, admissible budget)`. Set as the
-            // measure worker's `MEMORY_LIMIT` below so SP1's own 100 ms RSS monitor turns a ballooning
-            // guest into a clean in-band `TooMuchMemory` decline instead of a host-OOM. The SAME value
+            // Layer-A enforced execute cap (locked #1): `min(24 GiB, admissible budget)`, and at most
+            // 4 GiB on a Mac (ZS13). Set as the measure worker's `MEMORY_LIMIT` below so SP1's
+            // executor (the native one's 100 ms RSS monitor on Linux, the portable one's in-band
+            // page-byte count on a Mac) turns a ballooning guest into a clean in-band
+            // `TooMuchMemory` decline instead of a host-OOM. The SAME value
             // is charged to the host ledger at the measure gate (charge == enforced cap) and set on the
             // SP1 prove worker (measurable ⇔ provable). `mem_total_bytes()` is static; `None` → fall
             // back to SP1's 24 GiB default.
@@ -4932,7 +5007,10 @@ impl WorkerPool {
             return true;
         }
         let total = crate::memory::mem_total_bytes().unwrap_or(u64::MAX);
-        let Some(_mem) = self.reserve_host_memory(crate::memory::sp1_measure_cap_bytes(total), &key)
+        // Not set up (checked just above): on a Mac the CPU prover it is about to build is charged
+        // too (ZS13, `sp1_measure_charge_bytes`).
+        let Some(_mem) =
+            self.reserve_host_memory(crate::memory::sp1_measure_charge_bytes(total, false), &key)
         else {
             tracing::debug!("{key}: no host memory to set it up in now; its first request will");
             return false;
@@ -6885,10 +6963,12 @@ impl WorkerPool {
         // RAM, charged here; `/dev/shm` is no longer involved and is not budgeted.)
         let _measure_mem = if self.measure_workers.contains_key(backend) {
             let total = crate::memory::mem_total_bytes().unwrap_or(u64::MAX);
-            // Charge the measurement's worst-case host RSS, PER BACKEND (charge == the enforced ceiling
-            // in both cases), and recycle an idle prove worker of ANY backend to fit it:
-            //  * SP1 — the enforced execute cap (`min(24 GiB, admissible budget)` = the measure
-            //    worker's `MEMORY_LIMIT`), the most the CPU executor can hold.
+            // Charge the measurement's worst-case host RSS, PER BACKEND (charge >= the enforced
+            // ceiling in both cases), and recycle an idle prove worker of ANY backend to fit it:
+            //  * SP1 — the enforced execute cap (`min(24 GiB, admissible budget)`, at most 4 GiB on a
+            //    Mac = the measure worker's `MEMORY_LIMIT`), the most the CPU executor can hold;
+            //    on a Mac plus the CPU prover when this worker has not built it yet (ZS13,
+            //    `sp1_measure_charge_bytes`: it is built inside this reservation).
             //  * risc0/openvm (finding TR1) — now ALSO measured on a dedicated, CPU-only measure pool
             //    (risc0's CUDA is lazy, touched only by `Prove`, which a measure-only worker never
             //    receives, so the self-guard `exit(101)` kills only a THROWAWAY worker, not the warm
@@ -6901,7 +6981,11 @@ impl WorkerPool {
             // server is sound — a CPU execute needs no SP1 state — and mirrors how a risc0 PROOF frees
             // room. Cooldown-gated, so a flood cannot thrash the prover.
             let want = if backend == zkminer_prover_protocol::BACKEND_SP1 {
-                crate::memory::sp1_measure_cap_bytes(total)
+                let set_up = slot
+                    .handle
+                    .as_ref()
+                    .is_some_and(|h| self.measure_slot_set_up(key, h.pid()));
+                crate::memory::sp1_measure_charge_bytes(total, set_up)
             } else {
                 crate::memory::RISC0_EXECUTE_PEAK_BYTES
                     .min(crate::memory::max_admissible_budget(total))
@@ -7251,12 +7335,26 @@ impl WorkerPool {
         let _mem = if self.measure_workers.contains_key(backend) {
             let total = crate::memory::mem_total_bytes().unwrap_or(u64::MAX);
             let want = if backend == zkminer_prover_protocol::BACKEND_SP1 {
-                crate::memory::sp1_measure_cap_bytes(total)
+                let set_up = slot
+                    .handle
+                    .as_ref()
+                    .is_some_and(|h| self.measure_slot_set_up(key, h.pid()));
+                crate::memory::sp1_measure_charge_bytes(total, set_up)
             } else {
                 crate::memory::RISC0_EXECUTE_PEAK_BYTES
                     .min(crate::memory::max_admissible_budget(total))
             };
-            match self.reserve_host_memory(want, key) {
+            let reservation = self.reserve_host_memory(want, key);
+            // ZS13 (F1): an SP1 derivation on a Mac makes room as a measurement does (the idle
+            // RISC Zero worker first, the idle SP1 server last). Not for RISC Zero, which derives on
+            // the live run path, nor off macOS: both unchanged.
+            #[cfg(target_os = "macos")]
+            let reservation = reservation.or_else(|| {
+                (backend == zkminer_prover_protocol::BACKEND_SP1)
+                    .then(|| self.make_measure_room(key, want))
+                    .flatten()
+            });
+            match reservation {
                 Some(r) => Some(r),
                 None => {
                     return Err(anyhow::Error::new(
@@ -8577,6 +8675,29 @@ impl WorkerPool {
         // bounds eviction EVENTS, each freeing the minimal necessary set.
         let mut holdings = self.idle_prove_holdings();
         holdings.retain(|(_, held)| *held >= MIN_EVICTABLE_HOLDING);
+        // ZS13 (F1): for an SP1 measurement on a Mac, the smallest set that fits, the idle SP1
+        // server last (`plan_mac_sp1_measure_room`), not the biggest holding first: an idle RISC Zero
+        // worker then makes the room before the SP1 server the job being sized will prove on.
+        #[cfg(target_os = "macos")]
+        if key.split(':').next() == Some(zkminer_prover_protocol::BACKEND_SP1) {
+            let fits = |freed: u64| {
+                crate::memory::can_admit(
+                    want,
+                    0,
+                    reserved,
+                    available.saturating_add(freed),
+                    total,
+                    reserve,
+                )
+            };
+            let plan = plan_mac_sp1_measure_room(key, &holdings, fits)?;
+            let held: HashMap<&str, u64> =
+                holdings.iter().map(|(k, h)| (k.as_str(), *h)).collect();
+            holdings = plan
+                .iter()
+                .map(|k| (k.clone(), held.get(k.as_str()).copied().unwrap_or(0)))
+                .collect();
+        }
         holdings.sort_by_key(|(_, held)| std::cmp::Reverse(*held));
         let mut victims: Vec<String> = Vec::new();
         let mut freed: u64 = 0;
@@ -14577,6 +14698,131 @@ mod tests {
         assert_eq!(
             siblings_to_evict(8 * MIB, 5 * MIB, &tied),
             vec!["x".to_string()]
+        );
+    }
+
+    /// ZS13 (F1): the Mac SP1 measurement's eviction plan. The critique's case: the idle SP1 server
+    /// (11.3 GiB) and an idle RISC Zero worker (2.5 GiB), 6 GiB available, 7 needed (plus the
+    /// reserve): RISC Zero alone, never the SP1 server.
+    #[test]
+    fn the_mac_sp1_measure_plan_takes_the_smallest_set_and_the_sp1_server_last() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let h = |v: &[(&str, f64)]| -> Vec<(String, u64)> {
+            v.iter()
+                .map(|(k, g)| (k.to_string(), (g * GIB as f64) as u64))
+                .collect()
+        };
+        // `fits(freed)`: `available + freed >= need`.
+        let fits_with = |available: f64, need: f64| {
+            move |freed: u64| (available * GIB as f64) as u64 + freed >= (need * GIB as f64) as u64
+        };
+        let both = h(&[("sp1:metal:0", 11.3), ("risc0:metal:0", 2.5)]);
+        assert_eq!(
+            plan_mac_sp1_measure_room("sp1:measure:0", &both, fits_with(6.0, 7.0)),
+            Some(vec!["risc0:metal:0".to_string()])
+        );
+        // RISC Zero is not enough: the SP1 server alone (RISC Zero is not torn down for nothing).
+        assert_eq!(
+            plan_mac_sp1_measure_room("sp1:measure:0", &both, fits_with(6.0, 10.0)),
+            Some(vec!["sp1:metal:0".to_string()])
+        );
+        // Only both together fit: both.
+        let mut got =
+            plan_mac_sp1_measure_room("sp1:measure:0", &both, fits_with(6.0, 19.0)).unwrap();
+        got.sort();
+        assert_eq!(got, vec!["risc0:metal:0", "sp1:metal:0"]);
+        // All or nothing: not even both fit.
+        assert_eq!(
+            plan_mac_sp1_measure_room("sp1:measure:0", &both, fits_with(6.0, 20.0)),
+            None
+        );
+        // Already fits: nothing.
+        assert_eq!(
+            plan_mac_sp1_measure_room("sp1:measure:0", &both, fits_with(8.0, 7.0)),
+            Some(vec![])
+        );
+        // Nothing to take.
+        assert_eq!(
+            plan_mac_sp1_measure_room("sp1:measure:0", &[], fits_with(6.0, 7.0)),
+            None
+        );
+        // The smallest holding that closes the gap, not the biggest.
+        let others = h(&[("risc0:a:0", 5.0), ("risc0:b:0", 3.0), ("risc0:c:0", 9.0)]);
+        assert_eq!(
+            plan_mac_sp1_measure_room("sp1:measure:0", &others, fits_with(0.0, 4.0)),
+            Some(vec!["risc0:a:0".to_string()])
+        );
+        // None closes it alone: the largest, then the smallest that closes the rest; then nothing
+        // the set does not need.
+        assert_eq!(
+            plan_mac_sp1_measure_room("sp1:measure:0", &others, fits_with(0.0, 11.0)),
+            Some(vec!["risc0:c:0".to_string(), "risc0:b:0".to_string()])
+        );
+        // Never the caller, even when it is the only thing that would fit.
+        let with_caller = h(&[("sp1:measure:0", 30.0), ("risc0:metal:0", 2.5)]);
+        assert_eq!(
+            plan_mac_sp1_measure_room("sp1:measure:0", &with_caller, fits_with(6.0, 20.0)),
+            None
+        );
+        assert_eq!(
+            plan_mac_sp1_measure_room("sp1:measure:0", &with_caller, fits_with(6.0, 7.0)),
+            Some(vec!["risc0:metal:0".to_string()])
+        );
+    }
+
+    /// ZS13 (F1, owner decision 2): one SP1 measure worker by default on macOS, two elsewhere.
+    #[test]
+    fn the_sp1_measure_pool_is_one_worker_on_a_mac() {
+        assert_eq!(
+            sp1_measure_pool_default(),
+            if cfg!(target_os = "macos") { 1 } else { 2 }
+        );
+    }
+
+    /// ZS13 (F1): every SP1 measurement charge goes through `sp1_measure_charge_bytes` (the cap,
+    /// plus the CPU prover on a cold Mac worker), and the derivation makes room only for SP1 on a
+    /// Mac (RISC Zero derives on the live run path, which stays unchanged).
+    #[test]
+    fn every_sp1_measure_charge_uses_the_charge_function() {
+        let src = include_str!("dispatcher.rs");
+        let body = |f: &str| {
+            let after = src
+                .split_once(f)
+                .unwrap_or_else(|| panic!("{f} no longer exists; move this assertion with it"))
+                .1;
+            let end = after
+                .find("\n    fn ")
+                .into_iter()
+                .chain(after.find("\n    pub fn "))
+                .min()
+                .unwrap_or(after.len());
+            &after[..end]
+        };
+        for f in [
+            "pub fn execute_cycles(",
+            "pub fn derive_program_id(",
+            "pub fn warm_measure_worker(",
+        ] {
+            let b = body(f);
+            assert!(
+                b.contains("crate::memory::sp1_measure_charge_bytes("),
+                "{f} must charge an SP1 measurement with `sp1_measure_charge_bytes`"
+            );
+            assert!(
+                !b.contains("crate::memory::sp1_measure_cap_bytes("),
+                "{f} charges the bare cap, which under-charges a cold Mac measure worker"
+            );
+        }
+        let derive = body("pub fn derive_program_id(");
+        let room = derive
+            .find("self.make_measure_room(")
+            .expect("derive_program_id makes room on a Mac");
+        let gate = derive[..room]
+            .rfind("#[cfg(target_os = \"macos\")]")
+            .expect("the derivation's room-making is macOS-only");
+        assert!(
+            derive[gate..room].contains("zkminer_prover_protocol::BACKEND_SP1"),
+            "the derivation's room-making is for SP1 only"
         );
     }
 

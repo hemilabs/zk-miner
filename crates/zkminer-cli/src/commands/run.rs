@@ -11227,6 +11227,60 @@ fn ensure_deadline_room(lock_deadline: u64, margin_secs: u64) -> Result<()> {
     Ok(())
 }
 
+/// SP1 Metal port ZS13 (F1, owner decision 3): how long measurements may be refused for host memory
+/// in a row (no measurement succeeding in between) before the miner says so at WARN. Each refusal is
+/// transient (no strike, no cache) and logged at debug, so without this a host that can never fit a
+/// measurement stops claiming in silence (F1's symptom).
+const MEASURE_STARVATION_WARN_AFTER: Duration = Duration::from_secs(5 * 60);
+
+/// At most one starvation WARN per this long while the refusals go on.
+const MEASURE_STARVATION_WARN_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// Measurements refused for host memory with none succeeding since (ZS13, F1): the time of the
+/// first refusal of the run and of the last WARN. Log only, on every platform.
+#[derive(Debug, Default)]
+struct MeasureStarvation {
+    since: Option<std::time::Instant>,
+    warned: Option<std::time::Instant>,
+}
+
+impl MeasureStarvation {
+    const fn new() -> Self {
+        Self {
+            since: None,
+            warned: None,
+        }
+    }
+
+    /// A measurement refused for host memory at `now`: how long the refusals have run, when that is
+    /// past [`MEASURE_STARVATION_WARN_AFTER`] and no WARN was given in the last
+    /// [`MEASURE_STARVATION_WARN_EVERY`] (the caller then logs it).
+    fn refused(&mut self, now: std::time::Instant) -> Option<Duration> {
+        let since = *self.since.get_or_insert(now);
+        let refused_for = now.saturating_duration_since(since);
+        if refused_for < MEASURE_STARVATION_WARN_AFTER {
+            return None;
+        }
+        if self
+            .warned
+            .is_some_and(|w| now.saturating_duration_since(w) < MEASURE_STARVATION_WARN_EVERY)
+        {
+            return None;
+        }
+        self.warned = Some(now);
+        Some(refused_for)
+    }
+
+    /// A measurement succeeded: the run of refusals is over.
+    fn measured(&mut self) {
+        *self = Self::new();
+    }
+}
+
+/// The miner's [`MeasureStarvation`] (one brain per process).
+static MEASURE_STARVATION: std::sync::Mutex<MeasureStarvation> =
+    std::sync::Mutex::new(MeasureStarvation::new());
+
 /// Measure a job's TRUE cycle count by running its guest through the RISC-V executor.
 ///
 /// No proof is produced and no GPU is used — this is the simulator, so it costs execution time
@@ -11814,6 +11868,10 @@ async fn measure_cycles(
         }
         match res {
             Ok((Ok(measurement), elf_keccak)) => {
+                MEASURE_STARVATION
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .measured();
                 let zkminer_prover::dispatcher::ExecuteMeasurement {
                     cycles,
                     journal_len,
@@ -11990,6 +12048,19 @@ async fn measure_cycles(
                         "measure {}: deferred — host RAM is committed, not sizing now (transient)",
                         short_id(program_id)
                     );
+                    let starved = MEASURE_STARVATION
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .refused(std::time::Instant::now());
+                    if let Some(refused_for) = starved {
+                        tracing::warn!(
+                            "measurements have been refused for host memory for {} min with none \
+                             succeeding ({backend}: {e:#}), so no job is being sized or claimed; \
+                             each refusal is retried and nothing is struck. Free memory, or lower \
+                             what other programs hold",
+                            refused_for.as_secs() / 60
+                        );
+                    }
                     continue;
                 }
                 // Pure scheduling contention (every measure/worker slot busy or down-and-not-
@@ -13539,6 +13610,25 @@ fn spawn_recovery_actions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ZS13 (F1, owner decision 3): refusals for host memory warn once they have run 5 minutes with
+    /// no measurement succeeding, then at most every 10 minutes; a success starts over.
+    #[test]
+    fn measure_starvation_warns_after_five_minutes_then_every_ten() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut st = MeasureStarvation::new();
+        assert_eq!(st.refused(at(0)), None);
+        assert_eq!(st.refused(at(299)), None);
+        assert_eq!(st.refused(at(300)), Some(Duration::from_secs(300)));
+        assert_eq!(st.refused(at(301)), None, "rate-limited");
+        assert_eq!(st.refused(at(899)), None, "rate-limited");
+        assert_eq!(st.refused(at(900)), Some(Duration::from_secs(900)));
+        st.measured();
+        assert_eq!(st.refused(at(1000)), None, "a success starts the run over");
+        assert_eq!(st.refused(at(1299)), None);
+        assert_eq!(st.refused(at(1300)), Some(Duration::from_secs(300)));
+    }
     use alloy::primitives::B256;
 
     /// P31-19: the default RISC Zero seal selector is the linked risc0's, and that is 3.1's
