@@ -479,7 +479,7 @@ documentation only:
 - in `abi/INTERACTION_GUIDE.md`: the envelope (§7.1); `BuilderContextV1` and the builder ABI v1
   (§9.2); the class specs `evm-rpc/v1` and `blob/v1` (§11); the scheme-id table and the journal
   layout (§7.2, §8.1); the `hemi-code` locator, artifact manifest and the publisher's pacing and
-  dedicated-key rules (§13); the ProgramRegistry Custom-URI convention for ELFs (Phase 2, §13.6); and
+  dedicated-key rules (§13); the ProgramRegistry Custom-URI convention for ELFs (§13.6); and
   the definition that `StorageURI.contentHash` and `elfHash` are keccak256 of the bytes the URI
   serves (for `hemi-code`, of the assembled artifact — never the manifest's sha256), or 0;
 - in `IO_SCHEMA_INTEGRATION_GUIDE.md` ("Decoding Input Data"): `inputData` beginning with
@@ -1327,7 +1327,7 @@ transactions.
 
 - **Input check:** `--kind` must match the file before anything is sent: a builder parses as a WASM
   module; an ELF is a risc0 `R0BF` program binary whose user and kernel ELFs are RV32 and load, or a
-  bare RV32 ELF. Publication is permanent.
+  bare little-endian RISC-V ELF, RV32 or RV64 (SP1 6.x guests are RV64). Publication is permanent.
 - **Key:** an encrypted keystore with a password from a TTY or fd, or an external signer; an
   environment variable only with in-place scrubbing and `PR_SET_DUMPABLE(0)`. Never the miner's
   `[wallet]`, never `ZKMINER_PRIVATE_KEY`, never argv. It refuses the configured prover address (read
@@ -1400,7 +1400,9 @@ transactions.
   unchanged, then run the miner's own fetch (§13.4) on the locator, and only then print the locator,
   `sha256`, `length`, `n`, the addresses and the total cost — plus the `builderId` for a builder, or
   for an ELF the `addStorageURI` arguments (§13.6). Warn when `length` exceeds the published default
-  `max_builder_bytes`, and for `--kind elf`, that Phase-1 miners ignore `hemi-code` ELF entries.
+  `max_builder_bytes`, and for `--kind elf`, that miners read `hemi-code` ELF entries only with
+  `[artifacts] rpc_url` set (earlier releases never), and when `length` exceeds the default `[artifacts]
+  max_elf_bytes`.
   Submit the job only after this. The gas limit is `eth_estimateGas` + 10% + 10,000. A failed
   creation is redeployed at the next nonce with at least twice the gas, at most 3 times. zkminer
   deploys with plain CREATE. A deployment whose block was reorged is followed through its receipt;
@@ -1421,24 +1423,33 @@ The full cost arithmetic is in Appendix B: about 231M gas per MiB; at a tip near
 the L1 data fee dominates — about 0.0009 ETH per MiB at a 0.062 gwei L1 base fee, about 0.4 ETH at
 30 gwei; negligible on the testnet.
 
-### 13.6 Guest ELFs (Phase 2)
+### 13.6 Guest ELFs
 
-ELFs can use `hemi-code` once the ELF fetch runs behind the broker (§14.8), with the same endpoint and
-rules:
+ELFs can use `hemi-code` too. zkminer reads them itself, from an artifact endpoint of the miner's
+own configuration (`[artifacts] rpc_url` in the miner's file, on another host than `[chain] rpc_url`),
+with §13.4's block-pinned read (steps 1, 2, 4 and 5; without its pending-failure promotion or its
+per-job charge); moving the ELF fetch behind the broker stays the Phase 2 step of §14.8:
 
 - the program's registrant (or its family admin while that admin co-controls the program) calls
   `addStorageURI(programId, 3 /* Custom */, "hemi-code://…", keccak256(elf) or 0)`, or lists the entry
   in `registerProgram`'s `initialURIs`; the URI is 1–512 bytes; a program holds at most 8 URIs; none
   can be added to a Revoked program; the call emits `StorageURIAdded`; registration is first-come, so
   a squatted `programId` cannot be given one;
-- zkminer treats only Custom entries as `hemi-code` (today it skips Custom entries and refuses
-  non-http(s) URIs of the HTTP type) and tries them before the program's other URIs;
+- zkminer treats only Custom entries as `hemi-code` and tries them, in order, before the program's
+  other URIs; without `[artifacts] rpc_url` it skips them, and earlier releases skip every Custom
+  entry, so a program keeps an `https`/IPFS URI beside one while miners upgrade;
 - the manifest's sha256 only checks integrity; identity is unchanged (the risc0 image id, the registry
   `elfHash` for SP1, any non-zero `contentHash` — all keccak256 of the ELF);
-- at most one `hemi-code` URI per program is read past its manifest; verdicts are cached by manifest
-  address; size is charged before chunk reads; a `hemi-code` ELF cap applies (one manifest holds at
-  most 30,079,800 bytes, far below zkminer's 248 MiB ELF cap); the pre-claim ELF fetch budget (90 s
-  today) must allow `n + 1` reads.
+- at most one `hemi-code` URI is read per download (one refused without a request — a malformed
+  locator, another chain, a remembered verdict — does not count); a manifest invalid at or below the
+  safe head is remembered by address, and one read there by the keccak256 of its bytes (a program
+  expecting another hash is refused it without a read); the length is checked against `[artifacts]
+  max_elf_bytes` (default 16 MiB; one manifest holds at most 30,079,800 bytes, far below zkminer's
+  248 MiB ELF cap) and the chunk count against what the publisher plans for that length, before any
+  chunk is read; the read is bounded at 30 s, inside the pre-claim ELF fetch budget (90 s), which
+  leaves the program's other URIs the rest;
+- as in §13.4, the endpoint's own failures (transport, status, rate limits, timeouts, another chain)
+  are never counted against the program: the measurement backs off.
 
 These rules matter more for ELFs than for builders: every job, inline ones included, fetches its
 guest ELF, and anyone can register a program with up to eight URIs.
@@ -1997,8 +2008,9 @@ Where the design lands in the code (names, not line numbers). Phase 2 items are 
 - TUI: a Simulating state and the counters of §20.3.
 - Phase 2: traced descriptor recovery for jobs submitted through a contract (scores then keyed by
   `(builderId, caller, tx.from)`, since one bad user of a shared requester contract would otherwise
-  degrade its other users); competitive bidding; `hemi-code` Custom entries in
-  `programs.rs::download_elf` (which gains the artifact reader).
+  degrade its other users); competitive bidding; the ELF fetch, `hemi-code` reads included, behind the broker (§14.8).
+- `hemi-code` Custom entries in `programs.rs::download_elf`, read by `hemi_code.rs` from the miner's
+  `[artifacts] rpc_url` (§13.6).
 
 ## 19. Configuration reference
 
@@ -2035,6 +2047,9 @@ key. The rows marked *(broker file)* below are keys of that file.
 | `[artifacts] max_builder_bytes` *(broker file)* | 4 MiB | Maximum builder artifact size (published) |
 | `[artifacts] mirror` *(broker file)* | unset | Operator mirror template, `…/{type}/{id}` |
 | `[artifacts] egress_proxy` *(broker file)* | unset | Phase 2: requester URLs skipped while unset |
+| `[artifacts] rpc_url` *(miner file)* | unset (`hemi-code` ELF entries skipped) | Endpoint the miner reads `hemi-code` ELFs from (§13.6); another host than `[chain] rpc_url` |
+| `[artifacts] max_requests_per_sec` *(miner file)* | 2 | Its limiter |
+| `[artifacts] max_elf_bytes` *(miner file)* | 16 MiB | Largest `hemi-code` ELF read (at most 30,079,800) |
 | `[broker] config` | required | The broker's config file: endpoints, roles, provider keys, DNS, egress (read by the broker, with keys, and by the miner's connector, endpoints only — never keys) |
 | `cidrs` per endpoint, `[egress] deny_cidrs`, `[dns] servers` *(broker file)* | `[]` | Explicit operator endpoint ranges (needed for local or LAN nodes); extra denied ranges; the broker's resolvers |
 | `[budget] inflight_bytes`, `held_lock_share` *(broker file)* | 256 MiB, 0.25 | Global in-flight byte budget and the share reserved for held-lock work |

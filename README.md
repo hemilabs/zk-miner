@@ -489,6 +489,9 @@ max_locked_stake_fraction = 0.5     # every held lock together: at most this sha
 
 [egress]                            # optional
 deny_cidrs = ["203.0.113.0/24"]     # the rest of your fleet, your VPC's ranges
+
+[artifacts]                         # optional: read ELFs stored on Hemi (see below)
+rpc_url = "https://hemi-testnet.example-provider.com/v1/KEY"   # NOT [chain] rpc_url's host
 ```
 
 `zkminer init` will scaffold a config, but **verify the contract addresses it writes
@@ -508,6 +511,36 @@ rewrite it with `zkminer init --network testnet --force`.
 The code pins (`crates/zkminer-chain/src/deployment.rs`) are the contracts repo's
 `script/lib/ReleaseCorePins.sol` and `VerifierPins.sol` at 3bc441d (8e1808b); `ZKMINER_CONTRACTS_REPO=<checkout>
 cargo test -p zkminer-chain --lib the_pins_match_the_contracts_repo` checks them against those files.
+
+### ELFs stored on Hemi: `[artifacts]`
+
+A program's registrant can store its ELF on the HemiProve chain itself, as contract code, with
+`zkminer artifact publish --kind elf` (see "Publish a builder"), and list it as a Custom storage
+URI `hemi-code://<chainId>/0x<manifest>` (`addStorageURI(programId, 3, locator, keccak256(elf))`).
+The miner reads such a URI only when `[artifacts] rpc_url` is set, and then before the program's
+other URIs; without it the URI is skipped (said once in the log) and the others serve the ELF.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `[artifacts] rpc_url` | unset | A JSON-RPC endpoint of `[chain] chain_id`, on **another host** than `[chain] rpc_url` (refused otherwise, except in developer mode for a local test node). A program's registrant chooses how many chunks every miner reads before measuring its jobs, so those reads go to an endpoint of their own and never delay claims and fulfils or spend the chain RPC's rate limit. It may carry a provider key: logs name its host only. |
+| `[artifacts] max_requests_per_sec` | 2 | Its rate limit (a batch of chunk reads is one request). |
+| `[artifacts] max_elf_bytes` | 16 MiB | The largest ELF read this way (at most 30,079,800, one manifest's most); a larger manifest is skipped before any chunk is read. |
+
+One read: the endpoint must serve this chain (`eth_chainId`); the manifest and its chunks are read
+with `eth_getCode` pinned to one block hash, at the safe head (else at the latest block, for a
+fresh publish); a manifest larger than `max_elf_bytes`, or in more chunks than `zkminer artifact
+publish` plans for its length, is refused before any chunk is read; the chunks are read in batches
+of up to 256, each answer capped at what the manifest's length allows, and the assembled bytes
+checked against the manifest's sha256; the whole read is bounded at 30 s. The bytes are then held
+to the registry `elfHash` and the URI's content hash, as any download's. A manifest found invalid
+at the safe head is remembered and not read again; one read there is remembered as its ELF's
+keccak256, so a program that expects another hash (its registry `elfHash`, its URI's content hash,
+or a risc0 measurement) is refused it without a read. A program's `hemi-code` URIs are tried in
+order: those refused without a request (malformed, another chain, remembered) are passed over, and
+at most one is read per download. A failure of the endpoint itself (down, rate-limited, another
+chain, the 30 s bound) is a back-off, never counted against the program. Earlier releases skip
+these URIs, so keep an `https://` or IPFS URI registered beside one while miners upgrade.
+`zkminer status` names the endpoint, or says the URIs are skipped.
 
 ### Network guard: `[egress]` and `[dev]`
 
@@ -1602,7 +1635,9 @@ the generic mutations, and up to about 32 × `|W|` for a scheme-1 `W` of many sm
 **Publish a builder.** `zkminer artifact publish FILE --kind builder|elf --rpc-url URL --chain-id N
 --keystore KEY.json` stores the file on the HemiProve chain as contract code (`hemi-code`): chunks
 of at most 24,575 bytes as `0x00`-prefixed data contracts, then a manifest. It is permanent and
-public. The rules it follows are the format's own (§13.5 of the design):
+public. `--kind elf` takes a risc0 program binary (`R0BF`) or a bare RISC-V ELF, 32-bit or 64-bit
+(an SP1 6.x guest); miners read it through `[artifacts] rpc_url` (see "ELFs stored on Hemi"). The
+rules it follows are the format's own (§13.5 of the design):
 
 - the key is an encrypted keystore of its own (password from the terminal, or `--password-fd N`:
   N ≥ 3, a pipe or a file the caller opened for the command, checked before anything else

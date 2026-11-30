@@ -16015,8 +16015,9 @@ async fn measure_cycles(
             if measure_fetch_failure(&e, registry_rollout_state(program_id))
                 == MeasureFetchFailure::NoSource =>
         {
-            // Not registered yet, or registered with no URIs yet: says nothing about the program's
-            // future. A back-off, never a strike toward a permanent UNMEASURABLE verdict.
+            // Not registered yet, registered with no URIs yet, the registry unreadable, or the
+            // operator's artifact endpoint failing: says nothing about the program's future. A
+            // back-off, never a strike toward a permanent UNMEASURABLE verdict.
             if paces_claims {
                 note_transient_preclaim_failure(job_id);
             }
@@ -16975,8 +16976,12 @@ fn schedule_elf_prefetch(
             {
                 mark_program_no_elf_source(program_id);
             }
-            // An RPC failure says nothing about the program.
-            Err(e) if e.downcast_ref::<RegistryUnavailable>().is_some() => {
+            // An RPC failure, or one of the artifact endpoint's, says nothing about the program.
+            Err(e)
+                if e.downcast_ref::<RegistryUnavailable>().is_some()
+                    || e.downcast_ref::<zkminer_chain::programs::ArtifactEndpointUnavailable>()
+                        .is_some() =>
+            {
                 tracing::debug!(
                     "ELF prefetch for {}: {}",
                     short_id(program_id),
@@ -17175,7 +17180,8 @@ fn note_registry_fetch_ok(program_id: B256) {
 /// What the measure path does with a failed ELF fetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MeasureFetchFailure {
-    /// No ELF source now: not registered, no URIs, or the registry unreadable. A back-off.
+    /// No ELF source now: not registered, no URIs, the registry unreadable, or the artifact
+    /// endpoint failing (`ArtifactEndpointUnavailable`). A back-off.
     NoSource,
     /// The URIs still serve the bytes of the registry's previous `elf_hash`: the new hash was set
     /// before its bytes were uploaded. A back-off, not a strike: a strike-out here would retire the
@@ -17192,6 +17198,8 @@ fn measure_fetch_failure(e: &anyhow::Error, rollout: Option<RolloutState>) -> Me
     if e.downcast_ref::<zkminer_chain::programs::NoStorageUris>()
         .is_some()
         || e.downcast_ref::<RegistryUnavailable>().is_some()
+        || e.downcast_ref::<zkminer_chain::programs::ArtifactEndpointUnavailable>()
+            .is_some()
     {
         MeasureFetchFailure::NoSource
     } else if e
@@ -21914,6 +21922,17 @@ mod r2_sizing_tests {
         assert_eq!(
             measure_fetch_failure(
                 &anyhow::Error::from(RegistryUnavailable("down".into())),
+                None
+            ),
+            NoSource
+        );
+        // The operator's artifact endpoint failing says nothing about the program either.
+        assert_eq!(
+            measure_fetch_failure(
+                &anyhow::Error::from(zkminer_chain::programs::ArtifactEndpointUnavailable(
+                    "down".into()
+                ))
+                .context("ELF download failed"),
                 None
             ),
             NoSource

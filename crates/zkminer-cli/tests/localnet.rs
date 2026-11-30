@@ -35,6 +35,11 @@
 //! - `holds_off_while_the_router_is_paused`, `refuses_to_claim_while_its_adapter_is_disabled`,
 //!   `refuses_to_claim_on_a_skewed_clock`: the miner's own gates hold every claim (no claim is
 //!   dispatched, nothing is sent); the paused one claims and fulfils after the lift.
+//! - `reads_elfs_stored_on_the_chain` (Linux): programs whose only storage URI is their ELF stored
+//!   on the fork as contract code (`hemi-code`): a watch-only miner without `[artifacts] rpc_url`
+//!   cannot measure their jobs and says what to set; with it, it reads each ELF from the chain,
+//!   measures and quotes each job, and would claim the risc0 one. The risc0 fibonacci guest on the
+//!   CPU, and with `ZKMINER_LOCALNET_SP1_WORKER` the SP1 one too.
 //! - `mines_the_claimable_jobs`: the replay test with the real risc0 worker on the fibonacci guest:
 //!   real GPU proofs. Runs only with `ZKMINER_LOCALNET_MINE=1`.
 //! - `serves_witness_jobs` (Linux): witness-construction jobs end to end with `[witness] enabled`,
@@ -2227,6 +2232,224 @@ async fn watch_only_reports_every_job() {
         dump_tail(&dir.0, &lines);
         panic!(
             "watch-only localnet run failed (run directory {}):\n  {}",
+            dir.0.display(),
+            failures.join("\n  ")
+        );
+    }
+    dir.finish();
+}
+
+alloy::sol! {
+    #[sol(rpc)]
+    interface IProgramStorageURIs {
+        function addStorageURI(bytes32 programId, uint8 storageType, string uri, bytes32 contentHash) external;
+        function removeStorageURI(bytes32 programId, uint256 index) external;
+    }
+}
+
+/// Waits until each of `world`'s jobs has a watch verdict containing `want(job)` (and a WOULD CLAIM
+/// one where `would_claim(job)`), the miner exits, or `timeout` passes. Returns what is missing; a
+/// WOULD CLAIM where `would_claim` is false fails at once.
+async fn wait_for_verdicts(
+    world: &World,
+    miner: &mut Miner,
+    timeout: Duration,
+    want: impl Fn(&Job) -> String,
+    would_claim: impl Fn(&Job) -> bool,
+) -> Vec<String> {
+    let started = Instant::now();
+    loop {
+        let lines = miner.lines();
+        let mut missing = Vec::new();
+        for job in &world.jobs {
+            let verdicts = watch_lines(&lines, job.id);
+            let name = world.program_of(job).name;
+            let w = want(job);
+            if !verdicts.iter().any(|v| v.contains(&w)) {
+                missing.push(format!("{name}: a verdict containing {w:?}"));
+            }
+            let claim = would_claim(job);
+            if claim && !verdicts.iter().any(|v| v.starts_with("WOULD CLAIM")) {
+                missing.push(format!("{name}: WOULD CLAIM"));
+            }
+            if !claim && verdicts.iter().any(|v| v.starts_with("WOULD CLAIM")) {
+                missing.push(format!("{name}: reported WOULD CLAIM"));
+                return missing;
+            }
+        }
+        if missing.is_empty() || started.elapsed() > timeout || miner.exited() {
+            return missing;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// Programs whose only storage URI is their ELF stored on the fork as contract code: each is
+/// published as `hemi-code` (chunks and a manifest), the locator added as a Custom URI by its
+/// registrant (`addStorageURI`) and the HTTP URI removed. `zkminer run --watch-only` then:
+///
+/// - without `[artifacts] rpc_url`: cannot measure the jobs, says which setting would read the
+///   ELF, and would claim nothing;
+/// - with it (the fork's own RPC, which developer mode allows): reads each ELF from the chain,
+///   measures it with its binding satisfied and a claim quote, and would claim the risc0 job. An
+///   SP1 claim also needs the SP1 GPU server, which a miner's home here does not hold (its proving
+///   workers decline), so the SP1 job must be measured and quoted, not WOULD CLAIM.
+///
+/// The first program's HTTP server counts its requests: none. The risc0 fibonacci guest (CPU), and
+/// with `ZKMINER_LOCALNET_SP1_WORKER` the SP1 one too. Linux: the fork's `hemi-code` helper is the
+/// witness tests'.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs anvil, the release risc0 worker (a CPU one serves) and the 743111 RPC; see the module docs"]
+async fn reads_elfs_stored_on_the_chain() {
+    if !risc0_proofs_verify_on_the_fork("reads_elfs_stored_on_the_chain") {
+        return;
+    }
+    let dir = RunDir::new("hemi-code-elf");
+    let worker = risc0_worker();
+    let sp1 = std::env::var("ZKMINER_LOCALNET_SP1_WORKER")
+        .ok()
+        .map(PathBuf::from);
+    let mut programs = vec![Program::fibonacci(&worker, &dir.0)];
+    if let Some(w) = &sp1 {
+        programs.push(Program::sp1_fibonacci(w, &dir.0));
+    }
+    let world = World::with_programs(&dir.0, programs, &[Case::Full], Clock::Wall, vec![1]).await;
+    let mut failures = Vec::new();
+
+    let storage = IProgramStorageURIs::new(DEPLOYMENT.program_registry, &world.provider);
+    let registry = IProgramRegistry::new(DEPLOYMENT.program_registry, &world.provider);
+    for p in std::iter::once(&world.program).chain(&world.extra) {
+        let locator = world.publish_hemi_code(&p.elf).await;
+        mined!(
+            storage
+                .addStorageURI(p.id, 3, locator.clone(), keccak256(&p.elf))
+                .from(world.submitter),
+            format!("add {}'s hemi-code URI", p.name)
+        );
+        mined!(
+            storage
+                .removeStorageURI(p.id, U256::ZERO)
+                .from(world.submitter),
+            format!("remove {}'s HTTP URI", p.name)
+        );
+        let uris = registry
+            .getStorageURIs(p.id)
+            .call()
+            .await
+            .expect("getStorageURIs");
+        assert_eq!(uris.len(), 1, "{}: {uris:?}", p.name);
+        assert_eq!(
+            (uris[0].storageType, uris[0].uri.as_str()),
+            (3, locator.as_str()),
+            "{}",
+            p.name
+        );
+        eprintln!(
+            "localnet: {} ({} bytes) is now only at {locator}",
+            p.name,
+            p.elf.len()
+        );
+    }
+
+    let base = world.write_config(&dir.0, &worker, false);
+    let mut config = ZkMinerConfig::load(Some(&base)).expect("read the miner config back");
+    if let Some(w) = &sp1 {
+        config
+            .prover
+            .worker_binaries
+            .insert("sp1".into(), w.display().to_string());
+    }
+    config.save(Some(&base)).expect("write the miner config");
+    let watch = [
+        "--watch-only",
+        "--address",
+        &world.prover.address().to_string(),
+    ];
+    let timeout = if sp1.is_some() {
+        Duration::from_secs(1200)
+    } else {
+        WATCH_TIMEOUT
+    };
+
+    // Without [artifacts]: nothing to read the ELF with.
+    let plain_home = dir.0.join("plain");
+    std::fs::create_dir_all(plain_home.join(".zkminer")).unwrap();
+    let mut plain = Miner::start(&plain_home, &base, &[], &watch, &[]);
+    let missing = wait_for_verdicts(
+        &world,
+        &mut plain,
+        timeout,
+        |_| "it cannot be measured".into(),
+        |_| false,
+    )
+    .await;
+    failures.extend(
+        missing
+            .into_iter()
+            .map(|m| format!("without [artifacts]: {m}")),
+    );
+    failures.extend(stop_failure(plain.stop(STOP_GRACE), STOP_GRACE));
+    let plain_lines = plain.lines();
+    if !plain_lines
+        .iter()
+        .any(|l| l.contains("set [artifacts] rpc_url"))
+    {
+        failures
+            .push("without [artifacts]: the miner never said which setting reads the ELF".into());
+    }
+
+    // With [artifacts] rpc_url: the fork's own RPC.
+    let home = dir.0.join("artifacts");
+    std::fs::create_dir_all(home.join(".zkminer")).unwrap();
+    config.artifacts.rpc_url = Some(world.rpc_url.clone());
+    let with = home.join("config.toml");
+    config.save(Some(&with)).expect("write the miner config");
+    let mut miner = Miner::start(&home, &with, &[], &watch, &[]);
+    let missing = wait_for_verdicts(
+        &world,
+        &mut miner,
+        timeout,
+        |j| j.case.inspector_verdict(true),
+        |j| !is_sp1_id(world.program_of(j).proof_system),
+    )
+    .await;
+    failures.extend(
+        missing
+            .into_iter()
+            .map(|m| format!("with [artifacts]: {m}")),
+    );
+    failures.extend(stop_failure(miner.stop(STOP_GRACE), STOP_GRACE));
+    let lines = miner.lines();
+    let reads = lines
+        .iter()
+        .filter(|l| l.contains("bytes from hemi-code manifest"))
+        .count();
+    let n_programs = 1 + world.extra.len();
+    if reads < n_programs {
+        failures.push(format!(
+            "with [artifacts]: {reads} hemi-code reads logged, not {n_programs}"
+        ));
+    }
+    for job in &world.jobs {
+        for v in watch_lines(&lines, job.id) {
+            eprintln!(
+                "localnet: {} {}: {v}",
+                world.program_of(job).name,
+                short_id(job.id)
+            );
+        }
+    }
+    let hits = world.elf_hits.load(Ordering::SeqCst);
+    if hits != 0 {
+        failures.push(format!("the removed HTTP URI was fetched {hits} times"));
+    }
+    if !failures.is_empty() {
+        let mut all = plain_lines;
+        all.extend(lines);
+        dump_tail(&dir.0, &all);
+        panic!(
+            "hemi-code localnet run failed (run directory {}):\n  {}",
             dir.0.display(),
             failures.join("\n  ")
         );
