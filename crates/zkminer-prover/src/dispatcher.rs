@@ -3818,14 +3818,6 @@ impl WorkerPool {
         if !self.sp1_metal_keys().any(|k| k == key) {
             return;
         }
-        let Some(path) = Self::sp1_metal_state_file(key) else {
-            return;
-        };
-        let Some(record) =
-            crate::sp1_metal_state::fresh_record_in(&path, crate::sp1_metal_coexist::now_unix())
-        else {
-            return;
-        };
         // Anything but "zk-miner chooses" (forced, or a value the server would refuse) is left to
         // the operator.
         let forced = !matches!(
@@ -3834,7 +3826,32 @@ impl WorkerPool {
             ),
             Ok(None)
         );
-        if !sp1_benchmark_resets_level(Some(record.level), forced, self.sp1_metal_2p28_fits(key)) {
+        let fits_2p28 = self.sp1_metal_2p28_fits(key);
+        self.sp1_benchmark_clean_level_as(key, slot, entry, forced, fits_2p28);
+    }
+
+    /// [`Self::sp1_benchmark_clean_level`] with whether a tier is `forced` and whether 2^28 fits
+    /// this Mac (`fits_2p28`) given, so tests cover both table outcomes on any Mac.
+    fn sp1_benchmark_clean_level_as(
+        &self,
+        key: &str,
+        slot: &mut WorkerSlot,
+        entry: &WorkerEntry,
+        forced: bool,
+        fits_2p28: bool,
+    ) {
+        if !self.sp1_metal_keys().any(|k| k == key) {
+            return;
+        }
+        let Some(path) = Self::sp1_metal_state_file(key) else {
+            return;
+        };
+        let Some(record) =
+            crate::sp1_metal_state::fresh_record_in(&path, crate::sp1_metal_coexist::now_unix())
+        else {
+            return;
+        };
+        if !sp1_benchmark_resets_level(Some(record.level), forced, fits_2p28) {
             return;
         }
         tracing::info!(
@@ -3843,7 +3860,8 @@ impl WorkerPool {
             record.level.name(),
             record.reason
         );
-        if slot.handle.is_some() {
+        let killed = slot.handle.is_some();
+        if killed {
             entry.clear_pid();
             if let Some(h) = slot.handle.as_mut() {
                 h.kill();
@@ -3858,6 +3876,12 @@ impl WorkerPool {
                     path.display()
                 );
             }
+        }
+        if killed {
+            // The killed server's ~11-21 GiB does not come back at once: without this wait the
+            // respawn's start rule could read the memory free before it has, and choose 2^27 or
+            // pause again (ZS13 fix round 1).
+            wait_for_reclaim(key, BENCHMARK_RECLAIM_WAIT);
         }
     }
 
@@ -10379,9 +10403,8 @@ impl WorkerPool {
     }
 
     /// Recycle the idle workers of `keys` so the `what` they hold (VRAM, or host RAM) comes back for
-    /// `for_key`'s proof. Returns the keys whose worker is now gone: recycled here, or found already
-    /// gone (its memory, read a moment ago under its pid, is then on its way back too, and worth
-    /// waiting for).
+    /// `for_key`'s proof. Returns the keys whose worker was shut down here, and only those: a worker
+    /// whose handle another path already took is not counted (see the note at `gone.push` below).
     ///
     /// ALL OR NOTHING. Every planned sibling's slot is taken first, and if any stays held — a risc0
     /// cycle measurement (`execute_cycles`) holds one for up to the CLI's `MEASURE_TIMEOUT` (120 s)
@@ -17616,6 +17639,12 @@ mod sp1_metal_coexist_tests {
             let mut slot = entry.slot.lock().unwrap();
             pool.sp1_benchmark_clean_level(key, &mut slot, entry);
         };
+        // Both table outcomes, whatever this Mac's RAM and the test's env budget say.
+        let run_as = |forced: bool, fits: bool| {
+            let entry = &pool.workers[key];
+            let mut slot = entry.slot.lock().unwrap();
+            pool.sp1_benchmark_clean_level_as(key, &mut slot, entry, forced, fits);
+        };
         write(Level::Paused);
         run(&pool, key);
         assert!(!path.exists(), "a paused level is cleared");
@@ -17625,6 +17654,23 @@ mod sp1_metal_coexist_tests {
         write(Level::Run(Setting::Pow27));
         run(&pool, key);
         assert_eq!(!path.exists(), pool.sp1_metal_2p28_fits(key));
+        write(Level::Run(Setting::Pow27));
+        run_as(false, true);
+        assert!(!path.exists(), "2^27 is cleared where 2^28 fits");
+        write(Level::Run(Setting::Pow27));
+        run_as(false, false);
+        assert!(path.exists(), "2^27 is kept where 2^28 does not fit");
+        write(Level::Paused);
+        run_as(false, false);
+        assert!(
+            !path.exists(),
+            "a pause is cleared even where 2^28 does not fit"
+        );
+        for level in [Level::Paused, Level::Run(Setting::Pow27)] {
+            write(level);
+            run_as(true, true);
+            assert!(path.exists(), "a forced tier is never reset");
+        }
         // Not an SP1 slot: never touched.
         write(Level::Paused);
         run(&pool, "risc0:metal:0");

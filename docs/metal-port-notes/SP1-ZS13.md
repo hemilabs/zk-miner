@@ -13,7 +13,9 @@ owner's decisions of 2026-11-30 (`DECISIONS.md`). Two commits:
 | Commit | What |
 |---|---|
 | F1 (`6055e543`) | the 4 GiB Mac measurement cap, the cold-worker charge, the Mac eviction planner, one measure worker on macOS, the starvation WARN |
-| G1 (the next one) | each Mac GPU benchmark runs alone; a stale SP1 level is cleared before the SP1 benchmark; this note and the kit README figures |
+| G1 (`c14a56ea`) | each Mac GPU benchmark runs alone; a stale SP1 level is cleared before the SP1 benchmark; this note and the kit README figures |
+| Fix round 1, F1 | per-backend starvation WARN that a quiet spell resets; the 4 GiB cap's room corrected (an open owner item) |
+| Fix round 1, G1 | reclaim wait after the clean-level kill; both table outcomes tested; doc fix; README Groth16 range; this note |
 
 **KS1 stays OFF in code** (`SP1_METAL_DEFAULT_ENABLED = false`, unchanged). The runs below switched SP1
 on for each run only (`ZKMINER_SP1_METAL=1`).
@@ -57,8 +59,9 @@ detail that changed the code:
 
 **`crates/zkminer-prover/src/memory.rs`**
 - New `SP1_METAL_MEASURE_CAP_BYTES` = 4 GiB. Its doc gives the derivation: real guests used 3-42 MiB;
-  22.0 GiB proof charge minus the 16.05 GiB measured 2^28 peak with the arena leaves about 5.9 GiB;
-  on the 24 GB tier, 19.25 minus 15.12 leaves about 4.1 GiB.
+  the 22.0 GiB proof charge minus the 16.05 GiB measured zkop-mix 2^28 peak with the arena leaves about
+  5.9 GiB. **Fix round 1 corrected this:** the trace-heavy guests peak far higher, so for them the
+  room is 0.79 GiB, not 5.9. See "Fix round 1" below and the open owner item.
 - `sp1_measure_cap_bytes(total)`: the pure rule is now `sp1_measure_cap_for(total, mac, operator)`. On
   macOS it clamps to 4 GiB. `ZKMINER_SP1_MEASURE_PEAK_BYTES` can still only lower it. Off macOS the
   result is unchanged. The doc now says how each executor enforces the cap:
@@ -87,7 +90,8 @@ detail that changed the code:
 
 **`crates/zkminer-cli/src/commands/run.rs`**
 - `MeasureStarvation`: measurements refused for host memory 5 minutes in a row, with none succeeding,
-  log one WARN, then at most one every 10 minutes. A success resets it.
+  log one WARN, then at most one every 10 minutes. A success resets it. Fix round 1: one per backend,
+  and a quiet spell of 5 minutes with no refusal also resets it.
   - The WARN names the backend and the refusal. Every refusal stays transient: no strike, no cache.
   - It runs on all platforms (decision 3).
 
@@ -124,7 +128,8 @@ All in `crates/zkminer-prover/src/dispatcher.rs` unless noted. Every call site i
 `zkminer-prover --features testing --lib` (under `gpu-run --light`): **399 passed**, 0 failed, 1
 ignored. That is 384 at the W4b gate plus 15 from this item: 8 in F1's commit (5 memory, 3
 dispatcher; the existing cap test now checks the off-Mac rule) and 7 in G1's. `zkminer-cli --bin zkminer`: **214 passed**
-(+1). Logs: `logs/unit-prover-g1.log`, `logs/unit-cli-f1.log`.
+(+1). After fix round 1: **399** and **216** (+2 starvation tests; the other changes extend existing
+tests), logs `logs/r1-unit-prover.log`, `logs/r1-unit-cli.log`. Logs: `logs/unit-prover-g1.log`, `logs/unit-cli-f1.log`.
 
 | Report check 1 asks for | Test |
 |---|---|
@@ -132,10 +137,10 @@ dispatcher; the existing cap test now checks the off-Mac rule) and 7 in G1's. `z
 | the charge function | `memory::the_sp1_measure_charge_adds_the_cpu_prover_only_on_a_cold_mac_worker`; `dispatcher::every_sp1_measure_charge_uses_the_charge_function` (all three sites, and the derivation's room-making is macOS + SP1 only) |
 | eviction planner: smallest set, SP1 server last, never the caller, all-or-nothing | `dispatcher::the_mac_sp1_measure_plan_takes_the_smallest_set_and_the_sp1_server_last` (incl. the critique's {sp1 11.3, risc0 2.5}, need 7, avail 6 → risc0 only) |
 | busy measure worker does not block the GPU-worker eviction; no wait when nothing was evicted | `dispatcher::a_busy_measure_worker_does_not_block_the_benchmark_eviction`, `a_busy_other_backend_worker_fails_the_benchmark`; on a pool: `sp1_metal_coexist_tests::metal_benchmark_alone_on_a_stub_pool` (< 1 s with nothing up, a held other slot fails typed) |
-| state-file reset rules | `dispatcher::the_sp1_benchmark_level_reset_rules` (live/dead writer × paused / 2^27 / 2^28 / none / forced / 24 GB), `the_2p28_table_fit`; on a pool with a real file: `sp1_metal_coexist_tests::a_stale_sp1_level_is_cleared_before_a_benchmark` (dead-writer paused record removed, 2^28 kept) |
+| state-file reset rules | `dispatcher::the_sp1_benchmark_level_reset_rules` (live/dead writer × paused / 2^27 / 2^28 / none / forced / 24 GB), `the_2p28_table_fit`; on a pool with a real file: `sp1_metal_coexist_tests::a_stale_sp1_level_is_cleared_before_a_benchmark` (dead-writer paused record removed, 2^28 kept; fix round 1: 2^27 cleared where 2^28 fits and kept where it does not, whatever the test env's budget, and a forced tier never reset) |
 | both benchmark functions call the new helper | `dispatcher::both_benchmark_paths_run_alone_on_a_mac` (order: busy marker < helper < slot lock and reservation; slot lock < level clean < idle tier and `ensure_alive`; both `cfg(macos)`) |
-| Mac cap ≤ 2^28 charge minus the measured peak | `memory::the_mac_measure_cap_fits_under_the_proof_charge` (22.0 − 16.05 ≥ 4; 24 GB tier 19.25 − 15.12 ≥ 4) |
-| starvation WARN | `run::tests::measure_starvation_warns_after_five_minutes_then_every_ten` |
+| Mac cap ≤ 2^28 charge minus the measured peak | `memory::the_mac_measure_cap_room_under_the_proof_charge` (fix round 1, was `…_fits_under_the_proof_charge`): holds for zkop-mix (22.0 − 16.05 = 5.95 ≥ 4; 24 GB tier 19.25 − 15.12 = 4.13 ≥ 4); does **not** hold for ecdsa-verify (22.0 − 21.21 = 0.79 < 4), and the test pins that gap |
+| starvation WARN | `run::tests::measure_starvation_warns_after_five_minutes_then_every_ten`, `measure_starvation_is_reset_by_a_quiet_spell`, `measure_starvation_is_tracked_per_backend` |
 | one measure worker on macOS | `dispatcher::the_sp1_measure_pool_is_one_worker_on_a_mac` |
 
 ## Runs on this Mac (36 GB M5 Max), with the current SP1 server
@@ -213,8 +218,9 @@ clean environment (`tools/clean.sh`).
 
 Check 4's SP1 expectation is now **"SP1 at 2^28 within ±5 % of 12.0 s"**, was 18.52 s. 12.0 s is the
 fork's E-W6b-9 figure with the arena on by default, and it is measured here through zkminer: 12.00 s in
-both runs. The kit README's SP1 speed bullet now gives these figures (12.0 s, 4.17 M c/s, Groth16 about
-14 s, server + helper 21.1 GiB), and it gains one sentence on the 4 GiB Mac measurement limit. That
+both runs (12.05 s in fix round 1's run). The kit README's SP1 speed bullet now gives these figures
+(12.0 s, 4.15-4.17 M c/s, Groth16 13.4-14.1 s idle and 18.7 s once on a busy Mac, server + helper
+21.1-21.2 GiB), and it gains one sentence on the 4 GiB Mac measurement limit. That
 recheck was ZS10's hand-off. The W4b gate note keeps its 18.52 s as history.
 
 | # | Check | Status in this item |
@@ -222,15 +228,81 @@ recheck was ZS10's hand-off. The W4b gate note keeps its 18.52 s as history.
 | 1 | Unit tests | **Ran**: all listed above pass |
 | 2 | Claim sim UNCLAIMED=2 JOBS=3, default cap, no refusal > 60 s outside a proof | **Ran, pass**: no refusal at all (both backends installed, programId derived) |
 | 3 | Claim sim with both backends, 3 SP1 + 1 RISC Zero job; no SP1 measurement evicts the SP1 server | **Partly**: both backends installed and no measurement evicted the SP1 server, but `sp1_metal_claim_sim` has no RISC Zero job. Gate phase |
-| 4 | `zkminer benchmark` 3×, rc 0, both rows, SP1 ±5 % of **12.0 s**, no pause or memguard action, no overlap | **2 of 3 runs**: both pass on rc, rows, 12.00 s, no pause, no memguard action. Overlap is 0 in run 2 (run 1's sampler is not usable, above). The third run is in the gate phase |
-| 5 | TUI `[b]` with SP1 warm, and right after RISC Zero proving | Not run (interactive). Gate phase |
+| 4 | `zkminer benchmark` 3×, rc 0, both rows, SP1 ±5 % of **12.0 s**, no pause or memguard action, no overlap | **3 runs on this branch** (two before fix round 1, one after it): all rc 0, both rows, 12.00 / 12.00 / 12.05 s, no pause, no memguard action. Overlap is 0 in runs 2 and 3 (run 1's sampler is not usable, above). The gate phase repeats it after IT1 |
+| 5 | TUI `[b]` with SP1 warm, and right after RISC Zero proving | Not run (interactive). Gate phase. It is the only run that reaches `sp1_benchmark_clean_level`'s kill of a live worker (and the reclaim wait fix round 1 added after it): confirm the SP1 row lands at 2^28 |
 | 6 | A benchmark followed by a claim | Not run in one process. Gate phase |
-| 7 | A 4 GiB guest at 2^28 peaks ≤ 22.0 GiB; a ~5 GiB guest refused then skipped | Not run (needs a large-memory guest). Gate phase |
-| 8 | 30-minute SP1-only soak, no starvation WARN | Not run. Gate phase |
+| 7 | A 4 GiB guest at 2^28 peaks ≤ 22.0 GiB; a ~5 GiB guest refused then skipped | Not run (needs a large-memory guest). Gate phase. Fix round 1: use a guest that holds 4 GiB **and** has a heavy (ecdsa-like) trace, not a memory-only guest. By the figures below it is expected to exceed 22.0 GiB, which is the open owner item |
+| 8 | 30-minute SP1-only soak, no starvation WARN | Not run. Gate phase. Fix round 1 makes a single late refusal after a quiet spell no longer WARN at once |
 | 9 | 24 GB Mac | Owner hardware (below) |
 
 Decision 8: run the full 9-check re-gate after IT1 (idle trim) merges. Without IT1, the F1 margin with
 KS1 on is about 0.2 GiB (estimated, REPORT.md).
+
+## Fix round 1 (review of `6055e543` + `c14a56ea`)
+
+`sp1-metal-int` had not moved (still `ecf86537`), so nothing was merged; the SP1 fork's `zkminer/metal`
+is still `acde45312`, the server binary used before (sha256 `50169e9d…`).
+
+**Major: the 4 GiB cap's room was wrong.** The derivation used zkop-mix's 2^28 peak (16.05 GiB). The
+trace-heavy benchmark guests peak far higher at 2^28 with the arena (the `sp1-gpu-server` group's
+`phys_footprint`, from the worker's `metal-mem` lines):
+
+| Guest | Peak at 2^28 | Room under the 22.0 GiB charge | Source |
+|---|---|---|---|
+| zkop-mix | 15.80-16.05 GiB | 5.95 GiB | fork PLAN E-W6b-3; every ZS13 benchmark |
+| bigint-mul | 20.40-20.68 GiB | ~1.3-1.6 GiB | review `bench1`, `bench-both-2` |
+| ecdsa-verify | **21.21 GiB** (lifetime max) | **0.79 GiB** | `bench-both-1/2`, review `bench1`; fix round 1's run: group 21.18 GiB |
+
+So a guest that uses the whole 4 GiB **and** has an ecdsa-like trace could take the server about
+3.2 GiB past its charge, more than the 3 GiB host reserve. This is an estimate from the figures above
+(it assumes the guest's pages add to the trace's peak one for one); no such guest was run. Real guests
+measured so far use 3-42 MiB, so it has not happened. What changed:
+- `memory.rs`: the cap's doc now gives these figures and says 4 GiB does not fit every guest.
+- The test is now `the_mac_measure_cap_room_under_the_proof_charge`. It still asserts 4 GiB fits for
+  zkop-mix (2^28 and the 24 GB tier), and it pins the gap for ecdsa-verify (room 0.79 GiB, overshoot
+  3.21 GiB > the 3 GiB reserve), so a change in the table, the cap or the peaks has to revisit it.
+- The cap stays 4 GiB (owner decision 1 is binding). **Owner item:** decision 1 cited the 5.9 GiB
+  room. The options are: (a) keep 4 GiB and accept the possible overshoot for a 4 GiB heavy-trace
+  guest; (b) a lower Mac cap, at most 0.75 GiB (real guests used at most 42 MiB); (c) charge an SP1
+  proof on a Mac its measured guest memory on top of the floor. Re-gate check 7 should use a 4 GiB
+  guest with a heavy trace.
+
+**Minors fixed:**
+- Starvation WARN (`run.rs`): now one `MeasureStarvation` per backend (`MeasureStarvationByBackend`),
+  so RISC Zero successes no longer hide SP1 refusals; and a refusal 5 minutes or more after the last
+  one starts a new run, so one late refusal neither warns at once nor counts the quiet time. Tests
+  `measure_starvation_is_reset_by_a_quiet_spell`, `measure_starvation_is_tracked_per_backend`.
+- `sp1_benchmark_clean_level`: after it kills a live SP1 worker it now waits for the memory to come
+  back (`wait_for_reclaim`, `BENCHMARK_RECLAIM_WAIT`), so the respawn's start rule does not read the
+  memory free before the killed server's pages return. Only when it killed something. Not exercised by
+  a run here (the CLI flow never reaches a live degraded worker); re-gate check 5 covers it.
+- Its test now covers both table outcomes whatever the env budget: the rule is in
+  `sp1_benchmark_clean_level_as(.., forced, fits_2p28)`, which the test calls with fits true and false
+  (2^27 cleared / kept, a pause cleared either way, a forced tier never reset).
+- `evict_idle_siblings`' doc comment now matches the code.
+- Kit README: the Groth16 wrap is a range from three idle runs (13.35, 13.52, 14.07 s) plus the busy
+  run (18.67 s), and the SP1 zkop-mix line gives the three medians.
+
+**Not changed (noted above under remaining risks):** `metal_benchmark_alone`'s no-op without both
+backends (as designed); `CPU_PROVER_BYTES`; the pre-existing prewarm panic.
+
+**Runs after the fix** (binaries: `zkminer` release sha256 `38ae0dbf…`, `sp1_metal_claim_sim`
+`51962995…`, the same `zkminer-prove-sp1` `358fce3c…`, server `50169e9d…`, RISC Zero worker
+`0d0ee0fc…`), under exclusive `gpu-run --huge --no-budget`, memguard running, one heavy SP1 process at a
+time, no memguard action:
+- **Claim sim UNCLAIMED=2 JOBS=3** (`logs/r1-claim-u2j3.*`): PASS, rc 0, 80.3 s. programId derived in
+  7.1 s; 2 jobs measured, not claimed; 3 measured (1.0, 7.2, 7.2 s; the last two cold after a proof),
+  claimed (simulated), proved (17.0 / 16.7 / 17.0 s wall), each accepted by the pinned v6.1.0 verifier
+  with the 3 negative controls reverting. **No measurement refusal**; no measurement evicted the SP1
+  server. Peaks: SP1 group 19.08 GiB, SP1 worker group 7.51 GiB, free + inactive low 11.51 GiB.
+- **Two-backend `ZKMINER_SP1_METAL=1 zkminer benchmark`** (`logs/r1-bench-both.*`): PASS, rc 0,
+  410.8 s, both rows. SP1 started "none -> 2^28"; zkop-mix 12.05 s (4.15 M c/s); Groth16 13.35 s.
+  RISC Zero zkop-mix 68.22 s; score 3.36 MzkOP/s. The prewarmed SP1 server was recycled before the
+  RISC Zero benchmark (waited 1.4 s). Overlap: **0 samples** with both groups over 1 GiB (RISC Zero
+  t 1.0-258.8 s, SP1 t 268.3-406.9 s; `outside_sp1` 0). SP1 group peak 21.18 GiB.
+- Unit tests, clippy (no warning in this item's lines, no allow attribute), rustfmt (no diff in this
+  item's lines; `dispatcher.rs` keeps its 16 pre-existing diffs), Linux and Windows type-checks rc 0
+  (`logs/r1-*`).
 
 ## Linux, Windows, CI, shared files
 
@@ -265,13 +337,23 @@ KS1 on is about 0.2 GiB (estimated, REPORT.md).
   adds 38-170 CPU-seconds per job (unmeasured; owner hardware).
 - `CPU_PROVER_BYTES` (7.25 GiB) must stay accurate.
   - Not re-measured with the `acde45312` SDK.
-  - The sampled SP1 worker (the measure worker with its CPU prover) peaked at 7.53 GiB in the claim run,
-    under the old sampler. That is above the 7.25 GiB figure, so it should be re-measured at the gate.
+  - The sampled SP1 worker group peaked at 7.53 GiB (old sampler), 7.495 GiB (the review's run, own-tree
+    sampler) and 7.512 GiB (fix round 1's claim run, own-tree sampler). That group is the measure
+    worker with its CPU prover **plus** the prove worker's client (0.44 GiB at its peak in the
+    benchmarks), so the measure worker alone is probably under 7.25 GiB, but that is inferred, not
+    measured. Not changed here; a per-process measurement at the gate settles it.
 - The CLI's SP1 prewarm is still thrown away by the first benchmark (about 4 s of server start here). A
   TUI `[b]` while mining costs one SP1 server restart, and a busy RISC Zero worker fails the row
   (decision 6).
-- **Doc nit, not changed (outside this item):** `evict_idle_siblings`' doc comment says it also returns
-  keys "found already gone". It does not.
+- **Doc nit, fixed in fix round 1:** `evict_idle_siblings`' doc comment said it also returns keys "found
+  already gone". It now says it returns only the workers it shut down (the code is unchanged).
+- `metal_benchmark_alone` does nothing unless both Metal backends are present (as REPORT.md and
+  critique-G1 specify). So with SP1 on Metal and no RISC Zero Metal slot, idle measure workers are not
+  recycled before the SP1 benchmark. Decision 5 reads more broadly ("before GPU benchmarks"); noted for
+  the owner, not changed.
+- The SP1 worker's `sp1-server-prewarm` thread panics once per benchmark after a respawn (the server's
+  version probe returns ""). Pre-existing (W4 ZS3 logs show it too), not from ZS13; the warm-up's next
+  start succeeds and the rows are unaffected. Seen again in fix round 1's benchmark.
 
 ## Owner steps (owner hardware)
 
