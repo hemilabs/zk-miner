@@ -17,7 +17,9 @@
 //!    max_elf_bytes`, or more chunks than `zkminer artifact publish` plans for its length
 //!    ([`ArtifactBudget`] over at least [`PLANNED_BUDGET_FLOOR`]), is refused before any chunk is
 //!    read.
-//! 5. Chunks are read in JSON-RPC batches of at most [`MAX_CODE_BATCH`]. Each response is capped at
+//! 5. Chunks are read in JSON-RPC batches of at most [`MAX_CODE_BATCH`], fewer when the endpoint
+//!    refuses a batch as too large (free plans allow a few requests a batch, some none): the batch
+//!    is halved down to single requests, and the size that worked is kept. Each response is capped at
 //!    what the manifest's length leaves for its batch (twice the bytes, as hex, plus envelopes; at
 //!    least [`MIN_BATCH_CAP`], so an endpoint's short error page is not taken for chunks), and the
 //!    chunks are assembled with their count and length checked as they arrive and the sha256 at the
@@ -37,7 +39,7 @@
 //! its host only.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -204,8 +206,20 @@ enum RpcError {
     TooLarge,
     /// The node answered a JSON-RPC error (an unknown block, pruned state).
     Rpc(i64),
-    /// Transport, HTTP status, or an answer that does not parse.
+    /// An HTTP 4xx other than 408 and 429: the request refused as sent (a provider's limit on the
+    /// size of a batch answers so).
+    Refused(u16),
+    /// An answer that does not parse as the request's (a batch answered by one error object).
+    Malformed,
+    /// Transport, another HTTP status, or the time bound.
     Endpoint(String),
+}
+
+impl RpcError {
+    /// Whether a batch that failed so may be served in smaller batches.
+    fn refuses_batch(&self) -> bool {
+        matches!(self, RpcError::Refused(_) | RpcError::Malformed)
+    }
 }
 
 /// The result of reading at one block.
@@ -321,6 +335,9 @@ pub struct HemiCodeReader {
     next: tokio::sync::Mutex<Instant>,
     ids: AtomicU64,
     chain_checked: AtomicBool,
+    /// The most chunk reads sent in one batch: [`MAX_CODE_BATCH`], halved each time the endpoint
+    /// refuses one as too large (1: single requests, no batch).
+    batch_limit: AtomicUsize,
     /// Manifests found invalid at or below the safe head, with why.
     invalid: Mutex<Bounded<&'static str>>,
     /// Manifests read at or below the safe head, with the keccak256 of what they assemble to.
@@ -390,6 +407,7 @@ impl HemiCodeReader {
             next: tokio::sync::Mutex::new(Instant::now()),
             ids: AtomicU64::new(1),
             chain_checked: AtomicBool::new(false),
+            batch_limit: AtomicUsize::new(MAX_CODE_BATCH),
             invalid: Mutex::new(Bounded::new(REMEMBERED_MANIFESTS)),
             assembled: Mutex::new(Bounded::new(REMEMBERED_MANIFESTS)),
         })
@@ -622,7 +640,7 @@ impl HemiCodeReader {
             // Longer than any code can be (EIP-170): the endpoint's, not the manifest's.
             Err(RpcError::TooLarge) => return Read::Retry("an answer longer than any code".into()),
             Err(RpcError::Rpc(code)) => return Read::Unavailable(format!("JSON-RPC error {code}")),
-            Err(RpcError::Endpoint(why)) => return Read::Retry(why),
+            Err(e) => return Read::Retry(describe(&e)),
         };
         // Structure first, the caps after, so a too-large manifest is reported with its numbers.
         let m = match parse_manifest(&code, manifest, u64::MAX, None) {
@@ -657,14 +675,37 @@ impl HemiCodeReader {
         );
         let mut asm = Assembler::new(&m, Vec::with_capacity(m.length as usize));
         let mut assembled = 0u64;
-        let mut left = m.chunks.len() as u64;
-        for batch in m.chunks.chunks(MAX_CODE_BATCH) {
-            left -= batch.len() as u64;
+        let mut next = 0usize;
+        // This read's batch size: the endpoint's, or less after an answer that did not parse.
+        let mut limit = self.batch_limit.load(Ordering::Relaxed);
+        while next < m.chunks.len() {
+            let k = limit
+                .min(self.batch_limit.load(Ordering::Relaxed))
+                .clamp(1, MAX_CODE_BATCH)
+                .min(m.chunks.len() - next);
+            let batch = &m.chunks[next..next + k];
             // Every later chunk needs at least one byte of its own.
+            let left = (m.chunks.len() - next - k) as u64;
             let remaining = m.length.saturating_sub(assembled).saturating_sub(left);
-            let cap = batch_cap(batch.len() as u64, remaining).max(MIN_BATCH_CAP);
+            let cap = batch_cap(k as u64, remaining).max(MIN_BATCH_CAP);
             let codes = match self.get_codes(batch, at.hash, cap).await {
                 Ok(c) => c,
+                // Refused as too large a batch: the same chunks again, in halves. An HTTP refusal is
+                // the endpoint's limit, kept for later reads; an answer that did not parse (also a
+                // rate limit's single error object) shrinks this read's batches only.
+                Err(e) if k > 1 && e.refuses_batch() => {
+                    let smaller = k / 2;
+                    limit = smaller;
+                    if matches!(e, RpcError::Refused(_)) {
+                        self.batch_limit.fetch_min(smaller, Ordering::Relaxed);
+                    }
+                    tracing::info!(
+                        endpoint = %self.host,
+                        "the artifact endpoint refused a batch of {k} reads ({}): sending at most {smaller} at a time",
+                        describe(&e)
+                    );
+                    continue;
+                }
                 // More bytes than the manifest's length leaves for this batch.
                 Err(RpcError::TooLarge) => {
                     return Read::Invalid("the chunks are longer than the manifest declares")
@@ -672,7 +713,7 @@ impl HemiCodeReader {
                 Err(RpcError::Rpc(code)) => {
                     return Read::Unavailable(format!("JSON-RPC error {code}"))
                 }
-                Err(RpcError::Endpoint(why)) => return Read::Retry(why),
+                Err(e) => return Read::Retry(describe(&e)),
             };
             for code in &codes {
                 let Ok(body) = chunk_body(code) else {
@@ -683,6 +724,7 @@ impl HemiCodeReader {
                 }
                 assembled += body.len() as u64;
             }
+            next += k;
         }
         match asm.finish() {
             Ok(bytes) => Read::Done(bytes),
@@ -719,11 +761,12 @@ impl HemiCodeReader {
             .send()
             .await
             .map_err(|e| RpcError::Endpoint(transport(&e)))?;
+        let status = resp.status().as_u16();
+        if (400..500).contains(&status) && status != 408 && status != 429 {
+            return Err(RpcError::Refused(status));
+        }
         if !resp.status().is_success() {
-            return Err(RpcError::Endpoint(format!(
-                "HTTP {}",
-                resp.status().as_u16()
-            )));
+            return Err(RpcError::Endpoint(format!("HTTP {status}")));
         }
         if resp.content_length().is_some_and(|n| n > cap) {
             return Err(RpcError::TooLarge);
@@ -787,8 +830,9 @@ impl HemiCodeReader {
         }
     }
 
-    /// `eth_getCode` for each address at the block with hash `at`, as one JSON-RPC batch whose raw
-    /// answer may be at most `cap` bytes; answers in address order whatever order the node used.
+    /// `eth_getCode` for each address at the block with hash `at`, as one JSON-RPC batch (a single
+    /// request for one address) whose raw answer may be at most `cap` bytes; answers in address
+    /// order whatever order the node used.
     async fn get_codes(
         &self,
         addresses: &[Address],
@@ -796,9 +840,19 @@ impl HemiCodeReader {
         cap: u64,
     ) -> Result<Vec<Vec<u8>>, RpcError> {
         assert!(!addresses.is_empty() && addresses.len() <= MAX_CODE_BATCH);
+        let at = json!({ "blockHash": at.to_string() });
+        if let [a] = addresses {
+            let s = self
+                .call_str(
+                    "eth_getCode",
+                    json!([a.to_string().to_ascii_lowercase(), at]),
+                    cap,
+                )
+                .await?;
+            return Ok(vec![code_hex(s.as_deref().ok_or_else(malformed)?)?]);
+        }
         let n = addresses.len() as u64;
         let first = self.next_ids(n);
-        let at = json!({ "blockHash": at.to_string() });
         let batch: Vec<_> = addresses
             .iter()
             .enumerate()
@@ -839,13 +893,15 @@ impl HemiCodeReader {
 }
 
 fn malformed() -> RpcError {
-    RpcError::Endpoint("a malformed JSON-RPC answer".into())
+    RpcError::Malformed
 }
 
 fn describe(e: &RpcError) -> String {
     match e {
         RpcError::TooLarge => "an answer longer than expected".into(),
         RpcError::Rpc(code) => format!("JSON-RPC error {code}"),
+        RpcError::Refused(status) => format!("HTTP {status}"),
+        RpcError::Malformed => "a malformed JSON-RPC answer".into(),
         RpcError::Endpoint(why) => why.clone(),
     }
 }
@@ -959,6 +1015,11 @@ pub(crate) mod test_node {
         /// After this many HTTP requests, every one is answered by a single JSON-RPC error object
         /// (as a provider's rate limit answers a batch), with HTTP 200.
         pub rate_limit_after: Option<u64>,
+        /// The largest batch served: a larger one is answered HTTP 400 with an error per request
+        /// (as a free plan's batch limit is); `Some(1)` serves no batch at all.
+        pub max_batch: Option<usize>,
+        /// Batch sizes asked for, in order (a single request counts as 0).
+        pub batch_sizes: Vec<usize>,
         /// Whether `safe` (and `finalized`) are served.
         pub no_safe: bool,
         /// Code by block number (`SAFE` or `LATEST`); `LATEST` sees `SAFE`'s too.
@@ -1078,11 +1139,21 @@ pub(crate) mod test_node {
                         }
                         let body: Value =
                             serde_json::from_slice(&buf[end + 4..end + 4 + len]).unwrap();
-                        let resp = {
+                        let (status, resp) = {
                             let mut node = node.lock().unwrap();
                             node.posts += 1;
+                            let size = body.as_array().map_or(0, Vec::len);
+                            node.batch_sizes.push(size);
                             let limited = node.rate_limit_after.is_some_and(|n| node.posts > n);
-                            match &body {
+                            let too_big = size > 0 && node.max_batch.is_some_and(|m| size > m);
+                            let resp = match &body {
+                                _ if too_big => Value::Array(
+                                    body.as_array().unwrap().iter().map(|r| json!({
+                                        "jsonrpc": "2.0",
+                                        "id": r["id"].clone(),
+                                        "error": {"code": -32600, "message": "Batch of more than 3 requests are not allowed on free plan"},
+                                    })).collect(),
+                                ),
                                 _ if limited => json!({
                                     "jsonrpc": "2.0",
                                     "id": null,
@@ -1092,11 +1163,12 @@ pub(crate) mod test_node {
                                     reqs.iter().map(|r| handle(r, &mut node)).collect(),
                                 ),
                                 r => handle(r, &mut node),
-                            }
+                            };
+                            (if too_big { "400 Bad Request" } else { "200 OK" }, resp)
                         };
                         let out = serde_json::to_vec(&resp).unwrap();
                         let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
                             out.len()
                         );
                         if sock.write_all(hdr.as_bytes()).await.is_err()
@@ -1250,6 +1322,35 @@ mod reader_tests {
         let elf = bytes(257 * 100, 4);
         let m = publish(&node, SAFE, "e2", &elf, 100);
         assert_eq!(r.read(m, &[]).await.unwrap().bytes, elf);
+    }
+
+    /// An endpoint that refuses batches above 3 (HTTP 400, as dRPC's free plan) is read in halved
+    /// batches, and later reads start at the size that worked; one that serves no batch at all is
+    /// read one request at a time.
+    #[tokio::test]
+    async fn an_endpoint_that_refuses_large_batches_is_read_in_smaller_ones() {
+        let node = Node::new(CHAIN);
+        node.lock().unwrap().max_batch = Some(3);
+        let elf = bytes(8 * 1_000, 9);
+        let m = publish(&node, SAFE, "b", &elf, 1_000);
+        let r = reader(&node, 1 << 20).await;
+        assert_eq!(r.read(m, &[]).await.unwrap().bytes, elf);
+        // chainId, safe, the manifest (single), 8 refused, 4 refused, then 2+2+2+2.
+        let sizes = std::mem::take(&mut node.lock().unwrap().batch_sizes);
+        assert_eq!(sizes, vec![0, 0, 0, 8, 4, 2, 2, 2, 2], "{sizes:?}");
+        // The next read starts at 2.
+        let n = publish(&node, SAFE, "b2", &elf, 1_000);
+        assert_eq!(r.read(n, &[]).await.unwrap().bytes, elf);
+        let sizes = std::mem::take(&mut node.lock().unwrap().batch_sizes);
+        assert_eq!(sizes, vec![0, 0, 2, 2, 2, 2], "{sizes:?}");
+
+        let node = Node::new(CHAIN);
+        node.lock().unwrap().max_batch = Some(1);
+        let m = publish(&node, SAFE, "c", &elf, 1_000);
+        let r = reader(&node, 1 << 20).await;
+        assert_eq!(r.read(m, &[]).await.unwrap().bytes, elf);
+        let sizes = node.lock().unwrap().batch_sizes.clone();
+        assert!(sizes.ends_with(&[0; 8]), "{sizes:?}");
     }
 
     /// A provider's rate-limit answer (one JSON-RPC error object for a whole batch, HTTP 200) on a

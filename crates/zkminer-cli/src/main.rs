@@ -411,7 +411,8 @@ enum ArtifactCommand {
     /// is trusted for the pacing readings and the key checks (hence https://, and --verify-rpc-url
     /// to check it against a second provider).
     Publish {
-        /// The artifact: a WASM builder or a risc0 guest ELF.
+        /// The artifact: a WASM builder, or a guest ELF (a risc0 program binary or a RISC-V ELF, RV32 or
+        /// RV64 as SP1 guests are).
         file: std::path::PathBuf,
         /// What FILE is; it must parse as one (publication is permanent).
         #[arg(long, value_parser = ["builder", "elf"])]
