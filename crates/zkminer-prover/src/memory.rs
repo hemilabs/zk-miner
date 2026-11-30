@@ -68,12 +68,19 @@ pub const RISC0_EXECUTE_PEAK_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Why 4 GiB:
 /// * real guests use far less: 3-42 MiB measured (fibonacci, memory-merkle; SP1-ZS2), fibonacci
 ///   under 1.8 MB;
-/// * a guest's pages live in the `sp1-gpu-server` during a proof's core phase, so they must fit in
-///   the room between the proof's floor charge (2^28: 22.0 GiB, `sp1_metal_floor_bytes`) and the
-///   server group's measured peak there (16.05 GiB with the allocator arena, the 36 GB Mac's
-///   default since the SP1 fork's E-W6b-9): about 5.9 GiB; on the 24 GB tier (2^27 at a 16 GiB
-///   working set, 19.25 GiB charged, 15.12 GiB measured on this M5 Max at that budget) about
-///   4.1 GiB. The unit test `the_mac_measure_cap_fits_under_the_proof_charge` keeps it there;
+/// * a guest's pages live in the `sp1-gpu-server` during a proof's core phase, so ideally they fit
+///   in the room between the proof's floor charge (2^28: 22.0 GiB, `sp1_metal_floor_bytes`) and the
+///   server group's measured peak there. That room depends on the guest's trace, and 4 GiB does
+///   NOT fit it for every guest (ZS13 fix round 1). With the allocator arena (the 36 GB Mac's
+///   default since the SP1 fork's E-W6b-9), compressed proofs on the 36 GB M5 Max peaked at:
+///   zkop-mix 16.05 GiB (room 5.95 GiB, 4 GiB fits); bigint-mul 20.4-20.7 GiB; ecdsa-verify 21.21 GiB
+///   (room 0.79 GiB). A guest that both uses the whole 4 GiB and has an ecdsa-like trace could take
+///   the server about 3.2 GiB past its charge, which is past the 3 GiB host reserve too. Real guests
+///   measured so far use 3-42 MiB, so this has not happened; it is an open owner item (SP1-ZS13.md),
+///   and re-gate check 7 uses a 4 GiB guest with a heavy trace. On the 24 GB tier (2^27 at a 16 GiB
+///   working set, 19.25 GiB charged) zkop-mix measured 15.12 GiB on this M5 Max at that budget (room
+///   4.13 GiB); the heavy guests are not measured there. The unit test
+///   `the_mac_measure_cap_room_under_the_proof_charge` pins these figures;
 /// * a fixed figure, not one derived from RAM, so every Mac agrees on which guests it can take,
 ///   and a measurement does not evict the idle SP1 server for almost every job.
 ///
@@ -1732,39 +1739,50 @@ mod tests {
         assert_eq!(sp1_measure_charge_for(u64::MAX, true, false), u64::MAX);
     }
 
-    /// ZS13 (F1): a measured guest's pages live in the `sp1-gpu-server` during its proof's core
-    /// phase, so the Mac cap must fit between the proof's floor charge and the server group's
-    /// measured peak, at 2^28 on 32 GB+ Macs and at 2^27 on the 24 GB tier. If the table or the
-    /// measured peaks move (the SP1 fork's BASELINES / PLAN errata), this says whether 4 GiB still
-    /// fits.
+    /// ZS13 (F1, fix round 1): a measured guest's pages live in the `sp1-gpu-server` during its
+    /// proof's core phase, so the Mac cap should fit between the proof's floor charge and the server
+    /// group's measured peak. It does for zkop-mix (2^28 on 32 GB+ Macs, and 2^27 on the 24 GB
+    /// tier), and it does NOT for the trace-heavy benchmark guests at 2^28: this test pins both, so
+    /// a change in the table, the cap or the measured peaks (the SP1 fork's BASELINES / PLAN errata,
+    /// SP1-ZS13.md) has to revisit the open owner item rather than pass by accident.
     #[test]
     #[cfg(target_os = "macos")]
-    fn the_mac_measure_cap_fits_under_the_proof_charge() {
+    fn the_mac_measure_cap_room_under_the_proof_charge() {
         use crate::sp1_metal_adapt::Level;
         use crate::sp1_metal_sizing::{Setting, GIB};
-        // The server group's `phys_footprint` max over a compressed zkop-mix(3202) proof at 2^28 with
-        // the allocator arena (the default on 32 GB+ Macs, fork E-W6b-9): 16.05 GiB (fork PLAN
-        // E-W6b-3). Rounded up to a hundredth of a GiB.
-        const MEASURED_2P28_PEAK: u64 = 1605 * GIB / 100;
-        // At a 16 GiB working set (the 24 GB tier, arena off there, E-W6b-10): 14.61-15.12 GiB
-        // (fork PLAN E-W6b-2, P4; measured on this M5 Max at that budget, not on a 24 GB Mac).
-        const MEASURED_24GB_PEAK: u64 = 1512 * GIB / 100;
+        let hundredths = |b: u64| (b as f64 / GIB as f64 * 100.0).round() as u64;
+        // The server group's `phys_footprint` max over a compressed proof at 2^28 with the allocator
+        // arena (the default on 32 GB+ Macs, fork E-W6b-9), rounded up to a hundredth of a GiB:
+        // zkop-mix(3202) 16.05 GiB (fork PLAN E-W6b-3); ecdsa-verify 21.21 GiB ("lifetime max", ZS13
+        // bench-both-1/2 and the review's bench1 on the zkminer/metal server acde45312).
+        const ZKOP_MIX_2P28_PEAK: u64 = 1605 * GIB / 100;
+        const ECDSA_2P28_PEAK: u64 = 2121 * GIB / 100;
+        // At a 16 GiB working set (the 24 GB tier, arena off there, E-W6b-10), zkop-mix:
+        // 14.61-15.12 GiB (fork PLAN E-W6b-2, P4; measured on this M5 Max at that budget, not on a
+        // 24 GB Mac). The heavy guests are not measured there.
+        const ZKOP_MIX_24GB_PEAK: u64 = 1512 * GIB / 100;
         let ws36 = 30_150_672_384; // this M5 Max's recommendedMaxWorkingSetSize
         let charge_2p28 =
             crate::dispatcher::sp1_metal_floor_bytes(Some(Level::Run(Setting::Pow28)), None, ws36);
         assert_eq!(charge_2p28, 22 * GIB);
-        assert!(
-            SP1_METAL_MEASURE_CAP_BYTES <= charge_2p28 - MEASURED_2P28_PEAK,
-            "4 GiB must fit in {:.2} GiB",
-            (charge_2p28 - MEASURED_2P28_PEAK) as f64 / GIB as f64
-        );
+        // zkop-mix: 5.95 GiB of room, and 4 GiB fits.
+        assert_eq!(hundredths(charge_2p28 - ZKOP_MIX_2P28_PEAK), 595);
+        assert!(SP1_METAL_MEASURE_CAP_BYTES <= charge_2p28 - ZKOP_MIX_2P28_PEAK);
+        // ecdsa-verify: 0.79 GiB of room, so a 4 GiB guest with that trace overshoots the charge by
+        // 3.21 GiB, more than the 3 GiB host reserve. The open owner item (SP1-ZS13.md).
+        let room = charge_2p28 - ECDSA_2P28_PEAK;
+        assert_eq!(hundredths(room), 79);
+        assert!(SP1_METAL_MEASURE_CAP_BYTES > room);
+        assert_eq!(hundredths(SP1_METAL_MEASURE_CAP_BYTES - room), 321);
+        assert!(SP1_METAL_MEASURE_CAP_BYTES - room > DEFAULT_HOST_RESERVE_BYTES);
         let charge_24gb = crate::dispatcher::sp1_metal_floor_bytes(
             Some(Level::Run(Setting::Pow27)),
             None,
             16 * GIB,
         );
         assert_eq!(charge_24gb, 77 * GIB / 4);
-        assert!(SP1_METAL_MEASURE_CAP_BYTES <= charge_24gb - MEASURED_24GB_PEAK);
+        assert_eq!(hundredths(charge_24gb - ZKOP_MIX_24GB_PEAK), 413);
+        assert!(SP1_METAL_MEASURE_CAP_BYTES <= charge_24gb - ZKOP_MIX_24GB_PEAK);
         // And the cap a 36 GiB Mac actually uses is that figure.
         assert_eq!(
             sp1_measure_cap_for(36 * GIB, true, None),

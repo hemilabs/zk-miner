@@ -11236,11 +11236,17 @@ const MEASURE_STARVATION_WARN_AFTER: Duration = Duration::from_secs(5 * 60);
 /// At most one starvation WARN per this long while the refusals go on.
 const MEASURE_STARVATION_WARN_EVERY: Duration = Duration::from_secs(10 * 60);
 
-/// Measurements refused for host memory with none succeeding since (ZS13, F1): the time of the
-/// first refusal of the run and of the last WARN. Log only, on every platform.
+/// Measurements of ONE backend refused for host memory with none of that backend's succeeding since
+/// (ZS13, F1): the time of the first refusal of the run, of the last refusal, and of the last WARN.
+/// Log only, on every platform.
+///
+/// A run ends when one of its backend's measurements succeeds, or when no refusal came for
+/// [`MEASURE_STARVATION_WARN_AFTER`] (a quiet spell, no jobs to measure): the next refusal then starts
+/// a new run, so the WARN never counts the quiet time as refusals.
 #[derive(Debug, Default)]
 struct MeasureStarvation {
     since: Option<std::time::Instant>,
+    last: Option<std::time::Instant>,
     warned: Option<std::time::Instant>,
 }
 
@@ -11248,6 +11254,7 @@ impl MeasureStarvation {
     const fn new() -> Self {
         Self {
             since: None,
+            last: None,
             warned: None,
         }
     }
@@ -11256,6 +11263,14 @@ impl MeasureStarvation {
     /// past [`MEASURE_STARVATION_WARN_AFTER`] and no WARN was given in the last
     /// [`MEASURE_STARVATION_WARN_EVERY`] (the caller then logs it).
     fn refused(&mut self, now: std::time::Instant) -> Option<Duration> {
+        if self
+            .last
+            .is_some_and(|l| now.saturating_duration_since(l) >= MEASURE_STARVATION_WARN_AFTER)
+        {
+            // A quiet spell with no refusal: the old run is over.
+            *self = Self::new();
+        }
+        self.last = Some(now);
         let since = *self.since.get_or_insert(now);
         let refused_for = now.saturating_duration_since(since);
         if refused_for < MEASURE_STARVATION_WARN_AFTER {
@@ -11277,9 +11292,47 @@ impl MeasureStarvation {
     }
 }
 
-/// The miner's [`MeasureStarvation`] (one brain per process).
-static MEASURE_STARVATION: std::sync::Mutex<MeasureStarvation> =
-    std::sync::Mutex::new(MeasureStarvation::new());
+/// One [`MeasureStarvation`] per backend: a backend whose measurements succeed (RISC Zero's 8 GiB)
+/// must not hide another whose measurements are refused every time (a cold SP1 measurement on a
+/// Mac, F1's symptom).
+#[derive(Debug, Default)]
+struct MeasureStarvationByBackend {
+    backends: Vec<(String, MeasureStarvation)>,
+}
+
+impl MeasureStarvationByBackend {
+    const fn new() -> Self {
+        Self {
+            backends: Vec::new(),
+        }
+    }
+
+    fn of(&mut self, backend: &str) -> &mut MeasureStarvation {
+        let i = match self.backends.iter().position(|(b, _)| b == backend) {
+            Some(i) => i,
+            None => {
+                self.backends
+                    .push((backend.to_owned(), MeasureStarvation::new()));
+                self.backends.len() - 1
+            }
+        };
+        &mut self.backends[i].1
+    }
+
+    /// [`MeasureStarvation::refused`] for `backend`.
+    fn refused(&mut self, backend: &str, now: std::time::Instant) -> Option<Duration> {
+        self.of(backend).refused(now)
+    }
+
+    /// [`MeasureStarvation::measured`] for `backend`.
+    fn measured(&mut self, backend: &str) {
+        self.of(backend).measured();
+    }
+}
+
+/// The miner's [`MeasureStarvationByBackend`] (one per process).
+static MEASURE_STARVATION: std::sync::Mutex<MeasureStarvationByBackend> =
+    std::sync::Mutex::new(MeasureStarvationByBackend::new());
 
 /// Measure a job's TRUE cycle count by running its guest through the RISC-V executor.
 ///
@@ -11871,7 +11924,7 @@ async fn measure_cycles(
                 MEASURE_STARVATION
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .measured();
+                    .measured(backend);
                 let zkminer_prover::dispatcher::ExecuteMeasurement {
                     cycles,
                     journal_len,
@@ -12051,7 +12104,7 @@ async fn measure_cycles(
                     let starved = MEASURE_STARVATION
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .refused(std::time::Instant::now());
+                        .refused(backend, std::time::Instant::now());
                     if let Some(refused_for) = starved {
                         tracing::warn!(
                             "measurements have been refused for host memory for {} min with none \
@@ -13619,15 +13672,62 @@ mod tests {
         let at = |s: u64| t0 + Duration::from_secs(s);
         let mut st = MeasureStarvation::new();
         assert_eq!(st.refused(at(0)), None);
+        assert_eq!(st.refused(at(150)), None);
         assert_eq!(st.refused(at(299)), None);
         assert_eq!(st.refused(at(300)), Some(Duration::from_secs(300)));
         assert_eq!(st.refused(at(301)), None, "rate-limited");
+        assert_eq!(st.refused(at(600)), None, "rate-limited");
         assert_eq!(st.refused(at(899)), None, "rate-limited");
         assert_eq!(st.refused(at(900)), Some(Duration::from_secs(900)));
         st.measured();
         assert_eq!(st.refused(at(1000)), None, "a success starts the run over");
+        assert_eq!(st.refused(at(1150)), None);
         assert_eq!(st.refused(at(1299)), None);
         assert_eq!(st.refused(at(1300)), Some(Duration::from_secs(300)));
+    }
+
+    /// ZS13 fix round 1: a quiet spell with no refusal (no job to measure) of the warn window or
+    /// more ends the run, so one refusal after it neither warns at once nor counts the quiet time.
+    #[test]
+    fn measure_starvation_is_reset_by_a_quiet_spell() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut st = MeasureStarvation::new();
+        assert_eq!(st.refused(at(0)), None);
+        assert_eq!(st.refused(at(3600)), None, "an hour of quiet is not an hour of refusals");
+        assert_eq!(st.refused(at(3600 + 299)), None);
+        assert_eq!(
+            st.refused(at(3600 + 300)),
+            Some(Duration::from_secs(300)),
+            "the new run warns after its own 5 minutes"
+        );
+        // A gap just under the window keeps the run going.
+        let mut st = MeasureStarvation::new();
+        assert_eq!(st.refused(at(0)), None);
+        assert_eq!(st.refused(at(299)), None);
+        assert_eq!(st.refused(at(598)), Some(Duration::from_secs(598)));
+    }
+
+    /// ZS13 fix round 1: one run per backend. RISC Zero measurements succeeding do not hide SP1
+    /// measurements refused every time, and an SP1 success does not reset RISC Zero's run.
+    #[test]
+    fn measure_starvation_is_tracked_per_backend() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut st = MeasureStarvationByBackend::new();
+        let mut warned = None;
+        for s in (0..=300).step_by(30) {
+            st.measured("risc0");
+            if let Some(d) = st.refused("sp1", at(s)) {
+                warned = Some(d);
+            }
+        }
+        assert_eq!(warned, Some(Duration::from_secs(300)), "sp1 starves beside risc0");
+        assert_eq!(st.refused("risc0", at(301)), None, "risc0's own run starts now");
+        st.measured("sp1");
+        assert_eq!(st.refused("risc0", at(451)), None);
+        assert_eq!(st.refused("risc0", at(601)), Some(Duration::from_secs(300)));
+        assert_eq!(st.refused("sp1", at(602)), None, "sp1 started over");
     }
     use alloy::primitives::B256;
 
