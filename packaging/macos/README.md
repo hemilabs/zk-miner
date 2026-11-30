@@ -225,10 +225,12 @@ on. RISC Zero on Metal is not affected by the switch. The first of these that is
 - **First start.** This kit has no offline GPU pipeline archives for SP1. The SP1 server compiles its
   GPU pipelines at its first start: about 30 s on an M5 Max (28.5-31.5 s measured), against about
   4 s once macOS has cached them.
-- **Speed and memory, measured on an M5 Max (36 GB).** `zkminer benchmark` with this beta's kit,
-  SP1 alone, on an idle Mac: the worker chose `2^28` and proved the `zkop-mix` program (50 M
-  cycles) compressed in 18.5 s, a median over four benchmark runs (2.7 M cycles/s). The Groth16
-  wrap added 21-22 s. The server and its CPU Groth16 helper reached 20.5 GiB together. With the
+- **Speed and memory, measured on an M5 Max (36 GB).** `zkminer benchmark` with SP1 and RISC Zero
+  both installed and SP1 switched on, on an idle Mac, with the SP1 server of `zkminer/metal` at
+  `acde45312` (its allocator arena is on by default on 32 GB+ Macs): each backend benchmarked
+  alone, the worker chose `2^28` and proved the `zkop-mix` program (50 M cycles) compressed in
+  12.0 s, the median of three in each of two benchmark runs (4.17 M cycles/s). The Groth16 wrap
+  added about 14 s. The server and its CPU Groth16 helper reached 21.1 GiB together. With the
   smaller `2^27` settings (the 24 GB tier's, a 16 GiB GPU budget), the fork's own test of the
   worker's benchmark measured 23.5 s (2.1 M cycles/s). There a Groth16 proof of a small program
   needed up to 18.2 GiB for the server and its helper.
@@ -239,7 +241,9 @@ on. RISC Zero on Metal is not affected by the switch. The first of these that is
   neither fits it pauses (the dashboard says "SP1 on Metal is paused for memory") and takes no SP1
   job until memory returns; it then resumes with `2^27` (after a minute), and `2^28` follows as
   above. A switch restarts the SP1 server (about 5 s). `ZKMINER_SP1_METAL_ADAPT=off` turns this
-  off.
+  off. Before it claims a job the miner runs its guest once on the CPU to size it; on a Mac that run
+  may use at most 4 GiB of guest memory, so a job whose guest needs more is not taken here (Linux
+  miners can take it). `ZKMINER_SP1_MEASURE_PEAK_BYTES` can only lower that limit.
 - **Check it** with `tools/macos-smoke.sh --sp1` after `./install.sh --with-sp1-groth16` (see
   Troubleshooting). Stop `zkminer run` first: with a proof it refuses to run beside any zkminer
   process of yours (exit 10).
