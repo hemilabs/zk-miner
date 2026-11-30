@@ -7413,7 +7413,7 @@ impl WorkerPool {
         // The worker's one-off first-proof costs land here, not on the first program's row. A
         // warm-up that fails costs only that; the suite still runs.
         let warmup =
-            Self::benchmark_request(handle, vec![warmup_spec(&backend)], po2, &|_, _, _| {});
+            Self::benchmark_request(handle, vec![warmup_spec()], po2, &|_, _, _| {});
         progress();
         match warmup {
             Err(e) => {
