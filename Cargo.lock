@@ -10590,6 +10590,7 @@ dependencies = [
  "zkminer-contracts",
  "zkminer-netguard",
  "zkminer-prover",
+ "zkminer-witness",
 ]
 
 [[package]]

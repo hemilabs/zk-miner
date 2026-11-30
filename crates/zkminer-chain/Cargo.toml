@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 zkminer-contracts = { workspace = true }
 zkminer-config = { workspace = true }
+zkminer-witness = { workspace = true }
 alloy = { workspace = true }
 alloy-primitives = { workspace = true }
 alloy-sol-types = { workspace = true }

@@ -197,6 +197,10 @@ async fn chain_status(config_path: Option<&Path>) -> Result<()> {
         },
         client.chain_id
     );
+    match client.elf_fetcher().hemi_code() {
+        Some(r) => println!("hemi-code ELFs: read through {}", r.host()),
+        None => println!("hemi-code ELFs: skipped ([artifacts] rpc_url is not set)"),
+    }
     // The check `zkminer run` makes before it claims, and `stake` before it sends.
     match client.verify_deployment().await {
         Ok(_) => println!("Deployment:     verified"),

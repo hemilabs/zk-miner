@@ -13,8 +13,9 @@ use zkminer_witness::manifest::{
 pub enum Kind {
     /// A type-1 witness builder (a WASM module).
     Builder,
-    /// A guest ELF (risc0, RV32IM): a risc0 3.x `R0BF` program binary (user and kernel ELF), as
-    /// the ProgramRegistry hashes it and miners derive its image id, or a bare RV32 ELF.
+    /// A guest ELF: a risc0 3.x `R0BF` program binary (RV32 user and kernel ELFs), as the
+    /// ProgramRegistry hashes it and miners derive its image id, or a bare RISC-V ELF (RV32, or
+    /// RV64 as SP1 6.x guests are).
     Elf,
 }
 
@@ -62,21 +63,29 @@ pub fn check_input(bytes: &[u8], kind: Kind) -> Result<()> {
                 .map_err(|e| anyhow::anyhow!("--kind elf, but the risc0 program binary does not load: {e:#}"))?;
             Ok(())
         }
-        Kind::Elf => check_rv32_elf(bytes, "the file"),
+        Kind::Elf => check_riscv_elf(bytes, "the file", &[1, 2]),
     }
 }
 
-fn check_rv32_elf(bytes: &[u8], what: &str) -> Result<()> {
+/// A little-endian RISC-V ELF of one of `classes` (1: 32-bit, 2: 64-bit).
+fn check_riscv_elf(bytes: &[u8], what: &str, classes: &[u8]) -> Result<()> {
     if bytes.len() < 20 || &bytes[..4] != b"\x7fELF" {
         bail!("--kind elf, but {what} is not an ELF (nor a risc0 R0BF program binary)");
     }
-    if bytes[4] != 1 || bytes[5] != 1 {
-        bail!("--kind elf, but {what} is not 32-bit little-endian (a risc0 guest is RV32IM)");
+    if !classes.contains(&bytes[4]) || bytes[5] != 1 {
+        if classes == [1] {
+            bail!("--kind elf, but {what} is not 32-bit little-endian (a risc0 guest is RV32IM)");
+        }
+        bail!("--kind elf, but {what} is not a 32- or 64-bit little-endian ELF");
     }
     if u16::from_le_bytes([bytes[18], bytes[19]]) != 0xf3 {
         bail!("--kind elf, but {what} is not for RISC-V");
     }
     Ok(())
+}
+
+fn check_rv32_elf(bytes: &[u8], what: &str) -> Result<()> {
+    check_riscv_elf(bytes, what, &[1])
 }
 
 /// The creation input that deploys one chunk: `creation_code(0x00 ‖ body)`.
@@ -260,11 +269,23 @@ mod tests {
         elf[18..20].copy_from_slice(&0xf3u16.to_le_bytes());
         assert!(check_input(&elf, Kind::Elf).is_ok());
         assert!(check_input(&elf, Kind::Builder).is_err());
+        // 64-bit RISC-V: an SP1 6.x guest.
         elf[4] = 2;
-        assert!(check_input(&elf, Kind::Elf).is_err(), "64-bit");
-        elf[4] = 1;
+        assert!(check_input(&elf, Kind::Elf).is_ok(), "RV64");
+        elf[4] = 3;
+        assert!(check_input(&elf, Kind::Elf).is_err(), "an unknown class");
+        elf[4] = 2;
+        elf[5] = 2;
+        assert!(check_input(&elf, Kind::Elf).is_err(), "big-endian");
+        elf[5] = 1;
         elf[18] = 0x3e;
         assert!(check_input(&elf, Kind::Elf).is_err(), "x86-64");
+        // A risc0 program binary's parts stay RV32.
+        elf[18] = 0xf3;
+        let r0bf = risc0_binfmt::ProgramBinary::new(&elf, &elf).encode();
+        let e = check_input(&r0bf, Kind::Elf).unwrap_err().to_string();
+        assert!(e.contains("its user ELF is not 32-bit"), "{e}");
+        elf[4] = 1;
         assert!(check_input(&[], Kind::Builder).is_err());
         // A risc0 program binary: its parts are checked too.
         elf[18] = 0xf3;

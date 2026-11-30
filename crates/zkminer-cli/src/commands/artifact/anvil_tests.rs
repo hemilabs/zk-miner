@@ -237,6 +237,105 @@ async fn publishes_paced_chunks_redeploys_a_failed_creation_and_reads_them_back(
     assert!(p.total_cost_wei.parse::<U256>().unwrap() > U256::ZERO);
 }
 
+/// The SP1 fibonacci guest (a 64-bit RISC-V ELF) where its build leaves it, else bytes with an RV64
+/// ELF header (all the publisher checks of an ELF that is not a risc0 program binary).
+fn sp1_guest_elf() -> Vec<u8> {
+    let built = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../zkminer-prover/guests/sp1/fibonacci/target/elf-compilation/riscv64im-succinct-zkvm-elf/release/fibonacci-sp1-guest",
+    );
+    if let Ok(elf) = std::fs::read(&built) {
+        return elf;
+    }
+    let _ = writeln!(
+        std::io::stderr(),
+        "the SP1 guest is not built: publishing an RV64 header over other bytes"
+    );
+    let mut elf = vec![0u8; 64];
+    elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    elf[18..20].copy_from_slice(&0xf3u16.to_le_bytes());
+    elf.extend(zkminer_chain::da::incompressible(
+        150_000,
+        b"sp1-guest-stand-in",
+    ));
+    elf
+}
+
+/// `--kind elf` publishes an SP1 guest (a 64-bit RISC-V ELF), and a miner whose `[artifacts]
+/// rpc_url` names the chain downloads exactly those bytes from the locator, held to the registry
+/// hash as any download is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_published_sp1_elf_is_what_a_miner_downloads() {
+    use zkminer_chain::programs::{download_elf, ElfFetcher, ResolvedURI, StorageKind};
+    if !anvil_on_path() {
+        return;
+    }
+    let (a, router, _) = chain().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (ks, _) = keystore(dir.path());
+    let elf = sp1_guest_elf();
+    let elf = elf.as_slice();
+    assert_eq!(&elf[..5], b"\x7fELF\x02", "a 64-bit ELF");
+    let file = dir.path().join("fibonacci-sp1-guest");
+    std::fs::write(&file, elf).unwrap();
+    let mut opts = options(file, &a.url, ks, router);
+    opts.kind = Kind::Elf;
+    let p = bounded(publish_with(&dev_config(), opts, Faults::default()))
+        .await
+        .unwrap();
+    let keccak = keccak256(elf);
+    assert_eq!(p.keccak256, keccak);
+    assert_eq!(p.length, elf.len());
+    assert_eq!(
+        p.add_storage_uri.as_deref(),
+        Some(
+            format!(
+                "addStorageURI(<programId>, 3, \"{}\", {keccak:#x})",
+                p.locator
+            )
+            .as_str()
+        )
+    );
+    assert!(
+        p.warnings.iter().any(|w| w.contains("[artifacts] rpc_url")),
+        "{:?}",
+        p.warnings
+    );
+
+    // The miner's side, from its configuration.
+    let mut config = dev_config();
+    config.artifacts.rpc_url = Some(a.url.clone());
+    let fetcher = ElfFetcher::from_config(&config).unwrap();
+    assert!(fetcher.hemi_code().is_some());
+    let uri = ResolvedURI {
+        storage_type: StorageKind::Custom,
+        uri: p.locator.clone(),
+        content_hash: keccak,
+    };
+    let got = download_elf(&fetcher, std::slice::from_ref(&uri), Some(keccak))
+        .await
+        .unwrap();
+    assert_eq!(got, elf);
+    // Another program naming the same manifest under another hash is refused, without a read.
+    let e = download_elf(&fetcher, &[uri], Some(B256::repeat_byte(1)))
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("another ELF"), "{e:#}");
+    // Without `[artifacts] rpc_url` the locator is skipped.
+    let plain = ElfFetcher::from_config(&dev_config()).unwrap();
+    let uri = ResolvedURI {
+        storage_type: StorageKind::Custom,
+        uri: p.locator,
+        content_hash: keccak,
+    };
+    let e = download_elf(&plain, &[uri], Some(keccak))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("[artifacts] rpc_url is not set"),
+        "{e:#}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chunk_that_never_mines_is_replaced_at_its_nonce() {
     if !anvil_on_path() {

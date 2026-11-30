@@ -1045,7 +1045,18 @@ pub async fn publish_with(config: &ZkMinerConfig, mut opts: PublishOptions, faul
         ));
     }
     if opts.kind == Kind::Elf {
-        warnings.push("Phase-1 miners ignore hemi-code ELF entries (§13.6)".into());
+        warnings.push(
+            "miners read an ELF stored this way only when their [artifacts] rpc_url is set (and \
+             earlier releases never do): keep a program's https:// or IPFS source registered beside it"
+                .into(),
+        );
+        if bytes.len() as u64 > zkminer_config::DEFAULT_MAX_HEMI_CODE_ELF_BYTES {
+            warnings.push(format!(
+                "{} bytes is above the default [artifacts] max_elf_bytes ({}): miners on the default skip it",
+                bytes.len(),
+                zkminer_config::DEFAULT_MAX_HEMI_CODE_ELF_BYTES
+            ));
+        }
     }
 
     // 2. The RPC, through the guard.

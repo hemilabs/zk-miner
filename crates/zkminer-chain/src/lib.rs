@@ -8,6 +8,7 @@ pub mod deployment;
 pub mod descriptor;
 pub mod exit;
 pub mod governance;
+pub mod hemi_code;
 pub mod revert;
 pub mod jobs;
 pub mod monitor;

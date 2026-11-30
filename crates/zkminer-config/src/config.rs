@@ -27,6 +27,74 @@ pub struct ZkMinerConfig {
     /// The network guard's operator settings. Not written when empty.
     #[serde(default, skip_serializing_if = "EgressConfig::is_empty")]
     pub egress: EgressConfig,
+    /// Where guest ELFs stored on Hemi as contract code are read. Not written when empty.
+    #[serde(default, skip_serializing_if = "ArtifactsConfig::is_empty")]
+    pub artifacts: ArtifactsConfig,
+}
+
+/// `[artifacts]`: the endpoint guest ELFs stored on Hemi as contract code (`hemi-code://` storage
+/// URIs of the Custom type) are read from. Without `rpc_url` those URIs are skipped and a program's
+/// other URIs serve its ELF, as before. Unknown keys are refused.
+///
+/// The witness broker's own file has an `[artifacts]` table too, for witness builders; this one
+/// is the miner's, for ELFs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactsConfig {
+    /// A JSON-RPC endpoint of the chain in `[chain] chain_id`, on another host than `[chain]
+    /// rpc_url`: a program's registrant chooses how many chunks every miner reads before it can
+    /// measure the program's jobs (up to 1,224 `eth_getCode` reads), and those reads must not delay
+    /// claims and fulfils on the chain RPC or count against its rate limit. The same host is
+    /// allowed only in developer mode (`[dev] private_network`), for a local test node. It may
+    /// carry a provider key: it is never logged (logs name its host). Default: unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc_url: Option<String>,
+    /// Ceiling on JSON-RPC requests per second to `rpc_url` (a batch of chunk reads is one
+    /// request). Default: 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_requests_per_sec: Option<u32>,
+    /// The largest ELF read this way, in bytes: a manifest declaring more is skipped before any
+    /// chunk is read. At most 30,079,800 (what one manifest can list). Default: 16 MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_elf_bytes: Option<u64>,
+}
+
+/// The default `[artifacts] max_requests_per_sec`.
+pub const DEFAULT_ARTIFACT_REQUESTS_PER_SEC: u32 = 2;
+/// The default `[artifacts] max_elf_bytes`.
+pub const DEFAULT_MAX_HEMI_CODE_ELF_BYTES: u64 = 16 << 20;
+/// The largest artifact one manifest can describe: its most chunks, each at most a full chunk body.
+pub const MAX_HEMI_CODE_ARTIFACT_BYTES: u64 = zkminer_witness::manifest::MAX_MANIFEST_CHUNKS as u64
+    * zkminer_witness::manifest::MAX_CHUNK_BODY as u64;
+
+impl ArtifactsConfig {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// `max_requests_per_sec`, or its default.
+    pub fn requests_per_sec(&self) -> u32 {
+        self.max_requests_per_sec
+            .unwrap_or(DEFAULT_ARTIFACT_REQUESTS_PER_SEC)
+    }
+
+    /// `max_elf_bytes`, or its default.
+    pub fn elf_bytes(&self) -> u64 {
+        self.max_elf_bytes
+            .unwrap_or(DEFAULT_MAX_HEMI_CODE_ELF_BYTES)
+    }
+}
+
+/// The host of `url`, lowercased and without IPv6 brackets; `None` when it does not parse or has
+/// none.
+fn url_host(url: &str) -> Option<String> {
+    let u = zkminer_netguard::Url::parse(url).ok()?;
+    let host = u.host_str()?;
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    Some(bare.trim_end_matches('.').to_ascii_lowercase())
 }
 
 /// `[dev]`: developer settings. Unknown keys are refused, so a misspelt switch fails loudly instead
@@ -831,6 +899,47 @@ impl ZkMinerConfig {
         }
         self.egress_deny()?;
         self.egress_facts_options()?;
+        self.validate_artifacts()?;
+        Ok(())
+    }
+
+    /// Refuses a malformed `[artifacts]`: an `rpc_url` that is not `http(s)://` with a host, or on
+    /// `[chain] rpc_url`'s host outside developer mode; a zero request rate; an ELF cap of zero or
+    /// above what one manifest can describe.
+    pub fn validate_artifacts(&self) -> Result<()> {
+        let a = &self.artifacts;
+        if let Some(url) = &a.rpc_url {
+            // The URL may carry a provider key: never repeat it in an error.
+            let parsed = zkminer_netguard::Url::parse(url)
+                .map_err(|_| anyhow::anyhow!("[artifacts] rpc_url is not a URL"))?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                anyhow::bail!("[artifacts] rpc_url must be http:// or https://");
+            }
+            let Some(host) = url_host(url) else {
+                anyhow::bail!("[artifacts] rpc_url has no host");
+            };
+            if url_host(&self.chain.rpc_url).as_deref() == Some(host.as_str())
+                && self.net_mode() != zkminer_netguard::NetMode::DevPrivate
+            {
+                anyhow::bail!(
+                    "[artifacts] rpc_url is on {host}, the host of [chain] rpc_url: use an endpoint \
+                     on another host, so that reading programs' ELFs (as many reads as a \
+                     registrant chooses) cannot delay claims and fulfils or spend the chain RPC's \
+                     rate limit"
+                );
+            }
+        }
+        if a.max_requests_per_sec == Some(0) {
+            anyhow::bail!("[artifacts] max_requests_per_sec must be positive");
+        }
+        if let Some(n) = a.max_elf_bytes {
+            if n == 0 || n > MAX_HEMI_CODE_ARTIFACT_BYTES {
+                anyhow::bail!(
+                    "[artifacts] max_elf_bytes must be 1..={MAX_HEMI_CODE_ARTIFACT_BYTES} (what one \
+                     manifest can describe)"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -953,6 +1062,77 @@ mod validation_tests {
 
     fn parse(toml_text: &str) -> Result<ZkMinerConfig> {
         Ok(toml::from_str(toml_text)?)
+    }
+
+    /// `[artifacts]`: off unless `rpc_url` is set, defaults filled in, unknown keys refused, and
+    /// not written back when empty.
+    #[test]
+    fn artifacts_parse_with_defaults_and_refuse_unknown_keys() {
+        let c = ZkMinerConfig::default();
+        assert_eq!(c.artifacts.rpc_url, None);
+        assert_eq!(c.artifacts.requests_per_sec(), 2);
+        assert_eq!(c.artifacts.elf_bytes(), 16 << 20);
+        assert!(!toml::to_string(&c).unwrap().contains("artifacts"));
+        let c = parse(
+            "[artifacts]\nrpc_url = \"https://artifacts.example/rpc\"\nmax_requests_per_sec = 5\n\
+             max_elf_bytes = 1000\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.artifacts.rpc_url.as_deref(),
+            Some("https://artifacts.example/rpc")
+        );
+        assert_eq!(c.artifacts.requests_per_sec(), 5);
+        assert_eq!(c.artifacts.elf_bytes(), 1000);
+        c.validate_network().unwrap();
+        assert!(toml::to_string(&c).unwrap().contains("[artifacts]"));
+        assert!(parse("[artifacts]\nrpc_urll = \"https://a.example\"\n").is_err());
+    }
+
+    /// An `[artifacts] rpc_url` on the chain RPC's host is refused, except in developer mode for a
+    /// local test node; a malformed URL, a zero rate and an ELF cap out of range are refused, and
+    /// no error repeats the URL (it may carry a key).
+    #[test]
+    fn artifacts_are_validated() {
+        let with = |url: &str| {
+            let mut c = ZkMinerConfig::default();
+            c.chain.rpc_url = "https://rpc.hemi.network/v1/chainkey".into();
+            c.artifacts.rpc_url = Some(url.into());
+            c
+        };
+        let err = |c: &ZkMinerConfig| c.validate_network().unwrap_err().to_string();
+        let e = err(&with("https://RPC.hemi.network./artifacts/s3cr3t"));
+        assert!(e.contains("another host"), "{e}");
+        assert!(!e.contains("s3cr3t"), "{e}");
+        with("https://artifacts.example/v1/key")
+            .validate_network()
+            .unwrap();
+        for bad in ["ftp://a.example/", "not a url s3cr3t", "unix:/run/s3cr3t"] {
+            let e = err(&with(bad));
+            assert!(e.contains("[artifacts] rpc_url"), "{bad}: {e}");
+            assert!(!e.contains("s3cr3t"), "{bad}: {e}");
+        }
+        // One local node serves both in developer mode, on a test chain.
+        let mut c = with("http://127.0.0.1:8545");
+        c.chain.rpc_url = "http://127.0.0.1:8545".into();
+        c.chain.chain_id = 31337;
+        assert!(err(&c).contains("another host"));
+        c.dev.private_network = true;
+        c.dev.chain_id = Some(31337);
+        c.validate_network().unwrap();
+
+        let mut c = ZkMinerConfig::default();
+        c.artifacts.max_requests_per_sec = Some(0);
+        assert!(err(&c).contains("max_requests_per_sec"));
+        for n in [0, MAX_HEMI_CODE_ARTIFACT_BYTES + 1] {
+            let mut c = ZkMinerConfig::default();
+            c.artifacts.max_elf_bytes = Some(n);
+            assert!(err(&c).contains("max_elf_bytes"), "{n}");
+        }
+        let mut c = ZkMinerConfig::default();
+        c.artifacts.max_elf_bytes = Some(MAX_HEMI_CODE_ARTIFACT_BYTES);
+        c.validate_network().unwrap();
+        assert_eq!(MAX_HEMI_CODE_ARTIFACT_BYTES, 30_079_800);
     }
 
     /// The share of the stake every held lock may come to together: half unless set, and only from
