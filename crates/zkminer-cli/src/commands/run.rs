@@ -13694,7 +13694,11 @@ mod tests {
         let at = |s: u64| t0 + Duration::from_secs(s);
         let mut st = MeasureStarvation::new();
         assert_eq!(st.refused(at(0)), None);
-        assert_eq!(st.refused(at(3600)), None, "an hour of quiet is not an hour of refusals");
+        assert_eq!(
+            st.refused(at(3600)),
+            None,
+            "an hour of quiet is not an hour of refusals"
+        );
         assert_eq!(st.refused(at(3600 + 299)), None);
         assert_eq!(
             st.refused(at(3600 + 300)),
@@ -13722,8 +13726,16 @@ mod tests {
                 warned = Some(d);
             }
         }
-        assert_eq!(warned, Some(Duration::from_secs(300)), "sp1 starves beside risc0");
-        assert_eq!(st.refused("risc0", at(301)), None, "risc0's own run starts now");
+        assert_eq!(
+            warned,
+            Some(Duration::from_secs(300)),
+            "sp1 starves beside risc0"
+        );
+        assert_eq!(
+            st.refused("risc0", at(301)),
+            None,
+            "risc0's own run starts now"
+        );
         st.measured("sp1");
         assert_eq!(st.refused("risc0", at(451)), None);
         assert_eq!(st.refused("risc0", at(601)), Some(Duration::from_secs(300)));
