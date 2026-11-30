@@ -1259,13 +1259,15 @@ fn make_room_for_cpu_prover(
     }
 }
 
-/// Before a `Prove` (macOS, ZS13b, owner option (c)): read the guest memory the dispatcher charged
-/// this proof (its guest marker, `metal_coexist::guest_bytes`) and hand it to the tier choice
-/// ([`metal_tier::guest_coming`]), so that the server this proof starts counts it as growth (the
-/// shared rule then starts `2^27`, or refuses and pauses, when the guest keeps `2^28` out). When the
-/// server that is up or starting was chosen without it and the two do not fit together, end that
-/// server now and wait for its memory (as a ZS3d tier switch does), so the proof's own start chooses
-/// again. The returned guard clears the guest when the job is over.
+/// Before a `Prove` (macOS, ZS13b, owner option (c)): read what the dispatcher told about this
+/// proof (its guest marker, `metal_coexist::guest`: the guest's memory and, fix round 1, whether
+/// it was admitted at `2^27`'s charge only) and hand it to the tier choice
+/// ([`metal_tier::guest_coming`]), so that the server this proof starts counts the guest as growth
+/// (the shared rule then starts `2^27`, or refuses and pauses, when the guest keeps `2^28` out) and
+/// is capped to `2^27` when the proof was admitted so. When the server that is up or starting was
+/// chosen without it and the two do not fit together, or it runs above the admitted `2^27`, end
+/// that server now and wait for its memory (as a ZS3d tier switch does), so the proof's own start
+/// chooses again. The returned guard clears the guest when the job is over.
 #[cfg(target_os = "macos")]
 fn make_room_for_guest(
     held: &mut ServerHolders,
@@ -1275,11 +1277,14 @@ fn make_room_for_guest(
         || held.prover.is_some()
         || !held.pk_cache.is_empty()
         || !held.benchmark_keys.is_empty();
-    let (charge, fits) = metal_tier::guest_coming(server_up, metal_coexist::guest_bytes());
+    let (charge, fits) = metal_tier::guest_coming(server_up, metal_coexist::guest());
     if let Err(why) = fits {
         let before = metal_tier::before_restart();
-        prewarm.abandon("this proof's guest does not fit beside its server");
-        retire_server(held, "this proof's guest does not fit beside it");
+        prewarm.abandon("this proof's guest or admitted setting does not fit its server");
+        retire_server(
+            held,
+            "this proof's guest or admitted setting does not fit it",
+        );
         let (waited, back) = metal_tier::wait_for_freed(before, ADAPT_FREED_WAIT);
         tracing::warn!(
             "SP1 Metal: ended this worker's server before the proof ({why}); its memory {} after \

@@ -79,7 +79,12 @@ pub const RISC0_EXECUTE_PEAK_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 ///   measurement, else this cap). The guest no longer has to fit in the room: the invariant
 ///   "server group peak with the guest ≤ the proof's charge" holds by construction for any guest up
 ///   to this cap whenever the guest-free group peak is under the table figure (21.21 ≤ 22.0 GiB at
-///   2^28), which `the_mac_measure_cap_room_under_the_proof_charge` checks;
+///   2^28), which `the_mac_measure_cap_room_under_the_proof_charge` checks. On a Mac too small for
+///   the table figure and a whole cap (a 24 GB Mac: 19.25 + 4 > 21 GiB of room) the charge is
+///   clamped to RAM less the reserve, which still leaves 1.88 GiB above zkop-mix's peak there with
+///   a 4 GiB guest. The guest-free peaks are measured with guests of at most about 50 MiB; a guest
+///   that really uses close to 4 GiB also grows its memory trace, which no run has measured yet
+///   (SP1-ZS13b.md, owner steps);
 /// * a fixed figure, not one derived from RAM, so every Mac agrees on which guests it can take,
 ///   and a measurement does not evict the idle SP1 server for almost every job.
 ///
@@ -1764,8 +1769,14 @@ mod tests {
     /// construction for every guest up to the cap, measured or not, as long as the guest-free peak
     /// is within the table figure: checked here with the heaviest trace measured at 2^28
     /// (ecdsa-verify, 21.21 GiB, which left only 0.79 GiB of room under the old charge: ZS13 fix
-    /// round 1) and with zkop-mix on the 24 GB tier. A change in the table, the cap or the measured
-    /// peaks (the SP1 fork's BASELINES / PLAN errata, SP1-ZS13.md, SP1-ZS13b.md) has to pass it again.
+    /// round 1) and with zkop-mix on the 24 GB tier, through the charge's own rule
+    /// (`dispatcher::sp1_charge_with_guest`, fix round 1: on a 24 GB Mac clamped to RAM less the
+    /// reserve, which still leaves the room). A change in the table, the cap or the measured peaks
+    /// (the SP1 fork's BASELINES / PLAN errata, SP1-ZS13.md, SP1-ZS13b.md) has to pass it again.
+    ///
+    /// That condition is a measured one, not a proof: the guest-free peaks below come from guests of
+    /// at most about 50 MiB. A guest that really uses close to 4 GiB also writes a larger memory
+    /// trace, which no run has measured; SP1-ZS13b.md's owner steps cover that.
     #[test]
     #[cfg(target_os = "macos")]
     fn the_mac_measure_cap_room_under_the_proof_charge() {
@@ -1803,21 +1814,38 @@ mod tests {
         // it). Before ZS13b a 4 GiB guest with ecdsa-verify's trace overshot the 22.0 GiB charge
         // by 3.21 GiB, past the 3 GiB host reserve.
         let cap = SP1_METAL_MEASURE_CAP_BYTES;
-        for (table, peak) in [
-            (table_2p28, ECDSA_2P28_PEAK),
-            (table_2p28, ZKOP_MIX_2P28_PEAK),
-            (table_24gb, ZKOP_MIX_24GB_PEAK),
+        // The charge as the dispatcher computes it on a Mac of `total` RAM (clamped to RAM less the
+        // reserve, fix round 1), from the table figure and the guest part.
+        let charged = |table: u64, measured: u64, total: u64| {
+            crate::dispatcher::sp1_charge_with_guest(
+                table,
+                None,
+                sp1_proof_guest_for(measured, true),
+                |f| f.min(total - DEFAULT_HOST_RESERVE_BYTES),
+            )
+            .want
+        };
+        for (table, peak, total) in [
+            (table_2p28, ECDSA_2P28_PEAK, 36 * GIB),
+            (table_2p28, ZKOP_MIX_2P28_PEAK, 36 * GIB),
+            (table_24gb, ZKOP_MIX_24GB_PEAK, 24 * GIB),
         ] {
             for guest in [32 << 10, 42 << 20, GIB, 3 * GIB, cap] {
-                let charge = table + sp1_proof_guest_for(guest, true);
+                let charge = charged(table, guest, total);
                 assert!(peak + guest <= charge, "measured guest {guest}");
-                let unmeasured = table + sp1_proof_guest_for(0, true);
+                let unmeasured = charged(table, 0, total);
                 assert!(peak + guest <= unmeasured, "unmeasured guest {guest}");
             }
         }
         assert_eq!(
-            hundredths(table_2p28 + sp1_proof_guest_for(0, true) - (ECDSA_2P28_PEAK + cap)),
+            hundredths(charged(table_2p28, 0, 36 * GIB) - (ECDSA_2P28_PEAK + cap)),
             79
+        );
+        // On a 24 GB Mac the unmeasured charge is clamped to 21 GiB, 1.88 GiB above the peak.
+        assert_eq!(charged(table_24gb, 0, 24 * GIB), 21 * GIB);
+        assert_eq!(
+            hundredths(charged(table_24gb, 0, 24 * GIB) - (ZKOP_MIX_24GB_PEAK + cap)),
+            188
         );
         // And the cap a 36 GiB Mac actually uses is that figure.
         assert_eq!(sp1_measure_cap_for(36 * GIB, true, None), cap);

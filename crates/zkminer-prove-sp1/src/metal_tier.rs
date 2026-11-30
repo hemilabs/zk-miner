@@ -754,6 +754,9 @@ struct State {
     /// ZS13b: the guest memory the dispatcher charged the proof this worker is starting or running
     /// ([`guest_coming`]), counted as growth by a server start meanwhile; `0` otherwise.
     guest: u64,
+    /// ZS13b fix round 1: the dispatcher admitted that proof at `2^27`'s charge only, so a server
+    /// start meanwhile is capped to `2^27` ([`guest_coming`]).
+    guest_at_2p27: bool,
 }
 
 static STATE: std::sync::Mutex<State> = std::sync::Mutex::new(State {
@@ -768,6 +771,7 @@ static STATE: std::sync::Mutex<State> = std::sync::Mutex::new(State {
     write_failed: false,
     busy: false,
     guest: 0,
+    guest_at_2p27: false,
 });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
@@ -820,7 +824,7 @@ pub(crate) fn choose_for_server_start() -> Result<Setting, String> {
         growth,
         budget_origin: &origin,
     };
-    let decision = decide(operator, reading);
+    let decision = cap_to_admitted(decide(operator, reading), state.guest_at_2p27);
     // ZS3d: the runtime adaptation's level caps what the rule chose (an operator's forced setting
     // turns the adaptation off, so it is never capped), and learns what the start used.
     let decision = apply_level(&mut state, decision);
@@ -955,30 +959,79 @@ pub(crate) struct GuestCharge(());
 
 impl Drop for GuestCharge {
     fn drop(&mut self) {
-        state().guest = 0;
+        let mut state = state();
+        state.guest = 0;
+        state.guest_at_2p27 = false;
     }
 }
 
-/// Before a proof (ZS13b, owner option (c)): `guest` is the memory the dispatcher charged this
-/// proof's guest on top of ZS3's table figure (its guest marker: the claim-time measurement, else
-/// the 4 GiB Mac measurement cap). Record it, so that a server start for this proof counts it as
-/// growth (the shared rule then starts `2^27`, or refuses and pauses, when it keeps `2^28` out),
-/// and check a server that is up or starting (`server_up`) whose setting was chosen without it, as
-/// [`cpu_prover_coming`] does for the CPU prover. `Err` (with the reason) when that setting does not
-/// fit with the guest beside it ([`guest_misfit`]): the caller ends that server first, and the
-/// proof's own start chooses again. Not checked when the operator forced a setting (the forced
-/// start still counts the guest), when `guest` is 0, or when the memory cannot be read.
-pub(crate) fn guest_coming(server_up: bool, guest: u64) -> (GuestCharge, Result<(), String>) {
+/// ZS13b fix round 1: `decision` capped to `2^27` when the dispatcher admitted this proof at
+/// `2^27`'s charge only (`admitted_at_2p27`): the dispatcher reserved that charge, and the worker,
+/// which reads live memory and not the dispatcher's ledger, could otherwise start `2^28` beside it
+/// and run past it. A forced setting is never changed (the dispatcher never falls back from one).
+fn cap_to_admitted(decision: Decision, admitted_at_2p27: bool) -> Decision {
+    match decision {
+        Decision::Start {
+            setting,
+            forced: false,
+        } if admitted_at_2p27 && setting > Setting::Pow27 => {
+            tracing::info!(
+                "SP1 Metal: the rule would start {}, the dispatcher admitted this proof at {}'s \
+                 charge: starting {}",
+                setting.selector(),
+                Setting::Pow27.selector(),
+                Setting::Pow27.selector()
+            );
+            Decision::Start {
+                setting: Setting::Pow27,
+                forced: false,
+            }
+        }
+        other => other,
+    }
+}
+
+/// Before a proof (ZS13b, owner option (c)): `guest` is what the dispatcher told about this
+/// proof (its guest marker): the guest's memory (the claim-time measurement, else the 4 GiB Mac
+/// measurement cap) and whether it admitted the proof at `2^27`'s charge only. Record it, so that
+/// a server start for this proof counts the guest as growth (the shared rule then starts `2^27`,
+/// or refuses and pauses, when it keeps `2^28` out) and is capped to `2^27` when admitted so
+/// ([`cap_to_admitted`]); and check a server that is up or starting (`server_up`) whose setting
+/// was chosen without it, as [`cpu_prover_coming`] does for the CPU prover. `Err` (with the reason)
+/// when that setting is above `2^27` for a proof admitted at `2^27`, or does not fit with the
+/// guest beside it ([`guest_misfit`]): the caller ends that server first, and the proof's own start
+/// chooses again. Not checked when the operator forced a setting (the forced start still counts
+/// the guest), when there is no guest, or (the fit) when the memory cannot be read.
+pub(crate) fn guest_coming(
+    server_up: bool,
+    guest: crate::metal_coexist::Guest,
+) -> (GuestCharge, Result<(), String>) {
     let mut state = state();
-    state.guest = guest;
+    state.guest = guest.bytes;
+    state.guest_at_2p27 = guest.admitted_at_2p27;
     let charge = GuestCharge(());
     let forced = !matches!(
         Setting::from_operator(operator_setting().as_deref()),
         Ok(None)
     );
-    let Some(setting) = state.chosen.filter(|_| server_up && guest > 0 && !forced) else {
+    let Some(setting) = state
+        .chosen
+        .filter(|_| server_up && guest.bytes > 0 && !forced)
+    else {
         return (charge, Ok(()));
     };
+    if guest.admitted_at_2p27 && setting > Setting::Pow27 {
+        let message = format!(
+            "the dispatcher admitted this proof at {}'s charge (its {} charge with the guest did \
+             not fit), and this worker's server runs {}",
+            Setting::Pow27.selector(),
+            setting.selector(),
+            setting.selector()
+        );
+        tracing::warn!("SP1 Metal: {message}");
+        return (charge, Err(message));
+    }
+    let guest = guest.bytes;
     let cpu_prover_coming = state.cpu_prover_coming;
     drop(state);
     let Some(m) = read_host_memory() else {
@@ -2196,6 +2249,40 @@ mod tests {
         }
     }
 
+    /// ZS13b fix round 1: a proof the dispatcher admitted at 2^27's charge only gets a 2^27
+    /// server even where the worker reads room for 2^28 (it cannot see the dispatcher's ledger);
+    /// a 2^27 start, a refusal, a forced setting and a proof admitted at the level are unchanged.
+    #[test]
+    fn a_proof_admitted_at_2p27_gets_a_2p27_server() {
+        let start = |setting, forced| Decision::Start { setting, forced };
+        let roomy = mac(36 * GIB, 30 * GIB);
+        let with = |growth| Reading {
+            growth,
+            ..rd(Some(&roomy))
+        };
+        let rule = decide(None, with(32 << 10));
+        assert_eq!(rule, start(Setting::Pow28, false));
+        assert_eq!(
+            cap_to_admitted(rule.clone(), true),
+            start(Setting::Pow27, false)
+        );
+        assert_eq!(cap_to_admitted(rule, false), start(Setting::Pow28, false));
+        assert_eq!(
+            cap_to_admitted(start(Setting::Pow27, false), true),
+            start(Setting::Pow27, false)
+        );
+        assert_eq!(
+            cap_to_admitted(start(Setting::Pow28, true), true),
+            start(Setting::Pow28, true),
+            "a forced setting is never changed"
+        );
+        let refused = Decision::Refuse {
+            message: "not enough memory".into(),
+            permanent: false,
+        };
+        assert_eq!(cap_to_admitted(refused.clone(), true), refused);
+    }
+
     /// A worker holding its CPU prover drops it before a server start only when it is what keeps
     /// every setting out (the review round 2 run: 20.73 GiB usable with 7.12 GiB held).
     #[test]
@@ -2461,6 +2548,7 @@ mod tests {
             write_failed: false,
             busy: false,
             guest: 0,
+            guest_at_2p27: false,
         }
     }
 

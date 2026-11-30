@@ -86,8 +86,9 @@ pub enum Kind {
     /// that ran and failed is never mistaken for one (a pause written after its error was sent).
     Refused,
     /// Written by the dispatcher just before it sends an SP1 `Prove` on a Mac (ZS13b), removed when
-    /// the proof ends. `pid` is the dispatcher's; `bytes` the guest memory that proof is charged on
-    /// top of the table figure; `what` the slot key.
+    /// the proof ends. `pid` is the dispatcher's; `bytes` the proof's guest memory (its measurement,
+    /// else the 4 GiB Mac measurement cap); `what` the slot key, and whether the proof was admitted
+    /// at `2^27`'s charge ([`GUEST_AT_2P27`]).
     Guest,
 }
 
@@ -206,6 +207,18 @@ pub fn guest_file(state_file: &Path) -> PathBuf {
     let mut name = state_file.as_os_str().to_os_string();
     name.push(GUEST_SUFFIX);
     PathBuf::from(name)
+}
+
+/// The end of a guest marker's `what` (after the slot key) when the dispatcher admitted the proof
+/// at `2^27`'s charge because its `2^28` charge with the guest did not fit (ZS13b fix round 1). The
+/// worker then caps that proof's server to `2^27` ([`guest_admitted_at_2p27`]), so the server's
+/// peak stays under the charge the dispatcher reserved even when the worker reads more memory free
+/// than the dispatcher did.
+pub const GUEST_AT_2P27: &str = " admitted=2^27";
+
+/// Whether a guest marker's `what` (the slot key, then [`GUEST_AT_2P27`] or nothing) says the proof was admitted at `2^27`'s charge.
+pub fn guest_admitted_at_2p27(what: &str) -> bool {
+    what.ends_with(GUEST_AT_2P27)
 }
 
 /// Unix time now (0 if the clock is before 1970).
@@ -333,6 +346,19 @@ mod tests {
             guest_file(&state).file_name().unwrap().to_str().unwrap(),
             "zkminer-sp1-metal-7-metal_0.state.guest"
         );
+        // Fix round 1: the setting the dispatcher admitted the proof at rides in `what`, and
+        // survives the line.
+        for at_2p27 in [false, true] {
+            let what = format!("sp1:metal:0{}", if at_2p27 { GUEST_AT_2P27 } else { "" });
+            assert_eq!(guest_admitted_at_2p27(&what), at_2p27, "{what}");
+            let m = Marker {
+                what,
+                ..marker(Kind::Guest, 1_000_000)
+            };
+            let back = Marker::parse(&m.to_line()).unwrap();
+            assert_eq!(guest_admitted_at_2p27(&back.what), at_2p27);
+        }
+        assert!(!guest_admitted_at_2p27("sp1:metal:0"));
         let now = now_unix();
         assert_eq!(read(&path, Kind::Starting, now), None, "no file");
         let m = marker(Kind::Starting, now.as_secs());
