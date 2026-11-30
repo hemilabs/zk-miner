@@ -306,6 +306,20 @@ time, no memguard action:
   item's lines; `dispatcher.rs` keeps its 16 pre-existing diffs), Linux and Windows type-checks rc 0
   (`logs/r1-*`).
 
+### Fix round 1, re-check on the merged tip
+
+`sp1-metal-int` then moved to `5f5c19d0`, which merges this branch and rustfmts three `assert_eq!`
+lines in the starvation tests. The branch was fast-forwarded to it. The diff from `86e481e2` (where
+the runs above were made) is only inside `run.rs`'s `mod tests`, so the production code is the same.
+The claim sim and the two-backend benchmark were therefore not repeated, and their figures above
+(claim rc 0, no refusal; benchmark rc 0, both rows, SP1 12.05 s at 2^28) apply to this tip. The SP1
+fork's `zkminer/metal` is still `acde45312`. Re-run on `5f5c19d0` (`logs/r1b-*`):
+- rustfmt: no new diffs. Per-file `rustfmt --check` counts are equal to base `ecf86537` (run.rs 114,
+  dispatcher.rs 16, memory.rs 1, sp1_metal_state.rs 0). The repo has older rustfmt diffs elsewhere.
+- unit: `zkminer-prover --features testing --lib` 399 passed, 1 ignored; `zkminer-cli --bin zkminer`
+  216 passed (both under `gpu-run --light`).
+- Linux cross-check rc 0, 29 warnings (same count as before); Windows cross-check rc 0.
+
 ## Linux, Windows, CI, shared files
 
 - **Linux** (`x86_64-unknown-linux-gnu`, `-p zkminer-prover -p zkminer-prove-sp1 -p zkminer-cli
