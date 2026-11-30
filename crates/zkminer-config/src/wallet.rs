@@ -51,20 +51,27 @@ fn load_from_env(env_var: &str) -> Result<PrivateKeySigner> {
 /// user for the life of the process, and in a core dump. A private key read from the environment
 /// must not stay there, so its value bytes are overwritten first.
 ///
+/// Windows is the same through another path: `remove_var` clears the process's environment block,
+/// but the C runtime keeps its own narrow copy of the environment, made at startup from that block,
+/// which `remove_var` (`SetEnvironmentVariableW`) never touches. That copy kept the key for the life
+/// of the process, readable by any process of the same user and in a crash dump; the runtime's
+/// `getenv` points into it, so it is zeroed the same way.
+///
 /// The bytes are the C library's own string for the variable, which it never frees (the
-/// exec-time environment, or a copy only a later `set_var` of this same variable would replace),
-/// so writing them is memory-safe from any thread. The only race is with a concurrent read of
-/// this variable, which may see part of the value zeroed. Only the first entry for the name is
-/// zeroed; an environment that repeats a name is not one a shell or service manager produces.
+/// exec-time environment, or a copy only a later `set_var` of this same variable would replace;
+/// on Windows, a later `_putenv` of it), so writing them is memory-safe from any thread. The only
+/// race is with a concurrent read of this variable, which may see part of the value zeroed. Only
+/// the first entry for the name is zeroed; an environment that repeats a name is not one a shell
+/// or service manager produces.
 pub fn scrub_env_var(name: &str) {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         if let Ok(c_name) = std::ffi::CString::new(name) {
             // SAFETY: `getenv` returns null or a pointer to the value of the variable's
             // NUL-terminated `NAME=VALUE` string; only bytes up to that NUL are written, and the
             // string is not freed (see above).
             unsafe {
-                let mut value = libc::getenv(c_name.as_ptr());
+                let mut value = c_getenv(c_name.as_ptr());
                 while !value.is_null() && *value != 0 {
                     *value = 0;
                     value = value.add(1);
@@ -73,6 +80,24 @@ pub fn scrub_env_var(name: &str) {
         }
     }
     std::env::remove_var(name);
+}
+
+/// The C library's `getenv`: libc's on unix, the Universal C Runtime's on Windows (which every
+/// MSVC-target Rust program links).
+///
+/// # Safety
+/// `name` is a NUL-terminated string.
+#[cfg(unix)]
+unsafe fn c_getenv(name: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    libc::getenv(name)
+}
+
+#[cfg(windows)]
+unsafe fn c_getenv(name: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    extern "C" {
+        fn getenv(name: *const std::ffi::c_char) -> *mut std::ffi::c_char;
+    }
+    getenv(name)
 }
 
 fn load_from_file(path: Option<&str>) -> Result<PrivateKeySigner> {
@@ -810,6 +835,47 @@ pub fn current_user_sid() -> std::io::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    /// Windows: a key read from the environment leaves the C runtime's narrow copy of it, which
+    /// still holds the exec-time value after `remove_var` alone (its `getenv` reads that copy). In
+    /// a child process (this test, run again), so the secret is in its exec-time environment.
+    #[cfg(windows)]
+    #[test]
+    fn a_scrubbed_variable_leaves_the_c_runtimes_copy() {
+        const CHILD: &str = "ZKMINER_TEST_SCRUB_CHILD";
+        const VAR: &str = "ZKMINER_TEST_SCRUB_SECRET";
+        const SECRET: &str = "0x6c0ffee6c0ffee6c0ffee6c0ffee";
+        if std::env::var_os(CHILD).is_some() {
+            let name = std::ffi::CString::new(VAR).unwrap();
+            // The runtime's copy, as the scrub finds it: the same string before and after.
+            let copy = unsafe { super::c_getenv(name.as_ptr()) };
+            assert!(!copy.is_null(), "the child was not given the secret");
+            let read = || {
+                unsafe { std::ffi::CStr::from_ptr(copy) }
+                    .to_bytes()
+                    .to_vec()
+            };
+            assert_eq!(read(), SECRET.as_bytes());
+            super::scrub_env_var(VAR);
+            assert!(std::env::var_os(VAR).is_none());
+            assert!(
+                read().is_empty(),
+                "the secret is still in the C runtime's copy"
+            );
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wallet::tests::a_scrubbed_variable_leaves_the_c_runtimes_copy",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env(VAR, SECRET)
+            .status()
+            .unwrap();
+        assert!(status.success(), "the child's check failed");
+    }
+
     /// A key read from the environment leaves `/proc/self/environ`, which still shows the exec-time
     /// value after `remove_var` alone. In a child process (this test, run again), so the secret is
     /// in its exec-time environment.
