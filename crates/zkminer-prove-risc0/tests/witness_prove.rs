@@ -116,6 +116,7 @@ impl Worker {
             po2: Some(po2),
             program_id: Some(fibonacci().1),
             witness,
+            measured: None,
         });
         loop {
             match self.recv() {

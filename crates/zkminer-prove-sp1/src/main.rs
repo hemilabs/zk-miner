@@ -2522,6 +2522,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 po2: _, // SP1 does not use segment sizing
                 program_id,
                 witness,
+                measured,
             } => {
                 tracing::info!("Proving request {request_id} ({} bytes ELF)", elf.len());
                 // Witness-construction jobs are risc0-only (plan §5.3): proving the empty inline
@@ -2594,6 +2595,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                         &elf,
                         &input_data,
                         program_id,
+                        measured,
                     )
                 }));
                 drop(poller);
@@ -3444,6 +3446,7 @@ fn run_proof(
     elf: &[u8],
     input_data: &[u8],
     program_id: Option<[u8; 32]>,
+    measured: Option<zkminer_prover_protocol::MeasuredRun>,
 ) -> Result<(Vec<u8>, Vec<u8>, f64, u64)> {
     use sp1_sdk::blocking::{Elf, Prover, ProveRequest, SP1Stdin};
     use sp1_sdk::HashableKey;
@@ -3456,13 +3459,28 @@ fn run_proof(
     // no element and halt (empty journal). See guests/sp1/*/src/main.rs.
     stdin.write_slice(input_data);
 
-    // Execute first to get cycle count. Cap the cycles exactly as the MEASURE path does
-    // (`run_execute_sp1`): without it this prove-time execute was the one SP1 run with no cycle bound,
-    // so a claimed-but-hostile guest could spin the executor far past the measured budget on the
-    // prove worker (where it stacks on the warm sp1-gpu-server). The same ELF+input measured feasible,
-    // so the cap never trips a legitimate claimed job.
-    let (public_values, report) = execute_before_proof(prover, elf, &stdin)?;
-    let cycles = sp1_proving_cost(&report);
+    // What the proof must commit, and what it costs. A job this host measured comes with what the
+    // measurement found (`measured`): it executed this ELF on this input (the host's measurement is
+    // keyed by both), capped and checked as `execute_before_proof` would, so it is not executed
+    // again. Otherwise (a job recovered after a restart, an older host) execute first. Cap the cycles
+    // exactly as the MEASURE path does (`run_execute_sp1`): without it this prove-time execute was the
+    // one SP1 run with no cycle bound, so a claimed-but-hostile guest could spin the executor far past
+    // the measured budget on the prove worker (where it stacks on the warm sp1-gpu-server). The same
+    // ELF+input measured feasible, so the cap never trips a legitimate claimed job.
+    let (public_values, cycles) = match measured {
+        Some(measured) => {
+            tracing::info!(
+                "proving as measured ({} cycles, a {}-byte journal), without executing it again",
+                measured.cycles,
+                measured.journal.len()
+            );
+            (measured.journal, measured.cycles)
+        }
+        None => {
+            let (public_values, report) = execute_before_proof(prover, elf, &stdin)?;
+            (public_values.to_vec(), sp1_proving_cost(&report))
+        }
+    };
 
     // Get-or-create the proving key for this ELF. The key depends only on the
     // program (not the input), so it's cached and reused across proofs — no per-proof
@@ -3526,11 +3544,11 @@ fn run_proof(
     let duration_secs = start.elapsed().as_secs_f64();
 
     // The proof must be of THIS job's input, which `verify` below cannot say: a valid proof of another
-    // input passes it, and the SDK's requests carry no id. Execution above saw what this input commits.
-    // Before `verify`, because a proof of another program would otherwise read as an invalid one. A
-    // guest that commits differently from run to run fails this too, and its job then fails its
-    // attempts like any other.
-    if proof.public_values.to_vec() != public_values.to_vec() {
+    // input passes it, and the SDK's requests carry no id. Execution (above, or the measurement's) saw
+    // what this input commits. Before `verify`, because a proof of another program would otherwise
+    // read as an invalid one. A guest that commits differently from run to run fails this too, and
+    // its job then fails its attempts like any other.
+    if proof.public_values.to_vec() != public_values {
         return Err(anyhow::Error::new(ServerLost {
             detail: "the proof it returned is not of this job's input".to_string(),
         }));

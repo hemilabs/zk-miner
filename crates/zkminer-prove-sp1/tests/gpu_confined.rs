@@ -226,6 +226,7 @@ fn a_confined_worker_and_server_prove() {
         po2: None,
         program_id: Some(vkey),
         witness: None,
+        measured: None,
     }) {
         WorkerResponse::ProofResult {
             journal,

@@ -90,7 +90,10 @@ use serde::{Deserialize, Serialize};
 /// still marks the start). A v16 worker would prove the suite at 20, run larger than the dispatcher
 /// plans for, and report no stages. Either 17 is a different wire from 18: the beta's lacks
 /// `Benchmark.po2` and `ProveStage`, max/usability's lacks `BenchmarkEntry.power_state`.
-pub const PROTOCOL_VERSION: u32 = 18;
+/// 19: `Prove` gained `measured`, appended last ([`MeasuredRun`]): what this host's measurement of
+/// the job found, from which an SP1 worker proves without executing the guest again. A v18 frame is
+/// one field short.
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// The risc0-zkvm `major.minor` a risc0 worker must report (`HelloAck.sdk_version`, "risc0-zkvm
 /// X.Y.Z") for this host: the risc0 whose Groth16 verifier parameters give the host's seal selector.
@@ -274,6 +277,14 @@ pub enum WorkerCommand {
         /// only; the other workers refuse it. Appended last, as bincode is positional.
         #[serde(default)]
         witness: Option<WitnessProve>,
+        /// What this host's pre-claim measurement of the job found (protocol v19), when it measured
+        /// the job with its journal: `None` on every other path (a job recovered after a restart, the
+        /// benchmark and calibration paths). An SP1 worker then proves without executing the guest
+        /// again: the measurement ran the same ELF on the same input, capped and checked as that
+        /// execution would be, and the proof must commit its journal. The other workers ignore it.
+        /// Appended last, as bincode is positional.
+        #[serde(default)]
+        measured: Option<MeasuredRun>,
     },
     /// EXECUTE the guest without proving, to measure its true cycle count.
     ///
@@ -544,6 +555,16 @@ pub enum ProveEvent {
     Started,
     /// The attempt's worker reported where it is.
     Stage(StageReport),
+}
+
+/// What a pre-claim measurement found for a job's ELF and input (`WorkerCommand::Prove::measured`,
+/// protocol v19).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeasuredRun {
+    /// The public values the guest committed: the journal its proof must carry.
+    pub journal: Vec<u8>,
+    /// Its cycle count, the quantity `ProofResult.cycles` reports.
+    pub cycles: u64,
 }
 
 /// The input of a witness-construction job's proof (`WorkerCommand::Prove::witness`, protocol v14).
@@ -3483,6 +3504,7 @@ mod tests {
             po2: Some(20),
             program_id: Some([7u8; 32]),
             witness: None,
+            measured: None,
         };
         let bytes = bincode::serialize(&cmd).unwrap();
         let decoded: WorkerCommand = bincode::deserialize(&bytes).unwrap();
@@ -3494,6 +3516,7 @@ mod tests {
                 po2,
                 program_id,
                 witness,
+                measured: _,
             } => {
                 assert_eq!(request_id, 42);
                 assert_eq!(elf, vec![1, 2, 3]);

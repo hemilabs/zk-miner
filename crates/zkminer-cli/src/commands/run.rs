@@ -8194,7 +8194,7 @@ async fn miner_brain(
     // always carries its own peak, closing the desync where an evicted peak let the H1 claim gate read
     // 0 ("unknown, do not gate") for a job whose execute would OOM beside the warm server. The peak is
     // read at the claim gate (finding H1) and threaded into the prove reservation (finding RH2); 0 /
-    // absent = "unknown" (older worker, off-Linux, portable executor) = do not block.
+    // absent = "unknown" (older worker, off-Linux) = do not block.
     let measured_cycles: MeasuredCache =
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     // descriptor hash -> keccak256(inputData). Lets a brain tick resolve a sighting's
@@ -13956,11 +13956,32 @@ async fn process_job_lifecycle(
             let planned = preferred_device(retry_card.as_ref(), snapshot.preferred_device.as_ref());
             let order_for_prove =
                 job_card_order(planned.as_ref(), &eligible_for_prove, &refused_admission);
+            // What the pre-claim measurement found, for an SP1 job that rode one with its journal: the
+            // worker then proves without executing the guest again (`MeasuredRunScope`). A recovered
+            // job carries none and is executed first, as before.
+            let measured_for_prove = match (&snapshot.measured_journal, snapshot.measured_cycles) {
+                (Some((_, journal)), Some(cycles))
+                    if rode_measurement
+                        && backend == zkminer_prover_protocol::BACKEND_SP1
+                        && cycles < UNMEASURABLE_CYCLES =>
+                {
+                    Some(zkminer_prover_protocol::MeasuredRun {
+                        journal: journal.to_vec(),
+                        cycles,
+                    })
+                }
+                _ => None,
+            };
             // This job's pre-claim measured execute PEAK (SP1 only; 0 otherwise), for the dispatcher's
             // RH2 prove reservation — charges the `server + execute` spike so a concurrent other-backend
-            // proof is not admitted into memory the SP1 execute window will consume. Copy, so captured
-            // by value into the move closure.
-            let execute_peak_for_prove = snapshot.measured_peak.unwrap_or(0);
+            // proof is not admitted into memory the SP1 execute window will consume. 0 when the worker
+            // is handed the measurement: it executes nothing before proving. Copy, so captured by value
+            // into the move closure.
+            let execute_peak_for_prove = if measured_for_prove.is_some() {
+                0
+            } else {
+                snapshot.measured_peak.unwrap_or(0)
+            };
             // How long it would take on each slot, as of this attempt (a re-benchmark, or a rate
             // observed since, counts): the dispatcher starts it only where it can finish before its
             // cutoff and queues it by its latest start.
@@ -14072,6 +14093,9 @@ async fn process_job_lifecycle(
                         .and_then(|s| s.get(slot).cloned())
                         .unwrap_or_default()
                 };
+                // Handed to the worker with the job, on this thread (the one `prove_min_vram` runs on).
+                let _measured =
+                    zkminer_prover::dispatcher::MeasuredRunScope::enter(measured_for_prove);
                 // As this job, so a wait for memory keeps its place across attempts.
                 let r = zkminer_prover::dispatcher::with_job_tag(job_tag(job_id), || {
                     zkminer_prover::dispatcher::with_slot_estimates(estimates_for_prove, || {

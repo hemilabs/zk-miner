@@ -4431,6 +4431,37 @@ pub fn with_job_tag<R>(tag: u64, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+thread_local! {
+    /// What the pre-claim measurement of the job being dispatched on this thread found
+    /// (`MeasuredRunScope`).
+    static MEASURED_RUN: std::cell::RefCell<Option<zkminer_prover_protocol::MeasuredRun>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While it lives, the job being dispatched on this thread (a `prove_min_vram` call) is one whose
+/// pre-claim measurement found `measured`: an SP1 worker is handed it with the job
+/// (`WorkerCommand::Prove::measured`) and proves without executing the guest again. `None`, or after
+/// it drops, the worker executes the guest first, as before.
+pub struct MeasuredRunScope(());
+
+impl MeasuredRunScope {
+    pub fn enter(measured: Option<zkminer_prover_protocol::MeasuredRun>) -> Self {
+        MEASURED_RUN.with(|m| *m.borrow_mut() = measured);
+        Self(())
+    }
+}
+
+impl Drop for MeasuredRunScope {
+    fn drop(&mut self) {
+        MEASURED_RUN.with(|m| m.borrow_mut().take());
+    }
+}
+
+/// What a `MeasuredRunScope` set on this thread.
+fn measured_run() -> Option<zkminer_prover_protocol::MeasuredRun> {
+    MEASURED_RUN.with(|m| m.borrow().clone())
+}
+
 /// A job waiting for host memory (`WorkerPool::memory_waiters`).
 #[derive(Debug, Clone)]
 struct MemoryWaiter {
@@ -14740,6 +14771,12 @@ impl WorkerPool {
             po2,
             program_id,
             witness,
+            // SP1's alone: the other workers ignore it.
+            measured: if key.split(':').next() == Some(zkminer_prover_protocol::BACKEND_SP1) {
+                measured_run()
+            } else {
+                None
+            },
         }) {
             // Send failed (broken pipe = worker died before receiving the command).
             Self::mark_slot_failed(&mut slot, entry);

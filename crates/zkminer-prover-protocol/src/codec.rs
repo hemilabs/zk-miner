@@ -335,8 +335,8 @@ mod tests {
     /// max/usability's 17 (`Benchmark.po2`, `ProveStage`) are two different wires from 18.
     #[test]
     fn a_worker_of_either_v13_is_refused() {
-        assert_eq!(PROTOCOL_VERSION, 18);
-        for version in [13, 14, 15, 16, 17] {
+        assert_eq!(PROTOCOL_VERSION, 19);
+        for version in [13, 14, 15, 16, 17, 18] {
             let hello = bincode::serialize(&WorkerResponse::HelloAck {
                 protocol_version: version,
                 backend: "risc0".to_string(),
@@ -608,6 +608,7 @@ mod tests {
                 po2: Some(19),
                 program_id: Some([3u8; 32]),
                 witness: w.clone(),
+                measured: None,
             };
             let mut buf = Vec::new();
             write_message(&mut buf, &cmd).unwrap();
@@ -662,6 +663,7 @@ mod tests {
             po2: None,
             program_id: None,
             witness: None,
+            measured: None,
         })
         .unwrap();
         assert_eq!(
@@ -671,8 +673,8 @@ mod tests {
         );
         assert_eq!(
             &v14[v13.len()..],
-            &[0u8],
-            "and `witness: None` is one trailing byte"
+            &[0u8, 0u8],
+            "and `witness: None` is one trailing byte (and v19's `measured: None` one more)"
         );
         assert!(
             bincode::deserialize::<WorkerCommand>(&v13).is_err(),
@@ -683,6 +685,92 @@ mod tests {
             bincode::deserialize(&bincode::serialize(&witness()).unwrap()).unwrap();
         assert_eq!(w, witness());
         const _: () = assert!(PROTOCOL_VERSION >= 14);
+    }
+
+    /// v19 appended `measured` to `Prove`, after `witness`: it round-trips, every earlier field keeps
+    /// its place (`None` is one trailing byte), and a v18 frame no longer decodes.
+    #[test]
+    fn a_measured_prove_round_trips_and_appends_last() {
+        use crate::types::MeasuredRun;
+        let run = MeasuredRun {
+            journal: vec![1, 2, 3],
+            cycles: 50_838_004,
+        };
+        for m in [None, Some(run.clone())] {
+            let cmd = WorkerCommand::Prove {
+                request_id: 6,
+                elf: vec![0x7f, b'E'],
+                input_data: vec![4],
+                po2: None,
+                program_id: Some([5u8; 32]),
+                witness: None,
+                measured: m.clone(),
+            };
+            let mut buf = Vec::new();
+            write_message(&mut buf, &cmd).unwrap();
+            match read_message::<_, WorkerCommand>(&mut Cursor::new(buf)).unwrap() {
+                WorkerCommand::Prove {
+                    request_id,
+                    input_data,
+                    witness,
+                    measured,
+                    ..
+                } => {
+                    assert_eq!((request_id, input_data, witness), (6, vec![4], None));
+                    assert_eq!(measured, m);
+                }
+                other => panic!("wrong variant: {other:?}"),
+            }
+        }
+
+        #[derive(serde::Serialize)]
+        enum V18Command {
+            _Hello,
+            _Capabilities,
+            _Benchmark,
+            Prove {
+                request_id: u64,
+                elf: Vec<u8>,
+                input_data: Vec<u8>,
+                po2: Option<u8>,
+                program_id: Option<[u8; 32]>,
+                witness: Option<crate::types::WitnessProve>,
+            },
+        }
+        let v18 = bincode::serialize(&V18Command::Prove {
+            request_id: 6,
+            elf: vec![1],
+            input_data: vec![2],
+            po2: None,
+            program_id: None,
+            witness: None,
+        })
+        .unwrap();
+        let v19 = bincode::serialize(&WorkerCommand::Prove {
+            request_id: 6,
+            elf: vec![1],
+            input_data: vec![2],
+            po2: None,
+            program_id: None,
+            witness: None,
+            measured: None,
+        })
+        .unwrap();
+        assert_eq!(
+            &v19[..v18.len()],
+            &v18[..],
+            "every earlier field keeps its place"
+        );
+        assert_eq!(
+            &v19[v18.len()..],
+            &[0u8],
+            "and `measured: None` is one trailing byte"
+        );
+        assert!(
+            bincode::deserialize::<WorkerCommand>(&v18).is_err(),
+            "a v18 Prove must not decode as v19"
+        );
+        const _: () = assert!(PROTOCOL_VERSION >= 19);
     }
 
     /// v14's `JournalDiverged` is appended after `SetupProgress`, and `InputMismatch` after
