@@ -575,7 +575,7 @@ fn run_benchmarks_by_hand(device: Option<u32>) -> i32 {
     }
     canary_or_decline(&*prover);
     // Discarded, as under a host: see `warmup_spec`.
-    let warmup = [zkminer_prover_protocol::warmup_spec(BACKEND_SP1)];
+    let warmup = [zkminer_prover_protocol::warmup_spec()];
     run_benchmarks(prover, &mut held.benchmark_keys, &warmup, &mut |_, _, _| {});
     let programs = zkminer_prover_protocol::benchmark_suite(BACKEND_SP1);
     let mut run = run_benchmarks(

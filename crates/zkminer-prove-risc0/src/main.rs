@@ -2619,7 +2619,7 @@ fn run_benchmarks_with(
     let po2 = default_job_po2();
     let mut failed = Vec::new();
     // Discarded, as under a host: see `warmup_spec`. Its failure still fails the run.
-    let warmup = warmup_spec(BACKEND_RISC0);
+    let warmup = warmup_spec();
     let warmed = match forced_failure_in(knob, "warmup") {
         Some(forced) => {
             tracing::error!("warm-up: {forced}");
