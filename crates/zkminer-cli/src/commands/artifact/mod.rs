@@ -901,16 +901,48 @@ async fn fetch_at_safe(chain: &Chain, manifest: Address, sha256: [u8; 32], max_b
     }
     let m = parse_manifest(&code, manifest, max_bytes, Some(&sha256)).map_err(|e| anyhow::anyhow!("the manifest at the safe head: {e}"))?;
     let mut asm = Assembler::new(&m, Vec::with_capacity(m.length as usize));
-    for batch in m.chunks.chunks(FETCH_BATCH) {
-        let calls: Vec<(&str, Value)> = batch.iter().map(|a| ("eth_getCode", json!([addr_param(*a), at.clone()]))).collect();
-        for (a, r) in batch.iter().zip(chain.rpc.batch(&calls).await?) {
-            let code = data(&r.map_err(|e: NodeError| anyhow::anyhow!("chunk {a}: {e}"))?)?;
+    // Batches of FETCH_BATCH, halved while the RPC refuses one (free plans allow a few requests a
+    // batch, some none), down to single requests.
+    let mut limit = FETCH_BATCH;
+    let mut next = 0;
+    while next < m.chunks.len() {
+        let batch = &m.chunks[next..(next + limit).min(m.chunks.len())];
+        let codes: Vec<Vec<u8>> = if let [a] = batch {
+            vec![chain
+                .code(*a, at.clone())
+                .await
+                .with_context(|| format!("chunk {a}"))?]
+        } else {
+            let calls: Vec<(&str, Value)> = batch
+                .iter()
+                .map(|a| ("eth_getCode", json!([addr_param(*a), at.clone()])))
+                .collect();
+            match chain.rpc.batch(&calls).await {
+                Ok(answers) => batch
+                    .iter()
+                    .zip(answers)
+                    .map(|(a, r)| {
+                        data(&r.map_err(|e: NodeError| anyhow::anyhow!("chunk {a}: {e}"))?)
+                    })
+                    .collect::<Result<_>>()?,
+                Err(e) => {
+                    limit = batch.len() / 2;
+                    eprintln!(
+                        "the RPC refused a batch of {} reads ({e:#}); reading {limit} at a time",
+                        batch.len()
+                    );
+                    continue;
+                }
+            }
+        };
+        for (a, code) in batch.iter().zip(&codes) {
             if code.len() > MAX_CODE_BYTES {
                 bail!("chunk {a}: code longer than {MAX_CODE_BYTES} bytes");
             }
-            let body = chunk_body(&code).map_err(|e| anyhow::anyhow!("chunk {a}: {e}"))?;
+            let body = chunk_body(code).map_err(|e| anyhow::anyhow!("chunk {a}: {e}"))?;
             asm.push(body).map_err(|e| anyhow::anyhow!("chunk {a}: {e}"))?;
         }
+        next += batch.len();
     }
     asm.finish().map_err(|e| anyhow::anyhow!("assembling the artifact: {e}"))
 }

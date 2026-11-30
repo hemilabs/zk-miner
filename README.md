@@ -530,7 +530,9 @@ One read: the endpoint must serve this chain (`eth_chainId`); the manifest and i
 with `eth_getCode` pinned to one block hash, at the safe head (else at the latest block, for a
 fresh publish); a manifest larger than `max_elf_bytes`, or in more chunks than `zkminer artifact
 publish` plans for its length, is refused before any chunk is read; the chunks are read in batches
-of up to 256, each answer capped at what the manifest's length allows, and the assembled bytes
+of up to 256 (halved while the endpoint refuses a batch, as free plans do above a few requests, down
+to single requests; the size that worked is kept), each answer capped at what the manifest's length
+allows, and the assembled bytes
 checked against the manifest's sha256; the whole read is bounded at 30 s. The bytes are then held
 to the registry `elfHash` and the URI's content hash, as any download's. A manifest found invalid
 at the safe head is remembered and not read again; one read there is remembered as its ELF's
