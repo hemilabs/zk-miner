@@ -30,10 +30,15 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # a worker that has run a guest has no network for), and for a stand-in server's in the tests.
 # sp1-sdk depends on it already.
 sp1-primitives = "6.0"
+# For `USES_NATIVE_X86_EXECUTOR`, which executor this build of SP1 runs (see `executor_build`). sp1-sdk
+# depends on it already.
+sp1-core-executor = "6.0"
 
 # Denies the worker the network before it runs a requester's guest (`deny_network`).
 [target.'cfg(target_os = "linux")'.dependencies]
 zkminer-witness-sandbox = { workspace = true }
+# Finds the native executor's markers in a server binary (`executor_build`). Already in the tree.
+memchr = "2"
 
 [build-dependencies]
 sp1-build = "6.0"

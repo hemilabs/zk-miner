@@ -360,6 +360,7 @@ COPY . .
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=target-sp1,target=/build/target \
+    SP1_USE_PORTABLE_EXECUTOR=1 \
     cargo build --release -p zkminer-prove-sp1 --bin zkminer-prove-sp1 \
     && cp target/release/zkminer-prove-sp1 /zkminer-prove-sp1
 
@@ -371,6 +372,12 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
 # fork's, so the SDK cannot tell. The release therefore ships this one beside zkminer-prove-sp1,
 # which installs it. It is built from the exact commit Cargo.lock records for the SDK, so the two can
 # never disagree, using that commit's own Cargo.lock.
+#
+# Like every SP1 build of this workspace (.cargo/config.toml), each server, this one and the HIP and
+# SYCL builds below, is built with SP1's portable executor (SP1_USE_PORTABLE_EXECUTOR=1): `cargo
+# install --git` builds outside the workspace, so the variable is set on the command. The grep after
+# it refuses a server that has the native x86-64 executor's translator or runner in it anyway (the
+# worker checks the server it is given for the same two, `executor_build`).
 FROM sp1-server-cuda-rust-base AS build-sp1-server
 
 # sp1-prover-types' protos import google/protobuf/empty.proto, which Ubuntu ships in libprotobuf-dev:
@@ -422,9 +429,11 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
     REV=$(grep -o 'git+https://github.com/hemilabs/sp1?[^#"]*#[0-9a-f]\{40\}' /build/Cargo.lock | head -1 | cut -d'#' -f2) \
     && test -n "$REV" \
     && echo "building sp1-gpu-server at hemilabs/sp1 $REV" \
-    && CUDA_ARCHS="${SP1_CUDA_ARCHS}" CARGO_TARGET_DIR=/build/target-sp1-server \
+    && CUDA_ARCHS="${SP1_CUDA_ARCHS}" CARGO_TARGET_DIR=/build/target-sp1-server SP1_USE_PORTABLE_EXECUTOR=1 \
        cargo install --locked --root /sp1-server --git https://github.com/hemilabs/sp1 --rev "$REV" sp1-gpu-server \
-    && cp /sp1-server/bin/sp1-gpu-server /sp1-gpu-server
+    && cp /sp1-server/bin/sp1-gpu-server /sp1-gpu-server \
+    && { ! grep -aEq 'MinimalTranspiler|sp1-native-runner' /sp1-gpu-server \
+         || { echo "/sp1-gpu-server was built with SP1's native x86-64 executor; the release ships the portable one (SP1_USE_PORTABLE_EXECUTOR=1)" >&2; exit 1; }; }
 
 # The CUDA runtime the server is linked against, shipped beside zkminer-prove-sp1 so a host needs
 # only the NVIDIA driver: the worker puts its own directory on the server's library path. NVIDIA's
@@ -625,10 +634,12 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
     REV=$(grep -o 'git+https://github.com/hemilabs/sp1?[^#"]*#[0-9a-f]\{40\}' /build/Cargo.lock | head -1 | cut -d'#' -f2) \
     && test -n "$REV" \
     && echo "building sp1-gpu-server (HIP: ${HIP_ARCHS}) at hemilabs/sp1 $REV" \
-    && CARGO_TARGET_DIR=/build/target-sp1-server \
+    && CARGO_TARGET_DIR=/build/target-sp1-server SP1_USE_PORTABLE_EXECUTOR=1 \
        cargo install --locked --root /sp1-server --git https://github.com/hemilabs/sp1 --rev "$REV" sp1-gpu-server \
     && mkdir -p /stage \
     && cp /sp1-server/bin/sp1-gpu-server /stage/sp1-gpu-server-hip \
+    && { ! grep -aEq 'MinimalTranspiler|sp1-native-runner' /stage/sp1-gpu-server-hip \
+         || { echo "/stage/sp1-gpu-server-hip was built with SP1's native x86-64 executor; the release ships the portable one (SP1_USE_PORTABLE_EXECUTOR=1)" >&2; exit 1; }; } \
     && readelf -d /stage/sp1-gpu-server-hip | grep -q 'NEEDED.*\[libamdhip64\.so\.7\]'
 
 # With the HIP runtime it was compiled against, ROCm 10.1's, as sp1-gpu-server-hip-lib/ (the
@@ -748,10 +759,12 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
     REV=$(grep -o 'git+https://github.com/hemilabs/sp1?[^#"]*#[0-9a-f]\{40\}' /build/Cargo.lock | head -1 | cut -d'#' -f2) \
     && test -n "$REV" \
     && echo "building sp1-gpu-server (SYCL) at hemilabs/sp1 $REV" \
-    && CARGO_TARGET_DIR=/build/target-sp1-server \
+    && CARGO_TARGET_DIR=/build/target-sp1-server SP1_USE_PORTABLE_EXECUTOR=1 \
        cargo install --locked --root /sp1-server --git https://github.com/hemilabs/sp1 --rev "$REV" sp1-gpu-server \
     && mkdir -p /stage \
     && cp /sp1-server/bin/sp1-gpu-server /stage/sp1-gpu-server-sycl \
+    && { ! grep -aEq 'MinimalTranspiler|sp1-native-runner' /stage/sp1-gpu-server-sycl \
+         || { echo "/stage/sp1-gpu-server-sycl was built with SP1's native x86-64 executor; the release ships the portable one (SP1_USE_PORTABLE_EXECUTOR=1)" >&2; exit 1; }; } \
     && INTEL_GPU_RUNTIME=/opt/zkminer-intel-gpu \
        stage-intel-worker-libs.sh /stage/sp1-gpu-server-sycl /build/target-sp1-server \
     && rm -rf /build/target-sp1-server

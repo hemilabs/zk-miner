@@ -4431,6 +4431,37 @@ pub fn with_job_tag<R>(tag: u64, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+thread_local! {
+    /// What the pre-claim measurement of the job being dispatched on this thread found
+    /// (`MeasuredRunScope`).
+    static MEASURED_RUN: std::cell::RefCell<Option<zkminer_prover_protocol::MeasuredRun>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While it lives, the job being dispatched on this thread (a `prove_min_vram` call) is one whose
+/// pre-claim measurement found `measured`: an SP1 worker is handed it with the job
+/// (`WorkerCommand::Prove::measured`) and proves without executing the guest again. `None`, or after
+/// it drops, the worker executes the guest first, as before.
+pub struct MeasuredRunScope(());
+
+impl MeasuredRunScope {
+    pub fn enter(measured: Option<zkminer_prover_protocol::MeasuredRun>) -> Self {
+        MEASURED_RUN.with(|m| *m.borrow_mut() = measured);
+        Self(())
+    }
+}
+
+impl Drop for MeasuredRunScope {
+    fn drop(&mut self) {
+        MEASURED_RUN.with(|m| m.borrow_mut().take());
+    }
+}
+
+/// What a `MeasuredRunScope` set on this thread.
+fn measured_run() -> Option<zkminer_prover_protocol::MeasuredRun> {
+    MEASURED_RUN.with(|m| m.borrow().clone())
+}
+
 /// A job waiting for host memory (`WorkerPool::memory_waiters`).
 #[derive(Debug, Clone)]
 struct MemoryWaiter {
@@ -11380,8 +11411,8 @@ impl WorkerPool {
     /// `reserve_host_memory` reads back — makes the committed term reflect the execute window when the
     /// server is WARM, refusing a concurrent other-backend proof that would OOM during it, while a
     /// COLD server (resident ≈ 0) collapses it to the steady estimate, so a first proof is not
-    /// over-declined. Only SP1 stages an execute beside a warm server; a 0 peak (unknown, or the
-    /// portable executor) leaves the estimate as it is.
+    /// over-declined. Only SP1 stages an execute beside a warm server; a 0 peak (unknown: an older
+    /// worker, or off Linux) leaves the estimate as it is.
     fn host_want(&self, key: &str, po2: Option<u8>, execute_peak_bytes: u64) -> u64 {
         let backend = key.split(':').next().unwrap_or(key);
         let want = self.slot_host_peak(key, po2);
@@ -14242,7 +14273,7 @@ impl WorkerPool {
         // so the prove's true transient peak is `server + execute`, which can exceed the steady prove
         // estimate; this lets `prove_on_slot` charge that spike to the host ledger so a concurrent
         // other-backend proof is not admitted into memory the execute window will consume. 0 (older
-        // path, non-SP1, or portable executor with no server-stacking) leaves the charge unchanged.
+        // path, non-SP1, or a peak the worker could not tell) leaves the charge unchanged.
         execute_peak_bytes: u64,
     ) -> Result<SlotProof> {
         // Resolve the segment size now that the card is known: a job's size on THIS slot, else the
@@ -14740,6 +14771,12 @@ impl WorkerPool {
             po2,
             program_id,
             witness,
+            // SP1's alone: the other workers ignore it.
+            measured: if key.split(':').next() == Some(zkminer_prover_protocol::BACKEND_SP1) {
+                measured_run()
+            } else {
+                None
+            },
         }) {
             // Send failed (broken pipe = worker died before receiving the command).
             Self::mark_slot_failed(&mut slot, entry);

@@ -602,6 +602,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 po2,
                 program_id,
                 witness: Some(witness),
+                measured: _,
             } => {
                 if let Err(refused) = guest_may_run(request_id) {
                     write_message(&mut stdout, &refused)?;
@@ -682,6 +683,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 po2,
                 program_id,
                 witness: None,
+                measured: _,
             } => {
                 if let Err(refused) = guest_may_run(request_id) {
                     write_message(&mut stdout, &refused)?;

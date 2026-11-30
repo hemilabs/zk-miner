@@ -14,7 +14,9 @@
 //! through file descriptors (memfds), which no path reaches, and what SP1's final-wrap provers would
 //! put in `/dev/shm` goes to the private directory too (`SP1_SHM_DIR`). No signal to the miner or
 //! another worker; `/proc` is readable (the executor's memory monitor reads its runner child's
-//! entries), but not another process's memory or environment.
+//! entries), but not another process's memory or environment. (The runner, and the memory shared
+//! with it, are SP1's native executor's. The portable one, which zk-miner builds
+//! (`crate::executor_build`), runs the guest in the worker's own process, or the server's.)
 //!
 //! **The server.** The SDK starts the server as `~/.sp1/bin/<SP1_GPU_SERVER_NAME>`. A proving worker
 //! points that name at [`SHIM_PREFIX`]`<the real name>`, a link to this binary, and the real
