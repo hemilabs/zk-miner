@@ -3497,45 +3497,66 @@ pub(crate) fn sp1_metal_floor_bytes(
     setting.peak_bytes(working_set).saturating_add(WORKER_BYTES)
 }
 
-/// SP1 Metal port ZS13b: whether an SP1 proof on a Mac charged at the worker's `level` may instead
-/// be charged at `2^27` ([`Sp1ProofCharge::at_2p27`]): when the level is `2^28` and zk-miner chose
-/// it (no `forced` setting). The worker's own selection (`sp1_metal_sizing::choose_with_growth`,
+/// SP1 Metal port ZS13b: whether an SP1 proof on a Mac may be charged at `2^27`
+/// ([`Sp1ProofCharge::at_2p27`]) instead of at `2^28`, with `level` the worker's (its live ZS3d
+/// record) and `forced` the operator's setting: when zk-miner chooses the setting (nothing forced)
+/// and the worker may run `2^28`. The worker's own selection (`sp1_metal_sizing::choose_with_growth`,
 /// with the proof's guest counted as growth: the guest marker) then starts `2^27` for a proof whose
-/// guest keeps `2^28` out of the memory available, as it already does for any shortage. A forced
-/// setting is never changed, and a paused or `2^27` level is charged `2^27` already.
+/// guest keeps `2^28` out of the memory available, as it already does for any shortage, and a proof
+/// admitted at `2^27`'s charge is capped to `2^27` (the marker's ` admitted=2^27`).
+///
+/// - `2^28`: yes.
+/// - `2^27`, or paused (it resumes at `2^27` at most, `sp1_metal_adapt::Adapter::cap`): no, it is
+///   charged `2^27` already.
+/// - No live record (fix round 2): yes when the working set allows `2^28`
+///   (`WORKING_SET_2P28_MIN_BYTES`). A worker without a record (or one that inherits a dead
+///   writer's `2^28`) may start `2^28`, so the proof is charged `2^28` first
+///   ([`WorkerPool::sp1_metal_proof_charge`]) and, when only `2^27`'s charge fits, admitted at it
+///   and capped. Before, it was charged `2^27`'s figure without the cap, and the worker could start
+///   `2^28` past it (ZS13b's f1-coexist-3 phase C).
 #[cfg(any(target_os = "macos", test))]
 fn sp1_metal_may_fall_back(
     level: Option<crate::sp1_metal_adapt::Level>,
     forced: Option<crate::sp1_metal_sizing::Setting>,
+    working_set: u64,
 ) -> bool {
     use crate::sp1_metal_adapt::Level;
-    use crate::sp1_metal_sizing::Setting;
-    forced.is_none() && level == Some(Level::Run(Setting::Pow28))
+    use crate::sp1_metal_sizing::{Setting, WORKING_SET_2P28_MIN_BYTES};
+    forced.is_none()
+        && match level {
+            Some(Level::Run(Setting::Pow28)) => true,
+            Some(Level::Run(Setting::Pow27) | Level::Paused) => false,
+            None => working_set >= WORKING_SET_2P28_MIN_BYTES,
+        }
 }
 
 /// SP1 Metal port ZS13b: the charge for an SP1 proof on a Mac with ZS3's table figures `at_level`
 /// (the worker's level) and `at_2p27` (present when it may fall back), and the proof's `guest`
-/// (the measurement, else the 4 GiB cap): each figure plus the guest. Fix round 1: each stays
-/// `within_ram` (RAM less the reserve, what the ledger can ever admit), as the table figure does,
-/// so that an unmeasured proof on a 24 GB Mac (19.25 + 4 GiB > 21 GiB) is not refused forever. The
-/// invariant holds there too: 2^27's measured peak with a full 4 GiB guest is 19.12 GiB, under the
-/// 21 GiB the clamp leaves (`memory::the_mac_measure_cap_room_under_the_proof_charge`). A fallback
-/// that the clamp makes no smaller than the charge is dropped.
+/// (the measurement, else the 4 GiB cap): each figure plus the whole guest, never clamped.
+///
+/// Fix round 2: fix round 1 clamped the sum to RAM less the reserve (`within_ram`) so that an
+/// unmeasured proof on a 24 GB Mac was admitted. The worker never starts that proof: its own rule
+/// (`sp1_metal_sizing::misfit`, the guest counted as growth) checks the group peak plus the guest
+/// against its footprint ceiling (RAM less the 3 GiB reserve) and the committed term against RAM,
+/// so on a 24 GB Mac (19.0 + 0.25 GiB at 2^27) it refuses any guest over 1.75 GiB and pauses, and
+/// a claimed proof waited out its window. Unclamped, the dispatcher's committed term (`charge +
+/// reserve <= RAM`, the claim gate and `host_side_refusal`) is the same inequality as the worker's
+/// two (`the_dispatcher_admits_only_what_the_worker_starts_on_a_24gb_mac`), so such a job is not
+/// claimed. A fallback no smaller than the charge is dropped.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn sp1_charge_with_guest(
     at_level: u64,
     at_2p27: Option<u64>,
     guest: u64,
-    within_ram: impl Fn(u64) -> u64,
 ) -> Sp1ProofCharge {
-    let want = within_ram(at_level.saturating_add(guest)).max(at_level);
+    let want = at_level.saturating_add(guest);
     let at_2p27 = at_2p27
-        .map(|f| within_ram(f.saturating_add(guest)).max(f))
+        .map(|f| f.saturating_add(guest))
         .filter(|&c| c < want);
     Sp1ProofCharge {
         want,
         at_2p27,
-        guest: want - at_level,
+        guest,
     }
 }
 
@@ -3551,8 +3572,8 @@ pub struct Sp1ProofCharge {
     /// otherwise, and always off macOS.
     pub at_2p27: Option<u64>,
     /// The guest part of [`Self::want`] (`memory::sp1_proof_guest_bytes`: the measurement, else the
-    /// 4 GiB Mac measurement cap), less what the RAM clamp took on a Mac too small for the whole of
-    /// it (a 24 GB Mac); `0` off macOS. The worker is told the whole guest (the guest marker).
+    /// 4 GiB Mac measurement cap); `0` off macOS. The worker is told the same guest (the guest
+    /// marker).
     pub guest: u64,
 }
 
@@ -3837,33 +3858,38 @@ impl WorkerPool {
     /// SP1 Metal port ZS13b: [`WorkerPool::sp1_proof_charge`] on a Mac with an SP1 slot on the
     /// Apple GPU (`None` otherwise, or for a test's pinned figure). The charge at the level is
     /// `expected_host_peak`'s figure plus the guest; the charge at `2^27` is there when the worker
-    /// may fall back to it ([`sp1_metal_may_fall_back`]).
+    /// may fall back to it ([`sp1_metal_may_fall_back`]). With no live record and a working set
+    /// that allows `2^28` the level charged is `2^28` (fix round 2), so that whichever setting the
+    /// worker starts is within the reservation; `expected_host_peak` itself (the backend-wide claim
+    /// gate before the measurement, ZS11) still charges `2^27` there.
     fn sp1_metal_proof_charge(&self, measured_peak_bytes: u64) -> Option<Sp1ProofCharge> {
+        use crate::sp1_metal_adapt::Level;
+        use crate::sp1_metal_sizing::Setting;
         let (level, forced, working_set) = self.sp1_metal_floor_inputs()?;
+        let fall_back = sp1_metal_may_fall_back(level, forced, working_set);
+        // Fix round 2: a worker with no live record may start 2^28, so it is charged 2^28 first.
+        let charged = if fall_back {
+            Some(Level::Run(Setting::Pow28))
+        } else {
+            level
+        };
         let at_level = self.sp1_metal_figure_at(Self::within_ram(sp1_metal_floor_bytes(
-            level,
+            charged,
             forced,
             working_set,
         )))?;
         let guest = crate::memory::sp1_proof_guest_bytes(measured_peak_bytes);
-        let at_2p27 = sp1_metal_may_fall_back(level, forced)
+        let at_2p27 = fall_back
             .then(|| {
                 self.sp1_metal_figure_at(Self::within_ram(sp1_metal_floor_bytes(
-                    Some(crate::sp1_metal_adapt::Level::Run(
-                        crate::sp1_metal_sizing::Setting::Pow27,
-                    )),
+                    Some(Level::Run(Setting::Pow27)),
                     None,
                     working_set,
                 )))
             })
             .flatten()
             .filter(|&f| f < at_level);
-        Some(sp1_charge_with_guest(
-            at_level,
-            at_2p27,
-            guest,
-            Self::within_ram,
-        ))
+        Some(sp1_charge_with_guest(at_level, at_2p27, guest))
     }
 
     /// SP1 Metal port ZS13b: the guest marker for an SP1 proof on slot `key` about to be sent
@@ -8687,13 +8713,15 @@ impl WorkerPool {
     /// portable executor) leaves the estimate as it is.
     ///
     /// SP1 Metal port ZS13b: an SP1 proof on a Mac is also charged its guest on top of the steady
-    /// estimate ([`Self::sp1_proof_charge`]), unchanged elsewhere.
+    /// estimate, and at least its proof charge ([`Self::sp1_proof_charge`]: with no live record
+    /// that is `2^28`'s figure, fix round 2), unchanged elsewhere.
     fn host_want(&self, key: &str, po2: Option<u8>, execute_peak_bytes: u64) -> u64 {
         let backend = key.split(':').next().unwrap_or(key);
         let want = self.expected_host_peak_at_po2(backend, po2);
         #[cfg(target_os = "macos")]
         let want = if backend == zkminer_prover_protocol::BACKEND_SP1 {
-            want.saturating_add(self.sp1_proof_charge(execute_peak_bytes).guest)
+            let charge = self.sp1_proof_charge(execute_peak_bytes);
+            want.saturating_add(charge.guest).max(charge.want)
         } else {
             want
         };
@@ -11536,6 +11564,26 @@ impl WorkerPool {
         // (macOS; removed when this function returns).
         #[cfg(target_os = "macos")]
         let _sp1_guest = self.sp1_metal_guest_marker(key, execute_peak_bytes, admitted_at_2p27);
+        // Fix round 2: a proof admitted at 2^27's charge only is sent only when the worker can be
+        // told so (the marker caps its server to 2^27). Without the marker the worker could start
+        // or keep 2^28 past the reservation, so the proof is refused as a shortage it has not
+        // attempted (the caller waits for memory, as for any shortage) instead.
+        #[cfg(target_os = "macos")]
+        if admitted_at_2p27 && _sp1_guest.is_none() {
+            tracing::warn!(
+                "{key}: this SP1 proof was admitted at 2^27's charge only and its guest marker could \
+                 not be written, so its server could not be capped to 2^27: not sending it now"
+            );
+            return Err(anyhow::Error::new(
+                zkminer_prover_protocol::types::HostMemoryShortage {
+                    attempted: false,
+                    slot_key: key.to_string(),
+                    needed: want,
+                    reserved: self.reserved_host_memory(),
+                    available: crate::memory::mem_available_bytes().unwrap_or(0),
+                },
+            ));
+        }
         #[cfg(not(target_os = "macos"))]
         let _ = admitted_at_2p27;
 
@@ -18304,6 +18352,34 @@ mod sp1_metal_coexist_tests {
             assert_eq!(c.at_2p27, None, "{level:?}");
             assert_eq!(c.want, pool.expected_host_peak("sp1") + (32 << 10));
         }
+        // Fix round 2: no live record. A worker without one may start 2^28, so where the working
+        // set allows 2^28 the proof is charged 2^28's figure first, with 2^27's (what the
+        // backend-wide gate charges, `expected_host_peak`) as the fallback; the prove path agrees.
+        let _ = std::fs::remove_file(&path);
+        let (level, forced_setting, ws) = pool.sp1_metal_floor_inputs().unwrap();
+        assert_eq!(level, None);
+        let c = pool.sp1_proof_charge(32 << 10);
+        assert_eq!(c.guest, 32 << 10);
+        if forced_setting.is_none() && ws >= crate::sp1_metal_sizing::WORKING_SET_2P28_MIN_BYTES {
+            let at_2p28 = pool
+                .sp1_metal_figure_at(WorkerPool::within_ram(sp1_metal_floor_bytes(
+                    Some(Level::Run(Setting::Pow28)),
+                    None,
+                    ws,
+                )))
+                .unwrap();
+            assert_eq!(c.want, at_2p28 + (32 << 10));
+            assert_eq!(
+                c.at_2p27,
+                Some(pool.expected_host_peak("sp1") + (32 << 10)),
+                "2^27's figure is the fallback"
+            );
+            assert_eq!(pool.host_want(key, None, 32 << 10), c.want);
+            assert_eq!(pool.host_want_2p27(key, 32 << 10), c.at_2p27);
+        } else {
+            assert_eq!(c.at_2p27, None);
+            assert_eq!(c.want, pool.expected_host_peak("sp1") + (32 << 10));
+        }
         // The guest marker the worker reads: the guest, until the proof ends.
         write(Level::Run(Setting::Pow28));
         let marker_path = coexist::guest_file(&path);
@@ -18371,17 +18447,31 @@ mod sp1_proof_charge_tests {
     use crate::sp1_metal_adapt::Level;
     use crate::sp1_metal_sizing::{Setting, GIB};
 
-    /// The worker may fall back to 2^27 only from a 2^28 it chose (not a forced setting, and not
-    /// from 2^27 or a pause, which are charged 2^27 already).
+    /// The worker may fall back to 2^27 only from a 2^28 it may choose: a 2^28 level, or (fix
+    /// round 2) no live record on a working set that allows 2^28; never from a forced setting, a
+    /// 2^27 level or a pause (charged 2^27 already, a pause resumes at 2^27 at most).
     #[test]
     fn only_a_chosen_2p28_falls_back() {
         let run = |s| Some(Level::Run(s));
-        assert!(sp1_metal_may_fall_back(run(Setting::Pow28), None));
-        assert!(!sp1_metal_may_fall_back(run(Setting::Pow27), None));
-        assert!(!sp1_metal_may_fall_back(Some(Level::Paused), None));
-        assert!(!sp1_metal_may_fall_back(None, None));
+        let ws = 28 * GIB;
+        assert!(sp1_metal_may_fall_back(run(Setting::Pow28), None, ws));
+        assert!(!sp1_metal_may_fall_back(run(Setting::Pow27), None, ws));
+        assert!(!sp1_metal_may_fall_back(Some(Level::Paused), None, ws));
+        assert!(sp1_metal_may_fall_back(None, None, ws));
+        assert!(sp1_metal_may_fall_back(
+            None,
+            None,
+            crate::sp1_metal_sizing::WORKING_SET_2P28_MIN_BYTES
+        ));
+        // A 24 GB Mac's 16 GiB working set never runs 2^28: nothing to fall back from.
+        assert!(!sp1_metal_may_fall_back(None, None, 16 * GIB));
         for forced in [Setting::Pow27, Setting::Pow28] {
-            assert!(!sp1_metal_may_fall_back(run(Setting::Pow28), Some(forced)));
+            assert!(!sp1_metal_may_fall_back(
+                run(Setting::Pow28),
+                Some(forced),
+                ws
+            ));
+            assert!(!sp1_metal_may_fall_back(None, Some(forced), ws));
         }
     }
 
@@ -18420,45 +18510,92 @@ mod sp1_proof_charge_tests {
         assert_eq!(alone.pick(roomy), Some(alone.want));
     }
 
-    /// Fix round 1: the guest-inclusive charge stays within RAM less the reserve, so that a Mac
-    /// too small for the whole of it (a 24 GB Mac: 19.25 GiB at 2^27, 21 GiB of room) admits an
-    /// unmeasured proof on an idle Mac instead of refusing it forever; on a 36 GiB Mac nothing is
-    /// clamped; a fallback the clamp makes no smaller than the charge is dropped.
+    /// Fix round 2: the guest-inclusive charge is never clamped (fix round 1 clamped it to RAM less
+    /// the reserve): each figure plus the whole guest.
     #[test]
-    fn the_guest_inclusive_charge_stays_within_ram() {
-        let reserve = crate::memory::DEFAULT_HOST_RESERVE_BYTES;
-        let room = |total: u64| move |f: u64| f.min(total - reserve);
+    fn the_guest_inclusive_charge_is_the_figure_plus_the_whole_guest() {
         let cap = crate::memory::SP1_METAL_MEASURE_CAP_BYTES;
-        // A 24 GB Mac, 2^27's table figure (no fallback from 2^27).
         let tier_24 = 77 * GIB / 4;
-        let c = sp1_charge_with_guest(tier_24, None, cap, room(24 * GIB));
-        assert_eq!((c.want, c.guest, c.at_2p27), (21 * GIB, 7 * GIB / 4, None));
-        // An idle 24 GB Mac with the warm server (8 GiB resident, credited) and room in the live
-        // term for either figure: only the committed term (nothing else held, RAM less the
-        // reserve) tells them apart, and it can never admit the unclamped one.
-        let idle_24 = |w: u64| crate::memory::can_admit(w, 8 * GIB, 0, 23 * GIB, 24 * GIB, reserve);
-        assert!(idle_24(c.want), "admitted on an idle 24 GB Mac");
-        assert!(!idle_24(tier_24 + cap), "the unclamped charge never was");
-        // A small measured guest there: not clamped.
-        let small = sp1_charge_with_guest(tier_24, None, 32 << 10, room(24 * GIB));
-        assert_eq!((small.want, small.guest), (tier_24 + (32 << 10), 32 << 10));
-        // A 36 GiB Mac at 2^28 with a fallback: the whole guest on both.
-        let c = sp1_charge_with_guest(22 * GIB, Some(82 * GIB / 4), cap, room(36 * GIB));
+        let c = sp1_charge_with_guest(tier_24, None, cap);
+        assert_eq!((c.want, c.guest, c.at_2p27), (tier_24 + cap, cap, None));
+        let c = sp1_charge_with_guest(22 * GIB, Some(82 * GIB / 4), 32 << 10);
         assert_eq!(
             c,
             Sp1ProofCharge {
-                want: 26 * GIB,
-                at_2p27: Some(82 * GIB / 4 + cap),
-                guest: cap
+                want: 22 * GIB + (32 << 10),
+                at_2p27: Some(82 * GIB / 4 + (32 << 10)),
+                guest: 32 << 10
             }
         );
-        // A table figure already past the room (2^28 on a 24 GB Mac): never lowered; the
-        // fallback, clamped, is kept while it is smaller.
-        let c = sp1_charge_with_guest(22 * GIB, Some(82 * GIB / 4), cap, room(24 * GIB));
-        assert_eq!((c.want, c.at_2p27), (22 * GIB, Some(21 * GIB)));
-        // Both clamped to the same room (26 GiB of RAM: 23 GiB): no fallback left.
-        let c = sp1_charge_with_guest(22 * GIB, Some(82 * GIB / 4), cap, room(26 * GIB));
-        assert_eq!((c.want, c.at_2p27), (23 * GIB, None));
+        // A fallback no smaller than the charge is dropped.
+        let c = sp1_charge_with_guest(20 * GIB, Some(20 * GIB), cap);
+        assert_eq!(c.at_2p27, None);
+    }
+
+    /// Fix round 2 (review r2's major finding): on a 24 GB Mac the dispatcher admits an SP1 proof
+    /// (its claim gate and `host_side_refusal`: the committed term, on an idle Mac with room in
+    /// the live term) exactly when the SP1 worker's own rule starts its 2^27 server beside the
+    /// proof's guest (`sp1_metal_sizing::misfit` with the guest as growth: the footprint ceiling
+    /// at RAM less the 3 GiB reserve, as the dispatcher spawns it, and the committed term), for
+    /// every guest: up to 1.75 GiB, and never an unmeasured proof (the 4 GiB cap). Fix round 1's
+    /// clamp to 21 GiB admitted guests the worker then refused (a pause, and a claimed proof
+    /// waiting out its window). Also on a 32 GB Mac (2^27 at a 22 GiB working set, the 28 GiB
+    /// row's figure) and on 36 GiB at 2^28, where every guest up to the cap is taken.
+    #[test]
+    fn the_dispatcher_admits_only_what_the_worker_starts() {
+        use crate::sp1_metal_sizing::{misfit, HostMemory};
+        let reserve = crate::memory::DEFAULT_HOST_RESERVE_BYTES;
+        assert_eq!(reserve, crate::sp1_metal_sizing::RESERVE_BYTES);
+        let cap = crate::memory::SP1_METAL_MEASURE_CAP_BYTES;
+        for (ram, working_set, level, take_up_to) in [
+            (24 * GIB, 16 * GIB, Setting::Pow27, 7 * GIB / 4),
+            (32 * GIB, 22 * GIB, Setting::Pow27, cap),
+            (36 * GIB, 28 * GIB, Setting::Pow28, cap),
+        ] {
+            let table = sp1_metal_floor_bytes(Some(Level::Run(level)), None, working_set);
+            let worker = |guest: u64| {
+                let m = HostMemory {
+                    host_ram: ram,
+                    // Room in the live term: only the ceiling and the committed term decide.
+                    available: ram,
+                    working_set,
+                    risc0_held: 0,
+                    own_server_held: 0,
+                    worker_held: 0,
+                    ceiling: Some(ram - reserve),
+                };
+                misfit(&m, level, guest, 0).is_none()
+            };
+            for guest in [
+                32 << 10,
+                9 << 20,
+                GIB,
+                7 * GIB / 4,
+                7 * GIB / 4 + 1,
+                2 * GIB,
+                3 * GIB,
+                cap,
+            ] {
+                for measured in [guest, 0] {
+                    let guest = crate::memory::sp1_proof_guest_for(measured, true);
+                    let charge = sp1_charge_with_guest(table, None, guest);
+                    let dispatcher = !beyond_committed_room(0, 0, charge.want, reserve, ram)
+                        && crate::memory::can_admit(charge.want, 0, 0, ram, ram, reserve);
+                    assert_eq!(
+                        dispatcher,
+                        worker(guest),
+                        "{} GiB Mac, guest {guest}: the dispatcher and the worker disagree",
+                        ram / GIB
+                    );
+                    assert_eq!(
+                        dispatcher,
+                        guest <= take_up_to,
+                        "{} GiB, {guest}",
+                        ram / GIB
+                    );
+                }
+            }
+        }
     }
 
     /// Without an SP1 slot on the Apple GPU (every Linux and Windows host, and here a CUDA slot)

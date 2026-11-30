@@ -7294,10 +7294,19 @@ async fn miner_brain(
                     {
                         if memory_skips_this_tick.insert("sp1:guest".to_string()) {
                             let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+                            // ZS13b fix round 2: a charge past RAM less the reserve never fits
+                            // this Mac (the SP1 worker would refuse it too), so say so.
+                            let least = charge.at_2p27.unwrap_or(charge.want);
+                            let never =
+                                zkminer_prover::memory::mem_total_bytes().is_some_and(|t| {
+                                    least.saturating_add(
+                                        zkminer_prover::memory::DEFAULT_HOST_RESERVE_BYTES,
+                                    ) > t
+                                });
                             let detail = format!(
                                 "Not claiming SP1 job {} now: its proof is charged ~{:.2} GiB of \
                                  host RAM (the SP1 server's figure plus its guest's {:.2} GiB{}), \
-                                 which does not fit beside what is running.",
+                                 which {}.",
                                 short_id(jid),
                                 gib(charge.want),
                                 gib(charge.guest),
@@ -7305,6 +7314,11 @@ async fn miner_brain(
                                     .at_2p27
                                     .map(|c| format!(", {:.2} GiB at 2^27", gib(c)))
                                     .unwrap_or_default(),
+                                if never {
+                                    "this Mac's memory cannot hold beside its 3 GiB reserve"
+                                } else {
+                                    "does not fit beside what is running"
+                                },
                             );
                             tracing::warn!("{detail}");
                             state.write().await.add_log(LogLevel::Warn, detail);

@@ -34,8 +34,10 @@ use zkminer_prover::sp1_metal_coexist::{self as coexist, Kind};
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const RISC0: &str = "risc0:metal:0";
 const SP1: &str = "sp1:metal:0";
-/// The SP1 fibonacci guest's claim-time measurement (`peak_host_bytes`), rounded up: 32-64 KiB in
-/// the claim sim (SP1-ZS13b.md, `f1-claim-u2j3`). Phase C sends its proof with it, as a claim does.
+/// The SP1 fibonacci guest's claim-time measurement (`peak_host_bytes`) that phase C sends its
+/// proof with, as a claim does. Measured from 32 KiB to about 9 MiB (SP1-ZS13b.md: the claim sim's
+/// runs and review r2's); 64 KiB is a typical value, and the charge difference across that range
+/// (under 0.01 GiB) does not change what the phase tests.
 const SP1_FIB_GUEST_PEAK: u64 = 64 << 10;
 
 fn gib(b: u64) -> String {

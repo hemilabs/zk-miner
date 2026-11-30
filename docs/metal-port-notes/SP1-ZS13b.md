@@ -21,9 +21,9 @@ each run only (`ZKMINER_SP1_METAL=1`).
 | Site | Before | Now (macOS, SP1 slot on the Apple GPU) |
 |---|---|---|
 | `memory::sp1_proof_guest_bytes(measured)` | (new) | The guest part: the measurement (`ExecuteMeasurement::peak_host_bytes`), or the 4 GiB cap when it is 0 (unknown). Off macOS it is 0. The pure rule is `sp1_proof_guest_for(measured, mac)`. |
-| `dispatcher::WorkerPool::sp1_proof_charge(measured)` → `Sp1ProofCharge { want, at_2p27, guest }` | (new) | `want` = `expected_host_peak("sp1")` (ZS3's table figure for the worker's level, at least the stored figure) **+ guest**, kept within RAM less the reserve (fix round 1, `sp1_charge_with_guest`: only a 24 GB Mac is clamped). `at_2p27` = the same at 2^27, present only when the worker runs a 2^28 it chose itself (`sp1_metal_may_fall_back`: not a forced setting, not already 2^27 or paused). `pick(fits)` returns `want` if it fits, else `at_2p27` if that fits, else `None`. Off macOS, or for a figure a test pinned, the charge is `expected_host_peak("sp1")` alone, with no guest and no fallback. |
+| `dispatcher::WorkerPool::sp1_proof_charge(measured)` → `Sp1ProofCharge { want, at_2p27, guest }` | (new) | `want` = `expected_host_peak("sp1")` (ZS3's table figure for the worker's level, at least the stored figure) **+ guest**, never clamped (`sp1_charge_with_guest`; fix round 1's clamp to RAM less the reserve was removed in fix round 2). With no live ZS3d record and a working set that allows 2^28, the level charged is 2^28 (fix round 2). `at_2p27` = the same at 2^27, present only when the worker may run a 2^28 it chose itself (`sp1_metal_may_fall_back`: a 2^28 level, or no live record on a working set ≥ 24 GiB; not a forced setting, not 2^27 or paused). `pick(fits)` returns `want` if it fits, else `at_2p27` if that fits, else `None`. Off macOS, or for a figure a test pinned, the charge is `expected_host_peak("sp1")` alone, with no guest and no fallback. |
 | `expected_host_peak("sp1")` | table figure for the level, at least the stored figure | Unchanged in value. The rule moved into `sp1_metal_figure_at` / `sp1_metal_floor_inputs` / `within_ram` so the charge can use it at 2^27 too. |
-| `host_want` (prove path: the reservation, `host_side_refusal`, the ZS11 RISC Zero busy marker and the memory wait's `needed`) | expected peak, at least the execute spike over the warm server | + guest (macOS, SP1). The execute-spike rule is unchanged (`with_execute_spike`). |
+| `host_want` (prove path: the reservation, `host_side_refusal`, the ZS11 RISC Zero busy marker and the memory wait's `needed`) | expected peak, at least the execute spike over the warm server | + guest, and at least `sp1_proof_charge(..).want` (macOS, SP1; fix round 2: so a no-record proof is reserved at 2^28's charge first). The execute-spike rule is unchanged (`with_execute_spike`). |
 | `prove_on_slot`: `host_side_refusal` | refused when `host_want` cannot be admitted | Refused only when the 2^27 charge cannot be admitted either (`host_want_2p27`), when the worker may fall back. |
 | `prove_on_slot`: reservation | `reserve_host_memory(want)`, then `make_host_room` | Fix round 1: `reserve(want)`, `make_host_room(want)` (idle workers are recycled for 2^28 first, as before ZS13b), then `reserve` / `make_host_room` at 2^27's charge (logged), then the measurement preemption at `want`, then at 2^27's. The typed shortage reports the smallest charge (`needed` = 2^27's when there is a fallback). |
 | `prove_on_slot`: before the `Prove` is sent | — | **Guest marker** `<state file>.guest` (`sp1_metal_coexist::Kind::Guest`: dispatcher pid, the whole guest, the slot key, and, fix round 1, ` admitted=2^27` after the key when the proof was admitted at 2^27's charge: `GUEST_AT_2P27`). It is removed when the proof ends; a stale marker from an earlier proof is removed. |
@@ -49,9 +49,10 @@ the table figure. The test checks that for ecdsa-verify at 2^28 (21.21 ≤ 22.0;
 4 GiB guest), zkop-mix at 2^28 (5.95 GiB) and zkop-mix on the 24 GB tier (19.25 − 15.12 = 4.13 GiB).
 It covers guests of 32 KiB, 42 MiB, 1 GiB, 3 GiB and 4 GiB, each both measured and unmeasured.
 Fix round 1: the test computes the charge with the dispatcher's own rule (`sp1_charge_with_guest`).
-On the 24 GB tier that clamps an unmeasured proof to 21 GiB, which still leaves 1.88 GiB above
-zkop-mix's peak plus a 4 GiB guest. The doc now says the condition is a measured one (see Remaining
-risks).
+Fix round 2 removed that clamp: a 24 GB Mac admits a guest of up to 1.75 GiB (charge 21 GiB,
+4.13 GiB above zkop-mix's peak with it) and never an unmeasured proof, which is exactly what the
+worker's own rule starts its server beside. The doc says the condition is a measured one, and that
+it does not cover the 2^27 fallback on a 36 GB Mac (see Remaining risks).
 
 ## Tests (unit), on this Mac
 
@@ -75,8 +76,12 @@ Results:
 
 ## Live runs on this Mac (36 GB M5 Max), KS1 forced on for the run only
 
-All runs used exclusive `gpu-run --huge --no-budget` with memguard running. memguard took no action,
-and one heavy SP1 process ran at a time. The tools are copies of ZS13's (`tools/claim.sh`,
+All runs used exclusive `gpu-run --huge --no-budget` with memguard running, and one heavy SP1 process
+ran at a time. Correction (fix round 2, review r2): memguard did act. It paused (SIGSTOP) the SP1
+server for about 5 s for "fast wired growth" during the round-0 ecdsa-verify run (12:55:53-12:55:58
+local, inside `logs/ecdsa-j1`) and during fix round 1's (14:33:37-14:33:42, inside
+`logs/f1-ecdsa-j1`), and in the reviewers' runs (`~/zkminer/.gpulock/memguard.log`). Those wall
+times include that stop. Every proof still passed. The tools are copies of ZS13's (`tools/claim.sh`,
 `clean.sh`, `run-sampled.py`, with the own-process-tree sampler). The HOME is an APFS clone of ZS13's
 (circuits symlinked, nothing downloaded).
 
@@ -160,9 +165,17 @@ ZKMINER_TEST_SP1_FIB_N=10 ZKMINER_TEST_SP1_JOBS=1`; a new knob in `sp1_metal_cla
 - **The worker's 2^27 cap was not exercised live.** It needs a warm 2^28 level and memory in the
   1.5 GiB band between the two charges after recycling. `cap_to_admitted`, `guest_coming` and the
   marker round trip are unit-tested.
-- **A level with no live record is charged 2^27 (ZS11 fix round 1, not this item).** The worker may
-  then inherit 2^28 and start it. `f1-coexist-3` phase C did: charged 20.50 GiB, with a server
-  `phys_footprint` lifetime max of 10.73 GiB for fibonacci.
+- **A level with no live record** (fixed in fix round 2). It was charged 2^27 (ZS11 fix round 1) and
+  the worker could inherit 2^28 and start it (`f1-coexist-3` phase C: charged 20.50 GiB, server
+  `phys_footprint` lifetime max 10.73 GiB for fibonacci). Now the proof charge is 2^28's first, with
+  the 2^27 fallback and its cap. The backend-wide claim gate before the measurement still charges
+  2^27 there, so it does not refuse a claim the per-job gate's fallback would admit.
+- **The 2^27 fallback can pass its charge whatever the guest** (review r2). 2^27's 28 GiB-budget
+  figure (20.5 GiB with the worker) is not an upper bound: the Groth16 helper sizes its heap from
+  the memory then free. The review's busy-Mac claim sim ran at 2^27 with 80-180 KiB guests and
+  peaked at 20.89 GiB (SP1 group), 0.39 GiB over, inside the 3 GiB reserve. The "by construction"
+  statement covers 2^28 and the 24 GB tier only; `memory.rs` now says so. The tier table is not
+  changed (item rule).
 - **A warm server that does not fit beside a large guest is restarted for that proof** (about 4-5 s,
   ZS3d's switch). `f1-coexist` did this live for the unmeasured 4 GiB guest. The SDK printed its
   known prewarm panic (SP1-ZS10.md U2) and recovered. Small guests (the claim sim's 32-64 KiB,
@@ -174,8 +187,9 @@ ZKMINER_TEST_SP1_FIB_N=10 ZKMINER_TEST_SP1_JOBS=1`; a new knob in `sp1_metal_cla
   only the convenience path (`prove`, `execute_peak_bytes` 0) meets it.
   - On a 36 GiB Mac it needs about 27.5 GiB available for 2^27 (`f1-coexist`: proved at 2^27, after
     the worker ended its 2^28 prewarm).
-  - On a 24 GB Mac the charge is clamped to 21 GiB, so it is admitted when the warm server's credit
-    and the live memory allow it. It is no longer refused forever.
+  - On a 24 GB Mac it is never admitted (19.25 + 4 + 3 > 24 GiB), and neither is a measured guest
+    over 1.75 GiB. The worker would refuse both (fix round 2: fix round 1's clamp admitted them and
+    the worker then paused the proof).
 - **The claim sim's assertion "admitted at the level" assumes an idle Mac.** It predates ZS13b. Tries
   1 and 2 of round 0 failed on it while other agents were building; this round's runs passed.
 - **A claim can still be refused at dispatch after the claim gate admitted it** (review r1, ecdsa
@@ -196,7 +210,7 @@ everything below was re-run on that tip. The SP1 fork had also moved, from `acde
 | Admitted at 2^27's charge while the worker runs 2^28 | minor (x2) | The guest marker says ` admitted=2^27`, and the worker caps that proof's server to 2^27 (`cap_to_admitted`). A warm 2^28 server is ended first (`guest_coming`) |
 | The 2^27 fallback skips recycling idle workers | minor | New order: 2^28 (reserve, then recycle), then 2^27 (reserve, then recycle), then the measurement preemption |
 | The shortage reports the 2^28 charge | minor | `needed` is the smallest charge the proof could run at |
-| The guest-inclusive charge is never admitted on a 24 GB Mac | minor | Clamped within RAM less the reserve (`sp1_charge_with_guest`). The invariant test computes through it |
+| The guest-inclusive charge is never admitted on a 24 GB Mac | minor | Clamped within RAM less the reserve (`sp1_charge_with_guest`). The invariant test computes through it. **Reverted in fix round 2**: the worker refused what the clamp admitted |
 | The level persists after a large guest | minor | Documented (Selection) |
 | The invariant is conditional on measured peaks | minor | Documented in `memory.rs` and Remaining risks; owner step |
 | The claim sim assumes an idle Mac | minor | Documented (predates ZS13b) |
@@ -207,7 +221,7 @@ everything below was re-run on that tip. The SP1 fork had also moved, from `acde
 **Unit tests (new or changed).**
 
 - `dispatcher::sp1_proof_charge_tests::the_guest_inclusive_charge_stays_within_ram`: 24 GB clamp,
-  the committed term, fallback kept or dropped.
+  the committed term, fallback kept or dropped (replaced in fix round 2).
 - `an_sp1_proof_on_a_mac_is_charged_its_guest`: the marker with ` admitted=2^27` carries the whole
   4 GiB unmeasured guest.
 - `sp1_metal_coexist` tests: the suffix round trip.
@@ -273,12 +287,83 @@ Full hashes: `scratch/sp1/W7/ZS13b/fix1/binaries.sha256`.
     - A2: prewarmed again.
     - D: not exercised, as in ZS11's `r2-e10`.
 
+## Fix round 2
+
+`sp1-metal-int` had not moved (still `28f6db55`, already merged at `cecc3d9e`), so there was nothing
+to merge. The SP1 fork is still at `96d2f582a`. Everything below was re-run on this round's tip.
+
+| Review finding | Severity | Resolution |
+|---|---|---|
+| The 24 GB clamp lets the dispatcher and the claim gate admit SP1 proofs that the worker's tier rule always refuses on a 24 GB Mac. The worker then pauses, and a claimed proof waits out its window | major | **Clamp removed.** `sp1_charge_with_guest` is now the figure plus the whole guest. The dispatcher's committed term (`charge + 3 GiB ≤ RAM`: the claim gate's `backend_fits_for_claim` and `host_side_refusal`) is then the same inequality as the worker's ceiling check (`group + guest ≤ RAM − 3 GiB`, the ceiling the dispatcher spawns it with) and committed check (`misfit`). On a 24 GB Mac both admit a guest up to 1.75 GiB and never an unmeasured proof. New test `the_dispatcher_admits_only_what_the_worker_starts` runs both rules for 24, 32 and 36 GiB Macs and 8 guests, measured and unmeasured. It calls the worker's own `sp1_metal_sizing::misfit`; the file is shared by `#[path]`, so this is the same code. The CLI's per-job decline now says when the charge can never fit this Mac. Such a job is not claimed. The H1 gate still measures it (up to about 3 GiB on 24 GB), which costs a measurement and no penalty |
+| No live record: charged 2^27's figure without the 2^27 cap | minor | `sp1_metal_may_fall_back` now also covers "no live record" when the working set allows 2^28 (≥ 24 GiB). The proof is charged 2^28 first, and `host_want` takes at least that charge. When only 2^27's fits, the proof is admitted at it and the marker says ` admitted=2^27`. A paused level is still charged 2^27 only, because a pause resumes at 2^27 at most (`Adapter::cap`) |
+| The dispatcher (free + external + purgeable) and the worker (free + inactive) read memory differently | minor | Not changed; documented (Remaining risks). It is safe for the machine: the worker refuses, and the proof waits with no attempt spent. Making the dispatcher read the worker's figure would change every macOS admission, which is outside this item |
+| `make_room_for_paused_sp1` and `sp1_concurrent_capacity` keep the table figure without the guest | minor | Kept. **To accept explicitly at merge:** neither is a proof's charge. The proof's own reservation carries the guest, so the "peak ≤ charge" invariant does not depend on them |
+| The guest marker cannot be written: the proof goes on, and the worker may run 2^28 beside a 2^27 reservation | minor | Fixed. A proof admitted at 2^27's charge whose marker cannot be written is not sent. `prove_on_slot` returns a not-attempted `HostMemoryShortage` (`needed` = the 2^28 charge), and the caller waits for memory as for any shortage. A proof admitted at its full charge still goes on with a warning, because its reservation covers either setting. This is a rare file-system error path; it is not unit-tested |
+| `reclaim_for_paused_sp1` sizes its need without the guest | minor | Kept (same acceptance as the row above). It is a wait, not an overshoot: the proof's own charge recycles idle workers through `make_host_room` |
+| The 24 GB invariant rests on zkop-mix's peak only | minor | It is still an owner step. With the clamp gone, the largest admitted guest on a 24 GB Mac is 1.75 GiB and the charge leaves 4.13 GiB above zkop-mix's peak with it (it was 1.88 GiB) |
+| memguard did act during the ecdsa runs | minor | Note corrected (Live runs). This round's ecdsa run was paused for about 6 s as well (below) |
+| The 2^27 fallback can pass its charge (20.89 vs 20.50 GiB) | minor | Documented in `memory.rs` (the cap's doc and the invariant test's doc) and in Remaining risks. The tier table is not changed |
+| The worker-side 2^27 cap was never exercised live | minor | Still not exercised. Reaching it needs the dispatcher's own reading (free + external + purgeable, after `make_host_room` has recycled the measure worker's 7.25 GiB CPU prover) inside the 1.5 GiB band between the two charges, with a warm 2^28 server. The dispatcher has no override for its reading, and the claim sim asserts an idle Mac before the proof is sent. A balloon sized for that band on a Mac where other agents build was not attempted. Owner step below. `cap_to_admitted`, `guest_coming` and the marker round trip are unit-tested |
+| `SP1_FIB_GUEST_PEAK` doc (32-64 KiB) | nit | Doc corrected: 32 KiB to about 9 MiB measured. 64 KiB is kept; the charge difference is under 0.01 GiB |
+
+**Results.**
+
+| Gate | Result |
+|---|---|
+| `zkminer-prover --features testing --lib` (`gpu-run --light`, `logs/f2-unit-prover.log`) | **406 passed**, 0 failed, 1 ignored (`the_guest_inclusive_charge_stays_within_ram` was replaced by `the_guest_inclusive_charge_is_the_figure_plus_the_whole_guest` and `the_dispatcher_admits_only_what_the_worker_starts`) |
+| `zkminer-cli --bin zkminer` (`logs/f2-unit-cli.log`) | **216 passed** |
+| SP1 worker targeted | not re-run: no worker source and no file it includes by `#[path]` changed this round (`git diff 6ebd087a -- crates/zkminer-prove-sp1` is empty; the shared files are unchanged). The worker binary is fix round 1's |
+| clippy, prover + CLI `--tests` (`logs/f2-clippy-{prover,cli}.log`) | rc 0; 72 and 157 warnings, the same counts as fix round 1, none on this round's lines. No allow attribute |
+| Linux xcheck (`logs/f2-xcheck-linux.log`, `--all-targets`, which builds the new all-platform test) | rc 0, 29 warnings (same) |
+| Windows xcheck (`logs/f2-xcheck-win.log`) | rc 0, 35 warnings (same) |
+| rustfmt | no hunk on this round's lines: `dispatcher.rs` 15 and `memory.rs` 1, as at the base |
+
+**Live runs** (exclusive `gpu-run --huge`, memguard running, one heavy SP1 process at a time, KS1
+forced on for each run only). The binaries are fix round 1's worker, server and RISC Zero worker,
+plus this round's claim sim (`sp1_metal_claim_sim` `9c25222e…62fa67e1e`). Full hashes are in
+`scratch/sp1/W7/ZS13b/fix2/binaries.sha256`.
+
+- **Claim sim UNCLAIMED=2 JOBS=3** (`logs/f2-claim-u2j3.*`): **PASS**, rc 0, 78.4 s.
+  - 2 jobs were measured and not claimed, with guests of 64 KiB and 1.45 MiB.
+  - 3 were claimed (simulated), with guests of 32, 176 and 160 KiB, and proved in 16.0, 16.8 and
+    15.9 s wall. The pinned v6.1.0 verifier accepted each, and the negative controls reverted.
+  - Every charge was 22.00 GiB and was admitted **at the level**. The server started "none -> 2^28"
+    and stayed at 2^28.
+  - No measurement refusal, no 2^27 admission, no shortage.
+  - SP1 group peak 17.77 GiB.
+  - memguard took no action during this run (its log has no entry between 15:39 and 15:56 local).
+- **ecdsa-verify at 2^28** (`logs/f2-ecdsa-j1.*`): **PASS**, rc 0, 38.4 s.
+  - 15,266,346 cycles, with a guest peak of 51,118,128 bytes.
+  - Charge **22.05 GiB**, admitted at the level (2^27's would have been 20.55 GiB).
+  - Proved at 2^28 (`TIER_SETTINGS=2^28`) in 25.1 s wall (23.5 s in the worker). The verifier
+    accepted it.
+  - Server `phys_footprint` lifetime max **20.07 GiB** (`metal-mem`), sampled SP1 group peak
+    19.95 GiB: **within the 22.05 GiB charge**, 1.98 GiB to spare.
+  - memguard paused the server from 15:56:01 to 15:56:07 local ("fast wired growth", wired
+    20.28 GiB), inside this run, so the wall time includes about 6 s stopped.
+- `sp1_metal_coexistence_live` was not re-run. Its only change this round is a doc comment. The
+  dispatcher's charge for its phase C (2^28 level, 64 KiB guest) is the same as in fix round 1:
+  that path was not clamped and has a live record.
+
 ## Owner steps (owner hardware)
 
 On a real 24 GB Mac, and on M1-M4 / plain M5 / M5 Pro, run the same two runs as ZS13's owner steps.
 Also run the ecdsa-verify claim sim (`ZKMINER_TEST_SP1_GUEST=ecdsa-verify ZKMINER_TEST_SP1_FIB_N=10
 ZKMINER_TEST_SP1_JOBS=1`), and record the level, the RESULT charge line and the server's
 `metal-mem` lifetime max. That max must be ≤ the charge. On a 24 GB Mac the run is expected at 2^27.
+
+Fix round 2 adds three steps:
+- On a real 24 GB Mac, check that a job with a measured guest over 1.75 GiB is **not claimed**: the
+  log line "Not claiming SP1 job … this Mac's memory cannot hold beside its 3 GiB reserve". Use
+  `ZKMINER_TEST_SP1_GUEST` with a guest that allocates about 2 GiB (none is in the fixtures today),
+  or `zkminer run` against a simulated feed.
+- On a 24 GB Mac, run a heavy trace (ecdsa-verify) at 2^27 with a 16 GiB working set. Record the
+  server's `metal-mem` lifetime max against the charge (19.25 GiB + guest).
+- On a 36 GB Mac, exercise the worker's 2^27 cap. Hold memory so that, after the measure worker is
+  recycled, the dispatcher's free + external + purgeable is between 2^27's charge + 3 GiB and
+  2^28's charge + 3 GiB, with a warm 2^28 server. Expect "admitted at 2^27's" in the dispatcher's
+  log, and the worker's "the dispatcher admitted this proof at 2^27's charge" followed by a 2^27
+  start. The claim sim's idle-Mac assertion has to be relaxed for that run.
 
 ## How to rerun
 
@@ -302,6 +387,9 @@ $S/tools/coexist.sh f1-coexist-3
 ```
 
 ## Disk
+
+- Fix round 2: 44 GiB free at the start, above the 40 GiB rule, so nothing was deleted. This
+  worktree's `target/` is 16 GB.
 
 - Fix round 1: 35 GiB free at the start of the round, under the 40 GiB rule. This worktree's
   `target/debug/incremental` (1.6 GiB, the only stale target of this item) was deleted first. Other
