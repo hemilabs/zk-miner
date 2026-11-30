@@ -751,6 +751,9 @@ struct State {
     write_failed: bool,
     /// A proof (or benchmark) is running in the worker loop ([`proof_running`]).
     busy: bool,
+    /// ZS13b: the guest memory the dispatcher charged the proof this worker is starting or running
+    /// ([`guest_coming`]), counted as growth by a server start meanwhile; `0` otherwise.
+    guest: u64,
 }
 
 static STATE: std::sync::Mutex<State> = std::sync::Mutex::new(State {
@@ -764,6 +767,7 @@ static STATE: std::sync::Mutex<State> = std::sync::Mutex::new(State {
     written_at: None,
     write_failed: false,
     busy: false,
+    guest: 0,
 });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
@@ -788,15 +792,24 @@ pub(crate) fn choose_for_server_start() -> Result<Setting, String> {
     let operator = operator_setting().as_deref();
     let mut state = state();
     let memory = read_host_memory();
-    let growth = pending_growth(state.cpu_prover_coming, memory.map_or(0, |m| m.worker_held));
+    let cpu_growth = pending_growth(state.cpu_prover_coming, memory.map_or(0, |m| m.worker_held));
+    // ZS13b: the guest of the proof this start is for, which lives in the server beside the trace.
+    let growth = cpu_growth.saturating_add(state.guest);
     match &memory {
         Some(m) => tracing::info!("SP1 Metal memory: {}", describe(m)),
         None => tracing::warn!("SP1 Metal memory: {NO_READING}"),
     }
-    if growth > 0 {
+    if cpu_growth > 0 {
         tracing::info!(
             "SP1 Metal: counting the CPU prover about to be built ({:.2} GiB) in the choice",
-            gib(growth)
+            gib(cpu_growth)
+        );
+    }
+    if state.guest > 0 {
+        tracing::info!(
+            "SP1 Metal: counting this proof's guest ({:.3} GiB, the dispatcher's charge) in the \
+             choice",
+            gib(state.guest)
         );
     }
     let origin = budget_origin();
@@ -934,6 +947,65 @@ pub(crate) fn cpu_prover_coming(server_up: bool) -> Result<(), String> {
             Err(message)
         }
     }
+}
+
+/// ZS13b: the guest memory of the proof this worker is about to run ([`guest_coming`]), counted by
+/// server starts until this is dropped (when the `Prove` has been answered).
+pub(crate) struct GuestCharge(());
+
+impl Drop for GuestCharge {
+    fn drop(&mut self) {
+        state().guest = 0;
+    }
+}
+
+/// Before a proof (ZS13b, owner option (c)): `guest` is the memory the dispatcher charged this
+/// proof's guest on top of ZS3's table figure (its guest marker: the claim-time measurement, else
+/// the 4 GiB Mac measurement cap). Record it, so that a server start for this proof counts it as
+/// growth (the shared rule then starts `2^27`, or refuses and pauses, when it keeps `2^28` out),
+/// and check a server that is up or starting (`server_up`) whose setting was chosen without it, as
+/// [`cpu_prover_coming`] does for the CPU prover. `Err` (with the reason) when that setting does not
+/// fit with the guest beside it ([`guest_misfit`]): the caller ends that server first, and the
+/// proof's own start chooses again. Not checked when the operator forced a setting (the forced
+/// start still counts the guest), when `guest` is 0, or when the memory cannot be read.
+pub(crate) fn guest_coming(server_up: bool, guest: u64) -> (GuestCharge, Result<(), String>) {
+    let mut state = state();
+    state.guest = guest;
+    let charge = GuestCharge(());
+    let forced = !matches!(
+        Setting::from_operator(operator_setting().as_deref()),
+        Ok(None)
+    );
+    let Some(setting) = state.chosen.filter(|_| server_up && guest > 0 && !forced) else {
+        return (charge, Ok(()));
+    };
+    let cpu_prover_coming = state.cpu_prover_coming;
+    drop(state);
+    let Some(m) = read_host_memory() else {
+        return (charge, Ok(()));
+    };
+    let growth = pending_growth(cpu_prover_coming, m.worker_held).saturating_add(guest);
+    match guest_misfit(&m, setting, growth) {
+        None => (charge, Ok(())),
+        Some(r) => {
+            let message = format!(
+                "this proof's guest ({:.3} GiB, the dispatcher's charge) does not fit beside this \
+                 worker's running {} server: {}",
+                gib(guest),
+                setting.selector(),
+                r.message()
+            );
+            tracing::warn!("SP1 Metal: {message} ({})", describe(&m));
+            (charge, Err(message))
+        }
+    }
+}
+
+/// Why `setting`'s running server and a proof's guest (in `growth`, with whatever else the worker
+/// still grows by) do not fit `m` together, if they do not (ZS13b): ZS3's rule, the guest counted
+/// as growth.
+pub(crate) fn guest_misfit(m: &HostMemory, setting: Setting, growth: u64) -> Option<Refusal> {
+    sizing::misfit(m, setting, growth, 0)
 }
 
 /// `m` as it would read once the worker has dropped its CPU prover: the worker back to its own
@@ -2074,6 +2146,56 @@ mod tests {
         assert!(cpu_prover_misfit(&m, Setting::Pow27).is_none());
     }
 
+    /// ZS13b (owner option (c)): the guest the dispatcher charged a proof is growth for the start
+    /// of that proof's server. Where 2^28 fits without it, a guest that pushes 2^28 past the memory
+    /// available falls back to 2^27; a guest too large for 2^27 as well is a transient refusal (the
+    /// adaptation pauses on it), never a decline; a small (measured) guest changes nothing; and a
+    /// warm 2^28 server it does not fit beside is found by `guest_misfit`.
+    #[test]
+    fn a_proofs_guest_counts_in_its_servers_setting() {
+        let start = |setting| Decision::Start {
+            setting,
+            forced: false,
+        };
+        let with = |m, growth| Reading {
+            growth,
+            ..rd(Some(m))
+        };
+        // 26 GiB usable: 2^28 needs 21.75 + 0.25 + 3 = 25.0 GiB, 2^27 needs 23.5 GiB.
+        let m = mac(36 * GIB, 26 * GIB);
+        assert_eq!(decide(None, with(&m, 0)), start(Setting::Pow28));
+        // A measured small guest (32 KiB, the claim sim's fibonacci): still 2^28.
+        assert_eq!(decide(None, with(&m, 32 << 10)), start(Setting::Pow28));
+        // A 2 GiB guest: 2^28 would need 27.0 GiB, so 2^27 (25.5 GiB).
+        assert_eq!(decide(None, with(&m, 2 * GIB)), start(Setting::Pow27));
+        // An unmeasured guest, charged the 4 GiB cap: 2^27 needs 27.5 GiB, so neither: refused,
+        // transient (memory), so the adaptation pauses and the dispatcher waits for free.
+        match decide(None, with(&m, 4 * GIB)) {
+            Decision::Refuse { message, permanent } => {
+                assert!(!permanent, "{message}");
+                assert!(message.contains("not enough memory"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // With more memory the 4 GiB guest is proved at 2^28 again.
+        let roomy = mac(36 * GIB, 30 * GIB);
+        assert_eq!(decide(None, with(&roomy, 4 * GIB)), start(Setting::Pow28));
+        // A warm 2^28 server (its group's 11.3 GiB idle footprint counted as usable) and the guest.
+        let mut warm = mac(36 * GIB, 15 * GIB);
+        warm.own_server_held = 11 * GIB + 300 * (1 << 20);
+        assert!(guest_misfit(&warm, Setting::Pow28, 0).is_none());
+        assert!(guest_misfit(&warm, Setting::Pow28, 32 << 10).is_none());
+        assert!(guest_misfit(&warm, Setting::Pow28, 2 * GIB).is_some());
+        assert!(guest_misfit(&warm, Setting::Pow27, 2 * GIB).is_none());
+        // A guest never makes a ceiling refusal permanent: a fresh worker without it fits.
+        let mut capped = mac(36 * GIB, 30 * GIB);
+        capped.ceiling = Some(23 * GIB);
+        match decide(None, with(&capped, 4 * GIB)) {
+            Decision::Refuse { permanent, message } => assert!(!permanent, "{message}"),
+            Decision::Start { setting, .. } => panic!("started {setting:?} past the ceiling"),
+        }
+    }
+
     /// A worker holding its CPU prover drops it before a server start only when it is what keeps
     /// every setting out (the review round 2 run: 20.73 GiB usable with 7.12 GiB held).
     #[test]
@@ -2338,6 +2460,7 @@ mod tests {
             written_at: None,
             write_failed: false,
             busy: false,
+            guest: 0,
         }
     }
 

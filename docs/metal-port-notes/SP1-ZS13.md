@@ -266,6 +266,8 @@ measured so far use 3-42 MiB, so it has not happened. What changed:
   guest; (b) a lower Mac cap, at most 0.75 GiB (real guests used at most 42 MiB); (c) charge an SP1
   proof on a Mac its measured guest memory on top of the floor. Re-gate check 7 should use a 4 GiB
   guest with a heavy trace.
+  **Resolved:** the owner chose (c) (DECISIONS.md amendment 1b), implemented in ZS13b
+  (`SP1-ZS13b.md`).
 
 **Minors fixed:**
 - Starvation WARN (`run.rs`): now one `MeasureStarvation` per backend (`MeasureStarvationByBackend`),

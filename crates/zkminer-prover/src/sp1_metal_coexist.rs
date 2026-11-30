@@ -20,6 +20,12 @@
 //!   start of a background server start until it has ended, with the footprint the server grows to;
 //!   the dispatcher counts what is still to come as taken, and as given back if it recycles that
 //!   worker.
+//! - **An SP1 proof's guest** (ZS13b, owner option (c)): the dispatcher charges an SP1 proof on a
+//!   Mac its guest's memory on top of ZS3's table figure (the claim-time measurement, else the 4 GiB
+//!   Mac measurement cap), because the guest's pages live in the server during the proof. So that
+//!   the worker's choice of its server's setting counts them too (`2^27`, or a pause, when they keep
+//!   `2^28` out), the dispatcher keeps a **guest** marker ([`Kind::Guest`], beside the worker's
+//!   state file: [`guest_file`]) from just before it sends the `Prove` until the proof ends.
 //!
 //! Both are one-line files, replaced whole (write, then rename) and read failing open: no file, a
 //! malformed one, a stale one, or one whose writer is not what the marker says, means no marker.
@@ -43,6 +49,9 @@ const STARTING_SUFFIX: &str = ".starting";
 /// The refused marker's file name: the SP1 worker's state file name plus this.
 const REFUSED_SUFFIX: &str = ".refused";
 
+/// The guest marker's file name: the SP1 worker's state file name plus this.
+const GUEST_SUFFIX: &str = ".guest";
+
 /// A busy marker older than this is not believed. The dispatcher removes it when the RISC Zero work
 /// ends (the marker's guard is dropped on every path); this only bounds what a dispatcher killed
 /// before it could remove it leaves behind, beyond the parent check below. Longer than the longest
@@ -56,6 +65,11 @@ pub const STARTING_STALE_AFTER: Duration = Duration::from_secs(180);
 /// A refused marker older than this is not believed: the dispatcher reads it as soon as the
 /// refusal it goes with arrives (the worker writes it just before it sends that refusal).
 pub const REFUSED_STALE_AFTER: Duration = Duration::from_secs(600);
+
+/// A guest marker older than this is not believed: the dispatcher removes it when the proof ends;
+/// this only bounds what a dispatcher killed before it could remove it leaves behind, beyond the
+/// parent check. As long as the busy marker's: longer than a proof's watchdog.
+pub const GUEST_STALE_AFTER: Duration = BUSY_STALE_AFTER;
 
 /// Which marker a line is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +85,10 @@ pub enum Kind {
     /// dispatcher turns that refusal into a free wait for memory only with this marker, so a proof
     /// that ran and failed is never mistaken for one (a pause written after its error was sent).
     Refused,
+    /// Written by the dispatcher just before it sends an SP1 `Prove` on a Mac (ZS13b), removed when
+    /// the proof ends. `pid` is the dispatcher's; `bytes` the guest memory that proof is charged on
+    /// top of the table figure; `what` the slot key.
+    Guest,
 }
 
 impl Kind {
@@ -79,6 +97,7 @@ impl Kind {
             Kind::Busy => "busy",
             Kind::Starting => "starting",
             Kind::Refused => "refused",
+            Kind::Guest => "guest",
         }
     }
 
@@ -87,6 +106,7 @@ impl Kind {
             "busy" => Some(Kind::Busy),
             "starting" => Some(Kind::Starting),
             "refused" => Some(Kind::Refused),
+            "guest" => Some(Kind::Guest),
             _ => None,
         }
     }
@@ -96,6 +116,7 @@ impl Kind {
             Kind::Busy => BUSY_STALE_AFTER,
             Kind::Starting => STARTING_STALE_AFTER,
             Kind::Refused => REFUSED_STALE_AFTER,
+            Kind::Guest => GUEST_STALE_AFTER,
         }
     }
 }
@@ -180,6 +201,13 @@ pub fn refused_file(state_file: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The guest marker of the SP1 worker whose ZS3d state file is `state_file` (ZS13b).
+pub fn guest_file(state_file: &Path) -> PathBuf {
+    let mut name = state_file.as_os_str().to_os_string();
+    name.push(GUEST_SUFFIX);
+    PathBuf::from(name)
+}
+
 /// Unix time now (0 if the clock is before 1970).
 pub fn now_unix() -> Duration {
     std::time::SystemTime::now()
@@ -243,7 +271,7 @@ mod tests {
 
     #[test]
     fn a_marker_reads_back_and_nothing_else_parses() {
-        for kind in [Kind::Busy, Kind::Starting, Kind::Refused] {
+        for kind in [Kind::Busy, Kind::Starting, Kind::Refused, Kind::Guest] {
             let m = marker(kind, 1_000_000);
             assert_eq!(Marker::parse(&m.to_line()), Some(m.clone()));
         }
@@ -281,6 +309,10 @@ mod tests {
         let starting = marker(Kind::Starting, now.as_secs() - 100);
         assert!(starting.is_fresh(now));
         assert!(!starting.is_fresh(now + STARTING_STALE_AFTER));
+        // ZS13b: a guest marker lives as long as a busy one (a proof).
+        let guest = marker(Kind::Guest, now.as_secs() - GUEST_STALE_AFTER.as_secs());
+        assert!(guest.is_fresh(now));
+        assert!(!guest.is_fresh(now + Duration::from_secs(1)));
         // Written "in the future" by more than a minute: a clock stepped back.
         assert!(!marker(Kind::Busy, now.as_secs() + 61).is_fresh(now));
         assert!(marker(Kind::Busy, now.as_secs() + 60).is_fresh(now));
@@ -296,6 +328,10 @@ mod tests {
         assert_eq!(
             path.file_name().unwrap().to_str().unwrap(),
             "zkminer-sp1-metal-7-metal_0.state.starting"
+        );
+        assert_eq!(
+            guest_file(&state).file_name().unwrap().to_str().unwrap(),
+            "zkminer-sp1-metal-7-metal_0.state.guest"
         );
         let now = now_unix();
         assert_eq!(read(&path, Kind::Starting, now), None, "no file");
