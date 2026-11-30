@@ -83,12 +83,20 @@ pub fn paused(dir: &Path, dispatcher_pid: u32, now: Duration) -> Option<String> 
 /// (Unix time) and its writer is a live worker of this dispatcher. Fails open like [`paused`]:
 /// `None` means "not known".
 pub fn record_in(path: &Path, now: Duration) -> Option<Record> {
+    fresh_record_in(path, now).filter(|r| alive(r.pid))
+}
+
+/// SP1 Metal port ZS13 (G1): the record in the state file `path`, if it is fresh at `now` (Unix
+/// time), whether its writer still lives or not: what a worker respawned in the slot would inherit
+/// (`sp1_metal_adapt::Adapter::inherit` takes a fresh record from a dead writer too). `None`: no
+/// file, a stale one, or one that is not a record.
+pub fn fresh_record_in(path: &Path, now: Duration) -> Option<Record> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() > 4096 {
         return None;
     }
     let r = Record::parse(&std::fs::read_to_string(path).ok()?)?;
-    (r.is_fresh(now) && alive(r.pid)).then_some(r)
+    r.is_fresh(now).then_some(r)
 }
 
 /// Whether the record's writer `pid` is a live worker of this dispatcher. On macOS (where the
