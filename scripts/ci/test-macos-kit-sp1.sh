@@ -28,7 +28,8 @@
 #     version without pins; pins whose groth16_vk.bin is not the verifier's; a README whose blocks
 #     do not nest.
 #  4. check-macos-release.sh and check-macos-kit.py reject broken copies of the SP1 kit: no server;
-#     sp1=no beside SP1 files; sp1_metal_default=on; a README with a marker left, or the no-SP1
+#     sp1=no beside SP1 files; sp1_metal_default=on or off (not m5max-36gb, KS1B); a README with a
+#     marker left, or the no-SP1
 #     text; a worker without the kill switch (check-macos-kit.py); BUILDINFO sp1_rev not the
 #     server's commit, a circuit file in the kit, a pins file with a line that is no pin
 #     (check-macos-release.sh).
@@ -46,7 +47,10 @@
 #     gpu-run --light.)
 #     KIT_SP1_TEST_SKIP_GPU=1 (CI, ZS7: a runner may have no Apple GPU) leaves out 6a, the one
 #     case that probes the device; 6b-6e need none. 6e (ZS11): --sp1 with a proof is refused (exit
-#     10) while a process named zkminer of this user runs.
+#     10) while a process named zkminer of this user runs. 6f-6g (KS1B, kit K2): with stand-ins,
+#     an SP1 worker that refuses for memory ("not enough memory available for the SP1 Metal server
+#     now") makes the smoke wait (bounded, SMOKE_SP1_MEMORY_WAIT_SECS) and retry once: it passes
+#     when the retry proves, and fails (exit 1) after one retry when it refuses again.
 # KEEP_KITS=<dir> copies the two kits of cases 1 and 2 there (for test-check-macos-kit.sh).
 # SP1_TEST_TREE=<dir>: the hemilabs/sp1 tree whose crates/verifier/vk-artifacts/groth16_vk.bin the
 # stand-in SP1 tree takes (default <repo>/../deps/sp1-metal; CI: the job's checkout).
@@ -161,11 +165,11 @@ if assemble "$T/r" "$T/out-sp1" KIT_SP1=1 > "$T/sp1.log" 2>&1; then
   cmp -s "$k/tools/sp1-groth16.sha256" "$repo/scripts/mac/sp1-groth16-v6.1.0.sha256" && ok "1: tools/sp1-groth16.sha256 = the v6.1.0 pins" || no "1: the pins"
   b=$k/BUILDINFO
   [ "$(info "$b" sp1)" = yes ] && [ "$(info "$b" sp1_rev)" = "$commit" ] && [ "$(info "$b" sp1_rev_dirty)" = no ] \
-    && [ "$(info "$b" sp1_sdk_version)" = "$("$server_in" --version)" ] && [ "$(info "$b" sp1_metal_default)" = off ] \
+    && [ "$(info "$b" sp1_sdk_version)" = "$("$server_in" --version)" ] && [ "$(info "$b" sp1_metal_default)" = m5max-36gb ] \
     && [ "$(info "$b" sp1_circuit_version)" = v6.1.0 ] \
     && [ "$(info "$b" sp1_groth16_url)" = https://sp1-circuits.s3-us-east-2.amazonaws.com/v6.1.0-groth16.tar.gz ] \
-    && ok "1: BUILDINFO sp1=yes, sp1_rev, sdk version, default off, circuit and URL" || { no "1: BUILDINFO:"; grep '^sp1' "$b" | sed 's/^/    /'; }
-  if grep -q 'SP1 on Metal is off by default' "$k/README.md" && ! grep -q 'SP1 and OpenVM jobs are not proven' "$k/README.md" \
+    && ok "1: BUILDINFO sp1=yes, sp1_rev, sdk version, default m5max-36gb, circuit and URL" || { no "1: BUILDINFO:"; grep '^sp1' "$b" | sed 's/^/    /'; }
+  if grep -q 'SP1 on Metal is on by default on M5 Max Macs with 36 GB or more' "$k/README.md" && ! grep -q 'SP1 and OpenVM jobs are not proven' "$k/README.md" \
      && ! grep -q '<!-- /\{0,1\}kit:' "$k/README.md" && grep -q 'About 0.35 GB for the kit' "$k/README.md"; then
     ok "1: the README has the SP1 blocks only, no marker"
   else no "1: the README is not the SP1 variant"; fi
@@ -182,7 +186,7 @@ if assemble "$T/r" "$T/out-r0" KIT_SP1=0 > "$T/r0.log" 2>&1; then
   ok "2: KIT_SP1=0 assembles the RISC Zero kit"
   [ -z "$(cd "$k0" && ls provers/zkminer-prove-sp1 provers/sp1-gpu-server-metal tools/sp1-groth16.sh tools/sp1-groth16.sha256 2>/dev/null)" ] \
     && [ "$(info "$k0/BUILDINFO" sp1)" = no ] && ok "2: no SP1 file, BUILDINFO sp1=no" || no "2: SP1 files or sp1 != no"
-  if grep -q 'SP1 and OpenVM jobs are not proven on a Mac' "$k0/README.md" && ! grep -q 'SP1 on Metal is off by default' "$k0/README.md" \
+  if grep -q 'SP1 and OpenVM jobs are not proven on a Mac' "$k0/README.md" && ! grep -q 'SP1 on Metal is on by default' "$k0/README.md" \
      && ! grep -q '<!-- /\{0,1\}kit:' "$k0/README.md" && ! grep -qi 'sp1' <(grep -v 'SP1 and OpenVM' "$k0/README.md"); then
     ok "2: the README is the RISC Zero one (no other SP1 line, no marker)"
   else no "2: the README of the RISC Zero kit mentions SP1 or keeps a marker"; fi
@@ -244,13 +248,15 @@ if [ -n "$sp1_kit" ]; then
   v=$(unpack "$sp1_kit" "$T/v-sp1no"); sed -i.bak 's/^sp1=yes$/sp1=no/' "$v/BUILDINFO"; rm "$v/BUILDINFO.bak"; t=$(broken sp1no "$v")
   expect_reject "4b: sp1=no beside SP1 files" 'sp1=no, but the kit has' release "$t"
   expect_reject "4b: sp1=no beside SP1 files" 'sp1=no, but the kit has' kit "$t"
-  v=$(unpack "$sp1_kit" "$T/v-on"); sed -i.bak 's/^sp1_metal_default=off$/sp1_metal_default=on/' "$v/BUILDINFO"; rm "$v/BUILDINFO.bak"; t=$(broken on "$v")
-  expect_reject "4c: sp1_metal_default=on" 'ships off' release "$t"
-  expect_reject "4c: sp1_metal_default=on" 'ships off' kit "$t"
+  for d in on off; do
+    v=$(unpack "$sp1_kit" "$T/v-$d"); sed -i.bak "s/^sp1_metal_default=m5max-36gb\$/sp1_metal_default=$d/" "$v/BUILDINFO"; rm "$v/BUILDINFO.bak"; t=$(broken "$d" "$v")
+    expect_reject "4c: sp1_metal_default=$d" 'only on M5 Max Macs with 36 GB or more' release "$t"
+    expect_reject "4c: sp1_metal_default=$d" 'only on M5 Max Macs with 36 GB or more' kit "$t"
+  done
   v=$(unpack "$sp1_kit" "$T/v-marker"); printf '<!-- kit:sp1 -->\n' >> "$v/README.md"; t=$(broken marker "$v")
   expect_reject "4d: a README with a marker left" 'keeps a <!-- kit: --> marker' kit "$t"
   v=$(unpack "$sp1_kit" "$T/v-nosp1text"); printf '\nSP1 and OpenVM jobs are not proven on a Mac.\n' >> "$v/README.md"; t=$(broken nosp1text "$v")
-  expect_reject "4e: an SP1 kit's README with the no-SP1 text" 'README.md does not say "SP1 on Metal is off by default" or still says' kit "$t"
+  expect_reject "4e: an SP1 kit's README with the no-SP1 text" 'README.md does not say "SP1 on Metal is on by default on M5 Max Macs with 36 GB or more" or still says' kit "$t"
   v=$(unpack "$sp1_kit" "$T/v-noswitch"); cp "$T/worker-noswitch" "$v/provers/zkminer-prove-sp1"; t=$(broken noswitch "$v")
   expect_reject "4f: a worker without the kill switch" 'no SP1-on-Metal kill switch' kit "$t"
   expect_reject "4f: a worker without the kill switch" 'no SP1-on-Metal kill switch' release "$t"
@@ -269,24 +275,38 @@ fi
 H=$T/home; P=$T/prefix; mkdir -p "$H" "$T/bin"
 cat > "$T/bin/sysctl" <<EOF
 #!/bin/bash
-if [ "\$1 \$2" = "-n hw.memsize" ] && [ -n "\${FAKE_MEMSIZE:-}" ]; then echo "\$FAKE_MEMSIZE"; else exec /usr/sbin/sysctl "\$@"; fi
+if [ "\$1 \$2" = "-n hw.memsize" ] && [ -n "\${FAKE_MEMSIZE:-}" ]; then echo "\$FAKE_MEMSIZE"
+elif [ "\$1 \$2" = "-n machdep.cpu.brand_string" ] && [ -n "\${FAKE_BRAND:-}" ]; then echo "\$FAKE_BRAND"
+else exec /usr/sbin/sysctl "\$@"; fi
 EOF
 chmod +x "$T/bin/sysctl"
 inst() { HOME="$H" PATH="$T/bin:$PATH" "$@"; }
 if [ -n "$sp1_kit" ]; then
   k5=$(unpack "$sp1_kit" "$T/k5")
   find "$k5" -type f -exec xattr -w com.apple.quarantine '0083;00000000;Safari;' {} +
-  if inst "$k5/install.sh" --no-aot --prefix "$P" > "$T/i1.log" 2>&1; then
+  if inst env FAKE_BRAND="Apple M5 Max" FAKE_MEMSIZE=$((36 << 30)) "$k5/install.sh" --no-aot --prefix "$P" > "$T/i1.log" 2>&1; then
     okq=1
     for f in "$P/provers/zkminer-prove-sp1" "$P/provers/sp1-gpu-server-metal" "$H/.sp1/bin/sp1-gpu-server-metal"; do
       [ -x "$f" ] || okq=0
       ! xattr -p com.apple.quarantine "$f" > /dev/null 2>&1 || okq=0
     done
     cmp -s "$H/.sp1/bin/sp1-gpu-server-metal" "$server_in" || okq=0
-    [ $okq = 1 ] && grep -q 'SP1 on Metal is installed and OFF' "$T/i1.log" \
-      && ok "5a: install.sh installs the SP1 worker and server (provers/, ~/.sp1/bin), quarantine cleared, says it is off" \
+    [ $okq = 1 ] && grep -q 'SP1 on Metal is installed and ON by default on this Mac (Apple M5 Max, 36 GiB)' "$T/i1.log" \
+      && grep -q 'ZKMINER_SP1_METAL=0' "$T/i1.log" \
+      && grep -q 'SP1 on Metal is on by default on M5 Max Macs with 36 GB or more' "$T/i1.log" \
+      && ok "5a: install.sh installs the SP1 worker and server (provers/, ~/.sp1/bin), quarantine cleared, says it is on (M5 Max, 36 GiB)" \
       || { no "5a: install.sh's SP1 files"; tail -8 "$T/i1.log" | sed 's/^/    /'; }
   else no "5a: install.sh failed:"; tail -8 "$T/i1.log" | sed 's/^/    /'; fi
+  # KS1B: the default the last lines report is the miner's: on only for an M5 Max (not an Ultra)
+  # with 36 GiB or more (sysctl shim: FAKE_BRAND, FAKE_MEMSIZE).
+  for c in "Apple M5 Max:32" "Apple M5 Pro:64" "Apple M5:36" "Apple M5 Max Ultra:128" "Apple M4 Max:128" "Apple M1 Ultra:128"; do
+    brand=${c%:*} gib=${c##*:}
+    if inst env FAKE_BRAND="$brand" FAKE_MEMSIZE=$((gib << 30)) "$k5/install.sh" --no-aot --prefix "$P" > "$T/i1b.log" 2>&1 \
+       && grep -q "SP1 on Metal is installed and OFF by default on this Mac ($brand, $gib GiB)" "$T/i1b.log" \
+       && grep -q 'ZKMINER_SP1_METAL=1' "$T/i1b.log"; then
+      ok "5a: $brand with $gib GiB: install.sh says SP1 on Metal is off by default, and how to turn it on"
+    else no "5a: $brand with $gib GiB:"; tail -8 "$T/i1b.log" | sed 's/^/    /'; fi
+  done
   if inst env FAKE_MEMSIZE=$((16 << 30)) "$k5/install.sh" --no-aot --prefix "$P" > "$T/i2.log" 2>&1 \
      && [ ! -e "$P/provers/zkminer-prove-sp1" ] && [ ! -e "$P/provers/sp1-gpu-server-metal" ] \
      && grep -q 'needs at least 24 GB' "$T/i2.log" && [ -x "$P/provers/zkminer-prove-risc0-metal" ]; then
@@ -362,6 +382,66 @@ if [ -n "$sp1_kit" ] && [ -x "$P/provers/zkminer-prove-sp1" ]; then
     && ok "6e: --sp1 with a proof beside a running zkminer: exit 10, named, nothing launched" \
     || { no "6e: exit $r"; tail -5 "$T/s4.log" | sed 's/^/    /'; }
   kill "$fake" 2>/dev/null; wait "$fake" 2>/dev/null || true
+  # KS1B (kit K2): the SP1 worker's "not enough memory available for the SP1 Metal server now"
+  # refusal makes the smoke wait for memory (bounded) and try once more. Stand-ins for the CLI, both
+  # workers and the server (shell scripts that prove nothing); the SP1 worker refuses its first
+  # --benchmark like that, then answers with a row (6f), or refuses every time (6g, 999 GiB needed,
+  # a 5 s wait).
+  if [ "${KIT_SP1_TEST_SKIP_GPU:-0}" = 1 ]; then
+    echo "SKIP 6f, 6g: macos-smoke.sh's SP1 retry probes the Metal device (KIT_SP1_TEST_SKIP_GPU=1)"
+  else
+    S=$T/smoke-standins; mkdir -p "$S/bin" "$S/g16" "$S/circ/v6.1.0"
+    : > "$S/circ/v6.1.0/.complete"; echo x > "$S/circ/v6.1.0/groth16_pk.bin"; echo x > "$S/g16/stark_verify_final.zkey"
+    printf '#!/bin/bash\necho "zkminer stand-in"\n' > "$S/bin/zkminer"
+    cat > "$S/bin/zkminer-prove-risc0-metal" <<'EOF2'
+#!/bin/bash
+case "$1" in
+  --metal-arch) echo applegpu_stand_in ;;
+  --benchmark) echo "fibonacci: 1000 cycles (stand-in), verified"; echo x > "$ZKMINER_BENCH_RECEIPT_DIR/fibonacci.groth16.receipt" ;;
+  *) exit 2 ;;
+esac
+EOF2
+    cat > "$S/bin/sp1-gpu-server-metal" <<'EOF2'
+#!/bin/bash
+case "$1" in
+  --version) echo 6.8.1 ;;
+  --capabilities) printf 'backend=metal\nexecutor=portable\n' ;;
+  *) exit 2 ;;
+esac
+EOF2
+    cat > "$S/bin/zkminer-prove-sp1" <<'EOF2'
+#!/bin/bash
+case "$1" in
+  --export-guest) echo "unknown guest $2" >&2; exit 2 ;;
+  --benchmark)
+    n=$(( $(cat "$STANDIN_COUNT" 2>/dev/null || echo 0) + 1 )); echo $n > "$STANDIN_COUNT"
+    if [ "$n" -le "$STANDIN_REFUSE" ]; then
+      echo "ERROR zkminer_prove_sp1::metal_tier: SP1 Metal: not starting the server: not enough memory available for the SP1 Metal server now: 1.00 GiB usable (free + inactive), $STANDIN_NEED GiB needed for the 2^27 settings (measured peaks plus the 3 GiB reserve); retry when memory is free"
+      exit 1
+    fi
+    echo "zkop-mix    50000000 cycles  stand-in" ;;
+  *) exit 2 ;;
+esac
+EOF2
+    chmod +x "$S"/bin/*
+    smoke_standin() { # <refusals> <GiB needed> <wait s> <log>
+      rm -f "$S/count"
+      inst env STANDIN_COUNT="$S/count" STANDIN_REFUSE="$1" STANDIN_NEED="$2" SMOKE_SP1_MEMORY_WAIT_SECS="$3" \
+        RISC0_GROTH16_DIR="$S/g16" SP1_GROTH16_CIRCUIT_PATH="$S/circ" \
+        "$k5/tools/macos-smoke.sh" --prefix "$P" --worker "$S/bin/zkminer-prove-risc0-metal" --cli "$S/bin/zkminer" \
+        --sp1-worker "$S/bin/zkminer-prove-sp1" > "$4" 2>&1
+    }
+    smoke_standin 1 0.50 120 "$T/s5.log" && r=0 || r=$?
+    [ $r = 0 ] && [ "$(cat "$S/count")" = 2 ] && grep -q '1.00 GiB free, 0.50 GiB needed (its own start rule)' "$T/s5.log" \
+      && grep -q 'after 0 s: .* GiB free + inactive; trying again' "$T/s5.log" && grep -q 'RESULT: ok, RISC Zero and SP1' "$T/s5.log" \
+      && ok "6f: the SP1 worker refused for memory once: the smoke waited (0 s: enough free) and passed on its one retry" \
+      || { no "6f: exit $r, $(cat "$S/count" 2>/dev/null) tries"; tail -8 "$T/s5.log" | sed 's/^/    /'; }
+    smoke_standin 9 999 5 "$T/s6.log" && r=0 || r=$?
+    [ $r = 1 ] && [ "$(cat "$S/count")" = 2 ] && grep -q 'Waiting up to 5 s for memory' "$T/s6.log" \
+      && grep -q 'after 5 s: ' "$T/s6.log" && grep -q 'the SP1 benchmark FAILED' "$T/s6.log" \
+      && ok "6g: refused for memory again after the bounded wait (5 s): one retry only, then FAILED (exit 1)" \
+      || { no "6g: exit $r, $(cat "$S/count" 2>/dev/null) tries"; tail -8 "$T/s6.log" | sed 's/^/    /'; }
+  fi
   inst "$k5/install.sh" --uninstall --prefix "$P" > "$T/u.log" 2>&1
   [ ! -e "$P/provers/zkminer-prove-sp1" ] && [ ! -e "$P/provers/sp1-gpu-server-metal" ] && [ ! -e "$H/.sp1/bin/sp1-gpu-server-metal" ] \
     && [ -f "$T/circuits/v6.1.0/.complete" ] && grep -q 'SP1.s Groth16 circuit' "$T/u.log" \

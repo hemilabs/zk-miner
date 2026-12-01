@@ -19,7 +19,7 @@ on:
         type: boolean
         default: true
       macos_sp1:
-        description: 'The macOS kit with SP1 on Metal (build-macos.yml sp1: on; off by default in the kit, D5); off: the RISC Zero kit. A tag reads the repository variable ZKMINER_MACOS_SP1 (default off)'
+        description: 'The macOS kit with SP1 on Metal (build-macos.yml sp1: on; in the kit on by default only on M5 Max Macs with 36 GB or more, KS1B); off: the RISC Zero kit. A tag reads the repository variable ZKMINER_MACOS_SP1 (default off)'
         type: choice
         options: [ 'off', 'on' ]
         default: 'off'
@@ -82,7 +82,8 @@ jobs:
   # With SP1 (input macos_sp1, on a tag the variable ZKMINER_MACOS_SP1; ZS7) the
   # kit also has the SP1 worker and its Metal server, built from the
   # hemilabs/sp1 commit Cargo.toml pins only (assemble-release.sh refuses any
-  # other), with SP1 on Metal off by default (owner decision D5).
+  # other), with SP1 on Metal on by default only on M5 Max Macs with 36 GB or
+  # more (owner decision KS1B).
   # ---------------------------------------------------------------------------
   macos:
     needs: check-version
@@ -286,8 +287,9 @@ jobs:
           p = sys.argv[1]
           old = "the miner CLI and the RISC Zero prover for Apple Silicon GPUs (Metal), with `install.sh`, for Macs with 16 GB of memory or more."
           new = ("the miner CLI, the RISC Zero prover and the SP1 prover for Apple Silicon GPUs (Metal), with `install.sh`: "
-                 "RISC Zero for Macs with 16 GB of memory or more, SP1 for Macs with 24 GB or more. SP1 on Metal is off "
-                 "until it is turned on (`ZKMINER_SP1_METAL=1`, the kit's README.md); `./install.sh --with-sp1-groth16` "
+                 "RISC Zero for Macs with 16 GB of memory or more, SP1 for Macs with 24 GB or more. SP1 on Metal is on by "
+                 "default on M5 Max Macs with 36 GB or more and off on every other Mac (`ZKMINER_SP1_METAL=1` turns it "
+                 "on, `ZKMINER_SP1_METAL=0` off; the kit's README.md); `./install.sh --with-sp1-groth16` "
                  "also downloads SP1's Groth16 circuit (6.2 GB).")
           t = open(p).read()
           if t.count(old) != 1:

@@ -55,8 +55,8 @@ pub async fn run(config_path: Option<&Path>, json: bool, calibrate: bool) -> Res
         println!("CPU:    {}", cpu_info);
         println!("Cores:  {}", cores);
         println!("Workers: {}", workers_header(&connected, &not_started));
-        // On a Mac, why SP1 on Metal is on or off (KS1A: the RAM default, the config or the
-        // environment).
+        // On a Mac, why SP1 on Metal is on or off (KS1A/KS1B: the M5 Max and RAM default, the
+        // config or the environment).
         if let Some(why) = zkminer_prover::discovery::sp1_metal_status() {
             println!("SP1:    {why}");
         }

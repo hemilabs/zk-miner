@@ -37,7 +37,8 @@
 # - SP1 (BUILDINFO sp1=yes, SP1 Metal port ZS6): the SP1 worker and its Metal server are there and
 #   executable, with the tools that install SP1's Groth16 circuit; the server is a Metal build of
 #   BUILDINFO's sp1_rev and sp1_sdk_version, its metallib by the kit's one compiler; the worker carries
-#   the kill switch (ZKMINER_SP1_METAL, KS1: SP1 on Metal is off by default, owner decision D5) and
+#   the kill switch (ZKMINER_SP1_METAL, KS1: SP1 on Metal is on by default only on M5 Max Macs with
+#   36 GB or more, owner decision KS1B, BUILDINFO sp1_metal_default=m5max-36gb) and
 #   the circuit's URL base; the circuit's pins name groth16_vk.bin, and no circuit file is in the kit.
 #   A kit without SP1 (sp1=no, or no sp1 line in an older kit) has none of these files;
 # - install.sh and the tools parse (bash -n).
@@ -290,7 +291,7 @@ if [ "$sp1" = yes ]; then
   if [ -f "$sw" ]; then
     LC_ALL=C grep -aqF ZKMINER_SP1_METAL "$sw" || bad "zkminer-prove-sp1 has no SP1-on-Metal kill switch (ZKMINER_SP1_METAL)"
   fi
-  [ "$(info sp1_metal_default)" = off ] || bad "BUILDINFO sp1_metal_default=$(info sp1_metal_default): SP1 on Metal ships off (owner decision D5)"
+  [ "$(info sp1_metal_default)" = m5max-36gb ] || bad "BUILDINFO sp1_metal_default=$(info sp1_metal_default): SP1 on Metal ships on by default only on M5 Max Macs with 36 GB or more (sp1_metal_default=m5max-36gb, owner decision KS1B)"
   cv=$(info sp1_circuit_version); su=$(info sp1_groth16_url)
   [[ "$cv" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || bad "BUILDINFO sp1_circuit_version '$cv' is not v<major>.<minor>.<patch>"
   base=${su%/*}

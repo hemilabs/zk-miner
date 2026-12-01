@@ -8,9 +8,11 @@ needed. SP1 and OpenVM jobs are not proven on a Mac.
 <!-- kit:sp1 -->
 This kit has the zk-miner CLI, its RISC Zero 3.1 prover for Apple GPUs (Metal), and an SP1 prover
 for Apple GPUs. The RISC Zero prover makes the segment proofs, the recursion and the Groth16 wrap on
-the GPU. Docker, CUDA and Xcode are not needed. **SP1 on Metal is off by default**: the miner proves
-RISC Zero jobs only until you turn SP1 on (see [SP1 on Metal](#sp1-on-metal-off-by-default)).
-OpenVM jobs are not proven on a Mac.
+the GPU. Docker, CUDA and Xcode are not needed.
+**SP1 on Metal is on by default on M5 Max Macs with 36 GB or more, and off on every other Mac**:
+there the miner proves RISC Zero jobs only until you turn SP1 on. `ZKMINER_SP1_METAL=1` turns it on
+and `ZKMINER_SP1_METAL=0` off (see [SP1 on Metal](#sp1-on-metal)). OpenVM jobs are not proven on a
+Mac.
 <!-- /kit:sp1 -->
 
 **Beta.** The binaries are **not signed with a Developer ID and not notarized**. macOS therefore
@@ -113,7 +115,8 @@ explains each one.
 On a Mac with 24 GB of RAM or more it also copies the SP1 worker to
 `~/.zkminer/provers/zkminer-prove-sp1` and its Metal server to
 `~/.zkminer/provers/sp1-gpu-server-metal` and `~/.sp1/bin/sp1-gpu-server-metal` (where the worker
-runs it from), and clears the quarantine mark from all three. SP1 stays off until you turn it on.
+runs it from), and clears the quarantine mark from all three. SP1 is then on by default on an M5 Max
+with 36 GB or more, and stays off on any other Mac until you turn it on ([SP1 on Metal](#sp1-on-metal)).
 
 Options: `--prefix DIR`, `--no-aot` (no effect in this beta), `--with-groth16` (download RISC Zero's
 Groth16 component now), `--with-sp1-groth16` (download SP1's Groth16 circuit now), `--no-sp1` (do
@@ -196,18 +199,25 @@ The download prints one line when it starts and nothing more until it is done: 8
 on a fast link, and a slow link takes minutes. Let it run.
 
 <!-- kit:sp1 -->
-## SP1 on Metal (off by default)
+## SP1 on Metal
 
 The kit's SP1 prover is the hemilabs SP1 fork's GPU prover, ported to Metal: `zkminer-prove-sp1`
 drives `sp1-gpu-server-metal`, which proves the shards, the recursion and the STARK wrap on the
-Apple GPU. The final Groth16 step runs on the CPU (gnark). It is new and **off by default**: the
-miner gives SP1 no slot on the Apple GPU, and the SP1 worker declines SP1 jobs, until you turn it
-on. RISC Zero on Metal is not affected by the switch. The first of these that is set decides:
+Apple GPU. The final Groth16 step runs on the CPU (gnark). It is new. **SP1 on Metal is on by
+default on M5 Max Macs with 36 GB or more**, the only Macs it has been tested on, and **off on every
+other Mac** (a plain M5, an M5 Pro, an M5 Max with less memory, an Ultra chip, M1-M4). While it is
+off, the miner gives SP1 no slot on the Apple GPU and the SP1 worker declines SP1 jobs. RISC Zero on
+Metal is not affected by the switch. The first of these that is set decides:
 
-1. `ZKMINER_SP1_METAL=1` (or `true`, `on`, `yes`) in the miner's environment turns it on, and `0`
-   (or `false`, `off`, `no`) off. Any other value means off, so a typo never turns it on.
+1. `ZKMINER_SP1_METAL=1` (or `true`, `on`, `yes`) in the miner's environment turns it on on any Mac,
+   and `0` (or `false`, `off`, `no`) off. Any other value means off, so a typo never turns it on.
 2. `[prover] sp1_metal = true` (or `false`) in `~/.zkminer/config.toml`.
-3. Otherwise it is off.
+3. Otherwise the default: on when the chip's name (`sysctl machdep.cpu.brand_string`) starts with
+   "Apple M5 Max" without the word "Ultra" and the Mac has 36 GB of memory or more, off otherwise.
+
+`zkminer benchmark` (its `SP1:` line), the start of `zkminer run` and
+`provers/zkminer-prove-sp1 --sp1-metal-memory` (its `switch:` line) say which of these decided and
+why. Turning it on elsewhere does not lift the SP1 worker's own memory rules below.
 
 - **Macs.** 24 GB of RAM or more. A Mac with less is not supported, and `install.sh` does not
   install the SP1 prover there. On a 24 GB Mac the SP1 worker may still decline SP1 at start
@@ -364,10 +374,10 @@ by hand if you want them gone (the segment folder only while the miner is not ru
 <!-- kit:sp1 -->
 | file | |
 |---|---|
-| `provers/zkminer-prove-sp1` | the SP1 worker (off by default, see [SP1 on Metal](#sp1-on-metal-off-by-default)) |
+| `provers/zkminer-prove-sp1` | the SP1 worker (on by default only on M5 Max Macs with 36 GB or more, see [SP1 on Metal](#sp1-on-metal)) |
 | `provers/sp1-gpu-server-metal` | its Metal server (hemilabs SP1 fork, `BUILDINFO` `sp1_rev`) |
 | `tools/sp1-groth16.sh`, `tools/sp1-groth16.sha256` | installs SP1's Groth16 circuit and checks it against its pinned SHA-256s (`install.sh --with-sp1-groth16`) |
-| `BUILDINFO`, its `sp1` lines | `sp1=yes`; the SP1 revision (`sp1_rev`), SDK version, server build, `sp1_metal_default=off`, the circuit version and URL |
+| `BUILDINFO`, its `sp1` lines | `sp1=yes`; the SP1 revision (`sp1_rev`), SDK version, server build, `sp1_metal_default=m5max-36gb` (SP1 on Metal on by default on M5 Max Macs with 36 GB or more only), the circuit version and URL |
 
 and:
 

@@ -30,7 +30,8 @@ For each tarball:
 - SP1 (SP1 Metal port ZS6): with BUILDINFO sp1=yes, provers/zkminer-prove-sp1 and
   provers/sp1-gpu-server-metal are Mach-O programs like the others (and tools/sp1-groth16.sh and
   tools/sp1-groth16.sha256 are there), the SP1 worker carries the kill switch (ZKMINER_SP1_METAL,
-  KS1) and BUILDINFO sp1_metal_default=off (owner decision D5), and the README says
+  KS1) and BUILDINFO sp1_metal_default=SP1_METAL_DEFAULT (m5max-36gb: on by default only on M5 Max
+  Macs with 36 GB or more, owner decision KS1B), and the README says
   SP1_TEXT and not NO_SP1_TEXT; with sp1=no (or no sp1 line, an older kit) none of those files is
   there and the README says NO_SP1_TEXT and not SP1_TEXT. No README keeps a <!-- kit: --> marker
   (assemble-macos.sh keeps the blocks of the kit's kind and drops the markers).
@@ -68,7 +69,12 @@ SP1_FILES = SP1_PROGRAMS + ('tools/sp1-groth16.sh', 'tools/sp1-groth16.sha256')
 # What the SP1 worker reads to turn SP1 on Metal on (zkminer_prover_protocol SP1_METAL_ENV, KS1).
 SP1_KILL_SWITCH = b'ZKMINER_SP1_METAL'
 # The README of a kit with SP1, and of one without (packaging/macos/README.md's two blocks).
-SP1_TEXT = 'SP1 on Metal is off by default'
+SP1_TEXT = 'SP1 on Metal is on by default on M5 Max Macs with 36 GB or more'
+# BUILDINFO's sp1_metal_default in a kit with SP1 (assemble-macos.sh): SP1 on Metal is on by default
+# only on M5 Max Macs (not Ultra) with 36 GB or more, off on every other Mac (owner decision
+# 2026-12-01, item KS1B; zkminer_prover_protocol SP1_METAL_DEFAULT_CHIPS and
+# SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES).
+SP1_METAL_DEFAULT = 'm5max-36gb'
 NO_SP1_TEXT = 'SP1 and OpenVM jobs are not proven on a Mac'
 # The kit README's statement that the kit has no offline Metal archives (packaging/macos/README.md).
 NO_ARCHIVES_TEXT = 'This kit has no offline GPU pipeline archives'
@@ -287,8 +293,9 @@ def check_sp1(path, files, bi, sp1, sp1_pin=None):
     worker = files.get('provers/zkminer-prove-sp1')
     if worker is not None and SP1_KILL_SWITCH not in worker:
         fail(f'{path}: provers/zkminer-prove-sp1 has no SP1-on-Metal kill switch ({SP1_KILL_SWITCH.decode()}, KS1)')
-    if bi.get('sp1_metal_default') != 'off':
-        fail(f'{path}: BUILDINFO sp1_metal_default={bi.get("sp1_metal_default")}: SP1 on Metal ships off (owner decision D5)')
+    if bi.get('sp1_metal_default') != SP1_METAL_DEFAULT:
+        fail(f'{path}: BUILDINFO sp1_metal_default={bi.get("sp1_metal_default")}: SP1 on Metal ships on by default '
+             f'only on M5 Max Macs with 36 GB or more (sp1_metal_default={SP1_METAL_DEFAULT}, owner decision KS1B)')
     for key in ('sp1_rev', 'sp1_sdk_version', 'sp1_circuit_version', 'sp1_groth16_url'):
         if not bi.get(key):
             fail(f'{path}: BUILDINFO sp1=yes, but no {key}')

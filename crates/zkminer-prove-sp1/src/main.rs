@@ -5936,9 +5936,12 @@ mod metal_capability_tests {
             Some(v) => unsafe { std::env::set_var(key, v) },
             None => unsafe { std::env::remove_var(key) },
         }
-        // Unset, the default for this Mac's RAM decides (item KS1A: on from 36 GiB).
-        let default_on =
-            zkminer_prover_protocol::sp1_metal_default_enabled(crate::metal_tier::host_ram());
+        // Unset, the default for this Mac's chip and RAM decides (items KS1A and KS1B: on for an
+        // M5 Max from 36 GiB).
+        let default_on = zkminer_prover_protocol::sp1_metal_default_enabled(
+            crate::metal_tier::host_ram(),
+            crate::metal_device::host_chip().as_deref(),
+        );
         for (value, r) in seen {
             let off = match value {
                 None => !default_on,

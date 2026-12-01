@@ -138,26 +138,48 @@ pub(crate) fn support() -> &'static Result<AppleGpu, String> {
 /// SP1 on Metal's kill switch as this worker resolves it (SP1 Metal port KS1, owner decision D5):
 /// from `ZKMINER_SP1_METAL` (`env`; the dispatcher always sets it for the workers it starts, from the
 /// environment, the config and the default) or, for a worker started by hand without it, the default
-/// for `host_ram` of installed RAM: on from 36 GiB, off below (item KS1A).
+/// for `host_ram` of installed RAM and the chip `chip`: on for an M5 Max (not an Ultra) with at least
+/// 36 GiB, off otherwise (items KS1A and KS1B).
 pub(crate) fn switch(
     env: Option<&str>,
     host_ram: Option<u64>,
+    chip: Option<&str>,
 ) -> zkminer_prover_protocol::Sp1MetalSwitch {
-    zkminer_prover_protocol::Sp1MetalSwitch::resolve(env, None, host_ram)
+    zkminer_prover_protocol::Sp1MetalSwitch::resolve(env, None, host_ram, chip)
 }
 
 /// Why SP1 on Metal is off on this host, if it is ([`switch`]).
-pub(crate) fn switch_refusal(env: Option<&str>, host_ram: Option<u64>) -> Option<String> {
-    let switch = switch(env, host_ram);
+pub(crate) fn switch_refusal(
+    env: Option<&str>,
+    host_ram: Option<u64>,
+    chip: Option<&str>,
+) -> Option<String> {
+    let switch = switch(env, host_ram, chip);
     (!switch.enabled).then(|| switch.describe())
 }
 
-/// [`switch`] for this process's environment (a value that is not UTF-8 is off) and this Mac's RAM
-/// (`metal_tier::host_ram`: `hw.memsize`, lowered by `ZKMINER_SP1_METAL_HOST_RAM_BYTES`).
+/// The chip SP1 on Metal's default is decided on (item KS1B): `machdep.cpu.brand_string`, as the
+/// miner's discovery reads it, through `zkminer_prover_protocol::sp1_metal_chip_name` (the test
+/// override `ZKMINER_SP1_METAL_CHIP_NAME` can only turn the default off).
+pub(crate) fn host_chip() -> Option<String> {
+    let sim = std::env::var(zkminer_prover_protocol::SP1_METAL_CHIP_ENV).ok();
+    zkminer_prover_protocol::sp1_metal_chip_name(
+        sysctl_string("machdep.cpu.brand_string").as_deref(),
+        sim.as_deref(),
+    )
+}
+
+/// [`switch`] for this process's environment (a value that is not UTF-8 is off), this Mac's RAM
+/// (`metal_tier::host_ram`: `hw.memsize`, lowered by `ZKMINER_SP1_METAL_HOST_RAM_BYTES`) and its
+/// chip ([`host_chip`]).
 pub(crate) fn switch_here() -> zkminer_prover_protocol::Sp1MetalSwitch {
     let env = std::env::var_os(zkminer_prover_protocol::SP1_METAL_ENV)
         .map(|v| v.into_string().unwrap_or_else(|_| "\u{FFFD}".to_string()));
-    switch(env.as_deref(), crate::metal_tier::host_ram())
+    switch(
+        env.as_deref(),
+        crate::metal_tier::host_ram(),
+        host_chip().as_deref(),
+    )
 }
 
 /// [`switch_refusal`] for this process ([`switch_here`]).
@@ -214,33 +236,72 @@ mod tests {
         }
     }
 
-    /// The kill switch (SP1 Metal port KS1): by default on from 36 GiB of RAM and off below (item
-    /// KS1A); off for a typo; the environment wins both ways. The reason names the variable to set.
+    /// The kill switch (SP1 Metal port KS1): by default on for an M5 Max (not an Ultra) with at
+    /// least 36 GiB of RAM and off otherwise (items KS1A and KS1B); off for a typo; the environment
+    /// wins both ways. The reason names the rule and the variable to set.
     #[test]
-    fn the_kill_switch_follows_the_ram_unless_set() {
+    fn the_kill_switch_follows_the_chip_and_ram_unless_set() {
         const GIB: u64 = 1 << 30;
+        let m5_max = Some("Apple M5 Max");
         for gib in [16, 18, 24, 32] {
             let ram = Some(gib * GIB);
-            let off = switch_refusal(None, ram).expect("off by default below 36 GiB");
+            let off = switch_refusal(None, ram, m5_max).expect("off by default below 36 GiB");
             assert!(off.contains("ZKMINER_SP1_METAL=1"), "{off}");
-            assert!(switch_refusal(Some(""), ram).is_some());
-            assert_eq!(switch_refusal(Some("1"), ram), None, "{gib} GiB forced on");
+            assert!(off.contains("(below 36 GiB)"), "{off}");
+            assert!(switch_refusal(Some(""), ram, m5_max).is_some());
+            assert_eq!(
+                switch_refusal(Some("1"), ram, m5_max),
+                None,
+                "{gib} GiB forced on"
+            );
         }
         for gib in [36, 48, 64, 96, 128] {
             let ram = Some(gib * GIB);
-            assert_eq!(switch_refusal(None, ram), None, "{gib} GiB on by default");
-            assert_eq!(switch_refusal(Some(""), ram), None);
-            assert!(switch(None, ram).describe().contains("ZKMINER_SP1_METAL=0"));
-            assert!(switch_refusal(Some("0"), ram).is_some_and(|m| m.contains("is off")));
+            assert_eq!(
+                switch_refusal(None, ram, m5_max),
+                None,
+                "{gib} GiB on by default"
+            );
+            assert_eq!(switch_refusal(Some(""), ram, m5_max), None);
+            let why = switch(None, ram, m5_max).describe();
+            assert!(why.contains("ZKMINER_SP1_METAL=0"), "{why}");
+            assert!(
+                why.contains("only on an Apple M5 Max (not an Ultra)"),
+                "{why}"
+            );
+            assert!(switch_refusal(Some("0"), ram, m5_max).is_some_and(|m| m.contains("is off")));
+            // Every other chip: off by default, the chip named; `1` turns it on.
+            for chip in [
+                "Apple M5 Max Ultra",
+                "Apple M5 Ultra",
+                "Apple M5",
+                "Apple M5 Pro",
+                "Apple M4 Max",
+                "Apple M3 Ultra",
+                "Apple M2 Max",
+                "Apple M1 Max",
+            ] {
+                let off = switch_refusal(None, ram, Some(chip)).expect("off on other chips");
+                assert!(
+                    off.contains(&format!("this Mac's chip is {chip} (")),
+                    "{off}"
+                );
+                assert!(off.contains("ZKMINER_SP1_METAL=1"), "{off}");
+                assert_eq!(switch_refusal(Some("1"), ram, Some(chip)), None, "{chip}");
+            }
+            // An unknown chip: off.
+            assert!(switch_refusal(None, ram, None).is_some_and(|m| m.contains("not known")));
         }
         for ram in [Some(24 * GIB), Some(36 * GIB), None] {
-            assert!(switch_refusal(Some("enable"), ram)
+            assert!(switch_refusal(Some("enable"), ram, m5_max)
                 .is_some_and(|m| m.contains("neither on (1, true) nor off")));
-            assert_eq!(switch_refusal(Some("1"), ram), None);
-            assert_eq!(switch_refusal(Some("true"), ram), None);
+            assert_eq!(switch_refusal(Some("1"), ram, m5_max), None);
+            assert_eq!(switch_refusal(Some("true"), ram, m5_max), None);
         }
         // No RAM figure: off.
-        assert!(switch_refusal(None, None).is_some());
+        assert!(switch_refusal(None, None, m5_max).is_some());
+        // This Mac's chip is read the way the miner reads it.
+        assert!(host_chip().is_some_and(|c| c.starts_with("Apple")));
     }
 
     #[test]

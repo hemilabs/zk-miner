@@ -16,8 +16,8 @@ name: macOS Build
 # sp1_ref), puts the kit with SP1 together from them and the build job's RISC Zero kit, and runs
 # the SP1 tests that need no GPU. The kit with SP1 is then the dist-macos artifact (the RISC Zero
 # kit is dist-macos-risc0). Never SP1's Groth16 circuit (6.2 GB) and never an SP1 proof: the
-# metal-probe job runs the SP1 launch checks only. SP1 on Metal in the kit stays off by default
-# (the kill switch, owner decision D5).
+# metal-probe job runs the SP1 launch checks only. SP1 on Metal in the kit is on by default only on
+# M5 Max Macs with 36 GB or more (the kill switch, owner decision KS1B).
 on:
   push:
     branches: [ "main" ]
