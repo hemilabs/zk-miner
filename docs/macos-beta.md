@@ -365,7 +365,7 @@ what a kit with archives would ship, if one is built on a Mac. Shipping one is a
 ## SP1 on Metal: confinement, quarantine, shared Macs
 
 SP1 on Metal is in the kit built with `KIT_SP1=1` (ZS6, "The kit with SP1" above), behind a kill
-switch that is off by default (KS1); CI builds the kit with SP1 only when its SP1 setting is on (ZS7,
+switch that is on by default only on Macs with at least 36 GB (KS1, KS1A); CI builds the kit with SP1 only when its SP1 setting is on (ZS7,
 `docs/ci-macos.md`), which is off by default. This section covers the security-relevant differences from Linux for the new
 worker and server. It is meant to stay true once the kit ships them. Evidence and the hand-offs to the
 items that make the code changes are in `docs/metal-port-notes/SP1-ZS8.md`. The server's own review is
@@ -514,30 +514,46 @@ A Mac often has more than one user account, and `/private/tmp` is shared by all 
   `/tmp`, and the other user can create it again. The only defence is to keep untrusted accounts off
   a mining Mac.
 
-### The SP1-on-Metal kill switch (KS1)
+### The SP1-on-Metal kill switch (KS1, KS1A)
 
-SP1 on the Apple GPU is **off by default** until the owner's ship decision (PLAN D5). RISC Zero on
-Metal is not affected by it. Per host, in this order (the first one that says wins):
+SP1 on the Apple GPU is **on by default on a Mac with at least 36 GB of memory, and off by default
+below that** (32, 24, 18 and 16 GB). This is the owner's decision of 2026-12-01 after the KS1 re-gate
+(`docs/metal-port-notes/SP1-KS1-REGATE.md`, item KS1A in `SP1-KS1A.md`). RISC Zero on Metal is not
+affected by it. Per host, in this order (the first one that says wins):
 
 1. `ZKMINER_SP1_METAL=1` (or `true`, `on`, `yes`) turns it on and `0` (or `false`, `off`, `no`) turns
    it off, for the miner and for every worker it starts. Any other non-empty value means **off**, so a
    typo can never turn it on.
 2. `[prover] sp1_metal = true` / `false` in `~/.zkminer/config.toml`. `zkminer init` does not write
    this line.
-3. The release's default, `zkminer_prover_protocol::SP1_METAL_DEFAULT_ENABLED` (`false`). Changing it
-   to `true` is the ship decision.
+3. The default: on when the Mac's installed RAM (`hw.memsize`) is at least
+   `zkminer_prover_protocol::SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES` (36 GiB), off below it. The test
+   override `ZKMINER_SP1_METAL_HOST_RAM_BYTES` lowers the RAM figure (never raises it), so a 36 GB Mac
+   can simulate a smaller one.
+
+Turning it on below 36 GB (1 or 2 above) does not lift the worker's own memory rules: 16 and 18 GB
+Macs are still refused, and a 24 GB Mac still declines unless its smallest settings fit (see the
+memory sections below).
+
+Why it is on or off is reported:
+- `zkminer benchmark` prints an `SP1:` line in its header, for example "SP1 on Metal is on by default:
+  it is on by default on Macs with at least 36 GiB of memory, and this Mac has 36 GiB (at least
+  36 GiB); set ZKMINER_SP1_METAL=0 or prover.sp1_metal = false to turn it off";
+- `zkminer run` logs the same line at start;
+- the SP1 worker's memory report (`zkminer-prove-sp1 --sp1-metal-memory`) has it on its `switch:`
+  line.
 
 While it is off:
 - discovery gives SP1 no slot on the Apple GPU, even with `sp1-gpu-server-metal` beside the worker or
-  in `~/.sp1/bin`;
-- the SP1 worker declines its handshake with the reason (for example "SP1 on Metal is off by default on
-  this release (set ZKMINER_SP1_METAL=1 ...)"), so nothing is claimed for SP1 and `zkminer benchmark`
-  reports SP1 as declined;
+  in `~/.sp1/bin`, and logs the reason once;
+- the SP1 worker declines its handshake with the reason, so nothing is claimed for SP1 and `zkminer
+  benchmark` reports SP1 as declined;
 - the miner hands every SP1 worker it starts on a Mac the value it resolved, in `ZKMINER_SP1_METAL`.
-  A worker started by hand without that variable uses the release's default, and is therefore off.
+  A worker started by hand without that variable uses the same RAM-based default.
 
 The miner reads the config at start. A change takes effect after a restart of the miner, or for the
-environment variable, of the worker. Linux and Windows ignore both the variable and the config key.
+environment variable, of the worker. Linux and Windows ignore both the variable and the config key,
+and do not read the RAM for it: SP1 on Metal does not exist there.
 
 ### When the SP1 server runs (ZS9)
 

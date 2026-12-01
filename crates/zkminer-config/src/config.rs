@@ -486,8 +486,8 @@ pub struct ProverConfig {
     #[serde(default = "default_skip_benchmark_gate")]
     pub skip_benchmark_gate: bool,
     /// SP1 on the Apple GPU (macOS only; SP1 Metal port KS1): `true` turns it on for this host,
-    /// `false` turns it off. Unset, the release's default applies, which is OFF until SP1 on Metal is
-    /// declared ready (`zkminer_prover_protocol::SP1_METAL_DEFAULT_ENABLED`). The environment
+    /// `false` turns it off. Unset, the default applies: ON on a Mac with at least 36 GiB of RAM,
+    /// OFF below (item KS1A, `zkminer_prover_protocol::sp1_metal_default_enabled`). The environment
     /// variable `ZKMINER_SP1_METAL` (`1`/`0`) overrides it. Ignored on Linux and Windows. Not
     /// written when unset, so `zkminer init` leaves it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]

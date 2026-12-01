@@ -174,8 +174,7 @@ pub(crate) fn run() -> i32 {
     }
     say(format!(
         "switch: {}",
-        crate::metal_device::switch_refusal_here()
-            .unwrap_or_else(|| "SP1 on Metal is on (ZKMINER_SP1_METAL)".into())
+        crate::metal_device::switch_here().describe()
     ));
 
     // In this environment, as the worker would see it (simulations and the operator's value apply).

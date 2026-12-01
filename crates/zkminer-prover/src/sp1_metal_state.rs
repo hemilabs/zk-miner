@@ -198,7 +198,8 @@ fn dead_candidate_pid(name: &str) -> Option<u32> {
 /// [`sweep_dead`] in the temporary directory, for the dispatchers that no longer run (a pid that
 /// exists, whoever runs it now, keeps its files: the readers' own checks ignore those). Called by
 /// every dispatcher on a Mac at the start of `discover_and_spawn`, with SP1 on Metal or not (KS1
-/// is off by default; the files of a dispatcher that ran with it on are removed all the same).
+/// is off by default below 36 GiB, KS1A; the files of a dispatcher that ran with it on are removed
+/// all the same).
 #[cfg(unix)]
 pub fn sweep_dead_now() -> usize {
     sweep_dead(&std::env::temp_dir(), |pid| {
