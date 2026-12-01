@@ -1,18 +1,20 @@
 //! `zkminer-witness-builder`: runs one WASM witness builder inside the witness sandbox. See
-//! [`zkminer_witness_builder::cli`] for the argv and fd contract.
+//! [`zkminer_witness_builder::cli`] for the argv and fd (Windows: handle) contract.
 
-use std::fs::File;
-use std::io::Write;
-use std::mem::ManuallyDrop;
-use std::os::fd::FromRawFd;
 use std::time::Instant;
 
-use zkminer_witness::abi;
-use zkminer_witness::ipc::{exit, BuilderSummary};
-use zkminer_witness_builder::{main_with_fds, RunnerFds};
-use zkminer_witness_sandbox::{restrict_self, Profile};
-
+#[cfg(unix)]
 fn main() {
+    use std::fs::File;
+    use std::io::Write;
+    use std::mem::ManuallyDrop;
+    use std::os::fd::FromRawFd;
+
+    use zkminer_witness::abi;
+    use zkminer_witness::ipc::{exit, BuilderSummary};
+    use zkminer_witness_builder::{main_with_fds, RunnerFds};
+    use zkminer_witness_sandbox::{restrict_self, Profile};
+
     // The wall clock starts here: compilation counts against it.
     let process_start = Instant::now();
     // First, while the process still has one thread and has read nothing untrusted. There is no way
@@ -30,4 +32,36 @@ fn main() {
     // SAFETY: the miner placed fds 2–7 and nothing else in this process owns them.
     let fds = unsafe { RunnerFds::from_standard_fds() };
     std::process::exit(main_with_fds(&args, fds, process_start));
+}
+
+/// On Windows the sandbox (an AppContainer with no capabilities, a job object and process
+/// mitigations) is applied by the miner when it creates this process, before its first instruction:
+/// there is nothing to restrict here, but the runner refuses to run a builder outside it, as the
+/// broker does: a runner started any other way would give a requester's module the user's files
+/// and network. `ZKMINER_RUNNER_UNSANDBOXED_TESTS=1` lifts the check for tests that run the binary
+/// directly (a sandboxed process never sees it: its environment is SystemRoot and LOCALAPPDATA).
+#[cfg(windows)]
+fn main() {
+    use std::fs::File;
+    use std::io::Write;
+
+    use zkminer_witness::ipc::{exit, BuilderSummary};
+    use zkminer_witness_builder::{main_with_fds, split_handles, RunnerFds};
+
+    let process_start = Instant::now();
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    let Some((handles, rest)) = split_handles(&args) else {
+        // No channels to report on: the exit status is the only signal.
+        std::process::exit(exit::INTERNAL);
+    };
+    // SAFETY: the miner passed these six handles to this process for this purpose only.
+    let fds = unsafe { RunnerFds::from_handles(handles) };
+    let unsandboxed_ok = std::env::var_os("ZKMINER_RUNNER_UNSANDBOXED_TESTS").is_some_and(|v| v == "1");
+    if !zkminer_witness_winsandbox::in_app_container() && !unsandboxed_ok {
+        let RunnerFds { summary, log, .. } = fds;
+        let _ = writeln!(File::from(log), "[runner] sandbox: not in an AppContainer; refusing to run a builder");
+        let _ = File::from(summary).write_all(&BuilderSummary { exit_code: exit::INTERNAL, ..Default::default() }.encode());
+        std::process::exit(exit::INTERNAL);
+    }
+    std::process::exit(main_with_fds(rest, fds, process_start));
 }

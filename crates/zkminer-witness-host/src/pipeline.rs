@@ -33,6 +33,9 @@
 //! The abort token ([`PipelineHooks::abort_token`]) is checked between steps and raced against each
 //! of them; a sandbox in flight (the runner, the execute worker) has its cgroup killed when it fires.
 //!
+//! On Windows the builder and the execute worker run as on Linux, each in its own AppContainer and
+//! job object (`zkminer_witness_winsandbox`); the abort kills the job instead of the cgroup.
+//!
 //! What stays in run.rs: the remaining claim-gate limits (DA size, gas, reservation, deadline
 //! margin, prove resources from [`Simulated::per_po2`]), single flight per jobId, pinning at lock
 //! time, revalidation, the lock, the prove dispatch and recovery.
@@ -40,8 +43,12 @@
 use std::fs::File;
 use std::future::Future;
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::fd::AsFd;
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::io::AsHandle;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,7 +62,11 @@ use zkminer_chain::auction::risc_zero_groth16_v1_id;
 use zkminer_chain::binding::{check_journal_binding, marker, JOURNAL_PREFIX_MARKER, PROOF_NONCE_MARKER};
 use zkminer_chain::descriptor::compute_descriptor_hash;
 use zkminer_contracts::bindings::JobDescriptor;
-use zkminer_prover::witness_exec::{run_witness_execute, witness_execute_build, CgroupSpec, WitnessExecError};
+#[cfg(target_os = "linux")]
+use zkminer_prover::witness_exec::CgroupSpec;
+#[cfg(windows)]
+use zkminer_prover::witness_exec::ExecSpec;
+use zkminer_prover::witness_exec::{run_witness_execute, witness_execute_build, WitnessExecError};
 use zkminer_prover_protocol::{
     sys_rand, WitnessExecuteFailure, WitnessExecuteRequest, WitnessExecuteResponse, GUEST_EXIT_HALTED,
     RISC0_JOB_PO2_MAX, RISC0_JOB_PO2_MIN,
@@ -119,6 +130,9 @@ pub fn host_maxima(w: &zkminer_config::witness::WitnessConfig, max_guest_cycles:
 pub const EXECUTE_PIDS_MAX: u32 = 4;
 /// The `cpu.weight` of simulation sandboxes (§10.2: a low-priority cgroup).
 pub const SIMULATION_CPU_WEIGHT: u32 = 20;
+/// [`SIMULATION_CPU_WEIGHT`] on a Windows job object's CPU weight scale (1–9, 5 the default):
+/// low priority, as a fifth of a cgroup's default 100 is.
+pub const SIMULATION_CPU_WEIGHT_WINDOWS: u32 = 2;
 /// `memory.max` of the execute worker's build handshake (it loads its binary and answers).
 const EXECUTE_BUILD_MEMORY_BYTES: u64 = 256 << 20;
 /// The longest diagnostic text a [`Skip`] carries.
@@ -722,7 +736,7 @@ fn local_artifact(ctx: &HostContext, bytes: &[u8], builder_id: B256) -> Result<A
     Ok(Artifact { bytes: bytes.to_vec(), cached: false, origin: ArtifactOrigin::Local })
 }
 
-/// Reads the broker's sealed memfd and re-hashes it: the bytes the runner gets are `builderId`'s.
+/// Reads the broker's sealed memfd (Windows: the bytes the client copied) and re-hashes it: the bytes the runner gets are `builderId`'s.
 fn verify_artifact(
     ctx: &HostContext,
     a: zkminer_witness_broker::client::FetchedArtifact,
@@ -734,9 +748,22 @@ fn verify_artifact(
         return Err(bad(format!("the broker served {} bytes, above the {}-byte cap", a.len, ctx.max_artifact_bytes)));
     }
     let len = usize::try_from(a.len).map_err(|_| bad("artifact length".into()))?;
-    let mut bytes = vec![0u8; len];
-    // `pread`: a cached artifact's offset is shared with the broker.
-    a.memfd.read_exact_at(&mut bytes, 0).map_err(|e| bad(format!("reading the artifact memfd: {e}")))?;
+    #[cfg(unix)]
+    let bytes = {
+        let mut bytes = vec![0u8; len];
+        // `pread`: a cached artifact's offset is shared with the broker.
+        a.memfd.read_exact_at(&mut bytes, 0).map_err(|e| bad(format!("reading the artifact memfd: {e}")))?;
+        bytes
+    };
+    // Windows: the client copied the bytes out of the broker's section already.
+    #[cfg(windows)]
+    let bytes = {
+        let bytes = a.bytes;
+        if bytes.len() != len {
+            return Err(bad(format!("the broker served {} bytes, not the {len} it announced", bytes.len())));
+        }
+        bytes
+    };
     let sha = B256::from(<[u8; 32]>::from(Sha256::digest(&bytes)));
     if sha != builder_id || a.sha256 != builder_id {
         return Err(bad("the broker served an artifact that does not hash to builderId".into()));
@@ -861,8 +888,11 @@ fn execute_detail(e: &WitnessExecError) -> String {
 /// Asks the execute worker `binary` its build ([`witness_execute_build`]) on a thread of its own (the
 /// child dies with the thread that spawned it), and names it as [`risc0_build_id`] does: the
 /// [`HostContext::execute_build`] of later simulations. Call it before any guest runs in the binary.
+///
+/// Windows: `cgroup_root` is unused (the worker gets a job object of its own).
 pub async fn execute_worker_build(binary: &Path, cgroup_root: &Path, timeout: Duration) -> Result<String, String> {
     static N: AtomicU64 = AtomicU64::new(0);
+    #[cfg(target_os = "linux")]
     let spec = CgroupSpec {
         name: format!("wexec-build-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)),
         memory_max: EXECUTE_BUILD_MEMORY_BYTES,
@@ -870,12 +900,21 @@ pub async fn execute_worker_build(binary: &Path, cgroup_root: &Path, timeout: Du
         cpu_max: None,
         cpu_weight: SIMULATION_CPU_WEIGHT,
     };
+    #[cfg(windows)]
+    let spec = ExecSpec {
+        name: format!("wexec-build-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)),
+        memory_max: EXECUTE_BUILD_MEMORY_BYTES,
+        cpu_weight: SIMULATION_CPU_WEIGHT_WINDOWS,
+    };
     let (binary, root) = (binary.to_path_buf(), cgroup_root.to_path_buf());
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("witness-execute-build".into())
         .spawn(move || {
+            #[cfg(target_os = "linux")]
             let _ = tx.send(witness_execute_build(&binary, &root, spec, timeout));
+            #[cfg(windows)]
+            let _ = (root, tx.send(witness_execute_build(&binary, spec, timeout)));
         })
         .map_err(|e| format!("spawning the execute build thread: {e}"))?;
     let build = rx.await.map_err(|_| "the execute build thread is gone".to_string())?.map_err(|e| format!("{e}"))?;
@@ -913,7 +952,9 @@ async fn execute(
     timeout: Duration,
 ) -> Result<WitnessExecuteResponse, ExecuteFailed> {
     const S: Step = Step::Execute;
+    #[cfg(target_os = "linux")]
     let kill_path = ctx.cgroup_root.join(&cgroup_name).join("cgroup.kill");
+    #[cfg(target_os = "linux")]
     let spec = CgroupSpec {
         name: cgroup_name,
         memory_max: ctx.execute_memory_bytes,
@@ -921,12 +962,25 @@ async fn execute(
         cpu_max: None,
         cpu_weight: SIMULATION_CPU_WEIGHT,
     };
+    // Windows: no cgroup to kill by path; the worker's waiter polls `cancel` and kills its job.
+    #[cfg(windows)]
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(windows)]
+    let spec = ExecSpec { name: cgroup_name, memory_max: ctx.execute_memory_bytes, cpu_weight: SIMULATION_CPU_WEIGHT_WINDOWS };
+    #[cfg(windows)]
+    let worker_cancel = cancel.clone();
     let (binary, root) = (ctx.execute_binary.clone(), ctx.cgroup_root.clone());
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("witness-execute".into())
         .spawn(move || {
+            #[cfg(target_os = "linux")]
             let r = run_witness_execute(&binary, &root, spec, &req, w.as_fd(), timeout);
+            #[cfg(windows)]
+            let r = {
+                let _ = root;
+                run_witness_execute(&binary, spec, &req, w.as_handle(), timeout, &worker_cancel)
+            };
             drop(w);
             let _ = tx.send(r);
         })
@@ -946,7 +1000,10 @@ async fn execute(
     }
     if let Some(reason) = aborted {
         // Until the worker is gone: its cgroup may not exist yet when the token fires.
+        #[cfg(windows)]
+        cancel.store(true, Ordering::SeqCst);
         loop {
+            #[cfg(target_os = "linux")]
             let _ = std::fs::write(&kill_path, "1");
             tokio::select! {
                 _ = &mut rx => break,
@@ -1089,6 +1146,7 @@ pub fn po2_list(po2s: &[u8]) -> String {
 
 /// `bytes` in a write-sealed memfd, as the execute worker takes `W` (fd 3: a read-only regular file
 /// or a sealed memfd, read with `pread`).
+#[cfg(unix)]
 pub fn sealed_memfd(name: &str, bytes: &[u8]) -> io::Result<File> {
     use std::io::Write;
     use std::os::fd::FromRawFd;
@@ -1107,6 +1165,13 @@ pub fn sealed_memfd(name: &str, bytes: &[u8]) -> io::Result<File> {
         return Err(io::Error::last_os_error());
     }
     Ok(f)
+}
+
+/// `bytes` as the execute worker takes `W` on Windows: a read-only handle to a delete-on-close
+/// file only the miner could open by name ([`crate::winio::readonly_temp`]).
+#[cfg(windows)]
+pub fn sealed_memfd(name: &str, bytes: &[u8]) -> io::Result<File> {
+    crate::winio::readonly_temp(name, bytes)
 }
 
 /// One execution of bytes the caller holds, outside a pipeline run: `zkminer simulate --adversarial`

@@ -2,6 +2,7 @@
 
 mod common;
 
+#[cfg(unix)]
 use std::os::fd::AsFd;
 
 use alloy_primitives::B256;
@@ -10,10 +11,11 @@ use zkminer_witness::envelope::{
     encode_blob_config, encode_evm_rpc_config, CLASS_BLOB_V1, CLASS_EVM_RPC_V1, METHOD_SET_STATE_READ,
     METHOD_SET_STATE_TRACE,
 };
-use zkminer_witness::ipc::{
-    encode_control, ControlErrorCode, ControlMessage, ControlRequest, IpPrefix, SelfTestCheck, KIND_CONTROL,
-};
+#[cfg(unix)]
+use zkminer_witness::ipc::{encode_control, ControlMessage, ControlRequest, KIND_CONTROL};
+use zkminer_witness::ipc::{ControlErrorCode, IpPrefix, SelfTestCheck};
 use zkminer_witness_broker::client::{job_socketpair, ClientError, JobRegistration};
+#[cfg(unix)]
 use zkminer_witness_broker::fdpass::{recv_with_fd, send_with_fd};
 use zkminer_witness_broker::hooks::Hooks;
 use zkminer_witness_broker::hostinfo::own_addresses;
@@ -87,9 +89,19 @@ async fn registration_errors() {
     let e = client.register_job(reg(2, vec![evm(1, false, METHOD_SET_STATE_READ, 0)]), end).await.unwrap_err();
     assert!(matches!(e, ClientError::Refused(ControlErrorCode::DuplicateJob)), "{e:?}");
     // A job's socket must be a Unix stream socket: a memfd is refused.
-    let m = zkminer_witness_broker::fdpass::memfd(c"x").unwrap();
-    let e = client.register_job(reg(3, vec![evm(1, false, METHOD_SET_STATE_READ, 0)]), m.into()).await.unwrap_err();
-    assert!(matches!(e, ClientError::Refused(ControlErrorCode::Malformed)), "{e:?}");
+    #[cfg(unix)]
+    {
+        let m = zkminer_witness_broker::fdpass::memfd(c"x").unwrap();
+        let e = client.register_job(reg(3, vec![evm(1, false, METHOD_SET_STATE_READ, 0)]), m.into()).await.unwrap_err();
+        assert!(matches!(e, ClientError::Refused(ControlErrorCode::Malformed)), "{e:?}");
+    }
+    // Windows: a job's channel must be a pipe: a file handle is refused.
+    #[cfg(windows)]
+    {
+        let f = tempfile::tempfile().unwrap();
+        let e = client.register_job(reg(3, vec![evm(1, false, METHOD_SET_STATE_READ, 0)]), f.into()).await.unwrap_err();
+        assert!(matches!(e, ClientError::Refused(ControlErrorCode::Malformed)), "{e:?}");
+    }
     let e = client.end_job(B256::repeat_byte(77)).await.unwrap_err();
     assert!(matches!(e, ClientError::Refused(ControlErrorCode::UnknownJob)), "{e:?}");
     let stats = client.end_job(B256::repeat_byte(2)).await.unwrap();
@@ -101,6 +113,7 @@ async fn registration_errors() {
 
 /// Raw frames: an fd on a message that takes none, or none on `RegisterJob`, is malformed; junk is
 /// answered with id 0 and the channel stays up.
+#[cfg(unix)]
 #[tokio::test]
 async fn raw_control_frames() {
     let dir = tempfile::tempdir().unwrap();
@@ -147,6 +160,7 @@ async fn raw_control_frames() {
 /// Control ids: many requests in flight at once are each answered once under their own id; a
 /// request reusing the id of one still being served is refused with id 0 and does not disturb it;
 /// the id is free again once its request was answered.
+#[cfg(unix)]
 #[tokio::test]
 async fn concurrent_and_reused_control_ids() {
     use zkminer_witness::ipc::ControlResponse;
@@ -258,8 +272,13 @@ chain_id = 743111
     for c in &failing {
         assert!(in_process_only(c), "{c:?}: {r:?}");
     }
+    #[cfg(unix)]
     assert!(failing.contains(&SelfTestCheck::SeccompActive));
+    #[cfg(unix)]
     assert!(failing.contains(&SelfTestCheck::InetSocketDenied) && failing.contains(&SelfTestCheck::ConnectDenied));
+    // Windows: not in an AppContainer; connections are not refused by a sandbox.
+    #[cfg(windows)]
+    assert!(failing.contains(&SelfTestCheck::LandlockActive) && failing.contains(&SelfTestCheck::ConnectDenied), "{r:?}");
     assert!(!r.ok);
 
     // The miner reports a global own address outside every connected prefix. The broker's old

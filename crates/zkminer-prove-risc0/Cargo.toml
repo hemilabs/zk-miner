@@ -105,6 +105,10 @@ metal = { version = "0.29", optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 zkminer-witness-sandbox = { workspace = true }
 
+# Windows: the miner sandboxes the witness execute; the worker only checks it runs in its AppContainer.
+[target.'cfg(windows)'.dependencies]
+zkminer-witness-winsandbox = { path = "../zkminer-witness-winsandbox" }
+
 [package.metadata.risc0]
 methods = [
     "../zkminer-prover/guests/risc0/fibonacci",

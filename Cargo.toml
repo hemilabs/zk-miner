@@ -5,6 +5,7 @@ members = [
     "crates/zkminer-witness-builder",
     "crates/zkminer-witness-broker",
     "crates/zkminer-witness-sandbox",
+    "crates/zkminer-witness-winsandbox",
     "crates/zkminer-witness-store",
     "crates/zkminer-witness-host",
     "crates/zkminer-contracts",
@@ -21,14 +22,18 @@ members = [
     "crates/zkminer-e2e",
     "reference/eth-prelude",
     "reference/proxy-slots/statement",
+    "reference/tx-inclusion/statement",
     # Not a default member: it builds a risc0 guest and links the risc0 executor.
     "reference/proxy-slots/methods",
+    # Not a default member either: it builds the tx-inclusion example guest (risc0 toolchain).
+    "reference/tx-inclusion/methods",
 ]
 default-members = [
     "crates/zkminer-witness",
     "crates/zkminer-witness-builder",
     "crates/zkminer-witness-broker",
     "crates/zkminer-witness-sandbox",
+    "crates/zkminer-witness-winsandbox",
     "crates/zkminer-witness-store",
     "crates/zkminer-witness-host",
     "crates/zkminer-contracts",

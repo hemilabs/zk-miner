@@ -26,6 +26,19 @@ fn main() {
         );
     }
 
+    // Windows, the CPU worker: shell32.dll (only `SHGetKnownFolderPath`, through `dirs`) is loaded on
+    // first use instead of at start. shell32 loads user32, whose initialisation fails with win32k
+    // system calls disabled, which the witness execute's sandbox does (`zkminer-witness-winsandbox`):
+    // imported normally, the worker died at start with STATUS_DLL_INIT_FAILED. The execute mode
+    // never asks for a known folder, so it never loads it; the other modes load it as before.
+    if std::env::var_os("CARGO_FEATURE_CPU").is_some()
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg-bin=zkminer-prove-risc0-cpu=/DELAYLOAD:shell32.dll");
+        println!("cargo:rustc-link-arg-bin=zkminer-prove-risc0-cpu=delayimp.lib");
+    }
+
     println!("cargo:rerun-if-env-changed=ZKMINER_RISC0_GUESTS_DIR");
     // Embed guests built elsewhere: rzup, which compiles them, does not run on Windows.
     if let Some(dir) = std::env::var_os("ZKMINER_RISC0_GUESTS_DIR") {

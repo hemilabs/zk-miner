@@ -7,6 +7,10 @@
 //! - `self-test`: the sandbox self-test the miner runs at startup and hourly (every profile's
 //!   properties, by the probe binary next to `zkminer`), then, with a `[broker]` section, the broker
 //!   started in its sandbox and its own self-test. Exits non-zero when any check fails.
+//!
+//! Linux and Windows. On Windows the sandbox self-test is the AppContainer one
+//! (`zkminer-witness-winsandbox-probe` in the builder runner's, the execute worker's and the broker's
+//! AppContainer and job object), and there is no cgroup to delegate.
 
 use std::path::{Path, PathBuf};
 
@@ -15,7 +19,7 @@ use zkminer_config::ZkMinerConfig;
 
 /// The prover address the store is bound to: `[witness] prover_address` (non-secret), else the
 /// configured key's address.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn prover_address(config: &ZkMinerConfig) -> Result<alloy::primitives::Address> {
     match config.witness.prover_address {
         Some(a) => Ok(a),
@@ -26,7 +30,7 @@ fn prover_address(config: &ZkMinerConfig) -> Result<alloy::primitives::Address> 
 }
 
 /// `zkminer witness init-store`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub fn init_store(
     config_path: Option<&Path>,
     dir: Option<PathBuf>,
@@ -63,7 +67,7 @@ pub fn init_store(
 #[cfg(target_os = "linux")]
 pub async fn self_test(config_path: Option<&Path>, probe: Option<PathBuf>) -> Result<()> {
     use zkminer_config::witness::SandboxModeConfig;
-    use zkminer_witness_host::{broker_proc::BrokerProcess, paths, spawner::Spawner};
+    use zkminer_witness_host::{paths, spawner::Spawner};
     let config = ZkMinerConfig::load(config_path)?;
     config.validate_network()?;
     let secret = config_path.map(PathBuf::from).unwrap_or_else(ZkMinerConfig::default_path);
@@ -97,25 +101,7 @@ pub async fn self_test(config_path: Option<&Path>, probe: Option<PathBuf>) -> Re
         report.checks.iter().filter(|c| c.passed).count(),
         report.checks.len()
     );
-    if let Some(b) = &config.broker {
-        let binary = paths::binary(b.binary.as_deref(), paths::BROKER_BINARY)?;
-        let broker = BrokerProcess::start(&spawner, &binary, &b.config, &root, b.memory_bytes, &config)?;
-        match zkminer_witness_host::broker_proc::self_test(&broker.client, &broker.connector).await {
-            Ok(r) => {
-                for (check, ok) in &r.checks {
-                    println!("{} broker/{check:?}", if *ok { "PASS" } else { "FAIL" });
-                }
-                println!("broker: {}", if r.ok { "passed" } else { "FAILED" });
-                failed |= !r.ok;
-            }
-            Err(e) => {
-                println!("FAIL broker: {e}");
-                failed = true;
-            }
-        }
-    } else {
-        println!("broker: not configured ([broker] section absent), not tested");
-    }
+    failed |= broker_self_test(&config, &spawner, &root).await?;
     if failed {
         bail!("the witness self-test failed");
     }
@@ -123,12 +109,82 @@ pub async fn self_test(config_path: Option<&Path>, probe: Option<PathBuf>) -> Re
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn init_store(_: Option<&Path>, _: Option<PathBuf>, _: bool, _: bool) -> Result<()> {
-    bail!("witness-construction jobs are served on Linux only")
+/// `zkminer witness self-test` on Windows: the probe in every role's AppContainer and job object
+/// (what the miner runs at startup and hourly, `zkminer_witness_host::sandbox_check`), then the
+/// broker as on Linux.
+#[cfg(windows)]
+pub async fn self_test(config_path: Option<&Path>, probe: Option<PathBuf>) -> Result<()> {
+    use zkminer_witness_host::{paths, spawner::Spawner};
+    let config = ZkMinerConfig::load(config_path)?;
+    config.validate_network()?;
+    let probe = match probe {
+        Some(p) => p,
+        None => paths::binary(None, paths::PROBE_BINARY)?,
+    };
+    if !probe.is_file() {
+        bail!("the sandbox probe {} does not exist (it ships beside zkminer)", probe.display());
+    }
+    let spawner = Spawner::new()?;
+    let p = probe.clone();
+    let reports = spawner
+        .run_async(move || zkminer_witness_winsandbox::self_test(&p))
+        .await?
+        .map_err(|e| anyhow::anyhow!("the sandbox self-test could not run: {e}"))?;
+    let mut failed = reports.is_empty();
+    for r in &reports {
+        for c in &r.checks {
+            println!("{} {:?}/{}: {}", if c.ok { "PASS" } else { "FAIL" }, r.role, c.name, c.observed);
+        }
+        failed |= !r.passed();
+    }
+    let checks: Vec<_> = reports.iter().flat_map(|r| &r.checks).collect();
+    println!(
+        "sandbox (AppContainer, {} roles): {} of {} checks passed",
+        reports.len(),
+        checks.iter().filter(|c| c.ok).count(),
+        checks.len()
+    );
+    // No cgroups on Windows: the broker's job object holds its limits.
+    failed |= broker_self_test(&config, &spawner, Path::new("")).await?;
+    if failed {
+        bail!("the witness self-test failed");
+    }
+    println!("witness self-test passed");
+    Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+/// The broker started in its sandbox, and its own self-test, when a `[broker]` section is configured.
+/// `true` when it failed.
+#[cfg(any(target_os = "linux", windows))]
+async fn broker_self_test(config: &ZkMinerConfig, spawner: &zkminer_witness_host::spawner::Spawner, root: &Path) -> Result<bool> {
+    use zkminer_witness_host::{broker_proc::BrokerProcess, paths};
+    let Some(b) = &config.broker else {
+        println!("broker: not configured ([broker] section absent), not tested");
+        return Ok(false);
+    };
+    let binary = paths::binary(b.binary.as_deref(), paths::BROKER_BINARY)?;
+    let broker = BrokerProcess::start(spawner, &binary, &b.config, root, b.memory_bytes, config)?;
+    match zkminer_witness_host::broker_proc::self_test(&broker.client, &broker.connector).await {
+        Ok(r) => {
+            for (check, ok) in &r.checks {
+                println!("{} broker/{check:?}", if *ok { "PASS" } else { "FAIL" });
+            }
+            println!("broker: {}", if r.ok { "passed" } else { "FAILED" });
+            Ok(!r.ok)
+        }
+        Err(e) => {
+            println!("FAIL broker: {e}");
+            Ok(true)
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+pub fn init_store(_: Option<&Path>, _: Option<PathBuf>, _: bool, _: bool) -> Result<()> {
+    bail!("witness-construction jobs are served on Linux and Windows only")
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub async fn self_test(_: Option<&Path>, _: Option<PathBuf>) -> Result<()> {
-    bail!("witness-construction jobs are served on Linux only")
+    bail!("witness-construction jobs are served on Linux and Windows only")
 }

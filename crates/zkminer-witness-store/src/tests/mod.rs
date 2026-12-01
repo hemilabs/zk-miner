@@ -9,6 +9,8 @@ mod classify;
 mod crash;
 mod durability;
 mod races;
+#[cfg(windows)]
+mod windows;
 
 use crate::{Defect, StoreError, UnavailableKind};
 

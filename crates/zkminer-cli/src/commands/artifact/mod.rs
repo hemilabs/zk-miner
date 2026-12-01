@@ -3,7 +3,8 @@
 //! code, in the `hemi-code` format of §13.2, under every MUST of §13.5:
 //!
 //! - **Input check:** `--kind` must match the bytes ([`plan::check_input`]) before anything is sent.
-//! - **Key** ([`keys`]): an encrypted keystore, its password from the terminal or `--password-fd`;
+//! - **Key** ([`keys`]): an encrypted keystore, its password from the terminal or `--password-fd`
+//!   (Windows: `--password-file`);
 //!   never the miner's key file, never the environment or argv; refused when it is the configured
 //!   prover, staked as a prover, authorized as a prover's operator (under the prover's current
 //!   `proverAuthNonce`), or has pending transactions it did not send (all read from the chain
@@ -49,6 +50,7 @@ pub mod plan;
 mod progress;
 pub mod rpc;
 
+#[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -136,7 +138,11 @@ pub struct PublishOptions {
     pub keystore: PathBuf,
     /// `--password-fd`, taken by [`keys::take_password_fd`] at the start of `main`; else the
     /// terminal.
+    #[cfg(target_os = "linux")]
     pub password_fd: Option<OwnedFd>,
+    /// Windows, `--password-file`: read to its first newline, and left as it is; else the console.
+    #[cfg(windows)]
+    pub password_file: Option<PathBuf>,
     /// The HemiProve router (default: the known deployment's on `chain_id`).
     pub router: Option<Address>,
     /// The first block of the operator check's log scan (default: the known deployment's).
@@ -1143,14 +1149,17 @@ pub async fn publish_with(config: &ZkMinerConfig, mut opts: PublishOptions, faul
     };
 
     // 3. The key, refused before anything is sent.
-    let signer = keys::load(
-        &opts.keystore,
-        match opts.password_fd.take() {
-            Some(fd) => keys::PasswordSource::Fd(fd),
-            None => keys::PasswordSource::Tty,
-        },
-        config,
-    )?;
+    #[cfg(target_os = "linux")]
+    let password = match opts.password_fd.take() {
+        Some(fd) => keys::PasswordSource::Fd(fd),
+        None => keys::PasswordSource::Tty,
+    };
+    #[cfg(windows)]
+    let password = match opts.password_file.take() {
+        Some(path) => keys::PasswordSource::File(path),
+        None => keys::PasswordSource::Tty,
+    };
+    let signer = keys::load(&opts.keystore, password, config)?;
     let me = signer.address();
     check_key(&chain, router, from_block, me).await?;
     // 4. What an earlier run left (`--progress`), the plan and the cost preview.

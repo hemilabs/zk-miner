@@ -17,6 +17,12 @@
 //! | 6 | read | the module bytes (a sealed memfd; read with `pread` from offset 0) |
 //! | 7 | read | `abi.encode(BuilderContextV1)` (a sealed memfd; same) |
 //!
+//! On Windows the same six channels are inherited handles, not fixed fd numbers: the miner passes
+//! their values first on argv as `--handles W,SUMMARY,BROKER,MODULE,CONTEXT,LOG` (decimal), which
+//! the binary takes off before the flags above are parsed. The broker channel is one end of a
+//! duplex named pipe opened for overlapped I/O ([`crate::winpipe`]); the module and the context are
+//! read-only file handles; the rest are anonymous pipes.
+//!
 //! The process exit status is the summary's exit code.
 //!
 //! The job cgroup's `pids.max` must be at least 3: the runner has three threads (see [`run`](crate::run)).
@@ -24,11 +30,19 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(unix)]
+use std::os::fd::{FromRawFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use zkminer_witness::abi;
 use zkminer_witness::ipc::{exit, BuilderSummary};
 
@@ -98,20 +112,58 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
 /// pass any fds.
 #[derive(Debug)]
 pub struct RunnerFds {
-    pub witness: OwnedFd,
-    pub summary: OwnedFd,
-    pub broker: OwnedFd,
-    pub module: OwnedFd,
-    pub context: OwnedFd,
-    pub log: OwnedFd,
+    pub witness: OwnedIo,
+    pub summary: OwnedIo,
+    pub broker: OwnedIo,
+    pub module: OwnedIo,
+    pub context: OwnedIo,
+    pub log: OwnedIo,
+}
+
+/// An owned descriptor: an fd on Unix, a handle on Windows.
+#[cfg(unix)]
+pub type OwnedIo = OwnedFd;
+/// An owned descriptor: an fd on Unix, a handle on Windows.
+#[cfg(windows)]
+pub type OwnedIo = OwnedHandle;
+
+/// The flag that carries the inherited handles on Windows (see the module docs).
+pub const HANDLES_FLAG: &str = "--handles";
+
+/// Takes `--handles W,SUMMARY,BROKER,MODULE,CONTEXT,LOG` off the front of `args` (where the miner
+/// puts it): the six values, and the remaining arguments for [`parse_args`]. `None` if the flag is
+/// not first or its value is not six decimal numbers.
+pub fn split_handles(args: &[String]) -> Option<([usize; 6], &[String])> {
+    if args.first().map(String::as_str) != Some(HANDLES_FLAG) {
+        return None;
+    }
+    let values: Vec<usize> = args.get(1)?.split(',').map(|v| v.parse().ok()).collect::<Option<_>>()?;
+    let values: [usize; 6] = values.try_into().ok()?;
+    if values.iter().any(|&v| v == 0) {
+        return None;
+    }
+    Some((values, &args[2..]))
 }
 
 impl RunnerFds {
+    /// Takes ownership of the six inherited handles named by `--handles` (see [`split_handles`]),
+    /// in its order.
+    ///
+    /// # Safety
+    /// Each value must be a handle this process inherited for this purpose and nothing else owns.
+    #[cfg(windows)]
+    pub unsafe fn from_handles(h: [usize; 6]) -> Self {
+        // SAFETY: per this function's contract.
+        let take = |v: usize| unsafe { OwnedHandle::from_raw_handle(v as RawHandle) };
+        Self { witness: take(h[0]), summary: take(h[1]), broker: take(h[2]), module: take(h[3]), context: take(h[4]), log: take(h[5]) }
+    }
+
     /// Takes ownership of fds 2–7.
     ///
     /// # Safety
     /// Fds 2–7 must be open and not owned by anything else in the process (true at the top of the
     /// binary's `main`, where the miner placed them).
+    #[cfg(unix)]
     pub unsafe fn from_standard_fds() -> Self {
         // SAFETY: per this function's contract.
         unsafe {
@@ -127,17 +179,35 @@ impl RunnerFds {
     }
 }
 
-/// Reads a whole fd with `pread` from offset 0 (the miner may hand a memfd whose offset is at its
-/// end), falling back to `read` for a pipe. `None` if it holds more than `max` bytes.
-fn read_input(fd: OwnedFd, max: usize) -> io::Result<Option<Vec<u8>>> {
+/// Reads at `offset` without moving the file position (`pread` on Unix; on Windows `seek_read`,
+/// which moves it, harmlessly here: the handle is read only through this function).
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    return file.read_at(buf, offset);
+    #[cfg(windows)]
+    return file.seek_read(buf, offset);
+}
+
+/// Whether a positioned read failed because the descriptor is a pipe (ESPIPE on Unix; on Windows,
+/// ReadFile on a pipe with an offset fails with ERROR_INVALID_PARAMETER).
+fn is_unseekable(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    return e.raw_os_error() == Some(libc::ESPIPE);
+    #[cfg(windows)]
+    return e.raw_os_error() == Some(87);
+}
+
+/// Reads a whole input from offset 0 (the miner may hand a memfd whose offset is at its end),
+/// falling back to a plain read for a pipe. `None` if it holds more than `max` bytes.
+fn read_input(fd: OwnedIo, max: usize) -> io::Result<Option<Vec<u8>>> {
     let file = File::from(fd);
     let mut buf = Vec::new();
     let mut chunk = vec![0u8; 64 << 10];
     let mut offset = 0u64;
     loop {
-        let n = match file.read_at(&mut chunk, offset) {
+        let n = match read_at(&file, &mut chunk, offset) {
             Ok(n) => n,
-            Err(e) if e.raw_os_error() == Some(libc::ESPIPE) && offset == 0 => {
+            Err(e) if is_unseekable(&e) && offset == 0 => {
                 let mut rest = Vec::new();
                 (&file).take(max as u64 + 1).read_to_end(&mut rest)?;
                 return Ok((rest.len() <= max).then_some(rest));
@@ -201,11 +271,15 @@ pub fn main_with_fds(args: &[String], fds: RunnerFds, process_start: Instant) ->
                 return internal;
             }
         };
-        let io = RunnerIo { witness: File::from(witness), broker: UnixStream::from(broker), log: run_log, marker };
+        #[cfg(unix)]
+        let broker = UnixStream::from(broker);
+        #[cfg(windows)]
+        let broker = crate::winpipe::PipeChannel::from_handle(broker);
+        let io = RunnerIo { witness: File::from(witness), broker, log: run_log, marker };
         run(&module, &context, &args.config(process_start), io)
     })();
     if let Err(e) = out.write_all(&summary.encode()) {
-        let _ = writeln!(log, "[runner] summary fd {}: {e}", out.as_raw_fd());
+        let _ = writeln!(log, "[runner] summary channel: {e}");
     }
     summary.exit_code
 }

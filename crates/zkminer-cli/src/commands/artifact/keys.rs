@@ -1,6 +1,6 @@
 //! The publisher's key (§13.5 "Key"): an encrypted keystore (Web3 Secret Storage) whose password
-//! comes from the terminal (echo off) or from a file descriptor, never from the environment or
-//! argv. The miner's own key is refused by path, the configured prover by address, and every
+//! comes from the terminal (echo off) or from a file descriptor (Windows: a file, `--password-file`),
+//! never from the environment or argv. The miner's own key is refused by path, the configured prover by address, and every
 //! address staked as a prover or authorized as one's operator by the chain (`super::check_key`):
 //! under the DA throttle a stuck chunk blocks every later nonce of its sender, so a chunk signed by
 //! a prover key would stall that prover's fulfils.
@@ -10,10 +10,19 @@
 //! would exhaust memory or time), and the password, the derived key and the decrypted key live
 //! only in buffers that are zeroed when dropped. From the password on, the process leaves no core
 //! dump, piped ones included.
+//!
+//! Windows: the prompt is the console's (`CONIN$`, echo off, read as UTF-16 so any password
+//! typed reads as typed), and `--password-fd` is `--password-file <path>`: the file is read to its
+//! first newline and left as it is (a secrets manager's file, say). No dump is written of the
+//! process unless the operator asked for crash dumps (`zkminer_prover::windows_crash`).
 
 use std::io::Read;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use alloy::primitives::keccak256;
@@ -30,12 +39,17 @@ pub enum PasswordSource {
     Tty,
     /// A pipe or file the caller opened for this (from a secrets manager), taken by
     /// [`take_password_fd`] at the start of `main`: read to its end or its first newline.
+    #[cfg(target_os = "linux")]
     Fd(OwnedFd),
+    /// Windows, `--password-file`: a file read to its end or its first newline, and left as it is.
+    #[cfg(windows)]
+    File(PathBuf),
 }
 
 /// The longest password read.
 const MAX_PASSWORD_BYTES: usize = 4096;
 
+#[cfg(target_os = "linux")]
 /// Takes `--password-fd N` before anything of this process opens a descriptor (the start of
 /// `main`, before the async runtime): a number the caller did not open is refused here instead of
 /// later naming (and closing) one of the runtime's own. It must be 3 or above (a password on stdin
@@ -108,6 +122,7 @@ fn read_line_zeroized(mut r: impl Read, max: usize, what: &str) -> Result<Zeroiz
     Ok(Zeroizing::new(s.to_string()))
 }
 
+#[cfg(target_os = "linux")]
 /// Reads the password from `fd` (closed afterwards): to the first newline or the end, at most
 /// [`MAX_PASSWORD_BYTES`].
 pub fn read_password_fd(fd: OwnedFd) -> Result<Zeroizing<String>> {
@@ -115,16 +130,22 @@ pub fn read_password_fd(fd: OwnedFd) -> Result<Zeroizing<String>> {
     read_line_zeroized(std::fs::File::from(fd), MAX_PASSWORD_BYTES, &what)
 }
 
+#[cfg(target_os = "linux")]
 /// The terminal whose echo a signal handler restores (−1: none), and the attributes it restores.
 static PROMPT_TTY: AtomicI32 = AtomicI32::new(-1);
+#[cfg(target_os = "linux")]
 struct SavedTermios(std::cell::UnsafeCell<std::mem::MaybeUninit<libc::termios>>);
+#[cfg(target_os = "linux")]
 // SAFETY: written only while `PROMPT_TTY` is −1 (no handler reads it), read by the handler only after
 // it observed the descriptor that was stored after the write.
 unsafe impl Sync for SavedTermios {}
+#[cfg(target_os = "linux")]
 static PROMPT_SAVED: SavedTermios = SavedTermios(std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()));
+#[cfg(target_os = "linux")]
 /// The signals that end the process at the prompt (Ctrl-C, Ctrl-\, a closed terminal, `kill`).
 const PROMPT_SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP, libc::SIGTERM];
 
+#[cfg(target_os = "linux")]
 /// Restores the terminal's attributes, then ends the process as the signal would have.
 extern "C" fn restore_echo_and_reraise(sig: libc::c_int) {
     let fd = PROMPT_TTY.load(Ordering::Acquire);
@@ -143,6 +164,7 @@ extern "C" fn restore_echo_and_reraise(sig: libc::c_int) {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Echo off on a terminal, and back on when dropped or when a signal ends the process.
 struct EchoOff {
     fd: RawFd,
@@ -150,6 +172,7 @@ struct EchoOff {
     previous: Vec<(libc::c_int, libc::sigaction)>,
 }
 
+#[cfg(target_os = "linux")]
 impl EchoOff {
     fn new(fd: RawFd) -> Result<Self> {
         // SAFETY: termios is plain data, filled by tcgetattr before use.
@@ -187,6 +210,7 @@ impl EchoOff {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for EchoOff {
     fn drop(&mut self) {
         // SAFETY: restoring the attributes read from the same fd, then the handlers saved above.
@@ -200,6 +224,7 @@ impl Drop for EchoOff {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Prompts on `tty` and reads one line with echo off; echo comes back however the read ends,
 /// a signal (Ctrl-C) included.
 fn read_password_from(tty: &std::fs::File, prompt: &str) -> Result<Zeroizing<String>> {
@@ -214,6 +239,7 @@ fn read_password_from(tty: &std::fs::File, prompt: &str) -> Result<Zeroizing<Str
 }
 
 /// Prompts on `/dev/tty` and reads one line with echo off.
+#[cfg(target_os = "linux")]
 pub fn read_password_tty(prompt: &str) -> Result<Zeroizing<String>> {
     let tty = std::fs::OpenOptions::new()
         .read(true)
@@ -221,6 +247,170 @@ pub fn read_password_tty(prompt: &str) -> Result<Zeroizing<String>> {
         .open("/dev/tty")
         .context("no terminal to read the keystore password from (use --password-fd)")?;
     read_password_from(&tty, prompt)
+}
+
+/// Windows, `--password-file`: the file's first line (to the first newline or the end, at most
+/// [`MAX_PASSWORD_BYTES`]). It must be a regular file; it is not deleted.
+#[cfg(windows)]
+pub fn read_password_file(path: &Path) -> Result<Zeroizing<String>> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("--password-file {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("--password-file {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("--password-file {} is not a regular file", path.display());
+    }
+    read_line_zeroized(file, MAX_PASSWORD_BYTES, &format!("{}", path.display()))
+}
+
+/// Windows: the console input whose mode a Ctrl-C handler restores (null: none), and that mode.
+#[cfg(windows)]
+static PROMPT_CONSOLE: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+#[cfg(windows)]
+static PROMPT_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Restores the console's input mode, then lets the next handler (the default one: the process
+/// ends) have the event.
+#[cfg(windows)]
+unsafe extern "system" fn restore_console_mode(_ctrl: u32) -> windows_sys::Win32::Foundation::BOOL {
+    use std::sync::atomic::Ordering;
+    let h = PROMPT_CONSOLE.load(Ordering::Acquire);
+    if !h.is_null() {
+        // SAFETY: a console handle the prompt holds open while the handler is registered.
+        unsafe { windows_sys::Win32::System::Console::SetConsoleMode(h, PROMPT_MODE.load(Ordering::Acquire)) };
+    }
+    0
+}
+
+/// Windows: echo off on the console's input, and its mode back when dropped or when Ctrl-C (or
+/// Ctrl-Break, or the console closing) ends the process.
+#[cfg(windows)]
+struct ConsoleEchoOff {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    saved: u32,
+}
+
+#[cfg(windows)]
+impl ConsoleEchoOff {
+    fn new(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<Self> {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Console::{
+            GetConsoleMode, SetConsoleCtrlHandler, SetConsoleMode, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
+            ENABLE_PROCESSED_INPUT,
+        };
+        let mut mode = 0u32;
+        // SAFETY: a console input handle and a valid pointer.
+        if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+            bail!("the console: {}", std::io::Error::last_os_error());
+        }
+        if !PROMPT_CONSOLE.load(Ordering::Acquire).is_null() {
+            bail!("a password prompt is already open");
+        }
+        PROMPT_MODE.store(mode, Ordering::Release);
+        PROMPT_CONSOLE.store(handle, Ordering::Release);
+        // SAFETY: a handler that only restores the mode.
+        unsafe { SetConsoleCtrlHandler(Some(restore_console_mode), 1) };
+        let guard = ConsoleEchoOff { handle, saved: mode };
+        let quiet = (mode | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT) & !ENABLE_ECHO_INPUT;
+        // SAFETY: as GetConsoleMode.
+        if unsafe { SetConsoleMode(handle, quiet) } == 0 {
+            bail!("the console: {}", std::io::Error::last_os_error());
+        }
+        Ok(guard)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ConsoleEchoOff {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Console::{SetConsoleCtrlHandler, SetConsoleMode};
+        // SAFETY: restoring the mode read from the same handle, then removing the handler.
+        unsafe {
+            SetConsoleMode(self.handle, self.saved);
+            PROMPT_CONSOLE.store(std::ptr::null_mut(), Ordering::Release);
+            SetConsoleCtrlHandler(Some(restore_console_mode), 0);
+        }
+    }
+}
+
+/// Windows: prompts on the console (`CONOUT$`) and reads one line from its input (`CONIN$`) with
+/// echo off, as UTF-16 (`ReadConsoleW`), into zeroed buffers.
+#[cfg(windows)]
+pub fn read_password_tty(prompt: &str) -> Result<Zeroizing<String>> {
+    use std::io::Write;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Console::ReadConsoleW;
+    let input = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("CONIN$")
+        .context("no console to read the keystore password from (use --password-file)")?;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .open("CONOUT$")
+        .context("no console to prompt on (use --password-file)")?;
+    let handle = input.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+    let guard = ConsoleEchoOff::new(handle)?;
+    output.write_all(prompt.as_bytes())?;
+    output.flush()?;
+    // Characters: the password, `\r\n`, and one more to tell a long line.
+    let mut buf = Zeroizing::new(vec![0u16; MAX_PASSWORD_BYTES + 3]);
+    let mut n = 0usize;
+    while n < buf.len() && !buf[..n].contains(&(b'\n' as u16)) {
+        let mut got = 0u32;
+        // SAFETY: the buffer has room for `buf.len() - n` characters past `n`.
+        let ok = unsafe {
+            ReadConsoleW(
+                handle,
+                buf[n..].as_mut_ptr().cast(),
+                (buf.len() - n) as u32,
+                &mut got,
+                std::ptr::null(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error()).context("reading the password from the console");
+        }
+        if got == 0 {
+            break;
+        }
+        n += got as usize;
+    }
+    drop(guard);
+    // The Enter key is not echoed either.
+    let _ = output.write_all(b"\r\n");
+    let end = buf[..n].iter().position(|&c| c == b'\n' as u16).unwrap_or(n);
+    let mut line = &buf[..end];
+    if line.last() == Some(&(b'\r' as u16)) {
+        line = &line[..line.len() - 1];
+    }
+    // Room for every character up front (at most 3 bytes per UTF-16 unit), so no reallocation leaves
+    // a copy in freed memory.
+    let mut password = Zeroizing::new(String::with_capacity(line.len() * 3));
+    for c in char::decode_utf16(line.iter().copied()) {
+        password.push(c.ok().context("the password is not valid UTF-16")?);
+    }
+    if password.len() > MAX_PASSWORD_BYTES || (end == n && n == buf.len()) {
+        bail!("the password on the console is longer than {MAX_PASSWORD_BYTES} bytes");
+    }
+    Ok(password)
+}
+
+/// Windows: no dump of this process is written unless the operator asked for crash dumps
+/// (`zkminer_prover::windows_crash`: `ZKMINER_CRASH_DUMP=1`), and Windows Error Reporting cannot
+/// open it; with dumps asked for, say so before the password is read.
+#[cfg(windows)]
+fn no_core_dumps() {
+    if std::env::var_os(zkminer_prover::windows_crash::CRASH_DUMP_ENV).is_some_and(|v| v == "1") {
+        eprintln!(
+            "warning: {}=1: a crash while the keystore is open writes a minidump whose stacks may hold \
+             the password or the key",
+            zkminer_prover::windows_crash::CRASH_DUMP_ENV
+        );
+    }
 }
 
 /// Refuses the miner's own key file as a keystore: a publisher never signs with the miner's key.
@@ -373,6 +563,7 @@ pub fn decrypt(keystore: &Path, password: &Zeroizing<String>) -> Result<PrivateK
     PrivateKeySigner::from_slice(&key[..]).map_err(|e| anyhow::anyhow!("{}: not a valid secp256k1 key: {e}", what()))
 }
 
+#[cfg(target_os = "linux")]
 /// No core dump of this process from here on: it is about to hold the password and the key.
 /// `PR_SET_DUMPABLE(0)` (set at the start of `main`) stops core files and same-user reads, but on a
 /// host with `fs.suid_dumpable = 2` and a piped `core_pattern` (apport, systemd-coredump) a crash
@@ -396,7 +587,10 @@ pub fn load(keystore: &Path, source: PasswordSource, config: &ZkMinerConfig) -> 
     refuse_miner_key_file(keystore, config)?;
     no_core_dumps();
     let password = match source {
+        #[cfg(target_os = "linux")]
         PasswordSource::Fd(fd) => read_password_fd(fd)?,
+        #[cfg(windows)]
+        PasswordSource::File(path) => read_password_file(&path)?,
         PasswordSource::Tty => read_password_tty(&format!("Password for {}: ", keystore.display()))?,
     };
     let signer = decrypt(keystore, &password)?;
@@ -415,9 +609,12 @@ pub fn refuse_configured_prover(address: alloy::primitives::Address, config: &Zk
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use std::io::Write;
+    #[cfg(target_os = "linux")]
     use std::os::fd::IntoRawFd;
 
+    #[cfg(target_os = "linux")]
     fn pipe_with(bytes: &[u8]) -> OwnedFd {
         let mut fds = [0i32; 2];
         // SAFETY: a valid array of two fds.
@@ -429,6 +626,7 @@ mod tests {
         take_password_fd(fds[0]).unwrap()
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_password_is_read_from_an_fd_to_its_first_newline() {
         assert_eq!(read_password_fd(pipe_with(b"hunter2\nrest")).unwrap().as_str(), "hunter2");
@@ -443,6 +641,7 @@ mod tests {
         assert!(read_password_fd(pipe_with(b"\xff\xfe\n")).is_err(), "not UTF-8");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn only_an_open_readable_pipe_or_file_is_taken_as_the_password_fd() {
         for fd in [0, 1, 2, -1] {
@@ -478,6 +677,7 @@ mod tests {
 
     /// Ctrl-C at the prompt: the terminal's echo comes back. The prompt runs in a child (this test
     /// binary again, on a pseudo-terminal), which is then sent SIGINT.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_signal_at_the_prompt_restores_the_terminals_echo() {
         if let Some(fd) = std::env::var_os("ZKMINER_TEST_PROMPT_TTY") {
@@ -561,12 +761,44 @@ mod tests {
         assert_eq!(decrypt(&path, &pw).unwrap().address(), signer.address());
         assert!(format!("{:#}", decrypt(&path, &Zeroizing::new("no".into())).unwrap_err()).contains("wrong password"));
         let c = ZkMinerConfig::default();
-        assert_eq!(load(&path, PasswordSource::Fd(pipe_with(b"pw\n")), &c).unwrap().address(), signer.address());
-        // Loading turned core dumps off (piped ones included).
-        // SAFETY: plain data, filled by getrlimit.
-        let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
-        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut lim) }, 0);
-        assert!(lim.rlim_cur <= 1, "{}", lim.rlim_cur);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(load(&path, PasswordSource::Fd(pipe_with(b"pw\n")), &c).unwrap().address(), signer.address());
+            // Loading turned core dumps off (piped ones included).
+            // SAFETY: plain data, filled by getrlimit.
+            let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut lim) }, 0);
+            assert!(lim.rlim_cur <= 1, "{}", lim.rlim_cur);
+        }
+        #[cfg(windows)]
+        {
+            let pw = dir.path().join("pw.txt");
+            std::fs::write(&pw, "pw\r\n").unwrap();
+            assert_eq!(load(&path, PasswordSource::File(pw.clone()), &c).unwrap().address(), signer.address());
+            assert!(pw.is_file(), "the password file is left as it is");
+        }
+    }
+
+    /// Windows, `--password-file`: its first line, as `--password-fd` reads a descriptor on Linux;
+    /// a directory or a missing file is refused.
+    #[cfg(windows)]
+    #[test]
+    fn a_password_is_read_from_a_file_to_its_first_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |bytes: &[u8]| {
+            let p = dir.path().join("pw");
+            std::fs::write(&p, bytes).unwrap();
+            read_password_file(&p)
+        };
+        assert_eq!(read(b"hunter2\nrest").unwrap().as_str(), "hunter2");
+        assert_eq!(read(b"crlf\r\n").unwrap().as_str(), "crlf");
+        assert_eq!(read(b"no newline").unwrap().as_str(), "no newline");
+        assert_eq!(read("p\u{e4}ss\n".as_bytes()).unwrap().as_str(), "p\u{e4}ss");
+        assert!(read(&vec![b'a'; MAX_PASSWORD_BYTES + 1]).is_err());
+        assert_eq!(read(&vec![b'a'; MAX_PASSWORD_BYTES]).unwrap().len(), MAX_PASSWORD_BYTES);
+        assert!(read(b"\xff\xfe\n").is_err(), "not UTF-8");
+        assert!(read_password_file(dir.path()).is_err(), "a directory");
+        assert!(read_password_file(&dir.path().join("missing")).is_err());
     }
 
     /// The Web3 Secret Storage definition's PBKDF2 test vector, and a scrypt keystore written by

@@ -9,6 +9,9 @@
 //!
 //! Needs a delegated cgroup (`systemd-run --user --scope -p Delegate=yes`); skipped otherwise,
 //! unless `ZKMINER_SANDBOX_TESTS_REQUIRED` is set.
+//!
+//! Linux only (cgroups, Landlock, seccomp); see `windows_builder_e2e.rs` for Windows.
+#![cfg(target_os = "linux")]
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

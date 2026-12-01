@@ -29,7 +29,7 @@ pub mod windows_snapshots;
 #[cfg(windows)]
 pub mod windows_telemetry;
 pub mod worker;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod witness_exec;
 
 #[cfg(feature = "risc0")]

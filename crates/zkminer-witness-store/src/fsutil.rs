@@ -6,30 +6,77 @@
 //! is never followed at any level, so nothing outside the root is ever read, changed or deleted
 //! through one. Every mutating call (and every open) passes the test-only fault seam
 //! ([`crate::faults`]), which compiles to nothing outside `cargo test`.
+//!
+//! On Windows the same primitives are built on the NT API in `win` (handle-relative opens that
+//! never follow a reparse point): see that module for the mapping and the differences.
 
-use std::ffi::{CStr, CString, OsStr, OsString};
+#[cfg(unix)]
+use std::ffi::{CStr, CString};
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::faults::{self, Op};
 use crate::store::Usage;
 
+#[cfg(windows)]
+mod win;
+#[cfg(windows)]
+pub(crate) use win::{
+    clear_nonblock, errc, errno, fchmod, fsync_file, fstat_file, is_enoent, is_not_a_real_dir, path_stat,
+    random_bytes, supported_fs_type,
+};
+#[cfg(all(windows, test))]
+pub(crate) use win::errno_error;
+
+/// The errno values the store classifies errors by. On Unix they are the platform's own; on
+/// Windows every OS error is mapped onto the same (Linux) numbers by `errno`, so a
+/// [`crate::UnavailableKind::Io`] carries the same value for the same condition on both.
+#[cfg(unix)]
+pub(crate) mod errc {
+    #[allow(unused_imports)]
+    pub(crate) use libc::{
+        EACCES, EDQUOT, EEXIST, EIO, EISDIR, ELOOP, ENOENT, ENOMEM, ENOSPC, ENOTDIR, ENOTEMPTY, ENXIO, EPERM, EROFS,
+    };
+}
+
+/// An injected errno as an `io::Error` (the fault seam).
+#[cfg(all(unix, test))]
+pub(crate) fn errno_error(errno: i32) -> io::Error {
+    io::Error::from_raw_os_error(errno)
+}
+
+/// A file's identity within its device (`st_ino`; on Windows the 128-bit file id).
+#[cfg(unix)]
+pub(crate) type Ino = u64;
+#[cfg(windows)]
+pub(crate) type Ino = u128;
+
+#[cfg(unix)]
 const EXT4_SUPER_MAGIC: u32 = 0xef53; // also ext2 and ext3
+#[cfg(unix)]
 const XFS_SUPER_MAGIC: u32 = 0x5846_5342;
+#[cfg(unix)]
 const BTRFS_SUPER_MAGIC: u32 = 0x9123_683e;
+#[cfg(unix)]
 const ZFS_SUPER_MAGIC: u32 = 0x2fc1_2fc1;
+#[cfg(unix)]
 const F2FS_SUPER_MAGIC: u32 = 0xf2f5_2010;
 
 /// The filesystems the store accepts without `allow_any_filesystem` (plan §15.1): local, journaled
 /// or copy-on-write, with the rename and fsync semantics the store's durability argument relies on.
 /// Everything else — NFS, CIFS, FUSE, virtiofs, 9p, aufs, tmpfs, ramfs, overlay — is refused.
+#[cfg(unix)]
 pub(crate) fn supported_fs_type(f_type: u32) -> bool {
     matches!(f_type, EXT4_SUPER_MAGIC | XFS_SUPER_MAGIC | BTRFS_SUPER_MAGIC | ZFS_SUPER_MAGIC | F2FS_SUPER_MAGIC)
 }
 
+#[cfg(unix)]
 fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
     if r < 0 {
         Err(io::Error::last_os_error())
@@ -39,6 +86,7 @@ fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
 }
 
 /// [`cvt`], retrying `EINTR` (only for calls that are safe to repeat: opens, never `fsync`).
+#[cfg(unix)]
 fn cvt_r(mut f: impl FnMut() -> libc::c_int) -> io::Result<libc::c_int> {
     loop {
         match cvt(f()) {
@@ -49,6 +97,7 @@ fn cvt_r(mut f: impl FnMut() -> libc::c_int) -> io::Result<libc::c_int> {
 }
 
 /// One path component: never empty, `.`, `..`, or containing `/` or NUL.
+#[cfg(unix)]
 fn cname(name: &OsStr) -> io::Result<CString> {
     let b = name.as_bytes();
     if b.is_empty() || b == b"." || b == b".." || b.contains(&b'/') {
@@ -57,15 +106,18 @@ fn cname(name: &OsStr) -> io::Result<CString> {
     CString::new(b).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
 }
 
+#[cfg(unix)]
 pub(crate) fn errno(e: &io::Error) -> Option<i32> {
     e.raw_os_error()
 }
 
+#[cfg(unix)]
 pub(crate) fn is_enoent(e: &io::Error) -> bool {
     errno(e) == Some(libc::ENOENT)
 }
 
 /// `openat(O_DIRECTORY | O_NOFOLLOW)` refused the entry: it is a symlink or not a directory.
+#[cfg(unix)]
 pub(crate) fn is_not_a_real_dir(e: &io::Error) -> bool {
     matches!(errno(e), Some(libc::ELOOP) | Some(libc::ENOTDIR))
 }
@@ -83,10 +135,11 @@ pub(crate) struct Stat {
     pub kind: Kind,
     pub len: u64,
     pub dev: u64,
-    pub ino: u64,
+    pub ino: Ino,
 }
 
 impl Stat {
+    #[cfg(unix)]
     fn of(st: &libc::stat) -> Stat {
         let kind = match st.st_mode & libc::S_IFMT {
             libc::S_IFDIR => Kind::Dir,
@@ -119,10 +172,78 @@ impl Entry {
 /// operation goes through the fd).
 #[derive(Debug)]
 pub(crate) struct Dir {
+    #[cfg(unix)]
     fd: OwnedFd,
+    #[cfg(windows)]
+    h: std::os::windows::io::OwnedHandle,
     path: PathBuf,
 }
 
+impl Dir {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn child(&self, name: impl AsRef<OsStr>) -> PathBuf {
+        self.path.join(name.as_ref())
+    }
+
+    /// [`Dir::stat`], with an absent entry as `None`.
+    pub(crate) fn stat_opt(&self, name: impl AsRef<OsStr>) -> io::Result<Option<Stat>> {
+        match self.stat(name) {
+            Ok(s) => Ok(Some(s)),
+            Err(e) if is_enoent(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The usage of `name` and everything under it: one inode per entry, the bytes of regular
+    /// files. Symlinks are counted, never followed; entries that vanish during the walk are skipped.
+    pub(crate) fn tree_usage(&self, name: impl AsRef<OsStr>) -> io::Result<Usage> {
+        let name = name.as_ref();
+        let st = self.stat(name)?;
+        let mut u = st.usage();
+        if st.kind == Kind::Dir {
+            let d = self.sub(name)?;
+            for e in d.entries()? {
+                match d.tree_usage(&e.name) {
+                    Ok(x) => u.add(x),
+                    Err(err) if is_enoent(&err) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Ok(u)
+    }
+
+    /// [`Dir::tree_usage`], or zero when `name` does not exist.
+    pub(crate) fn tree_usage_opt(&self, name: impl AsRef<OsStr>) -> io::Result<Usage> {
+        match self.tree_usage(name) {
+            Err(e) if is_enoent(&e) => Ok(Usage::default()),
+            r => r,
+        }
+    }
+
+    /// Removes `name` and everything under it, never following a symlink (a symlink is unlinked as
+    /// itself).
+    pub(crate) fn remove_tree(&self, name: impl AsRef<OsStr>) -> io::Result<()> {
+        let name = name.as_ref();
+        if self.stat(name)?.kind == Kind::Dir {
+            let d = self.sub(name)?;
+            for e in d.entries()? {
+                match d.remove_tree(&e.name) {
+                    Err(err) if is_enoent(&err) => {}
+                    r => r?,
+                }
+            }
+            self.rmdir(name)
+        } else {
+            self.unlink(name)
+        }
+    }
+}
+
+#[cfg(unix)]
 impl Dir {
     /// Opens `path` itself as a directory, refusing a final symlink (the store root).
     pub(crate) fn open_path(path: &Path) -> io::Result<Dir> {
@@ -134,14 +255,6 @@ impl Dir {
         })?;
         // SAFETY: `fd` was just returned by `open` and is owned by nothing else.
         Ok(Dir { fd: unsafe { OwnedFd::from_raw_fd(fd) }, path: path.to_path_buf() })
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub(crate) fn child(&self, name: impl AsRef<OsStr>) -> PathBuf {
-        self.path.join(name.as_ref())
     }
 
     fn raw(&self) -> RawFd {
@@ -172,15 +285,6 @@ impl Dir {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         cvt(unsafe { libc::fstatat(self.raw(), c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) })?;
         Ok(Stat::of(&st))
-    }
-
-    /// [`Dir::stat`], with an absent entry as `None`.
-    pub(crate) fn stat_opt(&self, name: impl AsRef<OsStr>) -> io::Result<Option<Stat>> {
-        match self.stat(name) {
-            Ok(s) => Ok(Some(s)),
-            Err(e) if is_enoent(&e) => Ok(None),
-            Err(e) => Err(e),
-        }
     }
 
     /// The directory itself.
@@ -354,51 +458,6 @@ impl Dir {
         }
     }
 
-    /// The usage of `name` and everything under it: one inode per entry, the bytes of regular
-    /// files. Symlinks are counted, never followed; entries that vanish during the walk are skipped.
-    pub(crate) fn tree_usage(&self, name: impl AsRef<OsStr>) -> io::Result<Usage> {
-        let name = name.as_ref();
-        let st = self.stat(name)?;
-        let mut u = st.usage();
-        if st.kind == Kind::Dir {
-            let d = self.sub(name)?;
-            for e in d.entries()? {
-                match d.tree_usage(&e.name) {
-                    Ok(x) => u.add(x),
-                    Err(err) if is_enoent(&err) => {}
-                    Err(err) => return Err(err),
-                }
-            }
-        }
-        Ok(u)
-    }
-
-    /// [`Dir::tree_usage`], or zero when `name` does not exist.
-    pub(crate) fn tree_usage_opt(&self, name: impl AsRef<OsStr>) -> io::Result<Usage> {
-        match self.tree_usage(name) {
-            Err(e) if is_enoent(&e) => Ok(Usage::default()),
-            r => r,
-        }
-    }
-
-    /// Removes `name` and everything under it, never following a symlink (a symlink is unlinked as
-    /// itself).
-    pub(crate) fn remove_tree(&self, name: impl AsRef<OsStr>) -> io::Result<()> {
-        let name = name.as_ref();
-        if self.stat(name)?.kind == Kind::Dir {
-            let d = self.sub(name)?;
-            for e in d.entries()? {
-                match d.remove_tree(&e.name) {
-                    Err(err) if is_enoent(&err) => {}
-                    r => r?,
-                }
-            }
-            self.rmdir(name)
-        } else {
-            self.unlink(name)
-        }
-    }
-
     /// `fstatfs(2)`'s `f_type`.
     pub(crate) fn fs_type(&self) -> io::Result<u32> {
         // SAFETY: `statfs` is plain old data; `fstatfs` fills it for a valid fd.
@@ -418,11 +477,18 @@ impl Dir {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn fstat(fd: RawFd) -> io::Result<Stat> {
     // SAFETY: `stat` is plain old data filled by `fstat` for a valid fd.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     cvt(unsafe { libc::fstat(fd, &mut st) })?;
     Ok(Stat::of(&st))
+}
+
+/// The type, size and identity of an open file (`fstat`).
+#[cfg(unix)]
+pub(crate) fn fstat_file(f: &File) -> io::Result<Stat> {
+    fstat(f.as_raw_fd())
 }
 
 /// `write_all` through the fault seam.
@@ -432,6 +498,7 @@ pub(crate) fn write_all(f: &mut File, data: &[u8], path: &Path) -> io::Result<()
 }
 
 /// `fchmod` through the fault seam.
+#[cfg(unix)]
 pub(crate) fn fchmod(f: &File, mode: u32, path: &Path) -> io::Result<()> {
     faults::hit(Op::Chmod, || path.to_path_buf())?;
     // SAFETY: a valid fd.
@@ -440,6 +507,7 @@ pub(crate) fn fchmod(f: &File, mode: u32, path: &Path) -> io::Result<()> {
 
 /// `fsync` of a file through the fault seam. Never retried after a failure: the fd's error state
 /// is consumed by the first report (fsyncgate), so a second `fsync` could falsely succeed.
+#[cfg(unix)]
 pub(crate) fn fsync_file(f: &File, path: &Path) -> io::Result<()> {
     faults::hit(Op::Fsync, || path.to_path_buf())?;
     // SAFETY: a valid fd.
@@ -486,6 +554,7 @@ impl Staged {
 }
 
 /// Fills `buf` from `getrandom(2)`, falling back to `/dev/urandom` where the syscall is absent.
+#[cfg(unix)]
 pub(crate) fn random_bytes(buf: &mut [u8]) -> io::Result<()> {
     let mut filled = 0;
     while filled < buf.len() {
@@ -534,6 +603,7 @@ pub(crate) fn random_name() -> io::Result<String> {
 
 /// Clears the `O_NONBLOCK` that [`Dir::open_ro`] set, once the file is known to be regular, so an
 /// fd handed to a worker carries no surprising status flag.
+#[cfg(unix)]
 pub(crate) fn clear_nonblock(f: &File) -> io::Result<()> {
     // SAFETY: `fcntl` with F_GETFL/F_SETFL on a valid fd.
     let flags = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
@@ -555,13 +625,13 @@ pub(crate) enum ReadError {
 /// Reads the whole regular file `dir/name` of at most `cap` bytes (a symlink is `NotRegular`).
 pub(crate) fn read_capped(dir: &Dir, name: impl AsRef<OsStr>, cap: u64) -> Result<Vec<u8>, ReadError> {
     let f = dir.open_ro(name).map_err(|e| {
-        if errno(&e) == Some(libc::ELOOP) {
+        if errno(&e) == Some(errc::ELOOP) {
             ReadError::NotRegular
         } else {
             ReadError::Io(e)
         }
     })?;
-    let m = fstat(f.as_raw_fd()).map_err(ReadError::Io)?;
+    let m = fstat_file(&f).map_err(ReadError::Io)?;
     if m.kind != Kind::File {
         return Err(ReadError::NotRegular);
     }

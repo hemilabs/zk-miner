@@ -2,6 +2,7 @@
 //! store limits, then classify the outcome into one of the [`exit`] codes.
 
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -67,6 +68,7 @@ pub trait BrokerChannel: Read + Write + Send + 'static {
     fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()>;
 }
 
+#[cfg(unix)]
 impl BrokerChannel for UnixStream {
     fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
         UnixStream::set_read_timeout(self, timeout)

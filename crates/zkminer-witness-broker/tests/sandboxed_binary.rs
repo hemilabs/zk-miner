@@ -13,6 +13,9 @@
 //! systemd-run --user --scope -q -p Delegate=yes -- \
 //!     env ZKMINER_SANDBOX_TESTS_REQUIRED=1 cargo test -p zkminer-witness-broker --test sandboxed_binary
 //! ```
+//!
+//! Linux only: the Windows counterpart is `windows_sandboxed.rs`.
+#![cfg(target_os = "linux")]
 
 mod common;
 

@@ -225,8 +225,31 @@ impl Progress {
             Some(d) if !d.as_os_str().is_empty() => d,
             _ => Path::new("."),
         };
-        std::fs::File::open(dir).and_then(|d| d.sync_all()).with_context(|| format!("syncing {}", dir.display()))
+        sync_dir(dir).with_context(|| format!("syncing {}", dir.display()))
     }
+}
+
+/// Flushes `dir`'s entries (the rename above) to disk.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir).and_then(|d| d.sync_all())
+}
+
+/// Windows: a directory opens only with backup semantics, and flushing it (`FlushFileBuffers`, which
+/// NTFS and ReFS honour for a directory's metadata) needs write access: `FILE_ADD_FILE`, as the
+/// retention store flushes its directories.
+#[cfg(windows)]
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_ADD_FILE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)?
+        .sync_all()
 }
 
 /// The pending deployment `p` as the chain holds it now: one of its transactions created `runtime`

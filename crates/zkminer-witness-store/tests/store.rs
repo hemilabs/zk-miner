@@ -2,7 +2,6 @@ mod common;
 
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 
 use alloy_primitives::{Address, B256};
 use common::*;
@@ -145,8 +144,9 @@ fn second_open_is_refused_while_the_lock_is_held() {
     assert_eq!(b.open_report().tmp_entries_removed, 0, "the dropped writer cleaned up after itself");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
-fn refuses_unsupported_filesystems_symlinks_and_files_as_root() {
+fn refuses_unsupported_filesystems_as_root() {
     let shm = tempfile::Builder::new().prefix("wstore-").tempdir_in("/dev/shm").unwrap();
     let tmpfs = UnavailableKind::UnsupportedFilesystem { f_type: 0x0102_1994 };
     assert_eq!(unavailable(Store::init(shm.path(), &init_id()).unwrap_err()), tmpfs);
@@ -157,12 +157,17 @@ fn refuses_unsupported_filesystems_symlinks_and_files_as_root() {
     let want = expected(shm.path());
     assert_eq!(unavailable(Store::open(shm.path(), &want, opts()).unwrap_err()), tmpfs);
     drop(Store::open(shm.path(), &want, StoreOptions { allow_any_filesystem: true, ..opts() }).unwrap());
+}
 
+/// On Windows a symlink, a junction (what [`plant_link`] makes without the symlink privilege) or
+/// any other reparse point is refused as the root, as a symlink is on Linux.
+#[test]
+fn refuses_symlinks_and_files_as_root() {
     let d = tmpdir();
     let real = d.path().join("real");
     fs::create_dir(&real).unwrap();
     let link = d.path().join("link");
-    std::os::unix::fs::symlink(&real, &link).unwrap();
+    plant_link(&real, &link);
     assert_eq!(unavailable(Store::init(&link, &init_id()).unwrap_err()), UnavailableKind::SymlinkRoot);
     assert_eq!(fs::read_dir(&real).unwrap().count(), 0, "nothing written through the symlink");
     Store::init(&real, &init_id()).unwrap();
@@ -177,7 +182,7 @@ fn refuses_unsupported_filesystems_symlinks_and_files_as_root() {
     fs::create_dir(&root).unwrap();
     drop(open(&root));
     fs::remove_dir(root.join("pins")).unwrap();
-    std::os::unix::fs::symlink(&real, root.join("pins")).unwrap();
+    plant_link(&real, &root.join("pins"));
     assert_eq!(unavailable(Store::open(&root, &expected(&root), opts()).unwrap_err()), UnavailableKind::BadLayout);
 }
 
@@ -195,10 +200,18 @@ fn publish_read_and_open_w_round_trip() {
         assert_eq!(s.read(&r, &desc_hash).unwrap(), b);
         assert_eq!(s.verify(&r, &desc_hash, &image_id).unwrap(), b);
         let mut f = s.open_w(&r).unwrap();
-        // SAFETY: F_GETFL on a valid fd.
-        let flags = unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&f), libc::F_GETFL) };
-        assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY, "read-only");
-        assert_eq!(flags & libc::O_NONBLOCK, 0, "no O_NONBLOCK carried to the worker");
+        #[cfg(unix)]
+        {
+            // SAFETY: F_GETFL on a valid fd.
+            let flags = unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&f), libc::F_GETFL) };
+            assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY, "read-only");
+            assert_eq!(flags & libc::O_NONBLOCK, 0, "no O_NONBLOCK carried to the worker");
+        }
+        #[cfg(windows)]
+        {
+            use std::io::Write;
+            assert!((&f).write(b"x").is_err(), "read-only");
+        }
         let mut back = Vec::new();
         f.read_to_end(&mut back).unwrap();
         assert_eq!(back, w, "the fd is rewound and serves W");
@@ -386,7 +399,7 @@ fn corruption_is_corrupt_and_absence_is_missing() {
     fs::remove_file(&p).unwrap();
     assert_eq!(defect(s.read(&refs[6], &desc_hash).unwrap_err()), Defect::FileMissing);
     assert_eq!(defect(s.open_w(&refs[6]).unwrap_err()), Defect::FileMissing);
-    std::os::unix::fs::symlink(&good, &p).unwrap();
+    plant_link(&good, &p);
     assert_eq!(defect(s.open_w(&refs[6]).unwrap_err()), Defect::NotRegularFile);
 
     // Missing: no such version, no such key.
@@ -544,7 +557,7 @@ fn pins_are_durable_and_checked() {
     assert_eq!(s.pin_status(&r.key()), PinStatus::Pinned { version: r.version });
     let pin_file = pin_file(d.path(), &r);
     assert_eq!(serde_json::from_slice::<PinRecord>(&fs::read(&pin_file).unwrap()).unwrap(), rec);
-    assert_eq!(fs::metadata(&pin_file).unwrap().permissions().mode() & 0o777, 0o444);
+    assert_published_mode(&pin_file);
     assert_accounting(&s);
     drop(s);
 
@@ -921,9 +934,7 @@ fn a_bundle_read_checks_its_elf_by_digest_before_the_image_id() {
     assert_eq!(s.open_bundle_elf(&other, &image_id).unwrap(), elf(spec.elf));
     // A changed ELF file fails both checks.
     let p = d.path().join("elfs").join(hex::encode(b.image_id));
-    let mut perm = fs::metadata(&p).unwrap().permissions();
-    perm.set_mode(0o644);
-    fs::set_permissions(&p, perm).unwrap();
+    make_writable(&p);
     fs::write(&p, elf(99)).unwrap();
     assert_eq!(defect(s.verify(&r, &desc_hash, &image_id).unwrap_err()), Defect::ImageId);
 }

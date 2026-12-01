@@ -4,6 +4,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::fsutil::{errc, errno};
 use crate::store::BundleKey;
 
 /// What the miner sees from the store. The four states of §15.2 are [`StoreError::Unavailable`]
@@ -50,11 +51,11 @@ impl StoreError {
     /// rest make the store unavailable. (A symlink met by an `O_NOFOLLOW` open is classified by the
     /// caller, which knows whether a directory or a file of an entry was expected.)
     pub(crate) fn io(e: io::Error, path: &Path) -> StoreError {
-        let kind = match e.raw_os_error() {
-            Some(libc::ENOSPC) | Some(libc::EDQUOT) => return StoreError::RetentionFull(FullReason::Filesystem),
-            Some(libc::EIO) => UnavailableKind::Eio,
-            Some(libc::EROFS) => UnavailableKind::ReadOnly,
-            Some(libc::ENOENT) => UnavailableKind::NotFound,
+        let kind = match errno(&e) {
+            Some(errc::ENOSPC) | Some(errc::EDQUOT) => return StoreError::RetentionFull(FullReason::Filesystem),
+            Some(errc::EIO) => UnavailableKind::Eio,
+            Some(errc::EROFS) => UnavailableKind::ReadOnly,
+            Some(errc::ENOENT) => UnavailableKind::NotFound,
             errno => UnavailableKind::Io { errno },
         };
         StoreError::Unavailable { kind, path: path.to_path_buf() }
@@ -82,7 +83,7 @@ impl StoreError {
             e @ StoreError::Unavailable { .. } => e,
             e @ StoreError::Rejected(Reject::AlreadyInitialised | Reject::NotEmpty) => e,
             StoreError::RetentionFull(_) => {
-                StoreError::unavailable(UnavailableKind::Io { errno: Some(libc::ENOSPC) }, root)
+                StoreError::unavailable(UnavailableKind::Io { errno: Some(errc::ENOSPC) }, root)
             }
             StoreError::Corrupt { path, .. } => StoreError::layout(&path),
             StoreError::Missing { path } => StoreError::layout(&path),
@@ -116,12 +117,14 @@ pub enum UnavailableKind {
     #[error("the root is a symlink")]
     SymlinkRoot,
     /// The root's filesystem (`statfs` magic) is not ext2/3/4, xfs, btrfs, zfs or f2fs, and
-    /// `allow_any_filesystem` is off.
+    /// `allow_any_filesystem` is off. On Windows: not NTFS or ReFS on a local volume, `f_type`
+    /// being the file system name's first four ASCII bytes big-endian (`FAT32` gives `0x46415433`),
+    /// or `0x52454d54` (`REMT`) for any remote volume.
     #[error("the root is on an unsupported filesystem (f_type {f_type:#x})")]
     UnsupportedFilesystem { f_type: u32 },
     /// `require_dedicated_mount` is on and the root is not the root of a mounted filesystem (its
     /// `st_dev` equals its parent's): typically a disk that failed to mount, leaving the bare mount
-    /// point.
+    /// point. On Windows: the root is not the root directory of its volume.
     #[error("the root is not a mount point")]
     NotMounted,
     /// An entry the layout requires is missing or is not what the store creates there: an area
@@ -156,6 +159,8 @@ pub enum UnavailableKind {
     /// A path the store relies on is gone (ENOENT).
     #[error("not found (ENOENT)")]
     NotFound,
+    /// Any other I/O error, with its errno. On Windows the OS error is mapped onto the Linux errno
+    /// values; a Win32 error code without an equivalent is carried negated (`-code`).
     #[error("I/O error (errno {errno:?})")]
     Io { errno: Option<i32> },
 }

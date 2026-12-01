@@ -180,6 +180,7 @@ async fn keys_go_in_the_header_and_requests_carry_no_referer_or_redirects() {
     let dir = tempfile::tempdir().unwrap();
     let key_path = dir.path().join("k");
     std::fs::write(&key_path, "Bearer sekrit\n").unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&key_path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     // A LIVE redirect target (it would answer), inside the endpoint's own role entry.
     let target = TestServer::start(mock_node(1)).await;

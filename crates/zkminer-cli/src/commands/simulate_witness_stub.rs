@@ -1,4 +1,4 @@
-//! `zkminer simulate --descriptor` needs the witness sandbox, which exists on Linux only.
+//! `zkminer simulate --descriptor` needs the witness sandbox, which exists on Linux and Windows only.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -37,5 +37,5 @@ pub struct WitnessSimOptions {
 }
 
 pub async fn run(_: Option<&Path>, _: WitnessSimOptions) -> anyhow::Result<()> {
-    anyhow::bail!("witness-construction jobs are simulated on Linux only")
+    anyhow::bail!("witness-construction jobs are simulated on Linux and Windows only")
 }

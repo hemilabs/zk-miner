@@ -64,16 +64,18 @@ async fn t1_a_loopback_literal_with_global_cidrs_is_refused_at_load() {
 /// in public mode.
 #[test]
 fn t2_no_key_over_http_in_public_mode() {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let key = dir.path().join("k");
     std::fs::write(&key, "SECRETKEY123").unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
     let text = config_text(
         dir.path(),
         &format!(
             "[[evm_rpc]]\nalias = \"p\"\nurl = \"http://1.1.1.1:8545/v1/{{key}}\"\nchain_id = 8453\nmethod_sets = [\"state-read\"]\nkey_file = \"{}\"\ncidrs = [\"1.1.1.1/32\"]\n",
-            key.display()
+            zkminer_witness_broker::testkit::toml_path(&key)
         ),
     );
     let e = BrokerConfig::from_toml(&text, dir.path(), NetMode::Public).expect_err("key over http").to_string();

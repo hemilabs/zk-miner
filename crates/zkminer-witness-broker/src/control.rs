@@ -9,7 +9,11 @@
 //! was answered. When the channel closes, every job is cancelled and [`run`] returns.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
+// Windows: a handle where Linux has an fd (see `crate::fdpass` for how one travels).
+#[cfg(windows)]
+use std::os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle as OwnedFd, RawHandle};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
@@ -41,7 +45,12 @@ impl Drop for Answering {
     }
 }
 
-pub(crate) async fn run(b: Arc<Broker>, sock: tokio::net::UnixStream) -> anyhow::Result<()> {
+#[cfg(unix)]
+type Sock = tokio::net::UnixStream;
+#[cfg(windows)]
+type Sock = crate::winpipe::Pipe;
+
+pub(crate) async fn run(b: Arc<Broker>, sock: Sock) -> anyhow::Result<()> {
     let sock = Arc::new(sock);
     let (tx, mut rx) = mpsc::channel::<Reply>(256);
     let writer = {
@@ -49,7 +58,12 @@ pub(crate) async fn run(b: Arc<Broker>, sock: tokio::net::UnixStream) -> anyhow:
         tokio::spawn(async move {
             while let Some((id, body, fd)) = rx.recv().await {
                 let payload = encode_control(&ControlMessage { id, body });
-                if let Err(e) = send_with_fd_async(&sock, KIND_CONTROL, &payload, fd.as_ref().map(|f| f.as_fd())).await {
+                #[cfg(unix)]
+                let fd = fd.as_ref().map(|f| f.as_fd());
+                // The miner pulls the handle out of this process (closing it here): it is given up.
+                #[cfg(windows)]
+                let fd = fd.map(|h| h.into_raw_handle() as usize as u64);
+                if let Err(e) = send_with_fd_async(&sock, KIND_CONTROL, &payload, fd).await {
                     tracing::warn!(error = %e, "control channel write failed");
                     return;
                 }
@@ -68,6 +82,13 @@ pub(crate) async fn run(b: Arc<Broker>, sock: tokio::net::UnixStream) -> anyhow:
             }
             Err(e) => break Err(anyhow::anyhow!("control channel: {e}")),
         };
+        // Owned at once, so a frame refused below closes its descriptor.
+        #[cfg(unix)]
+        let fd = frame.fd;
+        // SAFETY: the miner duplicated the handle into this process before sending its value
+        // (`crate::fdpass`); nothing else here owns it.
+        #[cfg(windows)]
+        let fd = frame.fd.map(|v| unsafe { OwnedFd::from_raw_handle(v as usize as RawHandle) });
         if frame.kind != KIND_CONTROL {
             let _ = tx.send((0, error(ControlErrorCode::Malformed), None)).await;
             continue;
@@ -79,7 +100,7 @@ pub(crate) async fn run(b: Arc<Broker>, sock: tokio::net::UnixStream) -> anyhow:
                 continue;
             }
         };
-        dispatch(&b, &tx, &decisions, &in_flight, msg, frame.fd).await;
+        dispatch(&b, &tx, &decisions, &in_flight, msg, fd).await;
     };
     crate::job::cancel_all(&b);
     drop(tx);
@@ -135,10 +156,23 @@ async fn dispatch(
             tokio::spawn(async move {
                 let job = hex::encode(&job_key[..6]);
                 let reply = match b.artifacts.fetch(&req, charge).await {
+                    #[cfg(unix)]
                     Ok(a) => {
                         tracing::info!(job = %job, caller = %caller, len = a.len, cached = a.cached, "artifact served");
                         (id, ControlResponse::Artifact { len: a.len, sha256: a.sha256, cached: a.cached }, Some(OwnedFd::from(a.file)))
                     }
+                    // A new read-only handle to the artifact's section, given to the miner.
+                    #[cfg(windows)]
+                    Ok(a) => match a.file.share() {
+                        Ok(h) => {
+                            tracing::info!(job = %job, caller = %caller, len = a.len, cached = a.cached, "artifact served");
+                            (id, ControlResponse::Artifact { len: a.len, sha256: a.sha256, cached: a.cached }, Some(h))
+                        }
+                        Err(e) => {
+                            tracing::warn!(job = %job, caller = %caller, error = %e, "sharing the artifact section failed");
+                            (id, ControlResponse::ArtifactFailed { failure: zkminer_witness::ipc::ArtifactFailure::Endpoint }, None)
+                        }
+                    },
                     Err(failure) => {
                         tracing::info!(job = %job, caller = %caller, ?failure, "artifact fetch failed");
                         (id, ControlResponse::ArtifactFailed { failure }, None)

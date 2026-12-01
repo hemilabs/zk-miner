@@ -1,0 +1,814 @@
+//! The witness sandbox on Windows: the counterpart of `zkminer-witness-sandbox` (Landlock, seccomp
+//! and cgroups on Linux) for the builder runner, the execute worker and the broker.
+//!
+//! Each sandboxed process is created by the miner, suspended, already inside every restriction,
+//! and only then resumed, so nothing it runs, from its first instruction on, is unrestricted:
+//!
+//! - **An AppContainer with no capabilities**, one per [`Role`] (`zkminer.witness.runner`,
+//!   `.worker`, `.broker`), so each has its own SID. An AppContainer process gets no network at all
+//!   (no outbound or inbound connection, loopback included: AppContainer loopback is refused unless
+//!   exempted, and nothing here exempts it), and reaches only the objects whose ACLs name its SID or
+//!   ALL APPLICATION PACKAGES: not the user's profile, not the miner's key, configuration or journal.
+//!   Its token is Low integrity and filtered of privileges. The files a role needs (its binary and
+//!   DLLs; the broker's spool) are granted to its SID by [`grant`].
+//! - **A job object** assigned at creation (`PROC_THREAD_ATTRIBUTE_JOB_LIST`): a memory cap counted
+//!   on committed memory, an active-process limit (1: no child, and the child-process policy below
+//!   refuses one besides), a weighted CPU share, kill-on-close (the process dies with the miner's
+//!   handle), crash-on-unhandled-exception (no error-reporting dialog or debugger), and UI
+//!   restrictions (no desktop, clipboard, atoms or other processes' windows). A completion port
+//!   reports a memory-limit hit ([`SandboxedChild::memory_limit_hit`]), as a cgroup's `oom_kill`
+//!   count does.
+//! - **Process mitigations**: no child processes, win32k system calls disabled, extension points
+//!   (AppInit DLLs, IMEs, hooks) disabled, non-system fonts refused, no image loads from a remote
+//!   share or with a Low label, strict handle checks, heap termination on corruption, mandatory
+//!   high-entropy bottom-up ASLR, DEP. Dynamic code cannot be prohibited: wasmtime compiles the
+//!   builder to machine code at run time (as on Linux).
+//! - **Only the listed handles are inherited** (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), and the
+//!   environment is `SystemRoot` and `LOCALAPPDATA` (which AppContainer creation requires and
+//!   points at the container's own folder): none of the miner's other variables reach the child.
+//!
+//! [`self_test`] runs `zkminer-witness-winsandbox-probe` inside each profile and checks the
+//! resulting properties from inside, not just that the calls succeeded: no internet, no loopback, no
+//! user file, no child process, the memory cap, an AppContainer token at Low integrity.
+//!
+//! Compared with Linux, Windows has no system-call filter like seccomp: the kernel surface is
+//! narrowed (win32k off, no new processes, AppContainer) but not to a list of calls.
+#![cfg(windows)]
+
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{
+    DuplicateHandle, GetLastError, LocalFree, DUPLICATE_SAME_ACCESS, ERROR_ALREADY_EXISTS, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
+    GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+};
+use windows_sys::Win32::Security::Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
+use windows_sys::Win32::Security::{
+    FreeSid, ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
+    SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+};
+use windows_sys::Win32::System::JobObjects::{
+    CreateJobObjectW, JobObjectAssociateCompletionPortInformation, JobObjectBasicUIRestrictions,
+    JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    SetInformationJobObject, TerminateJobObject, JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+    JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
+    JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+use windows_sys::Win32::System::SystemServices::{JOB_OBJECT_MSG_JOB_MEMORY_LIMIT, JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT};
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess, InitializeProcThreadAttributeList,
+    ResumeThread, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED, DETACHED_PROCESS,
+    CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+    PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+};
+use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED};
+
+pub mod pipe;
+mod selftest;
+pub use selftest::{integrity_rid, self_test, self_test_role, Check, Report, PROBE_ALLOC, PROBE_MEMORY_CAP};
+
+/// Why the sandbox could not be set up. A sandboxed process is never started without it.
+#[derive(Debug, thiserror::Error)]
+pub enum SandboxError {
+    #[error("{what}: {source}")]
+    Os { what: &'static str, source: io::Error },
+    #[error("{0}")]
+    Invalid(String),
+}
+
+fn os(what: &'static str) -> SandboxError {
+    SandboxError::Os { what, source: io::Error::last_os_error() }
+}
+
+fn os_code(what: &'static str, code: u32) -> SandboxError {
+    SandboxError::Os { what, source: io::Error::from_raw_os_error(code as i32) }
+}
+
+/// Which sandboxed process: each has an AppContainer (and so a SID) of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Role {
+    /// The WASM builder runner: no filesystem, no network, no new processes.
+    BuilderRunner,
+    /// The CPU-only risc0 execute worker: likewise.
+    ExecuteWorker,
+    /// The broker: no network of its own (it fetches on sockets the miner's connector hands it)
+    /// and only the paths [`grant`]ed to its SID (its spool).
+    Broker,
+}
+
+impl Role {
+    pub const ALL: [Role; 3] = [Role::BuilderRunner, Role::ExecuteWorker, Role::Broker];
+
+    /// The AppContainer profile name.
+    pub fn container_name(self) -> &'static str {
+        match self {
+            Role::BuilderRunner => "zkminer.witness.runner",
+            Role::ExecuteWorker => "zkminer.witness.worker",
+            Role::Broker => "zkminer.witness.broker",
+        }
+    }
+}
+
+/// A UTF-16, NUL-terminated copy of `s`.
+fn wide(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(Some(0)).collect()
+}
+
+/// An AppContainer SID (freed with `FreeSid`, as the profile API allocates it).
+pub struct ContainerSid(PSID);
+
+// SAFETY: a SID is plain memory; nothing here mutates it after creation.
+unsafe impl Send for ContainerSid {}
+unsafe impl Sync for ContainerSid {}
+
+impl Drop for ContainerSid {
+    fn drop(&mut self) {
+        // SAFETY: allocated by CreateAppContainerProfile / DeriveAppContainerSidFromAppContainerName.
+        unsafe { FreeSid(self.0) };
+    }
+}
+
+impl ContainerSid {
+    pub fn as_psid(&self) -> PSID {
+        self.0
+    }
+
+    /// `S-1-15-2-…`, for logs and tests.
+    pub fn to_string_sid(&self) -> String {
+        let mut out: *mut u16 = std::ptr::null_mut();
+        // SAFETY: plain FFI; the string is LocalFree'd below.
+        if unsafe { ConvertSidToStringSidW(self.0, &mut out) } == 0 || out.is_null() {
+            return String::from("?");
+        }
+        // SAFETY: a NUL-terminated string from the API.
+        let s = unsafe {
+            let len = (0..).take_while(|&i| *out.add(i) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(out, len))
+        };
+        // SAFETY: allocated by ConvertSidToStringSidW.
+        unsafe { LocalFree(out as _) };
+        s
+    }
+}
+
+/// The AppContainer SID of `role`, creating its profile the first time (profiles persist per user).
+///
+/// Two calls at once (the execute worker's spawn on its own thread beside a builder's on the
+/// spawner thread, the hourly self-test beside either, or another miner process) made
+/// `CreateAppContainerProfile` fail with `E_UNEXPECTED`: calls in this process are serialized, and a
+/// failure (another process's creation in flight) is retried a few times before it is returned.
+pub fn container_sid(role: Role) -> Result<ContainerSid, SandboxError> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let mut attempt = 0u32;
+    loop {
+        match create_or_derive_sid(role) {
+            Ok(sid) => return Ok(sid),
+            Err(e) if attempt >= 4 => return Err(e),
+            Err(_) => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(50 * u64::from(attempt)));
+            }
+        }
+    }
+}
+
+fn create_or_derive_sid(role: Role) -> Result<ContainerSid, SandboxError> {
+    let name = wide(OsStr::new(role.container_name()));
+    let display = wide(OsStr::new(&format!("zkMiner witness {:?}", role)));
+    let mut sid: PSID = std::ptr::null_mut();
+    // SAFETY: plain FFI; no capabilities.
+    let hr = unsafe {
+        CreateAppContainerProfile(name.as_ptr(), display.as_ptr(), display.as_ptr(), std::ptr::null(), 0, &mut sid)
+    };
+    if hr >= 0 && !sid.is_null() {
+        return Ok(ContainerSid(sid));
+    }
+    // HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS): derive the existing profile's SID.
+    let already = 0x8007_0000u32 as i32 | ERROR_ALREADY_EXISTS as i32;
+    if hr != already {
+        return Err(SandboxError::Invalid(format!("CreateAppContainerProfile({}) failed: {hr:#010x}", role.container_name())));
+    }
+    // SAFETY: plain FFI.
+    let hr = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
+    if hr < 0 || sid.is_null() {
+        return Err(SandboxError::Invalid(format!("DeriveAppContainerSidFromAppContainerName failed: {hr:#010x}")));
+    }
+    Ok(ContainerSid(sid))
+}
+
+/// What [`grant`] gives a role's SID on a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Read and execute: a binary or DLL the process loads.
+    ReadExecute,
+    /// Read only.
+    Read,
+    /// Read, write and delete, inherited by everything below: a directory the process owns (the
+    /// broker's spool).
+    ReadWriteTree,
+}
+
+/// Adds an allow entry for `sid` on `path` (the path's other entries are kept). The grant persists;
+/// granting again is harmless.
+pub fn grant(path: &Path, sid: &ContainerSid, access: Access) -> Result<(), SandboxError> {
+    let (mask, inherit) = match access {
+        Access::ReadExecute => (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, NO_INHERITANCE),
+        Access::Read => (FILE_GENERIC_READ, NO_INHERITANCE),
+        Access::ReadWriteTree => {
+            (FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD, SUB_CONTAINERS_AND_OBJECTS_INHERIT)
+        }
+    };
+    let name = wide(path.as_os_str());
+    let mut old: *mut ACL = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: plain FFI; `sd` is LocalFree'd below and `old` points into it.
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut old,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 {
+        return Err(os_code("reading an ACL", rc));
+    }
+    let ea = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: mask,
+        grfAccessMode: GRANT_ACCESS,
+        grfInheritance: inherit,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: std::ptr::null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+            ptstrName: sid.as_psid() as *mut u16,
+        },
+    };
+    let mut new: *mut ACL = std::ptr::null_mut();
+    // SAFETY: plain FFI; `new` is LocalFree'd below.
+    let rc = unsafe { SetEntriesInAclW(1, &ea, old, &mut new) };
+    if rc != 0 {
+        // SAFETY: from GetNamedSecurityInfoW.
+        unsafe { LocalFree(sd as _) };
+        return Err(os_code("building an ACL", rc));
+    }
+    // SAFETY: plain FFI.
+    let rc = unsafe {
+        SetNamedSecurityInfoW(
+            name.as_ptr() as *mut u16,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            new,
+            std::ptr::null(),
+        )
+    };
+    // SAFETY: both from the APIs above.
+    unsafe {
+        LocalFree(new as _);
+        LocalFree(sd as _);
+    }
+    if rc != 0 {
+        return Err(os_code("writing an ACL", rc));
+    }
+    Ok(())
+}
+
+/// Grants `sid` read and execute on `program`, and on nothing else.
+///
+/// Never on the DLLs beside it: they are the miner's directory's, shared with its Low-integrity
+/// prover workers, and a DLL whose ACL names an AppContainer SID stopped those workers from loading
+/// it (they exited with STATUS_ACCESS_DENIED before their first line, until the entries were
+/// removed). The sandboxed binaries are therefore built with the C runtime linked in
+/// (`-C target-feature=+crt-static`) and load no DLL from their own directory, only system DLLs,
+/// which every AppContainer may read. [`imported_local_dlls`] checks that before a spawn.
+pub fn grant_program(program: &Path, sid: &ContainerSid) -> Result<(), SandboxError> {
+    grant(program, sid, Access::ReadExecute)
+}
+
+/// The DLLs `program` imports that sit in its own directory: a sandboxed binary must import none
+/// (see [`grant_program`]), or it fails to start in its AppContainer, which cannot read them.
+pub fn imported_local_dlls(program: &Path) -> std::io::Result<Vec<String>> {
+    let bytes = std::fs::read(program)?;
+    let dir = program.parent().unwrap_or(Path::new("."));
+    Ok(pe_imports(&bytes).into_iter().filter(|name| dir.join(name).is_file()).collect())
+}
+
+/// The DLL names in a PE image's import directory (empty if it cannot be parsed).
+fn pe_imports(b: &[u8]) -> Vec<String> {
+    let u16_at = |o: usize| b.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]]) as usize);
+    let u32_at = |o: usize| b.get(o..o + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize);
+    let mut out = Vec::new();
+    let Some(pe) = u32_at(0x3c) else { return out };
+    if b.get(pe..pe + 4) != Some(b"PE\0\0") {
+        return out;
+    }
+    let (Some(nsec), Some(opt_size)) = (u16_at(pe + 6), u16_at(pe + 20)) else { return out };
+    let opt = pe + 24;
+    // PE32+ (0x20b): the data directories start at offset 112 of the optional header.
+    let dirs = opt + if u16_at(opt) == Some(0x20b) { 112 } else { 96 };
+    let Some(import_rva) = u32_at(dirs + 8) else { return out };
+    let sections = opt + opt_size;
+    let to_off = |rva: usize| -> Option<usize> {
+        (0..nsec).find_map(|i| {
+            let s = sections + 40 * i;
+            let (vsize, va, raw) = (u32_at(s + 8)?, u32_at(s + 12)?, u32_at(s + 20)?);
+            (rva >= va && rva < va + vsize.max(1)).then(|| rva - va + raw)
+        })
+    };
+    let Some(mut d) = to_off(import_rva) else { return out };
+    while let Some(name_rva) = u32_at(d + 12).filter(|&n| n != 0) {
+        if let Some(o) = to_off(name_rva) {
+            let end = b[o..].iter().position(|&c| c == 0).map_or(b.len(), |e| o + e);
+            out.push(String::from_utf8_lossy(&b[o..end]).into_owned());
+        }
+        d += 20;
+    }
+    out
+}
+
+/// [`grant_program`] to `role`'s AppContainer, once per process for each pair (a grant persists in
+/// the file's ACL, so a miner that runs for weeks need not rewrite it on every spawn).
+pub fn grant_program_once(program: &Path, role: Role) -> Result<(), SandboxError> {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static DONE: Mutex<Option<HashSet<(PathBuf, Role)>>> = Mutex::new(None);
+    let key = (program.to_path_buf(), role);
+    let mut done = DONE.lock().unwrap_or_else(|p| p.into_inner());
+    if done.as_ref().is_some_and(|d| d.contains(&key)) {
+        return Ok(());
+    }
+    grant_program(program, &container_sid(role)?)?;
+    done.get_or_insert_with(HashSet::new).insert(key);
+    Ok(())
+}
+
+/// The resource caps of one sandboxed process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Committed memory of the whole job, in bytes (`None`: no cap).
+    pub memory_bytes: Option<u64>,
+    /// Processes in the job at once: 1 (the process itself).
+    pub active_processes: u32,
+    /// The job's share of the CPU against others, 1–9 (5 is the default); `None` leaves it equal.
+    pub cpu_weight: Option<u32>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { memory_bytes: None, active_processes: 1, cpu_weight: None }
+    }
+}
+
+// PROCESS_CREATION_MITIGATION_POLICY_* (winnt.h): the first DWORD64 of the policy.
+const MITIGATION_DEP_ENABLE: u64 = 0x01;
+const MITIGATION_SEHOP_ENABLE: u64 = 0x04;
+const MITIGATION_HEAP_TERMINATE_ALWAYS_ON: u64 = 1 << 12;
+const MITIGATION_BOTTOM_UP_ASLR_ALWAYS_ON: u64 = 1 << 16;
+const MITIGATION_HIGH_ENTROPY_ASLR_ALWAYS_ON: u64 = 1 << 20;
+const MITIGATION_STRICT_HANDLE_CHECKS_ALWAYS_ON: u64 = 1 << 24;
+const MITIGATION_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON: u64 = 1 << 28;
+const MITIGATION_EXTENSION_POINT_DISABLE_ALWAYS_ON: u64 = 1 << 32;
+const MITIGATION_FONT_DISABLE_ALWAYS_ON: u64 = 1 << 48;
+const MITIGATION_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON: u64 = 1 << 52;
+const MITIGATION_IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON: u64 = 1 << 56;
+/// PROCESS_CREATION_CHILD_PROCESS_RESTRICTED.
+const CHILD_PROCESS_RESTRICTED: u32 = 0x01;
+
+/// The mitigations every sandboxed process starts with (see the module docs).
+pub const MITIGATIONS: u64 = MITIGATION_DEP_ENABLE
+    | MITIGATION_SEHOP_ENABLE
+    | MITIGATION_HEAP_TERMINATE_ALWAYS_ON
+    | MITIGATION_BOTTOM_UP_ASLR_ALWAYS_ON
+    | MITIGATION_HIGH_ENTROPY_ASLR_ALWAYS_ON
+    | MITIGATION_STRICT_HANDLE_CHECKS_ALWAYS_ON
+    | MITIGATION_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON
+    | MITIGATION_EXTENSION_POINT_DISABLE_ALWAYS_ON
+    | MITIGATION_FONT_DISABLE_ALWAYS_ON
+    | MITIGATION_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON
+    | MITIGATION_IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON;
+
+/// One sandboxed process. Dropping it kills the process (the job is kill-on-close).
+pub struct SandboxedChild {
+    process: OwnedHandle,
+    job: OwnedHandle,
+    port: OwnedHandle,
+    pid: u32,
+    memory_limit_hit: AtomicBool,
+}
+
+impl SandboxedChild {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// The process handle (for duplicating handles into it, or waiting on it).
+    pub fn process_handle(&self) -> RawHandle {
+        self.process.as_raw_handle()
+    }
+
+    /// Kills the process (and anything in its job), as writing `cgroup.kill` does.
+    pub fn kill(&self) -> io::Result<()> {
+        // SAFETY: plain FFI on the job we own.
+        if unsafe { TerminateJobObject(self.job.as_raw_handle() as HANDLE, EXIT_KILLED) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The exit code, if the process has exited.
+    pub fn try_wait(&self) -> io::Result<Option<u32>> {
+        self.wait_timeout(Duration::ZERO)
+    }
+
+    /// Waits at most `timeout` for the process to exit.
+    pub fn wait_timeout(&self, timeout: Duration) -> io::Result<Option<u32>> {
+        let ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+        // SAFETY: plain FFI on the process we own.
+        match unsafe { WaitForSingleObject(self.process.as_raw_handle() as HANDLE, ms) } {
+            WAIT_OBJECT_0 => {
+                let mut code = 0u32;
+                // SAFETY: plain FFI.
+                if unsafe { GetExitCodeProcess(self.process.as_raw_handle() as HANDLE, &mut code) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(Some(code))
+            }
+            WAIT_TIMEOUT => Ok(None),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    /// Waits for the process to exit.
+    pub fn wait(&self) -> io::Result<u32> {
+        loop {
+            if let Some(c) = self.wait_timeout(Duration::from_secs(3600))? {
+                return Ok(c);
+            }
+        }
+    }
+
+    /// Whether the job hit its memory cap (an allocation was refused), as a cgroup's `oom_kill`.
+    pub fn memory_limit_hit(&self) -> bool {
+        loop {
+            let mut msg = 0u32;
+            let mut key = 0usize;
+            let mut ov: *mut OVERLAPPED = std::ptr::null_mut();
+            // SAFETY: plain FFI on the port we own; non-blocking.
+            let got = unsafe { GetQueuedCompletionStatus(self.port.as_raw_handle() as HANDLE, &mut msg, &mut key, &mut ov, 0) };
+            if got == 0 {
+                break;
+            }
+            if msg == JOB_OBJECT_MSG_JOB_MEMORY_LIMIT || msg == JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT {
+                self.memory_limit_hit.store(true, Ordering::Relaxed);
+            }
+        }
+        self.memory_limit_hit.load(Ordering::Relaxed)
+    }
+
+    /// The job's peak committed memory, in bytes.
+    pub fn peak_memory(&self) -> u64 {
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: plain FFI with a correctly sized buffer.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.job.as_raw_handle() as HANDLE,
+                JobObjectExtendedLimitInformation,
+                &mut info as *mut _ as *mut _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            0
+        } else {
+            info.PeakJobMemoryUsed as u64
+        }
+    }
+}
+
+/// The exit code a killed sandboxed process reports.
+pub const EXIT_KILLED: u32 = 0xDEAD;
+
+/// Quotes one argument for `CommandLineToArgvW` / the CRT, as std does.
+fn quote_arg(arg: &OsStr, out: &mut Vec<u16>) {
+    let w: Vec<u16> = arg.encode_wide().collect();
+    let needs = w.is_empty() || w.iter().any(|&c| c == b' ' as u16 || c == b'\t' as u16 || c == b'"' as u16);
+    if !needs {
+        out.extend_from_slice(&w);
+        return;
+    }
+    out.push(b'"' as u16);
+    let mut backslashes = 0usize;
+    for &c in &w {
+        if c == b'\\' as u16 {
+            backslashes += 1;
+        } else {
+            if c == b'"' as u16 {
+                out.extend(std::iter::repeat_n(b'\\' as u16, backslashes + 1));
+            }
+            backslashes = 0;
+        }
+        out.push(c);
+    }
+    out.extend(std::iter::repeat_n(b'\\' as u16, backslashes));
+    out.push(b'"' as u16);
+}
+
+/// Creates `program` inside `role`'s sandbox with `limits`, inheriting exactly `inherit` (each
+/// duplicated as an inheritable handle for this process alone) and with the arguments `args`
+/// builds from the handle values the child will see, in `inherit`'s order. The program (and its
+/// DLLs) must have been granted to the role's SID ([`grant_program`]).
+pub fn spawn(
+    program: &Path,
+    role: Role,
+    limits: Limits,
+    inherit: &[RawHandle],
+    args: impl FnOnce(&[usize]) -> Vec<OsString>,
+) -> Result<SandboxedChild, SandboxError> {
+    spawn_with_stderr(program, role, limits, inherit, None, args)
+}
+
+/// [`spawn`], with `stderr` (a pipe's write end, say) as the child's standard error: its own
+/// diagnostics, which would otherwise go nowhere (a sandboxed process has no console). Standard
+/// input and output are none.
+pub fn spawn_with_stderr(
+    program: &Path,
+    role: Role,
+    limits: Limits,
+    inherit: &[RawHandle],
+    stderr: Option<RawHandle>,
+    args: impl FnOnce(&[usize]) -> Vec<OsString>,
+) -> Result<SandboxedChild, SandboxError> {
+    // A program that loads DLLs from its own directory cannot run here (see `grant_program`).
+    match imported_local_dlls(program) {
+        Ok(local) if !local.is_empty() => {
+            return Err(SandboxError::Invalid(format!(
+                "{} imports {} from its own directory, which its AppContainer may not read and which \
+                 must not be granted to it (the miner's Low-integrity workers load them): build it with \
+                 `-C target-feature=+crt-static`",
+                program.display(),
+                local.join(", ")
+            )))
+        }
+        _ => {}
+    }
+    let sid = container_sid(role)?;
+    // The job, with every limit set before any process is in it.
+    // SAFETY: plain FFI.
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if job.is_null() {
+        return Err(os("creating a job object"));
+    }
+    // SAFETY: just created.
+    let job = unsafe { OwnedHandle::from_raw_handle(job as RawHandle) };
+    let jh = job.as_raw_handle() as HANDLE;
+    let mut ext: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    ext.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    ext.BasicLimitInformation.ActiveProcessLimit = limits.active_processes.max(1);
+    if let Some(m) = limits.memory_bytes {
+        ext.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+        ext.JobMemoryLimit = m as usize;
+    }
+    // SAFETY: plain FFI with correctly sized structures.
+    unsafe {
+        if SetInformationJobObject(jh, JobObjectExtendedLimitInformation, &ext as *const _ as *const _, std::mem::size_of_val(&ext) as u32) == 0 {
+            return Err(os("setting the job's limits"));
+        }
+        let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS { UIRestrictionsClass: 0xFF };
+        if SetInformationJobObject(jh, JobObjectBasicUIRestrictions, &ui as *const _ as *const _, std::mem::size_of_val(&ui) as u32) == 0 {
+            return Err(os("setting the job's UI restrictions"));
+        }
+        if let Some(w) = limits.cpu_weight {
+            let mut cpu: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = std::mem::zeroed();
+            cpu.ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED;
+            cpu.Anonymous.Weight = w.clamp(1, 9);
+            if SetInformationJobObject(jh, JobObjectCpuRateControlInformation, &cpu as *const _ as *const _, std::mem::size_of_val(&cpu) as u32) == 0 {
+                return Err(os("setting the job's CPU weight"));
+            }
+        }
+    }
+    // The completion port that reports a memory-limit hit.
+    // SAFETY: plain FFI.
+    let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1) };
+    if port.is_null() {
+        return Err(os("creating a completion port"));
+    }
+    // SAFETY: just created.
+    let port = unsafe { OwnedHandle::from_raw_handle(port as RawHandle) };
+    let assoc = JOBOBJECT_ASSOCIATE_COMPLETION_PORT { CompletionKey: jh, CompletionPort: port.as_raw_handle() as HANDLE };
+    // SAFETY: plain FFI.
+    if unsafe { SetInformationJobObject(jh, JobObjectAssociateCompletionPortInformation, &assoc as *const _ as *const _, std::mem::size_of_val(&assoc) as u32) } == 0 {
+        return Err(os("associating the job's completion port"));
+    }
+
+    // Inheritable duplicates of the handles to pass, for this child only (the handle list below
+    // names them; nothing else of the miner's is inherited).
+    let mut dups: Vec<OwnedHandle> = Vec::with_capacity(inherit.len());
+    for &h in inherit {
+        let mut d: HANDLE = std::ptr::null_mut();
+        // SAFETY: plain FFI; the caller's handle stays theirs.
+        let ok = unsafe { DuplicateHandle(GetCurrentProcess(), h as HANDLE, GetCurrentProcess(), &mut d, 0, 1, DUPLICATE_SAME_ACCESS) };
+        if ok == 0 {
+            return Err(os("duplicating a handle to pass"));
+        }
+        // SAFETY: just duplicated.
+        dups.push(unsafe { OwnedHandle::from_raw_handle(d as RawHandle) });
+    }
+    let values: Vec<usize> = dups.iter().map(|d| d.as_raw_handle() as usize).collect();
+    // The standard-error handle, inheritable like the others and on the same list.
+    let stderr_dup = match stderr {
+        Some(h) => {
+            let mut d: HANDLE = std::ptr::null_mut();
+            // SAFETY: plain FFI; the caller's handle stays theirs.
+            if unsafe { DuplicateHandle(GetCurrentProcess(), h as HANDLE, GetCurrentProcess(), &mut d, 0, 1, DUPLICATE_SAME_ACCESS) } == 0 {
+                return Err(os("duplicating the standard-error handle"));
+            }
+            // SAFETY: just duplicated.
+            Some(unsafe { OwnedHandle::from_raw_handle(d as RawHandle) })
+        }
+        None => None,
+    };
+    let mut handle_list: Vec<HANDLE> = dups.iter().map(|d| d.as_raw_handle() as HANDLE).collect();
+    if let Some(e) = &stderr_dup {
+        handle_list.push(e.as_raw_handle() as HANDLE);
+    }
+
+    let mut cmdline: Vec<u16> = Vec::new();
+    quote_arg(program.as_os_str(), &mut cmdline);
+    for a in args(&values) {
+        cmdline.push(b' ' as u16);
+        quote_arg(&a, &mut cmdline);
+    }
+    cmdline.push(0);
+
+    // The environment: `SystemRoot` (the C runtime and Winsock want it) and `LOCALAPPDATA`, which
+    // AppContainer creation requires (it fails with ERROR_ENVVAR_NOT_FOUND without it) and replaces
+    // with the container's own folder. Nothing else of the miner's.
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
+    let local = std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| root.clone());
+    let mut env: Vec<u16> = Vec::new();
+    for (k, v) in [("SystemRoot", &root), ("LOCALAPPDATA", &local)] {
+        env.extend(OsStr::new(k).encode_wide());
+        env.push(b'=' as u16);
+        env.extend(v.encode_wide());
+        env.push(0);
+    }
+    env.push(0);
+    let cwd = wide(&root);
+
+    let caps = SECURITY_CAPABILITIES { AppContainerSid: sid.as_psid(), Capabilities: std::ptr::null_mut(), CapabilityCount: 0, Reserved: 0 };
+    let mitigations: u64 = MITIGATIONS;
+    let child_policy: u32 = CHILD_PROCESS_RESTRICTED;
+    let jobs: [HANDLE; 1] = [jh];
+    let attr_count = if handle_list.is_empty() { 4 } else { 5 };
+
+    let mut size = 0usize;
+    // SAFETY: the size query.
+    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), attr_count, 0, &mut size) };
+    let mut attr_buf = vec![0u8; size];
+    let attrs: LPPROC_THREAD_ATTRIBUTE_LIST = attr_buf.as_mut_ptr() as _;
+    // SAFETY: a buffer of the size asked for.
+    if unsafe { InitializeProcThreadAttributeList(attrs, attr_count, 0, &mut size) } == 0 {
+        return Err(os("initializing the attribute list"));
+    }
+    struct AttrList(LPPROC_THREAD_ATTRIBUTE_LIST);
+    impl Drop for AttrList {
+        fn drop(&mut self) {
+            // SAFETY: initialized above.
+            unsafe { DeleteProcThreadAttributeList(self.0) };
+        }
+    }
+    let _attrs_guard = AttrList(attrs);
+    let update = |attr: usize, ptr: *const std::ffi::c_void, len: usize, what: &'static str| -> Result<(), SandboxError> {
+        // SAFETY: each value lives until after CreateProcessW below.
+        if unsafe { UpdateProcThreadAttribute(attrs, 0, attr, ptr, len, std::ptr::null_mut(), std::ptr::null()) } == 0 {
+            return Err(os(what));
+        }
+        Ok(())
+    };
+    update(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize, &caps as *const _ as _, std::mem::size_of_val(&caps), "the AppContainer attribute")?;
+    update(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY as usize, &mitigations as *const _ as _, std::mem::size_of_val(&mitigations), "the mitigation attribute")?;
+    update(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY as usize, &child_policy as *const _ as _, std::mem::size_of_val(&child_policy), "the child-process attribute")?;
+    update(PROC_THREAD_ATTRIBUTE_JOB_LIST as usize, jobs.as_ptr() as _, std::mem::size_of_val(&jobs), "the job attribute")?;
+    if !handle_list.is_empty() {
+        update(PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, handle_list.as_ptr() as _, handle_list.len() * std::mem::size_of::<HANDLE>(), "the handle-list attribute")?;
+    }
+
+    let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    si.lpAttributeList = attrs;
+    if let Some(e) = &stderr_dup {
+        si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = std::ptr::null_mut();
+        si.StartupInfo.hStdOutput = std::ptr::null_mut();
+        si.StartupInfo.hStdError = e.as_raw_handle() as HANDLE;
+    }
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let app = wide(program.as_os_str());
+    // SAFETY: every pointer is valid for the call; the command line is mutable as required.
+    let ok = unsafe {
+        CreateProcessW(
+            app.as_ptr(),
+            cmdline.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            if handle_list.is_empty() { 0 } else { 1 },
+            // No console at all: a console would need a conhost.exe child, which the child-process policy
+            // refuses (the process then fails to start with STATUS_DLL_INIT_FAILED).
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT,
+            env.as_ptr() as _,
+            cwd.as_ptr(),
+            &si.StartupInfo,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err(os("creating the sandboxed process"));
+    }
+    // SAFETY: from CreateProcessW.
+    let (process, thread) = unsafe {
+        (OwnedHandle::from_raw_handle(pi.hProcess as RawHandle), OwnedHandle::from_raw_handle(pi.hThread as RawHandle))
+    };
+    drop(dups);
+    drop(stderr_dup);
+    let child = SandboxedChild { process, job, port, pid: pi.dwProcessId, memory_limit_hit: AtomicBool::new(false) };
+    // SAFETY: the suspended main thread.
+    if unsafe { ResumeThread(thread.as_raw_handle() as HANDLE) } == u32::MAX {
+        let e = os("resuming the sandboxed process");
+        let _ = child.kill();
+        return Err(e);
+    }
+    Ok(child)
+}
+
+/// Duplicates `handle` into `child` (as `SCM_RIGHTS` passes an fd on Linux): the value the child
+/// sees, which the caller sends it over an existing channel. The miner's handle stays open.
+pub fn duplicate_into(child: &SandboxedChild, handle: RawHandle) -> io::Result<usize> {
+    let mut out: HANDLE = std::ptr::null_mut();
+    // SAFETY: plain FFI; the target process handle is ours.
+    let ok = unsafe {
+        DuplicateHandle(GetCurrentProcess(), handle as HANDLE, child.process_handle() as HANDLE, &mut out, 0, 0, DUPLICATE_SAME_ACCESS)
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(out as usize)
+}
+
+/// Whether this process runs in an AppContainer (for a sandboxed binary to check its own state).
+pub fn in_app_container() -> bool {
+    selftest::token_is_app_container()
+}
+
+/// Waits for `child` to exit within `timeout`, killing it otherwise; its exit code, or `None` if it
+/// had to be killed.
+pub fn wait_or_kill(child: &SandboxedChild, timeout: Duration) -> io::Result<Option<u32>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Some(c) = child.wait_timeout(left.min(Duration::from_millis(200)))? {
+            return Ok(Some(c));
+        }
+        if left.is_zero() {
+            child.kill()?;
+            let _ = child.wait_timeout(Duration::from_secs(10));
+            return Ok(None);
+        }
+    }
+}
+
+/// The directory of the current executable (where the sandboxed binaries ship).
+pub fn exe_dir() -> io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    exe.parent().map(Path::to_path_buf).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no executable directory"))
+}
+
+#[doc(hidden)]
+pub fn last_error() -> u32 {
+    // SAFETY: plain FFI.
+    unsafe { GetLastError() }
+}

@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod artifact;
 pub mod benchmark;
 pub mod capability;
@@ -10,9 +10,9 @@ pub mod run;
 pub mod signals_windows;
 pub mod signer_guard;
 pub mod simulate;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod simulate_witness;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 #[path = "simulate_witness_stub.rs"]
 pub mod simulate_witness;
 #[cfg(feature = "sp1-demo")]

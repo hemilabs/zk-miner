@@ -41,11 +41,12 @@
 //! the file offset with the cache and with every other receiver: read it with `pread`/`mmap`, never
 //! by the offset.
 
+#[cfg(unix)]
 use std::fs::File;
 use std::future::Future;
 use std::io::{Seek, Write};
 use std::pin::Pin;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use alloy_primitives::{Address, B256};
@@ -55,6 +56,10 @@ use zkminer_witness::manifest::{chunk_body, parse_manifest, AssembleError, Assem
 
 use crate::cache::{ArtifactKey, Lru, ManifestKey, ManifestPairKey, PendingKey};
 use crate::config::{BrokerConfig, TimeoutConfig};
+// Windows: the artifact is assembled in memory and sealed into a pagefile-backed section of its
+// exact length (`crate::fdpass`); receivers get read-only handles to the section.
+#[cfg(windows)]
+use crate::fdpass::ArtifactFile as File;
 use crate::fdpass::{memfd, seal};
 use crate::jsonrpc::{BlockRef, RpcClient, RpcError, CODE_ANSWER_OVERHEAD, MAX_CODE_BATCH};
 use crate::lanes::{permit_bytes, ByteLanes, WaitFlag};
@@ -156,6 +161,10 @@ pub(crate) struct ArtifactReader {
     bad_pairs: Mutex<Lru<ManifestPairKey, ()>>,
     pending: Mutex<Lru<PendingKey, Pending>>,
     ids: AtomicU64,
+    /// The largest batch of chunk reads the endpoint has accepted, once it refused a larger one
+    /// (free plans answer an HTTP 4xx to a batch of more than a few requests): later reads start
+    /// there instead of being refused again (as the miner's own reader, `zkminer_chain::hemi_code`).
+    batch_limit: AtomicUsize,
     bytes: Arc<ByteLanes>,
     timeouts: TimeoutConfig,
 }
@@ -198,6 +207,7 @@ impl ArtifactReader {
             bad_pairs: Mutex::new(Lru::new(u64::MAX, c.bad_manifest_max_entries)),
             pending: Mutex::new(Lru::new(u64::MAX, c.bad_manifest_max_entries)),
             ids: AtomicU64::new(1),
+            batch_limit: AtomicUsize::new(MAX_CODE_BATCH),
             bytes,
             timeouts: cfg.timeouts,
         }
@@ -458,19 +468,48 @@ impl ArtifactReader {
         };
         let mut asm = Assembler::new(&m, file);
         let mut assembled = 0u64;
-        let mut left = m.chunks.len() as u64;
-        for batch in m.chunks.chunks(k) {
-            left -= batch.len() as u64;
+        let mut size = k.min(self.batch_limit.load(Ordering::Relaxed)).max(1);
+        let mut next = 0usize;
+        while next < m.chunks.len() {
+            let end = (next + size).min(m.chunks.len());
+            let batch = &m.chunks[next..end];
             // Every later chunk needs at least one byte of its own.
+            let left = (m.chunks.len() - end) as u64;
             let remaining = m.length.saturating_sub(assembled).saturating_sub(left);
             let cap = batch_cap(batch.len() as u64, remaining);
             let codes = match rpc.get_codes(batch, at.hash, cap).await {
                 Ok(c) => c,
                 // More bytes than the manifest's length leaves for this batch.
                 Err(RpcError::CodeTooLarge | RpcError::Endpoint(EndpointError::TooLarge)) => return Read::Invalid(Invalid::Chunk),
+                // A batch the endpoint refuses (an HTTP 4xx other than a timeout or a rate limit:
+                // free plans answer 400 to a batch of more than a few requests): the same chunks
+                // again in halves, down to single reads; the size that worked is kept for later
+                // reads.
+                Err(RpcError::Endpoint(EndpointError::Status(status)))
+                    if (400..500).contains(&status) && status != 408 && status != 429 && size > 1 =>
+                {
+                    let refused = batch.len();
+                    size = (refused / 2).max(1);
+                    self.batch_limit.fetch_min(size, Ordering::Relaxed);
+                    tracing::info!(
+                        endpoint = %rpc.ep.alias(),
+                        refused,
+                        status,
+                        now = size,
+                        "the artifact endpoint refused a batch of chunk reads; sending smaller batches"
+                    );
+                    continue;
+                }
+                // An answer that does not parse (a rate limiter's single error object for a batch):
+                // smaller batches for this read only.
+                Err(RpcError::Malformed) if size > 1 => {
+                    size = (batch.len() / 2).max(1);
+                    continue;
+                }
                 Err(e @ RpcError::Rpc(_)) => return Read::Unavailable(e.to_string()),
                 Err(e) => return Read::Retry(e.to_string()),
             };
+            next = end;
             for code in &codes {
                 let Ok(body) = chunk_body(code) else { return Read::Invalid(Invalid::Chunk) };
                 match asm.push(body) {

@@ -11,10 +11,18 @@
 //! **Off the runtime.** Creating, writing and reading spool files is disk I/O: the async variants
 //! run it on the blocking pool (bounded by [`crate::MAX_BLOCKING_THREADS`]), never on a runtime
 //! worker.
+//!
+//! **Windows.** No `O_TMPFILE`: a spool file is created in `spool_dir` under a random name with
+//! `FILE_FLAG_DELETE_ON_CLOSE`, `FILE_ATTRIBUTE_TEMPORARY` (kept in memory where it fits) and share
+//! mode 0 (nobody else can open it while it exists), and vanishes when its last handle closes; reads
+//! and writes are positioned (`seek_read`/`seek_write`), like `pread`/`pwrite`.
 
 use std::fs::{File, OpenOptions};
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -45,8 +53,15 @@ impl Spool {
     /// Creates `dir` (mode 0700) if it is missing. `held_lock_share` of `quota` is reserved for
     /// held-lock work.
     pub fn new(dir: &Path, quota: u64, held_lock_share: f64) -> io::Result<Arc<Self>> {
+        #[cfg(unix)]
         if !dir.exists() {
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        // The directory's ACL is inherited from its parent; the miner grants it to the broker's
+        // AppContainer SID.
+        #[cfg(windows)]
+        if !dir.exists() {
+            std::fs::DirBuilder::new().recursive(true).create(dir)?;
         }
         let reserve = ((quota as f64) * held_lock_share.clamp(0.0, 1.0)) as u64;
         Ok(Arc::new(Self {
@@ -65,6 +80,7 @@ impl Spool {
 
     /// An anonymous file in the spool directory (`O_TMPFILE`; where the filesystem lacks it, a
     /// named file unlinked at once). Blocking.
+    #[cfg(unix)]
     pub fn create(self: &Arc<Self>, held: bool) -> io::Result<SpoolFile> {
         let file = match OpenOptions::new()
             .read(true)
@@ -101,6 +117,24 @@ impl Spool {
         Ok(SpoolFile { file: Arc::new(file), spool: self.clone(), len: 0, held })
     }
 
+    /// A file in the spool directory under a random name, deleted when its handle closes
+    /// (`FILE_FLAG_DELETE_ON_CLOSE`), opened by nobody else (share mode 0). Blocking.
+    #[cfg(windows)]
+    pub fn create(self: &Arc<Self>, held: bool) -> io::Result<SpoolFile> {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE};
+        let nonce = u128::from_ne_bytes(crate::winpipe::random_bytes::<16>()?);
+        let name = self.dir.join(format!(".spool-{}-{}-{nonce:032x}", std::process::id(), self.seq.fetch_add(1, Ordering::Relaxed)));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .attributes(FILE_ATTRIBUTE_TEMPORARY)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(&name)?;
+        Ok(SpoolFile { file: Arc::new(file), spool: self.clone(), len: 0, held })
+    }
+
     /// [`Spool::create`] on the blocking pool.
     pub async fn create_async(self: &Arc<Self>, held: bool) -> io::Result<SpoolFile> {
         let me = self.clone();
@@ -110,6 +144,54 @@ impl Spool {
     fn charge(&self, n: u64, held: bool) -> bool {
         let limit = if held { self.quota } else { self.quota - self.reserve };
         self.used.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |u| u.checked_add(n).filter(|&t| t <= limit)).is_ok()
+    }
+}
+
+/// `pread`/`pwrite` on Windows: positioned reads and writes (`seek_read`/`seek_write`; they move
+/// the file position, which nothing here uses).
+#[cfg(windows)]
+pub trait PositionedIo {
+    fn write_all_at(&self, buf: &[u8], off: u64) -> io::Result<()>;
+    /// One read; past the end it reads 0 (as `pread`), never an error.
+    fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<usize>;
+    fn read_exact_at(&self, buf: &mut [u8], off: u64) -> io::Result<()>;
+}
+
+#[cfg(windows)]
+impl PositionedIo for File {
+    fn write_all_at(&self, mut buf: &[u8], mut off: u64) -> io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            match self.seek_write(buf, off)? {
+                0 => return Err(io::ErrorKind::WriteZero.into()),
+                n => {
+                    buf = &buf[n..];
+                    off += n as u64;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<usize> {
+        use std::os::windows::fs::FileExt;
+        match self.seek_read(buf, off) {
+            Err(e) if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_HANDLE_EOF as i32) => Ok(0),
+            r => r,
+        }
+    }
+
+    fn read_exact_at(&self, mut buf: &mut [u8], mut off: u64) -> io::Result<()> {
+        while !buf.is_empty() {
+            match self.read_at(buf, off)? {
+                0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+                n => {
+                    buf = &mut buf[n..];
+                    off += n as u64;
+                }
+            }
+        }
+        Ok(())
     }
 }
 

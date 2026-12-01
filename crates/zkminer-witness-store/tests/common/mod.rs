@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -225,8 +226,104 @@ pub fn pin_file(root: &Path, r: &BundleRef) -> PathBuf {
     ))
 }
 
+#[cfg(unix)]
 pub fn make_writable(p: &Path) {
     fs::set_permissions(p, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+/// Clears the read-only attribute the store sets on published files (its 0444).
+#[cfg(windows)]
+pub fn make_writable(p: &Path) {
+    let mut perm = fs::metadata(p).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perm.set_readonly(false);
+    fs::set_permissions(p, perm).unwrap();
+}
+
+/// Plants a link at `link` naming `target` (which need not exist): a symlink on Unix. On Windows a
+/// symlink of the target's kind when the process may create one (developer mode or
+/// SeCreateSymbolicLinkPrivilege), otherwise a directory junction (a mount-point reparse point,
+/// which needs no privilege), even where a file belongs: either way a reparse point the store
+/// must never follow.
+pub fn plant_link(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let r = if target.is_file() {
+            std::os::windows::fs::symlink_file(target, link)
+        } else {
+            std::os::windows::fs::symlink_dir(target, link)
+        };
+        if r.is_err() {
+            plant_junction(target, link);
+        }
+    }
+}
+
+/// A directory junction at `link` to `target` (made absolute), through `cmd /c mklink /J`.
+#[cfg(windows)]
+pub fn plant_junction(target: &Path, link: &Path) {
+    let target = if target.is_absolute() { target.to_path_buf() } else { std::env::current_dir().unwrap().join(target) };
+    // `cmd` reads a `/` as a switch: rebuild both with `\`.
+    let (link, target): (PathBuf, PathBuf) = (link.components().collect(), target.components().collect());
+    let link = link.as_path();
+    let out = std::process::Command::new("cmd")
+        .arg("/c")
+        .arg("mklink")
+        .arg("/J")
+        .arg(link)
+        .arg(&target)
+        .output()
+        .expect("cmd");
+    assert!(out.status.success(), "mklink /J {} {}: {:?}", link.display(), target.display(), out);
+    assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+}
+
+/// Removes a link planted by [`plant_link`] (on Windows a junction or directory symlink is a
+/// directory entry).
+pub fn remove_link(link: &Path) {
+    #[cfg(unix)]
+    fs::remove_file(link).unwrap();
+    #[cfg(windows)]
+    fs::remove_file(link).or_else(|_| fs::remove_dir(link)).unwrap();
+}
+
+/// A path that does not exist, for a dangling link.
+pub fn nowhere() -> PathBuf {
+    #[cfg(unix)]
+    return PathBuf::from("/nonexistent-target");
+    #[cfg(windows)]
+    return target_tmp().join("nonexistent-target");
+}
+
+/// The (device, inode) identity of a file, to tell a hard link from a copy.
+#[cfg(unix)]
+pub fn file_identity(p: &Path) -> (u64, u128) {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(p).unwrap();
+    (m.dev(), u128::from(m.ino()))
+}
+
+/// The (volume serial, file index) identity of a file, to tell a hard link from a copy.
+#[cfg(windows)]
+pub fn file_identity(p: &Path) -> (u64, u128) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let f = fs::File::open(p).unwrap();
+    // SAFETY: plain old data filled by the call for a valid handle.
+    let mut bh: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    assert_ne!(unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut bh) }, 0);
+    (u64::from(bh.dwVolumeSerialNumber), (u128::from(bh.nFileIndexHigh) << 32) | u128::from(bh.nFileIndexLow))
+}
+
+/// Published files are read-only: mode 0444 on Unix, the read-only attribute on Windows.
+pub fn assert_published_mode(p: &Path) {
+    let perm = fs::metadata(p).unwrap().permissions();
+    #[cfg(unix)]
+    assert_eq!(perm.mode() & 0o777, 0o444, "{}", p.display());
+    #[cfg(windows)]
+    assert!(perm.readonly(), "{}", p.display());
 }
 
 pub fn tmp_entries(root: &Path) -> usize {

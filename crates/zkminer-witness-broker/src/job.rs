@@ -25,7 +25,10 @@ use std::sync::{Arc, Mutex};
 
 use alloy_primitives::{Address, B256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+#[cfg(windows)]
+use crate::winpipe::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use zkminer_witness::envelope::MethodSet;
@@ -216,10 +219,18 @@ pub(crate) fn register(
     sources: &[(B256, Vec<u8>)],
     budget: JobBudget,
     held_lock: bool,
-    sock: std::os::fd::OwnedFd,
+    #[cfg(unix)] sock: std::os::fd::OwnedFd,
+    #[cfg(windows)] sock: std::os::windows::io::OwnedHandle,
 ) -> ControlResponse {
+    #[cfg(unix)]
     use std::os::fd::AsFd;
+    #[cfg(unix)]
     if !crate::fdpass::is_unix_stream(sock.as_fd()) || crate::fdpass::set_nonblocking(&sock).is_err() {
+        return ControlResponse::Error { code: ControlErrorCode::Malformed };
+    }
+    // A pipe end from `crate::winpipe::pair` (the runner holds the other).
+    #[cfg(windows)]
+    if !crate::fdpass::is_pipe(std::os::windows::io::AsHandle::as_handle(&sock)) {
         return ControlResponse::Error { code: ControlErrorCode::Malformed };
     }
     let mut provisioned = Vec::with_capacity(sources.len());
@@ -229,7 +240,11 @@ pub(crate) fn register(
             None => return ControlResponse::Error { code: ControlErrorCode::NotProvisioned },
         }
     }
-    let stream = match tokio::net::UnixStream::from_std(std::os::unix::net::UnixStream::from(sock)) {
+    #[cfg(unix)]
+    let stream = tokio::net::UnixStream::from_std(std::os::unix::net::UnixStream::from(sock));
+    #[cfg(windows)]
+    let stream = crate::winpipe::Pipe::from_handle(sock);
+    let stream = match stream {
         Ok(s) => s,
         Err(_) => return ControlResponse::Error { code: ControlErrorCode::Internal },
     };
@@ -399,7 +414,12 @@ async fn write_result(wr: &mut OwnedWriteHalf, o: &Outcome) -> io::Result<()> {
     wr.flush().await
 }
 
-async fn run(b: Arc<Broker>, job: Arc<Job>, sock: tokio::net::UnixStream, mut cancel: watch::Receiver<bool>) {
+#[cfg(unix)]
+type Sock = tokio::net::UnixStream;
+#[cfg(windows)]
+type Sock = crate::winpipe::Pipe;
+
+async fn run(b: Arc<Broker>, job: Arc<Job>, sock: Sock, mut cancel: watch::Receiver<bool>) {
     let (mut rd, mut wr) = sock.into_split();
     let max = fetch_frame_max(job.budget.max_request_bytes);
     let partial = b.cfg.timeouts.partial_frame();

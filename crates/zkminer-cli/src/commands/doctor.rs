@@ -918,6 +918,10 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
         {
             report.say(level, "Low-integrity workers", detail);
         }
+        // Witness jobs: no cgroups to delegate on Windows; the sandbox the miner requires before it
+        // serves them is the AppContainer one, checked as the miner checks it.
+        let (level, detail) = witness_sandbox_verdict(config.witness.enabled);
+        report.say(level, "witness sandbox", detail);
     }
     if super::run::stop_request_path().exists() {
         report.say(
@@ -1157,6 +1161,51 @@ fn root_verdict(run: super::run::privilege::RootRun) -> (Level, String) {
              executor escape. Run the miner as an unprivileged user in the render and video groups \
              (contrib/zkminer.service); only the dashboard's GPU tuning needs root"
                 .to_string(),
+        ),
+    }
+}
+
+/// Windows: the witness sandbox self-test (`zkminer_witness_host::sandbox_check`: the probe in the
+/// builder runner's, the execute worker's and the broker's AppContainer and job object), which the
+/// miner requires before it serves witness jobs, in place of Linux's cgroup delegation. A failure
+/// fails only when `[witness] enabled` asks for serving.
+#[cfg(windows)]
+fn witness_sandbox_verdict(enabled: bool) -> (Level, String) {
+    use zkminer_witness_host::{paths, sandbox_check};
+    let failed = if enabled { Level::Fail } else { Level::Warn };
+    // Nothing to test: only a problem when witness jobs are to be served.
+    let absent = if enabled { Level::Fail } else { Level::Info };
+    let probe = match paths::binary(None, paths::PROBE_BINARY) {
+        Ok(p) if p.is_file() => p,
+        Ok(p) => {
+            return (
+                absent,
+                format!("{} is missing (it ships beside zkminer): the self-test cannot run", p.display()),
+            )
+        }
+        Err(e) => return (absent, format!("locating the probe: {e}")),
+    };
+    match sandbox_check::self_test(&probe) {
+        Ok(p) => (
+            Level::Pass,
+            format!(
+                "AppContainer self-test passed ({} checks in {} roles: no network, no user file, no \
+                 child process, the memory cap){}",
+                p.checks,
+                p.roles,
+                if enabled { "" } else { "; [witness] enabled is off" }
+            ),
+        ),
+        Err(e) => (
+            failed,
+            format!(
+                "AppContainer self-test failed: {e}{}",
+                if enabled {
+                    ": the miner serves no witness job"
+                } else {
+                    ""
+                }
+            ),
         ),
     }
 }

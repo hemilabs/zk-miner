@@ -42,6 +42,7 @@ async fn keys_never_reach_the_logs_even_at_trace() {
     for (n, k) in [("p.key", "PATHKEYSECRET123"), ("h.key", "HDRKEYSECRET456")] {
         let p = dir.path().join(n);
         std::fs::write(&p, k).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     }
     let e500 = TestServer::start(|_| TestResponse::status(500)).await;
