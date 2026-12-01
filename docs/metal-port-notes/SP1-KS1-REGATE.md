@@ -11,6 +11,11 @@ re-gate adds. No code, test or workflow file was changed, and nothing was pushed
 
 Scratch, tools and logs: `/Users/user/zkminer/scratch/sp1/W7/KS1R/` (`logs/<run>.{out,err,plain,samples,summary}`).
 
+**Round 2 (after IT1)**, at the end of this note, re-ran checks 2, 3, 4, 7a and 8. It used the server
+with IT1 (fork `a0350e139`) and zk-miner `ea6317cd` (ZS14), and added the idle check and a measured
+F1 margin. The sections from "What was gated" to "9. 24 GB tier" are round 1. The recommendation
+section ("Can KS1 turn on?") is updated for round 2.
+
 ## What was gated
 
 | Part | Version | Notes |
@@ -262,48 +267,59 @@ The simulation cannot reproduce three things a 24 GB Mac has:
 - its compressor behaviour;
 - its free + inactive under a desktop load.
 
-## Can KS1 turn on for 32 GB+ Macs? (owner decision; recommendation only)
+## Can KS1 turn on? (owner decision; recommendation only, updated after round 2)
 
-**Recommendation: not yet.** Keep `SP1_METAL_DEFAULT_ENABLED = false`. The reasons:
-1. **Decision 8 is not met.** IT1 (idle trim) is not merged. Without it, the idle SP1 server holds
-   about 10.35 GiB `phys_footprint` after a proof (W7 gate, E-W7-4). The re-gate was meant to run
-   with the trim (REPORT.md: the F1 margin with KS1 on is about 0.2 GiB without the trim, about
-   3.7 GiB with it; both are estimates).
-2. **Check 3 is incomplete.** The live coexistence test fails at a stale assertion, so phases C, A
-   and D were not exercised on the merged tip.
-3. **Check 5 was not run.** It is the only path that reaches the clean-level kill of a live worker
-   and its reclaim wait.
-4. **Check 7's 4 GiB guest has never run.** The ZS13b invariant ("server peak with the guest ≤
-   charge") is measured only with guests of about 50 MiB.
-5. **32 GB is unmeasured.** Every run here is a 36 GB Mac. A 32 GB Mac's 2^28 start (24.99 GiB
-   needed) and its claim margins have not been run.
+**KS1 stays OFF in code either way.** `SP1_METAL_DEFAULT_ENABLED = false` is unchanged, and nothing
+below changes it. This is a recommendation for the owner.
 
-What did pass on 36 GB is the core of F1 and G1:
-- SP1 keeps claiming: 87 measured jobs and 77 proofs over 30 minutes, with no refusal and no
-  eviction of the SP1 server by a measurement.
-- `zkminer benchmark` with both backends: three times rc 0, with no overlap of the two groups and
-  SP1 at 2^28.
-- The heavy-trace charge holds: ecdsa-verify peaked at 19.62 GiB against its 22.05 GiB charge.
+**Recommendation after round 2: yes for 36 GB and larger Macs, once the owner's check 5 (TUI `[b]`)
+passes. No for 32 GB and 24 GB Macs until a real Mac of that size passes.**
 
-**Suggested path to "yes" on 36 GB+ Macs:**
-1. Merge IT1 after its comment fix (`server.rs:78`).
-2. Fix the coexistence test's assertion.
-3. Re-run checks 2, 3, 4 and 8 on the server with IT1. About 45 minutes of GPU time with this
-   note's tools.
-4. Owner: run check 5 on a real TUI session.
-5. CI: build a large-memory guest so check 7 can run as written.
+Why 36 GB+ is ready on everything this Mac can run (details in "Round 2 (after IT1)" below):
+1. **Decision 8 is met.** IT1 is merged in the fork (`235303d6f`; fork tip `a0350e139` with O3G),
+   and round 2 ran on that server.
+2. **Check 3 now passes.** ZS14 fixed the stale assertion. Phases B, C and A pass on the merged tip.
+   Phase D (the pause and resume) has never run live on any round; a hog cannot set it up on a 36 GB
+   Mac (SP1-ZS14.md). Its rule is unit-tested.
+3. **Checks 2, 4, 7a and 8 pass again**, with the IT1 server and the zk-miner tip `ea6317cd`. Check 4
+   is inside ±5 % of 11.3 s (medians 11.31-11.34 s).
+4. **The F1 margin is large.** It was measured in round 2, not estimated: 13.9-14.1 GiB for a
+   measurement on a warm measure worker, and 10.4-10.6 GiB for the cold one that follows each proof.
+   REPORT.md estimated 0.2 GiB (3.7 GiB with the trim).
+5. **The idle server holds 5.27-5.28 GiB** once idle past `SP1_METAL_IDLE_TRIM_SECS`. That is below
+   the expected ~6.6 GiB.
 
-32 GB Macs need one owner run first (below).
+What still has to happen before the constant changes, and who does it:
+- **Owner: check 5** on a real `zkminer run` TUI session. It is the only path that reaches
+  `sp1_benchmark_clean_level`'s kill of a live worker and the reclaim wait after it. Round 2 could not
+  drive it (no chain). This is the one step left for 36 GB+.
+- **Code: an "on for 36 GB+ only" default needs a small item.** KS1 is one boolean today. Turning it on
+  for some Macs only needs a RAM-based default, for example "on when host RAM is at least 36 GB, unless
+  the env or config says otherwise". The 24 GB and 32 GB rule then stays off without any change on
+  those Macs. Linux and Windows do not read KS1.
+- **Check 7b (a GiB-sized guest) does not block 36 GB+.** The ZS13b charge adds the guest's own
+  measured memory, or 4 GiB when there is no measurement. A large guest is therefore charged more and
+  is proved at 2^27, or waits. It never runs at a charge that leaves out the guest. The live evidence
+  is still only for guests of about 50 MiB (ecdsa-verify: 19.49 GiB peak against a 22.05 GiB charge).
+  The CI guest stays an owner/CI item.
+- **32 GB: not yet.** No 32 GB Mac has run anything. A 32 GB Mac's 2^28 start needs 24.99 GiB, and its
+  claim margins are unmeasured. Owner step 2.
+- **24 GB: no** (decision 9). KS1 stays off on 24 GB Macs until a real 24 GB Mac passes the re-gate.
+  Round 1's simulation (check 9) is not a substitute. Owner step 1.
+- **Other Apple chips** (M1-M4, a plain M5, an M5 Pro): only an M5 Max has run. See SP1-ZS13.md's owner
+  steps.
+
+Round 1's recommendation was "not yet", for five reasons. Reasons 1 (IT1) and 2 (check 3) are now
+closed. Reason 3 (check 5) is open as an owner step. Reason 4 (check 7b) is open but does not block
+36 GB+, as explained above. Reason 5 (32 GB) is open as an owner step.
 
 ## Open issues
 
-- **IT1 not merged** (decision 8). Also from IT1: the 16 GiB-tier first-proof-after-trim cost
-  (+0.158 s against 0.1 s) and the `SP1_METAL_IDLE_TRIM_SECS=30` default. Both are owner decisions
-  (fork E-W7-6 (a)).
-- **Stale assertion** at `crates/zkminer-prover/tests/sp1_metal_coexistence_live.rs:218` since
-  ZS13b fix round 2 (check 3). Test-only.
-- **Check 4's expectation** should move from 12.0 s to the W7 figure of 11.3 s at 2^28. The runs
-  measured 11.31-11.33 s, outside ±5 % of 12.0 s on the fast side.
+- **Closed in round 2:** IT1 not merged (decision 8; merged at fork `235303d6f`). Still open from IT1:
+  the 16 GiB-tier first-proof-after-trim cost (+0.158 s against 0.1 s) and the
+  `SP1_METAL_IDLE_TRIM_SECS=30` default. Both are owner decisions (fork E-W7-6 (a)).
+- **Closed by ZS14:** the stale assertion at `sp1_metal_coexistence_live.rs:218` (check 3), and
+  check 4's expectation, which moved from 12.0 s to 11.3 s.
 - **`CPU_PROVER_BYTES`** (7.25 GiB) is still below the measured SP1 worker-group peak: 7.48-7.56 GiB
   in every run here (7.57 GiB in `c9-24gb-ecdsa-f27`). The group includes the prove worker's client,
   so the measure worker alone is not isolated. Still open from ZS13.
@@ -376,3 +392,250 @@ $S/tools/scan.sh <run>   # refusals, recycles, level, WARN/ERROR, panics, starva
 - **Disk:** 64 GiB free before and after. No build ran, so no target directory was created.
   `scratch/sp1/W7/KS1R` is 0.9 GB (the HOME clone and the logs). The HOME can be deleted after the
   owner's review; keep `logs/` and `tools/`.
+
+## Round 2 (after IT1)
+
+Round 2 re-ran checks 2, 3, 4, 7a and 8 on the server with IT1 (decision 8). It also ran the idle check
+and measured the F1 margin with KS1 on. The Mac was the same 36 GB M5 Max, and KS1 was forced on for
+each run only (`ZKMINER_SP1_METAL=1`). **KS1 stays OFF in code.** This section and the recommendation
+above are the only changes. No code, test or workflow file changed, and nothing was pushed.
+
+Scratch, tools and logs: `/Users/user/zkminer/scratch/sp1/W7/KS1R2/` (`logs/<run>.{out,err,samples,summary}`,
+`logs/<run>.idle{A,B}`, `logs/<run>.idleprobe`).
+
+### What was gated (round 2)
+
+| Part | Version | sha256 (`KS1R2/binaries.sha256`) |
+|---|---|---|
+| SP1 server | fork `zkminer/metal` at `a0350e139` (IT1 merged at `235303d6f`, O3G at `a0350e139`). `KS1R2/bin/server-it1`; `--capabilities`: `backend=metal`, `tier-settings=2^27,2^28,auto`, `commit=a0350e139e4d…` | `381be72b…` |
+| zk-miner | `sp1-metal-int` at `ea6317cd` (ZS14 merged). `zkminer`, `sp1_metal_claim_sim` and `sp1_metal_coexistence_live` were built in release from this tip (`CARGO_TARGET_DIR=<worktree>/target`) | `zkminer` `33bfcbda…`, claim sim `f552f7c4…`: both byte-identical to round 1, because ZS14 changed only a test and docs. Coexistence test `11437901…` (ZS14's fixed test) |
+| SP1 worker | unchanged from round 1. Every fork change from `85e6316e9` to `a0350e139` is under `sp1-gpu/` (the server), except one SDK test file | `25283b51…` |
+| RISC Zero worker | unchanged | `0d0ee0fc…` |
+
+- **The HOME** is an APFS clone of KS1R's, with the server replaced by `server-it1` in both
+  `provers/` and `~/.sp1/bin`.
+- **The tools** are KS1R's with their paths changed. `claim.sh` and `bench.sh` now also set
+  `GPU_RUN_SP1_CEILING=0`. This has no effect on the run, because `clean.sh` clears the environment.
+- **One new tool**, `tools/idle-probe.py`, for the idle check and the margin (below).
+
+**Conditions.**
+- Every GPU run used exclusive `gpu-run --huge --no-budget`, with memguard running and one heavy SP1
+  process at a time.
+- No other agent's GPU job, `rustc` or `sp1-gpu-server` ran during the runs.
+- Every run took the lock at once, with 27.6-31.4 GiB available.
+- The 1-minute load at the start of each run was 1.4-4.0. The exception was `c4-bench-3`, at 6.6: it
+  started right after `c4-bench-2` ended, and its figures match runs 1 and 2.
+
+### Results (round 2)
+
+| # | Check | Result |
+|---|---|---|
+| 2 | Claim sim UNCLAIMED=2 JOBS=3, default cap | **PASS** |
+| 3 | `sp1_metal_coexistence_live` (ZS14's fixed test), all phases | **PASS** for start, B, C, A and A2. D is **NOT EXERCISED**, as in every earlier run (SP1 did not pause under the hog). The test reports this and passes by design |
+| 4 | `zkminer benchmark` 3×: SP1 within ±5 % of 11.3 s, no overlap | **PASS.** SP1 medians 11.34 / 11.31 / 11.33 s (+0.1 to +0.4 %); 0 samples with both groups over 1 GiB |
+| 7a | ecdsa-verify at 2^28 within its charge | **PASS.** Server `metal-mem` lifetime max 19.49 GiB against the 22.05 GiB charge |
+| 8 | 30-minute soak proxy, 5 processes | **PASS.** 10 + 77 jobs, 77/77 proofs accepted, 0 refusals |
+| idle | SP1 server `phys_footprint` once idle past `SP1_METAL_IDLE_TRIM_SECS` (30 s), after each soak process | **5.27-5.28 GiB**, measured in 4 of the 5 processes. This is below the ~6.6 GiB expected; why is explained below |
+| F1 | F1 margin with KS1 on (REPORT.md) | **13.88 / 14.12 GiB** (warm measure worker). **10.43-10.63 GiB** (cold measure worker after a proof) |
+
+Checks 1, 5, 6, 7b and 9 were not re-run. Check 1 was round 1's, and only a test file changed since
+(ZS14 ran that test). Check 5 and check 9 need owner hardware or a live session. 7b has no guest.
+Check 6 was not asked for.
+
+#### Check 2: PASS (`logs/c2-claim-u2j3.*`)
+
+- **Result:** rc 0.
+- **Wall:** 126.3 s, of which about 50 s was the first version of the idle probe holding the test
+  process after its shutdown had started. That probe version was replaced (see the idle check). From
+  the first log line to the shutdown took 72.8 s.
+- **Level:** SP1 started "none -> 2^28" and stayed there.
+- **Measurement:** the programId was derived in 7.1 s. 5 jobs were measured: 1.0 s warm, and 6.2 s
+  cold after a proof.
+- **Charges:** every job's proof charge was 22.00-22.01 GiB (guests 32 KiB-7.5 MiB), admitted at the
+  level.
+- **Proofs:** 3 claimed (simulated) and proved in 15.8 / 15.9 / 16.1 s wall. The pinned v6.1.0
+  verifier accepted all 3, and all 9 negative controls reverted.
+- **No measurement refusal.** The only recycles were the proof recycling the idle measure worker
+  (ZS11, by design).
+- **The prewarm trim:** the prewarmed server trimmed itself 1.2 s after its probe key went
+  ("phys_footprint 8.70 -> 4.82 GiB"). The first proof's refill created 10 buffers (0.15 GiB).
+- **Peaks:**
+  - SP1 group 18.08 GiB;
+  - SP1 worker group 7.50 GiB;
+  - free + inactive low 12.67 GiB.
+- **memguard:** no action.
+
+#### Check 3: PASS for B, C and A; D not exercised (`logs/c3-coexist.*`)
+
+rc 0, 244.7 s.
+
+| Phase | What happened |
+|---|---|
+| Start | The SP1 group was prewarmed at 8.84 GiB after 13.9 s and held 4.84 GiB once settled (the IT1 trim) |
+| **B: PASS** | A hog of 18.92 GiB left 4.67 GiB available, and RISC Zero wanted 6.00 GiB. Without recycling the proof would be refused, and the claim gate admitted it. The idle SP1 worker was recycled (pid 84850 -> 0, group 0.00 GiB), and RISC Zero proved in 2.9 s |
+| **C: PASS** | The charge was `Sp1ProofCharge { want: 23622385664, at_2p27: Some(22011772928), guest: 65536 }`, and a fallback was expected. A 5.00 GiB hog left 23.96 GiB available. Without recycling the proof would be refused. The idle RISC Zero worker (2.28 GiB) was recycled (pid 84849 -> 0). SP1 proved in 22.1 s, with a 356-byte seal |
+| **A: PASS** | The SP1 warm-up during the RISC Zero proof (fib 1,500,000, 20.3 s) started no server. The SP1 group's maximum during the proof was 0.01 GiB. The worker logged "2^28 -> paused: 2^28 no longer fits" while RISC Zero held 12.20 GiB, then "SP1 server prewarm (after the RISC Zero work ended) not started: paused for memory" |
+| **A2: PASS** | 70 s after the RISC Zero proof, the SP1 group was prewarmed again at 4.84 GiB. Nothing was recycled |
+| **D: NOT EXERCISED** | With a 5.31 GiB hog, SP1 did not pause, so nothing was recycled. Same as ZS11, ZS13b and ZS14 (SP1-ZS14.md explains why a hog cannot set D up on 36 GB) |
+
+- **Peaks:**
+  - SP1 group 17.74 GiB;
+  - RISC Zero worker 12.21 GiB;
+  - `outside_sp1` 0.00 GiB.
+- **No panic.**
+- **The sampler's "both groups over 1 GiB" count does not apply here.** The test keeps an idle RISC
+  Zero worker (2.2 GiB) beside the SP1 group by design. The test's own phase assertions are the
+  check.
+
+#### Check 4: PASS
+
+| | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| Logs | `logs/c4-bench-1.*` | `logs/c4-bench-2.*` | `logs/c4-bench-3.*` |
+| rc, wall | 0, 399.6 s | 0, 405.8 s | 0, 398.8 s |
+| Rows | RISC Zero and SP1 | RISC Zero and SP1 | RISC Zero and SP1 |
+| SP1 level | 2^28 ("none -> 2^28") | 2^28 | 2^28 |
+| SP1 zkop-mix STARK, 3 scored | 11.44 / 11.34 / 11.32 s | 11.41 / 11.31 / 11.31 s | 11.40 / 11.33 / 11.32 s |
+| SP1 median (against 11.3 s) | **11.34 s** (+0.4 %; 4.41 M c/s) | **11.31 s** (+0.1 %; 4.42 M c/s) | **11.33 s** (+0.3 %; 4.41 M c/s) |
+| SP1 Groth16 wrap (chacha-mix, by difference) | 12.97 s | 13.21 s | 12.46 s |
+| RISC Zero zkop-mix | 67.88 s | 67.93 s | 68.11 s |
+| Score | 3.47 MzkOP/s | 3.48 MzkOP/s | 3.47 MzkOP/s |
+| Samples with both groups over 1 GiB | **0** of 767 | **0** of 779 | **0** of 765 |
+| RISC Zero over 1 GiB / SP1 over 1 GiB | t 1.1-258.1 / 262.9-396.2 s | 0.5-256.9 / 262.1-394.9 s | 0.5-257.3 / 262.6-395.1 s |
+| SP1 group peak; server `metal-mem` lifetime max | 21.17; 21.22 GiB | 21.21; 21.22 GiB | 21.21; 21.23 GiB |
+| Pause, memguard | none, none | none, none | none, none |
+
+- The band is 10.74-11.87 s, and every median is inside it.
+- The order of events is the same as in round 1. The prewarmed server is recycled by
+  `metal_benchmark_alone` before the RISC Zero benchmark. RISC Zero then runs alone, and SP1 respawns
+  with no inherited level and starts 2^28.
+- **Pre-existing:** the `sp1-server-prewarm` panic after the respawn (`builder.rs:117`) happened in
+  runs 1 and 2. The rows are unaffected, as in round 1.
+
+#### Check 7a: PASS (`logs/c7-ecdsa-j1.*`)
+
+- **Result:** rc 0, 38.1 s.
+- **Measurement:** 15,266,346 cycles, guest peak 51,150,896 bytes.
+- **Charge:** **22.05 GiB**, admitted at the level (2^27's would have been 20.55 GiB).
+- **Proof:** proved at 2^28 in 24.7 s wall (22.9 s in the worker). The verifier accepted it, and the
+  3 negative controls reverted.
+- **Memory:** server `metal-mem` lifetime max **19.49 GiB**; sampled SP1 group peak 19.35 GiB. Both
+  are within the charge, with 2.56 GiB to spare (round 1: 19.62 GiB).
+- **memguard paused the server for 5 s** ("fast wired growth", 08:35:39-08:35:44 local), as in every
+  ecdsa-verify run at 2^28. This was memguard's only action in round 2.
+
+#### Check 8: PASS (proxy; `logs/c8-soak-{1..5}.*`)
+
+| Run | Jobs (unclaimed + proved) | Wall (with probe holds) | Proof wall, other jobs | Worker proof time | Refusals | SP1 group peak | SP1 worker group peak | free + inactive low |
+|---|---|---|---|---|---|---|---|---|
+| `c8-soak-1` | 2 + 16 | 426.1 s | 15.6-16.8 s | 14.1-15.7 s | 0 | 19.68 GiB | 7.50 GiB | 12.90 GiB |
+| `c8-soak-2` | 2 + 17 | 452.5 s | 15.6-17.4 s | 14.2-15.5 s | 0 | 19.22 GiB | 7.50 GiB | 12.91 GiB |
+| `c8-soak-3` | 2 + 17 | 451.7 s | 15.6-25.2 s | 14.2-15.3 s | 0 | 19.12 GiB | 7.53 GiB | 12.99 GiB |
+| `c8-soak-4` | 2 + 17 | 492.6 s | 15.6-19.5 s | 14.3-15.2 s | 0 | 19.30 GiB | 7.50 GiB | 12.89 GiB |
+| `c8-soak-5` | 2 + 10 | 325.8 s | 15.6-17.4 s | 14.3-15.2 s | 0 | 18.49 GiB | 7.52 GiB | 12.97 GiB |
+| **Total** | **10 + 77** | **2148.7 s** | | **sum 1124 s** | **0** | | | |
+
+- **Accepted:** 77/77 proofs by the pinned verifier, and all 231 negative controls reverted.
+- **Level:** every process started "none -> 2^28" and stayed there, with no pause and no panic.
+- **memguard:** no action.
+- **The probe holds.** The idle probe held the test process for 40-90 s in each process (below), so
+  the wall column includes about 320 s of holds. Without them the five processes took about 30.5
+  minutes, the same as round 1.
+- **The last proof's wall time** in runs 2-5 includes a probe hold (57.1-67.0 s), so the "other jobs"
+  column leaves it out. The worker's own time for that proof is within the range shown.
+- **Limits, as in round 1:** the starvation WARN lives in `zkminer run`'s loop, which the claim sim
+  does not run. There were no refusals, so it could not have fired.
+
+#### The idle check and the F1 margin
+
+**How they were measured (`tools/idle-probe.py`).** The claim sim ends with `shutdown_all` right after
+its last proof, so the server is never idle for 30 s on its own. The probe therefore pauses the test
+process (the dispatcher) with SIGSTOP while its workers and the SP1 server keep running. Nothing is
+sent to them while it is paused, and a SIGCONT lets the run finish normally. During each hold the
+probe samples, every 1 s:
+- `phys_footprint` of every process in the test's process tree;
+- free + inactive + speculative from `vm_stat`.
+
+There are two holds:
+- **Stop A**, 40 s. It starts at the last job's measurement: the measure worker's "Execute … cycles
+  in" line, about 0.9 s before the proof recycles that worker. At that point the measure worker is
+  warm (its CPU prover is loaded), the SP1 server has been idle since the previous proof, and the RISC
+  Zero worker is idle. This is the state REPORT.md's F1 margin describes.
+- **Stop B**, 50 s. It starts at the last "Proof complete on sp1:metal:0". At that point the SP1
+  server is idle with its key held, the measure worker is cold (the proof recycled it), and the RISC
+  Zero worker is idle.
+
+The server's own log confirms each trim:
+"metal-idle-trim: after 30.1-30.2 s idle, 1 key(s) held; … phys_footprint 5.27 -> 5.27 GiB" (or
+5.28 -> 5.28).
+
+| Process | Stop | SP1 server `phys_footprint` (last 5 s) | SP1 workers | RISC Zero workers | free + inactive (last 5 s) |
+|---|---|---|---|---|---|
+| `c8-soak-1` | none | **not measured**: the first probe version missed the 0.44 s window between the last proof and the shutdown | | | |
+| `c8-soak-2` | B | **5.27 GiB** | 0.04 GiB | 2.21 GiB | 24.73 GiB |
+| `c8-soak-3` | A* | **5.27 GiB** | 0.05 GiB | 2.22 GiB | 24.66 GiB |
+| `c8-soak-4` | A | **5.28 GiB** | 7.16 GiB (measure worker warm) | 2.22 GiB | **20.88 GiB** |
+| `c8-soak-4` | B | **5.28 GiB** | 0.04 GiB | 2.22 GiB | 24.68 GiB |
+| `c8-soak-5` | A | **5.28 GiB** | 7.17 GiB (measure worker warm) | 2.24 GiB | **21.12 GiB** |
+| `c8-soak-5` | B | **5.28 GiB** | 0.04 GiB | 2.24 GiB | 24.88 GiB |
+
+\* In `c8-soak-3` the probe's stop A still fired on the claim-gate line, which turned out to be after
+the recycle had begun. The measure worker was already gone, so that row is an idle reading, not a
+margin reading. Stop B did not fire because of a counting bug. Both were fixed before `c8-soak-4`.
+
+**Why 5.27 GiB and not ~6.6 GiB.**
+- IT1's ~6.6 GiB at 2^28 (fork IT1.md §3) is an idle server after **compressed** proofs (the V8
+  bench).
+- On the claim path every proof ends with the Groth16 wrap. After the wrap the server already
+  releases its device caches, so it holds about 5.3 GiB the moment the proof ends: "metal-mem: proof
+  Groth16 …; phys_footprint 5.26-5.29 GiB".
+- The 30 s trim then releases 0.00 GiB. The round 1 soak logs (no IT1) show the same post-wrap figure,
+  5.23-5.55 GiB.
+- So on the claim path IT1's effect is the **prewarm** trim. The prewarmed server, which holds no
+  key, goes from 8.70-8.81 GiB to 4.81-4.82 GiB 1.1-1.2 s after its probe key is destroyed (every
+  run). Before IT1 it held about 8.8 GiB until the first proof.
+- The 10.35 GiB idle figure that REPORT.md's 0.2 GiB margin estimate started from was never the claim
+  path's idle state.
+
+**The F1 margin with KS1 on.**
+- **REPORT.md's definition:** free + inactive in the state above, less what a measurement with the
+  CPU prover already loaded needs. That need is 7 GiB: the 4 GiB Mac measurement cap plus the 3 GiB
+  host reserve (`DEFAULT_HOST_RESERVE_BYTES`).
+- **Warm measure worker (stop A):** 20.88 − 7.00 = **13.88 GiB** (`c8-soak-4`) and 21.12 − 7.00 =
+  **14.12 GiB** (`c8-soak-5`). REPORT.md had estimated about 0.2 GiB without the trim and about
+  3.7 GiB with it.
+- **Cold measure worker (stop B), the state every proof leaves:** the next measurement's charge is
+  14.25 GiB (4 GiB cap + 7.25 GiB CPU prover + 3 GiB reserve). Against it, 24.68 − 14.25 =
+  **10.43 GiB**, 24.73 − 14.25 = **10.48 GiB**, and 24.88 − 14.25 = **10.63 GiB**.
+- **Limits.** This is a quiet 36 GB Mac with no desktop load: free + inactive is 31.4 GiB with
+  nothing running. A user's apps come off these margins one for one. The margins are not measured on
+  32 GB or 24 GB.
+
+### Linux, Windows, CI, disk (round 2)
+
+- **Code:** none changed. This section and the recommendation update are the only edits, so Linux and
+  Windows behaviour is untouched. The SP1 fork was not edited.
+- **CI:** `.github/workflows` is untouched, so the TEMPORARY CI skip lines are as they were.
+- **Disk:** 63 GiB free before the build and after the runs. The build reused the worktree's
+  `target/`, and no new target directory was created.
+- **Cleanup:** the round 2 HOME clone (`KS1R2/home`, 0.9 GB) is deleted after this note. `logs/`,
+  `tools/`, `bin/` and `binaries.sha256` are kept.
+
+### How to rerun (round 2)
+
+```bash
+S=/Users/user/zkminer/scratch/sp1/W7/KS1R2; W=/Users/user/zkminer/zk-miner-wt-sp1
+source /Users/user/zkminer/env.sh; cd $W; export CARGO_TARGET_DIR=$W/target
+cargo build --offline --locked --release -p zkminer-cli --bin zkminer
+cargo test --offline --locked --release -p zkminer-cli --test sp1_metal_claim_sim --no-run
+cargo test --offline --locked --release -p zkminer-prover --test sp1_metal_coexistence_live --no-run
+# HOME: cp -c -R ../KS1R/home $S/home; server-it1 over home/.zkminer/provers and home/.sp1/bin
+$S/tools/claim.sh c2-claim-u2j3 ZKMINER_TEST_SP1_UNCLAIMED=2 ZKMINER_TEST_SP1_JOBS=3
+$S/tools/coexist.sh c3-coexist
+$S/tools/bench.sh c4-bench-1      # x3; python3 -I $S/tools/overlap.py $S/logs/c4-bench-1.samples
+$S/tools/claim.sh c7-ecdsa-j1 ZKMINER_TEST_SP1_GUEST=ecdsa-verify ZKMINER_TEST_SP1_FIB_N=10 ZKMINER_TEST_SP1_JOBS=1
+# soak with the idle probe: args = prefix, last job index, hold B, hold A, measurements (UNCLAIMED + JOBS)
+python3 -I $S/tools/idle-probe.py $S/logs/c8-soak-4 16 50 40 19 > $S/logs/c8-soak-4.idleprobe &
+$S/tools/claim.sh c8-soak-4 ZKMINER_TEST_SP1_UNCLAIMED=2 ZKMINER_TEST_SP1_JOBS=17
+$S/tools/scan.sh <run>
+```
