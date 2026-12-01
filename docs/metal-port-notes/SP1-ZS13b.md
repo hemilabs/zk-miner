@@ -400,3 +400,12 @@ $S/tools/coexist.sh f1-coexist-3
 - **This worktree's `target/` (13 GB) is deleted at merge.**
 - `scratch/sp1/W7/ZS13b` holds 0.9 GB (the HOME clone and the logs). The HOME can be deleted after
   the gate; keep `logs/` and `tools/`.
+
+## Owner acceptance (2026-12-01)
+
+The owner accepted both items flagged "to accept explicitly at merge":
+- `sp1_concurrent_capacity`, `make_room_for_paused_sp1` and `reclaim_for_paused_sp1` keep the
+  table figure without the guest. Each proof's own charge includes the guest, so the worst case is
+  an extra wait, not an overshoot.
+- The 2^27 fallback on a 36 GB Mac can pass its 20.50 GiB charge by about 0.4 GiB (20.89 GiB
+  measured, the Groth16 helper's heap), inside the 3 GiB reserve. The tier table is not changed.
