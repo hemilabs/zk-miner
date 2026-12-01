@@ -39,6 +39,11 @@ const SP1: &str = "sp1:metal:0";
 /// runs and review r2's); 64 KiB is a typical value, and the charge difference across that range
 /// (under 0.01 GiB) does not change what the phase tests.
 const SP1_FIB_GUEST_PEAK: u64 = 64 << 10;
+/// An SP1 group holding more than this has a prewarmed server. The server's idle trim (IT1)
+/// releases an idle server's trace buffers: one with no proving key held is trimmed to about
+/// 4.8 GiB a second after it goes idle (8.8 GiB before), while a server still starting holds well
+/// under 2 GiB (phase A).
+const PREWARMED_BYTES: u64 = 4 << 30;
 
 fn gib(b: u64) -> String {
     format!("{:.2} GiB", b as f64 / GIB)
@@ -134,10 +139,25 @@ fn risc0_and_sp1_never_both_hold_the_unified_memory() {
     let budget = Some(Duration::from_secs(600));
     let small = 100u32.to_le_bytes();
 
+    // IT1: an idle server trims itself soon after it goes idle. Wait until the SP1 group stops
+    // shrinking (at most 60 s), so that a phase sizes its hog from what the group holds once
+    // settled.
+    let settle_sp1 = || {
+        let settle = Instant::now();
+        loop {
+            let before = sp1_held();
+            std::thread::sleep(Duration::from_secs(5));
+            if before.saturating_sub(sp1_held()) < 256 << 20
+                || settle.elapsed() > Duration::from_secs(60)
+            {
+                break;
+            }
+        }
+    };
     // The SP1 worker prewarms its server after the handshake: wait for it.
     let wait_prewarmed = |what: &str| {
         let t = Instant::now();
-        while !(sp1_held() > 6 << 30 && !starting.exists()) {
+        while !(sp1_held() > PREWARMED_BYTES && !starting.exists()) {
             assert!(
                 t.elapsed() < Duration::from_secs(120),
                 "{what}: no prewarmed SP1 server after 120 s (holds {})",
@@ -145,10 +165,13 @@ fn risc0_and_sp1_never_both_hold_the_unified_memory() {
             );
             std::thread::sleep(Duration::from_millis(250));
         }
+        let prewarmed = sp1_held();
+        settle_sp1();
         eprintln!(
-            "RESULT {what}: SP1 group prewarmed, {} after {:.1}s",
-            gib(sp1_held()),
-            t.elapsed().as_secs_f64()
+            "RESULT {what}: SP1 group prewarmed, {} after {:.1}s; {} once settled",
+            gib(prewarmed),
+            t.elapsed().as_secs_f64(),
+            gib(sp1_held())
         );
     };
     wait_prewarmed("start");
@@ -213,9 +236,46 @@ fn risc0_and_sp1_never_both_hold_the_unified_memory() {
     std::thread::sleep(Duration::from_secs(3));
     let risc0_held = pool.current_host_bytes_for_slot(RISC0).unwrap_or(0);
     // ZS13b: the charge the proof is admitted at, with the guest's measurement as a claim has it.
-    // The SP1 worker is down after B, so its level is unknown and there is no 2^27 fallback.
+    // B recycled the SP1 worker, so its level record is normally gone. Since ZS13b fix round 2 a
+    // worker with no live record may start 2^28 on a working set of at least 24 GiB, as may one
+    // whose record says 2^28 (`sp1_metal_may_fall_back`): the proof is charged 2^28's figure
+    // first, with 2^27's below it as the fallback. An operator's forced setting, a smaller working
+    // set, or a live 2^27 or paused record has no fallback.
     let charge = pool.sp1_proof_charge(SP1_FIB_GUEST_PEAK);
-    assert_eq!(charge.at_2p27, None, "{charge:?}");
+    let may_fall_back = {
+        use zkminer_prover::sp1_metal_adapt::Level;
+        use zkminer_prover::sp1_metal_sizing::{self as sizing, Setting};
+        let forced =
+            Setting::from_operator(std::env::var(sizing::TIER_SETTINGS_ENV).ok().as_deref())
+                .ok()
+                .flatten();
+        let [primary, alias] = sizing::MAX_WORKING_SET_ENVS.map(|v| std::env::var(v).ok());
+        let working_set = pool.vram_bytes_for_slot(SP1).map(|recommended| {
+            sizing::working_set_budget(recommended, primary.as_deref(), alias.as_deref())
+        });
+        let level = zkminer_prover::sp1_metal_state::record_in(&state, coexist::now_unix())
+            .map(|r| r.level);
+        // `None`: the slot's working set is not known here (the dispatcher then derives it from
+        // the Mac's RAM), so whether it allows 2^28 is not checked.
+        match (forced, level) {
+            (Some(_), _) => Some(false),
+            (None, Some(Level::Run(Setting::Pow28))) => Some(true),
+            (None, Some(Level::Run(Setting::Pow27) | Level::Paused)) => Some(false),
+            (None, None) => working_set.map(|w| w >= sizing::WORKING_SET_2P28_MIN_BYTES),
+        }
+    };
+    eprintln!(
+        "RESULT C: charge {charge:?}; a 2^27 fallback expected: {}",
+        may_fall_back.map_or("not known".to_string(), |b| b.to_string())
+    );
+    assert_eq!(charge.guest, SP1_FIB_GUEST_PEAK, "{charge:?}");
+    if let Some(expected) = may_fall_back {
+        assert_eq!(charge.at_2p27.is_some(), expected, "{charge:?}");
+    }
+    assert!(
+        charge.at_2p27.is_none_or(|f| f < charge.want),
+        "the 2^27 fallback is not below the charge: {charge:?}"
+    );
     let sp1_want = charge.want;
     let avail = memory::mem_available_bytes().unwrap();
     let sp1_resident = pool.current_host_bytes_for_slot(SP1).unwrap_or(0);
@@ -369,7 +429,7 @@ fn risc0_and_sp1_never_both_hold_the_unified_memory() {
     let t = Instant::now();
     let mut seen = false;
     while !seen && t.elapsed() < Duration::from_secs(30) {
-        seen = starting.exists() || sp1_held() >= 6 << 30;
+        seen = starting.exists() || sp1_held() >= PREWARMED_BYTES;
         std::thread::sleep(Duration::from_millis(10));
     }
     eprintln!(
@@ -387,7 +447,9 @@ fn risc0_and_sp1_never_both_hold_the_unified_memory() {
     // claim loop does, every 5 s, while SP1 jobs wait).
     let t = Instant::now();
     let mut reclaimed = None;
-    while !(sp1_held() > 6 << 30 && !starting.exists()) && t.elapsed() < Duration::from_secs(150) {
+    while !(sp1_held() > PREWARMED_BYTES && !starting.exists())
+        && t.elapsed() < Duration::from_secs(150)
+    {
         if reclaimed.is_none() {
             reclaimed = pool.make_room_for_paused_sp1();
             if let Some(done) = &reclaimed {
@@ -401,7 +463,7 @@ fn risc0_and_sp1_never_both_hold_the_unified_memory() {
          recycled for the paused SP1: {}; RISC Zero worker holds {}; {} available",
         a_end.elapsed().as_secs_f64(),
         gib(sp1_held()),
-        sp1_held() > 6 << 30,
+        sp1_held() > PREWARMED_BYTES,
         reclaimed.is_some(),
         gib(pool.current_host_bytes_for_slot(RISC0).unwrap_or(0)),
         gib(memory::mem_available_bytes().unwrap_or(0))
@@ -410,7 +472,8 @@ fn risc0_and_sp1_never_both_hold_the_unified_memory() {
     // --- D. A pause that only idle RISC Zero memory keeps is ended by the claim gate's recycle --
     // A hog leaves the SP1 server too little (it pauses and ends its server), but less short than
     // the idle RISC Zero worker holds; the claim gate's call (every 5 s here) recycles that worker
-    // once the pause has lasted 60 s.
+    // once the pause has lasted 60 s. A2 may have seen the new server before its idle trim.
+    settle_sp1();
     let r0_held = pool.current_host_bytes_for_slot(RISC0).unwrap_or(0);
     let held_d = sp1_held();
     // 2^27's table figure at this budget (20.25 GiB + the worker's 0.25), the 3 GiB reserve and the
@@ -420,18 +483,29 @@ fn risc0_and_sp1_never_both_hold_the_unified_memory() {
     // The worker reads free + inactive (Mach), the dispatcher free + file-backed + purgeable: the
     // hog must make the first too short for 2^27 (23.47 GiB with the own server counted) and keep
     // the second within what the RISC Zero worker gives back.
-    let sysctl = |n: &str| -> u64 {
-        let o = std::process::Command::new("sysctl")
-            .args(["-n", n])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&o.stdout)
-            .trim()
-            .parse()
-            .unwrap_or(0)
+    // ZS14: from `vm_stat` (its page size and its free and inactive counts). The earlier
+    // `sysctl vm.page_inactive_count` does not exist on macOS, so this figure was free memory
+    // alone, several GiB under the worker's. Even sized from the right figure, the hog rarely
+    // pauses SP1 on a 36 GB Mac: macOS refills free + inactive under it by compressing other
+    // pages (about 3 GiB within 20 s in ZS14's runs) while the dispatcher's figure stays down, so
+    // a hog big enough to pause SP1 leaves the RISC Zero worker's memory too little to end it.
+    let fi = {
+        let o = std::process::Command::new("vm_stat").output().unwrap();
+        let text = String::from_utf8_lossy(&o.stdout);
+        let page: u64 = text
+            .split("page size of ")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(16384);
+        let count = |name: &str| -> u64 {
+            text.lines()
+                .find_map(|l| l.strip_prefix(name))
+                .and_then(|r| r.trim().trim_end_matches('.').parse().ok())
+                .unwrap_or(0)
+        };
+        (count("Pages free:") + count("Pages inactive:")) * page
     };
-    let page = sysctl("vm.pagesize");
-    let fi = (sysctl("vm.page_free_count") + sysctl("vm.page_inactive_count")) * page;
     let pause_hog = (fi + held_d).saturating_sub(90 << 28); // 22.5 GiB usable for the worker
     let short_hog = (avail + held_d).saturating_sub(need.saturating_sub(r0_held / 2));
     let hog_bytes = pause_hog.max(short_hog);
@@ -475,7 +549,9 @@ fn risc0_and_sp1_never_both_hold_the_unified_memory() {
         // Whether the pause then ends (2^27 fitting with the margin for 60 s, by the worker's own
         // figure) is reported, not required: the two figures differ by a GiB or two.
         let t = Instant::now();
-        while reclaimed.is_some() && t.elapsed() < Duration::from_secs(100) && sp1_held() < 6 << 30
+        while reclaimed.is_some()
+            && t.elapsed() < Duration::from_secs(100)
+            && sp1_held() < PREWARMED_BYTES
         {
             std::thread::sleep(Duration::from_secs(5));
         }
@@ -483,7 +559,7 @@ fn risc0_and_sp1_never_both_hold_the_unified_memory() {
             "RESULT D: {:.0}s later the SP1 group holds {} (resumed: {})",
             t.elapsed().as_secs_f64(),
             gib(sp1_held()),
-            sp1_held() >= 6 << 30
+            sp1_held() >= PREWARMED_BYTES
         );
         drop(hog_d);
         // The hog cannot always be sized to pause SP1 and leave the RISC Zero worker's memory

@@ -227,11 +227,11 @@ on. RISC Zero on Metal is not affected by the switch. The first of these that is
   4 s once macOS has cached them.
 - **Speed and memory, measured on an M5 Max (36 GB).** `zkminer benchmark` with SP1 and RISC Zero
   both installed and SP1 switched on, on an idle Mac, with the SP1 server of `zkminer/metal` at
-  `acde45312` (its allocator arena is on by default on 32 GB+ Macs): each backend benchmarked
+  `f76993bf8` (its allocator arena is on by default on 32 GB+ Macs): each backend benchmarked
   alone, the worker chose `2^28` and proved the `zkop-mix` program (50 M cycles) compressed in
-  12.0 s (12.00, 12.00 and 12.05 s, the medians of three benchmark runs; 4.15-4.17 M cycles/s).
-  The Groth16 wrap added 13.4-14.1 s in those runs; with other work running on the Mac one run
-  measured 18.7 s, so expect more on a busy Mac. The server and its CPU Groth16 helper reached
+  11.3 s (11.33, 11.31 and 11.33 s, the medians of three benchmark runs; 4.41-4.42 M cycles/s).
+  The Groth16 wrap added 13.0-13.9 s in those runs; with other work running on the Mac an earlier
+  run measured 18.7 s, so expect more on a busy Mac. The server and its CPU Groth16 helper reached
   21.1-21.2 GiB together. With the
   smaller `2^27` settings (the 24 GB tier's, a 16 GiB GPU budget), the fork's own test of the
   worker's benchmark measured 23.5 s (2.1 M cycles/s). There a Groth16 proof of a small program

@@ -223,6 +223,11 @@ both runs (12.05 s in fix round 1's run). The kit README's SP1 speed bullet now 
 21.1-21.2 GiB), and it gains one sentence on the 4 GiB Mac measurement limit. That
 recheck was ZS10's hand-off. The W4b gate note keeps its 18.52 s as history.
 
+**Superseded (ZS14, 2026-12-01).** Check 4's SP1 expectation is now **11.3 s at 2^28** (±5 %), the
+W7 gate's figure for the W7 server (11.300 s, fork PLAN E-W7-3). The KS1 re-gate measured medians of
+11.31-11.33 s, which sat outside ±5 % of 12.0 s on the fast side (SP1-KS1-REGATE.md, check 4). The
+12.0 s figures in this note stay as the record of what was measured here (SP1-ZS14.md).
+
 | # | Check | Status in this item |
 |---|---|---|
 | 1 | Unit tests | **Ran**: all listed above pass |
