@@ -996,6 +996,30 @@ mod stop_ladder_tests {
     use super::*;
     use zkminer_tui::state::StopMode;
 
+    /// A drain on testnet found a witness job whose claim was sent a second before the stop and not
+    /// confirmed yet: no claimed row, so "a lock nothing is working on". It went straight to the
+    /// abandon step, whose release could not go before the claim mined, and the miner exited
+    /// holding the lock. A lock a witness task owns is now never idle: the drain waits for its
+    /// claim and its proof as for an inline one.
+    #[test]
+    fn a_lock_a_witness_task_drives_is_not_idle_in_the_drain() {
+        let (claiming, proving_inline, kept) = (B256::repeat_byte(1), B256::repeat_byte(2), B256::repeat_byte(3));
+        let idle = idle_locks([claiming, proving_inline, kept], |id| id == proving_inline, |id| id == claiming);
+        assert_eq!(idle, std::collections::HashSet::from([kept]));
+        // With no witness runtime, the rule is the old one.
+        let idle = idle_locks([claiming, proving_inline, kept], |id| id == proving_inline, |_| false);
+        assert_eq!(idle, std::collections::HashSet::from([claiming, kept]));
+        // And the drain reads it through the witness runtime, not the kept list alone.
+        // (The needle is the drain's two consecutive lines, which this test never spells out whole.)
+        let src = include_str!("run.rs");
+        let needle = [
+            "|id| s.active_jobs.iter().any(|j| j.info.job_id == id),",
+            "|id| witness_rt.as_ref().is_some_and(|w| w.owns(id)),",
+        ]
+        .join("\n                ");
+        assert!(src.contains(&needle));
+    }
+
     /// The only test touching the ladder's process-wide phase: stop requests move it forward only,
     /// a keep-locks request cannot switch off an abandon, an abandon after a keep-locks stop
     /// committed is refused rather than announced and skipped, and a keep-locks stop holds every
@@ -1086,6 +1110,19 @@ fn watch_only() -> bool {
 /// claim, with its journal written beside the file (`JobJournal::write_aside`). Set once, before
 /// the brain starts.
 static HELD_LOCKS_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The drain's locks that nothing works on: of the `kept` locks, those with no claimed row
+/// (`has_row`) and no witness task driving them (`witness_owns`). A drain cannot finish these, so
+/// once they are all that is left it goes to the abandon step's re-check at once.
+fn idle_locks(
+    kept: impl IntoIterator<Item = B256>,
+    has_row: impl Fn(B256) -> bool,
+    witness_owns: impl Fn(B256) -> bool,
+) -> std::collections::HashSet<B256> {
+    kept.into_iter()
+        .filter(|id| !has_row(*id) && !witness_owns(*id))
+        .collect()
+}
 
 fn held_locks_only() -> bool {
     HELD_LOCKS_ONLY.load(std::sync::atomic::Ordering::SeqCst)
@@ -5382,13 +5419,17 @@ pub async fn run(
         // Locks held that nothing works on (`MinerState::kept_locks` without a claimed row): a drain
         // cannot finish them, so once only they are left it waited out its whole budget for
         // nothing. They go to the abandon step's re-check at once instead, as at the timeout.
+        // A witness task works on its lock without a claimed row until its claim's receipt is in
+        // (the claim is sent, and the drain must wait for it and then for its proof, as for an
+        // inline claim in flight): a lock a witness task owns is never idle. Read here, not from
+        // the kept list, which the brain refreshes a tick late.
         let idle_held: std::collections::HashSet<B256> = {
             let s = state.read().await;
-            s.kept_locks
-                .iter()
-                .map(|j| j.info.job_id)
-                .filter(|id| !s.active_jobs.iter().any(|j| j.info.job_id == *id))
-                .collect()
+            idle_locks(
+                s.kept_locks.iter().map(|j| j.info.job_id),
+                |id| s.active_jobs.iter().any(|j| j.info.job_id == id),
+                |id| witness_rt.as_ref().is_some_and(|w| w.owns(id)),
+            )
         };
         let now_s = zkminer_chain::client::chain_now();
         // "Already past" decisions use the LOWER estimate, and only ABANDON can re-read the live

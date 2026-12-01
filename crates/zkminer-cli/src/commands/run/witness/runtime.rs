@@ -150,6 +150,11 @@ const MAX_CONCURRENT_CLASSIFICATIONS: usize = 4;
 /// A classification that failed is tried again after this long (the job stays off the inline path
 /// meanwhile: the inline path could not read its descriptor either).
 const CLASSIFY_RETRY: Duration = Duration::from_secs(30);
+
+/// How soon a job ready to claim but waiting for its collateral room ([`CapWait`]) is looked at
+/// again: often enough to take the room its reservation keeps once the held locks settle, well
+/// inside the reservation's lifetime (`run::collateral::RESERVATION_TTL`), which each retry renews.
+const CAP_WAIT_RETRY_SECS: u64 = 10;
 /// Bound on one descriptor or ELF fetch before a simulation.
 const FETCH_BUDGET: Duration = Duration::from_secs(120);
 /// risc0's default keccak po2, used unless `RISC0_KECCAK_PO2` says otherwise (the workers read the
@@ -451,6 +456,13 @@ impl WitnessPlan {
             host_max_guest_cycles_over(&self.cards, self.margin, proving_timeout_secs)
         }
     }
+}
+
+/// The claim gate's answer for a job that passed every gate but the collateral room its claim
+/// needs, which locks held here take for now: what it would lock, and why it does not fit yet.
+struct CapWait {
+    exposure: run::collateral::Exposure,
+    why: String,
 }
 
 /// What the claim gate established.
@@ -1690,6 +1702,22 @@ impl WitnessRuntime {
     /// Persists a skip verdict under its retry class (§15.2, §16) and counts a final one against the
     /// caller when the reason blames the caller.
     async fn record_verdict(&self, jid: B256, caller: Address, reason: SkipReason, detail: &str) {
+        // A job judged for any other reason no longer waits for room: its reservation goes.
+        run::collateral::unreserve(jid);
+        self.record_verdict_with(jid, caller, reason, detail, None).await;
+    }
+
+    /// `jid` passed every gate but the collateral room its claim needs, which locks held here take:
+    /// it reserves that room (`run::collateral::reserve`), so the inline claims deciding meanwhile
+    /// leave it free as those locks settle, and is looked at again in [`CAP_WAIT_RETRY_SECS`].
+    async fn wait_for_room(&self, jid: B256, caller: Address, wait: CapWait, step: &str) {
+        run::collateral::reserve(jid, wait.exposure);
+        let detail = format!("{step}: {}; its room is reserved until they settle", wait.why);
+        self.record_verdict_with(jid, caller, SkipReason::NotAdmitted, &detail, Some(CAP_WAIT_RETRY_SECS)).await;
+    }
+
+    /// [`Self::record_verdict`], with the retry after `ttl_secs` instead of its plan's when given.
+    async fn record_verdict_with(&self, jid: B256, caller: Address, reason: SkipReason, detail: &str, ttl_secs: Option<u64>) {
         let store = self.store();
         let prior = match &store {
             Some(s) => {
@@ -1698,7 +1726,10 @@ impl WitnessRuntime {
             }
             None => 0,
         };
-        let plan = verdict_plan(reason, prior, rand::random::<f64>());
+        let mut plan = verdict_plan(reason, prior, rand::random::<f64>());
+        if let Some(t) = ttl_secs.filter(|_| !plan.final_verdict) {
+            plan.ttl_secs = t;
+        }
         let now = now_unix();
         let expires_at = verdict_expires_at(reason, plan.ttl_secs, now);
         {
@@ -2067,7 +2098,11 @@ impl WitnessRuntime {
             return None;
         }
         let gate = match self.claim_gate(&job.info, &d, &rec, &candidate, &plan, quote.price_floor).await {
-            Ok(g) => g,
+            Ok(Ok(g)) => g,
+            Ok(Err(wait)) => {
+                self.wait_for_room(jid, caller, wait, "claim gate").await;
+                return None;
+            }
             Err((reason, detail)) => {
                 self.record_verdict(jid, caller, reason, &format!("claim gate: {detail}")).await;
                 return None;
@@ -2086,7 +2121,7 @@ impl WitnessRuntime {
         c: &Candidate,
         plan: &WitnessPlan,
         price: u128,
-    ) -> Result<GateOk, (SkipReason, String)> {
+    ) -> Result<Result<GateOk, CapWait>, (SkipReason, String)> {
         let jid = info.job_id;
         with_lane(Lane::PreClaim, async {
             if c.journal.len() > MAX_JOURNAL_BYTES {
@@ -2096,10 +2131,17 @@ impl WitnessRuntime {
             // alone may lock at its maximum price (its terms are fixed while it is Open: this host's
             // limit, looked at again when the host changes), and with its program's and caller's
             // unproven jobs here (not now).
+            // A refusal that holds for as long as the job is Open ends the gate here. One that holds
+            // only while other locks here take the room is decided after every other gate this job
+            // must pass anyway, so that only a job that would claim once the room is free reserves
+            // it (`CapWait`).
             let exposure = self.collateral_exposure(info, price).await?;
-            if let Some(refusal) = cap_refusal(run::collateral::check(jid, &exposure, self.collateral_cap().await)) {
-                return Err(refusal);
-            }
+            let cap = run::collateral::check(jid, &exposure, self.collateral_cap().await);
+            let cap_wait = match cap_refusal(cap) {
+                Some(refusal) if cap.is_final() => return Err(refusal),
+                Some((_, why)) => Some(why),
+                None => None,
+            };
             if !run::risc0_claimable() {
                 return Err((SkipReason::VerifierSelectorMismatch, "the risc0 adapter is not verified claimable".into()));
             }
@@ -2155,6 +2197,18 @@ impl WitnessRuntime {
                     format!("about {prove_secs} s to prove in a {} s window", rec.fulfillment_timeout),
                 ));
             }
+            // The reservation, with the measured terms (§17.2).
+            let gib = c.record.w_len as f64 / f64::from(1u32 << 30);
+            let hours = (rec.fulfillment_timeout as f64 + PROVER_GRACE_SECS as f64) / 3600.0;
+            let reservation = reservation_wei(&self.reservation_inputs(fulfil_gas, max_fee, prove_secs as f64, c.simulation_secs, gib * hours));
+            if price < reservation {
+                return Err((SkipReason::BelowReservation, format!("price {price} below the reservation {reservation}")));
+            }
+            // Every gate that judges the job passed: only the room its collateral needs is missing.
+            // It keeps that room (the caller reserves it) rather than taking card, disk or RAM now.
+            if let Some(why) = cap_wait {
+                return Ok(Err(CapWait { exposure, why }));
+            }
             // Prove resources: segment disk (reserved now, for this job, against every other proof
             // planned or running, inline ones included: `run::segment_disk`), then host RAM through
             // the dispatcher's ledger.
@@ -2186,13 +2240,6 @@ impl WitnessRuntime {
                     return Err((SkipReason::ProveResources, format!("host RAM: a {peak}-byte proof does not fit now")));
                 }
             }
-            // The reservation, with the measured terms (§17.2).
-            let gib = c.record.w_len as f64 / f64::from(1u32 << 30);
-            let hours = (rec.fulfillment_timeout as f64 + PROVER_GRACE_SECS as f64) / 3600.0;
-            let reservation = reservation_wei(&self.reservation_inputs(fulfil_gas, max_fee, prove_secs as f64, c.simulation_secs, gib * hours));
-            if price < reservation {
-                return Err((SkipReason::BelowReservation, format!("price {price} below the reservation {reservation}")));
-            }
             tracing::info!(
                 "witness job {}: claim gate passed — fulfil {} estimated DA bytes, {fulfil_gas} gas, ~{prove_secs} s to prove \
                  ({} c/s, {} s fixed, margin {:.2}; watchdog {timeout} s; on {})",
@@ -2204,7 +2251,7 @@ impl WitnessRuntime {
                 fits.iter().map(|c| c.device.as_str()).collect::<Vec<_>>().join(", ")
             );
             let fits = fits.into_iter().map(|c| c.device).collect();
-            Ok(GateOk { reservation, window: rec.fulfillment_timeout, fulfil_gas, exposure, fits })
+            Ok(Ok(GateOk { reservation, window: rec.fulfillment_timeout, fulfil_gas, exposure, fits }))
         })
         .await
     }
@@ -2427,10 +2474,15 @@ impl WitnessRuntime {
         }
         // The collateral cap once more, deciding and counting the claim in one step: an inline claim
         // may have taken its program's or caller's share since the gate.
-        if let Some((reason, why)) = cap_refusal(run::collateral::admit(jid, gate.exposure, self.collateral_cap().await)) {
+        let cap = run::collateral::admit(jid, gate.exposure, self.collateral_cap().await);
+        if let Some((reason, why)) = cap_refusal(cap) {
             self.abandon_intent(jid, c.bundle, prior).await;
             tracing::info!("witness job {}: not locked now — {why}", short(jid));
-            self.record_verdict(jid, caller, reason, &why).await;
+            if cap.is_final() {
+                self.record_verdict(jid, caller, reason, &why).await;
+            } else {
+                self.wait_for_room(jid, caller, CapWait { exposure: gate.exposure, why }, "at the lock").await;
+            }
             return None;
         }
         // From here the task holds (or may hold) a lock: no abort reaches it, and it counts against
@@ -4236,6 +4288,38 @@ mod tests {
         rt.note_release(third, "released at shutdown").await;
         rt.note_release(third, "released at shutdown").await;
         assert_eq!(s.as_ref().unwrap().store.verdict(third).unwrap().unwrap().attempts, 1);
+    }
+
+    /// A job waiting only for collateral room reserves it and is looked at again soon, with the
+    /// short retry persisted too (a restart, or an expired cache entry, reads the store's); any other
+    /// verdict takes the reservation back.
+    #[tokio::test]
+    // The guard only keeps the registry's other tests out meanwhile (a single-threaded test runtime).
+    #[allow(clippy::await_holding_lock)]
+    async fn waiting_for_room_reserves_it_and_retries_soon() {
+        let (rt, s) = test_runtime(true).await;
+        let jid = B256::repeat_byte(0x61);
+        let _turn = run::collateral::registry_turn();
+        run::collateral::unreserve(jid);
+        let exposure = run::collateral::Exposure {
+            program: B256::repeat_byte(0x62),
+            submitter: Address::repeat_byte(0x63),
+            collateral: 100,
+        };
+        rt.wait_for_room(jid, Address::repeat_byte(0x63), CapWait { exposure, why: "full".into() }, "claim gate").await;
+        assert!(run::collateral::is_reserved(jid));
+        let v = s.as_ref().unwrap().store.verdict(jid).unwrap().unwrap();
+        assert_eq!(v.reason, SkipReason::NotAdmitted);
+        assert_eq!(v.expires_at - v.recorded_at, CAP_WAIT_RETRY_SECS);
+        // Renewed by the next wait, still short.
+        rt.wait_for_room(jid, Address::repeat_byte(0x63), CapWait { exposure, why: "full".into() }, "at the lock").await;
+        let v = s.as_ref().unwrap().store.verdict(jid).unwrap().unwrap();
+        assert_eq!((v.attempts, v.expires_at - v.recorded_at), (2, CAP_WAIT_RETRY_SECS));
+        // Judged otherwise: no longer waiting, the plan's own retry.
+        rt.record_verdict(jid, Address::ZERO, SkipReason::NotAdmitted, "ETH balance").await;
+        assert!(!run::collateral::is_reserved(jid));
+        let v = s.as_ref().unwrap().store.verdict(jid).unwrap().unwrap();
+        assert_eq!(v.expires_at - v.recorded_at, super::super::policy::VERDICT_DEFERRED_TTL_SECS);
     }
 
     /// A brain pass that stayed deferred over one unreadable job (or a claim that might still be
