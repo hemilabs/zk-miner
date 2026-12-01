@@ -7269,6 +7269,65 @@ async fn miner_brain(
                 }
             }
 
+            // SP1 Metal port ZS13b (owner option (c), macOS): the claim gate again, at THIS job's
+            // proof charge: ZS3's table figure plus the guest's measured memory (the 4 GiB Mac
+            // measurement cap without a figure), at the worker's level, else at 2^27 when the
+            // worker may fall back to it. The backend-wide gate above charges the table figure
+            // alone, before the job's measurement is known. Off macOS nothing changes.
+            #[cfg(target_os = "macos")]
+            if backend_opt == Some(zkminer_prover_protocol::BACKEND_SP1)
+                && measured_for_job.is_some()
+            {
+                if let Some(pool) = zkminer_prover::engine::worker_pool() {
+                    let charge = pool.sp1_proof_charge(measured_peak_for_job.unwrap_or(0));
+                    let outstanding = needing_card(&in_flight, &proved);
+                    if charge
+                        .pick(|c| {
+                            pool.backend_fits_for_claim(
+                                c,
+                                zkminer_prover_protocol::BACKEND_SP1,
+                                outstanding,
+                                max_concurrent,
+                            )
+                        })
+                        .is_none()
+                    {
+                        if memory_skips_this_tick.insert("sp1:guest".to_string()) {
+                            let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+                            // ZS13b fix round 2: a charge past RAM less the reserve never fits
+                            // this Mac (the SP1 worker would refuse it too), so say so.
+                            let least = charge.at_2p27.unwrap_or(charge.want);
+                            let never =
+                                zkminer_prover::memory::mem_total_bytes().is_some_and(|t| {
+                                    least.saturating_add(
+                                        zkminer_prover::memory::DEFAULT_HOST_RESERVE_BYTES,
+                                    ) > t
+                                });
+                            let detail = format!(
+                                "Not claiming SP1 job {} now: its proof is charged ~{:.2} GiB of \
+                                 host RAM (the SP1 server's figure plus its guest's {:.2} GiB{}), \
+                                 which {}.",
+                                short_id(jid),
+                                gib(charge.want),
+                                gib(charge.guest),
+                                charge
+                                    .at_2p27
+                                    .map(|c| format!(", {:.2} GiB at 2^27", gib(c)))
+                                    .unwrap_or_default(),
+                                if never {
+                                    "this Mac's memory cannot hold beside its 3 GiB reserve"
+                                } else {
+                                    "does not fit beside what is running"
+                                },
+                            );
+                            tracing::warn!("{detail}");
+                            state.write().await.add_log(LogLevel::Warn, detail);
+                        }
+                        continue;
+                    }
+                }
+            }
+
             // Per-device throughputs for THIS job's backend (the same rows the planner uses). Size the
             // live claim gate on the SLOWEST eligible card so admission is safe wherever dispatch lands
             // the job, and record the FASTEST eligible card as the preferred dispatch target so the job

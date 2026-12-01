@@ -7,8 +7,10 @@
 //! - **B.** A RISC Zero proof that does not fit beside the idle, prewarmed SP1 server (a memory hog
 //!   takes the rest) is admitted by the claim gate and proves after the dispatcher recycles the SP1
 //!   worker and its server group: the two never both hold their memory.
-//! - **C.** The other way: an SP1 proof, charged ZS3's table figure on a Mac, recycles the idle
-//!   RISC Zero worker it does not fit beside, and proves.
+//! - **C.** The other way: an SP1 proof, charged ZS3's table figure on a Mac plus its guest
+//!   (ZS13b), recycles the idle RISC Zero worker it does not fit beside, and proves. It is sent
+//!   as a claim sends it, with the guest's claim-time measurement (`prove_min_vram`); `prove` has
+//!   none, so it would be charged the whole 4 GiB Mac measurement cap on top.
 //!
 //! `#[ignore]`d: real GPU proofs, a memory hog of several GiB, minutes. Needs
 //! `ZKMINER_TEST_PROVERS_DIR` holding `zkminer-prove-risc0-metal`, `zkminer-prove-sp1` and
@@ -25,13 +27,18 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use zkminer_prover::dispatcher::WorkerPool;
+use zkminer_prover::dispatcher::{JobCards, WorkerPool};
 use zkminer_prover::memory;
 use zkminer_prover::sp1_metal_coexist::{self as coexist, Kind};
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const RISC0: &str = "risc0:metal:0";
 const SP1: &str = "sp1:metal:0";
+/// The SP1 fibonacci guest's claim-time measurement (`peak_host_bytes`) that phase C sends its
+/// proof with, as a claim does. Measured from 32 KiB to about 9 MiB (SP1-ZS13b.md: the claim sim's
+/// runs and review r2's); 64 KiB is a typical value, and the charge difference across that range
+/// (under 0.01 GiB) does not change what the phase tests.
+const SP1_FIB_GUEST_PEAK: u64 = 64 << 10;
 
 fn gib(b: u64) -> String {
     format!("{:.2} GiB", b as f64 / GIB)
@@ -205,16 +212,21 @@ fn risc0_and_sp1_never_both_hold_the_unified_memory() {
     // --- C. An SP1 proof recycles the idle RISC Zero worker it does not fit beside ---------------
     std::thread::sleep(Duration::from_secs(3));
     let risc0_held = pool.current_host_bytes_for_slot(RISC0).unwrap_or(0);
-    let sp1_want = pool.expected_host_peak("sp1");
+    // ZS13b: the charge the proof is admitted at, with the guest's measurement as a claim has it.
+    // The SP1 worker is down after B, so its level is unknown and there is no 2^27 fallback.
+    let charge = pool.sp1_proof_charge(SP1_FIB_GUEST_PEAK);
+    assert_eq!(charge.at_2p27, None, "{charge:?}");
+    let sp1_want = charge.want;
     let avail = memory::mem_available_bytes().unwrap();
     let sp1_resident = pool.current_host_bytes_for_slot(SP1).unwrap_or(0);
     let target = (sp1_want + reserve)
         .saturating_sub(sp1_resident)
         .saturating_sub(risc0_held.min(4 << 30) / 2);
     eprintln!(
-        "RESULT C: SP1 wants {} (ZS3's table figure on this Mac); the idle RISC Zero worker holds \
-         {}; {} available",
+        "RESULT C: SP1 wants {} (ZS3's table figure on this Mac and {} bytes of guest); the idle \
+         RISC Zero worker holds {}; {} available",
         gib(sp1_want),
+        charge.guest,
         gib(risc0_held),
         gib(avail)
     );
@@ -227,8 +239,31 @@ fn risc0_and_sp1_never_both_hold_the_unified_memory() {
             gib(target)
         );
     } else {
-        let hog_c = Hog::start(&hog_script, avail - target, &out.join("hog-c.jsonl"));
-        let avail_c = memory::mem_available_bytes().unwrap();
+        let mut hog_c = vec![Hog::start(
+            &hog_script,
+            avail - target,
+            &out.join("hog-c.jsonl"),
+        )];
+        // ZS13b fix round 1: memory still coming back from B can undo a small hog (0.63 GiB in
+        // `f1-coexist`: 26.99 GiB available before it, 28.01 GiB after it). Top it up to the target,
+        // at most twice.
+        let mut avail_c = memory::mem_available_bytes().unwrap();
+        for n in 1..=2 {
+            if avail_c <= target + (256 << 20) {
+                break;
+            }
+            eprintln!(
+                "RESULT C: {} available after the hog, {} wanted: topping it up",
+                gib(avail_c),
+                gib(target)
+            );
+            hog_c.push(Hog::start(
+                &hog_script,
+                avail_c - target,
+                &out.join(format!("hog-c{n}.jsonl")),
+            ));
+            avail_c = memory::mem_available_bytes().unwrap();
+        }
         let old_rule = memory::can_admit(
             sp1_want,
             pool.current_host_bytes_for_slot(SP1).unwrap_or(0),
@@ -239,7 +274,24 @@ fn risc0_and_sp1_never_both_hold_the_unified_memory() {
         );
         let r0_pid = pool.worker_pid(RISC0).unwrap_or(0);
         let t = Instant::now();
-        let c = pool.prove(SP1, &sp1_elf, &small, None, budget, None);
+        let mut used = None;
+        let c = pool.prove_min_vram(
+            SP1,
+            &sp1_elf,
+            &small,
+            None,
+            budget,
+            None,
+            None,
+            &[],
+            &[],
+            &mut used,
+            None,
+            None,
+            None,
+            JobCards::default(),
+            SP1_FIB_GUEST_PEAK,
+        );
         let r0_after = pool.worker_pid(RISC0).unwrap_or(0);
         eprintln!(
             "RESULT C: hog {}; {} available; without recycling: {}; SP1 proof {} in {:.1}s; RISC \

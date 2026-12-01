@@ -46,6 +46,9 @@
 //!
 //! Other knobs:
 //! - `ZKMINER_TEST_SP1_FIB_N` (default 1000), the job's input;
+//! - `ZKMINER_TEST_SP1_GUEST` (default `fibonacci`), the guest (ZS13b): `ecdsa-verify`, the heaviest
+//!   trace measured at 2^28, with `ZKMINER_TEST_SP1_FIB_N=10` (the benchmark's input) is the other
+//!   one this test knows the journal of;
 //! - `ZKMINER_TEST_SP1_JOBS` (default 2), how many jobs are proved one after the other. Each one gets
 //!   its own job id, and all of them go through steps 1-5;
 //! - `ZKMINER_TEST_SP1_UNCLAIMED` (default 0): that many jobs are measured first (steps 1 and 2) and
@@ -226,8 +229,11 @@ fn an_sp1_job_goes_through_the_claim_path_on_metal_with_no_chain() {
         Ok("1"),
         "turn SP1 on Metal on for this run only: ZKMINER_SP1_METAL=1 (KS1)"
     );
-    let elf = std::fs::read(env_path("ZKMINER_SP1_GUESTS_DIR").join("fibonacci-sp1-guest"))
-        .expect("the SP1 fibonacci guest");
+    // ZS13b: `ZKMINER_TEST_SP1_GUEST` picks the guest (default `fibonacci`); `ecdsa-verify`, the
+    // heaviest trace measured at 2^28, is the other one this test knows the journal of.
+    let guest = std::env::var("ZKMINER_TEST_SP1_GUEST").unwrap_or_else(|_| "fibonacci".into());
+    let elf = std::fs::read(env_path("ZKMINER_SP1_GUESTS_DIR").join(format!("{guest}-sp1-guest")))
+        .unwrap_or_else(|e| panic!("the SP1 {guest} guest: {e}"));
     let code = verifier_runtime();
     let n: u32 = std::env::var("ZKMINER_TEST_SP1_FIB_N")
         .ok()
@@ -238,7 +244,16 @@ fn an_sp1_job_goes_through_the_claim_path_on_metal_with_no_chain() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(2);
     let input = n.to_le_bytes().to_vec();
-    let want_journal = fib(n).to_le_bytes().to_vec();
+    // What the guest commits for input `n` (the u32 the worker writes, little-endian): fib(n) as a
+    // u64; ecdsa-verify commits how many signatures it verified, `n` (fixtures PROVENANCE.md: input
+    // 10, public values `0a000000`).
+    let want_journal = match guest.as_str() {
+        "fibonacci" => fib(n).to_le_bytes().to_vec(),
+        "ecdsa-verify" => n.to_le_bytes().to_vec(),
+        other => {
+            panic!("ZKMINER_TEST_SP1_GUEST={other}: no known journal (fibonacci, ecdsa-verify)")
+        }
+    };
 
     let mut pool = WorkerPool::new(
         HashMap::new(),
@@ -279,7 +294,8 @@ fn an_sp1_job_goes_through_the_claim_path_on_metal_with_no_chain() {
     let psid = sp1_groth16_v1_id();
     let first_8 = {
         let mut f = B256::ZERO;
-        f.0[..4].copy_from_slice(&8u32.to_be_bytes());
+        // The first 8 bytes, or the whole journal when it is shorter (ecdsa-verify's 4).
+        f.0[..4].copy_from_slice(&(want_journal.len().min(8) as u32).to_be_bytes());
         f
     };
     // The submitter binds the journal its input commits.
@@ -359,7 +375,10 @@ fn an_sp1_job_goes_through_the_claim_path_on_metal_with_no_chain() {
             measured.peak_host_bytes,
             t.elapsed().as_secs_f64()
         );
-        assert_eq!(journal, want_journal, "fib({n}) as the guest commits it");
+        assert_eq!(
+            journal, want_journal,
+            "{guest}({n}) as the guest commits it"
+        );
         for d in [&full, &fields] {
             check_journal_binding(d, &journal, job_id(k), PROVER)
                 .expect("the measured journal satisfies the binding: the miner would claim");
@@ -368,18 +387,38 @@ fn an_sp1_job_goes_through_the_claim_path_on_metal_with_no_chain() {
             check_journal_binding(&wrong_job, &journal, job_id(k), PROVER).is_err(),
             "a job bound to another journal must be refused before the claim"
         );
-        let charge = pool.expected_host_peak("sp1");
-        let fits = pool.backend_fits_for_claim(charge, "sp1", 0, 1);
+        // `run.rs`: the backend-wide gate at the table figure, then (ZS13b) this job's proof
+        // charge, the table figure plus the guest's measured memory.
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let table = pool.expected_host_peak("sp1");
+        let fits = pool.backend_fits_for_claim(table, "sp1", 0, 1);
+        let charge = pool.sp1_proof_charge(measured.peak_host_bytes);
+        let admitted = charge.pick(|c| pool.backend_fits_for_claim(c, "sp1", 0, 1));
         let paused = pool.sp1_metal_paused("sp1");
         eprintln!(
-            "RESULT job {k}: claim gate: SP1 charged {:.2} GiB, {}; paused: {paused:?}; claim \
-             simulated (nothing sent)",
-            charge as f64 / (1u64 << 30) as f64,
-            if fits { "admits" } else { "refuses" }
+            "RESULT job {k}: claim gate: SP1 table figure {:.2} GiB {}; proof charge {:.2} GiB \
+             (guest {} bytes; at 2^27: {}) {}; paused: {paused:?}; claim simulated (nothing sent)",
+            gib(table),
+            if fits { "admits" } else { "refuses" },
+            gib(charge.want),
+            charge.guest,
+            charge
+                .at_2p27
+                .map_or("none".to_string(), |c| format!("{:.2} GiB", gib(c))),
+            match admitted {
+                Some(c) if c == charge.want => "admits at the level".to_string(),
+                Some(c) => format!("admits at 2^27's {:.2} GiB", gib(c)),
+                None => "refuses".to_string(),
+            }
         );
         assert!(
             fits,
             "job {k}: the claim gate refused the SP1 job on an idle Mac"
+        );
+        assert_eq!(
+            admitted,
+            Some(charge.want),
+            "job {k}: a small guest's proof charge is admitted at the worker's level on an idle Mac"
         );
         assert!(
             paused.is_none(),

@@ -65,6 +65,45 @@ pub(crate) fn gpu_busy_reserved() -> Option<u64> {
     gpu_busy_marker_in(&path, parent, coexist::now_unix()).map(|m| m.bytes)
 }
 
+/// What the dispatcher told this worker about the SP1 proof it is sending (ZS13b): its guest
+/// memory, and (fix round 1) whether it admitted the proof at `2^27`'s charge only, which caps the
+/// proof's server to `2^27`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Guest {
+    pub(crate) bytes: u64,
+    pub(crate) admitted_at_2p27: bool,
+}
+
+/// The guest the dispatcher `parent` told about the SP1 proof it is sending, per the guest marker in
+/// `path`; nothing for a marker of any other process, a stale one or none.
+pub(crate) fn guest_in(path: &Path, parent: u32, now: Duration) -> Guest {
+    coexist::read(path, Kind::Guest, now)
+        .filter(|m| m.pid == parent)
+        .map_or(Guest::default(), |m| Guest {
+            bytes: m.bytes,
+            admitted_at_2p27: coexist::guest_admitted_at_2p27(&m.what),
+        })
+}
+
+/// [`guest_in`] for this worker: the guest marker beside its state file ([`STATE_FILE_ENV`]),
+/// written by its parent. Nothing when no state file is named (a worker started by hand) or the
+/// dispatcher wrote no marker for this proof.
+pub(crate) fn guest() -> Guest {
+    let Some(state) = std::env::var_os(STATE_FILE_ENV) else {
+        return Guest::default();
+    };
+    // SAFETY: no preconditions.
+    let parent = unsafe { libc::getppid() };
+    let Ok(parent) = u32::try_from(parent) else {
+        return Guest::default();
+    };
+    guest_in(
+        &coexist::guest_file(Path::new(&state)),
+        parent,
+        coexist::now_unix(),
+    )
+}
+
 /// Remember that a background server start was skipped because the GPU was busy, so the idle loop
 /// starts it when the GPU is free again.
 pub(crate) fn defer() {
@@ -216,6 +255,69 @@ mod tests {
         )
         .unwrap();
         assert_eq!(gpu_busy_in(&path, 77, now), None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// ZS13b: the guest a proof is charged is read only from a fresh guest marker of this worker's
+    /// own dispatcher; anything else is no guest.
+    #[test]
+    fn only_the_parents_fresh_guest_marker_counts() {
+        let d = dir("guest");
+        let state = d.join("zkminer-sp1-metal-77-metal_0.state");
+        let path = coexist::guest_file(&state);
+        let now = coexist::now_unix();
+        let bytes = |g: Guest| g.bytes;
+        assert_eq!(guest_in(&path, 77, now), Guest::default(), "no marker");
+        let guest = Marker {
+            kind: Kind::Guest,
+            pid: 77,
+            at: now.as_secs(),
+            bytes: 3 << 30,
+            what: "sp1:metal:0".into(),
+        };
+        coexist::write(&path, &guest).unwrap();
+        assert_eq!(
+            guest_in(&path, 77, now),
+            Guest {
+                bytes: 3 << 30,
+                admitted_at_2p27: false
+            }
+        );
+        assert_eq!(bytes(guest_in(&path, 78, now)), 0, "another dispatcher's");
+        assert_eq!(
+            bytes(guest_in(
+                &path,
+                77,
+                now + coexist::GUEST_STALE_AFTER + Duration::from_secs(1)
+            )),
+            0,
+            "stale"
+        );
+        // Fix round 1: the setting the dispatcher admitted the proof at.
+        coexist::write(
+            &path,
+            &Marker {
+                what: format!("sp1:metal:0{}", coexist::GUEST_AT_2P27),
+                ..guest.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            guest_in(&path, 77, now),
+            Guest {
+                bytes: 3 << 30,
+                admitted_at_2p27: true
+            }
+        );
+        coexist::write(
+            &path,
+            &Marker {
+                kind: Kind::Busy,
+                ..guest
+            },
+        )
+        .unwrap();
+        assert_eq!(bytes(guest_in(&path, 77, now)), 0, "another kind");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

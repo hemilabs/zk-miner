@@ -245,7 +245,10 @@ on. RISC Zero on Metal is not affected by the switch. The first of these that is
   above. A switch restarts the SP1 server (about 5 s). `ZKMINER_SP1_METAL_ADAPT=off` turns this
   off. Before it claims a job the miner runs its guest once on the CPU to size it; on a Mac that run
   may use at most 4 GiB of guest memory, so a job whose guest needs more is not taken here (Linux
-  miners can take it). `ZKMINER_SP1_MEASURE_PEAK_BYTES` can only lower that limit.
+  miners can take it). `ZKMINER_SP1_MEASURE_PEAK_BYTES` can only lower that limit. The memory an
+  SP1 proof is counted for on a Mac includes its guest's (what that run used, or the 4 GiB limit
+  when it is not known), so a large guest may be proved at `2^27`, or wait, where a small one gets
+  `2^28`.
 - **Check it** with `tools/macos-smoke.sh --sp1` after `./install.sh --with-sp1-groth16` (see
   Troubleshooting). Stop `zkminer run` first: with a proof it refuses to run beside any zkminer
   process of yours (exit 10).
