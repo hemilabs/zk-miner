@@ -1,9 +1,23 @@
 //! Shared helpers: WAT modules with the ABI v1 imports, in-memory sinks, and a fake broker on one
-//! end of a `UnixStream` pair.
+//! end of a channel pair: a `UnixStream` pair, or on Windows the runner's named-pipe pair
+//! (`zkminer_witness_builder::winpipe`).
 #![allow(dead_code)]
 
 use std::io::{self, Write};
-use std::os::unix::net::UnixStream;
+/// The runner's end of the broker channel.
+#[cfg(unix)]
+pub type Chan = std::os::unix::net::UnixStream;
+/// The runner's end of the broker channel.
+#[cfg(windows)]
+pub type Chan = zkminer_witness_builder::winpipe::PipeChannel;
+
+/// A connected pair of broker channel ends.
+pub fn chan_pair() -> (Chan, Chan) {
+    #[cfg(unix)]
+    return Chan::pair().unwrap();
+    #[cfg(windows)]
+    return zkminer_witness_builder::winpipe::pair().unwrap();
+}
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -115,8 +129,8 @@ pub struct FakeBroker {
 impl FakeBroker {
     /// Spawns the broker on one end of a pair; returns the runner's end. Once `replies` is used up,
     /// further frames are recorded but not answered. It ends at EOF.
-    pub fn spawn(replies: Vec<Reply>) -> (UnixStream, FakeBroker) {
-        let (runner_end, mut ours) = UnixStream::pair().unwrap();
+    pub fn spawn(replies: Vec<Reply>) -> (Chan, FakeBroker) {
+        let (runner_end, mut ours) = chan_pair();
         let requests: Requests = Arc::new(Mutex::new(Vec::new()));
         let rec = requests.clone();
         let handle = thread::spawn(move || {

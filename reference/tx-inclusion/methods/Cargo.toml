@@ -1,0 +1,17 @@
+[package]
+name = "hemiprove-tx-inclusion-methods"
+description = "Builds the tx-inclusion example guest with risc0-build"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[package.metadata.risc0]
+methods = ["../guest"]
+
+[build-dependencies]
+# The workspace patches it to the fork the miner pins.
+risc0-build = "3.0.7"
+
+[dev-dependencies]
+hex = "0.4"

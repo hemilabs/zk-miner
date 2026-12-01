@@ -11,6 +11,9 @@
 //! ```text
 //! cargo test -p zkminer-witness-host --test adversarial_memory -- --nocapture
 //! ```
+//!
+//! Linux only: it reads the peak RSS from `/proc/self/status`.
+#![cfg(target_os = "linux")]
 
 use std::borrow::Cow;
 use std::collections::HashSet;

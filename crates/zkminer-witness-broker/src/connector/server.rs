@@ -10,11 +10,17 @@
 use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
+// Windows: a connected socket where Linux has its fd (`TcpStream` and `OwnedSocket` convert as
+// `TcpStream` and `OwnedFd` do).
+#[cfg(windows)]
+use std::os::windows::io::{OwnedHandle, OwnedSocket as OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(unix)]
 use tokio::io::Interest;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, Semaphore};
@@ -30,7 +36,15 @@ use super::{
 use crate::config::BrokerConfig;
 use crate::dns::{Resolver, QUERY_TIMEOUT};
 use crate::egress::Role;
+#[cfg(windows)]
+use crate::fdpass::BrokerPeer;
+#[cfg(unix)]
 use crate::fdpass::{recvmsg_once, retry_eintr, sendmsg_once};
+
+#[cfg(unix)]
+type Sock = tokio::net::UnixStream;
+#[cfg(windows)]
+type Sock = crate::winpipe::Pipe;
 
 /// How often a host name without any admitted address is resolved again.
 pub const RETRY_UNRESOLVED_EVERY: Duration = Duration::from_secs(10);
@@ -624,12 +638,31 @@ impl Connector {
     /// Serves one broker session on the miner's end `sock` of the connector socketpair, until the
     /// broker closes it or is cut off (the socket is then closed on it, and a page logged). Either
     /// way, requests still being served are aborted before it returns. Needs a tokio runtime.
+    #[cfg(unix)]
     pub async fn serve(self: Arc<Self>, sock: std::os::unix::net::UnixStream) -> SessionEnd {
         self.serve_session(sock, true).await
     }
 
-    async fn serve_session(self: Arc<Self>, sock: std::os::unix::net::UnixStream, page: bool) -> SessionEnd {
-        let sock = match sock.set_nonblocking(true).and_then(|()| tokio::net::UnixStream::from_std(sock)) {
+    /// Windows: serves one broker session on the miner's (first, server) end `sock` of the
+    /// connector pipe ([`crate::winpipe::pair`]); every connected socket is handed to the process
+    /// `peer` (`WSADuplicateSocketW` for its pid). A cut-off disconnects the pipe at once.
+    #[cfg(windows)]
+    pub async fn serve(self: Arc<Self>, sock: OwnedHandle, peer: BrokerPeer) -> SessionEnd {
+        self.serve_session(sock, peer, true).await
+    }
+
+    async fn serve_session(
+        self: Arc<Self>,
+        #[cfg(unix)] sock: std::os::unix::net::UnixStream,
+        #[cfg(windows)] sock: OwnedHandle,
+        #[cfg(windows)] peer: BrokerPeer,
+        page: bool,
+    ) -> SessionEnd {
+        #[cfg(unix)]
+        let sock = sock.set_nonblocking(true).and_then(|()| tokio::net::UnixStream::from_std(sock));
+        #[cfg(windows)]
+        let sock = crate::winpipe::Pipe::from_handle(sock);
+        let sock = match sock {
             Ok(s) => Arc::new(s),
             Err(e) => {
                 tracing::error!(error = %e, "connector: the socket");
@@ -651,7 +684,10 @@ impl Connector {
         // is never full while the bound holds.
         let (tx, rx) = mpsc::channel::<Answer>(MAX_INFLIGHT);
         let stall = request_budget(self.connect_timeout);
+        #[cfg(unix)]
         let mut writer = tokio::spawn(write_answers(sock.clone(), rx, in_flight.clone(), stall));
+        #[cfg(windows)]
+        let mut writer = tokio::spawn(write_answers(sock.clone(), rx, in_flight.clone(), stall, peer.pid()));
         let mut writer_end: Option<Result<WriterEnd, tokio::task::JoinError>> = None;
         // Once the writer is gone (a failed write), when: from then on requests are still judged
         // as ever but nothing is connected or answered, and the broker's end must reach
@@ -774,7 +810,11 @@ impl Connector {
             // socket, and whatever answers (sockets connected earlier included) are still queued
             // for the writer, nothing more reaches the broker.
             // SAFETY: shutdown of a socket this task owns.
+            #[cfg(unix)]
             unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_RDWR) };
+            // The miner's end is the pipe's server end: disconnecting it cuts the broker's off.
+            #[cfg(windows)]
+            sock.disconnect();
             writer.abort();
         }
         // Requests still being served are aborted (a socket one already made is closed, never
@@ -866,17 +906,34 @@ impl Connector {
     /// A throwaway session: an index past the configuration is answered `NoSuchEndpoint`, then a
     /// malformed frame ends the session with a cut-off and the socket is closed.
     async fn session_self_test(self: &Arc<Self>) -> (bool, bool) {
+        #[cfg(unix)]
         let Ok((ours, theirs)) = std::os::unix::net::UnixStream::pair() else { return (false, false) };
+        #[cfg(unix)]
         let session = tokio::spawn(self.clone().serve_session(ours, false));
+        // This process stands in for the broker: no socket is handed over in this session.
+        #[cfg(windows)]
+        let Ok((ours, theirs)) = crate::winpipe::pair() else { return (false, false) };
+        #[cfg(windows)]
+        let Ok(me) = BrokerPeer::current() else { return (false, false) };
+        #[cfg(windows)]
+        let session = tokio::spawn(self.clone().serve_session(ours, me, false));
         let run = async {
+            #[cfg(unix)]
             theirs.set_nonblocking(true).ok()?;
+            #[cfg(unix)]
             let mut s = tokio::net::UnixStream::from_std(theirs).ok()?;
+            #[cfg(windows)]
+            let mut s = crate::winpipe::Pipe::from_handle(theirs).ok()?;
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let bad = Request { id: 1, endpoint: u32::MAX, role: Role::EvmRpc, port: 443 };
             s.write_all(&bad.encode()).await.ok()?;
+            #[cfg(unix)]
             let mut b = [0u8; RESPONSE_LEN];
+            #[cfg(windows)]
+            let mut b = [0u8; super::WIRE_RESPONSE_LEN];
             s.read_exact(&mut b).await.ok()?;
-            let bad_index = Response::decode(&b).ok() == Some(Response::refused(1, Status::NoSuchEndpoint));
+            let head: &[u8; RESPONSE_LEN] = b[..RESPONSE_LEN].try_into().ok()?;
+            let bad_index = Response::decode(head).ok() == Some(Response::refused(1, Status::NoSuchEndpoint));
             s.write_all(&[0x5a; REQUEST_LEN]).await.ok()?;
             let closed = matches!(s.read(&mut b).await, Ok(0));
             Some((bad_index, closed))
@@ -951,14 +1008,19 @@ enum WriterEnd {
 /// handed to the socket (before the write: the broker may read it and send its next request
 /// before this task runs again). Each answer must be written within `stall`.
 async fn write_answers(
-    sock: Arc<tokio::net::UnixStream>,
+    sock: Arc<Sock>,
     mut rx: mpsc::Receiver<Answer>,
     in_flight: Arc<Mutex<HashSet<u64>>>,
     stall: Duration,
+    #[cfg(windows)] pid: u32,
 ) -> WriterEnd {
     while let Some((resp, fd)) = rx.recv().await {
         lock(&in_flight).remove(&resp.id);
-        match tokio::time::timeout(stall, write_response(&sock, &resp.encode(), fd.as_ref())).await {
+        #[cfg(unix)]
+        let written = tokio::time::timeout(stall, write_response(&sock, &resp.encode(), fd.as_ref())).await;
+        #[cfg(windows)]
+        let written = tokio::time::timeout(stall, write_response(&sock, &resp, fd.as_ref(), pid)).await;
+        match written {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return WriterEnd::Failed(e),
             Err(_) => return WriterEnd::Stalled,
@@ -971,7 +1033,16 @@ async fn write_answers(
 /// How soon after a failed answer write the requests of a broker that exited reach end-of-file.
 const EXITED_WITHIN: Duration = Duration::from_secs(1);
 
+/// Windows: a pipe's buffer is fixed when it is made ([`crate::winpipe::BUFFER_BYTES`]); there is
+/// nothing to shrink. Sockets are not parked in it either: each is duplicated into the broker as
+/// its answer is written.
+#[cfg(windows)]
+fn shrink_send_buffer(_sock: &Sock) -> io::Result<()> {
+    Ok(())
+}
+
 /// Sets the socket's send buffer to the kernel's minimum (`SO_SNDBUF` 1 is raised to it).
+#[cfg(unix)]
 fn shrink_send_buffer(sock: &tokio::net::UnixStream) -> io::Result<()> {
     let one: libc::c_int = 1;
     // SAFETY: setsockopt with an int of the stated length on a socket this session owns.
@@ -992,6 +1063,7 @@ fn shrink_send_buffer(sock: &tokio::net::UnixStream) -> io::Result<()> {
 }
 
 enum ReadError {
+    #[cfg_attr(windows, allow(dead_code))]
     FdAttached,
     Io(io::Error),
 }
@@ -1009,6 +1081,24 @@ impl FrameReader {
     /// Reads exactly one request frame; `None` at a clean end of stream. Ancillary data is
     /// received (so a file descriptor is noticed and closed) and is a protocol violation; a stream
     /// that ends inside a frame is a closed socket.
+    /// Windows: nothing but bytes travels on a pipe (no handle can be attached).
+    #[cfg(windows)]
+    async fn read(&mut self, sock: &Sock) -> Result<Option<[u8; REQUEST_LEN]>, ReadError> {
+        while self.off < REQUEST_LEN {
+            // The only await: a cancellation there has consumed nothing; once the read returned,
+            // its bytes are counted below before anything else can run.
+            match sock.recv(&mut self.buf[self.off..]).await {
+                Ok(0) if self.off == 0 => return Ok(None),
+                Ok(0) => return Err(ReadError::Io(io::ErrorKind::UnexpectedEof.into())),
+                Ok(n) => self.off += n,
+                Err(e) => return Err(ReadError::Io(e)),
+            }
+        }
+        self.off = 0;
+        Ok(Some(self.buf))
+    }
+
+    #[cfg(unix)]
     async fn read(&mut self, sock: &tokio::net::UnixStream) -> Result<Option<[u8; REQUEST_LEN]>, ReadError> {
         while self.off < REQUEST_LEN {
             let mut fds = Vec::new();
@@ -1035,7 +1125,29 @@ impl FrameReader {
     }
 }
 
+/// Windows: writes one answer, [`super::WIRE_RESPONSE_LEN`] bytes: the response and, when it
+/// carries a socket, a duplicate of it for process `pid` (`WSADuplicateSocketW`; the miner's copy
+/// closes with the answer). A socket that cannot be duplicated turns the answer into `Internal`.
+#[cfg(windows)]
+async fn write_response(sock: &Sock, resp: &Response, fd: Option<&OwnedFd>, pid: u32) -> io::Result<()> {
+    let mut frame = [0u8; super::WIRE_RESPONSE_LEN];
+    let resp = match fd.map(|s| crate::fdpass::share_socket(s, pid)) {
+        Some(Ok(info)) => {
+            frame[RESPONSE_LEN..].copy_from_slice(&info);
+            *resp
+        }
+        Some(Err(e)) => {
+            tracing::error!(id = resp.id, error = %e, "connector: duplicating a socket for the broker failed");
+            Response::refused(resp.id, Status::Internal)
+        }
+        None => *resp,
+    };
+    frame[..RESPONSE_LEN].copy_from_slice(&resp.encode());
+    sock.send_all(&frame).await
+}
+
 /// Writes one response frame, with `fd` attached to its first byte.
+#[cfg(unix)]
 async fn write_response(sock: &tokio::net::UnixStream, frame: &[u8; RESPONSE_LEN], fd: Option<&OwnedFd>) -> io::Result<()> {
     let raw = sock.as_raw_fd();
     let mut off = 0;
@@ -1050,5 +1162,8 @@ async fn write_response(sock: &tokio::net::UnixStream, frame: &[u8; RESPONSE_LEN
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
+#[cfg(all(test, windows))]
+#[path = "server/tests_windows.rs"]
+mod tests_windows;

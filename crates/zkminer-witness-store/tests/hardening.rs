@@ -7,8 +7,9 @@ mod common;
 
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 
 use alloy_primitives::B256;
 use common::*;
@@ -90,9 +91,9 @@ fn open_classifies_every_bad_top_level_entry_as_unavailable() {
     fs::create_dir(&nv).unwrap();
     assert_eq!(unavailable(open_err()), UnavailableKind::BadLayout);
     fs::remove_dir(&nv).unwrap();
-    std::os::unix::fs::symlink(root.join("identity.json"), &nv).unwrap();
+    plant_link(&root.join("identity.json"), &nv);
     assert_eq!(unavailable(open_err()), UnavailableKind::BadLayout);
-    fs::remove_file(&nv).unwrap();
+    remove_link(&nv);
     fs::write(&nv, vec![b'9'; 5000]).unwrap();
     let s = Store::open(root, &expected(root), opts()).unwrap();
     assert!(s.open_report().version_counter_recovered);
@@ -102,18 +103,21 @@ fn open_classifies_every_bad_top_level_entry_as_unavailable() {
     // .lock: a symlink, a directory, a FIFO, or absent beside an identity.
     let lock = p(".lock");
     fs::remove_file(&lock).unwrap();
-    std::os::unix::fs::symlink("/nonexistent-target", &lock).unwrap();
+    plant_link(&nowhere(), &lock);
     assert_eq!(unavailable(open_err()), UnavailableKind::BadLayout);
-    assert!(!Path::new("/nonexistent-target").exists());
-    fs::remove_file(&lock).unwrap();
+    assert!(!nowhere().exists());
+    remove_link(&lock);
     fs::create_dir(&lock).unwrap();
     assert_eq!(unavailable(open_err()), UnavailableKind::BadLayout);
     fs::remove_dir(&lock).unwrap();
-    let c = std::ffi::CString::new(lock.to_str().unwrap()).unwrap();
-    // SAFETY: a valid path.
-    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-    assert_eq!(unavailable(open_err()), UnavailableKind::BadLayout);
-    fs::remove_file(&lock).unwrap();
+    #[cfg(unix)]
+    {
+        let c = std::ffi::CString::new(lock.to_str().unwrap()).unwrap();
+        // SAFETY: a valid path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert_eq!(unavailable(open_err()), UnavailableKind::BadLayout);
+        fs::remove_file(&lock).unwrap();
+    }
     assert_eq!(unavailable(open_err()), UnavailableKind::BadLayout);
     fs::write(&lock, b"").unwrap();
 
@@ -136,14 +140,25 @@ fn open_classifies_every_bad_top_level_entry_as_unavailable() {
         fs::write(&a, b"x").unwrap();
         assert_eq!(unavailable(open_err()), UnavailableKind::BadLayout, "{area} a file");
         fs::remove_file(&a).unwrap();
-        std::os::unix::fs::symlink(&aside, &a).unwrap();
+        plant_link(&aside, &a);
         assert_eq!(unavailable(open_err()), UnavailableKind::BadLayout, "{area} a symlink");
-        fs::remove_file(&a).unwrap();
+        remove_link(&a);
         fs::rename(&aside, &a).unwrap();
     }
 
     // Read errors in the scan: an unreadable record or directory is an I/O kind, not Corrupt.
-    let bj = vdir(root, &r).join("bundle.json");
+    // (Mode bits; on Windows access is the ACL's, inherited from the root.)
+    #[cfg(unix)]
+    unreadable_entries_are_io_errors(root, &r, &open_err);
+
+    let s = Store::open(root, &expected(root), opts()).unwrap();
+    s.verify(&r, &desc_hash, &image_id).unwrap();
+    assert_accounting(&s);
+}
+
+#[cfg(unix)]
+fn unreadable_entries_are_io_errors(root: &std::path::Path, r: &BundleRef, open_err: &dyn Fn() -> StoreError) {
+    let bj = vdir(root, r).join("bundle.json");
     fs::set_permissions(&bj, fs::Permissions::from_mode(0o000)).unwrap();
     if fs::read(&bj).is_err() {
         assert_eq!(unavailable(open_err()), UnavailableKind::Io { errno: Some(libc::EACCES) });
@@ -155,10 +170,6 @@ fn open_classifies_every_bad_top_level_entry_as_unavailable() {
         assert_eq!(unavailable(open_err()), UnavailableKind::Io { errno: Some(libc::EACCES) });
     }
     fs::set_permissions(&jd, fs::Permissions::from_mode(0o700)).unwrap();
-
-    let s = Store::open(root, &expected(root), opts()).unwrap();
-    s.verify(&r, &desc_hash, &image_id).unwrap();
-    assert_accounting(&s);
 }
 
 fn expected_from(identity_json: &[u8]) -> ExpectedIdentity {
@@ -208,7 +219,7 @@ fn symlinks_at_every_level_are_never_followed() {
         };
         let outside = base.path().join("outside");
         fs::rename(&at_level, &outside).unwrap();
-        std::os::unix::fs::symlink(&outside, &at_level).unwrap();
+        plant_link(&outside, &at_level);
         let before = snapshot(&outside);
         let bad = |e: StoreError| assert_eq!(unavailable(e), UnavailableKind::BadLayout, "{level:?}");
 
@@ -423,11 +434,20 @@ fn seal_w_hands_out_the_persisted_witness_before_publication() {
     wr.write_w(&w[..100_000]).unwrap();
     wr.write_w(&w[100_000..]).unwrap();
     let fd = wr.seal_w().unwrap();
-    // SAFETY: F_GETFL on a valid fd.
-    let flags = unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&fd), libc::F_GETFL) };
-    assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY);
-    assert_eq!(flags & libc::O_NONBLOCK, 0);
-    assert_eq!(fd.metadata().unwrap().permissions().mode() & 0o777, 0o444);
+    #[cfg(unix)]
+    {
+        // SAFETY: F_GETFL on a valid fd.
+        let flags = unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&fd), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY);
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+        assert_eq!(fd.metadata().unwrap().permissions().mode() & 0o777, 0o444);
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        assert!((&fd).write(b"x").is_err(), "read-only");
+        assert!(fd.metadata().unwrap().permissions().readonly());
+    }
     assert_eq!(read_all(fd), w);
     assert_eq!(read_all(wr.seal_w().unwrap()), w, "a second seal hands out a fresh fd");
     match wr.write_w(b"more").unwrap_err() {
@@ -475,7 +495,7 @@ fn begin_version_from_reuses_the_retained_witness() {
     });
     let r2 = wr.finish(&b2, &desc_hash).unwrap();
     assert_eq!(s.verify(&r2, &desc_hash, &image_id).unwrap(), b2);
-    let ino = |r: &BundleRef| fs::metadata(vdir(d.path(), r).join("w.bin")).unwrap().ino();
+    let ino = |r: &BundleRef| file_identity(&vdir(d.path(), r).join("w.bin"));
     assert_eq!(ino(&r1), ino(&r2), "W is shared, not copied");
     assert_accounting(&s);
 

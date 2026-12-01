@@ -50,9 +50,50 @@ sysroot=$("$rustc_bin" --print sysroot)
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 sep=$(printf '\037')
 CARGO_ENCODED_RUSTFLAGS="-C${sep}target-cpu=mvp${sep}-C${sep}target-feature=+bulk-memory,+multivalue,+mutable-globals,+nontrapping-fptoint,+reference-types,+sign-ext,-simd128,-relaxed-simd,-tail-call,-extended-const"
-CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS${sep}--remap-path-prefix=$sysroot/lib/rustlib/src/rust=/rustc/$commit"
-CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS${sep}--remap-path-prefix=$cargo_home=/cargo"
-CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS${sep}--remap-path-prefix=$PWD=/sdk"
+case "$(uname -s)" in
+MINGW* | MSYS* | CYGWIN*)
+    # Windows (git-bash). rustc sees Windows paths, and after a remapped prefix it joins the rest
+    # with '\', so a prefix remap alone would leave '/cargo\registry\…\lib.rs' in panic locations.
+    # Every source file of the build is therefore remapped whole, to the path a Linux build embeds,
+    # through an argument file (no length limit). This makes a build reproducible between Windows
+    # hosts and checkouts; it is not byte-identical to a Linux build (cargo hashes path dependencies'
+    # paths with the host's separator into their metadata).
+    win() { cygpath -w "$1"; }
+    sdk_w=$(win "$PWD")
+    cargo_home_w=$(win "$cargo_home")
+    CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS${sep}--remap-path-prefix=$sysroot\\lib\\rustlib\\src\\rust=/rustc/$commit"
+    CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS${sep}--remap-path-prefix=$cargo_home_w=/cargo"
+    CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS${sep}--remap-path-prefix=$sdk_w=/sdk"
+    remaps=$(mktemp)
+    # This SDK's sources: as cargo passes them (relative to the workspace) and absolute; `-L`
+    # follows the `reference` junction (git checks the symlink out as one on Windows).
+    find -L . -name target -prune -o -name '*.rs' -print | sed 's#^\./##' | while IFS= read -r rel; do
+        printf '%s\n' "--remap-path-prefix=$(printf '%s' "$rel" | tr '/' '\\')=$rel"
+        printf '%s\n' "--remap-path-prefix=$sdk_w\\$(printf '%s' "$rel" | tr '/' '\\')=/sdk/$rel"
+    done >>"$remaps"
+    # Registry dependencies: every package directory under the cargo home.
+    cargo metadata --locked --format-version 1 --filter-platform wasm32-unknown-unknown \
+        | grep -o '"manifest_path":"[^"]*"' | sed 's/"manifest_path":"//; s/"$//; s#\\\\#/#g' \
+        | while IFS= read -r manifest; do
+            dir=$(cygpath -u "$(dirname "$manifest")")
+            case "$dir" in "$(cygpath -u "$cargo_home")"/*) ;; *) continue ;; esac
+            find "$dir" -name target -prune -o -name '*.rs' -print
+        done | sort -u | while IFS= read -r f; do
+            rel=${f#"$(cygpath -u "$cargo_home")"/}
+            printf '%s\n' "--remap-path-prefix=$(win "$f")=/cargo/$rel"
+        done >>"$remaps"
+    # Named by its content, so that cargo, which compares the flags and not the file, rebuilds
+    # whenever the list changes.
+    argfile="$(cygpath -u "${TMP:-/tmp}")/zkminer-sdk-remaps-$(cksum <"$remaps" | cut -d' ' -f1).args"
+    mv "$remaps" "$argfile"
+    CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS${sep}@$(win "$argfile")"
+    ;;
+*)
+    CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS${sep}--remap-path-prefix=$sysroot/lib/rustlib/src/rust=/rustc/$commit"
+    CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS${sep}--remap-path-prefix=$cargo_home=/cargo"
+    CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS${sep}--remap-path-prefix=$PWD=/sdk"
+    ;;
+esac
 export CARGO_ENCODED_RUSTFLAGS
 
 messages=$(mktemp)

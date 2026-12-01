@@ -10,6 +10,7 @@
 
 mod common;
 
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex};
 
@@ -81,10 +82,18 @@ impl Reader {
     }
 }
 
+#[cfg(unix)]
 fn contents(a: &FetchedArtifact) -> Vec<u8> {
     let mut v = vec![0u8; a.len as usize];
     a.memfd.read_exact_at(&mut v, 0).unwrap();
     v
+}
+
+/// Windows: the bytes were copied out of the broker's section.
+#[cfg(windows)]
+fn contents(a: &FetchedArtifact) -> Vec<u8> {
+    assert_eq!(a.bytes.len() as u64, a.len);
+    a.bytes.clone()
 }
 
 #[tokio::test]

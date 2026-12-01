@@ -4,6 +4,7 @@
 //! The child is this test binary re-executed on `child_entry` (the runner binary itself calls
 //! `restrict_self` first, which this branch does not implement). Only this test binary reads the
 //! variable that selects child mode; the runner binary has no such switch.
+#![cfg(unix)]
 
 mod common;
 

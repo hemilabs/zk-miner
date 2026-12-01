@@ -319,6 +319,19 @@ fn timed_out(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
 }
 
+/// Windows: `BCryptGenRandom`, with the same fallback.
+#[cfg(windows)]
+fn random_id() -> u16 {
+    match crate::winpipe::random_bytes::<2>() {
+        Ok(b) => u16::from_ne_bytes(b),
+        Err(_) => {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            t.subsec_nanos() as u16
+        }
+    }
+}
+
+#[cfg(unix)]
 fn random_id() -> u16 {
     let mut b = [0u8; 2];
     // SAFETY: getrandom into a 2-byte buffer.
@@ -469,7 +482,17 @@ pub fn parse_resolv_conf(text: &str) -> Vec<SocketAddr> {
         .collect()
 }
 
+/// Windows: the DNS servers of every adapter (`GetAdaptersAddresses`, through netguard, which
+/// refuses the same servers in its floor), on port 53, in netguard's (sorted) order. Read by the
+/// miner (the connector resolves with them) and by the broker before it serves (its floor refuses
+/// them). Empty if they cannot be read.
+#[cfg(windows)]
+pub fn system_servers() -> Vec<SocketAddr> {
+    zkminer_netguard::system_resolvers().into_iter().map(|ip| SocketAddr::new(ip, DNS_PORT)).collect()
+}
+
 /// The system's servers (`/etc/resolv.conf`); read before the sandbox, which grants no files.
+#[cfg(unix)]
 pub fn system_servers() -> Vec<SocketAddr> {
     std::fs::read_to_string("/etc/resolv.conf").map(|t| parse_resolv_conf(&t)).unwrap_or_default()
 }
@@ -722,7 +745,11 @@ mod tests {
         let fast = Duration::from_millis(300);
         assert_eq!(Resolver::new(vec![wrong_id], fast).query(&q, QType::A).await, Err(DnsError::NotOurs));
         assert_eq!(Resolver::new(vec![silent], fast).query(&q, QType::A).await, Err(DnsError::Timeout));
+        #[cfg(unix)]
         assert!(matches!(Resolver::new(vec![closed], fast).query(&q, QType::A).await, Err(DnsError::Io(_))));
+        // Windows retries a refused SYN for about two seconds before it reports the refusal.
+        #[cfg(windows)]
+        assert!(matches!(Resolver::new(vec![closed], fast).query(&q, QType::A).await, Err(DnsError::Io(_) | DnsError::Timeout)));
         let r = Resolver::new(vec![closed, wrong_id, silent, good], fast);
         assert_eq!(r.query(&q, QType::A).await.unwrap(), vec![IpAddr::from([9, 9, 9, 9])]);
         let rb = Resolver::new(vec![wrong_id, good], fast);

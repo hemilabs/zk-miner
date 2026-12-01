@@ -19,6 +19,9 @@
 //! `ZKMINER_TEST_RISC0_CPU_WORKER` may name a prebuilt `zkminer-prove-risc0-cpu`; otherwise it is
 //! built into this test's target dir. The tests run one at a time (they share the delegated cgroup
 //! root, and the abort test watches it).
+//!
+//! Linux only (cgroups, Landlock, seccomp); see `windows_builder_e2e.rs` for Windows.
+#![cfg(target_os = "linux")]
 
 use std::future::Future;
 use std::io::Write;

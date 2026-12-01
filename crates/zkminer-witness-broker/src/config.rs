@@ -142,6 +142,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -1155,6 +1156,10 @@ fn read_key(alias: &str, path: &Path) -> Result<Secret, ConfigError> {
     if !meta.is_file() {
         return invalid(format!("{alias}: key_file is not a regular file"));
     }
+    // Windows has no mode bits: a key file's access is its ACL, inherited from the miner's data
+    // directory, and the broker reads its keys before it serves (outside the AppContainer's
+    // reach afterwards: the key directory is not granted to the broker's SID).
+    #[cfg(unix)]
     if meta.permissions().mode() & 0o007 != 0 {
         return invalid(format!("{alias}: key_file is accessible by others (chmod o-rwx)"));
     }
@@ -1219,7 +1224,11 @@ pub(crate) mod tests {
     pub(crate) fn write_key(dir: &Path, name: &str, key: &str, mode: u32) -> PathBuf {
         let p = dir.join(name);
         std::fs::write(&p, key).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        // No mode bits on Windows (see `read_key`).
+        #[cfg(windows)]
+        let _ = mode;
         p
     }
 
@@ -1278,8 +1287,8 @@ cidrs = ["10.0.0.5"]
 alias = "artifact-mirror"
 url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
 "#,
-            spool = dir.join("spool").display(),
-            dir = dir.display()
+            spool = crate::testkit::toml_path(&dir.join("spool")),
+            dir = crate::testkit::toml_path(dir)
         )
     }
 
@@ -1326,8 +1335,15 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
         assert_eq!(c.held_lock_reserved_bytes(), 64 << 20);
     }
 
+    #[cfg(unix)]
     fn minimal(extra: &str) -> String {
         format!("chain_rpc_host = \"rpc.hemi.network\"\nspool_dir = \"/tmp/spool\"\n{extra}")
+    }
+
+    /// Windows: an absolute spool path has a drive.
+    #[cfg(windows)]
+    fn minimal(extra: &str) -> String {
+        format!("chain_rpc_host = \"rpc.hemi.network\"\nspool_dir = \"C:/zkminer-tests/spool\"\n{extra}")
     }
 
     fn err(text: &str, dir: &Path) -> String {
@@ -1366,8 +1382,13 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
             ("10.1.2.3:8545", "http://10.1.2.3:9000"),
             ("[2001:db8::1]", "http://[2001:db8:0::1]/"),
         ] {
+            #[cfg(unix)]
             let text = format!(
                 "chain_rpc_host = \"{host}\"\nspool_dir = \"/s\"\n[artifacts]\nalias = \"a\"\nurl = \"{url}\"\nchain_id = 1\n"
+            );
+            #[cfg(windows)]
+            let text = format!(
+                "chain_rpc_host = \"{host}\"\nspool_dir = \"C:/s\"\n[artifacts]\nalias = \"a\"\nurl = \"{url}\"\nchain_id = 1\n"
             );
             assert!(err(&text, dir.path()).contains("chain_rpc_host"), "{host} vs {url}");
         }
@@ -1395,6 +1416,7 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
         assert!(err(&ep("https://x.example/?k={key}", "key_file = \"ok.key\""), d).contains("path"));
         assert!(err(&ep("https://{key}.example/", "key_file = \"ok.key\""), d).contains("path"));
         assert!(err(&ep("https://x.example/{key}/{key}", "key_file = \"ok.key\""), d).contains("more than once"));
+        #[cfg(unix)]
         assert!(err(&ep("https://x.example/{key}", "key_file = \"world.key\""), d).contains("others"));
         assert!(err(&ep("https://x.example/{key}", "key_file = \"bad.key\""), d).contains("[A-Za-z0-9._~-]"));
         assert!(err(&ep("https://x.example/{key}", "key_file = \"empty.key\""), d).contains("empty"));

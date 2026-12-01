@@ -22,6 +22,10 @@ pub(crate) mod control;
 pub mod dns;
 pub mod egress;
 pub mod evm_rpc;
+#[cfg(unix)]
+pub mod fdpass;
+#[cfg(windows)]
+#[path = "fdpass_windows.rs"]
 pub mod fdpass;
 pub mod hooks;
 pub mod hostinfo;
@@ -35,8 +39,13 @@ pub(crate) mod selftest;
 pub mod spool;
 #[doc(hidden)]
 pub mod testkit;
+#[cfg(windows)]
+pub mod winpipe;
 
+#[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
+#[cfg(windows)]
+use std::os::windows::io::{AsHandle, OwnedHandle as OwnedFd};
 
 pub use client::BrokerClient;
 pub use config::{BrokerConfig, HostFacts};
@@ -58,9 +67,17 @@ pub async fn serve(config: BrokerConfig, control: OwnedFd, connector: OwnedFd) -
 }
 
 /// [`serve`] with explicit seams (tests).
+///
+/// On Windows `control` and `connector` are the broker's ends of two pipes from
+/// [`winpipe::pair`] (handles, not fds).
 pub async fn serve_with(mut config: BrokerConfig, control: OwnedFd, connector: OwnedFd, hooks: Hooks) -> anyhow::Result<()> {
+    #[cfg(unix)]
     if !fdpass::is_unix_stream(control.as_fd()) {
         anyhow::bail!("the control fd is not a Unix stream socket");
+    }
+    #[cfg(windows)]
+    if !fdpass::is_pipe(control.as_handle()) {
+        anyhow::bail!("the control handle is not a pipe");
     }
     let wait = connector::request_budget(config.timeouts.connect()) + std::time::Duration::from_secs(2);
     let connector = std::sync::Arc::new(connector::ConnectorClient::new(connector, wait)?);
@@ -88,7 +105,11 @@ pub async fn serve_with(mut config: BrokerConfig, control: OwnedFd, connector: O
             }
         });
     }
+    #[cfg(unix)]
     fdpass::set_nonblocking(&control)?;
+    #[cfg(unix)]
     let sock = tokio::net::UnixStream::from_std(std::os::unix::net::UnixStream::from(control))?;
+    #[cfg(windows)]
+    let sock = winpipe::Pipe::from_handle(control)?;
     control::run(broker, sock).await
 }

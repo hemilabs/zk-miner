@@ -6,6 +6,7 @@ use zkminer_witness::bundle::StoreIdentity;
 use zkminer_witness_store::{ExpectedIdentity, Store, StoreError, StoreIdentityInit, StoreOptions};
 
 /// The free-space floor in bytes: `pct` percent of the filesystem holding `dir`.
+#[cfg(unix)]
 pub fn free_floor_bytes(dir: &std::path::Path, pct: f64) -> std::io::Result<u64> {
     let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())
         .map_err(|_| std::io::Error::other("path contains NUL"))?;
@@ -15,6 +16,13 @@ pub fn free_floor_bytes(dir: &std::path::Path, pct: f64) -> std::io::Result<u64>
         return Err(std::io::Error::last_os_error());
     }
     let size = (st.f_blocks as u128) * (st.f_frsize as u128);
+    Ok(((size as f64) * pct / 100.0) as u64)
+}
+
+/// The free-space floor in bytes: `pct` percent of the volume holding `dir`.
+#[cfg(windows)]
+pub fn free_floor_bytes(dir: &std::path::Path, pct: f64) -> std::io::Result<u64> {
+    let size = crate::winio::total_bytes(dir)?;
     Ok(((size as f64) * pct / 100.0) as u64)
 }
 

@@ -18,11 +18,13 @@ fn u16_at(b: &[u8], o: usize) -> usize {
 fn u32_at(b: &[u8], o: usize) -> usize {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize
 }
+#[cfg(unix)]
 fn u64_at(b: &[u8], o: usize) -> usize {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) as usize
 }
 
 /// The `DT_NEEDED` entries of a little-endian ELF64 file.
+#[cfg(unix)]
 fn needed(path: &str) -> Vec<String> {
     let b = std::fs::read(path).unwrap();
     assert_eq!(&b[..4], b"\x7fELF");
@@ -49,6 +51,56 @@ fn needed(path: &str) -> Vec<String> {
     out
 }
 
+/// The DLLs a PE32+ file imports (its import directory's names).
+#[cfg(windows)]
+fn imported_dlls(path: &str) -> Vec<String> {
+    let b = std::fs::read(path).unwrap();
+    assert_eq!(&b[..2], b"MZ");
+    let pe = u32_at(&b, 0x3c);
+    assert_eq!(&b[pe..pe + 4], b"PE\0\0");
+    let coff = pe + 4;
+    let (nsections, opt_size) = (u16_at(&b, coff + 2), u16_at(&b, coff + 16));
+    let opt = coff + 20;
+    assert_eq!(u16_at(&b, opt), 0x20b, "PE32+");
+    // Data directory 1 (imports) of a PE32+ optional header.
+    let import_rva = u32_at(&b, opt + 112 + 8);
+    let sections = opt + opt_size;
+    let to_offset = |rva: usize| -> usize {
+        for i in 0..nsections {
+            let s = sections + i * 40;
+            let (vsize, va, raw) = (u32_at(&b, s + 8), u32_at(&b, s + 12), u32_at(&b, s + 20));
+            if rva >= va && rva < va + vsize.max(u32_at(&b, s + 16)) {
+                return rva - va + raw;
+            }
+        }
+        panic!("RVA {rva:#x} in no section");
+    };
+    let mut out = Vec::new();
+    let mut d = to_offset(import_rva);
+    loop {
+        let name_rva = u32_at(&b, d + 12);
+        if name_rva == 0 {
+            break;
+        }
+        let start = to_offset(name_rva);
+        let end = start + b[start..].iter().position(|&c| c == 0).unwrap();
+        out.push(String::from_utf8_lossy(&b[start..end]).to_ascii_lowercase());
+        d += 20;
+    }
+    out
+}
+
+#[cfg(windows)]
+#[test]
+fn the_broker_binary_links_no_openssl() {
+    let dlls = imported_dlls(BROKER);
+    assert!(dlls.iter().any(|l| l == "kernel32.dll"), "the parser found the import directory: {dlls:?}");
+    for l in &dlls {
+        assert!(!l.starts_with("libssl") && !l.starts_with("libcrypto") && !l.starts_with("ssleay") && !l.starts_with("libeay"), "the broker links {l}: {dlls:?}");
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn the_broker_binary_links_no_openssl() {
     let libs = needed(BROKER);

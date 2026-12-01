@@ -563,9 +563,13 @@ impl SimHost {
         router: Address,
         prover: Address,
     ) -> Result<Self> {
+        #[cfg(target_os = "linux")]
         let root = zkminer_witness_sandbox::delegated_root().context(
             "the delegated cgroup (run it as `systemd-run --user --scope -p Delegate=yes -- zkminer simulate …`)",
         )?;
+        // Windows: no cgroups; each sandboxed child's job object holds its limits.
+        #[cfg(windows)]
+        let root = PathBuf::new();
         let spawner = Spawner::new().context("the spawner thread")?;
         let w = &config.witness;
         let builder_binary = existing(paths::binary(w.builder_binary.as_deref(), paths::BUILDER_BINARY)?)?;
@@ -575,19 +579,38 @@ impl SimHost {
         )?)?;
         let broker_binary =
             existing(paths::binary(config.broker.as_ref().and_then(|b| b.binary.as_deref()), paths::BROKER_BINARY)?)?;
-        let probe = existing(paths::binary(None, zkminer_witness_sandbox::probe::PROBE_BINARY)?)?;
         // The miner serves nothing without a passing sandbox self-test; neither does this.
-        let mode = match w.sandbox_mode {
-            zkminer_config::witness::SandboxModeConfig::System => zkminer_witness_sandbox::SandboxMode::System,
-            zkminer_config::witness::SandboxModeConfig::Rootless => zkminer_witness_sandbox::SandboxMode::Rootless,
-        };
-        let (p, s) = (probe, secret.to_path_buf());
-        let report = tokio::time::timeout(SETUP_BOUND, spawner.run_async(move || zkminer_witness_sandbox::self_test(mode, &p, &s)))
+        #[cfg(target_os = "linux")]
+        {
+            let probe = existing(paths::binary(None, zkminer_witness_sandbox::probe::PROBE_BINARY)?)?;
+            let mode = match w.sandbox_mode {
+                zkminer_config::witness::SandboxModeConfig::System => zkminer_witness_sandbox::SandboxMode::System,
+                zkminer_config::witness::SandboxModeConfig::Rootless => zkminer_witness_sandbox::SandboxMode::Rootless,
+            };
+            let (p, s) = (probe, secret.to_path_buf());
+            let report =
+                tokio::time::timeout(SETUP_BOUND, spawner.run_async(move || zkminer_witness_sandbox::self_test(mode, &p, &s)))
+                    .await
+                    .context("the sandbox self-test did not finish")??;
+            if !report.passed() {
+                let failed: Vec<String> =
+                    report.checks.iter().filter(|c| !c.passed).map(|c| format!("{}: {}", c.name, c.detail)).collect();
+                bail!("the sandbox self-test failed: {}", failed.join("; "));
+            }
+        }
+        // Windows: the probe in every role's AppContainer and job object (its own test file stands
+        // in for the miner's secret).
+        #[cfg(windows)]
+        {
+            let _ = secret;
+            let probe = existing(paths::binary(None, paths::PROBE_BINARY)?)?;
+            tokio::time::timeout(
+                SETUP_BOUND,
+                spawner.run_async(move || zkminer_witness_host::sandbox_check::self_test(&probe)),
+            )
             .await
-            .context("the sandbox self-test did not finish")??;
-        if !report.passed() {
-            let failed: Vec<String> = report.checks.iter().filter(|c| !c.passed).map(|c| format!("{}: {}", c.name, c.detail)).collect();
-            bail!("the sandbox self-test failed: {}", failed.join("; "));
+            .context("the sandbox self-test did not finish")??
+            .map_err(|e| anyhow::anyhow!("the sandbox self-test failed: {e}"))?;
         }
         let execute_build = execute_worker_build(&execute_binary, &root, SETUP_BOUND)
             .await
@@ -932,15 +955,18 @@ fn halve_endpoint_rates(v: &mut toml::Value) {
 
 /// Writes `text` to a new file only this user can read (a broker configuration may carry endpoint
 /// keys).
+///
+/// Windows: the file inherits its directory's ACL, which under the user's profile (simulate's work
+/// directory, `~/.zkminer/simulate`) grants only the user, SYSTEM and Administrators.
 fn write_private(path: &Path, text: &str) -> Result<()> {
     use std::io::Write;
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut f = options.open(path).with_context(|| format!("creating {}", path.display()))?;
     f.write_all(text.as_bytes()).with_context(|| format!("writing {}", path.display()))
 }
 
@@ -2572,8 +2598,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("broker.toml");
         write_private(&path, "x").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         assert!(write_private(&path, "y").is_err());
     }
 
@@ -2582,12 +2611,14 @@ mod tests {
     /// relative `key_file` of the copy is the original's, made absolute.
     #[test]
     fn a_relative_key_file_survives_the_copy() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         use zkminer_witness_broker::config::BrokerConfig;
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         for (name, key) in [("base.key", "secret-key"), ("art.key", "art-key")] {
             let path = a.path().join(name);
             std::fs::write(&path, format!("{key}\n")).unwrap();
+            #[cfg(unix)]
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         let text = format!(
@@ -2597,8 +2628,8 @@ mod tests {
              url = \"https://abs.example.net/v2/{{key}}\"\nchain_id = 8453\nmethod_sets = [\"state-read\"]\n\
              key_file = \"{}\"\n[artifacts]\nalias = \"hemi\"\nurl = \"https://hemi.example.net/\"\nchain_id = 743111\n\
              key_file = \"./art.key\"\nkey_header = \"x-api-key\"\n",
-            a.path().join("spool").display(),
-            a.path().join("base.key").display(),
+            zkminer_witness_broker::testkit::toml_path(&a.path().join("spool")),
+            zkminer_witness_broker::testkit::toml_path(&a.path().join("base.key")),
         );
         let original = a.path().join("broker.toml");
         std::fs::write(&original, &text).unwrap();

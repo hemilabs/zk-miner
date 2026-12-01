@@ -58,9 +58,11 @@ sha2 = "0.10"
 [target.'cfg(target_os = "linux")'.dependencies]
 zkminer-witness-sandbox = { workspace = true }
 
-# Loads the GPU vendors' telemetry libraries, which ship with their drivers.
+# Loads the GPU vendors' telemetry libraries, which ship with their drivers. The sandbox (AppContainer,
+# job object) and pipes of the sandboxed witness execute (`witness_exec`).
 [target.'cfg(windows)'.dependencies]
 libloading = "0.8"
+zkminer-witness-winsandbox = { path = "../zkminer-witness-winsandbox" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

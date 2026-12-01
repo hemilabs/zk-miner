@@ -1,6 +1,7 @@
 //! F3 under injected faults: `open` and `init` return nothing but `Unavailable` (BadLayout or an
 //! I/O kind) — never Corrupt, Missing or RetentionFull — and a later attempt succeeds.
 
+use crate::fsutil::errc;
 use std::fs;
 use std::path::Path;
 
@@ -9,7 +10,7 @@ use super::unavailable;
 use crate::faults::{self, Op};
 use crate::*;
 
-const ENOSPC: UnavailableKind = UnavailableKind::Io { errno: Some(libc::ENOSPC) };
+const ENOSPC: UnavailableKind = UnavailableKind::Io { errno: Some(errc::ENOSPC) };
 
 fn open_err(dir: &Path) -> StoreError {
     Store::open(dir, &expected(dir), opts()).unwrap_err()
@@ -22,17 +23,17 @@ fn open_under_faults_is_only_unavailable() {
     let s = open(root);
     let r = put_and_publish(&s, &Spec::new(job(1)), &witness(1, 800));
     drop(s);
-    let root_s = root.to_string_lossy().into_owned();
+    let root_s = root.to_string_lossy().replace('\\', "/"); // the seam names paths with `/`
 
     // Repairing a lost counter is open's one write.
     let cases: [(Op, &str, i32, u32, UnavailableKind); 6] = [
-        (Op::Create, ".part", libc::ENOSPC, 0, ENOSPC),
-        (Op::Write, ".part", libc::ENOSPC, 0, ENOSPC),
-        (Op::Write, ".part", libc::EDQUOT, 0, ENOSPC),
-        (Op::Fsync, ".part", libc::EIO, 0, UnavailableKind::Eio),
-        (Op::Rename, ".part", libc::EIO, 0, UnavailableKind::Eio),
+        (Op::Create, ".part", errc::ENOSPC, 0, ENOSPC),
+        (Op::Write, ".part", errc::ENOSPC, 0, ENOSPC),
+        (Op::Write, ".part", errc::EDQUOT, 0, ENOSPC),
+        (Op::Fsync, ".part", errc::EIO, 0, UnavailableKind::Eio),
+        (Op::Rename, ".part", errc::EIO, 0, UnavailableKind::Eio),
         // The root's fsync after the rename (the part file's fsync is skipped).
-        (Op::Fsync, &root_s, libc::EIO, 1, UnavailableKind::Eio),
+        (Op::Fsync, &root_s, errc::EIO, 1, UnavailableKind::Eio),
     ];
     for (op, sub, errno, skip, want) in cases {
         fs::remove_file(root.join("next_version")).unwrap();
@@ -49,18 +50,18 @@ fn open_under_faults_is_only_unavailable() {
     // Removing `tmp/` debris.
     fs::write(root.join("tmp/junk"), b"x").unwrap();
     let f = faults::install();
-    f.fail(Op::Unlink, "junk", libc::EIO, 0, 1);
+    f.fail(Op::Unlink, "junk", errc::EIO, 0, 1);
     assert_eq!(unavailable(open_err(root)), UnavailableKind::Eio);
-    f.fail(Op::Unlink, "junk", libc::EROFS, 0, 1);
+    f.fail(Op::Unlink, "junk", errc::EROFS, 0, 1);
     assert_eq!(unavailable(open_err(root)), UnavailableKind::ReadOnly);
     drop(f);
 
     // Reads during the scan.
     let reads: [(&str, i32, UnavailableKind); 4] = [
-        ("bundle.json", libc::EIO, UnavailableKind::Eio),
-        ("bundle.json", libc::ENOMEM, UnavailableKind::Io { errno: Some(libc::ENOMEM) }),
-        (&format!("/bundles/{}", hex::encode(r.job_id)), libc::EIO, UnavailableKind::Eio),
-        ("/pins", libc::EIO, UnavailableKind::Eio),
+        ("bundle.json", errc::EIO, UnavailableKind::Eio),
+        ("bundle.json", errc::ENOMEM, UnavailableKind::Io { errno: Some(errc::ENOMEM) }),
+        (&format!("/bundles/{}", hex::encode(r.job_id)), errc::EIO, UnavailableKind::Eio),
+        ("/pins", errc::EIO, UnavailableKind::Eio),
     ];
     for (sub, errno, want) in reads {
         let f = faults::install();
@@ -69,7 +70,7 @@ fn open_under_faults_is_only_unavailable() {
     }
     // An ENOENT while reading is not a missing bundle at open either.
     let f = faults::install();
-    f.fail(Op::Open, "/bundles", libc::ENOENT, 0, 1);
+    f.fail(Op::Open, "/bundles", errc::ENOENT, 0, 1);
     assert!(open_err(root).is_unavailable());
     drop(f);
 
@@ -81,13 +82,13 @@ fn open_under_faults_is_only_unavailable() {
 #[test]
 fn init_under_faults_is_only_unavailable_and_can_be_rerun() {
     let cases: [(Op, &str, i32, UnavailableKind); 7] = [
-        (Op::Create, ".lock", libc::ENOSPC, ENOSPC),
-        (Op::Mkdir, "bundles", libc::ENOSPC, ENOSPC),
-        (Op::Mkdir, "verdicts", libc::EIO, UnavailableKind::Eio),
-        (Op::Write, ".part", libc::ENOSPC, ENOSPC),
-        (Op::Fsync, ".part", libc::EIO, UnavailableKind::Eio),
-        (Op::Rename, ".part", libc::EROFS, UnavailableKind::ReadOnly),
-        (Op::Chmod, ".part", libc::EPERM, UnavailableKind::Io { errno: Some(libc::EPERM) }),
+        (Op::Create, ".lock", errc::ENOSPC, ENOSPC),
+        (Op::Mkdir, "bundles", errc::ENOSPC, ENOSPC),
+        (Op::Mkdir, "verdicts", errc::EIO, UnavailableKind::Eio),
+        (Op::Write, ".part", errc::ENOSPC, ENOSPC),
+        (Op::Fsync, ".part", errc::EIO, UnavailableKind::Eio),
+        (Op::Rename, ".part", errc::EROFS, UnavailableKind::ReadOnly),
+        (Op::Chmod, ".part", errc::EPERM, UnavailableKind::Io { errno: Some(errc::EPERM) }),
     ];
     for (op, sub, errno, want) in cases {
         let d = tmpdir();
@@ -104,6 +105,7 @@ fn init_under_faults_is_only_unavailable_and_can_be_rerun() {
 
 /// The dedicated-mount check: `/dev/shm` is always its own mount; a directory on the test disk is
 /// not (tests cannot mount, so the store-level refusal is tested on plain directories elsewhere).
+#[cfg(target_os = "linux")]
 #[test]
 fn the_mount_check_tells_a_mount_point_from_a_directory() {
     use crate::fsutil::Dir;
@@ -111,5 +113,18 @@ fn the_mount_check_tells_a_mount_point_from_a_directory() {
     assert!(is_mount_root(&Dir::open_path(Path::new("/dev/shm")).unwrap()).unwrap());
     assert!(is_mount_root(&Dir::open_path(Path::new("/")).unwrap()).is_ok());
     let d = tmpdir();
+    assert!(!is_mount_root(&Dir::open_path(d.path()).unwrap()).unwrap());
+}
+
+/// The dedicated-mount check on Windows: the root directory of the test disk's volume is a mount
+/// root; a directory on it is not.
+#[cfg(windows)]
+#[test]
+fn the_mount_check_tells_a_volume_root_from_a_directory() {
+    use crate::fsutil::Dir;
+    use crate::store::is_mount_root;
+    let d = tmpdir();
+    let volume_root: std::path::PathBuf = d.path().components().take(2).collect();
+    assert!(is_mount_root(&Dir::open_path(&volume_root).unwrap()).unwrap(), "{}", volume_root.display());
     assert!(!is_mount_root(&Dir::open_path(d.path()).unwrap()).unwrap());
 }

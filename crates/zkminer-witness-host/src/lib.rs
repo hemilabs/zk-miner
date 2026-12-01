@@ -8,5 +8,9 @@ pub mod broker_proc;
 pub mod builder_run;
 pub mod paths;
 pub mod pipeline;
+#[cfg(windows)]
+pub mod sandbox_check;
 pub mod spawner;
 pub mod store_open;
+#[cfg(windows)]
+pub mod winio;

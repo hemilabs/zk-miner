@@ -43,12 +43,13 @@ zkminer-witness = { workspace = true }
 # `cargo --config`, as Makefile.mac's SP1_SRC=local does, reaches it too).
 sp1-sdk = { version = "6.0", default-features = false, features = ["blocking"], optional = true }
 
-# Serving witness-construction jobs needs the rootless sandbox (Landlock, seccomp, cgroup v2) and the
-# retention store's `*at` syscalls: Linux only. Elsewhere `[witness] enabled` is refused at startup.
-[target.'cfg(target_os = "linux")'.dependencies]
+# Serving witness-construction jobs needs a sandbox and the retention store: on Linux the rootless
+# sandbox (Landlock, seccomp, cgroup v2) and the store's `*at` syscalls, on Windows the AppContainer
+# sandbox (`zkminer-witness-winsandbox`) and the store's handle-relative opens. Elsewhere `[witness]
+# enabled` is refused at startup.
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
 zkminer-witness-host = { path = "../zkminer-witness-host" }
 zkminer-witness-store = { workspace = true }
-zkminer-witness-sandbox = { workspace = true }
 zkminer-witness-broker = { path = "../zkminer-witness-broker" }
 zkminer-netguard = { workspace = true, features = ["client"] }
 # `zkminer artifact publish --kind builder`: the file must parse as a WASM module (the builder's pin).
@@ -67,7 +68,16 @@ hmac = "0.12"
 aes = "0.8"
 ctr = "0.9"
 hex = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zkminer-witness-sandbox = { workspace = true }
 libc = "0.2"
+
+# Windows: the sandbox self-test's report (`zkminer witness self-test`, `doctor`) and the console
+# calls of `artifact publish`'s password prompt (echo off, the console's own input).
+[target.'cfg(windows)'.dependencies]
+zkminer-witness-winsandbox = { path = "../zkminer-witness-winsandbox" }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 
 # `run::segment_disk::free_bytes` (statvfs) on every Unix; Linux has it in the table above. Without it
 # the miner did not build on macOS (W11-ON37).

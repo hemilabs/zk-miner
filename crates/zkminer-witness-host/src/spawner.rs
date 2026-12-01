@@ -3,6 +3,10 @@
 //! `prepare_command` sets `PR_SET_PDEATHSIG(SIGKILL)`, which the kernel ties to the *thread* that
 //! forked the child, not the process: a child spawned from a tokio blocking-pool thread is killed
 //! when that thread idles out (after ten seconds). The spawner thread lives as long as the miner.
+//!
+//! Windows has no such tie: a sandboxed child lives in a kill-on-close job object whose handle the
+//! miner holds (`zkminer-witness-winsandbox`), whatever thread created it. The spawner is kept
+//! there with the same API (callers need not care), and the Windows spawns do not need it.
 
 use std::io;
 use std::process::Child;
@@ -74,6 +78,7 @@ mod tests {
     use super::*;
     use std::process::{Command, Stdio};
 
+    #[cfg(unix)]
     #[test]
     fn spawns_on_its_own_thread() {
         let s = Spawner::new().unwrap();
@@ -88,5 +93,22 @@ mod tests {
         assert_ne!(rx.recv().unwrap(), caller);
         assert!(child.wait().unwrap().success());
         assert!(s.spawn(|| Command::new("/nonexistent/binary").spawn()).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spawns_on_its_own_thread() {
+        let s = Spawner::new().unwrap();
+        let caller = thread::current().id();
+        let (tx, rx) = mpsc::channel();
+        let mut child = s
+            .spawn(move || {
+                tx.send(thread::current().id()).unwrap();
+                Command::new("cmd").args(["/C", "exit", "0"]).stdin(Stdio::null()).spawn()
+            })
+            .unwrap();
+        assert_ne!(rx.recv().unwrap(), caller);
+        assert!(child.wait().unwrap().success());
+        assert!(s.spawn(|| Command::new("C:/nonexistent/binary.exe").spawn()).is_err());
     }
 }

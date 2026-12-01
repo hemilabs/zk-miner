@@ -66,6 +66,18 @@
 //! interval `t`) and at most the endpoint's `max_concurrency` are in flight per endpoint; past them
 //! a request waits, and is answered [`Status::RateLimited`] when its time runs out. A request is
 //! always answered within [`request_budget`].
+//!
+//! # Windows
+//!
+//! The socket is a pipe ([`crate::winpipe::pair`]), and the broker, in an AppContainer with no
+//! network capability, can connect nothing itself. A connected socket is handed over with
+//! `WSADuplicateSocketW` for the broker's process id: every answer is [`WIRE_RESPONSE_LEN`] bytes,
+//! the 40-byte [`Response`] followed by the `WSAPROTOCOL_INFOW` the broker makes its socket from
+//! (`WSASocketW(FROM_PROTOCOL_INFO)`), all zero exactly when the status is not
+//! [`Status::Connected`]. The connector therefore needs the broker's process
+//! ([`crate::fdpass::BrokerPeer`]) for each session. Nothing travels the other way but requests.
+//! Without `seccomp` there is no filter on the broker's socket options (see the self-test's
+//! Windows notes).
 
 pub mod client;
 pub mod server;
@@ -82,6 +94,9 @@ pub use server::{Connector, CutOff, SessionEnd};
 pub const REQUEST_LEN: usize = 32;
 /// Bytes in a response frame.
 pub const RESPONSE_LEN: usize = 40;
+/// Windows: bytes in an answer on the wire, the response and the handed socket's protocol info.
+#[cfg(windows)]
+pub const WIRE_RESPONSE_LEN: usize = RESPONSE_LEN + crate::fdpass::PROTOCOL_INFO_LEN;
 const REQUEST_MAGIC: [u8; 4] = *b"zkcq";
 const RESPONSE_MAGIC: [u8; 4] = *b"zkcr";
 /// The protocol version both sides speak.

@@ -1,5 +1,6 @@
 //! F1, F5, F8: what an fsync or rename failure leaves, and the order of removal.
 
+use crate::fsutil::errc;
 use super::common::*;
 use super::{poisoned, unavailable};
 use crate::faults::{self, Op};
@@ -75,7 +76,7 @@ fn a_publish_whose_final_fsync_fails_is_rolled_back_and_poisons() {
     s.pin(&rec).unwrap();
 
     let f = faults::install();
-    f.fail(Op::Fsync, &key_sub(&old), libc::EIO, 0, 1);
+    f.fail(Op::Fsync, &key_sub(&old), errc::EIO, 0, 1);
     let mut wr = s.begin_bundle(b.job_id, b.descriptor_hash, b.prover, 1 << 20).unwrap();
     wr.write_w(&w).unwrap();
     let v = wr.version();
@@ -110,7 +111,7 @@ fn a_pin_whose_directory_fsync_fails_poisons_and_protects() {
     s.mark_recovery_scan_complete();
 
     let f = faults::install();
-    f.fail(Op::Fsync, "/pins", libc::EIO, 0, 1);
+    f.fail(Op::Fsync, "/pins", errc::EIO, 0, 1);
     assert_eq!(unavailable(s.pin(&rec).unwrap_err()), UnavailableKind::Eio);
     assert!(pin_file(d.path(), &r).exists(), "the rename happened");
     assert_eq!(s.pin_status(&r.key()), PinStatus::Unreadable);
@@ -150,7 +151,7 @@ fn a_failed_re_pin_keeps_the_last_durable_pin_readable() {
     again.reopen_count = Some(1);
 
     let f = faults::install();
-    f.fail(Op::Fsync, "/pins", libc::EIO, 0, 1);
+    f.fail(Op::Fsync, "/pins", errc::EIO, 0, 1);
     assert_eq!(unavailable(s.pin(&again).unwrap_err()), UnavailableKind::Eio);
     assert!(s.is_poisoned());
     assert_eq!(s.pin_status(&r.key()), PinStatus::Unreadable, "every version protected");
@@ -176,7 +177,7 @@ fn a_re_pin_to_a_new_version_that_fails_keeps_the_old_pin_readable() {
     s.pin(&rec1).unwrap();
     let r2 = put_and_publish(&s, &spec, &witness(9, 3000));
     let f = faults::install();
-    f.fail(Op::Write, ".part", libc::ENOSPC, 0, 1);
+    f.fail(Op::Write, ".part", errc::ENOSPC, 0, 1);
     assert!(s.pin(&pin_rec(&s, &r2)).is_err());
     drop(f);
     assert!(!s.is_poisoned());
@@ -187,7 +188,7 @@ fn a_re_pin_to_a_new_version_that_fails_keeps_the_old_pin_readable() {
     assert!(s.evict_to(u64::MAX, &|_| 0).unwrap().evicted.is_empty(), "both versions protected");
     // An unpin that fails keeps it too.
     let f = faults::install();
-    f.fail(Op::Fsync, "/pins", libc::EIO, 0, 1);
+    f.fail(Op::Fsync, "/pins", errc::EIO, 0, 1);
     assert!(s.unpin(r1.job_id, r1.descriptor_hash, r1.prover).is_err());
     assert_eq!(s.pins(), vec![rec1]);
     drop(f);
@@ -209,7 +210,7 @@ fn a_pin_that_fails_before_its_rename_protects_without_poisoning() {
     s.mark_recovery_scan_complete();
 
     let f = faults::install();
-    f.fail(Op::Write, ".part", libc::ENOSPC, 0, 1);
+    f.fail(Op::Write, ".part", errc::ENOSPC, 0, 1);
     assert!(matches!(s.pin(&rec2).unwrap_err(), StoreError::RetentionFull(FullReason::Filesystem)));
     assert!(!s.is_poisoned());
     assert_eq!(s.pin_status(&r1.key()), PinStatus::Unreadable);
@@ -261,7 +262,7 @@ fn an_unpin_whose_fsync_fails_poisons_and_protects() {
     let r = put_and_publish(&s, &Spec::new(job(5)), &witness(5, 1000));
     s.pin(&pin_rec(&s, &r)).unwrap();
     let f = faults::install();
-    f.fail(Op::Fsync, "/pins", libc::EIO, 0, 1);
+    f.fail(Op::Fsync, "/pins", errc::EIO, 0, 1);
     assert_eq!(unavailable(s.unpin(r.job_id, r.descriptor_hash, r.prover).unwrap_err()), UnavailableKind::Eio);
     assert!(s.is_poisoned());
     assert_eq!(s.pin_status(&r.key()), PinStatus::Unreadable);
@@ -282,7 +283,8 @@ fn removal_fsyncs_the_old_parent_before_deleting() {
     let target = s.headroom().unwrap() + 1;
     assert_eq!(s.evict_to(target, &|m| m.bundle.version as u64).unwrap().evicted, vec![r1]);
     let m = f.take_mutations();
-    let key_dir = vdir(d.path(), &r1).parent().unwrap().to_string_lossy().into_owned();
+    // The seam names paths with `/`.
+    let key_dir = vdir(d.path(), &r1).parent().unwrap().to_string_lossy().replace('\\', "/");
     let pos = |pred: &dyn Fn(&String) -> bool| m.iter().position(pred).unwrap_or_else(|| panic!("{m:#?}"));
     let rename = pos(&|l| l.starts_with("Rename") && l.ends_with(&format!("/v{}", r1.version)));
     let fsync = pos(&|l| *l == format!("Fsync {key_dir}"));
@@ -300,7 +302,7 @@ fn an_eviction_whose_fsync_fails_has_already_left_the_index() {
     let r2 = put_and_publish(&s, &Spec::new(job(31)), &witness(31, 3000));
     s.mark_recovery_scan_complete();
     let f = faults::install();
-    f.fail(Op::Fsync, &key_sub(&r1), libc::EIO, 0, 1);
+    f.fail(Op::Fsync, &key_sub(&r1), errc::EIO, 0, 1);
     let e = s.evict_to(u64::MAX, &|m| m.bundle.version as u64).unwrap_err();
     assert_eq!(unavailable(e), UnavailableKind::Eio);
     assert!(s.is_poisoned());
@@ -327,7 +329,7 @@ fn publish_failures_before_and_after_a_visible_change() {
     let b = spec.bundle(&w);
     drop(s.put_elf(sha256(&elf(1)), &elf(1), &image_id).unwrap());
     let f = faults::install();
-    f.fail(Op::Mkdir, &hex::encode(job(7)), libc::ENOSPC, 0, 1);
+    f.fail(Op::Mkdir, &hex::encode(job(7)), errc::ENOSPC, 0, 1);
     let mut wr = s.begin_bundle(b.job_id, b.descriptor_hash, b.prover, 1 << 20).unwrap();
     wr.write_w(&w).unwrap();
     let v = wr.version();
@@ -336,7 +338,7 @@ fn publish_failures_before_and_after_a_visible_change() {
     assert_eq!(tmp_entries(d.path()), 0);
     assert_accounting(&s);
 
-    f.fail(Op::Fsync, "/bundles", libc::EIO, 0, 1);
+    f.fail(Op::Fsync, "/bundles", errc::EIO, 0, 1);
     let mut wr = s.begin_bundle(b.job_id, b.descriptor_hash, b.prover, 1 << 20).unwrap();
     wr.write_w(&w).unwrap();
     let v = wr.version();
@@ -358,7 +360,7 @@ fn a_failed_seal_is_never_retried() {
     let mut wr = s.begin_bundle(b.job_id, b.descriptor_hash, b.prover, 10).unwrap();
     wr.write_w(&[1, 2, 3]).unwrap();
     let f = faults::install();
-    f.fail(Op::Fsync, "w.bin", libc::EIO, 0, 1);
+    f.fail(Op::Fsync, "w.bin", errc::EIO, 0, 1);
     assert_eq!(unavailable(wr.seal_w().unwrap_err()), UnavailableKind::Eio);
     f.trace(true);
     assert!(matches!(wr.seal_w().unwrap_err(), StoreError::Rejected(Reject::WriterFailed)));

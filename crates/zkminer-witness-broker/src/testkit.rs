@@ -441,8 +441,56 @@ pub async fn test_connector(config: &BrokerConfig, hooks: &Hooks) -> Arc<Connect
     Connector::with_floor(config, dns_servers, floor).expect("connector")
 }
 
+/// The descriptor a channel end is: an fd (Linux), a pipe handle (Windows).
+#[cfg(unix)]
+pub type ChannelEnd = std::os::fd::OwnedFd;
+#[cfg(windows)]
+pub type ChannelEnd = std::os::windows::io::OwnedHandle;
+
+/// Windows: a [`test_connector`] session for `config`, the broker being this process: returns the
+/// broker's end of its pipe.
+#[cfg(windows)]
+pub async fn connector_end(config: &BrokerConfig, hooks: &Hooks) -> ChannelEnd {
+    let connector = test_connector(config, hooks).await;
+    let (conn_miner, conn_broker) = crate::winpipe::pair().expect("pipe pair");
+    tokio::spawn(connector.serve(conn_miner, crate::fdpass::BrokerPeer::current().expect("this process")));
+    conn_broker
+}
+
+/// Windows: [`spawn_broker`], also returning the connector and its session (the broker runs in
+/// this process, which is therefore the "broker process" handles go to).
+#[cfg(windows)]
+pub async fn spawn_broker_with_connector(
+    config: BrokerConfig,
+    hooks: Hooks,
+) -> (BrokerClient, tokio::task::JoinHandle<anyhow::Result<()>>, (Arc<Connector>, tokio::task::JoinHandle<SessionEnd>)) {
+    let peer = crate::fdpass::BrokerPeer::current().expect("this process");
+    let connector = test_connector(&config, &hooks).await;
+    let (conn_miner, conn_broker) = crate::winpipe::pair().expect("pipe pair");
+    let session = tokio::spawn(connector.clone().serve(conn_miner, peer.clone()));
+    let (miner, broker) = crate::winpipe::pair().expect("pipe pair");
+    let task = tokio::spawn(crate::serve_with(config, broker, conn_broker, hooks));
+    (BrokerClient::new(miner, peer).expect("client"), task, (connector, session))
+}
+
+/// The builder's side of a job pipe (Windows).
+#[cfg(windows)]
+pub struct FakeBuilder {
+    pub sock: crate::winpipe::Pipe,
+    pub max_response_bytes: u32,
+}
+
+#[cfg(windows)]
+impl FakeBuilder {
+    /// The builder end from [`crate::client::job_socketpair`].
+    pub fn new(sock: ChannelEnd, max_response_bytes: u32) -> Self {
+        Self { sock: crate::winpipe::Pipe::from_handle(sock).expect("pipe"), max_response_bytes }
+    }
+}
+
 /// A [`test_connector`] session for `config`: returns the broker's end of its socket (the
 /// broker's fd 4).
+#[cfg(unix)]
 pub async fn connector_end(config: &BrokerConfig, hooks: &Hooks) -> std::os::fd::OwnedFd {
     let connector = test_connector(config, hooks).await;
     let (conn_miner, conn_broker) = std::os::unix::net::UnixStream::pair().expect("socketpair");
@@ -458,6 +506,7 @@ pub async fn spawn_broker(config: BrokerConfig, hooks: Hooks) -> (BrokerClient, 
 }
 
 /// [`spawn_broker`], also returning the connector and its session.
+#[cfg(unix)]
 pub async fn spawn_broker_with_connector(
     config: BrokerConfig,
     hooks: Hooks,
@@ -471,16 +520,21 @@ pub async fn spawn_broker_with_connector(
 }
 
 /// The builder's side of a job socket.
+#[cfg(unix)]
 pub struct FakeBuilder {
     pub sock: tokio::net::UnixStream,
     pub max_response_bytes: u32,
 }
 
+#[cfg(unix)]
 impl FakeBuilder {
     pub fn new(sock: std::os::unix::net::UnixStream, max_response_bytes: u32) -> Self {
         sock.set_nonblocking(true).expect("nonblocking");
         Self { sock: tokio::net::UnixStream::from_std(sock).expect("tokio socket"), max_response_bytes }
     }
+}
+
+impl FakeBuilder {
 
     /// Sends one fetch frame.
     pub async fn send(&mut self, cap: u32, request: &[u8]) {
@@ -514,8 +568,16 @@ impl FakeBuilder {
 pub fn config_text(dir: &std::path::Path, extra: &str) -> String {
     format!(
         "chain_rpc_host = \"chain-rpc.invalid\"\nspool_dir = \"{}\"\n{extra}",
-        dir.join("spool").display()
+        toml_path(&dir.join("spool"))
     )
+}
+
+/// `p` for a TOML basic string (`"…"`): as displayed; on Windows with its backslashes escaped.
+pub fn toml_path(p: &std::path::Path) -> String {
+    #[cfg(windows)]
+    return p.display().to_string().replace('\\', "\\\\");
+    #[cfg(unix)]
+    return p.display().to_string();
 }
 
 // ---------------------------------------------------------------------------------------------

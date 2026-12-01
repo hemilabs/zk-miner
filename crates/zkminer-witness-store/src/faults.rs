@@ -32,6 +32,10 @@ pub(crate) fn hit(_op: Op, _path: impl FnOnce() -> PathBuf) -> io::Result<()> {
 #[cfg(test)]
 pub(crate) fn hit(op: Op, path: impl FnOnce() -> PathBuf) -> io::Result<()> {
     match imp::current() {
+        // Rules and traces name paths with `/` on every platform.
+        #[cfg(windows)]
+        Some(f) => f.hit(op, &path().to_string_lossy().replace('\\', "/")),
+        #[cfg(not(windows))]
         Some(f) => f.hit(op, &path().to_string_lossy()),
         None => Ok(()),
     }
@@ -167,12 +171,12 @@ mod imp {
             let mut fail = None;
             if op != Op::Open {
                 if s.crashed {
-                    fail = Some(libc::EIO);
+                    fail = Some(crate::fsutil::errc::EIO);
                 } else if s.crash_at.is_some() {
                     s.steps += 1;
                     if Some(s.steps) == s.crash_at {
                         s.crashed = true;
-                        fail = Some(libc::EIO);
+                        fail = Some(crate::fsutil::errc::EIO);
                     }
                 }
             }
@@ -195,7 +199,7 @@ mod imp {
                 s.trace.push(line);
             }
             match fail {
-                Some(e) => Err(io::Error::from_raw_os_error(e)),
+                Some(e) => Err(crate::fsutil::errno_error(e)),
                 None => Ok(()),
             }
         }

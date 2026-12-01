@@ -48,6 +48,7 @@ async fn the_same_local_config_is_served_in_developer_mode_and_refused_in_public
     let _ = client.end_job(B256::repeat_byte(1)).await;
 }
 
+#[cfg(unix)]
 fn run_binary(args: &[&str]) -> (Option<i32>, String) {
     let out = Command::new(BROKER)
         .args(args)
@@ -59,6 +60,29 @@ fn run_binary(args: &[&str]) -> (Option<i32>, String) {
         .unwrap();
     (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
+
+/// Windows: the channel handles come first (`1,1` names no pipe), and the binary runs outside an
+/// AppContainer only with the tests' variable.
+#[cfg(windows)]
+fn run_binary(args: &[&str]) -> (Option<i32>, String) {
+    let out = Command::new(BROKER)
+        .args(["--handles", "1,1"])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .env_clear()
+        .env("ZKMINER_BROKER_UNSANDBOXED_TESTS", "1")
+        .output()
+        .unwrap();
+    (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// What the binary says once the config is accepted: it looks for its channels next.
+#[cfg(unix)]
+const NO_CONTROL: &str = "no control socket at fd 3";
+#[cfg(windows)]
+const NO_CONTROL: &str = "the control handle is not a pipe";
 
 /// The binary refuses the local config without `--dev-private-network`, before it reads fd 3 or
 /// applies its sandbox; with the flag it gets past the config to the missing control socket.
@@ -77,7 +101,7 @@ async fn the_binary_refuses_a_local_config_without_the_flag() {
     for args in [["--config", path, "--dev-private-network"], ["--dev-private-network", "--config", path]] {
         let (code, err) = run_binary(&args);
         assert_eq!(code, Some(2), "{err}");
-        assert!(err.contains("no control socket at fd 3"), "the config was accepted: {err}");
+        assert!(err.contains(NO_CONTROL), "the config was accepted: {err}");
     }
     assert_eq!(node.hits(), 0);
 }
@@ -130,7 +154,12 @@ fn the_mode_is_only_a_flag() {
 #[tokio::test]
 async fn the_public_self_test_fails_when_a_role_entry_is_not_public() {
     let dir = tempfile::tempdir().unwrap();
-    let text = config_text(dir.path(), "[[blob_mirror]]\nalias = \"m\"\nurl_template = \"https://1.1.1.1/b/{sha256}\"\n");
+    #[cfg(unix)]
+    let (text, net) = (config_text(dir.path(), "[[blob_mirror]]\nalias = \"m\"\nurl_template = \"https://1.1.1.1/b/{sha256}\"\n"), "1.1.1.0");
+    // A public address that is not one of the host's DNS servers (a Windows host often has
+    // 1.1.1.1, which the floor refuses as a DNS server).
+    #[cfg(windows)]
+    let (text, net) = (config_text(dir.path(), "[[blob_mirror]]\nalias = \"m\"\nurl_template = \"https://45.60.1.1/b/{sha256}\"\n"), "45.60.1.0");
     let cfg = BrokerConfig::from_toml(&text, dir.path(), NetMode::Public).unwrap();
     let (client, _t) = spawn_broker(cfg, test_hooks()).await;
     let r = client.self_test().await.unwrap();
@@ -139,7 +168,7 @@ async fn the_public_self_test_fails_when_a_role_entry_is_not_public() {
         assert!(r.checks.contains(&(c, true)), "{c:?}: {r:?}");
     }
 
-    client.refresh_prefixes(vec![IpPrefix { addr: "1.1.1.0".parse().unwrap(), len: 24 }], vec![]).await.unwrap();
+    client.refresh_prefixes(vec![IpPrefix { addr: net.parse().unwrap(), len: 24 }], vec![]).await.unwrap();
     let r = client.self_test().await.unwrap();
     assert!(r.checks.contains(&(SelfTestCheck::RoleEntriesPublic, false)), "{r:?}");
     assert!(!r.ok);

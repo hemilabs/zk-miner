@@ -15,22 +15,56 @@
 //! dedicated `std::thread` (or one the caller owns for the miner's life), and never split the spawn
 //! from the wait onto a thread a pool may retire, such as a tokio `spawn_blocking` thread (those exit
 //! after 10 s idle), or the worker is SIGKILLed mid-execution.
+//!
+//! # Windows
+//! The same worker and protocol, in the execute worker's sandbox from
+//! `zkminer-witness-winsandbox` (`Role::ExecuteWorker`: an AppContainer with no capabilities, a job
+//! object with [`ExecSpec`]'s committed-memory cap, CPU weight and a one-process limit, the process
+//! mitigations), created suspended inside all of it. The request, the response and `W` are inherited
+//! handles named on the worker's argv
+//! ([`WITNESS_EXECUTE_HANDLES_ARG`](zkminer_prover_protocol::WITNESS_EXECUTE_HANDLES_ARG)); its
+//! standard error is the log pipe. The worker refuses to run outside an AppContainer. A timeout or
+//! `cancel` kills the job (the job is also kill-on-close, so the worker dies with the miner); a
+//! kill by the miner reads as [`WitnessExecError::Signaled`] with signal 9, as a `cgroup.kill` does,
+//! and a crash (an NTSTATUS exit code, `0x80000000` and above) as `Signaled` with that code. The
+//! job's memory cap refuses a commit rather than killing: a hit with a non-zero exit is
+//! [`WitnessExecError::OomKilled`]. No thread affinity is needed (there is no `PR_SET_PDEATHSIG`).
 
-use std::io::{Cursor, Read, Write};
+#[cfg(target_os = "linux")]
+use std::io::Write;
+use std::io::{Cursor, Read};
+#[cfg(target_os = "linux")]
 use std::os::fd::BorrowedFd;
+#[cfg(target_os = "linux")]
 use std::os::unix::process::ExitStatusExt;
+#[cfg(target_os = "linux")]
 use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use zkminer_prover_protocol::{
-    read_message, write_message, WitnessExecuteBuild, WitnessExecuteFailure,
-    WitnessExecuteRequest, WitnessExecuteResponse, EXECUTE_JOURNAL_MAX_BYTES, GUEST_EXIT_HALTED,
-    WITNESS_EXECUTE_ARG, WITNESS_EXECUTE_BUILD_ARG, WITNESS_EXECUTE_W_FD,
+    read_message, WitnessExecuteBuild, WitnessExecuteFailure, WitnessExecuteRequest,
+    WitnessExecuteResponse, EXECUTE_JOURNAL_MAX_BYTES, GUEST_EXIT_HALTED,
 };
+#[cfg(target_os = "linux")]
+use zkminer_prover_protocol::{
+    write_message, WITNESS_EXECUTE_ARG, WITNESS_EXECUTE_BUILD_ARG, WITNESS_EXECUTE_W_FD,
+};
+#[cfg(target_os = "linux")]
 pub use zkminer_witness_sandbox::CgroupSpec;
+#[cfg(target_os = "linux")]
 use zkminer_witness_sandbox::{prepare_command, Cgroup, SandboxError};
+#[cfg(windows)]
+use zkminer_witness_winsandbox::SandboxError;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{run_witness_execute, witness_execute_build, ExecSpec};
 
 /// How much of the end of the worker's stderr an error carries. Diagnostic only: it can hold guest
 /// text, so nothing may branch on it.
@@ -45,19 +79,35 @@ pub enum WitnessExecError {
     /// The request does not fit in a frame.
     #[error("witness execute request: {0}")]
     Request(String),
-    /// The cgroup or the launch hook could not be set up; nothing ran.
+    /// The cgroup or the launch hook (Windows: the AppContainer, the job object or the pipes) could
+    /// not be set up; nothing ran.
     #[error("witness execute sandbox: {0}")]
     Sandbox(#[from] SandboxError),
     #[error("spawning the witness execute worker: {0}")]
     Spawn(#[source] std::io::Error),
     #[error("waiting for the witness execute worker: {0}")]
     Wait(#[source] std::io::Error),
-    /// The worker did not finish within the timeout; its cgroup was killed.
-    #[error("the witness execute worker did not finish within {after:?}; its cgroup was killed")]
+    /// The worker did not finish within the timeout; its cgroup (Windows: its job) was killed.
+    #[cfg_attr(
+        not(windows),
+        error("the witness execute worker did not finish within {after:?}; its cgroup was killed")
+    )]
+    #[cfg_attr(
+        windows,
+        error("the witness execute worker did not finish within {after:?}; its job was killed")
+    )]
     Timeout { after: Duration, log_tail: String },
-    /// The kernel killed the worker's cgroup at its `memory.max`.
-    #[error(
-        "the witness execute worker ran out of its {memory_max}-byte memory.max and was killed"
+    /// The kernel killed the worker's cgroup at its `memory.max` (Windows: the job refused a commit
+    /// over its memory cap, and the worker failed).
+    #[cfg_attr(
+        not(windows),
+        error(
+            "the witness execute worker ran out of its {memory_max}-byte memory.max and was killed"
+        )
+    )]
+    #[cfg_attr(
+        windows,
+        error("the witness execute worker ran out of its {memory_max}-byte job memory cap")
     )]
     OomKilled { memory_max: u64, log_tail: String },
     /// The worker exited with a non-zero code: a [`WitnessExecuteFailure`] when it is one of
@@ -71,7 +121,9 @@ pub enum WitnessExecError {
         failure: Option<WitnessExecuteFailure>,
         log_tail: String,
     },
-    /// The worker died of a signal that was not the cgroup's OOM kill or the timeout's.
+    /// The worker died of a signal that was not the cgroup's OOM kill or the timeout's. Windows: the
+    /// miner killed its job (signal 9, as `cgroup.kill`), or it crashed (`signal` is then the
+    /// NTSTATUS exit code, as an `i32`).
     #[error("the witness execute worker was killed by signal {signal}")]
     Signaled { signal: i32, log_tail: String },
     /// The worker exited 0, but its stdout is not exactly one response that fits the request.
@@ -93,6 +145,7 @@ impl WitnessExecError {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Run one sandboxed witness execute and return its response.
 ///
 /// - `binary`: the risc0 CPU worker (`zkminer-prove-risc0-cpu`), run with [`WITNESS_EXECUTE_ARG`].
@@ -164,6 +217,7 @@ pub fn run_witness_execute(
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Asks the execute worker `binary` which build it is: run as for an execute
 /// ([`run_witness_execute`]: its own cgroup, an empty environment, its self-restriction) with
 /// [`WITNESS_EXECUTE_BUILD_ARG`], it answers one [`WitnessExecuteBuild`] frame and exits, reading no
@@ -231,6 +285,7 @@ fn parse_build(stdout: &[u8], overflowed: bool) -> Result<WitnessExecuteBuild, S
     Ok(build)
 }
 
+#[cfg(target_os = "linux")]
 /// What one run of the worker left behind.
 struct Finished {
     status: ExitStatus,
@@ -241,6 +296,7 @@ struct Finished {
     log_tail: String,
 }
 
+#[cfg(target_os = "linux")]
 fn run_in(
     cgroup: &Cgroup,
     binary: &Path,
@@ -462,7 +518,7 @@ fn validate_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zkminer_prover_protocol::{WitnessExecutePo2, GUEST_EXIT_PAUSED};
+    use zkminer_prover_protocol::{write_message, WitnessExecutePo2, GUEST_EXIT_PAUSED};
 
     fn request(po2s: &[u8]) -> WitnessExecuteRequest {
         WitnessExecuteRequest {

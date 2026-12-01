@@ -8,17 +8,31 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(unix)]
 use tokio::io::Interest;
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 use super::{Malformed, Request, Response, Status, MAX_INFLIGHT, REQUEST_LEN, RESPONSE_LEN};
 use crate::egress::Role;
+#[cfg(unix)]
 use crate::fdpass::{recvmsg_once, retry_eintr, sendmsg_once};
+
+/// What a connected answer carries: the fd (Linux); the socket made from the answer's protocol
+/// info (Windows).
+#[cfg(unix)]
+type Attached = OwnedFd;
+#[cfg(windows)]
+type Attached = std::net::TcpStream;
+#[cfg(unix)]
+type Sock = tokio::net::UnixStream;
+#[cfg(windows)]
+type Sock = crate::winpipe::Pipe;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -42,7 +56,7 @@ pub enum ConnectError {
 }
 
 struct Pending {
-    tx: oneshot::Sender<(Response, Option<OwnedFd>)>,
+    tx: oneshot::Sender<(Response, Option<Attached>)>,
     /// Released when the answer arrives (or the socket closes), never earlier.
     _slot: OwnedSemaphorePermit,
 }
@@ -51,7 +65,7 @@ type PendingMap = Arc<Mutex<HashMap<u64, Pending>>>;
 
 /// The broker's connector client. Needs a tokio runtime.
 pub struct ConnectorClient {
-    sock: Arc<tokio::net::UnixStream>,
+    sock: Arc<Sock>,
     write: tokio::sync::Mutex<()>,
     pending: PendingMap,
     slots: Arc<Semaphore>,
@@ -78,16 +92,31 @@ impl ConnectorClient {
     /// A client on the broker's end of the connector socketpair (fd 4 in the broker). `wait` is
     /// how long a caller waits for one answer (at least the connector's
     /// [`super::request_budget`]).
+    #[cfg(unix)]
     pub fn new(fd: OwnedFd, wait: Duration) -> io::Result<Self> {
         if !crate::fdpass::is_unix_stream(std::os::fd::AsFd::as_fd(&fd)) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "the connector fd is not a Unix stream socket"));
         }
         crate::fdpass::set_nonblocking(&fd)?;
         let sock = Arc::new(tokio::net::UnixStream::from_std(std::os::unix::net::UnixStream::from(fd))?);
+        Ok(Self::with_sock(sock, wait))
+    }
+
+    /// Windows: the broker's end of the connector pipe ([`crate::winpipe::pair`]).
+    #[cfg(windows)]
+    pub fn new(handle: std::os::windows::io::OwnedHandle, wait: Duration) -> io::Result<Self> {
+        if !crate::fdpass::is_pipe(std::os::windows::io::AsHandle::as_handle(&handle)) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the connector handle is not a pipe"));
+        }
+        let sock = Arc::new(crate::winpipe::Pipe::from_handle(handle)?);
+        Ok(Self::with_sock(sock, wait))
+    }
+
+    fn with_sock(sock: Arc<Sock>, wait: Duration) -> Self {
         let pending: PendingMap = Arc::default();
         let closed = Arc::new(AtomicBool::new(false));
         let reader = tokio::spawn(read_loop(sock.clone(), pending.clone(), closed.clone()));
-        Ok(Self {
+        Self {
             sock,
             write: tokio::sync::Mutex::new(()),
             pending,
@@ -96,7 +125,7 @@ impl ConnectorClient {
             closed,
             reader,
             wait,
-        })
+        }
     }
 
     /// Whether the connector's socket closed.
@@ -135,12 +164,16 @@ impl ConnectorClient {
             Ok(Ok(answer)) => answer,
         };
         match (resp.status, fd, resp.peer) {
+            #[cfg(unix)]
             (Status::Connected, Some(fd), Some(peer)) => {
                 if !is_tcp_stream(&fd) {
                     return Err(ConnectError::Protocol("the attached fd is not a TCP stream socket".into()));
                 }
                 Ok((std::net::TcpStream::from(fd), peer))
             }
+            // Made from protocol info that names a TCP stream socket (checked by the reader).
+            #[cfg(windows)]
+            (Status::Connected, Some(stream), Some(peer)) => Ok((stream, peer)),
             (Status::Connected, _, _) => Err(ConnectError::Protocol("connected without a socket".into())),
             (status, None, _) => Err(ConnectError::Refused(status)),
             (_, Some(_), _) => Err(ConnectError::Protocol("a refusal with a socket".into())),
@@ -148,6 +181,12 @@ impl ConnectorClient {
     }
 }
 
+#[cfg(windows)]
+async fn write_all(sock: &Sock, buf: &[u8]) -> io::Result<()> {
+    sock.send_all(buf).await
+}
+
+#[cfg(unix)]
 async fn write_all(sock: &tokio::net::UnixStream, mut buf: &[u8]) -> io::Result<()> {
     while !buf.is_empty() {
         let n = sock.async_io(Interest::WRITABLE, || retry_eintr(|| sendmsg_once(sock.as_raw_fd(), buf, None))).await?;
@@ -160,6 +199,7 @@ async fn write_all(sock: &tokio::net::UnixStream, mut buf: &[u8]) -> io::Result<
 }
 
 /// Whether `fd` is a stream socket of family `AF_INET`/`AF_INET6`.
+#[cfg(unix)]
 fn is_tcp_stream(fd: &OwnedFd) -> bool {
     let get = |opt: libc::c_int| -> Option<libc::c_int> {
         let mut v: libc::c_int = 0;
@@ -174,7 +214,7 @@ fn is_tcp_stream(fd: &OwnedFd) -> bool {
 /// Reads answers until the socket closes: each frame's fd may only be attached to its first byte,
 /// and at most one. An answer for an id nobody waits for (the caller timed out) is dropped, its fd
 /// closed. A protocol violation closes the client.
-async fn read_loop(sock: Arc<tokio::net::UnixStream>, pending: PendingMap, closed: Arc<AtomicBool>) {
+async fn read_loop(sock: Arc<Sock>, pending: PendingMap, closed: Arc<AtomicBool>) {
     loop {
         match read_response(&sock).await {
             Ok(Some((resp, fd))) => {
@@ -198,6 +238,41 @@ async fn read_loop(sock: Arc<tokio::net::UnixStream>, pending: PendingMap, close
     lock(&pending).clear();
 }
 
+/// Windows: one answer frame, [`super::WIRE_RESPONSE_LEN`] bytes: the response, then the protocol
+/// info of the handed socket (all zero unless connected; see [`super::Response`]).
+#[cfg(windows)]
+async fn read_response(sock: &Sock) -> io::Result<Option<(Response, Option<Attached>)>> {
+    let mut buf = [0u8; super::WIRE_RESPONSE_LEN];
+    let mut off = 0;
+    while off < buf.len() {
+        match sock.recv(&mut buf[off..]).await? {
+            0 if off == 0 => return Ok(None),
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => off += n,
+        }
+    }
+    let head: &[u8; RESPONSE_LEN] = buf[..RESPONSE_LEN].try_into().expect("RESPONSE_LEN bytes");
+    let info: &[u8; crate::fdpass::PROTOCOL_INFO_LEN] = buf[RESPONSE_LEN..].try_into().expect("protocol info bytes");
+    let resp = Response::decode(head).map_err(|Malformed(m)| io::Error::new(io::ErrorKind::InvalidData, m))?;
+    let attached = info.iter().any(|&b| b != 0);
+    if attached != (resp.status == Status::Connected) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "a socket exactly when connected"));
+    }
+    if !attached {
+        return Ok(Some((resp, None)));
+    }
+    // A socket that cannot be made (or is not a TCP stream socket) fails this request only:
+    // "connected without a socket".
+    match crate::fdpass::socket_from_protocol_info(info) {
+        Ok(stream) => Ok(Some((resp, Some(stream)))),
+        Err(e) => {
+            tracing::warn!(id = resp.id, error = %e, "connector: the handed socket could not be made");
+            Ok(Some((resp, None)))
+        }
+    }
+}
+
+#[cfg(unix)]
 async fn read_response(sock: &tokio::net::UnixStream) -> io::Result<Option<(Response, Option<OwnedFd>)>> {
     let mut buf = [0u8; RESPONSE_LEN];
     let mut off = 0;
@@ -225,6 +300,7 @@ async fn read_response(sock: &tokio::net::UnixStream) -> io::Result<Option<(Resp
 
 /// One request on a blocking socket (tests and probes): writes `req`, reads one answer and the fd
 /// attached to it.
+#[cfg(unix)]
 pub fn request_blocking(sock: &std::os::unix::net::UnixStream, req: &Request) -> io::Result<(Response, Option<OwnedFd>)> {
     use std::io::Write;
     let mut s = sock;

@@ -1,5 +1,13 @@
-//! The witness runtime (Linux): what serves witness-construction jobs in a running miner
+//! The witness runtime (Linux and Windows): what serves witness-construction jobs in a running miner
 //! (docs/witness-construction-jobs.md §5.2, §15, §17, §18).
+//!
+//! **Windows.** The sandboxed children (the builder runner, the execute worker, the broker) run in
+//! AppContainers and job objects (`zkminer-witness-winsandbox`), each job object holding its own
+//! limits: there is no delegated cgroup to find, and the host's calls that take a cgroup root get an
+//! empty path they ignore. The sandbox self-test is `zkminer_witness_host::sandbox_check::self_test`
+//! (`zkminer-witness-winsandbox-probe` in every role), run on a thread of its own at startup and
+//! hourly, exactly where Linux runs `zkminer_witness_sandbox::self_test`; serving stays off unless it
+//! passes. Everything else is the same code.
 //!
 //! - **Startup** ([`WitnessRuntime::start`]): the retention store is opened whenever `[retention]` is
 //!   configured (held witness locks are proven from it even with serving off). Serving needs
@@ -70,7 +78,9 @@ use zkminer_chain::jobs::{
     JOB_STATUS_OPEN, MAX_JOURNAL_BYTES, MAX_REOPEN_COUNT,
 };
 use zkminer_chain::rpc_meter::{with_lane, Lane};
-use zkminer_config::witness::{effective_summary, rate_expiry, validate, SandboxModeConfig, WitnessConfig};
+#[cfg(target_os = "linux")]
+use zkminer_config::witness::SandboxModeConfig;
+use zkminer_config::witness::{effective_summary, rate_expiry, validate, WitnessConfig};
 use zkminer_config::witness::RetentionConfig;
 use zkminer_config::ZkMinerConfig;
 use zkminer_contracts::bindings::{JobDescriptor, JobRecord};
@@ -96,6 +106,12 @@ use zkminer_witness_store::{
 };
 
 use super::super as run;
+
+/// The sandbox self-test's probe binary, beside the miner's other binaries.
+#[cfg(target_os = "linux")]
+const PROBE_BINARY: &str = zkminer_witness_sandbox::probe::PROBE_BINARY;
+#[cfg(windows)]
+const PROBE_BINARY: &str = paths::PROBE_BINARY;
 use super::policy::{
     caller_admitted, caller_tally_key, card_room, claims_held_reason, deadline_fits, device_caller_tally_key,
     device_tally_key, divergence_reusable, elf_image_id_outcome, eligible_cards, estimate_prove_secs,
@@ -812,11 +828,15 @@ impl WitnessRuntime {
         let Some(broker_section) = config.broker.clone() else {
             return self.disable("no [broker] section".into());
         };
+        #[cfg(target_os = "linux")]
         let root = match blocking(zkminer_witness_sandbox::delegated_root).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => return self.disable(format!("the delegated cgroup: {e}")),
             Err(e) => return self.disable(format!("the delegated cgroup: {e:#}")),
         };
+        // Windows: no cgroups; each sandboxed child's job object holds its limits.
+        #[cfg(windows)]
+        let root = PathBuf::new();
         let spawner = match Spawner::new() {
             Ok(s) => s,
             Err(e) => return self.disable(format!("the spawner thread: {e}")),
@@ -842,7 +862,7 @@ impl WitnessRuntime {
                 bin(w.builder_binary.as_deref(), paths::BUILDER_BINARY)?,
                 bin(w.execute_binary.as_deref(), paths::EXECUTE_BINARY)?,
                 bin(broker_section.binary.as_deref(), paths::BROKER_BINARY)?,
-                bin(None, zkminer_witness_sandbox::probe::PROBE_BINARY)?,
+                bin(None, PROBE_BINARY)?,
             ))
         })();
         let (builder_binary, execute_binary, broker_binary, probe_binary) = match binaries {
@@ -903,6 +923,7 @@ impl WitnessRuntime {
     /// until they are reaped): one that does not finish in its bound never holds the spawner thread,
     /// which every builder, execute and broker start needs. While a test that did not finish still
     /// runs, the next one fails at once instead of piling threads up.
+    #[cfg(target_os = "linux")]
     async fn sandbox_self_test(&self, probe: &Path) -> Result<(), String> {
         let mode = match self.witness.sandbox_mode {
             SandboxModeConfig::System => zkminer_witness_sandbox::SandboxMode::System,
@@ -933,6 +954,30 @@ impl WitnessRuntime {
                 .collect::<Vec<_>>()
                 .join("; "))
         }
+    }
+
+    /// Windows: the sandbox self-test (`zkminer_witness_host::sandbox_check::self_test`: the probe in
+    /// every role's AppContainer and job object), on a thread of its own as on Linux, with the same
+    /// one-at-a-time rule.
+    #[cfg(windows)]
+    async fn sandbox_self_test(&self, probe: &Path) -> Result<(), String> {
+        if self.sandbox_test_running.swap(true, Ordering::SeqCst) {
+            return Err("the previous sandbox self-test has not finished".into());
+        }
+        let (probe, running) = (probe.to_path_buf(), self.sandbox_test_running.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let spawned = std::thread::Builder::new().name("witness-sandbox-self-test".into()).spawn(move || {
+            let report = zkminer_witness_host::sandbox_check::self_test(&probe);
+            running.store(false, Ordering::SeqCst);
+            let _ = tx.send(report);
+        });
+        if let Err(e) = spawned {
+            self.sandbox_test_running.store(false, Ordering::SeqCst);
+            return Err(format!("the sandbox self-test thread: {e}"));
+        }
+        let passed = rx.await.map_err(|_| "the sandbox self-test thread is gone".to_string())??;
+        tracing::info!("witness: sandbox self-test passed ({} checks in {} roles)", passed.checks, passed.roles);
+        Ok(())
     }
 
     /// Every hour, a [`Self::self_test_round`] (§10.3).

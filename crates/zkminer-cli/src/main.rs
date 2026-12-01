@@ -458,8 +458,14 @@ enum ArtifactCommand {
         keystore: std::path::PathBuf,
         /// Read the keystore password from this file descriptor instead of the terminal: 3 or above,
         /// a pipe or a regular file the caller opened for this command (`3<file`, or a pipe).
+        #[cfg(target_os = "linux")]
         #[arg(long)]
         password_fd: Option<i32>,
+        /// Read the keystore password from this file (its first line) instead of the console. The
+        /// file is left as it is: keep it where only you can read it, and delete it when done.
+        #[cfg(windows)]
+        #[arg(long)]
+        password_file: Option<std::path::PathBuf>,
         /// The HemiProve router (default: the known deployment's on --chain-id).
         #[arg(long)]
         router: Option<alloy::primitives::Address>,
@@ -1053,7 +1059,7 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
         }
         #[cfg(feature = "sp1-demo")]
         Commands::Sp1Demo { input } => commands::sp1_demo::run(config_path, input).await,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         Commands::Artifact {
             command:
                 ArtifactCommand::Publish {
@@ -1065,7 +1071,10 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                     verify_rpc_url_file,
                     chain_id,
                     keystore,
+                    #[cfg(target_os = "linux")]
                     password_fd: _,
+                    #[cfg(windows)]
+                    password_file,
                     router,
                     from_block,
                     tip_wei,
@@ -1093,7 +1102,10 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                     verify_rpc_url,
                     chain_id,
                     keystore,
+                    #[cfg(target_os = "linux")]
                     password_fd: early.password_fd,
+                    #[cfg(windows)]
+                    password_file,
                     router,
                     from_block,
                     tip_wei,
@@ -1106,8 +1118,10 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             )
             .await
         }
-        #[cfg(not(target_os = "linux"))]
-        Commands::Artifact { .. } => anyhow::bail!("zkminer artifact publish runs on Linux only"),
+        #[cfg(not(any(target_os = "linux", windows)))]
+        Commands::Artifact { .. } => {
+            anyhow::bail!("zkminer artifact publish runs on Linux and Windows only")
+        }
         Commands::Sp1Metal {
             command: Sp1MetalCommand::Status,
         } => commands::sp1_metal::status(config_path),
