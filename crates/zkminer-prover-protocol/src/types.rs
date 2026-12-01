@@ -941,15 +941,30 @@ pub const SP1_SERVER_INSTALL_ENV: &str = "ZKMINER_SP1_SERVER_INSTALL";
 
 /// The kill switch for SP1 on the Apple GPU (SP1 Metal port KS1, owner decision D5): `1` turns SP1
 /// on Metal on for this host, `0` turns it off. It overrides `prover.sp1_metal` in the config, which
-/// overrides `SP1_METAL_DEFAULT_ENABLED`. Read by the miner's discovery (no SP1 slot on the GPU when
-/// off) and by the SP1 worker itself (it declines its handshake when off), so a worker started by
-/// hand obeys it too. The dispatcher hands every SP1 worker it starts on a Mac the resolved value.
-/// Only macOS reads it: no other platform has an SP1 Metal path.
+/// overrides the RAM-based default ([`sp1_metal_default_enabled`]). Read by the miner's discovery (no
+/// SP1 slot on the GPU when off) and by the SP1 worker itself (it declines its handshake when off),
+/// so a worker started by hand obeys it too. The dispatcher hands every SP1 worker it starts on a Mac
+/// the resolved value. Only macOS reads it: no other platform has an SP1 Metal path.
 pub const SP1_METAL_ENV: &str = "ZKMINER_SP1_METAL";
 
-/// Whether SP1 on Metal is on when neither `ZKMINER_SP1_METAL` nor `prover.sp1_metal` says. OFF
-/// until the owner's ship decision (PLAN D5): flipping this constant is that decision.
-pub const SP1_METAL_DEFAULT_ENABLED: bool = false;
+/// The least installed RAM (`hw.memsize`) at which SP1 on Metal is ON by default (item KS1A): 36 GiB,
+/// so a 36 GB Mac and every larger one are on, and 32, 24, 18 and 16 GB Macs are off.
+///
+/// Owner decision of 2026-12-01, after the KS1 re-gate (`docs/metal-port-notes/SP1-KS1-REGATE.md`,
+/// "Can KS1 turn on?"): every re-gate check this 36 GB M5 Max could run passed in round 2, while no
+/// 32 GB or 24 GB Mac has passed it (decision 9 keeps 24 GB off until a real 24 GB Mac does). The
+/// explicit setting (`ZKMINER_SP1_METAL`, then `prover.sp1_metal`) still overrides it both ways; when
+/// it forces SP1 on below this size, the worker's own 24 GB rule and 16/18 GB refusal still apply.
+/// The worker and the miner read the RAM the same way: `hw.memsize`, lowered (never raised) by the
+/// test override `ZKMINER_SP1_METAL_HOST_RAM_BYTES`.
+pub const SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES: u64 = 36 * 1024 * 1024 * 1024;
+
+/// Whether SP1 on Metal is on when neither `ZKMINER_SP1_METAL` nor `prover.sp1_metal` says, on a host
+/// with `host_ram` bytes of installed RAM: on from [`SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES`], off
+/// below it, and off when the RAM is not known (which is every host other than a Mac).
+pub fn sp1_metal_default_enabled(host_ram: Option<u64>) -> bool {
+    host_ram.is_some_and(|ram| ram >= SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES)
+}
 
 /// Where the SP1-on-Metal decision came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -961,8 +976,9 @@ pub enum Sp1MetalSource {
     InvalidEnv,
     /// `prover.sp1_metal` in the config.
     Config,
-    /// `SP1_METAL_DEFAULT_ENABLED`.
-    Default,
+    /// The RAM-based default ([`sp1_metal_default_enabled`]), with the installed RAM it was decided
+    /// on (`None`: not known).
+    Default { host_ram: Option<u64> },
 }
 
 /// The SP1-on-Metal kill switch, resolved (see `SP1_METAL_ENV`).
@@ -973,9 +989,10 @@ pub struct Sp1MetalSwitch {
 }
 
 impl Sp1MetalSwitch {
-    /// The switch from the environment's value (`None` when unset; an empty value counts as unset)
-    /// and the config's (`None` when the config does not say).
-    pub fn resolve(env: Option<&str>, config: Option<bool>) -> Self {
+    /// The switch from the environment's value (`None` when unset; an empty value counts as unset),
+    /// the config's (`None` when the config does not say) and, for the default, this host's
+    /// installed RAM (`None` when not known, as off macOS: the default is then off).
+    pub fn resolve(env: Option<&str>, config: Option<bool>, host_ram: Option<u64>) -> Self {
         if let Some(raw) = env.map(str::trim).filter(|v| !v.is_empty()) {
             return match parse_switch(raw) {
                 Some(enabled) => Self {
@@ -994,8 +1011,8 @@ impl Sp1MetalSwitch {
                 source: Sp1MetalSource::Config,
             },
             None => Self {
-                enabled: SP1_METAL_DEFAULT_ENABLED,
-                source: Sp1MetalSource::Default,
+                enabled: sp1_metal_default_enabled(host_ram),
+                source: Sp1MetalSource::Default { host_ram },
             },
         }
     }
@@ -1009,7 +1026,7 @@ impl Sp1MetalSwitch {
         }
     }
 
-    /// Why SP1 on Metal is on or off, for a log line or a declined handshake.
+    /// Why SP1 on Metal is on or off, for a log line, the benchmark header or a declined handshake.
     pub fn describe(&self) -> String {
         let state = if self.enabled { "on" } else { "off" };
         match self.source {
@@ -1021,11 +1038,34 @@ impl Sp1MetalSwitch {
             Sp1MetalSource::Config => {
                 format!("SP1 on Metal is {state} (prover.sp1_metal in the config)")
             }
-            Sp1MetalSource::Default => format!(
-                "SP1 on Metal is {state} by default on this release (set {SP1_METAL_ENV}=1 or \
-                 prover.sp1_metal = true to turn it on, 0 or false to turn it off)"
-            ),
+            Sp1MetalSource::Default { host_ram } => {
+                let min = gib_label(SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES);
+                let rule = if self.enabled { "at least" } else { "below" };
+                let this = match host_ram {
+                    Some(ram) => format!("this Mac has {} ({rule} {min})", gib_label(ram)),
+                    None => "this host's memory is not known".to_string(),
+                };
+                let change = if self.enabled {
+                    format!("set {SP1_METAL_ENV}=0 or prover.sp1_metal = false to turn it off")
+                } else {
+                    format!("set {SP1_METAL_ENV}=1 or prover.sp1_metal = true to turn it on")
+                };
+                format!(
+                    "SP1 on Metal is {state} by default: it is on by default on Macs with at least \
+                     {min} of memory, and {this}; {change}"
+                )
+            }
         }
+    }
+}
+
+/// `bytes` as whole GiB when it is a whole number of them (`36 GiB`), else to two decimals.
+fn gib_label(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes.is_multiple_of(GIB) {
+        format!("{} GiB", bytes / GIB)
+    } else {
+        format!("{:.2} GiB", bytes as f64 / GIB as f64)
     }
 }
 
@@ -1924,64 +1964,135 @@ mod zkop_mix_tests {
 
 #[cfg(test)]
 mod sp1_metal_switch_tests {
-    use super::{Sp1MetalSource, Sp1MetalSwitch};
+    use super::{
+        sp1_metal_default_enabled, Sp1MetalSource, Sp1MetalSwitch,
+        SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES,
+    };
 
-    /// The kill switch (SP1 Metal port KS1): the environment over the config over the default, which
-    /// is off until the owner's ship decision (D5); a value that is neither on nor off is off.
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    /// The kill switch (SP1 Metal port KS1): the environment over the config over the default; a
+    /// value that is neither on nor off is off. The default here is a 36 GB Mac's (on) and a 24 GB
+    /// Mac's (off); `the_default_is_on_from_36_gib` covers every size.
     #[test]
-    fn the_environment_wins_then_the_config_then_the_default_which_is_off() {
-        let r = Sp1MetalSwitch::resolve;
-        // D5: off until the owner ships it (`SP1_METAL_DEFAULT_ENABLED`); flipping the default is
-        // that decision, and changes this line.
-        assert_eq!(
-            r(None, None),
-            Sp1MetalSwitch {
-                enabled: false,
-                source: Sp1MetalSource::Default
+    fn the_environment_wins_then_the_config_then_the_default() {
+        for ram in [Some(24 * GIB), Some(36 * GIB), None] {
+            let r = |env, config| Sp1MetalSwitch::resolve(env, config, ram);
+            let default = Sp1MetalSwitch {
+                enabled: sp1_metal_default_enabled(ram),
+                source: Sp1MetalSource::Default { host_ram: ram },
+            };
+            assert_eq!(r(None, None), default, "{ram:?}");
+            assert_eq!(r(Some(""), None), default, "{ram:?}");
+            assert_eq!(r(Some("  "), Some(true)).source, Sp1MetalSource::Config);
+            for on in ["1", "true", "ON", " yes "] {
+                assert_eq!(
+                    r(Some(on), Some(false)),
+                    Sp1MetalSwitch {
+                        enabled: true,
+                        source: Sp1MetalSource::Env
+                    },
+                    "{on:?} {ram:?}"
+                );
             }
+            for off in ["0", "false", "Off", "no"] {
+                assert_eq!(
+                    r(Some(off), Some(true)),
+                    Sp1MetalSwitch {
+                        enabled: false,
+                        source: Sp1MetalSource::Env
+                    },
+                    "{off:?} {ram:?}"
+                );
+            }
+            for typo in ["2", "enable", "tru", "\u{FFFD}"] {
+                assert_eq!(
+                    r(Some(typo), Some(true)),
+                    Sp1MetalSwitch {
+                        enabled: false,
+                        source: Sp1MetalSource::InvalidEnv
+                    },
+                    "{typo:?} {ram:?}"
+                );
+            }
+            assert!(r(None, Some(true)).enabled);
+            assert!(!r(None, Some(false)).enabled);
+            assert_eq!(r(None, Some(true)).env_value(), "1");
+            assert_eq!(r(None, Some(false)).env_value(), "0");
+            // Every reason names how to change it.
+            assert!(r(Some("x"), None)
+                .describe()
+                .contains("neither on (1, true) nor off"));
+            assert!(r(None, Some(false)).describe().contains("prover.sp1_metal"));
+        }
+    }
+
+    /// Item KS1A (owner decision 2026-12-01): with nothing set, SP1 on Metal is on from 36 GiB of
+    /// installed RAM and off below it; the explicit setting overrides it both ways; a host whose RAM
+    /// is not known (every host but a Mac) keeps the old default, off.
+    #[test]
+    fn the_default_is_on_from_36_gib() {
+        assert_eq!(SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES, 36 * GIB);
+        for gib in [8, 16, 18, 24, 32] {
+            let ram = Some(gib * GIB);
+            let s = Sp1MetalSwitch::resolve(None, None, ram);
+            assert!(!s.enabled, "{gib} GiB");
+            assert_eq!(s.env_value(), "0");
+            let why = s.describe();
+            assert!(
+                why.contains(&format!("this Mac has {gib} GiB (below 36 GiB)")),
+                "{why}"
+            );
+            assert!(why.contains("ZKMINER_SP1_METAL=1"), "{why}");
+            // `1` forces it on (the worker's own 24 GB rule and 16/18 GB refusal still apply).
+            for (env, config) in [
+                (Some("1"), None),
+                (Some("1"), Some(false)),
+                (None, Some(true)),
+            ] {
+                assert!(
+                    Sp1MetalSwitch::resolve(env, config, ram).enabled,
+                    "{gib} GiB"
+                );
+            }
+        }
+        for gib in [36, 48, 64, 96, 128] {
+            let ram = Some(gib * GIB);
+            let s = Sp1MetalSwitch::resolve(None, None, ram);
+            assert!(s.enabled, "{gib} GiB");
+            assert_eq!(s.env_value(), "1");
+            let why = s.describe();
+            assert!(
+                why.contains(&format!("this Mac has {gib} GiB (at least 36 GiB)")),
+                "{why}"
+            );
+            assert!(why.contains("ZKMINER_SP1_METAL=0"), "{why}");
+            // `0` forces it off.
+            for (env, config) in [
+                (Some("0"), None),
+                (Some("0"), Some(true)),
+                (None, Some(false)),
+            ] {
+                assert!(
+                    !Sp1MetalSwitch::resolve(env, config, ram).enabled,
+                    "{gib} GiB"
+                );
+            }
+            // A typo is off, whatever the RAM.
+            assert!(!Sp1MetalSwitch::resolve(Some("enable"), None, ram).enabled);
+        }
+        // The boundary is the byte.
+        assert!(sp1_metal_default_enabled(Some(36 * GIB)));
+        assert!(!sp1_metal_default_enabled(Some(36 * GIB - 1)));
+        // Not a Mac (no RAM figure): off, as before KS1A; the environment still decides.
+        let other = Sp1MetalSwitch::resolve(None, None, None);
+        assert!(!other.enabled);
+        assert!(
+            other.describe().contains("not known"),
+            "{}",
+            other.describe()
         );
-        assert_eq!(r(Some(""), None).source, Sp1MetalSource::Default);
-        assert_eq!(r(Some("  "), Some(true)).source, Sp1MetalSource::Config);
-        for on in ["1", "true", "ON", " yes "] {
-            assert_eq!(
-                r(Some(on), Some(false)),
-                Sp1MetalSwitch {
-                    enabled: true,
-                    source: Sp1MetalSource::Env
-                },
-                "{on:?}"
-            );
-        }
-        for off in ["0", "false", "Off", "no"] {
-            assert_eq!(
-                r(Some(off), Some(true)),
-                Sp1MetalSwitch {
-                    enabled: false,
-                    source: Sp1MetalSource::Env
-                },
-                "{off:?}"
-            );
-        }
-        for typo in ["2", "enable", "tru", "\u{FFFD}"] {
-            assert_eq!(
-                r(Some(typo), Some(true)),
-                Sp1MetalSwitch {
-                    enabled: false,
-                    source: Sp1MetalSource::InvalidEnv
-                },
-                "{typo:?}"
-            );
-        }
-        assert!(r(None, Some(true)).enabled);
-        assert!(!r(None, Some(false)).enabled);
-        assert_eq!(r(None, Some(true)).env_value(), "1");
-        assert_eq!(r(None, None).env_value(), "0");
-        // Every reason names how to change it.
-        assert!(r(None, None).describe().contains("ZKMINER_SP1_METAL=1"));
-        assert!(r(Some("x"), None)
-            .describe()
-            .contains("neither on (1, true) nor off"));
-        assert!(r(None, Some(false)).describe().contains("prover.sp1_metal"));
+        assert!(Sp1MetalSwitch::resolve(Some("1"), None, None).enabled);
     }
 }
 

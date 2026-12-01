@@ -135,20 +135,35 @@ pub(crate) fn support() -> &'static Result<AppleGpu, String> {
     })
 }
 
-/// Why SP1 on Metal is off on this host, if it is: the kill switch (SP1 Metal port KS1, owner
-/// decision D5), from `ZKMINER_SP1_METAL` (`env`; the dispatcher always sets it for the workers it
-/// starts, from the environment, the config and the default) or, for a worker started by hand
-/// without it, the release's default, which is off until the owner ships SP1 on Metal.
-pub(crate) fn switch_refusal(env: Option<&str>) -> Option<String> {
-    let switch = zkminer_prover_protocol::Sp1MetalSwitch::resolve(env, None);
+/// SP1 on Metal's kill switch as this worker resolves it (SP1 Metal port KS1, owner decision D5):
+/// from `ZKMINER_SP1_METAL` (`env`; the dispatcher always sets it for the workers it starts, from the
+/// environment, the config and the default) or, for a worker started by hand without it, the default
+/// for `host_ram` of installed RAM: on from 36 GiB, off below (item KS1A).
+pub(crate) fn switch(
+    env: Option<&str>,
+    host_ram: Option<u64>,
+) -> zkminer_prover_protocol::Sp1MetalSwitch {
+    zkminer_prover_protocol::Sp1MetalSwitch::resolve(env, None, host_ram)
+}
+
+/// Why SP1 on Metal is off on this host, if it is ([`switch`]).
+pub(crate) fn switch_refusal(env: Option<&str>, host_ram: Option<u64>) -> Option<String> {
+    let switch = switch(env, host_ram);
     (!switch.enabled).then(|| switch.describe())
 }
 
-/// [`switch_refusal`] for this process's environment (a value that is not UTF-8 is off).
-pub(crate) fn switch_refusal_here() -> Option<String> {
+/// [`switch`] for this process's environment (a value that is not UTF-8 is off) and this Mac's RAM
+/// (`metal_tier::host_ram`: `hw.memsize`, lowered by `ZKMINER_SP1_METAL_HOST_RAM_BYTES`).
+pub(crate) fn switch_here() -> zkminer_prover_protocol::Sp1MetalSwitch {
     let env = std::env::var_os(zkminer_prover_protocol::SP1_METAL_ENV)
         .map(|v| v.into_string().unwrap_or_else(|_| "\u{FFFD}".to_string()));
-    switch_refusal(env.as_deref())
+    switch(env.as_deref(), crate::metal_tier::host_ram())
+}
+
+/// [`switch_refusal`] for this process ([`switch_here`]).
+pub(crate) fn switch_refusal_here() -> Option<String> {
+    let switch = switch_here();
+    (!switch.enabled).then(|| switch.describe())
 }
 
 /// Why the server this worker is told to run (`warmup::server_name`) cannot run on a Mac, if it
@@ -199,18 +214,33 @@ mod tests {
         }
     }
 
-    /// The kill switch (SP1 Metal port KS1): off by default (D5), and off for a typo; on only when
-    /// it says so. The reason names the variable to set.
+    /// The kill switch (SP1 Metal port KS1): by default on from 36 GiB of RAM and off below (item
+    /// KS1A); off for a typo; the environment wins both ways. The reason names the variable to set.
     #[test]
-    fn the_kill_switch_is_off_unless_turned_on() {
-        let off = switch_refusal(None).expect("off by default");
-        assert!(off.contains("ZKMINER_SP1_METAL=1"), "{off}");
-        assert!(switch_refusal(Some("")).is_some());
-        assert!(switch_refusal(Some("0")).is_some_and(|m| m.contains("is off")));
-        assert!(switch_refusal(Some("enable"))
-            .is_some_and(|m| m.contains("neither on (1, true) nor off")));
-        assert_eq!(switch_refusal(Some("1")), None);
-        assert_eq!(switch_refusal(Some("true")), None);
+    fn the_kill_switch_follows_the_ram_unless_set() {
+        const GIB: u64 = 1 << 30;
+        for gib in [16, 18, 24, 32] {
+            let ram = Some(gib * GIB);
+            let off = switch_refusal(None, ram).expect("off by default below 36 GiB");
+            assert!(off.contains("ZKMINER_SP1_METAL=1"), "{off}");
+            assert!(switch_refusal(Some(""), ram).is_some());
+            assert_eq!(switch_refusal(Some("1"), ram), None, "{gib} GiB forced on");
+        }
+        for gib in [36, 48, 64, 96, 128] {
+            let ram = Some(gib * GIB);
+            assert_eq!(switch_refusal(None, ram), None, "{gib} GiB on by default");
+            assert_eq!(switch_refusal(Some(""), ram), None);
+            assert!(switch(None, ram).describe().contains("ZKMINER_SP1_METAL=0"));
+            assert!(switch_refusal(Some("0"), ram).is_some_and(|m| m.contains("is off")));
+        }
+        for ram in [Some(24 * GIB), Some(36 * GIB), None] {
+            assert!(switch_refusal(Some("enable"), ram)
+                .is_some_and(|m| m.contains("neither on (1, true) nor off")));
+            assert_eq!(switch_refusal(Some("1"), ram), None);
+            assert_eq!(switch_refusal(Some("true"), ram), None);
+        }
+        // No RAM figure: off.
+        assert!(switch_refusal(None, None).is_some());
     }
 
     #[test]

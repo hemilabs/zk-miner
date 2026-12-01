@@ -2554,6 +2554,10 @@ pub async fn run(
     let config = ZkMinerConfig::load(config_path)?;
     // SP1 on Metal's kill switch from the config (SP1 Metal port KS1), before any worker is found.
     zkminer_prover::discovery::set_sp1_metal_config(config.prover.sp1_metal);
+    // On a Mac, why SP1 on Metal is on or off (KS1A: the RAM default, the config or the environment).
+    if let Some(why) = zkminer_prover::discovery::sp1_metal_status() {
+        tracing::info!("{why}");
+    }
     config.validate_for_chain()?;
     if let Some(banner) = config.dev_mode_banner() {
         tracing::warn!("{banner}");

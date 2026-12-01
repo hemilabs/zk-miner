@@ -5916,9 +5916,9 @@ mod metal_capability_tests {
         ));
     }
 
-    /// The kill switch in the handshake check (SP1 Metal port KS1): off (unset, `0`, a typo), the
-    /// worker declines with the switch's reason before anything else; on, the switch is not the
-    /// reason for whatever the rest of the check says. The only test in this binary that touches
+    /// The kill switch in the handshake check (SP1 Metal port KS1): off (`0`, a typo, or unset on a
+    /// Mac under 36 GiB, item KS1A), the worker declines with the switch's reason before anything
+    /// else; on, the switch is not the reason for whatever the rest of the check says. The only test in this binary that touches
     /// `ZKMINER_SP1_METAL`.
     #[test]
     fn the_handshake_declines_while_the_kill_switch_is_off() {
@@ -5936,8 +5936,14 @@ mod metal_capability_tests {
             Some(v) => unsafe { std::env::set_var(key, v) },
             None => unsafe { std::env::remove_var(key) },
         }
+        // Unset, the default for this Mac's RAM decides (item KS1A: on from 36 GiB).
+        let default_on =
+            zkminer_prover_protocol::sp1_metal_default_enabled(crate::metal_tier::host_ram());
         for (value, r) in seen {
-            let off = value != Some("1");
+            let off = match value {
+                None => !default_on,
+                Some(v) => v != "1",
+            };
             match r {
                 Err(why) if off => {
                     assert!(why.starts_with("SP1 on Metal is off"), "{value:?}: {why}")

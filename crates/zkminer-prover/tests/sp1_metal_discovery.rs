@@ -2,8 +2,9 @@
 //! build of the server shipped beside it is expanded onto the Mac's GPU, as a `metal` worker on
 //! device 0; without that server it is not (nothing downloads the Metal build).
 //!
-//! The kill switch (SP1 Metal port KS1) comes first: while SP1 on Metal is off (the default, D5),
-//! the worker stays the generic entry even with the Metal server beside it.
+//! The kill switch (SP1 Metal port KS1) comes first: while SP1 on Metal is off (the default below
+//! 36 GiB of RAM, item KS1A; or the config or environment), the worker stays the generic entry even
+//! with the Metal server beside it.
 //!
 //! macOS only: discovery finds an Apple GPU only there (`system_profiler`), and runs it for real.
 #![cfg(target_os = "macos")]
@@ -12,9 +13,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use zkminer_prover::discovery::{
-    discover_workers, set_sp1_metal_config, sp1_metal_switch, sp1_server_name,
+    discover_workers, set_sp1_metal_config, sp1_metal_host_ram, sp1_metal_switch, sp1_server_name,
     SP1_METAL_SERVER_NAME,
 };
+use zkminer_prover::sp1_metal_sizing::HOST_RAM_ENV;
 
 /// The switch is process-wide (the config's value and the environment): one test at a time.
 fn switch_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -24,19 +26,34 @@ fn switch_lock() -> std::sync::MutexGuard<'static, ()> {
 
 /// Runs `f` with the config saying `config` and `ZKMINER_SP1_METAL` set to `env`, then restores both.
 fn with_switch<T>(config: Option<bool>, env: Option<&str>, f: impl FnOnce() -> T) -> T {
+    with_switch_ram(config, env, None, f)
+}
+
+/// [`with_switch`] with the installed RAM lowered to `ram` (`ZKMINER_SP1_METAL_HOST_RAM_BYTES`;
+/// `None` leaves it unset, so the default reads this Mac's own RAM), then restored.
+fn with_switch_ram<T>(
+    config: Option<bool>,
+    env: Option<&str>,
+    ram: Option<&str>,
+    f: impl FnOnce() -> T,
+) -> T {
     let _g = switch_lock();
-    let key = zkminer_prover_protocol::SP1_METAL_ENV;
-    let saved = std::env::var_os(key);
-    match env {
-        Some(v) => std::env::set_var(key, v),
-        None => std::env::remove_var(key),
+    let keys = [zkminer_prover_protocol::SP1_METAL_ENV, HOST_RAM_ENV];
+    let saved = keys.map(std::env::var_os);
+    for (key, value) in keys.into_iter().zip([env, ram]) {
+        match value {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
     }
     set_sp1_metal_config(config);
     let out = f();
     set_sp1_metal_config(None);
-    match saved {
-        Some(v) => std::env::set_var(key, v),
-        None => std::env::remove_var(key),
+    for (key, value) in keys.into_iter().zip(saved) {
+        match value {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
     }
     out
 }
@@ -104,9 +121,10 @@ fn an_sp1_worker_with_the_metal_server_beside_it_drives_the_apple_gpu() {
     assert_eq!(w.path, worker);
 }
 
-/// The kill switch off, from each place it can say so: the default (D5), the config, the
-/// environment over a config that says on, and a value that is neither on nor off. With the Metal
-/// server beside it, the worker still stays the generic entry, whose handshake then declines.
+/// The kill switch off, from each place it can say so: the default on a Mac under 36 GiB (item
+/// KS1A, simulated with `ZKMINER_SP1_METAL_HOST_RAM_BYTES`), the config, the environment over a
+/// config that says on, and a value that is neither on nor off. With the Metal server beside it, the
+/// worker still stays the generic entry, whose handshake then declines.
 #[test]
 fn the_kill_switch_keeps_sp1_off_the_apple_gpu() {
     if std::env::var_os("ZKMINER_SP1_SERVER_INSTALL").is_some() {
@@ -114,30 +132,88 @@ fn the_kill_switch_keeps_sp1_off_the_apple_gpu() {
     }
     let (dir, worker) = release_with_metal_server("off");
     let cases = [
-        (None, None),
-        (Some(false), None),
-        (Some(true), Some("0")),
-        (Some(true), Some("perhaps")),
-        (None, Some("false")),
+        (None, None, Some("16G")),
+        (None, None, Some("24G")),
+        (None, None, Some("32G")),
+        (Some(false), None, None),
+        (Some(true), Some("0"), None),
+        (Some(true), Some("perhaps"), None),
+        (None, Some("false"), None),
+        (None, Some("0"), Some("128G")),
     ];
     let mut results = Vec::new();
-    for (config, env) in cases {
-        results.push(with_switch(config, env, || {
-            (config, env, sp1_metal_switch(), sp1_workers(&worker))
+    for (config, env, ram) in cases {
+        results.push(with_switch_ram(config, env, ram, || {
+            (config, env, ram, sp1_metal_switch(), sp1_workers(&worker))
         }));
     }
-    // And the environment turns it on over a config that says off.
+    // And the environment turns it on over a config that says off, and on a 24 GB Mac.
     let on = with_switch(Some(false), Some("1"), || sp1_workers(&worker));
+    let on_24 = with_switch_ram(None, Some("1"), Some("24G"), || sp1_workers(&worker));
     let _ = std::fs::remove_dir_all(&dir);
-    for (config, env, switch, found) in results {
-        assert!(!switch.enabled, "{config:?} {env:?}: {switch:?}");
-        assert_eq!(found.len(), 1, "{config:?} {env:?}: {found:?}");
-        assert_eq!(found[0].gpu_tag, "generic", "{config:?} {env:?}: {found:?}");
+    for (config, env, ram, switch, found) in results {
+        let case = format!("{config:?} {env:?} {ram:?}");
+        assert!(!switch.enabled, "{case}: {switch:?}");
+        assert_eq!(found.len(), 1, "{case}: {found:?}");
+        assert_eq!(found[0].gpu_tag, "generic", "{case}: {found:?}");
         assert_eq!(found[0].device_index, None);
     }
     if cfg!(target_arch = "aarch64") {
-        assert_eq!(on.len(), 1, "{on:?}");
-        assert_eq!(on[0].gpu_tag, "metal", "{on:?}");
+        for on in [on, on_24] {
+            assert_eq!(on.len(), 1, "{on:?}");
+            assert_eq!(on[0].gpu_tag, "metal", "{on:?}");
+        }
+    }
+}
+
+/// Item KS1A (owner decision 2026-12-01): with nothing set, a Mac with at least 36 GiB of RAM puts
+/// SP1 on its GPU, and the reason says so; a smaller one does not (above). Run on this Mac's own RAM,
+/// so it checks the "on" side only on a Mac of 36 GiB or more.
+#[test]
+fn sp1_is_on_the_apple_gpu_by_default_from_36_gib() {
+    if std::env::var_os("ZKMINER_SP1_SERVER_INSTALL").is_some() || !cfg!(target_arch = "aarch64") {
+        return;
+    }
+    let (dir, worker) = release_with_metal_server("default");
+    let (ram, switch, found) = with_switch_ram(None, None, None, || {
+        (
+            sp1_metal_host_ram(),
+            sp1_metal_switch(),
+            sp1_workers(&worker),
+        )
+    });
+    let at_36 = with_switch_ram(None, None, Some("36G"), || {
+        (
+            sp1_metal_host_ram(),
+            sp1_metal_switch(),
+            sp1_workers(&worker),
+        )
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let ram = ram.expect("hw.memsize");
+    let big = ram >= zkminer_prover_protocol::SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES;
+    assert_eq!(switch.enabled, big, "{ram}: {switch:?}");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        found[0].gpu_tag,
+        if big { "metal" } else { "generic" },
+        "{found:?}"
+    );
+    let why = switch.describe();
+    assert!(why.contains("by default"), "{why}");
+    // The override only lowers the RAM: "36G" is 36 GiB on a Mac with at least that much.
+    if big {
+        let (ram36, switch36, found36) = at_36;
+        assert_eq!(ram36, Some(36 << 30));
+        assert!(switch36.enabled, "{switch36:?}");
+        assert!(
+            switch36
+                .describe()
+                .contains("this Mac has 36 GiB (at least 36 GiB)"),
+            "{}",
+            switch36.describe()
+        );
+        assert_eq!(found36[0].gpu_tag, "metal", "{found36:?}");
     }
 }
 

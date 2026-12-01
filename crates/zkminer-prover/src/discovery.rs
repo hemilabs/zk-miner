@@ -2103,9 +2103,35 @@ pub fn set_sp1_metal_config(value: Option<bool>) {
     SP1_METAL_CONFIG.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The installed RAM SP1 on Metal's default is decided on (item KS1A): `hw.memsize`, lowered (never
+/// raised) by the simulation and test override `ZKMINER_SP1_METAL_HOST_RAM_BYTES`, as the SP1 worker
+/// reads it (`metal_tier::host_ram`). `None` off macOS, where the default stays off.
+pub fn sp1_metal_host_ram() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let sim = std::env::var(crate::sp1_metal_sizing::HOST_RAM_ENV).ok();
+        lowered_host_ram(crate::memory::mem_total_bytes(), sim.as_deref())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// `real`, lowered to the byte count `sim` when that parses (never raised); `None` when `real` is.
+#[cfg(any(target_os = "macos", test))]
+fn lowered_host_ram(real: Option<u64>, sim: Option<&str>) -> Option<u64> {
+    let real = real?;
+    Some(
+        sim.and_then(crate::sp1_metal_sizing::parse_bytes)
+            .map_or(real, |sim| sim.min(real)),
+    )
+}
+
 /// SP1 on Metal's kill switch for this host (SP1 Metal port KS1, owner decision D5):
-/// `ZKMINER_SP1_METAL`, else the config's `prover.sp1_metal`, else the release's default, which is
-/// off. Only macOS acts on it.
+/// `ZKMINER_SP1_METAL`, else the config's `prover.sp1_metal`, else the default, which is on for a
+/// Mac with at least 36 GiB of RAM and off below it (item KS1A, [`sp1_metal_host_ram`]). Only macOS
+/// acts on it; elsewhere the RAM is not read and the default is off, as before.
 pub fn sp1_metal_switch() -> zkminer_prover_protocol::Sp1MetalSwitch {
     let config = match SP1_METAL_CONFIG.load(std::sync::atomic::Ordering::Relaxed) {
         1 => Some(false),
@@ -2118,7 +2144,13 @@ pub fn sp1_metal_switch() -> zkminer_prover_protocol::Sp1MetalSwitch {
         // Not UTF-8: neither on nor off, so off.
         Err(std::env::VarError::NotUnicode(_)) => Some("\u{FFFD}".to_string()),
     };
-    zkminer_prover_protocol::Sp1MetalSwitch::resolve(env.as_deref(), config)
+    zkminer_prover_protocol::Sp1MetalSwitch::resolve(env.as_deref(), config, sp1_metal_host_ram())
+}
+
+/// Why SP1 on Metal is on or off on this host (the switch's reason, item KS1A), for the benchmark
+/// header and the miner's startup log. `None` off macOS, where there is no SP1 Metal path.
+pub fn sp1_metal_status() -> Option<String> {
+    cfg!(target_os = "macos").then(|| sp1_metal_switch().describe())
 }
 
 /// Says once per process that the Apple GPU gets no SP1 slot because of the switch.
@@ -2961,13 +2993,40 @@ mod tests {
         assert_eq!(metal(true), Some(shipped.clone()));
         // `ZKMINER_SP1_SERVER_INSTALL=0`: only an installed one counts, and there is none.
         assert_eq!(metal(false), None);
-        // And only while the kill switch is on (SP1 Metal port KS1; off by default, so here unless
-        // `ZKMINER_SP1_METAL=1` is set). No test in this binary changes the config's value.
+        // And only while the kill switch is on (SP1 Metal port KS1; by default on a Mac with at
+        // least 36 GiB, item KS1A, unless `ZKMINER_SP1_METAL` says). No test in this binary changes
+        // the config's value.
         assert_eq!(
             sp1_serves_card("metal", &worker),
             cfg!(target_os = "macos") && sp1_metal_switch().enabled
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Item KS1A: the default reads `hw.memsize` on a Mac only, lowered (never raised) by
+    /// `ZKMINER_SP1_METAL_HOST_RAM_BYTES`; elsewhere there is no figure, so the default is off as
+    /// before, and no status line is given.
+    #[test]
+    fn the_sp1_metal_default_reads_the_ram_on_a_mac_only() {
+        const GIB: u64 = 1 << 30;
+        let real = Some(36 * GIB);
+        assert_eq!(lowered_host_ram(real, None), real);
+        assert_eq!(lowered_host_ram(real, Some("24G")), Some(24 * GIB));
+        assert_eq!(lowered_host_ram(real, Some("64G")), real, "never raised");
+        assert_eq!(
+            lowered_host_ram(real, Some("lots")),
+            real,
+            "malformed is ignored"
+        );
+        assert_eq!(lowered_host_ram(None, Some("24G")), None);
+        let ram = sp1_metal_host_ram();
+        assert_eq!(ram.is_some(), cfg!(target_os = "macos"), "{ram:?}");
+        assert_eq!(sp1_metal_status().is_some(), cfg!(target_os = "macos"));
+        if !cfg!(target_os = "macos")
+            && std::env::var_os(zkminer_prover_protocol::SP1_METAL_ENV).is_none()
+        {
+            assert!(!sp1_metal_switch().enabled);
+        }
     }
 
     #[test]
