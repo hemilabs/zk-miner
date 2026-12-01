@@ -210,3 +210,182 @@ No new crate, no `Cargo.toml` or `Cargo.lock` change, no clippy `allow`. The SP1
 
 Delete `/Users/user/zkminer/zk-miner-wt-sp1-KS1B/target/`. It is an APFS clone, so only the blocks
 rebuilt here use disk.
+
+## Verify (after merge, on `bd6e139e`)
+
+Everything below ran on `sp1-metal-int` at `bd6e139e` (KS1B merged), with the SP1 server from the fork
+tip `78880d565`, on this M5 Max (36 GiB, macOS 27.2.1) on 2026-12-01, 15:17-16:06 local. Every run used
+a scratch HOME under `scratch/sp1/W8pre/KS1B/verify/`, checked before each command, and never the real
+one. No `ZKMINER_SP1_METAL` was set unless a row says so. GPU work ran under exclusive
+`gpu-run --huge --no-budget` with `GPU_RUN_SP1_CEILING=0`, and the kit test and the worker reports ran
+under `gpu-run --light` (`GPU_RUN_MEMGUARD_DIR` = the real lock directory). memguard was running and took
+no action during this item (its last entry is 08:35 local). No chain was touched, nothing was claimed or
+sent, and no Groth16 artifact was downloaded.
+
+**Result: PASS on all three steps.** The rebuilt kit installs into an empty HOME, says the M5 Max rule,
+passes its smoke test on the first run (after a 5 s wait for memory, which is the K2 fix working on a
+real cold run), and benchmarks both backends with SP1 on by default.
+
+Kit, tools and logs: `/Users/user/zkminer/scratch/sp1/W8pre/KIT-M5MAX/` (`dist/`, `logs/`, `tools/`,
+`binaries.sha256`). The tools are KIT-36GB's, with the paths changed and scratch HOMEs for the build and
+the runs.
+
+### 1. The committed claim sim, on the default: PASS
+
+- **Test binary.** Built from the committed source at `bd6e139e`, with no local patch:
+  `cargo test --offline --locked --release -p zkminer-cli --test sp1_metal_claim_sim --no-run`
+  (`logs/claim-sim-build.log`). sha256 `d8a1db38…d432`. It contains the KS1B failure text.
+- **Run.** It ran against the new kit's installed provers (`ZKMINER_TEST_PROVERS_DIR` = the fresh
+  HOME's `~/.zkminer/provers`, server `~/.sp1/bin/sp1-gpu-server-metal`), with `UNCLAIMED=2 JOBS=3` and
+  `ZKMINER_SP1_METAL` unset (`logs/claim-u2j3.*`).
+- **rc 0**, 1 passed, 79.0 s.
+- **Switch.** It printed "SP1 on Metal is on by default: … this Mac's chip is Apple M5 Max, and this Mac
+  has 36 GiB (at least 36 GiB) …". Workers `["risc0:metal:0", "sp1:metal:0"]`, and SP1 started
+  "none -> 2^28: the first server start chose it".
+- **Jobs.** 2 jobs were measured and not claimed. 3 were claimed (simulated) and proved in
+  16.4 / 16.8 / 16.1 s (14.7 / 15.0 / 14.7 s in the worker). Charges were 22.00 GiB (2^27 fallback
+  20.50 GiB), admitted at the level. The pinned v6.1.0 verifier accepted all 3 (`eth_call`, local
+  unforked anvil), and all 9 negative controls reverted. Calldata 964 B was built and not sent.
+- **No refusal and no panic.** The only recycles were the proof recycling the idle measure worker.
+  Peaks: SP1 group 17.90 GiB, free + inactive low 14.37 GiB.
+
+### 2. Simulations: PASS
+
+**Worker report.** `zkminer-prove-sp1 --sp1-metal-memory` (the installed kit's worker), with
+`logs/sim-switch.log`:
+
+| Set | `switch:` line |
+|---|---|
+| nothing | on by default: "… this Mac's chip is Apple M5 Max, and this Mac has 36 GiB (at least 36 GiB) …" |
+| `ZKMINER_SP1_METAL_CHIP_NAME="Apple M5 Pro"` | off by default: "… this Mac's chip is Apple M5 Pro (not an Apple M5 Max) …; set ZKMINER_SP1_METAL=1 …" |
+| `…CHIP_NAME="Apple M4 Max"` | off by default, "Apple M4 Max (not an Apple M5 Max)" |
+| `…CHIP_NAME="Apple M5 Max Ultra"` | off by default, "Apple M5 Max Ultra (an Ultra chip is not covered)" |
+| `ZKMINER_SP1_METAL_HOST_RAM_BYTES=34359738368` (32 GiB) | off by default, "Apple M5 Max, and this Mac has 32 GiB (below 36 GiB)" |
+| `ZKMINER_SP1_METAL=1` + `…CHIP_NAME="Apple M5 Pro"` | "SP1 on Metal is on (ZKMINER_SP1_METAL)" |
+| `ZKMINER_SP1_METAL=0` | "SP1 on Metal is off (ZKMINER_SP1_METAL)" |
+
+The report's `handshake:` line said "SP1 advertised" in every case. That line is the memory verdict
+only, not the switch.
+
+**`zkminer benchmark` from the installed kit** (`logs/sim-*`), each a full run, rc 0:
+
+| Run | `Workers:` / `SP1:` header | Result |
+|---|---|---|
+| `sim-m5pro-off`: chip "Apple M5 Pro" | `risc0:metal:0, sp1:generic (declined; see below)`; "SP1 on Metal is off by default: … this Mac's chip is Apple M5 Pro (not an Apple M5 Max), and this Mac has 36 GiB (at least 36 GiB); set ZKMINER_SP1_METAL=1 …" | RISC Zero only, zkop-mix 68.04 s, 2.73 MzkOP/s. SP1 "was not benchmarked: declined at startup". SP1 group peak 0.004 GiB |
+| `sim-32g-off`: RAM 32 GiB | the same, with "this Mac's chip is Apple M5 Max, and this Mac has 32 GiB (below 36 GiB)" | RISC Zero only, zkop-mix 67.98 s, 2.73 MzkOP/s |
+| `sim-m5pro-on`: `=1` and chip "Apple M5 Pro" | `risc0:metal:0, sp1:metal:0`; "SP1 on Metal is on (ZKMINER_SP1_METAL)" | Both backends. SP1 at 2^28, zkop-mix 11.41 / 11.33 / 11.34 s (median 11.34 s), RISC Zero 67.92 s, 3.47 MzkOP/s. No overlap (0 of 766 samples) |
+
+In the two off runs, the SP1 worker's own decline text reads "SP1 on Metal is off (ZKMINER_SP1_METAL)".
+This is because the dispatcher passes the miner's resolved value to the worker as `ZKMINER_SP1_METAL`
+(KS1, `dispatcher.rs`). The header's `SP1:` line gives the real reason (chip or RAM). This is not new
+and was not changed.
+
+### 3. The kit, rebuilt and installed fresh: PASS
+
+**Build.** It was built as KIT-36GB built it, with `KIT-M5MAX/tools/build.sh`:
+- a clean detached worktree of `bd6e139e`;
+- `KIT_SP1=1 AOT_ARCHES=none`, `RISC0_SRC=git` (pinned `81ee699e3`);
+- SP1 local from `deps/sp1-metal` at `78880d565`;
+- `CARGO_NET_OFFLINE=true`;
+- the SP1 target an APFS clone of the integration worktree's.
+
+The differences from KIT-36GB:
+- the build ran with a scratch HOME (toolchains named by `CARGO_HOME`, `RUSTUP_HOME` and `RISC0_HOME`);
+- the server's intermediate files were deleted after its link to keep disk free (below).
+
+| Part | Result |
+|---|---|
+| Kit | `zkminer-0.1.0-macos-arm64.tar.gz`: 172,143,396 B, sha256 **`abe119f0d412a3e583aa174ae5564a25be6ceba7227b7ae7b8fbf5f2631bb0f9`**, in `KIT-M5MAX/dist` with `SHA256SUMS`. 14 files. Unsigned (ad hoc only), as before |
+| BUILDINFO | `commit=bd6e139e…`, `commit_dirty=no`, `risc0_rev=81ee699e3…`, `min_macos=26.0`, Metal compiler 32023.922 (validated), `sp1_rev=78880d565…`, `sp1_rev_dirty=no`, `sp1_src=local`, SDK 6.8.1, circuit v6.1.0, **`sp1_metal_default=m5max-36gb`** |
+| `zkminer` | `592193c9…5e94` |
+| `zkminer-prove-risc0-metal` | `2956aeee…aa4a` |
+| `zkminer-prove-sp1` | `1e623c0e…d7db` (KIT-36GB's was `42b69c99…`: KS1B changed its switch code) |
+| `sp1-gpu-server-metal` | `b026fd9c…9f24`, rustc 1.97.1, from `78880d565`, `--capabilities` `commit=78880d565…`. It is not byte-identical to KIT-36GB's (`fbcdcc0c…`) from the same commit and Rust. The cause was not looked into. The build paths differ (`zk-miner-wt-sp1-KITM5` against `-KIT`). Its zkop-mix is the same (11.32 s against 11.31 s) |
+
+**Checks** (`logs/`):
+- `assemble-macos.sh`'s own checks, then `check-macos-release.sh` on the tarball: "ok: … self-contained
+  arm64 kit for macOS 26.0 and later". The release check requires `sp1_metal_default=m5max-36gb`.
+- `check-macos-kit.py --version 0.1.0 --commit bd6e139e…`: **rc 0**, 4 programs, system libraries only,
+  arm64, signed (ad hoc), minos 26.0.
+- With `--require-sp1-pin 78880d565…` added (not run by KIT-36GB), it failed as designed: "BUILDINFO
+  sp1_src=local, but a release ships SP1 only from the commit Cargo.toml pins, from git and clean". This
+  is a local beta kit (`logs/check-macos-kit-require-sp1-pin.log`).
+- `test-macos-kit-sp1.sh <kit> <server> <worker>` (`gpu-run --light`, scratch HOME and TMPDIR):
+  **55 passed, 0 failed**. These include:
+  - 1: BUILDINFO `m5max-36gb` and the README text;
+  - 4c: `on` and `off` rejected;
+  - 5a: ON for an M5 Max at 36 GiB, and OFF for 6 other chip/RAM cases;
+  - 6f and 6g: the smoke's wait.
+
+**Install into a brand-new empty HOME** (`logs/install-*.log`). `tools/clean.sh` is `env -i` with
+`HOME=…/verify/home-fresh`, which was created empty (0 entries). It printed "(no ZKMINER_* or SP1_* vars)".
+1. The tarball and `SHA256SUMS` were copied and marked `com.apple.quarantine` (`0083;…;Safari;`).
+   `shasum -c` said OK, and `tar -xzf` unpacked the kit with the mark on its files.
+2. `./install.sh`: rc 0. It installed the 5 files, each equal to the build's sha256 and with no
+   quarantine mark. Its last lines on this Mac:
+   > SP1 on Metal is on by default on M5 Max Macs with 36 GB or more, and off on every other Mac.
+   > SP1 on Metal is installed and ON by default on this Mac (Apple M5 Max, 36 GiB): RISC Zero and
+   > SP1 jobs. To turn SP1 off, set ZKMINER_SP1_METAL=0 for zkminer, or [prover] sp1_metal = false in
+   > ~/.zkminer/config.toml.
+3. **The kit's README** says it in the intro (line 6, "**SP1 on Metal is on by default on M5 Max Macs
+   with 36 GB or more, and off on every other Mac**"), in `## SP1 on Metal` (line 174) and in the files
+   table. **BUILDINFO** has `sp1_metal_default=m5max-36gb`. No "off by default" SP1 text is left.
+4. The Groth16 artifacts were reused: `~/.sp1/circuits` and `~/.risc0/extensions` are symlinks to this
+   user's copies. `tools/sp1-groth16.sh status v6.1.0` said "installed … (checked)". Nothing was
+   downloaded.
+5. `zkminer init`: rc 0. **Before any other command**, `rpc_url` was changed to
+   `http://127.0.0.1:9`, a dead local address. No key and no wallet were set, and there is no
+   `sp1_metal` key. After the runs, `~/.zkminer` and `locks/` are 0700 and `miner.lock` is 0600.
+
+**Runs on the fresh install:**
+
+| # | Run | Result |
+|---|---|---|
+| 1 | `tools/macos-smoke.sh --sp1` from the kit folder, **the first command after init** (`logs/smoke.*`; avail 28.54 GiB at the start) | **rc 0 on the first run, after one wait**. The launch checks and device probe passed. RISC Zero fibonacci: STARK 0.31 s, Groth16 2.39 s, verified, wall 31 s. **The SP1 step was refused once:** "the SP1 worker did not start its server: 22.66 GiB free, 23.49 GiB needed (its own start rule). Waiting up to 120 s for memory to come back …". Then: "after 5 s: 26.01 GiB free + inactive; trying again". The retry passed: zkop-mix 11.31 s, sha256-chain 47.45 s, SP1 wall 143 s, "RESULT: ok, RISC Zero and SP1 (exit 0)". Server peak 21.06 GiB. This is the K2 cold first run, measured, and the K2 wait handled it |
+| 2 | `zkminer benchmark`, defaults (`logs/bench-1.*`) | **PASS**, rc 0, 410.5 s. Below |
+| 3 | The claim sim | step 1 above |
+
+**`zkminer benchmark`:**
+- **Header:** `Workers: risc0:metal:0, sp1:metal:0` and "SP1: SP1 on Metal is on by default: it is on
+  by default only on an Apple M5 Max (not an Ultra) with at least 36 GiB of memory; this Mac's chip is
+  Apple M5 Max, and this Mac has 36 GiB (at least 36 GiB); set ZKMINER_SP1_METAL=0 …".
+- **RISC Zero zkop-mix: 68.19 s** (907.2 K c/s). Groth16 1.58 s.
+- **SP1 zkop-mix: 11.42 / 11.32 / 11.31 s, median 11.32 s** (4.42 M c/s), at 2^28 ("none -> 2^28"
+  after the respawn). Groth16 13.84 s.
+- **Score: 3.47 MzkOP/s** (risc0 0.91 M c/s, sp1 4.42 M c/s). This is the same as KIT-36GB (68.29 s,
+  11.31 s, 3.47).
+- **Overlap:** 0 of 788 samples. RISC Zero was over 1 GiB from t 0.5 to 267.1 s, and SP1 from t 273.4 to
+  407.2 s.
+- **Memory:** RISC Zero worker peak 13.42 GiB, SP1 group 21.23 GiB, free + inactive low 7.32 GiB.
+- **Logs:** no refusal, no starvation. The pre-existing `sp1-server-prewarm` panic after the respawn
+  (`builder.rs:117`, SP1-KS1A-RUNS, SP1-KS1-REGATE) occurred here, and again in `sim-m5pro-on`. It did
+  not occur in KIT-36GB's run. The rows were not affected.
+
+### Not covered, and open
+
+- **The prewarm panic** after a respawn is still there (pre-existing, not KS1B's).
+- **Only this M5 Max** ran anything. The other chips and 32 GB were simulated with the overrides.
+  No other Mac, no real 6.2 GB circuit download, no TUI and no `zkminer run` against a chain.
+- **The smoke's wait was seen once.** One first-run smoke needed it (5 s). It is not known how often a
+  cold first run needs it, or whether 120 s is always enough.
+
+### Disk and cleanup
+
+- **The first build attempt was stopped by its own disk watchdog** at 40 GiB free
+  (`logs/build-0-watchdog.log`). With the scratch HOME, `~/.cargo` was reached through a symlink. The
+  source paths therefore changed, and the cloned SP1 target rebuilt from scratch. The second attempt
+  named `CARGO_HOME`, `RUSTUP_HOME` and `RISC0_HOME` by their real paths. The SP1 worker then rebuilt
+  only its own crates (49 s).
+- **Disk stayed at 40 GiB or more throughout.** It was 51 GiB at the start and 40 GiB at the lowest,
+  at the end of the server build. The server's `deps/` and `build/` (2.1 GB) were deleted before
+  packaging. The build worktree's whole `target/` was deleted after the kit test.
+- **Deleted at the end:**
+  - the build worktree `zk-miner-wt-sp1-KITM5`;
+  - the scratch HOMEs (`home-fresh`, `buildhome`, `testhome`);
+  - the unpacked download, `tmp`, `tmp-test`;
+  - KIT-36GB's `dist/` tarball, which this kit replaces. Its logs, tools and `binaries.sha256` are
+    kept.
+- **Kept:** `KIT-M5MAX/` (`dist/` with the kit and `SHA256SUMS`, `logs/`, `tools/`,
+  `binaries.sha256`).
+- **Nothing else changed.** No code, test, script or workflow file changed in this step, so the
+  TEMPORARY CI skip lines are untouched, and Linux and Windows are unchanged. Nothing was pushed.
