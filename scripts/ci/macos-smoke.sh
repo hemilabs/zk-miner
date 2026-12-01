@@ -40,7 +40,12 @@
 #   4. (--sp1) SP1: the server's --version and --capabilities (backend=metal) and the worker's start
 #      (--export-guest of no guest: it answers before it does anything) in step 1; after step 3, the
 #      stripped Groth16 circuit (built once, as the worker's warm-up does), then
-#      ZKMINER_SP1_METAL=1 zkminer-prove-sp1 --benchmark: exit 0 and no FAILED row.
+#      ZKMINER_SP1_METAL=1 zkminer-prove-sp1 --benchmark: exit 0 and no FAILED row. When the worker
+#      does not start its server because too little memory is free yet ("not enough memory available
+#      for the SP1 Metal server now", its own start rule, unchanged), the smoke waits for memory to
+#      come back (vm_stat free + speculative + inactive, polled every 5 s, at most
+#      SMOKE_SP1_MEMORY_WAIT_SECS, default 120) and tries once more: right after the RISC Zero proof
+#      on a fresh install the Mac can briefly hold back a few GiB (SP1-KIT-36GB.md, K2).
 #   Whenever an SP1 worker is installed (or --sp1), its server copies are checked for the quarantine
 #   flag too (exit 8): macOS kills a quarantined sp1-gpu-server-metal at its start, with no message.
 #
@@ -266,8 +271,17 @@ if [ $paravirtual = 1 ]; then
 fi
 
 # --- 4. SP1 (--sp1): the worker's own benchmark, SP1 on for this run --------------------------------
+# The memory the SP1 worker counts as usable, in GiB to two decimals: free (with speculative) +
+# inactive pages (metal_tier::mach_vm_bytes; vm_stat lists speculative apart from free). Empty when
+# vm_stat cannot be read.
+sp1_available_gib() {
+  vm_stat 2>/dev/null | awk '
+    /page size of/ { for (i = 1; i <= NF; i++) if ($i == "of") ps = $(i + 1) }
+    /^Pages (free|speculative|inactive):/ { gsub(/\./, "", $NF); pages += $NF }
+    END { if (ps > 0) printf "%.2f", pages * ps / 1073741824 }'
+}
 sp1_proof() {
-  local cdir ver mem srv rc secs
+  local cdir ver mem srv rc secs short need have wait_max waited now
   mem=$(sysctl -n hw.memsize)
   if [ "$mem" -lt $((24 << 30)) ]; then
     say "RESULT: RISC Zero ok; SP1 on Metal needs 24 GB of RAM or more, this Mac has $((mem >> 30)) GiB (exit 5)"; exit 5
@@ -293,6 +307,25 @@ sp1_proof() {
   say "== SP1 proof: ZKMINER_SP1_METAL=1 $sp1_worker --benchmark (log $log/sp1.log)"
   t0=$(date +%s)
   ZKMINER_SP1_METAL=1 "$sp1_worker" --benchmark > "$log/sp1.log" 2>&1 < /dev/null; rc=$?
+  # The worker's server-start rule refused for memory (it does not wait): wait for it, try once more.
+  short=$(sed 's/\x1b\[[0-9;]*m//g' "$log/sp1.log" \
+    | grep -oE 'not enough memory available for the SP1 Metal server now: [0-9.]+ GiB usable \(free \+ inactive\), [0-9.]+ GiB needed' | head -1)
+  if [ $rc != 0 ] && [ -n "$short" ]; then
+    need=$(sed -E 's/.*, ([0-9.]+) GiB needed$/\1/' <<<"$short")
+    have=$(sed -E 's/.*: ([0-9.]+) GiB usable.*/\1/' <<<"$short")
+    wait_max=${SMOKE_SP1_MEMORY_WAIT_SECS:-120}
+    say "   the SP1 worker did not start its server: $have GiB free, $need GiB needed (its own start rule)."
+    say "   Waiting up to ${wait_max} s for memory to come back (the RISC Zero proof just ended), then trying once more."
+    waited=0
+    while [ $waited -lt "$wait_max" ]; do
+      now=$(sp1_available_gib)
+      [ -n "$now" ] && awk -v a="$now" -v n="$need" 'BEGIN{exit !(a >= n)}' && break
+      sleep 5; waited=$((waited + 5))
+    done
+    say "   after ${waited} s: $(sp1_available_gib) GiB free + inactive; trying again (first try's log: $log/sp1-first.log)"
+    mv "$log/sp1.log" "$log/sp1-first.log"
+    ZKMINER_SP1_METAL=1 "$sp1_worker" --benchmark > "$log/sp1.log" 2>&1 < /dev/null; rc=$?
+  fi
   secs=$(( $(date +%s) - t0 ))
   sed 's/\x1b\[[0-9;]*m//g' "$log/sp1.log" | grep -E '^[a-z0-9-]+ +[0-9]+ cycles|^FAILED' | sed 's/^/   /'
   if [ $rc = 0 ] && ! grep -q '^FAILED' "$log/sp1.log" && grep -qE ' cycles ' "$log/sp1.log"; then

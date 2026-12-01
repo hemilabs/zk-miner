@@ -33,8 +33,10 @@
 #   <prefix>/provers/sp1-gpu-server-metal         its Metal server, also as
 #   ~/.sp1/bin/sp1-gpu-server-metal               where the worker runs it from: only from a kit with
 #                                                 SP1 (BUILDINFO sp1=yes), on a Mac with 24 GiB of RAM
-#                                                 or more; SP1 on Metal stays off until it is turned
-#                                                 on (ZKMINER_SP1_METAL=1, README.md)
+#                                                 or more; SP1 on Metal is then on by default on M5
+#                                                 Max Macs with 36 GB or more and off on every other
+#                                                 Mac (ZKMINER_SP1_METAL=1 turns it on, =0 off;
+#                                                 README.md)
 # Every file is checked against the kit's SHA256SUMS first. The kit is not signed or notarized
 # (beta), so macOS marks a downloaded copy as quarantined; this script removes the
 # com.apple.quarantine attribute from the files it installs, and only from those.
@@ -152,8 +154,9 @@ say "installed $worker"
 
 # --- SP1 on Metal ---------------------------------------------------------------------------
 # A kit with SP1 (BUILDINFO sp1=yes) has its worker and Metal server. Installed on a Mac with at
-# least 24 GiB of RAM (PLAN D2: SP1 on Metal refuses 16 GB Macs), and off until the miner is told to
-# use it (ZKMINER_SP1_METAL=1 or [prover] sp1_metal = true; kill switch KS1). The server goes beside
+# least 24 GiB of RAM (PLAN D2: SP1 on Metal refuses 16 GB Macs). The miner uses it by default on an
+# M5 Max (not an Ultra) with 36 GiB or more only (KS1A, KS1B), and elsewhere once it is told to
+# (ZKMINER_SP1_METAL=1 or [prover] sp1_metal = true; kill switch KS1). The server goes beside
 # the worker (the release layout) and into ~/.sp1/bin, where the worker runs it: placed here with
 # the quarantine flag cleared, so the worker's own copy step finds the same bytes and copies nothing
 # (it would carry the flag over, docs/macos-beta.md). When SP1 is not installed, an earlier
@@ -321,10 +324,27 @@ else
 fi
 say "  $prefix/zkminer run"
 if [ $sp1_installed = 1 ]; then
-  say "SP1 on Metal is installed and OFF (the release default): RISC Zero jobs only. To try SP1 jobs on"
-  say "  this Mac's GPU too, set ZKMINER_SP1_METAL=1 for zkminer, or [prover] sp1_metal = true in"
-  say "  ~/.zkminer/config.toml. The SP1 worker's first warm-up downloads SP1's Groth16 circuit (6.2 GB)"
-  say "  unless ./install.sh --with-sp1-groth16 already did. See SP1 on Metal in README.md."
+  # The miner's default (zkminer_prover_protocol::sp1_metal_default_enabled, KS1A and KS1B): on when
+  # the chip's name starts with "Apple M5 Max" and has no word "Ultra", and the Mac has 36 GiB or
+  # more; ZKMINER_SP1_METAL or [prover] sp1_metal overrides it either way.
+  chip=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)
+  sp1_default=off
+  case "$chip" in
+    "Apple M5 Max"*)
+      case " $chip " in *" Ultra "*) ;; *) [ "$mem" -ge $((36 << 30)) ] && sp1_default=on ;; esac ;;
+  esac
+  say "SP1 on Metal is on by default on M5 Max Macs with 36 GB or more, and off on every other Mac."
+  if [ $sp1_default = on ]; then
+    say "SP1 on Metal is installed and ON by default on this Mac (${chip}, $((mem >> 30)) GiB): RISC Zero and"
+    say "  SP1 jobs. To turn SP1 off, set ZKMINER_SP1_METAL=0 for zkminer, or [prover] sp1_metal = false in"
+    say "  ~/.zkminer/config.toml."
+  else
+    say "SP1 on Metal is installed and OFF by default on this Mac (${chip:-chip unknown}, $((mem >> 30)) GiB): RISC Zero"
+    say "  jobs only. To try SP1 jobs on this Mac's GPU too, set ZKMINER_SP1_METAL=1 for zkminer, or"
+    say "  [prover] sp1_metal = true in ~/.zkminer/config.toml."
+  fi
+  say "  The SP1 worker's first warm-up downloads SP1's Groth16 circuit (6.2 GB) unless"
+  say "  ./install.sh --with-sp1-groth16 already did. See SP1 on Metal in README.md."
 fi
 say "Neither binary has --version: this kit's version and commit are in $kit/BUILDINFO."
 say "See README.md in this kit (memory tiers, first start, Gatekeeper, uninstall)."

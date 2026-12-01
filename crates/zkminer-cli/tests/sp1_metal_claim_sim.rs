@@ -1,8 +1,10 @@
 //! SP1 Metal port ZS10 (the RC check): one SP1 job taken through the miner's claim path end to end on
 //! this Mac's GPU, with **no chain**. Nothing is signed or sent, and no RPC is read.
 //!
-//! The workers are discovered and spawned as `zkminer run` spawns them, with the kill switch on for
-//! this process only (`ZKMINER_SP1_METAL=1`, KS1). The job is built here:
+//! The workers are discovered and spawned as `zkminer run` spawns them, with the kill switch on: by
+//! default on an M5 Max with at least 36 GiB (KS1A, KS1B), or forced on for this process only with
+//! `ZKMINER_SP1_METAL=1` (KS1). It fails at once, with the switch's reason, when it resolves off.
+//! The job is built here:
 //! - an SP1 Groth16 job (`proofSystemId` = `sp1.groth16.v1`) for the fibonacci guest;
 //! - its `programId` given in `ZKMINER_TEST_SP1_PROGRAM_ID` (as a job carries it to `zkminer run`,
 //!   whose measure worker checks the ELF against it), or else derived on a measure worker as
@@ -39,7 +41,7 @@
 //! ZKMINER_TEST_PROVERS_DIR=<dir holding zkminer-prove-sp1 and sp1-gpu-server-metal of this tree> \
 //! ZKMINER_SP1_GUESTS_DIR=<dir holding fibonacci-sp1-guest> \
 //! ZKMINER_TEST_SP1_VERIFIER_RUNTIME=<file: 0x-hex runtime of SP1VerifierGroth16 v6.1.0> \
-//! ANVIL=<anvil> ZKMINER_SP1_METAL=1 \
+//! ANVIL=<anvil> \
 //!   ~/zkminer/bin/gpu-run --huge --no-budget -- \
 //!   cargo test --release -p zkminer-cli --test sp1_metal_claim_sim -- --ignored --nocapture
 //! ```
@@ -224,11 +226,17 @@ fn an_sp1_job_goes_through_the_claim_path_on_metal_with_no_chain() {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .try_init();
-    assert_eq!(
-        std::env::var("ZKMINER_SP1_METAL").as_deref(),
-        Ok("1"),
-        "turn SP1 on Metal on for this run only: ZKMINER_SP1_METAL=1 (KS1)"
+    // SP1 on Metal must resolve on here: by default on an M5 Max with at least 36 GiB (items KS1A
+    // and KS1B), with `ZKMINER_SP1_METAL` unset, or forced on for this run with `=1` (KS1). This
+    // test reads no config, so the environment or the default decides.
+    let switch = zkminer_prover::discovery::sp1_metal_switch();
+    assert!(
+        switch.enabled,
+        "SP1 on Metal resolves off on this Mac ({}): this test needs it on; turn it on for this \
+         run only with ZKMINER_SP1_METAL=1 (KS1)",
+        switch.describe()
     );
+    eprintln!("{}", switch.describe());
     // ZS13b: `ZKMINER_TEST_SP1_GUEST` picks the guest (default `fibonacci`); `ecdsa-verify`, the
     // heaviest trace measured at 2^28, is the other one this test knows the journal of.
     let guest = std::env::var("ZKMINER_TEST_SP1_GUEST").unwrap_or_else(|_| "fibonacci".into());

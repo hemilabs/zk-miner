@@ -8,8 +8,9 @@
 # - zkminer-<version>-macos-arm64.tar.gz, which unpacks into zkminer-<version>-macos-arm64/:
 #     zkminer                            the CLI
 #     provers/zkminer-prove-risc0-metal  the Metal worker
-#     provers/zkminer-prove-sp1          with KIT_SP1=1: the SP1 worker (SP1 on Metal, off by default:
-#                                        kill switch KS1, ZKMINER_SP1_METAL)
+#     provers/zkminer-prove-sp1          with KIT_SP1=1: the SP1 worker (SP1 on Metal, on by default
+#                                        only on M5 Max Macs with 36 GB or more, KS1B; kill switch
+#                                        KS1, ZKMINER_SP1_METAL; BUILDINFO sp1_metal_default=m5max-36gb)
 #     provers/sp1-gpu-server-metal       with KIT_SP1=1: its Metal sp1-gpu-server (hemilabs/sp1)
 #     metal-aot/                         the offline (AOT) Metal archive set of that worker, for the GPU
 #                                        families in AOT_ARCHES (manifest.jsonl, SHA256SUMS, WORKER)
@@ -251,7 +252,7 @@ if [ "$kit_sp1" = 1 ]; then
   sp1_server_version=$("$sp1_server" --version) || die "$sp1_server --version failed"
   [ -n "$sp1_sdk" ] && [ "$sp1_server_version" = "$sp1_sdk" ] || die "$sp1_server --version says '$sp1_server_version', Cargo.lock's sp1-sdk is '$sp1_sdk': the worker's SDK would refuse it"
   LC_ALL=C grep -aqF ZKMINER_SP1_METAL "$sp1_worker" \
-    || die "$sp1_worker has no SP1-on-Metal kill switch (ZKMINER_SP1_METAL, item KS1): in the kit SP1 on Metal would be on by default"
+    || die "$sp1_worker has no SP1-on-Metal kill switch (ZKMINER_SP1_METAL, item KS1): in the kit SP1 on Metal could not be turned off, and it would ignore the M5 Max default (KS1B)"
   # The circuit: the version and the verifying key of this SP1 tree, and the pins of that version.
   [ -f "$sp1_dir/SP1_CIRCUIT_VERSION" ] || die "no $sp1_dir/SP1_CIRCUIT_VERSION (SP1_DIR must be the tree the SP1 binaries were built from)"
   if git -C "$sp1_dir" rev-parse HEAD > /dev/null 2>&1; then
@@ -390,7 +391,7 @@ sp1_tree=$sp1_tag
 sp1_src=$sp1_src
 sp1_sdk_version=$sp1_sdk
 sp1_server=sp1-gpu-server $sp1_server_version, backend=metal
-sp1_metal_default=off
+sp1_metal_default=m5max-36gb
 sp1_aot=none
 sp1_circuit_version=$sp1_circuit
 sp1_groth16_url=$sp1_url_base/$sp1_circuit-groth16.tar.gz

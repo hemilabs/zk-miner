@@ -88,7 +88,8 @@ What `KIT_SP1=1` adds (SP1 Metal port ZS6, `docs/metal-port-notes/SP1-ZS6.md`):
    `--version` Cargo.lock's `sp1-sdk` (the worker's SDK refuses another). A `+dirty` tree needs
    `SP1_ALLOW_DIRTY=1` (`BUILDINFO` `sp1_rev_dirty=yes`). `SP1_DIR`, when it is a git checkout,
    must still be at that commit. **The worker must carry the kill switch** (`ZKMINER_SP1_METAL`,
-   KS1): without it SP1 on Metal would be on in the kit, against owner decision D5. The circuit
+   KS1): without it SP1 on Metal could not be turned off, and the M5 Max default (KS1B) would not
+   apply. The circuit
    version comes from `SP1_DIR/SP1_CIRCUIT_VERSION`, and `scripts/mac/sp1-groth16-<version>.sha256`
    must exist and pin the `groth16_vk.bin` that SP1's verifier embeds
    (`crates/verifier/vk-artifacts/groth16_vk.bin`).
@@ -97,9 +98,12 @@ What `KIT_SP1=1` adds (SP1 Metal port ZS6, `docs/metal-port-notes/SP1-ZS6.md`):
    `tools/sp1-groth16.sha256`. The README keeps its `<!-- kit:sp1 -->` blocks and drops the
    `<!-- kit:no-sp1 -->` ones (the reverse without SP1); the marker lines go either way.
    `check-macos-kit.py` fails a README with a marker left, an SP1 kit's README without "SP1 on
-   Metal is off by default" or with "SP1 and OpenVM jobs are not proven on a Mac", and the reverse.
+   Metal is on by default on M5 Max Macs with 36 GB or more" or with "SP1 and OpenVM jobs are not
+   proven on a Mac", and the reverse.
 4. **BUILDINFO** gets `sp1=yes`, `sp1_rev` (the hemilabs/sp1 commit), `sp1_rev_dirty`, `sp1_tree`,
-   `sp1_src`, `sp1_sdk_version`, `sp1_server`, `sp1_metal_default=off`, `sp1_aot=none`,
+   `sp1_src`, `sp1_sdk_version`, `sp1_server`, `sp1_metal_default=m5max-36gb` (on by default only
+   on M5 Max Macs with 36 GB or more, KS1B; `check-macos-kit.py` and `check-macos-release.sh` reject
+   any other value), `sp1_aot=none`,
    `sp1_circuit_version` and `sp1_groth16_url`. The RISC Zero kit gets `sp1=no`; a kit without the
    line (before ZS6) reads as `sp1=no`.
 
@@ -119,7 +123,12 @@ all three (ZS8). When it does not install SP1 (a smaller Mac, `--no-sp1`, a kit 
 removes an earlier install's SP1 worker and server from `provers/`, so the miner never pairs this
 kit's RISC Zero worker with another kit's SP1 worker. `tools/macos-smoke.sh --sp1` adds SP1's launch
 checks and the SP1 worker's own `--benchmark` with `ZKMINER_SP1_METAL=1`; whenever an SP1 worker is
-installed, a quarantined SP1 server copy is exit 8 in every mode.
+installed, a quarantined SP1 server copy is exit 8 in every mode. When that benchmark's worker does
+not start its server because too little memory is free yet (its own start rule, unchanged), the
+smoke waits for free + inactive memory to reach the figure it named (polled every 5 s, at most
+`SMOKE_SP1_MEMORY_WAIT_SECS`, default 120 s) and tries once more (KS1B; SP1-KIT-36GB.md, K2).
+`install.sh`'s last lines say whether SP1 on Metal is on by default on this Mac (an M5 Max, not an
+Ultra, with 36 GB or more) or off, and how to change it.
 
 ## Kit layout
 
@@ -365,7 +374,7 @@ what a kit with archives would ship, if one is built on a Mac. Shipping one is a
 ## SP1 on Metal: confinement, quarantine, shared Macs
 
 SP1 on Metal is in the kit built with `KIT_SP1=1` (ZS6, "The kit with SP1" above), behind a kill
-switch that is on by default only on Macs with at least 36 GB (KS1, KS1A); CI builds the kit with SP1 only when its SP1 setting is on (ZS7,
+switch that is on by default only on M5 Max Macs (not Ultra) with at least 36 GB (KS1, KS1A, KS1B); CI builds the kit with SP1 only when its SP1 setting is on (ZS7,
 `docs/ci-macos.md`), which is off by default. This section covers the security-relevant differences from Linux for the new
 worker and server. It is meant to stay true once the kit ships them. Evidence and the hand-offs to the
 items that make the code changes are in `docs/metal-port-notes/SP1-ZS8.md`. The server's own review is
@@ -514,31 +523,42 @@ A Mac often has more than one user account, and `/private/tmp` is shared by all 
   `/tmp`, and the other user can create it again. The only defence is to keep untrusted accounts off
   a mining Mac.
 
-### The SP1-on-Metal kill switch (KS1, KS1A)
+### The SP1-on-Metal kill switch (KS1, KS1A, KS1B)
 
-SP1 on the Apple GPU is **on by default on a Mac with at least 36 GB of memory, and off by default
-below that** (32, 24, 18 and 16 GB). This is the owner's decision of 2026-12-01 after the KS1 re-gate
-(`docs/metal-port-notes/SP1-KS1-REGATE.md`, item KS1A in `SP1-KS1A.md`). RISC Zero on Metal is not
-affected by it. Per host, in this order (the first one that says wins):
+SP1 on the Apple GPU is **on by default on M5 Max Macs with 36 GB of memory or more, and off by
+default on every other Mac**: an M5 Max with 32 GB or less, an Ultra chip, a plain M5, an M5 Pro
+and M1-M4 Macs of any size. These are the owner's decisions of 2026-12-01: after the KS1 re-gate
+(`docs/metal-port-notes/SP1-KS1-REGATE.md`, item KS1A in `SP1-KS1A.md`) the default was on from
+36 GB; since only an M5 Max has run SP1 on Metal, it was then limited to that chip (item KS1B,
+`SP1-KS1B.md`). RISC Zero on Metal is not affected by it. Per host, in this order (the first one that
+says wins):
 
 1. `ZKMINER_SP1_METAL=1` (or `true`, `on`, `yes`) turns it on and `0` (or `false`, `off`, `no`) turns
    it off, for the miner and for every worker it starts. Any other non-empty value means **off**, so a
    typo can never turn it on.
 2. `[prover] sp1_metal = true` / `false` in `~/.zkminer/config.toml`. `zkminer init` does not write
    this line.
-3. The default: on when the Mac's installed RAM (`hw.memsize`) is at least
-   `zkminer_prover_protocol::SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES` (36 GiB), off below it. The test
-   override `ZKMINER_SP1_METAL_HOST_RAM_BYTES` lowers the RAM figure (never raises it), so a 36 GB Mac
-   can simulate a smaller one.
+3. The default: on when the chip is an M5 Max that is not an Ultra and the Mac's installed RAM
+   (`hw.memsize`) is at least `zkminer_prover_protocol::SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES`
+   (36 GiB); off otherwise. The chip is `sysctl machdep.cpu.brand_string` (the Metal device's name
+   is the same string), read the same way by the miner and the worker: its name must start with one
+   of `SP1_METAL_DEFAULT_CHIPS` (`"Apple M5 Max"`) and have none of
+   `SP1_METAL_DEFAULT_UNVERIFIED_MARKERS` (`"Ultra"`) as a word, as in the SP1 fork's own list of
+   verified GPUs (`DEVICE_ROUNDS_VERIFIED_CHIPS`, `sys/src/metal/entry.rs`). The test overrides
+   `ZKMINER_SP1_METAL_HOST_RAM_BYTES` (lowers the RAM figure, never raises it) and
+   `ZKMINER_SP1_METAL_CHIP_NAME` (names another chip, but cannot make another chip pass for an
+   M5 Max) can only turn the default off, so an M5 Max can simulate a smaller Mac or another chip.
 
-Turning it on below 36 GB (1 or 2 above) does not lift the worker's own memory rules: 16 and 18 GB
+Turning it on elsewhere (1 or 2 above) does not lift the worker's own memory rules: 16 and 18 GB
 Macs are still refused, and a 24 GB Mac still declines unless its smallest settings fit (see the
 memory sections below).
 
 Why it is on or off is reported:
 - `zkminer benchmark` prints an `SP1:` line in its header, for example "SP1 on Metal is on by default:
-  it is on by default on Macs with at least 36 GiB of memory, and this Mac has 36 GiB (at least
-  36 GiB); set ZKMINER_SP1_METAL=0 or prover.sp1_metal = false to turn it off";
+  it is on by default only on an Apple M5 Max (not an Ultra) with at least 36 GiB of memory; this
+  Mac's chip is Apple M5 Max, and this Mac has 36 GiB (at least 36 GiB); set ZKMINER_SP1_METAL=0 or
+  prover.sp1_metal = false to turn it off". On another chip it names that chip, for example "this
+  Mac's chip is Apple M5 Pro (not an Apple M5 Max)";
 - `zkminer run` logs the same line at start;
 - the SP1 worker's memory report (`zkminer-prove-sp1 --sp1-metal-memory`) has it on its `switch:`
   line.
@@ -549,11 +569,11 @@ While it is off:
 - the SP1 worker declines its handshake with the reason, so nothing is claimed for SP1 and `zkminer
   benchmark` reports SP1 as declined;
 - the miner hands every SP1 worker it starts on a Mac the value it resolved, in `ZKMINER_SP1_METAL`.
-  A worker started by hand without that variable uses the same RAM-based default.
+  A worker started by hand without that variable uses the same chip and RAM default.
 
 The miner reads the config at start. A change takes effect after a restart of the miner, or for the
 environment variable, of the worker. Linux and Windows ignore both the variable and the config key,
-and do not read the RAM for it: SP1 on Metal does not exist there.
+and do not read the chip or the RAM for it: SP1 on Metal does not exist there.
 
 ### When the SP1 server runs (ZS9)
 

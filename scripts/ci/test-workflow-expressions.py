@@ -782,7 +782,8 @@ def main(argv):
         check(f'release notes (sp1={kind}): the step succeeds', rc, 0)
         check(f'release notes (sp1={kind}): the RISC Zero-only row', r0_row in notes, kind == 'no')
         check(f'release notes (sp1={kind}): the SP1 row', 'the SP1 prover for Apple Silicon GPUs' in notes
-              and 'SP1 on Metal is off until it is turned on (`ZKMINER_SP1_METAL=1`' in notes, kind == 'yes')
+              and 'SP1 on Metal is on by default on M5 Max Macs with 36 GB or more and off on every other Mac '
+              '(`ZKMINER_SP1_METAL=1` turns it on, `ZKMINER_SP1_METAL=0` off' in notes, kind == 'yes')
         check(f'release notes (sp1={kind}): the version is in the kit name', 'zkminer-0.1.0-macos-arm64.tar.gz' in notes, True)
     print(f'test-workflow-expressions: {passed} passed, {failed} failed')
     return 1 if failed else 0

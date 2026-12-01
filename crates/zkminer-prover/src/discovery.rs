@@ -2128,10 +2128,29 @@ fn lowered_host_ram(real: Option<u64>, sim: Option<&str>) -> Option<u64> {
     )
 }
 
+/// The chip SP1 on Metal's default is decided on (item KS1B): `sysctl machdep.cpu.brand_string`
+/// ("Apple M5 Max"), as the SP1 worker reads it, through
+/// [`zkminer_prover_protocol::sp1_metal_chip_name`]: the simulation and test override
+/// `ZKMINER_SP1_METAL_CHIP_NAME` can only turn the default off. `None` off macOS, where the default
+/// stays off.
+pub fn sp1_metal_chip() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let real = crate::memory::sysctl_string("machdep.cpu.brand_string");
+        let sim = std::env::var(zkminer_prover_protocol::SP1_METAL_CHIP_ENV).ok();
+        zkminer_prover_protocol::sp1_metal_chip_name(real.as_deref(), sim.as_deref())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// SP1 on Metal's kill switch for this host (SP1 Metal port KS1, owner decision D5):
-/// `ZKMINER_SP1_METAL`, else the config's `prover.sp1_metal`, else the default, which is on for a
-/// Mac with at least 36 GiB of RAM and off below it (item KS1A, [`sp1_metal_host_ram`]). Only macOS
-/// acts on it; elsewhere the RAM is not read and the default is off, as before.
+/// `ZKMINER_SP1_METAL`, else the config's `prover.sp1_metal`, else the default, which is on only for
+/// an M5 Max (not an Ultra, item KS1B, [`sp1_metal_chip`]) with at least 36 GiB of RAM (item KS1A,
+/// [`sp1_metal_host_ram`]) and off otherwise. Only macOS acts on it; elsewhere neither is read and
+/// the default is off, as before.
 pub fn sp1_metal_switch() -> zkminer_prover_protocol::Sp1MetalSwitch {
     let config = match SP1_METAL_CONFIG.load(std::sync::atomic::Ordering::Relaxed) {
         1 => Some(false),
@@ -2144,7 +2163,12 @@ pub fn sp1_metal_switch() -> zkminer_prover_protocol::Sp1MetalSwitch {
         // Not UTF-8: neither on nor off, so off.
         Err(std::env::VarError::NotUnicode(_)) => Some("\u{FFFD}".to_string()),
     };
-    zkminer_prover_protocol::Sp1MetalSwitch::resolve(env.as_deref(), config, sp1_metal_host_ram())
+    zkminer_prover_protocol::Sp1MetalSwitch::resolve(
+        env.as_deref(),
+        config,
+        sp1_metal_host_ram(),
+        sp1_metal_chip().as_deref(),
+    )
 }
 
 /// Why SP1 on Metal is on or off on this host (the switch's reason, item KS1A), for the benchmark
@@ -2993,9 +3017,9 @@ mod tests {
         assert_eq!(metal(true), Some(shipped.clone()));
         // `ZKMINER_SP1_SERVER_INSTALL=0`: only an installed one counts, and there is none.
         assert_eq!(metal(false), None);
-        // And only while the kill switch is on (SP1 Metal port KS1; by default on a Mac with at
-        // least 36 GiB, item KS1A, unless `ZKMINER_SP1_METAL` says). No test in this binary changes
-        // the config's value.
+        // And only while the kill switch is on (SP1 Metal port KS1; by default on an M5 Max with
+        // at least 36 GiB, items KS1A and KS1B, unless `ZKMINER_SP1_METAL` says). No test in this
+        // binary changes the config's value.
         assert_eq!(
             sp1_serves_card("metal", &worker),
             cfg!(target_os = "macos") && sp1_metal_switch().enabled
@@ -3003,9 +3027,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Item KS1A: the default reads `hw.memsize` on a Mac only, lowered (never raised) by
-    /// `ZKMINER_SP1_METAL_HOST_RAM_BYTES`; elsewhere there is no figure, so the default is off as
-    /// before, and no status line is given.
+    /// Items KS1A and KS1B: the default reads `hw.memsize` and the chip's brand string on a Mac
+    /// only, lowered (never raised) by `ZKMINER_SP1_METAL_HOST_RAM_BYTES`; elsewhere there is no
+    /// figure, so the default is off as before, and no status line is given.
     #[test]
     fn the_sp1_metal_default_reads_the_ram_on_a_mac_only() {
         const GIB: u64 = 1 << 30;
@@ -3021,6 +3045,9 @@ mod tests {
         assert_eq!(lowered_host_ram(None, Some("24G")), None);
         let ram = sp1_metal_host_ram();
         assert_eq!(ram.is_some(), cfg!(target_os = "macos"), "{ram:?}");
+        // Item KS1B: the chip is read the same way, on a Mac only.
+        let chip = sp1_metal_chip();
+        assert_eq!(chip.is_some(), cfg!(target_os = "macos"), "{chip:?}");
         assert_eq!(sp1_metal_status().is_some(), cfg!(target_os = "macos"));
         if !cfg!(target_os = "macos")
             && std::env::var_os(zkminer_prover_protocol::SP1_METAL_ENV).is_none()

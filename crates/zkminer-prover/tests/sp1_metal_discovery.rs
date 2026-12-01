@@ -3,8 +3,8 @@
 //! device 0; without that server it is not (nothing downloads the Metal build).
 //!
 //! The kill switch (SP1 Metal port KS1) comes first: while SP1 on Metal is off (the default below
-//! 36 GiB of RAM, item KS1A; or the config or environment), the worker stays the generic entry even
-//! with the Metal server beside it.
+//! 36 GiB of RAM, item KS1A, or on a chip other than the M5 Max, item KS1B; or the config or
+//! environment), the worker stays the generic entry even with the Metal server beside it.
 //!
 //! macOS only: discovery finds an Apple GPU only there (`system_profiler`), and runs it for real.
 #![cfg(target_os = "macos")]
@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use zkminer_prover::discovery::{
-    discover_workers, set_sp1_metal_config, sp1_metal_host_ram, sp1_metal_switch, sp1_server_name,
-    SP1_METAL_SERVER_NAME,
+    discover_workers, set_sp1_metal_config, sp1_metal_chip, sp1_metal_host_ram, sp1_metal_switch,
+    sp1_server_name, SP1_METAL_SERVER_NAME,
 };
 use zkminer_prover::sp1_metal_sizing::HOST_RAM_ENV;
 
@@ -37,10 +37,26 @@ fn with_switch_ram<T>(
     ram: Option<&str>,
     f: impl FnOnce() -> T,
 ) -> T {
+    with_switch_host(config, env, ram, None, f)
+}
+
+/// [`with_switch_ram`] with the chip's name simulated as `chip` (`ZKMINER_SP1_METAL_CHIP_NAME`,
+/// item KS1B; it can only turn the default off), then restored.
+fn with_switch_host<T>(
+    config: Option<bool>,
+    env: Option<&str>,
+    ram: Option<&str>,
+    chip: Option<&str>,
+    f: impl FnOnce() -> T,
+) -> T {
     let _g = switch_lock();
-    let keys = [zkminer_prover_protocol::SP1_METAL_ENV, HOST_RAM_ENV];
+    let keys = [
+        zkminer_prover_protocol::SP1_METAL_ENV,
+        HOST_RAM_ENV,
+        zkminer_prover_protocol::SP1_METAL_CHIP_ENV,
+    ];
     let saved = keys.map(std::env::var_os);
-    for (key, value) in keys.into_iter().zip([env, ram]) {
+    for (key, value) in keys.into_iter().zip([env, ram, chip]) {
         match value {
             Some(v) => std::env::set_var(key, v),
             None => std::env::remove_var(key),
@@ -122,9 +138,11 @@ fn an_sp1_worker_with_the_metal_server_beside_it_drives_the_apple_gpu() {
 }
 
 /// The kill switch off, from each place it can say so: the default on a Mac under 36 GiB (item
-/// KS1A, simulated with `ZKMINER_SP1_METAL_HOST_RAM_BYTES`), the config, the environment over a
-/// config that says on, and a value that is neither on nor off. With the Metal server beside it, the
-/// worker still stays the generic entry, whose handshake then declines.
+/// KS1A, simulated with `ZKMINER_SP1_METAL_HOST_RAM_BYTES`) or with a chip other than the M5 Max
+/// (item KS1B, simulated with `ZKMINER_SP1_METAL_CHIP_NAME`, which can only turn it off), the
+/// config, the environment over a config that says on, and a value that is neither on nor off.
+/// With the Metal server beside it, the worker still stays the generic entry, whose handshake then
+/// declines.
 #[test]
 fn the_kill_switch_keeps_sp1_off_the_apple_gpu() {
     if std::env::var_os("ZKMINER_SP1_SERVER_INSTALL").is_some() {
@@ -132,52 +150,76 @@ fn the_kill_switch_keeps_sp1_off_the_apple_gpu() {
     }
     let (dir, worker) = release_with_metal_server("off");
     let cases = [
-        (None, None, Some("16G")),
-        (None, None, Some("24G")),
-        (None, None, Some("32G")),
-        (Some(false), None, None),
-        (Some(true), Some("0"), None),
-        (Some(true), Some("perhaps"), None),
-        (None, Some("false"), None),
-        (None, Some("0"), Some("128G")),
+        (None, None, Some("16G"), None),
+        (None, None, Some("24G"), None),
+        (None, None, Some("32G"), None),
+        (None, None, None, Some("Apple M5 Pro")),
+        (None, None, None, Some("Apple M5")),
+        (None, None, None, Some("Apple M5 Max Ultra")),
+        (None, None, None, Some("Apple M4 Max")),
+        (Some(false), None, None, None),
+        (Some(true), Some("0"), None, None),
+        (Some(true), Some("perhaps"), None, None),
+        (None, Some("false"), None, None),
+        (None, Some("0"), Some("128G"), None),
     ];
     let mut results = Vec::new();
-    for (config, env, ram) in cases {
-        results.push(with_switch_ram(config, env, ram, || {
-            (config, env, ram, sp1_metal_switch(), sp1_workers(&worker))
+    for (config, env, ram, chip) in cases {
+        results.push(with_switch_host(config, env, ram, chip, || {
+            (
+                config,
+                env,
+                ram,
+                chip,
+                sp1_metal_switch(),
+                sp1_workers(&worker),
+            )
         }));
     }
-    // And the environment turns it on over a config that says off, and on a 24 GB Mac.
+    // And the environment turns it on over a config that says off, on a 24 GB Mac and on a chip
+    // other than the M5 Max.
     let on = with_switch(Some(false), Some("1"), || sp1_workers(&worker));
     let on_24 = with_switch_ram(None, Some("1"), Some("24G"), || sp1_workers(&worker));
+    let on_pro = with_switch_host(None, Some("1"), None, Some("Apple M5 Pro"), || {
+        sp1_workers(&worker)
+    });
     let _ = std::fs::remove_dir_all(&dir);
-    for (config, env, ram, switch, found) in results {
-        let case = format!("{config:?} {env:?} {ram:?}");
+    for (config, env, ram, chip, switch, found) in results {
+        let case = format!("{config:?} {env:?} {ram:?} {chip:?}");
+        if let Some(chip) = chip {
+            let why = switch.describe();
+            assert!(
+                why.contains(&format!("this Mac's chip is {chip} (")),
+                "{why}"
+            );
+        }
         assert!(!switch.enabled, "{case}: {switch:?}");
         assert_eq!(found.len(), 1, "{case}: {found:?}");
         assert_eq!(found[0].gpu_tag, "generic", "{case}: {found:?}");
         assert_eq!(found[0].device_index, None);
     }
     if cfg!(target_arch = "aarch64") {
-        for on in [on, on_24] {
+        for on in [on, on_24, on_pro] {
             assert_eq!(on.len(), 1, "{on:?}");
             assert_eq!(on[0].gpu_tag, "metal", "{on:?}");
         }
     }
 }
 
-/// Item KS1A (owner decision 2026-12-01): with nothing set, a Mac with at least 36 GiB of RAM puts
-/// SP1 on its GPU, and the reason says so; a smaller one does not (above). Run on this Mac's own RAM,
-/// so it checks the "on" side only on a Mac of 36 GiB or more.
+/// Items KS1A and KS1B (owner decisions 2026-12-01): with nothing set, an M5 Max (not an Ultra)
+/// with at least 36 GiB of RAM puts SP1 on its GPU, and the reason says so; a smaller one or another
+/// chip does not (above). Run on this Mac's own chip and RAM, so it checks the "on" side only on an
+/// M5 Max of 36 GiB or more.
 #[test]
-fn sp1_is_on_the_apple_gpu_by_default_from_36_gib() {
+fn sp1_is_on_the_apple_gpu_by_default_on_an_m5_max_from_36_gib() {
     if std::env::var_os("ZKMINER_SP1_SERVER_INSTALL").is_some() || !cfg!(target_arch = "aarch64") {
         return;
     }
     let (dir, worker) = release_with_metal_server("default");
-    let (ram, switch, found) = with_switch_ram(None, None, None, || {
+    let (ram, chip, switch, found) = with_switch_ram(None, None, None, || {
         (
             sp1_metal_host_ram(),
+            sp1_metal_chip(),
             sp1_metal_switch(),
             sp1_workers(&worker),
         )
@@ -191,8 +233,10 @@ fn sp1_is_on_the_apple_gpu_by_default_from_36_gib() {
     });
     let _ = std::fs::remove_dir_all(&dir);
     let ram = ram.expect("hw.memsize");
-    let big = ram >= zkminer_prover_protocol::SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES;
-    assert_eq!(switch.enabled, big, "{ram}: {switch:?}");
+    let chip = chip.expect("machdep.cpu.brand_string");
+    let big = ram >= zkminer_prover_protocol::SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES
+        && zkminer_prover_protocol::sp1_metal_default_chip(&chip);
+    assert_eq!(switch.enabled, big, "{ram} {chip}: {switch:?}");
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(
         found[0].gpu_tag,
@@ -201,6 +245,7 @@ fn sp1_is_on_the_apple_gpu_by_default_from_36_gib() {
     );
     let why = switch.describe();
     assert!(why.contains("by default"), "{why}");
+    assert!(why.contains(&format!("this Mac's chip is {chip}")), "{why}");
     // The override only lowers the RAM: "36G" is 36 GiB on a Mac with at least that much.
     if big {
         let (ram36, switch36, found36) = at_36;
