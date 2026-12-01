@@ -19,6 +19,15 @@
 //! lock held here together is bounded too: by `[prover] max_locked_stake_fraction` of the total stake
 //! ([`set_stake_fraction`], [`DEFAULT_STAKE_FRACTION`]), with the same floor.
 //!
+//! A witness job that is ready to claim but finds its program's, submitter's or the stake's room
+//! taken by locks held here can **reserve** that room ([`reserve`]): every other claim decided after
+//! counts the reservation as held, so the room the held locks free as they settle is kept for it
+//! instead of being taken again at once by the next inline claim (an inline claim decides within a
+//! tick; a witness job only at its next retry, so without this it lost every such race while the
+//! same submitter had inline jobs open). A reservation lasts [`RESERVATION_TTL`] unless renewed, and
+//! counts only against claims that decide after it: a witness job holding one counts the older
+//! reservations only, so two of them waiting at once never hold each other off.
+//!
 //! A job leaves the count only once its lock is settled (fulfilled, released, slashed, or no longer
 //! ours). Not once it is proven: a proof whose fulfil cannot be sent still loses the whole lock. Nor
 //! once the task driving it ends: a lock handed back to recovery is still on chain, so it counts for
@@ -32,6 +41,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use alloy::primitives::{Address, B256};
 
@@ -399,11 +409,58 @@ pub(crate) fn decide_with(
 }
 
 /// The unsettled jobs held here (or being claimed), by job id, and the block each one's lock is
-/// known at once its claim mined (or a read found it ours).
+/// known at once its claim mined (or a read found it ours); and the room reserved for jobs waiting
+/// to claim ([`reserve`]).
 #[derive(Default)]
 struct Registry {
     held: HashMap<B256, Exposure>,
     lock_at: HashMap<B256, u64>,
+    reserved: HashMap<B256, Reservation>,
+    /// The order reservations were made in (a renewal keeps its place).
+    next_seq: u64,
+}
+
+/// Room kept for a job that waits to claim: what its claim would lock, its place in line, and when
+/// it lapses unless renewed.
+#[derive(Debug, Clone, Copy)]
+struct Reservation {
+    exposure: Exposure,
+    seq: u64,
+    until: Instant,
+}
+
+/// How long a reservation lasts unless its job renews it (each retry of a job still waiting does):
+/// a few of the witness path's cap-wait retries, so one job that stops waiting (claimed by another
+/// prover, cancelled, no longer served) holds no room for long.
+pub(crate) const RESERVATION_TTL: Duration = Duration::from_secs(60);
+
+impl Registry {
+    /// What `jid`'s decision counts as held at `now`: the jobs held here, and the reservations of
+    /// other jobs not yet lapsed: all of them when `jid` holds none (an inline claim, or a witness
+    /// job deciding for the first time), else only those made before its own.
+    fn counted(&self, jid: B256, now: Instant) -> std::borrow::Cow<'_, HashMap<B256, Exposure>> {
+        let own = self.reserved.get(&jid).map(|r| r.seq);
+        let mut extra = self
+            .reserved
+            .iter()
+            .filter(|(j, r)| {
+                **j != jid
+                    && r.until > now
+                    && !self.held.contains_key(*j)
+                    && own.is_none_or(|own| r.seq < own)
+            })
+            .peekable();
+        if extra.peek().is_none() {
+            return std::borrow::Cow::Borrowed(&self.held);
+        }
+        let mut all = self.held.clone();
+        all.extend(extra.map(|(j, r)| (*j, r.exposure)));
+        std::borrow::Cow::Owned(all)
+    }
+
+    fn decide(&self, jid: B256, job: &Exposure, caps: Caps, now: Instant) -> CapVerdict {
+        decide_with(jid, job, caps, &self.counted(jid, now), &self.lock_at)
+    }
 }
 
 static HELD: Mutex<Option<Registry>> = Mutex::new(None);
@@ -417,21 +474,56 @@ fn with_held<T>(f: impl FnOnce(&mut HashMap<B256, Exposure>) -> T) -> T {
     with_registry(|r| f(&mut r.held))
 }
 
-/// [`decide_with`] against the unsettled jobs held now.
+/// [`decide_with`] against the unsettled jobs held now and the room reserved ahead of `jid`.
 pub(crate) fn check(jid: B256, job: &Exposure, caps: Caps) -> CapVerdict {
-    with_registry(|r| decide_with(jid, job, caps, &r.held, &r.lock_at))
+    with_registry(|r| r.decide(jid, job, caps, Instant::now()))
 }
 
-/// [`decide_with`] and, when admitted, [`record`] in one step: two claims deciding at once never
-/// both take the last of a program's (or the stake's) room.
+/// [`check`] and, when admitted, [`record`] in one step (its reservation, if any, becomes the held
+/// entry): two claims deciding at once never both take the last of a program's (or the stake's)
+/// room.
 pub(crate) fn admit(jid: B256, job: Exposure, caps: Caps) -> CapVerdict {
     with_registry(|r| {
-        let v = decide_with(jid, &job, caps, &r.held, &r.lock_at);
+        let v = r.decide(jid, &job, caps, Instant::now());
         if v == CapVerdict::Admit {
             r.held.insert(jid, job);
+            r.reserved.remove(&jid);
         }
         v
     })
+}
+
+/// Keeps room for `jid`, which is ready to claim but finds the room its claim needs taken by the
+/// locks held here: until [`RESERVATION_TTL`] from now, every claim deciding after it counts `job`
+/// as held. A job that reserved already renews its reservation and keeps its place in line.
+pub(crate) fn reserve(jid: B256, job: Exposure) {
+    reserve_at(jid, job, Instant::now());
+}
+
+fn reserve_at(jid: B256, job: Exposure, now: Instant) {
+    with_registry(|r| {
+        r.reserved.retain(|_, v| v.until > now);
+        let seq = match r.reserved.get(&jid) {
+            Some(v) => v.seq,
+            None => {
+                r.next_seq += 1;
+                r.next_seq
+            }
+        };
+        r.reserved.insert(jid, Reservation { exposure: job, seq, until: now + RESERVATION_TTL });
+    });
+}
+
+/// `jid` no longer waits for room (it was claimed, set aside, or is no longer served here).
+pub(crate) fn unreserve(jid: B256) {
+    with_registry(|r| {
+        r.reserved.remove(&jid);
+    });
+}
+
+/// Whether `jid` holds a reservation that has not lapsed.
+pub(crate) fn is_reserved(jid: B256) -> bool {
+    with_registry(|r| r.reserved.get(&jid).is_some_and(|v| v.until > Instant::now()))
 }
 
 /// `jid`'s lock is known at `block` (its claim's receipt, or a read that found it ours): a stake read
@@ -474,7 +566,8 @@ pub(crate) fn raise(jid: B256, collateral: u128) {
     });
 }
 
-/// `jid` is settled, or no longer held.
+/// `jid` is settled, or no longer held. A reservation it holds is not touched: a witness job that
+/// gives up a claim attempt for want of room forgets its intent and keeps waiting ([`unreserve`]).
 pub(crate) fn forget(jid: B256) {
     with_registry(|r| {
         r.held.remove(&jid);
@@ -531,6 +624,13 @@ pub(crate) fn forget_unless_journalled(jid: B256, journalled: &HashSet<B256>) {
     }
 }
 
+/// The registry is process-wide: the tests that use it (here and in the witness runtime) take turns.
+#[cfg(test)]
+pub(crate) fn registry_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -557,11 +657,7 @@ mod tests {
         }
     }
 
-    /// The registry is process-wide: the tests that use it take turns.
-    fn registry_turn() -> std::sync::MutexGuard<'static, ()> {
-        static TURN: Mutex<()> = Mutex::new(());
-        TURN.lock().unwrap_or_else(|p| p.into_inner())
-    }
+    use super::registry_turn;
 
     fn job(program: u8, submitter: u8, collateral: u128) -> Exposure {
         Exposure {
@@ -1216,5 +1312,148 @@ mod tests {
         assert!(witness.contains("run::collateral::note_lock_block(jid, l.lock_block)"));
         assert!(run.contains("collateral::forget_unless_journalled(jid, &journalled)"));
         assert!(run.contains("|| journalled.contains(j)"));
+    }
+
+    /// Drops every entry and reservation of `ids` (the registry is process-wide).
+    fn clear(ids: &[B256]) {
+        for id in ids {
+            forget(*id);
+            unreserve(*id);
+        }
+    }
+
+    /// Clears `ids` now and again when dropped, so a failing test leaves nothing for the next.
+    struct Cleared(Vec<B256>);
+
+    impl Cleared {
+        fn new(ids: &[B256]) -> Self {
+            clear(ids);
+            Self(ids.to_vec())
+        }
+    }
+
+    impl Drop for Cleared {
+        fn drop(&mut self) {
+            clear(&self.0);
+        }
+    }
+
+    /// A witness job of a submitter whose inline jobs this miner keeps claiming waited for ever on
+    /// testnet: each inline lock that settled freed room the next inline claim took within a tick,
+    /// and the witness job, looked at again only at its next retry, was refused every time. Its
+    /// reservation now keeps that room: the inline claims deciding after it count it as held.
+    #[test]
+    fn a_reservation_keeps_freed_room_for_the_waiting_job() {
+        let _turn = registry_turn();
+        let (a, b, inline, witness) = (
+            B256::repeat_byte(0xa1),
+            B256::repeat_byte(0xa2),
+            B256::repeat_byte(0xa3),
+            B256::repeat_byte(0xa4),
+        );
+        let _cleared = Cleared::new(&[a, b, inline, witness]);
+        // 585 HEMI staked, half of it per submitter; every lock at the 100 HEMI floor, each of its
+        // own program (one submitter's jobs, as on testnet).
+        let caps = jc(Some(292 * HEMI + HEMI / 2));
+        let lock = job(1, 7, FLOOR);
+        record(a, job(2, 7, FLOOR));
+        record(b, job(3, 7, FLOOR));
+        assert!(matches!(check(witness, &lock, caps), CapVerdict::OverSubmitter { held, .. } if held == 2 * FLOOR));
+        reserve(witness, lock);
+        assert!(is_reserved(witness));
+        // One inline lock settles: the next inline claim of the same submitter finds the room kept.
+        forget(a);
+        let inline_lock = job(5, 7, FLOOR);
+        assert!(
+            matches!(check(inline, &inline_lock, caps), CapVerdict::OverSubmitter { held, .. } if held == 2 * FLOOR),
+            "the reservation counts as held for an inline claim"
+        );
+        assert_ne!(admit(inline, inline_lock, caps), CapVerdict::Admit);
+        // The witness job does not count its own reservation, and takes the room.
+        assert_eq!(admit(witness, lock, caps), CapVerdict::Admit);
+        assert!(!is_reserved(witness), "an admitted job's reservation becomes its held entry");
+        // Counted once, as held, not again as a reservation.
+        assert!(matches!(check(inline, &inline_lock, caps), CapVerdict::OverSubmitter { held, .. } if held == 2 * FLOOR));
+        // Another submitter's inline claim is not held back by this submitter's reservation.
+        clear(&[witness]);
+        reserve(witness, lock);
+        assert_eq!(check(inline, &job(4, 8, FLOOR), caps), CapVerdict::Admit);
+    }
+
+    /// Two witness jobs waiting for the same room never hold each other off: each counts only the
+    /// reservations made before its own, so the older one takes the room first.
+    #[test]
+    fn reservations_count_only_against_later_decisions() {
+        let _turn = registry_turn();
+        let (held, first, second) = (B256::repeat_byte(0xb1), B256::repeat_byte(0xb2), B256::repeat_byte(0xb3));
+        let _cleared = Cleared::new(&[held, first, second]);
+        let caps = jc(Some(250 * HEMI));
+        record(held, job(1, 7, FLOOR));
+        // Each waiting job of its own program: the submitter's share is what they wait for.
+        let (lock, lock2) = (job(2, 7, FLOOR), job(3, 7, FLOOR));
+        // Room for one more lock beside `held`: both fit alone, and both wait in line.
+        reserve(first, lock);
+        reserve(second, lock2);
+        assert_eq!(check(first, &lock, caps), CapVerdict::Admit, "the older reservation ignores the newer");
+        assert!(
+            matches!(check(second, &lock2, caps), CapVerdict::OverSubmitter { held: h, .. } if h == 2 * FLOOR),
+            "the newer one counts the older"
+        );
+        // A renewal keeps its place in line.
+        reserve(second, lock2);
+        reserve(first, lock);
+        assert_eq!(check(first, &lock, caps), CapVerdict::Admit);
+        assert_eq!(admit(first, lock, caps), CapVerdict::Admit);
+        // Once `first` holds its lock, `second` waits for real room.
+        assert_ne!(check(second, &lock2, caps), CapVerdict::Admit);
+        forget(held);
+        assert_eq!(admit(second, lock2, caps), CapVerdict::Admit);
+    }
+
+    /// A reservation its job stopped renewing (claimed elsewhere, cancelled, no longer served) holds
+    /// no room past its lifetime; one taken back holds none at once. Forgetting a job's claim intent
+    /// (a claim attempt given up for want of room) keeps its reservation.
+    #[test]
+    fn a_reservation_lapses_or_is_taken_back() {
+        let _turn = registry_turn();
+        let (inline, witness) = (B256::repeat_byte(0xc1), B256::repeat_byte(0xc2));
+        let _cleared = Cleared::new(&[inline, witness]);
+        let caps = jc(Some(150 * HEMI));
+        let lock = job(1, 7, FLOOR);
+        let start = Instant::now();
+        reserve_at(witness, lock, start);
+        let at = |d: Duration| with_registry(|r| r.decide(inline, &lock, caps, start + d));
+        assert_ne!(at(Duration::ZERO), CapVerdict::Admit);
+        assert_ne!(at(RESERVATION_TTL - Duration::from_secs(1)), CapVerdict::Admit);
+        assert_eq!(at(RESERVATION_TTL), CapVerdict::Admit, "lapsed");
+        // A renewal extends it.
+        reserve_at(witness, lock, start + Duration::from_secs(30));
+        assert_ne!(at(RESERVATION_TTL), CapVerdict::Admit);
+        // Forgetting the job's intent does not drop it; taking it back does.
+        forget(witness);
+        assert!(with_registry(|r| r.reserved.contains_key(&witness)));
+        unreserve(witness);
+        assert_eq!(check(inline, &lock, caps), CapVerdict::Admit);
+    }
+
+    /// A reservation counts toward the stake-wide sum as a claim not on chain yet: on top of a fresh
+    /// chain figure, as a pending claim does.
+    #[test]
+    fn a_reservation_counts_toward_the_stake_as_a_pending_claim() {
+        let _turn = registry_turn();
+        let (inline, witness) = (B256::repeat_byte(0xd1), B256::repeat_byte(0xd2));
+        let _cleared = Cleared::new(&[inline, witness]);
+        let caps = Caps {
+            job: None,
+            stake: Some(300 * HEMI),
+            chain: Some(ChainLocked { locked: 150 * HEMI, read_block: Some(10) }),
+        };
+        let other_submitter = job(2, 8, FLOOR);
+        assert_eq!(check(inline, &other_submitter, caps), CapVerdict::Admit);
+        reserve(witness, job(1, 7, FLOOR));
+        assert!(matches!(
+            check(inline, &other_submitter, caps),
+            CapVerdict::OverStake { held, .. } if held == 250 * HEMI
+        ));
     }
 }
