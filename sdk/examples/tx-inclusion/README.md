@@ -96,9 +96,14 @@ Then make the job with `zkminer witness envelope encode` and dry-run it with `zk
 
 ## Tested
 
-- `cargo test -p hemiprove-tx-inclusion --features builder`: the statement, trie and encoder
-  against the real Hemi testnet blocks in `tests/fixtures`.
+- `cargo test -p hemiprove-tx-inclusion`: the statement, trie and encoder against the real Hemi
+  testnet blocks in `tests/fixtures`.
 - `cargo test -p zkminer-witness-builder --test tx_inclusion_example`: this builder, built with the
   SDK's pinned profile, passes the runner's pre-pass and runs in the runner against a fake broker
   that answers with a fixture block; the statement accepts its `W` and the journal is the
   requester's header; a pinned hash the block does not hold fails the builder.
+- The guest lints (nothing the prover's host controls may reach the journal):
+  `cargo test -p hemiprove-tx-inclusion-methods --test guest_lints` checks the built guest ELF and
+  the sources it links (`TX_INCLUSION_GUEST_ELF=<program binary>` checks an ELF built elsewhere, as
+  on Windows, with `RISC0_SKIP_BUILD=1`), and `reference/tx-inclusion/check-guest-lints.sh` runs
+  clippy with `guest/clippy.toml`'s lints denied (risc0 toolchain).
