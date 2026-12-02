@@ -201,23 +201,75 @@ pub(crate) struct Held {
     pub(crate) worker: u64,
     /// This worker's group less the worker (its server and Groth16 helper).
     pub(crate) own_server: u64,
+    /// The SP1 measure workers of the dispatcher that started this worker ([`is_sp1_sibling`]):
+    /// KS1D D1, `HostMemory::sp1_measure_held`.
+    pub(crate) sp1_measure: u64,
     /// The wired bytes of all of these: memory that is not macOS's own.
     pub(crate) wired: u64,
 }
 
+/// Whether `p` (named `name`) is another SP1 worker of the dispatcher (`parent`) that started this
+/// worker (`me`, named `me_name`): on a Mac the dispatcher's only SP1 workers beside the prover on
+/// the Apple GPU are its SP1 measure workers (`sp1:measure:<i>`, the same binary). `parent` is
+/// `None` for a worker not started by a dispatcher (no state file named: by hand, from a shell),
+/// which counts no siblings.
+fn is_sp1_sibling(
+    p: &crate::macos_procs::Proc,
+    name: Option<&str>,
+    me: i32,
+    me_name: Option<&str>,
+    uid: u32,
+    parent: Option<i32>,
+) -> bool {
+    parent.is_some_and(|parent| parent > 1 && p.ppid == parent)
+        && p.pid != me
+        && p.uid == uid
+        && !p.zombie
+        && name.is_some()
+        && name == me_name
+}
+
 /// [`Held`] now: every process of each group that a `zkminer-prove-risc0` of this user leads (or
-/// the worker and its descendants when it leads none, started from a shell), and this worker's
-/// group (`macos_procs::worker_members`).
+/// the worker and its descendants when it leads none, started from a shell), this worker's group
+/// (`macos_procs::worker_members`), and the groups of its dispatcher's SP1 measure workers
+/// ([`is_sp1_sibling`]).
 pub(crate) fn held_now() -> Held {
     use crate::macos_procs as procs;
     // SAFETY: no preconditions.
-    let (uid, me) = unsafe { (libc::getuid(), libc::getpid()) };
+    let (uid, me, parent) = unsafe { (libc::getuid(), libc::getpid(), libc::getppid()) };
+    // Only a worker the dispatcher started (it names the state file) has measure workers beside it.
+    let parent = std::env::var_os(adapt::STATE_FILE_ENV).map(|_| parent);
+    let me_name = procs::exe_name(me);
     let mut held = Held::default();
     let mut groups: Vec<i32> = Vec::new();
     for pid in procs::all_pids() {
         let Some(p) = procs::proc_info(pid) else {
             continue;
         };
+        // The parent first: the executable's name is read only for the dispatcher's children.
+        if parent == Some(p.ppid)
+            && is_sp1_sibling(
+                &p,
+                procs::exe_name(pid).as_deref(),
+                me,
+                me_name.as_deref(),
+                uid,
+                parent,
+            )
+        {
+            let members = if p.pgid == pid {
+                procs::group_members(pid)
+            } else {
+                vec![pid]
+            };
+            for member in members {
+                if let Some((footprint, wired)) = pid_footprint_and_wired(member) {
+                    held.sp1_measure = held.sp1_measure.saturating_add(footprint);
+                    held.wired = held.wired.saturating_add(wired);
+                }
+            }
+            continue;
+        }
         if p.uid != uid
             || p.zombie
             || !procs::exe_name(pid).is_some_and(|n| n.starts_with(RISC0_WORKER_NAME))
@@ -257,8 +309,9 @@ pub(crate) fn held_now() -> Held {
     held
 }
 
-/// The summed `phys_footprint` of this user's RISC Zero worker groups now ([`held_now`]). Also
-/// [`adapt_sample`]'s during RISC Zero work (ZS11 fix round 2; test-only before).
+/// The summed `phys_footprint` of this user's RISC Zero worker groups now ([`held_now`]). Test-only
+/// again since KS1D D1 (ZS11 fix round 2's sampler compared it with the busy marker's reservation).
+#[cfg(test)]
 pub(crate) fn risc0_held_bytes() -> u64 {
     held_now().risc0
 }
@@ -340,6 +393,7 @@ pub(crate) fn read_host_memory() -> Option<HostMemory> {
         working_set,
         risc0_held: held.risc0,
         own_server_held: held.own_server,
+        sp1_measure_held: held.sp1_measure,
         worker_held: held.worker,
         ceiling: crate::macos_procs::ceiling(),
     })
@@ -490,13 +544,14 @@ pub(crate) fn describe(m: &HostMemory) -> String {
         }
     };
     format!(
-        "RAM {:.2} GiB, available {:.2} GiB (free + inactive), own server {:.2} GiB, usable {:.2} \
-         GiB; worker {:.2} GiB, RISC Zero workers {:.2} GiB; working set {:.2} GiB, footprint \
-         ceiling {}; 2^28 needs {}, 2^27 needs {} (the measured peaks of server, Groth16 helper and \
-         worker, plus the {:.0} GiB reserve)",
+        "RAM {:.2} GiB, available {:.2} GiB (free + inactive), own server {:.2} GiB, SP1 measure \
+         workers {:.2} GiB, usable {:.2} GiB; worker {:.2} GiB, RISC Zero workers {:.2} GiB; \
+         working set {:.2} GiB, footprint ceiling {}; 2^28 needs {}, 2^27 needs {} (the measured \
+         peaks of server, Groth16 helper and worker, plus the {:.0} GiB reserve)",
         gib(m.host_ram),
         gib(m.available),
         gib(m.own_server_held),
+        gib(m.sp1_measure_held),
         gib(m.usable()),
         gib(m.worker_held),
         gib(m.risc0_held),
@@ -1421,7 +1476,9 @@ pub(crate) fn adapt_start() -> bool {
         tracing::info!(
             "SP1 Metal adaptation on: sampling every {}s; down after {} sample(s) ({:.2} GiB allowed \
              for a running proof), up after {}s with a {:.2} GiB margin and {}s after any change, \
-             resume after {}s, {}s of settling after a server start",
+             resume after {}s, {}s of settling after a server start; RISC Zero charged at {}; \
+             samples while RISC Zero work holds the Apple GPU not judged (unless the pressure is \
+             critical)",
             cfg.sample.as_secs(),
             cfg.down_samples,
             gib(cfg.busy_allowance),
@@ -1429,7 +1486,12 @@ pub(crate) fn adapt_start() -> bool {
             gib(cfg.margin),
             cfg.dwell.as_secs(),
             cfg.resume_hold.as_secs(),
-            cfg.settle.as_secs()
+            cfg.settle.as_secs(),
+            if cfg.risc0_horizon.is_zero() {
+                "what it holds now".to_string()
+            } else {
+                format!("its most over {}s", cfg.risc0_horizon.as_secs())
+            }
         );
         {
             let mut st = state();
@@ -1502,34 +1564,16 @@ fn sampler(every: Duration) {
 /// file at least every `HEARTBEAT`.
 fn adapt_sample(pressure: Pressure) {
     // ZS11 (fix round 1): while RISC Zero work holds the Apple GPU (the dispatcher's busy marker)
-    // the reading carries that work's transient (11-12 GiB for a large RISC Zero proof); judged, it
-    // paused SP1 at every such proof and the resume hold kept it paused for a minute after (e8). So
-    // such a sample is not judged, except under critical pressure (the Mac is short whoever holds
-    // the memory). The heartbeat still keeps the record fresh.
-    //
-    // Fix round 2 (review r2): only while the RISC Zero groups stay within what the dispatcher
-    // reserved for that work (the marker's bytes), the memory it admitted beside what this worker
-    // holds. Past it (an unmeasured RISC Zero proof is charged 6 GiB and reached 12.1-12.7 GiB on
-    // fib(1.5M)), the sample is judged as before fix round 1: SP1 pausing then retires its idle
-    // server, its only reaction to memory the dispatcher did not count.
-    let risc0_busy = skip_sample_for_risc0(
-        pressure,
-        crate::metal_coexist::gpu_busy_reserved(),
-        risc0_held_bytes,
-    );
+    // the reading carries that work's transient (12-13 GiB for a large RISC Zero proof). KS1D D1:
+    // such a sample is not judged at all, except under critical pressure (the Mac is short whoever
+    // holds the memory): the adapter is told (`Sample::risc0_busy`) and leaves its windows as they
+    // are. Before D1 a sample was judged once the RISC Zero groups passed what the dispatcher had
+    // reserved for that work, which paused SP1 at an unmeasured RISC Zero proof (KS1C soak). The
+    // dispatcher still recycles an idle SP1 server before a RISC Zero proof that needs its memory
+    // (`make_host_room`). The marker is read before the state lock is taken.
+    let risc0_work = crate::metal_coexist::gpu_busy();
     let mut st = state();
     if st.adapter.is_none() {
-        return;
-    }
-    if risc0_busy {
-        let at = clock();
-        tracing::debug!("SP1 Metal adaptation sample skipped: RISC Zero work holds the Apple GPU");
-        if st
-            .written_at
-            .is_none_or(|w| at.saturating_sub(w) >= adapt::HEARTBEAT)
-        {
-            write_record(&mut st, at);
-        }
         return;
     }
     let memory = read_host_memory();
@@ -1539,7 +1583,17 @@ fn adapt_sample(pressure: Pressure) {
         memory,
         pressure,
         busy: st.busy,
+        risc0_busy: risc0_work.is_some(),
     };
+    if let Some(work) = &risc0_work {
+        if pressure == Pressure::Critical {
+            tracing::debug!(
+                "SP1 Metal adaptation sample judged during RISC Zero work: critical pressure ({work})"
+            );
+        } else {
+            tracing::debug!("SP1 Metal adaptation sample not judged: {work}");
+        }
+    }
     let change = st.adapter.as_mut().and_then(|a| a.observe(&sample));
     if let Some(m) = &memory {
         tracing::debug!(
@@ -1562,34 +1616,6 @@ fn adapt_sample(pressure: Pressure) {
             }
         }
     }
-}
-
-/// Whether [`adapt_sample`] leaves a sample unjudged for RISC Zero work (ZS11): the Apple GPU is
-/// busy with it (`reserved`: the dispatcher's reservation for it, from the busy marker), the
-/// pressure is not critical, and the RISC Zero worker groups of this user (`held`, read only then)
-/// hold no more than that reservation.
-fn skip_sample_for_risc0(
-    pressure: Pressure,
-    reserved: Option<u64>,
-    held: impl FnOnce() -> u64,
-) -> bool {
-    let Some(reserved) = reserved else {
-        return false;
-    };
-    if pressure == Pressure::Critical {
-        return false;
-    }
-    let held = held();
-    if held > reserved {
-        tracing::debug!(
-            "SP1 Metal adaptation sample judged during RISC Zero work: its groups hold {:.1} GiB, \
-             past the {:.1} GiB the dispatcher reserved",
-            gib(held),
-            gib(reserved)
-        );
-        return false;
-    }
-    true
 }
 
 /// What a server restart should give back: Mach's available memory and this worker's server group
@@ -1790,6 +1816,7 @@ mod tests {
             working_set: 30_150_672_384,
             risc0_held: 0,
             own_server_held: 0,
+            sp1_measure_held: 0,
             worker_held: 2 << 20,
             ceiling: Some(ram - 3 * GIB),
         }
@@ -2031,6 +2058,7 @@ mod tests {
             working_set: ws,
             risc0_held: held.risc0,
             own_server_held: 0,
+            sp1_measure_held: 0,
             worker_held: 0,
             ceiling: None,
         });
@@ -2132,6 +2160,46 @@ mod tests {
         let held = vec![1u8; 768 << 20];
         std::thread::sleep(std::time::Duration::from_secs(20));
         assert_eq!(held[held.len() - 1], 1);
+    }
+
+    /// KS1D D1: the dispatcher's SP1 measure workers are the processes of the same binary with the
+    /// same parent, this user's and alive; none for a worker not started by a dispatcher.
+    #[test]
+    fn the_sp1_measure_workers_are_this_workers_siblings() {
+        use crate::macos_procs::Proc;
+        let p = |pid, ppid, uid, zombie| Proc {
+            pid,
+            ppid,
+            pgid: pid,
+            uid,
+            zombie,
+            start: (1, 0),
+        };
+        let name = Some("zkminer-prove-sp1");
+        let sib = |q: &Proc, n: Option<&str>, parent| is_sp1_sibling(q, n, 10, name, 501, parent);
+        assert!(sib(&p(11, 5, 501, false), name, Some(5)));
+        // Itself, another parent, another user, a zombie, another binary, a dead name.
+        assert!(!sib(&p(10, 5, 501, false), name, Some(5)));
+        assert!(!sib(&p(11, 6, 501, false), name, Some(5)));
+        assert!(!sib(&p(11, 5, 502, false), name, Some(5)));
+        assert!(!sib(&p(11, 5, 501, true), name, Some(5)));
+        assert!(!sib(
+            &p(11, 5, 501, false),
+            Some("zkminer-prove-risc0-metal"),
+            Some(5)
+        ));
+        assert!(!sib(&p(11, 5, 501, false), None, Some(5)));
+        // Started by hand (no dispatcher), or orphaned to launchd: no siblings.
+        assert!(!sib(&p(11, 5, 501, false), name, None));
+        assert!(!sib(&p(11, 1, 501, false), name, Some(1)));
+        assert!(!is_sp1_sibling(
+            &p(11, 5, 501, false),
+            None,
+            10,
+            None,
+            501,
+            Some(5)
+        ));
     }
 
     #[test]
@@ -2608,52 +2676,24 @@ mod tests {
         assert!(!refused_as_paused("sp1-gpu-server exited during Setup"));
     }
 
-    /// ZS11 fix round 1: a sample while RISC Zero holds the Apple GPU is not judged (unless the
-    /// pressure is critical), and the busy marker is read before the state lock is taken.
+    /// ZS11 fix round 1, KS1D D1: a sample while RISC Zero holds the Apple GPU goes to the adapter
+    /// marked `risc0_busy` (which leaves it unjudged unless the pressure is critical:
+    /// `sp1_metal_adapt`'s tests), and the busy marker is read before the state lock is taken.
     #[test]
-    fn a_sample_during_risc0_work_is_not_judged() {
+    fn a_sample_during_risc0_work_is_marked_for_the_adapter() {
         let src = include_str!("metal_tier.rs");
         let f = src.split_once("\nfn adapt_sample(").unwrap().1;
         let f = &f[..f.find("\n}\n").unwrap()];
         let busy = f
-            .find("crate::metal_coexist::gpu_busy_reserved()")
+            .find("let risc0_work = crate::metal_coexist::gpu_busy();")
             .expect("reads the marker");
         assert!(busy < f.find("let mut st = state();").unwrap());
-        assert!(f[..busy].contains("skip_sample_for_risc0("));
-        let skip = f.find("if risc0_busy {").unwrap();
-        assert!(skip < f.find("a.observe(&sample)").unwrap());
-        assert!(f[skip..]
-            .split_once("return;")
-            .unwrap()
-            .0
-            .contains("write_record("));
-    }
-
-    /// ZS11 fix round 2 (review r2): a sample during RISC Zero work is skipped only while the RISC
-    /// Zero groups stay within the dispatcher's reservation, never under critical pressure, never
-    /// without the busy marker (and the groups are not read then).
-    #[test]
-    fn a_risc0_proof_past_its_reservation_is_judged() {
-        const G: u64 = 1 << 30;
-        let never = || -> u64 { panic!("read without a busy marker") };
-        assert!(!skip_sample_for_risc0(Pressure::Normal, None, never));
-        assert!(skip_sample_for_risc0(Pressure::Normal, Some(6 * G), || 5 * G));
-        assert!(skip_sample_for_risc0(
-            Pressure::Warning,
-            Some(6 * G),
-            || 6 * G
-        ));
-        // Review r2's run: charged 6.00 GiB, the group reached 12.14 GiB.
-        assert!(!skip_sample_for_risc0(
-            Pressure::Normal,
-            Some(6 * G),
-            || 12 * G
-        ));
-        assert!(!skip_sample_for_risc0(
-            Pressure::Critical,
-            Some(6 * G),
-            || 0
-        ));
+        let marked = f
+            .find("risc0_busy: risc0_work.is_some(),")
+            .expect("tells the adapter");
+        assert!(marked < f.find("a.observe(&sample)").unwrap());
+        // No sample is dropped before the adapter sees it.
+        assert!(!f[..f.find("a.observe(&sample)").unwrap()].contains("risc0_work.is_some() {"));
     }
 
     /// A proof marks the samples busy for exactly as long as it runs.

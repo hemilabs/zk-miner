@@ -57,14 +57,6 @@ pub(crate) fn gpu_busy() -> Option<String> {
     gpu_busy_in(&path, parent, coexist::now_unix())
 }
 
-/// What the dispatcher reserved for the RISC Zero work that holds the Apple GPU now (the busy
-/// marker's bytes), or `None` when the GPU is not busy (ZS11 fix round 2: the ZS3d sampler skips a
-/// sample only while RISC Zero stays within this).
-pub(crate) fn gpu_busy_reserved() -> Option<u64> {
-    let (path, parent) = busy_source()?;
-    gpu_busy_marker_in(&path, parent, coexist::now_unix()).map(|m| m.bytes)
-}
-
 /// What the dispatcher told this worker about the SP1 proof it is sending (ZS13b): its guest
 /// memory, and (fix round 1) whether it admitted the proof at `2^27`'s charge only, which caps the
 /// proof's server to `2^27`.
@@ -228,7 +220,7 @@ mod tests {
             why.contains("risc0:metal:0") && why.contains("12.0 GiB"),
             "{why}"
         );
-        // The reservation the sampler compares RISC Zero's groups with (fix round 2).
+        // The reservation it names.
         assert_eq!(
             gpu_busy_marker_in(&path, 77, now).map(|m| m.bytes),
             Some(12 << 30)

@@ -681,7 +681,17 @@ proofs**, never during one (`docs/metal-port-notes/SP1-ZS3d.md`):
   follows by the rule above, so leaving a pause never reaches `2^28` sooner than a downshift does.
   Each drop soon after a rise (a resume counts) doubles those waits (up to 16 times), so memory
   that comes and goes does not make the server restart over and over. A RISC Zero worker is charged
-  at the most it held over the last 30 minutes, so SP1 does not grow into memory RISC Zero just used.
+  at what it holds at the sample (idle, between proofs): the miner runs one proof at a time on the
+  GPU and recycles the other backend's idle workers before a proof that needs their memory.
+- **While a RISC Zero proof, benchmark or calibration holds the GPU**, the samples are not judged
+  at all, unless macOS reports critical memory pressure: they show RISC Zero's own proof (12-13 GiB
+  for a large one), not whether SP1 fits beside it, and would otherwise pause SP1 at each RISC Zero
+  proof. Memory taken by other apps still lowers the setting or pauses SP1 from the samples between
+  proofs. The miner's SP1 measure worker (it keeps about 7 GiB after a measurement, and the miner
+  recycles it before the SP1 proof) counts as memory SP1 will have, not as memory taken.
+  `ZKMINER_SP1_METAL_ADAPT_RISC0_SECS=1800` charges RISC Zero at the most it held over the
+  last 30 minutes instead, the rule before this beta (on a 36 GB Mac it kept SP1 at `2^27` or
+  paused whenever RISC Zero proved).
   The waits run on a monotonic clock that stands still while the Mac sleeps: a sleep or a clock
   change never counts as time memory was free.
 - **Cost of a switch:** ending the server (well under a second), waiting for its memory to come
