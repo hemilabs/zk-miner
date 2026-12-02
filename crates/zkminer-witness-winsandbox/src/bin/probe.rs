@@ -16,6 +16,7 @@ fn main() {
 
     // As every sandboxed binary does first thing: its threads closed to other processes.
     let locked = zkminer_prover_protocol::threads::lock_threads();
+    let narrowed = zkminer_prover_protocol::logon::narrow_default_dacl();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let get = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
     let Some(out) = get("--out").and_then(|v| v.parse::<usize>().ok()) else { std::process::exit(2) };
@@ -47,6 +48,11 @@ fn main() {
     say(match get("--container-dir") {
         Some(d) => format!("container_folder_write {}", checks::create_file(&format!("{d}\\probe-wrote-this.tmp"))),
         None => "container_folder_write missing --container-dir".into(),
+    });
+    say(match narrowed {
+        Ok(true) => "default_dacl narrowed".into(),
+        Ok(false) => "default_dacl not-in-app-container".into(),
+        Err(e) => format!("default_dacl failed {e}"),
     });
     // A thread started after: its descriptor names nobody but SYSTEM and the owner's narrow rights
     // (no user or package SID with every right, which a sibling or a Low process could use).

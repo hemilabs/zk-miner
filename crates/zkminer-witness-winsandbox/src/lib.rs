@@ -879,13 +879,23 @@ pub fn spawn_with_stderr(
     }
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     let app = wide(program.as_os_str());
+    // Created already closed to the GPU workers: SYSTEM, the marker SID and its own package SID
+    // every right (the creator's handles are checked against the child's AppContainer token, so
+    // both are needed for the miner's to carry them), its owner only to wait. The workers hold the
+    // marker deny-only (`zkminer_prover_protocol::logon`), so a Low worker gets nothing in the
+    // moment before `lock_down`, where a label cannot be set yet (one at creation needs a privilege:
+    // the process is Low from its first instruction). Another process of the same role (another
+    // job's) holds both, and keeps that moment.
+    let birth = Descriptor::new(&birth_sddl(&sid)?)?;
+    let process_sa = birth.attributes();
+    let thread_sa = birth.attributes();
     // SAFETY: every pointer is valid for the call; the command line is mutable as required.
     let ok = unsafe {
         CreateProcessW(
             app.as_ptr(),
             cmdline.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
+            &process_sa,
+            &thread_sa,
             if handle_list.is_empty() { 0 } else { 1 },
             // No console at all: a console would need a conhost.exe child, which the child-process policy
             // refuses (the process then fails to start with STATUS_DLL_INIT_FAILED).
@@ -940,6 +950,99 @@ pub fn spawn_with_stderr(
 /// Medium label refusing read, write and execute up, so a Low process gets no right at all (as the
 /// prover's Low workers are locked down, `zkminer_prover::windows_sandbox`).
 const PROCESS_SDDL: &str = "D:P(A;;0x1FFFFF;;;SY)(A;;0x101041;;;OW)S:(ML;;NWNRNX;;;ME)";
+/// What a sandboxed process and its thread are created with, until [`lock_down`]: SYSTEM, the marker
+/// SID (`zkminer_prover_protocol::logon::marker_sid`) and the role's package SID every right, the
+/// owner (this user) only `SYNCHRONIZE` (the `OW` entry also takes away the owner's implicit
+/// `WRITE_DAC`). The marker is read once per process.
+fn birth_sddl(package: &ContainerSid) -> Result<String, SandboxError> {
+    static MARKER: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+    let marker = MARKER
+        .get_or_init(|| zkminer_prover_protocol::logon::marker_sid().map_err(|e| e.to_string()))
+        .clone()
+        .map_err(|e| SandboxError::Invalid(format!("the marker SID: {e}")))?;
+    // PROCESS_ALL_ACCESS and THREAD_ALL_ACCESS are both 0x1FFFFF.
+    Ok(format!("D:P(A;;0x1FFFFF;;;SY)(A;;0x1FFFFF;;;{marker})(A;;0x1FFFFF;;;{})(A;;0x100000;;;OW)", package.to_string_sid()))
+}
+
+/// The rights a token gets on an object of `descriptor` (process objects' mapping), by the OS's own
+/// `AccessCheck`: for the tests of [`birth_sddl`].
+#[cfg(test)]
+fn granted(token: &std::os::windows::io::OwnedHandle, descriptor: &Descriptor) -> u32 {
+    #[repr(C)]
+    struct GenericMapping {
+        read: u32,
+        write: u32,
+        execute: u32,
+        all: u32,
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn AccessCheck(
+            sd: *mut core::ffi::c_void,
+            token: HANDLE,
+            desired: u32,
+            mapping: *const GenericMapping,
+            privileges: *mut core::ffi::c_void,
+            privileges_len: *mut u32,
+            granted: *mut u32,
+            status: *mut i32,
+        ) -> i32;
+    }
+    // PROCESS_ALL_ACCESS and the process object type's generic mapping.
+    let mapping = GenericMapping { read: 0x0002_0410, write: 0x0002_0BEA, execute: 0x0012_1001, all: 0x001F_FFFF };
+    let mut privileges = [0u64; 8];
+    let mut len = std::mem::size_of_val(&privileges) as u32;
+    let (mut granted, mut status) = (0u32, 0i32);
+    // SAFETY: an impersonation token, a valid descriptor, buffers of the sizes passed.
+    let ok = unsafe {
+        AccessCheck(
+            descriptor.0,
+            token.as_raw_handle() as HANDLE,
+            0x0200_0000, // MAXIMUM_ALLOWED
+            &mapping,
+            privileges.as_mut_ptr().cast(),
+            &mut len,
+            &mut granted,
+            &mut status,
+        )
+    };
+    assert_ne!(ok, 0, "AccessCheck: {}", io::Error::last_os_error());
+    if status != 0 { granted } else { 0 }
+}
+
+/// An impersonation token from `primary`, lowered to Low when `low` (a GPU worker's).
+#[cfg(test)]
+fn impersonation(primary: &std::os::windows::io::OwnedHandle, low: bool) -> std::os::windows::io::OwnedHandle {
+    use std::os::windows::io::FromRawHandle;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn DuplicateTokenEx(existing: HANDLE, access: u32, attributes: *const core::ffi::c_void, level: i32, kind: i32, new: *mut HANDLE) -> i32;
+        fn SetTokenInformation(token: HANDLE, class: i32, info: *const core::ffi::c_void, length: u32) -> i32;
+    }
+    let mut dup: HANDLE = std::ptr::null_mut();
+    // SAFETY: TOKEN_ALL_ACCESS, SecurityImpersonation (2), TokenImpersonation (2), of a token with
+    // TOKEN_DUPLICATE.
+    let ok = unsafe { DuplicateTokenEx(primary.as_raw_handle() as HANDLE, 0x000F_01FF, std::ptr::null(), 2, 2, &mut dup) };
+    assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+    // SAFETY: just made.
+    let dup = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(dup as _) };
+    if low {
+        let mut sid: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x10, 0x00, 0x00];
+        #[repr(C)]
+        struct Label {
+            sid: *mut core::ffi::c_void,
+            attributes: u32,
+        }
+        let label = Label { sid: sid.as_mut_ptr().cast(), attributes: 0x20 };
+        // SAFETY: TokenIntegrityLevel (25), a label pointing at a SID that outlives the call.
+        let ok = unsafe {
+            SetTokenInformation(dup.as_raw_handle() as HANDLE, 25, (&label as *const Label).cast(), (std::mem::size_of::<Label>() + sid.len()) as u32)
+        };
+        assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+    }
+    dup
+}
+
 /// The same for its thread: SYSTEM all, the owner query and wait.
 const THREAD_SDDL: &str = "D:P(A;;0x1FFFFF;;;SY)(A;;0x100800;;;OW)S:(ML;;NWNRNX;;;ME)";
 
@@ -1185,5 +1288,44 @@ mod pe_tests {
         let t = std::time::Instant::now();
         assert!(pe_imports(&big).is_none());
         assert!(t.elapsed() < std::time::Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod birth_tests {
+    use super::*;
+
+    /// The descriptor a sandboxed process is created with gives the miner (who creates it) every
+    /// right through the marker, and a GPU worker (this token without the marker, at Low) nothing
+    /// but to wait, in the moment before it is locked down.
+    #[test]
+    fn a_worker_gets_nothing_of_a_sandboxed_process_being_created() {
+        let sid = container_sid(Role::BuilderRunner).unwrap();
+        // Owned by this user, as the object is (AccessCheck wants an owner and a group).
+        let out = std::process::Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let user = text.trim().rsplit(',').next().unwrap().trim_matches('"').to_string();
+        assert!(user.starts_with("S-1-"), "{text}");
+        let birth = Descriptor::new(&format!("O:{user}G:{user}{}", birth_sddl(&sid).unwrap())).unwrap();
+        let own = {
+            use std::os::windows::io::FromRawHandle;
+            #[link(name = "advapi32")]
+            extern "system" {
+                fn OpenProcessToken(process: HANDLE, access: u32, token: *mut HANDLE) -> i32;
+            }
+            let mut t: HANDLE = std::ptr::null_mut();
+            // SAFETY: the current process's pseudo-handle; TOKEN_DUPLICATE | TOKEN_QUERY.
+            assert_ne!(unsafe { OpenProcessToken(windows_sys::Win32::System::Threading::GetCurrentProcess(), 0x2 | 0x8, &mut t) }, 0);
+            // SAFETY: just opened.
+            unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(t as _) }
+        };
+        let miner = granted(&impersonation(&own, false), &birth);
+        assert_eq!(miner & 0x001F_FFFF, 0x001F_FFFF, "the miner gets every right: {miner:#x}");
+        let worker_primary = zkminer_prover_protocol::logon::token_without_marker().unwrap();
+        let worker = granted(&impersonation(&worker_primary, true), &birth);
+        assert_eq!(worker & !0x0010_0000, 0, "a worker gets at most SYNCHRONIZE: {worker:#x}");
+        // At Medium too (a worker before it is lowered): still nothing.
+        let worker = granted(&impersonation(&worker_primary, false), &birth);
+        assert_eq!(worker & !0x0010_0000, 0, "{worker:#x}");
     }
 }

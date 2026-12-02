@@ -198,6 +198,12 @@ fn main() -> ExitCode {
         eprintln!("zkminer-witness-broker: closing its threads to other processes: {e}");
         return ExitCode::from(2);
     }
+    // Every object it creates from now on (the loader's own threads included) closed to the GPU
+    // workers from its creation (`zkminer_prover_protocol::logon::narrow_default_dacl`).
+    if let Err(e) = zkminer_prover_protocol::logon::narrow_default_dacl() {
+        eprintln!("zkminer-witness-broker: narrowing its default DACL: {e}");
+        return ExitCode::from(2);
+    }
     use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
 
     let ((control, connector), path, mode) = match handles_and_args() {

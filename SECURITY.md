@@ -692,7 +692,10 @@ escape its executor:
 - **Low integrity, by default.** Each worker is created suspended, lowered to Low and resumed
   in a job of its own (no desktop, clipboard or breakaway). `ZKMINER_WINDOWS_LOW_IL_WORKERS=0`
   runs them at Medium instead, as the operator's own processes; that is paged at every start
-  (`PAGE: MEDIUM-WORKERS`) and `zkminer doctor` warns.
+  (`PAGE: MEDIUM-WORKERS`) and `zkminer doctor` warns. A Low worker's token is the operator's
+  with one rarely granted group deny-only (the *marker*, `zkminer_prover_protocol::logon`): the
+  witness sandboxes' processes are created granted to it, not to the user, so a worker gets
+  nothing of them before they are locked down (`ZKMINER_WORKER_KEEP_MARKER=1` opts out).
 - **The key.** The key file, `~/.zkminer/.env` and the job journal carry a Medium no-read-up
   label, read back after it is set. A file the account can neither label nor, as its owner, open
   to labelling (one another account owns and made private to it without `WO`) is paged

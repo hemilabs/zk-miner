@@ -224,6 +224,19 @@ extern "system" {
     fn SetKernelObjectSecurity(handle: Handle, information: u32, descriptor: *mut c_void) -> i32;
     fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
     fn SetTokenInformation(token: Handle, class: i32, info: *const c_void, length: u32) -> i32;
+    fn CreateProcessAsUserW(
+        token: Handle,
+        application: *const u16,
+        command_line: *mut u16,
+        process_attributes: *const SecurityAttributes,
+        thread_attributes: *const SecurityAttributes,
+        inherit_handles: i32,
+        flags: u32,
+        environment: *const c_void,
+        current_directory: *const u16,
+        startup_info: *const StartupInfoExW,
+        information: *mut ProcessInformation,
+    ) -> i32;
     // The tests read a token's integrity level with it.
     #[cfg(test)]
     fn GetTokenInformation(
@@ -1689,6 +1702,19 @@ fn low_worker_descriptors() -> io::Result<LowWorkerDescriptors> {
     })
 }
 
+/// The token a Low worker is created with: this process's, with one rarely granted group of it
+/// deny-only (`zkminer_prover_protocol::logon`). The objects the witness sandbox creates are granted
+/// to that SID (and not this user) until they are locked down, which a label cannot do for a
+/// process Low from its first instruction: a worker then gets nothing of them. `None` (this
+/// process's own token, as before) with `ZKMINER_WORKER_KEEP_MARKER=1`, for a host where a worker
+/// needs that group.
+fn worker_token() -> io::Result<Option<OwnedHandle>> {
+    if std::env::var_os("ZKMINER_WORKER_KEEP_MARKER").is_some_and(|v| v == "1") {
+        return Ok(None);
+    }
+    zkminer_prover_protocol::logon::token_without_marker().map(Some)
+}
+
 /// Lower the token of `process` (a worker created suspended, not yet run) to Low integrity. A
 /// token's level may always be lowered, by whoever may adjust it: here the miner, whose token that
 /// one is a copy of.
@@ -1846,6 +1872,7 @@ fn spawn(
     } else {
         None
     };
+    let token = if low { worker_token()? } else { None };
     let attributes = descriptors.as_ref().map(|d| {
         let (process, thread) = &d.at_creation;
         [process, thread].map(|descriptor| SecurityAttributes {
@@ -1915,19 +1942,35 @@ fn spawn(
         for handle in [&stdin_child, &stdout_child, &stderr_child] {
             set_inheritable(handle, true)?;
         }
-        // At this process's integrity: a Low worker is lowered below, before it runs.
-        let ok = CreateProcessW(
-            application.as_ptr(),
-            line.as_mut_ptr(),
-            process_attributes,
-            thread_attributes,
-            1,
-            flags,
-            block.as_ptr().cast(),
-            std::ptr::null(),
-            &startup,
-            &mut info,
-        );
+        // At this process's integrity: a Low worker is lowered below, before it runs. A Low worker
+        // gets this process's token with the session's logon SID deny-only (`worker_token`).
+        let ok = match &token {
+            Some(token) => CreateProcessAsUserW(
+                token.as_raw_handle(),
+                application.as_ptr(),
+                line.as_mut_ptr(),
+                process_attributes,
+                thread_attributes,
+                1,
+                flags,
+                block.as_ptr().cast(),
+                std::ptr::null(),
+                &startup,
+                &mut info,
+            ),
+            None => CreateProcessW(
+                application.as_ptr(),
+                line.as_mut_ptr(),
+                process_attributes,
+                thread_attributes,
+                1,
+                flags,
+                block.as_ptr().cast(),
+                std::ptr::null(),
+                &startup,
+                &mut info,
+            ),
+        };
         let created = io::Error::last_os_error();
         for handle in [&stdin_child, &stdout_child, &stderr_child] {
             let _ = set_inheritable(handle, false);
@@ -3063,6 +3106,33 @@ mod tests {
         let repaired = [tmp.is_dir(), segments.is_dir()];
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(repaired, [true, true], "tmp, risc0-segments");
+    }
+
+    /// A Low worker holds the marker group (`zkminer_prover_protocol::logon::MARKERS`) deny-only:
+    /// what the witness sandbox grants that SID while it creates a process is nothing to it. The
+    /// miner, which starts it, holds it enabled.
+    #[test]
+    fn a_low_worker_holds_the_marker_deny_only() {
+        const DENY_ONLY: u32 = 0x10;
+        const ENABLED: u32 = 0x4;
+        let marker = zkminer_prover_protocol::logon::marker_sid().unwrap();
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let cmd = system.join("System32").join("cmd.exe");
+        let env = vec![("SystemRoot".into(), system.into_os_string())];
+        // Waits on its stdin, so its token can be read while it runs.
+        let mut child = spawn(&cmd, &["/c", "set /p X="].map(OsStr::new), &env, true).unwrap();
+        let worker = zkminer_prover_protocol::logon::group_attributes(std::os::windows::io::AsHandle::as_handle(&child.process), &marker);
+        drop(child.stdin.take());
+        let _ = child.wait();
+        let worker = worker.unwrap().expect("the marker is among a worker's groups");
+        assert_ne!(worker & DENY_ONLY, 0, "deny-only in a worker: {worker:#x}");
+        assert_eq!(worker & ENABLED, 0, "{worker:#x}");
+        // SAFETY: the current process's pseudo-handle, valid for the life of the process.
+        let this = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(GetCurrentProcess()) };
+        let miner = zkminer_prover_protocol::logon::group_attributes(this, &marker)
+            .unwrap()
+            .unwrap();
+        assert_ne!(miner & ENABLED, 0, "{miner:#x}");
     }
 
     /// X-B: workers run at Low unless the operator opts out with exactly `0`; nothing else (unset,
