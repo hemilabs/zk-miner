@@ -758,6 +758,17 @@ starts, whoever runs the miner. The builder runner and the execute worker may se
 timeouts (`SO_RCVTIMEO`/`SO_SNDTIMEO`, which the runner uses on its job socket), so a socket that
 reached one of them (passed over the runner's job socket) cannot be re-routed there either.
 
+**On Windows** there is no seccomp or Landlock. The broker, the builder runner and the execute
+worker each run in an AppContainer of their own with no capabilities, in a job object (memory cap,
+one process, kill-on-close) and under process mitigations (no child processes, win32k off). An
+AppContainer without capabilities has no outbound connection and no loopback: the broker may
+create a socket, but its `connect` fails (`WSAEACCES`). The connector hands it connected sockets
+with `WSADuplicateSocketW` over named pipes the miner created, in place of `SCM_RIGHTS` over a
+Unix socket pair. There is no socket-option filter: a handed socket is connected already and
+cannot be connected elsewhere, and Windows drops IPv4 source-routed packets by default. See
+[docs/witness-construction-jobs.md](docs/witness-construction-jobs.md) §10.5 for the whole mapping
+and what is weaker.
+
 Every connection the broker uses is made by the **connector**, in the miner
 (`crates/zkminer-witness-broker/src/connector`, run by `zkminer-witness-host`): the broker sends a
 fixed 32-byte request naming an operator endpoint **by index** (with the role and port it expects,

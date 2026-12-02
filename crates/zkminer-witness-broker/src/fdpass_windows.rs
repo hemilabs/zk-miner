@@ -413,7 +413,44 @@ pub fn pull_artifact(mut remote: RemoteHandle, len: u64) -> io::Result<Vec<u8>> 
     }
     // SAFETY: just duplicated, owned here.
     let section = unsafe { OwnedHandle::from_raw_handle(out as RawHandle) };
+    // The broker names the value; whatever object it names, the miner takes it with the access a
+    // read-only mapping needs (0x4, which means something else on another kind of object) and only
+    // maps it. Refused here, by its kind, rather than by the mapping that would fail on it.
+    if !is_section(section.as_raw_handle())? {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "the broker named a handle that is not a section"));
+    }
     copy_section(section.as_raw_handle(), len)
+}
+
+/// Whether `h` is a section (a file mapping), by its object type's name.
+pub fn is_section(h: RawHandle) -> io::Result<bool> {
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryObject(handle: HANDLE, class: i32, info: *mut core::ffi::c_void, len: u32, returned: *mut u32) -> i32;
+    }
+    const OBJECT_TYPE_INFORMATION: i32 = 2;
+    // A PUBLIC_OBJECT_TYPE_INFORMATION and the name it points into, with room to spare.
+    let mut buf = vec![0u64; 128];
+    let mut returned = 0u32;
+    // SAFETY: plain FFI with a buffer of the size passed; aligned for the structure.
+    let status = unsafe {
+        NtQueryObject(h as HANDLE, OBJECT_TYPE_INFORMATION, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut returned)
+    };
+    if status < 0 {
+        return Err(io::Error::other(format!("NtQueryObject: NTSTATUS {status:#x}")));
+    }
+    // SAFETY: on success the buffer starts with the type's name, which points into the buffer.
+    let name = unsafe {
+        let u = &*(buf.as_ptr() as *const UnicodeString);
+        std::slice::from_raw_parts(u.buffer, usize::from(u.length) / 2)
+    };
+    Ok(String::from_utf16_lossy(name) == "Section")
 }
 
 /// Winsock initialized for this process (std does it lazily; a socket made from protocol info
@@ -557,6 +594,21 @@ mod tests {
         seal(&e).unwrap();
         let value = e.share().unwrap().into_raw_handle() as usize as u64;
         assert_eq!(pull_artifact(RemoteHandle::new(peer, value), 0).unwrap(), Vec::<u8>::new());
+    }
+
+    /// The broker names the handle the miner pulls: one that is not a section (a pipe end here) is
+    /// refused by its kind, not taken and mapped.
+    #[test]
+    fn a_handle_that_is_not_a_section_is_refused() {
+        let s = memfd(c"s").unwrap();
+        seal(&s).unwrap();
+        assert!(is_section(s.share().unwrap().as_raw_handle()).unwrap());
+        let (a, _b) = crate::winpipe::pair().unwrap();
+        assert!(!is_section(a.as_raw_handle()).unwrap());
+        let peer = BrokerPeer::current().unwrap();
+        let value = a.into_raw_handle() as usize as u64;
+        let e = pull_artifact(RemoteHandle::new(peer, value), 0).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
     }
 
     /// A dropped `RemoteHandle` closes the handle in the peer: the probe pipe's other end then

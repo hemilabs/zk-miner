@@ -13,6 +13,7 @@ This directory is its own Cargo workspace (excluded from the zkminer workspace):
 | `hemiprove-builder-sdk/` | the SDK: `context()`, `fetch()`, `write_witness()`, `log()`, `entry!`, a `BuilderContextV1` decoder, minimal JSON extraction, a JSON-RPC client over `fetch` (`rpc`); with feature `eth`, JSON-RPC results as headers, `eth_getProof` proofs and receipts with their RLP encoders (`eth`, from the reference prelude) |
 | `examples/latest-block/` | example builder: `W = blockNumber (u64 BE) ‖ blockHash` of the finalized block behind capability 0 |
 | `examples/proxy-slots/` | the reference builder of plan §12: a proxy's EIP-1967 implementation and the slots a rule names, as the scheme-1 witness the `proxy-slots` guest proves over (`../reference/proxy-slots/README.md`) |
+| `examples/tx-inclusion/` | example builder: a block's header and transactions-trie proofs for pinned `(position, hash)` pairs, for the `tx-inclusion` guest (`examples/tx-inclusion/README.md`) |
 | `reference` | a symlink to the zkminer repository's `reference/` (the eth prelude and the statements builders share with their guests); see "Shared code" below |
 | `test-builders/faults/` | a builder that panics or exhausts memory on request, for the runner's tests |
 | `test-builders/receipts-proof/`, `test-builders/storage-proof/` | realistic builders with heavy dependencies (serde_json, alloy-rlp, alloy-primitives, alloy-trie, alloy-sol-types, tiny-keccak, sha2) that calibrate and test the runner's compile-cost budget; built at `opt-level = 3` |
@@ -112,6 +113,31 @@ all of those variables, and checks the hash below.
 
 A builder with its own repository should copy `.cargo/config.toml`, `rust-toolchain.toml`, the
 release profile and the script, and commit its `Cargo.lock`.
+
+### On Windows
+
+Run the script from Git Bash (it takes the Windows branch under any MSYS, MinGW or Cygwin shell,
+and needs `cygpath`), with the pinned toolchain installed through rustup:
+
+```sh
+cd sdk
+./build-reproducible.sh -p tx-inclusion-builder
+sha256sum target/wasm32-unknown-unknown/release/tx_inclusion_builder.wasm
+```
+
+rustc sees Windows paths there and joins what follows a remapped prefix with `\`, so a prefix
+remapping alone would leave mixed paths in panic locations. The script therefore remaps every
+source file of the build whole (this SDK's, through the `reference` link, and every registry
+package's) to the path a Linux build embeds, through an argument file. The checkout must have
+`reference` as a link (Git for Windows checks it out as one only with symlink support on), not as
+a text file.
+
+**The bytes are reproducible between Windows hosts and checkouts, but not identical to a Linux
+build's:** cargo hashes path dependencies' paths, with the host's separator, into their metadata.
+So the `builderId` is a property of the platform too. Publish the module built on the platform you
+will tell verifiers to rebuild on, say which one it is, and reproduce a published hash on that
+platform; a Windows build of a builder published from Linux (or the reverse) will not match. The
+hashes recorded below are Linux builds.
 
 **One builder per invocation.** Build each builder with its own `-p NAME`: cargo unifies the
 features of a crate across everything one invocation builds, so building `latest-block` together

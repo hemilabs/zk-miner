@@ -17,3 +17,9 @@ hemiprove-eth-prelude = { path = "../../eth-prelude" }
 [dev-dependencies]
 serde_json = "1"
 hex = "0.4"
+
+# Allowed here, not rewritten in the source: this crate is compiled into the guest, whose ELF
+# embeds source locations, so any edit that moves a line is a new image id.
+[lints.clippy]
+manual_is_multiple_of = "allow"
+manual_range_patterns = "allow"

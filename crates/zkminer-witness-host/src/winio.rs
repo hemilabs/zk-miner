@@ -75,7 +75,8 @@ pub fn readonly_temp(name: &str, bytes: &[u8]) -> io::Result<File> {
     Ok(ro)
 }
 
-/// Grants `program` (and the DLLs beside it) to `role`'s AppContainer, once per process for each
+/// Grants `program` (the file only, never the DLLs beside it: see
+/// `zkminer_witness_winsandbox::grant_program`) to `role`'s AppContainer, once per process for each
 /// pair (a grant persists in the file's ACL).
 pub fn granted(program: &Path, role: Role) -> Result<(), SandboxError> {
     zkminer_witness_winsandbox::grant_program_once(program, role)

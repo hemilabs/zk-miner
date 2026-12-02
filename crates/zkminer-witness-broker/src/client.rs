@@ -43,9 +43,10 @@
 //!
 //! An artifact arrives as the broker's section handle, pulled out of the broker read-only and
 //! copied ([`FetchedArtifact::bytes`]). One difference from Linux: a pipe write is complete once
-//! tokio has taken the bytes, so a broker that takes no request is found at the second request
-//! that cannot be written within [`SEND_TIMEOUT`] (or when the first one's answer times out), not
-//! at the first.
+//! it is buffered (64 KiB), so a broker that takes no request is not found by [`SEND_TIMEOUT`]
+//! until the buffer is full. It is found instead by its answers: control calls wait on no network,
+//! so [`UNANSWERED_CALLS_LIMIT`] of them in a row without an answer is a violation, as a send that
+//! times out is on Linux (each one costing its [`CALL_TIMEOUT`]).
 
 use std::collections::HashMap;
 #[cfg(unix)]
@@ -126,6 +127,11 @@ pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// The answer to `RegisterJob`, `EndJob` (the broker waits ≤ 5 s for the job's task),
 /// `CheckProvisioned` and `RefreshPrefixes`, none of which waits on the network.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Windows: this many control calls in a row without an answer is a violation (a broker that takes
+/// no request; see the module's note on pipe writes). Not one: a single late answer may be the
+/// broker's machine stalling, as on Linux, where it is a timeout and no more.
+#[cfg(windows)]
+pub const UNANSWERED_CALLS_LIMIT: u32 = 3;
 /// The answer to `SelfTest` (the miner bounds its whole self-test at 120 s too).
 pub const SELF_TEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// A fetch's limit beyond the broker's own `artifact_fetch_secs`, which bounds everything the
@@ -423,6 +429,9 @@ pub struct BrokerClient {
     runners: Arc<RunnerCgroups>,
     violation: Arc<Violation>,
     fetch_limit: Duration,
+    /// Windows: control calls in a row that got no answer ([`UNANSWERED_CALLS_LIMIT`]).
+    #[cfg(windows)]
+    unanswered: std::sync::atomic::AtomicU32,
 }
 
 impl Drop for BrokerClient {
@@ -472,6 +481,7 @@ impl BrokerClient {
             runners: Arc::default(),
             violation,
             fetch_limit: fetch_limit(crate::config::TimeoutConfig::default().artifact_fetch()),
+            unanswered: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -555,7 +565,20 @@ impl BrokerClient {
         limit: Duration,
     ) -> Result<Answer, ClientError> {
         let (_req, mut rx) = self.start(body, fd).await?;
-        match tokio::time::timeout(limit, rx.recv()).await {
+        let answer = tokio::time::timeout(limit, rx.recv()).await;
+        #[cfg(windows)]
+        {
+            if answer.is_err() {
+                let n = self.unanswered.fetch_add(1, Ordering::Relaxed) + 1;
+                if n >= UNANSWERED_CALLS_LIMIT {
+                    self.violation.raise(format!("it answered none of its last {n} requests"));
+                    return Err(ClientError::Violation);
+                }
+            } else {
+                self.unanswered.store(0, Ordering::Relaxed);
+            }
+        }
+        match answer {
             Err(_) => Err(ClientError::Timeout),
             Ok(None) => Err(self.ended()),
             Ok(Some((ControlResponse::Error { code }, _))) => Err(ClientError::Refused(code)),
@@ -1192,6 +1215,53 @@ mod tests_windows {
 
     async fn violated_soon(c: &BrokerClient) -> String {
         tokio::time::timeout(Duration::from_secs(5), c.violated()).await.expect("a violation")
+    }
+
+    /// The Linux test of a broker that takes no request finds it at the first send. On Windows the
+    /// send completes into the pipe's buffer, so it is found by its answers: two control calls time
+    /// out, the third without an answer is a violation.
+    #[tokio::test(start_paused = true)]
+    async fn a_broker_that_takes_no_request_is_a_violation_by_its_answers() {
+        let (client, _broker) = pair();
+        for n in 1..UNANSWERED_CALLS_LIMIT {
+            let t0 = tokio::time::Instant::now();
+            let r = client.check_provisioned(Vec::new()).await;
+            assert!(matches!(r, Err(ClientError::Timeout)), "call {n}: {r:?}");
+            assert!(t0.elapsed() >= CALL_TIMEOUT && t0.elapsed() < CALL_TIMEOUT + Duration::from_secs(1));
+            assert!(client.violation().is_none(), "call {n}");
+        }
+        let r = client.check_provisioned(Vec::new()).await;
+        assert!(matches!(r, Err(ClientError::Violation)), "{r:?}");
+        assert!(client.violation().unwrap().contains("answered none of its last 3 requests"));
+    }
+
+    /// One answer in between starts the count again: a broker that is only slow now and then is not
+    /// cut off.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_restarts_the_count_of_unanswered_calls() {
+        let (client, broker) = pair();
+        // Answers only the third request it reads.
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                for i in 1..=5 {
+                    let (msg, _) = request(&broker).await;
+                    if i == 3 {
+                        answer(&broker, msg.id, ControlResponse::Provisioned { ok: Vec::new() }, None).await.unwrap();
+                    }
+                }
+            }
+        });
+        for i in 1..=5 {
+            let r = client.check_provisioned(Vec::new()).await;
+            if i == 3 {
+                assert!(r.is_ok(), "{r:?}");
+            } else {
+                assert!(matches!(r, Err(ClientError::Timeout)), "call {i}: {r:?}");
+            }
+        }
+        assert!(client.violation().is_none());
+        fake.await.unwrap();
     }
 
     #[tokio::test]

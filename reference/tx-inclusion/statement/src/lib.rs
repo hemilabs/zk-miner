@@ -45,9 +45,9 @@ use hemiprove_eth_prelude::guard::{split_prefixed, GuardError, GuestPrefix, ToWo
 use hemiprove_eth_prelude::keccak::keccak256;
 use hemiprove_eth_prelude::scheme1::{self, ReadError, Reader};
 
-#[cfg(feature = "builder")]
+#[cfg(any(test, feature = "builder"))]
 pub mod trie;
-#[cfg(feature = "builder")]
+#[cfg(any(test, feature = "builder"))]
 pub mod txenc;
 
 /// The most transactions one job proves. The fulfil's DA cap (2,048 bytes by default) holds the
@@ -271,7 +271,7 @@ pub fn run(input: &[u8]) -> Result<Vec<u8>, Error> {
 /// What a builder writes as `W` for `statement`: `header_rlp` (the block's RLP header, which must
 /// hash to `B`) and the inclusion proof of each pinned position, from the block's EIP-2718-encoded
 /// transactions `txs` (all of them, in block order).
-#[cfg(feature = "builder")]
+#[cfg(any(test, feature = "builder"))]
 pub fn build_witness(statement: &Statement, header_rlp: &[u8], txs: &[Vec<u8>]) -> Result<Vec<u8>, BuildError> {
     use alloc::borrow::Cow;
     use hemiprove_eth_prelude::scheme1::{ProofKind, TrieProof, Witness};
@@ -306,7 +306,7 @@ pub fn build_witness(statement: &Statement, header_rlp: &[u8], txs: &[Vec<u8>]) 
 }
 
 /// Why a builder could not write `W` (the node's answer does not fit the requester's parameters).
-#[cfg(feature = "builder")]
+#[cfg(any(test, feature = "builder"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildError {
     /// The RLP header does not hash to `B`.
@@ -321,7 +321,7 @@ pub enum BuildError {
     Encode,
 }
 
-#[cfg(feature = "builder")]
+#[cfg(any(test, feature = "builder"))]
 impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

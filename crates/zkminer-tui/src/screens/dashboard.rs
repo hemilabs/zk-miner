@@ -760,6 +760,33 @@ fn render_wallet_staking(f: &mut Frame, area: Rect, state: &MinerState) {
             }
         }
 
+        // Line 4b: a share cap that holds claims back though collateral is free (the verdict above
+        // counts free collateral only, and read "fundable" while the cap left cards idle). Two short
+        // lines, for the width reason given above.
+        if let Some(c) = &state.collateral_cap_limit {
+            lines.push(Line::from(vec![
+                Span::styled("Capped ", theme::dim()),
+                Span::styled(
+                    format!(
+                        "{} share {}+{} > {}",
+                        c.share,
+                        zkminer_chain::staking::fmt_hemi_ceil(c.held),
+                        zkminer_chain::staking::fmt_hemi_ceil(c.required),
+                        zkminer_chain::staking::fmt_hemi_ceil(c.cap)
+                    ),
+                    theme::warning(),
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "→ {} job(s) wait: stake more or raise the {} cap",
+                    c.jobs,
+                    if c.share == "stake" { "stake-wide" } else { "per-job" }
+                ),
+                theme::warning(),
+            )));
+        }
+
         // Line 5: utilization bar
         lines.push(Line::from(vec![
             Span::styled(bar_filled, Style::default().fg(bar_color)),
@@ -1159,6 +1186,38 @@ mod headroom_verdict_tests {
 
     fn line_with<'a>(rows: &'a [String], needle: &str) -> Option<&'a String> {
         rows.iter().find(|l| l.contains(needle))
+    }
+
+    /// On testnet the free-collateral verdict read "Slots fundable 4/2" in green while the
+    /// per-submitter cap (half of a 585 HEMI stake) held the miner to two locks and left a card
+    /// idle; nothing on screen said so. A share cap that refuses claims now has its own line.
+    #[test]
+    fn a_share_cap_holding_claims_back_is_shown_beside_a_fundable_verdict() {
+        let fundable = Some(HeadroomView { fundable: 4, wanted: 2, per_claim: 100 * HEMI, shortfall: 0 });
+        for (w, h) in [(128, 40), (120, 40)] {
+            let mut state = state_with(fundable);
+            state.collateral_cap_limit = Some(crate::state::CapLimitView {
+                share: "submitter",
+                held: 200 * HEMI,
+                required: 100 * HEMI,
+                cap: 292 * HEMI + HEMI / 2,
+                jobs: 3,
+            });
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| render(f, f.area(), &state)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let rows: Vec<String> = (0..buf.area.height)
+                .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+                .collect();
+            let capped = line_with(&rows, "Capped")
+                .unwrap_or_else(|| panic!("{w}x{h}: no cap line:\n{}", rows.join("\n")));
+            assert!(capped.contains("submitter share 200.00+100.00 > 292.50"), "{w}x{h}: [{}]", capped.trim());
+            assert!(line_with(&rows, "3 job(s) wait").is_some(), "{w}x{h}:\n{}", rows.join("\n"));
+            assert!(line_with(&rows, "Slots fundable").is_some_and(|l| l.contains("4/2")));
+        }
+        // No cap refusal this pass: no line.
+        let rows = screen(fundable, 128, 40);
+        assert!(line_with(&rows, "Capped").is_none());
     }
 
     /// THE fund-safety invariant: whatever amount reaches the screen must be the FULL amount.

@@ -43,8 +43,8 @@ pub struct ExecSpec {
 /// Runs one sandboxed witness execute and returns its response.
 ///
 /// - `binary`: the risc0 CPU worker (`zkminer-prove-risc0-cpu`), run with [`WITNESS_EXECUTE_ARG`]
-///   inside `Role::ExecuteWorker`'s sandbox; it (and the DLLs beside it) are granted read and
-///   execute to that AppContainer once per process.
+///   inside `Role::ExecuteWorker`'s sandbox; the program file (only: it links the C runtime
+///   statically) is granted read and execute to that AppContainer once per process.
 /// - `req`: written to the worker's request pipe as one frame.
 /// - `w`: `W`, a read-only file handle (the store's sealed `w.bin`, or a read-only temp file);
 ///   the worker refuses one it could write. It must stay open until this returns.

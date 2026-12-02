@@ -386,15 +386,18 @@ enum WitnessCommand {
         /// Refuse a directory that is not a mount point.
         #[arg(long)]
         require_dedicated_mount: bool,
-        /// Accept a filesystem other than ext4, xfs, btrfs, zfs or f2fs (never tmpfs).
+        /// Accept a filesystem other than ext4, xfs, btrfs, zfs or f2fs (never tmpfs). Windows: the
+        /// store is on a local NTFS or ReFS volume only, whatever this says.
         #[arg(long)]
         allow_any_filesystem: bool,
     },
     /// Run the sandbox self-test (and, with a `[broker]` section, the broker's), as the miner does
-    /// at startup and hourly. Needs a delegated cgroup: run it under
-    /// `systemd-run --user --scope -p Delegate=yes`.
+    /// at startup and hourly. Linux: needs a delegated cgroup (run it under
+    /// `systemd-run --user --scope -p Delegate=yes`). Windows: runs the probe in each role's
+    /// AppContainer; nothing to set up.
     SelfTest {
-        /// The sandbox probe binary (default: `zkminer-witness-sandbox-probe` next to zkminer).
+        /// The sandbox probe binary (default, next to zkminer: `zkminer-witness-sandbox-probe`;
+        /// Windows: `zkminer-witness-winsandbox-probe.exe`).
         #[arg(long)]
         probe: Option<std::path::PathBuf>,
     },

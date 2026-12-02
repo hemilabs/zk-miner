@@ -9852,6 +9852,10 @@ async fn miner_brain(
         // "0 of N slots fundable — stake more".
         let mut any_affordable = false;
         let mut cheapest_collateral_block: Option<u128> = None;
+        // The first share cap that refused a job this pass, and how many it refused (the dashboard's
+        // "Capped" line: free collateral can fund a claim the cap still holds back).
+        let mut cap_limit: Option<zkminer_tui::state::CapLimitView> = None;
+        let mut cap_refused = 0usize;
         let mut collateral_blocked_count: usize = 0;
 
         // Claimable candidates collected this tick: (job, snapshot, required_collateral).
@@ -11068,6 +11072,25 @@ async fn miner_brain(
                     set_job_aside(jid, DETERMINISTIC_SKIP_TTL, "over the collateral cap");
                 } else {
                     tracing::debug!("job {}: {why} — not now", short_id(jid));
+                    let (share, held, required, cap) = match cap_verdict {
+                        collateral::CapVerdict::OverProgram { held, required, cap } => ("program", held, required, cap),
+                        collateral::CapVerdict::OverSubmitter { held, required, cap } => ("submitter", held, required, cap),
+                        collateral::CapVerdict::OverStake { held, required, cap } => ("stake", held, required, cap),
+                        // Final, or admitted: not here.
+                        _ => ("stake", 0, 0, 0),
+                    };
+                    declines.note(
+                        jid,
+                        match share {
+                            "program" => "over its program's collateral share",
+                            "submitter" => "over its submitter's collateral share",
+                            _ => "over the stake's collateral share",
+                        },
+                    );
+                    cap_refused += 1;
+                    if cap_limit.is_none() {
+                        cap_limit = Some(zkminer_tui::state::CapLimitView { share, held, required, cap, jobs: 0 });
+                    }
                 }
                 continue;
             }
@@ -11876,6 +11899,11 @@ async fn miner_brain(
         // Whether the headroom branch produced a verdict this tick; see the legacy warning
         // below for why that suppresses it.
         let mut headroom_reported = false;
+        // Every pass, so the line goes once the cap no longer holds anything back.
+        state.write().await.collateral_cap_limit = cap_limit.map(|mut c| {
+            c.jobs = cap_refused;
+            c
+        });
         {
             let on_chain_avail = stake_info
                 .as_ref()

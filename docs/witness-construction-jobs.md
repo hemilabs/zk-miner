@@ -4,7 +4,8 @@
 **Scope:** zkminer (prover), requester tooling, and documentation in the contracts repo (§7.3).
 **HemiProve contract changes: none** (§6). Facts are verified against `hemiprove-contracts`
 `3bc441dd8`; witness jobs are served only on a deployment whose core pins match that release.
-**Author:** Max Sanchez · **Last updated:** 2026-11-16
+**Platforms:** Linux and Windows (§10.5 maps the sandbox to Windows).
+**Author:** Max Sanchez · **Last updated:** 2026-12-01
 
 ## 1. Problem
 
@@ -154,6 +155,18 @@ the witness is obtained.
 
 A running simulation is aborted on `JobCancelled`, on `JobClaimed` by another prover, or on
 `BidSubmitted`, and held while the router or Registry is paused or the adapter disabled.
+
+**Collateral room (step 7).** Besides the per-job, per-program and per-submitter shares, every lock
+held here together stays within `[prover] max_locked_stake_fraction` of the stake (same floor). The
+cap is decided after every other claim-gate check. A job over by its own terms is refused; a job
+that passes every other gate but finds its program's, submitter's or the stake's room taken by
+locks held here **reserves** that room: every claim decided after it, inline or witness, counts the
+reservation as held, so the room those locks free as they settle is kept for it rather than taken
+at once by the next inline claim (inline claims decide within a tick; without the reservation a
+witness job lost every such race while its submitter had inline jobs open). The job is looked at
+again every 10 s, each look renewing the reservation; a reservation lapses 60 s after its last
+renewal, and the claim or any other verdict takes it back. A waiting job counts only the
+reservations older than its own, so two waiting jobs never hold each other off.
 
 ### 5.3 Static gates (step 2)
 
@@ -1022,6 +1035,64 @@ switch (`[witness] enabled`); offer `[witness] builders = "any" | "attested"` (a
 signed in the builder registry, Appendix A); record the wasmtime version in every verdict; build the
 SDK reproducibly.
 
+### 10.5 Windows
+
+Witness jobs are served on Linux and Windows (`zkminer run`, `zkminer simulate --descriptor`,
+`zkminer witness self-test` and `init-store`, `zkminer artifact publish`); elsewhere these commands
+refuse and the miner pages `WITNESS-DISABLED`. On Windows the processes of §10.1 are the same
+binaries speaking the same frames; `zkminer-witness-winsandbox` replaces the Linux launcher. Each
+sandboxed process is created suspended, already inside every restriction below, and only then
+resumed.
+
+| Linux (§10.2, §10.3) | Windows |
+|---|---|
+| A cgroup per job: `memory.max`, `pids.max`, `cpu.weight` | A job object per process, assigned at creation: a cap on committed memory (the runner's `maxBuilderMemoryBytes` + 768 MiB, `[witness] execute_memory_bytes`, `[broker] memory_bytes`), one active process, a weight-based CPU share (2 of 9 for the runner and execute worker), crash on an unhandled exception, no desktop, clipboard or other windows. A memory-limit notification stands in for `oom_kill`; the cap refuses the commit rather than killing |
+| `cgroup.kill`; `PR_SET_PDEATHSIG`, the reaper | `TerminateJobObject`; the job is kill-on-close, so the process dies with the miner's handle however the miner ends |
+| User, mount, pid, network and ipc namespaces; a uid of its own; Landlock with no filesystem rights | An AppContainer with **no capabilities**, one per role (`zkminer.witness.runner`, `.worker`, `.broker`), so each has its own SID; its token is Low integrity and filtered of privileges. It reaches only objects whose ACL names its SID or ALL APPLICATION PACKAGES: not the user's profile, `~/.zkminer`, the key or the journal. The miner grants each role read and execute on its own program file only; the broker also reads its config and key files and reads and writes its `spool_dir` |
+| Empty network namespace; seccomp: no `socket`, `connect` | No network: an AppContainer with no capability has no outbound connection and no loopback (nothing exempts it). The broker may create a socket but `connect` fails (`WSAEACCES`); it fetches only on connections the miner's connector made and handed over with `WSADuplicateSocketW` |
+| `close_range`, cleared environment | `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`: only the listed handles are inherited; the environment is `SystemRoot` and `LOCALAPPDATA` (the container's own folder) |
+| seccomp's system-call filter, `NO_NEW_PRIVS` | Process mitigations: no child processes (child-process policy and the one-process job), win32k system calls disabled, extension points (AppInit DLLs, hooks, IMEs) disabled, non-system fonts refused, no image loads from a remote share or with a Low label, strict handle checks, heap termination on corruption, high-entropy bottom-up ASLR, DEP, SEHOP. Dynamic code is allowed (wasmtime compiles the builder at run time, as on Linux) |
+| `AF_UNIX` socketpairs; `SCM_RIGHTS` | Connected pairs of duplex byte-mode named pipes (first instance only, remote clients rejected, one instance, nobody opens them by name), overlapped so each read and write keeps its timeout; a handle crosses as a value after `DuplicateHandle`. The runner gets its six channels as inherited handles named by `--handles` |
+| Sealed memfds (module, context, artifacts) | The module and context are delete-on-close files in a miner-private directory, handed over read-only; an artifact is an unnamed pagefile-backed section the broker hands over read-only and the miner copies before use |
+| Retention store: `openat` relative walks, `O_NOFOLLOW`, ext4/xfs/btrfs/zfs/f2fs | `NtCreateFile` relative to the parent's handle, one component at a time, opening every reparse point as itself and refusing it (symlinks, junctions, mount points); NTFS or ReFS on a local volume (a remote or DFS volume is refused whatever name it reports; `allow_any_filesystem` lifts the check, as on Linux); `require_dedicated_mount` means the root of a volume |
+
+**What is weaker or different:**
+
+- **No system-call filter.** Windows has nothing like seccomp: the kernel surface is narrowed
+  (win32k off, no new processes, an AppContainer token) but not to a list of calls. A builder or
+  guest escaping wasmtime or the executor reaches every system call an AppContainer process may make.
+- **The GPU measure and prove workers** are not confined as in §10.3. They are the Low-integrity
+  workers every job uses on Windows (README: no read of the key file, `.env` or the journal, no
+  access to the miner's process), but they **keep the network** and can read what a Low process may.
+- **No kernel egress floor** for the miner's own connections, as in rootless mode: the connector's
+  in-app floor is the only one. `[witness] sandbox_mode` and `zkminer witness setup` do not apply;
+  there is no cgroup to delegate.
+- The broker's self-test reports the AppContainer in place of Landlock and a refused `connect`; it
+  has no socket-option check (a handed socket is connected already; Windows drops IPv4 source routes
+  by default). The non-local-filesystem watch of §10.3 has no counterpart beyond the store's own
+  volume check and the no-remote-image mitigation.
+
+**Requirements:**
+
+- Windows 10 or 11, x64. The retention store on NTFS or ReFS on a local volume
+  (`zkminer witness init-store`).
+- The four sandboxed binaries beside `zkminer.exe` — `zkminer-witness-builder`,
+  `zkminer-witness-broker`, `zkminer-witness-winsandbox-probe` and `zkminer-prove-risc0-cpu` —
+  **built with `-C target-feature=+crt-static`**. An AppContainer may read only system DLLs and the
+  file granted to it; the DLLs beside the miner are not granted (a DLL whose ACL names an
+  AppContainer SID stopped the Low-integrity prover workers from loading it), so a spawn refuses a
+  program that imports a DLL from its own directory, naming the DLL.
+- **The self-test passes:** `zkminer-witness-winsandbox-probe` runs in each role's sandbox (memory
+  cap 256 MiB) and reports from inside: an AppContainer token, Low integrity, no internet, no
+  loopback (and nothing reached the test's loopback listener), no read of a user file, no write to a
+  user directory, no child process, a 512 MiB commit refused and the memory limit reported, a clean
+  exit: 11 checks in 3 roles, 33 in all. Then the broker's self-test, as on Linux. It runs at
+  startup and hourly, like §10.3's, and any failure keeps or switches serving off
+  (`PAGE: WITNESS-DISABLED`). `zkminer witness self-test` runs both by hand, and `zkminer doctor`
+  runs the sandbox part (its "witness sandbox" line fails only when `[witness] enabled` is set).
+- `zkminer artifact publish` takes `--password-file <path>` (the file's first line) where Linux has
+  `--password-fd`; the file is left in place.
+
 ## 11. Data sources and the broker
 
 ### 11.1 Capabilities and provisioning
@@ -1335,7 +1406,8 @@ transactions.
   (checked on-chain), and any key with pending transactions it did not send. Under the DA throttle a
   stuck chunk also blocks every later nonce of its sender, so a chunk signed by a prover key would
   stall that prover's fulfils. zkminer's publisher implements the encrypted keystore (Web3 Secret
-  Storage), its password from `/dev/tty` with echo off or `--password-fd` (3 or above). It takes no
+  Storage), its password from `/dev/tty` with echo off or `--password-fd` (3 or above); on Windows
+  from the console with echo off or `--password-file <path>` (its first line). It takes no
   key from the environment and has no external signer yet. *Staked* means `getProverStake(key)` has
   a non-zero `totalStaked`, `lockedCollateral` or `unstakeAmount`. *Operator* means an
   `OperatorAuthorized` whose `operatorAuthorizations(prover, key)` has a non-zero bitmap and
@@ -1785,6 +1857,7 @@ Witness serving stays disabled in code until the steps of its phase are in place
 | Operator-side (endpoint errors, 429s, operator budget exhaustion, artifact endpoint errors) | never counted against the caller; retried |
 | Post-lock witness failure | the job gets a verdict that lasts until it is terminal; tallies per caller and per (device, failure class) are persisted for 7 days from the latest; a failure counts against the caller only when an attempt of its guest ran on a device not quarantined then; a caller with 3 is not admitted; a device with failures of one class from ≥ 2 distinct callers is quarantined from new witness locks until they age out (`PAGE: WITNESS-DEVICE-QUARANTINED`), while locks already held keep proving, on another card when one can; every release of a witness lock (failure, the recovery room rule, shutdown) records the job's verdict; never feeds zkminer's host-wide stop on new programs; only same-device failures across ≥ 2 callers trigger a host-wide hold |
 | Measure workers busy (the image id cannot be derived now) | deferred; never final; never counted against the caller |
+| Collateral room taken by locks held here (§5.2) | deferred, the room reserved, looked at again in 10 s; never final; never counted against the caller |
 
 Scores are keyed by `(caller)`, `(builderId, caller)` and `(programId, caller)` — never by `builderId`
 or `programId` alone, so a decoy job reusing a popular builder or guest cannot throttle it for
@@ -1954,7 +2027,8 @@ Where the design lands in the code (names, not line numbers). Phase 2 items are 
 
 **New processes**
 
-- The sandbox launcher (§10.2) and `zkminer witness setup` (§10.3), with the startup and hourly
+- The sandbox launcher (§10.2; on Windows `zkminer-witness-winsandbox`, §10.5) and `zkminer witness
+  setup` (§10.3), with the startup and hourly
   self-test (the sandbox self-test on its own thread; a serving start that failed is retried with the
   hourly self-tests; the execute worker's build is asked at start and hourly).
 - The **builder runner** (CPU-only wasmtime binary), the **execute worker** (CPU-only risc0 executor
@@ -2070,8 +2144,12 @@ key. The rows marked *(broker file)* below are keys of that file.
 
 ### 20.1 Enabling witness jobs
 
-1. Run `zkminer witness setup` (system install or rootless, §10.3) and apply what it prints.
-2. Create the retention and segment filesystems (or set quotas and floors) and configure them.
+1. Run `zkminer witness setup` (system install or rootless, §10.3) and apply what it prints. On
+   Windows there is nothing to set up: install the sandboxed binaries built as §10.5 requires and
+   run `zkminer witness self-test`.
+2. Create the retention and segment filesystems (or set quotas and floors) and configure them;
+   `zkminer witness init-store` initialises the store and prints the `store_uuid` to configure
+   (NTFS or ReFS on Windows).
 3. Configure the artifact endpoint: the operator's own Hemi node, or a provider that does not carry
    the miner's chain traffic.
 4. Provision capabilities: for `evm-rpc/v1` on a chain, an own node or a provider account under the
@@ -2111,6 +2189,10 @@ provider units, retention bytes.
   restart.
 - Releasing undrained witness locks at shutdown records their jobs' verdicts: this host will not lock
   those jobs again until they are terminal. Drain witness locks before a planned restart.
+- **A drain waits for a witness claim in flight.** A lock a witness task drives is never counted as
+  idle, even before its claim's receipt is in (no claimed row yet): the drain waits for the claim,
+  then the proof and the fulfil, as for an inline claim in flight, instead of going straight to the
+  abandon step (whose release could not go before the claim mined).
 - Never downgrade below a witness-capable release while witness locks are held.
 - On a wasmtime or cranelift advisory: patch within the service-level target, or switch witness serving
   off.
