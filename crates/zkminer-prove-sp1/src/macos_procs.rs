@@ -21,11 +21,23 @@
 //!   difference: `std::process::exit` runs no destructor, so the SDK's `kill_on_drop` never fires,
 //!   and the guard ends the server and its helper itself before it exits.
 //!
+//! **When the dispatcher dies** (item KS1D-WRK, finding U4 of SP1-KS1C-UPGRADE): a SIGKILLed miner
+//! takes the read end of the worker's stderr pipe with it. Every later write to stderr fails
+//! (EPIPE), and `tracing_subscriber`'s default `log_internal_errors` then reports that failure with
+//! `eprintln!`, which panics on the same broken stderr. The guard's "the dispatcher is gone" line
+//! did exactly that, so the guard thread died before it ended anything, and the worker and its
+//! server lived on until the proof in flight finished and the main thread hit the same panic (about
+//! 45 s). Now: the worker's subscriber does not report its own write errors (`main.rs`), the guard
+//! checks the parent first and ends the server group before it logs anything ([`end_worker`]),
+//! nothing it logs can end it (`catch_unwind`), EOF on the command pipe ends the worker the same way
+//! at once, mid-proof included, and a worker that starts kills orphaned workers of its own install
+//! ([`reap_orphaned_workers`]).
+//!
 //! macOS only, `std` and `libc` only.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Once;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The footprint ceiling the dispatcher gives a macOS worker, in bytes (`0` disables). The same
@@ -125,8 +137,8 @@ pub(crate) fn proc_info(pid: i32) -> Option<Proc> {
     })
 }
 
-/// The file name of `pid`'s executable (`proc_pidpath`), or `None` (gone, a zombie, not ours).
-pub(crate) fn exe_name(pid: i32) -> Option<String> {
+/// The path of `pid`'s executable (`proc_pidpath`), or `None` (gone, a zombie, not ours).
+pub(crate) fn exe_path(pid: i32) -> Option<PathBuf> {
     let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: the buffer holds `buf.len()` bytes.
     let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
@@ -134,8 +146,53 @@ pub(crate) fn exe_name(pid: i32) -> Option<String> {
         return None;
     }
     buf.truncate(n as usize);
-    let path = PathBuf::from(String::from_utf8(buf).ok()?);
-    Some(path.file_name()?.to_str()?.to_string())
+    Some(PathBuf::from(String::from_utf8(buf).ok()?))
+}
+
+/// The file name of `pid`'s executable ([`exe_path`]).
+pub(crate) fn exe_name(pid: i32) -> Option<String> {
+    Some(exe_path(pid)?.file_name()?.to_str()?.to_string())
+}
+
+/// How many arguments `pid` was started with, its own name included (`sysctl(KERN_PROCARGS2)`,
+/// which starts with `argc`; macOS gives it for a process of the same user), or `None`.
+pub(crate) fn proc_argc(pid: i32) -> Option<usize> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size: libc::size_t = 0;
+    // SAFETY: a size query (null buffer) of a three-level name.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || size < 4 {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    // SAFETY: `buf` holds `size` bytes, which the call writes at most and updates `size` to.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || size < 4 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes(buf[..4].try_into().ok()?);
+    usize::try_from(argc).ok()
 }
 
 /// Every descendant of `root` in `table` (`(pid, ppid)` pairs), children before grandchildren.
@@ -266,7 +323,6 @@ pub(crate) fn growth(
 /// large cache stays in the footprint and is reused without growing it, but it leaves and re-enters
 /// the zones' in-use count.
 pub(crate) fn with_peak_footprint_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
-    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     // `u64::MAX` = no footprint read yet.
     let peak = Arc::new(AtomicU64::new(u64::MAX));
@@ -348,6 +404,184 @@ pub(crate) fn kill_worker_children() -> usize {
         }
     }
     signalled
+}
+
+/// SIGKILL this worker's process group, itself included: the last resort of [`end_worker`] when
+/// [`kill_worker_children`] could not run. Only when it leads the group (under the dispatcher,
+/// always); a worker started from a shell shares the shell's job and does nothing here.
+fn kill_own_group() {
+    // SAFETY: no preconditions; a plain signal to this process's own group.
+    unsafe {
+        let (me, pgid) = (libc::getpid(), libc::getpgrp());
+        if pgid == me && pgid > 1 {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+}
+
+/// This worker's server socket (`/tmp/sp1-gpu-server-metal-0.sock`), as the SDK names it from the
+/// worker's `SP1_GPU_SERVER_NAME` and card, set once at start-up ([`set_own_socket`]) so that an
+/// exit path never reads the environment; `None`: no server (a measure-only worker). With the name
+/// prefix of the servers that may listen there ([`SERVER_NAME_PREFIX`]).
+static OWN_SOCKET: OnceLock<(Option<PathBuf>, String)> = OnceLock::new();
+
+/// Record this worker's server socket for [`remove_own_socket_if_ours`].
+pub(crate) fn set_own_socket(path: Option<PathBuf>) {
+    set_own_socket_of(path, SERVER_NAME_PREFIX);
+}
+
+/// [`set_own_socket`] for servers named `server_prefix`.
+pub(crate) fn set_own_socket_of(path: Option<PathBuf>, server_prefix: &str) {
+    let _ = OWN_SOCKET.set((path, server_prefix.to_string()));
+}
+
+/// Whether a socket file may be removed as this worker's own: it is a socket, this user's, and no
+/// server of this user other than this worker's own is running (`others`), since nothing else tells
+/// whose server listens at the path (see [`reap_orphaned_servers`]).
+pub(crate) fn socket_is_ours_to_remove(
+    is_socket: bool,
+    file_uid: u32,
+    uid: u32,
+    others: &[i32],
+) -> bool {
+    is_socket && file_uid == uid && others.is_empty()
+}
+
+/// The `name_prefix` processes of user `uid` in `procs` that are not in `mine` and not zombies:
+/// servers (and helpers) of other workers.
+pub(crate) fn other_servers(
+    procs: &[(Proc, String)],
+    mine: &[i32],
+    uid: u32,
+    name_prefix: &str,
+) -> Vec<i32> {
+    procs
+        .iter()
+        .filter(|(p, name)| {
+            name.starts_with(name_prefix) && p.uid == uid && !p.zombie && !mine.contains(&p.pid)
+        })
+        .map(|(p, _)| p.pid)
+        .collect()
+}
+
+/// Remove this worker's server socket once its server is ended, when it is ours
+/// ([`socket_is_ours_to_remove`]; item KS1D-WRK). The server unlinks it only on SIGINT; on the
+/// SIGKILL of `kill_on_drop` or of this module, and on the SIGTERM of the dispatcher's
+/// `shutdown_all`, it stays in `/tmp` (seen after every normal stop, SP1-KS1C-SOAK). Harmless, as
+/// the next server replaces it, but it is litter. Returns the path removed.
+pub(crate) fn remove_own_socket_if_ours() -> Option<PathBuf> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let (path, server_prefix) = OWN_SOCKET.get()?;
+    let path = path.as_ref()?;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    // SAFETY: no preconditions.
+    let (me, uid) = unsafe { (libc::getpid(), libc::geteuid()) };
+    // This worker's own processes: its server may still be exiting.
+    let mut mine = worker_members();
+    mine.extend(descendants(me));
+    let procs: Vec<(Proc, String)> = all_pids()
+        .into_iter()
+        .filter_map(proc_info)
+        .filter_map(|p| exe_name(p.pid).map(|name| (p, name)))
+        .collect();
+    let others = other_servers(&procs, &mine, uid, server_prefix);
+    if !socket_is_ours_to_remove(meta.file_type().is_socket(), meta.uid(), uid, &others) {
+        return None;
+    }
+    // Still the same file: a server that bound in the meantime replaced it.
+    let again = std::fs::symlink_metadata(path).ok()?;
+    if (again.dev(), again.ino()) != (meta.dev(), meta.ino()) {
+        return None;
+    }
+    std::fs::remove_file(path).ok()?;
+    Some(path.clone())
+}
+
+/// Why [`end_worker`] ends this worker.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Ending {
+    /// A [`Verdict`] of the footprint guard.
+    Guard(Verdict),
+    /// EOF or a read error on stdin, the dispatcher's command pipe: the dispatcher is gone, or has
+    /// let go of this worker without a `Shutdown`.
+    StdinClosed,
+    /// SIGTERM, the dispatcher's `shutdown_all` (or an operator).
+    Terminated,
+}
+
+impl Ending {
+    /// The exit status, or `None` for SIGTERM, which ends the process with the signal itself.
+    pub(crate) fn exit_code(&self) -> Option<i32> {
+        match self {
+            Ending::Guard(v) => Some(v.exit_code()),
+            Ending::StdinClosed => Some(1),
+            Ending::Terminated => None,
+        }
+    }
+
+    /// The line logged after the server group is ended (`killed` processes signalled).
+    pub(crate) fn message(&self, killed: usize, socket: Option<&Path>) -> String {
+        let why = match self {
+            Ending::Guard(Verdict::OverCeiling { now, limit }) => format!(
+                "worker group footprint {} MiB (worker, sp1-gpu-server-metal and its helper) passed \
+                 the {} MiB ceiling ({WORKER_MAX_FOOTPRINT_ENV}): the proof fails here instead of \
+                 pushing the Mac into swap",
+                now >> 20,
+                limit >> 20
+            ),
+            Ending::Guard(Verdict::Orphaned { parent }) => format!(
+                "the dispatcher (PID {parent}) is gone: not proving for nobody"
+            ),
+            Ending::StdinClosed => "the dispatcher's command pipe (stdin) closed: the dispatcher \
+                                    is gone, so not proving for nobody"
+                .to_string(),
+            Ending::Terminated => "SIGTERM (the miner is stopping)".to_string(),
+        };
+        let socket = socket
+            .map(|p| format!(", removed {}", p.display()))
+            .unwrap_or_default();
+        format!("{why}; ended the server group ({killed} process(es) signalled{socket}), exiting")
+    }
+}
+
+/// End this worker now, from any thread, mid-proof included: the server group first, then its
+/// socket when it is ours, then one line on stderr, then the exit. Nothing before the kill logs,
+/// allocates much or can fail the kill: a panic in [`kill_worker_children`] falls back to
+/// SIGKILLing the whole group, this worker with it. The line is written under `catch_unwind`, as
+/// stderr may be a pipe whose reader is dead (finding U4).
+pub(crate) fn end_worker(ending: Ending) -> ! {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    // Once: a killed dispatcher closes stdin and reparents this worker at the same moment, so the
+    // command reader and the guard can both get here. The second waits for the first one's exit.
+    static ENDING: AtomicBool = AtomicBool::new(false);
+    if ENDING.swap(true, Ordering::SeqCst) {
+        loop {
+            std::thread::park();
+        }
+    }
+    let killed = match catch_unwind(kill_worker_children) {
+        Ok(n) => n,
+        Err(_) => {
+            kill_own_group();
+            0
+        }
+    };
+    let socket = catch_unwind(remove_own_socket_if_ours).ok().flatten();
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        tracing::error!("{}", ending.message(killed, socket.as_deref()))
+    }));
+    match ending.exit_code() {
+        Some(code) => std::process::exit(code),
+        None => {
+            // SAFETY: back to the default action, then the signal itself, so the dispatcher sees
+            // the status a SIGTERM always gave.
+            unsafe {
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                libc::raise(libc::SIGTERM);
+            }
+            std::process::exit(128 + libc::SIGTERM)
+        }
+    }
 }
 
 // ---- The orphan reaper ----
@@ -507,6 +741,103 @@ pub(crate) fn reap_orphaned_servers(
     }
 }
 
+/// Whether `p`, whose executable is `exe` and who was started with `argc` arguments, is an SP1
+/// worker of this install that its dispatcher left (item KS1D-WRK): not this worker, this user's,
+/// reparented to launchd, not a zombie, leading its own process group (the dispatcher spawns every
+/// worker with `process_group(0)`), started with `want_argc` arguments (1, its name alone, as the
+/// dispatcher starts one; never a `--benchmark` or other run by hand), and from the same executable
+/// as this worker (`own_exe`, both resolved): the same install.
+pub(crate) fn is_orphaned_worker(
+    p: &Proc,
+    exe: Option<&Path>,
+    argc: Option<usize>,
+    (own_exe, want_argc): (&Path, usize),
+    uid: u32,
+    me: i32,
+) -> bool {
+    p.pid != me
+        && p.uid == uid
+        && p.ppid == LAUNCHD
+        && !p.zombie
+        && p.pgid == p.pid
+        && argc == Some(want_argc)
+        && exe == Some(own_exe)
+}
+
+/// SIGKILL the process group of every orphaned SP1 worker of this install
+/// ([`is_orphaned_worker`]): the worker, its `sp1-gpu-server-metal` and the server's Groth16 helper,
+/// plus anything it started that left the group. Then wait up to `wait` for them to finish exiting.
+/// Returns what was signalled.
+///
+/// A worker whose dispatcher died should end itself within one guard poll (50 ms) or at the EOF on
+/// its stdin; this is for one that could not (finding U4: the guard thread had died, and the orphan
+/// held 16.5 GiB for about 45 s, so a new start would have waited for memory). Run before
+/// [`reap_orphaned_servers`], which then finds any server of such a worker still exiting.
+pub(crate) fn reap_orphaned_workers(wait: Duration) -> Vec<Proc> {
+    match std::env::current_exe().and_then(|p| p.canonicalize()) {
+        Ok(own) => reap_orphaned_workers_of(&own, 1, wait),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// [`reap_orphaned_workers`] for the workers started from `own` (resolved) with `want_argc`
+/// arguments ([`is_orphaned_worker`]).
+pub(crate) fn reap_orphaned_workers_of(own: &Path, want_argc: usize, wait: Duration) -> Vec<Proc> {
+    // SAFETY: no preconditions.
+    let (me, uid) = unsafe { (libc::getpid(), libc::geteuid()) };
+    let procs: Vec<Proc> = all_pids().into_iter().filter_map(proc_info).collect();
+    let table: Vec<(i32, i32)> = procs.iter().map(|p| (p.pid, p.ppid)).collect();
+    let mut killed: Vec<Proc> = Vec::new();
+    for p in &procs {
+        // The cheap tests first: most processes are not launchd's children of this user.
+        if p.ppid != LAUNCHD || p.uid != uid || p.pid == me || p.pgid != p.pid {
+            continue;
+        }
+        let exe = exe_path(p.pid).and_then(|e| e.canonicalize().ok());
+        let argc = proc_argc(p.pid);
+        if !is_orphaned_worker(p, exe.as_deref(), argc, (own, want_argc), uid, me) {
+            continue;
+        }
+        tracing::warn!(
+            "reaping orphaned SP1 worker pid {} of this install ({}), its server and helper: its \
+             dispatcher is gone and it did not end itself",
+            p.pid,
+            own.display()
+        );
+        let descendants = descendants_in(p.pid, &table);
+        let victims: Vec<Proc> = procs
+            .iter()
+            .filter(|q| q.uid == uid && (q.pgid == p.pgid || descendants.contains(&q.pid)))
+            .copied()
+            .collect();
+        // SAFETY: plain signals to processes of this user: the group (pgid > 1, it leads it) and
+        // any descendant that left it.
+        unsafe {
+            libc::kill(-p.pgid, libc::SIGKILL);
+            for v in &victims {
+                if v.pgid != p.pgid {
+                    libc::kill(v.pid, libc::SIGKILL);
+                }
+            }
+        }
+        killed.extend(victims);
+    }
+    if killed.is_empty() || wait.is_zero() {
+        return killed;
+    }
+    let started = Instant::now();
+    let mut pending = killed.clone();
+    while !pending.is_empty() && started.elapsed() < wait {
+        std::thread::sleep(Duration::from_millis(10));
+        pending.retain(|k| !has_finished_exiting(k, proc_info(k.pid)));
+    }
+    if !pending.is_empty() {
+        let pids: Vec<i32> = pending.iter().map(|p| p.pid).collect();
+        tracing::warn!("orphaned SP1 worker process(es) {pids:?} still exiting after {wait:?}");
+    }
+    killed
+}
+
 // ---- The footprint guard ----
 
 /// How often the guard looks. A prover allocates GiBs per second at worst, so the ceiling can be
@@ -551,7 +882,9 @@ impl Verdict {
 
 /// One poll's decision, free of side effects: `now` is the group's footprint (`None` if it could
 /// not be read), `parent` the parent pid at start, `ppid` the current one. A `parent` of 0/1
-/// (started under launchd) is never treated as orphaned. The ceiling wins when both apply.
+/// (started under launchd) is never treated as orphaned. The dispatcher's death wins when both
+/// apply (item KS1D-WRK): nobody reads the exit status then, and the guard checks the parent before
+/// it reads any footprint ([`start_guard`]).
 pub(crate) fn guard_verdict(
     now: Option<u64>,
     limit: Option<u64>,
@@ -559,17 +892,62 @@ pub(crate) fn guard_verdict(
     ppid: i32,
     watch_parent: bool,
 ) -> Option<Verdict> {
-    if let (Some(now), Some(limit)) = (now, limit) {
-        if now > limit {
-            return Some(Verdict::OverCeiling { now, limit });
-        }
+    if watch_parent && parent > 1 && ppid != parent {
+        return Some(Verdict::Orphaned { parent });
     }
-    (watch_parent && parent > 1 && ppid != parent).then_some(Verdict::Orphaned { parent })
+    match (now, limit) {
+        (Some(now), Some(limit)) if now > limit => Some(Verdict::OverCeiling { now, limit }),
+        _ => None,
+    }
+}
+
+/// Set by the SIGTERM handler the guard installs under a dispatcher ([`start_guard`]).
+static TERMINATED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_sigterm(_: libc::c_int) {
+    // Async-signal-safe: one atomic store. The guard acts on it within a poll.
+    TERMINATED.store(true, Ordering::SeqCst);
+}
+
+/// One pass of the guard: SIGTERM, then the dispatcher's death, both without reading anything or
+/// logging; only then the footprint, under `catch_unwind`, so that a failure there (once logged
+/// with a panic on a dead stderr) can neither stop the guard nor delay the parent check. Ends the
+/// worker ([`end_worker`]) or returns.
+fn guard_pass(limit: Option<u64>, parent: i32, watch_parent: bool, reported: &mut bool) {
+    if TERMINATED.load(Ordering::SeqCst) {
+        end_worker(Ending::Terminated);
+    }
+    // SAFETY: getppid has no preconditions.
+    let ppid = unsafe { libc::getppid() };
+    if let Some(v) = guard_verdict(None, None, parent, ppid, watch_parent) {
+        end_worker(Ending::Guard(v));
+    }
+    // Read only under a ceiling: outside a group it walks the whole process table.
+    let polled = std::panic::catch_unwind(|| limit.and_then(|_| worker_footprint()));
+    match polled {
+        Ok(now) => {
+            if let Some(v) = guard_verdict(now, limit, parent, ppid, watch_parent) {
+                end_worker(Ending::Guard(v));
+            }
+        }
+        Err(_) if !*reported => {
+            *reported = true;
+            let _ = std::panic::catch_unwind(|| {
+                tracing::error!(
+                    "the footprint guard could not read the worker group's footprint (a panic); \
+                     it goes on watching the dispatcher and retries"
+                )
+            });
+        }
+        Err(_) => {}
+    }
 }
 
 /// Start the guard thread once: exits [`FOOTPRINT_EXIT_CODE`] when the group passes the ceiling,
-/// and (when `watch_parent`) 1 when the dispatcher that spawned this worker is gone; either way
-/// after ending the server and its helper ([`kill_worker_children`]).
+/// and (when `watch_parent`, under the dispatcher) 1 when the dispatcher that spawned this worker is
+/// gone, and with SIGTERM's own status on a SIGTERM (the dispatcher's `shutdown_all`); each time
+/// after ending the server and its helper and removing the server's socket when it is ours
+/// ([`end_worker`]).
 ///
 /// A proof in flight dies with it. This is the one place a proof is ever ended for memory; the
 /// tier choice and its adaptation (ZS3, ZS3d) switch only between proofs.
@@ -590,34 +968,25 @@ pub(crate) fn start_guard(watch_parent: bool) {
         }
         let spawned = std::thread::Builder::new()
             .name("footprint-guard".into())
-            .spawn(move || loop {
-                // Read only under a ceiling: outside a group it walks the whole process table.
-                let now = limit.and_then(|_| worker_footprint());
-                // SAFETY: getppid has no preconditions.
-                let ppid = unsafe { libc::getppid() };
-                if let Some(v) = guard_verdict(now, limit, parent, ppid, watch_parent) {
-                    match v {
-                        Verdict::OverCeiling { now, limit } => tracing::error!(
-                            "worker group footprint {} MiB (worker, sp1-gpu-server-metal and its \
-                             helper) passed the {} MiB ceiling ({WORKER_MAX_FOOTPRINT_ENV}); \
-                             ending the server and exiting so the proof fails here instead of \
-                             pushing the Mac into swap",
-                            now >> 20,
-                            limit >> 20
-                        ),
-                        Verdict::Orphaned { parent } => tracing::error!(
-                            "the dispatcher (PID {parent}) is gone; ending the server and exiting \
-                             instead of proving for nobody"
-                        ),
-                    }
-                    let n = kill_worker_children();
-                    tracing::error!("signalled {n} server process(es)");
-                    std::process::exit(v.exit_code());
+            .spawn(move || {
+                let mut reported = false;
+                loop {
+                    guard_pass(limit, parent, watch_parent, &mut reported);
+                    std::thread::sleep(POLL);
                 }
-                std::thread::sleep(POLL);
             });
-        if let Err(e) = spawned {
-            tracing::warn!("could not start the footprint guard: {e}");
+        match spawned {
+            Err(e) => tracing::warn!("could not start the footprint guard: {e}"),
+            // Under the dispatcher, a SIGTERM (its `shutdown_all` signals the whole group) ends the
+            // worker through the guard, which also removes the server's socket; the server, which
+            // unlinks it only on SIGINT, would leave it in /tmp. Without a guard SIGTERM keeps its
+            // default action.
+            Ok(_) if watch_parent => {
+                let handler: extern "C" fn(libc::c_int) = on_sigterm;
+                // SAFETY: the handler only stores to an atomic.
+                unsafe { libc::signal(libc::SIGTERM, handler as libc::sighandler_t) };
+            }
+            Ok(_) => {}
         }
     });
 }
@@ -655,8 +1024,11 @@ mod tests {
         assert_eq!(parse_ceiling(Some(" 4096\n")), Some(4096));
     }
 
+    /// Over the ceiling: 137. When the dispatcher is gone as well, that wins (KS1D-WRK: the guard
+    /// checks the parent first, and nobody reads the status then), and the parent is judged with
+    /// no footprint at all, as the guard's first check does.
     #[test]
-    fn over_the_ceiling_exits_137_and_the_ceiling_wins() {
+    fn over_the_ceiling_exits_137_and_the_dispatchers_death_wins() {
         let v = guard_verdict(Some(26 * GIB), Some(25 * GIB), 100, 100, true);
         assert_eq!(
             v,
@@ -667,7 +1039,13 @@ mod tests {
         );
         assert_eq!(v.unwrap().exit_code(), 137);
         let both = guard_verdict(Some(26 * GIB), Some(25 * GIB), 100, 1, true).unwrap();
-        assert_eq!(both.exit_code(), 137);
+        assert_eq!(both, Verdict::Orphaned { parent: 100 });
+        assert_eq!(both.exit_code(), 1);
+        assert_eq!(
+            guard_verdict(None, None, 100, 1, true),
+            Some(Verdict::Orphaned { parent: 100 })
+        );
+        assert_eq!(guard_verdict(None, None, 100, 100, true), None);
     }
 
     /// E-W3-9 (a): the 2^28 setting's group peak (25.5-26.2 GiB, V8) must fit under the ceiling a
@@ -1033,6 +1411,454 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+    }
+
+    // ---- KS1D-WRK: the dispatcher's death (finding U4) ----
+
+    #[test]
+    fn a_socket_is_removed_only_when_it_is_this_users_and_no_other_server_runs() {
+        assert!(socket_is_ours_to_remove(true, 501, 501, &[]));
+        // Another server of this user may be listening there.
+        assert!(!socket_is_ours_to_remove(true, 501, 501, &[77]));
+        // Another user's, or not a socket.
+        assert!(!socket_is_ours_to_remove(true, 502, 501, &[]));
+        assert!(!socket_is_ours_to_remove(false, 501, 501, &[]));
+    }
+
+    #[test]
+    fn other_servers_leave_out_this_workers_own_zombies_and_other_users() {
+        let n = |s: &str| s.to_string();
+        let procs = [
+            (proc(10, 5, 501, false), n("sp1-gpu-server-metal")), // this worker's
+            (proc(11, 1, 501, false), n("sp1-gpu-server-metal")), // an orphan
+            (proc(12, 9, 501, false), n("sp1-gpu-server-metal")), // another worker's
+            (proc(13, 9, 501, true), n("sp1-gpu-server-metal")),  // exited
+            (proc(14, 9, 502, false), n("sp1-gpu-server-metal")), // another user's
+            (proc(15, 9, 501, false), n("zkminer-prove-sp1")),    // not a server
+        ];
+        assert_eq!(
+            other_servers(&procs, &[5, 10], 501, SERVER_NAME_PREFIX),
+            vec![11, 12]
+        );
+    }
+
+    #[test]
+    fn an_orphaned_worker_is_one_of_this_install_its_dispatcher_left() {
+        let own = Path::new("/u/h/.zkminer/provers/zkminer-prove-sp1");
+        let other = Path::new("/u/other/.zkminer/provers/zkminer-prove-sp1");
+        let leader = |pid: i32, ppid: i32| Proc {
+            pgid: pid,
+            ..proc(pid, ppid, 501, false)
+        };
+        let is = |p: &Proc, exe: Option<&Path>, argc: Option<usize>| {
+            is_orphaned_worker(p, exe, argc, (own, 1), 501, 4)
+        };
+        assert!(is(&leader(9, 1), Some(own), Some(1)));
+        // A live dispatcher's worker.
+        assert!(!is(&leader(9, 300), Some(own), Some(1)));
+        // Another install's, or one whose path or arguments could not be read.
+        assert!(!is(&leader(9, 1), Some(other), Some(1)));
+        assert!(!is(&leader(9, 1), None, Some(1)));
+        assert!(!is(&leader(9, 1), Some(own), None));
+        // Started by hand: `--benchmark`, `--sp1-metal-memory`.
+        assert!(!is(&leader(9, 1), Some(own), Some(2)));
+        // Not leading its group (a shell's job), another user's, a zombie, this worker.
+        assert!(!is(
+            &Proc {
+                pgid: 3,
+                ..leader(9, 1)
+            },
+            Some(own),
+            Some(1)
+        ));
+        assert!(!is(
+            &Proc {
+                uid: 502,
+                ..leader(9, 1)
+            },
+            Some(own),
+            Some(1)
+        ));
+        assert!(!is(
+            &Proc {
+                zombie: true,
+                ..leader(9, 1)
+            },
+            Some(own),
+            Some(1)
+        ));
+        assert!(!is(&leader(4, 1), Some(own), Some(1)));
+    }
+
+    #[test]
+    fn a_real_childs_argument_count_is_read() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while exe_name(pid).as_deref() != Some("sleep") {
+            assert!(Instant::now() < deadline, "never read");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(proc_argc(pid), Some(2));
+        // SAFETY: no preconditions.
+        assert_eq!(
+            proc_argc(unsafe { libc::getpid() }),
+            Some(std::env::args().count())
+        );
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert_eq!(proc_argc(pid), None);
+    }
+
+    /// Run this test binary's test `name` with `env`, as a child of this process.
+    fn this_test(name: &str) -> std::process::Command {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", name, "--nocapture", "--test-threads=1"]);
+        cmd
+    }
+
+    /// The first `key=<number>` word in `out`.
+    fn read_value(out: &mut impl std::io::BufRead, key: &str) -> i64 {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(out.read_line(&mut line).unwrap() > 0, "no {key}=");
+            // libtest prints "test <name> ... " before the test's own output, on the same line.
+            let prefix = format!("{key}=");
+            if let Some(v) = line
+                .split_whitespace()
+                .find_map(|w| w.strip_prefix(&prefix))
+            {
+                return v.parse().unwrap();
+            }
+        }
+    }
+
+    /// Wait until the process `pid` (started at `start`) has finished exiting; how long it took,
+    /// or `None` after `limit`.
+    fn time_to_end(pid: i32, start: (u64, u64), limit: Duration) -> Option<Duration> {
+        let t = Instant::now();
+        let k = Proc {
+            pid,
+            ppid: 0,
+            pgid: 0,
+            uid: 0,
+            zombie: false,
+            start,
+        };
+        while !has_finished_exiting(&k, proc_info(pid)) {
+            if t.elapsed() > limit {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Some(t.elapsed())
+    }
+
+    /// The worker half of the dispatcher tests below (inert unless `KS1D_WORKER` is set): the
+    /// worker's own log set-up, a stand-in server (`sleep`) in its group, a socket of its own, the
+    /// guard as under a dispatcher, the command reader when `KS1D_WORKER=reader`, and a thread that
+    /// logs all along, as a prover does. The main thread "proves" for 30 s, then exits 3.
+    #[test]
+    fn ks1d_worker_stand_in() {
+        let Ok(mode) = std::env::var("KS1D_WORKER") else {
+            return;
+        };
+        crate::init_logging();
+        let socket = PathBuf::from(std::env::var("KS1D_SOCKET").unwrap());
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        set_own_socket_of(Some(socket), &std::env::var("KS1D_PREFIX").unwrap());
+        let server = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        println!("server-pid={}", server.id());
+        use std::io::Write;
+        std::io::stdout().flush().unwrap();
+        start_guard(true);
+        let _commands = (mode == "reader").then(crate::spawn_command_reader);
+        std::thread::spawn(|| loop {
+            tracing::info!("proving");
+            std::thread::sleep(Duration::from_millis(20));
+        });
+        std::thread::sleep(Duration::from_secs(30));
+        std::process::exit(3);
+    }
+
+    /// The dispatcher half (inert unless `KS1D_DISPATCHER` is set): starts the worker stand-in in a
+    /// process group of its own with its stdin, stdout and stderr piped as the dispatcher does
+    /// (stderr is never read, and goes with this process), says the two pids, then by mode:
+    /// `kill`: waits to be SIGKILLed; `eof`: closes the worker's stdin and stays alive, then says
+    /// how the worker exited; `term`: SIGTERMs the worker's group (as `shutdown_all`) and says how
+    /// it exited.
+    #[test]
+    fn ks1d_dispatcher_stand_in() {
+        let Ok(mode) = std::env::var("KS1D_DISPATCHER") else {
+            return;
+        };
+        use std::io::Write;
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let worker_mode = if mode == "eof" { "reader" } else { "guard" };
+        let mut child = this_test("macos_procs::tests::ks1d_worker_stand_in")
+            .env("KS1D_WORKER", worker_mode)
+            .env_remove("KS1D_DISPATCHER")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let server = read_value(&mut out, "server-pid");
+        // Past the guard's start and the reader's.
+        std::thread::sleep(Duration::from_millis(300));
+        println!("worker={}", child.id());
+        println!("server={server}");
+        std::io::stdout().flush().unwrap();
+        match mode.as_str() {
+            "eof" => drop(child.stdin.take()),
+            "term" => {
+                // SAFETY: a signal to the group this process just started.
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGTERM) };
+            }
+            // `kill`: this process is SIGKILLed while it waits.
+            _ => {}
+        }
+        let status = child.wait().unwrap();
+        println!("code={}", status.code().unwrap_or(-1));
+        println!("signal={}", status.signal().unwrap_or(0));
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+    }
+
+    /// One dispatcher test: start the dispatcher stand-in in `mode`, read the worker and server
+    /// pids, act (`kill`: SIGKILL the dispatcher), then check that the worker and its server end
+    /// within 5 s and that the server's socket goes. Returns the dispatcher's later output lines.
+    fn dispatcher_case(mode: &str) -> (Duration, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("ks1d.sock");
+        let prefix = format!("sp1-gpu-server-ks1dtest-{}", std::process::id());
+        let mut dispatcher = this_test("macos_procs::tests::ks1d_dispatcher_stand_in")
+            .env("KS1D_DISPATCHER", mode)
+            .env("KS1D_SOCKET", &socket)
+            .env("KS1D_PREFIX", &prefix)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(dispatcher.stdout.take().unwrap());
+        let worker = read_value(&mut out, "worker") as i32;
+        let server = read_value(&mut out, "server") as i32;
+        let (worker_start, server_start) = (
+            proc_info(worker).unwrap().start,
+            proc_info(server).unwrap().start,
+        );
+        assert!(socket.exists());
+        if mode == "kill" {
+            dispatcher.kill().unwrap();
+        }
+        let t = Instant::now();
+        let worker_gone = time_to_end(worker, worker_start, Duration::from_secs(5));
+        let server_gone = time_to_end(server, server_start, Duration::from_secs(5));
+        let took = t.elapsed();
+        // Clean up whatever is left before asserting.
+        // SAFETY: plain signals to this test's own stand-ins.
+        unsafe {
+            if worker_gone.is_none() {
+                libc::kill(-worker, libc::SIGKILL);
+            }
+            if server_gone.is_none() {
+                libc::kill(server, libc::SIGKILL);
+            }
+        }
+        let mut rest = Vec::new();
+        if mode != "kill" {
+            use std::io::BufRead;
+            rest = out.lines().map_while(Result::ok).collect();
+        }
+        let _ = dispatcher.kill();
+        let _ = dispatcher.wait();
+        assert!(worker_gone.is_some(), "{mode}: the worker outlived 5 s");
+        assert!(server_gone.is_some(), "{mode}: the server outlived 5 s");
+        assert!(!socket.exists(), "{mode}: the server's socket was left");
+        (took, rest)
+    }
+
+    /// U4: the dispatcher SIGKILLed while the worker proves and logs, with its stderr then a pipe
+    /// nobody reads. The guard ends the server and the worker within a few polls, not when the
+    /// "proof" ends (30 s), and removes the socket.
+    #[test]
+    fn a_killed_dispatchers_worker_ends_its_server_at_once() {
+        let (took, _) = dispatcher_case("kill");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    /// EOF on the command pipe while the dispatcher lives: the reader ends the worker at once,
+    /// mid-"proof", with status 1.
+    #[test]
+    fn eof_on_stdin_ends_the_worker_and_its_server_at_once() {
+        let (_, rest) = dispatcher_case("eof");
+        assert!(rest.iter().any(|l| l.contains("code=1")), "{rest:?}");
+    }
+
+    /// SIGTERM to the group (the dispatcher's `shutdown_all`): the server is ended, its socket
+    /// removed, and the worker still ends by SIGTERM.
+    #[test]
+    fn sigterm_ends_the_worker_by_sigterm_and_removes_the_socket() {
+        let (_, rest) = dispatcher_case("term");
+        assert!(rest.iter().any(|l| l.contains("signal=15")), "{rest:?}");
+    }
+
+    /// Child half of [`the_workers_log_survives_a_dead_stderr`]: logs from a thread with stderr a
+    /// pipe whose reader is gone, with the worker's set-up (`KS1D_LOG=worker`) or the default
+    /// `fmt()` (`default`), and says whether the thread panicked.
+    #[test]
+    fn ks1d_log_child() {
+        let Ok(mode) = std::env::var("KS1D_LOG") else {
+            return;
+        };
+        if mode == "worker" {
+            crate::init_logging();
+        } else {
+            tracing_subscriber::fmt()
+                .with_writer(std::io::stderr)
+                .init();
+        }
+        let panicked = std::thread::spawn(|| tracing::error!("the dispatcher is gone"))
+            .join()
+            .is_err();
+        println!("panicked={}", i32::from(panicked));
+    }
+
+    /// The root cause of U4, in small: with `tracing_subscriber`'s default `log_internal_errors`, a
+    /// line that cannot be written to a dead stderr panics the thread that logged it (it reports
+    /// the failure with `eprintln!`, which panics); the worker's own set-up does not.
+    #[test]
+    fn the_workers_log_survives_a_dead_stderr() {
+        for (mode, expect) in [("default", 1), ("worker", 0)] {
+            let mut child = this_test("macos_procs::tests::ks1d_log_child")
+                .env("KS1D_LOG", mode)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            // Nobody reads its stderr any more.
+            drop(child.stderr.take());
+            let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+            assert_eq!(read_value(&mut out, "panicked"), expect, "{mode}");
+            let _ = child.wait();
+        }
+    }
+
+    /// Stand-in for an orphaned worker (inert unless `KS1D_ORPHAN` names a file): leads a process
+    /// group of its own, as the dispatcher's workers do, starts a stand-in server in it, writes
+    /// the server's pid to the file, and sleeps.
+    #[test]
+    fn ks1d_orphan_child() {
+        let Some(out) = std::env::var_os("KS1D_ORPHAN") else {
+            return;
+        };
+        // SAFETY: no preconditions.
+        unsafe { libc::setpgid(0, 0) };
+        let server = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        std::fs::write(out, server.id().to_string()).unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+        std::process::exit(3);
+    }
+
+    /// The start-up reaper (KS1D-WRK): an orphaned worker of this install (a copy of this binary
+    /// started the same way) is SIGKILLed with its group; the same executable under a live parent,
+    /// or started with other arguments, is left alone.
+    #[test]
+    fn an_orphaned_worker_of_this_install_is_reaped_with_its_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("zkminer-prove-sp1-ks1dtest");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let exe = exe.canonicalize().unwrap();
+        let name = "macos_procs::tests::ks1d_orphan_child";
+        let orphan = |file: &Path, extra: &str| -> (i32, i32) {
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!(
+                    "\"$0\" --exact {name} {extra} >/dev/null 2>&1 & echo $!"
+                ))
+                .arg(&exe)
+                .env("KS1D_ORPHAN", file)
+                .output()
+                .unwrap();
+            let pid: i32 = String::from_utf8(out.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while proc_info(pid).map(|p| (p.ppid, p.pgid)) != Some((LAUNCHD, pid)) || !file.exists()
+            {
+                assert!(Instant::now() < deadline, "the orphan never started");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let server = std::fs::read_to_string(file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            (pid, server)
+        };
+        // `"$0" --exact <name>`: three arguments, as the reaper is told below.
+        let (worker, server) = orphan(&dir.path().join("a"), "");
+        let (other_args, other_server) = orphan(&dir.path().join("b"), "--nocapture");
+        let mut owned = std::process::Command::new(&exe)
+            .args(["--exact", name])
+            .env("KS1D_ORPHAN", dir.path().join("c"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !dir.path().join("c").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the owned stand-in never started"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let starts: Vec<(u64, u64)> = [worker, server]
+            .iter()
+            .map(|&p| proc_info(p).unwrap().start)
+            .collect();
+        let killed = reap_orphaned_workers_of(&exe, 3, Duration::from_secs(10));
+        let mut pids: Vec<i32> = killed.iter().map(|p| p.pid).collect();
+        pids.sort();
+        let mut expected = vec![worker, server];
+        expected.sort();
+        let spared = |pid: i32| proc_info(pid).is_some_and(|p| !p.zombie);
+        let (a, b, c) = (
+            spared(other_args),
+            spared(other_server),
+            owned.try_wait().unwrap().is_none(),
+        );
+        // Clean up before asserting.
+        // SAFETY: plain signals to this test's own stand-ins.
+        unsafe {
+            libc::kill(-other_args, libc::SIGKILL);
+            libc::kill(-(owned.id() as i32), libc::SIGKILL);
+        }
+        let _ = owned.kill();
+        let _ = owned.wait();
+        assert_eq!(pids, expected, "the orphan and its server");
+        assert!(time_to_end(worker, starts[0], Duration::from_secs(5)).is_some());
+        assert!(time_to_end(server, starts[1], Duration::from_secs(5)).is_some());
+        assert!(
+            a && b,
+            "the orphan started with other arguments was touched"
+        );
+        assert!(c, "the worker with a live parent was touched");
     }
 
     const MIB: usize = 1 << 20;
