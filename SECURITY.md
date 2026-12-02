@@ -765,7 +765,8 @@ AppContainer without capabilities has no outbound connection and no loopback: th
 create a socket, but its `connect` fails (`WSAEACCES`). The connector hands it connected sockets
 with `WSADuplicateSocketW` over named pipes the miner created, in place of `SCM_RIGHTS` over a
 Unix socket pair. There is no socket-option filter: a handed socket is connected already and
-cannot be connected elsewhere, and Windows drops IPv4 source-routed packets by default. See
+cannot be connected elsewhere, but the broker can still set options on it (`IP_OPTIONS` among
+them), which the Linux filter refuses. That is a weaker point of the Windows broker. See
 [docs/witness-construction-jobs.md](docs/witness-construction-jobs.md) §10.5 for the whole mapping
 and what is weaker.
 

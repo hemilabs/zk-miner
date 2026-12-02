@@ -386,8 +386,8 @@ enum WitnessCommand {
         /// Refuse a directory that is not a mount point.
         #[arg(long)]
         require_dedicated_mount: bool,
-        /// Accept a filesystem other than ext4, xfs, btrfs, zfs or f2fs (never tmpfs). Windows: the
-        /// store is on a local NTFS or ReFS volume only, whatever this says.
+        /// Accept a filesystem other than ext4, xfs, btrfs, zfs or f2fs (never tmpfs); on Windows,
+        /// other than NTFS or ReFS.
         #[arg(long)]
         allow_any_filesystem: bool,
     },

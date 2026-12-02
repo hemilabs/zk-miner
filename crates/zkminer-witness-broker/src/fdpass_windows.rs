@@ -445,9 +445,13 @@ pub fn is_section(h: RawHandle) -> io::Result<bool> {
     if status < 0 {
         return Err(io::Error::other(format!("NtQueryObject: NTSTATUS {status:#x}")));
     }
-    // SAFETY: on success the buffer starts with the type's name, which points into the buffer.
+    // SAFETY: on success the buffer starts with the type's name, which points into the buffer (a
+    // null pointer, which the kernel does not return, is read as no name).
     let name = unsafe {
         let u = &*(buf.as_ptr() as *const UnicodeString);
+        if u.buffer.is_null() {
+            return Ok(false);
+        }
         std::slice::from_raw_parts(u.buffer, usize::from(u.length) / 2)
     };
     Ok(String::from_utf16_lossy(name) == "Section")

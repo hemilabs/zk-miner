@@ -439,7 +439,7 @@ impl HeadroomView {
 pub struct CapLimitView {
     /// Which share: `"program"`, `"submitter"` or `"stake"`.
     pub share: &'static str,
-    /// Wei held against it here now.
+    /// Wei counted against it here now: locks held, and room reserved for waiting witness jobs.
     pub held: u128,
     /// Wei the refused job would add.
     pub required: u128,

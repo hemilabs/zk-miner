@@ -26,7 +26,10 @@
 //! tick; a witness job only at its next retry, so without this it lost every such race while the
 //! same submitter had inline jobs open). A reservation lasts [`RESERVATION_TTL`] unless renewed, and
 //! counts only against claims that decide after it: a witness job holding one counts the older
-//! reservations only, so two of them waiting at once never hold each other off.
+//! reservations only, so two of them waiting at once never hold each other off. One job holds room
+//! for at most [`MAX_RESERVATION_HOLD`] at a stretch, then may not reserve for
+//! [`RESERVATION_COOL_OFF`]: a lock that keeps the share full for days must not keep every other
+//! claim out with it.
 //!
 //! A job leaves the count only once its lock is settled (fulfilled, released, slashed, or no longer
 //! ours). Not once it is proven: a proof whose fulfil cannot be sent still loses the whole lock. Nor
@@ -349,6 +352,20 @@ pub(crate) fn decide_with(
     held: &HashMap<B256, Exposure>,
     lock_at: &HashMap<B256, u64>,
 ) -> CapVerdict {
+    decide_with_reserved(jid, job, caps, held, lock_at, 0)
+}
+
+/// [`decide_with`], where `reserved` of what `held` counts is reservations: room kept for claims not
+/// made yet, so never in the chain's figure (with a reading of no known block too, where the held
+/// jobs' part of the figure cannot be told).
+fn decide_with_reserved(
+    jid: B256,
+    job: &Exposure,
+    caps: Caps,
+    held: &HashMap<B256, Exposure>,
+    lock_at: &HashMap<B256, u64>,
+    reserved: u128,
+) -> CapVerdict {
     let required = job.collateral;
     let others = || held.iter().filter(|(j, _)| **j != jid).map(|(_, e)| e);
     let sum = |it: &mut dyn Iterator<Item = &Exposure>| {
@@ -382,7 +399,7 @@ pub(crate) fn decide_with(
             Some(ChainLocked {
                 locked,
                 read_block: None,
-            }) => here.max(locked),
+            }) => here.saturating_sub(reserved).max(locked).saturating_add(reserved),
             Some(ChainLocked {
                 locked,
                 read_block: Some(read),
@@ -418,6 +435,8 @@ struct Registry {
     reserved: HashMap<B256, Reservation>,
     /// The order reservations were made in (a renewal keeps its place).
     next_seq: u64,
+    /// Jobs that held room for [`MAX_RESERVATION_HOLD`], and until when they may not reserve again.
+    cooling: HashMap<B256, Instant>,
 }
 
 /// Room kept for a job that waits to claim: what its claim would lock, its place in line, and when
@@ -427,12 +446,22 @@ struct Reservation {
     exposure: Exposure,
     seq: u64,
     until: Instant,
+    /// When this stretch of reservations began (a renewal keeps it).
+    since: Instant,
 }
 
 /// How long a reservation lasts unless its job renews it (each retry of a job still waiting does):
 /// a few of the witness path's cap-wait retries, so one job that stops waiting (claimed by another
 /// prover, cancelled, no longer served) holds no room for long.
 pub(crate) const RESERVATION_TTL: Duration = Duration::from_secs(60);
+
+/// The longest one job holds room at a stretch: long enough for the locks in a share to settle in the
+/// usual run of things (minutes), short of keeping every other claim out while a lock of days does.
+pub(crate) const MAX_RESERVATION_HOLD: Duration = Duration::from_secs(15 * 60);
+
+/// After [`MAX_RESERVATION_HOLD`], how long the job waits as any job does (no reservation) before it
+/// may reserve again.
+pub(crate) const RESERVATION_COOL_OFF: Duration = Duration::from_secs(15 * 60);
 
 impl Registry {
     /// What `jid`'s decision counts as held at `now`: the jobs held here, and the reservations of
@@ -459,7 +488,13 @@ impl Registry {
     }
 
     fn decide(&self, jid: B256, job: &Exposure, caps: Caps, now: Instant) -> CapVerdict {
-        decide_with(jid, job, caps, &self.counted(jid, now), &self.lock_at)
+        let counted = self.counted(jid, now);
+        // What reservations add to `counted` (none of them is on chain, whatever the chain says).
+        let reserved = counted
+            .iter()
+            .filter(|(j, _)| !self.held.contains_key(*j))
+            .fold(0u128, |s, (_, e)| s.saturating_add(e.collateral));
+        decide_with_reserved(jid, job, caps, &counted, &self.lock_at, reserved)
     }
 }
 
@@ -496,22 +531,43 @@ pub(crate) fn admit(jid: B256, job: Exposure, caps: Caps) -> CapVerdict {
 /// Keeps room for `jid`, which is ready to claim but finds the room its claim needs taken by the
 /// locks held here: until [`RESERVATION_TTL`] from now, every claim deciding after it counts `job`
 /// as held. A job that reserved already renews its reservation and keeps its place in line.
-pub(crate) fn reserve(jid: B256, job: Exposure) {
-    reserve_at(jid, job, Instant::now());
+/// Whether it holds room now: `false` once it has held room for [`MAX_RESERVATION_HOLD`] (its
+/// reservation is then dropped, and it may not reserve for [`RESERVATION_COOL_OFF`]).
+pub(crate) fn reserve(jid: B256, job: Exposure) -> bool {
+    reserve_at(jid, job, Instant::now())
 }
 
-fn reserve_at(jid: B256, job: Exposure, now: Instant) {
+fn reserve_at(jid: B256, job: Exposure, now: Instant) -> bool {
     with_registry(|r| {
         r.reserved.retain(|_, v| v.until > now);
-        let seq = match r.reserved.get(&jid) {
-            Some(v) => v.seq,
+        r.cooling.retain(|_, until| *until > now);
+        if r.cooling.contains_key(&jid) {
+            return false;
+        }
+        let (seq, since) = match r.reserved.get(&jid) {
+            Some(v) => (v.seq, v.since),
             None => {
                 r.next_seq += 1;
-                r.next_seq
+                (r.next_seq, now)
             }
         };
-        r.reserved.insert(jid, Reservation { exposure: job, seq, until: now + RESERVATION_TTL });
-    });
+        if now.duration_since(since) >= MAX_RESERVATION_HOLD {
+            r.reserved.remove(&jid);
+            r.cooling.insert(jid, now + RESERVATION_COOL_OFF);
+            return false;
+        }
+        r.reserved.insert(jid, Reservation { exposure: job, seq, until: now + RESERVATION_TTL, since });
+        true
+    })
+}
+
+/// Keeps `jid`'s reservation, if it holds one, for another [`RESERVATION_TTL`]: the job still waits
+/// though nothing could look at it now (no card free for it to be simulated or claimed on).
+pub(crate) fn renew(jid: B256) {
+    let held = with_registry(|r| r.reserved.get(&jid).filter(|v| v.until > Instant::now()).map(|v| v.exposure));
+    if let Some(job) = held {
+        reserve(jid, job);
+    }
 }
 
 /// `jid` no longer waits for room (it was claimed, set aside, or is no longer served here).
@@ -1434,6 +1490,55 @@ mod tests {
         assert!(with_registry(|r| r.reserved.contains_key(&witness)));
         unreserve(witness);
         assert_eq!(check(inline, &lock, caps), CapVerdict::Admit);
+    }
+
+    /// One job holds room for at most `MAX_RESERVATION_HOLD` at a stretch, renewals included; then it
+    /// waits without for `RESERVATION_COOL_OFF`, and may reserve again after.
+    #[test]
+    fn a_reservation_is_held_for_a_bounded_stretch_then_cools_off() {
+        let _turn = registry_turn();
+        let (inline, witness) = (B256::repeat_byte(0xe1), B256::repeat_byte(0xe2));
+        let _cleared = Cleared::new(&[inline, witness]);
+        let caps = jc(Some(150 * HEMI));
+        let lock = job(1, 7, FLOOR);
+        let start = Instant::now();
+        // Renewed every 10 s: held all the way to the limit.
+        let mut t = Duration::ZERO;
+        while t < MAX_RESERVATION_HOLD {
+            assert!(reserve_at(witness, lock, start + t), "renewal at {t:?}");
+            t += Duration::from_secs(10);
+        }
+        // Past it: dropped, and the room is free for others at once.
+        assert!(!reserve_at(witness, lock, start + MAX_RESERVATION_HOLD));
+        assert_eq!(with_registry(|r| r.decide(inline, &lock, caps, start + MAX_RESERVATION_HOLD)), CapVerdict::Admit);
+        // Cooling off: no reservation, however often it asks.
+        let cool = start + MAX_RESERVATION_HOLD;
+        assert!(!reserve_at(witness, lock, cool + RESERVATION_COOL_OFF - Duration::from_secs(1)));
+        // Then a new stretch, at the back of the line.
+        assert!(reserve_at(witness, lock, cool + RESERVATION_COOL_OFF));
+        with_registry(|r| r.cooling.clear());
+    }
+
+    /// A chain figure of no known block cannot say which held jobs it includes, so the stake-wide sum
+    /// is the larger of the two; reservations are in neither, and go on top.
+    #[test]
+    fn a_reservation_counts_on_top_of_a_chain_figure_of_no_known_block() {
+        let _turn = registry_turn();
+        let (inline, witness) = (B256::repeat_byte(0xe3), B256::repeat_byte(0xe4));
+        let _cleared = Cleared::new(&[inline, witness]);
+        let caps = Caps {
+            job: None,
+            stake: Some(300 * HEMI),
+            chain: Some(ChainLocked { locked: 150 * HEMI, read_block: None }),
+        };
+        let other_submitter = job(2, 8, FLOOR);
+        assert_eq!(check(inline, &other_submitter, caps), CapVerdict::Admit);
+        reserve(witness, job(1, 7, FLOOR));
+        // 150 on chain + 100 reserved + 100 asked > 300 (before: max(100, 150) + 100 fit).
+        assert!(matches!(
+            check(inline, &other_submitter, caps),
+            CapVerdict::OverStake { held, .. } if held == 250 * HEMI
+        ));
     }
 
     /// A reservation counts toward the stake-wide sum as a claim not on chain yet: on top of a fresh

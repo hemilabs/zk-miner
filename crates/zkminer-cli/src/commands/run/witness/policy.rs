@@ -91,6 +91,13 @@ pub(crate) struct VerdictPlan {
 /// the store (an expired verdict still carries its count). `jitter` is a uniform draw in `[0, 1)`
 /// for the one jittered retry. While a verdict holds, the job is neither simulated nor claimed.
 pub(crate) fn verdict_plan(reason: SkipReason, prior_attempts: u8, jitter: f64) -> VerdictPlan {
+    // A deferral is no judgement of the job and takes no attempt: the count is shared by every
+    // reason, and the backoff reasons end at a number of attempts (a job waiting minutes for
+    // collateral room, looked at every 10 s, otherwise used them all up and the next transient
+    // refusal set it aside for days).
+    if matches!(reason.verdict().retry, Retry::Deferred) {
+        return VerdictPlan { attempts: prior_attempts, ttl_secs: VERDICT_DEFERRED_TTL_SECS, final_verdict: false };
+    }
     let attempts = prior_attempts.saturating_add(1);
     let final_plan = VerdictPlan { attempts, ttl_secs: VERDICT_FINAL_TTL_SECS, final_verdict: true };
     match reason.verdict().retry {
@@ -765,6 +772,9 @@ mod tests {
         assert_eq!((h.ttl_secs, h.final_verdict), (VERDICT_HOST_CHANGE_TTL_SECS, false));
         let d = verdict_plan(NotAdmitted, 0, 0.0);
         assert_eq!((d.ttl_secs, d.final_verdict), (VERDICT_DEFERRED_TTL_SECS, false));
+        // A deferral takes no attempt from the backoff reasons' count.
+        assert_eq!(verdict_plan(NotAdmitted, 5, 0.0).attempts, 5);
+        assert!(!verdict_plan(ProveResources, verdict_plan(NotAdmitted, 6, 0.0).attempts, 0.0).final_verdict);
         // Attempts saturate.
         assert_eq!(verdict_plan(HostInternal, u8::MAX, 0.0).attempts, u8::MAX);
     }
