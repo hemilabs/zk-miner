@@ -17,10 +17,12 @@
 //! - the process is this user's and not a zombie;
 //! - its parent is launchd (pid 1): a Mac has no subreaper, so this is what "orphaned" means. A
 //!   process with a live parent (a running miner's worker, its server) is never touched;
-//! - its executable lies in one of this install's directories ([`install_dirs`]: where this miner
-//!   looks for its workers, and `~/.sp1/bin`, where the worker installs and runs the server),
-//!   compared after resolving links. A miner of another install, and anything run from elsewhere,
-//!   is not this one's;
+//! - its executable lies in one of this install's directories ([`install_dirs`]: exactly where this
+//!   miner looks for its workers, `discovery::discover_workers`'s directories, and `~/.sp1/bin`,
+//!   where the worker installs and runs the server), compared after resolving links. A miner of
+//!   another install, and anything run from elsewhere, is not this one's. Not `$PATH` (discovery's
+//!   last resort; far too broad to end processes in), and since KS1F not this executable's
+//!   `provers/` either: discovery never starts a worker from there, so no earlier miner left one;
 //! - a worker, as the worker's own reaper requires (`is_orphaned_worker`): it leads its own process
 //!   group (the dispatcher spawns every worker with `process_group(0)`) and was started with no
 //!   argument (its name alone, as the dispatcher starts it). A `--benchmark` or other run by hand is
@@ -131,9 +133,9 @@ pub fn victims(sel: &Proc, procs: &[Proc], uid: u32) -> Vec<Proc> {
 }
 
 /// Where this install's SP1 worker and server live, resolved and without duplicates: the
-/// directories this miner looks for its workers in (`search_dirs` from the config,
-/// `~/.zkminer/provers`, this executable's directory and its `provers/`, the directory of a
-/// configured SP1 binary), and `~/.sp1/bin`. Only the ones that exist.
+/// directories this miner looks for its workers in, as `discovery::discover_workers` does
+/// (`search_dirs` from the config, `~/.zkminer/provers`, this executable's directory, the directory
+/// of a configured SP1 binary), and `~/.sp1/bin`. Only the ones that exist.
 pub fn install_dirs(search_dirs: &[PathBuf], explicit_sp1: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = search_dirs.to_vec();
     if let Some(home) = dirs::home_dir() {
@@ -145,7 +147,6 @@ pub fn install_dirs(search_dirs: &[PathBuf], explicit_sp1: Option<&Path>) -> Vec
         .and_then(|e| e.canonicalize().ok())
         .and_then(|e| e.parent().map(Path::to_path_buf))
     {
-        dirs.push(exe_dir.join("provers"));
         dirs.push(exe_dir);
     }
     if let Some(parent) = explicit_sp1.and_then(Path::parent) {
@@ -620,6 +621,33 @@ mod tests {
             .iter()
             .all(|d| d.is_dir() && d.canonicalize().unwrap() == *d));
         assert!(!ds.iter().any(|d| d.ends_with("missing")));
+    }
+
+    /// KS1F: the directories are discovery's (and `~/.sp1/bin`), nothing more: this executable's
+    /// own directory is one, its `provers/` is not (discovery never starts a worker from there).
+    #[test]
+    fn the_install_dirs_are_where_discovery_looks_and_no_more() {
+        let exe_dir = std::env::current_exe()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let ds = install_dirs(&[], None);
+        assert!(ds.contains(&exe_dir), "{ds:?}");
+        let home = dirs::home_dir().and_then(|h| h.canonicalize().ok());
+        for d in &ds {
+            let ok = *d == exe_dir
+                || home.as_ref().is_some_and(|h| {
+                    *d == h.join(".zkminer").join("provers") || *d == h.join(".sp1").join("bin")
+                });
+            assert!(
+                ok,
+                "{} is not one of discovery's directories or ~/.sp1/bin",
+                d.display()
+            );
+        }
     }
 
     // ---- Stand-in processes, as in the worker's KS1D-WRK tests ----

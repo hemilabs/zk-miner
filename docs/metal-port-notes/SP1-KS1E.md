@@ -95,6 +95,10 @@ zkminer left" to the start-up display.
 
   These are where this miner looks for its workers, plus the server's home; only the ones that exist
   count, resolved, with duplicates removed.
+
+  **KS1F:** narrowed by one. "This zkminer's `provers/`" was more than the rule stated here:
+  discovery (`discover_workers`) never starts a worker from there, so no earlier miner can have left
+  one. The set is now discovery's directories exactly, plus `~/.sp1/bin` (`SP1-KS1F.md`, item 4).
 - For a worker, two more conditions, the worker's own reaper criteria (`is_orphaned_worker`,
   KS1D-WRK). It leads its own process group (the dispatcher spawns every worker with
   `process_group(0)`). It was started with no argument, its name alone, as the dispatcher starts
