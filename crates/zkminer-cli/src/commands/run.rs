@@ -6056,6 +6056,7 @@ pub async fn run(
                         Some(w) if w.drives_lock(jid) => {
                             let w2 = w.clone();
                             await_claim_settled(&c, &jr, jid, claim_settle_wait, move || w2.drives_lock(jid)).await
+                                != Some(false)
                         }
                         Some(_) => ownership_now(&c, jid).await != Some(false),
                     };
@@ -8177,6 +8178,21 @@ async fn miner_brain(
     let mut witness_held: std::collections::HashSet<B256> = std::collections::HashSet::new();
     if let Some(w) = &witness_rt {
         w.attach_brain(witness_held_tx, done_tx.clone());
+        // Reserved room renewed every 15 s besides each tick: a tick can stall for minutes (a
+        // recovery pass runs inline), and a reservation lapses a minute after its last renewal.
+        let (w, st) = (w.clone(), state.clone());
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(15));
+            loop {
+                every.tick().await;
+                let (open, predicate) = {
+                    let s = st.read().await;
+                    let open: std::collections::HashSet<B256> = s.open_jobs.iter().map(|j| j.info.job_id).collect();
+                    (open, s.runtime_settings.claim_predicate_jobs)
+                };
+                collateral::renew_waiting(|jid, submitter| open.contains(&jid) && w.keeps_room(submitter, predicate));
+            }
+        });
     } else {
         drop(witness_held_tx);
     }
@@ -9947,6 +9963,8 @@ async fn miner_brain(
         // "Capped" line: free collateral can fund a claim the cap still holds back).
         let mut cap_limit: Option<zkminer_tui::state::CapLimitView> = None;
         let mut cap_refused = 0usize;
+        // Of those, the ones refused only for room reserved for waiting jobs.
+        let mut kept_refused = 0usize;
         let mut collateral_blocked_count: usize = 0;
 
         // Claimable candidates collected this tick: (job, snapshot, required_collateral).
@@ -11268,6 +11286,9 @@ async fn miner_brain(
                     };
                     if declines.note(jid, why) {
                         cap_refused += 1;
+                        if collateral::refused_only_for_reservations(jid, &exposure, collateral_caps) {
+                            kept_refused += 1;
+                        }
                     }
                     if cap_limit.is_none() {
                         cap_limit = Some(zkminer_tui::state::CapLimitView {
@@ -11782,6 +11803,9 @@ async fn miner_brain(
                     };
                     if declines.note(jid, why) {
                         cap_refused += 1;
+                        if collateral::refused_only_for_reservations(jid, &exposure, collateral_caps) {
+                            kept_refused += 1;
+                        }
                     }
                     if cap_limit.is_none() {
                         cap_limit = Some(zkminer_tui::state::CapLimitView {
@@ -12058,6 +12082,8 @@ async fn miner_brain(
             &state,
             cap_limit.map(|mut c| {
                 c.jobs = cap_refused;
+                // "Room kept for witness" only when every one of them is held back for that alone.
+                c.kept_for_waiting = cap_refused > 0 && kept_refused == cap_refused;
                 c
             }),
         )
@@ -17881,11 +17907,6 @@ fn lock_seen(journal: &SharedJournal, job_id: B256) -> zkminer_chain::jobs::Lock
 /// for the claim's whole ladder instead.
 const ABANDON_CLAIM_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Whether `job_id`'s record shows this prover holding it now (one read; `false` if unreadable).
-async fn is_ours_now(client: &ChainClient, job_id: B256) -> bool {
-    ownership_now(client, job_id).await == Some(true)
-}
-
 /// Whether `job_id`'s record shows this prover holding it now: `None` when it cannot be read.
 async fn ownership_now(client: &ChainClient, job_id: B256) -> Option<bool> {
     client.read_job_record(job_id, None).await.ok().map(|(rec, _)| rec.prover == client.address)
@@ -17893,23 +17914,27 @@ async fn ownership_now(client: &ChainClient, job_id: B256) -> Option<bool> {
 
 /// Waits until `job_id`'s record shows this prover holding it, or it is no longer Open (another
 /// prover's, cancelled), or its journal entry is gone or `in_flight` says no claim is being sent any
-/// more (the claim's task gave it up), or `budget` has passed: whether it is ours.
+/// more (the claim's task gave it up), or `budget` has passed: whether it is ours, `None` when no
+/// read succeeded (the caller keeps the job's verdict then).
 async fn await_claim_settled(
     client: &ChainClient,
     journal: &SharedJournal,
     job_id: B256,
     budget: std::time::Duration,
     in_flight: impl Fn() -> bool,
-) -> bool {
+) -> Option<bool> {
     let until = tokio::time::Instant::now() + budget;
+    // Whether any read succeeded: a wait that read nothing does not know (`None`).
+    let mut read = false;
     loop {
         if !journal_has(journal, job_id) {
-            return false;
+            return Some(false);
         }
         if !in_flight() {
-            return is_ours_now(client, job_id).await;
+            return ownership_now(client, job_id).await;
         }
         if let Ok((rec, _)) = client.read_job_record(job_id, None).await {
+            read = true;
             if rec.prover == client.address {
                 // Ours: the claim's task still has its post-claim steps (it records the lock in the
                 // journal); a release before they end would have its entry re-created after it.
@@ -17917,14 +17942,14 @@ async fn await_claim_settled(
                 while in_flight() && tokio::time::Instant::now() < until {
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
-                return true;
+                return Some(true);
             }
             if rec.status != zkminer_chain::jobs::JOB_STATUS_OPEN {
-                return false;
+                return Some(false);
             }
         }
         if tokio::time::Instant::now() >= until {
-            return false;
+            return read.then_some(false);
         }
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     }

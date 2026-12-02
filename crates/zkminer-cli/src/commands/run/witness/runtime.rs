@@ -2277,6 +2277,12 @@ impl WitnessRuntime {
             // Every gate that judges the job passed: only the room its collateral needs is missing.
             // It keeps that room (the caller reserves it) rather than taking card, disk or RAM now.
             if let Some(why) = cap_wait {
+                // A job no card could take (every risc0 card quarantined for witness proofs) keeps
+                // no room: the lock would refuse it anyway.
+                let slots: Vec<String> = run::current_risc0_cards(&self.state, true).await.into_iter().map(|c| c.slot).collect();
+                if !slots.is_empty() && self.quarantined(&slots).await.len() == slots.len() {
+                    return Err((SkipReason::NotAdmitted, "every risc0 card is quarantined for witness proofs (post-lock failures)".into()));
+                }
                 return Ok(Err(CapWait { exposure, caps, why }));
             }
             // Prove resources: segment disk (reserved now, for this job, against every other proof
@@ -2892,7 +2898,6 @@ impl WitnessRuntime {
         .unwrap_or((0, 0))
     }
 
-    /// The caller's post-lock failures as last read here (`None` when not read yet).
     /// Whether this host still means to claim a witness job of `caller` (so its reserved room is
     /// kept): the caller is admitted, under the post-lock failure limit, and serving is on. A hold of
     /// the operator's (claims held, paused) keeps it: that is for the moment.
@@ -2903,6 +2908,7 @@ impl WitnessRuntime {
             && self.caller_post_lock_failures(caller).is_none_or(|n| n < POST_LOCK_CALLER_LIMIT)
     }
 
+    /// The caller's post-lock failures as last read here (`None` when not read yet).
     fn caller_post_lock_failures(&self, caller: Address) -> Option<u8> {
         let now = now_unix();
         lock(&self.post_lock_callers).get(&caller).map(|(n, t)| tally_count(*n, *t, now))
