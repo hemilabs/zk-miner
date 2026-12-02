@@ -5935,15 +5935,17 @@ pub async fn run(
         let mut stash_frontier_synced = false;
         let mut releasing: Vec<(B256, tokio::task::JoinHandle<()>)> = Vec::new();
         // How long a claim not confirmed may wait to land (`await_claim_settled`): within the
-        // release join's budget below, with time left for its release to go out.
-        let claim_settle_wait = ABANDON_CLAIM_SETTLE_WAIT.min(
-            if supervised || SUPERVISED_STOP.load(std::sync::atomic::Ordering::SeqCst) {
-                RELEASE_JOIN_BUDGET
-            } else {
-                INTERACTIVE_RELEASE_JOIN_BUDGET
-            }
-            .saturating_sub(std::time::Duration::from_secs(15)),
-        );
+        // release join's budget below, with time left for its release to go out. Under a
+        // supervised stop that is short; an interactive one has room for the claim's whole ladder
+        // (its task lets go when the ladder ends, which ends the wait) and its release ladder
+        // after.
+        let claim_settle_wait = if supervised || SUPERVISED_STOP.load(std::sync::atomic::Ordering::SeqCst) {
+            ABANDON_CLAIM_SETTLE_WAIT.min(RELEASE_JOIN_BUDGET.saturating_sub(std::time::Duration::from_secs(15)))
+        } else {
+            INTERACTIVE_RELEASE_JOIN_BUDGET.saturating_sub(std::time::Duration::from_secs(
+                zkminer_chain::jobs::RELEASE_LADDER_SECS + 60,
+            ))
+        };
         // Past their RECORDED deadline — but that record can be stale (a lock kept through a pause
         // has an effective deadline moved out by the pause). Re-checked below, after the live ones.
         let mut past_recorded: Vec<B256> = Vec::new();
@@ -11876,6 +11878,14 @@ async fn miner_brain(
                 .unwrap_or(1)
                 .max(1);
             let slots_wanted = max_concurrent.min(detected);
+            // No job held back by collateral this pass: a "short" verdict of an earlier one no
+            // longer holds (it would show a stale remedy, and push the cap's lines off the panel).
+            if cheapest_collateral_block.is_none() {
+                let stale = state.read().await.collateral_headroom.as_ref().is_some_and(|h| h.is_starved());
+                if stale {
+                    state.write().await.collateral_headroom = None;
+                }
+            }
             if let Some(per_claim) = cheapest_collateral_block {
                 let h = zkminer_chain::staking::collateral_headroom(
                     // Net out this tick's own reservations so `available` and `funded`
@@ -17520,8 +17530,9 @@ fn lock_seen(journal: &SharedJournal, job_id: B256) -> zkminer_chain::jobs::Lock
         })
 }
 
-/// How long an abandon waits for a claim sent but not confirmed to land before releasing it (a claim
-/// ladder's first attempts; the release join's budget bounds it further).
+/// How long an abandon under a supervised stop waits for a claim sent but not confirmed to land
+/// before releasing it (the release join's 45 s budget bounds it further). An interactive stop waits
+/// for the claim's whole ladder instead.
 const ABANDON_CLAIM_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Whether `job_id`'s record shows this prover holding it now (one read; `false` if unreadable).

@@ -40,10 +40,11 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// A named pipe's descriptor: SYSTEM and its owner (this user) every right, nobody else (the
 /// default also lets Everyone read, so any process of the box could connect before this process's
-/// own client and fail the pair), and a Medium label refusing read and write up, so no Low process
-/// of the user (a GPU worker) can connect either. The sandboxed ends are handed over as handles,
-/// never opened by name.
-pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;OW)S:(ML;;NWNR;;;ME)";
+/// own client and fail the pair), and a Medium label refusing read, write and execute up, so no Low
+/// process of the user (a GPU worker) can connect either (execute too: an open asking only
+/// `FILE_EXECUTE` passes a label that refuses read and write, and takes the pipe's one instance).
+/// The sandboxed ends are handed over as handles, never opened by name.
+pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;OW)S:(ML;;NWNRNX;;;ME)";
 
 /// [`PIPE_SDDL`] as creation attributes for `CreateNamedPipeW` (valid while this lives).
 pub struct PipeSecurity {

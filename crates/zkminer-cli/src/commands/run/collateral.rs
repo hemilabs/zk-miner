@@ -463,7 +463,24 @@ struct Registry {
     /// behind other simulations) resumes its place, and a next job of the same submitter its
     /// stretch, rather than starting a new one; once dropped, a stretch that did not end in a claim
     /// costs its submitter a cool-off as long as it held room ([`Registry::purge`]).
-    stretch: HashMap<Address, (B256, u64, Instant, Instant)>,
+    stretch: HashMap<Address, Stretch>,
+    /// The jobs admitted from a stretch whose claim has not landed yet, and the `since` of that
+    /// stretch: [`claimed`] ends it whichever job of the submitter holds it by then.
+    pending: HashMap<B256, (Address, Instant)>,
+}
+
+/// A submitter's stretch of reservations ([`Registry::stretch`]).
+#[derive(Debug, Clone, Copy)]
+struct Stretch {
+    /// The job whose reservation runs in it now (or last did), and its place in line.
+    holder: B256,
+    seq: u64,
+    /// When it began.
+    since: Instant,
+    /// Until when its last reservation ran: what its cool-off is reckoned from.
+    last: Instant,
+    /// Until when it is kept besides (a claim admitted from it, landing): not hold time.
+    keep: Instant,
 }
 
 /// Which shares' room a reservation waits for: every cap that refuses its job for as long as other
@@ -593,10 +610,10 @@ impl Registry {
     fn purge(&mut self, now: Instant) {
         self.reserved.retain(|_, v| v.until > now);
         let mut ended = Vec::new();
-        self.stretch.retain(|s, (_, _, since, last)| {
-            let keep = *last + RESERVATION_TTL > now;
+        self.stretch.retain(|s, st| {
+            let keep = st.last.max(st.keep) + RESERVATION_TTL > now;
             if !keep {
-                ended.push((*s, *last + last.duration_since(*since).min(RESERVATION_COOL_OFF)));
+                ended.push((*s, st.last + st.last.duration_since(st.since).min(RESERVATION_COOL_OFF)));
             }
             keep
         });
@@ -632,13 +649,14 @@ pub(crate) fn admit(jid: B256, job: Exposure, caps: Caps) -> CapVerdict {
         let now = Instant::now();
         let v = r.decide(jid, &job, caps, now);
         if v == CapVerdict::Admit {
-            // Its reservation becomes the held entry. The stretch it ran in ends only once the
-            // claim lands ([`claimed`]): a claim not sent, lost or failed must not have reset its
-            // submitter's hold limit and cool-off. Kept meanwhile for the claim's time.
-            if r.reserved.remove(&jid).is_some() {
-                if let Some(s) = r.stretch.get_mut(&job.submitter).filter(|s| s.0 == jid) {
-                    s.3 = s.3.max(now + CLAIM_GRACE);
-                }
+            // Its reservation (lapsed or not) becomes the held entry. The stretch it ran in ends
+            // only once the claim lands ([`claimed`]): a claim not sent, lost or failed must not
+            // have reset its submitter's hold limit and cool-off. Kept meanwhile for the claim's
+            // time, which is not hold time.
+            r.reserved.remove(&jid);
+            if let Some(s) = r.stretch.get_mut(&job.submitter).filter(|s| s.holder == jid) {
+                s.keep = s.keep.max(now + CLAIM_GRACE);
+                r.pending.insert(jid, (job.submitter, s.since));
             }
             r.held.insert(jid, job);
         }
@@ -651,11 +669,24 @@ pub(crate) fn admit(jid: B256, job: Exposure, caps: Caps) -> CapVerdict {
 const CLAIM_GRACE: Duration = Duration::from_secs(10 * 60);
 
 /// `jid`'s claim landed: the stretch of its submitter's reservations it was admitted from ends
-/// without a cool-off.
+/// without a cool-off, whichever job of the submitter holds it now (one that reserved while the
+/// claim was on its way starts a stretch of its own).
 pub(crate) fn claimed(jid: B256, submitter: Address) {
+    claimed_at(jid, submitter, Instant::now());
+}
+
+fn claimed_at(jid: B256, submitter: Address, now: Instant) {
     with_registry(|r| {
-        if r.stretch.get(&submitter).is_some_and(|s| s.0 == jid) {
-            r.stretch.remove(&submitter);
+        let Some((s, since)) = r.pending.remove(&jid) else { return };
+        if s != submitter || r.stretch.get(&submitter).is_none_or(|st| st.since != since) {
+            return;
+        }
+        r.stretch.remove(&submitter);
+        let next = r.reserved.iter_mut().find(|(_, v)| v.exposure.submitter == submitter && v.since == since);
+        if let Some((j, v)) = next {
+            v.since = now;
+            let st = Stretch { holder: *j, seq: v.seq, since: now, last: v.until, keep: v.until };
+            r.stretch.insert(submitter, st);
         }
     });
 }
@@ -698,11 +729,12 @@ fn reserve_shares_at(jid: B256, job: Exposure, shares: Shares, now: Instant) -> 
             return false;
         }
         // The same job keeps its place; a next job of the submitter its stretch, at the back.
+        let kept = r.stretch.get(&submitter).map(|st| st.keep);
         let (seq, since) = match r.stretch.get(&submitter) {
-            Some((holder, seq, since, _)) if *holder == jid => (*seq, *since),
-            Some((_, _, since, _)) => {
+            Some(st) if st.holder == jid => (st.seq, st.since),
+            Some(st) => {
                 r.next_seq += 1;
-                (r.next_seq, *since)
+                (r.next_seq, st.since)
             }
             None => {
                 r.next_seq += 1;
@@ -716,7 +748,8 @@ fn reserve_shares_at(jid: B256, job: Exposure, shares: Shares, now: Instant) -> 
         // Never past the stretch's end.
         let until = (now + RESERVATION_TTL).min(since + MAX_RESERVATION_HOLD);
         r.reserved.insert(jid, Reservation { exposure: job, shares, seq, until, since });
-        r.stretch.insert(submitter, (jid, seq, since, until));
+        let keep = kept.map_or(until, |k| k.max(until));
+        r.stretch.insert(submitter, Stretch { holder: jid, seq, since, last: until, keep });
         true
     })
 }
@@ -743,7 +776,8 @@ fn renew_at(jid: B256, now: Instant) {
             v.until = until;
         }
         if let Some(s) = r.stretch.get_mut(&v.exposure.submitter) {
-            s.3 = until;
+            s.last = until;
+            s.keep = s.keep.max(until);
         }
     });
 }
@@ -818,6 +852,7 @@ pub(crate) fn forget(jid: B256) {
     with_registry(|r| {
         r.held.remove(&jid);
         r.lock_at.remove(&jid);
+        r.pending.remove(&jid);
     });
 }
 
@@ -1579,6 +1614,7 @@ mod tests {
         with_registry(|r| {
             r.stretch.clear();
             r.cooling.clear();
+            r.pending.clear();
         });
     }
 
@@ -1919,6 +1955,48 @@ mod tests {
         with_registry(|r| r.reserved.get_mut(&n).unwrap().until = start + Duration::from_secs(1));
         let counted = with_registry(|r| r.counted(n, &job(3, 11, FLOOR), start + Duration::from_secs(2)).contains_key(&y));
         assert!(counted);
+    }
+
+    /// The time an admitted claim takes to land is not hold time: a claim lost after a minute's
+    /// reservation costs a minute's cool-off, not ten. A job admitted after its reservation lapsed
+    /// still ends its stretch when the claim lands. And a landed claim ends the stretch even when
+    /// another job of the submitter reserved while the claim was on its way (that job starts a
+    /// stretch of its own).
+    #[test]
+    fn a_claim_on_its_way_is_not_hold_time_and_ends_its_stretch() {
+        let _turn = registry_turn();
+        let ids: Vec<B256> = (0xd1..=0xd4).map(B256::repeat_byte).collect();
+        let _cleared = Cleared::new(&ids);
+        let (j1, j2, j3, j4) = (ids[0], ids[1], ids[2], ids[3]);
+        let sub = job(1, 7, FLOOR).submitter;
+        // Lost after a minute: a minute's cool-off at most, reckoned from the reservation's end.
+        let t0 = Instant::now();
+        assert!(reserve_at(j1, job(1, 7, FLOOR), Shares::SUBMITTER, t0));
+        assert_eq!(admit(j1, job(1, 7, FLOOR), Caps::default()), CapVerdict::Admit);
+        forget(j1);
+        let later = t0 + CLAIM_GRACE + 3 * RESERVATION_TTL;
+        with_registry(|r| r.purge(later));
+        let cooled = with_registry(|r| r.cooling.get(&sub).copied());
+        assert!(cooled.is_none_or(|c| c <= t0 + 3 * RESERVATION_TTL), "{:?}", cooled.map(|c| c - t0));
+        with_registry(|r| { r.stretch.clear(); r.cooling.clear(); r.pending.clear(); });
+        // Admitted after its reservation lapsed (not purged yet): the landed claim ends it.
+        let t0 = Instant::now();
+        assert!(reserve_at(j2, job(2, 7, FLOOR), Shares::SUBMITTER, t0));
+        with_registry(|r| r.reserved.get_mut(&j2).unwrap().until = t0);
+        assert_eq!(admit(j2, job(2, 7, FLOOR), Caps::default()), CapVerdict::Admit);
+        claimed_at(j2, sub, t0 + Duration::from_secs(5));
+        assert!(!with_registry(|r| r.stretch.contains_key(&sub)));
+        forget(j2);
+        // Another job of the submitter reserved while j3's claim was on its way.
+        let t0 = Instant::now();
+        assert!(reserve_at(j3, job(3, 7, FLOOR), Shares::SUBMITTER, t0));
+        assert_eq!(admit(j3, job(3, 7, FLOOR), Caps::default()), CapVerdict::Admit);
+        assert!(reserve_at(j4, job(4, 7, FLOOR), Shares::SUBMITTER, t0 + Duration::from_secs(2)));
+        assert_eq!(with_registry(|r| r.reserved[&j4].since), t0, "inherited while the claim is on its way");
+        claimed_at(j3, sub, t0 + Duration::from_secs(4));
+        assert_eq!(with_registry(|r| r.reserved[&j4].since), t0 + Duration::from_secs(4), "a stretch of its own");
+        assert_eq!(with_registry(|r| r.stretch[&sub].holder), j4);
+        forget(j3);
     }
 
     /// A chain figure of no known block cannot say which held jobs it includes, so the stake-wide sum

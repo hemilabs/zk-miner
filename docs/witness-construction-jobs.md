@@ -168,8 +168,8 @@ shares at once keeps both. One job per submitter, one per program's share and on
 holds room at a time (inline claims decide within a tick; without the reservation a
 witness job lost every such race while its submitter had inline jobs open). The job is looked at
 again every 10 s, and every pass that comes to it renews the reservation, also while this host holds
-it back for the moment (no card free, the signer busy, disk, RAM, an endpoint: those verdicts keep
-the reservation). A reservation lapses 60 s after its last renewal; the claim, an abort, a final
+it back for the moment (no card free, the signer busy: those deferrals keep the reservation and are
+looked at again in 10 s too; a disk, RAM or endpoint refusal, retried after minutes, gives it up). A reservation lapses 60 s after its last renewal; the claim, an abort, a final
 verdict or a verdict that judges the job takes it back. A submitter's jobs hold room for at most 15
 minutes at a stretch (a lapse of under a minute, or its next job, which joins the back of the line,
 does not start a new stretch), then wait 15 minutes without, retried every 60 s as any deferred job,
@@ -1079,7 +1079,7 @@ it. The named pipes take only SYSTEM and the miner's user, at Medium (the defaul
 connect first and fail the pair), and the module and context files live in a directory labelled
 no-read-up. The loader also searches System32 first for every image (a known system DLL is never
 taken from beside a sandboxed binary); a DLL found only beside it is refused before the spawn, by
-the import check above, and could not be read by the AppContainer anyway.
+the import check below, and could not be read by the AppContainer anyway.
 
 The broker's control calls time out after 30 s each; a broker that sends nothing at all for 90 s
 while calls wait is a violation (its process is ended, `PAGE: WITNESS-BROKER-CUT-OFF`). A call is
@@ -1091,7 +1091,9 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
   first thread carry the default descriptor (this user every right, a Low label), and a Low process
   that opened one then keeps its handle: a label cannot be set at creation without a privilege the
   miner does not hold. A thread a sandboxed process starts has the same moment, between its creation
-  and the loader's hook. The prover's Low workers share both.
+  and the loader's hook; a thread the loader starts without running that hook (its parallel-load
+  workers) is locked by the broker and the runner within a second, and in the execute worker (which
+  lives seconds) not at all. The prover's Low workers share both.
 - **No crash dumps of sandboxed processes** by Windows Error Reporting or a process viewer: the
   descriptor gives the user no right to read their memory.
 - **Any Medium process of the user can end a sandboxed process or duplicate a handle into it**
@@ -1107,7 +1109,7 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
   workers every job uses on Windows (README: no read of the key file, `.env` or the journal, no
   access to the miner's process), but they **keep the network** and can read what a Low process may.
 - **No kernel egress floor** for the miner's own connections, as in rootless mode: the connector's
-  in-app floor is the only one. `[witness] sandbox_mode` and `zkminer witness setup` do not apply;
+  in-app floor is the only one. `[witness] sandbox_mode` and §10.3's system install do not apply;
   there is no cgroup to delegate.
 - The broker's self-test reports the AppContainer in place of Landlock and a refused `connect`; it
   has no socket-option check: a handed socket is connected already and cannot be connected
@@ -2188,8 +2190,9 @@ key. The rows marked *(broker file)* below are keys of that file.
 
 ### 20.1 Enabling witness jobs
 
-1. Run `zkminer witness setup` (system install or rootless, §10.3) and apply what it prints. On
-   Windows there is nothing to set up: install the sandboxed binaries built as §10.5 requires and
+1. On Linux, set up the system install or the rootless mode of §10.3 (there is no `zkminer witness
+   setup` command yet: the units and rulesets are applied by hand). On Windows there is nothing to
+   set up: install the sandboxed binaries built as §10.5 requires and
    run `zkminer witness self-test`.
 2. Create the retention and segment filesystems (or set quotas and floors) and configure them;
    `zkminer witness init-store` initialises the store and prints the `store_uuid` to configure
@@ -2238,10 +2241,10 @@ provider units, retention bytes.
   its claim's receipt is in (no claimed row yet): the drain waits for the claim, then the proof and
   the fulfil, as for an inline claim in flight.
 - **An abandon waits for a claim not confirmed.** Abandoning (a second stop, or the drain's budget
-  run out), a lock whose claim was sent but not confirmed is released once the claim lands, after up
-  to 120 s, 30 s under a supervised stop (the wait ends 15 s before the release join's budget,
-  which a service manager's stop leaves at 45 s), not at once: before it lands there is no lock of
-  ours on chain to release. A witness lock claimed meanwhile is left to that release, not proven.
+  run out), a lock whose claim was sent but not confirmed is released once the claim lands, not at
+  once: before it lands there is no lock of ours on chain to release. An interactive stop waits for
+  as long as the claim's own ladder runs (within the release join's budget, less a release ladder);
+  a supervised one up to 30 s (15 s before its 45 s budget). A witness lock claimed meanwhile is left to that release, not proven.
 - **One release of a job at a time.** A second release of a lock (the drain's near-deadline pass
   while a recovery release runs) waits for the first instead of sending another `releaseJob`.
 - Never downgrade below a witness-capable release while witness locks are held.

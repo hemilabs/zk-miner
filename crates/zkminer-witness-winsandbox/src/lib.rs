@@ -382,8 +382,11 @@ fn pe_imports(b: &[u8]) -> Option<Vec<String>> {
         })
     };
     let mut d = to_off(import_rva)?;
+    let mut seen = 0;
     while let Some(name_rva) = u32_at(d + 12).filter(|&n| n != 0) {
-        if out.len() >= PE_MAX_IMPORTS {
+        // Every descriptor counts, its name readable or not.
+        seen += 1;
+        if seen > PE_MAX_IMPORTS {
             return None;
         }
         // A truncated or corrupt image may point past its end: that name is skipped, not read.
@@ -1054,7 +1057,7 @@ pub fn last_error() -> u32 {
 
 #[cfg(test)]
 mod pe_tests {
-    use super::pe_imports;
+    use super::{pe_imports, PE_MAX_IMPORTS};
 
     /// A truncated or corrupt binary (a partial copy, a half-written update) yields what it can, and
     /// never panics the spawn that reads it.
@@ -1087,5 +1090,36 @@ mod pe_tests {
         let t = std::time::Instant::now();
         assert!(pe_imports(&b).is_none());
         assert!(t.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    /// An import table running on into bytes whose names map nowhere is bounded by the descriptors
+    /// it visits, not the names it reads.
+    #[test]
+    fn descriptors_with_unmapped_names_are_counted_too() {
+        let b = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let pe = u32::from_le_bytes(b[0x3c..0x40].try_into().unwrap()) as usize;
+        let opt = pe + 24;
+        let dirs = opt + if u16::from_le_bytes([b[opt], b[opt + 1]]) == 0x20b { 112 } else { 96 };
+        let import_rva = u32::from_le_bytes(b[dirs + 8..dirs + 12].try_into().unwrap()) as usize;
+        // Find the import directory's file offset as the parser does, then fill from it on with
+        // descriptors whose name RVA maps to no section.
+        let nsec = u16::from_le_bytes([b[pe + 6], b[pe + 7]]) as usize;
+        let sections = opt + u16::from_le_bytes([b[pe + 20], b[pe + 21]]) as usize;
+        let off = (0..nsec)
+            .find_map(|i| {
+                let s = sections + 40 * i;
+                let r = |o: usize| u32::from_le_bytes(b[s + o..s + o + 4].try_into().unwrap()) as usize;
+                (import_rva >= r(12) && import_rva < r(12) + r(8).max(1)).then(|| import_rva - r(12) + r(20))
+            })
+            .unwrap();
+        let mut big = b.clone();
+        big.resize(off + 20 * (PE_MAX_IMPORTS + 10), 0);
+        for k in 0..PE_MAX_IMPORTS + 10 {
+            let d = off + 20 * k;
+            big[d + 12..d + 16].copy_from_slice(&0x7fff_fff0u32.to_le_bytes());
+        }
+        let t = std::time::Instant::now();
+        assert!(pe_imports(&big).is_none());
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
     }
 }

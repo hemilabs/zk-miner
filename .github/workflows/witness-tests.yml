@@ -120,3 +120,5 @@ jobs:
         run: cargo test --locked -p zkminer-witness-host --lib
       - name: "Witness sandbox: self-test (36 checks), process and thread lock-down, import check"
         run: cargo test --locked -p zkminer-witness-winsandbox
+      - name: "Thread lock-down: the hook and the periodic pass"
+        run: cargo test --locked -p zkminer-prover-protocol --test threads_windows
