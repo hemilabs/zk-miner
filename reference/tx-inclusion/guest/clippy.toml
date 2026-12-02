@@ -4,9 +4,10 @@
 # around their wrappers, other file descriptors, the raw keccak permutation's status, and every
 # interior-mutable type (cells, once-cells, lazies, locks, atomics): one in a `static` is what a
 # function the guards accept could read, and the guard types refuse to hold one (`static` itself
-# has no clippy lint: the source scan refuses it). `../check-guest-lints.sh` runs clippy with them denied
-# (for the zkVM target, with the risc0 toolchain); `methods/tests/guest_lints.rs` checks the sources
-# of everything the guest links from this repository and the call graph of the built ELF as well.
+# has no clippy lint). The same list as proxy-slots' guest. Unlike that example, nothing here runs
+# it yet: no `check-guest-lints.sh` and no source or ELF scan (`methods/tests/guest_lints.rs` there).
+# To check this guest by hand: `CLIPPY_CONF_DIR=. cargo +risc0 clippy --target
+# riscv32im-risc0-zkvm-elf -- -D clippy::disallowed_methods -D clippy::disallowed_types`.
 disallowed-types = [
     { path = "std::collections::HashMap", reason = "iteration order seeded by sys_rand; use BTreeMap" },
     { path = "std::collections::HashSet", reason = "iteration order seeded by sys_rand; use BTreeSet" },

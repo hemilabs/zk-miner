@@ -44,9 +44,10 @@
 //! An artifact arrives as the broker's section handle, pulled out of the broker read-only and
 //! copied ([`FetchedArtifact::bytes`]). One difference from Linux: a pipe write is complete once
 //! it is buffered (64 KiB), so a broker that takes no request is not found by [`SEND_TIMEOUT`]
-//! until the buffer is full. It is found instead by its answers: control calls wait on no network,
-//! so [`UNANSWERED_CALLS_LIMIT`] of them in a row without an answer is a violation, as a send that
-//! times out is on Linux (each one costing its [`CALL_TIMEOUT`]).
+//! until the buffer is full. It is found instead by its silence: a control call (which waits on no
+//! network) that times out while the broker has sent nothing at all for [`UNANSWERED_SILENCE`] —
+//! since before the oldest call still unanswered was sent — is a violation, as a send that times
+//! out is on Linux. One stall, however many calls it catches at once, is a timeout and no more.
 
 use std::collections::HashMap;
 #[cfg(unix)]
@@ -127,11 +128,12 @@ pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// The answer to `RegisterJob`, `EndJob` (the broker waits ≤ 5 s for the job's task),
 /// `CheckProvisioned` and `RefreshPrefixes`, none of which waits on the network.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-/// Windows: this many control calls in a row without an answer is a violation (a broker that takes
-/// no request; see the module's note on pipe writes). Not one: a single late answer may be the
-/// broker's machine stalling, as on Linux, where it is a timeout and no more.
+/// Windows: how long a broker with control calls waiting may send nothing at all before a call that
+/// times out is a violation (a broker that takes no request; see the module's note on pipe writes).
+/// Three call timeouts: a single stall, which may catch several calls at once, is a timeout and no
+/// more, as on Linux.
 #[cfg(windows)]
-pub const UNANSWERED_CALLS_LIMIT: u32 = 3;
+pub const UNANSWERED_SILENCE: Duration = Duration::from_secs(3 * CALL_TIMEOUT.as_secs());
 /// The answer to `SelfTest` (the miner bounds its whole self-test at 120 s too).
 pub const SELF_TEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// A fetch's limit beyond the broker's own `artifact_fetch_secs`, which bounds everything the
@@ -429,9 +431,10 @@ pub struct BrokerClient {
     runners: Arc<RunnerCgroups>,
     violation: Arc<Violation>,
     fetch_limit: Duration,
-    /// Windows: control calls in a row that got no answer ([`UNANSWERED_CALLS_LIMIT`]).
+    /// Windows: since when the broker has sent nothing while a control call waited (the send time
+    /// of the oldest call that timed out since its last frame); cleared by every frame it sends.
     #[cfg(windows)]
-    unanswered: std::sync::atomic::AtomicU32,
+    silent_since: Arc<Mutex<Option<tokio::time::Instant>>>,
 }
 
 impl Drop for BrokerClient {
@@ -470,7 +473,15 @@ impl BrokerClient {
         let pending: Pending = Arc::default();
         let next_id = Arc::new(AtomicU64::new(1));
         let violation = Arc::new(Violation::default());
-        let reader = tokio::spawn(read_loop(sock.clone(), pending.clone(), next_id.clone(), violation.clone(), peer.clone()));
+        let silent_since: Arc<Mutex<Option<tokio::time::Instant>>> = Arc::default();
+        let reader = tokio::spawn(read_loop(
+            sock.clone(),
+            pending.clone(),
+            next_id.clone(),
+            violation.clone(),
+            peer.clone(),
+            silent_since.clone(),
+        ));
         Ok(Self {
             sock,
             peer,
@@ -481,7 +492,7 @@ impl BrokerClient {
             runners: Arc::default(),
             violation,
             fetch_limit: fetch_limit(crate::config::TimeoutConfig::default().artifact_fetch()),
-            unanswered: std::sync::atomic::AtomicU32::new(0),
+            silent_since,
         })
     }
 
@@ -564,18 +575,23 @@ impl BrokerClient {
         fd: Attach<'_>,
         limit: Duration,
     ) -> Result<Answer, ClientError> {
+        #[cfg(windows)]
+        let sent = tokio::time::Instant::now();
         let (_req, mut rx) = self.start(body, fd).await?;
         let answer = tokio::time::timeout(limit, rx.recv()).await;
         #[cfg(windows)]
-        {
-            if answer.is_err() {
-                let n = self.unanswered.fetch_add(1, Ordering::Relaxed) + 1;
-                if n >= UNANSWERED_CALLS_LIMIT {
-                    self.violation.raise(format!("it answered none of its last {n} requests"));
-                    return Err(ClientError::Violation);
-                }
-            } else {
-                self.unanswered.store(0, Ordering::Relaxed);
+        if answer.is_err() {
+            let silent = {
+                let mut since = self.silent_since.lock().unwrap_or_else(|p| p.into_inner());
+                *since.get_or_insert(sent)
+            };
+            let for_how_long = tokio::time::Instant::now().saturating_duration_since(silent);
+            if for_how_long >= UNANSWERED_SILENCE {
+                self.violation.raise(format!(
+                    "it sent nothing for {}s while requests waited",
+                    for_how_long.as_secs()
+                ));
+                return Err(ClientError::Violation);
             }
         }
         match answer {
@@ -725,6 +741,11 @@ impl BrokerClient {
                 (ControlResponse::Artifact { len, sha256, cached }, Some(h)) => {
                     let bytes = match tokio::task::spawn_blocking(move || pull_artifact(h, len)).await {
                         Ok(Ok(b)) => b,
+                        // A handle that is not a section: no honest broker sends one.
+                        Ok(Err(e)) if e.kind() == io::ErrorKind::InvalidData => {
+                            self.violation.raise(format!("an artifact handle that is not a section ({e})"));
+                            return Err(ClientError::Violation);
+                        }
                         Ok(Err(e)) => return Err(ClientError::BadMemfd(e)),
                         Err(e) => return Err(ClientError::BadMemfd(io::Error::other(e.to_string()))),
                     };
@@ -780,6 +801,7 @@ async fn read_loop(
     next_id: Arc<AtomicU64>,
     violation: Arc<Violation>,
     #[cfg(windows)] peer: BrokerPeer,
+    #[cfg(windows)] silent_since: Arc<Mutex<Option<tokio::time::Instant>>>,
 ) {
     let mut undecodable = 0u32;
     let why = loop {
@@ -794,6 +816,11 @@ async fn read_loop(
             Ok(None) | Err(FrameError::Io(_)) => break None,
             Err(e) => break Some(format!("a malformed frame ({e})")),
         };
+        // Any frame (a late answer, a charge, a fetch's) shows the broker is taking requests.
+        #[cfg(windows)]
+        {
+            *silent_since.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
         // Windows: the value names a handle in the broker, owned (closed there) from here on.
         #[cfg(windows)]
         let frame = OwnedFrame { kind: frame.kind, payload: frame.payload, fd: frame.fd.map(|v| RemoteHandle::new(peer.clone(), v)) };
@@ -1218,12 +1245,12 @@ mod tests_windows {
     }
 
     /// The Linux test of a broker that takes no request finds it at the first send. On Windows the
-    /// send completes into the pipe's buffer, so it is found by its answers: two control calls time
-    /// out, the third without an answer is a violation.
+    /// send completes into the pipe's buffer, so it is found by its silence: two calls time out,
+    /// and the third, 90 s after the first was sent with nothing heard since, is a violation.
     #[tokio::test(start_paused = true)]
-    async fn a_broker_that_takes_no_request_is_a_violation_by_its_answers() {
+    async fn a_broker_that_takes_no_request_is_a_violation_by_its_silence() {
         let (client, _broker) = pair();
-        for n in 1..UNANSWERED_CALLS_LIMIT {
+        for n in 1..=2 {
             let t0 = tokio::time::Instant::now();
             let r = client.check_provisioned(Vec::new()).await;
             assert!(matches!(r, Err(ClientError::Timeout)), "call {n}: {r:?}");
@@ -1232,11 +1259,26 @@ mod tests_windows {
         }
         let r = client.check_provisioned(Vec::new()).await;
         assert!(matches!(r, Err(ClientError::Violation)), "{r:?}");
-        assert!(client.violation().unwrap().contains("answered none of its last 3 requests"));
+        assert!(client.violation().unwrap().contains("sent nothing for 90s"), "{:?}", client.violation());
     }
 
-    /// One answer in between starts the count again: a broker that is only slow now and then is not
-    /// cut off.
+    /// One stall that catches several calls at once (pipelines registering jobs, the facts refresh)
+    /// is a timeout for each, not a violation: what counts is how long the broker said nothing.
+    #[tokio::test(start_paused = true)]
+    async fn one_stall_catching_several_calls_is_no_violation() {
+        let (client, _broker) = pair();
+        let (a, b, c) = tokio::join!(
+            client.check_provisioned(Vec::new()),
+            client.check_provisioned(Vec::new()),
+            client.check_provisioned(Vec::new())
+        );
+        for r in [a, b, c] {
+            assert!(matches!(r, Err(ClientError::Timeout)), "{r:?}");
+        }
+        assert!(client.violation().is_none());
+    }
+
+    /// Any frame from the broker ends its silence: one that is only slow now and then is not cut off.
     #[tokio::test(start_paused = true)]
     async fn an_answer_restarts_the_count_of_unanswered_calls() {
         let (client, broker) = pair();

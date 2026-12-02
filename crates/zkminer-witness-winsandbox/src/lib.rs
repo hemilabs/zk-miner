@@ -32,7 +32,8 @@
 //!   of the miner starts meanwhile with `std::process::Command` (which inherits every inheritable
 //!   handle the process has) gets a copy. That is acceptable because of what the miner starts that
 //!   way: helpers it trusts (the SP1 artifact installer, driver tools), which never learn the handle
-//!   values. Every process that runs untrusted code inherits a list of its own: these sandboxes
+//!   values. (The installer can run for minutes, downloading, and what it starts inherits what it
+//!   did: a copy may stay open in that tree for a while, unused.) Every process that runs untrusted code inherits a list of its own: these sandboxes
 //!   and the prover workers (`zkminer_prover::windows_sandbox::spawn_worker`, tested by
 //!   `a_worker_inherits_none_of_the_miners_other_inheritable_handles`). The miner's reads of what
 //!   a child writes are cancellable, so a write end held elsewhere cannot hang it.
@@ -322,7 +323,15 @@ pub fn grant_program(program: &Path, sid: &ContainerSid) -> Result<(), SandboxEr
 pub fn imported_local_dlls(program: &Path) -> std::io::Result<Vec<String>> {
     let bytes = std::fs::read(program)?;
     let dir = program.parent().unwrap_or(Path::new("."));
-    Ok(pe_imports(&bytes).into_iter().filter(|name| dir.join(name).is_file()).collect())
+    Ok(pe_imports(&bytes)
+        .into_iter()
+        // API-set names resolve inside the loader, never to a file beside the program.
+        .filter(|name| {
+            let lower = name.to_ascii_lowercase();
+            !lower.starts_with("api-ms-") && !lower.starts_with("ext-ms-")
+        })
+        .filter(|name| dir.join(name).is_file())
+        .collect())
 }
 
 /// The DLL names in a PE image's import directory (empty if it cannot be parsed).
@@ -349,9 +358,10 @@ fn pe_imports(b: &[u8]) -> Vec<String> {
     };
     let Some(mut d) = to_off(import_rva) else { return out };
     while let Some(name_rva) = u32_at(d + 12).filter(|&n| n != 0) {
-        if let Some(o) = to_off(name_rva) {
-            let end = b[o..].iter().position(|&c| c == 0).map_or(b.len(), |e| o + e);
-            out.push(String::from_utf8_lossy(&b[o..end]).into_owned());
+        // A truncated or corrupt image may point past its end: that name is skipped, not read.
+        if let Some(rest) = to_off(name_rva).and_then(|o| b.get(o..)) {
+            let end = rest.iter().position(|&c| c == 0).unwrap_or(rest.len());
+            out.push(String::from_utf8_lossy(&rest[..end]).into_owned());
         }
         d += 20;
     }
@@ -822,4 +832,30 @@ pub fn exe_dir() -> io::Result<PathBuf> {
 pub fn last_error() -> u32 {
     // SAFETY: plain FFI.
     unsafe { GetLastError() }
+}
+
+#[cfg(test)]
+mod pe_tests {
+    use super::pe_imports;
+
+    /// A truncated or corrupt binary (a partial copy, a half-written update) yields what it can, and
+    /// never panics the spawn that reads it.
+    #[test]
+    fn imports_of_a_truncated_image_never_panic() {
+        let b = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let full = pe_imports(&b);
+        assert!(full.iter().any(|d| d.eq_ignore_ascii_case("kernel32.dll")), "{full:?}");
+        let mut len = 0;
+        while len < b.len() {
+            let _ = pe_imports(&b[..len]);
+            len += 1 + len / 7;
+        }
+        // Garbage, and a header that points everywhere.
+        assert!(pe_imports(&[0xff; 4096]).is_empty());
+        let mut bad = b[..4096.min(b.len())].to_vec();
+        for x in bad.iter_mut().skip(0x40) {
+            *x = 0xff;
+        }
+        let _ = pe_imports(&bad);
+    }
 }

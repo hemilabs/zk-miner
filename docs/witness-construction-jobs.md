@@ -1046,7 +1046,8 @@ resumed.
 
 | Linux (§10.2, §10.3) | Windows |
 |---|---|
-| A cgroup per job: `memory.max`, `pids.max`, `cpu.weight` | A job object per process, assigned at creation: a cap on committed memory (the runner's `maxBuilderMemoryBytes` + 768 MiB, `[witness] execute_memory_bytes`, `[broker] memory_bytes`), one active process, a weight-based CPU share (2 of 9 for the runner and execute worker), crash on an unhandled exception, no desktop, clipboard or other windows. A memory-limit notification stands in for `oom_kill`; the cap refuses the commit rather than killing |
+| A cgroup per job: `memory.max`, `pids.max`, `cpu.weight` | A job object per process, assigned at creation: a cap on committed memory (the runner's `maxBuilderMemoryBytes` + 768 MiB, `[witness] execute_memory_bytes`, `[broker] memory_bytes`), one active process, a CPU weight (2 for the runner and execute worker, on the job object's 1–9 scale where 5 is a
+normal process's), crash on an unhandled exception, no desktop, clipboard or other windows. A memory-limit notification stands in for `oom_kill`; the cap refuses the commit rather than killing |
 | `cgroup.kill`; `PR_SET_PDEATHSIG`, the reaper | `TerminateJobObject`; the job is kill-on-close, so the process dies with the miner's handle however the miner ends |
 | User, mount, pid, network and ipc namespaces; a uid of its own; Landlock with no filesystem rights | An AppContainer with **no capabilities**, one per role (`zkminer.witness.runner`, `.worker`, `.broker`), so each has its own SID; its token is Low integrity and filtered of privileges. It reaches only objects whose ACL names its SID or ALL APPLICATION PACKAGES: not the user's profile, `~/.zkminer`, the key or the journal. The miner grants each role read and execute on its own program file only; the broker also reads its config and key files and reads and writes its `spool_dir` |
 | Empty network namespace; seccomp: no `socket`, `connect` | No network: an AppContainer with no capability has no outbound connection and no loopback (nothing exempts it). The broker may create a socket but `connect` fails (`WSAEACCES`); it fetches only on connections the miner's connector made and handed over with `WSADuplicateSocketW` |
@@ -1068,8 +1069,9 @@ resumed.
   in-app floor is the only one. `[witness] sandbox_mode` and `zkminer witness setup` do not apply;
   there is no cgroup to delegate.
 - The broker's self-test reports the AppContainer in place of Landlock and a refused `connect`; it
-  has no socket-option check (a handed socket is connected already; Windows drops IPv4 source routes
-  by default). The non-local-filesystem watch of §10.3 has no counterpart beyond the store's own
+  has no socket-option check: a handed socket is connected already and cannot be connected
+  elsewhere, but the broker can still set options on it (`IP_OPTIONS` among them), which the Linux
+  filter refuses. The non-local-filesystem watch of §10.3 has no counterpart beyond the store's own
   volume check and the no-remote-image mitigation.
 
 **Requirements:**

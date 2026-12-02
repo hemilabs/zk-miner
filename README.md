@@ -97,6 +97,8 @@ cargo build --release -p zkminer-witness-winsandbox --bin zkminer-witness-winsan
 cargo build --release -p zkminer-witness-builder --bin zkminer-witness-builder
 cargo build --release -p zkminer-witness-broker --bin zkminer-witness-broker
 $env:NVCC = "off"; $env:HIPCC = "off"
+# rzup does not run on Windows: the guests come prebuilt (built on Linux, as CI's risc0-guests job does).
+$env:ZKMINER_RISC0_GUESTS_DIR = "C:\path\to\risc0-guests"
 cargo build --release -p zkminer-prove-risc0 --features cpu --bin zkminer-prove-risc0-cpu
 Remove-Item Env:RUSTFLAGS, Env:NVCC, Env:HIPCC   # not for the GPU workers below
 ```

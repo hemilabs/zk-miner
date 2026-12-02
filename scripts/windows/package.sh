@@ -9,9 +9,9 @@ set -euo pipefail
 vendor=$1 parts=$2 out=$3
 
 case "$vendor" in
-  nvidia) server=sp1-gpu-server ;;
-  amd)    server=sp1-gpu-server-hip ;;
-  intel)  server=sp1-gpu-server-sycl ;;
+  nvidia) server=sp1-gpu-server      risc0=cuda ;;
+  amd)    server=sp1-gpu-server-hip  risc0=rocm ;;
+  intel)  server=sp1-gpu-server-sycl risc0=intel ;;
   *) echo "unknown vendor $vendor" >&2; exit 2 ;;
 esac
 
@@ -51,7 +51,8 @@ cp LICENSE "$dir/LICENSES/zkminer-LICENSE"
 
 test -f "$dir/$server.exe"
 test -f "$dir/zkminer-prove-sp1.exe"
-ls "$dir"/zkminer-prove-risc0-*.exe > /dev/null
+# By name: the witness part ships zkminer-prove-risc0-cpu.exe, which a wildcard would also match.
+test -f "$dir/zkminer-prove-risc0-$risc0.exe"
 # The sandbox refuses a program that loads a DLL from its own directory (the workers' MSVC runtime
 # is there): each of these must link the C runtime statically.
 python3 scripts/windows/check_sandboxed_imports.py "$dir" zkminer-witness-builder.exe \

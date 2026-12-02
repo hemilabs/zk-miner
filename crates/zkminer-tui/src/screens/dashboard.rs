@@ -779,7 +779,7 @@ fn render_wallet_staking(f: &mut Frame, area: Rect, state: &MinerState) {
             ]));
             lines.push(Line::from(Span::styled(
                 format!(
-                    "→ {} job(s) wait: stake more or raise the {} cap",
+                    "→ {} job(s) held back: stake more or raise the {} cap",
                     c.jobs,
                     if c.share == "stake" { "stake-wide" } else { "per-job" }
                 ),
@@ -1212,7 +1212,7 @@ mod headroom_verdict_tests {
             let capped = line_with(&rows, "Capped")
                 .unwrap_or_else(|| panic!("{w}x{h}: no cap line:\n{}", rows.join("\n")));
             assert!(capped.contains("submitter share 200.00+100.00 > 292.50"), "{w}x{h}: [{}]", capped.trim());
-            assert!(line_with(&rows, "3 job(s) wait").is_some(), "{w}x{h}:\n{}", rows.join("\n"));
+            assert!(line_with(&rows, "3 job(s) held back").is_some(), "{w}x{h}:\n{}", rows.join("\n"));
             assert!(line_with(&rows, "Slots fundable").is_some_and(|l| l.contains("4/2")));
         }
         // No cap refusal this pass: no line.

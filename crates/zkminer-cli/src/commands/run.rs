@@ -5463,7 +5463,10 @@ pub async fn run(
                     .filter(|e| {
                         if e.lock_deadline == 0 {
                             let age = now_s.saturating_sub(e.claimed_at.max(0) as u64);
-                            let live = age <= CLAIM_INTENT_MAX_AGE_SECS;
+                            // A witness claim in flight is live whatever its entry's age (one made
+                            // while an earlier claim of the job was unresolved keeps that one's).
+                            let live = age <= CLAIM_INTENT_MAX_AGE_SECS
+                                || witness_rt.as_ref().is_some_and(|w| w.owns(e.job_id));
                             if !live {
                                 stale_intent = true;
                             }
@@ -6850,12 +6853,14 @@ struct DeclineTally {
 
 impl DeclineTally {
     /// Records a job's reason, once per pass (the open list is not deduplicated).
-    fn note(&mut self, jid: B256, why: &'static str) {
+    /// Whether this was the job's first decline this pass (a job listed twice is counted once).
+    fn note(&mut self, jid: B256, why: &'static str) -> bool {
         if !self.seen.insert(jid) {
-            return;
+            return false;
         }
         *self.counts.entry(why).or_insert(0) += 1;
         self.why.push((jid, why));
+        true
     }
 
     /// The pass as the TUI shows it: declines most common first (ties by name, so the line does not
@@ -6970,6 +6975,8 @@ async fn publish_claim_hold(
         held: Some(why),
         ..ClaimOutlook::default()
     };
+    // A pass held back decides no cap: the share-cap line of an earlier pass no longer holds.
+    state.write().await.collateral_cap_limit = None;
     publish_claim_outlook(state, outlook, &[], &[], last_logged).await;
 }
 
@@ -10908,15 +10915,16 @@ async fn miner_brain(
                         // Final, or admitted: not here.
                         _ => ("stake", 0, 0, 0),
                     };
-                    declines.note(
+                    if declines.note(
                         jid,
                         match share {
                             "program" => "over its program's collateral share",
                             "submitter" => "over its submitter's collateral share",
                             _ => "over the stake's collateral share",
                         },
-                    );
-                    cap_refused += 1;
+                    ) {
+                        cap_refused += 1;
+                    }
                     if cap_limit.is_none() {
                         cap_limit = Some(zkminer_tui::state::CapLimitView { share, held, required, cap, jobs: 0 });
                     }

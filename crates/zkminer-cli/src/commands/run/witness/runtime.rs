@@ -458,6 +458,15 @@ impl WitnessPlan {
     }
 }
 
+/// Whether a verdict of `reason` leaves a job's collateral reservation in place: a refusal of this
+/// host's for the moment (a card, the signer, disk or RAM, an endpoint), not of the job.
+fn keeps_reservation(reason: SkipReason) -> bool {
+    matches!(
+        reason,
+        SkipReason::NotAdmitted | SkipReason::HostBusy | SkipReason::ProveResources | SkipReason::OperatorEndpoint | SkipReason::HostInternal
+    )
+}
+
 /// The claim gate's answer for a job that passed every gate but the collateral room its claim
 /// needs, which locks held here take for now: what it would lock, and why it does not fit yet.
 struct CapWait {
@@ -1446,6 +1455,9 @@ impl WitnessRuntime {
         // Not now, and not the job's doing: no card free (inline work or witness locks fill them),
         // or the host's prove-worker builds are not all known yet.
         if !self.card_free() || self.worker_builds().is_none() {
+            // A job waiting for collateral room keeps it meanwhile: nothing renews it until a card
+            // frees, and the room would go to the next inline claim the moment it lapsed.
+            run::collateral::renew(jid);
             return Route::Witness;
         }
         let token = AbortToken::new();
@@ -1702,8 +1714,13 @@ impl WitnessRuntime {
     /// Persists a skip verdict under its retry class (§15.2, §16) and counts a final one against the
     /// caller when the reason blames the caller.
     async fn record_verdict(&self, jid: B256, caller: Address, reason: SkipReason, detail: &str) {
-        // A job judged for any other reason no longer waits for room: its reservation goes.
-        run::collateral::unreserve(jid);
+        // A job judged otherwise no longer waits for room: its reservation goes. One held back by
+        // this host for the moment (no card free, the signer busy, disk, RAM, an endpoint) keeps
+        // it: dropping it there gave the room away just as the locks in it had settled (it lapses
+        // on its own if the job is not looked at again).
+        if !keeps_reservation(reason) {
+            run::collateral::unreserve(jid);
+        }
         self.record_verdict_with(jid, caller, reason, detail, None).await;
     }
 
@@ -1711,9 +1728,14 @@ impl WitnessRuntime {
     /// it reserves that room (`run::collateral::reserve`), so the inline claims deciding meanwhile
     /// leave it free as those locks settle, and is looked at again in [`CAP_WAIT_RETRY_SECS`].
     async fn wait_for_room(&self, jid: B256, caller: Address, wait: CapWait, step: &str) {
-        run::collateral::reserve(jid, wait.exposure);
-        let detail = format!("{step}: {}; its room is reserved until they settle", wait.why);
-        self.record_verdict_with(jid, caller, SkipReason::NotAdmitted, &detail, Some(CAP_WAIT_RETRY_SECS)).await;
+        if run::collateral::reserve(jid, wait.exposure) {
+            let detail = format!("{step}: {}; its room is reserved until they settle", wait.why);
+            self.record_verdict_with(jid, caller, SkipReason::NotAdmitted, &detail, Some(CAP_WAIT_RETRY_SECS)).await;
+        } else {
+            // Held room for as long as one job may at a stretch: it waits as any job does for a while.
+            let detail = format!("{step}: {}; it held room for as long as it may, and waits without", wait.why);
+            self.record_verdict_with(jid, caller, SkipReason::NotAdmitted, &detail, None).await;
+        }
     }
 
     /// [`Self::record_verdict`], with the retry after `ttl_secs` instead of its plan's when given.
@@ -2088,6 +2110,7 @@ impl WitnessRuntime {
                         return None;
                     }
                     Err(Skip::Aborted { reason, step }) => {
+                        run::collateral::unreserve(jid);
                         tracing::info!("witness job {}: simulation aborted at {step:?} ({reason:?})", short(jid));
                         return None;
                     }
@@ -2105,6 +2128,7 @@ impl WitnessRuntime {
             biased;
             reason = token.aborted() => {
                 run::segment_disk::release(jid);
+                run::collateral::unreserve(jid);
                 tracing::info!("witness job {}: claim gate abandoned ({reason:?})", short(jid));
                 return None;
             }
@@ -4327,12 +4351,16 @@ mod tests {
         // Renewed by the next wait, still short.
         rt.wait_for_room(jid, Address::repeat_byte(0x63), CapWait { exposure, why: "full".into() }, "at the lock").await;
         let v = s.as_ref().unwrap().store.verdict(jid).unwrap().unwrap();
-        assert_eq!((v.attempts, v.expires_at - v.recorded_at), (2, CAP_WAIT_RETRY_SECS));
-        // Judged otherwise: no longer waiting, the plan's own retry.
-        rt.record_verdict(jid, Address::ZERO, SkipReason::NotAdmitted, "ETH balance").await;
-        assert!(!run::collateral::is_reserved(jid));
+        // A deferral takes no attempt (the backoff reasons' count is shared).
+        assert_eq!((v.attempts, v.expires_at - v.recorded_at), (0, CAP_WAIT_RETRY_SECS));
+        // Held back by this host for the moment (no card, the signer): it keeps its room.
+        rt.record_verdict(jid, Address::ZERO, SkipReason::NotAdmitted, "no card free").await;
+        assert!(run::collateral::is_reserved(jid));
         let v = s.as_ref().unwrap().store.verdict(jid).unwrap().unwrap();
         assert_eq!(v.expires_at - v.recorded_at, super::super::policy::VERDICT_DEFERRED_TTL_SECS);
+        // Judged otherwise: it no longer waits for room.
+        rt.record_verdict(jid, Address::ZERO, SkipReason::DeadlineMargin, "too late").await;
+        assert!(!run::collateral::is_reserved(jid));
     }
 
     /// A brain pass that stayed deferred over one unreadable job (or a claim that might still be
