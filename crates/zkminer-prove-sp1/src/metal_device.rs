@@ -148,14 +148,63 @@ pub(crate) fn switch(
     zkminer_prover_protocol::Sp1MetalSwitch::resolve(env, None, host_ram, chip)
 }
 
-/// Why SP1 on Metal is off on this host, if it is ([`switch`]).
+/// Why SP1 on Metal is off on this host, if it is ([`switch`], in [`describe`]'s words).
 pub(crate) fn switch_refusal(
     env: Option<&str>,
     host_ram: Option<u64>,
     chip: Option<&str>,
 ) -> Option<String> {
     let switch = switch(env, host_ram, chip);
-    (!switch.enabled).then(|| switch.describe())
+    (!switch.enabled).then(|| describe(&switch, host_ram, chip))
+}
+
+/// The worker's own words for its [`switch`] (item KS1C), for its declined handshake and the
+/// `--sp1-metal-memory` `switch:` line. `Sp1MetalSwitch::describe` is the miner's: it tells the
+/// operator to set `prover.sp1_metal`, which a worker started by hand does not read.
+/// - Off or on by default (no `ZKMINER_SP1_METAL`, as when started by hand): the chip and RAM rule,
+///   this Mac's chip and RAM, `ZKMINER_SP1_METAL` for this worker, and what the miner reads for the
+///   workers it starts.
+/// - `ZKMINER_SP1_METAL=0` / `=1`: forced off / on by it. The miner hands every SP1 worker it starts
+///   its own resolved value there (from its environment, `prover.sp1_metal` or the default), so the
+///   line says so and adds what the default on this Mac would be, with the rule, chip and RAM.
+/// - A typo: off, as the miner says it.
+pub(crate) fn describe(
+    switch: &zkminer_prover_protocol::Sp1MetalSwitch,
+    host_ram: Option<u64>,
+    chip: Option<&str>,
+) -> String {
+    use zkminer_prover_protocol::{Sp1MetalSource, SP1_METAL_ENV};
+    let state = if switch.enabled { "on" } else { "off" };
+    let rule = zkminer_prover_protocol::sp1_metal_default_rule(host_ram, chip);
+    let default_state = if zkminer_prover_protocol::sp1_metal_default_enabled(host_ram, chip) {
+        "on"
+    } else {
+        "off"
+    };
+    match &switch.source {
+        Sp1MetalSource::Default { .. } => {
+            let (value, config) = if switch.enabled {
+                ("0", "false")
+            } else {
+                ("1", "true")
+            };
+            let other = if switch.enabled { "off" } else { "on" };
+            format!(
+                "SP1 on Metal is {state} by default: {rule}; set {SP1_METAL_ENV}={value} in this \
+                 worker's environment to turn it {other} (for the workers the miner starts: \
+                 {SP1_METAL_ENV}={value} for zkminer, or [prover] sp1_metal = {config} in \
+                 ~/.zkminer/config.toml)"
+            )
+        }
+        Sp1MetalSource::Env => format!(
+            "SP1 on Metal is {state}: {SP1_METAL_ENV}={} in this worker's environment turns it \
+             {state} (set by hand, or by the miner, which passes on its own setting or default to \
+             the workers it starts); without it, it would be {default_state} by default here: \
+             {rule}",
+            switch.env_value()
+        ),
+        Sp1MetalSource::InvalidEnv | Sp1MetalSource::Config => switch.describe(),
+    }
 }
 
 /// The chip SP1 on Metal's default is decided on (item KS1B): `machdep.cpu.brand_string`, as the
@@ -185,7 +234,16 @@ pub(crate) fn switch_here() -> zkminer_prover_protocol::Sp1MetalSwitch {
 /// [`switch_refusal`] for this process ([`switch_here`]).
 pub(crate) fn switch_refusal_here() -> Option<String> {
     let switch = switch_here();
-    (!switch.enabled).then(|| switch.describe())
+    (!switch.enabled).then(|| describe_here(&switch))
+}
+
+/// [`describe`] for this process: this Mac's RAM and chip, read as [`switch_here`] reads them.
+pub(crate) fn describe_here(switch: &zkminer_prover_protocol::Sp1MetalSwitch) -> String {
+    describe(
+        switch,
+        crate::metal_tier::host_ram(),
+        host_chip().as_deref(),
+    )
 }
 
 /// Why the server this worker is told to run (`warmup::server_name`) cannot run on a Mac, if it
@@ -302,6 +360,113 @@ mod tests {
         assert!(switch_refusal(None, None, m5_max).is_some());
         // This Mac's chip is read the way the miner reads it.
         assert!(host_chip().is_some_and(|c| c.starts_with("Apple")));
+    }
+
+    /// The worker's own words for the switch (item KS1C). Off or on by default (a worker started by
+    /// hand): the chip and RAM rule, this Mac's chip and RAM, and the override for this worker and
+    /// for the miner. Forced by `ZKMINER_SP1_METAL`: says so, that the miner may have set it, and
+    /// what the default here would be. A typo: the miner's words.
+    #[test]
+    fn the_worker_names_the_chip_and_ram_rule_and_how_to_override() {
+        const GIB: u64 = 1 << 30;
+        let rule =
+            "it is on by default only on an Apple M5 Max (not an Ultra) with at least 36 GiB \
+                    of memory";
+        let text = |env: Option<&str>, gib: Option<u64>, chip: Option<&str>| {
+            let ram = gib.map(|g| g * GIB);
+            describe(&switch(env, ram, chip), ram, chip)
+        };
+        let turn_on = "set ZKMINER_SP1_METAL=1 in this worker's environment to turn it on (for \
+                       the workers the miner starts: ZKMINER_SP1_METAL=1 for zkminer, or [prover] \
+                       sp1_metal = true in ~/.zkminer/config.toml)";
+        assert_eq!(
+            text(None, Some(36), Some("Apple M5 Pro")),
+            format!(
+                "SP1 on Metal is off by default: {rule}; this Mac's chip is Apple M5 Pro (not an \
+                 Apple M5 Max), and this Mac has 36 GiB (at least 36 GiB); {turn_on}"
+            )
+        );
+        assert_eq!(
+            text(None, Some(32), Some("Apple M5 Max")),
+            format!(
+                "SP1 on Metal is off by default: {rule}; this Mac's chip is Apple M5 Max, and this \
+                 Mac has 32 GiB (below 36 GiB); {turn_on}"
+            )
+        );
+        assert_eq!(
+            text(None, Some(128), Some("Apple M5 Max Ultra")),
+            format!(
+                "SP1 on Metal is off by default: {rule}; this Mac's chip is Apple M5 Max Ultra (an \
+                 Ultra chip is not covered), and this Mac has 128 GiB (at least 36 GiB); {turn_on}"
+            )
+        );
+        assert_eq!(
+            text(None, None, None),
+            format!(
+                "SP1 on Metal is off by default: {rule}; this host's chip is not known, and this \
+                 host's memory is not known; {turn_on}"
+            )
+        );
+        assert_eq!(
+            text(None, Some(36), Some("Apple M5 Max")),
+            format!(
+                "SP1 on Metal is on by default: {rule}; this Mac's chip is Apple M5 Max, and this \
+                 Mac has 36 GiB (at least 36 GiB); set ZKMINER_SP1_METAL=0 in this worker's \
+                 environment to turn it off (for the workers the miner starts: \
+                 ZKMINER_SP1_METAL=0 for zkminer, or [prover] sp1_metal = false in \
+                 ~/.zkminer/config.toml)"
+            )
+        );
+        // Forced off on an M5 Pro (as the miner passes on its own default there): forced, and the
+        // default's rule with the chip.
+        let passed = "(set by hand, or by the miner, which passes on its own setting or default \
+                      to the workers it starts)";
+        assert_eq!(
+            text(Some("0"), Some(36), Some("Apple M5 Pro")),
+            format!(
+                "SP1 on Metal is off: ZKMINER_SP1_METAL=0 in this worker's environment turns it \
+                 off {passed}; without it, it would be off by default here: {rule}; this Mac's \
+                 chip is Apple M5 Pro (not an Apple M5 Max), and this Mac has 36 GiB (at least \
+                 36 GiB)"
+            )
+        );
+        // Forced off on an M5 Max at 36 GiB, which would be on.
+        assert_eq!(
+            text(Some("false"), Some(36), Some("Apple M5 Max")),
+            format!(
+                "SP1 on Metal is off: ZKMINER_SP1_METAL=0 in this worker's environment turns it \
+                 off {passed}; without it, it would be on by default here: {rule}; this Mac's \
+                 chip is Apple M5 Max, and this Mac has 36 GiB (at least 36 GiB)"
+            )
+        );
+        // Forced on at 24 GiB (the worker's memory rules still apply; this is the switch only).
+        assert_eq!(
+            text(Some("1"), Some(24), Some("Apple M5 Max")),
+            format!(
+                "SP1 on Metal is on: ZKMINER_SP1_METAL=1 in this worker's environment turns it \
+                 on {passed}; without it, it would be off by default here: {rule}; this Mac's \
+                 chip is Apple M5 Max, and this Mac has 24 GiB (below 36 GiB)"
+            )
+        );
+        assert_eq!(
+            text(Some("enable"), Some(36), Some("Apple M5 Max")),
+            "SP1 on Metal is off: ZKMINER_SP1_METAL is set to a value that is neither on (1, \
+             true) nor off (0, false)"
+        );
+        // The refusal is this text, only while off.
+        assert_eq!(
+            switch_refusal(None, Some(36 * GIB), Some("Apple M5 Pro")),
+            Some(text(None, Some(36), Some("Apple M5 Pro")))
+        );
+        assert_eq!(
+            switch_refusal(Some("1"), Some(36 * GIB), Some("Apple M5 Pro")),
+            None
+        );
+        // The miner's hint "prover.sp1_metal = …" is not given: the worker does not read the config.
+        for env in [None, Some("0"), Some("1")] {
+            let t = text(env, Some(36), Some("Apple M5 Pro"));
+            assert!(!t.contains("prover.sp1_metal ="), "{t}");
+        }
     }
 
     #[test]

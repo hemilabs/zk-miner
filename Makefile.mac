@@ -20,14 +20,19 @@
 #   mac-build-sp1       Build zkminer-prove-sp1 (into $(SP1_TARGET_DIR)) and sp1-gpu-server-metal
 #                       (from $(SP1_DIR), into $(SP1_SERVER_TARGET_DIR)); also mac-build-sp1-worker
 #                       and mac-build-sp1-server alone
-#   mac-install-sp1     Install both into $(PROVERS_DIR), the server also into $(SP1_BIN_DIR). Until
-#                       the SP1-on-Metal kill switch lands (item KS1, owner decision D5: off by
-#                       default), it refuses the miner's default dirs ($(HOME)/.zkminer/provers and
-#                       $(HOME)/.sp1/bin, also by a symlink or another case), where an installed
-#                       server turns SP1 on for the miner's GPU (item ZS1's discovery), before
-#                       anything is built; SP1_INSTALL_UNGATED=1 installs there anyway. It does not
-#                       know the other dirs the miner searches (PATH, the zkminer binary's dir, the
-#                       config's worker_search_paths): an install there turns SP1 on too
+#   mac-install-sp1     Install both into $(PROVERS_DIR), the server also into $(SP1_BIN_DIR). It
+#                       refuses the miner's default dirs ($(HOME)/.zkminer/provers and
+#                       $(HOME)/.sp1/bin, also by a symlink or another case) before anything is
+#                       built: an installed worker and server there are the ones the miner uses
+#                       (item ZS1's discovery), replacing any the kit installed;
+#                       SP1_INSTALL_UNGATED=1 installs there anyway. It does not know the other
+#                       dirs the miner searches (PATH, the zkminer binary's dir, the config's
+#                       worker_search_paths): an install there is used too
+# Whether the miner then proves SP1 on this Mac's GPU is the kill switch's call (items KS1, KS1A,
+# KS1B): SP1 on Metal is on by default only on an Apple M5 Max (not an Ultra) with at least 36 GiB of
+# memory, and off by default on every other Mac. ZKMINER_SP1_METAL=1 / =0, or [prover] sp1_metal =
+# true / false in ~/.zkminer/config.toml, overrides that default (the environment wins); forcing it
+# on keeps the SP1 worker's memory rules. `zkminer benchmark`'s SP1: line gives the reason on a Mac.
 # The guests are never compiled here (owner decision D4: no Succinct toolchain on the Mac): the
 # worker embeds the prebuilt ELFs in ZKMINER_SP1_GUESTS_DIR (default <root>/fixtures/sp1/elf), which
 # must match scripts/mac/sp1-guests.sha256 (scripts/mac/sp1-guests.sh fetches them from CI).
@@ -370,6 +375,8 @@ help:
 	@echo "  mac-test-sp1        - $(SP1_WORKER) unit tests on macOS, and the SP1 build scripts' tests"
 	@echo "  mac-build-sp1       - release build of $(SP1_WORKER) and $(SP1_SERVER) (also mac-build-sp1-worker, -server)"
 	@echo "  mac-install-sp1     - install both into $(PROVERS_DIR), the server also into $(SP1_BIN_DIR)"
+	@echo "                        (SP1 on Metal: on by default on an Apple M5 Max, not an Ultra, with >= 36 GiB;"
+	@echo "                        off on other Macs; ZKMINER_SP1_METAL=1/0 or prover.sp1_metal overrides)"
 	@echo ""
 	@echo "Settings: ENV_SH=$(ENV_SH)"
 	@echo "          RISC0_SRC=$(RISC0_SRC) -> $(RISC0_MODE) (git: hemilabs/risc0 @ $(RISC0_REV); local: RISC0_DIR)"
@@ -654,7 +661,10 @@ mac-build-sp1-server:
 # first copied beside their destinations; only when every copy succeeded are they renamed over the
 # old files (a running process keeps its file), so a full disk or an unwritable dir installs
 # nothing. Then each installed file is compared with its build output.
-# Until item KS1's kill switch (D5) lands, the miner's default dirs are refused (see the header).
+# The miner's default dirs are refused (see the header): a development build installed there replaces
+# any the kit installed, and the miner proves SP1 on Metal with it wherever the kill switch resolves
+# on (KS1B: by default an Apple M5 Max, not an Ultra, with at least 36 GiB; ZKMINER_SP1_METAL or
+# prover.sp1_metal overrides).
 # The gate runs when make reads this file, so with mac-install-sp1 among the goals nothing is built,
 # also under make -j. Both sides are compared physically (symlinks resolved, through the deepest dir
 # that exists) and in lower case (APFS is case-insensitive by default; on a case-sensitive volume this
@@ -670,7 +680,7 @@ SP1_DEFAULT_DIRS := $(call SP1_CANON,$(HOME)/.zkminer/provers) $(call SP1_CANON,
 SP1_INSTALL_AT_DEFAULT := $(filter $(SP1_DEFAULT_DIRS),$(call SP1_CANON,$(PROVERS_DIR)) $(call SP1_CANON,$(SP1_BIN_DIR)))
 ifneq ($(SP1_INSTALL_AT_DEFAULT),)
 ifneq ($(SP1_INSTALL_UNGATED),1)
-$(error mac-install-sp1: not installing into $(SP1_INSTALL_AT_DEFAULT) (PROVERS_DIR=$(PROVERS_DIR) SP1_BIN_DIR=$(SP1_BIN_DIR)): there the miner finds the SP1 worker and sp1-gpu-server-metal and proves SP1 on this Mac's GPU, and the kill switch that keeps SP1 on Metal off by default (item KS1, owner decision D5) has not landed. Pass PROVERS_DIR=<dir> SP1_BIN_DIR=<dir> naming dirs the miner does not search: not these, not a dir on PATH, not the zkminer binary's own dir, not one in the config's worker_search_paths (this check knows only the two defaults). Or SP1_INSTALL_UNGATED=1 installs there anyway)
+$(error mac-install-sp1: not installing into $(SP1_INSTALL_AT_DEFAULT) (PROVERS_DIR=$(PROVERS_DIR) SP1_BIN_DIR=$(SP1_BIN_DIR)): there the miner finds the SP1 worker and sp1-gpu-server-metal (replacing any the kit installed there), and proves SP1 on this Mac's GPU with them whenever SP1 on Metal is on: by default on an Apple M5 Max (not an Ultra) with at least 36 GiB of memory and off on every other Mac, and ZKMINER_SP1_METAL=1/0 or [prover] sp1_metal = true/false overrides that default (items KS1, KS1A, KS1B). Pass PROVERS_DIR=<dir> SP1_BIN_DIR=<dir> naming dirs the miner does not search: not these, not a dir on PATH, not the zkminer binary's own dir, not one in the config's worker_search_paths (this check knows only the two defaults). Or SP1_INSTALL_UNGATED=1 installs there anyway)
 endif
 endif
 endif

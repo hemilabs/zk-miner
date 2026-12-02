@@ -1113,40 +1113,47 @@ impl Sp1MetalSwitch {
                 format!("SP1 on Metal is {state} (prover.sp1_metal in the config)")
             }
             Sp1MetalSource::Default { host_ram, chip } => {
-                let min = gib_label(SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES);
-                let chips = SP1_METAL_DEFAULT_CHIPS.join(" or an ");
-                let this_chip = match chip.as_deref() {
-                    Some(c) if sp1_metal_default_chip(c) => format!("this Mac's chip is {c}"),
-                    Some(c) if SP1_METAL_DEFAULT_CHIPS.iter().any(|p| c.starts_with(p)) => {
-                        format!("this Mac's chip is {c} (an Ultra chip is not covered)")
-                    }
-                    Some(c) => format!("this Mac's chip is {c} (not an {chips})"),
-                    None => "this host's chip is not known".to_string(),
-                };
-                let this_ram = match host_ram {
-                    Some(ram) => {
-                        let rule = if *ram >= SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES {
-                            "at least"
-                        } else {
-                            "below"
-                        };
-                        format!("this Mac has {} ({rule} {min})", gib_label(*ram))
-                    }
-                    None => "this host's memory is not known".to_string(),
-                };
+                let rule = sp1_metal_default_rule(*host_ram, chip.as_deref());
                 let change = if self.enabled {
                     format!("set {SP1_METAL_ENV}=0 or prover.sp1_metal = false to turn it off")
                 } else {
                     format!("set {SP1_METAL_ENV}=1 or prover.sp1_metal = true to turn it on")
                 };
-                format!(
-                    "SP1 on Metal is {state} by default: it is on by default only on an {chips} \
-                     (not an Ultra) with at least {min} of memory; {this_chip}, and {this_ram}; \
-                     {change}"
-                )
+                format!("SP1 on Metal is {state} by default: {rule}; {change}")
             }
         }
     }
+}
+
+/// The default's rule and this host's chip and RAM, for a reason line (items KS1A, KS1B): "it is on
+/// by default only on an Apple M5 Max (not an Ultra) with at least 36 GiB of memory; this Mac's chip
+/// is …, and this Mac has … GiB (at least|below 36 GiB)". `None`: not known.
+pub fn sp1_metal_default_rule(host_ram: Option<u64>, chip: Option<&str>) -> String {
+    let min = gib_label(SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES);
+    let chips = SP1_METAL_DEFAULT_CHIPS.join(" or an ");
+    let this_chip = match chip.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(c) if sp1_metal_default_chip(c) => format!("this Mac's chip is {c}"),
+        Some(c) if SP1_METAL_DEFAULT_CHIPS.iter().any(|p| c.starts_with(p)) => {
+            format!("this Mac's chip is {c} (an Ultra chip is not covered)")
+        }
+        Some(c) => format!("this Mac's chip is {c} (not an {chips})"),
+        None => "this host's chip is not known".to_string(),
+    };
+    let this_ram = match host_ram {
+        Some(ram) => {
+            let rule = if ram >= SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES {
+                "at least"
+            } else {
+                "below"
+            };
+            format!("this Mac has {} ({rule} {min})", gib_label(ram))
+        }
+        None => "this host's memory is not known".to_string(),
+    };
+    format!(
+        "it is on by default only on an {chips} (not an Ultra) with at least {min} of memory; \
+         {this_chip}, and {this_ram}"
+    )
 }
 
 /// `bytes` as whole GiB when it is a whole number of them (`36 GiB`), else to two decimals.
