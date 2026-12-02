@@ -1180,6 +1180,13 @@ impl WitnessRuntime {
         lock(&self.tasks).contains_key(&jid)
     }
 
+    /// Whether a witness task drives a claim or a lock of `jid` now (its claim intent journaled, a
+    /// claim in flight, a lock held or being released): what the drain waits for. A task that is
+    /// still simulating holds no collateral and is aborted at shutdown.
+    pub(crate) fn drives_lock(&self, jid: B256) -> bool {
+        lock(&self.tasks).get(&jid).is_some_and(|t| !matches!(t.phase, Phase::Simulating))
+    }
+
     /// The brain's view of the cards this tick: inline jobs still needing a card, the concurrency
     /// cap, and the cards (benchmark device ids) inline jobs are proving on. A witness lock is taken
     /// only while a card is free for it (see [`card_room`] and [`take_card`]).
@@ -1309,6 +1316,8 @@ impl WitnessRuntime {
     pub(crate) fn route(self: &Arc<Self>, job: &TrackedJob, descriptor_hash: B256, claim_predicate_jobs: bool) -> Route {
         let jid = job.info.job_id;
         if lock(&self.tasks).contains_key(&jid) {
+            // Its task is at it (perhaps queued for a simulation slot): a reservation it holds stays.
+            run::collateral::renew(jid);
             return Route::Witness;
         }
         match known_class(jid) {
@@ -1429,6 +1438,10 @@ impl WitnessRuntime {
             }
             return unserved(UNSERVED_SET_ASIDE);
         }
+        // A job waiting for collateral room keeps it while a verdict of the moment holds it back (no
+        // card, the signer, an endpoint): only a look at it renews it, and it is looked at here on
+        // every pass (`MAX_RESERVATION_HOLD` bounds it; a judgement of the job takes it back).
+        run::collateral::renew(jid);
         let now = now_unix();
         if let Some(until) = lock(&self.verdict_until).get(&jid).copied().filter(|t| *t > now) {
             return unserved(verdict_set_aside(until, now));
@@ -1455,9 +1468,6 @@ impl WitnessRuntime {
         // Not now, and not the job's doing: no card free (inline work or witness locks fill them),
         // or the host's prove-worker builds are not all known yet.
         if !self.card_free() || self.worker_builds().is_none() {
-            // A job waiting for collateral room keeps it meanwhile: nothing renews it until a card
-            // frees, and the room would go to the next inline claim the moment it lapsed.
-            run::collateral::renew(jid);
             return Route::Witness;
         }
         let token = AbortToken::new();
@@ -1751,6 +1761,10 @@ impl WitnessRuntime {
         let mut plan = verdict_plan(reason, prior, rand::random::<f64>());
         if let Some(t) = ttl_secs.filter(|_| !plan.final_verdict) {
             plan.ttl_secs = t;
+        }
+        // A final verdict ends the wait for room, whatever its reason.
+        if plan.final_verdict {
+            run::collateral::unreserve(jid);
         }
         let now = now_unix();
         let expires_at = verdict_expires_at(reason, plan.ttl_secs, now);
@@ -2475,6 +2489,8 @@ impl WitnessRuntime {
             j.note_measured_po2s(jid, &executed);
         });
         if token.is_aborted() || shutting_down() {
+            // Aborted (shutdown, the job taken or cancelled): it no longer waits for room either.
+            run::collateral::unreserve(jid);
             self.abandon_intent(jid, c.bundle, prior).await;
             return None;
         }
@@ -2500,6 +2516,8 @@ impl WitnessRuntime {
             return None;
         }
         if token.is_aborted() || shutting_down() {
+            // Aborted (shutdown, the job taken or cancelled): it no longer waits for room either.
+            run::collateral::unreserve(jid);
             self.abandon_intent(jid, c.bundle, prior).await;
             return None;
         }
@@ -2656,6 +2674,13 @@ impl WitnessRuntime {
     async fn run_locked(self: &Arc<Self>, mut l: LockCtx) {
         let jid = l.job_id;
         let caller = l.caller;
+        // The miner is abandoning (a second stop, or the drain's budget ran out): it releases what
+        // it holds, this lock among them once its claim landed. Proving it meanwhile would race that
+        // release, and a failure then would be counted against the caller for our own release.
+        if run::abandoning() {
+            tracing::info!("WITNESS-LOCK {}: claimed while the miner abandons — left to its release", short(jid));
+            return;
+        }
         // A lock held and not settled yet counts against its program's and caller's share of the
         // stake, and the stake's (a recovered one too), at what it locked.
         run::collateral::record(

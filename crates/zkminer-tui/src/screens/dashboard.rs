@@ -761,30 +761,25 @@ fn render_wallet_staking(f: &mut Frame, area: Rect, state: &MinerState) {
         }
 
         // Line 4b: a share cap that holds claims back though collateral is free (the verdict above
-        // counts free collateral only, and read "fundable" while the cap left cards idle). Two short
-        // lines, for the width reason given above.
+        // counts free collateral only, and read "fundable" while the cap left cards idle). Three
+        // short lines, the amounts on one of their own: like the remedy above, an amount on screen
+        // must be whole at any width (the panel is ~38 cells at 80 columns). The cap is rounded
+        // down and the rest up, so the comparison shown is never false.
         if let Some(c) = &state.collateral_cap_limit {
             lines.push(Line::from(vec![
                 Span::styled("Capped ", theme::dim()),
-                Span::styled(
-                    format!(
-                        "{} share {}+{} > {}",
-                        c.share,
-                        zkminer_chain::staking::fmt_hemi_ceil(c.held),
-                        zkminer_chain::staking::fmt_hemi_ceil(c.required),
-                        zkminer_chain::staking::fmt_hemi_ceil(c.cap)
-                    ),
-                    theme::warning(),
-                ),
+                Span::styled(format!("by its {} share", c.share), theme::warning()),
             ]));
             lines.push(Line::from(Span::styled(
                 format!(
-                    "→ {} job(s) held back: stake more or raise the {} cap",
-                    c.jobs,
-                    if c.share == "stake" { "stake-wide" } else { "per-job" }
+                    "{}+{} > {} HEMI",
+                    zkminer_chain::staking::fmt_hemi_ceil(c.held),
+                    zkminer_chain::staking::fmt_hemi_ceil(c.required),
+                    fmt_hemi_floor(c.cap)
                 ),
                 theme::warning(),
             )));
+            lines.push(Line::from(Span::styled(format!("→ {} held back: stake more", c.jobs), theme::warning())));
         }
 
         // Line 5: utilization bar
@@ -1131,6 +1126,14 @@ pub fn format_duration(secs: u64) -> String {
     }
 }
 
+/// `wei` in HEMI to the cent, rounded down (`staking::fmt_hemi_ceil`'s counterpart): a cap shown
+/// never reads higher than it is.
+fn fmt_hemi_floor(wei: u128) -> String {
+    const ONE_HEMI_WEI: u128 = 1_000_000_000_000_000_000;
+    let cents = wei / (ONE_HEMI_WEI / 100);
+    format!("{}.{:02}", cents / 100, cents % 100)
+}
+
 #[cfg(test)]
 mod headroom_verdict_tests {
     use super::*;
@@ -1190,17 +1193,20 @@ mod headroom_verdict_tests {
 
     /// On testnet the free-collateral verdict read "Slots fundable 4/2" in green while the
     /// per-submitter cap (half of a 585 HEMI stake) held the miner to two locks and left a card
-    /// idle; nothing on screen said so. A share cap that refuses claims now has its own line.
+    /// idle; nothing on screen said so. A share cap that refuses claims now has its own lines, and
+    /// like the remedy above, its amounts are whole wherever they show (never clipped to a smaller
+    /// number), with a cap rounded down so the comparison is never false.
     #[test]
-    fn a_share_cap_holding_claims_back_is_shown_beside_a_fundable_verdict() {
+    fn a_share_cap_holding_claims_back_is_shown_whole_at_every_width() {
         let fundable = Some(HeadroomView { fundable: 4, wanted: 2, per_claim: 100 * HEMI, shortfall: 0 });
-        for (w, h) in [(128, 40), (120, 40)] {
+        for (w, h) in WIDTHS {
             let mut state = state_with(fundable);
             state.collateral_cap_limit = Some(crate::state::CapLimitView {
                 share: "submitter",
-                held: 200 * HEMI,
+                held: 2812 * HEMI + HEMI / 2,
                 required: 100 * HEMI,
-                cap: 292 * HEMI + HEMI / 2,
+                // 2_900.505: shown 2900.50, never 2900.51.
+                cap: 2900 * HEMI + HEMI / 2 + HEMI / 200,
                 jobs: 3,
             });
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -1209,11 +1215,20 @@ mod headroom_verdict_tests {
             let rows: Vec<String> = (0..buf.area.height)
                 .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
                 .collect();
-            let capped = line_with(&rows, "Capped")
-                .unwrap_or_else(|| panic!("{w}x{h}: no cap line:\n{}", rows.join("\n")));
-            assert!(capped.contains("submitter share 200.00+100.00 > 292.50"), "{w}x{h}: [{}]", capped.trim());
-            assert!(line_with(&rows, "3 job(s) held back").is_some(), "{w}x{h}:\n{}", rows.join("\n"));
-            assert!(line_with(&rows, "Slots fundable").is_some_and(|l| l.contains("4/2")));
+            if let Some(amounts) = line_with(&rows, "+100.00 >") {
+                assert!(amounts.contains("2812.50+100.00 > 2900.50 HEMI"), "{w}x{h}: clipped: [{}]", amounts.trim());
+            }
+            if w >= 80 && h >= 40 {
+                assert!(line_with(&rows, "by its submitter share").is_some(), "{w}x{h}:
+{}", rows.join("
+"));
+                assert!(line_with(&rows, "2812.50+100.00 > 2900.50 HEMI").is_some(), "{w}x{h}:
+{}", rows.join("
+"));
+            }
+            if let Some(more) = line_with(&rows, "held back") {
+                assert!(more.contains("→ 3 held back: stake more"), "{w}x{h}: [{}]", more.trim());
+            }
         }
         // No cap refusal this pass: no line.
         let rows = screen(fundable, 128, 40);

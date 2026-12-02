@@ -322,6 +322,9 @@ pub fn grant_program(program: &Path, sid: &ContainerSid) -> Result<(), SandboxEr
 /// (see [`grant_program`]), or it fails to start in its AppContainer, which cannot read them.
 pub fn imported_local_dlls(program: &Path) -> std::io::Result<Vec<String>> {
     let bytes = std::fs::read(program)?;
+    if bytes.get(..2) != Some(b"MZ") {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a PE image"));
+    }
     let dir = program.parent().unwrap_or(Path::new("."));
     Ok(pe_imports(&bytes)
         .into_iter()
@@ -330,7 +333,11 @@ pub fn imported_local_dlls(program: &Path) -> std::io::Result<Vec<String>> {
             let lower = name.to_ascii_lowercase();
             !lower.starts_with("api-ms-") && !lower.starts_with("ext-ms-")
         })
-        .filter(|name| dir.join(name).is_file())
+        // An import named without an extension is `<name>.dll` to the loader.
+        .filter(|name| {
+            let file = if Path::new(name).extension().is_some() { name.clone() } else { format!("{name}.dll") };
+            dir.join(file).is_file()
+        })
         .collect())
 }
 
@@ -373,8 +380,13 @@ fn pe_imports(b: &[u8]) -> Vec<String> {
 pub fn grant_program_once(program: &Path, role: Role) -> Result<(), SandboxError> {
     use std::collections::HashSet;
     use std::sync::Mutex;
-    static DONE: Mutex<Option<HashSet<(PathBuf, Role)>>> = Mutex::new(None);
-    let key = (program.to_path_buf(), role);
+    // Keyed by the file as it is now too (its size and time): a binary replaced in place (an update)
+    // is a new file with no entry for the container, granted again rather than refused until a
+    // restart.
+    type Granted = (PathBuf, Role, Option<(u64, std::time::SystemTime)>);
+    static DONE: Mutex<Option<HashSet<Granted>>> = Mutex::new(None);
+    let identity = std::fs::metadata(program).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+    let key = (program.to_path_buf(), role, identity);
     let mut done = DONE.lock().unwrap_or_else(|p| p.into_inner());
     if done.as_ref().is_some_and(|d| d.contains(&key)) {
         return Ok(());
@@ -413,6 +425,10 @@ const MITIGATION_EXTENSION_POINT_DISABLE_ALWAYS_ON: u64 = 1 << 32;
 const MITIGATION_FONT_DISABLE_ALWAYS_ON: u64 = 1 << 48;
 const MITIGATION_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON: u64 = 1 << 52;
 const MITIGATION_IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON: u64 = 1 << 56;
+/// The loader searches System32 before the program's own directory, for every image: a DLL it
+/// loads later (delay-loaded, `LoadLibrary`, a system DLL's dependency) is not taken from beside the
+/// program either, which the import check before a spawn cannot see.
+const MITIGATION_IMAGE_LOAD_PREFER_SYSTEM32_ALWAYS_ON: u64 = 1 << 60;
 /// PROCESS_CREATION_CHILD_PROCESS_RESTRICTED.
 const CHILD_PROCESS_RESTRICTED: u32 = 0x01;
 
@@ -427,7 +443,8 @@ pub const MITIGATIONS: u64 = MITIGATION_DEP_ENABLE
     | MITIGATION_EXTENSION_POINT_DISABLE_ALWAYS_ON
     | MITIGATION_FONT_DISABLE_ALWAYS_ON
     | MITIGATION_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON
-    | MITIGATION_IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON;
+    | MITIGATION_IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON
+    | MITIGATION_IMAGE_LOAD_PREFER_SYSTEM32_ALWAYS_ON;
 
 /// One sandboxed process. Dropping it kills the process (the job is kill-on-close).
 pub struct SandboxedChild {
@@ -593,7 +610,11 @@ pub fn spawn_with_stderr(
                 local.join(", ")
             )))
         }
-        _ => {}
+        Ok(_) => {}
+        // Unreadable or not an image: it would not start in its sandbox either; say why here.
+        Err(e) => {
+            return Err(SandboxError::Invalid(format!("{}: its imports cannot be read: {e}", program.display())))
+        }
     }
     let sid = container_sid(role)?;
     // The job, with every limit set before any process is in it.

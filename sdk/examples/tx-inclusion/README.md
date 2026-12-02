@@ -62,7 +62,8 @@ Its `builderId` is that sha256. A Windows build is reproducible between Windows 
 byte-identical to a Linux build, so publish from the platform verifiers will rebuild on, and say
 which one it is.
 
-The guest needs the risc0 toolchain (rzup), which runs on Linux (CI builds every guest there). From
+The guest needs the risc0 toolchain (rzup), which runs on Linux (no CI job builds the reference
+guests: build it there by hand). From
 the repository root:
 
 ```sh

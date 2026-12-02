@@ -2167,6 +2167,7 @@ mod tests {
         assert!(!control_process.is_null(), "{}", io::Error::last_os_error());
         // SAFETY: just opened.
         let control_process = unsafe { OwnedHandle::from_raw_handle(control_process) };
+        assert!(control.try_wait().unwrap().is_none(), "the control child exited before the check");
         let control_has_it = holds(control_process.as_raw_handle(), event.as_raw_handle());
         let _ = control.kill();
         let _ = control.wait();
@@ -2175,7 +2176,10 @@ mod tests {
         // A worker does not.
         let env: Vec<_> = std::env::vars_os().collect();
         let mut worker = spawn_worker("test", &cmd, env).unwrap();
+        // Alive while it is looked at: an exited process has no handle table, and would pass.
+        assert!(worker.try_wait().unwrap().is_none(), "the worker exited before the check");
         let worker_has_it = holds(worker.process.as_raw_handle(), event.as_raw_handle());
+        assert!(worker.try_wait().unwrap().is_none(), "the worker exited during the check");
         worker.kill().unwrap();
         assert!(!worker_has_it, "a worker inherited a handle not on its list");
     }
