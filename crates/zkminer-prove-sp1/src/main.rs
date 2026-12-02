@@ -1066,6 +1066,12 @@ fn build_prover(
     // `SP1_METAL_TIER_SETTINGS`. A refusal starts no server.
     #[cfg(target_os = "macos")]
     metal_tier::choose_for_server_start()?;
+    // KS1F: the SDK's panic is caught here and reported as this function's error, with its text
+    // and place; the default panic hook's own lines ("thread 'sp1-server-prewarm' panicked at
+    // .../builder.rs:117 ... Connection refused", ZS10 U2) would only repeat it on stderr.
+    quiet_caught_sdk_build_panics();
+    IN_SDK_BUILD.with(|c| c.set(true));
+    SDK_BUILD_PANIC_AT.with(|c| c.borrow_mut().take());
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         tracing::info!("Initializing SP1 CUDA prover...");
         let builder = sp1_sdk::blocking::ProverClient::builder().cuda();
@@ -1074,13 +1080,11 @@ fn build_prover(
             None => builder,
         };
         builder.build()
-    }))
-    .map_err(|e| {
-        let detail = e
-            .downcast_ref::<&str>()
-            .map(|s| (*s).to_string())
-            .or_else(|| e.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "panic with no message".to_string());
+    }));
+    IN_SDK_BUILD.with(|c| c.set(false));
+    let built = built.map_err(|e| {
+        let detail =
+            sdk_build_panic_detail(&*e, SDK_BUILD_PANIC_AT.with(|c| c.borrow_mut().take()));
         format!(
             "{}: could not initialise the SP1 CUDA prover on device {}: {detail}. {}",
             zkminer_prover_protocol::types::WORKER_DECLINED,
@@ -1097,6 +1101,129 @@ fn build_prover(
         metal_tier::server_ended();
     }
     built
+}
+
+thread_local! {
+    /// Set while this thread runs the SDK's `build()` in [`build_prover`], which catches a panic
+    /// there and reports it as its error (KS1F).
+    static IN_SDK_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Where that panic happened (`file:line`), for the error.
+    static SDK_BUILD_PANIC_AT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install, once, a panic hook that prints nothing for a panic [`build_prover`] catches (on a
+/// thread inside the SDK's `build()`, [`IN_SDK_BUILD`]) and records its place instead; every other
+/// panic goes to the hook that was there before (the default one), unchanged.
+///
+/// Why (KS1F; ZS10 U2): the SDK ends `build()` with `.expect("Failed to create the CUDA prover
+/// impl")`. When the server is ended while it starts (the prewarm given up for a warm-up, a planned
+/// restart) or fails to come up, that panic is caught and turned into `build_prover`'s error, which
+/// the caller logs (at info for a prewarm given up on, as the normal path it is). The default hook
+/// printed three more lines first, "thread 'sp1-server-prewarm' panicked at …builder.rs:117 …
+/// Connection refused" and the backtrace note, which the miner relays as WARN lines: an alarm for a
+/// path that recovers by itself. The fork is not changed; nothing is lost (the text and place are
+/// in the error).
+fn quiet_caught_sdk_build_panics() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if IN_SDK_BUILD.with(std::cell::Cell::get) {
+                let at = info
+                    .location()
+                    .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+                SDK_BUILD_PANIC_AT.with(|c| *c.borrow_mut() = at);
+                return;
+            }
+            previous(info);
+        }));
+    });
+}
+
+/// The text of a panic [`build_prover`] caught, with its place when the hook recorded one.
+fn sdk_build_panic_detail(payload: &(dyn std::any::Any + Send), at: Option<String>) -> String {
+    let text = payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "panic with no message".to_string());
+    match at {
+        Some(at) => format!("{text} (panicked at {at})"),
+        None => text,
+    }
+}
+
+#[cfg(test)]
+mod ks1f_build_panic_tests {
+    use super::*;
+
+    /// Child half of [`a_caught_sdk_build_panic_prints_nothing_and_others_still_do`]: inert unless
+    /// `KS1F_PANIC_CHILD` is set. One panic inside the build window (caught, quiet, its place
+    /// recorded), then one outside it (the default hook's lines).
+    #[test]
+    fn ks1f_panic_child() {
+        if std::env::var_os("KS1F_PANIC_CHILD").is_none() {
+            return;
+        }
+        quiet_caught_sdk_build_panics();
+        let caught = std::thread::Builder::new()
+            .name("sp1-server-prewarm".to_string())
+            .spawn(|| {
+                IN_SDK_BUILD.with(|c| c.set(true));
+                let r =
+                    std::panic::catch_unwind(|| -> u32 { panic!("ks1f-quiet Connection refused") });
+                IN_SDK_BUILD.with(|c| c.set(false));
+                let e = r.unwrap_err();
+                sdk_build_panic_detail(&*e, SDK_BUILD_PANIC_AT.with(|c| c.borrow_mut().take()))
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        println!("detail={caught}");
+        let _ = std::thread::spawn(|| panic!("ks1f-loud")).join();
+    }
+
+    /// KS1F: the panic `build_prover` catches prints nothing on stderr and its error carries the
+    /// text and the place; a panic anywhere else still prints the default hook's lines.
+    #[test]
+    fn a_caught_sdk_build_panic_prints_nothing_and_others_still_do() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ks1f_build_panic_tests::ks1f_panic_child",
+                "--nocapture",
+            ])
+            .env("KS1F_PANIC_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let all = format!("{stdout}{stderr}");
+        assert!(
+            stdout.contains("detail=ks1f-quiet Connection refused (panicked at ")
+                && stdout.contains("main.rs:"),
+            "{all}"
+        );
+        assert!(!all.contains("thread 'sp1-server-prewarm'"), "{all}");
+        assert!(
+            all.contains("ks1f-loud"),
+            "the other panic is still printed: {all}"
+        );
+    }
+
+    #[test]
+    fn the_detail_is_the_text_and_the_place() {
+        let s: Box<dyn std::any::Any + Send> = Box::new("Failed to create the CUDA prover impl");
+        assert_eq!(
+            sdk_build_panic_detail(&*s, Some("builder.rs:117:48".into())),
+            "Failed to create the CUDA prover impl (panicked at builder.rs:117:48)"
+        );
+        let s: Box<dyn std::any::Any + Send> = Box::new(String::from("x"));
+        assert_eq!(sdk_build_panic_detail(&*s, None), "x");
+        let s: Box<dyn std::any::Any + Send> = Box::new(7u8);
+        assert_eq!(sdk_build_panic_detail(&*s, None), "panic with no message");
+    }
 }
 
 /// The background start of the handshake (macOS, ZS9; `server_lifecycle`): the server, then the
