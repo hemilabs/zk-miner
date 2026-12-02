@@ -779,7 +779,8 @@ fn render_wallet_staking(f: &mut Frame, area: Rect, state: &MinerState) {
                 ),
                 theme::warning(),
             )));
-            lines.push(Line::from(Span::styled(format!("→ {} held back: stake more", c.jobs), theme::warning())));
+            let why = if c.kept_for_waiting { "room kept for witness" } else { "stake more" };
+            lines.push(Line::from(Span::styled(format!("→ {} held back: {why}", c.jobs), theme::warning())));
         }
 
         // Line 5: utilization bar
@@ -1208,6 +1209,7 @@ mod headroom_verdict_tests {
                 // 2_900.505: shown 2900.50, never 2900.51.
                 cap: 2900 * HEMI + HEMI / 2 + HEMI / 200,
                 jobs: 3,
+                kept_for_waiting: false,
             });
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
             term.draw(|f| render(f, f.area(), &state)).unwrap();
@@ -1215,8 +1217,9 @@ mod headroom_verdict_tests {
             let rows: Vec<String> = (0..buf.area.height)
                 .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
                 .collect();
-            if let Some(amounts) = line_with(&rows, "+100.00 >") {
-                assert!(amounts.contains("2812.50+100.00 > 2900.50 HEMI"), "{w}x{h}: clipped: [{}]", amounts.trim());
+            // Any row showing part of the amounts shows all of them.
+            for row in rows.iter().filter(|r| r.contains("2812") || r.contains("2900")) {
+                assert!(row.contains("2812.50+100.00 > 2900.50 HEMI"), "{w}x{h}: clipped: [{}]", row.trim());
             }
             if w >= 80 && h >= 40 {
                 assert!(line_with(&rows, "by its submitter share").is_some(), "{w}x{h}:

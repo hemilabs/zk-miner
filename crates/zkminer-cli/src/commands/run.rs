@@ -1034,6 +1034,17 @@ mod stop_ladder_tests {
     #[allow(clippy::await_holding_lock)]
     async fn stop_requests_only_move_the_ladder_forward() {
         let _serial = super::tests::JOURNAL_SAVE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        // The process-wide stop state goes back however the test ends (a panic too): other tests
+        // read the phase (`abandoning`, `keeping_lock`) and whether proof starts still count.
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                LADDER_PHASE.store(PHASE_MINING, std::sync::atomic::Ordering::SeqCst);
+                PROVE_STARTS_ENDED.store(false, std::sync::atomic::Ordering::SeqCst);
+                *KEEP_LOCKS_EXEMPT.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
+            }
+        }
+        let _reset = Reset;
         let set = |p| LADDER_PHASE.store(p, std::sync::atomic::Ordering::SeqCst);
         let (kept, close) = (B256::repeat_byte(1), B256::repeat_byte(2));
         assert!(
@@ -5624,7 +5635,9 @@ pub async fn run(
             let (c, st, jr, w) = (client.clone(), state.clone(), journal.clone(), witness_rt.clone());
             let handle = tokio::spawn(async move {
                 if let Some(w) = &w {
-                    w.note_release(jid, "released by the shutdown drain at its release margin").await;
+                    if is_ours_now(&c, jid).await {
+                        w.note_release(jid, "released by the shutdown drain at its release margin").await;
+                    }
                 }
                 release_and_clean(&c, &st, &jr, jid).await;
             });
@@ -5885,12 +5898,10 @@ pub async fn run(
                 .map(|j| j.info.job_id)
                 .collect()
         };
-        // Releases the drain started that are still on their ladder: a second one would race them.
-        for (jid, (_, handle)) in &drain_released {
-            if !handle.is_finished() {
-                still_releasing.insert(*jid);
-            }
-        }
+        // Releases the drain started that are still on their ladder are released here too: a second
+        // release of a job waits for the running one (`ReleaseGuard`), so they are joined below and
+        // counted, rather than left running when the miner exits.
+        let _ = &drain_released;
         let mut doomed: Vec<(u64, B256)> = {
             let j = journal.lock().unwrap_or_else(|e| e.into_inner());
             j.iter()
@@ -6009,14 +6020,26 @@ pub async fn run(
             releasing.push((
                 jid,
                 tokio::spawn(async move {
-                    if let Some(w) = &w {
+                    // A claim a witness task is still sending (deadline unknown): a release now finds
+                    // no lock of ours on chain, keeps the breadcrumb and goes, and the miner exits
+                    // holding whatever lands. Wait (bounded) for it to land first, while that task
+                    // still drives it. Another entry of unknown deadline (no claim in flight) is
+                    // released at once, as before.
+                    let ours = if deadline == 0 {
+                        match &w {
+                            Some(w) if w.drives_lock(jid) => {
+                                let w2 = w.clone();
+                                await_claim_settled(&c, &jr, jid, claim_settle_wait, move || w2.drives_lock(jid)).await
+                            }
+                            _ => is_ours_now(&c, jid).await,
+                        }
+                    } else {
+                        true
+                    };
+                    // The job's lasting verdict only for a lock that is ours: one whose claim never
+                    // landed would be barred from this host until it ends.
+                    if let (Some(w), true) = (&w, ours) {
                         w.note_release(jid, "released at shutdown").await;
-                    }
-                    // A claim sent but not confirmed (the claim's task still drives it): a release
-                    // now finds no lock of ours on chain, keeps the breadcrumb and goes, and the
-                    // miner exits holding whatever lands. Wait (bounded) for it to land first.
-                    if deadline == 0 {
-                        await_claim_settled(&c, &jr, jid, claim_settle_wait).await;
                     }
                     release_and_clean_with_nonce(&c, &st, &jr, jid, pre_nonce).await;
                 }),
@@ -11045,7 +11068,14 @@ async fn miner_brain(
                         cap_refused += 1;
                     }
                     if cap_limit.is_none() {
-                        cap_limit = Some(zkminer_tui::state::CapLimitView { share, held, required, cap, jobs: 0 });
+                        cap_limit = Some(zkminer_tui::state::CapLimitView {
+                            share,
+                            held,
+                            required,
+                            cap,
+                            jobs: 0,
+                            kept_for_waiting: collateral::refused_only_for_reservations(jid, &exposure, collateral_caps),
+                        });
                     }
                 } else {
                     declines.note(jid, decline_reason(&eval.recommendation));
@@ -11540,7 +11570,14 @@ async fn miner_brain(
                         cap_refused += 1;
                     }
                     if cap_limit.is_none() {
-                        cap_limit = Some(zkminer_tui::state::CapLimitView { share, held, required, cap, jobs: 0 });
+                        cap_limit = Some(zkminer_tui::state::CapLimitView {
+                            share,
+                            held,
+                            required,
+                            cap,
+                            jobs: 0,
+                            kept_for_waiting: collateral::refused_only_for_reservations(jid, &exposure, collateral_caps),
+                        });
                     }
                 }
                 continue;
@@ -17470,19 +17507,28 @@ fn lock_seen(journal: &SharedJournal, job_id: B256) -> zkminer_chain::jobs::Lock
 /// ladder's first attempts; the release join's budget bounds it further).
 const ABANDON_CLAIM_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// Whether `job_id`'s record shows this prover holding it now (one read; `false` if unreadable).
+async fn is_ours_now(client: &ChainClient, job_id: B256) -> bool {
+    client.read_job_record(job_id, None).await.is_ok_and(|(rec, _)| rec.prover == client.address)
+}
+
 /// Waits until `job_id`'s record shows this prover holding it, or it is no longer Open (another
-/// prover's, cancelled), or its journal entry is gone (the claim's task gave it up), or `budget` has
-/// passed: whether it is ours.
+/// prover's, cancelled), or its journal entry is gone or `in_flight` says no claim is being sent any
+/// more (the claim's task gave it up), or `budget` has passed: whether it is ours.
 async fn await_claim_settled(
     client: &ChainClient,
     journal: &SharedJournal,
     job_id: B256,
     budget: std::time::Duration,
+    in_flight: impl Fn() -> bool,
 ) -> bool {
     let until = tokio::time::Instant::now() + budget;
     loop {
         if !journal_has(journal, job_id) {
             return false;
+        }
+        if !in_flight() {
+            return is_ours_now(client, job_id).await;
         }
         if let Ok((rec, _)) = client.read_job_record(job_id, None).await {
             if rec.prover == client.address {

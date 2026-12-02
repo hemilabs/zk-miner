@@ -160,17 +160,19 @@ A running simulation is aborted on `JobCancelled`, on `JobClaimed` by another pr
 held here together stays within `[prover] max_locked_stake_fraction` of the stake (same floor). The
 cap is decided after every other claim-gate check. A job over by its own terms is refused; a job
 that passes every other gate but finds its program's, submitter's or the stake's room taken by
-locks held here **reserves** that room: every claim decided after it, inline or witness, counts the
-reservation as held, so the room those locks free as they settle is kept for it rather than taken
-at once by the next inline claim (inline claims decide within a tick; without the reservation a
+locks held here **reserves** that room: every claim decided after it that competes for that share
+(the same program's or submitter's jobs for theirs; every claim for the stake's), inline or witness,
+counts the reservation as held, so the room those locks free as they settle is kept for it rather
+than taken at once by the next inline claim. One job per submitter, and one job for the stake, holds
+room at a time (inline claims decide within a tick; without the reservation a
 witness job lost every such race while its submitter had inline jobs open). The job is looked at
 again every 10 s, and every pass that comes to it renews the reservation, also while this host holds
 it back for the moment (no card free, the signer busy, disk, RAM, an endpoint: those verdicts keep
 the reservation). A reservation lapses 60 s after its last renewal; the claim, an abort, a final
-verdict or a verdict that judges the job takes it back. One job holds room for at most 15 minutes at
-a stretch (a lapse of under a minute does not start a new stretch), then waits 15 minutes without,
-retried every 60 s as any deferred job, so a lock of days does not keep every other claim out with
-it. A waiting job counts only the reservations older than its own, so two waiting jobs never hold
+verdict or a verdict that judges the job takes it back. A submitter's jobs hold room for at most 15
+minutes at a stretch (a lapse of under a minute, or its next job, does not start a new stretch),
+then wait 15 minutes without, retried every 60 s as any deferred job, so a lock of days does not keep
+other claims out with it. A waiting job counts only the reservations older than its own, so two waiting jobs never hold
 each other off. Deferrals (this one among them) take no attempt from the job's count, on which the
 backoff reasons end. Inline claims apply the same caps once a job is evaluated: one the miner would
 claim but the cap holds back is reported as such (the claims summary, the dashboard's "Capped"
@@ -1063,6 +1065,12 @@ resumed.
 | `AF_UNIX` socketpairs; `SCM_RIGHTS` | Connected pairs of duplex byte-mode named pipes (first instance only, remote clients rejected, one instance, nobody opens them by name), overlapped so each read and write keeps its timeout; a handle crosses as a value after `DuplicateHandle`. The runner gets its six channels as inherited handles named by `--handles` |
 | Sealed memfds (module, context, artifacts) | The module and context are delete-on-close files in a miner-private directory, handed over read-only; an artifact is an unnamed pagefile-backed section the broker hands over read-only and the miner copies before use |
 | Retention store: `openat` relative walks, `O_NOFOLLOW`, ext4/xfs/btrfs/zfs/f2fs | `NtCreateFile` relative to the parent's handle, one component at a time, opening every reparse point as itself and refusing it (symlinks, junctions, mount points); NTFS or ReFS on a local volume (a remote or DFS volume is refused whatever name it reports; `allow_any_filesystem` lifts the check, as on Linux); `require_dedicated_mount` means the root of a volume |
+
+Each sandboxed process and its thread get their own descriptor before they run: SYSTEM all, the
+miner's user only to see, wait for and end them, and a Medium label refusing read, write and execute
+up, so no Low-integrity process of the user (a GPU worker running a hostile guest) can open one, as
+the prover's own Low workers are locked down. The loader also prefers System32 for every image, so
+no DLL is taken from beside a sandboxed binary.
 
 **What is weaker or different:**
 

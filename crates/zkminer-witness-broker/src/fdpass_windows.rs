@@ -424,7 +424,9 @@ pub fn pull_artifact(mut remote: RemoteHandle, len: u64) -> io::Result<Vec<u8>> 
     // (no cost to it) faults the copy below on its first page and ends the miner; an image is not an
     // artifact; one shorter than `len` would not map.
     let (attributes, size) = section_basics(section.as_raw_handle())?;
-    if attributes & (SEC_RESERVE | SEC_IMAGE) != 0 {
+    // The broker makes pagefile-backed sections only: a file-backed one's pages are read from its
+    // file, and a read that fails there (a network or placeholder file) faults the copy as well.
+    if attributes & (SEC_RESERVE | SEC_IMAGE | SEC_FILE) != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("the broker's section is not a committed one (attributes {attributes:#x})"),
@@ -439,6 +441,7 @@ pub fn pull_artifact(mut remote: RemoteHandle, len: u64) -> io::Result<Vec<u8>> 
 
 const SECTION_QUERY: u32 = 0x0001;
 const SEC_IMAGE: u32 = 0x0100_0000;
+const SEC_FILE: u32 = 0x0080_0000;
 const SEC_RESERVE: u32 = 0x0400_0000;
 
 /// A section's allocation attributes (`SEC_*`) and size (`NtQuerySection`, SectionBasicInformation).
@@ -651,7 +654,7 @@ mod tests {
         (&s).write_all(b"committed").unwrap();
         seal(&s).unwrap();
         let (attrs, size) = section_basics(s.share().unwrap().as_raw_handle()).unwrap();
-        assert_eq!(attrs & (SEC_RESERVE | SEC_IMAGE), 0, "{attrs:#x}");
+        assert_eq!(attrs & (SEC_RESERVE | SEC_IMAGE | SEC_FILE), 0, "{attrs:#x}");
         assert!(size >= 9);
         // 64 MiB reserved, nothing committed.
         // SAFETY: plain FFI; the handle is owned at once.
@@ -665,8 +668,27 @@ mod tests {
         assert_ne!(attrs & SEC_RESERVE, 0, "{attrs:#x}");
         let peer = BrokerPeer::current().unwrap();
         let value = reserved.into_raw_handle() as usize as u64;
-        let e = pull_artifact(RemoteHandle::new(peer, value), 1 << 20).unwrap_err();
+        let e = pull_artifact(RemoteHandle::new(peer.clone(), value), 1 << 20).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        // A section backed by a file (its pages read from the file, a read that can fail): refused.
+        let dir = std::env::temp_dir().join(format!("zkminer-fdpass-filesection-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("backing");
+        std::fs::write(&path, vec![7u8; 4096]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        const PAGE_READONLY: u32 = 0x02;
+        // SAFETY: plain FFI; the handle is owned at once.
+        let h = unsafe { CreateFileMappingW(file.as_raw_handle() as HANDLE, std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null()) };
+        assert!(!h.is_null(), "{}", io::Error::last_os_error());
+        // SAFETY: just created.
+        let mapped = unsafe { OwnedHandle::from_raw_handle(h as RawHandle) };
+        let (attrs, _) = section_basics(mapped.as_raw_handle()).unwrap();
+        assert_ne!(attrs & SEC_FILE, 0, "{attrs:#x}");
+        let value = mapped.into_raw_handle() as usize as u64;
+        let e = pull_artifact(RemoteHandle::new(peer, value), 4096).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        drop(file);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The broker names the handle the miner pulls: one that is not a section (a pipe end here) is

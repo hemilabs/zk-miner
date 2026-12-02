@@ -798,6 +798,11 @@ pub fn spawn_with_stderr(
     drop(dups);
     drop(stderr_dup);
     let child = SandboxedChild { process, job, port, pid: pi.dwProcessId, memory_limit_hit: AtomicBool::new(false) };
+    // Before its first instruction: a process and thread no Low-integrity process can open.
+    if let Err(e) = lock_down(child.process.as_raw_handle(), thread.as_raw_handle()) {
+        let _ = child.kill();
+        return Err(e);
+    }
     // SAFETY: the suspended main thread.
     if unsafe { ResumeThread(thread.as_raw_handle() as HANDLE) } == u32::MAX {
         let e = os("resuming the sandboxed process");
@@ -805,6 +810,87 @@ pub fn spawn_with_stderr(
         return Err(e);
     }
     Ok(child)
+}
+
+/// The descriptor a sandboxed process gets before it runs. Created with the creator's default, it
+/// would grant this user every right and carry the child's Low label: any Low-integrity process of
+/// the user (a GPU worker running a hostile guest) could open it, inject code, forge an execute's
+/// journal or read the broker's key files. So: SYSTEM all; the owner (this user, at Medium: the
+/// miner) only what it needs past the handles it already holds (see it, wait for it, end it, and
+/// duplicate a handle into it: `WSADuplicateSocketW` opens the broker by its pid for the sockets
+/// the miner hands it); and a
+/// Medium label refusing read, write and execute up, so a Low process gets no right at all (as the
+/// prover's Low workers are locked down, `zkminer_prover::windows_sandbox`).
+const PROCESS_SDDL: &str = "D:P(A;;0x1FFFFF;;;SY)(A;;0x101041;;;OW)S:(ML;;NWNRNX;;;ME)";
+/// The same for its thread: SYSTEM all, the owner query and wait.
+const THREAD_SDDL: &str = "D:P(A;;0x1FFFFF;;;SY)(A;;0x100800;;;OW)S:(ML;;NWNRNX;;;ME)";
+
+/// Sets [`PROCESS_SDDL`] on `process` and [`THREAD_SDDL`] on `thread` (both just created, suspended,
+/// with every right on these handles).
+fn lock_down(process: RawHandle, thread: RawHandle) -> Result<(), SandboxError> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            descriptor: *mut *mut core::ffi::c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn SetKernelObjectSecurity(handle: HANDLE, information: u32, descriptor: *mut core::ffi::c_void) -> i32;
+    }
+    const DACL: u32 = 0x4;
+    const LABEL: u32 = 0x10;
+    for (handle, sddl) in [(process, PROCESS_SDDL), (thread, THREAD_SDDL)] {
+        let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: plain FFI; the descriptor is freed below.
+        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(wide.as_ptr(), 1, &mut sd, std::ptr::null_mut()) } == 0 {
+            return Err(os("building the sandboxed process's descriptor"));
+        }
+        // SAFETY: a live handle with WRITE_DAC and WRITE_OWNER (from CreateProcessW), and a valid
+        // descriptor; a Medium label is at or below this process's own level.
+        let ok = unsafe { SetKernelObjectSecurity(handle as HANDLE, DACL | LABEL, sd) };
+        let err = (ok == 0).then(|| os("locking down the sandboxed process"));
+        // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+        unsafe { LocalFree(sd as _) };
+        if let Some(e) = err {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// The SDDL of `handle`'s DACL and label (for tests and diagnostics).
+pub fn security_sddl(handle: RawHandle) -> io::Result<String> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetKernelObjectSecurity(handle: HANDLE, information: u32, descriptor: *mut core::ffi::c_void, len: u32, needed: *mut u32) -> i32;
+        fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor: *mut core::ffi::c_void,
+            revision: u32,
+            information: u32,
+            out: *mut *mut u16,
+            len: *mut u32,
+        ) -> i32;
+    }
+    let info = 0x4 | 0x10;
+    let mut buf = vec![0u64; 512];
+    let mut needed = 0u32;
+    // SAFETY: plain FFI with a buffer of the size passed.
+    if unsafe { GetKernelObjectSecurity(handle as HANDLE, info, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut needed) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut out: *mut u16 = std::ptr::null_mut();
+    let mut len = 0u32;
+    // SAFETY: a descriptor just read; the string is freed below.
+    if unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(buf.as_mut_ptr().cast(), 1, info, &mut out, &mut len) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `len` UTF-16 units (with the nul), freed after.
+    let s = unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(out, len.saturating_sub(1) as usize)) };
+    // SAFETY: allocated by the conversion.
+    unsafe { LocalFree(out as _) };
+    Ok(s)
 }
 
 /// Duplicates `handle` into `child` (as `SCM_RIGHTS` passes an fd on Linux): the value the child
