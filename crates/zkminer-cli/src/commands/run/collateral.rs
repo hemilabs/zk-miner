@@ -556,12 +556,12 @@ pub(crate) const RESERVATION_TTL: Duration = Duration::from_secs(60);
 /// The longest one submitter's jobs hold room at a stretch: long enough for the locks in a share to
 /// settle in the usual run of things (minutes), short of keeping other claims out while a lock of
 /// days does.
-pub(crate) const MAX_RESERVATION_HOLD: Duration = Duration::from_secs(15 * 60);
+pub(crate) const MAX_RESERVATION_HOLD: Duration = Duration::from_secs(30 * 60);
 
 /// The longest reservations hold room together without a break, whatever their submitters: twice
 /// one submitter's, then none for [`RESERVATION_COOL_OFF`]. A stretch of all ends when nothing is
 /// reserved for [`RESERVATION_TTL`], or with a claim that lands while nothing else is reserved.
-pub(crate) const MAX_ALL_RESERVATIONS_HOLD: Duration = Duration::from_secs(30 * 60);
+pub(crate) const MAX_ALL_RESERVATIONS_HOLD: Duration = Duration::from_secs(60 * 60);
 
 /// After [`MAX_RESERVATION_HOLD`], how long the submitter's jobs wait as any job does (no
 /// reservation) before one may reserve again. A stretch given up sooner (its job judged, cancelled,
