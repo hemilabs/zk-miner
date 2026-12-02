@@ -1066,3 +1066,54 @@ mod tests {
         assert!(cname(OsStr::new("ünïcode")).is_ok());
     }
 }
+
+/// Labels the open file `f` Medium, refusing read and write up: no Low-integrity process of the
+/// user (a GPU worker) can open it with the access `LockFileEx` takes, so none can hold `.lock`
+/// while the miner does not and keep the store from opening. Through a second handle to the same
+/// file object (`ReOpenFile`, never a path), with the right a label needs.
+pub(crate) fn label_no_read_up(f: &File) -> io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Storage::FileSystem::{ReOpenFile, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            descriptor: *mut *mut core::ffi::c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn SetKernelObjectSecurity(handle: HANDLE, information: u32, descriptor: *mut core::ffi::c_void) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+    const WRITE_OWNER: u32 = 0x0008_0000;
+    const LABEL_SECURITY_INFORMATION: u32 = 0x10;
+    // SAFETY: a live handle; the new one is owned below.
+    let h = unsafe {
+        ReOpenFile(
+            f.as_raw_handle() as HANDLE,
+            WRITE_OWNER,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            0,
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: just opened.
+    let h = unsafe { OwnedHandle::from_raw_handle(h as _) };
+    let sddl: Vec<u16> = "S:(ML;;NWNR;;;ME)".encode_utf16().chain([0]).collect();
+    let mut sd = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated string; the descriptor is freed below.
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, std::ptr::null_mut()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a handle with WRITE_OWNER and a valid descriptor; Medium is at or below the caller's.
+    let ok = unsafe { SetKernelObjectSecurity(h.as_raw_handle() as HANDLE, LABEL_SECURITY_INFORMATION, sd) };
+    let err = (ok == 0).then(io::Error::last_os_error);
+    // SAFETY: from ConvertStringSecurityDescriptorToSecurityDescriptorW.
+    unsafe { LocalFree(sd) };
+    err.map_or(Ok(()), Err)
+}

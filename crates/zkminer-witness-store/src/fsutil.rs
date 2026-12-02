@@ -28,8 +28,8 @@ use crate::store::Usage;
 mod win;
 #[cfg(windows)]
 pub(crate) use win::{
-    clear_nonblock, errc, errno, fchmod, fsync_file, fstat_file, is_enoent, is_not_a_real_dir, path_stat,
-    random_bytes, supported_fs_type,
+    clear_nonblock, errc, errno, fchmod, fsync_file, fstat_file, is_enoent, is_not_a_real_dir, label_no_read_up,
+    path_stat, random_bytes, supported_fs_type,
 };
 #[cfg(all(windows, test))]
 pub(crate) use win::errno_error;

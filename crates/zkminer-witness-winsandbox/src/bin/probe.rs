@@ -42,6 +42,12 @@ fn main() {
         say(format!("user_dir_write {}", checks::create_file(&format!("{d}\\probe-wrote-this.tmp"))));
     }
     say(format!("child_process {}", checks::child_process()));
+    // Its own AppContainer folder: denied to it too, so nothing is left there for another job's
+    // process of the same role.
+    say(match get("--container-dir") {
+        Some(d) => format!("container_folder_write {}", checks::create_file(&format!("{d}\\probe-wrote-this.tmp"))),
+        None => "container_folder_write missing --container-dir".into(),
+    });
     // A thread started after: its descriptor names nobody but SYSTEM and the owner's narrow rights
     // (no user or package SID with every right, which a sibling or a Low process could use).
     say(match locked {

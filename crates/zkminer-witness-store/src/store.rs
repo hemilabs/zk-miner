@@ -1107,7 +1107,14 @@ fn take_lock(root: &Path, dir: &Dir, create: bool) -> Result<File, StoreError> {
         return Err(StoreError::layout(&lock_path));
     }
     match lock.try_lock() {
-        Ok(()) => Ok(lock),
+        Ok(()) => {
+            // Windows: closed to Low-integrity processes of the user, which could otherwise take
+            // the lock while the miner does not hold it (across a restart) and keep the store from
+            // opening. Best effort: a store on a volume without labels still opens.
+            #[cfg(windows)]
+            let _ = crate::fsutil::label_no_read_up(&lock);
+            Ok(lock)
+        }
         Err(TryLockError::WouldBlock) => Err(StoreError::unavailable(UnavailableKind::LockHeld, root)),
         Err(TryLockError::Error(e)) => Err(StoreError::io(e, &lock_path)),
     }

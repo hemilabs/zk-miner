@@ -29,8 +29,9 @@
 //! reservations only, so two of them waiting at once never hold each other off. A submitter's jobs
 //! hold room for at most [`MAX_RESERVATION_HOLD`] at a stretch, then may not reserve for
 //! [`RESERVATION_COOL_OFF`]: a lock that keeps the share full for days must not keep every other
-//! claim out with it. A reservation keeps every share that holds its job back, and is counted only
-//! by the claims competing for one of them ([`Shares`]).
+//! claim out with it, and all reservations together, whatever their submitters, for at most
+//! [`MAX_ALL_RESERVATIONS_HOLD`]. A reservation keeps every share that holds its job back, and is
+//! counted only by the claims competing for one of them ([`Shares`]).
 //!
 //! A job leaves the count only once its lock is settled (fulfilled, released, slashed, or no longer
 //! ours). Not once it is proven: a proof whose fulfil cannot be sent still loses the whole lock. Nor
@@ -467,6 +468,13 @@ struct Registry {
     /// The jobs admitted from a stretch whose claim has not landed yet, and the `since` of that
     /// stretch: [`claimed`] ends it whichever job of the submitter holds it by then.
     pending: HashMap<B256, (Address, Instant)>,
+    /// The stretch of all reservations together, whatever their submitters (`holder` unused): many
+    /// allowlisted addresses taking turns must not keep room reserved without a break, each within
+    /// its own limit ([`MAX_ALL_RESERVATIONS_HOLD`]).
+    all: Option<Stretch>,
+    /// Until when no job may reserve, after all reservations together held room for
+    /// [`MAX_ALL_RESERVATIONS_HOLD`].
+    all_cooling: Option<Instant>,
 }
 
 /// A submitter's stretch of reservations ([`Registry::stretch`]).
@@ -550,6 +558,11 @@ pub(crate) const RESERVATION_TTL: Duration = Duration::from_secs(60);
 /// days does.
 pub(crate) const MAX_RESERVATION_HOLD: Duration = Duration::from_secs(15 * 60);
 
+/// The longest reservations hold room together without a break, whatever their submitters: twice
+/// one submitter's, then none for [`RESERVATION_COOL_OFF`]. A stretch of all ends when nothing is
+/// reserved for [`RESERVATION_TTL`], or with a claim that lands while nothing else is reserved.
+pub(crate) const MAX_ALL_RESERVATIONS_HOLD: Duration = Duration::from_secs(30 * 60);
+
 /// After [`MAX_RESERVATION_HOLD`], how long the submitter's jobs wait as any job does (no
 /// reservation) before one may reserve again. A stretch given up sooner (its job judged, cancelled,
 /// no longer waiting) costs as long as it held room: a caller cannot hold room nearly all the time by
@@ -622,6 +635,25 @@ impl Registry {
             *c = (*c).max(until);
         }
         self.cooling.retain(|_, until| *until > now);
+        // The stretch of all: dropped as a submitter's is, a cool-off as long as it held (at most
+        // the cool-off) when it ran to its end, none otherwise (one submitter's limit charges that).
+        if let Some(st) = self.all.filter(|st| st.last.max(st.keep) + RESERVATION_TTL <= now) {
+            if st.last.duration_since(st.since) >= MAX_ALL_RESERVATIONS_HOLD {
+                self.all_cooling = Some(st.last + RESERVATION_COOL_OFF);
+            }
+            self.all = None;
+        }
+        if self.all_cooling.is_some_and(|c| c <= now) {
+            self.all_cooling = None;
+        }
+    }
+
+    /// Ends the stretch of all reservations: every reservation dropped, none for
+    /// [`RESERVATION_COOL_OFF`].
+    fn cool_off_all(&mut self, now: Instant) {
+        self.reserved.clear();
+        self.all = None;
+        self.all_cooling = Some(now + RESERVATION_COOL_OFF);
     }
 }
 
@@ -657,6 +689,9 @@ pub(crate) fn admit(jid: B256, job: Exposure, caps: Caps) -> CapVerdict {
             if let Some(s) = r.stretch.get_mut(&job.submitter).filter(|s| s.holder == jid) {
                 s.keep = s.keep.max(now + CLAIM_GRACE);
                 r.pending.insert(jid, (job.submitter, s.since));
+                if let Some(all) = r.all.as_mut() {
+                    all.keep = all.keep.max(now + CLAIM_GRACE);
+                }
             }
             r.held.insert(jid, job);
         }
@@ -678,6 +713,10 @@ pub(crate) fn claimed(jid: B256, submitter: Address) {
 fn claimed_at(jid: B256, submitter: Address, now: Instant) {
     with_registry(|r| {
         let Some((s, since)) = r.pending.remove(&jid) else { return };
+        // Nothing else reserved: the stretch of all ends with the claim too.
+        if !r.reserved.values().any(|v| v.until > now) {
+            r.all = None;
+        }
         if s != submitter || r.stretch.get(&submitter).is_none_or(|st| st.since != since) {
             return;
         }
@@ -715,6 +754,15 @@ fn reserve_shares_at(jid: B256, job: Exposure, shares: Shares, now: Instant) -> 
     with_registry(|r| {
         r.purge(now);
         let submitter = job.submitter;
+        let all_since = r.all.map_or(now, |a| a.since);
+        if r.all_cooling.is_some() {
+            r.reserved.remove(&jid);
+            return false;
+        }
+        if now.duration_since(all_since) >= MAX_ALL_RESERVATIONS_HOLD {
+            r.cool_off_all(now);
+            return false;
+        }
         let taken = r.cooling.contains_key(&submitter)
             || r.reserved.iter().any(|(j, v)| {
                 *j != jid
@@ -745,9 +793,12 @@ fn reserve_shares_at(jid: B256, job: Exposure, shares: Shares, now: Instant) -> 
             r.cool_off(submitter, now);
             return false;
         }
-        // Never past the stretch's end.
-        let until = (now + RESERVATION_TTL).min(since + MAX_RESERVATION_HOLD);
+        // Never past the stretch's end, nor the stretch of all's.
+        let until = (now + RESERVATION_TTL).min(since + MAX_RESERVATION_HOLD).min(all_since + MAX_ALL_RESERVATIONS_HOLD);
         r.reserved.insert(jid, Reservation { exposure: job, shares, seq, until, since });
+        let all = r.all.get_or_insert(Stretch { holder: B256::ZERO, seq: 0, since: now, last: until, keep: until });
+        all.last = all.last.max(until);
+        all.keep = all.keep.max(until);
         let keep = kept.map_or(until, |k| k.max(until));
         r.stretch.insert(submitter, Stretch { holder: jid, seq, since, last: until, keep });
         true
@@ -771,7 +822,16 @@ fn renew_at(jid: B256, now: Instant) {
             r.cool_off(v.exposure.submitter, now);
             return;
         }
-        let until = (now + RESERVATION_TTL).min(v.since + MAX_RESERVATION_HOLD);
+        let all_since = r.all.map_or(now, |a| a.since);
+        if now.duration_since(all_since) >= MAX_ALL_RESERVATIONS_HOLD {
+            r.cool_off_all(now);
+            return;
+        }
+        let until = (now + RESERVATION_TTL).min(v.since + MAX_RESERVATION_HOLD).min(all_since + MAX_ALL_RESERVATIONS_HOLD);
+        if let Some(all) = r.all.as_mut() {
+            all.last = all.last.max(until);
+            all.keep = all.keep.max(until);
+        }
         if let Some(v) = r.reserved.get_mut(&jid) {
             v.until = until;
         }
@@ -1615,6 +1675,8 @@ mod tests {
             r.stretch.clear();
             r.cooling.clear();
             r.pending.clear();
+            r.all = None;
+            r.all_cooling = None;
         });
     }
 
@@ -1955,6 +2017,35 @@ mod tests {
         with_registry(|r| r.reserved.get_mut(&n).unwrap().until = start + Duration::from_secs(1));
         let counted = with_registry(|r| r.counted(n, &job(3, 11, FLOOR), start + Duration::from_secs(2)).contains_key(&y));
         assert!(counted);
+    }
+
+    /// Many submitters taking turns (allowlisted addresses of one caller) hold room together for at
+    /// most `MAX_ALL_RESERVATIONS_HOLD`, then none may reserve for the cool-off; a pause of a TTL
+    /// with nothing reserved starts over.
+    #[test]
+    fn submitters_taking_turns_are_held_to_one_limit_together() {
+        let _turn = registry_turn();
+        let ids: Vec<B256> = (0xe1..=0xe6).map(B256::repeat_byte).collect();
+        let _cleared = Cleared::new(&ids);
+        let t0 = Instant::now();
+        // Submitters 10..15 each hold room for under their own limit, back to back.
+        let mut t = Duration::ZERO;
+        let mut k = 0;
+        while t < MAX_ALL_RESERVATIONS_HOLD {
+            let (id, j) = (ids[k % ids.len()], job(1, 10 + k as u8, FLOOR));
+            let start = t;
+            while t < start + Duration::from_secs(10 * 60) && t < MAX_ALL_RESERVATIONS_HOLD {
+                assert!(reserve_at(id, j, Shares::STAKE, t0 + t), "{t:?}");
+                t += Duration::from_secs(50);
+            }
+            unreserve(id);
+            with_registry(|r| { r.stretch.clear(); r.cooling.clear(); });
+            k += 1;
+        }
+        assert!(!reserve_at(ids[5], job(9, 99, FLOOR), Shares::STAKE, t0 + t));
+        assert!(with_registry(|r| r.all_cooling.is_some()));
+        assert!(!reserve_at(ids[5], job(9, 99, FLOOR), Shares::STAKE, t0 + t + RESERVATION_COOL_OFF - Duration::from_secs(1)));
+        assert!(reserve_at(ids[5], job(9, 99, FLOOR), Shares::STAKE, t0 + t + RESERVATION_COOL_OFF + Duration::from_secs(1)));
     }
 
     /// The time an admitted claim takes to land is not hold time: a claim lost after a minute's
