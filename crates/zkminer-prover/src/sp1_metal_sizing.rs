@@ -194,6 +194,12 @@ pub struct HostMemory {
     /// What a restart of this worker's own server would free (its group's footprint less the
     /// worker's): 0 at the first start; ZS3d's reading while a server runs.
     pub own_server_held: u64,
+    /// The `phys_footprint` of the SP1 measure workers of the dispatcher that started this worker
+    /// (KS1D D1; macOS, 0 elsewhere and for a worker started by hand). A warm one keeps its CPU
+    /// prover (about 7 GiB) until the dispatcher recycles it, which it does before every SP1 proof
+    /// that needs the memory (`make_host_room`), so it is memory the server will have when it
+    /// proves, like [`HostMemory::own_server_held`].
+    pub sp1_measure_held: u64,
     /// The SP1 worker's own `phys_footprint` now (its CPU prover included once built).
     pub worker_held: u64,
     /// The worker's footprint ceiling (`ZKMINER_WORKER_MAX_FOOTPRINT_BYTES`), if any: ZS2's guard
@@ -217,14 +223,18 @@ impl HostMemory {
             working_set,
             risc0_held: 0,
             own_server_held: 0,
+            sp1_measure_held: 0,
             worker_held: 0,
             ceiling,
         }
     }
 
-    /// What the worker's group may grow into: available, plus what its own server's restart frees.
+    /// What the worker's group may grow into: available, plus what its own server's restart frees
+    /// and what the dispatcher's SP1 measure workers hold (recycled before an SP1 proof).
     pub fn usable(&self) -> u64 {
-        self.available.saturating_add(self.own_server_held)
+        self.available
+            .saturating_add(self.own_server_held)
+            .saturating_add(self.sp1_measure_held)
     }
 
     /// The worker's own peak while `setting`'s server runs: what it holds (at least
@@ -528,6 +538,7 @@ mod tests {
             working_set,
             risc0_held: 0,
             own_server_held: 0,
+            sp1_measure_held: 0,
             worker_held: 2 << 20,
             ceiling: Some(host_ram.saturating_sub(RESERVE_BYTES)),
         }
@@ -801,6 +812,28 @@ mod tests {
         ));
     }
 
+    /// KS1D D1: what the dispatcher's SP1 measure workers hold is usable (it recycles them before
+    /// an SP1 proof), and committed nowhere: the KS1C soak's start, 17.1 GiB free + inactive
+    /// beside a 4.8 GiB idle server and a 7.5 GiB warm measure worker.
+    #[test]
+    fn the_sp1_measure_workers_are_usable() {
+        let mut m = mac(36 * GIB, gib(17.1), THIS_MAC_WS);
+        m.own_server_held = gib(4.8);
+        m.risc0_held = gib(2.1);
+        assert!(choose(&m, 0).is_err());
+        m.sp1_measure_held = gib(7.5);
+        assert_eq!(m.usable(), gib(17.1) + gib(4.8) + gib(7.5));
+        assert_eq!(choose(&m, GIB), Ok(Setting::Pow28));
+        assert_eq!(
+            m.committed(Setting::Pow28, 0),
+            HostMemory {
+                sp1_measure_held: 0,
+                ..m
+            }
+            .committed(Setting::Pow28, 0)
+        );
+    }
+
     /// What the worker's own server holds is usable (a restart frees it, ZS3d); what the worker
     /// itself holds is in the group's peak (ceiling, RAM) but not grown again (condition 1).
     #[test]
@@ -918,6 +951,7 @@ mod tests {
                                     working_set: ws,
                                     risc0_held: held,
                                     own_server_held: 0,
+                                    sp1_measure_held: 0,
                                     worker_held: worker,
                                     ceiling,
                                 };

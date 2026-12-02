@@ -37,10 +37,30 @@
 //!   and the dwell, so a deeper drop never comes back to the top setting sooner than a shallow one.
 //! - **No flapping.** A drop within [`Config::flap_window`] of a rise doubles both holds (up to
 //!   2^[`Config::max_backoff`] times), and the doubling decays by one step per quiet flap window.
-//! - **Beside RISC Zero.** A rise is judged with the RISC Zero workers charged at the most they
-//!   held over [`Config::risc0_horizon`], not only now: SP1 never rises into memory that a RISC
-//!   Zero worker has used recently and is likely to need again, so the two backends do not take
-//!   turns pushing each other out. A drop is judged on the reading as it is.
+//! - **Beside RISC Zero** (KS1D D1). On a Mac the dispatcher runs one proof at a time on the Apple
+//!   GPU (the per-GPU lock `metal:0` is shared by both backends), recycles the other backend's
+//!   idle workers before a proof when it needs their memory (`make_host_room`), and the SP1 server
+//!   trims itself to about 5.2 GiB when idle. So:
+//!   - **Samples taken while RISC Zero work holds the Apple GPU** ([`Sample::risc0_busy`]: the
+//!     dispatcher's busy marker, during a RISC Zero proof, benchmark or calibration) are not
+//!     judged: they carry that work's transient (12-13 GiB for a large proof), which says nothing
+//!     about whether SP1's own setting fits beside the RISC Zero workers as they will be when SP1
+//!     proves. Such a sample is neither a misfit nor a fitting sample, and neither breaks nor
+//!     confirms a rise's or a resume's window (the time still runs, as for a sample during SP1's
+//!     own proof). Critical memory pressure is the exception: the Mac is short whoever holds the
+//!     memory, and it acts as on any other sample.
+//!   - **A rise or a resume charges the RISC Zero workers at what they hold now** (idle, between
+//!     proofs). [`Config::risc0_horizon`] (default 0) can charge them instead at the most they held
+//!     over that look-back, as before KS1D (1800 s): the KS1C soak found that on a 36 GB M5 Max it
+//!     kept SP1 paused for 31 minutes after one RISC Zero proof and `2^28` out of reach for as long
+//!     as RISC Zero proved every half hour, while the same hour with the adaptation off ran every
+//!     SP1 proof at `2^28` beside RISC Zero with no overlap and no swap.
+//!   - **The dispatcher's SP1 measure workers count as usable** (`HostMemory::sp1_measure_held`):
+//!     a warm one keeps its CPU prover (about 7 GiB) until the dispatcher recycles it before the
+//!     next SP1 proof. Charged as missing, it paused SP1 at the KS1C soak's start and broke every
+//!     window towards `2^28` at each SP1 job's measurement.
+//!   - **A drop is judged on the reading as it is**: memory taken by other apps, or by RISC Zero
+//!     workers between proofs, still downshifts or pauses SP1.
 //!
 //! The worker (`zkminer-prove-sp1`, `metal_tier`) feeds it, applies its level as a cap on ZS3's
 //! start-time choice, restarts the server between jobs when the level and the running setting
@@ -139,6 +159,10 @@ pub struct Sample {
     /// A proof (or its Groth16 helper) was running when it was taken: the sample can only count
     /// against the level (see the module documentation).
     pub busy: bool,
+    /// RISC Zero work (a proof, a benchmark or a calibration) held the Apple GPU when it was taken
+    /// (the dispatcher's busy marker): the sample is not judged, unless the pressure is critical
+    /// (see the module documentation, "Beside RISC Zero").
+    pub risc0_busy: bool,
 }
 
 /// The adaptation's knobs. [`Config::DEFAULT`] unless the environment sets them
@@ -163,7 +187,9 @@ pub struct Config {
     /// a warm server, M5 Max: 0.4-1.4 GiB at 2^27, 0.3-1.05 GiB at 2^28). Within the 3 GiB reserve
     /// every line holds; ZS2's footprint guard stays the emergency stop.
     pub busy_allowance: u64,
-    /// How far back a rise looks at what the RISC Zero workers held.
+    /// How far back a rise or a resume looks at what the RISC Zero workers held: 0 (the default)
+    /// charges them at what they hold at the sample; more charges them at their most over that
+    /// time (the rule before KS1D, 1800 s).
     pub risc0_horizon: Duration,
     /// A drop this soon after a rise doubles the holds; each such window without a drop halves
     /// them again.
@@ -196,8 +222,8 @@ pub const CONFIG_ENVS: [(&str, &str); 10] = [
 impl Config {
     /// Downshift after 3 samples (15 s), upshift after 5 minutes at 1 GiB of margin and 10 minutes
     /// after any change, resume after 1 minute; a sample during a proof a misfit only 2 GiB under
-    /// the line; RISC Zero looked back on for 30 minutes; 30 s of settling after each server
-    /// start.
+    /// the line; RISC Zero charged at what it holds now (no look-back, KS1D D1); 30 s of settling
+    /// after each server start.
     pub const DEFAULT: Config = Config {
         sample: Duration::from_secs(5),
         down_samples: 3,
@@ -206,7 +232,7 @@ impl Config {
         dwell: Duration::from_secs(600),
         margin: sizing::GIB,
         busy_allowance: 2 * sizing::GIB,
-        risc0_horizon: Duration::from_secs(1800),
+        risc0_horizon: Duration::ZERO,
         flap_window: Duration::from_secs(1800),
         max_backoff: 4,
         settle: Duration::from_secs(30),
@@ -437,7 +463,8 @@ impl Adapter {
         ))
     }
 
-    /// `m` with the RISC Zero workers charged at the most they held over the horizon.
+    /// `m` with the RISC Zero workers charged at the most they held over the horizon (what they
+    /// hold at this sample when the horizon is 0, the default).
     fn with_risc0_peak(&self, m: &HostMemory) -> HostMemory {
         let peak = self.risc0.iter().map(|&(_, b)| b).max().unwrap_or(0);
         HostMemory {
@@ -468,6 +495,12 @@ impl Adapter {
         self.record_risc0(s.at, m.risc0_held);
         // Before the first server start ZS3's rule decides; there is nothing to adapt yet.
         let level = self.level?;
+        // RISC Zero work holds the Apple GPU: its transient says nothing about SP1's own fit
+        // (KS1D D1). Not a misfit, not a fitting sample, and the windows are left as they are; only
+        // critical pressure acts.
+        if s.risc0_busy && s.pressure != Pressure::Critical {
+            return None;
+        }
         // A server that has just started: its memory is still moving (see `Config::settle`); only
         // critical pressure acts meanwhile.
         if s.pressure != Pressure::Critical
@@ -573,13 +606,17 @@ impl Adapter {
                 if held < self.up_hold(s.at) || !dwelt {
                     return None;
                 }
+                let risc0 = if self.cfg.risc0_horizon.is_zero() {
+                    "what it holds now".to_string()
+                } else {
+                    format!("its most in the last {}s", self.cfg.risc0_horizon.as_secs())
+                };
                 let reason = format!(
                     "2^28 has fitted with a {:.2} GiB margin for {}s (RISC Zero charged at {:.2} \
-                     GiB, its most in the last {}s)",
+                     GiB, {risc0})",
                     gib(self.cfg.margin),
                     held.as_secs(),
                     gib(charged.risc0_held),
-                    self.cfg.risc0_horizon.as_secs()
                 );
                 Some(self.set_level(s.at, Level::Run(Setting::Pow28), reason))
             }
@@ -801,6 +838,7 @@ mod tests {
             working_set: WS,
             risc0_held: 0,
             own_server_held: 0,
+            sp1_measure_held: 0,
             worker_held: 55 << 20,
             ceiling: Some(33 * GIB),
         }
@@ -845,6 +883,7 @@ mod tests {
                 memory: Some(mac(u)),
                 pressure: Pressure::Normal,
                 busy: false,
+                risc0_busy: false,
             };
             if let Some(c) = a.observe(&s) {
                 out.push((at.as_secs(), c));
@@ -902,6 +941,7 @@ mod tests {
                 memory: Some(mac(u)),
                 pressure: Pressure::Normal,
                 busy: false,
+                risc0_busy: false,
             };
             if let Some(c) = a.observe(&s) {
                 ch.push((at.as_secs(), c));
@@ -929,6 +969,7 @@ mod tests {
                 memory: Some(mac(*u)),
                 pressure: Pressure::Normal,
                 busy: false,
+                risc0_busy: false,
             };
             if let Some(c) = a.observe(&s) {
                 got = Some((at.as_secs(), c.to));
@@ -1031,6 +1072,7 @@ mod tests {
                 memory,
                 pressure: Pressure::Normal,
                 busy: false,
+                risc0_busy: false,
             }) {
                 rose = Some((at.as_secs(), c));
             }
@@ -1051,6 +1093,7 @@ mod tests {
             memory: Some(mac(u)),
             pressure: Pressure::Normal,
             busy: false,
+            risc0_busy: false,
         };
         // 2^27's line is 23.45 GiB: four samples under it within 10 s of the start, then fine.
         for t in [2, 4, 6, 8] {
@@ -1087,6 +1130,7 @@ mod tests {
             memory: Some(mac(30.0)),
             pressure: p,
             busy: false,
+            risc0_busy: false,
         };
         assert!(a.observe(&s(5, Pressure::Warning)).is_none());
         let c = a.observe(&s(10, Pressure::Critical)).expect("drop");
@@ -1104,54 +1148,190 @@ mod tests {
         assert_eq!(c.to, Level::Paused);
     }
 
-    /// RISC Zero charged at its recent peak: while a RISC Zero worker holds 12 GiB, 2^28 does not
-    /// fit the 36 GiB of RAM (22 + 12 + 3 committed), 2^27 does. Once it idles at 1 GiB, SP1 still
-    /// does not rise until the 12 GiB samples have left the look-back horizon: it never rises into
-    /// memory RISC Zero used a moment ago.
+    /// KS1D D1: a rise charges RISC Zero at what it holds now. While a RISC Zero worker holds
+    /// 12 GiB, 2^28 does not fit the 36 GiB of RAM (22 + 12 + 3 committed), 2^27 does; once it
+    /// idles at 1 GiB, 2^28 rises after the up hold and the dwell, not after a look-back. The knob
+    /// ([`Config::risc0_horizon`]) still restores the look-back: then the rise waits until the
+    /// 12 GiB samples have left the horizon.
     #[test]
-    fn a_rise_respects_risc0s_recent_peak() {
-        let mut a = Adapter::new(quick());
-        a.started(Duration::ZERO, Setting::Pow27);
-        let mut first_rise = None;
-        for i in 1..400u64 {
-            let at = Duration::from_secs(5 * i);
-            let mut m = mac(30.0);
-            // RISC Zero proves at 12 GiB for the first two minutes, then idles at 1 GiB.
-            m.risc0_held = if i <= 24 { 12 * GIB } else { GIB };
-            if let Some(c) = a.observe(&Sample {
-                at,
-                memory: Some(m),
-                pressure: Pressure::Normal,
-                busy: false,
-            }) {
-                first_rise.get_or_insert((at.as_secs(), c));
+    fn a_rise_charges_risc0_at_what_it_holds_now() {
+        assert_eq!(Config::DEFAULT.risc0_horizon, Duration::ZERO);
+        let first_rise = |horizon: u64| {
+            let mut a = Adapter::new(Config {
+                risc0_horizon: Duration::from_secs(horizon),
+                ..quick()
+            });
+            a.started(Duration::ZERO, Setting::Pow27);
+            for i in 1..400u64 {
+                let at = Duration::from_secs(5 * i);
+                let mut m = mac(30.0);
+                // RISC Zero proves at 12 GiB for the first two minutes, then idles at 1 GiB.
+                m.risc0_held = if i <= 24 { 12 * GIB } else { GIB };
+                if let Some(c) = a.observe(&Sample {
+                    at,
+                    memory: Some(m),
+                    pressure: Pressure::Normal,
+                    busy: false,
+                    risc0_busy: false,
+                }) {
+                    assert_eq!(c.to, Level::Run(Setting::Pow28), "{}", c.reason);
+                    return Some((at.as_secs(), c.reason));
+                }
             }
-        }
-        let (t, c) = first_rise.expect("rises once the peak is out of the horizon");
-        // The 12 GiB samples leave the 600 s horizon at t = 120 + 600; then the 60 s hold.
+            None
+        };
+        // Now: the quiet window starts at t = 125, and the 120 s dwell (from the start) has passed
+        // by then; the 60 s up hold ends at t = 185.
+        let (t, reason) = first_rise(0).expect("rises once RISC Zero idles");
+        assert_eq!(t, 185, "{reason}");
+        assert!(reason.contains("what it holds now"), "{reason}");
+        // The old rule, by the knob: the 12 GiB samples leave the 600 s horizon at t = 120 + 600,
+        // then the 60 s hold.
+        let (t, reason) = first_rise(600).expect("rises once the peak is out of the horizon");
         assert!(t >= 720 + 60, "{t}");
-        assert_eq!(c.to, Level::Run(Setting::Pow28));
-        // Without the look-back it would have risen at the first quiet window.
-        let mut cfg = quick();
-        cfg.risc0_horizon = Duration::ZERO;
-        let mut b = Adapter::new(cfg);
-        b.started(Duration::ZERO, Setting::Pow27);
-        let mut rose = None;
-        for i in 1..400u64 {
-            let at = Duration::from_secs(5 * i);
-            let mut m = mac(30.0);
-            m.risc0_held = if i <= 24 { 12 * GIB } else { GIB };
-            if let Some(c) = b.observe(&Sample {
-                at,
+        assert!(reason.contains("its most in the last 600s"), "{reason}");
+        // The knob is read from the environment.
+        let (cfg, w) = Config::from_lookup(|k| {
+            (k == "ZKMINER_SP1_METAL_ADAPT_RISC0_SECS").then(|| "1800".to_string())
+        });
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(cfg.risc0_horizon, Duration::from_secs(1800));
+    }
+
+    /// What one of the KS1C soak's hours looks like to the adaptation, as a trace at the defaults
+    /// (5 s samples, a settled start at 2^28): an SP1 proof (18 s, the core phase 0.9 GiB under the
+    /// idle figure, then the Groth16 helper's inflated reading), 45 s idle, a RISC Zero proof
+    /// (20 s, its workers at 13.3 GiB and the usable figure `idle - 10.4` GiB), 45 s idle, and so
+    /// on for an hour. Between proofs the RISC Zero worker idles at 2.95 GiB. `marker`: whether the
+    /// dispatcher's busy marker covers the RISC Zero proofs; `hog`: `(from, to, gib)` another app
+    /// taking `gib` GiB of the usable figure from `from` to `to` seconds. Returns the changes.
+    fn soak_hour(
+        cfg: Config,
+        idle: f64,
+        marker: bool,
+        hog: Option<(u64, u64, f64)>,
+    ) -> (Adapter, Vec<(u64, Change)>) {
+        let mut a = Adapter::new(Config {
+            settle: Duration::ZERO,
+            ..cfg
+        });
+        a.started(Duration::ZERO, Setting::Pow28);
+        let period = 18 + 45 + 20 + 45;
+        let mut ch = Vec::new();
+        for t in (5..3600).step_by(5) {
+            let d = t % period;
+            let (mut usable, risc0, busy, risc0_busy) = match d {
+                d if d < 8 => (idle - 0.9, 2.95, true, false),
+                d if d < 18 => (idle + 4.0, 2.95, true, false),
+                d if (63..83).contains(&d) => (idle - 10.4, 13.3, false, marker),
+                _ => (idle, 2.95, false, false),
+            };
+            if let Some((from, to, gib)) = hog {
+                if (from..to).contains(&t) {
+                    usable -= gib;
+                }
+            }
+            let mut m = mac(usable);
+            m.risc0_held = (risc0 * GIB as f64) as u64;
+            if let Some(c) = a.observe(&Sample {
+                at: Duration::from_secs(t),
                 memory: Some(m),
                 pressure: Pressure::Normal,
-                busy: false,
+                busy,
+                risc0_busy,
             }) {
-                rose.get_or_insert(at.as_secs());
-                let _ = c;
+                ch.push((t, c));
             }
         }
-        assert!(rose.is_some_and(|r| r < 720), "{rose:?}");
+        (a, ch)
+    }
+
+    /// KS1D D1: RISC Zero proofs alternating with SP1's, each under the dispatcher's busy marker,
+    /// leave SP1 at 2^28 for the hour, at the defaults and at the old 30-minute look-back alike
+    /// (the samples during RISC Zero work are not judged, and at 2^28 there is no rise for the
+    /// look-back to hold back). Without the marker the same hour drops SP1 at the first RISC Zero proof (KS1C run
+    /// A's 04:21:59), which is what the marker is for.
+    #[test]
+    fn alternating_risc0_proofs_under_the_marker_keep_sp1_at_2p28() {
+        let idle = 28.0;
+        for horizon in [0, 1800] {
+            let cfg = Config {
+                risc0_horizon: Duration::from_secs(horizon),
+                ..Config::DEFAULT
+            };
+            let (a, ch) = soak_hour(cfg, idle, true, None);
+            assert!(ch.is_empty(), "horizon {horizon}: {:?}", levels(&ch));
+            assert_eq!(a.level(), Some(Level::Run(Setting::Pow28)));
+        }
+        let (_, ch) = soak_hour(Config::DEFAULT, idle, false, None);
+        let (t, c) = ch.first().expect("drops without the marker");
+        assert!(
+            c.is_drop() && (63..128).contains(&(t % 128)),
+            "{t}: {}",
+            c.reason
+        );
+    }
+
+    /// KS1D D1 keeps the drop rules for real shortages: another app taking memory while RISC Zero
+    /// and SP1 alternate (the marker in place) still downshifts SP1, or pauses it, from the idle
+    /// samples between the proofs; and once the app has gone SP1 resumes and rises again although
+    /// RISC Zero samples interleave with the windows (they neither break nor confirm them).
+    #[test]
+    fn a_hog_without_the_marker_still_drops_and_pauses_sp1() {
+        let idle = 28.0;
+        // A 4 GiB hog: 24 GiB usable is under 2^28's line (24.95 GiB), over 2^27's (23.45 GiB).
+        let (_, ch) = soak_hour(Config::DEFAULT, idle, true, Some((600, 3600, 4.0)));
+        assert_eq!(
+            levels(&ch).first().map(|c| c.1),
+            Some("2^27"),
+            "{:?}",
+            levels(&ch)
+        );
+        assert!(ch[0].0 >= 600 && ch[0].0 < 700, "{}", ch[0].0);
+        // A 7 GiB hog for 15 minutes: paused; then a resume to 2^27 and, after the up hold and
+        // the dwell, 2^28, while the RISC Zero proofs go on under the marker.
+        let (a, ch) = soak_hour(Config::DEFAULT, idle, true, Some((600, 1500, 7.0)));
+        let lv = levels(&ch);
+        assert_eq!(lv.first().map(|c| c.1), Some("paused"), "{lv:?}");
+        assert!(lv.first().is_some_and(|c| c.0 < 700), "{lv:?}");
+        let resumed = lv
+            .iter()
+            .find(|c| c.1 == "2^27" && c.0 >= 1500)
+            .expect("resumes");
+        // The resume hold is 60 s; RISC Zero's 20 s under the marker does not restart it.
+        assert!(resumed.0 <= 1500 + 128 + 60, "{lv:?}");
+        let rose = lv.iter().find(|c| c.1 == "2^28").expect("rises again");
+        assert!(rose.0 > resumed.0, "{lv:?}");
+        assert_eq!(a.level(), Some(Level::Run(Setting::Pow28)), "{lv:?}");
+    }
+
+    /// KS1D D1: critical memory pressure while RISC Zero work holds the Apple GPU still drops SP1
+    /// on its one sample (the Mac is short whoever holds the memory); warning pressure then is
+    /// not judged.
+    #[test]
+    fn critical_pressure_during_risc0_work_still_drops() {
+        let mut a = Adapter::new(Config {
+            settle: Duration::ZERO,
+            ..Config::DEFAULT
+        });
+        a.started(Duration::ZERO, Setting::Pow28);
+        let s = |t, p| {
+            let mut m = mac(17.0);
+            m.risc0_held = 13 * GIB;
+            Sample {
+                at: Duration::from_secs(t),
+                memory: Some(m),
+                pressure: p,
+                busy: false,
+                risc0_busy: true,
+            }
+        };
+        for t in 1..20 {
+            assert!(a.observe(&s(5 * t, Pressure::Warning)).is_none());
+        }
+        let c = a.observe(&s(100, Pressure::Critical)).expect("drop");
+        assert!(c.is_drop(), "{}", c.reason);
+        assert!(c.to < Level::Run(Setting::Pow28));
     }
 
     /// The cap on ZS3's choice, and the start's effect on the level.
@@ -1267,6 +1447,7 @@ mod tests {
             memory: Some(mac(usable)),
             pressure: Pressure::Normal,
             busy,
+            risc0_busy: false,
         }
     }
 

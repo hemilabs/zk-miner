@@ -18561,6 +18561,7 @@ mod sp1_proof_charge_tests {
                     working_set,
                     risc0_held: 0,
                     own_server_held: 0,
+                    sp1_measure_held: 0,
                     worker_held: 0,
                     ceiling: Some(ram - reserve),
                 };
