@@ -2097,7 +2097,20 @@ impl WitnessRuntime {
         if token.is_aborted() || shutting_down() {
             return None;
         }
-        let gate = match self.claim_gate(&job.info, &d, &rec, &candidate, &plan, quote.price_floor).await {
+        // The gate takes several reads (the DA estimate, fees, the balance): an abort (shutdown,
+        // serving switched off, a governance event) that comes meanwhile ends it there, rather than
+        // after a gate whose claim the lock step would refuse anyway. A segment-disk reservation it
+        // made before it was cut off goes with it.
+        let gate = tokio::select! {
+            biased;
+            reason = token.aborted() => {
+                run::segment_disk::release(jid);
+                tracing::info!("witness job {}: claim gate abandoned ({reason:?})", short(jid));
+                return None;
+            }
+            g = self.claim_gate(&job.info, &d, &rec, &candidate, &plan, quote.price_floor) => g,
+        };
+        let gate = match gate {
             Ok(Ok(g)) => g,
             Ok(Err(wait)) => {
                 self.wait_for_room(jid, caller, wait, "claim gate").await;

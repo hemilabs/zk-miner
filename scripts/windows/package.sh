@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Assemble one vendor's Windows zip from build-windows.yml's parts, in the layout the miner runs
-# from: zkminer.exe with the workers beside it (each worker's DLLs beside it too), and the SP1
-# server the SP1 worker installs, with sp1gnark.dll and `<server>-lib/`, beside that.
+# from: zkminer.exe with the workers beside it (each worker's DLLs beside it too), the SP1
+# server the SP1 worker installs, with sp1gnark.dll and `<server>-lib/`, beside that, and the
+# witness sandbox's binaries (which must import no DLL from beside them: checked below).
 #
 # Usage: package.sh <nvidia|amd|intel> <parts dir> <out dir>
 set -euo pipefail
@@ -15,7 +16,7 @@ case "$vendor" in
 esac
 
 # A vendor whose builds this run skipped or lost gets no zip, rather than one without workers.
-for part in "part-cli" "part-sp1-worker" "part-risc0-$vendor" "part-sp1-server-$vendor"; do
+for part in "part-cli" "part-witness" "part-sp1-worker" "part-risc0-$vendor" "part-sp1-server-$vendor"; do
   if [ ! -d "$parts/$part" ]; then
     echo "::warning title=$vendor package::$part is missing; no $vendor zip"
     exit 0
@@ -42,6 +43,7 @@ merge() {
 }
 
 cp "$parts/part-cli/zkminer.exe" "$dir/"
+merge "$parts/part-witness"
 merge "$parts/part-risc0-$vendor"
 merge "$parts/part-sp1-worker"
 merge "$parts/part-sp1-server-$vendor"
@@ -50,6 +52,10 @@ cp LICENSE "$dir/LICENSES/zkminer-LICENSE"
 test -f "$dir/$server.exe"
 test -f "$dir/zkminer-prove-sp1.exe"
 ls "$dir"/zkminer-prove-risc0-*.exe > /dev/null
+# The sandbox refuses a program that loads a DLL from its own directory (the workers' MSVC runtime
+# is there): each of these must link the C runtime statically.
+python3 scripts/windows/check_sandboxed_imports.py "$dir" zkminer-witness-builder.exe \
+  zkminer-witness-broker.exe zkminer-witness-winsandbox-probe.exe zkminer-prove-risc0-cpu.exe
 
 (cd "$dir" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS && cat SHA256SUMS)
 (cd "$out" && zip -qr "$name.zip" "$name")

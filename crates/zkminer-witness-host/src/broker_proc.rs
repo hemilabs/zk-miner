@@ -285,9 +285,9 @@ impl BrokerProcess {
 /// the broker's process as their peer ([`BrokerPeer`]) for the handles that cross them.
 #[cfg(windows)]
 impl BrokerProcess {
-    /// As on Linux (see the Linux `start`), with the broker in its AppContainer: its binary (and
-    /// the DLLs beside it), its config file and every key file the config names are granted to its
-    /// SID for reading, and its `spool_dir` (created if missing) for reading and writing.
+    /// As on Linux (see the Linux `start`), with the broker in its AppContainer: its binary (the
+    /// program file only: it links the C runtime statically and loads no DLL from beside it), its
+    /// config file and every key file the config names are granted to its SID for reading, and its `spool_dir` (created if missing) for reading and writing.
     /// `cgroup_root` is unused; `spawner` too (the job object, not the spawning thread, ties the
     /// broker's life to the miner's).
     pub fn start(

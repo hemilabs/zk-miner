@@ -87,6 +87,23 @@ env NVCC=off HIPCC=off cargo build --release -p zkminer-prove-risc0 --features c
     --bin zkminer-prove-risc0-cpu
 ```
 
+On Windows the probe is `zkminer-witness-winsandbox-probe`, and all four run in AppContainers that
+may read their own program file and system DLLs only, so they must link the C runtime statically
+(the miner refuses to start one that imports a DLL from its own directory). In PowerShell:
+
+```powershell
+$env:RUSTFLAGS = "-C target-feature=+crt-static"
+cargo build --release -p zkminer-witness-winsandbox --bin zkminer-witness-winsandbox-probe
+cargo build --release -p zkminer-witness-builder --bin zkminer-witness-builder
+cargo build --release -p zkminer-witness-broker --bin zkminer-witness-broker
+$env:NVCC = "off"; $env:HIPCC = "off"
+cargo build --release -p zkminer-prove-risc0 --features cpu --bin zkminer-prove-risc0-cpu
+Remove-Item Env:RUSTFLAGS, Env:NVCC, Env:HIPCC   # not for the GPU workers below
+```
+
+See [docs/witness-construction-jobs.md](docs/witness-construction-jobs.md) §10.5 for the Windows
+sandbox and its self-test (`zkminer witness self-test`).
+
 GPU prover workers are separate binaries, built with the toolchain for their vendor:
 
 ```bash

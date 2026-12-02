@@ -27,6 +27,16 @@
 //!   environment is `SystemRoot` and `LOCALAPPDATA` (which AppContainer creation requires and
 //!   points at the container's own folder): none of the miner's other variables reach the child.
 //!
+//!   The other direction is not closed here. A handle passed to the child is an inheritable
+//!   duplicate from just before its `CreateProcess` until just after, and a process another thread
+//!   of the miner starts meanwhile with `std::process::Command` (which inherits every inheritable
+//!   handle the process has) gets a copy. That is acceptable because of what the miner starts that
+//!   way: helpers it trusts (the SP1 artifact installer, driver tools), which never learn the handle
+//!   values. Every process that runs untrusted code inherits a list of its own: these sandboxes
+//!   and the prover workers (`zkminer_prover::windows_sandbox::spawn_worker`, tested by
+//!   `a_worker_inherits_none_of_the_miners_other_inheritable_handles`). The miner's reads of what
+//!   a child writes are cancellable, so a write end held elsewhere cannot hang it.
+//!
 //! [`self_test`] runs `zkminer-witness-winsandbox-probe` inside each profile and checks the
 //! resulting properties from inside, not just that the calls succeeded: no internet, no loopback, no
 //! user file, no child process, the memory cap, an AppContainer token at Low integrity.
@@ -538,8 +548,9 @@ fn quote_arg(arg: &OsStr, out: &mut Vec<u16>) {
 
 /// Creates `program` inside `role`'s sandbox with `limits`, inheriting exactly `inherit` (each
 /// duplicated as an inheritable handle for this process alone) and with the arguments `args`
-/// builds from the handle values the child will see, in `inherit`'s order. The program (and its
-/// DLLs) must have been granted to the role's SID ([`grant_program`]).
+/// builds from the handle values the child will see, in `inherit`'s order. The program must have
+/// been granted to the role's SID ([`grant_program`]), and must import no DLL from its own
+/// directory ([`imported_local_dlls`]; refused otherwise).
 pub fn spawn(
     program: &Path,
     role: Role,

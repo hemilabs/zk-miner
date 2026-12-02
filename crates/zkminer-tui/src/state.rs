@@ -430,6 +430,25 @@ impl HeadroomView {
     }
 }
 
+/// A collateral share cap holding claims back this pass, though collateral is free: the unsettled
+/// jobs of one program or one submitter held here, or every lock held here, would come to more than
+/// their share of the stake with one more job (`[prover] max_locked_stake_fraction` for the stake,
+/// `ZKMINER_MAX_JOB_COLLATERAL_FRACTION` for a program or submitter). The first such refusal of the
+/// pass, which the dashboard shows beside the free-collateral verdict (which cannot see it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapLimitView {
+    /// Which share: `"program"`, `"submitter"` or `"stake"`.
+    pub share: &'static str,
+    /// Wei held against it here now.
+    pub held: u128,
+    /// Wei the refused job would add.
+    pub required: u128,
+    /// Wei the share may come to.
+    pub cap: u128,
+    /// How many jobs the pass refused for a share cap.
+    pub jobs: usize,
+}
+
 /// What the brain's most recent pass did with the open work: claimed some, held every claim for one
 /// reason, or looked at each job and declined it for its own. Published by the brain each pass so
 /// the operator can see why a miner with open jobs is not claiming them without reading debug logs.
@@ -661,6 +680,8 @@ pub struct MinerState {
     /// logged starvation. `None` means the brain has not observed a collateral-blocked job,
     /// so no honest per-claim price is known — show nothing rather than guess.
     pub collateral_headroom: Option<HeadroomView>,
+    /// A share cap that refused claims in the brain's last pass (`None`: none did).
+    pub collateral_cap_limit: Option<CapLimitView>,
 
     // Status
     pub paused: bool,
@@ -1176,6 +1197,7 @@ impl Default for MinerState {
             log_total_added: 0,
             log_scroll: 0,
             collateral_headroom: None,
+            collateral_cap_limit: None,
             log_filter: None,
             last_refresh: None,
             paused: false,

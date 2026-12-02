@@ -2096,6 +2096,76 @@ mod tests {
     /// Locks itself down as the miner does, starts a thread, and says its pid and both thread ids,
     /// then waits for its stdin to close. Checks on the way that what the miner does to itself and
     /// its children still works.
+    /// The witness sandbox (`zkminer-witness-winsandbox`) passes its children's handles as
+    /// inheritable duplicates for the moment of their `CreateProcess`, and a process the miner
+    /// starts meanwhile with `std::process::Command` (which inherits every inheritable handle) can
+    /// get a copy. That is safe only because no worker is started that way: a worker, which runs
+    /// guest code, inherits exactly its three pipes (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`). This holds
+    /// that: an inheritable handle of the miner's is in a `std` child and not in a worker.
+    #[test]
+    fn a_worker_inherits_none_of_the_miners_other_inheritable_handles() {
+        const DUPLICATE_SAME_ACCESS: u32 = 2;
+        const PROCESS_DUP_HANDLE: u32 = 0x0040;
+        #[link(name = "kernel32")]
+        extern "system" {
+            // As `windows_crash` declares it (one signature per symbol in a crate).
+            fn CreateEventW(attributes: *mut std::ffi::c_void, manual: i32, initial: i32, name: *const u16) -> isize;
+            fn DuplicateHandle(sp: Handle, s: Handle, tp: Handle, t: *mut Handle, access: u32, inherit: i32, options: u32) -> i32;
+            fn GetCurrentProcess() -> Handle;
+        }
+        // No import library for it ships with every SDK: bound to the DLL directly.
+        #[link(name = "kernelbase", kind = "raw-dylib")]
+        extern "system" {
+            fn CompareObjectHandles(a: Handle, b: Handle) -> i32;
+        }
+        // Whether `process` holds `ours`'s object under `ours`'s value (an inherited handle keeps it).
+        let holds = |process: Handle, ours: Handle| -> bool {
+            let mut out: Handle = std::ptr::null_mut();
+            // SAFETY: plain kernel32 calls on live handles; a handle duplicated is closed at once.
+            unsafe {
+                if DuplicateHandle(process, ours, GetCurrentProcess(), &mut out, 0, 0, DUPLICATE_SAME_ACCESS) == 0 {
+                    return false;
+                }
+                let out = OwnedHandle::from_raw_handle(out);
+                CompareObjectHandles(out.as_raw_handle(), ours) != 0
+            }
+        };
+        let inheritable = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as u32,
+            descriptor: std::ptr::null_mut(),
+            inherit_handle: 1,
+        };
+        // SAFETY: plain kernel32 call; the handle is owned at once.
+        let event = unsafe { CreateEventW(&inheritable as *const _ as *mut std::ffi::c_void, 1, 0, std::ptr::null()) } as Handle;
+        assert!(!event.is_null(), "{}", io::Error::last_os_error());
+        // SAFETY: just created.
+        let event = unsafe { OwnedHandle::from_raw_handle(event) };
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
+
+        // Control: a `std` child inherits it.
+        let mut control = std::process::Command::new(&cmd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // SAFETY: plain kernel32 call; the handle is owned at once.
+        let control_process = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, control.id()) };
+        assert!(!control_process.is_null(), "{}", io::Error::last_os_error());
+        // SAFETY: just opened.
+        let control_process = unsafe { OwnedHandle::from_raw_handle(control_process) };
+        let control_has_it = holds(control_process.as_raw_handle(), event.as_raw_handle());
+        let _ = control.kill();
+        let _ = control.wait();
+        assert!(control_has_it, "the control child did not inherit the handle: the test proves nothing");
+
+        // A worker does not.
+        let env: Vec<_> = std::env::vars_os().collect();
+        let mut worker = spawn_worker("test", &cmd, env).unwrap();
+        let worker_has_it = holds(worker.process.as_raw_handle(), event.as_raw_handle());
+        worker.kill().unwrap();
+        assert!(!worker_has_it, "a worker inherited a handle not on its list");
+    }
+
     #[test]
     #[ignore = "run by a_locked_down_process_refuses_this_user"]
     fn locked_down_helper() {
