@@ -447,6 +447,9 @@ pub struct CapLimitView {
     pub cap: u128,
     /// How many jobs the pass refused for a share cap.
     pub jobs: usize,
+    /// The first refusal holds only for room kept for a waiting witness job (the locks held alone
+    /// would admit it): more stake is not what it needs.
+    pub kept_for_waiting: bool,
 }
 
 /// What the brain's most recent pass did with the open work: claimed some, held every claim for one

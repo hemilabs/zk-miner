@@ -2107,9 +2107,6 @@ mod tests {
         cmd
     }
 
-    /// Locks itself down as the miner does, starts a thread, and says its pid and both thread ids,
-    /// then waits for its stdin to close. Checks on the way that what the miner does to itself and
-    /// its children still works.
     /// The witness sandbox (`zkminer-witness-winsandbox`) passes its children's handles as
     /// inheritable duplicates for the moment of their `CreateProcess`, and a process the miner
     /// starts meanwhile with `std::process::Command` (which inherits every inheritable handle) can
@@ -2184,6 +2181,9 @@ mod tests {
         assert!(!worker_has_it, "a worker inherited a handle not on its list");
     }
 
+    /// Locks itself down as the miner does, starts a thread, and says its pid and both thread ids,
+    /// then waits for its stdin to close. Checks on the way that what the miner does to itself and
+    /// its children still works.
     #[test]
     #[ignore = "run by a_locked_down_process_refuses_this_user"]
     fn locked_down_helper() {

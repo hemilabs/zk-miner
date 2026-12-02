@@ -1280,6 +1280,30 @@ mod tests_windows {
         tokio::time::timeout(Duration::from_secs(5), c.violated()).await.expect("a violation")
     }
 
+    /// The miner copies an artifact out of the broker's section before the pipeline checks its
+    /// length: a broker announcing more than the request allows is a violation before anything is
+    /// mapped or allocated.
+    #[tokio::test]
+    async fn an_artifact_longer_than_asked_is_a_violation() {
+        let (client, broker) = pair();
+        let mut f = crate::fdpass::memfd(c"big").unwrap();
+        f.write_all(b"x").unwrap();
+        crate::fdpass::seal(&f).unwrap();
+        let fake = tokio::spawn({
+            let (broker, f) = (broker.clone(), f.clone());
+            async move {
+                let (msg, _) = request(&broker).await;
+                let h = f.share().unwrap().into_raw_handle() as usize as u64;
+                let a = ControlResponse::Artifact { len: (1 << 20) + 1, sha256: B256::ZERO, cached: false };
+                let _ = answer(&broker, msg.id, a, Some(h)).await;
+            }
+        });
+        let r = client.fetch_artifact(fetch_request(), |_| async { true }).await;
+        assert!(matches!(r, Err(ClientError::Violation)), "{r:?}");
+        assert!(client.violation().unwrap().contains("over the"), "{:?}", client.violation());
+        fake.await.unwrap();
+    }
+
     /// The Linux test of a broker that takes no request finds it at the first send. On Windows the
     /// send completes into the pipe's buffer, so it is found by its silence: two calls time out,
     /// and the third, 90 s after the first was sent with nothing heard since, is a violation.

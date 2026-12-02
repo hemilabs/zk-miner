@@ -471,6 +471,8 @@ fn keeps_reservation(reason: SkipReason) -> bool {
 /// needs, which locks held here take for now: what it would lock, and why it does not fit yet.
 struct CapWait {
     exposure: run::collateral::Exposure,
+    /// The share whose room it waits for (its reservation is counted only by claims competing for it).
+    share: run::collateral::Share,
     why: String,
 }
 
@@ -1738,12 +1740,13 @@ impl WitnessRuntime {
     /// it reserves that room (`run::collateral::reserve`), so the inline claims deciding meanwhile
     /// leave it free as those locks settle, and is looked at again in [`CAP_WAIT_RETRY_SECS`].
     async fn wait_for_room(&self, jid: B256, caller: Address, wait: CapWait, step: &str) {
-        if run::collateral::reserve(jid, wait.exposure) {
+        if run::collateral::reserve(jid, wait.exposure, wait.share) {
             let detail = format!("{step}: {}; its room is reserved until they settle", wait.why);
             self.record_verdict_with(jid, caller, SkipReason::NotAdmitted, &detail, Some(CAP_WAIT_RETRY_SECS)).await;
         } else {
-            // Held room for as long as one job may at a stretch: it waits as any job does for a while.
-            let detail = format!("{step}: {}; it held room for as long as it may, and waits without", wait.why);
+            // Its submitter held room for as long as it may, or another job holds the room it would
+            // keep: it waits as any job does.
+            let detail = format!("{step}: {}; no room reserved for it (one waiting job per submitter, one for the stake, at most 15 minutes at a stretch)", wait.why);
             self.record_verdict_with(jid, caller, SkipReason::NotAdmitted, &detail, None).await;
         }
     }
@@ -2190,7 +2193,7 @@ impl WitnessRuntime {
             let cap = run::collateral::check(jid, &exposure, self.collateral_cap().await);
             let cap_wait = match cap_refusal(cap) {
                 Some(refusal) if cap.is_final() => return Err(refusal),
-                Some((_, why)) => Some(why),
+                Some((_, why)) => Some((why, run::collateral::Share::of(&cap).unwrap_or(run::collateral::Share::Stake))),
                 None => None,
             };
             if !run::risc0_claimable() {
@@ -2257,8 +2260,8 @@ impl WitnessRuntime {
             }
             // Every gate that judges the job passed: only the room its collateral needs is missing.
             // It keeps that room (the caller reserves it) rather than taking card, disk or RAM now.
-            if let Some(why) = cap_wait {
-                return Ok(Err(CapWait { exposure, why }));
+            if let Some((why, share)) = cap_wait {
+                return Ok(Err(CapWait { exposure, share, why }));
             }
             // Prove resources: segment disk (reserved now, for this job, against every other proof
             // planned or running, inline ones included: `run::segment_disk`), then host RAM through
@@ -2429,6 +2432,7 @@ impl WitnessRuntime {
             return None;
         }
         if token.is_aborted() || shutting_down() {
+            run::collateral::unreserve(jid);
             return None;
         }
         // The card this claim takes (below) goes back however the claim is not sent; a lock held
@@ -2536,14 +2540,30 @@ impl WitnessRuntime {
             if cap.is_final() {
                 self.record_verdict(jid, caller, reason, &why).await;
             } else {
-                self.wait_for_room(jid, caller, CapWait { exposure: gate.exposure, why }, "at the lock").await;
+                let share = run::collateral::Share::of(&cap).unwrap_or(run::collateral::Share::Stake);
+                self.wait_for_room(jid, caller, CapWait { exposure: gate.exposure, share, why }, "at the lock").await;
             }
             return None;
         }
         // From here the task holds (or may hold) a lock: no abort reaches it, and it counts against
-        // the cards.
-        if let Some(t) = lock(&self.tasks).get_mut(&jid) {
-            t.phase = Phase::Locked;
+        // the cards. The abort is checked in the same step (under the task table's lock, as
+        // `abort_simulations` fires it): a shutdown that came during the checks above must not see a
+        // claim sent after it.
+        let aborted = {
+            let mut t = lock(&self.tasks);
+            match t.get_mut(&jid) {
+                Some(t) if !t.token.is_aborted() && !shutting_down() => {
+                    t.phase = Phase::Locked;
+                    false
+                }
+                _ => true,
+            }
+        };
+        if aborted {
+            run::collateral::forget(jid);
+            run::collateral::unreserve(jid);
+            self.abandon_intent(jid, c.bundle, prior).await;
+            return None;
         }
         {
             let mut s = self.state.write().await;
@@ -4352,6 +4372,22 @@ mod tests {
         assert_eq!(s.as_ref().unwrap().store.verdict(third).unwrap().unwrap().attempts, 1);
     }
 
+    /// What the drain waits for: a task that drives a claim or a lock (its intent journaled, the
+    /// claim sent, the lock held or being released), not one still simulating (it holds no
+    /// collateral, and shutdown aborts it).
+    #[tokio::test]
+    async fn the_drain_waits_for_claims_and_locks_not_simulations() {
+        let (rt, _s) = test_runtime(false).await;
+        let jid = B256::repeat_byte(0x71);
+        assert!(!rt.drives_lock(jid));
+        for (phase, drives) in [(Phase::Simulating, false), (Phase::Claiming, true), (Phase::Locked, true), (Phase::Releasing, true)] {
+            lock(&rt.tasks).insert(jid, task(phase));
+            assert_eq!(rt.drives_lock(jid), drives, "{phase:?}");
+            assert!(rt.owns(jid));
+        }
+        lock(&rt.tasks).remove(&jid);
+    }
+
     /// A job waiting only for collateral room reserves it and is looked at again soon, with the
     /// short retry persisted too (a restart, or an expired cache entry, reads the store's); any other
     /// verdict takes the reservation back.
@@ -4368,13 +4404,13 @@ mod tests {
             submitter: Address::repeat_byte(0x63),
             collateral: 100,
         };
-        rt.wait_for_room(jid, Address::repeat_byte(0x63), CapWait { exposure, why: "full".into() }, "claim gate").await;
+        rt.wait_for_room(jid, Address::repeat_byte(0x63), CapWait { exposure, share: run::collateral::Share::Submitter, why: "full".into() }, "claim gate").await;
         assert!(run::collateral::is_reserved(jid));
         let v = s.as_ref().unwrap().store.verdict(jid).unwrap().unwrap();
         assert_eq!(v.reason, SkipReason::NotAdmitted);
         assert_eq!(v.expires_at - v.recorded_at, CAP_WAIT_RETRY_SECS);
         // Renewed by the next wait, still short.
-        rt.wait_for_room(jid, Address::repeat_byte(0x63), CapWait { exposure, why: "full".into() }, "at the lock").await;
+        rt.wait_for_room(jid, Address::repeat_byte(0x63), CapWait { exposure, share: run::collateral::Share::Submitter, why: "full".into() }, "at the lock").await;
         let v = s.as_ref().unwrap().store.verdict(jid).unwrap().unwrap();
         // A deferral takes no attempt (the backoff reasons' count is shared).
         assert_eq!((v.attempts, v.expires_at - v.recorded_at), (0, CAP_WAIT_RETRY_SECS));

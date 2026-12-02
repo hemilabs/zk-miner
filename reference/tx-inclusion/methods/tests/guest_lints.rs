@@ -52,6 +52,24 @@ fn the_guest_sources_use_no_banned_name() {
             }
         }
     }
-    assert!(files >= 8, "only {files} source files found");
+    // The guest's, the statement's and the prelude's (15 when written): fewer means a directory
+    // dropped out of the scan.
+    assert!(files >= 14, "only {files} source files found");
     assert!(violations.is_empty(), "{violations:#?}");
+}
+
+/// The lint list is proxy-slots' (which proves, against its lint control guest, that clippy reports
+/// each of them): the two lists stay the same, comments aside.
+#[test]
+fn the_clippy_list_is_the_proven_one() {
+    let lines = |p: &str| -> Vec<String> {
+        std::fs::read_to_string(reference_dir().join(p))
+            .unwrap()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(String::from)
+            .collect()
+    };
+    assert_eq!(lines("tx-inclusion/guest/clippy.toml"), lines("proxy-slots/guest/clippy.toml"));
 }

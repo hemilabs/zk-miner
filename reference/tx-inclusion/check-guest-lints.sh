@@ -11,6 +11,7 @@ cd "$(dirname "$0")"
 here=$PWD
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$here/guest-clippy}"
 export RUSTFLAGS='--cfg getrandom_backend="custom"'
+cargo +risc0 --version >/dev/null 2>&1 || { echo "check-guest-lints.sh: no risc0 toolchain (rzup install rust)" >&2; exit 2; }
 lint() {
     (cd guest && CLIPPY_CONF_DIR="$here/guest" cargo +risc0 clippy --locked --target riscv32im-risc0-zkvm-elf -- \
         -D clippy::disallowed_methods -D clippy::disallowed_types 2>&1)
