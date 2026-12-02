@@ -26,8 +26,8 @@
 //!   high-entropy bottom-up ASLR, DEP. Dynamic code cannot be prohibited: wasmtime compiles the
 //!   builder to machine code at run time (as on Linux).
 //! - **Only the listed handles are inherited** (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), and the
-//!   environment is `SystemRoot` and `LOCALAPPDATA` (which AppContainer creation requires and
-//!   points at the container's own folder): none of the miner's other variables reach the child.
+//!   environment is `SystemRoot` and `LOCALAPPDATA` (the miner's, which AppContainer creation
+//!   requires; the child cannot write there): none of the miner's other variables reach it.
 //!
 //!   The other direction is not closed here. A handle passed to the child is an inheritable
 //!   duplicate from just before its `CreateProcess` until just after, and a process another thread
@@ -232,7 +232,7 @@ pub fn own_container(role: Role) -> Result<(ContainerSid, Profile), SandboxError
     static SEQ: AtomicU64 = AtomicU64::new(0);
     static SWEPT: std::sync::Once = std::sync::Once::new();
     SWEPT.call_once(sweep_profiles);
-    let _one = PROFILE_CALLS.lock().unwrap_or_else(|p| p.into_inner());
+    let one = PROFILE_CALLS.lock().unwrap_or_else(|p| p.into_inner());
     // Profiles whose deletion failed earlier (their process still exiting): once more.
     let failed: Vec<Vec<u16>> = std::mem::take(&mut *UNDELETED.lock().unwrap_or_else(|p| p.into_inner()));
     for name in failed {
@@ -251,6 +251,8 @@ pub fn own_container(role: Role) -> Result<(ContainerSid, Profile), SandboxError
         // role's at creation); the SID is owned below.
         let hr = unsafe { CreateAppContainerProfile(wname.as_ptr(), display.as_ptr(), display.as_ptr(), std::ptr::null(), 0, &mut sid) };
         if hr >= 0 && !sid.is_null() {
+            // The lock goes first: the profile, dropped (deleted) if the seal below fails, takes it.
+            drop(one);
             let (sid, profile) = (ContainerSid { sid, local: false }, Profile(wname));
             // Its folder, which Windows makes writable to it: read only, so a process that broke out
             // of its executor cannot fill the disk from it (none of the roles writes there: each
@@ -978,8 +980,8 @@ pub fn spawn_with_stderr(
     cmdline.push(0);
 
     // The environment: `SystemRoot` (the C runtime and Winsock want it) and `LOCALAPPDATA`, which
-    // AppContainer creation requires (it fails with ERROR_ENVVAR_NOT_FOUND without it) and replaces
-    // with the container's own folder. Nothing else of the miner's.
+    // AppContainer creation requires (it fails with ERROR_ENVVAR_NOT_FOUND without it): the miner's
+    // own value, kept as it is (the child cannot write there). Nothing else of the miner's.
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
     let local = std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| root.clone());
     let mut env: Vec<u16> = Vec::new();

@@ -63,6 +63,33 @@ use crate::spawner::Spawner;
 pub const BROKER_PIDS_MAX: u32 = 32;
 /// Longest broker log line forwarded to the miner's log.
 const MAX_LOG_LINE: usize = 2_048;
+
+/// Each line of `r` (at most [`MAX_LOG_LINE`] bytes of it kept, the rest of a longer one dropped up
+/// to its newline) passed to `f`, until `r` ends: the broker is not trusted, and a reader that
+/// buffered up to a newline would hold whatever it wrote without one.
+fn bounded_lines(r: impl std::io::Read, mut f: impl FnMut(&[u8])) {
+    let mut r = BufReader::new(r);
+    let mut line = Vec::with_capacity(MAX_LOG_LINE);
+    loop {
+        let buf = match r.fill_buf() {
+            Ok(b) if !b.is_empty() => b,
+            _ => break,
+        };
+        let newline = buf.iter().position(|&b| b == b'\n');
+        let chunk = &buf[..newline.unwrap_or(buf.len())];
+        let room = MAX_LOG_LINE.saturating_sub(line.len());
+        line.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        let used = newline.map_or(buf.len(), |i| i + 1);
+        r.consume(used);
+        if newline.is_some() {
+            f(&line);
+            line.clear();
+        }
+    }
+    if !line.is_empty() {
+        f(&line);
+    }
+}
 /// Makes each broker's cgroup name unique within the delegated root (one broker per miner, but tests
 /// run several in one process).
 #[cfg(unix)]
@@ -188,9 +215,9 @@ impl BrokerProcess {
             std::thread::Builder::new()
                 .name("broker-log".into())
                 .spawn(move || {
-                    for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
-                        tracing::info!(target: "zkminer::broker", "{}", sanitize_log(&line, MAX_LOG_LINE));
-                    }
+                    bounded_lines(stderr, |line| {
+                        tracing::info!(target: "zkminer::broker", "{}", sanitize_log(line, MAX_LOG_LINE));
+                    });
                 })
                 .ok();
         }
@@ -278,7 +305,7 @@ impl BrokerProcess {
 }
 
 /// Windows: the broker runs in `Role::Broker`'s sandbox (`zkminer-witness-winsandbox`: an
-/// AppContainer of its own holding only its role's capability (no network), so no network and only the paths granted to its SID; a job
+/// AppContainer of its own holding only its role's capability, so no network and only the paths granted to that capability; a job
 /// object holding `memory_bytes` as its committed-memory cap; the process mitigations). Its control
 /// and connector channels are the far ends of two duplex pipes ([`zkminer_witness_broker::winpipe`])
 /// named first on its argv (`--handles <control>,<connector>`); the miner keeps the near ends, with
@@ -287,7 +314,7 @@ impl BrokerProcess {
 impl BrokerProcess {
     /// As on Linux (see the Linux `start`), with the broker in its AppContainer: its binary (the
     /// program file only: it links the C runtime statically and loads no DLL from beside it), its
-    /// config file and every key file the config names are granted to its SID for reading, and its `spool_dir` (created if missing) for reading and writing.
+    /// config file and every key file the config names are granted to its role's capability for reading, and its `spool_dir` (created if missing) for reading and writing.
     /// `cgroup_root` is unused; `spawner` too (the job object, not the spawning thread, ties the
     /// broker's life to the miner's).
     pub fn start(
@@ -359,9 +386,9 @@ impl BrokerProcess {
         std::thread::Builder::new()
             .name("broker-log".into())
             .spawn(move || {
-                for line in BufReader::new(log_read).split(b'\n').map_while(Result::ok) {
-                    tracing::info!(target: "zkminer::broker", "{}", sanitize_log(&line, MAX_LOG_LINE));
-                }
+                bounded_lines(log_read, |line| {
+                    tracing::info!(target: "zkminer::broker", "{}", sanitize_log(line, MAX_LOG_LINE));
+                });
             })
             .ok();
         let peer = BrokerPeer::new(child.process_handle(), child.pid()).context("the broker's process handle")?;
@@ -643,5 +670,23 @@ mod tests {
             Err(e) => format!("{e:#}"),
         };
         assert!(e.contains("chain_rpc_host"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod bounded_lines_tests {
+    use super::*;
+
+    /// A broker writing megabytes without a newline costs the miner at most one line's bound.
+    #[test]
+    fn a_line_without_end_is_bounded() {
+        let mut input = vec![b'x'; 8 << 20];
+        input.extend_from_slice(b"\nshort\ntail");
+        let mut lines = Vec::new();
+        bounded_lines(&input[..], |l| lines.push(l.to_vec()));
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].len(), MAX_LOG_LINE);
+        assert_eq!(lines[1], b"short");
+        assert_eq!(lines[2], b"tail");
     }
 }

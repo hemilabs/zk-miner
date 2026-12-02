@@ -888,7 +888,8 @@ Each property has a mechanism; none is assumed.
 
 ### 10.3 Deployment modes and the self-test
 
-- **System install (recommended):** a one-time privileged setup, printed by `zkminer witness setup`:
+- **System install (recommended):** a one-time privileged setup, applied by hand (there is no
+  `zkminer witness setup` command yet):
   systemd units for the broker (own user, network namespace, nftables ruleset) and a delegated cgroup
   subtree (`Delegate=yes`) under which the miner creates per-job sandboxes with `DynamicUser=` or
   subordinate uids.
@@ -1065,7 +1066,7 @@ resumed.
 | `cgroup.kill`; `PR_SET_PDEATHSIG`, the reaper | `TerminateJobObject`; the job is kill-on-close, so the process dies with the miner's handle however the miner ends |
 | User, mount, pid, network and ipc namespaces; a uid of its own; Landlock with no filesystem rights | An AppContainer **of its own for every process** (a profile `zkminer.<role>.<miner pid>.<n>.<random>`, made for it and deleted with it; a miner that ended without deleting them has them deleted at its next start), holding one capability, its role's (`zkminer.witness.runner`, `.worker`, `.broker`, derived from the name) and no other; its token is Low integrity and filtered of privileges. It reaches only objects whose ACL names its SID, its role's capability or ALL APPLICATION PACKAGES: not the user's profile, `~/.zkminer`, the key or the journal, nor any other job's process. The miner grants each role's capability read and execute on its own program file only; the broker's also reads its config and key files and reads and writes its `spool_dir` |
 | Empty network namespace; seccomp: no `socket`, `connect` | No network: an AppContainer with no capability has no outbound connection and no loopback (nothing exempts it). The broker may create a socket but `connect` fails (`WSAEACCES`); it fetches only on connections the miner's connector made and handed over with `WSADuplicateSocketW` |
-| `close_range`, cleared environment | `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`: only the listed handles are inherited; the environment is `SystemRoot` and `LOCALAPPDATA` (the container's own folder) |
+| `close_range`, cleared environment | `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`: only the listed handles are inherited; the environment is `SystemRoot` and `LOCALAPPDATA` (the miner's, which AppContainer creation requires; the process cannot write there) |
 | seccomp's system-call filter, `NO_NEW_PRIVS` | Process mitigations: no child processes (child-process policy and the one-process job), win32k system calls disabled, extension points (AppInit DLLs, hooks, IMEs) disabled, non-system fonts refused, no image loads from a remote share or with a Low label, strict handle checks, heap termination on corruption, high-entropy bottom-up ASLR, DEP, SEHOP. Dynamic code is allowed (wasmtime compiles the builder at run time, as on Linux) |
 | `AF_UNIX` socketpairs; `SCM_RIGHTS` | Connected pairs of duplex byte-mode named pipes (first instance only, remote clients rejected, one instance, nobody opens them by name), overlapped so each read and write keeps its timeout; a handle crosses as a value after `DuplicateHandle`. The runner gets its six channels as inherited handles named by `--handles` |
 | Sealed memfds (module, context, artifacts) | The module and context are delete-on-close files in a miner-private directory, handed over read-only; an artifact is an unnamed pagefile-backed section the broker hands over read-only and the miner copies before use |
@@ -2098,8 +2099,9 @@ Where the design lands in the code (names, not line numbers). Phase 2 items are 
 
 **New processes**
 
-- The sandbox launcher (§10.2; on Windows `zkminer-witness-winsandbox`, §10.5) and `zkminer witness
-  setup` (§10.3), with the startup and hourly
+- The sandbox launcher (§10.2; on Windows `zkminer-witness-winsandbox`, §10.5) and the system
+  install of §10.3 (a `zkminer witness setup` command is planned, not written), with the startup and
+  hourly
   self-test (the sandbox self-test on its own thread; a serving start that failed is retried with the
   hourly self-tests; the execute worker's build is asked at start and hourly).
 - The **builder runner** (CPU-only wasmtime binary), the **execute worker** (CPU-only risc0 executor

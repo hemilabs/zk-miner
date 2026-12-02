@@ -943,6 +943,9 @@ pub(crate) fn retain(keep: impl Fn(&B256) -> bool) {
         r.held.retain(|j, _| keep(j));
         let held = &r.held;
         r.lock_at.retain(|j, _| held.contains_key(j));
+        // An admitted claim that never landed and was dropped (no forget, no claimed) leaves its
+        // pending entry: only held jobs keep one.
+        r.pending.retain(|j, _| held.contains_key(j));
     });
 }
 

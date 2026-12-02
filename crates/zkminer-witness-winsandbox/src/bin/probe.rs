@@ -43,11 +43,15 @@ fn main() {
         say(format!("user_dir_write {}", checks::create_file(&format!("{d}\\probe-wrote-this.tmp"))));
     }
     say(format!("child_process {}", checks::child_process()));
-    // Its own AppContainer folder (LOCALAPPDATA in a sandboxed process's environment is the miner's,
-    // so the folder is found from its own SID): read only, so nothing can fill the disk from it.
+    // Its own AppContainer folder, found from its own SID as `own_container` finds it to seal it
+    // (not from the environment): read only, so nothing can fill the disk from it. Only "access
+    // denied" passes: any other error (no such folder) fails the check.
     say(match zkminer_prover_protocol::logon::own_container() {
         Ok((Some(p), _)) => match container_folder_of(&p) {
-            Some(d) => format!("container_folder_write {}", checks::create_file(&format!("{d}\\probe-wrote-this.tmp"))),
+            Some(d) => match checks::create_file(&format!("{d}\\probe-wrote-this.tmp")) {
+                r if r == "denied err=5" => "container_folder_write denied".to_string(),
+                r => format!("container_folder_write unexpected {r}"),
+            },
             None => "container_folder_write no-folder".into(),
         },
         _ => "container_folder_write not-in-app-container".into(),

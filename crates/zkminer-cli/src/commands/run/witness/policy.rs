@@ -93,6 +93,16 @@ fn counts_nothing(reason: SkipReason) -> bool {
     matches!(reason.verdict().retry, Retry::Deferred | Retry::OnHostChange)
 }
 
+/// The reason a count is kept under: a guest failure and a binding mismatch are one (both judge the
+/// caller's guest or builder once retried), so a builder taking turns between them is judged under
+/// that budget, not only by the cross-reason limit (which blames no caller).
+fn count_class(reason: SkipReason) -> SkipReason {
+    match reason {
+        SkipReason::BindingMismatch => SkipReason::GuestFailed,
+        r => r,
+    }
+}
+
 /// A failed simulation of the job (a builder or guest run that judged it), whatever its reason.
 fn simulation_failure(reason: SkipReason) -> bool {
     matches!(
@@ -142,7 +152,7 @@ pub(crate) fn carry(stored: Option<&zkminer_witness::verdict::VerdictRecord>, re
         return Carry { prior: s.attempts, count_of, simulation_failures: s.simulation_failures, backoff_verdicts: s.backoff_verdicts };
     }
     Carry {
-        prior: if count_of == Some(reason) { s.attempts } else { 0 },
+        prior: if count_of.map(count_class) == Some(count_class(reason)) { s.attempts } else { 0 },
         count_of: Some(reason),
         simulation_failures: s.simulation_failures.saturating_add(u8::from(simulation_failure(reason))),
         backoff_verdicts: s.backoff_verdicts.saturating_add(backoff),
@@ -849,6 +859,9 @@ mod tests {
         assert!(!run(&[GuestFailed]).0.final_verdict);
         assert!(run(&[GuestFailed, GuestFailed]).0.final_verdict);
         assert!(!run(&[OperatorEndpoint, GuestFailed]).0.final_verdict);
+        // A guest failure and a binding mismatch are one class: the second is final (and blamed).
+        assert!(run(&[GuestFailed, BindingMismatch]).0.final_verdict);
+        assert!(run(&[BindingMismatch, NotAdmitted, GuestFailed]).0.final_verdict);
         // An endpoint-side builder failure then a stale node's guest failure: one of each.
         assert!(!run(&[BuilderTransient, GuestFailed]).0.final_verdict);
         // A deferral or host change in between keeps what the count is of.
