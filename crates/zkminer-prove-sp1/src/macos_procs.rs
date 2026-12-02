@@ -1590,7 +1590,8 @@ mod tests {
 
     /// The dispatcher half (inert unless `KS1D_DISPATCHER` is set): starts the worker stand-in in a
     /// process group of its own with its stdin, stdout and stderr piped as the dispatcher does
-    /// (stderr is never read, and goes with this process), says the two pids, then by mode:
+    /// (stderr is never read, and goes with this process), says the two pids, waits for a go line
+    /// on its own stdin (not in `kill` mode), then by mode:
     /// `kill`: waits to be SIGKILLed; `eof`: closes the worker's stdin and stays alive, then says
     /// how the worker exited; `term`: SIGTERMs the worker's group (as `shutdown_all`) and says how
     /// it exited.
@@ -1618,6 +1619,12 @@ mod tests {
         println!("worker={}", child.id());
         println!("server={server}");
         std::io::stdout().flush().unwrap();
+        if mode != "kill" {
+            // Wait for the test's go line, so that it has read the two start times before the
+            // worker and its server can end.
+            let mut go = String::new();
+            std::io::BufRead::read_line(&mut std::io::stdin().lock(), &mut go).unwrap();
+        }
         match mode.as_str() {
             "eof" => drop(child.stdin.take()),
             "term" => {
@@ -1635,8 +1642,9 @@ mod tests {
     }
 
     /// One dispatcher test: start the dispatcher stand-in in `mode`, read the worker and server
-    /// pids, act (`kill`: SIGKILL the dispatcher), then check that the worker and its server end
-    /// within 5 s and that the server's socket goes. Returns the dispatcher's later output lines.
+    /// pids and their start times, act (`kill`: SIGKILL the dispatcher; otherwise send it the go
+    /// line), then check that the worker and its server end within 5 s and that the server's socket
+    /// goes. Returns the dispatcher's later output lines.
     fn dispatcher_case(mode: &str) -> (Duration, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("ks1d.sock");
@@ -1645,6 +1653,7 @@ mod tests {
             .env("KS1D_DISPATCHER", mode)
             .env("KS1D_SOCKET", &socket)
             .env("KS1D_PREFIX", &prefix)
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -1659,6 +1668,11 @@ mod tests {
         assert!(socket.exists());
         if mode == "kill" {
             dispatcher.kill().unwrap();
+        } else {
+            use std::io::Write;
+            let mut go = dispatcher.stdin.take().unwrap();
+            go.write_all(b"go\n").unwrap();
+            go.flush().unwrap();
         }
         let t = Instant::now();
         let worker_gone = time_to_end(worker, worker_start, Duration::from_secs(5));

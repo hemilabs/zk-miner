@@ -70,7 +70,10 @@ the worker's `init_logging()` it does not.
 ### The fix
 
 - **`init_logging()`** (`main.rs`): the worker's subscriber with `log_internal_errors(false)`. A line
-  that cannot be written is lost; nothing panics.
+  that cannot be written is lost; nothing panics. This applies on every platform, not only macOS: on
+  Linux and Windows a failed stderr write was a panic in the thread that logged it and is now dropped
+  silently. The worker's stderr is always the dispatcher's pipe, so a failed write there means the
+  dispatcher is gone on any OS; dropping the line is the intended behaviour everywhere.
 - **The guard checks the parent first, ends the group before it logs, and cannot die silently**
   (`macos_procs::start_guard`, `guard_pass`, `end_worker`):
   - each poll first checks the SIGTERM flag and `getppid()`, reading and logging nothing; only then
@@ -199,19 +202,41 @@ All on this M5 Max (36 GiB, macOS 27.2.1), 2026-12-02, with a scratch `HOME` for
 | Windows type-check | `x86_64-pc-windows-msvc -p zkminer-prove-sp1 --bins` (`xcheck-win.log`) | **rc 0**. `--tests` fails in untouched code (`tests/server_faults.rs` and `bundled_server.rs:239` use `std::os::unix`), as before |
 | release worker | `make -f Makefile.mac mac-build-sp1-worker` with the kit's flags (`build-release-worker2.log`) | rc 0, link check passed, `Cargo.lock` restored |
 
+### Review round 2
+
+- **Flaky test fixed:** `sigterm_ends_the_worker_by_sigterm_and_removes_the_socket` raced its own
+  stand-in: in `term` mode the dispatcher stand-in signalled the worker's group as soon as it had
+  printed the pids, and the stand-in server (`/bin/sleep`) could be gone before the test read its start
+  time (`proc_info(server).unwrap()` panicked; 3 failures in 6 runs at `d0e5083f`). The stand-in now
+  waits, in `eof` and `term` modes, for a go line on its stdin, which `dispatcher_case` sends only
+  after it has read both start times. The behaviour under test is unchanged.
+- After the fix (`logs/r2/`): the three dispatcher tests together, 10 runs under `gpu-run --light`,
+  10 of 10 pass (`term-x10.log`); the full worker suite 3 runs, each **221 pass, 0 fail, 3 ignored**
+  (`test-sp1-bin.log`); `cargo clippy -p zkminer-prove-sp1 --tests` rc 0, nothing in
+  `macos_procs.rs` (`clippy-mac.log`); rustfmt clean on `macos_procs.rs`.
+- `init_logging()` on every platform and the reaper's place are now spelled out in sections 1 and
+  "Not covered, and open".
+
 ## Not covered, and open
 
 - The fixed worker was checked under `zkminer benchmark`, not under `zkminer run` (it needs a chain).
   The paths are the same (dispatcher-started worker, same guard and reader).
-- `zkminer` itself still has no reaper of its own; the orphaned-worker reaper runs in the next SP1
-  worker it starts.
+- **Deviation from the spec, kept:** the spec asks for "the miner's start-up reaper" to kill orphaned
+  workers. `zkminer` itself still has no reaper of its own; the orphaned-worker reaper
+  (`macos_procs::reap_orphaned_workers`) runs in the next SP1 worker's own start-up reaper
+  (`reap_orphaned_gpu_servers`, `main.rs`). This was judged enough because an orphaned worker now ends
+  itself and its server within about 0.1 s of its dispatcher's death, and the waited reap
+  (`ORPHAN_EXIT_WAIT`) runs before `metal_tier::choose_for_server_start` in `build_prover`, so a
+  leftover cannot overlap the next server's memory choice. Moving it into `zkminer` would need the
+  macOS process code in the miner crate.
 - The server still unlinks its socket only on SIGINT (fork unchanged); the worker now removes it.
 
 ## Cleanup
 
 - **Deleted:** the scratch HOMEs `homes/r1`, `homes/r2`, `home` and their TMPDIRs (the
   `~/.risc0/extensions` and `~/.sp1/circuits` symlinks were removed first; the real ones are intact),
-  the unpacked kit (`dl/`), and this worktree's `target/` (APFS clones plus the rebuilt worker).
+  the unpacked kit (`dl/`), and this worktree's `target/` (APFS clones plus the rebuilt worker; rebuilt
+  for review round 2 and deleted again, with the scratch HOME `home`).
 - **Kept:** `tools/` and `logs/` (taps, stack samples, timelines, smoke and benchmark logs).
 - **Processes:** no zkminer, worker, server, tap or watcher process of this item is left.
 - **Kits:** KIT-FINAL (`16139117…`), KIT-M5MAX and the beta kit were only read.
