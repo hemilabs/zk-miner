@@ -74,11 +74,13 @@ ok() { echo "PASS $*"; pass=$((pass + 1)); }
 no() { echo "FAIL $*"; fails=$((fails + 1)); }
 info() { sed -n "s/^$2=//p" "$1"; }
 
-# A scratch repo with what assemble-macos.sh reads (no git: its commit fields say "unknown").
+# A scratch repo with what assemble-macos.sh reads (no git: its commit fields say "unknown"). Its
+# risc0 M2 NTT check (KS1F) reads Cargo.lock's risc0 commit in cargo's git database: CARGO_HOME must
+# be the build's.
 fake_repo() { # <dir> <worker> <cli>
   local r=$1 f
   mkdir -p "$r"
-  for f in Cargo.toml LICENSE scripts/ci scripts/mac packaging/macos crates/zkminer-prove-risc0/src/groth16_component.rs; do
+  for f in Cargo.toml Cargo.lock LICENSE scripts/ci scripts/mac packaging/macos crates/zkminer-prove-risc0/src/groth16_component.rs; do
     mkdir -p "$r/$(dirname "$f")"
     cp -R "$repo/$f" "$r/$f"
   done

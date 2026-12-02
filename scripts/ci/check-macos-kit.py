@@ -40,10 +40,15 @@ For each tarball:
   kit with SP1 must have been built from that commit and nothing else: BUILDINFO sp1_rev=REV,
   sp1_rev_dirty=no and sp1_src=git (the worker's SDK from the pinned git source, not a local
   checkout). A kit without SP1 passes it.
+- risc0 (item KS1F): BUILDINFO risc0_m2_ntt_fix=<RISC0_M2_NTT_FIX> ok, the line assemble-macos.sh
+  writes once the risc0 commit it built has the Metal NTT barrier fix (without it every proof fails
+  on an Apple M2), and a risc0_rev that is not one of RISC0_KNOWN_BAD_REVS. Both values come from
+  macos-validated.sh beside this script (the one place they are written).
 Exit 0 when every check passes; each failure is printed as a FAIL line.
 """
 import hashlib
 import io
+import os
 import re
 import struct
 import sys
@@ -85,6 +90,24 @@ NO_SP1_TEXT = 'SP1 and OpenVM jobs are not proven on a Mac'
 # The kit README's statement that the kit has no offline Metal archives (packaging/macos/README.md).
 NO_ARCHIVES_TEXT = 'This kit has no offline GPU pipeline archives'
 KIT_SIZE_RE = re.compile(r'About ([0-9]+(?:\.[0-9]+)?) GB for the kit')
+
+
+
+def validated_value(name):
+    """A NAME='value' line of macos-validated.sh (beside this script), or None."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'macos-validated.sh')
+    try:
+        with open(path, encoding='utf-8') as f:
+            text = f.read()
+    except OSError:
+        return None
+    m = re.search(r"^" + re.escape(name) + r"='([^'\n]*)'$", text, re.M)
+    return m.group(1) if m else None
+
+
+# The risc0 fix every kit needs and the commits known to lack it (macos-validated.sh, item KS1F).
+RISC0_M2_NTT_FIX = validated_value('RISC0_M2_NTT_FIX')
+RISC0_KNOWN_BAD_REVS = (validated_value('RISC0_KNOWN_BAD_REVS') or '').split()
 
 fails = []
 
@@ -220,6 +243,7 @@ def check_tarball(path, want_version, want_commit, require_validated=False, sp1_
         if require_validated and bi.get('metal_compiler_validated') != 'yes':
             fail(f'{path}: BUILDINFO metal_compiler_validated={bi.get("metal_compiler_validated")} '
                  f'(metal_compiler={bi.get("metal_compiler")}): a release needs the validated Metal compiler')
+        check_risc0(path, bi)
     want_minos = bi.get('binaries_minos')
     if not want_minos:
         fail(f'{path}: BUILDINFO has no binaries_minos')
@@ -283,6 +307,24 @@ def check_tarball(path, want_version, want_commit, require_validated=False, sp1_
             fail(f'{path}: no {p}')
     check_readme(path, files, archives, sp1 == 'yes')
     print(f'{path}: version {version}, {len(files)} files, {programs} programs, {archives} GPU binary archives')
+
+
+def check_risc0(path, bi):
+    """The risc0 commit has the M2 NTT fix: assemble-macos.sh's check passed, and it is no known-bad rev."""
+    if not RISC0_M2_NTT_FIX or not re.fullmatch(r'[0-9a-f]{40}', RISC0_M2_NTT_FIX):
+        fail(f'{path}: cannot read RISC0_M2_NTT_FIX from macos-validated.sh beside {sys.argv[0]}')
+        return
+    rev = bi.get('risc0_rev', '')
+    if not re.fullmatch(r'[0-9a-f]{7,40}', rev):
+        fail(f'{path}: BUILDINFO risc0_rev={rev or "(none)"}: not a risc0 commit')
+    elif any(bad.startswith(rev) for bad in RISC0_KNOWN_BAD_REVS):
+        fail(f'{path}: BUILDINFO risc0_rev={rev} is known to lack the risc0 M2 NTT fix {RISC0_M2_NTT_FIX} '
+             f'(macos-validated.sh RISC0_KNOWN_BAD_REVS): every proof of this kit fails on an Apple M2')
+    got = bi.get('risc0_m2_ntt_fix')
+    if got != f'{RISC0_M2_NTT_FIX} ok':
+        fail(f'{path}: BUILDINFO risc0_m2_ntt_fix={got or "(none)"}, want "{RISC0_M2_NTT_FIX} ok": '
+             f'assemble-macos.sh did not check that risc0 {rev or "(none)"} has the M2 NTT fix '
+             f'(an older or hand-made kit)')
 
 
 def check_sp1(path, files, bi, sp1, sp1_pin=None):

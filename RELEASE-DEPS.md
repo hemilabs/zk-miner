@@ -26,6 +26,20 @@ R15e: "Compute function exceeds available stack space"; a selected one falls bac
 evalfast, which builds and is CPU-exact there). A 16 GB M2 then proved and verified the whole worker
 benchmark at po2 19 (~91K cycles/s) and po2 20 (~108K c/s).
 
+**Rule (item KS1F): every macOS kit's risc0 contains `f402661b0`.** A kit was built from a branch
+whose pin was still `81ee699e3` and failed every proof on an M2. So `scripts/ci/assemble-macos.sh`
+refuses a build unless the risc0 commit it builds from has the fix in its history
+(`git merge-base --is-ancestor f402661b0 <rev>`), asked of the source cargo actually uses: in git mode
+the commit `Cargo.lock` resolves hemilabs/risc0 to, in cargo's own git database
+(`$CARGO_HOME/git/db/risc0-*`); with `RISC0_SRC=local` the `RISC0_DIR` checkout's `HEAD`. It fails
+closed: a commit whose history it cannot read there (not fetched, a shallow clone, no checkout) is
+refused too, with the reason. The kit's `BUILDINFO` then says `risc0_m2_ntt_fix=<full sha> ok`, and
+`scripts/ci/check-macos-kit.py` rejects a kit without that line or whose `risc0_rev` is a known
+pre-fix pin (`81ee699e3`). The required commit and the known-bad list are written once, in
+`scripts/ci/macos-validated.sh` (`RISC0_M2_NTT_FIX`, `RISC0_KNOWN_BAD_REVS`). A later pin needs no
+change there as long as it descends from `f402661b0`; one that does not (a rebase that rewrote it)
+must carry an equivalent fix, and then the variable names its sha.
+
 ## The pins
 
 | what | source | pin |

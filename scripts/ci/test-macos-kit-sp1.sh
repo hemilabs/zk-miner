@@ -27,12 +27,18 @@
 #     server whose --version is not Cargo.lock's sp1-sdk; SP1_DIR at another commit; a circuit
 #     version without pins; pins whose groth16_vk.bin is not the verifier's; a README whose blocks
 #     do not nest.
+#     KS1F: 3i-3n, the risc0 M2 NTT fix (macos-validated.sh RISC0_M2_NTT_FIX): a pin without it
+#     in its history is refused (the fix's parent; the known pre-fix pin 81ee699e3), and so is one
+#     whose history cannot be read in cargo's git database (fail closed); RISC0_SRC=local asks the
+#     RISC0_DIR checkout instead: refused at the fix's parent and without a checkout, packaged at
+#     the pin with BUILDINFO risc0_m2_ntt_fix=<fix> ok (case 1 checks that line too).
 #  4. check-macos-release.sh and check-macos-kit.py reject broken copies of the SP1 kit: no server;
 #     sp1=no beside SP1 files; sp1_metal_default=on or off (not m5max-36gb, KS1B); a README with a
 #     marker left, or the no-SP1
 #     text; a worker without the kill switch (check-macos-kit.py); BUILDINFO sp1_rev not the
 #     server's commit, a circuit file in the kit, a pins file with a line that is no pin
-#     (check-macos-release.sh).
+#     (check-macos-release.sh). KS1F: 4j-4k, check-macos-kit.py rejects BUILDINFO risc0_rev the
+#     known pre-fix pin and a kit without the risc0_m2_ntt_fix line.
 #  5. install.sh (scratch HOME and prefix, --no-aot, a quarantined kit as a browser leaves it):
 #     installs the SP1 worker and server into provers/ and ~/.sp1/bin with the quarantine cleared;
 #     on a 16 GiB Mac (sysctl shim) it skips SP1 and removes an earlier install's, --force installs
@@ -171,6 +177,17 @@ repack() { # <kit dir> <out tarball>
   (cd "$(dirname "$1")" && COPYFILE_DISABLE=1 tar --no-xattrs -czf "$2" "$(basename "$1")")
 }
 
+# risc0 (KS1F): the pin, the fix it must contain (macos-validated.sh), and cargo's git database
+# that holds their history (assemble-macos.sh reads the same one; the build fetched it).
+r0_pin=$(sed -n 's/^risc0-zkvm = { git = "https:\/\/github.com\/hemilabs\/risc0", rev = "\([0-9a-f]*\)" }.*/\1/p' "$repo/Cargo.toml")
+r0_fix=$(sed -n "s/^RISC0_M2_NTT_FIX='\([0-9a-f]*\)'$/\1/p" "$ci/macos-validated.sh")
+r0_bad=$(sed -n "s/^RISC0_KNOWN_BAD_REVS='\([0-9a-f]*\).*/\1/p" "$ci/macos-validated.sh")
+r0_db=
+for d in "${CARGO_HOME:-$HOME/.cargo}"/git/db/risc0-*; do
+  if [ -d "$d" ] && git -C "$d" cat-file -e "$r0_pin^{commit}" 2>/dev/null; then r0_db=$d; break; fi
+done
+echo "risc0: pin $r0_pin, M2 NTT fix $r0_fix, cargo's database ${r0_db:-(none: CARGO_HOME?)}"
+
 # --- 1. KIT_SP1=1 -----------------------------------------------------------------------------
 fake_repo "$T/r"
 sp1_kit=
@@ -190,6 +207,8 @@ if assemble "$T/r" "$T/out-sp1" KIT_SP1=1 > "$T/sp1.log" 2>&1; then
     && [ "$(info "$b" sp1_circuit_version)" = v6.1.0 ] \
     && [ "$(info "$b" sp1_groth16_url)" = https://sp1-circuits.s3-us-east-2.amazonaws.com/v6.1.0-groth16.tar.gz ] \
     && ok "1: BUILDINFO sp1=yes, sp1_rev, sdk version, default m5max-36gb, circuit and URL" || { no "1: BUILDINFO:"; grep '^sp1' "$b" | sed 's/^/    /'; }
+  [ "$(info "$b" risc0_rev)" = "$r0_pin" ] && [ "$(info "$b" risc0_m2_ntt_fix)" = "$r0_fix ok" ] \
+    && ok "1: BUILDINFO risc0_rev = the pin ${r0_pin:0:9}, risc0_m2_ntt_fix=${r0_fix:0:9}... ok (KS1F)" || { no "1: BUILDINFO risc0:"; grep '^risc0' "$b" | sed 's/^/    /'; }
   if grep -q 'SP1 on Metal is on by default on M5 Max Macs with 36 GB or more' "$k/README.md" && ! grep -q 'SP1 and OpenVM jobs are not proven' "$k/README.md" \
      && ! grep -q '<!-- /\{0,1\}kit:' "$k/README.md" && grep -q 'About 0.35 GB for the kit' "$k/README.md"; then
     ok "1: the README has the SP1 blocks only, no marker"
@@ -248,6 +267,41 @@ expect_refusal "3g: pins whose groth16_vk.bin is not the verifier's" 'does not p
 cp "$T/r/sp1/crates/verifier/vk-artifacts/groth16_vk.bin" "$T/r3/sp1/crates/verifier/vk-artifacts/"
 printf '<!-- kit:sp1 -->\nunclosed\n' >> "$T/r3/packaging/macos/README.md"
 expect_refusal "3h: README blocks that do not nest" 'blocks do not nest' "$T/r3" KIT_SP1=0
+cp "$repo/packaging/macos/README.md" "$T/r3/packaging/macos/README.md"
+# 3i-3m (KS1F): the risc0 M2 NTT fix. A pin without it in its history is refused (the fix's own
+# parent, and the known pre-fix pin when cargo's database has it), so is one whose history cannot be
+# read (fail closed); RISC0_SRC=local asks the RISC0_DIR checkout instead (a bare clone of cargo's
+# database here), refused at the fix's parent and packaged at the pin.
+repin() { # <rev>: Cargo.toml and Cargo.lock of r3 pin hemilabs/risc0 at <rev>
+  cp "$repo/Cargo.toml" "$repo/Cargo.lock" "$T/r3/"
+  sed -i.bak "s/$r0_pin/$1/g" "$T/r3/Cargo.toml" "$T/r3/Cargo.lock"; rm -f "$T/r3"/Cargo.*.bak
+}
+if [ -n "$r0_db" ] && git -C "$r0_db" cat-file -e "$r0_fix^{commit}" 2>/dev/null; then
+  r0_parent=$(git -C "$r0_db" rev-parse "$r0_fix^")
+  repin "$r0_parent"
+  expect_refusal "3i: risc0 pinned at the fix's parent" "risc0 $r0_parent .* does not contain hemilabs/risc0 $r0_fix" "$T/r3" KIT_SP1=0
+  if git -C "$r0_db" cat-file -e "$r0_bad^{commit}" 2>/dev/null; then
+    repin "$r0_bad"
+    expect_refusal "3j: risc0 pinned at the known pre-fix rev ${r0_bad:0:9}" "risc0 $r0_bad .* does not contain hemilabs/risc0 $r0_fix" "$T/r3" KIT_SP1=1
+  else
+    no "3j: cargo's database $r0_db has no ${r0_bad:0:9}"
+  fi
+  repin 0123456789abcdef0123456789abcdef01234567
+  expect_refusal "3k: a risc0 commit whose history cannot be read" 'cannot read the history of risc0 0123456789abcdef' "$T/r3" KIT_SP1=0
+  cp "$repo/Cargo.toml" "$repo/Cargo.lock" "$T/r3/"
+  git clone -q --bare --shared "$r0_db" "$T/risc0-bare"
+  git -C "$T/risc0-bare" update-ref --no-deref HEAD "$r0_parent"
+  expect_refusal "3l: RISC0_SRC=local at the fix's parent" "risc0 $r0_parent \(RISC0_SRC=local, $T/risc0-bare\) does not contain" "$T/r3" KIT_SP1=0 RISC0_SRC=local RISC0_DIR="$T/risc0-bare"
+  git -C "$T/risc0-bare" update-ref --no-deref HEAD "$r0_pin"
+  if assemble "$T/r3" "$T/out-r0local" KIT_SP1=0 RISC0_SRC=local RISC0_DIR="$T/risc0-bare" > "$T/r0local.log" 2>&1; then
+    kl=$(unpack "$(ls "$T"/out-r0local/*.tar.gz)" "$T/u-r0local")
+    [ "$(info "$kl/BUILDINFO" risc0_rev)" = "$r0_pin" ] && [ "$(info "$kl/BUILDINFO" risc0_m2_ntt_fix)" = "$r0_fix ok" ] \
+      && ok "3m: RISC0_SRC=local at the pin packages it, risc0_m2_ntt_fix ok" || { no "3m: BUILDINFO:"; grep '^risc0' "$kl/BUILDINFO" | sed 's/^/    /'; }
+  else no "3m: RISC0_SRC=local at the pin refused:"; tail -3 "$T/r0local.log" | sed 's/^/    /'; fi
+  expect_refusal "3n: RISC0_SRC=local without a checkout" 'cannot read the history of risc0 \(no commit\)' "$T/r3" KIT_SP1=0 RISC0_SRC=local RISC0_DIR="$T/no-such-risc0"
+else
+  no "3i-3n: no cargo git database with risc0 $r0_pin and $r0_fix (set CARGO_HOME to the build's)"
+fi
 
 # --- 4. the checkers on broken copies ---------------------------------------------------------
 broken() { # <case> <kit dir>: repack as $T/b-<case>/<name>.tar.gz, print the tarball
@@ -287,6 +341,10 @@ if [ -n "$sp1_kit" ]; then
   expect_reject "4h: a circuit file in the kit" 'holds SP1 Groth16 circuit files' release "$t"
   v=$(unpack "$sp1_kit" "$T/v-pins"); echo 'not a pin' >> "$v/tools/sp1-groth16.sha256"; t=$(broken pins "$v")
   expect_reject "4i: a pins file with a line that is no pin" 'has a line that is no pin' release "$t"
+  v=$(unpack "$sp1_kit" "$T/v-r0bad"); sed -i.bak "s/^risc0_rev=.*/risc0_rev=$r0_bad/" "$v/BUILDINFO"; rm "$v/BUILDINFO.bak"; t=$(broken r0bad "$v")
+  expect_reject "4j: BUILDINFO risc0_rev the known pre-fix pin (KS1F)" "risc0_rev=$r0_bad is known to lack the risc0 M2 NTT fix" kit "$t"
+  v=$(unpack "$sp1_kit" "$T/v-r0noline"); sed -i.bak '/^risc0_m2_ntt_fix=/d' "$v/BUILDINFO"; rm "$v/BUILDINFO.bak"; t=$(broken r0noline "$v")
+  expect_reject "4k: no risc0_m2_ntt_fix line (KS1F)" 'risc0_m2_ntt_fix=\(none\)' kit "$t"
 else
   no "4: no SP1 kit from case 1"
 fi

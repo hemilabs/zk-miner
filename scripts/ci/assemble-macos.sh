@@ -60,7 +60,10 @@
 #                        validated on hardware); other Macs compile their pipelines at first start
 # - AOT_SRC              a prebuilt set for exactly this worker instead of building one (e.g. made on a
 #                        Mac with a GPU when the build host has none; the digests are checked)
-# - RISC0_SRC            passed to Makefile.mac (default git: the hemilabs/risc0 rev Cargo.toml pins)
+# - RISC0_SRC            passed to Makefile.mac (default git: the hemilabs/risc0 rev Cargo.toml pins).
+#                        Either way the risc0 commit built must contain the M2 NTT fix
+#                        (macos-validated.sh RISC0_M2_NTT_FIX; checked in cargo's git database or
+#                        the RISC0_DIR checkout, fail-closed; BUILDINFO risc0_m2_ntt_fix=<sha> ok)
 # - KIT_SP1              1: build (Makefile.mac mac-build-sp1) and ship the SP1 worker and its Metal
 #                        server (SP1 Metal port ZS6); 0 (default): the RISC Zero kit as before, so
 #                        CI's macOS build, which has no SP1 checkout and no Go, is unchanged (ZS7
@@ -128,6 +131,52 @@ if [ -f "$env_sh" ]; then
 fi
 mk() { make -C "$repo" -f Makefile.mac ENV_SH=/nonexistent RISC0_SRC="$risc0_src" "$@"; }
 
+# The risc0 M2 NTT fix (macos-validated.sh RISC0_M2_NTT_FIX, item KS1F): the risc0 commit the build
+# uses must have it in its history, or every proof fails on an Apple M2. Asked of the source cargo
+# builds from, not of a branch name: in git mode the commit Cargo.lock resolves hemilabs/risc0 to
+# (the build is --locked) in cargo's own git database ($CARGO_HOME/git/db, a full clone), in local
+# mode the checkout at RISC0_DIR (Makefile.mac's mode rule for RISC0_SRC=auto). Fails closed: a
+# source whose history cannot be read (no such commit there, a shallow clone, no Cargo.lock line)
+# refuses the build. Checked before the build (a git-mode commit cargo has not fetched yet is then
+# left to the second check) and after it, mandatory; the second sets risc0_fix_rev for BUILDINFO.
+r0dir=${RISC0_DIR:-$(dirname "$repo")/deps/risc0-3.1}
+case "$risc0_src" in
+  git|local) risc0_mode=$risc0_src ;;
+  auto) if [ -f "$r0dir/risc0/zkvm/Cargo.toml" ]; then risc0_mode=local; else risc0_mode=git; fi ;;
+  *) die "RISC0_SRC must be git, local or auto (got '$risc0_src')" ;;
+esac
+risc0_fix_rev=
+risc0_fix_check() { # <final: 0 before the build, 1 after it>
+  local final=$1 rev pin where d src= rc
+  if [ "$risc0_mode" = local ]; then
+    where="the risc0 checkout $r0dir"
+    rev=$(git -C "$r0dir" rev-parse --verify -q 'HEAD^{commit}' 2>/dev/null) || rev=
+    if [ -n "$rev" ] && [ "$(git -C "$r0dir" rev-parse --is-shallow-repository 2>/dev/null)" = false ]; then src=$r0dir; fi
+  else
+    pin=$(sed -n 's/^risc0-zkvm = { git = "https:\/\/github.com\/hemilabs\/risc0", rev = "\([0-9a-f]*\)" }.*/\1/p' "$repo/Cargo.toml")
+    [ -n "$pin" ] || die "Cargo.toml pins no hemilabs/risc0 rev for risc0-zkvm: cannot tell whether the build's risc0 has the M2 NTT fix $RISC0_M2_NTT_FIX"
+    rev=$(sed -n "s|^source = \"git+https://github.com/hemilabs/risc0?rev=$pin#\([0-9a-f]\{40\}\)\"\$|\1|p" "$repo/Cargo.lock" 2>/dev/null | sort -u)
+    [ -n "$rev" ] && [ "$(grep -c . <<<"$rev")" = 1 ] \
+      || die "Cargo.lock does not resolve hemilabs/risc0 rev $pin to one commit (${rev:-none}): cannot tell whether the build's risc0 has the M2 NTT fix $RISC0_M2_NTT_FIX"
+    where="cargo's git database (${CARGO_HOME:-$HOME/.cargo}/git/db)"
+    for d in "${CARGO_HOME:-$HOME/.cargo}"/git/db/risc0-*; do
+      [ -d "$d" ] && [ "$(git -C "$d" rev-parse --is-shallow-repository 2>/dev/null)" = false ] || continue
+      if git -C "$d" cat-file -e "$rev^{commit}" 2>/dev/null; then src=$d; break; fi
+    done
+  fi
+  if [ -z "$src" ]; then
+    if [ "$final" = 0 ] && [ "$risc0_mode" = git ]; then
+      echo "== risc0 M2 NTT fix: risc0 $rev is not in $where yet; checked after the build"
+      return 0
+    fi
+    die "cannot read the history of risc0 ${rev:-(no commit)} in $where (missing or a shallow clone), so cannot tell whether it has the M2 NTT fix $RISC0_M2_NTT_FIX (macos-validated.sh): refusing to build a kit that may fail every proof on an Apple M2"
+  fi
+  git -C "$src" merge-base --is-ancestor "$RISC0_M2_NTT_FIX" "$rev" 2>/dev/null && rc=0 || rc=$?
+  [ "$rc" = 0 ] || die "risc0 $rev (RISC0_SRC=$risc0_src, $src) does not contain hemilabs/risc0 $RISC0_M2_NTT_FIX, the Metal NTT barrier fix (macos-validated.sh RISC0_M2_NTT_FIX): every proof of such a kit fails on an Apple M2 (applegpu_g14). Pin a hemilabs/risc0 commit that has it (git merge-base --is-ancestor $RISC0_M2_NTT_FIX <rev>)"
+  echo "== risc0 M2 NTT fix: risc0 $rev contains $RISC0_M2_NTT_FIX ($src)"
+  risc0_fix_rev=$rev
+}
+
 # Never MACOSX_DEPLOYMENT_TARGET, in any mode: it changes the Metal compiler's target without changing
 # risc0's kernel cache key (metal-tc.sh), and breaks the build's proc-macros (below).
 [ -z "${MACOSX_DEPLOYMENT_TARGET:-}" ] || die "unset MACOSX_DEPLOYMENT_TARGET (ZKMINER_MACOS_MIN sets the minimum macOS)"
@@ -181,6 +230,7 @@ fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/zkminer-macos-kit.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
+risc0_fix_check 0
 echo "== build (Makefile.mac, RISC0_SRC=$risc0_src)"
 if [ "${ASSEMBLE_SKIP_BUILD:-0}" != 1 ]; then
   mk mac-build-worker
@@ -195,6 +245,7 @@ fi
 for f in ${sp1_bins[@]+"${sp1_bins[@]}"}; do
   [ -x "$f" ] || die "missing $f (KIT_SP1=1: make -f Makefile.mac mac-build-sp1, or this script without ASSEMBLE_SKIP_BUILD=1)"
 done
+risc0_fix_check 1
 
 # The build's minimum macOS: LC_BUILD_VERSION of both binaries and the target OS of every metallib
 # the worker embeds; a Mac must satisfy both (dyld refuses an older macOS than minos, Metal a library
@@ -362,8 +413,7 @@ risc0_rev=$(sed -n 's/^risc0-zkvm = { git = "https:\/\/github.com\/hemilabs\/ris
 # RISC0_SRC=local builds the checkout at RISC0_DIR (Makefile.mac's default path when unset), not the
 # pinned rev: record the commit that was built, whether its tracked files had changes, and the pin.
 risc0_local=
-if [ "$risc0_src" = local ]; then
-  r0dir=${RISC0_DIR:-$(dirname "$repo")/deps/risc0-3.1}
+if [ "$risc0_mode" = local ]; then
   risc0_pinned=$risc0_rev
   risc0_rev=$(git -C "$r0dir" rev-parse HEAD 2>/dev/null || echo unknown)
   r0_dirty=$( [ -z "$(git -C "$r0dir" -c filter.lfs.process= -c filter.lfs.required=false status --porcelain --untracked-files=no 2>/dev/null)" ] && echo no || echo yes)
@@ -371,6 +421,8 @@ if [ "$risc0_src" = local ]; then
 risc0_pinned_rev=$risc0_pinned
 "
 fi
+# The commit the M2 NTT check passed for is the one BUILDINFO names.
+[ "$risc0_rev" = "$risc0_fix_rev" ] || die "BUILDINFO would name risc0 $risc0_rev, but the M2 NTT fix was checked on $risc0_fix_rev"
 built_arches=$(cd "$kit/metal-aot" && ls | sed -n 's/^[a-z0-9_]*-[0-9a-f]\{24\}-\(applegpu_[a-z0-9]*\)-.*\.binarchive$/\1/p' | sort -u | tr '\n' ' ' | sed 's/ $//')
 built_keys=$(cd "$kit/metal-aot" && ls | sed -n 's/^[a-z0-9_]*-[0-9a-f]\{24\}-applegpu_[a-z0-9]*-\(macos[0-9]*\)-.*\.binarchive$/\1/p' | sort -u | tr '\n' ' ' | sed 's/ $//')
 # Recomputed from the files (an AOT_SRC set included); check-macos-release.sh refuses them without the opt-in.
@@ -382,6 +434,7 @@ commit=$commit
 commit_dirty=$dirty
 risc0_rev=$risc0_rev
 risc0_src=$risc0_src
+risc0_m2_ntt_fix=$RISC0_M2_NTT_FIX ok
 ${risc0_local}min_macos=$expect_os
 binaries_minos=$bin_minos
 metal_target=$metal_target

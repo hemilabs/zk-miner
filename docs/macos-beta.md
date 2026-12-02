@@ -31,7 +31,11 @@ needs that README text back first ("Offline archives" below).
 The script runs these steps in order:
 
 1. **Build.** `make -f Makefile.mac mac-build-worker` (`RISC0_SRC=git` by default, the pinned rev),
-   with the minimum-macOS settings below.
+   with the minimum-macOS settings below. Before and after it, the risc0 commit built must contain
+   the M2 NTT fix `f402661b0` (`scripts/ci/macos-validated.sh` `RISC0_M2_NTT_FIX`; checked with
+   `git merge-base --is-ancestor` in cargo's git database, or the `RISC0_DIR` checkout with
+   `RISC0_SRC=local`; a history it cannot read is refused too). `BUILDINFO` records
+   `risc0_m2_ntt_fix=<sha> ok`, which `check-macos-kit.py` requires (KS1F, `RELEASE-DEPS.md`).
 2. **Check the build.** Both binaries must be arm64, have LC_BUILD_VERSION `minos` = the minimum,
    link only system libraries, and carry a valid signature. Every metallib the worker embeds must
    target the minimum. (With `ZKMINER_MACOS_MIN=sdk` the script instead reads the binaries' minos
