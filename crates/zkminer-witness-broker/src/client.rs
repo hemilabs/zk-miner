@@ -782,9 +782,9 @@ impl BrokerClient {
                     }
                     let bytes = match tokio::task::spawn_blocking(move || pull_artifact(h, len)).await {
                         Ok(Ok(b)) => b,
-                        // A handle that is not a section: no honest broker sends one.
+                        // A handle that is not a committed pagefile section: no honest broker sends one.
                         Ok(Err(e)) if e.kind() == io::ErrorKind::InvalidData => {
-                            self.violation.raise(format!("an artifact handle that is not a section ({e})"));
+                            self.violation.raise(format!("an artifact handle refused ({e})"));
                             return Err(ClientError::Violation);
                         }
                         Ok(Err(e)) => return Err(ClientError::BadMemfd(e)),

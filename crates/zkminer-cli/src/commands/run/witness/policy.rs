@@ -96,17 +96,55 @@ fn counts_nothing(reason: SkipReason) -> bool {
     matches!(reason.verdict().retry, Retry::Deferred | Retry::OnHostChange)
 }
 
-/// The attempts a new verdict of `reason` builds on, given the job's last verdict (`stored`: its
-/// reason and count). A count is of one kind of refusal: a reason that ends at a number of
-/// attempts (`OnceJittered`, `Backoff`) does not inherit those another kind of refusal spent (an
-/// endpoint's timeout then a stale node's guest failure is one failure, not two). A verdict that
-/// counts nothing passes the count on either way.
-pub(crate) fn prior_attempts(stored: Option<(SkipReason, u8)>, reason: SkipReason) -> u8 {
-    match stored {
-        None => 0,
-        Some((was, n)) if counts_nothing(was) || counts_nothing(reason) || was.verdict().retry == reason.verdict().retry => n,
-        Some(_) => 0,
+/// A failed simulation of the job (a builder or guest run that judged it), whatever its reason.
+fn simulation_failure(reason: SkipReason) -> bool {
+    matches!(
+        reason,
+        SkipReason::GuestFailed | SkipReason::BindingMismatch | SkipReason::BuilderTransient | SkipReason::BuilderSourceLagging
+    )
+}
+
+/// After this many failed simulations of a job, whatever their reasons, the next one is final: a
+/// builder that alternates two kinds of failure must not be simulated for the job's whole life.
+pub(crate) const SIMULATION_FAILURE_LIMIT: u8 = 4;
+
+/// What a new verdict builds on: the attempts of its own reason, the reason they count, and the
+/// job's failed simulations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Carry {
+    pub prior: u8,
+    pub count_of: Option<SkipReason>,
+    pub simulation_failures: u8,
+}
+
+/// [`Carry`] for a verdict of `reason` after the job's last one (`stored`). A count is of one
+/// reason: a reason that ends at a number of attempts does not inherit those another reason spent
+/// (an endpoint's timeout then a stale node's guest failure is one failure of each, not two), and a
+/// verdict that counts nothing (a deferral, a host change) is recorded on top without changing what
+/// the count is of. Failed simulations add up whatever their reasons.
+pub(crate) fn carry(stored: Option<&zkminer_witness::verdict::VerdictRecord>, reason: SkipReason) -> Carry {
+    let Some(s) = stored else {
+        return Carry { prior: 0, count_of: (!counts_nothing(reason)).then_some(reason), simulation_failures: u8::from(simulation_failure(reason)) };
+    };
+    let count_of = s.count_of.or((!counts_nothing(s.reason)).then_some(s.reason));
+    if counts_nothing(reason) {
+        return Carry { prior: s.attempts, count_of, simulation_failures: s.simulation_failures };
     }
+    Carry {
+        prior: if count_of == Some(reason) { s.attempts } else { 0 },
+        count_of: Some(reason),
+        simulation_failures: s.simulation_failures.saturating_add(u8::from(simulation_failure(reason))),
+    }
+}
+
+/// [`verdict_plan`] on a [`Carry`]: also final once the job's failed simulations reach
+/// [`SIMULATION_FAILURE_LIMIT`].
+pub(crate) fn plan_with(reason: SkipReason, carry: Carry, jitter: f64) -> VerdictPlan {
+    let plan = verdict_plan(reason, carry.prior, jitter);
+    if simulation_failure(reason) && carry.simulation_failures >= SIMULATION_FAILURE_LIMIT && !plan.final_verdict {
+        return VerdictPlan { attempts: plan.attempts, ttl_secs: VERDICT_FINAL_TTL_SECS, final_verdict: true };
+    }
+    plan
 }
 
 pub(crate) fn verdict_plan(reason: SkipReason, prior_attempts: u8, jitter: f64) -> VerdictPlan {
@@ -752,25 +790,70 @@ mod tests {
     use super::*;
     use zkminer_witness::verdict::SkipReason::*;
 
-    /// A count is of one kind of refusal: a once-retried reason after an endpoint's backoff is
-    /// retried once, not made final; host-change and deferred verdicts neither count nor reset.
-    #[test]
-    fn attempts_count_one_kind_of_refusal() {
-        assert_eq!(prior_attempts(None, GuestFailed), 0);
-        assert_eq!(prior_attempts(Some((OperatorEndpoint, 1)), GuestFailed), 0);
-        assert!(!verdict_plan(GuestFailed, prior_attempts(Some((OperatorEndpoint, 1)), GuestFailed), 0.5).final_verdict);
-        assert_eq!(prior_attempts(Some((GuestFailed, 1)), GuestFailed), 1);
-        assert!(verdict_plan(GuestFailed, prior_attempts(Some((GuestFailed, 1)), GuestFailed), 0.5).final_verdict);
-        // Ten hourly host-change verdicts, then one backoff refusal: not final.
-        let mut n = 0;
-        for _ in 0..10 {
-            n = verdict_plan(LimitsAboveHostMaxima, prior_attempts(Some((LimitsAboveHostMaxima, n)), LimitsAboveHostMaxima), 0.5).attempts;
+    /// Runs `reasons` through `carry`/`plan_with` as the runtime records them; the last plan.
+    fn run(reasons: &[SkipReason]) -> (VerdictPlan, Option<zkminer_witness::verdict::VerdictRecord>) {
+        let mut last: Option<zkminer_witness::verdict::VerdictRecord> = None;
+        let mut plan = None;
+        for &r in reasons {
+            let c = carry(last.as_ref(), r);
+            let p = plan_with(r, c, 0.5);
+            last = Some(zkminer_witness::verdict::VerdictRecord {
+                job_id: B256::ZERO,
+                reason: r,
+                attempts: p.attempts,
+                recorded_at: 0,
+                expires_at: 0,
+                wasmtime_version: None,
+                count_of: c.count_of,
+                simulation_failures: c.simulation_failures,
+            });
+            plan = Some(p);
         }
-        assert_eq!(n, 0);
-        assert!(!verdict_plan(ProveResources, prior_attempts(Some((LimitsAboveHostMaxima, n)), ProveResources), 0.5).final_verdict);
-        // A deferral in between carries the backoff count through.
-        assert_eq!(prior_attempts(Some((NotAdmitted, 5)), ProveResources), 5);
-        assert_eq!(prior_attempts(Some((ProveResources, 5)), NotAdmitted), 5);
+        (plan.unwrap(), last)
+    }
+
+    /// A count is of one reason: a once-retried reason after another reason's failures is retried
+    /// once, not made final, also with deferrals and host-change verdicts recorded in between, which
+    /// neither count nor change what the count is of; failed simulations add up whatever their
+    /// reasons, so alternating two of them ends too.
+    #[test]
+    fn attempts_count_one_reason() {
+        assert!(!run(&[GuestFailed]).0.final_verdict);
+        assert!(run(&[GuestFailed, GuestFailed]).0.final_verdict);
+        assert!(!run(&[OperatorEndpoint, GuestFailed]).0.final_verdict);
+        // An endpoint-side builder failure then a stale node's guest failure: one of each.
+        assert!(!run(&[BuilderTransient, GuestFailed]).0.final_verdict);
+        // A deferral or host change in between keeps what the count is of.
+        assert!(!run(&[OperatorEndpoint, HostBusy, GuestFailed]).0.final_verdict);
+        assert!(!run(&[HostInternal, NotAdmitted, LimitsAboveHostMaxima, GuestFailed]).0.final_verdict);
+        assert!(run(&[GuestFailed, NotAdmitted, HostBusy, GuestFailed]).0.final_verdict);
+        // Ten hourly host-change verdicts, then one backoff refusal: not final, and no count.
+        let ten = [LimitsAboveHostMaxima; 10];
+        assert_eq!(run(&ten).0.attempts, 0);
+        let mut seq = ten.to_vec();
+        seq.push(ProveResources);
+        assert!(!run(&seq).0.final_verdict);
+        // A backoff's count goes on through deferrals.
+        let (p, _) = run(&[ProveResources, NotAdmitted, ProveResources, HostBusy, ProveResources]);
+        assert_eq!(p.attempts, 3);
+        // A builder alternating two failures is final at the limit of failed simulations.
+        let alt = [BuilderSourceLagging, GuestFailed, BuilderSourceLagging, GuestFailed];
+        assert!(run(&alt[..3]).0.final_verdict == false);
+        assert!(run(&alt).0.final_verdict);
+        // A record written before `count_of` was kept: its reason is what it counts.
+        let old = zkminer_witness::verdict::VerdictRecord {
+            job_id: B256::ZERO,
+            reason: GuestFailed,
+            attempts: 1,
+            recorded_at: 0,
+            expires_at: 0,
+            wasmtime_version: None,
+            count_of: None,
+            simulation_failures: 0,
+        };
+        assert_eq!(carry(Some(&old), GuestFailed).prior, 1);
+        let old = zkminer_witness::verdict::VerdictRecord { reason: HostBusy, ..old };
+        assert_eq!(carry(Some(&old), GuestFailed).prior, 0);
     }
 
     #[test]

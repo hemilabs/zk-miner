@@ -52,7 +52,7 @@ fn main() {
     // Its threads, those running and those to come, closed to every other process of the user: a
     // GPU worker at Low, or another job's runner in the same AppContainer
     // (`zkminer_prover_protocol::threads`). Without that, no runner.
-    if zkminer_prover_protocol::threads::lock_threads().is_err() {
+    if zkminer_prover_protocol::threads::keep_threads_locked(std::time::Duration::from_secs(1)).is_err() {
         std::process::exit(exit::INTERNAL);
     }
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();

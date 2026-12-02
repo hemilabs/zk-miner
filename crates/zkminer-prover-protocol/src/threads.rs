@@ -125,7 +125,23 @@ pub fn lock_threads() -> io::Result<()> {
     lock_running_threads(descriptor)
 }
 
-/// Locks every thread of this process running now. A thread that ended in the meantime is skipped.
+/// [`lock_threads`], and then every `period` once more for the threads running: the loader starts
+/// some threads (its parallel-load workers, on a `LoadLibrary` long after start) as loader workers,
+/// which never run the thread-attach hook. A thread already locked cannot be reopened to write its
+/// DACL and is skipped. For the witness sandboxes' long-lived processes (the broker, the builder
+/// runner); a thread started that way stays open for at most `period`.
+pub fn keep_threads_locked(period: std::time::Duration) -> io::Result<()> {
+    lock_threads()?;
+    let descriptor = DESCRIPTOR.load(Ordering::Acquire) as usize;
+    std::thread::Builder::new().name("lock-threads".into()).spawn(move || loop {
+        std::thread::sleep(period);
+        let _ = lock_running_threads(descriptor as *mut c_void);
+    })?;
+    Ok(())
+}
+
+/// Locks every thread of this process running now. A thread that ended in the meantime, or one
+/// locked already (no `WRITE_DAC` for its owner any more), is skipped.
 fn lock_running_threads(descriptor: *mut c_void) -> io::Result<()> {
     const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
     // SAFETY: plain kernel32 calls on a snapshot this function owns; `entry` outlives each call.

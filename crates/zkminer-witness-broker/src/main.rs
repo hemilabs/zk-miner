@@ -194,7 +194,7 @@ fn main() -> ExitCode {
     // Its threads, those running and those to come (the runtime's), closed to every other process
     // of the user: a GPU worker at Low could otherwise take one over and with it the broker's keys
     // and sockets (`zkminer_prover_protocol::threads`).
-    if let Err(e) = zkminer_prover_protocol::threads::lock_threads() {
+    if let Err(e) = zkminer_prover_protocol::threads::keep_threads_locked(std::time::Duration::from_secs(1)) {
         eprintln!("zkminer-witness-broker: closing its threads to other processes: {e}");
         return ExitCode::from(2);
     }

@@ -1756,15 +1756,15 @@ impl WitnessRuntime {
     /// [`Self::record_verdict`], with the retry after `ttl_secs` instead of its plan's when given.
     async fn record_verdict_with(&self, jid: B256, caller: Address, reason: SkipReason, detail: &str, ttl_secs: Option<u64>) {
         let store = self.store();
-        let prior = match &store {
+        let last = match &store {
             Some(s) => {
                 let s = s.clone();
-                let last = blocking(move || s.verdict(jid)).await.ok().and_then(|r| r.ok()).flatten();
-                super::policy::prior_attempts(last.map(|v| (v.reason, v.attempts)), reason)
+                blocking(move || s.verdict(jid)).await.ok().and_then(|r| r.ok()).flatten()
             }
-            None => 0,
+            None => None,
         };
-        let mut plan = verdict_plan(reason, prior, rand::random::<f64>());
+        let carry = super::policy::carry(last.as_ref(), reason);
+        let mut plan = super::policy::plan_with(reason, carry, rand::random::<f64>());
         if let Some(t) = ttl_secs.filter(|_| !plan.final_verdict) {
             plan.ttl_secs = t;
         }
@@ -1789,6 +1789,8 @@ impl WitnessRuntime {
                 recorded_at: now,
                 expires_at,
                 wasmtime_version: None,
+                count_of: carry.count_of,
+                simulation_failures: carry.simulation_failures,
             };
             match blocking(move || s.put_verdict(&rec)).await {
                 Ok(Ok(())) => {}
@@ -2843,6 +2845,8 @@ impl WitnessRuntime {
                 recorded_at: now,
                 expires_at: until,
                 wasmtime_version: None,
+                count_of: None,
+                simulation_failures: 0,
             };
             store.put_verdict(&rec).map(|()| n).map_err(|e| (n, e))
         })
@@ -4614,6 +4618,8 @@ mod tests {
                 recorded_at: now_unix(),
                 expires_at,
                 wasmtime_version: None,
+                count_of: None,
+                simulation_failures: 0,
             })
             .unwrap();
         assert_eq!(rt.caller_post_lock_failures_now(c).await, POST_LOCK_CALLER_LIMIT);
