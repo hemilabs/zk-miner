@@ -9,7 +9,9 @@
 //!   its unified memory (12.9 GiB GPU-resident at the 24 GB tier, 20.5 GiB at 2^28) and listening on
 //!   its socket, which the next worker's client would connect into. The same reasons as on Linux
 //!   (`reap_orphaned_gpu_servers` in `main.rs`); the macOS test of "orphaned" is simpler, because a
-//!   Mac has no subreapers: an orphan's parent is launchd, pid 1.
+//!   Mac has no subreapers: an orphan's parent is launchd, pid 1. Since KS1F only an orphan run from
+//!   the server this worker would run (its executable's path, `proc_pidpath`, resolved), never one
+//!   that is only named so, and never one whose path cannot be read.
 //! - **The footprint of the whole server group** ([`worker_footprint`]). On unified memory the
 //!   server's GPU allocations are in its `phys_footprint`, and its Groth16 CPU helper
 //!   (`sp1-gpu-server-metal --sp1-groth16-cpu-helper`) is a process of its own. The worker leads its
@@ -586,13 +588,24 @@ pub(crate) fn end_worker(ending: Ending) -> ! {
 
 // ---- The orphan reaper ----
 
-/// Whether `p`, running the executable `name`, is a server whose worker is gone: an `name_prefix`
-/// build, of this user (`uid`), reparented to launchd, and not already a zombie.
+/// Whether `p`, running the executable `exe` (resolved; `None` when its path could not be read), is
+/// a server whose worker is gone: the server this worker would run (`server`, resolved: the
+/// install's `~/.sp1/bin/sp1-gpu-server-metal`, `warmup::server_path`), of this user (`uid`),
+/// reparented to launchd, and not already a zombie.
 ///
 /// A server a live worker owns (this one, a sibling slot's, another miner's) has that worker as its
-/// parent, so it is never touched. A Mac has no subreaper: every orphan goes to launchd.
-pub(crate) fn is_orphaned_server(name: &str, p: &Proc, uid: u32, name_prefix: &str) -> bool {
-    name.starts_with(name_prefix) && p.uid == uid && p.ppid == LAUNCHD && !p.zombie
+/// parent, so it is never touched. A Mac has no subreaper: every orphan goes to launchd. The path
+/// (item KS1F, as `zkminer`'s own reaper, `sp1_orphans.rs`): a process that is only *named* like a
+/// server (another install's, a copy run by hand, anything of that name elsewhere) is not this
+/// worker's to end, and one whose path cannot be read is never ended.
+pub(crate) fn is_orphaned_server(exe: Option<&Path>, p: &Proc, uid: u32, server: &Path) -> bool {
+    exe == Some(server) && p.uid == uid && p.ppid == LAUNCHD && !p.zombie
+}
+
+/// `path` with its links resolved, or as it is when it cannot be (gone, unreadable): the form both
+/// sides of [`is_orphaned_server`]'s comparison take.
+pub(crate) fn resolved(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Whether the process `killed` described has finished exiting, given what its pid reads as now:
@@ -614,8 +627,8 @@ pub(crate) struct Reaped {
     pub sockets: Vec<PathBuf>,
 }
 
-/// Kill every orphaned server whose executable name starts with `name_prefix`
-/// ([`is_orphaned_server`]) and everything it started (its Groth16 helper), then at once remove
+/// Kill every orphaned server run from `server` ([`is_orphaned_server`]; resolved here) and
+/// everything it started (its Groth16 helper), then at once remove
 /// `own_socket` if a server was killed and no server of a live worker is running, and then wait up
 /// to `wait` for them to finish exiting.
 ///
@@ -633,18 +646,21 @@ pub(crate) struct Reaped {
 /// refused, the SDK's client retries while its new server starts, and the server replaces a
 /// socket file of its own user.
 ///
-/// Not while a live worker's server runs (one whose parent is alive): with no environment to read,
+/// Not while a live worker's server runs (one whose parent is alive; any process of this user whose
+/// executable name starts with `name_prefix`, wherever it runs from, counts): with no environment to read,
 /// nothing tells whose the socket at that path is, and it may be that server's (seen on this dev
 /// Mac: a benchmark's server under another parent listened on `/tmp/sp1-cuda-0.sock`). Removing it
 /// would cut that server off from every later connection. Then the orphan's socket stays, which
 /// costs at most one refused connect once the orphan has exited.
 pub(crate) fn reap_orphaned_servers(
     name_prefix: &str,
+    server: &Path,
     own_socket: Option<PathBuf>,
     wait: Duration,
 ) -> Reaped {
     // SAFETY: no preconditions.
     let uid = unsafe { libc::geteuid() };
+    let server = resolved(server);
     let procs: Vec<Proc> = all_pids().into_iter().filter_map(proc_info).collect();
     let table: Vec<(i32, i32)> = procs.iter().map(|p| (p.pid, p.ppid)).collect();
     let mut reaped = Reaped::default();
@@ -654,10 +670,24 @@ pub(crate) fn reap_orphaned_servers(
         let Some(name) = exe_name(p.pid) else {
             continue;
         };
-        if !is_orphaned_server(&name, p, uid, name_prefix) {
-            if name.starts_with(name_prefix) && p.uid == uid && !p.zombie {
-                others.push(p.pid);
+        if !name.starts_with(name_prefix) || p.uid != uid || p.zombie {
+            continue;
+        }
+        let exe = exe_path(p.pid).map(|e| resolved(&e));
+        if !is_orphaned_server(exe.as_deref(), p, uid, &server) {
+            if p.ppid == LAUNCHD {
+                tracing::info!(
+                    "leaving orphaned {name} pid {} alone: it runs from {}, not from this \
+                     worker's server {}",
+                    p.pid,
+                    exe.as_deref()
+                        .map_or("an executable whose path cannot be read".into(), |e| e
+                            .display()
+                            .to_string()),
+                    server.display()
+                );
             }
+            others.push(p.pid);
             continue;
         }
         tracing::warn!(
@@ -1097,48 +1127,67 @@ mod tests {
     }
 
     #[test]
-    fn only_a_launchd_child_of_this_user_is_an_orphan() {
-        let p = "sp1-gpu-server";
-        assert!(is_orphaned_server(
-            "sp1-gpu-server-metal",
-            &proc(9, 1, 501, false),
-            501,
-            p
-        ));
+    fn only_a_launchd_child_of_this_user_running_this_workers_server_is_an_orphan() {
+        let server = Path::new("/u/h/.sp1/bin/sp1-gpu-server-metal");
+        let at = Some(server);
+        assert!(is_orphaned_server(at, &proc(9, 1, 501, false), 501, server));
         // Owned by a live worker.
         assert!(!is_orphaned_server(
-            "sp1-gpu-server-metal",
+            at,
             &proc(9, 4242, 501, false),
             501,
-            p
+            server
         ));
         // Another user's: not ours to judge (and kill would be refused).
         assert!(!is_orphaned_server(
-            "sp1-gpu-server-metal",
+            at,
             &proc(9, 1, 502, false),
             501,
-            p
+            server
         ));
         // Already exited.
-        assert!(!is_orphaned_server(
-            "sp1-gpu-server-metal",
-            &proc(9, 1, 501, true),
-            501,
-            p
-        ));
+        assert!(!is_orphaned_server(at, &proc(9, 1, 501, true), 501, server));
         // Not a server.
+        let worker = Path::new("/u/h/.zkminer/provers/zkminer-prove-sp1");
         assert!(!is_orphaned_server(
-            "zkminer-prove-sp1",
+            Some(worker),
             &proc(9, 1, 501, false),
             501,
-            p
+            server
         ));
+        // KS1F: a server of that name run from anywhere else (another install's, the kit's own
+        // copy, one run by hand) is not this worker's.
+        for elsewhere in [
+            "/u/other/.sp1/bin/sp1-gpu-server-metal",
+            "/u/h/.zkminer/provers/sp1-gpu-server-metal",
+            "/tmp/kit/provers/sp1-gpu-server-metal",
+            "/u/h/.sp1/bin/sp1-gpu-server-metal-old",
+        ] {
+            let other = Some(Path::new(elsewhere));
+            assert!(
+                !is_orphaned_server(other, &proc(9, 1, 501, false), 501, server),
+                "{elsewhere}"
+            );
+        }
+        // A process whose executable path cannot be read is never ended.
         assert!(!is_orphaned_server(
-            "my-sp1-gpu-server",
+            None,
             &proc(9, 1, 501, false),
             501,
-            p
+            server
         ));
+    }
+
+    #[test]
+    fn a_path_is_resolved_or_kept_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("sp1-gpu-server-metal");
+        std::fs::write(&real, b"x").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(resolved(&link), real.canonicalize().unwrap());
+        let gone = dir.path().join("gone");
+        assert_eq!(resolved(&gone), gone);
     }
 
     #[test]
@@ -1263,6 +1312,14 @@ mod tests {
         std::fs::write(&socket, b"").unwrap();
         let helper_file = dir.path().join("helper.pid");
         let (orphan, start) = start_orphan(&exe, &helper_file);
+        // KS1F: an orphan of the same name run from another directory is not this worker's
+        // server, so it is left alone (and counted as a server that may hold the socket).
+        let elsewhere_dir = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere_dir).unwrap();
+        let elsewhere = elsewhere_dir.join(exe.file_name().unwrap());
+        std::fs::copy(&exe, &elsewhere).unwrap();
+        let (decoy, _) = start_orphan(&elsewhere, &dir.path().join("decoy.pid"));
+        let decoy_helper = read_pid_of(&dir.path().join("decoy.pid"));
         // The owned one: this test is its parent.
         let owned_file = dir.path().join("owned.pid");
         let mut owned = std::process::Command::new(&exe)
@@ -1286,7 +1343,8 @@ mod tests {
         let helper = read_pid(&helper_file);
         let owned_helper = read_pid(&owned_file);
         let helper_start = proc_info(helper).unwrap().start;
-        let reaped = reap_orphaned_servers(&prefix, Some(socket.clone()), Duration::from_secs(10));
+        let reaped =
+            reap_orphaned_servers(&prefix, &exe, Some(socket.clone()), Duration::from_secs(10));
         let mut killed: Vec<i32> = reaped.killed.iter().map(|p| p.pid).collect();
         killed.sort();
         let mut expected = vec![orphan, helper];
@@ -1304,18 +1362,36 @@ mod tests {
         owned.wait().unwrap();
         // SAFETY: plain signal to the stand-in's child.
         unsafe { libc::kill(owned_helper, libc::SIGKILL) };
+        // The decoy is alive and untouched; while it runs, the socket stays too.
+        assert!(proc_info(decoy).is_some_and(|p| !p.zombie && p.ppid == LAUNCHD));
+        assert!(proc_info(decoy_helper).is_some_and(|p| !p.zombie));
+        // SAFETY: plain signals to the decoy and its child, both started by this test.
+        unsafe {
+            libc::kill(decoy, libc::SIGKILL);
+            libc::kill(decoy_helper, libc::SIGKILL);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while proc_info(decoy).is_some_and(|p| !p.zombie) {
+            assert!(Instant::now() < deadline, "the decoy did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         // A second orphan, with no live server left: its card's socket goes with it.
         let (orphan2, start2) = start_orphan(&exe, &dir.path().join("helper2.pid"));
-        let reaped = reap_orphaned_servers(&prefix, Some(socket.clone()), Duration::from_secs(10));
+        let reaped =
+            reap_orphaned_servers(&prefix, &exe, Some(socket.clone()), Duration::from_secs(10));
         assert!(reaped.killed.iter().any(|p| p.pid == orphan2));
         assert_eq!(reaped.sockets, vec![socket.clone()]);
         assert!(!socket.exists());
         assert_ends(orphan2, start2, "the second orphan");
         // Nothing of either left: another pass kills nothing and removes no socket.
         std::fs::write(&socket, b"").unwrap();
-        let again = reap_orphaned_servers(&prefix, Some(socket.clone()), Duration::ZERO);
+        let again = reap_orphaned_servers(&prefix, &exe, Some(socket.clone()), Duration::ZERO);
         assert!(again.killed.is_empty() && again.sockets.is_empty());
         assert!(socket.exists());
+    }
+
+    fn read_pid_of(f: &std::path::Path) -> i32 {
+        std::fs::read_to_string(f).unwrap().trim().parse().unwrap()
     }
 
     /// Start `exe` as [`sleeper_child`] from a shell that exits at once, as a worker that dies

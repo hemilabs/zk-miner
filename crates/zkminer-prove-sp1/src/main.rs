@@ -1939,7 +1939,20 @@ fn reap_orphaned_gpu_servers(our_device: Option<u32>, wait: Duration) {
         // Our own card's socket too, as below: the SDK names it from this process's
         // `SP1_GPU_SERVER_NAME`. A measure-only worker starts no server and has no card.
         let own = own_server_socket(our_device);
-        macos_procs::reap_orphaned_servers(macos_procs::SERVER_NAME_PREFIX, own, wait);
+        // KS1F: only the server this worker would run (`~/.sp1/bin/sp1-gpu-server-metal`, as the
+        // SDK starts it), by its executable's path, never one only named so. Without `$HOME`
+        // there is no such path, and nothing is ended.
+        match warmup::server_path() {
+            Ok(server) => {
+                macos_procs::reap_orphaned_servers(
+                    macos_procs::SERVER_NAME_PREFIX,
+                    &server,
+                    own,
+                    wait,
+                );
+            }
+            Err(e) => tracing::warn!("not looking for orphaned servers: {e}"),
+        }
     }
     #[cfg(target_os = "linux")]
     {
