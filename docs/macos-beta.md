@@ -126,7 +126,9 @@ checks and the SP1 worker's own `--benchmark` with `ZKMINER_SP1_METAL=1`; whenev
 installed, a quarantined SP1 server copy is exit 8 in every mode. When that benchmark's worker does
 not start its server because too little memory is free yet (its own start rule, unchanged), the
 smoke waits for free + inactive memory to reach the figure it named (polled every 5 s, at most
-`SMOKE_SP1_MEMORY_WAIT_SECS`, default 120 s) and tries once more (KS1B; SP1-KIT-36GB.md, K2).
+`SMOKE_SP1_MEMORY_WAIT_SECS`, default 120 s) and tries once more (KS1B; SP1-KIT-36GB.md, K2). Its
+"SP1 wall" is then the retry's time only; the wait and the refused first try are on their own
+"SP1 memory wait" line (KS1C).
 `install.sh`'s last lines say whether SP1 on Metal is on by default on this Mac (an M5 Max, not an
 Ultra, with 36 GB or more) or off, and how to change it.
 
@@ -561,7 +563,12 @@ Why it is on or off is reported:
   Mac's chip is Apple M5 Pro (not an Apple M5 Max)";
 - `zkminer run` logs the same line at start;
 - the SP1 worker's memory report (`zkminer-prove-sp1 --sp1-metal-memory`) has it on its `switch:`
-  line.
+  line, in the worker's own words (KS1C): the worker does not read the config, so on its default
+  it names the rule, this Mac's chip and RAM, `ZKMINER_SP1_METAL=1` (or `=0`) for the worker, and
+  `ZKMINER_SP1_METAL` or `[prover] sp1_metal` for the workers the miner starts. When
+  `ZKMINER_SP1_METAL` is set (by hand, or by the miner passing on its own setting or default), it
+  says the variable turned it on or off, and what the default here would be, with the rule, chip
+  and RAM. The worker's declined handshake gives the same text.
 
 While it is off:
 - discovery gives SP1 no slot on the Apple GPU, even with `sp1-gpu-server-metal` beside the worker or

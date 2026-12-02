@@ -45,7 +45,9 @@
 #      for the SP1 Metal server now", its own start rule, unchanged), the smoke waits for memory to
 #      come back (vm_stat free + speculative + inactive, polled every 5 s, at most
 #      SMOKE_SP1_MEMORY_WAIT_SECS, default 120) and tries once more: right after the RISC Zero proof
-#      on a fresh install the Mac can briefly hold back a few GiB (SP1-KIT-36GB.md, K2).
+#      on a fresh install the Mac can briefly hold back a few GiB (SP1-KIT-36GB.md, K2). The
+#      reported "SP1 wall" is the run that went to the end only; the memory wait (and the refused
+#      first try) are reported on their own line, "SP1 memory wait" (KS1C).
 #   Whenever an SP1 worker is installed (or --sp1), its server copies are checked for the quarantine
 #   flag too (exit 8): macOS kills a quarantined sp1-gpu-server-metal at its start, with no message.
 #
@@ -281,7 +283,7 @@ sp1_available_gib() {
     END { if (ps > 0) printf "%.2f", pages * ps / 1073741824 }'
 }
 sp1_proof() {
-  local cdir ver mem srv rc secs short need have wait_max waited now
+  local cdir ver mem srv rc secs short need have wait_max waited now first_secs wait_secs t1
   mem=$(sysctl -n hw.memsize)
   if [ "$mem" -lt $((24 << 30)) ]; then
     say "RESULT: RISC Zero ok; SP1 on Metal needs 24 GB of RAM or more, this Mac has $((mem >> 30)) GiB (exit 5)"; exit 5
@@ -305,6 +307,9 @@ sp1_proof() {
     fi
   fi
   say "== SP1 proof: ZKMINER_SP1_METAL=1 $sp1_worker --benchmark (log $log/sp1.log)"
+  # The SP1 wall is the try that ran to the end (KS1C): a refused first try and the memory wait are
+  # timed and reported apart, so the wall does not grow with the wait.
+  first_secs= wait_secs=
   t0=$(date +%s)
   ZKMINER_SP1_METAL=1 "$sp1_worker" --benchmark > "$log/sp1.log" 2>&1 < /dev/null; rc=$?
   # The worker's server-start rule refused for memory (it does not wait): wait for it, try once more.
@@ -316,6 +321,7 @@ sp1_proof() {
     wait_max=${SMOKE_SP1_MEMORY_WAIT_SECS:-120}
     say "   the SP1 worker did not start its server: $have GiB free, $need GiB needed (its own start rule)."
     say "   Waiting up to ${wait_max} s for memory to come back (the RISC Zero proof just ended), then trying once more."
+    t1=$(date +%s); first_secs=$((t1 - t0))
     waited=0
     while [ $waited -lt "$wait_max" ]; do
       now=$(sp1_available_gib)
@@ -324,9 +330,12 @@ sp1_proof() {
     done
     say "   after ${waited} s: $(sp1_available_gib) GiB free + inactive; trying again (first try's log: $log/sp1-first.log)"
     mv "$log/sp1.log" "$log/sp1-first.log"
+    t0=$(date +%s); wait_secs=$((t0 - t1))
     ZKMINER_SP1_METAL=1 "$sp1_worker" --benchmark > "$log/sp1.log" 2>&1 < /dev/null; rc=$?
   fi
   secs=$(( $(date +%s) - t0 ))
+  [ -z "$wait_secs" ] \
+    || say "   SP1 memory wait ${wait_secs} s, after a refused first try of ${first_secs} s (neither is in the SP1 wall)"
   sed 's/\x1b\[[0-9;]*m//g' "$log/sp1.log" | grep -E '^[a-z0-9-]+ +[0-9]+ cycles|^FAILED' | sed 's/^/   /'
   if [ $rc = 0 ] && ! grep -q '^FAILED' "$log/sp1.log" && grep -qE ' cycles ' "$log/sp1.log"; then
     say "   SP1 wall ${secs} s"

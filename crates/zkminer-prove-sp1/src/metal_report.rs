@@ -174,7 +174,7 @@ pub(crate) fn run() -> i32 {
     }
     say(format!(
         "switch: {}",
-        crate::metal_device::switch_here().describe()
+        crate::metal_device::describe_here(&crate::metal_device::switch_here())
     ));
 
     // In this environment, as the worker would see it (simulations and the operator's value apply).

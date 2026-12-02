@@ -50,7 +50,8 @@
 #     10) while a process named zkminer of this user runs. 6f-6g (KS1B, kit K2): with stand-ins,
 #     an SP1 worker that refuses for memory ("not enough memory available for the SP1 Metal server
 #     now") makes the smoke wait (bounded, SMOKE_SP1_MEMORY_WAIT_SECS) and retry once: it passes
-#     when the retry proves, and fails (exit 1) after one retry when it refuses again.
+#     when the retry proves, and fails (exit 1) after one retry when it refuses again. 6h (KS1C):
+#     the reported SP1 wall leaves out that wait, which has its own "SP1 memory wait" line.
 # KEEP_KITS=<dir> copies the two kits of cases 1 and 2 there (for test-check-macos-kit.sh).
 # SP1_TEST_TREE=<dir>: the hemilabs/sp1 tree whose crates/verifier/vk-artifacts/groth16_vk.bin the
 # stand-in SP1 tree takes (default <repo>/../deps/sp1-metal; CI: the job's checkout).
@@ -419,14 +420,15 @@ case "$1" in
       echo "ERROR zkminer_prove_sp1::metal_tier: SP1 Metal: not starting the server: not enough memory available for the SP1 Metal server now: 1.00 GiB usable (free + inactive), $STANDIN_NEED GiB needed for the 2^27 settings (measured peaks plus the 3 GiB reserve); retry when memory is free"
       exit 1
     fi
+    sleep "${STANDIN_SLEEP:-0}"
     echo "zkop-mix    50000000 cycles  stand-in" ;;
   *) exit 2 ;;
 esac
 EOF2
     chmod +x "$S"/bin/*
-    smoke_standin() { # <refusals> <GiB needed> <wait s> <log>
+    smoke_standin() { # <refusals> <GiB needed> <wait s> <log> [<s the proving run takes>]
       rm -f "$S/count"
-      inst env STANDIN_COUNT="$S/count" STANDIN_REFUSE="$1" STANDIN_NEED="$2" SMOKE_SP1_MEMORY_WAIT_SECS="$3" \
+      inst env STANDIN_COUNT="$S/count" STANDIN_REFUSE="$1" STANDIN_NEED="$2" SMOKE_SP1_MEMORY_WAIT_SECS="$3" STANDIN_SLEEP="${5:-0}" \
         RISC0_GROTH16_DIR="$S/g16" SP1_GROTH16_CIRCUIT_PATH="$S/circ" \
         "$k5/tools/macos-smoke.sh" --prefix "$P" --worker "$S/bin/zkminer-prove-risc0-metal" --cli "$S/bin/zkminer" \
         --sp1-worker "$S/bin/zkminer-prove-sp1" > "$4" 2>&1
@@ -434,6 +436,7 @@ EOF2
     smoke_standin 1 0.50 120 "$T/s5.log" && r=0 || r=$?
     [ $r = 0 ] && [ "$(cat "$S/count")" = 2 ] && grep -q '1.00 GiB free, 0.50 GiB needed (its own start rule)' "$T/s5.log" \
       && grep -q 'after 0 s: .* GiB free + inactive; trying again' "$T/s5.log" && grep -q 'RESULT: ok, RISC Zero and SP1' "$T/s5.log" \
+      && grep -qE 'SP1 memory wait [0-9]+ s, after a refused first try of [0-9]+ s \(neither is in the SP1 wall\)' "$T/s5.log" \
       && ok "6f: the SP1 worker refused for memory once: the smoke waited (0 s: enough free) and passed on its one retry" \
       || { no "6f: exit $r, $(cat "$S/count" 2>/dev/null) tries"; tail -8 "$T/s5.log" | sed 's/^/    /'; }
     smoke_standin 9 999 5 "$T/s6.log" && r=0 || r=$?
@@ -441,6 +444,21 @@ EOF2
       && grep -q 'after 5 s: ' "$T/s6.log" && grep -q 'the SP1 benchmark FAILED' "$T/s6.log" \
       && ok "6g: refused for memory again after the bounded wait (5 s): one retry only, then FAILED (exit 1)" \
       || { no "6g: exit $r, $(cat "$S/count" 2>/dev/null) tries"; tail -8 "$T/s6.log" | sed 's/^/    /'; }
+    # KS1C: the SP1 wall is the proving run only. Refused once, a 5 s wait that runs out (999 GiB
+    # needed), then a retry that proves in 2 s: the wait is reported apart (5 s or more), the wall
+    # is under 5 s; with no refusal there is no wait line.
+    smoke_standin 1 999 5 "$T/s7.log" 2 && r=0 || r=$?
+    w=$(sed -n 's/.*SP1 memory wait \([0-9]*\) s, after a refused first try.*/\1/p' "$T/s7.log")
+    wall=$(sed -n 's/.*SP1 wall \([0-9]*\) s$/\1/p' "$T/s7.log")
+    [ $r = 0 ] && [ "$(cat "$S/count")" = 2 ] && [ -n "$w" ] && [ "$w" -ge 5 ] && [ -n "$wall" ] && [ "$wall" -ge 2 ] && [ "$wall" -lt 5 ] \
+      && grep -q 'RESULT: ok, RISC Zero and SP1' "$T/s7.log" \
+      && ok "6h: the SP1 wall (${wall} s) leaves out the memory wait (${w} s), which is reported on its own line" \
+      || { no "6h: exit $r, $(cat "$S/count" 2>/dev/null) tries, wait '${w}', wall '${wall}'"; tail -8 "$T/s7.log" | sed 's/^/    /'; }
+    smoke_standin 0 0.50 120 "$T/s8.log" 1 && r=0 || r=$?
+    wall=$(sed -n 's/.*SP1 wall \([0-9]*\) s$/\1/p' "$T/s8.log")
+    [ $r = 0 ] && [ "$(cat "$S/count")" = 1 ] && [ -n "$wall" ] && ! grep -q 'SP1 memory wait' "$T/s8.log" \
+      && ok "6h: no refusal: one run, an SP1 wall (${wall} s) and no memory wait line" \
+      || { no "6h (no refusal): exit $r, $(cat "$S/count" 2>/dev/null) tries"; tail -8 "$T/s8.log" | sed 's/^/    /'; }
   fi
   inst "$k5/install.sh" --uninstall --prefix "$P" > "$T/u.log" 2>&1
   [ ! -e "$P/provers/zkminer-prove-sp1" ] && [ ! -e "$P/provers/sp1-gpu-server-metal" ] && [ ! -e "$H/.sp1/bin/sp1-gpu-server-metal" ] \

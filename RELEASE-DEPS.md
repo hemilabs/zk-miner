@@ -187,8 +187,13 @@ The SP1 worker (`zkminer-prove-sp1`) and its Metal server (`sp1-gpu-server-metal
 Makefile.mac's SP1 targets (`make -f Makefile.mac help`; `docs/metal-port-notes/SP1-ZS5.md`). The kit
 includes them when it is built with `KIT_SP1=1` (item ZS6, `docs/macos-beta.md` "The kit with SP1");
 CI builds that kit when its SP1 setting is on (item ZS7: `build-macos.yml`'s sp1 job, `docs/ci-macos.md`
-"SP1 on Metal"; off by default, and it needs a pinned hemilabs/sp1 commit with the Metal port). What
-they need beyond the risc0 build:
+"SP1 on Metal"; that CI setting is off by default, and it needs a pinned hemilabs/sp1 commit with the
+Metal port). Once installed, SP1 on Metal is **on by default only on an Apple M5 Max (not an Ultra)
+with at least 36 GiB of memory**, and off by default on every other Mac (items KS1A, KS1B; the chip is
+`sysctl machdep.cpu.brand_string`). `ZKMINER_SP1_METAL=1` / `=0`, or `[prover] sp1_metal = true` /
+`false` in `~/.zkminer/config.toml`, overrides the default (the environment wins); forcing it on keeps
+the SP1 worker's memory rules (`docs/macos-beta.md`, "The SP1-on-Metal kill switch"). What they need
+beyond the risc0 build:
 
 - **Go 1.24 or newer** on `PATH`, for the server only: gnark-ffi's build script runs `go build`
   (cgo) for the native Groth16 prover, a static library the server links with the CoreFoundation and
