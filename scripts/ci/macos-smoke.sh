@@ -304,12 +304,14 @@ sp1_settings() {
     }
     END {
       if (n == 0) exit
+      proofs = (n == 1 ? "the 1 proof" : "all " n " proofs")
+      servers = starts " server start" (starts == 1 ? "" : "s")
       if (kinds == 1 && last == "unknown")
-        print "   SP1 setting: unknown for all " n " proofs (no \"starting the server with SP1_METAL_TIER_SETTINGS\" line in the log)"
+        print "   SP1 setting: unknown for " proofs " (no \"starting the server with SP1_METAL_TIER_SETTINGS\" line in the log)"
       else if (kinds == 1)
-        print "   SP1 setting: " last " for all " n " proofs (" starts " server start(s): " lasthow ")"
+        print "   SP1 setting: " last " for " proofs " (" servers ": " lasthow ")"
       else
-        print "   SP1 settings per proof (" starts " server starts; 2^27 is the smaller, slower setting): " list
+        print "   SP1 settings per proof (" servers "; 2^27 is the smaller, slower setting): " list
     }' "$1"
 }
 sp1_proof() {

@@ -75,7 +75,8 @@
 #     when the retry proves, and fails (exit 1) after one retry when it refuses again. 6h (KS1C):
 #     the reported SP1 wall leaves out that wait, which has its own "SP1 memory wait" line. 6i
 #     (KS1E): the smoke names the SP1 setting (2^28/2^27) each proof used, from the worker's
-#     server-start lines (stand-in lines as the real worker writes them).
+#     server-start lines (stand-in lines as the real worker writes them); KS1F: "for the 1 proof
+#     (1 server start: ...)" after a single proof, "for all N proofs" otherwise.
 # KEEP_KITS=<dir> copies the two kits of cases 1 and 2 there (for test-check-macos-kit.sh).
 # SP1_TEST_TREE=<dir>: the hemilabs/sp1 tree whose crates/verifier/vk-artifacts/groth16_vk.bin the
 # stand-in SP1 tree takes (default <repo>/../deps/sp1-metal; CI: the job's checkout).
@@ -761,9 +762,14 @@ EOF2
       || { no "6h (no refusal): exit $r, $(cat "$S/count" 2>/dev/null) tries"; tail -8 "$T/s8.log" | sed 's/^/    /'; }
     # KS1E: the smoke names the SP1 setting each proof used, from the worker's server-start lines.
     STANDIN_TIERS="fibonacci:2^28 sha256-chain:2^28 zkop-mix:2^28" smoke_standin 0 0.50 120 "$T/s9.log" && r=0 || r=$?
-    [ $r = 0 ] && grep -qF 'SP1 setting: 2^28 for all 3 proofs (1 server start(s): chosen from the memory available now)' "$T/s9.log" \
+    [ $r = 0 ] && grep -qF 'SP1 setting: 2^28 for all 3 proofs (1 server start: chosen from the memory available now)' "$T/s9.log" \
       && ok "6i: every SP1 proof at 2^28: one 'SP1 setting' line says so" \
       || { no "6i (2^28): exit $r"; tail -8 "$T/s9.log" | sed 's/^/    /'; }
+    # KS1F: one proof (the smoke's own case) is "the 1 proof", not "all 1 proofs".
+    STANDIN_TIERS="fibonacci:2^28" smoke_standin 0 0.50 120 "$T/s9b.log" && r=0 || r=$?
+    [ $r = 0 ] && grep -qF 'SP1 setting: 2^28 for the 1 proof (1 server start: chosen from the memory available now)' "$T/s9b.log" \
+      && ok "6i: one SP1 proof: 'for the 1 proof (1 server start: ...)'" \
+      || { no "6i (one proof): exit $r"; grep 'SP1 setting' "$T/s9b.log" | sed 's/^/    /'; tail -4 "$T/s9b.log" | sed 's/^/    /'; }
     STANDIN_TIERS="fibonacci:2^28 sha256-chain:2^27 zkop-mix:2^27" smoke_standin 0 0.50 120 "$T/s10.log" && r=0 || r=$?
     [ $r = 0 ] && grep -qF 'SP1 settings per proof (2 server starts; 2^27 is the smaller, slower setting): fibonacci 2^28, sha256-chain 2^27, zkop-mix 2^27' "$T/s10.log" \
       && ok "6i: a level change mid-run: the setting is named per proof" \

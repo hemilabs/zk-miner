@@ -134,7 +134,7 @@ smoke waits for free + inactive memory to reach the figure it named (polled ever
 "SP1 wall" is then the retry's time only; the wait and the refused first try are on their own
 "SP1 memory wait" line (KS1C). It also names the setting each SP1 proof ran with
 (`SP1_METAL_TIER_SETTINGS`, `2^28` or the smaller and slower `2^27`), from the worker's own
-"starting the server with SP1_METAL_TIER_SETTINGS=…" lines: "SP1 setting: 2^28 for all N proofs",
+"starting the server with SP1_METAL_TIER_SETTINGS=…" lines: "SP1 setting: 2^28 for all N proofs" ("for the 1 proof" after one),
 or one entry per proof when the level changed during the run (KS1E), so a slower run can be told
 apart from a run at `2^27`.
 `install.sh`'s last lines say what the installed miner will do with SP1 on Metal, and why (KS1D, U1
