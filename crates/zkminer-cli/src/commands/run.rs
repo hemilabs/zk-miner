@@ -429,7 +429,7 @@ fn keep_horizon() -> u64 {
     )
 }
 
-fn keep_exempt(job_id: B256) -> bool {
+pub(crate) fn keep_exempt(job_id: B256) -> bool {
     KEEP_LOCKS_EXEMPT
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -5939,8 +5939,11 @@ pub async fn run(
         // supervised stop that is short; an interactive one has room for the claim's whole ladder
         // (its task lets go when the ladder ends, which ends the wait) and its release ladder
         // after.
+        // A keep-locks pass (`partial`) joins within a release ladder's budget: the wait fits in it.
         let claim_settle_wait = if supervised || SUPERVISED_STOP.load(std::sync::atomic::Ordering::SeqCst) {
             ABANDON_CLAIM_SETTLE_WAIT.min(RELEASE_JOIN_BUDGET.saturating_sub(std::time::Duration::from_secs(15)))
+        } else if partial {
+            std::time::Duration::from_secs(15)
         } else {
             INTERACTIVE_RELEASE_JOIN_BUDGET.saturating_sub(std::time::Duration::from_secs(
                 zkminer_chain::jobs::RELEASE_LADDER_SECS + 60,
@@ -8928,6 +8931,14 @@ async fn miner_brain(
             };
             w.note_cards(inline().count(), max_concurrent, busy);
         }
+        // Room reserved for a waiting job stays reserved for as long as the job is open, every
+        // tick, before anything below can hold claims and skip the candidates (the ceiling, a
+        // pause, stale data, the signer): renewing it only as the job is looked at let it lapse
+        // whenever claims were held. A job no longer open gives it up.
+        {
+            let open: std::collections::HashSet<B256> = open_jobs.iter().map(|j| j.info.job_id).collect();
+            collateral::renew_waiting(|jid| open.contains(&jid));
+        }
 
         // Each risc0 card's job size (see `risc0_job_po2`), published for the Settings screen before
         // anything below can skip the tick, so it never shows a stale or guessed size.
@@ -11094,6 +11105,18 @@ async fn miner_brain(
                     }
                 } else {
                     declines.note(jid, decline_reason(&eval.recommendation));
+                }
+                // Short of free collateral too: that is the binding limit (staking more raises the
+                // free collateral and the stake's share with it), so it counts for the "stake
+                // more" verdict as below.
+                if eval.collateral_sufficient {
+                    any_affordable = true;
+                }
+                if !eval.collateral_sufficient && eval.deadline_feasible {
+                    collateral_blocked_count += 1;
+                    cheapest_collateral_block = Some(
+                        cheapest_collateral_block.map_or(required_collateral, |c| c.min(required_collateral)),
+                    );
                 }
                 continue;
             }

@@ -17,7 +17,8 @@
 //! - **broker → miner** (an `Artifact`'s section): the broker cannot open the miner's process (its
 //!   AppContainer forbids it), so it sends **its own** handle value and gives the handle up; the
 //!   miner pulls it out with `DuplicateHandle(broker, value, …, DUPLICATE_CLOSE_SOURCE)` asking
-//!   for read access only, which also closes the broker's copy ([`RemoteHandle`]). A value the
+//!   for read and query access only (`FILE_MAP_READ | SECTION_QUERY`: it checks the section's kind
+//!   before mapping it), which also closes the broker's copy ([`RemoteHandle`]). A value the
 //!   miner does not want (a late answer, a violation) is closed in the broker the same way.
 //!
 //! # Artifacts
@@ -390,7 +391,7 @@ fn copy_section(section: RawHandle, len: u64) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// The miner's side of an `Artifact`: takes the broker's section handle (read access only,
+/// The miner's side of an `Artifact`: takes the broker's section handle (read and query access only,
 /// closing the broker's copy), maps it read-only and copies exactly `len` bytes out. The copy is
 /// the artifact; the section is closed.
 pub fn pull_artifact(mut remote: RemoteHandle, len: u64) -> io::Result<Vec<u8>> {

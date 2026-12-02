@@ -106,7 +106,13 @@ fn simulation_failure(reason: SkipReason) -> bool {
 
 /// After this many failed simulations of a job, whatever their reasons, the next one is final: a
 /// builder that alternates two kinds of failure must not be simulated for the job's whole life.
-pub(crate) const SIMULATION_FAILURE_LIMIT: u8 = 4;
+/// Above every one reason's own budget (`BuilderSourceLagging` retries six times), so it ends only
+/// failures of more than one kind.
+pub(crate) const SIMULATION_FAILURE_LIMIT: u8 = 7;
+
+/// After this many backoff verdicts of a job, whatever their reasons, the next is final: two
+/// backoff reasons taking turns each start their own count over.
+pub(crate) const BACKOFF_VERDICT_LIMIT: u8 = 12;
 
 /// What a new verdict builds on: the attempts of its own reason, the reason they count, and the
 /// job's failed simulations.
@@ -115,6 +121,8 @@ pub(crate) struct Carry {
     pub prior: u8,
     pub count_of: Option<SkipReason>,
     pub simulation_failures: u8,
+    /// The job's backoff verdicts, this one included when it is one.
+    pub backoff_verdicts: u8,
 }
 
 /// [`Carry`] for a verdict of `reason` after the job's last one (`stored`). A count is of one
@@ -123,26 +131,45 @@ pub(crate) struct Carry {
 /// verdict that counts nothing (a deferral, a host change) is recorded on top without changing what
 /// the count is of. Failed simulations add up whatever their reasons.
 pub(crate) fn carry(stored: Option<&zkminer_witness::verdict::VerdictRecord>, reason: SkipReason) -> Carry {
+    let backoff = u8::from(matches!(reason.verdict().retry, Retry::Backoff { .. }));
     let Some(s) = stored else {
-        return Carry { prior: 0, count_of: (!counts_nothing(reason)).then_some(reason), simulation_failures: u8::from(simulation_failure(reason)) };
+        return Carry {
+            prior: 0,
+            count_of: (!counts_nothing(reason)).then_some(reason),
+            simulation_failures: u8::from(simulation_failure(reason)),
+            backoff_verdicts: backoff,
+        };
     };
     let count_of = s.count_of.or((!counts_nothing(s.reason)).then_some(s.reason));
     if counts_nothing(reason) {
-        return Carry { prior: s.attempts, count_of, simulation_failures: s.simulation_failures };
+        return Carry { prior: s.attempts, count_of, simulation_failures: s.simulation_failures, backoff_verdicts: s.backoff_verdicts };
     }
     Carry {
         prior: if count_of == Some(reason) { s.attempts } else { 0 },
         count_of: Some(reason),
         simulation_failures: s.simulation_failures.saturating_add(u8::from(simulation_failure(reason))),
+        backoff_verdicts: s.backoff_verdicts.saturating_add(backoff),
     }
 }
 
 /// [`verdict_plan`] on a [`Carry`]: also final once the job's failed simulations reach
 /// [`SIMULATION_FAILURE_LIMIT`].
 pub(crate) fn plan_with(reason: SkipReason, carry: Carry, jitter: f64) -> VerdictPlan {
-    let plan = verdict_plan(reason, carry.prior, jitter);
-    if simulation_failure(reason) && carry.simulation_failures >= SIMULATION_FAILURE_LIMIT && !plan.final_verdict {
-        return VerdictPlan { attempts: plan.attempts, ttl_secs: VERDICT_FINAL_TTL_SECS, final_verdict: true };
+    let mut plan = verdict_plan(reason, carry.prior, jitter);
+    if plan.final_verdict {
+        return plan;
+    }
+    let final_plan = VerdictPlan { attempts: plan.attempts, ttl_secs: VERDICT_FINAL_TTL_SECS, final_verdict: true };
+    if simulation_failure(reason) && carry.simulation_failures >= SIMULATION_FAILURE_LIMIT {
+        return final_plan;
+    }
+    if matches!(reason.verdict().retry, Retry::Backoff { .. }) {
+        if carry.backoff_verdicts >= BACKOFF_VERDICT_LIMIT {
+            return final_plan;
+        }
+        // The wait doubles with the job's backoff verdicts too, whatever their reasons.
+        let shift = u32::from(carry.backoff_verdicts.saturating_sub(1)).min(16);
+        plan.ttl_secs = plan.ttl_secs.max((VERDICT_BACKOFF_BASE_SECS << shift).min(VERDICT_BACKOFF_MAX_SECS));
     }
     plan
 }
@@ -806,6 +833,7 @@ mod tests {
                 wasmtime_version: None,
                 count_of: c.count_of,
                 simulation_failures: c.simulation_failures,
+                backoff_verdicts: c.backoff_verdicts,
             });
             plan = Some(p);
         }
@@ -837,9 +865,22 @@ mod tests {
         let (p, _) = run(&[ProveResources, NotAdmitted, ProveResources, HostBusy, ProveResources]);
         assert_eq!(p.attempts, 3);
         // A builder alternating two failures is final at the limit of failed simulations.
-        let alt = [BuilderSourceLagging, GuestFailed, BuilderSourceLagging, GuestFailed];
-        assert!(run(&alt[..3]).0.final_verdict == false);
+        let alt: Vec<SkipReason> = (0..SIMULATION_FAILURE_LIMIT as usize)
+            .map(|i| if i % 2 == 0 { BuilderSourceLagging } else { GuestFailed })
+            .collect();
+        assert!(!run(&alt[..alt.len() - 1]).0.final_verdict);
         assert!(run(&alt).0.final_verdict);
+        // One reason alone keeps its own budget: a lagging node's six backoff attempts.
+        let lagging = [BuilderSourceLagging; 5];
+        assert!(!run(&lagging).0.final_verdict);
+        // Two backoff reasons taking turns: the wait grows with both, and they end.
+        let turns: Vec<SkipReason> = (0..BACKOFF_VERDICT_LIMIT as usize)
+            .map(|i| if i % 2 == 0 { HostInternal } else { RetentionFull })
+            .collect();
+        let (p, _) = run(&turns[..6]);
+        assert!(p.ttl_secs > VERDICT_BACKOFF_BASE_SECS * 4, "{}", p.ttl_secs);
+        assert!(!run(&turns[..turns.len() - 1]).0.final_verdict);
+        assert!(run(&turns).0.final_verdict);
         // A record written before `count_of` was kept: its reason is what it counts.
         let old = zkminer_witness::verdict::VerdictRecord {
             job_id: B256::ZERO,
@@ -850,6 +891,7 @@ mod tests {
             wasmtime_version: None,
             count_of: None,
             simulation_failures: 0,
+            backoff_verdicts: 0,
         };
         assert_eq!(carry(Some(&old), GuestFailed).prior, 1);
         let old = zkminer_witness::verdict::VerdictRecord { reason: HostBusy, ..old };

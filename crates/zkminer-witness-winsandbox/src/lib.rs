@@ -232,10 +232,12 @@ pub fn own_container(role: Role) -> Result<(ContainerSid, Profile), SandboxError
     static SEQ: AtomicU64 = AtomicU64::new(0);
     static SWEPT: std::sync::Once = std::sync::Once::new();
     SWEPT.call_once(sweep_profiles);
-    // Concurrent profile calls made `CreateAppContainerProfile` fail with `E_UNEXPECTED`: one at a
-    // time in this process, and a failure (another process's call in flight) retried a few times.
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let _one = PROFILE_CALLS.lock().unwrap_or_else(|p| p.into_inner());
+    // Profiles whose deletion failed earlier (their process still exiting): once more.
+    let failed: Vec<Vec<u16>> = std::mem::take(&mut *UNDELETED.lock().unwrap_or_else(|p| p.into_inner()));
+    for name in failed {
+        delete_profile(name);
+    }
     let r = std::collections::hash_map::RandomState::new().build_hasher().finish();
     // At most 64 characters.
     let short = role.container_name().rsplit('.').next().unwrap_or("x");
@@ -262,14 +264,38 @@ pub fn own_container(role: Role) -> Result<(ContainerSid, Profile), SandboxError
 /// The names of the profiles [`own_container`] makes: `zkminer.<role>.<miner pid>.<n>.<random>`.
 const PROFILE_PREFIX: &str = "zkminer.";
 
+/// Concurrent AppContainer profile calls made `CreateAppContainerProfile` fail with
+/// `E_UNEXPECTED`: creation, deletion and the sweep take turns in this process, and a creation
+/// (another process's call in flight) is retried a few times.
+static PROFILE_CALLS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Profiles whose deletion failed (kept for the next [`own_container`], which tries again).
+static UNDELETED: std::sync::Mutex<Vec<Vec<u16>>> = std::sync::Mutex::new(Vec::new());
+
+/// Deletes the profile `name` (NUL-terminated), retried a few times; one still failing (its
+/// process not gone yet) is kept in [`UNDELETED`]. Called with [`PROFILE_CALLS`] held.
+fn delete_profile(name: Vec<u16>) {
+    use windows_sys::Win32::Security::Isolation::DeleteAppContainerProfile;
+    // HRESULT_FROM_WIN32(ERROR_NOT_FOUND): gone already.
+    const NOT_FOUND: i32 = 0x8007_0490u32 as i32;
+    for attempt in 0..3u64 {
+        // SAFETY: a NUL-terminated name.
+        let hr = unsafe { DeleteAppContainerProfile(name.as_ptr()) };
+        if hr >= 0 || hr == NOT_FOUND {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50 * (attempt + 1)));
+    }
+    UNDELETED.lock().unwrap_or_else(|p| p.into_inner()).push(name);
+}
+
 /// One process's AppContainer profile, deleted (with its folder) when dropped.
 pub struct Profile(Vec<u16>);
 
 impl Drop for Profile {
     fn drop(&mut self) {
-        use windows_sys::Win32::Security::Isolation::DeleteAppContainerProfile;
-        // SAFETY: a NUL-terminated name. Best effort: one left behind is swept later.
-        unsafe { DeleteAppContainerProfile(self.0.as_ptr()) };
+        let _one = PROFILE_CALLS.lock().unwrap_or_else(|p| p.into_inner());
+        delete_profile(std::mem::take(&mut self.0));
     }
 }
 
@@ -335,6 +361,7 @@ fn sweep_profiles() {
         RegCloseKey(key);
         // The one-per-role profiles of earlier versions, no longer used (each with a folder).
         gone.extend(["zkminer.witness.runner", "zkminer.witness.worker", "zkminer.witness.broker"].map(String::from));
+        let _one = PROFILE_CALLS.lock().unwrap_or_else(|p| p.into_inner());
         for name in gone {
             DeleteAppContainerProfile(wide(OsStr::new(&name)).as_ptr());
         }
@@ -604,9 +631,11 @@ const MITIGATION_EXTENSION_POINT_DISABLE_ALWAYS_ON: u64 = 1 << 32;
 const MITIGATION_FONT_DISABLE_ALWAYS_ON: u64 = 1 << 48;
 const MITIGATION_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON: u64 = 1 << 52;
 const MITIGATION_IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON: u64 = 1 << 56;
-/// The loader searches System32 before the program's own directory, for every image: a DLL it
-/// loads later (delay-loaded, `LoadLibrary`, a system DLL's dependency) is not taken from beside the
-/// program either, which the import check before a spawn cannot see.
+/// The loader searches System32 before the program's own directory, for every image: a DLL that
+/// also exists in System32, loaded at any time (delay-loaded, `LoadLibrary`, a system DLL's
+/// dependency), is never taken from beside the program. One found only beside it could still load
+/// if the AppContainer can read that directory (none of the miner's is granted to it): the import
+/// check before a spawn refuses a program that imports one.
 const MITIGATION_IMAGE_LOAD_PREFER_SYSTEM32_ALWAYS_ON: u64 = 1 << 60;
 /// PROCESS_CREATION_CHILD_PROCESS_RESTRICTED.
 const CHILD_PROCESS_RESTRICTED: u32 = 0x01;
@@ -636,6 +665,15 @@ pub struct SandboxedChild {
     package: String,
     /// Its AppContainer's profile, deleted last: after the job (kill-on-close) ends the process.
     _profile: Profile,
+}
+
+impl Drop for SandboxedChild {
+    /// Ends the process and waits (briefly) for it to be gone before its profile is deleted (the
+    /// fields drop after this): a profile whose process is still exiting may not delete.
+    fn drop(&mut self) {
+        let _ = self.kill();
+        let _ = self.wait_timeout(Duration::from_secs(2));
+    }
 }
 
 impl SandboxedChild {
@@ -975,8 +1013,9 @@ pub fn spawn_with_stderr(
     // both are needed for the miner's to carry them), its owner only to wait. The workers hold the
     // marker deny-only (`zkminer_prover_protocol::logon`), so a Low worker gets nothing in the
     // moment before `lock_down`, where a label cannot be set yet (one at creation needs a privilege:
-    // the process is Low from its first instruction). Another process of the same role (another
-    // job's) holds both, and keeps that moment.
+    // the process is Low from its first instruction). Another job's process, of the same role or
+    // not, holds the marker but runs in an AppContainer of its own, without this one's SID: it gets
+    // nothing either.
     let birth = Descriptor::new(&birth_sddl(&sid)?)?;
     let process_sa = birth.attributes();
     let thread_sa = birth.attributes();
@@ -1015,18 +1054,20 @@ pub fn spawn_with_stderr(
         package: sid.to_string_sid(),
         _profile: profile,
     };
-    // Before its first instruction: a process and thread no Low-integrity process can open. The
-    // threads it starts itself lock themselves (`zkminer_prover_protocol::threads::lock_threads`,
-    // first thing in each sandboxed binary's `main`).
-    //
-    // Between `CreateProcessW` and this, the suspended process and thread carry the creator's
-    // default (this user every right, the child's Low label): a Low process of the user that
-    // opened one in that moment keeps its handle. It cannot be created locked: a label in the
-    // creation attributes needs a privilege the miner does not hold (ERROR_PRIVILEGE_NOT_HELD), and
-    // a DACL alone cannot tell the miner from a Low process of the same user, while the creator's
-    // handles get only what the DACL grants. The prover's Low workers have the same moment
-    // (`zkminer_prover::windows_sandbox`).
-    if let Err(e) = lock_down(child.process.as_raw_handle(), thread.as_raw_handle()) {
+    // Before its first instruction: a process and thread no Low-integrity process can open, and a
+    // token whose default DACL closes everything it creates (the threads its loader starts before
+    // its `main` included) to the GPU workers and to every other process of the sandbox. Until here
+    // they carry the creation descriptor (`birth_sddl`): SYSTEM, the marker and its own
+    // AppContainer SID. The threads it starts itself are also locked by their own hook
+    // (`zkminer_prover_protocol::threads::keep_threads_locked`, first thing in each `main`).
+    let narrowed = lock_down(child.process.as_raw_handle(), thread.as_raw_handle()).and_then(|()| {
+        match zkminer_prover_protocol::logon::narrow_default_dacl_of(std::os::windows::io::AsHandle::as_handle(&child.process)) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(SandboxError::Invalid("the sandboxed process is not in an AppContainer".into())),
+            Err(e) => Err(SandboxError::Os { what: "narrowing the sandboxed process's default DACL", source: e }),
+        }
+    });
+    if let Err(e) = narrowed {
         let _ = child.kill();
         return Err(e);
     }

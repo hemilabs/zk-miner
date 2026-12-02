@@ -1791,6 +1791,7 @@ impl WitnessRuntime {
                 wasmtime_version: None,
                 count_of: carry.count_of,
                 simulation_failures: carry.simulation_failures,
+                backoff_verdicts: carry.backoff_verdicts,
             };
             match blocking(move || s.put_verdict(&rec)).await {
                 Ok(Ok(())) => {}
@@ -2715,10 +2716,14 @@ impl WitnessRuntime {
     async fn run_locked(self: &Arc<Self>, mut l: LockCtx) {
         let jid = l.job_id;
         let caller = l.caller;
-        // The miner is abandoning (a second stop, or the drain's budget ran out): it releases what
-        // it holds, this lock among them once its claim landed. Proving it meanwhile would race that
-        // release, and a failure then would be counted against the caller for our own release.
-        if run::abandoning() {
+        // The lock is ours (a claim that landed, a recovered lock too): the stretch of reservations
+        // it was admitted from ends without a cool-off.
+        run::collateral::claimed_pending(jid);
+        // The miner is abandoning (a second stop, or the drain's budget ran out), or its keep-locks
+        // pass is releasing this lock: it releases it once its claim landed. Proving it meanwhile
+        // would race that release, and a failure then would be counted against the caller for our
+        // own release.
+        if run::abandoning() || (run::keep_in_progress() && run::keep_exempt(jid)) {
             tracing::info!("WITNESS-LOCK {}: claimed while the miner abandons — left to its release", short(jid));
             return;
         }
@@ -2847,6 +2852,7 @@ impl WitnessRuntime {
                 wasmtime_version: None,
                 count_of: None,
                 simulation_failures: 0,
+                backoff_verdicts: 0,
             };
             store.put_verdict(&rec).map(|()| n).map_err(|e| (n, e))
         })
@@ -4435,7 +4441,7 @@ mod tests {
         // Renewed by the next wait, still short.
         rt.wait_for_room(jid, Address::repeat_byte(0x63), CapWait { exposure, caps: run::collateral::Caps::default(), why: "full".into() }, "at the lock").await;
         let v = s.as_ref().unwrap().store.verdict(jid).unwrap().unwrap();
-        // A deferral takes no attempt (the backoff reasons' count is shared).
+        // A deferral takes no attempt and keeps what the count is of (counts are per reason).
         assert_eq!((v.attempts, v.expires_at - v.recorded_at), (0, CAP_WAIT_RETRY_SECS));
         // Held back by this host for the moment (no card, the signer): it keeps its room, and is
         // looked at again soon, so the pass that does renews it before it lapses.
@@ -4620,6 +4626,7 @@ mod tests {
                 wasmtime_version: None,
                 count_of: None,
                 simulation_failures: 0,
+                backoff_verdicts: 0,
             })
             .unwrap();
         assert_eq!(rt.caller_post_lock_failures_now(c).await, POST_LOCK_CALLER_LIMIT);

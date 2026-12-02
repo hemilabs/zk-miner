@@ -345,6 +345,10 @@ pub struct VerdictRecord {
     /// bound no change of reason resets.
     #[serde(default)]
     pub simulation_failures: u8,
+    /// The backoff verdicts of this job, whatever their reasons: their waits double with it and it
+    /// is bounded, so two backoff reasons taking turns do not retry every 30 s for good.
+    #[serde(default)]
+    pub backoff_verdicts: u8,
 }
 
 #[cfg(test)]

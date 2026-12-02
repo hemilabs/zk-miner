@@ -227,7 +227,23 @@ pub fn token_without_marker() -> io::Result<OwnedHandle> {
 /// a Low worker of the user (its marker is deny-only), from the object's creation on.
 /// Outside an AppContainer it does nothing (`Ok(false)`).
 pub fn narrow_default_dacl() -> io::Result<bool> {
-    let token = own_token(TOKEN_QUERY | TOKEN_ADJUST_DEFAULT)?;
+    narrow_token(&own_token(TOKEN_QUERY | TOKEN_ADJUST_DEFAULT)?)
+}
+
+/// [`narrow_default_dacl`] for another process (a sandboxed one the miner just created, still
+/// suspended, by the handle `CreateProcess` gave it): from before its first instruction, so the
+/// threads its loader starts before its `main` are closed too.
+pub fn narrow_default_dacl_of(process: std::os::windows::io::BorrowedHandle<'_>) -> io::Result<bool> {
+    let mut token = std::ptr::null_mut();
+    // SAFETY: a live process handle; the token is owned at once.
+    if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: just opened.
+    narrow_token(&unsafe { OwnedHandle::from_raw_handle(token) })
+}
+
+fn narrow_token(token: &OwnedHandle) -> io::Result<bool> {
     let package = token_information(&token, TOKEN_APP_CONTAINER_SID)?;
     // SAFETY: TOKEN_APPCONTAINER_INFORMATION: one PSID, null outside an AppContainer.
     let package_sid = unsafe { *(package.as_ptr() as *const *mut c_void) };

@@ -74,6 +74,7 @@ fn child_ops(dir: &Path, log: &mut Vec<Step>) -> Result<(), StoreError> {
         wasmtime_version: None,
         count_of: None,
         simulation_failures: 0,
+        backoff_verdicts: 0,
     };
     s.put_verdict(&verdict)?;
 

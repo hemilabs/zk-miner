@@ -133,6 +133,11 @@ fn main() {
         zkminer_prover_protocol::threads::lock_threads()
     } {
         eprintln!("zkminer: this worker could not close its threads to other processes ({e})");
+        // A sandboxed execute does not run a guest open to other processes (the broker and the
+        // builder runner refuse to run likewise): the miner reads it as a sandbox failure.
+        if witness_execute {
+            std::process::exit(zkminer_prover_protocol::WitnessExecuteFailure::Sandbox.code());
+        }
     }
 
     // `--groth16-docker-helper`: the Docker Groth16 wrap's helper process (groth16_wrap.rs), which
