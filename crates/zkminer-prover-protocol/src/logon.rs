@@ -163,6 +163,27 @@ pub fn group_attributes(process: std::os::windows::io::BorrowedHandle<'_>, sid: 
     Ok(entries.into_iter().find(|g| sid_string(g.sid).is_ok_and(|s| s == sid)).map(|g| g.attributes))
 }
 
+/// This process's AppContainer SID (`None` outside one) and its capability SIDs, as strings: for
+/// the sandbox's self-test.
+pub fn own_container() -> io::Result<(Option<String>, Vec<String>)> {
+    const TOKEN_CAPABILITIES: u32 = 30;
+    let token = own_token(TOKEN_QUERY)?;
+    let package = token_information(&token, TOKEN_APP_CONTAINER_SID)?;
+    // SAFETY: TOKEN_APPCONTAINER_INFORMATION: one PSID, null outside an AppContainer.
+    let package_sid = unsafe { *(package.as_ptr() as *const *mut c_void) };
+    let package = if package_sid.is_null() { None } else { Some(sid_string(package_sid)?) };
+    let caps = token_information(&token, TOKEN_CAPABILITIES)?;
+    // SAFETY: TOKEN_GROUPS layout: a u32 count, then (aligned) that many SID_AND_ATTRIBUTES.
+    let entries: Vec<SidAndAttributes> = unsafe {
+        let base = caps.as_ptr().cast::<u8>();
+        let count = *(base as *const u32) as usize;
+        let entries = base.add(std::mem::size_of::<usize>()) as *const SidAndAttributes;
+        (0..count).map(|i| *entries.add(i)).collect()
+    };
+    let caps = entries.into_iter().filter_map(|g| sid_string(g.sid).ok()).collect();
+    Ok((package, caps))
+}
+
 /// This process's marker SID ([`MARKERS`]), as a string.
 pub fn marker_sid() -> io::Result<String> {
     let token = own_token(TOKEN_QUERY)?;

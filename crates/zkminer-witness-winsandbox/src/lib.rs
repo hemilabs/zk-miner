@@ -4,14 +4,15 @@
 //! Each sandboxed process is created by the miner, suspended, already inside every restriction,
 //! and only then resumed, so nothing it runs, from its first instruction on, is unrestricted:
 //!
-//! - **An AppContainer with no capabilities**, one per [`Role`] (`zkminer.witness.runner`,
-//!   `.worker`, `.broker`), so each has its own SID. An AppContainer process gets no network at all
-//!   (no outbound or inbound connection, loopback included: AppContainer loopback is refused unless
-//!   exempted, and nothing here exempts it), and reaches only the objects whose ACLs name its SID or
-//!   ALL APPLICATION PACKAGES: not the user's profile, not the miner's key, configuration or journal.
-//!   Its token is Low integrity and filtered of privileges. The files a role needs (its binary,
-//!   never the DLLs beside it; the broker's config, keys and spool) are granted to its SID by
-//!   [`grant`].
+//! - **An AppContainer of its own for every process** ([`own_container`]: a profile made for it and
+//!   deleted with it), holding one capability, its [`Role`]'s ([`container_sid`]), so no two
+//!   processes share an AppContainer SID, whichever jobs they serve. An AppContainer process gets no
+//!   network at all (no outbound or inbound connection, loopback included: AppContainer loopback is
+//!   refused unless exempted, and nothing here exempts it), and reaches only the objects whose ACLs
+//!   name its SID, its capability or ALL APPLICATION PACKAGES: not the user's profile, not the
+//!   miner's key, configuration or journal. Its token is Low integrity and filtered of privileges.
+//!   The files a role needs (its binary, never the DLLs beside it; the broker's config, keys and
+//!   spool) are granted to its role's capability by [`grant`].
 //! - **A job object** assigned at creation (`PROC_THREAD_ATTRIBUTE_JOB_LIST`): a memory cap counted
 //!   on committed memory, an active-process limit (1: no child, and the child-process policy below
 //!   refuses one besides), a weighted CPU share, kill-on-close (the process dies with the miner's
@@ -56,14 +57,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    DuplicateHandle, GetLastError, LocalFree, DUPLICATE_SAME_ACCESS, ERROR_ALREADY_EXISTS, HANDLE,
+    DuplicateHandle, GetLastError, LocalFree, DUPLICATE_SAME_ACCESS, HANDLE,
     INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
     GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
-use windows_sys::Win32::Security::Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
+use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
 use windows_sys::Win32::Security::{
     FreeSid, ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT,
@@ -140,8 +141,12 @@ fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
 
-/// An AppContainer SID (freed with `FreeSid`, as the profile API allocates it).
-pub struct ContainerSid(PSID);
+/// A SID of the sandbox: a process's own AppContainer SID, or a role's capability SID.
+pub struct ContainerSid {
+    sid: PSID,
+    /// Allocated with `LocalAlloc` (a capability SID) rather than by the AppContainer API.
+    local: bool,
+}
 
 // SAFETY: a SID is plain memory; nothing here mutates it after creation.
 unsafe impl Send for ContainerSid {}
@@ -149,21 +154,28 @@ unsafe impl Sync for ContainerSid {}
 
 impl Drop for ContainerSid {
     fn drop(&mut self) {
-        // SAFETY: allocated by CreateAppContainerProfile / DeriveAppContainerSidFromAppContainerName.
-        unsafe { FreeSid(self.0) };
+        // SAFETY: allocated by DeriveAppContainerSidFromAppContainerName (FreeSid) or
+        // DeriveCapabilitySidsFromName (LocalFree).
+        unsafe {
+            if self.local {
+                LocalFree(self.sid as _);
+            } else {
+                FreeSid(self.sid);
+            }
+        }
     }
 }
 
 impl ContainerSid {
     pub fn as_psid(&self) -> PSID {
-        self.0
+        self.sid
     }
 
-    /// `S-1-15-2-…`, for logs and tests.
+    /// `S-1-15-…`, for logs and tests.
     pub fn to_string_sid(&self) -> String {
         let mut out: *mut u16 = std::ptr::null_mut();
         // SAFETY: plain FFI; the string is LocalFree'd below.
-        if unsafe { ConvertSidToStringSidW(self.0, &mut out) } == 0 || out.is_null() {
+        if unsafe { ConvertSidToStringSidW(self.sid, &mut out) } == 0 || out.is_null() {
             return String::from("?");
         }
         // SAFETY: a NUL-terminated string from the API.
@@ -177,103 +189,172 @@ impl ContainerSid {
     }
 }
 
-/// The AppContainer SID of `role`, creating its profile the first time (profiles persist per user).
-///
-/// Two calls at once (the execute worker's spawn on its own thread beside a builder's on the
-/// spawner thread, the hourly self-test beside either, or another miner process) made
-/// `CreateAppContainerProfile` fail with `E_UNEXPECTED`: calls in this process are serialized, and a
-/// failure (another process's creation in flight) is retried a few times before it is returned.
+/// The capability SID of `role` (`S-1-15-3-…`, derived from its name): what every file a role's
+/// processes need is granted to ([`grant`], [`grant_program`]). Each process runs in an
+/// AppContainer of its own ([`own_container`]) holding its role's capability, so its file access is
+/// its role's, while no other process, of its role or not, holds its AppContainer SID: the objects
+/// it is created with and creates itself are granted to that SID, and to no other job's process.
 pub fn container_sid(role: Role) -> Result<ContainerSid, SandboxError> {
+    use windows_sys::Win32::Security::DeriveCapabilitySidsFromName;
+    let name = wide(OsStr::new(role.container_name()));
+    let (mut groups, mut ngroups, mut caps, mut ncaps): (*mut PSID, u32, *mut PSID, u32) =
+        (std::ptr::null_mut(), 0, std::ptr::null_mut(), 0);
+    // SAFETY: a NUL-terminated name; every array and SID it returns is LocalFree'd below or owned.
+    if unsafe { DeriveCapabilitySidsFromName(name.as_ptr(), &mut groups, &mut ngroups, &mut caps, &mut ncaps) } == 0 {
+        return Err(os("deriving the role's capability SID"));
+    }
+    // SAFETY: arrays of `ngroups` and `ncaps` SIDs from the call above.
+    unsafe {
+        for i in 0..ngroups as usize {
+            LocalFree(*groups.add(i) as _);
+        }
+        LocalFree(groups as _);
+        let first = (ncaps > 0).then(|| *caps);
+        for i in 1..ncaps as usize {
+            LocalFree(*caps.add(i) as _);
+        }
+        LocalFree(caps as _);
+        match first {
+            Some(sid) if !sid.is_null() => Ok(ContainerSid { sid, local: true }),
+            _ => Err(SandboxError::Invalid(format!("no capability SID for {}", role.container_name()))),
+        }
+    }
+}
+
+/// A new AppContainer for one process of `role`: a profile of a name no other has, made for it
+/// (Windows starts no process in an AppContainer without one) and deleted when the [`Profile`] is
+/// dropped, with its folder. Profiles a miner that ended without dropping them left behind are
+/// deleted the first time (see [`sweep_profiles`]).
+pub fn own_container(role: Role) -> Result<(ContainerSid, Profile), SandboxError> {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows_sys::Win32::Security::Isolation::CreateAppContainerProfile;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(sweep_profiles);
+    // Concurrent profile calls made `CreateAppContainerProfile` fail with `E_UNEXPECTED`: one at a
+    // time in this process, and a failure (another process's call in flight) retried a few times.
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let r = std::collections::hash_map::RandomState::new().build_hasher().finish();
+    // At most 64 characters.
+    let short = role.container_name().rsplit('.').next().unwrap_or("x");
+    let name = format!("{PROFILE_PREFIX}{short}.{}.{}.{r:016x}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+    let wname = wide(OsStr::new(&name));
+    let display = wide(OsStr::new(&format!("zkMiner witness {role:?}")));
     let mut attempt = 0u32;
     loop {
-        match create_or_derive_sid(role) {
-            Ok(sid) => {
-                seal_container_folder_once(role, &sid)?;
-                return Ok(sid);
-            }
-            Err(e) if attempt >= 4 => return Err(e),
-            Err(_) => {
-                attempt += 1;
-                std::thread::sleep(Duration::from_millis(50 * u64::from(attempt)));
-            }
+        let mut sid: PSID = std::ptr::null_mut();
+        // SAFETY: NUL-terminated strings; no capabilities in the profile (the process gets its
+        // role's at creation); the SID is owned below.
+        let hr = unsafe { CreateAppContainerProfile(wname.as_ptr(), display.as_ptr(), display.as_ptr(), std::ptr::null(), 0, &mut sid) };
+        if hr >= 0 && !sid.is_null() {
+            return Ok((ContainerSid { sid, local: false }, Profile(wname)));
         }
+        if attempt >= 4 {
+            return Err(SandboxError::Invalid(format!("CreateAppContainerProfile({name}) failed: {hr:#010x}")));
+        }
+        attempt += 1;
+        std::thread::sleep(Duration::from_millis(50 * u64::from(attempt)));
     }
 }
 
-fn create_or_derive_sid(role: Role) -> Result<ContainerSid, SandboxError> {
-    let name = wide(OsStr::new(role.container_name()));
-    let display = wide(OsStr::new(&format!("zkMiner witness {:?}", role)));
-    let mut sid: PSID = std::ptr::null_mut();
-    // SAFETY: plain FFI; no capabilities.
-    let hr = unsafe {
-        CreateAppContainerProfile(name.as_ptr(), display.as_ptr(), display.as_ptr(), std::ptr::null(), 0, &mut sid)
-    };
-    if hr >= 0 && !sid.is_null() {
-        return Ok(ContainerSid(sid));
+/// The names of the profiles [`own_container`] makes: `zkminer.<role>.<miner pid>.<n>.<random>`.
+const PROFILE_PREFIX: &str = "zkminer.";
+
+/// One process's AppContainer profile, deleted (with its folder) when dropped.
+pub struct Profile(Vec<u16>);
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Security::Isolation::DeleteAppContainerProfile;
+        // SAFETY: a NUL-terminated name. Best effort: one left behind is swept later.
+        unsafe { DeleteAppContainerProfile(self.0.as_ptr()) };
     }
-    // HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS): derive the existing profile's SID.
-    let already = 0x8007_0000u32 as i32 | ERROR_ALREADY_EXISTS as i32;
-    if hr != already {
-        return Err(SandboxError::Invalid(format!("CreateAppContainerProfile({}) failed: {hr:#010x}", role.container_name())));
-    }
-    // SAFETY: plain FFI.
-    let hr = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
-    if hr < 0 || sid.is_null() {
-        return Err(SandboxError::Invalid(format!("DeriveAppContainerSidFromAppContainerName failed: {hr:#010x}")));
-    }
-    Ok(ContainerSid(sid))
 }
 
-/// The folder Windows gives each AppContainer profile (`%LOCALAPPDATA%\Packages\<name>\AC`),
-/// writable by the container by default: by every runner, whichever job's, which could leave files
-/// there for the next or fill the disk. No sandboxed process writes there (each writes only through
-/// handles the miner gives it, the broker its spool), so its container keeps only read there, once
-/// per process for each role.
-fn seal_container_folder_once(role: Role, sid: &ContainerSid) -> Result<(), SandboxError> {
-    use std::collections::HashSet;
-    static SEALED: std::sync::Mutex<Option<HashSet<Role>>> = std::sync::Mutex::new(None);
-    let mut sealed = SEALED.lock().unwrap_or_else(|p| p.into_inner());
-    if sealed.as_ref().is_some_and(|s| s.contains(&role)) {
-        return Ok(());
-    }
-    let folder = container_folder(sid)?;
-    if folder.is_dir() {
-        grant(&folder, sid, Access::OnlyReadTree)?;
-    }
-    sealed.get_or_insert_with(HashSet::new).insert(role);
-    Ok(())
-}
-
-/// The folder Windows keeps for an AppContainer profile (`GetAppContainerFolderPath`: under the
-/// user's profile, whatever `LOCALAPPDATA` says).
-pub fn container_folder(sid: &ContainerSid) -> Result<PathBuf, SandboxError> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::Security::Isolation::GetAppContainerFolderPath;
-    #[link(name = "ole32")]
+/// Deletes the profiles [`own_container`] made in miners that are gone (their pid is in the name):
+/// one that ended without dropping them (killed, crashed) leaves them, each with a folder. Read
+/// from the user's AppContainer mappings (`Moniker` of each SID's key). Also the one profile per
+/// role earlier versions used (`zkminer.witness.<role>`), shared by every job's process.
+fn sweep_profiles() {
+    use windows_sys::Win32::Security::Isolation::DeleteAppContainerProfile;
+    #[link(name = "advapi32")]
     extern "system" {
-        fn CoTaskMemFree(p: *mut core::ffi::c_void);
+        fn RegOpenKeyExW(key: isize, sub: *const u16, options: u32, access: u32, out: *mut isize) -> u32;
+        fn RegEnumKeyExW(key: isize, index: u32, name: *mut u16, len: *mut u32, reserved: *mut u32, class: *mut u16, class_len: *mut u32, time: *mut u64) -> u32;
+        fn RegGetValueW(key: isize, sub: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut u8, len: *mut u32) -> u32;
+        fn RegCloseKey(key: isize) -> u32;
     }
-    let text = wide(OsStr::new(&sid.to_string_sid()));
-    let mut out: *mut u16 = std::ptr::null_mut();
-    // SAFETY: a NUL-terminated SID string; `out` is freed below.
-    let hr = unsafe { GetAppContainerFolderPath(text.as_ptr(), &mut out) };
-    if hr < 0 || out.is_null() {
-        return Err(SandboxError::Invalid(format!("GetAppContainerFolderPath failed: {hr:#010x}")));
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
+        fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
+        fn CloseHandle(h: HANDLE) -> i32;
     }
-    let mut n = 0;
-    // SAFETY: a NUL-terminated string from the call above, freed once read.
-    let path = unsafe {
-        while *out.add(n) != 0 {
-            n += 1;
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const KEY_READ: u32 = 0x2_0019;
+    const RRF_RT_REG_SZ: u32 = 0x2;
+    let path = wide(OsStr::new(r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings"));
+    let mut key = 0isize;
+    // SAFETY: plain registry calls on a key closed below; every buffer is sized as passed.
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+            return;
         }
-        let p = std::ffi::OsString::from_wide(std::slice::from_raw_parts(out, n));
-        CoTaskMemFree(out.cast());
-        p
-    };
-    Ok(PathBuf::from(path))
+        let mut gone = Vec::new();
+        let moniker = wide(OsStr::new("Moniker"));
+        for index in 0.. {
+            let mut name = [0u16; 256];
+            let mut len = name.len() as u32;
+            let rc = RegEnumKeyExW(key, index, name.as_mut_ptr(), &mut len, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            if rc != 0 {
+                break;
+            }
+            let mut value = [0u16; 256];
+            let mut vlen = (value.len() * 2) as u32;
+            let sub = [&name[..len as usize], &[0]].concat();
+            if RegGetValueW(key, sub.as_ptr(), moniker.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), value.as_mut_ptr().cast(), &mut vlen) != 0 {
+                continue;
+            }
+            let text = String::from_utf16_lossy(&value[..(vlen as usize / 2).saturating_sub(1)]);
+            if let Some(pid) = profile_miner_pid(&text) {
+                let alive = pid == std::process::id() || {
+                    let h = OpenProcess(0x0010_0000 /* SYNCHRONIZE */, 0, pid);
+                    !h.is_null() && {
+                        let running = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+                        CloseHandle(h);
+                        running
+                    }
+                };
+                if !alive {
+                    gone.push(text);
+                }
+            }
+        }
+        RegCloseKey(key);
+        // The one-per-role profiles of earlier versions, no longer used (each with a folder).
+        gone.extend(["zkminer.witness.runner", "zkminer.witness.worker", "zkminer.witness.broker"].map(String::from));
+        for name in gone {
+            DeleteAppContainerProfile(wide(OsStr::new(&name)).as_ptr());
+        }
+    }
 }
+
+/// The miner pid in a profile name of [`own_container`]'s, `None` for any other profile.
+fn profile_miner_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix(PROFILE_PREFIX)?;
+    let mut parts = rest.split('.');
+    let role = parts.next()?;
+    if !matches!(role, "runner" | "worker" | "broker") {
+        return None;
+    }
+    let pid = parts.next()?.parse().ok()?;
+    let seq_ok = parts.next()?.parse::<u64>().is_ok();
+    let rand_ok = parts.next().is_some_and(|r| r.len() == 16 && r.bytes().all(|b| b.is_ascii_hexdigit()));
+    (seq_ok && rand_ok && parts.next().is_none()).then_some(pid)
+}
+
 
 /// What [`grant`] gives a role's SID on a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,23 +366,17 @@ pub enum Access {
     /// Read, write and delete, inherited by everything below: a directory the process owns (the
     /// broker's spool).
     ReadWriteTree,
-    /// Read and execute, inherited by everything below, in place of every entry the SID had there
-    /// (its own AppContainer folder, where Windows grants it full control: [`seal_container_folder_once`]).
-    /// Not a deny entry: an AppContainer's check of its package SID passed one (tested).
-    OnlyReadTree,
 }
 
 /// Adds an allow entry for `sid` on `path` (the path's other entries are kept). The grant persists;
 /// granting again is harmless.
 pub fn grant(path: &Path, sid: &ContainerSid, access: Access) -> Result<(), SandboxError> {
-    use windows_sys::Win32::Security::Authorization::REVOKE_ACCESS;
     let (mask, inherit) = match access {
         Access::ReadExecute => (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, NO_INHERITANCE),
         Access::Read => (FILE_GENERIC_READ, NO_INHERITANCE),
         Access::ReadWriteTree => {
             (FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD, SUB_CONTAINERS_AND_OBJECTS_INHERIT)
         }
-        Access::OnlyReadTree => (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, SUB_CONTAINERS_AND_OBJECTS_INHERIT),
     };
     let name = wide(path.as_os_str());
     let mut old: *mut ACL = std::ptr::null_mut();
@@ -334,11 +409,7 @@ pub fn grant(path: &Path, sid: &ContainerSid, access: Access) -> Result<(), Sand
             ptstrName: sid.as_psid() as *mut u16,
         },
     };
-    // Every entry of the SID's removed first, where it is to have only what is granted here.
-    let mut eas = Vec::with_capacity(2);
-    if access == Access::OnlyReadTree {
-        eas.push(entry(REVOKE_ACCESS, 0, NO_INHERITANCE));
-    }
+    let mut eas = Vec::with_capacity(1);
     eas.push(entry(GRANT_ACCESS, mask, inherit));
     let mut new: *mut ACL = std::ptr::null_mut();
     // SAFETY: plain FFI; `new` is LocalFree'd below.
@@ -561,9 +632,18 @@ pub struct SandboxedChild {
     port: OwnedHandle,
     pid: u32,
     memory_limit_hit: AtomicBool,
+    /// Its own AppContainer SID (no other process holds it).
+    package: String,
+    /// Its AppContainer's profile, deleted last: after the job (kill-on-close) ends the process.
+    _profile: Profile,
 }
 
 impl SandboxedChild {
+    /// Its own AppContainer SID, as a string.
+    pub fn package_sid(&self) -> &str {
+        &self.package
+    }
+
     pub fn pid(&self) -> u32 {
         self.pid
     }
@@ -724,7 +804,9 @@ pub fn spawn_with_stderr(
             return Err(SandboxError::Invalid(format!("{}: its imports cannot be read: {e}", program.display())))
         }
     }
-    let sid = container_sid(role)?;
+    // Its own AppContainer, holding its role's capability (which its files are granted to).
+    let (sid, profile) = own_container(role)?;
+    let capability = container_sid(role)?;
     // The job, with every limit set before any process is in it.
     // SAFETY: plain FFI.
     let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
@@ -830,7 +912,16 @@ pub fn spawn_with_stderr(
     env.push(0);
     let cwd = wide(&root);
 
-    let caps = SECURITY_CAPABILITIES { AppContainerSid: sid.as_psid(), Capabilities: std::ptr::null_mut(), CapabilityCount: 0, Reserved: 0 };
+    let mut capabilities = [windows_sys::Win32::Security::SID_AND_ATTRIBUTES {
+        Sid: capability.as_psid(),
+        Attributes: 0x0000_0004, // SE_GROUP_ENABLED
+    }];
+    let caps = SECURITY_CAPABILITIES {
+        AppContainerSid: sid.as_psid(),
+        Capabilities: capabilities.as_mut_ptr(),
+        CapabilityCount: 1,
+        Reserved: 0,
+    };
     let mitigations: u64 = MITIGATIONS;
     let child_policy: u32 = CHILD_PROCESS_RESTRICTED;
     let jobs: [HANDLE; 1] = [jh];
@@ -915,7 +1006,15 @@ pub fn spawn_with_stderr(
     };
     drop(dups);
     drop(stderr_dup);
-    let child = SandboxedChild { process, job, port, pid: pi.dwProcessId, memory_limit_hit: AtomicBool::new(false) };
+    let child = SandboxedChild {
+        process,
+        job,
+        port,
+        pid: pi.dwProcessId,
+        memory_limit_hit: AtomicBool::new(false),
+        package: sid.to_string_sid(),
+        _profile: profile,
+    };
     // Before its first instruction: a process and thread no Low-integrity process can open. The
     // threads it starts itself lock themselves (`zkminer_prover_protocol::threads::lock_threads`,
     // first thing in each sandboxed binary's `main`).
@@ -951,7 +1050,7 @@ pub fn spawn_with_stderr(
 /// prover's Low workers are locked down, `zkminer_prover::windows_sandbox`).
 const PROCESS_SDDL: &str = "D:P(A;;0x1FFFFF;;;SY)(A;;0x101041;;;OW)S:(ML;;NWNRNX;;;ME)";
 /// What a sandboxed process and its thread are created with, until [`lock_down`]: SYSTEM, the marker
-/// SID (`zkminer_prover_protocol::logon::marker_sid`) and the role's package SID every right, the
+/// SID (`zkminer_prover_protocol::logon::marker_sid`) and the process's own AppContainer SID every right, the
 /// owner (this user) only `SYNCHRONIZE` (the `OW` entry also takes away the owner's implicit
 /// `WRITE_DAC`). The marker is read once per process.
 fn birth_sddl(package: &ContainerSid) -> Result<String, SandboxError> {
@@ -1327,5 +1426,76 @@ mod birth_tests {
         // At Medium too (a worker before it is lowered): still nothing.
         let worker = granted(&impersonation(&worker_primary, false), &birth);
         assert_eq!(worker & !0x0010_0000, 0, "{worker:#x}");
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    /// Only this crate's own profile names are swept, by the miner pid they carry.
+    #[test]
+    fn only_our_profile_names_are_swept() {
+        assert_eq!(profile_miner_pid("zkminer.runner.1234.7.0123456789abcdef"), Some(1234));
+        assert_eq!(profile_miner_pid("zkminer.broker.9.0.fedcba9876543210"), Some(9));
+        for other in [
+            "zkminer.witness.runner",
+            "zkminer.runner.1234.7.xyz",
+            "zkminer.other.1234.7.0123456789abcdef",
+            "zkminer.runner.1234.7.0123456789abcdef.more",
+            "Microsoft.Windows.Photos_8wekyb3d8bbwe",
+        ] {
+            assert_eq!(profile_miner_pid(other), None, "{other}");
+        }
+    }
+
+    /// Two processes of a role get AppContainers of their own (no shared SID), each with its
+    /// profile, deleted when dropped.
+    #[test]
+    fn each_process_gets_an_appcontainer_of_its_own() {
+        let (a, pa) = own_container(Role::BuilderRunner).unwrap();
+        let (b, pb) = own_container(Role::BuilderRunner).unwrap();
+        assert_ne!(a.to_string_sid(), b.to_string_sid());
+        let folder = |p: &Profile| {
+            use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
+            let mut sid: PSID = std::ptr::null_mut();
+            // SAFETY: a NUL-terminated name.
+            let hr = unsafe { DeriveAppContainerSidFromAppContainerName(p.0.as_ptr(), &mut sid) };
+            assert!(hr >= 0);
+            container_folder_of(&ContainerSid { sid, local: false })
+        };
+        let fa = folder(&pa);
+        assert!(fa.is_some_and(|f| f.is_dir()), "made with a folder");
+        drop(pa);
+        drop(pb);
+        let gone = folder_named_gone(&a);
+        assert!(gone, "deleted with its folder");
+    }
+
+    fn container_folder_of(sid: &ContainerSid) -> Option<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::Security::Isolation::GetAppContainerFolderPath;
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoTaskMemFree(p: *mut core::ffi::c_void);
+        }
+        let text = wide(OsStr::new(&sid.to_string_sid()));
+        let mut out: *mut u16 = std::ptr::null_mut();
+        // SAFETY: a NUL-terminated SID string; `out` is freed below.
+        let hr = unsafe { GetAppContainerFolderPath(text.as_ptr(), &mut out) };
+        if hr < 0 || out.is_null() {
+            return None;
+        }
+        // SAFETY: a NUL-terminated string from the call, freed once read.
+        unsafe {
+            let n = (0..).take_while(|&i| *out.add(i) != 0).count();
+            let p = std::ffi::OsString::from_wide(std::slice::from_raw_parts(out, n));
+            CoTaskMemFree(out.cast());
+            Some(PathBuf::from(p))
+        }
+    }
+
+    fn folder_named_gone(sid: &ContainerSid) -> bool {
+        container_folder_of(sid).is_none_or(|f| !f.exists())
     }
 }

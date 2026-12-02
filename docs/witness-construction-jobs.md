@@ -1063,7 +1063,7 @@ resumed.
 |---|---|
 | A cgroup per job: `memory.max`, `pids.max`, `cpu.weight` | A job object per process, assigned at creation: a cap on committed memory (the runner's `maxBuilderMemoryBytes` + 768 MiB, `[witness] execute_memory_bytes`, `[broker] memory_bytes`), one active process, a CPU weight (2 for the runner and execute worker, on the job object's 1–9 scale where 5 is a normal process's), crash on an unhandled exception, no desktop, clipboard or other windows. A memory-limit notification stands in for `oom_kill`; the cap refuses the commit rather than killing |
 | `cgroup.kill`; `PR_SET_PDEATHSIG`, the reaper | `TerminateJobObject`; the job is kill-on-close, so the process dies with the miner's handle however the miner ends |
-| User, mount, pid, network and ipc namespaces; a uid of its own; Landlock with no filesystem rights | An AppContainer with **no capabilities**, one per role (`zkminer.witness.runner`, `.worker`, `.broker`), so each has its own SID; its token is Low integrity and filtered of privileges. It reaches only objects whose ACL names its SID or ALL APPLICATION PACKAGES: not the user's profile, `~/.zkminer`, the key or the journal. The miner grants each role read and execute on its own program file only; the broker also reads its config and key files and reads and writes its `spool_dir` |
+| User, mount, pid, network and ipc namespaces; a uid of its own; Landlock with no filesystem rights | An AppContainer **of its own for every process** (a profile `zkminer.<role>.<miner pid>.<n>.<random>`, made for it and deleted with it; a miner that ended without deleting them has them deleted at its next start), holding one capability, its role's (`zkminer.witness.runner`, `.worker`, `.broker`, derived from the name) and no other; its token is Low integrity and filtered of privileges. It reaches only objects whose ACL names its SID, its role's capability or ALL APPLICATION PACKAGES: not the user's profile, `~/.zkminer`, the key or the journal, nor any other job's process. The miner grants each role's capability read and execute on its own program file only; the broker's also reads its config and key files and reads and writes its `spool_dir` |
 | Empty network namespace; seccomp: no `socket`, `connect` | No network: an AppContainer with no capability has no outbound connection and no loopback (nothing exempts it). The broker may create a socket but `connect` fails (`WSAEACCES`); it fetches only on connections the miner's connector made and handed over with `WSADuplicateSocketW` |
 | `close_range`, cleared environment | `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`: only the listed handles are inherited; the environment is `SystemRoot` and `LOCALAPPDATA` (the container's own folder) |
 | seccomp's system-call filter, `NO_NEW_PRIVS` | Process mitigations: no child processes (child-process policy and the one-process job), win32k system calls disabled, extension points (AppInit DLLs, hooks, IMEs) disabled, non-system fonts refused, no image loads from a remote share or with a Low label, strict handle checks, heap termination on corruption, high-entropy bottom-up ASLR, DEP, SEHOP. Dynamic code is allowed (wasmtime compiles the builder at run time, as on Linux) |
@@ -1080,9 +1080,9 @@ same way first thing (`zkminer_prover_protocol::threads`, as the prover's worker
 Low process nor another job's process in the same AppContainer can open one; the self-test checks
 it. The named pipes take only SYSTEM and the miner's user, at Medium (the default lets every process
 connect first and fail the pair), and the module and context files live in a directory labelled
-no-read-up. Each role's own AppContainer folder (`%LOCALAPPDATA%\Packages\zkminer.witness.*\AC`,
-which Windows makes writable to the container) is left readable only, so no runner can leave files
-there for another job's, nor fill the disk from it; the self-test checks it.
+no-read-up. The folder Windows gives each AppContainer (`%LOCALAPPDATA%\Packages\<profile>\AC`,
+writable to it) is its process's alone and is deleted with it, so nothing one job's process leaves
+there reaches another's.
 The retention store's `.lock` is labelled no-read-up too, so no Low process can hold it while the
 miner does not. The loader also searches System32 first for every image (a known system DLL is never
 taken from beside a sandboxed binary); a DLL found only beside it is refused before the spawn, by
@@ -1094,20 +1094,22 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
 
 **What is weaker or different:**
 
-- **A moment open to the same role.** A sandboxed process is Low from its first instruction, so its
+- **Created closed.** A sandboxed process is Low from its first instruction, so its
   objects cannot be given a Medium label at creation without a privilege the miner does not hold
   (`ERROR_PRIVILEGE_NOT_HELD`), and a DACL cannot tell the miner from a Low worker of the same user.
   So the GPU workers are started with one rarely granted group of the miner's token deny-only (the
   *marker*: `This Organization`, else the authentication package's SID, `LOCAL` or `Local account`;
   not the logon SID, which the desktop needs), and each sandboxed process and its first thread are
-  created granting every right only to SYSTEM, the marker and the role's package SID (the creator's
-  handles are checked against the child's AppContainer token, which needs both), the owner only
-  `SYNCHRONIZE`. Each sandboxed binary then makes that its token's default DACL, so every object it
-  creates (the loader's own threads included) is closed to the workers from its creation. Until
-  the lock-down, and on its own objects until the thread lock-down, another process of the same
-  role (another job's, which holds the marker and the package SID) is not kept out.
-  `ZKMINER_WORKER_KEEP_MARKER=1` starts the workers with the miner's token as before, for a host
-  where a worker needs that group (the sandboxed processes are then open to them in that moment).
+  created granting every right only to SYSTEM, the marker and its own AppContainer SID (the
+  creator's handles are checked against the child's AppContainer token, which needs both), the owner
+  only `SYNCHRONIZE`. Each sandboxed binary then makes that its token's default DACL, so every
+  object it creates (the loader's own threads included) is closed to the workers from its creation.
+  No other sandboxed process holds its AppContainer SID (each has its own), so another job's process
+  of the same role is kept out from the first moment too. The one opening left is to a process that
+  holds the marker and is not in an AppContainer: the miner's own user at Medium, which can end and
+  duplicate handles into a sandboxed process in any case. `ZKMINER_WORKER_KEEP_MARKER=1` starts the
+  workers with the miner's token as before, for a host where a worker needs that group (the
+  sandboxed processes are then open to them until the lock-down).
 - **No crash dumps of sandboxed processes** by Windows Error Reporting or a process viewer: the
   descriptor gives the user no right to read their memory.
 - **Any Medium process of the user can end a sandboxed process or duplicate a handle into it**
@@ -1147,8 +1149,9 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
   cap 256 MiB) and reports from inside: an AppContainer token, Low integrity, no internet, no
   loopback (and nothing reached the test's loopback listener), no read of a user file, no write to a
   user directory, no child process, a 512 MiB commit refused and the memory limit reported, a clean
-  exit, a thread started after its lock-down that names no user or package SID, and no write to its
-  own AppContainer folder, and its default DACL narrowed: 14 checks in 3 roles, 42 in all. Then the broker's self-test, as on Linux. It runs at
+  exit, a thread started after its lock-down that names no user or package SID, its default DACL
+  narrowed, and an AppContainer of its own holding its role's capability: 14 checks in 3 roles, 42
+  in all. Then the broker's self-test, as on Linux. It runs at
   startup and hourly, like §10.3's, and any failure keeps or switches serving off
   (`PAGE: WITNESS-DISABLED`). `zkminer witness self-test` runs both by hand, and `zkminer doctor`
   runs the sandbox part (its "witness sandbox" line fails only when `[witness] enabled` is set).

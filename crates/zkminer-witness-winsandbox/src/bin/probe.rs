@@ -43,11 +43,11 @@ fn main() {
         say(format!("user_dir_write {}", checks::create_file(&format!("{d}\\probe-wrote-this.tmp"))));
     }
     say(format!("child_process {}", checks::child_process()));
-    // Its own AppContainer folder: denied to it too, so nothing is left there for another job's
-    // process of the same role.
-    say(match get("--container-dir") {
-        Some(d) => format!("container_folder_write {}", checks::create_file(&format!("{d}\\probe-wrote-this.tmp"))),
-        None => "container_folder_write missing --container-dir".into(),
+    // Its AppContainer SID and its capabilities ("container <package> <capability>").
+    say(match zkminer_prover_protocol::logon::own_container() {
+        Ok((Some(p), caps)) => format!("container {p} {}", caps.join(",")),
+        Ok((None, _)) => "container none".into(),
+        Err(e) => format!("container unreadable {e}"),
     });
     say(match narrowed {
         Ok(true) => "default_dacl narrowed".into(),
