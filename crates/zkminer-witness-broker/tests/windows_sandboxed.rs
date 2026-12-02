@@ -1,5 +1,5 @@
 //! Windows: the real broker binary in the broker's AppContainer (`zkminer-witness-winsandbox`,
-//! `Role::Broker`: no capabilities, a job object, the process mitigations), as the miner runs it:
+//! `Role::Broker`: an AppContainer of its own holding only its role's capability, a job object, the process mitigations), as the miner runs it:
 //! its control and connector pipe ends inherited (`--handles`), the real connector served here
 //! with the broker's process as the peer. It passes its own self-test — in an AppContainer, a
 //! `connect` to a public address and to loopback refused, the endpoints' chain ids read over

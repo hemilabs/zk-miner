@@ -43,6 +43,15 @@ fn main() {
         say(format!("user_dir_write {}", checks::create_file(&format!("{d}\\probe-wrote-this.tmp"))));
     }
     say(format!("child_process {}", checks::child_process()));
+    // Its own AppContainer folder (LOCALAPPDATA in a sandboxed process's environment is the miner's,
+    // so the folder is found from its own SID): read only, so nothing can fill the disk from it.
+    say(match zkminer_prover_protocol::logon::own_container() {
+        Ok((Some(p), _)) => match container_folder_of(&p) {
+            Some(d) => format!("container_folder_write {}", checks::create_file(&format!("{d}\\probe-wrote-this.tmp"))),
+            None => "container_folder_write no-folder".into(),
+        },
+        _ => "container_folder_write not-in-app-container".into(),
+    });
     // Its AppContainer SID and its capabilities ("container <package> <capability>").
     say(match zkminer_prover_protocol::logon::own_container() {
         Ok((Some(p), caps)) => format!("container {p} {}", caps.join(",")),
@@ -212,5 +221,43 @@ mod checks {
             VirtualFree(p, 0, MEM_RELEASE);
         }
         "allowed".into()
+    }
+}
+
+/// The folder of the AppContainer `sid` (a string), by `GetAppContainerFolderPath`, loaded at run
+/// time: `userenv.dll` (and `ole32.dll`, which pulls in `user32`) imported at load would fail this
+/// process's start, win32k being off. The returned string is left allocated (one, in a probe).
+#[cfg(windows)]
+fn container_folder_of(sid: &str) -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
+        fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *mut core::ffi::c_void;
+    }
+    type GetFolder = unsafe extern "system" fn(*const u16, *mut *mut u16) -> i32;
+    let dll: Vec<u16> = "userenv.dll".encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated name and a symbol of the documented signature.
+    let get: GetFolder = unsafe {
+        let module = LoadLibraryW(dll.as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        let f = GetProcAddress(module, b"GetAppContainerFolderPath\0".as_ptr());
+        if f.is_null() {
+            return None;
+        }
+        std::mem::transmute::<*mut core::ffi::c_void, GetFolder>(f)
+    };
+    let text: Vec<u16> = sid.encode_utf16().chain([0]).collect();
+    let mut out: *mut u16 = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated SID string.
+    let hr = unsafe { get(text.as_ptr(), &mut out) };
+    if hr < 0 || out.is_null() {
+        return None;
+    }
+    // SAFETY: a NUL-terminated string from the call.
+    unsafe {
+        let n = (0..).take_while(|&i| *out.add(i) != 0).count();
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(out, n)))
     }
 }

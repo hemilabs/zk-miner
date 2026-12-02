@@ -251,7 +251,14 @@ pub fn own_container(role: Role) -> Result<(ContainerSid, Profile), SandboxError
         // role's at creation); the SID is owned below.
         let hr = unsafe { CreateAppContainerProfile(wname.as_ptr(), display.as_ptr(), display.as_ptr(), std::ptr::null(), 0, &mut sid) };
         if hr >= 0 && !sid.is_null() {
-            return Ok((ContainerSid { sid, local: false }, Profile(wname)));
+            let (sid, profile) = (ContainerSid { sid, local: false }, Profile(wname));
+            // Its folder, which Windows makes writable to it: read only, so a process that broke out
+            // of its executor cannot fill the disk from it (none of the roles writes there: each
+            // writes through handles the miner gives it, the broker its spool). The profile is
+            // deleted (dropped) if this fails.
+            let folder = container_folder(&sid)?;
+            grant(&folder, &sid, Access::OnlyReadTree)?;
+            return Ok((sid, profile));
         }
         if attempt >= 4 {
             return Err(SandboxError::Invalid(format!("CreateAppContainerProfile({name}) failed: {hr:#010x}")));
@@ -259,6 +266,32 @@ pub fn own_container(role: Role) -> Result<(ContainerSid, Profile), SandboxError
         attempt += 1;
         std::thread::sleep(Duration::from_millis(50 * u64::from(attempt)));
     }
+}
+
+/// The folder Windows keeps for an AppContainer profile (`GetAppContainerFolderPath`: under the
+/// user's profile, whatever `LOCALAPPDATA` says).
+pub fn container_folder(sid: &ContainerSid) -> Result<PathBuf, SandboxError> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Security::Isolation::GetAppContainerFolderPath;
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(p: *mut core::ffi::c_void);
+    }
+    let text = wide(OsStr::new(&sid.to_string_sid()));
+    let mut out: *mut u16 = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated SID string; `out` is freed below.
+    let hr = unsafe { GetAppContainerFolderPath(text.as_ptr(), &mut out) };
+    if hr < 0 || out.is_null() {
+        return Err(SandboxError::Invalid(format!("GetAppContainerFolderPath failed: {hr:#010x}")));
+    }
+    // SAFETY: a NUL-terminated string from the call above, freed once read.
+    let path = unsafe {
+        let n = (0..).take_while(|&i| *out.add(i) != 0).count();
+        let p = std::ffi::OsString::from_wide(std::slice::from_raw_parts(out, n));
+        CoTaskMemFree(out.cast());
+        p
+    };
+    Ok(PathBuf::from(path))
 }
 
 /// The names of the profiles [`own_container`] makes: `zkminer.<role>.<miner pid>.<n>.<random>`.
@@ -393,6 +426,10 @@ pub enum Access {
     /// Read, write and delete, inherited by everything below: a directory the process owns (the
     /// broker's spool).
     ReadWriteTree,
+    /// Read and execute, inherited by everything below, in place of every allow entry the SID had
+    /// there (a process's own AppContainer folder, where Windows grants it full control:
+    /// [`own_container`]). Not a deny entry: an AppContainer's check of its package SID passed one.
+    OnlyReadTree,
 }
 
 /// Adds an allow entry for `sid` on `path` (the path's other entries are kept). The grant persists;
@@ -404,6 +441,7 @@ pub fn grant(path: &Path, sid: &ContainerSid, access: Access) -> Result<(), Sand
         Access::ReadWriteTree => {
             (FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD, SUB_CONTAINERS_AND_OBJECTS_INHERIT)
         }
+        Access::OnlyReadTree => (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, SUB_CONTAINERS_AND_OBJECTS_INHERIT),
     };
     let name = wide(path.as_os_str());
     let mut old: *mut ACL = std::ptr::null_mut();
@@ -436,7 +474,11 @@ pub fn grant(path: &Path, sid: &ContainerSid, access: Access) -> Result<(), Sand
             ptstrName: sid.as_psid() as *mut u16,
         },
     };
-    let mut eas = Vec::with_capacity(1);
+    // Every allow entry of the SID's removed first, where it is to have only what is granted here.
+    let mut eas = Vec::with_capacity(2);
+    if access == Access::OnlyReadTree {
+        eas.push(entry(windows_sys::Win32::Security::Authorization::REVOKE_ACCESS, 0, NO_INHERITANCE));
+    }
     eas.push(entry(GRANT_ACCESS, mask, inherit));
     let mut new: *mut ACL = std::ptr::null_mut();
     // SAFETY: plain FFI; `new` is LocalFree'd below.

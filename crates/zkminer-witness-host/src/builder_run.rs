@@ -3,7 +3,7 @@
 //! most 1 MiB and counted against `maxWitnessBytes`, then the outcome classified (§16).
 //!
 //! On Windows the runner runs in `Role::BuilderRunner`'s sandbox (`zkminer-witness-winsandbox`: an
-//! AppContainer with no capabilities, a job object holding its memory cap, one process, a low CPU
+//! AppContainer of its own holding only its role's capability (no network), a job object holding its memory cap, one process, a low CPU
 //! weight, and the process mitigations) instead of a cgroup with Landlock and seccomp. Its channels
 //! are inherited handles named first on its argv (`--handles W,SUMMARY,BROKER,MODULE,CONTEXT,LOG`):
 //! pipes for `W`, the summary and the log ([`crate::winio::pipe`]), the job pipe for the broker, and
@@ -578,7 +578,12 @@ pub async fn run_builder_abortable<S: WitnessSink>(
     #[cfg(windows)]
     let context = crate::winio::readonly_temp("builder-context", run.context)?;
     let (runner_end, broker_end) = job_socketpair()?;
-    broker.register_job(registration, broker_end).await.map_err(|e| anyhow::anyhow!("register_job: {e}"))?;
+    if let Err(e) = broker.register_job(registration, broker_end).await {
+        // A call that timed out may still be registered by a slow broker: ended (an unknown job is
+        // refused harmlessly).
+        let _ = broker.end_job(run.job_key).await;
+        return Err(anyhow::anyhow!("register_job: {e}"));
+    }
     let spawner = spawner.clone();
     // Absolute: the sandbox launcher starts the runner in `/`.
     let binary = std::path::absolute(run.binary).unwrap_or_else(|_| run.binary.to_path_buf());

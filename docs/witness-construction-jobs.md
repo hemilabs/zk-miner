@@ -1082,7 +1082,8 @@ it. The named pipes take only SYSTEM and the miner's user, at Medium (the defaul
 connect first and fail the pair), and the module and context files live in a directory labelled
 no-read-up. The folder Windows gives each AppContainer (`%LOCALAPPDATA%\Packages\<profile>\AC`,
 writable to it) is its process's alone and is deleted with it, so nothing one job's process leaves
-there reaches another's.
+there reaches another's; the miner leaves it read-only to the process before it starts, so code that
+broke out of its executor cannot fill the disk from it either (the self-test checks it).
 The retention store's `.lock` is labelled no-read-up too, so no Low process can hold it while the
 miner does not. The loader also searches System32 first for every image (a known system DLL is never
 taken from beside a sandboxed binary); a DLL found only beside it is refused before the spawn, by
@@ -1154,8 +1155,8 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
   loopback (and nothing reached the test's loopback listener), no read of a user file, no write to a
   user directory, no child process, a 512 MiB commit refused and the memory limit reported, a clean
   exit, a thread started after its lock-down that names no user or package SID, its default DACL
-  narrowed, and an AppContainer of its own holding its role's capability: 14 checks in 3 roles, 42
-  in all. Then the broker's self-test, as on Linux. It runs at
+  narrowed, an AppContainer of its own holding its role's capability, and no write to that
+  AppContainer's folder: 15 checks in 3 roles, 45 in all. Then the broker's self-test, as on Linux. It runs at
   startup and hourly, like §10.3's, and any failure keeps or switches serving off
   (`PAGE: WITNESS-DISABLED`). `zkminer witness self-test` runs both by hand, and `zkminer doctor`
   runs the sandbox part (its "witness sandbox" line fails only when `[witness] enabled` is set).
@@ -1921,6 +1922,7 @@ Witness serving stays disabled in code until the steps of its phase are in place
 | Builder transient (an operator-side fetch failure, or the wall clock expiring while a fetch waited on the operator side; not an unanswerable request) | one jittered retry on other endpoints, then permanent; never counted against the caller |
 | Builder source-lagging (a fetch the job's source answered as lacking the block or state, or naming a block above its head, with fewer than two independent endpoints of that chain agreeing, the one that did behind the chain's head or unreadable, and the block within the pruning horizon, §9.2; then a non-zero return or a trap — never fuel, memory or the wall clock) | retried with backoff (6 attempts, about 16 minutes), then permanent; never counted against the caller |
 | Guest failure or binding mismatch | one jittered rebuild on other endpoints (a stale node can cause it), then permanent |
+| Counting | each reason's attempts are its own: a verdict of another reason starts the count over, and a deferral or a host-change verdict leaves it as it is. Across reasons, a job's failed simulations (guest failure, binding mismatch, builder transient, source-lagging) end it at 7, a final verdict that blames no caller, and its backoff verdicts end it at 12, their wait doubling with all of them |
 | Journals differ across po2 | permanent |
 | The guest calls `sys_rand` past its runtime's own draw (`GuestUsesSysRand`, §5.4) | permanent; counted against the caller |
 | Operator-side (endpoint errors, 429s, operator budget exhaustion, artifact endpoint errors) | never counted against the caller; retried |

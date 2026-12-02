@@ -87,9 +87,6 @@ pub(crate) struct VerdictPlan {
     pub final_verdict: bool,
 }
 
-/// The verdict to persist for `reason`, after `prior_attempts` earlier skips of the job recorded in
-/// the store (an expired verdict still carries its count). `jitter` is a uniform draw in `[0, 1)`
-/// for the one jittered retry. While a verdict holds, the job is neither simulated nor claimed.
 /// Whether `reason` judges nothing of the job (a deferral, or a refusal that holds until this host
 /// changes): it takes no attempt and carries the count through unchanged.
 fn counts_nothing(reason: SkipReason) -> bool {
@@ -174,6 +171,9 @@ pub(crate) fn plan_with(reason: SkipReason, carry: Carry, jitter: f64) -> Verdic
     plan
 }
 
+/// The verdict to persist for `reason`, after `prior_attempts` earlier skips of the job recorded in
+/// the store (an expired verdict still carries its count). `jitter` is a uniform draw in `[0, 1)`
+/// for the one jittered retry. While a verdict holds, the job is neither simulated nor claimed.
 pub(crate) fn verdict_plan(reason: SkipReason, prior_attempts: u8, jitter: f64) -> VerdictPlan {
     // A deferral is no judgement of the job and takes no attempt: the backoff reasons end at a
     // number of attempts (a job waiting minutes for collateral room, looked at every 10 s,

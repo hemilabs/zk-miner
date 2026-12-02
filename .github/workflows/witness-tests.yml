@@ -118,7 +118,7 @@ jobs:
         run: cargo test --locked -p zkminer-witness-broker --lib --test hemi_code_batches --test windows_sandboxed -- --skip a_handed_socket_reaches_a_public_https_endpoint
       - name: "Witness host: the miner's side of the sandbox (temp files, pipes, grants)"
         run: cargo test --locked -p zkminer-witness-host --lib
-      - name: "Witness sandbox: self-test (42 checks), process and thread lock-down, import check"
+      - name: "Witness sandbox: self-test (45 checks), process and thread lock-down, import check"
         run: cargo test --locked -p zkminer-witness-winsandbox
       - name: "Thread lock-down: the hook and the periodic pass"
         run: cargo test --locked -p zkminer-prover-protocol --test threads_windows

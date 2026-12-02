@@ -278,7 +278,7 @@ impl BrokerProcess {
 }
 
 /// Windows: the broker runs in `Role::Broker`'s sandbox (`zkminer-witness-winsandbox`: an
-/// AppContainer with no capabilities, so no network and only the paths granted to its SID; a job
+/// AppContainer of its own holding only its role's capability (no network), so no network and only the paths granted to its SID; a job
 /// object holding `memory_bytes` as its committed-memory cap; the process mitigations). Its control
 /// and connector channels are the far ends of two duplex pipes ([`zkminer_witness_broker::winpipe`])
 /// named first on its argv (`--handles <control>,<connector>`); the miner keeps the near ends, with

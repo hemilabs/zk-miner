@@ -1411,6 +1411,11 @@ impl WitnessRuntime {
     fn offer(self: &Arc<Self>, job: &TrackedJob, descriptor_hash: B256, claim_predicate_jobs: bool) -> Route {
         let jid = job.info.job_id;
         let unserved = |wait| Route::WitnessUnserved { wait };
+        // Not served for good (not admitted, serving off, bound jobs off): room it reserved goes.
+        // A hold of the operator's keeps it (below).
+        if !self.keeps_room(job.info.caller, claim_predicate_jobs) {
+            run::collateral::unreserve(jid);
+        }
         if !caller_admitted(&self.witness.callers, job.info.caller) {
             if self.notice(jid, "not-admitted") {
                 tracing::info!(
@@ -1439,9 +1444,10 @@ impl WitnessRuntime {
             }
             return unserved(UNSERVED_SET_ASIDE);
         }
-        // A job waiting for collateral room keeps it while a verdict of the moment holds it back (no
-        // card, the signer, an endpoint): only a look at it renews it, and it is looked at here on
-        // every pass (`MAX_RESERVATION_HOLD` bounds it; a judgement of the job takes it back).
+        // A job waiting for collateral room keeps it while a deferral holds it back (no card, the
+        // signer): the brain renews it every tick while this host still means to claim the job
+        // (`keeps_room`; `MAX_RESERVATION_HOLD` bounds it; a judgement of the job takes it back), and
+        // a look at it here renews it too.
         run::collateral::renew(jid);
         let now = now_unix();
         if let Some(until) = lock(&self.verdict_until).get(&jid).copied().filter(|t| *t > now) {
@@ -1728,9 +1734,8 @@ impl WitnessRuntime {
         // A job judged otherwise no longer waits for room: its reservation goes. One held back by
         // this host for the moment (no card free, the signer busy) keeps it: dropping it there gave
         // the room away just as the locks in it had settled. It is looked at again in
-        // CAP_WAIT_RETRY_SECS, as a job waiting for room is: the pass that looks renews the
-        // reservation, which a set-aside job of a minute would let lapse (it lapses on its own if
-        // the job is not looked at again).
+        // CAP_WAIT_RETRY_SECS, as a job waiting for room is; meanwhile the brain renews it every
+        // tick while the job is open and served (`keeps_room`).
         if !keeps_reservation(reason) {
             run::collateral::unreserve(jid);
         }
@@ -1799,7 +1804,11 @@ impl WitnessRuntime {
                 Err(e) => tracing::warn!("witness job {}: verdict not persisted: {e:#}", short(jid)),
             }
         }
-        let blamed = lock(&self.blame).note_verdict(caller, reason, &plan);
+        // A final verdict the job's failed simulations of several reasons forced (not this reason's
+        // own budget) blames no caller: a stale node can be behind every one of them. Finality does
+        // not depend on the jitter.
+        let forced = plan.final_verdict && !verdict_plan(reason, carry.prior, 0.0).final_verdict;
+        let blamed = if forced { None } else { lock(&self.blame).note_verdict(caller, reason, &plan) };
         tracing::info!(
             "witness job {}: skipped — {reason:?} (attempt {}, {}){}: {}",
             short(jid),
@@ -2884,6 +2893,16 @@ impl WitnessRuntime {
     }
 
     /// The caller's post-lock failures as last read here (`None` when not read yet).
+    /// Whether this host still means to claim a witness job of `caller` (so its reserved room is
+    /// kept): the caller is admitted, under the post-lock failure limit, and serving is on. A hold of
+    /// the operator's (claims held, paused) keeps it: that is for the moment.
+    pub(crate) fn keeps_room(&self, caller: Address, claim_predicate_jobs: bool) -> bool {
+        claim_predicate_jobs
+            && caller_admitted(&self.witness.callers, caller)
+            && self.serving_enabled()
+            && self.caller_post_lock_failures(caller).is_none_or(|n| n < POST_LOCK_CALLER_LIMIT)
+    }
+
     fn caller_post_lock_failures(&self, caller: Address) -> Option<u8> {
         let now = now_unix();
         lock(&self.post_lock_callers).get(&caller).map(|(n, t)| tally_count(*n, *t, now))

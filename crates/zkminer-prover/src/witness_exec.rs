@@ -18,7 +18,7 @@
 //!
 //! # Windows
 //! The same worker and protocol, in the execute worker's sandbox from
-//! `zkminer-witness-winsandbox` (`Role::ExecuteWorker`: an AppContainer with no capabilities, a job
+//! `zkminer-witness-winsandbox` (`Role::ExecuteWorker`: an AppContainer of its own holding only its role's capability (no network), a job
 //! object with [`ExecSpec`]'s committed-memory cap, CPU weight and a one-process limit, the process
 //! mitigations), created suspended inside all of it. The request, the response and `W` are inherited
 //! handles named on the worker's argv

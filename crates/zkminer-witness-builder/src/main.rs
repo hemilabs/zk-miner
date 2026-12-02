@@ -34,7 +34,7 @@ fn main() {
     std::process::exit(main_with_fds(&args, fds, process_start));
 }
 
-/// On Windows the sandbox (an AppContainer with no capabilities, a job object and process
+/// On Windows the sandbox (an AppContainer of its own holding only its role's capability (no network), a job object and process
 /// mitigations) is applied by the miner when it creates this process, before its first instruction:
 /// there is nothing to restrict here, but the runner refuses to run a builder outside it, as the
 /// broker does: a runner started any other way would give a requester's module the user's files
