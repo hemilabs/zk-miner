@@ -265,3 +265,229 @@ were then killed by the script, and no process of that HOME was left.
   build of the worker and CLI. The SP1 kit test runs install.sh in each of its cases 5a-5k and 6.
 - **One check ran without the scratch HOME first.** It was `bash -n packaging/macos/install.sh`, a
   syntax check that executes nothing. Every later command checked the scratch HOME first.
+
+## Verify
+
+`sp1-metal-int` at `5e57bdef` (the KS1E merge `bc25f45e` plus the review-note comment fix). Every
+run was on the M5 Max (36 GiB) on 2026-12-02, 11:08-11:55 MST (log stamps 18:08-18:55Z).
+- **Scratch HOMEs only.** Every zkminer, install.sh, worker, smoke and kit test ran with a scratch
+  `HOME`, under `env -i` (`verify/tools/clean.sh`, which refuses any HOME outside `verify/homes/`).
+- **No chain, no download.** Every config had `rpc_url = "http://127.0.0.1:9"` before its first
+  command. The Groth16 artifacts were symlinked from the real `~/.sp1/circuits` and
+  `~/.risc0/extensions`.
+- **Not changed:** the SP1 fork (`78880d565`) and `.github/workflows` (the TEMPORARY CI skip lines are
+  as they were). This section is the only change. Nothing was pushed.
+
+Scratch: `scratch/sp1/W8pre/KIT-KS1E/` (`tools/`, `logs/`, `build-record/`, `binaries.sha256`,
+`dist/`) and `scratch/sp1/W8pre/KS1E/verify/` (`tools/`, `src/sleeper.c`, `logs/<case>/`).
+
+**Result: every check passed.**
+- The kit builds and passes every kit check, the kit test included (83 of 83).
+- The SP1 server is byte-identical to KIT-KS1D's.
+- install.sh's three new behaviours act as written.
+- **The orphan reaper works on a real orphan.** An old KIT-FINAL worker and its 16.45 GiB server,
+  orphaned by a SIGKILL mid-proof, were ended 0.1 s after the new zkminer started and before any
+  worker started. Decoys from another path were spared by zkminer. RISC Zero never ran beside the
+  orphan's memory.
+- The smoke names the SP1 setting: `2^28` for all 10 proofs in all three runs.
+- The numbers are KS1D's: SP1 zkop-mix 11.31-11.34 s, RISC Zero zkop-mix 68.00 s, 3.47 MzkOP/s.
+
+### 1. The kit
+
+| Item | Value |
+|---|---|
+| Kit | `KIT-KS1E/dist/zkminer-0.1.0-macos-arm64.tar.gz`, 172,166,862 B, sha256 **`3c24f92ed59d5cd069d1e21b9d020a902969d5f6dd34b011f68c41a019bd1023`** (`dist/SHA256SUMS`) |
+| zk-miner | `sp1-metal-int` `5e57bdefe9491d3182e057a3bab31b300a2f37fd`, clean detached worktree `zk-miner-wt-sp1-KS1EV` (BUILDINFO `commit_dirty=no`) |
+| SP1 | local `deps/sp1-metal` `78880d56519550014a894637dbcda5febaa46c93` (`sp1_rev_dirty=no`, `sp1_src=local`) |
+| BUILDINFO | `KIT-KS1E/logs/BUILDINFO`, `sp1_metal_default=m5max-36gb` |
+
+| Binary | sha256 (this kit) | KIT-KS1D |
+|---|---|---|
+| `zkminer` | `7194cf1992ae218ff5d6bd713679fd269ff745c93b6bdca407d7a2be7d2f0768` | `91c82338…` (the reaper and install-time code changed) |
+| `zkminer-prove-risc0-metal` | `b6ae6e68bee7373a5031e64ab4431977cf3e54c7ad59ba41eecff4ed2da4ee2b` | `0a064fe1…` (see below) |
+| `zkminer-prove-sp1` | `b5d5c7742667114db9d47aa7f4d7716bfa99cf4f424d7b36068a8eaa7d055c86` | **identical** |
+| `sp1-gpu-server` (`sp1-gpu-server-metal`) | `8da07cc4b7e8fe985c3c3b5baf7f6a810330a62f1050b249b128994eece2c315`, 88,660,288 B | **identical** |
+
+- **The server is byte-identical to KIT-KS1D's,** as expected: its source did not change, and the
+  target was fresh (`sp1-server-build.json`: 807 units compiled, 0 fresh). The rustc environment
+  again had `GOFLAGS=-trimpath` and `ZERO_AR_DATE=1`.
+- **The SP1 worker is also identical.** Its crate did not change.
+- **The RISC Zero worker differs.** Its source did not change between `8d689c96` and `5e57bdef` (the
+  diff touches only `zkminer-prover`, install.sh, the smoke, the kit test and docs). It embeds paths
+  of its build directory (for example `…/zk-miner-wt-sp1-KS1EV/target/release/build/risc0-circuit-rv32im-sys-…`),
+  and KS1D built it in `…-KS1DV`. That this is the only cause was not checked.
+
+**How it was built.** Exactly as KIT-KS1D was built. KIT-KS1D's tools were copied to
+`KIT-KS1E/tools/`, and only the paths were changed: the kit dir, the build worktree and the build
+`HOME` (`KS1E/verify/kit/buildhome`, with its `zkminer` symlink).
+1. `git worktree add --detach … 5e57bdef`.
+2. `cp -c -R` of the integration worktree's `target/{sp1,riscv-guest,sp1-native-bins}`, with no
+   `sp1-server`.
+3. `tools/run-build.sh tools/build.sh build-1 ASSEMBLE_BUILD_ONLY=1 ASSEMBLE_ENV_OUT=…`, with
+   `MIN_FREE_GIB=40` and `tools/drop-guests.sh`. It was one cargo run, 18:08-18:16Z, and the
+   lowest free disk was 41 GiB.
+4. The server's `deps/`, `build/`, `.fingerprint/`, `incremental/` and `examples/` were deleted.
+5. `tools/run-build.sh tools/build.sh package-1 ASSEMBLE_SKIP_BUILD=1`.
+
+**Kit checks** (`KIT-KS1E/logs/`):
+
+| Check | Result |
+|---|---|
+| `shasum -a 256 -c SHA256SUMS` | OK |
+| `check-macos-release.sh <tarball>` | rc 0: "a self-contained arm64 kit for macOS 26.0 and later (minos 26.0, Metal libraries for 26.0)" |
+| `check-macos-kit.py --version 0.1.0 --commit 5e57bdef…` | rc 0: 14 files, 4 programs, all arm64, minos 26.0, signed |
+| the same with `--require-sp1-pin 78880d565…` | rc 1, as designed (`sp1_src=local`) |
+| `test-macos-kit-sp1.sh <kit> <its server> <its worker>` (`gpu-run --light`, scratch HOME, TMPDIR in scratch) | **83 passed, 0 failed, none skipped** (`test-macos-kit-sp1.log`). The same count as KS1E's own run with KIT-KS1D |
+
+### 2. install.sh (`verify/tools/case-inst.sh`, `logs/{fresh,lsof,badcfg}/`)
+
+Each case started from a brand-new, empty HOME. The kit was "downloaded" with a quarantine mark,
+then checked with `shasum -c` and unpacked. Every installed file matched the kit's `SHA256SUMS` and
+had no quarantine mark.
+
+| Case | Set up | Result |
+|---|---|---|
+| **fresh** | nothing installed before | rc 0. "SP1 on Metal is installed and **ON by default on this Mac**: RISC Zero and SP1 jobs." then "zkminer sp1-metal status: SP1 on Metal is on by default: … this Mac's chip is Apple M5 Max, and this Mac has 36 GiB (at least 36 GiB) …". `sp1-metal status`: `state=on source=default default=on` |
+| **lsof fails, no `--force`** | install, then a running stand-in `zkminer-prove-sp1` from another directory (`verify/standin/`, a `cc`-built sleeper: a copy of `/bin/sleep` run from another path is SIGKILLed by macOS). `ZKMINER_INSTALL_LSOF` names a stub that exits 1 | **refused, rc 1**: "install.sh: zkminer is running from this install, or may be (lsof could not read the path of a process marked "path unknown"):", "`65186 path unknown (zkminer-prove-s)`", then "stop zkminer run … (--force: install anyway)". The 5 installed files kept their inodes and mtimes |
+| **lsof fails, `--force`** | the same | **rc 0**: "warning: zkminer is running from this install, or may be (…"path unknown") (--force: going on; …)" naming `65186`; the 5 files replaced (new inodes) and matching the kit; "installed and ON by default" |
+| control: the real lsof | the same stand-in still running | rc 0, no refusal and no warning: lsof reads its path, which is not this install's |
+| **config does not parse** (a) | `garbage = [` appended (line 60) | `zkminer sp1-metal status` and `zkminer run --headless` both exit 1 with the parse error. install.sh: rc 0, "SP1 on Metal is installed, but zkminer will not start until ~/.zkminer/config.toml is fixed: it does not parse (…)", "TOML parse error at line 60, column 13: invalid array; expected `]`", "Once it is fixed, SP1 on Metal will be ON by default on this Mac, unless the fixed config sets [prover] sp1_metal (true or false).", and the status command. **No ON/OFF headline**: none of "installed and ON/OFF", "could not say" or "by default on this Mac:" is in the output |
+| (b) wrong type | `sp1_metal = "yes"` under `[prover]` (line 31) | the same text with "TOML parse error at line 31, column 13: invalid type: string "yes", expected a boolean". With `ZKMINER_SP1_METAL=0` in the install's environment, one more line: "ZKMINER_SP1_METAL=0 in this shell's environment decides over both for a zkminer started from it." |
+| fixed again | the good config back | "installed and ON by default on this Mac" |
+
+The output also has the general line "SP1 on Metal is on by default on M5 Max Macs with 36 GB or
+more, and off on every other Mac." from before the install. That is the kit's rule, not a headline
+for this Mac. No `launchctl` call was made (the shim's log does not exist).
+
+### 3. The orphan reaper, live (`verify/tools/orphan-setup.sh`, `orphan-run.sh`, `logs/orphan/`)
+
+**How it ran.**
+- **Install.** KIT-FINAL (`16139117…`, whose worker does not end itself when zkminer dies) went into
+  a brand-new HOME, then `init`, the dead RPC and the Groth16 symlinks.
+- **One gpu-run.** All of the steps below ran in one exclusive `gpu-run --huge --no-budget`
+  (`GPU_RUN_SP1_CEILING=0`). `poll.py` recorded every process of this HOME and of the decoys every
+  0.25 s: pid, ppid, pgid, state and `phys_footprint`.
+- **Decoys.** A and B are copies of KIT-FINAL's `zkminer-prove-sp1` in `verify/decoy/a` and
+  `verify/decoy/b` (same sha256 as the installed worker). They were started with no argument,
+  leading their own process group, with a stdin that never reaches EOF (`decoy.py`). So they match
+  every rule of the reaper except the path.
+  - A ran under a live parent.
+  - B was orphaned at once (ppid 1).
+- **Kill.**
+  1. KIT-FINAL's `zkminer benchmark` started.
+  2. At t 304.3 s, its SP1 timed proof was under way: server 12.19 GiB and rising, no RISC Zero
+     worker over 1 GiB.
+  3. Decoy C was started: the sleeper named `sp1-gpu-server-metal`, in `verify/decoy/c`, orphaned.
+  4. `zkminer` was SIGKILLed (18:28:05.317Z).
+- **Install and restart.** At once, the new kit's `./install.sh --force`, then the new kit's
+  `zkminer benchmark` (sampled).
+
+**Timeline (UTC):**
+
+| Time | Event |
+|---|---|
+| 18:28:05.317 | SIGKILL of the old zkminer. Its SP1 worker 76582 now has ppid 1. Its server 76614 (ppid 76582, group 76582) holds 16.15 GiB and keeps proving (state R), up to **16.48 GiB**. Free + inactive is 11.4 GiB |
+| 18:28:06.1-09.0 | `./install.sh --force`, rc 0: "warning: zkminer is running from this install (--force: going on; …)" naming `76582 …/provers/zkminer-prove-sp1` and `76614 …/.sp1/bin/sp1-gpu-server-metal`. All 5 files replaced and matching the new kit |
+| 18:28:10.145 | the new `zkminer benchmark` starts, 4.87 s after the kill. The orphans are still there, still with the old files' inodes (lsof) |
+| 18:28:10.268 | zkminer: "ending orphaned zkminer-prove-sp1 pid 76582 (parent pid 1, process group 76582, …/.zkminer/provers/zkminer-prove-sp1): left by an earlier zkminer of this install, it would hold memory the new SP1 server needs", and the same for "sp1-gpu-server-metal pid 76614 (parent pid 76582, process group 76582, …/.sp1/bin/sp1-gpu-server-metal)" |
+| 18:28:10.298 | "ended orphaned zkminer-prove-sp1 pid 76582 with SIGTERM" and "ended orphaned sp1-gpu-server-metal pid 76614 with SIGTERM": **30 ms**, with no SIGKILL needed |
+| 18:28:10.413 | the first worker spawn ("Spawning worker risc0"), 115 ms after the orphans had ended |
+| 18:28:10.453 | the first poll without the orphans: free + inactive **27.0 GiB** (11.4 GiB before) |
+| 18:28:10.645 | the first sample with the new RISC Zero worker over 1 GiB (1.16 GiB, free + inactive 26.1 GiB) |
+| 18:28:10.908 | the new SP1 worker's own start-up reaper: "reaping orphaned sp1-gpu-server-metal pid 76926 (ppid 1) left by a worker that is gone" (decoy C; see below) |
+| 18:34:52 | the new benchmark ends, rc 0 |
+
+**The new benchmark** (rc 0, 402.5 s):
+- RISC Zero zkop-mix 68.15 s.
+- SP1 zkop-mix 11.32 s, sha256-chain 46.51 s, Groth16 14.16 s.
+- 3.47 MzkOP/s.
+- No overlap in 0 of 772 samples: RISC Zero was over 1 GiB from t 0.5 to 260.1 s, SP1 from 265.4 to
+  399.3 s.
+- Peaks: RISC Zero worker 13.45 GiB, SP1 group 21.12 GiB. Swap stayed at 0.21 GiB.
+
+**RISC Zero never ran beside the orphan's memory.** The orphaned server was last seen at 10.180 (the
+poll before the reaper), and the reaper ended it at 10.298. The new RISC Zero worker first passed
+1 GiB at 10.645.
+
+**Decoys.**
+- **A** (live parent) and **B** (orphaned, its own group leader, no argument) were alive at the end
+  of the benchmark. Neither zkminer nor the new SP1 worker logged anything about them. So zkminer's
+  rule spares a worker of the same name, same binary and same form when it runs from another path.
+- **C** (`sp1-gpu-server-metal` from another path, orphaned) was not touched by zkminer: no line of
+  its reaper names it. **It was ended 0.6 s later by the new SP1 worker's own start-up reaper**
+  (`macos_procs::reap_orphaned_servers`). That reaper predates KS1E and selects an orphaned server by
+  its name prefix (`sp1-gpu-server`) and user only, not by path. This is a finding about existing
+  code, not about KS1E. Any orphaned `sp1-gpu-server*` of this user is ended when an SP1 worker
+  starts, whatever its path: another install's, or another session's on a shared dev Mac. It was not
+  changed here.
+
+**Two more observations.**
+- **The path of a replaced binary.** For the orphaned worker and server, whose files `install.sh
+  --force` had replaced by rename about 1 s earlier, the reaper read the install path (the log names
+  `…/.zkminer/provers/zkminer-prove-sp1` and `…/.sp1/bin/sp1-gpu-server-metal`) and selected them.
+  This answers, for this case, the open question below ("a worker reparented while its file was
+  replaced").
+- **No progress line in the benchmark.** The progress line "Ended 2 orphaned SP1 process(es) an
+  earlier zkminer left" (`report_progress`) did not appear in `zkminer benchmark`'s output. Only the
+  WARN log lines did. The TUI's start-up display was not checked.
+
+### 4. `tools/macos-smoke.sh --sp1`: the setting per proof (`verify/tools/case-gpu.sh`, `logs/fresh/`)
+
+In the fresh HOME of item 2. Each run used an exclusive `gpu-run --huge --no-budget`
+(`GPU_RUN_SP1_CEILING=0`) and was sampled.
+
+| Run | Free + inactive at the smoke start | RISC Zero fibonacci | SP1 zkop-mix | SP1 sha256-chain | SP1 wall | The smoke's setting line | Server peak |
+|---|---|---|---|---|---|---|---|
+| idle | 32.4 GiB | STARK 0.27 s, Groth16 2.06 s | **11.33 s** | 46.73 s | 137 s | "SP1 setting: 2^28 for all 10 proofs (1 server start(s): chosen from the memory available now)" | 21.06 GiB |
+| right after stopping a benchmark early: SIGINT at t 11 s, during its RISC Zero part (worker 12.9 GiB) | 31.7 GiB | STARK 0.27 s, Groth16 1.58 s | **11.31 s** | 46.58 s | 137 s | the same | 21.14 GiB |
+| right after stopping a benchmark during its SP1 timed proof: SIGINT at t 267 s (server 16.18 GiB, free + inactive 13.95 GiB) | 31.8 GiB | STARK 0.26 s, Groth16 1.58 s | **11.34 s** | 46.05 s | 137 s | the same | 21.13 GiB |
+
+- **Each stopped benchmark was fully gone 2.3 s after the SIGINT** (11 polls of 0.2 s), and the
+  smoke started at once. rc 0 every time, with no memory wait and no refusal.
+- **The KS1D slow case did not come back.** In KS1D, run 1 (17.52 s zkop-mix, 23.6 GiB free + inactive
+  at its start) came after stopping a **KIT-FINAL** benchmark. Here the stopped benchmark was this
+  kit's. Its workers and server end within the SIGINT shutdown, so memory was back above 31 GiB
+  before the smoke started, and the server chose `2^28` both times.
+- So the smoke's setting line was seen only as `2^28` on this Mac. The per-proof form ("SP1 settings
+  per proof …") was checked by the kit test's 6i case only.
+
+### 5. `zkminer benchmark` once, idle (`logs/fresh/g-bench.*`)
+
+- rc 0, 409.6 s, free + inactive 32.1 GiB at the start.
+- **RISC Zero zkop-mix 68.00 s** (909.7 K c/s), Groth16 1.58 s.
+- **SP1 zkop-mix 11.32 s** (4.42 M c/s), sha256-chain 45.94 s, Groth16 13.65 s.
+- **3.47 MzkOP/s.**
+- No overlap in 0 of 785 samples: RISC Zero was over 1 GiB from t 0.5 to 266.6 s, SP1 from 272.9 to
+  406.0 s.
+- Peaks: RISC Zero worker 13.43 GiB, SP1 group 21.12 GiB, free + inactive low 10.05 GiB. Swap stayed
+  at 0.21 GiB.
+
+KS1D-VERIFY had 68.05 s, 11.34 s and 3.47 MzkOP/s.
+
+### Cleanup and disk
+
+- **Deleted:**
+  - the scratch HOMEs, after removing their Groth16 symlinks first (the real directories are intact,
+    and nothing in them is newer than the kit);
+  - the unpacked kits and the decoys;
+  - the build worktree `zk-miner-wt-sp1-KS1EV` (`git worktree remove`) with its target;
+  - the build and test HOMEs and their TMPDIRs;
+  - the sleeper binary.
+- **Kept:** `KIT-KS1E/` (tools, logs, build record, dist) and `KS1E/verify/` (tools, sleeper
+  source, logs). KIT-KS1D (`180b993f…`), KIT-FINAL (`16139117…`) and KIT-M5MAX (`abe119f0…`) were
+  re-hashed and are unchanged.
+- **Processes:** no zkminer, worker, server, decoy, poller, sampler, gpu-run or build helper of this
+  verify is left. Each script killed its own helpers, and a `pgrep` at the end found none.
+- **Sockets:** no `/tmp/sp1-gpu-server-metal-0.sock` is left. Only the Nov 24
+  `sp1-gpu-server-metal-2.sock` is there, which is not from this work.
+- **Real HOME:** the real `~/.zkminer` was only `stat`ed. The directory's mtime is 2026-12-01 13:32,
+  and its files have mtimes from Nov 10-25.
+- **memguard** was running and took no action (its last entry is from 2026-12-01).
+- **Disk:** 49 GiB free at the start and at the end. It dipped to **38 GiB for a short time** during
+  the kit test, whose temporary kits (about 4.5 GB) were on disk while the build worktree's targets
+  still were. That is below the 40 GiB rule. The build's `target/release` (3.6 GB) had been deleted
+  just before. The dip was not watched live: a 10 s poll found it. It was back to 47 GiB when the
+  test ended. KS1D-VERIFY had the same dip (38 GiB) for the same reason.
+- **One syntax check without the scratch HOME.** The first `bash -n` of this verify's own harness
+  (`case-inst.sh`, not a kit script) ran before the scratch HOME was exported. It executes nothing.
+  Every later command, syntax checks included, ran with the scratch HOME checked first.
