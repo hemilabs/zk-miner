@@ -296,13 +296,13 @@ impl ArtifactFile {
         self.inner.section.get().map(|s| s.len)
     }
 
-    /// A new read-only handle (`FILE_MAP_READ`) to the sealed section, for a receiver.
+    /// A new read-only handle (`FILE_MAP_READ`, and `SECTION_QUERY` so the receiver can check what it is) to the sealed section, for a receiver.
     pub fn share(&self) -> io::Result<OwnedHandle> {
         let s = self.inner.section.get().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not sealed"))?;
         let mut out: HANDLE = std::ptr::null_mut();
         // SAFETY: plain FFI within this process.
         let ok = unsafe {
-            DuplicateHandle(GetCurrentProcess(), s.handle.as_raw_handle() as HANDLE, GetCurrentProcess(), &mut out, FILE_MAP_READ, 0, 0)
+            DuplicateHandle(GetCurrentProcess(), s.handle.as_raw_handle() as HANDLE, GetCurrentProcess(), &mut out, FILE_MAP_READ | SECTION_QUERY, 0, 0)
         };
         if ok == 0 {
             return Err(io::Error::last_os_error());
@@ -403,7 +403,8 @@ pub fn pull_artifact(mut remote: RemoteHandle, len: u64) -> io::Result<Vec<u8>> 
             value as usize as HANDLE,
             GetCurrentProcess(),
             &mut out,
-            FILE_MAP_READ,
+            // Read to map it; query to check what kind of section it is before mapping.
+            FILE_MAP_READ | SECTION_QUERY,
             0,
             DUPLICATE_CLOSE_SOURCE,
         )
@@ -419,7 +420,49 @@ pub fn pull_artifact(mut remote: RemoteHandle, len: u64) -> io::Result<Vec<u8>> 
     if !is_section(section.as_raw_handle())? {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the broker named a handle that is not a section"));
     }
+    // Only a section whose pages are all there to read: one the broker reserved without committing
+    // (no cost to it) faults the copy below on its first page and ends the miner; an image is not an
+    // artifact; one shorter than `len` would not map.
+    let (attributes, size) = section_basics(section.as_raw_handle())?;
+    if attributes & (SEC_RESERVE | SEC_IMAGE) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the broker's section is not a committed one (attributes {attributes:#x})"),
+        ));
+    }
+    // Shorter than announced: a failed pull, as before (the mapping would refuse it).
+    if size < len {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("a section of {size} bytes, {len} announced")));
+    }
     copy_section(section.as_raw_handle(), len)
+}
+
+const SECTION_QUERY: u32 = 0x0001;
+const SEC_IMAGE: u32 = 0x0100_0000;
+const SEC_RESERVE: u32 = 0x0400_0000;
+
+/// A section's allocation attributes (`SEC_*`) and size (`NtQuerySection`, SectionBasicInformation).
+pub fn section_basics(h: RawHandle) -> io::Result<(u32, u64)> {
+    #[repr(C)]
+    struct SectionBasicInformation {
+        base_address: *mut core::ffi::c_void,
+        allocation_attributes: u32,
+        maximum_size: i64,
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQuerySection(handle: HANDLE, class: i32, info: *mut core::ffi::c_void, len: usize, returned: *mut usize) -> i32;
+    }
+    let mut info = SectionBasicInformation { base_address: std::ptr::null_mut(), allocation_attributes: 0, maximum_size: 0 };
+    let mut returned = 0usize;
+    // SAFETY: plain FFI with a structure of the size passed.
+    let status = unsafe {
+        NtQuerySection(h as HANDLE, 0, (&mut info as *mut SectionBasicInformation).cast(), std::mem::size_of::<SectionBasicInformation>(), &mut returned)
+    };
+    if status < 0 {
+        return Err(io::Error::other(format!("NtQuerySection: NTSTATUS {status:#x}")));
+    }
+    Ok((info.allocation_attributes, u64::try_from(info.maximum_size).unwrap_or(0)))
 }
 
 /// Whether `h` is a section (a file mapping), by its object type's name.
@@ -598,6 +641,32 @@ mod tests {
         seal(&e).unwrap();
         let value = e.share().unwrap().into_raw_handle() as usize as u64;
         assert_eq!(pull_artifact(RemoteHandle::new(peer, value), 0).unwrap(), Vec::<u8>::new());
+    }
+
+    /// A section the broker reserved without committing (its pages fault when read) is refused
+    /// before it is mapped; the broker's own sealed section is a committed one.
+    #[test]
+    fn a_reserved_only_section_is_refused() {
+        let s = memfd(c"c").unwrap();
+        (&s).write_all(b"committed").unwrap();
+        seal(&s).unwrap();
+        let (attrs, size) = section_basics(s.share().unwrap().as_raw_handle()).unwrap();
+        assert_eq!(attrs & (SEC_RESERVE | SEC_IMAGE), 0, "{attrs:#x}");
+        assert!(size >= 9);
+        // 64 MiB reserved, nothing committed.
+        // SAFETY: plain FFI; the handle is owned at once.
+        let h = unsafe {
+            CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_RESERVE, 0, 64 << 20, std::ptr::null())
+        };
+        assert!(!h.is_null());
+        // SAFETY: just created.
+        let reserved = unsafe { OwnedHandle::from_raw_handle(h as RawHandle) };
+        let (attrs, _) = section_basics(reserved.as_raw_handle()).unwrap();
+        assert_ne!(attrs & SEC_RESERVE, 0, "{attrs:#x}");
+        let peer = BrokerPeer::current().unwrap();
+        let value = reserved.into_raw_handle() as usize as u64;
+        let e = pull_artifact(RemoteHandle::new(peer, value), 1 << 20).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
     }
 
     /// The broker names the handle the miner pulls: one that is not a section (a pipe end here) is

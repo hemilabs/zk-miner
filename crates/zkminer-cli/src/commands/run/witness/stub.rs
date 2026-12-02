@@ -80,6 +80,10 @@ impl WitnessRuntime {
         false
     }
 
+    pub(crate) fn drives_lock(&self, _job_id: B256) -> bool {
+        false
+    }
+
     pub(crate) fn note_cards(&self, _inline_needing: usize, _max_concurrent: usize, _busy: Vec<String>) {}
 
     pub(crate) fn note_proving_timeout(&self, _timeout: Duration) {}

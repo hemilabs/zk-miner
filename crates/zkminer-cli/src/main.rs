@@ -192,8 +192,9 @@ enum Commands {
     ///
     /// With --descriptor, simulate a witness-construction job that is not on chain through the
     /// miner's own pre-claim pipeline (sandboxed builder and execute, binding check) and print one
-    /// JSON report; --adversarial then attacks its witness and host inputs. Needs a delegated cgroup:
-    /// run it under `systemd-run --user --scope -p Delegate=yes`.
+    /// JSON report; --adversarial then attacks its witness and host inputs. Linux: needs a delegated
+    /// cgroup (run it under `systemd-run --user --scope -p Delegate=yes`). Windows: nothing to set up
+    /// (the AppContainer sandbox).
     Simulate {
         /// A job to measure (repeatable).
         #[arg(long = "job", value_name = "JOB_ID")]
@@ -367,7 +368,7 @@ enum WitnessCommand {
         /// The store directory (default: `[retention] dir`). On its own filesystem, never tmpfs.
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
-        /// Refuse a directory that is not a mount point.
+        /// Refuse a directory that is not a mount point (on Windows, the root of a volume).
         #[arg(long)]
         require_dedicated_mount: bool,
         /// Accept a filesystem other than ext4, xfs, btrfs, zfs or f2fs (never tmpfs); on Windows,

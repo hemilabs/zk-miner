@@ -50,7 +50,8 @@ default-members = [
 ]
 exclude = [
     "crates/zkminer-prover/guests",
-    # risc0 guests, each its own workspace and lockfile (built by reference/proxy-slots/methods).
+    # risc0 guests, each its own workspace and lockfile (built by reference/proxy-slots/methods; the
+    # tx-inclusion guest, built by reference/tx-inclusion/methods, declares its own workspace).
     "reference/proxy-slots/guest",
     "reference/proxy-slots/lint-control",
     "reference/proxy-slots/hostdep",

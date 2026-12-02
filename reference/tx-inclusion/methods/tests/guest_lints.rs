@@ -5,8 +5,9 @@
 //! 1. **The built ELF**: no call to the host-input syscalls or `env::exit`, an `ecall` only in the
 //!    platform's wrappers and risc0's keccak batcher, the syscall name strings referenced only by
 //!    their wrappers, no default-seeded hash map linked.
-//! 2. **The sources** it links from this repository (the guest, the statement, the prelude): no
-//!    banned name outside comments, strings and test modules.
+//! 2. **The sources** of the guest, the statement and the prelude (the statement's builder-only
+//!    modules too, though the guest does not link them): no banned name outside comments, strings
+//!    and test modules.
 //!
 //! The third, clippy with `guest/clippy.toml`, is `../check-guest-lints.sh` (the risc0 toolchain's
 //! clippy). The ELF is the one risc0-build made (`TX_INCLUSION_ELF`), or the file

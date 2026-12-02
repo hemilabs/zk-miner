@@ -437,6 +437,11 @@ struct Registry {
     next_seq: u64,
     /// Jobs that held room for [`MAX_RESERVATION_HOLD`], and until when they may not reserve again.
     cooling: HashMap<B256, Instant>,
+    /// Each job's current stretch of reservations: its place in line, when it began, and until when
+    /// its last reservation ran. Kept for [`RESERVATION_TTL`] past that, so a reservation that lapsed
+    /// for a moment (a retry queued behind other simulations) resumes its place and its stretch
+    /// rather than starting a new one (which would also reset [`MAX_RESERVATION_HOLD`]).
+    stretch: HashMap<B256, (u64, Instant, Instant)>,
 }
 
 /// Room kept for a job that waits to claim: what its claim would lock, its place in line, and when
@@ -523,6 +528,7 @@ pub(crate) fn admit(jid: B256, job: Exposure, caps: Caps) -> CapVerdict {
         if v == CapVerdict::Admit {
             r.held.insert(jid, job);
             r.reserved.remove(&jid);
+            r.stretch.remove(&jid);
         }
         v
     })
@@ -541,11 +547,12 @@ fn reserve_at(jid: B256, job: Exposure, now: Instant) -> bool {
     with_registry(|r| {
         r.reserved.retain(|_, v| v.until > now);
         r.cooling.retain(|_, until| *until > now);
+        r.stretch.retain(|_, (_, _, last)| *last + RESERVATION_TTL > now);
         if r.cooling.contains_key(&jid) {
             return false;
         }
-        let (seq, since) = match r.reserved.get(&jid) {
-            Some(v) => (v.seq, v.since),
+        let (seq, since) = match r.stretch.get(&jid) {
+            Some((seq, since, _)) => (*seq, *since),
             None => {
                 r.next_seq += 1;
                 (r.next_seq, now)
@@ -553,10 +560,13 @@ fn reserve_at(jid: B256, job: Exposure, now: Instant) -> bool {
         };
         if now.duration_since(since) >= MAX_RESERVATION_HOLD {
             r.reserved.remove(&jid);
+            r.stretch.remove(&jid);
             r.cooling.insert(jid, now + RESERVATION_COOL_OFF);
             return false;
         }
-        r.reserved.insert(jid, Reservation { exposure: job, seq, until: now + RESERVATION_TTL, since });
+        let until = now + RESERVATION_TTL;
+        r.reserved.insert(jid, Reservation { exposure: job, seq, until, since });
+        r.stretch.insert(jid, (seq, since, until));
         true
     })
 }
@@ -564,16 +574,26 @@ fn reserve_at(jid: B256, job: Exposure, now: Instant) -> bool {
 /// Keeps `jid`'s reservation, if it holds one, for another [`RESERVATION_TTL`]: the job still waits
 /// though nothing could look at it now (no card free for it to be simulated or claimed on).
 pub(crate) fn renew(jid: B256) {
-    let held = with_registry(|r| r.reserved.get(&jid).filter(|v| v.until > Instant::now()).map(|v| v.exposure));
-    if let Some(job) = held {
-        reserve(jid, job);
-    }
+    let now = Instant::now();
+    with_registry(|r| {
+        let Some(v) = r.reserved.get_mut(&jid).filter(|v| v.until > now) else { return };
+        if now.duration_since(v.since) >= MAX_RESERVATION_HOLD {
+            // Its stretch is over: the next `reserve` starts the cool-off.
+            return;
+        }
+        v.until = now + RESERVATION_TTL;
+        let until = v.until;
+        if let Some(s) = r.stretch.get_mut(&jid) {
+            s.2 = until;
+        }
+    });
 }
 
 /// `jid` no longer waits for room (it was claimed, set aside, or is no longer served here).
 pub(crate) fn unreserve(jid: B256) {
     with_registry(|r| {
         r.reserved.remove(&jid);
+        r.stretch.remove(&jid);
     });
 }
 
@@ -1517,6 +1537,61 @@ mod tests {
         // Then a new stretch, at the back of the line.
         assert!(reserve_at(witness, lock, cool + RESERVATION_COOL_OFF));
         with_registry(|r| r.cooling.clear());
+    }
+
+    /// A reservation that lapsed for a moment (a retry queued past its lifetime) resumes its place in
+    /// line and its stretch, so the hold limit still ends it; after a quiet spell longer than its
+    /// lifetime a reservation is a new one.
+    #[test]
+    fn a_brief_lapse_keeps_the_place_and_the_stretch() {
+        let _turn = registry_turn();
+        let (first, second) = (B256::repeat_byte(0xe5), B256::repeat_byte(0xe6));
+        let _cleared = Cleared::new(&[first, second]);
+        let lock = job(1, 7, FLOOR);
+        let start = Instant::now();
+        assert!(reserve_at(first, lock, start));
+        assert!(reserve_at(second, lock, start + Duration::from_secs(1)));
+        // `second` stays renewed; `first` lapses (renewed 70 s later, 10 s after its lifetime) and
+        // keeps its place ahead.
+        assert!(reserve_at(second, lock, start + Duration::from_secs(50)));
+        assert!(reserve_at(first, lock, start + Duration::from_secs(70)));
+        let seq = |j| with_registry(|r| r.reserved.get(&j).map(|v| v.seq));
+        assert!(seq(first) < seq(second));
+        // Renewed that way all along, it still reaches the hold limit.
+        let mut t = Duration::from_secs(70);
+        while t + Duration::from_secs(70) < MAX_RESERVATION_HOLD {
+            t += Duration::from_secs(70);
+            assert!(reserve_at(first, lock, start + t), "at {t:?}");
+        }
+        assert!(!reserve_at(first, lock, start + MAX_RESERVATION_HOLD));
+        with_registry(|r| r.cooling.clear());
+        // Quiet for longer than a lifetime past its last reservation: a new stretch, at the back.
+        let later = start + MAX_RESERVATION_HOLD + RESERVATION_TTL * 3;
+        assert!(reserve_at(second, lock, later));
+        assert!(reserve_at(first, lock, later + Duration::from_secs(1)));
+        assert!(seq(second) < seq(first));
+    }
+
+    /// `renew` extends a live reservation in one step, and never past the hold limit.
+    #[test]
+    fn renew_extends_only_a_live_reservation_within_its_stretch() {
+        let _turn = registry_turn();
+        let (witness, inline) = (B256::repeat_byte(0xe7), B256::repeat_byte(0xe8));
+        let _cleared = Cleared::new(&[witness, inline]);
+        let lock = job(1, 7, FLOOR);
+        renew(witness);
+        assert!(!is_reserved(witness), "renew makes no reservation");
+        assert!(reserve(witness, lock));
+        renew(witness);
+        assert!(is_reserved(witness));
+        // A stretch past its limit is not extended (set back in time to be there).
+        with_registry(|r| {
+            let v = r.reserved.get_mut(&witness).unwrap();
+            v.since -= MAX_RESERVATION_HOLD;
+            v.until = Instant::now() + Duration::from_secs(1);
+        });
+        renew(witness);
+        assert!(with_registry(|r| r.reserved[&witness].until) <= Instant::now() + Duration::from_secs(1));
     }
 
     /// A chain figure of no known block cannot say which held jobs it includes, so the stake-wide sum

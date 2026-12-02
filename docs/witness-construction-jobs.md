@@ -164,9 +164,17 @@ locks held here **reserves** that room: every claim decided after it, inline or 
 reservation as held, so the room those locks free as they settle is kept for it rather than taken
 at once by the next inline claim (inline claims decide within a tick; without the reservation a
 witness job lost every such race while its submitter had inline jobs open). The job is looked at
-again every 10 s, each look renewing the reservation; a reservation lapses 60 s after its last
-renewal, and the claim or any other verdict takes it back. A waiting job counts only the
-reservations older than its own, so two waiting jobs never hold each other off.
+again every 10 s, and every pass that comes to it renews the reservation, also while this host holds
+it back for the moment (no card free, the signer busy, disk, RAM, an endpoint: those verdicts keep
+the reservation). A reservation lapses 60 s after its last renewal; the claim, an abort, a final
+verdict or a verdict that judges the job takes it back. One job holds room for at most 15 minutes at
+a stretch (a lapse of under a minute does not start a new stretch), then waits 15 minutes without,
+retried every 60 s as any deferred job, so a lock of days does not keep every other claim out with
+it. A waiting job counts only the reservations older than its own, so two waiting jobs never hold
+each other off. Deferrals (this one among them) take no attempt from the job's count, on which the
+backoff reasons end. Inline claims apply the same caps once a job is evaluated: one the miner would
+claim but the cap holds back is reported as such (the claims summary, the dashboard's "Capped"
+lines); another is declined for its own reason.
 
 ### 5.3 Static gates (step 2)
 
@@ -1046,8 +1054,7 @@ resumed.
 
 | Linux (§10.2, §10.3) | Windows |
 |---|---|
-| A cgroup per job: `memory.max`, `pids.max`, `cpu.weight` | A job object per process, assigned at creation: a cap on committed memory (the runner's `maxBuilderMemoryBytes` + 768 MiB, `[witness] execute_memory_bytes`, `[broker] memory_bytes`), one active process, a CPU weight (2 for the runner and execute worker, on the job object's 1–9 scale where 5 is a
-normal process's), crash on an unhandled exception, no desktop, clipboard or other windows. A memory-limit notification stands in for `oom_kill`; the cap refuses the commit rather than killing |
+| A cgroup per job: `memory.max`, `pids.max`, `cpu.weight` | A job object per process, assigned at creation: a cap on committed memory (the runner's `maxBuilderMemoryBytes` + 768 MiB, `[witness] execute_memory_bytes`, `[broker] memory_bytes`), one active process, a CPU weight (2 for the runner and execute worker, on the job object's 1–9 scale where 5 is a normal process's), crash on an unhandled exception, no desktop, clipboard or other windows. A memory-limit notification stands in for `oom_kill`; the cap refuses the commit rather than killing |
 | `cgroup.kill`; `PR_SET_PDEATHSIG`, the reaper | `TerminateJobObject`; the job is kill-on-close, so the process dies with the miner's handle however the miner ends |
 | User, mount, pid, network and ipc namespaces; a uid of its own; Landlock with no filesystem rights | An AppContainer with **no capabilities**, one per role (`zkminer.witness.runner`, `.worker`, `.broker`), so each has its own SID; its token is Low integrity and filtered of privileges. It reaches only objects whose ACL names its SID or ALL APPLICATION PACKAGES: not the user's profile, `~/.zkminer`, the key or the journal. The miner grants each role read and execute on its own program file only; the broker also reads its config and key files and reads and writes its `spool_dir` |
 | Empty network namespace; seccomp: no `socket`, `connect` | No network: an AppContainer with no capability has no outbound connection and no loopback (nothing exempts it). The broker may create a socket but `connect` fails (`WSAEACCES`); it fetches only on connections the miner's connector made and handed over with `WSADuplicateSocketW` |
@@ -1859,7 +1866,7 @@ Witness serving stays disabled in code until the steps of its phase are in place
 | Operator-side (endpoint errors, 429s, operator budget exhaustion, artifact endpoint errors) | never counted against the caller; retried |
 | Post-lock witness failure | the job gets a verdict that lasts until it is terminal; tallies per caller and per (device, failure class) are persisted for 7 days from the latest; a failure counts against the caller only when an attempt of its guest ran on a device not quarantined then; a caller with 3 is not admitted; a device with failures of one class from ≥ 2 distinct callers is quarantined from new witness locks until they age out (`PAGE: WITNESS-DEVICE-QUARANTINED`), while locks already held keep proving, on another card when one can; every release of a witness lock (failure, the recovery room rule, shutdown) records the job's verdict; never feeds zkminer's host-wide stop on new programs; only same-device failures across ≥ 2 callers trigger a host-wide hold |
 | Measure workers busy (the image id cannot be derived now) | deferred; never final; never counted against the caller |
-| Collateral room taken by locks held here (§5.2) | deferred, the room reserved, looked at again in 10 s; never final; never counted against the caller |
+| Collateral room taken by locks held here (§5.2) | deferred (no attempt taken), the room reserved and looked at again in 10 s, for up to 15 minutes at a stretch, then without a reservation every 60 s for 15 minutes; never final; never counted against the caller |
 
 Scores are keyed by `(caller)`, `(builderId, caller)` and `(programId, caller)` — never by `builderId`
 or `programId` alone, so a decoy job reusing a popular builder or guest cannot throttle it for
@@ -2191,10 +2198,16 @@ provider units, retention bytes.
   restart.
 - Releasing undrained witness locks at shutdown records their jobs' verdicts: this host will not lock
   those jobs again until they are terminal. Drain witness locks before a planned restart.
-- **A drain waits for a witness claim in flight.** A lock a witness task drives is never counted as
-  idle, even before its claim's receipt is in (no claimed row yet): the drain waits for the claim,
-  then the proof and the fulfil, as for an inline claim in flight, instead of going straight to the
-  abandon step (whose release could not go before the claim mined).
+- **A drain waits for a witness claim in flight.** A lock a witness task drives (its claim intent
+  journaled, the claim sent, the lock held or being released) is never counted as idle, even before
+  its claim's receipt is in (no claimed row yet): the drain waits for the claim, then the proof and
+  the fulfil, as for an inline claim in flight.
+- **An abandon waits for a claim not confirmed.** Abandoning (a second stop, or the drain's budget
+  run out), a lock whose claim was sent but not confirmed is released once the claim lands, after up
+  to 120 s (within the release join's budget), not at once: before it lands there is no lock of ours
+  on chain to release. A witness lock claimed meanwhile is left to that release, not proven.
+- **One release of a job at a time.** A second release of a lock (the drain's near-deadline pass
+  while a recovery release runs) waits for the first instead of sending another `releaseJob`.
 - Never downgrade below a witness-capable release while witness locks are held.
 - On a wasmtime or cranelift advisory: patch within the service-level target, or switch witness serving
   off.

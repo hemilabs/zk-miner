@@ -55,7 +55,17 @@ def main():
     bad = False
     for exe in sys.argv[2:]:
         path = os.path.join(pkg, exe)
-        local = [d for d in imports(path) if d.lower() in beside]
+        local = []
+        for d in imports(path):
+            name = d.lower()
+            # API-set names resolve inside the loader, never to a file beside the program.
+            if name.startswith("api-ms-") or name.startswith("ext-ms-"):
+                continue
+            # An import named without an extension is `<name>.dll` to the loader.
+            if "." not in name:
+                name += ".dll"
+            if name in beside:
+                local.append(d)
         if local:
             print(f"::error title=witness sandbox::{exe} imports {', '.join(local)} from its own "
                   f"directory; build it with RUSTFLAGS='-C target-feature=+crt-static'")

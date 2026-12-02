@@ -88,7 +88,8 @@ env NVCC=off HIPCC=off cargo build --release -p zkminer-prove-risc0 --features c
 ```
 
 On Windows the probe is `zkminer-witness-winsandbox-probe`, and all four run in AppContainers that
-may read their own program file and system DLLs only, so they must link the C runtime statically
+may read their own program file and system DLLs (and what is granted to their role, such as the
+broker's config and spool), so they must link the C runtime statically
 (the miner refuses to start one that imports a DLL from its own directory). In PowerShell:
 
 ```powershell

@@ -518,6 +518,11 @@ const PHASE_FINISHING: u8 = 4;
 /// highest value, so `set_ladder_phase(PHASE_FINISHING)` leaves it be).
 const PHASE_KEPT: u8 = 5;
 
+/// Whether a stop has reached the abandon step (every held lock is being released).
+pub(crate) fn abandoning() -> bool {
+    ladder_phase() == PHASE_ABANDONING
+}
+
 fn ladder_phase() -> u8 {
     LADDER_PHASE.load(std::sync::atomic::Ordering::SeqCst)
 }
@@ -1014,7 +1019,7 @@ mod stop_ladder_tests {
         let src = include_str!("run.rs");
         let needle = [
             "|id| s.active_jobs.iter().any(|j| j.info.job_id == id),",
-            "|id| witness_rt.as_ref().is_some_and(|w| w.owns(id)),",
+            "|id| witness_rt.as_ref().is_some_and(|w| w.drives_lock(id)),",
         ]
         .join("\n                ");
         assert!(src.contains(&needle));
@@ -5431,7 +5436,7 @@ pub async fn run(
             idle_locks(
                 s.kept_locks.iter().map(|j| j.info.job_id),
                 |id| s.active_jobs.iter().any(|j| j.info.job_id == id),
-                |id| witness_rt.as_ref().is_some_and(|w| w.owns(id)),
+                |id| witness_rt.as_ref().is_some_and(|w| w.drives_lock(id)),
             )
         };
         let now_s = zkminer_chain::client::chain_now();
@@ -5469,7 +5474,7 @@ pub async fn run(
                             // A witness claim in flight is live whatever its entry's age (one made
                             // while an earlier claim of the job was unresolved keeps that one's).
                             let live = age <= CLAIM_INTENT_MAX_AGE_SECS
-                                || witness_rt.as_ref().is_some_and(|w| w.owns(e.job_id));
+                                || witness_rt.as_ref().is_some_and(|w| w.drives_lock(e.job_id));
                             if !live {
                                 stale_intent = true;
                             }
@@ -5587,6 +5592,8 @@ pub async fn run(
             j.iter()
                 .filter(|e| {
                     !live.contains(&e.job_id)
+                        // A witness task's claim in flight has no row yet: its task drives it.
+                        && !witness_rt.as_ref().is_some_and(|w| w.drives_lock(e.job_id))
                         // Again only once the last one finished (its ladder runs for minutes) and
                         // left the lock held: a second one meanwhile would only race it.
                         && drain_released.get(&e.job_id).is_none_or(|(t, h)| {
@@ -5916,6 +5923,16 @@ pub async fn run(
         // frontier only advances, so one fetch covers every stash in the burst.
         let mut stash_frontier_synced = false;
         let mut releasing: Vec<(B256, tokio::task::JoinHandle<()>)> = Vec::new();
+        // How long a claim not confirmed may wait to land (`await_claim_settled`): within the
+        // release join's budget below, with time left for its release to go out.
+        let claim_settle_wait = ABANDON_CLAIM_SETTLE_WAIT.min(
+            if supervised || SUPERVISED_STOP.load(std::sync::atomic::Ordering::SeqCst) {
+                RELEASE_JOIN_BUDGET
+            } else {
+                INTERACTIVE_RELEASE_JOIN_BUDGET
+            }
+            .saturating_sub(std::time::Duration::from_secs(15)),
+        );
         // Past their RECORDED deadline — but that record can be stale (a lock kept through a pause
         // has an effective deadline moved out by the pause). Re-checked below, after the live ones.
         let mut past_recorded: Vec<B256> = Vec::new();
@@ -5985,7 +6002,9 @@ pub async fn run(
             // to strand. Reserving in this loop restores what the serialised version had.
             // (In-memory fast path once the allocator is synced; a recycled gap is handed out
             // first, which only ever LOWERS the urgent job's nonce.)
-            let pre_nonce = client.reserve_nonce().await.ok();
+            // A claim not confirmed waits for it to land before its release (below), so it reserves
+            // no nonce now: one held through that wait would hold every later release behind it.
+            let pre_nonce = if deadline == 0 { None } else { client.reserve_nonce().await.ok() };
             let (c, st, jr, w) = (client.clone(), state.clone(), journal.clone(), witness_rt.clone());
             releasing.push((
                 jid,
@@ -5997,7 +6016,7 @@ pub async fn run(
                     // now finds no lock of ours on chain, keeps the breadcrumb and goes, and the
                     // miner exits holding whatever lands. Wait (bounded) for it to land first.
                     if deadline == 0 {
-                        await_claim_settled(&c, jid, ABANDON_CLAIM_SETTLE_WAIT).await;
+                        await_claim_settled(&c, &jr, jid, claim_settle_wait).await;
                     }
                     release_and_clean_with_nonce(&c, &st, &jr, jid, pre_nonce).await;
                 }),
@@ -8937,6 +8956,8 @@ async fn miner_brain(
                 };
                 publish_claim_hold(&state, why.into(), &mut last_claim_summary).await;
             } else {
+                // Nothing open: no share cap holds anything back.
+                state.write().await.collateral_cap_limit = None;
                 publish_claim_outlook(
                     &state,
                     ClaimOutlook::default(),
@@ -11010,25 +11031,9 @@ async fn miner_brain(
                     set_job_aside(jid, DETERMINISTIC_SKIP_TTL, why);
                 }
             }
-            // Count + remember the cheapest job blocked SOLELY by collateral —
-            // i.e. under-collateralized but otherwise on-time. Requiring
-            // `deadline_feasible` avoids telling the operator to stake more for jobs
-            // that would miss their deadline anyway (the evaluator reports the
-            // collateral reason first, before checking the deadline).
-            // Collateral alone was enough for this job, whatever else decided it.
-            // Distinguishes "we have no money" from "we declined on profit/risk/deadline".
-            if eval.collateral_sufficient {
-                any_affordable = true;
-            }
-            if !eval.collateral_sufficient && eval.deadline_feasible {
-                collateral_blocked_count += 1;
-                cheapest_collateral_block = Some(
-                    cheapest_collateral_block
-                        .map_or(required_collateral, |c| c.min(required_collateral)),
-                );
-            }
             // The share cap found above, now that the job is evaluated: not measured, planned or
-            // claimed while it holds.
+            // claimed while it holds, and not counted below as a job collateral could fund (the cap,
+            // not the stake, holds it back).
             if let Some((share, held, required, cap)) = cap_hold {
                 if matches!(eval.recommendation, Recommendation::Claim) {
                     let why = match share {
@@ -11046,6 +11051,23 @@ async fn miner_brain(
                     declines.note(jid, decline_reason(&eval.recommendation));
                 }
                 continue;
+            }
+            // Count + remember the cheapest job blocked SOLELY by collateral —
+            // i.e. under-collateralized but otherwise on-time. Requiring
+            // `deadline_feasible` avoids telling the operator to stake more for jobs
+            // that would miss their deadline anyway (the evaluator reports the
+            // collateral reason first, before checking the deadline).
+            // Collateral alone was enough for this job, whatever else decided it.
+            // Distinguishes "we have no money" from "we declined on profit/risk/deadline".
+            if eval.collateral_sufficient {
+                any_affordable = true;
+            }
+            if !eval.collateral_sufficient && eval.deadline_feasible {
+                collateral_blocked_count += 1;
+                cheapest_collateral_block = Some(
+                    cheapest_collateral_block
+                        .map_or(required_collateral, |c| c.min(required_collateral)),
+                );
             }
             // Look-ahead admission. `evaluate_job` above answered "is this job worth
             // doing and could it finish if it started NOW". That second half is exactly the
@@ -11490,16 +11512,37 @@ async fn miner_brain(
             }
             // The cap again, deciding and recording in one step: a witness claim may have taken the
             // program's, submitter's or stake's room since the check above.
-            if would_commit
-                && matches!(eval.recommendation, Recommendation::Claim)
-                && collateral::admit(jid, exposure, collateral_caps)
-                    != collateral::CapVerdict::Admit
-            {
+            let commit_verdict = if would_commit && matches!(eval.recommendation, Recommendation::Claim) {
+                collateral::admit(jid, exposure, collateral_caps)
+            } else {
+                collateral::CapVerdict::Admit
+            };
+            if commit_verdict != collateral::CapVerdict::Admit {
                 segment_disk::release(jid);
                 tracing::debug!(
                     "job {}: its program's, submitter's or the stake's share of locks is taken — not now",
                     short_id(jid)
                 );
+                // Counted as the check above counts it (a witness claim took the room since).
+                let share = match commit_verdict {
+                    collateral::CapVerdict::OverProgram { held, required, cap } => Some(("program", held, required, cap)),
+                    collateral::CapVerdict::OverSubmitter { held, required, cap } => Some(("submitter", held, required, cap)),
+                    collateral::CapVerdict::OverStake { held, required, cap } => Some(("stake", held, required, cap)),
+                    _ => None,
+                };
+                if let Some((share, held, required, cap)) = share {
+                    let why = match share {
+                        "program" => "over its program's collateral share",
+                        "submitter" => "over its submitter's collateral share",
+                        _ => "over the stake's collateral share",
+                    };
+                    if declines.note(jid, why) {
+                        cap_refused += 1;
+                    }
+                    if cap_limit.is_none() {
+                        cap_limit = Some(zkminer_tui::state::CapLimitView { share, held, required, cap, jobs: 0 });
+                    }
+                }
                 continue;
             }
             if would_commit && matches!(eval.recommendation, Recommendation::Claim) {
@@ -11659,6 +11702,8 @@ async fn miner_brain(
             // price-sorted descending, so this drops the most valuable ones first.
             {
                 let mut s = state.write().await;
+                // The pass ends here, before the cap line is published: it no longer holds.
+                s.collateral_cap_limit = None;
                 for (job, _, _) in batch.drain(..) {
                     let jid = job.info.job_id;
                     if !s.open_jobs.iter().any(|j| j.info.job_id == jid) {
@@ -11689,6 +11734,8 @@ async fn miner_brain(
             );
             {
                 let mut s = state.write().await;
+                // The pass ends here, before the cap line is published: it no longer holds.
+                s.collateral_cap_limit = None;
                 for (job, _, _) in batch.drain(..) {
                     let jid = job.info.job_id;
                     if !s.open_jobs.iter().any(|j| j.info.job_id == jid) {
@@ -17424,10 +17471,19 @@ fn lock_seen(journal: &SharedJournal, job_id: B256) -> zkminer_chain::jobs::Lock
 const ABANDON_CLAIM_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Waits until `job_id`'s record shows this prover holding it, or it is no longer Open (another
-/// prover's, cancelled), or `budget` has passed: whether it is ours.
-async fn await_claim_settled(client: &ChainClient, job_id: B256, budget: std::time::Duration) -> bool {
+/// prover's, cancelled), or its journal entry is gone (the claim's task gave it up), or `budget` has
+/// passed: whether it is ours.
+async fn await_claim_settled(
+    client: &ChainClient,
+    journal: &SharedJournal,
+    job_id: B256,
+    budget: std::time::Duration,
+) -> bool {
     let until = tokio::time::Instant::now() + budget;
     loop {
+        if !journal_has(journal, job_id) {
+            return false;
+        }
         if let Ok((rec, _)) = client.read_job_record(job_id, None).await {
             if rec.prover == client.address {
                 return true;
@@ -17454,6 +17510,13 @@ impl ReleaseGuard {
     fn take(job_id: B256) -> Option<Self> {
         let mut r = RELEASING.lock().unwrap_or_else(|p| p.into_inner());
         r.get_or_insert_with(Default::default).insert(job_id).then_some(Self(job_id))
+    }
+
+    /// Resolves once no release of `job_id` is running (each is bounded by its release ladder).
+    async fn wait_for(job_id: B256) {
+        while RELEASING.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|r| r.contains(&job_id)) {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
     }
 }
 
@@ -17488,10 +17551,13 @@ async fn release_and_clean_with_nonce(
     // release still running when the drain's near-deadline pass releases what it holds): a second
     // `releaseJob` would only revert, or race the first's nonce. The second leaves it to the first.
     let Some(_releasing) = ReleaseGuard::take(job_id) else {
-        tracing::info!("job {}: already being released", short_id(job_id));
+        // The caller judges the outcome from the journal once this returns (the abandon step
+        // does, then exits): it returns once that release has ended, not before.
+        tracing::info!("job {}: already being released — waiting for that release", short_id(job_id));
         if let Some(n) = pre_nonce {
             client.abort_nonce(n);
         }
+        ReleaseGuard::wait_for(job_id).await;
         return;
     };
     // On its row: being released, off its card (its next job may already be proving there), no
