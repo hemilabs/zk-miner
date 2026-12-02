@@ -56,8 +56,9 @@
 #     older kit's install), never a listed config or a path outside the install; the RISC Zero
 #     kit's --uninstall removes an SP1 install too. 5k: install.sh and --uninstall refuse while a
 #     zkminer-prove-* runs from the install's provers/ (by path: one of that name elsewhere does
-#     not count), and --force goes on. KS1E: when lsof fails, names nothing or is missing
-#     (ZKMINER_INSTALL_LSOF, a stub), a running candidate is refused as "<pid> path unknown"
+#     not count), and --force goes on. KS1E: when lsof fails, names nothing or is missing (a
+#     stub, through a test copy of the kit whose install.sh names it; KS1F: the shipped install.sh
+#     ignores ZKMINER_INSTALL_LSOF), a running candidate is refused as "<pid> path unknown"
 #     (--force goes on); one that exits before the re-check is ignored. 5i: a config that does not
 #     parse gives no ON/OFF line: zkminer will not start until it is fixed, the TOML error, and the
 #     default once fixed (zkminer's own, with a simulated M5 Pro too) and ZKMINER_SP1_METAL named.
@@ -575,8 +576,10 @@ if [ -n "$sp1_kit" ]; then
   # KS1E: when lsof cannot name a candidate's executable (fails, prints nothing, is missing) the
   # process may be this install's: refused like one, listed "<pid> path unknown (<name>)", the name
   # as pgrep gives it (15 characters at most); --force goes on.
-  # A candidate that has exited by the re-check is ignored. ZKMINER_INSTALL_LSOF points install.sh
-  # at a stub that does this for the stand-in's pid only and runs the real lsof for every other.
+  # A candidate that has exited by the re-check is ignored. The shipped install.sh always runs
+  # /usr/sbin/lsof (KS1F: no variable redirects it), so these cases run a copy of the kit whose
+  # install.sh has its one lsof_bin line pointed at KIT_TEST_LSOF (SHA256SUMS redone): a stub that
+  # fails for the stand-in's pid only and runs the real lsof for every other, or a missing file.
   cat > "$T/lsof-stub" <<'EOF2'
 #!/bin/bash
 # install.sh calls: lsof -a -p <pid> -d txt -Fn
@@ -584,6 +587,8 @@ if [ "$3" = "${LSOF_STUB_PID:-}" ]; then
   case "$LSOF_STUB_MODE" in
     fail) echo "lsof: stand-in failure" >&2; exit 1 ;;
     empty) exit 0 ;;
+    long) # the real answer, then more output than a pipe holds (KS1F: no SIGPIPE path loss)
+      /usr/sbin/lsof "$@"; for i in $(seq 20000); do echo "n/nonexistent/padding-$i"; done; exit 0 ;;
     vanish) # the process exits (launchd reaps it) before install.sh looks again
       kill -9 "$3"; for _ in $(seq 100); do /bin/ps -p "$3" > /dev/null 2>&1 || break; sleep 0.05; done; exit 1 ;;
   esac
@@ -591,10 +596,27 @@ fi
 exec /usr/sbin/lsof "$@"
 EOF2
   chmod +x "$T/lsof-stub"
-  lsof_case() { # <mode> <lsof> <log> [install.sh args]: install.sh with the stub, exit status in $r
+  # The shipped install.sh ignores the old test variable: with it set to the failing stub, the
+  # stand-in run from elsewhere is still read by the real lsof (not "path unknown"), so it installs.
+  inst env LSOF_STUB_MODE=fail LSOF_STUB_PID="$other" ZKMINER_INSTALL_LSOF="$T/lsof-stub" "$k5/install.sh" --no-aot --prefix "$PU" > "$T/r4b.log" 2>&1 && r=0 || r=$?
+  [ $r = 0 ] && ! grep -q 'path unknown' "$T/r4b.log" && ! grep -q 'ZKMINER_INSTALL_LSOF' "$k5/install.sh" \
+    && grep -qx 'lsof_bin=/usr/sbin/lsof' "$k5/install.sh" \
+    && ok "5k: the shipped install.sh runs /usr/sbin/lsof whatever the environment says (ZKMINER_INSTALL_LSOF ignored, KS1F)" \
+    || { no "5k: lsof redirect: exit $r"; tail -5 "$T/r4b.log" | sed 's/^/    /'; }
+  k5l=$(unpack "$sp1_kit" "$T/k5l")
+  sed -i.bak 's|^lsof_bin=/usr/sbin/lsof$|lsof_bin=$KIT_TEST_LSOF|' "$k5l/install.sh"; rm -f "$k5l/install.sh.bak"
+  grep -qx 'lsof_bin=$KIT_TEST_LSOF' "$k5l/install.sh" || no "5k: the test copy's install.sh has no lsof_bin line to edit"
+  resum "$k5l"
+  lsof_case() { # <mode> <lsof> <log> [install.sh args]: the test copy's install.sh, exit status in $r
     local mode=$1 lsof=$2 log=$3; shift 3
-    inst env LSOF_STUB_MODE="$mode" LSOF_STUB_PID="$other" ZKMINER_INSTALL_LSOF="$lsof" "$k5/install.sh" --no-aot "$@" --prefix "$PU" > "$log" 2>&1 && r=0 || r=$?
+    inst env LSOF_STUB_MODE="$mode" LSOF_STUB_PID="$other" KIT_TEST_LSOF="$lsof" "$k5l/install.sh" --no-aot "$@" --prefix "$PU" > "$log" 2>&1 && r=0 || r=$?
   }
+  # KS1F: lsof output longer than a pipe's buffer, the real path first. `| sed | head -1` lost it
+  # under pipefail (SIGPIPE), so this elsewhere stand-in was refused as "path unknown".
+  lsof_case long "$T/lsof-stub" "$T/r4c.log"
+  [ $r = 0 ] && ! grep -q 'path unknown' "$T/r4c.log" && ! grep -q 'running from this install' "$T/r4c.log" \
+    && ok "5k: lsof output past a pipe's buffer: its first path is used (installed, no 'path unknown')" \
+    || { no "5k: long lsof output: exit $r"; tail -5 "$T/r4c.log" | sed 's/^/    /'; }
   ino=$(stat -f %i "$PU/zkminer")
   lsof_case fail "$T/lsof-stub" "$T/r5.log"
   [ $r = 1 ] && grep -q "^    $other path unknown (zkminer-prove-s" "$T/r5.log" && grep -q 'or may be (lsof could not read the path' "$T/r5.log" \

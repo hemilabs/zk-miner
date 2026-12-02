@@ -101,17 +101,24 @@ manifest() { printf '%s\n' "$prefix/install-manifest"; }
 # A candidate whose path cannot be read (lsof missing, failed or silent) is listed as
 # "<pid> path unknown (<name>)" if it still runs when looked at again: it may be this install's, so
 # it is refused like one (KS1E). One that has exited (or is a zombie) by then is left out.
-# ZKMINER_INSTALL_LSOF names another lsof, for the kit test only (it simulates lsof failing).
-lsof_bin=${ZKMINER_INSTALL_LSOF:-/usr/sbin/lsof}
+# lsof is always the system's, by absolute path: nothing in the environment redirects it (KS1F). The
+# kit test runs a copy of this script with this one line edited (and the kit's SHA256SUMS redone).
+lsof_bin=/usr/sbin/lsof
 running_here() {
-  local dirs=() d p exe name stat
+  local dirs=() d p exe name stat out line
   for d in "$prefix" "$provers" "$(dirname "$sp1_bin")"; do
     [ -d "$d" ] && dirs+=("$(cd "$d" && pwd -P)")
   done
   [ ${#dirs[@]} -gt 0 ] || return 0
   while read -r p name; do
     [ -n "$p" ] || continue
-    exe=$("$lsof_bin" -a -p "$p" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -1) || exe=
+    # The first "n<path>" line of lsof's output, without a pipe: under pipefail, `| head -1` exiting
+    # early (SIGPIPE to the writer) would fail the pipeline and drop a path it had read (KS1F).
+    out=$("$lsof_bin" -a -p "$p" -d txt -Fn 2>/dev/null) || out=
+    exe=
+    while IFS= read -r line; do
+      case "$line" in n?*) exe=${line#n}; break ;; esac
+    done <<<"$out"
     if [ -z "$exe" ]; then
       # Still there (and not a zombie)? Then its path is unknown, not "elsewhere".
       stat=$(/bin/ps -o stat= -p "$p" 2>/dev/null | tr -d '[:space:]') || stat=
@@ -130,7 +137,7 @@ refuse_while_running() { # <what: install|uninstall>
   busy=$(running_here)
   [ -n "$busy" ] || return 0
   # A "path unknown" line: lsof could not name its executable, so it may be this install's.
-  printf '%s\n' "$busy" | grep -q '^[0-9]* path unknown ' && maybe=', or may be (lsof could not read the path of a process marked "path unknown")'
+  grep -q '^[0-9]* path unknown ' <<<"$busy" && maybe=', or may be (lsof could not read the path of a process marked "path unknown")'
   busy=$(printf '%s\n' "$busy" | sed 's/^/    /')
   if [ $force = 1 ]; then
     say "warning: zkminer is running from this install$maybe (--force: going on; its workers may now be restarted from the new files):"
@@ -432,7 +439,7 @@ fi
 # more: zkminer_prover_protocol::sp1_metal_default_enabled, KS1A and KS1B). When it cannot answer,
 # the same rule is read here.
 sp1_status() { # <key> <status text>
-  printf '%s\n' "$2" | sed -n "s/^$1=//p" | head -1
+  sed -n "/^$1=/{s///p;q;}" <<<"$2"
 }
 sp1_metal_by_rule() { # prints the status lines as zkminer would, from the rule read in shell
   local v cfg chip state source default
