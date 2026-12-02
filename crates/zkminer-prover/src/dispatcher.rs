@@ -4764,6 +4764,27 @@ impl WorkerPool {
                 );
             }
         }
+        // SP1 Metal port KS1E: before any worker starts, end the orphaned SP1 workers and servers
+        // of this install that an earlier miner left (their parent is launchd): they hold unified
+        // memory the new SP1 server's start would count as taken. Never one with a live parent,
+        // another user's or from another path (`sp1_orphans`). Bounded: 5 s at most, and only
+        // when there is one.
+        #[cfg(target_os = "macos")]
+        {
+            let dirs = crate::sp1_orphans::install_dirs(
+                &self.search_dirs,
+                self.explicit_binaries
+                    .get(zkminer_prover_protocol::BACKEND_SP1)
+                    .map(PathBuf::as_path),
+            );
+            let ended = crate::sp1_orphans::reap(&dirs);
+            if !ended.is_empty() {
+                self.report_progress(format!(
+                    "Ended {} orphaned SP1 process(es) an earlier zkminer left",
+                    ended.len()
+                ));
+            }
+        }
         let mut discovered =
             discover_workers_reporting(&self.explicit_binaries, &self.search_dirs, &|text| {
                 self.report_progress(text.to_string())
@@ -12398,8 +12419,12 @@ impl WorkerPool {
             #[cfg(unix)]
             if crate::memory::pid_is_our_worker(pid, expected_start) {
                 tracing::info!("Sending SIGTERM to worker {key} (PID {pid})");
-                // The SP1 worker has no SIGTERM handler, so its executor's cleanup is skipped by this
-                // as by a SIGKILL, and a miner restarted at once would stage beside what it left.
+                // On Linux the SP1 worker has no SIGTERM handler, so its executor's cleanup is skipped
+                // by this as by a SIGKILL, and a miner restarted at once would stage beside what it
+                // left: hence the unlink. On macOS (no /dev/shm staging; the unlink does nothing
+                // there) the worker started under this dispatcher does handle SIGTERM (KS1D-WRK,
+                // `macos_procs::start_guard`): it SIGKILLs its server and the server's Groth16
+                // helper, removes the server's socket when it is its own, and exits by SIGTERM.
                 #[cfg(unix)]
                 crate::worker::unlink_group_sp1_shm(key, pid);
                 #[cfg(unix)]

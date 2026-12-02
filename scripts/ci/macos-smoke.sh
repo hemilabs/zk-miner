@@ -47,7 +47,9 @@
 #      SMOKE_SP1_MEMORY_WAIT_SECS, default 120) and tries once more: right after the RISC Zero proof
 #      on a fresh install the Mac can briefly hold back a few GiB (SP1-KIT-36GB.md, K2). The
 #      reported "SP1 wall" is the run that went to the end only; the memory wait (and the refused
-#      first try) are reported on their own line, "SP1 memory wait" (KS1C).
+#      first try) are reported on their own line, "SP1 memory wait" (KS1C). "SP1 setting" names
+#      the SP1_METAL_TIER_SETTINGS (2^28, or the smaller and slower 2^27) each proof ran with, from
+#      the worker's own server-start lines (KS1E).
 #   Whenever an SP1 worker is installed (or --sp1), its server copies are checked for the quarantine
 #   flag too (exit 8): macOS kills a quarantined sp1-gpu-server-metal at its start, with no message.
 #
@@ -282,6 +284,34 @@ sp1_available_gib() {
     /^Pages (free|speculative|inactive):/ { gsub(/\./, "", $NF); pages += $NF }
     END { if (ps > 0) printf "%.2f", pages * ps / 1073741824 }'
 }
+# Which SP1 setting (SP1_METAL_TIER_SETTINGS, 2^28 or the smaller 2^27) each SP1 proof in the
+# worker's log <log> used (KS1E), so a slower run can be explained. From the worker's own lines: a
+# proof ran on the server of the last "SP1 Metal: starting the server with SP1_METAL_TIER_SETTINGS=…"
+# line before its result line ("<program>: <n> cycles — STARK …"); the server is only restarted
+# between proofs. Prints nothing when the log has no proof.
+sp1_settings() {
+  awk '
+    { gsub(/\033?\[[0-9;]*m/, "") } # colour codes, also as the miner relays them (no ESC)
+    /SP1 Metal: starting the server with SP1_METAL_TIER_SETTINGS=/ {
+      s = $0; sub(/.*SP1_METAL_TIER_SETTINGS=/, "", s); how = s; sub(/[ (].*$/, "", s); set = s
+      sub(/^[^(]*\(/, "", how); sub(/[;)].*$/, "", how); starts++; next
+    }
+    /zkminer_prove_sp1[^ ]*: [a-z0-9-]+: [0-9]+ cycles/ {
+      p = $0; sub(/.*zkminer_prove_sp1[^ ]*: /, "", p); sub(/:.*$/, "", p)
+      a = (set == "" ? "unknown" : set); n++; list = list (n > 1 ? ", " : "") p " " a
+      if (!(a in cnt)) kinds++
+      cnt[a]++; last = a; lasthow = how
+    }
+    END {
+      if (n == 0) exit
+      if (kinds == 1 && last == "unknown")
+        print "   SP1 setting: unknown for all " n " proofs (no \"starting the server with SP1_METAL_TIER_SETTINGS\" line in the log)"
+      else if (kinds == 1)
+        print "   SP1 setting: " last " for all " n " proofs (" starts " server start(s): " lasthow ")"
+      else
+        print "   SP1 settings per proof (" starts " server starts; 2^27 is the smaller, slower setting): " list
+    }' "$1"
+}
 sp1_proof() {
   local cdir ver mem srv rc secs short need have wait_max waited now first_secs wait_secs t1
   mem=$(sysctl -n hw.memsize)
@@ -337,6 +367,7 @@ sp1_proof() {
   [ -z "$wait_secs" ] \
     || say "   SP1 memory wait ${wait_secs} s, after a refused first try of ${first_secs} s (neither is in the SP1 wall)"
   sed 's/\x1b\[[0-9;]*m//g' "$log/sp1.log" | grep -E '^[a-z0-9-]+ +[0-9]+ cycles|^FAILED' | sed 's/^/   /'
+  sp1_settings "$log/sp1.log" | while IFS= read -r l; do say "$l"; done
   if [ $rc = 0 ] && ! grep -q '^FAILED' "$log/sp1.log" && grep -qE ' cycles ' "$log/sp1.log"; then
     say "   SP1 wall ${secs} s"
     [ -z "$(crashes | tr '\n' ' ')" ] || say "   crash reports: $(crashes | tr '\n' ' ')"

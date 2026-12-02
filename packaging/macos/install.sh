@@ -98,31 +98,46 @@ manifest() { printf '%s\n' "$prefix/install-manifest"; }
 # a miner of another install or a kit's own tools are not this install. Replacing the files while
 # the miner runs would mix two builds: its workers are restarted from provers/, and a running SP1
 # server starts its Groth16 helper from its own path (U3, SP1-KS1C-UPGRADE).
+# A candidate whose path cannot be read (lsof missing, failed or silent) is listed as
+# "<pid> path unknown (<name>)" if it still runs when looked at again: it may be this install's, so
+# it is refused like one (KS1E). One that has exited (or is a zombie) by then is left out.
+# ZKMINER_INSTALL_LSOF names another lsof, for the kit test only (it simulates lsof failing).
+lsof_bin=${ZKMINER_INSTALL_LSOF:-/usr/sbin/lsof}
 running_here() {
-  local dirs=() d p exe
+  local dirs=() d p exe name stat
   for d in "$prefix" "$provers" "$(dirname "$sp1_bin")"; do
     [ -d "$d" ] && dirs+=("$(cd "$d" && pwd -P)")
   done
   [ ${#dirs[@]} -gt 0 ] || return 0
-  for p in $(pgrep -u "$(id -u)" '^(zkminer|sp1-gpu-server)' 2>/dev/null || true); do
-    exe=$(lsof -a -p "$p" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
+  while read -r p name; do
+    [ -n "$p" ] || continue
+    exe=$("$lsof_bin" -a -p "$p" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -1) || exe=
+    if [ -z "$exe" ]; then
+      # Still there (and not a zombie)? Then its path is unknown, not "elsewhere".
+      stat=$(/bin/ps -o stat= -p "$p" 2>/dev/null | tr -d '[:space:]') || stat=
+      case "$stat" in '' | Z*) continue ;; esac
+      printf '%s path unknown (%s)\n' "$p" "$name"
+      continue
+    fi
     case "${exe##*/}" in zkminer | zkminer-prove-* | sp1-gpu-server*) ;; *) continue ;; esac
     for d in "${dirs[@]}"; do
       if [ "${exe%/*}" = "$d" ]; then printf '%s %s\n' "$p" "$exe"; break; fi
     done
-  done
+  done < <(pgrep -l -u "$(id -u)" '^(zkminer|sp1-gpu-server)' 2>/dev/null || true)
 }
 refuse_while_running() { # <what: install|uninstall>
-  local busy
+  local busy maybe=''
   busy=$(running_here)
   [ -n "$busy" ] || return 0
+  # A "path unknown" line: lsof could not name its executable, so it may be this install's.
+  printf '%s\n' "$busy" | grep -q '^[0-9]* path unknown ' && maybe=', or may be (lsof could not read the path of a process marked "path unknown")'
   busy=$(printf '%s\n' "$busy" | sed 's/^/    /')
   if [ $force = 1 ]; then
-    say "warning: zkminer is running from this install (--force: going on; its workers may now be restarted from the new files):"
+    say "warning: zkminer is running from this install$maybe (--force: going on; its workers may now be restarted from the new files):"
     say "$busy"
     return 0
   fi
-  printf 'install.sh: zkminer is running from this install:\n%s\n' "$busy" >&2
+  printf 'install.sh: zkminer is running from this install%s:\n%s\n' "$maybe" "$busy" >&2
   printf 'install.sh: stop zkminer run (and any zkminer benchmark or tools/macos-smoke.sh) first, then run ./install.sh%s again (--force: %s anyway)\n' \
     "$([ "$1" = uninstall ] && echo ' --uninstall')" "$1" >&2
   exit 1
@@ -448,6 +463,34 @@ sp1_metal_by_rule() { # prints the status lines as zkminer would, from the rule 
   printf 'state=%s\nsource=%s\ndefault=%s\nreason=%s\n' "$state" "$source" "$default" \
     "this Mac: ${chip:-chip unknown}, $((mem >> 30)) GiB"
 }
+# ~/.zkminer/config.toml does not parse (zkminer's error output in <err>): every zkminer command
+# that reads it, `zkminer run` included, stops with that error. Says so, with the parse error's
+# line(s), and what SP1 on Metal would be on this Mac once it is fixed: zkminer's own answer with no
+# config (`-c` of a file that does not exist: the defaults), else the rule read here.
+sp1_metal_config_broken() { # <err file>
+  local err=$1 what where fixed dflt envv st
+  # anyhow prints "Error: Failed to parse config from <path>", then "Caused by:" and the TOML
+  # error: "TOML parse error at line L, column C", a source excerpt (lines with "|"), the message.
+  where=$(grep -m1 -E '^[[:space:]]*TOML parse error' "$err" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)
+  what=$(awk '/TOML parse error/ { on = 1; next } on && NF && $0 !~ /^[[:space:]]*[0-9]*[[:space:]]*\|/ {
+      sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); m = m (m == "" ? "" : "; ") $0 } END { print m }' "$err")
+  [ -n "$where" ] || where=$(grep -m1 '^Error: ' "$err" | sed 's/^Error: //')
+  say "SP1 on Metal is installed, but zkminer will not start until ~/.zkminer/config.toml is fixed: it does"
+  say "  not parse (zkminer run, benchmark and every other command stop with this error):"
+  say "  ${where}${what:+: $what}"
+  fixed=$(mktemp -d "${TMPDIR:-/tmp}/zkminer-install.XXXXXX")
+  cleanup+=("$fixed")
+  if st=$("$prefix/zkminer" -c "$fixed/none.toml" sp1-metal status 2>/dev/null) && [ -n "$(sp1_status default "$st")" ]; then
+    dflt=$(sp1_status default "$st")
+  else
+    dflt=$(sp1_status default "$(ZKMINER_SP1_METAL='' sp1_metal_by_rule)")
+  fi
+  say "  Once it is fixed, SP1 on Metal will be $(echo "$dflt" | tr a-z A-Z) by default on this Mac, unless the fixed config"
+  say "  sets [prover] sp1_metal (true or false)."
+  envv=$(printf '%s' "${ZKMINER_SP1_METAL:-}" | tr -d '[:space:]')
+  [ -z "$envv" ] || say "  ZKMINER_SP1_METAL=${ZKMINER_SP1_METAL} in this shell's environment decides over both for a zkminer started from it."
+  say "  Check it then with: $prefix/zkminer sp1-metal status"
+}
 sp1_metal_report() {
   local st err why how state source default reason jobs alt without
   err=$(mktemp "${TMPDIR:-/tmp}/zkminer-install.XXXXXX")
@@ -455,6 +498,11 @@ sp1_metal_report() {
   if st=$("$prefix/zkminer" sp1-metal status 2>"$err") && [ -n "$(sp1_status state "$st")" ]; then
     how=zkminer
     alt=$(env -u ZKMINER_SP1_METAL "$prefix/zkminer" sp1-metal status 2>/dev/null || true)
+  elif grep -q '^Error: Failed to parse config from ' "$err"; then
+    # KS1E: the config does not parse, so zkminer (run, benchmark, this status) does not start at
+    # all: no ON/OFF to report. Name the parse error and what the default would be once fixed.
+    sp1_metal_config_broken "$err"
+    return 0
   else
     # Its error line ("Error: ..." from anyhow, "error: ..." from clap), else its last non-blank
     # line: a TOML parse error ends with an indented blank line.
