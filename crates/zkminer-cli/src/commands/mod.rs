@@ -12,6 +12,7 @@ pub mod simulate_witness;
 pub mod simulate_witness;
 #[cfg(feature = "sp1-demo")]
 pub mod sp1_demo;
+pub mod sp1_metal;
 pub mod stake;
 pub mod status;
 pub mod witness;

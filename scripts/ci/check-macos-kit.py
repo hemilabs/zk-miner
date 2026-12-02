@@ -31,7 +31,8 @@ For each tarball:
   provers/sp1-gpu-server-metal are Mach-O programs like the others (and tools/sp1-groth16.sh and
   tools/sp1-groth16.sha256 are there), the SP1 worker carries the kill switch (ZKMINER_SP1_METAL,
   KS1) and BUILDINFO sp1_metal_default=SP1_METAL_DEFAULT (m5max-36gb: on by default only on M5 Max
-  Macs with 36 GB or more, owner decision KS1B), and the README says
+  Macs with 36 GB or more, owner decision KS1B), zkminer has `zkminer sp1-metal status` (which
+  install.sh asks for the switch it reports, KS1D) and install.sh asks it, and the README says
   SP1_TEXT and not NO_SP1_TEXT; with sp1=no (or no sp1 line, an older kit) none of those files is
   there and the README says NO_SP1_TEXT and not SP1_TEXT. No README keeps a <!-- kit: --> marker
   (assemble-macos.sh keeps the blocks of the kit's kind and drops the markers).
@@ -68,6 +69,11 @@ SP1_PROGRAMS = ('provers/zkminer-prove-sp1', 'provers/sp1-gpu-server-metal')
 SP1_FILES = SP1_PROGRAMS + ('tools/sp1-groth16.sh', 'tools/sp1-groth16.sha256')
 # What the SP1 worker reads to turn SP1 on Metal on (zkminer_prover_protocol SP1_METAL_ENV, KS1).
 SP1_KILL_SWITCH = b'ZKMINER_SP1_METAL'
+# The first line `zkminer sp1-metal status` prints (crates/zkminer-cli/src/commands/sp1_metal.rs
+# STATUS_FORMAT): a zkminer without it cannot tell install.sh what the installed miner will do with
+# SP1 (KS1D, U1).
+SP1_STATUS_MARK = b'zkminer-sp1-metal-status-v1'
+SP1_STATUS_CALL = 'sp1-metal status'
 # The README of a kit with SP1, and of one without (packaging/macos/README.md's two blocks).
 SP1_TEXT = 'SP1 on Metal is on by default on M5 Max Macs with 36 GB or more'
 # BUILDINFO's sp1_metal_default in a kit with SP1 (assemble-macos.sh): SP1 on Metal is on by default
@@ -280,7 +286,8 @@ def check_tarball(path, want_version, want_commit, require_validated=False, sp1_
 
 
 def check_sp1(path, files, bi, sp1, sp1_pin=None):
-    """A kit with SP1 has its files, the kill switch and the off default; one without has none.
+    """A kit with SP1 has its files, the kill switch, the M5 Max default (m5max-36gb, KS1B) and a zkminer
+    that reports the switch to install.sh (KS1D); one without has none of the SP1 files.
     With sp1_pin, a kit with SP1 must be a clean build of that hemilabs/sp1 commit from git."""
     if sp1 != 'yes':
         present = [f for f in SP1_FILES if f in files]
@@ -293,6 +300,12 @@ def check_sp1(path, files, bi, sp1, sp1_pin=None):
     worker = files.get('provers/zkminer-prove-sp1')
     if worker is not None and SP1_KILL_SWITCH not in worker:
         fail(f'{path}: provers/zkminer-prove-sp1 has no SP1-on-Metal kill switch ({SP1_KILL_SWITCH.decode()}, KS1)')
+    cli = files.get('zkminer')
+    if cli is not None and SP1_STATUS_MARK not in cli:
+        fail(f'{path}: zkminer has no `zkminer sp1-metal status` (KS1D): install.sh could not say what the '
+             f'installed miner does with SP1 on Metal')
+    if SP1_STATUS_CALL not in files.get('install.sh', b'').decode('utf-8', 'replace'):
+        fail(f'{path}: install.sh does not ask zkminer `{SP1_STATUS_CALL}` (KS1D)')
     if bi.get('sp1_metal_default') != SP1_METAL_DEFAULT:
         fail(f'{path}: BUILDINFO sp1_metal_default={bi.get("sp1_metal_default")}: SP1 on Metal ships on by default '
              f'only on M5 Max Macs with 36 GB or more (sp1_metal_default={SP1_METAL_DEFAULT}, owner decision KS1B)')

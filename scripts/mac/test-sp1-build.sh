@@ -119,6 +119,16 @@ o=$(PATH="$T/go1.26.11:$PATH" run_env --go); check "$(field st "$o")" 0 "env --g
 o=$(PATH="$T/go2.0.1:$PATH" run_env --go); check "$(field st "$o")" 0 "env --go: Go 2.0 accepted"
 o=$(PATH="$nogo" run_env --go); check "$(field st "$o")" 1 "env --go: no Go refused"
 o=$(PATH="$nogo" run_env ""); check "$(field st "$o")" 0 "env without --go: no Go needed"
+# KS1D (SP1-KS1C-REPRO.md): --go makes gnark-ffi's Go archive reproducible (-trimpath, ZERO_AR_DATE=1),
+# keeps a caller's GOFLAGS, adds -trimpath once; without --go neither is set.
+goenv() { # $1 = args; rest = VAR=value: prints "<status>|<GOFLAGS>|<ZERO_AR_DATE>"
+  local args=$1; shift
+  env -i PATH="$T/go1.26.11:$PATH" HOME="$HOME" "$@" bash -c 'source "$0" '"$args"' 2>/dev/null; st=$?; source "$0" '"$args"' 2>/dev/null; echo "$st|${GOFLAGS-unset}|${ZERO_AR_DATE-unset}"' "$env_sh"
+}
+check "$(goenv --go)" "0|-trimpath|1" "env --go: GOFLAGS=-trimpath and ZERO_AR_DATE=1 (sourced twice: once)"
+check "$(goenv --go GOFLAGS=-mod=readonly)" "0|-mod=readonly -trimpath|1" "env --go: a caller's GOFLAGS is kept"
+check "$(goenv --go GOFLAGS=-trimpath)" "0|-trimpath|1" "env --go: -trimpath already in GOFLAGS is not added again"
+check "$(goenv "")" "0|unset|unset" "env without --go: GOFLAGS and ZERO_AR_DATE untouched"
 
 # ---- sp1-check-link.sh, on real objects (cc, ar, otool) and stand-in cargo messages ----
 link="$here/sp1-check-link.sh"

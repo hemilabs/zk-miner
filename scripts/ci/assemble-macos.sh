@@ -64,8 +64,10 @@
 # - KIT_SP1              1: build (Makefile.mac mac-build-sp1) and ship the SP1 worker and its Metal
 #                        server (SP1 Metal port ZS6); 0 (default): the RISC Zero kit as before, so
 #                        CI's macOS build, which has no SP1 checkout and no Go, is unchanged (ZS7
-#                        moves CI). SP1 on Metal in the kit is off until the miner is told otherwise
-#                        (kill switch KS1, owner decision D5): the worker must carry the switch.
+#                        moves CI). SP1 on Metal in the kit is on by default only on M5 Max Macs
+#                        (not Ultra) with 36 GB or more and off on every other Mac, and
+#                        ZKMINER_SP1_METAL or [prover] sp1_metal overrides that (kill switch KS1,
+#                        KS1A, KS1B): the worker must carry the switch.
 #                        Makefile.mac reads SP1_SRC (auto: local when SP1_DIR holds a checkout),
 #                        SP1_DIR (default <repo>/../deps/sp1-metal), SP1_TARGET_DIR,
 #                        SP1_SERVER_TARGET_DIR and SP1_ALLOW_DIRTY from the environment; they also
@@ -231,8 +233,9 @@ echo "== Metal compiler: $metal_version"
 
 # SP1 (KIT_SP1=1): a worker and a server from one SP1 tree (Makefile.mac's .sp1-commit stamps, the
 # server's own commit=), the server the SDK accepts (--version = Cargo.lock's sp1-sdk) and a Metal
-# build, a worker with the kill switch (KS1: without it SP1 on Metal would be on in the kit, against
-# owner decision D5), and the pins of the Groth16 circuit this SP1 tree uses.
+# build, a worker with the kill switch (KS1: without it SP1 on Metal could not be turned off in the
+# kit, and it would ignore the M5 Max default of KS1B), and the pins of the Groth16 circuit this SP1
+# tree uses.
 if [ "$kit_sp1" = 1 ]; then
   sp1_tag=$(cat "$sp1_worker.sp1-commit" 2>/dev/null || true)
   sp1_server_tag=$(cat "$sp1_server.sp1-commit" 2>/dev/null || true)

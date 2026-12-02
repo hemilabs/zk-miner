@@ -72,6 +72,16 @@ _zk_sp1_build_env() {
       echo "sp1-build-env.sh: Go 1.24 or newer is not on PATH ($(go version 2>/dev/null || echo 'no go')); the SP1 server's gnark-ffi runs \`go build\` (RELEASE-DEPS.md)" >&2
       return 1
     fi
+    # A reproducible gnark-ffi Go archive (libsp1gnark.a, linked into the server;
+    # docs/metal-port-notes/SP1-KS1C-REPRO.md): -trimpath keeps the GOROOT and GOPATH paths out of
+    # it (GOROOT follows the build HOME through env.sh), and ZERO_AR_DATE=1 keeps the ar/ranlib time
+    # out of the archive and so out of Go's build ID. gnark-ffi's build.rs runs `go build` with this
+    # environment; it reruns only when its Go sources change, so a rebuild with other settings needs
+    # a fresh server target dir.
+    case " ${GOFLAGS:-} " in *" -trimpath "*) ;; *)
+      export GOFLAGS="${GOFLAGS:+$GOFLAGS }-trimpath" ;;
+    esac
+    export ZERO_AR_DATE=1
   fi
   echo "sp1-build-env.sh: minimum macOS $min${gov:+, $(go version | awk '{print $3}')}" >&2
 }
