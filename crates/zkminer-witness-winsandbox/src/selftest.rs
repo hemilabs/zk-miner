@@ -57,6 +57,7 @@ const EXPECTED: &[(&str, &str)] = &[
     ("child_process", "denied"),
     ("alloc_over_cap", "denied"),
     ("thread_locked", "yes"),
+    ("container_folder_write", "denied"),
     ("default_dacl", "narrowed"),
 ];
 

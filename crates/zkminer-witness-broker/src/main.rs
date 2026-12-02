@@ -27,7 +27,7 @@
 //! `zkminer-witness-broker --handles <control>,<connector> --config <path> [--dev-private-network]`:
 //! the control and connector pipe ends are handles the broker inherited, their values in decimal,
 //! first on the command line (`zkminer_witness_winsandbox::spawn` builds the arguments from the
-//! values the child sees). The sandbox — an AppContainer with no capabilities (no network at all,
+//! values the child sees). The sandbox — an AppContainer of its own holding only its role's capability (no network) (no network at all,
 //! no file but those granted to its SID: the binary and the spool directory), a job object and the
 //! process mitigations — is applied by the miner when it creates the process, suspended, so there is
 //! no `restrict_self` here, and no `seal_socket_creation`: an AppContainer process may create a

@@ -5646,8 +5646,9 @@ pub async fn run(
             );
             let (c, st, jr, w) = (client.clone(), state.clone(), journal.clone(), witness_rt.clone());
             let handle = tokio::spawn(async move {
+                // The lasting verdict unless the job is surely not ours (a read that fails keeps it).
                 if let Some(w) = &w {
-                    if is_ours_now(&c, jid).await {
+                    if ownership_now(&c, jid).await != Some(false) {
                         w.note_release(jid, "released by the shutdown drain at its release margin").await;
                     }
                 }
@@ -6047,16 +6048,16 @@ pub async fn run(
                     // holding whatever lands. Wait (bounded) for it to land first, while that task
                     // still drives it. Another entry of unknown deadline (no claim in flight) is
                     // released at once, as before.
-                    let ours = if deadline == 0 {
-                        match &w {
-                            Some(w) if w.drives_lock(jid) => {
-                                let w2 = w.clone();
-                                await_claim_settled(&c, &jr, jid, claim_settle_wait, move || w2.drives_lock(jid)).await
-                            }
-                            _ => is_ours_now(&c, jid).await,
+                    // Read only where it decides something: with a witness runtime (no read
+                    // otherwise), and a read that fails keeps the verdict.
+                    let ours = match &w {
+                        None => false,
+                        Some(_) if deadline != 0 => true,
+                        Some(w) if w.drives_lock(jid) => {
+                            let w2 = w.clone();
+                            await_claim_settled(&c, &jr, jid, claim_settle_wait, move || w2.drives_lock(jid)).await
                         }
-                    } else {
-                        true
+                        Some(_) => ownership_now(&c, jid).await != Some(false),
                     };
                     // The job's lasting verdict only for a lock that is ours: one whose claim never
                     // landed would be barred from this host until it ends.
@@ -8983,7 +8984,11 @@ async fn miner_brain(
         // whenever claims were held. A job no longer open gives it up.
         {
             let open: std::collections::HashSet<B256> = open_jobs.iter().map(|j| j.info.job_id).collect();
-            collateral::renew_waiting(|jid| open.contains(&jid));
+            let predicate = state.read().await.runtime_settings.claim_predicate_jobs;
+            // Only a job this host still means to claim (no witness runtime: none).
+            collateral::renew_waiting(|jid, submitter| {
+                open.contains(&jid) && witness_rt.as_ref().is_some_and(|w| w.keeps_room(submitter, predicate))
+            });
         }
 
         // Each risc0 card's job size (see `risc0_job_po2`), published for the Settings screen before
@@ -17878,7 +17883,12 @@ const ABANDON_CLAIM_SETTLE_WAIT: std::time::Duration = std::time::Duration::from
 
 /// Whether `job_id`'s record shows this prover holding it now (one read; `false` if unreadable).
 async fn is_ours_now(client: &ChainClient, job_id: B256) -> bool {
-    client.read_job_record(job_id, None).await.is_ok_and(|(rec, _)| rec.prover == client.address)
+    ownership_now(client, job_id).await == Some(true)
+}
+
+/// Whether `job_id`'s record shows this prover holding it now: `None` when it cannot be read.
+async fn ownership_now(client: &ChainClient, job_id: B256) -> Option<bool> {
+    client.read_job_record(job_id, None).await.ok().map(|(rec, _)| rec.prover == client.address)
 }
 
 /// Waits until `job_id`'s record shows this prover holding it, or it is no longer Open (another

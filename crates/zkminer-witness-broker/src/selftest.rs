@@ -22,7 +22,7 @@
 //! refuses an endpoint index past the configuration. The connector's own checks run in the miner
 //! ([`crate::connector::Connector::self_test`]).
 //!
-//! **Windows.** The sandbox is an AppContainer with no capabilities, applied by the miner at spawn
+//! **Windows.** The sandbox is an AppContainer of its own holding only its role's capability (no network), applied by the miner at spawn
 //! (`zkminer-witness-winsandbox`), and has neither seccomp nor `NO_NEW_PRIVS` nor Landlock, so the
 //! in-process checks are: [`SelfTestCheck::LandlockActive`] — the process runs in an AppContainer
 //! (its token says so; the AppContainer is what confines its files, as Landlock does on Linux) —

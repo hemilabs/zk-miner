@@ -848,14 +848,14 @@ fn renew_at(jid: B256, now: Instant) {
     });
 }
 
-/// Every reservation of a job `still_open` says is open renewed ([`renew`]: never past its
-/// stretch's end, which then cools its submitter off), every other dropped: once a tick, whatever
-/// holds the claims back.
-pub(crate) fn renew_waiting(still_open: impl Fn(B256) -> bool) {
+/// Every reservation `still_waits` says (for its job and submitter) is still waited on renewed
+/// ([`renew`]: never past its stretch's end, which then cools its submitter off), every other
+/// dropped: once a tick, whatever holds the claims back.
+pub(crate) fn renew_waiting(still_waits: impl Fn(B256, Address) -> bool) {
     let now = Instant::now();
-    let jids: Vec<B256> = with_registry(|r| r.reserved.keys().copied().collect());
-    for jid in jids {
-        if still_open(jid) {
+    let jids: Vec<(B256, Address)> = with_registry(|r| r.reserved.iter().map(|(j, v)| (*j, v.exposure.submitter)).collect());
+    for (jid, submitter) in jids {
+        if still_waits(jid, submitter) {
             renew_at(jid, now);
         } else {
             unreserve(jid);

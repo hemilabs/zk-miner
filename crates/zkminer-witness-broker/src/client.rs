@@ -601,7 +601,9 @@ impl BrokerClient {
         let req = InFlight { pending: &self.pending, id };
         // Nothing would read the answer (checked after the insert: the reader clears `pending`
         // before it finishes).
-        if self.reader.is_finished() {
+        // A violation is raised before the reader clears `pending`, under the same lock this insert
+        // took: an insert after the clear sees it, though the reader may not count as finished yet.
+        if self.violation.get().is_some() || self.reader.is_finished() {
             return Err(self.ended());
         }
         self.send(id, body, fd).await?;
