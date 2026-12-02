@@ -58,8 +58,9 @@ fn the_guest_sources_use_no_banned_name() {
     assert!(violations.is_empty(), "{violations:#?}");
 }
 
-/// The lint list is proxy-slots' (which proves, against its lint control guest, that clippy reports
-/// each of them): the two lists stay the same, comments aside.
+/// The lint list is proxy-slots' (whose script runs it against a lint control guest: the methods
+/// and types the control uses are reported; the macros are denied too, and the source scan holds
+/// them as well): the two lists stay the same, comments aside.
 #[test]
 fn the_clippy_list_is_the_proven_one() {
     let lines = |p: &str| -> Vec<String> {

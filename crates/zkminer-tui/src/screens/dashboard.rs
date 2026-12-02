@@ -722,7 +722,14 @@ fn render_wallet_staking(f: &mut Frame, area: Rect, state: &MinerState) {
         // against a 4.25 shortfall, restart, and still be 1-of-2. Truncation must never be
         // able to turn the remedy into a smaller legal number, so the command goes on its own
         // line and is kept the shortest thing here.
-        if let Some(h) = &state.collateral_headroom {
+        // While a share cap holds claims back, a verdict of "fundable" misleads (it counts free
+        // collateral only) and its line would push the cap's lines past the panel's six rows: it
+        // shows only when starved, where its remedy is the one that matters.
+        let headroom = state
+            .collateral_headroom
+            .as_ref()
+            .filter(|h| h.is_starved() || state.collateral_cap_limit.is_none());
+        if let Some(h) = headroom {
             let starved = h.is_starved();
             lines.push(Line::from(vec![
                 Span::styled("Slots fundable ", theme::dim()),
@@ -1231,6 +1238,13 @@ mod headroom_verdict_tests {
             }
             if let Some(more) = line_with(&rows, "held back") {
                 assert!(more.contains("→ 3 held back: stake more"), "{w}x{h}: [{}]", more.trim());
+            }
+            // The panel's six rows hold the cap's three lines (the verdict gives way to them).
+            if w >= 80 && h >= 40 {
+                assert!(line_with(&rows, "held back").is_some(), "{w}x{h}:
+{}", rows.join("
+"));
+                assert!(line_with(&rows, "Slots fundable").is_none(), "{w}x{h}");
             }
         }
         // No cap refusal this pass: no line.

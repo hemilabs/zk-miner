@@ -5912,8 +5912,8 @@ pub async fn run(
         };
         // Releases the drain started that are still on their ladder are released here too: a second
         // release of a job waits for the running one (`ReleaseGuard`), so they are joined below and
-        // counted, rather than left running when the miner exits.
-        let _ = &drain_released;
+        // counted, rather than left running when the miner exits (without a nonce of their own:
+        // see `releasing_now` below).
         let mut doomed: Vec<(u64, B256)> = {
             let j = journal.lock().unwrap_or_else(|e| e.into_inner());
             j.iter()
@@ -6027,7 +6027,12 @@ pub async fn run(
             // first, which only ever LOWERS the urgent job's nonce.)
             // A claim not confirmed waits for it to land before its release (below), so it reserves
             // no nonce now: one held through that wait would hold every later release behind it.
-            let pre_nonce = if deadline == 0 { None } else { client.reserve_nonce().await.ok() };
+            // Nor does one whose release is running already (the drain's, a lifecycle's): this task
+            // only waits for that one, and a nonce it reserved and gave back after this loop ended
+            // would be a hole no later release fills, holding every one behind it.
+            let releasing_now = ReleaseGuard::running(jid)
+                || drain_released.get(&jid).is_some_and(|(_, h)| !h.is_finished());
+            let pre_nonce = if deadline == 0 || releasing_now { None } else { client.reserve_nonce().await.ok() };
             let (c, st, jr, w) = (client.clone(), state.clone(), journal.clone(), witness_rt.clone());
             releasing.push((
                 jid,
@@ -17862,6 +17867,12 @@ async fn await_claim_settled(
         }
         if let Ok((rec, _)) = client.read_job_record(job_id, None).await {
             if rec.prover == client.address {
+                // Ours: the claim's task still has its post-claim steps (it records the lock in the
+                // journal); a release before they end would have its entry re-created after it.
+                // Wait (bounded) for the task to let go: under `abandoning` it does at once.
+                while in_flight() && tokio::time::Instant::now() < until {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
                 return true;
             }
             if rec.status != zkminer_chain::jobs::JOB_STATUS_OPEN {
@@ -17882,6 +17893,11 @@ static RELEASING: std::sync::Mutex<Option<std::collections::HashSet<B256>>> = st
 struct ReleaseGuard(B256);
 
 impl ReleaseGuard {
+    /// Whether a release of `job_id` is running now.
+    fn running(job_id: B256) -> bool {
+        RELEASING.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|r| r.contains(&job_id))
+    }
+
     /// `None` when a release of `job_id` is running already.
     fn take(job_id: B256) -> Option<Self> {
         let mut r = RELEASING.lock().unwrap_or_else(|p| p.into_inner());

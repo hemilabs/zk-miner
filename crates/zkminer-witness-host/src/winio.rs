@@ -41,8 +41,8 @@ fn unique(prefix: &str) -> String {
 
 /// The directory the miner's [`readonly_temp`] files live in (under the user's temp directory,
 /// which only the user can open; a sandboxed child gets a handle, never a path). It is labelled
-/// no-read-up once per process: the user's temp directory lets a Low process of the user (a GPU
-/// worker) read what is written there.
+/// no-read-up before each file is written: the user's temp directory lets a Low process of the user
+/// (a GPU worker) read what is written there.
 pub fn input_dir() -> PathBuf {
     std::env::temp_dir().join("zkminer-witness")
 }
@@ -53,11 +53,9 @@ pub fn input_dir() -> PathBuf {
 pub fn readonly_temp(name: &str, bytes: &[u8]) -> io::Result<File> {
     let dir = input_dir();
     std::fs::create_dir_all(&dir)?;
-    static LABELLED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
-    LABELLED
-        .get_or_init(|| zkminer_witness_winsandbox::label_no_read_up(&dir).map_err(|e| e.to_string()))
-        .clone()
-        .map_err(io::Error::other)?;
+    // Every time (one call): a directory removed meanwhile (a temp cleaner) and created again above
+    // would otherwise lose its label, and a failure is not kept past this file.
+    zkminer_witness_winsandbox::label_no_read_up(&dir).map_err(|e| io::Error::other(e.to_string()))?;
     let path = dir.join(unique(name));
     let mut w = std::fs::OpenOptions::new()
         .read(true)

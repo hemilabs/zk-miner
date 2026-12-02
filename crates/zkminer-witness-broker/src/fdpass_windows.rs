@@ -415,8 +415,8 @@ pub fn pull_artifact(mut remote: RemoteHandle, len: u64) -> io::Result<Vec<u8>> 
     // SAFETY: just duplicated, owned here.
     let section = unsafe { OwnedHandle::from_raw_handle(out as RawHandle) };
     // The broker names the value; whatever object it names, the miner takes it with the access a
-    // read-only mapping needs (0x4, which means something else on another kind of object) and only
-    // maps it. Refused here, by its kind, rather than by the mapping that would fail on it.
+    // read-only mapping and a query need (`FILE_MAP_READ | SECTION_QUERY`, 0x5, which mean something
+    // else on another kind of object) and only maps it. Refused here, by its kind, rather than by the mapping that would fail on it.
     if !is_section(section.as_raw_handle())? {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the broker named a handle that is not a section"));
     }

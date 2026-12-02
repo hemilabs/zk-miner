@@ -90,13 +90,36 @@ pub(crate) struct VerdictPlan {
 /// The verdict to persist for `reason`, after `prior_attempts` earlier skips of the job recorded in
 /// the store (an expired verdict still carries its count). `jitter` is a uniform draw in `[0, 1)`
 /// for the one jittered retry. While a verdict holds, the job is neither simulated nor claimed.
+/// Whether `reason` judges nothing of the job (a deferral, or a refusal that holds until this host
+/// changes): it takes no attempt and carries the count through unchanged.
+fn counts_nothing(reason: SkipReason) -> bool {
+    matches!(reason.verdict().retry, Retry::Deferred | Retry::OnHostChange)
+}
+
+/// The attempts a new verdict of `reason` builds on, given the job's last verdict (`stored`: its
+/// reason and count). A count is of one kind of refusal: a reason that ends at a number of
+/// attempts (`OnceJittered`, `Backoff`) does not inherit those another kind of refusal spent (an
+/// endpoint's timeout then a stale node's guest failure is one failure, not two). A verdict that
+/// counts nothing passes the count on either way.
+pub(crate) fn prior_attempts(stored: Option<(SkipReason, u8)>, reason: SkipReason) -> u8 {
+    match stored {
+        None => 0,
+        Some((was, n)) if counts_nothing(was) || counts_nothing(reason) || was.verdict().retry == reason.verdict().retry => n,
+        Some(_) => 0,
+    }
+}
+
 pub(crate) fn verdict_plan(reason: SkipReason, prior_attempts: u8, jitter: f64) -> VerdictPlan {
-    // A deferral is no judgement of the job and takes no attempt: the count is shared by every
-    // reason, and the backoff reasons end at a number of attempts (a job waiting minutes for
-    // collateral room, looked at every 10 s, otherwise used them all up and the next transient
-    // refusal set it aside for days).
+    // A deferral is no judgement of the job and takes no attempt: the backoff reasons end at a
+    // number of attempts (a job waiting minutes for collateral room, looked at every 10 s,
+    // otherwise used them all up and the next transient refusal set it aside for days). Nor does a
+    // refusal that holds until the host changes, looked at every hour for as long as the job is
+    // open.
     if matches!(reason.verdict().retry, Retry::Deferred) {
         return VerdictPlan { attempts: prior_attempts, ttl_secs: VERDICT_DEFERRED_TTL_SECS, final_verdict: false };
+    }
+    if matches!(reason.verdict().retry, Retry::OnHostChange) {
+        return VerdictPlan { attempts: prior_attempts, ttl_secs: VERDICT_HOST_CHANGE_TTL_SECS, final_verdict: false };
     }
     let attempts = prior_attempts.saturating_add(1);
     let final_plan = VerdictPlan { attempts, ttl_secs: VERDICT_FINAL_TTL_SECS, final_verdict: true };
@@ -728,6 +751,27 @@ pub(crate) fn short(id: B256) -> String {
 mod tests {
     use super::*;
     use zkminer_witness::verdict::SkipReason::*;
+
+    /// A count is of one kind of refusal: a once-retried reason after an endpoint's backoff is
+    /// retried once, not made final; host-change and deferred verdicts neither count nor reset.
+    #[test]
+    fn attempts_count_one_kind_of_refusal() {
+        assert_eq!(prior_attempts(None, GuestFailed), 0);
+        assert_eq!(prior_attempts(Some((OperatorEndpoint, 1)), GuestFailed), 0);
+        assert!(!verdict_plan(GuestFailed, prior_attempts(Some((OperatorEndpoint, 1)), GuestFailed), 0.5).final_verdict);
+        assert_eq!(prior_attempts(Some((GuestFailed, 1)), GuestFailed), 1);
+        assert!(verdict_plan(GuestFailed, prior_attempts(Some((GuestFailed, 1)), GuestFailed), 0.5).final_verdict);
+        // Ten hourly host-change verdicts, then one backoff refusal: not final.
+        let mut n = 0;
+        for _ in 0..10 {
+            n = verdict_plan(LimitsAboveHostMaxima, prior_attempts(Some((LimitsAboveHostMaxima, n)), LimitsAboveHostMaxima), 0.5).attempts;
+        }
+        assert_eq!(n, 0);
+        assert!(!verdict_plan(ProveResources, prior_attempts(Some((LimitsAboveHostMaxima, n)), ProveResources), 0.5).final_verdict);
+        // A deferral in between carries the backoff count through.
+        assert_eq!(prior_attempts(Some((NotAdmitted, 5)), ProveResources), 5);
+        assert_eq!(prior_attempts(Some((ProveResources, 5)), NotAdmitted), 5);
+    }
 
     #[test]
     fn routing_needs_the_tag_and_an_allowlisted_caller() {
