@@ -1943,7 +1943,7 @@ fn spawn(
             set_inheritable(handle, true)?;
         }
         // At this process's integrity: a Low worker is lowered below, before it runs. A Low worker
-        // gets this process's token with the session's logon SID deny-only (`worker_token`).
+        // gets this process's token with the marker group deny-only (`worker_token`).
         let ok = match &token {
             Some(token) => CreateProcessAsUserW(
                 token.as_raw_handle(),

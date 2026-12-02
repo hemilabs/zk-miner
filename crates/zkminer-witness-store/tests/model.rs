@@ -239,6 +239,7 @@ fn run(ops: Vec<Op>, quota: u64) {
                     wasmtime_version: None,
                     count_of: None,
                     simulation_failures: 0,
+                    backoff_verdicts: 0,
                 };
                 match s.put_verdict(&v) {
                     Ok(()) => {

@@ -1077,7 +1077,7 @@ needs that to hand the broker its sockets), and a Medium label refusing read, wr
 so no Low-integrity process of the user (a GPU worker running a hostile guest) can open one, as the
 prover's own Low workers are locked down. Every thread a sandboxed process starts locks itself the
 same way first thing (`zkminer_prover_protocol::threads`, as the prover's workers do), so neither a
-Low process nor another job's process in the same AppContainer can open one; the self-test checks
+Low process nor another job's sandboxed process (of the same role or not) can open one; the self-test checks
 it. The named pipes take only SYSTEM and the miner's user, at Medium (the default lets every process
 connect first and fail the pair), and the module and context files live in a directory labelled
 no-read-up. The folder Windows gives each AppContainer (`%LOCALAPPDATA%\Packages\<profile>\AC`,
@@ -1105,9 +1105,13 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
   only `SYNCHRONIZE`. Each sandboxed binary then makes that its token's default DACL, so every
   object it creates (the loader's own threads included) is closed to the workers from its creation.
   No other sandboxed process holds its AppContainer SID (each has its own), so another job's process
-  of the same role is kept out from the first moment too. The one opening left is to a process that
-  holds the marker and is not in an AppContainer: the miner's own user at Medium, which can end and
-  duplicate handles into a sandboxed process in any case. `ZKMINER_WORKER_KEEP_MARKER=1` starts the
+  of the same role is kept out from the first moment too. The miner also sets the new process's
+  token's default DACL so before it runs, so the threads its loader starts before `main` are closed
+  as well. The one opening left, until the lock-down, is to a process of the user that holds the
+  marker and is not in an AppContainer: the miner's user at Medium (which can end and duplicate
+  handles into a sandboxed process in any case), and a Low process of the user not started as a
+  GPU worker (another application's low-integrity helper: only the GPU workers hold the marker
+  deny-only). `ZKMINER_WORKER_KEEP_MARKER=1` starts the
   workers with the miner's token as before, for a host where a worker needs that group (the
   sandboxed processes are then open to them until the lock-down).
 - **No crash dumps of sandboxed processes** by Windows Error Reporting or a process viewer: the

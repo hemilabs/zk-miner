@@ -689,9 +689,6 @@ pub(crate) fn admit(jid: B256, job: Exposure, caps: Caps) -> CapVerdict {
             if let Some(s) = r.stretch.get_mut(&job.submitter).filter(|s| s.holder == jid) {
                 s.keep = s.keep.max(now + CLAIM_GRACE);
                 r.pending.insert(jid, (job.submitter, s.since));
-                if let Some(all) = r.all.as_mut() {
-                    all.keep = all.keep.max(now + CLAIM_GRACE);
-                }
             }
             r.held.insert(jid, job);
         }
@@ -702,6 +699,15 @@ pub(crate) fn admit(jid: B256, job: Exposure, caps: Caps) -> CapVerdict {
 /// How long an admitted job's stretch is kept for its claim to land ([`claimed`]) before it is
 /// dropped as given up (with its cool-off).
 const CLAIM_GRACE: Duration = Duration::from_secs(10 * 60);
+
+/// `jid`'s claim landed, by whatever path (a recovered lock too): the stretch it was admitted from
+/// ends without a cool-off. A no-op unless `jid` was admitted from a stretch.
+pub(crate) fn claimed_pending(jid: B256) {
+    let submitter = with_registry(|r| r.pending.get(&jid).map(|(s, _)| *s));
+    if let Some(s) = submitter {
+        claimed_at(jid, s, Instant::now());
+    }
+}
 
 /// `jid`'s claim landed: the stretch of its submitter's reservations it was admitted from ends
 /// without a cool-off, whichever job of the submitter holds it now (one that reserved while the
@@ -840,6 +846,21 @@ fn renew_at(jid: B256, now: Instant) {
             s.keep = s.keep.max(until);
         }
     });
+}
+
+/// Every reservation of a job `still_open` says is open renewed ([`renew`]: never past its
+/// stretch's end, which then cools its submitter off), every other dropped: once a tick, whatever
+/// holds the claims back.
+pub(crate) fn renew_waiting(still_open: impl Fn(B256) -> bool) {
+    let now = Instant::now();
+    let jids: Vec<B256> = with_registry(|r| r.reserved.keys().copied().collect());
+    for jid in jids {
+        if still_open(jid) {
+            renew_at(jid, now);
+        } else {
+            unreserve(jid);
+        }
+    }
 }
 
 /// `jid` no longer waits for room (judged, aborted, set aside). Its submitter's stretch and any

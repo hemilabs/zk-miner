@@ -566,8 +566,8 @@ pub async fn run_builder_abortable<S: WitnessSink>(
     abort: &AbortToken,
 ) -> anyhow::Result<(BuilderRunResult, S)> {
     let started = Instant::now();
-    let (runner_end, broker_end) = job_socketpair()?;
-    broker.register_job(registration, broker_end).await.map_err(|e| anyhow::anyhow!("register_job: {e}"))?;
+    // Everything that can fail before the registration: once registered, the job is ended below
+    // whatever happens (a job left registered keeps its sources in the broker for its life).
     #[cfg(unix)]
     let module = sealed_memfd("builder-module", run.module)?;
     #[cfg(unix)]
@@ -577,6 +577,8 @@ pub async fn run_builder_abortable<S: WitnessSink>(
     let module = crate::winio::readonly_temp("builder-module", run.module)?;
     #[cfg(windows)]
     let context = crate::winio::readonly_temp("builder-context", run.context)?;
+    let (runner_end, broker_end) = job_socketpair()?;
+    broker.register_job(registration, broker_end).await.map_err(|e| anyhow::anyhow!("register_job: {e}"))?;
     let spawner = spawner.clone();
     // Absolute: the sandbox launcher starts the runner in `/`.
     let binary = std::path::absolute(run.binary).unwrap_or_else(|_| run.binary.to_path_buf());
@@ -595,7 +597,13 @@ pub async fn run_builder_abortable<S: WitnessSink>(
         run_blocking(binary, module, context, runner_end, limits, sink, abort, &runners)
     })
     .await;
-    let (raw, sink) = joined.map_err(|e| anyhow::anyhow!("builder run thread: {e}"))?;
+    let (raw, sink) = match joined {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = broker.end_job(run.job_key).await;
+            return Err(anyhow::anyhow!("builder run thread: {e}"));
+        }
+    };
     let stats = broker.end_job(run.job_key).await.ok();
     let (module_started, summary) = decode_summary_pipe(&raw.summary_bytes);
     // An abort kill is the miner's doing, never the module's; so is a kill with the broker.

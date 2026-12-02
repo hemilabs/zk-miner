@@ -510,6 +510,7 @@ fn quota_and_floor_refuse_mid_stream() {
         wasmtime_version: None,
         count_of: None,
         simulation_failures: 0,
+        backoff_verdicts: 0,
     };
     assert!(s.put_verdict(&v).unwrap_err().is_full());
     s.pin(&pin_rec(&s, &r)).unwrap();
@@ -683,6 +684,7 @@ fn deletion_needs_no_pins_and_drops_elf_refs_and_verdicts() {
         wasmtime_version: Some((48, 0, 8)),
         count_of: None,
         simulation_failures: 0,
+        backoff_verdicts: 0,
     };
     s.put_verdict(&v).unwrap();
 
@@ -771,6 +773,7 @@ fn verdicts_persist_expire_and_stay_fixed() {
         wasmtime_version: Some((48, 0, 8)),
         count_of: None,
         simulation_failures: 0,
+        backoff_verdicts: 0,
     };
     for (j, e) in [(1, 150), (2, 250), (3, 350)] {
         s.put_verdict(&mk(j, e)).unwrap();
@@ -815,6 +818,7 @@ fn post_lock_records_are_written_on_a_full_store() {
         wasmtime_version: None,
         count_of: None,
         simulation_failures: 0,
+        backoff_verdicts: 0,
     };
     assert!(matches!(s.put_verdict(&mk(1, SkipReason::HostInternal)).unwrap_err(), StoreError::RetentionFull(_)));
     s.put_verdict(&mk(2, SkipReason::PostLockFailure)).unwrap();

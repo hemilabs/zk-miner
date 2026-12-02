@@ -50,7 +50,7 @@ fn main() {
 
     let process_start = Instant::now();
     // Its threads, those running and those to come, closed to every other process of the user: a
-    // GPU worker at Low, or another job's runner in the same AppContainer
+    // GPU worker at Low, or another job's sandboxed process (each has an AppContainer of its own)
     // (`zkminer_prover_protocol::threads`). Without that, no runner.
     if zkminer_prover_protocol::threads::keep_threads_locked(std::time::Duration::from_secs(1)).is_err() {
         std::process::exit(exit::INTERNAL);
