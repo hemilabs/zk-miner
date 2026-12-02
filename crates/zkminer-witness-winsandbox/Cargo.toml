@@ -10,6 +10,8 @@ name = "zkminer-witness-winsandbox-probe"
 path = "src/bin/probe.rs"
 
 [target.'cfg(windows)'.dependencies]
+# Every thread of a sandboxed process closed to the user's other processes.
+zkminer-prover-protocol = { workspace = true }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Networking_WinSock",

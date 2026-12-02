@@ -26,10 +26,11 @@
 //! tick; a witness job only at its next retry, so without this it lost every such race while the
 //! same submitter had inline jobs open). A reservation lasts [`RESERVATION_TTL`] unless renewed, and
 //! counts only against claims that decide after it: a witness job holding one counts the older
-//! reservations only, so two of them waiting at once never hold each other off. One job holds room
-//! for at most [`MAX_RESERVATION_HOLD`] at a stretch, then may not reserve for
+//! reservations only, so two of them waiting at once never hold each other off. A submitter's jobs
+//! hold room for at most [`MAX_RESERVATION_HOLD`] at a stretch, then may not reserve for
 //! [`RESERVATION_COOL_OFF`]: a lock that keeps the share full for days must not keep every other
-//! claim out with it.
+//! claim out with it. A reservation keeps every share that holds its job back, and is counted only
+//! by the claims competing for one of them ([`Shares`]).
 //!
 //! A job leaves the count only once its lock is settled (fulfilled, released, slashed, or no longer
 //! ours). Not once it is proven: a proof whose fulfil cannot be sent still loses the whole lock. Nor
@@ -366,6 +367,20 @@ fn decide_with_reserved(
     lock_at: &HashMap<B256, u64>,
     reserved: u128,
 ) -> CapVerdict {
+    refusals(jid, job, caps, held, lock_at, reserved).into_iter().next().unwrap_or(CapVerdict::Admit)
+}
+
+/// Every cap that refuses `job` ([`decide_with_reserved`] takes the first): a refusal for good
+/// alone, else each share whose room is taken, in the order program, submitter, stake.
+fn refusals(
+    jid: B256,
+    job: &Exposure,
+    caps: Caps,
+    held: &HashMap<B256, Exposure>,
+    lock_at: &HashMap<B256, u64>,
+    reserved: u128,
+) -> Vec<CapVerdict> {
+    let mut out = Vec::new();
     let required = job.collateral;
     let others = || held.iter().filter(|(j, _)| **j != jid).map(|(_, e)| e);
     let sum = |it: &mut dyn Iterator<Item = &Exposure>| {
@@ -373,23 +388,23 @@ fn decide_with_reserved(
     };
     if let Some(cap) = caps.job {
         if required > cap {
-            return CapVerdict::OverJob { required, cap };
+            return vec![CapVerdict::OverJob { required, cap }];
         }
         let program = sum(&mut others().filter(|e| e.program == job.program));
         if program.saturating_add(required) > cap {
-            return CapVerdict::OverProgram {
+            out.push(CapVerdict::OverProgram {
                 held: program,
                 required,
                 cap,
-            };
+            });
         }
         let submitter = sum(&mut others().filter(|e| e.submitter == job.submitter));
         if submitter.saturating_add(required) > cap {
-            return CapVerdict::OverSubmitter {
+            out.push(CapVerdict::OverSubmitter {
                 held: submitter,
                 required,
                 cap,
-            };
+            });
         }
     }
     if let Some(cap) = caps.stake {
@@ -415,14 +430,18 @@ fn decide_with_reserved(
             }
         };
         if all.saturating_add(required) > cap {
-            return CapVerdict::OverStake {
+            let v = CapVerdict::OverStake {
                 held: all,
                 required,
                 cap,
             };
+            if v.is_final() {
+                return vec![v];
+            }
+            out.push(v);
         }
     }
-    CapVerdict::Admit
+    out
 }
 
 /// The unsettled jobs held here (or being claimed), by job id, and the block each one's lock is
@@ -438,43 +457,66 @@ struct Registry {
     /// Submitters whose reservations held room for [`MAX_RESERVATION_HOLD`], and until when none of
     /// their jobs may reserve again. By submitter, not job: a fresh job id would start over.
     cooling: HashMap<Address, Instant>,
-    /// Each submitter's current stretch of reservations: its place in line, when it began, and until
-    /// when its last reservation ran. Kept for [`RESERVATION_TTL`] past that, so a reservation that
-    /// lapsed for a moment (a retry queued behind other simulations), or a next job of the same
-    /// submitter, resumes its place and its stretch rather than starting a new one.
-    stretch: HashMap<Address, (u64, Instant, Instant)>,
+    /// Each submitter's current stretch of reservations: the job that holds it and its place in
+    /// line, when the stretch began, and until when its last reservation ran. Kept for
+    /// [`RESERVATION_TTL`] past that, so a reservation that lapsed for a moment (a retry queued
+    /// behind other simulations) resumes its place, and a next job of the same submitter its
+    /// stretch, rather than starting a new one; once dropped, a stretch that did not end in a claim
+    /// costs its submitter a cool-off as long as it held room ([`Registry::purge`]).
+    stretch: HashMap<Address, (B256, u64, Instant, Instant)>,
 }
 
-/// Which share's room a reservation waits for: the cap that refused its job. It is counted only by
-/// the claims that compete for that room (the same program's, the same submitter's, or every claim
-/// for the stake's), so a job held back by its own program's or submitter's share keeps nothing
-/// from anyone else's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Share {
-    Program,
-    Submitter,
-    Stake,
-}
+/// Which shares' room a reservation waits for: every cap that refuses its job for as long as other
+/// locks are held (a job may wait for its program's and its submitter's room at once, and the
+/// stake's). It is counted only by the claims that compete for that room (the same program's, the
+/// same submitter's, or every claim for the stake's), so a job held back by its own program's or
+/// submitter's share keeps nothing from anyone else's, and none of the shares it needs is refilled
+/// by a claim that does not count it while it waits for another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Shares(u8);
 
-impl Share {
-    /// The share a refusal that holds only while other locks are held names (`None`: admitted, or
-    /// refused for good).
-    pub(crate) fn of(v: &CapVerdict) -> Option<Share> {
-        match v {
-            CapVerdict::OverProgram { .. } => Some(Share::Program),
-            CapVerdict::OverSubmitter { .. } => Some(Share::Submitter),
-            CapVerdict::OverStake { .. } if !v.is_final() => Some(Share::Stake),
-            _ => None,
-        }
+impl Shares {
+    pub(crate) const PROGRAM: Shares = Shares(1);
+    pub(crate) const SUBMITTER: Shares = Shares(2);
+    pub(crate) const STAKE: Shares = Shares(4);
+
+    fn has(self, s: Shares) -> bool {
+        self.0 & s.0 != 0
+    }
+
+    /// The shares the refusals that hold only while other locks are held name.
+    fn of(vs: &[CapVerdict]) -> Shares {
+        vs.iter().fold(Shares::default(), |acc, v| {
+            acc | match v {
+                CapVerdict::OverProgram { .. } => Shares::PROGRAM,
+                CapVerdict::OverSubmitter { .. } => Shares::SUBMITTER,
+                CapVerdict::OverStake { .. } if !v.is_final() => Shares::STAKE,
+                _ => Shares::default(),
+            }
+        })
+    }
+
+    /// Whether a claim of `claim` competes for room these shares keep for `waiting`.
+    fn compete(self, waiting: &Exposure, claim: &Exposure) -> bool {
+        self.has(Shares::STAKE)
+            || (self.has(Shares::SUBMITTER) && waiting.submitter == claim.submitter)
+            || (self.has(Shares::PROGRAM) && waiting.program == claim.program)
     }
 }
 
-/// Room kept for a job that waits to claim: what its claim would lock, the share it waits for, its
+impl std::ops::BitOr for Shares {
+    type Output = Shares;
+    fn bitor(self, o: Shares) -> Shares {
+        Shares(self.0 | o.0)
+    }
+}
+
+/// Room kept for a job that waits to claim: what its claim would lock, the shares it waits for, its
 /// place in line, and when it lapses unless renewed.
 #[derive(Debug, Clone, Copy)]
 struct Reservation {
     exposure: Exposure,
-    share: Share,
+    shares: Shares,
     seq: u64,
     until: Instant,
     /// When its submitter's stretch of reservations began.
@@ -492,7 +534,9 @@ pub(crate) const RESERVATION_TTL: Duration = Duration::from_secs(60);
 pub(crate) const MAX_RESERVATION_HOLD: Duration = Duration::from_secs(15 * 60);
 
 /// After [`MAX_RESERVATION_HOLD`], how long the submitter's jobs wait as any job does (no
-/// reservation) before one may reserve again.
+/// reservation) before one may reserve again. A stretch given up sooner (its job judged, cancelled,
+/// no longer waiting) costs as long as it held room: a caller cannot hold room nearly all the time by
+/// dropping each job just short of the limit.
 pub(crate) const RESERVATION_COOL_OFF: Duration = Duration::from_secs(15 * 60);
 
 impl Registry {
@@ -501,7 +545,8 @@ impl Registry {
     /// the same program's or submitter's for theirs): all of those when `jid` holds none (an inline
     /// claim, or a witness job deciding for the first time), else only those made before its own.
     fn counted(&self, jid: B256, job: &Exposure, now: Instant) -> std::borrow::Cow<'_, HashMap<B256, Exposure>> {
-        let own = self.reserved.get(&jid).map(|r| r.seq);
+        // A lapsed reservation of its own keeps no place in line.
+        let own = self.reserved.get(&jid).filter(|r| r.until > now).map(|r| r.seq);
         let mut extra = self
             .reserved
             .iter()
@@ -510,11 +555,7 @@ impl Registry {
                     && r.until > now
                     && !self.held.contains_key(*j)
                     && own.is_none_or(|own| r.seq < own)
-                    && match r.share {
-                        Share::Stake => true,
-                        Share::Submitter => r.exposure.submitter == job.submitter,
-                        Share::Program => r.exposure.program == job.program,
-                    }
+                    && r.shares.compete(&r.exposure, job)
             })
             .peekable();
         if extra.peek().is_none() {
@@ -526,13 +567,17 @@ impl Registry {
     }
 
     fn decide(&self, jid: B256, job: &Exposure, caps: Caps, now: Instant) -> CapVerdict {
+        self.refusals(jid, job, caps, now).into_iter().next().unwrap_or(CapVerdict::Admit)
+    }
+
+    fn refusals(&self, jid: B256, job: &Exposure, caps: Caps, now: Instant) -> Vec<CapVerdict> {
         let counted = self.counted(jid, job, now);
         // What reservations add to `counted` (none of them is on chain, whatever the chain says).
         let reserved = counted
             .iter()
             .filter(|(j, _)| !self.held.contains_key(*j))
             .fold(0u128, |s, (_, e)| s.saturating_add(e.collateral));
-        decide_with_reserved(jid, job, caps, &counted, &self.lock_at, reserved)
+        refusals(jid, job, caps, &counted, &self.lock_at, reserved)
     }
 
     /// Ends `submitter`'s stretch: its reservations dropped, none for [`RESERVATION_COOL_OFF`].
@@ -540,6 +585,26 @@ impl Registry {
         self.reserved.retain(|_, v| v.exposure.submitter != submitter);
         self.stretch.remove(&submitter);
         self.cooling.insert(submitter, now + RESERVATION_COOL_OFF);
+    }
+
+    /// Drops lapsed reservations, ended cool-offs, and stretches no reservation ran in for
+    /// [`RESERVATION_TTL`]: a stretch dropped so (not ended by a claim) costs its submitter a
+    /// cool-off as long as it held room, at most [`RESERVATION_COOL_OFF`].
+    fn purge(&mut self, now: Instant) {
+        self.reserved.retain(|_, v| v.until > now);
+        let mut ended = Vec::new();
+        self.stretch.retain(|s, (_, _, since, last)| {
+            let keep = *last + RESERVATION_TTL > now;
+            if !keep {
+                ended.push((*s, *last + last.duration_since(*since).min(RESERVATION_COOL_OFF)));
+            }
+            keep
+        });
+        for (s, until) in ended {
+            let c = self.cooling.entry(s).or_insert(until);
+            *c = (*c).max(until);
+        }
+        self.cooling.retain(|_, until| *until > now);
     }
 }
 
@@ -575,36 +640,50 @@ pub(crate) fn admit(jid: B256, job: Exposure, caps: Caps) -> CapVerdict {
     })
 }
 
-/// Keeps room for `jid`, which is ready to claim but finds `share`'s room taken by the locks held
-/// here: until [`RESERVATION_TTL`] from now, every claim competing for that room and deciding after
-/// it counts `job` as held. A job that reserved already renews its reservation and keeps its place
-/// in line. Whether it holds room now; `false` when:
+/// Keeps room for `jid`, which is ready to claim but finds room it needs taken by the locks held
+/// here: until [`RESERVATION_TTL`] from now, every claim competing for the shares that refuse it
+/// (under `caps`, as it decides now) and deciding after it counts `job` as held. A job that reserved
+/// already renews its reservation (the shares as they refuse it now) and keeps its place in line.
+/// Whether it holds room now; `false` (and any reservation it held is dropped) when:
 /// - another job of its submitter holds a reservation (one at a time per submitter: many jobs of
 ///   one caller must not add up to keep everyone else out);
-/// - it waits for the stake's room and another job holds that already (one at a time);
+/// - it waits for the stake's room, or its program's, and another job holds that already (one at a
+///   time);
 /// - its submitter's reservations held room for [`MAX_RESERVATION_HOLD`] (they are dropped, and none
 ///   of its jobs may reserve for [`RESERVATION_COOL_OFF`]), or are cooling off.
-pub(crate) fn reserve(jid: B256, job: Exposure, share: Share) -> bool {
-    reserve_at(jid, job, share, Instant::now())
+pub(crate) fn reserve(jid: B256, job: Exposure, caps: Caps) -> bool {
+    let now = Instant::now();
+    let shares = with_registry(|r| {
+        r.purge(now);
+        Shares::of(&r.refusals(jid, &job, caps, now))
+    });
+    reserve_shares_at(jid, job, shares, now)
 }
 
-fn reserve_at(jid: B256, job: Exposure, share: Share, now: Instant) -> bool {
+fn reserve_shares_at(jid: B256, job: Exposure, shares: Shares, now: Instant) -> bool {
     with_registry(|r| {
-        r.reserved.retain(|_, v| v.until > now);
-        r.cooling.retain(|_, until| *until > now);
-        r.stretch.retain(|_, (_, _, last)| *last + RESERVATION_TTL > now);
+        r.purge(now);
         let submitter = job.submitter;
-        if r.cooling.contains_key(&submitter) {
-            return false;
-        }
-        let taken = r.reserved.iter().any(|(j, v)| {
-            *j != jid && (v.exposure.submitter == submitter || (share == Share::Stake && v.share == Share::Stake))
-        });
+        let taken = r.cooling.contains_key(&submitter)
+            || r.reserved.iter().any(|(j, v)| {
+                *j != jid
+                    && (v.exposure.submitter == submitter
+                        || (shares.has(Shares::STAKE) && v.shares.has(Shares::STAKE))
+                        || (shares.has(Shares::PROGRAM)
+                            && v.shares.has(Shares::PROGRAM)
+                            && v.exposure.program == job.program))
+            });
         if taken {
+            r.reserved.remove(&jid);
             return false;
         }
+        // The same job keeps its place; a next job of the submitter its stretch, at the back.
         let (seq, since) = match r.stretch.get(&submitter) {
-            Some((seq, since, _)) => (*seq, *since),
+            Some((holder, seq, since, _)) if *holder == jid => (*seq, *since),
+            Some((_, _, since, _)) => {
+                r.next_seq += 1;
+                (r.next_seq, *since)
+            }
             None => {
                 r.next_seq += 1;
                 (r.next_seq, now)
@@ -616,8 +695,8 @@ fn reserve_at(jid: B256, job: Exposure, share: Share, now: Instant) -> bool {
         }
         // Never past the stretch's end.
         let until = (now + RESERVATION_TTL).min(since + MAX_RESERVATION_HOLD);
-        r.reserved.insert(jid, Reservation { exposure: job, share, seq, until, since });
-        r.stretch.insert(submitter, (seq, since, until));
+        r.reserved.insert(jid, Reservation { exposure: job, shares, seq, until, since });
+        r.stretch.insert(submitter, (jid, seq, since, until));
         true
     })
 }
@@ -631,14 +710,12 @@ pub(crate) fn renew(jid: B256) {
 
 fn renew_at(jid: B256, now: Instant) {
     with_registry(|r| {
+        // A lapsed reservation is not renewed (the stretch it ran in costs its cool-off once
+        // dropped); a live one never runs past its stretch's end (`until` is clamped to it).
+        r.purge(now);
         let Some(v) = r.reserved.get(&jid).copied() else { return };
-        // Past the stretch's end (lapsed or not: a job no card could take for a while is renewed
-        // only now): its submitter cools off.
         if now.duration_since(v.since) >= MAX_RESERVATION_HOLD {
             r.cool_off(v.exposure.submitter, now);
-            return;
-        }
-        if v.until <= now {
             return;
         }
         let until = (now + RESERVATION_TTL).min(v.since + MAX_RESERVATION_HOLD);
@@ -646,13 +723,14 @@ fn renew_at(jid: B256, now: Instant) {
             v.until = until;
         }
         if let Some(s) = r.stretch.get_mut(&v.exposure.submitter) {
-            s.2 = until;
+            s.3 = until;
         }
     });
 }
 
 /// `jid` no longer waits for room (judged, aborted, set aside). Its submitter's stretch and any
-/// cool-off stay: a next job of the same submitter does not start over.
+/// cool-off stay: a next job of the same submitter does not start over, and a stretch given up
+/// costs its cool-off once dropped.
 pub(crate) fn unreserve(jid: B256) {
     with_registry(|r| {
         r.reserved.remove(&jid);
@@ -1463,6 +1541,15 @@ mod tests {
     }
 
     /// Drops every entry and reservation of `ids` (the registry is process-wide).
+    /// `reserve` with the shares given (the code under test works them out from the caps).
+    fn reserve(jid: B256, job: Exposure, shares: Shares) -> bool {
+        reserve_shares_at(jid, job, shares, Instant::now())
+    }
+
+    fn reserve_at(jid: B256, job: Exposure, shares: Shares, now: Instant) -> bool {
+        reserve_shares_at(jid, job, shares, now)
+    }
+
     fn clear(ids: &[B256]) {
         for id in ids {
             forget(*id);
@@ -1512,7 +1599,7 @@ mod tests {
         record(a, job(2, 7, FLOOR));
         record(b, job(3, 7, FLOOR));
         assert!(matches!(check(witness, &lock, caps), CapVerdict::OverSubmitter { held, .. } if held == 2 * FLOOR));
-        reserve(witness, lock, Share::Submitter);
+        reserve(witness, lock, Shares::SUBMITTER);
         assert!(is_reserved(witness));
         // One inline lock settles: the next inline claim of the same submitter finds the room kept.
         forget(a);
@@ -1529,7 +1616,7 @@ mod tests {
         assert!(matches!(check(inline, &inline_lock, caps), CapVerdict::OverSubmitter { held, .. } if held == 2 * FLOOR));
         // Another submitter's inline claim is not held back by this submitter's reservation.
         clear(&[witness]);
-        reserve(witness, lock, Share::Submitter);
+        reserve(witness, lock, Shares::SUBMITTER);
         assert_eq!(check(inline, &job(4, 8, FLOOR), caps), CapVerdict::Admit);
     }
 
@@ -1545,16 +1632,16 @@ mod tests {
         // Two jobs of the program, of different submitters, waiting for its share.
         let (lock, lock2) = (job(1, 8, FLOOR), job(1, 9, FLOOR));
         // Room for one more lock beside `held`: both fit alone, and both wait in line.
-        reserve(first, lock, Share::Program);
-        reserve(second, lock2, Share::Program);
+        reserve(first, lock, Shares::PROGRAM);
+        reserve(second, lock2, Shares::PROGRAM);
         assert_eq!(check(first, &lock, caps), CapVerdict::Admit, "the older reservation ignores the newer");
         assert!(
             matches!(check(second, &lock2, caps), CapVerdict::OverProgram { held: h, .. } if h == 2 * FLOOR),
             "the newer one counts the older"
         );
         // A renewal keeps its place in line.
-        reserve(second, lock2, Share::Program);
-        reserve(first, lock, Share::Program);
+        reserve(second, lock2, Shares::PROGRAM);
+        reserve(first, lock, Shares::PROGRAM);
         assert_eq!(check(first, &lock, caps), CapVerdict::Admit);
         assert_eq!(admit(first, lock, caps), CapVerdict::Admit);
         // Once `first` holds its lock, `second` waits for real room.
@@ -1574,13 +1661,13 @@ mod tests {
         let caps = jc(Some(150 * HEMI));
         let lock = job(1, 7, FLOOR);
         let start = Instant::now();
-        reserve_at(witness, lock, Share::Submitter, start);
+        reserve_at(witness, lock, Shares::SUBMITTER, start);
         let at = |d: Duration| with_registry(|r| r.decide(inline, &lock, caps, start + d));
         assert_ne!(at(Duration::ZERO), CapVerdict::Admit);
         assert_ne!(at(RESERVATION_TTL - Duration::from_secs(1)), CapVerdict::Admit);
         assert_eq!(at(RESERVATION_TTL), CapVerdict::Admit, "lapsed");
         // A renewal extends it.
-        reserve_at(witness, lock, Share::Submitter, start + Duration::from_secs(30));
+        reserve_at(witness, lock, Shares::SUBMITTER, start + Duration::from_secs(30));
         assert_ne!(at(RESERVATION_TTL), CapVerdict::Admit);
         // Forgetting the job's intent does not drop it; taking it back does.
         forget(witness);
@@ -1589,8 +1676,8 @@ mod tests {
         assert_eq!(check(inline, &lock, caps), CapVerdict::Admit);
     }
 
-    /// One job holds room for at most `MAX_RESERVATION_HOLD` at a stretch, renewals included; then it
-    /// waits without for `RESERVATION_COOL_OFF`, and may reserve again after.
+    /// A submitter's jobs hold room for at most `MAX_RESERVATION_HOLD` at a stretch, renewals
+    /// included; then they wait without for `RESERVATION_COOL_OFF`, and may reserve again after.
     #[test]
     fn a_reservation_is_held_for_a_bounded_stretch_then_cools_off() {
         let _turn = registry_turn();
@@ -1602,17 +1689,17 @@ mod tests {
         // Renewed every 10 s: held all the way to the limit.
         let mut t = Duration::ZERO;
         while t < MAX_RESERVATION_HOLD {
-            assert!(reserve_at(witness, lock, Share::Submitter, start + t), "renewal at {t:?}");
+            assert!(reserve_at(witness, lock, Shares::SUBMITTER, start + t), "renewal at {t:?}");
             t += Duration::from_secs(10);
         }
         // Past it: dropped, and the room is free for others at once.
-        assert!(!reserve_at(witness, lock, Share::Submitter, start + MAX_RESERVATION_HOLD));
+        assert!(!reserve_at(witness, lock, Shares::SUBMITTER, start + MAX_RESERVATION_HOLD));
         assert_eq!(with_registry(|r| r.decide(inline, &lock, caps, start + MAX_RESERVATION_HOLD)), CapVerdict::Admit);
         // Cooling off: no reservation, however often it asks.
         let cool = start + MAX_RESERVATION_HOLD;
-        assert!(!reserve_at(witness, lock, Share::Submitter, cool + RESERVATION_COOL_OFF - Duration::from_secs(1)));
+        assert!(!reserve_at(witness, lock, Shares::SUBMITTER, cool + RESERVATION_COOL_OFF - Duration::from_secs(1)));
         // Then a new stretch, at the back of the line.
-        assert!(reserve_at(witness, lock, Share::Submitter, cool + RESERVATION_COOL_OFF));
+        assert!(reserve_at(witness, lock, Shares::SUBMITTER, cool + RESERVATION_COOL_OFF));
         with_registry(|r| r.cooling.clear());
     }
 
@@ -1626,26 +1713,26 @@ mod tests {
         let _cleared = Cleared::new(&[first, second]);
         let (lock, lock2) = (job(1, 7, FLOOR), job(2, 8, FLOOR));
         let start = Instant::now();
-        assert!(reserve_at(first, lock, Share::Submitter, start));
-        assert!(reserve_at(second, lock2, Share::Submitter, start + Duration::from_secs(1)));
+        assert!(reserve_at(first, lock, Shares::SUBMITTER, start));
+        assert!(reserve_at(second, lock2, Shares::SUBMITTER, start + Duration::from_secs(1)));
         // `second` stays renewed; `first` lapses (renewed 70 s later, 10 s after its lifetime) and
         // keeps its place ahead.
-        assert!(reserve_at(second, lock2, Share::Submitter, start + Duration::from_secs(50)));
-        assert!(reserve_at(first, lock, Share::Submitter, start + Duration::from_secs(70)));
+        assert!(reserve_at(second, lock2, Shares::SUBMITTER, start + Duration::from_secs(50)));
+        assert!(reserve_at(first, lock, Shares::SUBMITTER, start + Duration::from_secs(70)));
         let seq = |j| with_registry(|r| r.reserved.get(&j).map(|v| v.seq));
         assert!(seq(first) < seq(second));
         // Renewed that way all along, it still reaches the hold limit.
         let mut t = Duration::from_secs(70);
         while t + Duration::from_secs(70) < MAX_RESERVATION_HOLD {
             t += Duration::from_secs(70);
-            assert!(reserve_at(first, lock, Share::Submitter, start + t), "at {t:?}");
+            assert!(reserve_at(first, lock, Shares::SUBMITTER, start + t), "at {t:?}");
         }
-        assert!(!reserve_at(first, lock, Share::Submitter, start + MAX_RESERVATION_HOLD));
+        assert!(!reserve_at(first, lock, Shares::SUBMITTER, start + MAX_RESERVATION_HOLD));
         with_registry(|r| r.cooling.clear());
         // Quiet for longer than a lifetime past its last reservation: a new stretch, at the back.
         let later = start + MAX_RESERVATION_HOLD + RESERVATION_TTL * 3;
-        assert!(reserve_at(second, lock2, Share::Submitter, later));
-        assert!(reserve_at(first, lock, Share::Submitter, later + Duration::from_secs(1)));
+        assert!(reserve_at(second, lock2, Shares::SUBMITTER, later));
+        assert!(reserve_at(first, lock, Shares::SUBMITTER, later + Duration::from_secs(1)));
         assert!(seq(second) < seq(first));
     }
 
@@ -1660,7 +1747,7 @@ mod tests {
         let start = Instant::now();
         renew_at(witness, start);
         assert!(!with_registry(|r| r.reserved.contains_key(&witness)), "renew makes no reservation");
-        assert!(reserve_at(witness, lock, Share::Submitter, start));
+        assert!(reserve_at(witness, lock, Shares::SUBMITTER, start));
         renew_at(witness, start + Duration::from_secs(50));
         assert_eq!(with_registry(|r| r.reserved[&witness].until), start + Duration::from_secs(110));
         // Renewed every 50 s up to close to the end: clamped to it.
@@ -1690,27 +1777,114 @@ mod tests {
         let caps = Caps { job: Some(250 * HEMI), stake: Some(500 * HEMI), chain: None };
         let start = Instant::now();
         // Submitter 7's share waits: another submitter's claim does not count it, its own do.
-        assert!(reserve_at(a, job(1, 7, 200 * HEMI), Share::Submitter, start));
+        assert!(reserve_at(a, job(1, 7, 200 * HEMI), Shares::SUBMITTER, start));
         assert_eq!(with_registry(|r| r.decide(inline, &job(2, 8, 250 * HEMI), caps, start)), CapVerdict::Admit);
         assert_ne!(with_registry(|r| r.decide(inline, &job(3, 7, 100 * HEMI), caps, start)), CapVerdict::Admit);
         // One reservation per submitter: a second job of 7 waits without one.
-        assert!(!reserve_at(b, job(4, 7, 100 * HEMI), Share::Submitter, start));
+        assert!(!reserve_at(b, job(4, 7, 100 * HEMI), Shares::SUBMITTER, start));
         // One for the stake: a second stake-wide wait (another submitter) gets none.
-        assert!(reserve_at(c, job(5, 9, 100 * HEMI), Share::Stake, start));
-        assert!(!reserve_at(d, job(6, 10, 100 * HEMI), Share::Stake, start));
+        assert!(reserve_at(c, job(5, 9, 100 * HEMI), Shares::STAKE, start));
+        assert!(!reserve_at(d, job(6, 10, 100 * HEMI), Shares::STAKE, start));
         // Rotating job ids does not start a new stretch: 7's next job continues a's.
         unreserve(a);
-        assert!(reserve_at(e, job(7, 7, 200 * HEMI), Share::Submitter, start + Duration::from_secs(30)));
+        assert!(reserve_at(e, job(7, 7, 200 * HEMI), Shares::SUBMITTER, start + Duration::from_secs(30)));
         assert_eq!(with_registry(|r| r.reserved[&e].since), start);
         // Renewed as a waiting job is, it reaches the end of the stretch a began, and 7 cools off.
         let mut t = Duration::from_secs(80);
         while t < MAX_RESERVATION_HOLD {
-            assert!(reserve_at(e, job(7, 7, 200 * HEMI), Share::Submitter, start + t), "at {t:?}");
+            assert!(reserve_at(e, job(7, 7, 200 * HEMI), Shares::SUBMITTER, start + t), "at {t:?}");
             t += Duration::from_secs(50);
         }
-        assert!(!reserve_at(e, job(7, 7, 200 * HEMI), Share::Submitter, start + MAX_RESERVATION_HOLD));
-        assert!(!reserve_at(b, job(4, 7, 100 * HEMI), Share::Submitter, start + MAX_RESERVATION_HOLD + Duration::from_secs(1)));
+        assert!(!reserve_at(e, job(7, 7, 200 * HEMI), Shares::SUBMITTER, start + MAX_RESERVATION_HOLD));
+        assert!(!reserve_at(b, job(4, 7, 100 * HEMI), Shares::SUBMITTER, start + MAX_RESERVATION_HOLD + Duration::from_secs(1)));
         with_registry(|r| r.cooling.clear());
+    }
+
+    /// A job its program's and its submitter's room both hold back reserves both: neither share is
+    /// refilled by the claims of the other while it waits for one (it never saw both free at once).
+    #[test]
+    fn a_reservation_waits_for_every_share_that_refuses_it() {
+        let _turn = registry_turn();
+        let ids: Vec<B256> = (0xc1..=0xc5).map(B256::repeat_byte).collect();
+        let _cleared = Cleared::new(&ids);
+        let (p1_lock, s_lock, w, other_p1, s_other) = (ids[0], ids[1], ids[2], ids[3], ids[4]);
+        let caps = Caps { job: Some(300 * HEMI), stake: None, chain: None };
+        // Program 1 is held by submitter 8, submitter 7 by its program 2 job.
+        record(p1_lock, job(1, 8, 150 * HEMI));
+        record(s_lock, job(2, 7, 150 * HEMI));
+        let waiting = job(1, 7, 200 * HEMI);
+        assert!(super::reserve(w, waiting, caps));
+        assert_eq!(with_registry(|r| r.reserved[&w].shares), Shares::PROGRAM | Shares::SUBMITTER);
+        // Program 1's room frees: another submitter's program 1 claim still counts the reservation,
+        // and so does a claim of submitter 7's for another program.
+        forget(p1_lock);
+        assert_ne!(check(other_p1, &job(1, 9, 150 * HEMI), caps), CapVerdict::Admit);
+        forget(s_lock);
+        assert_ne!(check(s_other, &job(3, 7, 150 * HEMI), caps), CapVerdict::Admit);
+        assert_eq!(check(w, &waiting, caps), CapVerdict::Admit);
+    }
+
+    /// A stretch given up before its end (the job dropped just short of the limit) costs its
+    /// submitter a cool-off as long as it held room; a stretch that ends in a claim costs none.
+    #[test]
+    fn a_stretch_given_up_costs_a_cool_off_as_long_as_it_held() {
+        let _turn = registry_turn();
+        let ids: Vec<B256> = (0xc6..=0xc9).map(B256::repeat_byte).collect();
+        let _cleared = Cleared::new(&ids);
+        let (a, b, c, d) = (ids[0], ids[1], ids[2], ids[3]);
+        let start = Instant::now();
+        let held = Duration::from_secs(14 * 60);
+        let mut t = Duration::ZERO;
+        while t <= held {
+            assert!(reserve_at(a, job(1, 7, FLOOR), Shares::SUBMITTER, start + t), "at {t:?}");
+            t += Duration::from_secs(50);
+        }
+        let last = start + t - Duration::from_secs(50);
+        unreserve(a);
+        // Its last reservation ran a TTL past its last renewal, and the stretch a TTL past that: then
+        // it is gone, and 7 cools off for as long as it held.
+        let after = last + 2 * RESERVATION_TTL + Duration::from_secs(1);
+        assert!(!reserve_at(b, job(2, 7, FLOOR), Shares::SUBMITTER, after));
+        let cooled = with_registry(|r| r.cooling[&job(1, 7, FLOOR).submitter]);
+        assert!(cooled >= after + Duration::from_secs(13 * 60), "{:?}", cooled - after);
+        assert!(reserve_at(b, job(2, 7, FLOOR), Shares::SUBMITTER, cooled));
+        unreserve(b);
+        with_registry(|r| { r.stretch.clear(); r.cooling.clear(); });
+        // Admitted: no cool-off.
+        assert!(reserve_at(c, job(3, 8, FLOOR), Shares::SUBMITTER, start));
+        assert_eq!(admit(c, job(3, 8, FLOOR), Caps::default()), CapVerdict::Admit);
+        assert!(reserve_at(d, job(4, 8, FLOOR), Shares::SUBMITTER, start + Duration::from_secs(200)));
+    }
+
+    /// A job that may not reserve again (another holds the stake's room it now waits for) loses
+    /// the reservation it held: it is not renewed on until the stretch's end. A next job of the
+    /// submitter goes to the back of the line, and one program's room is kept for one job.
+    #[test]
+    fn a_refused_reservation_is_dropped_and_a_next_job_queues_at_the_back() {
+        let _turn = registry_turn();
+        let ids: Vec<B256> = (0xca..=0xcf).map(B256::repeat_byte).collect();
+        let _cleared = Cleared::new(&ids);
+        let (w, x, y, z, q, n) = (ids[0], ids[1], ids[2], ids[3], ids[4], ids[5]);
+        let start = Instant::now();
+        // n first in line (it lapses below).
+        assert!(reserve_at(n, job(3, 11, FLOOR), Shares::SUBMITTER, start));
+        assert!(reserve_at(w, job(1, 7, FLOOR), Shares::SUBMITTER, start));
+        assert!(reserve_at(x, job(2, 8, FLOOR), Shares::STAKE, start));
+        assert!(!reserve_at(w, job(1, 7, FLOOR), Shares::STAKE, start + Duration::from_secs(5)));
+        assert!(!with_registry(|r| r.reserved.contains_key(&w)));
+        // One per program's room.
+        assert!(reserve_at(y, job(3, 9, FLOOR), Shares::PROGRAM, start));
+        assert!(!reserve_at(z, job(3, 10, FLOOR), Shares::PROGRAM, start));
+        // 7's next job keeps the stretch but not w's place: it is behind y.
+        assert!(reserve_at(q, job(4, 7, FLOOR), Shares::SUBMITTER, start + Duration::from_secs(10)));
+        let seq = |j| with_registry(|r| r.reserved[&j].seq);
+        assert!(seq(q) > seq(y));
+        assert_eq!(with_registry(|r| r.reserved[&q].since), start);
+        // A lapsed reservation keeps no place: n, deciding, counts y's though y is newer than its own.
+        assert!(seq(n) < seq(y));
+        with_registry(|r| r.reserved.get_mut(&n).unwrap().until = start + Duration::from_secs(1));
+        let counted = with_registry(|r| r.counted(n, &job(3, 11, FLOOR), start + Duration::from_secs(2)).contains_key(&y));
+        assert!(counted);
     }
 
     /// A chain figure of no known block cannot say which held jobs it includes, so the stake-wide sum
@@ -1727,7 +1901,7 @@ mod tests {
         };
         let other_submitter = job(2, 8, FLOOR);
         assert_eq!(check(inline, &other_submitter, caps), CapVerdict::Admit);
-        reserve(witness, job(1, 7, FLOOR), Share::Stake);
+        reserve(witness, job(1, 7, FLOOR), Shares::STAKE);
         // 150 on chain + 100 reserved + 100 asked > 300 (before: max(100, 150) + 100 fit).
         assert!(matches!(
             check(inline, &other_submitter, caps),
@@ -1749,7 +1923,7 @@ mod tests {
         };
         let other_submitter = job(2, 8, FLOOR);
         assert_eq!(check(inline, &other_submitter, caps), CapVerdict::Admit);
-        reserve(witness, job(1, 7, FLOOR), Share::Stake);
+        reserve(witness, job(1, 7, FLOOR), Shares::STAKE);
         assert!(matches!(
             check(inline, &other_submitter, caps),
             CapVerdict::OverStake { held, .. } if held == 250 * HEMI

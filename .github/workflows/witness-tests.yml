@@ -5,6 +5,11 @@ name: Witness and claim tests
 # the broker's hemi-code reader, the tx-inclusion statement; and on Windows the AppContainer sandbox
 # (its self-test), the broker's pipes and sections, and the prover's worker sandbox. build-windows.yml
 # runs only by hand, and the Linux workflows run none of these.
+#
+# Not run here: the tests that need anvil (they skip without it: ZKMINER_ANVIL_TESTS_REQUIRED is
+# unset) and the sandboxed broker's read of a public endpoint, which needs ICMP time-exceeded
+# replies for its near-hop check (hosted runners get none) and a live third-party RPC; run those by
+# hand. The hosted Windows runner is an elevated administrator, unlike a miner's console.
 
 on:
   push:
@@ -15,6 +20,11 @@ on:
       - "crates/zkminer-prover/**"
       - "crates/zkminer-witness/**"
       - "crates/zkminer-witness-*/**"
+      - "crates/zkminer-netguard/**"
+      - "crates/zkminer-config/**"
+      - "crates/zkminer-chain/**"
+      - "crates/zkminer-prover-protocol/**"
+      - "crates/zkminer-strategy/**"
       - "reference/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -28,6 +38,11 @@ on:
       - "crates/zkminer-prover/**"
       - "crates/zkminer-witness/**"
       - "crates/zkminer-witness-*/**"
+      - "crates/zkminer-netguard/**"
+      - "crates/zkminer-config/**"
+      - "crates/zkminer-chain/**"
+      - "crates/zkminer-prover-protocol/**"
+      - "crates/zkminer-strategy/**"
       - "reference/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -89,6 +104,8 @@ jobs:
       - name: "Claim path, dashboard, prover worker sandbox"
         run: cargo test --locked --bins -p zkminer-cli --lib -p zkminer-tui -p zkminer-prover
       - name: "Broker: pipes, sections, silence; hemi-code batches; the real AppContainer hand-off"
-        run: cargo test --locked -p zkminer-witness-broker --lib --test hemi_code_batches --test windows_sandboxed
-      - name: "Witness sandbox: self-test (33 checks), process lock-down, import check"
+        run: cargo test --locked -p zkminer-witness-broker --lib --test hemi_code_batches --test windows_sandboxed -- --skip a_handed_socket_reaches_a_public_https_endpoint
+      - name: "Witness host: the miner's side of the sandbox (temp files, pipes, grants)"
+        run: cargo test --locked -p zkminer-witness-host --lib
+      - name: "Witness sandbox: self-test (36 checks), process and thread lock-down, import check"
         run: cargo test --locked -p zkminer-witness-winsandbox

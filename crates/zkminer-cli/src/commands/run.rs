@@ -7016,6 +7016,14 @@ fn claim_summary_due(
     }
 }
 
+/// The dashboard's "Capped" lines: written only when they change (every pass sets them, and the
+/// write lock is the one the dashboard reads under).
+async fn set_cap_limit(state: &SharedState, v: Option<zkminer_tui::state::CapLimitView>) {
+    if state.read().await.collateral_cap_limit != v {
+        state.write().await.collateral_cap_limit = v;
+    }
+}
+
 /// Publishes a pass that held every claim before looking at a job.
 async fn publish_claim_hold(
     state: &SharedState,
@@ -7027,7 +7035,7 @@ async fn publish_claim_hold(
         ..ClaimOutlook::default()
     };
     // A pass held back decides no cap: the share-cap line of an earlier pass no longer holds.
-    state.write().await.collateral_cap_limit = None;
+    set_cap_limit(state, None).await;
     publish_claim_outlook(state, outlook, &[], &[], last_logged).await;
 }
 
@@ -8980,7 +8988,7 @@ async fn miner_brain(
                 publish_claim_hold(&state, why.into(), &mut last_claim_summary).await;
             } else {
                 // Nothing open: no share cap holds anything back.
-                state.write().await.collateral_cap_limit = None;
+                set_cap_limit(&state, None).await;
                 publish_claim_outlook(
                     &state,
                     ClaimOutlook::default(),
@@ -11840,10 +11848,14 @@ async fn miner_brain(
         // below for why that suppresses it.
         let mut headroom_reported = false;
         // Every pass, so the line goes once the cap no longer holds anything back.
-        state.write().await.collateral_cap_limit = cap_limit.map(|mut c| {
-            c.jobs = cap_refused;
-            c
-        });
+        set_cap_limit(
+            &state,
+            cap_limit.map(|mut c| {
+                c.jobs = cap_refused;
+                c
+            }),
+        )
+        .await;
         {
             let on_chain_avail = stake_info
                 .as_ref()

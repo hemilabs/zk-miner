@@ -46,6 +46,10 @@ zeroize = { workspace = true }
 # Windows: named-pipe channels, handle passing by duplication, pagefile-backed artifact sections,
 # sockets handed over with WSADuplicateSocketW, delete-on-close spool files, the AppContainer check.
 [target.'cfg(windows)'.dependencies]
+# Its pipes' descriptor (`pipe::PipeSecurity`).
+zkminer-witness-winsandbox = { path = "../zkminer-witness-winsandbox" }
+# Every thread of a sandboxed process closed to the user's other processes.
+zkminer-prover-protocol = { workspace = true }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Networking_WinSock",
