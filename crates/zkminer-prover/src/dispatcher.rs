@@ -12403,7 +12403,8 @@ impl WorkerPool {
         }
 
         // Phase 2: SIGTERM all PIDs (idle workers already got Shutdown; busy ones
-        // can't read IPC, but SIGTERM's default handler terminates them cleanly)
+        // can't read IPC, so SIGTERM ends them: by its default handler, or on macOS
+        // by the SP1 worker's own handler, which ends its server first; see below)
         for (key, entry) in self
             .workers
             .iter()
