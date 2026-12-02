@@ -3800,7 +3800,9 @@ name = "hemiprove-tx-inclusion-methods"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "risc0-binfmt",
  "risc0-build",
+ "tempfile",
 ]
 
 [[package]]
