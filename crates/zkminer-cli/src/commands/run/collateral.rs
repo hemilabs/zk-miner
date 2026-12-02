@@ -629,15 +629,35 @@ pub(crate) fn check(jid: B256, job: &Exposure, caps: Caps) -> CapVerdict {
 /// room.
 pub(crate) fn admit(jid: B256, job: Exposure, caps: Caps) -> CapVerdict {
     with_registry(|r| {
-        let v = r.decide(jid, &job, caps, Instant::now());
+        let now = Instant::now();
+        let v = r.decide(jid, &job, caps, now);
         if v == CapVerdict::Admit {
+            // Its reservation becomes the held entry. The stretch it ran in ends only once the
+            // claim lands ([`claimed`]): a claim not sent, lost or failed must not have reset its
+            // submitter's hold limit and cool-off. Kept meanwhile for the claim's time.
             if r.reserved.remove(&jid).is_some() {
-                r.stretch.remove(&job.submitter);
+                if let Some(s) = r.stretch.get_mut(&job.submitter).filter(|s| s.0 == jid) {
+                    s.3 = s.3.max(now + CLAIM_GRACE);
+                }
             }
             r.held.insert(jid, job);
         }
         v
     })
+}
+
+/// How long an admitted job's stretch is kept for its claim to land ([`claimed`]) before it is
+/// dropped as given up (with its cool-off).
+const CLAIM_GRACE: Duration = Duration::from_secs(10 * 60);
+
+/// `jid`'s claim landed: the stretch of its submitter's reservations it was admitted from ends
+/// without a cool-off.
+pub(crate) fn claimed(jid: B256, submitter: Address) {
+    with_registry(|r| {
+        if r.stretch.get(&submitter).is_some_and(|s| s.0 == jid) {
+            r.stretch.remove(&submitter);
+        }
+    });
 }
 
 /// Keeps room for `jid`, which is ready to claim but finds room it needs taken by the locks held
@@ -1850,10 +1870,24 @@ mod tests {
         assert!(reserve_at(b, job(2, 7, FLOOR), Shares::SUBMITTER, cooled));
         unreserve(b);
         with_registry(|r| { r.stretch.clear(); r.cooling.clear(); });
-        // Admitted: no cool-off.
-        assert!(reserve_at(c, job(3, 8, FLOOR), Shares::SUBMITTER, start));
+        // Admitted and claimed: no cool-off.
+        let now = Instant::now();
+        assert!(reserve_at(c, job(3, 8, FLOOR), Shares::SUBMITTER, now));
         assert_eq!(admit(c, job(3, 8, FLOOR), Caps::default()), CapVerdict::Admit);
-        assert!(reserve_at(d, job(4, 8, FLOOR), Shares::SUBMITTER, start + Duration::from_secs(200)));
+        claimed(c, job(3, 8, FLOOR).submitter);
+        forget(c);
+        assert!(reserve_at(d, job(4, 8, FLOOR), Shares::SUBMITTER, now + Duration::from_secs(200)));
+        unreserve(d);
+        with_registry(|r| { r.stretch.clear(); r.cooling.clear(); });
+        // Admitted, but the claim never landed: the stretch goes on, and costs its cool-off once
+        // dropped.
+        let now = Instant::now();
+        assert!(reserve_at(c, job(3, 8, FLOOR), Shares::SUBMITTER, now));
+        assert_eq!(admit(c, job(3, 8, FLOOR), Caps::default()), CapVerdict::Admit);
+        forget(c);
+        assert_eq!(with_registry(|r| r.reserved.get(&d).is_none() && r.stretch.contains_key(&job(4, 8, FLOOR).submitter)), true);
+        assert!(reserve_at(d, job(4, 8, FLOOR), Shares::SUBMITTER, now + Duration::from_secs(5)));
+        assert_eq!(with_registry(|r| r.reserved[&d].since), now, "the next job continues the stretch");
     }
 
     /// A job that may not reserve again (another holds the stake's room it now waits for) loses

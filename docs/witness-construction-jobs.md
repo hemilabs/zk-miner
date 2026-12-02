@@ -1077,8 +1077,9 @@ same way first thing (`zkminer_prover_protocol::threads`, as the prover's worker
 Low process nor another job's process in the same AppContainer can open one; the self-test checks
 it. The named pipes take only SYSTEM and the miner's user, at Medium (the default lets every process
 connect first and fail the pair), and the module and context files live in a directory labelled
-no-read-up. The loader also prefers System32 for every image, so no DLL is taken from beside a
-sandboxed binary.
+no-read-up. The loader also searches System32 first for every image (a known system DLL is never
+taken from beside a sandboxed binary); a DLL found only beside it is refused before the spawn, by
+the import check above, and could not be read by the AppContainer anyway.
 
 The broker's control calls time out after 30 s each; a broker that sends nothing at all for 90 s
 while calls wait is a violation (its process is ended, `PAGE: WITNESS-BROKER-CUT-OFF`). A call is
@@ -2238,8 +2239,9 @@ provider units, retention bytes.
   the fulfil, as for an inline claim in flight.
 - **An abandon waits for a claim not confirmed.** Abandoning (a second stop, or the drain's budget
   run out), a lock whose claim was sent but not confirmed is released once the claim lands, after up
-  to 120 s (within the release join's budget), not at once: before it lands there is no lock of ours
-  on chain to release. A witness lock claimed meanwhile is left to that release, not proven.
+  to 120 s, 30 s under a supervised stop (the wait ends 15 s before the release join's budget,
+  which a service manager's stop leaves at 45 s), not at once: before it lands there is no lock of
+  ours on chain to release. A witness lock claimed meanwhile is left to that release, not proven.
 - **One release of a job at a time.** A second release of a lock (the drain's near-deadline pass
   while a recovery release runs) waits for the first instead of sending another `releaseJob`.
 - Never downgrade below a witness-capable release while witness locks are held.

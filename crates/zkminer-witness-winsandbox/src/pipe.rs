@@ -38,7 +38,6 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// A pipe name no other pipe of this process has, with a random part.
 /// A named pipe's descriptor: SYSTEM and its owner (this user) every right, nobody else (the
 /// default also lets Everyone read, so any process of the box could connect before this process's
 /// own client and fail the pair), and a Medium label refusing read and write up, so no Low process
@@ -64,6 +63,7 @@ impl PipeSecurity {
     }
 }
 
+/// A pipe name no other pipe of this process has, with a random part.
 fn unique_name() -> Vec<u16> {
     use std::hash::{BuildHasher, Hasher};
     let r = std::collections::hash_map::RandomState::new()

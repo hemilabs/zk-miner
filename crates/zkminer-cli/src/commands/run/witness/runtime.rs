@@ -458,13 +458,12 @@ impl WitnessPlan {
     }
 }
 
-/// Whether a verdict of `reason` leaves a job's collateral reservation in place: a refusal of this
-/// host's for the moment (a card, the signer, disk or RAM, an endpoint), not of the job.
+/// Whether a verdict of `reason` leaves a job's collateral reservation in place: a deferral of
+/// this host's for the moment (a card, the signer), not a judgement of the job. A backoff reason
+/// (disk or RAM, an endpoint, the host) is retried after minutes: holding room through that would
+/// keep it from other claims for nothing.
 fn keeps_reservation(reason: SkipReason) -> bool {
-    matches!(
-        reason,
-        SkipReason::NotAdmitted | SkipReason::HostBusy | SkipReason::ProveResources | SkipReason::OperatorEndpoint | SkipReason::HostInternal
-    )
+    matches!(reason, SkipReason::NotAdmitted | SkipReason::HostBusy)
 }
 
 /// The claim gate's answer for a job that passed every gate but the collateral room its claim
@@ -1727,13 +1726,16 @@ impl WitnessRuntime {
     /// caller when the reason blames the caller.
     async fn record_verdict(&self, jid: B256, caller: Address, reason: SkipReason, detail: &str) {
         // A job judged otherwise no longer waits for room: its reservation goes. One held back by
-        // this host for the moment (no card free, the signer busy, disk, RAM, an endpoint) keeps
-        // it: dropping it there gave the room away just as the locks in it had settled (it lapses
-        // on its own if the job is not looked at again).
+        // this host for the moment (no card free, the signer busy) keeps it: dropping it there gave
+        // the room away just as the locks in it had settled. It is looked at again in
+        // CAP_WAIT_RETRY_SECS, as a job waiting for room is: the pass that looks renews the
+        // reservation, which a set-aside job of a minute would let lapse (it lapses on its own if
+        // the job is not looked at again).
         if !keeps_reservation(reason) {
             run::collateral::unreserve(jid);
         }
-        self.record_verdict_with(jid, caller, reason, detail, None).await;
+        let retry = (keeps_reservation(reason) && run::collateral::is_reserved(jid)).then_some(CAP_WAIT_RETRY_SECS);
+        self.record_verdict_with(jid, caller, reason, detail, retry).await;
     }
 
     /// `jid` passed every gate but the collateral room its claim needs, which locks held here take:
@@ -1757,7 +1759,8 @@ impl WitnessRuntime {
         let prior = match &store {
             Some(s) => {
                 let s = s.clone();
-                blocking(move || s.verdict(jid)).await.ok().and_then(|r| r.ok()).flatten().map_or(0, |v| v.attempts)
+                let last = blocking(move || s.verdict(jid)).await.ok().and_then(|r| r.ok()).flatten();
+                super::policy::prior_attempts(last.map(|v| (v.reason, v.attempts)), reason)
             }
             None => 0,
         };
@@ -2574,7 +2577,11 @@ impl WitnessRuntime {
         //    high-water mark, the receipt, the re-read of jobs().prover).
         let outcome = with_lane(Lane::Lock, self.client.claim_job_idempotent(jid, gate.reservation)).await;
         let lock_block = match outcome {
-            Ok(ClaimOutcome::Claimed(r)) => r.block,
+            Ok(ClaimOutcome::Claimed(r)) => {
+                // The claim landed: its submitter's stretch of reservations ends without a cool-off.
+                run::collateral::claimed(jid, gate.exposure.submitter);
+                r.block
+            }
             Ok(ClaimOutcome::LostRace) => {
                 if prior {
                     tracing::warn!("witness job {}: another prover reads as holding it while an earlier claim of ours is unresolved; recovery decides", short(jid));
@@ -2638,10 +2645,21 @@ impl WitnessRuntime {
             .await
             .map(|(r, _)| r.locked_collateral)
             .unwrap_or(0);
+        // Only onto the entry the claim's intent wrote: one gone meanwhile was settled by a release
+        // (the shutdown's abandon) or recovery, and must not come back as a lock still held.
+        let mut settled = false;
         run::journal_update(&self.journal, |j| {
+            if !j.entries.contains_key(&jid) {
+                settled = true;
+                return;
+            }
             j.mark_claimed(jid, None, lock_deadline);
             j.note_lock_seen(jid, Some(lock_block), view.reopenCount);
         });
+        if settled {
+            tracing::info!("witness job {}: its lock was released meanwhile; not tracked", short(jid));
+            return None;
+        }
         {
             let mut s = self.state.write().await;
             s.open_jobs.retain(|j| j.info.job_id != jid);
@@ -4415,11 +4433,16 @@ mod tests {
         let v = s.as_ref().unwrap().store.verdict(jid).unwrap().unwrap();
         // A deferral takes no attempt (the backoff reasons' count is shared).
         assert_eq!((v.attempts, v.expires_at - v.recorded_at), (0, CAP_WAIT_RETRY_SECS));
-        // Held back by this host for the moment (no card, the signer): it keeps its room.
+        // Held back by this host for the moment (no card, the signer): it keeps its room, and is
+        // looked at again soon, so the pass that does renews it before it lapses.
         rt.record_verdict(jid, Address::ZERO, SkipReason::NotAdmitted, "no card free").await;
         assert!(run::collateral::is_reserved(jid));
         let v = s.as_ref().unwrap().store.verdict(jid).unwrap().unwrap();
-        assert_eq!(v.expires_at - v.recorded_at, super::super::policy::VERDICT_DEFERRED_TTL_SECS);
+        assert_eq!(v.expires_at - v.recorded_at, CAP_WAIT_RETRY_SECS);
+        // A backoff reason (RAM, an endpoint) gives the room up: it is retried after minutes.
+        rt.record_verdict(jid, Address::ZERO, SkipReason::ProveResources, "RAM busy").await;
+        assert!(!run::collateral::is_reserved(jid));
+        assert!(run::collateral::reserve(jid, exposure, run::collateral::Caps::default()));
         // Judged otherwise: it no longer waits for room.
         rt.record_verdict(jid, Address::ZERO, SkipReason::DeadlineMargin, "too late").await;
         assert!(!run::collateral::is_reserved(jid));

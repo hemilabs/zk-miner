@@ -9,8 +9,9 @@
 //!   (no outbound or inbound connection, loopback included: AppContainer loopback is refused unless
 //!   exempted, and nothing here exempts it), and reaches only the objects whose ACLs name its SID or
 //!   ALL APPLICATION PACKAGES: not the user's profile, not the miner's key, configuration or journal.
-//!   Its token is Low integrity and filtered of privileges. The files a role needs (its binary and
-//!   DLLs; the broker's spool) are granted to its SID by [`grant`].
+//!   Its token is Low integrity and filtered of privileges. The files a role needs (its binary,
+//!   never the DLLs beside it; the broker's config, keys and spool) are granted to its SID by
+//!   [`grant`].
 //! - **A job object** assigned at creation (`PROC_THREAD_ATTRIBUTE_JOB_LIST`): a memory cap counted
 //!   on committed memory, an active-process limit (1: no child, and the child-process policy below
 //!   refuses one besides), a weighted CPU share, kill-on-close (the process dies with the miner's
@@ -326,7 +327,10 @@ pub fn imported_local_dlls(program: &Path) -> std::io::Result<Vec<String>> {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a PE image"));
     }
     let dir = program.parent().unwrap_or(Path::new("."));
-    Ok(pe_imports(&bytes)
+    let Some(imports) = pe_imports(&bytes) else {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "its import table cannot be read"));
+    };
+    Ok(imports
         .into_iter()
         // API-set names resolve inside the loader, never to a file beside the program.
         .filter(|name| {
@@ -341,21 +345,35 @@ pub fn imported_local_dlls(program: &Path) -> std::io::Result<Vec<String>> {
         .collect())
 }
 
-/// The DLL names in a PE image's import directory (empty if it cannot be parsed).
-fn pe_imports(b: &[u8]) -> Vec<String> {
-    let u16_at = |o: usize| b.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]]) as usize);
-    let u32_at = |o: usize| b.get(o..o + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize);
+/// The most sections the loader accepts in an image (and more than any real one has).
+const PE_MAX_SECTIONS: usize = 96;
+/// Bounds on what the import table may hold before the image counts as unreadable: a crafted one
+/// could otherwise keep the spawn scanning for minutes and allocate the file's size per name.
+const PE_MAX_IMPORTS: usize = 4096;
+const PE_MAX_NAME: usize = 256;
+
+/// The DLL names in a PE image's import directory; `None` if it cannot be read within bounds (no
+/// PE header, a section table past the end, more sections or imports than any real image has).
+fn pe_imports(b: &[u8]) -> Option<Vec<String>> {
+    let u16_at = |o: usize| b.get(o..o.checked_add(2)?).map(|s| u16::from_le_bytes([s[0], s[1]]) as usize);
+    let u32_at = |o: usize| b.get(o..o.checked_add(4)?).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize);
     let mut out = Vec::new();
-    let Some(pe) = u32_at(0x3c) else { return out };
-    if b.get(pe..pe + 4) != Some(b"PE\0\0") {
-        return out;
+    let pe = u32_at(0x3c)?;
+    if b.get(pe..pe.checked_add(4)?) != Some(b"PE\0\0") {
+        return None;
     }
-    let (Some(nsec), Some(opt_size)) = (u16_at(pe + 6), u16_at(pe + 20)) else { return out };
+    let (nsec, opt_size) = (u16_at(pe + 6)?, u16_at(pe + 20)?);
     let opt = pe + 24;
     // PE32+ (0x20b): the data directories start at offset 112 of the optional header.
     let dirs = opt + if u16_at(opt) == Some(0x20b) { 112 } else { 96 };
-    let Some(import_rva) = u32_at(dirs + 8) else { return out };
+    let import_rva = u32_at(dirs + 8)?;
     let sections = opt + opt_size;
+    if nsec > PE_MAX_SECTIONS || sections + 40 * nsec > b.len() {
+        return None;
+    }
+    if import_rva == 0 {
+        return Some(out);
+    }
     let to_off = |rva: usize| -> Option<usize> {
         (0..nsec).find_map(|i| {
             let s = sections + 40 * i;
@@ -363,16 +381,20 @@ fn pe_imports(b: &[u8]) -> Vec<String> {
             (rva >= va && rva < va + vsize.max(1)).then(|| rva - va + raw)
         })
     };
-    let Some(mut d) = to_off(import_rva) else { return out };
+    let mut d = to_off(import_rva)?;
     while let Some(name_rva) = u32_at(d + 12).filter(|&n| n != 0) {
+        if out.len() >= PE_MAX_IMPORTS {
+            return None;
+        }
         // A truncated or corrupt image may point past its end: that name is skipped, not read.
         if let Some(rest) = to_off(name_rva).and_then(|o| b.get(o..)) {
+            let rest = &rest[..rest.len().min(PE_MAX_NAME)];
             let end = rest.iter().position(|&c| c == 0).unwrap_or(rest.len());
             out.push(String::from_utf8_lossy(&rest[..end]).into_owned());
         }
         d += 20;
     }
-    out
+    Some(out)
 }
 
 /// [`grant_program`] to `role`'s AppContainer, once per process for each pair (a grant persists in
@@ -380,20 +402,39 @@ fn pe_imports(b: &[u8]) -> Vec<String> {
 pub fn grant_program_once(program: &Path, role: Role) -> Result<(), SandboxError> {
     use std::collections::HashSet;
     use std::sync::Mutex;
-    // Keyed by the file as it is now too (its size and time): a binary replaced in place (an update)
-    // is a new file with no entry for the container, granted again rather than refused until a
-    // restart.
-    type Granted = (PathBuf, Role, Option<(u64, std::time::SystemTime)>);
+    // Keyed by the file as it is now too: its size and its change time, which moves with any write,
+    // rename or ACL change (the grant's own included, so it is read after the grant). A binary
+    // replaced in place, an update or the same build extracted again with its old modified time, is
+    // a new file with no entry for the container: granted again rather than refused until a restart.
+    type Granted = (PathBuf, Role, Option<(u64, i64)>);
     static DONE: Mutex<Option<HashSet<Granted>>> = Mutex::new(None);
-    let identity = std::fs::metadata(program).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
-    let key = (program.to_path_buf(), role, identity);
+    let key = |p: &Path| (p.to_path_buf(), role, file_identity(p));
     let mut done = DONE.lock().unwrap_or_else(|p| p.into_inner());
-    if done.as_ref().is_some_and(|d| d.contains(&key)) {
+    let now = key(program);
+    if now.2.is_some() && done.as_ref().is_some_and(|d| d.contains(&now)) {
         return Ok(());
     }
     grant_program(program, &container_sid(role)?)?;
-    done.get_or_insert_with(HashSet::new).insert(key);
+    done.get_or_insert_with(HashSet::new).insert(key(program));
     Ok(())
+}
+
+/// A file's size and change time (`FILE_BASIC_INFO::ChangeTime`), `None` if unreadable.
+fn file_identity(path: &Path) -> Option<(u64, i64)> {
+    use windows_sys::Win32::Storage::FileSystem::{FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO};
+    let f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: an open handle and a buffer of the size passed.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            f.as_raw_handle() as HANDLE,
+            FileBasicInfo,
+            (&mut info as *mut FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    (ok != 0).then_some((len, info.ChangeTime))
 }
 
 /// The resource caps of one sandboxed process.
@@ -1020,7 +1061,7 @@ mod pe_tests {
     #[test]
     fn imports_of_a_truncated_image_never_panic() {
         let b = std::fs::read(std::env::current_exe().unwrap()).unwrap();
-        let full = pe_imports(&b);
+        let full = pe_imports(&b).expect("this test binary's imports");
         assert!(full.iter().any(|d| d.eq_ignore_ascii_case("kernel32.dll")), "{full:?}");
         let mut len = 0;
         while len < b.len() {
@@ -1028,11 +1069,23 @@ mod pe_tests {
             len += 1 + len / 7;
         }
         // Garbage, and a header that points everywhere.
-        assert!(pe_imports(&[0xff; 4096]).is_empty());
+        assert!(pe_imports(&[0xff; 4096]).is_none());
         let mut bad = b[..4096.min(b.len())].to_vec();
         for x in bad.iter_mut().skip(0x40) {
             *x = 0xff;
         }
         let _ = pe_imports(&bad);
+    }
+
+    /// A crafted image (every section the header allows, names with no end) is refused at once,
+    /// not scanned for minutes.
+    #[test]
+    fn an_image_beyond_any_real_one_is_refused_quickly() {
+        let mut b = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let pe = u32::from_le_bytes(b[0x3c..0x40].try_into().unwrap()) as usize;
+        b[pe + 6..pe + 8].copy_from_slice(&0xffffu16.to_le_bytes());
+        let t = std::time::Instant::now();
+        assert!(pe_imports(&b).is_none());
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
     }
 }

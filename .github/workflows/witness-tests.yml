@@ -4,7 +4,8 @@ name: Witness and claim tests
 # nor anvil nor the risc0 toolchain: the collateral caps and reservations, the drain, the dashboard,
 # the broker's hemi-code reader, the tx-inclusion statement; and on Windows the AppContainer sandbox
 # (its self-test), the broker's pipes and sections, and the prover's worker sandbox. build-windows.yml
-# runs only by hand, and the Linux workflows run none of these.
+# runs only by hand, and the other Linux workflows run few of these (netguard-linux.yml the broker's
+# library tests).
 #
 # Not run here: the tests that need anvil (they skip without it: ZKMINER_ANVIL_TESTS_REQUIRED is
 # unset) and the sandboxed broker's read of a public endpoint, which needs ICMP time-exceeded
@@ -25,6 +26,8 @@ on:
       - "crates/zkminer-chain/**"
       - "crates/zkminer-prover-protocol/**"
       - "crates/zkminer-strategy/**"
+      - "crates/zkminer-contracts/**"
+      - "hemiprove-abi/**"
       - "reference/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -43,6 +46,8 @@ on:
       - "crates/zkminer-chain/**"
       - "crates/zkminer-prover-protocol/**"
       - "crates/zkminer-strategy/**"
+      - "crates/zkminer-contracts/**"
+      - "hemiprove-abi/**"
       - "reference/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -81,6 +86,12 @@ jobs:
         run: cargo test --locked --bins -p zkminer-cli --lib -p zkminer-tui -p hemiprove-tx-inclusion
       - name: "Broker: hemi-code batches against a mock node (no anvil)"
         run: cargo test --locked -p zkminer-witness-broker --test hemi_code_batches
+      - name: "Contract bindings pinned against hemiprove-abi"
+        run: cargo test --locked -p zkminer-contracts
+      - name: "Guest lints: the source scans and the shared clippy list (the ELF checks need the risc0 toolchain)"
+        env:
+          RISC0_SKIP_BUILD: "1"
+        run: cargo test --locked -p hemiprove-tx-inclusion-methods -p hemiprove-proxy-slots-methods --test guest_lints -- --skip elf
 
   windows:
     runs-on: windows-2022
