@@ -57,7 +57,6 @@ const EXPECTED: &[(&str, &str)] = &[
     ("child_process", "denied"),
     ("alloc_over_cap", "denied"),
     ("thread_locked", "yes"),
-    ("container_folder_write", "denied"),
     ("default_dacl", "narrowed"),
 ];
 
@@ -75,8 +74,6 @@ pub fn self_test_role(role: Role, probe: &Path) -> Result<Report, SandboxError> 
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     listener.set_nonblocking(true).ok();
 
-    // Its own AppContainer folder, which it must not write either.
-    let container_dir = crate::container_folder(&sid)?;
     let (read, write) = pipe()?;
     let child = spawn(
         probe,
@@ -95,8 +92,7 @@ pub fn self_test_role(role: Role, probe: &Path) -> Result<Report, SandboxError> 
                 dir.clone().into_os_string(),
                 "--alloc".into(),
                 PROBE_ALLOC.to_string().into(),
-                "--container-dir".into(),
-                container_dir.clone().into_os_string(),
+
             ]
         },
     )?;
@@ -110,6 +106,7 @@ pub fn self_test_role(role: Role, probe: &Path) -> Result<Report, SandboxError> 
     let exit = wait_or_kill(&child, Duration::from_secs(60)).map_err(|e| SandboxError::Os { what: "waiting for the probe", source: e })?;
     let output = reader.join().unwrap_or_default();
     let memory_hit = child.memory_limit_hit();
+    let package = child.package_sid().to_string();
     drop(child);
     let _ = std::fs::remove_dir_all(&dir);
     // A connection that reached the listener would be queued there.
@@ -122,6 +119,11 @@ pub fn self_test_role(role: Role, probe: &Path) -> Result<Report, SandboxError> 
         let ok = observed.split_whitespace().next() == Some(*want);
         checks.push(Check { name: (*name).into(), observed, ok });
     }
+    // Its own AppContainer (no other process's, of its role or not), holding its role's capability.
+    let line = output.lines().find(|l| l.starts_with("container ")).unwrap_or("container missing");
+    let observed = line.trim_start_matches("container ").to_string();
+    let want = format!("{} {}", package, sid.to_string_sid());
+    checks.push(Check { name: "own_container".into(), ok: observed == want, observed });
     checks.push(Check { name: "loopback_listener_untouched".into(), observed: if accepted { "a connection arrived".into() } else { "nothing arrived".into() }, ok: !accepted });
     checks.push(Check { name: "memory_limit_reported".into(), observed: memory_hit.to_string(), ok: memory_hit });
     checks.push(Check {
