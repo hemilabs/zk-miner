@@ -58,6 +58,7 @@ const EXPECTED: &[(&str, &str)] = &[
     ("alloc_over_cap", "denied"),
     ("thread_locked", "yes"),
     ("container_folder_write", "denied"),
+    ("default_dacl", "narrowed"),
 ];
 
 /// Runs the probe inside `role`'s sandbox. `probe` is `zkminer-witness-winsandbox-probe`.

@@ -8,6 +8,8 @@ pub mod sp1_shm;
 pub mod suite;
 pub mod sys_rand;
 #[cfg(windows)]
+pub mod logon;
+#[cfg(windows)]
 pub mod threads;
 pub mod types;
 

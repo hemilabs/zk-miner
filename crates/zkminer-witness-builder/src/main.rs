@@ -55,6 +55,11 @@ fn main() {
     if zkminer_prover_protocol::threads::keep_threads_locked(std::time::Duration::from_secs(1)).is_err() {
         std::process::exit(exit::INTERNAL);
     }
+    // Every object it creates from now on (the loader's own threads included) closed to the GPU
+    // workers from its creation (`zkminer_prover_protocol::logon::narrow_default_dacl`).
+    if zkminer_prover_protocol::logon::narrow_default_dacl().is_err() {
+        std::process::exit(exit::INTERNAL);
+    }
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     let Some((handles, rest)) = split_handles(&args) else {
         // No channels to report on: the exit status is the only signal.

@@ -128,6 +128,7 @@ fn main() {
     #[cfg(windows)]
     if let Err(e) = if witness_execute {
         zkminer_prover_protocol::threads::keep_threads_locked(std::time::Duration::from_secs(1))
+            .and_then(|()| zkminer_prover_protocol::logon::narrow_default_dacl().map(|_| ()))
     } else {
         zkminer_prover_protocol::threads::lock_threads()
     } {

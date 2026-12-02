@@ -965,7 +965,11 @@ Worth knowing:
   a proof whose start is not recorded would never reach that limit. If a zkVM
   works on your card only at Medium, `ZKMINER_WINDOWS_LOW_IL_WORKERS=0` runs every worker at
   Medium, where a guest that breaks out can read the key: it is paged at every start (`PAGE:
-  MEDIUM-WORKERS`) and `zkminer doctor` warns.
+  MEDIUM-WORKERS`) and `zkminer doctor` warns. The workers hold one rarely granted group of your
+  token deny-only (`This Organization`, else the authentication package's, `LOCAL` or `Local
+  account`), which keeps them out of the witness sandboxes' processes as they are created; if a
+  worker fails on your host for want of it, `ZKMINER_WORKER_KEEP_MARKER=1` starts them with your
+  token as before.
 
   Restore points (Volume Shadow Copies, made by System Protection and some backup tools) keep
   old copies of files with the label each had when the snapshot was taken, and a Low-integrity
