@@ -57,6 +57,7 @@ const EXPECTED: &[(&str, &str)] = &[
     ("child_process", "denied"),
     ("alloc_over_cap", "denied"),
     ("thread_locked", "yes"),
+    ("container_folder_write", "denied"),
 ];
 
 /// Runs the probe inside `role`'s sandbox. `probe` is `zkminer-witness-winsandbox-probe`.
@@ -73,6 +74,8 @@ pub fn self_test_role(role: Role, probe: &Path) -> Result<Report, SandboxError> 
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     listener.set_nonblocking(true).ok();
 
+    // Its own AppContainer folder, which it must not write either.
+    let container_dir = crate::container_folder(&sid)?;
     let (read, write) = pipe()?;
     let child = spawn(
         probe,
@@ -91,6 +94,8 @@ pub fn self_test_role(role: Role, probe: &Path) -> Result<Report, SandboxError> 
                 dir.clone().into_os_string(),
                 "--alloc".into(),
                 PROBE_ALLOC.to_string().into(),
+                "--container-dir".into(),
+                container_dir.clone().into_os_string(),
             ]
         },
     )?;

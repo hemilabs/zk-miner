@@ -144,6 +144,18 @@ fn second_open_is_refused_while_the_lock_is_held() {
     assert_eq!(b.open_report().tmp_entries_removed, 0, "the dropped writer cleaned up after itself");
 }
 
+/// Windows: `.lock` refuses read and write up, so no Low-integrity process of the user can take it
+/// while the miner does not hold it.
+#[cfg(windows)]
+#[test]
+fn the_lock_file_is_closed_to_low_integrity() {
+    let d = tmpdir();
+    let _s = open(d.path());
+    let out = std::process::Command::new("icacls").arg(d.path().join(".lock")).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains(r"Mandatory Label\Medium Mandatory Level:(NW,NR)"), "{text}");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn refuses_unsupported_filesystems_as_root() {

@@ -174,7 +174,10 @@ verdict or a verdict that judges the job takes it back. A submitter's jobs hold 
 minutes at a stretch (a lapse of under a minute, or its next job, which joins the back of the line,
 does not start a new stretch), then wait 15 minutes without, retried every 60 s as any deferred job,
 so a lock of days does not keep other claims out with it. A stretch that ends otherwise than in a
-claim (its job judged, cancelled, given up) costs as long a wait as it held room. A waiting job counts only the reservations older than its own, so two waiting jobs never hold
+claim (its job judged, cancelled, given up) costs as long a wait as it held room. All reservations
+together, whatever their submitters, hold room for at most 30 minutes without a break (a pause of a
+minute with none starts over, as does a claim that lands with nothing else reserved), then none may
+reserve for 15 minutes: callers taking turns with many addresses are held to that. A waiting job counts only the reservations older than its own, so two waiting jobs never hold
 each other off. Deferrals (this one among them) take no attempt from the job's count, on which the
 backoff reasons end. Inline claims apply the same caps once a job is evaluated: one the miner would
 claim but the cap holds back is reported as such (the claims summary, the dashboard's "Capped"
@@ -1077,7 +1080,11 @@ same way first thing (`zkminer_prover_protocol::threads`, as the prover's worker
 Low process nor another job's process in the same AppContainer can open one; the self-test checks
 it. The named pipes take only SYSTEM and the miner's user, at Medium (the default lets every process
 connect first and fail the pair), and the module and context files live in a directory labelled
-no-read-up. The loader also searches System32 first for every image (a known system DLL is never
+no-read-up. Each role's own AppContainer folder (`%LOCALAPPDATA%\Packages\zkminer.witness.*\AC`,
+which Windows makes writable to the container) is left readable only, so no runner can leave files
+there for another job's, nor fill the disk from it; the self-test checks it (13 checks per role).
+The retention store's `.lock` is labelled no-read-up too, so no Low process can hold it while the
+miner does not. The loader also searches System32 first for every image (a known system DLL is never
 taken from beside a sandboxed binary); a DLL found only beside it is refused before the spawn, by
 the import check below, and could not be read by the AppContainer anyway.
 
@@ -1098,9 +1105,11 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
   descriptor gives the user no right to read their memory.
 - **Any Medium process of the user can end a sandboxed process or duplicate a handle into it**
   (the rights the miner needs, which the descriptor cannot give the miner alone).
-- **The runner's AppContainer folder** (`%LOCALAPPDATA%\Packages\zkminer.witness.runner\AC`) is
-  writable to every runner, whichever job's: a runner writes nothing there, but a compromised one could
-  leave files for the next or fill the disk.
+- **The GPU workers' segment directories** are writable by every Low worker (they share the
+  user's identity and integrity, and GPU drivers rule out an AppContainer for them): one worker
+  could rewrite another's segments. A proof made from them fails its worker's own check of the
+  receipt against the image and journal, so it is never submitted; the job's proof is retried, as
+  for any failed proof.
 
 - **No system-call filter.** Windows has nothing like seccomp: the kernel surface is narrowed
   (win32k off, no new processes, an AppContainer token) but not to a list of calls. A builder or
@@ -1131,8 +1140,8 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
   cap 256 MiB) and reports from inside: an AppContainer token, Low integrity, no internet, no
   loopback (and nothing reached the test's loopback listener), no read of a user file, no write to a
   user directory, no child process, a 512 MiB commit refused and the memory limit reported, a clean
-  exit, and a thread started after its lock-down that names no user or package SID: 12 checks in 3
-  roles, 36 in all. Then the broker's self-test, as on Linux. It runs at
+  exit, a thread started after its lock-down that names no user or package SID, and no write to its
+  own AppContainer folder: 13 checks in 3 roles, 39 in all. Then the broker's self-test, as on Linux. It runs at
   startup and hourly, like §10.3's, and any failure keeps or switches serving off
   (`PAGE: WITNESS-DISABLED`). `zkminer witness self-test` runs both by hand, and `zkminer doctor`
   runs the sandbox part (its "witness sandbox" line fails only when `[witness] enabled` is set).

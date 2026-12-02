@@ -540,7 +540,9 @@ pub(crate) use execute::execute_main;
 ///   `ExecutorEnvBuilder::build`, overriding `keccak_max_po2`. The request is the one source: the
 ///   launcher passes an empty environment, and the worker sets the variable from
 ///   `WitnessExecuteRequest::keccak_po2` after reading the request and before it starts any thread
-///   (the executor's segment thread is the first). An inherited value is overwritten.
+///   (the executor's segment thread is the first). An inherited value is overwritten. (On Windows
+///   the thread lock-down's re-lock thread runs already; it reads no environment, and the
+///   environment there is the OS's, set and read under its own lock.)
 ///
 /// [`WitnessExecuteRequest`]: zkminer_prover_protocol::WitnessExecuteRequest
 /// [`WitnessExecuteResponse`]: zkminer_prover_protocol::WitnessExecuteResponse
