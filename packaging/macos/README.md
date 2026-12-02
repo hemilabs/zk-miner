@@ -235,6 +235,13 @@ proves nothing), `zkminer benchmark` (its `SP1:` line), the start of `zkminer ru
 `provers/zkminer-prove-sp1 --sp1-metal-memory` (its `switch:` line) say which of these decided and
 why. `install.sh` prints the first of these at the end. Turning it on elsewhere does not lift the SP1 worker's own memory rules below.
 
+`provers/zkminer-prove-sp1 --benchmark`, run by hand, follows the same switch for the Mac it runs on
+(it does not read `config.toml`): on an M5 Max with 36 GB or more it proves; on any other Mac it
+stops at once with "BENCHMARK DECLINED: SP1 on Metal is off by default: ..." (exit 1), naming the
+rule, this Mac's chip and memory. `ZKMINER_SP1_METAL=1 provers/zkminer-prove-sp1 --benchmark` runs it
+on any Mac. The worker's memory rules still apply: it may choose the smaller `2^27` settings, or
+refuse to start its server, for the Mac's memory. `ZKMINER_SP1_METAL=0` declines on every Mac.
+
 - **Macs.** 24 GB of RAM or more. A Mac with less is not supported, and `install.sh` does not
   install the SP1 prover there. On a 24 GB Mac the SP1 worker may still decline SP1 at start
   ("this Mac can never have the 22.25 GiB free ..."): its smallest settings need that much memory

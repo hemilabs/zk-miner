@@ -470,6 +470,25 @@ fn dup_cloexec(fd: std::os::unix::io::RawFd) -> std::io::Result<std::os::unix::i
     Ok(new)
 }
 
+/// The worker's log: `tracing` to stderr, which the dispatcher reads and forwards to its own log.
+///
+/// Without reporting its own write errors (`log_internal_errors(false)`; item KS1D-WRK, finding U4).
+/// `tracing_subscriber::fmt()` reports them by default, with `eprintln!` to the same stderr. Once the
+/// dispatcher is SIGKILLed, nothing reads that pipe, every write fails with EPIPE, and that
+/// `eprintln!` panics, in whichever thread logged: the footprint guard died that way on its "the
+/// dispatcher is gone" line, before it ended anything, and the worker and its server proved on for
+/// nobody until the proof in flight ended (about 45 s). A line that cannot be written is lost either
+/// way.
+fn init_logging() {
+    tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .log_internal_errors(false)
+        .init();
+}
+
 fn main() {
     // Started by the SDK as `~/.sp1/bin/zkminer-confined-<server>`: the shim that runs the real
     // `sp1-gpu-server` confined (confinement.rs). Before anything else; it does not return.
@@ -527,12 +546,7 @@ fn main() {
     #[cfg(windows)]
     let mut ipc_stdout = zkminer_prover_protocol::ipc::take_ipc_stdout();
 
-    tracing_subscriber::fmt()
-        .with_writer(io::stderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    init_logging();
 
     // macOS (ZS4): leave a background launch's scheduling policy, which the server this worker
     // starts would inherit, and run the main thread at user-initiated QoS, while this is the only
@@ -567,6 +581,20 @@ fn main() {
     if args.iter().any(|a| a == metal_report::FLAG) {
         std::process::exit(metal_report::run());
     }
+    // macOS (item KS1D-WRK): `--benchmark` by hand follows SP1 on Metal's switch for this Mac as the
+    // miner does (on by default only on an M5 Max, not an Ultra, with at least 36 GiB;
+    // `ZKMINER_SP1_METAL=1` runs it on any other Mac, `=0` declines). Before the guard, the reapers
+    // and the server's install: a declined run starts and touches nothing.
+    #[cfg(target_os = "macos")]
+    if args.iter().any(|a| a == "--benchmark") {
+        match metal_device::benchmark_switch_here() {
+            Ok(note) => eprintln!("{note}"),
+            Err(why) => {
+                eprintln!("BENCHMARK DECLINED: {why}");
+                std::process::exit(1);
+            }
+        }
+    }
     #[cfg(target_os = "macos")]
     macos_procs::start_guard(!args.iter().any(|a| a == "--benchmark"));
 
@@ -576,6 +604,9 @@ fn main() {
     let our_cuda_device: Option<u32> = std::env::var(CUDA_DEVICE_ID_ENV)
         .ok()
         .and_then(|v| v.trim().parse().ok());
+    // macOS (KS1D-WRK): the socket an exit removes once this worker's server is ended.
+    #[cfg(target_os = "macos")]
+    macos_procs::set_own_socket(own_server_socket(our_cuda_device));
 
     // Before constructing any CudaProver: never adopt a server whose owner is gone. Without waiting
     // for it to finish exiting: this spends the handshake's budget (`HANDSHAKE_TIMEOUT`), and most
@@ -661,7 +692,14 @@ fn main() {
     // By reference, so the descriptor closes with the process and not before. The host reads the EOF
     // as this worker having died and asks at once how it died (`died_of_host_oom`), so a descriptor
     // closed while it is still exiting gets the answer "still running".
-    if let Err(e) = run_worker_loop(&mut ipc_stdout) {
+    let result = run_worker_loop(&mut ipc_stdout);
+    // macOS (KS1D-WRK): the loop dropped the server (`kill_on_drop`'s SIGKILL), which leaves its
+    // socket in /tmp; remove it when it is ours.
+    #[cfg(target_os = "macos")]
+    if let Some(socket) = macos_procs::remove_own_socket_if_ours() {
+        tracing::info!("removed the server's socket {}", socket.display());
+    }
+    if let Err(e) = result {
         tracing::error!("Worker fatal error: {e}");
         std::process::exit(if e.is::<ServerLost>() {
             zkminer_prover_protocol::types::WORKER_EXIT_SERVER_LOST
@@ -782,6 +820,9 @@ fn run_benchmarks_by_hand(device: Option<u32>) -> i32 {
         eprintln!("FAILED {failure}");
     }
     drop(held);
+    // macOS (KS1D-WRK): the server's socket, left by its SIGKILL, when it is ours.
+    #[cfg(target_os = "macos")]
+    let _ = macos_procs::remove_own_socket_if_ours();
     if let Some(lost) = run.server_lost.take() {
         eprintln!("FAILED: {lost}");
         return zkminer_prover_protocol::types::WORKER_EXIT_SERVER_LOST;
@@ -1397,7 +1438,21 @@ fn spawn_command_reader() -> std::sync::mpsc::Receiver<
             let mut stdin = BufReader::new(io::stdin().lock());
             loop {
                 let next = read_message::<_, WorkerCommand>(&mut stdin);
-                let last = next.is_err();
+                // KS1D-WRK (U4): EOF or a read error on the command pipe means the dispatcher is
+                // gone (a SIGKILLed miner) or has let go of this worker without a `Shutdown`. End
+                // the server group and exit now, from this thread, even while the loop is in the
+                // middle of a proof that nobody will read; the loop would see it only after that
+                // proof.
+                if matches!(
+                    next,
+                    Err(zkminer_prover_protocol::FrameError::UnexpectedEof
+                        | zkminer_prover_protocol::FrameError::Io(_))
+                ) {
+                    macos_procs::end_worker(macos_procs::Ending::StdinClosed);
+                }
+                // After a `Shutdown` the dispatcher closes the pipe: that EOF must not cut the
+                // loop's clean exit short, so nothing more is read.
+                let last = next.is_err() || matches!(next, Ok(WorkerCommand::Shutdown));
                 if tx.send(next).is_err() || last {
                     break;
                 }
@@ -1761,6 +1816,17 @@ fn has_finished_exiting(stat: &str) -> bool {
     exited && threads.is_some_and(|n| n <= 1)
 }
 
+/// macOS: the socket of this worker's own server on card `device`, as the SDK names it from this
+/// process's `SP1_GPU_SERVER_NAME`; `None` for a measure-only worker, which starts no server.
+#[cfg(target_os = "macos")]
+fn own_server_socket(device: Option<u32>) -> Option<std::path::PathBuf> {
+    if sp1_measure_only() {
+        return None;
+    }
+    let name = std::env::var("SP1_GPU_SERVER_NAME").unwrap_or_default();
+    server_socket_path(&name, device.unwrap_or(0))
+}
+
 /// The socket a server named `server_name` listens on for `device`, as the SDK's own `socket_path`
 /// names it (`the_socket_name_is_the_sdks` holds the two together). The SDK's reads this process's
 /// environment, which says nothing about an orphan started by another worker.
@@ -1867,14 +1933,12 @@ fn reap_orphaned_gpu_servers(our_device: Option<u32>, wait: Duration) {
     // this card's (a Mac has one GPU), right after the SIGKILL and before the wait, as on Linux.
     #[cfg(target_os = "macos")]
     {
+        // KS1D-WRK: first any worker of this install its dispatcher left (U4), with its server
+        // group, so that its server is found below if it is still exiting.
+        macos_procs::reap_orphaned_workers(wait);
         // Our own card's socket too, as below: the SDK names it from this process's
         // `SP1_GPU_SERVER_NAME`. A measure-only worker starts no server and has no card.
-        let own = (!sp1_measure_only())
-            .then(|| {
-                let name = std::env::var("SP1_GPU_SERVER_NAME").unwrap_or_default();
-                server_socket_path(&name, our_device.unwrap_or(0))
-            })
-            .flatten();
+        let own = own_server_socket(our_device);
         macos_procs::reap_orphaned_servers(macos_procs::SERVER_NAME_PREFIX, own, wait);
     }
     #[cfg(target_os = "linux")]

@@ -207,6 +207,52 @@ pub(crate) fn describe(
     }
 }
 
+/// What forcing SP1 on Metal on does not change, said wherever a run is or could be forced on
+/// (item KS1D-WRK).
+pub(crate) const FORCED_ON_MEMORY_RULES: &str =
+    "the worker's memory rules still apply when it is forced on: it may still choose the smaller \
+     2^27 setting, or refuse to start the server, for this Mac's memory";
+
+/// Whether `--benchmark` run by hand proves, under the same [`switch`] as the miner's workers for
+/// this Mac (item KS1D-WRK): `Ok` with the line it prints first, or `Err` with why it declines.
+/// - On by default (an M5 Max, not an Ultra, with at least 36 GiB, and no `ZKMINER_SP1_METAL`):
+///   runs, and says so with the rule and how to turn it off.
+/// - Off by default (any other Mac), or `ZKMINER_SP1_METAL=0` (or a typo): declines with the rule,
+///   this Mac's chip and RAM ([`describe`]), and that `ZKMINER_SP1_METAL=1` runs it here, with
+///   [`FORCED_ON_MEMORY_RULES`].
+/// - `ZKMINER_SP1_METAL=1`: runs on any Mac, saying what the default here would be and, where that
+///   is off, [`FORCED_ON_MEMORY_RULES`].
+pub(crate) fn benchmark_switch(
+    switch: &zkminer_prover_protocol::Sp1MetalSwitch,
+    host_ram: Option<u64>,
+    chip: Option<&str>,
+) -> Result<String, String> {
+    use zkminer_prover_protocol::{Sp1MetalSource, SP1_METAL_ENV};
+    let text = describe(switch, host_ram, chip);
+    if !switch.enabled {
+        return Err(format!(
+            "{text}. This benchmark follows the same switch; {SP1_METAL_ENV}=1 \
+             zkminer-prove-sp1 --benchmark runs it on this Mac anyway ({FORCED_ON_MEMORY_RULES})"
+        ));
+    }
+    let by_default_here = zkminer_prover_protocol::sp1_metal_default_enabled(host_ram, chip);
+    Ok(match switch.source {
+        Sp1MetalSource::Env if !by_default_here => {
+            format!("{text}. Benchmarking on this Mac anyway; {FORCED_ON_MEMORY_RULES}")
+        }
+        _ => text,
+    })
+}
+
+/// [`benchmark_switch`] for this process ([`switch_here`]).
+pub(crate) fn benchmark_switch_here() -> Result<String, String> {
+    benchmark_switch(
+        &switch_here(),
+        crate::metal_tier::host_ram(),
+        host_chip().as_deref(),
+    )
+}
+
 /// The chip SP1 on Metal's default is decided on (item KS1B): `machdep.cpu.brand_string`, as the
 /// miner's discovery reads it, through `zkminer_prover_protocol::sp1_metal_chip_name` (the test
 /// override `ZKMINER_SP1_METAL_CHIP_NAME` can only turn the default off).
@@ -467,6 +513,95 @@ mod tests {
             let t = text(env, Some(36), Some("Apple M5 Pro"));
             assert!(!t.contains("prover.sp1_metal ="), "{t}");
         }
+    }
+
+    /// `--benchmark` by hand (item KS1D-WRK) follows the miner's switch for the Mac it runs on: on by
+    /// default only on an M5 Max (not an Ultra) with at least 36 GiB, declined elsewhere with the
+    /// rule, chip and RAM and how to force it; `ZKMINER_SP1_METAL=1` runs it on any Mac and says
+    /// the memory rules still apply where the default is off; `=0` (and a typo) declines.
+    #[test]
+    fn a_benchmark_by_hand_follows_the_switch_for_this_mac() {
+        const GIB: u64 = 1 << 30;
+        let bench = |env: Option<&str>, gib: u64, chip: &str| {
+            let ram = Some(gib * GIB);
+            benchmark_switch(&switch(env, ram, Some(chip)), ram, Some(chip))
+        };
+        let text = |env: Option<&str>, gib: u64, chip: &str| {
+            let ram = Some(gib * GIB);
+            describe(&switch(env, ram, Some(chip)), ram, Some(chip))
+        };
+        let anyway = format!(
+            ". This benchmark follows the same switch; ZKMINER_SP1_METAL=1 zkminer-prove-sp1 \
+             --benchmark runs it on this Mac anyway ({FORCED_ON_MEMORY_RULES})"
+        );
+        // On by default: runs, with the rule and how to turn it off.
+        for gib in [36, 48, 128] {
+            assert_eq!(
+                bench(None, gib, "Apple M5 Max"),
+                Ok(text(None, gib, "Apple M5 Max")),
+                "{gib} GiB"
+            );
+        }
+        let on = bench(None, 36, "Apple M5 Max").unwrap();
+        assert!(on.starts_with("SP1 on Metal is on by default: "), "{on}");
+        assert!(on.contains("ZKMINER_SP1_METAL=0"), "{on}");
+        // Off by default: declined, with the rule, this Mac's chip and RAM, and the override.
+        for (gib, chip, why) in [
+            (32, "Apple M5 Max", "this Mac has 32 GiB (below 36 GiB)"),
+            (24, "Apple M5 Max", "this Mac has 24 GiB (below 36 GiB)"),
+            (36, "Apple M5 Pro", "Apple M5 Pro (not an Apple M5 Max)"),
+            (48, "Apple M4 Max", "Apple M4 Max (not an Apple M5 Max)"),
+            (
+                128,
+                "Apple M5 Max Ultra",
+                "Apple M5 Max Ultra (an Ultra chip is not covered)",
+            ),
+        ] {
+            let off = bench(None, gib, chip).unwrap_err();
+            assert_eq!(
+                off,
+                format!("{}{anyway}", text(None, gib, chip)),
+                "{chip} {gib}"
+            );
+            assert!(off.starts_with("SP1 on Metal is off by default: it is on by default only on an Apple M5 Max (not an Ultra) with at least 36 GiB"), "{off}");
+            assert!(off.contains(why), "{off}");
+            assert!(
+                off.contains("may still choose the smaller 2^27 setting"),
+                "{off}"
+            );
+        }
+        // Forced on where the default is off: runs, and says the memory rules still apply.
+        for (gib, chip) in [(24, "Apple M5 Max"), (36, "Apple M5 Pro"), (16, "Apple M2")] {
+            let forced = bench(Some("1"), gib, chip).unwrap();
+            assert_eq!(
+                forced,
+                format!(
+                    "{}. Benchmarking on this Mac anyway; {FORCED_ON_MEMORY_RULES}",
+                    text(Some("1"), gib, chip)
+                )
+            );
+            assert!(forced.contains("would be off by default here"), "{forced}");
+        }
+        // Forced on where it is on anyway: the switch's own text, no warning.
+        assert_eq!(
+            bench(Some("true"), 36, "Apple M5 Max"),
+            Ok(text(Some("true"), 36, "Apple M5 Max"))
+        );
+        // Forced off, on the Mac where it would be on, and a typo: declined.
+        let off = bench(Some("0"), 36, "Apple M5 Max").unwrap_err();
+        assert!(
+            off.starts_with("SP1 on Metal is off: ZKMINER_SP1_METAL=0"),
+            "{off}"
+        );
+        assert!(off.contains("it would be on by default here"), "{off}");
+        assert!(off.ends_with(&anyway), "{off}");
+        let typo = bench(Some("maybe"), 36, "Apple M5 Max").unwrap_err();
+        assert!(
+            typo.contains("neither on (1, true) nor off (0, false)"),
+            "{typo}"
+        );
+        // An unknown host: off by default, declined.
+        assert!(benchmark_switch(&switch(None, None, None), None, None).is_err());
     }
 
     #[test]

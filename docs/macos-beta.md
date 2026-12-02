@@ -806,7 +806,16 @@ SP1's own:
 
 - **16 and 18 GB Macs** are declined at the handshake (owner decision D2), whatever
   `SP1_METAL_TIER_SETTINGS` says: "this Mac has 16.0 GiB of memory: SP1 on Metal needs a Mac with
-  at least 24 GB". `--benchmark` refuses the same way, and no server is started. `install.sh` does
+  at least 24 GB". `--benchmark` (with `ZKMINER_SP1_METAL=1`, see below) refuses the same way, and
+  no server is started.
+- **`--benchmark` by hand follows the switch (KS1D-WRK).** The SP1 worker's own `--benchmark` resolves
+  SP1 on Metal's switch for the Mac it runs on, as the miner does for its workers (without the
+  config): on by default on an M5 Max (not an Ultra) with at least 36 GiB, where it proves and says
+  so; elsewhere it prints "BENCHMARK DECLINED: SP1 on Metal is off by default: <rule>; this Mac's
+  chip is ..., and this Mac has ... GiB ..." and exits 1 before it starts or reaps anything.
+  `ZKMINER_SP1_METAL=1` runs it on any Mac, with a note that the worker's memory rules still apply
+  (it may still choose `2^27` or refuse); `=0` declines everywhere. `macos-smoke.sh --sp1` and
+  `scripts/mac/sp1-metal-sample.py` already set `=1`. `install.sh` does
   not install the SP1 prover there. A working-set budget below the server's 14 GiB floor (a 16 GB
   Mac has about 10.7 GiB) is declined too, naming the variable it was read from.
 - **24 GB Macs** are declined by the best case unless macOS keeps at most 1.75 GiB wired: the 2^27
