@@ -191,6 +191,13 @@ fn main() -> ExitCode {
 /// handles from the command line.
 #[cfg(windows)]
 fn main() -> ExitCode {
+    // Its threads, those running and those to come (the runtime's), closed to every other process
+    // of the user: a GPU worker at Low could otherwise take one over and with it the broker's keys
+    // and sockets (`zkminer_prover_protocol::threads`).
+    if let Err(e) = zkminer_prover_protocol::threads::lock_threads() {
+        eprintln!("zkminer-witness-broker: closing its threads to other processes: {e}");
+        return ExitCode::from(2);
+    }
     use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
 
     let ((control, connector), path, mode) = match handles_and_args() {

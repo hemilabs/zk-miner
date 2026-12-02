@@ -160,19 +160,21 @@ A running simulation is aborted on `JobCancelled`, on `JobClaimed` by another pr
 held here together stays within `[prover] max_locked_stake_fraction` of the stake (same floor). The
 cap is decided after every other claim-gate check. A job over by its own terms is refused; a job
 that passes every other gate but finds its program's, submitter's or the stake's room taken by
-locks held here **reserves** that room: every claim decided after it that competes for that share
-(the same program's or submitter's jobs for theirs; every claim for the stake's), inline or witness,
-counts the reservation as held, so the room those locks free as they settle is kept for it rather
-than taken at once by the next inline claim. One job per submitter, and one job for the stake, holds
-room at a time (inline claims decide within a tick; without the reservation a
+locks held here **reserves** that room: every claim decided after it that competes for one of the
+shares that hold it back (the same program's or submitter's jobs for theirs; every claim for the
+stake's), inline or witness, counts the reservation as held, so the room those locks free as they
+settle is kept for it rather than taken at once by the next inline claim. A job held back by two
+shares at once keeps both. One job per submitter, one per program's share and one for the stake
+holds room at a time (inline claims decide within a tick; without the reservation a
 witness job lost every such race while its submitter had inline jobs open). The job is looked at
 again every 10 s, and every pass that comes to it renews the reservation, also while this host holds
 it back for the moment (no card free, the signer busy, disk, RAM, an endpoint: those verdicts keep
 the reservation). A reservation lapses 60 s after its last renewal; the claim, an abort, a final
 verdict or a verdict that judges the job takes it back. A submitter's jobs hold room for at most 15
-minutes at a stretch (a lapse of under a minute, or its next job, does not start a new stretch),
-then wait 15 minutes without, retried every 60 s as any deferred job, so a lock of days does not keep
-other claims out with it. A waiting job counts only the reservations older than its own, so two waiting jobs never hold
+minutes at a stretch (a lapse of under a minute, or its next job, which joins the back of the line,
+does not start a new stretch), then wait 15 minutes without, retried every 60 s as any deferred job,
+so a lock of days does not keep other claims out with it. A stretch that ends otherwise than in a
+claim (its job judged, cancelled, given up) costs as long a wait as it held room. A waiting job counts only the reservations older than its own, so two waiting jobs never hold
 each other off. Deferrals (this one among them) take no attempt from the job's count, on which the
 backoff reasons end. Inline claims apply the same caps once a job is evaluated: one the miner would
 claim but the cap holds back is reported as such (the claims summary, the dashboard's "Capped"
@@ -1067,12 +1069,35 @@ resumed.
 | Retention store: `openat` relative walks, `O_NOFOLLOW`, ext4/xfs/btrfs/zfs/f2fs | `NtCreateFile` relative to the parent's handle, one component at a time, opening every reparse point as itself and refusing it (symlinks, junctions, mount points); NTFS or ReFS on a local volume (a remote or DFS volume is refused whatever name it reports; `allow_any_filesystem` lifts the check, as on Linux); `require_dedicated_mount` means the root of a volume |
 
 Each sandboxed process and its thread get their own descriptor before they run: SYSTEM all, the
-miner's user only to see, wait for and end them, and a Medium label refusing read, write and execute
-up, so no Low-integrity process of the user (a GPU worker running a hostile guest) can open one, as
-the prover's own Low workers are locked down. The loader also prefers System32 for every image, so
-no DLL is taken from beside a sandboxed binary.
+miner's user only to see, wait for, end and duplicate a handle into them (`WSADuplicateSocketW`
+needs that to hand the broker its sockets), and a Medium label refusing read, write and execute up,
+so no Low-integrity process of the user (a GPU worker running a hostile guest) can open one, as the
+prover's own Low workers are locked down. Every thread a sandboxed process starts locks itself the
+same way first thing (`zkminer_prover_protocol::threads`, as the prover's workers do), so neither a
+Low process nor another job's process in the same AppContainer can open one; the self-test checks
+it. The named pipes take only SYSTEM and the miner's user, at Medium (the default lets every process
+connect first and fail the pair), and the module and context files live in a directory labelled
+no-read-up. The loader also prefers System32 for every image, so no DLL is taken from beside a
+sandboxed binary.
+
+The broker's control calls time out after 30 s each; a broker that sends nothing at all for 90 s
+while calls wait is a violation (its process is ended, `PAGE: WITNESS-BROKER-CUT-OFF`). A call is
+counted silent for its limit at most, so the box sleeping with a call waiting is not.
 
 **What is weaker or different:**
+
+- **A moment unlocked.** Between `CreateProcessW` and the lock-down, the suspended process and its
+  first thread carry the default descriptor (this user every right, a Low label), and a Low process
+  that opened one then keeps its handle: a label cannot be set at creation without a privilege the
+  miner does not hold. A thread a sandboxed process starts has the same moment, between its creation
+  and the loader's hook. The prover's Low workers share both.
+- **No crash dumps of sandboxed processes** by Windows Error Reporting or a process viewer: the
+  descriptor gives the user no right to read their memory.
+- **Any Medium process of the user can end a sandboxed process or duplicate a handle into it**
+  (the rights the miner needs, which the descriptor cannot give the miner alone).
+- **The runner's AppContainer folder** (`%LOCALAPPDATA%\Packages\zkminer.witness.runner\AC`) is
+  writable to every runner, whichever job's: a runner writes nothing there, but a compromised one could
+  leave files for the next or fill the disk.
 
 - **No system-call filter.** Windows has nothing like seccomp: the kernel surface is narrowed
   (win32k off, no new processes, an AppContainer token) but not to a list of calls. A builder or
@@ -1103,7 +1128,8 @@ no DLL is taken from beside a sandboxed binary.
   cap 256 MiB) and reports from inside: an AppContainer token, Low integrity, no internet, no
   loopback (and nothing reached the test's loopback listener), no read of a user file, no write to a
   user directory, no child process, a 512 MiB commit refused and the memory limit reported, a clean
-  exit: 11 checks in 3 roles, 33 in all. Then the broker's self-test, as on Linux. It runs at
+  exit, and a thread started after its lock-down that names no user or package SID: 12 checks in 3
+  roles, 36 in all. Then the broker's self-test, as on Linux. It runs at
   startup and hourly, like §10.3's, and any failure keeps or switches serving off
   (`PAGE: WITNESS-DISABLED`). `zkminer witness self-test` runs both by hand, and `zkminer doctor`
   runs the sandbox part (its "witness sandbox" line fails only when `[witness] enabled` is set).

@@ -41,6 +41,7 @@ fn a_sandboxed_process_carries_a_medium_no_up_label() {
     let _ = child.kill();
     assert!(sddl.contains("S:(ML;;NWNRNX;;;ME)"), "{sddl}");
     assert!(sddl.contains("D:P"), "protected DACL: {sddl}");
-    // The owner may only see, wait for and end it; nobody else but SYSTEM is named.
+    // The owner may only see, wait for, end and duplicate a handle into it; nobody else but SYSTEM
+    // is named.
     assert!(!sddl.contains(";;;WD)") && !sddl.contains(";;;AU)"), "{sddl}");
 }

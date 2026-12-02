@@ -67,6 +67,8 @@ pub fn pair() -> io::Result<(OwnedHandle, OwnedHandle)> {
     let nonce = u128::from_ne_bytes(random_bytes::<16>()?);
     let name: Vec<u16> =
         format!(r"\\.\pipe\zkminer-broker-{pid}-{n}-{nonce:032x}").encode_utf16().chain(Some(0)).collect();
+    // Only SYSTEM and this user may open it, and nothing at Low (`PIPE_SDDL`).
+    let security = zkminer_witness_winsandbox::pipe::PipeSecurity::new()?;
     // SAFETY: plain FFI; the name is NUL-terminated.
     let server = unsafe {
         CreateNamedPipeW(
@@ -77,7 +79,7 @@ pub fn pair() -> io::Result<(OwnedHandle, OwnedHandle)> {
             BUFFER_BYTES,
             BUFFER_BYTES,
             0,
-            std::ptr::null(),
+            security.attributes(),
         )
     };
     if server == INVALID_HANDLE_VALUE {

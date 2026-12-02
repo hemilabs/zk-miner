@@ -24,6 +24,8 @@ libc = "0.2"
 # The job channel on Windows (`winpipe`): the same windows-sys the workspace already uses; the
 # Windows sandbox, to check the runner is inside it.
 [target.'cfg(windows)'.dependencies]
+# Every thread of a sandboxed process closed to the user's other processes.
+zkminer-prover-protocol = { workspace = true }
 zkminer-witness-winsandbox = { path = "../zkminer-witness-winsandbox" }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

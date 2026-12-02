@@ -56,6 +56,7 @@ const EXPECTED: &[(&str, &str)] = &[
     ("user_dir_write", "denied"),
     ("child_process", "denied"),
     ("alloc_over_cap", "denied"),
+    ("thread_locked", "yes"),
 ];
 
 /// Runs the probe inside `role`'s sandbox. `probe` is `zkminer-witness-winsandbox-probe`.

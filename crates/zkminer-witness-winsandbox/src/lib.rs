@@ -798,7 +798,17 @@ pub fn spawn_with_stderr(
     drop(dups);
     drop(stderr_dup);
     let child = SandboxedChild { process, job, port, pid: pi.dwProcessId, memory_limit_hit: AtomicBool::new(false) };
-    // Before its first instruction: a process and thread no Low-integrity process can open.
+    // Before its first instruction: a process and thread no Low-integrity process can open. The
+    // threads it starts itself lock themselves (`zkminer_prover_protocol::threads::lock_threads`,
+    // first thing in each sandboxed binary's `main`).
+    //
+    // Between `CreateProcessW` and this, the suspended process and thread carry the creator's
+    // default (this user every right, the child's Low label): a Low process of the user that
+    // opened one in that moment keeps its handle. It cannot be created locked: a label in the
+    // creation attributes needs a privilege the miner does not hold (ERROR_PRIVILEGE_NOT_HELD), and
+    // a DACL alone cannot tell the miner from a Low process of the same user, while the creator's
+    // handles get only what the DACL grants. The prover's Low workers have the same moment
+    // (`zkminer_prover::windows_sandbox`).
     if let Err(e) = lock_down(child.process.as_raw_handle(), thread.as_raw_handle()) {
         let _ = child.kill();
         return Err(e);
@@ -825,36 +835,96 @@ const PROCESS_SDDL: &str = "D:P(A;;0x1FFFFF;;;SY)(A;;0x101041;;;OW)S:(ML;;NWNRNX
 /// The same for its thread: SYSTEM all, the owner query and wait.
 const THREAD_SDDL: &str = "D:P(A;;0x1FFFFF;;;SY)(A;;0x100800;;;OW)S:(ML;;NWNRNX;;;ME)";
 
-/// Sets [`PROCESS_SDDL`] on `process` and [`THREAD_SDDL`] on `thread` (both just created, suspended,
-/// with every right on these handles).
-fn lock_down(process: RawHandle, thread: RawHandle) -> Result<(), SandboxError> {
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl: *const u16,
-            revision: u32,
-            descriptor: *mut *mut core::ffi::c_void,
-            size: *mut u32,
-        ) -> i32;
-        fn SetKernelObjectSecurity(handle: HANDLE, information: u32, descriptor: *mut core::ffi::c_void) -> i32;
-    }
-    const DACL: u32 = 0x4;
-    const LABEL: u32 = 0x10;
-    for (handle, sddl) in [(process, PROCESS_SDDL), (thread, THREAD_SDDL)] {
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl: *const u16,
+        revision: u32,
+        descriptor: *mut *mut core::ffi::c_void,
+        size: *mut u32,
+    ) -> i32;
+    fn SetKernelObjectSecurity(handle: HANDLE, information: u32, descriptor: *mut core::ffi::c_void) -> i32;
+}
+
+/// A security descriptor built from SDDL, freed on drop.
+struct Descriptor(*mut core::ffi::c_void);
+
+impl Descriptor {
+    fn new(sddl: &str) -> Result<Descriptor, SandboxError> {
         let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
         let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
-        // SAFETY: plain FFI; the descriptor is freed below.
+        // SAFETY: plain FFI; the descriptor is freed on drop.
         if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(wide.as_ptr(), 1, &mut sd, std::ptr::null_mut()) } == 0 {
             return Err(os("building the sandboxed process's descriptor"));
         }
+        Ok(Descriptor(sd))
+    }
+
+    /// Creation attributes with this descriptor, not inheritable (valid while `self` lives): the
+    /// named pipes' (`pipe::PipeSecurity`).
+    fn attributes(&self) -> windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+        windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
+    }
+}
+
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+        unsafe { LocalFree(self.0 as _) };
+    }
+}
+
+/// Gives directory `dir` a Medium label refusing read and write up, inherited by what is created in
+/// it: no Low process of the user (a GPU worker) can read the files the miner writes there, though
+/// the user's own temp directory lets it (only write up is refused by the implicit label).
+pub fn label_no_read_up(dir: &Path) -> Result<(), SandboxError> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetSecurityDescriptorSacl(sd: *mut core::ffi::c_void, present: *mut i32, sacl: *mut *mut ACL, defaulted: *mut i32) -> i32;
+    }
+    const LABEL_SECURITY_INFORMATION: u32 = 0x10;
+    let sd = Descriptor::new("S:(ML;OICI;NWNR;;;ME)")?;
+    let (mut present, mut defaulted) = (0i32, 0i32);
+    let mut sacl: *mut ACL = std::ptr::null_mut();
+    // SAFETY: a valid descriptor; the SACL points into it, which lives until the end.
+    if unsafe { GetSecurityDescriptorSacl(sd.0, &mut present, &mut sacl, &mut defaulted) } == 0 || present == 0 {
+        return Err(os("reading the label of the no-read-up descriptor"));
+    }
+    let path = wide(dir.as_os_str());
+    // SAFETY: a NUL-terminated path and a valid SACL; a Medium label is at or below this process's.
+    let rc = unsafe {
+        SetNamedSecurityInfoW(
+            path.as_ptr() as *mut u16,
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            sacl,
+        )
+    };
+    if rc != 0 {
+        return Err(SandboxError::Os { what: "labelling a directory no-read-up", source: io::Error::from_raw_os_error(rc as i32) });
+    }
+    Ok(())
+}
+
+/// Sets [`PROCESS_SDDL`] on `process` and [`THREAD_SDDL`] on `thread` (both just created, suspended,
+/// with every right on these handles).
+fn lock_down(process: RawHandle, thread: RawHandle) -> Result<(), SandboxError> {
+    const DACL: u32 = 0x4;
+    const LABEL: u32 = 0x10;
+    for (handle, sddl) in [(process, PROCESS_SDDL), (thread, THREAD_SDDL)] {
+        let sd = Descriptor::new(sddl)?;
         // SAFETY: a live handle with WRITE_DAC and WRITE_OWNER (from CreateProcessW), and a valid
         // descriptor; a Medium label is at or below this process's own level.
-        let ok = unsafe { SetKernelObjectSecurity(handle as HANDLE, DACL | LABEL, sd) };
-        let err = (ok == 0).then(|| os("locking down the sandboxed process"));
-        // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
-        unsafe { LocalFree(sd as _) };
-        if let Some(e) = err {
-            return Err(e);
+        if unsafe { SetKernelObjectSecurity(handle as HANDLE, DACL | LABEL, sd.0) } == 0 {
+            return Err(os("locking down the sandboxed process"));
         }
     }
     Ok(())

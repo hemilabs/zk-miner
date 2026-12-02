@@ -14,6 +14,8 @@ fn main() {
     use std::io::Write;
     use std::os::windows::io::{FromRawHandle, RawHandle};
 
+    // As every sandboxed binary does first thing: its threads closed to other processes.
+    let locked = zkminer_prover_protocol::threads::lock_threads();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let get = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
     let Some(out) = get("--out").and_then(|v| v.parse::<usize>().ok()) else { std::process::exit(2) };
@@ -40,6 +42,31 @@ fn main() {
         say(format!("user_dir_write {}", checks::create_file(&format!("{d}\\probe-wrote-this.tmp"))));
     }
     say(format!("child_process {}", checks::child_process()));
+    // A thread started after: its descriptor names nobody but SYSTEM and the owner's narrow rights
+    // (no user or package SID with every right, which a sibling or a Low process could use).
+    say(match locked {
+        Err(e) => format!("thread_locked no lock_threads={e}"),
+        Ok(()) => {
+            use std::os::windows::io::AsRawHandle;
+            // Read once the thread runs (the loader's hook runs on it before its own code; `spawn`
+            // may return before that).
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+            let t = std::thread::spawn(move || {
+                let _ = started_tx.send(());
+                let _ = rx.recv();
+            });
+            let _ = started_rx.recv();
+            let sddl = zkminer_witness_winsandbox::security_sddl(t.as_raw_handle());
+            drop(tx);
+            let _ = t.join();
+            match sddl {
+                Ok(s) if s.contains("D:P") && s.contains("(A;;0x100800;;;OW)") && !s.contains(";;;S-1-") => "thread_locked yes".into(),
+                Ok(s) => format!("thread_locked no {s}"),
+                Err(e) => format!("thread_locked no read={e}"),
+            }
+        }
+    });
     if let Some(n) = get("--alloc").and_then(|v| v.parse::<usize>().ok()) {
         say(format!("alloc_over_cap {}", checks::commit(n)));
     }

@@ -10911,6 +10911,7 @@ dependencies = [
  "windows-sys 0.59.0",
  "zeroize",
  "zkminer-netguard",
+ "zkminer-prover-protocol",
  "zkminer-witness",
  "zkminer-witness-sandbox",
  "zkminer-witness-winsandbox",
@@ -10931,6 +10932,7 @@ dependencies = [
  "wasmtime",
  "wat",
  "windows-sys 0.59.0",
+ "zkminer-prover-protocol",
  "zkminer-witness",
  "zkminer-witness-sandbox",
  "zkminer-witness-winsandbox",
@@ -11006,6 +11008,7 @@ version = "0.1.0"
 dependencies = [
  "thiserror 2.0.18",
  "windows-sys 0.59.0",
+ "zkminer-prover-protocol",
 ]
 
 [[package]]

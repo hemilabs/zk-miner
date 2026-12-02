@@ -161,6 +161,9 @@ impl Silence {
         if self.last_frame.is_some_and(|f| f >= sent) {
             return None;
         }
+        // A call is overdue at its limit, however late its timer fires: the box asleep or this
+        // process stalled is not the broker's silence.
+        let now = now.min(sent + CALL_TIMEOUT);
         // A call sent after a quiet spell with none waiting starts a new run.
         let run_on = self.last_timeout.is_some_and(|t| sent <= t + CALL_TIMEOUT);
         let since = match self.since.filter(|_| run_on) {
@@ -1341,6 +1344,11 @@ mod tests_windows {
         let mut q = Silence::default();
         q.timed_out(s(0), s(30));
         assert_eq!(q.timed_out(s(3600), s(3630)), Some(Duration::from_secs(30)));
+        // The box slept for an hour with a call waiting: its timer fires late, and the silence is
+        // its limit, no more.
+        let mut q = Silence::default();
+        assert_eq!(q.timed_out(s(0), s(3600)), Some(CALL_TIMEOUT));
+        assert_eq!(q.timed_out(s(3601), s(3631)), Some(Duration::from_secs(30)));
     }
 
     /// The self-test waits on the network for up to 120 s: its timeout is not silence.

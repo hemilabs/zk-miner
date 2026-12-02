@@ -39,6 +39,31 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// A pipe name no other pipe of this process has, with a random part.
+/// A named pipe's descriptor: SYSTEM and its owner (this user) every right, nobody else (the
+/// default also lets Everyone read, so any process of the box could connect before this process's
+/// own client and fail the pair), and a Medium label refusing read and write up, so no Low process
+/// of the user (a GPU worker) can connect either. The sandboxed ends are handed over as handles,
+/// never opened by name.
+pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;OW)S:(ML;;NWNR;;;ME)";
+
+/// [`PIPE_SDDL`] as creation attributes for `CreateNamedPipeW` (valid while this lives).
+pub struct PipeSecurity {
+    _sd: crate::Descriptor,
+    sa: windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
+}
+
+impl PipeSecurity {
+    pub fn new() -> io::Result<PipeSecurity> {
+        let sd = crate::Descriptor::new(PIPE_SDDL).map_err(|e| io::Error::other(e.to_string()))?;
+        let sa = sd.attributes();
+        Ok(PipeSecurity { _sd: sd, sa })
+    }
+
+    pub fn attributes(&self) -> *const windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+        &self.sa
+    }
+}
+
 fn unique_name() -> Vec<u16> {
     use std::hash::{BuildHasher, Hasher};
     let r = std::collections::hash_map::RandomState::new()
@@ -185,6 +210,7 @@ fn connected_pair(
     buffer: u32,
 ) -> io::Result<(OwnedHandle, OwnedHandle)> {
     let name = unique_name();
+    let security = PipeSecurity::new()?;
     // SAFETY: plain FFI.
     let server = unsafe {
         CreateNamedPipeW(
@@ -195,7 +221,7 @@ fn connected_pair(
             buffer,
             buffer,
             0,
-            std::ptr::null(),
+            security.attributes(),
         )
     };
     if server == INVALID_HANDLE_VALUE {

@@ -183,14 +183,18 @@ pub fn pair() -> io::Result<(PipeChannel, PipeChannel)> {
     // SAFETY: plain FFI.
     let pid = unsafe { GetCurrentProcessId() };
     // The name only has to be hard to guess, so that no other process creates it first;
-    // FILE_FLAG_FIRST_PIPE_INSTANCE refuses it if one did.
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let local = 0u8;
-    let nonce = t as u64 ^ ((n as u64) << 32) ^ (&local as *const u8 as u64).rotate_left(17);
+    // FILE_FLAG_FIRST_PIPE_INSTANCE refuses it if one did. 64 bits from the OS's randomness (the
+    // standard library seeds `RandomState` from it).
+    let nonce = {
+        use std::hash::{BuildHasher, Hasher};
+        std::collections::hash_map::RandomState::new().build_hasher().finish()
+    };
     let name: Vec<u16> = format!(r"\\.\pipe\zkminer-witness-{pid}-{n}-{nonce:016x}")
         .encode_utf16()
         .chain(Some(0))
         .collect();
+    // Only SYSTEM and this user may open it, and nothing at Low (`PIPE_SDDL`).
+    let security = zkminer_witness_winsandbox::pipe::PipeSecurity::new()?;
     // SAFETY: plain FFI; the name is NUL-terminated.
     let server = unsafe {
         CreateNamedPipeW(
@@ -201,7 +205,7 @@ pub fn pair() -> io::Result<(PipeChannel, PipeChannel)> {
             BUFFER_BYTES,
             BUFFER_BYTES,
             0,
-            std::ptr::null(),
+            security.attributes(),
         )
     };
     if server == INVALID_HANDLE_VALUE {
