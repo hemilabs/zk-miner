@@ -170,12 +170,12 @@ witness job lost every such race while its submitter had inline jobs open). The 
 again every 10 s, and every pass that comes to it renews the reservation, also while this host holds
 it back for the moment (no card free, the signer busy: those deferrals keep the reservation and are
 looked at again in 10 s too; a disk, RAM or endpoint refusal, retried after minutes, gives it up). A reservation lapses 60 s after its last renewal; the claim, an abort, a final
-verdict or a verdict that judges the job takes it back. A submitter's jobs hold room for at most 15
+verdict or a verdict that judges the job takes it back. A submitter's jobs hold room for at most 30
 minutes at a stretch (a lapse of under a minute, or its next job, which joins the back of the line,
 does not start a new stretch), then wait 15 minutes without, retried every 60 s as any deferred job,
 so a lock of days does not keep other claims out with it. A stretch that ends otherwise than in a
 claim (its job judged, cancelled, given up) costs as long a wait as it held room. All reservations
-together, whatever their submitters, hold room for at most 30 minutes without a break (a pause of a
+together, whatever their submitters, hold room for at most an hour without a break (a pause of a
 minute with none starts over, as does a claim that lands with nothing else reserved), then none may
 reserve for 15 minutes: callers taking turns with many addresses are held to that. A waiting job counts only the reservations older than its own, so two waiting jobs never hold
 each other off. Deferrals (this one among them) take no attempt from the job's count, on which the
@@ -1929,7 +1929,7 @@ Witness serving stays disabled in code until the steps of its phase are in place
 | Operator-side (endpoint errors, 429s, operator budget exhaustion, artifact endpoint errors) | never counted against the caller; retried |
 | Post-lock witness failure | the job gets a verdict that lasts until it is terminal; tallies per caller and per (device, failure class) are persisted for 7 days from the latest; a failure counts against the caller only when an attempt of its guest ran on a device not quarantined then; a caller with 3 is not admitted; a device with failures of one class from ≥ 2 distinct callers is quarantined from new witness locks until they age out (`PAGE: WITNESS-DEVICE-QUARANTINED`), while locks already held keep proving, on another card when one can; every release of a witness lock (failure, the recovery room rule, shutdown) records the job's verdict; never feeds zkminer's host-wide stop on new programs; only same-device failures across ≥ 2 callers trigger a host-wide hold |
 | Measure workers busy (the image id cannot be derived now) | deferred; never final; never counted against the caller |
-| Collateral room taken by locks held here (§5.2) | deferred (no attempt taken), the room reserved and looked at again in 10 s, for up to 15 minutes at a stretch, then without a reservation every 60 s for 15 minutes; never final; never counted against the caller |
+| Collateral room taken by locks held here (§5.2) | deferred (no attempt taken), the room reserved and looked at again in 10 s, for up to 30 minutes at a stretch (an hour for all submitters together), then without a reservation every 60 s for 15 minutes; never final; never counted against the caller |
 
 Scores are keyed by `(caller)`, `(builderId, caller)` and `(programId, caller)` — never by `builderId`
 or `programId` alone, so a decoy job reusing a popular builder or guest cannot throttle it for

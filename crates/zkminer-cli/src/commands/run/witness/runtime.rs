@@ -1753,7 +1753,7 @@ impl WitnessRuntime {
         } else {
             // Its submitter held room for as long as it may, or another job holds the room it would
             // keep: it waits as any job does.
-            let detail = format!("{step}: {}; no room reserved for it (one waiting job per submitter, one for a program's or the stake's room, at most 15 minutes at a stretch)", wait.why);
+            let detail = format!("{step}: {}; no room reserved for it (one waiting job per submitter, one for a program's or the stake's room, at most 30 minutes at a stretch)", wait.why);
             self.record_verdict_with(jid, caller, SkipReason::NotAdmitted, &detail, None).await;
         }
     }
