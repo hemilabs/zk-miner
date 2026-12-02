@@ -40,7 +40,9 @@ impl Worker {
                 let log = self.log.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 panic!("{e}; log:\n{log}")
             }) {
-                WorkerResponse::Progress { .. } | WorkerResponse::SetupProgress { .. } => {}
+                WorkerResponse::Progress { .. }
+                | WorkerResponse::SetupProgress { .. }
+                | WorkerResponse::ProveStage { .. } => {}
                 other => return other,
             }
         }
@@ -224,6 +226,7 @@ fn a_confined_worker_and_server_prove() {
         po2: None,
         program_id: Some(vkey),
         witness: None,
+        measured: None,
     }) {
         WorkerResponse::ProofResult {
             journal,

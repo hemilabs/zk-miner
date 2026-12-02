@@ -80,7 +80,9 @@ impl WitnessRuntime {
         false
     }
 
-    pub(crate) fn note_cards(&self, _inline_needing: usize, _max_concurrent: usize) {}
+    pub(crate) fn note_cards(&self, _inline_needing: usize, _max_concurrent: usize, _busy: Vec<String>) {}
+
+    pub(crate) fn note_proving_timeout(&self, _timeout: Duration) {}
 
     pub(crate) fn note_recovery_pass(&self, _scan_complete: bool, _undecided: Vec<B256>) {}
 

@@ -324,11 +324,11 @@ impl Worker {
         let _ = write_message(&mut self.stdin, command);
     }
 
-    /// The next answer that is not progress. `None` is EOF.
+    /// The next answer that is not progress (a proof's stages included). `None` is EOF.
     fn answer(&mut self) -> Option<WorkerResponse> {
         loop {
             match read_message(self.stdout.as_mut().unwrap()) {
-                Ok(WorkerResponse::Progress { .. }) => continue,
+                Ok(WorkerResponse::Progress { .. } | WorkerResponse::ProveStage { .. }) => continue,
                 Ok(answer) => return Some(answer),
                 Err(_) => return None,
             }
@@ -348,6 +348,7 @@ impl Worker {
             po2: None,
             program_id,
             witness: None,
+            measured: None,
         });
         self.answer()
     }
@@ -356,6 +357,7 @@ impl Worker {
         // The suite a host sends.
         self.send(&WorkerCommand::Benchmark {
             programs: zkminer_prover_protocol::benchmark_suite(zkminer_prover_protocol::BACKEND_SP1),
+            po2: None,
         });
         self.answer()
     }
@@ -635,6 +637,7 @@ fn an_undelivered_answer_does_not_panic(elf: &[u8]) -> Result<(), String> {
         po2: None,
         program_id: None,
         witness: None,
+        measured: None,
     });
     // The miner gone: this worker's next write fails, and `?` leaves its loop.
     drop(worker.stdout.take());

@@ -40,6 +40,8 @@ include!(concat!(env!("OUT_DIR"), "/methods.rs"));
 
 #[cfg(all(feature = "rocm", windows))]
 mod hip;
+#[cfg(feature = "intel")]
+mod ze;
 
 const WORKER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -109,6 +111,20 @@ mod test_leak {
 }
 
 fn main() {
+    // First, while the process has one thread: no capability on any thread it will ever have, nor
+    // on anything it starts (a no-op unless the miner runs as root). The confinement checks this
+    // before the first guest and refuses otherwise.
+    #[cfg(target_os = "linux")]
+    if let Err(e) = zkminer_witness_sandbox::drop_all_capabilities() {
+        eprintln!("zkminer: this worker cannot drop its capabilities ({e}): it runs no guest");
+    }
+    // Windows: its threads, those running and those to come, closed to every other process of the
+    // user, another worker included (`zkminer_prover_protocol::threads`).
+    #[cfg(windows)]
+    if let Err(e) = zkminer_prover_protocol::threads::lock_threads() {
+        eprintln!("zkminer: this worker could not close its threads to other processes ({e})");
+    }
+
     // `--groth16-docker-helper`: the Docker Groth16 wrap's helper process (groth16_wrap.rs), which
     // never runs a guest. It does not return.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(groth16_wrap::HELPER_ARG))
@@ -190,7 +206,9 @@ fn main() {
                  (a test aid; unset it)"
             );
         }
-        // The benchmark proves on the GPU, so it is confined like any proof (confinement.rs).
+        // The benchmark proves on the GPU, so it is confined like any proof (confinement.rs), with
+        // write access to its receipt directory when one is asked for.
+        confinement::allow_benchmark_receipt_dir();
         if let Err(e) = confinement::confine() {
             eprintln!("cannot confine this worker, so it proves nothing: {e}");
             std::process::exit(1);
@@ -278,6 +296,14 @@ fn main() {
         return;
     }
 
+    // The Level Zero devices, for the host's GPU discovery: which index `ZE_AFFINITY_MASK` gives
+    // each card (an integrated GPU takes one too).
+    #[cfg(feature = "intel")]
+    if std::env::args().any(|a| a == "--list-ze-devices") {
+        ze::print_devices();
+        return;
+    }
+
     // `--export-guest <name> <path>`: write one of the embedded guests to `path` and print its image
     // id, which is the `programId` of a job for it. For harnesses that submit jobs this worker can
     // serve (crates/zkminer-cli/tests/localnet.rs). Speaks no IPC.
@@ -358,6 +384,12 @@ fn main() {
     // Said on stderr before logging was up; again through it.
     segments::log_fallback();
 
+    // `--install-artifacts`: the Groth16 component only, answered as a `Warmup` is, then exit. For the
+    // Windows miner, at its own integrity, before a Low-integrity worker's warm-up. No GPU, no guest.
+    if std::env::args().any(|a| a == zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG) {
+        std::process::exit(install_artifacts(ipc_stdout));
+    }
+
     // W7-M10: with `ZKMINER_METAL_ENFORCE_BUDGET=1` the HAL enforces the limit this worker plans
     // with (the dispatcher's figure for this job tier); set before the first request, so before
     // any proof or HAL runtime reads it. rayon's (idle) pool and the Metal device `gpu_refusal`
@@ -399,6 +431,40 @@ fn main() {
     }
 }
 
+/// `--install-artifacts` (`zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG`): what a `Warmup`
+/// installs in the user's profile, its progress and outcome written to `out` as a `Warmup`'s are.
+/// The exit status: 0 once installed.
+fn install_artifacts(mut out: impl io::Write) -> i32 {
+    let resp = match groth16_component::ensure_installed(&mut |status, done_bytes, total_bytes| {
+        // A closed pipe is reported by the final answer's write below.
+        let _ = write_message(
+            &mut out,
+            &WorkerResponse::SetupProgress {
+                request_id: 0,
+                status: status.to_string(),
+                done_bytes,
+                total_bytes,
+            },
+        );
+    }) {
+        Ok(summary) => WorkerResponse::WarmupDone {
+            request_id: 0,
+            summary,
+            groth16_helper: false,
+        },
+        Err(e) => WorkerResponse::Error {
+            request_id: 0,
+            kind: ErrorKind::Internal,
+            message: format!("installing the risc0-groth16 component failed: {e:#}"),
+        },
+    };
+    let installed = matches!(resp, WorkerResponse::WarmupDone { .. });
+    match write_message(&mut out, &resp) {
+        Ok(()) if installed => 0,
+        _ => 1,
+    }
+}
+
 /// Workers that run requester guests are confined: the first command that runs a guest or uses the
 /// GPU (`Execute`, `Prove`, `ProgramId`, `Benchmark`, `CalibrateSegmentLimit`, the Intel warm-up's
 /// proof) first confines this process, its threads and everything it starts, for the rest of its
@@ -431,9 +497,13 @@ fn guest_may_run(request_id: u64) -> std::result::Result<(), WorkerResponse> {
     })
 }
 
-fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
+fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
     let mut stdin = BufReader::new(io::stdin().lock());
-    let mut stdout = BufWriter::new(ipc_stdout);
+    // Shared, so a proof's progress hook can report from inside the proof (see `report_stage`).
+    let shared: IpcOut =
+        std::sync::Arc::new(std::sync::Mutex::new(Box::new(BufWriter::new(ipc_stdout))));
+    let _ = IPC_OUT.set(shared.clone());
+    let mut stdout = SharedOut(shared);
 
     loop {
         let cmd: WorkerCommand = match read_message(&mut stdin) {
@@ -479,26 +549,49 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 write_message(&mut stdout, &resp)?;
             }
 
-            WorkerCommand::Benchmark { programs } => {
-                tracing::info!("Running benchmarks...");
-                if let Err(refused) = guest_may_run(0) {
-                    write_message(&mut stdout, &refused)?;
-                    continue;
-                }
-                let results = if let Some(refusal) = gpu_refusal() {
-                    tracing::error!("not benchmarking: {refusal}");
-                    Vec::new()
-                } else {
-                    #[cfg(feature = "metal")]
-                    {
-                        metal_start::log_power_state("benchmark");
-                        metal_start::prewarm_before_benchmark(default_job_po2());
+            WorkerCommand::Benchmark { programs, po2 } => match job_segment_po2(po2) {
+                Ok(po2) => {
+                    tracing::info!("Running benchmarks at po2 {po2}...");
+                    if let Err(refused) = guest_may_run(0) {
+                        write_message(&mut stdout, &refused)?;
+                        continue;
                     }
-                    run_benchmarks_streaming(&mut stdout, &programs)?
-                };
-                let resp = WorkerResponse::BenchmarkResult { results };
-                write_message(&mut stdout, &resp)?;
-            }
+                    // The job path's ceiling (`po2_refusal`): on a Mac a size whose STARK does not
+                    // fit the working set thrashes swap instead of failing, whoever chose it (an
+                    // explicitly configured worker has no budget on the host, which then sends 20).
+                    if let Some(refusal) = po2_refusal(po2) {
+                        tracing::error!("not benchmarking: {refusal}");
+                        let resp = WorkerResponse::Error {
+                            request_id: 0,
+                            message: refusal,
+                            kind: ErrorKind::ResourceExhausted,
+                        };
+                        write_message(&mut stdout, &resp)?;
+                        continue;
+                    }
+                    let results = if let Some(refusal) = gpu_refusal() {
+                        tracing::error!("not benchmarking: {refusal}");
+                        Vec::new()
+                    } else {
+                        #[cfg(feature = "metal")]
+                        {
+                            metal_start::log_power_state("benchmark");
+                            metal_start::prewarm_before_benchmark(po2);
+                        }
+                        run_benchmarks_streaming(&mut stdout, &programs, po2)?
+                    };
+                    let resp = WorkerResponse::BenchmarkResult { results };
+                    write_message(&mut stdout, &resp)?;
+                }
+                Err(e) => {
+                    let resp = WorkerResponse::Error {
+                        request_id: 0,
+                        message: format!("{e:#}"),
+                        kind: ErrorKind::InvalidInput,
+                    };
+                    write_message(&mut stdout, &resp)?;
+                }
+            },
 
             // A witness-construction job (plan §15.3): its input read from the bundle and checked,
             // executed once, and proven only if it reproduces the bundle's journal.
@@ -509,6 +602,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 po2,
                 program_id,
                 witness: Some(witness),
+                measured: _,
             } => {
                 if let Err(refused) = guest_may_run(request_id) {
                     write_message(&mut stdout, &refused)?;
@@ -589,6 +683,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 po2,
                 program_id,
                 witness: None,
+                measured: _,
             } => {
                 if let Err(refused) = guest_may_run(request_id) {
                     write_message(&mut stdout, &refused)?;
@@ -619,12 +714,16 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 // to every GPU crashing each, and the program is never classed bad — so it is cheaply
                 // repeatable and drives a release-penalty/slash. Contain it here and answer with an
                 // error (typed by what panicked, below) instead of dying.
+                // The proof's progress reports carry this request (see `report_stage`).
+                *PROVING.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some((request_id, Instant::now()));
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if let Some(refusal) = gpu_refusal() {
                         anyhow::bail!("this worker cannot prove here: {refusal}");
                     }
                     run_proof(&elf, &input_data, po2, program_id)
                 }));
+                *PROVING.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 match outcome {
                     Ok(Ok((journal, seal, duration_secs, cycles))) => {
                         #[cfg(feature = "testing")]
@@ -826,7 +925,34 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 }
                 let calibrated = match gpu_refusal() {
                     Some(refusal) => Err(anyhow::anyhow!("{refusal}")),
-                    None => run_po2_calibration(request_id, po2),
+                    // Contained as a Prove's is. A calibration sweeps up to the size that no longer
+                    // fits, where risc0's HAL panics on the failed allocation (`evaluated`, 13.2 GiB
+                    // at po2 22): uncaught, that ended this worker, which the sweep then waited out
+                    // and the slot was charged a respawn failure for.
+                    None => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_po2_calibration(request_id, po2)
+                    })) {
+                        Ok(calibrated) => calibrated,
+                        Err(panic) => {
+                            let resp = match prove_panic_response(request_id, panic) {
+                                WorkerResponse::Error {
+                                    request_id,
+                                    kind,
+                                    message,
+                                } => WorkerResponse::Error {
+                                    request_id,
+                                    kind,
+                                    message: format!("Po2 calibration at po2={po2}: {message}"),
+                                },
+                                other => other,
+                            };
+                            write_message(&mut stdout, &resp)?;
+                            #[cfg(feature = "metal")]
+                            exit_after_metal_prove_panic(&mut stdout);
+                            #[cfg(not(feature = "metal"))]
+                            continue;
+                        }
+                    },
                 };
                 match calibrated {
                     Ok(resp) => write_message(&mut stdout, &resp)?,
@@ -1225,8 +1351,8 @@ fn execute_max_rss_bytes() -> Option<u64> {
     }
 }
 
-/// This process's current resident set (VmRSS) in bytes, from `/proc/self/status`. `None` off-Linux or
-/// on a read error (→ the self-guard simply does not fire, same as having no bound).
+/// This process's current resident set (VmRSS) in bytes, from `/proc/self/status` (macOS and Windows
+/// below). `None` on a read error (→ the self-guard simply does not fire, same as having no bound).
 #[cfg(target_os = "linux")]
 fn self_vmrss_bytes() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -1261,7 +1387,53 @@ fn self_vmrss_bytes() -> Option<u64> {
     (kr == libc::KERN_SUCCESS).then_some(info.resident_size)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// Windows: the process's private working set, the RAM the host charges a worker by
+/// (`memory::sys::Process::memory`), with the whole working set before Windows 10 1809, where the
+/// private one reads 0. Without it the self-guard never fired here, and a guest could balloon past
+/// what the host reserved for its execute.
+#[cfg(windows)]
+fn self_vmrss_bytes() -> Option<u64> {
+    /// `PROCESS_MEMORY_COUNTERS_EX2`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
+        private_working_set_size: usize,
+        shared_commit_usage: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            counters: *mut Counters,
+            cb: u32,
+        ) -> i32;
+    }
+    let mut counters = Counters {
+        cb: std::mem::size_of::<Counters>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the pseudo-handle of this process needs no closing; `counters` is sized by `cb`.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    let ram = match counters.private_working_set_size {
+        0 => counters.working_set_size,
+        private => private,
+    };
+    (ok != 0).then_some(ram as u64)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn self_vmrss_bytes() -> Option<u64> {
     None
 }
@@ -1766,65 +1938,163 @@ const RELEASE_GROTH16_CACHE_BELOW_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 #[cfg(all(feature = "intel", windows))]
 const RELEASE_GROTH16_CACHE_BELOW_BYTES: u64 = 48 * 1024 * 1024 * 1024;
 
-/// Free the Groth16 prover and SRS cached on the GPU if this card cannot also hold the next STARK.
+/// Cards with at least [`RELEASE_GROTH16_CACHE_BELOW_BYTES`] but less than this keep the Groth16
+/// cache only beside proofs at the default segment size or below.
 ///
-/// The cache is the Groth16 prover's: `shrink_wrap` uploads the SRS once and keeps it for the life of
-/// the process, in a C++ static nothing frees. Whether to drop it is a property of the CARD, which the
-/// library cannot see from where it sits, so the decision lives here. The card's size arrives from the
-/// dispatcher in `CUDA_VRAM_BYTES_ENV`: `nvidia-smi` ignores `CUDA_VISIBLE_DEVICES`, so this pinned
-/// worker cannot ask about its own card. When the size is UNKNOWN the cache is released — that costs
-/// at most ~0.1 s per proof, while keeping it on a card that cannot afford it costs the proof.
-///
-/// Called whether the proof succeeded or not: a wrap that failed part-way can still have built the
-/// cache, and the retry that follows needs the room most.
-fn release_groth16_cache_if_tight() {
-    static DECISION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let release = *DECISION.get_or_init(|| {
-        // Unified memory: the GPU budget is the Metal working-set limit (which also honours
-        // `RISC0_METAL_MAX_WORKING_SET_BYTES` and the host's `ZKMINER_CUDA_VRAM_BYTES`), and the key
-        // is kept only if it fits beside the next proof's largest STARK phase at this Mac's segment
-        // size: a kept key is 5.6 GB of the owner's RAM held between jobs.
-        #[cfg(feature = "metal")]
-        {
-            let po2 = default_job_po2();
-            let release = metal_host::working_set_limit()
-                .is_none_or(|limit| !metal_host::keep_groth16_cache(limit, po2));
-            tracing::info!(
-                "Metal working-set limit {:.1} GiB at segment po2 {po2}: {} the Groth16 proving key \
-                 between proofs",
-                metal_host::working_set_limit().unwrap_or(0) as f64 / (1u64 << 30) as f64,
-                if release { "releasing" } else { "keeping" },
-            );
-            #[allow(clippy::needless_return)]
-            return release;
-        }
-        #[allow(unreachable_code)]
+/// Above it the next STARK does not fit beside the cache on a 24 GB card: on an RTX 4090 at po2 21 a
+/// first proof completed (the card peaking at 24,162 of 24,564 MiB), the worker then held 7,510 MiB
+/// with the cache resident, and the next STARK ran out of memory 9.4 s in (2026-11-24). Windows'
+/// Intel threshold above, also 48 GiB, is the same lesson at po2 21.
+const KEEP_GROTH16_CACHE_ABOVE_DEFAULT_PO2_BYTES: u64 = 48 * 1024 * 1024 * 1024;
+
+/// The operator's (or a test's) say over the Groth16 cache, beside the card's size: `keep` or
+/// `release`. Unset, the card's size and each proof's segment size decide.
+const GROTH16_CACHE_ENV: &str = "ZKMINER_RISC0_GROTH16_CACHE";
+
+/// Whether a card of `total` bytes keeps the Groth16 cache beside a proof at segment size `po2`.
+/// Unknown size: no. Below [`RELEASE_GROTH16_CACHE_BELOW_BYTES`]: no. Up to
+/// [`KEEP_GROTH16_CACHE_ABOVE_DEFAULT_PO2_BYTES`]: at the default segment size or below only.
+fn keeps_groth16_cache(total: Option<u64>, po2: u8) -> bool {
+    total.is_some_and(|t| {
+        t >= RELEASE_GROTH16_CACHE_BELOW_BYTES
+            && (po2 <= zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2
+                || t >= KEEP_GROTH16_CACHE_ABOVE_DEFAULT_PO2_BYTES)
+    })
+}
+
+/// The segment size of the proof this worker is running or ran last (0 = none yet: the default's).
+static PROOF_PO2: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether a proof may have left the Groth16 cache resident (kept, not released, after it).
+static GROTH16_CACHE_KEPT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Called as a proof starts at segment size `po2`, before its STARK: records the size for the cache
+/// decision after it, and releases a cache that a smaller proof left resident if it cannot stay beside
+/// this one (a card that proves jobs at po2 21 after a warm-up or benchmark at 20).
+fn begin_proof_at(po2: u8) {
+    use std::sync::atomic::Ordering;
+    PROOF_PO2.store(po2, Ordering::Relaxed);
+    if GROTH16_CACHE_KEPT.load(Ordering::Relaxed) && !keeps_groth16_cache_now() {
+        tracing::info!(
+            "releasing the Groth16 SRS cache before a proof at po2 {po2}: it does not fit beside one"
+        );
+        release_groth16_cache();
+    }
+}
+
+/// The card's size as the dispatcher gave it (`CUDA_VRAM_BYTES_ENV`), and the operator's override, read
+/// once and logged once.
+fn groth16_cache_inputs() -> (Option<u64>, Option<bool>) {
+    static INPUTS: std::sync::OnceLock<(Option<u64>, Option<bool>)> = std::sync::OnceLock::new();
+    *INPUTS.get_or_init(|| {
         let total = std::env::var(CUDA_VRAM_BYTES_ENV)
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok());
-        let release = total.is_none_or(|t| t < RELEASE_GROTH16_CACHE_BELOW_BYTES);
-        match total {
-            Some(t) => tracing::info!(
-                "card has {:.1} GiB of VRAM: {} the Groth16 SRS cache between proofs",
-                t as f64 / (1u64 << 30) as f64,
-                if release { "releasing" } else { "keeping" },
+        let forced = match std::env::var(GROTH16_CACHE_ENV).ok().as_deref().map(str::trim) {
+            Some("keep") => Some(true),
+            Some("release") => Some(false),
+            Some(other) => {
+                tracing::warn!("{GROTH16_CACHE_ENV}={other:?} is neither keep nor release: ignored");
+                None
+            }
+            None => None,
+        };
+        let gib = |t: u64| t as f64 / (1u64 << 30) as f64;
+        match (forced, total) {
+            (Some(keep), _) => tracing::info!(
+                "{GROTH16_CACHE_ENV}: {} the Groth16 SRS cache between proofs",
+                if keep { "keeping" } else { "releasing" }
             ),
-            None => tracing::info!(
+            (None, Some(t)) if keeps_groth16_cache(total, u8::MAX) => tracing::info!(
+                "card has {:.1} GiB of VRAM: keeping the Groth16 SRS cache between proofs",
+                gib(t)
+            ),
+            (None, Some(t)) if keeps_groth16_cache(total, 0) => tracing::info!(
+                "card has {:.1} GiB of VRAM: keeping the Groth16 SRS cache between proofs at po2 {} \
+                 and below, releasing it after larger ones",
+                gib(t),
+                zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2
+            ),
+            (None, Some(t)) => tracing::info!(
+                "card has {:.1} GiB of VRAM: releasing the Groth16 SRS cache between proofs",
+                gib(t)
+            ),
+            (None, None) => tracing::info!(
                 "card VRAM unknown ({CUDA_VRAM_BYTES_ENV} unset): releasing the Groth16 SRS cache \
                  between proofs"
             ),
         }
-        release
-    });
-    if release {
-        #[cfg(feature = "metal")]
-        let before = metal_host::allocated_bytes();
-        if let Err(e) = risc0_groth16::prove::release_srs() {
-            tracing::warn!("could not release the Groth16 SRS cache: {e:#}");
-        }
-        // B9-ZK: one line per release with what it freed and the prover layout that identifies.
-        #[cfg(feature = "metal")]
-        metal_host::log_groth16_release(before, metal_host::allocated_bytes());
+        (total, forced)
+    })
+}
+
+/// Whether the cache may stay resident after (or beside) the proof [`begin_proof_at`] last named.
+fn keeps_groth16_cache_now() -> bool {
+    // Unified memory: the GPU budget is the Metal working-set limit (which also honours
+    // `RISC0_METAL_MAX_WORKING_SET_BYTES` and the host's `ZKMINER_CUDA_VRAM_BYTES`), and the key
+    // is kept only if it fits beside the next proof's largest STARK phase at this Mac's segment
+    // size: a kept key is 5.6 GB of the owner's RAM held between jobs.
+    #[cfg(feature = "metal")]
+    {
+        static DECISION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        #[allow(clippy::needless_return)]
+        return *DECISION.get_or_init(|| {
+            let po2 = default_job_po2();
+            let keep = metal_host::working_set_limit()
+                .is_some_and(|limit| metal_host::keep_groth16_cache(limit, po2));
+            tracing::info!(
+                "Metal working-set limit {:.1} GiB at segment po2 {po2}: {} the Groth16 proving key \
+                 between proofs",
+                metal_host::working_set_limit().unwrap_or(0) as f64 / (1u64 << 30) as f64,
+                if keep { "keeping" } else { "releasing" },
+            );
+            keep
+        });
+    }
+    #[allow(unreachable_code)]
+    let (total, forced) = groth16_cache_inputs();
+    if let Some(keep) = forced {
+        return keep;
+    }
+    let po2 = match PROOF_PO2.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => default_job_po2(),
+        p => p,
+    };
+    keeps_groth16_cache(total, po2)
+}
+
+/// Free the Groth16 prover and its SRS cached on the GPU.
+fn release_groth16_cache() {
+    #[cfg(feature = "metal")]
+    let before = metal_host::allocated_bytes();
+    if let Err(e) = risc0_groth16::prove::release_srs() {
+        tracing::warn!("could not release the Groth16 SRS cache: {e:#}");
+    }
+    // B9-ZK: one line per release with what it freed and the prover layout that identifies.
+    #[cfg(feature = "metal")]
+    metal_host::log_groth16_release(before, metal_host::allocated_bytes());
+    GROTH16_CACHE_KEPT.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Free the Groth16 prover and SRS cached on the GPU if this card cannot also hold the next STARK.
+///
+/// The cache is the Groth16 prover's: `shrink_wrap` uploads the SRS once and keeps it for the life of
+/// the process, in a C++ static nothing frees. Whether to drop it is a property of the CARD and of the
+/// segment size it proves at, which the library cannot see from where it sits, so the decision lives
+/// here ([`keeps_groth16_cache`]). The card's size arrives from the dispatcher in
+/// `CUDA_VRAM_BYTES_ENV`: `nvidia-smi` ignores `CUDA_VISIBLE_DEVICES`, so this pinned worker cannot ask
+/// about its own card. When the size is UNKNOWN the cache is released — that costs at most ~0.2-0.6 s
+/// per proof (measured on an RX 7900 XTX and an Arc Pro B70, 2026-11-24), while keeping it on a card
+/// that cannot afford it costs the proof.
+///
+/// Called whether the proof succeeded or not: a wrap that failed part-way can still have built the
+/// cache, and the retry that follows needs the room most.
+fn release_groth16_cache_if_tight() {
+    if keeps_groth16_cache_now() {
+        GROTH16_CACHE_KEPT.store(true, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        release_groth16_cache();
     }
 }
 
@@ -1854,6 +2124,93 @@ impl Drop for ReleaseOnDrop {
         }
         release_after_proof();
     }
+}
+
+/// The IPC writer, shared between the worker loop and a proof's progress hook.
+type IpcOut = std::sync::Arc<std::sync::Mutex<Box<dyn io::Write + Send>>>;
+
+static IPC_OUT: std::sync::OnceLock<IpcOut> = std::sync::OnceLock::new();
+
+/// The job proof in flight: its request id and when it started, for its progress reports.
+static PROVING: std::sync::Mutex<Option<(u64, Instant)>> = std::sync::Mutex::new(None);
+
+/// A handle on the shared IPC writer. A message is written under one lock per write call, but only
+/// one thread writes at a time: the loop is inside the proof while the hook reports.
+struct SharedOut(IpcOut);
+
+impl io::Write for SharedOut {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).flush()
+    }
+}
+
+/// Sends the host a message about the job proof in flight, if any. Best effort: a failed write
+/// shows up as the next message's failure, not here.
+fn send_to_host(msg: impl FnOnce(u64) -> WorkerResponse) {
+    let Some((request_id, _)) = *PROVING.lock().unwrap_or_else(|p| p.into_inner()) else {
+        return;
+    };
+    let Some(out) = IPC_OUT.get() else {
+        return;
+    };
+    let _ = write_message(&mut SharedOut(out.clone()), &msg(request_id));
+}
+
+/// Tells the host which stage the job proof is in (protocol 16). The host weighs the stages by the
+/// job's measured cycles and the card's benchmark; the worker only says where it is.
+fn report_stage(stage: zkminer_prover_protocol::ProveStage, done: u32, total: u32) {
+    send_to_host(|request_id| WorkerResponse::ProveStage {
+        request_id,
+        report: zkminer_prover_protocol::StageReport {
+            stage,
+            done,
+            total,
+            total_final: true,
+        },
+    });
+}
+
+/// Reports each proven segment of the session it is hooked onto.
+struct SegmentProgress {
+    total: u32,
+}
+
+impl risc0_zkvm::SessionEvents for SegmentProgress {
+    fn on_post_prove_segment(&self, segment: &risc0_zkvm::Segment) {
+        let done = (segment.index + 1).min(self.total);
+        report_stage(zkminer_prover_protocol::ProveStage::Prove, done, self.total);
+        // After the last segment: the lift/join and keccak tail, then the Groth16 wrap.
+        if done == self.total {
+            report_stage(zkminer_prover_protocol::ProveStage::Finish, 0, 0);
+        }
+    }
+}
+
+/// `groth16_wrap::prove` for a job, reporting each proven segment to the host: the execution, then
+/// `groth16_wrap::prove_session`, taken one level down from `prove_with_opts` so the session can
+/// carry a hook. The segment size is always set here, so the server's own choice of one, the only
+/// other thing `prove_with_ctx` does, never applies.
+fn prove_reporting_segments(
+    env: risc0_zkvm::ExecutorEnv<'_>,
+    elf: &[u8],
+) -> Result<risc0_zkvm::ProveInfo> {
+    // A start, also on a retry inside this worker (`run_proof`): the host starts its progress over.
+    send_to_host(|request_id| WorkerResponse::Progress {
+        request_id,
+        fraction: 0.0,
+        elapsed_secs: 0.0,
+        segments: None,
+    });
+    report_stage(zkminer_prover_protocol::ProveStage::Execute, 0, 0);
+    let mut session = risc0_zkvm::ExecutorImpl::from_elf(env, elf)?.run()?;
+    let total = u32::try_from(session.segments.len()).unwrap_or(u32::MAX);
+    report_stage(zkminer_prover_protocol::ProveStage::Prove, 0, total);
+    session.add_hook(SegmentProgress { total });
+    // In-process, or to a succinct receipt the Groth16 helper wraps (`groth16_wrap`).
+    groth16_wrap::prove_session(&session)
 }
 
 fn run_proof(
@@ -2015,6 +2372,7 @@ fn run_proof_once(
     }
     tracing::info!("Setting segment_limit_po2 = {po2}");
     env_builder.segment_limit_po2(po2 as u32);
+    begin_proof_at(po2);
     if let Some(limit) = prove_session_cycle_limit() {
         tracing::info!("Setting session_limit = {limit} cycles (operator override)");
         env_builder.session_limit(Some(limit));
@@ -2028,7 +2386,6 @@ fn run_proof_once(
     // This performs STARK proving followed by Groth16 SNARK compression,
     // producing a constant-size proof (~256 bytes seal) that the on-chain
     // RiscZeroVerifierAdapter can verify.
-    let prover = local_prover();
     #[cfg(feature = "metal")]
     if let Some(limit) = metal_host::working_set_limit() {
         // Above the default but under the hard ceiling `run_proof` enforces (`po2_refusal`).
@@ -2049,7 +2406,7 @@ fn run_proof_once(
         // Releases on unwind too: a prove-path panic (a Metal budget panic mid-STARK) must not skip
         // returning the recursion provers' memory. The normal path releases when this scope ends.
         let _release = ReleaseOnDrop;
-        groth16_wrap::prove(&prover, env, elf)
+        prove_reporting_segments(env, elf)
     };
     #[cfg(feature = "metal")]
     sampler.phase("proof");
@@ -2149,16 +2506,17 @@ fn benchmark_guest(name: &str) -> Option<&'static [u8]> {
     (!elf.is_empty()).then_some(elf)
 }
 
-/// Prove each of `programs`, sending a `BenchmarkProgress` after each one that proved. The suite is
-/// the host's; see `zkminer_prover_protocol::suite`.
+/// Prove each of `programs` at segment size `po2`, sending a `BenchmarkProgress` after each one
+/// that proved. The suite is the host's; see `zkminer_prover_protocol::suite`.
 fn run_benchmarks_streaming<W: std::io::Write>(
     stdout: &mut W,
     programs: &[BenchmarkProgramSpec],
+    po2: u8,
 ) -> anyhow::Result<Vec<BenchmarkEntry>> {
     let mut results = Vec::new();
     let total = programs.len() as u32;
     for (idx, spec) in programs.iter().enumerate() {
-        if let Some(entry) = benchmark_spec(spec) {
+        if let Some(entry) = benchmark_spec(spec, po2) {
             let progress = WorkerResponse::BenchmarkProgress {
                 entry: entry.clone(),
                 program_index: idx as u32 + 1,
@@ -2191,13 +2549,17 @@ fn forced_failure_in(knob: Option<&str>, what: &str) -> Option<String> {
         .then(|| format!("forced failure (ZKMINER_TEST_FORCE_FAIL={what})"))
 }
 
-/// Prove one requested program, if this build has its guest.
-fn benchmark_spec(spec: &BenchmarkProgramSpec) -> Option<BenchmarkEntry> {
-    benchmark_spec_with(spec, force_fail_knob().as_deref())
+/// Prove one requested program at segment size `po2`, if this build has its guest.
+fn benchmark_spec(spec: &BenchmarkProgramSpec, po2: u8) -> Option<BenchmarkEntry> {
+    benchmark_spec_with(spec, po2, force_fail_knob().as_deref())
 }
 
 /// `benchmark_spec` with the `ZKMINER_TEST_FORCE_FAIL` value passed in.
-fn benchmark_spec_with(spec: &BenchmarkProgramSpec, knob: Option<&str>) -> Option<BenchmarkEntry> {
+fn benchmark_spec_with(
+    spec: &BenchmarkProgramSpec,
+    po2: u8,
+    knob: Option<&str>,
+) -> Option<BenchmarkEntry> {
     if let Some(forced) = forced_failure_in(knob, &spec.name) {
         tracing::error!("{}: {forced}", spec.name);
         return None;
@@ -2213,6 +2575,7 @@ fn benchmark_spec_with(spec: &BenchmarkProgramSpec, knob: Option<&str>) -> Optio
         spec.weight,
         spec.precompile,
         spec.measure_wrap,
+        po2,
     )
 }
 
@@ -2252,15 +2615,17 @@ fn run_benchmarks_with(
     use zkminer_prover_protocol::{
         benchmark_suite, measure_zkop_mix, warmup_spec, zkop_mix_spec, BENCH_ZKOP_MIX,
     };
+    // At the size a host sends a card it knows nothing about (on a Mac, the Metal table's).
+    let po2 = default_job_po2();
     let mut failed = Vec::new();
     // Discarded, as under a host: see `warmup_spec`. Its failure still fails the run.
-    let warmup = warmup_spec(BACKEND_RISC0);
+    let warmup = warmup_spec();
     let warmed = match forced_failure_in(knob, "warmup") {
         Some(forced) => {
             tracing::error!("warm-up: {forced}");
             false
         }
-        None => benchmark_spec_with(&warmup, knob).is_some(),
+        None => benchmark_spec_with(&warmup, po2, knob).is_some(),
     };
     if !warmed {
         failed.push(format!("{} (warm-up)", warmup.name));
@@ -2271,13 +2636,15 @@ fn run_benchmarks_with(
         .iter()
         .filter(|spec| wanted(&spec.name))
     {
-        match benchmark_spec_with(spec, knob) {
+        match benchmark_spec_with(spec, po2, knob) {
             Some(entry) => results.push(entry),
             None => failed.push(spec.name.clone()),
         }
     }
     if wanted(BENCH_ZKOP_MIX) {
-        match measure_zkop_mix(|iterations| benchmark_spec_with(&zkop_mix_spec(iterations), knob)) {
+        match measure_zkop_mix(|iterations| {
+            benchmark_spec_with(&zkop_mix_spec(iterations), po2, knob)
+        }) {
             Some(entry) => results.push(entry),
             None => {
                 tracing::error!("{BENCH_ZKOP_MIX}: proving failed; no zkOP/s score");
@@ -2297,13 +2664,14 @@ fn benchmark_stages(
     weight: f64,
     precompile: bool,
     measure_wrap: bool,
+    po2: u8,
 ) -> Option<BenchmarkEntry> {
-    // At the size an uncalibrated card proves jobs at, so its throughput and host peak describe them.
-    // (Its first stage is a composite proof, for which the SDK never picks a size of its own, so this
-    // only says what the executor default already was.)
+    // At the size the host names: the one this card proves jobs at before any calibration, so its
+    // throughput and host peak describe them. On a 12 GB card that is 19; at 20 its proofs spill
+    // into shared memory and run several times slower than any job it proves.
     let mut env = risc0_zkvm::ExecutorEnv::builder();
-    env.write_slice(input)
-        .segment_limit_po2(default_job_po2() as u32);
+    env.write_slice(input).segment_limit_po2(po2 as u32);
+    begin_proof_at(po2);
     let _segments = segments::spill_here(&mut env);
     let env = env.build().ok()?;
 
@@ -2318,7 +2686,7 @@ fn benchmark_stages(
     // P31-M9b: wait for the in-flight specialized eval pipeline when this program's segments are
     // its size, outside the stopwatch.
     #[cfg(feature = "metal")]
-    metal_start::before_benchmark_program(name, default_job_po2(), elf, input);
+    metal_start::before_benchmark_program(name, po2, elf, input);
     let prover = local_prover();
     // W7-M11: the power state the program is measured under, read before and after it.
     let power_before = bench_power_state();
@@ -2379,7 +2747,7 @@ fn benchmark_stages(
             sampler.held("held after release");
             tracing::info!(
                 "{name}: Metal peak GPU memory at po2 {}: {}",
-                default_job_po2(),
+                po2,
                 sampler.summary()
             );
         }
@@ -2388,7 +2756,7 @@ fn benchmark_stages(
             footprint.phase("held after release");
             tracing::info!(
                 "{name}: peak process footprint (host + GPU) at po2 {}: {}",
-                default_job_po2(),
+                po2,
                 footprint.summary()
             );
         }
@@ -2437,7 +2805,7 @@ fn benchmark_stages(
         sampler.held("held after release");
         tracing::info!(
             "{name}: Metal peak GPU memory at po2 {}: {}",
-            default_job_po2(),
+            po2,
             sampler.summary()
         );
     }
@@ -2446,7 +2814,7 @@ fn benchmark_stages(
         footprint.phase("held after release");
         tracing::info!(
             "{name}: peak process footprint (host + GPU) at po2 {}: {}",
-            default_job_po2(),
+            po2,
             footprint.summary()
         );
     }
@@ -2510,7 +2878,9 @@ fn benchmark_stages(
 /// Test aid (P31-19): with `ZKMINER_BENCH_RECEIPT_DIR` set, write each verified benchmark Groth16
 /// receipt there as `<name>.groth16.receipt` (bincode 1.3 `risc0_zkvm::Receipt`, the encoding an
 /// independent verifier such as risc0's `tools/stock_verify31` reads) with `<name>.image_id` (hex).
-/// Unset (the default): nothing is written. A failed write is logged, never fatal.
+/// Unset (the default): nothing is written. A failed write is logged, never fatal. On Linux the
+/// confinement lets only `--benchmark` write there (`confinement::allow_benchmark_receipt_dir`); a
+/// benchmark the miner drives logs a refused write.
 fn dump_benchmark_receipt(name: &str, receipt: &risc0_zkvm::Receipt, image_id: risc0_zkvm::Digest) {
     let Some(dir) = std::env::var_os("ZKMINER_BENCH_RECEIPT_DIR") else {
         return;
@@ -2612,6 +2982,7 @@ fn warm_up(report: &mut dyn FnMut(&str, Option<u64>, Option<u64>)) -> Result<Str
     let mut env = risc0_zkvm::ExecutorEnv::builder();
     env.write_slice(&1000u32.to_le_bytes())
         .segment_limit_po2(zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2 as u32);
+    begin_proof_at(zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2);
     let _segments = segments::spill_here(&mut env);
     let env = env.build()?;
     let proved = groth16_wrap::prove(&local_prover(), env, FIBONACCI_ELF);
@@ -2689,6 +3060,7 @@ fn run_po2_calibration(request_id: u64, po2: u8) -> Result<WorkerResponse> {
     if let Some(refusal) = po2_refusal(po2) {
         anyhow::bail!("{refusal}");
     }
+    begin_proof_at(po2);
     let input = CALIBRATION_ITERS.to_le_bytes();
     let mut env = risc0_zkvm::ExecutorEnv::builder();
     env.write_slice(&input).segment_limit_po2(po2 as u32);
@@ -2740,6 +3112,53 @@ fn run_po2_calibration(request_id: u64, po2: u8) -> Result<WorkerResponse> {
 fn serial_guest_execution() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod rss_self_guard_tests {
+    /// The self-guard reads this process's RAM on every platform the miner runs proofs on, and the
+    /// reading follows memory the process touches: a guard that reads nothing never fires.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn the_guard_reads_this_process_and_sees_it_grow() {
+        let before = super::self_vmrss_bytes().expect("no reading of this process");
+        assert!(before > 0);
+        const MIB: usize = 1024 * 1024;
+        let held = vec![1u8; 256 * MIB];
+        let after = super::self_vmrss_bytes().expect("no reading of this process");
+        assert!(
+            after >= before + 128 * MIB as u64,
+            "{before} -> {after} after touching 256 MiB"
+        );
+        drop(held);
+    }
+}
+
+#[cfg(test)]
+mod groth16_cache_tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    /// The 24 GB card that kept its cache at po2 21 and ran out of memory in the next STARK keeps it
+    /// at 20 (as every card of its size did before) and releases it at 21; smaller and unknown cards
+    /// never keep it, and a 48 GB card keeps it at any size.
+    #[test]
+    fn the_cache_is_kept_only_where_the_next_stark_fits_beside_it() {
+        let d = zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2;
+        assert!(!keeps_groth16_cache(None, d));
+        let rtx4090 = Some(24_564 * 1024 * 1024);
+        assert!(keeps_groth16_cache(rtx4090, d));
+        assert!(keeps_groth16_cache(rtx4090, d - 1));
+        assert!(!keeps_groth16_cache(rtx4090, d + 1));
+        assert!(!keeps_groth16_cache(Some(32 * GIB), d + 1));
+        assert!(keeps_groth16_cache(Some(32 * GIB), d));
+        assert!(!keeps_groth16_cache(
+            Some(RELEASE_GROTH16_CACHE_BELOW_BYTES - 1),
+            d
+        ));
+        assert!(keeps_groth16_cache(Some(48 * GIB), d + 2));
+    }
 }
 
 #[cfg(test)]
@@ -3625,7 +4044,13 @@ mod storage_tests {
     /// host's failure, not a failed proof of the job; a guest that only says so is still the job's.
     #[test]
     fn a_full_segment_disk_is_the_hosts_failure() {
-        for code in [libc::ENOSPC, libc::EDQUOT] {
+        // The OS's own codes: errno on Unix, Win32 errors (ERROR_DISK_FULL,
+        // ERROR_HANDLE_DISK_FULL) on Windows.
+        #[cfg(unix)]
+        let codes = [libc::ENOSPC, libc::EDQUOT];
+        #[cfg(windows)]
+        let codes = [112, 39];
+        for code in codes {
             let e = anyhow::Error::from(std::io::Error::from_raw_os_error(code))
                 .context("writing segment 4095");
             let (k, message) = kind(e);

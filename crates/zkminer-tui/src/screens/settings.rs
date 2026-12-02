@@ -42,8 +42,6 @@ pub enum SettingsAction {
 
 const BACKENDS: &[(&str, &str)] = &[("risc0", "RISC Zero"), ("sp1", "SP1"), ("openvm", "OpenVM")];
 
-const STRATEGIES: &[&str] = &["conservative", "auto", "aggressive"];
-
 /// Width allocated for each backend column in the grid.
 const COL_WIDTH: usize = 14;
 
@@ -58,7 +56,7 @@ pub fn render(f: &mut Frame, area: Rect, state: &MinerState) {
     let backend_count = BACKENDS.len();
     let grid_device_count = enabled_device_count(state);
     let grid_backend_count = enabled_backend_count(state);
-    let param_count = 8;
+    let param_count = PARAMETER_ROWS;
     let advanced_count = advanced_row_count(state);
 
     let dev_h = (device_count as u16 + 2).max(3);
@@ -363,7 +361,6 @@ fn render_parameters(f: &mut Frame, area: Rect, state: &MinerState, focused: boo
             "Min Profit Rate",
             format!("{:.1} HEMI/day", rs.min_profit_threshold),
         ),
-        ("Strategy", rs.strategy.clone()),
         (
             "Electricity Cost",
             format!("${:.2}/kWh", rs.electricity_cost_kwh),
@@ -375,7 +372,15 @@ fn render_parameters(f: &mut Frame, area: Rect, state: &MinerState, focused: boo
         ),
         ("Token Price", format!("${:.2}", rs.token_price_usd)),
         ("Gas Cost", format!("${:.3}", rs.gas_cost_usd)),
+        (
+            "Proving Timeout",
+            format!(
+                "{} per attempt",
+                super::dashboard::format_duration(rs.proving_timeout_secs)
+            ),
+        ),
     ];
+    debug_assert_eq!(params.len(), PARAMETER_ROWS);
 
     let mut lines: Vec<Line> = Vec::new();
     for (i, (label, value)) in params.iter().enumerate() {
@@ -1331,7 +1336,7 @@ fn section_row_count(state: &MinerState, section: SettingsSection) -> usize {
         SettingsSection::Devices => 1 + state.hardware.gpus.len(),
         SettingsSection::Backends => BACKENDS.len(),
         SettingsSection::DeviceGrid => enabled_device_count(state),
-        SettingsSection::Parameters => 8,
+        SettingsSection::Parameters => PARAMETER_ROWS,
         SettingsSection::Advanced => advanced_row_count(state),
         SettingsSection::GpuTuning => gpu_tuning_row_count(state),
     }
@@ -1860,6 +1865,15 @@ fn toggle_grid_cell(state: &mut MinerState) {
 // Parameter adjustment
 // ---------------------------------------------------------------------------
 
+/// Rows in the Parameters section; `render_parameters` lists exactly this many, and both the box's
+/// height and the selection use it. Each was a bare 8 while the section listed 9, so the last row
+/// (Gas Cost) was cut off the bottom of the box and could never be selected.
+const PARAMETER_ROWS: usize = 9;
+
+/// The Proving Timeout row's step and range, in seconds: 10 minutes to 4 hours.
+const PROVING_TIMEOUT_STEP_SECS: u64 = 600;
+const PROVING_TIMEOUT_RANGE_SECS: (u64, u64) = (600, 14_400);
+
 fn adjust_param(state: &mut MinerState, dir: i32) {
     let rs = &mut state.runtime_settings;
     match state.settings_ui.row_index {
@@ -1878,38 +1892,40 @@ fn adjust_param(state: &mut MinerState, dir: i32) {
             rs.min_profit_threshold = (rs.min_profit_threshold + dir as f64).clamp(0.0, 1000.0);
         }
         3 => {
-            let current_idx = STRATEGIES
-                .iter()
-                .position(|s| *s == rs.strategy)
-                .unwrap_or(1);
-            let new_idx = if dir > 0 {
-                (current_idx + 1) % STRATEGIES.len()
-            } else {
-                (current_idx + STRATEGIES.len() - 1) % STRATEGIES.len()
-            };
-            rs.strategy = STRATEGIES[new_idx].to_string();
-        }
-        4 => {
             rs.electricity_cost_kwh =
                 ((rs.electricity_cost_kwh + dir as f64 * 0.01) * 100.0).round() / 100.0;
             rs.electricity_cost_kwh = rs.electricity_cost_kwh.clamp(0.0, 1.0);
         }
-        5 => {
+        4 => {
             let v = rs.system_power_watts + dir as f64 * 50.0;
             rs.system_power_watts = v.clamp(50.0, 5000.0);
         }
-        6 => {
+        5 => {
             rs.deadline_safety_margin =
                 ((rs.deadline_safety_margin + dir as f64 * 0.1) * 10.0).round() / 10.0;
             rs.deadline_safety_margin = rs.deadline_safety_margin.clamp(1.0, 5.0);
         }
-        7 => {
+        6 => {
             rs.token_price_usd = ((rs.token_price_usd + dir as f64 * 0.05) * 100.0).round() / 100.0;
             rs.token_price_usd = rs.token_price_usd.clamp(0.01, 100.0);
         }
-        8 => {
+        7 => {
             rs.gas_cost_usd = ((rs.gas_cost_usd + dir as f64 * 0.005) * 1000.0).round() / 1000.0;
             rs.gas_cost_usd = rs.gas_cost_usd.clamp(0.0, 10.0);
+        }
+        8 => {
+            // Onto the 10-minute grid first, so a configured 900 steps to 1200 or 600, not 1500.
+            let (lo, hi) = PROVING_TIMEOUT_RANGE_SECS;
+            let step = PROVING_TIMEOUT_STEP_SECS as i64;
+            let on_grid = rs.proving_timeout_secs as i64 / step * step;
+            let v = if dir > 0 {
+                on_grid + step
+            } else if on_grid < rs.proving_timeout_secs as i64 {
+                on_grid
+            } else {
+                on_grid - step
+            };
+            rs.proving_timeout_secs = (v.max(0) as u64).clamp(lo, hi);
         }
         _ => {}
     }
@@ -1951,6 +1967,78 @@ fn adjust_po2(state: &mut MinerState, dir: i32) {
 mod param_row_tests {
     use super::*;
     use crate::state::MinerState;
+
+    /// Row 8 moves the proving timeout and nothing else, on a 10-minute grid within 10 min to 4 h;
+    /// a configured value off the grid steps onto it.
+    #[test]
+    fn the_proving_timeout_row_steps_on_its_grid() {
+        let mut st = MinerState::default();
+        let before = st.runtime_settings.clone();
+        st.settings_ui.row_index = 8;
+        adjust_param(&mut st, 1);
+        assert_eq!(st.runtime_settings.proving_timeout_secs, 4200);
+        assert_eq!(st.runtime_settings.gas_cost_usd, before.gas_cost_usd);
+        adjust_param(&mut st, -1);
+        adjust_param(&mut st, -1);
+        assert_eq!(st.runtime_settings.proving_timeout_secs, 3000);
+        st.runtime_settings.proving_timeout_secs = 900;
+        adjust_param(&mut st, 1);
+        assert_eq!(st.runtime_settings.proving_timeout_secs, 1200);
+        st.runtime_settings.proving_timeout_secs = 900;
+        adjust_param(&mut st, -1);
+        assert_eq!(st.runtime_settings.proving_timeout_secs, 600);
+        adjust_param(&mut st, -1);
+        assert_eq!(
+            st.runtime_settings.proving_timeout_secs, 600,
+            "floor 10 min"
+        );
+        st.runtime_settings.proving_timeout_secs = 14_400;
+        adjust_param(&mut st, 1);
+        assert_eq!(
+            st.runtime_settings.proving_timeout_secs, 14_400,
+            "ceiling 4 h"
+        );
+    }
+
+    /// Every parameter is DRAWN, not just selectable: the box's height was a second bare 8, so the
+    /// last rows (Gas Cost, Proving Timeout) were cut off even once they could be selected.
+    #[test]
+    fn every_parameter_row_is_drawn() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let st = MinerState::default();
+        let mut terminal = Terminal::new(TestBackend::new(120, 60)).unwrap();
+        terminal.draw(|f| render(f, f.area(), &st)).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        for label in ["Gas Cost", "Proving Timeout", "1h 0m per attempt"] {
+            assert!(
+                screen.contains(label),
+                "{label} is not on the Settings screen"
+            );
+        }
+    }
+
+    /// Every listed parameter can be selected: the count was 8 for 9 rows, so Gas Cost, the last,
+    /// could not be reached.
+    #[test]
+    fn every_parameter_row_can_be_selected() {
+        let mut st = MinerState::default();
+        st.settings_ui.active_section = SettingsSection::Parameters;
+        st.settings_ui.row_index = 0;
+        for _ in 0..PARAMETER_ROWS - 1 {
+            settings_navigate_down(&mut st);
+        }
+        assert_eq!(st.settings_ui.active_section, SettingsSection::Parameters);
+        assert_eq!(st.settings_ui.row_index, PARAMETER_ROWS - 1);
+        let before = st.runtime_settings.proving_timeout_secs;
+        adjust_param(&mut st, 1);
+        assert_ne!(st.runtime_settings.proving_timeout_secs, before);
+    }
 
     /// `adjust_param` dispatches on the row INDEX of the parameter list, so inserting a row
     /// silently re-points every arm below it at the wrong setting — and the symptom is that

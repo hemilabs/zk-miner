@@ -394,7 +394,13 @@ impl ChainClient {
                     .chain
                     .max_requests_per_sec
                     .unwrap_or(if watch_only { 1 } else { 4 }),
-                crate::rpc_meter::LaneConfig::default(),
+                // `with_lanes` holds the share to (0, 1] and ignores a non-finite one.
+                crate::rpc_meter::LaneConfig {
+                    pre_claim_share: config
+                        .chain
+                        .preclaim_read_share
+                        .unwrap_or(crate::rpc_meter::LaneConfig::default().pre_claim_share),
+                },
             ))
             .layer(crate::rpc_meter::MeterLayer::new(rpc_meter.clone()))
             .transport(http, false)

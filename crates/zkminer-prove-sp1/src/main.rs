@@ -388,6 +388,7 @@ use zkminer_prover_protocol::{
 
 mod bundled_server;
 mod confinement;
+mod executor_build;
 #[cfg(target_os = "macos")]
 mod macos_procs;
 /// Sharing the Apple GPU with the RISC Zero worker (SP1 Metal port ZS11).
@@ -490,8 +491,23 @@ fn init_logging() {
 }
 
 fn main() {
+    // First, while the process has one thread: no capability on any thread it will ever have, nor
+    // on anything it starts (a no-op unless the miner runs as root). The confinement checks this
+    // before the first guest and refuses otherwise.
+    #[cfg(target_os = "linux")]
+    if let Err(e) = zkminer_witness_sandbox::drop_all_capabilities() {
+        eprintln!("zkminer: this worker cannot drop its capabilities ({e}): it runs no guest");
+    }
+    // Windows: its threads, those running and those to come, closed to every other process of the
+    // user, another worker included (`zkminer_prover_protocol::threads`).
+    #[cfg(windows)]
+    if let Err(e) = zkminer_prover_protocol::threads::lock_threads() {
+        eprintln!("zkminer: this worker could not close its threads to other processes ({e})");
+    }
+
     // Started by the SDK as `~/.sp1/bin/zkminer-confined-<server>`: the shim that runs the real
-    // `sp1-gpu-server` confined (confinement.rs). Before anything else; it does not return.
+    // `sp1-gpu-server` confined (confinement.rs). Before anything else but the above; it does not
+    // return.
     #[cfg(target_os = "linux")]
     confinement::run_if_shim();
 
@@ -530,12 +546,31 @@ fn main() {
         return;
     }
 
+    // `--install-bundled-server`: install the server shipped beside this worker and exit. For the
+    // Windows miner, before this worker's first start at Low integrity, which cannot write
+    // `~/.sp1/bin` (`windows_sandbox::install_sp1_server`). No IPC, GPU, network or guest.
+    if args
+        .iter()
+        .any(|a| a == zkminer_prover_protocol::types::INSTALL_BUNDLED_SERVER_ARG)
+    {
+        tracing_subscriber::fmt()
+            .with_writer(io::stderr)
+            .with_env_filter("info")
+            .init();
+        bundled_server::install_bundled_server();
+        if let Some(failure) = bundled_server::install_failure() {
+            eprintln!("{failure}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // CRITICAL: Save the real stdout FD for IPC before anything can pollute it.
     // The SP1 SDK's gnark CGO library (Go code) may print to stdout (FD 1),
     // which would corrupt the bincode IPC stream. We dup stdout for IPC,
     // then redirect FD 1 to stderr so any stray prints go to the log.
     #[cfg(unix)]
-    let mut ipc_stdout = {
+    let ipc_stdout = {
         use std::os::unix::io::{AsRawFd, FromRawFd};
         let stdout_fd = io::stdout().as_raw_fd(); // FD 1
         let ipc_fd = dup_cloexec(stdout_fd).expect("dup(stdout) failed");
@@ -544,7 +579,7 @@ fn main() {
         unsafe { std::fs::File::from_raw_fd(ipc_fd) }
     };
     #[cfg(windows)]
-    let mut ipc_stdout = zkminer_prover_protocol::ipc::take_ipc_stdout();
+    let ipc_stdout = zkminer_prover_protocol::ipc::take_ipc_stdout();
 
     init_logging();
 
@@ -598,6 +633,12 @@ fn main() {
     #[cfg(target_os = "macos")]
     macos_procs::start_guard(!args.iter().any(|a| a == "--benchmark"));
 
+    // Where sp1-gpu-server writes a proof's task counts, for `ProgressPoller`. Set before any server
+    // is started: it inherits this process's environment. A server without the feature ignores it.
+    if std::env::var_os(SP1_PROGRESS_FILE_ENV).is_none() {
+        std::env::set_var(SP1_PROGRESS_FILE_ENV, progress_file_path());
+    }
+
     // Which card this worker drives, set by the dispatcher. Read here as well as in the worker loop
     // because the orphan reaping below must be scoped to it: there is one SP1 worker per card now,
     // and each must leave its siblings' servers and sockets alone.
@@ -649,19 +690,29 @@ fn main() {
         }
     }
 
-    // Windows: every build's own DLLs (the MSVC runtime; HIP's or SYCL's runtime) are installed in
-    // `<name>-lib/` beside it, which goes on the PATH the server inherits: Windows looks there for
-    // a DLL that is not beside the executable.
+    // Windows: a build's own DLLs (the MSVC runtime; HIP's or SYCL's runtime) are in its
+    // `<name>-lib/` (`bundled_server::server_lib_dir`: shipped beside this worker, used in place, else
+    // beside the installed server), which goes first on the PATH the server inherits: Windows looks
+    // there for a DLL that is not beside the executable. Only the installed server's directory was
+    // looked at, which nothing creates since the shipped one stopped being copied there: a fresh
+    // install never loaded the shipped runtime, and an old copy left there shadowed the new one.
     #[cfg(windows)]
-    if let Ok(server) = warmup::server_path() {
-        let lib = server.with_file_name(format!("{}-lib", warmup::server_name()));
-        if lib.is_dir() {
-            let mut dirs = vec![lib];
-            dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
-            if let Ok(path) = std::env::join_paths(dirs) {
-                std::env::set_var("PATH", path);
-            }
+    if let Some(lib) = bundled_server::server_lib_dir() {
+        let mut dirs = vec![lib];
+        dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        if let Ok(path) = std::env::join_paths(dirs) {
+            std::env::set_var("PATH", path);
         }
+    }
+
+    // `--install-artifacts`: what a `Warmup` installs in the user's profile (the server above, the
+    // Groth16 circuit artifacts, the stripped circuit), answered as a `Warmup` is, then exit. For the
+    // Windows miner, at its own integrity, before a Low-integrity worker's warm-up. No GPU, no guest.
+    if args
+        .iter()
+        .any(|a| a == zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG)
+    {
+        std::process::exit(install_artifacts(ipc_stdout));
     }
 
     // Workers that run requester guests are confined, and so is their server (confinement.rs): a
@@ -689,10 +740,11 @@ fn main() {
         std::process::exit(run_benchmarks_by_hand(our_cuda_device));
     }
 
-    // By reference, so the descriptor closes with the process and not before. The host reads the EOF
-    // as this worker having died and asks at once how it died (`died_of_host_oom`), so a descriptor
-    // closed while it is still exiting gets the answer "still running".
-    let result = run_worker_loop(&mut ipc_stdout);
+    // The descriptor must close with the process and not before: the host reads the EOF as this
+    // worker having died and asks at once how it died (`died_of_host_oom`), so a descriptor closed
+    // while it is still exiting gets the answer "still running". The loop keeps it in `IPC_OUT`, a
+    // static, which is never dropped.
+    let result = run_worker_loop(ipc_stdout);
     // macOS (KS1D-WRK): the loop dropped the server (`kill_on_drop`'s SIGKILL), which leaves its
     // socket in /tmp; remove it when it is ours.
     #[cfg(target_os = "macos")]
@@ -763,13 +815,14 @@ fn run_benchmarks_by_hand(device: Option<u32>) -> i32 {
     }
     canary_or_decline(&*prover);
     // Discarded, as under a host: see `warmup_spec`. Its failure fails the run.
-    let warmup = [zkminer_prover_protocol::warmup_spec(BACKEND_SP1)];
+    let warmup = [zkminer_prover_protocol::warmup_spec()];
     let warmed = run_benchmarks(prover, &mut held.benchmark_keys, &warmup, &mut |_, _, _| {});
     let mut run = if ZS4_BENCH_RULES && warmed.server_lost.is_some() {
         BenchmarkRun {
             results: Vec::new(),
             failed: warmed.failed,
             server_lost: warmed.server_lost,
+            out_of_memory: warmed.out_of_memory,
         }
     } else if ZS4_BENCH_RULES && !warmed.failed.is_empty() {
         BenchmarkRun {
@@ -780,6 +833,7 @@ fn run_benchmarks_by_hand(device: Option<u32>) -> i32 {
                 .map(|f| format!("warm-up {f}"))
                 .collect(),
             server_lost: None,
+            out_of_memory: warmed.out_of_memory,
         }
     } else if only
         .as_deref()
@@ -1686,8 +1740,11 @@ fn adapt_between_jobs(
 ///
 /// An error means no guest may run: the caller answers the command with it.
 fn confine_worker(keep_server: bool) -> Result<(), String> {
+    // SP1's native executor runs guests in a runner it unpacks and makes executable, which a confined
+    // worker may not do, so the runner is put in place first (`runner`). The portable executor, which
+    // zk-miner builds (`executor_build`), runs them in this process and has no runner.
     #[cfg(target_os = "linux")]
-    if !confinement::is_confined() {
+    if sp1_core_executor::USES_NATIVE_X86_EXECUTOR && !confinement::is_confined() {
         let started = Instant::now();
         let path = runner::place_executor_runner(&std::env::temp_dir())?;
         tracing::info!(
@@ -2626,6 +2683,11 @@ fn sp1_usability() -> Result<(), String> {
             server.display()
         ));
     }
+    // A server built with SP1's native executor would run the guest of every proof with it
+    // (`executor_build`). Nothing repairs that: the SDK replaces a server only of another version,
+    // and the one this release ships was installed above if it could be.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    executor_build::check_server(&server)?;
     // Decline ONLY on an UNREPAIRABLE failure. Being stricter than this disables hosts
     // the SDK can fix by itself.
     //
@@ -2951,78 +3013,324 @@ fn sp1_element_threshold_for(scale: f64) -> Option<u64> {
     zkminer_prover_protocol::types::sp1_element_threshold_for_host_scale(scale)
 }
 
-/// Settle `SP1_GPU_ELEMENT_THRESHOLD`, the one knob measured to decide whether a proof completes
-/// at all rather than merely slower.
+/// Settle `SP1_GPU_ELEMENT_THRESHOLD` and SP1's two VRAM savers (`SP1_GPU_DROP_LDES`,
+/// `SP1_GPU_RECOMPUTE_FIRST_LAYER`), the knobs measured to decide whether a proof completes at all
+/// rather than merely slower.
 ///
-/// TWO independent bounds, and the smaller wins:
+/// Independent bounds, and the smallest wins:
 ///
 /// * the HOST's memory, via `scale` — measured on this box, the wrap stage died at 18.0 GiB of
 ///   heap plus 7.0 GiB of shared memory against a 25.1 GiB per-worker ceiling;
+/// * the card's record: a card whose SP1 proof once ran out of GPU memory carries a cap from the
+///   dispatcher (`ZKMINER_SP1_ELEMENT_THRESHOLD_CAP`, `sp1_card_cap`);
 /// * the CARD's FREE memory. SP1's own `local_gpu_opts` sizes from `cuda_memory_info().1`, the
-///   card's TOTAL, discarding the free figure returned beside it. On a card with a display
-///   attached that commits to a tier larger than what is actually free and fails part-way
-///   through — after the job is claimed and the collateral bonded. The dispatcher measures what
-///   is free and passes it in `CUDA_VRAM_AVAILABLE_BYTES_ENV`; this turns it into the tier that
-///   fits.
+///   card's TOTAL, discarding the free figure returned beside it, and runs a 24 GB-class card
+///   without its savers. On a card it shares — a display, an idle risc0 worker's Groth16 cache —
+///   that commits to a configuration larger than what is actually free and fails part-way
+///   through, after the job is claimed and the collateral bonded. The dispatcher measures what is
+///   free and passes it in `CUDA_VRAM_AVAILABLE_BYTES_ENV`; this turns it into the configuration
+///   that fits on this vendor's server (`SP1_GPU_SERVER_NAME`), by the tables the dispatcher
+///   predicts it with (`sp1_worker_sizing`).
 ///
-/// The fork treats the variable as a CAP on its own tier choice, never a raise, so the worst this
+/// The fork treats the threshold as a CAP on its own tier choice, never a raise, so the worst it
 /// can do is leave performance on the table. That direction also matters for soundness: the shape
 /// allow-list is enumerated against the compile-time `PADDED_ELEMENT_THRESHOLD`, so a value below
-/// the constant yields shapes the circuit already accepts while one above it does not.
-fn apply_sp1_element_threshold(scale: f64, available_vram: Option<u64>) {
-    // Never override what the operator set by hand.
+/// the constant yields shapes the circuit already accepts while one above it does not. The savers
+/// change only how a shard is held on the card, not what is proved.
+///
+/// What `apply_sp1_element_threshold` sets when the operator has not: the threshold, and the savers
+/// when the worker sets them (`None`: the server's own), or `None` when nothing bounds it.
+fn element_threshold_to_apply(
+    scale: f64,
+    available_vram: Option<u64>,
+    total_vram: Option<u64>,
+    card_cap_raw: Option<&str>,
+    gpu: zkminer_prover_protocol::types::Sp1Gpu,
+    operator_lean: Option<bool>,
+) -> Option<(u64, Option<bool>)> {
+    let card_cap = zkminer_prover_protocol::types::sp1_card_cap(card_cap_raw);
+    let cap = [sp1_element_threshold_for(scale), card_cap]
+        .into_iter()
+        .flatten()
+        .min();
+    zkminer_prover_protocol::types::sp1_worker_sizing(
+        gpu,
+        total_vram,
+        cap,
+        available_vram,
+        operator_lean,
+    )
+}
+
+fn apply_sp1_element_threshold(scale: f64, available_vram: Option<u64>, total_vram: Option<u64>) {
+    use zkminer_prover_protocol::types as t;
+    // Never override what the operator set by hand: a threshold leaves everything to them, savers
+    // only themselves.
     if std::env::var(zkminer_prover_protocol::types::SP1_ELEMENT_THRESHOLD_ENV).is_ok() {
         return;
     }
-    // For the log line only. The threshold itself comes from `sp1_element_threshold_cap`, the shared
-    // function whose inputs the dispatcher reads too when it predicts this worker's tier.
+    let gpu = t::Sp1Gpu::from_server_name(std::env::var("SP1_GPU_SERVER_NAME").ok().as_deref());
+    let operator_lean = t::sp1_operator_lean(|name| std::env::var(name).ok(), gpu, total_vram);
+    // A card whose SP1 proof once ran out of GPU memory carries a cap from the dispatcher
+    // (`sp1_shard_caps`), which it also applies when it predicts this worker's configuration
+    // (`SizingCap`).
+    let card_cap_raw =
+        std::env::var(zkminer_prover_protocol::types::SP1_ELEMENT_THRESHOLD_CAP_ENV).ok();
+    let card_cap = t::sp1_card_cap(card_cap_raw.as_deref());
+    // For the log line only. The configuration itself comes from `sp1_worker_sizing`, the shared
+    // function whose inputs the dispatcher reads too when it predicts this worker's configuration.
     let from_host = sp1_element_threshold_for(scale);
     let from_vram = available_vram.map(|a| {
-        match zkminer_prover_protocol::types::sp1_element_threshold_for_available_vram(a) {
-            Some(t) => t.to_string(),
+        let cap = [
+            from_host,
+            card_cap,
+            total_vram.map(t::sp1_fork_threshold_for_total_vram),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        match t::sp1_config_for_available_vram(gpu, total_vram, a, cap, operator_lean) {
+            Some(c) => c.to_string(),
             None => format!(
-                "{} ({} MiB free is below every measured tier; using the smallest)",
-                zkminer_prover_protocol::types::sp1_smallest_measured_threshold(),
+                "{} ({} MiB free is below every measured configuration; using the smallest)",
+                t::sp1_smallest_measured_config(gpu, total_vram, cap, operator_lean),
                 a / (1024 * 1024)
             ),
         }
     });
-    let Some(threshold) =
-        zkminer_prover_protocol::types::sp1_element_threshold_cap(scale, available_vram)
-    else {
+    let Some((threshold, lean)) = element_threshold_to_apply(
+        scale,
+        available_vram,
+        total_vram,
+        card_cap_raw.as_deref(),
+        gpu,
+        operator_lean,
+    ) else {
         return;
     };
-    // Only say so when it lowers the fork's own default. With today's tables every computed value
-    // does (the largest measured tier is 268M), so this is a guard for a future table that measures
-    // the default itself, not a branch that fires now.
+    // Only lower the fork's own default. Where the table measures the default itself (the B70's 402M,
+    // its server's own tier) and the card has room for it, the server is left to choose it.
     const DEFAULT_THRESHOLD: u64 = 402_653_184;
-    if threshold >= DEFAULT_THRESHOLD {
-        return;
+    if threshold < DEFAULT_THRESHOLD {
+        // SAFETY: single-threaded startup, before any prover, server or thread exists.
+        unsafe { std::env::set_var(t::SP1_ELEMENT_THRESHOLD_ENV, threshold.to_string()) };
     }
+    let savers = match (lean, operator_lean) {
+        (Some(lean), None) => {
+            let value = if lean { "1" } else { "0" };
+            // SAFETY: as above.
+            unsafe {
+                std::env::set_var(t::SP1_DROP_LDES_ENV, value);
+                std::env::set_var(t::SP1_RECOMPUTE_FIRST_LAYER_ENV, value);
+            }
+            if lean {
+                "on"
+            } else {
+                "off"
+            }
+        }
+        (_, Some(_)) => "as the operator set them",
+        (None, None) => "the server's own choice",
+    };
     tracing::info!(
-        "SP1 tuning: SP1_GPU_ELEMENT_THRESHOLD={threshold} (default {DEFAULT_THRESHOLD}) — \
-         host budget allows {}, free VRAM allows {}",
+        "SP1 tuning on the {gpu:?} server: SP1_GPU_ELEMENT_THRESHOLD={threshold} (default \
+         {DEFAULT_THRESHOLD}), VRAM savers {savers} — host budget allows {}, free VRAM allows {}{}",
         from_host
             .map(|t| t.to_string())
             .unwrap_or_else(|| "no limit".into()),
         from_vram.unwrap_or_else(|| "unknown".into()),
+        card_cap
+            .map(|c| format!(
+                ", this card's record allows {c} (a proof here ran out of GPU memory)"
+            ))
+            .unwrap_or_default(),
     );
-    // SAFETY: single-threaded startup, before any prover, server or thread exists.
-    unsafe {
-        std::env::set_var(
-            zkminer_prover_protocol::types::SP1_ELEMENT_THRESHOLD_ENV,
-            threshold.to_string(),
-        )
-    };
 }
 
-fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
+/// The environment variable sp1-gpu-server reads for its progress file (`sp1_prover::worker`'s
+/// `PROGRESS_FILE_ENV`). A string here: the server is a separate binary of the fork, which may not
+/// have it, and then nothing is written.
+const SP1_PROGRESS_FILE_ENV: &str = "SP1_PROGRESS_FILE";
+
+/// This worker's progress file: one per worker process, so two cards' servers never share one.
+/// `--install-artifacts` (`zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG`): the warm-up's
+/// installs (`warmup::warm_up`, which uses no GPU), its progress and outcome written to `out` as a
+/// `Warmup`'s are. The exit status: 0 once installed.
+fn install_artifacts(mut out: impl io::Write) -> i32 {
+    if let Some(failure) = bundled_server::install_failure() {
+        tracing::warn!("{failure}");
+    }
+    let resp = match warmup::warm_up(&mut |status, done_bytes, total_bytes| {
+        // A closed pipe is reported by the final answer's write below.
+        let _ = write_message(
+            &mut out,
+            &WorkerResponse::SetupProgress {
+                request_id: 0,
+                status: status.to_string(),
+                done_bytes,
+                total_bytes,
+            },
+        );
+    }) {
+        Ok(report) => WorkerResponse::WarmupDone {
+            request_id: 0,
+            summary: report.summary,
+            groth16_helper: report.groth16_helper,
+        },
+        Err(e) => WorkerResponse::Error {
+            request_id: 0,
+            kind: ErrorKind::Internal,
+            message: format!("installing the SP1 Groth16 artifacts failed: {e:#}"),
+        },
+    };
+    let installed = matches!(resp, WorkerResponse::WarmupDone { .. });
+    match write_message(&mut out, &resp) {
+        Ok(()) if installed => 0,
+        _ => 1,
+    }
+}
+
+fn progress_file_path() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("zkminer-sp1-progress-{}.txt", std::process::id()))
+}
+
+/// The IPC writer, shared between the worker loop and the progress poller.
+type IpcOut = std::sync::Arc<std::sync::Mutex<Box<dyn io::Write + Send>>>;
+
+static IPC_OUT: std::sync::OnceLock<IpcOut> = std::sync::OnceLock::new();
+
+/// A handle on the shared IPC writer. Each message is written under its own lock: the poller holds
+/// it for a whole message (`write_message` through `report`), and the loop writes nothing while a
+/// poller runs.
+struct SharedOut(IpcOut);
+
+impl io::Write for SharedOut {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).flush()
+    }
+}
+
+/// One kind's task counts in the server's progress file: (done, submitted).
+type KindCounts = HashMap<String, (u32, u32)>;
+
+/// Parses the server's progress line (`proof=<id> KIND=done/submitted ...`). `None` for a line it
+/// cannot read, e.g. one caught half written.
+fn parse_progress_line(line: &str) -> Option<KindCounts> {
+    let mut words = line.split_whitespace();
+    words.next()?.strip_prefix("proof=")?;
+    let mut counts = HashMap::new();
+    for word in words {
+        let (kind, ratio) = word.split_once('=')?;
+        let (done, submitted) = ratio.split_once('/')?;
+        counts.insert(kind.to_string(), (done.parse().ok()?, submitted.parse().ok()?));
+    }
+    Some(counts)
+}
+
+/// Where a proof is, from the server's task counts (protocol 16): `Prove` with the shards proven
+/// and submitted (the total final once execution is done) until the wrap starts, then `Finish`,
+/// from the shrink's submission (the benchmark's wrap time covers the shrink and the Groth16 or
+/// PLONK wrap). The host weighs the stages by the job and the card; the worker only says where it
+/// is.
+fn stage_report(counts: &KindCounts) -> zkminer_prover_protocol::StageReport {
+    use zkminer_prover_protocol::{ProveStage, StageReport};
+    let get = |k: &str| counts.get(k).copied().unwrap_or((0, 0));
+    let wrapping = ["SHRINK_WRAP", "GROTH16_WRAP", "PLONK_WRAP"]
+        .iter()
+        .any(|k| get(k).1 > 0);
+    if wrapping {
+        return StageReport {
+            stage: ProveStage::Finish,
+            done: 0,
+            total: 0,
+            total_final: true,
+        };
+    }
+    let (done, submitted) = get("PROVE_SHARD");
+    StageReport {
+        stage: ProveStage::Prove,
+        done: done.min(submitted),
+        total: submitted,
+        total_final: get("CORE_EXECUTE").0 > 0,
+    }
+}
+
+/// Reads the server's progress file while a proof runs and sends the host a `Progress` when it
+/// moves. Stopped and joined on drop.
+struct ProgressPoller {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ProgressPoller {
+    fn start(request_id: u64) -> Self {
+        let path = std::env::var_os(SP1_PROGRESS_FILE_ENV).map(std::path::PathBuf::from);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (Some(path), Some(out)) = (path, IPC_OUT.get().cloned()) else {
+            return Self { stop, thread: None };
+        };
+        // A previous proof's counts must not read as this one's.
+        let _ = std::fs::remove_file(&path);
+        let flag = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("sp1-progress".into())
+            .spawn(move || {
+                let send = |report: zkminer_prover_protocol::StageReport| {
+                    let msg = WorkerResponse::ProveStage { request_id, report };
+                    let _ = write_message(&mut SharedOut(out.clone()), &msg);
+                };
+                // Until the server writes its first counts: the proving key, the first tasks.
+                let mut last = zkminer_prover_protocol::StageReport {
+                    stage: zkminer_prover_protocol::ProveStage::Setup,
+                    done: 0,
+                    total: 0,
+                    total_final: true,
+                };
+                send(last);
+                while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let Some(counts) = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|line| parse_progress_line(&line))
+                    else {
+                        continue;
+                    };
+                    let report = stage_report(&counts);
+                    if report == last || flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        continue;
+                    }
+                    last = report;
+                    send(report);
+                }
+            })
+            .ok();
+        Self { stop, thread }
+    }
+}
+
+impl Drop for ProgressPoller {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
     // macOS (ZS3d): read on a thread of its own, so the loop can adapt between jobs.
     #[cfg(not(target_os = "macos"))]
     let mut stdin = BufReader::new(io::stdin().lock());
     #[cfg(target_os = "macos")]
     let commands = spawn_command_reader();
-    let mut stdout = BufWriter::new(ipc_stdout);
+    // Shared, so the progress poller can report while a proof runs (see `ProgressPoller`).
+    let shared: IpcOut =
+        std::sync::Arc::new(std::sync::Mutex::new(Box::new(BufWriter::new(ipc_stdout))));
+    let _ = IPC_OUT.set(shared.clone());
+    let mut stdout = SharedOut(shared);
 
     // Lazy-init the CUDA prover on first Prove/Benchmark command, not at startup.
     // CudaProver initialization is expensive (spawns sp1-gpu-server, CUDA context)
@@ -3086,7 +3394,9 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
             .map(|b| format!("{:.1} GB", b as f64 / 1e9))
             .unwrap_or_else(|| "unknown".into()),
     );
-    apply_sp1_worker_tuning(sp1_scale, available_vram);
+    // Each vendor's server has its own measured tables, and the operator's savers pick among them
+    // (`sp1_measured_configs`), as the dispatcher sizes it (`SizingCap`).
+    apply_sp1_worker_tuning(sp1_scale, available_vram, vram_bytes);
     #[cfg(windows)]
     windows_tuning::apply_sycl_wrap_persistent_pk(vram_bytes);
     #[cfg(windows)]
@@ -3101,8 +3411,8 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
     }
     // Scale SP1's memory appetite to the machine it is actually on.
     //
-    // WHAT THIS DOES AND DOES NOT FIX. It does NOT lower `sp1-gpu-server`'s hard VRAM floor (16 GB in
-    // the fork this repo pins, 24 GB upstream — see `min_vram_bytes_for_backend` in the dispatcher):
+    // WHAT THIS DOES AND DOES NOT FIX. It does NOT lower `sp1-gpu-server`'s hard VRAM floor (more than
+    // 10 GiB in the fork this repo pins, 24 GB upstream — see `min_vram_bytes_for_backend`):
     // that is a tier check on the device, made before any proving option exists, and
     // `SP1CoreOpts` never even crosses into the server crate. A card below the floor is refused
     // whatever we set, which is why the dispatcher declines to create a slot there at all.
@@ -3158,7 +3468,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
     ///
     /// `set_var` is sound here: this runs once, before any prover or server exists, on the single
     /// thread that has not yet spawned anything.
-    fn apply_sp1_worker_tuning(scale: f64, available_vram: Option<u64>) {
+    fn apply_sp1_worker_tuning(scale: f64, available_vram: Option<u64>, total_vram: Option<u64>) {
         // On a Mac the Metal server's settings own these knobs (SP1 Metal port ZS3, Z10: one
         // budget for unified memory). The CUDA tables' element-threshold cap and the scaled
         // `SP1_WORKER_*` counts would override the 2^27 / 2^28 rows whose measured footprints the
@@ -3175,7 +3485,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
         // independent: a host with plenty of RAM gives `scale >= 1.0` and no host-derived threshold,
         // while the card it is attached to may still be half full. Returning early on `scale` alone —
         // which is what this did — skipped the VRAM cap in exactly the case it exists for.
-        apply_sp1_element_threshold(scale, available_vram);
+        apply_sp1_element_threshold(scale, available_vram, total_vram);
         if scale >= 1.0 {
             return;
         }
@@ -3320,23 +3630,30 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 // Deliberately not a new HelloAck field: the codec is bincode, which is
                 // not self-describing, so adding one is a wire break between a new host
                 // and an older worker. This uses existing protocol surface.
-                // A measure-only worker never proves (it sizes on the CPU executor), so the GPU
-                // usability probe is irrelevant and must not gate — or forkserver-probe from — its
-                // handshake. A normal (proving) worker is still gated by the probe.
-                if !sp1_measure_only() {
-                    if let Err(reason) = sp1_usability() {
-                        tracing::error!(
-                            "SP1 is NOT usable on this host, so this worker will not \
-                             advertise it: {reason}"
-                        );
-                        let resp = WorkerResponse::Error {
-                            request_id: 0,
-                            kind: ErrorKind::ResourceExhausted,
-                            message: format!("sp1 unavailable on this host: {reason}"),
-                        };
-                        write_message(&mut stdout, &resp)?;
-                        return Ok(());
+                // Every worker runs guests, so every worker must have been built with the executor
+                // zk-miner runs (`executor_build`). A measure-only worker never proves (it sizes on
+                // the CPU executor), so the GPU usability probe is irrelevant and must not gate — or
+                // forkserver-probe from — its handshake. A normal (proving) worker is still gated by
+                // the probe.
+                let usable = executor_build::check_worker().and_then(|()| {
+                    if sp1_measure_only() {
+                        Ok(())
+                    } else {
+                        sp1_usability()
                     }
+                });
+                if let Err(reason) = usable {
+                    tracing::error!(
+                        "SP1 is NOT usable on this host, so this worker will not \
+                         advertise it: {reason}"
+                    );
+                    let resp = WorkerResponse::Error {
+                        request_id: 0,
+                        kind: ErrorKind::ResourceExhausted,
+                        message: format!("sp1 unavailable on this host: {reason}"),
+                    };
+                    write_message(&mut stdout, &resp)?;
+                    return Ok(());
                 }
                 let resp = WorkerResponse::HelloAck {
                     protocol_version: PROTOCOL_VERSION,
@@ -3385,7 +3702,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 write_message(&mut stdout, &resp)?;
             }
 
-            WorkerCommand::Benchmark { programs } => {
+            WorkerCommand::Benchmark { programs, .. } => {
                 tracing::info!("Running benchmarks...");
                 if sp1_measure_only() {
                     // Benchmarking builds the CudaProver (forks sp1-gpu-server) — exactly what a
@@ -3461,7 +3778,18 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                         //
                         // Zero rows is a failure, and an answer of zero rows hides it: the host
                         // skips an empty result without a word.
-                        let resp = if run.results.is_empty() {
+                        let resp = if run.out_of_memory {
+                            let message = format!(
+                                "an SP1 benchmark ran out of GPU memory at this shard size: {}",
+                                run.failed.join("; ")
+                            );
+                            tracing::error!("{message}");
+                            WorkerResponse::Error {
+                                request_id: 0,
+                                kind: ErrorKind::ResourceExhausted,
+                                message,
+                            }
+                        } else if run.results.is_empty() {
                             let message =
                                 format!("no SP1 benchmark completed: {}", run.failed.join("; "));
                             tracing::error!("{message}");
@@ -3505,6 +3833,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 po2: _, // SP1 does not use segment sizing
                 program_id,
                 witness,
+                measured,
             } => {
                 tracing::info!("Proving request {request_id} ({} bytes ELF)", elf.len());
                 // Witness-construction jobs are risc0-only (plan §5.3): proving the empty inline
@@ -3598,6 +3927,9 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 // SDK calls in catch_unwind for exactly this reason; the Prove arm must too, or the
                 // worker dies on a CLAIMED job, the dispatcher charges a healthy slot, the retry loop
                 // crashes every GPU, and the program is never classed bad. A caught panic is a bad job.
+                // Reports the server's task counts while the proof runs; stopped (and joined) before
+                // the answer is written.
+                let poller = ProgressPoller::start(request_id);
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run_proof(
                         prover_for_proof,
@@ -3605,8 +3937,10 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                         &elf,
                         &input_data,
                         program_id,
+                        measured,
                     )
                 }));
+                drop(poller);
                 match outcome {
                     Ok(Ok((journal, seal, duration_secs, cycles))) => {
                         let resp = WorkerResponse::ProofResult {
@@ -3650,7 +3984,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                     }
                     Ok(Err(e)) => {
                         let msg = format!("{e:#}");
-                        // The vkey-binding bails below are THIS binary's own host-authored strings, not
+                        // The vkey-binding bails are THIS binary's own host-authored strings, not
                         // guest text (the executor's errors are a typed enum with no free-form guest
                         // field), so matching them is safe — unlike matching the guest-controlled
                         // `message` body, which nothing here does. Check them BEFORE is_gpu_oom so a
@@ -4184,41 +4518,73 @@ fn sp1_executor_child_rss_kb(our_pid: u32) -> u64 {
             continue;
         }
         if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmRSS:") {
-                    if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok())
-                    {
-                        sum = sum.saturating_add(kb);
-                    }
-                    break;
-                }
-            }
+            sum = sum.saturating_add(vmrss_kb(&status).unwrap_or(0));
         }
     }
     sum
 }
 
-/// Run `f` while a background thread samples the peak resident footprint of the SP1 executor child
-/// (see `sp1_executor_child_rss_kb`), and return `(f's result, peak_host_bytes)`. The host reserves
-/// this peak PLUS the warm `sp1-gpu-server`'s resident before claiming, so a guest whose execute is
-/// too heavy to prove beside the server is declined at claim time rather than OOM-ing the box at prove
-/// time (finding H1). Off-Linux / portable executor: no child, returns 0 = "unknown, do not gate".
+/// The `VmRSS` line of a `/proc/<pid>/status`, in KiB.
+#[cfg(target_os = "linux")]
+fn vmrss_kb(status: &str) -> Option<u64> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|kb| kb.parse().ok())
+}
+
+/// This worker's own resident set in KiB (0 when it cannot be read: then only the runner child's
+/// counts, as before).
+#[cfg(target_os = "linux")]
+fn own_rss_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| vmrss_kb(&status))
+        .unwrap_or(0)
+}
+
+/// Hands the heap's free memory back to the system (glibc keeps what a guest freed, and the next
+/// guest's growth would then not show in the resident set: `with_peak_rss_sampling`).
+#[cfg(target_os = "linux")]
+fn release_free_heap() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: `malloc_trim` takes the allocator's own locks; it only returns free pages.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+/// Run `f` while a background thread samples the peak resident footprint of the guest, and return
+/// `(f's result, peak_host_bytes)`. The host reserves this peak PLUS the warm `sp1-gpu-server`'s
+/// resident before claiming, so a guest whose execute is too heavy to prove beside the server is
+/// declined at claim time rather than OOM-ing the box at prove time (finding H1). Off-Linux: returns 0
+/// = "unknown, do not gate".
+///
+/// Where the guest runs depends on SP1's executor: the portable one (what zk-miner builds:
+/// `executor_build`) runs it in this process, and the native one in a runner child
+/// (`sp1_executor_child_rss_kb`). The footprint is the larger of the child's resident set and what
+/// this process's grew by while `f` ran.
 #[cfg(target_os = "linux")]
 fn with_peak_rss_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
     let our_pid = std::process::id();
+    release_free_heap();
+    let baseline_kb = own_rss_kb();
+    let sample =
+        move || sp1_executor_child_rss_kb(our_pid).max(own_rss_kb().saturating_sub(baseline_kb));
     let peak_kb = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let sampler = {
         let (peak_kb, stop) = (peak_kb.clone(), stop.clone());
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                peak_kb.fetch_max(sp1_executor_child_rss_kb(our_pid), Ordering::Relaxed);
+                peak_kb.fetch_max(sample(), Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(50));
             }
-            // One final sample after the stop flag, to catch a peak reached just before the child exits.
-            peak_kb.fetch_max(sp1_executor_child_rss_kb(our_pid), Ordering::Relaxed);
+            // One final sample after the stop flag, to catch a peak reached just before `f` returns.
+            peak_kb.fetch_max(sample(), Ordering::Relaxed);
         })
     };
     // Stop + join via Drop, so a PANIC out of `f` (hostile ELFs panic SP1's parser/executor, which the
@@ -4249,6 +4615,8 @@ fn with_peak_rss_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
     if let Some(h) = guard.handle.take() {
         let _ = h.join();
     }
+    // What the guest freed, back to the system rather than kept by an idle worker.
+    release_free_heap();
     (out, peak_kb.load(Ordering::Relaxed).saturating_mul(1024))
 }
 
@@ -4423,9 +4791,10 @@ fn prove_error_kind(msg: &str) -> ErrorKind {
         || msg.starts_with(NOT_SHA256_DIGEST)
     {
         ErrorKind::InvalidInput
-    } else if is_gpu_oom(msg) {
+    } else if is_gpu_oom(msg) || msg.contains("allocation failed") {
         // GPU OOM: tag as ResourceExhausted so the dispatcher kills + respawns this worker (and its
-        // gpu-server) with clean VRAM.
+        // gpu-server) with clean VRAM, and retries one shard size smaller. "allocation failed" is
+        // slop's panic when the server's device allocator gives up.
         ErrorKind::ResourceExhausted
     } else if msg.contains("serialize") || msg.contains("bincode") {
         ErrorKind::Internal
@@ -4501,6 +4870,7 @@ fn run_proof(
     elf: &[u8],
     input_data: &[u8],
     program_id: Option<[u8; 32]>,
+    measured: Option<zkminer_prover_protocol::MeasuredRun>,
 ) -> Result<(Vec<u8>, Vec<u8>, f64, u64)> {
     use sp1_sdk::blocking::{Elf, Prover, ProveRequest, SP1Stdin};
     use sp1_sdk::HashableKey;
@@ -4513,13 +4883,28 @@ fn run_proof(
     // no element and halt (empty journal). See guests/sp1/*/src/main.rs.
     stdin.write_slice(input_data);
 
-    // Execute first to get cycle count. Cap the cycles exactly as the MEASURE path does
-    // (`run_execute_sp1`): without it this prove-time execute was the one SP1 run with no cycle bound,
-    // so a claimed-but-hostile guest could spin the executor far past the measured budget on the
-    // prove worker (where it stacks on the warm sp1-gpu-server). The same ELF+input measured feasible,
-    // so the cap never trips a legitimate claimed job.
-    let (public_values, report) = execute_before_proof(prover, elf, &stdin)?;
-    let cycles = sp1_proving_cost(&report);
+    // What the proof must commit, and what it costs. A job this host measured comes with what the
+    // measurement found (`measured`): it executed this ELF on this input (the host's measurement is
+    // keyed by both), capped and checked as `execute_before_proof` would, so it is not executed
+    // again. Otherwise (a job recovered after a restart, an older host) execute first. Cap the cycles
+    // exactly as the MEASURE path does (`run_execute_sp1`): without it this prove-time execute was the
+    // one SP1 run with no cycle bound, so a claimed-but-hostile guest could spin the executor far past
+    // the measured budget on the prove worker (where it stacks on the warm sp1-gpu-server). The same
+    // ELF+input measured feasible, so the cap never trips a legitimate claimed job.
+    let (public_values, cycles) = match measured {
+        Some(measured) => {
+            tracing::info!(
+                "proving as measured ({} cycles, a {}-byte journal), without executing it again",
+                measured.cycles,
+                measured.journal.len()
+            );
+            (measured.journal, measured.cycles)
+        }
+        None => {
+            let (public_values, report) = execute_before_proof(prover, elf, &stdin)?;
+            (public_values.to_vec(), sp1_proving_cost(&report))
+        }
+    };
 
     // Get-or-create the proving key for this ELF. The key depends only on the
     // program (not the input), so it's cached and reused across proofs — no per-proof
@@ -4589,11 +4974,11 @@ fn run_proof(
     let duration_secs = start.elapsed().as_secs_f64();
 
     // The proof must be of THIS job's input, which `verify` below cannot say: a valid proof of another
-    // input passes it, and the SDK's requests carry no id. Execution above saw what this input commits.
-    // Before `verify`, because a proof of another program would otherwise read as an invalid one. A
-    // guest that commits differently from run to run fails this too, and its job then fails its
-    // attempts like any other.
-    if proof.public_values.to_vec() != public_values.to_vec() {
+    // input passes it, and the SDK's requests carry no id. Execution (above, or the measurement's) saw
+    // what this input commits. Before `verify`, because a proof of another program would otherwise
+    // read as an invalid one. A guest that commits differently from run to run fails this too, and
+    // its job then fails its attempts like any other.
+    if proof.public_values.to_vec() != public_values {
         return Err(anyhow::Error::new(ServerLost {
             detail: "the proof it returned is not of this job's input".to_string(),
         }));
@@ -4627,6 +5012,11 @@ struct BenchmarkRun {
     /// A [`ServerLost`], which ended the run where it happened. `results` still holds what came
     /// before, and a row whose wrap alone was lost.
     server_lost: Option<anyhow::Error>,
+    /// A program ran out of GPU memory (`prove_error_kind`), which also ended the run: the
+    /// card cannot hold this shard size, the programs after it would fail the same way, and rows
+    /// measured at a size that does not fit are no measurement of the card. Answered as an
+    /// out-of-memory, for the host to measure again one shard size smaller.
+    out_of_memory: bool,
 }
 
 /// Run the zkOP/s scoring proofs, adding their row to `run`. For `--benchmark`: under a host, the
@@ -4709,6 +5099,7 @@ fn run_benchmarks(
         results: Vec::new(),
         failed: Vec::new(),
         server_lost: None,
+        out_of_memory: false,
     };
     let total = programs.len() as u32;
     for (idx, spec) in programs.iter().enumerate() {
@@ -4734,13 +5125,16 @@ fn run_benchmarks(
             }
             Err(e) => {
                 tracing::error!("{name}: {e:#}");
-                run.failed.push(format!("{name}: {e:#}"));
+                let message = format!("{name}: {e:#}");
+                run.out_of_memory |=
+                    matches!(prove_error_kind(&message), ErrorKind::ResourceExhausted);
+                run.failed.push(message);
                 if e.is::<ServerLost>() {
                     run.server_lost = Some(e);
                 }
             }
         }
-        if run.server_lost.is_some() {
+        if run.server_lost.is_some() || run.out_of_memory {
             break;
         }
     }
@@ -5676,7 +6070,9 @@ mod usability_tests {
     /// Serialised against the other env-mutating test.
     #[test]
     fn unset_home_is_an_error_not_a_panic() {
-        let _g = super::usability_tests::env_lock().lock().unwrap();
+        let _g = super::usability_tests::env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let saved = std::env::var("HOME").ok();
         unsafe { std::env::remove_var("HOME") };
         let r = sp1_usability();
@@ -5692,7 +6088,9 @@ mod usability_tests {
     /// reported as unusable, carrying the loader's own message so it is actionable.
     #[test]
     fn a_present_but_unrunnable_server_is_unusable() {
-        let _g = super::usability_tests::env_lock().lock().unwrap();
+        let _g = super::usability_tests::env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("sp1probe-{}", std::process::id()));
         let bin = tmp.join(".sp1/bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -5732,7 +6130,9 @@ mod usability_tests {
     /// The override must come FIRST, so an operator can always win.
     #[test]
     fn the_override_has_top_priority() {
-        let _g = super::usability_tests::env_lock().lock().unwrap();
+        let _g = super::usability_tests::env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let saved = std::env::var(super::CUDA_DIR_OVERRIDE).ok();
         unsafe { std::env::set_var(super::CUDA_DIR_OVERRIDE, "/zz-override") };
         let got = super::cuda12_candidate_dirs();
@@ -5756,8 +6156,17 @@ mod usability_tests {
         // Takes the env lock: this reads HOME/VIRTUAL_ENV/CONDA_PREFIX, and a sibling test
         // that removes HOME would otherwise delete the pip branch mid-read and fail this
         // intermittently. Passing in isolation and failing in a full run is the signature.
-        let _g = super::usability_tests::env_lock().lock().unwrap();
+        let _g = super::usability_tests::env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // A HOME of its own with a user site dir in it: the pip branch lists the wheel's layout
+        // for each Python under `~/.local/lib`, so it is checked whatever this host has installed
+        // (a CI runner, or a test HOME, has none).
+        let home = std::env::temp_dir().join(format!("cudart-home-{}", std::process::id()));
+        std::fs::create_dir_all(home.join(".local/lib/python3.12")).unwrap();
+        let _home = super::usability_tests::SetEnv::to("HOME", &home);
         let dirs = super::cuda12_candidate_dirs();
+        let _ = std::fs::remove_dir_all(&home);
         let joined: Vec<String> = dirs
             .iter()
             .map(|p| p.to_string_lossy().to_string())
@@ -5783,7 +6192,9 @@ mod usability_tests {
     /// shadowing it with a different copy would regress a working setup.
     #[test]
     fn an_existing_working_library_path_is_not_disturbed() {
-        let _g = super::usability_tests::env_lock().lock().unwrap();
+        let _g = super::usability_tests::env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("cudart-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         std::fs::write(tmp.join(super::CUDART_SONAME), b"x").unwrap();
@@ -5812,7 +6223,9 @@ mod usability_tests {
     /// operator's own entries keep precedence.
     #[test]
     fn resolution_appends_rather_than_prepends() {
-        let _g = super::usability_tests::env_lock().lock().unwrap();
+        let _g = super::usability_tests::env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("cudart-ap-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         std::fs::write(tmp.join(super::CUDART_SONAME), b"x").unwrap();
@@ -5869,7 +6282,9 @@ mod usability_tests {
     /// decide the GPU is absent, because /proc still knows better.
     #[test]
     fn an_unreachable_nvidia_smi_does_not_mean_no_gpu() {
-        let _g = super::usability_tests::env_lock().lock().unwrap();
+        let _g = super::usability_tests::env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !super::nvidia_gpu_in_proc() {
             return; // no GPU on this machine at all: nothing to assert
         }
@@ -5898,7 +6313,9 @@ mod usability_tests {
     /// and the SDK ignores the exit status entirely.
     #[test]
     fn a_non_loader_failure_is_left_to_the_sdk() {
-        let _g = super::usability_tests::env_lock().lock().unwrap();
+        let _g = super::usability_tests::env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("sp1probe-nz-{}", std::process::id()));
         let bin = tmp.join(".sp1/bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -5937,7 +6354,9 @@ mod usability_tests {
     /// re-download reproduces it) and must still be declined.
     #[test]
     fn a_loader_failure_is_still_declined() {
-        let _g = super::usability_tests::env_lock().lock().unwrap();
+        let _g = super::usability_tests::env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("sp1probe-ld-{}", std::process::id()));
         let bin = tmp.join(".sp1/bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -5973,7 +6392,9 @@ mod usability_tests {
     /// worker starts its server only once it has no network, so SP1 must not be advertised.
     #[test]
     fn an_absent_server_is_unusable() {
-        let _g = super::usability_tests::env_lock().lock().unwrap();
+        let _g = super::usability_tests::env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("sp1probe-empty-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let saved = std::env::var("HOME").ok();
@@ -5997,6 +6418,31 @@ mod usability_tests {
     pub(super) fn env_lock() -> &'static std::sync::Mutex<()> {
         static L: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
         L.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
+    /// An environment variable set for one test, and put back as it was when dropped, so an
+    /// assertion that fails in between does not leave it changed for the tests after it. Hold
+    /// [`env_lock`] while it lives.
+    pub(super) struct SetEnv {
+        key: &'static str,
+        was: Option<std::ffi::OsString>,
+    }
+
+    impl SetEnv {
+        pub(super) fn to(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let was = std::env::var_os(key);
+            unsafe { std::env::set_var(key, value) };
+            Self { key, was }
+        }
+    }
+
+    impl Drop for SetEnv {
+        fn drop(&mut self) {
+            match &self.was {
+                Some(v) => unsafe { std::env::set_var(self.key, v) },
+                None => unsafe { std::env::remove_var(self.key) },
+            }
+        }
     }
 }
 
@@ -6273,7 +6719,9 @@ mod capability_tests {
     #[test]
     fn the_handshake_declines_a_server_without_the_capability() {
         use std::os::unix::fs::PermissionsExt;
-        let _g = super::usability_tests::env_lock().lock().unwrap();
+        let _g = super::usability_tests::env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let version = sp1_primitives::SP1_CRATE_VERSION;
         let old = format!(
             "#!/bin/sh\nif [ \"$1\" = --version ]; then echo {version}; exit 0; fi\n\
@@ -6425,19 +6873,44 @@ mod ipc_fd_tests {
 /// `zkminer_prover_protocol::proc`, which owns it; these are the SP1-specific obligations.
 #[cfg(test)]
 mod threshold_tests {
-    use zkminer_prover_protocol::types::{
-        sp1_element_threshold_cap as cap, sp1_element_threshold_for_available_vram as from_vram,
-    };
+    use zkminer_prover_protocol::types::{sp1_worker_sizing as sizing, Sp1Gpu};
 
     const GIB: u64 = 1024 * 1024 * 1024;
+    /// The cards these were written against: `memory.total` (or amdgpu's, or xe's) for each.
+    const RTX4090: Option<u64> = Some(24_564 * 1024 * 1024);
+    const RX7900XTX: Option<u64> = Some(24_560 * 1024 * 1024);
+    const ARC_B70: Option<u64> = Some(32_620 * 1024 * 1024);
     const SMALL: u64 = 134_217_728;
-    /// The largest MEASURED configuration. The fork's own default is 402,653,184 and is deliberately
-    /// absent from the measured table, so nothing here may select it.
+    /// The largest MEASURED configuration on a CUDA card. The fork's own defaults (285,212,672 on a
+    /// 24 GB card, 402,653,184 above) are in no table but the XTX's 285M and the B70's 402M, each
+    /// measured on that card.
     const LARGEST_MEASURED: u64 = 268_435_456;
     /// What the fork would choose for itself, and the ceiling we may only cap.
     const FORK_DEFAULT: u64 = 402_653_184;
+    const CARDS: [(Sp1Gpu, Option<u64>); 4] = [
+        (Sp1Gpu::Cuda, RTX4090),
+        (Sp1Gpu::Rocm, RX7900XTX),
+        (Sp1Gpu::Intel, ARC_B70),
+        (Sp1Gpu::Cuda, None),
+    ];
 
-    /// The two bounds are independent and the SMALLER must win.
+    fn threshold(
+        gpu: Sp1Gpu,
+        total: Option<u64>,
+        scale: f64,
+        available: Option<u64>,
+    ) -> Option<u64> {
+        sizing(
+            gpu,
+            total,
+            super::sp1_element_threshold_for(scale),
+            available,
+            None,
+        )
+        .map(|(t, _)| t)
+    }
+
+    /// The bounds are independent and the SMALLER must win.
     ///
     /// `apply_sp1_element_threshold` writes to the process environment, so the arithmetic is asserted
     /// here rather than the side effect. The combination is the easy case to get wrong: returning
@@ -6445,27 +6918,54 @@ mod threshold_tests {
     /// for — a roomy host attached to an occupied card.
     #[test]
     fn the_smaller_of_the_host_and_vram_bounds_wins() {
-        // A roomy HOST gives no host-derived limit, so a constrained CARD must still bind. On v6.1.0
-        // 11 GiB is in the 134M band [10,012, 12,512) — a 16 GiB card now fits 268M.
+        // A roomy HOST gives no host-derived limit, so a constrained CARD must still bind: with just
+        // what each measured configuration needs free, that configuration's threshold, not a larger.
         assert_eq!(super::sp1_element_threshold_for(1.0), None);
-        assert_eq!(from_vram(11 * GIB), Some(SMALL));
-        // Through the function the worker actually calls, not a re-implementation of it.
-        let combined = cap(1.0, Some(11 * GIB));
-        assert_eq!(
-            combined,
-            Some(SMALL),
-            "a host with plenty of RAM must not let an occupied card size itself for a tier that \
-             does not fit"
-        );
+        for (gpu, total) in CARDS {
+            let table = zkminer_prover_protocol::types::sp1_measured_configs(gpu, total, None);
+            for (config, _) in table.configs {
+                let need =
+                    zkminer_prover_protocol::types::sp1_vram_required(gpu, total, *config, None);
+                assert_eq!(
+                    threshold(gpu, total, 1.0, need),
+                    Some(config.threshold),
+                    "{gpu:?}: a host with plenty of RAM must not let an occupied card size itself \
+                     for more than {config}, which is what fits"
+                );
+            }
+        }
 
         // And the converse: a roomy CARD must not let a constrained host off.
-        assert_eq!(from_vram(24 * GIB), Some(LARGEST_MEASURED));
         let host_bound = super::sp1_element_threshold_for(0.3);
         assert!(
             host_bound.is_some_and(|t| t < LARGEST_MEASURED),
             "a tight host budget must still produce a limit: {host_bound:?}"
         );
-        assert_eq!(cap(0.3, Some(24 * GIB)), host_bound);
+        for (gpu, total) in CARDS {
+            assert_eq!(threshold(gpu, total, 0.3, Some(24 * GIB)), host_bound);
+        }
+        assert_eq!(
+            threshold(Sp1Gpu::Cuda, RTX4090, 1.0, Some(24 * GIB)),
+            Some(LARGEST_MEASURED)
+        );
+    }
+
+    /// The savers follow the room: off where the card has room for the full configuration, on where
+    /// only the lean one fits, and left alone where the operator set them or the card's figures are
+    /// not this vendor's own.
+    #[test]
+    fn the_savers_follow_the_room() {
+        let cuda = |available, lean| sizing(Sp1Gpu::Cuda, RTX4090, None, Some(available), lean);
+        assert_eq!(cuda(24 * GIB, None), Some((LARGEST_MEASURED, Some(false))));
+        // An RTX 4090 with an idle risc0 worker's 7.4 GiB beside it.
+        assert_eq!(cuda(17 * GIB, None), Some((LARGEST_MEASURED, Some(true))));
+        // The operator's savers: the configuration is of their kind, and they are not touched.
+        assert_eq!(cuda(24 * GIB, Some(true)), Some((LARGEST_MEASURED, None)));
+        // A card nothing has measured (no total): the threshold only.
+        assert_eq!(
+            sizing(Sp1Gpu::Rocm, None, None, Some(24 * GIB), None),
+            Some((LARGEST_MEASURED, None))
+        );
     }
 
     /// Only ever a CAP. The fork treats `SP1_GPU_ELEMENT_THRESHOLD` as a bound on its own tier, and the
@@ -6474,14 +6974,26 @@ mod threshold_tests {
     #[test]
     fn no_computed_threshold_ever_exceeds_what_is_allowed() {
         // The VRAM path may only ever select a MEASURED configuration, which is stricter than the
-        // fork's default: an unmeasured tier is one whose peak VRAM we cannot vouch for.
-        for gib in 0..=64u64 {
-            if let Some(t) = from_vram(gib * GIB) {
-                assert!(
-                    t <= LARGEST_MEASURED,
-                    "{gib} GiB free produced {t}, above the largest measured configuration \
-                     {LARGEST_MEASURED}"
-                );
+        // fork's default: an unmeasured one is one whose VRAM we cannot vouch for.
+        for (gpu, total) in CARDS.into_iter().chain([
+            (Sp1Gpu::Cuda, Some(12_282 * 1024 * 1024)),
+            (Sp1Gpu::Cuda, Some(16_303 * 1024 * 1024)),
+        ]) {
+            let largest = zkminer_prover_protocol::types::sp1_measured_configs(gpu, total, None)
+                .configs
+                .iter()
+                .map(|(c, _)| c.threshold)
+                .max()
+                .unwrap_or(SMALL);
+            assert!(largest <= FORK_DEFAULT);
+            for gib in 0..=64u64 {
+                if let Some(t) = threshold(gpu, total, 1.0, Some(gib * GIB)) {
+                    assert!(
+                        t <= largest,
+                        "{gpu:?}: {gib} GiB free produced {t}, above the largest measured \
+                         configuration {largest}"
+                    );
+                }
             }
         }
         // The host path snaps to its own measured steps, bounded by what the fork would do anyway.
@@ -6527,17 +7039,117 @@ mod threshold_tests {
              tier that does not fit"
         );
     }
+
+    /// The card's recorded cap (`ZKMINER_SP1_ELEMENT_THRESHOLD_CAP`, from the dispatcher's
+    /// `sp1_shard_caps`) bounds the worker as the host's and the free VRAM's tiers do: the smallest
+    /// wins; one below every measured tier is held at the smallest, and one that does not parse is
+    /// ignored.
+    #[test]
+    fn the_cards_recorded_cap_bounds_the_worker_with_the_others() {
+        const RTX4070: Option<u64> = Some(12_282 * 1024 * 1024);
+        let apply = |available, total, cap| {
+            super::element_threshold_to_apply(1.0, available, total, cap, Sp1Gpu::Cuda, None)
+                .map(|(t, _)| t)
+        };
+        let idle_4070 = Some(12_010 * 1024 * 1024);
+        assert_eq!(apply(idle_4070, RTX4070, None), Some(LARGEST_MEASURED));
+        assert_eq!(apply(idle_4070, RTX4070, Some("134217728")), Some(SMALL));
+        // The cap only lowers.
+        assert_eq!(
+            apply(Some(9 * GIB), RTX4070, Some("268435456")),
+            threshold(Sp1Gpu::Cuda, RTX4070, 1.0, Some(9 * GIB))
+        );
+        // Below every measured size: held at the smallest, never a size nothing measured.
+        assert_eq!(apply(idle_4070, RTX4070, Some("1000")), Some(SMALL));
+        // Not a number: no cap.
+        assert_eq!(
+            apply(idle_4070, RTX4070, Some("lots")),
+            Some(LARGEST_MEASURED)
+        );
+        // Nothing else bounds it: the cap alone does.
+        assert_eq!(apply(None, None, Some("134217728")), Some(SMALL));
+        assert_eq!(apply(None, None, None), None);
+        // The worker applies it as computed here, after the operator's own value.
+        let src = include_str!("main.rs");
+        let body = src
+            .split_once("\nfn apply_sp1_element_threshold(")
+            .expect("apply_sp1_element_threshold moved")
+            .1;
+        let body = &body[..body.find("\nfn ").unwrap_or(body.len())];
+        let operator = body
+            .find("if std::env::var(zkminer_prover_protocol::types::SP1_ELEMENT_THRESHOLD_ENV).is_ok()")
+            .expect("the operator's threshold is no longer left alone");
+        let cap_env = body
+            .find("std::env::var(zkminer_prover_protocol::types::SP1_ELEMENT_THRESHOLD_CAP_ENV)")
+            .expect("the card's cap is no longer read");
+        let applied = body
+            .find("element_threshold_to_apply(\n        scale,\n        available_vram,\n        total_vram,\n        card_cap_raw.as_deref(),")
+            .expect("the threshold is no longer computed with the card's cap");
+        assert!(operator < cap_env && cap_env < applied);
+    }
+
+    /// A failed prove's kind, which decides what the dispatcher does: sp1-gpu's own out-of-memory
+    /// wordings (slop's "allocation failed", the server's "out of GPU memory") are an out-of-memory,
+    /// which lowers the card one shard size; a vkey mismatch is permanent for the program, even when
+    /// its text also says "out of memory".
+    #[test]
+    fn a_prove_error_is_classified_by_this_binarys_and_the_provers_wordings() {
+        use super::prove_error_kind as kind;
+        use zkminer_prover_protocol::ErrorKind;
+        for oom in [
+            "allocation failed on evaluated: 1728053248 bytes",
+            "Proving failed: out of GPU memory",
+            "cudaMallocAsync failed: out of memory",
+            // The server's own report of a proof whose device allocation failed (hemilabs/sp1
+            // zkminer/sp1-oom-cause), as the SDK hands it on.
+            "CudaClientError: The server returned an internal error \n controller task failed: \
+             out of GPU memory (a device allocation failed)",
+        ] {
+            assert!(matches!(kind(oom), ErrorKind::ResourceExhausted), "{oom}");
+        }
+        // Without it, a failed proof says nothing of why: not an out-of-memory.
+        assert!(matches!(
+            kind(
+                "CudaClientError: The server returned an internal error \n controller task failed"
+            ),
+            ErrorKind::ProofFailed
+        ));
+        assert!(matches!(
+            kind("vkey hash does not match job programId (out of memory)"),
+            ErrorKind::ProgramMismatch
+        ));
+        assert!(matches!(
+            kind("could not parse SP1 vkey hash"),
+            ErrorKind::ProgramMismatch
+        ));
+        assert!(matches!(
+            kind("bincode: unexpected end"),
+            ErrorKind::Internal
+        ));
+        assert!(matches!(kind("guest panicked"), ErrorKind::ProofFailed));
+        // The prove arm reports it as classified here. Up to this module: test modules of the SP1
+        // Metal port (`zs10_build_failure_tests`, ...) come before the prove arm.
+        let production = include_str!("main.rs")
+            .split_once("\n#[cfg(test)]\nmod threshold_tests {")
+            .unwrap()
+            .0;
+        assert_eq!(
+            production
+                .matches("let kind = prove_error_kind(&msg);")
+                .count(),
+            1
+        );
+    }
 }
 
 #[cfg(test)]
 mod pin_tests {
-    /// The SP1 sizing mirror in `zkminer_prover_protocol::types` (the fork's shard tiers and its
-    /// 402,653,184-element default) was re-measured against the pinned hemilabs `sp1`, whose circuit
-    /// is v6.1.0: 134M peaks at ~9 GiB and 268M at ~11.5 GiB, both far below the v6.0.0 figures (v6.1.0
-    /// is much more memory-efficient). Moving the pin again must revisit it: re-measure the tiers and
-    /// update SP1_MEASURED_TIERS, then update this version. (v6.1.0's own default for a 24 GB card is
-    /// 285,212,672 elements rather than 402,653,184, but neither binds here — the measured tiers cap
-    /// SP1_GPU_ELEMENT_THRESHOLD at 268M, below both.)
+    /// The SP1 sizing mirror in `zkminer_prover_protocol::types` (the server's shard tiers, the
+    /// cards it refuses, where it runs its memory savers, and the measured VRAM tables) was checked
+    /// against the pinned hemilabs `sp1` 6.8.1, whose circuit is v6.1.0, and both tables measured
+    /// under its server (2026-11-16 on an RTX 4070, 2026-11-17 on an RTX 5090). Moving the pin must
+    /// revisit them: the v6.0.0 server ran its savers on 24 GB cards too, and the larger card's
+    /// table it left was ~5 GiB short at 268M under this one.
     #[test]
     fn the_sizing_mirror_was_measured_for_the_pinned_sp1() {
         assert_eq!(
@@ -6982,6 +7594,95 @@ mod shm_reaper_tests {
         assert!(!is_sp1_executor_runner_comm("sp1-gpu-server"));
         assert!(!is_sp1_executor_runner_comm("zkminer-prove-s"));
         assert!(!is_sp1_executor_runner_comm(""));
+    }
+
+    /// SP1's portable executor runs the guest in the worker: the peak counts what the worker's own
+    /// resident set grows by, also when an earlier guest's memory was freed (and kept by the heap)
+    /// just before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_peak_counts_memory_the_worker_itself_takes() {
+        // In a process of its own: the resident set is the whole process's, and the tests running
+        // beside this one take and free memory too.
+        const CHILD: &str = "ZKMINER_TEST_PEAK_RSS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "shm_reaper_tests::the_peak_counts_memory_the_worker_itself_takes";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        const MIB: u64 = 1 << 20;
+        let guest = || {
+            // Touched in 1 MiB pieces, as a guest's pages are, and held for a few samples.
+            let pieces: Vec<Vec<u8>> = (0..256).map(|i| vec![i as u8 | 1; 1 << 20]).collect();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            pieces.iter().map(|p| p[0] as u64).sum::<u64>()
+        };
+        // Three times: from the second on, the heap holds what the run before freed.
+        for run in 0..3 {
+            let (_, peak) = super::with_peak_rss_sampling(guest);
+            assert!(peak >= 200 * MIB, "run {run}: peak {} MiB", peak / MIB);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reads_vmrss_from_a_status_file() {
+        let status = "Name:\tzkminer\nVmPeak:\t  999 kB\nVmRSS:\t   12345 kB\nRssAnon:\t 1 kB\n";
+        assert_eq!(super::vmrss_kb(status), Some(12345));
+        assert_eq!(super::vmrss_kb("Name:\tx\n"), None);
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_servers_progress_line() {
+        let counts = parse_progress_line(
+            "proof=abc CORE_EXECUTE=1/1 PROVE_SHARD=12/40 RECURSION_REDUCE=3/9",
+        )
+        .unwrap();
+        assert_eq!(counts["PROVE_SHARD"], (12, 40));
+        assert_eq!(counts["CORE_EXECUTE"], (1, 1));
+        assert!(
+            parse_progress_line("proof=abc PROVE_SHARD=12/").is_none(),
+            "half written"
+        );
+        assert!(parse_progress_line("").is_none());
+    }
+
+    /// Shards while the STARK runs (the total final once execution is done), then the wrap from
+    /// the shrink's submission.
+    #[test]
+    fn stage_reports_follow_the_servers_counts() {
+        use zkminer_prover_protocol::ProveStage;
+        let at = |line: &str| stage_report(&parse_progress_line(line).unwrap());
+        let executing = at("proof=a CORE_EXECUTE=0/1 PROVE_SHARD=5/10");
+        assert_eq!(executing.stage, ProveStage::Prove);
+        assert_eq!((executing.done, executing.total), (5, 10));
+        assert!(!executing.total_final);
+        let executed = at("proof=a CORE_EXECUTE=1/1 PROVE_SHARD=10/40 RECURSION_REDUCE=3/9");
+        assert_eq!((executed.done, executed.total), (10, 40));
+        assert!(executed.total_final);
+        assert_eq!(
+            at("proof=a CORE_EXECUTE=1/1 PROVE_SHARD=40/40 SHRINK_WRAP=0/1").stage,
+            ProveStage::Finish
+        );
+        assert_eq!(
+            at("proof=a CORE_EXECUTE=1/1 PROVE_SHARD=40/40 SHRINK_WRAP=1/1 GROTH16_WRAP=0/1").stage,
+            ProveStage::Finish
+        );
     }
 }
 

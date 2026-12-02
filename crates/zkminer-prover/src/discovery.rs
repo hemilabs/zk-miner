@@ -124,8 +124,9 @@ fn detect_all_gpus_with(
     }
 
     report("Looking for Intel GPUs");
-    let intel = detect_intel_gpus();
+    let mut intel = detect_intel_gpus();
     if !intel.is_empty() {
+        number_intel_gpus_by_level_zero(&mut intel, explicit_binaries, search_dirs);
         let names: Vec<_> = intel
             .iter()
             .map(|g| format!("[{}] {} ({})", g.device_index, g.name, g.pci_bus_id))
@@ -763,6 +764,154 @@ fn detect_nvidia_via_proc() -> Vec<DetectedGpu> {
     gpus
 }
 
+/// One device of an Intel worker's `--list-ze-devices`.
+#[derive(Debug, Clone, PartialEq)]
+struct ZeListedDevice {
+    driver: u32,
+    /// Its index within its driver: what `ZE_AFFINITY_MASK` selects it by.
+    index: u32,
+    /// Normalised; empty where the driver did not report it.
+    pci_bus_id: String,
+    integrated: bool,
+}
+
+/// Parse the `ze|driver|index|pci_bus_id|integrated|device_id|name` lines of an Intel worker's
+/// `--list-ze-devices`. Other lines (and everything from a worker that predates the flag) are
+/// skipped.
+fn parse_ze_device_list(output: &str) -> Vec<ZeListedDevice> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.trim().splitn(7, '|');
+            if parts.next()? != "ze" {
+                return None;
+            }
+            Some(ZeListedDevice {
+                driver: parts.next()?.trim().parse().ok()?,
+                index: parts.next()?.trim().parse().ok()?,
+                pci_bus_id: normalize_pci_bus_id(parts.next()?),
+                integrated: parts.next()?.trim() != "0",
+            })
+        })
+        .collect()
+}
+
+/// Give each Intel card the index Level Zero knows it by, from `listing` (`--list-ze-devices`),
+/// matched by PCI address. Discovery numbers only the discrete cards, but `ZE_AFFINITY_MASK`
+/// counts every device of the card's driver, an integrated GPU included, and the integrated GPU
+/// comes first in PCI order: without this the first card's worker was pinned to it.
+///
+/// All or nothing: if a card is not in the listing, or two cards would share an index (cards on
+/// two drivers), the cards keep discovery's numbering and the reason is returned.
+fn apply_level_zero_indices(
+    gpus: &mut [DetectedGpu],
+    listing: &[ZeListedDevice],
+) -> Result<(), String> {
+    let mut found: Vec<&ZeListedDevice> = Vec::with_capacity(gpus.len());
+    for gpu in gpus.iter() {
+        let pci = normalize_pci_bus_id(&gpu.pci_bus_id);
+        let Some(dev) = listing
+            .iter()
+            .find(|d| !d.integrated && !d.pci_bus_id.is_empty() && d.pci_bus_id == pci)
+        else {
+            return Err(format!(
+                "Level Zero does not list the Intel GPU at {pci} ({})",
+                gpu.name
+            ));
+        };
+        if let Some(other) = found.iter().find(|o| o.index == dev.index) {
+            return Err(format!(
+                "two Intel GPUs have Level Zero index {} (on drivers {} and {}), which \
+                 ZE_AFFINITY_MASK cannot tell apart",
+                dev.index, other.driver, dev.driver
+            ));
+        }
+        found.push(dev);
+    }
+    for (gpu, dev) in gpus.iter_mut().zip(found) {
+        gpu.device_index = dev.index;
+    }
+    Ok(())
+}
+
+/// The risc0 Intel worker, which lists the Level Zero devices (`--list-ze-devices`): a configured
+/// one first, then where discovery looks for workers.
+fn find_ze_probe(
+    explicit_binaries: &HashMap<String, PathBuf>,
+    search_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(path) = explicit_binaries.get(BACKEND_RISC0) {
+        if path.is_file() && infer_gpu_tag(path) == "intel" {
+            return Some(path.clone());
+        }
+    }
+    let bin_name = worker_binary_name(BACKEND_RISC0, "intel");
+    search_in_dirs(&bin_name, &worker_search_dirs(search_dirs))
+        .or_else(|| search_in_path(&bin_name))
+}
+
+/// Number the Intel cards as Level Zero does (see `apply_level_zero_indices`), from the risc0
+/// Intel worker's listing. Without that worker, or if it cannot list, the cards keep discovery's
+/// numbering (right when Level Zero drives no Intel integrated GPU on the host), with a warning.
+fn number_intel_gpus_by_level_zero(
+    gpus: &mut [DetectedGpu],
+    explicit_binaries: &HashMap<String, PathBuf>,
+    search_dirs: &[PathBuf],
+) {
+    let Some(probe) = find_ze_probe(explicit_binaries, search_dirs) else {
+        tracing::debug!("no risc0 Intel worker to list the Level Zero devices with");
+        return;
+    };
+    // The probe must see every device, as a worker does before the host pins it.
+    let mut cmd = std::process::Command::new(&probe);
+    cmd.arg("--list-ze-devices")
+        .env_remove("ZE_AFFINITY_MASK")
+        .env_remove("ONEAPI_DEVICE_SELECTOR")
+        .env("RUST_LOG", "error");
+    // The order the mask counts in, as the dispatcher sets it for each worker (`gpu_env`).
+    if std::env::var_os("ZE_ENABLE_PCI_ID_DEVICE_ORDER").is_none() {
+        cmd.env("ZE_ENABLE_PCI_ID_DEVICE_ORDER", "1");
+    }
+    // A worker's start-up (a large binary, the SYCL runtime) takes longer than a GPU tool's.
+    let (outcome, stdout) = zkminer_prover_protocol::proc::output_with_timeout_capturing_stdout(
+        &mut cmd,
+        GPU_TOOL_TIMEOUT * 4,
+        256 * 1024,
+    );
+    let ran = matches!(
+        outcome,
+        zkminer_prover_protocol::proc::Outcome::Ran { success: true, .. }
+    );
+    let listing = parse_ze_device_list(&stdout);
+    if !ran || listing.is_empty() {
+        let why = if ran {
+            "no devices listed".to_string()
+        } else {
+            outcome.describe()
+        };
+        tracing::warn!(
+            "listing the Level Zero devices with {} failed ({why}); the Intel GPUs keep \
+             discovery's numbering, which is off by one where Level Zero also drives an Intel \
+             integrated GPU",
+            probe.display()
+        );
+        return;
+    }
+    let before: Vec<u32> = gpus.iter().map(|g| g.device_index).collect();
+    match apply_level_zero_indices(gpus, &listing) {
+        Ok(()) => {
+            let after: Vec<u32> = gpus.iter().map(|g| g.device_index).collect();
+            if after != before {
+                tracing::info!(
+                    "Intel GPUs numbered as Level Zero enumerates them (an integrated GPU counts \
+                     too): {before:?} -> {after:?}"
+                );
+            }
+        }
+        Err(e) => tracing::warn!("{e}; the Intel GPUs keep discovery's numbering"),
+    }
+}
+
 /// Detect Intel discrete GPUs: from sysfs on Linux, from the PnP display devices on Windows.
 fn detect_intel_gpus() -> Vec<DetectedGpu> {
     #[cfg(windows)]
@@ -792,19 +941,21 @@ fn detect_intel_gpus_windows() -> Vec<DetectedGpu> {
         .collect()
 }
 
-/// The VRAM of Intel GPU `device_index` (as numbered by `detect_intel_gpus`), where the platform
-/// reports it: on Windows, from the adapter's driver key. `None` elsewhere or if unknown.
-pub fn intel_vram_bytes(device_index: u32) -> Option<u64> {
+/// The VRAM of the Intel GPU at `pci_bus_id`, where the platform reports it: on Windows, from the
+/// adapter's driver key. `None` elsewhere or if unknown. By PCI address, not index: a card's index
+/// is Level Zero's (`number_intel_gpus_by_level_zero`), which this query does not know.
+pub fn intel_vram_bytes(pci_bus_id: &str) -> Option<u64> {
     #[cfg(windows)]
     {
+        let pci = normalize_pci_bus_id(pci_bus_id);
         query_windows_intel_gpus()
             .into_iter()
-            .find(|(gpu, _)| gpu.device_index == device_index)
+            .find(|(gpu, _)| gpu.pci_bus_id == pci)
             .and_then(|(_, vram)| vram)
     }
     #[cfg(not(windows))]
     {
-        let _ = device_index;
+        let _ = pci_bus_id;
         None
     }
 }
@@ -812,6 +963,15 @@ pub fn intel_vram_bytes(device_index: u32) -> Option<u64> {
 /// The Intel discrete GPUs on Windows with their VRAM (see `WINDOWS_DISPLAY_DEVICES_PS`).
 #[cfg(windows)]
 fn query_windows_intel_gpus() -> Vec<(DetectedGpu, Option<u64>)> {
+    run_windows_display_devices_ps("Intel GPUs")
+        .map(|stdout| parse_windows_intel_gpus_with_vram(&stdout))
+        .unwrap_or_default()
+}
+
+/// The output of `WINDOWS_DISPLAY_DEVICES_PS`, or `None` (logged, as listing them for `what`) if
+/// it failed or timed out.
+#[cfg(windows)]
+fn run_windows_display_devices_ps(what: &str) -> Option<String> {
     // PowerShell's own start-up takes a second or so: allow it more than a GPU tool.
     let (outcome, stdout) = zkminer_prover_protocol::proc::output_with_timeout_capturing_stdout(
         std::process::Command::new("powershell").args([
@@ -828,18 +988,17 @@ fn query_windows_intel_gpus() -> Vec<(DetectedGpu, Option<u64>)> {
         zkminer_prover_protocol::proc::Outcome::Ran { success: true, .. }
     ) {
         tracing::warn!(
-            "listing display devices for Intel GPUs failed ({})",
+            "listing display devices for {what} failed ({})",
             outcome.describe()
         );
-        return Vec::new();
+        return None;
     }
-    parse_windows_intel_gpus_with_vram(&stdout)
+    Some(stdout)
 }
 
 /// Whether an Intel PCI device ID is a discrete GPU: Arc Alchemist / Flex (DG2, 0x56xx), Arc
 /// Battlemage (BMG, 0xe2xx) and Data Center GPU Max (PVC, 0x0bd5-0x0bdb). Integrated GPUs share
 /// the vendor ID, and on Windows there is no local-memory attribute to tell them apart by.
-#[cfg(any(windows, test))]
 fn is_discrete_intel_device_id(device_id: u16) -> bool {
     matches!(device_id >> 8, 0x56 | 0xe2) || (0x0bd5..=0x0bdb).contains(&device_id)
 }
@@ -915,8 +1074,39 @@ fn pci_bus_id_from_location_info(location: &str) -> Option<String> {
     Some(format!("0000:{bus:02x}:{device:02x}.{function:x}"))
 }
 
-/// Detect Intel discrete GPUs via /sys/class/drm/card*/device/.
-/// Filters out integrated GPUs by requiring local memory (tile0 or BAR2).
+/// Whether a PCI device's third BAR (`resource`, line 2) is non-empty.
+fn pci_bar2_nonempty(device_dir: &Path) -> bool {
+    std::fs::read_to_string(device_dir.join("resource"))
+        .ok()
+        .and_then(|r| {
+            let line = r.lines().nth(2)?.to_string();
+            let mut parts = line.split_whitespace();
+            let start = u64::from_str_radix(parts.next()?.trim_start_matches("0x"), 16).ok()?;
+            let end = u64::from_str_radix(parts.next()?.trim_start_matches("0x"), 16).ok()?;
+            Some(end > start)
+        })
+        .unwrap_or(false)
+}
+
+/// Whether an Intel GPU sysfs lists is a discrete card: a known discrete device ID
+/// (`is_discrete_intel_device_id`), or, for one this build does not know, local memory (a `tile0`
+/// directory or a BAR2) on a bus other than the root complex's. Local memory alone is not enough:
+/// an integrated GPU has a `tile0` under xe and a BAR2 (its aperture) under i915, and it always
+/// sits on bus 0 (`0000:00:02.0`), where no add-in card can.
+fn is_discrete_intel_sysfs_device(
+    device_id: Option<u16>,
+    pci_bus_id: &str,
+    has_local_memory: bool,
+) -> bool {
+    if device_id.is_some_and(is_discrete_intel_device_id) {
+        return true;
+    }
+    let on_root_bus = pci_bus_id.split(':').nth(1) == Some("00");
+    has_local_memory && !on_root_bus
+}
+
+/// Detect Intel discrete GPUs via /sys/class/drm/card*/device/ (see
+/// `is_discrete_intel_sysfs_device`).
 #[cfg_attr(windows, allow(dead_code))]
 fn detect_intel_gpus_sysfs() -> Vec<DetectedGpu> {
     let drm_base = Path::new("/sys/class/drm");
@@ -955,42 +1145,20 @@ fn detect_intel_gpus_sysfs() -> Vec<DetectedGpu> {
             continue;
         }
 
-        // Must be a discrete GPU: require local memory via tile0 or BAR2
-        let has_tile0 = device_dir.join("tile0").is_dir();
-        let has_lmem = device_dir.join("tile0/physical_vram_size_bytes").exists();
-        if !has_tile0 && !has_lmem {
-            // Check BAR2 in PCI resource file as fallback
-            let has_bar2 = std::fs::read_to_string(device_dir.join("resource"))
-                .ok()
-                .and_then(|r| {
-                    r.lines().nth(2).and_then(|line| {
-                        let parts: Vec<&str> = line.split_whitespace().collect();
-                        if parts.len() >= 2 {
-                            let start = u64::from_str_radix(parts[0].trim_start_matches("0x"), 16)
-                                .unwrap_or(0);
-                            let end = u64::from_str_radix(parts[1].trim_start_matches("0x"), 16)
-                                .unwrap_or(0);
-                            if end > start {
-                                Some(true)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .unwrap_or(false);
-            if !has_bar2 {
-                continue;
-            }
-        }
-
         // Read PCI bus ID from uevent
         let pci_bus_id = normalize_pci_bus_id(
             &read_pci_slot_from_uevent(&device_dir.join("uevent")).unwrap_or_default(),
         );
         if pci_bus_id.is_empty() {
+            continue;
+        }
+
+        // Must be a discrete GPU (see `is_discrete_intel_sysfs_device`).
+        let device_id = std::fs::read_to_string(device_dir.join("device"))
+            .ok()
+            .and_then(|d| u16::from_str_radix(d.trim().trim_start_matches("0x"), 16).ok());
+        let has_local_memory = device_dir.join("tile0").is_dir() || pci_bar2_nonempty(&device_dir);
+        if !is_discrete_intel_sysfs_device(device_id, &pci_bus_id, has_local_memory) {
             continue;
         }
 
@@ -1319,6 +1487,11 @@ fn detect_amd_gpus_windows(
         return Vec::new();
     }
     let gpus = parse_hip_device_list_with_vram(&stdout);
+    if let Ok(mut known) = AMD_HIP_GFX.lock() {
+        known
+            .get_or_insert_with(HashMap::new)
+            .extend(parse_hip_arch_list(&stdout));
+    }
     if let Ok(mut known) = AMD_HIP_VRAM.lock() {
         let known = known.get_or_insert_with(HashMap::new);
         for (gpu, vram) in &gpus {
@@ -1334,6 +1507,54 @@ fn detect_amd_gpus_windows(
 /// `detect_amd_gpus_windows`, by PCI bus id. Windows has no amdgpu sysfs to read it from.
 #[cfg(windows)]
 static AMD_HIP_VRAM: std::sync::Mutex<Option<HashMap<String, u64>>> = std::sync::Mutex::new(None);
+
+/// Each AMD GPU's target (`gfx1201`) as the HIP runtime reported it to the last
+/// `detect_amd_gpus_windows`, by PCI bus id. Windows has no KFD topology to read it from.
+#[cfg(windows)]
+static AMD_HIP_GFX: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
+
+/// The target of the AMD GPU at `pci_bus_id` as the HIP runtime reported it at discovery
+/// (`--list-hip-devices`, on Windows). `None` elsewhere, before discovery, from a worker that
+/// predates reporting it, or if unknown.
+fn amd_hip_gfx_target(pci_bus_id: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        AMD_HIP_GFX.lock().ok()?.as_ref()?.get(pci_bus_id).cloned()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pci_bus_id;
+        None
+    }
+}
+
+/// Parse the `arch|pci_bus_id|gcnArchName` lines of a ROCm worker's `--list-hip-devices` into
+/// each device's target by PCI bus id (see `gfx_target_from_gcn_arch_name`).
+#[cfg(any(windows, test))]
+fn parse_hip_arch_list(output: &str) -> HashMap<String, String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.trim().splitn(3, '|');
+            if parts.next()?.trim() != "arch" {
+                return None;
+            }
+            let pci_bus_id = normalize_pci_bus_id(parts.next()?);
+            let gfx = gfx_target_from_gcn_arch_name(parts.next()?)?;
+            (!pci_bus_id.is_empty()).then_some((pci_bus_id, gfx))
+        })
+        .collect()
+}
+
+/// The target a HIP `gcnArchName` names, without its feature flags: `gfx90a:sramecc+:xnack-` ->
+/// `gfx90a`, as a HIP binary's code objects are listed (`gpu_code::EmbeddedHipCode`). `None`
+/// for anything that is not a `gfx` target.
+#[cfg(any(windows, test))]
+fn gfx_target_from_gcn_arch_name(name: &str) -> Option<String> {
+    let target = name.trim().split(':').next()?.trim().to_ascii_lowercase();
+    let suffix = target.strip_prefix("gfx")?;
+    (!suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_alphanumeric())).then_some(target)
+}
 
 /// The memory of the AMD GPU at `pci_bus_id`, where the platform reports it without sysfs: on
 /// Windows, what the HIP runtime said at discovery (`--list-hip-devices`). `None` elsewhere, before
@@ -1424,7 +1645,7 @@ fn detect_amd_gpus() -> Vec<DetectedGpu> {
 
     // HIP device indices from the kernel's KFD topology, which needs no ROCm install; rocm-smi's
     // where that cannot be read (and product names, where rocm-smi is installed).
-    let kfd_index = kfd_hip_indices(Path::new("/sys/class/kfd/kfd/topology"));
+    let kfd_index = kfd_hip_indices(Path::new(KFD_TOPOLOGY));
     let rocm_info = query_rocm_smi_info();
 
     let mut entries: Vec<_> = match std::fs::read_dir(drm_base) {
@@ -1521,15 +1742,37 @@ fn detect_amd_gpus() -> Vec<DetectedGpu> {
     gpus
 }
 
-/// The GPU nodes of the kernel's KFD topology (`<topology>/nodes/<n>/properties`), which a host
-/// with only the amdgpu driver has, in node order: each one's PCI bus id and target (`gfx1100`).
+/// The kernel's KFD topology, which a host with only the amdgpu driver has.
+const KFD_TOPOLOGY: &str = "/sys/class/kfd/kfd/topology";
+
+/// A GPU node of the KFD topology.
+#[derive(Debug)]
+struct KfdGpu {
+    /// Its PCI bus id.
+    bus: String,
+    /// `gfx_target_version`, `major * 10000 + minor * 100 + stepping`; `None` where the kernel
+    /// reports none (or 0).
+    gfx_version: Option<u64>,
+    /// `num_xcc`, its accelerator complex dies: 1 on a consumer card; `None` on a kernel too old
+    /// to report it.
+    num_xcc: Option<u64>,
+}
+
+impl KfdGpu {
+    /// Its target, `gfx<major><minor:x><stepping:x>` (`gfx1100` for an RX 7900 XTX).
+    fn gfx(&self) -> Option<String> {
+        self.gfx_version
+            .map(|v| format!("gfx{}{:x}{:x}", v / 10_000, (v / 100) % 100, v % 100))
+    }
+}
+
+/// The GPU nodes of the kernel's KFD topology (`<topology>/nodes/<n>/properties`), in node order.
 /// CPU nodes, which have no SIMDs, are left out. A node's `location_id` is its PCI address,
-/// `bus << 8 | device << 3 | function`, in PCI domain `domain`; its `gfx_target_version` is
-/// `major * 10000 + minor * 100 + stepping`, the target named `gfx<major><minor:x><stepping:x>`.
+/// `bus << 8 | device << 3 | function`, in PCI domain `domain`.
 ///
 /// `None` when the topology cannot be read whole: a GPU node missing from the list would shift
 /// every later HIP index, and pin a worker onto the wrong card.
-fn kfd_gpu_nodes(topology: &Path) -> Option<Vec<(String, Option<String>)>> {
+fn kfd_gpu_nodes(topology: &Path) -> Option<Vec<KfdGpu>> {
     let mut nodes: Vec<(u32, PathBuf)> = std::fs::read_dir(topology.join("nodes"))
         .ok()?
         .filter_map(|e| e.ok())
@@ -1555,10 +1798,11 @@ fn kfd_gpu_nodes(topology: &Path) -> Option<Vec<(String, Option<String>)>> {
             (location >> 3) & 0x1f,
             location & 0x7
         );
-        let gfx = value("gfx_target_version")
-            .filter(|v| *v > 0)
-            .map(|v| format!("gfx{}{:x}{:x}", v / 10_000, (v / 100) % 100, v % 100));
-        gpus.push((normalize_pci_bus_id(&bus), gfx));
+        gpus.push(KfdGpu {
+            bus: normalize_pci_bus_id(&bus),
+            gfx_version: value("gfx_target_version").filter(|v| *v > 0),
+            num_xcc: value("num_xcc"),
+        });
     }
     Some(gpus)
 }
@@ -1570,18 +1814,161 @@ fn kfd_hip_indices(topology: &Path) -> HashMap<String, u32> {
         .unwrap_or_default()
         .into_iter()
         .enumerate()
-        .map(|(index, (bus, _))| (bus, index as u32))
+        .map(|(index, gpu)| (gpu.bus, index as u32))
         .collect()
 }
 
-/// The target of the AMD GPU at `pci_bus_id` (`gfx1100` for an RX 7900 XTX), from the KFD topology,
-/// for checking a HIP binary carries code for it (`gpu_code::EmbeddedHipCode`).
+/// The target of the AMD GPU at `pci_bus_id` (`gfx1100` for an RX 7900 XTX), for checking a HIP
+/// binary carries code for it (`gpu_code::EmbeddedHipCode`). From the first source that knows it:
+/// the kernel's KFD topology (Linux), what the HIP runtime reported at discovery (Windows, which
+/// has no KFD), then the card's PCI device id (`amd_gfx_target_for_device_id`), for a worker that
+/// does not report its runtime's target.
 pub fn amd_gfx_target(pci_bus_id: &str) -> Option<String> {
     let bus = normalize_pci_bus_id(pci_bus_id);
-    kfd_gpu_nodes(Path::new("/sys/class/kfd/kfd/topology"))?
+    first_gfx_target(
+        &bus,
+        &[
+            ("the KFD topology", &kfd_gfx_target),
+            ("the HIP runtime", &amd_hip_gfx_target),
+            ("its PCI device id", &pci_id_gfx_target),
+        ],
+    )
+}
+
+/// A source of AMD GPU targets, by PCI bus id, and what to call it in the log.
+type GfxTargetSource<'a> = (&'a str, &'a dyn Fn(&str) -> Option<String>);
+
+/// The target the first of `sources` that knows one gives for the card at `bus`.
+fn first_gfx_target(bus: &str, sources: &[GfxTargetSource]) -> Option<String> {
+    sources.iter().find_map(|(what, source)| {
+        let gfx = source(bus)?;
+        tracing::debug!("AMD GPU {bus} is {gfx}, from {what}");
+        Some(gfx)
+    })
+}
+
+/// The target of the AMD GPU at `bus` in the kernel's KFD topology, which a Linux host with the
+/// amdgpu driver has.
+fn kfd_gfx_target(bus: &str) -> Option<String> {
+    kfd_gpu(Path::new(KFD_TOPOLOGY), bus)?.gfx()
+}
+
+/// The KFD node of the AMD GPU at `pci_bus_id`.
+fn kfd_gpu(topology: &Path, pci_bus_id: &str) -> Option<KfdGpu> {
+    let bus = normalize_pci_bus_id(pci_bus_id);
+    kfd_gpu_nodes(topology)?
         .into_iter()
-        .find(|(b, _)| *b == bus)?
-        .1
+        .find(|gpu| gpu.bus == bus)
+}
+
+/// The highest `HSA_SCRATCH_SINGLE_LIMIT` the ROCm runtime takes for the AMD GPU at `pci_bus_id`:
+/// 4 GiB of scratch (per-lane private memory) per XCC, ROCr's `GpuAgent::MaxScratchDevice` in ROCm
+/// 6.4 to 7.2. ROCr cuts a higher limit down to it, printing "User specified scratch limit exceeds
+/// device limits" for every queue it creates. ROCm 10.1 allows gfx12 8 GiB per XCC; there 4 GiB
+/// changes nothing, because the limit only decides which scratch ROCr gives back after its dispatch,
+/// and ROCr gives back any above an eighth of its scratch pool, at most 1 GiB per XCC, regardless
+/// (`AcquireQueueMainScratch`). `None` when the card's KFD node cannot be read.
+pub fn amd_max_scratch_bytes(pci_bus_id: &str) -> Option<u64> {
+    let gpu = kfd_gpu(Path::new(KFD_TOPOLOGY), pci_bus_id)?;
+    Some(max_scratch_bytes(gpu.num_xcc))
+}
+
+/// ROCr's scratch aperture for a card of `num_xcc` XCCs, as the KFD reports it: a kernel too old to
+/// report any has single-XCC cards.
+fn max_scratch_bytes(num_xcc: Option<u64>) -> u64 {
+    (4u64 << 30).saturating_mul(num_xcc.unwrap_or(1).max(1))
+}
+
+/// The target of the AMD GPU at `bus` from its PCI device id, which Windows lists with the display
+/// devices (`WINDOWS_DISPLAY_DEVICES_PS`; read once). `None` elsewhere: a Linux host has the KFD
+/// topology.
+fn pci_id_gfx_target(bus: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        static DEVICE_IDS: std::sync::OnceLock<HashMap<String, u16>> = std::sync::OnceLock::new();
+        let ids = DEVICE_IDS.get_or_init(|| {
+            run_windows_display_devices_ps("AMD GPU device ids")
+                .map(|out| parse_windows_amd_device_ids(&out))
+                .unwrap_or_default()
+        });
+        amd_gfx_target_for_device_id(*ids.get(bus)?).map(str::to_string)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bus;
+        None
+    }
+}
+
+/// Parse `name|PNPDeviceID|location[|memory]` lines (`WINDOWS_DISPLAY_DEVICES_PS`) into each AMD
+/// display device's PCI device id, by PCI bus id.
+#[cfg(any(windows, test))]
+fn parse_windows_amd_device_ids(output: &str) -> HashMap<String, u16> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.trim().splitn(4, '|');
+            let _name = parts.next()?;
+            let pnp_id = parts.next()?.trim().to_uppercase();
+            let location = parts.next().unwrap_or("").trim();
+            let ids = pnp_id.strip_prefix("PCI\\VEN_1002&DEV_")?;
+            let device_id = u16::from_str_radix(ids.get(..4)?, 16).ok()?;
+            Some((pci_bus_id_from_location_info(location)?, device_id))
+        })
+        .collect()
+}
+
+/// The HIP target of an AMD (vendor 0x1002) GPU by PCI device id, for the RDNA 2, 3 and 4 parts;
+/// `None` for any other, which is then not checked.
+///
+/// The ids are the amdgpu driver's for its RDNA 2 dies (Linux `drivers/gpu/drm/amd/amdgpu/
+/// amdgpu_drv.c` `pciidlist`: SIENNA_CICHLID = Navi 21, NAVY_FLOUNDER = Navi 22,
+/// DIMGREY_CAVEFISH = Navi 23, BEIGE_GOBY = Navi 24, YELLOW_CARP = Rembrandt). The driver matches
+/// newer dies by class and reads their IP versions instead, so for those, and for Van Gogh and
+/// Raphael, the ids are the PCI ID Repository's (pci-ids.ucw.cz, vendor 1002) for each die. The
+/// target is the one the kernel's KFD reports for the die's GC IP version
+/// (`drivers/gpu/drm/amd/amdkfd/kfd_device.c`, `gfx_target_version`), which is what the HIP
+/// runtime names it: Navi 31 (GC 11.0.0) gfx1100, Navi 32 (11.0.3) gfx1101, Navi 33 (11.0.2)
+/// gfx1102, Phoenix and Hawk Point (11.0.1, 11.0.4) gfx1103, Strix (11.5.0) gfx1150, Strix Halo
+/// (11.5.1) gfx1151, Krackan (11.5.2) gfx1152, Navi 44 (12.0.0) gfx1200, Navi 48 (12.0.1)
+/// gfx1201; Mendocino (10.3.7) is reported as gfx1036, as Raphael is.
+#[cfg(any(windows, test))]
+fn amd_gfx_target_for_device_id(device_id: u16) -> Option<&'static str> {
+    Some(match device_id {
+        // Navi 21: RX 6800 / 6800 XT / 6900 XT / 6950 XT, PRO W6800, V620.
+        0x73a0..=0x73a3 | 0x73a5 | 0x73a8 | 0x73a9 | 0x73ab..=0x73af | 0x73bf => "gfx1030",
+        // Navi 22: RX 6700 / 6700 XT / 6750 XT, 6800M.
+        0x73c0 | 0x73c1 | 0x73c3 | 0x73da..=0x73df => "gfx1031",
+        // Navi 23: RX 6600 / 6600 XT / 6650 XT, PRO W6600.
+        0x73e0..=0x73e3 | 0x73e8..=0x73ed | 0x73ef | 0x73ff => "gfx1032",
+        // Van Gogh (Steam Deck).
+        0x163f => "gfx1033",
+        // Navi 24: RX 6400 / 6500 XT, PRO W6400.
+        0x7420..=0x7424 | 0x743f => "gfx1034",
+        // Rembrandt: Radeon 660M / 680M.
+        0x164d | 0x1681 => "gfx1035",
+        // Raphael, Granite Ridge, Mendocino: Radeon 610M.
+        0x164e | 0x13c0 | 0x1506 => "gfx1036",
+        // Navi 31: RX 7900 XT / XTX / GRE, PRO W7800 / W7900.
+        0x7448..=0x744c | 0x745e => "gfx1100",
+        // Navi 32: RX 7700 XT / 7800 XT, PRO W7700, V710.
+        0x7460 | 0x7461 | 0x7470 | 0x747e => "gfx1101",
+        // Navi 33: RX 7600 / 7600 XT / 7500 / 7400, PRO W7600 / W7500.
+        0x73f0 | 0x7480 | 0x7481 | 0x7483 | 0x7487 | 0x7489 | 0x748b | 0x7499 | 0x749f => "gfx1102",
+        // Phoenix, Hawk Point: Radeon 740M / 760M / 780M.
+        0x15bf | 0x15c8 | 0x164f | 0x1900 | 0x1901 => "gfx1103",
+        // Strix: Radeon 880M / 890M.
+        0x150e => "gfx1150",
+        // Strix Halo: Radeon 8050S / 8060S.
+        0x1586 => "gfx1151",
+        // Krackan: Radeon 840M / 860M.
+        0x1114 => "gfx1152",
+        // Navi 44: RX 9060 XT.
+        0x7590 => "gfx1200",
+        // Navi 48: RX 9070 / 9070 XT / 9070 GRE, AI PRO R9700.
+        0x7550 | 0x7551 => "gfx1201",
+        _ => return None,
+    })
 }
 
 /// The binary holding a backend's HIP device code, for `gpu_code::EmbeddedHipCode` to read: the
@@ -1777,6 +2164,60 @@ pub fn discover_workers_reporting(
     search_dirs: &[PathBuf],
     report: &dyn Fn(&str),
 ) -> Vec<DiscoveredWorker> {
+    survey_workers(explicit_binaries, search_dirs, report).workers
+}
+
+/// What worker discovery found: the GPUs, a worker for each card a binary was found for, and the
+/// directories it searched.
+#[derive(Debug, Clone, Default)]
+pub struct DiscoverySurvey {
+    pub gpus: Vec<DetectedGpu>,
+    pub workers: Vec<DiscoveredWorker>,
+    /// Searched in this order, then `PATH`.
+    pub searched: Vec<PathBuf>,
+}
+
+/// The directories searched for worker binaries, in order (then `PATH`): the configured ones,
+/// `~/.zkminer/provers`, and the directory of the running executable.
+pub fn worker_search_dirs(search_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut all_dirs: Vec<PathBuf> = search_dirs.to_vec();
+    if let Some(home_dir) = dirs::home_dir() {
+        all_dirs.push(home_dir.join(".zkminer").join("provers"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            all_dirs.push(parent.to_path_buf());
+        }
+    }
+    all_dirs
+}
+
+/// The file names a `backend` worker for `gpu_tag` cards is looked for under: the vendor's own,
+/// then the generic one.
+pub fn worker_file_names(backend: &str, gpu_tag: &str) -> Vec<String> {
+    let mut names = vec![worker_file_name(&worker_binary_name(backend, gpu_tag))];
+    if gpu_tag != "generic" {
+        names.push(worker_file_name(&worker_binary_name(backend, "generic")));
+    }
+    names
+}
+
+/// Files in `dirs` named like a `backend` worker for `gpu_tag` cards that discovery skips because
+/// they are not executable (on unix; elsewhere, none).
+pub fn non_executable_workers(backend: &str, gpu_tag: &str, dirs: &[PathBuf]) -> Vec<PathBuf> {
+    worker_file_names(backend, gpu_tag)
+        .iter()
+        .flat_map(|name| dirs.iter().map(move |d| d.join(name)))
+        .filter(|p| p.is_file() && !is_executable(p))
+        .collect()
+}
+
+/// [`discover_workers_reporting`], keeping the GPUs it detected and where it looked.
+pub fn survey_workers(
+    explicit_binaries: &HashMap<String, PathBuf>,
+    search_dirs: &[PathBuf],
+    report: &dyn Fn(&str),
+) -> DiscoverySurvey {
     let gpus = detect_all_gpus_with(explicit_binaries, search_dirs, report);
     let mut found: Vec<DiscoveredWorker> = Vec::new();
 
@@ -1835,15 +2276,7 @@ pub fn discover_workers_reporting(
         }
 
         // Build search directories list: configured -> ~/.zkminer/provers/ -> sibling of exe
-        let mut all_dirs: Vec<PathBuf> = search_dirs.to_vec();
-        if let Some(home_dir) = dirs::home_dir() {
-            all_dirs.push(home_dir.join(".zkminer").join("provers"));
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(parent) = exe.parent() {
-                all_dirs.push(parent.to_path_buf());
-            }
-        }
+        let all_dirs = worker_search_dirs(search_dirs);
 
         // Search for each GPU variant
         for gpu_tag in GPU_TAGS {
@@ -1924,7 +2357,11 @@ pub fn discover_workers_reporting(
         }
     }
 
-    found
+    DiscoverySurvey {
+        gpus,
+        workers: found,
+        searched: worker_search_dirs(search_dirs),
+    }
 }
 
 /// Check the one assumption every device pin in this program rests on.
@@ -2283,13 +2720,20 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
 ///
 /// **hemilabs/sp1 #19 (6.8.1):** its server, on every backend, refuses only below
 /// `ceil(GiB) + 4 = 16`, so a 12 GB card (11.x GiB) runs, in the same element tier as a 16 GB one; an
-/// RTX 4070 and an Arc B580 proved SP1 Groth16 fibonacci on it. The floor is therefore 11 GB, the
-/// server's own. Whether a card has ROOM for a job is still [`min_available_vram_bytes_for_backend`]'s
-/// measured question; with circuit v6.1.0's peaks that floor (10,012 MiB) is below this one, so a
-/// card this admits can clear it once its VRAM is free.
+/// RTX 4070 and an Arc B580 proved SP1 Groth16 fibonacci on it. The floor is therefore the server's
+/// own: more than 11 GiB (an 11,264 MiB card is `11 + 4 = 15` and refused), in bytes as the card
+/// totals are read.
+///
+/// **hemilabs/sp1 #26 (`zkminer/turing-11gb`):** its server takes an 11 GB card (`11 + 4 = 15`)
+/// too, at 134,217,728 elements a shard (an RTX 2080 Ti proved the SP1 suite in 8,971 MiB), so the
+/// floor is now more than 10 GiB.
+///
+/// Whether a card has ROOM for a job is still [`min_available_vram_bytes_for_backend`]'s measured
+/// question, answered for 12-16 GB CUDA cards from an RTX 4070's peaks (2026-11-16) and for 11 GB
+/// ones from an RTX 2080 Ti's (2026-11-26).
 pub fn min_vram_bytes_for_backend(backend: &str) -> Option<u64> {
     match backend {
-        "sp1" => Some(11_000_000_000),
+        "sp1" => Some(10 * 1024 * 1024 * 1024 + 1),
         _ => None,
     }
 }
@@ -2313,30 +2757,49 @@ pub const MIN_AVAILABLE_VRAM_MB_ENV: &str = "ZKMINER_MIN_AVAILABLE_VRAM_MB";
 /// inside SP1 can notice, because the sizing happens before its first allocation.
 ///
 /// Why this, rather than a flat allowance for foreign VRAM, which is what this replaced: a flat
-/// allowance refuses work the card could actually do. With circuit v6.1.0, SP1 peaks at about
-/// 9,000 MiB on the 134M-element tier and 11,500 MiB on the 268M tier (recorded as 9,500 and 12,000;
-/// see `SP1_MEASURED_TIERS`). A 24,564 MiB 4090 with 6 GiB held by a display still has 18 GiB free —
-/// plenty — and a 512 MiB allowance refused it outright. Requiring the FLOOR to be free instead
-/// admits that card and leaves the sizing to [`sp1_element_threshold_for_available_vram`], which
-/// steps the tier down to match. The floor itself is the smaller tier's recorded peak plus margin —
-/// 10,012 MiB — so a card that clears the floor has room for the configuration it will actually be
-/// given.
+/// allowance refuses work the card could actually do. SP1 proves in anything from about 10 GiB free
+/// (134M lean on a 24 GB CUDA card) to 22 (268M full on a 32 GB one), see `sp1_measured_configs`; a
+/// 24,564 MiB 4090 with 6 GiB held by a display still has 18 GiB free — room for 268M lean — and a
+/// 512 MiB allowance refused it outright. Requiring the FLOOR to be free instead admits that card and
+/// leaves the sizing to `sp1_config_for_available_vram`, which steps the configuration down to match.
+/// The floor itself is the smallest configuration's measured need plus margin on that card — 10,344
+/// MiB on a 24 GB CUDA card, 9,167 on one of 16 GiB or less, 15,604 on a card nothing has measured —
+/// so a card that clears the floor has room for the configuration it will actually be given.
 ///
 /// risc0 and openvm have no floor here: a risc0 card proves jobs at its own segment size
-/// (`benchmark::risc0_job_po2`), and one too small for any proves none.
-pub fn min_available_vram_bytes_for_backend(backend: &str) -> Option<u64> {
+/// (`benchmark::risc0_job_po2`), and one too small for any proves none. A risc0 PROOF has one of
+/// its own, by its segment size: [`risc0_proof_vram_bytes`].
+///
+/// `gpu_tag` and `total` (the card's capacity, `None` when unknown) pick SP1's measured table, as do
+/// the operator's savers in the miner's environment, which the workers inherit (`sp1_operator_lean`).
+pub fn min_available_vram_bytes_for_backend(
+    backend: &str,
+    gpu_tag: &str,
+    total: Option<u64>,
+) -> Option<u64> {
+    use zkminer_prover_protocol::types as t;
     let default = match backend {
         // Derived from the MEASURED tier table rather than from the installed-VRAM floor, so this and
         // the tier the worker will actually be given cannot disagree about whether a card is usable.
         // They did in the first draft: a 16e9 floor admitted cards the tier function had no
         // configuration for.
-        "sp1" => zkminer_prover_protocol::types::sp1_min_available_vram_bytes(),
+        "sp1" => {
+            let gpu = t::Sp1Gpu::from_gpu_tag(gpu_tag);
+            t::sp1_min_available_vram_bytes(
+                gpu,
+                total,
+                t::sp1_operator_lean(crate::env::var, gpu, total),
+            )
+        }
         _ => return None,
     };
-    match std::env::var(MIN_AVAILABLE_VRAM_MB_ENV) {
+    if free_vram_checks_off() {
+        return None;
+    }
+    match crate::env::var(MIN_AVAILABLE_VRAM_MB_ENV) {
         // 0 is an explicit opt-out, for an operator who knows the other occupant of their card is
         // harmless and would rather risk the work than have it refused.
-        Ok(v) => match v.trim().parse::<u64>() {
+        Some(v) => match v.trim().parse::<u64>() {
             Ok(0) => None,
             Ok(mb) => Some(mb * 1024 * 1024),
             Err(_) => {
@@ -2348,44 +2811,60 @@ pub fn min_available_vram_bytes_for_backend(backend: &str) -> Option<u64> {
                 Some(default)
             }
         },
-        Err(_) => Some(default),
+        None => Some(default),
     }
 }
 
-/// The sizing knob this backend should use on a card with `available` bytes of VRAM free, or `None`
-/// for a backend that has no such knob.
-///
-/// Delegates to the shared arithmetic in `zkminer-prover-protocol` so the dispatcher and the worker
-/// that actually applies it cannot drift apart: the dispatcher uses this to notice that a live worker
-/// is sized for more VRAM than is now free, and the worker uses the same function to size itself.
-pub fn vram_sizing_tier(backend: &str, available: u64) -> Option<u64> {
-    match backend {
-        "sp1" => {
-            zkminer_prover_protocol::types::sp1_element_threshold_for_available_vram(available)
-        }
-        // risc0 and openvm size per segment from `po2`, which the dispatcher clamps per run in
-        // `calibrate_slot_po2`; there is no spawn-time tier to go stale.
-        _ => None,
-    }
+/// Whether the operator turned the free-VRAM checks off: [`MIN_AVAILABLE_VRAM_MB_ENV`] set to 0.
+pub fn free_vram_checks_off() -> bool {
+    crate::env::var(MIN_AVAILABLE_VRAM_MB_ENV).is_some_and(|v| v.trim().parse::<u64>() == Ok(0))
 }
 
-/// How much VRAM this backend needs free to run at sizing `tier` (a value [`vram_sizing_tier`]
-/// returned), or `None` when that is unknown — a backend with no such knob, or a tier nothing has
-/// measured.
+/// What a risc0 proof at segment size `po2` takes on a CUDA card of `total` bytes, as measured
+/// (`benchmark::RISC0_GPU_MEASURED_PEAK_MIB`), plus the Groth16 prover and SRS a worker keeps on a
+/// card of 20 GiB or more ([`RISC0_RESIDENT_GROTH16_BYTES`]): the room a proof must have before it
+/// starts, or it spills into system memory (Windows) or runs out (Linux). Not a margin: a proof
+/// that fits is never refused.
 ///
-/// What the dispatcher makes room for when our other workers share the card. `None` means the
-/// requirement is unknown, and the dispatcher then makes all the room it can — recycling every idle
-/// sibling holding at least `MIN_EVICTABLE_HOLDING` (see `RoomNeeded::Unknown`), because running
-/// beside one that leaves too little kills the worker part-way through a claimed job — unless the
-/// backend's floor cannot be reached even then, in which case nothing is recycled and the floor
-/// refuses (see `room_needed`).
-pub fn vram_required_for_tier(backend: &str, tier: u64) -> Option<u64> {
-    match backend {
-        "sp1" => zkminer_prover_protocol::types::sp1_vram_required_for_threshold(tier),
-        // No spawn-time tier, so no figure: risc0's need depends on the segment size of the job in
-        // hand, and nothing here has measured it per po2 yet. Unknown, so all the room is made.
-        _ => None,
+/// `None`, no requirement, for a size nothing measured (16 and 17, whose peaks are only bounded by
+/// 18's; 21 and up, which are extrapolated), another vendor's card, a card of unknown size or one
+/// that could never hold it (a refusal there would release every job such a card claims, where
+/// today it proves them slowly; the planner prices that, see
+/// `benchmark::risc0_largest_fitting_po2`), and with the checks off (`free_vram_checks_off`).
+pub fn risc0_proof_vram_bytes(po2: u8, gpu_tag: &str, total: Option<u64>) -> Option<u64> {
+    const MIB: u64 = 1024 * 1024;
+    if gpu_tag != "cuda" || free_vram_checks_off() {
+        return None;
     }
+    let total = total?;
+    let peak = crate::benchmark::RISC0_GPU_MEASURED_PEAK_MIB
+        .iter()
+        .find(|(p, _)| *p == po2)
+        .map(|(_, mib)| mib * MIB)?;
+    let resident = if total >= RISC0_KEEPS_GROTH16_FROM_BYTES {
+        RISC0_RESIDENT_GROTH16_BYTES
+    } else {
+        0
+    };
+    let need = peak.saturating_add(resident);
+    (need <= total).then_some(need)
+}
+
+/// The card size from which a CUDA risc0 worker keeps its Groth16 prover and SRS on the card
+/// between proofs (`RELEASE_GROTH16_CACHE_BELOW_BYTES` in `zkminer-prove-risc0`).
+pub const RISC0_KEEPS_GROTH16_FROM_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+
+/// What the kept Groth16 cache adds to a risc0 proof's peak: 15,834 MiB at po2 20 with it kept,
+/// against 12,436 with it released (both on a 16 GB RTX 5080).
+pub const RISC0_RESIDENT_GROTH16_BYTES: u64 = (15_834 - 12_436) * 1024 * 1024;
+
+/// Whether this backend sizes its workers from the VRAM free when they start — SP1, by
+/// `sp1_worker_sizing` — so that a live worker can be sized for more than is free now.
+///
+/// risc0 and openvm size per segment from `po2`, which the dispatcher picks per proof
+/// (`risc0_size_that_fits`); there is no spawn-time configuration to go stale.
+pub fn sizes_from_vram(backend: &str) -> bool {
+    backend == "sp1"
 }
 
 /// Infer GPU tag from binary filename.
@@ -2414,22 +2893,6 @@ fn infer_gpu_tag(path: &Path) -> String {
 /// executable suffix (`.exe` on Windows, nothing elsewhere).
 fn worker_file_name(bin_name: &str) -> String {
     format!("{bin_name}{}", std::env::consts::EXE_SUFFIX)
-}
-
-/// Where worker binaries are searched for: the configured directories, then ~/.zkminer/provers/,
-/// then the directory of this executable (as in `discover_workers`).
-#[cfg(windows)]
-fn worker_search_dirs(search_dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let mut all_dirs: Vec<PathBuf> = search_dirs.to_vec();
-    if let Some(home_dir) = dirs::home_dir() {
-        all_dirs.push(home_dir.join(".zkminer").join("provers"));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            all_dirs.push(parent.to_path_buf());
-        }
-    }
-    all_dirs
 }
 
 fn search_in_dirs(bin_name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
@@ -2470,6 +2933,69 @@ fn is_executable(path: &Path) -> bool {
 mod tests {
     use super::*;
 
+    fn intel_card(index: u32, pci: &str) -> DetectedGpu {
+        DetectedGpu {
+            gpu_tag: "intel".into(),
+            device_index: index,
+            pci_bus_id: pci.into(),
+            name: "Arc".into(),
+            compute_cap: None,
+        }
+    }
+
+    #[test]
+    fn an_integrated_gpu_shifts_the_cards_level_zero_index() {
+        // An Intel CPU's integrated GPU at 00:02.0 and two Arc cards: discovery numbers the cards
+        // 0 and 1, Level Zero (PCI order) 1 and 2.
+        let listing = parse_ze_device_list(concat!(
+            "ze|0|0|0000:00:02.0|1|0x7d55|Intel(R) Graphics\n",
+            "some log line\n",
+            "ze|0|1|0000:03:00.0|0|0xe20b|Intel(R) Arc(TM) B580 Graphics\n",
+            "ze|0|2|0000:0A:00.0|0|0x56a0|Intel(R) Arc(TM) A770 Graphics\n",
+        ));
+        assert_eq!(listing.len(), 3);
+        assert!(listing[0].integrated);
+        assert_eq!(listing[2].pci_bus_id, "0000:0a:00.0");
+        let mut gpus = vec![intel_card(0, "0000:03:00.0"), intel_card(1, "0000:0a:00.0")];
+        apply_level_zero_indices(&mut gpus, &listing).unwrap();
+        assert_eq!(gpus[0].device_index, 1);
+        assert_eq!(gpus[1].device_index, 2);
+    }
+
+    #[test]
+    fn level_zero_numbering_is_all_or_nothing() {
+        // A card the listing does not have: nobody is renumbered.
+        let listing = parse_ze_device_list(concat!(
+            "ze|0|0|0000:00:02.0|1|0x7d55|iGPU\n",
+            "ze|0|1|0000:03:00.0|0|0xe20b|B580\n",
+        ));
+        let mut gpus = vec![intel_card(0, "0000:03:00.0"), intel_card(1, "0000:0a:00.0")];
+        assert!(apply_level_zero_indices(&mut gpus, &listing).is_err());
+        assert_eq!((gpus[0].device_index, gpus[1].device_index), (0, 1));
+        // Two cards on two drivers at the same index: the mask could not tell them apart.
+        let listing = parse_ze_device_list(concat!(
+            "ze|0|0|0000:03:00.0|0|0xe20b|B580\n",
+            "ze|1|0|0000:0a:00.0|0|0x56a0|A770\n",
+        ));
+        assert!(apply_level_zero_indices(&mut gpus, &listing).is_err());
+        assert_eq!((gpus[0].device_index, gpus[1].device_index), (0, 1));
+        // A worker that predates the flag prints no `ze|` lines.
+        assert!(parse_ze_device_list("0|0000:03:00.0|0|1|x\n").is_empty());
+    }
+
+    #[test]
+    fn sysfs_tells_an_integrated_intel_gpu_from_a_card() {
+        let is_card = is_discrete_intel_sysfs_device;
+        // A known discrete device ID is a card wherever it sits.
+        assert!(is_card(Some(0xe20b), "0000:03:00.0", false));
+        // An integrated GPU: local memory evidence (xe's tile0, i915's aperture BAR2) on bus 0.
+        assert!(!is_card(Some(0x7d55), "0000:00:02.0", true));
+        assert!(!is_card(None, "0000:00:02.0", true));
+        // A discrete part this build does not know, off the root bus, with local memory.
+        assert!(is_card(Some(0xe999), "0000:05:00.0", true));
+        assert!(!is_card(Some(0xe999), "0000:05:00.0", false));
+    }
+
     #[test]
     fn amd_names_come_from_libdrm_without_rocm() {
         let ids = "# comment\n1.0.0\n744C,\tC8,\tAMD Radeon RX 7900 XTX\n744C,\tCC,\tAMD Radeon RX 7900 XT\n7550,\tC0,\tAMD Radeon RX 9070 XT\n";
@@ -2504,9 +3030,44 @@ mod tests {
         let gfx: Vec<String> = kfd_gpu_nodes(&root)
             .unwrap()
             .into_iter()
-            .filter_map(|g| g.1)
+            .filter_map(|g| g.gfx())
             .collect();
         assert_eq!(gfx, ["gfx1101", "gfx1201", "gfx90a", "gfx942"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scratch_maximum_follows_rocr() {
+        let gib = 1u64 << 30;
+        // RX 7900 XTX: one XCC, the 4 GiB ROCr's warning names as the maximum.
+        assert_eq!(max_scratch_bytes(Some(1)), 4 * gib);
+        // An MI300X in SPX mode: 8 XCCs.
+        assert_eq!(max_scratch_bytes(Some(8)), 32 * gib);
+        // A kernel that reports no XCCs has single-XCC cards.
+        assert_eq!(max_scratch_bytes(None), 4 * gib);
+        assert_eq!(max_scratch_bytes(Some(0)), 4 * gib);
+
+        let root = std::env::temp_dir().join(format!("zkminer-kfd-xcc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (n, properties) in [
+            (
+                1,
+                "simd_count 192\nlocation_id 256\ndomain 0\ngfx_target_version 110000\nnum_xcc 1\n",
+            ),
+            (
+                2,
+                "simd_count 64\nlocation_id 512\ndomain 0\ngfx_target_version 120001\n",
+            ),
+        ] {
+            let dir = root.join(format!("nodes/{n}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("properties"), properties).unwrap();
+        }
+        let gpu = kfd_gpu(&root, "0000:01:00.0").unwrap();
+        assert_eq!((gpu.gfx_version, gpu.num_xcc), (Some(110000), Some(1)));
+        let gpu = kfd_gpu(&root, "0000:02:00.0").unwrap();
+        assert_eq!((gpu.gfx_version, gpu.num_xcc), (Some(120001), None));
+        assert!(kfd_gpu(&root, "0000:03:00.0").is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2532,11 +3093,9 @@ mod tests {
         );
 
         let gpus = kfd_gpu_nodes(&root).unwrap();
-        assert_eq!(
-            gpus[1],
-            ("0000:08:0f.0".to_string(), Some("gfx1100".to_string()))
-        );
-        assert_eq!(gpus[0].1, None, "a node without its target version");
+        assert_eq!(gpus[1].bus, "0000:08:0f.0");
+        assert_eq!(gpus[1].gfx().as_deref(), Some("gfx1100"));
+        assert_eq!(gpus[0].gfx(), None, "a node without its target version");
         let indices = kfd_hip_indices(&root);
         // 1280 = 0x500: 05:00.0; 2168 = 0x878: 08:0f.0; 49152 = 0xc000: c0:00.0.
         assert_eq!(indices.get("0000:05:00.0"), Some(&0), "the APU counts");
@@ -2656,6 +3215,176 @@ mod tests {
             odd.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
             [None, None]
         );
+    }
+
+    #[test]
+    fn hip_arch_lines_give_each_card_its_target_and_old_hosts_skip_them() {
+        // A worker's `--list-hip-devices`: each device line followed by its runtime's target.
+        let out = "0|0000:03:00.0|0|17095983104|AMD Radeon RX 9070 XT
+                   arch|0000:03:00.0|gfx1201
+                   1|0000:16:00.0|1|62477336576|AMD Radeon(TM) Graphics
+                   arch|0000:16:00.0|gfx1036
+                   2|00000000:2D:00.0|0|68702699520|AMD Instinct MI210
+                   arch|00000000:2D:00.0|gfx90a:sramecc+:xnack-
+                   arch|0000:2e:00.0|not-a-target
+                   arch|0000:2f:00.0
+";
+        let gfx = parse_hip_arch_list(out);
+        assert_eq!(gfx.len(), 3, "{gfx:?}");
+        assert_eq!(gfx["0000:03:00.0"], "gfx1201");
+        assert_eq!(gfx["0000:16:00.0"], "gfx1036");
+        // Keyed as the device lines are, and without the feature flags.
+        assert_eq!(gfx["0000:2d:00.0"], "gfx90a");
+        // The device list a host that predates the arch lines reads is unchanged by them.
+        let gpus = parse_hip_device_list(out);
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[0].name, "AMD Radeon RX 9070 XT");
+        assert_eq!(gpus[1].pci_bus_id, "0000:2d:00.0");
+        // And a worker that predates them gives no targets.
+        assert!(
+            parse_hip_arch_list("0|0000:03:00.0|0|17095983104|AMD Radeon RX 9070 XT").is_empty()
+        );
+    }
+
+    #[test]
+    fn gcn_arch_names_lose_their_feature_flags() {
+        for (name, want) in [
+            ("gfx1201", Some("gfx1201")),
+            ("gfx1030", Some("gfx1030")),
+            (" gfx90a:sramecc+:xnack- ", Some("gfx90a")),
+            ("gfx942:sramecc-:xnack+", Some("gfx942")),
+            ("GFX1100", Some("gfx1100")),
+            ("gfx", None),
+            ("gfx11-generic", None),
+            ("sm_89", None),
+            ("", None),
+            (":xnack-", None),
+        ] {
+            assert_eq!(
+                gfx_target_from_gcn_arch_name(name).as_deref(),
+                want,
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn amd_pci_device_ids_map_to_their_targets() {
+        for (id, want) in [
+            // RDNA 2: RX 6950 XT, 6900 XT, 6800 XT, 6700 XT, 6600 XT, 6500 XT, iGPUs.
+            (0x73a5, Some("gfx1030")),
+            (0x73af, Some("gfx1030")),
+            (0x73bf, Some("gfx1030")),
+            (0x73df, Some("gfx1031")),
+            (0x73ff, Some("gfx1032")),
+            (0x73ef, Some("gfx1032")),
+            (0x743f, Some("gfx1034")),
+            (0x1681, Some("gfx1035")),
+            (0x13c0, Some("gfx1036")),
+            (0x164e, Some("gfx1036")),
+            // RDNA 3: RX 7900 XTX, 7800 XT, 7600 (and the 7600M XT's 0x73f0), Phoenix, Strix.
+            (0x744c, Some("gfx1100")),
+            (0x747e, Some("gfx1101")),
+            (0x7480, Some("gfx1102")),
+            (0x73f0, Some("gfx1102")),
+            (0x15bf, Some("gfx1103")),
+            (0x150e, Some("gfx1150")),
+            (0x1586, Some("gfx1151")),
+            (0x1114, Some("gfx1152")),
+            // RDNA 4: RX 9060 XT, 9070 XT, AI PRO R9700.
+            (0x7590, Some("gfx1200")),
+            (0x7550, Some("gfx1201")),
+            (0x7551, Some("gfx1201")),
+            // Unknown, and not a gap in a range: no target, so the card is not checked.
+            (0x73a4, None), // Navi 21's USB controller
+            (0x731f, None), // RDNA 1, which no build targets
+            (0x74a1, None), // MI300X
+            (0xffff, None),
+        ] {
+            assert_eq!(amd_gfx_target_for_device_id(id), want, "{id:#06x}");
+        }
+    }
+
+    #[test]
+    fn windows_display_devices_give_amd_device_ids_by_bus() {
+        let out = [
+            r"AMD Radeon RX 9070 XT|PCI\VEN_1002&DEV_7550&SUBSYS_24161EAE&REV_C0\6&2BA1C4D7&0&00000019|PCI bus 3, device 0, function 0|17095983104",
+            r"AMD Radeon(TM) Graphics|PCI\VEN_1002&DEV_13C0&SUBSYS_D0001458&REV_C9\4&16012499&0&0041|PCI bus 19, device 0, function 0",
+            r"AMD Radeon RX 6950 XT|pci\ven_1002&dev_73a5&subsys_0e3a1002&rev_c0\6&1&0&0|PCI bus 45, device 0, function 0|",
+            r"Intel(R) Arc(TM) Pro B70 Graphics|PCI\VEN_8086&DEV_E223&SUBSYS_60251849&REV_00\6&81E8C03&0&00080009|PCI bus 4, device 0, function 0|34359738368",
+            r"AMD Radeon RX 7900 XTX|PCI\VEN_1002&DEV_744C&SUBSYS_0E3B1002&REV_C8\6&3&0&0|",
+        ]
+        .join("\n");
+        let ids = parse_windows_amd_device_ids(&out);
+        assert_eq!(ids.len(), 3, "{ids:?}");
+        assert_eq!(ids["0000:03:00.0"], 0x7550);
+        assert_eq!(ids["0000:13:00.0"], 0x13c0);
+        assert_eq!(ids["0000:2d:00.0"], 0x73a5);
+        assert_eq!(
+            amd_gfx_target_for_device_id(ids["0000:03:00.0"]),
+            Some("gfx1201")
+        );
+        assert_eq!(
+            amd_gfx_target_for_device_id(ids["0000:2d:00.0"]),
+            Some("gfx1030")
+        );
+    }
+
+    #[test]
+    fn gfx_target_comes_from_the_first_source_that_knows_it() {
+        use std::cell::RefCell;
+        let asked = RefCell::new(Vec::new());
+        let source = |name: &'static str, gfx: Option<&'static str>| {
+            let asked = &asked;
+            move |bus: &str| {
+                asked.borrow_mut().push((name, bus.to_string()));
+                gfx.map(str::to_string)
+            }
+        };
+        let (kfd, hip, pci) = (
+            source("kfd", Some("gfx1100")),
+            source("hip", Some("gfx1201")),
+            source("pci", Some("gfx1030")),
+        );
+        let (no_kfd, no_hip, no_pci) = (
+            source("kfd", None),
+            source("hip", None),
+            source("pci", None),
+        );
+        let bus = "0000:03:00.0";
+        let names = |asked: &RefCell<Vec<(&'static str, String)>>| -> Vec<&'static str> {
+            asked.borrow_mut().drain(..).map(|(n, _)| n).collect()
+        };
+
+        // KFD (Linux) wins, and nothing after it is asked.
+        let got = first_gfx_target(bus, &[("kfd", &kfd), ("hip", &hip), ("pci", &pci)]);
+        assert_eq!(got.as_deref(), Some("gfx1100"));
+        assert_eq!(names(&asked), ["kfd"]);
+        // No KFD (Windows): the HIP runtime's.
+        let got = first_gfx_target(bus, &[("kfd", &no_kfd), ("hip", &hip), ("pci", &pci)]);
+        assert_eq!(got.as_deref(), Some("gfx1201"));
+        assert_eq!(names(&asked), ["kfd", "hip"]);
+        // A worker that does not report its runtime's target: the PCI device id's.
+        let got = first_gfx_target(bus, &[("kfd", &no_kfd), ("hip", &no_hip), ("pci", &pci)]);
+        assert_eq!(got.as_deref(), Some("gfx1030"));
+        assert_eq!(names(&asked), ["kfd", "hip", "pci"]);
+        // None knows: unknown, which the spawn gate does not refuse.
+        let got = first_gfx_target(bus, &[("kfd", &no_kfd), ("hip", &no_hip), ("pci", &no_pci)]);
+        assert_eq!(got, None);
+        assert_eq!(names(&asked), ["kfd", "hip", "pci"]);
+        // Each is asked for the card's bus id as given.
+        first_gfx_target(bus, &[("kfd", &no_kfd)]);
+        assert_eq!(asked.borrow().as_slice(), [("kfd", bus.to_string())]);
+    }
+
+    #[test]
+    fn amd_gfx_target_without_kfd_or_discovery_is_unknown_off_windows() {
+        // This host's sources: on Linux the KFD topology, which a CI runner has no AMD GPU in;
+        // nothing reported a HIP target, and no PCI id is read off Windows.
+        if cfg!(windows) || Path::new("/sys/class/kfd/kfd/topology").exists() {
+            return;
+        }
+        assert_eq!(amd_gfx_target("0000:03:00.0"), None);
     }
 
     #[test]
@@ -2786,7 +3515,8 @@ mod tests {
     /// SP1's VRAM floor is a hard capability check, not a tunable risk — and the figure tracks which
     /// `sp1-gpu-server` is installed.
     ///
-    /// With the fork's server (built and installed 2026-10-05) the floor is 16 GB and BOTH cards here
+    /// With the fork's server as first built (2026-10-05) the floor was 16 GB (it is now more than
+    /// 11 GiB, see `min_vram_bytes_for_backend`) and BOTH cards here
     /// qualify. With the upstream binary the SDK downloads by default it is 24 GB and the 5080 is
     /// refused outright. The constant must match the installed server; see the doc on
     /// `min_vram_bytes_for_backend` for how to tell which one is in place.

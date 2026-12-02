@@ -49,6 +49,7 @@ use serde::{Deserialize, Serialize};
 ///   skew within one protocol version.
 ///   14 (W10-INT, never on main): the union of both lines, `power_state` and risc0 3.1 with main's
 ///   12 and 13. Main's own 14 (below) is a different wire; this beta number was retired at 17.
+///
 /// 14: witness-construction jobs (plan §15.3). `Prove` gained `witness` ([`WitnessProve`]): the input
 /// is `prefix ‖ W`, read by the worker from a file and checked against the bundle's length and
 /// `sha256(prefix ‖ W)` (a mismatch is the new [`ErrorKind::InputMismatch`]), executed once with its
@@ -79,7 +80,20 @@ use serde::{Deserialize, Serialize};
 /// selector of the risc0 it was proven with. Bincode is positional: a v16 worker's entry is one
 /// field short, and a beta worker of its v14 lacks every 14-16 field, so the handshake refuses both
 /// instead of a decoder failing mid-benchmark or mid-job.
-pub const PROTOCOL_VERSION: u32 = 17;
+/// 18: the two 17s together (the macOS beta merged with max/usability). The macOS beta's 17 is
+/// above. max/usability's 17: `Benchmark` gained `po2`, the segment size a risc0 worker proves the
+/// suite at: the card's own job size, so its rate describes the jobs it proves (a 12 GB card benchmarked at 20 spills
+/// into shared memory and records a rate several times too low). An SP1 worker applies the card's
+/// shard-size cap (`SP1_ELEMENT_THRESHOLD_CAP_ENV`) and reports sp1-gpu's own out-of-memory wordings
+/// as `ResourceExhausted`. And `WorkerResponse::ProveStage`, appended last: what part of a proof a
+/// worker is in, with its counts, from which the host works out how far the proof is (`Progress`
+/// still marks the start). A v16 worker would prove the suite at 20, run larger than the dispatcher
+/// plans for, and report no stages. Either 17 is a different wire from 18: the beta's lacks
+/// `Benchmark.po2` and `ProveStage`, max/usability's lacks `BenchmarkEntry.power_state`.
+/// 19: `Prove` gained `measured`, appended last ([`MeasuredRun`]): what this host's measurement of
+/// the job found, from which an SP1 worker proves without executing the guest again. A v18 frame is
+/// one field short.
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// The risc0-zkvm `major.minor` a risc0 worker must report (`HelloAck.sdk_version`, "risc0-zkvm
 /// X.Y.Z") for this host: the risc0 whose Groth16 verifier parameters give the host's seal selector.
@@ -233,7 +247,13 @@ pub enum WorkerCommand {
     /// Prove each of `programs`, in order, sending a `BenchmarkProgress` after each and then one
     /// `BenchmarkResult` with a row per program that proved. A program this worker has no guest for
     /// is skipped with a warning.
-    Benchmark { programs: Vec<BenchmarkProgramSpec> },
+    Benchmark {
+        programs: Vec<BenchmarkProgramSpec>,
+        /// The segment size (po2) to prove at: risc0 only, other backends ignore it. `None` =
+        /// [`RISC0_DEFAULT_JOB_PO2`]. Within [`RISC0_JOB_PO2_MIN`]..=[`RISC0_JOB_PO2_MAX`].
+        #[serde(default)]
+        po2: Option<u8>,
+    },
     /// Generate a proof for the given ELF and input data.
     Prove {
         request_id: u64,
@@ -257,6 +277,14 @@ pub enum WorkerCommand {
         /// only; the other workers refuse it. Appended last, as bincode is positional.
         #[serde(default)]
         witness: Option<WitnessProve>,
+        /// What this host's pre-claim measurement of the job found (protocol v19), when it measured
+        /// the job with its journal: `None` on every other path (a job recovered after a restart, the
+        /// benchmark and calibration paths). An SP1 worker then proves without executing the guest
+        /// again: the measurement ran the same ELF on the same input, capped and checked as that
+        /// execution would be, and the proof must commit its journal. The other workers ignore it.
+        /// Appended last, as bincode is positional.
+        #[serde(default)]
+        measured: Option<MeasuredRun>,
     },
     /// EXECUTE the guest without proving, to measure its true cycle count.
     ///
@@ -482,6 +510,61 @@ pub enum WorkerResponse {
         /// of two, plus each keccak request).
         cycles: u64,
     },
+    /// What part of a proof the worker is in, sent as it moves (protocol 16). Raw facts, not a
+    /// fraction: the host weighs each stage by what it knows of the job and the card (the job's
+    /// measured cycles over the card's benchmarked STARK rate, the card's measured wrap time).
+    /// Appended last (v17), after `JournalDiverged`, so every earlier variant keeps its bincode
+    /// index.
+    ProveStage {
+        request_id: u64,
+        report: StageReport,
+    },
+}
+
+/// A stage of a proof, in the order a proof goes through them (`WorkerResponse::ProveStage`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ProveStage {
+    /// SP1: starting the server's proof (the proving key for a new program, the first shards).
+    Setup,
+    /// risc0: executing the guest before proving it.
+    Execute,
+    /// The STARK: risc0 segments, SP1 core shards. Counted.
+    Prove,
+    /// After the STARK: risc0's lift/join and keccak proofs then the Groth16 wrap; SP1's shrink and
+    /// Groth16 wrap. Reports nothing until it ends.
+    Finish,
+}
+
+/// Where a proof is (`WorkerResponse::ProveStage`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageReport {
+    pub stage: ProveStage,
+    /// Units of the stage done (segments, shards); 0 for a stage that is not counted.
+    pub done: u32,
+    /// Units the stage has so far; 0 for a stage that is not counted.
+    pub total: u32,
+    /// Whether `total` is final. SP1 learns its shard count only once execution ends.
+    pub total_final: bool,
+}
+
+/// What a proof's progress callback receives from the dispatcher: that an attempt started on a
+/// card, and each stage report after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProveEvent {
+    /// An attempt started. A retry sends this again: its progress starts over.
+    Started,
+    /// The attempt's worker reported where it is.
+    Stage(StageReport),
+}
+
+/// What a pre-claim measurement found for a job's ELF and input (`WorkerCommand::Prove::measured`,
+/// protocol v19).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeasuredRun {
+    /// The public values the guest committed: the journal its proof must carry.
+    pub journal: Vec<u8>,
+    /// Its cycle count, the quantity `ProofResult.cycles` reports.
+    pub cycles: u64,
 }
 
 /// The input of a witness-construction job's proof (`WorkerCommand::Prove::witness`, protocol v14).
@@ -848,56 +931,455 @@ pub const CUDA_VRAM_AVAILABLE_BYTES_ENV: &str = "ZKMINER_CUDA_VRAM_AVAILABLE_BYT
 /// MiB, as `nvidia-smi` reports it.
 const MIB: u64 = 1024 * 1024;
 
-/// Measured `(element threshold, peak VRAM)` for SP1, largest first.
-///
-/// Measured with a 1,912,954,985-cycle `sha256-chain` proof through to a compact Groth16 seal on SP1
-/// circuit **v6.1.0**: 11,542 MiB of a 16,311 MiB RTX 5060 Ti at the 268M threshold, and 8,884–8,957
-/// MiB at 134M (the same 5060 Ti, and a 12,282 MiB RTX 4070). Recorded conservatively above every
-/// observation (200 ms sampling). The peak is flat across job size — it is the shard working set plus
-/// the fixed Groth16-wrap recursion, not shard count — and the wrap itself is on the CPU (gnark) here,
-/// so it costs host RAM, not VRAM.
-///
-/// v6.1.0 is markedly more memory-efficient than v6.0.0, where this same 134M proof peaked at 15,092
-/// MiB and 268M at 17,766 MiB. The consequence that matters: **134M now fits a 12 GiB card** (~9 GiB
-/// peak), so 12 GiB cards run the standard tier rather than needing a smaller one; and a 16 GiB card
-/// can now run 268M (11,542 MiB fits) where before it was held to 134M.
-///
-/// `402_653_184` — the fork's own default — is deliberately ABSENT. Nothing here has measured its peak
-/// VRAM, and this table is used to decide what will fit. Its omission makes a roomy card slightly
-/// conservative (it is capped to 268M rather than left at 402M) and never unsafe, which is the same
-/// trade `sp1_element_threshold_for_host_scale` already makes for host memory: only ever a value
-/// measured to complete a proof.
-const SP1_MEASURED_TIERS: &[(u64, u64)] =
-    &[(268_435_456, 12_000 * MIB), (134_217_728, 9_500 * MIB)];
+/// Which vendor's build of `sp1-gpu-server` proves for an SP1 worker: CUDA's (`sp1-gpu-server`, the
+/// SDK's default), ROCm's (`sp1-gpu-server-hip`) or Intel's (`sp1-gpu-server-sycl`). The same
+/// configuration asks different amounts of their cards — ROCm's device-memory arena takes the card's
+/// free memory less 2 GiB up front and grows from there, Intel's caching allocator holds what it has
+/// touched, CUDA's allocates as it goes — so each has its own measured tables
+/// ([`sp1_measured_configs`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Sp1Gpu {
+    Cuda,
+    Rocm,
+    Intel,
+}
 
-/// Headroom required on top of a measured peak before that configuration is considered to fit.
+impl Sp1Gpu {
+    /// From a slot's GPU tag (`"cuda"`, `"rocm"`, `"intel"`); anything else runs CUDA's server.
+    pub fn from_gpu_tag(tag: &str) -> Self {
+        match tag {
+            "rocm" => Self::Rocm,
+            "intel" => Self::Intel,
+            _ => Self::Cuda,
+        }
+    }
+
+    /// From `SP1_GPU_SERVER_NAME` as a worker inherits it: the dispatcher names the AMD and Intel
+    /// builds, and CUDA's is the SDK's default, with the variable unset.
+    pub fn from_server_name(name: Option<&str>) -> Self {
+        match name {
+            Some(n) if n.ends_with("-hip") => Self::Rocm,
+            Some(n) if n.ends_with("-sycl") => Self::Intel,
+            _ => Self::Cuda,
+        }
+    }
+}
+
+/// SP1's two device-memory savers, both read by `sp1-gpu-server` (`local_gpu_opts`): drop each
+/// shard's LDEs after the trace commit and re-encode them later (~6 GiB at a full shard), and recompute
+/// the first GKR layer rather than keep it (~2.8 GiB). `1`/`true` on, `0`/`false` off; unset, the
+/// server decides from the card's total ([`sp1_fork_lean_for_total_vram`]).
+pub const SP1_DROP_LDES_ENV: &str = "SP1_GPU_DROP_LDES";
+/// See [`SP1_DROP_LDES_ENV`].
+pub const SP1_RECOMPUTE_FIRST_LAYER_ENV: &str = "SP1_GPU_RECOMPUTE_FIRST_LAYER";
+
+/// One configuration of SP1's GPU prover, as far as its device memory goes: the shard element
+/// threshold (`SP1_GPU_ELEMENT_THRESHOLD`), and whether the server runs LEAN — both savers of
+/// [`SP1_DROP_LDES_ENV`] on.
+///
+/// The server turns the savers on by itself only on cards of 16 GiB or less, so a 24 GB-class card
+/// runs without them, and needs far more than the same threshold does on a 16 GB card: at 268M on an
+/// RTX 4090, 12.6 GiB free proved lean and 17.6 did not prove full (2026-11-24). Lean costs time — a
+/// little on CUDA, a third or more on ROCm (see the tables) — so a worker runs full where the card
+/// has room and steps down where it has not, rather than running lean always.
+///
+/// Ordered by what it asks of the card: a larger threshold above a smaller one, and at one threshold
+/// full above lean. A configuration that orders below another needs less VRAM in every measured table
+/// (`sp1_measured_configs`), and is slower or no faster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Sp1Config {
+    pub threshold: u64,
+    pub lean: bool,
+}
+
+impl Sp1Config {
+    pub const fn full(threshold: u64) -> Self {
+        Self {
+            threshold,
+            lean: false,
+        }
+    }
+
+    pub const fn lean(threshold: u64) -> Self {
+        Self {
+            threshold,
+            lean: true,
+        }
+    }
+}
+
+impl Ord for Sp1Config {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.threshold, !self.lean).cmp(&(other.threshold, !other.lean))
+    }
+}
+
+impl PartialOrd for Sp1Config {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl std::fmt::Display for Sp1Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.lean {
+            write!(f, "{} lean", self.threshold)
+        } else {
+            write!(f, "{}", self.threshold)
+        }
+    }
+}
+
+const SP1_402M: u64 = 402_653_184;
+const SP1_285M: u64 = 285_212_672;
+const SP1_268M: u64 = 268_435_456;
+const SP1_134M: u64 = 134_217_728;
+const SP1_67M: u64 = 67_108_864;
+
+/// One card class's measured configurations, largest first, each with the VRAM it needs free (less
+/// [`SP1_VRAM_MARGIN`]), and whether the worker sets the savers for the configuration it picks
+/// (`sets_savers`). Where it does not, the server runs them as it decides from the card's total, and
+/// the figures are bounds for either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sp1Table {
+    pub configs: &'static [(Sp1Config, u64)],
+    pub sets_savers: bool,
+}
+
+/// A CUDA card of 11 GB (more than 10 GiB, at most 11: `ceil(GiB) + 4 = 15`), which the server
+/// takes at 134,217,728 elements a shard, lean, since hemilabs/sp1 #26.
+///
+/// Measured 2026-11-26 on an 11,264 MiB RTX 2080 Ti under Windows, driving no display, with the SP1
+/// benchmark suite through to a Groth16 seal (every program verified, Groth16 on the CPU): 8,971 MiB
+/// at peak under `zkminer benchmark` (8,555 run by the worker alone), nothing moved off the card,
+/// 3.3M cycles/s. 268M took 11,377 MiB on a 12 GB card, more than such a card has.
+const SP1_CUDA_11GB: Sp1Table = Sp1Table {
+    configs: &[(Sp1Config::lean(SP1_134M), 8_971 * MIB)],
+    sets_savers: true,
+};
+
+/// A CUDA card of 12-16 GiB, where the server runs lean by itself.
+///
+/// Measured 2026-11-16 on a 12,282 MiB RTX 4070 under Windows, driving no display, with the SP1
+/// benchmark suite through to Groth16 seals (`nvidia-smi`'s figure, every program verified):
+/// 11,377 MiB at 268M (5.8M cycles/s), and 8,655 MiB at 134M (4.6M cycles/s), where the peak is the
+/// wrap's and the core STARK's was 8,399. The Groth16 proof itself ran on the CPU there; a 15-16 GiB
+/// CUDA card runs it on the GPU only when its own check finds the memory free beside the prover.
+///
+/// 268M fills a 12 GB card, and it needs to: with 1.5 GiB of the card taken by a test allocation
+/// first (standing in for a display), the same suite spilled into system memory and `sha256-chain`
+/// took 101 s instead of 33. So the figure is what the configuration needs, not what an allocator
+/// took because it was there.
+const SP1_CUDA_16GB: Sp1Table = Sp1Table {
+    configs: &[
+        (Sp1Config::lean(SP1_268M), 11_377 * MIB),
+        (Sp1Config::lean(SP1_134M), 8_655 * MIB),
+    ],
+    sets_savers: true,
+};
+
+/// A CUDA card of 17-26 GiB (`ceil(GiB) + 4 <= 30`: the 24 GB class), where the server runs without
+/// the savers by itself, and keeps no wrap or shrink proving key between proofs.
+///
+/// "Needed free" is what the card had free to the worker when the proof started, at the lowest figure
+/// a proof was seen to complete (the next step down, 1 GiB lower, failed where one is given), on
+/// hemilabs/sp1 d20bbb6 (v6.8.1, circuit v6.1.0) under Linux with a VRAM ballast beside it
+/// (2026-11-24). The proof is fibonacci(4,000,000), 13.4M cycles: it asked more of the card than a
+/// 1.7e9-cycle `sha256-chain` did, so the working set is the shard's, not the job's. `free` and not a
+/// peak, because a server's allocator takes what is free (ROCm's arena, Intel's cache) and a sampled
+/// peak then measures the card, not the need.
+///
+/// RTX 4090: 268M full proved at 19,048 MiB free (twice; and the 1.7e9-cycle proof at 20,072) and not
+/// at 18,024; 268M lean at 12,904 and not at 11,880; 134M full at 11,880; 134M lean at 9,832. In that
+/// order each needs less and is slower: a 425M-cycle proof took 76.1-85.1 s full at 268M, 82.8-84.1
+/// lean, 91.5 at 134M full.
+const SP1_CUDA_24GB: Sp1Table = Sp1Table {
+    configs: &[
+        (Sp1Config::full(SP1_268M), 19_048 * MIB),
+        (Sp1Config::lean(SP1_268M), 12_904 * MIB),
+        (Sp1Config::full(SP1_134M), 11_880 * MIB),
+        (Sp1Config::lean(SP1_134M), 9_832 * MIB),
+    ],
+    sets_savers: true,
+};
+
+/// A CUDA card of 27 GiB or more (`ceil(GiB) + 4 > 30`), whose server also keeps a separate recursion
+/// stream, and the wrap and shrink keys between proofs.
+///
+/// Measured 2026-11-17 on a 32,607 MiB RTX 5090 under Windows with the pinned server (circuit
+/// v6.1.0) and the SP1 benchmark suite through to Groth16 seals, every program verified:
+/// 22,944 MiB at 268M and 17,041 MiB at 134M (`nvidia-smi`'s figure less the 1.7 GiB the card
+/// held before the worker started). The server reaches that level on the first large proof and
+/// holds it in its memory pool for the rest of the process, so it is also what nothing else on the
+/// card can use. Nothing has measured such a card lean.
+const SP1_CUDA_32GB: Sp1Table = Sp1Table {
+    configs: &[
+        (Sp1Config::full(SP1_268M), 22_944 * MIB),
+        (Sp1Config::full(SP1_134M), 17_041 * MIB),
+    ],
+    sets_savers: true,
+};
+
+/// As [`SP1_CUDA_24GB`], on an RX 7900 XTX (ROCm 7.1, the arena on): 285M full (the server's own tier
+/// for the class) proved at 19,185 MiB free and not at 18,673; 268M full at 18,161 and not at 17,137
+/// (the arena, 15,136 MiB plus what it could grow, full); 134M full at 12,017 (growing its arena three
+/// times); 134M lean at 9,969. 285M is the faster on this card: a 1.7e9-cycle sha256-chain proof took
+/// 246 and 260 s there against 257 and 264 s at 268M, and the SP1 benchmark ran 4.7% faster at it. (On
+/// the 4090 285M was the slower, 186-192 s against 181-182, needing as much as 268M: not in its table.)
+///
+/// 268M lean is left out: there it proved at 14,065 and not at 13,041 — MORE than 134M full needs — and
+/// slower too. The savers cost ROCm far more than CUDA: the 425M-cycle proof took 110-121 s at 268M
+/// full, 136 s at 134M full and 160-173 s at 268M lean.
+const SP1_ROCM_24GB: Sp1Table = Sp1Table {
+    configs: &[
+        (Sp1Config::full(SP1_285M), 19_185 * MIB),
+        (Sp1Config::full(SP1_268M), 18_161 * MIB),
+        (Sp1Config::full(SP1_134M), 12_017 * MIB),
+        (Sp1Config::lean(SP1_134M), 9_969 * MIB),
+    ],
+    sets_savers: true,
+};
+
+/// As [`SP1_CUDA_24GB`], on a 32 GB Arc Pro B70 (Level Zero; an Intel server keeps no separate
+/// recursion stream). Each configuration proved at every free figure tried, down to 7,832 MiB, the
+/// lowest (2026-11-26: 402M full and 268M full at 7,832, 8,856, 9,880 MiB and more; the 425M-cycle job
+/// below at 402M with 9,880 free; 134M lean at 7,832): the server works in what it is given, so no
+/// figure separates them. Each is listed at a figure it proved at, larger configurations higher, as
+/// the table's order needs; a figure only matters with another program holding 20 GB of the card.
+/// (134M full proved at 9,880 too, and is left out.)
+///
+/// 402M, the server's own tier on a card above 30 GiB, is the faster: a 425M-cycle sha256-chain proof
+/// took 104.5-105.8 s there (four runs) against 113.6-114.8 s at 268M, alternating (2026-11-26), 8.9%
+/// more throughput. It costs ~2 GiB more host memory a proof, which the worker's measured host peak
+/// carries.
+const SP1_INTEL_32GB: Sp1Table = Sp1Table {
+    configs: &[
+        (Sp1Config::full(SP1_402M), 11_928 * MIB),
+        (Sp1Config::full(SP1_268M), 9_880 * MIB),
+        (Sp1Config::lean(SP1_134M), 7_832 * MIB),
+    ],
+    sets_savers: true,
+};
+
+/// A 16 GB AMD card under Windows (`ceil(GiB) + 4 <= 20`), where the server runs its savers by itself
+/// and its device allocator refuses a block past the process's video memory budget (hemilabs/sp1
+/// d88e277a1c) rather than letting Windows place it in shared system memory. "Free" is as the miner
+/// reads such a card (`read_windows_card_occupancy`): its dedicated memory as the driver gives it
+/// (15,977 MiB on an RX 9070 XT) less what the adapter has in use. Measured on a 9070 XT driving no
+/// display, with a VRAM ballast beside it (2026-11-27): 134M lean proved at 15,491 MiB free and 15,684,
+/// and was refused at 15,235 (a proof at 14,978 ran out part-way); 67M lean proved at 14,209 and
+/// 14,722, and was refused at 13,696. With nothing else on the card 134M is the faster, sha256-chain
+/// 3.64-3.77M cycles/s against 2.17-2.23M at 67M.
+///
+/// 134M is listed at 15,361 MiB, inside that and 100 MiB under what an idle card (15,973 MiB free)
+/// leaves beside [`SP1_VRAM_MARGIN`], so an idle card starts at 134M; one another program holds more
+/// than a little of starts at 67M (and keeps the shared-card growth margin), and one it holds more
+/// than about 1.2 GiB of gets no SP1. Where the card cannot be read the worker takes its total (HIP's
+/// 16,304 MiB) as free, and starts at 134M too. A 134M proof that runs out is retried at 67M, and the
+/// card goes back up once it has room again (`WorkerPool::regrow_sp1_slots`).
+///
+/// Before that allocator change a squeezed card did not run out: with 2-4 GiB held by another
+/// program a 134M proof ran 1.3-2.7x slower, nothing reported.
+const SP1_ROCM_WINDOWS_16GB: Sp1Table = Sp1Table {
+    configs: &[
+        (Sp1Config::lean(SP1_134M), 15_361 * MIB),
+        (Sp1Config::lean(SP1_67M), 14_209 * MIB),
+    ],
+    sets_savers: true,
+};
+
+/// Any other card — an AMD card outside the 24 GB class, an Intel one under 27 GiB, a card whose total
+/// is not given — and a CUDA card whose savers the operator set where its own table has none of their
+/// kind. The worker leaves the savers to the server there, and these bounds hold for either.
+///
+/// These are the CUDA figures of the v6.0.0 server (17,766 MiB of a 4090 at 268M, 15,092 MiB of a
+/// 5080 at 134M), kept as they were: nothing has measured the pinned server on these cards. A HIP
+/// server picks a smaller tier on a 16 GB card when Windows grants it too little, and a SYCL server's
+/// caching allocator fills the card whatever the tier, so neither peaks where a CUDA one does. Held to
+/// a 24 GB card's figures they would lose SP1 on every 16 GB card (an RX 9070 XT, an Arc A770), which
+/// prove it here.
+const SP1_OTHER_SERVER: Sp1Table = Sp1Table {
+    configs: &[
+        (Sp1Config::full(SP1_268M), 17_766 * MIB),
+        (Sp1Config::full(SP1_134M), 15_092 * MIB),
+    ],
+    sets_savers: false,
+};
+
+/// The largest card total `sp1-gpu-server` refuses: it panics at start-up ("Unsupported GPU memory")
+/// when `ceil(total GiB) + 4 < 15`, so on any card of 10 GiB or less (hemilabs/sp1 #26 took 11 GB
+/// cards in).
+const SP1_UNSUPPORTED_CARD_MAX_TOTAL: u64 = 10 * 1024 * MIB;
+
+/// `gpu`'s measured configurations on a card of `total` bytes, largest first: none for a card the
+/// server refuses, [`SP1_OTHER_SERVER`] for a class nothing has measured or a card whose total is not
+/// given, and that too when the operator set the savers (`lean`) and the class's table has none of
+/// that kind. Card classes are the server's own (`local_gpu_opts`, `ceil(total GiB) + 4`): 20 or less,
+/// 30 or less, above.
+pub fn sp1_measured_configs(gpu: Sp1Gpu, total: Option<u64>, lean: Option<bool>) -> Sp1Table {
+    let Some(total) = total else {
+        return SP1_OTHER_SERVER;
+    };
+    if total <= SP1_UNSUPPORTED_CARD_MAX_TOTAL {
+        return Sp1Table {
+            configs: &[],
+            sets_savers: false,
+        };
+    }
+    let table = match (gpu, sp1_fork_gpu_memory_gb(total)) {
+        (Sp1Gpu::Cuda, ..=15) => SP1_CUDA_11GB,
+        (Sp1Gpu::Cuda, ..=20) => SP1_CUDA_16GB,
+        (Sp1Gpu::Cuda, ..=30) => SP1_CUDA_24GB,
+        (Sp1Gpu::Cuda, _) => SP1_CUDA_32GB,
+        (Sp1Gpu::Rocm, 16..=20) if cfg!(windows) => SP1_ROCM_WINDOWS_16GB,
+        (Sp1Gpu::Rocm, 21..=30) => SP1_ROCM_24GB,
+        (Sp1Gpu::Intel, 31..) => SP1_INTEL_32GB,
+        _ => SP1_OTHER_SERVER,
+    };
+    match lean {
+        Some(l) if !table.configs.iter().any(|(c, _)| c.lean == l) => SP1_OTHER_SERVER,
+        _ => table,
+    }
+}
+
+/// Whether the environment `get` reads switches off a memory saver `sp1-gpu-server` runs on a card
+/// of 16 GiB or less: dropping the LDEs (`SP1_GPU_DROP_LDES`, ~6 GiB at a 100K shard) or recomputing
+/// the first GKR layer (`SP1_GPU_RECOMPUTE_FIRST_LAYER`, ~2.8 GiB). The server reads both from the
+/// environment it inherits, and turns a saver off on "0" or "false".
+pub fn sp1_small_card_savers_off(get: impl Fn(&str) -> Option<String>) -> bool {
+    [SP1_DROP_LDES_ENV, SP1_RECOMPUTE_FIRST_LAYER_ENV]
+        .iter()
+        .any(|var| matches!(get(var).as_deref(), Some("0" | "false")))
+}
+
+/// Whether `sp1-gpu-server` runs its small-card memory savers by default on a card of `total` bytes:
+/// on one it accepts of 16 GiB or less (`ceil(GiB) + 4 <= 20`). Larger cards run without them.
+pub fn sp1_savers_are_the_default(total: u64) -> bool {
+    total > SP1_UNSUPPORTED_CARD_MAX_TOTAL && sp1_fork_gpu_memory_gb(total) <= 20
+}
+
+/// The operator's own setting of SP1's savers, from the environment a worker gets (`var` reads it),
+/// for `gpu`'s server on a card of `total` bytes: `None` when neither is set and the worker chooses;
+/// otherwise whether the server then runs lean, both savers on. Read as `local_gpu_opts` reads them:
+/// "1"/"true" on, "0"/"false" off, any other value as unset; a saver left unset runs as the server's
+/// default for the card (on a card of 16 GiB or less; Intel drops its LDEs only at 12 GiB or less),
+/// so `SP1_GPU_DROP_LDES=1` alone leaves a 16 GB card fully lean. Half lean, which no table measures,
+/// counts as full: the larger need. An unknown `total` takes an unset saver as off, for the same
+/// reason.
+pub fn sp1_operator_lean(
+    var: impl Fn(&str) -> Option<String>,
+    gpu: Sp1Gpu,
+    total: Option<u64>,
+) -> Option<bool> {
+    let set = |name: &str| match var(name)?.as_str() {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    };
+    let (drop_ldes, recompute) = (set(SP1_DROP_LDES_ENV), set(SP1_RECOMPUTE_FIRST_LAYER_ENV));
+    if drop_ldes.is_none() && recompute.is_none() {
+        return None;
+    }
+    let gpu_memory_gb = total.map(sp1_fork_gpu_memory_gb);
+    let drop_by_default = gpu_memory_gb.is_some_and(|gb| match gpu {
+        Sp1Gpu::Cuda | Sp1Gpu::Rocm => gb <= 20,
+        Sp1Gpu::Intel => gb <= 16,
+    });
+    let recompute_by_default = gpu_memory_gb.is_some_and(|gb| gb <= 20);
+    Some(drop_ldes.unwrap_or(drop_by_default) && recompute.unwrap_or(recompute_by_default))
+}
+
+/// Whether `sp1-gpu-server` runs lean (both savers on) by itself on a card of `total` bytes, as
+/// `local_gpu_opts` decides when neither saver is set: on CUDA and ROCm cards of 16 GiB or less; on
+/// Intel, where it keeps the LDEs of a 16 GB card, only on cards of 12 GiB or less.
+pub fn sp1_fork_lean_for_total_vram(gpu: Sp1Gpu, total: u64) -> bool {
+    let gpu_memory_gb = sp1_fork_gpu_memory_gb(total);
+    match gpu {
+        Sp1Gpu::Cuda | Sp1Gpu::Rocm => gpu_memory_gb <= 20,
+        Sp1Gpu::Intel => gpu_memory_gb <= 16,
+    }
+}
+
+fn sp1_fork_gpu_memory_gb(total: u64) -> u64 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    total.div_ceil(GIB) + 4
+}
+
+/// Headroom required on top of a measured figure before that configuration is considered to fit.
 ///
 /// A CUDA context alone costs ~400 MiB here (measured: a process allocating 2,048 MiB showed as 2,444
-/// MiB), and the peaks above come from one program — another workload of the same shard shape can sit
-/// a little above them.
+/// MiB), and the figures above come from one program on one card each — another workload of the same
+/// shard shape can sit a little above them.
 const SP1_VRAM_MARGIN: u64 = 512 * MIB;
 
-/// The SP1 shard element threshold for a card with `available` bytes of VRAM free to us, or `None`
-/// when that is below what even the smallest measured configuration needs.
+/// The configuration an SP1 worker on `gpu`'s server runs with `available` bytes of VRAM free to it on
+/// a card of `total` bytes, or `None` when that is below what even the smallest measured
+/// configuration needs there (or the server refuses the card): the largest measured one that fits
+/// with margin, among those at or below `threshold_cap` (the host's own cap,
+/// `sp1_element_threshold_for_host_scale`, the card's recorded cap and the server's own tier, the
+/// smallest: see [`sp1_worker_sizing`]) and, when the operator fixed the savers (`lean`), of that
+/// kind. Where the worker leaves the savers to the server (`Sp1Table::sets_savers`), as the server
+/// decides them.
 ///
 /// Why not SP1's own tier arithmetic, which is what this first did: `local_gpu_opts` computes
-/// `gpu_memory_gb = ceil(total / 1 GiB) + 4` and takes the larger tier above 20. That formula carries
-/// 4 GiB of implicit slack that only holds for a card whose capacity it is given. Fed an AVAILABLE
-/// figure it selects the 268M tier from 16.4 GiB upward, while that tier's measured peak is 17.4 GiB —
-/// so between roughly 16.4 and 17.8 GiB free it would choose a configuration that does not fit and
-/// fail part-way through a claimed job. The same latent gap exists in the fork for a real 17 GiB card;
-/// it has never shown because the cards that exist are 16 and 24.
-///
-/// So: pick the largest configuration whose MEASURED peak fits, with margin. The result is only ever
-/// used to LOWER the threshold, via `SP1_GPU_ELEMENT_THRESHOLD`, which the fork treats as a cap on its
-/// own tier choice. That direction matters for soundness as well as memory: the shape allow-list is
-/// enumerated against the compile-time `PADDED_ELEMENT_THRESHOLD`, so a threshold below the constant
-/// yields shapes the circuit already accepts while one above it does not.
-pub fn sp1_element_threshold_for_available_vram(available: u64) -> Option<u64> {
-    SP1_MEASURED_TIERS
+/// `gpu_memory_gb = ceil(total / 1 GiB) + 4` from the card's TOTAL, and a card it shares with a
+/// display or another prover then commits to a tier that does not fit and fails (or spills) part-way
+/// through a claimed job. So: pick the largest configuration MEASURED to fit what is free. The
+/// threshold is only ever used to LOWER the server's, via `SP1_GPU_ELEMENT_THRESHOLD`, which the fork
+/// treats as a cap on its own tier choice. That direction matters for soundness as well as memory: the
+/// shape allow-list is enumerated against the compile-time `PADDED_ELEMENT_THRESHOLD`, so a threshold
+/// below the constant yields shapes the circuit already accepts while one above it does not.
+pub fn sp1_config_for_available_vram(
+    gpu: Sp1Gpu,
+    total: Option<u64>,
+    available: u64,
+    threshold_cap: Option<u64>,
+    lean: Option<bool>,
+) -> Option<Sp1Config> {
+    sp1_candidate_configs(gpu, total, threshold_cap, lean)
+        .find(|(_, need)| need.saturating_add(SP1_VRAM_MARGIN) <= available)
+        .map(|(config, _)| config)
+}
+
+/// The configurations a worker may choose on `gpu`'s card of `total` bytes under `threshold_cap` and
+/// `lean` (see [`sp1_config_for_available_vram`]), largest first, as its server will run them. All of
+/// them when the cap is below every measured threshold: the smallest then still stands, as it does
+/// for host memory.
+fn sp1_candidate_configs(
+    gpu: Sp1Gpu,
+    total: Option<u64>,
+    threshold_cap: Option<u64>,
+    lean: Option<bool>,
+) -> impl Iterator<Item = (Sp1Config, u64)> {
+    let table = sp1_measured_configs(gpu, total, lean);
+    let of_kind = move |c: &Sp1Config| !table.sets_savers || lean.is_none_or(|l| c.lean == l);
+    let under_cap = move |c: &Sp1Config| threshold_cap.is_none_or(|h| c.threshold <= h);
+    let any_under_cap = table
+        .configs
         .iter()
-        .find(|(_, peak)| peak.saturating_add(SP1_VRAM_MARGIN) <= available)
-        .map(|(threshold, _)| *threshold)
+        .any(|(c, _)| of_kind(c) && under_cap(c));
+    // The savers as the server runs them where the worker leaves them: the operator's, or its own.
+    let servers_own =
+        lean.unwrap_or_else(|| total.is_some_and(|t| sp1_fork_lean_for_total_vram(gpu, t)));
+    table
+        .configs
+        .iter()
+        .copied()
+        .filter(move |(c, _)| of_kind(c) && (!any_under_cap || under_cap(c)))
+        .map(move |(c, need)| {
+            let lean = if table.sets_savers {
+                c.lean
+            } else {
+                servers_own
+            };
+            (
+                Sp1Config {
+                    threshold: c.threshold,
+                    lean,
+                },
+                need,
+            )
+        })
 }
 
 /// The variable through which SP1's element threshold is set. An operator who sets it by hand
@@ -905,6 +1387,78 @@ pub fn sp1_element_threshold_for_available_vram(available: u64) -> Option<u64> {
 /// size room for the operator's value rather than for one it computed. The server's own tier from the
 /// card's total (`sp1_fork_threshold_for_total_vram`) still caps it.
 pub const SP1_ELEMENT_THRESHOLD_ENV: &str = "SP1_GPU_ELEMENT_THRESHOLD";
+
+/// The largest element threshold an SP1 worker may run at on its card, set by the dispatcher for a
+/// card whose SP1 proof once ran out of GPU memory (`zkminer_prover::sp1_shard_caps`). The worker
+/// takes the smaller of it and its own bounds; an operator's [`SP1_ELEMENT_THRESHOLD_ENV`] still
+/// wins.
+pub const SP1_ELEMENT_THRESHOLD_CAP_ENV: &str = "ZKMINER_SP1_ELEMENT_THRESHOLD_CAP";
+
+/// The measured threshold one below `ran_at` (`None`: nothing bounded it, so the server's own) on
+/// `gpu`'s card of `total` bytes: what an SP1 worker that ran out of GPU memory at `ran_at` is lowered
+/// to. `None` when it already ran at the smallest measured threshold. A threshold, not a configuration:
+/// the card's cap bounds the threshold, and the worker then picks the savers for what is free beside
+/// it (`sp1_config_for_available_vram`).
+pub fn sp1_tier_below(ran_at: Option<u64>, gpu: Sp1Gpu, total: Option<u64>) -> Option<u64> {
+    // The server's own tier, which a table may measure itself (the B70's 402M): the step is below it.
+    let ran_at = ran_at.unwrap_or_else(|| {
+        total.map_or(
+            SP1_FORK_DEFAULT_THRESHOLD,
+            sp1_fork_threshold_for_total_vram,
+        )
+    });
+    sp1_measured_configs(gpu, total, None)
+        .configs
+        .iter()
+        .map(|(c, _)| c.threshold)
+        .find(|threshold| *threshold < ran_at)
+}
+
+/// A card's recorded cap as the worker and the dispatcher apply it: never below the smallest
+/// measured tier, which is all the dispatcher ever records (a hand-edited 0 would hand the server a
+/// shard size nothing has measured).
+pub fn sp1_card_cap(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|cap| cap.max(sp1_smallest_measured_threshold()))
+}
+
+/// SP1's proving rate one tier down, relative to the tier above: 4.6M c/s at 134M against 5.8M at
+/// 268M on the RTX 4070 (the suite's STARK rates).
+pub const SP1_TIER_STEP_RATE_FACTOR: f64 = 0.79;
+
+/// The factor to plan an SP1 card capped at `cap` with, when its benchmark ran before the cap: one
+/// [`SP1_TIER_STEP_RATE_FACTOR`] per halving between the largest measured threshold the uncapped worker
+/// could have run at on `gpu`'s card of `total` bytes (up to the server's own tier; `None`: the fork's
+/// default) and the largest it runs at under `cap`. So one per tier lost where the tiers halve, and a
+/// share of one for a smaller step: 285M to 268M on the XTX, about 3% measured, is planned 2%.
+pub fn sp1_rate_factor_for_cap(cap: u64, gpu: Sp1Gpu, total: Option<u64>) -> f64 {
+    // The worker is sized from its free VRAM (every GPU slot is told it), so it never ran above the
+    // largest measured threshold, nor above the server's own.
+    let server = total.map_or(
+        SP1_FORK_DEFAULT_THRESHOLD,
+        sp1_fork_threshold_for_total_vram,
+    );
+    let mut thresholds: Vec<u64> = sp1_measured_configs(gpu, total, None)
+        .configs
+        .iter()
+        .map(|(c, _)| c.threshold)
+        .collect();
+    thresholds.dedup();
+    let Some(ceiling) = thresholds.first().map(|t| (*t).min(server)) else {
+        return 1.0;
+    };
+    let at = thresholds
+        .iter()
+        .copied()
+        .filter(|t| *t <= cap)
+        .max()
+        .unwrap_or(cap)
+        .min(ceiling);
+    if at >= ceiling {
+        return 1.0;
+    }
+    SP1_TIER_STEP_RATE_FACTOR.powf((ceiling as f64 / at as f64).log2())
+}
 
 /// Set to disable the SP1 worker's host-memory tuning, for bisecting a proving failure against stock
 /// SDK behaviour.
@@ -1174,6 +1728,31 @@ fn parse_switch(raw: &str) -> Option<bool> {
     }
 }
 
+/// The SP1 worker's argument to install the `sp1-gpu-server` shipped beside it and exit (0 when it
+/// is installed or there is nothing to install), speaking no IPC and starting no GPU. The Windows
+/// miner runs it before the worker's first Low-integrity start, which cannot write `~/.sp1/bin`.
+pub const INSTALL_BUNDLED_SERVER_ARG: &str = "--install-bundled-server";
+
+/// The risc0 and SP1 workers' argument to install what their warm-up downloads or builds in the
+/// user's profile (risc0's `risc0-groth16` component in `~/.risc0`; SP1's server, its Groth16
+/// circuit artifacts in `~/.sp1/circuits` and the stripped circuit) and exit, with no GPU and no
+/// guest. It answers on stdout as a `Warmup` does: `SetupProgress` frames, then `WarmupDone` or
+/// `Error`, all with request id 0. The Windows miner runs it, at its own integrity, before the
+/// warm-up of a worker at Low integrity, which cannot write there (and must not: what a Low process
+/// could write there, every worker would read).
+pub const INSTALL_ARTIFACTS_ARG: &str = "--install-artifacts";
+
+/// Set to `1` in the environment of a worker the Windows miner starts at Low integrity: its warm-up
+/// then installs nothing in the user's profile (the miner did, `INSTALL_ARTIFACTS_ARG`) and says so
+/// when something is missing there, rather than failing on a write it may not make.
+pub const LOW_INTEGRITY_WORKER_ENV: &str = "ZKMINER_LOW_INTEGRITY_WORKER";
+
+/// Whether this process is a worker the Windows miner started at Low integrity
+/// ([`LOW_INTEGRITY_WORKER_ENV`]).
+pub fn is_low_integrity_worker() -> bool {
+    std::env::var(LOW_INTEGRITY_WORKER_ENV).is_ok_and(|v| v == "1")
+}
+
 /// Host budget the STOCK SP1 defaults are assumed to need.
 ///
 /// A lower bound turned into a working figure. The defaults were measured dying at 25.0 GiB against
@@ -1240,83 +1819,151 @@ pub fn sp1_element_threshold_for_host_scale(scale: f64) -> Option<u64> {
         .or_else(|| SP1_HOST_MEASURED_THRESHOLDS.last().copied())
 }
 
-/// The element threshold an SP1 worker caps itself to, from the two independent bounds — the HOST's
-/// budget via `scale`, and the CARD's free VRAM — the smaller winning. `None` when neither bounds it.
+/// The configuration an SP1 worker sets for itself (`SP1_GPU_ELEMENT_THRESHOLD`, and the savers of
+/// [`SP1_DROP_LDES_ENV`] unless the operator set them), from the independent bounds — the HOST's
+/// budget, and the card's recorded cap, as the threshold they allow (`threshold_cap`:
+/// [`sp1_element_threshold_for_host_scale`], [`sp1_card_cap`]), and the CARD's free VRAM — or `None`
+/// when none bounds it. `lean` is the operator's own setting of the savers ([`sp1_operator_lean`]).
+/// The result is the threshold, and the savers when the worker sets them (`None`: the server's).
 ///
-/// A free-VRAM figure below every measured tier still bounds it, to the SMALLEST tier. It used to
-/// bound nothing, which handed the choice back to the fork's own rule — the LARGEST configuration on a
-/// 24 GB card, 402,653,184, for exactly the card with the least room. Nothing measured fits there, but
-/// the smallest configuration is the one most likely to; and the dispatcher — which refuses such a card
-/// unless the operator lowered or disabled its floor — then predicts the same tier it would run at.
+/// Only among configurations the server will run as set: none above its own tier from the card's
+/// `total` ([`sp1_fork_threshold_for_total_vram`]).
 ///
-/// This is only the worker's half. The server takes the minimum of this and its own tier from the
-/// card's TOTAL (`sp1_fork_threshold_for_total_vram`), so the threshold actually used is that minimum.
-/// Ignores the operator's `SP1_ELEMENT_THRESHOLD_ENV`, which callers check first: when it is set the
-/// worker applies none of this.
-pub fn sp1_element_threshold_cap(scale: f64, available_vram: Option<u64>) -> Option<u64> {
-    let from_host = sp1_element_threshold_for_host_scale(scale);
-    let from_vram = available_vram.map(|a| {
-        sp1_element_threshold_for_available_vram(a).unwrap_or_else(sp1_smallest_measured_threshold)
-    });
-    [from_host, from_vram].into_iter().flatten().min()
+/// Without a VRAM figure only the caps bound it, and the savers are left to the server. A free-VRAM
+/// figure below every measured configuration still bounds it, to the SMALLEST. It used to bound
+/// nothing, which handed the choice back to the fork's own rule — the LARGEST configuration on a 24 GB
+/// card, for exactly the card with the least room. Nothing measured fits there, but the smallest
+/// configuration is the one most likely to; and the dispatcher — which refuses such a card unless
+/// the operator lowered or disabled its floor — then predicts the same configuration it would run at.
+///
+/// This is only the worker's half; see [`sp1_server_config`] for what the server then runs. Ignores
+/// the operator's `SP1_ELEMENT_THRESHOLD_ENV`, which callers check first: when it is set the worker
+/// applies none of this.
+pub fn sp1_worker_sizing(
+    gpu: Sp1Gpu,
+    total: Option<u64>,
+    threshold_cap: Option<u64>,
+    available_vram: Option<u64>,
+    lean: Option<bool>,
+) -> Option<(u64, Option<bool>)> {
+    let Some(available) = available_vram else {
+        return threshold_cap.map(|t| (t, None));
+    };
+    let own = total.map(sp1_fork_threshold_for_total_vram);
+    let cap = [threshold_cap, own].into_iter().flatten().min();
+    let config = sp1_config_for_available_vram(gpu, total, available, cap, lean)
+        .unwrap_or_else(|| sp1_smallest_measured_config(gpu, total, cap, lean));
+    let threshold = threshold_cap.map_or(config.threshold, |h| h.min(config.threshold));
+    let sets = sp1_measured_configs(gpu, total, lean).sets_savers && lean.is_none();
+    Some((threshold, sets.then_some(config.lean)))
 }
 
-/// The smallest SP1 element threshold with a measured VRAM peak.
-pub fn sp1_smallest_measured_threshold() -> u64 {
-    SP1_MEASURED_TIERS
+/// The smallest of the configurations a worker may choose on `gpu`'s card of `total` bytes under
+/// `threshold_cap` and `lean` (see [`sp1_config_for_available_vram`]).
+pub fn sp1_smallest_measured_config(
+    gpu: Sp1Gpu,
+    total: Option<u64>,
+    threshold_cap: Option<u64>,
+    lean: Option<bool>,
+) -> Sp1Config {
+    sp1_candidate_configs(gpu, total, threshold_cap, lean)
         .last()
-        .map(|(t, _)| *t)
-        .unwrap_or(SP1_FORK_DEFAULT_THRESHOLD)
+        .map(|(c, _)| c)
+        .unwrap_or(Sp1Config::lean(SP1_134M))
+}
+
+/// The smallest SP1 element threshold with a measured VRAM figure in any table: 67M, which only a
+/// 16 GB AMD card under Windows steps down to ([`SP1_ROCM_WINDOWS_16GB`]); 134M in every other.
+pub fn sp1_smallest_measured_threshold() -> u64 {
+    SP1_67M
 }
 
 /// The element threshold `sp1-gpu-server` picks for itself from the card's TOTAL VRAM, before any cap.
 ///
-/// Mirrors `local_gpu_opts` in the fork (`sp1-gpu/crates/prover_components/src/builder.rs`): it computes
-/// `gpu_memory_gb = ceil(total / 1 GiB) + 4`, takes `ELEMENT_THRESHOLD - (1 << 28)` = 134,217,728 when
-/// that is at most 20 and the full `ELEMENT_THRESHOLD` = 402,653,184 above it, and then uses the
-/// minimum of that and `SP1_GPU_ELEMENT_THRESHOLD` if the variable parses. So the 16,303 MiB RTX 5080
-/// (16 + 4 = 20) runs at most 134M whatever it is told, and the 24,564 MiB RTX 4090 (24 + 4 = 28) at
-/// most 402M.
+/// Mirrors `local_gpu_opts` in the pinned server (`sp1-gpu/crates/prover_components/src/builder.rs`):
+/// it computes `gpu_memory_gb = ceil(total / 1 GiB) + 4`; at most 15 (an 11 GB card) it takes
+/// 134,217,728; at most 20 (a card of 16 GiB or less) a CUDA
+/// server takes 268,435,456 (`1 << 28`), above that 285,212,672 up to 30 and the full
+/// `ELEMENT_THRESHOLD` = 402,653,184 above 30 or with `FULL_SIZE_SHARDS`, and then it uses the minimum
+/// of that and `SP1_GPU_ELEMENT_THRESHOLD` if the variable parses.
 ///
-/// The dispatcher needs it to predict a worker's tier exactly: without it, an operator's 268M on a
-/// 5080 read as needing 18,278 MiB — more than the card has — so the gate never made room for a
-/// worker that actually runs at 134M and needs 15,604.
+/// Returned as an UPPER bound where the server's choice is not knowable from here, which keeps every
+/// prediction on the safe side (`tier_at` takes the minimum, so a higher figure here can only make
+/// the predicted tier, and so the room made for it, the larger): 402,653,184 above 16 GiB, whatever
+/// `FULL_SIZE_SHARDS` says, and 268,435,456 at or below 16 GiB on every backend — a HIP server there
+/// may choose `1 << 26` or 134,217,728 instead, depending on its arena and the video memory budget,
+/// and a SYCL one 134,217,728.
+///
+/// The dispatcher needs it to predict a worker's tier exactly where it matters: an operator's
+/// 402,653,184 on a 16 GB card runs at 268,435,456 and needs that tier's room, not an unmeasured one.
 pub fn sp1_fork_threshold_for_total_vram(total: u64) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     let gpu_memory_gb = total.div_ceil(GIB) + 4;
-    if gpu_memory_gb <= 20 {
-        SP1_FORK_DEFAULT_THRESHOLD - (1 << 28)
+    if gpu_memory_gb <= 15 {
+        134_217_728
+    } else if gpu_memory_gb <= 20 {
+        1 << 28
     } else {
         SP1_FORK_DEFAULT_THRESHOLD
     }
 }
 
-/// How much VRAM an SP1 worker sized at `threshold` needs free on its card: that configuration's
-/// measured peak plus [`SP1_VRAM_MARGIN`]. `None` for a threshold this table has not measured.
-///
-/// The inverse of [`sp1_element_threshold_for_available_vram`], from the same table, so the two cannot
-/// disagree: `sp1_element_threshold_for_available_vram(sp1_vram_required_for_threshold(t))` is `t`.
-/// The dispatcher uses it to decide how much room an SP1 proof needs made for it on a card our other
-/// workers share.
-pub fn sp1_vram_required_for_threshold(threshold: u64) -> Option<u64> {
-    SP1_MEASURED_TIERS
-        .iter()
-        .find(|(t, _)| *t == threshold)
-        .map(|(_, peak)| peak.saturating_add(SP1_VRAM_MARGIN))
+/// The configuration `sp1-gpu-server` actually runs on `gpu`'s card of `total` bytes, given the
+/// `threshold` and savers (`lean`) set for it — by its worker ([`sp1_worker_sizing`]) or the operator:
+/// the smaller of that threshold and the server's own tier, and the savers as set, or as the server
+/// decides from the total. `None` when neither a threshold nor the total is known; the savers count
+/// as off where nothing says, the larger need.
+pub fn sp1_server_config(
+    gpu: Sp1Gpu,
+    total: Option<u64>,
+    threshold: Option<u64>,
+    lean: Option<bool>,
+) -> Option<Sp1Config> {
+    let own = total.map(sp1_fork_threshold_for_total_vram);
+    let threshold = [threshold, own].into_iter().flatten().min()?;
+    let lean = lean
+        .or_else(|| total.map(|t| sp1_fork_lean_for_total_vram(gpu, t)))
+        .unwrap_or(false);
+    Some(Sp1Config { threshold, lean })
 }
 
-/// How much VRAM must be free before SP1 can be given work at all: what its smallest measured
-/// configuration needs, plus margin.
+/// How much VRAM an SP1 worker running `config` on `gpu`'s card of `total` bytes needs free: that
+/// configuration's measured figure plus [`SP1_VRAM_MARGIN`]. `None` for a configuration that card's
+/// table has not measured. Where the worker leaves the savers to the server (`sets_savers`), a
+/// threshold's figure holds for either, and `lean` (the operator's savers) picks the table as it does
+/// for the worker.
 ///
-/// Derived from [`SP1_MEASURED_TIERS`] rather than written down separately, so this and
-/// [`sp1_element_threshold_for_available_vram`] cannot disagree about whether a card is usable. Two
-/// independent constants could disagree — a floor that admitted a card by ~350 MiB the tier function
-/// then had no configuration for would refuse the work one layer later, after the worker was already
-/// spawned.
-pub fn sp1_min_available_vram_bytes() -> u64 {
-    SP1_MEASURED_TIERS
+/// The inverse of [`sp1_config_for_available_vram`], from the same table, so the two cannot disagree:
+/// the requirement of a measured configuration buys exactly that configuration. The dispatcher uses it
+/// to decide how much room an SP1 proof needs made for it on a card our other workers share.
+pub fn sp1_vram_required(
+    gpu: Sp1Gpu,
+    total: Option<u64>,
+    config: Sp1Config,
+    lean: Option<bool>,
+) -> Option<u64> {
+    let table = sp1_measured_configs(gpu, total, lean);
+    table
+        .configs
+        .iter()
+        .find(|(c, _)| {
+            c.threshold == config.threshold && (!table.sets_savers || c.lean == config.lean)
+        })
+        .map(|(_, need)| need.saturating_add(SP1_VRAM_MARGIN))
+}
+
+/// How much VRAM must be free on `gpu`'s card of `total` bytes before SP1 can be given work there at
+/// all: what its smallest measured configuration needs, plus margin; of the operator's kind when they
+/// set the savers (`lean`), as the worker can run no other. `u64::MAX` for a card the server refuses.
+///
+/// Derived from the measured tables rather than written down separately, so this and
+/// [`sp1_config_for_available_vram`] cannot disagree about whether a card is usable. Two independent
+/// constants could disagree — a floor that admitted a card by ~350 MiB the tier function then had no
+/// configuration for would refuse the work one layer later, after the worker was already spawned.
+pub fn sp1_min_available_vram_bytes(gpu: Sp1Gpu, total: Option<u64>, lean: Option<bool>) -> u64 {
+    sp1_candidate_configs(gpu, total, None, lean)
         .last()
-        .map(|(_, peak)| peak.saturating_add(SP1_VRAM_MARGIN))
+        .map(|(_, need)| need.saturating_add(SP1_VRAM_MARGIN))
         .unwrap_or(u64::MAX)
 }
 
@@ -1366,6 +2013,8 @@ pub const WORKER_DECLINED: &str = "worker declined: cannot prove on this host";
 /// precisely the loss the memory gate exists to prevent. Wait for the host instead.
 #[derive(Debug, Clone)]
 pub struct HostMemoryShortage {
+    /// Which memory was short: the operator's remedy differs (`HostMemoryKind`).
+    pub kind: HostMemoryKind,
     /// Did a proof actually RUN before this was reported?
     ///
     /// `false` for an admission refusal, which costs a `/proc/meminfo` read: nothing was attempted,
@@ -1383,26 +2032,100 @@ pub struct HostMemoryShortage {
     pub needed: u64,
     /// Bytes already reserved by proofs in flight.
     pub reserved: u64,
-    /// `MemAvailable` at the moment of the refusal.
+    /// What was free of that memory at the moment of the refusal: free RAM (`MemAvailable`), what
+    /// may still be committed (free commit plus page-file growth).
     pub available: u64,
+}
+
+/// The memory a `HostMemoryShortage` ran short of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostMemoryKind {
+    /// Physical memory.
+    Ram,
+    /// Windows commit: RAM plus the page files, which every allocation is charged against (most of
+    /// a CUDA proof's is VRAM that is never in RAM). A larger page file adds it; RAM alone does not
+    /// show it.
+    Commit,
+}
+
+impl HostMemoryKind {
+    /// The memory, as the operator knows it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ram => "host RAM",
+            Self::Commit => "commit (RAM plus page file)",
+        }
+    }
+
+    /// The kind a worker that died of a host shortage ran out of: on Windows commit, which is what
+    /// an allocation fails on (RAM short only pages out; `memory::windows_failure_is_host_shortage`),
+    /// elsewhere RAM (the kernel's OOM killer).
+    pub fn of_worker_death() -> Self {
+        if cfg!(windows) {
+            Self::Commit
+        } else {
+            Self::Ram
+        }
+    }
 }
 
 impl std::fmt::Display for HostMemoryShortage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-        write!(
-            f,
-            "host RAM is short for {}: needs ~{:.1} GiB, {:.1} GiB already reserved by proofs in \
-             flight, {:.1} GiB available",
-            self.slot_key,
+        let (needed, reserved, available) = (
             self.needed as f64 / GIB,
             self.reserved as f64 / GIB,
             self.available as f64 / GIB,
-        )
+        );
+        let slot = &self.slot_key;
+        match self.kind {
+            HostMemoryKind::Ram => write!(
+                f,
+                "host RAM is short for {slot}: needs ~{needed:.1} GiB, {reserved:.1} GiB already \
+                 reserved by proofs in flight, {available:.1} GiB available"
+            ),
+            HostMemoryKind::Commit => write!(
+                f,
+                "Windows commit (RAM plus page file) is short for {slot}: needs ~{needed:.1} GiB, \
+                 {reserved:.1} GiB already reserved by proofs in flight, {available:.1} GiB can \
+                 still be committed. RAM may be free: a larger page file adds commit"
+            ),
+        }
     }
 }
 
 impl std::error::Error for HostMemoryShortage {}
+
+/// Attached (as context) to a [`HostMemoryShortage`] that ran a proof (`attempted`) when the proof's
+/// own worker stayed within the memory reserved for it: the host ran short because of something
+/// else (another program, the page file not growing in time), not because of the job. Such a
+/// failure is not held against the job's program or submitter, and does not raise what its card is
+/// charged.
+#[derive(Debug, Clone, Copy)]
+pub struct ShortageFromOutside;
+
+/// Context on a `HostMemoryShortage` refused only to keep memory for a job that has waited longer
+/// for it (the dispatcher's memory line): the memory is there, but taking it would hold that job up.
+#[derive(Debug, Clone, Copy)]
+pub struct MemoryKeptForWaiter;
+
+impl std::fmt::Display for MemoryKeptForWaiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the memory is kept for a job that has waited longer for it, and is due first"
+        )
+    }
+}
+
+impl std::fmt::Display for ShortageFromOutside {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the host ran short of memory while the proof stayed within what was reserved for it"
+        )
+    }
+}
 
 /// Every worker/measure slot for a backend was BUSY (or down-and-not-revivable) when a cycle
 /// measurement tried to run, so nothing was attempted.
@@ -1643,6 +2366,11 @@ pub struct GpuMemoryShortage {
     pub ours_in_the_way: bool,
     /// Total VRAM of the card, in bytes, for the operator's benefit in the log line.
     pub total_bytes: u64,
+    /// Not an admission refusal: the proof was STOPPED part-way, because Windows was moving this
+    /// much of its memory off the full card (bytes), which slows a
+    /// proof many times over. 0 for a refusal before the proof started. Either way the card is
+    /// short of memory now, and the job is better tried where it fits.
+    pub evicted_bytes: u64,
 }
 
 /// Foreign VRAM below this is driver bookkeeping, not an occupant: an idle card with nothing running
@@ -1663,6 +2391,28 @@ impl std::fmt::Display for GpuMemoryShortage {
             .saturating_sub(self.available_bytes)
             .saturating_sub(self.foreign_bytes)
             .saturating_sub(self.sibling_bytes);
+        if self.evicted_bytes > 0 {
+            write!(
+                f,
+                "{} was stopped part-way: Windows was moving {} MiB of its proof's memory off the \
+                 full card",
+                self.slot_key,
+                mib(self.evicted_bytes),
+            )?;
+            if foreign {
+                write!(
+                    f,
+                    " ({} MiB of the card's {} MiB is held by other processes)",
+                    mib(self.foreign_bytes),
+                    mib(self.total_bytes),
+                )?;
+            }
+            return write!(
+                f,
+                ", which slows a proof many times over. The job runs again where it fits. Close \
+                 whatever is using the card, or drive the display from another GPU."
+            );
+        }
         let mut held = Vec::new();
         if foreign {
             held.push(format!(
@@ -1734,6 +2484,11 @@ impl std::error::Error for GpuMemoryShortage {}
 pub struct ProofDeadlineReached {
     /// Human-readable detail: which slot, how much budget was left, and at which stage.
     pub detail: String,
+    /// Whether no proof of the job started before the refusal: no card could finish it in time by
+    /// its estimate, or the time to start ran out while it waited. Such a refusal rests on this
+    /// host's estimates and queue, never on what the guest did, so the caller does not blame the
+    /// job's submitter for it.
+    pub before_start: bool,
 }
 
 impl std::fmt::Display for ProofDeadlineReached {
@@ -1810,6 +2565,8 @@ impl std::error::Error for WorkerProofError {}
 pub fn is_gpu_oom(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
     m.contains("out of memory")
+        // sp1-gpu's own `CudaError::OutOfMemory`.
+        || m.contains("out of gpu memory")
         || m.contains("bad_alloc")
         || m.contains("cudaerrormemoryallocation")
         || m.contains("cuda_error_out_of_memory")
@@ -1821,6 +2578,11 @@ pub fn is_gpu_oom(message: &str) -> bool {
         // UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY ("Native API returns: 39"), and SYCL's own wording.
         || m.contains("out_of_device_memory")
         || m.contains("out of device memory")
+        // And their OUT_OF_RESOURCES (UR 40), which an Arc Pro B70 answers about as often as 39 at
+        // a segment size too large for it (risc0 po2 22: "level_zero backend failed with error: 40
+        // (UR_RESULT_ERROR_OUT_OF_RESOURCES)"); its device is then lost to that worker.
+        || m.contains("ur_result_error_out_of_resources")
+        || m.contains("ze_result_error_out_of_resources")
 }
 
 /// One program of a benchmark request: the worker proves its own build of the guest `name` on
@@ -2320,109 +3082,599 @@ mod sp1_metal_switch_tests {
 
 #[cfg(test)]
 mod tests {
-    /// The tier must never select a configuration whose MEASURED peak does not fit, and never exceed
-    /// the fork's default, which it is only allowed to cap.
+
+    /// The cards the tests size: `memory.total` (or amdgpu's, or xe's) for each.
+    const RTX4090: Option<u64> = Some(24_564 * super::MIB);
+    const RTX5080: Option<u64> = Some(16_303 * super::MIB);
+    const RTX4070: Option<u64> = Some(12_282 * super::MIB);
+    const RTX5090: Option<u64> = Some(32_607 * super::MIB);
+    const RX7900XTX: Option<u64> = Some(24_560 * super::MIB);
+    const ARC_B70: Option<u64> = Some(32_620 * super::MIB);
+    const ARC_B580: Option<u64> = Some(12_216 * super::MIB);
+    const RX9070XT: Option<u64> = Some(16_304 * super::MIB);
+
+    use super::Sp1Gpu::{Cuda, Intel, Rocm};
+
+    /// Every card class the tables distinguish, and a card whose total is not given.
+    const CARDS: [(super::Sp1Gpu, Option<u64>); 10] = [
+        (Cuda, RTX4090),
+        (Cuda, RTX5080),
+        (Cuda, RTX4070),
+        (Cuda, RTX5090),
+        (Rocm, RX7900XTX),
+        (Rocm, RX9070XT),
+        (Intel, ARC_B70),
+        (Intel, ARC_B580),
+        (Cuda, None),
+        (Rocm, None),
+    ];
+
     #[test]
-    fn the_sp1_tier_only_picks_a_configuration_that_fits() {
-        use super::{sp1_element_threshold_for_available_vram as tier, MIB};
-        const GIB: u64 = 1024 * 1024 * 1024;
-        const FULL_DEFAULT: u64 = 402_653_184;
+    fn the_server_runs_its_savers_on_cards_it_accepts_up_to_16_gib() {
+        const MIB: u64 = 1 << 20;
+        assert!(!super::sp1_savers_are_the_default(10 * 1024 * MIB));
+        assert!(super::sp1_savers_are_the_default(11_264 * MIB));
+        assert!(super::sp1_savers_are_the_default(12_282 * MIB));
+        assert!(super::sp1_savers_are_the_default(16 * 1024 * MIB));
+        assert!(!super::sp1_savers_are_the_default(24_564 * MIB));
+    }
 
-        // An empty 4090 has room for the 268M configuration (v6.1.0: 11,542 MiB + margin = 12,512).
-        assert_eq!(tier(24 * GIB), Some(268_435_456));
-        // 16 GiB free now also fits 268M — v6.1.0 shrank it to fit a 16 GiB card, where v6.0.0's
-        // 17,766 MiB did not.
-        assert_eq!(tier(16 * GIB), Some(268_435_456));
+    #[test]
+    fn the_server_runs_its_savers_by_itself_on_small_cards() {
+        use super::sp1_fork_lean_for_total_vram as lean;
+        const MIB: u64 = 1 << 20;
+        assert!(lean(Cuda, 12_282 * MIB));
+        assert!(lean(Cuda, 16 * 1024 * MIB));
+        assert!(!lean(Cuda, 24_564 * MIB));
+        assert!(lean(Rocm, 16 * 1024 * MIB));
+        assert!(!lean(Rocm, 24 * 1024 * MIB));
+        // Intel keeps a 16 GB card's LDEs, and drops them on a 12 GB one.
+        assert!(!lean(Intel, 16 * 1024 * MIB));
+        assert!(lean(Intel, 12 * 1024 * MIB));
+    }
 
-        // THE REGRESSION THIS GUARDS: a card with room for 134M but not 268M must step down, not
-        // commit to a configuration that cannot fit and fail part-way through a claimed job. On
-        // v6.1.0 that band is [134M's 10,012 MiB, 268M's 12,512 MiB).
-        for mib in [10_100u64, 11_000, 12_000, 12_511] {
-            assert_eq!(
-                tier(mib * MIB),
-                Some(134_217_728),
-                "{mib} MiB free must take the 134M tier: 268M needs 12,512 MiB and will not fit"
-            );
-        }
-        // At the 268M requirement it steps back up.
-        assert_eq!(tier(12_512 * MIB), Some(268_435_456));
+    #[test]
+    fn a_capped_card_is_planned_a_tier_step_slower_per_tier_lost() {
+        let f = super::SP1_TIER_STEP_RATE_FACTOR;
+        // A 12 GB card ran at 268M, the server's own tier: one step.
+        assert_eq!(
+            super::sp1_rate_factor_for_cap(134_217_728, Cuda, RTX4070),
+            f
+        );
+        assert_eq!(
+            super::sp1_rate_factor_for_cap(268_435_456, Cuda, RTX4070),
+            1.0
+        );
+        // A 24 GB card's worker runs at most the largest measured threshold, 268M (its server would
+        // run 285M, but the worker is sized from its free VRAM): capped at 134M is one step, at 268M
+        // none.
+        assert_eq!(
+            super::sp1_rate_factor_for_cap(268_435_456, Cuda, RTX4090),
+            1.0
+        );
+        assert_eq!(
+            super::sp1_rate_factor_for_cap(134_217_728, Cuda, RTX4090),
+            f
+        );
+        // The XTX's runs at its server's 285M: 268M is a sixteenth smaller, a share of a step (2%),
+        // and 134M a little more than one.
+        let xtx = |cap| super::sp1_rate_factor_for_cap(cap, Rocm, RX7900XTX);
+        assert_eq!(xtx(285_212_672), 1.0);
+        assert!(
+            (xtx(268_435_456) - 0.98).abs() < 0.005,
+            "{}",
+            xtx(268_435_456)
+        );
+        assert!(xtx(134_217_728) < f && xtx(134_217_728) > f * 0.97);
+        // The B70's runs at its server's 402M: 268M is 0.58 of a halving below it, planned 13% slower
+        // (8% measured), and 134M 1.58 halvings.
+        let b70 = |cap| super::sp1_rate_factor_for_cap(cap, Intel, ARC_B70);
+        assert_eq!(b70(402_653_184), 1.0);
+        assert!(
+            (b70(268_435_456) - 0.871).abs() < 0.005,
+            "{}",
+            b70(268_435_456)
+        );
+        assert!(b70(134_217_728) < f && b70(134_217_728) > f * f);
+        assert_eq!(super::sp1_rate_factor_for_cap(134_217_728, Cuda, None), f);
+        // A recorded cap is never below the smallest measured threshold, and garbage is no cap.
+        assert_eq!(super::sp1_card_cap(Some("0")), Some(67_108_864));
+        assert_eq!(super::sp1_card_cap(Some("268435456")), Some(268_435_456));
+        assert_eq!(super::sp1_card_cap(Some("x")), None);
+        assert!(super::is_gpu_oom("Proving failed: out of GPU memory"));
+    }
 
-        // 134M now fits a 12 GiB card; one MiB below its 10,012 requirement there is nothing to offer.
-        assert_eq!(tier(12 * GIB), Some(134_217_728));
-        assert_eq!(tier(10_012 * MIB), Some(134_217_728));
-        assert_eq!(tier(10_011 * MIB), None);
-        assert_eq!(tier(8 * GIB), None);
-        assert_eq!(tier(0), None);
+    #[test]
+    fn an_sp1_worker_that_ran_out_is_lowered_one_measured_tier() {
+        let below = super::sp1_tier_below;
+        assert_eq!(below(Some(268_435_456), Cuda, RTX4070), Some(134_217_728));
+        // Lean or full, 268M is one threshold: the 4090 is lowered to 134M.
+        assert_eq!(below(Some(268_435_456), Cuda, RTX4090), Some(134_217_728));
+        // The B70 that ran out at its server's 402M, as predicted or as nothing bounded it, is lowered
+        // to 268M, the next it has measured.
+        assert_eq!(below(Some(402_653_184), Intel, ARC_B70), Some(268_435_456));
+        assert_eq!(below(None, Intel, ARC_B70), Some(268_435_456));
+        assert_eq!(below(None, Rocm, RX7900XTX), Some(285_212_672));
+        // Already at the smallest: nothing lower has been measured.
+        assert_eq!(below(Some(134_217_728), Cuda, RTX4070), None);
+        // Unbounded (the server's own tier): the largest measured.
+        assert_eq!(below(None, Cuda, None), Some(268_435_456));
+        // Between tiers (an operator-shaped or host-bounded value): the next measured below it.
+        assert_eq!(below(Some(200_000_000), Cuda, RTX4070), Some(134_217_728));
+    }
 
-        // Monotonic, and never above the default it may only cap.
-        let mut prev = 0u64;
-        for mib in (0..=49_152u64).step_by(128) {
-            if let Some(t) = tier(mib * MIB) {
-                assert!(t >= prev, "tier fell as free VRAM grew, at {mib} MiB");
-                assert!(t <= FULL_DEFAULT, "{t} exceeds the default {FULL_DEFAULT}");
-                prev = t;
+    #[test]
+    fn the_small_card_savers_are_off_only_when_set_to_off() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
             }
+        };
+        assert!(!super::sp1_small_card_savers_off(env(&[])));
+        assert!(!super::sp1_small_card_savers_off(env(&[(
+            "SP1_GPU_DROP_LDES",
+            "1"
+        )])));
+        // The server reads anything else as unset, so keeps its default (on).
+        assert!(!super::sp1_small_card_savers_off(env(&[(
+            "SP1_GPU_DROP_LDES",
+            "no"
+        )])));
+        assert!(super::sp1_small_card_savers_off(env(&[(
+            "SP1_GPU_DROP_LDES",
+            "0"
+        )])));
+        assert!(super::sp1_small_card_savers_off(env(&[(
+            "SP1_GPU_RECOMPUTE_FIRST_LAYER",
+            "false"
+        )])));
+        // The operator's savers, as the worker leaves them and the tables read them: lean when the
+        // server then runs both, a saver left unset running as its default for the card; half lean
+        // is sized full, the larger need.
+        let lean = |pairs, gpu, total| super::sp1_operator_lean(env(pairs), gpu, total);
+        let both: &'static [(&'static str, &'static str)] = &[
+            ("SP1_GPU_DROP_LDES", "1"),
+            ("SP1_GPU_RECOMPUTE_FIRST_LAYER", "true"),
+        ];
+        let drop_on: &'static [(&'static str, &'static str)] = &[("SP1_GPU_DROP_LDES", "1")];
+        let drop_off: &'static [(&'static str, &'static str)] = &[("SP1_GPU_DROP_LDES", "0")];
+        let recompute_on: &'static [(&'static str, &'static str)] =
+            &[("SP1_GPU_RECOMPUTE_FIRST_LAYER", "1")];
+        for (gpu, total) in CARDS {
+            assert_eq!(lean(&[], gpu, total), None, "{gpu:?} {total:?}");
+            assert_eq!(lean(both, gpu, total), Some(true), "{gpu:?} {total:?}");
+            assert_eq!(lean(drop_off, gpu, total), Some(false), "{gpu:?} {total:?}");
+        }
+        // One saver on, the other at the server's default: on for a 12-16 GB card, so lean there,
+        // as the server runs it (and as main accepted a 4070 with it); off above, so half, full.
+        assert_eq!(lean(drop_on, Cuda, RTX4070), Some(true));
+        assert_eq!(lean(drop_on, Cuda, RTX5080), Some(true));
+        assert_eq!(lean(drop_on, Cuda, RTX4090), Some(false));
+        assert_eq!(lean(drop_on, Rocm, RX7900XTX), Some(false));
+        // Intel keeps the LDEs of a 16 GB card (A770) by default, drops them on a 12 GB one (B580).
+        assert_eq!(
+            lean(recompute_on, Intel, Some(16_288 * super::MIB)),
+            Some(false)
+        );
+        assert_eq!(lean(recompute_on, Intel, ARC_B580), Some(true));
+        // A card of unknown size: an unset saver counts as off.
+        assert_eq!(lean(drop_on, Cuda, None), Some(false));
+        // A value the server does not read leaves that saver unset.
+        assert_eq!(lean(&[("SP1_GPU_DROP_LDES", "yes")], Cuda, RTX4070), None);
+        assert_eq!(
+            lean(
+                &[
+                    ("SP1_GPU_DROP_LDES", "yes"),
+                    ("SP1_GPU_RECOMPUTE_FIRST_LAYER", "0")
+                ],
+                Cuda,
+                RTX4070
+            ),
+            Some(false)
+        );
+    }
+
+    /// Each table is in [`super::Sp1Config`]'s order, largest first, and every entry needs strictly
+    /// less than the one above it. The dispatcher compares configurations by that order (`then > now`
+    /// is a worker sized for more than the card now has), so an entry below another that needed MORE
+    /// would be one the worker could never pick, and would invert that comparison.
+    #[test]
+    fn each_sp1_table_is_largest_first_and_needs_fall_down_it() {
+        for (gpu, total) in CARDS {
+            let table = super::sp1_measured_configs(gpu, total, None);
+            assert!(
+                !table.configs.is_empty(),
+                "{gpu:?} {total:?} has no measured configuration"
+            );
+            for pair in table.configs.windows(2) {
+                assert!(
+                    pair[0].0 > pair[1].0,
+                    "{gpu:?}: {} above {}",
+                    pair[0].0,
+                    pair[1].0
+                );
+                assert!(
+                    pair[0].1 > pair[1].1,
+                    "{gpu:?}: {} needs no more than {}",
+                    pair[0].0,
+                    pair[1].0
+                );
+            }
+            // Nothing above 268M but the servers' own tiers measured on their cards: the XTX's 285M
+            // and the B70's 402M.
+            for (c, _) in table.configs {
+                assert!(
+                    c.threshold <= 268_435_456
+                        || (gpu == Rocm && c.threshold == 285_212_672)
+                        || (gpu == Intel && c.threshold == 402_653_184),
+                    "{gpu:?}: {c} is above any threshold measured"
+                );
+            }
+            // The smallest is 134M on every card but a 16 GB AMD one under Windows, whose 67M is the
+            // smallest measured anywhere: a recorded cap may only floor at that.
+            let smallest = table.configs.last().unwrap().0.threshold;
+            if cfg!(windows) && gpu == Rocm && total == RX9070XT {
+                assert_eq!(smallest, super::sp1_smallest_measured_threshold());
+            } else {
+                assert_eq!(smallest, 134_217_728, "{gpu:?} {total:?}");
+            }
+            assert!(smallest >= super::sp1_smallest_measured_threshold());
         }
     }
 
-    /// The floor and the tier table must agree about whether a card is usable at all. Two independent
+    /// The configuration must never be one whose MEASURED need does not fit, and must grow with the
+    /// room, never shrink.
+    #[test]
+    fn the_sp1_configuration_only_picks_one_that_fits() {
+        use super::{sp1_config_for_available_vram as config, Sp1Config, MIB};
+        const GIB: u64 = 1024 * 1024 * 1024;
+        for (gpu, total) in CARDS {
+            let mut prev: Option<Sp1Config> = None;
+            for mib in (0..=49_152u64).step_by(64) {
+                let got = config(gpu, total, mib * MIB, None, None);
+                if let Some(c) = got {
+                    let need = super::sp1_vram_required(gpu, total, c, None).expect("measured");
+                    assert!(
+                        need <= mib * MIB,
+                        "{gpu:?}: {c} needs {need} with {mib} MiB free"
+                    );
+                    assert!(c.threshold <= 402_653_184);
+                }
+                assert!(
+                    got >= prev,
+                    "{gpu:?}: the configuration fell as free VRAM grew, at {mib} MiB"
+                );
+                prev = got;
+            }
+        }
+        // Empty 24 GB-class cards and the B70 run the largest measured configuration, full: the XTX
+        // and the B70 their servers' own 285M and 402M, the faster there, until less than it needs is
+        // free.
+        assert_eq!(
+            config(Cuda, RTX4090, 23 * GIB, None, None),
+            Some(Sp1Config::full(268_435_456))
+        );
+        assert_eq!(
+            config(Intel, ARC_B70, 23 * GIB, None, None),
+            Some(Sp1Config::full(402_653_184))
+        );
+        assert_eq!(
+            config(Rocm, RX7900XTX, 23 * GIB, None, None),
+            Some(Sp1Config::full(285_212_672))
+        );
+        assert_eq!(
+            config(Rocm, RX7900XTX, (19_185 + 512) * MIB, None, None),
+            Some(Sp1Config::full(285_212_672))
+        );
+        assert_eq!(
+            config(Rocm, RX7900XTX, (19_185 + 511) * MIB, None, None),
+            Some(Sp1Config::full(268_435_456))
+        );
+        // One that ran out at 285M is lowered to 268M, which proved with less free.
+        assert_eq!(
+            super::sp1_tier_below(Some(285_212_672), Rocm, RX7900XTX),
+            Some(268_435_456)
+        );
+        // THE REGRESSION THIS GUARDS (2026-11-24): a 24 GB card with an idle risc0 worker's 7.4 GiB
+        // Groth16 cache beside it. The XTX's SP1 worker ran 268M full in the 17.1 GiB left and ran out
+        // of memory in every proof; the 4090's did the same at 18,024 MiB free. There 268M runs lean.
+        assert_ne!(
+            config(Rocm, RX7900XTX, 17_137 * MIB, None, None),
+            Some(Sp1Config::full(268_435_456))
+        );
+        assert_eq!(
+            config(Cuda, RTX4090, 18_024 * MIB, None, None),
+            Some(Sp1Config::lean(268_435_456))
+        );
+        // Below the smallest measured configuration there is nothing to offer.
+        for (gpu, total) in CARDS {
+            assert_eq!(config(gpu, total, 7 * GIB, None, None), None);
+        }
+    }
+
+    /// A CUDA card of 16 GiB or less has its own table: the server runs lean there by itself, and a
+    /// larger card's figures would refuse a 12 GB card that proves at 268M (measured on an RTX 4070).
+    #[test]
+    fn a_16gb_or_smaller_card_is_sized_by_its_own_measurements() {
+        use super::{sp1_config_for_available_vram as config, Sp1Config, MIB};
+        let tier = |available, total| config(Cuda, total, available, None, None);
+        // An idle 4070: its total less the driver's 272 MiB reservation. 268M peaked at 11,377 MiB.
+        assert_eq!(
+            tier(12_010 * MIB, RTX4070),
+            Some(Sp1Config::lean(268_435_456))
+        );
+        // 1.5 GiB of it taken (a test allocation standing in for a display): 268M spilled into
+        // system memory there, so 134M, whose peak (the wrap's) was 8,655 MiB.
+        assert_eq!(
+            tier(10_337 * MIB, RTX4070),
+            Some(Sp1Config::lean(134_217_728))
+        );
+        assert_eq!(
+            tier((8_655 + 512) * MIB, RTX4070),
+            Some(Sp1Config::lean(134_217_728))
+        );
+        assert_eq!(tier((8_655 + 512) * MIB - 1, RTX4070), None);
+        // A 5080 is a 16 GB card to the server too: an idle one (less its 423 MiB) takes 268M.
+        assert_eq!(
+            tier(15_880 * MIB, RTX5080),
+            Some(Sp1Config::lean(268_435_456))
+        );
+        // Exactly 16 GiB is still a 16 GB card; a byte more is a 24 GB-class one, which needs more:
+        // 12 GiB free there is a little short of 134M full (11,880 MiB and the margin).
+        assert_eq!(
+            tier(12 * 1024 * MIB, Some(16 * 1024 * MIB)),
+            Some(Sp1Config::lean(268_435_456))
+        );
+        assert_eq!(
+            tier(12 * 1024 * MIB, Some(16 * 1024 * MIB + 1)),
+            Some(Sp1Config::lean(134_217_728))
+        );
+        // A 5090 (32 GB class, measured under Windows): 268M full needs 22,944 MiB.
+        assert_eq!(
+            tier(23_456 * MIB, RTX5090),
+            Some(Sp1Config::full(268_435_456))
+        );
+        assert_eq!(
+            tier(23_455 * MIB, RTX5090),
+            Some(Sp1Config::full(134_217_728))
+        );
+    }
+
+    /// A card nothing has measured — a 16 GB AMD card off Windows, a 12 GB Intel one, one whose total
+    /// is not given — keeps the v6.0.0 figures, and its savers are its server's.
+    #[test]
+    fn an_unmeasured_card_keeps_the_other_servers_figures_and_its_own_savers() {
+        use super::{sp1_config_for_available_vram as config, sp1_worker_sizing as sizing, MIB};
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // Under Windows the 16 GB AMD card is measured (`a_16_gb_amd_card_under_windows_steps_to_67m`).
+        let rx9070 = if cfg!(windows) { None } else { RX9070XT };
+        assert_eq!(
+            config(Rocm, rx9070, 16 * GIB, None, None).map(|c| c.threshold),
+            Some(134_217_728)
+        );
+        assert_eq!(config(Cuda, None, 12 * GIB, None, None), None);
+        assert_eq!(config(Intel, ARC_B580, 12 * GIB, None, None), None);
+        // Its server's savers, as predicted: on for a 16 GB AMD card.
+        assert_eq!(
+            config(Rocm, RX9070XT, 16 * GIB, None, None).map(|c| c.lean),
+            Some(true)
+        );
+        // And the worker sets the threshold only, off Windows.
+        if !cfg!(windows) {
+            assert_eq!(
+                sizing(Rocm, RX9070XT, None, Some(16 * GIB), None),
+                Some((134_217_728, None))
+            );
+        }
+        // A CUDA card of 16 GiB or less with the operator's savers off is sized by these figures too:
+        // its own table measured them on.
+        assert_eq!(
+            config(Cuda, RTX4070, 12_010 * MIB, None, Some(false)),
+            None,
+            "15,604 MiB for 134M with its savers off, more than the card"
+        );
+    }
+
+    /// A 16 GB AMD card under Windows proves at 134M when nothing else holds its memory and steps down
+    /// to 67M when a 134M proof runs out, the only card that does; off Windows it keeps 134M as its
+    /// smallest.
+    #[test]
+    fn a_16_gb_amd_card_under_windows_steps_to_67m() {
+        use super::{sp1_config_for_available_vram as config, sp1_tier_below as below, Sp1Config};
+        use super::{MIB, SP1_VRAM_MARGIN};
+        let ran_out_at_134m = below(Some(134_217_728), Rocm, RX9070XT);
+        if !cfg!(windows) {
+            assert_eq!(ran_out_at_134m, None);
+            return;
+        }
+        assert_eq!(ran_out_at_134m, Some(67_108_864));
+        assert_eq!(
+            below(Some(67_108_864), Rocm, RX9070XT),
+            None,
+            "the smallest"
+        );
+        // The server's own tier on the card (268M) steps to 134M first.
+        assert_eq!(below(None, Rocm, RX9070XT), Some(134_217_728));
+        // No other card steps below 134M.
+        for (gpu, total) in CARDS {
+            if (gpu, total) != (Rocm, RX9070XT) {
+                assert_eq!(
+                    below(Some(134_217_728), gpu, total),
+                    None,
+                    "{gpu:?} {total:?}"
+                );
+            }
+        }
+        // Where the miner reads no free figure (an AMD card under Windows), the worker takes the
+        // card's total as free: the card to itself, at 134M.
+        assert_eq!(
+            config(Rocm, RX9070XT, RX9070XT.unwrap(), None, None),
+            Some(Sp1Config::lean(134_217_728))
+        );
+        // An idle 9070 XT as Windows reads it: 15,977 MiB, 4 in use.
+        assert_eq!(
+            config(Rocm, RX9070XT, (15_977 - 4) * MIB, None, None),
+            Some(Sp1Config::lean(134_217_728))
+        );
+        // By what is free, where that is known.
+        let free = |mib: u64| mib * MIB + SP1_VRAM_MARGIN;
+        assert_eq!(
+            config(Rocm, RX9070XT, free(15_361), None, None),
+            Some(Sp1Config::lean(134_217_728))
+        );
+        assert_eq!(
+            config(Rocm, RX9070XT, free(15_360), None, None),
+            Some(Sp1Config::lean(67_108_864))
+        );
+        assert_eq!(config(Rocm, RX9070XT, free(14_208), None, None), None);
+        // A 134M proof that ran out is capped at 67M, and a 67M cap holds.
+        assert_eq!(
+            config(Rocm, RX9070XT, RX9070XT.unwrap(), Some(67_108_864), None),
+            Some(Sp1Config::lean(67_108_864))
+        );
+    }
+
+    /// The server panics at start-up on a card of 10 GiB or less (`ceil(total GiB) + 4 < 15`), so no
+    /// amount of free memory there buys a configuration, and the floor is out of reach.
+    #[test]
+    fn a_card_the_server_refuses_has_no_tier() {
+        use super::{sp1_config_for_available_vram as config, Sp1Config, MIB};
+        let ten = Some(10 * 1024 * MIB);
+        assert_eq!(config(Cuda, ten, 10 * 1024 * MIB, None, None), None);
+        assert_eq!(
+            super::sp1_min_available_vram_bytes(Cuda, ten, None),
+            u64::MAX
+        );
+        assert_eq!(
+            super::sp1_vram_required(Cuda, ten, Sp1Config::lean(134_217_728), None),
+            None
+        );
+        // A byte over 10 GiB is an 11 GB card to the server.
+        let eleven = Some(10 * 1024 * MIB + 1);
+        assert_eq!(
+            config(Cuda, eleven, 10 * 1024 * MIB, None, None),
+            Some(Sp1Config::lean(134_217_728))
+        );
+    }
+
+    /// An 11 GB card (an RTX 2080 Ti, 11,264 MiB) gets the one configuration its server runs there,
+    /// 134,217,728 lean, when its measured peak fits with margin, and never 268,435,456, which took
+    /// more than such a card has on a 12 GB one. Only on CUDA: nothing has measured another
+    /// vendor's 11 GB card.
+    #[test]
+    fn an_11_gb_card_runs_sp1_at_134m_lean_only() {
+        use super::{sp1_config_for_available_vram as config, Sp1Config, MIB};
+        let rtx2080ti = Some(11_264 * MIB);
+        let lean134 = Some(Sp1Config::lean(134_217_728));
+        assert_eq!(config(Cuda, rtx2080ti, 11_264 * MIB, None, None), lean134);
+        assert_eq!(config(Cuda, rtx2080ti, 9_483 * MIB, None, None), lean134);
+        assert_eq!(config(Cuda, rtx2080ti, 9_482 * MIB, None, None), None);
+        assert_eq!(
+            super::sp1_vram_required(Cuda, rtx2080ti, Sp1Config::lean(268_435_456), None),
+            None
+        );
+        assert_eq!(
+            super::sp1_fork_threshold_for_total_vram(11_264 * MIB),
+            134_217_728
+        );
+        assert_eq!(
+            super::sp1_fork_threshold_for_total_vram(12_282 * MIB),
+            268_435_456
+        );
+        assert_eq!(config(Rocm, rtx2080ti, 11_264 * MIB, None, None), None);
+    }
+
+    /// The floor and the table must agree about whether a card is usable at all. Two independent
     /// constants did not: the floor admitted a card by ~350 MiB that the tier function had no
     /// configuration for, so the work would have been refused a layer later, after a worker spawn.
     #[test]
     fn the_floor_is_exactly_what_the_smallest_configuration_needs() {
-        let floor = super::sp1_min_available_vram_bytes();
-        assert!(
-            super::sp1_element_threshold_for_available_vram(floor).is_some(),
-            "a card that exactly clears the floor must have a configuration available"
+        // With the operator's savers too: the floor of a kind is that kind's smallest configuration,
+        // not the table's (a lean 134M floor admitted a card with the savers off that the worker,
+        // left only full configurations, then ran out of memory on).
+        for (gpu, total) in CARDS {
+            for lean in [None, Some(true), Some(false)] {
+                let floor = super::sp1_min_available_vram_bytes(gpu, total, lean);
+                assert!(
+                    super::sp1_config_for_available_vram(gpu, total, floor, None, lean).is_some(),
+                    "{gpu:?} {total:?} {lean:?}: a card that exactly clears the floor must have a \
+                     configuration"
+                );
+                assert!(
+                    super::sp1_config_for_available_vram(gpu, total, floor - 1, None, lean)
+                        .is_none(),
+                    "{gpu:?} {total:?} {lean:?}: one byte below the floor there must be nothing on \
+                     offer"
+                );
+            }
+        }
+        // The 4090 with the savers off: its smallest full configuration, 134M, not the lean one.
+        let (full, any) = (
+            super::sp1_min_available_vram_bytes(Cuda, RTX4090, Some(false)),
+            super::sp1_min_available_vram_bytes(Cuda, RTX4090, None),
         );
-        assert!(
-            super::sp1_element_threshold_for_available_vram(floor - 1).is_none(),
-            "one byte below the floor there must be nothing on offer, or the two disagree"
+        assert!(full > any, "{full} vs {any}");
+        assert_eq!(
+            Some(full),
+            super::sp1_vram_required(Cuda, RTX4090, Sp1Config::full(134_217_728), Some(false))
         );
     }
 
-    /// What a tier needs and what tier a figure buys must be exact inverses, at every tier. The
-    /// dispatcher evicts our other workers from a card until an SP1 proof has `required(t)` free; if
-    /// that figure bought a SMALLER tier than `t`, the worker would be recycled down a tier on a card
-    /// we had just emptied for it, and if it bought a larger one the worker would be sized past what
-    /// the dispatcher made room for.
+    /// What a configuration needs and what a figure buys must be exact inverses, at every measured
+    /// configuration. The dispatcher evicts our other workers from a card until an SP1 proof has
+    /// `required(c)` free; if that figure bought a SMALLER configuration the worker would be recycled
+    /// down on a card we had just emptied for it, and if a larger one it would be sized past the room
+    /// made for it.
     #[test]
-    fn the_requirement_buys_exactly_its_own_tier() {
-        use super::{
-            sp1_element_threshold_for_available_vram as tier,
-            sp1_vram_required_for_threshold as required, SP1_MEASURED_TIERS,
-        };
-        for (t, _) in SP1_MEASURED_TIERS {
-            let need = required(*t).expect("every measured tier has a requirement");
+    fn the_requirement_buys_exactly_its_own_configuration() {
+        use super::{sp1_config_for_available_vram as config, sp1_vram_required as required};
+        for (gpu, total) in CARDS {
+            let table = super::sp1_measured_configs(gpu, total, None);
+            for (c, _) in table.configs {
+                let need = required(gpu, total, *c, None).expect("every measured one has a need");
+                let got = config(gpu, total, need, None, None).expect("its need buys it");
+                assert_eq!(
+                    got.threshold, c.threshold,
+                    "{gpu:?} {total:?}: {need} bytes must buy {c}"
+                );
+                if table.sets_savers {
+                    assert_eq!(got, *c, "{gpu:?} {total:?}: {need} bytes must buy {c}");
+                }
+                assert_ne!(
+                    config(gpu, total, need - 1, None, None),
+                    Some(got),
+                    "{gpu:?} {total:?}: {need} - 1 must not buy {c}"
+                );
+            }
+            let smallest = table.configs.last().unwrap().0;
             assert_eq!(
-                tier(need),
-                Some(*t),
-                "{need} bytes must buy exactly tier {t}"
+                required(gpu, total, smallest, None),
+                Some(super::sp1_min_available_vram_bytes(gpu, total, None))
             );
-            assert_ne!(
-                tier(need - 1),
-                Some(*t),
-                "one byte short of {need} must not buy tier {t}"
+            // An unmeasured configuration has no requirement — never a guess: 402M full on every card
+            // whose table does not measure it (only the B70's does), 402M lean on all of them.
+            let full_402m = super::Sp1Config::full(402_653_184);
+            if !table.configs.iter().any(|(c, _)| *c == full_402m) {
+                assert_eq!(required(gpu, total, full_402m, None), None);
+            }
+            assert_eq!(
+                required(gpu, total, super::Sp1Config::lean(402_653_184), None),
+                None
             );
+            assert_eq!(required(gpu, total, super::Sp1Config::full(0), None), None);
         }
-        // The smallest tier's requirement IS the floor: the two are one rule, not two constants.
-        let smallest = SP1_MEASURED_TIERS.last().unwrap().0;
-        assert_eq!(
-            required(smallest),
-            Some(super::sp1_min_available_vram_bytes())
-        );
-        // An unmeasured configuration has no requirement — never a guess.
-        assert_eq!(required(402_653_184), None);
-        assert_eq!(required(0), None);
     }
 
     /// The host-memory half of SP1's sizing, which the worker applies to itself and the dispatcher
-    /// predicts with these same functions.
+    /// predicts with these same functions, and how it combines with the card's.
     #[test]
     fn the_host_scale_only_ever_lowers_and_snaps_to_measured_steps() {
         use super::{
-            sp1_element_threshold_cap as cap, sp1_element_threshold_for_host_scale as host,
-            sp1_memory_scale as scale,
+            sp1_element_threshold_for_host_scale as host, sp1_memory_scale as scale,
+            sp1_worker_sizing as sizing,
         };
         const GIB: u64 = 1024 * 1024 * 1024;
         // Unknown budget, or tuning off: change nothing.
@@ -2437,16 +3689,80 @@ mod tests {
         assert_eq!(host(scale(Some(20 * GIB), false)), Some(134_217_728));
         assert_eq!(host(super::SP1_MIN_SCALE), Some(134_217_728));
         assert_eq!(host(1.0), None);
-        // The two bounds combine as the smaller; neither present means the fork decides.
-        assert_eq!(cap(1.0, Some(24 * GIB)), Some(268_435_456));
-        assert_eq!(cap(0.6, Some(24 * GIB)), Some(134_217_728));
-        // 16 GiB free fits 268M on v6.1.0, and the 0.8 host scale also allows 268M, so neither bound
-        // lowers it.
-        assert_eq!(cap(0.8, Some(16 * GIB)), Some(268_435_456));
-        // Too little free for any measured tier still bounds it — to the smallest, never to nothing,
-        // which would hand a 24 GB card back to the fork's 402M.
-        assert_eq!(cap(1.0, Some(8 * GIB)), Some(134_217_728));
-        assert_eq!(cap(1.0, None), None);
+        // The bounds combine as the smaller; none present means the fork decides.
+        assert_eq!(
+            sizing(Cuda, RTX4090, None, Some(24 * GIB), None),
+            Some((268_435_456, Some(false)))
+        );
+        let held = host(0.6);
+        assert_eq!(held, Some(134_217_728));
+        assert_eq!(
+            sizing(Cuda, RTX4090, held, Some(24 * GIB), None),
+            Some((134_217_728, Some(false)))
+        );
+        // An RTX 4090 with an idle risc0 worker's 7.4 GiB beside it: 268M lean.
+        assert_eq!(
+            sizing(Cuda, RTX4090, None, Some(17 * GIB), None),
+            Some((268_435_456, Some(true)))
+        );
+        // Too little free for any measured configuration still bounds it — to the smallest, never to
+        // nothing, which would hand a 24 GB card back to the fork's 285M without its savers.
+        for (gpu, total) in CARDS {
+            let table = super::sp1_measured_configs(gpu, total, None);
+            let smallest = table.configs.last().unwrap().0;
+            let set = table.sets_savers.then_some(smallest.lean);
+            assert_eq!(
+                sizing(gpu, total, None, Some(GIB), None),
+                Some((smallest.threshold, set))
+            );
+        }
+        // No VRAM figure: only the caps bound it, and the savers are the server's.
+        assert_eq!(
+            sizing(Cuda, RTX4090, held, None, None),
+            Some((134_217_728, None))
+        );
+        assert_eq!(sizing(Cuda, RTX4090, None, None, None), None);
+        // The operator's savers: the configuration is of their kind, and the worker leaves them.
+        assert_eq!(
+            sizing(Cuda, RTX4090, None, Some(24 * GIB), Some(true)),
+            Some((268_435_456, None))
+        );
+    }
+
+    /// What the server runs: the smaller of the threshold it was given and its own tier, and the
+    /// savers as given or as it decides from the card's total.
+    #[test]
+    fn the_server_config_mirrors_the_forks_own_choice() {
+        use super::{sp1_server_config as server, Sp1Config};
+        // Nothing set: a 4090 runs the fork's tier (402M, an upper bound for its 285M) full, a 16 GB
+        // CUDA card 268M lean, a 12 GB Intel card lean.
+        assert_eq!(
+            server(Cuda, RTX4090, None, None),
+            Some(Sp1Config::full(402_653_184))
+        );
+        assert_eq!(
+            server(Cuda, RTX5080, None, None),
+            Some(Sp1Config::lean(268_435_456))
+        );
+        assert_eq!(
+            server(Intel, ARC_B580, None, None).map(|c| c.lean),
+            Some(true)
+        );
+        // A threshold set caps the server's own; the savers set are what runs, alone or with one.
+        assert_eq!(
+            server(Cuda, RTX4090, Some(268_435_456), Some(true)),
+            Some(Sp1Config::lean(268_435_456))
+        );
+        assert_eq!(
+            server(Cuda, RTX4090, None, Some(true)),
+            Some(Sp1Config::lean(402_653_184))
+        );
+        // Savers unknown and no total: off, the larger need. Nothing at all: nothing to predict.
+        assert_eq!(
+            server(Cuda, None, Some(268_435_456), None),
+            Some(Sp1Config::full(268_435_456))
+        );
+        assert_eq!(server(Cuda, None, None, None), None);
     }
 
     /// These messages are operator-facing and go to a one-line log sink, so a wrapped literal must be
@@ -2471,21 +3787,23 @@ mod tests {
                 needed_bytes: needed.map(|n| n * MIB),
                 ours_in_the_way: ours,
                 total_bytes: total * MIB,
+                evicted_bytes: 0,
             }
             .to_string()
         };
         let msgs = [
-            // 0: a desktop on the 4090 (24,564 less 455 reserved and 2,444 held).
+            // 0: a display holding 2,444 MiB of a 4090 (24,564 less 455 reserved).
             gpu("sp1:cuda:1", 2444, 0, 21665, Some(18278), 24564, false),
             // 1: our risc0 worker on the 5080 was busy (2 MiB of driver bookkeeping is not "foreign").
             gpu("sp1:cuda:0", 2, 1806, 14072, Some(15604), 16303, true),
-            // 2: both a desktop and a busy sibling.
+            // 2: both a display and a busy sibling.
             gpu("sp1:cuda:1", 2444, 7134, 14531, Some(15604), 24564, true),
             // 3: risc0, whose requirement is unmeasured, behind an idle SP1 arena.
             gpu("risc0:cuda:0", 2, 15124, 754, None, 16303, true),
             // 4: nothing but the driver's reservation short of an operator-raised floor.
             gpu("sp1:cuda:0", 2, 0, 15878, Some(16000), 16303, false),
             super::HostMemoryShortage {
+                kind: super::HostMemoryKind::Ram,
                 attempted: false,
                 slot_key: "sp1:cuda:0".to_string(),
                 needed: 18 << 30,
@@ -2495,6 +3813,63 @@ mod tests {
             .to_string(),
         ];
         let has = |i: usize, what: &str| msgs[i].contains(what);
+        // A host shortage names the memory short, and the page file only where commit is.
+        let host = |kind| {
+            super::HostMemoryShortage {
+                kind,
+                attempted: false,
+                slot_key: "sp1:cuda:0".to_string(),
+                needed: 74 << 30,
+                reserved: 0,
+                available: 40 << 30,
+            }
+            .to_string()
+        };
+        let ram = host(super::HostMemoryKind::Ram);
+        assert!(ram.starts_with("host RAM is short for sp1:cuda:0"), "{ram}");
+        assert!(!ram.contains("page file"), "{ram}");
+        let commit = host(super::HostMemoryKind::Commit);
+        assert!(
+            commit.starts_with("Windows commit (RAM plus page file) is short for sp1:cuda:0"),
+            "{commit}"
+        );
+        assert!(
+            commit.contains("40.0 GiB can still be committed"),
+            "{commit}"
+        );
+        assert!(
+            commit.contains("a larger page file adds commit"),
+            "{commit}"
+        );
+        for m in [&ram, &commit] {
+            assert!(!m.contains("  "), "{m}");
+        }
+        // A proof stopped part-way because Windows was paging it off the card: said as such, with
+        // what was off the card and what another program held, and none of a refusal's wording.
+        let stopped = super::GpuMemoryShortage {
+            slot_key: "sp1:cuda:1".to_string(),
+            foreign_bytes: 2_185 * MIB,
+            sibling_bytes: 0,
+            available_bytes: 9_825 * MIB,
+            needed_bytes: None,
+            ours_in_the_way: false,
+            total_bytes: 12_282 * MIB,
+            evicted_bytes: 9_866 * MIB,
+        }
+        .to_string();
+        assert!(
+            stopped.starts_with(
+                "sp1:cuda:1 was stopped part-way: Windows was moving 9866 MiB of its proof's memory"
+            ),
+            "{stopped}"
+        );
+        assert!(
+            stopped.contains("(2185 MiB of the card's 12282 MiB is held by other processes)"),
+            "{stopped}"
+        );
+        assert!(stopped.contains("runs again where it fits"), "{stopped}");
+        assert!(!stopped.contains("needs that memory freed"), "{stopped}");
+        assert!(!stopped.contains("  "), "{stopped}");
         // A foreign occupant is named, with the advice to remove it; nothing of ours is invented.
         assert!(has(0, "2444 MiB is held by another process"), "{}", msgs[0]);
         assert!(has(0, "Close whatever"), "{}", msgs[0]);
@@ -2547,15 +3922,21 @@ mod tests {
         }
     }
 
-    /// The server's own tier from the card's TOTAL, as `local_gpu_opts` computes it.
+    /// The server's own tier from the card's TOTAL, as the pinned server's `local_gpu_opts` computes
+    /// it for CUDA (an upper bound for the other backends).
     #[test]
     fn the_fork_tier_follows_the_cards_total() {
         use super::sp1_fork_threshold_for_total_vram as fork;
         const MIB: u64 = 1024 * 1024;
         assert_eq!(
             fork(16_303 * MIB),
-            134_217_728,
+            268_435_456,
             "RTX 5080: ceil(15.92) + 4 = 20"
+        );
+        assert_eq!(
+            fork(12_282 * MIB),
+            268_435_456,
+            "RTX 4070: ceil(11.99) + 4 = 16"
         );
         assert_eq!(
             fork(24_564 * MIB),
@@ -2564,7 +3945,7 @@ mod tests {
         );
         assert_eq!(
             fork(16 * 1024 * MIB),
-            134_217_728,
+            268_435_456,
             "exactly 16 GiB: 16 + 4 = 20"
         );
         assert_eq!(
@@ -2585,6 +3966,15 @@ mod tests {
         assert!(is_gpu_oom("CUDA_ERROR_OUT_OF_MEMORY"));
         assert!(is_gpu_oom("hipErrorOutOfMemory"));
         assert!(is_gpu_oom("cudaMalloc failed"));
+        // An Arc Pro B70's two answers to a risc0 segment size too large for it.
+        assert!(is_gpu_oom(
+            "Intel GPU error: level_zero backend failed with error: 39 \
+             (UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY)"
+        ));
+        assert!(is_gpu_oom(
+            "Intel GPU error: level_zero backend failed with error: 40 \
+             (UR_RESULT_ERROR_OUT_OF_RESOURCES)"
+        ));
         assert!(is_gpu_oom(
             "Native API failed. Native API returns: 39 (UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY)"
         ));
@@ -2608,6 +3998,7 @@ mod tests {
             po2: Some(20),
             program_id: Some([7u8; 32]),
             witness: None,
+            measured: None,
         };
         let bytes = bincode::serialize(&cmd).unwrap();
         let decoded: WorkerCommand = bincode::deserialize(&bytes).unwrap();
@@ -2619,6 +4010,7 @@ mod tests {
                 po2,
                 program_id,
                 witness,
+                measured: _,
             } => {
                 assert_eq!(request_id, 42);
                 assert_eq!(elf, vec![1, 2, 3]);

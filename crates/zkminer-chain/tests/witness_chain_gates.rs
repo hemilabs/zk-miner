@@ -744,7 +744,10 @@ async fn the_governance_watcher_syncs_polls_in_bounded_ranges_and_broadcasts_abo
         let c = chain.lock().unwrap();
         assert_eq!(
             c.log_queries.iter().map(|q| (q.0, q.1)).collect::<Vec<_>>(),
-            vec![(1_001, 1_040), (1_041, 1_080), (1_081, 1_100)]
+            // Each poll's first range reads the 32 blocks before it again (a lagging replica's
+            // empty answer is not the last word); the start-up history in them, 970-990, was not
+            // applied again (the one abort above is the live claim).
+            vec![(969, 1_040), (1_041, 1_080), (1_049, 1_100)]
         );
         assert!(
             !c.methods.contains(&"eth_blockNumber".to_string()),
@@ -756,6 +759,30 @@ async fn the_governance_watcher_syncs_polls_in_bounded_ranges_and_broadcasts_abo
         view.witness_lock_gate(job_live, ps(), 10_000),
         Err(GateRefusal::RegistryPaused)
     );
+
+    // A cancel in a block already scanned, which the replica that answered had not seen yet: the
+    // next poll's overlap finds it, and the one after does not announce it again.
+    let job_late = B256::repeat_byte(0x77);
+    {
+        let mut c = chain.lock().unwrap();
+        let cancel = IHemiProveFulfill::JobCancelled {
+            jobId: job_late,
+            caller: OTHER,
+            refundAmount: U256::from(1u64),
+            bonusBurned: U256::ZERO,
+        };
+        c.logs.push(log_json(ROUTER, &cancel, 1_095, 0, tx));
+        c.head = 1_101;
+    }
+    cl.set_head_block(1_101);
+    assert_eq!(watcher.poll_once().await.unwrap().aborts, 1);
+    assert_eq!(aborts.try_recv().unwrap().job_id, job_late);
+    {
+        chain.lock().unwrap().head = 1_102;
+    }
+    cl.set_head_block(1_102);
+    assert_eq!(watcher.poll_once().await.unwrap().aborts, 0);
+    assert!(aborts.try_recv().is_err());
 
     // Unpause and the swap lands: the gate then only refuses on the pending upgrade.
     {

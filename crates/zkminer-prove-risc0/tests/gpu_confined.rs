@@ -47,7 +47,9 @@ impl Worker {
         write_message(&mut self.stdin, cmd).unwrap();
         loop {
             match self.recv() {
-                WorkerResponse::Progress { .. } | WorkerResponse::SetupProgress { .. } => {}
+                WorkerResponse::Progress { .. }
+                | WorkerResponse::SetupProgress { .. }
+                | WorkerResponse::ProveStage { .. } => {}
                 other => return other,
             }
         }
@@ -200,6 +202,7 @@ fn a_confined_gpu_worker_proves() {
         po2: Some(po2),
         program_id: Some(image_id),
         witness: None,
+        measured: None,
     }) {
         WorkerResponse::ProofResult {
             journal,

@@ -27,6 +27,74 @@ pub struct ZkMinerConfig {
     /// The network guard's operator settings. Not written when empty.
     #[serde(default, skip_serializing_if = "EgressConfig::is_empty")]
     pub egress: EgressConfig,
+    /// Where guest ELFs stored on Hemi as contract code are read. Not written when empty.
+    #[serde(default, skip_serializing_if = "ArtifactsConfig::is_empty")]
+    pub artifacts: ArtifactsConfig,
+}
+
+/// `[artifacts]`: the endpoint guest ELFs stored on Hemi as contract code (`hemi-code://` storage
+/// URIs of the Custom type) are read from. Without `rpc_url` those URIs are skipped and a program's
+/// other URIs serve its ELF, as before. Unknown keys are refused.
+///
+/// The witness broker's own file has an `[artifacts]` table too, for witness builders; this one
+/// is the miner's, for ELFs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactsConfig {
+    /// A JSON-RPC endpoint of the chain in `[chain] chain_id`, on another host than `[chain]
+    /// rpc_url`: a program's registrant chooses how many chunks every miner reads before it can
+    /// measure the program's jobs (up to 1,224 `eth_getCode` reads), and those reads must not delay
+    /// claims and fulfils on the chain RPC or count against its rate limit. The same host is
+    /// allowed only in developer mode (`[dev] private_network`), for a local test node. It may
+    /// carry a provider key: it is never logged (logs name its host). Default: unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc_url: Option<String>,
+    /// Ceiling on JSON-RPC requests per second to `rpc_url` (a batch of chunk reads is one
+    /// request). Default: 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_requests_per_sec: Option<u32>,
+    /// The largest ELF read this way, in bytes: a manifest declaring more is skipped before any
+    /// chunk is read. At most 30,079,800 (what one manifest can list). Default: 16 MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_elf_bytes: Option<u64>,
+}
+
+/// The default `[artifacts] max_requests_per_sec`.
+pub const DEFAULT_ARTIFACT_REQUESTS_PER_SEC: u32 = 2;
+/// The default `[artifacts] max_elf_bytes`.
+pub const DEFAULT_MAX_HEMI_CODE_ELF_BYTES: u64 = 16 << 20;
+/// The largest artifact one manifest can describe: its most chunks, each at most a full chunk body.
+pub const MAX_HEMI_CODE_ARTIFACT_BYTES: u64 = zkminer_witness::manifest::MAX_MANIFEST_CHUNKS as u64
+    * zkminer_witness::manifest::MAX_CHUNK_BODY as u64;
+
+impl ArtifactsConfig {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// `max_requests_per_sec`, or its default.
+    pub fn requests_per_sec(&self) -> u32 {
+        self.max_requests_per_sec
+            .unwrap_or(DEFAULT_ARTIFACT_REQUESTS_PER_SEC)
+    }
+
+    /// `max_elf_bytes`, or its default.
+    pub fn elf_bytes(&self) -> u64 {
+        self.max_elf_bytes
+            .unwrap_or(DEFAULT_MAX_HEMI_CODE_ELF_BYTES)
+    }
+}
+
+/// The host of `url`, lowercased and without IPv6 brackets; `None` when it does not parse or has
+/// none.
+fn url_host(url: &str) -> Option<String> {
+    let u = zkminer_netguard::Url::parse(url).ok()?;
+    let host = u.host_str()?;
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    Some(bare.trim_end_matches('.').to_ascii_lowercase())
 }
 
 /// `[dev]`: developer settings. Unknown keys are refused, so a misspelt switch fails loudly instead
@@ -281,7 +349,9 @@ pub struct ChainConfig {
     #[serde(default)]
     pub fulfill_gas_limit: Option<u64>,
     /// Key-wide ceiling (gwei) for the fulfil and release fee ladders (handoff §10): an unmined
-    /// fulfil is re-published at the same nonce with both fees raised >= 12.5% up to this ceiling.
+    /// fulfil is re-published at the same nonce with both fees raised >= 12.5%, its tip up to this
+    /// ceiling or to 8 x the nonce's first max fee where that is higher (its max fee only to what
+    /// the node admits).
     /// Size it from what the cheapest lock this key takes is worth: `(price + lockedCollateral) x
     /// ETH-per-HEMI / ~643k gas` (about 3.6-4.7 gwei for 15-50 HEMI jobs at 50,000 HEMI/ETH). A low
     /// ceiling makes holding our fulfil out of blocks cheap; fund the key for `fulfil gas limit x
@@ -416,12 +486,10 @@ pub struct ProverConfig {
     /// A proof taking T hours must net at least (threshold × T/24) HEMI after electricity costs.
     #[serde(default = "default_min_profit")]
     pub min_profit_threshold: f64,
-    /// Multiplier for estimated proving time to set safety margin before deadline.
+    /// Multiplier for estimated proving time to set safety margin before deadline: at least 1 (no
+    /// margin) and at most 100.
     #[serde(default = "default_deadline_safety")]
     pub deadline_safety_margin: f64,
-    /// "auto", "aggressive", "conservative"
-    #[serde(default = "default_strategy")]
-    pub strategy: String,
     /// Electricity cost in USD/kWh for cost modeling.
     #[serde(default = "default_electricity_cost")]
     pub electricity_cost_kwh: f64,
@@ -443,7 +511,7 @@ pub struct ProverConfig {
     #[serde(default = "default_gas_cost")]
     pub gas_cost_usd: f64,
     /// Maximum time (seconds) for a single proof. Worker is killed after this.
-    /// 0 = no timeout (not recommended for production).
+    /// Values under 60, 0 included, are taken as 60: a proof always has a timeout.
     #[serde(default = "default_proving_timeout")]
     pub proving_timeout_secs: u64,
     /// Maximum time (seconds) for one step of a worker's benchmark: its warm-up, each program,
@@ -472,7 +540,8 @@ pub struct ProverConfig {
     pub risc0_groth16_selector: Option<String>,
     /// The segment size (po2) a card measures and proves risc0 jobs at, keyed by its benchmark device
     /// id (`gpu0`, `gpu1`, … for NVIDIA cards, `gpu-rocm0`, … for AMD; the log lists them), e.g.
-    /// `{ gpu1 = 19 }`: for a card the default (20, or nothing under 14 GiB of VRAM) or its
+    /// `{ gpu1 = 19 }`: for a card the default (on NVIDIA 20 from 14 GiB of VRAM, 19 from 9.8 GiB,
+    /// 18 from 6.5 GiB, nothing under that; on AMD and Intel 20 from 14 GiB) or its
     /// calibration doesn't suit. Held to 16..=22. The Settings screen's Advanced rows override it for
     /// the session. Not written when empty, so `zkminer init` leaves no empty table at the end of the
     /// file for a later line to land in.
@@ -493,6 +562,18 @@ pub struct ProverConfig {
     /// written when unset, so `zkminer init` leaves it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sp1_metal: Option<bool>,
+    /// The most of the total stake that every lock this miner holds and has not settled (fulfilled,
+    /// released, slashed) may come to together, from more than 0 up to 1. A job that would take the
+    /// locks held over it waits until some settle. A miner that cannot reach the chain until its
+    /// locks' deadlines pass is slashed for all of them, and job submitters cost nothing to make, so
+    /// this bounds what such an outage (a targeted DDoS, say) can cost. `1` lets the whole stake be
+    /// locked. Never under the deployment's per-job minimum, so a small stake still holds one job.
+    #[serde(default = "default_max_locked_stake_fraction")]
+    pub max_locked_stake_fraction: f64,
+}
+
+fn default_max_locked_stake_fraction() -> f64 {
+    0.5
 }
 
 fn default_skip_benchmark_gate() -> bool {
@@ -510,9 +591,6 @@ fn default_min_profit() -> f64 {
 fn default_deadline_safety() -> f64 {
     1.5
 }
-fn default_strategy() -> String {
-    "auto".to_string()
-}
 fn default_electricity_cost() -> f64 {
     0.12
 }
@@ -525,13 +603,17 @@ fn default_system_watts() -> f64 {
     75.0
 }
 fn default_proving_timeout() -> u64 {
-    // Watchdog cap for a WEDGED GPU (kernel that never returns). 10 min comfortably
-    // covers the slowest realistic single proof on these cards (~150M cycles at
-    // ~1.25M cps ≈ 2 min + Groth16), while catching a wedge far sooner than the old
-    // 30 min. Committed-cycle jobs are scaled tighter still (see run.rs). Lower this
-    // for a small-job-only workload if you want wedges caught faster.
-    600
+    PROVING_TIMEOUT_DEFAULT_SECS
 }
+
+/// The cap on one proof attempt. A measured job's watchdog is already sized on the job (four times
+/// its expected time on the slowest card it was planned for), which is what catches a wedged GPU;
+/// this cap bounds that, and the miner skips any job whose attempt would need longer. The old 600
+/// assumed proofs of about 150M cycles; open-market jobs of 500M+ cycles take longer than that on a
+/// 12 GB card and were all skipped as "too large", whatever their fulfilment window.
+const PROVING_TIMEOUT_DEFAULT_SECS: u64 = 3600;
+/// The default before it was raised, which `zkminer init` wrote into config files.
+const PROVING_TIMEOUT_OLD_DEFAULT_SECS: u64 = 600;
 fn default_benchmark_timeout() -> u64 {
     // A bound on each step of a benchmark (its warm-up, each program, each zkOP/s proof), not on the
     // whole run: an Arc A770's RISC Zero suite and score take over 30 minutes, and its slowest
@@ -557,6 +639,16 @@ impl ProverConfig {
             secs => Some(std::time::Duration::from_secs(secs)),
         }
     }
+
+    /// The per-attempt proving cap in seconds, as the miner starts with it (the Settings screen can
+    /// change it for the session). A config still carrying the old default gets the new one: that
+    /// value was never a choice, and it made every job above about 500M cycles unclaimable.
+    pub fn proving_timeout_secs(&self) -> u64 {
+        match self.proving_timeout_secs {
+            PROVING_TIMEOUT_OLD_DEFAULT_SECS => PROVING_TIMEOUT_DEFAULT_SECS,
+            secs => secs,
+        }
+    }
 }
 fn default_token_price() -> f64 {
     0.80
@@ -572,7 +664,6 @@ impl Default for ProverConfig {
             queue_horizon_secs: 0, // look-ahead off by default: preserves one-job-per-GPU
             min_profit_threshold: default_min_profit(),
             deadline_safety_margin: default_deadline_safety(),
-            strategy: default_strategy(),
             electricity_cost_kwh: default_electricity_cost(),
             system_power_watts: default_system_watts(),
             token_price_usd: default_token_price(),
@@ -585,6 +676,7 @@ impl Default for ProverConfig {
             risc0_job_po2: HashMap::new(),
             skip_benchmark_gate: default_skip_benchmark_gate(),
             sp1_metal: None,
+            max_locked_stake_fraction: default_max_locked_stake_fraction(),
         }
     }
 }
@@ -816,6 +908,47 @@ impl ZkMinerConfig {
         }
         self.egress_deny()?;
         self.egress_facts_options()?;
+        self.validate_artifacts()?;
+        Ok(())
+    }
+
+    /// Refuses a malformed `[artifacts]`: an `rpc_url` that is not `http(s)://` with a host, or on
+    /// `[chain] rpc_url`'s host outside developer mode; a zero request rate; an ELF cap of zero or
+    /// above what one manifest can describe.
+    pub fn validate_artifacts(&self) -> Result<()> {
+        let a = &self.artifacts;
+        if let Some(url) = &a.rpc_url {
+            // The URL may carry a provider key: never repeat it in an error.
+            let parsed = zkminer_netguard::Url::parse(url)
+                .map_err(|_| anyhow::anyhow!("[artifacts] rpc_url is not a URL"))?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                anyhow::bail!("[artifacts] rpc_url must be http:// or https://");
+            }
+            let Some(host) = url_host(url) else {
+                anyhow::bail!("[artifacts] rpc_url has no host");
+            };
+            if url_host(&self.chain.rpc_url).as_deref() == Some(host.as_str())
+                && self.net_mode() != zkminer_netguard::NetMode::DevPrivate
+            {
+                anyhow::bail!(
+                    "[artifacts] rpc_url is on {host}, the host of [chain] rpc_url: use an endpoint \
+                     on another host, so that reading programs' ELFs (as many reads as a \
+                     registrant chooses) cannot delay claims and fulfils or spend the chain RPC's \
+                     rate limit"
+                );
+            }
+        }
+        if a.max_requests_per_sec == Some(0) {
+            anyhow::bail!("[artifacts] max_requests_per_sec must be positive");
+        }
+        if let Some(n) = a.max_elf_bytes {
+            if n == 0 || n > MAX_HEMI_CODE_ARTIFACT_BYTES {
+                anyhow::bail!(
+                    "[artifacts] max_elf_bytes must be 1..={MAX_HEMI_CODE_ARTIFACT_BYTES} (what one \
+                     manifest can describe)"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -869,6 +1002,23 @@ impl ZkMinerConfig {
                 );
             }
         }
+        let f = self.prover.max_locked_stake_fraction;
+        if !(f.is_finite() && f > 0.0 && f <= 1.0) {
+            anyhow::bail!(
+                "prover.max_locked_stake_fraction must be more than 0 and at most 1 (got {f}): the \
+                 share of the stake every lock held at once may come to; omit it for the default 0.5"
+            );
+        }
+        // At least 1: under it the deadline check shrinks the estimate and claims jobs that cannot
+        // finish. Finite and bounded: it multiplies a duration (`Duration::from_secs_f64` panics on a
+        // negative, NaN or overflowing product).
+        let m = self.prover.deadline_safety_margin;
+        if !(m.is_finite() && (1.0..=100.0).contains(&m)) {
+            anyhow::bail!(
+                "prover.deadline_safety_margin must be from 1 to 100 (got {m}): the factor a proof's \
+                 estimated time is multiplied by against its deadline; omit it for the default 1.5"
+            );
+        }
         if self.contracts.hemi_prove.is_empty() {
             anyhow::bail!(
                 "hemi_prove address not set. Run `zkminer init` and edit ~/.zkminer/config.toml"
@@ -879,7 +1029,7 @@ impl ZkMinerConfig {
                 "hemi_token address not set. Run `zkminer init` and edit ~/.zkminer/config.toml"
             );
         }
-        if self.prover.token_price_usd <= 0.0 {
+        if !(self.prover.token_price_usd.is_finite() && self.prover.token_price_usd > 0.0) {
             anyhow::bail!(
                 "token_price_usd must be positive (used as divisor in profitability calculation)"
             );
@@ -940,6 +1090,127 @@ mod validation_tests {
             assert_eq!(again.prover.sp1_metal, want, "{line}");
         }
         assert!(parse("[prover]\nsp1_metal = \"yes\"\n").is_err());
+    }
+
+    /// `[artifacts]`: off unless `rpc_url` is set, defaults filled in, unknown keys refused, and
+    /// not written back when empty.
+    #[test]
+    fn artifacts_parse_with_defaults_and_refuse_unknown_keys() {
+        let c = ZkMinerConfig::default();
+        assert_eq!(c.artifacts.rpc_url, None);
+        assert_eq!(c.artifacts.requests_per_sec(), 2);
+        assert_eq!(c.artifacts.elf_bytes(), 16 << 20);
+        assert!(!toml::to_string(&c).unwrap().contains("artifacts"));
+        let c = parse(
+            "[artifacts]\nrpc_url = \"https://artifacts.example/rpc\"\nmax_requests_per_sec = 5\n\
+             max_elf_bytes = 1000\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.artifacts.rpc_url.as_deref(),
+            Some("https://artifacts.example/rpc")
+        );
+        assert_eq!(c.artifacts.requests_per_sec(), 5);
+        assert_eq!(c.artifacts.elf_bytes(), 1000);
+        c.validate_network().unwrap();
+        assert!(toml::to_string(&c).unwrap().contains("[artifacts]"));
+        assert!(parse("[artifacts]\nrpc_urll = \"https://a.example\"\n").is_err());
+    }
+
+    /// An `[artifacts] rpc_url` on the chain RPC's host is refused, except in developer mode for a
+    /// local test node; a malformed URL, a zero rate and an ELF cap out of range are refused, and
+    /// no error repeats the URL (it may carry a key).
+    #[test]
+    fn artifacts_are_validated() {
+        let with = |url: &str| {
+            let mut c = ZkMinerConfig::default();
+            c.chain.rpc_url = "https://rpc.hemi.network/v1/chainkey".into();
+            c.artifacts.rpc_url = Some(url.into());
+            c
+        };
+        let err = |c: &ZkMinerConfig| c.validate_network().unwrap_err().to_string();
+        let e = err(&with("https://RPC.hemi.network./artifacts/s3cr3t"));
+        assert!(e.contains("another host"), "{e}");
+        assert!(!e.contains("s3cr3t"), "{e}");
+        with("https://artifacts.example/v1/key")
+            .validate_network()
+            .unwrap();
+        for bad in ["ftp://a.example/", "not a url s3cr3t", "unix:/run/s3cr3t"] {
+            let e = err(&with(bad));
+            assert!(e.contains("[artifacts] rpc_url"), "{bad}: {e}");
+            assert!(!e.contains("s3cr3t"), "{bad}: {e}");
+        }
+        // One local node serves both in developer mode, on a test chain.
+        let mut c = with("http://127.0.0.1:8545");
+        c.chain.rpc_url = "http://127.0.0.1:8545".into();
+        c.chain.chain_id = 31337;
+        assert!(err(&c).contains("another host"));
+        c.dev.private_network = true;
+        c.dev.chain_id = Some(31337);
+        c.validate_network().unwrap();
+
+        let mut c = ZkMinerConfig::default();
+        c.artifacts.max_requests_per_sec = Some(0);
+        assert!(err(&c).contains("max_requests_per_sec"));
+        for n in [0, MAX_HEMI_CODE_ARTIFACT_BYTES + 1] {
+            let mut c = ZkMinerConfig::default();
+            c.artifacts.max_elf_bytes = Some(n);
+            assert!(err(&c).contains("max_elf_bytes"), "{n}");
+        }
+        let mut c = ZkMinerConfig::default();
+        c.artifacts.max_elf_bytes = Some(MAX_HEMI_CODE_ARTIFACT_BYTES);
+        c.validate_network().unwrap();
+        assert_eq!(MAX_HEMI_CODE_ARTIFACT_BYTES, 30_079_800);
+    }
+
+    /// The share of the stake every held lock may come to together: half unless set, and only from
+    /// more than 0 up to 1.
+    #[test]
+    fn max_locked_stake_fraction_defaults_to_half_and_is_held_to_its_range() {
+        let default = |c: ZkMinerConfig| c.prover.max_locked_stake_fraction;
+        assert_eq!(default(ZkMinerConfig::default()), 0.5);
+        assert_eq!(default(parse("[prover]\n").unwrap()), 0.5);
+        let c = parse("[prover]\nmax_locked_stake_fraction = 0.3\n").unwrap();
+        assert_eq!(c.prover.max_locked_stake_fraction, 0.3);
+        let refused = |f: f64| {
+            let mut c = ZkMinerConfig::default();
+            c.prover.max_locked_stake_fraction = f;
+            c.validate_for_chain()
+                .err()
+                .is_some_and(|e| e.to_string().contains("max_locked_stake_fraction"))
+        };
+        for f in [0.0, -0.5, 1.01, f64::NAN, f64::INFINITY] {
+            assert!(refused(f), "{f}");
+        }
+        for f in [0.01, 0.5, 1.0] {
+            assert!(!refused(f), "{f}");
+        }
+    }
+
+    /// The deadline safety margin is from 1 (no margin) to 100: under 1 it would claim jobs that
+    /// cannot finish, and a NaN, negative or huge one would panic the evaluator.
+    #[test]
+    fn deadline_safety_margin_is_held_to_its_range() {
+        let refused = |m: f64| {
+            let mut c = ZkMinerConfig::default();
+            c.prover.deadline_safety_margin = m;
+            c.validate_for_chain()
+                .err()
+                .is_some_and(|e| e.to_string().contains("deadline_safety_margin"))
+        };
+        for m in [0.0, 0.9, -1.0, 101.0, 1e300, f64::NAN, f64::INFINITY] {
+            assert!(refused(m), "{m}");
+        }
+        for m in [1.0, 1.5, 5.0, 100.0] {
+            assert!(!refused(m), "{m}");
+        }
+        let mut c = ZkMinerConfig::default();
+        c.contracts.hemi_prove = "0x00000000000000000000000000000000000000CC".into();
+        c.contracts.hemi_token = "0x00000000000000000000000000000000000000AA".into();
+        assert!(c.validate_for_chain().is_ok());
+        c.prover.token_price_usd = f64::NAN;
+        let err = c.validate_for_chain().unwrap_err().to_string();
+        assert!(err.contains("token_price_usd"), "{err}");
     }
 
     #[test]
@@ -1122,6 +1393,13 @@ mod validation_tests {
         ] {
             assert!(!rpc_on_loopback(url), "{url}");
         }
+    }
+
+    /// `prover.strategy` was parsed and shown but never read; it is gone, and a config that still
+    /// sets it loads.
+    #[test]
+    fn a_config_that_still_sets_the_old_strategy_loads() {
+        assert!(parse("[prover]\nstrategy = \"aggressive\"\n").is_ok());
     }
 
     #[test]
@@ -1311,5 +1589,17 @@ mod validation_tests {
                 );
             }
         }
+    }
+
+    /// A config `zkminer init` wrote with the old 600 s default gets the new one; any other value,
+    /// including one the operator chose, stands.
+    #[test]
+    fn the_old_proving_timeout_default_is_upgraded() {
+        let mut p = ProverConfig::default();
+        assert_eq!(p.proving_timeout_secs(), 3600);
+        p.proving_timeout_secs = 600;
+        assert_eq!(p.proving_timeout_secs(), 3600);
+        p.proving_timeout_secs = 900;
+        assert_eq!(p.proving_timeout_secs(), 900);
     }
 }

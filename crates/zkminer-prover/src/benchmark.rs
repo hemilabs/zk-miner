@@ -118,6 +118,23 @@ pub struct DeviceBenchmark {
     /// estimate rather than treating an unmeasured backend as free.
     #[serde(default)]
     pub host_peak_bytes: Option<u64>,
+    /// The segment size (po2) a risc0 row's suite was proved at (`risc0_benchmark_po2`), which
+    /// `throughput` is the rate at. `None` on other backends, and on a row written before the size
+    /// was the card's own: those were all proved at [`RISC0_DEFAULT_JOB_PO2`].
+    ///
+    /// `#[serde(default)]` for the reason given on `pci_bus_id`.
+    ///
+    /// [`RISC0_DEFAULT_JOB_PO2`]: zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2
+    #[serde(default)]
+    pub benchmark_po2: Option<u8>,
+    /// The largest segment size a risc0 calibration proved on this card, which its kept samples
+    /// (all at or below `max_feasible_po2`) may not show: a sweep that saw a larger size fail keeps
+    /// none above its ceiling. `None` on a row calibrated before this was recorded, or never
+    /// calibrated.
+    ///
+    /// `#[serde(default)]` for the reason given on `pci_bus_id`.
+    #[serde(default)]
+    pub highest_proved_po2: Option<u8>,
 }
 
 fn default_po2() -> u8 {
@@ -125,7 +142,7 @@ fn default_po2() -> u8 {
 }
 
 /// A single measured throughput data point at a specific po2 value.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Po2Sample {
     pub po2: u8,
     pub total_cycles: u64,
@@ -133,6 +150,41 @@ pub struct Po2Sample {
     pub duration_secs: f64,
     /// Derived: total_cycles / duration_secs.
     pub throughput: f64,
+    /// The most device memory the worker held during this proof (its own process tree, as the
+    /// dispatcher reads the card), or `None` when the card could not be read. risc0's allocators keep
+    /// freed buffers and grow into what is free, so this says what the proof took, an upper bound on
+    /// what it needs.
+    #[serde(default)]
+    pub vram_peak_bytes: Option<u64>,
+    /// What was free to the worker when the proof started (`available_to`: the card less the driver's
+    /// reservation and everything else on it, the worker's own memory counted as free).
+    #[serde(default)]
+    pub vram_available_bytes: Option<u64>,
+    /// This size proved twice in a row on the same worker (`sweep_po2`), so it counts towards a
+    /// calibration's ceiling. Absent in suites calibrated before the rule, whose ceiling is a step
+    /// below the highest size that proved.
+    #[serde(default)]
+    pub steady: bool,
+}
+
+/// VRAM a size needs beyond what calibration took to be safe: the margin [`Po2Sample::vram_needed`]
+/// adds to a measured peak.
+pub const RISC0_VRAM_MARGIN_BYTES: u64 = 1024 * 1024 * 1024;
+
+impl Po2Sample {
+    /// What must be free to the worker for this size to run as it ran when calibrated, or `None`
+    /// without a reading: its peak plus [`RISC0_VRAM_MARGIN_BYTES`], but never more than was free
+    /// then. A size whose allocators filled what was free (a 24 GB card at po2 21) needs the whole of
+    /// it again, so any other program on the card sends the proof a size down; one that peaked well
+    /// below it leaves that much for other programs.
+    pub fn vram_needed(&self) -> Option<u64> {
+        let peak = self.vram_peak_bytes?;
+        let needed = peak.saturating_add(RISC0_VRAM_MARGIN_BYTES);
+        Some(match self.vram_available_bytes {
+            Some(available) => needed.min(available),
+            None => needed,
+        })
+    }
 }
 
 /// Performance profile for po2 selection, built from calibration data.
@@ -265,25 +317,86 @@ impl Po2Profile {
     }
 }
 
-/// Cards with less VRAM than this prove no risc0 job at the default segment size unless calibrated
-/// or overridden.
+/// What a card must have beyond a segment size's measured peak ([`RISC0_GPU_MEASURED_PEAK_MIB`]) to
+/// prove at that size by default: the driver's reservation (272-455 MiB on the cards here) and room
+/// for a desktop session. 1,900 MiB keeps the size these cards
+/// were given before the smaller sizes were measured — 20 from 14 GiB — and gives a 12 GB card 19
+/// and an 8 GB one 18.
+pub const RISC0_JOB_VRAM_MARGIN: u64 = 1_900 * 1024 * 1024;
+
+/// The smallest CUDA card that proves risc0 jobs by default: [`RISC0_GPU_MEASURED_PEAK_MIB`]'s
+/// smallest size plus [`RISC0_JOB_VRAM_MARGIN`]. A smaller one needs a size set for it, or a
+/// calibration.
+pub const RISC0_JOB_MIN_VRAM_BYTES: u64 =
+    RISC0_GPU_MEASURED_PEAK_MIB[0].1 * 1024 * 1024 + RISC0_JOB_VRAM_MARGIN;
+
+/// The smallest AMD or Intel card that proves risc0 jobs by default, at the default size: nothing
+/// has measured those vendors' cards per size, so a smaller one needs a size set for it or a
+/// calibration, as every card under this did before the CUDA sizes were measured.
+pub const RISC0_JOB_MIN_VRAM_BYTES_UNMEASURED: u64 = 14 * 1024 * 1024 * 1024;
+
+/// The smallest card of vendor `gpu_tag` that proves risc0 jobs by default.
+pub fn risc0_job_min_vram_bytes(gpu_tag: &str) -> u64 {
+    if gpu_tag == "cuda" {
+        RISC0_JOB_MIN_VRAM_BYTES
+    } else {
+        RISC0_JOB_MIN_VRAM_BYTES_UNMEASURED
+    }
+}
+
+/// The default segment size for a CUDA card of `vram` bytes: the largest MEASURED size, up to
+/// [`RISC0_DEFAULT_JOB_PO2`], whose peak plus [`RISC0_JOB_VRAM_MARGIN`] fits, or `None` when even the
+/// smallest does not. Never an extrapolated size: a card is only given what something has proved.
 ///
-/// A po2-20 Groth16 proof peaked at 12,436 MiB on the 16 GB RTX 5080 (with the Groth16 cache
-/// released between proofs; see `tests/risc0_groth16_vram.rs`), which a 12 GB card cannot hold.
-/// Nothing smaller has been measured, so a smaller card's size has to come from its own calibration
-/// (`zkminer benchmark --calibrate`, real proofs at each size) or from the operator.
-pub const RISC0_JOB_MIN_VRAM_BYTES: u64 = 14 * 1024 * 1024 * 1024;
+/// [`RISC0_DEFAULT_JOB_PO2`]: zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2
+pub fn risc0_default_job_po2_for_vram(vram: u64) -> Option<u8> {
+    RISC0_GPU_MEASURED_PEAK_MIB
+        .iter()
+        .rev()
+        .filter(|(po2, _)| *po2 <= zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2)
+        .find(|(_, mib)| (mib * 1024 * 1024).saturating_add(RISC0_JOB_VRAM_MARGIN) <= vram)
+        .map(|(po2, _)| *po2)
+}
+
+/// The segment size (po2) a risc0 card's benchmark proves the suite at: the size it proves jobs at
+/// before any calibration or operator's size, so the rate it records is the one its jobs run at.
+///
+/// On a CUDA card of known VRAM, the largest measured size that fits
+/// (`risc0_default_job_po2_for_vram`) or, on a card too small for any, the smallest measured one:
+/// its rate still says what the card would do. Anywhere else [`RISC0_DEFAULT_JOB_PO2`], which every
+/// card was benchmarked at before: no AMD or Intel card has been measured per size, and a 12 GB Arc
+/// B580 proves 20. An Apple GPU: the Metal table's size for its idle budget ([`metal_job_po2`]),
+/// which is what its worker proves jobs at by default (the CUDA rule says 20 on every Mac, beyond
+/// the working set of a 16 or 18 GB one).
+///
+/// [`RISC0_DEFAULT_JOB_PO2`]: zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2
+pub fn risc0_benchmark_po2(vram_bytes: Option<u64>, gpu_tag: &str) -> u8 {
+    if gpu_tag == "metal" {
+        return metal_job_po2(vram_bytes);
+    }
+    match vram_bytes {
+        Some(v) if gpu_tag == "cuda" => {
+            risc0_default_job_po2_for_vram(v).unwrap_or(RISC0_GPU_MEASURED_PEAK_MIB[0].0)
+        }
+        _ => zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2,
+    }
+}
 
 /// The segment size (po2) a risc0 card measures and proves jobs at, or `None` for a card that proves
 /// none.
 ///
 /// In order: the operator's size for the card (config or Settings); else, by default,
-/// [`RISC0_DEFAULT_JOB_PO2`] on a card with at least [`RISC0_JOB_MIN_VRAM_BYTES`] or whose VRAM is
-/// unknown (what every card proved at before), or nothing on a smaller one; a calibration (real
+/// [`RISC0_DEFAULT_JOB_PO2`] on a card whose VRAM is unknown (what every card proved at before), or the
+/// largest measured size that fits on a CUDA card (`risc0_default_job_po2_for_vram`: 20 from 14
+/// GiB, 19 on a 12 GB card, 18 on an 8 GB one), 20 on an AMD or Intel card from
+/// [`RISC0_JOB_MIN_VRAM_BYTES_UNMEASURED`], or nothing on a card too small; a calibration (real
 /// Groth16 proofs at each size, see `calibrate_po2_for_suite`) can raise that default to its
 /// measured-fastest size or give a smaller card one, but never lowers it below a size it proved: its
 /// ceiling keeps a step of headroom below the highest size that succeeded, which on the 16 GB 5080 is
-/// 19 where 20 proves. A calibration that saw the default size fail stands.
+/// 19 where 20 proves. A calibration that saw the default size fail stands. On a CUDA or AMD card of
+/// known VRAM, an operator's size is held to the largest the card can hold at all
+/// ([`risc0_po2_vram_ceiling`]: 20 on the 5080), which a configured 21 or 22 would otherwise spill
+/// past. A calibrated size is not: it is a size the card proved twice in a row.
 /// Always within [`RISC0_JOB_PO2_MIN`]..=[`RISC0_JOB_PO2_MAX`]. The size is the card's, not the
 /// job's: a guest can tell the size it runs at, so every job is measured at the size of each card that
 /// may prove it.
@@ -295,24 +408,32 @@ pub fn risc0_job_po2(
     override_po2: Option<u8>,
     row: Option<&DeviceBenchmark>,
     vram_bytes: Option<u64>,
+    gpu_tag: &str,
 ) -> Option<u8> {
     use zkminer_prover_protocol::{RISC0_DEFAULT_JOB_PO2, RISC0_JOB_PO2_MAX, RISC0_JOB_PO2_MIN};
     let in_range = |p: u8| p.clamp(RISC0_JOB_PO2_MIN, RISC0_JOB_PO2_MAX);
     if let Some(p) = override_po2 {
-        return Some(in_range(p));
+        let p = in_range(p);
+        return Some(risc0_po2_vram_ceiling(vram_bytes, gpu_tag).map_or(p, |c| p.min(c)));
     }
+    // A card whose VRAM could not be read this time proves at the size its benchmark ran at, which
+    // was its default when it was read: its rate is that size's, and 20 may not fit it.
+    let benchmarked = row
+        .filter(|db| db.prover_backend == "risc0")
+        .and_then(|db| db.benchmark_po2);
     let default = match vram_bytes {
-        Some(v) if v < RISC0_JOB_MIN_VRAM_BYTES => None,
-        _ => Some(RISC0_DEFAULT_JOB_PO2),
+        Some(v) if gpu_tag == "cuda" => risc0_default_job_po2_for_vram(v),
+        Some(v) if v < RISC0_JOB_MIN_VRAM_BYTES_UNMEASURED => None,
+        Some(_) => Some(RISC0_DEFAULT_JOB_PO2),
+        None => Some(benchmarked.map_or(RISC0_DEFAULT_JOB_PO2, in_range)),
     };
     match row.filter(|db| db.prover_backend == "risc0" && !db.po2_samples.is_empty()) {
         Some(db) => {
             let calibrated = in_range(db.optimal_po2.min(db.max_feasible_po2));
-            // Raised to the default only when the calibration proved the default size: its ceiling
-            // is a step below the highest size that proved when a larger one failed, so one at or
-            // above the default less one. A lower ceiling means the default size failed there (a
-            // display holding VRAM, or a card whose VRAM read failed), and the calibration stands.
-            let proved_default = default.filter(|d| db.max_feasible_po2.saturating_add(1) >= *d);
+            // Raised to the default only when the calibration proved the default size (see
+            // `highest_proved_po2`). A lower ceiling means the default size failed there (a display
+            // holding VRAM, or a card whose VRAM read failed), and the calibration stands.
+            let proved_default = default.filter(|d| highest_proved_po2(db) >= *d);
             Some(proved_default.map_or(calibrated, |d| calibrated.max(d)))
         }
         None => default,
@@ -328,15 +449,18 @@ pub fn risc0_job_po2(
 /// 18), and 20 to any figure of at least [`RISC0_JOB_MIN_VRAM_BYTES`], which only agrees with the
 /// table since M8. A calibrated Metal row is honoured as for any card, and
 /// raised only to the table's size. An operator override still wins. Every other device: unchanged.
+/// `gpu_tag` is the slot's GPU backend (`cuda`, `rocm`, `intel`, `metal`), as [`risc0_job_po2`]
+/// takes it.
 pub fn risc0_slot_job_po2(
     device_id: &str,
+    gpu_tag: &str,
     override_po2: Option<u8>,
     row: Option<&DeviceBenchmark>,
     vram_bytes: Option<u64>,
 ) -> Option<u8> {
     use zkminer_prover_protocol::{RISC0_JOB_PO2_MAX, RISC0_JOB_PO2_MIN};
     if !is_metal_device_id(device_id) {
-        return risc0_job_po2(override_po2, row, vram_bytes);
+        return risc0_job_po2(override_po2, row, vram_bytes, gpu_tag);
     }
     let in_range = |p: u8| p.clamp(RISC0_JOB_PO2_MIN, RISC0_JOB_PO2_MAX);
     if let Some(p) = override_po2 {
@@ -346,7 +470,7 @@ pub fn risc0_slot_job_po2(
     match row.filter(|db| db.prover_backend == "risc0" && !db.po2_samples.is_empty()) {
         Some(db) => {
             let calibrated = in_range(db.optimal_po2.min(db.max_feasible_po2));
-            let proved_default = db.max_feasible_po2.saturating_add(1) >= default;
+            let proved_default = highest_proved_po2(db) >= default;
             Some(if proved_default {
                 calibrated.max(default)
             } else {
@@ -355,6 +479,20 @@ pub fn risc0_slot_job_po2(
         }
         None => Some(default),
     }
+}
+
+/// The highest size a calibrated row's card proved in steady state: its `highest_proved_po2`, which
+/// a calibration by the steady-state rule records (`sweep_po2`: the sizes that proved twice in a row,
+/// marked `steady`, the highest of which is its ceiling). A row from before it was recorded has a
+/// ceiling a step below the highest size that proved.
+fn highest_proved_po2(db: &DeviceBenchmark) -> u8 {
+    db.highest_proved_po2.unwrap_or_else(|| {
+        if db.po2_samples.iter().any(|s| s.steady) {
+            db.max_feasible_po2
+        } else {
+            db.max_feasible_po2.saturating_add(1)
+        }
+    })
 }
 
 /// Whether a benchmark device id names an Apple GPU (`WorkerPool::gpu_device_id("metal", ..)`).
@@ -372,6 +510,52 @@ pub fn metal_job_po2(vram_bytes: Option<u64>) -> u8 {
     }
 }
 
+/// The largest segment size a CUDA or AMD card of `vram` bytes can hold at all: the largest whose
+/// peak (`risc0_gpu_peak` on CUDA, [`RISC0_AMD_MEASURED_PEAK_MIB`] on ROCm: measured to 20,
+/// extrapolated above) is within the card's total, with no margin: 20 on a 16 GB RTX 5080 or RX
+/// 9070 XT, 21 on a 24 GB RTX 4090 or RX 7900 XTX. This is not the default size ([`risc0_default_job_po2_for_vram`]) but the size above which
+/// a proof cannot fit, which [`risc0_job_po2`] holds an operator's size to and a calibration sweep
+/// stops at. The Groth16 cache is not counted: a worker on a card of 20-48 GiB releases it before a
+/// proof above the default size, and on a larger card it fits beside any size.
+///
+/// A size past it does not fail under Windows: the driver's system-memory fallback spills it, and
+/// a spilled proof runs several times slower and can come out invalid (po2 22 on the 16 GB RTX 5080:
+/// 3 invalid of 8), and has left the driver needing a reboot to recover the card (po2 21 on the
+/// 5080). On Linux it runs out of memory after the time of a proof.
+///
+/// `None`, no ceiling: an Intel or Apple card (nothing has measured their peaks), a card of unknown
+/// size or one too small for the smallest size (it gets no default size either), and with the
+/// free-VRAM checks off (`ZKMINER_MIN_AVAILABLE_VRAM_MB=0`, which lifts this as it lifts them).
+pub fn risc0_po2_vram_ceiling(vram: Option<u64>, gpu_tag: &str) -> Option<u8> {
+    use zkminer_prover_protocol::{RISC0_JOB_PO2_MAX, RISC0_JOB_PO2_MIN};
+    let table = match gpu_tag {
+        "cuda" => RISC0_GPU_MEASURED_PEAK_MIB,
+        "rocm" => RISC0_AMD_MEASURED_PEAK_MIB,
+        _ => return None,
+    };
+    let vram = vram?;
+    if crate::discovery::free_vram_checks_off() {
+        return None;
+    }
+    (RISC0_JOB_PO2_MIN..=RISC0_JOB_PO2_MAX)
+        .rev()
+        .find(|p| risc0_peak_from(table, *p) <= vram)
+}
+
+/// The largest job size whose peak (`risc0_gpu_peak`: measured to 20, extrapolated above) plus
+/// [`RISC0_JOB_VRAM_MARGIN`] fits a CUDA card of `vram` bytes (0 on one too small for any), or
+/// `None` when that is unknown (VRAM not read, or another vendor's card, whose peaks nothing has
+/// measured). For pricing a size above it (`risc0_job_throughput`), never for choosing one: above
+/// 20 the figures are an extrapolation.
+pub fn risc0_largest_fitting_po2(vram: Option<u64>, gpu_tag: &str) -> Option<u8> {
+    use zkminer_prover_protocol::{RISC0_JOB_PO2_MAX, RISC0_JOB_PO2_MIN};
+    let vram = vram.filter(|_| gpu_tag == "cuda")?;
+    let fits = (RISC0_JOB_PO2_MIN..=RISC0_JOB_PO2_MAX)
+        .rev()
+        .find(|p| risc0_gpu_peak(*p).saturating_add(RISC0_JOB_VRAM_MARGIN) <= vram);
+    Some(fits.unwrap_or(0))
+}
+
 /// Throughput factor per segment-size step below the smallest size a row was measured at.
 ///
 /// Recursion (lift/join) costs per segment, so it doubles per step down while the segments themselves
@@ -380,26 +564,52 @@ pub fn metal_job_po2(vram_bytes: Option<u64>) -> u8 {
 /// a bound, however far down.
 pub const RISC0_PO2_STEP_DOWN_FACTOR: f64 = 0.5;
 
-/// The throughput (cycles/s) to plan a risc0 job on this card at `po2`, the card's job size.
-///
-/// The row's throughput was measured at [`RISC0_DEFAULT_JOB_PO2`]. A calibrated card is held to the
-/// lower of that and its measured rate at `po2` (which includes the Groth16 wrap). Below the smallest
-/// size either was measured at, each step down is charged [`RISC0_PO2_STEP_DOWN_FACTOR`]; above it,
-/// nothing is credited.
+/// Throughput factor per segment-size step above the largest size a row was measured at, when that
+/// size is below [`RISC0_DEFAULT_JOB_PO2`]: a card benchmarked or calibrated below it is one its
+/// measured peaks say the next size does not fit (`risc0_benchmark_po2`), so a size set above that
+/// spills into system memory under Windows, or fails. On the 12 GB RTX 4070, measured at 19, the
+/// suite took ~14 minutes at 20 against 4 at 19, and po2 21 ran at 0.24M c/s against 1.22M: a
+/// quarter per step.
 ///
 /// [`RISC0_DEFAULT_JOB_PO2`]: zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2
-pub fn risc0_job_throughput(row: &DeviceBenchmark, po2: u8) -> f64 {
-    let (rate, lowest) = match Po2Profile::from_device_benchmark(row) {
+pub const RISC0_PO2_STEP_UP_UNFIT_FACTOR: f64 = 0.25;
+
+/// The throughput (cycles/s) to plan a risc0 job on this card at `po2`, the card's job size.
+///
+/// The row's throughput was measured at its `benchmark_po2` ([`RISC0_DEFAULT_JOB_PO2`] on a row
+/// without one). A calibrated card is held to the lower of that and its measured rate at `po2`
+/// (which includes the Groth16 wrap). Below the smallest size either was measured at, each step
+/// down is charged [`RISC0_PO2_STEP_DOWN_FACTOR`]. Above the largest, nothing is credited, and each
+/// step above a size the card is not known to hold is charged [`RISC0_PO2_STEP_UP_UNFIT_FACTOR`]:
+/// above the largest measured size on a card measured only below [`RISC0_DEFAULT_JOB_PO2`] (one too
+/// small for it), else above `largest_fit` (`risc0_largest_fitting_po2`, the card's VRAM against
+/// the peaks), or the largest size measured if that is higher. An operator's size, or the default
+/// on a card whose VRAM could not be read, may not fit the card.
+///
+/// [`RISC0_DEFAULT_JOB_PO2`]: zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2
+pub fn risc0_job_throughput(row: &DeviceBenchmark, po2: u8, largest_fit: Option<u8>) -> f64 {
+    let benchmarked = row
+        .benchmark_po2
+        .unwrap_or(zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2);
+    let (rate, lowest, highest) = match Po2Profile::from_device_benchmark(row) {
         Some(profile) => {
             let lowest = profile.samples.iter().map(|s| s.po2).min().unwrap_or(po2);
-            (row.throughput.min(profile.throughput_at_po2(po2)), lowest)
+            let highest = profile.samples.iter().map(|s| s.po2).max().unwrap_or(po2);
+            (
+                row.throughput.min(profile.throughput_at_po2(po2)),
+                lowest,
+                highest.max(benchmarked),
+            )
         }
-        None => (
-            row.throughput,
-            zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2,
-        ),
+        None => (row.throughput, benchmarked, benchmarked),
     };
-    rate * RISC0_PO2_STEP_DOWN_FACTOR.powi(i32::from(lowest.saturating_sub(po2)))
+    let held = if highest < zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2 {
+        highest
+    } else {
+        largest_fit.map_or(u8::MAX, |fit| fit.max(highest))
+    };
+    let up = RISC0_PO2_STEP_UP_UNFIT_FACTOR.powi(i32::from(po2.saturating_sub(held)));
+    rate * up * RISC0_PO2_STEP_DOWN_FACTOR.powi(i32::from(lowest.saturating_sub(po2)))
 }
 
 impl DeviceBenchmark {
@@ -606,10 +816,104 @@ fn backend_profile(name: &str) -> Option<&'static BackendProfile> {
 pub const PO2_MIN: u8 = 18;
 pub const PO2_MAX: u8 = 24;
 
-/// Estimate memory usage for a given po2, backend, and device type.
+/// Peak VRAM, in MiB, of a risc0 Groth16 proof on a CUDA card at each MEASURED segment size (po2).
+/// The largest is the last a card's free VRAM can cap it at (`find_optimal_gpu_po2`).
 ///
-/// Base memory at po2=18: CPU 512 MB, GPU 256 MB.
-/// Doubles each po2 step. Backend multiplier applied on top.
+/// 18 and 19: a 62M-cycle job on a 12,282 MiB RTX 4070 under Windows, driving no display, from
+/// `zkminer benchmark --calibrate` (2026-11-16): 4,709 MiB in 75 s and 8,179 MiB in 52 s, neither
+/// touching system memory. 20: 12,436 MiB on the 16 GB RTX 5080 with the Groth16 cache released
+/// between proofs (`tests/risc0_groth16_vram.rs`); on the 4070 it filled the card and spilled about
+/// 1.9 GiB into system memory.
+///
+/// Not a doubling, which is what the estimate this replaced assumed (256 MB at 18, so 4 GB at 22):
+/// about 1.2 GiB is fixed, and what grows grew 3.4 then 4.2 GiB a step.
+pub const RISC0_GPU_MEASURED_PEAK_MIB: &[(u8, u64)] = &[(18, 4_709), (19, 8_179), (20, 12_436)];
+
+/// [`RISC0_GPU_MEASURED_PEAK_MIB`] at `po2`, in bytes, for a CUDA card: measured where it was, the 18 figure below that
+/// (a smaller segment needs no more), and above 20 each step's growth doubled from the last measured
+/// one — 20,950 MiB at 21 and 37,978 at 22, which agrees with what is known there: a 24 GB RTX 4090
+/// proved 21 and failed 22 on a single 13.2 GiB allocation, and a 16 GB card spilled at 21.
+fn risc0_gpu_peak(po2: u8) -> u64 {
+    risc0_peak_from(RISC0_GPU_MEASURED_PEAK_MIB, po2)
+}
+
+/// Measured `(po2, peak MiB)` for a risc0 proof on an AMD card (ROCm), the counterpart of
+/// [`RISC0_GPU_MEASURED_PEAK_MIB`]: the worker's peak `Dedicated Usage` over zk-miner's whole
+/// benchmark suite, every program verified, on a 16 GB RX 9070 XT under Windows driving no display
+/// (2026-11-26): 8,442 MiB at 18 (0.93M cycles/s), 9,958 at 19 (1.31M), 13,133 at 20 (1.64M). More
+/// than a CUDA card at every size, most at 18. 21 extrapolates to about 19.5 GB, more than the
+/// card holds; a calibration there ran 21 in 77 s against 41 s at 20. A peak is an upper bound of
+/// what a size needs, the safe side for a ceiling: ROCm's allocator can hold more than the proof
+/// uses.
+pub const RISC0_AMD_MEASURED_PEAK_MIB: &[(u8, u64)] = &[(18, 8_442), (19, 9_958), (20, 13_133)];
+
+/// The peak in bytes at `po2` from a measured `(po2, MiB)` table, ascending: measured where it was,
+/// the smallest size's figure below that, and above the largest each step's growth doubled from the
+/// last measured one (see [`risc0_gpu_peak`]).
+fn risc0_peak_from(table: &[(u8, u64)], po2: u8) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    let (first, last) = (table[0], table[table.len() - 1]);
+    if po2 <= first.0 {
+        return first.1 * MIB;
+    }
+    if let Some((_, mib)) = table.iter().find(|(p, _)| *p == po2) {
+        return mib * MIB;
+    }
+    let mut step = last.1 - table[table.len() - 2].1;
+    let mut peak = last.1;
+    for _ in last.0..po2 {
+        step = step.saturating_mul(2);
+        peak = peak.saturating_add(step);
+    }
+    peak.saturating_mul(MIB)
+}
+
+/// Estimate memory usage on a GPU of vendor `gpu_tag` for a given po2 and backend.
+///
+/// risc0 on a CUDA card: [`RISC0_GPU_MEASURED_PEAK_MIB`]. Anything else: [`estimate_po2_memory`]'s
+/// guess, which is far below a risc0 CUDA card's real figures — AMD and Intel cards keep it because
+/// nothing has measured them per size, and their memory use differs (a 12 GB Arc B580 proved po2 20
+/// without spilling, which a 12 GB RTX 4070 cannot), so their calibration still sweeps as high as it
+/// did and finds out.
+pub fn estimate_gpu_po2_memory(po2: u8, backend: &str, gpu_tag: &str) -> u64 {
+    if backend == "risc0" && gpu_tag == "cuda" {
+        return risc0_gpu_peak(po2);
+    }
+    estimate_po2_memory(po2, backend, true)
+}
+
+/// The largest po2 a GPU of vendor `gpu_tag` with `device_memory_bytes` is expected to hold, and
+/// that size's estimate: the cap on a card's sizes (`max_feasible_po2`) and on a calibration sweep.
+///
+/// risc0 on a CUDA card is capped only by a MEASURED size: the largest of
+/// [`RISC0_GPU_MEASURED_PEAK_MIB`] that fits 90% of the memory, and when even the largest measured
+/// size fits, no cap at all ([`PO2_MAX`]) — sizes past the measured ones are found by proving them,
+/// whose failure is what sets a card's ceiling, with a step of headroom (`sweep_po2`). An
+/// extrapolated figure never caps: a cap is no observed limit, so a sweep that stops at one keeps
+/// its top, and a 4090 capped at 21 by an extrapolation would then have proved jobs at 21, where
+/// a real one ran out of memory. Anything else: [`estimate_po2_memory`]'s guess, as before.
+pub fn find_optimal_gpu_po2(device_memory_bytes: u64, backend: &str, gpu_tag: &str) -> (u8, u64) {
+    if backend == "risc0" && gpu_tag == "cuda" {
+        let table = RISC0_GPU_MEASURED_PEAK_MIB;
+        let (largest, _) = table[table.len() - 1];
+        let (po2, _) = largest_po2_within(device_memory_bytes, |po2| {
+            if po2 <= largest {
+                risc0_gpu_peak(po2)
+            } else {
+                u64::MAX
+            }
+        });
+        let po2 = if po2 >= largest { PO2_MAX } else { po2 };
+        return (po2, risc0_gpu_peak(po2));
+    }
+    largest_po2_within(device_memory_bytes, |po2| {
+        estimate_gpu_po2_memory(po2, backend, gpu_tag)
+    })
+}
+
+/// Estimate memory usage for a given po2, backend, and device type: a guess, base memory at po2=18
+/// of 512 MB on a CPU and 256 MB on a GPU, doubling each po2 step, with the backend's multiplier on
+/// top. For a GPU, [`estimate_gpu_po2_memory`] is the better figure.
 pub fn estimate_po2_memory(po2: u8, backend: &str, is_gpu: bool) -> u64 {
     let base: u64 = if is_gpu {
         256 * 1024 * 1024 // 256 MB
@@ -637,12 +941,20 @@ pub fn po2_throughput_factor(po2: u8) -> f64 {
 ///
 /// Returns `(optimal_po2, memory_at_optimal)`.
 pub fn find_optimal_po2(device_memory_bytes: u64, backend: &str, is_gpu: bool) -> (u8, u64) {
+    largest_po2_within(device_memory_bytes, |po2| {
+        estimate_po2_memory(po2, backend, is_gpu)
+    })
+}
+
+/// The largest po2 whose `estimate` fits 90% of `device_memory_bytes`, and that estimate; `PO2_MIN`
+/// when none does.
+fn largest_po2_within(device_memory_bytes: u64, estimate: impl Fn(u8) -> u64) -> (u8, u64) {
     let budget = (device_memory_bytes as f64 * 0.90) as u64;
     let mut best_po2 = PO2_MIN;
-    let mut best_mem = estimate_po2_memory(PO2_MIN, backend, is_gpu);
+    let mut best_mem = estimate(PO2_MIN);
 
     for po2 in PO2_MIN..=PO2_MAX {
-        let mem = estimate_po2_memory(po2, backend, is_gpu);
+        let mem = estimate(po2);
         if mem <= budget {
             best_po2 = po2;
             best_mem = mem;
@@ -811,7 +1123,7 @@ pub fn add_gpu_device_benchmarks(suite: &mut BenchmarkSuite, gpus: &[GpuDesc]) {
             };
 
             let (optimal_po2, memory_usage_bytes) =
-                find_optimal_po2(gpu.vram_bytes, profile.name, true);
+                find_optimal_gpu_po2(gpu.vram_bytes, profile.name, "cuda");
             // Only apply po2 throughput factor for risc0 — SP1/OpenVM have their
             // own segmentation that ignores the risc0 po2 parameter.
             let po2_factor = if profile.name == "risc0" {
@@ -836,6 +1148,8 @@ pub fn add_gpu_device_benchmarks(suite: &mut BenchmarkSuite, gpus: &[GpuDesc]) {
                 po2_samples: Vec::new(),
                 // An ESTIMATED row (no worker ran), so there is nothing measured to record.
                 host_peak_bytes: None,
+                benchmark_po2: None,
+                highest_proved_po2: None,
             });
         }
     }
@@ -1291,7 +1605,13 @@ fn read_windows_power_by_card(proving_bus_ids: &[String], out: &mut BTreeMap<Str
     use std::sync::{Mutex, OnceLock};
     // One for the process: the counters' previous readings live in it.
     static TELEMETRY: OnceLock<Mutex<WindowsTelemetry>> = OnceLock::new();
-    let telemetry = TELEMETRY.get_or_init(|| Mutex::new(WindowsTelemetry::new(true, true)));
+    let telemetry = TELEMETRY.get_or_init(|| {
+        let (intel, amd) = telemetry_vendors(
+            crate::windows_gpu_memory::adapter_vendors().as_deref(),
+            proving_bus_ids,
+        );
+        Mutex::new(WindowsTelemetry::new(intel, amd))
+    });
     let Ok(mut telemetry) = telemetry.lock() else {
         return;
     };
@@ -1305,6 +1625,30 @@ fn read_windows_power_by_card(proving_bus_ids: &[String], out: &mut BTreeMap<Str
             fold_peak(out, [(bus.clone(), reading.power_watts)]);
         }
     }
+}
+
+/// Which vendors' libraries the power readings need, `(intel, amd)`: those of the proving cards, by
+/// the PCI vendor ids in `adapters` (`(pci address, vendor)`). A library is loaded only for a vendor
+/// whose card proves here: a vendor library loaded on a machine without its GPU does nothing but
+/// leave its own threads and event registrations behind (Intel's crashed the miner that way). A
+/// proving card whose vendor is unknown (the adapters could not be listed) asks for both, as before.
+#[cfg(any(windows, test))]
+fn telemetry_vendors(
+    adapters: Option<&[(String, u32)]>,
+    proving_bus_ids: &[String],
+) -> (bool, bool) {
+    const INTEL: u32 = 0x8086;
+    const AMD: u32 = 0x1002;
+    let (mut intel, mut amd) = (false, false);
+    for bus in proving_bus_ids {
+        match adapters.and_then(|a| a.iter().find(|(pci, _)| pci == bus)) {
+            Some((_, INTEL)) => intel = true,
+            Some((_, AMD)) => amd = true,
+            Some(_) => {}
+            None => return (true, true),
+        }
+    }
+    (intel, amd)
 }
 
 /// AMD per-card draw via hwmon.
@@ -2006,7 +2350,8 @@ fn benchmark_entry_to_result(entry: &zkminer_prover_protocol::BenchmarkEntry) ->
         program_name: entry.program_name.clone(),
         prover_backend: entry.prover_backend.clone(),
         cycles: entry.cycles,
-        duration: Duration::from_secs_f64(entry.duration_secs),
+        // A worker's figure: a negative or NaN one would panic `from_secs_f64`.
+        duration: Duration::try_from_secs_f64(entry.duration_secs).unwrap_or_default(),
         throughput: entry.throughput,
         weight: program.map(|p| p.weight).unwrap_or(0.0),
         precompile: program.map(|p| p.precompile).unwrap_or(false),
@@ -2091,14 +2436,15 @@ pub fn power_redo_cause(suite: &BenchmarkSuite) -> Option<String> {
 /// operator's command, not discount**. A row measured in Low Power Mode or on battery stays in use
 /// as measured: it is what the Mac proves at in that state, so it only claims less and never
 /// over-promises. When the host is at full power again the miner advises a re-benchmark (the
-/// TUI's `[b]` or `zkminer benchmark`), and the full-power result replaces the suite when saved.
+/// TUI's `[b]` or `zkminer benchmark --calibrate`; a plain `zkminer benchmark` saves nothing), and
+/// the full-power result replaces the suite when saved.
 /// A discount would need a slowdown factor per state, which nothing here measured (no laptop; Low
 /// Power Mode needs sudo).
 ///
-/// The miner does not re-benchmark by itself: auto-benchmark at startup is disabled in
-/// `zkminer run` (GPU proving in passthrough VMs freezes the host), and no caller benchmarks when
-/// the cache is missing. So the cached suite is never dropped for its power marks (W7-M11 fix
-/// round 2: dropping it left the miner on placeholder prices with no measurement running).
+/// The miner does not re-benchmark a measured row by itself: at startup it benchmarks only the
+/// cards and provers the saved suite has no row for (`start_benchmark_if_incomplete`). So the
+/// cached suite is never dropped for its power marks (W7-M11 fix round 2: dropping it left the
+/// miner on placeholder prices with no measurement running).
 ///
 /// Returns the advice, or `None` when there is nothing to advise:
 /// - no row carries a redo cause ([`power_redo_cause`]: a thermal mark alone never asks);
@@ -2127,8 +2473,8 @@ pub fn power_redo_reason(
         .unwrap_or_default();
     Some(format!(
         "{row} was benchmarked in reduced power ({cause}) and this host is at full power now: \
-         re-benchmark (press [b] on the Benchmark screen, or run `zkminer benchmark`) to price at \
-         full speed; until then it is priced as measured"
+         re-benchmark (press [b] on the Benchmark screen, or run `zkminer benchmark --calibrate` \
+         with the miner stopped) to price at full speed; until then it is priced as measured"
     ))
 }
 
@@ -2250,12 +2596,12 @@ fn build_gpu_device_benchmarks_with(
             // measured peak (`sp1_metal_sizing`, ZS3) for the setting this Mac's figure admits when
             // nothing else runs, not a segment estimate. The worker picks the setting from the
             // memory available as its server starts, so a busy Mac may run the smaller one. SP1
-            // has no segment size; the po2 column keeps the discrete-card rule, as for SP1 on CUDA.
+            // has no segment size; the po2 column keeps the GPU rule, as for SP1 on CUDA.
             Some(vram) if vram > 0 && r.gpu_tag == "metal" && backend == "sp1" => (
-                find_optimal_po2(vram, backend, true).0,
+                find_optimal_gpu_po2(vram, backend, &r.gpu_tag).0,
                 sp1_metal_row_memory(vram),
             ),
-            Some(vram) if vram > 0 => find_optimal_po2(vram, backend, true),
+            Some(vram) if vram > 0 => find_optimal_gpu_po2(vram, backend, &r.gpu_tag),
             _ => {
                 tracing::warn!(
                     "{slot_key}: VRAM unknown — leaving po2 at {PO2_MAX} (unsized). \
@@ -2300,6 +2646,8 @@ fn build_gpu_device_benchmarks_with(
             pci_bus_id,
             // Measured by the dispatcher while this worker was still alive.
             host_peak_bytes: r.host_peak_bytes,
+            benchmark_po2: r.benchmark_po2,
+            highest_proved_po2: None,
         });
     }
 
@@ -2405,9 +2753,17 @@ pub fn calibrate_po2_for_suite(suite: &mut BenchmarkSuite, pool: &crate::dispatc
         // as their memory comes back, and memory on its way back still counts as held (`draining`),
         // so the sweep would be capped too low.
         pool.settle_vram(&key);
+        let mut card_total = None;
         let free_po2 = match pool.vram_budget_for_slot(&key) {
             Some(budget) if budget.total > 0 => {
-                let (fits, _) = find_optimal_po2(budget.available, "risc0", true);
+                card_total = Some(budget.total);
+                // What physically fits: calibration's own 10% is its headroom, not the Windows
+                // growth margin, which would cap a display card a size down for good.
+                let (fits, _) = find_optimal_gpu_po2(
+                    budget.available.saturating_add(budget.growth_margin),
+                    "risc0",
+                    gpu_tag,
+                );
                 Some(fits)
             }
             _ => None,
@@ -2424,6 +2780,26 @@ pub fn calibrate_po2_for_suite(suite: &mut BenchmarkSuite, pool: &crate::dispatc
             _ => db.max_feasible_po2.min(PO2_MAX),
         };
         let max_po2 = max_po2.min(zkminer_prover_protocol::RISC0_JOB_PO2_MAX);
+        // Never a size the card cannot hold at all (`risc0_po2_vram_ceiling`): under Windows it
+        // spills rather than failing, until the run's time limit stops it, and one such run left the
+        // driver needing a reboot.
+        // A card with no live reading (an AMD card under Windows) still has the size discovery read.
+        let card_total = card_total.or_else(|| {
+            pool.risc0_slots()
+                .into_iter()
+                .find(|(k, _, _)| *k == key)
+                .and_then(|(_, _, vram)| vram)
+        });
+        let max_po2 = match risc0_po2_vram_ceiling(card_total, gpu_tag) {
+            Some(held) if held < max_po2 => {
+                tracing::info!(
+                    "{key}: capping the po2 sweep at {held} rather than {max_po2} — a larger size \
+                     needs more than the card's VRAM"
+                );
+                held
+            }
+            _ => max_po2,
+        };
         if max_po2 < zkminer_prover_protocol::RISC0_JOB_PO2_MIN {
             tracing::warn!(
                 "{key}: skipping po2 calibration — not enough free VRAM for even po2={}",
@@ -2433,18 +2809,52 @@ pub fn calibrate_po2_for_suite(suite: &mut BenchmarkSuite, pool: &crate::dispatc
         }
         let start = PO2_MIN.min(max_po2);
         tracing::info!("{key}: calibrating po2 from {start}, up to {max_po2}");
-        let (samples, ceiling) = sweep_po2(start, max_po2, |po2| {
+        // The quickest run so far, which bounds the next (`calibration_run_limit`).
+        let fastest_secs = std::cell::Cell::new(None::<f64>);
+        let note_run = |s: &Po2Sample| {
+            if s.duration_secs > 0.0 {
+                let f = fastest_secs.get();
+                fastest_secs.set(Some(f.map_or(s.duration_secs, |f| f.min(s.duration_secs))));
+            }
+        };
+        let (mut samples, ceiling) = sweep_po2(start, max_po2, |po2, repeat| {
+            let limit = calibration_run_limit(fastest_secs.get());
             // Retry once on failure. A worker can be SIGKILLed out from under us
             // between `ensure_alive`'s liveness check and the response — the worker
             // inherits PR_SET_PDEATHSIG, which is THREAD-scoped, so a retired tokio
             // blocking thread takes its worker with it (observed here as
             // "Worker risc0 process died (EOF)" on the first sample). The retry goes
             // back through `ensure_alive`, which respawns.
+            //
+            // Never for the steady-state repeat (`sweep_po2`): a respawned worker starts on an empty
+            // card, which is exactly the state the repeat exists not to measure.
             let mut attempt = 0;
             let sample = loop {
                 attempt += 1;
-                match pool.calibrate_slot_po2(&key, po2) {
+                match pool.calibrate_slot_po2_within(&key, po2, limit) {
                     Ok(s) => break Some(s),
+                    // Not retried: the size does not fit the card (see `calibration_run_limit`).
+                    // The pool has logged it once, as a calibration stop.
+                    Err(e) if e.is::<crate::dispatcher::CalibrationTooSlow>() => break None,
+                    Err(e) if repeat => {
+                        tracing::warn!(
+                            "{key}: po2={po2} failed its steady-state repeat on the warm worker \
+                             ({e:#}): the card does not hold it in steady state"
+                        );
+                        break None;
+                    }
+                    // A size that does not fit, answered as such (the HAL's failed allocation, its
+                    // worker already replaced): the size the sweep looks for, and a retry would
+                    // fail the same way after a respawn.
+                    Err(e)
+                        if e.downcast_ref::<zkminer_prover_protocol::types::WorkerProofError>()
+                            .is_some_and(
+                                zkminer_prover_protocol::types::WorkerProofError::is_gpu_oom,
+                            ) =>
+                    {
+                        tracing::warn!("{key}: po2={po2} does not fit this card ({e:#})");
+                        break None;
+                    }
                     Err(e) if attempt == 1 => {
                         // The first EOF marks the slot failed, so `respawn` now imposes
                         // an exponential backoff (5s after one failure). Retrying
@@ -2464,26 +2874,64 @@ pub fn calibrate_po2_for_suite(suite: &mut BenchmarkSuite, pool: &crate::dispatc
                 }
             };
             if let Some(s) = &sample {
+                note_run(s);
+                let mib = |b: Option<u64>| b.map_or("?".to_string(), |b| (b >> 20).to_string());
                 tracing::info!(
-                    "{key}: po2={} segments={} cycles={} {:.2}s → {:.0} c/s",
+                    "{key}: po2={}{} segments={} cycles={} {:.2}s → {:.0} c/s; VRAM peak {} of {} \
+                     MiB free",
                     s.po2,
+                    if repeat { " (steady-state repeat)" } else { "" },
                     s.segment_count,
                     s.total_cycles,
                     s.duration_secs,
-                    s.throughput
+                    s.throughput,
+                    mib(s.vram_peak_bytes),
+                    mib(s.vram_available_bytes),
                 );
             }
             sample
         });
         let Some(ceiling) = ceiling else {
             tracing::warn!(
-                "{key}: DISCARDING po2 calibration — no size from {} up proved with a step of \
-                 headroom, so this card keeps its default size (none under 14 GiB of VRAM) \
-                 unless it is given one",
-                zkminer_prover_protocol::RISC0_JOB_PO2_MIN
+                "{key}: DISCARDING po2 calibration — no size from {} up proved twice in a row, \
+                 so this card keeps its default size (none under {:.1} GiB of VRAM) unless it is \
+                 given one",
+                zkminer_prover_protocol::RISC0_JOB_PO2_MIN,
+                risc0_job_min_vram_bytes(gpu_tag) as f64 / (1u64 << 30) as f64,
             );
             continue;
         };
+        // The ceiling against the size below it, the choice that matters, in alternation (see
+        // `settle_top_two`). A size above the ceiling that failed twice left the worker dead in its
+        // respawn backoff (30 s after two failures), which refuses every run until it is over.
+        if let Some(wait) = pool.respawn_backoff_remaining(&key) {
+            tracing::info!(
+                "{key}: waiting {:.0}s for the worker's respawn backoff before comparing the top two",
+                wait.as_secs_f64()
+            );
+            std::thread::sleep(wait + Duration::from_millis(250));
+        }
+        settle_top_two(&mut samples, ceiling, |po2| {
+            match pool.calibrate_slot_po2_within(
+                &key,
+                po2,
+                calibration_run_limit(fastest_secs.get()),
+            ) {
+                Ok(s) => {
+                    tracing::info!(
+                        "{key}: po2={} (top two, in alternation) {:.2}s → {:.0} c/s",
+                        s.po2,
+                        s.duration_secs,
+                        s.throughput
+                    );
+                    Some(s)
+                }
+                Err(e) => {
+                    tracing::warn!("{key}: po2={po2} failed in the top-two comparison: {e:#}");
+                    None
+                }
+            }
+        });
         // The ceiling is MEASURED, and replaces the heuristic: `estimate_po2_memory` predicts 4 GB for
         // po2=22 against a real ~14 GB (on a 4090, po2=22 died with "allocation of 14159970304 bytes
         // for evaluated failed"). No size above it may win the argmax; the samples above it are kept
@@ -2495,6 +2943,8 @@ pub fn calibrate_po2_for_suite(suite: &mut BenchmarkSuite, pool: &crate::dispatc
             );
             db.max_feasible_po2 = ceiling;
         }
+        // In steady state, the ceiling is the highest size that proved (see `sweep_po2`).
+        db.highest_proved_po2 = Some(ceiling);
         // The MEASURED fastest size within it is the card's job size (see `risc0_job_po2`, which
         // never lets it lower a default size the calibration proved) and what the TUI shows — when
         // the samples can say which is fastest (`calibration_is_usable`). One sample, or samples that
@@ -2506,10 +2956,7 @@ pub fn calibrate_po2_for_suite(suite: &mut BenchmarkSuite, pool: &crate::dispatc
             .collect();
         let usable = calibration_is_usable(&within);
         let best = if usable {
-            within
-                .iter()
-                .max_by(|a, b| a.throughput.total_cmp(&b.throughput))
-                .map(|s| s.po2)
+            pick_job_po2(&within, ceiling)
         } else {
             Some(ceiling)
         };
@@ -2519,14 +2966,14 @@ pub fn calibrate_po2_for_suite(suite: &mut BenchmarkSuite, pool: &crate::dispatc
                     "{key}: optimal_po2 {} → {best} ({})",
                     db.optimal_po2,
                     if usable {
-                        "measured fastest"
+                        "the smallest size within 3% of the fastest measured"
                     } else {
                         "its ceiling"
                     }
                 );
                 db.optimal_po2 = best;
             }
-            db.memory_usage_bytes = estimate_po2_memory(best, backend, true);
+            db.memory_usage_bytes = estimate_gpu_po2_memory(best, backend, gpu_tag);
         }
         if usable {
             tracing::info!("{key}: adopting {} po2 calibration samples", samples.len());
@@ -2535,6 +2982,32 @@ pub fn calibrate_po2_for_suite(suite: &mut BenchmarkSuite, pool: &crate::dispatc
         }
         db.po2_samples = samples;
     }
+}
+
+/// How many times the quickest size so far a calibration run may take before it is stopped as a size
+/// the card cannot hold (`calibration_run_limit`).
+pub const CALIBRATION_SLOW_FACTOR: f64 = 3.0;
+
+/// The least a calibration run is given, whatever the quickest size so far took
+/// (`calibration_run_limit`).
+pub const CALIBRATION_MIN_RUN: Duration = Duration::from_secs(60);
+
+/// How long a calibration run may take before it is stopped (`WorkerPool::calibrate_slot_po2_within`),
+/// given the quickest run the sweep has made so far: [`CALIBRATION_SLOW_FACTOR`] times it, at least
+/// [`CALIBRATION_MIN_RUN`]; no limit before any run has proved.
+///
+/// Every size proves the same workload, so a larger one takes about as long as a smaller one, or
+/// less: fewer segments to fold. One that takes several times longer does not fit the card. Under
+/// Windows a CUDA card does not refuse such a size: the driver puts what does not fit in system
+/// memory, the proof runs on, and nothing is evicted, so the spill watch sees no spill. On a 16 GB
+/// RTX 5080 po2 20 proved in 19 s; 21 took 259 s with 7-15 GB of the worker's memory in system
+/// memory, and 22 ran 9 minutes twice, both times to a proof that failed its own verification. Such
+/// a size can never be the fastest, and the larger ones after it would spill more, so the sweep ends
+/// there, as at a size that failed.
+pub fn calibration_run_limit(fastest_secs: Option<f64>) -> Option<Duration> {
+    let fastest = fastest_secs.filter(|s| s.is_finite() && *s > 0.0)?;
+    let limit = Duration::try_from_secs_f64(fastest * CALIBRATION_SLOW_FACTOR).ok()?;
+    Some(limit.max(CALIBRATION_MIN_RUN))
 }
 
 /// A card's po2 sweep for `calibrate_po2_for_suite`: every size that proved, in order, and the ceiling,
@@ -2547,27 +3020,33 @@ pub fn calibrate_po2_for_suite(suite: &mut BenchmarkSuite, pool: &crate::dispatc
 /// po2 20, its job size, and 77K at 19, its ceiling, and was planned at 77K, which refused jobs it
 /// proves inside the watchdog.
 ///
-/// Upward from `start` to the first failure (or to `top`, or to a sample at a smaller size than asked,
-/// which `calibrate_slot_po2` returns when the card's free VRAM is short); if `start` itself failed,
-/// downward to the first size that proves, so a card too small for `start` still gets a size.
+/// Upward from `start`, each size proved TWICE IN A ROW on the same worker, to the first size that fails
+/// either run (or to `top`, or to a sample at a smaller size than asked, which `calibrate_slot_po2`
+/// returns when the card's free VRAM is short); if `start` itself fails, downward to the first size that
+/// passes twice, so a card too small for `start` still gets a size. The ceiling is the highest size that
+/// passed twice: the size the card holds in STEADY STATE, on a worker warm from the proof before.
 ///
-/// The ceiling is ONE STEP below the highest size that proved, when a larger one failed. "Highest po2
-/// that calibrated once" is NOT "reliably safe". Measured on a 4090: po2=22 OOMed so the ceiling was
-/// clamped to 21, calibration at 21 then SUCCEEDED (38.5s on a 62M-cycle sweep) — yet a real
-/// 15.7M-cycle proof at po2=21 died with
-///   "failed to run groth16 prove operation: cudaMallocAsync ... out of memory".
-/// The calibration sweep and a live job do not see the same memory state (fragmentation, buffer pools,
-/// a second worker on the card), so the very top of the measured range is marginal. Each po2 step
-/// doubles the segment, so backing off one step buys ~2x headroom. A sweep that ran clean to a top set
-/// by the card's memory needs no backoff; one that reached `RISC0_JOB_PO2_MAX`, which no failure
-/// could show the card's limit at, does. When no sample lies at or below the ceiling, the ceiling
-/// itself is proved too.
+/// "Proved once" is not enough. On an RTX 4090 at po2 21 (2026-11-24) a proof passed with the card all
+/// but full, the worker then kept its 7.5 GB Groth16 cache, and the next proof ran out of memory 9.4 s
+/// into its STARK; a sweep's first run at a size can also be on a worker just respawned (empty) after
+/// the failure above it, which is how po2 21 passed there before ("a real 15.7M-cycle proof at po2=21
+/// died with cudaMallocAsync ... out of memory" after a sweep that counted it). So each size is repeated
+/// at once, on the worker that just proved it, before the next is tried: a repeat after the size above
+/// it fails would meet that failure's respawn instead. The repeat runs without the respawn retry
+/// (`prove`'s second argument). The better of a size's two runs is its rate, so a slow spell on the
+/// card decides neither. A size whose repeat failed is kept as a rate above the ceiling.
 ///
-/// `prove(p)` proves the calibration workload at `p` and returns its sample.
+/// This replaced a blanket step back below the highest size that proved once, which kept every card here
+/// a size smaller than it holds. What a live job sees that a calibration did not (another program on
+/// the card) is the dispatcher's to answer at proof time, with a smaller size the job was measured at
+/// (see `Po2Sample::vram_needed`).
+///
+/// `prove(p, repeat)` proves the calibration workload at `p` and returns its sample; `repeat` is true
+/// for the repeat, which must not be retried on a fresh worker.
 fn sweep_po2(
     start: u8,
     top: u8,
-    mut prove: impl FnMut(u8) -> Option<Po2Sample>,
+    mut prove: impl FnMut(u8, bool) -> Option<Po2Sample>,
 ) -> (Vec<Po2Sample>, Option<u8>) {
     use zkminer_prover_protocol::RISC0_JOB_PO2_MIN;
     fn keep(samples: &mut Vec<Po2Sample>, s: Po2Sample) {
@@ -2575,53 +3054,105 @@ fn sweep_po2(
             samples.push(s);
         }
     }
+    // A size proved, then again on the warm worker: the better run, marked steady, when both pass at
+    // that size; the first run alone (a rate, not steady) when the repeat fails; None when the first
+    // fails.
+    let mut twice = |po2: u8| -> Option<Po2Sample> {
+        let mut first = prove(po2, false)?;
+        match prove(first.po2, true) {
+            Some(again) if again.po2 == first.po2 => {
+                let peak = first.vram_peak_bytes.max(again.vram_peak_bytes);
+                if again.throughput > first.throughput {
+                    first = again;
+                }
+                first.vram_peak_bytes = peak;
+                first.steady = true;
+            }
+            _ => first.steady = false,
+        }
+        Some(first)
+    };
     let mut samples = Vec::new();
-    let mut failed = false;
     for po2 in start..=top {
-        match prove(po2) {
-            Some(s) => {
-                let short = s.po2 < po2;
+        let Some(s) = twice(po2) else { break };
+        let (short, steady) = (s.po2 < po2, s.steady);
+        keep(&mut samples, s);
+        if short || !steady {
+            break;
+        }
+    }
+    if !samples.iter().any(|s| s.steady) {
+        for po2 in (RISC0_JOB_PO2_MIN..start).rev() {
+            if let Some(s) = twice(po2) {
+                let steady = s.steady;
                 keep(&mut samples, s);
-                if short {
+                if steady {
                     break;
                 }
             }
-            None => {
-                failed = true;
-                break;
-            }
         }
     }
-    if samples.is_empty() {
-        for po2 in (RISC0_JOB_PO2_MIN..start).rev() {
-            if let Some(s) = prove(po2) {
-                keep(&mut samples, s);
-                break;
-            }
-        }
-    }
-    let Some(highest) = samples.iter().map(|s| s.po2).max() else {
+    let Some(ceiling) = samples.iter().filter(|s| s.steady).map(|s| s.po2).max() else {
         return (Vec::new(), None);
-    };
-    // Reaching the job range's top proves nothing about headroom: the prover refuses anything larger,
-    // so no failure above it could be seen.
-    let ceiling = if failed || highest >= zkminer_prover_protocol::RISC0_JOB_PO2_MAX {
-        highest.saturating_sub(1)
-    } else {
-        highest
     };
     if ceiling < RISC0_JOB_PO2_MIN {
         return (Vec::new(), None);
     }
-    if !samples.iter().any(|s| s.po2 <= ceiling) {
-        match prove(ceiling) {
-            Some(s) if s.po2 <= ceiling => keep(&mut samples, s),
-            _ => return (Vec::new(), None),
-        }
-    }
     samples.sort_by_key(|s| s.po2);
     (samples, Some(ceiling))
 }
+
+/// Re-measure the two largest steady sizes, `ceiling` and the one below it, in alternation (ABBA: below,
+/// ceiling, ceiling, below) on the worker the sweep left warm at the ceiling, and give each the better of
+/// its two runs as its rate. These two decide the card's size, and the sweep's runs cannot compare them:
+/// it proves each size twice in a row as it climbs, so the smaller's runs follow a size change (the
+/// allocator growing to it) and either can fall in one of a card's slow spells. On an RTX 4090
+/// (2026-11-24) the sweep measured po2 20 at 30.2 / 22.9 s and 21 at 29.8 / 17.0 s, and would have
+/// picked 21; in alternation 20 took 16.5 s and 21 17.0 s. A run that fails leaves that size's rate
+/// as the sweep measured it. Nothing to do without steady samples at both sizes.
+fn settle_top_two(
+    samples: &mut [Po2Sample],
+    ceiling: u8,
+    mut prove: impl FnMut(u8) -> Option<Po2Sample>,
+) {
+    let below = ceiling.saturating_sub(1);
+    let steady = |samples: &[Po2Sample], p: u8| samples.iter().any(|s| s.po2 == p && s.steady);
+    if below == ceiling || !steady(samples, ceiling) || !steady(samples, below) {
+        return;
+    }
+    let mut best: [f64; 2] = [0.0; 2];
+    for p in [below, ceiling, ceiling, below] {
+        if let Some(run) = prove(p).filter(|r| r.po2 == p) {
+            let slot = usize::from(p == ceiling);
+            best[slot] = best[slot].max(run.throughput);
+        }
+    }
+    for (p, rate) in [(below, best[0]), (ceiling, best[1])] {
+        if rate > 0.0 {
+            if let Some(s) = samples.iter_mut().find(|s| s.po2 == p) {
+                s.throughput = rate;
+            }
+        }
+    }
+}
+
+/// The size a calibration gives a card among its samples up to `ceiling`: the SMALLEST within
+/// [`RISC0_PO2_PICK_MARGIN`] of the fastest. A larger segment needs about twice the device memory per
+/// step, so it has to be clearly faster to be worth the headroom it costs a card that also shows a
+/// desktop or runs other programs; within the margin the two are the same speed as far as one sample
+/// each can tell. `None` without a sample at or below the ceiling.
+pub fn pick_job_po2(samples: &[Po2Sample], ceiling: u8) -> Option<u8> {
+    let within: Vec<&Po2Sample> = samples.iter().filter(|s| s.po2 <= ceiling).collect();
+    let best = within.iter().map(|s| s.throughput).fold(0.0_f64, f64::max);
+    within
+        .iter()
+        .filter(|s| s.throughput >= best * (1.0 - RISC0_PO2_PICK_MARGIN))
+        .map(|s| s.po2)
+        .min()
+}
+
+/// How much faster a larger segment size must have measured for a calibration to pick it.
+pub const RISC0_PO2_PICK_MARGIN: f64 = 0.03;
 
 /// Run simulated benchmarks for all canonical programs.
 fn run_simulated_benchmarks() -> Vec<BenchmarkResult> {
@@ -2917,7 +3448,59 @@ struct SavedBenchmark {
     #[serde(default)]
     suite_version: String,
     hardware_fingerprint: String,
+    /// Which card each GPU device id named when the suite was measured (`gpu_placement`). Empty in
+    /// a cache written before it was recorded, which is then not checked against it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    gpu_placement: Vec<PlacedGpu>,
     suite: BenchmarkSuite,
+}
+
+/// One GPU as discovery numbered it: the device id its benchmark rows are keyed by, the card's PCI
+/// address and its name.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+struct PlacedGpu {
+    device_id: String,
+    pci_bus_id: String,
+    name: String,
+}
+
+/// The GPUs `live` (discovery) names, by the device id benchmark rows are keyed by.
+///
+/// The hardware fingerprint lists NVIDIA models and Linux AMD models, sorted, and nothing else: it
+/// did not change when two cards swapped slots (each row then priced the other card), when a
+/// Windows AMD or Intel card or a Linux Intel card was replaced, or when discovery renumbered the
+/// cards. This records the device id -> card mapping for every vendor, so `placement_change` can
+/// tell.
+fn gpu_placement(live: &[crate::discovery::DetectedGpu]) -> Vec<PlacedGpu> {
+    let mut placed: Vec<PlacedGpu> = live
+        .iter()
+        .map(|gpu| PlacedGpu {
+            device_id: crate::dispatcher::WorkerPool::gpu_device_id(
+                &gpu.gpu_tag,
+                &gpu.device_index.to_string(),
+            ),
+            pci_bus_id: crate::discovery::normalize_pci_bus_id(&gpu.pci_bus_id),
+            name: gpu.name.trim().to_string(),
+        })
+        .collect();
+    placed.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    placed
+}
+
+/// How a device id that both placements know now names another card (another PCI address or
+/// another model), or `None` if none does. A device id only one side has is no change: a card
+/// added has no rows to misprice, and one gone (or one discovery missed this time, such as after a
+/// GPU tool timed out) prices nothing.
+fn placement_change(saved: &[PlacedGpu], current: &[PlacedGpu]) -> Option<String> {
+    current.iter().find_map(|now| {
+        let then = saved.iter().find(|s| s.device_id == now.device_id)?;
+        (then.pci_bus_id != now.pci_bus_id || then.name != now.name).then(|| {
+            format!(
+                "{} was the {} at {} and is now the {} at {}",
+                now.device_id, then.name, then.pci_bus_id, now.name, now.pci_bus_id
+            )
+        })
+    })
 }
 
 /// Build a hardware fingerprint from CPU, RAM, and GPU information.
@@ -3057,35 +3640,128 @@ fn gpu_fingerprint() -> String {
     }
 }
 
-/// Read total physical memory in bytes from `/proc/meminfo` (on macOS, `sysctl hw.memsize`).
-///
-/// Returns 0 on other platforms or if the figure can't be read.
+/// Total physical memory in bytes (`memory::mem_total_bytes`: `/proc/meminfo` on Linux, `sysctl
+/// hw.memsize` on macOS, the system's memory status on Windows), 0 where it cannot be read. Read
+/// from `/proc/meminfo` only, it was 0 on Windows, and every Windows fingerprint said "0GiB".
 pub fn get_total_memory_bytes() -> u64 {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(bytes) = crate::memory::mem_total_bytes() {
-            return bytes;
+    crate::memory::mem_total_bytes().unwrap_or(0)
+}
+
+/// Whether a saved hardware fingerprint names this machine (`current`): the same, or the same but
+/// for a RAM field of "0GiB", which every Windows build wrote before it could read the RAM size
+/// (`get_total_memory_bytes`). Without that, the fix would have discarded every Windows benchmark.
+fn same_hardware(saved: &str, current: &str) -> bool {
+    if saved == current {
+        return true;
+    }
+    let (s, c): (Vec<&str>, Vec<&str>) = (saved.split('|').collect(), current.split('|').collect());
+    s.len() == c.len()
+        && s.len() > 2
+        && s[2] == "0GiB"
+        && s.iter()
+            .zip(&c)
+            .enumerate()
+            .all(|(i, (a, b))| i == 2 || a == b)
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    fn gpu(tag: &str, index: u32, pci: &str, name: &str) -> crate::discovery::DetectedGpu {
+        crate::discovery::DetectedGpu {
+            gpu_tag: tag.into(),
+            device_index: index,
+            pci_bus_id: pci.into(),
+            name: name.into(),
+            compute_cap: None,
         }
     }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(contents) = std::fs::read_to_string("/proc/meminfo") {
-            for line in contents.lines() {
-                if let Some(rest) = line.strip_prefix("MemTotal:") {
-                    // Format: "MemTotal:       16384000 kB"
-                    let rest = rest.trim();
-                    if let Some(kb_str) =
-                        rest.strip_suffix("kB").or_else(|| rest.strip_suffix("KB"))
-                    {
-                        if let Ok(kb) = kb_str.trim().parse::<u64>() {
-                            return kb * 1024;
-                        }
-                    }
-                }
-            }
-        }
+
+    /// Two cards swapping slots, a Windows AMD card replaced and an Intel card renumbered all
+    /// leave the hardware fingerprint as it was; the placement sees each.
+    #[test]
+    fn the_placement_sees_what_the_fingerprint_does_not() {
+        let saved = gpu_placement(&[
+            gpu("cuda", 0, "0000:01:00.0", "RTX 5080"),
+            gpu("cuda", 1, "0000:02:00.0", "TITAN V"),
+            gpu("rocm", 0, "0000:0a:00.0", "AMD Radeon RX 9070 XT"),
+            gpu("intel", 0, "0000:05:00.0", "Arc B580"),
+        ]);
+        assert_eq!(placement_change(&saved, &saved), None);
+        // Swapped slots.
+        let swapped = gpu_placement(&[
+            gpu("cuda", 0, "0000:01:00.0", "TITAN V"),
+            gpu("cuda", 1, "0000:02:00.0", "RTX 5080"),
+        ]);
+        let change = placement_change(&saved, &swapped).expect("a swap");
+        assert!(change.contains("gpu0 was the RTX 5080"), "{change}");
+        // Another AMD model in the same slot.
+        let replaced = gpu_placement(&[gpu("rocm", 0, "0000:0a:00.0", "AMD Radeon RX 7900 XTX")]);
+        assert!(placement_change(&saved, &replaced).is_some());
+        // The same model under the same index at another address: another card's rows.
+        let renumbered = gpu_placement(&[gpu("intel", 0, "0000:06:00.0", "Arc B580")]);
+        assert!(placement_change(&saved, &renumbered).is_some());
+        // A card added, or one discovery missed this time: no change.
+        let added = gpu_placement(&[
+            gpu("cuda", 0, "0000:01:00.0", "RTX 5080"),
+            gpu("cuda", 2, "0000:03:00.0", "RTX 4070"),
+        ]);
+        assert_eq!(placement_change(&saved, &added), None);
+        // A cache from before the placement was recorded is not checked.
+        assert_eq!(placement_change(&[], &swapped), None);
     }
-    0
+
+    /// The wiring: a cache whose placement no longer matches does not load, and one written
+    /// without a placement still does.
+    #[test]
+    fn a_cache_for_moved_gpus_is_not_loaded() {
+        let dir = std::env::temp_dir().join(format!("zkminer-placement-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("benchmarks.json");
+        let then = [
+            gpu("cuda", 0, "0000:01:00.0", "RTX 5080"),
+            gpu("cuda", 1, "0000:02:00.0", "TITAN V"),
+        ];
+        let now = [
+            gpu("cuda", 0, "0000:01:00.0", "TITAN V"),
+            gpu("cuda", 1, "0000:02:00.0", "RTX 5080"),
+        ];
+        let write = |gpu_placement: Vec<PlacedGpu>| {
+            let saved = SavedBenchmark {
+                suite_version: "v".into(),
+                hardware_fingerprint: "fp".into(),
+                gpu_placement,
+                suite: BenchmarkSuite::default(),
+            };
+            std::fs::write(&path, serde_json::to_string(&saved).unwrap()).unwrap();
+        };
+        write(gpu_placement(&then));
+        assert!(load_cached_benchmark_for_gpus(&path, "v", "fp", &then).is_some());
+        assert!(load_cached_benchmark_for_gpus(&path, "v", "fp", &now).is_none());
+        write(Vec::new());
+        assert!(load_cached_benchmark_for_gpus(&path, "v", "fp", &now).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod fingerprint_ram_tests {
+    use super::same_hardware;
+
+    /// A fingerprint saved with the "0GiB" RAM field matches this machine's but for the RAM; any
+    /// other difference does not.
+    #[test]
+    fn a_fingerprint_without_its_ram_size_still_matches() {
+        let now = "Ryzen|16|64GiB|RTX 5090,RTX 4070|580.1";
+        assert!(same_hardware(now, now));
+        assert!(same_hardware("Ryzen|16|0GiB|RTX 5090,RTX 4070|580.1", now));
+        assert!(!same_hardware("Ryzen|16|0GiB|RTX 5090|580.1", now));
+        assert!(!same_hardware(
+            "Ryzen|16|32GiB|RTX 5090,RTX 4070|580.1",
+            now
+        ));
+    }
 }
 
 /// Returns the path to the benchmark cache file: `~/.zkminer/benchmarks.json`.
@@ -3185,6 +3861,21 @@ pub(crate) fn load_cached_benchmark_from(
     current_version: &str,
     current_fp: &str,
 ) -> Option<BenchmarkSuite> {
+    load_cached_benchmark_for_gpus(
+        path,
+        current_version,
+        current_fp,
+        &crate::discovery::detect_all_gpus(),
+    )
+}
+
+/// [`load_cached_benchmark_from`] against the GPUs discovery found (`live`).
+fn load_cached_benchmark_for_gpus(
+    path: &std::path::Path,
+    current_version: &str,
+    current_fp: &str,
+    live: &[crate::discovery::DetectedGpu],
+) -> Option<BenchmarkSuite> {
     let data = match std::fs::read_to_string(path) {
         Ok(d) => d,
         Err(_) => return None,
@@ -3210,11 +3901,16 @@ pub(crate) fn load_cached_benchmark_from(
         return None;
     }
 
-    if saved.hardware_fingerprint != current_fp {
+    if !same_hardware(&saved.hardware_fingerprint, current_fp) {
         tracing::info!(
             "Hardware changed (saved: {}, current: {current_fp}), re-benchmarking needed",
             saved.hardware_fingerprint,
         );
+        return None;
+    }
+
+    if let Some(change) = placement_change(&saved.gpu_placement, &gpu_placement(live)) {
+        tracing::info!("GPUs moved or changed ({change}), re-benchmarking needed");
         return None;
     }
 
@@ -3228,7 +3924,7 @@ pub(crate) fn load_cached_benchmark_from(
         );
         return None;
     }
-    migrate_device_identity(&mut suite);
+    migrate_device_identity(&mut suite, live);
     floor_implausible_gpu_power(&mut suite);
     drop_cpu_device_rows(&mut suite);
     // From the saved proofs, so a change to how GPUs are scored needs no new benchmark.
@@ -3311,13 +4007,12 @@ fn floor_implausible_gpu_power(suite: &mut BenchmarkSuite) {
 /// exactly one current card and one legacy row agree -- on a box with two
 /// identical cards the name is ambiguous, and guessing there would reintroduce
 /// the very misattribution this is fixing.
-fn migrate_device_identity(suite: &mut BenchmarkSuite) {
-    let live = crate::discovery::detect_all_gpus();
+fn migrate_device_identity(suite: &mut BenchmarkSuite, live: &[crate::discovery::DetectedGpu]) {
     if live.is_empty() {
         return;
     }
 
-    for gpu in &live {
+    for gpu in live {
         let want = normalize_gpu_name_for_match(&gpu.name);
         if want.is_empty() {
             continue;
@@ -3385,7 +4080,14 @@ fn normalize_gpu_name_for_match(s: &str) -> String {
 /// Save benchmark results to disk alongside the current hardware fingerprint.
 pub fn save_benchmark(suite: &BenchmarkSuite) {
     let path = benchmark_cache_path();
-    match save_benchmark_to(&path, &suite_version(), &hardware_fingerprint(), suite) {
+    let placement = gpu_placement(&crate::discovery::detect_all_gpus());
+    match save_benchmark_placed(
+        &path,
+        &suite_version(),
+        &hardware_fingerprint(),
+        placement,
+        suite,
+    ) {
         Ok(()) => tracing::info!("Saved benchmarks to {}", path.display()),
         Err(e) if suite.not_cacheable().is_some() => tracing::warn!("{e}"),
         Err(e) => tracing::error!("{e}"),
@@ -3394,10 +4096,22 @@ pub fn save_benchmark(suite: &BenchmarkSuite) {
 
 /// The body of [`save_benchmark`], with the path and identity injected (W7-M11, for the power-state
 /// tests).
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn save_benchmark_to(
     path: &std::path::Path,
     current_version: &str,
     current_fp: &str,
+    suite: &BenchmarkSuite,
+) -> Result<(), String> {
+    save_benchmark_placed(path, current_version, current_fp, Vec::new(), suite)
+}
+
+/// [`save_benchmark_to`], recording which card each device id names (`gpu_placement`).
+fn save_benchmark_placed(
+    path: &std::path::Path,
+    current_version: &str,
+    current_fp: &str,
+    gpu_placement: Vec<PlacedGpu>,
     suite: &BenchmarkSuite,
 ) -> Result<(), String> {
     // W10-BENCH: only a complete, measured run is priced from. Callers check too; this is the gate.
@@ -3410,6 +4124,7 @@ pub(crate) fn save_benchmark_to(
     let saved = SavedBenchmark {
         suite_version: current_version.to_string(),
         hardware_fingerprint: current_fp.to_string(),
+        gpu_placement,
         suite: suite.clone(),
     };
     write_saved_benchmark(path, &saved)
@@ -3509,6 +4224,7 @@ mod zkop_score_tests {
             entries,
             vram_bytes: None,
             host_peak_bytes: None,
+            benchmark_po2: None,
         }
     }
 
@@ -3571,6 +4287,39 @@ mod zkop_score_tests {
 mod tests {
     use super::*;
 
+    /// A vendor's library is asked for only when one of its cards proves here; a proving card of
+    /// unknown vendor asks for both.
+    #[test]
+    fn only_the_proving_cards_vendors_libraries_are_loaded() {
+        let adapters = [
+            ("0000:03:00.0".to_string(), 0x10de),
+            ("0000:07:00.0".to_string(), 0x1002),
+            ("0000:0a:00.0".to_string(), 0x8086),
+        ];
+        let ids = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            telemetry_vendors(Some(&adapters), &ids(&["0000:03:00.0"])),
+            (false, false)
+        );
+        assert_eq!(
+            telemetry_vendors(Some(&adapters), &ids(&["0000:03:00.0", "0000:07:00.0"])),
+            (false, true)
+        );
+        assert_eq!(
+            telemetry_vendors(Some(&adapters), &ids(&["0000:0a:00.0"])),
+            (true, false)
+        );
+        assert_eq!(telemetry_vendors(Some(&adapters), &[]), (false, false));
+        assert_eq!(
+            telemetry_vendors(Some(&adapters), &ids(&["0000:21:00.0"])),
+            (true, true)
+        );
+        assert_eq!(
+            telemetry_vendors(None, &ids(&["0000:03:00.0"])),
+            (true, true)
+        );
+    }
+
     #[test]
     fn fingerprint_tolerates_reboot_ram_drift() {
         // The fingerprint must not change for a few-KB MemTotal drift, or every reboot
@@ -3609,6 +4358,8 @@ mod tests {
             pci_bus_id: String::new(),
             po2_samples: Vec::new(),
             host_peak_bytes: None,
+            benchmark_po2: None,
+            highest_proved_po2: None,
         };
         let target = |device: &str, backend: &str| (device.to_string(), backend.to_string());
         let targets = [
@@ -3789,10 +4540,11 @@ mod tests {
 
     #[test]
     fn po2_memory_gpu_lower_base() {
+        // The guessed figures, for everything but risc0 on a GPU (which is measured).
         let cpu = estimate_po2_memory(18, "risc0", false);
-        let gpu = estimate_po2_memory(18, "risc0", true);
+        let gpu = estimate_po2_memory(18, "openvm", true);
         assert_eq!(cpu, 512 * 1024 * 1024);
-        assert_eq!(gpu, 256 * 1024 * 1024);
+        assert_eq!(gpu, (256.0 * 1024.0 * 1024.0 * 1.2) as u64);
     }
 
     #[test]
@@ -3845,13 +4597,52 @@ mod tests {
     }
 
     #[test]
-    fn find_optimal_po2_gpu_8gb() {
-        // 8 GB GPU, risc0: base=256MB at po2=18, 512MB at 19, 1GB at 20, 2GB at 21, 4GB at 22
-        // Budget = 8GB * 0.9 = 7.2 GB → po2=22 (4 GB) fits, po2=23 (8 GB) doesn't
-        let (po2, _mem) = find_optimal_po2(8 * 1024 * 1024 * 1024, "risc0", true);
-        assert!(
-            po2 == 22 || po2 == 23,
-            "8 GB GPU risc0 should get po2=22 or 23, got {po2}"
+    fn find_optimal_po2_gpu_follows_the_measured_peaks() {
+        const MIB: u64 = 1024 * 1024;
+        let find_optimal_po2 =
+            |vram, backend, _gpu: bool| find_optimal_gpu_po2(vram, backend, "cuda");
+        // 90% of what is available must hold the size's measured peak.
+        // An 8 GB card: 7.2 GiB holds 18 (4,709 MiB), not 19 (8,179).
+        assert_eq!(find_optimal_po2(8 * 1024 * MIB, "risc0", true).0, 18);
+        // An idle RTX 4070 (12,010 MiB free to us): 19, the size measured fastest there; 20 spilled.
+        assert_eq!(find_optimal_po2(12_010 * MIB, "risc0", true).0, 19);
+        // An idle RTX 5080 (15,880) holds the largest measured size, 20 (12,436 MiB): uncapped.
+        assert_eq!(find_optimal_po2(15_880 * MIB, "risc0", true).0, PO2_MAX);
+        // Nor does a 5080 with a desktop on it (12 GiB free) reach 20.
+        assert_eq!(find_optimal_po2(12 * 1024 * MIB, "risc0", true).0, 19);
+        // An idle RTX 4090 (24,109): the largest measured size fits, so no cap — never one from an
+        // extrapolated figure, which a sweep would keep as its ceiling.
+        assert_eq!(find_optimal_po2(24_109 * MIB, "risc0", true).0, PO2_MAX);
+        // Below the smallest size there is nothing smaller to offer.
+        assert_eq!(find_optimal_po2(2 * 1024 * MIB, "risc0", true).0, PO2_MIN);
+        // An AMD or Intel card keeps the old estimate, so its calibration still sweeps high: a 12 GB
+        // Arc B580 proves po2 20.
+        assert!(find_optimal_gpu_po2(12 * 1024 * MIB, "risc0", "intel").0 >= 20);
+    }
+
+    #[test]
+    fn the_risc0_gpu_estimate_is_the_measured_peak() {
+        const MIB: u64 = 1024 * 1024;
+        let estimate_po2_memory =
+            |po2, backend, _gpu: bool| estimate_gpu_po2_memory(po2, backend, "cuda");
+        for (po2, mib) in RISC0_GPU_MEASURED_PEAK_MIB {
+            assert_eq!(estimate_po2_memory(*po2, "risc0", true), mib * MIB);
+        }
+        // Above the table each step grows twice as much as the one before.
+        assert_eq!(estimate_po2_memory(21, "risc0", true), 20_950 * MIB);
+        assert_eq!(estimate_po2_memory(22, "risc0", true), 37_978 * MIB);
+        // And it only ever grows.
+        for po2 in PO2_MIN..PO2_MAX {
+            assert!(
+                estimate_po2_memory(po2 + 1, "risc0", true)
+                    > estimate_po2_memory(po2, "risc0", true)
+            );
+        }
+        // The default sizes come from the measured rows only.
+        assert_eq!(risc0_default_job_po2_for_vram(u64::MAX), Some(20));
+        assert_eq!(
+            risc0_default_job_po2_for_vram(RISC0_JOB_MIN_VRAM_BYTES - 1),
+            None
         );
     }
 
@@ -4039,6 +4830,8 @@ mod tests {
             pci_bus_id: String::new(),
             po2_samples: Vec::new(),
             host_peak_bytes: None,
+            benchmark_po2: None,
+            highest_proved_po2: None,
         };
         assert_eq!(db.throughput_cov(), 0.0);
     }
@@ -4063,6 +4856,8 @@ mod tests {
             pci_bus_id: String::new(),
             po2_samples: Vec::new(),
             host_peak_bytes: None,
+            benchmark_po2: None,
+            highest_proved_po2: None,
         };
         assert_eq!(db.throughput_cov(), 0.0);
     }
@@ -4087,6 +4882,8 @@ mod tests {
             pci_bus_id: String::new(),
             po2_samples: Vec::new(),
             host_peak_bytes: None,
+            benchmark_po2: None,
+            highest_proved_po2: None,
         };
         let cov = db.throughput_cov();
         assert!((cov - 0.333).abs() < 0.01, "expected ~0.333, got {cov}");
@@ -4508,6 +5305,7 @@ mod tests {
             }],
             vram_bytes,
             host_peak_bytes: None,
+            benchmark_po2: None,
         }
     }
 
@@ -4649,7 +5447,8 @@ mod tests {
 
     #[test]
     fn gpu_po2_is_sized_from_vram_not_hardcoded() {
-        // 32 GB card: budget 28.8 GB, po2=24 needs 16 GB → fits.
+        // 32 GB card: the largest measured size fits, so nothing caps it; calibration finds its
+        // limit by proving.
         let big =
             build_gpu_device_benchmarks_from_workers(&[gpu_slot(Some(32 << 30))], &BTreeMap::new());
         assert_eq!(big[0].optimal_po2, PO2_MAX);
@@ -4696,6 +5495,7 @@ mod tests {
             segment_count,
             duration_secs: 1.0,
             throughput,
+            ..Po2Sample::default()
         }
     }
 
@@ -4850,6 +5650,8 @@ mod tests {
             pci_bus_id: String::new(),
             po2_samples: samples,
             host_peak_bytes: None,
+            benchmark_po2: None,
+            highest_proved_po2: None,
         };
 
         let profile = Po2Profile::from_device_benchmark(&db).expect("profile from samples");
@@ -4879,6 +5681,8 @@ mod tests {
             pci_bus_id: String::new(),
             po2_samples: samples,
             host_peak_bytes: None,
+            benchmark_po2: None,
+            highest_proved_po2: None,
         }
     }
 
@@ -4893,13 +5697,13 @@ mod tests {
         let mac24 = Some(16 * GIB);
         let mac36 = Some(28 * GIB);
         // The rule the host used before: wrong for both small Macs.
-        assert_eq!(risc0_job_po2(None, None, mac24), Some(20));
-        assert_eq!(risc0_job_po2(None, None, mac16), None);
+        assert_eq!(risc0_job_po2(None, None, mac24, "metal"), Some(20));
+        assert_eq!(risc0_job_po2(None, None, mac16, "metal"), None);
         // Per slot: what the table says for the host figure and this process's budget, if any
         // (the budget runs set RISC0_METAL_MAX_WORKING_SET_BYTES for the whole process).
         for vram in [mac16, mac24, mac36] {
             assert_eq!(
-                risc0_slot_job_po2("gpu-metal0", None, None, vram),
+                risc0_slot_job_po2("gpu-metal0", "metal", None, None, vram),
                 Some(metal_job_po2(vram))
             );
         }
@@ -4916,11 +5720,17 @@ mod tests {
         );
         // An override still wins; a discrete card is unchanged.
         assert_eq!(
-            risc0_slot_job_po2("gpu-metal0", Some(17), None, mac36),
+            risc0_slot_job_po2("gpu-metal0", "metal", Some(17), None, mac36),
             Some(17)
         );
-        assert_eq!(risc0_slot_job_po2("gpu0", None, None, mac24), Some(20));
-        assert_eq!(risc0_slot_job_po2("gpu-rocm0", None, None, mac16), None);
+        assert_eq!(
+            risc0_slot_job_po2("gpu0", "cuda", None, None, mac24),
+            Some(20)
+        );
+        assert_eq!(
+            risc0_slot_job_po2("gpu-rocm0", "rocm", None, None, mac16),
+            None
+        );
         // A calibrated Mac: its measured size stands below the table's (the table's size failed
         // there), and is raised to the table's when the calibration proved it.
         let calibrated = |ceiling: u8| {
@@ -4936,11 +5746,11 @@ mod tests {
             return;
         }
         assert_eq!(
-            risc0_slot_job_po2("gpu-metal0", None, Some(&calibrated(d - 2)), mac36),
+            risc0_slot_job_po2("gpu-metal0", "metal", None, Some(&calibrated(d - 2)), mac36),
             Some(d - 2)
         );
         assert_eq!(
-            risc0_slot_job_po2("gpu-metal0", None, Some(&calibrated(d - 1)), mac36),
+            risc0_slot_job_po2("gpu-metal0", "metal", None, Some(&calibrated(d - 1)), mac36),
             Some(d)
         );
     }
@@ -4969,6 +5779,9 @@ mod tests {
 
     #[test]
     fn a_card_proves_risc0_jobs_at_its_override_else_its_default_raised_by_calibration() {
+        fn cuda_job_po2(o: Option<u8>, r: Option<&DeviceBenchmark>, v: Option<u64>) -> Option<u8> {
+            risc0_job_po2(o, r, v, "cuda")
+        }
         use zkminer_prover_protocol::{RISC0_JOB_PO2_MAX, RISC0_JOB_PO2_MIN};
         const GIB: u64 = 1 << 30;
         let calibrated = |ceiling: u8| {
@@ -4980,100 +5793,304 @@ mod tests {
         // Its heuristic sizes say nothing about a card: never read without samples.
         let heuristic = risc0_row(Vec::new(), 23, 24);
 
-        // By default: 20, unless the card is known too small for it.
-        assert_eq!(risc0_job_po2(None, None, None), Some(20));
-        assert_eq!(risc0_job_po2(None, None, Some(16 * GIB)), Some(20));
+        // By default: 20, unless the card is known too small for it, which gets the largest measured
+        // size that fits.
+        assert_eq!(cuda_job_po2(None, None, None), Some(20));
+        assert_eq!(cuda_job_po2(None, None, Some(16 * GIB)), Some(20));
+        assert_eq!(cuda_job_po2(None, None, Some(14 * GIB)), Some(20));
+        assert_eq!(cuda_job_po2(None, None, Some(14 * GIB - 1)), Some(19));
+        assert_eq!(cuda_job_po2(None, None, Some(12_282 << 20)), Some(19));
+        assert_eq!(cuda_job_po2(None, None, Some(8 * GIB)), Some(18));
         assert_eq!(
-            risc0_job_po2(None, None, Some(RISC0_JOB_MIN_VRAM_BYTES)),
-            Some(20)
-        );
-        assert_eq!(risc0_job_po2(None, None, Some(12 * GIB)), None);
-        assert_eq!(
-            risc0_job_po2(None, Some(&heuristic), Some(80 * GIB)),
-            Some(20)
-        );
-        assert_eq!(risc0_job_po2(None, Some(&heuristic), Some(8 * GIB)), None);
-        // A calibration gives a small card its measured size...
-        assert_eq!(
-            risc0_job_po2(None, Some(&calibrated(18)), Some(12 * GIB)),
+            cuda_job_po2(None, None, Some(RISC0_JOB_MIN_VRAM_BYTES)),
             Some(18)
+        );
+        assert_eq!(
+            cuda_job_po2(None, None, Some(RISC0_JOB_MIN_VRAM_BYTES - 1)),
+            None
+        );
+        assert_eq!(cuda_job_po2(None, None, Some(4 * GIB)), None);
+        assert_eq!(
+            cuda_job_po2(None, Some(&heuristic), Some(80 * GIB)),
+            Some(20)
+        );
+        assert_eq!(cuda_job_po2(None, Some(&heuristic), Some(4 * GIB)), None);
+        // A calibration gives a card too small for any default its measured size...
+        assert_eq!(
+            cuda_job_po2(None, Some(&calibrated(18)), Some(6 * GIB)),
+            Some(18)
+        );
+        // ...and a 12 GB card keeps its default 19 when the calibration proved 19 (a ceiling of 18).
+        assert_eq!(
+            cuda_job_po2(None, Some(&calibrated(18)), Some(12 * GIB)),
+            Some(19)
         );
         // ...raises a big one above the default...
         assert_eq!(
-            risc0_job_po2(None, Some(&calibrated(21)), Some(32 * GIB)),
+            cuda_job_po2(None, Some(&calibrated(21)), Some(32 * GIB)),
             Some(21)
         );
         // ...but never lowers it (its ceiling keeps a step below the highest size that proved).
         assert_eq!(
-            risc0_job_po2(None, Some(&calibrated(19)), Some(16 * GIB)),
+            cuda_job_po2(None, Some(&calibrated(19)), Some(16 * GIB)),
             Some(20)
         );
-        assert_eq!(risc0_job_po2(None, Some(&calibrated(19)), None), Some(20));
+        assert_eq!(cuda_job_po2(None, Some(&calibrated(19)), None), Some(20));
         // A calibration that saw the default size fail (a ceiling of 18: 19 was its highest
         // success) stands, whatever the card's VRAM (a display held some; the read failed).
         assert_eq!(
-            risc0_job_po2(None, Some(&calibrated(18)), Some(16 * GIB)),
+            cuda_job_po2(None, Some(&calibrated(18)), Some(16 * GIB)),
             Some(18)
         );
-        assert_eq!(risc0_job_po2(None, Some(&calibrated(18)), None), Some(18));
+        assert_eq!(cuda_job_po2(None, Some(&calibrated(18)), None), Some(18));
+        // A sweep capped at 19 by a 16 GB card's free VRAM proved 19 and never tried 20: it stands.
+        let capped = DeviceBenchmark {
+            highest_proved_po2: Some(19),
+            ..calibrated(19)
+        };
+        assert_eq!(cuda_job_po2(None, Some(&capped), Some(16 * GIB)), Some(19));
+        // One that proved 20 and saw 21 fail (ceiling 19) is raised to its default 20.
+        let proved_20 = DeviceBenchmark {
+            highest_proved_po2: Some(20),
+            ..calibrated(19)
+        };
+        assert_eq!(
+            cuda_job_po2(None, Some(&proved_20), Some(16 * GIB)),
+            Some(20)
+        );
+        // A card whose VRAM could not be read proves at the size it was benchmarked at.
+        let benchmarked_19 = DeviceBenchmark {
+            benchmark_po2: Some(19),
+            ..risc0_row(Vec::new(), 19, 19)
+        };
+        assert_eq!(cuda_job_po2(None, Some(&benchmarked_19), None), Some(19));
+        assert_eq!(
+            cuda_job_po2(None, Some(&benchmarked_19), Some(12 * GIB)),
+            Some(19)
+        );
         // Never above its ceiling, and within the job range (a cache from before the range).
         let mut over = calibrated(19);
         over.optimal_po2 = 21;
-        assert_eq!(risc0_job_po2(None, Some(&over), Some(12 * GIB)), Some(19));
+        assert_eq!(cuda_job_po2(None, Some(&over), Some(12 * GIB)), Some(19));
         let mut huge = calibrated(21);
         (huge.optimal_po2, huge.max_feasible_po2) = (24, 24);
         assert_eq!(
-            risc0_job_po2(None, Some(&huge), None),
+            cuda_job_po2(None, Some(&huge), None),
             Some(RISC0_JOB_PO2_MAX)
         );
         // Another backend's row is not this card's risc0 calibration.
         let mut sp1 = calibrated(19);
         sp1.prover_backend = "sp1".to_string();
-        assert_eq!(risc0_job_po2(None, Some(&sp1), Some(12 * GIB)), None);
+        assert_eq!(cuda_job_po2(None, Some(&sp1), Some(4 * GIB)), None);
         // An override wins, held to the job range.
         assert_eq!(
-            risc0_job_po2(Some(18), Some(&calibrated(21)), Some(8 * GIB)),
+            cuda_job_po2(Some(18), Some(&calibrated(21)), Some(8 * GIB)),
             Some(18)
         );
-        assert_eq!(risc0_job_po2(Some(23), None, None), Some(RISC0_JOB_PO2_MAX));
-        assert_eq!(risc0_job_po2(Some(14), None, None), Some(RISC0_JOB_PO2_MIN));
+        assert_eq!(cuda_job_po2(Some(23), None, None), Some(RISC0_JOB_PO2_MAX));
+        assert_eq!(cuda_job_po2(Some(14), None, None), Some(RISC0_JOB_PO2_MIN));
+        // An AMD or Intel card keeps the rule from before the CUDA sizes were measured: 20 from 14 GiB,
+        // nothing under it unless calibrated or set.
+        assert_eq!(risc0_job_po2(None, None, Some(16 * GIB), "rocm"), Some(20));
+        assert_eq!(risc0_job_po2(None, None, Some(12 * GIB), "intel"), None);
+        assert_eq!(
+            risc0_job_po2(None, Some(&calibrated(20)), Some(12 * GIB), "intel"),
+            Some(20)
+        );
     }
 
     #[test]
     fn a_card_is_planned_at_the_rate_of_its_job_size() {
         let uncalibrated = risc0_row(Vec::new(), 18, 18);
-        assert_eq!(risc0_job_throughput(&uncalibrated, 20), 2_000_000.0);
+        assert_eq!(risc0_job_throughput(&uncalibrated, 20, None), 2_000_000.0);
         assert_eq!(
-            risc0_job_throughput(&uncalibrated, 21),
+            risc0_job_throughput(&uncalibrated, 21, None),
             2_000_000.0,
             "nothing credited"
         );
-        assert_eq!(risc0_job_throughput(&uncalibrated, 18), 2_000_000.0 * 0.25);
+        assert_eq!(
+            risc0_job_throughput(&uncalibrated, 18, None),
+            2_000_000.0 * 0.25
+        );
         // Calibrated: the lower of the row and its rate at the size; halved per step below its
         // samples.
         let calibrated = risc0_row(vec![sample(19, 32, 1.5e6), sample(20, 16, 2.5e6)], 20, 20);
-        assert_eq!(risc0_job_throughput(&calibrated, 20), 2_000_000.0);
-        assert_eq!(risc0_job_throughput(&calibrated, 19), 1_500_000.0);
-        assert_eq!(risc0_job_throughput(&calibrated, 17), 1_500_000.0 * 0.25);
-        // An Arc A770: 20 proved, 21 did not, so its ceiling is 19, but it proves at its default 20, at
-        // the rate measured there, not at 19's.
-        let (samples, ceiling) = sweep_po2(18, 22, |p| match p {
+        assert_eq!(risc0_job_throughput(&calibrated, 20, None), 2_000_000.0);
+        assert_eq!(risc0_job_throughput(&calibrated, 19, None), 1_500_000.0);
+        assert_eq!(
+            risc0_job_throughput(&calibrated, 17, None),
+            1_500_000.0 * 0.25
+        );
+        // A 12 GB card benchmarked at its own 19: that rate is its jobs' rate, with nothing
+        // credited above it and the same charge per step below.
+        let at_19 = DeviceBenchmark {
+            benchmark_po2: Some(19),
+            highest_proved_po2: None,
+            ..risc0_row(Vec::new(), 19, 19)
+        };
+        assert_eq!(risc0_job_throughput(&at_19, 19, None), 2_000_000.0);
+        assert_eq!(risc0_job_throughput(&at_19, 18, None), 2_000_000.0 * 0.5);
+        // Above it is a size its measurements say does not fit (an operator's 20, or 20 when its
+        // VRAM could not be read): charged a quarter per step, not credited the rate of the size
+        // that fits.
+        assert_eq!(risc0_job_throughput(&at_19, 20, None), 2_000_000.0 * 0.25);
+        assert_eq!(
+            risc0_job_throughput(&at_19, 21, None),
+            2_000_000.0 * 0.25 * 0.25
+        );
+        // Calibrated only up to 19 (its free VRAM capped the sweep): the same.
+        let capped = DeviceBenchmark {
+            benchmark_po2: Some(19),
+            ..risc0_row(vec![sample(18, 32, 1.0e6), sample(19, 16, 1.5e6)], 19, 19)
+        };
+        assert_eq!(risc0_job_throughput(&capped, 20, None), 1_500_000.0 * 0.25);
+        // A card measured at 20 whose VRAM is unknown is not charged above it, as before...
+        assert_eq!(risc0_job_throughput(&uncalibrated, 22, None), 2_000_000.0);
+        // ...but one whose VRAM says the size does not fit is: an RTX 5080 (16 GB) set to 21, a
+        // 4090 (24 GB) set to 22. A 4090 at 21 and a 5090 (32 GB) at 21 are held.
+        const MIB: u64 = 1 << 20;
+        let fit = |mib: u64| risc0_largest_fitting_po2(Some(mib * MIB), "cuda");
+        assert_eq!(fit(16_303), Some(20));
+        assert_eq!(fit(24_564), Some(21));
+        assert_eq!(fit(32_607), Some(21));
+        assert_eq!(fit(12_282), Some(19));
+        // A card too small for any holds none, which is not "unknown": a 6 GB card benchmarked at
+        // 20 by an earlier version and set to 21 is charged above 20.
+        assert_eq!(fit(6_144), Some(0));
+        assert_eq!(
+            risc0_job_throughput(&uncalibrated, 21, fit(6_144)),
+            2_000_000.0 * 0.25
+        );
+        assert_eq!(risc0_largest_fitting_po2(Some(16_303 * MIB), "rocm"), None);
+        assert_eq!(risc0_largest_fitting_po2(None, "cuda"), None);
+        assert_eq!(
+            risc0_job_throughput(&uncalibrated, 21, fit(16_303)),
+            2_000_000.0 * 0.25
+        );
+        assert_eq!(
+            risc0_job_throughput(&uncalibrated, 22, fit(24_564)),
+            2_000_000.0 * 0.25
+        );
+        assert_eq!(
+            risc0_job_throughput(&uncalibrated, 21, fit(24_564)),
+            2_000_000.0
+        );
+        // A calibration that proved 22 on a card the estimate says cannot hold it is believed.
+        let proved_22 = risc0_row(vec![sample(21, 8, 2.0e6), sample(22, 4, 2.2e6)], 22, 22);
+        assert_eq!(
+            risc0_job_throughput(&proved_22, 22, fit(32_607)),
+            2_000_000.0
+        );
+        // An Arc A770 calibrated before the steady-state rule: 20 proved, 21 did not, so its ceiling
+        // was 19, but it proves at its default 20, at the rate measured there, not at 19's.
+        let old = vec![
+            sample(18, 260, 46_289.0),
+            sample(19, 122, 77_113.0),
+            sample(20, 59, 116_003.0),
+        ];
+        let a770 = risc0_row(old, 19, 19);
+        assert_eq!(risc0_job_throughput(&a770, 20, None), 116_003.0);
+        assert_eq!(risc0_job_throughput(&a770, 19, None), 77_113.0);
+        // The same card under the rule: 20 holds in steady state, so 20 is its ceiling.
+        let (samples, ceiling) = sweep_po2(18, 22, |p, _| match p {
             18 => Some(sample(18, 260, 46_289.0)),
             19 => Some(sample(19, 122, 77_113.0)),
             20 => Some(sample(20, 59, 116_003.0)),
             _ => None,
         });
-        assert_eq!(ceiling, Some(19));
-        let a770 = risc0_row(samples, 19, 19);
-        assert_eq!(risc0_job_throughput(&a770, 20), 116_003.0);
-        assert_eq!(risc0_job_throughput(&a770, 19), 77_113.0);
+        assert_eq!(ceiling, Some(20));
+        assert_eq!(
+            risc0_job_throughput(&risc0_row(samples, 20, 20), 20, None),
+            116_003.0
+        );
+    }
+
+    #[test]
+    fn a_card_is_benchmarked_at_its_own_default_size() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // The 4070's 12 GB: 19, where a 20 proof spills. 16 GB and up: 20, as before.
+        assert_eq!(risc0_benchmark_po2(Some(12 * GIB), "cuda"), 19);
+        assert_eq!(risc0_benchmark_po2(Some(16 * GIB), "cuda"), 20);
+        assert_eq!(risc0_benchmark_po2(Some(32 * GIB), "cuda"), 20);
+        assert_eq!(risc0_benchmark_po2(Some(8 * GIB), "cuda"), 18);
+        // Too small to prove jobs by default: still the smallest measured size, not an unmeasured
+        // one.
+        assert_eq!(risc0_benchmark_po2(Some(4 * GIB), "cuda"), 18);
+        // Unknown VRAM, or AMD and Intel: 20, as every card was benchmarked before.
+        assert_eq!(risc0_benchmark_po2(None, "cuda"), 20);
+        assert_eq!(risc0_benchmark_po2(Some(12 * GIB), "intel"), 20);
+        assert_eq!(risc0_benchmark_po2(Some(16 * GIB), "rocm"), 20);
+        // A card is benchmarked at the size it proves jobs at by default.
+        for gib in [6, 8, 12, 16, 24, 32] {
+            let v = Some(gib * GIB);
+            if let Some(job) = risc0_job_po2(None, None, v, "cuda") {
+                assert_eq!(risc0_benchmark_po2(v, "cuda"), job, "{gib} GiB");
+            }
+        }
+    }
+
+    /// An Apple GPU is benchmarked at the Metal table's size for its idle budget (`hw.memsize` less
+    /// the 8 GiB host reserve), the size its jobs prove at, never the CUDA rule's 20 (a rebase
+    /// regression once benchmarked every Mac at 20).
+    #[test]
+    fn a_mac_is_benchmarked_at_the_metal_tables_size() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        for vram in [
+            Some(4 * GIB),
+            Some(8 * GIB),
+            Some(10 * GIB),
+            Some(16 * GIB),
+            None,
+        ] {
+            assert_eq!(
+                risc0_benchmark_po2(vram, "metal"),
+                metal_job_po2(vram),
+                "{vram:?}"
+            );
+            assert_eq!(
+                Some(risc0_benchmark_po2(vram, "metal")),
+                risc0_slot_job_po2("gpu-metal0", "metal", None, None, vram),
+                "the size its jobs prove at, {vram:?}"
+            );
+        }
+        // Without a budget: what the Metal table says for the idle budget, which keeps a 16 or
+        // 18 GB Mac (8 or 10 GiB idle) at 19 and a 12 GB one (4 GiB) at 18 (M8's rows, which W7
+        // and R2 only ever lower), and a 24 GB one (16 GiB) at 20.
+        if std::env::var_os(crate::metal_sizing::MAX_WORKING_SET_ENV).is_none() {
+            use crate::metal_sizing::{job_po2_for_limit, job_po2_for_limit_in, Po2Table::M8};
+            for gib in [4, 8, 10, 16] {
+                assert_eq!(
+                    risc0_benchmark_po2(Some(gib * GIB), "metal"),
+                    job_po2_for_limit(gib * GIB),
+                    "{gib} GiB"
+                );
+            }
+            assert_eq!(job_po2_for_limit_in(8 * GIB, M8), 19);
+            assert_eq!(job_po2_for_limit_in(10 * GIB, M8), 19);
+            assert_eq!(job_po2_for_limit_in(4 * GIB, M8), 18);
+            assert_eq!(job_po2_for_limit_in(16 * GIB, M8), 20);
+            // The default table on the Macs these budgets belong to (16, 18 and 12 GB of RAM), not
+            // on this host's: on a Mac with 21 GB or more W7's footprint rule admits 20 at 10 GiB.
+            use crate::metal_sizing::{job_po2_in, Po2Table::W7};
+            assert_eq!(job_po2_in(8 * GIB, W7, Some(16 * GIB)), 19);
+            assert_eq!(job_po2_in(10 * GIB, W7, Some(18 * GIB)), 19);
+            assert_eq!(job_po2_in(4 * GIB, W7, Some(12 * GIB)), 18);
+        }
+        // Unknown budget (an explicitly configured worker): the protocol default, which the host
+        // then sends; the worker refuses it where it does not fit (`po2_refusal`, as for a job).
+        if std::env::var_os(crate::metal_sizing::MAX_WORKING_SET_ENV).is_none() {
+            assert_eq!(
+                risc0_benchmark_po2(None, "metal"),
+                zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2
+            );
+        }
     }
 
     /// A sweep proving at each size per `fits` (the largest that fits; None fails all), recording what
-    /// it asked for.
+    /// it asked for (each size twice: the run, then the repeat).
     fn sweep(start: u8, top: u8, fits: Option<u8>) -> (Vec<u8>, Option<u8>, Vec<u8>) {
         let mut asked = Vec::new();
-        let (samples, ceiling) = sweep_po2(start, top, |p| {
+        let (samples, ceiling) = sweep_po2(start, top, |p, _| {
             asked.push(p);
             fits.filter(|f| p <= *f).map(|_| sample(p, 4, 1e6))
         });
@@ -5081,44 +6098,147 @@ mod tests {
     }
 
     #[test]
-    fn a_sweep_finds_each_cards_ceiling_with_a_step_of_headroom() {
-        // A 4090/5080-like card: 20 proves, 21 fails, so 19 (one step below the highest success);
-        // 20's sample is kept as the rate of a card that proves at 20.
+    fn a_risc0_size_past_what_the_card_holds_is_lowered_to_it() {
+        const MIB: u64 = 1 << 20;
+        let ceiling = |mib: u64| risc0_po2_vram_ceiling(Some(mib * MIB), "cuda");
+        // The 16 GB RTX 5080 holds 20 (12,436 MiB) and not 21 (about 20,950); a 4090 (24 GB) and a
+        // 5090 (32 GB) hold 21 and not 22 (about 37,978); a 12 GB 4070 holds 19.
+        assert_eq!(ceiling(16_303), Some(20));
+        assert_eq!(ceiling(24_564), Some(21));
+        assert_eq!(ceiling(32_607), Some(21));
+        assert_eq!(ceiling(12_282), Some(19));
+        // Too small for the smallest size, an Intel card or an unknown size: no ceiling.
+        assert_eq!(ceiling(4_096), None);
+        assert_eq!(risc0_po2_vram_ceiling(Some(16_303 * MIB), "intel"), None);
+        // An AMD card, from its own peaks: a 16 GB RX 9070 XT holds 20 (13,133 MiB) and not 21
+        // (about 19,483); a 24 GB RX 7900 XTX holds 21 and not 22; an 8 GB card none.
+        let amd = |mib: u64| risc0_po2_vram_ceiling(Some(mib * MIB), "rocm");
+        assert_eq!(amd(16_304), Some(20));
+        assert_eq!(amd(15_977), Some(20));
+        assert_eq!(amd(24_560), Some(21));
+        assert_eq!(amd(8_176), None);
+        assert_eq!(risc0_po2_vram_ceiling(None, "cuda"), None);
+
+        let rtx5080 = Some(16_303 * MIB);
+        // An operator's 21 or 22 on the 5080 proves at 20; a size it holds stands.
+        assert_eq!(risc0_job_po2(Some(21), None, rtx5080, "cuda"), Some(20));
+        assert_eq!(risc0_job_po2(Some(22), None, rtx5080, "cuda"), Some(20));
+        assert_eq!(risc0_job_po2(Some(19), None, rtx5080, "cuda"), Some(19));
+        assert_eq!(
+            risc0_slot_job_po2("gpu0", "cuda", Some(22), None, rtx5080),
+            Some(20)
+        );
+        let card6gb = Some(6_144 * MIB);
+        assert_eq!(risc0_job_po2(Some(19), None, card6gb, "cuda"), Some(18));
+        // On an AMD card of the same size too; not on an Intel one, or a card whose VRAM was not read.
+        assert_eq!(risc0_job_po2(Some(22), None, rtx5080, "rocm"), Some(20));
+        assert_eq!(risc0_job_po2(Some(22), None, rtx5080, "intel"), Some(22));
+        assert_eq!(risc0_job_po2(Some(22), None, None, "cuda"), Some(22));
+    }
+
+    #[test]
+    fn a_calibration_run_is_limited_by_the_quickest_run_so_far() {
+        assert_eq!(calibration_run_limit(None), None);
+        assert_eq!(calibration_run_limit(Some(0.0)), None);
+        assert_eq!(calibration_run_limit(Some(f64::NAN)), None);
+        assert_eq!(calibration_run_limit(Some(f64::MAX)), None);
+        // Never under a minute...
+        assert_eq!(calibration_run_limit(Some(1.0)), Some(CALIBRATION_MIN_RUN));
+        assert_eq!(
+            calibration_run_limit(Some(18.86)),
+            Some(CALIBRATION_MIN_RUN)
+        );
+        // ...and otherwise three times the quickest.
+        assert_eq!(
+            calibration_run_limit(Some(41.15)),
+            Some(Duration::from_secs_f64(41.15 * 3.0))
+        );
+    }
+
+    /// The sweep `calibrate_po2_for_suite` runs, with every run at a size taking `secs[po2 - 18]` and
+    /// stopped at the limit as the pool stops it: the runs asked for, the ceiling, and the limit the
+    /// last run was given.
+    fn timed_sweep(secs: &[f64]) -> (Vec<u8>, Option<u8>, Option<Duration>) {
+        let mut fastest: Option<f64> = None;
+        let (mut asked, mut last_limit) = (Vec::new(), None);
+        let (_, ceiling) = sweep_po2(18, 22, |p, _repeat| {
+            let limit = calibration_run_limit(fastest);
+            asked.push(p);
+            last_limit = limit;
+            let took = secs[usize::from(p - 18)];
+            if limit.is_some_and(|l| took >= l.as_secs_f64()) {
+                return None;
+            }
+            fastest = Some(fastest.map_or(took, |f| f.min(took)));
+            Some(Po2Sample {
+                duration_secs: took,
+                ..sample(p, 4, 1e6 / took)
+            })
+        });
+        (asked, ceiling, last_limit)
+    }
+
+    #[test]
+    fn a_size_that_spills_ends_the_sweep_at_its_limit() {
+        // RTX 5080 (Windows, 16 GB, driving a display), 2026-11-25: 18-20 fit; 21 spilled to system
+        // memory and took 259 s; 22 spilled more (9+ minutes, and an invalid proof). 21 is now
+        // stopped at a minute and 22 never runs: ceiling 20.
+        let (asked, ceiling, limit) = timed_sweep(&[38.91, 25.23, 18.86, 259.16, 540.0]);
+        assert_eq!(asked, vec![18, 18, 19, 19, 20, 20, 21]);
+        assert_eq!(ceiling, Some(20));
+        assert_eq!(limit, Some(CALIBRATION_MIN_RUN));
+        // RX 9070 XT, same run: 21 (77 s, under three times 20's 41 s) still proves twice; 22 (328 s)
+        // is stopped at 123 s.
+        let (asked, ceiling, limit) = timed_sweep(&[79.58, 52.29, 41.15, 77.34, 328.13]);
+        assert_eq!(asked, vec![18, 18, 19, 19, 20, 20, 21, 21, 22]);
+        assert_eq!(ceiling, Some(21));
+        assert_eq!(limit, Some(Duration::from_secs_f64(41.15 * 3.0)));
+        // A card on which every size fits runs to the job range's top as before.
+        let (asked, ceiling, _) = timed_sweep(&[40.0, 30.0, 22.0, 20.0, 21.0]);
+        assert_eq!((asked.len(), ceiling), (10, Some(22)));
+    }
+
+    #[test]
+    fn a_sweep_finds_the_highest_size_each_card_holds_in_steady_state() {
+        use zkminer_prover_protocol::{RISC0_JOB_PO2_MAX, RISC0_JOB_PO2_MIN};
+        // 20 proves (twice), 21 fails: 20.
         assert_eq!(
             sweep(18, 22, Some(20)),
-            (vec![18, 19, 20], Some(19), vec![18, 19, 20, 21])
+            (vec![18, 19, 20], Some(20), vec![18, 18, 19, 19, 20, 20, 21])
         );
-        // A 12 GB card (20 fails): 18.
+        // A 12 GB card (20 fails): 19.
         assert_eq!(
             sweep(18, 22, Some(19)),
-            (vec![18, 19], Some(18), vec![18, 19, 20])
+            (vec![18, 19], Some(19), vec![18, 18, 19, 19, 20])
         );
-        // A card that fails at the start: down to the first size that proves, then its headroom
-        // step, proved too.
+        // A card that fails at the start: down to the first size that proves twice.
         assert_eq!(
             sweep(18, 22, Some(17)),
-            (vec![16, 17], Some(16), vec![18, 17, 16])
+            (vec![17], Some(17), vec![18, 17, 17])
         );
         assert_eq!(
             sweep(18, 22, Some(18)),
-            (vec![17, 18], Some(17), vec![18, 19, 17])
+            (vec![18], Some(18), vec![18, 18, 19])
         );
-        // Nothing in the job range with headroom: no size.
-        assert_eq!(sweep(18, 22, Some(16)).1, None);
+        // The job range's floor is a size too.
+        assert_eq!(
+            sweep(18, 22, Some(RISC0_JOB_PO2_MIN)).1,
+            Some(RISC0_JOB_PO2_MIN)
+        );
+        // Nothing proves: no size.
         assert_eq!(sweep(18, 22, None), (vec![], None, vec![18, 17, 16]));
-        // Clean to a top set by the card's memory: no step back...
+        // Clean to the top asked (the card's memory) or to the job range's: that.
         assert_eq!(
             sweep(18, 20, Some(22)),
-            (vec![18, 19, 20], Some(20), vec![18, 19, 20])
+            (vec![18, 19, 20], Some(20), vec![18, 18, 19, 19, 20, 20])
         );
-        // ...but clean to the job range's top, beyond which the prover refuses: one.
         assert_eq!(
-            sweep(18, 22, Some(22)),
-            (vec![18, 19, 20, 21, 22], Some(21), vec![18, 19, 20, 21, 22])
+            sweep(18, RISC0_JOB_PO2_MAX, Some(RISC0_JOB_PO2_MAX)).1,
+            Some(RISC0_JOB_PO2_MAX)
         );
-        // A sample at a smaller size than asked (free VRAM short) ends the sweep without a failure.
+        // A sample at a smaller size than asked (free VRAM short) ends the climb, repeated at its size.
         let mut asked = Vec::new();
-        let (samples, ceiling) = sweep_po2(18, 22, |p| {
+        let (samples, ceiling) = sweep_po2(18, 22, |p, _| {
             asked.push(p);
             Some(sample(p.min(19), 4, 1e6))
         });
@@ -5126,7 +6246,171 @@ mod tests {
             samples.iter().map(|s| s.po2).collect::<Vec<_>>(),
             vec![18, 19]
         );
-        assert_eq!((ceiling, asked), (Some(19), vec![18, 19, 20]));
+        assert_eq!((ceiling, asked), (Some(19), vec![18, 18, 19, 19, 20, 19]));
+    }
+
+    /// The RTX 4090 at po2 21 (2026-11-24): proved, then out of memory on the next proof beside the
+    /// cache the first one kept. That next proof is the repeat, at once on the same worker, and the
+    /// ceiling is 20; 21's sample stays as a rate. And the climb stops there: 22 is never asked.
+    #[test]
+    fn a_size_that_fails_its_warm_repeat_is_not_the_ceiling() {
+        let mut repeats = Vec::new();
+        let mut asked = Vec::new();
+        let (samples, ceiling) = sweep_po2(18, 22, |p, repeat| {
+            asked.push(p);
+            if repeat {
+                repeats.push(p);
+            }
+            match (p, repeat) {
+                (21, true) | (22, _) => None,
+                _ => Some(sample(p, 4, f64::from(p) * 1e5)),
+            }
+        });
+        assert_eq!(repeats, vec![18, 19, 20, 21]);
+        assert!(!asked.contains(&22));
+        assert_eq!(ceiling, Some(20));
+        assert_eq!(
+            samples.iter().map(|s| s.po2).collect::<Vec<_>>(),
+            vec![18, 19, 20, 21]
+        );
+        let steady: Vec<u8> = samples.iter().filter(|s| s.steady).map(|s| s.po2).collect();
+        assert_eq!(steady, vec![18, 19, 20]);
+    }
+
+    /// The repeat's run counts when it was the faster (a slow spell during the first), and its peak is
+    /// the larger of the two.
+    #[test]
+    fn the_better_of_a_sizes_two_runs_is_its_rate() {
+        let mut runs = 0;
+        let (samples, ceiling) = sweep_po2(20, 20, |p, _| {
+            runs += 1;
+            let mut s = sample(p, 30, if runs == 1 { 1.0e6 } else { 1.7e6 });
+            s.vram_peak_bytes = Some(if runs == 1 { 20 << 30 } else { 18 << 30 });
+            Some(s)
+        });
+        assert_eq!((runs, ceiling), (2, Some(20)));
+        assert_eq!(samples[0].throughput, 1.7e6);
+        assert_eq!(samples[0].vram_peak_bytes, Some(20 << 30));
+        assert!(samples[0].steady);
+    }
+
+    /// The ceiling and the size below it are compared in alternation, and those runs, not the climb's,
+    /// are their rates: the RTX 4090's climb made 21 look faster, alternation 20 (2026-11-24).
+    #[test]
+    fn the_top_two_sizes_are_compared_in_alternation() {
+        let steady = |p: u8, cps: f64| Po2Sample {
+            steady: true,
+            ..sample(p, 4, cps)
+        };
+        // As the 4090's climb measured them: 20 at 2.71M, 21 at 3.59M.
+        let mut samples = vec![steady(19, 1.86e6), steady(20, 2.71e6), steady(21, 3.59e6)];
+        let mut asked = Vec::new();
+        settle_top_two(&mut samples, 21, |p| {
+            asked.push(p);
+            Some(sample(p, 4, if p == 20 { 3.74e6 } else { 3.58e6 }))
+        });
+        assert_eq!(asked, vec![20, 21, 21, 20]);
+        assert_eq!(pick_job_po2(&samples, 21), Some(20));
+        assert_eq!(
+            samples[0].throughput, 1.86e6,
+            "only the top two are re-measured"
+        );
+        // A failed run leaves the climb's rate; a ceiling with no steady size below it, nothing to do.
+        let mut samples = vec![steady(20, 2.0e6), steady(21, 3.0e6)];
+        settle_top_two(&mut samples, 21, |p| {
+            (p == 20).then(|| sample(20, 4, 2.5e6))
+        });
+        assert_eq!(
+            (samples[0].throughput, samples[1].throughput),
+            (2.5e6, 3.0e6)
+        );
+        let mut samples = vec![sample(20, 4, 2.0e6), steady(21, 3.0e6)];
+        settle_top_two(&mut samples, 21, |_| panic!("not asked"));
+    }
+
+    #[test]
+    fn a_card_proves_at_the_smallest_size_within_the_margin_of_the_fastest() {
+        let samples = vec![
+            sample(19, 122, 1.20e6),
+            sample(20, 59, 1.72e6),
+            sample(21, 30, 2.60e6),
+        ];
+        assert_eq!(pick_job_po2(&samples, 21), Some(21));
+        assert_eq!(pick_job_po2(&samples, 20), Some(20));
+        // 4% faster at 21 (the B70): 21; 2% (noise): 20.
+        let b70 = vec![sample(20, 59, 702_199.0), sample(21, 30, 730_755.0)];
+        assert_eq!(pick_job_po2(&b70, 21), Some(21));
+        let flat = vec![sample(20, 59, 1.00e6), sample(21, 30, 1.02e6)];
+        assert_eq!(pick_job_po2(&flat, 21), Some(20));
+        assert_eq!(pick_job_po2(&samples, 18), None);
+    }
+
+    #[test]
+    fn a_size_needs_its_peak_and_a_margin_but_never_more_than_it_was_given() {
+        let gib = 1u64 << 30;
+        let mut s = sample(20, 59, 1e6);
+        assert_eq!(s.vram_needed(), None);
+        s.vram_peak_bytes = Some(10 * gib);
+        assert_eq!(s.vram_needed(), Some(10 * gib + RISC0_VRAM_MARGIN_BYTES));
+        s.vram_available_bytes = Some(24 * gib);
+        assert_eq!(s.vram_needed(), Some(10 * gib + RISC0_VRAM_MARGIN_BYTES));
+        // Filled what it was given (a 24 GB card at po2 21): all of it again.
+        s.vram_peak_bytes = Some(23_900 << 20);
+        s.vram_available_bytes = Some(24_000 << 20);
+        assert_eq!(s.vram_needed(), Some(24_000 << 20));
+    }
+
+    /// A ceiling below the default size raises a card to the default only when the calibration proved
+    /// it: before the steady-state rule a ceiling of 19 meant 20 proved; under it, that 20 did not hold.
+    #[test]
+    fn a_ceiling_means_what_the_rule_it_was_calibrated_by_says() {
+        let samples = vec![sample(18, 260, 1.0e6), sample(19, 122, 1.4e6)];
+        let old = risc0_row(samples.clone(), 19, 19);
+        assert_eq!(
+            risc0_job_po2(None, Some(&old), Some(24 << 30), "rocm"),
+            Some(20)
+        );
+        let mut steady = samples;
+        steady[1].steady = true;
+        let new = risc0_row(steady, 19, 19);
+        assert_eq!(
+            risc0_job_po2(None, Some(&new), Some(24 << 30), "rocm"),
+            Some(19)
+        );
+        // The highest size proved, when the row records it, is what decides.
+        let recorded = DeviceBenchmark {
+            highest_proved_po2: Some(19),
+            ..old.clone()
+        };
+        assert_eq!(
+            risc0_job_po2(None, Some(&recorded), Some(24 << 30), "rocm"),
+            Some(19)
+        );
+        let recorded = DeviceBenchmark {
+            highest_proved_po2: Some(20),
+            ..old
+        };
+        assert_eq!(
+            risc0_job_po2(None, Some(&recorded), Some(24 << 30), "rocm"),
+            Some(20)
+        );
+    }
+
+    /// Under the steady-state rule the ceiling is the highest size that proved (twice in a row), which
+    /// `calibrate_po2_for_suite` records as `highest_proved_po2`.
+    #[test]
+    fn a_sweep_reports_the_highest_size_that_proved() {
+        let highest = |start, top, fits: Option<u8>| {
+            sweep_po2(start, top, |p, _| {
+                fits.filter(|f| p <= *f).map(|_| sample(p, 4, 1e6))
+            })
+            .1
+        };
+        // 20 proved and 21 failed: 20.
+        assert_eq!(highest(18, 22, Some(20)), Some(20));
+        // Capped at 19 by free VRAM: 19 is the highest, and 20 never ran.
+        assert_eq!(highest(18, 19, Some(22)), Some(19));
+        assert_eq!(highest(18, 22, None), None);
     }
 
     #[test]
@@ -5165,6 +6449,8 @@ mod cache_power_tests {
             pci_bus_id: String::new(),
             po2_samples: Vec::new(),
             host_peak_bytes: None,
+            benchmark_po2: None,
+            highest_proved_po2: None,
         }
     }
 
@@ -5304,6 +6590,8 @@ mod host_peak_tests {
             pci_bus_id: String::new(),
             po2_samples: Vec::new(),
             host_peak_bytes: peak,
+            benchmark_po2: None,
+            highest_proved_po2: None,
         }
     }
 
@@ -5330,13 +6618,18 @@ mod host_peak_tests {
         let ceiling = crate::memory::max_admissible_budget(
             crate::memory::mem_total_bytes().unwrap_or(u64::MAX),
         );
+        // Never below the backend's blind default (`budget_from_measurement`), which on Windows,
+        // charging commit, is above these readings doubled.
+        let floor = crate::memory::unmeasured_peak_for;
         assert_eq!(
             suite.expected_host_peak_bytes("risc0"),
-            (11 * gib * factor).min(ceiling)
+            (11 * gib * factor).max(floor("risc0")).min(ceiling)
         );
         assert_eq!(
             suite.expected_host_peak_bytes("sp1"),
-            (18 * gib * factor).min(ceiling)
+            crate::memory::scaled_measurement(18 * gib, "sp1")
+                .max(floor("sp1"))
+                .min(ceiling)
         );
         // The worst card, not the average: 4 and 11 GiB were measured for risc0 and the budget must
         // come from the 11, since the dispatcher does not pick the cheapest card.
@@ -5358,16 +6651,19 @@ mod host_peak_tests {
         let ceiling = crate::memory::max_admissible_budget(
             crate::memory::mem_total_bytes().unwrap_or(u64::MAX),
         );
-        // Exactly what the pipeline produces for SP1: no device row, a backend-keyed peak.
+        // Exactly what the pipeline produces for SP1: no device row, a backend-keyed peak. Large
+        // enough, scaled (`scaled_measurement`: SP1's by a quarter), to stand above the blind default
+        // it must be told apart from (Windows' is larger, charging commit).
+        let measured = if cfg!(windows) { 40 * gib } else { 20 * gib };
         let suite = BenchmarkSuite {
             device_benchmarks: vec![row("risc0", Some(5 * gib))],
-            host_peaks: std::collections::HashMap::from([("sp1".to_string(), 10 * gib)]),
+            host_peaks: std::collections::HashMap::from([("sp1".to_string(), measured)]),
             ..Default::default()
         };
         let sp1 = suite.expected_host_peak_bytes("sp1");
         assert_eq!(
             sp1,
-            (10 * gib * crate::memory::MEASUREMENT_SAFETY_FACTOR).min(ceiling),
+            crate::memory::scaled_measurement(measured, "sp1").min(ceiling),
             "a measured SP1 peak must reach the budget even with no SP1 device row"
         );
         assert_ne!(
@@ -5490,6 +6786,7 @@ mod power_state_tests {
             entries,
             vram_bytes: Some(28 << 30),
             host_peak_bytes: None,
+            benchmark_po2: None,
         }
     }
 
@@ -5606,6 +6903,7 @@ mod power_state_tests {
         let saved = SavedBenchmark {
             suite_version: "v-test".to_string(),
             hardware_fingerprint: "fp-test".to_string(),
+            gpu_placement: Vec::new(),
             suite,
         };
         std::fs::write(&path, serde_json::to_string(&saved).unwrap()).unwrap();
@@ -5848,6 +7146,7 @@ mod failure_cache_tests {
         let saved = SavedBenchmark {
             suite_version: "v-test".to_string(),
             hardware_fingerprint: "fp-test".to_string(),
+            gpu_placement: Vec::new(),
             suite: BenchmarkSuite {
                 results: run_simulated_benchmarks(),
                 zkops: 3_022_602.0,
@@ -5905,6 +7204,8 @@ mod failure_cache_tests {
             pci_bus_id: String::new(),
             po2_samples: Vec::new(),
             host_peak_bytes: None,
+            benchmark_po2: None,
+            highest_proved_po2: None,
         };
         let metal = crate::dispatcher::WorkerPool::gpu_device_id("metal", "0");
         assert!(is_sp1_metal_row(&row(&metal, "sp1")));

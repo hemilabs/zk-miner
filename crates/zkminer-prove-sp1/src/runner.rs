@@ -1,4 +1,6 @@
-//! SP1's executor runner, placed before the worker confines itself ([`place_executor_runner`]).
+//! SP1's executor runner, placed before the worker confines itself ([`place_executor_runner`]). Only
+//! SP1's native executor has one: the portable one, which zk-miner builds (`executor_build`), runs
+//! guests in the worker's own process.
 
 /// The prefix of the name SP1's executor gives its runner in the temporary directory, followed by
 /// the SHA-256 of the runner's bytes in hex.
@@ -194,12 +196,17 @@ mod tests {
         assert!(super::embedded_runner(b"nothing here").is_err());
     }
 
-    /// This test binary embeds the SDK's runner as the worker does: it is found and placed, and a
-    /// later call leaves it as it is.
+    /// A test binary built with SP1's native executor embeds the SDK's runner as the worker does: it
+    /// is found and placed, and a later call leaves it as it is. One built with the portable executor
+    /// (this workspace's builds: `executor_build`) has none, and the worker places none.
     #[test]
     fn the_runner_is_placed_where_the_sdk_looks_for_it() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
+        if !sp1_core_executor::USES_NATIVE_X86_EXECUTOR {
+            assert!(super::place_executor_runner(dir.path()).is_err());
+            return;
+        }
         let path = super::place_executor_runner(dir.path()).unwrap();
         let name = path.file_name().unwrap().to_str().unwrap().to_string();
         let bytes = std::fs::read(&path).unwrap();

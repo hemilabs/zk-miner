@@ -219,10 +219,14 @@ fn risc0_env(log: &std::path::Path, hang_on: &str) -> HashMap<String, String> {
     env
 }
 
+/// On Windows the mock worker runs at Low integrity, as every worker does, so the log's directory is
+/// labelled for it to write in.
 fn warmup_log(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("zkminer-warmup-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(windows)]
+    zkminer_prover::windows_sandbox::label_low_writable_for_tests(&dir).unwrap();
     dir.join("warmups")
 }
 
@@ -516,6 +520,10 @@ fn a_worker_that_lost_its_server_is_replaced_and_the_next_proof_succeeds() {
 /// worker use, after the SP1 worker ended its `sp1-gpu-server-metal`) is a bounded slot failure: the
 /// dead worker is never sent another request, the slot is not retired by repeats, and the
 /// replacement proves. The same outcome as a cgroup OOM kill on Linux, without reading as a host OOM.
+///
+/// Two rounds, not three: since main's `note_death_mid_proof` (merged in SP1-MAIN1) a third death in
+/// a row with no completed proof sets the card aside for `RETIRE_COOLDOWN`, as for any worker death
+/// mid-proof.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_mac_worker_at_its_footprint_ceiling_is_replaced_and_the_next_proof_succeeds() {
@@ -528,7 +536,7 @@ fn a_mac_worker_at_its_footprint_ceiling_is_replaced_and_the_next_proof_succeeds
     pool.insert_test_worker("mock:generic", "mock", mock_worker_path(), env)
         .expect("failed to spawn mock worker");
 
-    for round in 0..3 {
+    for round in 0..2 {
         let e = pool
             .prove("mock", &[], &[], None, Some(Duration::from_secs(30)), None)
             .expect_err("this worker exits on every proof");
@@ -557,6 +565,8 @@ fn a_mac_worker_at_its_footprint_ceiling_is_replaced_and_the_next_proof_succeeds
 /// What a preempted SP1 measurement staged goes with it. SIGKILL skips the executor's own cleanup, and
 /// the room is about to be given to the proof, so left there the two add up to a full tmpfs and a
 /// SIGBUS.
+// `/dev/shm` is Linux's.
+#[cfg(target_os = "linux")]
 #[test]
 // Linux only: there is no `/dev/shm` tmpfs on macOS (POSIX shm is not a directory there), SP1's native
 // executor does not stage that way off Linux, and `worker::unlink_group_sp1_shm` is compiled only for
@@ -602,34 +612,26 @@ fn preempting_an_sp1_measurement_unlinks_what_it_staged() {
     );
 }
 
-/// The same preemption with a real SP1 worker and guest, for what they really leave in `/dev/shm`.
+/// The same preemption with a real SP1 worker and guest, for what they really stage. SP1's executor
+/// shares the guest's memory and trace ring with its runner through memfds, not `/dev/shm` files
+/// (see `zkminer-prove-sp1`'s confinement), so what it stages is read from the host's shared memory
+/// (`Shmem` in `/proc/meminfo`, which counts memfd pages) and must come back once it is preempted.
 ///
 ///   ZKMINER_TEST_SP1_WORKER=<zkminer-prove-sp1> cargo test -p zkminer-prover --features testing \\
 ///     --test worker_lifecycle -- --ignored --test-threads=1 preempting_a_real_sp1_measurement
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs a real zkminer-prove-sp1, and no other SP1 execution on this host"]
-fn preempting_a_real_sp1_measurement_frees_its_dev_shm() {
-    /// What the tmpfs really has in use, which unlinked but still mapped pages count towards.
-    fn tmpfs_used() -> u64 {
-        let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::statvfs(c"/dev/shm".as_ptr(), &mut fs) };
-        assert_eq!(rc, 0);
-        (fs.f_blocks - fs.f_bfree) as u64 * fs.f_frsize as u64
-    }
-    fn staged() -> u64 {
-        std::fs::read_dir("/dev/shm")
-            .unwrap()
-            .flatten()
-            .filter(|e| {
-                let name = e.file_name();
-                let name = name.to_string_lossy();
-                name.starts_with("sp1_") || name.starts_with("sem.sp1_")
-            })
-            .map(|e| {
-                use std::os::unix::fs::MetadataExt;
-                e.metadata().map(|m| m.blocks() * 512).unwrap_or(0)
-            })
-            .sum()
+fn preempting_a_real_sp1_measurement_frees_what_it_staged() {
+    /// The host's shared memory in use: tmpfs, SysV and memfd pages.
+    fn shmem() -> u64 {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap();
+        let kib: u64 = meminfo
+            .lines()
+            .find_map(|l| l.strip_prefix("Shmem:"))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+            .expect("Shmem in /proc/meminfo");
+        kib * 1024
     }
     let worker =
         PathBuf::from(std::env::var("ZKMINER_TEST_SP1_WORKER").expect("the worker to run"));
@@ -645,8 +647,8 @@ fn preempting_a_real_sp1_measurement_frees_its_dev_shm() {
         .unwrap();
     assert!(exported.success());
     let elf = std::fs::read(&elf_path).unwrap();
-    assert_eq!(staged(), 0, "another SP1 execution is using /dev/shm");
-    let used_before = tmpfs_used();
+    let before_staging = shmem();
+    let staged = || shmem().saturating_sub(before_staging);
 
     let mut env = HashMap::new();
     env.insert(
@@ -675,11 +677,12 @@ fn preempting_a_real_sp1_measurement_frees_its_dev_shm() {
     while staged() < 500 * 1024 * 1024 {
         assert!(
             started.elapsed() < Duration::from_secs(120),
-            "it never staged"
+            "it never staged ({} bytes of shared memory)",
+            staged()
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    let before = staged();
+    let peak = staged();
     pool.test_preempt_all_inflight_measures();
     let err = measurer.join().unwrap().expect_err("it was preempted");
     assert!(
@@ -687,16 +690,14 @@ fn preempting_a_real_sp1_measurement_frees_its_dev_shm() {
             .is_some(),
         "{err:#}"
     );
-    let after = staged();
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(after, 0, "{before} bytes staged, {after} left behind");
-    // Not just the names: the pages themselves came back.
+    // The pages themselves come back, not just the names: the runner that mapped them is gone.
     let started = Instant::now();
-    while tmpfs_used() > used_before + 4 * 1024 * 1024 {
+    while staged() > 64 * 1024 * 1024 {
         assert!(
             started.elapsed() < Duration::from_secs(10),
-            "{} bytes still in use in /dev/shm, {used_before} before it staged",
-            tmpfs_used()
+            "{peak} bytes staged, {} still in use after the preemption",
+            staged()
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -732,6 +733,98 @@ fn a_lost_server_after_a_host_oom_is_a_memory_shortage() {
         Some(0),
         "a host OOM is not charged to the slot"
     );
+}
+
+// ---- Windows: a failure for want of host memory is not the card's ----
+
+/// A worker that exits with `STATUS_COMMITMENT_LIMIT` died because the host's commit ran out, not
+/// because its card failed: a memory shortage that costs the attempt and is not charged to the slot.
+#[cfg(windows)]
+#[test]
+fn a_worker_that_died_out_of_commit_is_a_host_memory_shortage() {
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    let mut env = mock_env("", "prove");
+    env.insert(
+        "MOCK_CRASH_CODE".to_string(),
+        (0xC000_012Du32 as i32).to_string(),
+    );
+    pool.insert_test_worker("mock:generic", "mock", mock_worker_path(), env)
+        .expect("failed to spawn mock worker");
+
+    let e = pool
+        .prove("mock", &[], &[], None, Some(Duration::from_secs(30)), None)
+        .expect_err("this worker exits on the proof");
+    let shortage = e
+        .downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
+        .unwrap_or_else(|| panic!("not read as a host shortage: {e:#}"));
+    assert!(shortage.attempted);
+    assert_eq!(
+        pool.test_consecutive_failures("mock:generic"),
+        Some(0),
+        "a host shortage is not charged to the slot"
+    );
+}
+
+/// The same death with another code, and the host not short, is the worker's own failure.
+#[cfg(windows)]
+#[test]
+fn a_worker_that_crashed_otherwise_is_its_own_failure() {
+    let roomy = zkminer_prover::memory::mem_available_bytes().unwrap_or(0)
+        > 2 * zkminer_prover::memory::HOST_SHORT_LOW_WATER_BYTES;
+    if !roomy {
+        eprintln!("skipped: this host is short of memory now, which is the other case");
+        return;
+    }
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    let mut env = mock_env("", "prove");
+    env.insert(
+        "MOCK_CRASH_CODE".to_string(),
+        (0xC000_0005u32 as i32).to_string(),
+    );
+    pool.insert_test_worker("mock:generic", "mock", mock_worker_path(), env)
+        .expect("failed to spawn mock worker");
+
+    let e = pool
+        .prove("mock", &[], &[], None, Some(Duration::from_secs(30)), None)
+        .expect_err("this worker exits on the proof");
+    assert!(e
+        .downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
+        .is_none());
+    assert_eq!(pool.test_consecutive_failures("mock:generic"), Some(1));
+    // Its exit code is in the error.
+    assert!(format!("{e:#}").contains("0xC0000005"), "{e:#}");
+}
+
+/// A worker reporting that it ran out of memory while the host had plenty ran out on its CARD: that
+/// stays the typed GPU out-of-memory.
+#[cfg(windows)]
+#[test]
+fn an_out_of_memory_with_room_on_the_host_is_the_cards() {
+    let roomy = zkminer_prover::memory::mem_available_bytes().unwrap_or(0)
+        > 2 * zkminer_prover::memory::HOST_SHORT_LOW_WATER_BYTES;
+    if !roomy {
+        eprintln!("skipped: this host is short of memory now, which is the other case");
+        return;
+    }
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    let mut env = mock_env("", "");
+    env.insert(
+        "MOCK_PROVE_ERROR_KIND".to_string(),
+        "resource_exhausted".to_string(),
+    );
+    pool.insert_test_worker("mock:generic", "mock", mock_worker_path(), env)
+        .expect("failed to spawn mock worker");
+
+    let e = pool
+        .prove("mock", &[], &[], None, Some(Duration::from_secs(30)), None)
+        .expect_err("this worker reports an out-of-memory");
+    assert!(e
+        .downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
+        .is_none());
+    let worker = e
+        .downcast_ref::<zkminer_prover_protocol::types::WorkerProofError>()
+        .unwrap_or_else(|| panic!("not the worker's typed error: {e:#}"));
+    assert!(worker.is_gpu_oom());
 }
 
 // ---- Normal operation (no timeout, no crash) ----
@@ -1116,7 +1209,13 @@ fn the_segment_size_reaches_the_worker() {
         .expect("measurement should succeed");
     assert_eq!(m.cycles, 1018);
     // A job's size on its slot wins over the caller's `po2`.
-    let size_on = |k: &str| (k == "mock:generic").then_some(19);
+    let size_on = |k: &str| {
+        if k == "mock:generic" {
+            vec![19]
+        } else {
+            Vec::new()
+        }
+    };
     let mut used = None;
     let out = pool
         .prove_min_vram(

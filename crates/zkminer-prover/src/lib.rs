@@ -5,9 +5,12 @@ pub mod descriptor;
 pub mod discovery;
 pub mod dispatcher;
 pub mod engine;
+mod env;
 pub mod gpu_code;
+pub mod host_peaks;
 pub mod memory;
 pub mod metal_sizing;
+pub mod netwatch;
 pub mod registry;
 pub mod sp1_metal_adapt;
 pub mod sp1_metal_coexist;
@@ -16,8 +19,20 @@ pub mod sp1_metal_sizing;
 pub mod sp1_metal_state;
 #[cfg(target_os = "macos")]
 pub mod sp1_orphans;
+pub mod sp1_shard_caps;
+#[cfg(windows)]
+pub mod windows_account;
+#[cfg(windows)]
+pub mod windows_crash;
 #[cfg(windows)]
 mod windows_gpu_memory;
+#[cfg(windows)]
+mod windows_job;
+#[cfg(windows)]
+pub mod windows_sandbox;
+#[cfg(windows)]
+pub mod windows_snapshots;
+#[cfg(windows)]
 #[cfg(windows)]
 pub mod windows_telemetry;
 pub mod worker;
