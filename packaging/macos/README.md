@@ -164,7 +164,9 @@ existing `~/.zkminer/config.toml` alone, so an update needs no `init`. Do not ru
 **Stop `zkminer run` first** (and any `zkminer benchmark` or `tools/macos-smoke.sh`), then run the
 new kit's `./install.sh` as above. Your config and keys stay. While `zkminer` or one of its provers
 runs from `~/.zkminer`, `install.sh` refuses and lists them: a running miner would start its
-provers from the new files beside its own old build. `./install.sh --force` installs anyway.
+provers from the new files beside its own old build. A process whose program path cannot be read
+is listed as "path unknown" and counts too, as it may be this install's. `./install.sh --force`
+installs anyway.
 
 <!-- kit:no-sp1 -->
 Neither `zkminer` nor the worker has a `--version` flag: the kit's version, commit and risc0

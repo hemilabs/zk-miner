@@ -50,7 +50,11 @@
 #     older kit's install), never a listed config or a path outside the install; the RISC Zero
 #     kit's --uninstall removes an SP1 install too. 5k: install.sh and --uninstall refuse while a
 #     zkminer-prove-* runs from the install's provers/ (by path: one of that name elsewhere does
-#     not count), and --force goes on.
+#     not count), and --force goes on. KS1E: when lsof fails, names nothing or is missing
+#     (ZKMINER_INSTALL_LSOF, a stub), a running candidate is refused as "<pid> path unknown"
+#     (--force goes on); one that exits before the re-check is ignored. 5i: a config that does not
+#     parse gives no ON/OFF line: zkminer will not start until it is fixed, the TOML error, and the
+#     default once fixed (zkminer's own, with a simulated M5 Pro too) and ZKMINER_SP1_METAL named.
 #  6. macos-smoke.sh --sp1 --no-proof on the installed copies: the SP1 launch checks pass (the real
 #     server's --version/--capabilities; the worker's --export-guest answer); a quarantined
 #     ~/.sp1/bin server is exit 8, also without --sp1 once SP1 is installed. (Runs the RISC Zero
@@ -62,7 +66,9 @@
 #     an SP1 worker that refuses for memory ("not enough memory available for the SP1 Metal server
 #     now") makes the smoke wait (bounded, SMOKE_SP1_MEMORY_WAIT_SECS) and retry once: it passes
 #     when the retry proves, and fails (exit 1) after one retry when it refuses again. 6h (KS1C):
-#     the reported SP1 wall leaves out that wait, which has its own "SP1 memory wait" line.
+#     the reported SP1 wall leaves out that wait, which has its own "SP1 memory wait" line. 6i
+#     (KS1E): the smoke names the SP1 setting (2^28/2^27) each proof used, from the worker's
+#     server-start lines (stand-in lines as the real worker writes them).
 # KEEP_KITS=<dir> copies the two kits of cases 1 and 2 there (for test-check-macos-kit.sh).
 # SP1_TEST_TREE=<dir>: the hemilabs/sp1 tree whose crates/verifier/vk-artifacts/groth16_vk.bin the
 # stand-in SP1 tree takes (default <repo>/../deps/sp1-metal; CI: the job's checkout).
@@ -374,13 +380,27 @@ if [ -n "$sp1_kit" ]; then
   last "5i: ZKMINER_SP1_METAL=maybe: OFF, neither on nor off" "$T/u1f.log" \
     "SP1 on Metal is installed and OFF for a zkminer started from this shell: RISC Zero jobs only." \
     "ZKMINER_SP1_METAL=maybe in this shell's environment is neither on (1, true) nor off (0, false)" "Without it: $(tr a-z A-Z <<<"$hdef"), by default on this Mac."
-  # A config that does not parse: zkminer answers with an error whose output ends in a blank line;
-  # install.sh names the error line, not that blank line, and reads the rule itself.
+  # A config that does not parse (KS1E): zkminer (run, benchmark, the status) stops with the parse
+  # error, so install.sh prints no ON/OFF headline. It says zkminer will not start until the config
+  # is fixed, with the TOML error's line and message (not the blank line the error ends with), and
+  # what the default would be here once fixed, from zkminer itself (a simulated M5 Pro: OFF).
   printf 'garbage = [\n' > "$H/.zkminer/config.toml"
   inst "$k5/install.sh" --no-aot --prefix "$P" > "$T/u1p.log" 2>&1 || true
-  last "5i: a config that does not parse: install.sh names zkminer's error line and reads the rule" "$T/u1p.log" \
-    "(the installed zkminer could not say: Error: Failed to parse config from " \
-    "SP1 on Metal is installed and $hup by default on this Mac"
+  last "5i: a config that does not parse: zkminer will not start until it is fixed, the parse error, and the default here ($hup) once fixed" "$T/u1p.log" \
+    "SP1 on Metal is installed, but zkminer will not start until ~/.zkminer/config.toml is fixed" \
+    "TOML parse error at line 1, column 13: invalid array; expected \`]\`" \
+    "Once it is fixed, SP1 on Metal will be $hup by default on this Mac, unless the fixed config" \
+    "Check it then with: $P/zkminer sp1-metal status"
+  grep -qE 'SP1 on Metal is installed and (ON|OFF)|could not say|by default on this Mac:' "$T/u1p.log" \
+    && no "5i: a config that does not parse still gave an ON/OFF headline:" && grep -E 'installed and|could not say' "$T/u1p.log" | sed 's/^/    /'
+  printf '[prover]\nsp1_metal = "yes"\n' > "$H/.zkminer/config.toml"
+  inst env ZKMINER_SP1_METAL_CHIP_NAME="Apple M5 Pro" ZKMINER_SP1_METAL=1 "$k5/install.sh" --no-aot --prefix "$P" > "$T/u1q.log" 2>&1 || true
+  last "5i: sp1_metal = \"yes\" (a wrong type), simulated M5 Pro, ZKMINER_SP1_METAL=1: the error, OFF by default once fixed, the environment named" "$T/u1q.log" \
+    "zkminer will not start until ~/.zkminer/config.toml is fixed" \
+    'TOML parse error at line 2, column 13: invalid type: string "yes", expected a boolean' \
+    "Once it is fixed, SP1 on Metal will be OFF by default on this Mac" \
+    "ZKMINER_SP1_METAL=1 in this shell's environment decides over both for a zkminer started from it."
+  grep -qE 'SP1 on Metal is installed and (ON|OFF)' "$T/u1q.log" && no "5i: a wrong type still gave an ON/OFF headline"
   rm -f "$H/.zkminer/config.toml"
   cfg false
   inst env FAKE_BRAND="Apple M5 Max" FAKE_MEMSIZE=$((36 << 30)) "$kf/install.sh" --no-aot --prefix "$PF" > "$T/u1g.log" 2>&1 || true
@@ -470,7 +490,7 @@ if [ -n "$sp1_kit" ]; then
   fi
   # --- 5k. refused while zkminer runs from the install (KS1D, U3) ---
   inst "$k5/install.sh" --no-aot --prefix "$PU" > /dev/null 2>&1 || true
-  printf '#include <unistd.h>\nint main(void) { sleep(60); return 0; }\n' | cc -x c -o "$PU/provers/zkminer-prove-sleeper" -
+  printf '#include <unistd.h>\nint main(void) { sleep(300); return 0; }\n' | cc -x c -o "$PU/provers/zkminer-prove-sleeper" -
   ino=$(stat -f %i "$PU/zkminer")
   "$PU/provers/zkminer-prove-sleeper" & busy=$!
   sleep 0.5
@@ -494,7 +514,55 @@ if [ -n "$sp1_kit" ]; then
   [ $r = 0 ] && ! grep -q 'running from this install' "$T/r4.log" \
     && ok "5k: a zkminer-prove-* run from another dir does not stop the install (checked by path)" \
     || { no "5k: other dir: exit $r"; tail -5 "$T/r4.log" | sed 's/^/    /'; }
+  # KS1E: when lsof cannot name a candidate's executable (fails, prints nothing, is missing) the
+  # process may be this install's: refused like one, listed "<pid> path unknown (<name>)", the name
+  # as pgrep gives it (15 characters at most); --force goes on.
+  # A candidate that has exited by the re-check is ignored. ZKMINER_INSTALL_LSOF points install.sh
+  # at a stub that does this for the stand-in's pid only and runs the real lsof for every other.
+  cat > "$T/lsof-stub" <<'EOF2'
+#!/bin/bash
+# install.sh calls: lsof -a -p <pid> -d txt -Fn
+if [ "$3" = "${LSOF_STUB_PID:-}" ]; then
+  case "$LSOF_STUB_MODE" in
+    fail) echo "lsof: stand-in failure" >&2; exit 1 ;;
+    empty) exit 0 ;;
+    vanish) # the process exits (launchd reaps it) before install.sh looks again
+      kill -9 "$3"; for _ in $(seq 100); do /bin/ps -p "$3" > /dev/null 2>&1 || break; sleep 0.05; done; exit 1 ;;
+  esac
+fi
+exec /usr/sbin/lsof "$@"
+EOF2
+  chmod +x "$T/lsof-stub"
+  lsof_case() { # <mode> <lsof> <log> [install.sh args]: install.sh with the stub, exit status in $r
+    local mode=$1 lsof=$2 log=$3; shift 3
+    inst env LSOF_STUB_MODE="$mode" LSOF_STUB_PID="$other" ZKMINER_INSTALL_LSOF="$lsof" "$k5/install.sh" --no-aot "$@" --prefix "$PU" > "$log" 2>&1 && r=0 || r=$?
+  }
+  ino=$(stat -f %i "$PU/zkminer")
+  lsof_case fail "$T/lsof-stub" "$T/r5.log"
+  [ $r = 1 ] && grep -q "^    $other path unknown (zkminer-prove-s" "$T/r5.log" && grep -q 'or may be (lsof could not read the path' "$T/r5.log" \
+    && [ "$(stat -f %i "$PU/zkminer")" = "$ino" ] \
+    && ok "5k: lsof fails for a running zkminer-prove-*: refused, '$other path unknown' listed, nothing changed" \
+    || { no "5k: lsof fails: exit $r"; tail -5 "$T/r5.log" | sed 's/^/    /'; }
+  lsof_case empty "$T/lsof-stub" "$T/r6.log"
+  [ $r = 1 ] && grep -q "^    $other path unknown" "$T/r6.log" \
+    && ok "5k: lsof names no executable: refused as path unknown" || { no "5k: lsof empty: exit $r"; tail -5 "$T/r6.log" | sed 's/^/    /'; }
+  lsof_case fail "$T/no-such-lsof" "$T/r7.log" --uninstall
+  [ $r = 1 ] && [ -e "$PU/zkminer" ] && grep -q "^    $other path unknown" "$T/r7.log" && grep -q 'install.sh --uninstall again' "$T/r7.log" \
+    && ok "5k: no lsof at all: --uninstall refused, path unknown listed, nothing removed" \
+    || { no "5k: lsof missing: exit $r"; tail -5 "$T/r7.log" | sed 's/^/    /'; }
+  lsof_case fail "$T/lsof-stub" "$T/r8.log" --force
+  [ $r = 0 ] && grep -q 'warning: zkminer is running from this install, or may be' "$T/r8.log" && grep -q "$other path unknown" "$T/r8.log" \
+    && [ "$(stat -f %i "$PU/zkminer")" != "$ino" ] \
+    && ok "5k: path unknown with --force: installed, with the warning naming it" || { no "5k: path unknown --force: exit $r"; tail -5 "$T/r8.log" | sed 's/^/    /'; }
   kill "$other" 2>/dev/null; wait "$other" 2>/dev/null || true
+  # The stand-in, orphaned (launchd reaps it), exits while lsof looks at it: ignored.
+  other=$(/bin/sh -c '"$0" > /dev/null 2>&1 & echo $!' "$T/zkminer-prove-sleeper")
+  sleep 0.5
+  lsof_case vanish "$T/lsof-stub" "$T/r9.log"
+  [ $r = 0 ] && ! /bin/ps -p "$other" > /dev/null 2>&1 && ! grep -q 'running from this install' "$T/r9.log" \
+    && ok "5k: a candidate that exits before the re-check is ignored: installed, no refusal" \
+    || { no "5k: vanished: exit $r"; tail -5 "$T/r9.log" | sed 's/^/    /'; }
+  kill -9 "$other" 2>/dev/null || true
   inst "$k5/install.sh" --uninstall --prefix "$PU" > /dev/null 2>&1 || true
   inst "$k5/install.sh" --no-aot --prefix "$P" > /dev/null 2>&1 || true
 else
@@ -564,6 +632,15 @@ case "$1" in
       exit 1
     fi
     sleep "${STANDIN_SLEEP:-0}"
+    # KS1E: the real worker's server-start and result lines (with its colour codes), one proof per
+    # entry of STANDIN_TIERS ("<program>:<setting>", a new setting restarts the server).
+    cur=
+    for e in ${STANDIN_TIERS:-}; do
+      t=${e#*:}
+      [ "$t" = "$cur" ] || printf '\033[2m2026-12-02T00:00:00Z\033[0m \033[32m INFO\033[0m \033[2mzkminer_prove_sp1::metal_tier\033[0m\033[2m:\033[0m SP1 Metal: starting the server with SP1_METAL_TIER_SETTINGS=%s (chosen from the memory available now; table figures: stand-in)\n' "$t" >&2
+      cur=$t
+      printf '\033[2m2026-12-02T00:00:01Z\033[0m \033[32m INFO\033[0m \033[2mzkminer_prove_sp1\033[0m\033[2m:\033[0m %s: 1000 cycles \342\200\224 STARK 1.00s (1000 c/s), verified\n' "${e%%:*}" >&2
+    done
     echo "zkop-mix    50000000 cycles  stand-in" ;;
   *) exit 2 ;;
 esac
@@ -602,6 +679,15 @@ EOF2
     [ $r = 0 ] && [ "$(cat "$S/count")" = 1 ] && [ -n "$wall" ] && ! grep -q 'SP1 memory wait' "$T/s8.log" \
       && ok "6h: no refusal: one run, an SP1 wall (${wall} s) and no memory wait line" \
       || { no "6h (no refusal): exit $r, $(cat "$S/count" 2>/dev/null) tries"; tail -8 "$T/s8.log" | sed 's/^/    /'; }
+    # KS1E: the smoke names the SP1 setting each proof used, from the worker's server-start lines.
+    STANDIN_TIERS="fibonacci:2^28 sha256-chain:2^28 zkop-mix:2^28" smoke_standin 0 0.50 120 "$T/s9.log" && r=0 || r=$?
+    [ $r = 0 ] && grep -qF 'SP1 setting: 2^28 for all 3 proofs (1 server start(s): chosen from the memory available now)' "$T/s9.log" \
+      && ok "6i: every SP1 proof at 2^28: one 'SP1 setting' line says so" \
+      || { no "6i (2^28): exit $r"; tail -8 "$T/s9.log" | sed 's/^/    /'; }
+    STANDIN_TIERS="fibonacci:2^28 sha256-chain:2^27 zkop-mix:2^27" smoke_standin 0 0.50 120 "$T/s10.log" && r=0 || r=$?
+    [ $r = 0 ] && grep -qF 'SP1 settings per proof (2 server starts; 2^27 is the smaller, slower setting): fibonacci 2^28, sha256-chain 2^27, zkop-mix 2^27' "$T/s10.log" \
+      && ok "6i: a level change mid-run: the setting is named per proof" \
+      || { no "6i (mixed): exit $r"; tail -8 "$T/s10.log" | sed 's/^/    /'; }
   fi
   inst "$k5/install.sh" --uninstall --prefix "$P" > "$T/u.log" 2>&1
   [ ! -e "$P/provers/zkminer-prove-sp1" ] && [ ! -e "$P/provers/sp1-gpu-server-metal" ] && [ ! -e "$H/.sp1/bin/sp1-gpu-server-metal" ] \

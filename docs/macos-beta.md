@@ -128,7 +128,11 @@ not start its server because too little memory is free yet (its own start rule, 
 smoke waits for free + inactive memory to reach the figure it named (polled every 5 s, at most
 `SMOKE_SP1_MEMORY_WAIT_SECS`, default 120 s) and tries once more (KS1B; SP1-KIT-36GB.md, K2). Its
 "SP1 wall" is then the retry's time only; the wait and the refused first try are on their own
-"SP1 memory wait" line (KS1C).
+"SP1 memory wait" line (KS1C). It also names the setting each SP1 proof ran with
+(`SP1_METAL_TIER_SETTINGS`, `2^28` or the smaller and slower `2^27`), from the worker's own
+"starting the server with SP1_METAL_TIER_SETTINGS=…" lines: "SP1 setting: 2^28 for all N proofs",
+or one entry per proof when the level changed during the run (KS1E), so a slower run can be told
+apart from a run at `2^27`.
 `install.sh`'s last lines say what the installed miner will do with SP1 on Metal, and why (KS1D, U1
 of SP1-KS1C-UPGRADE.md): it asks the just-installed `zkminer sp1-metal status`, which resolves the
 switch exactly as the miner does (`ZKMINER_SP1_METAL` in the install shell, then `[prover] sp1_metal`
@@ -136,7 +140,12 @@ in `~/.zkminer/config.toml`, then the M5 Max and memory default) and only reads 
 worker, nothing written). It names what decided (the environment, the config or the default), what
 it would be without the environment variable, and how to change it. When that zkminer cannot
 answer, `install.sh` reads the same rule itself (the variable, the config's `[prover]` table with
-`awk`, `sysctl`) and says so.
+`awk`, `sysctl`) and says so. When `~/.zkminer/config.toml` does not parse, there is no ON/OFF line:
+every zkminer command, `zkminer run` included, stops with the parse error, so `install.sh` says that
+zkminer will not start until the config is fixed, gives the TOML error's line and message ("TOML
+parse error at line 1, column 13: invalid array; expected `]`"), what SP1 on Metal will be by
+default on this Mac once it is fixed (asked of the installed zkminer with no config, else the rule
+read in shell), and that `ZKMINER_SP1_METAL`, when set, decides over both (KS1E).
 
 `install.sh` writes `<prefix>/install-manifest`, the absolute paths of the files it installed
 (KS1D, U2). `--uninstall` removes the manifest's files and also every name any kit has installed
@@ -150,9 +159,12 @@ kit's `--uninstall` does not know newer files. Config and keys stay.
 `install.sh` and `install.sh --uninstall` refuse while a `zkminer`, `zkminer-prove-*` or
 `sp1-gpu-server*` process of this user runs from the install location (the prefix, its `provers/`
 or `~/.sp1/bin`), with "stop zkminer run ... first" and the processes' pids and paths (KS1D, U3).
-They are found by executable path (`lsof`'s txt entry, which still names a file a rename has
-replaced), not only by name, so a miner of another install does not count. `--force` goes on with
-a warning. Replacing the files under a running miner would mix two builds: it restarts workers from
+They are found by executable path (`/usr/sbin/lsof`'s txt entry, which still names a file a rename
+has replaced), not only by name, so a miner of another install does not count. When the path of
+such a process cannot be read (lsof missing, failing or naming nothing) and it still runs when
+looked at again, it may be this install's: it is refused the same way, listed as "<pid> path
+unknown (<name>)"; one that has exited by then is ignored (KS1E). `--force` goes on with a
+warning. Replacing the files under a running miner would mix two builds: it restarts workers from
 `provers/`, and a running SP1 server starts its Groth16 helper from its own path. The kit README's
 update section says to stop `zkminer run` first.
 
@@ -761,6 +773,20 @@ during a 20 s RISC Zero proof the SP1 group held 0.01 GiB, and its server came b
 `tools/macos-smoke.sh --sp1` (with a proof) refuses to run while any zkminer process of yours runs
 (exit 10): stop `zkminer run` first.
 
+**Orphans an earlier miner left (KS1E).** Before it starts any prover worker (`zkminer run`, the
+TUI, `zkminer benchmark`), `zkminer` on macOS ends the `zkminer-prove-sp1` and
+`sp1-gpu-server-metal` processes (with what they started: the server, its Groth16 helper) that an
+earlier miner of this install left behind (`crates/zkminer-prover/src/sp1_orphans.rs`). Only a
+process of this user whose parent is launchd (pid 1, so its miner or worker is gone) and whose
+executable is in this install's directories (where this miner looks for its workers, such as
+`~/.zkminer/provers`, and `~/.sp1/bin`); a worker also only as the miner starts one (leading its
+own process group, no arguments), never a `--benchmark` run by hand. A process with a live parent,
+another user's, or one run from another path is never touched. SIGTERM first, SIGKILL after 2 s,
+then up to 3 s for them to exit; each one ended is logged ("ending orphaned … pid …", then "ended
+… with SIGTERM" or "with SIGKILL"). Since KS1D-WRK a worker whose miner dies ends itself and its
+server at once, and the next SP1 worker's own start-up reaper ends older orphans too; this covers a
+worker of an older build that does not end itself, and a server whose worker was SIGKILLed.
+
 ### SP1 on Metal: the benchmark (ZS4)
 
 `zkminer benchmark` and the TUI benchmark the SP1 worker on the Apple GPU through the same dispatcher
@@ -807,7 +833,9 @@ SP1's own:
 - **16 and 18 GB Macs** are declined at the handshake (owner decision D2), whatever
   `SP1_METAL_TIER_SETTINGS` says: "this Mac has 16.0 GiB of memory: SP1 on Metal needs a Mac with
   at least 24 GB". `--benchmark` (with `ZKMINER_SP1_METAL=1`, see below) refuses the same way, and
-  no server is started.
+  no server is started. `install.sh` does not install the SP1 prover there. A working-set budget
+  below the server's 14 GiB floor (a 16 GB Mac has about 10.7 GiB) is declined too, naming the
+  variable it was read from.
 - **`--benchmark` by hand follows the switch (KS1D-WRK).** The SP1 worker's own `--benchmark` resolves
   SP1 on Metal's switch for the Mac it runs on, as the miner does for its workers (without the
   config): on by default on an M5 Max (not an Ultra) with at least 36 GiB, where it proves and says
@@ -815,9 +843,7 @@ SP1's own:
   chip is ..., and this Mac has ... GiB ..." and exits 1 before it starts or reaps anything.
   `ZKMINER_SP1_METAL=1` runs it on any Mac, with a note that the worker's memory rules still apply
   (it may still choose `2^27` or refuse); `=0` declines everywhere. `macos-smoke.sh --sp1` and
-  `scripts/mac/sp1-metal-sample.py` already set `=1`. `install.sh` does
-  not install the SP1 prover there. A working-set budget below the server's 14 GiB floor (a 16 GB
-  Mac has about 10.7 GiB) is declined too, naming the variable it was read from.
+  `scripts/mac/sp1-metal-sample.py` already set `=1`.
 - **24 GB Macs** are declined by the best case unless macOS keeps at most 1.75 GiB wired: the 2^27
   settings need 22.25 GiB free (19.00 GiB server and Groth16 helper, 0.25 GiB worker, the 3 GiB
   reserve). Whether the 24 GB tier should run (a smaller reserve, the reserve against RAM only, or a

@@ -14,6 +14,8 @@ pub mod sp1_metal_coexist;
 pub mod sp1_metal_macs;
 pub mod sp1_metal_sizing;
 pub mod sp1_metal_state;
+#[cfg(target_os = "macos")]
+pub mod sp1_orphans;
 #[cfg(windows)]
 mod windows_gpu_memory;
 #[cfg(windows)]
