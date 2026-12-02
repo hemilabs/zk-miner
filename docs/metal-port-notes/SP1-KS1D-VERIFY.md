@@ -231,3 +231,209 @@ Disk:
   kits and the first reproducibility build's partial target were on disk together, and other sessions
   were also writing. That build's watchdog stopped it at 39 GiB, and its target was deleted at once
   (back to 41 GiB).
+
+## Soak and kill test
+
+**Result.**
+- **The KS1C soak passes under the default settings.** 28 of 28 SP1 jobs in the hour proved at
+  **`2^28`**, against 1 of 13 in KS1C run A. No job was declined, no job waited at the gate, SP1 was
+  never paused, and its level never changed.
+- **No overlap, no swap, no leak.** No RISC Zero proof and SP1 proof held memory at the same time.
+  Swap and swapouts did not change all run. FDs, threads and process counts stayed flat. The idle
+  server footprint after trims stayed at 5.68 GiB. Proof times did not drift.
+- **A real shortage still acts.** A 9.2 GiB hog with no busy marker downshifted SP1 to `2^27` 15 s
+  after it started. It also held the next SP1 claim at the dispatcher's gate for 491 s. That job was
+  admitted about 5 s after the hog ended and proved at `2^27`, and the worker was back at `2^28` 34 s
+  later. One nuance is below.
+- **U4 is fixed in the kit.** SIGKILLing `zkminer` during SP1 work 5 times left no worker or server:
+  everything was gone at the first poll, 0.1 s after the kill, every time. `macos-smoke.sh --sp1`
+  started 5 s later passed every time. No socket of ours was left in `/tmp` at the end of any try or
+  after the soak's clean shutdown.
+
+Everything ran on 2026-12-02 from `sp1-metal-int` `628bf681`, whose code is `8d689c96`. The kit was
+KIT-KS1D (`180b993f…`), installed into brand-new scratch HOMEs as a user would install it: simulated
+download, `install.sh`, `init`, `rpc_url = "http://127.0.0.1:9"`, and the Groth16 artifacts symlinked.
+No chain was touched and nothing was downloaded. `ZKMINER_SP1_METAL` and every
+`ZKMINER_SP1_METAL_ADAPT*` variable were unset; every command ran under `env -i` with the scratch HOME.
+memguard was running and took no action (its last entry is from 2026-12-01).
+
+Scratch:
+- `scratch/sp1/W8pre/KS1D/soak/`: `logs/` (CSVs, events, server log, `analysis.txt`, `phases.txt`,
+  `jobs.csv`, `hog*.jsonl`), `tools/`, `src/ks1d_soak.rs`, `bin/ks1d_soak` (`003c9da2…`);
+- `scratch/sp1/W8pre/KS1D/kill/`: `logs/K1` … `logs/K5`, `logs/series.out`, `logs/kill9-results.txt`,
+  `tools/`.
+
+### 1. The soak (13:10-14:37 UTC, rc 0)
+
+**How it ran.** KS1C's harness (`ks1c_soak.rs`, unchanged, saved as `src/ks1d_soak.rs`) was built as a
+release `zkminer-cli` test from the `sp1-metal-int` head. The source was copied in, built in 1 min, and
+then removed; the test binary was deleted from the shared target afterwards.
+- **The pool:** the harness builds the dispatcher's `WorkerPool` from the installed
+  `~/.zkminer/provers`, as `zkminer run` does.
+- **Each job:** measurement with the job's programId, the claim gate (with `make_room_for_paused_sp1`
+  while SP1 is paused), then `prove_min_vram`.
+- **The workload, as in KS1C:** SP1 fibonacci 1000 with Groth16, alternating with RISC Zero fibonacci
+  1,500,000, with a 45 s idle gap after every job and one before the first.
+- **The run:** 5100 s of jobs: the hour, then the hog phase, then a recovery tail. All of it ran in one
+  exclusive `gpu-run --huge --no-budget` (`GPU_RUN_SP1_CEILING=0`), in the background, polled. The
+  sampler (KS1C's, 12 s full and 1 s light) ran outside the lock.
+- **The Mac was quiet:** free + inactive was 30.07 GiB before the run, and no other zkminer process was
+  running (`procs_outside` at most 2 during the run).
+- **The switch line:** "SP1 on Metal is on by default … this Mac's chip is Apple M5 Max, and this Mac
+  has 36 GiB".
+
+#### The hour, against KS1C run A
+
+| | KS1C run A (KIT-FINAL) | **KS1D (KIT-KS1D)** |
+|---|---|---|
+| SP1 jobs proved | 13: 1 at `2^28`, 12 at `2^27` | **28: all at `2^28`** (one server start, `SP1_METAL_TIER_SETTINGS=2^28`) |
+| SP1 declined | 2 (700 s each at the gate) | **0** |
+| SP1 gate waits | 70.2 s and 175.3 s, plus the two declined jobs | **none** (0 gate refusals) |
+| Pauses | 2: 2 min, and **31 min 3 s** | **none** |
+| Level changes after the first start | 4 | **none** |
+| SP1 prove wall (`prove_min_vram`) | `2^27` 24.21-28.20 s, median 24.9 s | **15.63-25.30 s, median 16.07 s**; worker 14.20-15.83 s |
+| RISC Zero | 14 of 14, prove 19.10-20.18 s | 27 of 27, prove 19.10-20.25 s, median 19.13 s; worker 18.81-19.62 s |
+| Journals | every proof equals its measurement | the same; SP1 equals fib(1000), seal 356 B; RISC Zero seal 256 B |
+| Overlap, 1 s samples (RISC Zero > 8 GiB and SP1 server > 8 GiB) | 0 of 3697 | **0 of 3575** (0 of 5197 over the whole run) |
+| Overlapping prove windows | 0 | 0 |
+| Peaks | SP1 server + helper 20.60 GiB; RISC Zero 13.27 GiB | SP1 server + helper 19.62 GiB; RISC Zero 13.26 GiB |
+| Lowest free + inactive (1 s) | 12.08 GiB | 12.64 GiB |
+| Swap | one event: +0.96 GiB of swapouts, peak 992 MiB | **none**: 215.19 MiB used and swapouts unchanged from start to end |
+| Thermal (`pmset -g therm`) | no warning | no warning |
+
+- **Make-room delays.** The SP1 prove wall above the worker's time is the dispatcher recycling the
+  warm SP1 measure worker before each proof, as in KS1C run B. The three slowest walls were jobs 48,
+  2 and 34, at 25.30, 21.49 and 20.35 s. In job 48, "Proving with mode" came 10.2 s after the
+  recycle; the worker itself took 14.28 s.
+- **Drift, first 5 against last 5 in the hour:**
+
+  | | Prove wall | Worker time |
+  |---|---|---|
+  | SP1 | 17.28 to 17.70 s (+2.4%: the last 5 include job 48's make-room wait) | 14.78 to 14.37 s (−2.8%) |
+  | RISC Zero | 19.37 to 19.14 s (−1.2%) | 19.04 to 18.90 s (−0.7%) |
+
+  There was no slowdown from heat.
+
+#### Trims, idle footprints, FDs, threads, processes
+
+- **Trims.** One server (pid 44178) ran the whole hour.
+  - The prewarm trim released 3.88 GiB (8.68 to 4.80 GiB).
+  - The 30 s trim then fired after every SP1 job, 27 times in the hour, after 30.0-30.2 s idle. It
+    released 0.00 GiB each time, as in KS1C.
+  - The server's `phys_footprint` after the trim rose from 5.09 GiB (13:11) to 5.68 GiB (13:29). It
+    then stayed at **5.68 GiB on all 19 trims from 13:29 to 14:09**: no creep.
+  - The recovery server (pid 12978) held 5.07-5.08 GiB on all 6 of its trims.
+- **Idle footprints of the other processes:**
+  - the RISC Zero prove worker after each proof: 2.89-2.91 GiB (pid 46091 for the hour, pid 13618
+    after it);
+  - the SP1 prove worker (pid 44152): 0.03-0.05 GiB for the whole run;
+  - the RISC Zero measure workers: 0.00-0.04 GiB.
+  - free + inactive at the end of each idle window was 18.9-25.8 GiB.
+
+| Process (whole life, 12 s samples) | FDs | Threads |
+|---|---|---|
+| SP1 prove worker, pid 44152, 13:10-14:36 | 19-27 (first 19, last 23) | 23-42 (first 23, last 41) |
+| SP1 server, pid 44178, 13:10-14:11 | 23-36 (first 23, last 25) | 49-63 (first 53, last 55) |
+| RISC Zero prove worker, pid 46091, 13:12-14:12 | 26-30 (first 26, last 26) | 41-61 (first 41, last 59) |
+| RISC Zero measure workers, pids 44173 and 44174, whole run | 12 | 21 |
+
+- **Process counts:** our processes were 0-6 (the Groth16 helper and the SP1 measure worker come and
+  go); none were left after the shutdown.
+- **Harness gap:** the sampler recognises the harness ("miner") by an executable named `ks1c_soak`,
+  and this build is named `ks1d_soak`, so the harness's own FDs and threads were not sampled. KS1C run
+  A had it at 10-23 FDs and 4-9 threads.
+
+#### The hog phase (14:11:21-14:21:22) and the recovery (14:21-14:36)
+
+- **The hog.** `tools/hogphase.sh` waited for 3600 s of jobs and the next idle gap, after SP1 job 54.
+  Free + inactive was then 24.23 GiB. It then ran `tools/hog.py` with 9.2 GiB of incompressible
+  anonymous memory for 600 s, sized as free + inactive minus 15 GiB.
+  - No busy marker was written.
+  - Free + inactive under the hog was 11.81-23.71 GiB (1 s samples; hog log 17.3-23.7 GiB).
+  - Swap did not grow, and memguard took no action.
+
+| UTC | Event |
+|---|---|
+| 14:11:21 | hog holds 9.2 GiB (free + inactive 17.26 GiB) |
+| **14:11:36** | "SP1 Metal adaptation: **2^28 -> 2^27**: 2^28 no longer fits (3 misfit sample(s) …): 24.27 GiB usable …, 24.96 GiB needed". The `2^28` server ended and a `2^27` server started (23.46 GiB needed of 23.83 usable) |
+| 14:12:04 | RISC Zero job 55 admitted at once and proved in 19.15 s |
+| 14:13:09-14:21:22 | SP1 job 56: the measurement recycled the idle RISC Zero worker. The claim gate then refused 98 times, every 5 s, with `fits: false` (not paused): its 22.0 GiB `2^27` charge did not fit beside the hog |
+| 14:21:22 | hog ends (free + inactive 22.71 GiB) |
+| 14:21:27 | SP1 job 56 admitted after **490.7 s**. It proved at `2^27` in 26.28 s (worker 25.45 s); the journal is correct |
+| **14:21:55** | "**2^27 -> 2^28**: 2^28 has fitted with a 1.00 GiB margin for 523s (RISC Zero charged at 0.03 GiB, what it holds now)". A new `2^28` server started 2 s later |
+| 14:22-14:36 | recovery: 6 of 6 SP1 jobs at `2^28` (prove 15.66-17.37 s), 7 of 7 RISC Zero, no gate wait |
+
+- **Throughout the hog and recovery:**
+  - no pause (the hog took SP1 below the `2^28` line, not below `2^27`'s);
+  - no declined job and no failed proof;
+  - 0 overlap in 598 (hog) and 950 (recovery) 1 s samples;
+  - swap unchanged;
+  - the SP1 server group at most 7.73 GiB during the hog.
+- **The nuance.** The worker's view and the gate's view differed during the hog.
+  - **The worker.** The rise's "fitted … for 523s" means that from about 14:13:12 the worker judged
+    `2^28` to fit with the margin. It had 22.21 GiB free + inactive, its own 5.58 GiB server and the
+    SP1 measure worker's 7.20 GiB, so 34.99 GiB usable. The measure worker, warm from job 56's
+    measurement, counts as usable since D1 part (c). The rise came when the 600 s dwell after the
+    14:11:36 change ended, 33 s after the hog ended. **It does not show that the worker saw the hog
+    leave.**
+  - **The gate.** What kept the SP1 proof out of the hog's memory was the dispatcher's claim gate.
+  - **The effect.** Had the dwell ended during the hog, the worker would have restarted at `2^28`
+    with the hog still holding 9.2 GiB. The gate charges each proof, so this would have changed
+    which server was idle, not what was admitted.
+  - This matches the open D1 review note ("the measure worker's memory is recycled before every SP1
+    proof … only true when the worker is idle"). It was not changed here.
+
+### 2. U4 kill test (14:38-15:14 UTC, rc 0)
+
+**How it ran.**
+- **Harness:** KS1D-WRK's `kill9.sh`, with its paths changed to this kit. The kit was installed into a
+  fresh scratch HOME (`homes/k1`), as above.
+- **Discipline:** one exclusive `gpu-run --huge --no-budget` (`GPU_RUN_SP1_CEILING=0`) for all 5
+  tries, run in the background.
+- **Each try:**
+  1. start the installed `zkminer benchmark`, so the workers are started by the dispatcher;
+  2. wait until its SP1 part is proving: this HOME's server over 4 GiB, t > 120 s, and no RISC Zero
+     worker over 1 GiB;
+  3. wait the extra delay;
+  4. SIGKILL `zkminer`;
+  5. poll every 0.2 s for any process of this HOME;
+  6. run the kit's `tools/macos-smoke.sh --sp1` at +5 s.
+
+| Try | Extra delay | Where the kill landed (server log) | Server footprint at the kill | Worker and server gone after the kill | Smoke `--sp1` at +5.1 s |
+|---|---|---|---|---|---|
+| K1 | 8 s | 4.5 s into the timed SP1 proof | 16.48 GiB | **0.1 s** (first poll) | rc 0, first try; zkop-mix 11.33 s, sha256-chain 46.75 s |
+| K2 | 15 s | 11.3 s into the timed proof | 16.53 GiB | **0.1 s** | rc 0; 11.30 s, 46.58 s |
+| K3 | 0 s | 0.08 s after the timed proof started | 8.84 GiB | **0.1 s** | rc 0; 11.32 s, 46.37 s |
+| K4 | 25 s | 21.8 s into the timed proof | 16.47 GiB | **0.1 s** | rc 0; 11.33 s, 46.32 s |
+| K5 | 4 s | 2.5 s after "Running benchmarks", before the timed proof's start line | 9.60 GiB | **0.1 s** | rc 0; 11.31 s, 46.46 s |
+
+- **5 of 5 within the 5 s target**, at the harness's first 0.2 s poll. This covers kills inside the
+  proof (K1, K2, K4: the KS1C U4 case, which used to take 25-45 s), at its start (K3) and just before it
+  (K5).
+- No smoke was refused (exit 10), so nothing of a killed run was in its way.
+- Free + inactive at the smoke start was 27.3-31.7 GiB.
+
+**Sockets.**
+- **Before the series:** only `/tmp/sp1-gpu-server-metal-2.sock` from Nov 24 was in `/tmp`. It is not
+  from this work and was left as it was.
+- **After each try** (the SIGKILL, then the smoke, which ends with a clean shutdown): no
+  `/tmp/sp1-gpu-server-metal-0.sock` was left. `series.out` lists `/tmp` at the end of every try; it
+  was not listed between the kill and the smoke.
+- **The soak's clean `shutdown_all`** logged "removed the server's socket
+  /tmp/sp1-gpu-server-metal-0.sock" (14:36:55). KS1C run B had left that socket behind.
+
+### Cleanup
+
+- **Deleted:**
+  - both scratch HOMEs, after removing their `~/.risc0/extensions` and `~/.sp1/circuits` symlinks
+    first (the real ones are intact), with their `.tmp` dirs;
+  - the unpacked kits;
+  - the build HOME;
+  - the harness test binary and its fingerprint in the shared `target/release`.
+- **Processes:** no harness, sampler, hog, worker, server or gpu-run is left running.
+- **Real HOME:** the real `~/.zkminer` was only `stat`ed. The directory's mtime is 2026-12-01 13:32,
+  and `config.toml`, `zkminer`, `provers`, the key and the lock files all have mtimes from Nov 10-25.
+  None changed.
+- **Kits:** KIT-KS1D (`180b993f…`), KIT-FINAL (`16139117…`) and KIT-M5MAX (`abe119f0…`) were
+  re-hashed and are unchanged.
+- **Disk:** 48-50 GiB free throughout; 50 GiB at the end.
