@@ -129,8 +129,32 @@ smoke waits for free + inactive memory to reach the figure it named (polled ever
 `SMOKE_SP1_MEMORY_WAIT_SECS`, default 120 s) and tries once more (KS1B; SP1-KIT-36GB.md, K2). Its
 "SP1 wall" is then the retry's time only; the wait and the refused first try are on their own
 "SP1 memory wait" line (KS1C).
-`install.sh`'s last lines say whether SP1 on Metal is on by default on this Mac (an M5 Max, not an
-Ultra, with 36 GB or more) or off, and how to change it.
+`install.sh`'s last lines say what the installed miner will do with SP1 on Metal, and why (KS1D, U1
+of SP1-KS1C-UPGRADE.md): it asks the just-installed `zkminer sp1-metal status`, which resolves the
+switch exactly as the miner does (`ZKMINER_SP1_METAL` in the install shell, then `[prover] sp1_metal`
+in `~/.zkminer/config.toml`, then the M5 Max and memory default) and only reads (no network, no
+worker, nothing written). It names what decided (the environment, the config or the default), what
+it would be without the environment variable, and how to change it. When that zkminer cannot
+answer, `install.sh` reads the same rule itself (the variable, the config's `[prover]` table with
+`awk`, `sysctl`) and says so.
+
+`install.sh` writes `<prefix>/install-manifest`, the absolute paths of the files it installed
+(KS1D, U2). `--uninstall` removes the manifest's files and also every name any kit has installed
+(`zkminer`, `provers/zkminer-prove-risc0-metal`, `provers/metal-aot`, `provers/zkminer-prove-sp1`,
+`provers/sp1-gpu-server-metal`, `~/.sp1/bin/sp1-gpu-server-metal`), so an install by an older kit
+without a manifest goes too, whichever kit's `--uninstall` runs it (the RISC Zero kit's removes an
+SP1 install). From the manifest it takes only paths under the prefix or `~/.sp1/bin`, and never a
+config, key, lock, log or segment folder. The README says to uninstall with the newest kit: an older
+kit's `--uninstall` does not know newer files. Config and keys stay.
+
+`install.sh` and `install.sh --uninstall` refuse while a `zkminer`, `zkminer-prove-*` or
+`sp1-gpu-server*` process of this user runs from the install location (the prefix, its `provers/`
+or `~/.sp1/bin`), with "stop zkminer run ... first" and the processes' pids and paths (KS1D, U3).
+They are found by executable path (`lsof`'s txt entry, which still names a file a rename has
+replaced), not only by name, so a miner of another install does not count. `--force` goes on with
+a warning. Replacing the files under a running miner would mix two builds: it restarts workers from
+`provers/`, and a running SP1 server starts its Groth16 helper from its own path. The kit README's
+update section says to stop `zkminer run` first.
 
 ## Kit layout
 
@@ -556,6 +580,11 @@ Macs are still refused, and a 24 GB Mac still declines unless its smallest setti
 memory sections below).
 
 Why it is on or off is reported:
+- `zkminer sp1-metal status` prints `format=zkminer-sp1-metal-status-v1`, `state=on|off`,
+  `source=env|invalid-env|config|default|platform`,
+  `default=on|off` (this Mac's chip and RAM rule alone) and `reason=` (the line below), for a miner
+  started from that shell with that config; it reads only and starts nothing (KS1D; `install.sh`
+  uses it);
 - `zkminer benchmark` prints an `SP1:` line in its header, for example "SP1 on Metal is on by default:
   it is on by default only on an Apple M5 Max (not an Ultra) with at least 36 GiB of memory; this
   Mac's chip is Apple M5 Max, and this Mac has 36 GiB (at least 36 GiB); set ZKMINER_SP1_METAL=0 or

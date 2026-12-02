@@ -40,6 +40,17 @@
 #     tools/sp1-groth16.sh (file:// URL, pins edited to match) and refuses one that does not match
 #     the pins; --with-sp1-groth16 on the RISC Zero kit is refused before anything is installed;
 #     --uninstall removes the SP1 files and leaves the circuit.
+#     KS1D: 5a-5i, install.sh's last lines say what the installed miner will do (`zkminer
+#     sp1-metal status`, the kit's own zkminer): the default (simulated off on any Mac with
+#     ZKMINER_SP1_METAL_CHIP_NAME, and this Mac's own), [prover] sp1_metal = false / true,
+#     ZKMINER_SP1_METAL=0 over a config true, =1, a typo; with a zkminer that cannot answer (a
+#     stand-in, as an old CLI) the rule is read in shell (5a's chip and RAM table, and the config
+#     and environment). 5j: install-manifest lists what was installed; --uninstall removes the
+#     manifest's files (also one a later kit added) and every known name without a manifest (an
+#     older kit's install), never a listed config or a path outside the install; the RISC Zero
+#     kit's --uninstall removes an SP1 install too. 5k: install.sh and --uninstall refuse while a
+#     zkminer-prove-* runs from the install's provers/ (by path: one of that name elsewhere does
+#     not count), and --force goes on.
 #  6. macos-smoke.sh --sp1 --no-proof on the installed copies: the SP1 launch checks pass (the real
 #     server's --version/--capabilities; the worker's --export-guest answer); a quarantined
 #     ~/.sp1/bin server is exit 8, also without --sp1 once SP1 is installed. (Runs the RISC Zero
@@ -281,7 +292,7 @@ elif [ "\$1 \$2" = "-n machdep.cpu.brand_string" ] && [ -n "\${FAKE_BRAND:-}" ];
 else exec /usr/sbin/sysctl "\$@"; fi
 EOF
 chmod +x "$T/bin/sysctl"
-inst() { HOME="$H" PATH="$T/bin:$PATH" "$@"; }
+inst() { HOME="$H" PATH="$T/bin:$PATH" env -u ZKMINER_SP1_METAL -u ZKMINER_SP1_METAL_CHIP_NAME -u ZKMINER_SP1_METAL_HOST_RAM_BYTES "$@"; }
 if [ -n "$sp1_kit" ]; then
   k5=$(unpack "$sp1_kit" "$T/k5")
   find "$k5" -type f -exec xattr -w com.apple.quarantine '0083;00000000;Safari;' {} +
@@ -292,22 +303,85 @@ if [ -n "$sp1_kit" ]; then
       ! xattr -p com.apple.quarantine "$f" > /dev/null 2>&1 || okq=0
     done
     cmp -s "$H/.sp1/bin/sp1-gpu-server-metal" "$server_in" || okq=0
-    [ $okq = 1 ] && grep -q 'SP1 on Metal is installed and ON by default on this Mac (Apple M5 Max, 36 GiB)' "$T/i1.log" \
-      && grep -q 'ZKMINER_SP1_METAL=0' "$T/i1.log" \
+    # The last lines are what the installed zkminer itself resolves on this Mac (KS1D, U1).
+    here=$(inst "$P/zkminer" sp1-metal status 2>/dev/null || true)
+    hstate=$(sed -n 's/^state=//p' <<<"$here"); hup=$(tr a-z A-Z <<<"$hstate")
+    [ $okq = 1 ] && [ "$(sed -n 's/^source=//p' <<<"$here")" = default ] \
+      && grep -q "SP1 on Metal is installed and $hup by default on this Mac: " "$T/i1.log" \
+      && grep -qF "zkminer sp1-metal status: $(sed -n 's/^reason=//p' <<<"$here")" "$T/i1.log" \
+      && grep -q "ZKMINER_SP1_METAL=$([ "$hstate" = on ] && echo 0 || echo 1)" "$T/i1.log" \
       && grep -q 'SP1 on Metal is on by default on M5 Max Macs with 36 GB or more' "$T/i1.log" \
-      && ok "5a: install.sh installs the SP1 worker and server (provers/, ~/.sp1/bin), quarantine cleared, says it is on (M5 Max, 36 GiB)" \
-      || { no "5a: install.sh's SP1 files"; tail -8 "$T/i1.log" | sed 's/^/    /'; }
+      && ok "5a: install.sh installs the SP1 worker and server (provers/, ~/.sp1/bin), quarantine cleared, says what zkminer resolves here ($hup by default)" \
+      || { no "5a: install.sh's SP1 files or last lines ($here)"; tail -8 "$T/i1.log" | sed 's/^/    /'; }
   else no "5a: install.sh failed:"; tail -8 "$T/i1.log" | sed 's/^/    /'; fi
-  # KS1B: the default the last lines report is the miner's: on only for an M5 Max (not an Ultra)
-  # with 36 GiB or more (sysctl shim: FAKE_BRAND, FAKE_MEMSIZE).
-  for c in "Apple M5 Max:32" "Apple M5 Pro:64" "Apple M5:36" "Apple M5 Max Ultra:128" "Apple M4 Max:128" "Apple M1 Ultra:128"; do
-    brand=${c%:*} gib=${c##*:}
-    if inst env FAKE_BRAND="$brand" FAKE_MEMSIZE=$((gib << 30)) "$k5/install.sh" --no-aot --prefix "$P" > "$T/i1b.log" 2>&1 \
-       && grep -q "SP1 on Metal is installed and OFF by default on this Mac ($brand, $gib GiB)" "$T/i1b.log" \
-       && grep -q 'ZKMINER_SP1_METAL=1' "$T/i1b.log"; then
-      ok "5a: $brand with $gib GiB: install.sh says SP1 on Metal is off by default, and how to turn it on"
-    else no "5a: $brand with $gib GiB:"; tail -8 "$T/i1b.log" | sed 's/^/    /'; fi
+  # A kit whose zkminer cannot answer `sp1-metal status` (a stand-in that refuses the subcommand,
+  # as a CLI from before KS1D does): install.sh reads the rule itself. KS1B: on only for an M5 Max
+  # (not an Ultra) with 36 GiB or more (sysctl shim: FAKE_BRAND, FAKE_MEMSIZE).
+  kf=$(unpack "$sp1_kit" "$T/kf")
+  printf '#!/bin/bash\necho "error: unrecognized subcommand %s" >&2\nexit 2\n' "'\$1'" > "$kf/zkminer"; resum "$kf"
+  PF=$T/prefix-f
+  for c in "Apple M5 Max:36:ON" "Apple M5 Max:32:OFF" "Apple M5 Pro:64:OFF" "Apple M5:36:OFF" "Apple M5 Max Ultra:128:OFF" "Apple M4 Max:128:OFF" "Apple M1 Ultra:128:OFF"; do
+    brand=${c%%:*} rest=${c#*:}; gib=${rest%:*} want=${rest#*:}
+    if inst env FAKE_BRAND="$brand" FAKE_MEMSIZE=$((gib << 30)) "$kf/install.sh" --no-aot --prefix "$PF" > "$T/i1b.log" 2>&1 \
+       && grep -q "SP1 on Metal is installed and $want by default on this Mac ($brand, $gib GiB)" "$T/i1b.log" \
+       && grep -q 'the installed zkminer could not say: error: unrecognized subcommand' "$T/i1b.log" \
+       && grep -q "ZKMINER_SP1_METAL=$([ "$want" = ON ] && echo 0 || echo 1)" "$T/i1b.log"; then
+      ok "5a: $brand with $gib GiB, zkminer cannot answer: install.sh reads the rule, $want by default, and says how to change it"
+    else no "5a: $brand with $gib GiB (rule):"; tail -8 "$T/i1b.log" | sed 's/^/    /'; fi
   done
+  # KS1D (U1): the user's setting decides, then the environment, as the miner reads them. The real
+  # zkminer of the kit answers; ZKMINER_SP1_METAL_CHIP_NAME simulates an off default on any Mac.
+  last() { # <case> <log> <pattern>...: every pattern is in the log (fixed strings)
+    local c=$1 log=$2 pat; shift 2
+    for pat in "$@"; do grep -qF -- "$pat" "$log" || { no "$c: no '$pat':"; tail -8 "$log" | sed 's/^/    /'; return; }; done
+    ok "$c"
+  }
+  mkdir -p "$H/.zkminer"
+  cfg() { printf '# my config\n[chain]\nrpc_url = "http://127.0.0.1:9"\n\n[prover]\nsp1_metal = %s   # mine\n' "$1" > "$H/.zkminer/config.toml"; }
+  hdef=$hstate  # this Mac's default (5a)
+  cfg false
+  inst "$k5/install.sh" --no-aot --prefix "$P" > "$T/u1a.log" 2>&1 || true
+  last "5i: [prover] sp1_metal = false: OFF, the setting named, the default here ($hdef) given" "$T/u1a.log" \
+    "SP1 on Metal is installed and OFF on this Mac: RISC Zero jobs only. Your setting decides:" \
+    "[prover] sp1_metal = false in ~/.zkminer/config.toml (without it, it would be $hdef by default on this Mac)." \
+    "zkminer sp1-metal status: SP1 on Metal is off (prover.sp1_metal in the config)" "set ZKMINER_SP1_METAL=1 for zkminer"
+  cfg true
+  inst env ZKMINER_SP1_METAL_CHIP_NAME="Apple M5 Pro" "$k5/install.sh" --no-aot --prefix "$P" > "$T/u1b.log" 2>&1 || true
+  last "5i: [prover] sp1_metal = true on a Mac that is off by default (simulated M5 Pro): ON, by the setting" "$T/u1b.log" \
+    "SP1 on Metal is installed and ON on this Mac: RISC Zero and SP1 jobs. Your setting decides:" \
+    "[prover] sp1_metal = true in ~/.zkminer/config.toml (without it, it would be off by default on this Mac)." \
+    "set ZKMINER_SP1_METAL=0 for zkminer"
+  inst env ZKMINER_SP1_METAL=0 "$k5/install.sh" --no-aot --prefix "$P" > "$T/u1c.log" 2>&1 || true
+  last "5i: ZKMINER_SP1_METAL=0 over a config true: OFF from this shell, the config's ON named for without it" "$T/u1c.log" \
+    "SP1 on Metal is installed and OFF for a zkminer started from this shell: RISC Zero jobs only." \
+    "ZKMINER_SP1_METAL=0 in this shell's environment decides" "Without it: ON, by [prover] sp1_metal in ~/.zkminer/config.toml." \
+    "zkminer sp1-metal status: SP1 on Metal is off (ZKMINER_SP1_METAL)" "set ZKMINER_SP1_METAL=1 (on) or 0 (off) where zkminer starts, or unset it."
+  grep -q 'To turn SP1 off, set ZKMINER_SP1_METAL=0' "$T/u1c.log" && no "5i: =0 still told to set =0"
+  rm -f "$H/.zkminer/config.toml"
+  inst env ZKMINER_SP1_METAL=1 ZKMINER_SP1_METAL_CHIP_NAME="Apple M5 Pro" "$k5/install.sh" --no-aot --prefix "$P" > "$T/u1d.log" 2>&1 || true
+  last "5i: ZKMINER_SP1_METAL=1 on a Mac that is off by default: ON from this shell, OFF by default without it" "$T/u1d.log" \
+    "SP1 on Metal is installed and ON for a zkminer started from this shell: RISC Zero and SP1 jobs." \
+    "Without it: OFF, by default on this Mac." "zkminer sp1-metal status: SP1 on Metal is on (ZKMINER_SP1_METAL)"
+  inst env ZKMINER_SP1_METAL_CHIP_NAME="Apple M5 Pro" "$k5/install.sh" --no-aot --prefix "$P" > "$T/u1e.log" 2>&1 || true
+  last "5i: nothing set, simulated M5 Pro: OFF by default, zkminer's reason names the chip" "$T/u1e.log" \
+    "SP1 on Metal is installed and OFF by default on this Mac: RISC Zero jobs only." \
+    "zkminer sp1-metal status: SP1 on Metal is off by default: it is on by default only on an Apple M5 Max (not an Ultra) with at least 36 GiB of memory; this Mac's chip is Apple M5 Pro" \
+    "set ZKMINER_SP1_METAL=1 for zkminer"
+  inst env ZKMINER_SP1_METAL=maybe "$k5/install.sh" --no-aot --prefix "$P" > "$T/u1f.log" 2>&1 || true
+  last "5i: ZKMINER_SP1_METAL=maybe: OFF, neither on nor off" "$T/u1f.log" \
+    "SP1 on Metal is installed and OFF for a zkminer started from this shell: RISC Zero jobs only." \
+    "ZKMINER_SP1_METAL=maybe in this shell's environment is neither on (1, true) nor off (0, false)" "Without it: $(tr a-z A-Z <<<"$hdef"), by default on this Mac."
+  # The same settings read by install.sh itself, when zkminer cannot answer (sysctl shim: an M5 Max).
+  cfg false
+  inst env FAKE_BRAND="Apple M5 Max" FAKE_MEMSIZE=$((36 << 30)) "$kf/install.sh" --no-aot --prefix "$PF" > "$T/u1g.log" 2>&1 || true
+  last "5i: zkminer cannot answer, config false: install.sh reads [prover] sp1_metal (OFF, on by default without it)" "$T/u1g.log" \
+    "SP1 on Metal is installed and OFF on this Mac: RISC Zero jobs only. Your setting decides:" \
+    "(without it, it would be on by default on this Mac)."
+  inst env FAKE_BRAND="Apple M5 Max" FAKE_MEMSIZE=$((36 << 30)) ZKMINER_SP1_METAL=0 "$kf/install.sh" --no-aot --prefix "$PF" > "$T/u1h.log" 2>&1 || true
+  last "5i: zkminer cannot answer, ZKMINER_SP1_METAL=0: OFF from this shell, the config's OFF for without it" "$T/u1h.log" \
+    "SP1 on Metal is installed and OFF for a zkminer started from this shell" "Without it: OFF, by [prover] sp1_metal in ~/.zkminer/config.toml."
+  rm -f "$H/.zkminer/config.toml"
+  inst "$kf/install.sh" --uninstall --prefix "$PF" > /dev/null 2>&1 || true
   if inst env FAKE_MEMSIZE=$((16 << 30)) "$k5/install.sh" --no-aot --prefix "$P" > "$T/i2.log" 2>&1 \
      && [ ! -e "$P/provers/zkminer-prove-sp1" ] && [ ! -e "$P/provers/sp1-gpu-server-metal" ] \
      && grep -q 'needs at least 24 GB' "$T/i2.log" && [ -x "$P/provers/zkminer-prove-risc0-metal" ]; then
@@ -353,6 +427,65 @@ if [ -n "$sp1_kit" ]; then
     elif grep -q 'this kit has no SP1 prover' "$T/i8.log" && [ ! -e "$T/prefix7" ]; then ok "5h: --with-sp1-groth16 on the RISC Zero kit refused, nothing installed"
     else no "5h:"; tail -3 "$T/i8.log" | sed 's/^/    /'; fi
   fi
+  # --- 5j. the manifest and --uninstall (KS1D, U2) ---
+  PU=$T/prefix-u
+  inst "$k5/install.sh" --no-aot --prefix "$PU" > "$T/m1.log" 2>&1 || true
+  want_m=$(printf '%s\n' "$PU/zkminer" "$PU/provers/zkminer-prove-risc0-metal" "$PU/provers/zkminer-prove-sp1" "$PU/provers/sp1-gpu-server-metal" "$H/.sp1/bin/sp1-gpu-server-metal")
+  [ "$(grep -v '^#' "$PU/install-manifest" 2>/dev/null)" = "$want_m" ] \
+    && ok "5j: install-manifest lists the 5 installed files" || { no "5j: install-manifest:"; sed 's/^/    /' "$PU/install-manifest" 2>&1; }
+  mkdir -p "$H/.zkminer"; echo 'keep = true' > "$H/.zkminer/config.toml"; echo keep > "$PU/keyfile"; echo keep > "$T/outside"
+  echo future > "$PU/provers/zkminer-prove-future"
+  printf '%s\n' "$PU/provers/zkminer-prove-future" "$H/.zkminer/config.toml" "$PU/config.toml" "$T/outside" "$PU/../outside" >> "$PU/install-manifest"
+  echo keep > "$PU/config.toml"
+  inst "$k5/install.sh" --uninstall --prefix "$PU" > "$T/m2.log" 2>&1 || true
+  [ -z "$(cd "$PU" && find . ! -name . ! -name config.toml ! -name keyfile)" ] && [ ! -e "$H/.sp1/bin/sp1-gpu-server-metal" ] \
+    && [ -f "$PU/config.toml" ] && [ -f "$PU/keyfile" ] && [ -f "$H/.zkminer/config.toml" ] && [ -f "$T/outside" ] \
+    && grep -q "removed $PU/provers/zkminer-prove-future" "$T/m2.log" && grep -q "removed $PU/install-manifest" "$T/m2.log" \
+    && ok "5j: --uninstall removes the manifest's files (also one a later kit added) and itself; a listed config or a path outside the install stays" \
+    || { no "5j: manifest uninstall:"; (cd "$PU" && find . | sed 's/^/    /'); tail -12 "$T/m2.log" | sed 's/^/    /'; }
+  rm -f "$PU/config.toml" "$PU/keyfile" "$H/.zkminer/config.toml"
+  inst "$k5/install.sh" --no-aot --prefix "$PU" > /dev/null 2>&1 || true
+  rm -f "$PU/install-manifest"
+  inst "$k5/install.sh" --uninstall --prefix "$PU" > "$T/m3.log" 2>&1 || true
+  [ ! -e "$PU/zkminer" ] && [ ! -e "$PU/provers" ] && [ ! -e "$H/.sp1/bin/sp1-gpu-server-metal" ] \
+    && ok "5j: without a manifest (an older kit's install) --uninstall removes every known file" \
+    || { no "5j: no-manifest uninstall:"; cat "$T/m3.log" | sed 's/^/    /'; }
+  if [ -n "${r0_kit:-}" ]; then
+    k8=$(unpack "$r0_kit" "$T/k8")
+    inst "$k5/install.sh" --no-aot --prefix "$PU" > /dev/null 2>&1 || true
+    inst "$k8/install.sh" --uninstall --prefix "$PU" > "$T/m4.log" 2>&1 || true
+    [ ! -e "$PU/provers/zkminer-prove-sp1" ] && [ ! -e "$PU/provers/sp1-gpu-server-metal" ] && [ ! -e "$H/.sp1/bin/sp1-gpu-server-metal" ] && [ ! -e "$PU/zkminer" ] \
+      && ok "5j: the RISC Zero kit's --uninstall removes an SP1 kit's install, SP1 files included" \
+      || { no "5j: RISC Zero kit uninstall:"; cat "$T/m4.log" | sed 's/^/    /'; }
+  fi
+  # --- 5k. refused while zkminer runs from the install (KS1D, U3) ---
+  inst "$k5/install.sh" --no-aot --prefix "$PU" > /dev/null 2>&1 || true
+  printf '#include <unistd.h>\nint main(void) { sleep(60); return 0; }\n' | cc -x c -o "$PU/provers/zkminer-prove-sleeper" -
+  ino=$(stat -f %i "$PU/zkminer")
+  "$PU/provers/zkminer-prove-sleeper" & busy=$!
+  sleep 0.5
+  inst "$k5/install.sh" --no-aot --prefix "$PU" > "$T/r1.log" 2>&1 && r=0 || r=$?
+  [ $r = 1 ] && grep -q "$busy $(cd "$PU/provers" && pwd -P)/zkminer-prove-sleeper" "$T/r1.log" && grep -q 'stop zkminer run' "$T/r1.log" \
+    && [ "$(stat -f %i "$PU/zkminer")" = "$ino" ] \
+    && ok "5k: install.sh refuses while a zkminer-prove-* runs from the install's provers/, names it, changes nothing" \
+    || { no "5k: install while running: exit $r"; tail -5 "$T/r1.log" | sed 's/^/    /'; }
+  inst "$k5/install.sh" --uninstall --prefix "$PU" > "$T/r2.log" 2>&1 && r=0 || r=$?
+  [ $r = 1 ] && [ -e "$PU/zkminer" ] && grep -q 'install.sh --uninstall again' "$T/r2.log" \
+    && ok "5k: --uninstall refuses too, nothing removed" || { no "5k: uninstall while running: exit $r"; tail -5 "$T/r2.log" | sed 's/^/    /'; }
+  inst "$k5/install.sh" --no-aot --force --prefix "$PU" > "$T/r3.log" 2>&1 && r=0 || r=$?
+  [ $r = 0 ] && grep -q 'warning: zkminer is running from this install (--force' "$T/r3.log" && [ "$(stat -f %i "$PU/zkminer")" != "$ino" ] \
+    && ok "5k: --force installs anyway, with a warning" || { no "5k: --force: exit $r"; tail -5 "$T/r3.log" | sed 's/^/    /'; }
+  kill "$busy" 2>/dev/null; wait "$busy" 2>/dev/null || true
+  # A process of the same name run from elsewhere is not this install.
+  cp "$PU/provers/zkminer-prove-sleeper" "$T/zkminer-prove-sleeper"; rm -f "$PU/provers/zkminer-prove-sleeper"
+  "$T/zkminer-prove-sleeper" & other=$!
+  sleep 0.5
+  inst "$k5/install.sh" --no-aot --prefix "$PU" > "$T/r4.log" 2>&1 && r=0 || r=$?
+  [ $r = 0 ] && ! grep -q 'running from this install' "$T/r4.log" \
+    && ok "5k: a zkminer-prove-* run from another dir does not stop the install (checked by path)" \
+    || { no "5k: other dir: exit $r"; tail -5 "$T/r4.log" | sed 's/^/    /'; }
+  kill "$other" 2>/dev/null; wait "$other" 2>/dev/null || true
+  inst "$k5/install.sh" --uninstall --prefix "$PU" > /dev/null 2>&1 || true
   inst "$k5/install.sh" --no-aot --prefix "$P" > /dev/null 2>&1 || true
 else
   no "5: no SP1 kit from case 1"

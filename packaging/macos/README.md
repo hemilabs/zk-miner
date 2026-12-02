@@ -105,6 +105,11 @@ cd zkminer-<version>-macos-arm64
 4. Removes `com.apple.quarantine` from those installed files, and only from them.
 5. Installs offline GPU pipeline archives (`metal-aot/`) for this Mac's GPU family, when the kit has
    them. **This beta has none**, so this step installs nothing (see [First start](#first-start)).
+6. Writes `~/.zkminer/install-manifest`, the list of the files it installed, which `--uninstall`
+   reads (see [Uninstall](#uninstall)).
+
+It refuses to run while `zkminer`, or a prover it started, runs from `~/.zkminer` (see
+[Updating](#updating)).
 
 <!-- kit:no-sp1 -->
 Options: `--prefix DIR`, `--no-aot` (no effect in this beta), `--with-groth16` (download the
@@ -117,6 +122,9 @@ On a Mac with 24 GB of RAM or more it also copies the SP1 worker to
 `~/.zkminer/provers/sp1-gpu-server-metal` and `~/.sp1/bin/sp1-gpu-server-metal` (where the worker
 runs it from), and clears the quarantine mark from all three. SP1 is then on by default on an M5 Max
 with 36 GB or more, and stays off on any other Mac until you turn it on ([SP1 on Metal](#sp1-on-metal)).
+Its last lines say what the installed miner will do with SP1 and why: it asks the installed
+`zkminer sp1-metal status`, so your `[prover] sp1_metal` setting and a `ZKMINER_SP1_METAL` in the
+shell you ran it from count, as they do for the miner.
 
 Options: `--prefix DIR`, `--no-aot` (no effect in this beta), `--with-groth16` (download RISC Zero's
 Groth16 component now), `--with-sp1-groth16` (download SP1's Groth16 circuit now), `--no-sp1` (do
@@ -150,6 +158,13 @@ zkminer run
 Run `zkminer init` once, on the first install (with or without `--with-groth16`). It leaves an
 existing `~/.zkminer/config.toml` alone, so an update needs no `init`. Do not run
 `zkminer init --force` after an update: it overwrites your config.
+
+### Updating
+
+**Stop `zkminer run` first** (and any `zkminer benchmark` or `tools/macos-smoke.sh`), then run the
+new kit's `./install.sh` as above. Your config and keys stay. While `zkminer` or one of its provers
+runs from `~/.zkminer`, `install.sh` refuses and lists them: a running miner would start its
+provers from the new files beside its own old build. `./install.sh --force` installs anyway.
 
 <!-- kit:no-sp1 -->
 Neither `zkminer` nor the worker has a `--version` flag: the kit's version, commit and risc0
@@ -215,9 +230,10 @@ Metal is not affected by the switch. The first of these that is set decides:
 3. Otherwise the default: on when the chip's name (`sysctl machdep.cpu.brand_string`) starts with
    "Apple M5 Max" without the word "Ultra" and the Mac has 36 GB of memory or more, off otherwise.
 
-`zkminer benchmark` (its `SP1:` line), the start of `zkminer run` and
+`zkminer sp1-metal status` (what a miner started from that shell would do; it only reads, and
+proves nothing), `zkminer benchmark` (its `SP1:` line), the start of `zkminer run` and
 `provers/zkminer-prove-sp1 --sp1-metal-memory` (its `switch:` line) say which of these decided and
-why. Turning it on elsewhere does not lift the SP1 worker's own memory rules below.
+why. `install.sh` prints the first of these at the end. Turning it on elsewhere does not lift the SP1 worker's own memory rules below.
 
 - **Macs.** 24 GB of RAM or more. A Mac with less is not supported, and `install.sh` does not
   install the SP1 prover there. On a 24 GB Mac the SP1 worker may still decline SP1 at start
@@ -355,6 +371,11 @@ When a browser downloads the tarball, macOS marks it with the `com.apple.quarant
 Check that a file is clear with `xattr -l <file>`: no `com.apple.quarantine` line should be listed.
 
 ## Uninstall
+
+Stop `zkminer run` first, then run `./install.sh --uninstall` **from the newest kit you installed**:
+it removes the files listed in `~/.zkminer/install-manifest` and every file a kit of this beta
+installs, so an install made by an older kit goes too. An older kit's `--uninstall` does not know
+the files newer kits add. Use `--prefix DIR` as for the install.
 
 <!-- kit:sp1 -->
 `./install.sh --uninstall` also removes the SP1 worker and server (`~/.sp1/bin/sp1-gpu-server-metal`
