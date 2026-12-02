@@ -75,6 +75,9 @@ server_in=${2:?usage: $0 <kit tarball> <sp1-gpu-server> [<zkminer-prove-sp1>]}
 worker_in=${3:-}
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/zkminer-test-kit-sp1.XXXXXX")
+# Canonical: macOS's TMPDIR ends in "/", and install.sh normalizes --prefix (cd/pwd), so the paths
+# this test expects must not carry "//".
+T=$(cd "$T" && pwd -P)
 trap 'rm -rf "$T"' EXIT
 pass=0 fails=0
 ok() { echo "PASS $*"; pass=$((pass + 1)); }
@@ -371,7 +374,14 @@ if [ -n "$sp1_kit" ]; then
   last "5i: ZKMINER_SP1_METAL=maybe: OFF, neither on nor off" "$T/u1f.log" \
     "SP1 on Metal is installed and OFF for a zkminer started from this shell: RISC Zero jobs only." \
     "ZKMINER_SP1_METAL=maybe in this shell's environment is neither on (1, true) nor off (0, false)" "Without it: $(tr a-z A-Z <<<"$hdef"), by default on this Mac."
-  # The same settings read by install.sh itself, when zkminer cannot answer (sysctl shim: an M5 Max).
+  # A config that does not parse: zkminer answers with an error whose output ends in a blank line;
+  # install.sh names the error line, not that blank line, and reads the rule itself.
+  printf 'garbage = [\n' > "$H/.zkminer/config.toml"
+  inst "$k5/install.sh" --no-aot --prefix "$P" > "$T/u1p.log" 2>&1 || true
+  last "5i: a config that does not parse: install.sh names zkminer's error line and reads the rule" "$T/u1p.log" \
+    "(the installed zkminer could not say: Error: Failed to parse config from " \
+    "SP1 on Metal is installed and $hup by default on this Mac"
+  rm -f "$H/.zkminer/config.toml"
   cfg false
   inst env FAKE_BRAND="Apple M5 Max" FAKE_MEMSIZE=$((36 << 30)) "$kf/install.sh" --no-aot --prefix "$PF" > "$T/u1g.log" 2>&1 || true
   last "5i: zkminer cannot answer, config false: install.sh reads [prover] sp1_metal (OFF, on by default without it)" "$T/u1g.log" \

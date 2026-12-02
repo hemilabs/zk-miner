@@ -42,8 +42,10 @@ as it is for the miner.
 - then always "zkminer sp1-metal status: <reason>" and how to change it.
 
 **Fallback.** When the installed zkminer cannot answer (a CLI from before this item, or a config that
-does not parse), install.sh says "(the installed zkminer could not say: <its last stderr line>; this is
-the rule as install.sh reads it)" and resolves in shell in the same order: `ZKMINER_SP1_METAL` (trimmed,
+does not parse), install.sh says "(the installed zkminer could not say: <its error line>; this is
+the rule as install.sh reads it)". The error line is the first stderr line starting `Error:` (anyhow)
+or `error:` (clap), else the last non-blank one: a TOML parse error ends with an indented blank line
+(review r1) and resolves in shell in the same order: `ZKMINER_SP1_METAL` (trimmed,
 lower case), then `sp1_metal` inside the `[prover]` table of `~/.zkminer/config.toml` (`awk`, comments
 dropped), then the chip and RAM rule (`sysctl`, as before).
 
@@ -155,6 +157,25 @@ and zkminer run (checked by each command). Logs in `scratch/sp1/W8pre/KS1D/KIT/l
 
 **Not run:** a full kit build from this branch (the test kit only swaps `zkminer`, and the test
 assembles its kits from this branch's packaging), and 6f-6h on this branch with the GPU free.
+
+## Review round 1 fixes
+
+- **major: the 5j cases failed under macOS's default TMPDIR**, which ends in `/`: the test's paths
+  carried `//`, install.sh normalizes `--prefix` (cd/pwd), so the expected manifest differed, the
+  test's appended `$PU/provers/zkminer-prove-future` line fell outside uninstall's prefix filter and
+  stayed, and the no-manifest case after it failed on the non-empty `provers/`. Fixed in the test
+  (`T=$(cd "$T" && pwd -P)` after `mktemp`), and `--uninstall` now squeezes `//` in each manifest line,
+  in the prefix and in `$HOME` before matching, so a manifest written under a `//` HOME still matches.
+- **minor: the fallback showed a blank reason** for a config that does not parse (`tail -1` took the
+  indented blank line anyhow's TOML error ends with). Now the error line, as above. New 5i case: a
+  config of `garbage = [` gives "(the installed zkminer could not say: Error: Failed to parse config
+  from …" and the rule's answer.
+- **Rerun** (`KIT_SP1_TEST_SKIP_GPU=1`, `TMPDIR` **with** the trailing slash, scratch HOME
+  `scratch/sp1/W8pre/KS1D/kitfix-r2/home`, same test kit and SP1 binaries): **69 passed, 1 failed**
+  (`kitfix-r2/logs/kittest-nogpu-slash.log`): all of 5a, 5i (now 9), 5j and 5k pass, including the
+  three 5j cases the review saw fail. The one failure is 6e (exit 10), as in run 2: macos-smoke.sh
+  refuses beside other sessions' running zkminer, workers and SP1 server (KS1D-D1 soak, KS1D-WRK), by
+  design; this round did not change macos-smoke.sh.
 
 ## Cleanup
 

@@ -128,6 +128,11 @@ refuse_while_running() { # <what: install|uninstall>
   exit 1
 }
 
+squeeze_slashes() { # <path>: "a//b" -> "a/b"
+  local p=$1
+  while [[ $p == *//* ]]; do p=${p//\/\//\/}; done
+  printf '%s' "$p"
+}
 if [ $uninstall = 1 ]; then
   refuse_while_running uninstall
   # Every name a kit has installed (also for an install from before the manifest), then the
@@ -138,8 +143,9 @@ if [ $uninstall = 1 ]; then
   if [ -f "$(manifest)" ]; then
     while IFS= read -r f; do
       case "$f" in '' | '#'*) continue ;; esac
+      f=$(squeeze_slashes "$f") # a HOME or TMPDIR with "//" (macOS's TMPDIR ends in "/")
       case "$f" in */../* | */./* | */.. | */.) continue ;; esac
-      case "$f" in "$prefix"/* | "$HOME"/.sp1/bin/*) ;; *) continue ;; esac
+      case "$f" in "$(squeeze_slashes "$prefix")"/* | "$(squeeze_slashes "$HOME")"/.sp1/bin/*) ;; *) continue ;; esac
       case "${f##*/}" in config.toml | key | key.* | *.lock | locks | logs | risc0-segments | install-manifest) continue ;; esac
       listed+=("$f")
     done < "$(manifest)"
@@ -443,14 +449,19 @@ sp1_metal_by_rule() { # prints the status lines as zkminer would, from the rule 
     "this Mac: ${chip:-chip unknown}, $((mem >> 30)) GiB"
 }
 sp1_metal_report() {
-  local st err how state source default reason jobs alt without
+  local st err why how state source default reason jobs alt without
   err=$(mktemp "${TMPDIR:-/tmp}/zkminer-install.XXXXXX")
   cleanup+=("$err")
   if st=$("$prefix/zkminer" sp1-metal status 2>"$err") && [ -n "$(sp1_status state "$st")" ]; then
     how=zkminer
     alt=$(env -u ZKMINER_SP1_METAL "$prefix/zkminer" sp1-metal status 2>/dev/null || true)
   else
-    say "  (the installed zkminer could not say: $(tail -1 "$err"); this is the rule as install.sh reads it)"
+    # Its error line ("Error: ..." from anyhow, "error: ..." from clap), else its last non-blank
+    # line: a TOML parse error ends with an indented blank line.
+    why=$(grep -m1 -E '^[[:space:]]*[Ee]rror:' "$err" || true)
+    [ -n "$why" ] || why=$(awk 'NF { l = $0 } END { print l }' "$err")
+    why=$(printf '%s' "$why" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    say "  (the installed zkminer could not say: ${why:-no output}; this is the rule as install.sh reads it)"
     st=$(sp1_metal_by_rule)
     alt=$(ZKMINER_SP1_METAL='' sp1_metal_by_rule)
     how=rule
