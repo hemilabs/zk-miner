@@ -3124,7 +3124,9 @@ mod rss_self_guard_tests {
         let before = super::self_vmrss_bytes().expect("no reading of this process");
         assert!(before > 0);
         const MIB: usize = 1024 * 1024;
-        let held = vec![1u8; 256 * MIB];
+        // Through `black_box`: the vector is never read, so an optimized build (CI runs this crate's
+        // tests in release) dropped the allocation and its fill, and the reading did not move.
+        let held = std::hint::black_box(vec![1u8; 256 * MIB]);
         let after = super::self_vmrss_bytes().expect("no reading of this process");
         assert!(
             after >= before + 128 * MIB as u64,

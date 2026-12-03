@@ -6714,9 +6714,6 @@ fn with_observed(
     rows
 }
 
-/// How many of the jobs held (`in_flight`) still need a card: those whose proving is not over
-/// (`proved`). Counted, not subtracted, so an entry `proved` keeps for a job no longer held cannot
-/// make it read low or wrap.
 /// How many SP1 jobs may be claimed and not proved yet, on a host where `room` SP1 proofs fit at
 /// once: that many, plus one queued behind them while an SP1 proof is running (it starts as that one
 /// ends); with none running, no more than can run at once (each would wait for the same memory).
@@ -6728,6 +6725,9 @@ fn sp1_waiting_limit(room: usize, sp1_proving: bool) -> usize {
     }
 }
 
+/// How many of the jobs held (`in_flight`) still need a card: those whose proving is not over
+/// (`proved`). Counted, not subtracted, so an entry `proved` keeps for a job no longer held cannot
+/// make it read low or wrap.
 fn needing_card(
     in_flight: &HashMap<B256, u128>,
     proved: &std::collections::HashSet<B256>,

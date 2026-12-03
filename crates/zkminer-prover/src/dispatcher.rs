@@ -25280,6 +25280,10 @@ mod spill_and_cap_tests {
             if cfg!(windows) {
                 let budget = r.expect("not refused").expect("a reading");
                 assert_eq!(budget.available, 512 * MIB, "{key}");
+            } else if po2.is_some() {
+                // A risc0 proof's free-VRAM floor is a CUDA card's only (`risc0_proof_vram_bytes`):
+                // an Intel card has none to refuse on, wherever it is read.
+                assert!(r.is_ok(), "{key}: no risc0 floor for an Intel card");
             } else {
                 assert!(r.is_err(), "{key}: refused on its floor");
             }
