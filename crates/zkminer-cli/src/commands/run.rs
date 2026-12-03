@@ -123,6 +123,11 @@ const HOST_MEMORY_WAIT_LIMIT: Duration =
 /// The least time between two tries for host memory, however soon a wake-up comes.
 const HOST_MEMORY_MIN_RETRY: Duration = Duration::from_secs(2);
 
+/// How long a proof waits for host memory that nothing of the miner's holds (it would not fit with
+/// every proof and idle worker of ours done) before it gives up: memory another program holds may
+/// come back, but a claimed job that cannot start ties up collateral and a claim slot meanwhile.
+const HOST_MEMORY_HOPELESS_WAIT: Duration = Duration::from_secs(60);
+
 /// How long to wait before retrying a job refused because the card's VRAM is held — by another
 /// process, or by one of our own workers of the other backend that could not be recycled to make room
 /// (its slot was busy, or its memory had not come back yet).
@@ -6712,6 +6717,17 @@ fn with_observed(
 /// How many of the jobs held (`in_flight`) still need a card: those whose proving is not over
 /// (`proved`). Counted, not subtracted, so an entry `proved` keeps for a job no longer held cannot
 /// make it read low or wrap.
+/// How many SP1 jobs may be claimed and not proved yet, on a host where `room` SP1 proofs fit at
+/// once: that many, plus one queued behind them while an SP1 proof is running (it starts as that one
+/// ends); with none running, no more than can run at once (each would wait for the same memory).
+fn sp1_waiting_limit(room: usize, sp1_proving: bool) -> usize {
+    if sp1_proving {
+        room.max(1)
+    } else {
+        room.max(1) - 1
+    }
+}
+
 fn needing_card(
     in_flight: &HashMap<B256, u128>,
     proved: &std::collections::HashSet<B256>,
@@ -10249,7 +10265,16 @@ async fn miner_brain(
                                     .filter(|j| !proved.contains(*j))
                                     .count();
                                 let room = pool.sp1_concurrent_capacity().unwrap_or(usize::MAX);
-                                if waiting > room.max(1) {
+                                // One more queued behind them only while an SP1 proof is running:
+                                // it starts as that one ends. With none running, no more claimed
+                                // than can run at once, or two jobs wait for the same memory and
+                                // neither may ever get it (both held collateral and the claim slots
+                                // for a quarter of an hour, and were released).
+                                let sp1_proving = state.read().await.active_jobs.iter().any(|j| {
+                                    matches!(j.status, zkminer_tui::state::MinerJobStatus::Proving { .. })
+                                        && j.prover_backend.starts_with("sp1:")
+                                });
+                                if waiting > sp1_waiting_limit(room, sp1_proving) {
                                     declines.note(jid, "SP1 jobs already queued");
                                     continue;
                                 }
@@ -10372,7 +10397,8 @@ async fn miner_brain(
                                         format!(
                                         "Not claiming {backend} jobs: one proof needs ~{:.1} GiB \
                                          of host RAM, and with {} job(s) outstanding ({:.1} GiB \
-                                         held by proofs in flight, {:.1} GiB free of {:.1} GiB) \
+                                         reserved by proofs and measurements in flight, {:.1} \
+                                         GiB free of {:.1} GiB) \
                                          it does not fit now. Claiming would mean waiting for \
                                          memory, or releasing at a penalty.",
                                         want as f64 / GIB,
@@ -14541,6 +14567,29 @@ async fn process_job_lifecycle(
                                         shortage.needed,
                                         shortage.kind,
                                     )));
+                        // Nothing the miner holds stands in the way: with every proof of ours done and
+                        // every idle worker of ours (prove or measure) recycled it still would not
+                        // fit, so what is short is held by something else on the host. It waits one
+                        // short spell for that, then gives up, rather than holding collateral and a
+                        // claim slot through MAX_PROVE_ATTEMPTS full waits for a release at the end.
+                        let hopeless = !shortage.attempted
+                            && !behind_ours
+                            && !pool.fits_when_ours_finish(backend, shortage.needed, shortage.kind);
+                        if hopeless && waited >= HOST_MEMORY_HOPELESS_WAIT {
+                            tracing::warn!(
+                                "{} gives up waiting for {}: {msg}; even with every proof and idle \
+                                 worker of the miner's done it would not fit, so the memory is held \
+                                 by something else on this host",
+                                short_id(job_id),
+                                shortage.kind.name(),
+                            );
+                            return Err(anyhow::anyhow!(
+                                "proving given up after waiting {}s for {} this host does not have \
+                                 free: {msg}",
+                                waited.as_secs(),
+                                shortage.kind.name()
+                            ));
+                        }
                         if (!shortage.attempted || outside)
                             && (waited < HOST_MEMORY_WAIT_LIMIT || behind_ours)
                         {
@@ -19442,6 +19491,19 @@ mod tests {
         assert_eq!(st.refused("risc0", at(451)), None);
         assert_eq!(st.refused("risc0", at(601)), Some(Duration::from_secs(300)));
         assert_eq!(st.refused("sp1", at(602)), None, "sp1 started over");
+    }
+
+    /// Two SP1 jobs were claimed on a host with room for one SP1 proof and none running: each waited
+    /// for the same memory, neither ran. One may wait while none runs; one more queues behind a
+    /// running one.
+    #[test]
+    fn sp1_claims_wait_no_deeper_than_what_can_run() {
+        // `waiting > limit` declines; `waiting` counts the claimed jobs not proved yet.
+        assert_eq!(sp1_waiting_limit(1, false), 0, "none running: a second is declined");
+        assert_eq!(sp1_waiting_limit(1, true), 1, "one running: one more queues behind it");
+        assert_eq!(sp1_waiting_limit(2, false), 1);
+        assert_eq!(sp1_waiting_limit(2, true), 2);
+        assert_eq!(sp1_waiting_limit(0, false), 0, "an unreadable room is one");
     }
     use alloy::primitives::B256;
 

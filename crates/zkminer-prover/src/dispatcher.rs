@@ -2214,6 +2214,15 @@ fn slot_gpu_tag(key: &str) -> &str {
     key.split(':').nth(1).unwrap_or("")
 }
 
+/// Whether `key`'s card is read only to make room on it (`check_vram_budget`): an Intel card under
+/// Windows (`read_windows_card_occupancy`). Every idle sibling of ours there holding
+/// `MIN_EVICTABLE_HOLDING` is recycled before a proof, as for a need nothing measured; nothing is
+/// refused against a floor, and no worker is re-sized, because no table measures what an Intel
+/// server needs against Windows' counters.
+fn reads_for_room_only(key: &str) -> bool {
+    cfg!(windows) && slot_gpu_tag(key) == "intel"
+}
+
 /// The physical-GPU identity of a slot key, for the per-GPU proving guard.
 /// `"risc0:cuda:0"` and `"sp1:cuda:0"` both map to `Some("cuda:0")` — the SAME
 /// physical card — so they share one lock. Returns `None` for CPU/`generic`
@@ -3270,6 +3279,11 @@ fn card_pci_bus_id(device_index: u32) -> Option<String> {
     Some(pci)
 }
 
+/// Bytes as GiB, for log lines.
+fn gib(bytes: u64) -> f64 {
+    bytes as f64 / (1u64 << 30) as f64
+}
+
 /// How many charges of `each` bytes fit in `room` (all of it when a charge is 0).
 fn staging_capacity(room: u64, each: u64) -> usize {
     room.checked_div(each)
@@ -3365,18 +3379,23 @@ fn read_drm_card_occupancy(
     Some(CardOccupancy::from_bytes(used, total, 0, &apps, owner))
 }
 
-/// An AMD card under Windows, where neither `nvidia-smi` nor the DRM files read it: its size from the
-/// kernel thunks, what is in use and who holds it from Windows' counters
-/// (`windows_gpu_memory::card_memory`), with the growth margin of a shared card as for NVIDIA. An
-/// Intel card is left unread (`None`): no table measures what its servers need against such a
-/// reading, and the free-VRAM gate would then refuse the 12-16 GB cards that prove at it today.
+/// An AMD or Intel card under Windows, where neither `nvidia-smi` nor the DRM files read it: its size
+/// from the kernel thunks, what is in use and who holds it from Windows' counters
+/// (`windows_gpu_memory::card_memory`), with the growth margin of a shared card as for NVIDIA.
+///
+/// An Intel card is read for room-making only (`reads_for_room_only`): no table measures what its
+/// servers need against such a reading, so a free-VRAM floor would refuse the 12-16 GB cards that
+/// prove at it today. Unread, though, nothing made room on it either: on an Arc Pro B70 a risc0 proof
+/// ran beside SP1's idle server (29.4 GiB of the card's 31.8), Windows moved part of that server's
+/// memory off the card to fit it, and the next SP1 proof started with its memory already off the card
+/// and was stopped by the spill watch.
 #[cfg(windows)]
 fn read_windows_card_occupancy(
     gpu_tag: &str,
     pci_bus_id: &str,
     slot_pids: &HashMap<u32, String>,
 ) -> Option<CardOccupancy> {
-    if gpu_tag != "rocm" {
+    if !matches!(gpu_tag, "rocm" | "intel") {
         return None;
     }
     let memory = crate::windows_gpu_memory::card_memory(pci_bus_id)?;
@@ -11961,6 +11980,13 @@ impl WorkerPool {
             map.insert(backend.to_string(), suite.expected_host_peak_bytes(backend));
         }
 
+        // What this host's own proofs taught each backend's cards (Windows, `learned_peaks`): what
+        // a proof is charged instead of the figure below, when there is one. Read before the lock
+        // below is taken.
+        let learned: HashMap<&str, u64> = ["risc0", "sp1", "openvm"]
+            .into_iter()
+            .filter_map(|b| Some((b, self.learned_backend_peak(b)?)))
+            .collect();
         // Recover a poisoned lock rather than silently skipping the publish. Skipping left every
         // backend on its blind default for the life of the process, with no log line to say so —
         // and the data behind this lock is a plain map with no invariant a panic could break.
@@ -11987,6 +12013,12 @@ impl WorkerPool {
                     "measured"
                 } else {
                     "unmeasured default"
+                };
+                // Charged what this host's proofs reached where they taught it (a learned peak
+                // stands over the published figure): say that figure, not one no proof is charged.
+                let (budget, source) = match learned.get(backend) {
+                    Some(&peak) => (peak, "learned from this host's proofs"),
+                    None => (budget, source),
                 };
                 // State the CONSEQUENCE, not just the figure. "6.0 GiB" means nothing to an
                 // operator; "two at a time on this box" is the thing they can act on, and it is the
@@ -12030,6 +12062,22 @@ impl WorkerPool {
     /// whichever card the proof lands on.
     pub fn expected_host_peak(&self, backend: &str) -> u64 {
         self.backend_host_peak(backend, None)
+    }
+
+    /// The most any of `backend`'s cards has learned its proofs take (`learned_peaks`), `None` when
+    /// none has.
+    fn learned_backend_peak(&self, backend: &str) -> Option<u64> {
+        let total = crate::memory::mem_total_bytes().unwrap_or(u64::MAX);
+        let keys: Vec<String> = self
+            .workers
+            .keys()
+            .filter(|k| k.split(':').next() == Some(backend))
+            .map(|k| self.learn_key(k))
+            .collect();
+        let learned = self.learned_peaks.lock().unwrap_or_else(|e| e.into_inner());
+        keys.iter()
+            .filter_map(|k| crate::memory::learned_host_peak(learned.get(k)?, None, total))
+            .max()
     }
 
     /// The published figure for `backend`: the benchmark suite's, else the unmeasured default. On a
@@ -12330,10 +12378,14 @@ impl WorkerPool {
         let held_ram = busy.iter().fold(0u64, |sum, k| {
             sum.saturating_add(self.current_host_bytes_for_slot(k).unwrap_or(0))
         });
-        let idle_ram = self
-            .idle_host_holdings_except(backend)
-            .iter()
-            .fold(0u64, |sum, (_, held)| sum.saturating_add(*held));
+        // On a Mac `idle_host_holdings_except` lists the idle measure workers already.
+        #[cfg_attr(target_os = "macos", allow(unused_mut))]
+        let mut idle = self.idle_host_holdings_except(backend);
+        #[cfg(not(target_os = "macos"))]
+        idle.extend(self.idle_measure_holdings());
+        let idle_ram = idle
+            .into_iter()
+            .fold(0u64, |sum, (_, held)| sum.saturating_add(held));
         let ram_ok = self.admission_available().is_none_or(|available| {
             ram_need.saturating_add(reserve)
                 <= available.saturating_add(held_ram).saturating_add(idle_ram)
@@ -13272,6 +13324,91 @@ impl WorkerPool {
             .collect()
     }
 
+    /// What a claim may count on getting back from the memory held now: what proofs have reserved
+    /// (they finish), less the caps measurements are charged (a measurement's charge is its cap, not
+    /// what it holds: counted, every new measurement made the gate more permissive, and two SP1 jobs
+    /// were claimed that no memory could run), plus what the measurements really hold (a claimed
+    /// proof preempts them), what the slot's own worker holds (`resident`), what idle prove
+    /// workers hold (`idle`, recycled), and what idle measure workers hold (recycled too,
+    /// `make_host_room`).
+    fn returning_host_memory(&self, reserved: u64, resident: u64, idle: u64) -> u64 {
+        let measures = self.inflight_measures_snapshot();
+        let charged = measures
+            .iter()
+            .fold(0u64, |sum, (_, m)| sum.saturating_add(m.host_bytes));
+        let holding = measures.iter().fold(0u64, |sum, (key, _)| {
+            sum.saturating_add(self.measuring_host_bytes(key).unwrap_or(0))
+        });
+        let idle_measures = self
+            .idle_measure_holdings()
+            .iter()
+            .fold(0u64, |sum, (_, held)| sum.saturating_add(*held));
+        reserved
+            .saturating_sub(charged)
+            .saturating_add(holding)
+            .saturating_add(resident)
+            .saturating_add(idle)
+            .saturating_add(idle_measures)
+    }
+
+    /// Host RAM a measure-pool worker holds now (its tree, as `current_host_bytes_for_slot` reads a
+    /// prove worker's), `None` when it is not one or cannot be read.
+    fn measure_host_bytes(&self, key: &str) -> Option<u64> {
+        let entry = self.measure_entry(key)?;
+        let pid = entry.pid.load(Ordering::Acquire);
+        if pid == 0 {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            let started = entry.pid_starttime.load(Ordering::Acquire);
+            if started == 0 {
+                return None;
+            }
+            crate::memory::tree_memory(pid, Some(started)).map(|m| m.ram)
+        }
+        #[cfg(unix)]
+        {
+            let backend = key.split(':').next().unwrap_or(key);
+            crate::memory::anon_memory_of_pid(
+                pid,
+                Some(&crate::memory::worker_cgroup_leaf(backend, pid)),
+            )
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            None
+        }
+    }
+
+    /// What the worker a measurement runs on holds now: a measure worker's, else the prove worker's
+    /// (a backend without a measure pool measures on its prove workers).
+    fn measuring_host_bytes(&self, key: &str) -> Option<u64> {
+        self.measure_host_bytes(key)
+            .or_else(|| self.current_host_bytes_for_slot(key))
+    }
+
+    /// Host RAM held by each IDLE measure-pool worker (live, nothing measuring on it): a CPU prover
+    /// set up and kept (an SP1 measure worker keeps several GiB). A claimed proof may recycle it
+    /// (`make_host_room`): the next measurement revives it (`measure_slot`), a few seconds' set-up.
+    /// A Mac has its own, with the unified-memory paths that use it.
+    #[cfg(not(target_os = "macos"))]
+    fn idle_measure_holdings(&self) -> Vec<(String, u64)> {
+        self.measure_workers
+            .iter()
+            .flat_map(|(backend, pool)| {
+                pool.iter()
+                    .enumerate()
+                    .map(move |(i, e)| (format!("{backend}:measure:{i}"), e))
+            })
+            .filter(|(_, e)| e.slot.try_lock().is_ok_and(|slot| slot.handle.is_some()))
+            .filter_map(|(k, _)| {
+                let held = self.measure_host_bytes(&k)?;
+                Some((k, held))
+            })
+            .collect()
+    }
+
     /// Host RAM held by every IDLE PROVE worker, ANY backend — what `make_measure_room` may recycle to
     /// fit a cycle MEASUREMENT. A CPU measurement (SP1 on its CpuProver, risc0 on its default executor)
     /// needs NONE of the GPU provers' resident state, so any idle prove worker of any backend is fair
@@ -13509,7 +13646,13 @@ impl WorkerPool {
         let resident = self.current_host_bytes_for_slot(key).unwrap_or(0);
         // SP1 Metal port ZS11: less what an SP1 server start under way will still take (macOS).
         let available = self.available_beside_sp1_starts(backend, available);
-        let others = self.idle_host_holdings_except(backend);
+        // Other backends' idle workers, and every idle measure worker: a measurement needs none of
+        // what one keeps, and the next one revives it. On a Mac `idle_host_holdings_except` lists
+        // the measure workers already.
+        #[cfg_attr(target_os = "macos", allow(unused_mut))]
+        let mut others = self.idle_host_holdings_except(backend);
+        #[cfg(not(target_os = "macos"))]
+        others.extend(self.idle_measure_holdings());
         let plan_with = |idle: &[(String, u64)]| {
             crate::memory::plan_host_room(
                 want,
@@ -13985,17 +14128,22 @@ impl WorkerPool {
                 .iter()
                 .fold(0u64, |sum, (_, held)| sum.saturating_add(*held))
                 .saturating_sub(resident);
-            let measures = self
-                .inflight_measures_snapshot()
-                .iter()
-                .fold(0u64, |sum, (key, _)| {
-                    sum.saturating_add(self.current_host_bytes_for_slot(key).unwrap_or(0))
-                });
-            let returning = reserved
-                .saturating_add(resident)
-                .saturating_add(idle)
-                .saturating_add(measures);
-            return crate::memory::queued_claim_fits(committed, reserve, available, returning);
+            let returning = self.returning_host_memory(reserved, resident, idle);
+            let fits = crate::memory::queued_claim_fits(committed, reserve, available, returning);
+            if fits {
+                tracing::debug!(
+                    "{backend} claim fits as queued: {:.1} GiB for the set plus the reserve, \
+                     against {:.1} GiB free and {:.1} GiB coming back (of {:.1} GiB reserved, \
+                     {:.1} GiB resident, {:.1} GiB idle)",
+                    gib(committed),
+                    gib(available),
+                    gib(returning),
+                    gib(reserved),
+                    gib(resident),
+                    gib(idle),
+                );
+            }
+            return fits;
         }
         // The whole set against what is live, as for the commit half: jobs claimed and not started
         // are in neither `reserved` nor `available`. What only idle workers and measurements hold
@@ -14008,16 +14156,7 @@ impl WorkerPool {
                 .iter()
                 .fold(0u64, |sum, (_, held)| sum.saturating_add(*held))
                 .saturating_sub(resident);
-            let measures = self
-                .inflight_measures_snapshot()
-                .iter()
-                .fold(0u64, |sum, (key, _)| {
-                    sum.saturating_add(self.current_host_bytes_for_slot(key).unwrap_or(0))
-                });
-            let returning = reserved
-                .saturating_add(resident)
-                .saturating_add(idle)
-                .saturating_add(measures);
+            let returning = self.returning_host_memory(reserved, resident, idle);
             if !crate::memory::queued_claim_fits(committed, reserve, available, returning) {
                 return false;
             }
@@ -14056,7 +14195,7 @@ impl WorkerPool {
             .iter()
             .fold(0u64, |sum, (_, m)| sum.saturating_add(m.host_bytes));
         let holding = measures.iter().fold(0u64, |sum, (key, _)| {
-            sum.saturating_add(self.current_host_bytes_for_slot(key).unwrap_or(0))
+            sum.saturating_add(self.measuring_host_bytes(key).unwrap_or(0))
         });
         fits_with_measures_preempted(
             expected_peak,
@@ -15406,8 +15545,8 @@ impl WorkerPool {
         })
     }
 
-    /// The measure-pool entry of `key` (`{backend}:measure:{i}`), if it names one. Only host-RAM
-    /// room on a Mac (SP1 Metal port ZS11, `idle_measure_holdings`) plans measure keys.
+    /// The measure-pool entry of `key` (`{backend}:measure:{i}`), if it names one: host-RAM room
+    /// plans measure keys (`idle_measure_holdings`).
     fn measure_entry(&self, key: &str) -> Option<&WorkerEntry> {
         let (backend, idx) = key.split_once(":measure:")?;
         self.measure_workers
@@ -15662,6 +15801,12 @@ impl WorkerPool {
                 (floor.map(|f| f.saturating_sub(card.growth_margin)), floor)
             }
         };
+        let room_only = reads_for_room_only(key);
+        let (room_floor, floor) = if room_only {
+            (None, None)
+        } else {
+            (room_floor, floor)
+        };
         let this_card = physical_gpu_id(key);
         // What of OURS stands on this card and could move: same-card siblings' workers — only they are
         // behind the guard we hold; a slot pinned to another card holding a context here is not — and
@@ -15704,7 +15849,11 @@ impl WorkerPool {
             let ceiling = movable
                 .iter()
                 .fold(available, |acc, (_, held)| acc.saturating_add(*held));
-            let room = room_needed(own.cap, ceiling, own.live, room_floor, total);
+            let room = if room_only {
+                RoomNeeded::Unknown
+            } else {
+                room_needed(own.cap, ceiling, own.live, room_floor, total)
+            };
             let plan = plan_room(room, available, &movable);
             if !plan.is_empty() {
                 let recyclable: Vec<String> =
@@ -15808,15 +15957,18 @@ impl WorkerPool {
         // on a 24 GiB card, 6 GiB taken still clears the 17.1 GiB floor while a worker sized for the
         // empty card needs ~22.9 GiB. Re-sizing is the repair, not refusing — that is the whole point of
         // measuring instead of gating. After the room-making above, so a worker is never shrunk to
-        // fit beside a sibling that was, or could have been, recycled.
-        self.resize_worker_if_vram_shrank(
-            key,
-            backend,
-            budget.available,
-            budget.growth_margin,
-            total,
-            give_up_at,
-        )?;
+        // fit beside a sibling that was, or could have been, recycled. Not on a card read only to
+        // make room: no table says what its worker needs against this reading.
+        if !room_only {
+            self.resize_worker_if_vram_shrank(
+                key,
+                backend,
+                budget.available,
+                budget.growth_margin,
+                total,
+                give_up_at,
+            )?;
+        }
 
         let Some(needed) = floor else {
             return Ok(Some(budget));
@@ -24596,6 +24748,12 @@ mod preemption_tests {
         // Over the committed limit by a GiB: refused unless some of it can be given back.
         let held = total - peak - reserve + GIB;
         let pool = empty_pool();
+        // Nor if it is refused with nothing held: on Windows the claim's commit (RAM plus page
+        // file) is tested too, and a host with a small page file (a CI runner) refuses an SP1 claim
+        // on that alone, which no measurement's RAM can change.
+        if !pool.backend_fits_for_claim(peak, "sp1", 0, 1) {
+            return;
+        }
         let _charge = pool
             .memory_ledger
             .try_reserve(held, 0, u64::MAX, u64::MAX, 0)
@@ -24613,6 +24771,51 @@ mod preemption_tests {
             pool.backend_fits_for_claim(peak, "sp1", 0, 1),
             "held by a measurement: the proof preempts it"
         );
+    }
+
+    /// What a queued claim counts on getting back: a proof's reservation (it finishes), never a
+    /// measurement's charge (its cap, not memory it holds). Counted, each measurement that started
+    /// made the gate more permissive, and two SP1 jobs were claimed that nothing could run.
+    #[test]
+    fn a_measurements_charge_does_not_come_back_to_a_queued_claim() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let pool = empty_pool();
+        assert_eq!(pool.returning_host_memory(0, 0, 0), 0);
+        // A proof's reservation of 13 GiB: it finishes, and its memory comes back.
+        let _proof = pool
+            .memory_ledger
+            .try_reserve(13 * GIB, 0, u64::MAX, u64::MAX, 0)
+            .expect("an unbounded ledger takes it");
+        let reserved = pool.reserved_host_memory();
+        assert_eq!(pool.returning_host_memory(reserved, 0, 0), 13 * GIB);
+        // Two measurements charged 24 GiB each, holding nothing readable: nothing more comes back.
+        let _measures = pool
+            .memory_ledger
+            .try_reserve(48 * GIB, 0, u64::MAX, u64::MAX, 0)
+            .expect("an unbounded ledger takes it");
+        for i in 0..2 {
+            let (m, _flag) = fake_measure(24 * GIB);
+            pool.inflight_measures
+                .lock()
+                .unwrap()
+                .insert(format!("sp1:measure:{i}"), m);
+        }
+        let reserved = pool.reserved_host_memory();
+        assert_eq!(reserved, 61 * GIB);
+        assert_eq!(pool.returning_host_memory(reserved, 0, 0), 13 * GIB);
+        // The slot's own worker and idle prove workers still count.
+        assert_eq!(pool.returning_host_memory(reserved, 2 * GIB, 5 * GIB), 20 * GIB);
+    }
+
+    /// A measure-pool key names a measure worker; a prove slot's does not.
+    #[test]
+    fn measure_keys_name_measure_workers_only() {
+        let pool = empty_pool();
+        assert!(pool.measure_entry("sp1:measure:0").is_none(), "none registered");
+        assert!(pool.measure_entry("sp1:cuda:0").is_none());
+        assert!(pool.measure_entry("sp1:measure:x").is_none());
+        assert!(pool.idle_measure_holdings().is_empty());
+        assert_eq!(pool.measure_host_bytes("sp1:measure:0"), None);
     }
 
     /// A charge is a cap, not memory: only what a measurement really holds comes back to live headroom.
@@ -25059,6 +25262,35 @@ mod spill_and_cap_tests {
         assert!(!pool.risc0_card_short(key, 19));
     }
 
+    /// An Intel card under Windows is read to make room on it, never to refuse: a reading that would
+    /// refuse an SP1 or a risc0 proof on a CUDA card admits it there, with the reading handed back.
+    /// Elsewhere (the DRM reading under Linux) Intel cards keep their floors.
+    #[test]
+    fn a_windows_intel_card_is_read_to_make_room_but_never_refuses() {
+        let _env = Hermetic::new(&[]);
+        assert_eq!(reads_for_room_only("sp1:intel:0"), cfg!(windows));
+        assert_eq!(reads_for_room_only("risc0:intel:0"), cfg!(windows));
+        assert!(!reads_for_room_only("sp1:rocm:0"));
+        assert!(!reads_for_room_only("sp1:cuda:0"));
+        let full = card(TOTAL_MIB - RESERVED_MIB - 512, 0);
+        for (key, po2) in [("risc0:intel:0", Some(19)), ("sp1:intel:0", None)] {
+            let pool = pool(&[key]);
+            pool.test_set_cards(key, vec![Some(full.clone())]);
+            let r = pool.check_vram_budget(key, None, po2);
+            if cfg!(windows) {
+                let budget = r.expect("not refused").expect("a reading");
+                assert_eq!(budget.available, 512 * MIB, "{key}");
+            } else {
+                assert!(r.is_err(), "{key}: refused on its floor");
+            }
+        }
+        // The same reading refuses on a CUDA card.
+        let key = "sp1:cuda:0";
+        let pool = pool(&[key]);
+        pool.test_set_cards(key, vec![Some(full)]);
+        assert!(pool.check_vram_budget(key, None, None).is_err());
+    }
+
     /// A job's floor is its smallest size for the card, its fallback one below the card's own size;
     /// the card is marked short at its own size, which is what the claim side asks about
     /// (`risc0_card_short` drops a mark for another size), or it would go on claiming risc0 jobs it
@@ -25303,8 +25535,8 @@ mod spill_and_cap_tests {
         let budget = body(src, "    fn check_vram_budget(");
         let resized = at(budget, "self.resize_worker_if_vram_shrank(");
         assert!(budget[resized..].starts_with(
-            "self.resize_worker_if_vram_shrank(\n            key,\n            backend,\n            \
-             budget.available,\n            budget.growth_margin,"
+            "self.resize_worker_if_vram_shrank(\n                key,\n                backend,\n                \
+             budget.available,\n                budget.growth_margin,"
         ));
         at(
             budget,
@@ -26362,11 +26594,13 @@ mod learned_host_peak_tests {
         }
         let _forget = Forget(&pool);
         let held = vec![1u8; 128 * 1024 * 1024];
-        // RAM: the private working set, which the touched buffer is in; commit: at least that.
+        // RAM: the private working set, which the touched buffer is in; commit: at least the buffer.
+        // Not `commit >= now`: the two are read moments apart from a process whose other tests
+        // allocate and free in parallel, so the second can read lower than the first.
         let now = pool.current_host_bytes_for_slot("risc0:cuda:0").unwrap();
         assert!(now >= 128 * 1024 * 1024);
         let commit = pool.current_commit_bytes_for_slot("risc0:cuda:0").unwrap();
-        assert!(commit >= now);
+        assert!(commit >= 128 * 1024 * 1024);
         drop(held);
         assert_eq!(pool.current_host_bytes_for_slot("risc0:cuda:1"), None);
         assert_eq!(pool.current_commit_bytes_for_slot("risc0:cuda:1"), None);
