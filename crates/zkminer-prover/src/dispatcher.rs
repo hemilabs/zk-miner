@@ -23299,7 +23299,13 @@ mod tests {
                     want.as_ref(),
                     "{ram}"
                 );
-                assert_eq!(env.len(), usize::from(want.is_some()), "{ram}: {env:?}");
+                // An operator's opt-in to the R2 po2 table can add the allocator switch on a
+                // small budget; only the budget variable is this test's.
+                let others = env
+                    .keys()
+                    .filter(|k| k.as_str() != crate::metal_sizing::MALLOC_LARGE_CACHE_ENV)
+                    .count();
+                assert_eq!(others, usize::from(want.is_some()), "{ram}: {env:?}");
             });
         }
         let env = WorkerPool::gpu_env("risc0", "metal", Some("apple-gpu0"), Some(0));
@@ -27160,12 +27166,13 @@ mod sp1_metal_coexist_tests {
     /// (caps 2^28's only; a 16 GiB working set, no 2^28) and 36 and 64 GB Macs (nothing capped).
     const RAM_SIZES: [u64; 4] = [14 * GIB, 24 * GIB, 36 * GIB, 64 * GIB];
 
-    /// `pool_with`, its slots' GPU figure unset so that it follows the RAM (`hw.memsize` less
-    /// 8 GiB, `metal_vram_budget_bytes`), as discovery's does on a real Mac of that size.
+    /// `pool_with`, its slots' GPU figure set from the RAM as discovery sets it on a real Mac of
+    /// that size (`gpu_vram_bytes`: `hw.memsize` less 8 GiB, `metal_vram_budget_bytes`). Call it
+    /// inside `memory::with_mem_total`.
     fn pool_sized_by_ram(keys: &[&str]) -> WorkerPool {
         let mut pool = pool_with(keys);
         for entry in pool.workers.values_mut() {
-            entry.vram_bytes = None;
+            entry.vram_bytes = gpu_vram_bytes("metal", Some(0), None);
         }
         pool
     }
