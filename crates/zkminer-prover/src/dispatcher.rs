@@ -23265,10 +23265,43 @@ mod tests {
             crate::memory::mem_total_bytes().and_then(metal_vram_budget_bytes)
         );
         assert_eq!(gpu_vram_bytes("metal", None, Some("apple-gpu0")), None);
+        // From the host's RAM, at each size whatever this host has (an 8 GiB host: none).
+        for (ram, want) in [
+            (8 * gib, None),
+            (14 * gib, Some(6 * gib)),
+            (36 * gib, Some(28 * gib)),
+        ] {
+            crate::memory::with_mem_total(ram, || {
+                assert_eq!(
+                    gpu_vram_bytes("metal", Some(0), Some("apple-gpu0")),
+                    want,
+                    "{ram}"
+                );
+            });
+        }
     }
 
     #[test]
     fn gpu_env_metal() {
+        // The unified-memory budget at each size whatever this host has: RAM less 8 GiB, none on
+        // an 8 GiB host (which the worker reads as "unknown").
+        const GIB: u64 = 1 << 30;
+        for (ram, want) in [
+            (8 * GIB, None),
+            (14 * GIB, Some(6 * GIB)),
+            (36 * GIB, Some(28 * GIB)),
+        ] {
+            crate::memory::with_mem_total(ram, || {
+                let env = WorkerPool::gpu_env("risc0", "metal", Some("apple-gpu0"), Some(0));
+                let want = want.map(|b: u64| b.to_string());
+                assert_eq!(
+                    env.get(zkminer_prover_protocol::types::CUDA_VRAM_BYTES_ENV),
+                    want.as_ref(),
+                    "{ram}"
+                );
+                assert_eq!(env.len(), usize::from(want.is_some()), "{ram}: {env:?}");
+            });
+        }
         let env = WorkerPool::gpu_env("risc0", "metal", Some("apple-gpu0"), Some(0));
         // No device pin of any vendor: there is one GPU and Metal has no visibility variable.
         for k in env.keys() {
@@ -27039,6 +27072,22 @@ mod sp1_metal_coexist_tests {
         write(Level::Run(Setting::Pow28));
         run(&pool, key);
         assert!(path.exists(), "2^28 is kept");
+        // 2^27 is cleared where 2^28 fits this Mac's table: a working set of 24 GiB or more and
+        // 22 + 3 GiB of RAM (36 and 64 GiB; not 14 or 24), at each size whatever this host has.
+        for ram in RAM_SIZES {
+            crate::memory::with_mem_total(ram, || {
+                let mac = MacSizing::of(ram);
+                let fits = mac.ws >= 24 * GIB && 88 * Q + 3 * GIB <= ram;
+                if mac.clean {
+                    assert_eq!(fits, ram >= 36 * GIB, "{} GiB", ram / GIB);
+                }
+                let sized = pool_sized_by_ram(&[key, "risc0:metal:0"]);
+                assert_eq!(sized.sp1_metal_2p28_fits(key), fits, "{} GiB", ram / GIB);
+                write(Level::Run(Setting::Pow27));
+                run(&sized, key);
+                assert_eq!(!path.exists(), fits, "{} GiB", ram / GIB);
+            });
+        }
         write(Level::Run(Setting::Pow27));
         run(&pool, key);
         assert_eq!(!path.exists(), pool.sp1_metal_2p28_fits(key));
@@ -27308,36 +27357,42 @@ mod sp1_metal_coexist_tests {
     /// test figure below the default is kept; without an SP1 slot nothing changes.
     #[test]
     fn risc0_beside_sp1_is_charged_its_high_water_mark() {
+        // At each size whatever this host has: RISC Zero's 6 GiB default, the cap RAM less the
+        // reserve (11 GiB on the 14 GiB runner, above a 10 GiB high-water mark there too).
+        for ram in RAM_SIZES {
+            crate::memory::with_mem_total(ram, || {
+                let at = format!("{} GiB", ram / GIB);
+                let pool = pool_with(&["risc0:metal:0", "sp1:metal:0"]);
+                let default = pool.expected_host_peak("risc0");
+                assert_eq!(default, 6 * GIB, "{at}");
+                assert!(pool.risc0_metal_observed_floor().is_none(), "{at}");
+                pool.risc0_metal_high_water
+                    .store(default + 4 * GIB, Ordering::Release);
+                assert_eq!(pool.expected_host_peak("risc0"), default + 4 * GIB, "{at}");
+                pool.risc0_metal_high_water
+                    .store(default / 2, Ordering::Release);
+                assert_eq!(pool.expected_host_peak("risc0"), default, "{at}");
+                pool.risc0_metal_high_water
+                    .store(u64::MAX, Ordering::Release);
+                assert_eq!(pool.expected_host_peak("risc0"), ram - 3 * GIB, "{at}");
+                // A test's pinned figure below the default is kept.
+                pool.risc0_metal_high_water
+                    .store(default + 4 * GIB, Ordering::Release);
+                pool.expected_peaks
+                    .lock()
+                    .unwrap()
+                    .insert("risc0".into(), 64 << 20);
+                assert_eq!(pool.expected_host_peak("risc0"), 64 << 20, "{at}");
+                // No SP1 slot on the Apple GPU: the figure as before.
+                let alone = pool_with(&["risc0:metal:0"]);
+                alone
+                    .risc0_metal_high_water
+                    .store(default + 4 * GIB, Ordering::Release);
+                assert_eq!(alone.expected_host_peak("risc0"), default, "{at}");
+            });
+        }
         let pool = pool_with(&["risc0:metal:0", "sp1:metal:0"]);
-        let default = pool.expected_host_peak("risc0");
-        assert!(pool.risc0_metal_observed_floor().is_none());
-        pool.risc0_metal_high_water
-            .store(default + 4 * GIB, Ordering::Release);
-        assert_eq!(pool.expected_host_peak("risc0"), default + 4 * GIB);
-        pool.risc0_metal_high_water
-            .store(default / 2, Ordering::Release);
-        assert_eq!(pool.expected_host_peak("risc0"), default);
-        let total = crate::memory::mem_total_bytes().unwrap();
-        pool.risc0_metal_high_water
-            .store(u64::MAX, Ordering::Release);
-        assert_eq!(
-            pool.expected_host_peak("risc0"),
-            default.max(total - crate::memory::DEFAULT_HOST_RESERVE_BYTES)
-        );
-        // A test's pinned figure below the default is kept.
-        pool.risc0_metal_high_water
-            .store(default + 4 * GIB, Ordering::Release);
-        pool.expected_peaks
-            .lock()
-            .unwrap()
-            .insert("risc0".into(), 64 << 20);
-        assert_eq!(pool.expected_host_peak("risc0"), 64 << 20);
-        // No SP1 slot on the Apple GPU: the figure as before.
         let alone = pool_with(&["risc0:metal:0"]);
-        alone
-            .risc0_metal_high_water
-            .store(default + 4 * GIB, Ordering::Release);
-        assert_eq!(alone.expected_host_peak("risc0"), default);
         // Only a RISC Zero Metal slot's proof records it, and only beside SP1.
         assert!(pool.risc0_metal_peak_note("risc0:metal:0").is_some());
         assert!(pool.risc0_metal_peak_note("sp1:metal:0").is_none());
