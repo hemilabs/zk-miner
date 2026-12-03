@@ -24748,6 +24748,12 @@ mod preemption_tests {
         // Over the committed limit by a GiB: refused unless some of it can be given back.
         let held = total - peak - reserve + GIB;
         let pool = empty_pool();
+        // Nor if it is refused with nothing held: on Windows the claim's commit (RAM plus page
+        // file) is tested too, and a host with a small page file (a CI runner) refuses an SP1 claim
+        // on that alone, which no measurement's RAM can change.
+        if !pool.backend_fits_for_claim(peak, "sp1", 0, 1) {
+            return;
+        }
         let _charge = pool
             .memory_ledger
             .try_reserve(held, 0, u64::MAX, u64::MAX, 0)
@@ -26588,11 +26594,13 @@ mod learned_host_peak_tests {
         }
         let _forget = Forget(&pool);
         let held = vec![1u8; 128 * 1024 * 1024];
-        // RAM: the private working set, which the touched buffer is in; commit: at least that.
+        // RAM: the private working set, which the touched buffer is in; commit: at least the buffer.
+        // Not `commit >= now`: the two are read moments apart from a process whose other tests
+        // allocate and free in parallel, so the second can read lower than the first.
         let now = pool.current_host_bytes_for_slot("risc0:cuda:0").unwrap();
         assert!(now >= 128 * 1024 * 1024);
         let commit = pool.current_commit_bytes_for_slot("risc0:cuda:0").unwrap();
-        assert!(commit >= now);
+        assert!(commit >= 128 * 1024 * 1024);
         drop(held);
         assert_eq!(pool.current_host_bytes_for_slot("risc0:cuda:1"), None);
         assert_eq!(pool.current_commit_bytes_for_slot("risc0:cuda:1"), None);

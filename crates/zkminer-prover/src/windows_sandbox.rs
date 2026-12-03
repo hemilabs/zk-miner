@@ -2050,6 +2050,20 @@ mod tests {
         }
     }
 
+    /// Whether this test runs elevated (High integrity or above), and if so says it is skipping
+    /// `what`. An elevated administrator's `SeDebugPrivilege` opens any process and its
+    /// `SeTakeOwnershipPrivilege` / `SeRestorePrivilege` rewrite any file's security, so the refusals
+    /// these tests assert do not happen for it (the module's own documentation says so). GitHub's
+    /// Windows runners run elevated; a miner is not meant to.
+    fn skipped_when_elevated(what: &str) -> bool {
+        const SECURITY_MANDATORY_HIGH_RID: u32 = 0x3000;
+        let elevated = integrity_level() >= SECURITY_MANDATORY_HIGH_RID;
+        if elevated {
+            eprintln!("skipped: {what} cannot be refused to an elevated process");
+        }
+        elevated
+    }
+
     /// This process's integrity level (the RID of its label).
     fn integrity_level() -> u32 {
         const TOKEN_QUERY: u32 = 0x0008;
@@ -2170,6 +2184,9 @@ mod tests {
 
     #[test]
     fn a_locked_down_process_refuses_this_user() {
+        if skipped_when_elevated("opening a locked-down process") {
+            return;
+        }
         let (mut child, pid, main, new) = locked_down_child();
         let denied = Err(ERROR_ACCESS_DENIED);
         let checks = [
@@ -2362,6 +2379,9 @@ mod tests {
     /// as it was, and a Low worker then cannot read it.
     #[test]
     fn a_private_key_file_is_still_labelled_by_its_owner() {
+        if skipped_when_elevated("labelling a private key file") {
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("zkminer-key-label-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2409,6 +2429,9 @@ mod tests {
     /// rights taken away) is reported, with the remedy, and doctor finds it unlabelled.
     #[test]
     fn a_key_file_that_cannot_be_labelled_is_refused() {
+        if skipped_when_elevated("labelling a key file its owner cannot open") {
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("zkminer-key-nolabel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2814,6 +2837,9 @@ mod tests {
     /// and to end it, and no more.
     #[test]
     fn low_workers_cannot_open_each_other() {
+        if skipped_when_elevated("the miner's own access to a Low worker") {
+            return;
+        }
         let mut target = low_helper_child(
             "windows_sandbox::tests::low_waiting_helper",
             &[(HELPER, "wait".into())],
