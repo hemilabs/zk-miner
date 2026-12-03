@@ -67,7 +67,7 @@ must carry an equivalent fix, and then the variable names its sha.
 | `rzup` (risc0-build's toolchain lookup) | same rev, through risc0-build | (follows the rev) |
 | `risc0-circuit-recursion-zkrs`, `risc0-circuit-recursion-control-zkrs` | crates.io | `=4.1.0` (`Cargo.toml` `[patch."https://github.com/hemilabs/risc0"]`); `Cargo.lock` checksums `667665b4…6fb5d` and `bc7f8b26…f1667` |
 | sppark | `hemilabs/risc0-sppark` | rev `5f68eb3e…` (unchanged) |
-| SP1 crates | `hemilabs/sp1` | rev `02d758e20…` (hemilabs/sp1 `main`, the merge of #29; see `Cargo.toml`) |
+| SP1 crates | `hemilabs/sp1` | rev `9c3feb5e3…` (hemilabs/sp1 `main`, the merge of #30, the Metal port; before it `02d758e20…`, the merge of #29; see `Cargo.toml`) |
 | guest crates (`crates/zkminer-prover/guests/risc0/*`) | crates.io (`risc0-zkvm` 3.0.5) and the RustCrypto risc0 forks on GitHub | each guest's own `Cargo.lock` (unchanged) |
 
 **W12-REBASE:** `81ee699e3` is branch `rebase/metal-3.1` of the risc0 repository
@@ -255,10 +255,16 @@ beyond the risc0 build:
   CI does not need it: its `sp1-guests` job rebuilds the guests the same way in every run with SP1
   on, and the sp1 job takes them only when they match the pins (ZS7). For local builds the fixtures
   stay the copy of record.
-- **The SP1 source.** The pinned hemilabs/sp1 rev has no Metal backend, and its `sp1-cuda` cannot
-  start a server on Apple Silicon. `SP1_SRC=local` (the default when `SP1_DIR`, `../deps/sp1-metal`,
-  holds a checkout) patches the Metal fork's crates in with `cargo --config`, as `RISC0_SRC=local`
-  does. It swaps in a Cargo.lock without the 50 `hemilabs/sp1` source lines (what cargo writes for
+- **The SP1 source.** The pinned hemilabs/sp1 rev (`9c3feb5e3`, the merge of #30, since SP1-PIN) has
+  the Metal backend and `sp1-cuda`'s macOS server path. `SP1_SRC=git` builds the worker's SDK from it
+  through cargo's git source and the server in `SP1_DIR`, which must then be a checkout at that rev
+  (`scripts/ci/macos-sp1.sh source <dir>` fetches one, one commit deep, and prints the `SP1_DIR` and
+  `SP1_SRC` to export): this is how CI builds the kit, and the only build a release takes
+  (`sp1_src=git`). `SP1_SRC=local` (the default when `SP1_DIR`, `../deps/sp1-metal`, holds a checkout)
+  patches a checkout's crates in with `cargo --config`, as `RISC0_SRC=local` does; its HEAD must
+  contain the pinned rev (be it or a descendant), so the default `deps/sp1-metal`, on the pre-pin
+  branch `zkminer/metal`, is refused, not built (`SP1_ALLOW_UNPINNED=1` builds such a checkout anyway,
+  with a warning; the kit then says `sp1_src=local` and its `sp1_rev`). It swaps in a Cargo.lock without the 50 `hemilabs/sp1` source lines (what cargo writes for
   the path crates: the fork's graph equals the pin's for every crate this workspace builds), runs
   `--locked`, and moves the committed lock back. `SP1_LOCAL_LOCKED=0` is for a checkout whose graph
   differs. The server is built in `SP1_DIR` (its own workspace and lock) from the same checkout, so

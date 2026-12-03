@@ -65,7 +65,7 @@ Settings (environment):
 | `ZKMINER_VERSION` | `[workspace.package].version` | |
 | `ASSEMBLE_SKIP_BUILD=1` | | package `target/release` as it is (the checks still apply) |
 | `KIT_SP1` | `0` | `1` = the kit with SP1 on Metal (below, SP1 Metal port ZS6); `0` = the RISC Zero kit, byte for byte the README and file set of before (CI builds this one unless its SP1 setting is on: `docs/ci-macos.md`, ZS7) |
-| `SP1_DIR`, `SP1_SRC`, `SP1_TARGET_DIR`, `SP1_SERVER_TARGET_DIR`, `SP1_ALLOW_DIRTY` | as in `Makefile.mac` | with `KIT_SP1=1`: the SP1 tree and the two SP1 target dirs (`RELEASE-DEPS.md` "SP1 on Metal") |
+| `SP1_DIR`, `SP1_SRC`, `SP1_TARGET_DIR`, `SP1_SERVER_TARGET_DIR`, `SP1_ALLOW_DIRTY`, `SP1_ALLOW_UNPINNED` | as in `Makefile.mac` | with `KIT_SP1=1`: the SP1 tree and the two SP1 target dirs (`RELEASE-DEPS.md` "SP1 on Metal"). A local `SP1_DIR` must contain the commit `Cargo.toml` pins (SP1-PIN), so the default `../deps/sp1-metal` (pre-pin branch) is refused; build the pin as CI does with `SP1_SRC=git` and `SP1_DIR=<a checkout at the pin>` (`scripts/ci/macos-sp1.sh source <dir>`) |
 
 Wall time on the M5 Max (W10-DOC, `AOT_ARCHES=none`, risc0 through the local mirror, warm risc0 kernel
 cache): 69 s for the CLI and 194 s for the worker from an empty `target/`, then 71 s for
@@ -75,7 +75,8 @@ unpacked. A kit with an archive set adds the dump tests and 11 archives (113 s, 
 ### The kit with SP1 (`KIT_SP1=1`)
 
 ```sh
-KIT_SP1=1 AOT_ARCHES=none scripts/ci/assemble-macos.sh dist/macos   # needs Go and the SP1 fork (RELEASE-DEPS.md)
+eval "$(scripts/ci/macos-sp1.sh source ../scratch/sp1-pin)"            # a checkout of the pinned hemilabs/sp1 commit; SP1_SRC=git
+KIT_SP1=1 AOT_ARCHES=none scripts/ci/assemble-macos.sh dist/macos   # needs Go (RELEASE-DEPS.md)
 ```
 
 What `KIT_SP1=1` adds (SP1 Metal port ZS6, `docs/metal-port-notes/SP1-ZS6.md`):

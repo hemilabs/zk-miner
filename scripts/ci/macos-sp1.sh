@@ -10,9 +10,13 @@
 #   macos-sp1.sh source <dir> [<rev>]          fetch hemilabs/sp1 at <rev> (default: the commit
 #                                              Cargo.toml pins) into <dir>, one commit deep, and
 #                                              check it has the Metal backend; SP1_DIR, SP1_SRC
-#                                              (git for the pin, local for another commit) and
+#                                              (git for the pin, local for another commit),
 #                                              SP1_CARGO_LOCK (the SHA-256 of its Cargo.lock, for
-#                                              the job's cache key) go to GITHUB_ENV, or are
+#                                              the job's cache key) and, for another commit,
+#                                              SP1_ALLOW_UNPINNED=1 (Makefile.mac's local mode
+#                                              wants the pin in HEAD's history, which a
+#                                              one-commit-deep checkout cannot show; the kit
+#                                              says sp1_src=local) go to GITHUB_ENV, or are
 #                                              printed as export lines
 #   macos-sp1.sh build-worker                  Makefile.mac mac-build-sp1-worker
 #   macos-sp1.sh unit-tests                    the worker's unit tests (Makefile.mac mac-test-sp1,
@@ -136,7 +140,7 @@ case $cmd in
     head=$(git -C "$dir" rev-parse HEAD)
     [ "$head" = "$rev" ] || die "$dir is at $head after fetching $rev"
     [ -f "$dir/sp1-gpu/scripts/metal-env.sh" ] \
-      || die "hemilabs/sp1 $rev has no Metal backend (sp1-gpu/scripts/metal-env.sh)$([ "$mode" = git ] && echo ": it is the commit Cargo.toml pins, which predates zkminer/metal. Until the pin moves to a commit with the Metal port (pushed, C1 green, Cargo.toml bumped: an owner step), SP1 stays off here, or a manual run builds a pushed zkminer/metal commit with sp1_ref")"
+      || die "hemilabs/sp1 $rev has no Metal backend (sp1-gpu/scripts/metal-env.sh)$([ "$mode" = git ] && echo ": it is the commit Cargo.toml pins, which must be a commit with the Metal port (hemilabs/sp1 #30 or later)")"
     [ -f "$dir/crates/sdk/Cargo.toml" ] && [ -f "$dir/SP1_CIRCUIT_VERSION" ] \
       || die "$dir is not an SP1 tree (no crates/sdk/Cargo.toml or SP1_CIRCUIT_VERSION)"
     if [ "$mode" = local ]; then
@@ -145,10 +149,11 @@ case $cmd in
     echo "macos-sp1: hemilabs/sp1 $rev ($mode; Cargo.toml pins $p) in $dir, $(du -sh "$dir" | cut -f1), circuit $(tr -d ' \n' < "$dir/SP1_CIRCUIT_VERSION")"
     [ -f "$dir/Cargo.lock" ] || die "$dir has no Cargo.lock"
     lock=$(shasum -a 256 "$dir/Cargo.lock" | cut -d' ' -f1)
+    unpinned=0; [ "$mode" = git ] || unpinned=1
     if [ -n "${GITHUB_ENV:-}" ]; then
-      printf '%s\n' "SP1_DIR=$dir" "SP1_SRC=$mode" "SP1_CARGO_LOCK=$lock" >> "$GITHUB_ENV"
+      printf '%s\n' "SP1_DIR=$dir" "SP1_SRC=$mode" "SP1_CARGO_LOCK=$lock" "SP1_ALLOW_UNPINNED=$unpinned" >> "$GITHUB_ENV"
     else
-      printf 'export SP1_DIR=%q SP1_SRC=%s SP1_CARGO_LOCK=%s\n' "$dir" "$mode" "$lock"
+      printf 'export SP1_DIR=%q SP1_SRC=%s SP1_CARGO_LOCK=%s SP1_ALLOW_UNPINNED=%s\n' "$dir" "$mode" "$lock" "$unpinned"
     fi
     ;;
 

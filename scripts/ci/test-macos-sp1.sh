@@ -7,10 +7,11 @@
 # check: on and off pass and print the setting; an empty or other setting fails; an sp1_ref must
 # be 40 hex digits, needs SP1 on, and is refused on a tag.
 # source, against a scratch git repository served by file:// (SP1_GIT_URL) whose first commit has
-# no Metal backend and stands in for the pinned commit (MACOS_SP1_PIN): the pin is refused with the
-# owner-step message and nothing is written to GITHUB_ENV; a later commit with the Metal backend is
-# fetched one commit deep, SP1_SRC=local and SP1_DIR go to GITHUB_ENV, HEAD is that commit; the same
-# commit as the pin gives SP1_SRC=git; a commit the repository does not have, a short commit and a
+# no Metal backend and stands in for the pinned commit (MACOS_SP1_PIN): the pin is refused (it must
+# be a commit with the Metal port) and nothing is written to GITHUB_ENV; a later commit with the
+# Metal backend is fetched one commit deep, SP1_SRC=local, SP1_DIR and SP1_ALLOW_UNPINNED=1 go to
+# GITHUB_ENV, HEAD is that commit; the same commit as the pin gives SP1_SRC=git and
+# SP1_ALLOW_UNPINNED=0; a commit the repository does not have, a short commit and a
 # commit that is no SP1 tree are refused; SP1_CARGO_LOCK is the SHA-256 of the tree's Cargo.lock,
 # and a tree without one is refused.
 # build-server, with stand-ins for rustup, rustc and make on PATH: make runs with RUSTUP_TOOLCHAIN set
@@ -63,15 +64,17 @@ g checkout -q "$pin"   # the served repository's HEAD is elsewhere: the fetch is
 export SP1_GIT_URL=file://$r
 env_file=$T/github_env
 src() { : > "$env_file"; GITHUB_ENV=$env_file MACOS_SP1_PIN=${PIN:-$pin} expect "$@"; }
-src "the pin without the Metal backend is refused" 1 'has no Metal backend .*it is the commit Cargo.toml pins.*owner step' source "$T/co" ""
+src "the pin without the Metal backend is refused" 1 'has no Metal backend .*it is the commit Cargo.toml pins, which must be a commit with the Metal port' source "$T/co" ""
 [ ! -s "$env_file" ] && ok "  and nothing goes to GITHUB_ENV" || no "  GITHUB_ENV: $(cat "$env_file")"
 src "a later commit with the Metal backend: local" 0 "hemilabs/sp1 $metal \\(local; Cargo.toml pins $pin\\)" source "$T/co" "$metal"
 grep -qx "SP1_DIR=$T/co" "$env_file" && grep -qx 'SP1_SRC=local' "$env_file" && ok "  SP1_DIR and SP1_SRC=local in GITHUB_ENV" || no "  GITHUB_ENV: $(cat "$env_file")"
+grep -qx 'SP1_ALLOW_UNPINNED=1' "$env_file" && ok "  SP1_ALLOW_UNPINNED=1 in GITHUB_ENV (another commit than the pin)" || no "  GITHUB_ENV: $(cat "$env_file")"
 grep -qx "SP1_CARGO_LOCK=$lock" "$env_file" && ok "  SP1_CARGO_LOCK (the SHA-256 of its Cargo.lock) in GITHUB_ENV" || no "  GITHUB_ENV: $(cat "$env_file")"
 [ "$(git -C "$T/co" rev-parse HEAD)" = "$metal" ] && [ "$(git -C "$T/co" rev-list --count HEAD)" = 1 ] && ok "  HEAD is that commit, one commit deep" || no "  HEAD $(git -C "$T/co" rev-parse HEAD)"
 grep -q 'sp1_src=local, and a release refuses it' "$T/out" && ok "  warns that a release refuses it" || no "  no warning"
 PIN=$metal src "the pin with the Metal backend: git" 0 "hemilabs/sp1 $metal \\(git;" source "$T/co" ""
 grep -qx 'SP1_SRC=git' "$env_file" && ok "  SP1_SRC=git in GITHUB_ENV" || no "  GITHUB_ENV: $(cat "$env_file")"
+grep -qx 'SP1_ALLOW_UNPINNED=0' "$env_file" && ok "  SP1_ALLOW_UNPINNED=0 in GITHUB_ENV (the pin)" || no "  GITHUB_ENV: $(cat "$env_file")"
 src "a commit the repository does not have is refused" 1 'cannot fetch' source "$T/co" "$full"
 src "a short commit is refused" 1 'must be 40 hex digits' source "$T/co" "${metal:0:9}"
 src "a commit that is no SP1 tree is refused" 1 'is not an SP1 tree' source "$T/co" "$nosdk"

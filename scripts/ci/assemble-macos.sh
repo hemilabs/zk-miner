@@ -73,8 +73,11 @@
 #                        KS1A, KS1B): the worker must carry the switch.
 #                        Makefile.mac reads SP1_SRC (auto: local when SP1_DIR holds a checkout),
 #                        SP1_DIR (default <repo>/../deps/sp1-metal), SP1_TARGET_DIR,
-#                        SP1_SERVER_TARGET_DIR and SP1_ALLOW_DIRTY from the environment; they also
-#                        tell this script where the binaries are. The kit's minimum macOS reaches
+#                        SP1_SERVER_TARGET_DIR, SP1_ALLOW_DIRTY and SP1_ALLOW_UNPINNED from the
+#                        environment; they also tell this script where the binaries are. A local
+#                        SP1_DIR must contain the commit Cargo.toml pins (Makefile.mac refuses the
+#                        default deps/sp1-metal, on the pre-pin branch, SP1-PIN); CI builds the pin
+#                        itself, SP1_SRC=git with SP1_DIR from `macos-sp1.sh source <dir>`. The kit's minimum macOS reaches
 #                        the SP1 builds as ZKMINER_MACOS_MIN.
 # - ZKMINER_VERSION      default [workspace.package].version of Cargo.toml
 # - ASSEMBLE_SKIP_BUILD=1  package target/release as it is (it must have been built by this script's

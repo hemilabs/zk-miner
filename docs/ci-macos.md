@@ -133,13 +133,13 @@ SP1 only while the variable says `on`. A pull request from a fork never runs eit
 too (`sp1` needs `build`, so it is skipped with it).
 
 **Which SP1.** By default the hemilabs/sp1 commit `Cargo.toml` pins (`SP1_SRC=git`: the worker's SDK
-from cargo's git source, the server from a one-commit-deep checkout of the same commit). Until that
-pin is moved to a commit with the Metal port, the sp1 job fails at "hemilabs/sp1" with a message
-saying so: the pinned commit has no `sp1-gpu/scripts/metal-env.sh`. Moving it is an owner step (push
-`zkminer/metal`, C1 green, bump `Cargo.toml`). A manual run can build another pushed commit with
-`sp1_ref` (40 hex digits; `SP1_SRC=local`: both binaries from that checkout through Makefile.mac's
-`--config` patches). Such a kit says `sp1_src=local`, and a release refuses it. A tag refuses
-`sp1_ref`.
+from cargo's git source, the server from a one-commit-deep checkout of the same commit). Since SP1-PIN
+that is `9c3feb5e3`, the merge of hemilabs/sp1 #30 (the Metal port); a pin without
+`sp1-gpu/scripts/metal-env.sh` fails the sp1 job at "hemilabs/sp1". A manual run can build another
+pushed commit with `sp1_ref` (40 hex digits; `SP1_SRC=local`: both binaries from that checkout
+through Makefile.mac's `--config` patches, with `SP1_ALLOW_UNPINNED=1`, since a one-commit-deep
+checkout cannot show that it contains the pin). Such a kit says `sp1_src=local`, and a release
+refuses it. A tag refuses `sp1_ref`.
 
 **`sp1-guests`** (ubuntu-latest) builds the seven guest ELFs with Succinct's `sp1up` 6.0.1, the same
 steps as `build-windows.yml`'s `sp1-guests` job (`test-workflow-expressions.py` compares the two jobs'
