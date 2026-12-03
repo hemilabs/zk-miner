@@ -53,10 +53,12 @@ jobs:
     timeout-minutes: 45
     env:
       ZKMINER_CI_STRICT: "1"
-      # GitHub-hosted runners receive no ICMP time exceeded from their routers (measured on
-      # PR #45: every TTL-limited probe times out), so the near-hop rule cannot find anything far
-      # there; tests that need one say "[time-exceeded]" and are allowed to skip. The rule itself
-      # is covered by the unit tests; a real-network run needs a host whose routers answer.
+      # Many GitHub-hosted runners receive no ICMP time exceeded from their routers (measured on
+      # PR #45: every TTL-limited probe times out; some runner VMs do get them), so the near-hop
+      # rule cannot find anything far there; tests that need one say "[time-exceeded]" and are
+      # allowed to skip, only when every probe went unanswered (nearhop::only_silence, through
+      # tests/real_host.rs). The rule itself is covered by the unit tests; a real-network run
+      # needs a host whose routers answer.
       ZKMINER_CI_ALLOW_SKIP: "ipv6,time-exceeded"
     steps:
       - name: "Checkout repository"
@@ -93,10 +95,12 @@ jobs:
     timeout-minutes: 60
     env:
       ZKMINER_CI_STRICT: "1"
-      # GitHub-hosted runners receive no ICMP time exceeded from their routers (measured on
-      # PR #45: every TTL-limited probe times out), so the near-hop rule cannot find anything far
-      # there; tests that need one say "[time-exceeded]" and are allowed to skip. The rule itself
-      # is covered by the unit tests; a real-network run needs a host whose routers answer.
+      # Many GitHub-hosted runners receive no ICMP time exceeded from their routers (measured on
+      # PR #45: every TTL-limited probe times out; some runner VMs do get them), so the near-hop
+      # rule cannot find anything far there; tests that need one say "[time-exceeded]" and are
+      # allowed to skip, only when every probe went unanswered (nearhop::only_silence, through
+      # zkminer-chain's no_time_exceeded_here). The rule itself is covered by the unit tests; a
+      # real-network run needs a host whose routers answer.
       ZKMINER_CI_ALLOW_SKIP: "ipv6,time-exceeded"
     steps:
       - name: "Checkout repository"

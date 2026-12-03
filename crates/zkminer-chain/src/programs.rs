@@ -1388,6 +1388,21 @@ mod fetch_tests {
         if !err.contains("no router past") || !err.contains("silence is not taken as far") {
             return false;
         }
+        // Only silence: every near-hop refusal in the text has probes that all went unanswered
+        // (zkminer_netguard::nearhop::only_silence), and the text holds no other near-hop
+        // refusal (one per "could not tell how near") and no address judged near ("on its own
+        // network"), so a false-near regression or a misread time exceeded still fails.
+        let marker = "silence is not taken as far (";
+        let parts: Vec<&str> = err.split(marker).collect();
+        let silent = parts[1..]
+            .iter()
+            .all(|counts| zkminer_netguard::nearhop::only_silence(&format!("{marker}{counts}")));
+        if !silent
+            || err.matches("could not tell how near").count() != parts.len() - 1
+            || err.contains("on its own network")
+        {
+            return false;
+        }
         let strict = std::env::var("ZKMINER_CI_STRICT").ok().as_deref() == Some("1");
         let allowed = std::env::var("ZKMINER_CI_ALLOW_SKIP")
             .unwrap_or_default()
@@ -1400,6 +1415,46 @@ mod fetch_tests {
         }
         eprintln!("SKIPPED: [time-exceeded] no router's time exceeded reaches this host: {err}");
         true
+    }
+
+    /// The skip takes a refusal whose probes all went unanswered, and no other: not a misread
+    /// time exceeded, and not a name one of whose addresses was judged near.
+    #[test]
+    fn only_silent_refusals_skip_the_real_download_tests() {
+        use zkminer_netguard::nearhop::{rule, Obs, ProbeOutcome, Verdict};
+        use zkminer_netguard::Denied;
+        let addr: std::net::SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let o = |ttl, outcome| Obs {
+            ttl,
+            outcome,
+            local: None,
+        };
+        let refusal = |obs: &[Obs]| match rule(addr.ip(), 2, obs) {
+            Verdict::NoEvidence(why) => Denied::NearCheckFailed { addr, hops: 2, why },
+            v => panic!("{v:?}"),
+        };
+        let quiet = refusal(&[o(2, ProbeOutcome::TimedOut), o(3, ProbeOutcome::TimedOut)]);
+        let misread = refusal(&[
+            o(2, ProbeOutcome::TimedOut),
+            o(3, ProbeOutcome::Unreachable),
+        ]);
+        let near = Denied::NearHop {
+            addr,
+            hops: 2,
+            what: "it answered a probe of 1 hop".into(),
+        };
+        let name = |refused: Vec<Denied>| {
+            Denied::NoAdmittedAddress {
+                host: "example.org".into(),
+                refused,
+            }
+            .to_string()
+        };
+        assert!(no_time_exceeded_here(&quiet.to_string()));
+        assert!(no_time_exceeded_here(&name(vec![quiet.clone(), quiet.clone()])));
+        assert!(!no_time_exceeded_here(&misread.to_string()));
+        assert!(!no_time_exceeded_here(&name(vec![quiet.clone(), near])));
+        assert!(!no_time_exceeded_here(&name(vec![quiet, misread])));
     }
 
     /// A lookup that answers from a table.

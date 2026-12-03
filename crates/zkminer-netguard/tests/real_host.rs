@@ -11,9 +11,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use zkminer_netguard::nearhop::{decide, Verdict};
+use zkminer_netguard::nearhop::{self, decide, rule, Obs, ProbeOutcome, Verdict};
 use zkminer_netguard::{
-    guarded_client, Denied, DohLookup, GuardedResolver, Lookup, NetMode, NetPolicy, TtlProbe,
+    guarded_client, Denied, DohLookup, FetchError, GuardedResolver, Lookup, NetMode, NetPolicy,
+    TtlProbe,
 };
 
 #[tokio::test]
@@ -78,7 +79,7 @@ async fn ordinary_public_hosts_are_admitted_on_this_host() {
         .await
         .unwrap();
         if let Err(e) = &vetted {
-            if no_time_exceeded(&e.to_string()) {
+            if silent_refusal(e) {
                 skipped(format!("[time-exceeded] {name}: {first}: {e}"));
                 continue;
             }
@@ -106,6 +107,12 @@ async fn ordinary_public_hosts_are_admitted_on_this_host() {
             r.is_err(),
             "fetched with a near-hop check that finds nothing far"
         );
+    } else if let Err(FetchError::Denied(d)) = &r {
+        // A host whose routers send no time exceeded (some of GitHub's hosted runners): the
+        // guard can show no address far, so it refuses the fetch, as it should. Any other
+        // refusal fails.
+        assert!(silent_refusal(d), "a guarded GET of github.com: {d}");
+        skipped(format!("[time-exceeded] GET https://github.com/: {d}"));
     } else {
         let r = r.expect("a guarded GET of github.com");
         eprintln!("GET https://github.com/ -> {}", r.status());
@@ -199,8 +206,8 @@ fn public_hosts_are_far_and_reachable() {
                 assert!(e.ttl >= 2 && e.from != addr.ip(), "{e:?}");
                 assert!(e.local.is_some_and(|l| l.port() != 0), "{e:?}");
             }
-            // A host whose routers send no time exceeded (GitHub's hosted runners): nothing can
-            // be shown far here, so this cannot check what it is for.
+            // A host whose routers send no time exceeded (some of GitHub's hosted runners):
+            // nothing can be shown far here, so this cannot check what it is for.
             Verdict::NoEvidence(seen) if no_time_exceeded(&seen) => {
                 skipped(format!(
                     "[time-exceeded] {addr}: no router's time exceeded reaches this host: {seen}"
@@ -217,10 +224,29 @@ fn public_hosts_are_far_and_reachable() {
             .map(|a| a.parse::<SocketAddr>().unwrap())
             .find(|a| policy.admit(a.ip()).is_ok())
             .expect("a public anycast address the floor admits");
-        assert_eq!(policy.vet_connection(addr), Ok(()), "{addr}");
+        // As above: with no time exceeded reaching this host, nothing can be vetted far, so
+        // neither these checks nor the pinning below can run (`vet_path` vets only a far path;
+        // the pinning itself is unit-tested with a staged probe in `client.rs`). Each call
+        // decides afresh, so either can meet the silence.
+        let vetted = policy.vet_connection(addr);
+        if let Err(e) = &vetted {
+            if silent_refusal(e) {
+                skipped(format!("[time-exceeded] {addr} through the policy: {e}"));
+                return;
+            }
+        }
+        assert_eq!(vetted, Ok(()), "{addr}");
         // The path vetted is pinned to the probes' source address and its interface (Windows:
         // the source address only, no interface pin).
-        let v = policy.vet_path(addr, addr).expect("vetted");
+        let v = match policy.vet_path(addr, addr) {
+            Err(e) if silent_refusal(&e) => {
+                skipped(format!(
+                    "[time-exceeded] {addr}'s path through the policy: {e}"
+                ));
+                return;
+            }
+            r => r.expect("vetted"),
+        };
         assert!(v.source.is_some(), "{v:?}");
         assert!(cfg!(windows) || v.interface.is_some(), "{v:?}");
         let sock = v.socket().expect("the pinned socket");
@@ -246,17 +272,78 @@ fn a_near_target_is_near() {
     assert!(!matches!(got, Verdict::Far(_)), "{got:?}");
 }
 
+/// Whether the near-hop probes saw only silence (every probe unanswered), which is what a host
+/// whose routers send no ICMP time exceeded gives ([`nearhop::only_silence`]).
+fn no_time_exceeded(seen: &str) -> bool {
+    nearhop::only_silence(seen)
+}
+
+/// Whether the guard refused only for want of a time exceeded: a near-hop refusal whose probes saw
+/// only silence ([`no_time_exceeded`]), or a name every one of whose addresses was refused so. A
+/// name refused for any other reason as well (an address judged near, say) is not.
+fn silent_refusal(d: &Denied) -> bool {
+    match d {
+        Denied::NearCheckFailed { why, .. } => no_time_exceeded(why),
+        Denied::NoAdmittedAddress { refused, .. } => {
+            !refused.is_empty() && refused.iter().all(silent_refusal)
+        }
+        _ => false,
+    }
+}
+
+/// A refusal counts as silent only when its reason is `rule`'s own all-unanswered one, and a name
+/// only when every one of its addresses was refused so (an address judged near is never hidden).
+#[test]
+fn only_silent_refusals_are_skipped() {
+    let addr: SocketAddr = "1.1.1.1:443".parse().unwrap();
+    let why = |obs: &[Obs]| match rule(addr.ip(), 2, obs) {
+        Verdict::NoEvidence(w) => w,
+        v => panic!("{v:?}"),
+    };
+    let o = |ttl, outcome| Obs {
+        ttl,
+        outcome,
+        local: None,
+    };
+    let quiet_obs: Vec<Obs> = (0..6)
+        .map(|i| o(2 + i % 3, ProbeOutcome::TimedOut))
+        .collect();
+    let quiet = Denied::NearCheckFailed {
+        addr,
+        hops: 2,
+        why: why(&quiet_obs),
+    };
+    let unreachable = Denied::NearCheckFailed {
+        addr,
+        hops: 2,
+        why: why(&[
+            o(2, ProbeOutcome::TimedOut),
+            o(3, ProbeOutcome::Unreachable),
+        ]),
+    };
+    let near = Denied::NearHop {
+        addr,
+        hops: 2,
+        what: "it answered a probe of 1 hop".into(),
+    };
+    let name = |refused: Vec<Denied>| Denied::NoAdmittedAddress {
+        host: "h".into(),
+        refused,
+    };
+    assert!(silent_refusal(&quiet));
+    assert!(!silent_refusal(&unreachable));
+    assert!(!silent_refusal(&near));
+    assert!(silent_refusal(&name(vec![quiet.clone(), quiet.clone()])));
+    assert!(!silent_refusal(&name(vec![quiet.clone(), near])));
+    assert!(!silent_refusal(&name(vec![quiet, unreachable])));
+    assert!(!silent_refusal(&name(Vec::new())));
+}
+
 /// Tests: a test that cannot check what it is for on this host (no route of a family, no network,
 /// a missing tool) says so and passes; under `ZKMINER_CI_STRICT=1` (a CI host that must run every
 /// test: review round 3, cross-2) it fails instead, unless `why` starts with a token in brackets
 /// (`"[ipv6] …"`) that `ZKMINER_CI_ALLOW_SKIP` (comma-separated tokens) names exactly (review
 /// round 4, cross-7).
-/// Whether the probes saw only silence past the hop limit, which is what a host whose routers send
-/// no ICMP time exceeded gives (the refusal names it "no router past ... silence is not taken as far").
-fn no_time_exceeded(seen: &str) -> bool {
-    seen.contains("silence is not taken as far")
-}
-
 fn skipped(why: impl std::fmt::Display) {
     let why = why.to_string();
     if std::env::var("ZKMINER_CI_STRICT").is_ok_and(|v| v == "1") {
