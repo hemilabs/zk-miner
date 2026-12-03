@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use zkminer_netguard::nearhop::{decide, Verdict};
+use zkminer_netguard::nearhop::{self, decide, rule, Obs, ProbeOutcome, Verdict};
 use zkminer_netguard::{
     guarded_client, Denied, DohLookup, FetchError, GuardedResolver, Lookup, NetMode, NetPolicy,
     TtlProbe,
@@ -272,24 +272,10 @@ fn a_near_target_is_near() {
     assert!(!matches!(got, Verdict::Far(_)), "{got:?}");
 }
 
-/// Whether the near-hop probes saw only silence past the hop limit, which is what a host whose
-/// routers send no ICMP time exceeded gives: the refusal says "silence is not taken as far" and
-/// every probe went unanswered ("(N probes: no answer N, answered beyond the limit 0, other ICMP
-/// 0, unreachable 0)", `nearhop::summary`). Other ICMP, an unreachable or an answer past the limit
-/// is not silence (a time exceeded the error-queue read misreads shows up that way) and fails.
+/// Whether the near-hop probes saw only silence (every probe unanswered), which is what a host
+/// whose routers send no ICMP time exceeded gives ([`nearhop::only_silence`]).
 fn no_time_exceeded(seen: &str) -> bool {
-    let Some((_, counts)) = seen.split_once("silence is not taken as far (") else {
-        return false;
-    };
-    let Some((total, rest)) = counts.split_once(" probes: no answer ") else {
-        return false;
-    };
-    let Some((unanswered, rest)) = rest.split_once(',') else {
-        return false;
-    };
-    total.parse::<usize>().is_ok_and(|n| n > 0)
-        && unanswered == total
-        && rest.starts_with(" answered beyond the limit 0, other ICMP 0, unreachable 0)")
+    nearhop::only_silence(seen)
 }
 
 /// Whether the guard refused only for want of a time exceeded: a near-hop refusal whose probes saw
@@ -305,59 +291,52 @@ fn silent_refusal(d: &Denied) -> bool {
     }
 }
 
-/// The silence matcher takes the all-unanswered count `nearhop` writes and nothing else, so a
-/// misread time exceeded (other ICMP), an unreachable or an answer past the limit still fails.
+/// A refusal counts as silent only when its reason is `rule`'s own all-unanswered one, and a name
+/// only when every one of its addresses was refused so (an address judged near is never hidden).
 #[test]
-fn only_silence_counts_as_no_time_exceeded() {
-    let why = |counts: &str| {
-        format!(
-            "no router past 2 hops said a probe ran out of hops (a time exceeded), and silence is \
-             not taken as far ({counts})"
-        )
-    };
-    let silent =
-        why("6 probes: no answer 6, answered beyond the limit 0, other ICMP 0, unreachable 0");
-    assert!(no_time_exceeded(&silent));
-    for counts in [
-        "6 probes: no answer 0, answered beyond the limit 0, other ICMP 6, unreachable 0",
-        "6 probes: no answer 5, answered beyond the limit 0, other ICMP 0, unreachable 1",
-        "6 probes: no answer 4, answered beyond the limit 2, other ICMP 0, unreachable 0",
-        "6 probes: no answer 5, answered beyond the limit 0, other ICMP 0, unreachable 0",
-        "0 probes: no answer 0, answered beyond the limit 0, other ICMP 0, unreachable 0",
-    ] {
-        assert!(!no_time_exceeded(&why(counts)), "{counts}");
-    }
-    assert!(!no_time_exceeded(
-        "a probe failed: Network is unreachable (os error 101)"
-    ));
+fn only_silent_refusals_are_skipped() {
     let addr: SocketAddr = "1.1.1.1:443".parse().unwrap();
+    let why = |obs: &[Obs]| match rule(addr.ip(), 2, obs) {
+        Verdict::NoEvidence(w) => w,
+        v => panic!("{v:?}"),
+    };
+    let o = |ttl, outcome| Obs {
+        ttl,
+        outcome,
+        local: None,
+    };
+    let quiet_obs: Vec<Obs> = (0..6)
+        .map(|i| o(2 + i % 3, ProbeOutcome::TimedOut))
+        .collect();
     let quiet = Denied::NearCheckFailed {
         addr,
         hops: 2,
-        why: silent.clone(),
+        why: why(&quiet_obs),
+    };
+    let unreachable = Denied::NearCheckFailed {
+        addr,
+        hops: 2,
+        why: why(&[
+            o(2, ProbeOutcome::TimedOut),
+            o(3, ProbeOutcome::Unreachable),
+        ]),
     };
     let near = Denied::NearHop {
         addr,
         hops: 2,
-        what: "it answered within 2 hops".into(),
+        what: "it answered a probe of 1 hop".into(),
+    };
+    let name = |refused: Vec<Denied>| Denied::NoAdmittedAddress {
+        host: "h".into(),
+        refused,
     };
     assert!(silent_refusal(&quiet));
+    assert!(!silent_refusal(&unreachable));
     assert!(!silent_refusal(&near));
-    let all_quiet = Denied::NoAdmittedAddress {
-        host: "h".into(),
-        refused: vec![quiet.clone(), quiet.clone()],
-    };
-    let one_near = Denied::NoAdmittedAddress {
-        host: "h".into(),
-        refused: vec![quiet, near],
-    };
-    let none = Denied::NoAdmittedAddress {
-        host: "h".into(),
-        refused: Vec::new(),
-    };
-    assert!(silent_refusal(&all_quiet));
-    assert!(!silent_refusal(&one_near));
-    assert!(!silent_refusal(&none));
+    assert!(silent_refusal(&name(vec![quiet.clone(), quiet.clone()])));
+    assert!(!silent_refusal(&name(vec![quiet.clone(), near])));
+    assert!(!silent_refusal(&name(vec![quiet, unreachable])));
+    assert!(!silent_refusal(&name(Vec::new())));
 }
 
 /// Tests: a test that cannot check what it is for on this host (no route of a family, no network,

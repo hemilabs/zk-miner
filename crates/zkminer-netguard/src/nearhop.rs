@@ -285,7 +285,7 @@ pub fn rule(dst: IpAddr, hops: u8, obs: &[Obs]) -> Verdict {
             }
             Verdict::NoEvidence(format!(
                 "no router past {hops} hops said a probe ran out of hops (a time exceeded), and \
-                 silence is not taken as far ({})",
+                 {SILENCE}{})",
                 summary(obs)
             ))
         }
@@ -303,6 +303,30 @@ fn summary(obs: &[Obs]) -> String {
         n(&|s| matches!(s, ProbeOutcome::Icmp { .. })),
         n(&|s| *s == ProbeOutcome::Unreachable),
     )
+}
+
+/// The text [`rule`] puts before its probe counts when no router said a probe ran out of hops.
+const SILENCE: &str = "silence is not taken as far (";
+
+/// Whether a [`Verdict::NoEvidence`] reason (or a refusal's text that carries one, as
+/// [`crate::Denied::NearCheckFailed`] does) says the probes saw only silence: every probe went
+/// unanswered, which is what a host whose routers send no ICMP time exceeded gives (as many
+/// hosted CI runners do). Other ICMP, an unreachable or an answer past the limit is not silence:
+/// a time exceeded that the error-queue read misreads shows up so. For tests and callers that
+/// skip a check such a host cannot make; [`rule`]'s wording and this stay together.
+pub fn only_silence(why: &str) -> bool {
+    let Some((_, counts)) = why.split_once(SILENCE) else {
+        return false;
+    };
+    let Some((total, rest)) = counts.split_once(" probes: no answer ") else {
+        return false;
+    };
+    let Some((unanswered, rest)) = rest.split_once(',') else {
+        return false;
+    };
+    total.parse::<usize>().is_ok_and(|n| n > 0)
+        && unanswered == total
+        && rest.starts_with(" answered beyond the limit 0, other ICMP 0, unreachable 0)")
 }
 
 /// Sends the probes ([`TtlProbe`] for real; a fake in tests, where a loopback server stands in for
@@ -2131,6 +2155,28 @@ mod tests {
 
     fn icmp(ttl: u8, kind: u8, code: u8, from: IpAddr) -> Obs {
         o(ttl, ProbeOutcome::Icmp { kind, code, from })
+    }
+
+    /// `only_silence` reads what `rule` writes: all probes unanswered, and nothing else.
+    #[test]
+    fn only_silence_reads_rules_own_reason() {
+        let why = |obs: &[Obs]| match rule(D4, 2, obs) {
+            Verdict::NoEvidence(w) => w,
+            v => panic!("{v:?}"),
+        };
+        let quiet: Vec<Obs> = (0..6).map(|i| o(2 + i % 3, ProbeOutcome::TimedOut)).collect();
+        assert!(only_silence(&why(&quiet)), "{}", why(&quiet));
+        assert!(only_silence(&why(&quiet[..3])));
+        for mixed in [
+            vec![o(2, ProbeOutcome::TimedOut), o(3, ProbeOutcome::Unreachable)],
+            vec![o(2, ProbeOutcome::TimedOut), o(3, ProbeOutcome::Connected)],
+            vec![o(2, ProbeOutcome::TimedOut), icmp(3, 3, 3, R4)],
+            vec![o(2, ProbeOutcome::TimedOut), o(3, ProbeOutcome::Echoed)],
+            Vec::new(),
+        ] {
+            assert!(!only_silence(&why(&mixed)), "{}", why(&mixed));
+        }
+        assert!(!only_silence("a probe failed: Network is unreachable (os error 101)"));
     }
 
     fn te(ttl: u8) -> Obs {
