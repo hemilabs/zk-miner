@@ -2214,6 +2214,15 @@ fn slot_gpu_tag(key: &str) -> &str {
     key.split(':').nth(1).unwrap_or("")
 }
 
+/// Whether `key`'s card is read only to make room on it (`check_vram_budget`): an Intel card under
+/// Windows (`read_windows_card_occupancy`). Every idle sibling of ours there holding
+/// `MIN_EVICTABLE_HOLDING` is recycled before a proof, as for a need nothing measured; nothing is
+/// refused against a floor, and no worker is re-sized, because no table measures what an Intel
+/// server needs against Windows' counters.
+fn reads_for_room_only(key: &str) -> bool {
+    cfg!(windows) && slot_gpu_tag(key) == "intel"
+}
+
 /// The physical-GPU identity of a slot key, for the per-GPU proving guard.
 /// `"risc0:cuda:0"` and `"sp1:cuda:0"` both map to `Some("cuda:0")` — the SAME
 /// physical card — so they share one lock. Returns `None` for CPU/`generic`
@@ -3370,18 +3379,23 @@ fn read_drm_card_occupancy(
     Some(CardOccupancy::from_bytes(used, total, 0, &apps, owner))
 }
 
-/// An AMD card under Windows, where neither `nvidia-smi` nor the DRM files read it: its size from the
-/// kernel thunks, what is in use and who holds it from Windows' counters
-/// (`windows_gpu_memory::card_memory`), with the growth margin of a shared card as for NVIDIA. An
-/// Intel card is left unread (`None`): no table measures what its servers need against such a
-/// reading, and the free-VRAM gate would then refuse the 12-16 GB cards that prove at it today.
+/// An AMD or Intel card under Windows, where neither `nvidia-smi` nor the DRM files read it: its size
+/// from the kernel thunks, what is in use and who holds it from Windows' counters
+/// (`windows_gpu_memory::card_memory`), with the growth margin of a shared card as for NVIDIA.
+///
+/// An Intel card is read for room-making only (`reads_for_room_only`): no table measures what its
+/// servers need against such a reading, so a free-VRAM floor would refuse the 12-16 GB cards that
+/// prove at it today. Unread, though, nothing made room on it either: on an Arc Pro B70 a risc0 proof
+/// ran beside SP1's idle server (29.4 GiB of the card's 31.8), Windows moved part of that server's
+/// memory off the card to fit it, and the next SP1 proof started with its memory already off the card
+/// and was stopped by the spill watch.
 #[cfg(windows)]
 fn read_windows_card_occupancy(
     gpu_tag: &str,
     pci_bus_id: &str,
     slot_pids: &HashMap<u32, String>,
 ) -> Option<CardOccupancy> {
-    if gpu_tag != "rocm" {
+    if !matches!(gpu_tag, "rocm" | "intel") {
         return None;
     }
     let memory = crate::windows_gpu_memory::card_memory(pci_bus_id)?;
@@ -15787,6 +15801,12 @@ impl WorkerPool {
                 (floor.map(|f| f.saturating_sub(card.growth_margin)), floor)
             }
         };
+        let room_only = reads_for_room_only(key);
+        let (room_floor, floor) = if room_only {
+            (None, None)
+        } else {
+            (room_floor, floor)
+        };
         let this_card = physical_gpu_id(key);
         // What of OURS stands on this card and could move: same-card siblings' workers — only they are
         // behind the guard we hold; a slot pinned to another card holding a context here is not — and
@@ -15829,7 +15849,11 @@ impl WorkerPool {
             let ceiling = movable
                 .iter()
                 .fold(available, |acc, (_, held)| acc.saturating_add(*held));
-            let room = room_needed(own.cap, ceiling, own.live, room_floor, total);
+            let room = if room_only {
+                RoomNeeded::Unknown
+            } else {
+                room_needed(own.cap, ceiling, own.live, room_floor, total)
+            };
             let plan = plan_room(room, available, &movable);
             if !plan.is_empty() {
                 let recyclable: Vec<String> =
@@ -15933,15 +15957,18 @@ impl WorkerPool {
         // on a 24 GiB card, 6 GiB taken still clears the 17.1 GiB floor while a worker sized for the
         // empty card needs ~22.9 GiB. Re-sizing is the repair, not refusing — that is the whole point of
         // measuring instead of gating. After the room-making above, so a worker is never shrunk to
-        // fit beside a sibling that was, or could have been, recycled.
-        self.resize_worker_if_vram_shrank(
-            key,
-            backend,
-            budget.available,
-            budget.growth_margin,
-            total,
-            give_up_at,
-        )?;
+        // fit beside a sibling that was, or could have been, recycled. Not on a card read only to
+        // make room: no table says what its worker needs against this reading.
+        if !room_only {
+            self.resize_worker_if_vram_shrank(
+                key,
+                backend,
+                budget.available,
+                budget.growth_margin,
+                total,
+                give_up_at,
+            )?;
+        }
 
         let Some(needed) = floor else {
             return Ok(Some(budget));
@@ -25227,6 +25254,35 @@ mod spill_and_cap_tests {
         pool.test_set_cards(key, vec![Some(card(fits + 1_000, 1024))]);
         assert!(pool.check_vram_budget(key, None, None).unwrap().is_some());
         assert!(!pool.risc0_card_short(key, 19));
+    }
+
+    /// An Intel card under Windows is read to make room on it, never to refuse: a reading that would
+    /// refuse an SP1 or a risc0 proof on a CUDA card admits it there, with the reading handed back.
+    /// Elsewhere (the DRM reading under Linux) Intel cards keep their floors.
+    #[test]
+    fn a_windows_intel_card_is_read_to_make_room_but_never_refuses() {
+        let _env = Hermetic::new(&[]);
+        assert_eq!(reads_for_room_only("sp1:intel:0"), cfg!(windows));
+        assert_eq!(reads_for_room_only("risc0:intel:0"), cfg!(windows));
+        assert!(!reads_for_room_only("sp1:rocm:0"));
+        assert!(!reads_for_room_only("sp1:cuda:0"));
+        let full = card(TOTAL_MIB - RESERVED_MIB - 512, 0);
+        for (key, po2) in [("risc0:intel:0", Some(19)), ("sp1:intel:0", None)] {
+            let pool = pool(&[key]);
+            pool.test_set_cards(key, vec![Some(full.clone())]);
+            let r = pool.check_vram_budget(key, None, po2);
+            if cfg!(windows) {
+                let budget = r.expect("not refused").expect("a reading");
+                assert_eq!(budget.available, 512 * MIB, "{key}");
+            } else {
+                assert!(r.is_err(), "{key}: refused on its floor");
+            }
+        }
+        // The same reading refuses on a CUDA card.
+        let key = "sp1:cuda:0";
+        let pool = pool(&[key]);
+        pool.test_set_cards(key, vec![Some(full)]);
+        assert!(pool.check_vram_budget(key, None, None).is_err());
     }
 
     /// A job's floor is its smallest size for the card, its fallback one below the card's own size;
