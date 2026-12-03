@@ -106,6 +106,17 @@ async fn ordinary_public_hosts_are_admitted_on_this_host() {
             r.is_err(),
             "fetched with a near-hop check that finds nothing far"
         );
+    } else if r
+        .as_ref()
+        .err()
+        .is_some_and(|e| no_time_exceeded(&format!("{e:?}")))
+    {
+        // A host whose routers send no time exceeded (some of GitHub's hosted runners): the
+        // guard can show no address far, so it refuses the fetch, as it should.
+        skipped(format!(
+            "[time-exceeded] GET https://github.com/: {:?}",
+            r.as_ref().err()
+        ));
     } else {
         let r = r.expect("a guarded GET of github.com");
         eprintln!("GET https://github.com/ -> {}", r.status());
@@ -217,7 +228,15 @@ fn public_hosts_are_far_and_reachable() {
             .map(|a| a.parse::<SocketAddr>().unwrap())
             .find(|a| policy.admit(a.ip()).is_ok())
             .expect("a public anycast address the floor admits");
-        assert_eq!(policy.vet_connection(addr), Ok(()), "{addr}");
+        let vetted = policy.vet_connection(addr);
+        if let Err(e) = &vetted {
+            if no_time_exceeded(&e.to_string()) {
+                // As above: with no time exceeded reaching this host, nothing can be vetted far.
+                skipped(format!("[time-exceeded] {addr} through the policy: {e}"));
+                return;
+            }
+        }
+        assert_eq!(vetted, Ok(()), "{addr}");
         // The path vetted is pinned to the probes' source address and its interface (Windows:
         // the source address only, no interface pin).
         let v = policy.vet_path(addr, addr).expect("vetted");
