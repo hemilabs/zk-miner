@@ -3721,8 +3721,13 @@ mod tests {
             // The shipped server is then not what decides; the case below assumes the default.
             return;
         }
-        let tmp =
-            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        // Canonical on a Mac, where `/var` is `/private/var` and the lookup answers the resolved
+        // path. Not on Windows, where the canonical form adds a `\\?\` prefix the lookup does not.
+        let tmp = if cfg!(windows) {
+            std::env::temp_dir()
+        } else {
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir())
+        };
         let root = tmp.join(format!(
             "zk-sp1-metal-server-{}-{}",
             std::process::id(),
