@@ -25535,8 +25535,8 @@ mod spill_and_cap_tests {
         let budget = body(src, "    fn check_vram_budget(");
         let resized = at(budget, "self.resize_worker_if_vram_shrank(");
         assert!(budget[resized..].starts_with(
-            "self.resize_worker_if_vram_shrank(\n            key,\n            backend,\n            \
-             budget.available,\n            budget.growth_margin,"
+            "self.resize_worker_if_vram_shrank(\n                key,\n                backend,\n                \
+             budget.available,\n                budget.growth_margin,"
         ));
         at(
             budget,
