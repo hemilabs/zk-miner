@@ -221,6 +221,98 @@ fn sdk_error(e: SdkError) -> anyhow::Error {
     }
 }
 
+/// An SDK error from a request to the server, as [`sdk_error`] reports it, and on macOS also a
+/// [`ServerLost`] when the server's Metal device has failed (SEC1 S6, ZS2).
+///
+/// A Metal device failure (a failed command buffer, a kernel's fault word) is sticky for the server
+/// process, as a fault is for a CUDA context: the server keeps running and answers every later
+/// request with an error, so a worker that keeps it would lose every job after. As a `ServerLost`
+/// the worker gives no answer and exits [`WORKER_EXIT_SERVER_LOST`], which ends its server, and the
+/// host retries on a fresh worker and server.
+///
+/// The error's text cannot be trusted for that alone: a guest's text can reach the server's errors
+/// (`a_guests_text_cannot_claim_the_server_is_lost`). So the text only makes the worker ask the
+/// server again with a request no guest has a part in, the setup of the embedded Fibonacci guest
+/// ([`probe_server`]); only a Metal device error (or a lost connection) in that answer counts. A
+/// submitter who forges the words costs this worker one key setup per failed proof of theirs.
+///
+/// [`WORKER_EXIT_SERVER_LOST`]: zkminer_prover_protocol::types::WORKER_EXIT_SERVER_LOST
+fn server_error(prover: &sp1_sdk::blocking::CudaProver, e: SdkError) -> anyhow::Error {
+    #[cfg(not(target_os = "macos"))]
+    let _ = prover;
+    let e = sdk_error(e);
+    #[cfg(target_os = "macos")]
+    if !e.is::<ServerLost>() {
+        let detail = format!("{e:#}");
+        if let Some(confirmed) = device_failure_confirmed(&detail, || probe_server(prover)) {
+            tracing::error!(
+                "sp1-gpu-server-metal's device has failed, which lasts for the server's life \
+                 ({confirmed}); ending this worker so a fresh one starts a new server"
+            );
+            return anyhow::Error::new(ServerLost {
+                detail: format!("its Metal device failed ({confirmed}): {detail}"),
+            });
+        }
+    }
+    e
+}
+
+/// What every error of the Metal runtime in the server starts with (sp1-gpu `sys/src/metal`:
+/// `"sp1-gpu (Metal): stream .. command buffer .. failed"`, `"sp1-gpu (Metal): kernel .. raised
+/// fault word .."`).
+#[cfg(target_os = "macos")]
+const METAL_ERROR_MARKER: &str = "sp1-gpu (Metal)";
+
+/// What a guest-free request found the server to be ([`probe_server`]).
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ServerProbe {
+    /// It answered the request.
+    Healthy,
+    /// It answered with a Metal device error, or no longer answers: the text says which.
+    DeviceFailed(String),
+    /// Another error, which does not say the device failed.
+    Other(String),
+}
+
+/// Whether `detail`, an error of a request that may have carried a guest, is a Metal device
+/// failure: only if it names the Metal runtime and `probe` then finds the device failed. Returns
+/// what the probe found.
+#[cfg(target_os = "macos")]
+fn device_failure_confirmed(detail: &str, probe: impl FnOnce() -> ServerProbe) -> Option<String> {
+    if !detail.contains(METAL_ERROR_MARKER) {
+        return None;
+    }
+    match probe() {
+        ServerProbe::DeviceFailed(found) => Some(found),
+        ServerProbe::Healthy | ServerProbe::Other(_) => None,
+    }
+}
+
+/// Set up the embedded Fibonacci guest's key on the server and destroy it again: a request with no
+/// guest input, which a server with a failed device answers with its sticky error.
+#[cfg(target_os = "macos")]
+fn probe_server(prover: &sp1_sdk::blocking::CudaProver) -> ServerProbe {
+    use sp1_sdk::blocking::{Elf, Prover};
+    match prover.setup(Elf::from(FIBONACCI_SP1_GUEST_ELF)) {
+        Ok(pk) => match evict_key(pk) {
+            Ok(()) => ServerProbe::Healthy,
+            Err(e) => ServerProbe::DeviceFailed(format!("{e:#}")),
+        },
+        Err(e) => classify_probe_error(&e.to_string()),
+    }
+}
+
+/// [`probe_server`]'s reading of its setup's error text, which no guest wrote.
+#[cfg(target_os = "macos")]
+fn classify_probe_error(text: &str) -> ServerProbe {
+    if text.contains(METAL_ERROR_MARKER) || says_server_lost(text) {
+        ServerProbe::DeviceFailed(text.to_string())
+    } else {
+        ServerProbe::Other(text.to_string())
+    }
+}
+
 /// LRU map bounded by capacity. Generic over the value so the eviction-order logic is unit-testable
 /// without a real (unconstructible) `CudaPk`. `insert` returns the values it evicted so the caller
 /// can drop them in whatever context they require (for `CudaPk`, inside a tokio runtime).
@@ -297,8 +389,48 @@ use zkminer_prover_protocol::{
 mod bundled_server;
 mod confinement;
 mod executor_build;
+#[cfg(target_os = "macos")]
+mod macos_procs;
+/// Sharing the Apple GPU with the RISC Zero worker (SP1 Metal port ZS11).
+#[cfg(target_os = "macos")]
+mod metal_coexist;
+#[cfg(target_os = "macos")]
+mod metal_device;
+/// `--sp1-metal-memory`: this Mac's SP1 Metal memory figures and its row of the measured-Macs
+/// table (SP1 Metal port ZS12).
+#[cfg(target_os = "macos")]
+mod metal_report;
+/// Proving QoS and the power state on a Mac (SP1 Metal port ZS4).
+#[cfg(target_os = "macos")]
+mod metal_start;
+/// The SP1 Metal server's start-time settings choice (SP1 Metal port ZS3).
+#[cfg(target_os = "macos")]
+mod metal_tier;
 #[cfg(target_os = "linux")]
 mod runner;
+#[cfg(target_os = "macos")]
+mod server_lifecycle;
+/// The runtime adaptation's state machine (SP1 Metal port ZS3d), shared with the host
+/// (`zkminer-prover`), which reads the state file it writes.
+#[cfg(target_os = "macos")]
+#[path = "../../zkminer-prover/src/sp1_metal_adapt.rs"]
+mod sp1_metal_adapt;
+/// The markers by which the SP1 and RISC Zero Metal workers share the Apple GPU (ZS11), shared with
+/// the host, which writes the busy marker and reads the starting one.
+#[cfg(target_os = "macos")]
+#[path = "../../zkminer-prover/src/sp1_metal_coexist.rs"]
+mod sp1_metal_coexist;
+
+/// The Macs the sizing figures were measured on (ZS12), shared with the host like the sizing
+/// table below.
+#[cfg(target_os = "macos")]
+#[path = "../../zkminer-prover/src/sp1_metal_macs.rs"]
+mod sp1_metal_macs;
+/// The SP1 Metal sizing table and its selection rule, shared with the host (`zkminer-prover`). The
+/// worker does not depend on that crate, so it compiles the dependency-free file into itself.
+#[cfg(target_os = "macos")]
+#[path = "../../zkminer-prover/src/sp1_metal_sizing.rs"]
+mod sp1_metal_sizing;
 mod warmup;
 #[cfg(windows)]
 mod windows_job;
@@ -337,6 +469,25 @@ fn dup_cloexec(fd: std::os::unix::io::RawFd) -> std::io::Result<std::os::unix::i
         return Err(std::io::Error::last_os_error());
     }
     Ok(new)
+}
+
+/// The worker's log: `tracing` to stderr, which the dispatcher reads and forwards to its own log.
+///
+/// Without reporting its own write errors (`log_internal_errors(false)`; item KS1D-WRK, finding U4).
+/// `tracing_subscriber::fmt()` reports them by default, with `eprintln!` to the same stderr. Once the
+/// dispatcher is SIGKILLed, nothing reads that pipe, every write fails with EPIPE, and that
+/// `eprintln!` panics, in whichever thread logged: the footprint guard died that way on its "the
+/// dispatcher is gone" line, before it ended anything, and the worker and its server proved on for
+/// nobody until the proof in flight ended (about 45 s). A line that cannot be written is lost either
+/// way.
+fn init_logging() {
+    tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .log_internal_errors(false)
+        .init();
 }
 
 fn main() {
@@ -430,12 +581,57 @@ fn main() {
     #[cfg(windows)]
     let ipc_stdout = zkminer_prover_protocol::ipc::take_ipc_stdout();
 
-    tracing_subscriber::fmt()
-        .with_writer(io::stderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    init_logging();
+
+    // macOS (ZS4): leave a background launch's scheduling policy, which the server this worker
+    // starts would inherit, and run the main thread at user-initiated QoS, while this is the only
+    // thread and before any server exists; then the power state the proofs will run in.
+    #[cfg(target_os = "macos")]
+    {
+        let qos =
+            metal_start::apply_proving_qos(std::env::var(metal_start::QOS_ENV).ok().as_deref());
+        metal_start::log_qos(&qos);
+        metal_start::log_power_state("worker start");
+        if let Some(why) = hybrid_benchmark_refusal() {
+            tracing::warn!("{why}; jobs are still proved, more slowly");
+        }
+    }
+
+    // macOS (ZS2): the per-worker footprint ceiling the dispatcher hands every Mac worker, enforced
+    // on the worker's whole group (it, sp1-gpu-server-metal and its Groth16 helper), and the exit
+    // when the dispatcher is gone: there is no cgroup and no PR_SET_PDEATHSIG here. Not watching the
+    // parent under `--benchmark`, which runs from a shell that may exit.
+    //
+    // ZS9: and first, while this process has one thread, have the server it starts create its
+    // Metal pipeline states in the background from its first device use (`server_lifecycle`).
+    #[cfg(target_os = "macos")]
+    server_lifecycle::apply_server_prewarm_env();
+    // macOS (ZS3): the operator's SP1_METAL_TIER_SETTINGS is read, and the variable given a value,
+    // while this is the only thread, so that choosing the server's settings later only overwrites it.
+    #[cfg(target_os = "macos")]
+    metal_tier::prepare_environment();
+    // macOS (ZS12): `--sp1-metal-memory` reports this Mac's figures and exits, before the guard,
+    // the orphan reaper or anything else that acts on processes: it starts nothing.
+    #[cfg(target_os = "macos")]
+    if args.iter().any(|a| a == metal_report::FLAG) {
+        std::process::exit(metal_report::run());
+    }
+    // macOS (item KS1D-WRK): `--benchmark` by hand follows SP1 on Metal's switch for this Mac as the
+    // miner does (on by default only on an M5 Max, not an Ultra, with at least 36 GiB;
+    // `ZKMINER_SP1_METAL=1` runs it on any other Mac, `=0` declines). Before the guard, the reapers
+    // and the server's install: a declined run starts and touches nothing.
+    #[cfg(target_os = "macos")]
+    if args.iter().any(|a| a == "--benchmark") {
+        match metal_device::benchmark_switch_here() {
+            Ok(note) => eprintln!("{note}"),
+            Err(why) => {
+                eprintln!("BENCHMARK DECLINED: {why}");
+                std::process::exit(1);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    macos_procs::start_guard(!args.iter().any(|a| a == "--benchmark"));
 
     // Where sp1-gpu-server writes a proof's task counts, for `ProgressPoller`. Set before any server
     // is started: it inherits this process's environment. A server without the feature ignores it.
@@ -449,6 +645,9 @@ fn main() {
     let our_cuda_device: Option<u32> = std::env::var(CUDA_DEVICE_ID_ENV)
         .ok()
         .and_then(|v| v.trim().parse().ok());
+    // macOS (KS1D-WRK): the socket an exit removes once this worker's server is ended.
+    #[cfg(target_os = "macos")]
+    macos_procs::set_own_socket(own_server_socket(our_cuda_device));
 
     // Before constructing any CudaProver: never adopt a server whose owner is gone. Without waiting
     // for it to finish exiting: this spends the handshake's budget (`HANDSHAKE_TIMEOUT`), and most
@@ -545,7 +744,14 @@ fn main() {
     // worker having died and asks at once how it died (`died_of_host_oom`), so a descriptor closed
     // while it is still exiting gets the answer "still running". The loop keeps it in `IPC_OUT`, a
     // static, which is never dropped.
-    if let Err(e) = run_worker_loop(ipc_stdout) {
+    let result = run_worker_loop(ipc_stdout);
+    // macOS (KS1D-WRK): the loop dropped the server (`kill_on_drop`'s SIGKILL), which leaves its
+    // socket in /tmp; remove it when it is ours.
+    #[cfg(target_os = "macos")]
+    if let Some(socket) = macos_procs::remove_own_socket_if_ours() {
+        tracing::info!("removed the server's socket {}", socket.display());
+    }
+    if let Err(e) = result {
         tracing::error!("Worker fatal error: {e}");
         std::process::exit(if e.is::<ServerLost>() {
             zkminer_prover_protocol::types::WORKER_EXIT_SERVER_LOST
@@ -558,7 +764,41 @@ fn main() {
 /// `--benchmark`: the warm-up and suite the miner would send, then the zkOP/s score, printing a row per program
 /// to stderr. Returns the exit code,
 /// which is non-zero unless every program produced its row, so a script can tell.
+///
+/// On a Mac only (SP1 Metal port ZS4, [`ZS4_BENCH_RULES`]): `BENCH_ONLY=<name>` runs the warm-up
+/// and that one program of it (or only the score, for `zkop-mix`; only the warm-up, for
+/// `fibonacci`), and a failed warm-up fails the run (the RISC Zero worker's W10-BENCH rule). Off a
+/// Mac the warm-up's result is discarded, failure included, and `BENCH_ONLY` is not read, as before.
 fn run_benchmarks_by_hand(device: Option<u32>) -> i32 {
+    let only = bench_only();
+    if let Some(only) = &only {
+        if !bench_only_is_known(only) {
+            eprintln!(
+                "{BENCH_ONLY_ENV}={only} names no benchmark program; use one of: {}",
+                bench_only_names().join(", ")
+            );
+            return 2;
+        }
+    }
+    if let Some(knob) = force_fail_knob() {
+        eprintln!(
+            "WARNING: {FORCE_FAIL_ENV}={knob} is set: the named steps fail on purpose (a test aid; \
+             unset it)"
+        );
+    }
+    // R2: a benchmark of the bring-up hybrid (CPU compress) is not this Mac's SP1 speed.
+    if let Some(why) = hybrid_benchmark_refusal() {
+        eprintln!("BENCHMARK REFUSED: {why}");
+        return 1;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let power = metal_start::log_power_state("benchmark start");
+        eprintln!("Power state: {}", metal_start::describe(&power));
+        if let Some(why) = power.reduced() {
+            eprintln!("WARNING: {why}: these results are below this Mac's full proving speed");
+        }
+    }
     // Dropped before returning. That also ends the server, which must not outlive this process: with
     // no dispatcher to sweep its process group, nothing else would.
     let mut held = ServerHolders::new();
@@ -574,19 +814,56 @@ fn run_benchmarks_by_hand(device: Option<u32>) -> i32 {
         return 1;
     }
     canary_or_decline(&*prover);
-    // Discarded, as under a host: see `warmup_spec`.
+    // Discarded, as under a host: see `warmup_spec`. Its failure fails the run.
     let warmup = [zkminer_prover_protocol::warmup_spec()];
-    run_benchmarks(prover, &mut held.benchmark_keys, &warmup, &mut |_, _, _| {});
-    let programs = zkminer_prover_protocol::benchmark_suite(BACKEND_SP1);
-    let mut run = run_benchmarks(
-        prover,
-        &mut held.benchmark_keys,
-        &programs,
-        &mut |_, _, _| {},
-    );
-    if run.server_lost.is_none() {
-        score_zkop_mix(prover, &mut held.benchmark_keys, &mut run);
-    }
+    let warmed = run_benchmarks(prover, &mut held.benchmark_keys, &warmup, &mut |_, _, _| {});
+    let mut run = if ZS4_BENCH_RULES && warmed.server_lost.is_some() {
+        BenchmarkRun {
+            results: Vec::new(),
+            failed: warmed.failed,
+            server_lost: warmed.server_lost,
+            out_of_memory: warmed.out_of_memory,
+        }
+    } else if ZS4_BENCH_RULES && !warmed.failed.is_empty() {
+        BenchmarkRun {
+            results: Vec::new(),
+            failed: warmed
+                .failed
+                .into_iter()
+                .map(|f| format!("warm-up {f}"))
+                .collect(),
+            server_lost: None,
+            out_of_memory: warmed.out_of_memory,
+        }
+    } else if only
+        .as_deref()
+        .is_some_and(|o| o.eq_ignore_ascii_case(zkminer_prover_protocol::BENCH_WARMUP))
+    {
+        // The warm-up alone (the smoke test's one proof): its row is the result.
+        warmed
+    } else {
+        let programs: Vec<BenchmarkProgramSpec> =
+            zkminer_prover_protocol::benchmark_suite(BACKEND_SP1)
+                .into_iter()
+                .filter(|p| {
+                    only.as_deref()
+                        .is_none_or(|o| p.name.eq_ignore_ascii_case(o))
+                })
+                .collect();
+        let mut run = run_benchmarks(
+            prover,
+            &mut held.benchmark_keys,
+            &programs,
+            &mut |_, _, _| {},
+        );
+        let score = only
+            .as_deref()
+            .is_none_or(|o| o.eq_ignore_ascii_case(BENCH_ZKOP_MIX));
+        if score && run.server_lost.is_none() {
+            score_zkop_mix(prover, &mut held.benchmark_keys, &mut run);
+        }
+        run
+    };
     for r in &run.results {
         eprintln!(
             "{:<16} {:>12} cycles  {:>8.2}s  {:>12.0} c/s  weight={:.2}  precompile={}",
@@ -597,15 +874,164 @@ fn run_benchmarks_by_hand(device: Option<u32>) -> i32 {
         eprintln!("FAILED {failure}");
     }
     drop(held);
-    if let Some(lost) = run.server_lost {
+    // macOS (KS1D-WRK): the server's socket, left by its SIGKILL, when it is ours.
+    #[cfg(target_os = "macos")]
+    let _ = macos_procs::remove_own_socket_if_ours();
+    if let Some(lost) = run.server_lost.take() {
         eprintln!("FAILED: {lost}");
         return zkminer_prover_protocol::types::WORKER_EXIT_SERVER_LOST;
     }
     if run.failed.is_empty() && !run.results.is_empty() {
         0
     } else {
+        if ZS4_BENCH_RULES {
+            eprintln!(
+                "BENCHMARK FAILED: {} did not prove and verify",
+                if run.failed.is_empty() {
+                    "nothing".to_string()
+                } else {
+                    run.failed
+                        .iter()
+                        .map(|f| f.split(':').next().unwrap_or(f).to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            );
+        }
         1
     }
+}
+
+/// Whether the worker runs SP1 Metal port ZS4's benchmark rules: on a Mac only, so the Linux,
+/// Windows and CUDA SP1 worker behaves as before. They are `BENCH_ONLY` (exit 2 on an unknown
+/// name), a failed warm-up failing `--benchmark` with a `BENCHMARK FAILED: ...` line, and the
+/// `ZKMINER_TEST_FORCE_FAIL` test aid ([`FORCE_FAIL_ENV`]).
+const ZS4_BENCH_RULES: bool = cfg!(target_os = "macos");
+
+/// `BENCH_ONLY`, when set and not blank, on a Mac ([`ZS4_BENCH_RULES`]); `None` elsewhere.
+fn bench_only() -> Option<String> {
+    if !ZS4_BENCH_RULES {
+        return None;
+    }
+    std::env::var(BENCH_ONLY_ENV)
+        .ok()
+        .filter(|o| !o.trim().is_empty())
+}
+
+/// The variable `--benchmark` reads to run one program (as the RISC Zero worker's).
+const BENCH_ONLY_ENV: &str = "BENCH_ONLY";
+
+/// The names `BENCH_ONLY` accepts: the warm-up's program, the suite's and the zkOP/s score's.
+fn bench_only_names() -> Vec<String> {
+    let mut names = vec![zkminer_prover_protocol::BENCH_WARMUP.to_string()];
+    names.extend(
+        zkminer_prover_protocol::benchmark_suite(BACKEND_SP1)
+            .into_iter()
+            .map(|p| p.name),
+    );
+    names.push(BENCH_ZKOP_MIX.to_string());
+    names
+}
+
+/// Whether `BENCH_ONLY=<only>` names something `--benchmark` runs (case-insensitive, as it matches).
+fn bench_only_is_known(only: &str) -> bool {
+    bench_only_names()
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(only.trim()))
+}
+
+/// Test aid (SP1 Metal port ZS4; the RISC Zero worker's W10-BENCH knob, same name and values):
+/// `ZKMINER_TEST_FORCE_FAIL=<what>[,<what>...]` makes the named benchmark step fail before it touches
+/// the GPU, so the miner's handling of a broken SP1 worker can be checked on a working Mac. `warmup`
+/// fails the IPC `Warmup` and the warm-up proof (`fibonacci`); a program name (`memory-merkle`,
+/// `zkop-mix`, ...) fails that benchmark program. Nothing on the job path (`Prove`, `Execute`) reads
+/// it. Read on a Mac only ([`ZS4_BENCH_RULES`]): elsewhere it is ignored, as before ZS4.
+const FORCE_FAIL_ENV: &str = "ZKMINER_TEST_FORCE_FAIL";
+
+fn force_fail_knob() -> Option<String> {
+    if !ZS4_BENCH_RULES {
+        return None;
+    }
+    std::env::var(FORCE_FAIL_ENV).ok()
+}
+
+/// Why `what` must fail under the knob value `knob`, or `None`.
+fn forced_failure_in(knob: Option<&str>, what: &str) -> Option<String> {
+    knob?
+        .split(',')
+        .any(|w| w.trim().eq_ignore_ascii_case(what))
+        .then(|| format!("forced failure ({FORCE_FAIL_ENV}={what})"))
+}
+
+/// The forced failure of benchmark program `name` (the warm-up's also under `warmup`).
+fn forced_benchmark_failure(knob: Option<&str>, name: &str) -> Option<String> {
+    forced_failure_in(knob, name).or_else(|| {
+        (name == zkminer_prover_protocol::BENCH_WARMUP)
+            .then(|| forced_failure_in(knob, "warmup"))
+            .flatten()
+    })
+}
+
+/// The SP1 fork's variable that makes the Metal server the bring-up hybrid (Metal core, CPU
+/// compress, shrink and wrap: sp1-gpu `prover_components/src/hybrid.rs`, PLAN V2).
+const SP1_METAL_HYBRID_ENV: &str = "SP1_METAL_HYBRID";
+
+/// Why this worker must not benchmark, or `None`: on a Mac, with `SP1_METAL_HYBRID` asking the server
+/// for the hybrid (the fork's rule: `1` or `true`). The benchmark times execution, core and the
+/// compress tree (`stark_secs`, PLAN E9), and the hybrid's CPU compress alone is slower than the
+/// whole Metal proof (`zkop-mix`: 441 s on the CPU against 23.5 s on Metal), so its figure would price
+/// every job wrong. Benchmarks run only with Metal compress (PLAN R2, ZS4). Never elsewhere: no other
+/// server reads the variable.
+fn hybrid_benchmark_refusal() -> Option<String> {
+    hybrid_refusal_for(
+        cfg!(target_os = "macos"),
+        std::env::var(SP1_METAL_HYBRID_ENV).ok().as_deref(),
+    )
+}
+
+fn hybrid_refusal_for(macos: bool, value: Option<&str>) -> Option<String> {
+    (macos && matches!(value.map(str::trim), Some("1" | "true"))).then(|| {
+        format!(
+            "{SP1_METAL_HYBRID_ENV}={} makes the SP1 server the bring-up hybrid, whose compress runs \
+             on the CPU: a benchmark of it is not this Mac's SP1 speed and is not run (unset it)",
+            value.unwrap_or_default().trim()
+        )
+    })
+}
+
+/// The power state a benchmark row reports (`BenchmarkEntry::power_state`): on a Mac, read now;
+/// elsewhere, and with `ZKMINER_POWER_STATE_IN_BENCH=0`, none.
+fn bench_power_state() -> Option<zkminer_prover_protocol::BenchPowerState> {
+    if zkminer_prover_protocol::power_state_in_bench_off() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(metal_start::power_state())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// The power state over a whole benchmark proof: the reading before it merged with one now, with a
+/// warning when it was reduced (as the RISC Zero Metal worker's W7-M11 rows).
+fn bench_power_state_over(
+    name: &str,
+    before: Option<zkminer_prover_protocol::BenchPowerState>,
+) -> Option<zkminer_prover_protocol::BenchPowerState> {
+    let power_state = match (before, bench_power_state()) {
+        (Some(a), Some(b)) => Some(a.merge(b)),
+        (a, b) => a.or(b),
+    };
+    if let Some(why) = power_state.and_then(|p| p.reduced()) {
+        tracing::warn!(
+            "{name}: measured in reduced power ({why}); the host prices it as measured and advises \
+             a re-benchmark once the Mac is back at full power (a thermal mark is informational)"
+        );
+    }
+    power_state
 }
 
 /// How long `build_prover` waits for an orphaned server it killed to finish exiting.
@@ -638,6 +1064,41 @@ const ORPHAN_EXIT_WAIT: Duration = Duration::from_secs(10);
 /// build a prover otherwise. It is built before the worker confines itself (which takes `connect`
 /// away), so a worker that is already confined cannot start one: a fresh worker does. A server the SDK
 /// would download first (absent, or another version) is refused too, in so many words.
+/// The likely cause [`build_prover`] names when the SDK could not reach `sp1-gpu-server`. Off a Mac,
+/// the CUDA server's VRAM floor. On a Mac (SP1 Metal port ZS10) there is no VRAM floor: the Metal
+/// server refuses a too-small budget in words of its own at Setup (after this). What fails here is
+/// a server that did not come up or answer: one ended while it started (a warm-up or a planned
+/// restart retires it), one macOS killed (a quarantined copy), or one that died at start.
+#[cfg(not(target_os = "macos"))]
+const BUILD_FAILURE_CAUSE: &str = "The most likely cause is a card below sp1-gpu-server's hard \
+     VRAM floor (16 GB in the pinned fork, 24 GB upstream), which no proving option can change.";
+#[cfg(target_os = "macos")]
+const BUILD_FAILURE_CAUSE: &str = "sp1-gpu-server-metal did not come up or did not answer: it was \
+     ended while it started (a warm-up or a planned restart does that, and the next start is \
+     normal), macOS killed it (a copy still marked com.apple.quarantine: xattr -l \
+     ~/.sp1/bin/sp1-gpu-server-metal), or it failed at start (its output just above says why).";
+
+#[cfg(test)]
+mod zs10_build_failure_tests {
+    use super::BUILD_FAILURE_CAUSE;
+
+    /// ZS10: a Mac is never told about a VRAM floor it does not have; other hosts keep the old text.
+    #[test]
+    fn the_build_failure_cause_fits_the_host() {
+        if cfg!(target_os = "macos") {
+            assert!(!BUILD_FAILURE_CAUSE.contains("VRAM"));
+            assert!(BUILD_FAILURE_CAUSE.contains("sp1-gpu-server-metal"));
+            assert!(BUILD_FAILURE_CAUSE.contains("com.apple.quarantine"));
+        } else {
+            assert_eq!(
+                BUILD_FAILURE_CAUSE,
+                "The most likely cause is a card below sp1-gpu-server's hard VRAM floor (16 GB in \
+                 the pinned fork, 24 GB upstream), which no proving option can change."
+            );
+        }
+    }
+}
+
 fn build_prover(
     cuda_device_id: Option<u32>,
 ) -> std::result::Result<sp1_sdk::blocking::CudaProver, String> {
@@ -654,7 +1115,18 @@ fn build_prover(
     })?;
     server_needs_no_download()?;
     reap_orphaned_gpu_servers(cuda_device_id, ORPHAN_EXIT_WAIT);
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    // macOS (ZS3): the server's settings from the memory available now, read after the reaper has
+    // returned so a dying orphan's memory is not counted as free, and passed to the server through
+    // `SP1_METAL_TIER_SETTINGS`. A refusal starts no server.
+    #[cfg(target_os = "macos")]
+    metal_tier::choose_for_server_start()?;
+    // KS1F: the SDK's panic is caught here and reported as this function's error, with its text
+    // and place; the default panic hook's own lines ("thread 'sp1-server-prewarm' panicked at
+    // .../builder.rs:117 ... Connection refused", ZS10 U2) would only repeat it on stderr.
+    quiet_caught_sdk_build_panics();
+    IN_SDK_BUILD.with(|c| c.set(true));
+    SDK_BUILD_PANIC_AT.with(|c| c.borrow_mut().take());
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         tracing::info!("Initializing SP1 CUDA prover...");
         let builder = sp1_sdk::blocking::ProverClient::builder().cuda();
         let builder = match cuda_device_id {
@@ -662,23 +1134,599 @@ fn build_prover(
             None => builder,
         };
         builder.build()
-    }))
-    .map_err(|e| {
-        let detail = e
-            .downcast_ref::<&str>()
-            .map(|s| (*s).to_string())
-            .or_else(|| e.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "panic with no message".to_string());
+    }));
+    IN_SDK_BUILD.with(|c| c.set(false));
+    let built = built.map_err(|e| {
+        let detail =
+            sdk_build_panic_detail(&*e, SDK_BUILD_PANIC_AT.with(|c| c.borrow_mut().take()));
         format!(
-            "{}: could not initialise the SP1 CUDA prover on device {}: {detail}. The most \
-             likely cause is a card below sp1-gpu-server's hard VRAM floor (16 GB in the pinned \
-             fork, 24 GB upstream), which no proving option can change.",
+            "{}: could not initialise the SP1 CUDA prover on device {}: {detail}. {}",
             zkminer_prover_protocol::types::WORKER_DECLINED,
             cuda_device_id
                 .map(|d| d.to_string())
                 .unwrap_or_else(|| "default".to_string()),
+            BUILD_FAILURE_CAUSE,
         )
-    })
+    });
+    // macOS (ZS3): the choice recorded the setting for the check before a CPU prover is built
+    // beside the server; a start that failed after it leaves none running.
+    #[cfg(target_os = "macos")]
+    if built.is_err() {
+        metal_tier::server_ended();
+    }
+    built
+}
+
+thread_local! {
+    /// Set while this thread runs the SDK's `build()` in [`build_prover`], which catches a panic
+    /// there and reports it as its error (KS1F).
+    static IN_SDK_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Where that panic happened (`file:line`), for the error.
+    static SDK_BUILD_PANIC_AT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install, once, a panic hook that prints nothing for a panic [`build_prover`] catches (on a
+/// thread inside the SDK's `build()`, [`IN_SDK_BUILD`]) and records its place instead; every other
+/// panic goes to the hook that was there before (the default one), unchanged.
+///
+/// Why (KS1F; ZS10 U2): the SDK ends `build()` with `.expect("Failed to create the CUDA prover
+/// impl")`. When the server is ended while it starts (the prewarm given up for a warm-up, a planned
+/// restart) or fails to come up, that panic is caught and turned into `build_prover`'s error, which
+/// the caller logs (at info for a prewarm given up on, as the normal path it is). The default hook
+/// printed three more lines first, "thread 'sp1-server-prewarm' panicked at …builder.rs:117 …
+/// Connection refused" and the backtrace note, which the miner relays as WARN lines: an alarm for a
+/// path that recovers by itself. The fork is not changed; nothing is lost (the text and place are
+/// in the error).
+fn quiet_caught_sdk_build_panics() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if IN_SDK_BUILD.with(std::cell::Cell::get) {
+                let at = info
+                    .location()
+                    .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+                SDK_BUILD_PANIC_AT.with(|c| *c.borrow_mut() = at);
+                return;
+            }
+            previous(info);
+        }));
+    });
+}
+
+/// The text of a panic [`build_prover`] caught, with its place when the hook recorded one.
+fn sdk_build_panic_detail(payload: &(dyn std::any::Any + Send), at: Option<String>) -> String {
+    let text = payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "panic with no message".to_string());
+    match at {
+        Some(at) => format!("{text} (panicked at {at})"),
+        None => text,
+    }
+}
+
+#[cfg(test)]
+mod ks1f_build_panic_tests {
+    use super::*;
+
+    /// Child half of [`a_caught_sdk_build_panic_prints_nothing_and_others_still_do`]: inert unless
+    /// `KS1F_PANIC_CHILD` is set. One panic inside the build window (caught, quiet, its place
+    /// recorded), then one outside it (the default hook's lines).
+    #[test]
+    fn ks1f_panic_child() {
+        if std::env::var_os("KS1F_PANIC_CHILD").is_none() {
+            return;
+        }
+        quiet_caught_sdk_build_panics();
+        let caught = std::thread::Builder::new()
+            .name("sp1-server-prewarm".to_string())
+            .spawn(|| {
+                IN_SDK_BUILD.with(|c| c.set(true));
+                let r =
+                    std::panic::catch_unwind(|| -> u32 { panic!("ks1f-quiet Connection refused") });
+                IN_SDK_BUILD.with(|c| c.set(false));
+                let e = r.unwrap_err();
+                sdk_build_panic_detail(&*e, SDK_BUILD_PANIC_AT.with(|c| c.borrow_mut().take()))
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        println!("detail={caught}");
+        let _ = std::thread::spawn(|| panic!("ks1f-loud")).join();
+    }
+
+    /// KS1F: the panic `build_prover` catches prints nothing on stderr and its error carries the
+    /// text and the place; a panic anywhere else still prints the default hook's lines.
+    #[test]
+    fn a_caught_sdk_build_panic_prints_nothing_and_others_still_do() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ks1f_build_panic_tests::ks1f_panic_child",
+                "--nocapture",
+            ])
+            .env("KS1F_PANIC_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let all = format!("{stdout}{stderr}");
+        assert!(
+            stdout.contains("detail=ks1f-quiet Connection refused (panicked at ")
+                && stdout.contains("main.rs:"),
+            "{all}"
+        );
+        assert!(!all.contains("thread 'sp1-server-prewarm'"), "{all}");
+        assert!(
+            all.contains("ks1f-loud"),
+            "the other panic is still printed: {all}"
+        );
+    }
+
+    #[test]
+    fn the_detail_is_the_text_and_the_place() {
+        let s: Box<dyn std::any::Any + Send> = Box::new("Failed to create the CUDA prover impl");
+        assert_eq!(
+            sdk_build_panic_detail(&*s, Some("builder.rs:117:48".into())),
+            "Failed to create the CUDA prover impl (panicked at builder.rs:117:48)"
+        );
+        let s: Box<dyn std::any::Any + Send> = Box::new(String::from("x"));
+        assert_eq!(sdk_build_panic_detail(&*s, None), "x");
+        let s: Box<dyn std::any::Any + Send> = Box::new(7u8);
+        assert_eq!(sdk_build_panic_detail(&*s, None), "panic with no message");
+    }
+}
+
+/// The background start of the handshake (macOS, ZS9; `server_lifecycle`): the server, then the
+/// embedded Fibonacci guest's key set up and destroyed again ([`probe_server`]), which builds the
+/// server's prover (its sizing, the tier settings it reads at its first `Setup`, its trace buffers)
+/// and creates the pipeline states that setup needs, beside the ones `SP1_METAL_PREWARM` creates.
+/// No requester's guest has a part in it.
+///
+/// A server whose device has failed is ended at once (SEC1 S6: it would keep every block it frees
+/// and fail every job); the first command that needs a server then starts a fresh one. Any other
+/// setup error (on a Mac below the 24 GB tier, the server's clean refusal) is left to that command,
+/// which reports it as it always has.
+#[cfg(target_os = "macos")]
+fn prewarm_server(
+    cuda_device_id: Option<u32>,
+    given_up: &std::sync::atomic::AtomicBool,
+) -> Option<sp1_sdk::blocking::CudaProver> {
+    use std::sync::atomic::Ordering;
+    let started = Instant::now();
+    let prover = match build_prover(cuda_device_id) {
+        Ok(prover) => prover,
+        Err(message) if given_up.load(Ordering::SeqCst) => {
+            tracing::info!("SP1 server prewarm given up on while its server started ({message})");
+            return None;
+        }
+        Err(message) => {
+            // macOS (ZS3d fix round 2): a refusal while paused for memory is the pause working.
+            #[cfg(target_os = "macos")]
+            if metal_tier::is_paused_refusal(&message) {
+                tracing::info!("SP1 server prewarm: no server while paused ({message})");
+                return None;
+            }
+            tracing::warn!("SP1 server prewarm: no server ({message})");
+            return None;
+        }
+    };
+    let up = started.elapsed();
+    let probe = probe_server(&prover);
+    // Given up on (`Prewarm::abandon`): its server was ended under it, which is no failure. What
+    // it built is discarded by the caller.
+    if given_up.load(Ordering::SeqCst) {
+        return Some(prover);
+    }
+    match probe {
+        ServerProbe::Healthy => {
+            tracing::info!(
+                "SP1 server prewarm: server up in {:.1}s, prover built and a key set up in {:.1}s",
+                up.as_secs_f64(),
+                (started.elapsed() - up).as_secs_f64()
+            );
+            Some(prover)
+        }
+        ServerProbe::DeviceFailed(found) => {
+            tracing::error!(
+                "SP1 server prewarm: the server's Metal device failed ({found}); ending that server"
+            );
+            let servers = server_lifecycle::server_processes(macos_procs::SERVER_NAME_PREFIX);
+            drop_on_runtime(prover);
+            server_lifecycle::end_processes(&servers, server_lifecycle::RETIRE_WAIT);
+            metal_tier::server_ended();
+            None
+        }
+        ServerProbe::Other(text) => {
+            tracing::warn!("SP1 server prewarm: the server is up but its setup failed: {text}");
+            Some(prover)
+        }
+    }
+}
+
+/// Start the background prewarm ([`prewarm_server`]) if this worker should have one now (macOS,
+/// ZS9): a persistent, proving worker with the prewarm on, no server and no prewarm pending, and
+/// a host that has the prewarmed server's footprint available beyond the reserve, read now
+/// (`server_lifecycle::prewarm_fits`). `when` is logged; a skip is logged at info when `loud`
+/// (the handshake, after a warm-up) and at debug otherwise (every `Execute`).
+#[cfg(target_os = "macos")]
+fn start_prewarm(
+    held: &ServerHolders,
+    prewarm: &mut server_lifecycle::Prewarm<sp1_sdk::blocking::CudaProver>,
+    lifecycle: server_lifecycle::Lifecycle,
+    cuda_device_id: Option<u32>,
+    when: &str,
+    loud: bool,
+) {
+    if prewarm.is_pending()
+        || held.prover.is_some()
+        || !held.pk_cache.is_empty()
+        || !held.benchmark_keys.is_empty()
+        || !server_lifecycle::prewarm_at_handshake(
+            lifecycle,
+            server_lifecycle::prewarm_enabled(),
+            sp1_measure_only(),
+        )
+    {
+        return;
+    }
+    // ZS11: not while paused for memory: the pause's end prewarms (a start refused as paused would
+    // stay pending and keep that prewarm from coming).
+    if metal_tier::paused_now() {
+        tracing::info!(
+            "SP1 server prewarm ({when}) not started: paused for memory; it starts when the pause \
+             ends"
+        );
+        return;
+    }
+    // ZS11: the memory this start is about to take (the footprint of the largest setting it may
+    // start with), for a RISC Zero proof the dispatcher admits before it has: kept until the start
+    // has ended. Written BEFORE the busy marker is read (fix round 1): the dispatcher writes its
+    // busy marker before it reads this one, so of the two at least one sees the other.
+    let starting = metal_coexist::Starting::begin(
+        metal_coexist::starting_bytes(metal_tier::largest_start_setting()),
+        when,
+    );
+    // ZS11: not while RISC Zero work holds the Apple GPU (the dispatcher's busy marker): that work
+    // was admitted with the memory this server would take. Deferred to the idle loop, which starts
+    // it once the GPU is free (`prewarm_if_deferred`); the starting marker goes with `starting`.
+    if let Some(busy) = metal_coexist::gpu_busy() {
+        drop(starting);
+        metal_coexist::defer();
+        tracing::info!(
+            "SP1 server prewarm ({when}) deferred: {busy}; it starts when that work has ended"
+        );
+        return;
+    }
+    match server_lifecycle::prewarm_fits(server_lifecycle::available_bytes()) {
+        Ok(available) => {
+            tracing::info!(
+                "SP1 server prewarm ({when}): starting the server in the background ({:.1} GiB \
+                 available)",
+                available as f64 / (1u64 << 30) as f64
+            );
+            prewarm.start(
+                move |given_up| {
+                    let _starting = starting;
+                    prewarm_server(cuda_device_id, given_up)
+                },
+                drop_on_runtime::<sp1_sdk::blocking::CudaProver>,
+                end_server_processes,
+            );
+        }
+        Err(why) if loud => tracing::info!(
+            "SP1 server prewarm ({when}) skipped: {why}; the server starts with the first job"
+        ),
+        Err(why) => tracing::debug!("SP1 server prewarm ({when}) skipped: {why}"),
+    }
+}
+
+/// The idle loop's half of ZS11's deferral: a background server start that `start_prewarm` skipped
+/// because RISC Zero work held the Apple GPU starts once the GPU is free (and is deferred again
+/// while it is not). `start_prewarm` still applies its other conditions: a server already up, a job
+/// that started one meanwhile, the memory available.
+#[cfg(target_os = "macos")]
+fn prewarm_if_deferred(
+    held: &ServerHolders,
+    prewarm: &mut server_lifecycle::Prewarm<sp1_sdk::blocking::CudaProver>,
+    lifecycle: server_lifecycle::Lifecycle,
+    cuda_device_id: Option<u32>,
+) {
+    if !metal_coexist::take_deferred() {
+        return;
+    }
+    if metal_coexist::gpu_busy().is_some() {
+        metal_coexist::defer();
+        return;
+    }
+    start_prewarm(
+        held,
+        prewarm,
+        lifecycle,
+        cuda_device_id,
+        "after the RISC Zero work ended",
+        true,
+    );
+}
+
+/// Before a proving worker builds its CPU prover (`Execute` / `ProgramId`, `building`: it has none
+/// yet; macOS, ZS3): flag it ([`metal_tier::cpu_prover_coming`]), so that a server start from now on
+/// counts its 7 GiB, and when the server that is up or starting was chosen without it and the two
+/// do not fit together, end that server now, between jobs (a planned restart: the next start, the
+/// prewarm that follows or the next `Prove`, chooses again with the CPU prover counted). The CPU
+/// command is then answered, not refused: a refusal reaches the dispatcher's `Execute` path as an
+/// untyped error, which blacklists the job.
+#[cfg(target_os = "macos")]
+fn make_room_for_cpu_prover(
+    held: &mut ServerHolders,
+    prewarm: &mut server_lifecycle::Prewarm<sp1_sdk::blocking::CudaProver>,
+    building: bool,
+) {
+    if !building {
+        return;
+    }
+    let server_up = prewarm.is_pending()
+        || held.prover.is_some()
+        || !held.pk_cache.is_empty()
+        || !held.benchmark_keys.is_empty();
+    if let Err(why) = metal_tier::cpu_prover_coming(server_up) {
+        tracing::warn!(
+            "SP1 Metal: ending this worker's server before its CPU prover is built: {why}"
+        );
+        prewarm.abandon("the CPU prover does not fit beside its server");
+        retire_server(held, "the CPU prover does not fit beside it");
+    }
+}
+
+/// Before a `Prove` (macOS, ZS13b, owner option (c)): read what the dispatcher told about this
+/// proof (its guest marker, `metal_coexist::guest`: the guest's memory and, fix round 1, whether
+/// it was admitted at `2^27`'s charge only) and hand it to the tier choice
+/// ([`metal_tier::guest_coming`]), so that the server this proof starts counts the guest as growth
+/// (the shared rule then starts `2^27`, or refuses and pauses, when the guest keeps `2^28` out) and
+/// is capped to `2^27` when the proof was admitted so. When the server that is up or starting was
+/// chosen without it and the two do not fit together, or it runs above the admitted `2^27`, end
+/// that server now and wait for its memory (as a ZS3d tier switch does), so the proof's own start
+/// chooses again. The returned guard clears the guest when the job is over.
+#[cfg(target_os = "macos")]
+fn make_room_for_guest(
+    held: &mut ServerHolders,
+    prewarm: &mut server_lifecycle::Prewarm<sp1_sdk::blocking::CudaProver>,
+) -> metal_tier::GuestCharge {
+    let server_up = prewarm.is_pending()
+        || held.prover.is_some()
+        || !held.pk_cache.is_empty()
+        || !held.benchmark_keys.is_empty();
+    let (charge, fits) = metal_tier::guest_coming(server_up, metal_coexist::guest());
+    if let Err(why) = fits {
+        let before = metal_tier::before_restart();
+        prewarm.abandon("this proof's guest or admitted setting does not fit its server");
+        retire_server(
+            held,
+            "this proof's guest or admitted setting does not fit it",
+        );
+        let (waited, back) = metal_tier::wait_for_freed(before, ADAPT_FREED_WAIT);
+        tracing::warn!(
+            "SP1 Metal: ended this worker's server before the proof ({why}); its memory {} after \
+             {:.2}s; the proof's start chooses again with the guest counted",
+            if back { "was back" } else { "was not all back" },
+            waited.as_secs_f64()
+        );
+    }
+    charge
+}
+
+/// Before a proving worker starts a server for a `Prove` or `Benchmark` (macOS, ZS3): drop the CPU
+/// prover it holds (about 7 GiB, from an earlier `Execute` / `ProgramId`) when that is what keeps
+/// every server setting from fitting ([`metal_tier::cpu_prover_in_the_way`]), so that the job starts
+/// a server rather than be refused for as long as this worker lives. A pending prewarm is taken
+/// first (as `get_prover!` would): only a worker left with no server is checked. The next CPU
+/// command builds the CPU prover again (seconds).
+#[cfg(target_os = "macos")]
+fn release_cpu_prover_in_the_way(
+    held: &mut ServerHolders,
+    prewarm: &mut server_lifecycle::Prewarm<sp1_sdk::blocking::CudaProver>,
+    cpu_executor: &mut Option<sp1_sdk::blocking::CpuProver>,
+) {
+    if cpu_executor.is_none() || held.prover.is_some() {
+        return;
+    }
+    if prewarm.is_pending() {
+        if let Some(prewarmed) = prewarm.take() {
+            held.prover = Some(prewarmed);
+            return;
+        }
+    }
+    if let Some(why) = metal_tier::cpu_prover_in_the_way() {
+        tracing::warn!("SP1 Metal: dropping the CPU prover before the server starts: {why}");
+        drop(cpu_executor.take());
+    }
+}
+
+/// End every server process of this worker (and its Groth16 helper) and wait until they are gone:
+/// how an abandoned prewarm's server is ended (macOS, ZS9). Only called while no client in `held`
+/// exists (a prewarm is started only then, and taken before one is built).
+#[cfg(target_os = "macos")]
+fn end_server_processes() {
+    metal_tier::server_ended();
+    let servers = server_lifecycle::server_processes(macos_procs::SERVER_NAME_PREFIX);
+    if !servers.is_empty() {
+        let left = server_lifecycle::end_processes(&servers, server_lifecycle::RETIRE_WAIT);
+        if !left.is_empty() {
+            let pids: Vec<i32> = left.iter().map(|p| p.pid).collect();
+            tracing::warn!(
+                "prewarmed sp1-gpu-server {pids:?} still exiting (stuck in the kernel?)"
+            );
+        }
+    }
+}
+
+/// End this worker's server between jobs (macOS, ZS9): drop everything that holds the client (the
+/// prover and every key), which makes the SDK SIGKILL `sp1-gpu-server-metal`, then end its Groth16
+/// helper if one is left and wait until both have finished exiting, so the next server never runs
+/// beside this one and no client reaches it while it dies. Never during a proof. `why` is logged.
+///
+/// Not for a server whose device failed during a job: the worker ends then (`server_error`).
+#[cfg(target_os = "macos")]
+fn retire_server(held: &mut ServerHolders, why: &str) {
+    if held.prover.is_none() && held.pk_cache.is_empty() && held.benchmark_keys.is_empty() {
+        return;
+    }
+    let servers = server_lifecycle::server_processes(macos_procs::SERVER_NAME_PREFIX);
+    let started = Instant::now();
+    drop(std::mem::replace(held, ServerHolders::new()));
+    metal_tier::server_ended();
+    let left = server_lifecycle::end_processes(&servers, server_lifecycle::RETIRE_WAIT);
+    if left.is_empty() {
+        tracing::info!(
+            "ended sp1-gpu-server ({why}): {} process(es) gone in {:.2}s",
+            servers.len(),
+            started.elapsed().as_secs_f64()
+        );
+    } else {
+        let pids: Vec<i32> = left.iter().map(|p| p.pid).collect();
+        tracing::warn!(
+            "ended sp1-gpu-server ({why}), but {pids:?} still exiting after {:?} (stuck in the \
+             kernel?): the next server may start beside it",
+            server_lifecycle::RETIRE_WAIT
+        );
+    }
+}
+
+/// How often an idle worker loop looks at the runtime adaptation's level (macOS, ZS3d).
+#[cfg(target_os = "macos")]
+const ADAPT_TICK: Duration = Duration::from_secs(1);
+
+/// How long a tier switch waits for the ended server's memory to come back before the new start
+/// reads the Mac (macOS, ZS3d; `metal_tier::wait_for_freed`).
+#[cfg(target_os = "macos")]
+const ADAPT_FREED_WAIT: Duration = Duration::from_secs(10);
+
+/// The commands from the host, read on a thread of their own (macOS, ZS3d), so that the worker loop
+/// can act between jobs while it waits for the next one ([`adapt_between_jobs`]). The frames are
+/// read exactly as before, in order; the thread ends after the first error (EOF included), which
+/// the loop receives as the last item.
+#[cfg(target_os = "macos")]
+fn spawn_command_reader() -> std::sync::mpsc::Receiver<
+    std::result::Result<WorkerCommand, zkminer_prover_protocol::FrameError>,
+> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("ipc-commands".into())
+        .spawn(move || {
+            let mut stdin = BufReader::new(io::stdin().lock());
+            loop {
+                let next = read_message::<_, WorkerCommand>(&mut stdin);
+                // KS1D-WRK (U4): EOF or a read error on the command pipe means the dispatcher is
+                // gone (a SIGKILLed miner) or has let go of this worker without a `Shutdown`. End
+                // the server group and exit now, from this thread, even while the loop is in the
+                // middle of a proof that nobody will read; the loop would see it only after that
+                // proof.
+                if matches!(
+                    next,
+                    Err(zkminer_prover_protocol::FrameError::UnexpectedEof
+                        | zkminer_prover_protocol::FrameError::Io(_))
+                ) {
+                    macos_procs::end_worker(macos_procs::Ending::StdinClosed);
+                }
+                // After a `Shutdown` the dispatcher closes the pipe: that EOF must not cut the
+                // loop's clean exit short, so nothing more is read.
+                let last = next.is_err() || matches!(next, Ok(WorkerCommand::Shutdown));
+                if tx.send(next).is_err() || last {
+                    break;
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::error!("could not start the command reader thread: {e}");
+    }
+    rx
+}
+
+/// Log why a job or benchmark found no server: at ERROR, except a refusal while SP1 on Metal is
+/// paused for memory (ZS3d), which is the pause working and is logged at INFO (fix round 2).
+fn log_server_refusal(message: &str) {
+    #[cfg(target_os = "macos")]
+    if metal_tier::is_paused_refusal(message) {
+        tracing::info!("{message}");
+        return;
+    }
+    tracing::error!("{message}");
+}
+
+/// Act on the runtime adaptation's level between jobs (macOS, ZS3d; `metal_tier::between_jobs`):
+/// restart the server with the new level (a downshift, or when idle an upshift), end it (and drop
+/// a CPU prover held) while paused, or prewarm one when the pause ends. Never during a proof: the
+/// worker loop calls this only while it waits for a command (`urgent_only` false) and before it
+/// starts a job (`true`: an upshift waits for an idle moment, for at most
+/// `metal_tier::UPSHIFT_MAX_DEFERRED_JOBS` jobs). The restart is `retire_server` then
+/// `start_prewarm` (ZS9's planned restart), so the next job finds the new server warm.
+#[cfg(target_os = "macos")]
+fn adapt_between_jobs(
+    held: &mut ServerHolders,
+    prewarm: &mut server_lifecycle::Prewarm<sp1_sdk::blocking::CudaProver>,
+    cpu_executor: &mut Option<sp1_sdk::blocking::CpuProver>,
+    lifecycle: server_lifecycle::Lifecycle,
+    cuda_device_id: Option<u32>,
+    urgent_only: bool,
+) {
+    let server_up = prewarm.is_pending()
+        || held.prover.is_some()
+        || !held.pk_cache.is_empty()
+        || !held.benchmark_keys.is_empty();
+    let Some(step) = metal_tier::between_jobs(server_up, urgent_only) else {
+        return;
+    };
+    match step {
+        metal_tier::Step::Restart(why) => {
+            let started = Instant::now();
+            let before = metal_tier::before_restart();
+            prewarm.abandon(&why);
+            retire_server(held, &why);
+            let ended = started.elapsed();
+            // The ended server's pages come back to free + inactive after it has exited: the new
+            // start must not read them as missing.
+            let (waited, back) = metal_tier::wait_for_freed(before, ADAPT_FREED_WAIT);
+            tracing::info!(
+                "SP1 Metal adaptation: {why}; the old server ended in {:.2}s, its memory {} after \
+                 {:.2}s more; starting the new one",
+                ended.as_secs_f64(),
+                if back { "was back" } else { "was not all back" },
+                waited.as_secs_f64()
+            );
+            start_prewarm(
+                held,
+                prewarm,
+                lifecycle,
+                cuda_device_id,
+                "after a tier switch",
+                true,
+            );
+        }
+        metal_tier::Step::Retire(why) => {
+            prewarm.abandon(&why);
+            retire_server(held, &why);
+            // A CPU prover this worker holds (about 5.6 GiB, ZS3) is dropped too: nothing proves
+            // while paused, and the next `Execute` / `ProgramId` rebuilds it. malloc keeps part of
+            // what it held (ZS3: 7.11 -> 5.63 GiB), so only a respawn frees all of it (hand-off).
+            if cpu_executor.take().is_some() {
+                tracing::info!("SP1 Metal adaptation: dropped the CPU prover while paused");
+            }
+        }
+        metal_tier::Step::Prewarm(why) => {
+            tracing::info!("SP1 Metal adaptation: {why}");
+            start_prewarm(
+                held,
+                prewarm,
+                lifecycle,
+                cuda_device_id,
+                "after the pause ended",
+                true,
+            );
+        }
+    }
 }
 
 /// Workers that run requester guests are confined. Before the first command that runs one or reaches
@@ -895,7 +1943,21 @@ fn server_needs_no_download() -> std::result::Result<(), String> {
                 server.display()
             )),
         },
-        #[cfg(not(target_os = "linux"))]
+        // On a Mac, that it is the Metal build, likewise (SP1 Metal port ZS1).
+        #[cfg(target_os = "macos")]
+        _ => match server_capability(&server, PROBE_TIMEOUT) {
+            Capability::Present => Ok(()),
+            Capability::Absent(why) => Err(format!(
+                "{}: {why}",
+                zkminer_prover_protocol::types::WORKER_DECLINED
+            )),
+            Capability::Unknown(why) => Err(format!(
+                "could not tell whether {} is the Metal build of sp1-gpu-server ({why}), so this \
+                 worker starts no server",
+                server.display()
+            )),
+        },
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         _ => Ok(()),
     }
 }
@@ -938,13 +2000,24 @@ fn has_finished_exiting(stat: &str) -> bool {
     exited && threads.is_some_and(|n| n <= 1)
 }
 
+/// macOS: the socket of this worker's own server on card `device`, as the SDK names it from this
+/// process's `SP1_GPU_SERVER_NAME`; `None` for a measure-only worker, which starts no server.
+#[cfg(target_os = "macos")]
+fn own_server_socket(device: Option<u32>) -> Option<std::path::PathBuf> {
+    if sp1_measure_only() {
+        return None;
+    }
+    let name = std::env::var("SP1_GPU_SERVER_NAME").unwrap_or_default();
+    server_socket_path(&name, device.unwrap_or(0))
+}
+
 /// The socket a server named `server_name` listens on for `device`, as the SDK's own `socket_path`
 /// names it (`the_socket_name_is_the_sdks` holds the two together). The SDK's reads this process's
 /// environment, which says nothing about an orphan started by another worker.
 ///
 /// `None` for a name no socket could have: this comes from a process's environment and ends up
 /// being unlinked.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn server_socket_path(server_name: &str, device: u32) -> Option<std::path::PathBuf> {
     if server_name.contains('/') {
         return None;
@@ -1037,8 +2110,34 @@ fn server_still_exiting(pid: i32) -> bool {
 /// `wait` is zero at startup, inside the handshake's budget, and [`ORPHAN_EXIT_WAIT`] just before a
 /// server starts, where the scan finds again whatever is still exiting.
 fn reap_orphaned_gpu_servers(our_device: Option<u32>, wait: Duration) {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = (our_device, wait);
+    // macOS (ZS2, Z5): no `/proc`; the same rule through libproc (`macos_procs`). An orphan's
+    // parent is launchd. macOS shows no process another's environment, so the socket removed is
+    // this card's (a Mac has one GPU), right after the SIGKILL and before the wait, as on Linux.
+    #[cfg(target_os = "macos")]
+    {
+        // KS1D-WRK: first any worker of this install its dispatcher left (U4), with its server
+        // group, so that its server is found below if it is still exiting.
+        macos_procs::reap_orphaned_workers(wait);
+        // Our own card's socket too, as below: the SDK names it from this process's
+        // `SP1_GPU_SERVER_NAME`. A measure-only worker starts no server and has no card.
+        let own = own_server_socket(our_device);
+        // KS1F: only the server this worker would run (`~/.sp1/bin/sp1-gpu-server-metal`, as the
+        // SDK starts it), by its executable's path, never one only named so. Without `$HOME`
+        // there is no such path, and nothing is ended.
+        match warmup::server_path() {
+            Ok(server) => {
+                macos_procs::reap_orphaned_servers(
+                    macos_procs::SERVER_NAME_PREFIX,
+                    &server,
+                    own,
+                    wait,
+                );
+            }
+            Err(e) => tracing::warn!("not looking for orphaned servers: {e}"),
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -1496,6 +2595,12 @@ fn sp1_measure_only() -> bool {
 static SERVER_ROUTE_FAILURE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 fn sp1_usability() -> Result<(), String> {
+    // First, on a Mac, the kill switch (SP1 Metal port KS1): while SP1 on Metal is off on this host,
+    // the worker declines with the switch's reason, whatever else holds.
+    #[cfg(target_os = "macos")]
+    if let Some(why) = metal_device::switch_refusal_here() {
+        return Err(why);
+    }
     if let Some(e) = SERVER_ROUTE_FAILURE.get() {
         return Err(format!("sp1-gpu-server cannot be started confined: {e}"));
     }
@@ -1534,6 +2639,24 @@ fn sp1_usability() -> Result<(), String> {
     // the kernel driver's own /proc entries agree.
     // An AMD or Intel card's build of the server (`SP1_GPU_SERVER_NAME`) has its own pins and needs no
     // NVIDIA GPU; its --version is still checked below.
+    //
+    // On a Mac the worker drives the Apple GPU through the Metal build of the server instead (SP1
+    // Metal port ZS1, Z2): an Apple Silicon Mac and that build, or a decline that says why.
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(why) = metal_device::server_refusal(&warmup::server_name()) {
+            return Err(why);
+        }
+        if let Err(why) = metal_device::support() {
+            return Err(why.clone());
+        }
+        // D2 (ZS3): a Mac below 24 GB is declined here, by its installed RAM, and so is one on
+        // which even the best case (RAM less macOS's wired memory) cannot fit the server's smaller
+        // settings; how much is available now is decided when the server starts (`build_prover`).
+        if let Some(why) = metal_tier::static_refusal() {
+            return Err(why);
+        }
+    }
     let (gpu_available, _) = detect_gpu();
     if warmup::drives_cuda() && !gpu_available && !nvidia_gpu_in_proc() {
         return Err(
@@ -1600,7 +2723,26 @@ fn sp1_usability() -> Result<(), String> {
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        // On a Mac: that it is the Metal build (SP1 Metal port V0's `--capabilities`).
+        #[cfg(target_os = "macos")]
+        Outcome::Ran { success: true, .. } => {
+            let timeout = PROBE_TIMEOUT
+                .saturating_sub(probed.elapsed())
+                .max(Duration::from_secs(1));
+            match server_capability(&server, timeout) {
+                Capability::Present => Ok(()),
+                Capability::Absent(why) => Err(why),
+                Capability::Unknown(why) => {
+                    tracing::warn!(
+                        "could not tell whether {} is the Metal build of sp1-gpu-server ({why}); \
+                         leaving SP1 advertised, and checking again before its server starts",
+                        server.display()
+                    );
+                    Ok(())
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         Outcome::Ran { success: true, .. } => {
             let _ = probed;
             Ok(())
@@ -1691,9 +2833,11 @@ fn sp1_usability() -> Result<(), String> {
 /// names in `/dev/shm`. The confinement gives no SP1 process `/dev/shm`, so a server without it
 /// fails every proof, after the job is claimed. A server built before the flag reports the same
 /// `--version` and refuses `--capabilities`.
+#[cfg(target_os = "linux")]
 const SERVER_CAPABILITY: &str = "fd-shared-memory";
 
-/// Whether the server has [`SERVER_CAPABILITY`].
+/// Whether the server has [`SERVER_CAPABILITY`] (on a Mac: `metal_device::SERVER_CAPABILITIES`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, PartialEq)]
 enum Capability {
     Present,
@@ -1715,6 +2859,7 @@ fn server_capability(server: &std::path::Path, timeout: Duration) -> Capability 
 }
 
 /// [`server_capability`]'s verdict on what the probe gave.
+#[cfg(target_os = "linux")]
 fn capability_of(server: &std::path::Path, outcome: Outcome, stdout: &str) -> Capability {
     let lacks = |detail: String| {
         Capability::Absent(format!(
@@ -1731,6 +2876,54 @@ fn capability_of(server: &std::path::Path, outcome: Outcome, stdout: &str) -> Ca
             } else {
                 lacks(format!(
                     "its --capabilities do not include {SERVER_CAPABILITY}"
+                ))
+            }
+        }
+        Outcome::Ran { stderr, .. } => lacks(format!(
+            "it is older than --capabilities ({})",
+            stderr.lines().next().unwrap_or("").trim()
+        )),
+        Outcome::SpawnFailed {
+            err,
+            transient: false,
+        } => lacks(format!("it cannot be run ({err})")),
+        Outcome::SpawnFailed { err, .. } => Capability::Unknown(err.to_string()),
+        Outcome::TimedOut { .. } => Capability::Unknown("--capabilities timed out".to_string()),
+        Outcome::Unsettled(e) => Capability::Unknown(e.to_string()),
+    }
+}
+
+/// Runs `server --capabilities`, bounded by `timeout`, and checks it is the Metal build: it lists
+/// every one of `metal_device::SERVER_CAPABILITIES` (SP1 Metal port V0, ZS1).
+#[cfg(target_os = "macos")]
+fn server_capability(server: &std::path::Path, timeout: Duration) -> Capability {
+    let (outcome, stdout) = proc::output_with_timeout_capturing_stdout(
+        std::process::Command::new(server).arg("--capabilities"),
+        timeout,
+        PROBE_STDERR_CAP,
+    );
+    metal_capability_of(server, outcome, &stdout)
+}
+
+/// The macOS [`server_capability`]'s verdict on what the probe gave.
+#[cfg(target_os = "macos")]
+fn metal_capability_of(server: &std::path::Path, outcome: Outcome, stdout: &str) -> Capability {
+    let lacks = |detail: String| {
+        Capability::Absent(format!(
+            "{} is not the Metal build of sp1-gpu-server, which is the only one that runs on a \
+             Mac: {detail}. Install the sp1-gpu-server-metal this release ships",
+            server.display()
+        ))
+    };
+    match outcome {
+        Outcome::Ran { success: true, .. } => {
+            let missing = metal_device::missing_capabilities(stdout);
+            if missing.is_empty() {
+                Capability::Present
+            } else {
+                lacks(format!(
+                    "its --capabilities do not include {}",
+                    missing.join(", ")
                 ))
             }
         }
@@ -2128,7 +3321,11 @@ impl Drop for ProgressPoller {
 }
 
 fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
+    // macOS (ZS3d): read on a thread of its own, so the loop can adapt between jobs.
+    #[cfg(not(target_os = "macos"))]
     let mut stdin = BufReader::new(io::stdin().lock());
+    #[cfg(target_os = "macos")]
+    let commands = spawn_command_reader();
     // Shared, so the progress poller can report while a proof runs (see `ProgressPoller`).
     let shared: IpcOut =
         std::sync::Arc::new(std::sync::Mutex::new(Box::new(BufWriter::new(ipc_stdout))));
@@ -2144,6 +3341,13 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
     // fresh GPU-resident key per proof (the old code mem::forget'd the key each time). VRAM is now
     // bounded to O(unique ELFs) instead of O(proofs).
     let mut held = ServerHolders::new();
+    // macOS (ZS9): when the server runs (persistent or per job), and the server the handshake
+    // starts in the background. See `server_lifecycle`.
+    #[cfg(target_os = "macos")]
+    let lifecycle = server_lifecycle::lifecycle();
+    #[cfg(target_os = "macos")]
+    let mut prewarm: server_lifecycle::Prewarm<sp1_sdk::blocking::CudaProver> =
+        server_lifecycle::Prewarm::idle();
     // Lazy CPU prover used ONLY for the pre-claim EXECUTE (cycle-measurement) path. SP1 execution is
     // pure CPU emulation, so measuring on a `CpuProver` yields the identical cycle count the CUDA
     // prover would while never spinning up `sp1-gpu-server` — keeping the sizing path as cheap as
@@ -2265,6 +3469,18 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
     /// `set_var` is sound here: this runs once, before any prover or server exists, on the single
     /// thread that has not yet spawned anything.
     fn apply_sp1_worker_tuning(scale: f64, available_vram: Option<u64>, total_vram: Option<u64>) {
+        // On a Mac the Metal server's settings own these knobs (SP1 Metal port ZS3, Z10: one
+        // budget for unified memory). The CUDA tables' element-threshold cap and the scaled
+        // `SP1_WORKER_*` counts would override the 2^27 / 2^28 rows whose measured footprints the
+        // choice at server start is made from. What an operator set by hand still reaches the
+        // server, which reads it.
+        if cfg!(target_os = "macos") {
+            tracing::info!(
+                "SP1 on Metal: the CUDA host and VRAM tuning is not applied; the server's Metal \
+                 settings (SP1_METAL_TIER_SETTINGS, chosen at server start) size it"
+            );
+            return;
+        }
         // The element threshold is settled FIRST and unconditionally, because the two inputs are
         // independent: a host with plenty of RAM gives `scale >= 1.0` and no host-derived threshold,
         // while the card it is attached to may still be half full. Returning early on `scale` alone —
@@ -2343,16 +3559,52 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
         ($p:expr) => {
             match $p {
                 Some(ref mut p) => Ok(p),
-                None => match build_prover(cuda_device_id) {
-                    Ok(built) => Ok($p.insert(built)),
-                    Err(msg) => Err(msg),
-                },
+                None => {
+                    // macOS (ZS9): the server the handshake started in the background, waited
+                    // for; a fresh start only if it gave none.
+                    #[cfg(target_os = "macos")]
+                    let built = match prewarm.take() {
+                        Some(prewarmed) => Ok(prewarmed),
+                        None => build_prover(cuda_device_id),
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let built = build_prover(cuda_device_id);
+                    match built {
+                        Ok(built) => Ok($p.insert(built)),
+                        Err(msg) => Err(msg),
+                    }
+                }
             }
         };
     }
 
     loop {
-        let cmd: WorkerCommand = match read_message(&mut stdin) {
+        // macOS (ZS3d): while no command is waiting, act on the runtime adaptation (a tier switch,
+        // a pause, a resume): between jobs, never during one.
+        #[cfg(target_os = "macos")]
+        let next = loop {
+            match commands.recv_timeout(ADAPT_TICK) {
+                Ok(next) => break next,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    adapt_between_jobs(
+                        &mut held,
+                        &mut prewarm,
+                        &mut cpu_executor,
+                        lifecycle,
+                        cuda_device_id,
+                        false,
+                    );
+                    // ZS11: a background start deferred while RISC Zero held the GPU.
+                    prewarm_if_deferred(&held, &mut prewarm, lifecycle, cuda_device_id);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err(zkminer_prover_protocol::FrameError::UnexpectedEof)
+                }
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let next = read_message(&mut stdin);
+        let cmd: WorkerCommand = match next {
             Ok(cmd) => cmd,
             Err(zkminer_prover_protocol::FrameError::UnexpectedEof) => {
                 tracing::info!("Host closed stdin, shutting down");
@@ -2363,6 +3615,9 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 break;
             }
         };
+        // macOS (ZS3): a CPU prover the previous command flagged is built by now, or not coming.
+        #[cfg(target_os = "macos")]
+        metal_tier::command_arrived();
 
         match cmd {
             WorkerCommand::Hello { protocol_version } => {
@@ -2407,6 +3662,25 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                     worker_version: WORKER_VERSION.to_string(),
                 };
                 write_message(&mut stdout, &resp)?;
+                // macOS (ZS9): the handshake passed (the kill switch and the Mac checks of
+                // `sp1_usability`), so start the server in the background now: the first job then
+                // finds it running, its prover built and its pipeline states made.
+                // macOS (ZS3d): adapt the server's settings to the memory available from now on (a
+                // proving worker only; off when the operator forced a setting). Before the prewarm,
+                // so that its server start is the adaptation's first.
+                #[cfg(target_os = "macos")]
+                if !sp1_measure_only() {
+                    metal_tier::adapt_start();
+                }
+                #[cfg(target_os = "macos")]
+                start_prewarm(
+                    &held,
+                    &mut prewarm,
+                    lifecycle,
+                    cuda_device_id,
+                    "after the handshake",
+                    true,
+                );
             }
 
             WorkerCommand::Capabilities => {
@@ -2442,6 +3716,38 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                     write_message(&mut stdout, &resp)?;
                     continue;
                 }
+                // R2 (ZS4): only Metal compress is benchmarked. Refused before this arm builds a
+                // prover, so the host fails this slot's benchmark with the reason instead of pricing
+                // it. The worker's background prewarm (after the handshake and after the warm-up)
+                // may already have started the hybrid server for jobs; it is not used here.
+                if let Some(why) = hybrid_benchmark_refusal() {
+                    tracing::error!("{why}");
+                    let resp = WorkerResponse::Error {
+                        request_id: 0,
+                        kind: ErrorKind::Internal,
+                        message: why,
+                    };
+                    write_message(&mut stdout, &resp)?;
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                metal_start::log_power_state("benchmark");
+                // macOS (ZS3d): a downshift or a pause decided while idle is applied first.
+                #[cfg(target_os = "macos")]
+                adapt_between_jobs(
+                    &mut held,
+                    &mut prewarm,
+                    &mut cpu_executor,
+                    lifecycle,
+                    cuda_device_id,
+                    true,
+                );
+                #[cfg(target_os = "macos")]
+                release_cpu_prover_in_the_way(&mut held, &mut prewarm, &mut cpu_executor);
+                // macOS (ZS3d): from here to the end of the job the adaptation's samples count only
+                // against the level (the Groth16 helper's phase inflates the reading).
+                #[cfg(target_os = "macos")]
+                let _proof_running = metal_tier::proof_running();
                 match get_prover!(held.prover) {
                     Ok(p) => {
                         if let Err(refused) = guest_may_run(0, true) {
@@ -2502,9 +3808,14 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                             server_lost = Some(lost);
                             break;
                         }
+                        // macOS (ZS9): a per-job worker ends its server after each job.
+                        #[cfg(target_os = "macos")]
+                        if server_lifecycle::retire_after_job(lifecycle) {
+                            retire_server(&mut held, "per-job lifecycle, after a benchmark");
+                        }
                     }
                     Err(message) => {
-                        tracing::error!("{message}");
+                        log_server_refusal(&message);
                         let resp = WorkerResponse::Error {
                             request_id: 0,
                             kind: ErrorKind::Internal,
@@ -2548,13 +3859,44 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                     write_message(&mut stdout, &resp)?;
                     continue;
                 }
+                // macOS (ZS3): a CPU prover held from an earlier `Execute` is dropped first when it is
+                // what keeps every server setting out.
+                // macOS (ZS3d): a downshift or a pause decided while idle is applied first.
+                #[cfg(target_os = "macos")]
+                adapt_between_jobs(
+                    &mut held,
+                    &mut prewarm,
+                    &mut cpu_executor,
+                    lifecycle,
+                    cuda_device_id,
+                    true,
+                );
+                // macOS (ZS13b): this proof's guest memory, as the dispatcher charged it, counts in
+                // the choice of the server's setting until the job is answered; a running server it
+                // does not fit beside is ended first.
+                #[cfg(target_os = "macos")]
+                let _guest = make_room_for_guest(&mut held, &mut prewarm);
+                #[cfg(target_os = "macos")]
+                release_cpu_prover_in_the_way(&mut held, &mut prewarm, &mut cpu_executor);
+                // macOS (ZS3d): from here to the end of the job the adaptation's samples count only
+                // against the level (the Groth16 helper's phase inflates the reading).
+                #[cfg(target_os = "macos")]
+                let _proof_running = metal_tier::proof_running();
                 // The server first, then the confinement: once confined, this worker can start none.
                 let prover_for_proof = match get_prover!(held.prover) {
                     Ok(p) => p,
                     Err(message) => {
                         // A DECLINE, answered on the protocol, rather than a panic the dispatcher can
                         // only read as "the worker vanished". See `build_prover`.
-                        tracing::error!("{message}");
+                        log_server_refusal(&message);
+                        // macOS (ZS11, fix round 1): a refusal while the adaptation is paused (it
+                        // was, or this very start's refusal paused it; not a decline) is marked for
+                        // the dispatcher before it is sent, so it is a free wait there. Told by this
+                        // worker's own state, not by the message's text alone.
+                        #[cfg(target_os = "macos")]
+                        if metal_tier::refused_as_paused(&message) {
+                            metal_coexist::note_refused_while_paused(request_id);
+                        }
                         let resp = WorkerResponse::Error {
                             request_id,
                             kind: ErrorKind::Internal,
@@ -2661,6 +4003,11 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                         write_message(&mut stdout, &resp)?;
                     }
                 }
+                // macOS (ZS9): a per-job worker ends its server after each job, once answered.
+                #[cfg(target_os = "macos")]
+                if server_lifecycle::retire_after_job(lifecycle) {
+                    retire_server(&mut held, "per-job lifecycle, after a proof");
+                }
             }
 
             WorkerCommand::Cancel { request_id } => {
@@ -2699,9 +4046,25 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 // A worker that proves starts its server before it confines itself (which takes
                 // `connect` away); one that only measures keeps no socket at all.
                 let keep_server = !sp1_measure_only();
+                // macOS (ZS9): not confined, so it needs no server first, and it neither starts
+                // one nor waits for the prewarm (a CPU command must not wait for a GPU setup). A
+                // persistent worker with no server prewarms in the background instead, if it fits.
+                #[cfg(target_os = "macos")]
+                let keep_server = keep_server && {
+                    make_room_for_cpu_prover(&mut held, &mut prewarm, cpu_executor.is_none());
+                    start_prewarm(
+                        &held,
+                        &mut prewarm,
+                        lifecycle,
+                        cuda_device_id,
+                        "beside a CPU command",
+                        false,
+                    );
+                    false
+                };
                 if keep_server {
                     if let Err(message) = get_prover!(held.prover) {
-                        tracing::error!("{message}");
+                        log_server_refusal(&message);
                         write_message(
                             &mut stdout,
                             &WorkerResponse::Error {
@@ -2823,9 +4186,25 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 // A worker that proves starts its server before it confines itself (which takes
                 // `connect` away); one that only measures keeps no socket at all.
                 let keep_server = !sp1_measure_only();
+                // macOS (ZS9): not confined, so it needs no server first, and it neither starts
+                // one nor waits for the prewarm (a CPU command must not wait for a GPU setup). A
+                // persistent worker with no server prewarms in the background instead, if it fits.
+                #[cfg(target_os = "macos")]
+                let keep_server = keep_server && {
+                    make_room_for_cpu_prover(&mut held, &mut prewarm, cpu_executor.is_none());
+                    start_prewarm(
+                        &held,
+                        &mut prewarm,
+                        lifecycle,
+                        cuda_device_id,
+                        "beside a CPU command",
+                        false,
+                    );
+                    false
+                };
                 if keep_server {
                     if let Err(message) = get_prover!(held.prover) {
-                        tracing::error!("{message}");
+                        log_server_refusal(&message);
                         write_message(
                             &mut stdout,
                             &WorkerResponse::Error {
@@ -2910,20 +4289,36 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
             }
 
             WorkerCommand::Warmup { request_id } => {
+                // macOS (ZS9): the circuit preparation below (12-14 GiB at peak on a host that
+                // has not built the stripped circuit yet) never runs beside a server (8.1 GiB
+                // prewarmed, 5.1 GiB after a job): a prewarm in flight is ended without waiting for
+                // its setup, and a held server is retired. Both are prewarmed again after.
+                #[cfg(target_os = "macos")]
+                {
+                    prewarm.abandon("before the warm-up's circuit preparation");
+                    retire_server(&mut held, "before the warm-up's circuit preparation");
+                }
                 // Outside any proof's watchdog: the artifact download alone can take minutes.
                 tracing::info!("warming up: Groth16 circuit artifacts and helper setup");
-                let resp = match warmup::warm_up(&mut |status, done_bytes, total_bytes| {
-                    // A closed pipe is reported by the final answer's write below.
-                    let _ = write_message(
-                        &mut stdout,
-                        &WorkerResponse::SetupProgress {
-                            request_id,
-                            status: status.to_string(),
-                            done_bytes,
-                            total_bytes,
-                        },
-                    );
-                }) {
+                // Test aid (ZS4, a Mac only): `ZKMINER_TEST_FORCE_FAIL=warmup` fails it before any
+                // work. Elsewhere `force_fail_knob` is `None` and the warm-up runs as before.
+                let forced = forced_failure_in(force_fail_knob().as_deref(), "warmup");
+                let warmed = match forced {
+                    Some(forced) => Err(anyhow::anyhow!("{forced}")),
+                    None => warmup::warm_up(&mut |status, done_bytes, total_bytes| {
+                        // A closed pipe is reported by the final answer's write below.
+                        let _ = write_message(
+                            &mut stdout,
+                            &WorkerResponse::SetupProgress {
+                                request_id,
+                                status: status.to_string(),
+                                done_bytes,
+                                total_bytes,
+                            },
+                        );
+                    }),
+                };
+                let resp = match warmed {
                     Ok(report) => {
                         tracing::info!("warm-up done: {}", report.summary);
                         WorkerResponse::WarmupDone {
@@ -2942,6 +4337,15 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                     }
                 };
                 write_message(&mut stdout, &resp)?;
+                #[cfg(target_os = "macos")]
+                start_prewarm(
+                    &held,
+                    &mut prewarm,
+                    lifecycle,
+                    cuda_device_id,
+                    "after the warm-up",
+                    true,
+                );
             }
 
             WorkerCommand::Shutdown => {
@@ -2951,6 +4355,11 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
         }
     }
 
+    // macOS (ZS9): a server still starting in the background is ended without waiting for its
+    // setup (the dispatcher's shutdown waits 5 s before it kills the group). An error return
+    // above ends it the same way, when `prewarm` is dropped.
+    #[cfg(target_os = "macos")]
+    prewarm.abandon("the worker is exiting");
     // `held` is dropped on the way out, which releases the GPU, and ends the server: without that,
     // a clean exit would leave it running, holding ~18.6 GB of VRAM. After a lost connection too,
     // as a server can close its connection and live on.
@@ -2961,6 +4370,12 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
 }
 
 fn detect_gpu() -> (bool, Option<String>) {
+    // A Mac has no nvidia-smi to ask: its one GPU is the Apple GPU, which the Metal build of the
+    // server drives (SP1 Metal port ZS1). An unsupported Mac reports none; `metal_device` says why.
+    #[cfg(target_os = "macos")]
+    if let Ok(gpu) = metal_device::support() {
+        return (true, Some(gpu.name.clone()));
+    }
     // Bounded, because this is the OTHER fork inside the Hello handshake and the one most
     // likely to hang: `nvidia-smi` blocks in the driver after an Xid, a bus fall-off or an
     // ECC remap. Bounding the `sp1-gpu-server` probe while leaving this unbounded would have
@@ -3205,7 +4620,16 @@ fn with_peak_rss_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
     (out, peak_kb.load(Ordering::Relaxed).saturating_mul(1024))
 }
 
-#[cfg(not(target_os = "linux"))]
+/// macOS (ZS2, Z8): how far the worker's whole group grew during `f`, over its footprint when `f`
+/// started (`macos_procs::with_peak_footprint_sampling`). The portable executor runs in this
+/// process, so the growth stands where Linux has the executor child's RSS: not the `CpuProver`
+/// built before it, nor a warm server the host already counts.
+#[cfg(target_os = "macos")]
+fn with_peak_rss_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
+    macos_procs::with_peak_footprint_sampling(f)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn with_peak_rss_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
     (f(), 0)
 }
@@ -3489,7 +4913,9 @@ fn run_proof(
     if pk_cache.contains(&key) {
         pk_cache.touch(&key);
     } else {
-        let pk = prover.setup(Elf::from(elf)).map_err(sdk_error)?;
+        let pk = prover
+            .setup(Elf::from(elf))
+            .map_err(|e| server_error(prover, e))?;
         // LRU-evict to bound host RAM + VRAM; free each evicted key's GPU memory in a runtime.
         for evicted in pk_cache.insert(key, pk) {
             tracing::info!(
@@ -3540,7 +4966,11 @@ fn run_proof(
     // Generate Groth16 proof for on-chain verification.
     // The SP1 on-chain verifier expects: vkey_hash[0..4] || encoded_groth16_proof
     let start = Instant::now();
-    let proof = prover.prove(pk, stdin).groth16().run().map_err(sdk_error)?;
+    let proof = prover
+        .prove(pk, stdin)
+        .groth16()
+        .run()
+        .map_err(|e| server_error(prover, e))?;
     let duration_secs = start.elapsed().as_secs_f64();
 
     // The proof must be of THIS job's input, which `verify` below cannot say: a valid proof of another
@@ -3729,6 +5159,11 @@ fn benchmark_program(
 ) -> Result<BenchmarkEntry> {
     use sp1_sdk::blocking::{Elf, ProveRequest, Prover, SP1Stdin};
 
+    // Test aid (ZS4, a Mac only): fail this step before the GPU sees it. See `FORCE_FAIL_ENV`.
+    if let Some(forced) = forced_benchmark_failure(force_fail_knob().as_deref(), name) {
+        anyhow::bail!("{forced}");
+    }
+
     let mut stdin = SP1Stdin::new();
     stdin.write_slice(input);
 
@@ -3747,20 +5182,28 @@ fn benchmark_program(
     let started = Instant::now();
     // At once into `keys`, which is released in a runtime however this ends. A local here would be
     // dropped outside one by a panic, panicking again while unwinding, which aborts.
-    keys.push(prover.setup(Elf::from(elf)).map_err(sdk_error)?);
+    keys.push(
+        prover
+            .setup(Elf::from(elf))
+            .map_err(|e| server_error(prover, e))?,
+    );
     let pk = keys.last().expect("just pushed");
     let setup_secs = started.elapsed().as_secs_f64();
 
     // STARK: the core shard proofs and the recursion that compresses them into one constant-size
     // proof. This used to run in the SDK's default Core mode, which stops before the recursion — and
     // the recursion scales with shard count, so it belongs here rather than with the wrap.
+    // The power state over the timed proof (ZS4): read before the stopwatch starts and merged with
+    // a reading after it stops, outside the timed region.
+    let power_before = bench_power_state();
     let started = Instant::now();
     let proof = prover
         .prove(pk, stdin.clone())
         .compressed()
         .run()
-        .map_err(|e| sdk_error(e).context("prove failed"))?;
+        .map_err(|e| server_error(prover, e).context("prove failed"))?;
     let duration_secs = started.elapsed().as_secs_f64();
+    let power_state = bench_power_state_over(name, power_before);
 
     // Verify the proof locally — catches GPU output corruption before polluting
     // the benchmark cache with invalid throughput numbers.
@@ -3799,7 +5242,7 @@ fn benchmark_program(
                 }
             }
             Err(e) => {
-                let e = sdk_error(e);
+                let e = server_error(prover, e);
                 tracing::error!("{name}: Groth16 prove failed — not reporting a wrap time: {e}");
                 if e.is::<ServerLost>() {
                     *server_lost = Some(e);
@@ -3833,8 +5276,9 @@ fn benchmark_program(
         weight,
         precompile,
         wrap_secs,
-        // Protocol v12 of the macOS line, v17 since W11-ON37 (W7-M11): only the Metal worker reads a power state.
-        power_state: None,
+        // Protocol v12 of the macOS line, v17 since W11-ON37 (W7-M11): the Mac's power state over
+        // the STARK, as the RISC Zero Metal worker reports it (SP1 Metal port ZS4); `None` off a Mac.
+        power_state,
     })
 }
 
@@ -4112,6 +5556,420 @@ mod orphan_exit_tests {
             let gpu = body.find("get_prover!(").expect(arm);
             assert!(gpu < confine, "{arm}");
         }
+    }
+}
+
+/// ZS9 (SP1 Metal port): the server lifecycle is wired where `server_lifecycle` says it is.
+#[cfg(all(test, target_os = "macos"))]
+mod macos_zs9_tests {
+    /// The body of `fn <name>(` up to the next top-level item.
+    fn body_of<'a>(source: &'a str, name: &str) -> &'a str {
+        let body = source
+            .split_once(&format!("\nfn {name}("))
+            .unwrap_or_else(|| panic!("no fn {name}"))
+            .1;
+        &body[..body.find("\n}\n").unwrap()]
+    }
+
+    /// The text of the worker loop's arm `arm`, up to the next arm.
+    fn arm_of<'a>(worker_loop: &'a str, arm: &str) -> &'a str {
+        let body = worker_loop
+            .split_once(arm)
+            .unwrap_or_else(|| panic!("no arm {arm}"))
+            .1;
+        &body[..body
+            .find("\n            WorkerCommand::")
+            .unwrap_or(body.len())]
+    }
+
+    fn worker_loop() -> &'static str {
+        body_of(include_str!("main.rs"), "run_worker_loop")
+    }
+
+    fn before(text: &str, first: &str, second: &str) -> bool {
+        match (text.find(first), text.find(second)) {
+            (Some(a), Some(b)) => a < b,
+            _ => false,
+        }
+    }
+
+    /// The server's prewarm variable is set while `main` has one thread, before the guard's.
+    #[test]
+    fn the_prewarm_variable_is_set_before_any_thread() {
+        let main_fn = body_of(include_str!("main.rs"), "main");
+        assert!(before(
+            main_fn,
+            "server_lifecycle::apply_server_prewarm_env()",
+            "macos_procs::start_guard("
+        ));
+    }
+
+    /// The background start comes after the handshake's answer, which a declined worker (the kill
+    /// switch, an unsupported Mac) never reaches, and only as the lifecycle allows.
+    #[test]
+    fn the_handshake_starts_the_prewarm_only_after_it_passed() {
+        let hello = arm_of(worker_loop(), "WorkerCommand::Hello {");
+        assert!(before(hello, "sp1_usability()", "WorkerResponse::HelloAck"));
+        assert!(before(hello, "return Ok(());", "WorkerResponse::HelloAck"));
+        assert!(before(hello, "WorkerResponse::HelloAck", "start_prewarm("));
+        // Only as the lifecycle and the knob allow, never in a measuring worker, and only into
+        // the memory available then.
+        let start = body_of(include_str!("main.rs"), "start_prewarm");
+        assert!(before(start, "prewarm_at_handshake(", "prewarm.start("));
+        assert!(start.contains("sp1_measure_only()"));
+        assert!(before(
+            start,
+            "prewarm_fits(server_lifecycle::available_bytes())",
+            "prewarm.start("
+        ));
+        // Never beside a client of `held` (so ending an abandoned prewarm's servers ends no other).
+        assert!(before(start, "held.prover.is_some()", "prewarm.start("));
+        assert!(before(start, "held.pk_cache.is_empty()", "prewarm.start("));
+    }
+
+    /// A command that needs the server takes the prewarmed one before it would start another.
+    #[test]
+    fn a_command_takes_the_prewarmed_server_first() {
+        let lp = worker_loop();
+        let mac = lp.split_once("macro_rules! get_prover").unwrap().1;
+        assert!(before(
+            mac,
+            "prewarm.take()",
+            "build_prover(cuda_device_id)"
+        ));
+    }
+
+    /// A per-job worker ends its server after each proof and benchmark, once answered. The CPU-only
+    /// commands neither start a server nor wait for the prewarm (they may start one in the
+    /// background).
+    #[test]
+    fn a_per_job_worker_ends_its_server_after_each_job() {
+        let lp = worker_loop();
+        let prove = arm_of(lp, "WorkerCommand::Prove {");
+        let retire = prove
+            .rfind("retire_server(&mut held")
+            .expect("Prove retires");
+        assert!(prove.rfind("write_message(").unwrap() < retire);
+        assert!(prove.find("run_proof(").unwrap() < retire);
+        assert!(prove[..retire].contains("retire_after_job(lifecycle)"));
+        let bench = arm_of(lp, "WorkerCommand::Benchmark {");
+        assert!(before(bench, "BenchmarkResult", "retire_server(&mut held"));
+        assert!(before(
+            bench,
+            "server_lost = Some(lost);",
+            "retire_server(&mut held"
+        ));
+        for arm in ["WorkerCommand::Execute {", "WorkerCommand::ProgramId {"] {
+            let body = arm_of(lp, arm);
+            let mac = body
+                .split_once("let keep_server = keep_server && {")
+                .unwrap_or_else(|| panic!("{arm}: no macOS keep_server"))
+                .1;
+            let mac = &mac[..mac.find("};").unwrap()];
+            assert!(mac.contains("start_prewarm("), "{arm}");
+            assert!(mac.trim_end().ends_with("false"), "{arm}");
+            assert!(
+                before(body, "keep_server && {", "if keep_server {"),
+                "{arm}"
+            );
+        }
+    }
+
+    /// The Warmup's circuit preparation never runs beside a server: a prewarm in flight is ended
+    /// and a held server retired before it, and the server is prewarmed again after it. The exit
+    /// ends a prewarm without waiting for its setup.
+    #[test]
+    fn the_warmup_runs_without_a_server_and_the_exit_ends_the_prewarm() {
+        let lp = worker_loop();
+        let warmup = lp
+            .split_once("WorkerCommand::Warmup { request_id } => {")
+            .unwrap()
+            .1;
+        let warmup = &warmup[..warmup.find("WorkerCommand::Shutdown").unwrap()];
+        assert!(before(warmup, "prewarm.abandon(", "warmup::warm_up("));
+        assert!(before(
+            warmup,
+            "retire_server(&mut held",
+            "warmup::warm_up("
+        ));
+        assert!(before(warmup, "warmup::warm_up(", "start_prewarm("));
+        let tail = &lp[lp
+            .rfind("prewarm.abandon(\"the worker is exiting\")")
+            .unwrap()..];
+        assert!(tail.contains("match server_lost"));
+        assert!(!lp.contains("adopt_prewarm"));
+    }
+
+    /// A retirement reads the server processes before it ends them, and waits for them after.
+    #[test]
+    fn a_retirement_waits_for_the_servers_it_ends() {
+        let retire = body_of(include_str!("main.rs"), "retire_server");
+        assert!(before(
+            retire,
+            "server_processes(",
+            "std::mem::replace(held"
+        ));
+        assert!(before(retire, "std::mem::replace(held", "end_processes("));
+    }
+
+    /// SEC1 S6: a server whose device failed at the prewarm's setup is ended, never kept.
+    #[test]
+    fn the_prewarm_never_keeps_a_server_whose_device_failed() {
+        let prewarm = body_of(include_str!("main.rs"), "prewarm_server");
+        let failed = prewarm
+            .split_once("ServerProbe::DeviceFailed(found) => {")
+            .unwrap()
+            .1;
+        let failed = &failed[..failed.find("ServerProbe::Other").unwrap()];
+        assert!(failed.contains("drop_on_runtime(prover)"));
+        assert!(failed.contains("end_processes("));
+        assert!(failed.contains("\n            None\n"));
+    }
+
+    /// The vkey binding is unchanged: checked against the job's programId before the proof.
+    #[test]
+    fn the_vkey_is_still_bound_to_the_program_id_before_proving() {
+        let run = body_of(include_str!("main.rs"), "run_proof");
+        assert!(before(
+            run,
+            "vkey_matches_program_id(&vk_hash, &pid)",
+            ".prove(pk, stdin)"
+        ));
+    }
+}
+
+/// ZS3d (SP1 Metal port): the runtime adaptation acts only between jobs, where the worker loop
+/// waits for a command or is about to start a job, and switches through ZS9's planned restart.
+/// SP1 Metal port ZS11: no background server start while RISC Zero work holds the Apple GPU, and
+/// the starting marker for the one under way.
+#[cfg(all(test, target_os = "macos"))]
+mod macos_zs11_tests {
+    fn body_of<'a>(source: &'a str, name: &str) -> &'a str {
+        let body = source
+            .split_once(&format!("\nfn {name}("))
+            .unwrap_or_else(|| panic!("no fn {name}"))
+            .1;
+        &body[..body.find("\n}\n").unwrap()]
+    }
+
+    fn before(text: &str, first: &str, second: &str) -> bool {
+        match (text.find(first), text.find(second)) {
+            (Some(a), Some(b)) => a < b,
+            _ => false,
+        }
+    }
+
+    /// `start_prewarm` defers before it reads the memory or starts anything, and a start it makes
+    /// carries its starting marker into the prewarm thread (dropped when the start has ended).
+    #[test]
+    fn a_background_start_waits_for_the_gpu_and_is_marked_while_it_runs() {
+        let f = body_of(include_str!("main.rs"), "start_prewarm");
+        // Not while paused either (before anything is read or started).
+        assert!(before(
+            f,
+            "metal_tier::paused_now()",
+            "metal_coexist::gpu_busy()"
+        ));
+        assert!(before(f, "metal_tier::paused_now()", "prewarm.start("));
+        assert!(before(f, "metal_coexist::gpu_busy()", "prewarm_fits("));
+        assert!(before(f, "metal_coexist::gpu_busy()", "prewarm.start("));
+        let busy = f.split_once("metal_coexist::gpu_busy()").unwrap().1;
+        let busy = &busy[..busy.find("return;").unwrap()];
+        assert!(busy.contains("metal_coexist::defer()"), "{busy}");
+        assert!(busy.contains("drop(starting)"), "{busy}");
+        // Fix round 1: the starting marker is written before the busy marker is read (each side
+        // writes its own before it reads the other's), and after the pause check.
+        assert!(before(
+            f,
+            "metal_coexist::Starting::begin(",
+            "metal_coexist::gpu_busy()"
+        ));
+        assert!(before(
+            f,
+            "metal_tier::paused_now()",
+            "metal_coexist::Starting::begin("
+        ));
+        assert!(f.contains("metal_coexist::starting_bytes(metal_tier::largest_start_setting())"));
+        assert!(before(
+            f,
+            "metal_coexist::Starting::begin(",
+            "prewarm.start("
+        ));
+        let start = f.split_once("prewarm.start(").unwrap().1;
+        assert!(before(
+            start,
+            "let _starting = starting;",
+            "prewarm_server("
+        ));
+    }
+
+    /// Fix round 1: a `Prove` refused while paused is marked for the dispatcher before the refusal
+    /// is sent (the dispatcher's free wait needs the marker for this request).
+    #[test]
+    fn a_refusal_while_paused_is_marked_before_it_is_sent() {
+        let lp = body_of(include_str!("main.rs"), "run_worker_loop");
+        let prove = lp.split_once("WorkerCommand::Prove {").unwrap().1;
+        let refusal = prove.split_once("Err(message) => {").unwrap().1;
+        let refusal = &refusal[..refusal.find("continue;").unwrap()];
+        assert!(before(
+            refusal,
+            "metal_tier::refused_as_paused(&message)",
+            "metal_coexist::note_refused_while_paused(request_id)"
+        ));
+        assert!(before(
+            refusal,
+            "metal_coexist::note_refused_while_paused(request_id)",
+            "write_message(&mut stdout, &resp)"
+        ));
+    }
+
+    /// The idle loop starts a deferred start after the adaptation's step, and only there.
+    #[test]
+    fn a_deferred_start_is_retried_by_the_idle_loop_only() {
+        let src = include_str!("main.rs");
+        let lp = body_of(src, "run_worker_loop");
+        assert_eq!(lp.matches("prewarm_if_deferred(").count(), 1);
+        let wait = &lp[..lp.find("let cmd: WorkerCommand = match next").unwrap()];
+        assert!(before(
+            wait,
+            "RecvTimeoutError::Timeout",
+            "adapt_between_jobs("
+        ));
+        assert!(before(wait, "adapt_between_jobs(", "prewarm_if_deferred("));
+        let retry = body_of(src, "prewarm_if_deferred");
+        assert!(before(retry, "take_deferred()", "gpu_busy()"));
+        assert!(before(retry, "gpu_busy()", "start_prewarm("));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_zs3d_tests {
+    fn body_of<'a>(source: &'a str, name: &str) -> &'a str {
+        let body = source
+            .split_once(&format!("\nfn {name}("))
+            .unwrap_or_else(|| panic!("no fn {name}"))
+            .1;
+        &body[..body.find("\n}\n").unwrap()]
+    }
+
+    fn arm_of<'a>(worker_loop: &'a str, arm: &str) -> &'a str {
+        let body = worker_loop.split_once(arm).unwrap().1;
+        &body[..body
+            .find("\n            WorkerCommand::")
+            .unwrap_or(body.len())]
+    }
+
+    fn before(text: &str, first: &str, second: &str) -> bool {
+        match (text.find(first), text.find(second)) {
+            (Some(a), Some(b)) => a < b,
+            _ => false,
+        }
+    }
+
+    /// The loop adapts only while no command is waiting (the receive timed out) and at the start
+    /// of a Prove or Benchmark, before it takes or starts a server; never inside an arm after that.
+    #[test]
+    fn the_adaptation_runs_only_between_jobs() {
+        let lp = body_of(include_str!("main.rs"), "run_worker_loop");
+        let calls = lp.matches("adapt_between_jobs(").count();
+        assert_eq!(calls, 3, "the wait, Prove, Benchmark");
+        let wait = &lp[..lp.find("let cmd: WorkerCommand = match next").unwrap()];
+        assert!(before(
+            wait,
+            "RecvTimeoutError::Timeout",
+            "adapt_between_jobs("
+        ));
+        let idle = wait.split_once("adapt_between_jobs(").unwrap().1;
+        let idle = &idle[..idle.find(')').unwrap()];
+        assert!(
+            idle.trim_end().trim_end_matches(',').ends_with("false"),
+            "idle: every step: {idle}"
+        );
+        for arm in ["WorkerCommand::Prove {", "WorkerCommand::Benchmark {"] {
+            let body = arm_of(lp, arm);
+            assert!(
+                body.contains("cuda_device_id,\n                    true,\n                );"),
+                "{arm}: urgent only"
+            );
+            // The proof marks the samples busy, after the step, for the rest of the arm.
+            assert!(before(
+                body,
+                "adapt_between_jobs(",
+                "let _proof_running = metal_tier::proof_running();"
+            ));
+            assert!(before(
+                body,
+                "let _proof_running = metal_tier::proof_running();",
+                "get_prover!("
+            ));
+            assert!(before(body, "adapt_between_jobs(", "get_prover!("), "{arm}");
+            assert_eq!(body.matches("adapt_between_jobs(").count(), 1, "{arm}");
+        }
+        // The other arms do not adapt.
+        for arm in [
+            "WorkerCommand::Execute {",
+            "WorkerCommand::ProgramId {",
+            "WorkerCommand::Hello {",
+        ] {
+            assert!(!arm_of(lp, arm).contains("adapt_between_jobs("), "{arm}");
+        }
+    }
+
+    /// A switch ends the old server (prewarm abandoned, then `retire_server`, which waits for its
+    /// processes) before it starts the new one; a pause ends it; the end of a pause prewarms.
+    #[test]
+    fn a_switch_is_a_planned_restart() {
+        let f = body_of(include_str!("main.rs"), "adapt_between_jobs");
+        let restart = f
+            .split_once("metal_tier::Step::Restart(why) => {")
+            .unwrap()
+            .1;
+        let restart = &restart[..restart.find("metal_tier::Step::Retire").unwrap()];
+        assert!(before(restart, "prewarm.abandon(", "retire_server(held"));
+        assert!(before(restart, "retire_server(held", "start_prewarm("));
+        // The memory read before the end, waited for after it, before the new start.
+        assert!(before(restart, "before_restart()", "retire_server(held"));
+        assert!(before(restart, "retire_server(held", "wait_for_freed("));
+        assert!(before(restart, "wait_for_freed(", "start_prewarm("));
+        let retire = f
+            .split_once("metal_tier::Step::Retire(why) => {")
+            .unwrap()
+            .1;
+        let retire = &retire[..retire.find("metal_tier::Step::Prewarm").unwrap()];
+        assert!(retire.contains("retire_server(held") && !retire.contains("start_prewarm("));
+        assert!(retire.contains("cpu_executor.take()"));
+        assert!(f
+            .split_once("metal_tier::Step::Prewarm(why) => {")
+            .unwrap()
+            .1
+            .contains("start_prewarm("));
+    }
+
+    /// The adaptation starts after the handshake passed, in a proving worker only.
+    #[test]
+    fn the_adaptation_starts_after_the_handshake_in_a_proving_worker() {
+        let lp = body_of(include_str!("main.rs"), "run_worker_loop");
+        let hello = arm_of(lp, "WorkerCommand::Hello {");
+        assert!(before(
+            hello,
+            "WorkerResponse::HelloAck",
+            "metal_tier::adapt_start()"
+        ));
+        let guard = &hello[..hello.find("metal_tier::adapt_start()").unwrap()];
+        assert!(
+            guard.trim_end().ends_with("if !sp1_measure_only() {"),
+            "{guard}"
+        );
+        // Before the prewarm, whose server start is then the adaptation's first.
+        assert!(before(hello, "metal_tier::adapt_start()", "start_prewarm("));
+    }
+
+    /// The command reader reads frames as the loop did, and stops after the first error.
+    #[test]
+    fn the_command_reader_reads_frames_in_order_and_ends_on_an_error() {
+        let f = body_of(include_str!("main.rs"), "spawn_command_reader");
+        assert!(f.contains("read_message::<_, WorkerCommand>(&mut stdin)"));
+        assert!(f.contains("if tx.send(next).is_err() || last {"));
     }
 }
 
@@ -4589,6 +6447,191 @@ mod usability_tests {
 }
 
 /// What the worker asks of its server and of its own executor before it offers SP1.
+/// The macOS device and server checks (SP1 Metal port ZS1, Z2).
+#[cfg(all(test, target_os = "macos"))]
+mod metal_capability_tests {
+    use super::{metal_capability_of, server_capability, Capability, Outcome};
+    use std::path::Path;
+    use std::time::Duration;
+
+    fn ran(success: bool, stderr: &str) -> Outcome {
+        Outcome::Ran {
+            success,
+            stderr: stderr.to_string(),
+        }
+    }
+
+    /// What the Z0 server prints for `--capabilities` (V0's list plus the tier-settings line).
+    const METAL_LISTING: &str = "backend=metal\nexecutor=portable\ntier-settings=2^27,2^28,auto\n\
+                                 commit=bf7fa259aa640de78304e8f20a3c6802571ea4b9\n";
+
+    #[test]
+    fn only_the_metal_build_passes() {
+        let server = Path::new("/x/sp1-gpu-server-metal");
+        assert_eq!(
+            metal_capability_of(server, ran(true, ""), METAL_LISTING),
+            Capability::Present
+        );
+        // A CUDA build (its own list), a half list, nothing, a version, and the V0 server's list
+        // (before Z0: no tier-settings line, so it would ignore the worker's choice, ZS3).
+        for stdout in [
+            "fd-shared-memory\ncommit=abc\n",
+            "backend=metal\n",
+            "executor=portable\n",
+            "",
+            "6.8.1\n",
+            "backend=metal\nexecutor=portable\ncommit=c268e0b452b59ed6e457fddfdde995e15ef35fc6\n",
+        ] {
+            match metal_capability_of(server, ran(true, ""), stdout) {
+                Capability::Absent(why) => {
+                    assert!(why.contains("not the Metal build"), "{why}")
+                }
+                other => panic!("{stdout:?} is not refused: {other:?}"),
+            }
+        }
+        let old = "error: unexpected argument '--capabilities' found";
+        match metal_capability_of(server, ran(false, old), "") {
+            Capability::Absent(why) => assert!(why.contains("older"), "{why}"),
+            other => panic!("an old server is not refused: {other:?}"),
+        }
+        // A server that prints the list but fails is not trusted with it either.
+        assert!(matches!(
+            metal_capability_of(server, ran(false, ""), METAL_LISTING),
+            Capability::Absent(_)
+        ));
+        let not_exec = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            metal_capability_of(
+                server,
+                Outcome::SpawnFailed {
+                    err: not_exec,
+                    transient: false
+                },
+                ""
+            ),
+            Capability::Absent(_)
+        ));
+        let busy = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+        assert!(matches!(
+            metal_capability_of(
+                server,
+                Outcome::SpawnFailed {
+                    err: busy,
+                    transient: true
+                },
+                ""
+            ),
+            Capability::Unknown(_)
+        ));
+        assert!(matches!(
+            metal_capability_of(
+                server,
+                Outcome::TimedOut {
+                    stderr: String::new()
+                },
+                ""
+            ),
+            Capability::Unknown(_)
+        ));
+    }
+
+    /// The probe runs the binary: a stand-in server that prints V0's list passes, one that prints a
+    /// CUDA build's list does not.
+    #[test]
+    fn the_probe_runs_the_server() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::warmup::TestDir::new();
+        let stand_in = |name: &str, listing: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = --capabilities ] && printf '{}' && exit 0\nexit 2\n",
+                    listing.replace('\n', "\\n")
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let metal = stand_in("sp1-gpu-server-metal", METAL_LISTING);
+        assert_eq!(
+            server_capability(&metal, Duration::from_secs(5)),
+            Capability::Present
+        );
+        let cuda = stand_in("sp1-gpu-server", "fd-shared-memory\ncommit=abc\n");
+        assert!(matches!(
+            server_capability(&cuda, Duration::from_secs(5)),
+            Capability::Absent(_)
+        ));
+    }
+
+    /// The kill switch in the handshake check (SP1 Metal port KS1): off (`0`, a typo, or unset on a
+    /// Mac under 36 GiB, item KS1A), the worker declines with the switch's reason before anything
+    /// else; on, the switch is not the reason for whatever the rest of the check says. The only test in this binary that touches
+    /// `ZKMINER_SP1_METAL`.
+    #[test]
+    fn the_handshake_declines_while_the_kill_switch_is_off() {
+        let key = zkminer_prover_protocol::SP1_METAL_ENV;
+        let saved = std::env::var_os(key);
+        let mut seen = Vec::new();
+        for value in [None, Some("0"), Some("maybe"), Some("1")] {
+            match value {
+                Some(v) => unsafe { std::env::set_var(key, v) },
+                None => unsafe { std::env::remove_var(key) },
+            }
+            seen.push((value, super::sp1_usability()));
+        }
+        match saved {
+            Some(v) => unsafe { std::env::set_var(key, v) },
+            None => unsafe { std::env::remove_var(key) },
+        }
+        // Unset, the default for this Mac's chip and RAM decides (items KS1A and KS1B: on for an
+        // M5 Max from 36 GiB).
+        let default_on = zkminer_prover_protocol::sp1_metal_default_enabled(
+            crate::metal_tier::host_ram(),
+            crate::metal_device::host_chip().as_deref(),
+        );
+        for (value, r) in seen {
+            let off = match value {
+                None => !default_on,
+                Some(v) => v != "1",
+            };
+            match r {
+                Err(why) if off => {
+                    assert!(why.starts_with("SP1 on Metal is off"), "{value:?}: {why}")
+                }
+                Ok(()) if off => panic!("{value:?}: offered while the switch is off"),
+                Err(why) => assert!(!why.contains("SP1 on Metal is"), "{value:?}: {why}"),
+                Ok(()) => {}
+            }
+        }
+    }
+
+    /// The real Metal server (SP1 Metal port V0), named by `ZKMINER_SP1_METAL_SERVER`. `--capabilities`
+    /// touches no GPU. Run by hand:
+    /// `ZKMINER_SP1_METAL_SERVER=<path> cargo test -p zkminer-prove-sp1 real_metal_server -- --ignored`.
+    #[test]
+    #[ignore]
+    fn the_real_metal_server_passes() {
+        let server = std::env::var("ZKMINER_SP1_METAL_SERVER")
+            .expect("ZKMINER_SP1_METAL_SERVER names the built sp1-gpu-server-metal");
+        assert_eq!(
+            server_capability(Path::new(&server), Duration::from_secs(10)),
+            Capability::Present
+        );
+        // And it is the version this worker's SDK wants, so nothing would download another.
+        let out = std::process::Command::new(&server)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            sp1_primitives::SP1_CRATE_VERSION
+        );
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod capability_tests {
     use super::{capability_of, Capability, Outcome};
@@ -5084,9 +7127,10 @@ mod threshold_tests {
             ErrorKind::Internal
         ));
         assert!(matches!(kind("guest panicked"), ErrorKind::ProofFailed));
-        // The prove arm reports it as classified here.
+        // The prove arm reports it as classified here. Up to this module: test modules of the SP1
+        // Metal port (`zs10_build_failure_tests`, ...) come before the prove arm.
         let production = include_str!("main.rs")
-            .split_once("\n#[cfg(test)]")
+            .split_once("\n#[cfg(test)]\nmod threshold_tests {")
             .unwrap()
             .0;
         assert_eq!(
@@ -5639,5 +7683,243 @@ mod progress_tests {
             at("proof=a CORE_EXECUTE=1/1 PROVE_SHARD=40/40 SHRINK_WRAP=1/1 GROTH16_WRAP=0/1").stage,
             ProveStage::Finish
         );
+    }
+}
+
+/// ZS2 on macOS: a sticky Metal device failure ends the worker (SEC1 S6), confirmed by a request no
+/// guest had a part in; and the macOS reaper, guard and footprint sampling are where the Linux ones
+/// are.
+#[cfg(all(test, target_os = "macos"))]
+mod macos_zs2_tests {
+    use super::{classify_probe_error, device_failure_confirmed, ServerProbe};
+
+    const STICKY: &str = "CudaClientError: Prover error: sp1-gpu (Metal): stream 3 command buffer \
+                          41 failed: Caused GPU Timeout Error";
+
+    #[test]
+    fn a_metal_error_is_a_device_failure_only_when_the_probe_agrees() {
+        let failed = || ServerProbe::DeviceFailed("sp1-gpu (Metal): kernel x raised".into());
+        assert_eq!(
+            device_failure_confirmed(STICKY, failed).as_deref(),
+            Some("sp1-gpu (Metal): kernel x raised")
+        );
+        // A guest that writes the words, on a healthy server: one probe, no restart.
+        assert_eq!(
+            device_failure_confirmed(STICKY, || ServerProbe::Healthy),
+            None
+        );
+        assert_eq!(
+            device_failure_confirmed(STICKY, || ServerProbe::Other("budget".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn errors_that_do_not_name_the_metal_runtime_never_probe() {
+        for text in [
+            "CudaClientError: Prover error: proving failed",
+            "CudaClientError: Server error: CUDA_ERROR_OUT_OF_MEMORY",
+            "sp1-gpu (CUDA): stream 3 failed",
+        ] {
+            assert_eq!(
+                device_failure_confirmed(text, || panic!("probed for {text:?}")),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn the_probe_reads_a_metal_error_or_a_lost_connection_as_failed() {
+        assert!(matches!(
+            classify_probe_error(STICKY),
+            ServerProbe::DeviceFailed(_)
+        ));
+        assert!(matches!(
+            classify_probe_error("CudaClientError: Failed to read the response: early eof"),
+            ServerProbe::DeviceFailed(_)
+        ));
+        assert!(matches!(
+            classify_probe_error("CudaClientError: Prover error: something else"),
+            ServerProbe::Other(_)
+        ));
+    }
+
+    /// Every request that reaches the server on a proving path goes through `server_error`, so
+    /// none can leave the worker holding a server with a failed device.
+    #[test]
+    fn every_server_request_on_the_proving_paths_is_checked_for_a_device_failure() {
+        let source = include_str!("main.rs");
+        for f in ["\nfn run_proof(", "\nfn benchmark_program("] {
+            let body = source.split_once(f).unwrap().1;
+            let body = &body[..body.find("\n}\n").unwrap()];
+            assert!(!body.contains("map_err(sdk_error)"), "{f}");
+            assert!(!body.contains("sdk_error(e)"), "{f}");
+            assert!(body.contains("server_error(prover, e)"), "{f}");
+        }
+    }
+
+    /// The macOS arms exist where the Linux ones run: the guard starts in `main` before anything
+    /// can start a server, the reaper has a macOS arm, and the execute is sampled.
+    #[test]
+    fn the_macos_arms_are_wired_in() {
+        let source = include_str!("main.rs");
+        let main_fn = source.split_once("\nfn main() {").unwrap().1;
+        let main_fn = &main_fn[..main_fn.find("\nfn ").unwrap()];
+        let guard = main_fn
+            .find("macos_procs::start_guard(")
+            .expect("main starts the guard");
+        let reap = main_fn
+            .find("reap_orphaned_gpu_servers(our_cuda_device, Duration::ZERO)")
+            .expect("main reaps");
+        assert!(guard < reap);
+        let reaper = source
+            .split_once("\nfn reap_orphaned_gpu_servers(")
+            .unwrap()
+            .1;
+        let reaper = &reaper[..reaper.find("\nfn ").unwrap()];
+        assert!(reaper.contains("macos_procs::reap_orphaned_servers("));
+        assert!(source.contains("macos_procs::with_peak_footprint_sampling(f)"));
+    }
+
+    /// The socket the macOS reaper removes is named as the SDK names it, for the Metal build's
+    /// name and the default one.
+    #[test]
+    fn the_metal_servers_socket_is_named_as_the_sdk_names_it() {
+        assert_eq!(
+            super::server_socket_path("sp1-gpu-server-metal", 0)
+                .unwrap()
+                .display()
+                .to_string(),
+            "/tmp/sp1-gpu-server-metal-0.sock"
+        );
+        assert_eq!(
+            super::server_socket_path("", 0)
+                .unwrap()
+                .display()
+                .to_string(),
+            "/tmp/sp1-cuda-0.sock"
+        );
+        assert_eq!(super::server_socket_path("../x", 0), None);
+        // The SDK's own rule, for the same names (its `socket_path` reads the variable).
+        let _env = crate::macos_zs2_tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var("SP1_GPU_SERVER_NAME").ok();
+        for name in ["sp1-gpu-server-metal", "", "sp1-gpu-server"] {
+            std::env::set_var("SP1_GPU_SERVER_NAME", name);
+            assert_eq!(
+                super::server_socket_path(name, 0).unwrap(),
+                sp1_cuda::client::socket_path(0),
+                "{name:?}"
+            );
+        }
+        match saved {
+            Some(v) => std::env::set_var("SP1_GPU_SERVER_NAME", v),
+            None => std::env::remove_var("SP1_GPU_SERVER_NAME"),
+        }
+    }
+
+    /// Serialises the tests here that set process environment variables.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+}
+
+/// SP1 Metal port ZS4: the benchmark's own rules (no score from the hybrid, a failed step is a
+/// failure, the test aid, `BENCH_ONLY`), and where they sit in the worker loop.
+#[cfg(test)]
+mod zs4_bench_tests {
+    use super::*;
+
+    #[test]
+    fn the_hybrid_is_never_benchmarked_on_a_mac() {
+        for v in ["1", "true", " 1 "] {
+            let why = hybrid_refusal_for(true, Some(v)).expect(v);
+            assert!(why.contains("SP1_METAL_HYBRID"), "{why}");
+            assert!(why.contains("CPU"), "{why}");
+            // Off a Mac no server reads the variable.
+            assert_eq!(hybrid_refusal_for(false, Some(v)), None);
+        }
+        // The fork's rule: anything else is not the hybrid.
+        for v in [None, Some("0"), Some(""), Some("yes"), Some("TRUE")] {
+            assert_eq!(hybrid_refusal_for(true, v), None, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn the_force_fail_knob_names_steps() {
+        let k = Some("memory-merkle, ZKOP-MIX");
+        assert!(forced_failure_in(k, "memory-merkle").is_some());
+        assert!(forced_failure_in(k, "zkop-mix").is_some());
+        assert_eq!(forced_failure_in(k, "chacha-mix"), None);
+        assert_eq!(forced_failure_in(None, "zkop-mix"), None);
+        // `warmup` fails the warm-up proof too, by its program's name, and nothing else.
+        let w = Some("warmup");
+        assert!(forced_benchmark_failure(w, zkminer_prover_protocol::BENCH_WARMUP).is_some());
+        assert_eq!(forced_benchmark_failure(w, BENCH_ZKOP_MIX), None);
+        assert!(forced_failure_in(w, "warmup")
+            .unwrap()
+            .contains("ZKMINER_TEST_FORCE_FAIL=warmup"));
+    }
+
+    #[test]
+    fn bench_only_names_are_checked() {
+        for n in [
+            "fibonacci",
+            "sha256-chain",
+            "Memory-Merkle",
+            "zkop-mix",
+            "chacha-mix",
+        ] {
+            assert!(bench_only_is_known(n), "{n}");
+        }
+        for n in ["memroy-merkle", "fib", "all"] {
+            assert!(!bench_only_is_known(n), "{n}");
+        }
+    }
+
+    /// ZS4's benchmark rules are a Mac's only: off a Mac `BENCH_ONLY` and the test aid are not read,
+    /// and the warm-up's result stays discarded, so the Linux, Windows and CUDA worker is unchanged.
+    #[test]
+    fn the_zs4_rules_are_a_macs_only() {
+        assert_eq!(ZS4_BENCH_RULES, cfg!(target_os = "macos"));
+        let src = include_str!("main.rs");
+        for f in ["fn bench_only() ", "fn force_fail_knob() "] {
+            let body = &src[src.find(f).unwrap()..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            assert!(body.contains("if !ZS4_BENCH_RULES {"), "{f}");
+        }
+        let by_hand = &src[src.find("fn run_benchmarks_by_hand(").unwrap()..];
+        let by_hand = &by_hand[..by_hand.find("\n}\n").unwrap()];
+        assert!(by_hand.contains("ZS4_BENCH_RULES && warmed.server_lost.is_some()"));
+        assert!(by_hand.contains("ZS4_BENCH_RULES && !warmed.failed.is_empty()"));
+        assert!(by_hand.contains(
+            "if ZS4_BENCH_RULES {\n            eprintln!(\n                \"BENCHMARK FAILED"
+        ));
+    }
+
+    /// The knob is read on the benchmark paths only: never in the Prove or Execute arms of the
+    /// worker loop (a test aid must not reach a job).
+    #[test]
+    fn the_test_aid_never_reaches_the_job_path() {
+        let src = include_str!("main.rs");
+        let lp = &src[src.find("fn run_worker_loop(").unwrap()..];
+        let lp = &lp[..lp.find("\nfn detect_gpu()").unwrap()];
+        let arm = |start: &str| {
+            let a = &lp[lp.find(start).unwrap()..];
+            let end = a[start.len()..]
+                .find("\n            WorkerCommand::")
+                .map_or(a.len(), |e| e + start.len());
+            &a[..end]
+        };
+        for name in ["WorkerCommand::Prove {", "WorkerCommand::Execute {"] {
+            let a = arm(name);
+            assert!(!a.contains("force_fail_knob"), "{name}");
+            assert!(!a.contains("hybrid_benchmark_refusal"), "{name}");
+        }
+        // The Benchmark arm refuses the hybrid before it builds a prover.
+        let bench = arm("WorkerCommand::Benchmark {");
+        let refuse = bench.find("hybrid_benchmark_refusal()").expect("refusal");
+        let build = bench.find("get_prover!").expect("prover");
+        assert!(refuse < build);
+        assert!(arm("WorkerCommand::Warmup { request_id } => {").contains("\"warmup\""));
     }
 }

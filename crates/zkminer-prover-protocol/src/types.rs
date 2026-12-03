@@ -1493,6 +1493,241 @@ pub fn sp1_groth16_queue_dir(home: &std::path::Path) -> std::path::PathBuf {
 /// a worker will run, to check that the card can run its GPU code.
 pub const SP1_SERVER_INSTALL_ENV: &str = "ZKMINER_SP1_SERVER_INSTALL";
 
+/// The kill switch for SP1 on the Apple GPU (SP1 Metal port KS1, owner decision D5): `1` turns SP1
+/// on Metal on for this host, `0` turns it off. It overrides `prover.sp1_metal` in the config, which
+/// overrides the chip and RAM default ([`sp1_metal_default_enabled`]). Read by the miner's discovery
+/// (no SP1 slot on the GPU when off) and by the SP1 worker itself (it declines its handshake when
+/// off), so a worker started by hand obeys it too. The dispatcher hands every SP1 worker it starts on
+/// a Mac the resolved value. Only macOS reads it: no other platform has an SP1 Metal path.
+pub const SP1_METAL_ENV: &str = "ZKMINER_SP1_METAL";
+
+/// The least installed RAM (`hw.memsize`) at which SP1 on Metal is ON by default (item KS1A): 36 GiB,
+/// so a 36 GB Mac and every larger one can be on, and 32, 24, 18 and 16 GB Macs are off. Since item
+/// KS1B the chip must also be one of [`SP1_METAL_DEFAULT_CHIPS`].
+///
+/// Owner decision of 2026-12-01, after the KS1 re-gate (`docs/metal-port-notes/SP1-KS1-REGATE.md`,
+/// "Can KS1 turn on?"): every re-gate check this 36 GB M5 Max could run passed in round 2, while no
+/// 32 GB or 24 GB Mac has passed it (decision 9 keeps 24 GB off until a real 24 GB Mac does). The
+/// explicit setting (`ZKMINER_SP1_METAL`, then `prover.sp1_metal`) still overrides it both ways; when
+/// it forces SP1 on below this size, the worker's own 24 GB rule and 16/18 GB refusal still apply.
+/// The worker and the miner read the RAM the same way: `hw.memsize`, lowered (never raised) by the
+/// test override `ZKMINER_SP1_METAL_HOST_RAM_BYTES`.
+pub const SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES: u64 = 36 * 1024 * 1024 * 1024;
+
+/// Chip-name prefixes on which SP1 on Metal is ON by default (item KS1B), together with
+/// [`SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES`]: only the M5 Max.
+///
+/// Owner decision of 2026-12-01 (item KS1B, "limit it to M5 Max"): only an M5 Max has run SP1 on
+/// Metal and the KS1 re-gate, so the RAM-based default of KS1A is limited to it. A plain M5, an
+/// M5 Pro and M1-M4 Macs of any size stay off by default until one passes the re-gate (SP1-ZS13.md's
+/// owner steps). This mirrors the SP1 fork's own list of verified GPUs
+/// (`sp1-gpu/crates/sys/src/metal/entry.rs`, `DEVICE_ROUNDS_VERIFIED_CHIPS = ["Apple M5 Max"]`, with
+/// [`SP1_METAL_DEFAULT_UNVERIFIED_MARKERS`] left out). The chip's name is `sysctl
+/// machdep.cpu.brand_string` ("Apple M5 Max"; the GPU is part of the chip, and Metal's device name
+/// is the same string), read the same way by the miner and the worker, and lowered (never raised)
+/// by the test override [`SP1_METAL_CHIP_ENV`]. `ZKMINER_SP1_METAL=1` or `prover.sp1_metal = true`
+/// still turns SP1 on for any chip.
+pub const SP1_METAL_DEFAULT_CHIPS: &[&str] = &["Apple M5 Max"];
+
+/// Words in a chip's name that keep SP1 on Metal off by default although the name starts with one
+/// of [`SP1_METAL_DEFAULT_CHIPS`] (item KS1B): `Ultra` parts join two dies, and none has run SP1 on
+/// Metal (the SP1 fork's `DEVICE_ROUNDS_UNVERIFIED_MARKERS`).
+pub const SP1_METAL_DEFAULT_UNVERIFIED_MARKERS: &[&str] = &["Ultra"];
+
+/// Simulation and test override of the chip's name for SP1 on Metal's default (item KS1B), as
+/// `ZKMINER_SP1_METAL_HOST_RAM_BYTES` is for the RAM: it can only turn the default off, never on
+/// ([`sp1_metal_chip_name`]).
+pub const SP1_METAL_CHIP_ENV: &str = "ZKMINER_SP1_METAL_CHIP_NAME";
+
+/// Whether `chip` (`machdep.cpu.brand_string`) is one SP1 on Metal is on by default for (item KS1B):
+/// it starts with one of [`SP1_METAL_DEFAULT_CHIPS`] and has none of
+/// [`SP1_METAL_DEFAULT_UNVERIFIED_MARKERS`] as a word.
+pub fn sp1_metal_default_chip(chip: &str) -> bool {
+    let chip = chip.trim();
+    let listed = SP1_METAL_DEFAULT_CHIPS
+        .iter()
+        .any(|prefix| chip.starts_with(prefix));
+    let excluded = SP1_METAL_DEFAULT_UNVERIFIED_MARKERS
+        .iter()
+        .any(|marker| chip.split_whitespace().any(|word| word == *marker));
+    listed && !excluded
+}
+
+/// The chip name SP1 on Metal's default is decided on (item KS1B): the real one (`real`,
+/// `machdep.cpu.brand_string`), or the simulated one (`sim`, [`SP1_METAL_CHIP_ENV`]) when it is set
+/// and does not turn the default on for a chip that is not on it. So the override can simulate any
+/// other chip on an M5 Max, but cannot make another chip pass for an M5 Max. `None`: not known.
+pub fn sp1_metal_chip_name(real: Option<&str>, sim: Option<&str>) -> Option<String> {
+    let real = real.map(str::trim).filter(|c| !c.is_empty());
+    let sim = sim.map(str::trim).filter(|c| !c.is_empty());
+    match sim {
+        Some(sim) if real.is_some_and(sp1_metal_default_chip) || !sp1_metal_default_chip(sim) => {
+            Some(sim.to_string())
+        }
+        _ => real.map(str::to_string),
+    }
+}
+
+/// Whether SP1 on Metal is on when neither `ZKMINER_SP1_METAL` nor `prover.sp1_metal` says, on a host
+/// with `host_ram` bytes of installed RAM and the chip `chip`: on when the RAM is at least
+/// [`SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES`] (KS1A) and the chip is an M5 Max that is not an Ultra
+/// ([`sp1_metal_default_chip`], KS1B); off otherwise, and off when either is not known (which is
+/// every host other than a Mac).
+pub fn sp1_metal_default_enabled(host_ram: Option<u64>, chip: Option<&str>) -> bool {
+    host_ram.is_some_and(|ram| ram >= SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES)
+        && chip.is_some_and(sp1_metal_default_chip)
+}
+
+/// Where the SP1-on-Metal decision came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sp1MetalSource {
+    /// `ZKMINER_SP1_METAL`.
+    Env,
+    /// `ZKMINER_SP1_METAL` set to something that is neither on nor off: off, since this is a kill
+    /// switch and a typo must not turn it on.
+    InvalidEnv,
+    /// `prover.sp1_metal` in the config.
+    Config,
+    /// The default ([`sp1_metal_default_enabled`]), with the installed RAM and the chip it was
+    /// decided on (`None`: not known).
+    Default {
+        host_ram: Option<u64>,
+        chip: Option<String>,
+    },
+}
+
+/// The SP1-on-Metal kill switch, resolved (see `SP1_METAL_ENV`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sp1MetalSwitch {
+    pub enabled: bool,
+    pub source: Sp1MetalSource,
+}
+
+impl Sp1MetalSwitch {
+    /// The switch from the environment's value (`None` when unset; an empty value counts as unset),
+    /// the config's (`None` when the config does not say) and, for the default, this host's
+    /// installed RAM and chip name (`None` when not known, as off macOS: the default is then off).
+    pub fn resolve(
+        env: Option<&str>,
+        config: Option<bool>,
+        host_ram: Option<u64>,
+        chip: Option<&str>,
+    ) -> Self {
+        if let Some(raw) = env.map(str::trim).filter(|v| !v.is_empty()) {
+            return match parse_switch(raw) {
+                Some(enabled) => Self {
+                    enabled,
+                    source: Sp1MetalSource::Env,
+                },
+                None => Self {
+                    enabled: false,
+                    source: Sp1MetalSource::InvalidEnv,
+                },
+            };
+        }
+        match config {
+            Some(enabled) => Self {
+                enabled,
+                source: Sp1MetalSource::Config,
+            },
+            None => {
+                let chip = chip.map(str::trim).filter(|c| !c.is_empty());
+                Self {
+                    enabled: sp1_metal_default_enabled(host_ram, chip),
+                    source: Sp1MetalSource::Default {
+                        host_ram,
+                        chip: chip.map(str::to_string),
+                    },
+                }
+            }
+        }
+    }
+
+    /// The value the dispatcher hands a worker in `ZKMINER_SP1_METAL`.
+    pub fn env_value(&self) -> &'static str {
+        if self.enabled {
+            "1"
+        } else {
+            "0"
+        }
+    }
+
+    /// Why SP1 on Metal is on or off, for a log line, the benchmark header or a declined handshake.
+    /// For the default it names the rule (an M5 Max, not an Ultra, with at least 36 GiB), this
+    /// Mac's chip and RAM, and how to change it.
+    pub fn describe(&self) -> String {
+        let state = if self.enabled { "on" } else { "off" };
+        match &self.source {
+            Sp1MetalSource::Env => format!("SP1 on Metal is {state} ({SP1_METAL_ENV})"),
+            Sp1MetalSource::InvalidEnv => format!(
+                "SP1 on Metal is off: {SP1_METAL_ENV} is set to a value that is neither on \
+                 (1, true) nor off (0, false)"
+            ),
+            Sp1MetalSource::Config => {
+                format!("SP1 on Metal is {state} (prover.sp1_metal in the config)")
+            }
+            Sp1MetalSource::Default { host_ram, chip } => {
+                let rule = sp1_metal_default_rule(*host_ram, chip.as_deref());
+                let change = if self.enabled {
+                    format!("set {SP1_METAL_ENV}=0 or prover.sp1_metal = false to turn it off")
+                } else {
+                    format!("set {SP1_METAL_ENV}=1 or prover.sp1_metal = true to turn it on")
+                };
+                format!("SP1 on Metal is {state} by default: {rule}; {change}")
+            }
+        }
+    }
+}
+
+/// The default's rule and this host's chip and RAM, for a reason line (items KS1A, KS1B): "it is on
+/// by default only on an Apple M5 Max (not an Ultra) with at least 36 GiB of memory; this Mac's chip
+/// is …, and this Mac has … GiB (at least|below 36 GiB)". `None`: not known.
+pub fn sp1_metal_default_rule(host_ram: Option<u64>, chip: Option<&str>) -> String {
+    let min = gib_label(SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES);
+    let chips = SP1_METAL_DEFAULT_CHIPS.join(" or an ");
+    let this_chip = match chip.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(c) if sp1_metal_default_chip(c) => format!("this Mac's chip is {c}"),
+        Some(c) if SP1_METAL_DEFAULT_CHIPS.iter().any(|p| c.starts_with(p)) => {
+            format!("this Mac's chip is {c} (an Ultra chip is not covered)")
+        }
+        Some(c) => format!("this Mac's chip is {c} (not an {chips})"),
+        None => "this host's chip is not known".to_string(),
+    };
+    let this_ram = match host_ram {
+        Some(ram) => {
+            let rule = if ram >= SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES {
+                "at least"
+            } else {
+                "below"
+            };
+            format!("this Mac has {} ({rule} {min})", gib_label(ram))
+        }
+        None => "this host's memory is not known".to_string(),
+    };
+    format!(
+        "it is on by default only on an {chips} (not an Ultra) with at least {min} of memory; \
+         {this_chip}, and {this_ram}"
+    )
+}
+
+/// `bytes` as whole GiB when it is a whole number of them (`36 GiB`), else to two decimals.
+fn gib_label(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes.is_multiple_of(GIB) {
+        format!("{} GiB", bytes / GIB)
+    } else {
+        format!("{:.2} GiB", bytes as f64 / GIB as f64)
+    }
+}
+
+fn parse_switch(raw: &str) -> Option<bool> {
+    match raw.to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// The SP1 worker's argument to install the `sp1-gpu-server` shipped beside it and exit (0 when it
 /// is installed or there is nothing to install), speaking no IPC and starting no GPU. The Windows
 /// miner runs it before the worker's first Low-integrity start, which cannot write `~/.sp1/bin`.
@@ -2583,6 +2818,265 @@ mod zkop_mix_tests {
         assert_eq!(zkops_from_stark_secs(10.0), ZKOP_MIX_SP1_CYCLES as f64 / 10.0);
         assert_eq!(zkops_from_stark_secs(0.0), 0.0);
         assert_eq!(zkops_from_stark_secs(f64::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod sp1_metal_switch_tests {
+    use super::{
+        sp1_metal_chip_name, sp1_metal_default_chip, sp1_metal_default_enabled, Sp1MetalSource,
+        Sp1MetalSwitch, SP1_METAL_DEFAULT_CHIPS, SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES,
+        SP1_METAL_DEFAULT_UNVERIFIED_MARKERS,
+    };
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const M5_MAX: &str = "Apple M5 Max";
+
+    /// The kill switch (SP1 Metal port KS1): the environment over the config over the default; a
+    /// value that is neither on nor off is off. The default here is a 36 GB M5 Max's (on), a 24 GB
+    /// M5 Max's and a 36 GB M5 Pro's (off) and an unknown host's (off);
+    /// `the_default_is_on_only_for_an_m5_max_from_36_gib` covers every size and chip.
+    #[test]
+    fn the_environment_wins_then_the_config_then_the_default() {
+        for (ram, chip) in [
+            (Some(24 * GIB), Some(M5_MAX)),
+            (Some(36 * GIB), Some(M5_MAX)),
+            (Some(36 * GIB), Some("Apple M5 Pro")),
+            (None, None),
+        ] {
+            let r = |env, config| Sp1MetalSwitch::resolve(env, config, ram, chip);
+            let default = Sp1MetalSwitch {
+                enabled: sp1_metal_default_enabled(ram, chip),
+                source: Sp1MetalSource::Default {
+                    host_ram: ram,
+                    chip: chip.map(str::to_string),
+                },
+            };
+            assert_eq!(r(None, None), default, "{ram:?} {chip:?}");
+            assert_eq!(r(Some(""), None), default, "{ram:?} {chip:?}");
+            assert_eq!(r(Some("  "), Some(true)).source, Sp1MetalSource::Config);
+            for on in ["1", "true", "ON", " yes "] {
+                assert_eq!(
+                    r(Some(on), Some(false)),
+                    Sp1MetalSwitch {
+                        enabled: true,
+                        source: Sp1MetalSource::Env
+                    },
+                    "{on:?} {ram:?} {chip:?}"
+                );
+            }
+            for off in ["0", "false", "Off", "no"] {
+                assert_eq!(
+                    r(Some(off), Some(true)),
+                    Sp1MetalSwitch {
+                        enabled: false,
+                        source: Sp1MetalSource::Env
+                    },
+                    "{off:?} {ram:?} {chip:?}"
+                );
+            }
+            for typo in ["2", "enable", "tru", "\u{FFFD}"] {
+                assert_eq!(
+                    r(Some(typo), Some(true)),
+                    Sp1MetalSwitch {
+                        enabled: false,
+                        source: Sp1MetalSource::InvalidEnv
+                    },
+                    "{typo:?} {ram:?} {chip:?}"
+                );
+            }
+            assert!(r(None, Some(true)).enabled);
+            assert!(!r(None, Some(false)).enabled);
+            assert_eq!(r(None, Some(true)).env_value(), "1");
+            assert_eq!(r(None, Some(false)).env_value(), "0");
+            // Every reason names how to change it.
+            assert!(r(Some("x"), None)
+                .describe()
+                .contains("neither on (1, true) nor off"));
+            assert!(r(None, Some(false)).describe().contains("prover.sp1_metal"));
+        }
+    }
+
+    /// Items KS1A and KS1B (owner decisions 2026-12-01): with nothing set, SP1 on Metal is on only
+    /// on an M5 Max that is not an Ultra with at least 36 GiB of installed RAM, and off on every
+    /// other chip or size; the explicit setting overrides it both ways; a host whose RAM or chip is
+    /// not known (every host but a Mac) keeps the old default, off.
+    #[test]
+    fn the_default_is_on_only_for_an_m5_max_from_36_gib() {
+        assert_eq!(SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES, 36 * GIB);
+        // The SP1 fork's verified-chip list and markers (`sys/src/metal/entry.rs`).
+        assert_eq!(SP1_METAL_DEFAULT_CHIPS, &["Apple M5 Max"]);
+        assert_eq!(SP1_METAL_DEFAULT_UNVERIFIED_MARKERS, &["Ultra"]);
+        let forced_on = [
+            (Some("1"), None),
+            (Some("1"), Some(false)),
+            (None, Some(true)),
+        ];
+        let forced_off = [
+            (Some("0"), None),
+            (Some("0"), Some(true)),
+            (None, Some(false)),
+        ];
+        // An M5 Max below 36 GiB: off, the RAM is the reason.
+        for gib in [8, 16, 18, 24, 32] {
+            let ram = Some(gib * GIB);
+            let s = Sp1MetalSwitch::resolve(None, None, ram, Some(M5_MAX));
+            assert!(!s.enabled, "{gib} GiB");
+            assert_eq!(s.env_value(), "0");
+            let why = s.describe();
+            assert!(
+                why.contains(&format!("this Mac has {gib} GiB (below 36 GiB)")),
+                "{why}"
+            );
+            assert!(why.contains("this Mac's chip is Apple M5 Max,"), "{why}");
+            assert!(
+                why.contains("only on an Apple M5 Max (not an Ultra)"),
+                "{why}"
+            );
+            assert!(why.contains("ZKMINER_SP1_METAL=1"), "{why}");
+            // `1` forces it on (the worker's own 24 GB rule and 16/18 GB refusal still apply).
+            for (env, config) in forced_on {
+                assert!(
+                    Sp1MetalSwitch::resolve(env, config, ram, Some(M5_MAX)).enabled,
+                    "{gib} GiB"
+                );
+            }
+        }
+        // An M5 Max from 36 GiB: on.
+        for gib in [36, 48, 64, 96, 128] {
+            let ram = Some(gib * GIB);
+            let s = Sp1MetalSwitch::resolve(None, None, ram, Some(M5_MAX));
+            assert!(s.enabled, "{gib} GiB");
+            assert_eq!(s.env_value(), "1");
+            let why = s.describe();
+            assert!(
+                why.contains(&format!("this Mac has {gib} GiB (at least 36 GiB)")),
+                "{why}"
+            );
+            assert!(
+                why.contains("on by default only on an Apple M5 Max"),
+                "{why}"
+            );
+            assert!(why.contains("ZKMINER_SP1_METAL=0"), "{why}");
+            // `0` forces it off.
+            for (env, config) in forced_off {
+                assert!(
+                    !Sp1MetalSwitch::resolve(env, config, ram, Some(M5_MAX)).enabled,
+                    "{gib} GiB"
+                );
+            }
+            // A typo is off, whatever the RAM.
+            assert!(!Sp1MetalSwitch::resolve(Some("enable"), None, ram, Some(M5_MAX)).enabled);
+        }
+        // Every other chip, at every size from 36 GiB: off, the chip is the reason; `1` still
+        // forces it on.
+        let others = [
+            ("Apple M5 Max Ultra", "an Ultra chip is not covered"),
+            ("Apple M5 Ultra", "not an Apple M5 Max"),
+            ("Apple M5", "not an Apple M5 Max"),
+            ("Apple M5 Pro", "not an Apple M5 Max"),
+            ("Apple M4 Max", "not an Apple M5 Max"),
+            ("Apple M4 Pro", "not an Apple M5 Max"),
+            ("Apple M3 Max", "not an Apple M5 Max"),
+            ("Apple M3 Ultra", "not an Apple M5 Max"),
+            ("Apple M2 Ultra", "not an Apple M5 Max"),
+            ("Apple M2 Max", "not an Apple M5 Max"),
+            ("Apple M1 Max", "not an Apple M5 Max"),
+            ("Apple M1 Ultra", "not an Apple M5 Max"),
+            ("Apple M1", "not an Apple M5 Max"),
+            (
+                "Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz",
+                "not an Apple M5 Max",
+            ),
+        ];
+        for (chip, why_chip) in others {
+            assert!(!sp1_metal_default_chip(chip), "{chip}");
+            for gib in [36, 48, 64, 96, 128] {
+                let ram = Some(gib * GIB);
+                let s = Sp1MetalSwitch::resolve(None, None, ram, Some(chip));
+                assert!(!s.enabled, "{chip} {gib} GiB");
+                let why = s.describe();
+                assert!(
+                    why.contains(&format!("this Mac's chip is {chip} ({why_chip})")),
+                    "{why}"
+                );
+                assert!(
+                    why.contains(&format!("this Mac has {gib} GiB (at least 36 GiB)")),
+                    "{why}"
+                );
+                assert!(why.contains("ZKMINER_SP1_METAL=1"), "{why}");
+                for (env, config) in forced_on {
+                    assert!(
+                        Sp1MetalSwitch::resolve(env, config, ram, Some(chip)).enabled,
+                        "{chip} {gib} GiB"
+                    );
+                }
+            }
+        }
+        // The chip rule is a prefix with the Ultra word left out, as in the fork.
+        assert!(sp1_metal_default_chip("Apple M5 Max"));
+        assert!(sp1_metal_default_chip(" Apple M5 Max "));
+        assert!(!sp1_metal_default_chip("Apple M5 Maximal Ultra"));
+        assert!(!sp1_metal_default_chip(""));
+        // The boundary is the byte.
+        assert!(sp1_metal_default_enabled(Some(36 * GIB), Some(M5_MAX)));
+        assert!(!sp1_metal_default_enabled(Some(36 * GIB - 1), Some(M5_MAX)));
+        // An unknown chip (the brand string could not be read, or is empty): off.
+        for chip in [None, Some(""), Some("  ")] {
+            let s = Sp1MetalSwitch::resolve(None, None, Some(64 * GIB), chip);
+            assert!(!s.enabled, "{chip:?}");
+            assert!(
+                s.describe().contains("chip is not known"),
+                "{}",
+                s.describe()
+            );
+        }
+        // Not a Mac (no RAM figure, no chip): off, as before KS1A; the environment still decides.
+        let other = Sp1MetalSwitch::resolve(None, None, None, None);
+        assert!(!other.enabled);
+        assert!(
+            other.describe().contains("memory is not known"),
+            "{}",
+            other.describe()
+        );
+        assert!(Sp1MetalSwitch::resolve(Some("1"), None, None, None).enabled);
+        assert!(!Sp1MetalSwitch::resolve(None, None, None, Some(M5_MAX)).enabled);
+    }
+
+    /// Item KS1B: the chip override can simulate another chip on an M5 Max (off), and cannot make
+    /// another chip pass for an M5 Max.
+    #[test]
+    fn the_chip_override_can_only_turn_the_default_off() {
+        let m = Some(M5_MAX);
+        assert_eq!(sp1_metal_chip_name(m, None).as_deref(), m);
+        assert_eq!(sp1_metal_chip_name(m, Some("")).as_deref(), m);
+        assert_eq!(
+            sp1_metal_chip_name(m, Some("Apple M5 Pro")).as_deref(),
+            Some("Apple M5 Pro")
+        );
+        assert_eq!(
+            sp1_metal_chip_name(m, Some(" Apple M5 Max Ultra ")).as_deref(),
+            Some("Apple M5 Max Ultra")
+        );
+        assert_eq!(
+            sp1_metal_chip_name(Some("Apple M3 Max"), Some(M5_MAX)).as_deref(),
+            Some("Apple M3 Max"),
+            "never raised"
+        );
+        assert_eq!(
+            sp1_metal_chip_name(Some("Apple M3 Max"), Some("Apple M1")).as_deref(),
+            Some("Apple M1")
+        );
+        assert_eq!(
+            sp1_metal_chip_name(None, Some(M5_MAX)),
+            None,
+            "never raised"
+        );
+        assert_eq!(
+            sp1_metal_chip_name(None, Some("Apple M2")).as_deref(),
+            Some("Apple M2")
+        );
+        assert_eq!(sp1_metal_chip_name(Some(" "), None), None);
     }
 }
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Checks the macOS beta kit tarball on any OS, without macOS tools (B9-CI).
 
-    check-macos-kit.py [--version V] [--commit SHA] [--require-validated] <zkminer-<version>-macos-arm64.tar.gz>...
+    check-macos-kit.py [--version V] [--commit SHA] [--require-validated] [--require-sp1-pin REV]
+                       <zkminer-<version>-macos-arm64.tar.gz>...
 
 The release's assemble job runs on Linux, where otool, lipo and codesign do not exist, so this reads
 the Mach-O load commands itself. It is the Mach-O counterpart of check-release-libs-inside.sh's ldd
@@ -25,11 +26,29 @@ For each tarball:
   counted, and the kit's README.md must say what the kit has (BETA-FIX): a kit without archives
   carries the sentence NO_ARCHIVES_TEXT (every Mac then compiles its pipelines at first start), a
   kit with archives must not; the README's "About <x> GB for the kit" must be within a factor of
-  two of the unpacked kit.
+  two of the unpacked kit;
+- SP1 (SP1 Metal port ZS6): with BUILDINFO sp1=yes, provers/zkminer-prove-sp1 and
+  provers/sp1-gpu-server-metal are Mach-O programs like the others (and tools/sp1-groth16.sh and
+  tools/sp1-groth16.sha256 are there), the SP1 worker carries the kill switch (ZKMINER_SP1_METAL,
+  KS1) and BUILDINFO sp1_metal_default=SP1_METAL_DEFAULT (m5max-36gb: on by default only on M5 Max
+  Macs with 36 GB or more, owner decision KS1B), zkminer has `zkminer sp1-metal status` (which
+  install.sh asks for the switch it reports, KS1D) and install.sh asks it, and the README says
+  SP1_TEXT and not NO_SP1_TEXT; with sp1=no (or no sp1 line, an older kit) none of those files is
+  there and the README says NO_SP1_TEXT and not SP1_TEXT. No README keeps a <!-- kit: --> marker
+  (assemble-macos.sh keeps the blocks of the kit's kind and drops the markers).
+  With --require-sp1-pin REV (the release, ZS7: REV is the hemilabs/sp1 commit Cargo.toml pins), a
+  kit with SP1 must have been built from that commit and nothing else: BUILDINFO sp1_rev=REV,
+  sp1_rev_dirty=no and sp1_src=git (the worker's SDK from the pinned git source, not a local
+  checkout). A kit without SP1 passes it.
+- risc0 (item KS1F): BUILDINFO risc0_m2_ntt_fix=<RISC0_M2_NTT_FIX> ok, the line assemble-macos.sh
+  writes once the risc0 commit it built has the Metal NTT barrier fix (without it every proof fails
+  on an Apple M2), and a risc0_rev that is not one of RISC0_KNOWN_BAD_REVS. Both values come from
+  macos-validated.sh beside this script (the one place they are written).
 Exit 0 when every check passes; each failure is printed as a FAIL line.
 """
 import hashlib
 import io
+import os
 import re
 import struct
 import sys
@@ -51,9 +70,44 @@ PLATFORM_MACOS = 1
 SYSTEM_PREFIXES = ('/usr/lib/', '/System/Library/')
 MAX_KIT = 1 << 30
 PROGRAMS = ('zkminer', 'provers/zkminer-prove-risc0-metal')
+SP1_PROGRAMS = ('provers/zkminer-prove-sp1', 'provers/sp1-gpu-server-metal')
+SP1_FILES = SP1_PROGRAMS + ('tools/sp1-groth16.sh', 'tools/sp1-groth16.sha256')
+# What the SP1 worker reads to turn SP1 on Metal on (zkminer_prover_protocol SP1_METAL_ENV, KS1).
+SP1_KILL_SWITCH = b'ZKMINER_SP1_METAL'
+# The first line `zkminer sp1-metal status` prints (crates/zkminer-cli/src/commands/sp1_metal.rs
+# STATUS_FORMAT): a zkminer without it cannot tell install.sh what the installed miner will do with
+# SP1 (KS1D, U1).
+SP1_STATUS_MARK = b'zkminer-sp1-metal-status-v1'
+SP1_STATUS_CALL = 'sp1-metal status'
+# The README of a kit with SP1, and of one without (packaging/macos/README.md's two blocks).
+SP1_TEXT = 'SP1 on Metal is on by default on M5 Max Macs with 36 GB or more'
+# BUILDINFO's sp1_metal_default in a kit with SP1 (assemble-macos.sh): SP1 on Metal is on by default
+# only on M5 Max Macs (not Ultra) with 36 GB or more, off on every other Mac (owner decision
+# 2026-12-01, item KS1B; zkminer_prover_protocol SP1_METAL_DEFAULT_CHIPS and
+# SP1_METAL_DEFAULT_MIN_HOST_RAM_BYTES).
+SP1_METAL_DEFAULT = 'm5max-36gb'
+NO_SP1_TEXT = 'SP1 and OpenVM jobs are not proven on a Mac'
 # The kit README's statement that the kit has no offline Metal archives (packaging/macos/README.md).
 NO_ARCHIVES_TEXT = 'This kit has no offline GPU pipeline archives'
 KIT_SIZE_RE = re.compile(r'About ([0-9]+(?:\.[0-9]+)?) GB for the kit')
+
+
+
+def validated_value(name):
+    """A NAME='value' line of macos-validated.sh (beside this script), or None."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'macos-validated.sh')
+    try:
+        with open(path, encoding='utf-8') as f:
+            text = f.read()
+    except OSError:
+        return None
+    m = re.search(r"^" + re.escape(name) + r"='([^'\n]*)'$", text, re.M)
+    return m.group(1) if m else None
+
+
+# The risc0 fix every kit needs and the commits known to lack it (macos-validated.sh, item KS1F).
+RISC0_M2_NTT_FIX = validated_value('RISC0_M2_NTT_FIX')
+RISC0_KNOWN_BAD_REVS = (validated_value('RISC0_KNOWN_BAD_REVS') or '').split()
 
 fails = []
 
@@ -116,7 +170,7 @@ def macho(name, data):
     return info
 
 
-def check_tarball(path, want_version, want_commit, require_validated=False):
+def check_tarball(path, want_version, want_commit, require_validated=False, sp1_pin=None):
     m = re.search(r'(?:^|/)(zkminer-([0-9][0-9A-Za-z.+-]*)-macos-arm64)\.tar\.gz$', path)
     if not m:
         fail(f'{path}: not a zkminer-<version>-macos-arm64.tar.gz')
@@ -189,16 +243,22 @@ def check_tarball(path, want_version, want_commit, require_validated=False):
         if require_validated and bi.get('metal_compiler_validated') != 'yes':
             fail(f'{path}: BUILDINFO metal_compiler_validated={bi.get("metal_compiler_validated")} '
                  f'(metal_compiler={bi.get("metal_compiler")}): a release needs the validated Metal compiler')
+        check_risc0(path, bi)
     want_minos = bi.get('binaries_minos')
     if not want_minos:
         fail(f'{path}: BUILDINFO has no binaries_minos')
+    sp1 = bi.get('sp1', 'no')
+    if sp1 not in ('yes', 'no'):
+        fail(f'{path}: BUILDINFO sp1={sp1}, want yes or no')
+    programs_wanted = PROGRAMS + (SP1_PROGRAMS if sp1 == 'yes' else ())
+    check_sp1(path, files, bi, sp1, sp1_pin)
     # Mach-O files
     programs = 0
     archives = 0
     for rel in sorted(files):
         info = macho(rel, files[rel])
         if info is None:
-            if rel in PROGRAMS:
+            if rel in programs_wanted:
                 fail(f'{path}: {rel} is not a Mach-O file')
             continue
         where = f'{path}: {rel}'
@@ -218,7 +278,7 @@ def check_tarball(path, want_version, want_commit, require_validated=False):
         if info['filetype'] not in (MH_EXECUTE, MH_DYLIB, MH_BUNDLE):
             fail(f'{where}: Mach-O file type {info["filetype"]}, want a program or library')
             continue
-        if rel in PROGRAMS and info['filetype'] != MH_EXECUTE:
+        if rel in programs_wanted and info['filetype'] != MH_EXECUTE:
             fail(f'{where}: not an executable (file type {info["filetype"]})')
         if info['filetype'] == MH_EXECUTE:
             programs += 1
@@ -242,19 +302,79 @@ def check_tarball(path, want_version, want_commit, require_validated=False):
         libs = len(info['dylibs'])
         b = info['build']
         print(f'  {rel}: arm64, minos {b[1] if b else "?"} (sdk {b[2] if b else "?"}), {libs} system libraries, signed={info["signed"]}')
-    for p in PROGRAMS:
+    for p in programs_wanted:
         if p not in files:
             fail(f'{path}: no {p}')
-    check_readme(path, files, archives)
+    check_readme(path, files, archives, sp1 == 'yes')
     print(f'{path}: version {version}, {len(files)} files, {programs} programs, {archives} GPU binary archives')
 
 
-def check_readme(path, files, archives):
-    """The kit README must describe this kit: whether it has offline archives, and its size."""
+def check_risc0(path, bi):
+    """The risc0 commit has the M2 NTT fix: assemble-macos.sh's check passed, and it is no known-bad rev."""
+    if not RISC0_M2_NTT_FIX or not re.fullmatch(r'[0-9a-f]{40}', RISC0_M2_NTT_FIX):
+        fail(f'{path}: cannot read RISC0_M2_NTT_FIX from macos-validated.sh beside {sys.argv[0]}')
+        return
+    rev = bi.get('risc0_rev', '')
+    if not re.fullmatch(r'[0-9a-f]{7,40}', rev):
+        fail(f'{path}: BUILDINFO risc0_rev={rev or "(none)"}: not a risc0 commit')
+    elif any(bad.startswith(rev) for bad in RISC0_KNOWN_BAD_REVS):
+        fail(f'{path}: BUILDINFO risc0_rev={rev} is known to lack the risc0 M2 NTT fix {RISC0_M2_NTT_FIX} '
+             f'(macos-validated.sh RISC0_KNOWN_BAD_REVS): every proof of this kit fails on an Apple M2')
+    got = bi.get('risc0_m2_ntt_fix')
+    if got != f'{RISC0_M2_NTT_FIX} ok':
+        fail(f'{path}: BUILDINFO risc0_m2_ntt_fix={got or "(none)"}, want "{RISC0_M2_NTT_FIX} ok": '
+             f'assemble-macos.sh did not check that risc0 {rev or "(none)"} has the M2 NTT fix '
+             f'(an older or hand-made kit)')
+
+
+def check_sp1(path, files, bi, sp1, sp1_pin=None):
+    """A kit with SP1 has its files, the kill switch, the M5 Max default (m5max-36gb, KS1B) and a zkminer
+    that reports the switch to install.sh (KS1D); one without has none of the SP1 files.
+    With sp1_pin, a kit with SP1 must be a clean build of that hemilabs/sp1 commit from git."""
+    if sp1 != 'yes':
+        present = [f for f in SP1_FILES if f in files]
+        if present:
+            fail(f'{path}: BUILDINFO sp1={bi.get("sp1", "(none)")}, but the kit has {present}')
+        return
+    for f in SP1_FILES:
+        if f not in files:
+            fail(f'{path}: BUILDINFO sp1=yes, but the kit has no {f}')
+    worker = files.get('provers/zkminer-prove-sp1')
+    if worker is not None and SP1_KILL_SWITCH not in worker:
+        fail(f'{path}: provers/zkminer-prove-sp1 has no SP1-on-Metal kill switch ({SP1_KILL_SWITCH.decode()}, KS1)')
+    cli = files.get('zkminer')
+    if cli is not None and SP1_STATUS_MARK not in cli:
+        fail(f'{path}: zkminer has no `zkminer sp1-metal status` (KS1D): install.sh could not say what the '
+             f'installed miner does with SP1 on Metal')
+    if SP1_STATUS_CALL not in files.get('install.sh', b'').decode('utf-8', 'replace'):
+        fail(f'{path}: install.sh does not ask zkminer `{SP1_STATUS_CALL}` (KS1D)')
+    if bi.get('sp1_metal_default') != SP1_METAL_DEFAULT:
+        fail(f'{path}: BUILDINFO sp1_metal_default={bi.get("sp1_metal_default")}: SP1 on Metal ships on by default '
+             f'only on M5 Max Macs with 36 GB or more (sp1_metal_default={SP1_METAL_DEFAULT}, owner decision KS1B)')
+    for key in ('sp1_rev', 'sp1_sdk_version', 'sp1_circuit_version', 'sp1_groth16_url'):
+        if not bi.get(key):
+            fail(f'{path}: BUILDINFO sp1=yes, but no {key}')
+    if sp1_pin is not None:
+        for key, want in (('sp1_rev', sp1_pin), ('sp1_rev_dirty', 'no'), ('sp1_src', 'git')):
+            if bi.get(key) != want:
+                fail(f'{path}: BUILDINFO {key}={bi.get(key)}, but a release ships SP1 only from the commit '
+                     f'Cargo.toml pins, from git and clean ({key}={want})')
+
+
+def check_readme(path, files, archives, sp1=False):
+    """The kit README must describe this kit: offline archives, SP1, and its size."""
     if 'README.md' not in files:
         fail(f'{path}: no README.md')
         return
-    text = ' '.join(files['README.md'].decode('utf-8', 'replace').split())
+    raw = files['README.md'].decode('utf-8', 'replace')
+    if '<!-- kit:' in raw or '<!-- /kit:' in raw:
+        fail(f'{path}: README.md keeps a <!-- kit: --> marker (assemble-macos.sh removes them)')
+    text = ' '.join(raw.split())
+    if sp1 and (SP1_TEXT not in text or NO_SP1_TEXT in text):
+        fail(f'{path}: the kit has SP1 (BUILDINFO sp1=yes), but README.md does not say "{SP1_TEXT}"'
+             f' or still says "{NO_SP1_TEXT}"')
+    if not sp1 and (NO_SP1_TEXT not in text or SP1_TEXT in text):
+        fail(f'{path}: the kit has no SP1, but README.md does not say "{NO_SP1_TEXT}" or says "{SP1_TEXT}"')
     says_none = NO_ARCHIVES_TEXT in text
     if archives == 0 and not says_none:
         fail(f'{path}: README.md does not say "{NO_ARCHIVES_TEXT}", but the kit has no metal-aot/*.binarchive '
@@ -272,6 +392,7 @@ def check_readme(path, files, archives):
 def main(argv):
     want_version = want_commit = None
     require_validated = False
+    sp1_pin = None
     args = []
     i = 0
     while i < len(argv):
@@ -287,16 +408,25 @@ def main(argv):
             require_validated = True
             i += 1
             continue
+        if a == '--require-sp1-pin' and i + 1 < len(argv):
+            sp1_pin = argv[i + 1]
+            if not re.fullmatch(r'[0-9a-f]{40}', sp1_pin):
+                print(f'check-macos-kit.py: --require-sp1-pin needs a full commit (40 hex digits), not {sp1_pin!r}',
+                      file=sys.stderr)
+                return 2
+            i += 2
+            continue
         if a in ('-h', '--help'):
             print(__doc__)
             return 0
         args.append(a)
         i += 1
     if not args:
-        print('usage: check-macos-kit.py [--version V] [--commit SHA] [--require-validated] <kit tarball>...', file=sys.stderr)
+        print('usage: check-macos-kit.py [--version V] [--commit SHA] [--require-validated] [--require-sp1-pin REV] '
+              '<kit tarball>...', file=sys.stderr)
         return 2
     for p in args:
-        check_tarball(p, want_version, want_commit, require_validated)
+        check_tarball(p, want_version, want_commit, require_validated, sp1_pin)
     if fails:
         print(f'{len(fails)} check(s) failed')
         return 1

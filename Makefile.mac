@@ -13,6 +13,55 @@
 #                       its GPU pipelines once
 #   mac-bench           Run the worker's own benchmark (BENCH_ONLY=fibonacci for one program)
 #
+# SP1 on Metal (hemilabs/sp1 sp1-gpu/docs/metal-port/PLAN.md, item ZS5; docs/metal-port-notes/SP1-ZS5.md):
+#   mac-check-sp1       Check this Mac for the SP1 build (Go, the SP1 source, the guest ELFs), then
+#                       `cargo check` zkminer-prove-sp1
+#   mac-test-sp1        zkminer-prove-sp1's unit tests on macOS, and the SP1 build scripts' own tests
+#   mac-build-sp1       Build zkminer-prove-sp1 (into $(SP1_TARGET_DIR)) and sp1-gpu-server-metal
+#                       (from $(SP1_DIR), into $(SP1_SERVER_TARGET_DIR)); also mac-build-sp1-worker
+#                       and mac-build-sp1-server alone
+#   mac-install-sp1     Install both into $(PROVERS_DIR), the server also into $(SP1_BIN_DIR). The
+#                       defaults are the miner's own dirs ($(HOME)/.zkminer/provers and
+#                       $(HOME)/.sp1/bin): the worker and server installed there are the ones the
+#                       miner uses (item ZS1's discovery), replacing any the kit installed (the
+#                       kit's install.sh --uninstall removes them too). Since the kill switch
+#                       (below) can turn SP1 on Metal off, these dirs are no longer refused (item
+#                       KS1D, owner decision 2026-12-02; the SP1_INSTALL_UNGATED gate is gone)
+# Whether the miner then proves SP1 on this Mac's GPU is the kill switch's call (items KS1, KS1A,
+# KS1B): SP1 on Metal is on by default only on an Apple M5 Max (not an Ultra) with at least 36 GiB of
+# memory, and off by default on every other Mac. ZKMINER_SP1_METAL=1 / =0, or [prover] sp1_metal =
+# true / false in ~/.zkminer/config.toml, overrides that default (the environment wins); forcing it
+# on keeps the SP1 worker's memory rules. `zkminer benchmark`'s SP1: line gives the reason on a Mac.
+# The guests are never compiled here (owner decision D4: no Succinct toolchain on the Mac): the
+# worker embeds the prebuilt ELFs in ZKMINER_SP1_GUESTS_DIR (default <root>/fixtures/sp1/elf), which
+# must match scripts/mac/sp1-guests.sha256 (scripts/mac/sp1-guests.sh fetches them from CI).
+# Where the SP1 crates come from: SP1_SRC=
+#   git    the hemilabs/sp1 rev that Cargo.toml's [patch.crates-io] pins (what CI's kit builds). Since
+#          SP1-PIN that rev has the Metal backend (hemilabs/sp1 #30), so this worker proves on a Mac.
+#          The server is built in $(SP1_DIR), which must then be a checkout at that rev
+#          (`scripts/ci/macos-sp1.sh source <dir>` fetches one, one commit deep, as CI does)
+#   local  the SP1 checkout at $(SP1_DIR) (a hemilabs/sp1 Metal branch), patched in with
+#          `cargo --config` like RISC0_SRC=local, with Cargo.lock swapped for its local-path form
+#          (SP1_LOCAL_LOCKED=0 drops --locked); the worker's SDK and the server then come from that
+#          one checkout. Its HEAD must contain the pinned rev (be it or a descendant of it), so an
+#          older fork checkout (the default deps/sp1-metal on branch zkminer/metal predates the pin)
+#          is refused rather than built: SP1_ALLOW_UNPINNED=1 builds it anyway, with a warning
+#   auto   (default) local when $(SP1_DIR) holds an SP1 checkout, else git
+# The SP1 recipes build with the kit's minimum macOS (ZKMINER_MACOS_MIN, default 26.0) for Rust,
+# cc and cgo objects alike (scripts/mac/sp1-build-env.sh), so the worker has its own target dir and
+# the risc0 recipes' builds are not invalidated by the other flags. After each link,
+# scripts/mac/sp1-check-link.sh reads the binary, every crate archive (.rlib, with the native objects
+# rustc bundles) and every native archive a build script links (otool), and fails the build, removing
+# the binary, when one was built for a newer macOS (rustc hides ld's warning). Objects passed to the
+# linker by other means (cargo:rustc-link-arg) are not seen; the kit's builds have none today.
+# The SP1 checkout must be clean (git status: tracked files, and untracked ones under crates/,
+# sp1-gpu/ and slop/): the worker's stamp and the server's commit= name its HEAD, so a dirty tree
+# would give two binaries that claim one commit and differ. SP1_ALLOW_DIRTY=1 builds and installs
+# a dirty tree, tagged <HEAD>+dirty.<hash of the changes>. mac-build-sp1 builds the worker, then the
+# server, one at a time also under make -j.
+# Disk: the worker target took 6.5 GB here; budget tens of GB more for the server target
+# (mac-prereqs-sp1 warns below 40 GiB free; RELEASE-DEPS.md).
+#
 # Every target sources $(ENV_SH) when it exists (Metal compiler on PATH, the RISC Zero C++ guest
 # archiver; without it the toolchains on PATH are used, as on a CI runner with Xcode: RELEASE-DEPS.md),
 # sets NVCC=off HIPCC=off (sppark must not look for CUDA/HIP) and builds with -j $(JOBS) (at least 4).
@@ -27,7 +76,9 @@
 #   auto   (default) local when $(RISC0_DIR) holds a risc0 checkout, else git
 # Local layout:  <root>/zk-miner* (this repo)   <root>/deps/risc0-3.1 (the fork)   <root>/env.sh
 # Don't run two local-mode recipes in one checkout at once (they share Cargo.lock).
-# Override any of ZKMINER_ROOT, ENV_SH, RISC0_DIR, RISC0_SRC, PROVERS_DIR, JOBS on the command line.
+# Override any of ZKMINER_ROOT, ENV_SH, RISC0_DIR, RISC0_SRC, PROVERS_DIR, JOBS on the command line,
+# and for SP1 any of SP1_DIR, SP1_SRC, ZKMINER_SP1_GUESTS_DIR, SP1_TARGET_DIR, SP1_SERVER_TARGET_DIR,
+# SP1_BIN_DIR, SP1_SERVER_RUST, ZKMINER_MACOS_MIN, SP1_ALLOW_DIRTY, SP1_ALLOW_UNPINNED.
 
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
@@ -110,11 +161,24 @@ END {
 endef
 export RISC0_LOCAL_LOCK_AWK
 
+# A recipe that swaps Cargo.lock starts only from a lock in its git form: a lock left swapped by a
+# recipe that was killed (it lacks the hemilabs/risc0 or hemilabs/sp1 git source lines that every
+# swap drops) would otherwise be saved as "the committed one" and kept. Any other uncommitted lock
+# edit (a dependency bump in progress) is saved and restored around the recipe, as before.
+LOCK_CLEAN_CHECK = if { [ -n "$(RISC0_REV)" ] && ! grep -qxF 'source = "git+https://github.com/hemilabs/risc0?rev=$(RISC0_REV)\#$(RISC0_REV)"' "$(MAKEFILE_DIR)/Cargo.lock"; } \
+	|| { [ -n "$(SP1_REV)" ] && ! grep -qxF 'source = "git+https://github.com/hemilabs/sp1?rev=$(SP1_REV)\#$(SP1_REV)"' "$(MAKEFILE_DIR)/Cargo.lock"; }; then \
+	echo "Makefile.mac: Cargo.lock is in a local-mode form (it has no hemilabs/risc0 or hemilabs/sp1 git source lines): a local-mode recipe that was killed left it swapped. Move its saved copy back first, the newest of: $$(ls -t "$(MAKEFILE_DIR)"/target/.Cargo.lock.saved.* 2>/dev/null | tr '\n' ' ' || true)(mv -f <it> Cargo.lock), or 'git checkout Cargo.lock' when you had no lock edits of your own" >&2; exit 1; fi;
+
 ifeq ($(RISC0_MODE),local)
-# Swap in the local lock; the EXIT trap moves the committed one back whatever happens to the recipe.
+# Swap in the local lock; the EXIT trap moves the committed one back when the recipe ends, fails or
+# is interrupted (INT, TERM and HUP exit through it). bash runs a trap only once its foreground
+# command returns: Ctrl-C (a signal to the whole process group) stops cargo and restores the lock at
+# once, but a signal sent to make or the recipe shell alone takes effect when cargo finishes. A
+# SIGKILL cannot be trapped: the next recipe then finds the lock swapped and refuses to start.
 RISC0_LOCAL_BEGIN = [ -f "$(RISC0_DIR)/risc0/zkvm/Cargo.toml" ] || { echo "Makefile.mac: RISC0_SRC=local but no risc0 checkout at $(RISC0_DIR)" >&2; exit 1; }; \
-	r0_saved=$$(mktemp "$${TMPDIR:-/tmp}/zkminer-Cargo.lock.XXXXXX"); cp "$(MAKEFILE_DIR)/Cargo.lock" "$$r0_saved"; \
-	trap 'mv -f "'"$$r0_saved"'" "$(MAKEFILE_DIR)/Cargo.lock"' EXIT; \
+	$(LOCK_CLEAN_CHECK) \
+	r0_saved=$$(mkdir -p "$(MAKEFILE_DIR)/target" && mktemp "$(MAKEFILE_DIR)/target/.Cargo.lock.saved.XXXXXX"); cp "$(MAKEFILE_DIR)/Cargo.lock" "$$r0_saved"; \
+	trap 'mv -f "'"$$r0_saved"'" "$(MAKEFILE_DIR)/Cargo.lock"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP; \
 	awk -v rev="$(RISC0_REV)" "$$RISC0_LOCAL_LOCK_AWK" "$$r0_saved" > "$(MAKEFILE_DIR)/Cargo.lock"; \
 	echo "Makefile.mac: risc0 from the local checkout $(RISC0_DIR) ($$(git -C "$(RISC0_DIR)" rev-parse --short HEAD 2>/dev/null); Cargo.toml pins $(RISC0_REV))" >&2;
 MCARGO_FLAGS = $(RISC0_LOCAL_CONFIG)
@@ -185,9 +249,128 @@ MCARGO = cargo $(MCARGO_FLAGS)
 MINER = cd "$(MAKEFILE_DIR)" && $(RISC0_LOCAL_BEGIN)
 FORK  = { [ -f "$(RISC0_DIR)/risc0/zkvm/Cargo.toml" ] || { echo "Makefile.mac: the fork's suites need a risc0 checkout at $(RISC0_DIR) (pass RISC0_DIR=...)" >&2; exit 1; }; } && cd "$(RISC0_DIR)" &&
 
+# ---------------------------------------------------------------------------------------------
+# SP1 on Metal (ZS5). The pinned hemilabs/sp1 rev is read from Cargo.toml (its one place, Z22).
+SP1_DIR                ?= $(ZKMINER_ROOT)/deps/sp1-metal
+SP1_SRC                ?= auto
+SP1_LOCAL_LOCKED       ?= 1
+ZKMINER_SP1_GUESTS_DIR ?= $(ZKMINER_ROOT)/fixtures/sp1/elf
+SP1_TARGET_DIR         ?= $(MAKEFILE_DIR)/target/sp1
+SP1_SERVER_TARGET_DIR  ?= $(MAKEFILE_DIR)/target/sp1-server
+SP1_BIN_DIR            ?= $(HOME)/.sp1/bin
+# The Rust the server is built with (ZS7): this repository's rust-toolchain.toml channel, as in CI
+# (scripts/ci/macos-sp1.sh), not the hemilabs/sp1 tree's own unpinned "stable".
+SP1_SERVER_RUST        ?= $(shell sed -n 's/^channel = "\(.*\)"/\1/p' "$(MAKEFILE_DIR)/rust-toolchain.toml")
+# Absolute, normalized (no trailing or doubled /): cargo reports the binary it built at its
+# normalized absolute path, which the link check compares, and the server builds in $(SP1_DIR).
+override SP1_TARGET_DIR        := $(abspath $(SP1_TARGET_DIR))
+override SP1_SERVER_TARGET_DIR := $(abspath $(SP1_SERVER_TARGET_DIR))
+SP1_MAKEFILE    := $(abspath $(lastword $(MAKEFILE_LIST)))
+SP1_WORKER      := zkminer-prove-sp1
+SP1_SERVER      := sp1-gpu-server-metal
+SP1_WORKER_BIN  := $(SP1_TARGET_DIR)/release/$(SP1_WORKER)
+SP1_SERVER_BIN  := $(SP1_SERVER_TARGET_DIR)/release/sp1-gpu-server
+SP1_GUESTS_ABS  := $(abspath $(ZKMINER_SP1_GUESTS_DIR))
+SP1_REV := $(shell sed -n 's/^sp1-sdk = { git = "https:\/\/github.com\/hemilabs\/sp1", rev = "\([0-9a-f]*\)" }.*/\1/p' "$(MAKEFILE_DIR)/Cargo.toml")
+# The SDK version the server's --version must report (sp1-cuda refuses another server, V0 S2).
+SP1_SDK_VERSION := $(shell awk '$$0 == "name = \"sp1-sdk\"" { getline; gsub(/"/, "", $$3); print $$3; exit }' "$(MAKEFILE_DIR)/Cargo.lock")
+ifeq ($(SP1_SRC),auto)
+SP1_MODE := $(if $(wildcard $(SP1_DIR)/crates/sdk/Cargo.toml),local,git)
+else
+SP1_MODE := $(SP1_SRC)
+endif
+ifeq ($(filter $(SP1_MODE),git local),)
+$(error SP1_SRC must be git, local or auto (got '$(SP1_SRC)'))
+endif
+# The crates Cargo.toml's [patch.crates-io] takes from hemilabs/sp1, with their directories in the fork.
+SP1_PATCHED := sp1-sdk:crates/sdk sp1-build:crates/build sp1-cuda:crates/cuda sp1-prover:crates/prover \
+	sp1-prover-types:crates/prover-types sp1-core-executor:crates/core/executor \
+	sp1-core-machine:crates/core/machine sp1-curves:crates/curves sp1-derive:crates/derive \
+	sp1-hypercube:crates/hypercube sp1-jit:crates/core/jit sp1-primitives:crates/primitives \
+	sp1-recursion-circuit:crates/recursion/circuit sp1-recursion-compiler:crates/recursion/compiler \
+	sp1-recursion-executor:crates/recursion/executor sp1-recursion-gnark-ffi:crates/recursion/gnark-ffi \
+	sp1-recursion-machine:crates/recursion/machine sp1-verifier:crates/verifier
+SP1_ABS := $(abspath $(SP1_DIR))
+SP1_ALLOW_DIRTY     ?= 0
+SP1_ALLOW_UNPINNED  ?= 0
+# Sets $$head and $$tag for the SP1 checkout: tag is its HEAD, or with uncommitted changes
+# <HEAD>+dirty.<first 12 hex of sha256(git diff HEAD, then the name and sha256 of every untracked file)>,
+# which is refused unless SP1_ALLOW_DIRTY=1. Changes are those to tracked files, and untracked files
+# (not ignored) under the dirs the SP1 workspace builds from ($(SP1_TREE_DIRS)); untracked files
+# elsewhere (a scratch target dir at the top, say) are not seen. Two builds tag alike only from the
+# same commit and the same changes.
+SP1_TREE_DIRS := crates sp1-gpu slop
+SP1_TREE = head=$$(git -C "$(SP1_DIR)" rev-parse HEAD) || { echo "Makefile.mac: $(SP1_DIR) is not a git checkout" >&2; exit 1; }; tag=$$head; \
+	untracked=$$(cd "$(SP1_DIR)" && git ls-files --others --exclude-standard -z -- $(SP1_TREE_DIRS) | xargs -0 shasum -a 256 --); \
+	if [ -n "$$(git -C "$(SP1_DIR)" status --porcelain --untracked-files=no)" ] || [ -n "$$untracked" ]; then \
+	  tag="$$head+dirty.$$( { git -C "$(SP1_DIR)" diff HEAD; [ -z "$$untracked" ] || printf '%s\n' "$$untracked"; } | shasum -a 256 | cut -c1-12)"; \
+	  if [ "$(SP1_ALLOW_DIRTY)" = 1 ]; then echo "Makefile.mac: warning: $(SP1_DIR) has uncommitted changes; building it as $$tag (SP1_ALLOW_DIRTY=1)" >&2; \
+	  else echo "Makefile.mac: $(SP1_DIR) has uncommitted changes (git status; untracked files under $(SP1_TREE_DIRS) count): the build would not be the commit it names. Commit or stash them, or SP1_ALLOW_DIRTY=1 builds it as $$tag" >&2; exit 1; fi; fi;
+# Local mode only (SP1-PIN): the checkout's HEAD must contain the commit Cargo.toml pins (be it or a
+# descendant), or its binaries would be some other SP1 than the pinned one, e.g. the default
+# deps/sp1-metal, still on the pre-pin branch zkminer/metal. Refused unless SP1_ALLOW_UNPINNED=1.
+# A checkout without the pinned commit's object (not fetched, or a shallow clone) is refused too.
+SP1_PIN_CHECK = h=$$(git -C "$(SP1_DIR)" rev-parse HEAD) || { echo "Makefile.mac: $(SP1_DIR) is not a git checkout" >&2; exit 1; }; \
+	if ! git -C "$(SP1_DIR)" merge-base --is-ancestor "$(SP1_REV)" "$$h" 2>/dev/null; then \
+	  why="$(SP1_DIR) is at $${h:0:9} ($$(git -C "$(SP1_DIR)" rev-parse --abbrev-ref HEAD 2>/dev/null)), which does not contain the hemilabs/sp1 commit Cargo.toml pins ($(SP1_REV)$$(git -C "$(SP1_DIR)" cat-file -e "$(SP1_REV)^{commit}" 2>/dev/null || echo ', not in that repository'))"; \
+	  if [ "$(SP1_ALLOW_UNPINNED)" = 1 ]; then echo "Makefile.mac: warning: $$why; building it anyway (SP1_ALLOW_UNPINNED=1)" >&2; \
+	  else echo "Makefile.mac: $$why: its build would not be the pinned SP1. Check out the pin or a descendant there, pass SP1_DIR=<such a checkout>, or build the pin itself with SP1_SRC=git SP1_DIR=<a checkout at the pin> (scripts/ci/macos-sp1.sh source <dir> fetches one, as CI does); SP1_ALLOW_UNPINNED=1 builds this checkout anyway" >&2; exit 1; fi; fi;
+# Cargo.lock for the SP1 recipes: risc0's local form when RISC0_MODE is local (as for the other
+# recipes), then, when SP1_MODE is local, without the hemilabs/sp1 git source lines, which is what
+# cargo writes for the fork's path crates (the Metal fork's dependency graph equals the pin's for
+# every crate this workspace builds; SP1_LOCAL_LOCKED=0 for a checkout whose graph differs).
+ifeq ($(RISC0_MODE),local)
+SP1_R0_CHECK  = [ -f "$(RISC0_DIR)/risc0/zkvm/Cargo.toml" ] || { echo "Makefile.mac: RISC0_SRC=local but no risc0 checkout at $(RISC0_DIR)" >&2; exit 1; };
+SP1_R0_FILTER = awk -v rev="$(RISC0_REV)" "$$RISC0_LOCAL_LOCK_AWK"
+SP1_R0_LOCKED = $(RISC0_LOCAL_LOCKED)
+else
+SP1_R0_CHECK  =
+SP1_R0_FILTER = cat
+SP1_R0_LOCKED = 1
+endif
+ifeq ($(SP1_MODE),local)
+SP1_SRC_CHECK = [ -f "$(SP1_DIR)/crates/sdk/Cargo.toml" ] || { echo "Makefile.mac: SP1_SRC=local but no SP1 checkout at $(SP1_DIR)" >&2; exit 1; }; \
+	$(SP1_PIN_CHECK) \
+	echo "Makefile.mac: SP1 from the local checkout $(SP1_DIR) ($$(git -C "$(SP1_DIR)" rev-parse --abbrev-ref HEAD 2>/dev/null) $$(git -C "$(SP1_DIR)" rev-parse --short HEAD 2>/dev/null); Cargo.toml pins $(SP1_REV))" >&2;
+SP1_FILTER    = grep -vxF 'source = "git+https://github.com/hemilabs/sp1?rev=$(SP1_REV)\#$(SP1_REV)"'
+SP1_CARGO_FLAGS := $(foreach c,$(SP1_PATCHED),--config 'patch.crates-io.$(word 1,$(subst :, ,$(c))).path="$(SP1_ABS)/$(word 2,$(subst :, ,$(c)))"')
+# The SP1 tree the worker's SDK is built from (sets $$tag), recorded beside it for mac-install-sp1's
+# pairing check.
+SP1_WORKER_TAG = $(SP1_TREE)
+SP1_L_LOCKED  = $(SP1_LOCAL_LOCKED)
+else
+SP1_SRC_CHECK = echo "Makefile.mac: SP1 from hemilabs/sp1 @ $(SP1_REV) (git, the commit Cargo.toml pins)" >&2;
+SP1_FILTER    = cat
+SP1_CARGO_FLAGS :=
+SP1_WORKER_TAG = tag="$(SP1_REV)";
+SP1_L_LOCKED  = 1
+endif
+ifeq ($(RISC0_MODE)$(SP1_MODE),gitgit)
+SP1_LOCK_SWAP =
+else
+# Swap in the local lock, as RISC0_LOCAL_BEGIN does (refused when Cargo.lock is not the committed
+# one; restored on exit, failure, INT, TERM and HUP).
+SP1_LOCK_SWAP = $(LOCK_CLEAN_CHECK) \
+	sp1_saved=$$(mkdir -p "$(MAKEFILE_DIR)/target" && mktemp "$(MAKEFILE_DIR)/target/.Cargo.lock.saved.XXXXXX"); cp "$(MAKEFILE_DIR)/Cargo.lock" "$$sp1_saved"; \
+	trap 'mv -f "'"$$sp1_saved"'" "$(MAKEFILE_DIR)/Cargo.lock"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP; \
+	$(SP1_R0_FILTER) < "$$sp1_saved" | $(SP1_FILTER) > "$(MAKEFILE_DIR)/Cargo.lock";
+endif
+SP1_LOCKED = $(if $(filter 11,$(SP1_R0_LOCKED)$(SP1_L_LOCKED)),--locked,)
+SP1_MCARGO = cargo $(MCARGO_FLAGS) $(SP1_CARGO_FLAGS)
+# Prefix of the zkminer-prove-sp1 recipes, after $(CARGO_ENV): the minimum macOS for Rust and cc
+# objects, the guest ELFs checked against sp1-guests.sha256 and handed to build.rs, the worker's own
+# target dir, the SP1 and risc0 sources, and the lock swap. Don't run two of them in one checkout at
+# once (they share Cargo.lock), nor one beside a local-mode risc0 recipe.
+SP1_MINER = source "$(MAKEFILE_DIR)/scripts/mac/sp1-build-env.sh" || exit 1; \
+	"$(MAKEFILE_DIR)/scripts/mac/sp1-guests.sh" verify "$(SP1_GUESTS_ABS)" >&2; \
+	export ZKMINER_SP1_GUESTS_DIR="$(SP1_GUESTS_ABS)" CARGO_TARGET_DIR="$(SP1_TARGET_DIR)"; \
+	cd "$(MAKEFILE_DIR)" && $(SP1_R0_CHECK) $(SP1_SRC_CHECK) $(SP1_LOCK_SWAP)
+
 .PHONY: help mac-check mac-prereqs mac-test-risc0 mac-test-risc0-zkp mac-test-risc0-rv32im \
 	mac-test-risc0-recursion mac-test-risc0-keccak mac-test-risc0-groth16 mac-test-miner \
-	mac-build-worker mac-build-aot mac-install-worker mac-bench
+	mac-build-worker mac-build-aot mac-install-worker mac-bench \
+	mac-prereqs-sp1 mac-check-sp1 mac-test-sp1 mac-build-sp1 mac-build-sp1-worker mac-build-sp1-server \
+	mac-install-sp1
 
 help:
 	@echo "Apple Silicon (Metal) targets (make -f Makefile.mac <target>):"
@@ -200,11 +383,20 @@ help:
 	@echo "  mac-install-worker  - install $(WORKER) and its offline Metal archives into $(PROVERS_DIR), and warm"
 	@echo "                        its pipelines (WARM=0 skips; AOT=0 installs no archives; AOT_SRC=<set> installs that set)"
 	@echo "  mac-bench           - the worker's own benchmark (BENCH_ONLY=fibonacci for one program)"
+	@echo "  mac-check-sp1       - check this Mac for the SP1 build (Go, SP1 source, guest ELFs), cargo check $(SP1_WORKER)"
+	@echo "  mac-test-sp1        - $(SP1_WORKER) unit tests on macOS, and the SP1 build scripts' tests"
+	@echo "  mac-build-sp1       - release build of $(SP1_WORKER) and $(SP1_SERVER) (also mac-build-sp1-worker, -server)"
+	@echo "  mac-install-sp1     - install both into $(PROVERS_DIR), the server also into $(SP1_BIN_DIR)"
+	@echo "                        (SP1 on Metal: on by default on an Apple M5 Max, not an Ultra, with >= 36 GiB;"
+	@echo "                        off on other Macs; ZKMINER_SP1_METAL=1/0 or prover.sp1_metal overrides)"
 	@echo ""
 	@echo "Settings: ENV_SH=$(ENV_SH)"
 	@echo "          RISC0_SRC=$(RISC0_SRC) -> $(RISC0_MODE) (git: hemilabs/risc0 @ $(RISC0_REV); local: RISC0_DIR)"
 	@echo "          RISC0_DIR=$(RISC0_DIR)"
 	@echo "          PROVERS_DIR=$(PROVERS_DIR)  JOBS=$(JOBS)"
+	@echo "          SP1_SRC=$(SP1_SRC) -> $(SP1_MODE) (git: hemilabs/sp1 @ $(SP1_REV); local: SP1_DIR)"
+	@echo "          SP1_DIR=$(SP1_DIR)"
+	@echo "          ZKMINER_SP1_GUESTS_DIR=$(ZKMINER_SP1_GUESTS_DIR)"
 
 # ---------------------------------------------------------------------------------------------
 # mac-check: what the worker itself requires (PLAN 9.1: Apple Silicon, >= 16 GB; refused: Intel
@@ -349,3 +541,171 @@ mac-bench: mac-build-worker
 	$(if $(BENCH_ONLY),export BENCH_ONLY="$(BENCH_ONLY)";) \
 	echo "running $(WORKER_BIN) --benchmark$(if $(BENCH_ONLY), (BENCH_ONLY=$(BENCH_ONLY)))"; \
 	"$(WORKER_BIN)" --benchmark
+
+# ---------------------------------------------------------------------------------------------
+# SP1 on Metal (ZS5). mac-prereqs-sp1: what the SP1 build needs on this Mac (no RISC Zero toolchain).
+# SP1 on Metal is for Macs with 24 GB or more (owner decision D2); a smaller one can still build it.
+mac-prereqs-sp1:
+	@set -eo pipefail; fail=0; \
+	ok()  { printf '  ok    %s\n' "$$*"; }; \
+	bad() { printf '  FAIL  %s\n' "$$*"; fail=1; }; \
+	warn(){ printf '  warn  %s\n' "$$*"; }; \
+	echo "Mac:"; \
+	[ "$$(uname -s)" = Darwin ] && ok "macOS $$(sw_vers -productVersion 2>/dev/null)" || bad "not macOS ($$(uname -s))"; \
+	[ "$$(uname -m)" = arm64 ] && ok "arm64" || bad "not Apple Silicon ($$(uname -m)): Intel Macs are not supported"; \
+	[ "$$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = 0 ] && ok "native (not under Rosetta)" || bad "this shell runs under Rosetta: use a native arm64 terminal"; \
+	mem=$$(sysctl -n hw.memsize); gib=$$((mem >> 30)); \
+	[ "$$mem" -ge $$((24 << 30)) ] && ok "$$gib GiB RAM" \
+	  || warn "$$gib GiB RAM: SP1 on Metal is for Macs with 24 GB or more (owner decision D2); this one can build it but not prove with it"; \
+	echo "Toolchains:"; \
+	if [ -f "$(ENV_SH)" ]; then ok "env.sh: $(ENV_SH)"; source "$(ENV_SH)" || true; else warn "no env.sh at $(ENV_SH): using the toolchains on PATH and xcrun (RELEASE-DEPS.md)"; fi; \
+	[ -z "$${MACOSX_DEPLOYMENT_TARGET:-}" ] || bad "MACOSX_DEPLOYMENT_TARGET is set: unset it (ZKMINER_MACOS_MIN sets the minimum macOS)"; \
+	[ -z "$${RUSTFLAGS:-}" ] || bad "RUSTFLAGS is set: unset it (it would replace the minimum-macOS target rustflags)"; \
+	if v=$$(xcrun --sdk macosx metal --version 2>/dev/null | head -1) && [ -n "$$v" ]; then ok "Metal compiler: $$v ($$(command -v metal || echo via xcrun))"; \
+	  else bad "no Metal shader compiler (xcrun --sdk macosx metal): the SP1 server's kernels need it (RELEASE-DEPS.md)"; fi; \
+	command -v cargo >/dev/null && ok "$$(cd "$(MAKEFILE_DIR)" && cargo --version)" || bad "cargo not on PATH"; \
+	gov=$$({ go version 2>/dev/null || true; } | sed -n 's/^go version go\([0-9]*\)\.\([0-9]*\).*/\1 \2/p'); \
+	if [ -n "$$gov" ] && { [ "$${gov% *}" -gt 1 ] || [ "$${gov#* }" -ge 24 ]; }; then ok "$$(go version) ($$(command -v go))"; \
+	  elif [ "$(SP1_NEED_GO)" = 0 ]; then warn "no Go 1.24 or newer on PATH ($$(go version 2>/dev/null || echo none)): not needed for the worker, but mac-build-sp1-server needs it (RELEASE-DEPS.md)"; \
+	  else bad "no Go 1.24 or newer on PATH ($$(go version 2>/dev/null || echo none)): the SP1 server's gnark-ffi runs \`go build\` (cgo; RELEASE-DEPS.md)"; fi; \
+	echo "SP1 ($(SP1_MODE) mode, SP1_SRC=$(SP1_SRC)):"; \
+	[ -n "$(SP1_REV)" ] || bad "no hemilabs/sp1 rev found in Cargo.toml's sp1-sdk patch"; \
+	[ -n "$(SP1_SDK_VERSION)" ] && ok "sp1-sdk $(SP1_SDK_VERSION) (Cargo.lock): the server's --version must say the same" || bad "no sp1-sdk in Cargo.lock"; \
+	if [ "$(SP1_MODE)" = git ]; then \
+	  ok "hemilabs/sp1 @ $(SP1_REV) (git, the commit Cargo.toml pins)"; \
+	  if [ "$$(git -C "$(SP1_DIR)" rev-parse HEAD 2>/dev/null)" = "$(SP1_REV)" ]; then ok "the server's checkout $(SP1_DIR) is at the pin"; \
+	    else warn "$(SP1_DIR) is not a checkout at $(SP1_REV): mac-build-sp1-server refuses it (scripts/ci/macos-sp1.sh source <dir> fetches one; pass SP1_DIR=<dir>)"; fi; \
+	elif [ -f "$(SP1_DIR)/crates/sdk/Cargo.toml" ]; then \
+	  head=$$(git -C "$(SP1_DIR)" rev-parse HEAD 2>/dev/null || echo unknown); \
+	  ok "local checkout $(SP1_DIR) ($$(git -C "$(SP1_DIR)" rev-parse --abbrev-ref HEAD 2>/dev/null) $${head:0:9}; Cargo.toml pins $(SP1_REV))"; \
+	  if git -C "$(SP1_DIR)" merge-base --is-ancestor "$(SP1_REV)" "$$head" 2>/dev/null; then ok "it contains the pinned commit"; \
+	    elif [ "$(SP1_ALLOW_UNPINNED)" = 1 ]; then warn "it does not contain the pinned commit $(SP1_REV) (SP1_ALLOW_UNPINNED=1: built anyway)"; \
+	    else bad "it does not contain the pinned commit $(SP1_REV): the build recipes refuse it (SP1_ALLOW_UNPINNED=1 builds it anyway; or SP1_SRC=git with a checkout of the pin)"; fi; \
+	  [ -f "$(SP1_DIR)/sp1-gpu/scripts/metal-env.sh" ] && ok "Metal backend (sp1-gpu/scripts/metal-env.sh)" \
+	    || bad "$(SP1_DIR) has no Metal backend (sp1-gpu/scripts/metal-env.sh): a commit before hemilabs/sp1 #30"; \
+	  [ -z "$$(git -C "$(SP1_DIR)" status --porcelain --untracked-files=no 2>/dev/null)$$(cd "$(SP1_DIR)" && git ls-files --others --exclude-standard -- $(SP1_TREE_DIRS) 2>/dev/null)" ] || warn "the checkout has uncommitted changes (or untracked files under $(SP1_TREE_DIRS)): the build recipes refuse it (the server's commit= would not show them) unless SP1_ALLOW_DIRTY=1"; \
+	else bad "SP1_SRC=local but no SP1 checkout at $(SP1_DIR)"; fi; \
+	echo "SP1 guests (ZKMINER_SP1_GUESTS_DIR):"; \
+	if out=$$("$(MAKEFILE_DIR)/scripts/mac/sp1-guests.sh" verify "$(SP1_GUESTS_ABS)" 2>&1); then ok "$${out#sp1-guests: }"; \
+	  else while IFS= read -r l; do bad "$${l#sp1-guests: }"; done <<<"$$out"; fi; \
+	echo "Build: -j $(JOBS), minimum macOS $${ZKMINER_MACOS_MIN:-26.0}, worker target $(SP1_TARGET_DIR), server target $(SP1_SERVER_TARGET_DIR)"; \
+	command -v jq >/dev/null && ok "jq (the link check reads cargo's messages)" || bad "no jq on PATH: scripts/mac/sp1-check-link.sh needs it (/usr/bin/jq on macOS 15 and later)"; \
+	mkdir -p "$(MAKEFILE_DIR)/target"; free=$$(df -g "$(MAKEFILE_DIR)/target" | awk 'NR == 2 { print $$4 }'); \
+	[ "$${free:-0}" -ge 40 ] && ok "$$free GiB free for the targets" \
+	  || warn "$${free:-?} GiB free where the targets go: the worker target took 6.5 GB here and the server target needs tens of GB more (RELEASE-DEPS.md); an install that runs out of disk fails and installs nothing"; \
+	exit $$fail
+
+# The worker needs no Go (its gnark-ffi has no native prover): mac-check-sp1's prereqs only warn.
+SP1_NEED_GO ?= 1
+mac-check-sp1: SP1_NEED_GO = 0
+mac-check-sp1: mac-prereqs-sp1
+	@$(CARGO_ENV) $(SP1_MINER) \
+	$(SP1_MCARGO) check $(SP1_LOCKED) -p $(SP1_WORKER) --bin $(SP1_WORKER)
+
+# The worker's unit tests on macOS (its integration tests are Linux-only), and the tests of the
+# SP1 build scripts (sp1-guests.sh, sp1-build-env.sh) and of the kit's circuit installer
+# (sp1-groth16.sh, ZS6; no cargo, no GPU, no network). One test at a time: the
+# pk_cache tests each run a guest on SP1's CPU executor client, several GiB apiece, which together
+# exceed what a 24 or 36 GB Mac has free (four at once were killed by the memory guard).
+# SP1_TEST_ARGS: more arguments for the test binary (CI, ZS7: --skip <test> for the host tests).
+SP1_TEST_ARGS ?=
+mac-test-sp1:
+	@bash "$(MAKEFILE_DIR)/scripts/mac/test-sp1-build.sh"
+	@bash "$(MAKEFILE_DIR)/scripts/mac/test-sp1-groth16.sh"
+	@$(CARGO_ENV) $(SP1_MINER) \
+	$(SP1_MCARGO) test $(SP1_LOCKED) --release -j $(JOBS) -p $(SP1_WORKER) --bin $(SP1_WORKER) -- --test-threads=1 $(SP1_TEST_ARGS)
+
+# One after the other, also under make -j: never two heavy SP1 builds at once.
+mac-build-sp1:
+	@$(MAKE) -f "$(SP1_MAKEFILE)" mac-build-sp1-worker
+	@$(MAKE) -f "$(SP1_MAKEFILE)" mac-build-sp1-server
+
+# The stamp (<bin>.sp1-commit) is removed first and written only after the build and its link check.
+mac-build-sp1-worker:
+	@$(CARGO_ENV) $(SP1_MINER) $(SP1_WORKER_TAG) \
+	rm -f "$(SP1_WORKER_BIN).sp1-commit"; mkdir -p "$(SP1_TARGET_DIR)"; msgs="$(SP1_TARGET_DIR)/sp1-worker-build.json"; \
+	$(SP1_MCARGO) build $(SP1_LOCKED) --release -j $(JOBS) -p $(SP1_WORKER) --bin $(SP1_WORKER) --message-format=json-render-diagnostics > "$$msgs"; \
+	if [ "$$ZKMINER_MACOS_MIN" != sdk ] && ! "$(MAKEFILE_DIR)/scripts/mac/sp1-check-link.sh" "$$ZKMINER_MACOS_MIN" "$(SP1_WORKER_BIN)" "$$msgs" "$(SP1_TARGET_DIR)"; then \
+	  rm -f "$(SP1_WORKER_BIN)"; echo "Makefile.mac: removed $(SP1_WORKER_BIN): the minimum-macOS link check (macOS $$ZKMINER_MACOS_MIN) failed, the reason is above" >&2; exit 1; fi; \
+	echo "$$tag" > "$(SP1_WORKER_BIN).sp1-commit"; \
+	echo "$(SP1_WORKER_BIN): SDK from hemilabs/sp1 $$tag"; ls -l "$(SP1_WORKER_BIN)"
+
+# sp1-gpu-server with the Metal backend, built in $(SP1_DIR) (its own workspace and Cargo.lock) by
+# hemilabs/sp1's sp1-gpu/scripts/metal-env.sh and the kit's minimum macOS; it needs Go (gnark-ffi
+# builds its Groth16 prover as a cgo static library, libsp1gnark.a, linked with the CoreFoundation
+# and Security frameworks). It must be built from the commit the worker's SDK comes from: in local
+# mode both come from $(SP1_DIR); in git mode $(SP1_DIR) must be at the pinned rev. Checked here: a
+# clean checkout (or SP1_ALLOW_DIRTY=1), no object newer than the minimum macOS in the binary or the
+# native archives it links (sp1-check-link.sh, PLAN E-W0-9; the binary is removed when it fails),
+# --version equals the SDK's, --capabilities says backend=metal and names the checkout's commit.
+# The stamp <bin>.sp1-commit (the tree's tag) is written last.
+mac-build-sp1-server:
+	@$(CARGO_ENV) \
+	[ -f "$(SP1_DIR)/crates/sdk/Cargo.toml" ] || { echo "Makefile.mac: no SP1 checkout at $(SP1_DIR) (pass SP1_DIR=...)" >&2; exit 1; }; \
+	$(SP1_TREE) \
+	if [ "$(SP1_MODE)" = git ] && [ "$$head" != "$(SP1_REV)" ]; then \
+	  echo "Makefile.mac: SP1_SRC=git: the server must be built from the commit the worker's SDK pins ($(SP1_REV)), and $(SP1_DIR) is at $$head (scripts/ci/macos-sp1.sh source <dir> fetches a checkout of the pin; SP1_SRC=local builds both from $(SP1_DIR))" >&2; exit 1; fi; \
+	$(if $(filter local,$(SP1_MODE)),$(SP1_PIN_CHECK)) \
+	[ -f "$(SP1_DIR)/sp1-gpu/scripts/metal-env.sh" ] || { echo "Makefile.mac: $(SP1_DIR) at $${head:0:9} has no Metal backend (sp1-gpu/scripts/metal-env.sh; hemilabs/sp1 has it from #30, the pin since SP1-PIN)" >&2; exit 1; }; \
+	[ -n "$(SP1_SERVER_RUST)" ] || { echo "Makefile.mac: no channel in $(MAKEFILE_DIR)/rust-toolchain.toml (pass SP1_SERVER_RUST=...)" >&2; exit 1; }; \
+	cd "$(SP1_DIR)"; source sp1-gpu/scripts/metal-env.sh || exit 1; \
+	source "$(MAKEFILE_DIR)/scripts/mac/sp1-build-env.sh" --go || exit 1; \
+	export RUSTUP_TOOLCHAIN="$(SP1_SERVER_RUST)"; \
+	rv=$$(rustc -V) || { echo "Makefile.mac: rustc $(SP1_SERVER_RUST) does not run (rustup toolchain install $(SP1_SERVER_RUST))" >&2; exit 1; }; \
+	export CARGO_TARGET_DIR="$(SP1_SERVER_TARGET_DIR)"; mkdir -p "$$CARGO_TARGET_DIR"; \
+	log="$$CARGO_TARGET_DIR/sp1-server-build.log"; msgs="$$CARGO_TARGET_DIR/sp1-server-build.json"; \
+	rm -f "$(SP1_SERVER_BIN).sp1-commit"; \
+	echo "Makefile.mac: sp1-gpu-server (Metal) from $(SP1_DIR) at $${tag:0:9}$${tag:40}, CARGO_TARGET_DIR=$$CARGO_TARGET_DIR, $$rv (log: $$log)" >&2; \
+	cargo build --locked --release -j $(JOBS) -p sp1-gpu-server --message-format=json-render-diagnostics 2>&1 > "$$msgs" | tee "$$log"; \
+	if [ "$$ZKMINER_MACOS_MIN" != sdk ] && ! "$(MAKEFILE_DIR)/scripts/mac/sp1-check-link.sh" "$$ZKMINER_MACOS_MIN" "$(SP1_SERVER_BIN)" "$$msgs" "$$CARGO_TARGET_DIR"; then \
+	  rm -f "$(SP1_SERVER_BIN)"; echo "Makefile.mac: removed $(SP1_SERVER_BIN): the minimum-macOS link check (macOS $$ZKMINER_MACOS_MIN) failed, the reason is above" >&2; exit 1; fi; \
+	v=$$("$(SP1_SERVER_BIN)" --version); \
+	[ "$$v" = "$(SP1_SDK_VERSION)" ] || { echo "Makefile.mac: $(SP1_SERVER_BIN) --version says '$$v', the worker's SDK is $(SP1_SDK_VERSION): sp1-cuda would refuse it" >&2; exit 1; }; \
+	caps=$$("$(SP1_SERVER_BIN)" --capabilities); \
+	grep -qx 'backend=metal' <<<"$$caps" || { echo "Makefile.mac: $(SP1_SERVER_BIN) is not a Metal build (--capabilities: $$(echo $$caps))" >&2; exit 1; }; \
+	ts=" $$(sed -n 's/^[[:space:]]*tier-settings=//p' <<<"$$caps" | tr ',' ' ') "; \
+	for s in '2^27' '2^28'; do case "$$ts" in *" $$s "*) ;; *) echo "Makefile.mac: $(SP1_SERVER_BIN) does not take SP1_METAL_TIER_SETTINGS=$$s (--capabilities has no tier-settings line with it; hemilabs/sp1 zkminer/metal has it from item Z0), which the worker requires to choose the server's settings (ZS3)" >&2; exit 1;; esac; done; \
+	commit=$$(sed -n 's/^commit=//p' <<<"$$caps"); \
+	[ "$$commit" = "$$head" ] || { echo "Makefile.mac: $(SP1_SERVER_BIN) names commit '$$commit', $(SP1_DIR) is at $$head" >&2; exit 1; }; \
+	echo "$$tag" > "$(SP1_SERVER_BIN).sp1-commit"; \
+	echo "$(SP1_SERVER_BIN): sp1-gpu-server $$v, backend=metal, hemilabs/sp1 $$tag (installed as $(SP1_SERVER))"; \
+	ls -l "$(SP1_SERVER_BIN)"
+
+# The release layout: the server beside the worker under its own name, which the worker installs
+# into ~/.sp1/bin before it starts a server (bundled_server.rs, once discovery names the Metal
+# build, item ZS1); and the server into $(SP1_BIN_DIR) directly, where sp1-cuda on a Mac looks for
+# it (and never downloads one). Never a worker and a server from two SP1 trees: the worker's stamp
+# must equal the server's, and the server's --capabilities commit= its commit. All three files are
+# first copied beside their destinations; only when every copy succeeded are they renamed over the
+# old files (a running process keeps its file), so a full disk or an unwritable dir installs
+# nothing. Then each installed file is compared with its build output.
+# The defaults are the miner's own dirs: what is installed there replaces any the kit installed, and
+# the miner proves SP1 on Metal with it wherever the kill switch resolves on (KS1B: by default an
+# Apple M5 Max, not an Ultra, with at least 36 GiB; ZKMINER_SP1_METAL=0 or prover.sp1_metal = false
+# turns it off). KS1D removed the gate that refused them (SP1_INSTALL_UNGATED).
+mac-install-sp1: mac-build-sp1
+	@set -eo pipefail; \
+	want=$$(cat "$(SP1_WORKER_BIN).sp1-commit" 2>/dev/null || true); \
+	srv=$$(cat "$(SP1_SERVER_BIN).sp1-commit" 2>/dev/null || true); \
+	got=$$("$(SP1_SERVER_BIN)" --capabilities | sed -n 's/^commit=//p'); \
+	[ -n "$$want" ] && [ "$$want" = "$$srv" ] && [ "$${srv%%+*}" = "$$got" ] || { echo "mac-install-sp1: $(SP1_WORKER)'s SDK is from hemilabs/sp1 '$$want', the server from '$$srv' (its commit= '$$got'): not installed" >&2; exit 1; }; \
+	case "$$want" in *+dirty.*) \
+	  [ "$(SP1_ALLOW_DIRTY)" = 1 ] || { echo "mac-install-sp1: built from an SP1 checkout with uncommitted changes ($$want): not installed (SP1_ALLOW_DIRTY=1 installs it)" >&2; exit 1; }; \
+	  echo "mac-install-sp1: warning: installing a build of uncommitted SP1 changes ($$want, SP1_ALLOW_DIRTY=1)" >&2 ;; esac; \
+	srcs=("$(SP1_WORKER_BIN)" "$(SP1_SERVER_BIN)" "$(SP1_SERVER_BIN)"); \
+	dsts=("$(PROVERS_DIR)/$(SP1_WORKER)" "$(PROVERS_DIR)/$(SP1_SERVER)" "$(SP1_BIN_DIR)/$(SP1_SERVER)"); \
+	tmps=(); for i in 0 1 2; do tmps+=("$$(dirname "$${dsts[$$i]}")/.$$(basename "$${dsts[$$i]}").tmp.$$$$"); done; \
+	unstage() { for t in "$${tmps[@]}"; do [ ! -e "$$t" ] || rm -f "$$t" || true; done; }; \
+	trap unstage EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP; \
+	for i in 0 1 2; do \
+	  if ! { mkdir -p "$$(dirname "$${dsts[$$i]}")" && cp "$${srcs[$$i]}" "$${tmps[$$i]}" && chmod 755 "$${tmps[$$i]}"; }; then \
+	    unstage; echo "mac-install-sp1: could not copy $${srcs[$$i]} to $$(dirname "$${dsts[$$i]}") (disk full? not writable?): nothing installed" >&2; exit 1; fi; \
+	done; \
+	for i in 0 1 2; do \
+	  mv -f "$${tmps[$$i]}" "$${dsts[$$i]}" || { unstage; echo "mac-install-sp1: could not rename into $${dsts[$$i]}: the installed worker and server may now differ; rerun once fixed" >&2; exit 1; }; \
+	  echo "installed $${dsts[$$i]}"; \
+	done; \
+	for i in 0 1 2; do cmp -s "$${srcs[$$i]}" "$${dsts[$$i]}" || { echo "mac-install-sp1: $${dsts[$$i]} differs from $${srcs[$$i]} after the install" >&2; exit 1; }; done; \
+	for s in "$${dsts[1]}" "$${dsts[2]}"; do \
+	  c=$$("$$s" --capabilities | sed -n 's/^commit=//p'); [ "$$c" = "$$got" ] || { echo "mac-install-sp1: the installed $$s names commit '$$c', want $$got" >&2; exit 1; }; done; \
+	echo "SP1 worker and server from hemilabs/sp1 $$want installed and checked"

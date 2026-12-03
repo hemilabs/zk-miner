@@ -3931,6 +3931,13 @@ pub async fn run(
     watch: Option<WatchOnly>,
 ) -> Result<()> {
     let config = ZkMinerConfig::load(config_path)?;
+    // SP1 on Metal's kill switch from the config (SP1 Metal port KS1), before any worker is found.
+    zkminer_prover::discovery::set_sp1_metal_config(config.prover.sp1_metal);
+    // On a Mac, why SP1 on Metal is on or off (KS1A/KS1B: the M5 Max and RAM default, the config or
+    // the environment).
+    if let Some(why) = zkminer_prover::discovery::sp1_metal_status() {
+        tracing::info!("{why}");
+    }
     config.validate_for_chain()?;
     // Windows, with Low-integrity workers: the key file, `.env` and the journal unreadable to them.
     #[cfg(windows)]
@@ -7937,6 +7944,29 @@ fn spawn_sp1_warmup() {
     }
 }
 
+/// SP1 on Metal (ZS3d): the dashboard line for a change of `backend`'s pause (`pause` is the
+/// reason while paused), or `None` when nothing changed since the last call: once when a pause
+/// starts or its reason changes, once when it ends. Only `sp1` is tracked.
+fn sp1_metal_pause_note(backend: &str, pause: Option<&str>) -> Option<String> {
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    if backend != zkminer_prover_protocol::BACKEND_SP1 {
+        return None;
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_deref() == pause {
+        return None;
+    }
+    let line = match pause {
+        Some(why) => format!(
+            "Not claiming sp1 jobs: SP1 on Metal is paused for memory ({why}). It takes SP1 jobs \
+             again on its own once memory has been free for a while."
+        ),
+        None => "SP1 on Metal is no longer paused for memory: claiming sp1 jobs again.".to_string(),
+    };
+    *last = pause.map(str::to_string);
+    Some(line)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn miner_brain(
     client: ChainClient,
@@ -10224,6 +10254,62 @@ async fn miner_brain(
                                     continue;
                                 }
                             }
+                            // SP1 on Metal (ZS3d): a worker paused for memory takes no job until
+                            // memory returns. Said as such, once per change, not as the box being
+                            // too small (below). Always `None` off macOS.
+                            let sp1_pause = pool.sp1_metal_paused(backend);
+                            if let Some(line) = sp1_metal_pause_note(backend, sp1_pause.as_deref())
+                            {
+                                tracing::warn!("{line}");
+                                state.write().await.add_log(
+                                    if sp1_pause.is_some() {
+                                        LogLevel::Warn
+                                    } else {
+                                        LogLevel::Info
+                                    },
+                                    line,
+                                );
+                            }
+                            if sp1_pause.is_some() {
+                                // ZS11: an SP1 job waits; idle RISC Zero memory that keeps the
+                                // pause is given back (rate-limited; no-op off macOS). Off this
+                                // loop (fix round 1): a recycle waits up to 5 s per worker it
+                                // ends, which must not stall the claim loop; one at a time, and
+                                // what it did goes to the TUI log as the pause note does.
+                                #[cfg(target_os = "macos")]
+                                {
+                                    static RECLAIMING: std::sync::atomic::AtomicBool =
+                                        std::sync::atomic::AtomicBool::new(false);
+                                    use std::sync::atomic::Ordering;
+                                    if !RECLAIMING.swap(true, Ordering::AcqRel) {
+                                        let state = state.clone();
+                                        let runtime = tokio::runtime::Handle::current();
+                                        tokio::task::spawn_blocking(move || {
+                                            // Cleared on every exit, a panic included (fix
+                                            // round 2): else the recycle never ran again.
+                                            struct Done;
+                                            impl Drop for Done {
+                                                fn drop(&mut self) {
+                                                    RECLAIMING.store(false, Ordering::Release);
+                                                }
+                                            }
+                                            let done = {
+                                                let _done = Done;
+                                                pool.make_room_for_paused_sp1()
+                                            };
+                                            if let Some(line) = done {
+                                                runtime.spawn(async move {
+                                                    state
+                                                        .write()
+                                                        .await
+                                                        .add_log(LogLevel::Info, line);
+                                                });
+                                            }
+                                        });
+                                    }
+                                }
+                                continue;
+                            }
                             let outstanding = needing_card(&in_flight, &proved);
                             let sp1_outstanding = sp1_in_flight
                                 .iter()
@@ -10580,6 +10666,65 @@ async fn miner_brain(
                             );
                         }
                         declines.note(jid, "too heavy for this host's RAM");
+                        continue;
+                    }
+                }
+            }
+
+            // SP1 Metal port ZS13b (owner option (c), macOS): the claim gate again, at THIS job's
+            // proof charge: ZS3's table figure plus the guest's measured memory (the 4 GiB Mac
+            // measurement cap without a figure), at the worker's level, else at 2^27 when the
+            // worker may fall back to it. The backend-wide gate above charges the table figure
+            // alone, before the job's measurement is known. Off macOS nothing changes.
+            #[cfg(target_os = "macos")]
+            if backend_opt == Some(zkminer_prover_protocol::BACKEND_SP1)
+                && measured_for_job.is_some()
+            {
+                if let Some(pool) = zkminer_prover::engine::worker_pool() {
+                    let charge = pool.sp1_proof_charge(measured_peak_for_job.unwrap_or(0));
+                    let outstanding = needing_card(&in_flight, &proved);
+                    if charge
+                        .pick(|c| {
+                            pool.backend_fits_for_claim(
+                                c,
+                                zkminer_prover_protocol::BACKEND_SP1,
+                                outstanding,
+                                max_concurrent,
+                            )
+                        })
+                        .is_none()
+                    {
+                        if memory_skips_this_tick.insert("sp1:guest".to_string()) {
+                            let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+                            // ZS13b fix round 2: a charge past RAM less the reserve never fits
+                            // this Mac (the SP1 worker would refuse it too), so say so.
+                            let least = charge.at_2p27.unwrap_or(charge.want);
+                            let never =
+                                zkminer_prover::memory::mem_total_bytes().is_some_and(|t| {
+                                    least.saturating_add(
+                                        zkminer_prover::memory::DEFAULT_HOST_RESERVE_BYTES,
+                                    ) > t
+                                });
+                            let detail = format!(
+                                "Not claiming SP1 job {} now: its proof is charged ~{:.2} GiB of \
+                                 host RAM (the SP1 server's figure plus its guest's {:.2} GiB{}), \
+                                 which {}.",
+                                short_id(jid),
+                                gib(charge.want),
+                                gib(charge.guest),
+                                charge
+                                    .at_2p27
+                                    .map(|c| format!(", {:.2} GiB at 2^27", gib(c)))
+                                    .unwrap_or_default(),
+                                if never {
+                                    "this Mac's memory cannot hold beside its 3 GiB reserve"
+                                } else {
+                                    "does not fit beside what is running"
+                                },
+                            );
+                            tracing::warn!("{detail}");
+                            state.write().await.add_log(LogLevel::Warn, detail);
+                        }
                         continue;
                     }
                 }
@@ -15551,6 +15696,113 @@ fn ensure_deadline_room(lock_deadline: u64, margin_secs: u64) -> Result<()> {
     Ok(())
 }
 
+/// SP1 Metal port ZS13 (F1, owner decision 3): how long measurements may be refused for host memory
+/// in a row (no measurement succeeding in between) before the miner says so at WARN. Each refusal is
+/// transient (no strike, no cache) and logged at debug, so without this a host that can never fit a
+/// measurement stops claiming in silence (F1's symptom).
+const MEASURE_STARVATION_WARN_AFTER: Duration = Duration::from_secs(5 * 60);
+
+/// At most one starvation WARN per this long while the refusals go on.
+const MEASURE_STARVATION_WARN_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// Measurements of ONE backend refused for host memory with none of that backend's succeeding since
+/// (ZS13, F1): the time of the first refusal of the run, of the last refusal, and of the last WARN.
+/// Log only, on every platform.
+///
+/// A run ends when one of its backend's measurements succeeds, or when no refusal came for
+/// [`MEASURE_STARVATION_WARN_AFTER`] (a quiet spell, no jobs to measure): the next refusal then starts
+/// a new run, so the WARN never counts the quiet time as refusals.
+#[derive(Debug, Default)]
+struct MeasureStarvation {
+    since: Option<std::time::Instant>,
+    last: Option<std::time::Instant>,
+    warned: Option<std::time::Instant>,
+}
+
+impl MeasureStarvation {
+    const fn new() -> Self {
+        Self {
+            since: None,
+            last: None,
+            warned: None,
+        }
+    }
+
+    /// A measurement refused for host memory at `now`: how long the refusals have run, when that is
+    /// past [`MEASURE_STARVATION_WARN_AFTER`] and no WARN was given in the last
+    /// [`MEASURE_STARVATION_WARN_EVERY`] (the caller then logs it).
+    fn refused(&mut self, now: std::time::Instant) -> Option<Duration> {
+        if self
+            .last
+            .is_some_and(|l| now.saturating_duration_since(l) >= MEASURE_STARVATION_WARN_AFTER)
+        {
+            // A quiet spell with no refusal: the old run is over.
+            *self = Self::new();
+        }
+        self.last = Some(now);
+        let since = *self.since.get_or_insert(now);
+        let refused_for = now.saturating_duration_since(since);
+        if refused_for < MEASURE_STARVATION_WARN_AFTER {
+            return None;
+        }
+        if self
+            .warned
+            .is_some_and(|w| now.saturating_duration_since(w) < MEASURE_STARVATION_WARN_EVERY)
+        {
+            return None;
+        }
+        self.warned = Some(now);
+        Some(refused_for)
+    }
+
+    /// A measurement succeeded: the run of refusals is over.
+    fn measured(&mut self) {
+        *self = Self::new();
+    }
+}
+
+/// One [`MeasureStarvation`] per backend: a backend whose measurements succeed (RISC Zero's 8 GiB)
+/// must not hide another whose measurements are refused every time (a cold SP1 measurement on a
+/// Mac, F1's symptom).
+#[derive(Debug, Default)]
+struct MeasureStarvationByBackend {
+    backends: Vec<(String, MeasureStarvation)>,
+}
+
+impl MeasureStarvationByBackend {
+    const fn new() -> Self {
+        Self {
+            backends: Vec::new(),
+        }
+    }
+
+    fn of(&mut self, backend: &str) -> &mut MeasureStarvation {
+        let i = match self.backends.iter().position(|(b, _)| b == backend) {
+            Some(i) => i,
+            None => {
+                self.backends
+                    .push((backend.to_owned(), MeasureStarvation::new()));
+                self.backends.len() - 1
+            }
+        };
+        &mut self.backends[i].1
+    }
+
+    /// [`MeasureStarvation::refused`] for `backend`.
+    fn refused(&mut self, backend: &str, now: std::time::Instant) -> Option<Duration> {
+        self.of(backend).refused(now)
+    }
+
+    /// [`MeasureStarvation::measured`] for `backend`.
+    fn measured(&mut self, backend: &str) {
+        self.of(backend).measured();
+    }
+}
+
+/// The miner's [`MeasureStarvationByBackend`] (one per process).
+static MEASURE_STARVATION: std::sync::Mutex<MeasureStarvationByBackend> =
+    std::sync::Mutex::new(MeasureStarvationByBackend::new());
+
 /// Measure a job's TRUE cycle count by running its guest through the RISC-V executor.
 ///
 /// No proof is produced and no GPU is used — this is the simulator, so it costs execution time
@@ -16212,6 +16464,10 @@ async fn measure_cycles(
         }
         match res {
             Ok((Ok(measurement), elf_keccak)) => {
+                MEASURE_STARVATION
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .measured(backend);
                 let zkminer_prover::dispatcher::ExecuteMeasurement {
                     cycles,
                     journal_len,
@@ -16390,6 +16646,19 @@ async fn measure_cycles(
                         "measure {}: deferred — host RAM is committed, not sizing now (transient)",
                         short_id(program_id)
                     );
+                    let starved = MEASURE_STARVATION
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .refused(backend, std::time::Instant::now());
+                    if let Some(refused_for) = starved {
+                        tracing::warn!(
+                            "measurements have been refused for host memory for {} min with none \
+                             succeeding ({backend}: {e:#}), so no job is being sized or claimed; \
+                             each refusal is retried and nothing is struck. Free memory, or lower \
+                             what other programs hold",
+                            refused_for.as_secs() / 60
+                        );
+                    }
                     continue;
                 }
                 // Pure scheduling contention (every measure/worker slot busy or down-and-not-
@@ -19096,6 +19365,84 @@ fn spawn_recovery_actions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ZS13 (F1, owner decision 3): refusals for host memory warn once they have run 5 minutes with
+    /// no measurement succeeding, then at most every 10 minutes; a success starts over.
+    #[test]
+    fn measure_starvation_warns_after_five_minutes_then_every_ten() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut st = MeasureStarvation::new();
+        assert_eq!(st.refused(at(0)), None);
+        assert_eq!(st.refused(at(150)), None);
+        assert_eq!(st.refused(at(299)), None);
+        assert_eq!(st.refused(at(300)), Some(Duration::from_secs(300)));
+        assert_eq!(st.refused(at(301)), None, "rate-limited");
+        assert_eq!(st.refused(at(600)), None, "rate-limited");
+        assert_eq!(st.refused(at(899)), None, "rate-limited");
+        assert_eq!(st.refused(at(900)), Some(Duration::from_secs(900)));
+        st.measured();
+        assert_eq!(st.refused(at(1000)), None, "a success starts the run over");
+        assert_eq!(st.refused(at(1150)), None);
+        assert_eq!(st.refused(at(1299)), None);
+        assert_eq!(st.refused(at(1300)), Some(Duration::from_secs(300)));
+    }
+
+    /// ZS13 fix round 1: a quiet spell with no refusal (no job to measure) of the warn window or
+    /// more ends the run, so one refusal after it neither warns at once nor counts the quiet time.
+    #[test]
+    fn measure_starvation_is_reset_by_a_quiet_spell() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut st = MeasureStarvation::new();
+        assert_eq!(st.refused(at(0)), None);
+        assert_eq!(
+            st.refused(at(3600)),
+            None,
+            "an hour of quiet is not an hour of refusals"
+        );
+        assert_eq!(st.refused(at(3600 + 299)), None);
+        assert_eq!(
+            st.refused(at(3600 + 300)),
+            Some(Duration::from_secs(300)),
+            "the new run warns after its own 5 minutes"
+        );
+        // A gap just under the window keeps the run going.
+        let mut st = MeasureStarvation::new();
+        assert_eq!(st.refused(at(0)), None);
+        assert_eq!(st.refused(at(299)), None);
+        assert_eq!(st.refused(at(598)), Some(Duration::from_secs(598)));
+    }
+
+    /// ZS13 fix round 1: one run per backend. RISC Zero measurements succeeding do not hide SP1
+    /// measurements refused every time, and an SP1 success does not reset RISC Zero's run.
+    #[test]
+    fn measure_starvation_is_tracked_per_backend() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut st = MeasureStarvationByBackend::new();
+        let mut warned = None;
+        for s in (0..=300).step_by(30) {
+            st.measured("risc0");
+            if let Some(d) = st.refused("sp1", at(s)) {
+                warned = Some(d);
+            }
+        }
+        assert_eq!(
+            warned,
+            Some(Duration::from_secs(300)),
+            "sp1 starves beside risc0"
+        );
+        assert_eq!(
+            st.refused("risc0", at(301)),
+            None,
+            "risc0's own run starts now"
+        );
+        st.measured("sp1");
+        assert_eq!(st.refused("risc0", at(451)), None);
+        assert_eq!(st.refused("risc0", at(601)), Some(Duration::from_secs(300)));
+        assert_eq!(st.refused("sp1", at(602)), None, "sp1 started over");
+    }
     use alloy::primitives::B256;
 
     /// P31-19: the default RISC Zero seal selector is the linked risc0's, and that is 3.1's
@@ -23846,5 +24193,32 @@ mod r2_sizing_tests {
         // More sizes than workers.
         assert_eq!(measure_admits(0, 3, 2), 2);
         assert_eq!(measure_admits(3, 1, 2), 0);
+    }
+}
+
+/// SP1 on Metal (ZS3d): the pause is reported once per change, as a pause.
+#[cfg(test)]
+mod sp1_metal_pause_note_tests {
+    use super::sp1_metal_pause_note;
+
+    #[test]
+    fn a_pause_is_reported_once_per_change() {
+        assert_eq!(sp1_metal_pause_note("sp1", None), None);
+        let line = sp1_metal_pause_note("sp1", Some("SP1 worker 7 is paused: short")).unwrap();
+        assert!(
+            line.contains("paused for memory (SP1 worker 7 is paused: short)"),
+            "{line}"
+        );
+        assert!(!line.contains("box cannot run"), "{line}");
+        assert_eq!(
+            sp1_metal_pause_note("sp1", Some("SP1 worker 7 is paused: short")),
+            None
+        );
+        assert!(sp1_metal_pause_note("sp1", Some("SP1 worker 8 is paused: short")).is_some());
+        assert_eq!(sp1_metal_pause_note("risc0", None), None);
+        assert!(sp1_metal_pause_note("sp1", None)
+            .unwrap()
+            .contains("no longer paused"));
+        assert_eq!(sp1_metal_pause_note("sp1", None), None);
     }
 }

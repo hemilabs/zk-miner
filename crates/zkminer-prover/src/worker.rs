@@ -1094,6 +1094,10 @@ impl WorkerHandle {
         // wallet). We rebuild the child env from ours MINUS secret-bearing names, rather than
         // `env_clear()` alone, so PATH / HOME / LD_LIBRARY_PATH / CUDA_* and everything the worker
         // genuinely needs are preserved. The dispatcher's explicit overrides are applied last.
+        // macOS (SP1 Metal port ZS4): an SP1 worker's final-wrap queue directory is made private
+        // first (`dispatcher::prepare_private_queue_dir`).
+        #[cfg(target_os = "macos")]
+        let env_overrides = &crate::dispatcher::with_private_queue_dir(backend, env_overrides);
         let env = worker_env(backend, std::env::vars_os(), env_overrides);
         cmd.env_clear();
         cmd.envs(env.iter().map(|(k, v)| (k, v)));

@@ -45,6 +45,20 @@ R15e: "Compute function exceeds available stack space"; a selected one falls bac
 evalfast, which builds and is CPU-exact there). A 16 GB M2 then proved and verified the whole worker
 benchmark at po2 19 (~91K cycles/s) and po2 20 (~108K c/s). Other backends build what `8e5ba7c97` built.
 
+**Rule (item KS1F): every macOS kit's risc0 contains `f402661b0`.** A kit was built from a branch
+whose pin was still `81ee699e3` and failed every proof on an M2. So `scripts/ci/assemble-macos.sh`
+refuses a build unless the risc0 commit it builds from has the fix in its history
+(`git merge-base --is-ancestor f402661b0 <rev>`), asked of the source cargo actually uses: in git mode
+the commit `Cargo.lock` resolves hemilabs/risc0 to, in cargo's own git database
+(`$CARGO_HOME/git/db/risc0-*`); with `RISC0_SRC=local` the `RISC0_DIR` checkout's `HEAD`. It fails
+closed: a commit whose history it cannot read there (not fetched, a shallow clone, no checkout) is
+refused too, with the reason. The kit's `BUILDINFO` then says `risc0_m2_ntt_fix=<full sha> ok`, and
+`scripts/ci/check-macos-kit.py` rejects a kit without that line or whose `risc0_rev` is a known
+pre-fix pin (`81ee699e3`). The required commit and the known-bad list are written once, in
+`scripts/ci/macos-validated.sh` (`RISC0_M2_NTT_FIX`, `RISC0_KNOWN_BAD_REVS`). A later pin needs no
+change there as long as it descends from `f402661b0`; one that does not (a rebase that rewrote it)
+must carry an equivalent fix, and then the variable names its sha.
+
 ## The pins
 
 | what | source | pin |
@@ -53,7 +67,7 @@ benchmark at po2 19 (~91K cycles/s) and po2 20 (~108K c/s). Other backends build
 | `rzup` (risc0-build's toolchain lookup) | same rev, through risc0-build | (follows the rev) |
 | `risc0-circuit-recursion-zkrs`, `risc0-circuit-recursion-control-zkrs` | crates.io | `=4.1.0` (`Cargo.toml` `[patch."https://github.com/hemilabs/risc0"]`); `Cargo.lock` checksums `667665b4…6fb5d` and `bc7f8b26…f1667` |
 | sppark | `hemilabs/risc0-sppark` | rev `5f68eb3e…` (unchanged) |
-| SP1 crates | `hemilabs/sp1` | rev `02d758e20…` (hemilabs/sp1 `main`, the merge of #29; see `Cargo.toml`) |
+| SP1 crates | `hemilabs/sp1` | rev `9c3feb5e3…` (hemilabs/sp1 `main`, the merge of #30, the Metal port; before it `02d758e20…`, the merge of #29; see `Cargo.toml`) |
 | guest crates (`crates/zkminer-prover/guests/risc0/*`) | crates.io (`risc0-zkvm` 3.0.5) and the RustCrypto risc0 forks on GitHub | each guest's own `Cargo.lock` (unchanged) |
 
 **W12-REBASE:** `81ee699e3` is branch `rebase/metal-3.1` of the risc0 repository
@@ -215,6 +229,68 @@ modes. `mac-build-aot` / `mac-install-worker` build the dump tests in the risc0 
 from. In local mode that is the checkout. In git mode it is a copy of cargo's checkout in
 `target/aot-risc0-<rev>`, with the two LFS pointers replaced by the crates.io tarballs, each checked
 against its pointer's sha256. Cargo's own checkout is never modified.
+
+## SP1 on Metal (development build; SP1 Metal port item ZS5)
+
+The SP1 worker (`zkminer-prove-sp1`) and its Metal server (`sp1-gpu-server-metal`) build with
+Makefile.mac's SP1 targets (`make -f Makefile.mac help`; `docs/metal-port-notes/SP1-ZS5.md`). The kit
+includes them when it is built with `KIT_SP1=1` (item ZS6, `docs/macos-beta.md` "The kit with SP1");
+CI builds that kit when its SP1 setting is on (item ZS7: `build-macos.yml`'s sp1 job, `docs/ci-macos.md`
+"SP1 on Metal"; that CI setting is off by default, and it needs a pinned hemilabs/sp1 commit with the
+Metal port). Once installed, SP1 on Metal is **on by default only on an Apple M5 Max (not an Ultra)
+with at least 36 GiB of memory**, and off by default on every other Mac (items KS1A, KS1B; the chip is
+`sysctl machdep.cpu.brand_string`). `ZKMINER_SP1_METAL=1` / `=0`, or `[prover] sp1_metal = true` /
+`false` in `~/.zkminer/config.toml`, overrides the default (the environment wins); forcing it on keeps
+the SP1 worker's memory rules (`docs/macos-beta.md`, "The SP1-on-Metal kill switch"). What they need
+beyond the risc0 build:
+
+- **Go 1.24 or newer** on `PATH`, for the server only: gnark-ffi's build script runs `go build`
+  (cgo) for the native Groth16 prover, a static library the server links with the CoreFoundation and
+  Security frameworks. The worker needs no Go. `mac-prereqs-sp1` checks it.
+- **The guest ELFs, prebuilt** (no Succinct toolchain on the Mac): `ZKMINER_SP1_GUESTS_DIR` (default
+  `../fixtures/sp1/elf`) must hold the 7 guests `build.rs` embeds, matching the committed
+  `scripts/mac/sp1-guests.sha256`. Those are the bytes CI's `sp1-guests` job built (the Windows worker
+  embeds the same artifact). `scripts/mac/sp1-guests.sh fetch <run-id> <dir>` downloads a run's
+  artifact with `gh` and installs it only if it matches. CI keeps that artifact for 7 days. The macOS
+  CI does not need it: its `sp1-guests` job rebuilds the guests the same way in every run with SP1
+  on, and the sp1 job takes them only when they match the pins (ZS7). For local builds the fixtures
+  stay the copy of record.
+- **The SP1 source.** The pinned hemilabs/sp1 rev (`9c3feb5e3`, the merge of #30, since SP1-PIN) has
+  the Metal backend and `sp1-cuda`'s macOS server path. `SP1_SRC=git` builds the worker's SDK from it
+  through cargo's git source and the server in `SP1_DIR`, which must then be a checkout at that rev
+  (`scripts/ci/macos-sp1.sh source <dir>` fetches one, one commit deep, and prints the `SP1_DIR` and
+  `SP1_SRC` to export): this is how CI builds the kit, and the only build a release takes
+  (`sp1_src=git`). `SP1_SRC=local` (the default when `SP1_DIR`, `../deps/sp1-metal`, holds a checkout)
+  patches a checkout's crates in with `cargo --config`, as `RISC0_SRC=local` does; its HEAD must
+  contain the pinned rev (be it or a descendant), so the default `deps/sp1-metal`, on the pre-pin
+  branch `zkminer/metal`, is refused, not built (`SP1_ALLOW_UNPINNED=1` builds such a checkout anyway,
+  with a warning; the kit then says `sp1_src=local` and its `sp1_rev`). It swaps in a Cargo.lock without the 50 `hemilabs/sp1` source lines (what cargo writes for
+  the path crates: the fork's graph equals the pin's for every crate this workspace builds), runs
+  `--locked`, and moves the committed lock back. `SP1_LOCAL_LOCKED=0` is for a checkout whose graph
+  differs. The server is built in `SP1_DIR` (its own workspace and lock) from the same checkout, so
+  the worker's SDK and the server always come from one commit. The build recipes refuse a checkout
+  with uncommitted changes to tracked files, or untracked files under `crates/`, `sp1-gpu/` or
+  `slop/` (`SP1_ALLOW_DIRTY=1` builds it, tagged `<HEAD>+dirty.<hash of the changes>`), and
+  `mac-install-sp1` refuses to install a pair from two trees. A recipe that swaps Cargo.lock refuses
+  to start on a lock left in its swapped form (a killed recipe leaves it so; the message names the
+  saved copy in `target/.Cargo.lock.saved.*` to move back); other lock edits are kept.
+- **jq** (`/usr/bin/jq` on macOS 15 and later), for the link check below.
+- **Disk.** The worker's target dir (`target/sp1`) took 6.5 GB here. The server's (`target/sp1-server`)
+  needs tens of GB more; the only size measured is 26 GB apparent for a target copied from the fork's
+  (20 GB of it in `release/build`), not a fresh build. Fresh builds with CI's settings
+  (`CARGO_INCREMENTAL=0`, `CARGO_PROFILE_RELEASE_DEBUG=0`; ZS7, 2026-11-24): worker 2.7 GB, server
+  2.9 GB plus 0.27 GB of Go build cache. `mac-prereqs-sp1` warns below 40 GiB free.
+  An install that runs out of disk fails and installs nothing.
+- **The minimum macOS** (`ZKMINER_MACOS_MIN`, default 26.0) for the Rust link, the `cc` objects and
+  the cgo objects alike (`scripts/mac/sp1-build-env.sh`; the server build also sources the fork's
+  `sp1-gpu/scripts/metal-env.sh`). After each build `scripts/mac/sp1-check-link.sh` reads the
+  binary, every crate archive (`.rlib`, with the native objects rustc bundles) and every native
+  archive a build script links (`otool -l`, from cargo's JSON messages, which are replayed for fresh
+  crates; an object passed by `cargo:rustc-link-arg` is not seen) and fails the build, removing the binary, when the binary's
+  minos is not the minimum or any object is newer. A grep for ld's "built for newer 'macOS'
+  version" warning cannot work: rustc hides linker output on a successful link (the
+  allow-by-default `linker-info` lint). Because of these flags the worker has its own target dir,
+  `target/sp1`, so the risc0 recipes' builds are not invalidated.
 
 ## Testing the git build before the branch is pushed
 

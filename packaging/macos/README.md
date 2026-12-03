@@ -1,8 +1,19 @@
 # zk-miner for macOS (Apple Silicon): beta
 
+<!-- kit:no-sp1 -->
 This kit has the zk-miner CLI and its RISC Zero 3.1 prover for Apple GPUs (Metal). The prover makes
 the segment proofs, the recursion and the Groth16 wrap on the GPU. Docker, CUDA and Xcode are not
 needed. SP1 and OpenVM jobs are not proven on a Mac.
+<!-- /kit:no-sp1 -->
+<!-- kit:sp1 -->
+This kit has the zk-miner CLI, its RISC Zero 3.1 prover for Apple GPUs (Metal), and an SP1 prover
+for Apple GPUs. The RISC Zero prover makes the segment proofs, the recursion and the Groth16 wrap on
+the GPU. Docker, CUDA and Xcode are not needed.
+**SP1 on Metal is on by default on M5 Max Macs with 36 GB or more, and off on every other Mac**:
+there the miner proves RISC Zero jobs only until you turn SP1 on. `ZKMINER_SP1_METAL=1` turns it on
+and `ZKMINER_SP1_METAL=0` off (see [SP1 on Metal](#sp1-on-metal)). OpenVM jobs are not proven on a
+Mac.
+<!-- /kit:sp1 -->
 
 **Beta.** The binaries are **not signed with a Developer ID and not notarized**. macOS therefore
 quarantines a downloaded copy, and Gatekeeper blocks the programs until the quarantine is removed.
@@ -10,12 +21,22 @@ quarantines a downloaded copy, and Gatekeeper blocks the programs until the quar
 
 ## Requirements
 
+<!-- kit:no-sp1 -->
 | | |
 |---|---|
 | macOS | **26.0 (Tahoe) or later** (`BUILDINFO` `min_macos`). The GPU kernels are Metal Shading Language 3.2 libraries built for macOS 26, and the binaries refuse to start on an older macOS. `install.sh` checks this first. |
 | Mac | Apple Silicon (M1 or later) with **16 GB of RAM or more**. Not supported: Intel Macs, Macs with 8 GB, and a Terminal running under Rosetta. The prover refuses them and says why. |
 | Disk | About 0.2 GB for the kit, plus 5.8 GB for RISC Zero's Groth16 component (downloaded once, see below; `du -h` shows it as 5.4G, in GiB). While the component installs, its 2.4 GB archive and the unpacked 5.8 GB are on disk together: about 8.3 GB must be free. |
 | Network | The first warm-up downloads the 2.4 GB Groth16 component from RISC Zero's artifact store. |
+<!-- /kit:no-sp1 -->
+<!-- kit:sp1 -->
+| | |
+|---|---|
+| macOS | **26.0 (Tahoe) or later** (`BUILDINFO` `min_macos`). The GPU kernels are Metal Shading Language 3.2 libraries built for macOS 26, and the binaries refuse to start on an older macOS. `install.sh` checks this first. |
+| Mac | Apple Silicon (M1 or later) with **16 GB of RAM or more** for RISC Zero, and **24 GB or more for SP1** (`install.sh` does not install the SP1 prover on a smaller Mac). Not supported: Intel Macs, Macs with 8 GB, and a Terminal running under Rosetta. The provers refuse them and say why. |
+| Disk | About 0.35 GB for the kit, plus 5.8 GB for RISC Zero's Groth16 component (downloaded once, see below; `du -h` shows it as 5.4G, in GiB). While the component installs, its 2.4 GB archive and the unpacked 5.8 GB are on disk together: about 8.3 GB must be free. For SP1 add 8.4 GB for its Groth16 circuit and 1.5 GB for the copy its first warm-up builds; while the circuit installs, its 6.2 GB download and the unpacked 8.4 GB are on disk together (`install.sh` wants about 15 GB free). |
+| Network | The first warm-up downloads the 2.4 GB Groth16 component from RISC Zero's artifact store, and, with SP1 turned on, SP1's 6.2 GB Groth16 circuit from Succinct's (`sp1-circuits.s3-us-east-2.amazonaws.com`). |
+<!-- /kit:sp1 -->
 
 ### Memory tiers
 
@@ -38,6 +59,13 @@ off by default: set `ZKMINER_OWNER_ACTIVE=auto` in the miner's environment to tu
 You can set a lower cap yourself with `RISC0_METAL_MAX_WORKING_SET_BYTES` (for example `4G`). A run
 that would go over the cap fails early with "Metal working-set budget exceeded" and does not swap.
 Below 4 GiB no Groth16 wrap fits.
+
+<!-- kit:sp1 -->
+The SP1 prover reads that variable too while `SP1_METAL_MAX_WORKING_SET_BYTES` is unset, and needs
+at least 14 GiB: a lower RISC Zero cap turns SP1 off ("sp1 unavailable on this host: the GPU
+working-set budget is ..."). To cap RISC Zero only, also set `SP1_METAL_MAX_WORKING_SET_BYTES`
+(for example to the device's figure in the table above).
+<!-- /kit:sp1 -->
 
 These figures were measured on an M5 Max (36 GB): memory-merkle at po2 20 runs at ~880K cycles/s.
 The 16 and 24 GB rows were simulated with the budget variable on that Mac. A base chip with fewer
@@ -77,10 +105,32 @@ cd zkminer-<version>-macos-arm64
 4. Removes `com.apple.quarantine` from those installed files, and only from them.
 5. Installs offline GPU pipeline archives (`metal-aot/`) for this Mac's GPU family, when the kit has
    them. **This beta has none**, so this step installs nothing (see [First start](#first-start)).
+6. Writes `~/.zkminer/install-manifest`, the list of the files it installed, which `--uninstall`
+   reads (see [Uninstall](#uninstall)).
 
+It refuses to run while `zkminer`, or a prover it started, runs from `~/.zkminer` (see
+[Updating](#updating)).
+
+<!-- kit:no-sp1 -->
 Options: `--prefix DIR`, `--no-aot` (no effect in this beta), `--with-groth16` (download the
 Groth16 component now), `--warm` (prove one small program now), `--uninstall`. `./install.sh --help`
 explains each one.
+<!-- /kit:no-sp1 -->
+<!-- kit:sp1 -->
+On a Mac with 24 GB of RAM or more it also copies the SP1 worker to
+`~/.zkminer/provers/zkminer-prove-sp1` and its Metal server to
+`~/.zkminer/provers/sp1-gpu-server-metal` and `~/.sp1/bin/sp1-gpu-server-metal` (where the worker
+runs it from), and clears the quarantine mark from all three. SP1 is then on by default on an M5 Max
+with 36 GB or more, and stays off on any other Mac until you turn it on ([SP1 on Metal](#sp1-on-metal)).
+Its last lines say what the installed miner will do with SP1 and why: it asks the installed
+`zkminer sp1-metal status`, so your `[prover] sp1_metal` setting and a `ZKMINER_SP1_METAL` in the
+shell you ran it from count, as they do for the miner.
+
+Options: `--prefix DIR`, `--no-aot` (no effect in this beta), `--with-groth16` (download RISC Zero's
+Groth16 component now), `--with-sp1-groth16` (download SP1's Groth16 circuit now), `--no-sp1` (do
+not install the SP1 prover), `--warm` (prove one small RISC Zero program now), `--uninstall`.
+`./install.sh --help` explains each one.
+<!-- /kit:sp1 -->
 
 Then, to mine on Hemi testnet (chain 743111, the HemiProve deployment of 2026-11-16):
 
@@ -110,9 +160,25 @@ Run `zkminer init` once, on the first install (with or without `--with-groth16`)
 existing `~/.zkminer/config.toml` alone, so an update needs no `init`. Do not run
 `zkminer init --force` after an update: it overwrites your config.
 
+### Updating
+
+**Stop `zkminer run` first** (and any `zkminer benchmark` or `tools/macos-smoke.sh`), then run the
+new kit's `./install.sh` as above. Your config and keys stay. While `zkminer` or one of its provers
+runs from `~/.zkminer`, `install.sh` refuses and lists them: a running miner would start its
+provers from the new files beside its own old build. A process whose program path cannot be read
+is listed as "path unknown" and counts too, as it may be this install's. `./install.sh --force`
+installs anyway.
+
+<!-- kit:no-sp1 -->
 `zkminer --version` prints the CLI's version; the worker has no `--version` flag. The kit's
 version, commit and risc0 revision are in its `BUILDINFO` file, and `zkminer help` lists the
 commands.
+<!-- /kit:no-sp1 -->
+<!-- kit:sp1 -->
+`zkminer --version` prints the CLI's version; the workers have no `--version` flag. The kit's
+version, commit, risc0 revision and SP1 revision are in its `BUILDINFO` file, and `zkminer help`
+lists the commands.
+<!-- /kit:sp1 -->
 
 `~/.zkminer/provers/zkminer-prove-risc0-metal --benchmark` exits with status 1 when any program
 (the warm-up included) does not prove and verify, after printing the rows of those that did.
@@ -152,6 +218,84 @@ risc0-groth16", run `./install.sh --with-groth16` from the kit instead (the kit 
 The download prints one line when it starts and nothing more until it is done: 82 s were measured
 on a fast link, and a slow link takes minutes. Let it run.
 
+<!-- kit:sp1 -->
+## SP1 on Metal
+
+The kit's SP1 prover is the hemilabs SP1 fork's GPU prover, ported to Metal: `zkminer-prove-sp1`
+drives `sp1-gpu-server-metal`, which proves the shards, the recursion and the STARK wrap on the
+Apple GPU. The final Groth16 step runs on the CPU (gnark). It is new. **SP1 on Metal is on by
+default on M5 Max Macs with 36 GB or more**, the only Macs it has been tested on, and **off on every
+other Mac** (a plain M5, an M5 Pro, an M5 Max with less memory, an Ultra chip, M1-M4). While it is
+off, the miner gives SP1 no slot on the Apple GPU and the SP1 worker declines SP1 jobs. RISC Zero on
+Metal is not affected by the switch. The first of these that is set decides:
+
+1. `ZKMINER_SP1_METAL=1` (or `true`, `on`, `yes`) in the miner's environment turns it on on any Mac,
+   and `0` (or `false`, `off`, `no`) off. Any other value means off, so a typo never turns it on.
+2. `[prover] sp1_metal = true` (or `false`) in `~/.zkminer/config.toml`.
+3. Otherwise the default: on when the chip's name (`sysctl machdep.cpu.brand_string`) starts with
+   "Apple M5 Max" without the word "Ultra" and the Mac has 36 GB of memory or more, off otherwise.
+
+`zkminer sp1-metal status` (what a miner started from that shell would do; it only reads, and
+proves nothing), `zkminer benchmark` (its `SP1:` line), the start of `zkminer run` and
+`provers/zkminer-prove-sp1 --sp1-metal-memory` (its `switch:` line) say which of these decided and
+why. `install.sh` prints the first of these at the end. Turning it on elsewhere does not lift the SP1 worker's own memory rules below.
+
+`provers/zkminer-prove-sp1 --benchmark`, run by hand, follows the same switch for the Mac it runs on
+(it does not read `config.toml`): on an M5 Max with 36 GB or more it proves; on any other Mac it
+stops at once with "BENCHMARK DECLINED: SP1 on Metal is off by default: ..." (exit 1), naming the
+rule, this Mac's chip and memory. `ZKMINER_SP1_METAL=1 provers/zkminer-prove-sp1 --benchmark` runs it
+on any Mac. The worker's memory rules still apply: it may choose the smaller `2^27` settings, or
+refuse to start its server, for the Mac's memory. `ZKMINER_SP1_METAL=0` declines on every Mac.
+
+- **Macs.** 24 GB of RAM or more. A Mac with less is not supported, and `install.sh` does not
+  install the SP1 prover there. On a 24 GB Mac the SP1 worker may still decline SP1 at start
+  ("this Mac can never have the 22.25 GiB free ..."): its smallest settings need that much memory
+  free beside macOS, and whether 24 GB Macs are to run SP1 is still open in this beta.
+  `provers/zkminer-prove-sp1 --sp1-metal-memory` prints what your Mac has, the worker's verdict and
+  why, without proving anything.
+- **Its Groth16 circuit.** Every SP1 proof the miner submits ends in a Groth16 wrap, which needs
+  SP1's circuit, the version `BUILDINFO` `sp1_circuit_version` names (6.2 GB download, 8.4 GB in
+  `~/.sp1/circuits/groth16`). The SP1 worker downloads it at its first warm-up, or
+  `./install.sh --with-sp1-groth16` does now. The install script checks every file against the
+  kit's `tools/sp1-groth16.sha256` and installs nothing that differs; curl resumes a cut download
+  when you run it again. The first warm-up also builds a 1.5 GB copy of the circuit for the CPU
+  Groth16 step (about 30 s, and up to about 14 GiB of memory while it runs).
+- **First start.** This kit has no offline GPU pipeline archives for SP1. The SP1 server compiles its
+  GPU pipelines at its first start: about 30 s on an M5 Max (28.5-31.5 s measured), against about
+  4 s once macOS has cached them.
+- **Speed and memory, measured on an M5 Max (36 GB).** `zkminer benchmark` with SP1 and RISC Zero
+  both installed and SP1 switched on, on an idle Mac, with the SP1 server of `zkminer/metal` at
+  `f76993bf8` (its allocator arena is on by default on 32 GB+ Macs): each backend benchmarked
+  alone, the worker chose `2^28` and proved the `zkop-mix` program (50 M cycles) compressed in
+  11.3 s (11.33, 11.31 and 11.33 s, the medians of three benchmark runs; 4.41-4.42 M cycles/s).
+  The Groth16 wrap added 13.0-13.9 s in those runs; with other work running on the Mac an earlier
+  run measured 18.7 s, so expect more on a busy Mac. The server and its CPU Groth16 helper reached
+  21.1-21.2 GiB together. With the
+  smaller `2^27` settings (the 24 GB tier's, a 16 GiB GPU budget), the fork's own test of the
+  worker's benchmark measured 23.5 s (2.1 M cycles/s). There a Groth16 proof of a small program
+  needed up to 18.2 GiB for the server and its helper.
+- **It follows the memory available.** The SP1 worker picks the faster `2^28` settings or the smaller
+  `2^27` ones from the memory free when it starts its server, and switches between them between
+  proofs as other programs (RISC Zero included) take or give back memory: down within about 15 s,
+  up to `2^28` only after 5 minutes with memory to spare and 10 minutes after the last switch. When
+  neither fits it pauses (the dashboard says "SP1 on Metal is paused for memory") and takes no SP1
+  job until memory returns; it then resumes with `2^27` (after a minute), and `2^28` follows as
+  above. A switch restarts the SP1 server (about 5 s). `ZKMINER_SP1_METAL_ADAPT=off` turns this
+  off. Before it claims a job the miner runs its guest once on the CPU to size it; on a Mac that run
+  may use at most 4 GiB of guest memory, so a job whose guest needs more is not taken here (Linux
+  miners can take it). `ZKMINER_SP1_MEASURE_PEAK_BYTES` can only lower that limit. The memory an
+  SP1 proof is counted for on a Mac includes its guest's (what that run used, or the 4 GiB limit
+  when it is not known), so a large guest may be proved at `2^27`, or wait, where a small one gets
+  `2^28`.
+- **Check it** with `tools/macos-smoke.sh --sp1` after `./install.sh --with-sp1-groth16` (see
+  Troubleshooting). Stop `zkminer run` first: with a proof it refuses to run beside any zkminer
+  process of yours (exit 10).
+- **RISC Zero and SP1 share the GPU and its memory.** The miner proves one job at a time on it and
+  ends the idle worker of the other backend when a proof needs its memory; while a RISC Zero proof
+  runs the SP1 server is not started in the background (`docs/macos-beta.md`, "RISC Zero and SP1 on
+  the one GPU").
+
+<!-- /kit:sp1 -->
 ## Troubleshooting
 
 **`zkminer benchmark` says `BENCHMARK FAILED` (exit status 1).** The prover started but could not
@@ -183,6 +327,17 @@ nothing was proved. The table is CPU stand-ins, has no zkOP/s score and is not s
 
 **`install.sh --warm` says the warm-up proof failed.** The kit is installed; the prover could not
 prove on this Mac. Run `tools/macos-smoke.sh` as above.
+<!-- kit:sp1 -->
+
+**SP1 jobs are not proven although you turned SP1 on.** Run `tools/macos-smoke.sh --sp1` from the
+kit folder. It checks the SP1 worker and server like the RISC Zero ones (the same exit statuses),
+then runs the SP1 worker's own benchmark on the GPU with SP1 turned on for that run: the programs
+`zkminer benchmark` proves for SP1, each proved and verified. It needs at least 24 GB of RAM and
+nothing else heavy on the GPU meanwhile (stop `zkminer run` first). Exit 7 means SP1's Groth16
+circuit is missing (`./install.sh --with-sp1-groth16`). The same applies when `zkminer benchmark` says
+`BENCHMARK FAILED` for `sp1:metal:0`: as for RISC Zero, nothing was saved or used for pricing. A
+benchmark is refused while `SP1_METAL_HYBRID` is set (unset it).
+<!-- /kit:sp1 -->
 
 ## Gatekeeper (unsigned beta)
 
@@ -194,11 +349,25 @@ When a browser downloads the tarball, macOS marks it with the `com.apple.quarant
   `install.sh` itself runs because the shell reads it.
 - **Running a file from the kit directly**, or installing by hand:
 
+<!-- kit:no-sp1 -->
   ```sh
   xattr -d com.apple.quarantine ./zkminer ./provers/zkminer-prove-risc0-metal
   # or the whole kit:
   xattr -dr com.apple.quarantine zkminer-<version>-macos-arm64
   ```
+<!-- /kit:no-sp1 -->
+<!-- kit:sp1 -->
+  ```sh
+  xattr -d com.apple.quarantine ./zkminer ./provers/zkminer-prove-risc0-metal \
+    ./provers/zkminer-prove-sp1 ./provers/sp1-gpu-server-metal
+  # or the whole kit:
+  xattr -dr com.apple.quarantine zkminer-<version>-macos-arm64
+  ```
+
+  A copy of `sp1-gpu-server-metal` that still has the mark is killed by macOS the moment it starts,
+  with no message. The SP1 worker copies the server beside it to `~/.sp1/bin` when the two differ,
+  and the copy keeps the mark; `install.sh` puts a cleared copy there.
+<!-- /kit:sp1 -->
 
 - **If macOS has already blocked a program:** open System Settings → Privacy & Security. Under
   Security it lists "“zkminer-prove-risc0-metal” was blocked ...". Click **Open Anyway**, confirm
@@ -215,6 +384,17 @@ Check that a file is clear with `xattr -l <file>`: no `com.apple.quarantine` lin
 
 ## Uninstall
 
+Stop `zkminer run` first, then run `./install.sh --uninstall` **from the newest kit you installed**:
+it removes the files listed in `~/.zkminer/install-manifest` and every file a kit of this beta
+installs, so an install made by an older kit goes too. An older kit's `--uninstall` does not know
+the files newer kits add. Use `--prefix DIR` as for the install.
+
+<!-- kit:sp1 -->
+`./install.sh --uninstall` also removes the SP1 worker and server (`~/.sp1/bin/sp1-gpu-server-metal`
+too). SP1's Groth16 circuit (`~/.sp1/circuits`, 8.4 GB plus the 1.5 GB copy) stays; delete it by
+hand if you want it gone.
+
+<!-- /kit:sp1 -->
 `./install.sh --uninstall` removes the CLI, the prover and any archives it installed. Your config,
 keys, the Groth16 component (`~/.risc0`), the compiled-pipeline cache
 (`~/Library/Caches/com.risczero.RISC-Zero.risc0`) and the prover's segment folder
@@ -224,6 +404,17 @@ by hand if you want them gone (the segment folder only while the miner is not ru
 
 ## Files
 
+<!-- kit:sp1 -->
+| file | |
+|---|---|
+| `provers/zkminer-prove-sp1` | the SP1 worker (on by default only on M5 Max Macs with 36 GB or more, see [SP1 on Metal](#sp1-on-metal)) |
+| `provers/sp1-gpu-server-metal` | its Metal server (hemilabs SP1 fork, `BUILDINFO` `sp1_rev`) |
+| `tools/sp1-groth16.sh`, `tools/sp1-groth16.sha256` | installs SP1's Groth16 circuit and checks it against its pinned SHA-256s (`install.sh --with-sp1-groth16`) |
+| `BUILDINFO`, its `sp1` lines | `sp1=yes`; the SP1 revision (`sp1_rev`), SDK version, server build, `sp1_metal_default=m5max-36gb` (SP1 on Metal on by default on M5 Max Macs with 36 GB or more only), the circuit version and URL |
+
+and:
+
+<!-- /kit:sp1 -->
 | file | |
 |---|---|
 | `zkminer` | the CLI |

@@ -2512,23 +2512,140 @@ fn sp1_server_for(worker: &Path, install: bool, home: Option<&Path>) -> Option<P
 
 /// The `sp1-gpu-server` build an SP1 worker runs on a card of `gpu_tag`, or `None` for a card no
 /// SP1 build drives. The CUDA build keeps the SDK's default name; hemilabs/sp1's HIP and SYCL builds
-/// (#19) are installed beside it under their own names and chosen with `SP1_GPU_SERVER_NAME`.
+/// (#19) are installed beside it under their own names and chosen with `SP1_GPU_SERVER_NAME`, and so
+/// is the Metal build for an Apple GPU (SP1 Metal port V0: `sp1-gpu-server-metal`, whose socket is
+/// then `/tmp/sp1-gpu-server-metal-<id>.sock`).
 pub fn sp1_server_name(gpu_tag: &str) -> Option<&'static str> {
     match gpu_tag {
         "cuda" => Some("sp1-gpu-server"),
         "rocm" => Some("sp1-gpu-server-hip"),
         "intel" => Some("sp1-gpu-server-sycl"),
+        "metal" => Some(SP1_METAL_SERVER_NAME),
         _ => None,
     }
 }
 
+/// `prover.sp1_metal` from the config, as the miner loaded it: 0 unset, 1 false, 2 true.
+static SP1_METAL_CONFIG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Hands discovery and the dispatcher the config's `prover.sp1_metal` (SP1 Metal port KS1). The
+/// miner calls it once it has loaded its config, before it discovers workers; until then, and in a
+/// process that never calls it, the config does not say.
+pub fn set_sp1_metal_config(value: Option<bool>) {
+    let v = match value {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    SP1_METAL_CONFIG.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The installed RAM SP1 on Metal's default is decided on (item KS1A): `hw.memsize`, lowered (never
+/// raised) by the simulation and test override `ZKMINER_SP1_METAL_HOST_RAM_BYTES`, as the SP1 worker
+/// reads it (`metal_tier::host_ram`). `None` off macOS, where the default stays off.
+pub fn sp1_metal_host_ram() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let sim = std::env::var(crate::sp1_metal_sizing::HOST_RAM_ENV).ok();
+        lowered_host_ram(crate::memory::mem_total_bytes(), sim.as_deref())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// `real`, lowered to the byte count `sim` when that parses (never raised); `None` when `real` is.
+#[cfg(any(target_os = "macos", test))]
+fn lowered_host_ram(real: Option<u64>, sim: Option<&str>) -> Option<u64> {
+    let real = real?;
+    Some(
+        sim.and_then(crate::sp1_metal_sizing::parse_bytes)
+            .map_or(real, |sim| sim.min(real)),
+    )
+}
+
+/// The chip SP1 on Metal's default is decided on (item KS1B): `sysctl machdep.cpu.brand_string`
+/// ("Apple M5 Max"), as the SP1 worker reads it, through
+/// [`zkminer_prover_protocol::sp1_metal_chip_name`]: the simulation and test override
+/// `ZKMINER_SP1_METAL_CHIP_NAME` can only turn the default off. `None` off macOS, where the default
+/// stays off.
+pub fn sp1_metal_chip() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let real = crate::memory::sysctl_string("machdep.cpu.brand_string");
+        let sim = std::env::var(zkminer_prover_protocol::SP1_METAL_CHIP_ENV).ok();
+        zkminer_prover_protocol::sp1_metal_chip_name(real.as_deref(), sim.as_deref())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// SP1 on Metal's kill switch for this host (SP1 Metal port KS1, owner decision D5):
+/// `ZKMINER_SP1_METAL`, else the config's `prover.sp1_metal`, else the default, which is on only for
+/// an M5 Max (not an Ultra, item KS1B, [`sp1_metal_chip`]) with at least 36 GiB of RAM (item KS1A,
+/// [`sp1_metal_host_ram`]) and off otherwise. Only macOS acts on it; elsewhere neither is read and
+/// the default is off, as before.
+pub fn sp1_metal_switch() -> zkminer_prover_protocol::Sp1MetalSwitch {
+    let config = match SP1_METAL_CONFIG.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    };
+    let env = match std::env::var(zkminer_prover_protocol::SP1_METAL_ENV) {
+        Ok(v) => Some(v),
+        Err(std::env::VarError::NotPresent) => None,
+        // Not UTF-8: neither on nor off, so off.
+        Err(std::env::VarError::NotUnicode(_)) => Some("\u{FFFD}".to_string()),
+    };
+    zkminer_prover_protocol::Sp1MetalSwitch::resolve(
+        env.as_deref(),
+        config,
+        sp1_metal_host_ram(),
+        sp1_metal_chip().as_deref(),
+    )
+}
+
+/// Why SP1 on Metal is on or off on this host (the switch's reason, item KS1A), for the benchmark
+/// header and the miner's startup log. `None` off macOS, where there is no SP1 Metal path.
+pub fn sp1_metal_status() -> Option<String> {
+    cfg!(target_os = "macos").then(|| sp1_metal_switch().describe())
+}
+
+/// Says once per process that the Apple GPU gets no SP1 slot because of the switch.
+fn log_sp1_metal_off() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            "{}; SP1 gets no slot on the Apple GPU",
+            sp1_metal_switch().describe()
+        );
+    });
+}
+
+/// The Metal build of `sp1-gpu-server` (SP1 Metal port V0), for an Apple GPU. The SP1 SDK's own
+/// default on an Apple Silicon Mac is this name too (`sp1-cuda`'s `platform_server_name`).
+pub const SP1_METAL_SERVER_NAME: &str = "sp1-gpu-server-metal";
+
 /// Whether the SP1 worker at `worker` can drive a card of `gpu_tag`: always a CUDA card (the SDK
-/// downloads a CUDA server when none is shipped); an AMD or Intel card only when its vendor's server
-/// is shipped beside the worker or installed in `~/.sp1/bin`, since nothing downloads those.
+/// downloads a CUDA server when none is shipped); an AMD or Intel card, or (on macOS) the Apple GPU,
+/// only when its server is shipped beside the worker or installed in `~/.sp1/bin`, since nothing
+/// downloads those (the Metal build is never downloaded: SP1 Metal port V0, S1).
+///
+/// On a Mac the kill switch decides first (SP1 Metal port KS1, `sp1_metal_switch`): while SP1 on
+/// Metal is off, the Apple GPU gets no SP1 slot, and the SP1 worker stays the generic entry, whose
+/// handshake declines with the switch's reason.
 fn sp1_serves_card(gpu_tag: &str, worker: &Path) -> bool {
     match gpu_tag {
         "cuda" => true,
-        "rocm" | "intel" => {
+        "metal" if !cfg!(target_os = "macos") => false,
+        "metal" if !sp1_metal_switch().enabled => {
+            log_sp1_metal_off();
+            false
+        }
+        "rocm" | "intel" | "metal" => {
             let install = std::env::var(zkminer_prover_protocol::types::SP1_SERVER_INSTALL_ENV)
                 .map_or(true, |v| v.trim() != "0");
             sp1_server_name(gpu_tag).is_some_and(|name| {
@@ -3587,12 +3704,86 @@ mod tests {
             infer_gpu_tag(Path::new("/x/zkminer-prove-risc0-metal-old")),
             "generic"
         );
-        // No SP1 build drives an Apple GPU, so SP1 is never expanded onto one.
-        assert_eq!(sp1_server_name("metal"), None);
+        // The Metal build of the SP1 server drives an Apple GPU (SP1 Metal port ZS1), under its own
+        // name; SP1 is expanded onto the GPU only when that server is there (nothing downloads it).
+        assert_eq!(sp1_server_name("metal"), Some("sp1-gpu-server-metal"));
         assert!(!sp1_serves_card(
             "metal",
             Path::new("/nonexistent/zkminer-prove-sp1")
         ));
+    }
+
+    /// SP1 on an Apple GPU (SP1 Metal port ZS1, Z12/Z13): the worker is expanded onto the GPU only
+    /// when the Metal server is shipped beside it (or installed in `~/.sp1/bin`), and only on macOS.
+    #[test]
+    fn sp1_serves_the_apple_gpu_only_with_its_metal_server_shipped() {
+        if std::env::var_os(zkminer_prover_protocol::types::SP1_SERVER_INSTALL_ENV).is_some() {
+            // The shipped server is then not what decides; the case below assumes the default.
+            return;
+        }
+        let tmp =
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let root = tmp.join(format!(
+            "zk-sp1-metal-server-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let worker = root.join(worker_file_name("zkminer-prove-sp1"));
+        std::fs::write(&worker, b"x").unwrap();
+        let metal = |install| sp1_named_server_for(SP1_METAL_SERVER_NAME, &worker, install, None);
+        // Only the CUDA and HIP builds beside it: no SP1 build for the Apple GPU (each vendor's card
+        // wants its own build). `home` is `None` so this Mac's own `~/.sp1/bin` cannot answer.
+        for other in ["sp1-gpu-server", "sp1-gpu-server-hip"] {
+            std::fs::write(root.join(worker_file_name(other)), b"x").unwrap();
+        }
+        assert_eq!(metal(true), None);
+        // The Metal build shipped beside the worker: served, on a Mac only.
+        let shipped = root.join(worker_file_name(SP1_METAL_SERVER_NAME));
+        std::fs::write(&shipped, b"x").unwrap();
+        assert_eq!(metal(true), Some(shipped.clone()));
+        // `ZKMINER_SP1_SERVER_INSTALL=0`: only an installed one counts, and there is none.
+        assert_eq!(metal(false), None);
+        // And only while the kill switch is on (SP1 Metal port KS1; by default on an M5 Max with
+        // at least 36 GiB, items KS1A and KS1B, unless `ZKMINER_SP1_METAL` says). No test in this
+        // binary changes the config's value.
+        assert_eq!(
+            sp1_serves_card("metal", &worker),
+            cfg!(target_os = "macos") && sp1_metal_switch().enabled
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Items KS1A and KS1B: the default reads `hw.memsize` and the chip's brand string on a Mac
+    /// only, lowered (never raised) by `ZKMINER_SP1_METAL_HOST_RAM_BYTES`; elsewhere there is no
+    /// figure, so the default is off as before, and no status line is given.
+    #[test]
+    fn the_sp1_metal_default_reads_the_ram_on_a_mac_only() {
+        const GIB: u64 = 1 << 30;
+        let real = Some(36 * GIB);
+        assert_eq!(lowered_host_ram(real, None), real);
+        assert_eq!(lowered_host_ram(real, Some("24G")), Some(24 * GIB));
+        assert_eq!(lowered_host_ram(real, Some("64G")), real, "never raised");
+        assert_eq!(
+            lowered_host_ram(real, Some("lots")),
+            real,
+            "malformed is ignored"
+        );
+        assert_eq!(lowered_host_ram(None, Some("24G")), None);
+        let ram = sp1_metal_host_ram();
+        assert_eq!(ram.is_some(), cfg!(target_os = "macos"), "{ram:?}");
+        // Item KS1B: the chip is read the same way, on a Mac only.
+        let chip = sp1_metal_chip();
+        assert_eq!(chip.is_some(), cfg!(target_os = "macos"), "{chip:?}");
+        assert_eq!(sp1_metal_status().is_some(), cfg!(target_os = "macos"));
+        if !cfg!(target_os = "macos")
+            && std::env::var_os(zkminer_prover_protocol::SP1_METAL_ENV).is_none()
+        {
+            assert!(!sp1_metal_switch().enabled);
+        }
     }
 
     #[test]

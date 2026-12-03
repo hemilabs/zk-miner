@@ -61,40 +61,145 @@ pub const SP1_DEFAULT_MEMORY_LIMIT_BYTES: u64 = 24 * 1024 * 1024 * 1024;
 /// that env raises the enforced ceiling above this charge (documented: then size the host reserve up).
 pub const RISC0_EXECUTE_PEAK_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
+/// SP1 Metal port ZS13 (F1, owner decision 1 of 2026-11-30): the most guest memory an SP1
+/// measurement may use on a Mac, whatever the Mac's RAM: 4 GiB. [`sp1_measure_cap_bytes`] clamps
+/// to it on macOS, and `ZKMINER_SP1_MEASURE_PEAK_BYTES` can only lower it.
+///
+/// Why 4 GiB:
+/// * real guests use far less: 3-42 MiB measured (fibonacci, memory-merkle; SP1-ZS2), fibonacci
+///   under 1.8 MB;
+/// * a guest's pages live in the `sp1-gpu-server` during a proof's core phase, on top of what the
+///   trace takes there. ZS13 fix round 1 found that the room between the proof's table charge
+///   (2^28: 22.0 GiB, `sp1_metal_floor_bytes`) and the server group's measured peak depends on the
+///   guest's trace: with the allocator arena (the 36 GB Mac's default since the SP1 fork's
+///   E-W6b-9), compressed proofs on the 36 GB M5 Max peaked at zkop-mix 16.05 GiB, bigint-mul
+///   20.4-20.7 GiB and ecdsa-verify 21.21 GiB, so 0.79 GiB of room for an ecdsa-like trace.
+///   ZS13b (owner option (c), DECISIONS.md amendment 1b) therefore charges an SP1 proof on a Mac its
+///   guest's memory ON TOP of the table figure ([`sp1_proof_guest_bytes`]: the claim-time
+///   measurement, else this cap). The guest no longer has to fit in the room: the invariant
+///   "server group peak with the guest ≤ the proof's charge" holds by construction for any guest up
+///   to this cap whenever the guest-free group peak is under the table figure (21.21 ≤ 22.0 GiB at
+///   2^28), which `the_mac_measure_cap_room_under_the_proof_charge` checks. The charge is never
+///   clamped (ZS13b fix round 2): on a 24 GB Mac (19.25 GiB at 2^27, 21 GiB of room) a proof is
+///   admitted only with a guest of at most 1.75 GiB, which is also all the SP1 worker's own rule
+///   starts its server beside, and an unmeasured one never is. The guest-free peaks are measured
+///   with guests of at most about 50 MiB; a guest that really uses close to 4 GiB also grows its
+///   memory trace, which no run has measured yet (SP1-ZS13b.md, owner steps). Not covered: a proof
+///   the dispatcher admits at 2^27's charge on a 36 GB Mac (20.5 GiB) when 2^28's does not fit.
+///   2^27's 28 GiB-budget figure is not an upper bound (`sp1_metal_sizing::Setting::peak_bytes`):
+///   the Groth16 helper sizes its heap from the memory then free, so that phase can pass it
+///   whatever the guest (20.89 GiB measured in ZS13b's review r2, 0.39 GiB over), inside the
+///   3 GiB reserve;
+/// * a fixed figure, not one derived from RAM, so every Mac agrees on which guests it can take,
+///   and a measurement does not evict the idle SP1 server for almost every job.
+///
+/// A guest over it fails its measurement on a Mac with `TooMuchMemory` (struck and, after three,
+/// remembered, like any guest over the cap); Linux miners can still take it. Revisit 8 GiB only after
+/// the SP1 server's idle trim, and only on 36 GB Macs and up (owner decision 1).
+pub const SP1_METAL_MEASURE_CAP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 /// The enforced SP1 EXECUTE memory cap for a host with `total` bytes of RAM: `min(SP1's 24 GiB
-/// default, the admissible budget)` (locked #1).
+/// default, the admissible budget)` (locked #1), and on macOS also at most
+/// [`SP1_METAL_MEASURE_CAP_BYTES`] (ZS13).
 ///
 /// This single number is used in THREE coupled places, and MUST be the same in all of them:
-/// * the `MEMORY_LIMIT` env set on the dedicated MEASURE worker — the in-band ceiling SP1's own
-///   100 ms RSS monitor enforces, turning a ballooning guest into a clean `TooMuchMemory` decline
-///   instead of a host-OOM that kills the warm `sp1-gpu-server`;
-/// * the `MEMORY_LIMIT` env set on the SP1 PROVE worker — EQUAL to the measure one so a guest whose
-///   execute is too heavy declines identically at measure and at prove (measurable ⇔ provable,
-///   finding F); a legitimately-claimed job was measured under this cap, so its prove-phase execute
-///   never trips it, making this a pure safety backstop on the prove path;
-/// * the host-RAM ledger CHARGE for a measurement — so the charge equals the worst-case RSS the cap
-///   allows (charge == enforced cap), closing the old 4 GiB under-charge that let a measure plus
-///   admitted proofs sum past physical RAM.
+/// * the `MEMORY_LIMIT` env set on the dedicated MEASURE worker — the in-band ceiling of SP1's
+///   executor, turning a ballooning guest into a clean `TooMuchMemory` decline instead of a host-OOM
+///   that kills the warm `sp1-gpu-server`. On Linux the native executor's 100 ms RSS monitor
+///   enforces it; on a Mac the portable executor counts the guest's allocated page bytes in-process,
+///   at every instruction, and stops the guest in-band once they pass it;
+/// * the `MEMORY_LIMIT` env set on the SP1 PROVE worker (CUDA/ROCm/Intel only; not on a Mac, where
+///   it would reach the `sp1-gpu-server` the worker starts: a separate item, owner decision 4) —
+///   EQUAL to the measure one so a guest whose execute is too heavy declines identically at measure
+///   and at prove (measurable ⇔ provable, finding F); a legitimately-claimed job was measured under
+///   this cap, so its prove-phase execute never trips it, making this a pure safety backstop on the
+///   prove path;
+/// * the host-RAM ledger CHARGE for a measurement ([`sp1_measure_charge_bytes`]) — so the charge
+///   covers the worst-case memory the cap allows (charge >= enforced cap), closing the old 4 GiB
+///   under-charge that let a measure plus admitted proofs sum past physical RAM.
 ///
-/// On a sub-36 GiB host the budget clamps it below 24 GiB (≈18 GiB on a 28 GiB box), which serialises
-/// measurements and leans on prover eviction — the accepted trade. Honors
-/// `ZKMINER_SP1_MEASURE_PEAK_BYTES`, clamped to the computed cap `min(24 GiB, budget)`, so an operator
-/// can only ever LOWER the enforced cap — never raise it above SP1's own default nor past what the
-/// host can actually admit (which would desync the charge from the enforced ceiling).
+/// On a sub-36 GiB Linux host the budget clamps it below 24 GiB (≈18 GiB on a 28 GiB box), which
+/// serialises measurements and leans on prover eviction — the accepted trade. Honors
+/// `ZKMINER_SP1_MEASURE_PEAK_BYTES`, clamped to the computed cap, so an operator can only ever LOWER
+/// the enforced cap — never raise it above SP1's own default, the Mac cap, nor past what the host can
+/// actually admit (which would desync the charge from the enforced ceiling).
 pub fn sp1_measure_cap_bytes(total: u64) -> u64 {
     // An RSS ceiling, so bounded by physical memory: on Windows `total` is the commit limit, which
     // can be larger and moves as the page file grows, and the three places above must agree.
     let total = total.min(physical_total_bytes().unwrap_or(u64::MAX));
+    sp1_measure_cap_for(
+        total,
+        cfg!(target_os = "macos"),
+        std::env::var("ZKMINER_SP1_MEASURE_PEAK_BYTES")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// [`sp1_measure_cap_bytes`] for a host with `total` bytes of RAM (already bounded by physical
+/// memory), a Mac or not (`mac`), and the operator's `ZKMINER_SP1_MEASURE_PEAK_BYTES` (`operator`):
+/// pure, so both platforms' rules are tested on either.
+fn sp1_measure_cap_for(total: u64, mac: bool, operator: Option<&str>) -> u64 {
     // Not bounded by the size of `/dev/shm`: SP1's executor shares the guest's memory and trace ring
     // with its runner through memfds, which are host RAM (charged to the host ledger, and bounded by
     // the worker's cgroup and this limit's RSS monitor), not a tmpfs that SIGBUSes when full.
     let cap = SP1_DEFAULT_MEMORY_LIMIT_BYTES.min(max_admissible_budget(total));
-    std::env::var("ZKMINER_SP1_MEASURE_PEAK_BYTES")
-        .ok()
+    let cap = if mac {
+        cap.min(SP1_METAL_MEASURE_CAP_BYTES)
+    } else {
+        cap
+    };
+    operator
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&n| n > 0)
         .map(|o| o.min(cap))
         .unwrap_or(cap)
+}
+
+/// SP1 Metal port ZS13 (F1): what the host-RAM ledger is charged for one SP1 measurement (an
+/// `Execute`, a `ProgramId`, or the measure worker's setup) on a host with `total` bytes of RAM.
+/// `set_up`: whether the measure worker that runs it has built its CPU prover already
+/// (`WorkerPool::measure_slot_set_up`).
+///
+/// The cap ([`sp1_measure_cap_bytes`]), plus, on a Mac whose measure worker has not built its CPU
+/// prover yet, that prover ([`crate::sp1_metal_sizing::CPU_PROVER_BYTES`], 7.25 GiB): a cold
+/// measure worker builds it inside the measurement's reservation, and on a Mac it is held in the
+/// same unified memory the GPU proofs use. Elsewhere, and on a Mac with the prover built, the cap
+/// alone (unchanged off macOS).
+pub fn sp1_measure_charge_bytes(total: u64, set_up: bool) -> u64 {
+    sp1_measure_charge_for(
+        sp1_measure_cap_bytes(total),
+        cfg!(target_os = "macos"),
+        set_up,
+    )
+}
+
+/// [`sp1_measure_charge_bytes`] for an enforced `cap`, pure.
+fn sp1_measure_charge_for(cap: u64, mac: bool, set_up: bool) -> u64 {
+    if mac && !set_up {
+        cap.saturating_add(crate::sp1_metal_sizing::CPU_PROVER_BYTES)
+    } else {
+        cap
+    }
+}
+
+/// SP1 Metal port ZS13b (owner option (c), DECISIONS.md amendment 1b): the guest memory an SP1
+/// proof on a Mac is charged ON TOP of ZS3's table figure, at the claim and when the proof starts.
+/// `measured`: the job's claim-time measurement (`ExecuteMeasurement::peak_host_bytes`: on a Mac
+/// how far the measure worker's group grew over the execute; `0` = no measurement). On macOS the
+/// measurement when there is one, else [`SP1_METAL_MEASURE_CAP_BYTES`] (4 GiB): a guest that passes
+/// a measurement on a Mac uses no more. Off macOS `0`: the charge there is unchanged.
+pub fn sp1_proof_guest_bytes(measured: u64) -> u64 {
+    sp1_proof_guest_for(measured, cfg!(target_os = "macos"))
+}
+
+/// [`sp1_proof_guest_bytes`] on a Mac or not (`mac`), pure.
+pub(crate) fn sp1_proof_guest_for(measured: u64, mac: bool) -> u64 {
+    match (mac, measured) {
+        (false, _) => 0,
+        (true, 0) => SP1_METAL_MEASURE_CAP_BYTES,
+        (true, m) => m,
+    }
 }
 
 /// `/proc/pressure/memory`'s `full avg10`, in percent, above which the host is genuinely stalling.
@@ -2705,16 +2810,222 @@ mod tests {
 
     #[test]
     fn sp1_measure_cap_is_the_default_within_the_budget() {
-        // cap = min(SP1's 24 GiB default, admissible budget): no term for `/dev/shm`, whose size no
-        // longer bounds what SP1's executor can share, so it is the same on any host of that RAM.
+        // Off macOS: cap = min(SP1's 24 GiB default, admissible budget): no term for `/dev/shm`,
+        // whose size no longer bounds what SP1's executor can share, so it is the same on any host of
+        // that RAM.
         for t in [8u64, 16, 24, 28, 36, 64, 256] {
             let total = t * 1024 * 1024 * 1024;
-            let cap = sp1_measure_cap_bytes(total);
+            let cap = sp1_measure_cap_for(total, false, None);
             assert!(cap > 0, "cap must be positive at {t} GiB");
             assert_eq!(
                 cap,
                 SP1_DEFAULT_MEMORY_LIMIT_BYTES.min(max_admissible_budget(total)),
                 "at {t} GiB"
+            );
+        }
+    }
+
+    /// ZS13 (F1): on a Mac the cap is 4 GiB on every Mac the SP1 port runs on (24 GB and up),
+    /// whatever the RAM, and never above the budget's figure on a smaller one.
+    #[test]
+    fn sp1_measure_cap_is_4_gib_on_every_mac() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(SP1_METAL_MEASURE_CAP_BYTES, 4 * GIB);
+        for t in [24u64, 32, 36, 48, 64, 96, 128, 192, 256, 512] {
+            assert_eq!(
+                sp1_measure_cap_for(t * GIB, true, None),
+                4 * GIB,
+                "at {t} GiB"
+            );
+        }
+        for t in [8u64, 16, 18] {
+            let total = t * GIB;
+            assert_eq!(
+                sp1_measure_cap_for(total, true, None),
+                (4 * GIB).min(max_admissible_budget(total)),
+                "at {t} GiB"
+            );
+        }
+    }
+
+    /// The operator's `ZKMINER_SP1_MEASURE_PEAK_BYTES` can only LOWER the cap, on a Mac (owner
+    /// decision 1: never above 4 GiB) and elsewhere; zero or garbage is ignored.
+    #[test]
+    fn the_operator_can_only_lower_the_sp1_measure_cap() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let total = 36 * GIB;
+        let two = (2 * GIB).to_string();
+        let eight = (8 * GIB).to_string();
+        let thirty = (30 * GIB).to_string();
+        assert_eq!(sp1_measure_cap_for(total, true, Some(&two)), 2 * GIB);
+        assert_eq!(sp1_measure_cap_for(total, true, Some(&eight)), 4 * GIB);
+        assert_eq!(sp1_measure_cap_for(total, true, Some(" 0 ")), 4 * GIB);
+        assert_eq!(sp1_measure_cap_for(total, true, Some("lots")), 4 * GIB);
+        let linux = SP1_DEFAULT_MEMORY_LIMIT_BYTES.min(max_admissible_budget(total));
+        assert_eq!(sp1_measure_cap_for(total, false, Some(&eight)), 8 * GIB);
+        assert_eq!(sp1_measure_cap_for(total, false, Some(&thirty)), linux);
+        assert_eq!(sp1_measure_cap_for(total, false, None), linux);
+    }
+
+    /// The public cap is the pure rule of THIS platform: 4 GiB at most on macOS, unchanged elsewhere.
+    #[test]
+    fn the_platform_cap_follows_its_own_rule() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        if std::env::var_os("ZKMINER_SP1_MEASURE_PEAK_BYTES").is_some() {
+            return; // an operator setting would lower it; the pure rule is tested above
+        }
+        for t in [24u64, 36, 64] {
+            let total = t * GIB;
+            let cap = sp1_measure_cap_bytes(total);
+            if cfg!(target_os = "macos") {
+                assert_eq!(cap, 4 * GIB, "at {t} GiB");
+            } else {
+                assert_eq!(cap, sp1_measure_cap_for(total, false, None), "at {t} GiB");
+            }
+            assert_eq!(sp1_measure_charge_bytes(total, true), cap);
+            let cold = sp1_measure_charge_bytes(total, false);
+            if cfg!(target_os = "macos") {
+                assert_eq!(cold, cap + crate::sp1_metal_sizing::CPU_PROVER_BYTES);
+            } else {
+                assert_eq!(cold, cap, "off macOS the charge is the cap alone");
+            }
+        }
+    }
+
+    /// ZS13 (F1): the charge is the cap, plus the CPU prover (7.25 GiB) on a Mac whose measure
+    /// worker has not built it yet; off macOS always the cap (unchanged).
+    #[test]
+    fn the_sp1_measure_charge_adds_the_cpu_prover_only_on_a_cold_mac_worker() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let cpu = crate::sp1_metal_sizing::CPU_PROVER_BYTES;
+        assert_eq!(cpu, 29 * GIB / 4);
+        assert_eq!(sp1_measure_charge_for(4 * GIB, true, true), 4 * GIB);
+        assert_eq!(sp1_measure_charge_for(4 * GIB, true, false), 4 * GIB + cpu);
+        // 4 + 7.25 = 11.25 GiB cold, 4 warm (the figures the claim-sim log names).
+        assert_eq!(sp1_measure_charge_for(4 * GIB, true, false), 45 * GIB / 4);
+        for set_up in [true, false] {
+            assert_eq!(sp1_measure_charge_for(24 * GIB, false, set_up), 24 * GIB);
+        }
+        assert_eq!(sp1_measure_charge_for(u64::MAX, true, false), u64::MAX);
+    }
+
+    /// ZS13b (owner option (c)): a guest's pages live in the `sp1-gpu-server` during its proof's core
+    /// phase, on top of what the trace takes there, and an SP1 proof on a Mac is charged the guest
+    /// on top of ZS3's table figure (`sp1_proof_guest_bytes`: the measurement, else the 4 GiB cap).
+    /// So "the server group's peak with the guest is within the proof's charge" holds by
+    /// construction for every guest up to the cap, measured or not, as long as the guest-free peak
+    /// is within the table figure: checked here with the heaviest trace measured at 2^28
+    /// (ecdsa-verify, 21.21 GiB, which left only 0.79 GiB of room under the old charge: ZS13 fix
+    /// round 1) and with zkop-mix on the 24 GB tier, through the charge's own rule
+    /// (`dispatcher::sp1_charge_with_guest`, never clamped since fix round 2). A 24 GB Mac admits
+    /// only guests of up to 1.75 GiB (the committed term: 19.25 + guest + 3 <= 24 GiB), and so does
+    /// the SP1 worker (`dispatcher::sp1_proof_charge_tests::the_dispatcher_admits_only_what_the_worker_starts`).
+    /// A change in the table, the cap or the measured peaks (the SP1 fork's BASELINES / PLAN
+    /// errata, SP1-ZS13.md, SP1-ZS13b.md) has to pass it again.
+    ///
+    /// That condition is a measured one, not a proof: the guest-free peaks below come from guests of
+    /// at most about 50 MiB. A guest that really uses close to 4 GiB also writes a larger memory
+    /// trace, which no run has measured; heavy traces on the 24 GB tier are not measured either
+    /// (zkop-mix only); SP1-ZS13b.md's owner steps cover both. Nor does it cover the 2^27 fallback
+    /// on a 36 GB Mac, whose Groth16 phase can pass 2^27's 28 GiB-budget figure whatever the guest
+    /// (see [`SP1_METAL_MEASURE_CAP_BYTES`]).
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_mac_measure_cap_room_under_the_proof_charge() {
+        use crate::sp1_metal_adapt::Level;
+        use crate::sp1_metal_sizing::{Setting, GIB};
+        let hundredths = |b: u64| (b as f64 / GIB as f64 * 100.0).round() as u64;
+        // The server group's `phys_footprint` max over a compressed proof at 2^28 with the allocator
+        // arena (the default on 32 GB+ Macs, fork E-W6b-9), rounded up to a hundredth of a GiB:
+        // zkop-mix(3202) 16.05 GiB (fork PLAN E-W6b-3); ecdsa-verify 21.21 GiB ("lifetime max", ZS13
+        // bench-both-1/2 and the review's bench1 on the zkminer/metal server acde45312), the
+        // heaviest trace measured.
+        const ZKOP_MIX_2P28_PEAK: u64 = 1605 * GIB / 100;
+        const ECDSA_2P28_PEAK: u64 = 2121 * GIB / 100;
+        // At a 16 GiB working set (the 24 GB tier, arena off there, E-W6b-10), zkop-mix:
+        // 14.61-15.12 GiB (fork PLAN E-W6b-2, P4; measured on this M5 Max at that budget, not on a
+        // 24 GB Mac). The heavy guests are not measured there.
+        const ZKOP_MIX_24GB_PEAK: u64 = 1512 * GIB / 100;
+        let ws36 = 30_150_672_384; // this M5 Max's recommendedMaxWorkingSetSize
+        let table_2p28 =
+            crate::dispatcher::sp1_metal_floor_bytes(Some(Level::Run(Setting::Pow28)), None, ws36);
+        assert_eq!(table_2p28, 22 * GIB);
+        let table_24gb = crate::dispatcher::sp1_metal_floor_bytes(
+            Some(Level::Run(Setting::Pow27)),
+            None,
+            16 * GIB,
+        );
+        assert_eq!(table_24gb, 77 * GIB / 4);
+        // The guest-free peaks are within the table figures: 0.79 GiB under at 2^28 for the
+        // heaviest trace, 4.13 GiB on the 24 GB tier.
+        assert_eq!(hundredths(table_2p28 - ECDSA_2P28_PEAK), 79);
+        assert_eq!(hundredths(table_2p28 - ZKOP_MIX_2P28_PEAK), 595);
+        assert_eq!(hundredths(table_24gb - ZKOP_MIX_24GB_PEAK), 413);
+        // So any guest up to the cap fits under its charge, whichever trace it has: a measured one
+        // (charged its measurement) and an unmeasured one (charged the cap, whatever it uses up to
+        // it). Before ZS13b a 4 GiB guest with ecdsa-verify's trace overshot the 22.0 GiB charge
+        // by 3.21 GiB, past the 3 GiB host reserve.
+        let cap = SP1_METAL_MEASURE_CAP_BYTES;
+        // The charge as the dispatcher computes it, from the table figure and the guest part.
+        let charged = |table: u64, measured: u64| {
+            crate::dispatcher::sp1_charge_with_guest(
+                table,
+                None,
+                sp1_proof_guest_for(measured, true),
+            )
+            .want
+        };
+        // Whether a 24 GB Mac's committed term (nothing else held) can ever admit `charge`.
+        let admissible_24 = |charge: u64| charge + DEFAULT_HOST_RESERVE_BYTES <= 24 * GIB;
+        for (table, peak, mac_24) in [
+            (table_2p28, ECDSA_2P28_PEAK, false),
+            (table_2p28, ZKOP_MIX_2P28_PEAK, false),
+            (table_24gb, ZKOP_MIX_24GB_PEAK, true),
+        ] {
+            for guest in [32 << 10, 42 << 20, GIB, 7 * GIB / 4, 3 * GIB, cap] {
+                let charge = charged(table, guest);
+                assert!(peak + guest <= charge, "measured guest {guest}");
+                let unmeasured = charged(table, 0);
+                assert!(peak + guest <= unmeasured, "unmeasured guest {guest}");
+                if mac_24 {
+                    // Admitted only up to 1.75 GiB of guest, and never unmeasured.
+                    assert_eq!(admissible_24(charge), guest <= 7 * GIB / 4, "{guest}");
+                    assert!(!admissible_24(unmeasured));
+                }
+            }
+        }
+        assert_eq!(
+            hundredths(charged(table_2p28, 0) - (ECDSA_2P28_PEAK + cap)),
+            79
+        );
+        // On a 24 GB Mac the largest admitted guest leaves 4.13 GiB above zkop-mix's peak with it.
+        assert_eq!(charged(table_24gb, 7 * GIB / 4), 21 * GIB);
+        assert_eq!(
+            hundredths(charged(table_24gb, 7 * GIB / 4) - (ZKOP_MIX_24GB_PEAK + 7 * GIB / 4)),
+            413
+        );
+        // And the cap a 36 GiB Mac actually uses is that figure.
+        assert_eq!(sp1_measure_cap_for(36 * GIB, true, None), cap);
+    }
+
+    /// ZS13b: the guest part of an SP1 proof's charge, per platform: on a Mac the claim-time
+    /// measurement, else the 4 GiB measurement cap (not lowered by the operator's measure cap,
+    /// which bounds measurements only); off macOS nothing (the charge there is unchanged).
+    #[test]
+    fn the_sp1_proof_guest_charge_per_platform() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(sp1_proof_guest_for(32 << 10, true), 32 << 10);
+        assert_eq!(sp1_proof_guest_for(3 * GIB, true), 3 * GIB);
+        assert_eq!(sp1_proof_guest_for(5 * GIB, true), 5 * GIB);
+        assert_eq!(sp1_proof_guest_for(0, true), 4 * GIB);
+        for measured in [0, 32 << 10, 3 * GIB, 5 * GIB] {
+            assert_eq!(sp1_proof_guest_for(measured, false), 0);
+        }
+        // The public one is this platform's rule.
+        for measured in [0, 32 << 10, 3 * GIB] {
+            assert_eq!(
+                sp1_proof_guest_bytes(measured),
+                sp1_proof_guest_for(measured, cfg!(target_os = "macos"))
             );
         }
     }

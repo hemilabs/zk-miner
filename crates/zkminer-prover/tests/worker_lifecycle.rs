@@ -515,6 +515,53 @@ fn a_worker_that_lost_its_server_is_replaced_and_the_next_proof_succeeds() {
     assert_eq!(pool.test_consecutive_failures("mock:generic"), Some(0));
 }
 
+/// ZS2 (SP1 Metal port): a Mac worker that ended itself at its footprint ceiling
+/// (`ZKMINER_WORKER_MAX_FOOTPRINT_BYTES`, exit 137, the status the risc0 Metal worker and now the SP1
+/// worker use, after the SP1 worker ended its `sp1-gpu-server-metal`) is a bounded slot failure: the
+/// dead worker is never sent another request, the slot is not retired by repeats, and the
+/// replacement proves. The same outcome as a cgroup OOM kill on Linux, without reading as a host OOM.
+///
+/// Two rounds, not three: since main's `note_death_mid_proof` (merged in SP1-MAIN1) a third death in
+/// a row with no completed proof sets the card aside for `RETIRE_COOLDOWN`, as for any worker death
+/// mid-proof.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_worker_at_its_footprint_ceiling_is_replaced_and_the_next_proof_succeeds() {
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    let mut env = mock_env("", "prove");
+    env.insert(
+        "MOCK_CRASH_CODE".to_string(),
+        zkminer_prover::metal_sizing::FOOTPRINT_EXIT_CODE.to_string(),
+    );
+    pool.insert_test_worker("mock:generic", "mock", mock_worker_path(), env)
+        .expect("failed to spawn mock worker");
+
+    for round in 0..2 {
+        let e = pool
+            .prove("mock", &[], &[], None, Some(Duration::from_secs(30)), None)
+            .expect_err("this worker exits on every proof");
+        assert!(
+            e.downcast_ref::<zkminer_prover::worker::WorkerDied>()
+                .is_some(),
+            "round {round}: {e:#}"
+        );
+        assert!(
+            e.downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
+                .is_none(),
+            "round {round}: a self-cap is not a host OOM: {e:#}"
+        );
+        assert_eq!(pool.test_has_handle("mock:generic"), Some(false));
+        assert_eq!(pool.test_consecutive_failures("mock:generic"), Some(1));
+    }
+
+    pool.test_set_spawn_env("mock:generic", mock_env("", ""));
+    let output = pool
+        .prove("mock", &[], &[], None, Some(Duration::from_secs(30)), None)
+        .expect("the replacement proves");
+    assert_eq!(output.cycles, 1000);
+    assert_eq!(pool.test_consecutive_failures("mock:generic"), Some(0));
+}
+
 /// What a preempted SP1 measurement staged goes with it. SIGKILL skips the executor's own cleanup, and
 /// the room is about to be given to the proof, so left there the two add up to a full tmpfs and a
 /// SIGBUS.

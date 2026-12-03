@@ -23,6 +23,8 @@ pub async fn run(config_path: Option<&Path>, json: bool, calibrate: bool) -> Res
     // `ZkMinerConfig::load` returns defaults when the file is absent, so a missing
     // config degrades to the default worker search paths rather than failing.
     let config = ZkMinerConfig::load(config_path)?;
+    // SP1 on Metal's kill switch from the config (SP1 Metal port KS1), before any worker is found.
+    zkminer_prover::discovery::set_sp1_metal_config(config.prover.sp1_metal);
     let benchmark_timeout = config.prover.benchmark_timeout();
     // Windows, with Low-integrity workers: the key file, `.env` and the journal unreadable to them.
     #[cfg(windows)]
@@ -60,6 +62,11 @@ pub async fn run(config_path: Option<&Path>, json: bool, calibrate: bool) -> Res
         println!("CPU:    {}", cpu_info);
         println!("Cores:  {}", cores);
         println!("Workers: {}", workers_header(&connected, &not_started));
+        // On a Mac, why SP1 on Metal is on or off (KS1A/KS1B: the M5 Max and RAM default, the
+        // config or the environment).
+        if let Some(why) = zkminer_prover::discovery::sp1_metal_status() {
+            println!("SP1:    {why}");
+        }
         println!();
 
         println!("Running benchmarks...");
@@ -388,6 +395,14 @@ fn print_results(results: &benchmark::BenchmarkSuite) {
             );
         }
         println!("{}", "─".repeat(90));
+        // SP1 Metal port ZS4: an SP1 row on an Apple GPU shows its largest setting's figure.
+        if results
+            .device_benchmarks
+            .iter()
+            .any(benchmark::is_sp1_metal_row)
+        {
+            println!("{}", benchmark::SP1_METAL_MEMORY_NOTE);
+        }
         println!();
     }
 

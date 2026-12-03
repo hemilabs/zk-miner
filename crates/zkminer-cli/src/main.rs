@@ -329,6 +329,11 @@ enum Commands {
         #[command(subcommand)]
         command: ArtifactCommand,
     },
+    /// SP1 on the Apple GPU (macOS): whether this miner proves SP1 jobs there, and why
+    Sp1Metal {
+        #[command(subcommand)]
+        command: Sp1MetalCommand,
+    },
     /// Initialize config file with defaults
     Init {
         /// Overwrite existing config
@@ -357,6 +362,17 @@ enum Commands {
         #[arg(long, value_name = "NAME")]
         key_env_var: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum Sp1MetalCommand {
+    /// Print what `zkminer run` started from this shell with this config would do (after a
+    /// `format=zkminer-sp1-metal-status-v1` line): `state=on|off`,
+    /// `source=env|invalid-env|config|default|platform`, `default=on|off` (this Mac's chip and RAM
+    /// rule alone) and `reason=` (the miner's own line). Reads the environment
+    /// (ZKMINER_SP1_METAL), the config ([prover] sp1_metal) and the chip and RAM only: no network,
+    /// no worker, nothing written.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -1092,6 +1108,9 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
         }
         #[cfg(not(target_os = "linux"))]
         Commands::Artifact { .. } => anyhow::bail!("zkminer artifact publish runs on Linux only"),
+        Commands::Sp1Metal {
+            command: Sp1MetalCommand::Status,
+        } => commands::sp1_metal::status(config_path),
         Commands::Init {
             force,
             network,
@@ -1307,6 +1326,19 @@ mod tests {
         assert!(Cli::try_parse_from(["zkminer", "witness", "binding", "compute", "--word", "uint:1", "--none"]).is_err());
         assert!(Cli::try_parse_from(["zkminer", "witness", "envelope", "encode", "job.toml", "--descriptor-out", "d.json"]).is_ok());
         assert!(Cli::try_parse_from(["zkminer", "witness", "envelope", "decode", "0x00", "--chain-id", "31337"]).is_ok());
+    }
+
+    #[test]
+    fn sp1_metal_status_parses_with_the_global_config_flag() {
+        let cli = Cli::try_parse_from(["zkminer", "-c", "/x.toml", "sp1-metal", "status"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Sp1Metal {
+                command: Sp1MetalCommand::Status
+            }
+        ));
+        assert_eq!(cli.config.as_deref(), Some("/x.toml"));
+        assert!(Cli::try_parse_from(["zkminer", "sp1-metal"]).is_err());
     }
 
     #[test]
