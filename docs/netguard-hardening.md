@@ -76,8 +76,9 @@ they can be, so their tests run on every platform.
    router's ICMP "time exceeded" past the limit, so S3 is judged by distance like any other
    server ("Near-hop rule: positive evidence", below).
 10. **CI.** `.github/workflows/netguard-linux.yml` runs the suite with `ZKMINER_CI_STRICT=1`
-    (`ZKMINER_CI_ALLOW_SKIP=ipv6`, a token a skip reason starts with: GitHub's runners have no
-    IPv6) and clippy `--all-targets -D warnings`, and since review round 4 a `callers` job
+    (`ZKMINER_CI_ALLOW_SKIP=ipv6,time-exceeded`, tokens a skip reason starts with: GitHub's
+    runners have no IPv6, and many get no ICMP time exceeded, so nothing can be shown far there;
+    a `[time-exceeded]` skip needs every probe unanswered) and clippy `--all-targets -D warnings`, and since review round 4 a `callers` job
     (`zkminer-chain`, the broker's library tests); the macOS half is the diff below.
 
 ### PREF64 on Linux

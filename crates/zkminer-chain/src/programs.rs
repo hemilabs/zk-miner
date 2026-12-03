@@ -1388,6 +1388,27 @@ mod fetch_tests {
         if !err.contains("no router past") || !err.contains("silence is not taken as far") {
             return false;
         }
+        // Only silence: every refusal's probes all went unanswered (nearhop's "(N probes: no
+        // answer N, answered beyond the limit 0, other ICMP 0, unreachable 0)"). Other ICMP, an
+        // unreachable or an answer past the limit (a misread time exceeded looks so) fails.
+        let silent = |counts: &str| {
+            let Some((total, rest)) = counts.split_once(" probes: no answer ") else {
+                return false;
+            };
+            let Some((unanswered, rest)) = rest.split_once(',') else {
+                return false;
+            };
+            total.parse::<usize>().is_ok_and(|n| n > 0)
+                && unanswered == total
+                && rest.starts_with(" answered beyond the limit 0, other ICMP 0, unreachable 0)")
+        };
+        if !err
+            .split("silence is not taken as far (")
+            .skip(1)
+            .all(silent)
+        {
+            return false;
+        }
         let strict = std::env::var("ZKMINER_CI_STRICT").ok().as_deref() == Some("1");
         let allowed = std::env::var("ZKMINER_CI_ALLOW_SKIP")
             .unwrap_or_default()
