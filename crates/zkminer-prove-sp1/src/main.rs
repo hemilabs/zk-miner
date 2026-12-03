@@ -3048,7 +3048,7 @@ fn element_threshold_to_apply(
     gpu: zkminer_prover_protocol::types::Sp1Gpu,
     operator_lean: Option<bool>,
 ) -> Option<(u64, Option<bool>)> {
-    let card_cap = zkminer_prover_protocol::types::sp1_card_cap(card_cap_raw);
+    let card_cap = zkminer_prover_protocol::types::sp1_card_cap(card_cap_raw, gpu, total_vram);
     let cap = [sp1_element_threshold_for(scale), card_cap]
         .into_iter()
         .flatten()
@@ -3076,7 +3076,7 @@ fn apply_sp1_element_threshold(scale: f64, available_vram: Option<u64>, total_vr
     // (`SizingCap`).
     let card_cap_raw =
         std::env::var(zkminer_prover_protocol::types::SP1_ELEMENT_THRESHOLD_CAP_ENV).ok();
-    let card_cap = t::sp1_card_cap(card_cap_raw.as_deref());
+    let card_cap = t::sp1_card_cap(card_cap_raw.as_deref(), gpu, total_vram);
     // For the log line only. The configuration itself comes from `sp1_worker_sizing`, the shared
     // function whose inputs the dispatcher reads too when it predicts this worker's configuration.
     let from_host = sp1_element_threshold_for(scale);

@@ -3582,7 +3582,8 @@ impl SizingCap {
         let scale = t::sp1_memory_scale(budget, var(t::SP1_NO_AUTOTUNE_ENV).is_some());
         // The card's recorded cap (`sp1_shard_caps`) bounds it the same way the host's tier does:
         // the worker takes the smallest of them and its free-VRAM configuration.
-        let card_cap = t::sp1_card_cap(var(t::SP1_ELEMENT_THRESHOLD_CAP_ENV).as_deref());
+        let card_cap =
+            t::sp1_card_cap(var(t::SP1_ELEMENT_THRESHOLD_CAP_ENV).as_deref(), gpu, total);
         SizingCap::Host {
             gpu,
             cap: [t::sp1_element_threshold_for_host_scale(scale), card_cap]
