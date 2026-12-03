@@ -52,8 +52,9 @@ cargo test --locked --release -p zkminer-prove-risc0 --features metal --bin zkmi
 # The rest builds no guest: their builds' intermediates (~3.5 GB) can go (disk).
 "$ci/macos-prune-target.sh" --guests "$repo"
 
-echo "== zkminer-prover discovery and dispatcher (without ${MACOS_HOST_TESTS[*]})"
-cargo test --locked --release -p zkminer-prover --lib -- discovery:: dispatcher:: "${host_skips[@]}"
+echo "== zkminer-prover discovery, dispatcher and the tests' RAM override (without ${MACOS_HOST_TESTS[*]})"
+cargo test --locked --release -p zkminer-prover --lib -- discovery:: dispatcher:: \
+  memory::tests::a_tests_ram_is_read_on_its_thread_only "${host_skips[@]}"
 
 echo "== test-metal-tc.sh (the Metal compiler wrapper through risc0-build-kernel)"
 bk=$(cargo metadata --locked --format-version 1 | python3 -I -c 'import json, os, sys

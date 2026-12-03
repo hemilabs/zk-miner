@@ -1414,12 +1414,15 @@ pub fn sp1_tier_below(ran_at: Option<u64>, gpu: Sp1Gpu, total: Option<u64>) -> O
         .find(|threshold| *threshold < ran_at)
 }
 
-/// A card's recorded cap as the worker and the dispatcher apply it: never below the smallest
-/// measured tier, which is all the dispatcher ever records (a hand-edited 0 would hand the server a
-/// shard size nothing has measured).
-pub fn sp1_card_cap(raw: Option<&str>) -> Option<u64> {
+/// A card's recorded cap as the worker and the dispatcher apply it on `gpu`'s card of `total` bytes:
+/// never below the smallest tier measured for that card (`sp1_smallest_measured_config`). A
+/// hand-edited 0 would otherwise hand the server a shard size nothing has measured, and so would the
+/// smallest measured on ANY card: that is 67M, measured only on a 16 GB AMD card under Windows, and
+/// floored there a CUDA or Intel card would run at a size never measured on it.
+pub fn sp1_card_cap(raw: Option<&str>, gpu: Sp1Gpu, total: Option<u64>) -> Option<u64> {
+    let floor = sp1_smallest_measured_config(gpu, total, None, None).threshold;
     raw.and_then(|v| v.trim().parse::<u64>().ok())
-        .map(|cap| cap.max(sp1_smallest_measured_threshold()))
+        .map(|cap| cap.max(floor))
 }
 
 /// SP1's proving rate one tier down, relative to the tier above: 4.6M c/s at 134M against 5.8M at
@@ -3179,10 +3182,32 @@ mod tests {
         );
         assert!(b70(134_217_728) < f && b70(134_217_728) > f * f);
         assert_eq!(super::sp1_rate_factor_for_cap(134_217_728, Cuda, None), f);
-        // A recorded cap is never below the smallest measured threshold, and garbage is no cap.
-        assert_eq!(super::sp1_card_cap(Some("0")), Some(67_108_864));
-        assert_eq!(super::sp1_card_cap(Some("268435456")), Some(268_435_456));
-        assert_eq!(super::sp1_card_cap(Some("x")), None);
+        // A recorded cap is never below the smallest threshold measured for its card (67M only on a
+        // 16 GB AMD card under Windows, 134M on every other), and garbage is no cap.
+        let rtx4070 = Some(12_282 * super::MIB);
+        assert_eq!(
+            super::sp1_card_cap(Some("0"), Cuda, rtx4070),
+            Some(134_217_728)
+        );
+        assert_eq!(
+            super::sp1_card_cap(Some("1000"), Intel, ARC_B70),
+            Some(134_217_728)
+        );
+        assert_eq!(
+            super::sp1_card_cap(Some("0"), Cuda, None),
+            Some(134_217_728)
+        );
+        let xt = super::sp1_card_cap(Some("0"), Rocm, RX9070XT);
+        if cfg!(windows) {
+            assert_eq!(xt, Some(67_108_864));
+        } else {
+            assert_eq!(xt, Some(134_217_728));
+        }
+        assert_eq!(
+            super::sp1_card_cap(Some("268435456"), Cuda, rtx4070),
+            Some(268_435_456)
+        );
+        assert_eq!(super::sp1_card_cap(Some("x"), Cuda, rtx4070), None);
         assert!(super::is_gpu_oom("Proving failed: out of GPU memory"));
     }
 

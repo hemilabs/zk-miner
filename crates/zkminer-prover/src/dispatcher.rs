@@ -3582,7 +3582,8 @@ impl SizingCap {
         let scale = t::sp1_memory_scale(budget, var(t::SP1_NO_AUTOTUNE_ENV).is_some());
         // The card's recorded cap (`sp1_shard_caps`) bounds it the same way the host's tier does:
         // the worker takes the smallest of them and its free-VRAM configuration.
-        let card_cap = t::sp1_card_cap(var(t::SP1_ELEMENT_THRESHOLD_CAP_ENV).as_deref());
+        let card_cap =
+            t::sp1_card_cap(var(t::SP1_ELEMENT_THRESHOLD_CAP_ENV).as_deref(), gpu, total);
         SizingCap::Host {
             gpu,
             cap: [t::sp1_element_threshold_for_host_scale(scale), card_cap]
@@ -23264,10 +23265,49 @@ mod tests {
             crate::memory::mem_total_bytes().and_then(metal_vram_budget_bytes)
         );
         assert_eq!(gpu_vram_bytes("metal", None, Some("apple-gpu0")), None);
+        // From the host's RAM, at each size whatever this host has (an 8 GiB host: none).
+        for (ram, want) in [
+            (8 * gib, None),
+            (14 * gib, Some(6 * gib)),
+            (36 * gib, Some(28 * gib)),
+        ] {
+            crate::memory::with_mem_total(ram, || {
+                assert_eq!(
+                    gpu_vram_bytes("metal", Some(0), Some("apple-gpu0")),
+                    want,
+                    "{ram}"
+                );
+            });
+        }
     }
 
     #[test]
     fn gpu_env_metal() {
+        // The unified-memory budget at each size whatever this host has: RAM less 8 GiB, none on
+        // an 8 GiB host (which the worker reads as "unknown").
+        const GIB: u64 = 1 << 30;
+        for (ram, want) in [
+            (8 * GIB, None),
+            (14 * GIB, Some(6 * GIB)),
+            (36 * GIB, Some(28 * GIB)),
+        ] {
+            crate::memory::with_mem_total(ram, || {
+                let env = WorkerPool::gpu_env("risc0", "metal", Some("apple-gpu0"), Some(0));
+                let want = want.map(|b: u64| b.to_string());
+                assert_eq!(
+                    env.get(zkminer_prover_protocol::types::CUDA_VRAM_BYTES_ENV),
+                    want.as_ref(),
+                    "{ram}"
+                );
+                // An operator's opt-in to the R2 po2 table can add the allocator switch on a
+                // small budget; only the budget variable is this test's.
+                let others = env
+                    .keys()
+                    .filter(|k| k.as_str() != crate::metal_sizing::MALLOC_LARGE_CACHE_ENV)
+                    .count();
+                assert_eq!(others, usize::from(want.is_some()), "{ram}: {env:?}");
+            });
+        }
         let env = WorkerPool::gpu_env("risc0", "metal", Some("apple-gpu0"), Some(0));
         // No device pin of any vendor: there is one GPU and Metal has no visibility variable.
         for k in env.keys() {
@@ -27038,6 +27078,22 @@ mod sp1_metal_coexist_tests {
         write(Level::Run(Setting::Pow28));
         run(&pool, key);
         assert!(path.exists(), "2^28 is kept");
+        // 2^27 is cleared where 2^28 fits this Mac's table: a working set of 24 GiB or more and
+        // 22 + 3 GiB of RAM (36 and 64 GiB; not 14 or 24), at each size whatever this host has.
+        for ram in RAM_SIZES {
+            crate::memory::with_mem_total(ram, || {
+                let mac = MacSizing::of(ram);
+                let fits = mac.ws >= 24 * GIB && 88 * Q + 3 * GIB <= ram;
+                if mac.clean {
+                    assert_eq!(fits, ram >= 36 * GIB, "{} GiB", ram / GIB);
+                }
+                let sized = pool_sized_by_ram(&[key, "risc0:metal:0"]);
+                assert_eq!(sized.sp1_metal_2p28_fits(key), fits, "{} GiB", ram / GIB);
+                write(Level::Run(Setting::Pow27));
+                run(&sized, key);
+                assert_eq!(!path.exists(), fits, "{} GiB", ram / GIB);
+            });
+        }
         write(Level::Run(Setting::Pow27));
         run(&pool, key);
         assert_eq!(!path.exists(), pool.sp1_metal_2p28_fits(key));
@@ -27105,32 +27161,136 @@ mod sp1_metal_coexist_tests {
         }
     }
 
+    /// The RAM sizes the Mac memory tests below check on any host (`memory::with_mem_total`): the
+    /// 14 GiB macOS CI runner (where RAM less the reserve caps every table figure), a 24 GB Mac
+    /// (caps 2^28's only; a 16 GiB working set, no 2^28) and 36 and 64 GB Macs (nothing capped).
+    const RAM_SIZES: [u64; 4] = [14 * GIB, 24 * GIB, 36 * GIB, 64 * GIB];
+
+    /// `pool_with`, its slots' GPU figure set from the RAM as discovery sets it on a real Mac of
+    /// that size (`gpu_vram_bytes`: `hw.memsize` less 8 GiB, `metal_vram_budget_bytes`). Call it
+    /// inside `memory::with_mem_total`.
+    fn pool_sized_by_ram(keys: &[&str]) -> WorkerPool {
+        let mut pool = pool_with(keys);
+        for entry in pool.workers.values_mut() {
+            entry.vram_bytes = gpu_vram_bytes("metal", Some(0), None);
+        }
+        pool
+    }
+
+    /// What an SP1 charge on a Mac with `ram` of RAM is made of, worked out here from ZS3's table
+    /// rather than by the code under test. The working set and forced setting follow this
+    /// process's budget variables, as the dispatcher's do (`sp1_metal_floor_inputs`).
+    struct MacSizing {
+        /// No budget variable lowers the working set and no setting is forced.
+        clean: bool,
+        ws: u64,
+        forced: Option<Setting>,
+        /// RAM less the 3 GiB reserve (`within_ram`).
+        cap: u64,
+        /// SP1's unmeasured default there: 18 GiB within `max_admissible_budget`.
+        default: u64,
+    }
+
+    impl MacSizing {
+        fn of(ram: u64) -> MacSizing {
+            use crate::sp1_metal_sizing as sizing;
+            let [primary, alias] = sizing::MAX_WORKING_SET_ENVS.map(|v| std::env::var(v).ok());
+            let ws =
+                sizing::working_set_budget(ram - 8 * GIB, primary.as_deref(), alias.as_deref());
+            let forced =
+                Setting::from_operator(std::env::var(sizing::TIER_SETTINGS_ENV).ok().as_deref())
+                    .ok()
+                    .flatten();
+            let admissible = (ram / 4 * 3 - 3 * GIB).min(ram - 6 * GIB).max(2 * GIB);
+            let clean = ws == ram - 8 * GIB && forced.is_none();
+            let sizing = MacSizing {
+                clean,
+                ws,
+                forced,
+                cap: ram - 3 * GIB,
+                default: (18 * GIB).min(admissible),
+            };
+            // Without budget variables, the figures by hand: (working set, 2^28's figure, 2^27's,
+            // the default).
+            if clean {
+                let by_hand = match ram / GIB {
+                    14 => (6 * GIB, 44 * Q, 44 * Q, 30 * Q),
+                    24 => (16 * GIB, 84 * Q, 77 * Q, 60 * Q),
+                    36 => (28 * GIB, 88 * Q, 82 * Q, 72 * Q),
+                    64 => (56 * GIB, 88 * Q, 82 * Q, 72 * Q),
+                    other => panic!("no figures by hand for {other} GiB"),
+                };
+                let computed = (
+                    ws,
+                    sizing.figure(Setting::Pow28),
+                    sizing.figure(Setting::Pow27),
+                    sizing.default,
+                );
+                assert_eq!(computed, by_hand, "{} GiB", ram / GIB);
+            }
+            sizing
+        }
+
+        /// The charged figure of `setting`: ZS3's table figure (server group and worker: 22 GiB at
+        /// 2^28; at 2^27 20.5 GiB above a 16 GiB working set, 19.25 GiB at or below), at most RAM
+        /// less the reserve, at least the default.
+        fn figure(&self, setting: Setting) -> u64 {
+            let table = match setting {
+                Setting::Pow28 => 88 * Q,
+                Setting::Pow27 if self.ws <= 16 * GIB => 77 * Q,
+                Setting::Pow27 => 82 * Q,
+            };
+            table.min(self.cap).max(self.default)
+        }
+    }
+
     /// An SP1 slot on the Apple GPU raises SP1's charge to the floor; without one, or for another
     /// backend, nothing changes; a test's pin below the benchmark path's lowest figure is kept.
+    /// At every size of `RAM_SIZES`, on any host: with no record the floor is 2^27's figure, capped
+    /// at RAM less the reserve on the 14 GiB runner (11 GiB) and 19.25 GiB (24 GB Mac) or 20.5 GiB
+    /// (36, 64 GB) otherwise. Its own slot (`metal-5`), so no other test's record is read.
     #[test]
     fn the_sp1_charge_on_a_mac_is_at_least_the_floor() {
-        let total = crate::memory::mem_total_bytes().unwrap();
-        let default = crate::memory::admissible_unmeasured_peak_for("sp1", total);
-        let none = pool_with(&["risc0:metal:0"]);
-        assert_eq!(none.expected_host_peak("sp1"), default);
-        let pool = pool_with(&["risc0:metal:0", "sp1:metal:0"]);
-        let floor = pool.sp1_metal_host_floor().expect("an SP1 Metal slot");
-        // At least the smallest table figure (2^27 at a 16 GiB budget or below: gpu-run --light
-        // exports a 2 GiB one), unless the RAM caps it.
-        assert!(floor >= 77 * Q || floor == total - crate::memory::DEFAULT_HOST_RESERVE_BYTES);
-        assert_eq!(pool.expected_host_peak("sp1"), default.max(floor));
-        assert_eq!(
-            pool.expected_host_peak("risc0"),
-            none.expected_host_peak("risc0")
-        );
-        // A measured budget above the floor stands; one below it is raised.
-        pool.test_set_expected_host_peak("sp1", floor + GIB);
-        assert_eq!(pool.expected_host_peak("sp1"), floor + GIB);
-        pool.test_set_expected_host_peak("sp1", default);
-        assert_eq!(pool.expected_host_peak("sp1"), default.max(floor));
-        // A test's pin (below anything the benchmark path stores) is kept.
-        pool.test_set_expected_host_peak("sp1", 64 << 20);
-        assert_eq!(pool.expected_host_peak("sp1"), 64 << 20);
+        let key = "sp1:metal:5";
+        let _ = std::fs::remove_file(WorkerPool::sp1_metal_state_file(key).unwrap());
+        for ram in RAM_SIZES {
+            crate::memory::with_mem_total(ram, || {
+                let at = format!("{} GiB", ram / GIB);
+                let mac = MacSizing::of(ram);
+                let default = crate::memory::admissible_unmeasured_peak_for("sp1", ram);
+                assert_eq!(default, mac.default, "{at}");
+                let none = pool_sized_by_ram(&["risc0:metal:0"]);
+                assert_eq!(none.expected_host_peak("sp1"), default, "{at}");
+                let pool = pool_sized_by_ram(&["risc0:metal:0", key]);
+                let (level, _, ws) = pool.sp1_metal_floor_inputs().expect("an SP1 Metal slot");
+                assert_eq!((level, ws), (None, mac.ws), "{at}");
+                let floor = pool.sp1_metal_host_floor().expect("an SP1 Metal slot");
+                assert_eq!(
+                    floor,
+                    sp1_metal_floor_bytes(None, mac.forced, mac.ws).min(mac.cap),
+                    "{at}"
+                );
+                assert_eq!(
+                    floor.max(default),
+                    mac.figure(mac.forced.unwrap_or(Setting::Pow27)),
+                    "{at}"
+                );
+                assert_eq!(pool.expected_host_peak("sp1"), default.max(floor), "{at}");
+                assert_eq!(
+                    pool.expected_host_peak("risc0"),
+                    none.expected_host_peak("risc0"),
+                    "{at}"
+                );
+                // A measured budget above the floor stands; one below it is raised.
+                pool.test_set_expected_host_peak("sp1", floor + GIB);
+                assert_eq!(pool.expected_host_peak("sp1"), floor + GIB, "{at}");
+                pool.test_set_expected_host_peak("sp1", default);
+                assert_eq!(pool.expected_host_peak("sp1"), default.max(floor), "{at}");
+                // A test's pin (below anything the benchmark path stores) is kept.
+                pool.test_set_expected_host_peak("sp1", 64 << 20);
+                assert_eq!(pool.expected_host_peak("sp1"), 64 << 20, "{at}");
+            });
+        }
     }
 
     /// Idle workers are recycled for a paused SP1 only when that ends the pause, fewest first.
@@ -27204,36 +27364,42 @@ mod sp1_metal_coexist_tests {
     /// test figure below the default is kept; without an SP1 slot nothing changes.
     #[test]
     fn risc0_beside_sp1_is_charged_its_high_water_mark() {
+        // At each size whatever this host has: RISC Zero's 6 GiB default, the cap RAM less the
+        // reserve (11 GiB on the 14 GiB runner, above a 10 GiB high-water mark there too).
+        for ram in RAM_SIZES {
+            crate::memory::with_mem_total(ram, || {
+                let at = format!("{} GiB", ram / GIB);
+                let pool = pool_with(&["risc0:metal:0", "sp1:metal:0"]);
+                let default = pool.expected_host_peak("risc0");
+                assert_eq!(default, 6 * GIB, "{at}");
+                assert!(pool.risc0_metal_observed_floor().is_none(), "{at}");
+                pool.risc0_metal_high_water
+                    .store(default + 4 * GIB, Ordering::Release);
+                assert_eq!(pool.expected_host_peak("risc0"), default + 4 * GIB, "{at}");
+                pool.risc0_metal_high_water
+                    .store(default / 2, Ordering::Release);
+                assert_eq!(pool.expected_host_peak("risc0"), default, "{at}");
+                pool.risc0_metal_high_water
+                    .store(u64::MAX, Ordering::Release);
+                assert_eq!(pool.expected_host_peak("risc0"), ram - 3 * GIB, "{at}");
+                // A test's pinned figure below the default is kept.
+                pool.risc0_metal_high_water
+                    .store(default + 4 * GIB, Ordering::Release);
+                pool.expected_peaks
+                    .lock()
+                    .unwrap()
+                    .insert("risc0".into(), 64 << 20);
+                assert_eq!(pool.expected_host_peak("risc0"), 64 << 20, "{at}");
+                // No SP1 slot on the Apple GPU: the figure as before.
+                let alone = pool_with(&["risc0:metal:0"]);
+                alone
+                    .risc0_metal_high_water
+                    .store(default + 4 * GIB, Ordering::Release);
+                assert_eq!(alone.expected_host_peak("risc0"), default, "{at}");
+            });
+        }
         let pool = pool_with(&["risc0:metal:0", "sp1:metal:0"]);
-        let default = pool.expected_host_peak("risc0");
-        assert!(pool.risc0_metal_observed_floor().is_none());
-        pool.risc0_metal_high_water
-            .store(default + 4 * GIB, Ordering::Release);
-        assert_eq!(pool.expected_host_peak("risc0"), default + 4 * GIB);
-        pool.risc0_metal_high_water
-            .store(default / 2, Ordering::Release);
-        assert_eq!(pool.expected_host_peak("risc0"), default);
-        let total = crate::memory::mem_total_bytes().unwrap();
-        pool.risc0_metal_high_water
-            .store(u64::MAX, Ordering::Release);
-        assert_eq!(
-            pool.expected_host_peak("risc0"),
-            default.max(total - crate::memory::DEFAULT_HOST_RESERVE_BYTES)
-        );
-        // A test's pinned figure below the default is kept.
-        pool.risc0_metal_high_water
-            .store(default + 4 * GIB, Ordering::Release);
-        pool.expected_peaks
-            .lock()
-            .unwrap()
-            .insert("risc0".into(), 64 << 20);
-        assert_eq!(pool.expected_host_peak("risc0"), 64 << 20);
-        // No SP1 slot on the Apple GPU: the figure as before.
         let alone = pool_with(&["risc0:metal:0"]);
-        alone
-            .risc0_metal_high_water
-            .store(default + 4 * GIB, Ordering::Release);
-        assert_eq!(alone.expected_host_peak("risc0"), default);
         // Only a RISC Zero Metal slot's proof records it, and only beside SP1.
         assert!(pool.risc0_metal_peak_note("risc0:metal:0").is_some());
         assert!(pool.risc0_metal_peak_note("sp1:metal:0").is_none());
@@ -27336,12 +27502,20 @@ mod sp1_metal_coexist_tests {
     /// at 2^28 (chosen, not forced) also at 2^27, which the worker falls back to; a test's pinned
     /// figure is kept as it is. Both prove-path figures (`host_want`, `host_want_2p27`) follow it.
     /// Its own slot (`metal-6`), and a live child as the record's writer.
+    ///
+    /// The charges at every size of `RAM_SIZES`, on any host (without budget variables; guest on
+    /// top of each):
+    ///
+    /// | RAM | 2^28 level | its fallback (2^27) | no record |
+    /// |---|---|---|---|
+    /// | 14 GiB | 11 GiB (RAM less the reserve) | none (2^27's is capped to the same) | 11 GiB, none |
+    /// | 24 GiB | 21 GiB (RAM less the reserve) | 19.25 GiB | 19.25 GiB, none (no 2^28 at 16 GiB) |
+    /// | 36, 64 GiB | 22 GiB | 20.5 GiB | 22 GiB, falling back to 20.5 GiB |
     #[test]
     fn an_sp1_proof_on_a_mac_is_charged_its_guest() {
         use crate::sp1_metal_adapt::Record;
         use std::os::unix::process::CommandExt;
         let key = "sp1:metal:6";
-        let pool = pool_with(&[key]);
         let path = WorkerPool::sp1_metal_state_file(key).unwrap();
         let mut child = std::process::Command::new("sleep")
             .arg("60")
@@ -27362,68 +27536,105 @@ mod sp1_metal_coexist_tests {
             };
             std::fs::write(&path, r.to_line()).unwrap();
         };
-        let forced = std::env::var_os(crate::sp1_metal_sizing::TIER_SETTINGS_ENV).is_some();
         let cap = crate::memory::SP1_METAL_MEASURE_CAP_BYTES;
-        write(Level::Run(Setting::Pow28));
-        let table = pool.expected_host_peak("sp1");
-        assert!(table >= 82 * Q, "{table}");
-        // No measurement: the 4 GiB cap on top.
-        let unmeasured = pool.sp1_proof_charge(0);
-        assert_eq!(unmeasured.guest, cap);
-        assert_eq!(unmeasured.want, table + cap);
-        // A measurement (the claim sim's fibonacci: 32 KiB): that on top.
-        let measured = pool.sp1_proof_charge(32 << 10);
-        assert_eq!(measured.guest, 32 << 10);
-        assert_eq!(measured.want, table + (32 << 10));
-        if !forced {
-            // 2^27's table figure is below 2^28's at every working set (19.25 or 20.5 GiB vs 22).
-            let at_2p27 = measured
-                .at_2p27
-                .expect("2^28 chosen: may fall back to 2^27");
-            assert!(at_2p27 < measured.want);
-            assert_eq!(at_2p27 - (32 << 10), unmeasured.at_2p27.unwrap() - cap);
-            assert!(at_2p27 - (32 << 10) >= 77 * Q);
+        let fib = 32 << 10; // the claim sim's fibonacci measurement
+        for ram in RAM_SIZES {
+            crate::memory::with_mem_total(ram, || {
+                let at = format!("{} GiB", ram / GIB);
+                let mac = MacSizing::of(ram);
+                let pool = pool_sized_by_ram(&[key]);
+                // The pool sizes from this RAM: the working set is RAM less 8 GiB (or the budget).
+                write(Level::Run(Setting::Pow28));
+                let (level, forced, ws) = pool.sp1_metal_floor_inputs().unwrap();
+                assert_eq!(
+                    (level, forced, ws),
+                    (Some(Level::Run(Setting::Pow28)), mac.forced, mac.ws),
+                    "{at}"
+                );
+                // At 2^28: its figure (or the forced setting's), RAM less the reserve where that is
+                // smaller (the 14 GiB runner, a 24 GB Mac).
+                let table = pool.expected_host_peak("sp1");
+                assert_eq!(
+                    table,
+                    mac.figure(mac.forced.unwrap_or(Setting::Pow28)),
+                    "{at}"
+                );
+                if mac.forced.is_none() {
+                    if 88 * Q <= mac.cap {
+                        assert_eq!(table, 88 * Q, "{at}: 2^28's figure, uncapped");
+                    } else {
+                        assert_eq!(table, mac.cap, "{at}: RAM less the reserve");
+                    }
+                }
+                // No measurement: the 4 GiB cap on top.
+                let unmeasured = pool.sp1_proof_charge(0);
+                assert_eq!(unmeasured.guest, cap, "{at}");
+                assert_eq!(unmeasured.want, table + cap, "{at}");
+                // A measurement: that on top.
+                let measured = pool.sp1_proof_charge(fib);
+                assert_eq!(measured.guest, fib, "{at}");
+                assert_eq!(measured.want, table + fib, "{at}");
+                // Chosen 2^28 falls back to 2^27's figure where that is smaller: everywhere 2^27's
+                // is not capped to 2^28's (not on the 14 GiB runner, where both are 11 GiB).
+                let fallback = mac
+                    .forced
+                    .is_none()
+                    .then(|| mac.figure(Setting::Pow27))
+                    .filter(|&f| f < table);
+                assert_eq!(measured.at_2p27, fallback.map(|f| f + fib), "{at}");
+                assert_eq!(unmeasured.at_2p27, fallback.map(|f| f + cap), "{at}");
+                if let Some(at_2p27) = measured.at_2p27 {
+                    assert!(at_2p27 < measured.want, "{at}");
+                    assert!(at_2p27 - fib >= 77 * Q, "{at}: {at_2p27}");
+                }
+                // The prove path charges the same (no live worker here, so no execute spike).
+                assert_eq!(pool.host_want(key, None, fib), measured.want, "{at}");
+                assert_eq!(pool.host_want(key, None, 0), unmeasured.want, "{at}");
+                assert_eq!(pool.host_want_2p27(key, fib), measured.at_2p27, "{at}");
+                assert_eq!(pool.host_want_2p27(key, 0), unmeasured.at_2p27, "{at}");
+                assert_eq!(pool.host_want_2p27("risc0:metal:0", fib), None, "{at}");
+                // At 2^27 (or paused) the level is 2^27's already: nothing to fall back to.
+                for level in [Level::Run(Setting::Pow27), Level::Paused] {
+                    write(level);
+                    let figure = mac.figure(mac.forced.unwrap_or(Setting::Pow27));
+                    assert_eq!(pool.expected_host_peak("sp1"), figure, "{at} {level:?}");
+                    let c = pool.sp1_proof_charge(fib);
+                    assert_eq!(c.at_2p27, None, "{at} {level:?}");
+                    assert_eq!(c.want, figure + fib, "{at} {level:?}");
+                    assert_eq!(pool.host_want(key, None, fib), c.want, "{at} {level:?}");
+                    assert_eq!(pool.host_want_2p27(key, fib), None, "{at} {level:?}");
+                }
+                // Fix round 2: no live record. A worker without one may start 2^28, so where the
+                // working set allows 2^28 (36, 64 GiB) the proof is charged 2^28's figure first,
+                // with 2^27's (what the backend-wide gate charges, `expected_host_peak`) as the
+                // fallback; elsewhere 2^27's alone. The prove path agrees.
+                let _ = std::fs::remove_file(&path);
+                assert_eq!(pool.sp1_metal_floor_inputs().unwrap().0, None, "{at}");
+                let gate = mac.figure(mac.forced.unwrap_or(Setting::Pow27));
+                assert_eq!(pool.expected_host_peak("sp1"), gate, "{at}");
+                let may_start_2p28 = mac.forced.is_none()
+                    && mac.ws >= crate::sp1_metal_sizing::WORKING_SET_2P28_MIN_BYTES;
+                if mac.clean {
+                    assert_eq!(may_start_2p28, ram >= 32 * GIB, "{at}");
+                }
+                let c = pool.sp1_proof_charge(fib);
+                assert_eq!(c.guest, fib, "{at}");
+                if may_start_2p28 {
+                    assert_eq!(c.want, mac.figure(Setting::Pow28) + fib, "{at}");
+                    assert_eq!(
+                        c.at_2p27,
+                        Some(gate + fib),
+                        "{at}: 2^27's figure is the fallback"
+                    );
+                } else {
+                    assert_eq!(c.want, gate + fib, "{at}");
+                    assert_eq!(c.at_2p27, None, "{at}");
+                }
+                assert_eq!(pool.host_want(key, None, fib), c.want, "{at}");
+                assert_eq!(pool.host_want_2p27(key, fib), c.at_2p27, "{at}");
+            });
         }
-        // The prove path charges the same (no live worker here, so no execute spike).
-        assert_eq!(pool.host_want(key, None, 32 << 10), measured.want);
-        assert_eq!(pool.host_want(key, None, 0), unmeasured.want);
-        assert_eq!(pool.host_want_2p27(key, 32 << 10), measured.at_2p27);
-        assert_eq!(pool.host_want_2p27("risc0:metal:0", 32 << 10), None);
-        // At 2^27 (or paused) the level is 2^27's already: nothing to fall back to.
-        for level in [Level::Run(Setting::Pow27), Level::Paused] {
-            write(level);
-            let c = pool.sp1_proof_charge(32 << 10);
-            assert_eq!(c.at_2p27, None, "{level:?}");
-            assert_eq!(c.want, pool.expected_host_peak("sp1") + (32 << 10));
-        }
-        // Fix round 2: no live record. A worker without one may start 2^28, so where the working
-        // set allows 2^28 the proof is charged 2^28's figure first, with 2^27's (what the
-        // backend-wide gate charges, `expected_host_peak`) as the fallback; the prove path agrees.
-        let _ = std::fs::remove_file(&path);
-        let (level, forced_setting, ws) = pool.sp1_metal_floor_inputs().unwrap();
-        assert_eq!(level, None);
-        let c = pool.sp1_proof_charge(32 << 10);
-        assert_eq!(c.guest, 32 << 10);
-        if forced_setting.is_none() && ws >= crate::sp1_metal_sizing::WORKING_SET_2P28_MIN_BYTES {
-            let at_2p28 = pool
-                .sp1_metal_figure_at(WorkerPool::within_ram(sp1_metal_floor_bytes(
-                    Some(Level::Run(Setting::Pow28)),
-                    None,
-                    ws,
-                )))
-                .unwrap();
-            assert_eq!(c.want, at_2p28 + (32 << 10));
-            assert_eq!(
-                c.at_2p27,
-                Some(pool.expected_host_peak("sp1") + (32 << 10)),
-                "2^27's figure is the fallback"
-            );
-            assert_eq!(pool.host_want(key, None, 32 << 10), c.want);
-            assert_eq!(pool.host_want_2p27(key, 32 << 10), c.at_2p27);
-        } else {
-            assert_eq!(c.at_2p27, None);
-            assert_eq!(c.want, pool.expected_host_peak("sp1") + (32 << 10));
-        }
+        let pool = pool_with(&[key]);
         // The guest marker the worker reads: the guest, until the proof ends.
         write(Level::Run(Setting::Pow28));
         let marker_path = coexist::guest_file(&path);
