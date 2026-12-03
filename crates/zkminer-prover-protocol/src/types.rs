@@ -2081,13 +2081,15 @@ impl std::fmt::Display for HostMemoryShortage {
         match self.kind {
             HostMemoryKind::Ram => write!(
                 f,
-                "host RAM is short for {slot}: needs ~{needed:.1} GiB, {reserved:.1} GiB already \
-                 reserved by proofs in flight, {available:.1} GiB available"
+                "host RAM is short for {slot}: needs ~{needed:.1} GiB (its worker's own holding \
+                 counts toward it), {reserved:.1} GiB already reserved by proofs and measurements \
+                 in flight, {available:.1} GiB available"
             ),
             HostMemoryKind::Commit => write!(
                 f,
                 "Windows commit (RAM plus page file) is short for {slot}: needs ~{needed:.1} GiB, \
-                 {reserved:.1} GiB already reserved by proofs in flight, {available:.1} GiB can \
+                 {reserved:.1} GiB already reserved by proofs and measurements in flight, \
+                 {available:.1} GiB can \
                  still be committed. RAM may be free: a larger page file adds commit"
             ),
         }
