@@ -2874,13 +2874,20 @@ mod tests {
         if std::env::var_os("ZKMINER_SP1_MEASURE_PEAK_BYTES").is_some() {
             return; // an operator setting would lower it; the pure rule is tested above
         }
+        // `sp1_measure_cap_bytes` bounds `total` by this host's physical RAM before the rule (an RSS
+        // ceiling): a host with less than `t` GiB (a 16 GiB CI runner) is taken at its own size.
+        let physical = physical_total_bytes().unwrap_or(u64::MAX);
         for t in [24u64, 36, 64] {
             let total = t * GIB;
             let cap = sp1_measure_cap_bytes(total);
             if cfg!(target_os = "macos") {
                 assert_eq!(cap, 4 * GIB, "at {t} GiB");
             } else {
-                assert_eq!(cap, sp1_measure_cap_for(total, false, None), "at {t} GiB");
+                assert_eq!(
+                    cap,
+                    sp1_measure_cap_for(total.min(physical), false, None),
+                    "at {t} GiB"
+                );
             }
             assert_eq!(sp1_measure_charge_bytes(total, true), cap);
             let cold = sp1_measure_charge_bytes(total, false);
