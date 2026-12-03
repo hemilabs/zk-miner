@@ -228,16 +228,13 @@ const CAP_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(not(windows))]
 pub fn mem_available_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]
-    {
-        macos_mem_available_bytes()
-    }
+    let available = macos_mem_available_bytes();
     #[cfg(not(target_os = "macos"))]
-    {
-        parse_meminfo_kb(
-            &std::fs::read_to_string("/proc/meminfo").ok()?,
-            "MemAvailable",
-        )
-    }
+    let available = parse_meminfo_kb(
+        &std::fs::read_to_string("/proc/meminfo").ok()?,
+        "MemAvailable",
+    );
+    within_mem_total_override(available)
 }
 
 /// `MemTotal` from `/proc/meminfo`, in bytes. On macOS, `sysctl hw.memsize`.
@@ -248,6 +245,10 @@ pub fn mem_available_bytes() -> Option<u64> {
 /// `MemTotal` from `/proc/meminfo`, in bytes.
 #[cfg(not(windows))]
 pub fn mem_total_bytes() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(total) = mem_total_override() {
+        return Some(total);
+    }
     #[cfg(target_os = "macos")]
     {
         sysctl_u64("hw.memsize").filter(|&b| b > 0)
@@ -256,6 +257,50 @@ pub fn mem_total_bytes() -> Option<u64> {
     {
         parse_meminfo_kb(&std::fs::read_to_string("/proc/meminfo").ok()?, "MemTotal")
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's installed RAM for this thread (`with_mem_total`).
+    static MEM_TOTAL_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` as if this host had `bytes` of RAM: on this thread, [`mem_total_bytes`] and
+/// [`physical_total_bytes`] read `bytes`, and [`mem_available_bytes`] at most that, so a test of a
+/// RAM-sized figure checks every size on any host (a 14 GiB CI runner as well as a 64 GiB Mac).
+/// Restored when `f` returns or panics; nested calls restore the outer size. Tests only.
+#[cfg(test)]
+pub(crate) fn with_mem_total<R>(bytes: u64, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MEM_TOTAL_OVERRIDE.with(|o| o.set(self.0));
+        }
+    }
+    let _restore = Restore(MEM_TOTAL_OVERRIDE.with(|o| o.replace(Some(bytes))));
+    f()
+}
+
+/// The RAM a test set for this thread (`with_mem_total`), if any.
+#[cfg(test)]
+fn mem_total_override() -> Option<u64> {
+    MEM_TOTAL_OVERRIDE.with(|o| o.get())
+}
+
+/// `available`, at most a test's RAM for this thread (`with_mem_total`).
+#[cfg(test)]
+fn within_mem_total_override(available: Option<u64>) -> Option<u64> {
+    match mem_total_override() {
+        Some(total) => available.map(|a| a.min(total)),
+        None => available,
+    }
+}
+
+/// `available` as it is (only a test sets a RAM, `with_mem_total`).
+#[cfg(not(test))]
+#[inline]
+fn within_mem_total_override(available: Option<u64>) -> Option<u64> {
+    available
 }
 
 /// macOS's nearest equivalent of Linux's `MemAvailable`: pages that can be handed out without
@@ -355,12 +400,17 @@ pub(crate) fn sysctl_string(name: &str) -> Option<String> {
 /// separately (`commit_figures`): most of a CUDA prover's commit is VRAM that is never in RAM.
 #[cfg(windows)]
 pub fn mem_available_bytes() -> Option<u64> {
-    win32::memory_status().map(|s| s.avail_phys)
+    let available = win32::memory_status().map(|s| s.avail_phys);
+    within_mem_total_override(available)
 }
 
 /// Windows: physical memory.
 #[cfg(windows)]
 pub fn mem_total_bytes() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(total) = mem_total_override() {
+        return Some(total);
+    }
     win32::memory_status().map(|s| s.total_phys)
 }
 
@@ -494,6 +544,10 @@ pub const PAGE_FILE_DISK_MARGIN_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Physical memory, in bytes (`mem_total_bytes`, read without the cgroup or commit question).
 pub fn physical_total_bytes() -> Option<u64> {
+    #[cfg(all(windows, test))]
+    if let Some(total) = mem_total_override() {
+        return Some(total);
+    }
     #[cfg(windows)]
     {
         win32::memory_status().map(|s| s.total_phys)
@@ -3035,6 +3089,35 @@ mod tests {
                 sp1_proof_guest_for(measured, cfg!(target_os = "macos"))
             );
         }
+    }
+
+    /// A test's RAM (`with_mem_total`) is what every RAM reading of this thread sees, available
+    /// included, until its closure ends (nested: the outer size; panicking: the real one), and no
+    /// other thread sees it.
+    #[test]
+    fn a_tests_ram_is_read_on_its_thread_only() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let real = mem_total_bytes();
+        let real_physical = physical_total_bytes();
+        with_mem_total(14 * GIB, || {
+            assert_eq!(mem_total_bytes(), Some(14 * GIB));
+            assert_eq!(physical_total_bytes(), Some(14 * GIB));
+            if let Some(available) = mem_available_bytes() {
+                assert!(available <= 14 * GIB, "{available}");
+            }
+            with_mem_total(64 * GIB, || {
+                assert_eq!(mem_total_bytes(), Some(64 * GIB));
+                assert_eq!(physical_total_bytes(), Some(64 * GIB));
+            });
+            assert_eq!(mem_total_bytes(), Some(14 * GIB));
+            let other = std::thread::spawn(|| (mem_total_bytes(), physical_total_bytes()));
+            assert_eq!(other.join().unwrap(), (real, real_physical));
+        });
+        assert_eq!(mem_total_bytes(), real);
+        let unwound = std::panic::catch_unwind(|| with_mem_total(24 * GIB, || panic!("in f")));
+        assert!(unwound.is_err());
+        assert_eq!(mem_total_bytes(), real);
+        assert_eq!(physical_total_bytes(), real_physical);
     }
 
     #[test]
