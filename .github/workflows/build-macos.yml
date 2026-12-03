@@ -430,8 +430,8 @@ jobs:
           scripts/ci/macos-metal-toolchain.sh "$RUNNER_TEMP/metal-tc" "$METAL_TOOLCHAIN"
           scripts/ci/macos-disk.sh "after the Metal toolchain"
 
-      # The commit Cargo.toml pins (SP1_SRC=git; hemilabs/sp1 9c3feb5e3, the merge of the Metal
-      # port, since SP1-PIN), or a manual run's sp1_ref (SP1_SRC=local). A commit without the Metal
+      # The commit Cargo.toml pins (SP1_SRC=git; hemilabs/sp1 70867c364, the merge of #31, on
+      # top of the Metal port #30), or a manual run's sp1_ref (SP1_SRC=local). A commit without the Metal
       # backend fails here.
       - name: "hemilabs/sp1"
         env:

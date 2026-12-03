@@ -134,7 +134,7 @@ too (`sp1` needs `build`, so it is skipped with it).
 
 **Which SP1.** By default the hemilabs/sp1 commit `Cargo.toml` pins (`SP1_SRC=git`: the worker's SDK
 from cargo's git source, the server from a one-commit-deep checkout of the same commit). Since SP1-PIN
-that is `9c3feb5e3`, the merge of hemilabs/sp1 #30 (the Metal port); a pin without
+that is `70867c364`, the merge of hemilabs/sp1 #31 (on top of #30, the Metal port); a pin without
 `sp1-gpu/scripts/metal-env.sh` fails the sp1 job at "hemilabs/sp1". A manual run can build another
 pushed commit with `sp1_ref` (40 hex digits; `SP1_SRC=local`: both binaries from that checkout
 through Makefile.mac's `--config` patches, with `SP1_ALLOW_UNPINNED=1`, since a one-commit-deep

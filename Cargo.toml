@@ -270,7 +270,9 @@ sppark = { git = "https://github.com/hemilabs/risc0-sppark", rev = "5f68eb3eb9e4
 
 # Patch SP1 crates to use hemilabs fork (AMD GPU + PLONK optimizations)
 #
-# Pinned by commit: hemilabs/sp1 `main` @ 9c3feb5e3, the merge of #30 (`zkminer/metal`: the Metal
+# Pinned by commit: hemilabs/sp1 `main` @ 70867c364, the merge of #31 (`zkminer/metal-cbindgen`:
+# the Metal module kept out of the cbindgen header, which broke the CUDA, HIP and SYCL
+# `sp1-gpu-server` builds at 9c3feb5e3). Before it: 9c3feb5e3, the merge of #30 (`zkminer/metal`: the Metal
 # backend of `sp1-gpu` and the macOS server path of `sp1-cuda`, so the SDK and `sp1-gpu-server`
 # built from this commit prove on Apple Silicon; the Mac kit builds both from it, SP1_SRC=git). Its
 # tree is the Metal fork's `zkminer/metal-rebase` @ bfbd9b5c3 (the Metal port rebased onto
@@ -327,24 +329,24 @@ sppark = { git = "https://github.com/hemilabs/risc0-sppark", rev = "5f68eb3eb9e4
 # which installs it. A commit rather than a branch, so that a moved branch can never pair an SDK with
 # a different server. This is the only place the commit is named: every SP1 dependency in the
 # workspace (zkminer-cli's optional sp1-sdk too) is by version, through this patch.
-sp1-sdk = { git = "https://github.com/hemilabs/sp1", rev = "9c3feb5e36323024839cd0acdf142cdf123ffe69" }
-sp1-build = { git = "https://github.com/hemilabs/sp1", rev = "9c3feb5e36323024839cd0acdf142cdf123ffe69" }
-sp1-cuda = { git = "https://github.com/hemilabs/sp1", rev = "9c3feb5e36323024839cd0acdf142cdf123ffe69" }
-sp1-prover = { git = "https://github.com/hemilabs/sp1", rev = "9c3feb5e36323024839cd0acdf142cdf123ffe69" }
-sp1-prover-types = { git = "https://github.com/hemilabs/sp1", rev = "9c3feb5e36323024839cd0acdf142cdf123ffe69" }
-sp1-core-executor = { git = "https://github.com/hemilabs/sp1", rev = "9c3feb5e36323024839cd0acdf142cdf123ffe69" }
-sp1-core-machine = { git = "https://github.com/hemilabs/sp1", rev = "9c3feb5e36323024839cd0acdf142cdf123ffe69" }
-sp1-curves = { git = "https://github.com/hemilabs/sp1", rev = "9c3feb5e36323024839cd0acdf142cdf123ffe69" }
-sp1-derive = { git = "https://github.com/hemilabs/sp1", rev = "9c3feb5e36323024839cd0acdf142cdf123ffe69" }
-sp1-hypercube = { git = "https://github.com/hemilabs/sp1", rev = "9c3feb5e36323024839cd0acdf142cdf123ffe69" }
-sp1-jit = { git = "https://github.com/hemilabs/sp1", rev = "9c3feb5e36323024839cd0acdf142cdf123ffe69" }
-sp1-primitives = { git = "https://github.com/hemilabs/sp1", rev = "9c3feb5e36323024839cd0acdf142cdf123ffe69" }
-sp1-recursion-circuit = { git = "https://github.com/hemilabs/sp1", rev = "9c3feb5e36323024839cd0acdf142cdf123ffe69" }
-sp1-recursion-compiler = { git = "https://github.com/hemilabs/sp1", rev = "9c3feb5e36323024839cd0acdf142cdf123ffe69" }
-sp1-recursion-executor = { git = "https://github.com/hemilabs/sp1", rev = "9c3feb5e36323024839cd0acdf142cdf123ffe69" }
-sp1-recursion-gnark-ffi = { git = "https://github.com/hemilabs/sp1", rev = "9c3feb5e36323024839cd0acdf142cdf123ffe69" }
-sp1-recursion-machine = { git = "https://github.com/hemilabs/sp1", rev = "9c3feb5e36323024839cd0acdf142cdf123ffe69" }
-sp1-verifier = { git = "https://github.com/hemilabs/sp1", rev = "9c3feb5e36323024839cd0acdf142cdf123ffe69" }
+sp1-sdk = { git = "https://github.com/hemilabs/sp1", rev = "70867c364bb8ae51648f77d87a46b44c4f6bd07f" }
+sp1-build = { git = "https://github.com/hemilabs/sp1", rev = "70867c364bb8ae51648f77d87a46b44c4f6bd07f" }
+sp1-cuda = { git = "https://github.com/hemilabs/sp1", rev = "70867c364bb8ae51648f77d87a46b44c4f6bd07f" }
+sp1-prover = { git = "https://github.com/hemilabs/sp1", rev = "70867c364bb8ae51648f77d87a46b44c4f6bd07f" }
+sp1-prover-types = { git = "https://github.com/hemilabs/sp1", rev = "70867c364bb8ae51648f77d87a46b44c4f6bd07f" }
+sp1-core-executor = { git = "https://github.com/hemilabs/sp1", rev = "70867c364bb8ae51648f77d87a46b44c4f6bd07f" }
+sp1-core-machine = { git = "https://github.com/hemilabs/sp1", rev = "70867c364bb8ae51648f77d87a46b44c4f6bd07f" }
+sp1-curves = { git = "https://github.com/hemilabs/sp1", rev = "70867c364bb8ae51648f77d87a46b44c4f6bd07f" }
+sp1-derive = { git = "https://github.com/hemilabs/sp1", rev = "70867c364bb8ae51648f77d87a46b44c4f6bd07f" }
+sp1-hypercube = { git = "https://github.com/hemilabs/sp1", rev = "70867c364bb8ae51648f77d87a46b44c4f6bd07f" }
+sp1-jit = { git = "https://github.com/hemilabs/sp1", rev = "70867c364bb8ae51648f77d87a46b44c4f6bd07f" }
+sp1-primitives = { git = "https://github.com/hemilabs/sp1", rev = "70867c364bb8ae51648f77d87a46b44c4f6bd07f" }
+sp1-recursion-circuit = { git = "https://github.com/hemilabs/sp1", rev = "70867c364bb8ae51648f77d87a46b44c4f6bd07f" }
+sp1-recursion-compiler = { git = "https://github.com/hemilabs/sp1", rev = "70867c364bb8ae51648f77d87a46b44c4f6bd07f" }
+sp1-recursion-executor = { git = "https://github.com/hemilabs/sp1", rev = "70867c364bb8ae51648f77d87a46b44c4f6bd07f" }
+sp1-recursion-gnark-ffi = { git = "https://github.com/hemilabs/sp1", rev = "70867c364bb8ae51648f77d87a46b44c4f6bd07f" }
+sp1-recursion-machine = { git = "https://github.com/hemilabs/sp1", rev = "70867c364bb8ae51648f77d87a46b44c4f6bd07f" }
+sp1-verifier = { git = "https://github.com/hemilabs/sp1", rev = "70867c364bb8ae51648f77d87a46b44c4f6bd07f" }
 
 [profile.release]
 opt-level = 3
