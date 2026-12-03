@@ -15,6 +15,12 @@ ignore = [
     { id = "RUSTSEC-2026-0344", reason = "ruzstd: via object/backtrace, which decompresses only this binary's own debug sections." },
     { id = "RUSTSEC-2026-0386", reason = "tokio AsyncFd constructors: not called by the miner." },
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 timing: local transaction signing, not observable by a remote party." },
+    # curve25519-dalek 4.1.3, through hemilabs/sp1's sp1-curves (the SP1 executor's ed25519 syscalls),
+    # which pins 4.x; the fixed releases are 5.x, a change to the SP1 fork. In 4.x the AVX-512 backend
+    # the advisory is about is selected only in a build by a nightly compiler (its build script sets
+    # `cfg(nightly)` from the compiler's channel), and every build here uses the stable toolchain
+    # rust-toolchain.toml pins; the SP1 fork's own rust-toolchain.toml is stable too.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.x AVX-512 backend: compiled in only by a nightly toolchain; the miner builds with stable." },
     # wasmtime =48.0.8 (witness builder; fixed in 48.0.9, which the exact pin keeps out). Its engine
     # (zkminer-witness-builder/src/engine.rs) turns off GC, threads and function references, the
     # advisories' workaround, and the crate is built without WASI or the component model.
