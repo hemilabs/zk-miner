@@ -2062,7 +2062,13 @@ mod tests {
             worker_held: 0,
             ceiling: None,
         });
-        assert!(line.contains("2^28 needs 25.00 GiB available"), "{line}");
+        // 2^28's figure on a Mac whose working set admits it (24 GiB and up: a 36 GB Mac's is
+        // 28 GiB); a smaller one (a 24 GB Mac, or a 14 GiB CI runner's 9.3 GiB) has none.
+        if ws >= Setting::Pow28.min_working_set() {
+            assert!(line.contains("2^28 needs 25.00 GiB available"), "{line}");
+        } else {
+            assert!(line.contains("2^28 needs budget too small"), "{line}");
+        }
         // This Mac is not declined at the handshake (36 GB, 2.3 GiB wired) at its own budget; under
         // `gpu-run --light` (a 2 GiB budget) it is, for the budget.
         if std::env::var_os(sizing::HOST_RAM_ENV).is_none() {
@@ -2157,9 +2163,11 @@ mod tests {
         if std::env::var_os("ZKMINER_ZS3_HOLD").is_none() {
             return;
         }
-        let held = vec![1u8; 768 << 20];
+        // Kept through `black_box`: CI runs these tests in release, where a buffer whose last byte
+        // alone is read may be filled no further (no memory held, nothing to count).
+        let held = std::hint::black_box(vec![1u8; 768 << 20]);
         std::thread::sleep(std::time::Duration::from_secs(20));
-        assert_eq!(held[held.len() - 1], 1);
+        assert_eq!(std::hint::black_box(&held).iter().map(|&b| u64::from(b)).sum::<u64>(), 768 << 20);
     }
 
     /// KS1D D1: the dispatcher's SP1 measure workers are the processes of the same binary with the
