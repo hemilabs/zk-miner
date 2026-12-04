@@ -361,7 +361,9 @@ elif [ "\$1 \$2" = "-n machdep.cpu.brand_string" ] && [ -n "\${FAKE_BRAND:-}" ];
 else exec /usr/sbin/sysctl "\$@"; fi
 EOF
 chmod +x "$T/bin/sysctl"
-inst() { HOME="$H" PATH="$T/bin:$PATH" env -u ZKMINER_SP1_METAL -u ZKMINER_SP1_METAL_CHIP_NAME -u ZKMINER_SP1_METAL_HOST_RAM_BYTES "$@"; }
+# install.sh installs SP1 only on a Mac with 24 GiB or more: the cases run as a 36 GiB Mac unless
+# they set FAKE_MEMSIZE themselves (the 14 GiB macOS CI runner would skip SP1 everywhere).
+inst() { HOME="$H" PATH="$T/bin:$PATH" FAKE_MEMSIZE="${FAKE_MEMSIZE:-$((36 << 30))}" env -u ZKMINER_SP1_METAL -u ZKMINER_SP1_METAL_CHIP_NAME -u ZKMINER_SP1_METAL_HOST_RAM_BYTES "$@"; }
 if [ -n "$sp1_kit" ]; then
   k5=$(unpack "$sp1_kit" "$T/k5")
   find "$k5" -type f -exec xattr -w com.apple.quarantine '0083;00000000;Safari;' {} +
@@ -499,7 +501,7 @@ if [ -n "$sp1_kit" ]; then
      && [ -f "$C/v6.1.0/.complete" ] && cmp -s "$C/v6.1.0/groth16_pk.bin" "$T/circ/groth16_pk.bin" \
      && [ -z "$(find "$C" -maxdepth 1 -name '.v6.1.0*' ! -name '*.lock')" ]; then
     ok "5e: --with-sp1-groth16 downloads, checks and installs the circuit with its .complete marker, no part or staging left"
-  else no "5e: --with-sp1-groth16:"; tail -8 "$T/i5.log" | sed 's/^/    /'; ls -la "$C" "$C/v6.1.0" 2>&1 | sed 's/^/    /'; fi
+  else no "5e: --with-sp1-groth16:"; tail -8 "$T/i5.log" | sed 's/^/    /'; { ls -la "$C" "$C/v6.1.0" 2>&1 || true; } | sed 's/^/    /'; fi
   inst env SP1_GROTH16_CIRCUIT_PATH="$C" "$k6/install.sh" --no-aot --with-sp1-groth16 --prefix "$P" > "$T/i6.log" 2>&1 \
     && grep -q 'already installed' "$T/i6.log" && ok "5f: a second --with-sp1-groth16 finds it installed (checked)" \
     || { no "5f: rerun"; tail -4 "$T/i6.log" | sed 's/^/    /'; }
