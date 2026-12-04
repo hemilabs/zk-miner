@@ -2073,6 +2073,11 @@ mod tests {
         // `gpu-run --light` (a 2 GiB budget) it is, for the budget.
         if std::env::var_os(sizing::HOST_RAM_ENV).is_none() {
             match working_set() {
+                // A Mac under the RAM floor (a 14 GiB CI runner) is declined for its RAM first.
+                _ if ram < sizing::MIN_HOST_RAM_BYTES => {
+                    let why = static_refusal().expect("a Mac under the RAM floor");
+                    assert!(why.contains("at least 24 GB"), "{why}");
+                }
                 Some(budget) if budget >= 24 * GIB => assert_eq!(static_refusal(), None),
                 Some(budget) if budget < sizing::MIN_WORKING_SET_BYTES => {
                     let why = static_refusal().expect("a budget below the floor");
