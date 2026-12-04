@@ -332,8 +332,10 @@ mod tests {
 
     #[test]
     fn sysctl_strings_are_read() {
+        // "Mac16,5", "MacBookPro18,1", "iMac21,1", "Macmini9,1"; "VirtualMac2,1" in a macOS VM
+        // (a CI runner).
         let model = sysctl_string("hw.model").expect("hw.model");
-        assert!(model.starts_with("Mac"), "{model:?}");
+        assert!(model.contains("Mac") && model.contains(','), "{model:?}");
         assert!(!model.contains('\0'));
         assert_eq!(sysctl_string("zkminer.no.such.name"), None);
     }
