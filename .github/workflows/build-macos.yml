@@ -10,7 +10,8 @@ name: macOS Build
 # metal-probe job, which reports what the runner's GPU can do, is never a required check.
 #
 # SP1 on Metal (hemilabs/sp1 sp1-gpu/docs/metal-port/PLAN.md, item ZS7): with the SP1 setting on
-# (input sp1, else the repository variable ZKMINER_MACOS_SP1; off when neither says on), the sp1-guests
+# (input sp1, else the repository variable ZKMINER_MACOS_SP1, else on: every macOS build, as every
+# Docker and Windows build has SP1; `off` in either builds the RISC Zero kit only), the sp1-guests
 # job builds the SP1 guest ELFs on Linux as build-windows.yml does, and the sp1 job builds the SP1
 # worker and its Metal server from hemilabs/sp1 (the commit Cargo.toml pins, or a manual run's
 # sp1_ref), puts the kit with SP1 together from them and the build job's RISC Zero kit, and runs
@@ -60,10 +61,10 @@ on:
         type: boolean
         default: true
       sp1:
-        description: 'SP1 on Metal: on builds the kit with SP1 (the sp1-guests and sp1 jobs); off the RISC Zero kit only'
+        description: 'SP1 on Metal: on (the default) builds the kit with SP1 (the sp1-guests and sp1 jobs); off the RISC Zero kit only'
         type: choice
-        options: [ 'off', 'on' ]
-        default: 'off'
+        options: [ 'on', 'off' ]
+        default: 'on'
       sp1_ref:
         description: 'With sp1 on: build this hemilabs/sp1 commit (40 hex digits, pushed) instead of the one Cargo.toml pins; never for a release (the kit says sp1_src=local)'
         type: string
@@ -84,7 +85,7 @@ on:
         type: boolean
         default: true
         required: false
-      # on or off; empty: the repository variable ZKMINER_MACOS_SP1, else off.
+      # on or off; empty: the repository variable ZKMINER_MACOS_SP1, else on.
       sp1:
         type: string
         default: ''
@@ -112,7 +113,7 @@ env:
   GIT_HTTP_LOW_SPEED_LIMIT: '1000'
   GIT_HTTP_LOW_SPEED_TIME: '120'
   # SP1 on Metal (ZS7): on or off. The jobs' if: repeat this expression (no env context there).
-  MACOS_SP1: ${{ inputs.sp1 || vars.ZKMINER_MACOS_SP1 || 'off' }}
+  MACOS_SP1: ${{ inputs.sp1 || vars.ZKMINER_MACOS_SP1 || 'on' }}
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -318,7 +319,7 @@ jobs:
     # pull request from a fork, and the TEMPORARY skip below.
     # TEMPORARY: no automatic CI on PRs from metal-3.1 while it is tested by hand on the other
     # platforms; run it with workflow_dispatch instead. To re-enable, drop "&& !contains(fromJSON('["metal-3.1","metal-3.1-v2","netguard-mac-v2"]'), github.head_ref)".
-    if: ${{ (inputs.sp1 || vars.ZKMINER_MACOS_SP1 || 'off') == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !contains(fromJSON('["metal-3.1","metal-3.1-v2","netguard-mac-v2"]'), github.head_ref) }}
+    if: ${{ (inputs.sp1 || vars.ZKMINER_MACOS_SP1 || 'on') == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !contains(fromJSON('["metal-3.1","metal-3.1-v2","netguard-mac-v2"]'), github.head_ref) }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -399,7 +400,7 @@ jobs:
   sp1:
     name: macOS kit with SP1 (build, package, check)
     needs: [ build, sp1-guests ]
-    if: ${{ (inputs.sp1 || vars.ZKMINER_MACOS_SP1 || 'off') == 'on' }}
+    if: ${{ (inputs.sp1 || vars.ZKMINER_MACOS_SP1 || 'on') == 'on' }}
     runs-on: ${{ vars.ZKMINER_MACOS_RUNNER || 'zk-runner-mac-new' }}
     timeout-minutes: 240
     concurrency:
@@ -553,7 +554,7 @@ jobs:
     # With SP1 on, only after the sp1 job succeeded (it uploads dist-macos then; a failed sp1-guests
     # job leaves sp1 skipped, not failed); with SP1 off, sp1 is skipped and the build job's kit is
     # dist-macos. scripts/ci/test-workflow-expressions.py evaluates this per event.
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.sp1.result == 'success' || (inputs.sp1 || vars.ZKMINER_MACOS_SP1 || 'off') != 'on') && format('{0}', inputs.metal_probe) != 'false' }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.sp1.result == 'success' || (inputs.sp1 || vars.ZKMINER_MACOS_SP1 || 'on') != 'on') && format('{0}', inputs.metal_probe) != 'false' }}
     continue-on-error: true
     runs-on: ${{ vars.ZKMINER_MACOS_RUNNER || 'zk-runner-mac-new' }}
     timeout-minutes: 60

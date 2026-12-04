@@ -122,13 +122,15 @@ the kit: 1 (proof failed), 6 (did not launch), 7, 8 or 2. Codes 3 (no device), 4
 
 ### SP1 on Metal: `sp1-guests` and `sp1` (SP1 Metal port ZS7)
 
-**The setting.** `MACOS_SP1` = input `sp1` (manual run: `off` by default; a call: `release.yml`
-passes it), else the repository variable `ZKMINER_MACOS_SP1`, else `off`. Only `on` turns the two jobs
+**The setting.** `MACOS_SP1` = input `sp1` (manual run: `on` by default; a call: `release.yml`
+passes it), else the repository variable `ZKMINER_MACOS_SP1`, else `on`: every macOS build has SP1,
+as every Docker and Windows build does, and `off` in the input or the variable builds the RISC Zero
+kit only (for example while a Mac runner is short). Only `on` turns the two jobs
 on; the build job's first step fails a run whose setting is neither `on` nor `off`
 (`macos-sp1.sh check`), and `sp1-guests` runs the same check as its first step, so a run the check
 rejects stops there within seconds instead of after the guest builds (GitHub's `==` ignores case,
 so a variable `ON` starts `sp1-guests`, whose check then fails). Push and pull request therefore build
-SP1 only while the variable says `on`. A pull request from a fork never runs either job, and
+SP1 unless the variable says `off`. A pull request from a fork never runs either job, and
 `sp1-guests`, which needs no other job, carries the build job's TEMPORARY skip of the beta branches
 too (`sp1` needs `build`, so it is skipped with it).
 
@@ -286,8 +288,8 @@ need to, today).
 ## Release wiring
 
 - `release.yml` job `macos` calls `build-macos.yml` with `retention_days: 30`, `metal_probe: false` and
-  `sp1`: the manual input `macos_sp1` (`off` by default), on a tag the variable `ZKMINER_MACOS_SP1`,
-  else `off`.
+  `sp1`: the manual input `macos_sp1` (`on` by default), on a tag the variable `ZKMINER_MACOS_SP1`,
+  else `on`.
 - The job `assemble` needs `[check-version, linux, macos]`.
 - `scripts/ci/assemble-release.sh` copies `dist-macos/zkminer-<version>-macos-arm64.tar.gz` into the
   release:
@@ -362,10 +364,10 @@ need to, today).
 | `vars.ZKMINER_MACOS_RUNNER` | repository variable | another runner label |
 | `metal_toolchain` | `workflow_dispatch` input | `pinned` (default) or `xcode` (unvalidated, not on a tag) |
 | `metal_probe`, `probe_proof` | inputs | skip the probe job, or its proof |
-| `sp1` | `workflow_dispatch` / `workflow_call` input | `on`: the kit with SP1 (the sp1-guests and sp1 jobs); `off` (default) |
-| `vars.ZKMINER_MACOS_SP1` | repository variable | `on` or `off` for push, pull request, a call without `sp1`, and `release.yml` on a tag |
+| `sp1` | `workflow_dispatch` / `workflow_call` input | `on` (default): the kit with SP1 (the sp1-guests and sp1 jobs); `off`: the RISC Zero kit only |
+| `vars.ZKMINER_MACOS_SP1` | repository variable | optional: `off` turns SP1 off for push, pull request, a call without `sp1`, and `release.yml` on a tag (unset: `on`) |
 | `sp1_ref` | `workflow_dispatch` input | with `sp1: on`, build this pushed hemilabs/sp1 commit instead of the pinned one (never a release) |
-| `macos_sp1` | `release.yml` `workflow_dispatch` input | the release's SP1 setting (default `off`) |
+| `macos_sp1` | `release.yml` `workflow_dispatch` input | the release's SP1 setting (default `on`) |
 | `PROBE_MIN_FREE_GIB` | `macos-probe.sh` env | the proof needs this much free disk for the Groth16 download (default 7) |
 | `ASSEMBLE_BUILD_ONLY`, `ASSEMBLE_ENV_OUT`, `ASSEMBLE_ENV_ONLY` | `assemble-macos.sh` env | build without packaging; write the build environment (and stop) |
 | `ZKMINER_VERSION`, `EXPECT_COMMIT` | `assemble-release.sh` env | what the macOS kit must say |

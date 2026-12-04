@@ -19,10 +19,10 @@ on:
         type: boolean
         default: true
       macos_sp1:
-        description: 'The macOS kit with SP1 on Metal (build-macos.yml sp1: on; in the kit on by default only on M5 Max Macs with 36 GB or more, KS1B); off: the RISC Zero kit. A tag reads the repository variable ZKMINER_MACOS_SP1 (default off)'
+        description: 'The macOS kit with SP1 on Metal (build-macos.yml sp1: on, the default; in the kit on by default only on M5 Max Macs with 36 GB or more, KS1B); off: the RISC Zero kit. A tag reads the repository variable ZKMINER_MACOS_SP1 (default on)'
         type: choice
-        options: [ 'off', 'on' ]
-        default: 'off'
+        options: [ 'on', 'off' ]
+        default: 'on'
 
 permissions:
   contents: read
@@ -79,7 +79,7 @@ jobs:
   # (build-macos.yml, docs/ci-macos.md). Its metal-probe job is informational
   # and not run here: the kit's GPU validation is the user checklist on real
   # Macs (docs/macos-beta.md, docs/metal-port-notes/B9-M26.md).
-  # With SP1 (input macos_sp1, on a tag the variable ZKMINER_MACOS_SP1; ZS7) the
+  # With SP1 (input macos_sp1, on a tag the variable ZKMINER_MACOS_SP1, else on; ZS7) the
   # kit also has the SP1 worker and its Metal server, built from the
   # hemilabs/sp1 commit Cargo.toml pins only (assemble-release.sh refuses any
   # other), with SP1 on Metal on by default only on M5 Max Macs with 36 GB or
@@ -93,7 +93,7 @@ jobs:
     with:
       retention_days: 30
       metal_probe: false
-      sp1: ${{ inputs.macos_sp1 || vars.ZKMINER_MACOS_SP1 || 'off' }}
+      sp1: ${{ inputs.macos_sp1 || vars.ZKMINER_MACOS_SP1 || 'on' }}
 
   # ---------------------------------------------------------------------------
   # Native Windows. The CUDA prover cannot be cross-compiled (it needs MSVC +
