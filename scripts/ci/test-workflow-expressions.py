@@ -637,12 +637,14 @@ def main(argv):
     off_jobs = ['build', 'cpu-tests', 'metal-probe']
     on_jobs = ['build', 'cpu-tests', 'metal-probe', 'sp1', 'sp1-guests']
     sp1_cases = [
-        ('push, no variable', 'push', None, False, {}, (), 'off', off_jobs, 'dist-macos'),
+        ('push, no variable', 'push', None, False, {}, (), 'on', on_jobs, 'dist-macos-risc0'),
+        ('pull_request (same repo), no variable', 'pull_request', None, False, {}, (), 'on', on_jobs, 'dist-macos-risc0'),
         ('push, ZKMINER_MACOS_SP1=off', 'push', None, False, {'ZKMINER_MACOS_SP1': 'off'}, (), 'off', off_jobs, 'dist-macos'),
         ('push, ZKMINER_MACOS_SP1=on', 'push', None, False, {'ZKMINER_MACOS_SP1': 'on'}, (), 'on', on_jobs, 'dist-macos-risc0'),
         ('pull_request (same repo), variable on', 'pull_request', None, False, {'ZKMINER_MACOS_SP1': 'on'}, (), 'on', on_jobs, 'dist-macos-risc0'),
         ('pull_request (fork), variable on', 'pull_request', None, True, {'ZKMINER_MACOS_SP1': 'on'}, (), 'on', [], 'dist-macos-risc0'),
-        ('workflow_dispatch defaults, variable on', 'workflow_dispatch', {}, False, {'ZKMINER_MACOS_SP1': 'on'}, (), 'off', off_jobs, 'dist-macos'),
+        ('workflow_dispatch defaults, no variable', 'workflow_dispatch', {}, False, {}, (), 'on', on_jobs, 'dist-macos-risc0'),
+        ('workflow_dispatch sp1=off, variable on', 'workflow_dispatch', {'sp1': 'off'}, False, {'ZKMINER_MACOS_SP1': 'on'}, (), 'off', off_jobs, 'dist-macos'),
         ('workflow_dispatch sp1=on', 'workflow_dispatch', {'sp1': 'on'}, False, {}, (), 'on', on_jobs, 'dist-macos-risc0'),
         ('workflow_dispatch sp1=on, metal_probe=false', 'workflow_dispatch', {'sp1': 'on', 'metal_probe': False}, False, {}, (), 'on',
          ['build', 'cpu-tests', 'sp1', 'sp1-guests'], 'dist-macos-risc0'),
@@ -650,8 +652,10 @@ def main(argv):
          ['build', 'cpu-tests', 'sp1', 'sp1-guests'], 'dist-macos-risc0'),
         ('workflow_dispatch sp1=on, the guests fail', 'workflow_dispatch', {'sp1': 'on'}, False, {}, ('sp1-guests',), 'on',
          ['build', 'cpu-tests', 'sp1-guests'], 'dist-macos-risc0'),
-        ('workflow_dispatch sp1=off, build fails', 'workflow_dispatch', {}, False, {}, ('build',), 'off', ['build', 'cpu-tests'], 'dist-macos'),
+        ('workflow_dispatch sp1=off, build fails', 'workflow_dispatch', {'sp1': 'off'}, False, {}, ('build',), 'off', ['build', 'cpu-tests'], 'dist-macos'),
         ('workflow_call with nothing, variable on', 'workflow_call', {}, False, {'ZKMINER_MACOS_SP1': 'on'}, (), 'on', on_jobs, 'dist-macos-risc0'),
+        ('workflow_call with nothing, no variable', 'workflow_call', {}, False, {}, (), 'on', on_jobs, 'dist-macos-risc0'),
+        ('workflow_call with nothing, variable off', 'workflow_call', {}, False, {'ZKMINER_MACOS_SP1': 'off'}, (), 'off', off_jobs, 'dist-macos'),
         ('workflow_call sp1=off, variable on', 'workflow_call', {'sp1': 'off'}, False, {'ZKMINER_MACOS_SP1': 'on'}, (), 'off', off_jobs, 'dist-macos'),
         ('workflow_call sp1=on', 'workflow_call', {'sp1': 'on'}, False, {}, (), 'on', on_jobs, 'dist-macos-risc0'),
         ('workflow_call sp1=yes (not a setting)', 'workflow_call', {'sp1': 'yes'}, False, {}, (), 'yes', off_jobs, 'dist-macos'),
@@ -681,18 +685,20 @@ def main(argv):
     # release.yml's macos job: what it passes as sp1, per release event.
     rel_sp1 = release_with['sp1']
     for label, event, given, variables, want in [
-        ('tag push, no variable', 'push', None, {}, 'off'),
+        ('tag push, no variable', 'push', None, {}, 'on'),
+        ('tag push, ZKMINER_MACOS_SP1=off', 'push', None, {'ZKMINER_MACOS_SP1': 'off'}, 'off'),
         ('tag push, ZKMINER_MACOS_SP1=on', 'push', None, {'ZKMINER_MACOS_SP1': 'on'}, 'on'),
-        ('manual release, defaults', 'workflow_dispatch', {}, {'ZKMINER_MACOS_SP1': 'on'}, 'off'),
+        ('manual release, defaults', 'workflow_dispatch', {}, {}, 'on'),
+        ('manual release, macos_sp1=off', 'workflow_dispatch', {'macos_sp1': 'off'}, {'ZKMINER_MACOS_SP1': 'on'}, 'off'),
         ('manual release, macos_sp1=on', 'workflow_dispatch', {'macos_sp1': 'on'}, {}, 'on'),
     ]:
         ctx = context(rel, event, given, ref_type='tag' if event == 'push' else 'branch', variables=variables)
         check(f'release.yml {label}: macos with sp1', render(rel_sp1, ctx), want)
-    check('release.yml macos_sp1 defaults to off', declared_inputs(rel, 'workflow_dispatch').get('macos_sp1'), 'off')
-    check('build-macos.yml sp1 (dispatch) defaults to off', declared_inputs(wf, 'workflow_dispatch').get('sp1'), 'off')
-    check('build-macos.yml sp1 choices', (triggers(wf)['workflow_dispatch']['inputs']['sp1'].get('options')), ['off', 'on'])
-    check('release.yml macos_sp1 choices', (triggers(rel)['workflow_dispatch']['inputs']['macos_sp1'].get('options')), ['off', 'on'])
-    check('rel_dispatch evaluates', render(rel_sp1, rel_dispatch), 'off')
+    check('release.yml macos_sp1 defaults to on', declared_inputs(rel, 'workflow_dispatch').get('macos_sp1'), 'on')
+    check('build-macos.yml sp1 (dispatch) defaults to on', declared_inputs(wf, 'workflow_dispatch').get('sp1'), 'on')
+    check('build-macos.yml sp1 choices', (triggers(wf)['workflow_dispatch']['inputs']['sp1'].get('options')), ['on', 'off'])
+    check('release.yml macos_sp1 choices', (triggers(rel)['workflow_dispatch']['inputs']['macos_sp1'].get('options')), ['on', 'off'])
+    check('rel_dispatch evaluates', render(rel_sp1, rel_dispatch), 'on')
 
     # 5. The TEMPORARY CI skip lines (owner, metal-3.1 manual testing) are unchanged.
     skip = ("${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) "
