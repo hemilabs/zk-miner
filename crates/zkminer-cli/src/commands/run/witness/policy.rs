@@ -602,10 +602,10 @@ pub(crate) fn fulfils_besides(held: impl IntoIterator<Item = B256>, jid: B256) -
     held.into_iter().filter(|j| *j != jid).count()
 }
 
-/// Whether a card is free for one more witness lock: the inline jobs still needing a card and the
-/// witness locks held here leave room under the concurrency cap. A witness proof has no priority at
-/// the dispatcher, so a lock queued behind a full look-ahead queue of inline work could wait out
-/// its margin.
+/// Whether a card is free now for one more witness lock: the inline jobs still needing a card and
+/// the witness locks held here leave room under the concurrency cap. Without it a lock may still be
+/// taken queued behind a busy card, when its window covers that wait (`take_card`): its proof goes
+/// first in the card line, so inline work queued after it does not add to the wait.
 pub(crate) fn card_room(inline_needing: usize, witness_locks: usize, max_concurrent: usize) -> bool {
     inline_needing.saturating_add(witness_locks) < max_concurrent.max(1)
 }

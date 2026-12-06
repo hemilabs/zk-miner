@@ -234,53 +234,135 @@ struct Task {
     /// The card (benchmark device id) [`take_card`] booked for its proof, while it holds one: no
     /// other witness claim takes that card meanwhile. `None`: any card (the job fits every one).
     card: Option<String>,
+    /// Its proof's estimate on that card (seconds), while it holds one: what a claim queued behind
+    /// it there counts for it.
+    prove_secs: u64,
+    /// Its card was busy when it was booked: the claim queued behind the proof running there
+    /// ([`take_card`]).
+    queued: bool,
 }
 
 impl Task {
     fn new(token: AbortToken, phase: Phase) -> Self {
-        Task { token, phase, card: None }
+        Task { token, phase, card: None, prove_secs: 0, queued: false }
     }
 }
 
-/// Takes a card for `jid`'s claim, in one step with the check that one is free: under the tasks
-/// lock, a task that is simulating becomes `Claiming` only while the inline jobs needing a card
-/// (`cards`, the brain's latest view) and every task already holding one leave room under the cap,
-/// and, when the job fits only some cards (`fits`, benchmark device ids, fastest first; empty: any
-/// card), one of those is neither proving an inline job (`busy`, the brain's view) nor booked by
-/// another witness claim. That card is booked for it. A count alone claimed a job that fits only
-/// the busy 5090 while the 4070 was free, and its proof waited there past its cutoff. Two
-/// simulations that finish together can then never both claim the host's last card. `true` also
-/// when the task already holds one; `false` when no card is free, the brain has not said yet, or
-/// `jid` has no task.
-fn take_card(tasks: &mut HashMap<B256, Task>, cards: Option<(usize, usize)>, busy: &[String], jid: B256, fits: &[String]) -> bool {
+/// What a witness claim may queue behind busy cards with ([`take_card`]): its window, the wait it
+/// allows for before its card is free, and its proof's estimate when it fits any card.
+#[derive(Debug, Clone, Copy)]
+struct QueueTerms {
+    /// The job's `fulfillmentTimeout`: a lock taken now ends this long after.
+    window: u64,
+    /// The longest its card can stay busy before its proof starts ([`queue_wait_secs`]).
+    wait_secs: u64,
+    /// Its proof's estimate over every card, for a job that fits any card (`fits` empty).
+    prove_secs: u64,
+}
+
+/// The longest a witness proof may wait for a busy card before it starts: the proof running there,
+/// and one inline proof that cannot wait behind it (it would miss its latest start: the card line
+/// lets it go first, `with_card_priority`), each at most the per-attempt proving cap
+/// (`proving_timeout_secs`, which the watchdog enforces). Other witness proofs booked on the card
+/// count on top ([`take_card`]); inline work queued behind it does not, since a witness proof goes
+/// first in the card line.
+fn queue_wait_secs(proving_timeout_secs: u64) -> u64 {
+    proving_timeout_secs.saturating_mul(2)
+}
+
+/// Takes a card for `jid`'s claim, in one step with the check that one is free or that the claim
+/// may queue for one. Under the tasks lock, a task that is simulating becomes `Claiming` (its card
+/// booked) when:
+///
+/// - a card is free for it: the inline jobs needing a card (`cards`, the brain's latest view) and
+///   every task already holding one leave room under the cap, and, when the job fits only some
+///   cards (`fits`, benchmark device ids with its estimate there, fastest first; empty: any card),
+///   one of those is neither proving an inline job (`busy`, the brain's view) nor booked by another
+///   witness claim. A count alone claimed a job that fits only the busy 5090 while the 4070 was
+///   free, and its proof waited there past its cutoff. Two simulations that finish together can
+///   then never both claim the host's last card; or
+/// - none is, and `queue` lets it wait for one: on a card it fits, the wait its terms allow for
+///   ([`queue_wait_secs`]), the witness proofs already booked there and its own proof fit its
+///   window with the margins every claim keeps ([`deadline_fits`]). It goes first in the card line
+///   once locked (`with_card_priority`), so inline work claimed after it does not hold it back. At
+///   most `max_concurrent` claims wait so at once. A witness proof is small next to its window
+///   (seconds against hours): claiming only on a free card left it behind every inline job claimed
+///   meanwhile, for half an hour on one busy card.
+///
+/// `true` also when the task already holds one; `false` when neither holds, the brain has not said
+/// yet, or `jid` has no task.
+fn take_card(
+    tasks: &mut HashMap<B256, Task>,
+    cards: Option<(usize, usize)>,
+    busy: &[String],
+    jid: B256,
+    fits: &[(String, u64)],
+    queue: Option<QueueTerms>,
+) -> bool {
     match tasks.get(&jid).map(|t| t.phase) {
         None => return false,
         Some(p) if p.holds_card() => return true,
         Some(_) => {}
     }
-    let held = tasks.values().filter(|t| t.phase.holds_card()).count();
-    if !cards.is_some_and(|(inline, max)| card_room(inline, held, max)) {
+    let Some((inline, max)) = cards else {
         return false;
-    }
-    let card = if fits.is_empty() {
+    };
+    let holding: Vec<&Task> = tasks.values().filter(|t| t.phase.holds_card()).collect();
+    let booked: Vec<&String> = holding.iter().filter_map(|t| t.card.as_ref()).collect();
+    let any_card_secs = queue.map_or(0, |q| q.prove_secs);
+    // A card free now.
+    let free = if !card_room(inline, holding.len(), max) {
         None
+    } else if fits.is_empty() {
+        Some((None, any_card_secs))
     } else {
-        let booked: Vec<&String> = tasks
-            .values()
-            .filter(|t| t.phase.holds_card())
-            .filter_map(|t| t.card.as_ref())
-            .collect();
-        match fits
-            .iter()
-            .find(|d| !busy.contains(d) && !booked.contains(d))
-        {
-            Some(d) => Some(d.clone()),
-            None => return false,
+        fits.iter()
+            .find(|(d, _)| !busy.contains(d) && !booked.contains(&d))
+            .map(|(d, secs)| (Some(d.clone()), *secs))
+    };
+    let (card, prove_secs, queued) = match free {
+        Some((card, secs)) => (card, secs, false),
+        None => {
+            let Some(q) = queue else {
+                return false;
+            };
+            if holding.iter().filter(|t| t.queued).count() >= max.max(1) {
+                return false;
+            }
+            // The witness proofs booked on `card` (one booked for any card may land there too).
+            let ahead = |card: Option<&String>| -> u64 {
+                holding
+                    .iter()
+                    .filter(|t| card.is_none() || t.card.is_none() || t.card.as_ref() == card)
+                    .map(|t| t.prove_secs)
+                    .fold(0u64, u64::saturating_add)
+            };
+            let options: Vec<(Option<String>, u64)> = if fits.is_empty() {
+                vec![(None, any_card_secs)]
+            } else {
+                fits.iter().map(|(d, secs)| (Some(d.clone()), *secs)).collect()
+            };
+            let Some((card, secs, _)) = options
+                .into_iter()
+                .map(|(card, secs)| {
+                    let need = q.wait_secs.saturating_add(ahead(card.as_ref())).saturating_add(secs);
+                    (card, secs, need)
+                })
+                .filter(|(_, _, need)| {
+                    deadline_fits(q.window, *need, run::DEADLINE_FULFILL_MARGIN_SECS, run::MIN_ATTEMPT_BUDGET_SECS)
+                })
+                .min_by_key(|(_, _, need)| *need)
+            else {
+                return false;
+            };
+            (card, secs, true)
         }
     };
     if let Some(t) = tasks.get_mut(&jid) {
         t.phase = Phase::Claiming;
         t.card = card;
+        t.prove_secs = prove_secs;
+        t.queued = queued;
     }
     true
 }
@@ -292,6 +374,8 @@ fn give_back_card(tasks: &mut HashMap<B256, Task>, jid: B256) {
         if t.phase == Phase::Claiming {
             t.phase = Phase::Simulating;
             t.card = None;
+            t.prove_secs = 0;
+            t.queued = false;
         }
     }
 }
@@ -353,7 +437,11 @@ struct TaskEntry {
 
 impl Drop for TaskEntry {
     fn drop(&mut self) {
-        lock(&self.rt.tasks).remove(&self.job_id);
+        let held_card = lock(&self.rt.tasks).remove(&self.job_id).is_some_and(|t| t.phase.holds_card());
+        // A witness lock that ends frees its card for a claim waiting for one.
+        if held_card {
+            self.rt.wake_card_waits();
+        }
     }
 }
 
@@ -484,9 +572,12 @@ struct GateOk {
     fulfil_gas: u64,
     /// What the claim may lock, and whose job it is, for the collateral cap (`run::collateral`).
     exposure: run::collateral::Exposure,
-    /// The cards (benchmark device ids) it fits, fastest first; empty: any card. Its claim needs one
-    /// of them free ([`take_card`]).
-    fits: Vec<String>,
+    /// The cards (benchmark device ids) it fits, fastest first, with its proof's estimate on each
+    /// (seconds); empty: any card. Its claim needs one of them free, or to fit its window queued
+    /// behind one ([`take_card`]).
+    fits: Vec<(String, u64)>,
+    /// Its proof's estimate over the cards it fits (every card when `fits` is empty), seconds.
+    prove_secs: u64,
 }
 
 /// A held witness lock, as the prove and fulfil steps need it.
@@ -600,6 +691,13 @@ pub(crate) struct WitnessRuntime {
     cards: Mutex<Option<(usize, usize)>>,
     /// The cards (benchmark device ids) inline jobs are proving on, each tick (the brain's view).
     busy_cards: Mutex<Vec<String>>,
+    /// Jobs whose claim found no card it could take or queue for ([`take_card`]): their deferral
+    /// ends as a card frees ([`WitnessRuntime::wake_card_waits`]), not after its fixed retry.
+    card_waits: Mutex<HashSet<B256>>,
+    /// Jobs a freed card woke: their next look passes over their deferral once (`verdict_holds`).
+    /// Kept apart from the verdict itself, so a card that frees before the deferral is recorded
+    /// still wakes the job.
+    woken: Mutex<HashSet<B256>>,
     /// A brain recovery pass with a complete chain scan has handed over every witness lock it decided.
     brain_recovered: AtomicBool,
     /// Witness locks recovery handed over whose bundle is not pinned yet: eviction waits for them.
@@ -761,6 +859,8 @@ impl WitnessRuntime {
             execute_build: Mutex::new(None),
             cards: Mutex::new(None),
             busy_cards: Mutex::new(Vec::new()),
+            card_waits: Mutex::new(HashSet::new()),
+            woken: Mutex::new(HashSet::new()),
             brain_recovered: AtomicBool::new(false),
             unpinned_recoveries: Mutex::new(HashSet::new()),
             undecided: Mutex::new(HashSet::new()),
@@ -1203,29 +1303,77 @@ impl WitnessRuntime {
         Duration::from_secs(self.proving_timeout_secs.load(Ordering::Relaxed))
     }
 
+    /// A card freed since the brain's last view (an inline proof ended, or fewer inline jobs need
+    /// one) wakes the claims waiting for one ([`Self::wake_card_waits`]).
     pub(crate) fn note_cards(&self, inline_needing: usize, max_concurrent: usize, busy: Vec<String>) {
-        *lock(&self.busy_cards) = busy;
-        *lock(&self.cards) = Some((inline_needing, max_concurrent));
+        let freed = {
+            let mut cards = lock(&self.cards);
+            let mut busy_now = lock(&self.busy_cards);
+            let freed = cards.is_some_and(|(inline, max)| inline_needing < inline || max_concurrent > max)
+                || busy_now.iter().any(|c| !busy.contains(c));
+            *busy_now = busy;
+            *cards = Some((inline_needing, max_concurrent));
+            freed
+        };
+        if freed {
+            self.wake_card_waits();
+        }
+    }
+
+    /// Ends the deferral of every claim that found no card ([`take_card`]): a card may be free for it
+    /// now, and the brain's next tick looks at it again (`woken`).
+    fn wake_card_waits(&self) {
+        let jids: Vec<B256> = lock(&self.card_waits).drain().collect();
+        if jids.is_empty() {
+            return;
+        }
+        tracing::debug!("witness: a card freed; {} claim(s) waiting for one looked at again", jids.len());
+        let mut woken = lock(&self.woken);
+        if woken.len() >= PER_JOB_CAP {
+            woken.clear();
+        }
+        woken.extend(jids);
     }
 
     /// Witness locks held (or being recovered) or being claimed here: each holds a card.
+    #[cfg(test)]
     fn witness_locks(&self) -> usize {
         lock(&self.tasks).values().filter(|t| t.phase.holds_card()).count()
     }
 
-    /// Whether a card is free for one more witness lock (false until the brain has said). Advisory
-    /// (whether to start a simulation): the claim takes its card with [`Self::take_card`].
-    fn card_free(&self) -> bool {
-        let witness_locks = self.witness_locks();
-        lock(&self.cards).is_some_and(|(inline, max)| card_room(inline, witness_locks, max))
-    }
-
     /// [`take_card`] on this runtime's tasks and the brain's latest view of the cards, for a job
-    /// that fits `fits`.
-    fn take_card(&self, jid: B256, fits: &[String]) -> bool {
+    /// with `gate`'s terms. A job it turns away waits for a card to free ([`Self::wake_card_waits`]).
+    fn take_card(&self, jid: B256, gate: &GateOk) -> bool {
         let cards = *lock(&self.cards);
         let busy = lock(&self.busy_cards).clone();
-        take_card(&mut lock(&self.tasks), cards, &busy, jid, fits)
+        let queue = QueueTerms {
+            window: gate.window,
+            wait_secs: queue_wait_secs(self.proving_timeout().as_secs()),
+            prove_secs: gate.prove_secs,
+        };
+        let took = {
+            let mut tasks = lock(&self.tasks);
+            let had = tasks.get(&jid).is_some_and(|t| t.phase.holds_card());
+            let took = take_card(&mut tasks, cards, &busy, jid, &gate.fits, Some(queue));
+            if let Some(t) = tasks.get(&jid).filter(|t| took && !had && t.queued) {
+                tracing::info!(
+                    "witness job {}: no card free; its claim queues behind the proof on {} (~{} s to prove, {} s window, up to {} s wait allowed for)",
+                    short(jid),
+                    t.card.as_deref().unwrap_or("any card"),
+                    t.prove_secs,
+                    queue.window,
+                    queue.wait_secs
+                );
+            }
+            took
+        };
+        let mut waits = lock(&self.card_waits);
+        if took {
+            waits.remove(&jid);
+        } else {
+            waits.insert(jid);
+        }
+        took
     }
 
     /// [`give_back_card`] on this runtime's tasks.
@@ -1451,7 +1599,10 @@ impl WitnessRuntime {
         run::collateral::renew(jid);
         let now = now_unix();
         if let Some(until) = lock(&self.verdict_until).get(&jid).copied().filter(|t| *t > now) {
-            return unserved(verdict_set_aside(until, now));
+            // A deferral for want of a card, which has freed since, holds it back no longer.
+            if !lock(&self.woken).contains(&jid) {
+                return unserved(verdict_set_aside(until, now));
+            }
         }
         // A claim of ours may be pending or held (a journal entry, or a pin): recovery's, never
         // simulated again (§15.2 single flight: a pinned job is never re-simulated).
@@ -1472,9 +1623,10 @@ impl WitnessRuntime {
                 return unserved(UNSERVED_SET_ASIDE);
             }
         }
-        // Not now, and not the job's doing: no card free (inline work or witness locks fill them),
-        // or the host's prove-worker builds are not all known yet.
-        if !self.card_free() || self.worker_builds().is_none() {
+        // Not now, and not the job's doing: the brain has not said what its cards are doing yet, or
+        // the host's prove-worker builds are not all known yet. A busy card does not hold the
+        // simulation back: it runs on the CPU, and only the claim waits for a card ([`take_card`]).
+        if lock(&self.cards).is_none() || self.worker_builds().is_none() {
             return Route::Witness;
         }
         let token = AbortToken::new();
@@ -1713,6 +1865,10 @@ impl WitnessRuntime {
 
     /// A verdict for `jid` that holds now, read from the store when the in-memory cache has none.
     async fn verdict_holds(&self, store: &Arc<Store>, jid: B256) -> bool {
+        // Woken by a freed card: its deferral is passed over, this once.
+        if lock(&self.woken).remove(&jid) {
+            return false;
+        }
         let now = now_unix();
         if lock(&self.verdict_until).get(&jid).is_some_and(|t| *t > now) {
             return true;
@@ -1760,6 +1916,11 @@ impl WitnessRuntime {
 
     /// [`Self::record_verdict`], with the retry after `ttl_secs` instead of its plan's when given.
     async fn record_verdict_with(&self, jid: B256, caller: Address, reason: SkipReason, detail: &str, ttl_secs: Option<u64>) {
+        // Only a deferral waits for a card; a judgement of the job is not woken by one.
+        if reason != SkipReason::NotAdmitted {
+            lock(&self.card_waits).remove(&jid);
+            lock(&self.woken).remove(&jid);
+        }
         let store = self.store();
         let last = match &store {
             Some(s) => {
@@ -2326,8 +2487,14 @@ impl WitnessRuntime {
                 plan.margin,
                 fits.iter().map(|c| c.device.as_str()).collect::<Vec<_>>().join(", ")
             );
-            let fits = fits.into_iter().map(|c| c.device).collect();
-            Ok(Ok(GateOk { reservation, window: rec.fulfillment_timeout, fulfil_gas, exposure, fits }))
+            let fits = fits
+                .into_iter()
+                .map(|card| {
+                    let secs = estimate_prove_secs(cycles, &card.plan(plan.margin), c.execute_secs_per_po2);
+                    (card.device, secs)
+                })
+                .collect();
+            Ok(Ok(GateOk { reservation, window: rec.fulfillment_timeout, fulfil_gas, exposure, fits, prove_secs }))
         })
         .await
     }
@@ -2378,7 +2545,8 @@ impl WitnessRuntime {
     /// it bonds collateral (a pause, a jammed signer, funds, a card, serving switched off). The card
     /// is taken for `jid` here, in one step with its check ([`take_card`]); the caller gives it back
     /// when it does not claim.
-    async fn lock_held_back(&self, jid: B256, fulfil_gas: u64, fits: &[String]) -> Option<String> {
+    async fn lock_held_back(&self, jid: B256, gate: &GateOk) -> Option<String> {
+        let fulfil_gas = gate.fulfil_gas;
         if let Some(why) = self.claims_held().await {
             return Some(why.to_string());
         }
@@ -2404,8 +2572,12 @@ impl WitnessRuntime {
             return Some("every risc0 card is quarantined for witness proofs (post-lock failures)".into());
         }
         // Last, with nothing awaited after it: the card, checked and taken at once.
-        if !self.take_card(jid, fits) {
-            return Some("no card it fits is free for its proof (inline work or witness locks fill them)".into());
+        if !self.take_card(jid, gate) {
+            return Some(
+                "no card it fits is free for its proof, nor would its deadline cover waiting for one \
+                 (looked at again as a card frees)"
+                    .into(),
+            );
         }
         None
     }
@@ -2460,7 +2632,7 @@ impl WitnessRuntime {
         // The card this claim takes (below) goes back however the claim is not sent; a lock held
         // keeps it (`Phase::Locked`).
         let _card = CardTaken { rt: &**self, jid };
-        if let Some(why) = self.lock_held_back(jid, gate.fulfil_gas, &gate.fits).await {
+        if let Some(why) = self.lock_held_back(jid, &gate).await {
             // Not the job's doing: a short, deferred verdict, and the bundle stays for the next try.
             tracing::info!("witness job {}: not locked now — {}", short(jid), zkminer_chain::programs::sanitize_log(&why));
             self.record_verdict(jid, caller, SkipReason::NotAdmitted, &why).await;
@@ -2547,7 +2719,7 @@ impl WitnessRuntime {
             self.abandon_intent(jid, c.bundle, prior).await;
             return None;
         }
-        if let Some(why) = self.lock_held_back(jid, gate.fulfil_gas, &gate.fits).await {
+        if let Some(why) = self.lock_held_back(jid, &gate).await {
             self.abandon_intent(jid, c.bundle, prior).await;
             tracing::info!("witness job {}: not locked now — {}", short(jid), zkminer_chain::programs::sanitize_log(&why));
             self.record_verdict(jid, caller, SkipReason::NotAdmitted, &why).await;
@@ -3117,23 +3289,34 @@ impl WitnessRuntime {
             let timeout = self.proving_timeout();
             // The cards it fits in the time left, fastest first: the dispatcher sends it to no other
             // (none fits: any card, as before).
-            let fits: Vec<String> = {
+            // Its estimate on each of its slots goes with it to the card line, where it goes first
+            // (`with_card_priority`) except ahead of an inline job that would miss its latest start
+            // behind it: that is judged by this estimate.
+            let (fits, estimates): (Vec<String>, HashMap<String, Duration>) = {
                 let halted = l.record.po2_results.iter().filter(|r| r.exit == GuestExit::Halted(0));
                 let cycles = halted.map(|r| r.cycles).max().unwrap_or(0);
                 let execute_secs = l.record.execute_ms_per_po2.unwrap_or(0).div_ceil(1000);
                 let budget = run::deadline_proof_budget(cutoff).map(|b| b.as_secs());
                 let po2s: Vec<u8> = executed.iter().filter_map(|p| u8::try_from(*p).ok()).collect();
-                let (_, fits) = self.prove_plan(&po2s).await.for_job(cycles, execute_secs, timeout.as_secs(), |need| {
-                    budget.is_none_or(|b| need <= b)
-                });
-                fits.into_iter().map(|c| c.device).collect()
+                let plan = self.prove_plan(&po2s).await;
+                let (_, fits) = plan.for_job(cycles, execute_secs, timeout.as_secs(), |need| budget.is_none_or(|b| need <= b));
+                let estimates = all
+                    .iter()
+                    .filter_map(|(slot, _)| {
+                        let device = zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(slot);
+                        let card = plan.cards.iter().find(|c| c.device == device)?;
+                        let secs = estimate_prove_secs(cycles, &card.plan(plan.margin), execute_secs);
+                        Some((slot.clone(), Duration::from_secs(secs)))
+                    })
+                    .collect();
+                (fits.into_iter().map(|c| c.device).collect(), estimates)
             };
             let (elf, sizes2, excl, dis, program_id) = (l.elf.clone(), sizes.clone(), excluded.clone(), disabled.clone(), l.record.image_id.0);
             let progress = self.progress_callback(jid);
             let (res, used) = tokio::task::spawn_blocking(move || {
                 let mut used = None;
                 let size_on = |slot: &str| sizes2.get(slot).map(|p| vec![*p]).unwrap_or_default();
-                let r = pool.prove_witness_min_vram(
+                let prove = || pool.prove_witness_min_vram(
                     zkminer_prover_protocol::BACKEND_RISC0,
                     &elf,
                     &wp,
@@ -3150,6 +3333,9 @@ impl WitnessRuntime {
                     zkminer_prover::dispatcher::JobCards { eligible: &fits, order: &fits },
                     0,
                 );
+                let r = zkminer_prover::dispatcher::with_slot_estimates(estimates, || {
+                    zkminer_prover::dispatcher::with_card_priority(prove)
+                });
                 (r, used)
             })
             .await
@@ -4615,6 +4801,43 @@ mod tests {
         assert_eq!(rt.caller_post_lock_failures_now(c).await, 1);
     }
 
+    /// A claim that found no card is looked at again as one frees (an inline proof ends, fewer inline
+    /// jobs need a card, a witness lock ends), not after its fixed retry: its deferral is passed over
+    /// once, even when the card freed before the deferral was recorded. A judgement of the job is
+    /// never passed over.
+    #[tokio::test]
+    async fn a_freed_card_wakes_a_claim_that_waited_for_one() {
+        let (rt, s) = test_runtime(true).await;
+        let store = s.as_ref().unwrap().store.clone();
+        let (jid, other) = (B256::repeat_byte(0xd1), B256::repeat_byte(0xd2));
+        let gpu = vec!["gpu0".to_string()];
+        rt.note_cards(1, 1, gpu.clone());
+        lock(&rt.card_waits).insert(jid);
+        rt.record_verdict(jid, Address::ZERO, SkipReason::NotAdmitted, "no card").await;
+        assert!(rt.verdict_holds(&store, jid).await);
+        rt.note_cards(1, 1, gpu.clone());
+        assert!(rt.verdict_holds(&store, jid).await, "nothing freed");
+        rt.note_cards(1, 1, Vec::new());
+        assert!(!rt.verdict_holds(&store, jid).await, "the inline proof ended: passed over once");
+        assert!(rt.verdict_holds(&store, jid).await, "then it holds again");
+        // Freed before its deferral is recorded: still woken.
+        lock(&rt.card_waits).insert(jid);
+        rt.note_cards(0, 1, Vec::new());
+        rt.record_verdict(jid, Address::ZERO, SkipReason::NotAdmitted, "no card").await;
+        assert!(!rt.verdict_holds(&store, jid).await, "fewer inline jobs need a card");
+        // A witness lock that ends wakes it too.
+        rt.note_cards(0, 1, Vec::new());
+        lock(&rt.card_waits).insert(jid);
+        lock(&rt.tasks).insert(other, Task::new(AbortToken::new(), Phase::Locked));
+        drop(TaskEntry { rt: rt.clone(), job_id: other });
+        assert!(!rt.verdict_holds(&store, jid).await, "the witness lock ended");
+        // A judgement recorded meanwhile is not woken.
+        lock(&rt.card_waits).insert(jid);
+        rt.record_verdict(jid, Address::ZERO, SkipReason::BelowReservation, "price").await;
+        rt.note_cards(0, 2, Vec::new());
+        assert!(rt.verdict_holds(&store, jid).await);
+    }
+
     /// The job's post-lock verdict lasted 8 days, and an Open job can be locked long after: it now
     /// lasts until the job is terminal, across restarts (it is in the store).
     #[tokio::test]
@@ -4684,42 +4907,42 @@ mod tests {
         let (a, b) = (B256::repeat_byte(0xa), B256::repeat_byte(0xb));
         let one_card = Some((0, 1));
         let mut tasks: HashMap<B256, Task> = [(a, task(Phase::Simulating)), (b, task(Phase::Simulating))].into();
-        assert!(take_card(&mut tasks, one_card, &[], a, &[]));
+        assert!(take_card(&mut tasks, one_card, &[], a, &[], None));
         assert_eq!(tasks[&a].phase, Phase::Claiming);
         assert!(
-            !take_card(&mut tasks, one_card, &[], b, &[]),
+            !take_card(&mut tasks, one_card, &[], b, &[], None),
             "the card is taken"
         );
         assert!(
-            take_card(&mut tasks, one_card, &[], a, &[]),
+            take_card(&mut tasks, one_card, &[], a, &[], None),
             "the claim's second check keeps its own card"
         );
         give_back_card(&mut tasks, a);
         assert_eq!(tasks[&a].phase, Phase::Simulating);
         assert!(
-            take_card(&mut tasks, one_card, &[], b, &[]),
+            take_card(&mut tasks, one_card, &[], b, &[], None),
             "given back: the other claims"
         );
         tasks.get_mut(&b).unwrap().phase = Phase::Locked;
         give_back_card(&mut tasks, b);
         assert_eq!(tasks[&b].phase, Phase::Locked, "a held lock keeps its card");
-        assert!(!take_card(&mut tasks, one_card, &[], a, &[]));
+        assert!(!take_card(&mut tasks, one_card, &[], a, &[], None));
         tasks.remove(&b);
         assert!(
-            take_card(&mut tasks, one_card, &[], a, &[]),
+            take_card(&mut tasks, one_card, &[], a, &[], None),
             "the lock ended"
         );
         // Inline work needing a card, and no word from the brain yet.
         assert!(
-            !take_card(&mut tasks, Some((1, 2)), &[], b, &[]),
+            !take_card(&mut tasks, Some((1, 2)), &[], b, &[], None),
             "no task for it"
         );
         tasks.insert(b, task(Phase::Simulating));
         assert!(
-            !take_card(&mut tasks, Some((1, 2)), &[], b, &[]),
+            !take_card(&mut tasks, Some((1, 2)), &[], b, &[], None),
             "a's claim and one inline job fill two cards"
         );
-        assert!(!take_card(&mut tasks, None, &[], b, &[]));
+        assert!(!take_card(&mut tasks, None, &[], b, &[], None));
     }
 
     /// A job that fits only some cards claims only while one of them is free: not proving an inline
@@ -4737,7 +4960,8 @@ mod tests {
             two_cards,
             std::slice::from_ref(&fast),
             a,
-            std::slice::from_ref(&fast)
+            &[(fast.clone(), 60)],
+            None
         ));
         assert_eq!(tasks[&a].phase, Phase::Simulating);
         // One that fits both books the free 4070.
@@ -4746,7 +4970,8 @@ mod tests {
             two_cards,
             std::slice::from_ref(&fast),
             a,
-            &[fast.clone(), slow.clone()]
+            &[(fast.clone(), 60), (slow.clone(), 240)],
+            None
         ));
         assert_eq!(tasks[&a].card.as_deref(), Some("gpu1"));
         // The 4070 booked: the next job fitting only it waits; the 5090 once free takes the other.
@@ -4755,14 +4980,16 @@ mod tests {
             two_cards,
             &[],
             b,
-            std::slice::from_ref(&slow)
+            &[(slow.clone(), 240)],
+            None
         ));
         assert!(take_card(
             &mut tasks,
             two_cards,
             &[],
             b,
-            &[fast.clone(), slow.clone()]
+            &[(fast.clone(), 60), (slow.clone(), 240)],
+            None
         ));
         assert_eq!(tasks[&b].card.as_deref(), Some("gpu0"));
         // Given back, the booking goes with it.
@@ -4773,12 +5000,13 @@ mod tests {
             two_cards,
             &[],
             a,
-            std::slice::from_ref(&slow)
+            &[(slow.clone(), 240)],
+            None
         ));
         // A job that fits any card (none named) goes by the count alone.
         tasks.insert(B256::repeat_byte(0xc), task(Phase::Simulating));
         assert!(
-            !take_card(&mut tasks, two_cards, &[], B256::repeat_byte(0xc), &[]),
+            !take_card(&mut tasks, two_cards, &[], B256::repeat_byte(0xc), &[], None),
             "two cards, two held"
         );
         assert!(take_card(
@@ -4786,7 +5014,8 @@ mod tests {
             Some((0, 3)),
             &[],
             B256::repeat_byte(0xc),
-            &[]
+            &[],
+            None
         ));
         assert_eq!(tasks[&B256::repeat_byte(0xc)].card, None);
     }
@@ -4804,7 +5033,7 @@ mod tests {
                 let (tasks, barrier, j) = (tasks.clone(), barrier.clone(), *j);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    take_card(&mut lock(&tasks), Some((0, 1)), &[], j, &[])
+                    take_card(&mut lock(&tasks), Some((0, 1)), &[], j, &[], None)
                 })
             })
             .collect::<Vec<_>>()
@@ -4813,6 +5042,49 @@ mod tests {
             .sum();
         assert_eq!(won, 1);
         assert_eq!(lock(&tasks).values().filter(|t| t.phase == Phase::Claiming).count(), 1);
+    }
+
+    /// With no card free, a claim queues behind a busy card when its window covers the wait for it
+    /// (two proving caps), the witness proofs booked there and its own proof, with every margin; one
+    /// whose window does not, or past `max_concurrent` queued claims, waits for a card as before.
+    #[test]
+    fn a_claim_queues_behind_a_busy_card_when_its_window_covers_the_wait() {
+        let (a, b, c) = (B256::repeat_byte(0xa), B256::repeat_byte(0xb), B256::repeat_byte(0xc));
+        let gpu = "gpu-rocm0".to_string();
+        let fits = [(gpu.clone(), 10)];
+        let busy = std::slice::from_ref(&gpu);
+        let terms = |window| Some(QueueTerms { window, wait_secs: queue_wait_secs(3600), prove_secs: 10 });
+        let mut tasks: HashMap<B256, Task> =
+            [(a, task(Phase::Simulating)), (b, task(Phase::Simulating)), (c, task(Phase::Simulating))].into();
+        // The one card proves an inline job and two more inline jobs wait: no card is free.
+        let cards = Some((3, 1));
+        assert!(!take_card(&mut tasks, cards, busy, a, &fits, None), "no queueing without terms");
+        // A 4.5-hour window covers two hour-long proofs ahead and its own 10 s.
+        assert!(take_card(&mut tasks, cards, busy, a, &fits, terms(16_200)));
+        assert_eq!((tasks[&a].phase, tasks[&a].card.as_deref(), tasks[&a].queued), (Phase::Claiming, Some("gpu-rocm0"), true));
+        assert_eq!(tasks[&a].prove_secs, 10);
+        // An hour's window does not.
+        assert!(!take_card(&mut tasks, cards, busy, b, &fits, terms(3_600)));
+        // One queued claim per proof at once (the cap is 1 here).
+        assert!(!take_card(&mut tasks, cards, busy, b, &fits, terms(16_200)));
+        assert!(take_card(&mut tasks, Some((3, 2)), busy, b, &fits, terms(16_200)));
+        // The witness proofs booked ahead count: at exactly the margin, one more 10 s proof does not
+        // fit.
+        let need = |ahead: u64| {
+            queue_wait_secs(3600) + ahead + 10 + run::DEADLINE_FULFILL_MARGIN_SECS + run::MIN_ATTEMPT_BUDGET_SECS
+                + super::super::policy::CLAIM_MINE_ALLOWANCE_SECS
+        };
+        assert!(!take_card(&mut tasks, Some((3, 3)), busy, c, &fits, terms(need(10))), "a and b are booked ahead");
+        assert!(take_card(&mut tasks, Some((3, 3)), busy, c, &fits, terms(need(20))));
+        // Given back, the booking and its queueing go.
+        give_back_card(&mut tasks, c);
+        assert_eq!((tasks[&c].card.as_deref(), tasks[&c].prove_secs, tasks[&c].queued), (None, 0, false));
+        // A free card (one neither proving nor booked) is still taken outright, not queued.
+        tasks.insert(B256::repeat_byte(0xd), task(Phase::Simulating));
+        let both = [(gpu.clone(), 10), ("gpu-rocm1".to_string(), 30)];
+        assert!(take_card(&mut tasks, Some((0, 4)), busy, B256::repeat_byte(0xd), &both, terms(16_200)));
+        assert_eq!(tasks[&B256::repeat_byte(0xd)].card.as_deref(), Some("gpu-rocm1"));
+        assert!(!tasks[&B256::repeat_byte(0xd)].queued);
     }
 
     #[test]
