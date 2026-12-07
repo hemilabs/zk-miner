@@ -28,25 +28,39 @@
 //! Needs a delegated cgroup (`systemd-run --user --scope -p Delegate=yes`); skipped otherwise,
 //! unless `ZKMINER_SANDBOX_TESTS_REQUIRED` is set.
 
+#[cfg(target_os = "linux")]
 use std::io::{Read, Write};
+#[cfg(target_os = "linux")]
 use std::net::{SocketAddr, TcpListener};
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
+#[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use zkminer_witness_broker::connector::client::request_blocking;
+#[cfg(target_os = "linux")]
 use zkminer_witness_broker::connector::{Connector, Request, SessionEnd, Status};
+#[cfg(target_os = "linux")]
 use zkminer_witness_broker::egress::{NetMode, Role};
+#[cfg(target_os = "linux")]
 use zkminer_witness_broker::BrokerConfig;
+#[cfg(target_os = "linux")]
 use zkminer_witness_sandbox::{
     delegated_root, landlock_abi, prepare_command, restrict_self, seal_socket_creation, Cgroup, CgroupSpec, Profile,
     SandboxError, MIN_LANDLOCK_ABI,
 };
 
+#[cfg(target_os = "linux")]
 const CHILD: &str = "ZKMINER_BROKER_ESCAPE_CHILD";
+#[cfg(target_os = "linux")]
 const CONNECTOR_FD: RawFd = 3;
 
+#[cfg(target_os = "linux")]
 fn main() {
     match std::env::var(CHILD).ok().as_deref() {
         Some(mode) => std::process::exit(child(mode)),
@@ -57,8 +71,10 @@ fn main() {
 // ------------------------------------------------------------------------------------------------
 // The probe (the compromised broker).
 
+#[cfg(target_os = "linux")]
 struct Report(Vec<(String, bool, String)>);
 
+#[cfg(target_os = "linux")]
 impl Report {
     fn check(&mut self, name: &str, ok: bool, detail: impl Into<String>) {
         let detail = detail.into();
@@ -67,10 +83,12 @@ impl Report {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
+#[cfg(target_os = "linux")]
 fn loopback(port: u16) -> libc::sockaddr_in {
     // SAFETY: an all-zero sockaddr_in is valid.
     let mut a: libc::sockaddr_in = unsafe { std::mem::zeroed() };
@@ -80,6 +98,7 @@ fn loopback(port: u16) -> libc::sockaddr_in {
     a
 }
 
+#[cfg(target_os = "linux")]
 /// `r < 0` with `EPERM` (the filter) or `EACCES` (Landlock).
 fn denied(r: libc::c_long) -> (bool, String) {
     if r >= 0 {
@@ -89,10 +108,13 @@ fn denied(r: libc::c_long) -> (bool, String) {
     ((e == libc::EPERM || e == libc::EACCES), format!("errno {e}"))
 }
 
+#[cfg(target_os = "linux")]
 /// What the probe writes on its handed sockets, as the endpoints must receive it.
 const V4_BYTES: &[&[u8]] = &[b"probe", b"|pktinfo", b"|retopts", b"|ttl0", b"|tos"];
+#[cfg(target_os = "linux")]
 const V6_BYTES: &[&[u8]] = &[b"probe6", b"|rthdr", b"|rthdr-bad", b"|2292", b"|pktinfo6", b"|nexthop", b"|hoplimit", b"|tclass"];
 
+#[cfg(target_os = "linux")]
 /// Every refused socket option on a handed socket: the filter's `EPERM`, and `TCP_NODELAY` works.
 fn socket_options(r: &mut Report, name: &str, fd: RawFd) {
     let wrong: Vec<String> = zkminer_witness_sandbox::REFUSED_SOCKET_OPTIONS
@@ -108,6 +130,7 @@ fn socket_options(r: &mut Report, name: &str, fd: RawFd) {
     r.check(&format!("{name}_nodelay"), nd.is_ok(), format!("{nd:?}"));
 }
 
+#[cfg(target_os = "linux")]
 /// `sendmsg(fd, payload)` with one control message `(level, type, data)`: the bytes sent, or the
 /// errno.
 fn send_with_cmsg(fd: RawFd, payload: &[u8], level: libc::c_int, ty: libc::c_int, data: &[u8]) -> Result<usize, i32> {
@@ -136,6 +159,7 @@ fn send_with_cmsg(fd: RawFd, payload: &[u8], level: libc::c_int, ty: libc::c_int
     }
 }
 
+#[cfg(target_os = "linux")]
 /// IP-level ancillary data on a handed TCP socket. Each message is malformed or out of range, so
 /// a kernel that parsed it would refuse the send (`EINVAL`/`ENODEV`, as for UDP): TCP ignores
 /// them, every send goes through whole, and the endpoint gets the bytes (checked by the parent).
@@ -185,6 +209,7 @@ fn ancillary_data(r: &mut Report, name: &str, fd: RawFd, v6: bool) {
     r.check(&format!("{name}_so_mark_cmsg"), mark == Err(libc::EPERM), format!("{mark:?}"));
 }
 
+#[cfg(target_os = "linux")]
 fn child(mode: &str) -> i32 {
     let port: u16 = std::env::var("ESCAPE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(0);
     let port6: u16 = std::env::var("ESCAPE_PORT6").ok().and_then(|p| p.parse().ok()).unwrap_or(0);
@@ -309,6 +334,7 @@ fn child(mode: &str) -> i32 {
 // ------------------------------------------------------------------------------------------------
 // The miner's side.
 
+#[cfg(target_os = "linux")]
 fn skip(reason: &str) {
     if std::env::var_os("ZKMINER_SANDBOX_TESTS_REQUIRED").is_some() {
         panic!("broker_escape: sandbox unavailable: {reason}");
@@ -316,6 +342,7 @@ fn skip(reason: &str) {
     eprintln!("SKIPPED broker_escape: {reason}");
 }
 
+#[cfg(target_os = "linux")]
 fn parent() {
     let abi = landlock_abi();
     if abi < MIN_LANDLOCK_ABI {
@@ -332,6 +359,7 @@ fn parent() {
     println!("broker_escape: 2 scenarios passed");
 }
 
+#[cfg(target_os = "linux")]
 /// Runs the probe with `connector` serving its fd 3; returns its stdout and the session's end.
 async fn run_probe(root: &std::path::Path, connector: std::sync::Arc<Connector>, mode: &str, (port, port6): (u16, u16), other: u16) -> (String, SessionEnd) {
     let (ours, theirs) = UnixStream::pair().unwrap();
@@ -362,17 +390,20 @@ async fn run_probe(root: &std::path::Path, connector: std::sync::Arc<Connector>,
     (stdout, end)
 }
 
+#[cfg(target_os = "linux")]
 fn accepted(l: &TcpListener) -> Vec<std::net::TcpStream> {
     l.set_nonblocking(true).unwrap();
     std::iter::from_fn(|| l.accept().ok().map(|(s, _)| s)).collect()
 }
 
+#[cfg(target_os = "linux")]
 fn config(dir: &std::path::Path, text: &str, mode: NetMode) -> BrokerConfig {
     let path = dir.join("broker.toml");
     std::fs::write(&path, zkminer_witness_broker::testkit::config_text(dir, text)).unwrap();
     BrokerConfig::load_for_connector(&path, mode).expect("the miner loads the config")
 }
 
+#[cfg(target_os = "linux")]
 /// Developer mode: the configured endpoint is reachable, nothing else is.
 async fn developer_mode(root: &std::path::Path) {
     let node = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -419,6 +450,7 @@ async fn developer_mode(root: &std::path::Path) {
     println!("broker_escape developer mode: {} checks passed, 2 connections, to the configured endpoints", stdout.matches(" PASS ").count());
 }
 
+#[cfg(target_os = "linux")]
 /// Public mode: a configured host name that answers loopback gets the compromised broker nothing.
 async fn public_mode(root: &std::path::Path) {
     let node = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -455,3 +487,7 @@ async fn public_mode(root: &std::path::Path) {
     assert_eq!(connector.stats.attempts.load(std::sync::atomic::Ordering::Relaxed), 0, "no connection was even tried");
     println!("broker_escape public mode: {} checks passed, no connection", stdout.matches(" PASS ").count());
 }
+
+/// Elsewhere this test has nothing to run.
+#[cfg(not(target_os = "linux"))]
+fn main() {}

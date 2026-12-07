@@ -692,7 +692,10 @@ escape its executor:
 - **Low integrity, by default.** Each worker is created suspended, lowered to Low and resumed
   in a job of its own (no desktop, clipboard or breakaway). `ZKMINER_WINDOWS_LOW_IL_WORKERS=0`
   runs them at Medium instead, as the operator's own processes; that is paged at every start
-  (`PAGE: MEDIUM-WORKERS`) and `zkminer doctor` warns.
+  (`PAGE: MEDIUM-WORKERS`) and `zkminer doctor` warns. A Low worker's token is the operator's
+  with one rarely granted group deny-only (the *marker*, `zkminer_prover_protocol::logon`): the
+  witness sandboxes' processes are created granted to it, not to the user, so a worker gets
+  nothing of them before they are locked down (`ZKMINER_WORKER_KEEP_MARKER=1` opts out).
 - **The key.** The key file, `~/.zkminer/.env` and the job journal carry a Medium no-read-up
   label, read back after it is set. A file the account can neither label nor, as its owner, open
   to labelling (one another account owns and made private to it without `WO`) is paged
@@ -757,6 +760,19 @@ route, a per-packet `SO_MARK`, needs `CAP_NET_ADMIN`; every sandbox drops all ca
 starts, whoever runs the miner. The builder runner and the execute worker may set only the socket
 timeouts (`SO_RCVTIMEO`/`SO_SNDTIMEO`, which the runner uses on its job socket), so a socket that
 reached one of them (passed over the runner's job socket) cannot be re-routed there either.
+
+**On Windows** there is no seccomp or Landlock. The broker, the builder runner and the execute
+worker each run in an AppContainer of their own (one per process) holding only its role's own
+capability (which grants no network: files only), in a job object (memory cap,
+one process, kill-on-close) and under process mitigations (no child processes, win32k off). An
+AppContainer without a network capability has no outbound connection and no loopback: the broker may
+create a socket, but its `connect` fails (`WSAEACCES`). The connector hands it connected sockets
+with `WSADuplicateSocketW` over named pipes the miner created, in place of `SCM_RIGHTS` over a
+Unix socket pair. There is no socket-option filter: a handed socket is connected already and
+cannot be connected elsewhere, but the broker can still set options on it (`IP_OPTIONS` among
+them), which the Linux filter refuses. That is a weaker point of the Windows broker. See
+[docs/witness-construction-jobs.md](docs/witness-construction-jobs.md) §10.5 for the whole mapping
+and what is weaker.
 
 Every connection the broker uses is made by the **connector**, in the miner
 (`crates/zkminer-witness-broker/src/connector`, run by `zkminer-witness-host`): the broker sends a

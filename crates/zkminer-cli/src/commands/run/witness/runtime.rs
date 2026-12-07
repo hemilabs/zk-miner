@@ -1,5 +1,13 @@
-//! The witness runtime (Linux): what serves witness-construction jobs in a running miner
+//! The witness runtime (Linux and Windows): what serves witness-construction jobs in a running miner
 //! (docs/witness-construction-jobs.md §5.2, §15, §17, §18).
+//!
+//! **Windows.** The sandboxed children (the builder runner, the execute worker, the broker) run in
+//! AppContainers and job objects (`zkminer-witness-winsandbox`), each job object holding its own
+//! limits: there is no delegated cgroup to find, and the host's calls that take a cgroup root get an
+//! empty path they ignore. The sandbox self-test is `zkminer_witness_host::sandbox_check::self_test`
+//! (`zkminer-witness-winsandbox-probe` in every role), run on a thread of its own at startup and
+//! hourly, exactly where Linux runs `zkminer_witness_sandbox::self_test`; serving stays off unless it
+//! passes. Everything else is the same code.
 //!
 //! - **Startup** ([`WitnessRuntime::start`]): the retention store is opened whenever `[retention]` is
 //!   configured (held witness locks are proven from it even with serving off). Serving needs
@@ -70,7 +78,9 @@ use zkminer_chain::jobs::{
     JOB_STATUS_OPEN, MAX_JOURNAL_BYTES, MAX_REOPEN_COUNT,
 };
 use zkminer_chain::rpc_meter::{with_lane, Lane};
-use zkminer_config::witness::{effective_summary, rate_expiry, validate, SandboxModeConfig, WitnessConfig};
+#[cfg(target_os = "linux")]
+use zkminer_config::witness::SandboxModeConfig;
+use zkminer_config::witness::{effective_summary, rate_expiry, validate, WitnessConfig};
 use zkminer_config::witness::RetentionConfig;
 use zkminer_config::ZkMinerConfig;
 use zkminer_contracts::bindings::{JobDescriptor, JobRecord};
@@ -96,6 +106,12 @@ use zkminer_witness_store::{
 };
 
 use super::super as run;
+
+/// The sandbox self-test's probe binary, beside the miner's other binaries.
+#[cfg(target_os = "linux")]
+const PROBE_BINARY: &str = zkminer_witness_sandbox::probe::PROBE_BINARY;
+#[cfg(windows)]
+const PROBE_BINARY: &str = paths::PROBE_BINARY;
 use super::policy::{
     caller_admitted, caller_tally_key, card_room, claims_held_reason, deadline_fits, device_caller_tally_key,
     device_tally_key, divergence_reusable, elf_image_id_outcome, eligible_cards, estimate_prove_secs,
@@ -134,6 +150,11 @@ const MAX_CONCURRENT_CLASSIFICATIONS: usize = 4;
 /// A classification that failed is tried again after this long (the job stays off the inline path
 /// meanwhile: the inline path could not read its descriptor either).
 const CLASSIFY_RETRY: Duration = Duration::from_secs(30);
+
+/// How soon a job ready to claim but waiting for its collateral room ([`CapWait`]) is looked at
+/// again: often enough to take the room its reservation keeps once the held locks settle, well
+/// inside the reservation's lifetime (`run::collateral::RESERVATION_TTL`), which each retry renews.
+const CAP_WAIT_RETRY_SECS: u64 = 10;
 /// Bound on one descriptor or ELF fetch before a simulation.
 const FETCH_BUDGET: Duration = Duration::from_secs(120);
 /// risc0's default keccak po2, used unless `RISC0_KECCAK_PO2` says otherwise (the workers read the
@@ -213,53 +234,135 @@ struct Task {
     /// The card (benchmark device id) [`take_card`] booked for its proof, while it holds one: no
     /// other witness claim takes that card meanwhile. `None`: any card (the job fits every one).
     card: Option<String>,
+    /// Its proof's estimate on that card (seconds), while it holds one: what a claim queued behind
+    /// it there counts for it.
+    prove_secs: u64,
+    /// Its card was busy when it was booked: the claim queued behind the proof running there
+    /// ([`take_card`]).
+    queued: bool,
 }
 
 impl Task {
     fn new(token: AbortToken, phase: Phase) -> Self {
-        Task { token, phase, card: None }
+        Task { token, phase, card: None, prove_secs: 0, queued: false }
     }
 }
 
-/// Takes a card for `jid`'s claim, in one step with the check that one is free: under the tasks
-/// lock, a task that is simulating becomes `Claiming` only while the inline jobs needing a card
-/// (`cards`, the brain's latest view) and every task already holding one leave room under the cap,
-/// and, when the job fits only some cards (`fits`, benchmark device ids, fastest first; empty: any
-/// card), one of those is neither proving an inline job (`busy`, the brain's view) nor booked by
-/// another witness claim. That card is booked for it. A count alone claimed a job that fits only
-/// the busy 5090 while the 4070 was free, and its proof waited there past its cutoff. Two
-/// simulations that finish together can then never both claim the host's last card. `true` also
-/// when the task already holds one; `false` when no card is free, the brain has not said yet, or
-/// `jid` has no task.
-fn take_card(tasks: &mut HashMap<B256, Task>, cards: Option<(usize, usize)>, busy: &[String], jid: B256, fits: &[String]) -> bool {
+/// What a witness claim may queue behind busy cards with ([`take_card`]): its window, the wait it
+/// allows for before its card is free, and its proof's estimate when it fits any card.
+#[derive(Debug, Clone, Copy)]
+struct QueueTerms {
+    /// The job's `fulfillmentTimeout`: a lock taken now ends this long after.
+    window: u64,
+    /// The longest its card can stay busy before its proof starts ([`queue_wait_secs`]).
+    wait_secs: u64,
+    /// Its proof's estimate over every card, for a job that fits any card (`fits` empty).
+    prove_secs: u64,
+}
+
+/// The longest a witness proof may wait for a busy card before it starts: the proof running there,
+/// and one inline proof that cannot wait behind it (it would miss its latest start: the card line
+/// lets it go first, `with_card_priority`), each at most the per-attempt proving cap
+/// (`proving_timeout_secs`, which the watchdog enforces). Other witness proofs booked on the card
+/// count on top ([`take_card`]); inline work queued behind it does not, since a witness proof goes
+/// first in the card line.
+fn queue_wait_secs(proving_timeout_secs: u64) -> u64 {
+    proving_timeout_secs.saturating_mul(2)
+}
+
+/// Takes a card for `jid`'s claim, in one step with the check that one is free or that the claim
+/// may queue for one. Under the tasks lock, a task that is simulating becomes `Claiming` (its card
+/// booked) when:
+///
+/// - a card is free for it: the inline jobs needing a card (`cards`, the brain's latest view) and
+///   every task already holding one leave room under the cap, and, when the job fits only some
+///   cards (`fits`, benchmark device ids with its estimate there, fastest first; empty: any card),
+///   one of those is neither proving an inline job (`busy`, the brain's view) nor booked by another
+///   witness claim. A count alone claimed a job that fits only the busy 5090 while the 4070 was
+///   free, and its proof waited there past its cutoff. Two simulations that finish together can
+///   then never both claim the host's last card; or
+/// - none is, and `queue` lets it wait for one: on a card it fits, the wait its terms allow for
+///   ([`queue_wait_secs`]), the witness proofs already booked there and its own proof fit its
+///   window with the margins every claim keeps ([`deadline_fits`]). It goes first in the card line
+///   once locked (`with_card_priority`), so inline work claimed after it does not hold it back. At
+///   most `max_concurrent` claims wait so at once. A witness proof is small next to its window
+///   (seconds against hours): claiming only on a free card left it behind every inline job claimed
+///   meanwhile, for half an hour on one busy card.
+///
+/// `true` also when the task already holds one; `false` when neither holds, the brain has not said
+/// yet, or `jid` has no task.
+fn take_card(
+    tasks: &mut HashMap<B256, Task>,
+    cards: Option<(usize, usize)>,
+    busy: &[String],
+    jid: B256,
+    fits: &[(String, u64)],
+    queue: Option<QueueTerms>,
+) -> bool {
     match tasks.get(&jid).map(|t| t.phase) {
         None => return false,
         Some(p) if p.holds_card() => return true,
         Some(_) => {}
     }
-    let held = tasks.values().filter(|t| t.phase.holds_card()).count();
-    if !cards.is_some_and(|(inline, max)| card_room(inline, held, max)) {
+    let Some((inline, max)) = cards else {
         return false;
-    }
-    let card = if fits.is_empty() {
+    };
+    let holding: Vec<&Task> = tasks.values().filter(|t| t.phase.holds_card()).collect();
+    let booked: Vec<&String> = holding.iter().filter_map(|t| t.card.as_ref()).collect();
+    let any_card_secs = queue.map_or(0, |q| q.prove_secs);
+    // A card free now.
+    let free = if !card_room(inline, holding.len(), max) {
         None
+    } else if fits.is_empty() {
+        Some((None, any_card_secs))
     } else {
-        let booked: Vec<&String> = tasks
-            .values()
-            .filter(|t| t.phase.holds_card())
-            .filter_map(|t| t.card.as_ref())
-            .collect();
-        match fits
-            .iter()
-            .find(|d| !busy.contains(d) && !booked.contains(d))
-        {
-            Some(d) => Some(d.clone()),
-            None => return false,
+        fits.iter()
+            .find(|(d, _)| !busy.contains(d) && !booked.contains(&d))
+            .map(|(d, secs)| (Some(d.clone()), *secs))
+    };
+    let (card, prove_secs, queued) = match free {
+        Some((card, secs)) => (card, secs, false),
+        None => {
+            let Some(q) = queue else {
+                return false;
+            };
+            if holding.iter().filter(|t| t.queued).count() >= max.max(1) {
+                return false;
+            }
+            // The witness proofs booked on `card` (one booked for any card may land there too).
+            let ahead = |card: Option<&String>| -> u64 {
+                holding
+                    .iter()
+                    .filter(|t| card.is_none() || t.card.is_none() || t.card.as_ref() == card)
+                    .map(|t| t.prove_secs)
+                    .fold(0u64, u64::saturating_add)
+            };
+            let options: Vec<(Option<String>, u64)> = if fits.is_empty() {
+                vec![(None, any_card_secs)]
+            } else {
+                fits.iter().map(|(d, secs)| (Some(d.clone()), *secs)).collect()
+            };
+            let Some((card, secs, _)) = options
+                .into_iter()
+                .map(|(card, secs)| {
+                    let need = q.wait_secs.saturating_add(ahead(card.as_ref())).saturating_add(secs);
+                    (card, secs, need)
+                })
+                .filter(|(_, _, need)| {
+                    deadline_fits(q.window, *need, run::DEADLINE_FULFILL_MARGIN_SECS, run::MIN_ATTEMPT_BUDGET_SECS)
+                })
+                .min_by_key(|(_, _, need)| *need)
+            else {
+                return false;
+            };
+            (card, secs, true)
         }
     };
     if let Some(t) = tasks.get_mut(&jid) {
         t.phase = Phase::Claiming;
         t.card = card;
+        t.prove_secs = prove_secs;
+        t.queued = queued;
     }
     true
 }
@@ -271,6 +374,8 @@ fn give_back_card(tasks: &mut HashMap<B256, Task>, jid: B256) {
         if t.phase == Phase::Claiming {
             t.phase = Phase::Simulating;
             t.card = None;
+            t.prove_secs = 0;
+            t.queued = false;
         }
     }
 }
@@ -332,7 +437,11 @@ struct TaskEntry {
 
 impl Drop for TaskEntry {
     fn drop(&mut self) {
-        lock(&self.rt.tasks).remove(&self.job_id);
+        let held_card = lock(&self.rt.tasks).remove(&self.job_id).is_some_and(|t| t.phase.holds_card());
+        // A witness lock that ends frees its card for a claim waiting for one.
+        if held_card {
+            self.rt.wake_card_waits();
+        }
     }
 }
 
@@ -437,6 +546,23 @@ impl WitnessPlan {
     }
 }
 
+/// Whether a verdict of `reason` leaves a job's collateral reservation in place: a deferral of
+/// this host's for the moment (a card, the signer), not a judgement of the job. A backoff reason
+/// (disk or RAM, an endpoint, the host) is retried after minutes: holding room through that would
+/// keep it from other claims for nothing.
+fn keeps_reservation(reason: SkipReason) -> bool {
+    matches!(reason, SkipReason::NotAdmitted | SkipReason::HostBusy)
+}
+
+/// The claim gate's answer for a job that passed every gate but the collateral room its claim
+/// needs, which locks held here take for now: what it would lock, and why it does not fit yet.
+struct CapWait {
+    exposure: run::collateral::Exposure,
+    /// The caps it was decided under: its reservation waits for every share they refuse it now.
+    caps: run::collateral::Caps,
+    why: String,
+}
+
 /// What the claim gate established.
 struct GateOk {
     reservation: u128,
@@ -446,9 +572,12 @@ struct GateOk {
     fulfil_gas: u64,
     /// What the claim may lock, and whose job it is, for the collateral cap (`run::collateral`).
     exposure: run::collateral::Exposure,
-    /// The cards (benchmark device ids) it fits, fastest first; empty: any card. Its claim needs one
-    /// of them free ([`take_card`]).
-    fits: Vec<String>,
+    /// The cards (benchmark device ids) it fits, fastest first, with its proof's estimate on each
+    /// (seconds); empty: any card. Its claim needs one of them free, or to fit its window queued
+    /// behind one ([`take_card`]).
+    fits: Vec<(String, u64)>,
+    /// Its proof's estimate over the cards it fits (every card when `fits` is empty), seconds.
+    prove_secs: u64,
 }
 
 /// A held witness lock, as the prove and fulfil steps need it.
@@ -562,6 +691,13 @@ pub(crate) struct WitnessRuntime {
     cards: Mutex<Option<(usize, usize)>>,
     /// The cards (benchmark device ids) inline jobs are proving on, each tick (the brain's view).
     busy_cards: Mutex<Vec<String>>,
+    /// Jobs whose claim found no card it could take or queue for ([`take_card`]): their deferral
+    /// ends as a card frees ([`WitnessRuntime::wake_card_waits`]), not after its fixed retry.
+    card_waits: Mutex<HashSet<B256>>,
+    /// Jobs a freed card woke: their next look passes over their deferral once (`verdict_holds`).
+    /// Kept apart from the verdict itself, so a card that frees before the deferral is recorded
+    /// still wakes the job.
+    woken: Mutex<HashSet<B256>>,
     /// A brain recovery pass with a complete chain scan has handed over every witness lock it decided.
     brain_recovered: AtomicBool,
     /// Witness locks recovery handed over whose bundle is not pinned yet: eviction waits for them.
@@ -723,6 +859,8 @@ impl WitnessRuntime {
             execute_build: Mutex::new(None),
             cards: Mutex::new(None),
             busy_cards: Mutex::new(Vec::new()),
+            card_waits: Mutex::new(HashSet::new()),
+            woken: Mutex::new(HashSet::new()),
             brain_recovered: AtomicBool::new(false),
             unpinned_recoveries: Mutex::new(HashSet::new()),
             undecided: Mutex::new(HashSet::new()),
@@ -812,11 +950,15 @@ impl WitnessRuntime {
         let Some(broker_section) = config.broker.clone() else {
             return self.disable("no [broker] section".into());
         };
+        #[cfg(target_os = "linux")]
         let root = match blocking(zkminer_witness_sandbox::delegated_root).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => return self.disable(format!("the delegated cgroup: {e}")),
             Err(e) => return self.disable(format!("the delegated cgroup: {e:#}")),
         };
+        // Windows: no cgroups; each sandboxed child's job object holds its limits.
+        #[cfg(windows)]
+        let root = PathBuf::new();
         let spawner = match Spawner::new() {
             Ok(s) => s,
             Err(e) => return self.disable(format!("the spawner thread: {e}")),
@@ -842,7 +984,7 @@ impl WitnessRuntime {
                 bin(w.builder_binary.as_deref(), paths::BUILDER_BINARY)?,
                 bin(w.execute_binary.as_deref(), paths::EXECUTE_BINARY)?,
                 bin(broker_section.binary.as_deref(), paths::BROKER_BINARY)?,
-                bin(None, zkminer_witness_sandbox::probe::PROBE_BINARY)?,
+                bin(None, PROBE_BINARY)?,
             ))
         })();
         let (builder_binary, execute_binary, broker_binary, probe_binary) = match binaries {
@@ -903,6 +1045,7 @@ impl WitnessRuntime {
     /// until they are reaped): one that does not finish in its bound never holds the spawner thread,
     /// which every builder, execute and broker start needs. While a test that did not finish still
     /// runs, the next one fails at once instead of piling threads up.
+    #[cfg(target_os = "linux")]
     async fn sandbox_self_test(&self, probe: &Path) -> Result<(), String> {
         let mode = match self.witness.sandbox_mode {
             SandboxModeConfig::System => zkminer_witness_sandbox::SandboxMode::System,
@@ -933,6 +1076,30 @@ impl WitnessRuntime {
                 .collect::<Vec<_>>()
                 .join("; "))
         }
+    }
+
+    /// Windows: the sandbox self-test (`zkminer_witness_host::sandbox_check::self_test`: the probe in
+    /// every role's AppContainer and job object), on a thread of its own as on Linux, with the same
+    /// one-at-a-time rule.
+    #[cfg(windows)]
+    async fn sandbox_self_test(&self, probe: &Path) -> Result<(), String> {
+        if self.sandbox_test_running.swap(true, Ordering::SeqCst) {
+            return Err("the previous sandbox self-test has not finished".into());
+        }
+        let (probe, running) = (probe.to_path_buf(), self.sandbox_test_running.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let spawned = std::thread::Builder::new().name("witness-sandbox-self-test".into()).spawn(move || {
+            let report = zkminer_witness_host::sandbox_check::self_test(&probe);
+            running.store(false, Ordering::SeqCst);
+            let _ = tx.send(report);
+        });
+        if let Err(e) = spawned {
+            self.sandbox_test_running.store(false, Ordering::SeqCst);
+            return Err(format!("the sandbox self-test thread: {e}"));
+        }
+        let passed = rx.await.map_err(|_| "the sandbox self-test thread is gone".to_string())??;
+        tracing::info!("witness: sandbox self-test passed ({} checks in {} roles)", passed.checks, passed.roles);
+        Ok(())
     }
 
     /// Every hour, a [`Self::self_test_round`] (§10.3).
@@ -1114,6 +1281,13 @@ impl WitnessRuntime {
         lock(&self.tasks).contains_key(&jid)
     }
 
+    /// Whether a witness task drives a claim or a lock of `jid` now (its claim intent journaled, a
+    /// claim in flight, a lock held or being released): what the drain waits for. A task that is
+    /// still simulating holds no collateral and is aborted at shutdown.
+    pub(crate) fn drives_lock(&self, jid: B256) -> bool {
+        lock(&self.tasks).get(&jid).is_some_and(|t| !matches!(t.phase, Phase::Simulating))
+    }
+
     /// The brain's view of the cards this tick: inline jobs still needing a card, the concurrency
     /// cap, and the cards (benchmark device ids) inline jobs are proving on. A witness lock is taken
     /// only while a card is free for it (see [`card_room`] and [`take_card`]).
@@ -1129,29 +1303,77 @@ impl WitnessRuntime {
         Duration::from_secs(self.proving_timeout_secs.load(Ordering::Relaxed))
     }
 
+    /// A card freed since the brain's last view (an inline proof ended, or fewer inline jobs need
+    /// one) wakes the claims waiting for one ([`Self::wake_card_waits`]).
     pub(crate) fn note_cards(&self, inline_needing: usize, max_concurrent: usize, busy: Vec<String>) {
-        *lock(&self.busy_cards) = busy;
-        *lock(&self.cards) = Some((inline_needing, max_concurrent));
+        let freed = {
+            let mut cards = lock(&self.cards);
+            let mut busy_now = lock(&self.busy_cards);
+            let freed = cards.is_some_and(|(inline, max)| inline_needing < inline || max_concurrent > max)
+                || busy_now.iter().any(|c| !busy.contains(c));
+            *busy_now = busy;
+            *cards = Some((inline_needing, max_concurrent));
+            freed
+        };
+        if freed {
+            self.wake_card_waits();
+        }
+    }
+
+    /// Ends the deferral of every claim that found no card ([`take_card`]): a card may be free for it
+    /// now, and the brain's next tick looks at it again (`woken`).
+    fn wake_card_waits(&self) {
+        let jids: Vec<B256> = lock(&self.card_waits).drain().collect();
+        if jids.is_empty() {
+            return;
+        }
+        tracing::debug!("witness: a card freed; {} claim(s) waiting for one looked at again", jids.len());
+        let mut woken = lock(&self.woken);
+        if woken.len() >= PER_JOB_CAP {
+            woken.clear();
+        }
+        woken.extend(jids);
     }
 
     /// Witness locks held (or being recovered) or being claimed here: each holds a card.
+    #[cfg(test)]
     fn witness_locks(&self) -> usize {
         lock(&self.tasks).values().filter(|t| t.phase.holds_card()).count()
     }
 
-    /// Whether a card is free for one more witness lock (false until the brain has said). Advisory
-    /// (whether to start a simulation): the claim takes its card with [`Self::take_card`].
-    fn card_free(&self) -> bool {
-        let witness_locks = self.witness_locks();
-        lock(&self.cards).is_some_and(|(inline, max)| card_room(inline, witness_locks, max))
-    }
-
     /// [`take_card`] on this runtime's tasks and the brain's latest view of the cards, for a job
-    /// that fits `fits`.
-    fn take_card(&self, jid: B256, fits: &[String]) -> bool {
+    /// with `gate`'s terms. A job it turns away waits for a card to free ([`Self::wake_card_waits`]).
+    fn take_card(&self, jid: B256, gate: &GateOk) -> bool {
         let cards = *lock(&self.cards);
         let busy = lock(&self.busy_cards).clone();
-        take_card(&mut lock(&self.tasks), cards, &busy, jid, fits)
+        let queue = QueueTerms {
+            window: gate.window,
+            wait_secs: queue_wait_secs(self.proving_timeout().as_secs()),
+            prove_secs: gate.prove_secs,
+        };
+        let took = {
+            let mut tasks = lock(&self.tasks);
+            let had = tasks.get(&jid).is_some_and(|t| t.phase.holds_card());
+            let took = take_card(&mut tasks, cards, &busy, jid, &gate.fits, Some(queue));
+            if let Some(t) = tasks.get(&jid).filter(|t| took && !had && t.queued) {
+                tracing::info!(
+                    "witness job {}: no card free; its claim queues behind the proof on {} (~{} s to prove, {} s window, up to {} s wait allowed for)",
+                    short(jid),
+                    t.card.as_deref().unwrap_or("any card"),
+                    t.prove_secs,
+                    queue.window,
+                    queue.wait_secs
+                );
+            }
+            took
+        };
+        let mut waits = lock(&self.card_waits);
+        if took {
+            waits.remove(&jid);
+        } else {
+            waits.insert(jid);
+        }
+        took
     }
 
     /// [`give_back_card`] on this runtime's tasks.
@@ -1243,6 +1465,8 @@ impl WitnessRuntime {
     pub(crate) fn route(self: &Arc<Self>, job: &TrackedJob, descriptor_hash: B256, claim_predicate_jobs: bool) -> Route {
         let jid = job.info.job_id;
         if lock(&self.tasks).contains_key(&jid) {
+            // Its task is at it (perhaps queued for a simulation slot): a reservation it holds stays.
+            run::collateral::renew(jid);
             return Route::Witness;
         }
         match known_class(jid) {
@@ -1335,6 +1559,11 @@ impl WitnessRuntime {
     fn offer(self: &Arc<Self>, job: &TrackedJob, descriptor_hash: B256, claim_predicate_jobs: bool) -> Route {
         let jid = job.info.job_id;
         let unserved = |wait| Route::WitnessUnserved { wait };
+        // Not served for good (not admitted, serving off, bound jobs off): room it reserved goes.
+        // A hold of the operator's keeps it (below).
+        if !self.keeps_room(job.info.caller, claim_predicate_jobs) {
+            run::collateral::unreserve(jid);
+        }
         if !caller_admitted(&self.witness.callers, job.info.caller) {
             if self.notice(jid, "not-admitted") {
                 tracing::info!(
@@ -1363,9 +1592,17 @@ impl WitnessRuntime {
             }
             return unserved(UNSERVED_SET_ASIDE);
         }
+        // A job waiting for collateral room keeps it while a deferral holds it back (no card, the
+        // signer): the brain renews it every tick while this host still means to claim the job
+        // (`keeps_room`; `MAX_RESERVATION_HOLD` bounds it; a judgement of the job takes it back), and
+        // a look at it here renews it too.
+        run::collateral::renew(jid);
         let now = now_unix();
         if let Some(until) = lock(&self.verdict_until).get(&jid).copied().filter(|t| *t > now) {
-            return unserved(verdict_set_aside(until, now));
+            // A deferral for want of a card, which has freed since, holds it back no longer.
+            if !lock(&self.woken).contains(&jid) {
+                return unserved(verdict_set_aside(until, now));
+            }
         }
         // A claim of ours may be pending or held (a journal entry, or a pin): recovery's, never
         // simulated again (§15.2 single flight: a pinned job is never re-simulated).
@@ -1386,9 +1623,10 @@ impl WitnessRuntime {
                 return unserved(UNSERVED_SET_ASIDE);
             }
         }
-        // Not now, and not the job's doing: no card free (inline work or witness locks fill them),
-        // or the host's prove-worker builds are not all known yet.
-        if !self.card_free() || self.worker_builds().is_none() {
+        // Not now, and not the job's doing: the brain has not said what its cards are doing yet, or
+        // the host's prove-worker builds are not all known yet. A busy card does not hold the
+        // simulation back: it runs on the CPU, and only the claim waits for a card ([`take_card`]).
+        if lock(&self.cards).is_none() || self.worker_builds().is_none() {
             return Route::Witness;
         }
         let token = AbortToken::new();
@@ -1627,6 +1865,10 @@ impl WitnessRuntime {
 
     /// A verdict for `jid` that holds now, read from the store when the in-memory cache has none.
     async fn verdict_holds(&self, store: &Arc<Store>, jid: B256) -> bool {
+        // Woken by a freed card: its deferral is passed over, this once.
+        if lock(&self.woken).remove(&jid) {
+            return false;
+        }
         let now = now_unix();
         if lock(&self.verdict_until).get(&jid).is_some_and(|t| *t > now) {
             return true;
@@ -1645,15 +1887,57 @@ impl WitnessRuntime {
     /// Persists a skip verdict under its retry class (§15.2, §16) and counts a final one against the
     /// caller when the reason blames the caller.
     async fn record_verdict(&self, jid: B256, caller: Address, reason: SkipReason, detail: &str) {
+        // A job judged otherwise no longer waits for room: its reservation goes. One held back by
+        // this host for the moment (no card free, the signer busy) keeps it: dropping it there gave
+        // the room away just as the locks in it had settled. It is looked at again in
+        // CAP_WAIT_RETRY_SECS, as a job waiting for room is; meanwhile the brain renews it every
+        // tick while the job is open and served (`keeps_room`).
+        if !keeps_reservation(reason) {
+            run::collateral::unreserve(jid);
+        }
+        let retry = (keeps_reservation(reason) && run::collateral::is_reserved(jid)).then_some(CAP_WAIT_RETRY_SECS);
+        self.record_verdict_with(jid, caller, reason, detail, retry).await;
+    }
+
+    /// `jid` passed every gate but the collateral room its claim needs, which locks held here take:
+    /// it reserves that room (`run::collateral::reserve`), so the inline claims deciding meanwhile
+    /// leave it free as those locks settle, and is looked at again in [`CAP_WAIT_RETRY_SECS`].
+    async fn wait_for_room(&self, jid: B256, caller: Address, wait: CapWait, step: &str) {
+        if run::collateral::reserve(jid, wait.exposure, wait.caps) {
+            let detail = format!("{step}: {}; its room is reserved until they settle", wait.why);
+            self.record_verdict_with(jid, caller, SkipReason::NotAdmitted, &detail, Some(CAP_WAIT_RETRY_SECS)).await;
+        } else {
+            // Its submitter held room for as long as it may, or another job holds the room it would
+            // keep: it waits as any job does.
+            let detail = format!("{step}: {}; no room reserved for it (one waiting job per submitter, one for a program's or the stake's room, at most 30 minutes at a stretch)", wait.why);
+            self.record_verdict_with(jid, caller, SkipReason::NotAdmitted, &detail, None).await;
+        }
+    }
+
+    /// [`Self::record_verdict`], with the retry after `ttl_secs` instead of its plan's when given.
+    async fn record_verdict_with(&self, jid: B256, caller: Address, reason: SkipReason, detail: &str, ttl_secs: Option<u64>) {
+        // Only a deferral waits for a card; a judgement of the job is not woken by one.
+        if reason != SkipReason::NotAdmitted {
+            lock(&self.card_waits).remove(&jid);
+            lock(&self.woken).remove(&jid);
+        }
         let store = self.store();
-        let prior = match &store {
+        let last = match &store {
             Some(s) => {
                 let s = s.clone();
-                blocking(move || s.verdict(jid)).await.ok().and_then(|r| r.ok()).flatten().map_or(0, |v| v.attempts)
+                blocking(move || s.verdict(jid)).await.ok().and_then(|r| r.ok()).flatten()
             }
-            None => 0,
+            None => None,
         };
-        let plan = verdict_plan(reason, prior, rand::random::<f64>());
+        let carry = super::policy::carry(last.as_ref(), reason);
+        let mut plan = super::policy::plan_with(reason, carry, rand::random::<f64>());
+        if let Some(t) = ttl_secs.filter(|_| !plan.final_verdict) {
+            plan.ttl_secs = t;
+        }
+        // A final verdict ends the wait for room, whatever its reason.
+        if plan.final_verdict {
+            run::collateral::unreserve(jid);
+        }
         let now = now_unix();
         let expires_at = verdict_expires_at(reason, plan.ttl_secs, now);
         {
@@ -1671,6 +1955,9 @@ impl WitnessRuntime {
                 recorded_at: now,
                 expires_at,
                 wasmtime_version: None,
+                count_of: carry.count_of,
+                simulation_failures: carry.simulation_failures,
+                backoff_verdicts: carry.backoff_verdicts,
             };
             match blocking(move || s.put_verdict(&rec)).await {
                 Ok(Ok(())) => {}
@@ -1678,7 +1965,11 @@ impl WitnessRuntime {
                 Err(e) => tracing::warn!("witness job {}: verdict not persisted: {e:#}", short(jid)),
             }
         }
-        let blamed = lock(&self.blame).note_verdict(caller, reason, &plan);
+        // A final verdict the job's failed simulations of several reasons forced (not this reason's
+        // own budget) blames no caller: a stale node can be behind every one of them. Finality does
+        // not depend on the jitter.
+        let forced = plan.final_verdict && !verdict_plan(reason, carry.prior, 0.0).final_verdict;
+        let blamed = if forced { None } else { lock(&self.blame).note_verdict(caller, reason, &plan) };
         tracing::info!(
             "witness job {}: skipped — {reason:?} (attempt {}, {}){}: {}",
             short(jid),
@@ -2012,6 +2303,7 @@ impl WitnessRuntime {
                         return None;
                     }
                     Err(Skip::Aborted { reason, step }) => {
+                        run::collateral::unreserve(jid);
                         tracing::info!("witness job {}: simulation aborted at {step:?} ({reason:?})", short(jid));
                         return None;
                     }
@@ -2021,8 +2313,26 @@ impl WitnessRuntime {
         if token.is_aborted() || shutting_down() {
             return None;
         }
-        let gate = match self.claim_gate(&job.info, &d, &rec, &candidate, &plan, quote.price_floor).await {
-            Ok(g) => g,
+        // The gate takes several reads (the DA estimate, fees, the balance): an abort (shutdown,
+        // serving switched off, a governance event) that comes meanwhile ends it there, rather than
+        // after a gate whose claim the lock step would refuse anyway. A segment-disk reservation it
+        // made before it was cut off goes with it.
+        let gate = tokio::select! {
+            biased;
+            reason = token.aborted() => {
+                run::segment_disk::release(jid);
+                run::collateral::unreserve(jid);
+                tracing::info!("witness job {}: claim gate abandoned ({reason:?})", short(jid));
+                return None;
+            }
+            g = self.claim_gate(&job.info, &d, &rec, &candidate, &plan, quote.price_floor) => g,
+        };
+        let gate = match gate {
+            Ok(Ok(g)) => g,
+            Ok(Err(wait)) => {
+                self.wait_for_room(jid, caller, wait, "claim gate").await;
+                return None;
+            }
             Err((reason, detail)) => {
                 self.record_verdict(jid, caller, reason, &format!("claim gate: {detail}")).await;
                 return None;
@@ -2041,7 +2351,7 @@ impl WitnessRuntime {
         c: &Candidate,
         plan: &WitnessPlan,
         price: u128,
-    ) -> Result<GateOk, (SkipReason, String)> {
+    ) -> Result<Result<GateOk, CapWait>, (SkipReason, String)> {
         let jid = info.job_id;
         with_lane(Lane::PreClaim, async {
             if c.journal.len() > MAX_JOURNAL_BYTES {
@@ -2051,10 +2361,18 @@ impl WitnessRuntime {
             // alone may lock at its maximum price (its terms are fixed while it is Open: this host's
             // limit, looked at again when the host changes), and with its program's and caller's
             // unproven jobs here (not now).
+            // A refusal that holds for as long as the job is Open ends the gate here. One that holds
+            // only while other locks here take the room is decided after every other gate this job
+            // must pass anyway, so that only a job that would claim once the room is free reserves
+            // it (`CapWait`).
             let exposure = self.collateral_exposure(info, price).await?;
-            if let Some(refusal) = cap_refusal(run::collateral::check(jid, &exposure, self.collateral_cap().await)) {
-                return Err(refusal);
-            }
+            let caps = self.collateral_cap().await;
+            let cap = run::collateral::check(jid, &exposure, caps);
+            let cap_wait = match cap_refusal(cap) {
+                Some(refusal) if cap.is_final() => return Err(refusal),
+                Some((_, why)) => Some(why),
+                None => None,
+            };
             if !run::risc0_claimable() {
                 return Err((SkipReason::VerifierSelectorMismatch, "the risc0 adapter is not verified claimable".into()));
             }
@@ -2110,6 +2428,24 @@ impl WitnessRuntime {
                     format!("about {prove_secs} s to prove in a {} s window", rec.fulfillment_timeout),
                 ));
             }
+            // The reservation, with the measured terms (§17.2).
+            let gib = c.record.w_len as f64 / f64::from(1u32 << 30);
+            let hours = (rec.fulfillment_timeout as f64 + PROVER_GRACE_SECS as f64) / 3600.0;
+            let reservation = reservation_wei(&self.reservation_inputs(fulfil_gas, max_fee, prove_secs as f64, c.simulation_secs, gib * hours));
+            if price < reservation {
+                return Err((SkipReason::BelowReservation, format!("price {price} below the reservation {reservation}")));
+            }
+            // Every gate that judges the job passed: only the room its collateral needs is missing.
+            // It keeps that room (the caller reserves it) rather than taking card, disk or RAM now.
+            if let Some(why) = cap_wait {
+                // A job no card could take (every risc0 card quarantined for witness proofs) keeps
+                // no room: the lock would refuse it anyway.
+                let slots: Vec<String> = run::current_risc0_cards(&self.state, true).await.into_iter().map(|c| c.slot).collect();
+                if !slots.is_empty() && self.quarantined(&slots).await.len() == slots.len() {
+                    return Err((SkipReason::NotAdmitted, "every risc0 card is quarantined for witness proofs (post-lock failures)".into()));
+                }
+                return Ok(Err(CapWait { exposure, caps, why }));
+            }
             // Prove resources: segment disk (reserved now, for this job, against every other proof
             // planned or running, inline ones included: `run::segment_disk`), then host RAM through
             // the dispatcher's ledger.
@@ -2141,13 +2477,6 @@ impl WitnessRuntime {
                     return Err((SkipReason::ProveResources, format!("host RAM: a {peak}-byte proof does not fit now")));
                 }
             }
-            // The reservation, with the measured terms (§17.2).
-            let gib = c.record.w_len as f64 / f64::from(1u32 << 30);
-            let hours = (rec.fulfillment_timeout as f64 + PROVER_GRACE_SECS as f64) / 3600.0;
-            let reservation = reservation_wei(&self.reservation_inputs(fulfil_gas, max_fee, prove_secs as f64, c.simulation_secs, gib * hours));
-            if price < reservation {
-                return Err((SkipReason::BelowReservation, format!("price {price} below the reservation {reservation}")));
-            }
             tracing::info!(
                 "witness job {}: claim gate passed — fulfil {} estimated DA bytes, {fulfil_gas} gas, ~{prove_secs} s to prove \
                  ({} c/s, {} s fixed, margin {:.2}; watchdog {timeout} s; on {})",
@@ -2158,8 +2487,14 @@ impl WitnessRuntime {
                 plan.margin,
                 fits.iter().map(|c| c.device.as_str()).collect::<Vec<_>>().join(", ")
             );
-            let fits = fits.into_iter().map(|c| c.device).collect();
-            Ok(GateOk { reservation, window: rec.fulfillment_timeout, fulfil_gas, exposure, fits })
+            let fits = fits
+                .into_iter()
+                .map(|card| {
+                    let secs = estimate_prove_secs(cycles, &card.plan(plan.margin), c.execute_secs_per_po2);
+                    (card.device, secs)
+                })
+                .collect();
+            Ok(Ok(GateOk { reservation, window: rec.fulfillment_timeout, fulfil_gas, exposure, fits, prove_secs }))
         })
         .await
     }
@@ -2210,7 +2545,8 @@ impl WitnessRuntime {
     /// it bonds collateral (a pause, a jammed signer, funds, a card, serving switched off). The card
     /// is taken for `jid` here, in one step with its check ([`take_card`]); the caller gives it back
     /// when it does not claim.
-    async fn lock_held_back(&self, jid: B256, fulfil_gas: u64, fits: &[String]) -> Option<String> {
+    async fn lock_held_back(&self, jid: B256, gate: &GateOk) -> Option<String> {
+        let fulfil_gas = gate.fulfil_gas;
         if let Some(why) = self.claims_held().await {
             return Some(why.to_string());
         }
@@ -2236,8 +2572,12 @@ impl WitnessRuntime {
             return Some("every risc0 card is quarantined for witness proofs (post-lock failures)".into());
         }
         // Last, with nothing awaited after it: the card, checked and taken at once.
-        if !self.take_card(jid, fits) {
-            return Some("no card it fits is free for its proof (inline work or witness locks fill them)".into());
+        if !self.take_card(jid, gate) {
+            return Some(
+                "no card it fits is free for its proof, nor would its deadline cover waiting for one \
+                 (looked at again as a card frees)"
+                    .into(),
+            );
         }
         None
     }
@@ -2286,12 +2626,13 @@ impl WitnessRuntime {
             return None;
         }
         if token.is_aborted() || shutting_down() {
+            run::collateral::unreserve(jid);
             return None;
         }
         // The card this claim takes (below) goes back however the claim is not sent; a lock held
         // keeps it (`Phase::Locked`).
         let _card = CardTaken { rt: &**self, jid };
-        if let Some(why) = self.lock_held_back(jid, gate.fulfil_gas, &gate.fits).await {
+        if let Some(why) = self.lock_held_back(jid, &gate).await {
             // Not the job's doing: a short, deferred verdict, and the bundle stays for the next try.
             tracing::info!("witness job {}: not locked now — {}", short(jid), zkminer_chain::programs::sanitize_log(&why));
             self.record_verdict(jid, caller, SkipReason::NotAdmitted, &why).await;
@@ -2346,6 +2687,8 @@ impl WitnessRuntime {
             j.note_measured_po2s(jid, &executed);
         });
         if token.is_aborted() || shutting_down() {
+            // Aborted (shutdown, the job taken or cancelled): it no longer waits for room either.
+            run::collateral::unreserve(jid);
             self.abandon_intent(jid, c.bundle, prior).await;
             return None;
         }
@@ -2371,10 +2714,12 @@ impl WitnessRuntime {
             return None;
         }
         if token.is_aborted() || shutting_down() {
+            // Aborted (shutdown, the job taken or cancelled): it no longer waits for room either.
+            run::collateral::unreserve(jid);
             self.abandon_intent(jid, c.bundle, prior).await;
             return None;
         }
-        if let Some(why) = self.lock_held_back(jid, gate.fulfil_gas, &gate.fits).await {
+        if let Some(why) = self.lock_held_back(jid, &gate).await {
             self.abandon_intent(jid, c.bundle, prior).await;
             tracing::info!("witness job {}: not locked now — {}", short(jid), zkminer_chain::programs::sanitize_log(&why));
             self.record_verdict(jid, caller, SkipReason::NotAdmitted, &why).await;
@@ -2382,16 +2727,37 @@ impl WitnessRuntime {
         }
         // The collateral cap once more, deciding and counting the claim in one step: an inline claim
         // may have taken its program's or caller's share since the gate.
-        if let Some((reason, why)) = cap_refusal(run::collateral::admit(jid, gate.exposure, self.collateral_cap().await)) {
+        let caps = self.collateral_cap().await;
+        let cap = run::collateral::admit(jid, gate.exposure, caps);
+        if let Some((reason, why)) = cap_refusal(cap) {
             self.abandon_intent(jid, c.bundle, prior).await;
             tracing::info!("witness job {}: not locked now — {why}", short(jid));
-            self.record_verdict(jid, caller, reason, &why).await;
+            if cap.is_final() {
+                self.record_verdict(jid, caller, reason, &why).await;
+            } else {
+                self.wait_for_room(jid, caller, CapWait { exposure: gate.exposure, caps, why }, "at the lock").await;
+            }
             return None;
         }
         // From here the task holds (or may hold) a lock: no abort reaches it, and it counts against
-        // the cards.
-        if let Some(t) = lock(&self.tasks).get_mut(&jid) {
-            t.phase = Phase::Locked;
+        // the cards. The abort is checked in the same step (under the task table's lock, as
+        // `abort_simulations` fires it): a shutdown that came during the checks above must not see a
+        // claim sent after it.
+        let aborted = {
+            let mut t = lock(&self.tasks);
+            match t.get_mut(&jid) {
+                Some(t) if !t.token.is_aborted() && !shutting_down() => {
+                    t.phase = Phase::Locked;
+                    false
+                }
+                _ => true,
+            }
+        };
+        if aborted {
+            run::collateral::forget(jid);
+            run::collateral::unreserve(jid);
+            self.abandon_intent(jid, c.bundle, prior).await;
+            return None;
         }
         {
             let mut s = self.state.write().await;
@@ -2401,7 +2767,11 @@ impl WitnessRuntime {
         //    high-water mark, the receipt, the re-read of jobs().prover).
         let outcome = with_lane(Lane::Lock, self.client.claim_job_idempotent(jid, gate.reservation)).await;
         let lock_block = match outcome {
-            Ok(ClaimOutcome::Claimed(r)) => r.block,
+            Ok(ClaimOutcome::Claimed(r)) => {
+                // The claim landed: its submitter's stretch of reservations ends without a cool-off.
+                run::collateral::claimed(jid, gate.exposure.submitter);
+                r.block
+            }
             Ok(ClaimOutcome::LostRace) => {
                 if prior {
                     tracing::warn!("witness job {}: another prover reads as holding it while an earlier claim of ours is unresolved; recovery decides", short(jid));
@@ -2465,10 +2835,21 @@ impl WitnessRuntime {
             .await
             .map(|(r, _)| r.locked_collateral)
             .unwrap_or(0);
+        // Only onto the entry the claim's intent wrote: one gone meanwhile was settled by a release
+        // (the shutdown's abandon) or recovery, and must not come back as a lock still held.
+        let mut settled = false;
         run::journal_update(&self.journal, |j| {
+            if !j.entries.contains_key(&jid) {
+                settled = true;
+                return;
+            }
             j.mark_claimed(jid, None, lock_deadline);
             j.note_lock_seen(jid, Some(lock_block), view.reopenCount);
         });
+        if settled {
+            tracing::info!("witness job {}: its lock was released meanwhile; not tracked", short(jid));
+            return None;
+        }
         {
             let mut s = self.state.write().await;
             s.open_jobs.retain(|j| j.info.job_id != jid);
@@ -2522,6 +2903,17 @@ impl WitnessRuntime {
     async fn run_locked(self: &Arc<Self>, mut l: LockCtx) {
         let jid = l.job_id;
         let caller = l.caller;
+        // The lock is ours (a claim that landed, a recovered lock too): the stretch of reservations
+        // it was admitted from ends without a cool-off.
+        run::collateral::claimed_pending(jid);
+        // The miner is abandoning (a second stop, or the drain's budget ran out), or its keep-locks
+        // pass is releasing this lock: it releases it once its claim landed. Proving it meanwhile
+        // would race that release, and a failure then would be counted against the caller for our
+        // own release.
+        if run::abandoning() || (run::keep_in_progress() && run::keep_exempt(jid)) {
+            tracing::info!("WITNESS-LOCK {}: claimed while the miner abandons — left to its release", short(jid));
+            return;
+        }
         // A lock held and not settled yet counts against its program's and caller's share of the
         // stake, and the stake's (a recovered one too), at what it locked.
         run::collateral::record(
@@ -2645,6 +3037,9 @@ impl WitnessRuntime {
                 recorded_at: now,
                 expires_at: until,
                 wasmtime_version: None,
+                count_of: None,
+                simulation_failures: 0,
+                backoff_verdicts: 0,
             };
             store.put_verdict(&rec).map(|()| n).map_err(|e| (n, e))
         })
@@ -2673,6 +3068,16 @@ impl WitnessRuntime {
         })
         .await
         .unwrap_or((0, 0))
+    }
+
+    /// Whether this host still means to claim a witness job of `caller` (so its reserved room is
+    /// kept): the caller is admitted, under the post-lock failure limit, and serving is on. A hold of
+    /// the operator's (claims held, paused) keeps it: that is for the moment.
+    pub(crate) fn keeps_room(&self, caller: Address, claim_predicate_jobs: bool) -> bool {
+        claim_predicate_jobs
+            && caller_admitted(&self.witness.callers, caller)
+            && self.serving_enabled()
+            && self.caller_post_lock_failures(caller).is_none_or(|n| n < POST_LOCK_CALLER_LIMIT)
     }
 
     /// The caller's post-lock failures as last read here (`None` when not read yet).
@@ -2884,23 +3289,34 @@ impl WitnessRuntime {
             let timeout = self.proving_timeout();
             // The cards it fits in the time left, fastest first: the dispatcher sends it to no other
             // (none fits: any card, as before).
-            let fits: Vec<String> = {
+            // Its estimate on each of its slots goes with it to the card line, where it goes first
+            // (`with_card_priority`) except ahead of an inline job that would miss its latest start
+            // behind it: that is judged by this estimate.
+            let (fits, estimates): (Vec<String>, HashMap<String, Duration>) = {
                 let halted = l.record.po2_results.iter().filter(|r| r.exit == GuestExit::Halted(0));
                 let cycles = halted.map(|r| r.cycles).max().unwrap_or(0);
                 let execute_secs = l.record.execute_ms_per_po2.unwrap_or(0).div_ceil(1000);
                 let budget = run::deadline_proof_budget(cutoff).map(|b| b.as_secs());
                 let po2s: Vec<u8> = executed.iter().filter_map(|p| u8::try_from(*p).ok()).collect();
-                let (_, fits) = self.prove_plan(&po2s).await.for_job(cycles, execute_secs, timeout.as_secs(), |need| {
-                    budget.is_none_or(|b| need <= b)
-                });
-                fits.into_iter().map(|c| c.device).collect()
+                let plan = self.prove_plan(&po2s).await;
+                let (_, fits) = plan.for_job(cycles, execute_secs, timeout.as_secs(), |need| budget.is_none_or(|b| need <= b));
+                let estimates = all
+                    .iter()
+                    .filter_map(|(slot, _)| {
+                        let device = zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(slot);
+                        let card = plan.cards.iter().find(|c| c.device == device)?;
+                        let secs = estimate_prove_secs(cycles, &card.plan(plan.margin), execute_secs);
+                        Some((slot.clone(), Duration::from_secs(secs)))
+                    })
+                    .collect();
+                (fits.into_iter().map(|c| c.device).collect(), estimates)
             };
             let (elf, sizes2, excl, dis, program_id) = (l.elf.clone(), sizes.clone(), excluded.clone(), disabled.clone(), l.record.image_id.0);
             let progress = self.progress_callback(jid);
             let (res, used) = tokio::task::spawn_blocking(move || {
                 let mut used = None;
                 let size_on = |slot: &str| sizes2.get(slot).map(|p| vec![*p]).unwrap_or_default();
-                let r = pool.prove_witness_min_vram(
+                let prove = || pool.prove_witness_min_vram(
                     zkminer_prover_protocol::BACKEND_RISC0,
                     &elf,
                     &wp,
@@ -2917,6 +3333,9 @@ impl WitnessRuntime {
                     zkminer_prover::dispatcher::JobCards { eligible: &fits, order: &fits },
                     0,
                 );
+                let r = zkminer_prover::dispatcher::with_slot_estimates(estimates, || {
+                    zkminer_prover::dispatcher::with_card_priority(prove)
+                });
                 (r, used)
             })
             .await
@@ -4193,6 +4612,63 @@ mod tests {
         assert_eq!(s.as_ref().unwrap().store.verdict(third).unwrap().unwrap().attempts, 1);
     }
 
+    /// What the drain waits for: a task that drives a claim or a lock (its intent journaled, the
+    /// claim sent, the lock held or being released), not one still simulating (it holds no
+    /// collateral, and shutdown aborts it).
+    #[tokio::test]
+    async fn the_drain_waits_for_claims_and_locks_not_simulations() {
+        let (rt, _s) = test_runtime(false).await;
+        let jid = B256::repeat_byte(0x71);
+        assert!(!rt.drives_lock(jid));
+        for (phase, drives) in [(Phase::Simulating, false), (Phase::Claiming, true), (Phase::Locked, true), (Phase::Releasing, true)] {
+            lock(&rt.tasks).insert(jid, task(phase));
+            assert_eq!(rt.drives_lock(jid), drives, "{phase:?}");
+            assert!(rt.owns(jid));
+        }
+        lock(&rt.tasks).remove(&jid);
+    }
+
+    /// A job waiting only for collateral room reserves it and is looked at again soon, with the
+    /// short retry persisted too (a restart, or an expired cache entry, reads the store's); any other
+    /// verdict takes the reservation back.
+    #[tokio::test]
+    // The guard only keeps the registry's other tests out meanwhile (a single-threaded test runtime).
+    #[allow(clippy::await_holding_lock)]
+    async fn waiting_for_room_reserves_it_and_retries_soon() {
+        let (rt, s) = test_runtime(true).await;
+        let jid = B256::repeat_byte(0x61);
+        let _turn = run::collateral::registry_turn();
+        run::collateral::unreserve(jid);
+        let exposure = run::collateral::Exposure {
+            program: B256::repeat_byte(0x62),
+            submitter: Address::repeat_byte(0x63),
+            collateral: 100,
+        };
+        rt.wait_for_room(jid, Address::repeat_byte(0x63), CapWait { exposure, caps: run::collateral::Caps::default(), why: "full".into() }, "claim gate").await;
+        assert!(run::collateral::is_reserved(jid));
+        let v = s.as_ref().unwrap().store.verdict(jid).unwrap().unwrap();
+        assert_eq!(v.reason, SkipReason::NotAdmitted);
+        assert_eq!(v.expires_at - v.recorded_at, CAP_WAIT_RETRY_SECS);
+        // Renewed by the next wait, still short.
+        rt.wait_for_room(jid, Address::repeat_byte(0x63), CapWait { exposure, caps: run::collateral::Caps::default(), why: "full".into() }, "at the lock").await;
+        let v = s.as_ref().unwrap().store.verdict(jid).unwrap().unwrap();
+        // A deferral takes no attempt and keeps what the count is of (counts are per reason).
+        assert_eq!((v.attempts, v.expires_at - v.recorded_at), (0, CAP_WAIT_RETRY_SECS));
+        // Held back by this host for the moment (no card, the signer): it keeps its room, and is
+        // looked at again soon, so the pass that does renews it before it lapses.
+        rt.record_verdict(jid, Address::ZERO, SkipReason::NotAdmitted, "no card free").await;
+        assert!(run::collateral::is_reserved(jid));
+        let v = s.as_ref().unwrap().store.verdict(jid).unwrap().unwrap();
+        assert_eq!(v.expires_at - v.recorded_at, CAP_WAIT_RETRY_SECS);
+        // A backoff reason (RAM, an endpoint) gives the room up: it is retried after minutes.
+        rt.record_verdict(jid, Address::ZERO, SkipReason::ProveResources, "RAM busy").await;
+        assert!(!run::collateral::is_reserved(jid));
+        assert!(run::collateral::reserve(jid, exposure, run::collateral::Caps::default()));
+        // Judged otherwise: it no longer waits for room.
+        rt.record_verdict(jid, Address::ZERO, SkipReason::DeadlineMargin, "too late").await;
+        assert!(!run::collateral::is_reserved(jid));
+    }
+
     /// A brain pass that stayed deferred over one unreadable job (or a claim that might still be
     /// pending) never enabled eviction, so the store filled. A pass whose chain scan was complete now
     /// enables it, sparing only the bundles of the jobs it left undecided; a pass whose scan failed
@@ -4325,6 +4801,43 @@ mod tests {
         assert_eq!(rt.caller_post_lock_failures_now(c).await, 1);
     }
 
+    /// A claim that found no card is looked at again as one frees (an inline proof ends, fewer inline
+    /// jobs need a card, a witness lock ends), not after its fixed retry: its deferral is passed over
+    /// once, even when the card freed before the deferral was recorded. A judgement of the job is
+    /// never passed over.
+    #[tokio::test]
+    async fn a_freed_card_wakes_a_claim_that_waited_for_one() {
+        let (rt, s) = test_runtime(true).await;
+        let store = s.as_ref().unwrap().store.clone();
+        let (jid, other) = (B256::repeat_byte(0xd1), B256::repeat_byte(0xd2));
+        let gpu = vec!["gpu0".to_string()];
+        rt.note_cards(1, 1, gpu.clone());
+        lock(&rt.card_waits).insert(jid);
+        rt.record_verdict(jid, Address::ZERO, SkipReason::NotAdmitted, "no card").await;
+        assert!(rt.verdict_holds(&store, jid).await);
+        rt.note_cards(1, 1, gpu.clone());
+        assert!(rt.verdict_holds(&store, jid).await, "nothing freed");
+        rt.note_cards(1, 1, Vec::new());
+        assert!(!rt.verdict_holds(&store, jid).await, "the inline proof ended: passed over once");
+        assert!(rt.verdict_holds(&store, jid).await, "then it holds again");
+        // Freed before its deferral is recorded: still woken.
+        lock(&rt.card_waits).insert(jid);
+        rt.note_cards(0, 1, Vec::new());
+        rt.record_verdict(jid, Address::ZERO, SkipReason::NotAdmitted, "no card").await;
+        assert!(!rt.verdict_holds(&store, jid).await, "fewer inline jobs need a card");
+        // A witness lock that ends wakes it too.
+        rt.note_cards(0, 1, Vec::new());
+        lock(&rt.card_waits).insert(jid);
+        lock(&rt.tasks).insert(other, Task::new(AbortToken::new(), Phase::Locked));
+        drop(TaskEntry { rt: rt.clone(), job_id: other });
+        assert!(!rt.verdict_holds(&store, jid).await, "the witness lock ended");
+        // A judgement recorded meanwhile is not woken.
+        lock(&rt.card_waits).insert(jid);
+        rt.record_verdict(jid, Address::ZERO, SkipReason::BelowReservation, "price").await;
+        rt.note_cards(0, 2, Vec::new());
+        assert!(rt.verdict_holds(&store, jid).await);
+    }
+
     /// The job's post-lock verdict lasted 8 days, and an Open job can be locked long after: it now
     /// lasts until the job is terminal, across restarts (it is in the store).
     #[tokio::test]
@@ -4359,6 +4872,9 @@ mod tests {
                 recorded_at: now_unix(),
                 expires_at,
                 wasmtime_version: None,
+                count_of: None,
+                simulation_failures: 0,
+                backoff_verdicts: 0,
             })
             .unwrap();
         assert_eq!(rt.caller_post_lock_failures_now(c).await, POST_LOCK_CALLER_LIMIT);
@@ -4391,42 +4907,42 @@ mod tests {
         let (a, b) = (B256::repeat_byte(0xa), B256::repeat_byte(0xb));
         let one_card = Some((0, 1));
         let mut tasks: HashMap<B256, Task> = [(a, task(Phase::Simulating)), (b, task(Phase::Simulating))].into();
-        assert!(take_card(&mut tasks, one_card, &[], a, &[]));
+        assert!(take_card(&mut tasks, one_card, &[], a, &[], None));
         assert_eq!(tasks[&a].phase, Phase::Claiming);
         assert!(
-            !take_card(&mut tasks, one_card, &[], b, &[]),
+            !take_card(&mut tasks, one_card, &[], b, &[], None),
             "the card is taken"
         );
         assert!(
-            take_card(&mut tasks, one_card, &[], a, &[]),
+            take_card(&mut tasks, one_card, &[], a, &[], None),
             "the claim's second check keeps its own card"
         );
         give_back_card(&mut tasks, a);
         assert_eq!(tasks[&a].phase, Phase::Simulating);
         assert!(
-            take_card(&mut tasks, one_card, &[], b, &[]),
+            take_card(&mut tasks, one_card, &[], b, &[], None),
             "given back: the other claims"
         );
         tasks.get_mut(&b).unwrap().phase = Phase::Locked;
         give_back_card(&mut tasks, b);
         assert_eq!(tasks[&b].phase, Phase::Locked, "a held lock keeps its card");
-        assert!(!take_card(&mut tasks, one_card, &[], a, &[]));
+        assert!(!take_card(&mut tasks, one_card, &[], a, &[], None));
         tasks.remove(&b);
         assert!(
-            take_card(&mut tasks, one_card, &[], a, &[]),
+            take_card(&mut tasks, one_card, &[], a, &[], None),
             "the lock ended"
         );
         // Inline work needing a card, and no word from the brain yet.
         assert!(
-            !take_card(&mut tasks, Some((1, 2)), &[], b, &[]),
+            !take_card(&mut tasks, Some((1, 2)), &[], b, &[], None),
             "no task for it"
         );
         tasks.insert(b, task(Phase::Simulating));
         assert!(
-            !take_card(&mut tasks, Some((1, 2)), &[], b, &[]),
+            !take_card(&mut tasks, Some((1, 2)), &[], b, &[], None),
             "a's claim and one inline job fill two cards"
         );
-        assert!(!take_card(&mut tasks, None, &[], b, &[]));
+        assert!(!take_card(&mut tasks, None, &[], b, &[], None));
     }
 
     /// A job that fits only some cards claims only while one of them is free: not proving an inline
@@ -4444,7 +4960,8 @@ mod tests {
             two_cards,
             std::slice::from_ref(&fast),
             a,
-            std::slice::from_ref(&fast)
+            &[(fast.clone(), 60)],
+            None
         ));
         assert_eq!(tasks[&a].phase, Phase::Simulating);
         // One that fits both books the free 4070.
@@ -4453,7 +4970,8 @@ mod tests {
             two_cards,
             std::slice::from_ref(&fast),
             a,
-            &[fast.clone(), slow.clone()]
+            &[(fast.clone(), 60), (slow.clone(), 240)],
+            None
         ));
         assert_eq!(tasks[&a].card.as_deref(), Some("gpu1"));
         // The 4070 booked: the next job fitting only it waits; the 5090 once free takes the other.
@@ -4462,14 +4980,16 @@ mod tests {
             two_cards,
             &[],
             b,
-            std::slice::from_ref(&slow)
+            &[(slow.clone(), 240)],
+            None
         ));
         assert!(take_card(
             &mut tasks,
             two_cards,
             &[],
             b,
-            &[fast.clone(), slow.clone()]
+            &[(fast.clone(), 60), (slow.clone(), 240)],
+            None
         ));
         assert_eq!(tasks[&b].card.as_deref(), Some("gpu0"));
         // Given back, the booking goes with it.
@@ -4480,12 +5000,13 @@ mod tests {
             two_cards,
             &[],
             a,
-            std::slice::from_ref(&slow)
+            &[(slow.clone(), 240)],
+            None
         ));
         // A job that fits any card (none named) goes by the count alone.
         tasks.insert(B256::repeat_byte(0xc), task(Phase::Simulating));
         assert!(
-            !take_card(&mut tasks, two_cards, &[], B256::repeat_byte(0xc), &[]),
+            !take_card(&mut tasks, two_cards, &[], B256::repeat_byte(0xc), &[], None),
             "two cards, two held"
         );
         assert!(take_card(
@@ -4493,7 +5014,8 @@ mod tests {
             Some((0, 3)),
             &[],
             B256::repeat_byte(0xc),
-            &[]
+            &[],
+            None
         ));
         assert_eq!(tasks[&B256::repeat_byte(0xc)].card, None);
     }
@@ -4511,7 +5033,7 @@ mod tests {
                 let (tasks, barrier, j) = (tasks.clone(), barrier.clone(), *j);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    take_card(&mut lock(&tasks), Some((0, 1)), &[], j, &[])
+                    take_card(&mut lock(&tasks), Some((0, 1)), &[], j, &[], None)
                 })
             })
             .collect::<Vec<_>>()
@@ -4520,6 +5042,49 @@ mod tests {
             .sum();
         assert_eq!(won, 1);
         assert_eq!(lock(&tasks).values().filter(|t| t.phase == Phase::Claiming).count(), 1);
+    }
+
+    /// With no card free, a claim queues behind a busy card when its window covers the wait for it
+    /// (two proving caps), the witness proofs booked there and its own proof, with every margin; one
+    /// whose window does not, or past `max_concurrent` queued claims, waits for a card as before.
+    #[test]
+    fn a_claim_queues_behind_a_busy_card_when_its_window_covers_the_wait() {
+        let (a, b, c) = (B256::repeat_byte(0xa), B256::repeat_byte(0xb), B256::repeat_byte(0xc));
+        let gpu = "gpu-rocm0".to_string();
+        let fits = [(gpu.clone(), 10)];
+        let busy = std::slice::from_ref(&gpu);
+        let terms = |window| Some(QueueTerms { window, wait_secs: queue_wait_secs(3600), prove_secs: 10 });
+        let mut tasks: HashMap<B256, Task> =
+            [(a, task(Phase::Simulating)), (b, task(Phase::Simulating)), (c, task(Phase::Simulating))].into();
+        // The one card proves an inline job and two more inline jobs wait: no card is free.
+        let cards = Some((3, 1));
+        assert!(!take_card(&mut tasks, cards, busy, a, &fits, None), "no queueing without terms");
+        // A 4.5-hour window covers two hour-long proofs ahead and its own 10 s.
+        assert!(take_card(&mut tasks, cards, busy, a, &fits, terms(16_200)));
+        assert_eq!((tasks[&a].phase, tasks[&a].card.as_deref(), tasks[&a].queued), (Phase::Claiming, Some("gpu-rocm0"), true));
+        assert_eq!(tasks[&a].prove_secs, 10);
+        // An hour's window does not.
+        assert!(!take_card(&mut tasks, cards, busy, b, &fits, terms(3_600)));
+        // One queued claim per proof at once (the cap is 1 here).
+        assert!(!take_card(&mut tasks, cards, busy, b, &fits, terms(16_200)));
+        assert!(take_card(&mut tasks, Some((3, 2)), busy, b, &fits, terms(16_200)));
+        // The witness proofs booked ahead count: at exactly the margin, one more 10 s proof does not
+        // fit.
+        let need = |ahead: u64| {
+            queue_wait_secs(3600) + ahead + 10 + run::DEADLINE_FULFILL_MARGIN_SECS + run::MIN_ATTEMPT_BUDGET_SECS
+                + super::super::policy::CLAIM_MINE_ALLOWANCE_SECS
+        };
+        assert!(!take_card(&mut tasks, Some((3, 3)), busy, c, &fits, terms(need(10))), "a and b are booked ahead");
+        assert!(take_card(&mut tasks, Some((3, 3)), busy, c, &fits, terms(need(20))));
+        // Given back, the booking and its queueing go.
+        give_back_card(&mut tasks, c);
+        assert_eq!((tasks[&c].card.as_deref(), tasks[&c].prove_secs, tasks[&c].queued), (None, 0, false));
+        // A free card (one neither proving nor booked) is still taken outright, not queued.
+        tasks.insert(B256::repeat_byte(0xd), task(Phase::Simulating));
+        let both = [(gpu.clone(), 10), ("gpu-rocm1".to_string(), 30)];
+        assert!(take_card(&mut tasks, Some((0, 4)), busy, B256::repeat_byte(0xd), &both, terms(16_200)));
+        assert_eq!(tasks[&B256::repeat_byte(0xd)].card.as_deref(), Some("gpu-rocm1"));
+        assert!(!tasks[&B256::repeat_byte(0xd)].queued);
     }
 
     #[test]

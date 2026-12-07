@@ -1,0 +1,18 @@
+[package]
+name = "tx-inclusion-builder"
+description = "Example witness builder: a block's header and transactions-trie proofs for pinned transactions, as a scheme-1 witness for the tx-inclusion guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+# The statement is the guest's own code: the builder writes W with the codec the guest reads, from
+# the trie and encoder the statement crate's tests check against real blocks, and runs the statement
+# over its own W before writing it.
+[dependencies]
+hemiprove-builder-sdk = { path = "../../hemiprove-builder-sdk", features = ["eth"] }
+hemiprove-eth-prelude = { path = "../../reference/eth-prelude" }
+hemiprove-tx-inclusion = { path = "../../reference/tx-inclusion/statement", features = ["builder"] }

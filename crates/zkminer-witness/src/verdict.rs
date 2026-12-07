@@ -337,6 +337,18 @@ pub struct VerdictRecord {
     pub expires_at: u64,
     /// `(major, minor, patch)` of the wasmtime that ran the builder, if one ran.
     pub wasmtime_version: Option<(u16, u16, u16)>,
+    /// The reason `attempts` counts (a deferral recorded on top keeps it): a count is of one reason.
+    /// `None` in a record written before it was kept: `reason`'s, unless that counts nothing.
+    #[serde(default)]
+    pub count_of: Option<SkipReason>,
+    /// The simulations of this job that failed, whatever the reason (they are what costs): a
+    /// bound no change of reason resets.
+    #[serde(default)]
+    pub simulation_failures: u8,
+    /// The backoff verdicts of this job, whatever their reasons: their waits double with it and it
+    /// is bounded, so two backoff reasons taking turns do not retry every 30 s for good.
+    #[serde(default)]
+    pub backoff_verdicts: u8,
 }
 
 #[cfg(test)]

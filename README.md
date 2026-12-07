@@ -87,6 +87,26 @@ env NVCC=off HIPCC=off cargo build --release -p zkminer-prove-risc0 --features c
     --bin zkminer-prove-risc0-cpu
 ```
 
+On Windows the probe is `zkminer-witness-winsandbox-probe`, and all four run in AppContainers that
+may read their own program file and system DLLs (and what is granted to their role, such as the
+broker's config and spool), so they must link the C runtime statically
+(the miner refuses to start one that imports a DLL from its own directory). In PowerShell:
+
+```powershell
+$env:RUSTFLAGS = "-C target-feature=+crt-static"
+cargo build --release -p zkminer-witness-winsandbox --bin zkminer-witness-winsandbox-probe
+cargo build --release -p zkminer-witness-builder --bin zkminer-witness-builder
+cargo build --release -p zkminer-witness-broker --bin zkminer-witness-broker
+$env:NVCC = "off"; $env:HIPCC = "off"
+# rzup does not run on Windows: the guests come prebuilt (built on Linux, as CI's risc0-guests job does).
+$env:ZKMINER_RISC0_GUESTS_DIR = "C:\path\to\risc0-guests"
+cargo build --release -p zkminer-prove-risc0 --features cpu --bin zkminer-prove-risc0-cpu
+Remove-Item Env:RUSTFLAGS, Env:NVCC, Env:HIPCC   # not for the GPU workers below
+```
+
+See [docs/witness-construction-jobs.md](docs/witness-construction-jobs.md) §10.5 for the Windows
+sandbox and its self-test (`zkminer witness self-test`).
+
 GPU prover workers are separate binaries, built with the toolchain for their vendor:
 
 ```bash
@@ -945,7 +965,11 @@ Worth knowing:
   a proof whose start is not recorded would never reach that limit. If a zkVM
   works on your card only at Medium, `ZKMINER_WINDOWS_LOW_IL_WORKERS=0` runs every worker at
   Medium, where a guest that breaks out can read the key: it is paged at every start (`PAGE:
-  MEDIUM-WORKERS`) and `zkminer doctor` warns.
+  MEDIUM-WORKERS`) and `zkminer doctor` warns. The workers hold one rarely granted group of your
+  token deny-only (`This Organization`, else the authentication package's, `LOCAL` or `Local
+  account`), which keeps them out of the witness sandboxes' processes as they are created; if a
+  worker fails on your host for want of it, `ZKMINER_WORKER_KEEP_MARKER=1` starts them with your
+  token as before.
 
   Restore points (Volume Shadow Copies, made by System Protection and some backup tools) keep
   old copies of files with the label each had when the snapshot was taken, and a Low-integrity

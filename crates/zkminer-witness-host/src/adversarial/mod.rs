@@ -176,6 +176,7 @@ pub async fn fetch_through_job(
     calls: &[RpcCall],
     deadline: Instant,
 ) -> Vec<Option<serde_json::Value>> {
+    #[cfg(unix)]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use zkminer_witness::ipc::{
         decode_fetch_result, encode_fetch, fetch_result_frame_max, FetchStatus, FRAME_HEADER_BYTES, KIND_FETCH,
@@ -209,7 +210,12 @@ pub async fn fetch_through_job(
     if !matches!(tokio::time::timeout(within, broker.register_job(reg, broker_end)).await, Ok(Ok(_))) {
         return out;
     }
+    #[cfg(unix)]
     let sock = ours.set_nonblocking(true).ok().and_then(|()| tokio::net::UnixStream::from_std(ours).ok());
+    // Windows: the job channel is a duplex pipe.
+    #[cfg(windows)]
+    let sock = zkminer_witness_broker::winpipe::Pipe::from_handle(ours).ok();
+    #[cfg_attr(windows, allow(unused_mut))]
     if let Some(mut sock) = sock {
         for (i, c) in calls.iter().enumerate() {
             let body = serde_json::json!({"jsonrpc": "2.0", "id": i + 1, "method": c.method, "params": c.params});
@@ -218,15 +224,24 @@ pub async fn fetch_through_job(
             frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
             frame.extend_from_slice(&payload);
             let exchange = async {
+                #[cfg(unix)]
                 sock.write_all(&frame).await.ok()?;
+                #[cfg(windows)]
+                sock.send_all(&frame).await.ok()?;
                 let mut h = [0u8; FRAME_HEADER_BYTES];
+                #[cfg(unix)]
                 sock.read_exact(&mut h).await.ok()?;
+                #[cfg(windows)]
+                sock.recv_exact(&mut h).await.ok()?;
                 let len = u32::from_be_bytes(h[1..].try_into().ok()?);
                 if h[0] != KIND_FETCH_RESULT || len > fetch_result_frame_max(MAX_RESPONSE) {
                     return None;
                 }
                 let mut p = vec![0u8; len as usize];
+                #[cfg(unix)]
                 sock.read_exact(&mut p).await.ok()?;
+                #[cfg(windows)]
+                sock.recv_exact(&mut p).await.ok()?;
                 let (status, body) = decode_fetch_result(&p).ok()?;
                 if status != FetchStatus::Ok {
                     return None;

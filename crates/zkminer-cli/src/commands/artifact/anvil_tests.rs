@@ -4,6 +4,7 @@
 //! PATH, unless `ZKMINER_ANVIL_TESTS_REQUIRED` is set.
 
 use std::io::Write;
+#[cfg(target_os = "linux")]
 use std::os::fd::FromRawFd;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -143,6 +144,7 @@ fn keystore(dir: &Path) -> (PathBuf, Address) {
 }
 
 /// A pipe holding the password, its read end for `--password-fd`.
+#[cfg(target_os = "linux")]
 fn password_fd() -> i32 {
     let mut fds = [0i32; 2];
     // SAFETY: a valid array of two fds.
@@ -181,6 +183,13 @@ async fn bounded<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T
 }
 
 fn options(file: PathBuf, url: &str, keystore: PathBuf, router: Address) -> PublishOptions {
+    // Windows: `--password-file`, beside the keystore.
+    #[cfg(windows)]
+    let password_file = {
+        let p = keystore.parent().unwrap().join("password.txt");
+        std::fs::write(&p, "pw\n").unwrap();
+        p
+    };
     PublishOptions {
         file,
         kind: Kind::Builder,
@@ -188,7 +197,10 @@ fn options(file: PathBuf, url: &str, keystore: PathBuf, router: Address) -> Publ
         verify_rpc_url: None,
         chain_id: 31337,
         keystore,
+        #[cfg(target_os = "linux")]
         password_fd: Some(keys::take_password_fd(password_fd()).unwrap()),
+        #[cfg(windows)]
+        password_file: Some(password_file),
         router: Some(router),
         from_block: Some(0),
         tip_wei: None,

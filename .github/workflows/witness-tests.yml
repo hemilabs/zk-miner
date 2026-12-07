@@ -1,0 +1,124 @@
+name: Witness and claim tests
+
+# The unit and integration tests of the witness pipeline and the claim path that need neither a GPU
+# nor anvil nor the risc0 toolchain: the collateral caps and reservations, the drain, the dashboard,
+# the broker's hemi-code reader, the tx-inclusion statement; and on Windows the AppContainer sandbox
+# (its self-test), the broker's pipes and sections, and the prover's worker sandbox. build-windows.yml
+# runs only by hand, and the other Linux workflows run few of these (netguard-linux.yml the broker's
+# library tests).
+#
+# Not run here: the tests that need anvil (they skip without it: ZKMINER_ANVIL_TESTS_REQUIRED is
+# unset) and the sandboxed broker's read of a public endpoint, which needs ICMP time-exceeded
+# replies for its near-hop check (hosted runners get none) and a live third-party RPC; run those by
+# hand. The hosted Windows runner is an elevated administrator, unlike a miner's console.
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - "crates/zkminer-cli/**"
+      - "crates/zkminer-tui/**"
+      - "crates/zkminer-prover/**"
+      - "crates/zkminer-witness/**"
+      - "crates/zkminer-witness-*/**"
+      - "crates/zkminer-netguard/**"
+      - "crates/zkminer-config/**"
+      - "crates/zkminer-chain/**"
+      - "crates/zkminer-prover-protocol/**"
+      - "crates/zkminer-strategy/**"
+      - "crates/zkminer-contracts/**"
+      - "hemiprove-abi/**"
+      - "reference/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/witness-tests.yml"
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - "crates/zkminer-cli/**"
+      - "crates/zkminer-tui/**"
+      - "crates/zkminer-prover/**"
+      - "crates/zkminer-witness/**"
+      - "crates/zkminer-witness-*/**"
+      - "crates/zkminer-netguard/**"
+      - "crates/zkminer-config/**"
+      - "crates/zkminer-chain/**"
+      - "crates/zkminer-prover-protocol/**"
+      - "crates/zkminer-strategy/**"
+      - "crates/zkminer-contracts/**"
+      - "hemiprove-abi/**"
+      - "reference/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/witness-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: "Checkout repository"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: "Toolchain (rust-toolchain.toml)"
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: "Cargo cache"
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: witness-tests-linux-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: witness-tests-linux-
+      - name: "Claim path, dashboard, tx-inclusion statement"
+        run: cargo test --locked --bins -p zkminer-cli --lib -p zkminer-tui -p hemiprove-tx-inclusion
+      - name: "Broker: hemi-code batches against a mock node (no anvil)"
+        run: cargo test --locked -p zkminer-witness-broker --test hemi_code_batches
+      - name: "Contract bindings pinned against hemiprove-abi"
+        run: cargo test --locked -p zkminer-contracts
+      - name: "Guest lints: the source scans and the shared clippy list (the ELF checks need the risc0 toolchain)"
+        env:
+          RISC0_SKIP_BUILD: "1"
+        run: cargo test --locked -p hemiprove-tx-inclusion-methods -p hemiprove-proxy-slots-methods --test guest_lints -- --skip elf
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - name: "Checkout repository"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: "Toolchain (rust-toolchain.toml)"
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: "Cargo cache"
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: witness-tests-windows-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: witness-tests-windows-
+      - name: "Claim path, dashboard, prover worker sandbox"
+        run: cargo test --locked --bins -p zkminer-cli --lib -p zkminer-tui -p zkminer-prover
+      - name: "Broker: pipes, sections, silence; hemi-code batches; the real AppContainer hand-off"
+        run: cargo test --locked -p zkminer-witness-broker --lib --test hemi_code_batches --test windows_sandboxed -- --skip a_handed_socket_reaches_a_public_https_endpoint
+      - name: "Witness host: the miner's side of the sandbox (temp files, pipes, grants)"
+        run: cargo test --locked -p zkminer-witness-host --lib
+      - name: "Witness sandbox: self-test (45 checks), process and thread lock-down, import check"
+        run: cargo test --locked -p zkminer-witness-winsandbox
+      - name: "Thread lock-down: the hook and the periodic pass"
+        run: cargo test --locked -p zkminer-prover-protocol --test threads_windows

@@ -87,10 +87,115 @@ pub(crate) struct VerdictPlan {
     pub final_verdict: bool,
 }
 
+/// Whether `reason` judges nothing of the job (a deferral, or a refusal that holds until this host
+/// changes): it takes no attempt and carries the count through unchanged.
+fn counts_nothing(reason: SkipReason) -> bool {
+    matches!(reason.verdict().retry, Retry::Deferred | Retry::OnHostChange)
+}
+
+/// The reason a count is kept under: a guest failure and a binding mismatch are one (both judge the
+/// caller's guest or builder once retried), so a builder taking turns between them is judged under
+/// that budget, not only by the cross-reason limit (which blames no caller).
+fn count_class(reason: SkipReason) -> SkipReason {
+    match reason {
+        SkipReason::BindingMismatch => SkipReason::GuestFailed,
+        r => r,
+    }
+}
+
+/// A failed simulation of the job (a builder or guest run that judged it), whatever its reason.
+fn simulation_failure(reason: SkipReason) -> bool {
+    matches!(
+        reason,
+        SkipReason::GuestFailed | SkipReason::BindingMismatch | SkipReason::BuilderTransient | SkipReason::BuilderSourceLagging
+    )
+}
+
+/// After this many failed simulations of a job, whatever their reasons, the next one is final: a
+/// builder that alternates two kinds of failure must not be simulated for the job's whole life.
+/// Above every one reason's own budget (`BuilderSourceLagging` retries six times), so it ends only
+/// failures of more than one kind.
+pub(crate) const SIMULATION_FAILURE_LIMIT: u8 = 7;
+
+/// After this many backoff verdicts of a job, whatever their reasons, the next is final: two
+/// backoff reasons taking turns each start their own count over.
+pub(crate) const BACKOFF_VERDICT_LIMIT: u8 = 12;
+
+/// What a new verdict builds on: the attempts of its own reason, the reason they count, and the
+/// job's failed simulations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Carry {
+    pub prior: u8,
+    pub count_of: Option<SkipReason>,
+    pub simulation_failures: u8,
+    /// The job's backoff verdicts, this one included when it is one.
+    pub backoff_verdicts: u8,
+}
+
+/// [`Carry`] for a verdict of `reason` after the job's last one (`stored`). A count is of one
+/// reason: a reason that ends at a number of attempts does not inherit those another reason spent
+/// (an endpoint's timeout then a stale node's guest failure is one failure of each, not two), and a
+/// verdict that counts nothing (a deferral, a host change) is recorded on top without changing what
+/// the count is of. Failed simulations add up whatever their reasons.
+pub(crate) fn carry(stored: Option<&zkminer_witness::verdict::VerdictRecord>, reason: SkipReason) -> Carry {
+    let backoff = u8::from(matches!(reason.verdict().retry, Retry::Backoff { .. }));
+    let Some(s) = stored else {
+        return Carry {
+            prior: 0,
+            count_of: (!counts_nothing(reason)).then_some(reason),
+            simulation_failures: u8::from(simulation_failure(reason)),
+            backoff_verdicts: backoff,
+        };
+    };
+    let count_of = s.count_of.or((!counts_nothing(s.reason)).then_some(s.reason));
+    if counts_nothing(reason) {
+        return Carry { prior: s.attempts, count_of, simulation_failures: s.simulation_failures, backoff_verdicts: s.backoff_verdicts };
+    }
+    Carry {
+        prior: if count_of.map(count_class) == Some(count_class(reason)) { s.attempts } else { 0 },
+        count_of: Some(reason),
+        simulation_failures: s.simulation_failures.saturating_add(u8::from(simulation_failure(reason))),
+        backoff_verdicts: s.backoff_verdicts.saturating_add(backoff),
+    }
+}
+
+/// [`verdict_plan`] on a [`Carry`]: also final once the job's failed simulations reach
+/// [`SIMULATION_FAILURE_LIMIT`].
+pub(crate) fn plan_with(reason: SkipReason, carry: Carry, jitter: f64) -> VerdictPlan {
+    let mut plan = verdict_plan(reason, carry.prior, jitter);
+    if plan.final_verdict {
+        return plan;
+    }
+    let final_plan = VerdictPlan { attempts: plan.attempts, ttl_secs: VERDICT_FINAL_TTL_SECS, final_verdict: true };
+    if simulation_failure(reason) && carry.simulation_failures >= SIMULATION_FAILURE_LIMIT {
+        return final_plan;
+    }
+    if matches!(reason.verdict().retry, Retry::Backoff { .. }) {
+        if carry.backoff_verdicts >= BACKOFF_VERDICT_LIMIT {
+            return final_plan;
+        }
+        // The wait doubles with the job's backoff verdicts too, whatever their reasons.
+        let shift = u32::from(carry.backoff_verdicts.saturating_sub(1)).min(16);
+        plan.ttl_secs = plan.ttl_secs.max((VERDICT_BACKOFF_BASE_SECS << shift).min(VERDICT_BACKOFF_MAX_SECS));
+    }
+    plan
+}
+
 /// The verdict to persist for `reason`, after `prior_attempts` earlier skips of the job recorded in
 /// the store (an expired verdict still carries its count). `jitter` is a uniform draw in `[0, 1)`
 /// for the one jittered retry. While a verdict holds, the job is neither simulated nor claimed.
 pub(crate) fn verdict_plan(reason: SkipReason, prior_attempts: u8, jitter: f64) -> VerdictPlan {
+    // A deferral is no judgement of the job and takes no attempt: the backoff reasons end at a
+    // number of attempts (a job waiting minutes for collateral room, looked at every 10 s,
+    // otherwise used them all up and the next transient refusal set it aside for days). Nor does a
+    // refusal that holds until the host changes, looked at every hour for as long as the job is
+    // open.
+    if matches!(reason.verdict().retry, Retry::Deferred) {
+        return VerdictPlan { attempts: prior_attempts, ttl_secs: VERDICT_DEFERRED_TTL_SECS, final_verdict: false };
+    }
+    if matches!(reason.verdict().retry, Retry::OnHostChange) {
+        return VerdictPlan { attempts: prior_attempts, ttl_secs: VERDICT_HOST_CHANGE_TTL_SECS, final_verdict: false };
+    }
     let attempts = prior_attempts.saturating_add(1);
     let final_plan = VerdictPlan { attempts, ttl_secs: VERDICT_FINAL_TTL_SECS, final_verdict: true };
     match reason.verdict().retry {
@@ -430,7 +535,7 @@ pub(crate) fn host_max_guest_cycles_over(cards: &[CardPlan], margin: f64, provin
 }
 
 fn host_max_guest_cycles_at(plan: &ProvePlan, proving_timeout_secs: u64) -> u64 {
-    const MAX: u64 = 1 << 34; // `zkminer_witness_host::pipeline::MAX_HOST_GUEST_CYCLES` (a Linux-only crate)
+    const MAX: u64 = 1 << 34; // `zkminer_witness_host::pipeline::MAX_HOST_GUEST_CYCLES` (the host crate is not built on macOS)
     let cps = if plan.cps.is_finite() && plan.cps > 0.0 { plan.cps } else { 0.0 };
     // The watchdog admits an estimate strictly below it: (cycles / cps + fixed) x margin <= T - 1.
     let room = proving_timeout_secs.saturating_sub(1) as f64 / plan_margin(plan) - plan.fixed_secs as f64;
@@ -497,10 +602,10 @@ pub(crate) fn fulfils_besides(held: impl IntoIterator<Item = B256>, jid: B256) -
     held.into_iter().filter(|j| *j != jid).count()
 }
 
-/// Whether a card is free for one more witness lock: the inline jobs still needing a card and the
-/// witness locks held here leave room under the concurrency cap. A witness proof has no priority at
-/// the dispatcher, so a lock queued behind a full look-ahead queue of inline work could wait out
-/// its margin.
+/// Whether a card is free now for one more witness lock: the inline jobs still needing a card and
+/// the witness locks held here leave room under the concurrency cap. Without it a lock may still be
+/// taken queued behind a busy card, when its window covers that wait (`take_card`): its proof goes
+/// first in the card line, so inline work queued after it does not add to the wait.
 pub(crate) fn card_room(inline_needing: usize, witness_locks: usize, max_concurrent: usize) -> bool {
     inline_needing.saturating_add(witness_locks) < max_concurrent.max(1)
 }
@@ -722,6 +827,90 @@ mod tests {
     use super::*;
     use zkminer_witness::verdict::SkipReason::*;
 
+    /// Runs `reasons` through `carry`/`plan_with` as the runtime records them; the last plan.
+    fn run(reasons: &[SkipReason]) -> (VerdictPlan, Option<zkminer_witness::verdict::VerdictRecord>) {
+        let mut last: Option<zkminer_witness::verdict::VerdictRecord> = None;
+        let mut plan = None;
+        for &r in reasons {
+            let c = carry(last.as_ref(), r);
+            let p = plan_with(r, c, 0.5);
+            last = Some(zkminer_witness::verdict::VerdictRecord {
+                job_id: B256::ZERO,
+                reason: r,
+                attempts: p.attempts,
+                recorded_at: 0,
+                expires_at: 0,
+                wasmtime_version: None,
+                count_of: c.count_of,
+                simulation_failures: c.simulation_failures,
+                backoff_verdicts: c.backoff_verdicts,
+            });
+            plan = Some(p);
+        }
+        (plan.unwrap(), last)
+    }
+
+    /// A count is of one reason: a once-retried reason after another reason's failures is retried
+    /// once, not made final, also with deferrals and host-change verdicts recorded in between, which
+    /// neither count nor change what the count is of; failed simulations add up whatever their
+    /// reasons, so alternating two of them ends too.
+    #[test]
+    fn attempts_count_one_reason() {
+        assert!(!run(&[GuestFailed]).0.final_verdict);
+        assert!(run(&[GuestFailed, GuestFailed]).0.final_verdict);
+        assert!(!run(&[OperatorEndpoint, GuestFailed]).0.final_verdict);
+        // A guest failure and a binding mismatch are one class: the second is final (and blamed).
+        assert!(run(&[GuestFailed, BindingMismatch]).0.final_verdict);
+        assert!(run(&[BindingMismatch, NotAdmitted, GuestFailed]).0.final_verdict);
+        // An endpoint-side builder failure then a stale node's guest failure: one of each.
+        assert!(!run(&[BuilderTransient, GuestFailed]).0.final_verdict);
+        // A deferral or host change in between keeps what the count is of.
+        assert!(!run(&[OperatorEndpoint, HostBusy, GuestFailed]).0.final_verdict);
+        assert!(!run(&[HostInternal, NotAdmitted, LimitsAboveHostMaxima, GuestFailed]).0.final_verdict);
+        assert!(run(&[GuestFailed, NotAdmitted, HostBusy, GuestFailed]).0.final_verdict);
+        // Ten hourly host-change verdicts, then one backoff refusal: not final, and no count.
+        let ten = [LimitsAboveHostMaxima; 10];
+        assert_eq!(run(&ten).0.attempts, 0);
+        let mut seq = ten.to_vec();
+        seq.push(ProveResources);
+        assert!(!run(&seq).0.final_verdict);
+        // A backoff's count goes on through deferrals.
+        let (p, _) = run(&[ProveResources, NotAdmitted, ProveResources, HostBusy, ProveResources]);
+        assert_eq!(p.attempts, 3);
+        // A builder alternating two failures is final at the limit of failed simulations.
+        let alt: Vec<SkipReason> = (0..SIMULATION_FAILURE_LIMIT as usize)
+            .map(|i| if i % 2 == 0 { BuilderSourceLagging } else { GuestFailed })
+            .collect();
+        assert!(!run(&alt[..alt.len() - 1]).0.final_verdict);
+        assert!(run(&alt).0.final_verdict);
+        // One reason alone keeps its own budget: a lagging node's six backoff attempts.
+        let lagging = [BuilderSourceLagging; 5];
+        assert!(!run(&lagging).0.final_verdict);
+        // Two backoff reasons taking turns: the wait grows with both, and they end.
+        let turns: Vec<SkipReason> = (0..BACKOFF_VERDICT_LIMIT as usize)
+            .map(|i| if i % 2 == 0 { HostInternal } else { RetentionFull })
+            .collect();
+        let (p, _) = run(&turns[..6]);
+        assert!(p.ttl_secs > VERDICT_BACKOFF_BASE_SECS * 4, "{}", p.ttl_secs);
+        assert!(!run(&turns[..turns.len() - 1]).0.final_verdict);
+        assert!(run(&turns).0.final_verdict);
+        // A record written before `count_of` was kept: its reason is what it counts.
+        let old = zkminer_witness::verdict::VerdictRecord {
+            job_id: B256::ZERO,
+            reason: GuestFailed,
+            attempts: 1,
+            recorded_at: 0,
+            expires_at: 0,
+            wasmtime_version: None,
+            count_of: None,
+            simulation_failures: 0,
+            backoff_verdicts: 0,
+        };
+        assert_eq!(carry(Some(&old), GuestFailed).prior, 1);
+        let old = zkminer_witness::verdict::VerdictRecord { reason: HostBusy, ..old };
+        assert_eq!(carry(Some(&old), GuestFailed).prior, 0);
+    }
+
     #[test]
     fn routing_needs_the_tag_and_an_allowlisted_caller() {
         let env = zkminer_witness::envelope::WITNESS_JOB_TAG_V1;
@@ -765,6 +954,9 @@ mod tests {
         assert_eq!((h.ttl_secs, h.final_verdict), (VERDICT_HOST_CHANGE_TTL_SECS, false));
         let d = verdict_plan(NotAdmitted, 0, 0.0);
         assert_eq!((d.ttl_secs, d.final_verdict), (VERDICT_DEFERRED_TTL_SECS, false));
+        // A deferral takes no attempt from the backoff reasons' count.
+        assert_eq!(verdict_plan(NotAdmitted, 5, 0.0).attempts, 5);
+        assert!(!verdict_plan(ProveResources, verdict_plan(NotAdmitted, 6, 0.0).attempts, 0.0).final_verdict);
         // Attempts saturate.
         assert_eq!(verdict_plan(HostInternal, u8::MAX, 0.0).attempts, u8::MAX);
     }
@@ -973,7 +1165,7 @@ mod tests {
         // At most an hour of proving, at most 2^34.
         assert_eq!(host_max_guest_cycles(&plan(400_000.0, 0, 1.0), 1_000_000), 1_440_000_000);
         assert_eq!(host_max_guest_cycles(&plan(1e12, 0, 1.0), 1_000_000), 1 << 34);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         assert_eq!(1u64 << 34, zkminer_witness_host::pipeline::MAX_HOST_GUEST_CYCLES, "simulate's default cap");
         // A fixed allowance that fills the watchdog: nothing can be proven here.
         assert_eq!(host_max_guest_cycles(&plan(RISC0_CPU_CONSERVATIVE_CPS, 600, 1.5), 600), 0);

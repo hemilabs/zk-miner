@@ -1,0 +1,31 @@
+[package]
+name = "zkminer-witness-winsandbox"
+version.workspace = true
+edition.workspace = true
+description = "Process sandbox for witness builders, execute workers and the broker on Windows (AppContainer, job objects, process mitigations)"
+
+# Runs the probe inside each profile, for `self_test` (as zkminer-witness-sandbox-probe on Linux).
+[[bin]]
+name = "zkminer-witness-winsandbox-probe"
+path = "src/bin/probe.rs"
+
+[target.'cfg(windows)'.dependencies]
+# Every thread of a sandboxed process closed to the user's other processes.
+zkminer-prover-protocol = { workspace = true }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+
+[dependencies]
+thiserror = { workspace = true }

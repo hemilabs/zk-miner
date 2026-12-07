@@ -1113,6 +1113,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hemiprove-tx-inclusion"
+version = "0.1.0"
+dependencies = [
+ "hemiprove-eth-prelude",
+]
+
+[[package]]
 name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2327,6 +2334,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
+]
+
+[[package]]
+name = "tx-inclusion-builder"
+version = "0.1.0"
+dependencies = [
+ "hemiprove-builder-sdk",
+ "hemiprove-eth-prelude",
+ "hemiprove-tx-inclusion",
 ]
 
 [[package]]

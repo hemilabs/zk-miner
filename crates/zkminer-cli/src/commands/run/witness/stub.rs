@@ -1,6 +1,6 @@
-//! Witness-construction jobs need the Linux sandbox and retention store: elsewhere no runtime is
-//! built ([`WitnessRuntime::start`] pages and returns `None`), so none of the other methods is ever
-//! reached. They exist so that run.rs compiles unchanged.
+//! Witness-construction jobs need the Linux or Windows sandbox and the retention store: elsewhere
+//! (macOS) no runtime is built ([`WitnessRuntime::start`] pages and returns `None`), so none of
+//! the other methods is ever reached. They exist so that run.rs compiles unchanged.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -18,7 +18,7 @@ pub(crate) struct WitnessRuntime {
     _private: (),
 }
 
-/// See the Linux runtime's `ReleaseClaim`: elsewhere no lock is a witness lock.
+/// See the runtime's `ReleaseClaim`: elsewhere no lock is a witness lock.
 pub(crate) enum ReleaseClaim {
     #[allow(dead_code)]
     Owned,
@@ -44,7 +44,7 @@ impl WitnessRuntime {
     ) -> Option<Arc<Self>> {
         if config.witness.enabled {
             tracing::error!(
-                "PAGE: WITNESS-DISABLED witness-construction jobs are served on Linux only (the \
+                "PAGE: WITNESS-DISABLED witness-construction jobs are served on Linux and Windows only (the \
                  sandbox and the retention store need it); inline jobs are unaffected"
             );
         }
@@ -77,6 +77,10 @@ impl WitnessRuntime {
     pub(crate) fn shutdown(&self) {}
 
     pub(crate) fn owns(&self, _job_id: B256) -> bool {
+        false
+    }
+
+    pub(crate) fn drives_lock(&self, _job_id: B256) -> bool {
         false
     }
 

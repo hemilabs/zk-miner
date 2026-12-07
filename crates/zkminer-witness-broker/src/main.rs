@@ -21,26 +21,74 @@
 //!
 //! Threads: the main thread, [`WORKER_THREADS`] runtime workers and at most
 //! [`MAX_BLOCKING_THREADS`] blocking-pool threads: 13 in all, the broker cgroup's `pids.max` floor.
+//!
+//! # Windows
+//!
+//! `zkminer-witness-broker --handles <control>,<connector> --config <path> [--dev-private-network]`:
+//! the control and connector pipe ends are handles the broker inherited, their values in decimal,
+//! first on the command line (`zkminer_witness_winsandbox::spawn` builds the arguments from the
+//! values the child sees). The sandbox — an AppContainer of its own holding only its role's
+//! capability (no network at all; no file but those granted to that capability: its binary, config
+//! and key files read-only, its spool directory read-write), a job object and the
+//! process mitigations — is applied by the miner when it creates the process, suspended, so there is
+//! no `restrict_self` here, and no `seal_socket_creation`: an AppContainer process may create a
+//! socket, but cannot connect one, bind one for others or reach loopback. The broker checks at
+//! startup that it runs in an AppContainer and refuses to serve otherwise, unless the environment
+//! has `ZKMINER_BROKER_UNSANDBOXED_TESTS=1`, which only this crate's tests set: the sandbox gives
+//! the broker an environment of `SystemRoot` and `LOCALAPPDATA` alone, so a broker the miner
+//! starts never sees it. The config and key files are read before serving, as on Linux.
 
+#[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+#[cfg(unix)]
 use zkminer_witness::ipc::{BROKER_CONNECTOR_FD, BROKER_CONTROL_FD};
 use zkminer_witness_broker::egress::NetMode;
 use zkminer_witness_broker::hooks::RealEgress;
 use zkminer_witness_broker::logging::{env_filter, Redacting};
 use zkminer_witness_broker::{serve, BrokerConfig, HostFacts, MAX_BLOCKING_THREADS, WORKER_THREADS};
+#[cfg(target_os = "linux")]
 use zkminer_witness_sandbox::{restrict_self, seal_socket_creation, Profile};
 
+#[cfg(unix)]
 const USAGE: &str =
     "usage: zkminer-witness-broker --config <path> [--dev-private-network] (control socket at fd 3, connector at fd 4)";
+#[cfg(windows)]
+const USAGE: &str = "usage: zkminer-witness-broker --handles <control>,<connector> --config <path> [--dev-private-network]";
+
+/// The environment variable that lets the broker serve outside an AppContainer (Windows): set by
+/// this crate's tests only (see the module doc).
+#[cfg(windows)]
+const UNSANDBOXED_TESTS_ENV: &str = "ZKMINER_BROKER_UNSANDBOXED_TESTS";
+
+/// Windows: `--handles C,K` first, then as [`args`].
+#[cfg(windows)]
+fn handles_and_args() -> Result<((usize, usize), PathBuf, NetMode), String> {
+    let mut all = std::env::args_os().skip(1);
+    if all.next().as_deref() != Some(std::ffi::OsStr::new("--handles")) {
+        return Err(USAGE.into());
+    }
+    let v = all.next().ok_or(USAGE)?;
+    let v = v.to_str().ok_or(USAGE)?;
+    let (c, k) = v.split_once(',').ok_or(USAGE)?;
+    let parse = |s: &str| s.parse::<usize>().ok().filter(|&h| h != 0).ok_or_else(|| USAGE.to_string());
+    let handles = (parse(c)?, parse(k)?);
+    let (path, mode) = parse_args(all)?;
+    Ok((handles, path, mode))
+}
 
 /// `--config <path>` once, and `--dev-private-network` at most once, in either order.
+#[cfg(unix)]
 fn args() -> Result<(PathBuf, NetMode), String> {
+    parse_args(std::env::args_os().skip(1))
+}
+
+/// `--config <path>` once, and `--dev-private-network` at most once, in either order.
+fn parse_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(PathBuf, NetMode), String> {
     let mut path = None;
     let mut mode = NetMode::Public;
-    let mut args = std::env::args_os().skip(1);
     while let Some(a) = args.next() {
         if a == "--config" && path.is_none() {
             path = Some(PathBuf::from(args.next().ok_or(USAGE)?));
@@ -53,6 +101,7 @@ fn args() -> Result<(PathBuf, NetMode), String> {
     Ok((path.ok_or(USAGE)?, mode))
 }
 
+#[cfg(unix)]
 fn main() -> ExitCode {
     let (path, mode) = match args() {
         Ok(a) => a,
@@ -125,6 +174,98 @@ fn main() -> ExitCode {
         eprintln!("zkminer-witness-broker: sandbox: {e}");
         return ExitCode::from(3);
     }
+    tracing_subscriber::fmt()
+        .with_writer(Redacting(std::io::stderr))
+        .with_ansi(false)
+        .with_env_filter(env_filter(std::env::var("RUST_LOG").ok().as_deref()))
+        .init();
+    match runtime.block_on(serve(config, control, connector)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!(error = %e, "broker stopped");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Windows: as on Linux, less the in-process sandbox (applied at spawn) and with the channel
+/// handles from the command line.
+#[cfg(windows)]
+fn main() -> ExitCode {
+    // Its threads, those running and those to come (the runtime's), closed to every other process
+    // of the user: a GPU worker at Low could otherwise take one over and with it the broker's keys
+    // and sockets (`zkminer_prover_protocol::threads`).
+    if let Err(e) = zkminer_prover_protocol::threads::keep_threads_locked(std::time::Duration::from_secs(1)) {
+        eprintln!("zkminer-witness-broker: closing its threads to other processes: {e}");
+        return ExitCode::from(2);
+    }
+    // Every object it creates from now on (the loader's own threads included) closed to the GPU
+    // workers from its creation (`zkminer_prover_protocol::logon::narrow_default_dacl`).
+    if let Err(e) = zkminer_prover_protocol::logon::narrow_default_dacl() {
+        eprintln!("zkminer-witness-broker: narrowing its default DACL: {e}");
+        return ExitCode::from(2);
+    }
+    use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+
+    let ((control, connector), path, mode) = match handles_and_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    if !zkminer_witness_broker::fdpass::in_app_container() && std::env::var_os(UNSANDBOXED_TESTS_ENV).as_deref() != Some(std::ffi::OsStr::new("1")) {
+        eprintln!("zkminer-witness-broker: not running in an AppContainer: refusing to serve (the miner starts the broker sandboxed)");
+        return ExitCode::from(3);
+    }
+    let mut config = match BrokerConfig::load(&path, mode) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("zkminer-witness-broker: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    for (h, what) in [(control, "control"), (connector, "connector")] {
+        // SAFETY: a value the miner passed as an inherited handle; only borrowed for the check.
+        let borrowed = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(h as RawHandle) };
+        if !zkminer_witness_broker::fdpass::is_pipe(borrowed) {
+            eprintln!("zkminer-witness-broker: the {what} handle is not a pipe");
+            return ExitCode::from(2);
+        }
+    }
+    // SAFETY: the values name the inherited pipe ends the miner passed for exactly this (checked
+    // above); each is owned here alone.
+    let (control, connector) =
+        unsafe { (OwnedHandle::from_raw_handle(control as RawHandle), OwnedHandle::from_raw_handle(connector as RawHandle)) };
+    match HostFacts::gather(&config, &RealEgress) {
+        Ok(h) => {
+            if let Err(e) = config.validate_host(&h) {
+                eprintln!("zkminer-witness-broker: {e}");
+                return ExitCode::from(2);
+            }
+            config.host = Some(h);
+        }
+        Err(e) => {
+            eprintln!("zkminer-witness-broker: reading the host's interfaces: {e}");
+            return ExitCode::from(2);
+        }
+    }
+    if let Err(e) = std::fs::DirBuilder::new().recursive(true).create(&config.spool_dir) {
+        eprintln!("zkminer-witness-broker: creating spool_dir: {e}");
+        return ExitCode::from(2);
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(WORKER_THREADS)
+        .max_blocking_threads(MAX_BLOCKING_THREADS)
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("zkminer-witness-broker: tokio runtime: {e}");
+            return ExitCode::from(1);
+        }
+    };
     tracing_subscriber::fmt()
         .with_writer(Redacting(std::io::stderr))
         .with_ansi(false)

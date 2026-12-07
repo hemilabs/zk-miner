@@ -3,7 +3,6 @@
 //! publishes the directory by one rename.
 
 use std::fs::File;
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use alloy_primitives::{Address, B256};
@@ -12,7 +11,7 @@ use zkminer_witness::binding::journal_prefix;
 use zkminer_witness::bundle::{BundleV1, BUNDLE_FORMAT_VERSION};
 
 use crate::error::{Defect, Reject, StoreError};
-use crate::fsutil::{clear_nonblock, fchmod, fstat, fsync_file, is_enoent, random_name, write_all, Dir, Kind};
+use crate::fsutil::{clear_nonblock, fchmod, fstat_file, fsync_file, is_enoent, random_name, write_all, Dir, Kind};
 use crate::layout::{b256_name, addr_name, elf_name, version_name, BUNDLE_JSON, W_BIN};
 use crate::store::{
     check_record, finalize, hash_into, BundleKey, BundleRef, BundleSummary, Inner, Store, Usage, VersionInfo,
@@ -286,7 +285,7 @@ impl BundleWriter {
     fn open_sealed(&self) -> Result<File, StoreError> {
         let p = self.dir.child(W_BIN);
         let f = self.dir.open_ro(W_BIN).map_err(|e| StoreError::io(e, &p))?;
-        let m = fstat(f.as_raw_fd()).map_err(|e| StoreError::io(e, &p))?;
+        let m = fstat_file(&f).map_err(|e| StoreError::io(e, &p))?;
         if m.kind != Kind::File {
             return Err(StoreError::corrupt(Defect::NotRegularFile, &p));
         }

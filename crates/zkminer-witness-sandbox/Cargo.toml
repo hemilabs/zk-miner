@@ -9,11 +9,14 @@ name = "zkminer-witness-sandbox-probe"
 path = "src/bin/zkminer-witness-sandbox-probe.rs"
 
 [dependencies]
-landlock = "=0.4.7"
-seccompiler = "0.5"
 libc = "0.2"
 thiserror = { workspace = true }
 anyhow = { workspace = true }
+
+# Landlock and seccomp exist on Linux only; the crate is empty elsewhere (`lib.rs`).
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "=0.4.7"
+seccompiler = "0.5"
 
 [dev-dependencies]
 tempfile = "3"

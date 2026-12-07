@@ -3,6 +3,7 @@
 
 mod common;
 
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
 
 use alloy_primitives::{Address, B256};
@@ -32,10 +33,18 @@ async fn fetch(c: &BrokerClient, r: ArtifactRequest) -> Result<FetchedArtifact, 
     c.fetch_artifact(r, |_| async { panic!("mirror reads are not charged per chunk") }).await.unwrap()
 }
 
+#[cfg(unix)]
 fn read_all(a: &FetchedArtifact) -> Vec<u8> {
     let mut v = vec![0u8; a.len as usize];
     a.memfd.read_exact_at(&mut v, 0).unwrap();
     v
+}
+
+/// Windows: the bytes were copied out of the broker's section.
+#[cfg(windows)]
+fn read_all(a: &FetchedArtifact) -> Vec<u8> {
+    assert_eq!(a.bytes.len() as u64, a.len);
+    a.bytes.clone()
 }
 
 #[tokio::test]

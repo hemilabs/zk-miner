@@ -938,10 +938,73 @@ jobs:
           retention-days: 1
 
   # -----------------------------------------------------------------------
+  # Witness sandbox binaries: the builder runner, the broker, the sandbox probe and the risc0
+  # execute worker, which run in AppContainers. Each is granted its own program file only, never
+  # the DLLs beside it (the GPU workers' MSVC runtime), so each links the C runtime statically and
+  # imports system DLLs only; package.sh checks that on the assembled zip.
+  # -----------------------------------------------------------------------
+  witness-windows:
+    needs: risc0-guests
+    if: ${{ !cancelled() && needs.risc0-guests.result == 'success' }}
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: risc0-guests
+          path: risc0-guests
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install ${{ env.RUST_VERSION }} --profile minimal
+          rustup default ${{ env.RUST_VERSION }}
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-witness-${{ hashFiles('Cargo.lock') }}
+          restore-keys: windows-witness-
+
+      - name: Build
+        shell: bash
+        env:
+          RUSTFLAGS: '-C target-cpu=x86-64-v3 -C target-feature=+crt-static'
+          ZKMINER_RISC0_GUESTS_DIR: ${{ github.workspace }}\risc0-guests
+        run: |
+          set -euo pipefail
+          # The execute worker proves nothing: no GPU toolkit.
+          export HIPCC=off NVCC=off
+          # At least 4 jobs: risc0's build deadlocks on cargo's jobserver below that.
+          jobs=$(( $(nproc) > 4 ? $(nproc) : 4 ))
+          cargo build --locked --release -j $jobs \
+            -p zkminer-witness-builder --bin zkminer-witness-builder \
+            -p zkminer-witness-broker --bin zkminer-witness-broker \
+            -p zkminer-witness-winsandbox --bin zkminer-witness-winsandbox-probe
+          cargo build --locked --release -j $jobs -p zkminer-prove-risc0 --features cpu \
+            --bin zkminer-prove-risc0-cpu
+          mkdir -p dist
+          for b in zkminer-witness-builder zkminer-witness-broker zkminer-witness-winsandbox-probe \
+                   zkminer-prove-risc0-cpu; do
+            cp "target/release/$b.exe" dist/
+          done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: part-witness
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  # -----------------------------------------------------------------------
   # One zip per vendor, in the layout the miner runs from
   # -----------------------------------------------------------------------
   package-windows:
-    needs: [cli-windows, risc0-windows, risc0-windows-intel, sp1-worker-windows, sp1-server-windows]
+    needs: [cli-windows, witness-windows, risc0-windows, risc0-windows-intel, sp1-worker-windows, sp1-server-windows]
     if: ${{ !cancelled() && !inputs.sp1_server_only }}
     strategy:
       fail-fast: false

@@ -15,7 +15,11 @@ const CHECK: &str = env!("CARGO_BIN_EXE_zkminer-builder-check");
 /// The script building `package`, with the variables a caller might have set that it must ignore.
 fn script(package: &str, target: &Path) -> Command {
     let mut cmd = Command::new("sh");
-    cmd.arg(sdk_dir().join("build-reproducible.sh"))
+    let script = sdk_dir().join("build-reproducible.sh");
+    // git-bash's sh takes `C:/…`, not the verbatim `\\?\C:\…` a canonical path is on Windows.
+    #[cfg(windows)]
+    let script = script.to_string_lossy().trim_start_matches(r"\\?\").replace('\\', "/");
+    cmd.arg(script)
         .args(["-p", package, "--target-dir"])
         .arg(target)
         .env("ZKMINER_BUILDER_CHECK", CHECK)
@@ -56,8 +60,28 @@ fn rebuilds_the_published(package: &str, file: &str) {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains(&format!("{file}: ok:")), "{stdout}");
     let wasm = std::fs::read(target.join("wasm32-unknown-unknown/release").join(file)).unwrap();
-    let (hash, size) = published(package, file);
-    assert_eq!((hex::encode(Sha256::digest(&wasm)), wasm.len()), (hash, size), "update sdk/README.md");
+    // On Windows a build is reproducible between Windows hosts and checkouts, not byte-identical to
+    // the Linux build the README publishes (cargo hashes path dependencies' paths with the host's
+    // separator into their metadata): a second build in another target dir must give the same
+    // bytes, and no Windows path may be left in the module.
+    #[cfg(windows)]
+    {
+        let again = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sdk-target-reproducible-{package}-2"));
+        let _ = std::fs::remove_dir_all(&again);
+        let out = script(package, &again).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let second = std::fs::read(again.join("wasm32-unknown-unknown/release").join(file)).unwrap();
+        assert_eq!(hex::encode(Sha256::digest(&wasm)), hex::encode(Sha256::digest(&second)), "two Windows builds differ");
+        let text = String::from_utf8_lossy(&wasm);
+        assert!(!text.contains("\\src\\") && !text.contains(":\\Users"), "a Windows path is left in the module");
+        let _ = published(package, file);
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        let (hash, size) = published(package, file);
+        assert_eq!((hex::encode(Sha256::digest(&wasm)), wasm.len()), (hash, size), "update sdk/README.md");
+    }
     let _ = std::fs::remove_dir_all(&target);
 }
 

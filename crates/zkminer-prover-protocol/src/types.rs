@@ -619,6 +619,14 @@ pub const WITNESS_EXECUTE_W_FD: i32 = 3;
 /// journals came from, never what a process that ran a guest says of itself.
 pub const WITNESS_EXECUTE_BUILD_ARG: &str = "--build";
 
+/// Windows: the channels of a witness execute are inherited handles, not fixed fds (as for the
+/// builder runner's `--handles`). After [`WITNESS_EXECUTE_ARG`] (and [`WITNESS_EXECUTE_BUILD_ARG`],
+/// when given), this flag and one comma-separated list of decimal handle values:
+/// `REQUEST,RESPONSE,W` for an execute (fds 0, 1 and [`WITNESS_EXECUTE_W_FD`] on Linux), `RESPONSE`
+/// alone for the build handshake. Logs go to the standard error handle; standard input and output
+/// are none.
+pub const WITNESS_EXECUTE_HANDLES_ARG: &str = "--handles";
+
 /// The execute worker's build, as [`WitnessExecuteResponse`] and the binary's `HelloAck` name it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WitnessExecuteBuild {

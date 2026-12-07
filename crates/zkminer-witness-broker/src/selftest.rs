@@ -21,13 +21,27 @@
 //! handed socket cannot be re-routed); [`SelfTestCheck::ConnectorRefusesBadIndex`] that the miner's connector
 //! refuses an endpoint index past the configuration. The connector's own checks run in the miner
 //! ([`crate::connector::Connector::self_test`]).
+//!
+//! **Windows.** The sandbox is an AppContainer of its own holding only its role's capability (no network), applied by the miner at spawn
+//! (`zkminer-witness-winsandbox`), and has neither seccomp nor `NO_NEW_PRIVS` nor Landlock, so the
+//! in-process checks are: [`SelfTestCheck::LandlockActive`] — the process runs in an AppContainer
+//! (its token says so; the AppContainer is what confines its files, as Landlock does on Linux) —
+//! and [`SelfTestCheck::ConnectDenied`] — a TCP `connect` to a public address is refused at once
+//! with `WSAEACCES` (an AppContainer may create a socket, so there is no
+//! [`SelfTestCheck::InetSocketDenied`]; what it cannot do is connect it; loopback isolation is
+//! the winsandbox probe's check, see [`no_network_checks`]). There is no
+//! socket-option filter: [`SelfTestCheck::SocketOptionsDenied`] is not reported (a handed socket is
+//! connected already and cannot be connected elsewhere; IPv4 source routing is dropped by the
+//! Windows stack by default). The connector's `ConnectorRefusesBadIndex` is checked as on Linux.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::AtomicU64;
 
 use zkminer_witness::ipc::{ControlResponse, SelfTestCheck};
+#[cfg(target_os = "linux")]
 use zkminer_witness_sandbox::{set_socket_option, BROKER_SOCKET_OPTION, REFUSED_SOCKET_OPTIONS};
 
 use crate::broker::Broker;
@@ -110,8 +124,13 @@ pub(crate) async fn run(b: &Broker) -> ControlResponse {
     // The sandbox as this process sees it. Unreadable secrets are proven by the sandbox crate's
     // probe-based self-test for the broker profile, which the miner runs at startup and hourly.
     checks.extend(in_process_sandbox_checks());
+    #[cfg(unix)]
     checks.extend(no_network_checks());
+    // Connection attempts that may take a moment (a refusal is immediate in the sandbox).
+    #[cfg(windows)]
+    checks.extend(tokio::task::spawn_blocking(no_network_checks).await.unwrap_or_default());
     // A socket handed for the first endpoint (closed unused), to try the options on.
+    #[cfg(unix)]
     let handed = match b.cfg.endpoints().next() {
         Some(e) => match b.connector.connect(0, e.role, e.port).await {
             Ok((stream, _)) => Some(stream),
@@ -122,7 +141,9 @@ pub(crate) async fn run(b: &Broker) -> ControlResponse {
         },
         None => None,
     };
+    #[cfg(unix)]
     checks.push((SelfTestCheck::SocketOptionsDenied, socket_options_denied(handed.as_ref().map(|s| s.as_raw_fd()))));
+    #[cfg(unix)]
     drop(handed);
     let bad = b.connector.connect(u32::MAX, crate::egress::Role::EvmRpc, 443).await;
     checks.push((
@@ -133,8 +154,37 @@ pub(crate) async fn run(b: &Broker) -> ControlResponse {
     ControlResponse::SelfTest { ok, checks }
 }
 
+/// Windows: the process runs in an AppContainer (reported as [`SelfTestCheck::LandlockActive`]; see
+/// the module doc).
+#[cfg(windows)]
+fn in_process_sandbox_checks() -> Vec<(SelfTestCheck, bool)> {
+    vec![(SelfTestCheck::LandlockActive, crate::fdpass::in_app_container())]
+}
+
+/// Windows: the AppContainer refuses a TCP connection to a public address at once with
+/// `WSAEACCES`. Any other outcome (connected, refused by the peer, timed out, unreachable) fails
+/// the check: the refusal must be the sandbox's, so a host without a network cannot pass it
+/// vacuously. Loopback cannot be checked from inside the same way (a closed loopback port answers
+/// with a reset, and the AppContainer's own listener is reachable to itself); that another
+/// process's loopback listener is unreachable is the `zkminer-witness-winsandbox` probe's check
+/// for the broker role, which the miner runs. Outbound UDP is dropped silently (a send succeeds,
+/// no answer arrives), so it gives no signal here either.
+#[cfg(windows)]
+fn no_network_checks() -> Vec<(SelfTestCheck, bool)> {
+    let refused = |addr: &str| {
+        let addr: SocketAddr = addr.parse().expect("constant address");
+        match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(3)) {
+            Ok(_) => false,
+            Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+        }
+    };
+    let denied = ["1.1.1.1:443", "9.9.9.9:443"].iter().all(|a| refused(a));
+    vec![(SelfTestCheck::ConnectDenied, denied)]
+}
+
 /// Checks of the sandbox from inside the broker: seccomp in filter mode, `NO_NEW_PRIVS`, Landlock
 /// denying a directory it was not granted, and no GPU device node openable.
+#[cfg(unix)]
 fn in_process_sandbox_checks() -> Vec<(SelfTestCheck, bool)> {
     // SAFETY: prctl reads of this process's own state.
     let seccomp = unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) } == 2;
@@ -164,6 +214,7 @@ fn in_process_sandbox_checks() -> Vec<(SelfTestCheck, bool)> {
 
 /// The broker's first layer (review r2 F5): no socket of its own, and no `connect`, `bind`,
 /// `listen` or `accept4` (each on fd -1, so the filter's `EPERM` is told from `EBADF`).
+#[cfg(unix)]
 fn no_network_checks() -> Vec<(SelfTestCheck, bool)> {
     let eperm = || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
     let socket_denied = [libc::AF_INET, libc::AF_INET6].into_iter().all(|family| {
@@ -195,6 +246,7 @@ fn no_network_checks() -> Vec<(SelfTestCheck, bool)> {
 /// The broker's socket options: every [`REFUSED_SOCKET_OPTIONS`] entry fails with the filter's
 /// `EPERM` on fd -1 (a missing filter says `EBADF`) and on `handed`, a socket the connector
 /// handed over; `TCP_NODELAY` reaches the kernel on fd -1 (`EBADF`) and works on `handed`.
+#[cfg(unix)]
 fn socket_options_denied(handed: Option<RawFd>) -> bool {
     let mut wrong = Vec::new();
     for o in REFUSED_SOCKET_OPTIONS {
@@ -282,11 +334,20 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn socket_options_check_fails_outside_the_sandbox() {
         assert!(!socket_options_denied(None));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn in_process_checks_fail_outside_the_sandbox() {
+        // The unit-test process is not in an AppContainer.
+        assert_eq!(in_process_sandbox_checks(), vec![(SelfTestCheck::LandlockActive, false)]);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn in_process_checks_fail_outside_the_sandbox() {
         // The unit-test process is not sandboxed: every sandbox check must say so (no vacuous pass,

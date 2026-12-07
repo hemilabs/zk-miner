@@ -41,6 +41,14 @@
 //! [`UnavailableKind::BadLayout`], the scan reports it as an anomaly), so nothing outside the root
 //! is ever read, changed or deleted.
 //!
+//! On Windows the same layout and guarantees hold on NTFS or ReFS (local volumes only): every
+//! component is opened with `NtCreateFile` relative to its parent's handle and never through a
+//! symlink, junction or other reparse point; `.lock` is held with `LockFileEx`; renames never
+//! replace unless asked; files and directories are flushed with `FlushFileBuffers` where Linux
+//! fsyncs; mode 0444 is the read-only attribute and ACLs are inherited from the root;
+//! `require_dedicated_mount` means the root is its volume's root directory. The mapping and the
+//! remaining differences are documented in `fsutil/win.rs`.
+//!
 //! # Durability
 //!
 //! - **Version numbers** come from the store-wide counter, advanced durably (temp file, fsync,

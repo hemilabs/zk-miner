@@ -14,7 +14,7 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$here/guest-clippy}"
 export RUSTFLAGS='--cfg getrandom_backend="custom"'
 lint() { # DIR
     (cd "$1" && CLIPPY_CONF_DIR="$here/guest" cargo +risc0 clippy --locked --target riscv32im-risc0-zkvm-elf -- \
-        -D clippy::disallowed_methods -D clippy::disallowed_types 2>&1)
+        -D clippy::disallowed_methods -D clippy::disallowed_types -D clippy::disallowed_macros 2>&1)
 }
 
 lint guest >/dev/null || { lint guest; echo "check-guest-lints.sh: the guest uses a disallowed host input" >&2; exit 1; }

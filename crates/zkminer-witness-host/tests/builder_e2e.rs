@@ -8,6 +8,9 @@
 //! systemd-run --user --scope -q -p Delegate=yes -- \
 //!     env ZKMINER_SANDBOX_TESTS_REQUIRED=1 cargo test -p zkminer-witness-host --test builder_e2e
 //! ```
+//!
+//! Linux only (cgroups, Landlock, seccomp); see `windows_builder_e2e.rs` for Windows.
+#![cfg(target_os = "linux")]
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

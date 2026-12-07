@@ -120,9 +120,24 @@ fn main() {
     }
     // Windows: its threads, those running and those to come, closed to every other process of the
     // user, another worker included (`zkminer_prover_protocol::threads`).
+    // The sandboxed execute of a witness job also re-locks its threads every second, for the
+    // loader's own workers, which never run the hook (`threads::keep_threads_locked`).
     #[cfg(windows)]
-    if let Err(e) = zkminer_prover_protocol::threads::lock_threads() {
+    let witness_execute =
+        std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(zkminer_prover_protocol::WITNESS_EXECUTE_ARG));
+    #[cfg(windows)]
+    if let Err(e) = if witness_execute {
+        zkminer_prover_protocol::threads::keep_threads_locked(std::time::Duration::from_secs(1))
+            .and_then(|()| zkminer_prover_protocol::logon::narrow_default_dacl().map(|_| ()))
+    } else {
+        zkminer_prover_protocol::threads::lock_threads()
+    } {
         eprintln!("zkminer: this worker could not close its threads to other processes ({e})");
+        // A sandboxed execute does not run a guest open to other processes (the broker and the
+        // builder runner refuse to run likewise): the miner reads it as a sandbox failure.
+        if witness_execute {
+            std::process::exit(zkminer_prover_protocol::WitnessExecuteFailure::Sandbox.code());
+        }
     }
 
     // `--groth16-docker-helper`: the Docker Groth16 wrap's helper process (groth16_wrap.rs), which

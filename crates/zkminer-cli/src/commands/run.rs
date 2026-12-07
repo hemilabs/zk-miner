@@ -434,7 +434,7 @@ fn keep_horizon() -> u64 {
     )
 }
 
-fn keep_exempt(job_id: B256) -> bool {
+pub(crate) fn keep_exempt(job_id: B256) -> bool {
     KEEP_LOCKS_EXEMPT
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -522,6 +522,11 @@ const PHASE_FINISHING: u8 = 4;
 /// A keep-locks stop committed: exiting with its locks held for the next start. Terminal (the
 /// highest value, so `set_ladder_phase(PHASE_FINISHING)` leaves it be).
 const PHASE_KEPT: u8 = 5;
+
+/// Whether a stop has reached the abandon step (every held lock is being released).
+pub(crate) fn abandoning() -> bool {
+    ladder_phase() == PHASE_ABANDONING
+}
 
 fn ladder_phase() -> u8 {
     LADDER_PHASE.load(std::sync::atomic::Ordering::SeqCst)
@@ -1001,12 +1006,50 @@ mod stop_ladder_tests {
     use super::*;
     use zkminer_tui::state::StopMode;
 
+    /// A drain on testnet found a witness job whose claim was sent a second before the stop and not
+    /// confirmed yet: no claimed row, so "a lock nothing is working on". It went straight to the
+    /// abandon step, whose release could not go before the claim mined, and the miner exited
+    /// holding the lock. A lock a witness task owns is now never idle: the drain waits for its
+    /// claim and its proof as for an inline one.
+    #[test]
+    fn a_lock_a_witness_task_drives_is_not_idle_in_the_drain() {
+        let (claiming, proving_inline, kept) = (B256::repeat_byte(1), B256::repeat_byte(2), B256::repeat_byte(3));
+        let idle = idle_locks([claiming, proving_inline, kept], |id| id == proving_inline, |id| id == claiming);
+        assert_eq!(idle, std::collections::HashSet::from([kept]));
+        // With no witness runtime, the rule is the old one.
+        let idle = idle_locks([claiming, proving_inline, kept], |id| id == proving_inline, |_| false);
+        assert_eq!(idle, std::collections::HashSet::from([claiming, kept]));
+        // And the drain reads it through the witness runtime, not the kept list alone.
+        // (The needle is the drain's two consecutive lines, which this test never spells out whole.)
+        let src = include_str!("run.rs");
+        let needle = [
+            "|id| s.active_jobs.iter().any(|j| j.info.job_id == id),",
+            "|id| witness_rt.as_ref().is_some_and(|w| w.drives_lock(id)),",
+        ]
+        .join("\n                ");
+        assert!(src.contains(&needle));
+    }
+
     /// The only test touching the ladder's process-wide phase: stop requests move it forward only,
     /// a keep-locks request cannot switch off an abandon, an abandon after a keep-locks stop
     /// committed is refused rather than announced and skipped, and a keep-locks stop holds every
     /// lock but those it exempted.
     #[tokio::test]
+    // The guard keeps the proof-start tests out (see `JOURNAL_SAVE_TESTS`); a current-thread runtime.
+    #[allow(clippy::await_holding_lock)]
     async fn stop_requests_only_move_the_ladder_forward() {
+        let _serial = super::tests::JOURNAL_SAVE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        // The process-wide stop state goes back however the test ends (a panic too): other tests
+        // read the phase (`abandoning`, `keeping_lock`) and whether proof starts still count.
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                LADDER_PHASE.store(PHASE_MINING, std::sync::atomic::Ordering::SeqCst);
+                PROVE_STARTS_ENDED.store(false, std::sync::atomic::Ordering::SeqCst);
+                *KEEP_LOCKS_EXEMPT.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
+            }
+        }
+        let _reset = Reset;
         let set = |p| LADDER_PHASE.store(p, std::sync::atomic::Ordering::SeqCst);
         let (kept, close) = (B256::repeat_byte(1), B256::repeat_byte(2));
         assert!(
@@ -1091,6 +1134,19 @@ fn watch_only() -> bool {
 /// claim, with its journal written beside the file (`JobJournal::write_aside`). Set once, before
 /// the brain starts.
 static HELD_LOCKS_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The drain's locks that nothing works on: of the `kept` locks, those with no claimed row
+/// (`has_row`) and no witness task driving them (`witness_owns`). A drain cannot finish these, so
+/// once they are all that is left it goes to the abandon step's re-check at once.
+fn idle_locks(
+    kept: impl IntoIterator<Item = B256>,
+    has_row: impl Fn(B256) -> bool,
+    witness_owns: impl Fn(B256) -> bool,
+) -> std::collections::HashSet<B256> {
+    kept.into_iter()
+        .filter(|id| !has_row(*id) && !witness_owns(*id))
+        .collect()
+}
 
 fn held_locks_only() -> bool {
     HELD_LOCKS_ONLY.load(std::sync::atomic::Ordering::SeqCst)
@@ -5394,13 +5450,17 @@ pub async fn run(
         // Locks held that nothing works on (`MinerState::kept_locks` without a claimed row): a drain
         // cannot finish them, so once only they are left it waited out its whole budget for
         // nothing. They go to the abandon step's re-check at once instead, as at the timeout.
+        // A witness task works on its lock without a claimed row until its claim's receipt is in
+        // (the claim is sent, and the drain must wait for it and then for its proof, as for an
+        // inline claim in flight): a lock a witness task owns is never idle. Read here, not from
+        // the kept list, which the brain refreshes a tick late.
         let idle_held: std::collections::HashSet<B256> = {
             let s = state.read().await;
-            s.kept_locks
-                .iter()
-                .map(|j| j.info.job_id)
-                .filter(|id| !s.active_jobs.iter().any(|j| j.info.job_id == *id))
-                .collect()
+            idle_locks(
+                s.kept_locks.iter().map(|j| j.info.job_id),
+                |id| s.active_jobs.iter().any(|j| j.info.job_id == id),
+                |id| witness_rt.as_ref().is_some_and(|w| w.drives_lock(id)),
+            )
         };
         let now_s = zkminer_chain::client::chain_now();
         // "Already past" decisions use the LOWER estimate, and only ABANDON can re-read the live
@@ -5434,7 +5494,10 @@ pub async fn run(
                     .filter(|e| {
                         if e.lock_deadline == 0 {
                             let age = now_s.saturating_sub(e.claimed_at.max(0) as u64);
-                            let live = age <= CLAIM_INTENT_MAX_AGE_SECS;
+                            // A witness claim in flight is live whatever its entry's age (one made
+                            // while an earlier claim of the job was unresolved keeps that one's).
+                            let live = age <= CLAIM_INTENT_MAX_AGE_SECS
+                                || witness_rt.as_ref().is_some_and(|w| w.drives_lock(e.job_id));
                             if !live {
                                 stale_intent = true;
                             }
@@ -5552,6 +5615,8 @@ pub async fn run(
             j.iter()
                 .filter(|e| {
                     !live.contains(&e.job_id)
+                        // A witness task's claim in flight has no row yet: its task drives it.
+                        && !witness_rt.as_ref().is_some_and(|w| w.drives_lock(e.job_id))
                         // Again only once the last one finished (its ladder runs for minutes) and
                         // left the lock held: a second one meanwhile would only race it.
                         && drain_released.get(&e.job_id).is_none_or(|(t, h)| {
@@ -5581,8 +5646,11 @@ pub async fn run(
             );
             let (c, st, jr, w) = (client.clone(), state.clone(), journal.clone(), witness_rt.clone());
             let handle = tokio::spawn(async move {
+                // The lasting verdict unless the job is surely not ours (a read that fails keeps it).
                 if let Some(w) = &w {
-                    w.note_release(jid, "released by the shutdown drain at its release margin").await;
+                    if ownership_now(&c, jid).await != Some(false) {
+                        w.note_release(jid, "released by the shutdown drain at its release margin").await;
+                    }
                 }
                 release_and_clean(&c, &st, &jr, jid).await;
             });
@@ -5843,12 +5911,10 @@ pub async fn run(
                 .map(|j| j.info.job_id)
                 .collect()
         };
-        // Releases the drain started that are still on their ladder: a second one would race them.
-        for (jid, (_, handle)) in &drain_released {
-            if !handle.is_finished() {
-                still_releasing.insert(*jid);
-            }
-        }
+        // Releases the drain started that are still on their ladder are released here too: a second
+        // release of a job waits for the running one (`ReleaseGuard`), so they are joined below and
+        // counted, rather than left running when the miner exits (without a nonce of their own:
+        // see `releasing_now` below).
         let mut doomed: Vec<(u64, B256)> = {
             let j = journal.lock().unwrap_or_else(|e| e.into_inner());
             j.iter()
@@ -5881,6 +5947,21 @@ pub async fn run(
         // frontier only advances, so one fetch covers every stash in the burst.
         let mut stash_frontier_synced = false;
         let mut releasing: Vec<(B256, tokio::task::JoinHandle<()>)> = Vec::new();
+        // How long a claim not confirmed may wait to land (`await_claim_settled`): within the
+        // release join's budget below, with time left for its release to go out. Under a
+        // supervised stop that is short; an interactive one has room for the claim's whole ladder
+        // (its task lets go when the ladder ends, which ends the wait) and its release ladder
+        // after.
+        // A keep-locks pass (`partial`) joins within a release ladder's budget: the wait fits in it.
+        let claim_settle_wait = if supervised || SUPERVISED_STOP.load(std::sync::atomic::Ordering::SeqCst) {
+            ABANDON_CLAIM_SETTLE_WAIT.min(RELEASE_JOIN_BUDGET.saturating_sub(std::time::Duration::from_secs(15)))
+        } else if partial {
+            std::time::Duration::from_secs(15)
+        } else {
+            INTERACTIVE_RELEASE_JOIN_BUDGET.saturating_sub(std::time::Duration::from_secs(
+                zkminer_chain::jobs::RELEASE_LADDER_SECS + 60,
+            ))
+        };
         // Past their RECORDED deadline — but that record can be stale (a lock kept through a pause
         // has an effective deadline moved out by the pause). Re-checked below, after the live ones.
         let mut past_recorded: Vec<B256> = Vec::new();
@@ -5950,12 +6031,38 @@ pub async fn run(
             // to strand. Reserving in this loop restores what the serialised version had.
             // (In-memory fast path once the allocator is synced; a recycled gap is handed out
             // first, which only ever LOWERS the urgent job's nonce.)
-            let pre_nonce = client.reserve_nonce().await.ok();
+            // A claim not confirmed waits for it to land before its release (below), so it reserves
+            // no nonce now: one held through that wait would hold every later release behind it.
+            // Nor does one whose release is running already (the drain's, a lifecycle's): this task
+            // only waits for that one, and a nonce it reserved and gave back after this loop ended
+            // would be a hole no later release fills, holding every one behind it.
+            let releasing_now = ReleaseGuard::running(jid)
+                || drain_released.get(&jid).is_some_and(|(_, h)| !h.is_finished());
+            let pre_nonce = if deadline == 0 || releasing_now { None } else { client.reserve_nonce().await.ok() };
             let (c, st, jr, w) = (client.clone(), state.clone(), journal.clone(), witness_rt.clone());
             releasing.push((
                 jid,
                 tokio::spawn(async move {
-                    if let Some(w) = &w {
+                    // A claim a witness task is still sending (deadline unknown): a release now finds
+                    // no lock of ours on chain, keeps the breadcrumb and goes, and the miner exits
+                    // holding whatever lands. Wait (bounded) for it to land first, while that task
+                    // still drives it. Another entry of unknown deadline (no claim in flight) is
+                    // released at once, as before.
+                    // Read only where it decides something: with a witness runtime (no read
+                    // otherwise), and a read that fails keeps the verdict.
+                    let ours = match &w {
+                        None => false,
+                        Some(_) if deadline != 0 => true,
+                        Some(w) if w.drives_lock(jid) => {
+                            let w2 = w.clone();
+                            await_claim_settled(&c, &jr, jid, claim_settle_wait, move || w2.drives_lock(jid)).await
+                                != Some(false)
+                        }
+                        Some(_) => ownership_now(&c, jid).await != Some(false),
+                    };
+                    // The job's lasting verdict only for a lock that is ours: one whose claim never
+                    // landed would be barred from this host until it ends.
+                    if let (Some(w), true) = (&w, ours) {
                         w.note_release(jid, "released at shutdown").await;
                     }
                     release_and_clean_with_nonce(&c, &st, &jr, jid, pre_nonce).await;
@@ -6832,12 +6939,14 @@ struct DeclineTally {
 
 impl DeclineTally {
     /// Records a job's reason, once per pass (the open list is not deduplicated).
-    fn note(&mut self, jid: B256, why: &'static str) {
+    /// Whether this was the job's first decline this pass (a job listed twice is counted once).
+    fn note(&mut self, jid: B256, why: &'static str) -> bool {
         if !self.seen.insert(jid) {
-            return;
+            return false;
         }
         *self.counts.entry(why).or_insert(0) += 1;
         self.why.push((jid, why));
+        true
     }
 
     /// The pass as the TUI shows it: declines most common first (ties by name, so the line does not
@@ -6942,6 +7051,14 @@ fn claim_summary_due(
     }
 }
 
+/// The dashboard's "Capped" lines: written only when they change (every pass sets them, and the
+/// write lock is the one the dashboard reads under).
+async fn set_cap_limit(state: &SharedState, v: Option<zkminer_tui::state::CapLimitView>) {
+    if state.read().await.collateral_cap_limit != v {
+        state.write().await.collateral_cap_limit = v;
+    }
+}
+
 /// Publishes a pass that held every claim before looking at a job.
 async fn publish_claim_hold(
     state: &SharedState,
@@ -6952,6 +7069,8 @@ async fn publish_claim_hold(
         held: Some(why),
         ..ClaimOutlook::default()
     };
+    // A pass held back decides no cap: the share-cap line of an earlier pass no longer holds.
+    set_cap_limit(state, None).await;
     publish_claim_outlook(state, outlook, &[], &[], last_logged).await;
 }
 
@@ -8059,6 +8178,21 @@ async fn miner_brain(
     let mut witness_held: std::collections::HashSet<B256> = std::collections::HashSet::new();
     if let Some(w) = &witness_rt {
         w.attach_brain(witness_held_tx, done_tx.clone());
+        // Reserved room renewed every 15 s besides each tick: a tick can stall for minutes (a
+        // recovery pass runs inline), and a reservation lapses a minute after its last renewal.
+        let (w, st) = (w.clone(), state.clone());
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(15));
+            loop {
+                every.tick().await;
+                let (open, predicate) = {
+                    let s = st.read().await;
+                    let open: std::collections::HashSet<B256> = s.open_jobs.iter().map(|j| j.info.job_id).collect();
+                    (open, s.runtime_settings.claim_predicate_jobs)
+                };
+                collateral::renew_waiting(|jid, submitter| open.contains(&jid) && w.keeps_room(submitter, predicate));
+            }
+        });
     } else {
         drop(witness_held_tx);
     }
@@ -8860,6 +8994,18 @@ async fn miner_brain(
             };
             w.note_cards(inline().count(), max_concurrent, busy);
         }
+        // Room reserved for a waiting job stays reserved for as long as the job is open, every
+        // tick, before anything below can hold claims and skip the candidates (the ceiling, a
+        // pause, stale data, the signer): renewing it only as the job is looked at let it lapse
+        // whenever claims were held. A job no longer open gives it up.
+        {
+            let open: std::collections::HashSet<B256> = open_jobs.iter().map(|j| j.info.job_id).collect();
+            let predicate = state.read().await.runtime_settings.claim_predicate_jobs;
+            // Only a job this host still means to claim (no witness runtime: none).
+            collateral::renew_waiting(|jid, submitter| {
+                open.contains(&jid) && witness_rt.as_ref().is_some_and(|w| w.keeps_room(submitter, predicate))
+            });
+        }
 
         // Each risc0 card's job size (see `risc0_job_po2`), published for the Settings screen before
         // anything below can skip the tick, so it never shows a stale or guessed size.
@@ -8926,6 +9072,8 @@ async fn miner_brain(
                 };
                 publish_claim_hold(&state, why.into(), &mut last_claim_summary).await;
             } else {
+                // Nothing open: no share cap holds anything back.
+                set_cap_limit(&state, None).await;
                 publish_claim_outlook(
                     &state,
                     ClaimOutlook::default(),
@@ -9811,6 +9959,12 @@ async fn miner_brain(
         // "0 of N slots fundable — stake more".
         let mut any_affordable = false;
         let mut cheapest_collateral_block: Option<u128> = None;
+        // The first share cap that refused a job this pass, and how many it refused (the dashboard's
+        // "Capped" line: free collateral can fund a claim the cap still holds back).
+        let mut cap_limit: Option<zkminer_tui::state::CapLimitView> = None;
+        let mut cap_refused = 0usize;
+        // Of those, the ones refused only for room reserved for waiting jobs.
+        let mut kept_refused = 0usize;
         let mut collateral_blocked_count: usize = 0;
 
         // Claimable candidates collected this tick: (job, snapshot, required_collateral).
@@ -11021,14 +11175,24 @@ async fn miner_brain(
             // (`collateral`). One whose terms alone ask for more is set aside: they are fixed while it
             // is Open. One over a share waits for the locks in it to settle.
             let cap_verdict = collateral::check(jid, &exposure, collateral_caps);
+            // A share cap that holds it back for now is applied once the job is evaluated (below,
+            // before it is measured or planned): only a job the miner would claim is reported as
+            // held back by the cap; another is declined for its own reason.
+            let mut cap_hold: Option<(&'static str, u128, u128, u128)> = None;
             if let Some(why) = cap_verdict.describe() {
                 if cap_verdict.is_final() {
                     tracing::warn!("job {}: {why} — setting it aside", short_id(jid));
                     set_job_aside(jid, DETERMINISTIC_SKIP_TTL, "over the collateral cap");
-                } else {
-                    tracing::debug!("job {}: {why} — not now", short_id(jid));
+                    continue;
                 }
-                continue;
+                tracing::debug!("job {}: {why} — not now", short_id(jid));
+                cap_hold = match cap_verdict {
+                    collateral::CapVerdict::OverProgram { held, required, cap } => Some(("program", held, required, cap)),
+                    collateral::CapVerdict::OverSubmitter { held, required, cap } => Some(("submitter", held, required, cap)),
+                    collateral::CapVerdict::OverStake { held, required, cap } => Some(("stake", held, required, cap)),
+                    // Final (handled above) or admitted: no hold.
+                    _ => None,
+                };
             }
 
             let mut params = JobParams {
@@ -11109,6 +11273,49 @@ async fn miner_brain(
                 if let Some(why) = lasting_decline(&eval, queue_wait, whole_window) {
                     set_job_aside(jid, DETERMINISTIC_SKIP_TTL, why);
                 }
+            }
+            // The share cap found above, now that the job is evaluated: not measured, planned or
+            // claimed while it holds, and not counted below as a job collateral could fund (the cap,
+            // not the stake, holds it back).
+            if let Some((share, held, required, cap)) = cap_hold {
+                if matches!(eval.recommendation, Recommendation::Claim) {
+                    let why = match share {
+                        "program" => "over its program's collateral share",
+                        "submitter" => "over its submitter's collateral share",
+                        _ => "over the stake's collateral share",
+                    };
+                    if declines.note(jid, why) {
+                        cap_refused += 1;
+                        if collateral::refused_only_for_reservations(jid, &exposure, collateral_caps) {
+                            kept_refused += 1;
+                        }
+                    }
+                    if cap_limit.is_none() {
+                        cap_limit = Some(zkminer_tui::state::CapLimitView {
+                            share,
+                            held,
+                            required,
+                            cap,
+                            jobs: 0,
+                            kept_for_waiting: collateral::refused_only_for_reservations(jid, &exposure, collateral_caps),
+                        });
+                    }
+                } else {
+                    declines.note(jid, decline_reason(&eval.recommendation));
+                }
+                // Short of free collateral too: that is the binding limit (staking more raises the
+                // free collateral and the stake's share with it), so it counts for the "stake
+                // more" verdict as below.
+                if eval.collateral_sufficient {
+                    any_affordable = true;
+                }
+                if !eval.collateral_sufficient && eval.deadline_feasible {
+                    collateral_blocked_count += 1;
+                    cheapest_collateral_block = Some(
+                        cheapest_collateral_block.map_or(required_collateral, |c| c.min(required_collateral)),
+                    );
+                }
+                continue;
             }
             // Count + remember the cheapest job blocked SOLELY by collateral —
             // i.e. under-collateralized but otherwise on-time. Requiring
@@ -11570,16 +11777,47 @@ async fn miner_brain(
             }
             // The cap again, deciding and recording in one step: a witness claim may have taken the
             // program's, submitter's or stake's room since the check above.
-            if would_commit
-                && matches!(eval.recommendation, Recommendation::Claim)
-                && collateral::admit(jid, exposure, collateral_caps)
-                    != collateral::CapVerdict::Admit
-            {
+            let commit_verdict = if would_commit && matches!(eval.recommendation, Recommendation::Claim) {
+                collateral::admit(jid, exposure, collateral_caps)
+            } else {
+                collateral::CapVerdict::Admit
+            };
+            if commit_verdict != collateral::CapVerdict::Admit {
                 segment_disk::release(jid);
                 tracing::debug!(
                     "job {}: its program's, submitter's or the stake's share of locks is taken — not now",
                     short_id(jid)
                 );
+                // Counted as the check above counts it (a witness claim took the room since).
+                let share = match commit_verdict {
+                    collateral::CapVerdict::OverProgram { held, required, cap } => Some(("program", held, required, cap)),
+                    collateral::CapVerdict::OverSubmitter { held, required, cap } => Some(("submitter", held, required, cap)),
+                    collateral::CapVerdict::OverStake { held, required, cap } => Some(("stake", held, required, cap)),
+                    _ => None,
+                };
+                if let Some((share, held, required, cap)) = share {
+                    let why = match share {
+                        "program" => "over its program's collateral share",
+                        "submitter" => "over its submitter's collateral share",
+                        _ => "over the stake's collateral share",
+                    };
+                    if declines.note(jid, why) {
+                        cap_refused += 1;
+                        if collateral::refused_only_for_reservations(jid, &exposure, collateral_caps) {
+                            kept_refused += 1;
+                        }
+                    }
+                    if cap_limit.is_none() {
+                        cap_limit = Some(zkminer_tui::state::CapLimitView {
+                            share,
+                            held,
+                            required,
+                            cap,
+                            jobs: 0,
+                            kept_for_waiting: collateral::refused_only_for_reservations(jid, &exposure, collateral_caps),
+                        });
+                    }
+                }
                 continue;
             }
             if would_commit && matches!(eval.recommendation, Recommendation::Claim) {
@@ -11739,6 +11977,8 @@ async fn miner_brain(
             // price-sorted descending, so this drops the most valuable ones first.
             {
                 let mut s = state.write().await;
+                // The pass ends here, before the cap line is published: it no longer holds.
+                s.collateral_cap_limit = None;
                 for (job, _, _) in batch.drain(..) {
                     let jid = job.info.job_id;
                     if !s.open_jobs.iter().any(|j| j.info.job_id == jid) {
@@ -11769,6 +12009,8 @@ async fn miner_brain(
             );
             {
                 let mut s = state.write().await;
+                // The pass ends here, before the cap line is published: it no longer holds.
+                s.collateral_cap_limit = None;
                 for (job, _, _) in batch.drain(..) {
                     let jid = job.info.job_id;
                     if !s.open_jobs.iter().any(|j| j.info.job_id == jid) {
@@ -11835,6 +12077,17 @@ async fn miner_brain(
         // Whether the headroom branch produced a verdict this tick; see the legacy warning
         // below for why that suppresses it.
         let mut headroom_reported = false;
+        // Every pass, so the line goes once the cap no longer holds anything back.
+        set_cap_limit(
+            &state,
+            cap_limit.map(|mut c| {
+                c.jobs = cap_refused;
+                // "Room kept for witness" only when every one of them is held back for that alone.
+                c.kept_for_waiting = cap_refused > 0 && kept_refused == cap_refused;
+                c
+            }),
+        )
+        .await;
         {
             let on_chain_avail = stake_info
                 .as_ref()
@@ -11850,6 +12103,14 @@ async fn miner_brain(
                 .unwrap_or(1)
                 .max(1);
             let slots_wanted = max_concurrent.min(detected);
+            // No job held back by collateral this pass: a "short" verdict of an earlier one no
+            // longer holds (it would show a stale remedy, and push the cap's lines off the panel).
+            if cheapest_collateral_block.is_none() {
+                let stale = state.read().await.collateral_headroom.as_ref().is_some_and(|h| h.is_starved());
+                if stale {
+                    state.write().await.collateral_headroom = None;
+                }
+            }
             if let Some(per_claim) = cheapest_collateral_block {
                 let h = zkminer_chain::staking::collateral_headroom(
                     // Net out this tick's own reservations so `available` and `funded`
@@ -17641,6 +17902,93 @@ fn lock_seen(journal: &SharedJournal, job_id: B256) -> zkminer_chain::jobs::Lock
         })
 }
 
+/// How long an abandon under a supervised stop waits for a claim sent but not confirmed to land
+/// before releasing it (the release join's 45 s budget bounds it further). An interactive stop waits
+/// for the claim's whole ladder instead.
+const ABANDON_CLAIM_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Whether `job_id`'s record shows this prover holding it now: `None` when it cannot be read.
+async fn ownership_now(client: &ChainClient, job_id: B256) -> Option<bool> {
+    client.read_job_record(job_id, None).await.ok().map(|(rec, _)| rec.prover == client.address)
+}
+
+/// Waits until `job_id`'s record shows this prover holding it, or it is no longer Open (another
+/// prover's, cancelled), or its journal entry is gone or `in_flight` says no claim is being sent any
+/// more (the claim's task gave it up), or `budget` has passed: whether it is ours, `None` when no
+/// read succeeded (the caller keeps the job's verdict then).
+async fn await_claim_settled(
+    client: &ChainClient,
+    journal: &SharedJournal,
+    job_id: B256,
+    budget: std::time::Duration,
+    in_flight: impl Fn() -> bool,
+) -> Option<bool> {
+    let until = tokio::time::Instant::now() + budget;
+    // Whether any read succeeded: a wait that read nothing does not know (`None`).
+    let mut read = false;
+    loop {
+        if !journal_has(journal, job_id) {
+            return Some(false);
+        }
+        if !in_flight() {
+            return ownership_now(client, job_id).await;
+        }
+        if let Ok((rec, _)) = client.read_job_record(job_id, None).await {
+            read = true;
+            if rec.prover == client.address {
+                // Ours: the claim's task still has its post-claim steps (it records the lock in the
+                // journal); a release before they end would have its entry re-created after it.
+                // Wait (bounded) for the task to let go: under `abandoning` it does at once.
+                while in_flight() && tokio::time::Instant::now() < until {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                return Some(true);
+            }
+            if rec.status != zkminer_chain::jobs::JOB_STATUS_OPEN {
+                return Some(false);
+            }
+        }
+        if tokio::time::Instant::now() >= until {
+            return read.then_some(false);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+}
+
+/// The jobs a release is running for in this process ([`release_and_clean_with_nonce`]).
+static RELEASING: std::sync::Mutex<Option<std::collections::HashSet<B256>>> = std::sync::Mutex::new(None);
+
+/// A job's place in [`RELEASING`], given up when dropped (however the release ends).
+struct ReleaseGuard(B256);
+
+impl ReleaseGuard {
+    /// Whether a release of `job_id` is running now.
+    fn running(job_id: B256) -> bool {
+        RELEASING.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|r| r.contains(&job_id))
+    }
+
+    /// `None` when a release of `job_id` is running already.
+    fn take(job_id: B256) -> Option<Self> {
+        let mut r = RELEASING.lock().unwrap_or_else(|p| p.into_inner());
+        r.get_or_insert_with(Default::default).insert(job_id).then_some(Self(job_id))
+    }
+
+    /// Resolves once no release of `job_id` is running (each is bounded by its release ladder).
+    async fn wait_for(job_id: B256) {
+        while RELEASING.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|r| r.contains(&job_id)) {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+}
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        if let Some(r) = RELEASING.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            r.remove(&self.0);
+        }
+    }
+}
+
 async fn release_and_clean(
     client: &ChainClient,
     state: &zkminer_tui::state::SharedState,
@@ -17660,6 +18008,19 @@ async fn release_and_clean_with_nonce(
     pre_nonce: Option<u64>,
 ) {
     use zkminer_chain::jobs::GovernanceHold;
+    // One release of a job at a time. Two paths can reach the same lock at once (a recovery
+    // release still running when the drain's near-deadline pass releases what it holds): a second
+    // `releaseJob` would only revert, or race the first's nonce. The second leaves it to the first.
+    let Some(_releasing) = ReleaseGuard::take(job_id) else {
+        // The caller judges the outcome from the journal once this returns (the abandon step
+        // does, then exits): it returns once that release has ended, not before.
+        tracing::info!("job {}: already being released — waiting for that release", short_id(job_id));
+        if let Some(n) = pre_nonce {
+            client.abort_nonce(n);
+        }
+        ReleaseGuard::wait_for(job_id).await;
+        return;
+    };
     // On its row: being released, off its card (its next job may already be proving there), no
     // progress bar. The release transaction's events rewrite the note.
     end_attempt_display(state, job_id).await;
@@ -19610,8 +19971,10 @@ mod tests {
         );
     }
 
-    /// Held by the tests that save the journal: whether the last save failed is process-wide.
-    static JOURNAL_SAVE_TESTS: Mutex<()> = Mutex::new(());
+    /// Held by the tests that save the journal (whether the last save failed is process-wide) or
+    /// count proof starts, and by the stop-ladder test, whose stop ends every counted start
+    /// (`end_counted_prove_starts` empties the process-wide list a start is deduplicated in).
+    pub(super) static JOURNAL_SAVE_TESTS: Mutex<()> = Mutex::new(());
 
     fn journal_with(job: B256) -> SharedJournal {
         let mut j = JobJournal::default();

@@ -5621,6 +5621,35 @@ pub fn with_slot_estimates<R>(estimates: HashMap<String, Duration>, f: impl FnOn
 }
 
 thread_local! {
+    /// Whether the job being dispatched on this thread goes first in the card line
+    /// (`with_card_priority`).
+    static CARD_PRIORITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` (a `prove_min_vram` call) as a job that goes first in the card line: ahead of every job
+/// without it, except one that would miss its latest start behind it (judged by this job's
+/// `with_slot_estimates` estimate there: without one it is not ahead of a job with a deadline), and
+/// in arrival order among such jobs. For a witness lock's proof, which its claim waited for behind
+/// inline work on a busy card: the slack its deadline leaves pays for that wait only if inline jobs
+/// claimed after it do not keep taking the card first.
+pub fn with_card_priority<R>(f: impl FnOnce() -> R) -> R {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            CARD_PRIORITY.with(|p| p.set(false));
+        }
+    }
+    CARD_PRIORITY.with(|p| p.set(true));
+    let _clear = Clear;
+    f()
+}
+
+/// Whether this thread's job goes first in the card line (`with_card_priority`).
+fn card_priority() -> bool {
+    CARD_PRIORITY.with(|p| p.get())
+}
+
+thread_local! {
     /// The job being dispatched on this thread (`with_job_tag`), for the memory line.
     static JOB_TAG: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
@@ -5785,17 +5814,33 @@ struct CardWaiter {
     /// 4070 from every job behind it, though it would never take the 4070.
     cutoff: Option<Instant>,
     estimates: HashMap<String, Duration>,
+    /// It goes first (`with_card_priority`).
+    priority: bool,
 }
 
 impl CardWaiter {
-    /// Its place in line: the deadline first (none last), then arrival.
-    fn order(&self) -> (bool, Option<Instant>, Instant, u64) {
+    /// Its place in line: a job that goes first (`with_card_priority`) ahead, by arrival; then the
+    /// deadline (none last), then arrival. A job that goes first still leaves a card to one behind
+    /// it that would miss its latest start otherwise (`yields_to_waiter`).
+    fn order(&self) -> (bool, bool, Option<Instant>, Instant, u64) {
+        let deadline = if self.priority { None } else { self.abort_at };
         (
-            self.abort_at.is_none(),
-            self.abort_at,
+            !self.priority,
+            !self.priority && deadline.is_none(),
+            deadline,
             self.since,
             self.ticket,
         )
+    }
+}
+
+/// Whether a job whose latest start is `latest_start` still starts by it after a proof estimated
+/// at `takes` on the same card, a worker switch included. An unknown estimate never fits a deadline.
+fn affords_first(takes: Option<Duration>, latest_start: Option<Instant>, now: Instant) -> bool {
+    match (takes, latest_start) {
+        (_, None) => true,
+        (Some(takes), Some(latest)) => now + WORKER_SWITCH_COST + takes <= latest,
+        (None, Some(_)) => false,
     }
 }
 
@@ -10683,6 +10728,7 @@ impl WorkerPool {
                     keys: Vec::new(),
                     cutoff: None,
                     estimates: HashMap::new(),
+                    priority: card_priority(),
                 }
                 .order();
                 self.card_waiters
@@ -10761,6 +10807,7 @@ impl WorkerPool {
         since: Instant,
         mine: Option<(&[String], Option<Instant>)>,
     ) -> bool {
+        let my_priority = card_priority();
         let my_order = CardWaiter {
             ticket: me.unwrap_or(u64::MAX),
             abort_at,
@@ -10768,6 +10815,7 @@ impl WorkerPool {
             keys: Vec::new(),
             cutoff: None,
             estimates: HashMap::new(),
+            priority: my_priority,
         }
         .order();
         let now = Instant::now();
@@ -10815,6 +10863,21 @@ impl WorkerPool {
                     });
             if passes_up {
                 return false;
+            }
+            // One that goes first and one that does not: the first takes the card unless the other
+            // would miss its latest start behind it (both sides judge this the same way, by the
+            // estimate of the one going first, so neither waits for the other).
+            if w.priority != my_priority {
+                let first_here = |keys: &[String], estimates: &HashMap<String, Duration>| {
+                    keys.iter()
+                        .filter(|k| self.same_card(k, key))
+                        .find_map(|k| estimates.get(k).copied())
+                };
+                return if w.priority {
+                    affords_first(first_here(&w.keys, &w.estimates), abort_at, now)
+                } else {
+                    !affords_first(slot_estimate(key), w.abort_at, now)
+                };
             }
             match &my_view {
                 Some(mine) if w.order() < my_order => !self.hands_off(&theirs, mine, key, now),
@@ -10965,6 +11028,7 @@ impl WorkerPool {
             keys: keys.to_vec(),
             cutoff,
             estimates,
+            priority: card_priority(),
         };
         self.card_waiters
             .lock()
@@ -26561,6 +26625,45 @@ mod learned_host_peak_tests {
         assert!(!pool.yields_to_waiter("risc0:cuda:0", Some(ticket), Some(soon), since, None));
         drop(guard);
         assert!(!pool.yields_to_waiter("risc0:cuda:0", None, Some(later), now, None));
+    }
+
+    /// A job that goes first (`with_card_priority`) takes a freed card ahead of jobs due sooner, by
+    /// its estimate there, unless one of them would miss its latest start behind it; both sides judge
+    /// it alike. Without an estimate it goes ahead only of jobs with no deadline. Among such jobs,
+    /// arrival decides.
+    #[test]
+    fn a_job_that_goes_first_leaves_a_card_only_to_one_that_cannot_wait() {
+        let pool = pool(&["risc0:cuda:0"]);
+        let key = "risc0:cuda:0".to_string();
+        let now = Instant::now();
+        let far = Some(now + Duration::from_secs(4 * 3600));
+        let soon = Some(now + Duration::from_secs(600));
+        let urgent = Some(now + Duration::from_secs(25));
+        let takes = HashMap::from([(key.clone(), Duration::from_secs(10))]);
+        // A witness proof (10 s here) waiting: an inline job due in 10 minutes leaves it the card,
+        // one that must start within 25 s does not.
+        let first = with_slot_estimates(takes.clone(), || {
+            with_card_priority(|| pool.wait_for_card(std::slice::from_ref(&key), far, far))
+        });
+        assert!(pool.yields_to_waiter(&key, None, soon, now, None));
+        assert!(!pool.yields_to_waiter(&key, None, urgent, now, None));
+        assert!(pool.yields_to_waiter(&key, None, None, now, None));
+        // A second one, arriving later, waits behind it whatever its deadline.
+        let later = now + Duration::from_secs(1);
+        assert!(with_card_priority(|| pool.yields_to_waiter(&key, None, soon, later, None)));
+        drop(first);
+        // The other way round: an inline job waiting with 10 minutes left lets it go first, one with
+        // 25 s does not; without an estimate it goes first only of a job with no deadline.
+        let inline = pool.wait_for_card(std::slice::from_ref(&key), soon, soon);
+        let (t, f) = (takes.clone(), far);
+        assert!(!with_slot_estimates(t, || with_card_priority(|| pool.yields_to_waiter(&key, None, f, now, None))));
+        assert!(with_card_priority(|| pool.yields_to_waiter(&key, None, far, now, None)));
+        drop(inline);
+        let inline = pool.wait_for_card(std::slice::from_ref(&key), urgent, urgent);
+        assert!(with_slot_estimates(takes, || with_card_priority(|| pool.yields_to_waiter(&key, None, far, now, None))));
+        drop(inline);
+        // Off again outside the call.
+        assert!(!card_priority());
     }
 
     /// A job with a deadline waits for a busy card as long as the deadline allows: the proof's own

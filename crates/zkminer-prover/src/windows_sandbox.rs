@@ -224,6 +224,19 @@ extern "system" {
     fn SetKernelObjectSecurity(handle: Handle, information: u32, descriptor: *mut c_void) -> i32;
     fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
     fn SetTokenInformation(token: Handle, class: i32, info: *const c_void, length: u32) -> i32;
+    fn CreateProcessAsUserW(
+        token: Handle,
+        application: *const u16,
+        command_line: *mut u16,
+        process_attributes: *const SecurityAttributes,
+        thread_attributes: *const SecurityAttributes,
+        inherit_handles: i32,
+        flags: u32,
+        environment: *const c_void,
+        current_directory: *const u16,
+        startup_info: *const StartupInfoExW,
+        information: *mut ProcessInformation,
+    ) -> i32;
     // The tests read a token's integrity level with it.
     #[cfg(test)]
     fn GetTokenInformation(
@@ -1689,6 +1702,19 @@ fn low_worker_descriptors() -> io::Result<LowWorkerDescriptors> {
     })
 }
 
+/// The token a Low worker is created with: this process's, with one rarely granted group of it
+/// deny-only (`zkminer_prover_protocol::logon`). The objects the witness sandbox creates are granted
+/// to that SID (and not this user) until they are locked down, which a label cannot do for a
+/// process Low from its first instruction: a worker then gets nothing of them. `None` (this
+/// process's own token, as before) with `ZKMINER_WORKER_KEEP_MARKER=1`, for a host where a worker
+/// needs that group.
+fn worker_token() -> io::Result<Option<OwnedHandle>> {
+    if std::env::var_os("ZKMINER_WORKER_KEEP_MARKER").is_some_and(|v| v == "1") {
+        return Ok(None);
+    }
+    zkminer_prover_protocol::logon::token_without_marker().map(Some)
+}
+
 /// Lower the token of `process` (a worker created suspended, not yet run) to Low integrity. A
 /// token's level may always be lowered, by whoever may adjust it: here the miner, whose token that
 /// one is a copy of.
@@ -1846,6 +1872,7 @@ fn spawn(
     } else {
         None
     };
+    let token = if low { worker_token()? } else { None };
     let attributes = descriptors.as_ref().map(|d| {
         let (process, thread) = &d.at_creation;
         [process, thread].map(|descriptor| SecurityAttributes {
@@ -1915,19 +1942,35 @@ fn spawn(
         for handle in [&stdin_child, &stdout_child, &stderr_child] {
             set_inheritable(handle, true)?;
         }
-        // At this process's integrity: a Low worker is lowered below, before it runs.
-        let ok = CreateProcessW(
-            application.as_ptr(),
-            line.as_mut_ptr(),
-            process_attributes,
-            thread_attributes,
-            1,
-            flags,
-            block.as_ptr().cast(),
-            std::ptr::null(),
-            &startup,
-            &mut info,
-        );
+        // At this process's integrity: a Low worker is lowered below, before it runs. A Low worker
+        // gets this process's token with the marker group deny-only (`worker_token`).
+        let ok = match &token {
+            Some(token) => CreateProcessAsUserW(
+                token.as_raw_handle(),
+                application.as_ptr(),
+                line.as_mut_ptr(),
+                process_attributes,
+                thread_attributes,
+                1,
+                flags,
+                block.as_ptr().cast(),
+                std::ptr::null(),
+                &startup,
+                &mut info,
+            ),
+            None => CreateProcessW(
+                application.as_ptr(),
+                line.as_mut_ptr(),
+                process_attributes,
+                thread_attributes,
+                1,
+                flags,
+                block.as_ptr().cast(),
+                std::ptr::null(),
+                &startup,
+                &mut info,
+            ),
+        };
         let created = io::Error::last_os_error();
         for handle in [&stdin_child, &stdout_child, &stderr_child] {
             let _ = set_inheritable(handle, false);
@@ -2105,6 +2148,80 @@ mod tests {
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped());
         cmd
+    }
+
+    /// The witness sandbox (`zkminer-witness-winsandbox`) passes its children's handles as
+    /// inheritable duplicates for the moment of their `CreateProcess`, and a process the miner
+    /// starts meanwhile with `std::process::Command` (which inherits every inheritable handle) can
+    /// get a copy. That is safe only because no worker is started that way: a worker, which runs
+    /// guest code, inherits exactly its three pipes (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`). This holds
+    /// that: an inheritable handle of the miner's is in a `std` child and not in a worker.
+    #[test]
+    fn a_worker_inherits_none_of_the_miners_other_inheritable_handles() {
+        const DUPLICATE_SAME_ACCESS: u32 = 2;
+        const PROCESS_DUP_HANDLE: u32 = 0x0040;
+        #[link(name = "kernel32")]
+        extern "system" {
+            // As `windows_crash` declares it (one signature per symbol in a crate).
+            fn CreateEventW(attributes: *mut std::ffi::c_void, manual: i32, initial: i32, name: *const u16) -> isize;
+            fn DuplicateHandle(sp: Handle, s: Handle, tp: Handle, t: *mut Handle, access: u32, inherit: i32, options: u32) -> i32;
+            fn GetCurrentProcess() -> Handle;
+        }
+        // No import library for it ships with every SDK: bound to the DLL directly.
+        #[link(name = "kernelbase", kind = "raw-dylib")]
+        extern "system" {
+            fn CompareObjectHandles(a: Handle, b: Handle) -> i32;
+        }
+        // Whether `process` holds `ours`'s object under `ours`'s value (an inherited handle keeps it).
+        let holds = |process: Handle, ours: Handle| -> bool {
+            let mut out: Handle = std::ptr::null_mut();
+            // SAFETY: plain kernel32 calls on live handles; a handle duplicated is closed at once.
+            unsafe {
+                if DuplicateHandle(process, ours, GetCurrentProcess(), &mut out, 0, 0, DUPLICATE_SAME_ACCESS) == 0 {
+                    return false;
+                }
+                let out = OwnedHandle::from_raw_handle(out);
+                CompareObjectHandles(out.as_raw_handle(), ours) != 0
+            }
+        };
+        let inheritable = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as u32,
+            descriptor: std::ptr::null_mut(),
+            inherit_handle: 1,
+        };
+        // SAFETY: plain kernel32 call; the handle is owned at once.
+        let event = unsafe { CreateEventW(&inheritable as *const _ as *mut std::ffi::c_void, 1, 0, std::ptr::null()) } as Handle;
+        assert!(!event.is_null(), "{}", io::Error::last_os_error());
+        // SAFETY: just created.
+        let event = unsafe { OwnedHandle::from_raw_handle(event) };
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
+
+        // Control: a `std` child inherits it.
+        let mut control = std::process::Command::new(&cmd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // SAFETY: plain kernel32 call; the handle is owned at once.
+        let control_process = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, control.id()) };
+        assert!(!control_process.is_null(), "{}", io::Error::last_os_error());
+        // SAFETY: just opened.
+        let control_process = unsafe { OwnedHandle::from_raw_handle(control_process) };
+        assert!(control.try_wait().unwrap().is_none(), "the control child exited before the check");
+        let control_has_it = holds(control_process.as_raw_handle(), event.as_raw_handle());
+        let _ = control.kill();
+        let _ = control.wait();
+        assert!(control_has_it, "the control child did not inherit the handle: the test proves nothing");
+
+        // A worker does not.
+        let env: Vec<_> = std::env::vars_os().collect();
+        let mut worker = spawn_worker("test", &cmd, env).unwrap();
+        // Alive while it is looked at: an exited process has no handle table, and would pass.
+        assert!(worker.try_wait().unwrap().is_none(), "the worker exited before the check");
+        let worker_has_it = holds(worker.process.as_raw_handle(), event.as_raw_handle());
+        assert!(worker.try_wait().unwrap().is_none(), "the worker exited during the check");
+        worker.kill().unwrap();
+        assert!(!worker_has_it, "a worker inherited a handle not on its list");
     }
 
     /// Locks itself down as the miner does, starts a thread, and says its pid and both thread ids,
@@ -3015,6 +3132,33 @@ mod tests {
         let repaired = [tmp.is_dir(), segments.is_dir()];
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(repaired, [true, true], "tmp, risc0-segments");
+    }
+
+    /// A Low worker holds the marker group (`zkminer_prover_protocol::logon::MARKERS`) deny-only:
+    /// what the witness sandbox grants that SID while it creates a process is nothing to it. The
+    /// miner, which starts it, holds it enabled.
+    #[test]
+    fn a_low_worker_holds_the_marker_deny_only() {
+        const DENY_ONLY: u32 = 0x10;
+        const ENABLED: u32 = 0x4;
+        let marker = zkminer_prover_protocol::logon::marker_sid().unwrap();
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let cmd = system.join("System32").join("cmd.exe");
+        let env = vec![("SystemRoot".into(), system.into_os_string())];
+        // Waits on its stdin, so its token can be read while it runs.
+        let mut child = spawn(&cmd, &["/c", "set /p X="].map(OsStr::new), &env, true).unwrap();
+        let worker = zkminer_prover_protocol::logon::group_attributes(std::os::windows::io::AsHandle::as_handle(&child.process), &marker);
+        drop(child.stdin.take());
+        let _ = child.wait();
+        let worker = worker.unwrap().expect("the marker is among a worker's groups");
+        assert_ne!(worker & DENY_ONLY, 0, "deny-only in a worker: {worker:#x}");
+        assert_eq!(worker & ENABLED, 0, "{worker:#x}");
+        // SAFETY: the current process's pseudo-handle, valid for the life of the process.
+        let this = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(GetCurrentProcess()) };
+        let miner = zkminer_prover_protocol::logon::group_attributes(this, &marker)
+            .unwrap()
+            .unwrap();
+        assert_ne!(miner & ENABLED, 0, "{miner:#x}");
     }
 
     /// X-B: workers run at Low unless the operator opts out with exactly `0`; nothing else (unset,

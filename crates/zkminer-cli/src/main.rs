@@ -192,8 +192,9 @@ enum Commands {
     ///
     /// With --descriptor, simulate a witness-construction job that is not on chain through the
     /// miner's own pre-claim pipeline (sandboxed builder and execute, binding check) and print one
-    /// JSON report; --adversarial then attacks its witness and host inputs. Needs a delegated cgroup:
-    /// run it under `systemd-run --user --scope -p Delegate=yes`.
+    /// JSON report; --adversarial then attacks its witness and host inputs. Linux: needs a delegated
+    /// cgroup (run it under `systemd-run --user --scope -p Delegate=yes`). Windows: nothing to set up
+    /// (the AppContainer sandbox).
     Simulate {
         /// A job to measure (repeatable).
         #[arg(long = "job", value_name = "JOB_ID")]
@@ -383,18 +384,21 @@ enum WitnessCommand {
         /// The store directory (default: `[retention] dir`). On its own filesystem, never tmpfs.
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
-        /// Refuse a directory that is not a mount point.
+        /// Refuse a directory that is not a mount point (on Windows, the root of a volume).
         #[arg(long)]
         require_dedicated_mount: bool,
-        /// Accept a filesystem other than ext4, xfs, btrfs, zfs or f2fs (never tmpfs).
+        /// Accept a filesystem other than ext4, xfs, btrfs, zfs or f2fs (never tmpfs); on Windows,
+        /// other than NTFS or ReFS.
         #[arg(long)]
         allow_any_filesystem: bool,
     },
     /// Run the sandbox self-test (and, with a `[broker]` section, the broker's), as the miner does
-    /// at startup and hourly. Needs a delegated cgroup: run it under
-    /// `systemd-run --user --scope -p Delegate=yes`.
+    /// at startup and hourly. Linux: needs a delegated cgroup (run it under
+    /// `systemd-run --user --scope -p Delegate=yes`). Windows: runs the probe in each role's
+    /// AppContainer; nothing to set up.
     SelfTest {
-        /// The sandbox probe binary (default: `zkminer-witness-sandbox-probe` next to zkminer).
+        /// The sandbox probe binary (default, next to zkminer: `zkminer-witness-sandbox-probe`;
+        /// Windows: `zkminer-witness-winsandbox-probe.exe`).
         #[arg(long)]
         probe: Option<std::path::PathBuf>,
     },
@@ -458,8 +462,14 @@ enum ArtifactCommand {
         keystore: std::path::PathBuf,
         /// Read the keystore password from this file descriptor instead of the terminal: 3 or above,
         /// a pipe or a regular file the caller opened for this command (`3<file`, or a pipe).
+        #[cfg(target_os = "linux")]
         #[arg(long)]
         password_fd: Option<i32>,
+        /// Read the keystore password from this file (its first line) instead of the console. The
+        /// file is left as it is: keep it where only you can read it, and delete it when done.
+        #[cfg(windows)]
+        #[arg(long)]
+        password_file: Option<std::path::PathBuf>,
         /// The HemiProve router (default: the known deployment's on --chain-id).
         #[arg(long)]
         router: Option<alloy::primitives::Address>,
@@ -1053,7 +1063,7 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
         }
         #[cfg(feature = "sp1-demo")]
         Commands::Sp1Demo { input } => commands::sp1_demo::run(config_path, input).await,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         Commands::Artifact {
             command:
                 ArtifactCommand::Publish {
@@ -1065,7 +1075,10 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                     verify_rpc_url_file,
                     chain_id,
                     keystore,
+                    #[cfg(target_os = "linux")]
                     password_fd: _,
+                    #[cfg(windows)]
+                    password_file,
                     router,
                     from_block,
                     tip_wei,
@@ -1093,7 +1106,10 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                     verify_rpc_url,
                     chain_id,
                     keystore,
+                    #[cfg(target_os = "linux")]
                     password_fd: early.password_fd,
+                    #[cfg(windows)]
+                    password_file,
                     router,
                     from_block,
                     tip_wei,
@@ -1106,8 +1122,10 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             )
             .await
         }
-        #[cfg(not(target_os = "linux"))]
-        Commands::Artifact { .. } => anyhow::bail!("zkminer artifact publish runs on Linux only"),
+        #[cfg(not(any(target_os = "linux", windows)))]
+        Commands::Artifact { .. } => {
+            anyhow::bail!("zkminer artifact publish runs on Linux and Windows only")
+        }
         Commands::Sp1Metal {
             command: Sp1MetalCommand::Status,
         } => commands::sp1_metal::status(config_path),

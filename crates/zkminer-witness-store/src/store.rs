@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,8 +18,8 @@ use zkminer_witness::bundle::{BundleV1, PinRecord, StoreIdentity, BUNDLE_FORMAT_
 
 use crate::error::{Defect, FullReason, Reject, StoreError, UnavailableKind};
 use crate::fsutil::{
-    clear_nonblock, decode_hex, errno, fstat, is_enoent, is_not_a_real_dir, is_uuid, read_capped, supported_fs_type,
-    uuid_v4, write_file_atomic, Dir, Entry, Kind, ReadError, Staged,
+    clear_nonblock, decode_hex, errc, errno, fstat_file, is_enoent, is_not_a_real_dir, is_uuid, read_capped,
+    supported_fs_type, uuid_v4, write_file_atomic, Dir, Entry, Ino, Kind, ReadError, Staged,
 };
 use crate::layout::{
     addr_name, b256_name, parse_addr_name, parse_b256_name, parse_pin_name, parse_version_name, version_name, AREAS,
@@ -435,7 +435,7 @@ struct Loaded {
 
 pub(crate) struct Inner {
     pub root: PathBuf,
-    root_id: (u64, u64),
+    root_id: (u64, Ino),
     /// The root, opened once: every path is walked from this fd.
     pub root_dir: Dir,
     /// Holds the exclusive `flock` on `<root>/.lock` until the last reference is dropped.
@@ -521,8 +521,12 @@ impl Inner {
 
     /// The root path still names the directory that was opened (not unmounted, not replaced).
     pub(crate) fn check_root(&self) -> Result<(), StoreError> {
-        match std::fs::symlink_metadata(&self.root) {
-            Ok(m) if (m.dev(), m.ino()) == self.root_id => Ok(()),
+        #[cfg(unix)]
+        let id = std::fs::symlink_metadata(&self.root).map(|m| (m.dev(), m.ino()));
+        #[cfg(windows)]
+        let id = crate::fsutil::path_stat(&self.root).map(|s| (s.dev, s.ino));
+        match id {
+            Ok(id) if id == self.root_id => Ok(()),
             Ok(_) => Err(StoreError::unavailable(UnavailableKind::RootChanged, &self.root)),
             Err(e) if is_enoent(&e) => Err(StoreError::unavailable(UnavailableKind::RootAbsent, &self.root)),
             Err(e) => Err(StoreError::io(e, &self.root)),
@@ -533,7 +537,7 @@ impl Inner {
     /// visible, or an EIO (whose outcome is unknown), poisons the store: what is on disk may no
     /// longer be what the store promised, and nothing will be fsynced again (fsyncgate).
     pub(crate) fn failed(&self, e: io::Error, path: &Path, after_visible: bool) -> StoreError {
-        if after_visible || errno(&e) == Some(libc::EIO) {
+        if after_visible || errno(&e) == Some(errc::EIO) {
             self.poisoned.store(true, Ordering::Release);
         }
         StoreError::io(e, path)
@@ -858,7 +862,7 @@ impl Inner {
                 Ok(true)
             }
             Err(e) if is_enoent(&e) => Ok(true),
-            Err(e) if matches!(errno(&e), Some(libc::ENOTEMPTY | libc::EEXIST | libc::ENOTDIR)) => Ok(false),
+            Err(e) if matches!(errno(&e), Some(errc::ENOTEMPTY | errc::EEXIST | errc::ENOTDIR)) => Ok(false),
             Err(e) => Err(self.failed(e, &parent.child(name), false)),
         }
     }
@@ -1042,7 +1046,7 @@ pub(crate) fn hash_into(f: &mut File, w_hash: &mut Sha256, input_hash: &mut Sha2
 
 /// The root checks shared by `open` and `init`: a real directory (never a symlink) on an accepted
 /// filesystem and, when required, a mount point. Writes nothing.
-fn open_root(root: &Path, require_dedicated_mount: bool, allow_any_filesystem: bool) -> Result<(Dir, (u64, u64)), StoreError> {
+fn open_root(root: &Path, require_dedicated_mount: bool, allow_any_filesystem: bool) -> Result<(Dir, (u64, Ino)), StoreError> {
     let unavailable = |kind| StoreError::unavailable(kind, root);
     match std::fs::symlink_metadata(root) {
         Ok(m) if m.file_type().is_symlink() => return Err(unavailable(UnavailableKind::SymlinkRoot)),
@@ -1052,9 +1056,9 @@ fn open_root(root: &Path, require_dedicated_mount: bool, allow_any_filesystem: b
         Err(e) => return Err(StoreError::io(e, root)),
     }
     let dir = Dir::open_path(root).map_err(|e| match errno(&e) {
-        Some(libc::ELOOP) => unavailable(UnavailableKind::SymlinkRoot),
-        Some(libc::ENOTDIR) => unavailable(UnavailableKind::NotADirectory),
-        Some(libc::ENOENT) => unavailable(UnavailableKind::RootAbsent),
+        Some(errc::ELOOP) => unavailable(UnavailableKind::SymlinkRoot),
+        Some(errc::ENOTDIR) => unavailable(UnavailableKind::NotADirectory),
+        Some(errc::ENOENT) => unavailable(UnavailableKind::RootAbsent),
         _ => StoreError::io(e, root),
     })?;
     let f_type = dir.fs_type().map_err(|e| StoreError::io(e, root))?;
@@ -1069,8 +1073,17 @@ fn open_root(root: &Path, require_dedicated_mount: bool, allow_any_filesystem: b
 }
 
 /// The directory is the root of a mounted filesystem: its `st_dev` differs from its parent's.
+#[cfg(unix)]
 pub(crate) fn is_mount_root(dir: &Dir) -> io::Result<bool> {
     Ok(dir.fstat()?.dev != dir.parent_stat()?.dev)
+}
+
+/// The directory is the root directory of its volume (a drive letter's root or a
+/// `\\?\Volume{GUID}\` path). A volume mounted on a folder is reached through a mount-point
+/// reparse point, which the root check refuses, so it is opened by its own path instead.
+#[cfg(windows)]
+pub(crate) fn is_mount_root(dir: &Dir) -> io::Result<bool> {
+    dir.is_volume_root()
 }
 
 /// Takes the exclusive `flock` on `.lock`, opened (with `create`, created) without following a
@@ -1085,16 +1098,23 @@ fn take_lock(root: &Path, dir: &Dir, create: bool) -> Result<File, StoreError> {
             let kind = if has_identity { UnavailableKind::BadLayout } else { UnavailableKind::IdentityMissing };
             return Err(StoreError::unavailable(kind, if has_identity { &lock_path } else { root }));
         }
-        Err(e) if matches!(errno(&e), Some(libc::ELOOP | libc::EISDIR | libc::ENXIO | libc::ENOTDIR)) => {
+        Err(e) if matches!(errno(&e), Some(errc::ELOOP | errc::EISDIR | errc::ENXIO | errc::ENOTDIR)) => {
             return Err(StoreError::layout(&lock_path))
         }
         Err(e) => return Err(StoreError::io(e, &lock_path)),
     };
-    if fstat(lock.as_raw_fd()).map_err(|e| StoreError::io(e, &lock_path))?.kind != Kind::File {
+    if fstat_file(&lock).map_err(|e| StoreError::io(e, &lock_path))?.kind != Kind::File {
         return Err(StoreError::layout(&lock_path));
     }
     match lock.try_lock() {
-        Ok(()) => Ok(lock),
+        Ok(()) => {
+            // Windows: closed to Low-integrity processes of the user, which could otherwise take
+            // the lock while the miner does not hold it (across a restart) and keep the store from
+            // opening. Best effort: a store on a volume without labels still opens.
+            #[cfg(windows)]
+            let _ = crate::fsutil::label_no_read_up(&lock);
+            Ok(lock)
+        }
         Err(TryLockError::WouldBlock) => Err(StoreError::unavailable(UnavailableKind::LockHeld, root)),
         Err(TryLockError::Error(e)) => Err(StoreError::io(e, &lock_path)),
     }
@@ -1381,10 +1401,10 @@ impl Store {
         let mut f = match vdir.open_ro(W_BIN) {
             Ok(f) => f,
             Err(e) if is_enoent(&e) => return Err(self.inner.vanished(r, &vdir, &p)),
-            Err(e) if errno(&e) == Some(libc::ELOOP) => return Err(StoreError::corrupt(Defect::NotRegularFile, &p)),
+            Err(e) if errno(&e) == Some(errc::ELOOP) => return Err(StoreError::corrupt(Defect::NotRegularFile, &p)),
             Err(e) => return Err(StoreError::io(e, &p)),
         };
-        let m = fstat(f.as_raw_fd()).map_err(|e| StoreError::io(e, &p))?;
+        let m = fstat_file(&f).map_err(|e| StoreError::io(e, &p))?;
         if m.kind != Kind::File {
             return Err(StoreError::corrupt(Defect::NotRegularFile, &p));
         }

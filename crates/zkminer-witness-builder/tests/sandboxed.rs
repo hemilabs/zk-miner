@@ -11,6 +11,7 @@
 //! ```
 //!
 //! Elsewhere it prints `SKIPPED` to stderr and returns (or fails, with ZKMINER_SANDBOX_TESTS_REQUIRED).
+#![cfg(target_os = "linux")]
 
 mod common;
 

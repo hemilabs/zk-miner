@@ -2891,7 +2891,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.2",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3784,6 +3784,25 @@ dependencies = [
  "zkminer-witness-broker",
  "zkminer-witness-host",
  "zkminer-witness-sandbox",
+]
+
+[[package]]
+name = "hemiprove-tx-inclusion"
+version = "0.1.0"
+dependencies = [
+ "hemiprove-eth-prelude",
+ "hex",
+ "serde_json",
+]
+
+[[package]]
+name = "hemiprove-tx-inclusion-methods"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "risc0-binfmt",
+ "risc0-build",
+ "tempfile",
 ]
 
 [[package]]
@@ -10628,6 +10647,7 @@ dependencies = [
  "tracing-subscriber 0.3.22",
  "wasmparser 0.254.2",
  "wat",
+ "windows-sys 0.59.0",
  "zeroize",
  "zkminer-chain",
  "zkminer-config",
@@ -10642,6 +10662,7 @@ dependencies = [
  "zkminer-witness-host",
  "zkminer-witness-sandbox",
  "zkminer-witness-store",
+ "zkminer-witness-winsandbox",
 ]
 
 [[package]]
@@ -10739,6 +10760,7 @@ dependencies = [
  "zkminer-prover",
  "zkminer-prover-protocol",
  "zkminer-witness-sandbox",
+ "zkminer-witness-winsandbox",
 ]
 
 [[package]]
@@ -10796,6 +10818,7 @@ dependencies = [
  "zkminer-config",
  "zkminer-prover-protocol",
  "zkminer-witness-sandbox",
+ "zkminer-witness-winsandbox",
 ]
 
 [[package]]
@@ -10885,10 +10908,13 @@ dependencies = [
  "tracing-subscriber 0.3.22",
  "url",
  "webpki-roots 1.0.12",
+ "windows-sys 0.59.0",
  "zeroize",
  "zkminer-netguard",
+ "zkminer-prover-protocol",
  "zkminer-witness",
  "zkminer-witness-sandbox",
+ "zkminer-witness-winsandbox",
 ]
 
 [[package]]
@@ -10896,15 +10922,20 @@ name = "zkminer-witness-builder"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "hemiprove-tx-inclusion",
  "hex",
  "libc",
+ "serde_json",
  "sha2",
  "thiserror 2.0.18",
  "wasmparser 0.254.2",
  "wasmtime",
  "wat",
+ "windows-sys 0.59.0",
+ "zkminer-prover-protocol",
  "zkminer-witness",
  "zkminer-witness-sandbox",
+ "zkminer-witness-winsandbox",
 ]
 
 [[package]]
@@ -10924,8 +10955,10 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "toml",
  "tracing",
  "wat",
+ "windows-sys 0.59.0",
  "zkminer-chain",
  "zkminer-config",
  "zkminer-contracts",
@@ -10936,6 +10969,7 @@ dependencies = [
  "zkminer-witness-broker",
  "zkminer-witness-sandbox",
  "zkminer-witness-store",
+ "zkminer-witness-winsandbox",
 ]
 
 [[package]]
@@ -10964,7 +10998,17 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.18",
+ "windows-sys 0.59.0",
  "zkminer-witness",
+]
+
+[[package]]
+name = "zkminer-witness-winsandbox"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.18",
+ "windows-sys 0.59.0",
+ "zkminer-prover-protocol",
 ]
 
 [[package]]

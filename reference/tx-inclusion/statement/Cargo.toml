@@ -1,0 +1,25 @@
+[package]
+name = "hemiprove-tx-inclusion"
+description = "Example witness-job statement: the transactions with pinned hashes are at pinned positions of the block with a pinned hash; shared by its risc0 guest, its builder and requester tooling"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[features]
+std = ["hemiprove-eth-prelude/std"]
+# The builder's side: the transactions trie with proofs, and W's assembly.
+builder = []
+
+[dependencies]
+hemiprove-eth-prelude = { path = "../../eth-prelude" }
+
+[dev-dependencies]
+serde_json = "1"
+hex = "0.4"
+
+# Allowed here, not rewritten in the source: this crate is compiled into the guest, whose ELF
+# embeds source locations, so any edit that moves a line is a new image id.
+[lints.clippy]
+manual_is_multiple_of = "allow"
+manual_range_patterns = "allow"

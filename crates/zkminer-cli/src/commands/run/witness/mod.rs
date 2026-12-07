@@ -6,7 +6,7 @@
 //! inline path first sees its descriptor (`measure_cycles`, the watch-only inspector, the
 //! lifecycle's pre-claim gate, its recovery re-drive) and dropped there with [`note_class`].
 //!
-//! On Linux, [`WitnessRuntime`] (`runtime.rs`) serves them: it simulates each one in the sandbox
+//! On Linux and Windows, [`WitnessRuntime`] (`runtime.rs`) serves them: it simulates each one in the sandbox
 //! before any lock (`zkminer_witness_host::pipeline`), runs the claim gate, pins the bundle in the
 //! retention store before the claim intent is journaled and before the lock is signed, locks it
 //! exactly as the inline path claims, proves the bundle (execute, compare, prove), fulfils with
@@ -21,7 +21,12 @@
 //! proof-nonce marker `0xfffffffe` and every non-risc0 proof system stay refused (the pipeline's
 //! static gates).
 //!
-//! Elsewhere than Linux the sandbox and the store do not exist: `[witness] enabled` is refused at
+//! On Windows the sandbox is the AppContainer one (`zkminer-witness-winsandbox`: the builder runner,
+//! the execute worker and the broker each in an AppContainer and a job object), there are no
+//! cgroups to delegate, and the sandbox self-test is `zkminer_witness_host::sandbox_check`; the
+//! runtime is otherwise the same.
+//!
+//! Elsewhere (macOS) the sandbox and the store do not exist: `[witness] enabled` is refused at
 //! startup with a page, witness jobs are recognised and skipped, and no runtime is built.
 
 use std::collections::{HashMap, VecDeque};
@@ -31,14 +36,14 @@ use alloy::primitives::B256;
 
 pub(super) mod policy;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod runtime;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(super) use runtime::{ReleaseClaim, WitnessRuntime};
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 mod stub;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(super) use stub::{ReleaseClaim, WitnessRuntime};
 
 /// How the brain treats a candidate job this tick.

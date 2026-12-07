@@ -502,13 +502,15 @@ pub(crate) mod keccak_assumptions {
 }
 
 /// `--witness-execute` on a build without the mode: refuse, with the typed code.
-#[cfg(not(all(target_os = "linux", feature = "cpu")))]
+#[cfg(not(all(any(target_os = "linux", windows), feature = "cpu")))]
 pub(crate) fn execute_main() -> ! {
-    eprintln!("this worker has no witness execute mode: use zkminer-prove-risc0-cpu on Linux");
+    eprintln!(
+        "this worker has no witness execute mode: use zkminer-prove-risc0-cpu on Linux or Windows"
+    );
     std::process::exit(zkminer_prover_protocol::WitnessExecuteFailure::Unsupported.code())
 }
 
-#[cfg(all(target_os = "linux", feature = "cpu"))]
+#[cfg(all(any(target_os = "linux", windows), feature = "cpu"))]
 pub(crate) use execute::execute_main;
 
 /// The one-shot sandboxed execute (plan §10.1, §5.2 step 6).
@@ -518,6 +520,16 @@ pub(crate) use execute::execute_main;
 ///   only on success; fd 2: logs (guest text included: never parsed); fd 3: `W`, a read-only regular
 ///   file or a write-sealed memfd, read with `pread`.
 /// - Exit 0, or a [`WitnessExecuteFailure`] code.
+/// - **Windows.** The same frames on inherited handles named on argv (after the mode argument, and
+///   [`WITNESS_EXECUTE_BUILD_ARG`] when given: `--handles REQUEST,RESPONSE,W`, or `--handles
+///   RESPONSE` for the build handshake; [`WITNESS_EXECUTE_HANDLES_ARG`]); logs on the standard error
+///   handle. The miner applies the sandbox when it creates the process (an AppContainer with no
+///   capabilities, a job object, process mitigations: `zkminer-witness-winsandbox`), so there is
+///   nothing to restrict here: instead the first thing the process does is refuse to run unless its
+///   token is an AppContainer's ([`WitnessExecuteFailure::Sandbox`]). `W` must be a file handle
+///   without any right to change the file, read with `seek_read`. A build with the `testing`
+///   feature also runs outside an AppContainer when `ZKMINER_TEST_WITNESS_EXECUTE_UNSANDBOXED` is
+///   `1` (tests only; a release build has no such switch).
 /// - With [`WITNESS_EXECUTE_BUILD_ARG`] after the mode argument: one [`WitnessExecuteBuild`] frame on
 ///   fd 1 (what every response of this binary names as its build), exit 0; no request, no `W`, no
 ///   guest, under the same restriction.
@@ -528,36 +540,63 @@ pub(crate) use execute::execute_main;
 ///   `ExecutorEnvBuilder::build`, overriding `keccak_max_po2`. The request is the one source: the
 ///   launcher passes an empty environment, and the worker sets the variable from
 ///   `WitnessExecuteRequest::keccak_po2` after reading the request and before it starts any thread
-///   (the executor's segment thread is the first). An inherited value is overwritten.
+///   (the executor's segment thread is the first). An inherited value is overwritten. (On Windows
+///   the thread lock-down's re-lock thread runs already; it reads no environment, and the
+///   environment there is the OS's, set and read under its own lock.)
 ///
 /// [`WitnessExecuteRequest`]: zkminer_prover_protocol::WitnessExecuteRequest
 /// [`WitnessExecuteResponse`]: zkminer_prover_protocol::WitnessExecuteResponse
 /// [`WitnessExecuteFailure`]: zkminer_prover_protocol::WitnessExecuteFailure
 /// [`WITNESS_EXECUTE_BUILD_ARG`]: zkminer_prover_protocol::WITNESS_EXECUTE_BUILD_ARG
 /// [`WitnessExecuteBuild`]: zkminer_prover_protocol::WitnessExecuteBuild
-#[cfg(all(target_os = "linux", feature = "cpu"))]
+/// [`WITNESS_EXECUTE_HANDLES_ARG`]: zkminer_prover_protocol::WITNESS_EXECUTE_HANDLES_ARG
+/// [`WitnessExecuteFailure::Sandbox`]: zkminer_prover_protocol::WitnessExecuteFailure::Sandbox
+#[cfg(all(any(target_os = "linux", windows), feature = "cpu"))]
 mod execute {
     use std::cell::RefCell;
     use std::fs::File;
-    use std::io::{BufWriter, Write};
+    use std::io::{BufWriter, Read, Write};
+    #[cfg(target_os = "linux")]
     use std::os::fd::{AsRawFd, FromRawFd};
+    #[cfg(target_os = "linux")]
     use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
 
     use risc0_zkvm::{CoprocessorCallback, ExitCode};
+    #[cfg(windows)]
+    use zkminer_prover_protocol::WITNESS_EXECUTE_HANDLES_ARG;
+    #[cfg(target_os = "linux")]
+    use zkminer_prover_protocol::WITNESS_EXECUTE_W_FD;
     use zkminer_prover_protocol::{
         read_message, write_message, WitnessExecuteBuild, WitnessExecuteFailure as Failure,
         WitnessExecutePo2, WitnessExecuteRequest, WitnessExecuteResponse, GUEST_EXIT_HALTED,
-        RISC0_JOB_PO2_MAX, RISC0_JOB_PO2_MIN, WITNESS_EXECUTE_BUILD_ARG, WITNESS_EXECUTE_W_FD,
+        RISC0_JOB_PO2_MAX, RISC0_JOB_PO2_MIN, WITNESS_EXECUTE_BUILD_ARG,
     };
 
-    use super::super::{
-        check_claim_output, dup_cloexec, sys_rand_draws, GuestBuiltWithOldRisc0, KeccakAudit,
-    };
+    #[cfg(target_os = "linux")]
+    use super::super::dup_cloexec;
+    use super::super::{check_claim_output, sys_rand_draws, GuestBuiltWithOldRisc0, KeccakAudit};
     use super::{exit_parts, journal_parts, read_prefixed, WitnessRefusal, PREFIX_BYTES};
 
+    /// How `W` is named in logs.
+    #[cfg(target_os = "linux")]
+    const W_NAME: &str = "fd 3";
+    #[cfg(windows)]
+    const W_NAME: &str = "the W handle";
+
+    /// Windows, a build with the `testing` feature only: `1` lets the execute run outside an
+    /// AppContainer (a test that drives the protocol without the sandbox). A release build has no
+    /// such switch.
+    #[cfg(all(windows, feature = "testing"))]
+    pub(crate) const UNSANDBOXED_TEST_ENV: &str = "ZKMINER_TEST_WITNESS_EXECUTE_UNSANDBOXED";
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn execute_main() -> ! {
         // 1. The sandbox, while this is still the only thread: Landlock with no filesystem rights,
         //    the execute worker's seccomp denylist (no open, socket, exec or fork), no new
@@ -589,38 +628,148 @@ mod execute {
                 std::process::exit(Failure::Internal.code());
             }
         };
-        // 3. Logs to fd 2, from this thread: neither layer starts a thread of its own. Whatever
-        //    RUST_LOG says, the guest's `sys_rand` calls are counted, as an Execute's are.
-        {
-            use tracing_subscriber::prelude::*;
-            tracing_subscriber::registry()
-                .with(
-                    tracing_subscriber::fmt::layer()
-                        .with_writer(std::io::stderr)
-                        .with_ansi(false)
-                        .with_filter(
-                            tracing_subscriber::EnvFilter::try_from_default_env()
-                                .unwrap_or_else(|_| "warn".into()),
-                        ),
-                )
-                .with(sys_rand_draws::Counter.with_filter(sys_rand_draws::filter()))
-                .init();
-        }
+        // 3. Logs to fd 2.
+        init_logging();
         // The build handshake: what this binary's responses name, before any guest runs in it.
         if std::env::args_os().nth(2).as_deref()
             == Some(std::ffi::OsStr::new(WITNESS_EXECUTE_BUILD_ARG))
         {
-            let mut out = BufWriter::new(response);
-            let sent = write_message(&mut out, &build()).is_ok() && out.flush().is_ok();
-            std::process::exit(if sent { 0 } else { Failure::Internal.code() });
+            std::process::exit(answer_build(response));
         }
-        let code = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(response))) {
+        // SAFETY: fd 3 is ours by the launcher's contract; nothing else in this process uses it.
+        let open_w = || unsafe { File::from_raw_fd(WITNESS_EXECUTE_W_FD) };
+        std::process::exit(serve(std::io::stdin().lock(), response, open_w))
+    }
+
+    /// Windows: the sandbox is the miner's, applied before this process's first instruction; this
+    /// only checks it is there (see the module docs), then takes its channels from argv.
+    #[cfg(windows)]
+    pub(crate) fn execute_main() -> ! {
+        // 1. Inside an AppContainer, or nothing at all is read.
+        if !sandboxed() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "witness execute: not inside the execute worker's AppContainer; refusing to run"
+            );
+            std::process::exit(Failure::Sandbox.code());
+        }
+        // 2. The channels: `[--build] --handles LIST` after the mode argument.
+        let args: Vec<String> = std::env::args_os()
+            .skip(2)
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let build_mode = args.first().map(String::as_str) == Some(WITNESS_EXECUTE_BUILD_ARG);
+        let count = if build_mode { 1 } else { 3 };
+        let rest = if build_mode { &args[1..] } else { &args[..] };
+        let Some(handles) = split_handles(rest, count) else {
+            let _ = writeln!(
+                std::io::stderr(),
+                "witness execute: expected {WITNESS_EXECUTE_HANDLES_ARG} with {count} handle values"
+            );
+            std::process::exit(Failure::BadRequest.code());
+        };
+        // 3. What a guest writes to its stdout goes to the log (risc0 wires it to this process's
+        //    standard output, which is none), never to the response, which is a handle of its own.
+        guest_stdout_to_stderr();
+        // 4. Logs to the standard error handle.
+        init_logging();
+        // SAFETY: each value is a handle the miner passed to this process for this purpose only,
+        // taken once.
+        let take = |v: usize| unsafe { File::from_raw_handle(v as RawHandle) };
+        if build_mode {
+            std::process::exit(answer_build(take(handles[0])));
+        }
+        let (request, response, w) = (take(handles[0]), take(handles[1]), handles[2]);
+        std::process::exit(serve(request, response, move || take(w)))
+    }
+
+    /// Whether this process may run an execute: it is inside an AppContainer (or a `testing` build
+    /// was told to run without one).
+    #[cfg(windows)]
+    fn sandboxed() -> bool {
+        if zkminer_witness_winsandbox::in_app_container() {
+            return true;
+        }
+        #[cfg(feature = "testing")]
+        if std::env::var_os(UNSANDBOXED_TEST_ENV).is_some_and(|v| v == "1") {
+            return true;
+        }
+        false
+    }
+
+    /// `--handles A,B,…` with exactly `count` non-zero decimal values, and nothing after it.
+    #[cfg(windows)]
+    pub(super) fn split_handles(args: &[String], count: usize) -> Option<Vec<usize>> {
+        if args.len() != 2 || args[0] != WITNESS_EXECUTE_HANDLES_ARG {
+            return None;
+        }
+        let values: Vec<usize> = args[1]
+            .split(',')
+            .map(|v| v.parse().ok().filter(|&v| v != 0))
+            .collect::<Option<_>>()?;
+        (values.len() == count).then_some(values)
+    }
+
+    /// Points the process's standard output (the OS handle Rust's `stdout` writes through, and the C
+    /// runtime's descriptor 1) at its standard error.
+    #[cfg(windows)]
+    fn guest_stdout_to_stderr() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetStdHandle(std_handle: u32) -> *mut std::ffi::c_void;
+            fn SetStdHandle(std_handle: u32, handle: *mut std::ffi::c_void) -> i32;
+        }
+        extern "C" {
+            fn _dup2(from: i32, to: i32) -> i32;
+        }
+        const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+        const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+        // SAFETY: plain FFI on the process's standard handles; nothing else uses them yet.
+        unsafe {
+            SetStdHandle(STD_OUTPUT_HANDLE, GetStdHandle(STD_ERROR_HANDLE));
+            _dup2(2, 1);
+        }
+    }
+
+    /// Logs to the standard error, from this thread: neither layer starts a thread of its own.
+    /// Whatever RUST_LOG says, the guest's `sys_rand` calls are counted, as an Execute's are.
+    fn init_logging() {
+        use tracing_subscriber::prelude::*;
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr)
+                    .with_ansi(false)
+                    .with_filter(
+                        tracing_subscriber::EnvFilter::try_from_default_env()
+                            .unwrap_or_else(|_| "warn".into()),
+                    ),
+            )
+            .with(sys_rand_draws::Counter.with_filter(sys_rand_draws::filter()))
+            .init();
+    }
+
+    /// The build handshake's answer on `response`; the exit code.
+    fn answer_build(response: File) -> i32 {
+        let mut out = BufWriter::new(response);
+        let sent = write_message(&mut out, &build()).is_ok() && out.flush().is_ok();
+        if sent {
+            0
+        } else {
+            Failure::Internal.code()
+        }
+    }
+
+    /// One execute: the request from `request`, `W` from `open_w` (called once the request is read
+    /// and valid), the response to `response`. The exit code.
+    fn serve(request: impl Read, response: File, open_w: impl FnOnce() -> File) -> i32 {
+        let run = std::panic::AssertUnwindSafe(|| run(request, response, open_w));
+        match std::panic::catch_unwind(run) {
             Ok(Ok(())) => 0,
             Ok(Err(failure)) => failure.code(),
             // A malformed or hostile ELF can panic risc0 (the measure path contains the same).
             Err(_) => Failure::Panicked.code(),
-        };
-        std::process::exit(code)
+        }
     }
 
     /// This executor's build, as every response and the build handshake name it.
@@ -631,16 +780,19 @@ mod execute {
         }
     }
 
-    fn run(response: File) -> Result<(), Failure> {
-        let req: WitnessExecuteRequest =
-            read_message(&mut std::io::stdin().lock()).map_err(|e| {
-                tracing::error!("reading the request: {e}");
-                Failure::BadRequest
-            })?;
+    fn run(
+        mut request: impl Read,
+        response: File,
+        open_w: impl FnOnce() -> File,
+    ) -> Result<(), Failure> {
+        let req: WitnessExecuteRequest = read_message(&mut request).map_err(|e| {
+            tracing::error!("reading the request: {e}");
+            Failure::BadRequest
+        })?;
         validate(&req)?;
         // Still the only thread (see the module docs): `ExecutorEnvBuilder::build` reads it.
         std::env::set_var("RISC0_KECCAK_PO2", req.keccak_po2.to_string());
-        let input = read_w(&req)?;
+        let input = read_w(&req, open_w())?;
         let image_id = risc0_zkvm::compute_image_id(&req.elf).map_err(|e| {
             tracing::error!("the ELF: {e:#}");
             Failure::InvalidElf
@@ -716,7 +868,11 @@ mod execute {
 
     impl std::io::Read for Pread<'_> {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            #[cfg(target_os = "linux")]
             let n = self.file.read_at(buf, self.offset)?;
+            // Moves the file position, harmlessly: the handle is read only through this.
+            #[cfg(windows)]
+            let n = self.file.seek_read(buf, self.offset)?;
             self.offset += n as u64;
             Ok(n)
         }
@@ -724,6 +880,7 @@ mod execute {
 
     /// Whether `file` cannot change under us: opened read-only, or a memfd sealed against writes and
     /// resizing.
+    #[cfg(target_os = "linux")]
     fn read_only_or_sealed(file: &File) -> bool {
         let fd = file.as_raw_fd();
         // SAFETY: fcntl getters on an open descriptor.
@@ -739,18 +896,58 @@ mod execute {
             && seals & (libc::F_SEAL_WRITE | libc::F_SEAL_FUTURE_WRITE) != 0
     }
 
-    /// `prefix ‖ W`, with `W` from fd 3.
-    fn read_w(req: &WitnessExecuteRequest) -> Result<Vec<u8>, Failure> {
-        // SAFETY: fd 3 is ours by the launcher's contract; nothing else in this process uses it.
-        let w = unsafe { File::from_raw_fd(WITNESS_EXECUTE_W_FD) };
+    /// Windows: whether the handle `file` holds no right to change the file (write or append data,
+    /// write attributes or extended attributes, delete, change its ACL or owner), as the object
+    /// manager granted it when the handle was opened.
+    #[cfg(windows)]
+    fn read_only_or_sealed(file: &File) -> bool {
+        /// PUBLIC_OBJECT_BASIC_INFORMATION.
+        #[repr(C)]
+        struct BasicInformation {
+            attributes: u32,
+            granted_access: u32,
+            handle_count: u32,
+            pointer_count: u32,
+            reserved: [u32; 10],
+        }
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn NtQueryObject(
+                handle: *mut std::ffi::c_void,
+                class: u32,
+                info: *mut std::ffi::c_void,
+                len: u32,
+                ret: *mut u32,
+            ) -> i32;
+        }
+        const OBJECT_BASIC_INFORMATION: u32 = 0;
+        // FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | DELETE |
+        // WRITE_DAC | WRITE_OWNER (GENERIC_WRITE maps to the first four).
+        const CHANGE_RIGHTS: u32 =
+            0x2 | 0x4 | 0x10 | 0x100 | 0x0001_0000 | 0x0004_0000 | 0x0008_0000;
+        // SAFETY: plain data, filled by the call below.
+        let mut info: BasicInformation = unsafe { std::mem::zeroed() };
+        // SAFETY: plain FFI with a correctly sized buffer, on a handle this process owns.
+        let status = unsafe {
+            NtQueryObject(
+                file.as_raw_handle(),
+                OBJECT_BASIC_INFORMATION,
+                &mut info as *mut BasicInformation as *mut std::ffi::c_void,
+                std::mem::size_of::<BasicInformation>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        status >= 0 && info.granted_access & CHANGE_RIGHTS == 0
+    }
+
+    /// `prefix ‖ W`, with `W` from `w` (fd 3; Windows: the W handle).
+    fn read_w(req: &WitnessExecuteRequest, w: File) -> Result<Vec<u8>, Failure> {
         let meta = w.metadata().map_err(|e| {
-            tracing::error!("fd {WITNESS_EXECUTE_W_FD}: {e}");
+            tracing::error!("{W_NAME}: {e}");
             Failure::BadRequest
         })?;
         if !meta.is_file() || !read_only_or_sealed(&w) {
-            tracing::error!(
-                "fd {WITNESS_EXECUTE_W_FD} is not a read-only regular file or a sealed memfd"
-            );
+            tracing::error!("{W_NAME} is not a read-only regular file or a sealed memfd");
             return Err(Failure::BadRequest);
         }
         if meta.len() != req.w_len {
@@ -849,7 +1046,50 @@ mod execute {
         }
     }
 
+    /// Windows: this process's peak working set, in bytes (its peak resident set).
+    #[cfg(windows)]
+    fn peak_rss_bytes() -> u64 {
+        /// `PROCESS_MEMORY_COUNTERS_EX2`, as `self_vmrss_bytes` declares it (one signature for the
+        /// one import).
+        #[repr(C)]
+        #[derive(Default)]
+        struct Counters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+            private_usage: usize,
+            private_working_set_size: usize,
+            shared_commit_usage: u64,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut std::ffi::c_void,
+                counters: *mut Counters,
+                cb: u32,
+            ) -> i32;
+        }
+        let mut c = Counters {
+            cb: std::mem::size_of::<Counters>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: plain FFI with a correctly sized structure.
+        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } == 0 {
+            return 0;
+        }
+        c.peak_working_set_size as u64
+    }
+
     /// This process's peak resident set, in bytes (`getrusage`: `/proc` is out of reach).
+    #[cfg(target_os = "linux")]
     fn peak_rss_bytes() -> u64 {
         // SAFETY: getrusage fills the zeroed struct it is given.
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
@@ -1285,7 +1525,7 @@ mod tests {
         assert!(format!("{err:#}").contains("po2 value"), "{err:#}");
     }
 
-    #[cfg(all(target_os = "linux", feature = "cpu"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "cpu"))]
     mod execute_mode {
         use super::super::execute::{execute_po2, validate};
         use super::*;

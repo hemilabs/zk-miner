@@ -32,11 +32,16 @@
 //! addresses, public NAT ones included). The broker unions them with what it read at startup.
 
 use std::io::{BufRead, BufReader};
+#[cfg(unix)]
 use std::os::fd::AsFd;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,7 +52,9 @@ use zkminer_witness_broker::egress::sanitize_log;
 use zkminer_witness_broker::BrokerConfig;
 use zkminer_config::ZkMinerConfig;
 use zkminer_netguard::NetMode;
+#[cfg(unix)]
 use zkminer_witness::ipc::{BROKER_CONNECTOR_FD, BROKER_CONTROL_FD};
+#[cfg(unix)]
 use zkminer_witness_sandbox::{prepare_command, Cgroup, CgroupSpec};
 
 use crate::spawner::Spawner;
@@ -56,15 +63,51 @@ use crate::spawner::Spawner;
 pub const BROKER_PIDS_MAX: u32 = 32;
 /// Longest broker log line forwarded to the miner's log.
 const MAX_LOG_LINE: usize = 2_048;
+
+/// Each line of `r` (at most [`MAX_LOG_LINE`] bytes of it kept, the rest of a longer one dropped up
+/// to its newline) passed to `f`, until `r` ends: the broker is not trusted, and a reader that
+/// buffered up to a newline would hold whatever it wrote without one.
+fn bounded_lines(r: impl std::io::Read, mut f: impl FnMut(&[u8])) {
+    let mut r = BufReader::new(r);
+    let mut line = Vec::with_capacity(MAX_LOG_LINE);
+    loop {
+        let buf = match r.fill_buf() {
+            Ok(b) if !b.is_empty() => b,
+            _ => break,
+        };
+        let newline = buf.iter().position(|&b| b == b'\n');
+        let chunk = &buf[..newline.unwrap_or(buf.len())];
+        let room = MAX_LOG_LINE.saturating_sub(line.len());
+        line.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        let used = newline.map_or(buf.len(), |i| i + 1);
+        r.consume(used);
+        if newline.is_some() {
+            f(&line);
+            line.clear();
+        }
+    }
+    if !line.is_empty() {
+        f(&line);
+    }
+}
 /// Makes each broker's cgroup name unique within the delegated root (one broker per miner, but tests
 /// run several in one process).
+#[cfg(unix)]
 static BROKER_SEQ: AtomicU64 = AtomicU64::new(0);
 /// How often the miner re-reads the host's facts for the broker (see the module doc).
 pub const BROKER_FACTS_REFRESH_EVERY: Duration = Duration::from_secs(5);
 
 pub struct BrokerProcess {
+    #[cfg(unix)]
     child: Child,
+    #[cfg(unix)]
     cgroup: Option<Cgroup>,
+    /// Windows: the broker in its AppContainer and job object (dropping the last reference kills it).
+    #[cfg(windows)]
+    child: Arc<zkminer_witness_winsandbox::SandboxedChild>,
+    /// Windows: ends the broker log thread's read once the broker is gone.
+    #[cfg(windows)]
+    log_stop: Option<crate::winio::StopReads>,
     pub client: Arc<BrokerClient>,
     /// The miner's connector: every connection the broker uses.
     pub connector: Arc<Connector>,
@@ -107,6 +150,7 @@ impl BrokerProcess {
     /// endpoint that is not on the public internet is refused here, by the miner's own load, before
     /// anything is spawned (and the broker would refuse it too, exiting with status 2); so is one
     /// whose `chain_rpc_host` is not this miner's chain RPC host ([`check_chain_rpc_host`]).
+    #[cfg(unix)]
     pub fn start(
         spawner: &Spawner,
         binary: &Path,
@@ -171,9 +215,9 @@ impl BrokerProcess {
             std::thread::Builder::new()
                 .name("broker-log".into())
                 .spawn(move || {
-                    for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
-                        tracing::info!(target: "zkminer::broker", "{}", sanitize_log(&line, MAX_LOG_LINE));
-                    }
+                    bounded_lines(stderr, |line| {
+                        tracing::info!(target: "zkminer::broker", "{}", sanitize_log(line, MAX_LOG_LINE));
+                    });
                 })
                 .ok();
         }
@@ -235,14 +279,197 @@ impl BrokerProcess {
     }
 
     /// The broker's pid (for logs and `/proc` checks).
+    #[cfg(unix)]
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
 
     /// Whether the broker has exited.
+    #[cfg(unix)]
     pub fn exited(&mut self) -> Option<std::process::ExitStatus> {
         self.child.try_wait().ok().flatten()
     }
+
+    /// The broker's pid (for logs).
+    #[cfg(windows)]
+    pub fn pid(&self) -> u32 {
+        self.child.pid()
+    }
+
+    /// Whether the broker has exited (its exit code as the status's code).
+    #[cfg(windows)]
+    pub fn exited(&mut self) -> Option<std::process::ExitStatus> {
+        use std::os::windows::process::ExitStatusExt;
+        self.child.try_wait().ok().flatten().map(std::process::ExitStatus::from_raw)
+    }
+}
+
+/// Windows: the broker runs in `Role::Broker`'s sandbox (`zkminer-witness-winsandbox`: an
+/// AppContainer of its own holding only its role's capability, so no network and only the paths granted to that capability; a job
+/// object holding `memory_bytes` as its committed-memory cap; the process mitigations). Its control
+/// and connector channels are the far ends of two duplex pipes ([`zkminer_witness_broker::winpipe`])
+/// named first on its argv (`--handles <control>,<connector>`); the miner keeps the near ends, with
+/// the broker's process as their peer ([`BrokerPeer`]) for the handles that cross them.
+#[cfg(windows)]
+impl BrokerProcess {
+    /// As on Linux (see the Linux `start`), with the broker in its AppContainer: its binary (the
+    /// program file only: it links the C runtime statically and loads no DLL from beside it), its
+    /// config file and every key file the config names are granted to its role's capability for reading, and its `spool_dir` (created if missing) for reading and writing.
+    /// `cgroup_root` is unused; `spawner` too (the job object, not the spawning thread, ties the
+    /// broker's life to the miner's).
+    pub fn start(
+        spawner: &Spawner,
+        binary: &Path,
+        config: &Path,
+        cgroup_root: &Path,
+        memory_bytes: u64,
+        miner: &ZkMinerConfig,
+    ) -> Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use zkminer_witness_broker::client::BrokerPeer;
+        use zkminer_witness_broker::winpipe;
+        use zkminer_witness_winsandbox as ws;
+
+        let _ = (spawner, cgroup_root);
+        let net_mode = miner.net_mode();
+        let facts_options = miner.egress_facts_options()?;
+        let miner_deny = miner.egress_deny()?;
+        if net_mode == NetMode::DevPrivate {
+            tracing::warn!("{}: the witness broker's endpoints may be on the local network", zkminer_netguard::DEV_MODE_BANNER);
+        }
+        // The connector's only source: the operator's file as the miner reads it, in the miner's
+        // mode. Nothing the broker says ever reaches it.
+        let broker_cfg = BrokerConfig::load_for_connector(config, net_mode)
+            .with_context(|| format!("the broker config {}", config.display()))?;
+        check_chain_rpc_host(&broker_cfg, miner)
+            .with_context(|| format!("the broker config {}", config.display()))?;
+        let connector = Connector::for_miner(&broker_cfg, &miner_deny, facts_options.clone()).context("the broker's connector")?;
+        let artifact_fetch = broker_cfg.timeouts.artifact_fetch();
+        let spool_dir = broker_cfg.spool_dir.clone();
+        drop(broker_cfg);
+        let binary = std::path::absolute(binary).context("the broker binary's path")?;
+        let config = std::path::absolute(config).context("the broker config's path")?;
+
+        // What the broker may open: its program, its config and keys (read), its spool.
+        let sid = ws::container_sid(ws::Role::Broker).context("the broker's AppContainer")?;
+        crate::winio::granted(&binary, ws::Role::Broker).context("granting the broker binary to its AppContainer")?;
+        ws::grant(&config, &sid, ws::Access::Read).context("granting the broker config to its AppContainer")?;
+        for key in broker_key_files(&config)? {
+            ws::grant(&key, &sid, ws::Access::Read)
+                .with_context(|| format!("granting the key file {} to the broker's AppContainer", key.display()))?;
+        }
+        std::fs::create_dir_all(&spool_dir).with_context(|| format!("creating the broker's spool {}", spool_dir.display()))?;
+        ws::grant(&spool_dir, &sid, ws::Access::ReadWriteTree).context("granting the spool to the broker's AppContainer")?;
+
+        let (miner_end, broker_end) = winpipe::pair().context("control pipe")?;
+        let (connector_end, broker_connector_end) = winpipe::pair().context("connector pipe")?;
+        let log_stop = crate::winio::StopReads::new().context("the broker log pipe")?;
+        let (log_read, log_write) = crate::winio::pipe(&log_stop, 64 << 10).context("the broker log pipe")?;
+        let child = ws::spawn_with_stderr(
+            &binary,
+            ws::Role::Broker,
+            ws::Limits { memory_bytes: Some(memory_bytes), active_processes: 1, cpu_weight: None },
+            &[broker_end.as_raw_handle(), broker_connector_end.as_raw_handle()],
+            Some(log_write.as_raw_handle()),
+            |h| {
+                let mut a: Vec<std::ffi::OsString> =
+                    vec!["--handles".into(), format!("{},{}", h[0], h[1]).into(), "--config".into(), config.clone().into_os_string()];
+                if net_mode == NetMode::DevPrivate {
+                    a.push("--dev-private-network".into());
+                }
+                a
+            },
+        )
+        .context("spawning the broker")?;
+        drop((broker_end, broker_connector_end, log_write));
+        let child = Arc::new(child);
+        std::thread::Builder::new()
+            .name("broker-log".into())
+            .spawn(move || {
+                bounded_lines(log_read, |line| {
+                    tracing::info!(target: "zkminer::broker", "{}", sanitize_log(line, MAX_LOG_LINE));
+                });
+            })
+            .ok();
+        let peer = BrokerPeer::new(child.process_handle(), child.pid()).context("the broker's process handle")?;
+        let client =
+            Arc::new(BrokerClient::new(miner_end, peer.clone()).context("broker client")?.with_artifact_fetch_timeout(artifact_fetch));
+        connector.warm_up();
+        let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let session = tokio::spawn({
+            let (connector, cut, runners, child) = (connector.clone(), cut.clone(), client.runners().clone(), child.clone());
+            let violated = client.violated();
+            async move {
+                let serve = connector.serve(connector_end, peer);
+                tokio::pin!(serve);
+                // A broker that broke the control protocol (review r3 W1) is cut off as one that
+                // broke the connector's.
+                let (end, violation) = tokio::select! {
+                    end = &mut serve => (Some(end), None),
+                    why = violated => (None, Some(why)),
+                };
+                let why = match (&end, violation) {
+                    (_, Some(v)) => Some(format!("it broke the control protocol: {v}")),
+                    (Some(SessionEnd::CutOff(why)), None) => Some(why.to_string()),
+                    // An honest broker closes its connector pipe only by exiting.
+                    (Some(SessionEnd::Closed), None) if still_running_windows(&child, BROKER_EXIT_GRACE).await => {
+                        Some(format!("it closed its connector pipe and was still running {BROKER_EXIT_GRACE:?} later"))
+                    }
+                    (Some(SessionEnd::Closed), None) | (None, None) => None,
+                };
+                if let Some(why) = &why {
+                    cut.store(true, Ordering::SeqCst);
+                    // The broker broke a protocol: treat it as compromised.
+                    let killed = child.kill();
+                    tracing::error!("PAGE: WITNESS-BROKER-CUT-OFF: the broker was killed ({why}; job kill: {killed:?})");
+                }
+                // The runners registered with this broker end with its session, and any registered
+                // later is killed at once.
+                let runners_killed = runners.close_and_kill();
+                if runners_killed > 0 {
+                    tracing::warn!(runners_killed, cut_off = why.is_some(), "the builder runners of the broker's session were killed with it");
+                }
+                match end {
+                    Some(end) => end,
+                    // The broker was killed: its connector session ends with it.
+                    None => tokio::time::timeout(BROKER_EXIT_GRACE, serve).await.unwrap_or(SessionEnd::Closed),
+                }
+            }
+        });
+        let refresher = Some(tokio::spawn(refresh_facts(client.clone(), facts_options, miner_deny)));
+        Ok(Self { child, log_stop: Some(log_stop), client, connector, session: Some(session), cut, refresher })
+    }
+}
+
+/// Windows: whether the broker is still running after `grace`.
+#[cfg(windows)]
+async fn still_running_windows(child: &Arc<zkminer_witness_winsandbox::SandboxedChild>, grace: Duration) -> bool {
+    let child = child.clone();
+    tokio::task::spawn_blocking(move || matches!(child.wait_timeout(grace), Ok(None))).await.unwrap_or(true)
+}
+
+/// Windows: every `key_file` the broker config at `config` names (`[[evm_rpc]]` and `[artifacts]`;
+/// a relative one from the config's directory, as the broker reads it), to grant to its
+/// AppContainer. The broker reads its keys itself; the miner never does.
+#[cfg(windows)]
+pub fn broker_key_files(config: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let text = std::fs::read_to_string(config).with_context(|| format!("reading {}", config.display()))?;
+    let v: toml::Value = toml::from_str(&text).with_context(|| format!("parsing {}", config.display()))?;
+    let base = config.parent().unwrap_or(Path::new("."));
+    let mut out = Vec::new();
+    let mut take = |t: &toml::Value| {
+        if let Some(k) = t.get("key_file").and_then(toml::Value::as_str) {
+            let p = Path::new(k);
+            out.push(if p.is_absolute() { p.to_path_buf() } else { base.join(p) });
+        }
+    };
+    if let Some(eps) = v.get("evm_rpc").and_then(toml::Value::as_array) {
+        eps.iter().for_each(&mut take);
+    }
+    if let Some(a) = v.get("artifacts") {
+        take(a);
+    }
+    Ok(out)
 }
 
 /// How long a broker whose connector session closed may take to exit before it counts as cut off
@@ -251,6 +478,7 @@ pub const BROKER_EXIT_GRACE: Duration = Duration::from_secs(5);
 
 /// Whether the cgroup at `dir` still holds a process after `grace` (`cgroup.events` `populated`;
 /// a process that exited no longer counts, reaped or not).
+#[cfg(unix)]
 async fn still_running(dir: &Path, grace: Duration) -> bool {
     let until = tokio::time::Instant::now() + grace;
     loop {
@@ -319,10 +547,19 @@ impl Drop for BrokerProcess {
         if let Some(s) = self.session.take() {
             s.abort();
         }
+        #[cfg(unix)]
         if let Some(cg) = self.cgroup.take() {
             let _ = cg.kill();
             let _ = self.child.wait();
             let _ = cg.remove();
+        }
+        #[cfg(windows)]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait_timeout(BROKER_EXIT_GRACE);
+            if let Some(stop) = self.log_stop.take() {
+                stop.stop();
+            }
         }
     }
 }
@@ -349,7 +586,7 @@ mod tests {
             &path,
             format!(
                 "chain_rpc_host = \"{chain_rpc_host}\"\nspool_dir = \"{}\"\n",
-                dir.join("spool").display()
+                zkminer_witness_broker::testkit::toml_path(&dir.join("spool"))
             ),
         )
         .unwrap();
@@ -418,7 +655,7 @@ mod tests {
         // A file without the key is refused too (it is required).
         std::fs::write(
             &config,
-            format!("spool_dir = \"{}\"\n", dir.path().join("spool").display()),
+            format!("spool_dir = \"{}\"\n", zkminer_witness_broker::testkit::toml_path(&dir.path().join("spool"))),
         )
         .unwrap();
         let e = match BrokerProcess::start(
@@ -433,5 +670,23 @@ mod tests {
             Err(e) => format!("{e:#}"),
         };
         assert!(e.contains("chain_rpc_host"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod bounded_lines_tests {
+    use super::*;
+
+    /// A broker writing megabytes without a newline costs the miner at most one line's bound.
+    #[test]
+    fn a_line_without_end_is_bounded() {
+        let mut input = vec![b'x'; 8 << 20];
+        input.extend_from_slice(b"\nshort\ntail");
+        let mut lines = Vec::new();
+        bounded_lines(&input[..], |l| lines.push(l.to_vec()));
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].len(), MAX_LOG_LINE);
+        assert_eq!(lines[1], b"short");
+        assert_eq!(lines[2], b"tail");
     }
 }
