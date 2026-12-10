@@ -16,7 +16,7 @@ path = "src/bin/check.rs"
 [dependencies]
 zkminer-witness = { path = "../zkminer-witness" }
 zkminer-witness-sandbox = { path = "../zkminer-witness-sandbox" }
-wasmtime = { version = "=48.0.8", default-features = false, features = ["runtime", "cranelift"] }
+wasmtime = { version = "=48.0.11", default-features = false, features = ["runtime", "cranelift"] }
 wasmparser = { version = "=0.254.2", default-features = false, features = ["std", "validate", "features"] }
 thiserror = { workspace = true }
 libc = "0.2"

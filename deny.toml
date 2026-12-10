@@ -21,15 +21,4 @@ ignore = [
     # `cfg(nightly)` from the compiler's channel), and every build here uses the stable toolchain
     # rust-toolchain.toml pins; the SP1 fork's own rust-toolchain.toml is stable too.
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.x AVX-512 backend: compiled in only by a nightly toolchain; the miner builds with stable." },
-    # wasmtime =48.0.8 (witness builder; fixed in 48.0.9, which the exact pin keeps out). Its engine
-    # (zkminer-witness-builder/src/engine.rs) turns off GC, threads and function references, the
-    # advisories' workaround, and the crate is built without WASI or the component model.
-    { id = "RUSTSEC-2026-0566", reason = "wasmtime-wasi: not compiled in." },
-    { id = "RUSTSEC-2026-0567", reason = "wasmtime without `threads`: the threads proposal is off in the engine config." },
-    { id = "RUSTSEC-2026-0568", reason = "wasmtime GC heap: wasm_gc is off in the engine config." },
-    { id = "RUSTSEC-2026-0569", reason = "wasmtime Caller::get_module_export: not called by the host functions." },
-    { id = "RUSTSEC-2026-0570", reason = "wasmtime without `gc`: GC types and function references are off in the engine config." },
-    { id = "RUSTSEC-2026-0571", reason = "wasmtime-wasi-http: not compiled in." },
-    { id = "RUSTSEC-2026-0572", reason = "wasmtime component-model streams: the component model is not compiled in." },
-    { id = "RUSTSEC-2026-0573", reason = "wasmtime GC heap reservation: wasm_gc is off in the engine config." },
 ]
