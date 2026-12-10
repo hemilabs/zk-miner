@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alloy::primitives::B256;
+use alloy::primitives::{Address, B256};
 use tokio::sync::mpsc;
 use zkminer_chain::client::ChainClient;
 use zkminer_config::ZkMinerConfig;
@@ -81,6 +81,10 @@ impl WitnessRuntime {
     }
 
     pub(crate) fn drives_lock(&self, _job_id: B256) -> bool {
+        false
+    }
+
+    pub(crate) fn keeps_room(&self, _caller: Address, _claim_predicate_jobs: bool) -> bool {
         false
     }
 
