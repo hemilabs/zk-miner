@@ -44,6 +44,12 @@ sides 20568 of 20568 runs were exact there, and an M5 Max measured no cost (254.
 R15e: "Compute function exceeds available stack space"; a selected one falls back to the default
 evalfast, which builds and is CPU-exact there). A 16 GB M2 then proved and verified the whole worker
 benchmark at po2 19 (~91K cycles/s) and po2 20 (~108K c/s). Other backends build what `8e5ba7c97` built.
+Then to `c4523d5fc` (hemilabs/risc0 branch `zkminer/keccak-identity`): `5ac79f1c9` plus the Keccak
+identity stage of the two Keccak STARK proof systems (`identity_keccak`, the "keccak-256" hash suite,
+`VerifierContext::keccak_identity()`; CPU only, every GPU build refuses that suite) and the
+`risc0-evm-model` crate (the Facts registry's seal codec and a Rust model of its verifier), which
+`crates/zkminer-cli` pins at the same rev. No HAL or kernel change: golden seals bit-identical on
+CUDA, HIP and Intel.
 
 **Rule (item KS1F): every macOS kit's risc0 contains `f402661b0`.** A kit was built from a branch
 whose pin was still `81ee699e3` and failed every proof on an M2. So `scripts/ci/assemble-macos.sh`
@@ -63,7 +69,7 @@ must carry an equivalent fix, and then the variable names its sha.
 
 | what | source | pin |
 |---|---|---|
-| 17 risc0 crates (`risc0-zkvm`, `-zkp`, `-sys`, `-build`, `-build-kernel`, `-groth16`, `-groth16-sys`, `-circuit-{rv32im,recursion,keccak}` and their `-sys`, `-core`, `-binfmt`, `-zkos-v1compat`, `-zkvm-platform`) | `https://github.com/hemilabs/risc0`, branch **`zkminer/metal-m2-fix`** (on `zkminer/intel-groth16-unroll` @ `8e5ba7c97`, with `zkminer/sycl-exception-safety` @ `59f957601` merged in; that with #44 merged in, then #46; on `zkminer/metal-3.1-v2-titanv` @ `bffe8d996`, on `zkminer/metal-3.1-v2` @ `81ee699e3`) | `rev = "5ac79f1c9b…"` (`Cargo.toml` `[patch.crates-io]`) |
+| 17 risc0 crates (`risc0-zkvm`, `-zkp`, `-sys`, `-build`, `-build-kernel`, `-groth16`, `-groth16-sys`, `-circuit-{rv32im,recursion,keccak}` and their `-sys`, `-core`, `-binfmt`, `-zkos-v1compat`, `-zkvm-platform`) | `https://github.com/hemilabs/risc0`, branch **`zkminer/keccak-identity`** (on `zkminer/metal-m2-fix` @ `5ac79f1c9`, on `zkminer/intel-groth16-unroll` @ `8e5ba7c97`, with `zkminer/sycl-exception-safety` @ `59f957601` merged in; that with #44 merged in, then #46; on `zkminer/metal-3.1-v2-titanv` @ `bffe8d996`, on `zkminer/metal-3.1-v2` @ `81ee699e3`) | `rev = "c4523d5fc9…"` (`Cargo.toml` `[patch.crates-io]`) |
 | `rzup` (risc0-build's toolchain lookup) | same rev, through risc0-build | (follows the rev) |
 | `risc0-circuit-recursion-zkrs`, `risc0-circuit-recursion-control-zkrs` | crates.io | `=4.1.0` (`Cargo.toml` `[patch."https://github.com/hemilabs/risc0"]`); `Cargo.lock` checksums `667665b4…6fb5d` and `bc7f8b26…f1667` |
 | sppark | `hemilabs/risc0-sppark` | rev `5f68eb3e…` (unchanged) |
