@@ -47,7 +47,6 @@ metal = [
     "risc0-zkvm/metal",
     "risc0-groth16/metal",
     "risc0-circuit-keccak/metal",
-    "dep:risc0-zkp",
     "risc0-zkp/metal",
     "dep:risc0-circuit-rv32im",
     "risc0-circuit-rv32im/metal",
@@ -86,8 +85,9 @@ risc0-groth16 = { version = "3.0" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 liblzma = { version = "0.4", features = ["parallel"] }
 tar = "0.4"
-# Metal only (feature `metal`): see the feature's comment.
-risc0-zkp = { version = "3.0", optional = true }
+# The Keccak STARK stage's CPU unit (`pq`): its query proof-of-work grinder. And Metal (feature
+# `metal`): see the feature's comment.
+risc0-zkp = { version = "3.0", features = ["prove"] }
 risc0-circuit-rv32im = { version = "4.0", optional = true }
 risc0-circuit-recursion = { version = "4.0", optional = true }
 risc0-groth16-sys = { version = "0.1", optional = true }

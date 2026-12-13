@@ -11,6 +11,7 @@ pub mod host_peaks;
 pub mod memory;
 pub mod metal_sizing;
 pub mod netwatch;
+pub mod pq_unit;
 pub mod registry;
 pub mod sp1_metal_adapt;
 pub mod sp1_metal_coexist;

@@ -2192,6 +2192,25 @@ pub fn worker_search_dirs(search_dirs: &[PathBuf]) -> Vec<PathBuf> {
     all_dirs
 }
 
+/// The binary of the Keccak STARK stage's CPU unit (`zkminer-prove-risc0-cpu`, a risc0 worker built
+/// without a GPU feature): `ZKMINER_RISC0_PQ_UNIT` when set (a path), else the first executable of
+/// that name in [`worker_search_dirs`], then `$PATH`. `None` when there is none: the host then
+/// claims no Keccak STARK job.
+pub fn pq_unit_binary(search_dirs: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os(PQ_UNIT_ENV).filter(|p| !p.is_empty()) {
+        let p = PathBuf::from(p);
+        return (p.is_file() && is_executable(&p)).then_some(p);
+    }
+    search_in_dirs(PQ_UNIT_BINARY, &worker_search_dirs(search_dirs))
+        .or_else(|| search_in_path(PQ_UNIT_BINARY))
+}
+
+/// The CPU unit's binary name (see [`pq_unit_binary`]).
+pub const PQ_UNIT_BINARY: &str = "zkminer-prove-risc0-cpu";
+
+/// An explicit path for the CPU unit's binary (see [`pq_unit_binary`]).
+pub const PQ_UNIT_ENV: &str = "ZKMINER_RISC0_PQ_UNIT";
+
 /// The file names a `backend` worker for `gpu_tag` cards is looked for under: the vendor's own,
 /// then the generic one.
 pub fn worker_file_names(backend: &str, gpu_tag: &str) -> Vec<String> {

@@ -55,6 +55,7 @@ impl ProvingEngine for Sp1Prover {
             seal: proof.bytes(),
             duration,
             cycles: 0,
+            succinct: None,
         })
     }
 }

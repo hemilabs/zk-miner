@@ -53,6 +53,7 @@ impl ProvingEngine for Risc0Prover {
             seal,
             duration,
             cycles,
+            succinct: None,
         })
     }
 }

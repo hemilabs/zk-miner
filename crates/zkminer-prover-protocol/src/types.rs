@@ -93,7 +93,62 @@ use serde::{Deserialize, Serialize};
 /// 19: `Prove` gained `measured`, appended last ([`MeasuredRun`]): what this host's measurement of
 /// the job found, from which an SP1 worker proves without executing the guest again. A v18 frame is
 /// one field short.
-pub const PROTOCOL_VERSION: u32 = 19;
+/// 20: the RISC Zero Keccak STARK final stage (plan risc0-full §7.2, App. E.1, simplified): `Prove`
+/// gained `output` ([`OutputKind`]), appended last, and `ProofResult` gained `succinct`, appended
+/// last (the Poseidon2 succinct receipt a Keccak output is re-proven from). New, appended after
+/// every earlier variant: the CPU unit's `PqParams` / `PqParamsResult` and `Rewrap` /
+/// `RewrapResult`. A v19 worker would prove a Groth16 receipt for a Keccak job and return no
+/// succinct receipt, so the handshake refuses it.
+pub const PROTOCOL_VERSION: u32 = 20;
+
+/// What a risc0 job proof must end in (`WorkerCommand::Prove::output`, protocol 20).
+///
+/// - `Groth16`: today's route, the Groth16 seal (`risczero.groth16.v1`).
+/// - `KeccakStark`: the Poseidon2 succinct receipt only (`ProofResult::succinct`); the CPU unit
+///   re-proves it with the Keccak identity stage (`risczero.keccak-stark.v1`). No Groth16 wrap.
+/// - `Hybrid`: both: the Groth16 seal from the same succinct receipt, and the succinct receipt
+///   (`risczero.groth16+keccak-stark.v1`).
+///
+/// Other backends ignore it and prove as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OutputKind {
+    #[default]
+    Groth16,
+    KeccakStark,
+    Hybrid,
+}
+
+impl OutputKind {
+    /// Whether the proof must return its succinct receipt.
+    pub fn wants_succinct(self) -> bool {
+        matches!(self, OutputKind::KeccakStark | OutputKind::Hybrid)
+    }
+
+    /// Whether the proof must end in a Groth16 seal.
+    pub fn wants_groth16(self) -> bool {
+        matches!(self, OutputKind::Groth16 | OutputKind::Hybrid)
+    }
+}
+
+/// The bytes the CPU unit and the host agree on before any Keccak stage proof (`PqParamsResult`):
+/// SHA-256 over this tag, then the parameters the caller passes (the Keccak identity stage's
+/// verifier-parameters digest, control ID, control root and seal length, as each side's linked
+/// risc0 computes them). A unit built against another risc0 answers another value and is refused.
+pub const PQ_PARAMS_TAG: &[u8] = b"zkminer.pq-params.v1";
+
+/// SHA-256 over [`PQ_PARAMS_TAG`] and `parts` in order, each prefixed with its length (big-endian
+/// u32): the `PqParamsResult` value. The unit and the host each call it with what their linked
+/// risc0 computes.
+pub fn pq_params_digest(parts: &[&[u8]]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(PQ_PARAMS_TAG);
+    for p in parts {
+        h.update((p.len() as u32).to_be_bytes());
+        h.update(p);
+    }
+    h.finalize().into()
+}
 
 /// The risc0-zkvm `major.minor` a risc0 worker must report (`HelloAck.sdk_version`, "risc0-zkvm
 /// X.Y.Z") for this host: the risc0 whose Groth16 verifier parameters give the host's seal selector.
@@ -285,6 +340,10 @@ pub enum WorkerCommand {
         /// Appended last, as bincode is positional.
         #[serde(default)]
         measured: Option<MeasuredRun>,
+        /// What the proof must end in (protocol 20): a Groth16 seal, the succinct receipt for the
+        /// Keccak STARK stage, or both. risc0 only; the other workers ignore it. Appended last.
+        #[serde(default)]
+        output: OutputKind,
     },
     /// EXECUTE the guest without proving, to measure its true cycle count.
     ///
@@ -329,6 +388,19 @@ pub enum WorkerCommand {
     /// Answered with `ProgramIdResult`, or `Error` (`InvalidInput` for an ELF the SDK refuses).
     /// Appended last, so every earlier variant keeps its bincode index.
     ProgramId { request_id: u64, elf: Vec<u8> },
+    /// The CPU unit only (protocol 20): the hash of its Keccak identity stage parameters
+    /// ([`PQ_PARAMS_TAG`]), answered with `PqParamsResult`. A GPU worker answers `Error`.
+    PqParams { request_id: u64 },
+    /// The CPU unit only (protocol 20): re-prove `succinct` (a bincode `SuccinctReceipt<ReceiptClaim>`
+    /// of the default control root, from a GPU worker's `ProofResult::succinct`) with the Keccak
+    /// identity stage, its query proof of work searched from nonce `pow_start`, verify the result
+    /// under the Keccak verifier context, and answer `RewrapResult`. A GPU worker refuses it (its
+    /// risc0 refuses the `"keccak-256"` suite).
+    Rewrap {
+        request_id: u64,
+        succinct: Vec<u8>,
+        pow_start: u64,
+    },
 }
 
 /// Responses sent from worker to host via stdout.
@@ -370,6 +442,11 @@ pub enum WorkerResponse {
         /// Proving duration in seconds (f64 to avoid Duration serialization issues).
         duration_secs: f64,
         cycles: u64,
+        /// For a risc0 `Prove` whose `output` wants it (protocol 20): the bincode
+        /// `SuccinctReceipt<ReceiptClaim>` the proof went through, verified by the worker. `seal` is
+        /// then empty for `OutputKind::KeccakStark`. `None` on every other proof. Appended last.
+        #[serde(default)]
+        succinct: Option<Vec<u8>>,
     },
     /// Result of an `Execute`: the guest's true cycle count, with no proof produced.
     ExecuteResult {
@@ -518,6 +595,24 @@ pub enum WorkerResponse {
     ProveStage {
         request_id: u64,
         report: StageReport,
+    },
+    /// Answer to `PqParams` (protocol 20): SHA-256 over [`PQ_PARAMS_TAG`] and the unit's Keccak
+    /// identity stage parameters. Appended last.
+    PqParamsResult {
+        request_id: u64,
+        pq_params: [u8; 32],
+    },
+    /// Answer to `Rewrap` (protocol 20): the bincode Keccak identity stage receipt
+    /// (`SuccinctReceipt<ReceiptClaim>`, hash function `"keccak-256"`), which the unit verified
+    /// under the Keccak verifier context. The host deserializes and verifies it again; it never
+    /// trusts the unit's word. Appended last.
+    RewrapResult {
+        request_id: u64,
+        stark_receipt: Vec<u8>,
+        /// The stage's wall-clock seconds, the grind included.
+        stage_secs: f64,
+        /// Seconds of that spent searching the 32-bit query proof of work.
+        grind_secs: f64,
     },
 }
 
@@ -4034,6 +4129,7 @@ mod tests {
             program_id: Some([7u8; 32]),
             witness: None,
             measured: None,
+            output: Default::default(),
         };
         let bytes = bincode::serialize(&cmd).unwrap();
         let decoded: WorkerCommand = bincode::deserialize(&bytes).unwrap();
@@ -4046,6 +4142,7 @@ mod tests {
                 program_id,
                 witness,
                 measured: _,
+                output: _,
             } => {
                 assert_eq!(request_id, 42);
                 assert_eq!(elf, vec![1, 2, 3]);
@@ -4118,6 +4215,7 @@ mod tests {
             seal: vec![0xCD],
             duration_secs: 12.5,
             cycles: 1_000_000,
+            succinct: None,
         };
         let bytes = bincode::serialize(&resp).unwrap();
         let decoded: WorkerResponse = bincode::deserialize(&bytes).unwrap();

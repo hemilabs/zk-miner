@@ -3834,6 +3834,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 program_id,
                 witness,
                 measured,
+                output: _, // risc0's alone
             } => {
                 tracing::info!("Proving request {request_id} ({} bytes ELF)", elf.len());
                 // Witness-construction jobs are risc0-only (plan §5.3): proving the empty inline
@@ -3949,6 +3950,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                             seal,
                             duration_secs,
                             cycles,
+                            succinct: None,
                         };
                         write_message(&mut stdout, &resp)?;
                     }
@@ -4257,6 +4259,16 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                         message: "SP1 setup panicked on this ELF (malformed or hostile program)"
                             .to_string(),
                     },
+                };
+                write_message(&mut stdout, &resp)?;
+            }
+
+            // The RISC Zero Keccak STARK stage's CPU unit commands (protocol 20): not an SP1 worker's.
+            WorkerCommand::PqParams { request_id } | WorkerCommand::Rewrap { request_id, .. } => {
+                let resp = WorkerResponse::Error {
+                    request_id,
+                    kind: ErrorKind::InvalidInput,
+                    message: "an SP1 worker does not run the RISC Zero Keccak stage".to_string(),
                 };
                 write_message(&mut stdout, &resp)?;
             }

@@ -349,6 +349,7 @@ impl Worker {
             program_id,
             witness: None,
             measured: None,
+            output: Default::default(),
         });
         self.answer()
     }
@@ -638,6 +639,7 @@ fn an_undelivered_answer_does_not_panic(elf: &[u8]) -> Result<(), String> {
         program_id: None,
         witness: None,
         measured: None,
+        output: Default::default(),
     });
     // The miner gone: this worker's next write fails, and `?` leaves its loop.
     drop(worker.stdout.take());

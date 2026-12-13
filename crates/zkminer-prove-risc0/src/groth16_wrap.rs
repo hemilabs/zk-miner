@@ -263,6 +263,14 @@ pub fn prove_session(session: &risc0_zkvm::Session) -> Result<risc0_zkvm::ProveI
     Ok(info)
 }
 
+/// A succinct (Poseidon2) proof of an executed `session`, with no Groth16 wrap: what the Keccak
+/// STARK stage re-proves (`pq`). The same proof `prove_session` makes before its wrap.
+pub fn prove_session_succinct(session: &risc0_zkvm::Session) -> Result<risc0_zkvm::ProveInfo> {
+    let opts = risc0_zkvm::ProverOpts::succinct().with_dev_mode(false);
+    let ctx = risc0_zkvm::VerifierContext::default().with_dev_mode(opts.dev_mode());
+    risc0_zkvm::get_prover_server(&opts)?.prove_session(&ctx, session)
+}
+
 /// `succinct` compressed to Groth16, as [`prove`].
 pub fn compress(
     prover: &risc0_zkvm::LocalProver,

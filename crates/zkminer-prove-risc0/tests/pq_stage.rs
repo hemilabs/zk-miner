@@ -1,0 +1,325 @@
+//! The Keccak STARK stage through the workers (protocol 20; plan risc0-full §3.3, §7.2-§7.3):
+//!
+//! - `the_cpu_unit_rewraps_a_succinct_receipt`: the CPU worker (this crate built with `cpu`) answers
+//!   `PqParams` with the host's value and `Rewrap`s a Poseidon2 succinct receipt into a Keccak
+//!   identity receipt that verifies under `VerifierContext::keccak_identity()` with the same claim
+//!   and a 90,584-byte seal; bytes that are not a receipt are refused as `InvalidInput`. CPU only:
+//!   the 32-bit query proof of work is ground on this host's cores (≈45 s on 16, ≈85 s on 8).
+//! - `a_gpu_worker_returns_the_succinct_receipt`: the GPU worker named by `ZKMINER_GPU_WORKER`
+//!   proves the fibonacci guest with `output: KeccakStark` (no seal, the succinct receipt) and
+//!   `output: Hybrid` (a 256-byte Groth16 seal and the succinct receipt), and refuses `Rewrap`;
+//!   the CPU unit then re-proves the GPU's succinct receipt.
+//!
+//! ```text
+//! cargo build --release -p zkminer-prove-risc0 --features cpu --bin zkminer-prove-risc0-cpu
+//! ZKMINER_PQ_INNER_RECEIPT=<a bincode SuccinctReceipt<ReceiptClaim>> \
+//!   cargo test --release -p zkminer-prove-risc0 --features cpu --test pq_stage -- --ignored \
+//!   --nocapture --test-threads=1 the_cpu_unit
+//! CUDA_DEVICE_ORDER=PCI_BUS_ID ZKMINER_GPU_WORKER=target/release/zkminer-prove-risc0-cuda \
+//!   cargo test --release -p zkminer-prove-risc0 --features cpu --test pq_stage -- --ignored \
+//!   --nocapture --test-threads=1 a_gpu_worker
+//! ```
+//!
+//! Without `ZKMINER_PQ_INNER_RECEIPT` the test reads the risc0 fork's checked-in test receipt (the
+//! loop guest's, `identity-keccak-inner.bin`) under a checkout named by `ZKMINER_PQ_RISC0_SRC`; the
+//! CPU test is skipped when neither is set.
+#![cfg(all(feature = "cpu", target_os = "linux"))]
+
+use std::io::{BufReader, Read};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use risc0_zkvm::sha::Digestible;
+use risc0_zkvm::{
+    ReceiptClaim, SuccinctReceipt, SuccinctReceiptVerifierParameters, VerifierContext,
+};
+use zkminer_prover_protocol::{
+    read_message, write_message, ErrorKind, OutputKind, WorkerCommand, WorkerResponse,
+    PROTOCOL_VERSION,
+};
+
+const SEAL_BYTES: usize = 90_584;
+
+struct Worker {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    log: Arc<Mutex<String>>,
+}
+
+impl Worker {
+    fn spawn(path: &str, home: &std::path::Path) -> Self {
+        let mut child = Command::new(path)
+            .env("HOME", home)
+            .env(
+                "RUST_LOG",
+                std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {path}: {e}"));
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut stderr = child.stderr.take().unwrap();
+        let log = Arc::new(Mutex::new(String::new()));
+        let sink = log.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                eprint!("{text}");
+                sink.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_str(&text);
+            }
+        });
+        let mut w = Worker {
+            child,
+            stdin,
+            stdout,
+            log,
+        };
+        match w.answer(&WorkerCommand::Hello {
+            protocol_version: PROTOCOL_VERSION,
+        }) {
+            WorkerResponse::HelloAck {
+                protocol_version, ..
+            } => assert_eq!(protocol_version, PROTOCOL_VERSION),
+            other => panic!("{other:?}"),
+        }
+        w
+    }
+
+    fn log(&self) -> String {
+        self.log.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn answer(&mut self, cmd: &WorkerCommand) -> WorkerResponse {
+        write_message(&mut self.stdin, cmd).unwrap();
+        loop {
+            let r: WorkerResponse = read_message(&mut self.stdout)
+                .unwrap_or_else(|e| panic!("{e}; log:\n{}", self.log()));
+            match r {
+                WorkerResponse::Progress { .. }
+                | WorkerResponse::SetupProgress { .. }
+                | WorkerResponse::ProveStage { .. } => {}
+                other => return other,
+            }
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The host's `PqParamsResult` value, recomputed (zkminer-cli `pq::host_pq_params`).
+fn host_pq_params() -> [u8; 32] {
+    let params = SuccinctReceiptVerifierParameters::keccak_identity();
+    zkminer_prover_protocol::pq_params_digest(&[
+        b"keccak-256",
+        params.digest().as_bytes(),
+        params.control_root.as_bytes(),
+        &(SEAL_BYTES as u32).to_be_bytes(),
+    ])
+}
+
+fn inner_receipt_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("ZKMINER_PQ_INNER_RECEIPT") {
+        return Some(PathBuf::from(p));
+    }
+    let src = std::env::var("ZKMINER_PQ_RISC0_SRC").ok()?;
+    let p =
+        PathBuf::from(src).join("risc0/zkvm/src/host/recursion/testdata/identity-keccak-inner.bin");
+    p.is_file().then_some(p)
+}
+
+/// `Rewrap` `succinct` on the CPU unit and check the answer as the host does.
+fn rewrap_and_check(unit: &mut Worker, request_id: u64, succinct: &[u8]) -> f64 {
+    let inner: SuccinctReceipt<ReceiptClaim> = bincode::deserialize(succinct).unwrap();
+    let started = Instant::now();
+    match unit.answer(&WorkerCommand::Rewrap {
+        request_id,
+        succinct: succinct.to_vec(),
+        pow_start: 0,
+    }) {
+        WorkerResponse::RewrapResult {
+            request_id: id,
+            stark_receipt,
+            stage_secs,
+            grind_secs,
+        } => {
+            assert_eq!(id, request_id);
+            let r: SuccinctReceipt<ReceiptClaim> = bincode::deserialize(&stark_receipt).unwrap();
+            assert_eq!(r.hashfn, "keccak-256");
+            assert_eq!(r.seal.len() * 4, SEAL_BYTES);
+            r.verify_integrity_with_context(&VerifierContext::keccak_identity())
+                .expect("verifies under the Keccak verifier context");
+            assert!(
+                r.verify_integrity_with_context(&VerifierContext::default())
+                    .is_err(),
+                "the default context rejects a Keccak receipt"
+            );
+            assert_eq!(r.claim.digest(), inner.claim.digest(), "the same claim");
+            eprintln!(
+                "REWRAP {stage_secs:.1}s (grind {grind_secs:.1}s), {:.1}s with the round trip, \
+                 {} byte receipt",
+                started.elapsed().as_secs_f64(),
+                stark_receipt.len()
+            );
+            stage_secs
+        }
+        other => panic!("{other:?}\n{}", unit.log()),
+    }
+}
+
+#[test]
+#[ignore = "CPU heavy: a 2^32 proof-of-work search on this host's cores"]
+fn the_cpu_unit_rewraps_a_succinct_receipt() {
+    let Some(path) = inner_receipt_path() else {
+        eprintln!("no inner receipt (set ZKMINER_PQ_INNER_RECEIPT): skipped");
+        return;
+    };
+    let succinct = std::fs::read(&path).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut unit = Worker::spawn(env!("CARGO_BIN_EXE_zkminer-prove-risc0-cpu"), home.path());
+    match unit.answer(&WorkerCommand::PqParams { request_id: 1 }) {
+        WorkerResponse::PqParamsResult {
+            request_id,
+            pq_params,
+        } => {
+            assert_eq!(request_id, 1);
+            assert_eq!(
+                pq_params,
+                host_pq_params(),
+                "the unit's parameters are the host's"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    // Not a receipt: refused as the input's fault, and the unit serves on.
+    match unit.answer(&WorkerCommand::Rewrap {
+        request_id: 2,
+        succinct: vec![1, 2, 3],
+        pow_start: 0,
+    }) {
+        WorkerResponse::Error { kind, message, .. } => {
+            assert!(
+                matches!(kind, ErrorKind::InvalidInput),
+                "{kind:?}: {message}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    rewrap_and_check(&mut unit, 3, &succinct);
+    // Confined at its first Rewrap, as a worker is at its first guest command.
+    let log = unit.log();
+    assert!(log.contains("onfine") || log.contains("Landlock"), "{log}");
+}
+
+#[test]
+#[ignore = "needs a GPU worker (ZKMINER_GPU_WORKER) and its card, and a 2^32 CPU grind"]
+fn a_gpu_worker_returns_the_succinct_receipt() {
+    let worker_path = std::env::var("ZKMINER_GPU_WORKER").expect("ZKMINER_GPU_WORKER");
+    let home = tempfile::tempdir().unwrap();
+    let elf_path = home.path().join("fibonacci.elf");
+    let out = Command::new(&worker_path)
+        .args(["--export-guest", "fibonacci"])
+        .arg(&elf_path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let hex = String::from_utf8(out.stdout).unwrap();
+    let hex = hex.trim().trim_start_matches("0x");
+    let image_id: [u8; 32] = (0..64)
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect::<Vec<u8>>()
+        .try_into()
+        .unwrap();
+    let elf = std::fs::read(&elf_path).unwrap();
+    let mut gpu = Worker::spawn(&worker_path, home.path());
+    match gpu.answer(&WorkerCommand::Warmup { request_id: 1 }) {
+        WorkerResponse::WarmupDone { .. } => {}
+        other => panic!("{other:?}\n{}", gpu.log()),
+    }
+    // A GPU build does not run the Keccak stage.
+    match gpu.answer(&WorkerCommand::PqParams { request_id: 2 }) {
+        WorkerResponse::Error { .. } => {}
+        other => panic!("{other:?}"),
+    }
+    let input = 1000u32.to_le_bytes().to_vec();
+    let mut succincts = Vec::new();
+    for (id, output) in [(3u64, OutputKind::KeccakStark), (4, OutputKind::Hybrid)] {
+        let started = Instant::now();
+        match gpu.answer(&WorkerCommand::Prove {
+            request_id: id,
+            elf: elf.clone(),
+            input_data: input.clone(),
+            po2: Some(20),
+            program_id: Some(image_id),
+            witness: None,
+            measured: None,
+            output,
+        }) {
+            WorkerResponse::ProofResult {
+                journal,
+                seal,
+                succinct,
+                duration_secs,
+                ..
+            } => {
+                let succinct = succinct.expect("the succinct receipt");
+                let r: SuccinctReceipt<ReceiptClaim> = bincode::deserialize(&succinct).unwrap();
+                r.verify_integrity_with_context(&VerifierContext::default())
+                    .expect("a Poseidon2 succinct receipt of the default context");
+                let want = ReceiptClaim::ok(risc0_zkvm::sha::Digest::from_bytes(image_id), journal);
+                assert_eq!(r.claim.digest(), want.digest(), "the job's claim");
+                match output {
+                    OutputKind::KeccakStark => assert!(seal.is_empty(), "no Groth16 wrap"),
+                    _ => assert_eq!(seal.len(), 256, "a Groth16 seal"),
+                }
+                eprintln!(
+                    "PROOF {output:?} {duration_secs:.1}s ({:.1}s with the round trip): seal {} B, \
+                     succinct {} B",
+                    started.elapsed().as_secs_f64(),
+                    seal.len(),
+                    succinct.len()
+                );
+                succincts.push(succinct);
+            }
+            other => panic!("{other:?}\n{}", gpu.log()),
+        }
+    }
+    match gpu.answer(&WorkerCommand::Rewrap {
+        request_id: 5,
+        succinct: succincts[0].clone(),
+        pow_start: 0,
+    }) {
+        WorkerResponse::Error { message, .. } => {
+            assert!(message.contains("GPU build"), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+    drop(gpu);
+    let unit_home = tempfile::tempdir().unwrap();
+    let mut unit = Worker::spawn(
+        env!("CARGO_BIN_EXE_zkminer-prove-risc0-cpu"),
+        unit_home.path(),
+    );
+    rewrap_and_check(&mut unit, 6, &succincts[0]);
+}
