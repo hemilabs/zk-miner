@@ -1363,32 +1363,43 @@ async fn reverify_keccak_stark(
         }
         out.push((ps, r));
     }
-    let any = !PQ_ROUTES
+    check_pq_unit().await;
+    out
+}
+
+/// When a Keccak STARK id is verified, check the CPU unit (starting it if it is not live) and
+/// record whether it answers this build's parameters ([`PQ_UNIT_READY`]). Nothing before the worker
+/// pool exists (the startup check runs again once it does).
+async fn check_pq_unit() {
+    if PQ_ROUTES
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .is_empty();
-    if any {
-        if let Some(pool) = zkminer_prover::engine::worker_pool() {
-            let expected = pq::host_pq_params();
-            let ready = tokio::task::spawn_blocking(move || pool.pq_unit().ensure_ready(expected))
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))
-                .and_then(|r| r);
-            let was = PQ_UNIT_READY.swap(ready.is_ok(), std::sync::atomic::Ordering::SeqCst);
-            match ready {
-                Ok(()) if !was => tracing::info!(
-                    "Keccak STARK: the CPU unit answers this build's parameters — hash ids can be \
-                     claimed"
-                ),
-                Err(e) => tracing::error!(
-                    "PAGE: Keccak STARK: the CPU unit is not ready ({e:#}) — NOT claiming \
-                     risczero.keccak-stark.v1 or risczero.groth16+keccak-stark.v1 jobs"
-                ),
-                _ => {}
-            }
-        }
+        .is_empty()
+    {
+        return;
     }
-    out
+    let Some(pool) = zkminer_prover::engine::worker_pool() else {
+        return;
+    };
+    if watch_only() {
+        return;
+    }
+    let expected = pq::host_pq_params();
+    let ready = tokio::task::spawn_blocking(move || pool.pq_unit().ensure_ready(expected))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))
+        .and_then(|r| r);
+    let was = PQ_UNIT_READY.swap(ready.is_ok(), std::sync::atomic::Ordering::SeqCst);
+    match ready {
+        Ok(()) if !was => tracing::info!(
+            "Keccak STARK: the CPU unit answers this build's parameters — hash ids can be claimed"
+        ),
+        Err(e) => tracing::error!(
+            "PAGE: Keccak STARK: the CPU unit is not ready ({e:#}) — NOT claiming \
+             risczero.keccak-stark.v1 or risczero.groth16+keccak-stark.v1 jobs"
+        ),
+        _ => {}
+    }
 }
 
 /// The first 4 bytes of every SP1 circuit v6.1.0 Groth16 seal (`VERIFIER_HASH()[0:4]`), which the SP1
@@ -4561,6 +4572,9 @@ pub async fn run(
         }
     }
     init_worker_pool(pool);
+    // The Keccak STARK CPU unit, now that the pool that holds it exists (its ids' adapters were
+    // checked above).
+    check_pq_unit().await;
     // SP1's one-time setup, in the background: SP1 jobs are not claimed until it is done (see the
     // pre-claim gate), and everything else proceeds meanwhile. Not when watching: it proves on the
     // GPU, and a watch-only run proves nothing.
@@ -8931,8 +8945,14 @@ async fn miner_brain(
         }
 
         // The Keccak STARK ids on the same cadence (their own verdicts, never gating Groth16's).
+        let pq_unit_due = !PQ_UNIT_READY.load(std::sync::atomic::Ordering::SeqCst)
+            && !PQ_ROUTES
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty();
         if !SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst)
-            && last_pq_reverify_at.elapsed() >= PROOF_SYSTEM_RECHECK
+            && (last_pq_reverify_at.elapsed() >= PROOF_SYSTEM_RECHECK
+                || (pq_unit_due && last_pq_reverify_at.elapsed() >= RECOVERY_REQUEST_FLOOR))
         {
             last_pq_reverify_at = std::time::Instant::now();
             for (ps, r) in reverify_keccak_stark(&client).await {

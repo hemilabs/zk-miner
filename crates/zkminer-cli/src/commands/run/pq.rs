@@ -257,6 +257,26 @@ pub(super) async fn keccak_stark_stage(
 ) -> Result<(Vec<u8>, StageReport)> {
     let mut report = StageReport::default();
     let claim = claim_digest(image_id, journal);
+    let proof_bytes = match ps {
+        ProofSystem::Risc0KeccakStark => route
+            .selector
+            .context("the single-leg adapter's selector was not verified")?
+            .to_vec(),
+        ProofSystem::Risc0Hybrid => groth16_seal.to_vec(),
+        _ => bail!("{} is not a Keccak STARK id", ps.label()),
+    };
+    // A fact for this claim already exists (another job of the same statement, ours or anyone's):
+    // the adapter accepts it as it stands, so no stage and no session.
+    let existing = zkminer_chain::pq_session::verified_at(client, route.facts, claim, None).await?;
+    if existing != 0 {
+        tracing::info!(
+            "{}: Facts already holds the fact for claim {claim} (block {existing}): no Keccak stage \
+             or session needed",
+            short(job_id)
+        );
+        report.fact_block = existing;
+        return Ok((proof_bytes, report));
+    }
     let table = code_table(client, route.facts).await?;
     let expected = host_pq_params();
     let dir = job_dir(job_id);
@@ -427,14 +447,6 @@ pub(super) async fn keccak_stark_stage(
         checked.claim
     );
 
-    let proof_bytes = match ps {
-        ProofSystem::Risc0KeccakStark => route
-            .selector
-            .context("the single-leg adapter's selector was not verified")?
-            .to_vec(),
-        ProofSystem::Risc0Hybrid => groth16_seal.to_vec(),
-        _ => bail!("{} is not a Keccak STARK id", ps.label()),
-    };
     Ok((proof_bytes, report))
 }
 
