@@ -6529,6 +6529,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "risc0-evm-model"
+version = "0.1.0"
+source = "git+https://github.com/hemilabs/risc0?rev=c4523d5fc90268250972a5808406d9f50d42763f#c4523d5fc90268250972a5808406d9f50d42763f"
+dependencies = [
+ "anyhow",
+ "hex",
+ "rayon",
+ "risc0-zkp",
+ "serde_json",
+]
+
+[[package]]
 name = "risc0-groth16"
 version = "3.0.6"
 source = "git+https://github.com/hemilabs/risc0?rev=c4523d5fc90268250972a5808406d9f50d42763f#c4523d5fc90268250972a5808406d9f50d42763f"
@@ -10602,6 +10614,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.18",
  "tokio",
  "tower 0.4.13",
@@ -10622,6 +10635,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-signer-local",
  "anyhow",
+ "bincode",
  "chrono",
  "clap",
  "ctr",
@@ -10633,6 +10647,7 @@ dependencies = [
  "pbkdf2",
  "rand 0.8.6",
  "risc0-binfmt",
+ "risc0-evm-model",
  "risc0-zkvm",
  "scrypt",
  "serde",

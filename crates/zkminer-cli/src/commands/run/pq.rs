@@ -1,0 +1,537 @@
+//! The RISC Zero Keccak STARK route's host side (plan risc0-full §7.1, §7.3, §7.4; simplified for
+//! a testnet). Two proof-system ids:
+//!
+//! - `risczero.keccak-stark.v1` (single leg): the GPU worker proves to the Poseidon2 succinct
+//!   receipt (no Groth16 wrap), the CPU unit re-proves it with the Keccak identity stage, the host
+//!   verifies that receipt, encodes its seal for the Facts registry and uploads the session; the
+//!   fulfil then carries the adapter's 4-byte selector.
+//! - `risczero.groth16+keccak-stark.v1` (hybrid): the same, and the GPU worker also wraps that
+//!   succinct receipt to Groth16; the fulfil carries today's 260-byte seal.
+//!
+//! The host trusts no worker for any of it: it deserializes the unit's receipt, requires the
+//! Keccak hash function, its own claim digest (from the job's image id and the proof's journal)
+//! and verification under `VerifierContext::keccak_identity()`, then encodes (the codec refuses a
+//! seal whose pinned fields differ, and checks `decode(encode(s)) == s`), runs the encoded session
+//! through the Solidity verifier's Rust model, and only then sends anything.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use alloy::primitives::{Address, B256};
+use anyhow::{bail, ensure, Context, Result};
+use risc0_evm_model::codec;
+use risc0_evm_model::facts::{Opts, Verdict};
+use risc0_evm_model::table::CodeTable;
+use risc0_zkvm::sha::Digestible;
+use zkminer_chain::auction::ProofSystem;
+use zkminer_chain::client::ChainClient;
+use zkminer_chain::deployment::KeccakStarkRoute;
+use zkminer_prover_protocol::OutputKind;
+
+/// Bytes of a Keccak identity stage seal.
+pub(super) const SEAL_BYTES: usize = 90_584;
+
+/// The most time a `Rewrap` gets: the stage (≈4–8 s) and a CPU grind of 2^32 hashes (mean ≈45 s on
+/// 16 cores, p99 ≈206 s; ≈83 s / 380 s on 8), with room.
+pub(super) const REWRAP_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The uploader's balance floor and top-up (wei). A session costs ≈6.4M gas, under 13M gas of
+/// limits: at 743111's 0.1-gwei tip and ≈250-wei base fee, ≈0.0013 ETH reserved per transaction
+/// set; the floor covers two sessions' limits.
+const UPLOADER_MIN_WEI: u128 = 3_000_000_000_000_000; // 0.003 ETH
+const UPLOADER_TOP_UP_WEI: u128 = 10_000_000_000_000_000; // 0.01 ETH
+
+/// The worker output a proof system's job proof must end in.
+pub(super) fn output_kind(proof_system_id: B256) -> OutputKind {
+    match ProofSystem::from_id(proof_system_id) {
+        Some(ProofSystem::Risc0KeccakStark) => OutputKind::KeccakStark,
+        Some(ProofSystem::Risc0Hybrid) => OutputKind::Hybrid,
+        _ => OutputKind::Groth16,
+    }
+}
+
+/// The host's `PqParamsResult` value: its own risc0's Keccak identity stage parameters, as the CPU
+/// unit computes them (`zkminer-prove-risc0`'s `pq::pq_params`).
+pub(super) fn host_pq_params() -> [u8; 32] {
+    let params = risc0_zkvm::SuccinctReceiptVerifierParameters::keccak_identity();
+    let digest = params.digest();
+    zkminer_prover_protocol::pq_params_digest(&[
+        b"keccak-256",
+        digest.as_bytes(),
+        params.control_root.as_bytes(),
+        &(SEAL_BYTES as u32).to_be_bytes(),
+    ])
+}
+
+/// The claim digest a fact is written for: `ReceiptClaim::ok(imageId, sha256(journal))`, the digest
+/// the adapters look up (and the Groth16 verifier checks).
+pub(super) fn claim_digest(image_id: B256, journal: &[u8]) -> B256 {
+    let claim = risc0_zkvm::ReceiptClaim::ok(
+        risc0_zkvm::sha::Digest::from_bytes(image_id.0),
+        journal.to_vec(),
+    );
+    B256::from_slice(claim.digest().as_bytes())
+}
+
+/// A receipt the host checked: the seal's words and the claim it proves.
+pub(super) struct HostChecked {
+    pub words: Vec<u32>,
+    pub claim: B256,
+    /// The query proof-of-work nonce, `hi << 32 | lo` (a re-grind starts past its high word).
+    pub query_nonce: u64,
+}
+
+/// The host check (§7.3): the unit's `stark_receipt` must deserialize, use `"keccak-256"`, prove
+/// `claim` (the host's own digest) and verify under `VerifierContext::keccak_identity()`, with a
+/// seal of exactly [`SEAL_BYTES`].
+pub(super) fn host_check(stark_receipt: &[u8], claim: B256) -> Result<HostChecked> {
+    let receipt: risc0_zkvm::SuccinctReceipt<risc0_zkvm::ReceiptClaim> =
+        bincode::deserialize(stark_receipt).context("the CPU unit's receipt does not decode")?;
+    ensure!(
+        receipt.hashfn == "keccak-256",
+        "the CPU unit's receipt uses hash function {:?}, not keccak-256",
+        receipt.hashfn
+    );
+    ensure!(
+        receipt.seal.len() * 4 == SEAL_BYTES,
+        "the CPU unit's seal has {} bytes, not {SEAL_BYTES}",
+        receipt.seal.len() * 4
+    );
+    let got = B256::from_slice(receipt.claim.digest().as_bytes());
+    ensure!(
+        got == claim,
+        "the CPU unit's receipt proves claim {got}, not this job's {claim}"
+    );
+    receipt
+        .verify_integrity_with_context(&risc0_zkvm::VerifierContext::keccak_identity())
+        .context("the CPU unit's receipt does not verify under the Keccak verifier context")?;
+    let words = receipt.seal.clone();
+    let s = risc0_evm_model::seal::Seal::parse(&words).context("the seal does not parse")?;
+    let query_nonce = (u64::from(s.nonce_q[0]) << 32) | u64::from(s.nonce_q[1]);
+    Ok(HostChecked {
+        words,
+        claim,
+        query_nonce,
+    })
+}
+
+/// A seal encoded for the Facts registry and checked locally.
+pub(super) struct Encoded {
+    pub fixed: Vec<u8>,
+    pub chunks: Vec<(u64, Vec<u8>)>,
+    pub positions: [u32; 17],
+    /// The plan's name: "unbound" (8 + 8, then the withheld query 16) or "bound" (9 + 8).
+    pub plan: &'static str,
+}
+
+/// Why a seal cannot go out under an unbound plan: its withheld query's position repeats one of
+/// queries 0..15, so its opening is already published (App. E.2 *Final chunk*). Re-grind past it.
+#[derive(Debug)]
+pub(super) struct WithheldPositionRepeats;
+
+impl std::fmt::Display for WithheldPositionRepeats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the withheld query's position repeats an earlier query's")
+    }
+}
+
+impl std::error::Error for WithheldPositionRepeats {}
+
+/// Encode `words` (the codec refuses differing pinned fields and requires `decode(encode(s)) == s`)
+/// and run the session through the Solidity verifier's model, which must accept for `claim`.
+/// `bound`: a bound or NONE-binding job (nothing withheld).
+pub(super) fn encode_and_model(
+    words: &[u32],
+    table: &CodeTable,
+    claim: B256,
+    bound: bool,
+) -> Result<Encoded> {
+    let plan = if bound { "bound" } else { "unbound" };
+    let sess = codec::encode_session(words, table, plan).context("encoding the seal")?;
+    if !bound && sess.positions[..16].contains(&sess.positions[16]) {
+        return Err(WithheldPositionRepeats.into());
+    }
+    let back = codec::decode_session(&sess.fixed, &sess.chunks, table)
+        .context("the encoding does not decode")?;
+    ensure!(
+        back.to_words() == words,
+        "decode(encode(seal)) differs from the seal"
+    );
+    let (verdict, _) = risc0_evm_model::verify_session(&sess, table, Opts::default());
+    match verdict {
+        Verdict::Accept { claim: c } if B256::from(c) == claim => {}
+        Verdict::Accept { claim: c } => bail!(
+            "the verifier model accepts the session for claim {}, not {claim}",
+            B256::from(c)
+        ),
+        other => bail!("the verifier model rejects the session: {other:?}"),
+    }
+    Ok(Encoded {
+        fixed: sess.fixed,
+        chunks: sess.chunks,
+        positions: sess.positions,
+        plan,
+    })
+}
+
+/// The Facts registry's code table, read from the chain once per Facts address (and cached on
+/// disk), verified to hash to the Keccak identity program's control ID.
+pub(super) async fn code_table(client: &ChainClient, facts: Address) -> Result<Arc<CodeTable>> {
+    static TABLES: OnceLock<Mutex<Vec<(Address, Arc<CodeTable>)>>> = OnceLock::new();
+    let tables = TABLES.get_or_init(|| Mutex::new(Vec::new()));
+    if let Some((_, t)) = tables
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find(|(a, _)| *a == facts)
+    {
+        return Ok(t.clone());
+    }
+    let cache = dirs::home_dir().map(|h| {
+        h.join(".zkminer")
+            .join("pq")
+            .join(format!("code-level16-{facts:x}.bin"))
+    });
+    let bytes = zkminer_chain::pq_session::read_code_table(client, facts, cache.as_deref()).await?;
+    let table = match CodeTable::from_level16(&bytes) {
+        Ok(t) => t,
+        Err(e) => {
+            // A bad cache is re-read from the chain once.
+            if let Some(c) = &cache {
+                let _ = std::fs::remove_file(c);
+            }
+            let bytes = zkminer_chain::pq_session::read_code_table(client, facts, None).await?;
+            CodeTable::from_level16(&bytes).with_context(|| {
+                format!("Facts {facts}'s code table does not hash to the control ID ({e:#})")
+            })?
+        }
+    };
+    let t = Arc::new(table);
+    tables
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push((facts, t.clone()));
+    Ok(t)
+}
+
+/// Where a job's seal, its encoding and the signed session transactions are kept.
+pub(super) fn job_dir(job_id: B256) -> Option<PathBuf> {
+    dirs::home_dir().map(|h| {
+        h.join(".zkminer")
+            .join("pq-seals")
+            .join(format!("{job_id:x}"))
+    })
+}
+
+/// Timings and evidence of one job's Keccak STARK stage, for the log.
+#[derive(Debug, Default, Clone)]
+pub(super) struct StageReport {
+    pub rewrap_wall_secs: f64,
+    pub unit_stage_secs: f64,
+    pub unit_grind_secs: f64,
+    pub check_secs: f64,
+    pub upload_secs: f64,
+    pub rewraps: u32,
+    pub fact_block: u64,
+    pub txs: Vec<zkminer_chain::pq_session::SentTx>,
+}
+
+/// Everything between a Keccak STARK id's proof and its fulfil: the CPU unit's `Rewrap`, the host
+/// check, the encoding and its model check, the session upload, and the fact read back. Returns the
+/// fulfil's `proofBytes` for `ps` (the selector, or the hybrid's 260-byte Groth16 seal, which the
+/// caller has checked) and the stage's report.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn keccak_stark_stage(
+    pool: &'static zkminer_prover::dispatcher::WorkerPool,
+    client: &ChainClient,
+    job_id: B256,
+    ps: ProofSystem,
+    route: KeccakStarkRoute,
+    image_id: B256,
+    journal: &[u8],
+    succinct: Vec<u8>,
+    groth16_seal: &[u8],
+    bound: bool,
+    deadline: Instant,
+) -> Result<(Vec<u8>, StageReport)> {
+    let mut report = StageReport::default();
+    let claim = claim_digest(image_id, journal);
+    let table = code_table(client, route.facts).await?;
+    let expected = host_pq_params();
+    let dir = job_dir(job_id);
+    let succinct = Arc::new(succinct);
+    // The unit's Rewrap, checked; a repeat of the withheld position or a failed check re-runs it
+    // once (fresh noise, or a start past the used nonce).
+    let mut pow_start = 0u64;
+    let mut attempts = 0;
+    let (checked, encoded) = loop {
+        attempts += 1;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(
+            remaining > Duration::from_secs(60),
+            "too little time left for the Keccak stage"
+        );
+        let timeout = REWRAP_TIMEOUT.min(remaining);
+        let s = succinct.clone();
+        let rewrap = tokio::task::spawn_blocking(move || {
+            pool.rewrap_keccak(expected, &s, pow_start, timeout)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("the Rewrap task panicked: {e}"))?;
+        report.rewraps = attempts;
+        let rewrapped = match rewrap {
+            Ok(r) => r,
+            Err(e)
+                if attempts < 2
+                    && e.downcast_ref::<zkminer_prover::pq_unit::RewrapRefused>()
+                        .is_none() =>
+            {
+                tracing::warn!(
+                    "{}: the Keccak stage failed ({e:#}); running it again",
+                    short(job_id)
+                );
+                continue;
+            }
+            Err(e) => return Err(e.context("the Keccak stage on the CPU unit")),
+        };
+        report.rewrap_wall_secs += rewrapped.wall_secs;
+        report.unit_stage_secs += rewrapped.stage_secs;
+        report.unit_grind_secs += rewrapped.grind_secs;
+        let t = Instant::now();
+        let t2 = table.clone();
+        let receipt = rewrapped.stark_receipt;
+        let outcome =
+            tokio::task::spawn_blocking(move || -> Result<(HostChecked, Result<Encoded>)> {
+                let checked = host_check(&receipt, claim)?;
+                let encoded = encode_and_model(&checked.words, &t2, claim, bound);
+                Ok((checked, encoded))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("the host check panicked: {e}"))?;
+        report.check_secs += t.elapsed().as_secs_f64();
+        match outcome {
+            Ok((checked, Ok(encoded))) => {
+                if let Some(d) = &dir {
+                    let _ = std::fs::create_dir_all(d);
+                    let seal: Vec<u8> =
+                        checked.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    zkminer_chain::pq_session::write_synced(&d.join("seal.bin"), &seal)?;
+                    zkminer_chain::pq_session::write_synced(&d.join("journal.bin"), journal)?;
+                    if !groth16_seal.is_empty() {
+                        zkminer_chain::pq_session::write_synced(
+                            &d.join("groth16.bin"),
+                            groth16_seal,
+                        )?;
+                    }
+                }
+                break (checked, encoded);
+            }
+            Ok((checked, Err(e)))
+                if e.downcast_ref::<WithheldPositionRepeats>().is_some() && attempts < 3 =>
+            {
+                // App. E.2: re-grind from the next high word past the used nonce.
+                const P: u64 = 2_013_265_921;
+                pow_start = (((checked.query_nonce >> 32) + 1) % P) << 32;
+                tracing::warn!(
+                    "{}: the withheld query's position repeats an earlier one: grinding again from \
+                     {pow_start:#x}",
+                    short(job_id)
+                );
+            }
+            Ok((_, Err(e))) => {
+                return Err(e.context("the Keccak seal failed the host's encoding check"))
+            }
+            Err(e) if attempts < 2 => {
+                tracing::warn!(
+                    "{}: the CPU unit's receipt failed the host check ({e:#}); running the stage again",
+                    short(job_id)
+                );
+            }
+            Err(e) => return Err(e.context("the CPU unit's receipt failed the host check twice")),
+        }
+    };
+    tracing::info!(
+        "{}: Keccak stage done: {} B seal, claim {}, query PoW nonce {:#x}, {} plan (query 16 at \
+         position {}); Rewrap {:.1}s (unit {:.1}s, grind {:.1}s), host check {:.2}s",
+        short(job_id),
+        checked.words.len() * 4,
+        checked.claim,
+        checked.query_nonce,
+        encoded.plan,
+        encoded.positions[16],
+        report.rewrap_wall_secs,
+        report.unit_stage_secs,
+        report.unit_grind_secs,
+        report.check_secs
+    );
+
+    // The session.
+    let t = Instant::now();
+    let uploader_key = zkminer_chain::pq_session::derive_uploader(&client.signer, 0)?;
+    zkminer_chain::pq_session::ensure_uploader_funded(
+        client,
+        uploader_key.address(),
+        UPLOADER_MIN_WEI,
+        UPLOADER_TOP_UP_WEI,
+    )
+    .await?;
+    let session = zkminer_chain::pq_session::Session {
+        job_id,
+        facts: route.facts,
+        claim: checked.claim,
+        fixed: encoded.fixed,
+        chunks: encoded.chunks,
+        withheld_last: !bound,
+    };
+    // One session at a time per uploader key (its nonces are its own).
+    static UPLOADER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let uploaded = {
+        let _one = UPLOADER_LOCK.lock().await;
+        let mut up = zkminer_chain::pq_session::Uploader::new(
+            client,
+            uploader_key,
+            dir.clone(),
+            zkminer_chain::pq_session::MIN_TIP_WEI,
+        );
+        up.upload(&session, deadline).await?
+    };
+    report.upload_secs = t.elapsed().as_secs_f64();
+    report.fact_block = uploaded.fact_block;
+    report.txs = uploaded.txs.clone();
+    let gas: u64 = uploaded.txs.iter().map(|t| t.gas_used).sum();
+    tracing::info!(
+        "{}: Keccak STARK session {} {}: fact for claim {} at block {} ({} transactions, {} gas, \
+         {:.1}s)",
+        short(job_id),
+        uploaded.session_id,
+        if uploaded.already_verified {
+            "skipped (the fact already existed)"
+        } else {
+            "uploaded"
+        },
+        checked.claim,
+        uploaded.fact_block,
+        uploaded.txs.len(),
+        gas,
+        report.upload_secs
+    );
+
+    // Pinned read before the fulfil: the fact at a block no older than the last session receipt.
+    let at = uploaded.txs.last().map(|t| t.block);
+    let fact =
+        zkminer_chain::pq_session::verified_at(client, route.facts, checked.claim, at).await?;
+    ensure!(
+        fact != 0,
+        "no fact for claim {} before the fulfil",
+        checked.claim
+    );
+
+    let proof_bytes = match ps {
+        ProofSystem::Risc0KeccakStark => route
+            .selector
+            .context("the single-leg adapter's selector was not verified")?
+            .to_vec(),
+        ProofSystem::Risc0Hybrid => groth16_seal.to_vec(),
+        _ => bail!("{} is not a Keccak STARK id", ps.label()),
+    };
+    Ok((proof_bytes, report))
+}
+
+fn short(id: B256) -> String {
+    let h = format!("{id:x}");
+    format!("0x{}", &h[..8])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ids_map_to_their_worker_outputs() {
+        use zkminer_chain::auction::*;
+        assert_eq!(output_kind(risc_zero_groth16_v1_id()), OutputKind::Groth16);
+        assert_eq!(
+            output_kind(risc_zero_keccak_stark_v1_id()),
+            OutputKind::KeccakStark
+        );
+        assert_eq!(output_kind(risc_zero_hybrid_v1_id()), OutputKind::Hybrid);
+        assert_eq!(output_kind(sp1_groth16_v1_id()), OutputKind::Groth16);
+    }
+
+    #[test]
+    fn the_host_params_bind_the_keccak_verifier_parameters() {
+        assert_eq!(host_pq_params(), host_pq_params());
+        let p = risc0_zkvm::SuccinctReceiptVerifierParameters::keccak_identity();
+        // V1's pinned digest of these parameters.
+        assert_eq!(
+            format!("{}", p.digest()),
+            "d6e0fd48297de984071051fadf4d7c9719b0aba40939a43404a3b216b7465b3e"
+        );
+    }
+
+    /// The loop guest's image id and claim (seal `k1-000`, whose claim has facts on
+    /// 743111): `ReceiptClaim::ok(0x691fbe91…, sha256(""))` is `a7d7b79d…`.
+    const LOOP_IMAGE: &str = "691fbe91155b80f5edc7d0f3fb91b8065b84f2a3cb392312d7ace283ab23b34d";
+    const LOOP_CLAIM: &str = "a7d7b79d9fedbcd0981ec9d355a612b3106a668ff0aec816a03240949fab6408";
+
+    #[test]
+    fn the_claim_digest_is_receipt_claim_ok() {
+        let image: B256 = LOOP_IMAGE.parse().unwrap();
+        let a = claim_digest(image, b"");
+        assert_eq!(a, LOOP_CLAIM.parse::<B256>().unwrap());
+        assert_ne!(a, claim_digest(image, b"x"));
+        assert_ne!(a, claim_digest(B256::repeat_byte(8), b""));
+    }
+
+    /// A real Keccak identity receipt (the directory `ZKMINER_PQ_SEALS` names, with
+    /// `k1-000.receipt.bincode` and the level-16 code table `code-level16.bin`) passes the host
+    /// check, encodes under both plans and is accepted by the verifier model for its claim; a seal
+    /// word changed fails the host check, and another claim is refused.
+    #[test]
+    #[ignore = "reads a k1 seal corpus (ZKMINER_PQ_SEALS)"]
+    fn a_real_keccak_receipt_passes_the_host_check_and_the_model() {
+        let dir = std::path::PathBuf::from(std::env::var("ZKMINER_PQ_SEALS").expect(
+            "ZKMINER_PQ_SEALS: a directory with k1-000.receipt.bincode and code-level16.bin",
+        ));
+        let receipt = std::fs::read(dir.join("k1-000.receipt.bincode")).unwrap();
+        let table =
+            CodeTable::from_level16(&std::fs::read(dir.join("code-level16.bin")).unwrap()).unwrap();
+        let claim: B256 = LOOP_CLAIM.parse().unwrap();
+        let checked = host_check(&receipt, claim).unwrap();
+        assert_eq!(checked.words.len() * 4, SEAL_BYTES);
+        assert!(
+            host_check(&receipt, B256::repeat_byte(1)).is_err(),
+            "another claim"
+        );
+        for bound in [false, true] {
+            match encode_and_model(&checked.words, &table, claim, bound) {
+                Ok(e) => {
+                    assert_eq!(e.fixed.len(), zkminer_chain::pq_session::FIXED_LEN);
+                    let masks: u64 = e.chunks.iter().map(|(m, _)| m).fold(0, |a, m| a | m);
+                    assert_eq!(masks, zkminer_chain::pq_session::ALL_QUERIES);
+                    assert_eq!(e.chunks.len(), if bound { 2 } else { 3 });
+                    if !bound {
+                        assert_eq!(e.chunks[2].0, 1 << 16, "query 16 last, alone");
+                    }
+                }
+                Err(e) if e.downcast_ref::<WithheldPositionRepeats>().is_some() => {}
+                Err(e) => panic!("{e:#}"),
+            }
+        }
+        // One word of a query opening changed: the receipt no longer verifies.
+        let mut r: risc0_zkvm::SuccinctReceipt<risc0_zkvm::ReceiptClaim> =
+            bincode::deserialize(&receipt).unwrap();
+        let n = r.seal.len();
+        r.seal[n - 1] ^= 1;
+        let bad = bincode::serialize(&r).unwrap();
+        assert!(host_check(&bad, claim).is_err());
+        // The model refuses the seal for another claim.
+        assert!(encode_and_model(&checked.words, &table, B256::repeat_byte(2), true).is_err());
+    }
+
+    #[test]
+    fn a_receipt_that_is_not_a_keccak_receipt_fails_the_host_check() {
+        assert!(host_check(&[1, 2, 3], B256::ZERO).is_err());
+    }
+}

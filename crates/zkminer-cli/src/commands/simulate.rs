@@ -663,7 +663,11 @@ fn proven_label(journal: Option<&[u8]>, public_values: Option<&[u8]>) -> &'stati
 pub fn simulate_backend(proof_system_id: B256) -> Option<&'static str> {
     use zkminer_chain::auction::ProofSystem;
     match ProofSystem::from_id(proof_system_id)? {
-        ProofSystem::Risc0Groth16 => Some(BACKEND_RISC0),
+        // The Keccak STARK ids measure as risc0 Groth16 does: the same ELF, image id and journal;
+        // only the ending differs.
+        ProofSystem::Risc0Groth16 | ProofSystem::Risc0KeccakStark | ProofSystem::Risc0Hybrid => {
+            Some(BACKEND_RISC0)
+        }
         ProofSystem::Sp1Groth16 | ProofSystem::Sp1Plonk => Some(BACKEND_SP1),
         ProofSystem::OpenVmHalo2 => None,
     }

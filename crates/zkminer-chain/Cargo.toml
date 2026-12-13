@@ -29,6 +29,8 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 zkminer-prover = { workspace = true }
+# The Keccak STARK selector formula's test (plan risc0-full §4.3).
+sha2 = "0.10"
 # Paused-clock tests of the RPC lanes and the governance watcher.
 tokio = { workspace = true, features = ["test-util"] }
 # The test seam that lets a public-mode fetch be served from loopback (never in a release build).

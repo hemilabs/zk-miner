@@ -26,6 +26,8 @@ use zkminer_chain::adapter::AdapterInfo;
 
 /// Witness-construction jobs: routing, the witness runtime and its pure policy (see its docs).
 mod witness;
+// The RISC Zero Keccak STARK route's host side (plan risc0-full §7).
+mod pq;
 
 /// The collateral cap: what one job, the unsettled jobs of one program or submitter, and every lock
 /// held here together, may lock.
@@ -1263,6 +1265,132 @@ fn sp1_adapter_verified() -> bool {
         .is_some()
 }
 
+/// The Keccak STARK ids that last passed `verify_keccak_stark` (plan risc0-full §7.1: claimability
+/// per id, so a Groth16 verdict never gates a hash id and a hash verdict never gates Groth16), with
+/// the Facts registry and selector each routes to.
+static PQ_ROUTES: std::sync::Mutex<
+    Vec<(
+        zkminer_chain::auction::ProofSystem,
+        zkminer_chain::deployment::KeccakStarkRoute,
+    )>,
+> = std::sync::Mutex::new(Vec::new());
+
+/// Whether the Keccak STARK stage's CPU unit last answered its parameters as this build's.
+static PQ_UNIT_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Opt-out: `ZKMINER_DISABLE_KECCAK_STARK=1` claims no Keccak STARK job.
+const DISABLE_KECCAK_STARK_ENV: &str = "ZKMINER_DISABLE_KECCAK_STARK";
+
+fn keccak_stark_disabled() -> bool {
+    std::env::var(DISABLE_KECCAK_STARK_ENV).ok().as_deref() == Some("1")
+}
+
+/// The verified route of a Keccak STARK id, if it passed its last check.
+fn keccak_stark_route(
+    ps: zkminer_chain::auction::ProofSystem,
+) -> Option<zkminer_chain::deployment::KeccakStarkRoute> {
+    PQ_ROUTES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find(|(p, _)| *p == ps)
+        .map(|(_, r)| *r)
+}
+
+/// Whether new claims of a Keccak STARK id may be made: the deployment verified, the id's adapter
+/// verified, and the CPU unit ready with this build's parameters.
+fn keccak_stark_claimable(ps: zkminer_chain::auction::ProofSystem) -> bool {
+    !keccak_stark_disabled()
+        && DEPLOYMENT_VERIFIED.load(std::sync::atomic::Ordering::SeqCst)
+        && keccak_stark_route(ps).is_some()
+        && PQ_UNIT_READY.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Check both Keccak STARK ids (status, Facts, selector or Groth16 verifier) and, when either
+/// passes, the CPU unit (started now if it is not live): records the outcome for
+/// [`keccak_stark_claimable`]. A definite refusal clears an id; an RPC error leaves it as it was.
+async fn reverify_keccak_stark(
+    client: &ChainClient,
+) -> Vec<(
+    zkminer_chain::auction::ProofSystem,
+    Result<zkminer_chain::deployment::KeccakStarkRoute>,
+)> {
+    use zkminer_chain::auction::ProofSystem;
+    let mut out = Vec::new();
+    for ps in [ProofSystem::Risc0KeccakStark, ProofSystem::Risc0Hybrid] {
+        let r: Result<zkminer_chain::deployment::KeccakStarkRoute> = async {
+            if keccak_stark_disabled() {
+                return Err(anyhow::Error::new(
+                    zkminer_chain::deployment::ProofSystemRefused(format!(
+                        "{DISABLE_KECCAK_STARK_ENV}=1"
+                    )),
+                ));
+            }
+            if let Some(why) = RISC0_SELECTOR_REFUSAL.get() {
+                return Err(anyhow::Error::new(
+                    zkminer_chain::deployment::ProofSystemRefused(why.clone()),
+                ));
+            }
+            let (adapter, status) = client.adapter_entry(ps).await?;
+            if !matches!(status, 1 | 2) {
+                return Err(anyhow::Error::new(
+                    zkminer_chain::deployment::ProofSystemRefused(format!(
+                        "{} adapter status is {status} (not Active/Deprecated)",
+                        ps.label()
+                    )),
+                ));
+            }
+            client
+                .verify_keccak_stark(ps, adapter, risc0_seal_selector())
+                .await
+        }
+        .await;
+        {
+            let mut g = PQ_ROUTES.lock().unwrap_or_else(|p| p.into_inner());
+            match &r {
+                Ok(route) => {
+                    g.retain(|(p, _)| *p != ps);
+                    g.push((ps, *route));
+                }
+                Err(e)
+                    if e.downcast_ref::<zkminer_chain::deployment::ProofSystemRefused>()
+                        .is_some() =>
+                {
+                    g.retain(|(p, _)| *p != ps)
+                }
+                Err(_) => {}
+            }
+        }
+        out.push((ps, r));
+    }
+    let any = !PQ_ROUTES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_empty();
+    if any {
+        if let Some(pool) = zkminer_prover::engine::worker_pool() {
+            let expected = pq::host_pq_params();
+            let ready = tokio::task::spawn_blocking(move || pool.pq_unit().ensure_ready(expected))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
+                .and_then(|r| r);
+            let was = PQ_UNIT_READY.swap(ready.is_ok(), std::sync::atomic::Ordering::SeqCst);
+            match ready {
+                Ok(()) if !was => tracing::info!(
+                    "Keccak STARK: the CPU unit answers this build's parameters — hash ids can be \
+                     claimed"
+                ),
+                Err(e) => tracing::error!(
+                    "PAGE: Keccak STARK: the CPU unit is not ready ({e:#}) — NOT claiming \
+                     risczero.keccak-stark.v1 or risczero.groth16+keccak-stark.v1 jobs"
+                ),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 /// The first 4 bytes of every SP1 circuit v6.1.0 Groth16 seal (`VERIFIER_HASH()[0:4]`), which the SP1
 /// worker's `proof.bytes()` already carries.
 fn sp1_seal_prefix() -> [u8; 4] {
@@ -1380,8 +1508,11 @@ fn claims_held_for(
     program_id: B256,
 ) -> bool {
     let backend = resolve_backend(proof_system_id);
+    let keccak = zkminer_chain::auction::ProofSystem::from_id(proof_system_id)
+        .filter(|p| p.needs_keccak_stark());
     !DEPLOYMENT_VERIFIED.load(std::sync::atomic::Ordering::SeqCst)
-        || (backend == Some("risc0") && !risc0_claimable())
+        || keccak.is_some_and(|p| !keccak_stark_claimable(p))
+        || (backend == Some("risc0") && keccak.is_none() && !risc0_claimable())
         || (backend == Some("sp1") && !sp1_claimable())
         || backend.is_some_and(|b| divergence_blocks_claim(submitter, program_id, b))
         || slash_latch::hold_short().is_some()
@@ -4282,6 +4413,27 @@ pub async fn run(
             "sp1.groth16.v1 verification failed ({e:#}) — NOT claiming SP1 jobs. Re-checked every \
              few minutes."
         ),
+    }
+    splash.status("Verifying the RISC Zero Keccak STARK adapters");
+    // Not a PAGE: a deployment need not register the hash ids.
+    for (ps, r) in reverify_keccak_stark(&client).await {
+        match r {
+            Ok(route) => tracing::info!(
+                "startup check — {}: adapter {} registered, Facts {}{}",
+                ps.label(),
+                route.adapter,
+                route.facts,
+                route
+                    .selector
+                    .map(|s| format!(", proofBytes 0x{}", alloy::hex::encode(s)))
+                    .unwrap_or_else(|| ", proofBytes = the 260-byte Groth16 seal".to_string())
+            ),
+            Err(e) => tracing::warn!(
+                "{} verification failed ({e:#}) — NOT claiming its jobs. Re-checked every few \
+                 minutes.",
+                ps.label()
+            ),
+        }
     }
     let state = new_shared_state();
     // A job's claim, fulfil and release transactions say what they are waiting on as it happens
@@ -8335,6 +8487,7 @@ async fn miner_brain(
     let mut last_recovery_at = std::time::Instant::now();
     let mut last_wedge_probe_at = std::time::Instant::now();
     let mut last_reverify_at = std::time::Instant::now();
+    let mut last_pq_reverify_at = std::time::Instant::now();
     let mut last_deployment_check_at = std::time::Instant::now();
 
     // Nonce-gap watchdog. A hole at the mined frontier (an evicted
@@ -8773,6 +8926,18 @@ async fn miner_brain(
                 } else {
                     tracing::warn!("{msg}");
                     state.write().await.add_log(level, msg);
+                }
+            }
+        }
+
+        // The Keccak STARK ids on the same cadence (their own verdicts, never gating Groth16's).
+        if !SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst)
+            && last_pq_reverify_at.elapsed() >= PROOF_SYSTEM_RECHECK
+        {
+            last_pq_reverify_at = std::time::Instant::now();
+            for (ps, r) in reverify_keccak_stark(&client).await {
+                if let Err(e) = r {
+                    tracing::debug!("{} re-check: {e:#}", ps.label());
                 }
             }
         }
@@ -10200,7 +10365,23 @@ async fn miner_brain(
                     declines.note(jid, "unsupported proof system");
                     continue;
                 }
-                Some("risc0") if !risc0_claimable() => {
+                Some("risc0")
+                    if zkminer_chain::auction::ProofSystem::from_id(snapshot.proof_system_id)
+                        .is_some_and(|p| p.needs_keccak_stark() && !keccak_stark_claimable(p)) =>
+                {
+                    tracing::debug!(
+                        "Skipping {}: its Keccak STARK id is not verified claimable right now (the \
+                         adapter, the Facts registry or the CPU unit)",
+                        short_id(jid)
+                    );
+                    declines.note(jid, "Keccak STARK route not verified");
+                    continue;
+                }
+                Some("risc0")
+                    if !zkminer_chain::auction::ProofSystem::from_id(snapshot.proof_system_id)
+                        .is_some_and(|p| p.needs_keccak_stark())
+                        && !risc0_claimable() =>
+                {
                     // The proof system failed (or has not passed) verification: its adapter is
                     // disabled, swapped to unaudited code, or its SELECTOR differs from our seal
                     // prefix — every proof would revert after the collateral-locking claim.
@@ -14391,6 +14572,9 @@ async fn process_job_lifecycle(
             // What the pre-claim measurement found, for an SP1 job that rode one with its journal: the
             // worker then proves without executing the guest again (`MeasuredRunScope`). A recovered
             // job carries none and is executed first, as before.
+            // What the proof must end in: a Keccak STARK id's ends in the succinct receipt (and, for
+            // the hybrid, the Groth16 seal from it), for the CPU unit's Keccak stage.
+            let output_for_prove = pq::output_kind(snapshot.proof_system_id);
             let measured_for_prove = match (&snapshot.measured_journal, snapshot.measured_cycles) {
                 (Some((_, journal)), Some(cycles))
                     if rode_measurement
@@ -14528,6 +14712,7 @@ async fn process_job_lifecycle(
                 // Handed to the worker with the job, on this thread (the one `prove_min_vram` runs on).
                 let _measured =
                     zkminer_prover::dispatcher::MeasuredRunScope::enter(measured_for_prove);
+                let _output = zkminer_prover::dispatcher::OutputKindScope::enter(output_for_prove);
                 // As this job, so a wait for memory keeps its place across attempts.
                 let r = zkminer_prover::dispatcher::with_job_tag(job_tag(job_id), || {
                     zkminer_prover::dispatcher::with_slot_estimates(estimates_for_prove, || {
@@ -15232,9 +15417,16 @@ async fn process_job_lifecycle(
         }
     }
 
+    // A Keccak STARK id (plan risc0-full §6.1): the fulfil's `proofBytes` is the adapter's selector
+    // (single leg) or today's 260-byte Groth16 seal (hybrid), sent only once the Facts registry
+    // holds the fact (below, after the journal checks).
+    let keccak_ps = zkminer_chain::auction::ProofSystem::from_id(descriptor.proofSystemId)
+        .filter(|p| p.needs_keccak_stark());
+    let risc0_groth16 = backend == "risc0" && keccak_ps.is_none_or(|p| p.carries_risc0_groth16());
+
     // RISC Zero groth16 seals must be selector-prefixed for on-chain verification;
     // the worker returns the bare 256-byte proof, so prepend the 4-byte selector.
-    let seal_bytes: Vec<u8> = if backend == "risc0" {
+    let mut seal_bytes: Vec<u8> = if risc0_groth16 {
         risc0_onchain_seal(risc0_seal_selector(), &proof.seal)
     } else {
         proof.seal.clone()
@@ -15259,7 +15451,7 @@ async fn process_job_lifecycle(
     // A RISC Zero seal goes on chain as `selector ++ 256-byte proof` (risc0-ethereum-contracts 3.1.0
     // `encode_seal`, handoff §3 and §7 step 6): any other length or prefix would revert
     // VerifierCallFailed after the fulfil's gas, so release instead of publishing it (B9-CHAIN).
-    if backend == zkminer_prover_protocol::BACKEND_RISC0
+    if risc0_groth16
         && (seal_bytes.len() != RISC0_GROTH16_SEAL_LEN || seal_bytes[..4] != risc0_seal_selector())
     {
         return Err(anyhow::anyhow!(
@@ -15311,6 +15503,100 @@ async fn process_job_lifecycle(
              revert; releasing instead of publishing the proof",
             short_id(job_id)
         ));
+    }
+
+    // The Keccak STARK stage (plan risc0-full §7.3-§7.4): the CPU unit re-proves the succinct
+    // receipt, the host checks and encodes it, the session goes to the Facts registry, and the fact
+    // is read back before the fulfil, whose `proofBytes` it returns. Any failure here releases the
+    // job like a failed proof (nothing of the fulfil is sent).
+    if let Some(ps) = keccak_ps {
+        let route = keccak_stark_route(ps).with_context(|| {
+            format!(
+                "{} is no longer verified: releasing {}",
+                ps.label(),
+                short_id(job_id)
+            )
+        })?;
+        let succinct = proof.succinct.clone().with_context(|| {
+            format!(
+                "the risc0 worker returned no succinct receipt for {} (a worker older than \
+                 protocol 20?)",
+                short_id(job_id)
+            )
+        })?;
+        // Bound (nothing withheld, App. E.2): a journal-prefix job, whose claim names this
+        // prover, or a NONE-binding job, which only its assigned prover can lock.
+        let bound = zkminer_chain::binding::marker(descriptor.journalFields)
+            == Some(zkminer_chain::binding::JOURNAL_PREFIX_MARKER)
+            || descriptor.expectedJournalHash == alloy_primitives::B256::ZERO;
+        let budget = deadline_proof_budget(lock_deadline).unwrap_or(Duration::from_secs(3600));
+        // The fulfil keeps its own minimum attempt after the session.
+        let reserve = Duration::from_secs(2 * MIN_ATTEMPT_BUDGET_SECS);
+        if budget <= reserve + Duration::from_secs(60) {
+            return Err(anyhow::anyhow!(
+                "{}: {}s left before the release cutoff, too little for the Keccak STARK stage — \
+                 releasing",
+                short_id(job_id),
+                budget.as_secs()
+            ));
+        }
+        let stage_deadline = std::time::Instant::now() + (budget - reserve);
+        {
+            let mut s = state.write().await;
+            s.set_job_note(
+                job_id,
+                zkminer_tui::state::JobNoteKind::Submit,
+                "Keccak STARK: re-proving on the CPU and uploading the session",
+            );
+        }
+        let stage_started = std::time::Instant::now();
+        let (proof_bytes, report) = pq::keccak_stark_stage(
+            pool,
+            client,
+            job_id,
+            ps,
+            route,
+            descriptor.programId,
+            &proof.journal,
+            succinct,
+            &seal_bytes,
+            bound,
+            stage_deadline,
+        )
+        .await
+        .with_context(|| format!("the Keccak STARK stage of {}", short_id(job_id)))?;
+        let gas: u64 = report.txs.iter().map(|t| t.gas_used).sum();
+        tracing::info!(
+            "PQ-TIMING {} {}: gpu_proof={:.1}s rewrap={:.1}s unit_stage={:.1}s grind={:.1}s \
+             host_check={:.2}s upload={:.1}s session_txs={} session_gas={} fact_block={} total={:.1}s",
+            short_id(job_id),
+            ps.label(),
+            proof.duration.as_secs_f64(),
+            report.rewrap_wall_secs,
+            report.unit_stage_secs,
+            report.unit_grind_secs,
+            report.check_secs,
+            report.upload_secs,
+            report.txs.len(),
+            gas,
+            report.fact_block,
+            stage_started.elapsed().as_secs_f64()
+        );
+        for t in &report.txs {
+            tracing::info!(
+                "PQ-TX {} {} {} nonce={} block={} gas_used={} gas_limit={} bytes={} secs={:.1}",
+                short_id(job_id),
+                t.what,
+                t.hash,
+                t.nonce,
+                t.block,
+                t.gas_used,
+                t.gas_limit,
+                t.bytes,
+                t.secs
+            );
+        }
+        seal_bytes = proof_bytes;
     }
 
     // Fields the failure classes act on, captured before the loop (the descriptor is cloned per try).
@@ -15729,6 +16015,11 @@ pub(crate) fn resolve_backend(proof_system_id: alloy::primitives::B256) -> Optio
         ProofSystem::OpenVmHalo2 => {
             (std::env::var("ZKMINER_ENABLE_OPENVM").ok().as_deref() == Some("1")).then_some("openvm")
         }
+        // The hash-based endings (plan risc0-full §6.1): proven by the risc0 workers to the
+        // succinct receipt, re-proven on the CPU unit with the Keccak identity stage, uploaded to
+        // the Facts registry before the fulfil. Claimed only while the id's adapter and the CPU
+        // unit verify (`keccak_stark_claimable`).
+        ProofSystem::Risc0KeccakStark | ProofSystem::Risc0Hybrid => Some("risc0"),
     }
 }
 
@@ -21168,6 +21459,15 @@ async fn release_and_clean_with_nonce(",
             openvm_halo2_v1_id, risc_zero_groth16_v1_id, sp1_groth16_v1_id, sp1_plonk_v1_id,
         };
         assert_eq!(resolve_backend(risc_zero_groth16_v1_id()), Some("risc0"));
+        // The Keccak STARK ids prove on the risc0 workers (claimed only while their route verifies).
+        assert_eq!(
+            resolve_backend(zkminer_chain::auction::risc_zero_keccak_stark_v1_id()),
+            Some("risc0")
+        );
+        assert_eq!(
+            resolve_backend(zkminer_chain::auction::risc_zero_hybrid_v1_id()),
+            Some("risc0")
+        );
         // SP1 Groth16 is served (circuit v6.1.0); PLONK is not.
         assert_eq!(resolve_backend(sp1_groth16_v1_id()), Some("sp1"));
         assert_eq!(resolve_backend(sp1_plonk_v1_id()), None);
