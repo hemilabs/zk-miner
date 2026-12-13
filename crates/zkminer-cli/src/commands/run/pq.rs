@@ -233,6 +233,8 @@ pub(super) struct StageReport {
     pub check_secs: f64,
     pub upload_secs: f64,
     pub rewraps: u32,
+    /// The card whose kernel found the query proof of work, if a card did (else the unit's CPU).
+    pub grind_card: Option<String>,
     pub fact_block: u64,
     pub txs: Vec<zkminer_chain::pq_session::SentTx>,
 }
@@ -318,6 +320,7 @@ pub(super) async fn keccak_stark_stage(
         report.rewrap_wall_secs += rewrapped.wall_secs;
         report.unit_stage_secs += rewrapped.stage_secs;
         report.unit_grind_secs += rewrapped.grind_secs;
+        report.grind_card = rewrapped.grind_card.clone();
         let t = Instant::now();
         let t2 = table.clone();
         let receipt = rewrapped.stark_receipt;

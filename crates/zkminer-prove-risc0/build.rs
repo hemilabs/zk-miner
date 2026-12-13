@@ -39,6 +39,36 @@ fn main() {
         println!("cargo:rustc-link-arg-bin=zkminer-prove-risc0-cpu=delayimp.lib");
     }
 
+    // The CUDA worker's Keccak query proof-of-work kernel (the Keccak STARK stage, `grind`): one .cu
+    // file over the kernel, linked statically with the CUDA runtime as risc0's kernels are.
+    // nvcc reads its GPU targets from NVCC_APPEND_FLAGS (the release sets every family there), else
+    // builds for the cards present.
+    if std::env::var_os("CARGO_FEATURE_CUDA").is_some() {
+        for f in [
+            "grind_ffi.cu",
+            "grind_core.cuh",
+            "keccak_ref.h",
+            "keccak_round.inc",
+        ] {
+            println!("cargo:rerun-if-changed=cuda/{f}");
+        }
+        println!("cargo:rerun-if-env-changed=NVCC_APPEND_FLAGS");
+        let mut build = cc::Build::new();
+        build
+            .cuda(true)
+            .cudart("static")
+            .flag("-O3")
+            .flag("-std=c++17")
+            .include("cuda")
+            .file("cuda/grind_ffi.cu");
+        if std::env::var_os("NVCC_APPEND_FLAGS").is_none()
+            && std::env::var_os("NVCC_PREPEND_FLAGS").is_none()
+        {
+            build.flag("-arch=native");
+        }
+        build.compile("zkminer_grind");
+    }
+
     println!("cargo:rerun-if-env-changed=ZKMINER_RISC0_GUESTS_DIR");
     // Embed guests built elsewhere: rzup, which compiles them, does not run on Windows.
     if let Some(dir) = std::env::var_os("ZKMINER_RISC0_GUESTS_DIR") {

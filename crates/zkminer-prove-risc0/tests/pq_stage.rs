@@ -102,6 +102,16 @@ impl Worker {
     }
 
     fn answer(&mut self, cmd: &WorkerCommand) -> WorkerResponse {
+        self.answer_grinding(cmd, &mut |_, _, _| None)
+    }
+
+    /// [`Worker::answer`], answering a `GrindNeeded` with `grind`'s nonce (as the host relays a
+    /// card's).
+    fn answer_grinding(
+        &mut self,
+        cmd: &WorkerCommand,
+        grind: &mut dyn FnMut([u8; 32], u32, u64) -> Option<u64>,
+    ) -> WorkerResponse {
         write_message(&mut self.stdin, cmd).unwrap();
         loop {
             let r: WorkerResponse = read_message(&mut self.stdout)
@@ -110,6 +120,19 @@ impl Worker {
                 WorkerResponse::Progress { .. }
                 | WorkerResponse::SetupProgress { .. }
                 | WorkerResponse::ProveStage { .. } => {}
+                WorkerResponse::GrindNeeded {
+                    request_id,
+                    state,
+                    bits,
+                    start,
+                } => {
+                    let nonce = grind(state, bits, start);
+                    write_message(
+                        &mut self.stdin,
+                        &WorkerCommand::GrindNonce { request_id, nonce },
+                    )
+                    .unwrap();
+                }
                 other => return other,
             }
         }
@@ -144,20 +167,30 @@ fn inner_receipt_path() -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
-/// `Rewrap` `succinct` on the CPU unit and check the answer as the host does.
-fn rewrap_and_check(unit: &mut Worker, request_id: u64, succinct: &[u8]) -> f64 {
+/// `Rewrap` `succinct` on the CPU unit and check the answer as the host does; `grind` answers its
+/// proof-of-work request. Whether the unit used that nonce.
+fn rewrap_and_check(
+    unit: &mut Worker,
+    request_id: u64,
+    succinct: &[u8],
+    grind: &mut dyn FnMut([u8; 32], u32, u64) -> Option<u64>,
+) -> bool {
     let inner: SuccinctReceipt<ReceiptClaim> = bincode::deserialize(succinct).unwrap();
     let started = Instant::now();
-    match unit.answer(&WorkerCommand::Rewrap {
-        request_id,
-        succinct: succinct.to_vec(),
-        pow_start: 0,
-    }) {
+    match unit.answer_grinding(
+        &WorkerCommand::Rewrap {
+            request_id,
+            succinct: succinct.to_vec(),
+            pow_start: 0,
+        },
+        grind,
+    ) {
         WorkerResponse::RewrapResult {
             request_id: id,
             stark_receipt,
             stage_secs,
             grind_secs,
+            grind_on_gpu,
         } => {
             assert_eq!(id, request_id);
             let r: SuccinctReceipt<ReceiptClaim> = bincode::deserialize(&stark_receipt).unwrap();
@@ -172,12 +205,17 @@ fn rewrap_and_check(unit: &mut Worker, request_id: u64, succinct: &[u8]) -> f64 
             );
             assert_eq!(r.claim.digest(), inner.claim.digest(), "the same claim");
             eprintln!(
-                "REWRAP {stage_secs:.1}s (grind {grind_secs:.1}s), {:.1}s with the round trip, \
-                 {} byte receipt",
+                "REWRAP {stage_secs:.1}s (grind {grind_secs:.1}s, {}), {:.1}s with the round \
+                 trip, {} byte receipt",
+                if grind_on_gpu {
+                    "the relayed nonce"
+                } else {
+                    "the unit's CPU"
+                },
                 started.elapsed().as_secs_f64(),
                 stark_receipt.len()
             );
-            stage_secs
+            grind_on_gpu
         }
         other => panic!("{other:?}\n{}", unit.log()),
     }
@@ -221,7 +259,19 @@ fn the_cpu_unit_rewraps_a_succinct_receipt() {
         }
         other => panic!("{other:?}"),
     }
-    rewrap_and_check(&mut unit, 3, &succinct);
+    assert!(!rewrap_and_check(
+        &mut unit,
+        3,
+        &succinct,
+        &mut |_, _, _| None
+    ));
+    // A wrong nonce from the "host" is checked and not used: the unit grinds on its CPU.
+    assert!(!rewrap_and_check(
+        &mut unit,
+        4,
+        &succinct,
+        &mut |_, _, _| Some(12345)
+    ));
     // Confined at its first Rewrap, as a worker is at its first guest command.
     let log = unit.log();
     assert!(log.contains("onfine") || log.contains("Landlock"), "{log}");
@@ -315,11 +365,49 @@ fn a_gpu_worker_returns_the_succinct_receipt() {
         }
         other => panic!("{other:?}"),
     }
-    drop(gpu);
     let unit_home = tempfile::tempdir().unwrap();
     let mut unit = Worker::spawn(
         env!("CARGO_BIN_EXE_zkminer-prove-risc0-cpu"),
         unit_home.path(),
     );
-    rewrap_and_check(&mut unit, 6, &succincts[0]);
+    // On the unit's CPU.
+    assert!(!rewrap_and_check(
+        &mut unit,
+        6,
+        &succincts[0],
+        &mut |_, _, _| None
+    ));
+    // With the GPU worker's kernel searching the proof of work, as the host relays it.
+    let mut next = 100u64;
+    let mut kernel = |state: [u8; 32], bits: u32, start: u64| -> Option<u64> {
+        next += 1;
+        match gpu.answer(&WorkerCommand::Grind {
+            request_id: next,
+            state,
+            bits,
+            start,
+            max_nonces: 1 << 36,
+        }) {
+            WorkerResponse::GrindResult {
+                nonce,
+                attempts,
+                secs,
+                ..
+            } => {
+                eprintln!(
+                    "GRIND {bits} bits: {nonce:?} after {attempts} nonces in {secs:.2}s ({:.2} GH/s)",
+                    attempts as f64 / secs / 1e9
+                );
+                let n = nonce.expect("a nonce within 2^36");
+                // The kernel's answer is the CPU grinder's: the smallest valid nonce from `start`.
+                assert!(risc0_zkp::core::hash::keccak::pow_valid(&state, bits, n));
+                nonce
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(
+        rewrap_and_check(&mut unit, 7, &succincts[1], &mut kernel),
+        "the card's nonce was used"
+    );
 }

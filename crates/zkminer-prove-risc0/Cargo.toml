@@ -143,3 +143,5 @@ zkminer-witness-sandbox = { workspace = true }
 
 [build-dependencies]
 risc0-build = "3.0"
+# The CUDA worker's Keccak proof-of-work kernel (`build.rs`, feature `cuda`).
+cc = "1"

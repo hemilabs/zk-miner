@@ -909,8 +909,61 @@ mod tests {
                     stark_receipt: vec![1; 9],
                     stage_secs: 50.0,
                     grind_secs: 45.0,
+                    grind_on_gpu: true,
                 },
                 16,
+            ),
+        ] {
+            let mut buf = Vec::new();
+            write_message(&mut buf, &resp).unwrap();
+            assert_eq!(index(&buf), want, "{resp:?}");
+            let back: WorkerResponse = read_message(&mut Cursor::new(buf)).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{resp:?}"));
+        }
+        // The grind messages follow them.
+        for (cmd, want) in [
+            (
+                WorkerCommand::Grind {
+                    request_id: 3,
+                    state: [7; 32],
+                    bits: 32,
+                    start: 5 << 32,
+                    max_nonces: 1 << 36,
+                },
+                12u32,
+            ),
+            (
+                WorkerCommand::GrindNonce {
+                    request_id: 2,
+                    nonce: Some(99),
+                },
+                13,
+            ),
+        ] {
+            let mut buf = Vec::new();
+            write_message(&mut buf, &cmd).unwrap();
+            assert_eq!(index(&buf), want, "{cmd:?}");
+            let back: WorkerCommand = read_message(&mut Cursor::new(buf)).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{cmd:?}"));
+        }
+        for (resp, want) in [
+            (
+                WorkerResponse::GrindResult {
+                    request_id: 3,
+                    nonce: None,
+                    attempts: 1 << 36,
+                    secs: 20.0,
+                },
+                17u32,
+            ),
+            (
+                WorkerResponse::GrindNeeded {
+                    request_id: 2,
+                    state: [8; 32],
+                    bits: 32,
+                    start: 0,
+                },
+                18,
             ),
         ] {
             let mut buf = Vec::new();

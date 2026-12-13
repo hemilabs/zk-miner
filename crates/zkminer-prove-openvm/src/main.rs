@@ -241,7 +241,10 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
             }
 
             // The RISC Zero Keccak STARK stage's CPU unit commands (protocol 20): not OpenVM's.
-            WorkerCommand::PqParams { request_id } | WorkerCommand::Rewrap { request_id, .. } => {
+            WorkerCommand::PqParams { request_id }
+            | WorkerCommand::Rewrap { request_id, .. }
+            | WorkerCommand::Grind { request_id, .. }
+            | WorkerCommand::GrindNonce { request_id, .. } => {
                 let resp = WorkerResponse::Error {
                     request_id,
                     kind: ErrorKind::InvalidInput,

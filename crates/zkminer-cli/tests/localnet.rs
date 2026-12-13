@@ -3531,6 +3531,12 @@ async fn mines_keccak_stark_jobs() {
             .find(|(j, _)| *j == job.id)
         {
             let fulfil_block = logged.block;
+            if let Ok(Some(r)) = world.provider.get_transaction_receipt(logged.tx).await {
+                evidence.push(format!(
+                    "{what}: fulfil {} in block {fulfil_block}, {} gas",
+                    logged.tx, r.gas_used
+                ));
+            }
             if U256::from(fulfil_block) < fact {
                 failures.push(format!(
                     "{what}: fulfilled in block {fulfil_block}, before its fact"

@@ -518,7 +518,10 @@ fn main() {
             }
 
             // The mock is not a Keccak STARK CPU unit.
-            WorkerCommand::PqParams { request_id } | WorkerCommand::Rewrap { request_id, .. } => {
+            WorkerCommand::PqParams { request_id }
+            | WorkerCommand::Rewrap { request_id, .. }
+            | WorkerCommand::Grind { request_id, .. }
+            | WorkerCommand::GrindNonce { request_id, .. } => {
                 let resp = WorkerResponse::Error {
                     request_id,
                     kind: zkminer_prover_protocol::types::ErrorKind::InvalidInput,

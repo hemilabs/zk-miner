@@ -9,6 +9,7 @@ use std::time::Instant;
 mod confinement;
 mod groth16_component;
 mod groth16_wrap;
+mod grind;
 mod pq;
 mod segments;
 mod witness;
@@ -518,7 +519,9 @@ fn guest_may_run(request_id: u64) -> std::result::Result<(), WorkerResponse> {
 }
 
 fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
-    let mut stdin = BufReader::new(io::stdin().lock());
+    // Shared, so the CPU unit's proof-of-work wait can read the host's `GrindNonce` from inside a
+    // `Rewrap` (`pq::HostGrinder`), while this loop waits for the `Rewrap` to end.
+    let input: pq::Input = std::sync::Arc::new(std::sync::Mutex::new(BufReader::new(io::stdin())));
     // Shared, so a proof's progress hook can report from inside the proof (see `report_stage`).
     let shared: IpcOut =
         std::sync::Arc::new(std::sync::Mutex::new(Box::new(BufWriter::new(ipc_stdout))));
@@ -526,7 +529,8 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
     let mut stdout = SharedOut(shared);
 
     loop {
-        let cmd: WorkerCommand = match read_message(&mut stdin) {
+        let next = read_message(&mut *input.lock().unwrap_or_else(|p| p.into_inner()));
+        let cmd: WorkerCommand = match next {
             Ok(cmd) => cmd,
             Err(zkminer_prover_protocol::FrameError::UnexpectedEof) => {
                 tracing::info!("Host closed stdin, shutting down");
@@ -913,9 +917,12 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                      receipt (query PoW from {pow_start:#x})",
                     succinct.len()
                 );
+                // The query proof of work goes to the host first (a card may search it), then to
+                // this unit's CPU.
+                let grinder = pq::HostGrinder::new(request_id, input.clone());
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     with_rss_self_guard(execute_max_rss_bytes(), || {
-                        pq::rewrap(&succinct, pow_start)
+                        pq::rewrap(&succinct, pow_start, grinder)
                     })
                 }));
                 let resp = match outcome {
@@ -931,6 +938,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                             stark_receipt: done.stark_receipt,
                             stage_secs: done.stage_secs,
                             grind_secs: done.grind_secs,
+                            grind_on_gpu: done.grind_on_gpu,
                         }
                     }
                     Ok(Err(e)) => WorkerResponse::Error {
@@ -945,6 +953,55 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                     Err(panic) => prove_panic_response(request_id, panic),
                 };
                 write_message(&mut stdout, &resp)?;
+            }
+
+            // The query proof of work on this card (protocol 20): the CUDA worker's kernel, run
+            // only while the card is idle (the host sends it to an idle slot). Confined first, as
+            // for any command that uses the GPU.
+            WorkerCommand::Grind {
+                request_id,
+                state,
+                bits,
+                start,
+                max_nonces,
+            } => {
+                if let Err(refused) = guest_may_run(request_id) {
+                    write_message(&mut stdout, &refused)?;
+                    continue;
+                }
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    grind::grind(&state, bits, start, max_nonces)
+                }));
+                let resp = match outcome {
+                    Ok(Ok(g)) => {
+                        tracing::info!(
+                            "Grind {request_id}: {bits} bits from {start:#x}: {} after {} nonces in \
+                             {:.2}s ({:.2} GH/s)",
+                            g.nonce.map_or("none".to_string(), |n| format!("{n:#x}")),
+                            g.attempts,
+                            g.secs,
+                            g.attempts as f64 / g.secs.max(1e-9) / 1e9
+                        );
+                        WorkerResponse::GrindResult {
+                            request_id,
+                            nonce: g.nonce,
+                            attempts: g.attempts,
+                            secs: g.secs,
+                        }
+                    }
+                    Ok(Err(e)) => WorkerResponse::Error {
+                        request_id,
+                        kind: ErrorKind::Internal,
+                        message: format!("{e:#}"),
+                    },
+                    Err(panic) => prove_panic_response(request_id, panic),
+                };
+                write_message(&mut stdout, &resp)?;
+            }
+
+            // A card's late nonce for a `Rewrap` that has ended: nothing waits for it.
+            WorkerCommand::GrindNonce { request_id, .. } => {
+                tracing::debug!("dropping a GrindNonce for {request_id}: no Rewrap waits for it");
             }
 
             WorkerCommand::Cancel { request_id } => {

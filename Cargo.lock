@@ -10752,6 +10752,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bincode",
+ "cc",
  "dirs 6.0.0",
  "libc",
  "liblzma",

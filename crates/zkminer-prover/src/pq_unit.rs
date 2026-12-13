@@ -13,9 +13,14 @@
 //! - A `Rewrap` past its watchdog kills the unit; any death mid-`Rewrap` drops it, and the next
 //!   `Rewrap` starts a fresh one. The caller decides whether to re-run.
 //!
+//! - Its query proof of work (`GrindNeeded`) is handed to the caller's relay, which may have an idle
+//!   CUDA card search it (`Grind`); a nonce is checked here before it goes back (`GrindNonce`), and
+//!   the unit checks it again, grinding on its own CPU when none comes.
+//!
 //! What the plan has that this does not (yet): the per-host memory charge held from start to stop
-//! (a charge is taken per `Rewrap` instead, by the caller), the GPU grind relay (the unit grinds on
-//! its own CPU), an affinity mask for its pool, and death accounting across jobs.
+//! (a charge is taken per `Rewrap` instead, by the caller), a grind beside a running proof on a pipe
+//! of its own (a card grinds only while idle), an affinity mask for its pool, and death accounting
+//! across jobs.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -53,6 +58,28 @@ pub struct Rewrapped {
     pub grind_secs: f64,
     /// The host's wall-clock seconds for the `Rewrap`, a unit start included.
     pub wall_secs: f64,
+    /// The card whose nonce the unit used, if one did.
+    pub grind_card: Option<String>,
+}
+
+/// Searches a `GrindNeeded`'s proof of work on a card: `(state, bits, start)` to the nonce and the
+/// card's slot key, or `None` when no card is free or none found one.
+pub type GrindRelay<'a> = &'a (dyn Fn([u8; 32], u32, u64) -> Option<(u64, String)> + Sync);
+
+/// The query proof-of-work check (risc0-full R1.1): both nonce words below P and
+/// `keccak256(0x04 ‖ state ‖ BE64(nonce))` beginning with `bits` zero bits.
+pub fn pow_valid(state: &[u8; 32], bits: u32, nonce: u64) -> bool {
+    const P: u64 = 2_013_265_921;
+    if (nonce >> 32) >= P || (nonce & 0xffff_ffff) >= P || bits > 64 {
+        return false;
+    }
+    let mut msg = [0u8; 41];
+    msg[0] = 0x04;
+    msg[1..33].copy_from_slice(state);
+    msg[33..].copy_from_slice(&nonce.to_be_bytes());
+    let h = alloy_primitives::keccak256(msg);
+    let lead = u64::from_be_bytes(h.0[..8].try_into().unwrap());
+    bits == 0 || lead >> (64 - bits) == 0
 }
 
 /// The unit refused the receipt it was sent (`ErrorKind::InvalidInput`): the receipt's fault,
@@ -174,6 +201,7 @@ impl PqUnit {
         succinct: &[u8],
         pow_start: u64,
         timeout: Duration,
+        relay: GrindRelay<'_>,
     ) -> Result<Rewrapped> {
         let started = Instant::now();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -190,19 +218,22 @@ impl PqUnit {
         }
         let remaining = timeout.saturating_sub(started.elapsed());
         let watchdog = Watchdog::arm(handle.pid(), remaining);
-        let answer = recv_for(handle, request_id);
+        let mut grind_card = None;
+        let answer = recv_rewrap(handle, request_id, relay, &mut grind_card);
         let fired = watchdog.disarm();
         match answer {
             Ok(WorkerResponse::RewrapResult {
                 stark_receipt,
                 stage_secs,
                 grind_secs,
+                grind_on_gpu,
                 ..
             }) => Ok(Rewrapped {
                 stark_receipt,
                 stage_secs,
                 grind_secs,
                 wall_secs: started.elapsed().as_secs_f64(),
+                grind_card: grind_card.filter(|_| grind_on_gpu),
             }),
             Ok(WorkerResponse::Error { kind, message, .. }) => {
                 if matches!(kind, ErrorKind::InvalidInput) {
@@ -260,6 +291,58 @@ fn ask_params(handle: &mut WorkerHandle) -> Result<[u8; 32]> {
             bail!("the CPU unit refused PqParams (not a CPU-only build?): {message}")
         }
         other => bail!("the CPU unit answered PqParams with {other:?}"),
+    }
+}
+
+/// The unit's answer to the `Rewrap` `request_id`, relaying its `GrindNeeded` meanwhile: the card's
+/// nonce, checked here, goes back as `GrindNonce` (`None` when there is none or it fails).
+fn recv_rewrap(
+    handle: &mut WorkerHandle,
+    request_id: u64,
+    relay: GrindRelay<'_>,
+    grind_card: &mut Option<String>,
+) -> Result<WorkerResponse> {
+    let mut stale = 0u32;
+    loop {
+        let resp = handle.recv()?;
+        match resp {
+            WorkerResponse::GrindNeeded {
+                request_id: id,
+                state,
+                bits,
+                start,
+            } if id == request_id => {
+                let nonce = relay(state, bits, start).and_then(|(n, card)| {
+                    if pow_valid(&state, bits, n) {
+                        *grind_card = Some(card);
+                        Some(n)
+                    } else {
+                        tracing::warn!(
+                            "Keccak STARK: {card}'s nonce {n:#x} fails the proof-of-work check: the \
+                             unit grinds on its CPU"
+                        );
+                        None
+                    }
+                });
+                handle
+                    .send(&WorkerCommand::GrindNonce { request_id, nonce })
+                    .context("sending GrindNonce to the CPU unit")?;
+            }
+            WorkerResponse::RewrapResult { request_id: id, .. }
+            | WorkerResponse::Error { request_id: id, .. }
+                if id == request_id =>
+            {
+                return Ok(resp)
+            }
+            WorkerResponse::Progress { .. } | WorkerResponse::ProveStage { .. } => {}
+            other => {
+                stale += 1;
+                tracing::warn!("CPU unit: dropping an answer to another request: {other:?}");
+                if stale > 16 {
+                    bail!("the CPU unit keeps answering other requests");
+                }
+            }
+        }
     }
 }
 
@@ -373,6 +456,20 @@ mod tests {
         let text = format!("{e:#}");
         assert!(text.contains("zkminer-prove-risc0-cpu"), "{text}");
         assert!(text.contains("ZKMINER_RISC0_PQ_UNIT"), "{text}");
+    }
+
+    #[test]
+    fn the_host_proof_of_work_check_matches_the_rule() {
+        // A nonce word at or above P is never valid; 0 bits accepts any canonical nonce.
+        const P: u64 = 2_013_265_921;
+        assert!(!pow_valid(&[0; 32], 0, P << 32));
+        assert!(!pow_valid(&[0; 32], 0, P));
+        assert!(pow_valid(&[0; 32], 0, 5));
+        // The smallest 8-bit nonce of a state, found by brute force, passes; its predecessors fail.
+        let s = [9u8; 32];
+        let n = (0..u64::MAX).find(|n| pow_valid(&s, 8, *n)).unwrap();
+        assert!((0..n).all(|m| !pow_valid(&s, 8, m)));
+        assert!(!pow_valid(&s, 64, n));
     }
 
     #[test]

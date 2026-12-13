@@ -15587,14 +15587,16 @@ async fn process_job_lifecycle(
         .with_context(|| format!("the Keccak STARK stage of {}", short_id(job_id)))?;
         let gas: u64 = report.txs.iter().map(|t| t.gas_used).sum();
         tracing::info!(
-            "PQ-TIMING {} {}: gpu_proof={:.1}s rewrap={:.1}s unit_stage={:.1}s grind={:.1}s \
-             host_check={:.2}s upload={:.1}s session_txs={} session_gas={} fact_block={} total={:.1}s",
+            "PQ-TIMING {} {}: gpu_proof={:.1}s rewrap_wall={:.1}s unit_stage={:.1}s grind={:.1}s \
+             grind_on={} host_check={:.2}s upload={:.1}s session_txs={} session_gas={} fact_block={} \
+             total={:.1}s",
             short_id(job_id),
             ps.label(),
             proof.duration.as_secs_f64(),
             report.rewrap_wall_secs,
             report.unit_stage_secs,
             report.unit_grind_secs,
+            report.grind_card.as_deref().unwrap_or("cpu"),
             report.check_secs,
             report.upload_secs,
             report.txs.len(),

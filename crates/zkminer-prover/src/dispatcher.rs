@@ -10176,12 +10176,114 @@ impl WorkerPool {
             }
             std::thread::sleep(Duration::from_secs(2));
         };
+        let relay =
+            |state: [u8; 32], bits: u32, start: u64| self.grind_on_idle_card(state, bits, start);
         self.pq_unit.rewrap(
             expected,
             succinct,
             pow_start,
             timeout.saturating_sub(started.elapsed()),
+            &relay,
         )
+    }
+
+    /// The Keccak STARK stage's query proof of work on a card (risc0-full §3.4, App. B.5,
+    /// simplified): the first idle CUDA risc0 worker (its slot free, its worker live, not demoted)
+    /// searches it with its kernel (`Grind`), bounded by the worker's 2^36-nonce limit and a 90 s
+    /// watchdog. `None` when every card is busy or none answers: the unit then grinds on its CPU. A
+    /// card that fails is skipped for the rest of the miner's run. `ZKMINER_PQ_GPU_GRIND=0` turns the
+    /// relay off.
+    fn grind_on_idle_card(&self, state: [u8; 32], bits: u32, start: u64) -> Option<(u64, String)> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        static DEMOTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        if std::env::var("ZKMINER_PQ_GPU_GRIND").as_deref() == Ok("0") {
+            return None;
+        }
+        let mut keys: Vec<&String> = self
+            .workers
+            .keys()
+            .filter(|k| k.starts_with("risc0:cuda"))
+            .collect();
+        keys.sort();
+        for key in keys {
+            if DEMOTED
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(key)
+            {
+                continue;
+            }
+            let entry = &self.workers[key];
+            let Ok(mut slot) = entry.slot.try_lock() else {
+                continue; // proving: the plan's grind beside a proof is not built
+            };
+            let Some(handle) = slot.handle.as_mut() else {
+                continue;
+            };
+            let request_id = 0x2000_0000_0000_0000 | NEXT.fetch_add(1, Ordering::Relaxed);
+            entry.intentional_kill.store(false, Ordering::Release);
+            if let Err(e) = handle.send(&WorkerCommand::Grind {
+                request_id,
+                state,
+                bits,
+                start,
+                max_nonces: 1 << 36,
+            }) {
+                tracing::warn!("Keccak STARK: {key} could not take the proof of work: {e:#}");
+                Self::mark_slot_failed(&mut slot, entry);
+                continue;
+            }
+            let _watchdog = ProvingWatchdog::new(
+                entry.pid.clone(),
+                entry.pid_starttime.clone(),
+                Duration::from_secs(90),
+                key.clone(),
+                entry.intentional_kill.clone(),
+            );
+            loop {
+                match handle.recv() {
+                    Ok(WorkerResponse::GrindResult {
+                        request_id: id,
+                        nonce,
+                        attempts,
+                        secs,
+                    }) if id == request_id => {
+                        tracing::info!(
+                            "Keccak STARK: {key} searched the {bits}-bit proof of work: {} after \
+                             {attempts} nonces in {secs:.2}s ({:.2} GH/s)",
+                            nonce.map_or("nothing".to_string(), |n| format!("{n:#x}")),
+                            attempts as f64 / secs.max(1e-9) / 1e9
+                        );
+                        return nonce.map(|n| (n, key.clone()));
+                    }
+                    Ok(WorkerResponse::Error {
+                        request_id: id,
+                        message,
+                        ..
+                    }) if id == request_id => {
+                        tracing::warn!(
+                            "Keccak STARK: {key} refused the proof of work ({message}): not asked again"
+                        );
+                        DEMOTED
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(key.clone());
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(e) => {
+                        tracing::warn!("Keccak STARK: {key} died during the proof of work: {e:#}");
+                        DEMOTED
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(key.clone());
+                        Self::mark_slot_failed(&mut slot, entry);
+                        break;
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub fn execute_cycles(

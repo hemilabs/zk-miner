@@ -97,7 +97,8 @@ use serde::{Deserialize, Serialize};
 /// gained `output` ([`OutputKind`]), appended last, and `ProofResult` gained `succinct`, appended
 /// last (the Poseidon2 succinct receipt a Keccak output is re-proven from). New, appended after
 /// every earlier variant: the CPU unit's `PqParams` / `PqParamsResult` and `Rewrap` /
-/// `RewrapResult`. A v19 worker would prove a Groth16 receipt for a Keccak job and return no
+/// `RewrapResult`, a CUDA worker's `Grind` / `GrindResult` (the query proof of work on a card), and
+/// the unit's `GrindNeeded` / `GrindNonce` with the host during a `Rewrap`. A v19 worker would prove a Groth16 receipt for a Keccak job and return no
 /// succinct receipt, so the handshake refuses it.
 pub const PROTOCOL_VERSION: u32 = 20;
 
@@ -401,6 +402,21 @@ pub enum WorkerCommand {
         succinct: Vec<u8>,
         pow_start: u64,
     },
+    /// A CUDA risc0 worker only (protocol 20): search the Keccak query proof of work on the card —
+    /// the smallest nonce at or after `start` (in nonce order, both words below P) whose
+    /// `keccak256(0x04 ‖ state ‖ BE64(nonce))` begins with `bits` zero bits, giving up after
+    /// `max_nonces` — and answer `GrindResult`. Other workers answer `Error`.
+    Grind {
+        request_id: u64,
+        state: [u8; 32],
+        bits: u32,
+        start: u64,
+        max_nonces: u64,
+    },
+    /// To the CPU unit during a `Rewrap` (protocol 20): the answer to its `GrindNeeded` of
+    /// `request_id` (the `Rewrap`'s): a nonce a card found (the unit checks it), or `None`, when the
+    /// unit grinds on its own CPU. Outside a `Rewrap` it is dropped.
+    GrindNonce { request_id: u64, nonce: Option<u64> },
 }
 
 /// Responses sent from worker to host via stdout.
@@ -613,6 +629,24 @@ pub enum WorkerResponse {
         stage_secs: f64,
         /// Seconds of that spent searching the 32-bit query proof of work.
         grind_secs: f64,
+        /// Whether a card's nonce (`GrindNonce`) was used, rather than the unit's CPU grinder.
+        grind_on_gpu: bool,
+    },
+    /// Answer to `Grind` (protocol 20): the nonce found, or `None` after `max_nonces`, with the
+    /// nonces searched and the search's seconds.
+    GrindResult {
+        request_id: u64,
+        nonce: Option<u64>,
+        attempts: u64,
+        secs: f64,
+    },
+    /// From the CPU unit during a `Rewrap` (protocol 20): its query proof of work to search, which
+    /// the host may hand to a card (`Grind`) and answer with `GrindNonce`.
+    GrindNeeded {
+        request_id: u64,
+        state: [u8; 32],
+        bits: u32,
+        start: u64,
     },
 }
 
