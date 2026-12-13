@@ -750,9 +750,6 @@ fn start_anvil(dir: &Path) -> Anvil {
     let mut cmd = Command::new(std::env::var("ANVIL").unwrap_or_else(|_| "anvil".into()));
     cmd.args(["--fork-url", &fork_url])
         .args(["--chain-id", &DEPLOYMENT.chain_id.to_string()])
-        // Known, so anvil need not ask the upstream RPC for it before it can start (it failed to,
-        // on a flaky RPC, and exited).
-        .args(["--fork-chain-id", &DEPLOYMENT.chain_id.to_string()])
         .args(["--host", "127.0.0.1", "--port", &port.to_string()])
         .args(["--block-time", "1"])
         // Every setup transaction is sent from an address anvil signs for.
@@ -772,6 +769,10 @@ fn start_anvil(dir: &Path) -> Anvil {
         .stderr(log);
     if let Some(b) = fork_block {
         cmd.args(["--fork-block-number", &b.to_string()]);
+        // Known, so anvil need not ask the upstream RPC for it before it can start (it failed to,
+        // on a flaky RPC, and exited). anvil accepts it only beside a fork block: at `latest` it
+        // refuses to start ("required arguments were not provided: --fork-block-number").
+        cmd.args(["--fork-chain-id", &DEPLOYMENT.chain_id.to_string()]);
     }
     die_with_parent(&mut cmd);
     let child = cmd
