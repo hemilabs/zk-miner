@@ -9,7 +9,7 @@
 #    /usr/lib and /System/Library (its libSystem load path rewritten), a universal (x86_64 + arm64)
 #    CLI, an unsigned CLI (LC_CODE_SIGNATURE removed by codesign), a BUILDINFO binaries_minos other
 #    than the binaries' minos, a file not in SHA256SUMS, a file that does not match it, a symbolic
-#    link, a non-Mach-O worker, (with --require-validated, as the release runs it) a kit whose
+#    link, a non-Mach-O worker, a kit without the Keccak STARK CPU unit, (with --require-validated, as the release runs it) a kit whose
 #    kernels were not compiled by the validated Metal compiler, and a README.md that does not
 #    describe the kit: one that claims offline archives the kit lacks (or, for a kit with archives,
 #    denies them), one that says there are none while metal-aot/ holds one, and a wrong kit size.
@@ -123,6 +123,10 @@ expect_fail "2i: a symbolic link" 'not a regular file' "$T/link/$name.tar.gz"
 variant notmacho; printf '#!/bin/sh\nexit 0\n' > "$T/notmacho/$name/provers/zkminer-prove-risc0-metal"
 resum "$T/notmacho/$name"; pack notmacho
 expect_fail "2j: a worker that is not a Mach-O program" 'is not a Mach-O file' "$T/notmacho/$name.tar.gz"
+
+variant nopq; rm -f "$T/nopq/$name/provers/zkminer-prove-risc0-cpu"
+resum "$T/nopq/$name"; pack nopq
+expect_fail "2n: no Keccak STARK CPU unit" 'no provers/zkminer-prove-risc0-cpu' "$T/nopq/$name.tar.gz"
 
 variant unvalidated; b=$T/unvalidated/$name/BUILDINFO
 sed -i.bak 's/^metal_compiler_validated=.*/metal_compiler_validated=no/' "$b"; rm -f "$b.bak"

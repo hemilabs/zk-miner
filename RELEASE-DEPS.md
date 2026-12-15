@@ -195,6 +195,7 @@ scripts/ci/macos-toolchains.sh "$TMPDIR/tools"
 #    check-macos-release.sh. AOT_ARCHES=none: the release kit has no offline archives.
 AOT_ARCHES=none scripts/ci/assemble-macos.sh dist/macos
 #    mac-build-worker = cargo build --locked --release -p zkminer-prove-risc0 --features metal --bin zkminer-prove-risc0-metal
+#                       cargo build --locked --release -p zkminer-prove-risc0 --features cpu --bin zkminer-prove-risc0-cpu
 #                       cargo build --locked --release -p zkminer-cli
 ```
 

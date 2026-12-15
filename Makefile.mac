@@ -7,10 +7,11 @@
 #                       each also runs alone as mac-test-risc0-<unit>
 #   mac-test-miner      zk-miner's macOS tests: the Metal worker's unit tests, discovery/dispatcher,
 #                       and one Warmup + Prove of the real worker over its IPC protocol
-#   mac-build-worker    Build zkminer-prove-risc0-metal and the zkminer CLI (release)
+#   mac-build-worker    Build zkminer-prove-risc0-metal, the Keccak STARK stage's CPU unit
+#                       (zkminer-prove-risc0-cpu) and the zkminer CLI (release)
 #   mac-build-aot       Build this Mac's offline (AOT) Metal archive set for the built worker
-#   mac-install-worker  Install the worker and its offline Metal archives into $(PROVERS_DIR), and warm
-#                       its GPU pipelines once
+#   mac-install-worker  Install the worker, the CPU unit and the worker's offline Metal archives into
+#                       $(PROVERS_DIR), and warm its GPU pipelines once
 #   mac-bench           Run the worker's own benchmark (BENCH_ONLY=fibonacci for one program)
 #
 # SP1 on Metal (hemilabs/sp1 sp1-gpu/docs/metal-port/PLAN.md, item ZS5; docs/metal-port-notes/SP1-ZS5.md):
@@ -98,6 +99,11 @@ JOBS ?= $(shell n=$${CARGO_BUILD_JOBS:-$$(sysctl -n hw.perflevel0.physicalcpu 2>
 
 WORKER     := zkminer-prove-risc0-metal
 WORKER_BIN := $(MAKEFILE_DIR)/target/release/$(WORKER)
+# The Keccak STARK stage's CPU unit (crates/zkminer-prover/src/pq_unit.rs): a risc0 worker built
+# without a GPU feature, which re-proves the Metal worker's succinct receipt for the Keccak STARK
+# proof systems. Without it the miner claims no Keccak STARK job.
+PQ_UNIT     := zkminer-prove-risc0-cpu
+PQ_UNIT_BIN := $(MAKEFILE_DIR)/target/release/$(PQ_UNIT)
 CLI_BIN    := $(MAKEFILE_DIR)/target/release/zkminer
 
 # Warm the installed worker's pipelines at install (1) or not (0); see mac-install-worker.
@@ -377,10 +383,10 @@ help:
 	@echo "  mac-check           - check this Mac and its toolchains, cargo check the Metal worker and CLI"
 	@echo "  mac-test-risc0      - the risc0 fork's Metal suites (also mac-test-risc0-{zkp,rv32im,recursion,keccak,groth16})"
 	@echo "  mac-test-miner      - zk-miner macOS tests (worker unit tests, discovery/dispatcher, IPC prove; MINER_IPC=0 skips the last)"
-	@echo "  mac-build-worker    - release build of $(WORKER) and zkminer"
+	@echo "  mac-build-worker    - release build of $(WORKER), $(PQ_UNIT) (the Keccak STARK CPU unit) and zkminer"
 	@echo "  mac-build-aot       - this Mac's offline Metal archive set for the built worker, into $(AOT_OUT)"
 	@echo "                        (AOT_ARCHES=<family ...> builds others)"
-	@echo "  mac-install-worker  - install $(WORKER) and its offline Metal archives into $(PROVERS_DIR), and warm"
+	@echo "  mac-install-worker  - install $(WORKER), $(PQ_UNIT) and the offline Metal archives into $(PROVERS_DIR), and warm"
 	@echo "                        its pipelines (WARM=0 skips; AOT=0 installs no archives; AOT_SRC=<set> installs that set)"
 	@echo "  mac-bench           - the worker's own benchmark (BENCH_ONLY=fibonacci for one program)"
 	@echo "  mac-check-sp1       - check this Mac for the SP1 build (Go, SP1 source, guest ELFs), cargo check $(SP1_WORKER)"
@@ -483,8 +489,9 @@ mac-test-miner:
 mac-build-worker:
 	@$(CARGO_ENV) $(MINER) \
 	$(MCARGO) build $(MLOCKED) --release -j $(JOBS) -p zkminer-prove-risc0 --features metal --bin $(WORKER) && \
+	$(MCARGO) build $(MLOCKED) --release -j $(JOBS) -p zkminer-prove-risc0 --features cpu --bin $(PQ_UNIT) && \
 	$(MCARGO) build $(MLOCKED) --release -j $(JOBS) -p zkminer-cli && \
-	ls -l "$(WORKER_BIN)" "$(CLI_BIN)"
+	ls -l "$(WORKER_BIN)" "$(PQ_UNIT_BIN)" "$(CLI_BIN)"
 
 # P31-M9b: the offline archive set of the built worker (scripts/mac/build-metal-aot.sh): metallibs
 # extracted from the worker binary, kernel names from risc0's dump tests (built once per risc0 kernel
@@ -508,7 +515,10 @@ mac-install-worker: mac-build-worker
 	@set -eo pipefail; mkdir -p "$(PROVERS_DIR)"; \
 	tmp="$(PROVERS_DIR)/.$(WORKER).tmp.$$$$"; \
 	cp "$(WORKER_BIN)" "$$tmp" && chmod 755 "$$tmp" && mv -f "$$tmp" "$(PROVERS_DIR)/$(WORKER)"; \
-	echo "installed $(PROVERS_DIR)/$(WORKER)"
+	echo "installed $(PROVERS_DIR)/$(WORKER)"; \
+	tmp="$(PROVERS_DIR)/.$(PQ_UNIT).tmp.$$$$"; \
+	cp "$(PQ_UNIT_BIN)" "$$tmp" && chmod 755 "$$tmp" && mv -f "$$tmp" "$(PROVERS_DIR)/$(PQ_UNIT)"; \
+	echo "installed $(PROVERS_DIR)/$(PQ_UNIT)"
 	@set -eo pipefail; inst="$(PROVERS_DIR)/$(WORKER)"; \
 	drop() { if [ -d "$(PROVERS_DIR)/metal-aot" ]; then rm -rf "$(PROVERS_DIR)/metal-aot"; \
 	  echo "$$1: removed the offline Metal archives of the previous install (built for another worker)"; fi; \

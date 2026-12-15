@@ -12,7 +12,8 @@
 #
 # On the tarball:
 # - it unpacks as one directory, zkminer-<version>-macos-arm64/, and its SHA256SUMS hold;
-# - every Mach-O file (the CLI, the worker) is arm64 only, links only /usr/lib and /System
+# - the Keccak STARK stage's CPU unit (provers/zkminer-prove-risc0-cpu) is there and executable;
+# - every Mach-O file (the CLI, the workers) is arm64 only, links only /usr/lib and /System
 #   libraries (otool -L: a Mac needs nothing installed), has LC_BUILD_VERSION minos = BUILDINFO's
 #   binaries_minos, and carries a valid (ad hoc, linker) signature, without which arm64 macOS kills it;
 # - every metallib the worker embeds targets BUILDINFO's metal_target (the Metal compiler's target,
@@ -162,11 +163,11 @@ echo "== $name"
 listed=$(cd "$k" && awk '{print $2}' SHA256SUMS | sort)
 present=$(cd "$k" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort)
 [ "$listed" = "$present" ] || bad "SHA256SUMS does not list exactly the kit's files: $(diff <(echo "$listed") <(echo "$present") | grep '^[<>]' | head -5 | tr '\n' ' ')"
-for f in zkminer provers/zkminer-prove-risc0-metal install.sh README.md LICENSE BUILDINFO \
+for f in zkminer provers/zkminer-prove-risc0-metal provers/zkminer-prove-risc0-cpu install.sh README.md LICENSE BUILDINFO \
          tools/install-metal-aot.sh tools/build-metal-aot.sh tools/macos-smoke.sh metal-aot; do
   [ -e "$k/$f" ] || bad "missing $f"
 done
-for f in zkminer provers/zkminer-prove-risc0-metal install.sh tools/install-metal-aot.sh tools/build-metal-aot.sh tools/macos-smoke.sh; do
+for f in zkminer provers/zkminer-prove-risc0-metal provers/zkminer-prove-risc0-cpu install.sh tools/install-metal-aot.sh tools/build-metal-aot.sh tools/macos-smoke.sh; do
   [ -x "$k/$f" ] || bad "$f is not executable"
 done
 info() { sed -n "s/^$1=//p" "$k/BUILDINFO"; }

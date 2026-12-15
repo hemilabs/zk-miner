@@ -17,9 +17,9 @@ For each tarball:
 - BUILDINFO: version equals the tarball's (and --version), commit equals --commit when given and
   commit_dirty=no; with --require-validated (the release), metal_compiler_validated=yes: the kernels
   were compiled by the validated Metal compiler (B9-M26), not by a runner's Xcode one;
-- zkminer and provers/zkminer-prove-risc0-metal are Mach-O programs; every Mach-O CPU file in the
-  kit is a thin arm64 image (not universal, not x86_64), links only /usr/lib/ and /System/Library/
-  libraries (no @rpath, @loader_path or @executable_path, nothing from Homebrew), has
+- zkminer, provers/zkminer-prove-risc0-metal and provers/zkminer-prove-risc0-cpu (the Keccak STARK
+  stage's CPU unit) are Mach-O programs; every Mach-O CPU file in the kit is a thin arm64 image (not
+  universal, not x86_64), links only /usr/lib/ and /System/Library/ libraries (no @rpath, @loader_path or @executable_path, nothing from Homebrew), has
   LC_BUILD_VERSION platform macOS with minos = BUILDINFO binaries_minos, and has a code signature
   (LC_CODE_SIGNATURE: arm64 macOS kills an unsigned program);
 - Metal GPU binary archives (metal-aot/*.binarchive, Mach-O files for the GPU's CPU type) are
@@ -69,7 +69,7 @@ LC_BUILD_VERSION = 0x32
 PLATFORM_MACOS = 1
 SYSTEM_PREFIXES = ('/usr/lib/', '/System/Library/')
 MAX_KIT = 1 << 30
-PROGRAMS = ('zkminer', 'provers/zkminer-prove-risc0-metal')
+PROGRAMS = ('zkminer', 'provers/zkminer-prove-risc0-metal', 'provers/zkminer-prove-risc0-cpu')
 SP1_PROGRAMS = ('provers/zkminer-prove-sp1', 'provers/sp1-gpu-server-metal')
 SP1_FILES = SP1_PROGRAMS + ('tools/sp1-groth16.sh', 'tools/sp1-groth16.sha256')
 # What the SP1 worker reads to turn SP1 on Metal on (zkminer_prover_protocol SP1_METAL_ENV, KS1).

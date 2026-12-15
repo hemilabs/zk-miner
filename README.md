@@ -396,7 +396,7 @@ Never set `RISC0_SKIP_BUILD` (the Makefile refuses to run with it).
 
 ```bash
 make -f Makefile.mac mac-check            # this Mac and its toolchains, then cargo check
-make -f Makefile.mac mac-build-worker     # target/release/zkminer-prove-risc0-metal and zkminer
+make -f Makefile.mac mac-build-worker     # target/release/zkminer-prove-risc0-{metal,cpu} and zkminer
 make -f Makefile.mac mac-install-worker   # into ~/.zkminer/provers, then warm the GPU pipelines
 make -f Makefile.mac mac-test-miner       # zk-miner's macOS tests
 make -f Makefile.mac mac-test-risc0       # the fork's Metal conformance suites
@@ -406,8 +406,8 @@ make -f Makefile.mac mac-bench BENCH_ONLY=fibonacci
 | Target | What it runs | Time on a 36 GB M5 Max (warm caches, other work running) |
 |---|---|---|
 | `mac-check` | prerequisite checks (the worker's own refusal rules, the Metal compiler, rzup toolchains, the Groth16 component, the fork), then `cargo check` of the Metal worker and the CLI | ~4.5 min from an empty target dir |
-| `mac-build-worker` | `cargo build --release` of `zkminer-prove-risc0-metal` (`--features metal`) and `zkminer-cli` | ~6 min from an empty target dir (with the compiled Metal libraries already in the risc0 build cache, `~/Library/Caches/com.risczero.RISC-Zero.risc0`; a machine's first build also compiles those); ~35 s with nothing changed (the worker's build script always reruns) |
-| `mac-install-worker` | copies the worker into `PROVERS_DIR` (default `~/.zkminer/provers`; copy then rename, so a running worker is never modified in place), then proves fibonacci once with it to warm the pipelines (`WARM=0` skips) | ~1 min warm; add the cold warm-up below on a new machine |
+| `mac-build-worker` | `cargo build --release` of `zkminer-prove-risc0-metal` (`--features metal`), the Keccak STARK CPU unit `zkminer-prove-risc0-cpu` (`--features cpu`) and `zkminer-cli` | ~6 min from an empty target dir (with the compiled Metal libraries already in the risc0 build cache, `~/Library/Caches/com.risczero.RISC-Zero.risc0`; a machine's first build also compiles those); ~35 s with nothing changed (the worker's build script always reruns) |
+| `mac-install-worker` | copies the worker and the CPU unit into `PROVERS_DIR` (default `~/.zkminer/provers`; copy then rename, so a running worker is never modified in place), then proves fibonacci once with it to warm the pipelines (`WARM=0` skips) | ~1 min warm; add the cold warm-up below on a new machine |
 | `mac-test-miner` | the worker's unit tests, `zkminer-prover` `discovery::`/`dispatcher::`, and the real worker over its IPC protocol: Capabilities, Warmup (pipelines + a verified Groth16 proof), one Prove (`MINER_IPC=0` skips this one) | ~4 min |
 | `mac-test-risc0` | in `RISC0_DIR`: `risc0-zkp` `hal::metal`, `risc0-circuit-rv32im` `prove::`, `risc0-circuit-recursion`, `risc0-circuit-keccak`, `risc0-groth16-sys` and `risc0-groth16`; each also alone as `mac-test-risc0-{zkp,rv32im,recursion,keccak,groth16}` | ~5 min once built |
 | `mac-bench` | builds, then `zkminer-prove-risc0-metal --benchmark` (the miner's suite: a discarded fibonacci warm-up, the five programs, then the zkOP/s scoring proofs; about 4.2 min (254 s) at po2 20; `BENCH_ONLY=<program>` runs the warm-up and that program) | ~1 min for fibonacci (the warm-up alone) |
@@ -1800,7 +1800,9 @@ cargo test -p zkminer-cli --test localnet -- --ignored --nocapture --test-thread
 ```
 
 On a Mac, build the Metal worker (`--features metal --bin zkminer-prove-risc0-metal`) and point
-`ZKMINER_LOCALNET_RISC0_WORKER` at `target/release/zkminer-prove-risc0-metal`. Foundry 1.5.1
+`ZKMINER_LOCALNET_RISC0_WORKER` at `target/release/zkminer-prove-risc0-metal`; the Keccak STARK test
+also needs the CPU unit (`--features cpu --bin zkminer-prove-risc0-cpu`, or `make -f Makefile.mac
+mac-build-worker`, which builds both). Foundry 1.5.1
 (`anvil`) is the version the HemiProve reference daemons support.
 
 - **`watch_only_reports_every_job`** (CPU only) runs `zkminer run --watch-only`, as the staked

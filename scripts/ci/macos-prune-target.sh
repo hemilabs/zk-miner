@@ -10,9 +10,9 @@
 #   tests then reuse the build (the worker's build script, which builds the guests, does not rerun:
 #   its inputs, the guest sources, are unchanged).
 # default: keeps only what assemble-macos.sh ASSEMBLE_SKIP_BUILD=1 reads: target/release/zkminer,
-#   target/release/zkminer-prove-risc0-metal and target/macos-kit (the Metal compiler wrapper
-#   directory). Everything else under target/ (deps, build script outputs, the guests, test
-#   binaries) goes.
+#   target/release/zkminer-prove-risc0-metal, target/release/zkminer-prove-risc0-cpu (the Keccak
+#   STARK CPU unit) and target/macos-kit (the Metal compiler wrapper directory). Everything else
+#   under target/ (deps, build script outputs, the guests, test binaries) goes.
 set -euo pipefail
 guests=0
 [ "${1:-}" = --guests ] && { guests=1; shift; }
@@ -48,7 +48,7 @@ if [ $guests = 1 ]; then
   exit 0
 fi
 
-keep=(release/zkminer release/zkminer-prove-risc0-metal)
+keep=(release/zkminer release/zkminer-prove-risc0-metal release/zkminer-prove-risc0-cpu)
 for k in "${keep[@]}"; do [ -x "$t/$k" ] || { echo "::error::macos-prune-target: no $t/$k" >&2; exit 1; }; done
 for e in "$t"/* "$t"/.[!.]*; do
   [ -e "$e" ] || continue
@@ -60,7 +60,7 @@ done
 for e in "$t"/release/* "$t"/release/.[!.]*; do
   [ -e "$e" ] || continue
   case ${e#"$t"/} in
-    release/zkminer|release/zkminer-prove-risc0-metal) ;;
+    release/zkminer|release/zkminer-prove-risc0-metal|release/zkminer-prove-risc0-cpu) ;;
     *) rm -rf "$e" ;;
   esac
 done

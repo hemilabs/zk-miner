@@ -154,7 +154,8 @@ read in shell), and that `ZKMINER_SP1_METAL`, when set, decides over both (KS1E)
 
 `install.sh` writes `<prefix>/install-manifest`, the absolute paths of the files it installed
 (KS1D, U2). `--uninstall` removes the manifest's files and also every name any kit has installed
-(`zkminer`, `provers/zkminer-prove-risc0-metal`, `provers/metal-aot`, `provers/zkminer-prove-sp1`,
+(`zkminer`, `provers/zkminer-prove-risc0-metal`, `provers/zkminer-prove-risc0-cpu`,
+`provers/metal-aot`, `provers/zkminer-prove-sp1`,
 `provers/sp1-gpu-server-metal`, `~/.sp1/bin/sp1-gpu-server-metal`), so an install by an older kit
 without a manifest goes too, whichever kit's `--uninstall` runs it (the RISC Zero kit's removes an
 SP1 install). From the manifest it takes only paths under the prefix or `~/.sp1/bin`, and never a
@@ -179,6 +180,7 @@ update section says to stop `zkminer run` first.
 zkminer-<version>-macos-arm64/
 ├── zkminer                              CLI            -> ~/.zkminer/zkminer
 ├── provers/zkminer-prove-risc0-metal    Metal worker   -> ~/.zkminer/provers/
+├── provers/zkminer-prove-risc0-cpu      Keccak STARK CPU unit -> ~/.zkminer/provers/
 ├── metal-aot/                           empty in the release kit; with an archive set: *.binarchive,
 │                                        manifest.jsonl, SHA256SUMS, WORKER
 │                                                       -> ~/.zkminer/provers/metal-aot (validated family only)
