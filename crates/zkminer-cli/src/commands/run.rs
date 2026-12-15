@@ -4612,6 +4612,13 @@ pub async fn run(
     // The Keccak STARK CPU unit, now that the pool that holds it exists (its ids' adapters were
     // checked above).
     check_pq_unit().await;
+    // The Keccak STARK session uploader keys; what the last run recorded at their nonces is
+    // settled in the background.
+    pq::init_uploaders(
+        &client,
+        &config,
+        zkminer_prover::engine::worker_pool().map_or(1, |p| p.proving_gpu_count()),
+    );
     // SP1's one-time setup, in the background: SP1 jobs are not claimed until it is done (see the
     // pre-claim gate), and everything else proceeds meanwhile. Not when watching: it proves on the
     // GPU, and a watch-only run proves nothing.
@@ -15840,10 +15847,12 @@ async fn process_job_lifecycle(
         );
         for t in &report.txs {
             tracing::info!(
-                "PQ-TX {} {} {} nonce={} block={} gas_used={} gas_limit={} bytes={} secs={:.1}",
+                "PQ-TX {} {} {} from={} nonce={} block={} gas_used={} gas_limit={} bytes={} \
+                 secs={:.1}",
                 short_id(job_id),
                 t.what,
                 t.hash,
+                t.from,
                 t.nonce,
                 t.block,
                 t.gas_used,
