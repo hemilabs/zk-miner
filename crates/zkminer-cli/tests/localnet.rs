@@ -3457,7 +3457,9 @@ alloy::sol! {
 /// statement is submitted before the miner starts, so the miner finds both in its backfill and
 /// claims them together. Each claim must get exactly one Keccak stage (one `Rewrap` on the CPU unit)
 /// and one session, whatever number of its jobs: the others wait for that stage's fact (or find
-/// it), and at least one job must have waited for another's stage.
+/// it), and at least one job must have waited for another's stage. The miner prices the hash jobs
+/// (`[witness] hemi_per_eth` set, `[dev] da_backlog_bytes = 0`: anvil's receipts carry no DA
+/// figures), so every job must also pass the claim gate's pricing and time reserve.
 #[tokio::test]
 #[ignore = "needs the CUDA risc0 worker, the CPU unit, a GPU and anvil"]
 async fn mines_keccak_stark_jobs() {
@@ -3513,6 +3515,16 @@ async fn mines_keccak_stark_jobs() {
         world.submit_job(Case::Fields, program, 1).await;
     }
     let config = world.write_config(&dir.0, &worker, true);
+    {
+        // The hash ids are priced in ETH and need the DA backlog read: anvil's receipts carry no DA
+        // figures, so the fixed reading of a local test network stands in.
+        let mut c = ZkMinerConfig::load(Some(&config)).expect("read the miner config back");
+        c.witness.hemi_per_eth = Some(1.0);
+        c.witness.hemi_per_eth_expires =
+            Some((chrono::Utc::now() + chrono::Duration::days(20)).to_rfc3339());
+        c.dev.da_backlog_bytes = Some(0);
+        c.save(Some(&config)).expect("write the miner config");
+    }
     // The CPU unit beside the GPU worker, where the miner looks for it.
     let link = dir.0.join("provers").join(unit.file_name().unwrap());
     let _ = std::fs::remove_file(&link);

@@ -78,6 +78,11 @@ pub(super) struct Stages {
 /// The process's stages.
 static STAGES: LazyLock<Arc<Stages>> = LazyLock::new(|| Arc::new(Stages::default()));
 
+/// How many claims' stages run now in this process (the CPU unit's queue ahead of a new one).
+pub(super) fn running() -> usize {
+    STAGES.running()
+}
+
 /// How a job joined its claim's stage.
 pub(super) enum Joined {
     /// It runs the stage.
@@ -153,6 +158,14 @@ impl Stages {
                 })
             }
         }
+    }
+
+    /// How many claims' stages are running now (each a `Rewrap` on the CPU unit, or an upload).
+    pub(super) fn running(&self) -> usize {
+        self.lock()
+            .values()
+            .filter(|s| matches!(s.stage(), Stage::Running { .. }))
+            .count()
     }
 }
 
@@ -496,9 +509,11 @@ mod tests {
         let mut b = wait(s.join(FACTS, claim, job(2), false));
         let mut c = wait(s.join(FACTS, claim, job(3), true));
         assert_eq!(b.leader(), Some(job(1)));
+        assert_eq!(s.running(), 1);
         // Another claim, or the same claim on another registry, is staged apart.
         let other = lead(s.join(FACTS, B256::repeat_byte(0xc2), job(4), false));
         let elsewhere = lead(s.join(Address::repeat_byte(1), claim, job(5), false));
+        assert_eq!(s.running(), 3);
         a.finish(77);
         for w in [&mut b, &mut c] {
             match w.next().await {
@@ -510,6 +525,7 @@ mod tests {
         // Done slots are forgotten: a later job of the claim leads (and reads the registry).
         let later = lead(s.join(FACTS, claim, job(6), false));
         drop(later);
+        assert_eq!(s.running(), 0);
         assert!(s.lock().is_empty(), "nothing left behind");
     }
 

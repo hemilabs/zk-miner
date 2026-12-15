@@ -508,6 +508,7 @@ async fn miner_brain(state: SharedState) {
                         // Name the card, so the duration above and the electricity charged
                         // describe the same device.
                         device_watts: device_watts_for(device),
+                        onchain_cost: 0,
                     };
 
                     let eval = evaluator::evaluate_job(
@@ -623,6 +624,7 @@ async fn miner_brain(state: SharedState) {
                             throughput,
                             max_price: top_job.info.max_price,
                             device_watts,
+                            onchain_cost: 0,
                         };
                         let eval = evaluator::evaluate_job(
                             &benchmarks,
