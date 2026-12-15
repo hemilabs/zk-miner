@@ -28,6 +28,8 @@ use zkminer_chain::adapter::AdapterInfo;
 mod witness;
 // The RISC Zero Keccak STARK route's host side (plan risc0-full §7).
 mod pq;
+// One Keccak stage and one session per claim, shared by the jobs of that claim.
+mod pq_share;
 
 /// The collateral cap: what one job, the unsettled jobs of one program or submitter, and every lock
 /// held here together, may lock.
@@ -15804,7 +15806,7 @@ async fn process_job_lifecycle(
             );
         }
         let stage_started = std::time::Instant::now();
-        let (proof_bytes, report) = pq::keccak_stark_stage(
+        let (proof_bytes, report, served) = pq_share::keccak_stark_stage(
             pool,
             client,
             job_id,
@@ -15821,11 +15823,12 @@ async fn process_job_lifecycle(
         .with_context(|| format!("the Keccak STARK stage of {}", short_id(job_id)))?;
         let gas: u64 = report.txs.iter().map(|t| t.gas_used).sum();
         tracing::info!(
-            "PQ-TIMING {} {}: gpu_proof={:.1}s rewrap_wall={:.1}s unit_stage={:.1}s grind={:.1}s \
-             grind_on={} host_check={:.2}s upload={:.1}s session_txs={} session_gas={} fact_block={} \
-             total={:.1}s",
+            "PQ-TIMING {} {}: stage={} gpu_proof={:.1}s rewrap_wall={:.1}s unit_stage={:.1}s \
+             grind={:.1}s grind_on={} host_check={:.2}s upload={:.1}s session_txs={} session_gas={} \
+             fact_block={} total={:.1}s",
             short_id(job_id),
             ps.label(),
+            served.label(),
             proof.duration.as_secs_f64(),
             report.rewrap_wall_secs,
             report.unit_stage_secs,
