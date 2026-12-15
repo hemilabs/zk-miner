@@ -389,7 +389,11 @@ fn chunk_data(sid: B256, qs: &[usize]) -> Vec<u8> {
 /// A session for claim `keccak256(seed)` planned as the codec plans it: unbound, queries 0..15 in
 /// position order as 8 + 8 and query 16 alone, last; bound, 9 + 8.
 fn session(seed: &str, bound: bool) -> Session {
-    let claim = keccak256(seed.as_bytes());
+    session_for_claim(seed, keccak256(seed.as_bytes()), bound)
+}
+
+/// [`session`] for a given claim (another seal of the same statement: another session id).
+fn session_for_claim(seed: &str, claim: B256, bound: bool) -> Session {
     let mut fixed = claim.to_vec();
     let mut f = keccak256([seed.as_bytes(), b"fixed"].concat());
     while fixed.len() < FIXED_LEN {
@@ -592,6 +596,47 @@ async fn several_keys_carry_concurrent_sessions() {
             assert_eq!(rec.hash(), *t.inner.tx_hash());
         }
     }
+}
+
+/// Two jobs of one claim (FULL and FIELDS on the same statement) at once: the second waits for
+/// the first's session and finds the fact, sending nothing, though another key is free.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs anvil"]
+async fn jobs_of_one_claim_upload_one_session() {
+    let w = World::new("one-claim").await;
+    let probe = Probe::new(3_600);
+    let pool = Arc::new(
+        UploaderPool::new(&w.client, policy(2, Backlog::Known(0)), None, probe.probe()).unwrap(),
+    );
+    let half = U256::from(pool.policy().top_up_wei / 2);
+    for a in pool.addresses() {
+        rpc(&w.provider, "anvil_setBalance", json!([a, half])).await;
+    }
+    let claim = keccak256(b"one statement");
+    let a = session_for_claim("one-claim-a", claim, false);
+    let b = session_for_claim("one-claim-b", claim, false);
+    assert_ne!(a.session_id(), b.session_id());
+    let (ua, ub) = tokio::join!(pool.upload(&a), pool.upload(&b));
+    let (ua, ub) = (ua.unwrap(), ub.unwrap());
+    let (sent, skipped) = if ua.txs.is_empty() {
+        (ub, ua)
+    } else {
+        (ua, ub)
+    };
+    assert_eq!(sent.txs.len(), 4);
+    assert!(skipped.already_verified && skipped.txs.is_empty());
+    assert_eq!(skipped.fact_block, sent.fact_block);
+    assert_ne!(w.fact(claim).await, 0);
+    assert_eq!(
+        w.done(if sent.session_id == a.session_id() {
+            b.session_id()
+        } else {
+            a.session_id()
+        })
+        .await,
+        0,
+        "the other seal's session was never opened"
+    );
 }
 
 /// A crash with a session transaction recorded but never reaching the node, then with one still

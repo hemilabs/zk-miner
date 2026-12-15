@@ -242,6 +242,9 @@ pub struct UploaderPool {
     stats: Mutex<Stats>,
     funding: tokio::sync::Mutex<()>,
     reading: Mutex<Option<(Instant, Backlog)>>,
+    /// One session per claim at a time: jobs sharing a claim (one statement) wait for the first
+    /// one's fact instead of uploading a session each.
+    claims: Mutex<HashMap<B256, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// What to send.
@@ -398,6 +401,7 @@ impl UploaderPool {
             stats: Mutex::new(Stats::default()),
             funding: tokio::sync::Mutex::new(()),
             reading: Mutex::new(None),
+            claims: Mutex::new(HashMap::new()),
         })
     }
 
@@ -501,6 +505,38 @@ impl UploaderPool {
             session_id: sid,
             ..Default::default()
         };
+        // Another job of the same claim uploading now: its fact serves this job too.
+        let gate = self
+            .claims
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(s.claim)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let one_per_claim = match gate.clone().try_lock_owned() {
+            Ok(g) => g,
+            Err(_) => {
+                tracing::info!(
+                    "{}: Keccak STARK: another job's session for claim {} is in progress; waiting \
+                     for its fact",
+                    short(s.job_id),
+                    s.claim
+                );
+                gate.clone().lock_owned().await
+            }
+        };
+        let r = self.upload_one(s, &mut out).await;
+        drop(one_per_claim);
+        {
+            let mut m = self.claims.lock().unwrap_or_else(|p| p.into_inner());
+            if Arc::strong_count(&gate) <= 2 {
+                m.remove(&s.claim);
+            }
+        }
+        r.map(|()| out)
+    }
+
+    async fn upload_one(&self, s: &Session, out: &mut Uploaded) -> Result<()> {
         let before = self
             .retry_read("Facts.verifiedAt", || {
                 verified_at(&self.client, s.facts, s.claim, None)
@@ -509,20 +545,20 @@ impl UploaderPool {
         if before != 0 {
             out.already_verified = true;
             out.fact_block = before;
-            return Ok(out);
+            return Ok(());
         }
         let mut lock = self.lock_running(s.job_id).await?;
         let bound = !s.withheld_last;
         let mut lease = self
             .lease(s.job_id, &mut lock, rules::session_txs(None, bound))
             .await?;
-        let r = self.run(&mut lease.guard, s, &mut out, lock).await;
+        let r = self.run(&mut lease.guard, s, out, lock).await;
         if r.is_err() {
             // Whatever is left at its nonces is settled at the next lease.
             lease.guard.next = None;
             lease.guard.replace = None;
         }
-        r.map(|()| out)
+        r
     }
 
     async fn run(
