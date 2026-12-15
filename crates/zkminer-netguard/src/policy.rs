@@ -381,7 +381,12 @@ pub struct Vetted {
 impl Vetted {
     /// A vetted connection as a test stages it (test builds only: the `test-util` feature).
     #[cfg(any(test, feature = "test-util"))]
-    pub fn staged(addr: SocketAddr, connect: SocketAddr, source: Option<IpAddr>, interface: Option<u32>) -> Self {
+    pub fn staged(
+        addr: SocketAddr,
+        connect: SocketAddr,
+        source: Option<IpAddr>,
+        interface: Option<u32>,
+    ) -> Self {
         Vetted {
             addr,
             connect: unmapped(connect),
@@ -504,7 +509,14 @@ fn admit_from(
     facts: &HostFacts,
     extra_deny: &[Prefix],
 ) -> Result<(), Denied> {
-    admit_inner(mode, addr.ip(), Some(addr.port()), Some(src), facts, extra_deny)
+    admit_inner(
+        mode,
+        addr.ip(),
+        Some(addr.port()),
+        Some(src),
+        facts,
+        extra_deny,
+    )
 }
 
 fn admit_inner(
@@ -572,15 +584,13 @@ fn admit_inner(
     // Review r2 R2-NG-3: the kernel applies the policy rules exactly; the tables above are the
     // prefix model, which a destination rule into a default-only table slipped past.
     facts.kernel_verdict_from(ip, dport, src)?;
-    facts
-        .path_known(ip)
-        .map_err(|path| {
-            if facts.relearning(path) {
-                Denied::PublicAddressRelearning { ip, path }
-            } else {
-                Denied::PublicAddressUnknown { ip, path }
-            }
-        })?;
+    facts.path_known(ip).map_err(|path| {
+        if facts.relearning(path) {
+            Denied::PublicAddressRelearning { ip, path }
+        } else {
+            Denied::PublicAddressUnknown { ip, path }
+        }
+    })?;
     // Re-judged with every snapshot: a tunnel that became the uplink after startup is refused
     // like one there at startup.
     let gaps = facts.config_gaps();
@@ -1196,7 +1206,8 @@ impl NetPolicy {
             return Ok(());
         }
         self.admit_to(addr)?;
-        self.decide_near(addr, &Pin::default(), deadline).map(|_| ())
+        self.decide_near(addr, &Pin::default(), deadline)
+            .map(|_| ())
     }
 
     /// The near-hop decision for `addr` from `pin` (an IPv4-mapped address probed as its IPv4
@@ -1232,7 +1243,11 @@ impl NetPolicy {
     /// far probe left from that source, or the evidence is refused). [`Self::recheck_connected`] checks the connection
     /// against it. Connect right after it. Blocking, like [`Self::vet_connection`].
     pub fn vet_path(&self, addr: SocketAddr, connect: SocketAddr) -> Result<Vetted, Denied> {
-        self.vet_path_until(addr, connect, Instant::now() + crate::nearhop::DECIDE_BUDGET)
+        self.vet_path_until(
+            addr,
+            connect,
+            Instant::now() + crate::nearhop::DECIDE_BUDGET,
+        )
     }
 
     /// [`Self::vet_path`], given up on at `deadline` ([`Self::vet_connection_until`]).
@@ -1264,7 +1279,9 @@ impl NetPolicy {
                 crate::printable(&e.to_string(), 120)
             ),
         };
-        let source = kernel.map_or_else(|| source_for(connect), Ok).map_err(route_failed)?;
+        let source = kernel
+            .map_or_else(|| source_for(connect), Ok)
+            .map_err(route_failed)?;
         // The probes leave as the connection will (a test's stand-in for a public address is
         // probed by the test's own probe, from anywhere).
         let real = connect == unmapped(addr);
@@ -1327,7 +1344,13 @@ impl NetPolicy {
         // the kernel refuses for that address).
         let src = (vetted.connect == unmapped(vetted.addr)).then(|| unmapped_ip(local.ip()));
         let judge = |f: &HostFacts| match src {
-            Some(src) => admit_from(self.mode, vetted.addr, src, &f.without_verdicts(), &self.deny),
+            Some(src) => admit_from(
+                self.mode,
+                vetted.addr,
+                src,
+                &f.without_verdicts(),
+                &self.deny,
+            ),
             None => admit_to(self.mode, vetted.addr, &f.without_verdicts(), &self.deny),
         };
         match judge(&self.facts()) {
@@ -2111,7 +2134,9 @@ mod tests {
         assert!(text.contains(why), "{text}");
         assert!(!text.contains("still being learned"), "{text}");
         assert_ne!(
-            admit(NetMode::Public, ip("1.1.1.1"), &f, &[]).err().map(|d| d.to_string().contains("NAT64")),
+            admit(NetMode::Public, ip("1.1.1.1"), &f, &[])
+                .err()
+                .map(|d| d.to_string().contains("NAT64")),
             Some(true)
         );
     }
@@ -2125,7 +2150,8 @@ mod tests {
         let facts = |uplink: u64| HostFacts::new(vec![], vec![]).on_nat64_uplink(uplink);
         let a: SocketAddr = "9.9.9.9:443".parse().unwrap();
         let far = FixedProbe::far();
-        let p = NetPolicy::with_facts(NetMode::Public, facts(0x0f_a12), vec![]).with_near_probe(far.clone());
+        let p = NetPolicy::with_facts(NetMode::Public, facts(0x0f_a12), vec![])
+            .with_near_probe(far.clone());
         for n in 1..=3 {
             assert_eq!(p.vet_connection(a), Ok(()));
             assert_eq!(far.asked.lock().unwrap().len(), n, "asked each time");
@@ -2143,7 +2169,10 @@ mod tests {
         let v6 = ip("2606:4700:4700::1111");
         assert_eq!(admit(NetMode::Public, v6, &f, &[]), Ok(()));
         crate::nat64::mark_unheld_now(uplink, "test: named too many");
-        assert!(matches!(admit(NetMode::Public, v6, &f, &[]), Err(Denied::Nat64Unheld { .. })));
+        assert!(matches!(
+            admit(NetMode::Public, v6, &f, &[]),
+            Err(Denied::Nat64Unheld { .. })
+        ));
         assert_eq!(admit(NetMode::Public, v6, &plain, &[]), Ok(()));
         assert_eq!(admit(NetMode::Public, ip("1.1.1.1"), &f, &[]), Ok(()));
     }

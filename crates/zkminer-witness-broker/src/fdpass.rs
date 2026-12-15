@@ -22,7 +22,8 @@ use tokio::io::Interest;
 use zkminer_witness::ipc::{FrameError, FRAME_HEADER_BYTES};
 
 /// The seals on every artifact memfd: no further seals, no size change, no writes.
-pub const ARTIFACT_SEALS: libc::c_int = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+pub const ARTIFACT_SEALS: libc::c_int =
+    libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
 
 /// One received frame and the fd attached to its header, if any.
 #[derive(Debug)]
@@ -48,7 +49,10 @@ const RECV_CMSG_WORDS: usize = 16;
 /// One `sendmsg` of `data`, with `fd` as `SCM_RIGHTS` ancillary data if given. `MSG_NOSIGNAL`: a
 /// closed peer is `EPIPE`, never `SIGPIPE`.
 pub(crate) fn sendmsg_once(sock: RawFd, data: &[u8], fd: Option<RawFd>) -> io::Result<usize> {
-    let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut libc::c_void, iov_len: data.len() };
+    let mut iov = libc::iovec {
+        iov_base: data.as_ptr() as *mut libc::c_void,
+        iov_len: data.len(),
+    };
     // u64 words keep the control buffer aligned for cmsghdr.
     let mut cbuf = [0u64; 4];
     // SAFETY: an all-zero msghdr is a valid empty message.
@@ -81,8 +85,15 @@ pub(crate) fn sendmsg_once(sock: RawFd, data: &[u8], fd: Option<RawFd>) -> io::R
 
 /// One `recvmsg` into `buf`; every `SCM_RIGHTS` fd that arrives is pushed to `fds` (owned, so
 /// closed if the caller drops it). Truncated ancillary data is an error.
-pub(crate) fn recvmsg_once(sock: RawFd, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<usize> {
-    let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+pub(crate) fn recvmsg_once(
+    sock: RawFd,
+    buf: &mut [u8],
+    fds: &mut Vec<OwnedFd>,
+) -> io::Result<usize> {
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
     let mut cbuf = [0u64; RECV_CMSG_WORDS];
     // SAFETY: an all-zero msghdr is a valid empty message.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -111,7 +122,10 @@ pub(crate) fn recvmsg_once(sock: RawFd, buf: &mut [u8], fds: &mut Vec<OwnedFd>) 
         }
     }
     if msg.msg_flags & libc::MSG_CTRUNC != 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "ancillary data truncated"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ancillary data truncated",
+        ));
     }
     Ok(n as usize)
 }
@@ -127,7 +141,12 @@ pub(crate) fn retry_eintr<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result
 
 /// Writes one frame `kind ‖ len ‖ payload` on a blocking socket, with `fd` attached to its first
 /// byte.
-pub fn send_with_fd(sock: &UnixStream, kind: u8, payload: &[u8], fd: Option<BorrowedFd<'_>>) -> io::Result<()> {
+pub fn send_with_fd(
+    sock: &UnixStream,
+    kind: u8,
+    payload: &[u8],
+    fd: Option<BorrowedFd<'_>>,
+) -> io::Result<()> {
     let buf = frame_bytes(kind, payload)?;
     let raw = sock.as_raw_fd();
     let mut off = retry_eintr(|| sendmsg_once(raw, &buf, fd.map(|f| f.as_raw_fd())))?;
@@ -174,22 +193,35 @@ pub async fn send_with_fd_async(
     let buf = frame_bytes(kind, payload)?;
     let raw = sock.as_raw_fd();
     let fd = fd.map(|f| f.as_raw_fd());
-    let mut off = sock.async_io(Interest::WRITABLE, || retry_eintr(|| sendmsg_once(raw, &buf, fd))).await?;
+    let mut off = sock
+        .async_io(Interest::WRITABLE, || {
+            retry_eintr(|| sendmsg_once(raw, &buf, fd))
+        })
+        .await?;
     while off < buf.len() {
-        off += sock.async_io(Interest::WRITABLE, || retry_eintr(|| sendmsg_once(raw, &buf[off..], None))).await?;
+        off += sock
+            .async_io(Interest::WRITABLE, || {
+                retry_eintr(|| sendmsg_once(raw, &buf[off..], None))
+            })
+            .await?;
     }
     Ok(())
 }
 
 /// Async [`recv_with_fd`] on a tokio socket.
-pub async fn recv_with_fd_async(sock: &tokio::net::UnixStream, max: u32) -> Result<Option<FdFrame>, FrameError> {
+pub async fn recv_with_fd_async(
+    sock: &tokio::net::UnixStream,
+    max: u32,
+) -> Result<Option<FdFrame>, FrameError> {
     let raw = sock.as_raw_fd();
     let mut header = [0u8; FRAME_HEADER_BYTES];
     let mut fds = Vec::new();
     let mut got = 0;
     while got < header.len() {
         let n = sock
-            .async_io(Interest::READABLE, || retry_eintr(|| recvmsg_once(raw, &mut header[got..], &mut fds)))
+            .async_io(Interest::READABLE, || {
+                retry_eintr(|| recvmsg_once(raw, &mut header[got..], &mut fds))
+            })
             .await?;
         if n == 0 {
             return eof(got);
@@ -202,7 +234,9 @@ pub async fn recv_with_fd_async(sock: &tokio::net::UnixStream, max: u32) -> Resu
     got = 0;
     while got < len {
         let n = sock
-            .async_io(Interest::READABLE, || retry_eintr(|| recvmsg_once(raw, &mut payload[got..], &mut late)))
+            .async_io(Interest::READABLE, || {
+                retry_eintr(|| recvmsg_once(raw, &mut payload[got..], &mut late))
+            })
             .await?;
         if n == 0 {
             return eof(1);
@@ -228,17 +262,27 @@ fn check_len(header: &[u8; FRAME_HEADER_BYTES], max: u32) -> Result<usize, Frame
     Ok(len as usize)
 }
 
-fn finish(kind: u8, payload: Vec<u8>, mut fds: Vec<OwnedFd>, late: Vec<OwnedFd>) -> Result<Option<FdFrame>, FrameError> {
+fn finish(
+    kind: u8,
+    payload: Vec<u8>,
+    mut fds: Vec<OwnedFd>,
+    late: Vec<OwnedFd>,
+) -> Result<Option<FdFrame>, FrameError> {
     if !late.is_empty() || fds.len() > 1 {
         return Err(FrameError::Malformed);
     }
-    Ok(Some(FdFrame { kind, payload, fd: fds.pop() }))
+    Ok(Some(FdFrame {
+        kind,
+        payload,
+        fd: fds.pop(),
+    }))
 }
 
 /// A new memfd that can be sealed (`MFD_ALLOW_SEALING | MFD_CLOEXEC`).
 pub fn memfd(name: &CStr) -> io::Result<File> {
     // SAFETY: a valid NUL-terminated name; the returned fd is new and owned here.
-    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC) };
+    let fd =
+        unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -270,11 +314,17 @@ pub fn seals(fd: BorrowedFd<'_>) -> io::Result<libc::c_int> {
 pub fn check_sealed(fd: BorrowedFd<'_>, len: u64) -> io::Result<()> {
     let s = seals(fd)?;
     if s & ARTIFACT_SEALS != ARTIFACT_SEALS {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "memfd is not sealed"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "memfd is not sealed",
+        ));
     }
     let f = File::from(fd.try_clone_to_owned()?);
     if f.metadata()?.len() != len {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "memfd size differs from the announced length"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "memfd size differs from the announced length",
+        ));
     }
     Ok(())
 }
@@ -304,7 +354,15 @@ pub fn is_unix_stream(fd: BorrowedFd<'_>) -> bool {
         let mut v: libc::c_int = 0;
         let mut l = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
         // SAFETY: getsockopt into a c_int-sized buffer on a borrowed descriptor.
-        let r = unsafe { libc::getsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, opt, (&mut v as *mut libc::c_int).cast(), &mut l) };
+        let r = unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                opt,
+                (&mut v as *mut libc::c_int).cast(),
+                &mut l,
+            )
+        };
         (r == 0).then_some(v)
     };
     get(libc::SO_DOMAIN) == Some(libc::AF_UNIX) && get(libc::SO_TYPE) == Some(libc::SOCK_STREAM)
@@ -349,7 +407,10 @@ mod tests {
         assert!(file.set_len(1).is_err(), "F_SEAL_SHRINK");
         assert!(file.set_len(100).is_err(), "F_SEAL_GROW");
         // SAFETY: fcntl on an owned descriptor.
-        assert!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, 0) } < 0, "F_SEAL_SEAL");
+        assert!(
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, 0) } < 0,
+            "F_SEAL_SEAL"
+        );
         // The receiver reads from offset 0 (the sender's writes moved the shared offset; read_at
         // does not care).
         let mut out = vec![0u8; 14];
@@ -380,7 +441,10 @@ mod tests {
         send_with_fd(&a, 9, b"yz", None).unwrap();
         assert_eq!(read_frame(&mut &b, 10).unwrap(), (9, b"yz".to_vec()));
         drop(a);
-        assert!(recv_with_fd(&b, 10).unwrap().is_none(), "clean close at a frame boundary");
+        assert!(
+            recv_with_fd(&b, 10).unwrap().is_none(),
+            "clean close at a frame boundary"
+        );
     }
 
     #[test]
@@ -400,7 +464,10 @@ mod tests {
         assert!(g.fd.is_none() && g.payload == b"next");
         let a = t.join().unwrap();
         send_with_fd(&a, 1, &[0; 11], None).unwrap();
-        assert!(matches!(recv_with_fd(&b, 10), Err(FrameError::TooLarge { len: 11, max: 10 })));
+        assert!(matches!(
+            recv_with_fd(&b, 10),
+            Err(FrameError::TooLarge { len: 11, max: 10 })
+        ));
     }
 
     #[test]
@@ -415,7 +482,10 @@ mod tests {
         let n = memfd(c"two").unwrap();
         let mut cbuf = [0u64; 4];
         let header = [1u8, 0, 0, 0, 0];
-        let mut iov = libc::iovec { iov_base: header.as_ptr() as *mut _, iov_len: 5 };
+        let mut iov = libc::iovec {
+            iov_base: header.as_ptr() as *mut _,
+            iov_len: 5,
+        };
         // SAFETY: as in sendmsg_once, with two ints of payload.
         unsafe {
             let mut msg: libc::msghdr = std::mem::zeroed();
@@ -443,14 +513,20 @@ mod tests {
         let (a, b) = UnixStream::pair().unwrap();
         let mut p = [0 as RawFd; 2];
         // SAFETY: pipe2 into a 2-int array.
-        assert_eq!(unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) }, 0);
+        assert_eq!(
+            unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+            0
+        );
         // SAFETY: both ends are fresh descriptors owned here.
         let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1])) };
         const N: usize = 64;
         let copies: Vec<OwnedFd> = (0..N).map(|_| wr.try_clone().unwrap()).collect();
         drop(wr);
         let header = [1u8, 0, 0, 0, 0];
-        let mut iov = libc::iovec { iov_base: header.as_ptr() as *mut _, iov_len: 5 };
+        let mut iov = libc::iovec {
+            iov_base: header.as_ptr() as *mut _,
+            iov_len: 5,
+        };
         let mut cbuf = vec![0u64; 64];
         // SAFETY: one SCM_RIGHTS message of N ints in a buffer of 512 bytes (CMSG_SPACE(256) fits).
         unsafe {
@@ -477,7 +553,12 @@ mod tests {
         let mut byte = [0u8; 1];
         // SAFETY: read into a 1-byte buffer from the pipe's read end.
         let n = unsafe { libc::read(rd.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
-        assert_eq!(n, 0, "EOF: no copy of the write end survived ({})", io::Error::last_os_error());
+        assert_eq!(
+            n,
+            0,
+            "EOF: no copy of the write end survived ({})",
+            io::Error::last_os_error()
+        );
     }
 
     #[tokio::test]
@@ -495,7 +576,9 @@ mod tests {
         assert_eq!(f.payload.len(), 200_000);
         let fd = f.fd.unwrap();
         assert!(!is_unix_stream(fd.as_fd()));
-        send_with_fd_async(&b, 4, b"pong", Some(fd.as_fd())).await.unwrap();
+        send_with_fd_async(&b, 4, b"pong", Some(fd.as_fd()))
+            .await
+            .unwrap();
         t.join().unwrap();
         let (s, _peer) = UnixStream::pair().unwrap();
         assert!(is_unix_stream(s.as_fd()));

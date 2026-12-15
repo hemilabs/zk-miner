@@ -136,9 +136,11 @@ pub(crate) fn server_path() -> Result<PathBuf> {
         .filter(|home| !home.is_empty())
         .or_else(|| std::env::var_os("USERPROFILE").filter(|home| !home.is_empty()))
         .ok_or_else(|| anyhow!("$HOME is not set"))?;
-    Ok(PathBuf::from(home)
-        .join(".sp1/bin")
-        .join(format!("{}{}", server_name(), std::env::consts::EXE_SUFFIX)))
+    Ok(PathBuf::from(home).join(".sp1/bin").join(format!(
+        "{}{}",
+        server_name(),
+        std::env::consts::EXE_SUFFIX
+    )))
 }
 
 /// The build of `sp1-gpu-server` this worker's SDK runs: `SP1_GPU_SERVER_NAME` (set by the dispatcher

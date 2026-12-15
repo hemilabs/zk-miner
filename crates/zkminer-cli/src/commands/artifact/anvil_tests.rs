@@ -37,7 +37,12 @@ impl Drop for Anvil {
 }
 
 fn anvil_on_path() -> bool {
-    let found = Command::new("anvil").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
+    let found = Command::new("anvil")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok();
     if !found && std::env::var_os("ZKMINER_ANVIL_TESTS_REQUIRED").is_some() {
         panic!("anvil is not on PATH");
     }
@@ -50,7 +55,11 @@ fn anvil_on_path() -> bool {
 impl Anvil {
     async fn start() -> Self {
         for _ in 0..5 {
-            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
             let child = Command::new("anvil")
                 .args(["--port", &port.to_string(), "--block-time", "1", "--silent"])
                 .stdin(Stdio::null())
@@ -58,7 +67,11 @@ impl Anvil {
                 .stderr(Stdio::null())
                 .spawn()
                 .expect("anvil runs");
-            let mut a = Anvil { child, url: format!("http://127.0.0.1:{port}"), http: Default::default() };
+            let mut a = Anvil {
+                child,
+                url: format!("http://127.0.0.1:{port}"),
+                http: Default::default(),
+            };
             for _ in 0..100 {
                 if a.try_rpc("eth_chainId", json!([])).await.is_some() {
                     return a;
@@ -96,7 +109,12 @@ impl Anvil {
     }
 
     async fn deploy(&self, creation_hex: &str) -> Address {
-        let tx = self.rpc("eth_sendTransaction", json!([{"from": DEV, "data": format!("0x{creation_hex}")}])).await;
+        let tx = self
+            .rpc(
+                "eth_sendTransaction",
+                json!([{"from": DEV, "data": format!("0x{creation_hex}")}]),
+            )
+            .await;
         let r = self.receipt(&tx).await;
         assert_eq!(r["status"], "0x1");
         r["contractAddress"].as_str().unwrap().parse().unwrap()
@@ -110,7 +128,13 @@ impl Anvil {
     }
 
     async fn nonce(&self, a: Address) -> u64 {
-        qty(&self.rpc("eth_getTransactionCount", json!([format!("{a:#x}"), "latest"])).await).unwrap() as u64
+        qty(&self
+            .rpc(
+                "eth_getTransactionCount",
+                json!([format!("{a:#x}"), "latest"]),
+            )
+            .await)
+        .unwrap() as u64
     }
 }
 
@@ -126,10 +150,19 @@ alloy::sol! {
 async fn chain() -> (Anvil, Address, Address) {
     let a = Anvil::start().await;
     let staking = a.deploy(&join(MOCK_STAKING)).await;
-    let router = a.deploy(&format!("{}{}", join(MOCK_ROUTER), alloy::hex::encode(B256::left_padding_from(staking.as_slice())))).await;
+    let router = a
+        .deploy(&format!(
+            "{}{}",
+            join(MOCK_ROUTER),
+            alloy::hex::encode(B256::left_padding_from(staking.as_slice()))
+        ))
+        .await;
     a.rpc(
         "anvil_setCode",
-        json!([format!("{:#x}", zkminer_contracts::bindings::GAS_PRICE_ORACLE), format!("0x{}", join(MOCK_GAS_PRICE_ORACLE_RUNTIME))]),
+        json!([
+            format!("{:#x}", zkminer_contracts::bindings::GAS_PRICE_ORACLE),
+            format!("0x{}", join(MOCK_GAS_PRICE_ORACLE_RUNTIME))
+        ]),
     )
     .await;
     (a, router, staking)
@@ -139,7 +172,14 @@ async fn chain() -> (Anvil, Address, Address) {
 fn keystore(dir: &Path) -> (PathBuf, Address) {
     let key: B256 = PUBLISHER_KEY.parse().unwrap();
     // The file is named by the name given (the returned string is the keystore's UUID).
-    let (signer, _uuid) = PrivateKeySigner::encrypt_keystore(dir, &mut rand::thread_rng(), key, "pw", Some("publisher")).unwrap();
+    let (signer, _uuid) = PrivateKeySigner::encrypt_keystore(
+        dir,
+        &mut rand::thread_rng(),
+        key,
+        "pw",
+        Some("publisher"),
+    )
+    .unwrap();
     (dir.join("publisher"), signer.address())
 }
 
@@ -179,7 +219,9 @@ fn builder_wasm(n: usize) -> Vec<u8> {
 
 /// Each publication in a test is bounded: a wait that never ends is a failure, not a hang.
 async fn bounded<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-    tokio::time::timeout(Duration::from_secs(240), f).await.unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")))
+    tokio::time::timeout(Duration::from_secs(240), f)
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")))
 }
 
 fn options(file: PathBuf, url: &str, keystore: PathBuf, router: Address) -> PublishOptions {
@@ -226,25 +268,70 @@ async fn publishes_paced_chunks_redeploys_a_failed_creation_and_reads_them_back(
     let start = a.nonce(me).await;
     // The first creation runs out of gas (enough for the intrinsic cost and the calldata floor, not
     // for the code deposit): the nonce is spent and the chunk deployed again.
-    let faults = Faults { first_gas_limit: Some(2_000_000), ..Default::default() };
-    let p = bounded(publish_with(&dev_config(), options(file, &a.url, ks, router), faults)).await.unwrap();
+    let faults = Faults {
+        first_gas_limit: Some(2_000_000),
+        ..Default::default()
+    };
+    let p = bounded(publish_with(
+        &dev_config(),
+        options(file, &a.url, ks, router),
+        faults,
+    ))
+    .await
+    .unwrap();
     assert_eq!(p.length, wasm.len());
-    assert_eq!(p.chunks.len(), 3, "50 KB in chunks below the 19,500-byte DA cap");
-    assert!(p.chunks.iter().all(|c| c.body_bytes <= plan::DEFAULT_CHUNK_BYTES));
+    assert_eq!(
+        p.chunks.len(),
+        3,
+        "50 KB in chunks below the 19,500-byte DA cap"
+    );
+    assert!(p
+        .chunks
+        .iter()
+        .all(|c| c.body_bytes <= plan::DEFAULT_CHUNK_BYTES));
     assert_eq!(p.chunks[0].redeploys, 1);
-    assert_eq!(p.chunks[0].nonce, start + 1, "the failed creation spent nonce {start}");
-    assert_eq!(p.builder_id, Some(B256::from(zkminer_witness::manifest::sha256(&wasm))));
+    assert_eq!(
+        p.chunks[0].nonce,
+        start + 1,
+        "the failed creation spent nonce {start}"
+    );
+    assert_eq!(
+        p.builder_id,
+        Some(B256::from(zkminer_witness::manifest::sha256(&wasm)))
+    );
     // Each chunk at most one per block, in order, and the manifest last.
-    let blocks: Vec<u64> = p.chunks.iter().chain([&p.manifest]).map(|d| d.block_number).collect();
+    let blocks: Vec<u64> = p
+        .chunks
+        .iter()
+        .chain([&p.manifest])
+        .map(|d| d.block_number)
+        .collect();
     assert!(blocks.windows(2).all(|w| w[0] < w[1]), "{blocks:?}");
     // The locator, and the manifest as the chain holds it.
     let loc = HemiCodeLocator::parse(&p.locator).unwrap();
     assert_eq!(loc.manifest, p.manifest.address);
-    let code = data(&a.rpc("eth_getCode", json!([format!("{:#x}", p.manifest.address), "latest"])).await).unwrap();
-    let m = parse_manifest(&code, p.manifest.address, 1 << 30, Some(&zkminer_witness::manifest::sha256(&wasm))).unwrap();
-    assert_eq!(m.chunks, p.chunks.iter().map(|c| c.address).collect::<Vec<_>>());
+    let code = data(
+        &a.rpc(
+            "eth_getCode",
+            json!([format!("{:#x}", p.manifest.address), "latest"]),
+        )
+        .await,
+    )
+    .unwrap();
+    let m = parse_manifest(
+        &code,
+        p.manifest.address,
+        1 << 30,
+        Some(&zkminer_witness::manifest::sha256(&wasm)),
+    )
+    .unwrap();
+    assert_eq!(
+        m.chunks,
+        p.chunks.iter().map(|c| c.address).collect::<Vec<_>>()
+    );
     // Every deploying block is at or below the safe head now.
-    let safe = qty(&a.rpc("eth_getBlockByNumber", json!(["safe", false])).await["number"]).unwrap() as u64;
+    let safe =
+        qty(&a.rpc("eth_getBlockByNumber", json!(["safe", false])).await["number"]).unwrap() as u64;
     assert!(blocks.iter().all(|b| *b <= safe));
     assert!(p.total_cost_wei.parse::<U256>().unwrap() > U256::ZERO);
 }
@@ -360,10 +447,22 @@ async fn a_chunk_that_never_mines_is_replaced_at_its_nonce() {
     let file = dir.path().join("b.wasm");
     std::fs::write(&file, &wasm).unwrap();
     let start = a.nonce(me).await;
-    let faults = Faults { drop_first_send: true, ..Default::default() };
-    let p = bounded(publish_with(&dev_config(), options(file, &a.url, ks, router), faults)).await.unwrap();
+    let faults = Faults {
+        drop_first_send: true,
+        ..Default::default()
+    };
+    let p = bounded(publish_with(
+        &dev_config(),
+        options(file, &a.url, ks, router),
+        faults,
+    ))
+    .await
+    .unwrap();
     assert_eq!(p.chunks.len(), 1);
-    assert!(p.chunks[0].replacements >= 1, "the dropped send was replaced");
+    assert!(
+        p.chunks[0].replacements >= 1,
+        "the dropped send was replaced"
+    );
     assert_eq!(p.chunks[0].nonce, start, "at the same nonce");
     assert_eq!(p.manifest.nonce, start + 1);
 }
@@ -381,7 +480,13 @@ async fn prover_keys_and_busy_keys_are_refused_before_anything_is_sent() {
     let start = a.nonce(me).await;
     let run = |c: ZkMinerConfig| {
         let o = options(file.clone(), &a.url, ks.clone(), router);
-        async move { bounded(publish_with(&c, o, Faults::default())).await.map(|_| ()).unwrap_err().to_string() }
+        async move {
+            bounded(publish_with(&c, o, Faults::default()))
+                .await
+                .map(|_| ())
+                .unwrap_err()
+                .to_string()
+        }
     };
 
     // The configured prover.
@@ -389,12 +494,22 @@ async fn prover_keys_and_busy_keys_are_refused_before_anything_is_sent() {
     c.witness.prover_address = Some(me);
     assert!(run(c).await.contains("prover_address"));
     // Staked as a prover.
-    a.call_from_dev(staking, IMocks::setStakeCall { p: me, a: 1 }.abi_encode()).await;
+    a.call_from_dev(staking, IMocks::setStakeCall { p: me, a: 1 }.abi_encode())
+        .await;
     assert!(run(dev_config()).await.contains("staked as a prover"));
-    a.call_from_dev(staking, IMocks::setStakeCall { p: me, a: 0 }.abi_encode()).await;
+    a.call_from_dev(staking, IMocks::setStakeCall { p: me, a: 0 }.abi_encode())
+        .await;
     // Authorized as a prover's operator.
     let prover = Address::repeat_byte(0x77);
-    a.call_from_dev(router, IMocks::authorizeCall { prover, operator: me }.abi_encode()).await;
+    a.call_from_dev(
+        router,
+        IMocks::authorizeCall {
+            prover,
+            operator: me,
+        }
+        .abi_encode(),
+    )
+    .await;
     let e = run(dev_config()).await;
     assert!(e.contains("operator"), "{e}");
     assert_eq!(a.nonce(me).await, start, "nothing was sent");
@@ -412,9 +527,21 @@ async fn a_key_with_foreign_pending_transactions_is_refused() {
     std::fs::write(&file, builder_wasm(1_000)).unwrap();
     // A transaction of this key the publisher did not send, held pending (no mining).
     a.rpc("evm_setIntervalMining", json!([0])).await;
-    a.rpc("anvil_impersonateAccount", json!([format!("{me:#x}")])).await;
-    a.rpc("eth_sendTransaction", json!([{"from": format!("{me:#x}"), "to": DEV, "value": "0x1"}])).await;
-    let e = bounded(publish_with(&dev_config(), options(file, &a.url, ks, router), Faults::default())).await.unwrap_err().to_string();
+    a.rpc("anvil_impersonateAccount", json!([format!("{me:#x}")]))
+        .await;
+    a.rpc(
+        "eth_sendTransaction",
+        json!([{"from": format!("{me:#x}"), "to": DEV, "value": "0x1"}]),
+    )
+    .await;
+    let e = bounded(publish_with(
+        &dev_config(),
+        options(file, &a.url, ks, router),
+        Faults::default(),
+    ))
+    .await
+    .unwrap_err()
+    .to_string();
     assert!(e.contains("pending"), "{e}");
 }
 
@@ -425,20 +552,44 @@ async fn a_local_rpc_is_refused_outside_developer_mode() {
     std::fs::write(&file, builder_wasm(1_000)).unwrap();
     let mut public = ZkMinerConfig::default();
     public.chain.chain_id = 31337;
-    let o = options(file.clone(), "http://127.0.0.1:1", dir.path().join("no-keystore.json"), Address::repeat_byte(1));
-    let e = publish_with(&public, o, Faults::default()).await.unwrap_err().to_string();
+    let o = options(
+        file.clone(),
+        "http://127.0.0.1:1",
+        dir.path().join("no-keystore.json"),
+        Address::repeat_byte(1),
+    );
+    let e = publish_with(&public, o, Faults::default())
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("refused by the network guard"), "{e}");
     // Developer mode for another chain does not open this one.
     let mut other = dev_config();
     other.chain.chain_id = 1337;
     other.dev.chain_id = Some(1337);
-    let o = options(file.clone(), "http://127.0.0.1:1", dir.path().join("no-keystore.json"), Address::repeat_byte(1));
-    let e = publish_with(&other, o, Faults::default()).await.unwrap_err().to_string();
+    let o = options(
+        file.clone(),
+        "http://127.0.0.1:1",
+        dir.path().join("no-keystore.json"),
+        Address::repeat_byte(1),
+    );
+    let e = publish_with(&other, o, Faults::default())
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("refused by the network guard"), "{e}");
     // A file that is not what --kind says is refused before the network.
-    let mut o = options(file, "http://127.0.0.1:1", dir.path().join("k.json"), Address::repeat_byte(1));
+    let mut o = options(
+        file,
+        "http://127.0.0.1:1",
+        dir.path().join("k.json"),
+        Address::repeat_byte(1),
+    );
     o.kind = Kind::Elf;
-    let e = publish_with(&dev_config(), o, Faults::default()).await.unwrap_err().to_string();
+    let e = publish_with(&dev_config(), o, Faults::default())
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("not an ELF"), "{e}");
 }
 
@@ -457,22 +608,49 @@ async fn an_operator_revoked_with_all_others_is_no_longer_refused() {
     let run = || {
         let o = options(file.clone(), &a.url, ks.clone(), router);
         async move {
-            bounded(publish_with(&dev_config(), o, Faults { stop_after: Some(0), ..Default::default() }))
-                .await
-                .map(|_| ())
-                .unwrap_err()
-                .to_string()
+            bounded(publish_with(
+                &dev_config(),
+                o,
+                Faults {
+                    stop_after: Some(0),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .map(|_| ())
+            .unwrap_err()
+            .to_string()
         }
     };
     let prover = Address::repeat_byte(0x77);
-    a.call_from_dev(router, IMocks::authorizeCall { prover, operator: me }.abi_encode()).await;
+    a.call_from_dev(
+        router,
+        IMocks::authorizeCall {
+            prover,
+            operator: me,
+        }
+        .abi_encode(),
+    )
+    .await;
     assert!(run().await.contains("operator"));
     // `revokeAllOperators` voids the authorization: the key is no operator any more.
-    a.call_from_dev(router, IMocks::revokeAllOperatorsCall { prover }.abi_encode()).await;
+    a.call_from_dev(
+        router,
+        IMocks::revokeAllOperatorsCall { prover }.abi_encode(),
+    )
+    .await;
     let e = run().await;
     assert!(e.contains("stopped by the test after 0"), "{e}");
     // Authorized again (under the prover's new nonce): refused again.
-    a.call_from_dev(router, IMocks::authorizeCall { prover, operator: me }.abi_encode()).await;
+    a.call_from_dev(
+        router,
+        IMocks::authorizeCall {
+            prover,
+            operator: me,
+        }
+        .abi_encode(),
+    )
+    .await;
     assert!(run().await.contains("operator"));
     assert_eq!(a.nonce(me).await, start, "nothing was sent");
 }
@@ -496,19 +674,43 @@ async fn a_run_that_stopped_part_way_resumes_from_its_progress_file() {
     };
     let start = a.nonce(me).await;
     // The first run dies after two of the three chunks.
-    let e = bounded(publish_with(&dev_config(), with_progress(), Faults { stop_after: Some(2), ..Default::default() })).await.unwrap_err();
+    let e = bounded(publish_with(
+        &dev_config(),
+        with_progress(),
+        Faults {
+            stop_after: Some(2),
+            ..Default::default()
+        },
+    ))
+    .await
+    .unwrap_err();
     assert!(e.to_string().contains("stopped by the test"), "{e:#}");
     let record: Value = serde_json::from_slice(&std::fs::read(&progress).unwrap()).unwrap();
     assert_eq!(record["chunks"].as_array().unwrap().len(), 2, "{record:#}");
     assert_eq!(a.nonce(me).await, start + 2);
     // The second sends only the last chunk and the manifest.
-    let p = bounded(publish_with(&dev_config(), with_progress(), Faults::default())).await.unwrap();
+    let p = bounded(publish_with(
+        &dev_config(),
+        with_progress(),
+        Faults::default(),
+    ))
+    .await
+    .unwrap();
     assert_eq!(p.chunks.len(), 3);
-    assert!(p.chunks[0].reused && p.chunks[1].reused && !p.chunks[2].reused && !p.manifest.reused, "{p:#?}");
+    assert!(
+        p.chunks[0].reused && p.chunks[1].reused && !p.chunks[2].reused && !p.manifest.reused,
+        "{p:#?}"
+    );
     assert_eq!(p.chunks[2].nonce, start + 2);
     assert_eq!(a.nonce(me).await, start + 4, "two sends");
     // A third reuses everything, the manifest too, sends nothing, and reads it all back.
-    let again = bounded(publish_with(&dev_config(), with_progress(), Faults::default())).await.unwrap();
+    let again = bounded(publish_with(
+        &dev_config(),
+        with_progress(),
+        Faults::default(),
+    ))
+    .await
+    .unwrap();
     assert!(again.manifest.reused && again.chunks.iter().all(|c| c.reused));
     assert_eq!(again.locator, p.locator);
     assert_eq!(again.total_cost_wei, "0");
@@ -518,14 +720,35 @@ async fn a_run_that_stopped_part_way_resumes_from_its_progress_file() {
     let mut record: Value = serde_json::from_slice(&std::fs::read(&progress).unwrap()).unwrap();
     record["chunks"][1]["address"] = json!(format!("{:#x}", Address::repeat_byte(9)));
     std::fs::write(&progress, serde_json::to_vec(&record).unwrap()).unwrap();
-    let fourth = bounded(publish_with(&dev_config(), with_progress(), Faults { stop_after: Some(0), ..Default::default() })).await;
-    assert!(fourth.unwrap_err().to_string().contains("stopped by the test"));
+    let fourth = bounded(publish_with(
+        &dev_config(),
+        with_progress(),
+        Faults {
+            stop_after: Some(0),
+            ..Default::default()
+        },
+    ))
+    .await;
+    assert!(fourth
+        .unwrap_err()
+        .to_string()
+        .contains("stopped by the test"));
     let record: Value = serde_json::from_slice(&std::fs::read(&progress).unwrap()).unwrap();
-    assert_eq!(record["chunks"].as_array().unwrap().len(), 1, "only what was found is kept: {record:#}");
+    assert_eq!(
+        record["chunks"].as_array().unwrap().len(),
+        1,
+        "only what was found is kept: {record:#}"
+    );
     assert!(record["manifest"].is_null());
     // Another artifact under the same record is refused.
     std::fs::write(&file, builder_wasm(1_000)).unwrap();
-    let e = bounded(publish_with(&dev_config(), with_progress(), Faults::default())).await.unwrap_err();
+    let e = bounded(publish_with(
+        &dev_config(),
+        with_progress(),
+        Faults::default(),
+    ))
+    .await
+    .unwrap_err();
     assert!(e.to_string().contains("another publication"), "{e:#}");
 }
 
@@ -544,9 +767,16 @@ async fn sends_are_paced_by_the_local_clock() {
     let mut o = options(file, &a.url, ks, router);
     o.block_time_ms = Some(3_000);
     let t = std::time::Instant::now();
-    let p = bounded(publish_with(&dev_config(), o, Faults::default())).await.unwrap();
+    let p = bounded(publish_with(&dev_config(), o, Faults::default()))
+        .await
+        .unwrap();
     assert_eq!(p.chunks.len(), 2);
-    let blocks: Vec<u64> = p.chunks.iter().chain([&p.manifest]).map(|d| d.block_number).collect();
+    let blocks: Vec<u64> = p
+        .chunks
+        .iter()
+        .chain([&p.manifest])
+        .map(|d| d.block_number)
+        .collect();
     assert!(blocks.windows(2).all(|w| w[1] >= w[0] + 2), "{blocks:?}");
     assert!(t.elapsed() >= Duration::from_secs(6), "{:?}", t.elapsed());
 }
@@ -564,18 +794,34 @@ async fn a_second_rpc_must_show_each_deployment_before_the_next_send() {
     // The same node as the second RPC: everything shows there, and is read back there too.
     let mut o = options(file.clone(), &a.url, ks.clone(), router);
     o.verify_rpc_url = Some(a.url.clone());
-    let p = bounded(publish_with(&dev_config(), o, Faults::default())).await.unwrap();
-    assert!(p.warnings.iter().any(|w| w.contains("same host")), "{:?}", p.warnings);
+    let p = bounded(publish_with(&dev_config(), o, Faults::default()))
+        .await
+        .unwrap();
+    assert!(
+        p.warnings.iter().any(|w| w.contains("same host")),
+        "{:?}",
+        p.warnings
+    );
     // Another chain with the same id (what a lying first RPC would look like from the second): the
     // first chunk never shows there, and nothing after it is sent.
     let other = Anvil::start().await;
     let start = a.nonce(me).await;
     let mut o = options(file, &a.url, ks, router);
     o.verify_rpc_url = Some(other.url.clone());
-    let faults = Faults { verify_timeout: Some(Duration::from_secs(5)), ..Default::default() };
-    let e = bounded(publish_with(&dev_config(), o, faults)).await.unwrap_err().to_string();
+    let faults = Faults {
+        verify_timeout: Some(Duration::from_secs(5)),
+        ..Default::default()
+    };
+    let e = bounded(publish_with(&dev_config(), o, faults))
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("does not show"), "{e}");
-    assert_eq!(a.nonce(me).await, start + 1, "the chunk, and nothing after it");
+    assert_eq!(
+        a.nonce(me).await,
+        start + 1,
+        "the chunk, and nothing after it"
+    );
 }
 
 /// Past the replacements (here at once: the run's caps are its first send's), a transaction the
@@ -591,10 +837,24 @@ async fn a_transaction_the_pool_dropped_at_the_caps_is_sent_again() {
     let file = dir.path().join("b.wasm");
     std::fs::write(&file, builder_wasm(10_000)).unwrap();
     let start = a.nonce(me).await;
-    let faults = Faults { drop_first_send: true, no_fee_room: true, ..Default::default() };
-    let p = bounded(publish_with(&dev_config(), options(file, &a.url, ks, router), faults)).await.unwrap();
+    let faults = Faults {
+        drop_first_send: true,
+        no_fee_room: true,
+        ..Default::default()
+    };
+    let p = bounded(publish_with(
+        &dev_config(),
+        options(file, &a.url, ks, router),
+        faults,
+    ))
+    .await
+    .unwrap();
     assert_eq!(p.chunks.len(), 1);
-    assert_eq!((p.chunks[0].nonce, p.chunks[0].replacements), (start, 0), "sent again as it was");
+    assert_eq!(
+        (p.chunks[0].nonce, p.chunks[0].replacements),
+        (start, 0),
+        "sent again as it was"
+    );
     assert_eq!(a.nonce(me).await, start + 2);
 }
 
@@ -610,9 +870,23 @@ async fn a_transaction_the_pool_keeps_dropping_fails_the_publish() {
     let file = dir.path().join("b.wasm");
     std::fs::write(&file, builder_wasm(10_000)).unwrap();
     let start = a.nonce(me).await;
-    let faults = Faults { drop_first_send: true, no_fee_room: true, drop_resends: MAX_RESENDS, ..Default::default() };
-    let e = bounded(publish_with(&dev_config(), options(file, &a.url, ks, router), faults)).await.unwrap_err();
-    assert!(format!("{e:#}").contains("the pool dropped the transaction at nonce"), "{e:#}");
+    let faults = Faults {
+        drop_first_send: true,
+        no_fee_room: true,
+        drop_resends: MAX_RESENDS,
+        ..Default::default()
+    };
+    let e = bounded(publish_with(
+        &dev_config(),
+        options(file, &a.url, ks, router),
+        faults,
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("the pool dropped the transaction at nonce"),
+        "{e:#}"
+    );
     assert_eq!(a.nonce(me).await, start, "nothing mined");
 }
 
@@ -635,10 +909,20 @@ async fn a_run_killed_with_a_send_in_flight_reuses_what_it_sent() {
         o
     };
     let start = a.nonce(me).await;
-    let e = bounded(publish_with(&dev_config(), with_progress(), Faults { stop_after_send: true, ..Default::default() }))
-        .await
-        .unwrap_err();
-    assert!(e.to_string().contains("stopped by the test after sending"), "{e:#}");
+    let e = bounded(publish_with(
+        &dev_config(),
+        with_progress(),
+        Faults {
+            stop_after_send: true,
+            ..Default::default()
+        },
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        e.to_string().contains("stopped by the test after sending"),
+        "{e:#}"
+    );
     let record: Value = serde_json::from_slice(&std::fs::read(&progress).unwrap()).unwrap();
     assert_eq!(record["chunks"].as_array().unwrap().len(), 0, "{record:#}");
     assert_eq!(record["pending"]["nonce"], json!(start), "{record:#}");
@@ -650,10 +934,19 @@ async fn a_run_killed_with_a_send_in_flight_reuses_what_it_sent() {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     assert_eq!(a.nonce(me).await, start + 1);
-    let p = bounded(publish_with(&dev_config(), with_progress(), Faults::default())).await.unwrap();
+    let p = bounded(publish_with(
+        &dev_config(),
+        with_progress(),
+        Faults::default(),
+    ))
+    .await
+    .unwrap();
     assert!(p.chunks[0].reused && !p.manifest.reused, "{p:#?}");
     assert_eq!(p.chunks[0].nonce, start);
     assert_eq!(a.nonce(me).await, start + 2, "the manifest alone was sent");
     let record: Value = serde_json::from_slice(&std::fs::read(&progress).unwrap()).unwrap();
-    assert!(record.get("pending").is_none() && record["manifest"].is_object(), "{record:#}");
+    assert!(
+        record.get("pending").is_none() && record["manifest"].is_object(),
+        "{record:#}"
+    );
 }

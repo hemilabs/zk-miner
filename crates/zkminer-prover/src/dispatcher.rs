@@ -7461,11 +7461,10 @@ impl WorkerPool {
             // RH-round2/7): on a host whose admissible budget is below 8 GiB the ledger reserves the
             // smaller figure, so the self-guard must abort at the same smaller figure or a guest could
             // balloon past what was reserved. `mem_total` is static; `None` → the 8 GiB default.
-            let risc0_measure_rss = crate::memory::RISC0_EXECUTE_PEAK_BYTES.min(
-                crate::memory::max_admissible_budget(
+            let risc0_measure_rss =
+                crate::memory::RISC0_EXECUTE_PEAK_BYTES.min(crate::memory::max_admissible_budget(
                     crate::memory::mem_total_bytes().unwrap_or(u64::MAX),
-                ),
-            );
+                ));
             let mut pool: Vec<WorkerEntry> = Vec::with_capacity(pool_size);
             for i in 0..pool_size {
                 let mut menv = HashMap::new();
@@ -8445,10 +8444,10 @@ impl WorkerPool {
             backend,
             zkminer_prover_protocol::BACKEND_SP1 | zkminer_prover_protocol::BACKEND_RISC0
         ) || self
-                .warmed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(backend)
+            .warmed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(backend)
     }
 
     /// Runs `backend`'s one-time setup on one of its workers and records the backend as warmed:
@@ -8811,8 +8810,7 @@ impl WorkerPool {
         let backend = handle.backend.clone();
         // The worker's one-off first-proof costs land here, not on the first program's row. A
         // warm-up that fails costs only that; the suite still runs.
-        let warmup =
-            Self::benchmark_request(handle, vec![warmup_spec()], po2, &|_, _, _| {});
+        let warmup = Self::benchmark_request(handle, vec![warmup_spec()], po2, &|_, _, _| {});
         progress();
         match warmup {
             Err(e) => {
@@ -10029,7 +10027,11 @@ impl WorkerPool {
     fn measure_slot<'a>(
         &'a self,
         backend: &str,
-    ) -> anyhow::Result<(String, &'a WorkerEntry, std::sync::MutexGuard<'a, WorkerSlot>)> {
+    ) -> anyhow::Result<(
+        String,
+        &'a WorkerEntry,
+        std::sync::MutexGuard<'a, WorkerSlot>,
+    )> {
         // Measure on the DEDICATED measure worker when one exists for this backend (SP1), NEVER on a
         // prove worker — so a measure wall-clock-watchdog SIGKILL (which group-kills the chosen
         // worker, dispatcher.rs watchdog) can only hit this server-less process, never a prove
@@ -13731,7 +13733,9 @@ impl WorkerPool {
         // grow past its typical 17.6 GiB between claim and prove. Accepted trade-off.
         let server = self
             .resident_host_bytes_sum_for_backend(zkminer_prover_protocol::BACKEND_SP1)
-            .max(crate::memory::unmeasured_peak_for(zkminer_prover_protocol::BACKEND_SP1));
+            .max(crate::memory::unmeasured_peak_for(
+                zkminer_prover_protocol::BACKEND_SP1,
+            ));
         measured_peak_bytes
             .saturating_add(server)
             .saturating_add(crate::memory::DEFAULT_HOST_RESERVE_BYTES)
@@ -13754,7 +13758,11 @@ impl WorkerPool {
     /// Returns the reservation if eviction frees enough, else `None` (caller → transient
     /// `HostMemoryShortage`, no strike). A no-op where there is no idle evictable server (nothing
     /// selected) or off-unix.
-    fn make_measure_room(&self, key: &str, want: u64) -> Option<crate::memory::MemoryReservation<'_>> {
+    fn make_measure_room(
+        &self,
+        key: &str,
+        want: u64,
+    ) -> Option<crate::memory::MemoryReservation<'_>> {
         if self.closing.load(Ordering::Acquire) {
             return None;
         }
@@ -13798,8 +13806,7 @@ impl WorkerPool {
                 )
             };
             let plan = plan_mac_sp1_measure_room(key, &holdings, fits)?;
-            let held: HashMap<&str, u64> =
-                holdings.iter().map(|(k, h)| (k.as_str(), *h)).collect();
+            let held: HashMap<&str, u64> = holdings.iter().map(|(k, h)| (k.as_str(), *h)).collect();
             holdings = plan
                 .iter()
                 .map(|k| (k.clone(), held.get(k.as_str()).copied().unwrap_or(0)))
@@ -18261,11 +18268,11 @@ impl WorkerPool {
         self.pq_unit.stop();
         // Phase 1: Gracefully shut down idle workers (those whose Mutex is free). Include the
         // dedicated measure worker(s) in every phase so they are not leaked as orphans on exit.
-        for (key, entry) in self
-            .workers
-            .iter()
-            .chain(self.measure_workers.iter().flat_map(|(k, v)| v.iter().map(move |e| (k, e))))
-        {
+        for (key, entry) in self.workers.iter().chain(
+            self.measure_workers
+                .iter()
+                .flat_map(|(k, v)| v.iter().map(move |e| (k, e))),
+        ) {
             if let Ok(mut slot) = entry.slot.try_lock() {
                 if let Some(handle) = &mut slot.handle {
                     tracing::info!("Sending Shutdown to idle worker {key}");
@@ -18277,11 +18284,11 @@ impl WorkerPool {
         // Phase 2: SIGTERM all PIDs (idle workers already got Shutdown; busy ones
         // can't read IPC, so SIGTERM ends them: by its default handler, or on macOS
         // by the SP1 worker's own handler, which ends its server first; see below)
-        for (key, entry) in self
-            .workers
-            .iter()
-            .chain(self.measure_workers.iter().flat_map(|(k, v)| v.iter().map(move |e| (k, e))))
-        {
+        for (key, entry) in self.workers.iter().chain(
+            self.measure_workers
+                .iter()
+                .flat_map(|(k, v)| v.iter().map(move |e| (k, e))),
+        ) {
             // Identity-checked, as everywhere a pid from this atomic is signalled.
             let Some((pid, expected_start)) = entry.signal_target() else {
                 continue;
@@ -22901,7 +22908,10 @@ mod tests {
     #[test]
     fn both_benchmark_paths_run_alone_on_a_mac() {
         let src = include_str!("dispatcher.rs");
-        for f in ["fn benchmark_slot_once(", "fn benchmark_slot_streaming_once("] {
+        for f in [
+            "fn benchmark_slot_once(",
+            "fn benchmark_slot_streaming_once(",
+        ] {
             let after = src
                 .split_once(f)
                 .unwrap_or_else(|| panic!("{f} no longer exists; move this assertion with it"))
@@ -25105,14 +25115,20 @@ mod preemption_tests {
         assert_eq!(reserved, 61 * GIB);
         assert_eq!(pool.returning_host_memory(reserved, 0, 0), 13 * GIB);
         // The slot's own worker and idle prove workers still count.
-        assert_eq!(pool.returning_host_memory(reserved, 2 * GIB, 5 * GIB), 20 * GIB);
+        assert_eq!(
+            pool.returning_host_memory(reserved, 2 * GIB, 5 * GIB),
+            20 * GIB
+        );
     }
 
     /// A measure-pool key names a measure worker; a prove slot's does not.
     #[test]
     fn measure_keys_name_measure_workers_only() {
         let pool = empty_pool();
-        assert!(pool.measure_entry("sp1:measure:0").is_none(), "none registered");
+        assert!(
+            pool.measure_entry("sp1:measure:0").is_none(),
+            "none registered"
+        );
         assert!(pool.measure_entry("sp1:cuda:0").is_none());
         assert!(pool.measure_entry("sp1:measure:x").is_none());
         assert!(pool.idle_measure_holdings().is_empty());
@@ -26847,17 +26863,25 @@ mod learned_host_peak_tests {
         assert!(pool.yields_to_waiter(&key, None, None, now, None));
         // A second one, arriving later, waits behind it whatever its deadline.
         let later = now + Duration::from_secs(1);
-        assert!(with_card_priority(|| pool.yields_to_waiter(&key, None, soon, later, None)));
+        assert!(with_card_priority(
+            || pool.yields_to_waiter(&key, None, soon, later, None)
+        ));
         drop(first);
         // The other way round: an inline job waiting with 10 minutes left lets it go first, one with
         // 25 s does not; without an estimate it goes first only of a job with no deadline.
         let inline = pool.wait_for_card(std::slice::from_ref(&key), soon, soon);
         let (t, f) = (takes.clone(), far);
-        assert!(!with_slot_estimates(t, || with_card_priority(|| pool.yields_to_waiter(&key, None, f, now, None))));
-        assert!(with_card_priority(|| pool.yields_to_waiter(&key, None, far, now, None)));
+        assert!(!with_slot_estimates(t, || with_card_priority(
+            || pool.yields_to_waiter(&key, None, f, now, None)
+        )));
+        assert!(with_card_priority(
+            || pool.yields_to_waiter(&key, None, far, now, None)
+        ));
         drop(inline);
         let inline = pool.wait_for_card(std::slice::from_ref(&key), urgent, urgent);
-        assert!(with_slot_estimates(takes, || with_card_priority(|| pool.yields_to_waiter(&key, None, far, now, None))));
+        assert!(with_slot_estimates(takes, || with_card_priority(
+            || pool.yields_to_waiter(&key, None, far, now, None)
+        )));
         drop(inline);
         // Off again outside the call.
         assert!(!card_priority());
@@ -27054,7 +27078,9 @@ mod recycle_tests {
             .find(
                 "
     }
-").unwrap()];
+",
+            )
+            .unwrap()];
         let pid = prove
             .find("let proof_pid = entry.pid.load(Ordering::SeqCst);")
             .unwrap();

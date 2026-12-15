@@ -19,12 +19,18 @@ use crate::guard::Authenticated;
 use crate::header::{self, Header, HeaderError};
 
 /// Anchor 1: `rlp` is the header of the block whose hash is `hash` (a pinned word).
-pub fn pinned_block(rlp: &[u8], hash: &Authenticated<[u8; 32]>) -> Result<Authenticated<Header>, HeaderError> {
+pub fn pinned_block(
+    rlp: &[u8],
+    hash: &Authenticated<[u8; 32]>,
+) -> Result<Authenticated<Header>, HeaderError> {
     header::decode_with_hash(rlp, hash.get()).map(Authenticated::new)
 }
 
 /// Anchor 2, one step: `rlp` is the header of `child`'s parent.
-pub fn parent_block(child: &Authenticated<Header>, rlp: &[u8]) -> Result<Authenticated<Header>, HeaderError> {
+pub fn parent_block(
+    child: &Authenticated<Header>,
+    rlp: &[u8],
+) -> Result<Authenticated<Header>, HeaderError> {
     let child = child.get();
     let parent = header::decode_with_hash(rlp, &child.parent_hash)?;
     if child.number.checked_sub(1) != Some(parent.number) {
@@ -73,7 +79,11 @@ mod tests {
         let p = parent_block(&tip, &a).unwrap();
         let gp = parent_block(&p, &g).unwrap();
         assert_eq!(gp.get().number, 10);
-        assert_eq!(parent_block(&tip, &g), Err(HeaderError::HashMismatch), "skipping a generation");
+        assert_eq!(
+            parent_block(&tip, &g),
+            Err(HeaderError::HashMismatch),
+            "skipping a generation"
+        );
         // A header that hashes right but claims the wrong number.
         let liar = header(5, [0; 32]).encode().unwrap();
         let child = header(12, keccak256(&liar)).encode().unwrap();

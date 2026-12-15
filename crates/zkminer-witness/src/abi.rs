@@ -10,8 +10,14 @@ pub const IMPORT_FETCH: &str = "fetch"; // (cap: i32, req_ptr: i32, req_len: i32
 pub const IMPORT_RESPONSE_READ: &str = "response_read"; // (offset: i32, ptr: i32, len: i32) -> i32
 pub const IMPORT_WITNESS_WRITE: &str = "witness_write"; // (ptr: i32, len: i32) -> i32
 pub const IMPORT_LOG: &str = "log"; // (ptr: i32, len: i32) -> ()
-pub const IMPORTS: [&str; 6] =
-    [IMPORT_INPUT_LEN, IMPORT_INPUT_READ, IMPORT_FETCH, IMPORT_RESPONSE_READ, IMPORT_WITNESS_WRITE, IMPORT_LOG];
+pub const IMPORTS: [&str; 6] = [
+    IMPORT_INPUT_LEN,
+    IMPORT_INPUT_READ,
+    IMPORT_FETCH,
+    IMPORT_RESPONSE_READ,
+    IMPORT_WITNESS_WRITE,
+    IMPORT_LOG,
+];
 
 /// The exports: exactly one 32-bit memory and `run() -> i32`.
 pub const EXPORT_MEMORY: &str = "memory";

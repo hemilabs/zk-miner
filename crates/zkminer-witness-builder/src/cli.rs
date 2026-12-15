@@ -77,15 +77,24 @@ impl Args {
     }
 }
 
-const FLAGS: [&str; 6] =
-    ["--fuel", "--memory-bytes", "--wall-ms", "--max-witness-bytes", "--max-request-bytes", "--max-response-bytes"];
+const FLAGS: [&str; 6] = [
+    "--fuel",
+    "--memory-bytes",
+    "--wall-ms",
+    "--max-witness-bytes",
+    "--max-request-bytes",
+    "--max-response-bytes",
+];
 
 /// Parses argv (without `argv[0]`).
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut values: [Option<u64>; 6] = [None; 6];
     let mut it = args.iter();
     while let Some(flag) = it.next() {
-        let i = FLAGS.iter().position(|f| f == flag).ok_or_else(|| format!("unknown argument {flag:?}"))?;
+        let i = FLAGS
+            .iter()
+            .position(|f| f == flag)
+            .ok_or_else(|| format!("unknown argument {flag:?}"))?;
         let v = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
         if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
             return Err(format!("{flag}: not a decimal number"));
@@ -96,8 +105,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         }
     }
     let get = |i: usize| values[i].ok_or_else(|| format!("{} is required", FLAGS[i]));
-    let u32_of =
-        |i: usize| -> Result<u32, String> { u32::try_from(get(i)?).map_err(|_| format!("{}: out of range", FLAGS[i])) };
+    let u32_of = |i: usize| -> Result<u32, String> {
+        u32::try_from(get(i)?).map_err(|_| format!("{}: out of range", FLAGS[i]))
+    };
     Ok(Args {
         fuel: get(0)?,
         memory_bytes: get(1)?,
@@ -137,7 +147,11 @@ pub fn split_handles(args: &[String]) -> Option<([usize; 6], &[String])> {
     if args.first().map(String::as_str) != Some(HANDLES_FLAG) {
         return None;
     }
-    let values: Vec<usize> = args.get(1)?.split(',').map(|v| v.parse().ok()).collect::<Option<_>>()?;
+    let values: Vec<usize> = args
+        .get(1)?
+        .split(',')
+        .map(|v| v.parse().ok())
+        .collect::<Option<_>>()?;
     let values: [usize; 6] = values.try_into().ok()?;
     if values.iter().any(|&v| v == 0) {
         return None;
@@ -155,7 +169,14 @@ impl RunnerFds {
     pub unsafe fn from_handles(h: [usize; 6]) -> Self {
         // SAFETY: per this function's contract.
         let take = |v: usize| unsafe { OwnedHandle::from_raw_handle(v as RawHandle) };
-        Self { witness: take(h[0]), summary: take(h[1]), broker: take(h[2]), module: take(h[3]), context: take(h[4]), log: take(h[5]) }
+        Self {
+            witness: take(h[0]),
+            summary: take(h[1]),
+            broker: take(h[2]),
+            module: take(h[3]),
+            context: take(h[4]),
+            log: take(h[5]),
+        }
     }
 
     /// Takes ownership of fds 2–7.
@@ -230,11 +251,21 @@ fn read_input(fd: OwnedIo, max: usize) -> io::Result<Option<Vec<u8>>> {
 /// writes the started marker to the summary fd), writes the summary to the summary fd, and returns
 /// the exit code. `process_start` is when `main` began; the wall clock counts from it.
 pub fn main_with_fds(args: &[String], fds: RunnerFds, process_start: Instant) -> i32 {
-    let RunnerFds { witness, summary: summary_fd, broker, module, context, log } = fds;
+    let RunnerFds {
+        witness,
+        summary: summary_fd,
+        broker,
+        module,
+        context,
+        log,
+    } = fds;
     let mut log = File::from(log);
     let mut out = File::from(summary_fd);
     let summary = (|| {
-        let internal = BuilderSummary { exit_code: exit::INTERNAL, ..Default::default() };
+        let internal = BuilderSummary {
+            exit_code: exit::INTERNAL,
+            ..Default::default()
+        };
         let args = match parse_args(args) {
             Ok(a) => a,
             Err(e) => {
@@ -245,8 +276,14 @@ pub fn main_with_fds(args: &[String], fds: RunnerFds, process_start: Instant) ->
         let module = match read_input(module, MAX_MODULE_BYTES) {
             Ok(Some(m)) => m,
             Ok(None) => {
-                let _ = writeln!(log, "[runner] invalid module: more than {MAX_MODULE_BYTES} bytes");
-                return BuilderSummary { exit_code: exit::INVALID_MODULE, ..Default::default() };
+                let _ = writeln!(
+                    log,
+                    "[runner] invalid module: more than {MAX_MODULE_BYTES} bytes"
+                );
+                return BuilderSummary {
+                    exit_code: exit::INVALID_MODULE,
+                    ..Default::default()
+                };
             }
             Err(e) => {
                 let _ = writeln!(log, "[runner] module fd: {e}");
@@ -256,7 +293,10 @@ pub fn main_with_fds(args: &[String], fds: RunnerFds, process_start: Instant) ->
         let context = match read_input(context, MAX_CONTEXT_BYTES) {
             Ok(Some(c)) => c,
             Ok(None) => {
-                let _ = writeln!(log, "[runner] context of more than {MAX_CONTEXT_BYTES} bytes");
+                let _ = writeln!(
+                    log,
+                    "[runner] context of more than {MAX_CONTEXT_BYTES} bytes"
+                );
                 return internal;
             }
             Err(e) => {
@@ -275,7 +315,12 @@ pub fn main_with_fds(args: &[String], fds: RunnerFds, process_start: Instant) ->
         let broker = UnixStream::from(broker);
         #[cfg(windows)]
         let broker = crate::winpipe::PipeChannel::from_handle(broker);
-        let io = RunnerIo { witness: File::from(witness), broker, log: run_log, marker };
+        let io = RunnerIo {
+            witness: File::from(witness),
+            broker,
+            log: run_log,
+            marker,
+        };
         run(&module, &context, &args.config(process_start), io)
     })();
     if let Err(e) = out.write_all(&summary.encode()) {

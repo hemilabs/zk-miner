@@ -29,21 +29,42 @@ fn a_junction_component_is_never_followed() {
     let e = d.sub("j").unwrap_err();
     assert!(is_not_a_real_dir(&e), "{e:?}");
     assert_eq!(errno(&e), Some(errc::ELOOP));
-    assert_eq!(errno(&Dir::open_path(&root.join("j")).unwrap_err()), Some(errc::ELOOP));
+    assert_eq!(
+        errno(&Dir::open_path(&root.join("j")).unwrap_err()),
+        Some(errc::ELOOP)
+    );
     assert_eq!(errno(&d.open_ro("j").unwrap_err()), Some(errc::ELOOP));
-    assert_eq!(errno(&d.open_lock("j", true).unwrap_err()), Some(errc::EISDIR));
+    assert_eq!(
+        errno(&d.open_lock("j", true).unwrap_err()),
+        Some(errc::EISDIR)
+    );
     assert_eq!(d.stat("j").unwrap().kind, Kind::Symlink);
-    let listed: Vec<_> = d.entries().unwrap().into_iter().map(|e| (e.name.into_string().unwrap(), e.kind)).collect();
+    let listed: Vec<_> = d
+        .entries()
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.name.into_string().unwrap(), e.kind))
+        .collect();
     assert_eq!(listed, vec![("j".to_string(), Kind::Symlink)]);
     // Creating "through" it is impossible: names are single components.
-    assert_eq!(errno(&d.create_new("j\\secret2", 0o600).unwrap_err()), Some(errc::EINVAL));
-    assert_eq!(errno(&d.create_new("j/secret2", 0o600).unwrap_err()), Some(errc::EINVAL));
+    assert_eq!(
+        errno(&d.create_new("j\\secret2", 0o600).unwrap_err()),
+        Some(errc::EINVAL)
+    );
+    assert_eq!(
+        errno(&d.create_new("j/secret2", 0o600).unwrap_err()),
+        Some(errc::EINVAL)
+    );
     // rmdir refuses a link (as Linux rmdir(symlink) does); unlink and remove_tree delete it as
     // itself.
     assert_eq!(errno(&d.rmdir("j").unwrap_err()), Some(errc::ENOTDIR));
     d.remove_tree("j").unwrap();
     assert!(fs::symlink_metadata(root.join("j")).is_err());
-    assert_eq!(fs::read(outside.join("secret")).unwrap(), b"outside", "the target is untouched");
+    assert_eq!(
+        fs::read(outside.join("secret")).unwrap(),
+        b"outside",
+        "the target is untouched"
+    );
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
 }
 
@@ -64,7 +85,11 @@ fn a_component_swapped_for_a_junction_cannot_redirect_a_held_directory() {
     drop(a.create_new("x", 0o600).unwrap());
     a.fsync().unwrap();
     assert!(root.join("a.moved").join("x").is_file());
-    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0, "nothing written through the junction");
+    assert_eq!(
+        fs::read_dir(&outside).unwrap().count(),
+        0,
+        "nothing written through the junction"
+    );
     // A fresh walk meets the junction and refuses it.
     assert_eq!(errno(&d.sub("a").unwrap_err()), Some(errc::ELOOP));
 }
@@ -84,7 +109,10 @@ fn rename_without_replace_refuses_an_existing_target() {
     }
     // A directory onto an existing name, too.
     d.mkdir("d1").unwrap();
-    assert_eq!(errno(&d.rename_to("d1", &d, "f2", true).unwrap_err()), Some(errc::EEXIST));
+    assert_eq!(
+        errno(&d.rename_to("d1", &d, "f2", true).unwrap_err()),
+        Some(errc::EEXIST)
+    );
     // Without noreplace a file replaces a file, even a read-only one (as rename(2) does).
     let mut ro = fs::metadata(d0.path().join("f2")).unwrap().permissions();
     ro.set_readonly(true);
@@ -110,12 +138,24 @@ fn hard_links_never_replace_and_share_the_file() {
     d.mkdir("v2").unwrap();
     let v2 = d.sub("v2").unwrap();
     d.link_to("w.bin", &v2, "w.bin").unwrap();
-    assert_eq!(file_identity(&d0.path().join("w.bin")), file_identity(&d0.path().join("v2").join("w.bin")));
-    assert_eq!(errno(&d.link_to("w.bin", &v2, "w.bin").unwrap_err()), Some(errc::EEXIST));
-    assert!(fs::metadata(d0.path().join("v2").join("w.bin")).unwrap().permissions().readonly());
+    assert_eq!(
+        file_identity(&d0.path().join("w.bin")),
+        file_identity(&d0.path().join("v2").join("w.bin"))
+    );
+    assert_eq!(
+        errno(&d.link_to("w.bin", &v2, "w.bin").unwrap_err()),
+        Some(errc::EEXIST)
+    );
+    assert!(fs::metadata(d0.path().join("v2").join("w.bin"))
+        .unwrap()
+        .permissions()
+        .readonly());
     // A read-only file is unlinked as on Linux.
     d.unlink("w.bin").unwrap();
-    assert_eq!(fs::read(d0.path().join("v2").join("w.bin")).unwrap(), b"witness");
+    assert_eq!(
+        fs::read(d0.path().join("v2").join("w.bin")).unwrap(),
+        b"witness"
+    );
 }
 
 /// What the store holds open (a directory, a file being read or written) never stops a rename
@@ -136,7 +176,10 @@ fn held_handles_never_pin_a_directory() {
     let sub = v1.sub("sub").unwrap();
     d.rename_to("v1.moved", &d, "v1.del", true).unwrap();
     v1.unlink("w.bin").unwrap();
-    assert!(v1.stat_opt("w.bin").unwrap().is_none(), "gone from the directory at once");
+    assert!(
+        v1.stat_opt("w.bin").unwrap().is_none(),
+        "gone from the directory at once"
+    );
     drop(sub);
     v1.rmdir("sub").unwrap();
     d.rmdir("v1.del").unwrap();
@@ -170,5 +213,8 @@ fn the_test_volume_is_accepted() {
     d.fsync().unwrap();
     let s = d.fstat().unwrap();
     assert_eq!(s.kind, Kind::Dir);
-    assert_eq!((s.dev, s.ino), (d.fstat().unwrap().dev, d.fstat().unwrap().ino));
+    assert_eq!(
+        (s.dev, s.ino),
+        (d.fstat().unwrap().dev, d.fstat().unwrap().ino)
+    );
 }

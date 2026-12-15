@@ -28,11 +28,21 @@ pub fn free_floor_bytes(dir: &std::path::Path, pct: f64) -> std::io::Result<u64>
 
 /// Opens the store the config names, for this chain, router and prover. Never creates it: a store
 /// that does not exist (or a mount point that did not mount) is `Unavailable`.
-pub fn open_store(r: &RetentionConfig, chain_id: u64, router: Address, prover: Address) -> Result<Store, StoreError> {
+pub fn open_store(
+    r: &RetentionConfig,
+    chain_id: u64,
+    router: Address,
+    prover: Address,
+) -> Result<Store, StoreError> {
     let floor = free_floor_bytes(&r.dir, r.free_floor_pct).unwrap_or(u64::MAX);
     Store::open(
         &r.dir,
-        &ExpectedIdentity { chain_id, router, prover, store_uuid: r.store_uuid.clone() },
+        &ExpectedIdentity {
+            chain_id,
+            router,
+            prover,
+            store_uuid: r.store_uuid.clone(),
+        },
         StoreOptions {
             quota_bytes: r.quota_bytes,
             quota_inodes: r.quota_inodes,
@@ -53,5 +63,14 @@ pub fn init_store(
     require_dedicated_mount: bool,
     allow_any_filesystem: bool,
 ) -> Result<StoreIdentity, StoreError> {
-    Store::init(dir, &StoreIdentityInit { chain_id, router, prover, require_dedicated_mount, allow_any_filesystem })
+    Store::init(
+        dir,
+        &StoreIdentityInit {
+            chain_id,
+            router,
+            prover,
+            require_dedicated_mount,
+            allow_any_filesystem,
+        },
+    )
 }

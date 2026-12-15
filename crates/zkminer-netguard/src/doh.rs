@@ -824,7 +824,10 @@ mod tests {
     async fn r4_synthesis_never_rereads_the_facts_on_a_worker() {
         let opts = crate::FactsOptions {
             discover_public_addresses: false,
-            public_addresses: vec!["198.51.99.7".parse().unwrap(), "2a02:db8:99::7".parse().unwrap()],
+            public_addresses: vec![
+                "198.51.99.7".parse().unwrap(),
+                "2a02:db8:99::7".parse().unwrap(),
+            ],
             ..crate::FactsOptions::default()
         };
         let Ok(policy) = crate::NetPolicy::with_options(crate::NetMode::Public, Vec::new(), opts)
@@ -839,8 +842,15 @@ mod tests {
         let t = std::time::Instant::now();
         let _ = lookup.synthesize(&[], &["8.8.8.8".parse().unwrap()]);
         let took = t.elapsed();
-        assert!(took < std::time::Duration::from_millis(300), "synthesis took {took:?}");
-        assert_eq!(policy.stage_slow_refresh(std::time::Duration::ZERO), before, "a re-read ran");
+        assert!(
+            took < std::time::Duration::from_millis(300),
+            "synthesis took {took:?}"
+        );
+        assert_eq!(
+            policy.stage_slow_refresh(std::time::Duration::ZERO),
+            before,
+            "a re-read ran"
+        );
     }
 
     /// Review round 2, cross-3 (the Linux application): whether a server may be asked is judged
@@ -862,8 +872,8 @@ mod tests {
                 Ok(crate::routes::KernelAnswer::NoRoute)
             }
         }
-        let facts =
-            crate::HostFacts::new(Vec::new(), Vec::new()).with_route_oracle(std::sync::Arc::new(SlowOracle));
+        let facts = crate::HostFacts::new(Vec::new(), Vec::new())
+            .with_route_oracle(std::sync::Arc::new(SlowOracle));
         let policy = crate::NetPolicy::with_facts(crate::NetMode::Public, facts, Vec::new());
         let lookup = DohLookup::new(&policy).unwrap();
         let ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -881,6 +891,9 @@ mod tests {
         ticker.abort();
         let n = ticks.load(std::sync::atomic::Ordering::SeqCst);
         assert!(took >= std::time::Duration::from_millis(400), "{took:?}");
-        assert!(n * 30 >= took.as_millis() as usize, "the ticker ticked {n} times in {took:?}");
+        assert!(
+            n * 30 >= took.as_millis() as usize,
+            "the ticker ticked {n} times in {took:?}"
+        );
     }
 }

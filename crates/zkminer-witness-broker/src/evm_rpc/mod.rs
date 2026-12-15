@@ -1038,13 +1038,17 @@ impl Params {
         };
         match self {
             Params::BlockByHash { hash, .. } => Some(BlockPin::Hash(*hash)),
-            Params::Logs(Filter { range: LogRange::Hash(h), .. }) => Some(BlockPin::Hash(*h)),
-            Params::Logs(Filter { range: LogRange::Blocks { from, to }, .. }) => {
-                match (of(from), of(to)) {
-                    (BlockPin::Number(a), BlockPin::Number(b)) => Some(BlockPin::Number(a.max(b))),
-                    (_, p) => Some(p),
-                }
-            }
+            Params::Logs(Filter {
+                range: LogRange::Hash(h),
+                ..
+            }) => Some(BlockPin::Hash(*h)),
+            Params::Logs(Filter {
+                range: LogRange::Blocks { from, to },
+                ..
+            }) => match (of(from), of(to)) {
+                (BlockPin::Number(a), BlockPin::Number(b)) => Some(BlockPin::Number(a.max(b))),
+                (_, p) => Some(p),
+            },
             Params::None | Params::TxHash(_) => None,
             p => p.blocks()[0].map(of),
         }
@@ -1141,7 +1145,10 @@ impl ParsedRequest {
     /// The highest explicit block number the request names (EIP-1898 `blockNumber` included; tags
     /// and hashes are not numbers). The broker refuses a request whose number is above the head.
     pub fn max_block_number(&self) -> Option<u64> {
-        self.calls.iter().filter_map(|c| c.params.max_number()).max()
+        self.calls
+            .iter()
+            .filter_map(|c| c.params.max_number())
+            .max()
     }
 
     /// Whether the request is framed as a JSON array (a batch, or anything but exactly one call).
@@ -1232,7 +1239,10 @@ pub(crate) fn error_hint(code: i64, message: &[u8]) -> ErrorHint {
     let has = |needle: &str| find(&m, needle.as_bytes()).is_some();
     let execution = code == 3 || has("revert");
     // `(header|block).*not found`: "not found" somewhere after the first "header" or "block".
-    let subject = [find(&m, b"header"), find(&m, b"block")].into_iter().flatten().min();
+    let subject = [find(&m, b"header"), find(&m, b"block")]
+        .into_iter()
+        .flatten()
+        .min();
     let not_found_msg = subject.is_some_and(|i| find(&m[i..], b"not found").is_some());
     ErrorHint {
         execution,

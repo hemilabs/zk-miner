@@ -2957,7 +2957,10 @@ mod zkop_mix_tests {
 
     #[test]
     fn a_zkop_is_one_sp1_cycle_of_the_program() {
-        assert_eq!(zkops_from_stark_secs(10.0), ZKOP_MIX_SP1_CYCLES as f64 / 10.0);
+        assert_eq!(
+            zkops_from_stark_secs(10.0),
+            ZKOP_MIX_SP1_CYCLES as f64 / 10.0
+        );
         assert_eq!(zkops_from_stark_secs(0.0), 0.0);
         assert_eq!(zkops_from_stark_secs(f64::NAN), 0.0);
     }

@@ -191,10 +191,7 @@ impl Adlx {
                 );
             }
             release(list);
-            Ok(Adlx {
-                performance,
-                gpus,
-            })
+            Ok(Adlx { performance, gpus })
         }
     }
 

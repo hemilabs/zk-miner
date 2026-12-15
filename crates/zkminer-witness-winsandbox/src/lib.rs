@@ -57,58 +57,78 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    DuplicateHandle, GetLastError, LocalFree, DUPLICATE_SAME_ACCESS, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    DuplicateHandle, GetLastError, LocalFree, DUPLICATE_SAME_ACCESS, HANDLE, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
-    GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+    ConvertSidToStringSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID,
+    TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
 use windows_sys::Win32::Security::{
-    FreeSid, ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
-    SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    FreeSid, ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
 };
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, JobObjectAssociateCompletionPortInformation, JobObjectBasicUIRestrictions,
-    JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation, QueryInformationJobObject,
-    SetInformationJobObject, TerminateJobObject, JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_UI_RESTRICTIONS,
-    JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
-    JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+    JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+    JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED,
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
     JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
-use windows_sys::Win32::System::SystemServices::{JOB_OBJECT_MSG_JOB_MEMORY_LIMIT, JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT};
-use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess, InitializeProcThreadAttributeList,
-    ResumeThread, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED, DETACHED_PROCESS,
-    CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-    PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+use windows_sys::Win32::System::SystemServices::{
+    JOB_OBJECT_MSG_JOB_MEMORY_LIMIT, JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT,
 };
-use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED};
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, ResumeThread, UpdateProcThreadAttribute,
+    WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS,
+    EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+    PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+};
+use windows_sys::Win32::System::IO::{
+    CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
+};
 
 pub mod pipe;
 mod selftest;
-pub use selftest::{integrity_rid, self_test, self_test_role, Check, Report, PROBE_ALLOC, PROBE_MEMORY_CAP};
+pub use selftest::{
+    integrity_rid, self_test, self_test_role, Check, Report, PROBE_ALLOC, PROBE_MEMORY_CAP,
+};
 
 /// Why the sandbox could not be set up. A sandboxed process is never started without it.
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
     #[error("{what}: {source}")]
-    Os { what: &'static str, source: io::Error },
+    Os {
+        what: &'static str,
+        source: io::Error,
+    },
     #[error("{0}")]
     Invalid(String),
 }
 
 fn os(what: &'static str) -> SandboxError {
-    SandboxError::Os { what, source: io::Error::last_os_error() }
+    SandboxError::Os {
+        what,
+        source: io::Error::last_os_error(),
+    }
 }
 
 fn os_code(what: &'static str, code: u32) -> SandboxError {
-    SandboxError::Os { what, source: io::Error::from_raw_os_error(code as i32) }
+    SandboxError::Os {
+        what,
+        source: io::Error::from_raw_os_error(code as i32),
+    }
 }
 
 /// Which sandboxed process: each has an AppContainer (and so a SID) of its own.
@@ -200,7 +220,16 @@ pub fn container_sid(role: Role) -> Result<ContainerSid, SandboxError> {
     let (mut groups, mut ngroups, mut caps, mut ncaps): (*mut PSID, u32, *mut PSID, u32) =
         (std::ptr::null_mut(), 0, std::ptr::null_mut(), 0);
     // SAFETY: a NUL-terminated name; every array and SID it returns is LocalFree'd below or owned.
-    if unsafe { DeriveCapabilitySidsFromName(name.as_ptr(), &mut groups, &mut ngroups, &mut caps, &mut ncaps) } == 0 {
+    if unsafe {
+        DeriveCapabilitySidsFromName(
+            name.as_ptr(),
+            &mut groups,
+            &mut ngroups,
+            &mut caps,
+            &mut ncaps,
+        )
+    } == 0
+    {
         return Err(os("deriving the role's capability SID"));
     }
     // SAFETY: arrays of `ngroups` and `ncaps` SIDs from the call above.
@@ -216,7 +245,10 @@ pub fn container_sid(role: Role) -> Result<ContainerSid, SandboxError> {
         LocalFree(caps as _);
         match first {
             Some(sid) if !sid.is_null() => Ok(ContainerSid { sid, local: true }),
-            _ => Err(SandboxError::Invalid(format!("no capability SID for {}", role.container_name()))),
+            _ => Err(SandboxError::Invalid(format!(
+                "no capability SID for {}",
+                role.container_name()
+            ))),
         }
     }
 }
@@ -234,14 +266,21 @@ pub fn own_container(role: Role) -> Result<(ContainerSid, Profile), SandboxError
     SWEPT.call_once(sweep_profiles);
     let one = PROFILE_CALLS.lock().unwrap_or_else(|p| p.into_inner());
     // Profiles whose deletion failed earlier (their process still exiting): once more.
-    let failed: Vec<Vec<u16>> = std::mem::take(&mut *UNDELETED.lock().unwrap_or_else(|p| p.into_inner()));
+    let failed: Vec<Vec<u16>> =
+        std::mem::take(&mut *UNDELETED.lock().unwrap_or_else(|p| p.into_inner()));
     for name in failed {
         delete_profile(name);
     }
-    let r = std::collections::hash_map::RandomState::new().build_hasher().finish();
+    let r = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
     // At most 64 characters.
     let short = role.container_name().rsplit('.').next().unwrap_or("x");
-    let name = format!("{PROFILE_PREFIX}{short}.{}.{}.{r:016x}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+    let name = format!(
+        "{PROFILE_PREFIX}{short}.{}.{}.{r:016x}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
     let wname = wide(OsStr::new(&name));
     let display = wide(OsStr::new(&format!("zkMiner witness {role:?}")));
     let mut attempt = 0u32;
@@ -249,7 +288,16 @@ pub fn own_container(role: Role) -> Result<(ContainerSid, Profile), SandboxError
         let mut sid: PSID = std::ptr::null_mut();
         // SAFETY: NUL-terminated strings; no capabilities in the profile (the process gets its
         // role's at creation); the SID is owned below.
-        let hr = unsafe { CreateAppContainerProfile(wname.as_ptr(), display.as_ptr(), display.as_ptr(), std::ptr::null(), 0, &mut sid) };
+        let hr = unsafe {
+            CreateAppContainerProfile(
+                wname.as_ptr(),
+                display.as_ptr(),
+                display.as_ptr(),
+                std::ptr::null(),
+                0,
+                &mut sid,
+            )
+        };
         if hr >= 0 && !sid.is_null() {
             // The lock goes first: the profile, dropped (deleted) if the seal below fails, takes it.
             drop(one);
@@ -263,7 +311,9 @@ pub fn own_container(role: Role) -> Result<(ContainerSid, Profile), SandboxError
             return Ok((sid, profile));
         }
         if attempt >= 4 {
-            return Err(SandboxError::Invalid(format!("CreateAppContainerProfile({name}) failed: {hr:#010x}")));
+            return Err(SandboxError::Invalid(format!(
+                "CreateAppContainerProfile({name}) failed: {hr:#010x}"
+            )));
         }
         attempt += 1;
         std::thread::sleep(Duration::from_millis(50 * u64::from(attempt)));
@@ -284,7 +334,9 @@ pub fn container_folder(sid: &ContainerSid) -> Result<PathBuf, SandboxError> {
     // SAFETY: a NUL-terminated SID string; `out` is freed below.
     let hr = unsafe { GetAppContainerFolderPath(text.as_ptr(), &mut out) };
     if hr < 0 || out.is_null() {
-        return Err(SandboxError::Invalid(format!("GetAppContainerFolderPath failed: {hr:#010x}")));
+        return Err(SandboxError::Invalid(format!(
+            "GetAppContainerFolderPath failed: {hr:#010x}"
+        )));
     }
     // SAFETY: a NUL-terminated string from the call above, freed once read.
     let path = unsafe {
@@ -321,7 +373,10 @@ fn delete_profile(name: Vec<u16>) {
         }
         std::thread::sleep(Duration::from_millis(50 * (attempt + 1)));
     }
-    UNDELETED.lock().unwrap_or_else(|p| p.into_inner()).push(name);
+    UNDELETED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(name);
 }
 
 /// One process's AppContainer profile, deleted (with its folder) when dropped.
@@ -342,9 +397,32 @@ fn sweep_profiles() {
     use windows_sys::Win32::Security::Isolation::DeleteAppContainerProfile;
     #[link(name = "advapi32")]
     extern "system" {
-        fn RegOpenKeyExW(key: isize, sub: *const u16, options: u32, access: u32, out: *mut isize) -> u32;
-        fn RegEnumKeyExW(key: isize, index: u32, name: *mut u16, len: *mut u32, reserved: *mut u32, class: *mut u16, class_len: *mut u32, time: *mut u64) -> u32;
-        fn RegGetValueW(key: isize, sub: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut u8, len: *mut u32) -> u32;
+        fn RegOpenKeyExW(
+            key: isize,
+            sub: *const u16,
+            options: u32,
+            access: u32,
+            out: *mut isize,
+        ) -> u32;
+        fn RegEnumKeyExW(
+            key: isize,
+            index: u32,
+            name: *mut u16,
+            len: *mut u32,
+            reserved: *mut u32,
+            class: *mut u16,
+            class_len: *mut u32,
+            time: *mut u64,
+        ) -> u32;
+        fn RegGetValueW(
+            key: isize,
+            sub: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut u8,
+            len: *mut u32,
+        ) -> u32;
         fn RegCloseKey(key: isize) -> u32;
     }
     #[link(name = "kernel32")]
@@ -356,7 +434,9 @@ fn sweep_profiles() {
     const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
     const KEY_READ: u32 = 0x2_0019;
     const RRF_RT_REG_SZ: u32 = 0x2;
-    let path = wide(OsStr::new(r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings"));
+    let path = wide(OsStr::new(
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings",
+    ));
     let mut key = 0isize;
     // SAFETY: plain registry calls on a key closed below; every buffer is sized as passed.
     unsafe {
@@ -368,14 +448,32 @@ fn sweep_profiles() {
         for index in 0.. {
             let mut name = [0u16; 256];
             let mut len = name.len() as u32;
-            let rc = RegEnumKeyExW(key, index, name.as_mut_ptr(), &mut len, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            let rc = RegEnumKeyExW(
+                key,
+                index,
+                name.as_mut_ptr(),
+                &mut len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
             if rc != 0 {
                 break;
             }
             let mut value = [0u16; 256];
             let mut vlen = (value.len() * 2) as u32;
             let sub = [&name[..len as usize], &[0]].concat();
-            if RegGetValueW(key, sub.as_ptr(), moniker.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), value.as_mut_ptr().cast(), &mut vlen) != 0 {
+            if RegGetValueW(
+                key,
+                sub.as_ptr(),
+                moniker.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                value.as_mut_ptr().cast(),
+                &mut vlen,
+            ) != 0
+            {
                 continue;
             }
             let text = String::from_utf16_lossy(&value[..(vlen as usize / 2).saturating_sub(1)]);
@@ -395,7 +493,14 @@ fn sweep_profiles() {
         }
         RegCloseKey(key);
         // The one-per-role profiles of earlier versions, no longer used (each with a folder).
-        gone.extend(["zkminer.witness.runner", "zkminer.witness.worker", "zkminer.witness.broker"].map(String::from));
+        gone.extend(
+            [
+                "zkminer.witness.runner",
+                "zkminer.witness.worker",
+                "zkminer.witness.broker",
+            ]
+            .map(String::from),
+        );
         let _one = PROFILE_CALLS.lock().unwrap_or_else(|p| p.into_inner());
         for name in gone {
             DeleteAppContainerProfile(wide(OsStr::new(&name)).as_ptr());
@@ -413,10 +518,11 @@ fn profile_miner_pid(name: &str) -> Option<u32> {
     }
     let pid = parts.next()?.parse().ok()?;
     let seq_ok = parts.next()?.parse::<u64>().is_ok();
-    let rand_ok = parts.next().is_some_and(|r| r.len() == 16 && r.bytes().all(|b| b.is_ascii_hexdigit()));
+    let rand_ok = parts
+        .next()
+        .is_some_and(|r| r.len() == 16 && r.bytes().all(|b| b.is_ascii_hexdigit()));
     (seq_ok && rand_ok && parts.next().is_none()).then_some(pid)
 }
-
 
 /// What [`grant`] gives a role's SID on a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,10 +546,14 @@ pub fn grant(path: &Path, sid: &ContainerSid, access: Access) -> Result<(), Sand
     let (mask, inherit) = match access {
         Access::ReadExecute => (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, NO_INHERITANCE),
         Access::Read => (FILE_GENERIC_READ, NO_INHERITANCE),
-        Access::ReadWriteTree => {
-            (FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD, SUB_CONTAINERS_AND_OBJECTS_INHERIT)
-        }
-        Access::OnlyReadTree => (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, SUB_CONTAINERS_AND_OBJECTS_INHERIT),
+        Access::ReadWriteTree => (
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD,
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        ),
+        Access::OnlyReadTree => (
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        ),
     };
     let name = wide(path.as_os_str());
     let mut old: *mut ACL = std::ptr::null_mut();
@@ -479,7 +589,11 @@ pub fn grant(path: &Path, sid: &ContainerSid, access: Access) -> Result<(), Sand
     // Every allow entry of the SID's removed first, where it is to have only what is granted here.
     let mut eas = Vec::with_capacity(2);
     if access == Access::OnlyReadTree {
-        eas.push(entry(windows_sys::Win32::Security::Authorization::REVOKE_ACCESS, 0, NO_INHERITANCE));
+        eas.push(entry(
+            windows_sys::Win32::Security::Authorization::REVOKE_ACCESS,
+            0,
+            NO_INHERITANCE,
+        ));
     }
     eas.push(entry(GRANT_ACCESS, mask, inherit));
     let mut new: *mut ACL = std::ptr::null_mut();
@@ -530,11 +644,17 @@ pub fn grant_program(program: &Path, sid: &ContainerSid) -> Result<(), SandboxEr
 pub fn imported_local_dlls(program: &Path) -> std::io::Result<Vec<String>> {
     let bytes = std::fs::read(program)?;
     if bytes.get(..2) != Some(b"MZ") {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a PE image"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a PE image",
+        ));
     }
     let dir = program.parent().unwrap_or(Path::new("."));
     let Some(imports) = pe_imports(&bytes) else {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "its import table cannot be read"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "its import table cannot be read",
+        ));
     };
     Ok(imports
         .into_iter()
@@ -545,7 +665,11 @@ pub fn imported_local_dlls(program: &Path) -> std::io::Result<Vec<String>> {
         })
         // An import named without an extension is `<name>.dll` to the loader.
         .filter(|name| {
-            let file = if Path::new(name).extension().is_some() { name.clone() } else { format!("{name}.dll") };
+            let file = if Path::new(name).extension().is_some() {
+                name.clone()
+            } else {
+                format!("{name}.dll")
+            };
             dir.join(file).is_file()
         })
         .collect())
@@ -561,8 +685,14 @@ const PE_MAX_NAME: usize = 256;
 /// The DLL names in a PE image's import directory; `None` if it cannot be read within bounds (no
 /// PE header, a section table past the end, more sections or imports than any real image has).
 fn pe_imports(b: &[u8]) -> Option<Vec<String>> {
-    let u16_at = |o: usize| b.get(o..o.checked_add(2)?).map(|s| u16::from_le_bytes([s[0], s[1]]) as usize);
-    let u32_at = |o: usize| b.get(o..o.checked_add(4)?).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize);
+    let u16_at = |o: usize| {
+        b.get(o..o.checked_add(2)?)
+            .map(|s| u16::from_le_bytes([s[0], s[1]]) as usize)
+    };
+    let u32_at = |o: usize| {
+        b.get(o..o.checked_add(4)?)
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize)
+    };
     let mut out = Vec::new();
     let pe = u32_at(0x3c)?;
     if b.get(pe..pe.checked_add(4)?) != Some(b"PE\0\0") {
@@ -630,7 +760,9 @@ pub fn grant_program_once(program: &Path, role: Role) -> Result<(), SandboxError
 
 /// A file's size and change time (`FILE_BASIC_INFO::ChangeTime`), `None` if unreadable.
 fn file_identity(path: &Path) -> Option<(u64, i64)> {
-    use windows_sys::Win32::Storage::FileSystem::{FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
+    };
     let f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
@@ -659,7 +791,11 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { memory_bytes: None, active_processes: 1, cpu_weight: None }
+        Self {
+            memory_bytes: None,
+            active_processes: 1,
+            cpu_weight: None,
+        }
     }
 }
 
@@ -757,7 +893,9 @@ impl SandboxedChild {
             WAIT_OBJECT_0 => {
                 let mut code = 0u32;
                 // SAFETY: plain FFI.
-                if unsafe { GetExitCodeProcess(self.process.as_raw_handle() as HANDLE, &mut code) } == 0 {
+                if unsafe { GetExitCodeProcess(self.process.as_raw_handle() as HANDLE, &mut code) }
+                    == 0
+                {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(Some(code))
@@ -783,11 +921,20 @@ impl SandboxedChild {
             let mut key = 0usize;
             let mut ov: *mut OVERLAPPED = std::ptr::null_mut();
             // SAFETY: plain FFI on the port we own; non-blocking.
-            let got = unsafe { GetQueuedCompletionStatus(self.port.as_raw_handle() as HANDLE, &mut msg, &mut key, &mut ov, 0) };
+            let got = unsafe {
+                GetQueuedCompletionStatus(
+                    self.port.as_raw_handle() as HANDLE,
+                    &mut msg,
+                    &mut key,
+                    &mut ov,
+                    0,
+                )
+            };
             if got == 0 {
                 break;
             }
-            if msg == JOB_OBJECT_MSG_JOB_MEMORY_LIMIT || msg == JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT {
+            if msg == JOB_OBJECT_MSG_JOB_MEMORY_LIMIT || msg == JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT
+            {
                 self.memory_limit_hit.store(true, Ordering::Relaxed);
             }
         }
@@ -821,7 +968,9 @@ pub const EXIT_KILLED: u32 = 0xDEAD;
 /// Quotes one argument for `CommandLineToArgvW` / the CRT, as std does.
 fn quote_arg(arg: &OsStr, out: &mut Vec<u16>) {
     let w: Vec<u16> = arg.encode_wide().collect();
-    let needs = w.is_empty() || w.iter().any(|&c| c == b' ' as u16 || c == b'\t' as u16 || c == b'"' as u16);
+    let needs = w.is_empty()
+        || w.iter()
+            .any(|&c| c == b' ' as u16 || c == b'\t' as u16 || c == b'"' as u16);
     if !needs {
         out.extend_from_slice(&w);
         return;
@@ -909,18 +1058,39 @@ pub fn spawn_with_stderr(
     }
     // SAFETY: plain FFI with correctly sized structures.
     unsafe {
-        if SetInformationJobObject(jh, JobObjectExtendedLimitInformation, &ext as *const _ as *const _, std::mem::size_of_val(&ext) as u32) == 0 {
+        if SetInformationJobObject(
+            jh,
+            JobObjectExtendedLimitInformation,
+            &ext as *const _ as *const _,
+            std::mem::size_of_val(&ext) as u32,
+        ) == 0
+        {
             return Err(os("setting the job's limits"));
         }
-        let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS { UIRestrictionsClass: 0xFF };
-        if SetInformationJobObject(jh, JobObjectBasicUIRestrictions, &ui as *const _ as *const _, std::mem::size_of_val(&ui) as u32) == 0 {
+        let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+            UIRestrictionsClass: 0xFF,
+        };
+        if SetInformationJobObject(
+            jh,
+            JobObjectBasicUIRestrictions,
+            &ui as *const _ as *const _,
+            std::mem::size_of_val(&ui) as u32,
+        ) == 0
+        {
             return Err(os("setting the job's UI restrictions"));
         }
         if let Some(w) = limits.cpu_weight {
             let mut cpu: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = std::mem::zeroed();
-            cpu.ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED;
+            cpu.ControlFlags =
+                JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED;
             cpu.Anonymous.Weight = w.clamp(1, 9);
-            if SetInformationJobObject(jh, JobObjectCpuRateControlInformation, &cpu as *const _ as *const _, std::mem::size_of_val(&cpu) as u32) == 0 {
+            if SetInformationJobObject(
+                jh,
+                JobObjectCpuRateControlInformation,
+                &cpu as *const _ as *const _,
+                std::mem::size_of_val(&cpu) as u32,
+            ) == 0
+            {
                 return Err(os("setting the job's CPU weight"));
             }
         }
@@ -933,9 +1103,20 @@ pub fn spawn_with_stderr(
     }
     // SAFETY: just created.
     let port = unsafe { OwnedHandle::from_raw_handle(port as RawHandle) };
-    let assoc = JOBOBJECT_ASSOCIATE_COMPLETION_PORT { CompletionKey: jh, CompletionPort: port.as_raw_handle() as HANDLE };
+    let assoc = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+        CompletionKey: jh,
+        CompletionPort: port.as_raw_handle() as HANDLE,
+    };
     // SAFETY: plain FFI.
-    if unsafe { SetInformationJobObject(jh, JobObjectAssociateCompletionPortInformation, &assoc as *const _ as *const _, std::mem::size_of_val(&assoc) as u32) } == 0 {
+    if unsafe {
+        SetInformationJobObject(
+            jh,
+            JobObjectAssociateCompletionPortInformation,
+            &assoc as *const _ as *const _,
+            std::mem::size_of_val(&assoc) as u32,
+        )
+    } == 0
+    {
         return Err(os("associating the job's completion port"));
     }
 
@@ -945,7 +1126,17 @@ pub fn spawn_with_stderr(
     for &h in inherit {
         let mut d: HANDLE = std::ptr::null_mut();
         // SAFETY: plain FFI; the caller's handle stays theirs.
-        let ok = unsafe { DuplicateHandle(GetCurrentProcess(), h as HANDLE, GetCurrentProcess(), &mut d, 0, 1, DUPLICATE_SAME_ACCESS) };
+        let ok = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                h as HANDLE,
+                GetCurrentProcess(),
+                &mut d,
+                0,
+                1,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
         if ok == 0 {
             return Err(os("duplicating a handle to pass"));
         }
@@ -958,7 +1149,18 @@ pub fn spawn_with_stderr(
         Some(h) => {
             let mut d: HANDLE = std::ptr::null_mut();
             // SAFETY: plain FFI; the caller's handle stays theirs.
-            if unsafe { DuplicateHandle(GetCurrentProcess(), h as HANDLE, GetCurrentProcess(), &mut d, 0, 1, DUPLICATE_SAME_ACCESS) } == 0 {
+            if unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    h as HANDLE,
+                    GetCurrentProcess(),
+                    &mut d,
+                    0,
+                    1,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            } == 0
+            {
                 return Err(os("duplicating the standard-error handle"));
             }
             // SAFETY: just duplicated.
@@ -1026,19 +1228,59 @@ pub fn spawn_with_stderr(
         }
     }
     let _attrs_guard = AttrList(attrs);
-    let update = |attr: usize, ptr: *const std::ffi::c_void, len: usize, what: &'static str| -> Result<(), SandboxError> {
+    let update = |attr: usize,
+                  ptr: *const std::ffi::c_void,
+                  len: usize,
+                  what: &'static str|
+     -> Result<(), SandboxError> {
         // SAFETY: each value lives until after CreateProcessW below.
-        if unsafe { UpdateProcThreadAttribute(attrs, 0, attr, ptr, len, std::ptr::null_mut(), std::ptr::null()) } == 0 {
+        if unsafe {
+            UpdateProcThreadAttribute(
+                attrs,
+                0,
+                attr,
+                ptr,
+                len,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        } == 0
+        {
             return Err(os(what));
         }
         Ok(())
     };
-    update(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize, &caps as *const _ as _, std::mem::size_of_val(&caps), "the AppContainer attribute")?;
-    update(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY as usize, &mitigations as *const _ as _, std::mem::size_of_val(&mitigations), "the mitigation attribute")?;
-    update(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY as usize, &child_policy as *const _ as _, std::mem::size_of_val(&child_policy), "the child-process attribute")?;
-    update(PROC_THREAD_ATTRIBUTE_JOB_LIST as usize, jobs.as_ptr() as _, std::mem::size_of_val(&jobs), "the job attribute")?;
+    update(
+        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+        &caps as *const _ as _,
+        std::mem::size_of_val(&caps),
+        "the AppContainer attribute",
+    )?;
+    update(
+        PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY as usize,
+        &mitigations as *const _ as _,
+        std::mem::size_of_val(&mitigations),
+        "the mitigation attribute",
+    )?;
+    update(
+        PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY as usize,
+        &child_policy as *const _ as _,
+        std::mem::size_of_val(&child_policy),
+        "the child-process attribute",
+    )?;
+    update(
+        PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+        jobs.as_ptr() as _,
+        std::mem::size_of_val(&jobs),
+        "the job attribute",
+    )?;
     if !handle_list.is_empty() {
-        update(PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, handle_list.as_ptr() as _, handle_list.len() * std::mem::size_of::<HANDLE>(), "the handle-list attribute")?;
+        update(
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            handle_list.as_ptr() as _,
+            handle_list.len() * std::mem::size_of::<HANDLE>(),
+            "the handle-list attribute",
+        )?;
     }
 
     let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
@@ -1073,7 +1315,10 @@ pub fn spawn_with_stderr(
             if handle_list.is_empty() { 0 } else { 1 },
             // No console at all: a console would need a conhost.exe child, which the child-process policy
             // refuses (the process then fails to start with STATUS_DLL_INIT_FAILED).
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT,
+            EXTENDED_STARTUPINFO_PRESENT
+                | CREATE_SUSPENDED
+                | DETACHED_PROCESS
+                | CREATE_UNICODE_ENVIRONMENT,
             env.as_ptr() as _,
             cwd.as_ptr(),
             &si.StartupInfo,
@@ -1085,7 +1330,10 @@ pub fn spawn_with_stderr(
     }
     // SAFETY: from CreateProcessW.
     let (process, thread) = unsafe {
-        (OwnedHandle::from_raw_handle(pi.hProcess as RawHandle), OwnedHandle::from_raw_handle(pi.hThread as RawHandle))
+        (
+            OwnedHandle::from_raw_handle(pi.hProcess as RawHandle),
+            OwnedHandle::from_raw_handle(pi.hThread as RawHandle),
+        )
     };
     drop(dups);
     drop(stderr_dup);
@@ -1104,13 +1352,21 @@ pub fn spawn_with_stderr(
     // they carry the creation descriptor (`birth_sddl`): SYSTEM, the marker and its own
     // AppContainer SID. The threads it starts itself are also locked by their own hook
     // (`zkminer_prover_protocol::threads::keep_threads_locked`, first thing in each `main`).
-    let narrowed = lock_down(child.process.as_raw_handle(), thread.as_raw_handle()).and_then(|()| {
-        match zkminer_prover_protocol::logon::narrow_default_dacl_of(std::os::windows::io::AsHandle::as_handle(&child.process)) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(SandboxError::Invalid("the sandboxed process is not in an AppContainer".into())),
-            Err(e) => Err(SandboxError::Os { what: "narrowing the sandboxed process's default DACL", source: e }),
-        }
-    });
+    let narrowed =
+        lock_down(child.process.as_raw_handle(), thread.as_raw_handle()).and_then(|()| {
+            match zkminer_prover_protocol::logon::narrow_default_dacl_of(
+                std::os::windows::io::AsHandle::as_handle(&child.process),
+            ) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(SandboxError::Invalid(
+                    "the sandboxed process is not in an AppContainer".into(),
+                )),
+                Err(e) => Err(SandboxError::Os {
+                    what: "narrowing the sandboxed process's default DACL",
+                    source: e,
+                }),
+            }
+        });
     if let Err(e) = narrowed {
         let _ = child.kill();
         return Err(e);
@@ -1145,7 +1401,10 @@ fn birth_sddl(package: &ContainerSid) -> Result<String, SandboxError> {
         .clone()
         .map_err(|e| SandboxError::Invalid(format!("the marker SID: {e}")))?;
     // PROCESS_ALL_ACCESS and THREAD_ALL_ACCESS are both 0x1FFFFF.
-    Ok(format!("D:P(A;;0x1FFFFF;;;SY)(A;;0x1FFFFF;;;{marker})(A;;0x1FFFFF;;;{})(A;;0x100000;;;OW)", package.to_string_sid()))
+    Ok(format!(
+        "D:P(A;;0x1FFFFF;;;SY)(A;;0x1FFFFF;;;{marker})(A;;0x1FFFFF;;;{})(A;;0x100000;;;OW)",
+        package.to_string_sid()
+    ))
 }
 
 /// The rights a token gets on an object of `descriptor` (process objects' mapping), by the OS's own
@@ -1173,7 +1432,12 @@ fn granted(token: &std::os::windows::io::OwnedHandle, descriptor: &Descriptor) -
         ) -> i32;
     }
     // PROCESS_ALL_ACCESS and the process object type's generic mapping.
-    let mapping = GenericMapping { read: 0x0002_0410, write: 0x0002_0BEA, execute: 0x0012_1001, all: 0x001F_FFFF };
+    let mapping = GenericMapping {
+        read: 0x0002_0410,
+        write: 0x0002_0BEA,
+        execute: 0x0012_1001,
+        all: 0x001F_FFFF,
+    };
     let mut privileges = [0u64; 8];
     let mut len = std::mem::size_of_val(&privileges) as u32;
     let (mut granted, mut status) = (0u32, 0i32);
@@ -1191,22 +1455,50 @@ fn granted(token: &std::os::windows::io::OwnedHandle, descriptor: &Descriptor) -
         )
     };
     assert_ne!(ok, 0, "AccessCheck: {}", io::Error::last_os_error());
-    if status != 0 { granted } else { 0 }
+    if status != 0 {
+        granted
+    } else {
+        0
+    }
 }
 
 /// An impersonation token from `primary`, lowered to Low when `low` (a GPU worker's).
 #[cfg(test)]
-fn impersonation(primary: &std::os::windows::io::OwnedHandle, low: bool) -> std::os::windows::io::OwnedHandle {
+fn impersonation(
+    primary: &std::os::windows::io::OwnedHandle,
+    low: bool,
+) -> std::os::windows::io::OwnedHandle {
     use std::os::windows::io::FromRawHandle;
     #[link(name = "advapi32")]
     extern "system" {
-        fn DuplicateTokenEx(existing: HANDLE, access: u32, attributes: *const core::ffi::c_void, level: i32, kind: i32, new: *mut HANDLE) -> i32;
-        fn SetTokenInformation(token: HANDLE, class: i32, info: *const core::ffi::c_void, length: u32) -> i32;
+        fn DuplicateTokenEx(
+            existing: HANDLE,
+            access: u32,
+            attributes: *const core::ffi::c_void,
+            level: i32,
+            kind: i32,
+            new: *mut HANDLE,
+        ) -> i32;
+        fn SetTokenInformation(
+            token: HANDLE,
+            class: i32,
+            info: *const core::ffi::c_void,
+            length: u32,
+        ) -> i32;
     }
     let mut dup: HANDLE = std::ptr::null_mut();
     // SAFETY: TOKEN_ALL_ACCESS, SecurityImpersonation (2), TokenImpersonation (2), of a token with
     // TOKEN_DUPLICATE.
-    let ok = unsafe { DuplicateTokenEx(primary.as_raw_handle() as HANDLE, 0x000F_01FF, std::ptr::null(), 2, 2, &mut dup) };
+    let ok = unsafe {
+        DuplicateTokenEx(
+            primary.as_raw_handle() as HANDLE,
+            0x000F_01FF,
+            std::ptr::null(),
+            2,
+            2,
+            &mut dup,
+        )
+    };
     assert_ne!(ok, 0, "{}", io::Error::last_os_error());
     // SAFETY: just made.
     let dup = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(dup as _) };
@@ -1217,10 +1509,18 @@ fn impersonation(primary: &std::os::windows::io::OwnedHandle, low: bool) -> std:
             sid: *mut core::ffi::c_void,
             attributes: u32,
         }
-        let label = Label { sid: sid.as_mut_ptr().cast(), attributes: 0x20 };
+        let label = Label {
+            sid: sid.as_mut_ptr().cast(),
+            attributes: 0x20,
+        };
         // SAFETY: TokenIntegrityLevel (25), a label pointing at a SID that outlives the call.
         let ok = unsafe {
-            SetTokenInformation(dup.as_raw_handle() as HANDLE, 25, (&label as *const Label).cast(), (std::mem::size_of::<Label>() + sid.len()) as u32)
+            SetTokenInformation(
+                dup.as_raw_handle() as HANDLE,
+                25,
+                (&label as *const Label).cast(),
+                (std::mem::size_of::<Label>() + sid.len()) as u32,
+            )
         };
         assert_ne!(ok, 0, "{}", io::Error::last_os_error());
     }
@@ -1230,7 +1530,6 @@ fn impersonation(primary: &std::os::windows::io::OwnedHandle, low: bool) -> std:
 /// The same for its thread: SYSTEM all, the owner query and wait.
 const THREAD_SDDL: &str = "D:P(A;;0x1FFFFF;;;SY)(A;;0x100800;;;OW)S:(ML;;NWNRNX;;;ME)";
 
-
 #[link(name = "advapi32")]
 extern "system" {
     fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -1239,7 +1538,11 @@ extern "system" {
         descriptor: *mut *mut core::ffi::c_void,
         size: *mut u32,
     ) -> i32;
-    fn SetKernelObjectSecurity(handle: HANDLE, information: u32, descriptor: *mut core::ffi::c_void) -> i32;
+    fn SetKernelObjectSecurity(
+        handle: HANDLE,
+        information: u32,
+        descriptor: *mut core::ffi::c_void,
+    ) -> i32;
 }
 
 /// A security descriptor built from SDDL, freed on drop.
@@ -1250,7 +1553,15 @@ impl Descriptor {
         let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
         let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
         // SAFETY: plain FFI; the descriptor is freed on drop.
-        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(wide.as_ptr(), 1, &mut sd, std::ptr::null_mut()) } == 0 {
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
             return Err(os("building the sandboxed process's descriptor"));
         }
         Ok(Descriptor(sd))
@@ -1260,7 +1571,8 @@ impl Descriptor {
     /// named pipes' (`pipe::PipeSecurity`).
     fn attributes(&self) -> windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
         windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
+            nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>()
+                as u32,
             lpSecurityDescriptor: self.0,
             bInheritHandle: 0,
         }
@@ -1280,14 +1592,21 @@ impl Drop for Descriptor {
 pub fn label_no_read_up(dir: &Path) -> Result<(), SandboxError> {
     #[link(name = "advapi32")]
     extern "system" {
-        fn GetSecurityDescriptorSacl(sd: *mut core::ffi::c_void, present: *mut i32, sacl: *mut *mut ACL, defaulted: *mut i32) -> i32;
+        fn GetSecurityDescriptorSacl(
+            sd: *mut core::ffi::c_void,
+            present: *mut i32,
+            sacl: *mut *mut ACL,
+            defaulted: *mut i32,
+        ) -> i32;
     }
     const LABEL_SECURITY_INFORMATION: u32 = 0x10;
     let sd = Descriptor::new("S:(ML;OICI;NWNR;;;ME)")?;
     let (mut present, mut defaulted) = (0i32, 0i32);
     let mut sacl: *mut ACL = std::ptr::null_mut();
     // SAFETY: a valid descriptor; the SACL points into it, which lives until the end.
-    if unsafe { GetSecurityDescriptorSacl(sd.0, &mut present, &mut sacl, &mut defaulted) } == 0 || present == 0 {
+    if unsafe { GetSecurityDescriptorSacl(sd.0, &mut present, &mut sacl, &mut defaulted) } == 0
+        || present == 0
+    {
         return Err(os("reading the label of the no-read-up descriptor"));
     }
     let path = wide(dir.as_os_str());
@@ -1304,7 +1623,10 @@ pub fn label_no_read_up(dir: &Path) -> Result<(), SandboxError> {
         )
     };
     if rc != 0 {
-        return Err(SandboxError::Os { what: "labelling a directory no-read-up", source: io::Error::from_raw_os_error(rc as i32) });
+        return Err(SandboxError::Os {
+            what: "labelling a directory no-read-up",
+            source: io::Error::from_raw_os_error(rc as i32),
+        });
     }
     Ok(())
 }
@@ -1329,7 +1651,13 @@ fn lock_down(process: RawHandle, thread: RawHandle) -> Result<(), SandboxError> 
 pub fn security_sddl(handle: RawHandle) -> io::Result<String> {
     #[link(name = "advapi32")]
     extern "system" {
-        fn GetKernelObjectSecurity(handle: HANDLE, information: u32, descriptor: *mut core::ffi::c_void, len: u32, needed: *mut u32) -> i32;
+        fn GetKernelObjectSecurity(
+            handle: HANDLE,
+            information: u32,
+            descriptor: *mut core::ffi::c_void,
+            len: u32,
+            needed: *mut u32,
+        ) -> i32;
         fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
             descriptor: *mut core::ffi::c_void,
             revision: u32,
@@ -1342,17 +1670,40 @@ pub fn security_sddl(handle: RawHandle) -> io::Result<String> {
     let mut buf = vec![0u64; 512];
     let mut needed = 0u32;
     // SAFETY: plain FFI with a buffer of the size passed.
-    if unsafe { GetKernelObjectSecurity(handle as HANDLE, info, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut needed) } == 0 {
+    if unsafe {
+        GetKernelObjectSecurity(
+            handle as HANDLE,
+            info,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * 8) as u32,
+            &mut needed,
+        )
+    } == 0
+    {
         return Err(io::Error::last_os_error());
     }
     let mut out: *mut u16 = std::ptr::null_mut();
     let mut len = 0u32;
     // SAFETY: a descriptor just read; the string is freed below.
-    if unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(buf.as_mut_ptr().cast(), 1, info, &mut out, &mut len) } == 0 {
+    if unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            buf.as_mut_ptr().cast(),
+            1,
+            info,
+            &mut out,
+            &mut len,
+        )
+    } == 0
+    {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `len` UTF-16 units (with the nul), freed after.
-    let s = unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(out, len.saturating_sub(1) as usize)) };
+    let s = unsafe {
+        String::from_utf16_lossy(std::slice::from_raw_parts(
+            out,
+            len.saturating_sub(1) as usize,
+        ))
+    };
     // SAFETY: allocated by the conversion.
     unsafe { LocalFree(out as _) };
     Ok(s)
@@ -1364,7 +1715,15 @@ pub fn duplicate_into(child: &SandboxedChild, handle: RawHandle) -> io::Result<u
     let mut out: HANDLE = std::ptr::null_mut();
     // SAFETY: plain FFI; the target process handle is ours.
     let ok = unsafe {
-        DuplicateHandle(GetCurrentProcess(), handle as HANDLE, child.process_handle() as HANDLE, &mut out, 0, 0, DUPLICATE_SAME_ACCESS)
+        DuplicateHandle(
+            GetCurrentProcess(),
+            handle as HANDLE,
+            child.process_handle() as HANDLE,
+            &mut out,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
     };
     if ok == 0 {
         return Err(io::Error::last_os_error());
@@ -1397,7 +1756,9 @@ pub fn wait_or_kill(child: &SandboxedChild, timeout: Duration) -> io::Result<Opt
 /// The directory of the current executable (where the sandboxed binaries ship).
 pub fn exe_dir() -> io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
-    exe.parent().map(Path::to_path_buf).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no executable directory"))
+    exe.parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no executable directory"))
 }
 
 #[doc(hidden)]
@@ -1416,7 +1777,10 @@ mod pe_tests {
     fn imports_of_a_truncated_image_never_panic() {
         let b = std::fs::read(std::env::current_exe().unwrap()).unwrap();
         let full = pe_imports(&b).expect("this test binary's imports");
-        assert!(full.iter().any(|d| d.eq_ignore_ascii_case("kernel32.dll")), "{full:?}");
+        assert!(
+            full.iter().any(|d| d.eq_ignore_ascii_case("kernel32.dll")),
+            "{full:?}"
+        );
         let mut len = 0;
         while len < b.len() {
             let _ = pe_imports(&b[..len]);
@@ -1450,7 +1814,12 @@ mod pe_tests {
         let b = std::fs::read(std::env::current_exe().unwrap()).unwrap();
         let pe = u32::from_le_bytes(b[0x3c..0x40].try_into().unwrap()) as usize;
         let opt = pe + 24;
-        let dirs = opt + if u16::from_le_bytes([b[opt], b[opt + 1]]) == 0x20b { 112 } else { 96 };
+        let dirs = opt
+            + if u16::from_le_bytes([b[opt], b[opt + 1]]) == 0x20b {
+                112
+            } else {
+                96
+            };
         let import_rva = u32::from_le_bytes(b[dirs + 8..dirs + 12].try_into().unwrap()) as usize;
         // Find the import directory's file offset as the parser does, then fill from it on with
         // descriptors whose name RVA maps to no section.
@@ -1459,8 +1828,10 @@ mod pe_tests {
         let off = (0..nsec)
             .find_map(|i| {
                 let s = sections + 40 * i;
-                let r = |o: usize| u32::from_le_bytes(b[s + o..s + o + 4].try_into().unwrap()) as usize;
-                (import_rva >= r(12) && import_rva < r(12) + r(8).max(1)).then(|| import_rva - r(12) + r(20))
+                let r =
+                    |o: usize| u32::from_le_bytes(b[s + o..s + o + 4].try_into().unwrap()) as usize;
+                (import_rva >= r(12) && import_rva < r(12) + r(8).max(1))
+                    .then(|| import_rva - r(12) + r(20))
             })
             .unwrap();
         let mut big = b.clone();
@@ -1486,11 +1857,21 @@ mod birth_tests {
     fn a_worker_gets_nothing_of_a_sandboxed_process_being_created() {
         let sid = container_sid(Role::BuilderRunner).unwrap();
         // Owned by this user, as the object is (AccessCheck wants an owner and a group).
-        let out = std::process::Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]).output().unwrap();
+        let out = std::process::Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
-        let user = text.trim().rsplit(',').next().unwrap().trim_matches('"').to_string();
+        let user = text
+            .trim()
+            .rsplit(',')
+            .next()
+            .unwrap()
+            .trim_matches('"')
+            .to_string();
         assert!(user.starts_with("S-1-"), "{text}");
-        let birth = Descriptor::new(&format!("O:{user}G:{user}{}", birth_sddl(&sid).unwrap())).unwrap();
+        let birth =
+            Descriptor::new(&format!("O:{user}G:{user}{}", birth_sddl(&sid).unwrap())).unwrap();
         let own = {
             use std::os::windows::io::FromRawHandle;
             #[link(name = "advapi32")]
@@ -1499,15 +1880,32 @@ mod birth_tests {
             }
             let mut t: HANDLE = std::ptr::null_mut();
             // SAFETY: the current process's pseudo-handle; TOKEN_DUPLICATE | TOKEN_QUERY.
-            assert_ne!(unsafe { OpenProcessToken(windows_sys::Win32::System::Threading::GetCurrentProcess(), 0x2 | 0x8, &mut t) }, 0);
+            assert_ne!(
+                unsafe {
+                    OpenProcessToken(
+                        windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                        0x2 | 0x8,
+                        &mut t,
+                    )
+                },
+                0
+            );
             // SAFETY: just opened.
             unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(t as _) }
         };
         let miner = granted(&impersonation(&own, false), &birth);
-        assert_eq!(miner & 0x001F_FFFF, 0x001F_FFFF, "the miner gets every right: {miner:#x}");
+        assert_eq!(
+            miner & 0x001F_FFFF,
+            0x001F_FFFF,
+            "the miner gets every right: {miner:#x}"
+        );
         let worker_primary = zkminer_prover_protocol::logon::token_without_marker().unwrap();
         let worker = granted(&impersonation(&worker_primary, true), &birth);
-        assert_eq!(worker & !0x0010_0000, 0, "a worker gets at most SYNCHRONIZE: {worker:#x}");
+        assert_eq!(
+            worker & !0x0010_0000,
+            0,
+            "a worker gets at most SYNCHRONIZE: {worker:#x}"
+        );
         // At Medium too (a worker before it is lowered): still nothing.
         let worker = granted(&impersonation(&worker_primary, false), &birth);
         assert_eq!(worker & !0x0010_0000, 0, "{worker:#x}");
@@ -1521,8 +1919,14 @@ mod profile_tests {
     /// Only this crate's own profile names are swept, by the miner pid they carry.
     #[test]
     fn only_our_profile_names_are_swept() {
-        assert_eq!(profile_miner_pid("zkminer.runner.1234.7.0123456789abcdef"), Some(1234));
-        assert_eq!(profile_miner_pid("zkminer.broker.9.0.fedcba9876543210"), Some(9));
+        assert_eq!(
+            profile_miner_pid("zkminer.runner.1234.7.0123456789abcdef"),
+            Some(1234)
+        );
+        assert_eq!(
+            profile_miner_pid("zkminer.broker.9.0.fedcba9876543210"),
+            Some(9)
+        );
         for other in [
             "zkminer.witness.runner",
             "zkminer.runner.1234.7.xyz",

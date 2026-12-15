@@ -36,7 +36,12 @@ enum MirrorFail {
     Own,
 }
 
-pub(crate) async fn serve(b: &Arc<Broker>, job: &Arc<Job>, max_bytes: u64, request: &[u8]) -> Outcome {
+pub(crate) async fn serve(
+    b: &Arc<Broker>,
+    job: &Arc<Job>,
+    max_bytes: u64,
+    request: &[u8],
+) -> Outcome {
     let Ok(want) = <[u8; 32]>::try_from(request) else {
         job.charge_refused();
         return Outcome::status(FetchStatus::Denied);
@@ -44,8 +49,13 @@ pub(crate) async fn serve(b: &Arc<Broker>, job: &Arc<Job>, max_bytes: u64, reque
     if !job.try_charge_units(1) {
         return Outcome::status(FetchStatus::Exhausted);
     }
-    let job_cap = max_bytes.min(u64::from(job.budget.max_response_bytes)).min(job.bytes_left());
-    let permit = job.wait.during(b.bytes.acquire(job.held_lock, job_cap)).await;
+    let job_cap = max_bytes
+        .min(u64::from(job.budget.max_response_bytes))
+        .min(job.bytes_left());
+    let permit = job
+        .wait
+        .during(b.bytes.acquire(job.held_lock, job_cap))
+        .await;
     let cap = job_cap.min(permit_bytes(&permit));
     let id = hex::encode(want);
     let (mut missing, mut oversize, mut operator, mut own) = (0usize, false, false, false);
@@ -113,7 +123,10 @@ async fn fetch_into(
             }
         }
     };
-    let mut body = mirror.get(url, job.held_lock, cap, &job.wait).await.map_err(classify)?;
+    let mut body = mirror
+        .get(url, job.held_lock, cap, &job.wait)
+        .await
+        .map_err(classify)?;
     let mut hasher = Sha256::new();
     let mut buf = Vec::with_capacity(SPOOL_WRITE_CHUNK);
     let spool_err = |e: std::io::Error| {
@@ -125,7 +138,13 @@ async fn fetch_into(
         let more = body.next_into(&mut buf).await.map_err(classify)?;
         hasher.update(&buf[before..]);
         if !more || buf.len() >= SPOOL_WRITE_CHUNK {
-            spool.append(std::mem::replace(&mut buf, Vec::with_capacity(SPOOL_WRITE_CHUNK))).await.map_err(spool_err)?;
+            spool
+                .append(std::mem::replace(
+                    &mut buf,
+                    Vec::with_capacity(SPOOL_WRITE_CHUNK),
+                ))
+                .await
+                .map_err(spool_err)?;
         }
         if !more {
             break;

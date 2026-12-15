@@ -10,8 +10,8 @@ use zkminer_witness::envelope::{decode_capability, Capability, CapabilityKind};
 use crate::artifact::ArtifactReader;
 use crate::cache::{Lru, RpcKey};
 use crate::config::{BrokerConfig, EndpointSpec, EvmRpcEndpoint, HostFacts};
-use crate::hooks::Hooks;
 use crate::connector::ConnectorClient;
+use crate::hooks::Hooks;
 use crate::job::{Job, JobSource};
 use crate::lanes::ByteLanes;
 use crate::net::{build_policy, Endpoint, EndpointEnv, PolicyHandle};
@@ -67,7 +67,12 @@ pub(crate) struct Broker {
 
 impl Broker {
     /// Builds every endpoint client and the broker's own floor. Needs a tokio runtime.
-    pub fn new(cfg: BrokerConfig, host: HostFacts, hooks: Hooks, connector: Arc<ConnectorClient>) -> anyhow::Result<Arc<Self>> {
+    pub fn new(
+        cfg: BrokerConfig,
+        host: HostFacts,
+        hooks: Hooks,
+        connector: Arc<ConnectorClient>,
+    ) -> anyhow::Result<Arc<Self>> {
         let policy: PolicyHandle = Arc::new(RwLock::new(build_policy(
             cfg.net_mode,
             cfg.endpoints(),
@@ -86,19 +91,38 @@ impl Broker {
             let i = cfg
                 .endpoints()
                 .position(|e| e.role == spec.role && e.alias == spec.alias)
-                .ok_or_else(|| anyhow::anyhow!("endpoint {} is not in the configuration", spec.alias))?;
+                .ok_or_else(|| {
+                    anyhow::anyhow!("endpoint {} is not in the configuration", spec.alias)
+                })?;
             Ok(u32::try_from(i)?)
         };
         let mk = |spec: &EndpointSpec| -> anyhow::Result<Arc<Endpoint>> {
-            Ok(Endpoint::new(spec.clone(), index_of(spec)?, &env, &cfg.timeouts))
+            Ok(Endpoint::new(
+                spec.clone(),
+                index_of(spec)?,
+                &env,
+                &cfg.timeouts,
+            ))
         };
         let evm = cfg
             .evm_rpc
             .iter()
-            .map(|e| Ok(EvmEndpoint { info: e.clone(), ep: mk(&e.spec)? }))
+            .map(|e| {
+                Ok(EvmEndpoint {
+                    info: e.clone(),
+                    ep: mk(&e.spec)?,
+                })
+            })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let blob_mirrors = cfg.blob_mirrors.iter().map(&mk).collect::<anyhow::Result<Vec<_>>>()?;
-        let bytes = Arc::new(ByteLanes::new(cfg.budget.inflight_bytes, cfg.held_lock_reserved_bytes()));
+        let blob_mirrors = cfg
+            .blob_mirrors
+            .iter()
+            .map(&mk)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let bytes = Arc::new(ByteLanes::new(
+            cfg.budget.inflight_bytes,
+            cfg.held_lock_reserved_bytes(),
+        ));
         let artifacts = match &cfg.artifacts {
             None => ArtifactReader::new(None, None, 0, 0, &cfg, bytes.clone()),
             Some(a) => ArtifactReader::new(
@@ -110,7 +134,11 @@ impl Broker {
                 bytes.clone(),
             ),
         };
-        let spool = Spool::new(&cfg.spool_dir, cfg.spool_quota_bytes, cfg.budget.held_lock_share)?;
+        let spool = Spool::new(
+            &cfg.spool_dir,
+            cfg.spool_quota_bytes,
+            cfg.budget.held_lock_share,
+        )?;
         Ok(Arc::new(Self {
             rpc_cache: Mutex::new(Lru::new(cfg.cache.rpc_max_bytes, cfg.cache.rpc_max_entries)),
             hooks,
@@ -139,9 +167,17 @@ impl Broker {
     /// `blob/v1`, if any mirror is configured. Unknown classes and undecodable configs are not
     /// provisioned.
     pub fn provision(&self, class: B256, config: &[u8]) -> Option<JobSource> {
-        let cap = Capability { class, config: config.to_vec().into() };
+        let cap = Capability {
+            class,
+            config: config.to_vec().into(),
+        };
         match decode_capability(&cap).ok()? {
-            CapabilityKind::EvmRpcV1 { chain_id, archive, method_set, max_proof_age } => {
+            CapabilityKind::EvmRpcV1 {
+                chain_id,
+                archive,
+                method_set,
+                max_proof_age,
+            } => {
                 let serving: Vec<_> = self
                     .evm
                     .iter()
@@ -172,7 +208,9 @@ impl Broker {
                     head_fresh,
                 })
             }
-            CapabilityKind::BlobV1 { max_bytes } => (!self.blob_mirrors.is_empty()).then_some(JobSource::Blob { max_bytes }),
+            CapabilityKind::BlobV1 { max_bytes } => {
+                (!self.blob_mirrors.is_empty()).then_some(JobSource::Blob { max_bytes })
+            }
         }
     }
 }

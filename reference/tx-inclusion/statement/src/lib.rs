@@ -107,8 +107,14 @@ impl fmt::Display for Error {
             Self::Witness(e) => e.fmt(f),
             Self::Guard(e) => e.fmt(f),
             Self::HeaderLayout => f.write_str("tx-inclusion: W does not carry 3 + 2k header words"),
-            Self::NoTransaction(j) => write!(f, "tx-inclusion: no transaction at pinned entry {j}'s position"),
-            Self::WrongHash(j) => write!(f, "tx-inclusion: the transaction at pinned entry {j}'s position has another hash"),
+            Self::NoTransaction(j) => write!(
+                f,
+                "tx-inclusion: no transaction at pinned entry {j}'s position"
+            ),
+            Self::WrongHash(j) => write!(
+                f,
+                "tx-inclusion: the transaction at pinned entry {j}'s position has another hash"
+            ),
             Self::BadParams => f.write_str("tx-inclusion: malformed builderParams"),
             Self::BadJournal => f.write_str("tx-inclusion: malformed journal"),
         }
@@ -196,8 +202,16 @@ impl Statement {
         if k == 0 || k > MAX_TXS || p.len() != 32 * (3 + 2 * k as usize) {
             return Err(Error::BadParams);
         }
-        let txs = (0..k as usize).map(|j| Ok((small(word(3 + 2 * j))?, word(4 + 2 * j)))).collect::<Result<_, Error>>()?;
-        Ok((chain_id, Self { block_hash: word(1), txs }))
+        let txs = (0..k as usize)
+            .map(|j| Ok((small(word(3 + 2 * j))?, word(4 + 2 * j))))
+            .collect::<Result<_, Error>>()?;
+        Ok((
+            chain_id,
+            Self {
+                block_hash: word(1),
+                txs,
+            },
+        ))
     }
 }
 
@@ -272,7 +286,11 @@ pub fn run(input: &[u8]) -> Result<Vec<u8>, Error> {
 /// hash to `B`) and the inclusion proof of each pinned position, from the block's EIP-2718-encoded
 /// transactions `txs` (all of them, in block order).
 #[cfg(any(test, feature = "builder"))]
-pub fn build_witness(statement: &Statement, header_rlp: &[u8], txs: &[Vec<u8>]) -> Result<Vec<u8>, BuildError> {
+pub fn build_witness(
+    statement: &Statement,
+    header_rlp: &[u8],
+    txs: &[Vec<u8>],
+) -> Result<Vec<u8>, BuildError> {
     use alloc::borrow::Cow;
     use hemiprove_eth_prelude::scheme1::{ProofKind, TrieProof, Witness};
 
@@ -292,7 +310,10 @@ pub fn build_witness(statement: &Statement, header_rlp: &[u8], txs: &[Vec<u8>]) 
             return Err(BuildError::WrongHash(j));
         }
         let nodes = t.proof(&hemiprove_eth_prelude::rlp::index_key(*i));
-        proofs.push(TrieProof { kind: ProofKind::Inclusion, nodes: nodes.into_iter().map(Cow::Owned).collect() });
+        proofs.push(TrieProof {
+            kind: ProofKind::Inclusion,
+            nodes: nodes.into_iter().map(Cow::Owned).collect(),
+        });
     }
     Witness {
         header_words: statement.header_words(),
@@ -326,9 +347,17 @@ impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::HeaderHash => f.write_str("the header does not hash to B"),
-            Self::TransactionsRoot => f.write_str("the transactions do not rebuild the header's transactions root"),
-            Self::NoTransaction(j) => write!(f, "pinned entry {j}'s position is past the block's transactions"),
-            Self::WrongHash(j) => write!(f, "the transaction at pinned entry {j}'s position has another hash"),
+            Self::TransactionsRoot => {
+                f.write_str("the transactions do not rebuild the header's transactions root")
+            }
+            Self::NoTransaction(j) => write!(
+                f,
+                "pinned entry {j}'s position is past the block's transactions"
+            ),
+            Self::WrongHash(j) => write!(
+                f,
+                "the transaction at pinned entry {j}'s position has another hash"
+            ),
             Self::Encode => f.write_str("W could not be encoded"),
         }
     }

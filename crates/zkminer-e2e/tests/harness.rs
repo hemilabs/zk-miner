@@ -8,7 +8,10 @@ use zkminer_e2e::{run_case, Case, Expect, Sandbox};
 
 fn benchmark_json_without_devices(v: &serde_json::Value) -> Result<(), String> {
     if !v["cpu_info"].is_string() {
-        return Err(format!("cpu_info should be a string, got {}", v["cpu_info"]));
+        return Err(format!(
+            "cpu_info should be a string, got {}",
+            v["cpu_info"]
+        ));
     }
     // Device rows come only from GPU workers, so with none installed there are none.
     match v["device_benchmarks"].as_array() {
@@ -79,10 +82,7 @@ fn failing_case_reports_name_and_output() {
     };
     let err = catch_unwind(AssertUnwindSafe(|| run_case(case)))
         .expect_err("a case with a wrong expectation must fail");
-    let msg = err
-        .downcast_ref::<String>()
-        .cloned()
-        .unwrap_or_default();
+    let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
 
     for want in [
         "e2e case `deliberately_wrong` failed",

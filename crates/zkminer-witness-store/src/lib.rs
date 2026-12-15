@@ -116,8 +116,8 @@ pub use error::{Defect, FullReason, Reject, StoreError, UnavailableKind};
 pub use evict::{DeleteReport, EvictReport};
 pub use revalidate::{missing_po2s, revalidate, unprovable_po2s, HostProfile, Revalidation};
 pub use store::{
-    Anomaly, AnomalyKind, BundleKey, BundleMeta, BundleRef, BundleSummary, ExpectedIdentity, OpenReport, PinStatus,
-    ScanReport, Store, StoreIdentityInit, StoreOptions, TerminalProof, TerminalState, Usage, MAX_BUNDLE_JSON_BYTES,
-    MAX_ELF_BYTES, STORE_FORMAT_VERSION,
+    Anomaly, AnomalyKind, BundleKey, BundleMeta, BundleRef, BundleSummary, ExpectedIdentity,
+    OpenReport, PinStatus, ScanReport, Store, StoreIdentityInit, StoreOptions, TerminalProof,
+    TerminalState, Usage, MAX_BUNDLE_JSON_BYTES, MAX_ELF_BYTES, STORE_FORMAT_VERSION,
 };
 pub use writer::{BundleWriter, BUNDLE_JSON_ALLOWANCE};

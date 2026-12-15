@@ -46,8 +46,8 @@ const RELEASE_STATE_POLL: Duration = Duration::from_secs(12);
 /// Wall time the whole release ladder can take: MAX_TX_ATTEMPTS rungs of (receipt wait + state
 /// poll + a send's RPC round-trips). The lifecycle starts the release at least this long before the
 /// release window closes.
-pub const RELEASE_LADDER_SECS: u64 = MAX_TX_ATTEMPTS as u64
-    * (RELEASE_RECEIPT_WAIT.as_secs() + RELEASE_STATE_POLL.as_secs() + 6);
+pub const RELEASE_LADDER_SECS: u64 =
+    MAX_TX_ATTEMPTS as u64 * (RELEASE_RECEIPT_WAIT.as_secs() + RELEASE_STATE_POLL.as_secs() + 6);
 
 /// `FulfilFailure::error_name` of a fulfil held by a governance state (nothing was sent).
 pub const GOVERNANCE_HOLD_NAME: &str = "GovernanceHold";
@@ -153,7 +153,12 @@ fn job_path_bid(
 /// ~225k gas makes even the top rung cheap (~0.001 ETH at 4 gwei), and a ladder that only climbs 15%
 /// per rung can be held out of blocks for ~0.016 ETH. A release that mines at once pays the start
 /// price, so the climb costs nothing unless someone is actually holding it out.
-fn release_rung_fees(base_tip: u128, base_max_fee: u128, attempt: u32, ceiling: u128) -> (u128, u128) {
+fn release_rung_fees(
+    base_tip: u128,
+    base_max_fee: u128,
+    attempt: u32,
+    ceiling: u128,
+) -> (u128, u128) {
     let last = MAX_TX_ATTEMPTS.saturating_sub(1).max(1) as f64;
     let step = attempt.saturating_sub(1).min(MAX_TX_ATTEMPTS - 1) as f64;
     let start = base_tip.max(1).min(ceiling.max(1));
@@ -161,7 +166,10 @@ fn release_rung_fees(base_tip: u128, base_max_fee: u128, attempt: u32, ceiling: 
     let tip = ((start as f64) * ratio) as u128;
     let tip = tip.max(start).min(ceiling.max(start));
     // Keep the base-fee headroom of the quote (maxFee = 2 x baseFee + tip).
-    let max_fee = base_max_fee.saturating_sub(base_tip).saturating_add(tip).max(tip);
+    let max_fee = base_max_fee
+        .saturating_sub(base_tip)
+        .saturating_add(tip)
+        .max(tip);
     (tip, max_fee)
 }
 
@@ -171,7 +179,11 @@ fn release_rung_fees(base_tip: u128, base_max_fee: u128, attempt: u32, ceiling: 
 /// SETTLEMENT_GAS_BUFFER (500k) + 100k + callback + 250k pre-work + 16 * calldata bytes + 8 * journal
 /// bytes + 500k margin`. `calldata_len` includes the 4-byte selector. Never size it with
 /// `eth_estimateGas` — an estimate shows the seal to the RPC operator.
-pub fn fulfill_gas_formula(callback_gas_limit: u32, calldata_len: usize, journal_len: usize) -> u64 {
+pub fn fulfill_gas_formula(
+    callback_gas_limit: u32,
+    calldata_len: usize,
+    journal_len: usize,
+) -> u64 {
     const ADAPTER_PREFLIGHT_GAS: u64 = 2 * 2_000_000 + 500_000 + 100_000;
     let cb = if callback_gas_limit == 0 {
         200_000
@@ -301,7 +313,9 @@ impl FulfilCall {
             }
             .abi_encode()
             .into(),
-            FulfilCall::Hashed(f) => fulfill_job_hashed_calldata(job_id, f, public_values, proof_bytes),
+            FulfilCall::Hashed(f) => {
+                fulfill_job_hashed_calldata(job_id, f, public_values, proof_bytes)
+            }
         }
     }
 }
@@ -456,7 +470,8 @@ fn receipt_job_claimed(
     receipt.inner.logs().iter().find_map(|log| {
         let t = log.topics();
         if log.inner.address != router
-            || t.first() != Some(&zkminer_contracts::bindings::IHemiProveCore::JobClaimed::SIGNATURE_HASH)
+            || t.first()
+                != Some(&zkminer_contracts::bindings::IHemiProveCore::JobClaimed::SIGNATURE_HASH)
             || t.get(1) != Some(&job_id)
             || t.get(2) != Some(&prover.into_word())
         {
@@ -493,11 +508,9 @@ fn receipt_fulfilled_this_job(
     job_id: B256,
     expected_emitter: Address,
 ) -> bool {
-    receipt
-        .inner
-        .logs()
-        .iter()
-        .any(|log| log_is_authentic_fulfilled(log.inner.address, log.topics(), job_id, expected_emitter))
+    receipt.inner.logs().iter().any(|log| {
+        log_is_authentic_fulfilled(log.inner.address, log.topics(), job_id, expected_emitter)
+    })
 }
 
 /// Pure predicate (testable without a TransactionReceipt): a log is an authentic `JobFulfilled` for
@@ -809,7 +822,11 @@ impl ChainClient {
 
     /// `getJobStatusView` read at a block AT OR AFTER `min_block` (waiting while a lagging replica's
     /// head is below it), so a view taken right after our claim cannot show the pre-claim state.
-    pub async fn get_job_status_view_at(&self, job_id: B256, min_block: u64) -> Result<JobStatusView> {
+    pub async fn get_job_status_view_at(
+        &self,
+        job_id: B256,
+        min_block: u64,
+    ) -> Result<JobStatusView> {
         const LAG_RETRIES: u32 = 10;
         let aux = IHemiProveAux::new(self.hemi_prove, &*self.provider);
         for attempt in 0..LAG_RETRIES {
@@ -831,7 +848,9 @@ impl ChainClient {
                 .await
                 .context("Failed to get job status view");
         }
-        bail!("getJobStatusView({job_id}): RPC head stays below block {min_block} (lagging replica)")
+        bail!(
+            "getJobStatusView({job_id}): RPC head stays below block {min_block} (lagging replica)"
+        )
     }
 
     /// Fetch `getJobStatusView` for many jobs in ONE RPC request via Multicall3.
@@ -1054,7 +1073,11 @@ impl ChainClient {
     /// the record read there reflects it, so a "not ours" answer is authoritative about that tx. Used
     /// when a later claim attempt is refused after an earlier one was broadcast: the refusal alone
     /// (`JobNotOpen`) cannot tell our own lock from someone else's.
-    pub async fn read_job_record_after_nonce(&self, job_id: B256, nonce: u64) -> Result<(JobRecord, u64)> {
+    pub async fn read_job_record_after_nonce(
+        &self,
+        job_id: B256,
+        nonce: u64,
+    ) -> Result<(JobRecord, u64)> {
         const NONCE_RETRIES: u32 = 10;
         for attempt in 0..NONCE_RETRIES {
             let head = self
@@ -1083,14 +1106,30 @@ impl ChainClient {
     /// clock is credited), or the job's adapter Disabled (fulfils revert `AdapterDisabled`; the lock
     /// cannot be slashed and `graceRelease` is a penalty-free exit). `None` = no hold.
     pub async fn governance_hold(&self, proof_system_id: B256) -> Result<Option<GovernanceHold>> {
-        let block = self.provider.get_block_number().await.context("block number")?;
+        let block = self
+            .provider
+            .get_block_number()
+            .await
+            .context("block number")?;
         let at = BlockId::number(block);
         let aux = IHemiProveAux::new(self.hemi_prove, &*self.provider);
-        if aux.paused().block(at).call().await.context("router paused()")? {
+        if aux
+            .paused()
+            .block(at)
+            .call()
+            .await
+            .context("router paused()")?
+        {
             return Ok(Some(GovernanceHold::Paused));
         }
         let reg = IHemiProveRegistry::new(self.hemi_prove_registry, &*self.provider);
-        if reg.paused().block(at).call().await.context("Registry paused()")? {
+        if reg
+            .paused()
+            .block(at)
+            .call()
+            .await
+            .context("Registry paused()")?
+        {
             return Ok(Some(GovernanceHold::Paused));
         }
         if proof_system_id != B256::ZERO {
@@ -1122,7 +1161,12 @@ impl ChainClient {
             .ok_or_else(|| anyhow::anyhow!("resume grace: no latest block"))?;
         let at = BlockId::number(block.header.number);
         let aux = IHemiProveAux::new(self.hemi_prove, &*self.provider);
-        let union = aux.getUnionClock().block(at).call().await.context("getUnionClock")?;
+        let union = aux
+            .getUnionClock()
+            .block(at)
+            .call()
+            .await
+            .context("getUnionClock")?;
         let mut grace_end = union.u.anchor.to::<u64>();
         if proof_system_id != B256::ZERO {
             let key = aux
@@ -1158,7 +1202,10 @@ impl ChainClient {
     /// The psId a job was submitted under (`jobProofSystems`; zero once fulfilled).
     pub async fn job_proof_system(&self, job_id: B256) -> Result<B256> {
         let aux = IHemiProveAux::new(self.hemi_prove, &*self.provider);
-        aux.jobProofSystems(job_id).call().await.context("jobProofSystems")
+        aux.jobProofSystems(job_id)
+            .call()
+            .await
+            .context("jobProofSystems")
     }
 
     /// `graceRelease(jobId)`: the permissionless, PENALTY-FREE exit for a Locked job whose adapter is
@@ -1205,9 +1252,13 @@ impl ChainClient {
                     use zkminer_contracts::bindings::IHemiProveErrors::IHemiProveErrorsErrors as E;
                     match crate::revert::decode(&data) {
                         crate::revert::Decoded::Hemi(
-                            E::JobExpiredBeforePause(_) | E::JobNotLocked(_) | E::UseGraceReleaseWithDescriptor(_),
+                            E::JobExpiredBeforePause(_)
+                            | E::JobNotLocked(_)
+                            | E::UseGraceReleaseWithDescriptor(_),
                         ) => return Ok(false),
-                        crate::revert::Decoded::Message(m) if m == "Adapter not disabled" => return Ok(false),
+                        crate::revert::Decoded::Message(m) if m == "Adapter not disabled" => {
+                            return Ok(false)
+                        }
                         _ => {}
                     }
                 }
@@ -1215,7 +1266,10 @@ impl ChainClient {
                 if is_funds_refusal(&msg) {
                     self.note_funds_short();
                 }
-                bail!("graceRelease send failed: {}", crate::programs::sanitize_log(&msg));
+                bail!(
+                    "graceRelease send failed: {}",
+                    crate::programs::sanitize_log(&msg)
+                );
             }
         };
         let tx_hash = *pending.tx_hash();
@@ -1448,11 +1502,24 @@ impl ChainClient {
     /// the Registry is paused or the adapter is Disabled, read at ONE block. With a cause the lock is
     /// KEPT (time is credited; a penalty-free exit opens); without one the failure is our proof's and
     /// the lock is released. An Unregistered adapter is NOT a cause (release, and alert).
-    pub async fn verifier_failure_has_governance_cause(&self, proof_system_id: B256) -> Result<bool> {
-        let block = self.provider.get_block_number().await.context("block number")?;
+    pub async fn verifier_failure_has_governance_cause(
+        &self,
+        proof_system_id: B256,
+    ) -> Result<bool> {
+        let block = self
+            .provider
+            .get_block_number()
+            .await
+            .context("block number")?;
         let at = BlockId::number(block);
         let reg = IHemiProveRegistry::new(self.hemi_prove_registry, &*self.provider);
-        if reg.paused().block(at).call().await.context("Registry paused()")? {
+        if reg
+            .paused()
+            .block(at)
+            .call()
+            .await
+            .context("Registry paused()")?
+        {
             return Ok(true);
         }
         let entry = reg
@@ -1657,7 +1724,9 @@ impl ChainClient {
                         // locked the job, re-sending would only mine a JobNotOpen revert (and taking
                         // that refusal at face value would drop a lock we hold).
                         if broadcast_nonce == Some(nonce) {
-                            if let Ok((rec, at)) = self.read_job_record_after_nonce(job_id, nonce).await {
+                            if let Ok((rec, at)) =
+                                self.read_job_record_after_nonce(job_id, nonce).await
+                            {
                                 if rec.prover == self.address && rec.status == JOB_STATUS_LOCKED {
                                     self.commit_nonce(nonce);
                                     tracing::info!("Job claimed: {job_id} (an earlier broadcast at nonce {nonce} mined)");
@@ -1713,8 +1782,12 @@ impl ChainClient {
                     self.settle_nonce(nonce, read.as_ref().ok().map(|(_, at)| *at))
                         .await;
                     return match read {
-                        Ok((rec, at)) if rec.prover == self.address && rec.status == JOB_STATUS_LOCKED => {
-                            tracing::info!("Job claimed: {job_id} (an earlier broadcast at nonce {bn} mined)");
+                        Ok((rec, at))
+                            if rec.prover == self.address && rec.status == JOB_STATUS_LOCKED =>
+                        {
+                            tracing::info!(
+                                "Job claimed: {job_id} (an earlier broadcast at nonce {bn} mined)"
+                            );
                             Ok(ClaimReceipt {
                                 block: at,
                                 settled_price: None,
@@ -1748,7 +1821,8 @@ impl ChainClient {
                     self.commit_nonce(nonce);
                     let receipt_block = receipt.block_number.unwrap_or_default();
                     if receipt.status() {
-                        let settled = receipt_job_claimed(&receipt, job_id, self.address, self.hemi_prove);
+                        let settled =
+                            receipt_job_claimed(&receipt, job_id, self.address, self.hemi_prove);
                         if let Some(s) = settled {
                             if s < quote.price_floor {
                                 // The router enforces the floor, so this cannot happen unless our
@@ -1784,7 +1858,9 @@ impl ChainClient {
                                         rec.prover
                                     );
                                 }
-                                tracing::info!("Job claimed: {job_id} tx: {tx_hash:?} (block {receipt_block})");
+                                tracing::info!(
+                                    "Job claimed: {job_id} tx: {tx_hash:?} (block {receipt_block})"
+                                );
                                 return Ok(ClaimReceipt {
                                     block: receipt_block.max(at),
                                     settled_price: settled,
@@ -1921,14 +1997,21 @@ impl ChainClient {
                 }));
             }
             if rec.prover != Address::ZERO && rec.prover != self.address {
-                tracing::info!("Job {} already claimed by {} — skipping claim tx", job_id, rec.prover);
+                tracing::info!(
+                    "Job {} already claimed by {} — skipping claim tx",
+                    job_id,
+                    rec.prover
+                );
                 return Ok(ClaimOutcome::LostRace);
             }
             if rec.reopen_count >= MAX_REOPEN_COUNT {
                 forget_claim_high_water(job_id);
                 return Err(ClaimFailure {
                     class: ClaimClass::Gone,
-                    reason: format!("job at {} reopens (MaxReopenCountReached)", rec.reopen_count),
+                    reason: format!(
+                        "job at {} reopens (MaxReopenCountReached)",
+                        rec.reopen_count
+                    ),
                     definitely_not_locked: true,
                     block: Some(at),
                 }
@@ -1957,7 +2040,10 @@ impl ChainClient {
                 return self.reconcile_claim_refusal(job_id, e).await;
             }
         };
-        let quote = ClaimQuote { price_floor, ..quote };
+        let quote = ClaimQuote {
+            price_floor,
+            ..quote
+        };
         // Below the price the job was judged at: on a competitive job a bid settled and released in
         // between resumes the ramp at the winning bid, and claiming there sells the proof below
         // what was evaluated. (An ascending job's quote only rises.) Wait; the brain decides again.
@@ -2017,7 +2103,11 @@ impl ChainClient {
     /// after the block the refusal was evaluated at. Ours → `Claimed`; someone else's → `LostRace`;
     /// not ours → the refusal stands; unreadable → the refusal is DOWNGRADED to ambiguous
     /// (`definitely_not_locked = false`), which keeps the breadcrumb for an on-chain reconcile.
-    async fn reconcile_claim_refusal(&self, job_id: B256, e: anyhow::Error) -> Result<ClaimOutcome> {
+    async fn reconcile_claim_refusal(
+        &self,
+        job_id: B256,
+        e: anyhow::Error,
+    ) -> Result<ClaimOutcome> {
         let Some(f) = e.downcast_ref::<ClaimFailure>().cloned() else {
             return Err(e);
         };
@@ -2168,7 +2258,11 @@ impl ChainClient {
         let what = call.name();
         let proof_system_id = call.proof_system_id();
         let started = std::time::Instant::now();
-        let fail = |class: FulfilClass, error_name: String, reason: String, published: bool| -> anyhow::Error {
+        let fail = |class: FulfilClass,
+                    error_name: String,
+                    reason: String,
+                    published: bool|
+         -> anyhow::Error {
             FulfilFailure {
                 class,
                 error_name,
@@ -2204,7 +2298,9 @@ impl ChainClient {
                 FulfilClass::Keep,
                 GOVERNANCE_HOLD_NAME.to_string(),
                 match hold {
-                    GovernanceHold::Paused => "router or Registry paused — holding the fulfil".into(),
+                    GovernanceHold::Paused => {
+                        "router or Registry paused — holding the fulfil".into()
+                    }
                     GovernanceHold::AdapterDisabled => {
                         "the job's adapter is Disabled — holding the fulfil".into()
                     }
@@ -2252,8 +2348,13 @@ impl ChainClient {
                                 Some(h) => h,
                                 None => self.get_block_number().await.unwrap_or(r.head),
                             };
-                            cfg.rule
-                                .resend(r.head, head, est, reading.backlog, reading.safe_lag_secs)
+                            cfg.rule.resend(
+                                r.head,
+                                head,
+                                est,
+                                reading.backlog,
+                                reading.safe_lag_secs,
+                            )
                         }
                         None => cfg.rule.presend(est, reading.backlog),
                     };
@@ -2362,7 +2463,9 @@ impl ChainClient {
                     FulfilClass::Keep,
                     GOVERNANCE_HOLD_NAME.to_string(),
                     match hold {
-                        GovernanceHold::Paused => "router or Registry paused — holding the fulfil".into(),
+                        GovernanceHold::Paused => {
+                            "router or Registry paused — holding the fulfil".into()
+                        }
                         GovernanceHold::AdapterDisabled => {
                             "the job's adapter is Disabled — holding the fulfil".into()
                         }
@@ -2439,20 +2542,22 @@ impl ChainClient {
                 {
                     None
                 } else {
-                    let mut tx = alloy::contract::CallBuilder::new_raw(&*self.provider, calldata.clone())
-                        .to(self.hemi_prove)
-                        .nonce(nonce)
-                        // Explicit gas limit (never `eth_estimateGas`: an estimate shows the seal to the
-                        // RPC operator, and the router's settlement preflight reverts
-                        // InsufficientGasForFullSettlement if under-provisioned).
-                        .gas(gas);
+                    let mut tx =
+                        alloy::contract::CallBuilder::new_raw(&*self.provider, calldata.clone())
+                            .to(self.hemi_prove)
+                            .nonce(nonce)
+                            // Explicit gas limit (never `eth_estimateGas`: an estimate shows the seal to the
+                            // RPC operator, and the router's settlement preflight reverts
+                            // InsufficientGasForFullSettlement if under-provisioned).
+                            .gas(gas);
                     if base_max_fee > 0 {
                         let (tip, seed_max_fee) = escalated_fees(base_tip, base_max_fee, attempt);
                         // The fulfil climbs (>= 12.5% per re-publish) toward the key-wide ceiling but
                         // stops RELEASE_DISPLACE_RUNGS rungs below the cap, then keeps re-publishing at
                         // that level: the same-nonce release must always be able to out-bid it.
-                        let affordable = balance
-                            .map_or(u128::MAX, |b| (b / 10 * 9).min(TX_FEE_CAP_WEI) / u128::from(gas.max(1)));
+                        let affordable = balance.map_or(u128::MAX, |b| {
+                            (b / 10 * 9).min(TX_FEE_CAP_WEI) / u128::from(gas.max(1))
+                        });
                         let (tip, max_fee) = match job_path_bid(
                             self.nonce_fee_floor_state(nonce),
                             tip,
@@ -2517,7 +2622,10 @@ impl ChainClient {
                     // The DA rules track each accepted hashed fulfil from its first acceptance's
                     // head (re-publishes at the same nonce keep it).
                     if let Some(d) = &da_run {
-                        let tracked = self.da_book().get(nonce).is_some_and(|s| s.job_id == job_id);
+                        let tracked = self
+                            .da_book()
+                            .get(nonce)
+                            .is_some_and(|s| s.job_id == job_id);
                         if !tracked {
                             match self.provider.get_block_number().await {
                                 Ok(head) => {
@@ -2604,7 +2712,10 @@ impl ChainClient {
                         if class == FulfilClass::Gas && gas_bumps < MAX_GAS_BUMPS {
                             gas_bumps += 1;
                             extra_gas += FULFIL_GAS_BUMP;
-                            tracing::warn!("{what} preflight {} — resending with +{FULFIL_GAS_BUMP} gas", d.name());
+                            tracing::warn!(
+                                "{what} preflight {} — resending with +{FULFIL_GAS_BUMP} gas",
+                                d.name()
+                            );
                             continue;
                         }
                         if class == FulfilClass::Stale {
@@ -2631,7 +2742,10 @@ impl ChainClient {
                                     return Err(fail(
                                         class,
                                         d.name(),
-                                        format!("send-time revert: {} (confirmed by jobs())", d.name()),
+                                        format!(
+                                            "send-time revert: {} (confirmed by jobs())",
+                                            d.name()
+                                        ),
                                         published,
                                     ));
                                 }
@@ -2650,7 +2764,12 @@ impl ChainClient {
                             }
                         }
                         self.stash_or_abort(job_id, nonce, published);
-                        return Err(fail(class, d.name(), format!("send-time revert: {}", d.name()), published));
+                        return Err(fail(
+                            class,
+                            d.name(),
+                            format!("send-time revert: {}", d.name()),
+                            published,
+                        ));
                     }
                     if is_funds_refusal(&raw) {
                         self.note_funds_short();
@@ -2703,7 +2822,9 @@ impl ChainClient {
                         }
                         // On v2 a callback cannot withhold settlement, so a mined fulfil with no
                         // router-emitted JobFulfilled is unexpected: re-read before concluding.
-                        if let Ok((rec, _)) = self.read_job_record(job_id, Some(receipt_block)).await {
+                        if let Ok((rec, _)) =
+                            self.read_job_record(job_id, Some(receipt_block)).await
+                        {
                             if rec.status == JOB_STATUS_FULFILLED && rec.prover == self.address {
                                 return Ok(());
                             }
@@ -2711,19 +2832,22 @@ impl ChainClient {
                         return Err(fail(
                             FulfilClass::Unknown,
                             String::new(),
-                            format!("{what} {tx_hash:?} mined but emitted no JobFulfilled for {job_id}"),
+                            format!(
+                                "{what} {tx_hash:?} mined but emitted no JobFulfilled for {job_id}"
+                            ),
                             true,
                         ));
                     }
                     // A mined revert: replay the identical call (same gas) at its block for the
                     // reason — the calldata is already public, so the replay exposes nothing new.
-                    let sim = alloy::contract::CallBuilder::new_raw(&*self.provider, calldata.clone())
-                        .to(self.hemi_prove)
-                        .from(self.address)
-                        .gas(gas)
-                        .block(BlockId::number(receipt_block))
-                        .call()
-                        .await;
+                    let sim =
+                        alloy::contract::CallBuilder::new_raw(&*self.provider, calldata.clone())
+                            .to(self.hemi_prove)
+                            .from(self.address)
+                            .gas(gas)
+                            .block(BlockId::number(receipt_block))
+                            .call()
+                            .await;
                     let (class, name, reason) = match &sim {
                         Err(e) => match crate::revert::revert_data_of(e) {
                             Some(data) => {
@@ -2942,7 +3066,11 @@ impl ChainClient {
                 DaStep::Replaced(format!(
                     "DA nonce rule: the fulfil at nonce {nonce} was {reason}; replaced by a \
                      self-transfer{} — it is re-sent once the throttle clears",
-                    if confirmed { "" } else { " (not yet confirmed)" }
+                    if confirmed {
+                        ""
+                    } else {
+                        " (not yet confirmed)"
+                    }
                 ))
             }
             Err(e) => {
@@ -3028,7 +3156,9 @@ impl ChainClient {
             .await
             .ok()
             .map(|b| b.min(U256::from(u128::MAX)).to::<u128>())
-            .map_or(u128::MAX, |b| (b / 10 * 9).min(TX_FEE_CAP_WEI) / RELEASE_GAS_BOUND);
+            .map_or(u128::MAX, |b| {
+                (b / 10 * 9).min(TX_FEE_CAP_WEI) / RELEASE_GAS_BOUND
+            });
         // Have we actually put a releaseJob on the wire yet? Before that, a
         // `prover == ZERO` read (the job reads OPEN) is NOT proof our lock is gone — a claim
         // still pending and a lagging replica are indistinguishable from a real reopen. That
@@ -3152,15 +3282,15 @@ impl ChainClient {
                 Ok(p) => {
                     // A ZERO read may now legitimately be our release.
                     sent = Some(nonce);
-                                      // The read above is HALF the mechanism; without this write it is
-                                      // incomplete. With a floor present, `max()` pins every attempt to the
-                                      // same bid, so a self-displacing re-broadcast after a receipt timeout is
-                                      // rejected `is_same_nonce_pending` and all five rungs burn identically.
-                                      // Writing on success restores strict monotonicity — exactly how claim_job
-                                      // pairs its `fees_over_floor` read with `note_broadcast_fee`.
-                                      //
-                                      // Ratchet ONLY on an accepted send: recording a rejected bid would
-                                      // inflate the floor for a tx that never reached the mempool.
+                    // The read above is HALF the mechanism; without this write it is
+                    // incomplete. With a floor present, `max()` pins every attempt to the
+                    // same bid, so a self-displacing re-broadcast after a receipt timeout is
+                    // rejected `is_same_nonce_pending` and all five rungs burn identically.
+                    // Writing on success restores strict monotonicity — exactly how claim_job
+                    // pairs its `fees_over_floor` read with `note_broadcast_fee`.
+                    //
+                    // Ratchet ONLY on an accepted send: recording a rejected bid would
+                    // inflate the floor for a tx that never reached the mempool.
                     if let Some((t, m, seed)) = bid {
                         self.note_broadcast_fee(nonce, t, m, seed);
                     }
@@ -3321,7 +3451,11 @@ impl ChainClient {
                         class,
                         reason: format!(
                             "releaseJob {tx_hash:?} reverted: {}",
-                            if error_name.is_empty() { "reason unavailable" } else { error_name.as_str() }
+                            if error_name.is_empty() {
+                                "reason unavailable"
+                            } else {
+                                error_name.as_str()
+                            }
                         ),
                         error_name,
                         published: true,
@@ -3413,7 +3547,6 @@ impl ChainClient {
         }
         anyhow::bail!("releaseJob failed after {MAX_ATTEMPTS} attempts (RPC may be dropping txs)")
     }
-
 }
 
 #[cfg(test)]
@@ -3442,10 +3575,20 @@ mod h4_tests {
         let good_topics = vec![job_fulfilled_topic0(), job];
 
         // Router + correct topics → authentic.
-        assert!(log_is_authentic_fulfilled(router, &good_topics, job, router));
+        assert!(log_is_authentic_fulfilled(
+            router,
+            &good_topics,
+            job,
+            router
+        ));
         // The forgery: a submitter callback emits an identical log from ITS OWN address.
         // Must NOT be accepted.
-        assert!(!log_is_authentic_fulfilled(attacker, &good_topics, job, router));
+        assert!(!log_is_authentic_fulfilled(
+            attacker,
+            &good_topics,
+            job,
+            router
+        ));
         // Router but a different jobId → not for us.
         assert!(!log_is_authentic_fulfilled(
             router,
@@ -3467,12 +3610,12 @@ mod h4_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::super::programs::sanitize_log;
     use super::{
         escalated_fees, fulfill_gas_formula, is_nonce_error, is_rate_limit_error,
         is_same_nonce_pending, nonce_retry_backoff, MAX_TX_ATTEMPTS, NONCE_RETRY_UNIT,
         RELEASE_NONCE_RETRY_UNIT,
     };
-    use super::super::programs::sanitize_log;
     use std::time::Duration;
 
     // The fulfil gas limit must clear the router's preflight (gasleft() >= 4.6M + callback) with the
@@ -3499,11 +3642,18 @@ mod tests {
     // `sanitize_log`: lock in that it strips escape/CRLF/bidi bytes.
     #[test]
     fn hostile_revert_text_is_sanitized_for_the_operator_console() {
-        let hostile = "execution reverted: \x1b[2J\x1b]0;pwned\x07evil\r\nforged log line\u{202e}reversed";
+        let hostile =
+            "execution reverted: \x1b[2J\x1b]0;pwned\x07evil\r\nforged log line\u{202e}reversed";
         let safe = sanitize_log(hostile);
         assert!(!safe.contains('\x1b'), "ANSI/OSC escapes stripped");
-        assert!(!safe.contains('\r') && !safe.contains('\n'), "CRLF stripped (no forged lines)");
-        assert!(!safe.contains('\u{202e}'), "bidi override stripped (no Trojan-Source reorder)");
+        assert!(
+            !safe.contains('\r') && !safe.contains('\n'),
+            "CRLF stripped (no forged lines)"
+        );
+        assert!(
+            !safe.contains('\u{202e}'),
+            "bidi override stripped (no Trojan-Source reorder)"
+        );
     }
 
     #[test]
@@ -3516,13 +3666,25 @@ mod tests {
         let hostile_nonce =
             "nonce too low\x1b[2J\x1b]0;pwned\x07\r\nforged log line\u{202e}reversed";
         // Classification runs on the raw string and still sees the nonce phrase.
-        assert!(is_nonce_error(hostile_nonce), "classification sees the raw nonce phrase");
+        assert!(
+            is_nonce_error(hostile_nonce),
+            "classification sees the raw nonce phrase"
+        );
         // The display form is injection-safe.
         let safe = sanitize_log(hostile_nonce);
-        assert!(!safe.contains('\x1b'), "ANSI/OSC escapes stripped from the logged send error");
-        assert!(!safe.contains('\r') && !safe.contains('\n'), "CRLF stripped (no forged lines)");
+        assert!(
+            !safe.contains('\x1b'),
+            "ANSI/OSC escapes stripped from the logged send error"
+        );
+        assert!(
+            !safe.contains('\r') && !safe.contains('\n'),
+            "CRLF stripped (no forged lines)"
+        );
         assert!(!safe.contains('\u{202e}'), "bidi override stripped");
-        assert!(safe.contains("nonce too low"), "the human-readable reason survives");
+        assert!(
+            safe.contains("nonce too low"),
+            "the human-readable reason survives"
+        );
         // A crafted catch-all revert reason: not a nonce/replacement phrase, so it falls to the
         // plain warn! sink — which now logs the sanitized form.
         let hostile_generic = "execution reverted: \x1b]0;evil\x07\r\nFAKE";
@@ -3902,7 +4064,14 @@ mod job_path_bid_tests {
     #[test]
     fn the_ceiling_lifts_a_low_ratchet_cap() {
         // Nonce cap 8,000 is exhausted by a broadcast of 8,000, but the ceiling is 4,000,000.
-        match job_path_bid(st((1_000, 8_000), 8_000), 1, 2, 4_000_000, RELEASE_DISPLACE_RUNGS, u128::MAX) {
+        match job_path_bid(
+            st((1_000, 8_000), 8_000),
+            1,
+            2,
+            4_000_000,
+            RELEASE_DISPLACE_RUNGS,
+            u128::MAX,
+        ) {
             JobBid::Send(t, m) => {
                 assert_eq!(m, 9_000, "12.5% over the resident");
                 assert!(t <= m);
@@ -3919,21 +4088,37 @@ mod job_path_bid_tests {
         let mut resident = (10u128, 1_000u128);
         let mut held = None;
         for _ in 0..200 {
-            match job_path_bid(st(resident, 8_000), resident.0, resident.1, cap, RELEASE_DISPLACE_RUNGS, u128::MAX) {
+            match job_path_bid(
+                st(resident, 8_000),
+                resident.0,
+                resident.1,
+                cap,
+                RELEASE_DISPLACE_RUNGS,
+                u128::MAX,
+            ) {
                 JobBid::Send(t, m) => {
                     assert!(m > resident.1, "every raise strictly exceeds the resident");
                     resident = (t, m);
                 }
                 JobBid::Hold(t, m) => {
-                    assert_eq!((t, m), resident, "a hold re-publishes exactly what is on the wire");
+                    assert_eq!(
+                        (t, m),
+                        resident,
+                        "a hold re-publishes exactly what is on the wire"
+                    );
                     held = Some(resident);
                     break;
                 }
-                JobBid::Exhausted => panic!("the fulfil ladder must hold, never exhaust, once it has a resident"),
+                JobBid::Exhausted => {
+                    panic!("the fulfil ladder must hold, never exhaust, once it has a resident")
+                }
             }
         }
         let held = held.expect("the ladder reaches its hold point");
-        assert!(held.0 <= cap / 9 * 8 / 9 * 8, "the fulfil's TIP holds below the reserved limit");
+        assert!(
+            held.0 <= cap / 9 * 8 / 9 * 8,
+            "the fulfil's TIP holds below the reserved limit"
+        );
         // The release (no reserved rungs) displaces the held fulfil, and has a second rung too.
         let JobBid::Send(t1, m1) = job_path_bid(st(held, 8_000), 0, 0, cap, 0, u128::MAX) else {
             panic!("the release must be able to displace a held fulfil");
@@ -3949,7 +4134,10 @@ mod job_path_bid_tests {
     /// would re-send a bid the node rejects as underpriced).
     #[test]
     fn the_release_exhausts_only_at_the_cap() {
-        assert_eq!(job_path_bid(st((950_000, 960_000), 8_000), 0, 0, 1_000_000, 0, u128::MAX), JobBid::Exhausted);
+        assert_eq!(
+            job_path_bid(st((950_000, 960_000), 8_000), 0, 0, 1_000_000, 0, u128::MAX),
+            JobBid::Exhausted
+        );
     }
 
     /// A high fresh estimate (a block-filler inflates `eth_maxPriorityFeePerGas`) is clamped to the
@@ -3959,11 +4147,25 @@ mod job_path_bid_tests {
         let cap = 1_000_000u128;
         let limit = cap / 9 * 8 / 9 * 8;
         assert_eq!(
-            job_path_bid(st((10, 1_000), 8_000), 5_000_000, 5_000_000, cap, RELEASE_DISPLACE_RUNGS, u128::MAX),
+            job_path_bid(
+                st((10, 1_000), 8_000),
+                5_000_000,
+                5_000_000,
+                cap,
+                RELEASE_DISPLACE_RUNGS,
+                u128::MAX
+            ),
             JobBid::Send(limit, 5_000_000)
         );
         assert_eq!(
-            job_path_bid(st((10, 1_000), 8_000), 5_000_000, 5_000_000, cap, 0, u128::MAX),
+            job_path_bid(
+                st((10, 1_000), 8_000),
+                5_000_000,
+                5_000_000,
+                cap,
+                0,
+                u128::MAX
+            ),
             JobBid::Send(cap, 5_000_000)
         );
     }
@@ -3975,15 +4177,35 @@ mod job_path_bid_tests {
         let cap = 1_000_000u128;
         let limit = cap / 9 * 8 / 9 * 8;
         assert_eq!(
-            job_path_bid(None, 5_000_000, 5_000_000, cap, RELEASE_DISPLACE_RUNGS, u128::MAX),
+            job_path_bid(
+                None,
+                5_000_000,
+                5_000_000,
+                cap,
+                RELEASE_DISPLACE_RUNGS,
+                u128::MAX
+            ),
             JobBid::Send(limit, 5_000_000)
         );
         assert_eq!(
-            job_path_bid(None, 5_000_000, 5_000_000, cap, RELEASE_DISPLACE_RUNGS, 3_000),
+            job_path_bid(
+                None,
+                5_000_000,
+                5_000_000,
+                cap,
+                RELEASE_DISPLACE_RUNGS,
+                3_000
+            ),
             JobBid::Send(3_000, 3_000)
         );
-        assert_eq!(job_path_bid(None, 500, 900, cap, 0, 700), JobBid::Send(500, 700));
-        assert_eq!(job_path_bid(None, 5, 9, cap, 0, u128::MAX), JobBid::Send(5, 9));
+        assert_eq!(
+            job_path_bid(None, 500, 900, cap, 0, 700),
+            JobBid::Send(500, 700)
+        );
+        assert_eq!(
+            job_path_bid(None, 5, 9, cap, 0, u128::MAX),
+            JobBid::Send(5, 9)
+        );
     }
 
     /// The release climbs from the normal start price to the ceiling across its rungs (a hold-out at a
@@ -3996,12 +4218,18 @@ mod job_path_bid_tests {
         let mut prev = tip0;
         for attempt in 2..=MAX_TX_ATTEMPTS {
             let (t, m) = release_rung_fees(tip0, max0, attempt, ceiling);
-            assert!(t > prev.saturating_add(prev / 8), "each rung clears the replacement margin");
+            assert!(
+                t > prev.saturating_add(prev / 8),
+                "each rung clears the replacement margin"
+            );
             assert!(m >= t);
             prev = t;
         }
         let (top, _) = release_rung_fees(tip0, max0, MAX_TX_ATTEMPTS, ceiling);
-        assert!(top >= ceiling / 100 * 99 && top <= ceiling, "the last rung reaches the ceiling: {top}");
+        assert!(
+            top >= ceiling / 100 * 99 && top <= ceiling,
+            "the last rung reaches the ceiling: {top}"
+        );
         // A start price at or above the ceiling never panics or inverts.
         let (t, m) = release_rung_fees(ceiling * 2, ceiling * 2, 3, ceiling);
         assert!(t <= m);
@@ -4014,9 +4242,18 @@ mod job_path_bid_tests {
         let ceiling = 4_000_000_000u128;
         let mut resident = (10_000_000u128, 2_010_000_000u128);
         for _ in 0..30 {
-            match job_path_bid(st(resident, 8 * 2_010_000_000), resident.0, resident.1, ceiling, RELEASE_DISPLACE_RUNGS, u128::MAX) {
+            match job_path_bid(
+                st(resident, 8 * 2_010_000_000),
+                resident.0,
+                resident.1,
+                ceiling,
+                RELEASE_DISPLACE_RUNGS,
+                u128::MAX,
+            ) {
                 JobBid::Send(t, m) => resident = (t, m),
-                other => panic!("must keep climbing while the tip is far below the ceiling: {other:?}"),
+                other => {
+                    panic!("must keep climbing while the tip is far below the ceiling: {other:?}")
+                }
             }
         }
         assert!(resident.0 > 300_000_000, "tip climbed: {}", resident.0);
@@ -4027,7 +4264,14 @@ mod job_path_bid_tests {
     #[test]
     fn the_fulfil_holds_below_what_the_balance_can_fund() {
         assert_eq!(
-            job_path_bid(st((10, 1_000), 8_000), 0, 0, 4_000_000, RELEASE_DISPLACE_RUNGS, 1_100),
+            job_path_bid(
+                st((10, 1_000), 8_000),
+                0,
+                0,
+                4_000_000,
+                RELEASE_DISPLACE_RUNGS,
+                1_100
+            ),
             JobBid::Hold(10, 1_000)
         );
     }
@@ -4035,9 +4279,7 @@ mod job_path_bid_tests {
 
 #[cfg(test)]
 mod hashed_fulfil_tests {
-    use super::{
-        fulfill_gas_formula, fulfill_job_hashed_calldata, FulfilCall, HashedFulfil,
-    };
+    use super::{fulfill_gas_formula, fulfill_job_hashed_calldata, FulfilCall, HashedFulfil};
     use alloy::dyn_abi::{DynSolValue, JsonAbiExt};
     use alloy::primitives::{keccak256, Address, Bytes, B256};
     use alloy::sol_types::SolCall;
@@ -4052,7 +4294,10 @@ mod hashed_fulfil_tests {
             callbackContract: Address::repeat_byte(0x33),
             assignedProver: Address::repeat_byte(0x44),
             tag: B256::repeat_byte(0x55),
-            inputData: (0..input_len).map(|i| (i % 251) as u8 ^ 0xa5).collect::<Vec<u8>>().into(),
+            inputData: (0..input_len)
+                .map(|i| (i % 251) as u8 ^ 0xa5)
+                .collect::<Vec<u8>>()
+                .into(),
             callbackExtraData: Bytes::from_static(b"callback extra data"),
             extraVerifierData: Bytes::from_static(b"extra verifier data, ignored by risc0"),
             expectedJournalHash: B256::repeat_byte(0x66),
@@ -4079,7 +4324,9 @@ mod hashed_fulfil_tests {
         let calldata = fulfill_job_hashed_calldata(job, &f, &journal, &seal);
         // An independent encoder: the vendored c8333aa ABI's own types, through dyn-abi.
         let abi = router_abi();
-        let func = &abi.function("fulfillJobHashed").expect("fulfillJobHashed in the ABI")[0];
+        let func = &abi
+            .function("fulfillJobHashed")
+            .expect("fulfillJobHashed in the ABI")[0];
         let fb = |b: B256| DynSolValue::FixedBytes(b, 32);
         let want = func
             .abi_encode_input(&[
@@ -4121,7 +4368,10 @@ mod hashed_fulfil_tests {
         let d = descriptor(65_000);
         let f = HashedFulfil::from_descriptor(&d);
         let job = B256::repeat_byte(0x99);
-        let (pv, pb) = (Bytes::from_static(b"journal"), Bytes::from(vec![0xe7u8; 260]));
+        let (pv, pb) = (
+            Bytes::from_static(b"journal"),
+            Bytes::from(vec![0xe7u8; 260]),
+        );
         let hashed = FulfilCall::Hashed(f.clone()).calldata(job, &pv, &pb);
         let full = FulfilCall::Full(d.clone()).calldata(job, &pv, &pb);
         let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
@@ -4139,7 +4389,12 @@ mod hashed_fulfil_tests {
         assert!(contains(&hashed, &d.callbackExtraData));
         assert!(contains(&hashed, &d.extraVerifierData));
         // ~65 KB less calldata: the gas formula's 16/byte term drops by the same amount.
-        assert!(full.len() - hashed.len() >= 65_000 - 64, "{} vs {}", full.len(), hashed.len());
+        assert!(
+            full.len() - hashed.len() >= 65_000 - 64,
+            "{} vs {}",
+            full.len(),
+            hashed.len()
+        );
         let (gf, gh) = (
             fulfill_gas_formula(0, full.len(), pv.len()),
             fulfill_gas_formula(0, hashed.len(), pv.len()),
@@ -4157,8 +4412,23 @@ mod hashed_fulfil_tests {
         reader: &crate::da::BacklogReader,
     ) {
         fn send<T: Send>(_: T) {}
-        send(c.fulfill_job_hashed(B256::ZERO, f.clone(), Bytes::new(), Bytes::new(), None, None, Some(da)));
-        send(c.fulfill_job(B256::ZERO, descriptor(0), Bytes::new(), Bytes::new(), None, None));
+        send(c.fulfill_job_hashed(
+            B256::ZERO,
+            f.clone(),
+            Bytes::new(),
+            Bytes::new(),
+            None,
+            None,
+            Some(da),
+        ));
+        send(c.fulfill_job(
+            B256::ZERO,
+            descriptor(0),
+            Bytes::new(),
+            Bytes::new(),
+            None,
+            None,
+        ));
         send(reader.read(c));
         send(crate::da::estimate_fulfil_da_bytes(
             c,

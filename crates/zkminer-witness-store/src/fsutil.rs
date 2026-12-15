@@ -26,13 +26,13 @@ use crate::store::Usage;
 
 #[cfg(windows)]
 mod win;
-#[cfg(windows)]
-pub(crate) use win::{
-    clear_nonblock, errc, errno, fchmod, fsync_file, fstat_file, is_enoent, is_not_a_real_dir, label_no_read_up,
-    path_stat, random_bytes, supported_fs_type,
-};
 #[cfg(all(windows, test))]
 pub(crate) use win::errno_error;
+#[cfg(windows)]
+pub(crate) use win::{
+    clear_nonblock, errc, errno, fchmod, fstat_file, fsync_file, is_enoent, is_not_a_real_dir,
+    label_no_read_up, path_stat, random_bytes, supported_fs_type,
+};
 
 /// The errno values the store classifies errors by. On Unix they are the platform's own; on
 /// Windows every OS error is mapped onto the same (Linux) numbers by `errno`, so a
@@ -41,7 +41,8 @@ pub(crate) use win::errno_error;
 pub(crate) mod errc {
     #[allow(unused_imports)]
     pub(crate) use libc::{
-        EACCES, EDQUOT, EEXIST, EIO, EISDIR, ELOOP, ENOENT, ENOMEM, ENOSPC, ENOTDIR, ENOTEMPTY, ENXIO, EPERM, EROFS,
+        EACCES, EDQUOT, EEXIST, EIO, EISDIR, ELOOP, ENOENT, ENOMEM, ENOSPC, ENOTDIR, ENOTEMPTY,
+        ENXIO, EPERM, EROFS,
     };
 }
 
@@ -73,7 +74,10 @@ const F2FS_SUPER_MAGIC: u32 = 0xf2f5_2010;
 /// Everything else — NFS, CIFS, FUSE, virtiofs, 9p, aufs, tmpfs, ramfs, overlay — is refused.
 #[cfg(unix)]
 pub(crate) fn supported_fs_type(f_type: u32) -> bool {
-    matches!(f_type, EXT4_SUPER_MAGIC | XFS_SUPER_MAGIC | BTRFS_SUPER_MAGIC | ZFS_SUPER_MAGIC | F2FS_SUPER_MAGIC)
+    matches!(
+        f_type,
+        EXT4_SUPER_MAGIC | XFS_SUPER_MAGIC | BTRFS_SUPER_MAGIC | ZFS_SUPER_MAGIC | F2FS_SUPER_MAGIC
+    )
 }
 
 #[cfg(unix)]
@@ -147,7 +151,12 @@ impl Stat {
             libc::S_IFLNK => Kind::Symlink,
             _ => Kind::Other,
         };
-        Stat { kind, len: st.st_size as u64, dev: st.st_dev, ino: st.st_ino }
+        Stat {
+            kind,
+            len: st.st_size as u64,
+            dev: st.st_dev,
+            ino: st.st_ino,
+        }
     }
 
     /// The usage of this one entry: an inode, plus its bytes when it is a regular file.
@@ -248,13 +257,20 @@ impl Dir {
     /// Opens `path` itself as a directory, refusing a final symlink (the store root).
     pub(crate) fn open_path(path: &Path) -> io::Result<Dir> {
         faults::hit(Op::Open, || path.to_path_buf())?;
-        let c = CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let c = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
         // SAFETY: a valid NUL-terminated path; the fd is owned below.
         let fd = cvt_r(|| unsafe {
-            libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            libc::open(
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
         })?;
         // SAFETY: `fd` was just returned by `open` and is owned by nothing else.
-        Ok(Dir { fd: unsafe { OwnedFd::from_raw_fd(fd) }, path: path.to_path_buf() })
+        Ok(Dir {
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            path: path.to_path_buf(),
+        })
     }
 
     fn raw(&self) -> RawFd {
@@ -268,10 +284,17 @@ impl Dir {
         let c = cname(name)?;
         // SAFETY: a valid dirfd and component; the fd is owned below.
         let fd = cvt_r(|| unsafe {
-            libc::openat(self.raw(), c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            libc::openat(
+                self.raw(),
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
         })?;
         // SAFETY: as in `open_path`.
-        Ok(Dir { fd: unsafe { OwnedFd::from_raw_fd(fd) }, path: self.child(name) })
+        Ok(Dir {
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            path: self.child(name),
+        })
     }
 
     /// `fstatat(AT_SYMLINK_NOFOLLOW)`.
@@ -305,7 +328,11 @@ impl Dir {
         let c = cname(name)?;
         // SAFETY: as in `sub`.
         let fd = cvt_r(|| unsafe {
-            libc::openat(self.raw(), c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            libc::openat(
+                self.raw(),
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
         })?;
         // SAFETY: as in `open_path`.
         Ok(unsafe { File::from_raw_fd(fd) })
@@ -318,9 +345,15 @@ impl Dir {
             faults::hit(Op::Create, || self.child(name))?;
         }
         let c = cname(name)?;
-        let flags = libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | if create { libc::O_CREAT } else { 0 };
+        let flags = libc::O_RDWR
+            | libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | libc::O_CLOEXEC
+            | if create { libc::O_CREAT } else { 0 };
         // SAFETY: as in `sub`.
-        let fd = cvt_r(|| unsafe { libc::openat(self.raw(), c.as_ptr(), flags, 0o600 as libc::c_uint) })?;
+        let fd = cvt_r(|| unsafe {
+            libc::openat(self.raw(), c.as_ptr(), flags, 0o600 as libc::c_uint)
+        })?;
         // SAFETY: as in `open_path`.
         Ok(unsafe { File::from_raw_fd(fd) })
     }
@@ -330,9 +363,11 @@ impl Dir {
         let name = name.as_ref();
         faults::hit(Op::Create, || self.child(name))?;
         let c = cname(name)?;
-        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         // SAFETY: as in `sub`.
-        let fd = cvt_r(|| unsafe { libc::openat(self.raw(), c.as_ptr(), flags, mode as libc::c_uint) })?;
+        let fd =
+            cvt_r(|| unsafe { libc::openat(self.raw(), c.as_ptr(), flags, mode as libc::c_uint) })?;
         // SAFETY: as in `open_path`.
         Ok(unsafe { File::from_raw_fd(fd) })
     }
@@ -359,7 +394,16 @@ impl Dir {
         let (a, b) = (cname(name)?, cname(to_name)?);
         let flags = if noreplace { libc::RENAME_NOREPLACE } else { 0 };
         // SAFETY: valid dirfds and components; `renameat2` has no glibc wrapper requirement here.
-        let r = unsafe { libc::syscall(libc::SYS_renameat2, self.raw(), a.as_ptr(), to.raw(), b.as_ptr(), flags) };
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                self.raw(),
+                a.as_ptr(),
+                to.raw(),
+                b.as_ptr(),
+                flags,
+            )
+        };
         if r < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -368,7 +412,12 @@ impl Dir {
 
     /// A hard link `to/to_name` of the file `self/name` (`linkat` without `AT_SYMLINK_FOLLOW`: a
     /// symlink would be linked as itself, never followed).
-    pub(crate) fn link_to(&self, name: impl AsRef<OsStr>, to: &Dir, to_name: impl AsRef<OsStr>) -> io::Result<()> {
+    pub(crate) fn link_to(
+        &self,
+        name: impl AsRef<OsStr>,
+        to: &Dir,
+        to_name: impl AsRef<OsStr>,
+    ) -> io::Result<()> {
         let (name, to_name) = (name.as_ref(), to_name.as_ref());
         faults::hit(Op::Link, || self.child(name))?;
         let (a, b) = (cname(name)?, cname(to_name)?);
@@ -406,7 +455,13 @@ impl Dir {
         faults::hit(Op::Open, || self.path.clone())?;
         // A fresh open file description, so this listing has its own offset.
         // SAFETY: a valid dirfd; `.` is a valid path.
-        let fd = cvt_r(|| unsafe { libc::openat(self.raw(), c".".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) })?;
+        let fd = cvt_r(|| unsafe {
+            libc::openat(
+                self.raw(),
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        })?;
         // SAFETY: `fd` is a valid directory fd; on success `fdopendir` owns it.
         let dirp = unsafe { libc::fdopendir(fd) };
         if dirp.is_null() {
@@ -517,9 +572,18 @@ pub(crate) fn fsync_file(f: &File, path: &Path) -> io::Result<()> {
 /// Writes `dir/name` atomically through a fresh file in `tmp`: write, `fchmod`, `fsync`, rename
 /// over the destination, `fsync` of `dir`. On failure, says whether the rename had happened (the
 /// change was visible) and removes the temporary file if it had not.
-pub(crate) fn write_file_atomic(tmp: &Dir, dir: &Dir, name: &str, bytes: &[u8], mode: u32) -> Result<(), Staged> {
+pub(crate) fn write_file_atomic(
+    tmp: &Dir,
+    dir: &Dir,
+    name: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), Staged> {
     let dest = dir.child(name);
-    let part = format!("{}.part", random_name().map_err(|e| Staged::before(e, tmp.path()))?);
+    let part = format!(
+        "{}.part",
+        random_name().map_err(|e| Staged::before(e, tmp.path()))?
+    );
     let part_path = tmp.child(&part);
     let staged = (|| -> io::Result<()> {
         let mut f = tmp.create_new(&part, 0o600)?;
@@ -535,7 +599,11 @@ pub(crate) fn write_file_atomic(tmp: &Dir, dir: &Dir, name: &str, bytes: &[u8], 
         let _ = tmp.unlink(&part);
         return Err(Staged::before(e, &dest));
     }
-    dir.fsync().map_err(|e| Staged { err: e, path: dir.path().to_path_buf(), visible: true })
+    dir.fsync().map_err(|e| Staged {
+        err: e,
+        path: dir.path().to_path_buf(),
+        visible: true,
+    })
 }
 
 /// A failed multi-step change: the error, its path, and whether an earlier step had already made
@@ -549,7 +617,11 @@ pub(crate) struct Staged {
 
 impl Staged {
     fn before(err: io::Error, path: &Path) -> Staged {
-        Staged { err, path: path.to_path_buf(), visible: false }
+        Staged {
+            err,
+            path: path.to_path_buf(),
+            visible: false,
+        }
     }
 }
 
@@ -582,7 +654,14 @@ pub(crate) fn uuid_v4() -> io::Result<String> {
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h = hex::encode(b);
-    Ok(format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]))
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    ))
 }
 
 /// A lowercase, hyphenated UUID.
@@ -623,7 +702,11 @@ pub(crate) enum ReadError {
 }
 
 /// Reads the whole regular file `dir/name` of at most `cap` bytes (a symlink is `NotRegular`).
-pub(crate) fn read_capped(dir: &Dir, name: impl AsRef<OsStr>, cap: u64) -> Result<Vec<u8>, ReadError> {
+pub(crate) fn read_capped(
+    dir: &Dir,
+    name: impl AsRef<OsStr>,
+    cap: u64,
+) -> Result<Vec<u8>, ReadError> {
     let f = dir.open_ro(name).map_err(|e| {
         if errno(&e) == Some(errc::ELOOP) {
             ReadError::NotRegular
@@ -639,7 +722,9 @@ pub(crate) fn read_capped(dir: &Dir, name: impl AsRef<OsStr>, cap: u64) -> Resul
         return Err(ReadError::TooLarge);
     }
     let mut buf = Vec::with_capacity(m.len as usize);
-    f.take(cap + 1).read_to_end(&mut buf).map_err(ReadError::Io)?;
+    f.take(cap + 1)
+        .read_to_end(&mut buf)
+        .map_err(ReadError::Io)?;
     if buf.len() as u64 > cap {
         return Err(ReadError::TooLarge);
     }

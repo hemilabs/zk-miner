@@ -527,7 +527,11 @@ pub(crate) fn v4_default_links(
     nexthops: &[crate::routes::Nexthop],
 ) -> Vec<crate::routes::Link> {
     let mut ifs: Vec<u32> = Vec::new();
-    for r in table.routes().iter().filter(|r| r.prefix.addr.is_ipv4() && r.is_default_like()) {
+    for r in table
+        .routes()
+        .iter()
+        .filter(|r| r.prefix.addr.is_ipv4() && r.is_default_like())
+    {
         if r.ifindex != 0 {
             ifs.push(r.ifindex);
         } else if r.nexthop != 0 {
@@ -615,7 +619,6 @@ impl UplinkId {
             unresolved: [false; 2],
         }
     }
-
 }
 
 /// See the macOS one. A neighbour table that cannot be read (a dump that is denied, unsupported
@@ -639,10 +642,23 @@ fn host_uplink_signature(
         let neighbours = crate::routes::read_neighbours();
         #[cfg(test)]
         {
-            *LAST_NEIGHBOURS_READ.lock().unwrap_or_else(|e| e.into_inner()) =
-                neighbours.as_ref().map(|n| gateway_identities(table, nexthops, n)).ok();
+            *LAST_NEIGHBOURS_READ
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = neighbours
+                .as_ref()
+                .map(|n| gateway_identities(table, nexthops, n))
+                .ok();
         }
-        linux_signature(h, table, internet, addresses, nexthops, neighbours, &carriers, Instant::now())
+        linux_signature(
+            h,
+            table,
+            internet,
+            addresses,
+            nexthops,
+            neighbours,
+            &carriers,
+            Instant::now(),
+        )
     };
     let mut id = read(&mut history);
     if id.unresolved.contains(&true) {
@@ -679,7 +695,17 @@ fn ask_for_neighbour(gw: IpAddr, ifindex: u32) {
         IpAddr::V4(a) => ((std::net::Ipv4Addr::UNSPECIFIED, 0).into(), (a, 9).into()),
         IpAddr::V6(a) => (
             (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
-            std::net::SocketAddrV6::new(a, 9, 0, if a.is_unicast_link_local() { ifindex } else { 0 }).into(),
+            std::net::SocketAddrV6::new(
+                a,
+                9,
+                0,
+                if a.is_unicast_link_local() {
+                    ifindex
+                } else {
+                    0
+                },
+            )
+            .into(),
         ),
     };
     if let Ok(sock) = std::net::UdpSocket::bind(bind) {
@@ -722,8 +748,11 @@ fn linux_signature(
     let mut uplinks: Vec<u32> = addressing.iter().map(|a| a.1).collect();
     uplinks.extend(gateways.iter().map(|g| g.1));
     uplinks.extend(internet);
-    let mut carrier: Vec<(u32, u32)> =
-        carriers.iter().copied().filter(|(i, _)| uplinks.contains(i)).collect();
+    let mut carrier: Vec<(u32, u32)> = carriers
+        .iter()
+        .copied()
+        .filter(|(i, _)| uplinks.contains(i))
+        .collect();
     carrier.sort();
     carrier.dedup();
     let mut v6_64s: Vec<IpAddr> = addresses
@@ -1007,7 +1036,8 @@ impl MacHistory {
                             m.candidate.last_mut().expect("just pushed")
                         }
                     };
-                    if c.3 >= MAC_CHANGE_READS && now.saturating_duration_since(c.2) >= MAC_CHANGE_HOLD
+                    if c.3 >= MAC_CHANGE_READS
+                        && now.saturating_duration_since(c.2) >= MAC_CHANGE_HOLD
                     {
                         tracing::info!(
                             "network guard: default gateway {gw}'s link-layer address changed and \
@@ -1037,8 +1067,12 @@ impl MacHistory {
             // What tells this network from another of the same base: the family's gateways'
             // addresses that changed (and held), and whether one shows another address now
             // (unsettled: the known address it left, not the one it shows).
-            let mut macs: Vec<GatewayMac> =
-                m.changed.iter().filter(|(k, _)| of_family(k)).cloned().collect();
+            let mut macs: Vec<GatewayMac> = m
+                .changed
+                .iter()
+                .filter(|(k, _)| of_family(k))
+                .cloned()
+                .collect();
             macs.sort();
             let mut unsettled: Vec<GatewayMac> = m
                 .candidate
@@ -3330,7 +3364,10 @@ mod tests {
         assert_eq!(sig(&mut h, &reordered, 200), home_sig);
         // cross-2: a flushed table, a FAILED entry, an entry that comes back: the same uplink.
         assert_eq!(sig(&mut h, &flushed, 300), home_sig);
-        assert_eq!(sig(&mut h, &[n(gw, 2, None), n(gw6, 2, None)], 400), home_sig);
+        assert_eq!(
+            sig(&mut h, &[n(gw, 2, None), n(gw6, 2, None)], 400),
+            home_sig
+        );
         assert_eq!(sig(&mut h, &[n(gw, 2, Some(&home))], 500), home_sig);
         assert_eq!(sig(&mut h, &at_home, 600), home_sig);
         // bypass-1: another address is another uplink at once; a flush meanwhile keeps it; the
@@ -3402,8 +3439,15 @@ mod tests {
             linux_signature(&mut fresh, &table, &[2], &addrs, &[], denied(), &[], at(15)).families,
             a
         );
-        assert_eq!(sig(&mut fresh, &[n(gw, 2, Some(&home)), n(gw6, 2, None)], 20), a);
-        assert_eq!(sig(&mut fresh, &at_home, 30), a, "the IPv6 gateway's entry appeared");
+        assert_eq!(
+            sig(&mut fresh, &[n(gw, 2, Some(&home)), n(gw6, 2, None)], 20),
+            a
+        );
+        assert_eq!(
+            sig(&mut fresh, &at_home, 30),
+            a,
+            "the IPv6 gateway's entry appeared"
+        );
         assert_eq!(a, home_sig, "the same network as the first history's");
         // The table that cannot be read: the known address stands.
         assert_eq!(
@@ -3415,13 +3459,22 @@ mod tests {
         let ids = gateway_identities(&tun, &[], &[n(ip("10.8.0.1"), 9, Some(&[]))]);
         assert_eq!(ids, vec![(ip("10.8.0.1"), 9, Some(Vec::new()))]);
         let mut h2 = MacHistory::new();
-        assert_eq!(h2.signature(1, &ids, true, t0), h2.signature(1, &ids, true, at(5)));
+        assert_eq!(
+            h2.signature(1, &ids, true, t0),
+            h2.signature(1, &ids, true, at(5))
+        );
         // No gateway at all (an on-link default): nothing to look up, the routes decide.
         let onlink = RouteTable::new(vec![Route::on_link(p("0.0.0.0/0"), 9)]);
         assert!(gateway_identities(&onlink, &[], &[]).is_empty());
-        assert_eq!(h2.signature(7, &[], true, t0), h2.signature(7, &[], true, at(5)));
+        assert_eq!(
+            h2.signature(7, &[], true, t0),
+            h2.signature(7, &[], true, at(5))
+        );
         // Other bases are other uplinks.
-        assert_ne!(h2.signature(7, &[], true, t0), h2.signature(8, &[], true, t0));
+        assert_ne!(
+            h2.signature(7, &[], true, t0),
+            h2.signature(8, &[], true, t0)
+        );
     }
 
     /// Review round 5 (bypass-1, parse-4): the uplink's addressing is part of the Linux
@@ -3468,7 +3521,10 @@ mod tests {
         let a = sig(v4("192.168.1.0/24"), &["192.168.1.33"]);
         assert_ne!(a, sig(v4("192.168.1.0/24"), &["192.168.1.34"]));
         assert_ne!(a, sig(v4("192.168.0.0/23"), &["192.168.1.33"]));
-        assert_eq!(a, sig(v4("192.168.1.0/24"), &["192.168.1.33", "172.17.0.1"]));
+        assert_eq!(
+            a,
+            sig(v4("192.168.1.0/24"), &["192.168.1.33", "172.17.0.1"])
+        );
         let _ = Duration::ZERO;
     }
 
@@ -3505,7 +3561,11 @@ mod tests {
         assert!(crate::routes::nexthop_gateways(&nexthops, 23).is_empty());
         assert_eq!(
             default_gateways(&table, &nexthops),
-            vec![(ip("192.168.1.1"), 2), (ip("fe80::1"), 2), (ip("fe80::2"), 5)]
+            vec![
+                (ip("192.168.1.1"), 2),
+                (ip("fe80::1"), 2),
+                (ip("fe80::2"), 5)
+            ]
         );
         assert!(default_gateways(&table, &[]).is_empty());
         // cross-3 (`facts.rs:488`): a route that is not default-like names no uplink gateway (nor
@@ -3781,8 +3841,8 @@ mod tests {
     #[test]
     fn a_new_ipv6_only_uplink_is_unsettled_until_its_round_ends() {
         use crate::routes::Route;
-        use std::time::Duration;
         use std::hash::{BuildHasher, Hasher};
+        use std::time::Duration;
         let fresh = || {
             std::collections::hash_map::RandomState::new()
                 .build_hasher()
@@ -3802,10 +3862,15 @@ mod tests {
         let behind_clat = fresh();
         assert!(nat64_unsettled_on(&dual, &[], behind_clat, true).0);
         let t = Instant::now();
-        while nat64_unsettled_on(&dual, &[], behind_clat, true).0 && t.elapsed() < Duration::from_secs(10) {
+        while nat64_unsettled_on(&dual, &[], behind_clat, true).0
+            && t.elapsed() < Duration::from_secs(10)
+        {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(!nat64_unsettled_on(&dual, &[], behind_clat, true).0, "settled once its round ended");
+        assert!(
+            !nat64_unsettled_on(&dual, &[], behind_clat, true).0,
+            "settled once its round ended"
+        );
         // Review round 4, bypass-1: a prefix named on the uplink that could not be held refuses
         // IPv6 there, on a dual-stack host too.
         let held = fresh();
@@ -3848,7 +3913,10 @@ mod tests {
             },
         ];
         let answer = |r: Route| KernelAnswer::Entry(vec![r]);
-        assert_eq!(default_path_known(&routes, &nexthops, &answer(nh("0.0.0.0/0", 10))), Ok(()));
+        assert_eq!(
+            default_path_known(&routes, &nexthops, &answer(nh("0.0.0.0/0", 10))),
+            Ok(())
+        );
         let e = default_path_known(&routes, &nexthops, &answer(nh("0.0.0.0/1", 30)));
         assert!(e.is_err(), "another nexthop object held: {e:?}");
         // The facts' object that does not resolve in their dump: not held either.
@@ -3859,15 +3927,27 @@ mod tests {
             ..Route::via(p("0.0.0.0/0"), ip("192.168.1.1"), 2)
         };
         let compat1 = RouteTable::new(vec![shown(10)]);
-        assert_eq!(default_path_known(&compat1, &nexthops, &answer(shown(10))), Ok(()));
+        assert_eq!(
+            default_path_known(&compat1, &nexthops, &answer(shown(10))),
+            Ok(())
+        );
         assert!(default_path_known(&compat1, &nexthops, &answer(shown(30))).is_err());
         // Plain routes as before.
         let plain = RouteTable::new(vec![Route::via(p("0.0.0.0/0"), ip("192.168.1.1"), 2)]);
         assert_eq!(
-            default_path_known(&plain, &[], &answer(Route::via(p("0.0.0.0/1"), ip("192.168.1.1"), 2))),
+            default_path_known(
+                &plain,
+                &[],
+                &answer(Route::via(p("0.0.0.0/1"), ip("192.168.1.1"), 2))
+            ),
             Ok(())
         );
-        assert!(default_path_known(&plain, &[], &answer(Route::via(p("0.0.0.0/1"), ip("192.168.1.9"), 2))).is_err());
+        assert!(default_path_known(
+            &plain,
+            &[],
+            &answer(Route::via(p("0.0.0.0/1"), ip("192.168.1.9"), 2))
+        )
+        .is_err());
     }
 
     #[test]
@@ -3912,7 +3992,11 @@ mod r6_tests {
         s.parse().unwrap()
     }
     fn n(addr: IpAddr, ll: Option<&[u8]>) -> Neighbour {
-        Neighbour { ifindex: 2, addr, lladdr: ll.map(<[u8]>::to_vec) }
+        Neighbour {
+            ifindex: 2,
+            addr,
+            lladdr: ll.map(<[u8]>::to_vec),
+        }
     }
 
     const HOME: [u8; 6] = [0xa4, 0x2b, 0xb0, 0, 0, 1];
@@ -3926,8 +4010,23 @@ mod r6_tests {
         ])
     }
 
-    fn sig(h: &mut MacHistory, ns: Vec<Neighbour>, carriers: &[(u32, u32)], ms: u64, t0: Instant) -> UplinkId {
-        linux_signature(h, &table(), &[2], &[ip("192.168.1.100")], &[], Ok(ns), carriers, t0 + Duration::from_millis(ms))
+    fn sig(
+        h: &mut MacHistory,
+        ns: Vec<Neighbour>,
+        carriers: &[(u32, u32)],
+        ms: u64,
+        t0: Instant,
+    ) -> UplinkId {
+        linux_signature(
+            h,
+            &table(),
+            &[2],
+            &[ip("192.168.1.100")],
+            &[],
+            Ok(ns),
+            carriers,
+            t0 + Duration::from_millis(ms),
+        )
     }
 
     /// bypass-2 = cross-5 (`r6_the_first_reads_after_a_move_are_the_old_network`,
@@ -3955,7 +4054,10 @@ mod r6_tests {
         assert_eq!(flushed.unresolved, [true, false]);
         let cafe = sig(&mut h, vec![n(gw, Some(&CAFE))], &[], 5_300, t0);
         assert_ne!(cafe.families[0], home.families[0]);
-        assert_eq!(cafe.families[1], home.families[1], "IPv6's gateway did not change");
+        assert_eq!(
+            cafe.families[1], home.families[1],
+            "IPv6's gateway did not change"
+        );
         assert_eq!(cafe.unresolved, [false, false]);
         // An ordinary flush with no move: refused only until the entry resolves again.
         let mut h = MacHistory::new();
@@ -3963,7 +4065,16 @@ mod r6_tests {
         assert!(sig(&mut h, vec![n(gw, None)], &[], 1_000, t0).unresolved[0]);
         assert_eq!(sig(&mut h, vec![n(gw, Some(&HOME))], &[], 1_050, t0), home);
         // A table that cannot be read refuses nothing (review round 5, parse-4).
-        let denied = linux_signature(&mut h, &table(), &[2], &[ip("192.168.1.100")], &[], Err(io::Error::from_raw_os_error(13)), &[], t0);
+        let denied = linux_signature(
+            &mut h,
+            &table(),
+            &[2],
+            &[ip("192.168.1.100")],
+            &[],
+            Err(io::Error::from_raw_os_error(13)),
+            &[],
+            t0,
+        );
         assert_eq!(denied, home);
         // What the facts make of it: the family is refused as relearning, the other is not.
         let f = HostFacts::assemble(
@@ -3972,7 +4083,10 @@ mod r6_tests {
                 gateway_unresolved: [true, false],
                 ..RawFacts::default()
             },
-            &FactsOptions { public_addresses: vec![ip("9.9.9.7"), ip("2a02:db8::7")], ..FactsOptions::default() },
+            &FactsOptions {
+                public_addresses: vec![ip("9.9.9.7"), ip("2a02:db8::7")],
+                ..FactsOptions::default()
+            },
         );
         assert!(f.path_known(ip("1.1.1.1")).is_err() && f.relearning(EgressPath::Ipv4));
         assert!(f.path_known(ip("2606:4700:4700::1111")).is_ok());
@@ -3987,11 +4101,24 @@ mod r6_tests {
         let table = RouteTable::new(vec![Route::via(p("::/0"), ip("fe80::1"), 3)]);
         let sig = |addrs: &[&str]| {
             let a: Vec<IpAddr> = addrs.iter().map(|s| ip(s)).collect();
-            linux_signature(&mut MacHistory::new(), &table, &[3], &a, &[], Ok(vec![]), &[], t0).families
+            linux_signature(
+                &mut MacHistory::new(),
+                &table,
+                &[3],
+                &a,
+                &[],
+                Ok(vec![]),
+                &[],
+                t0,
+            )
+            .families
         };
         assert_ne!(sig(&["2a01:4f8:a:1::5"]), sig(&["2a01:4f8:b:1::5"]));
         assert_eq!(sig(&["2a01:4f8:a:1::5"]), sig(&["2a01:4f8:a:1:1234::77"]));
-        assert_eq!(sig(&["2a01:4f8:a:1::5"]), sig(&["2a01:4f8:a:1::5", "fe80::5", "fd00::5"]));
+        assert_eq!(
+            sig(&["2a01:4f8:a:1::5"]),
+            sig(&["2a01:4f8:a:1::5", "fe80::5", "fd00::5"])
+        );
     }
 
     /// cross-4 (live `r6-cross/vm-r6-flap.log`: a new spoofed IPv4 gateway MAC every second
@@ -4030,20 +4157,36 @@ mod r6_tests {
                     }
                 };
                 let id = sig(&mut h, ns, &[], ms, t0);
-                assert_eq!(id.families[1], home.families[1], "seed {seed}: IPv6 moved with the IPv4 gateway");
+                assert_eq!(
+                    id.families[1], home.families[1],
+                    "seed {seed}: IPv6 moved with the IPv4 gateway"
+                );
                 if mac.as_deref() == Some(&HOME[..]) {
                     assert_eq!(id.families[0], home.families[0], "seed {seed}");
                 }
                 if let Some(m) = mac {
-                    run = if m[..] == HOME[..] { 0 } else if m == last_mac { run + 1 } else { 1 };
+                    run = if m[..] == HOME[..] {
+                        0
+                    } else if m == last_mac {
+                        run + 1
+                    } else {
+                        1
+                    };
                     last_mac = m;
                 }
                 if !seen.contains(&id.families[0]) {
                     seen.push(id.families[0]);
                 }
-                assert!(run < MAC_CHANGE_READS, "seed {seed}: a random address repeated");
+                assert!(
+                    run < MAC_CHANGE_READS,
+                    "seed {seed}: a random address repeated"
+                );
             }
-            assert!(seen.len() <= 2, "seed {seed}: {} IPv4 uplinks from one spoofer", seen.len());
+            assert!(
+                seen.len() <= 2,
+                "seed {seed}: {} IPv4 uplinks from one spoofer",
+                seen.len()
+            );
         }
     }
 
@@ -4056,7 +4199,16 @@ mod r6_tests {
         let gw = ip("192.168.1.1");
         let mut h = MacHistory::new();
         let home = sig(&mut h, vec![n(gw, Some(&HOME))], &[], 0, t0);
-        let other = linux_signature(&mut h, &RouteTable::new(vec![Route::via(p("0.0.0.0/0"), ip("10.0.0.1"), 2)]), &[2], &[ip("10.0.0.5")], &[], Ok(vec![n(ip("10.0.0.1"), Some(&CAFE))]), &[], t0);
+        let other = linux_signature(
+            &mut h,
+            &RouteTable::new(vec![Route::via(p("0.0.0.0/0"), ip("10.0.0.1"), 2)]),
+            &[2],
+            &[ip("10.0.0.5")],
+            &[],
+            Ok(vec![n(ip("10.0.0.1"), Some(&CAFE))]),
+            &[],
+            t0,
+        );
         assert_ne!(other.families, home.families);
         let back = sig(&mut h, vec![n(gw, Some(&CAFE))], &[], 1_000, t0);
         assert_ne!(back.families[0], home.families[0]);
@@ -4083,24 +4235,53 @@ mod r6_tests {
         r.nexthop = 7;
         let table = RouteTable::new(vec![r, Route::via(p("::/0"), ip("fe80::1"), 2)]);
         let links = vec![
-            Link { index: 2, name: "wlan0".into(), kind: None },
-            Link { index: 9, name: "v4-wlan0".into(), kind: Some("tun".into()) },
+            Link {
+                index: 2,
+                name: "wlan0".into(),
+                kind: None,
+            },
+            Link {
+                index: 9,
+                name: "v4-wlan0".into(),
+                kind: Some("tun".into()),
+            },
         ];
-        let nexthops = vec![Nexthop { id: 7, oif: 9, gateway: None, group: vec![], blackhole: false }];
+        let nexthops = vec![Nexthop {
+            id: 7,
+            oif: 9,
+            gateway: None,
+            group: vec![],
+            blackhole: false,
+        }];
         let v4 = v4_default_links(&table, &links, &nexthops);
-        assert_eq!(v4.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["v4-wlan0"]);
+        assert_eq!(
+            v4.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+            ["v4-wlan0"]
+        );
         let names: Vec<String> = v4.iter().map(|l| l.name.clone()).collect();
         assert!(crate::nat64::clat_in_use(&[], &names));
         assert!(tunnelled_ipv4(&v4));
         let plain = RouteTable::new(vec![Route::via(p("0.0.0.0/0"), ip("192.168.1.1"), 2)]);
         assert!(!tunnelled_ipv4(&v4_default_links(&plain, &links, &[])));
-        let utun = vec![Link { index: 2, name: "utun3".into(), kind: Some("tun".into()) }];
+        let utun = vec![Link {
+            index: 2,
+            name: "utun3".into(),
+            kind: Some("tun".into()),
+        }];
         assert!(tunnelled_ipv4(&v4_default_links(&plain, &utun, &[])));
         for name in ["clat", "v4-rmnet0", "tun0"] {
-            let l = vec![Link { index: 2, name: name.into(), kind: None }];
+            let l = vec![Link {
+                index: 2,
+                name: name.into(),
+                kind: None,
+            }];
             assert!(tunnelled_ipv4(&v4_default_links(&plain, &l, &[])), "{name}");
         }
-        let eth = vec![Link { index: 2, name: "eth0".into(), kind: None }];
+        let eth = vec![Link {
+            index: 2,
+            name: "eth0".into(),
+            kind: None,
+        }];
         assert!(!tunnelled_ipv4(&v4_default_links(&plain, &eth, &[])));
     }
 
@@ -4110,8 +4291,15 @@ mod r6_tests {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn r6_asking_for_a_neighbour_makes_the_kernel_resolve_it() {
-        let f = HostFacts::gather_with(&FactsOptions { discover_public_addresses: false, ..FactsOptions::default() }).unwrap();
-        let Some((gw, ifindex)) = default_gateways(f.routes(), &[]).into_iter().find(|(g, _)| g.is_ipv4()) else {
+        let f = HostFacts::gather_with(&FactsOptions {
+            discover_public_addresses: false,
+            ..FactsOptions::default()
+        })
+        .unwrap();
+        let Some((gw, ifindex)) = default_gateways(f.routes(), &[])
+            .into_iter()
+            .find(|(g, _)| g.is_ipv4())
+        else {
             crate::skipped("no IPv4 default gateway here");
             return;
         };
@@ -4120,7 +4308,9 @@ mod r6_tests {
         let Some(probe) = (1..255u8)
             .rev()
             .map(|last| IpAddr::from([g.octets()[0], g.octets()[1], g.octets()[2], last]))
-            .find(|a| *a != gw && !table.iter().any(|n| n.addr == *a) && !f.own_addresses().contains(a))
+            .find(|a| {
+                *a != gw && !table.iter().any(|n| n.addr == *a) && !f.own_addresses().contains(a)
+            })
         else {
             crate::skipped("no free address in the gateway's /24");
             return;
@@ -4128,7 +4318,11 @@ mod r6_tests {
         ask_for_neighbour(probe, ifindex);
         let t = Instant::now();
         while t.elapsed() < RESOLVE_WAIT {
-            if crate::routes::read_neighbours().unwrap().iter().any(|n| n.addr == probe) {
+            if crate::routes::read_neighbours()
+                .unwrap()
+                .iter()
+                .any(|n| n.addr == probe)
+            {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -4141,13 +4335,24 @@ mod r6_tests {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn r6_the_facts_read_the_neighbour_table() {
-        let f = HostFacts::gather_with(&FactsOptions { discover_public_addresses: false, ..FactsOptions::default() }).unwrap();
+        let f = HostFacts::gather_with(&FactsOptions {
+            discover_public_addresses: false,
+            ..FactsOptions::default()
+        })
+        .unwrap();
         let gws = default_gateways(f.routes(), &[]);
         if !gws.iter().any(|(g, _)| g.is_ipv4()) {
             crate::skipped("no IPv4 default gateway here".to_string());
             return;
         }
-        let ids = LAST_NEIGHBOURS_READ.lock().unwrap().clone().expect("the table was read");
-        assert!(ids.iter().any(|(g, _, mac)| g.is_ipv4() && mac.is_some()), "{ids:?}");
+        let ids = LAST_NEIGHBOURS_READ
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the table was read");
+        assert!(
+            ids.iter().any(|(g, _, mac)| g.is_ipv4() && mac.is_some()),
+            "{ids:?}"
+        );
     }
 }

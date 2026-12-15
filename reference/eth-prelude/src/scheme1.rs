@@ -182,7 +182,9 @@ impl<'a> Cursor<'a> {
     }
 
     fn u16(&mut self) -> Result<u16, FormatError> {
-        Ok(u16::from_be_bytes(self.take(2)?.try_into().expect("2 bytes")))
+        Ok(u16::from_be_bytes(
+            self.take(2)?.try_into().expect("2 bytes"),
+        ))
     }
 
     fn u32(&mut self) -> Result<usize, FormatError> {
@@ -232,7 +234,11 @@ impl<'a> Cursor<'a> {
 }
 
 fn put_u32(out: &mut Vec<u8>, n: usize) -> Result<(), FormatError> {
-    out.extend_from_slice(&u32::try_from(n).map_err(|_| FormatError::TooLong)?.to_be_bytes());
+    out.extend_from_slice(
+        &u32::try_from(n)
+            .map_err(|_| FormatError::TooLong)?
+            .to_be_bytes(),
+    );
     Ok(())
 }
 
@@ -255,7 +261,14 @@ fn put_proof(out: &mut Vec<u8>, p: &TrieProof<'_>) -> Result<(), FormatError> {
 }
 
 fn owned_proof(p: TrieProof<'_>) -> TrieProof<'static> {
-    TrieProof { kind: p.kind, nodes: p.nodes.into_iter().map(|n| Cow::Owned(n.into_owned())).collect() }
+    TrieProof {
+        kind: p.kind,
+        nodes: p
+            .nodes
+            .into_iter()
+            .map(|n| Cow::Owned(n.into_owned()))
+            .collect(),
+    }
 }
 
 impl<'a> Witness<'a> {
@@ -293,7 +306,13 @@ impl<'a> Witness<'a> {
         if !c.rest.is_empty() {
             return Err(FormatError::TrailingBytes);
         }
-        Ok(Self { header_words, headers, accounts, receipts, transactions })
+        Ok(Self {
+            header_words,
+            headers,
+            accounts,
+            receipts,
+            transactions,
+        })
     }
 
     /// The canonical encoding.
@@ -334,11 +353,18 @@ impl<'a> Witness<'a> {
     pub fn into_owned(self) -> Witness<'static> {
         Witness {
             header_words: self.header_words,
-            headers: self.headers.into_iter().map(|h| Cow::Owned(h.into_owned())).collect(),
+            headers: self
+                .headers
+                .into_iter()
+                .map(|h| Cow::Owned(h.into_owned()))
+                .collect(),
             accounts: self
                 .accounts
                 .into_iter()
-                .map(|a| AccountProof { proof: owned_proof(a.proof), storage: a.storage.into_iter().map(owned_proof).collect() })
+                .map(|a| AccountProof {
+                    proof: owned_proof(a.proof),
+                    storage: a.storage.into_iter().map(owned_proof).collect(),
+                })
                 .collect(),
             receipts: self.receipts.into_iter().map(owned_proof).collect(),
             transactions: self.transactions.into_iter().map(owned_proof).collect(),
@@ -372,10 +398,15 @@ pub enum ReadError {
     /// The guest asked for more items than the section holds.
     Exhausted(Section),
     /// Item `index` claims inclusion and proves exclusion, or the reverse.
-    KindMismatch { section: Section, index: usize },
+    KindMismatch {
+        section: Section,
+        index: usize,
+    },
     /// A header word that does not encode the type asked for (an address or `u64` with non-zero
     /// high bytes, a value over its bound).
-    BadWord { index: usize },
+    BadWord {
+        index: usize,
+    },
     /// The scheme-id word was not the first one pinned.
     SchemeWordNotFirst,
     /// [`Reader::finish`] with items of this section unread.
@@ -393,7 +424,10 @@ impl fmt::Display for ReadError {
             Self::Guard(e) => e.fmt(f),
             Self::Exhausted(s) => write!(f, "W: no more items in {s:?}"),
             Self::KindMismatch { section, index } => {
-                write!(f, "W: {section:?} item {index} proves the opposite of its kind")
+                write!(
+                    f,
+                    "W: {section:?} item {index} proves the opposite of its kind"
+                )
             }
             Self::BadWord { index } => write!(f, "W: header word {index} does not encode its type"),
             Self::SchemeWordNotFirst => f.write_str("W: the scheme-id word must be pinned first"),
@@ -452,7 +486,12 @@ pub struct Reader<'a> {
     next_tx: usize,
 }
 
-fn check_kind(kind: ProofKind, found: bool, section: Section, index: usize) -> Result<(), ReadError> {
+fn check_kind(
+    kind: ProofKind,
+    found: bool,
+    section: Section,
+    index: usize,
+) -> Result<(), ReadError> {
     if found == (kind == ProofKind::Inclusion) {
         Ok(())
     } else {
@@ -466,7 +505,15 @@ impl<'a> Reader<'a> {
     pub fn new(w: &'a [u8]) -> Result<Self, ReadError> {
         let w = Witness::decode(w)?;
         let accounts = w.accounts.len();
-        Ok(Self { w, next_word: 0, next_header: 0, next_account: 0, next_storage: alloc::vec![0; accounts], next_receipt: 0, next_tx: 0 })
+        Ok(Self {
+            w,
+            next_word: 0,
+            next_header: 0,
+            next_account: 0,
+            next_storage: alloc::vec![0; accounts],
+            next_receipt: 0,
+            next_tx: 0,
+        })
     }
 
     /// The number of journal-header words `W` carries.
@@ -481,7 +528,11 @@ impl<'a> Reader<'a> {
 
     fn next_word(&mut self) -> Result<(usize, [u8; 32]), ReadError> {
         let i = self.next_word;
-        let w = *self.w.header_words.get(i).ok_or(ReadError::Exhausted(Section::Words))?;
+        let w = *self
+            .w
+            .header_words
+            .get(i)
+            .ok_or(ReadError::Exhausted(Section::Words))?;
         self.next_word += 1;
         Ok((i, w))
     }
@@ -521,19 +572,29 @@ impl<'a> Reader<'a> {
     }
 
     fn next_header_bytes(&mut self) -> Result<&Cow<'a, [u8]>, ReadError> {
-        let h = self.w.headers.get(self.next_header).ok_or(ReadError::Exhausted(Section::Headers))?;
+        let h = self
+            .w
+            .headers
+            .get(self.next_header)
+            .ok_or(ReadError::Exhausted(Section::Headers))?;
         self.next_header += 1;
         Ok(h)
     }
 
     /// Anchor 1: the next header is the block whose hash is `hash`.
-    pub fn block_header(&mut self, hash: &Authenticated<[u8; 32]>) -> Result<Authenticated<Header>, ReadError> {
+    pub fn block_header(
+        &mut self,
+        hash: &Authenticated<[u8; 32]>,
+    ) -> Result<Authenticated<Header>, ReadError> {
         let rlp = self.next_header_bytes()?;
         Ok(anchor::pinned_block(rlp, hash)?)
     }
 
     /// Anchor 2, one step: the next header is `child`'s parent.
-    pub fn parent_header(&mut self, child: &Authenticated<Header>) -> Result<Authenticated<Header>, ReadError> {
+    pub fn parent_header(
+        &mut self,
+        child: &Authenticated<Header>,
+    ) -> Result<Authenticated<Header>, ReadError> {
         let rlp = self.next_header_bytes()?;
         Ok(anchor::parent_block(child, rlp)?)
     }
@@ -545,11 +606,19 @@ impl<'a> Reader<'a> {
         address: &Authenticated<[u8; 20]>,
     ) -> Result<Authenticated<ProvenAccount>, ReadError> {
         let index = self.next_account;
-        let a = self.w.accounts.get(index).ok_or(ReadError::Exhausted(Section::Accounts))?;
+        let a = self
+            .w
+            .accounts
+            .get(index)
+            .ok_or(ReadError::Exhausted(Section::Accounts))?;
         self.next_account += 1;
         let account = state::verify_account(state_root.get(), address.get(), &a.proof.nodes)?;
         check_kind(a.proof.kind, account.is_some(), Section::Accounts, index)?;
-        Ok(Authenticated::new(ProvenAccount { index, address: *address.get(), account }))
+        Ok(Authenticated::new(ProvenAccount {
+            index,
+            address: *address.get(),
+            account,
+        }))
     }
 
     /// The next storage proof of `account`, for `slot`: its value (0 when absent).
@@ -560,12 +629,19 @@ impl<'a> Reader<'a> {
     ) -> Result<Authenticated<[u8; 32]>, ReadError> {
         let a = account.get();
         let section = Section::Storage(a.index);
-        let next = self.next_storage.get_mut(a.index).ok_or(ReadError::Exhausted(section))?;
+        let next = self
+            .next_storage
+            .get_mut(a.index)
+            .ok_or(ReadError::Exhausted(section))?;
         let index = *next;
-        let p = self.w.accounts[a.index].storage.get(index).ok_or(ReadError::Exhausted(section))?;
+        let p = self.w.accounts[a.index]
+            .storage
+            .get(index)
+            .ok_or(ReadError::Exhausted(section))?;
         *next += 1;
         let root = a.storage_root();
-        let found = crate::mpt::verify(&root, &crate::keccak::keccak256(slot.get()), &p.nodes).map_err(StateError::from)?;
+        let found = crate::mpt::verify(&root, &crate::keccak::keccak256(slot.get()), &p.nodes)
+            .map_err(StateError::from)?;
         check_kind(p.kind, found.is_some(), section, index)?;
         let value = match found {
             Some(v) => state::decode_storage_value(v)?,
@@ -581,7 +657,11 @@ impl<'a> Reader<'a> {
         index: &Authenticated<u64>,
     ) -> Result<Authenticated<Option<Receipt>>, ReadError> {
         let i = self.next_receipt;
-        let p = self.w.receipts.get(i).ok_or(ReadError::Exhausted(Section::Receipts))?;
+        let p = self
+            .w
+            .receipts
+            .get(i)
+            .ok_or(ReadError::Exhausted(Section::Receipts))?;
         self.next_receipt += 1;
         let r = receipt::verify_receipt(receipts_root.get(), *index.get(), &p.nodes)?;
         check_kind(p.kind, r.is_some(), Section::Receipts, i)?;
@@ -596,7 +676,11 @@ impl<'a> Reader<'a> {
         index: &Authenticated<u64>,
     ) -> Result<Authenticated<Option<HashedTransaction>>, ReadError> {
         let i = self.next_tx;
-        let p = self.w.transactions.get(i).ok_or(ReadError::Exhausted(Section::Transactions))?;
+        let p = self
+            .w
+            .transactions
+            .get(i)
+            .ok_or(ReadError::Exhausted(Section::Transactions))?;
         self.next_tx += 1;
         let t = tx::verify_transaction(transactions_root.get(), *index.get(), &p.nodes)?;
         check_kind(p.kind, t.is_some(), Section::Transactions, i)?;
@@ -606,7 +690,9 @@ impl<'a> Reader<'a> {
     /// Ends the guest's use of `W`: every header word committed, every header, account, storage,
     /// receipt and transaction proof read. Returns the journal bytes to commit.
     pub fn finish(self, journal: JournalWriter) -> Result<Vec<u8>, ReadError> {
-        if journal.header_words() != self.w.header_words.len() || self.next_word != self.w.header_words.len() {
+        if journal.header_words() != self.w.header_words.len()
+            || self.next_word != self.w.header_words.len()
+        {
             return Err(ReadError::Unconsumed(Section::Words));
         }
         if self.next_header != self.w.headers.len() {
@@ -647,30 +733,72 @@ pub enum ProofRef {
 pub enum Mutation {
     /// XOR `mask` into a header word: the journal header then differs, so the *binding* must
     /// refuse it (the guest may accept it).
-    WordByte { word: usize, byte: usize, mask: u8 },
+    WordByte {
+        word: usize,
+        byte: usize,
+        mask: u8,
+    },
     /// XOR `mask` into a byte of a block header.
-    HeaderByte { header: usize, byte: usize, mask: u8 },
+    HeaderByte {
+        header: usize,
+        byte: usize,
+        mask: u8,
+    },
     /// Replace a block header (with its parent, the next block's, a header from another chain).
-    ReplaceHeader { header: usize, rlp: Vec<u8> },
-    DropHeader { header: usize },
+    ReplaceHeader {
+        header: usize,
+        rlp: Vec<u8>,
+    },
+    DropHeader {
+        header: usize,
+    },
     /// XOR `mask` into a byte of a proof node.
-    NodeByte { proof: ProofRef, node: usize, byte: usize, mask: u8 },
-    DropNode { proof: ProofRef, node: usize },
+    NodeByte {
+        proof: ProofRef,
+        node: usize,
+        byte: usize,
+        mask: u8,
+    },
+    DropNode {
+        proof: ProofRef,
+        node: usize,
+    },
     /// Insert `node` before position `at` (`at` = the node count appends).
-    InsertNode { proof: ProofRef, at: usize, node: Vec<u8> },
+    InsertNode {
+        proof: ProofRef,
+        at: usize,
+        node: Vec<u8>,
+    },
     /// Claim inclusion for an exclusion proof or the reverse.
-    FlipKind { proof: ProofRef },
+    FlipKind {
+        proof: ProofRef,
+    },
     /// Replace a proof wholesale (another slot's proof, a truncated proof claiming exclusion).
-    ReplaceProof { proof: ProofRef, kind: ProofKind, nodes: Vec<Vec<u8>> },
+    ReplaceProof {
+        proof: ProofRef,
+        kind: ProofKind,
+        nodes: Vec<Vec<u8>>,
+    },
     /// Exchange two proofs (reordered leaves, swapped slots).
-    SwapProofs { a: ProofRef, b: ProofRef },
-    DropProof { proof: ProofRef },
+    SwapProofs {
+        a: ProofRef,
+        b: ProofRef,
+    },
+    DropProof {
+        proof: ProofRef,
+    },
     /// Insert a copy of a proof right after it.
-    DuplicateProof { proof: ProofRef },
+    DuplicateProof {
+        proof: ProofRef,
+    },
     /// Append raw bytes to the encoding.
-    AppendBytes { bytes: Vec<u8> },
+    AppendBytes {
+        bytes: Vec<u8>,
+    },
     /// Keep only the first `len` bytes of the encoding.
-    TruncateBytes { len: usize },
+    TruncateBytes {
+        len: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -712,7 +840,10 @@ impl ByteSelection {
             Self::All => (0..len).collect(),
             Self::Sample(n) if len <= n => (0..len).collect(),
             Self::Sample(n) => {
-                let mut v: Vec<usize> = [0, 1, 2, 3, len - 3, len - 2, len - 1].into_iter().filter(|&i| i < len).collect();
+                let mut v: Vec<usize> = [0, 1, 2, 3, len - 3, len - 2, len - 1]
+                    .into_iter()
+                    .filter(|&i| i < len)
+                    .collect();
                 let spread = n.saturating_sub(v.len()).max(1);
                 v.extend((1..=spread).map(|i| i * len / (spread + 1)));
                 v.sort_unstable();
@@ -729,7 +860,10 @@ impl<'a> Witness<'a> {
         let mut v = Vec::new();
         for (a, acc) in self.accounts.iter().enumerate() {
             v.push(ProofRef::Account(a));
-            v.extend((0..acc.storage.len()).map(|s| ProofRef::Storage { account: a, slot: s }));
+            v.extend((0..acc.storage.len()).map(|s| ProofRef::Storage {
+                account: a,
+                slot: s,
+            }));
         }
         v.extend((0..self.receipts.len()).map(ProofRef::Receipt));
         v.extend((0..self.transactions.len()).map(ProofRef::Transaction));
@@ -748,7 +882,9 @@ impl<'a> Witness<'a> {
     fn proof_mut(&mut self, r: ProofRef) -> Option<&mut TrieProof<'a>> {
         match r {
             ProofRef::Account(a) => self.accounts.get_mut(a).map(|x| &mut x.proof),
-            ProofRef::Storage { account, slot } => self.accounts.get_mut(account)?.storage.get_mut(slot),
+            ProofRef::Storage { account, slot } => {
+                self.accounts.get_mut(account)?.storage.get_mut(slot)
+            }
             ProofRef::Receipt(i) => self.receipts.get_mut(i),
             ProofRef::Transaction(i) => self.transactions.get_mut(i),
         }
@@ -761,9 +897,15 @@ impl<'a> Witness<'a> {
             (ProofRef::Account(a), None) => (a < self.accounts.len()).then(|| {
                 self.accounts.remove(a);
             }),
-            (ProofRef::Account(a), Some(p)) => {
-                (a <= self.accounts.len()).then(|| self.accounts.insert(a, AccountProof { proof: p, storage: Vec::new() }))
-            }
+            (ProofRef::Account(a), Some(p)) => (a <= self.accounts.len()).then(|| {
+                self.accounts.insert(
+                    a,
+                    AccountProof {
+                        proof: p,
+                        storage: Vec::new(),
+                    },
+                )
+            }),
             (ProofRef::Storage { account, slot }, ins) => {
                 let list = &mut self.accounts.get_mut(account)?.storage;
                 edit(list, slot, ins)
@@ -783,16 +925,29 @@ impl<'a> Witness<'a> {
             Ok(())
         };
         match m {
-            Mutation::WordByte { word, byte, mask } => flip(w.header_words.get_mut(*word).ok_or(oob)?, *byte, *mask)?,
-            Mutation::HeaderByte { header, byte, mask } => flip(w.headers.get_mut(*header).ok_or(oob)?.to_mut(), *byte, *mask)?,
-            Mutation::ReplaceHeader { header, rlp } => *w.headers.get_mut(*header).ok_or(oob)? = Cow::Owned(rlp.clone()),
+            Mutation::WordByte { word, byte, mask } => {
+                flip(w.header_words.get_mut(*word).ok_or(oob)?, *byte, *mask)?
+            }
+            Mutation::HeaderByte { header, byte, mask } => flip(
+                w.headers.get_mut(*header).ok_or(oob)?.to_mut(),
+                *byte,
+                *mask,
+            )?,
+            Mutation::ReplaceHeader { header, rlp } => {
+                *w.headers.get_mut(*header).ok_or(oob)? = Cow::Owned(rlp.clone())
+            }
             Mutation::DropHeader { header } => {
                 if *header >= w.headers.len() {
                     return Err(oob);
                 }
                 w.headers.remove(*header);
             }
-            Mutation::NodeByte { proof, node, byte, mask } => {
+            Mutation::NodeByte {
+                proof,
+                node,
+                byte,
+                mask,
+            } => {
                 let p = w.proof_mut(*proof).ok_or(oob)?;
                 flip(p.nodes.get_mut(*node).ok_or(oob)?.to_mut(), *byte, *mask)?;
             }
@@ -815,8 +970,10 @@ impl<'a> Witness<'a> {
                 p.kind = p.kind.flipped();
             }
             Mutation::ReplaceProof { proof, kind, nodes } => {
-                *w.proof_mut(*proof).ok_or(oob)? =
-                    TrieProof { kind: *kind, nodes: nodes.iter().map(|n| Cow::Owned(n.clone())).collect() };
+                *w.proof_mut(*proof).ok_or(oob)? = TrieProof {
+                    kind: *kind,
+                    nodes: nodes.iter().map(|n| Cow::Owned(n.clone())).collect(),
+                };
             }
             Mutation::SwapProofs { a, b } => {
                 let pa = w.proof(*a).ok_or(oob)?.clone();
@@ -829,7 +986,10 @@ impl<'a> Witness<'a> {
                 let copy = w.proof(*proof).ok_or(oob)?.clone();
                 let after = match *proof {
                     ProofRef::Account(a) => ProofRef::Account(a + 1),
-                    ProofRef::Storage { account, slot } => ProofRef::Storage { account, slot: slot + 1 },
+                    ProofRef::Storage { account, slot } => ProofRef::Storage {
+                        account,
+                        slot: slot + 1,
+                    },
                     ProofRef::Receipt(i) => ProofRef::Receipt(i + 1),
                     ProofRef::Transaction(i) => ProofRef::Transaction(i + 1),
                 };
@@ -838,10 +998,18 @@ impl<'a> Witness<'a> {
             Mutation::AppendBytes { bytes } => {
                 let mut out = original.clone();
                 out.extend_from_slice(bytes);
-                return if bytes.is_empty() { Err(MutationError::NoChange) } else { Ok(out) };
+                return if bytes.is_empty() {
+                    Err(MutationError::NoChange)
+                } else {
+                    Ok(out)
+                };
             }
             Mutation::TruncateBytes { len } => {
-                return if *len >= original.len() { Err(MutationError::NoChange) } else { Ok(original[..*len].to_vec()) };
+                return if *len >= original.len() {
+                    Err(MutationError::NoChange)
+                } else {
+                    Ok(original[..*len].to_vec())
+                };
             }
         }
         let out = w.encode().map_err(MutationError::Format)?;
@@ -863,12 +1031,20 @@ impl<'a> Witness<'a> {
         let mut out = Vec::new();
         for word in 0..self.header_words.len() {
             for byte in [0usize, 31] {
-                out.push(Mutation::WordByte { word, byte, mask: 0x01 });
+                out.push(Mutation::WordByte {
+                    word,
+                    byte,
+                    mask: 0x01,
+                });
             }
         }
         for (header, h) in self.headers.iter().enumerate() {
             for byte in bytes.positions(h.len()) {
-                out.push(Mutation::HeaderByte { header, byte, mask: 0x01 });
+                out.push(Mutation::HeaderByte {
+                    header,
+                    byte,
+                    mask: 0x01,
+                });
             }
             out.push(Mutation::DropHeader { header });
         }
@@ -877,19 +1053,43 @@ impl<'a> Witness<'a> {
             let p = self.proof(r).expect("listed");
             for (node, n) in p.nodes.iter().enumerate() {
                 for byte in bytes.positions(n.len()) {
-                    out.push(Mutation::NodeByte { proof: r, node, byte, mask: 0x01 });
+                    out.push(Mutation::NodeByte {
+                        proof: r,
+                        node,
+                        byte,
+                        mask: 0x01,
+                    });
                 }
                 out.push(Mutation::DropNode { proof: r, node });
-                out.push(Mutation::InsertNode { proof: r, at: node, node: n.to_vec() });
+                out.push(Mutation::InsertNode {
+                    proof: r,
+                    at: node,
+                    node: n.to_vec(),
+                });
             }
             if let Some(first) = p.nodes.first() {
-                out.push(Mutation::InsertNode { proof: r, at: p.nodes.len(), node: first.to_vec() });
+                out.push(Mutation::InsertNode {
+                    proof: r,
+                    at: p.nodes.len(),
+                    node: first.to_vec(),
+                });
             }
             out.push(Mutation::FlipKind { proof: r });
             if p.kind == ProofKind::Inclusion && !p.nodes.is_empty() {
-                let truncated = p.nodes[..p.nodes.len() - 1].iter().map(|n| n.to_vec()).collect();
-                out.push(Mutation::ReplaceProof { proof: r, kind: ProofKind::Exclusion, nodes: truncated });
-                out.push(Mutation::ReplaceProof { proof: r, kind: ProofKind::Exclusion, nodes: Vec::new() });
+                let truncated = p.nodes[..p.nodes.len() - 1]
+                    .iter()
+                    .map(|n| n.to_vec())
+                    .collect();
+                out.push(Mutation::ReplaceProof {
+                    proof: r,
+                    kind: ProofKind::Exclusion,
+                    nodes: truncated,
+                });
+                out.push(Mutation::ReplaceProof {
+                    proof: r,
+                    kind: ProofKind::Exclusion,
+                    nodes: Vec::new(),
+                });
             }
             out.push(Mutation::DropProof { proof: r });
             out.push(Mutation::DuplicateProof { proof: r });
@@ -900,13 +1100,20 @@ impl<'a> Witness<'a> {
                 (ProofRef::Account(_), ProofRef::Account(_))
                 | (ProofRef::Receipt(_), ProofRef::Receipt(_))
                 | (ProofRef::Transaction(_), ProofRef::Transaction(_)) => true,
-                (ProofRef::Storage { account: a, .. }, ProofRef::Storage { account: b, .. }) => a == b,
+                (ProofRef::Storage { account: a, .. }, ProofRef::Storage { account: b, .. }) => {
+                    a == b
+                }
                 _ => false,
             };
             if same_list {
-                out.push(Mutation::SwapProofs { a: pair[0], b: pair[1] });
+                out.push(Mutation::SwapProofs {
+                    a: pair[0],
+                    b: pair[1],
+                });
             }
-            if let (ProofRef::Storage { account: a, .. }, ProofRef::Storage { account: b, .. }) = (pair[0], pair[1]) {
+            if let (ProofRef::Storage { account: a, .. }, ProofRef::Storage { account: b, .. }) =
+                (pair[0], pair[1])
+            {
                 if a == b {
                     let other = self.proof(pair[1]).expect("listed");
                     out.push(Mutation::ReplaceProof {
@@ -919,11 +1126,24 @@ impl<'a> Witness<'a> {
         }
         // One account's trie proof in another's place (their storage proofs stay where they are).
         for a in 1..self.accounts.len() {
-            out.push(Mutation::SwapProofs { a: ProofRef::Account(0), b: ProofRef::Account(a) });
+            out.push(Mutation::SwapProofs {
+                a: ProofRef::Account(0),
+                b: ProofRef::Account(a),
+            });
         }
-        out.push(Mutation::AppendBytes { bytes: alloc::vec![0] });
-        out.push(Mutation::AppendBytes { bytes: alloc::vec![0; 32] });
-        out.push(Mutation::TruncateBytes { len: self.encode().map(|e| e.len()).unwrap_or(1).saturating_sub(1) });
+        out.push(Mutation::AppendBytes {
+            bytes: alloc::vec![0],
+        });
+        out.push(Mutation::AppendBytes {
+            bytes: alloc::vec![0; 32],
+        });
+        out.push(Mutation::TruncateBytes {
+            len: self
+                .encode()
+                .map(|e| e.len())
+                .unwrap_or(1)
+                .saturating_sub(1),
+        });
         out
     }
 }
@@ -955,12 +1175,18 @@ pub enum Verdict {
 /// `pinned_len` is the number of journal bytes the binding pins (prefix and header: 64 + 32 × k),
 /// for the plan's layout where they are a prefix of the journal.
 pub fn judge(honest: &[u8], mutated: Option<&[u8]>, pinned_len: usize) -> Verdict {
-    judge_with(honest, mutated, |j| j.get(..pinned_len) == honest.get(..pinned_len))
+    judge_with(honest, mutated, |j| {
+        j.get(..pinned_len) == honest.get(..pinned_len)
+    })
 }
 
 /// [`judge`] for any binding: `satisfies_binding(journal)` says whether the job's binding accepts a
 /// journal (for FIELDS, whether the router's fields hash of it equals `expectedJournalHash`).
-pub fn judge_with(honest: &[u8], mutated: Option<&[u8]>, satisfies_binding: impl Fn(&[u8]) -> bool) -> Verdict {
+pub fn judge_with(
+    honest: &[u8],
+    mutated: Option<&[u8]>,
+    satisfies_binding: impl Fn(&[u8]) -> bool,
+) -> Verdict {
     match mutated {
         None => Verdict::Rejected,
         Some(j) if j == honest => Verdict::Identical,
@@ -982,15 +1208,33 @@ mod tests {
             headers: vec![node(0xf9, 600)],
             accounts: vec![
                 AccountProof {
-                    proof: TrieProof { kind: ProofKind::Inclusion, nodes: vec![node(1, 532), node(2, 100)] },
+                    proof: TrieProof {
+                        kind: ProofKind::Inclusion,
+                        nodes: vec![node(1, 532), node(2, 100)],
+                    },
                     storage: vec![
-                        TrieProof { kind: ProofKind::Inclusion, nodes: vec![node(3, 40)] },
-                        TrieProof { kind: ProofKind::Exclusion, nodes: vec![] },
+                        TrieProof {
+                            kind: ProofKind::Inclusion,
+                            nodes: vec![node(3, 40)],
+                        },
+                        TrieProof {
+                            kind: ProofKind::Exclusion,
+                            nodes: vec![],
+                        },
                     ],
                 },
-                AccountProof { proof: TrieProof { kind: ProofKind::Exclusion, nodes: vec![node(4, 33)] }, storage: vec![] },
+                AccountProof {
+                    proof: TrieProof {
+                        kind: ProofKind::Exclusion,
+                        nodes: vec![node(4, 33)],
+                    },
+                    storage: vec![],
+                },
             ],
-            receipts: vec![TrieProof { kind: ProofKind::Inclusion, nodes: vec![node(5, 70)] }],
+            receipts: vec![TrieProof {
+                kind: ProofKind::Inclusion,
+                nodes: vec![node(5, 70)],
+            }],
             transactions: vec![],
         }
     }
@@ -1001,7 +1245,10 @@ mod tests {
             header_words: vec![scheme_word()],
             headers: vec![Cow::Borrowed(&[0xc0][..])],
             accounts: vec![AccountProof {
-                proof: TrieProof { kind: ProofKind::Exclusion, nodes: vec![Cow::Borrowed(&[0xaa, 0xbb][..])] },
+                proof: TrieProof {
+                    kind: ProofKind::Exclusion,
+                    nodes: vec![Cow::Borrowed(&[0xaa, 0xbb][..])],
+                },
                 storage: vec![],
             }],
             receipts: vec![],
@@ -1010,7 +1257,9 @@ mod tests {
         let mut want = b"HPW\x01\x01\x00\x01".to_vec();
         want.extend(scheme_word());
         want.extend([0, 0, 0, 1, 0, 0, 0, 1, 0xc0]); // one header: len 1, 0xc0
-        want.extend([0, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0xaa, 0xbb, 0, 0, 0, 0]); // one account
+        want.extend([
+            0, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0xaa, 0xbb, 0, 0, 0, 0,
+        ]); // one account
         want.extend([0, 0, 0, 0, 0, 0, 0, 0]); // no receipts, no transactions
         assert_eq!(w.encode().unwrap(), want);
         assert_eq!(Witness::decode(&want).unwrap(), w);
@@ -1025,7 +1274,10 @@ mod tests {
         let mut trailing = enc.clone();
         trailing.push(0);
         assert_eq!(Witness::decode(&trailing), Err(FormatError::TrailingBytes));
-        assert_eq!(Witness::decode(&enc[..enc.len() - 1]), Err(FormatError::Truncated));
+        assert_eq!(
+            Witness::decode(&enc[..enc.len() - 1]),
+            Err(FormatError::Truncated)
+        );
         let mut bad = enc.clone();
         bad[3] = 2;
         assert_eq!(Witness::decode(&bad), Err(FormatError::BadMagic));
@@ -1055,15 +1307,32 @@ mod tests {
                 Err(e) => panic!("{m:?}: {e}"),
             }
         }
-        assert_eq!(w.mutate(&Mutation::SwapProofs { a: ProofRef::Account(0), b: ProofRef::Account(0) }), Err(MutationError::NoChange));
-        assert_eq!(w.mutate(&Mutation::DropNode { proof: ProofRef::Receipt(3), node: 0 }), Err(MutationError::OutOfRange));
+        assert_eq!(
+            w.mutate(&Mutation::SwapProofs {
+                a: ProofRef::Account(0),
+                b: ProofRef::Account(0)
+            }),
+            Err(MutationError::NoChange)
+        );
+        assert_eq!(
+            w.mutate(&Mutation::DropNode {
+                proof: ProofRef::Receipt(3),
+                node: 0
+            }),
+            Err(MutationError::OutOfRange)
+        );
     }
 
     #[test]
     fn byte_selection() {
         assert_eq!(ByteSelection::Sample(10).positions(5), vec![0, 1, 2, 3, 4]);
         let p = ByteSelection::Sample(10).positions(532);
-        assert!(p.len() <= 11 && p.contains(&0) && p.contains(&531) && p.windows(2).all(|w| w[0] < w[1]));
+        assert!(
+            p.len() <= 11
+                && p.contains(&0)
+                && p.contains(&531)
+                && p.windows(2).all(|w| w[0] < w[1])
+        );
         assert_eq!(ByteSelection::All.positions(3), vec![0, 1, 2]);
     }
 
@@ -1072,14 +1341,23 @@ mod tests {
         let honest = [1u8, 2, 3, 4];
         assert_eq!(judge(&honest, None, 2), Verdict::Rejected);
         assert_eq!(judge(&honest, Some(&honest), 2), Verdict::Identical);
-        assert_eq!(judge(&honest, Some(&[1, 9, 3, 4]), 2), Verdict::BindingRejects);
+        assert_eq!(
+            judge(&honest, Some(&[1, 9, 3, 4]), 2),
+            Verdict::BindingRejects
+        );
         assert_eq!(judge(&honest, Some(&[1, 2]), 3), Verdict::BindingRejects);
         assert_eq!(judge(&honest, Some(&[1, 2, 3, 5]), 2), Verdict::Unsound);
         assert_eq!(judge(&honest, Some(&[1, 2, 3, 4, 5]), 2), Verdict::Unsound);
         // A binding over the last byte only.
         let last_is_4 = |j: &[u8]| j.last() == Some(&4);
-        assert_eq!(judge_with(&honest, Some(&[9, 9, 9, 4]), last_is_4), Verdict::Unsound);
-        assert_eq!(judge_with(&honest, Some(&[1, 2, 3, 5]), last_is_4), Verdict::BindingRejects);
+        assert_eq!(
+            judge_with(&honest, Some(&[9, 9, 9, 4]), last_is_4),
+            Verdict::Unsound
+        );
+        assert_eq!(
+            judge_with(&honest, Some(&[1, 2, 3, 5]), last_is_4),
+            Verdict::BindingRejects
+        );
     }
 
     proptest! {

@@ -17,7 +17,7 @@ pub mod requester;
 pub mod verdict;
 
 pub use envelope::{
-    classify, decode, encode_envelope, BuilderSource, BuilderType, Capability, CapabilityKind, Envelope,
-    EnvelopeError, HostMaxima, Limits, MethodSet, WitnessJobV1, WITNESS_JOB_TAG_V1,
+    classify, decode, encode_envelope, BuilderSource, BuilderType, Capability, CapabilityKind,
+    Envelope, EnvelopeError, HostMaxima, Limits, MethodSet, WitnessJobV1, WITNESS_JOB_TAG_V1,
 };
 pub use locator::HemiCodeLocator;

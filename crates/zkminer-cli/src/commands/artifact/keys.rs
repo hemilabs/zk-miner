@@ -140,7 +140,8 @@ struct SavedTermios(std::cell::UnsafeCell<std::mem::MaybeUninit<libc::termios>>)
 // it observed the descriptor that was stored after the write.
 unsafe impl Sync for SavedTermios {}
 #[cfg(target_os = "linux")]
-static PROMPT_SAVED: SavedTermios = SavedTermios(std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()));
+static PROMPT_SAVED: SavedTermios =
+    SavedTermios(std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()));
 #[cfg(target_os = "linux")]
 /// The signals that end the process at the prompt (Ctrl-C, Ctrl-\, a closed terminal, `kill`).
 const PROMPT_SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP, libc::SIGTERM];
@@ -187,7 +188,11 @@ impl EchoOff {
         // SAFETY: no handler reads the attributes while `PROMPT_TTY` is −1.
         unsafe { (*PROMPT_SAVED.0.get()).write(term) };
         PROMPT_TTY.store(fd, Ordering::Release);
-        let mut guard = EchoOff { fd, saved: term, previous: Vec::new() };
+        let mut guard = EchoOff {
+            fd,
+            saved: term,
+            previous: Vec::new(),
+        };
         for sig in PROMPT_SIGNALS {
             // SAFETY: sigaction structs are plain data; the handler is async-signal-safe.
             unsafe {
@@ -253,8 +258,8 @@ pub fn read_password_tty(prompt: &str) -> Result<Zeroizing<String>> {
 /// [`MAX_PASSWORD_BYTES`]). It must be a regular file; it is not deleted.
 #[cfg(windows)]
 pub fn read_password_file(path: &Path) -> Result<Zeroizing<String>> {
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("--password-file {}", path.display()))?;
+    let file =
+        std::fs::File::open(path).with_context(|| format!("--password-file {}", path.display()))?;
     let meta = file
         .metadata()
         .with_context(|| format!("--password-file {}", path.display()))?;
@@ -279,7 +284,12 @@ unsafe extern "system" fn restore_console_mode(_ctrl: u32) -> windows_sys::Win32
     let h = PROMPT_CONSOLE.load(Ordering::Acquire);
     if !h.is_null() {
         // SAFETY: a console handle the prompt holds open while the handler is registered.
-        unsafe { windows_sys::Win32::System::Console::SetConsoleMode(h, PROMPT_MODE.load(Ordering::Acquire)) };
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleMode(
+                h,
+                PROMPT_MODE.load(Ordering::Acquire),
+            )
+        };
     }
     0
 }
@@ -297,8 +307,8 @@ impl ConsoleEchoOff {
     fn new(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<Self> {
         use std::sync::atomic::Ordering;
         use windows_sys::Win32::System::Console::{
-            GetConsoleMode, SetConsoleCtrlHandler, SetConsoleMode, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
-            ENABLE_PROCESSED_INPUT,
+            GetConsoleMode, SetConsoleCtrlHandler, SetConsoleMode, ENABLE_ECHO_INPUT,
+            ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
         };
         let mut mode = 0u32;
         // SAFETY: a console input handle and a valid pointer.
@@ -312,7 +322,10 @@ impl ConsoleEchoOff {
         PROMPT_CONSOLE.store(handle, Ordering::Release);
         // SAFETY: a handler that only restores the mode.
         unsafe { SetConsoleCtrlHandler(Some(restore_console_mode), 1) };
-        let guard = ConsoleEchoOff { handle, saved: mode };
+        let guard = ConsoleEchoOff {
+            handle,
+            saved: mode,
+        };
         let quiet = (mode | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT) & !ENABLE_ECHO_INPUT;
         // SAFETY: as GetConsoleMode.
         if unsafe { SetConsoleMode(handle, quiet) } == 0 {
@@ -372,7 +385,8 @@ pub fn read_password_tty(prompt: &str) -> Result<Zeroizing<String>> {
             )
         };
         if ok == 0 {
-            return Err(std::io::Error::last_os_error()).context("reading the password from the console");
+            return Err(std::io::Error::last_os_error())
+                .context("reading the password from the console");
         }
         if got == 0 {
             break;
@@ -382,7 +396,10 @@ pub fn read_password_tty(prompt: &str) -> Result<Zeroizing<String>> {
     drop(guard);
     // The Enter key is not echoed either.
     let _ = output.write_all(b"\r\n");
-    let end = buf[..n].iter().position(|&c| c == b'\n' as u16).unwrap_or(n);
+    let end = buf[..n]
+        .iter()
+        .position(|&c| c == b'\n' as u16)
+        .unwrap_or(n);
     let mut line = &buf[..end];
     if line.last() == Some(&(b'\r' as u16)) {
         line = &line[..line.len() - 1];
@@ -415,13 +432,21 @@ fn no_core_dumps() {
 
 /// Refuses the miner's own key file as a keystore: a publisher never signs with the miner's key.
 pub fn refuse_miner_key_file(keystore: &Path, config: &ZkMinerConfig) -> Result<()> {
-    let Some(miner) = config.wallet.key_file_path.as_deref() else { return Ok(()) };
-    let same = match (std::fs::canonicalize(keystore), std::fs::canonicalize(miner)) {
+    let Some(miner) = config.wallet.key_file_path.as_deref() else {
+        return Ok(());
+    };
+    let same = match (
+        std::fs::canonicalize(keystore),
+        std::fs::canonicalize(miner),
+    ) {
         (Ok(a), Ok(b)) => a == b,
         _ => Path::new(miner) == keystore,
     };
     if same {
-        bail!("{} is the miner's [wallet] key file: publish with a key of its own (§13.5)", keystore.display());
+        bail!(
+            "{} is the miner's [wallet] key file: publish with a key of its own (§13.5)",
+            keystore.display()
+        );
     }
     Ok(())
 }
@@ -452,12 +477,18 @@ struct Keystore {
 }
 
 fn hex_field(v: &Value, name: &str) -> Result<Vec<u8>> {
-    let s = v.get(name).and_then(Value::as_str).with_context(|| format!("the keystore has no {name}"))?;
-    alloy::hex::decode(s.strip_prefix("0x").unwrap_or(s)).with_context(|| format!("the keystore's {name} is not hex"))
+    let s = v
+        .get(name)
+        .and_then(Value::as_str)
+        .with_context(|| format!("the keystore has no {name}"))?;
+    alloy::hex::decode(s.strip_prefix("0x").unwrap_or(s))
+        .with_context(|| format!("the keystore's {name} is not hex"))
 }
 
 fn uint_field(v: &Value, name: &str) -> Result<u64> {
-    v.get(name).and_then(Value::as_u64).with_context(|| format!("the keystore's kdfparams.{name} is missing or not a positive integer"))
+    v.get(name).and_then(Value::as_u64).with_context(|| {
+        format!("the keystore's kdfparams.{name} is missing or not a positive integer")
+    })
 }
 
 impl Keystore {
@@ -466,19 +497,34 @@ impl Keystore {
         if v.get("version").and_then(Value::as_u64) != Some(3) {
             bail!("the keystore is not version 3 (Web3 Secret Storage)");
         }
-        let c = v.get("crypto").or_else(|| v.get("Crypto")).context("the keystore has no crypto section")?;
+        let c = v
+            .get("crypto")
+            .or_else(|| v.get("Crypto"))
+            .context("the keystore has no crypto section")?;
         let cipher = c.get("cipher").and_then(Value::as_str).unwrap_or("");
         if cipher != "aes-128-ctr" {
             bail!("the keystore's cipher is {cipher:?}; only aes-128-ctr is supported");
         }
         let iv = hex_field(c.get("cipherparams").unwrap_or(&Value::Null), "iv")?;
-        let iv: [u8; 16] = iv.as_slice().try_into().map_err(|_| anyhow::anyhow!("the keystore's IV is {} bytes, not 16", iv.len()))?;
+        let iv: [u8; 16] = iv
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("the keystore's IV is {} bytes, not 16", iv.len()))?;
         let ct = hex_field(c, "ciphertext")?;
-        let ciphertext: [u8; 32] =
-            ct.as_slice().try_into().map_err(|_| anyhow::anyhow!("the keystore's ciphertext is {} bytes, not a 32-byte key", ct.len()))?;
+        let ciphertext: [u8; 32] = ct.as_slice().try_into().map_err(|_| {
+            anyhow::anyhow!(
+                "the keystore's ciphertext is {} bytes, not a 32-byte key",
+                ct.len()
+            )
+        })?;
         let mac = hex_field(c, "mac")?;
-        let mac: [u8; 32] = mac.as_slice().try_into().map_err(|_| anyhow::anyhow!("the keystore's MAC is {} bytes, not 32", mac.len()))?;
-        let params = c.get("kdfparams").context("the keystore has no kdfparams")?;
+        let mac: [u8; 32] = mac
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("the keystore's MAC is {} bytes, not 32", mac.len()))?;
+        let params = c
+            .get("kdfparams")
+            .context("the keystore has no kdfparams")?;
         let dklen = uint_field(params, "dklen")?;
         if !(32..=64).contains(&dklen) {
             bail!("the keystore's kdfparams.dklen is {dklen}: it must be 32 (at most 64)");
@@ -499,13 +545,19 @@ impl Keystore {
                     bail!("the keystore's scrypt r and p must be at least 1");
                 }
                 let memory = 128u128 * u128::from(n) * u128::from(r);
-                if memory > u128::from(MAX_SCRYPT_MEMORY) || u128::from(n) * u128::from(r) * u128::from(p) > u128::from(MAX_SCRYPT_WORK) {
+                if memory > u128::from(MAX_SCRYPT_MEMORY)
+                    || u128::from(n) * u128::from(r) * u128::from(p) > u128::from(MAX_SCRYPT_WORK)
+                {
                     bail!(
                         "the keystore's scrypt parameters (n {n}, r {r}, p {p}) need more than {} MiB or {MAX_SCRYPT_WORK} blocks of work",
                         MAX_SCRYPT_MEMORY >> 20
                     );
                 }
-                Kdf::Scrypt { log_n: n.trailing_zeros() as u8, r: r as u32, p: p as u32 }
+                Kdf::Scrypt {
+                    log_n: n.trailing_zeros() as u8,
+                    r: r as u32,
+                    p: p as u32,
+                }
             }
             "pbkdf2" => {
                 let prf = params.get("prf").and_then(Value::as_str).unwrap_or("");
@@ -520,7 +572,14 @@ impl Keystore {
             }
             other => bail!("the keystore's kdf is {other:?}; only scrypt and pbkdf2 are supported"),
         };
-        Ok(Keystore { kdf, dklen: dklen as usize, salt, iv, ciphertext, mac })
+        Ok(Keystore {
+            kdf,
+            dklen: dklen as usize,
+            salt,
+            iv,
+            ciphertext,
+            mac,
+        })
     }
 
     /// The private key, or an error for a wrong password.
@@ -529,17 +588,26 @@ impl Keystore {
         let mut dk = Zeroizing::new(vec![0u8; self.dklen]);
         match self.kdf {
             Kdf::Scrypt { log_n, r, p } => {
-                let params = scrypt::Params::new(log_n, r, p).map_err(|e| anyhow::anyhow!("the keystore's scrypt parameters: {e}"))?;
-                scrypt::scrypt(password, &self.salt, &params, &mut dk).map_err(|e| anyhow::anyhow!("scrypt: {e}"))?;
+                let params = scrypt::Params::new(log_n, r, p)
+                    .map_err(|e| anyhow::anyhow!("the keystore's scrypt parameters: {e}"))?;
+                scrypt::scrypt(password, &self.salt, &params, &mut dk)
+                    .map_err(|e| anyhow::anyhow!("scrypt: {e}"))?;
             }
-            Kdf::Pbkdf2 { rounds } => pbkdf2::pbkdf2::<hmac::Hmac<sha2::Sha256>>(password, &self.salt, rounds, &mut dk),
+            Kdf::Pbkdf2 { rounds } => {
+                pbkdf2::pbkdf2::<hmac::Hmac<sha2::Sha256>>(password, &self.salt, rounds, &mut dk)
+            }
         }
         let mut mac_input = Zeroizing::new(Vec::with_capacity(16 + 32));
         mac_input.extend_from_slice(&dk[16..32]);
         mac_input.extend_from_slice(&self.ciphertext);
         let mac = keccak256(&mac_input[..]);
         // Compared in full, whatever differs first.
-        if mac.iter().zip(self.mac.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0 {
+        if mac
+            .iter()
+            .zip(self.mac.iter())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            != 0
+        {
             bail!("wrong password (the keystore's MAC does not match)");
         }
         let mut key = Zeroizing::new(self.ciphertext);
@@ -554,13 +622,19 @@ pub fn decrypt(keystore: &Path, password: &Zeroizing<String>) -> Result<PrivateK
     let what = || format!("the keystore {}", keystore.display());
     let f = std::fs::File::open(keystore).with_context(what)?;
     let mut text = Vec::new();
-    f.take(MAX_KEYSTORE_BYTES + 1).read_to_end(&mut text).with_context(what)?;
+    f.take(MAX_KEYSTORE_BYTES + 1)
+        .read_to_end(&mut text)
+        .with_context(what)?;
     if text.len() as u64 > MAX_KEYSTORE_BYTES {
-        bail!("{} is larger than {MAX_KEYSTORE_BYTES} bytes: not a keystore", keystore.display());
+        bail!(
+            "{} is larger than {MAX_KEYSTORE_BYTES} bytes: not a keystore",
+            keystore.display()
+        );
     }
     let ks = Keystore::parse(&text).with_context(what)?;
     let key = ks.decrypt(password.as_bytes()).with_context(what)?;
-    PrivateKeySigner::from_slice(&key[..]).map_err(|e| anyhow::anyhow!("{}: not a valid secp256k1 key: {e}", what()))
+    PrivateKeySigner::from_slice(&key[..])
+        .map_err(|e| anyhow::anyhow!("{}: not a valid secp256k1 key: {e}", what()))
 }
 
 #[cfg(target_os = "linux")]
@@ -583,7 +657,11 @@ fn no_core_dumps() {
 
 /// Loads the publisher's key: the keystore (never the miner's key file), its password from
 /// `source`, and the address checked against `[witness] prover_address` (a non-secret field).
-pub fn load(keystore: &Path, source: PasswordSource, config: &ZkMinerConfig) -> Result<PrivateKeySigner> {
+pub fn load(
+    keystore: &Path,
+    source: PasswordSource,
+    config: &ZkMinerConfig,
+) -> Result<PrivateKeySigner> {
     refuse_miner_key_file(keystore, config)?;
     no_core_dumps();
     let password = match source {
@@ -591,7 +669,9 @@ pub fn load(keystore: &Path, source: PasswordSource, config: &ZkMinerConfig) -> 
         PasswordSource::Fd(fd) => read_password_fd(fd)?,
         #[cfg(windows)]
         PasswordSource::File(path) => read_password_file(&path)?,
-        PasswordSource::Tty => read_password_tty(&format!("Password for {}: ", keystore.display()))?,
+        PasswordSource::Tty => {
+            read_password_tty(&format!("Password for {}: ", keystore.display()))?
+        }
     };
     let signer = decrypt(keystore, &password)?;
     refuse_configured_prover(signer.address(), config)?;
@@ -599,7 +679,10 @@ pub fn load(keystore: &Path, source: PasswordSource, config: &ZkMinerConfig) -> 
 }
 
 /// Refuses the configured prover address.
-pub fn refuse_configured_prover(address: alloy::primitives::Address, config: &ZkMinerConfig) -> Result<()> {
+pub fn refuse_configured_prover(
+    address: alloy::primitives::Address,
+    config: &ZkMinerConfig,
+) -> Result<()> {
     if config.witness.prover_address == Some(address) {
         bail!("{address} is this miner's prover ([witness] prover_address): publish with a key of its own (§13.5)");
     }
@@ -629,35 +712,69 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_password_is_read_from_an_fd_to_its_first_newline() {
-        assert_eq!(read_password_fd(pipe_with(b"hunter2\nrest")).unwrap().as_str(), "hunter2");
-        assert_eq!(read_password_fd(pipe_with(b"crlf\r\n")).unwrap().as_str(), "crlf");
-        assert_eq!(read_password_fd(pipe_with(b"no newline")).unwrap().as_str(), "no newline");
+        assert_eq!(
+            read_password_fd(pipe_with(b"hunter2\nrest"))
+                .unwrap()
+                .as_str(),
+            "hunter2"
+        );
+        assert_eq!(
+            read_password_fd(pipe_with(b"crlf\r\n")).unwrap().as_str(),
+            "crlf"
+        );
+        assert_eq!(
+            read_password_fd(pipe_with(b"no newline")).unwrap().as_str(),
+            "no newline"
+        );
         assert_eq!(read_password_fd(pipe_with(b"")).unwrap().as_str(), "");
         assert!(read_password_fd(pipe_with(&vec![b'a'; MAX_PASSWORD_BYTES + 1])).is_err());
         let mut exact = vec![b'a'; MAX_PASSWORD_BYTES];
-        assert_eq!(read_password_fd(pipe_with(&exact)).unwrap().len(), MAX_PASSWORD_BYTES);
+        assert_eq!(
+            read_password_fd(pipe_with(&exact)).unwrap().len(),
+            MAX_PASSWORD_BYTES
+        );
         exact.extend_from_slice(b"\nmore");
-        assert_eq!(read_password_fd(pipe_with(&exact)).unwrap().len(), MAX_PASSWORD_BYTES);
-        assert!(read_password_fd(pipe_with(b"\xff\xfe\n")).is_err(), "not UTF-8");
+        assert_eq!(
+            read_password_fd(pipe_with(&exact)).unwrap().len(),
+            MAX_PASSWORD_BYTES
+        );
+        assert!(
+            read_password_fd(pipe_with(b"\xff\xfe\n")).is_err(),
+            "not UTF-8"
+        );
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn only_an_open_readable_pipe_or_file_is_taken_as_the_password_fd() {
         for fd in [0, 1, 2, -1] {
-            assert!(take_password_fd(fd).unwrap_err().to_string().contains("3 or above"), "{fd}");
+            assert!(
+                take_password_fd(fd)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("3 or above"),
+                "{fd}"
+            );
         }
         // Not open (no descriptor table is this large).
-        assert!(take_password_fd(i32::MAX).unwrap_err().to_string().contains("not an open descriptor"));
+        assert!(take_password_fd(i32::MAX)
+            .unwrap_err()
+            .to_string()
+            .contains("not an open descriptor"));
         // A regular file is taken (and marked close-on-exec).
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("pw"), "pw\n").unwrap();
-        let fd = std::fs::File::open(dir.path().join("pw")).unwrap().into_raw_fd();
+        let fd = std::fs::File::open(dir.path().join("pw"))
+            .unwrap()
+            .into_raw_fd();
         // SAFETY: clearing the flag on our own descriptor, to see it set again.
         unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
         let owned = take_password_fd(fd).unwrap();
         // SAFETY: reading the flags of an open descriptor.
-        assert_ne!(unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+        assert_ne!(
+            unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
+            0
+        );
         assert_eq!(read_password_fd(owned).unwrap().as_str(), "pw");
         // A device, a socket, a directory and a write-only file are not taken (and stay the caller's).
         let refused = |file: std::fs::File, what: &str| {
@@ -667,12 +784,24 @@ mod tests {
             // SAFETY: still ours: the refusal did not take it.
             drop(unsafe { std::fs::File::from_raw_fd(fd) });
         };
-        refused(std::fs::File::open("/dev/null").unwrap(), "terminal or another device");
+        refused(
+            std::fs::File::open("/dev/null").unwrap(),
+            "terminal or another device",
+        );
         let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
         refused(std::fs::File::from(OwnedFd::from(a)), "socket");
         drop(b);
-        refused(std::fs::File::open(dir.path()).unwrap(), "not a pipe or a regular file");
-        refused(std::fs::OpenOptions::new().write(true).open(dir.path().join("pw")).unwrap(), "not open for reading");
+        refused(
+            std::fs::File::open(dir.path()).unwrap(),
+            "not a pipe or a regular file",
+        );
+        refused(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(dir.path().join("pw"))
+                .unwrap(),
+            "not open for reading",
+        );
     }
 
     /// Ctrl-C at the prompt: the terminal's echo comes back. The prompt runs in a child (this test
@@ -691,7 +820,15 @@ mod tests {
         use std::os::unix::process::{CommandExt, ExitStatusExt};
         let (mut master, mut slave) = (-1, -1);
         // SAFETY: valid pointers; the name, attributes and size are optional.
-        let rc = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) };
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
         assert_eq!(rc, 0, "openpty: {}", std::io::Error::last_os_error());
         let echo = || {
             // SAFETY: as in EchoOff.
@@ -701,11 +838,15 @@ mod tests {
         };
         assert!(echo());
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-        cmd.args(["--exact", "commands::artifact::keys::tests::a_signal_at_the_prompt_restores_the_terminals_echo", "--test-threads=1"])
-            .env("ZKMINER_TEST_PROMPT_TTY", "3")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+        cmd.args([
+            "--exact",
+            "commands::artifact::keys::tests::a_signal_at_the_prompt_restores_the_terminals_echo",
+            "--test-threads=1",
+        ])
+        .env("ZKMINER_TEST_PROMPT_TTY", "3")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
         // SAFETY: only async-signal-safe calls between fork and exec.
         unsafe {
             cmd.pre_exec(move || {
@@ -718,8 +859,14 @@ mod tests {
         let mut child = cmd.spawn().unwrap();
         let start = std::time::Instant::now();
         while echo() {
-            assert!(start.elapsed() < std::time::Duration::from_secs(60), "the child never turned echo off");
-            assert!(child.try_wait().unwrap().is_none(), "the child ended before prompting");
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(60),
+                "the child never turned echo off"
+            );
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "the child ended before prompting"
+            );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         // SAFETY: signalling our own child by pid.
@@ -754,16 +901,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let key = alloy::primitives::B256::repeat_byte(0x11);
         // Written by eth-keystore (scrypt), read here.
-        let (signer, _uuid) =
-            PrivateKeySigner::encrypt_keystore(dir.path(), &mut rand::thread_rng(), key, "pw", Some("k")).unwrap();
+        let (signer, _uuid) = PrivateKeySigner::encrypt_keystore(
+            dir.path(),
+            &mut rand::thread_rng(),
+            key,
+            "pw",
+            Some("k"),
+        )
+        .unwrap();
         let path = dir.path().join("k");
         let pw = Zeroizing::new("pw".to_string());
         assert_eq!(decrypt(&path, &pw).unwrap().address(), signer.address());
-        assert!(format!("{:#}", decrypt(&path, &Zeroizing::new("no".into())).unwrap_err()).contains("wrong password"));
+        assert!(format!(
+            "{:#}",
+            decrypt(&path, &Zeroizing::new("no".into())).unwrap_err()
+        )
+        .contains("wrong password"));
         let c = ZkMinerConfig::default();
         #[cfg(target_os = "linux")]
         {
-            assert_eq!(load(&path, PasswordSource::Fd(pipe_with(b"pw\n")), &c).unwrap().address(), signer.address());
+            assert_eq!(
+                load(&path, PasswordSource::Fd(pipe_with(b"pw\n")), &c)
+                    .unwrap()
+                    .address(),
+                signer.address()
+            );
             // Loading turned core dumps off (piped ones included).
             // SAFETY: plain data, filled by getrlimit.
             let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
@@ -774,7 +936,12 @@ mod tests {
         {
             let pw = dir.path().join("pw.txt");
             std::fs::write(&pw, "pw\r\n").unwrap();
-            assert_eq!(load(&path, PasswordSource::File(pw.clone()), &c).unwrap().address(), signer.address());
+            assert_eq!(
+                load(&path, PasswordSource::File(pw.clone()), &c)
+                    .unwrap()
+                    .address(),
+                signer.address()
+            );
             assert!(pw.is_file(), "the password file is left as it is");
         }
     }
@@ -793,9 +960,15 @@ mod tests {
         assert_eq!(read(b"hunter2\nrest").unwrap().as_str(), "hunter2");
         assert_eq!(read(b"crlf\r\n").unwrap().as_str(), "crlf");
         assert_eq!(read(b"no newline").unwrap().as_str(), "no newline");
-        assert_eq!(read("p\u{e4}ss\n".as_bytes()).unwrap().as_str(), "p\u{e4}ss");
+        assert_eq!(
+            read("p\u{e4}ss\n".as_bytes()).unwrap().as_str(),
+            "p\u{e4}ss"
+        );
         assert!(read(&vec![b'a'; MAX_PASSWORD_BYTES + 1]).is_err());
-        assert_eq!(read(&vec![b'a'; MAX_PASSWORD_BYTES]).unwrap().len(), MAX_PASSWORD_BYTES);
+        assert_eq!(
+            read(&vec![b'a'; MAX_PASSWORD_BYTES]).unwrap().len(),
+            MAX_PASSWORD_BYTES
+        );
         assert!(read(b"\xff\xfe\n").is_err(), "not UTF-8");
         assert!(read_password_file(dir.path()).is_err(), "a directory");
         assert!(read_password_file(&dir.path().join("missing")).is_err());
@@ -805,7 +978,10 @@ mod tests {
     /// another implementation (Python's OpenSSL scrypt and AES-CTR).
     #[test]
     fn the_reference_keystores_decrypt() {
-        let want: alloy::primitives::B256 = "7a28b5ba57c53603b0b07b56bba752f7784bf506fa95edc395f5cf6c7514fe9d".parse().unwrap();
+        let want: alloy::primitives::B256 =
+            "7a28b5ba57c53603b0b07b56bba752f7784bf506fa95edc395f5cf6c7514fe9d"
+                .parse()
+                .unwrap();
         let pbkdf2 = r#"{"crypto":{"cipher":"aes-128-ctr","cipherparams":{"iv":"6087dab2f9fdbbfaddc31a909735c1e6"},
             "ciphertext":"5318b4d5bcd28de64ee5559e671353e16f075ecae9f99c7a79a38af5f869aa46","kdf":"pbkdf2",
             "kdfparams":{"c":262144,"dklen":32,"prf":"hmac-sha256","salt":"ae3cd4e7013836a3df6bd7241b12db061dbe2c6785853cce422d148a624ce0bd"},
@@ -840,7 +1016,10 @@ mod tests {
                 at = &mut at[*p];
             }
             at[path[path.len() - 1]] = v;
-            Keystore::parse(k.to_string().as_bytes()).err().map(|e| e.to_string()).unwrap_or_default()
+            Keystore::parse(k.to_string().as_bytes())
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
         };
         assert!(with(&["crypto", "kdfparams", "dklen"], 16.into()).contains("dklen"));
         assert!(with(&["crypto", "kdfparams", "dklen"], 0.into()).contains("dklen"));
@@ -861,8 +1040,12 @@ mod tests {
         let pb = |c: Value, prf: &str| {
             let mut k = good.clone();
             k["crypto"]["kdf"] = "pbkdf2".into();
-            k["crypto"]["kdfparams"] = serde_json::json!({"c": c, "dklen": 32, "prf": prf, "salt": "00"});
-            Keystore::parse(k.to_string().as_bytes()).err().map(|e| e.to_string()).unwrap_or_default()
+            k["crypto"]["kdfparams"] =
+                serde_json::json!({"c": c, "dklen": 32, "prf": prf, "salt": "00"});
+            Keystore::parse(k.to_string().as_bytes())
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
         };
         assert_eq!(pb(1000.into(), "hmac-sha256"), "");
         assert!(pb(0.into(), "hmac-sha256").contains("count"));
@@ -877,7 +1060,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = r#"{"crypto": {"cipher": "aes-128-ctr", "cipherparams": {"iv": "IV"}, "ciphertext": "e1edac2785a9b7cc7c35e9061731c746bd9bcddd83e8195dacef44af7fb4e1b8", "kdf": "scrypt", "kdfparams": {"dklen": DKLEN, "n": 8192, "p": 1, "r": 8, "salt": "7bad0d030ca5f4d5a87946522a513649c481d7e847b6daa6ca49538d0bca8f91"}, "mac": "c2a7b26bed4c9df6a5e88cfc92e5f62d55355b37db6adda5d6b13a19ff5b3f18"}, "id": "6d37343b-09e0-453d-9571-365f285a67eb", "version": 3}"#;
         let pw = Zeroizing::new("pw".to_string());
-        for (iv, dklen, what) in [("0074eb7a9cff2fba33fbf7fa96400077", "16", "dklen"), ("00", "32", "IV")] {
+        for (iv, dklen, what) in [
+            ("0074eb7a9cff2fba33fbf7fa96400077", "16", "dklen"),
+            ("00", "32", "IV"),
+        ] {
             let path = dir.path().join(what);
             std::fs::write(&path, base.replace("IV", iv).replace("DKLEN", dklen)).unwrap();
             let e = format!("{:#}", decrypt(&path, &pw).unwrap_err());
@@ -885,6 +1071,9 @@ mod tests {
         }
         let big = dir.path().join("big");
         std::fs::write(&big, vec![b' '; MAX_KEYSTORE_BYTES as usize + 1]).unwrap();
-        assert!(decrypt(&big, &pw).unwrap_err().to_string().contains("not a keystore"));
+        assert!(decrypt(&big, &pw)
+            .unwrap_err()
+            .to_string()
+            .contains("not a keystore"));
     }
 }

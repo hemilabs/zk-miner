@@ -10,7 +10,9 @@ use super::unavailable;
 use crate::faults::{self, Op};
 use crate::*;
 
-const ENOSPC: UnavailableKind = UnavailableKind::Io { errno: Some(errc::ENOSPC) };
+const ENOSPC: UnavailableKind = UnavailableKind::Io {
+    errno: Some(errc::ENOSPC),
+};
 
 fn open_err(dir: &Path) -> StoreError {
     Store::open(dir, &expected(dir), opts()).unwrap_err()
@@ -44,7 +46,11 @@ fn open_under_faults_is_only_unavailable() {
         // The next open succeeds (and repairs the counter, unless the failed one had renamed it
         // into place already).
         let s = Store::open(root, &expected(root), opts()).unwrap();
-        assert_eq!(s.open_report().version_counter_recovered, !(op == Op::Fsync && skip == 1), "{op:?}");
+        assert_eq!(
+            s.open_report().version_counter_recovered,
+            !(op == Op::Fsync && skip == 1),
+            "{op:?}"
+        );
     }
 
     // Removing `tmp/` debris.
@@ -59,8 +65,18 @@ fn open_under_faults_is_only_unavailable() {
     // Reads during the scan.
     let reads: [(&str, i32, UnavailableKind); 4] = [
         ("bundle.json", errc::EIO, UnavailableKind::Eio),
-        ("bundle.json", errc::ENOMEM, UnavailableKind::Io { errno: Some(errc::ENOMEM) }),
-        (&format!("/bundles/{}", hex::encode(r.job_id)), errc::EIO, UnavailableKind::Eio),
+        (
+            "bundle.json",
+            errc::ENOMEM,
+            UnavailableKind::Io {
+                errno: Some(errc::ENOMEM),
+            },
+        ),
+        (
+            &format!("/bundles/{}", hex::encode(r.job_id)),
+            errc::EIO,
+            UnavailableKind::Eio,
+        ),
         ("/pins", errc::EIO, UnavailableKind::Eio),
     ];
     for (sub, errno, want) in reads {
@@ -88,13 +104,24 @@ fn init_under_faults_is_only_unavailable_and_can_be_rerun() {
         (Op::Write, ".part", errc::ENOSPC, ENOSPC),
         (Op::Fsync, ".part", errc::EIO, UnavailableKind::Eio),
         (Op::Rename, ".part", errc::EROFS, UnavailableKind::ReadOnly),
-        (Op::Chmod, ".part", errc::EPERM, UnavailableKind::Io { errno: Some(errc::EPERM) }),
+        (
+            Op::Chmod,
+            ".part",
+            errc::EPERM,
+            UnavailableKind::Io {
+                errno: Some(errc::EPERM),
+            },
+        ),
     ];
     for (op, sub, errno, want) in cases {
         let d = tmpdir();
         let f = faults::install();
         f.fail(op, sub, errno, 0, 1);
-        assert_eq!(unavailable(Store::init(d.path(), &init_id()).unwrap_err()), want, "{op:?} {sub}");
+        assert_eq!(
+            unavailable(Store::init(d.path(), &init_id()).unwrap_err()),
+            want,
+            "{op:?} {sub}"
+        );
         drop(f);
         // What the failed init left is finished by running it again.
         let id = Store::init(d.path(), &init_id()).unwrap();
@@ -125,6 +152,10 @@ fn the_mount_check_tells_a_volume_root_from_a_directory() {
     use crate::store::is_mount_root;
     let d = tmpdir();
     let volume_root: std::path::PathBuf = d.path().components().take(2).collect();
-    assert!(is_mount_root(&Dir::open_path(&volume_root).unwrap()).unwrap(), "{}", volume_root.display());
+    assert!(
+        is_mount_root(&Dir::open_path(&volume_root).unwrap()).unwrap(),
+        "{}",
+        volume_root.display()
+    );
     assert!(!is_mount_root(&Dir::open_path(d.path()).unwrap()).unwrap());
 }

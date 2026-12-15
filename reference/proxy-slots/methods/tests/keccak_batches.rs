@@ -20,7 +20,8 @@ use risc0_zkvm::sha::Digest;
 use risc0_zkvm::{ExecutorEnv, ExecutorImpl, LocalProver, Prover, ProverOpts};
 
 /// risc0-circuit-recursion 4.0's `ALLOWED_CONTROL_ROOT` (risc0-zkvm 3.0.x).
-const RECURSION_4_0_CONTROL_ROOT: &str = "a54dc85ac99f851c92d7c96d7318af41dbe7c0194edfcc37eb4d422a998c1f56";
+const RECURSION_4_0_CONTROL_ROOT: &str =
+    "a54dc85ac99f851c92d7c96d7318af41dbe7c0194edfcc37eb4d422a998c1f56";
 
 /// The hostdep guest's mode 0xA2: `n` permutations through the batcher.
 fn hostdep_input(n: u16) -> Vec<u8> {
@@ -43,40 +44,63 @@ fn env(input: &[u8]) -> anyhow::Result<ExecutorEnv<'static>> {
 }
 
 fn prove(elf: &[u8], input: &[u8]) -> anyhow::Result<risc0_zkvm::Receipt> {
-    Ok(LocalProver::new("local").prove_with_opts(env(input)?, elf, &ProverOpts::succinct())?.receipt)
+    Ok(LocalProver::new("local")
+        .prove_with_opts(env(input)?, elf, &ProverOpts::succinct())?
+        .receipt)
 }
 
 /// The control roots of the assumptions an executed session's claim keeps. A session keeps its
 /// keccak requests for the prover, and its claim leaves out the root the prover will resolve.
 fn kept_assumption_roots(elf: &[u8], input: &[u8]) -> Vec<Digest> {
-    let session = ExecutorImpl::from_elf(env(input).unwrap(), elf).unwrap().run().unwrap();
+    let session = ExecutorImpl::from_elf(env(input).unwrap(), elf)
+        .unwrap()
+        .run()
+        .unwrap();
     let output = session.claim().unwrap().output.value().unwrap().unwrap();
-    output.assumptions.value().unwrap().0.iter().map(|a| a.as_value().unwrap().control_root).collect()
+    output
+        .assumptions
+        .value()
+        .unwrap()
+        .0
+        .iter()
+        .map(|a| a.as_value().unwrap().control_root)
+        .collect()
 }
 
 #[test]
 fn two_batches_of_a_3_1_guest_leave_no_assumption_and_a_3_0_guests_root_stays() {
-    assert_eq!(kept_assumption_roots(HOSTDEP_ELF, &hostdep_input(120)), vec![], "the 3.1 guest's root is the prover's");
+    assert_eq!(
+        kept_assumption_roots(HOSTDEP_ELF, &hostdep_input(120)),
+        vec![],
+        "the 3.1 guest's root is the prover's"
+    );
     assert_eq!(
         kept_assumption_roots(KECCAK_3_0_ELF, &keccak_3_0_input(120)),
-        vec![Digest::try_from(hex::decode(RECURSION_4_0_CONTROL_ROOT).unwrap().as_slice()).unwrap()],
+        vec![
+            Digest::try_from(hex::decode(RECURSION_4_0_CONTROL_ROOT).unwrap().as_slice()).unwrap()
+        ],
         "the 3.0 guest's root of two batches is under recursion 4.0's control root"
     );
     // One batch: both name the keccak circuit's control root, which both releases share.
-    assert_eq!(kept_assumption_roots(KECCAK_3_0_ELF, &keccak_3_0_input(50)), vec![]);
+    assert_eq!(
+        kept_assumption_roots(KECCAK_3_0_ELF, &keccak_3_0_input(50)),
+        vec![]
+    );
 }
 
 #[test]
 #[ignore = "proves on the CPU"]
 fn one_keccak_batch_proves() {
-    let receipt = prove(HOSTDEP_ELF, &hostdep_input(50)).expect("one batch is assumed under the keccak control root");
+    let receipt = prove(HOSTDEP_ELF, &hostdep_input(50))
+        .expect("one batch is assumed under the keccak control root");
     receipt.verify(HOSTDEP_ID).unwrap();
 }
 
 #[test]
 #[ignore = "proves on the CPU"]
 fn two_keccak_batches_of_a_3_1_guest_prove() {
-    let receipt = prove(HOSTDEP_ELF, &hostdep_input(120)).expect("the 3.1 guest's root of two batches is the prover's");
+    let receipt = prove(HOSTDEP_ELF, &hostdep_input(120))
+        .expect("the 3.1 guest's root of two batches is the prover's");
     receipt.verify(HOSTDEP_ID).unwrap();
 }
 
@@ -85,11 +109,15 @@ fn two_keccak_batches_of_a_3_1_guest_prove() {
 fn two_keccak_batches_of_a_3_0_guest_do_not_prove_on_the_3_1_prover() {
     let e = format!(
         "{:#}",
-        prove(KECCAK_3_0_ELF, &keccak_3_0_input(120)).expect_err("the guest's root of two batches is under 3.0's control root")
+        prove(KECCAK_3_0_ELF, &keccak_3_0_input(120))
+            .expect_err("the guest's root of two batches is under 3.0's control root")
     );
     eprintln!("two batches: {e}");
     // risc0 3.1.0: "no receipt available for unresolved assumption: Assumption { claim: …,
     // control_root: Digest(a54dc85a…) }": the 3.0 recursion programs' root, which no union this
     // prover makes is under.
-    assert!(e.contains("unresolved assumption") && e.contains(&RECURSION_4_0_CONTROL_ROOT[..16]), "{e}");
+    assert!(
+        e.contains("unresolved assumption") && e.contains(&RECURSION_4_0_CONTROL_ROOT[..16]),
+        "{e}"
+    );
 }

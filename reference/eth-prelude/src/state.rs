@@ -68,12 +68,22 @@ crate::guard::plain_data!(struct Account { nonce, balance, storage_root, code_ha
 
 impl Account {
     /// What an absent account reads as.
-    pub const ABSENT: Self = Self { nonce: 0, balance: [0; 32], storage_root: EMPTY_ROOT, code_hash: KECCAK_EMPTY };
+    pub const ABSENT: Self = Self {
+        nonce: 0,
+        balance: [0; 32],
+        storage_root: EMPTY_ROOT,
+        code_hash: KECCAK_EMPTY,
+    };
 
     /// Strictly decodes a state-trie leaf value.
     pub fn decode(value: &[u8]) -> Result<Self, RlpError> {
         let [nonce, balance, storage_root, code_hash] = rlp::decode_exact(value)?.items::<4>()?;
-        Ok(Self { nonce: nonce.u64()?, balance: balance.u256()?, storage_root: storage_root.fixed()?, code_hash: code_hash.fixed()? })
+        Ok(Self {
+            nonce: nonce.u64()?,
+            balance: balance.u256()?,
+            storage_root: storage_root.fixed()?,
+            code_hash: code_hash.fixed()?,
+        })
     }
 
     /// Empty under EIP-161: nonce 0, balance 0 and no code (storage does not count).
@@ -111,7 +121,11 @@ pub fn storage_root(account: &Option<Account>) -> [u8; 32] {
 
 /// Verifies an account proof (`eth_getProof`'s `accountProof`): `Some` for a present account,
 /// `None` for an absent one (an exclusion proof).
-pub fn verify_account<N: AsRef<[u8]>>(state_root: &[u8; 32], address: &[u8; 20], proof: &[N]) -> Result<Option<Account>, StateError> {
+pub fn verify_account<N: AsRef<[u8]>>(
+    state_root: &[u8; 32],
+    address: &[u8; 20],
+    proof: &[N],
+) -> Result<Option<Account>, StateError> {
     match mpt::verify(state_root, &keccak256(address), proof)? {
         Some(value) => Ok(Some(Account::decode(value)?)),
         None => Ok(None),
@@ -136,7 +150,11 @@ pub fn encode_storage_value(value: &[u8; 32]) -> Vec<u8> {
 
 /// Verifies a storage proof (an entry of `eth_getProof`'s `storageProof`) under an account's
 /// storage root: the slot's value, zero when the proof shows the slot absent.
-pub fn verify_storage<N: AsRef<[u8]>>(storage_root: &[u8; 32], slot: &[u8; 32], proof: &[N]) -> Result<[u8; 32], StateError> {
+pub fn verify_storage<N: AsRef<[u8]>>(
+    storage_root: &[u8; 32],
+    slot: &[u8; 32],
+    proof: &[N],
+) -> Result<[u8; 32], StateError> {
     match mpt::verify(storage_root, &keccak256(slot), proof)? {
         Some(value) => decode_storage_value(value),
         None => Ok([0; 32]),
@@ -171,14 +189,22 @@ mod tests {
     fn account_round_trip_and_alloy() {
         let mut balance = [0u8; 32];
         balance[20] = 0x12;
-        let a = Account { nonce: 9, balance, storage_root: [3; 32], code_hash: [4; 32] };
+        let a = Account {
+            nonce: 9,
+            balance,
+            storage_root: [3; 32],
+            code_hash: [4; 32],
+        };
         let enc = a.encode();
         assert_eq!(Account::decode(&enc), Ok(a));
         let theirs = alloy_trie::TrieAccount::decode(&mut &enc[..]).unwrap();
         let mut re = Vec::new();
         theirs.encode(&mut re);
         assert_eq!(re, enc);
-        assert_eq!(Account::decode(&Account::ABSENT.encode()), Ok(Account::ABSENT));
+        assert_eq!(
+            Account::decode(&Account::ABSENT.encode()),
+            Ok(Account::ABSENT)
+        );
     }
 
     #[test]
@@ -187,13 +213,28 @@ mod tests {
         v[31] = 1;
         assert_eq!(decode_storage_value(&encode_storage_value(&v)), Ok(v));
         assert_eq!(encode_storage_value(&v), vec![0x01]);
-        assert_eq!(decode_storage_value(&[0x80]), Err(StateError::ZeroStorageValue));
-        assert_eq!(decode_storage_value(&[0x00]), Err(StateError::Rlp(RlpError::LeadingZeros)));
-        assert_eq!(decode_storage_value(&[0x82, 0x00, 0x01]), Err(StateError::Rlp(RlpError::LeadingZeros)));
+        assert_eq!(
+            decode_storage_value(&[0x80]),
+            Err(StateError::ZeroStorageValue)
+        );
+        assert_eq!(
+            decode_storage_value(&[0x00]),
+            Err(StateError::Rlp(RlpError::LeadingZeros))
+        );
+        assert_eq!(
+            decode_storage_value(&[0x82, 0x00, 0x01]),
+            Err(StateError::Rlp(RlpError::LeadingZeros))
+        );
         let mut big = vec![0xa1];
         big.extend([1u8; 33]);
-        assert_eq!(decode_storage_value(&big), Err(StateError::Rlp(RlpError::IntegerTooLarge)));
-        assert_eq!(decode_storage_value(&[0xc1, 0x01]), Err(StateError::Rlp(RlpError::ExpectedString)));
+        assert_eq!(
+            decode_storage_value(&big),
+            Err(StateError::Rlp(RlpError::IntegerTooLarge))
+        );
+        assert_eq!(
+            decode_storage_value(&[0xc1, 0x01]),
+            Err(StateError::Rlp(RlpError::ExpectedString))
+        );
     }
 
     #[test]
@@ -202,13 +243,37 @@ mod tests {
         // Empty under EIP-161 but in the trie (storage does not make it non-empty): 0, as the EVM.
         assert!(Account::ABSENT.is_empty());
         assert_eq!(extcodehash(&Some(Account::ABSENT)), [0; 32]);
-        assert_eq!(extcodehash(&Some(Account { storage_root: [9; 32], ..Account::ABSENT })), [0; 32]);
+        assert_eq!(
+            extcodehash(&Some(Account {
+                storage_root: [9; 32],
+                ..Account::ABSENT
+            })),
+            [0; 32]
+        );
         // A nonce or a balance makes it exist: keccak("") without code.
-        assert_eq!(extcodehash(&Some(Account { nonce: 1, ..Account::ABSENT })), KECCAK_EMPTY);
+        assert_eq!(
+            extcodehash(&Some(Account {
+                nonce: 1,
+                ..Account::ABSENT
+            })),
+            KECCAK_EMPTY
+        );
         let mut wei = [0u8; 32];
         wei[31] = 1;
-        assert_eq!(extcodehash(&Some(Account { balance: wei, ..Account::ABSENT })), KECCAK_EMPTY);
-        assert_eq!(extcodehash(&Some(Account { code_hash: [4; 32], ..Account::ABSENT })), [4; 32]);
+        assert_eq!(
+            extcodehash(&Some(Account {
+                balance: wei,
+                ..Account::ABSENT
+            })),
+            KECCAK_EMPTY
+        );
+        assert_eq!(
+            extcodehash(&Some(Account {
+                code_hash: [4; 32],
+                ..Account::ABSENT
+            })),
+            [4; 32]
+        );
         assert_eq!(storage_root(&None), EMPTY_ROOT);
     }
 }

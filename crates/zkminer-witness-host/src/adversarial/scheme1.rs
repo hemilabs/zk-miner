@@ -40,7 +40,9 @@ pub struct Scheme1 {
 
 impl Default for Scheme1 {
     fn default() -> Self {
-        Scheme1 { bytes: ByteSelection::Sample(4) }
+        Scheme1 {
+            bytes: ByteSelection::Sample(4),
+        }
     }
 }
 
@@ -73,22 +75,50 @@ fn proof_label(p: ProofRef) -> String {
 /// A short, stable id and a kind for a prelude mutation.
 fn label(m: &S1) -> (String, &'static str) {
     match m {
-        S1::WordByte { word, byte, mask } => (format!("word{word}[{byte}]^{mask:#04x}"), "word-byte"),
-        S1::HeaderByte { header, byte, mask } => (format!("header{header}[{byte}]^{mask:#04x}"), "header-byte"),
+        S1::WordByte { word, byte, mask } => {
+            (format!("word{word}[{byte}]^{mask:#04x}"), "word-byte")
+        }
+        S1::HeaderByte { header, byte, mask } => {
+            (format!("header{header}[{byte}]^{mask:#04x}"), "header-byte")
+        }
         S1::ReplaceHeader { header, .. } => (format!("header{header}=other"), "replace-header"),
         S1::DropHeader { header } => (format!("drop-header{header}"), "drop-header"),
-        S1::NodeByte { proof, node, byte, mask } => {
-            (format!("{}/node{node}[{byte}]^{mask:#04x}", proof_label(*proof)), "node-byte")
-        }
-        S1::DropNode { proof, node } => (format!("{}/drop-node{node}", proof_label(*proof)), "drop-node"),
-        S1::InsertNode { proof, at, .. } => (format!("{}/insert-node@{at}", proof_label(*proof)), "insert-node"),
+        S1::NodeByte {
+            proof,
+            node,
+            byte,
+            mask,
+        } => (
+            format!("{}/node{node}[{byte}]^{mask:#04x}", proof_label(*proof)),
+            "node-byte",
+        ),
+        S1::DropNode { proof, node } => (
+            format!("{}/drop-node{node}", proof_label(*proof)),
+            "drop-node",
+        ),
+        S1::InsertNode { proof, at, .. } => (
+            format!("{}/insert-node@{at}", proof_label(*proof)),
+            "insert-node",
+        ),
         S1::FlipKind { proof } => (format!("{}/flip-kind", proof_label(*proof)), "flip-kind"),
-        S1::ReplaceProof { proof, kind, nodes } => {
-            (format!("{}/replace-{kind:?}-{}-nodes", proof_label(*proof), nodes.len()).to_lowercase(), "replace-proof")
-        }
-        S1::SwapProofs { a, b } => (format!("swap-{}-{}", proof_label(*a), proof_label(*b)), "swap-proofs"),
+        S1::ReplaceProof { proof, kind, nodes } => (
+            format!(
+                "{}/replace-{kind:?}-{}-nodes",
+                proof_label(*proof),
+                nodes.len()
+            )
+            .to_lowercase(),
+            "replace-proof",
+        ),
+        S1::SwapProofs { a, b } => (
+            format!("swap-{}-{}", proof_label(*a), proof_label(*b)),
+            "swap-proofs",
+        ),
         S1::DropProof { proof } => (format!("{}/drop", proof_label(*proof)), "drop-proof"),
-        S1::DuplicateProof { proof } => (format!("{}/duplicate", proof_label(*proof)), "duplicate-proof"),
+        S1::DuplicateProof { proof } => (
+            format!("{}/duplicate", proof_label(*proof)),
+            "duplicate-proof",
+        ),
         S1::AppendBytes { bytes } => (format!("append{}", bytes.len()), "append"),
         S1::TruncateBytes { len } => (format!("truncate@{len}"), "truncate"),
     }
@@ -97,20 +127,46 @@ fn label(m: &S1) -> (String, &'static str) {
 /// What a prelude mutation does, without the bytes it carries (a node can be large).
 fn describe(m: &S1) -> String {
     match m {
-        S1::WordByte { word, byte, mask } => format!("header word {word}, byte {byte} XOR {mask:#04x}"),
-        S1::HeaderByte { header, byte, mask } => format!("block header {header}, byte {byte} XOR {mask:#04x}"),
-        S1::ReplaceHeader { header, rlp } => format!("block header {header} replaced by a {}-byte header", rlp.len()),
+        S1::WordByte { word, byte, mask } => {
+            format!("header word {word}, byte {byte} XOR {mask:#04x}")
+        }
+        S1::HeaderByte { header, byte, mask } => {
+            format!("block header {header}, byte {byte} XOR {mask:#04x}")
+        }
+        S1::ReplaceHeader { header, rlp } => format!(
+            "block header {header} replaced by a {}-byte header",
+            rlp.len()
+        ),
         S1::DropHeader { header } => format!("block header {header} dropped"),
-        S1::NodeByte { proof, node, byte, mask } => {
-            format!("{} node {node}, byte {byte} XOR {mask:#04x}", proof_label(*proof))
+        S1::NodeByte {
+            proof,
+            node,
+            byte,
+            mask,
+        } => {
+            format!(
+                "{} node {node}, byte {byte} XOR {mask:#04x}",
+                proof_label(*proof)
+            )
         }
         S1::DropNode { proof, node } => format!("{} node {node} dropped", proof_label(*proof)),
         S1::InsertNode { proof, at, node } => {
-            format!("{} a copy of a {}-byte node inserted at {at}", proof_label(*proof), node.len())
+            format!(
+                "{} a copy of a {}-byte node inserted at {at}",
+                proof_label(*proof),
+                node.len()
+            )
         }
-        S1::FlipKind { proof } => format!("{} claims the other kind (inclusion for exclusion)", proof_label(*proof)),
+        S1::FlipKind { proof } => format!(
+            "{} claims the other kind (inclusion for exclusion)",
+            proof_label(*proof)
+        ),
         S1::ReplaceProof { proof, kind, nodes } => {
-            format!("{} replaced by a {kind:?} proof of {} nodes", proof_label(*proof), nodes.len())
+            format!(
+                "{} replaced by a {kind:?} proof of {} nodes",
+                proof_label(*proof),
+                nodes.len()
+            )
         }
         S1::SwapProofs { a, b } => format!("{} and {} swapped", proof_label(*a), proof_label(*b)),
         S1::DropProof { proof } => format!("{} dropped", proof_label(*proof)),
@@ -161,12 +217,36 @@ pub fn header_rlp(b: &Value) -> Option<Vec<u8>> {
         extra_data: hex_field(b, "extraData")?,
         mix_hash: fixed(b, "mixHash")?,
         nonce: fixed(b, "nonce")?,
-        base_fee_per_gas: if present("baseFeePerGas") { Some(quantity256(b, "baseFeePerGas")?) } else { None },
-        withdrawals_root: if present("withdrawalsRoot") { Some(fixed(b, "withdrawalsRoot")?) } else { None },
-        blob_gas_used: if present("blobGasUsed") { Some(quantity(b, "blobGasUsed")?) } else { None },
-        excess_blob_gas: if present("excessBlobGas") { Some(quantity(b, "excessBlobGas")?) } else { None },
-        parent_beacon_block_root: if present("parentBeaconBlockRoot") { Some(fixed(b, "parentBeaconBlockRoot")?) } else { None },
-        requests_hash: if present("requestsHash") { Some(fixed(b, "requestsHash")?) } else { None },
+        base_fee_per_gas: if present("baseFeePerGas") {
+            Some(quantity256(b, "baseFeePerGas")?)
+        } else {
+            None
+        },
+        withdrawals_root: if present("withdrawalsRoot") {
+            Some(fixed(b, "withdrawalsRoot")?)
+        } else {
+            None
+        },
+        blob_gas_used: if present("blobGasUsed") {
+            Some(quantity(b, "blobGasUsed")?)
+        } else {
+            None
+        },
+        excess_blob_gas: if present("excessBlobGas") {
+            Some(quantity(b, "excessBlobGas")?)
+        } else {
+            None
+        },
+        parent_beacon_block_root: if present("parentBeaconBlockRoot") {
+            Some(fixed(b, "parentBeaconBlockRoot")?)
+        } else {
+            None
+        },
+        requests_hash: if present("requestsHash") {
+            Some(fixed(b, "requestsHash")?)
+        } else {
+            None
+        },
     };
     let rlp = header.encode().ok()?;
     let hash: [u8; 32] = fixed(b, "hash")?;
@@ -234,25 +314,41 @@ fn kinds<'a>(wit: &Arc<Witness<'a>>, bytes: ByteSelection) -> (Vec<Kind<'a>>, Ve
         }
     };
 
-    let word_byte: Kind<'a> = Box::new(
-        (0..wit.header_words.len()).flat_map(|word| [0usize, 31].map(|byte| S1::WordByte { word, byte, mask: 0x01 })),
-    );
+    let word_byte: Kind<'a> = Box::new((0..wit.header_words.len()).flat_map(|word| {
+        [0usize, 31].map(|byte| S1::WordByte {
+            word,
+            byte,
+            mask: 0x01,
+        })
+    }));
     let header_byte: Kind<'a> = {
         let w = wit.clone();
         Box::new((0..w.headers.len()).flat_map(move |header| {
-            bytes.positions(w.headers[header].len()).into_iter().map(move |byte| S1::HeaderByte {
-                header,
-                byte,
-                mask: 0x01,
-            })
+            bytes
+                .positions(w.headers[header].len())
+                .into_iter()
+                .map(move |byte| S1::HeaderByte {
+                    header,
+                    byte,
+                    mask: 0x01,
+                })
         }))
     };
-    let drop_header: Kind<'a> = Box::new((0..wit.headers.len()).map(|header| S1::DropHeader { header }));
+    let drop_header: Kind<'a> =
+        Box::new((0..wit.headers.len()).map(|header| S1::DropHeader { header }));
     let node_byte: Kind<'a> = {
         let w = wit.clone();
         Box::new(nodes().flat_map(move |(r, node)| {
             let len = w.proof(r).expect("listed").nodes[node].len();
-            bytes.positions(len).into_iter().map(move |byte| S1::NodeByte { proof: r, node, byte, mask: 0x01 })
+            bytes
+                .positions(len)
+                .into_iter()
+                .map(move |byte| S1::NodeByte {
+                    proof: r,
+                    node,
+                    byte,
+                    mask: 0x01,
+                })
         }))
     };
     let drop_node: Kind<'a> = Box::new(nodes().map(|(r, node)| S1::DropNode { proof: r, node }));
@@ -265,7 +361,11 @@ fn kinds<'a>(wit: &Arc<Witness<'a>>, bytes: ByteSelection) -> (Vec<Kind<'a>>, Ve
             (0..n + usize::from(n > 0)).map(move |k| {
                 let p = w.proof(r).expect("listed");
                 let (at, from) = if k < n { (k, k) } else { (n, 0) };
-                S1::InsertNode { proof: r, at, node: p.nodes[from].to_vec() }
+                S1::InsertNode {
+                    proof: r,
+                    at,
+                    node: p.nodes[from].to_vec(),
+                }
             })
         }))
     };
@@ -276,28 +376,46 @@ fn kinds<'a>(wit: &Arc<Witness<'a>>, bytes: ByteSelection) -> (Vec<Kind<'a>>, Ve
         let own = each_proof().flat_map(move |r| {
             let p = w.proof(r).expect("listed");
             let inclusion = p.kind == ProofKind::Inclusion && !p.nodes.is_empty();
-            let truncated: Vec<Vec<u8>> =
-                if inclusion { p.nodes[..p.nodes.len() - 1].iter().map(|n| n.to_vec()).collect() } else { Vec::new() };
+            let truncated: Vec<Vec<u8>> = if inclusion {
+                p.nodes[..p.nodes.len() - 1]
+                    .iter()
+                    .map(|n| n.to_vec())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let both = inclusion.then(|| {
                 [
-                    S1::ReplaceProof { proof: r, kind: ProofKind::Exclusion, nodes: truncated },
-                    S1::ReplaceProof { proof: r, kind: ProofKind::Exclusion, nodes: Vec::new() },
+                    S1::ReplaceProof {
+                        proof: r,
+                        kind: ProofKind::Exclusion,
+                        nodes: truncated,
+                    },
+                    S1::ReplaceProof {
+                        proof: r,
+                        kind: ProofKind::Exclusion,
+                        nodes: Vec::new(),
+                    },
                 ]
             });
             both.into_iter().flatten()
         });
         // then each storage proof by the next slot's.
-        let next = (0..n_proofs.saturating_sub(1)).filter_map(move |i| match (proofs[i], proofs[i + 1]) {
-            (a @ ProofRef::Storage { account: x, .. }, b @ ProofRef::Storage { account: y, .. }) if x == y => {
-                let other = w2.proof(b).expect("listed");
-                Some(S1::ReplaceProof {
-                    proof: a,
-                    kind: other.kind,
-                    nodes: other.nodes.iter().map(|n| n.to_vec()).collect(),
-                })
-            }
-            _ => None,
-        });
+        let next =
+            (0..n_proofs.saturating_sub(1)).filter_map(move |i| match (proofs[i], proofs[i + 1]) {
+                (
+                    a @ ProofRef::Storage { account: x, .. },
+                    b @ ProofRef::Storage { account: y, .. },
+                ) if x == y => {
+                    let other = w2.proof(b).expect("listed");
+                    Some(S1::ReplaceProof {
+                        proof: a,
+                        kind: other.kind,
+                        nodes: other.nodes.iter().map(|n| n.to_vec()).collect(),
+                    })
+                }
+                _ => None,
+            });
         Box::new(own.chain(next))
     };
     let drop_proof: Kind<'a> = Box::new(each_proof().map(|r| S1::DropProof { proof: r }));
@@ -306,15 +424,26 @@ fn kinds<'a>(wit: &Arc<Witness<'a>>, bytes: ByteSelection) -> (Vec<Kind<'a>>, Ve
         let (a, b) = (proofs.clone(), proofs.clone());
         let neighbours = (0..n_proofs.saturating_sub(1))
             .filter(move |&i| same_list(a[i], a[i + 1]))
-            .map(move |i| S1::SwapProofs { a: b[i], b: b[i + 1] });
-        let accounts =
-            (1..wit.accounts.len()).map(|a| S1::SwapProofs { a: ProofRef::Account(0), b: ProofRef::Account(a) });
+            .map(move |i| S1::SwapProofs {
+                a: b[i],
+                b: b[i + 1],
+            });
+        let accounts = (1..wit.accounts.len()).map(|a| S1::SwapProofs {
+            a: ProofRef::Account(0),
+            b: ProofRef::Account(a),
+        });
         Box::new(neighbours.chain(accounts))
     };
-    let append: Kind<'a> = Box::new([vec![0u8], vec![0u8; 32]].into_iter().map(|bytes| S1::AppendBytes { bytes }));
+    let append: Kind<'a> = Box::new(
+        [vec![0u8], vec![0u8; 32]]
+            .into_iter()
+            .map(|bytes| S1::AppendBytes { bytes }),
+    );
     let truncate: Kind<'a> = {
         let len = wit.encode().map(|e| e.len()).unwrap_or(1);
-        Box::new(std::iter::once(S1::TruncateBytes { len: len.saturating_sub(1) }))
+        Box::new(std::iter::once(S1::TruncateBytes {
+            len: len.saturating_sub(1),
+        }))
     };
     (
         vec![word_byte, header_byte, node_byte],
@@ -341,9 +470,13 @@ fn to_mutation<'a>(wit: Arc<Witness<'a>>, m: S1, swapped_in: Option<SwappedIn>) 
     let mut description = describe(&m);
     if let Some((which, block)) = swapped_in {
         id = format!("header0={which}");
-        description = format!("the block header replaced by {block}'s, fetched through the job's evm-rpc source");
+        description = format!(
+            "the block header replaced by {block}'s, fetched through the job's evm-rpc source"
+        );
     }
-    Mutation::new(format!("scheme1:{id}"), kind, description, move || wit.mutate(&m).ok())
+    Mutation::new(format!("scheme1:{id}"), kind, description, move || {
+        wit.mutate(&m).ok()
+    })
 }
 
 impl SchemeMutator for Scheme1 {
@@ -359,7 +492,9 @@ impl SchemeMutator for Scheme1 {
     /// number.
     fn requests(&self, w: &[u8]) -> Result<Vec<RpcCall>, String> {
         let wit = decode(w)?;
-        let Some(first) = wit.headers.first() else { return Ok(Vec::new()) };
+        let Some(first) = wit.headers.first() else {
+            return Ok(Vec::new());
+        };
         let h = Header::decode(first).map_err(|e| format!("the witness's first header: {e:?}"))?;
         Ok(vec![
             RpcCall {
@@ -380,16 +515,32 @@ impl SchemeMutator for Scheme1 {
     fn mutations<'a>(&self, w: &'a [u8], ctx: &SchemeContext<'_>) -> Result<Mutations<'a>, String> {
         let wit = Arc::new(decode(w)?);
         let mut swapped: Vec<(S1, Option<SwappedIn>)> = Vec::new();
-        let blocks: [SwappedIn; 2] =
-            [("parent", "the parent"), ("next-block", "the next block (the one after it, not a sibling)")];
+        let blocks: [SwappedIn; 2] = [
+            ("parent", "the parent"),
+            (
+                "next-block",
+                "the next block (the one after it, not a sibling)",
+            ),
+        ];
         for (answer, which) in ctx.answers.iter().zip(blocks) {
             if let Some(rlp) = answer.as_ref().and_then(header_rlp) {
                 swapped.push((S1::ReplaceHeader { header: 0, rlp }, Some(which)));
             }
         }
         let (flips, structural) = kinds(&wit, self.bytes);
-        let lazy = RoundRobin { kinds: structural.into() }.chain(RoundRobin { kinds: flips.into() }).map(|m| (m, None));
-        Ok(Box::new(swapped.into_iter().chain(lazy).map(move |(m, which)| to_mutation(wit.clone(), m, which))))
+        let lazy = RoundRobin {
+            kinds: structural.into(),
+        }
+        .chain(RoundRobin {
+            kinds: flips.into(),
+        })
+        .map(|m| (m, None));
+        Ok(Box::new(
+            swapped
+                .into_iter()
+                .chain(lazy)
+                .map(move |(m, which)| to_mutation(wit.clone(), m, which)),
+        ))
     }
 }
 
@@ -401,7 +552,9 @@ mod tests {
 
     /// The mutations that apply (as the run skips the others), with their bytes.
     fn applied<'a>(ms: Mutations<'a>, max: usize) -> Vec<(Mutation<'a>, Vec<u8>)> {
-        ms.filter_map(|m| m.make().map(|b| (m, b))).take(max).collect()
+        ms.filter_map(|m| m.make().map(|b| (m, b)))
+            .take(max)
+            .collect()
     }
 
     fn header_json(number: u64) -> (Value, Vec<u8>) {
@@ -449,10 +602,19 @@ mod tests {
             header_words: vec![scheme_word(), [7; 32]],
             headers: vec![Cow::Owned(header)],
             accounts: vec![AccountProof {
-                proof: TrieProof { kind: ProofKind::Inclusion, nodes: vec![node(1, 40), node(2, 50)] },
+                proof: TrieProof {
+                    kind: ProofKind::Inclusion,
+                    nodes: vec![node(1, 40), node(2, 50)],
+                },
                 storage: vec![
-                    TrieProof { kind: ProofKind::Inclusion, nodes: vec![node(3, 40)] },
-                    TrieProof { kind: ProofKind::Inclusion, nodes: vec![node(4, 41)] },
+                    TrieProof {
+                        kind: ProofKind::Inclusion,
+                        nodes: vec![node(3, 40)],
+                    },
+                    TrieProof {
+                        kind: ProofKind::Inclusion,
+                        nodes: vec![node(4, 41)],
+                    },
                 ],
             }],
             receipts: vec![],
@@ -483,28 +645,72 @@ mod tests {
         assert_eq!(calls[0].params[0], format!("0x{}", "01".repeat(32)));
         assert_eq!(calls[1].params[0], "0x4e", "the block after 77");
         let answers = [Some(parent), None];
-        let ms =
-            applied(s.mutations(&w, &SchemeContext { statement: &[], seed: 0, answers: &answers }).unwrap(), 1_000);
+        let ms = applied(
+            s.mutations(
+                &w,
+                &SchemeContext {
+                    statement: &[],
+                    seed: 0,
+                    answers: &answers,
+                },
+            )
+            .unwrap(),
+            1_000,
+        );
         assert_eq!(ms[0].0.id, "scheme1:header0=parent");
         assert!(ms.iter().any(|(m, _)| m.kind == "flip-kind"));
-        assert!(ms
-            .iter()
-            .any(|(m, _)| m.kind == "swap-proofs" && m.id == "scheme1:swap-account0.slot0-account0.slot1"));
+        assert!(ms.iter().any(|(m, _)| m.kind == "swap-proofs"
+            && m.id == "scheme1:swap-account0.slot0-account0.slot1"));
         assert!(ms.iter().any(|(m, _)| m.kind == "replace-proof"));
         assert!(ms.iter().all(|(_, b)| *b != w));
         // Structural ones before every byte flip.
-        let first_flip = ms.iter().position(|(m, _)| m.kind.ends_with("-byte")).unwrap();
-        assert!(ms[first_flip..].iter().all(|(m, _)| m.kind.ends_with("-byte")));
+        let first_flip = ms
+            .iter()
+            .position(|(m, _)| m.kind.ends_with("-byte"))
+            .unwrap();
+        assert!(ms[first_flip..]
+            .iter()
+            .all(|(m, _)| m.kind.ends_with("-byte")));
         // A short run still tries every structural kind first.
-        let few = applied(s.mutations(&w, &SchemeContext { statement: &[], seed: 0, answers: &[] }).unwrap(), 12);
+        let few = applied(
+            s.mutations(
+                &w,
+                &SchemeContext {
+                    statement: &[],
+                    seed: 0,
+                    answers: &[],
+                },
+            )
+            .unwrap(),
+            12,
+        );
         assert_eq!(few.len(), 12);
-        let kinds: std::collections::BTreeSet<&str> = few.iter().map(|(m, _)| m.kind.as_str()).collect();
-        for k in ["drop-header", "drop-node", "insert-node", "flip-kind", "replace-proof", "drop-proof", "duplicate-proof", "swap-proofs"] {
+        let kinds: std::collections::BTreeSet<&str> =
+            few.iter().map(|(m, _)| m.kind.as_str()).collect();
+        for k in [
+            "drop-header",
+            "drop-node",
+            "insert-node",
+            "flip-kind",
+            "replace-proof",
+            "drop-proof",
+            "duplicate-proof",
+            "swap-proofs",
+        ] {
             assert!(kinds.contains(k), "{k} missing from {kinds:?}");
         }
         // Another layout is reported, not mutated.
         assert!(s.requests(b"not a witness").is_err());
-        assert!(s.mutations(b"not a witness", &SchemeContext { statement: &[], seed: 0, answers: &[] }).is_err());
+        assert!(s
+            .mutations(
+                b"not a witness",
+                &SchemeContext {
+                    statement: &[],
+                    seed: 0,
+                    answers: &[]
+                }
+            )
+            .is_err());
     }
 
     /// Every kind of item: headers, accounts with storage, an exclusion proof, receipts, transactions.
@@ -520,11 +726,24 @@ mod tests {
             accounts: vec![
                 AccountProof {
                     proof: proof(1, 3),
-                    storage: vec![proof(10, 2), TrieProof { kind: ProofKind::Exclusion, nodes: vec![] }, proof(20, 1)],
+                    storage: vec![
+                        proof(10, 2),
+                        TrieProof {
+                            kind: ProofKind::Exclusion,
+                            nodes: vec![],
+                        },
+                        proof(20, 1),
+                    ],
                 },
-                AccountProof { proof: proof(30, 2), storage: vec![] },
                 AccountProof {
-                    proof: TrieProof { kind: ProofKind::Exclusion, nodes: vec![node(40, 50)] },
+                    proof: proof(30, 2),
+                    storage: vec![],
+                },
+                AccountProof {
+                    proof: TrieProof {
+                        kind: ProofKind::Exclusion,
+                        nodes: vec![node(40, 50)],
+                    },
                     storage: vec![proof(50, 2)],
                 },
             ],
@@ -540,11 +759,19 @@ mod tests {
         for w in [witness(header_json(5).1), full_witness()] {
             let wit = Witness::decode(&w).unwrap();
             for bytes in [ByteSelection::Sample(4), ByteSelection::All] {
-                let mut eager: Vec<String> = wit.standard_mutations(bytes).iter().map(|m| format!("{m:?}")).collect();
+                let mut eager: Vec<String> = wit
+                    .standard_mutations(bytes)
+                    .iter()
+                    .map(|m| format!("{m:?}"))
+                    .collect();
                 let shared = Arc::new(Witness::decode(&w).unwrap());
                 let (flips, structural) = kinds(&shared, bytes);
-                let mut lazy: Vec<String> =
-                    flips.into_iter().chain(structural).flatten().map(|m| format!("{m:?}")).collect();
+                let mut lazy: Vec<String> = flips
+                    .into_iter()
+                    .chain(structural)
+                    .flatten()
+                    .map(|m| format!("{m:?}"))
+                    .collect();
                 eager.sort();
                 lazy.sort();
                 assert_eq!(lazy, eager, "{bytes:?}");
@@ -553,8 +780,11 @@ mod tests {
                 for k in flips.into_iter().chain(structural) {
                     let ours: Vec<S1> = k.collect();
                     let kind = label(&ours[0]).1;
-                    let theirs: Vec<S1> =
-                        wit.standard_mutations(bytes).into_iter().filter(|m| label(m).1 == kind).collect();
+                    let theirs: Vec<S1> = wit
+                        .standard_mutations(bytes)
+                        .into_iter()
+                        .filter(|m| label(m).1 == kind)
+                        .collect();
                     assert_eq!(ours, theirs, "{kind}");
                 }
             }
@@ -572,7 +802,9 @@ mod tests {
             accounts: vec![AccountProof {
                 proof: TrieProof {
                     kind: ProofKind::Inclusion,
-                    nodes: (0..nodes).map(|i| Cow::Owned(vec![(i % 251) as u8])).collect(),
+                    nodes: (0..nodes)
+                        .map(|i| Cow::Owned(vec![(i % 251) as u8]))
+                        .collect(),
                 },
                 storage: vec![],
             }],
@@ -583,12 +815,23 @@ mod tests {
         .unwrap();
         let started = std::time::Instant::now();
         let ms: Vec<Mutation<'_>> = Scheme1::default()
-            .mutations(&w, &SchemeContext { statement: &[], seed: 0, answers: &[] })
+            .mutations(
+                &w,
+                &SchemeContext {
+                    statement: &[],
+                    seed: 0,
+                    answers: &[],
+                },
+            )
             .unwrap()
             .take(160)
             .collect();
         assert_eq!(ms.len(), 160);
-        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
         // Each is made on demand.
         assert!(ms[0].make().is_some_and(|b| b != w));
     }

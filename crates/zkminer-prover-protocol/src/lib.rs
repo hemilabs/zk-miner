@@ -3,12 +3,12 @@ pub mod codec;
 pub mod ipc;
 #[cfg(windows)]
 pub mod liveness;
+#[cfg(windows)]
+pub mod logon;
 pub mod proc;
 pub mod sp1_shm;
 pub mod suite;
 pub mod sys_rand;
-#[cfg(windows)]
-pub mod logon;
 #[cfg(windows)]
 pub mod threads;
 pub mod types;

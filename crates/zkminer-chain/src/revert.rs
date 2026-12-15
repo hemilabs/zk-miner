@@ -186,9 +186,10 @@ pub fn classify_fulfil(d: &Decoded) -> FulfilClass {
             E::InsufficientGasForFullSettlement(_) | E::InsufficientGasForSettlement(_) => {
                 FulfilClass::Gas
             }
-            E::JobNotLocked(_) | E::NotJobProver(_) | E::JobNotFound(_) | E::JobAlreadyTerminal(_) => {
-                FulfilClass::Stale
-            }
+            E::JobNotLocked(_)
+            | E::NotJobProver(_)
+            | E::JobNotFound(_)
+            | E::JobAlreadyTerminal(_) => FulfilClass::Stale,
             _ => FulfilClass::Unknown,
         },
         Decoded::Message(m) if is_late_message(m) => FulfilClass::Late,
@@ -289,24 +290,43 @@ mod tests {
         );
         assert_eq!(c(enc(H::BiddingActive { jobId: b })), ClaimClass::Wait);
         assert_eq!(
-            c(enc(H::ReleaseCooldownActive { jobId: b, prover: a, cooldownEnd: U256::ZERO })),
+            c(enc(H::ReleaseCooldownActive {
+                jobId: b,
+                prover: a,
+                cooldownEnd: U256::ZERO
+            })),
             ClaimClass::Wait
         );
         assert_eq!(
-            c(enc(H::StakingBlockDelayNotMet { prover: a, depositBlock: Default::default() })),
+            c(enc(H::StakingBlockDelayNotMet {
+                prover: a,
+                depositBlock: Default::default()
+            })),
             ClaimClass::Wait
         );
         assert_eq!(c(enc(H::JobNotOpen { jobId: b })), ClaimClass::Gone);
         assert_eq!(
-            c(enc(H::MaxReopenCountReached { jobId: b, reopenCount: 10 })),
+            c(enc(H::MaxReopenCountReached {
+                jobId: b,
+                reopenCount: 10
+            })),
             ClaimClass::Gone
         );
-        assert_eq!(c(enc(H::PendingUnstakeConflict { prover: a })), ClaimClass::StakeShort);
+        assert_eq!(
+            c(enc(H::PendingUnstakeConflict { prover: a })),
+            ClaimClass::StakeShort
+        );
         // Panic(0x01) is a stake shortfall (acceptance test 14), not a crash.
-        let panic1 = Panic { code: U256::from(1u8) }.abi_encode();
+        let panic1 = Panic {
+            code: U256::from(1u8),
+        }
+        .abi_encode();
         assert_eq!(c(panic1), ClaimClass::StakeShort);
         // An unrouted selector ("Unknown selector") is not a known class.
-        let unknown = Revert { reason: "Unknown selector".into() }.abi_encode();
+        let unknown = Revert {
+            reason: "Unknown selector".into(),
+        }
+        .abi_encode();
         assert_eq!(c(unknown), ClaimClass::Unknown);
         assert_eq!(c(vec![]), ClaimClass::Unknown);
     }
@@ -316,27 +336,60 @@ mod tests {
         let b = alloy::primitives::B256::ZERO;
         let a = alloy::primitives::Address::ZERO;
         let f = |d: Vec<u8>| classify_fulfil(&decode(&d));
-        assert_eq!(f(enc(H::JournalMismatch { expected: b, actual: b })), FulfilClass::ProofDefect);
         assert_eq!(
-            f(enc(H::InvalidDescriptorHash { expected: b, actual: b })),
+            f(enc(H::JournalMismatch {
+                expected: b,
+                actual: b
+            })),
             FulfilClass::ProofDefect
         );
         assert_eq!(
-            f(enc(H::JournalPrefixMismatch { jobId: b, prover: a })),
+            f(enc(H::InvalidDescriptorHash {
+                expected: b,
+                actual: b
+            })),
             FulfilClass::ProofDefect
         );
-        assert_eq!(f(enc(H::VerifierCallFailed {})), FulfilClass::VerifierFailed);
+        assert_eq!(
+            f(enc(H::JournalPrefixMismatch {
+                jobId: b,
+                prover: a
+            })),
+            FulfilClass::ProofDefect
+        );
+        assert_eq!(
+            f(enc(H::VerifierCallFailed {})),
+            FulfilClass::VerifierFailed
+        );
         // A pause / disable / pending settlement is KEEP — never a release (handoff §9, §11).
         assert_eq!(f(enc(H::EnforcedPause {})), FulfilClass::Keep);
         assert_eq!(f(enc(H::RegistryPaused { jobId: b })), FulfilClass::Keep);
-        assert_eq!(f(enc(H::AdapterDisabled { proofSystemId: b })), FulfilClass::Keep);
+        assert_eq!(
+            f(enc(H::AdapterDisabled { proofSystemId: b })),
+            FulfilClass::Keep
+        );
         assert_eq!(f(enc(H::PendingSettlement { jobId: b })), FulfilClass::Keep);
-        assert_eq!(f(enc(H::InsufficientGasForFullSettlement {})), FulfilClass::Gas);
+        assert_eq!(
+            f(enc(H::InsufficientGasForFullSettlement {})),
+            FulfilClass::Gas
+        );
         assert_eq!(f(enc(H::JobNotLocked { jobId: b })), FulfilClass::Stale);
-        assert_eq!(f(enc(H::NotJobProver { jobId: b, prover: a })), FulfilClass::Stale);
-        let late = Revert { reason: "Past deadline".into() }.abi_encode();
+        assert_eq!(
+            f(enc(H::NotJobProver {
+                jobId: b,
+                prover: a
+            })),
+            FulfilClass::Stale
+        );
+        let late = Revert {
+            reason: "Past deadline".into(),
+        }
+        .abi_encode();
         assert_eq!(f(late), FulfilClass::Late);
-        let late_release = Revert { reason: "At or past deadline".into() }.abi_encode();
+        let late_release = Revert {
+            reason: "At or past deadline".into(),
+        }
+        .abi_encode();
         assert_eq!(f(late_release), FulfilClass::Late);
         // No data / an unknown selector is never a release reason.
         assert_eq!(f(vec![]), FulfilClass::Unknown);
@@ -352,7 +405,10 @@ mod tests {
             block: None,
         }
         .into();
-        assert_eq!(e.downcast_ref::<ClaimFailure>().unwrap().class, ClaimClass::Wait);
+        assert_eq!(
+            e.downcast_ref::<ClaimFailure>().unwrap().class,
+            ClaimClass::Wait
+        );
         let e: anyhow::Error = FulfilFailure {
             class: FulfilClass::Keep,
             error_name: "EnforcedPause".into(),
@@ -360,7 +416,10 @@ mod tests {
             published: true,
         }
         .into();
-        assert_eq!(e.downcast_ref::<FulfilFailure>().unwrap().class, FulfilClass::Keep);
+        assert_eq!(
+            e.downcast_ref::<FulfilFailure>().unwrap().class,
+            FulfilClass::Keep
+        );
         // A context-wrapped typed failure still downcasts (anyhow keeps the source chain).
         let wrapped = e.context("fulfil step");
         assert!(wrapped.downcast_ref::<FulfilFailure>().is_some());
@@ -368,7 +427,10 @@ mod tests {
 
     #[test]
     fn names_are_log_safe() {
-        let m = Revert { reason: "\x1b[31mevil\nline".into() }.abi_encode();
+        let m = Revert {
+            reason: "\x1b[31mevil\nline".into(),
+        }
+        .abi_encode();
         let n = decode(&m).name();
         assert!(!n.contains('\x1b') && !n.contains('\n'), "{n:?}");
     }
@@ -391,12 +453,13 @@ mod tests {
         let past = alloy::sol_types::Revert::from("Past deadline").abi_encode();
         assert_eq!(classify_fulfil(&decode(&past)), FulfilClass::Late);
         // Test 5: a claim in the block of the first stake (selector 0x27e761d2, as traced).
-        let delay = enc(zkminer_contracts::bindings::IHemiProveErrors::StakingBlockDelayNotMet {
-            prover: alloy::primitives::Address::ZERO,
-            depositBlock: Default::default(),
-        });
+        let delay = enc(
+            zkminer_contracts::bindings::IHemiProveErrors::StakingBlockDelayNotMet {
+                prover: alloy::primitives::Address::ZERO,
+                depositBlock: Default::default(),
+            },
+        );
         assert_eq!(alloy::hex::encode(&delay[..4]), "27e761d2");
         assert_eq!(classify_claim(&decode(&delay)), ClaimClass::Wait);
     }
-
 }

@@ -79,9 +79,7 @@ use zkminer_prover::dispatcher::WorkerPool;
 use zkminer_prover::engine::init_worker_pool;
 use zkminer_prover_protocol::{BACKEND_RISC0, BACKEND_SP1};
 
-use super::run::{
-    is_measure_preempted, is_measure_wall_clock_timeout, MEASURE_FETCH_BUDGET,
-};
+use super::run::{is_measure_preempted, is_measure_wall_clock_timeout, MEASURE_FETCH_BUDGET};
 
 /// The report's schema version. Bump it on any change a reader could misread.
 pub const REPORT_SCHEMA: u32 = 1;
@@ -715,7 +713,11 @@ fn guest_input(
 /// job po2 the risc0 worker accepts; sorted and unique.
 pub fn parse_po2_set(s: &str) -> Result<Vec<u8>> {
     use zkminer_prover_protocol::{RISC0_JOB_PO2_MAX, RISC0_JOB_PO2_MIN};
-    let one = |t: &str| -> Result<u8> { t.trim().parse::<u8>().with_context(|| format!("--po2: {t:?} is not a po2")) };
+    let one = |t: &str| -> Result<u8> {
+        t.trim()
+            .parse::<u8>()
+            .with_context(|| format!("--po2: {t:?} is not a po2"))
+    };
     let mut v: Vec<u8> = if let Some((a, b)) = s.split_once("..") {
         let (a, b) = (one(a)?, one(b.strip_prefix('=').unwrap_or(b))?);
         anyhow::ensure!(a <= b, "--po2 {s}: an empty range");
@@ -726,7 +728,10 @@ pub fn parse_po2_set(s: &str) -> Result<Vec<u8>> {
     v.sort_unstable();
     v.dedup();
     anyhow::ensure!(!v.is_empty(), "--po2 names no size");
-    if let Some(p) = v.iter().find(|&&p| !(RISC0_JOB_PO2_MIN..=RISC0_JOB_PO2_MAX).contains(&p)) {
+    if let Some(p) = v
+        .iter()
+        .find(|&&p| !(RISC0_JOB_PO2_MIN..=RISC0_JOB_PO2_MAX).contains(&p))
+    {
         anyhow::bail!("--po2 {p} is outside {RISC0_JOB_PO2_MIN}..={RISC0_JOB_PO2_MAX}");
     }
     Ok(v)
@@ -858,8 +863,10 @@ struct ProgramFailureMemo {
 impl ProgramFailureMemo {
     fn path(&self, backend: &str, sdk: &str, program_id: &B256) -> PathBuf {
         let key = alloy::hex::encode(&keccak256(format!("{}\n{sdk}", self.build))[..8]);
-        self.dir
-            .join(format!("{backend}-{key}-{}", alloy::hex::encode(program_id)))
+        self.dir.join(format!(
+            "{backend}-{key}-{}",
+            alloy::hex::encode(program_id)
+        ))
     }
 
     /// The remembered failure, and its age in seconds, while it is younger than its TTL (and
@@ -971,7 +978,10 @@ struct Simulator {
 
 /// The SDK version as a report carries it.
 fn bounded_sdk_version(sdk: &str) -> String {
-    sanitize_log(sdk).chars().take(MAX_SDK_VERSION_CHARS).collect()
+    sanitize_log(sdk)
+        .chars()
+        .take(MAX_SDK_VERSION_CHARS)
+        .collect()
 }
 
 /// What running a job at every segment size found.
@@ -986,13 +996,16 @@ struct SizeCheck {
 /// The figure and size to report, given the `--po2` run and the others: the lowest count, `primary`
 /// on a tie, so a job that costs the same at every size keeps its usual label.
 fn lowest_figure(primary: (u8, u64), others: &[(u8, u64)]) -> (u8, u64) {
-    others.iter().fold(primary, |best, &(po2, cycles)| {
-        if cycles < best.1 {
-            (po2, cycles)
-        } else {
-            best
-        }
-    })
+    others.iter().fold(
+        primary,
+        |best, &(po2, cycles)| {
+            if cycles < best.1 {
+                (po2, cycles)
+            } else {
+                best
+            }
+        },
+    )
 }
 
 /// Whether a failed execution at another size is the guest's doing: the worker ran it and reported
@@ -1065,7 +1078,6 @@ impl SizeCheck {
 }
 
 impl Simulator {
-
     /// The program's registry entry, within [`RPC_READ_BUDGET`] (usually from the client's
     /// 10-minute cache); `Err` says why not.
     async fn registry_info(&self, program_id: B256) -> Result<ProgramInfo, String> {
@@ -1112,7 +1124,8 @@ impl Simulator {
                 }
             }
         }
-        zkminer_chain::descriptor::fetch_job_descriptor_checked(&self.client, job_id, expected).await
+        zkminer_chain::descriptor::fetch_job_descriptor_checked(&self.client, job_id, expected)
+            .await
     }
 
     /// The program's ELF: bytes that bound before (this command's ELF cache holds only those), else
@@ -1159,29 +1172,27 @@ impl Simulator {
         let job_id = req.job_id;
         let mut r = Report::new(job_id);
 
-        let view = match tokio::time::timeout(
-            RPC_READ_BUDGET,
-            self.client.get_job_status_view(job_id),
-        )
-        .await
-        {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => {
-                return r.end(
-                    Outcome::Unavailable,
-                    format!("status view unreadable: {e:#}"),
-                )
-            }
-            Err(_) => {
-                return r.end(
-                    Outcome::Unavailable,
-                    format!(
-                        "the status view read took over {} s",
-                        RPC_READ_BUDGET.as_secs()
-                    ),
-                )
-            }
-        };
+        let view =
+            match tokio::time::timeout(RPC_READ_BUDGET, self.client.get_job_status_view(job_id))
+                .await
+            {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => {
+                    return r.end(
+                        Outcome::Unavailable,
+                        format!("status view unreadable: {e:#}"),
+                    )
+                }
+                Err(_) => {
+                    return r.end(
+                        Outcome::Unavailable,
+                        format!(
+                            "the status view read took over {} s",
+                            RPC_READ_BUDGET.as_secs()
+                        ),
+                    )
+                }
+            };
         if view.caller == Address::ZERO {
             // The router has no record of it (the contracts never delete one): unknown here, or the
             // RPC node is behind the caller. Nothing to measure, for now.
@@ -1284,40 +1295,41 @@ impl Simulator {
         // The registry's `elf_hash` is preferred but not enforced, for either backend: the program
         // id derived below binds the bytes to the job, which a registrant-set hash cannot. Nothing
         // unbound is cached: this caches the bytes itself once they are bound.
-        let elf = match tokio::time::timeout(MEASURE_FETCH_BUDGET, self.fetch_elf(program_id, &info))
-            .await
-        {
-            Ok(Ok(elf)) => elf,
-            Ok(Err(e)) if e.downcast_ref::<NoStorageUris>().is_some() => {
-                return r.end(Outcome::NoProgram, format!("ELF: {e:#}"));
-            }
-            fetched => {
-                // Every URI failed (or none could be used: unparseable, or not a kind this build
-                // fetches), or the ELF host is too slow. The registrant can change the URIs, so this
-                // stays patient, but the program's other jobs are answered from memory for a while
-                // (or until its registry entry changes) instead of each paying the fetch again.
-                let reason = match fetched {
-                    Ok(Err(e)) => format!("ELF: {e:#}"),
-                    _ => format!(
-                        "the ELF fetch took over {} s",
-                        MEASURE_FETCH_BUDGET.as_secs()
-                    ),
-                };
-                self.failures.put(
-                    backend,
-                    &sdk,
-                    &program_id,
-                    &RememberedFailure::new(
-                        Outcome::Unavailable,
-                        &reason,
-                        FETCH_FAILURE_TTL,
-                        registry,
-                        None,
-                    ),
-                );
-                return r.end(Outcome::Unavailable, reason);
-            }
-        };
+        let elf =
+            match tokio::time::timeout(MEASURE_FETCH_BUDGET, self.fetch_elf(program_id, &info))
+                .await
+            {
+                Ok(Ok(elf)) => elf,
+                Ok(Err(e)) if e.downcast_ref::<NoStorageUris>().is_some() => {
+                    return r.end(Outcome::NoProgram, format!("ELF: {e:#}"));
+                }
+                fetched => {
+                    // Every URI failed (or none could be used: unparseable, or not a kind this build
+                    // fetches), or the ELF host is too slow. The registrant can change the URIs, so this
+                    // stays patient, but the program's other jobs are answered from memory for a while
+                    // (or until its registry entry changes) instead of each paying the fetch again.
+                    let reason = match fetched {
+                        Ok(Err(e)) => format!("ELF: {e:#}"),
+                        _ => format!(
+                            "the ELF fetch took over {} s",
+                            MEASURE_FETCH_BUDGET.as_secs()
+                        ),
+                    };
+                    self.failures.put(
+                        backend,
+                        &sdk,
+                        &program_id,
+                        &RememberedFailure::new(
+                            Outcome::Unavailable,
+                            &reason,
+                            FETCH_FAILURE_TTL,
+                            registry,
+                            None,
+                        ),
+                    );
+                    return r.end(Outcome::Unavailable, reason);
+                }
+            };
         let elf_hash = keccak256(&elf);
         r.elf_hash = Some(elf_hash);
         r.elf_bytes = Some(elf.len() as u64);
@@ -1553,7 +1565,11 @@ impl Simulator {
                     &reason,
                     // A worker that died deriving may be the host's doing (an OOM kill): remembered
                     // briefly, so one death does not hold every job of the program for hours.
-                    if died { FETCH_FAILURE_TTL } else { self.failures.ttl },
+                    if died {
+                        FETCH_FAILURE_TTL
+                    } else {
+                        self.failures.ttl
+                    },
                     registry,
                     Some(elf_hash),
                 ),
@@ -1900,7 +1916,10 @@ mod tests {
         );
         assert!(longest.len() <= MAX_REQUEST_LINE);
         assert_eq!(
-            parse_request(&longest).unwrap().public_values.map(|v| v.len()),
+            parse_request(&longest)
+                .unwrap()
+                .public_values
+                .map(|v| v.len()),
             Some(MAX_PUBLIC_VALUES_BYTES)
         );
     }
@@ -1927,7 +1946,10 @@ mod tests {
             }
         }
         let too_long = format!("0x{}", "00".repeat(MAX_PUBLIC_VALUES_BYTES + 1));
-        assert!(parse_public_values(&too_long).is_err(), "one byte past the bound");
+        assert!(
+            parse_public_values(&too_long).is_err(),
+            "one byte past the bound"
+        );
         assert!(
             parse_request(&format!(r#"{{"jobId":"{}","publicValues":7}}"#, id(1))).is_err(),
             "not a string"
@@ -2129,14 +2151,24 @@ mod tests {
             zkminer_chain::binding::full_hash(d.proofSystemId, d.programId, j)
         };
         // No binding at all.
-        assert_eq!(binding_label(&descriptor(B256::ZERO), Some(journal), job, prover), "none");
-        assert_eq!(binding_label(&descriptor(B256::ZERO), None, job, prover), "none");
+        assert_eq!(
+            binding_label(&descriptor(B256::ZERO), Some(journal), job, prover),
+            "none"
+        );
+        assert_eq!(
+            binding_label(&descriptor(B256::ZERO), None, job, prover),
+            "none"
+        );
         // FULL.
         let mut d = descriptor(B256::ZERO);
         d.expectedJournalHash = full(journal);
         assert_eq!(binding_label(&d, Some(journal), job, prover), "satisfied");
         assert_eq!(binding_label(&d, Some(b"another"), job, prover), "fails");
-        assert_eq!(binding_label(&d, None, job, prover), "unchecked", "no whole journal");
+        assert_eq!(
+            binding_label(&d, None, job, prover),
+            "unchecked",
+            "no whole journal"
+        );
 
         // The SP1 proof nonce binds the seal; the router still checks the statement over the whole
         // journal, with slot 0 cleared. So does this.
@@ -2157,9 +2189,15 @@ mod tests {
         let mut d = descriptor(fields);
         d.expectedJournalHash = keccak256(&journal[..8]);
         assert_eq!(binding_label(&d, Some(journal), job, prover), "satisfied");
-        assert_eq!(binding_label(&d, Some(b"zkpool!! other"), job, prover), "fails");
+        assert_eq!(
+            binding_label(&d, Some(b"zkpool!! other"), job, prover),
+            "fails"
+        );
         // A nonce and no statement: the journal is bound by nothing.
-        assert_eq!(binding_label(&descriptor(nonce), Some(journal), job, prover), "none");
+        assert_eq!(
+            binding_label(&descriptor(nonce), Some(journal), job, prover),
+            "none"
+        );
 
         // The journal prefix: checked, with the statement after it.
         let mut prefix = B256::ZERO;
@@ -2184,10 +2222,22 @@ mod tests {
         assert_eq!(proven_label(Some(b"55"), Some(b"55")), "matches");
         assert_eq!(proven_label(Some(b""), Some(b"")), "matches", "both empty");
         assert_eq!(proven_label(Some(b"55"), Some(b"56")), "differs");
-        assert_eq!(proven_label(Some(b"55"), Some(b"55\0")), "differs", "a trailing byte");
+        assert_eq!(
+            proven_label(Some(b"55"), Some(b"55\0")),
+            "differs",
+            "a trailing byte"
+        );
         assert_eq!(proven_label(Some(b""), Some(b"x")), "differs");
-        assert_eq!(proven_label(Some(b"55"), None), "unknown", "nothing to compare with");
-        assert_eq!(proven_label(None, Some(b"55")), "unknown", "no whole journal");
+        assert_eq!(
+            proven_label(Some(b"55"), None),
+            "unknown",
+            "nothing to compare with"
+        );
+        assert_eq!(
+            proven_label(None, Some(b"55")),
+            "unknown",
+            "no whole journal"
+        );
         assert_eq!(proven_label(None, None), "unknown");
         // An SP1 nonce job too: its public values are the guest's journal, compared whole (the first
         // 32 bytes included).
@@ -2263,7 +2313,10 @@ mod tests {
     #[test]
     fn po2_sets_are_sizes_ranges_or_lists() {
         assert_eq!(parse_po2_set("20").unwrap(), vec![20]);
-        assert_eq!(parse_po2_set("16..22").unwrap(), (16..=22).collect::<Vec<u8>>());
+        assert_eq!(
+            parse_po2_set("16..22").unwrap(),
+            (16..=22).collect::<Vec<u8>>()
+        );
         assert_eq!(parse_po2_set("16..=18").unwrap(), vec![16, 17, 18]);
         assert_eq!(parse_po2_set("20,16,20").unwrap(), vec![16, 20]);
         for bad in ["", "15", "23", "22..16", "16..x", "a"] {
@@ -2297,11 +2350,21 @@ mod tests {
 
     #[test]
     fn the_figure_is_the_lowest_size_and_the_usual_one_on_a_tie() {
-        assert_eq!(lowest_figure((20, 500), &[(16, 900), (19, 600), (21, 400), (22, 450)]), (21, 400));
-        assert_eq!(lowest_figure((20, 500), &[(16, 500), (21, 500)]), (20, 500), "a tie keeps --po2");
+        assert_eq!(
+            lowest_figure((20, 500), &[(16, 900), (19, 600), (21, 400), (22, 450)]),
+            (21, 400)
+        );
+        assert_eq!(
+            lowest_figure((20, 500), &[(16, 500), (21, 500)]),
+            (20, 500),
+            "a tie keeps --po2"
+        );
         assert_eq!(lowest_figure((20, 500), &[]), (20, 500));
         // A size inflated by paging alone never sets the figure: 2^20 here is the crafted one.
-        assert_eq!(lowest_figure((20, 23_068_672), &[(19, 9_568_256), (21, 9_437_184)]), (21, 9_437_184));
+        assert_eq!(
+            lowest_figure((20, 23_068_672), &[(19, 9_568_256), (21, 9_437_184)]),
+            (21, 9_437_184)
+        );
     }
 
     fn run_of(cycles: u64, user: u64) -> zkminer_prover::dispatcher::ExecuteMeasurement {
@@ -2328,14 +2391,21 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(*seen.borrow(), vec![16, 17, 18, 19, 21, 22], "every other size, once");
+        assert_eq!(
+            *seen.borrow(),
+            vec![16, 17, 18, 19, 21, 22],
+            "every other size, once"
+        );
         assert_eq!((c.label, c.po2, c.cycles), (SIZE_CHECK_SAME, 22, 700));
         assert_eq!(c.total_secs, 7.0, "the time of all seven");
         let mut r = Report::new(id(7));
         r.po2 = Some(20);
         r.cycles = Some("1048576".into());
         c.apply_to(&mut r);
-        assert_eq!((r.cycles.as_deref(), r.po2, r.size_check), (Some("700"), Some(22), Some(SIZE_CHECK_SAME)));
+        assert_eq!(
+            (r.cycles.as_deref(), r.po2, r.size_check),
+            (Some("700"), Some(22), Some(SIZE_CHECK_SAME))
+        );
     }
 
     #[tokio::test]
@@ -2350,25 +2420,39 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(*seen.borrow(), 2, "2^16, then 2^17, which differs");
-        assert_eq!((c.label, c.po2, c.cycles), (SIZE_CHECK_DIFFERS, 20, 1 << 20));
+        assert_eq!(
+            (c.label, c.po2, c.cycles),
+            (SIZE_CHECK_DIFFERS, 20, 1 << 20)
+        );
     }
 
     #[tokio::test]
     async fn a_guest_failure_at_another_size_is_a_difference_and_a_host_problem_is_not() {
         let first = run_of(1 << 20, 900);
         let c = compare_sizes(20, &first, |_| async {
-            Err(anyhow::anyhow!("cycle measurement failed: guest panicked at segment size"))
+            Err(anyhow::anyhow!(
+                "cycle measurement failed: guest panicked at segment size"
+            ))
         })
         .await
         .unwrap();
         assert_eq!(c.label, SIZE_CHECK_DIFFERS);
         let err = compare_sizes(20, &first, |_| async {
-            Err(anyhow::Error::new(zkminer_prover_protocol::types::MeasureSlotsBusy { backend: "risc0".into(), slots: 1 }))
+            Err(anyhow::Error::new(
+                zkminer_prover_protocol::types::MeasureSlotsBusy {
+                    backend: "risc0".into(),
+                    slots: 1,
+                },
+            ))
         })
         .await
         .err()
         .unwrap();
-        assert_eq!(classify_execute_error(&err), Outcome::Unavailable, "through the context: {err:#}");
+        assert_eq!(
+            classify_execute_error(&err),
+            Outcome::Unavailable,
+            "through the context: {err:#}"
+        );
         assert!(format!("{err:#}").contains("at segment size 16"), "{err:#}");
     }
 
@@ -2376,8 +2460,16 @@ mod tests {
     fn a_request_asks_for_one_run_only_by_saying_so() {
         let id = format!("0x{}", "11".repeat(32));
         assert!(!parse_request(&id).unwrap().single_run);
-        assert!(!parse_request(&format!("{{\"jobId\":\"{id}\"}}")).unwrap().single_run);
-        assert!(parse_request(&format!("{{\"jobId\":\"{id}\",\"singleRun\":true}}")).unwrap().single_run);
+        assert!(
+            !parse_request(&format!("{{\"jobId\":\"{id}\"}}"))
+                .unwrap()
+                .single_run
+        );
+        assert!(
+            parse_request(&format!("{{\"jobId\":\"{id}\",\"singleRun\":true}}"))
+                .unwrap()
+                .single_run
+        );
         assert!(parse_request(&format!("{{\"jobId\":\"{id}\",\"singleRun\":1}}")).is_err());
     }
 
@@ -2448,7 +2540,10 @@ mod tests {
             "per zkminer build: an upgrade answers nothing from its predecessor's memory"
         );
         memo.clear(BACKEND_SP1, sdk, &p);
-        assert!(memo.get(BACKEND_SP1, sdk, &p).is_none(), "bytes that bound clear it");
+        assert!(
+            memo.get(BACKEND_SP1, sdk, &p).is_none(),
+            "bytes that bound clear it"
+        );
 
         // Each entry lives its own TTL, at most the memo's: a fetch failure briefly.
         memo.put(
@@ -2460,7 +2555,11 @@ mod tests {
         let (m, _) = memo.get(BACKEND_SP1, sdk, &q).unwrap();
         assert_eq!(memo.ttl_of(&m), FETCH_FAILURE_TTL.as_secs());
         let short = memo_at(&dir, Duration::from_secs(60));
-        assert_eq!(short.ttl_of(&m), 60, "never longer than --program-failure-ttl-secs");
+        assert_eq!(
+            short.ttl_of(&m),
+            60,
+            "never longer than --program-failure-ttl-secs"
+        );
 
         // Expired: forgotten (and removed).
         let mut old = remembered(Outcome::Unavailable, FETCH_FAILURE_TTL, reg);
@@ -2473,7 +2572,11 @@ mod tests {
         assert!(memo.get(BACKEND_SP1, sdk, &q).is_none());
         assert!(!memo.path(BACKEND_SP1, sdk, &q).exists());
         // Dated ahead of the clock (written under a wrong one): forgotten, not kept until then.
-        for (ahead, kept) in [(MEMO_FUTURE_SLACK_SECS, true), (MEMO_FUTURE_SLACK_SECS + 5, false), (365 * 86_400, false)] {
+        for (ahead, kept) in [
+            (MEMO_FUTURE_SLACK_SECS, true),
+            (MEMO_FUTURE_SLACK_SECS + 5, false),
+            (365 * 86_400, false),
+        ] {
             let mut future = remembered(Outcome::Failed, Duration::from_secs(3600), reg);
             future.at = unix_now() + ahead;
             std::fs::write(
@@ -2481,7 +2584,11 @@ mod tests {
                 serde_json::to_vec(&future).unwrap(),
             )
             .unwrap();
-            assert_eq!(memo.get(BACKEND_SP1, sdk, &p).is_some(), kept, "{ahead} s ahead");
+            assert_eq!(
+                memo.get(BACKEND_SP1, sdk, &p).is_some(),
+                kept,
+                "{ahead} s ahead"
+            );
             assert_eq!(memo.path(BACKEND_SP1, sdk, &p).exists(), kept);
         }
         // Garbage, or the previous format: ignored and removed.
@@ -2493,7 +2600,12 @@ mod tests {
 
         // A zero TTL remembers nothing.
         let off = memo_at(&dir.join("off"), Duration::ZERO);
-        off.put(BACKEND_SP1, sdk, &p, &remembered(Outcome::Failed, Duration::from_secs(9), reg));
+        off.put(
+            BACKEND_SP1,
+            sdk,
+            &p,
+            &remembered(Outcome::Failed, Duration::from_secs(9), reg),
+        );
         assert!(off.get(BACKEND_SP1, sdk, &p).is_none());
         assert!(!off.dir.exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -2508,14 +2620,29 @@ mod tests {
         // Not final: `unavailable` (no new strike), whatever the bytes.
         for o in [Outcome::Failed, Outcome::Timeout, Outcome::Unavailable] {
             let m = remembered(o, Duration::from_secs(60), reg);
-            assert_eq!(recall(&m, reg, never), Recall::Answer(Outcome::Unavailable), "{o:?}");
-            assert_eq!(recall(&m, id(0x78), never), Recall::Forget, "{o:?}: entry changed");
+            assert_eq!(
+                recall(&m, reg, never),
+                Recall::Answer(Outcome::Unavailable),
+                "{o:?}"
+            );
+            assert_eq!(
+                recall(&m, id(0x78), never),
+                Recall::Forget,
+                "{o:?}: entry changed"
+            );
         }
         // A final verdict stays final while the registry still vouches for its bytes.
         let m = remembered(Outcome::ProgramMismatch, Duration::from_secs(60), reg);
-        assert_eq!(recall(&m, reg, vouched), Recall::Answer(Outcome::ProgramMismatch));
+        assert_eq!(
+            recall(&m, reg, vouched),
+            Recall::Answer(Outcome::ProgramMismatch)
+        );
         assert_eq!(recall(&m, reg, never), Recall::Forget, "no longer vouched");
-        assert_eq!(recall(&m, id(0x78), vouched), Recall::Forget, "the entry changed");
+        assert_eq!(
+            recall(&m, id(0x78), vouched),
+            Recall::Forget,
+            "the entry changed"
+        );
         let mut no_bytes = m.clone();
         no_bytes.elf_hash = None;
         assert_eq!(recall(&no_bytes, reg, vouched), Recall::Forget);
@@ -2538,19 +2665,35 @@ mod tests {
             storage_uris: uris,
             elf_hash,
         };
-        let base = info(Some(id(3)), vec![uri(StorageKind::HTTP, "https://a/x", B256::ZERO)]);
+        let base = info(
+            Some(id(3)),
+            vec![uri(StorageKind::HTTP, "https://a/x", B256::ZERO)],
+        );
         let fp = registry_fingerprint(&base);
         assert_eq!(fp, registry_fingerprint(&base.clone()));
         let mut renamed = base.clone();
         renamed.name = "q".into();
-        assert_eq!(registry_fingerprint(&renamed), fp, "the name is not what a verdict rests on");
+        assert_eq!(
+            registry_fingerprint(&renamed),
+            fp,
+            "the name is not what a verdict rests on"
+        );
         for changed in [
             info(None, base.storage_uris.clone()),
             info(Some(id(4)), base.storage_uris.clone()),
             info(Some(id(3)), vec![]),
-            info(Some(id(3)), vec![uri(StorageKind::HTTP, "https://b/x", B256::ZERO)]),
-            info(Some(id(3)), vec![uri(StorageKind::IPFS, "https://a/x", B256::ZERO)]),
-            info(Some(id(3)), vec![uri(StorageKind::HTTP, "https://a/x", id(5))]),
+            info(
+                Some(id(3)),
+                vec![uri(StorageKind::HTTP, "https://b/x", B256::ZERO)],
+            ),
+            info(
+                Some(id(3)),
+                vec![uri(StorageKind::IPFS, "https://a/x", B256::ZERO)],
+            ),
+            info(
+                Some(id(3)),
+                vec![uri(StorageKind::HTTP, "https://a/x", id(5))],
+            ),
             info(
                 Some(id(3)),
                 vec![
@@ -2563,9 +2706,18 @@ mod tests {
         }
         // URI boundaries count: ["ab", "c"] is not ["a", "bc"].
         let two = |a: &str, b: &str| {
-            info(None, vec![uri(StorageKind::HTTP, a, B256::ZERO), uri(StorageKind::HTTP, b, B256::ZERO)])
+            info(
+                None,
+                vec![
+                    uri(StorageKind::HTTP, a, B256::ZERO),
+                    uri(StorageKind::HTTP, b, B256::ZERO),
+                ],
+            )
         };
-        assert_ne!(registry_fingerprint(&two("ab", "c")), registry_fingerprint(&two("a", "bc")));
+        assert_ne!(
+            registry_fingerprint(&two("ab", "c")),
+            registry_fingerprint(&two("a", "bc"))
+        );
     }
 
     #[test]
@@ -2581,11 +2733,21 @@ mod tests {
         assert_eq!(v["hostInput"], false);
         assert_eq!(v["hostInputReads"], 0);
         assert_eq!(v["sdkVersion"], "risc0-zkvm 3.0.6[2J", "sanitized");
-        assert_eq!(bounded_sdk_version(&"x".repeat(1000)).chars().count(), MAX_SDK_VERSION_CHARS);
+        assert_eq!(
+            bounded_sdk_version(&"x".repeat(1000)).chars().count(),
+            MAX_SDK_VERSION_CHARS
+        );
         // An unmeasured report carries none of the evidence fields.
         let v: serde_json::Value =
             serde_json::to_value(Report::new(id(7)).end(Outcome::Failed, "no")).unwrap();
-        for f in ["proven", "hostInput", "hostInputReads", "sysRandRule", "sizeCheck", "sdkVersion"] {
+        for f in [
+            "proven",
+            "hostInput",
+            "hostInputReads",
+            "sysRandRule",
+            "sizeCheck",
+            "sdkVersion",
+        ] {
             assert!(v.get(f).is_none(), "{f}");
         }
     }
@@ -2616,10 +2778,7 @@ mod tests {
             "two: https://a/… and https://b/…"
         );
         // A key in the query of a URL with no path, or in its fragment.
-        assert_eq!(
-            redact_urls("https://host?apikey=SECRET"),
-            "https://host/…"
-        );
+        assert_eq!(redact_urls("https://host?apikey=SECRET"), "https://host/…");
         assert_eq!(
             redact_urls("at (https://host:8545?apikey=SECRET) down"),
             "at (https://host:8545/…) down"

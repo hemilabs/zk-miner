@@ -19,12 +19,22 @@ pub(crate) const BUNDLE_JSON: &str = "bundle.json";
 pub(crate) const LOST_FOUND: &str = "lost+found";
 
 /// Every top-level entry the store owns, in the order usage is counted.
-pub(crate) const OWNED: [&str; 8] = [LOCK, IDENTITY, NEXT_VERSION, TMP, BUNDLES, PINS, ELFS, VERDICTS];
+pub(crate) const OWNED: [&str; 8] = [
+    LOCK,
+    IDENTITY,
+    NEXT_VERSION,
+    TMP,
+    BUNDLES,
+    PINS,
+    ELFS,
+    VERDICTS,
+];
 /// Directories created at open.
 pub(crate) const AREAS: [&str; 5] = [TMP, BUNDLES, PINS, ELFS, VERDICTS];
 
 fn is_lower_hex(s: &str) -> bool {
-    s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    s.bytes()
+        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
 pub(crate) fn b256_name(x: &B256) -> String {
@@ -65,7 +75,12 @@ pub(crate) fn parse_version_name(s: &str) -> Option<u32> {
 
 /// `<jobId>.<descriptorHash>.<prover>.json`
 pub(crate) fn pin_name(k: &BundleKey) -> String {
-    format!("{}.{}.{}.json", b256_name(&k.job_id), b256_name(&k.descriptor_hash), addr_name(&k.prover))
+    format!(
+        "{}.{}.{}.json",
+        b256_name(&k.job_id),
+        b256_name(&k.descriptor_hash),
+        addr_name(&k.prover)
+    )
 }
 
 pub(crate) fn parse_pin_name(s: &str) -> Option<BundleKey> {
@@ -75,7 +90,11 @@ pub(crate) fn parse_pin_name(s: &str) -> Option<BundleKey> {
     if it.next().is_some() {
         return None;
     }
-    Some(BundleKey { job_id: parse_b256_name(j)?, descriptor_hash: parse_b256_name(d)?, prover: parse_addr_name(p)? })
+    Some(BundleKey {
+        job_id: parse_b256_name(j)?,
+        descriptor_hash: parse_b256_name(d)?,
+        prover: parse_addr_name(p)?,
+    })
 }
 
 /// `<imageId>`
@@ -112,9 +131,18 @@ mod tests {
         }
         let upper = b256_name(&k.job_id).to_uppercase();
         assert_eq!(parse_b256_name(&upper), None);
-        assert_eq!(parse_b256_name(&format!("0x{}", &b256_name(&k.job_id)[2..])), None);
+        assert_eq!(
+            parse_b256_name(&format!("0x{}", &b256_name(&k.job_id)[2..])),
+            None
+        );
         assert_eq!(parse_addr_name(&b256_name(&k.job_id)), None);
         assert_eq!(parse_pin_name("x.json"), None);
-        assert_eq!(parse_pin_name(&format!("{}.extra.json", pin_name(&k).trim_end_matches(".json"))), None);
+        assert_eq!(
+            parse_pin_name(&format!(
+                "{}.extra.json",
+                pin_name(&k).trim_end_matches(".json")
+            )),
+            None
+        );
     }
 }

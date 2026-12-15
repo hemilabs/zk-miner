@@ -14,7 +14,9 @@ use alloy_primitives::keccak256;
 use common::*;
 use sha2::{Digest, Sha256};
 use zkminer_witness::context::{build_context, encode_context, DescriptorFields};
-use zkminer_witness::envelope::{encode_evm_rpc_config, Capability, Limits, CLASS_EVM_RPC_V1, METHOD_SET_STATE_READ};
+use zkminer_witness::envelope::{
+    encode_evm_rpc_config, Capability, Limits, CLASS_EVM_RPC_V1, METHOD_SET_STATE_READ,
+};
 use zkminer_witness::ipc::{exit, FetchStatus};
 use zkminer_witness::WitnessJobV1;
 use zkminer_witness_builder::cost::{
@@ -30,7 +32,10 @@ fn builders() -> &'static [(&'static str, Vec<u8>); 2] {
             &Path::new(env!("CARGO_TARGET_TMPDIR")).join("sdk-target-realistic"),
         );
         let read = |n: &str| std::fs::read(out.join(n)).unwrap();
-        [("receipts-proof", read("receipts_proof.wasm")), ("storage-proof", read("storage_proof.wasm"))]
+        [
+            ("receipts-proof", read("receipts_proof.wasm")),
+            ("storage-proof", read("storage_proof.wasm")),
+        ]
     })
 }
 
@@ -42,18 +47,42 @@ fn wasm(name: &str) -> &'static [u8] {
 fn realistic_builders_pass_with_tenfold_headroom() {
     for (name, wasm) in builders() {
         assert!(wasm.len() >= 300_000, "{name}: {} bytes", wasm.len());
-        let c = prepass(wasm, 64 << 20).unwrap_or_else(|e| panic!("{name}: {e}")).cost;
-        eprintln!("{name}: {} bytes, estimate {} µs, {c:?}", wasm.len(), c.estimate_ns() / 1_000);
-        assert!(c.estimate_ns() * 10 <= COMPILE_BUDGET_NS, "{name}: estimate {} ns", c.estimate_ns());
-        assert!(c.max_depth * 10 <= MAX_CONTROL_DEPTH, "{name}: depth {}", c.max_depth);
-        assert!(c.max_type_arity as usize * 10 <= MAX_TYPE_ARITY, "{name}: arity {}", c.max_type_arity);
-        assert!(c.max_function_branch_locals * 10 <= MAX_FUNCTION_BRANCH_LOCALS, "{name}: {c:?}");
+        let c = prepass(wasm, 64 << 20)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .cost;
+        eprintln!(
+            "{name}: {} bytes, estimate {} µs, {c:?}",
+            wasm.len(),
+            c.estimate_ns() / 1_000
+        );
+        assert!(
+            c.estimate_ns() * 10 <= COMPILE_BUDGET_NS,
+            "{name}: estimate {} ns",
+            c.estimate_ns()
+        );
+        assert!(
+            c.max_depth * 10 <= MAX_CONTROL_DEPTH,
+            "{name}: depth {}",
+            c.max_depth
+        );
+        assert!(
+            c.max_type_arity as usize * 10 <= MAX_TYPE_ARITY,
+            "{name}: arity {}",
+            c.max_type_arity
+        );
+        assert!(
+            c.max_function_branch_locals * 10 <= MAX_FUNCTION_BRANCH_LOCALS,
+            "{name}: {c:?}"
+        );
         assert!(c.types * 10 <= MAX_TYPES, "{name}: {} types", c.types);
     }
 }
 
 fn evm_rpc() -> Capability {
-    Capability { class: CLASS_EVM_RPC_V1, config: encode_evm_rpc_config(1, true, METHOD_SET_STATE_READ, 300).into() }
+    Capability {
+        class: CLASS_EVM_RPC_V1,
+        config: encode_evm_rpc_config(1, true, METHOD_SET_STATE_READ, 300).into(),
+    }
 }
 
 fn context(params: Vec<u8>) -> Vec<u8> {
@@ -96,7 +125,10 @@ fn roomy() -> RunnerConfig {
 }
 
 fn rpc(result: &str) -> Reply {
-    Reply::Result(FetchStatus::Ok, format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#).into_bytes())
+    Reply::Result(
+        FetchStatus::Ok,
+        format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#).into_bytes(),
+    )
 }
 
 fn h(byte: u8) -> String {
@@ -140,8 +172,10 @@ fn receipts_proof_runs_end_to_end() {
         b = addr(0xbb),
         c = addr(0xcc),
     );
-    let (topic_a, topic_b) =
-        (format!("0x{}{}", "00".repeat(12), "aa".repeat(20)), format!("0x{}{}", "00".repeat(12), "bb".repeat(20)));
+    let (topic_a, topic_b) = (
+        format!("0x{}{}", "00".repeat(12), "aa".repeat(20)),
+        format!("0x{}{}", "00".repeat(12), "bb".repeat(20)),
+    );
     let value = format!("{}64", "00".repeat(31));
     let receipts = format!(
         r#"[{{"transactionHash":"{t0}","transactionIndex":"0x0","blockHash":"{block_hash}","blockNumber":"0x10",
@@ -167,15 +201,25 @@ fn receipts_proof_runs_end_to_end() {
     let mut params = vec![0u8];
     params.extend_from_slice(&0x10u64.to_be_bytes());
     params.extend_from_slice(&[0, 0, 0, 1]);
-    let o = run_full(wasm("receipts-proof"), &context(params), roomy(), vec![rpc(&block), rpc(&receipts)]);
+    let o = run_full(
+        wasm("receipts-proof"),
+        &context(params),
+        roomy(),
+        vec![rpc(&block), rpc(&receipts)],
+    );
     let log = String::from_utf8_lossy(&o.log);
     assert_eq!(o.code(), exit::OK, "{log}");
     assert_eq!(o.requests.len(), 2);
+    assert!(String::from_utf8_lossy(&o.requests[0].1)
+        .contains(r#""method":"eth_getBlockByNumber","params":["0x10",true]"#));
     assert!(
-        String::from_utf8_lossy(&o.requests[0].1).contains(r#""method":"eth_getBlockByNumber","params":["0x10",true]"#)
+        log.contains("block 16: 1 legacy, 0 access-list, 1 dynamic-fee"),
+        "{log}"
     );
-    assert!(log.contains("block 16: 1 legacy, 0 access-list, 1 dynamic-fee"), "{log}");
-    assert!(log.contains("1 logs, 1 contracts with token or DEX events, 0 unrecognized"), "{log}");
+    assert!(
+        log.contains("1 logs, 1 contracts with token or DEX events, 0 unrecognized"),
+        "{log}"
+    );
     // W: rlp(header), the block hash, the receipts root, the checks, then two proven receipts.
     let w = &o.w;
     let header_len = u32::from_be_bytes(w[..4].try_into().unwrap()) as usize;
@@ -279,12 +323,21 @@ fn storage_proof_verifies_real_proofs_end_to_end() {
     let header_len = u32::from_be_bytes(w[..4].try_into().unwrap()) as usize;
     assert_eq!(&w[4 + header_len..4 + header_len + 20], &address);
     let at = 4 + header_len + 20;
-    assert_eq!(&w[at + 4..at + 4 + account.len()], &account[..], "rlp(account)");
+    assert_eq!(
+        &w[at + 4..at + 4 + account.len()],
+        &account[..],
+        "rlp(account)"
+    );
     let (body, digest) = w.split_at(w.len() - 32);
     assert_eq!(digest, &Sha256::digest(body)[..]);
 
     // The same proof for another balance does not verify against the state root.
-    let o = run_full(wasm("storage-proof"), &context(params), roomy(), vec![rpc(&block), rpc(&proof("0x1"))]);
+    let o = run_full(
+        wasm("storage-proof"),
+        &context(params),
+        roomy(),
+        vec![rpc(&block), rpc(&proof("0x1"))],
+    );
     assert_eq!(o.code(), exit::NONZERO_RETURN);
     assert!(String::from_utf8_lossy(&o.log).contains("the account proof does not verify"));
 }

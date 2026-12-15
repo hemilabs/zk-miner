@@ -39,8 +39,8 @@ use zkminer_chain::binding::full_hash;
 use zkminer_chain::descriptor::compute_descriptor_hash;
 use zkminer_contracts::bindings::JobDescriptor;
 use zkminer_witness::envelope::{
-    encode_envelope, encode_evm_rpc_config, Capability, HostMaxima, Limits, WitnessJobV1, CLASS_EVM_RPC_V1,
-    METHOD_SET_STATE_READ,
+    encode_envelope, encode_evm_rpc_config, Capability, HostMaxima, Limits, WitnessJobV1,
+    CLASS_EVM_RPC_V1, METHOD_SET_STATE_READ,
 };
 use zkminer_witness::manifest::{chunk_runtime_code, creation_code, manifest_runtime_code, sha256};
 use zkminer_witness::verdict::SkipReason;
@@ -87,7 +87,12 @@ fn delegated(test: &str) -> Option<PathBuf> {
 fn serial<F: Future>(f: impl FnOnce() -> F) -> F::Output {
     static LOCK: Mutex<()> = Mutex::new(());
     let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(f())
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(f())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -95,7 +100,15 @@ fn serial<F: Future>(f: impl FnOnce() -> F) -> F::Output {
 
 /// The workspace target dir this test binary lives in (`<target>/debug/deps/<test>`).
 fn target_dir() -> PathBuf {
-    std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().parent().unwrap().to_path_buf()
+    std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
 }
 
 struct Bins {
@@ -114,32 +127,60 @@ fn cargo_build(args: &[&str]) {
         .arg(target_dir())
         .output()
         .expect("cargo runs");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// The runner, the broker and the risc0 CPU worker (one cargo at a time).
 fn bins() -> &'static Bins {
     static BINS: OnceLock<Bins> = OnceLock::new();
     BINS.get_or_init(|| {
-        cargo_build(&["-p", "zkminer-witness-builder", "-p", "zkminer-witness-broker", "--bins"]);
+        cargo_build(&[
+            "-p",
+            "zkminer-witness-builder",
+            "-p",
+            "zkminer-witness-broker",
+            "--bins",
+        ]);
         let debug = target_dir().join("debug");
         let worker = match std::env::var_os("ZKMINER_TEST_RISC0_CPU_WORKER") {
             Some(p) => PathBuf::from(p),
             None => {
-                cargo_build(&["-p", "zkminer-prove-risc0", "--features", "cpu", "--bin", "zkminer-prove-risc0-cpu"]);
+                cargo_build(&[
+                    "-p",
+                    "zkminer-prove-risc0",
+                    "--features",
+                    "cpu",
+                    "--bin",
+                    "zkminer-prove-risc0-cpu",
+                ]);
                 debug.join("zkminer-prove-risc0-cpu")
             }
         };
-        Bins { runner: debug.join("zkminer-witness-builder"), broker: debug.join("zkminer-witness-broker"), worker }
+        Bins {
+            runner: debug.join("zkminer-witness-builder"),
+            broker: debug.join("zkminer-witness-broker"),
+            worker,
+        }
     })
 }
 
 fn sdk_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk").canonicalize().unwrap()
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../sdk")
+        .canonicalize()
+        .unwrap()
 }
 
 fn sdk_tool(tool: &str) -> std::ffi::OsString {
-    let out = Command::new("rustup").args(["which", tool]).current_dir(sdk_dir()).env_remove("RUSTUP_TOOLCHAIN").output();
+    let out = Command::new("rustup")
+        .args(["which", tool])
+        .current_dir(sdk_dir())
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .output();
     match out {
         Ok(o) if o.status.success() => String::from_utf8(o.stdout).unwrap().trim().into(),
         _ => tool.into(),
@@ -153,14 +194,33 @@ fn params_echo_wasm() -> &'static [u8] {
         let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sdk-target-pipeline-e2e");
         let mut cmd = Command::new(sdk_tool("cargo"));
         cmd.current_dir(sdk_dir())
-            .args(["build", "--locked", "--release", "--target", "wasm32-unknown-unknown", "-p", "params-echo", "--target-dir"])
+            .args([
+                "build",
+                "--locked",
+                "--release",
+                "--target",
+                "wasm32-unknown-unknown",
+                "-p",
+                "params-echo",
+                "--target-dir",
+            ])
             .arg(&target)
             .env("RUSTC", sdk_tool("rustc"));
-        for v in ["RUSTUP_TOOLCHAIN", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_TARGET_DIR"] {
+        for v in [
+            "RUSTUP_TOOLCHAIN",
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_BUILD_RUSTFLAGS",
+            "CARGO_TARGET_DIR",
+        ] {
             cmd.env_remove(v);
         }
         let out = cmd.output().expect("cargo runs");
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         std::fs::read(target.join("wasm32-unknown-unknown/release/params_echo.wasm")).unwrap()
     })
 }
@@ -171,9 +231,21 @@ fn fibonacci() -> &'static (Vec<u8>, B256) {
     GUEST.get_or_init(|| {
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let path = dir.path().join("fibonacci.elf");
-        let out = Command::new(&bins().worker).args(["--export-guest", "fibonacci"]).arg(&path).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        let id: B256 = String::from_utf8(out.stdout).unwrap().trim().parse().unwrap();
+        let out = Command::new(&bins().worker)
+            .args(["--export-guest", "fibonacci"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let id: B256 = String::from_utf8(out.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         (std::fs::read(&path).unwrap(), id)
     })
 }
@@ -188,7 +260,10 @@ fn fib(n: u32) -> u64 {
 
 /// A builder that traps at once.
 fn trap_wasm() -> Vec<u8> {
-    wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "run") (result i32) unreachable))"#).unwrap()
+    wat::parse_str(
+        r#"(module (memory (export "memory") 1) (func (export "run") (result i32) unreachable))"#,
+    )
+    .unwrap()
 }
 
 /// A builder that spins until its fuel or wall clock runs out.
@@ -215,7 +290,11 @@ impl Drop for Anvil {
 }
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 impl Anvil {
@@ -229,7 +308,11 @@ impl Anvil {
                 .stderr(Stdio::null())
                 .spawn()
                 .expect("anvil on PATH");
-            let mut a = Anvil { child, url: format!("http://127.0.0.1:{port}"), http: reqwest::Client::new() };
+            let mut a = Anvil {
+                child,
+                url: format!("http://127.0.0.1:{port}"),
+                http: reqwest::Client::new(),
+            };
             for _ in 0..100 {
                 if a.try_rpc("eth_chainId", json!([])).await.is_some() {
                     return a;
@@ -268,18 +351,25 @@ impl Anvil {
     }
 
     async fn mine(&self, blocks: u64) {
-        self.rpc("anvil_mine", json!([format!("{blocks:#x}")])).await;
+        self.rpc("anvil_mine", json!([format!("{blocks:#x}")]))
+            .await;
     }
 
     /// Deploys `runtime` verbatim with `creation_code`, from the dev account.
     async fn deploy(&self, runtime: &[u8]) -> Address {
         let data = format!("0x{}", hex::encode(creation_code(runtime)));
-        let tx = self.rpc("eth_sendTransaction", json!([{"from": DEV, "data": data}])).await;
+        let tx = self
+            .rpc("eth_sendTransaction", json!([{"from": DEV, "data": data}]))
+            .await;
         for _ in 0..100 {
             let receipt = self.rpc("eth_getTransactionReceipt", json!([tx])).await;
             if !receipt.is_null() {
                 assert_eq!(receipt["status"], "0x1", "deployment succeeded");
-                return receipt["contractAddress"].as_str().unwrap().parse().unwrap();
+                return receipt["contractAddress"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -293,8 +383,17 @@ impl Anvil {
         for c in bytes.chunks(chunk) {
             chunks.push(self.deploy(&chunk_runtime_code(c)).await);
         }
-        let manifest = self.deploy(&manifest_runtime_code(bytes.len() as u64, &sha256(bytes), &chunks)).await;
-        format!("hemi-code://{ANVIL_CHAIN}/0x{}", hex::encode(manifest.as_slice()))
+        let manifest = self
+            .deploy(&manifest_runtime_code(
+                bytes.len() as u64,
+                &sha256(bytes),
+                &chunks,
+            ))
+            .await;
+        format!(
+            "hemi-code://{ANVIL_CHAIN}/0x{}",
+            hex::encode(manifest.as_slice())
+        )
     }
 }
 
@@ -309,13 +408,22 @@ struct Hooks {
 
 impl Hooks {
     fn new() -> Self {
-        Self { token: AbortToken::new(), claimable_calls: AtomicU32::new(0), charges: Mutex::default() }
+        Self {
+            token: AbortToken::new(),
+            claimable_calls: AtomicU32::new(0),
+            charges: Mutex::default(),
+        }
     }
     fn claimable_calls(&self) -> u32 {
         self.claimable_calls.load(Ordering::SeqCst)
     }
     fn charges(&self) -> Vec<(u64, u32)> {
-        self.charges.lock().unwrap().iter().map(|c| (c.length, c.chunks)).collect()
+        self.charges
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| (c.length, c.chunks))
+            .collect()
     }
 }
 
@@ -394,21 +502,38 @@ impl Env {
         .unwrap();
         let spawner = Spawner::new().unwrap();
         // anvil is on 127.0.0.1: developer mode, as a miner with `[dev] private_network` runs it.
-        let broker =
-            BrokerProcess::start(&spawner, &bins.broker, &config, &root, 512 << 20, &dev_miner())
-                .unwrap();
+        let broker = BrokerProcess::start(
+            &spawner,
+            &bins.broker,
+            &config,
+            &root,
+            512 << 20,
+            &dev_miner(),
+        )
+        .unwrap();
 
         let (router, prover) = (Address::repeat_byte(0x0a), Address::repeat_byte(0x9e));
         let store_dir = dir.path().join("store");
         std::fs::create_dir(&store_dir).unwrap();
         let id = Store::init(
             &store_dir,
-            &StoreIdentityInit { chain_id: ANVIL_CHAIN, router, prover, require_dedicated_mount: false, allow_any_filesystem: false },
+            &StoreIdentityInit {
+                chain_id: ANVIL_CHAIN,
+                router,
+                prover,
+                require_dedicated_mount: false,
+                allow_any_filesystem: false,
+            },
         )
         .unwrap();
         let store = Store::open(
             &store_dir,
-            &ExpectedIdentity { chain_id: ANVIL_CHAIN, router, prover, store_uuid: id.store_uuid },
+            &ExpectedIdentity {
+                chain_id: ANVIL_CHAIN,
+                router,
+                prover,
+                store_uuid: id.store_uuid,
+            },
             StoreOptions {
                 quota_bytes: 1 << 30,
                 quota_inodes: 100_000,
@@ -425,10 +550,13 @@ impl Env {
         anvil.mine(40).await;
 
         let known = elf.clone();
-        let image_id_fn: ImageIdFn = Arc::new(move |b: &[u8]| (b == known.as_slice()).then_some(image_id));
+        let image_id_fn: ImageIdFn =
+            Arc::new(move |b: &[u8]| (b == known.as_slice()).then_some(image_id));
         // The execute worker's build, from its handshake before any guest ran in it, as the runtime
         // asks when serving starts.
-        let execute_build = execute_worker_build(&bins.worker, &root, Duration::from_secs(60)).await.unwrap();
+        let execute_build = execute_worker_build(&bins.worker, &root, Duration::from_secs(60))
+            .await
+            .unwrap();
         let ctx = HostContext {
             spawner,
             broker: broker.client.clone(),
@@ -480,7 +608,10 @@ struct Spec {
 }
 
 fn anvil_source(chain_id: u64) -> Capability {
-    Capability { class: CLASS_EVM_RPC_V1, config: encode_evm_rpc_config(chain_id, true, METHOD_SET_STATE_READ, 0).into() }
+    Capability {
+        class: CLASS_EVM_RPC_V1,
+        config: encode_evm_rpc_config(chain_id, true, METHOD_SET_STATE_READ, 0).into(),
+    }
 }
 
 fn limits() -> Limits {
@@ -516,7 +647,11 @@ impl Env {
             params: n.to_le_bytes().to_vec(),
             sources: vec![anvil_source(ANVIL_CHAIN)],
             limits: limits(),
-            expected: full_hash(risc_zero_groth16_v1_id(), self.image_id(), &fib(n).to_le_bytes()),
+            expected: full_hash(
+                risc_zero_groth16_v1_id(),
+                self.image_id(),
+                &fib(n).to_le_bytes(),
+            ),
             fields: B256::ZERO,
         }
     }
@@ -567,7 +702,9 @@ impl Env {
     /// Asserts nothing was published for `d`, and that the store holds no bundle at all.
     fn assert_no_bundle(&self, s: &Spec, d: &JobDescriptor) {
         assert!(matches!(
-            self.ctx.store.latest(s.job_id, compute_descriptor_hash(d), self.prover),
+            self.ctx
+                .store
+                .latest(s.job_id, compute_descriptor_hash(d), self.prover),
             Err(StoreError::Missing { .. })
         ));
         assert!(self.ctx.store.scan().unwrap().bundles.is_empty());
@@ -587,7 +724,11 @@ impl Env {
 
 fn verdict(r: &Result<Simulated, Skip>) -> (SkipReason, Step, String) {
     match r {
-        Err(Skip::Verdict { reason, step, detail }) => (*reason, *step, detail.clone()),
+        Err(Skip::Verdict {
+            reason,
+            step,
+            detail,
+        }) => (*reason, *step, detail.clone()),
         Err(e) => panic!("expected a verdict, got {e}"),
         Ok(s) => panic!("expected a skip, got a bundle {:?}", s.bundle),
     }
@@ -599,47 +740,90 @@ fn verdict(r: &Result<Simulated, Skip>) -> (SkipReason, Step, String) {
 #[test]
 fn a_full_binding_job_publishes_a_bundle_the_store_reads_back_verified() {
     serial(|| async {
-        let Some(env) = Env::start("full").await else { return };
+        let Some(env) = Env::start("full").await else {
+            return;
+        };
         let spec = env.full(1000);
         let hooks = Hooks::new();
         let (d, r) = env.run(&spec, &hooks).await;
         let sim = r.unwrap_or_else(|e| panic!("{e}"));
         let journal = fib(1000).to_le_bytes();
         assert_eq!(sim.journal, journal);
-        assert_eq!(sim.per_po2.iter().map(|p| p.po2).collect::<Vec<_>>(), vec![16, 18]);
-        assert!(sim.per_po2.iter().all(|p| p.cycles > 0 && p.segment_bytes > 0));
+        assert_eq!(
+            sim.per_po2.iter().map(|p| p.po2).collect::<Vec<_>>(),
+            vec![16, 18]
+        );
+        assert!(sim
+            .per_po2
+            .iter()
+            .all(|p| p.cycles > 0 && p.segment_bytes > 0));
         assert_eq!((sim.w_len, sim.prefix), (4, false));
         assert_eq!(hooks.claimable_calls(), 1);
-        assert_eq!(hooks.charges().len(), 1, "charged once, before the chunks were read");
-        assert!(matches!(sim.builder.artifact_origin, ArtifactOrigin::HemiCode { .. }));
+        assert_eq!(
+            hooks.charges().len(),
+            1,
+            "charged once, before the chunks were read"
+        );
+        assert!(matches!(
+            sim.builder.artifact_origin,
+            ArtifactOrigin::HemiCode { .. }
+        ));
         assert!(!sim.builder.artifact_cached);
 
         // The store reads it back verified: record, W, ELF.
         let image_id_fn = env.ctx.image_id_fn.clone();
-        let b = env.ctx.store.verify(&sim.bundle, &descriptor_hash_of_abi, &*image_id_fn).unwrap();
+        let b = env
+            .ctx
+            .store
+            .verify(&sim.bundle, &descriptor_hash_of_abi, &*image_id_fn)
+            .unwrap();
         assert_eq!(b, sim.record);
         let mut w = Vec::new();
-        std::io::Read::read_to_end(&mut env.ctx.store.open_w(&sim.bundle).unwrap(), &mut w).unwrap();
+        std::io::Read::read_to_end(&mut env.ctx.store.open_w(&sim.bundle).unwrap(), &mut w)
+            .unwrap();
         assert_eq!(w, 1000u32.to_le_bytes());
-        assert_eq!(b.input_sha256, B256::from(<[u8; 32]>::from(Sha256::digest(&w))));
+        assert_eq!(
+            b.input_sha256,
+            B256::from(<[u8; 32]>::from(Sha256::digest(&w)))
+        );
         assert_eq!(b.w_sha256, b.input_sha256);
         assert_eq!(b.job_id, spec.job_id);
         assert_eq!(b.descriptor_hash, compute_descriptor_hash(&d));
-        assert_eq!(descriptor_hash_of_abi(&hex::decode(&b.descriptor_hex).unwrap()), Some(b.descriptor_hash));
-        assert_eq!((b.prover, b.caller, b.builder_id), (env.prover, Address::repeat_byte(0xca), env.echo_id));
-        assert_eq!((b.image_id, b.keccak_po2, b.submit_tx_hash), (env.image_id(), 17, B256::repeat_byte(0x7c)));
+        assert_eq!(
+            descriptor_hash_of_abi(&hex::decode(&b.descriptor_hex).unwrap()),
+            Some(b.descriptor_hash)
+        );
+        assert_eq!(
+            (b.prover, b.caller, b.builder_id),
+            (env.prover, Address::repeat_byte(0xca), env.echo_id)
+        );
+        assert_eq!(
+            (b.image_id, b.keccak_po2, b.submit_tx_hash),
+            (env.image_id(), 17, B256::repeat_byte(0x7c))
+        );
         assert_eq!(b.sys_rand_rule, sys_rand_rule());
         // The prove workers' builds and the execute worker's own, as its handshake named it (and its
         // response agreed).
-        assert!(sim.execute_build.starts_with("risc0/risc0-zkvm "), "{}", sim.execute_build);
+        assert!(
+            sim.execute_build.starts_with("risc0/risc0-zkvm "),
+            "{}",
+            sim.execute_build
+        );
         assert_eq!(sim.execute_build, env.ctx.execute_build);
         let mut want = vec!["test-worker-build".to_string(), sim.execute_build.clone()];
         want.sort();
         assert_eq!(b.worker_builds, want);
         assert!(b.execute_ms_per_po2.is_some());
-        assert_eq!(b.elf_sha256, Some(B256::from(<[u8; 32]>::from(Sha256::digest(&fibonacci().0)))));
+        assert_eq!(
+            b.elf_sha256,
+            Some(B256::from(<[u8; 32]>::from(Sha256::digest(&fibonacci().0))))
+        );
         // The ELF reads back by its digest, with no image-id derivation.
-        let (_, elf_back) = env.ctx.store.verify_with_elf(&sim.bundle, &descriptor_hash_of_abi, &|_| None).unwrap();
+        let (_, elf_back) = env
+            .ctx
+            .store
+            .verify_with_elf(&sim.bundle, &descriptor_hash_of_abi, &|_| None)
+            .unwrap();
         assert_eq!(elf_back, fibonacci().0);
         assert!(b.created_at_block > 0);
         assert_eq!(b.version, sim.bundle.version);
@@ -648,7 +832,13 @@ fn a_full_binding_job_publishes_a_bundle_the_store_reads_back_verified() {
             assert_eq!(hex::decode(&p.journal_hex).unwrap(), journal);
             assert_eq!(p.exit, zkminer_witness::bundle::GuestExit::Halted(0));
         }
-        assert_eq!(env.ctx.store.open_elf(env.image_id(), &*image_id_fn).unwrap(), fibonacci().0);
+        assert_eq!(
+            env.ctx
+                .store
+                .open_elf(env.image_id(), &*image_id_fn)
+                .unwrap(),
+            fibonacci().0
+        );
 
         // Simulating the job again: the artifact is served from the broker's cache (no new charge)
         // and the result is a new version.
@@ -658,7 +848,11 @@ fn a_full_binding_job_publishes_a_bundle_the_store_reads_back_verified() {
         assert_eq!(hooks.charges().len(), 1);
         assert!(again.bundle.version > sim.bundle.version);
         assert_eq!(again.journal, journal);
-        assert!(env.leftover_sandboxes().is_empty(), "{:?}", env.leftover_sandboxes());
+        assert!(
+            env.leftover_sandboxes().is_empty(),
+            "{:?}",
+            env.leftover_sandboxes()
+        );
     })
 }
 
@@ -668,22 +862,34 @@ fn a_full_binding_job_publishes_a_bundle_the_store_reads_back_verified() {
 #[test]
 fn a_response_naming_another_build_than_the_handshake_publishes_nothing() {
     serial(|| async {
-        let Some(mut env) = Env::start("build").await else { return };
+        let Some(mut env) = Env::start("build").await else {
+            return;
+        };
         env.ctx.execute_build = "risc0/risc0-zkvm 0.0.0/0.0.0".into();
         let spec = env.full(1000);
         let (d, r) = env.run(&spec, &Hooks::new()).await;
         let (reason, step, detail) = verdict(&r);
-        assert_eq!((reason, step), (SkipReason::HostInternal, Step::Execute), "{detail}");
+        assert_eq!(
+            (reason, step),
+            (SkipReason::HostInternal, Step::Execute),
+            "{detail}"
+        );
         assert!(detail.contains("handshake"), "{detail}");
         env.assert_no_bundle(&spec, &d);
-        assert!(env.leftover_sandboxes().is_empty(), "{:?}", env.leftover_sandboxes());
+        assert!(
+            env.leftover_sandboxes().is_empty(),
+            "{:?}",
+            env.leftover_sandboxes()
+        );
     })
 }
 
 #[test]
 fn a_fields_binding_job_succeeds() {
     serial(|| async {
-        let Some(env) = Env::start("fields").await else { return };
+        let Some(env) = Env::start("fields").await else {
+            return;
+        };
         let mut spec = env.full(77);
         // One range: the journal's 8 bytes.
         spec.fields = slots(&[8]);
@@ -697,12 +903,22 @@ fn a_fields_binding_job_succeeds() {
 #[test]
 fn a_wrong_expected_journal_hash_is_a_binding_mismatch_and_publishes_nothing() {
     serial(|| async {
-        let Some(env) = Env::start("wrong-hash").await else { return };
+        let Some(env) = Env::start("wrong-hash").await else {
+            return;
+        };
         let mut spec = env.full(1000);
-        spec.expected = full_hash(risc_zero_groth16_v1_id(), env.image_id(), &fib(1001).to_le_bytes());
+        spec.expected = full_hash(
+            risc_zero_groth16_v1_id(),
+            env.image_id(),
+            &fib(1001).to_le_bytes(),
+        );
         let (d, r) = env.run(&spec, &Hooks::new()).await;
         let (reason, step, detail) = verdict(&r);
-        assert_eq!((reason, step), (SkipReason::BindingMismatch, Step::Binding), "{detail}");
+        assert_eq!(
+            (reason, step),
+            (SkipReason::BindingMismatch, Step::Binding),
+            "{detail}"
+        );
         env.assert_no_bundle(&spec, &d);
         assert!(env.leftover_sandboxes().is_empty());
     })
@@ -711,7 +927,9 @@ fn a_wrong_expected_journal_hash_is_a_binding_mismatch_and_publishes_nothing() {
 #[test]
 fn a_prefix_job_whose_guest_does_not_commit_the_prefix_is_a_binding_mismatch() {
     serial(|| async {
-        let Some(env) = Env::start("prefix").await else { return };
+        let Some(env) = Env::start("prefix").await else {
+            return;
+        };
         let mut spec = env.full(1000);
         // The guest reads its u32 from the start of its input, which is now the prefix's jobId:
         // make that 12, so it computes fib(12) and commits it without the prefix.
@@ -722,7 +940,11 @@ fn a_prefix_job_whose_guest_does_not_commit_the_prefix_is_a_binding_mismatch() {
         spec.expected = keccak256(fib(12).to_le_bytes());
         let (d, r) = env.run(&spec, &Hooks::new()).await;
         let (reason, step, detail) = verdict(&r);
-        assert_eq!((reason, step), (SkipReason::BindingMismatch, Step::Binding), "{detail}");
+        assert_eq!(
+            (reason, step),
+            (SkipReason::BindingMismatch, Step::Binding),
+            "{detail}"
+        );
         assert!(detail.contains("JournalPrefixMismatch"), "{detail}");
         env.assert_no_bundle(&spec, &d);
     })
@@ -731,7 +953,9 @@ fn a_prefix_job_whose_guest_does_not_commit_the_prefix_is_a_binding_mismatch() {
 #[test]
 fn a_builder_that_traps_is_skipped_with_no_bundle() {
     serial(|| async {
-        let Some(env) = Env::start("trap").await else { return };
+        let Some(env) = Env::start("trap").await else {
+            return;
+        };
         let wasm = trap_wasm();
         let uri = env.anvil.publish(&wasm, 24_575).await;
         env.anvil.mine(40).await;
@@ -740,7 +964,11 @@ fn a_builder_that_traps_is_skipped_with_no_bundle() {
         spec.uris = vec![uri];
         let (d, r) = env.run(&spec, &Hooks::new()).await;
         let (reason, step, detail) = verdict(&r);
-        assert_eq!((reason, step), (SkipReason::BuilderTrap, Step::Builder), "{detail}");
+        assert_eq!(
+            (reason, step),
+            (SkipReason::BuilderTrap, Step::Builder),
+            "{detail}"
+        );
         env.assert_no_bundle(&spec, &d);
         assert!(env.leftover_sandboxes().is_empty());
     })
@@ -749,15 +977,25 @@ fn a_builder_that_traps_is_skipped_with_no_bundle() {
 #[test]
 fn an_unprovisioned_capability_is_skipped_before_any_builder_runs() {
     serial(|| async {
-        let Some(env) = Env::start("unprovisioned").await else { return };
+        let Some(env) = Env::start("unprovisioned").await else {
+            return;
+        };
         let mut spec = env.full(1000);
         // The broker serves evm-rpc/v1 for chain 31337 only.
         spec.sources = vec![anvil_source(1)];
         let hooks = Hooks::new();
         let (d, r) = env.run(&spec, &hooks).await;
         let (reason, step, detail) = verdict(&r);
-        assert_eq!((reason, step), (SkipReason::CapabilityNotProvisioned, Step::StaticGates), "{detail}");
-        assert_eq!(hooks.claimable_calls(), 0, "the chain gates were not reached");
+        assert_eq!(
+            (reason, step),
+            (SkipReason::CapabilityNotProvisioned, Step::StaticGates),
+            "{detail}"
+        );
+        assert_eq!(
+            hooks.claimable_calls(),
+            0,
+            "the chain gates were not reached"
+        );
         assert!(hooks.charges().is_empty(), "no artifact was read");
         env.assert_no_bundle(&spec, &d);
     })
@@ -766,7 +1004,9 @@ fn an_unprovisioned_capability_is_skipped_before_any_builder_runs() {
 #[test]
 fn limits_above_the_host_maxima_are_skipped() {
     serial(|| async {
-        let Some(env) = Env::start("limits").await else { return };
+        let Some(env) = Env::start("limits").await else {
+            return;
+        };
         let mut spec = env.full(1000);
         spec.limits.maxWitnessBytes = host_maxima().max_witness_bytes + 1;
         let hooks = Hooks::new();
@@ -784,15 +1024,24 @@ fn limits_above_the_host_maxima_are_skipped() {
 #[test]
 fn an_artifact_for_another_builder_id_is_all_sources_bad() {
     serial(|| async {
-        let Some(env) = Env::start("id-mismatch").await else { return };
+        let Some(env) = Env::start("id-mismatch").await else {
+            return;
+        };
         let mut spec = env.full(1000);
         // The locator names params-echo's manifest; the job claims another artifact.
         spec.builder_id = B256::from(sha256(b"some other builder"));
         let hooks = Hooks::new();
         let (d, r) = env.run(&spec, &hooks).await;
         let (reason, step, detail) = verdict(&r);
-        assert_eq!((reason, step), (SkipReason::ArtifactAllSourcesBad, Step::Artifact), "{detail}");
-        assert!(hooks.charges().is_empty(), "refused at the manifest, before any chunk read");
+        assert_eq!(
+            (reason, step),
+            (SkipReason::ArtifactAllSourcesBad, Step::Artifact),
+            "{detail}"
+        );
+        assert!(
+            hooks.charges().is_empty(),
+            "refused at the manifest, before any chunk read"
+        );
         env.assert_no_bundle(&spec, &d);
     })
 }
@@ -800,12 +1049,18 @@ fn an_artifact_for_another_builder_id_is_all_sources_bad() {
 #[test]
 fn max_guest_cycles_below_the_execution_is_guest_cycles_above_limit() {
     serial(|| async {
-        let Some(env) = Env::start("cycles").await else { return };
+        let Some(env) = Env::start("cycles").await else {
+            return;
+        };
         let mut spec = env.full(1000);
         spec.limits.maxGuestCycles = 1_000;
         let (d, r) = env.run(&spec, &Hooks::new()).await;
         let (reason, step, detail) = verdict(&r);
-        assert_eq!((reason, step), (SkipReason::GuestCyclesAboveLimit, Step::Execute), "{detail}");
+        assert_eq!(
+            (reason, step),
+            (SkipReason::GuestCyclesAboveLimit, Step::Execute),
+            "{detail}"
+        );
         env.assert_no_bundle(&spec, &d);
         assert!(env.leftover_sandboxes().is_empty());
     })
@@ -814,7 +1069,9 @@ fn max_guest_cycles_below_the_execution_is_guest_cycles_above_limit() {
 #[test]
 fn an_abort_mid_builder_kills_the_runner() {
     serial(|| async {
-        let Some(env) = Env::start("abort").await else { return };
+        let Some(env) = Env::start("abort").await else {
+            return;
+        };
         let wasm = spin_wasm();
         let uri = env.anvil.publish(&wasm, 24_575).await;
         env.anvil.mine(40).await;
@@ -847,10 +1104,24 @@ fn an_abort_mid_builder_kills_the_runner() {
         let (d, r) = env.run(&spec, &hooks).await;
         let returned = Instant::now();
         watcher.await.unwrap();
-        assert_eq!(r.as_ref().err(), Some(&Skip::Aborted { reason: AbortReason::JobClaimed, step: Step::Builder }));
+        assert_eq!(
+            r.as_ref().err(),
+            Some(&Skip::Aborted {
+                reason: AbortReason::JobClaimed,
+                step: Step::Builder
+            })
+        );
         let fired = fired.lock().unwrap().expect("the watcher fired");
-        assert!(returned - fired < Duration::from_secs(5), "returned {:?} after the abort", returned - fired);
-        assert!(env.leftover_sandboxes().is_empty(), "{:?}", env.leftover_sandboxes());
+        assert!(
+            returned - fired < Duration::from_secs(5),
+            "returned {:?} after the abort",
+            returned - fired
+        );
+        assert!(
+            env.leftover_sandboxes().is_empty(),
+            "{:?}",
+            env.leftover_sandboxes()
+        );
         env.assert_no_bundle(&spec, &d);
         // An aborted attempt never consults the chain gates again, and a new token works afresh.
         assert_eq!(hooks.claimable_calls(), 1);

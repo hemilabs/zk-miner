@@ -17,7 +17,9 @@
 #![cfg(windows)]
 
 use std::io;
-use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::{
+    AsRawHandle, BorrowedHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle,
+};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -26,16 +28,19 @@ use std::task::{ready, Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::windows::named_pipe::NamedPipeClient;
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    GetLastError, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ,
+    GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
-use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+use windows_sys::Win32::Security::Cryptography::{
+    BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetFileType, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_TYPE_PIPE, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX,
+    CreateFileW, GetFileType, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_TYPE_PIPE,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::System::IO::OVERLAPPED;
@@ -47,9 +52,18 @@ pub const BUFFER_BYTES: u32 = 64 << 10;
 pub(crate) fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
     let mut b = [0u8; N];
     // SAFETY: BCryptGenRandom writes exactly N bytes into the buffer.
-    let st = unsafe { BCryptGenRandom(std::ptr::null_mut(), b.as_mut_ptr(), N as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    let st = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            b.as_mut_ptr(),
+            N as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
     if st != 0 {
-        return Err(io::Error::other(format!("BCryptGenRandom: NTSTATUS {st:#x}")));
+        return Err(io::Error::other(format!(
+            "BCryptGenRandom: NTSTATUS {st:#x}"
+        )));
     }
     Ok(b)
 }
@@ -65,8 +79,10 @@ pub fn pair() -> io::Result<(OwnedHandle, OwnedHandle)> {
     // The name only has to be impossible to guess, so that no other process creates it first;
     // FILE_FLAG_FIRST_PIPE_INSTANCE refuses it if one did.
     let nonce = u128::from_ne_bytes(random_bytes::<16>()?);
-    let name: Vec<u16> =
-        format!(r"\\.\pipe\zkminer-broker-{pid}-{n}-{nonce:032x}").encode_utf16().chain(Some(0)).collect();
+    let name: Vec<u16> = format!(r"\\.\pipe\zkminer-broker-{pid}-{n}-{nonce:032x}")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
     // Only SYSTEM and this user may open it, and nothing at Low (`PIPE_SDDL`).
     let security = zkminer_witness_winsandbox::pipe::PipeSecurity::new()?;
     // SAFETY: plain FFI; the name is NUL-terminated.
@@ -247,7 +263,9 @@ impl Pipe {
 /// client end, disconnected by the server (`ERROR_PIPE_NOT_CONNECTED`).
 fn eof_if_gone(r: io::Result<usize>) -> io::Result<usize> {
     match r {
-        Err(e) if matches!(e.raw_os_error(), Some(c) if c == ERROR_BROKEN_PIPE as i32 || c == ERROR_PIPE_NOT_CONNECTED as i32) => Ok(0),
+        Err(e) if matches!(e.raw_os_error(), Some(c) if c == ERROR_BROKEN_PIPE as i32 || c == ERROR_PIPE_NOT_CONNECTED as i32) => {
+            Ok(0)
+        }
         r => r,
     }
 }
@@ -263,13 +281,21 @@ impl AsHandleRef for OwnedHandle {
 }
 
 impl AsyncRead for Pipe {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         Pin::into_inner(self).poll_read_priv(cx, buf)
     }
 }
 
 impl AsyncWrite for Pipe {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         Pin::into_inner(self).poll_write_priv(cx, buf)
     }
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -298,13 +324,21 @@ impl OwnedReadHalf {
 }
 
 impl AsyncRead for OwnedReadHalf {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         self.0.poll_read_priv(cx, buf)
     }
 }
 
 impl AsyncWrite for OwnedWriteHalf {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         self.0.poll_write_priv(cx, buf)
     }
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -344,16 +378,27 @@ mod tests {
         drop(rd);
         drop(_wr);
         let mut one = [0u8; 1];
-        assert_eq!(a.recv(&mut one).await.unwrap(), 0, "end of file once the other end closed");
+        assert_eq!(
+            a.recv(&mut one).await.unwrap(),
+            0,
+            "end of file once the other end closed"
+        );
     }
 
     #[tokio::test]
     async fn disconnect_cuts_the_client_off() {
         let (server, client) = pair().unwrap();
-        let (server, client) = (Pipe::from_handle(server).unwrap(), Pipe::from_handle(client).unwrap());
+        let (server, client) = (
+            Pipe::from_handle(server).unwrap(),
+            Pipe::from_handle(client).unwrap(),
+        );
         assert!(server.disconnect());
         let mut one = [0u8; 1];
-        assert_eq!(client.recv(&mut one).await.unwrap(), 0, "a disconnected end reads end of file");
+        assert_eq!(
+            client.recv(&mut one).await.unwrap(),
+            0,
+            "a disconnected end reads end of file"
+        );
         assert!(client.send_all(b"x").await.is_err());
     }
 

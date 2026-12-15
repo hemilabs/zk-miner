@@ -735,7 +735,9 @@ impl JobRecord {
         fn uint(w: &alloy::primitives::B256, bits: usize, field: &str) -> Result<U256, String> {
             let v = U256::from_be_bytes(w.0);
             if bits < 256 && v >> bits != U256::ZERO {
-                return Err(format!("jobs(): {field} does not fit uint{bits} (layout drift?)"));
+                return Err(format!(
+                    "jobs(): {field} does not fit uint{bits} (layout drift?)"
+                ));
             }
             Ok(v)
         }
@@ -743,7 +745,9 @@ impl JobRecord {
             uint(w, 160, field)?;
             Ok(Address::from_slice(&w.0[12..]))
         }
-        let u = |i: usize, bits: usize| -> Result<U256, String> { uint(&w[i], bits, Self::LAYOUT[i].0) };
+        let u = |i: usize, bits: usize| -> Result<U256, String> {
+            uint(&w[i], bits, Self::LAYOUT[i].0)
+        };
         let to_u128 = |v: U256| -> u128 { v.to::<u128>() };
         let to_u64 = |v: U256| -> u64 { v.to::<u64>() };
         let flag = uint(&w[26], 1, "excludeFromEwma")?;
@@ -811,13 +815,22 @@ mod tests {
     }
 
     fn only(abi: &JsonAbi, name: &str) -> Function {
-        let fs = abi.function(name).unwrap_or_else(|| panic!("{name} missing from the ABI"));
-        assert_eq!(fs.len(), 1, "{name} is overloaded in the ABI; pin it explicitly");
+        let fs = abi
+            .function(name)
+            .unwrap_or_else(|| panic!("{name} missing from the ABI"));
+        assert_eq!(
+            fs.len(),
+            1,
+            "{name} is overloaded in the ABI; pin it explicitly"
+        );
         fs[0].clone()
     }
 
     fn outputs(f: &Function) -> String {
-        format!("({})", f.outputs.iter().map(canon).collect::<Vec<_>>().join(","))
+        format!(
+            "({})",
+            f.outputs.iter().map(canon).collect::<Vec<_>>().join(",")
+        )
     }
 
     /// Assert a sol! call's selector equals the ABI's, and (when given) that the ABI's canonical
@@ -845,7 +858,11 @@ mod tests {
         pin_call!(r, IHemiProveCore::submitJobSimpleCall, "submitJobSimple");
         pin_call!(r, IHemiProveCore::submitJobBatchCall, "submitJobBatch");
         pin_call!(r, IHemiProveCore::claimJobCall, "claimJob");
-        pin_call!(r, IHemiProveCore::claimJobDelegatedCall, "claimJobDelegated");
+        pin_call!(
+            r,
+            IHemiProveCore::claimJobDelegatedCall,
+            "claimJobDelegated"
+        );
         pin_call!(r, IHemiProveCore::claimJobBatchCall, "claimJobBatch");
         pin_call!(r, IHemiProveCore::topUpDepositCall, "topUpDeposit");
         pin_call!(r, IHemiProveCore::withdrawCall, "withdraw");
@@ -856,14 +873,26 @@ mod tests {
         );
         pin_call!(r, IHemiProveCore::jobIndexCall, "jobIndex");
         pin_call!(r, IHemiProveFulfill::fulfillJobCall, "fulfillJob");
-        pin_call!(r, IHemiProveFulfill::fulfillJobHashedCall, "fulfillJobHashed");
+        pin_call!(
+            r,
+            IHemiProveFulfill::fulfillJobHashedCall,
+            "fulfillJobHashed"
+        );
         pin_call!(r, IHemiProveFulfill::releaseJobCall, "releaseJob");
         pin_call!(r, IHemiProveFulfill::graceReleaseCall, "graceRelease");
-        pin_call!(r, IHemiProveFulfill::gracePauseReleaseCall, "gracePauseRelease");
+        pin_call!(
+            r,
+            IHemiProveFulfill::gracePauseReleaseCall,
+            "gracePauseRelease"
+        );
         pin_call!(r, IHemiProveFulfill::slashAndReopenCall, "slashAndReopen");
         pin_call!(r, IHemiProveFulfill::slashAndClaimCall, "slashAndClaim");
         pin_call!(r, IHemiProveFulfill::cancelJobCall, "cancelJob");
-        pin_call!(r, IHemiProveAux::MIN_COLLATERAL_AMOUNTCall, "MIN_COLLATERAL_AMOUNT");
+        pin_call!(
+            r,
+            IHemiProveAux::MIN_COLLATERAL_AMOUNTCall,
+            "MIN_COLLATERAL_AMOUNT"
+        );
         pin_call!(r, IHemiProveAux::getCurrentPriceCall, "getCurrentPrice");
         pin_call!(r, IHemiProveAux::getJobExtrasCall, "getJobExtras");
         pin_call!(r, IHemiProveAux::getJobSnapshotsCall, "getJobSnapshots");
@@ -871,9 +900,17 @@ mod tests {
         pin_call!(r, IHemiProveAux::previewSpeedBonusCall, "previewSpeedBonus");
         pin_call!(r, IHemiProveAux::getProofNonceCall, "getProofNonce");
         pin_call!(r, IHemiProveAux::bidConfigsCall, "bidConfigs");
-        pin_call!(r, IHemiProveAux::jobAssignedProversCall, "jobAssignedProvers");
+        pin_call!(
+            r,
+            IHemiProveAux::jobAssignedProversCall,
+            "jobAssignedProvers"
+        );
         pin_call!(r, IHemiProveAux::jobProofSystemsCall, "jobProofSystems");
-        pin_call!(r, IHemiProveAux::isPendingSettlementCall, "isPendingSettlement");
+        pin_call!(
+            r,
+            IHemiProveAux::isPendingSettlementCall,
+            "isPendingSettlement"
+        );
         pin_call!(r, IHemiProveAux::pausedCall, "paused");
         pin_call!(r, IHemiProveAux::getUnionClockCall, "getUnionClock");
         pin_call!(r, IHemiProveAux::getKeyClockCall, "getKeyClock");
@@ -897,8 +934,11 @@ mod tests {
              uint8,uint8,bytes32,bytes32,address,uint96,uint40,uint64,uint8,uint40))"
         );
         // ...and the binding's own member names line up with the ABI's, in order.
-        let abi_names: Vec<&str> =
-            f.outputs[0].components.iter().map(|c| c.name.as_str()).collect();
+        let abi_names: Vec<&str> = f.outputs[0]
+            .components
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
         let bound = <JobStatusView as alloy::sol_types::SolStruct>::eip712_root_type();
         let bound_names: Vec<&str> = bound
             .trim_start_matches("JobStatusView(")
@@ -909,18 +949,30 @@ mod tests {
         assert_eq!(bound_names, abi_names, "JobStatusView member order drifted");
 
         let f = pin_call!(r, IHemiProveAux::jobsCall, "jobs");
-        let abi_layout: Vec<(String, String)> =
-            f.outputs.iter().map(|o| (o.name.clone(), canon(o))).collect();
+        let abi_layout: Vec<(String, String)> = f
+            .outputs
+            .iter()
+            .map(|o| (o.name.clone(), canon(o)))
+            .collect();
         let bound_layout: Vec<(String, String)> = JobRecord::LAYOUT
             .iter()
             .map(|(n, t)| (n.to_string(), t.to_string()))
             .collect();
-        assert_eq!(abi_layout, bound_layout, "jobs() output layout drifted from JobRecord::LAYOUT");
+        assert_eq!(
+            abi_layout, bound_layout,
+            "jobs() output layout drifted from JobRecord::LAYOUT"
+        );
         // Every output is static, so the return is exactly 27 words — the bytes32[27] binding.
-        assert!(f.outputs.iter().all(|o| !o.ty.starts_with("bytes") || o.ty == "bytes32"));
+        assert!(f
+            .outputs
+            .iter()
+            .all(|o| !o.ty.starts_with("bytes") || o.ty == "bytes32"));
 
         let f = pin_call!(r, IHemiProveAux::getBidStateCall, "getBidState");
-        assert_eq!(outputs(&f), "((address,address,uint96,uint40,uint40,uint96,uint40))");
+        assert_eq!(
+            outputs(&f),
+            "((address,address,uint96,uint40,uint40,uint96,uint40))"
+        );
         let f = pin_call!(r, IHemiProveAux::getProofNonceCall, "getProofNonce");
         assert_eq!(outputs(&f), "(uint256,uint32[4])");
         let f = pin_call!(r, IHemiProveAux::getJobExtrasCall, "getJobExtras");
@@ -966,20 +1018,52 @@ mod tests {
     fn router_event_topics_match_the_deployed_abi() {
         let r = router();
         let topic = |name: &str| -> B256 {
-            let es = r.event(name).unwrap_or_else(|| panic!("event {name} missing"));
+            let es = r
+                .event(name)
+                .unwrap_or_else(|| panic!("event {name} missing"));
             assert_eq!(es.len(), 1);
             es[0].selector()
         };
-        assert_eq!(IHemiProveCore::JobSubmitted::SIGNATURE_HASH, topic("JobSubmitted"));
-        assert_eq!(IHemiProveCore::JobClaimed::SIGNATURE_HASH, topic("JobClaimed"));
-        assert_eq!(IHemiProveCore::PayoutCredited::SIGNATURE_HASH, topic("PayoutCredited"));
-        assert_eq!(IHemiProveFulfill::JobFulfilled::SIGNATURE_HASH, topic("JobFulfilled"));
-        assert_eq!(IHemiProveFulfill::JobReleased::SIGNATURE_HASH, topic("JobReleased"));
-        assert_eq!(IHemiProveFulfill::JobReopened::SIGNATURE_HASH, topic("JobReopened"));
-        assert_eq!(IHemiProveFulfill::JobCancelled::SIGNATURE_HASH, topic("JobCancelled"));
-        assert_eq!(IHemiProveFulfill::GracePauseReleased::SIGNATURE_HASH, topic("GracePauseReleased"));
-        assert_eq!(IHemiProveFulfill::GraceReleased::SIGNATURE_HASH, topic("GraceReleased"));
-        assert_eq!(IHemiProveFulfill::DeadlineExtended::SIGNATURE_HASH, topic("DeadlineExtended"));
+        assert_eq!(
+            IHemiProveCore::JobSubmitted::SIGNATURE_HASH,
+            topic("JobSubmitted")
+        );
+        assert_eq!(
+            IHemiProveCore::JobClaimed::SIGNATURE_HASH,
+            topic("JobClaimed")
+        );
+        assert_eq!(
+            IHemiProveCore::PayoutCredited::SIGNATURE_HASH,
+            topic("PayoutCredited")
+        );
+        assert_eq!(
+            IHemiProveFulfill::JobFulfilled::SIGNATURE_HASH,
+            topic("JobFulfilled")
+        );
+        assert_eq!(
+            IHemiProveFulfill::JobReleased::SIGNATURE_HASH,
+            topic("JobReleased")
+        );
+        assert_eq!(
+            IHemiProveFulfill::JobReopened::SIGNATURE_HASH,
+            topic("JobReopened")
+        );
+        assert_eq!(
+            IHemiProveFulfill::JobCancelled::SIGNATURE_HASH,
+            topic("JobCancelled")
+        );
+        assert_eq!(
+            IHemiProveFulfill::GracePauseReleased::SIGNATURE_HASH,
+            topic("GracePauseReleased")
+        );
+        assert_eq!(
+            IHemiProveFulfill::GraceReleased::SIGNATURE_HASH,
+            topic("GraceReleased")
+        );
+        assert_eq!(
+            IHemiProveFulfill::DeadlineExtended::SIGNATURE_HASH,
+            topic("DeadlineExtended")
+        );
         assert_eq!(IHemiProveAux::Paused::SIGNATURE_HASH, topic("Paused"));
         assert_eq!(IHemiProveAux::Unpaused::SIGNATURE_HASH, topic("Unpaused"));
         assert_eq!(
@@ -1088,8 +1172,11 @@ mod tests {
     #[test]
     fn every_declared_error_exists_in_the_deployed_abis_with_the_same_selector() {
         let mut deployed = std::collections::HashMap::new();
-        for file in ["HemiProveRouter.abi.json", "HemiProveStaking.abi.json", "HemiProveRegistry.abi.json"]
-        {
+        for file in [
+            "HemiProveRouter.abi.json",
+            "HemiProveStaking.abi.json",
+            "HemiProveRegistry.abi.json",
+        ] {
             for e in abi(file).errors() {
                 deployed.insert(e.signature(), e.selector().0);
             }
@@ -1110,10 +1197,22 @@ mod tests {
             );
         }
         // Spot-check selectors quoted in the handoff (§9).
-        assert_eq!(IHemiProveErrors::ClaimBelowFloor::SELECTOR, [0xc8, 0xce, 0xa6, 0x2a]);
-        assert_eq!(IHemiProveErrors::VerifierCallFailed::SELECTOR, [0xbe, 0xee, 0x77, 0xb7]);
-        assert_eq!(IHemiProveErrors::JournalMismatch::SELECTOR, [0x91, 0xd0, 0x7f, 0x1e]);
-        assert_eq!(IHemiProveErrors::EnforcedPause::SELECTOR, [0xd9, 0x3c, 0x06, 0x65]);
+        assert_eq!(
+            IHemiProveErrors::ClaimBelowFloor::SELECTOR,
+            [0xc8, 0xce, 0xa6, 0x2a]
+        );
+        assert_eq!(
+            IHemiProveErrors::VerifierCallFailed::SELECTOR,
+            [0xbe, 0xee, 0x77, 0xb7]
+        );
+        assert_eq!(
+            IHemiProveErrors::JournalMismatch::SELECTOR,
+            [0x91, 0xd0, 0x7f, 0x1e]
+        );
+        assert_eq!(
+            IHemiProveErrors::EnforcedPause::SELECTOR,
+            [0xd9, 0x3c, 0x06, 0x65]
+        );
     }
 
     /// The GasPriceOracle predeploy has no vendored ABI: pin its selectors to the OP Stack
@@ -1121,15 +1220,42 @@ mod tests {
     /// the struct's member order is what `fulfill_job_hashed` encodes.
     #[test]
     fn gas_price_oracle_and_fulfill_job_hashed_selectors() {
-        assert_eq!(IGasPriceOracle::getL1GasUsedCall::SELECTOR, [0xde, 0x26, 0xc4, 0xa1]);
-        assert_eq!(IGasPriceOracle::getL1FeeCall::SELECTOR, [0x49, 0x94, 0x8e, 0x0e]);
-        assert_eq!(IGasPriceOracle::getL1FeeUpperBoundCall::SELECTOR, [0xf1, 0xc7, 0xa5, 0x8b]);
-        assert_eq!(IGasPriceOracle::isFjordCall::SELECTOR, [0x96, 0x0e, 0x3a, 0x23]);
-        assert_eq!(IGasPriceOracle::isEcotoneCall::SELECTOR, [0x4e, 0xf6, 0xe2, 0x24]);
-        assert_eq!(IGasPriceOracle::l1BaseFeeCall::SELECTOR, [0x51, 0x9b, 0x4b, 0xd3]);
-        assert_eq!(IGasPriceOracle::baseFeeScalarCall::SELECTOR, [0xc5, 0x98, 0x59, 0x18]);
-        assert_eq!(IGasPriceOracle::blobBaseFeeScalarCall::SELECTOR, [0x68, 0xd5, 0xdc, 0xa6]);
-        assert_eq!(IGasPriceOracle::versionCall::SELECTOR, [0x54, 0xfd, 0x4d, 0x50]);
+        assert_eq!(
+            IGasPriceOracle::getL1GasUsedCall::SELECTOR,
+            [0xde, 0x26, 0xc4, 0xa1]
+        );
+        assert_eq!(
+            IGasPriceOracle::getL1FeeCall::SELECTOR,
+            [0x49, 0x94, 0x8e, 0x0e]
+        );
+        assert_eq!(
+            IGasPriceOracle::getL1FeeUpperBoundCall::SELECTOR,
+            [0xf1, 0xc7, 0xa5, 0x8b]
+        );
+        assert_eq!(
+            IGasPriceOracle::isFjordCall::SELECTOR,
+            [0x96, 0x0e, 0x3a, 0x23]
+        );
+        assert_eq!(
+            IGasPriceOracle::isEcotoneCall::SELECTOR,
+            [0x4e, 0xf6, 0xe2, 0x24]
+        );
+        assert_eq!(
+            IGasPriceOracle::l1BaseFeeCall::SELECTOR,
+            [0x51, 0x9b, 0x4b, 0xd3]
+        );
+        assert_eq!(
+            IGasPriceOracle::baseFeeScalarCall::SELECTOR,
+            [0xc5, 0x98, 0x59, 0x18]
+        );
+        assert_eq!(
+            IGasPriceOracle::blobBaseFeeScalarCall::SELECTOR,
+            [0x68, 0xd5, 0xdc, 0xa6]
+        );
+        assert_eq!(
+            IGasPriceOracle::versionCall::SELECTOR,
+            [0x54, 0xfd, 0x4d, 0x50]
+        );
         assert_eq!(
             format!("{GAS_PRICE_ORACLE}"),
             "0x420000000000000000000000000000000000000F"
@@ -1139,10 +1265,17 @@ mod tests {
             "fulfillJobHashed(bytes32,(bytes32,bytes32,address,address,bytes32,bytes32,bytes32,bytes32),\
              bytes,bytes,bytes,bytes)"
         );
-        assert_eq!(IHemiProveFulfill::fulfillJobHashedCall::SELECTOR, [0x80, 0xf7, 0x65, 0xf2]);
+        assert_eq!(
+            IHemiProveFulfill::fulfillJobHashedCall::SELECTOR,
+            [0x80, 0xf7, 0x65, 0xf2]
+        );
         // ...and the member names line up with the ABI's HashedDescriptor, in order.
         let f = only(&router(), "fulfillJobHashed");
-        let abi_names: Vec<&str> = f.inputs[1].components.iter().map(|c| c.name.as_str()).collect();
+        let abi_names: Vec<&str> = f.inputs[1]
+            .components
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
         let bound = <HashedDescriptor as alloy::sol_types::SolStruct>::eip712_root_type();
         let bound_names: Vec<&str> = bound
             .trim_start_matches("HashedDescriptor(")
@@ -1150,7 +1283,10 @@ mod tests {
             .split(',')
             .map(|m| m.rsplit(' ').next().unwrap())
             .collect();
-        assert_eq!(bound_names, abi_names, "HashedDescriptor member order drifted");
+        assert_eq!(
+            bound_names, abi_names,
+            "HashedDescriptor member order drifted"
+        );
     }
 
     #[test]
@@ -1158,7 +1294,11 @@ mod tests {
         let s = abi("HemiProveStaking.abi.json");
         pin_call!(s, IHemiProveStaking::stakeCall, "stake");
         pin_call!(s, IHemiProveStaking::requestUnstakeCall, "requestUnstake");
-        pin_call!(s, IHemiProveStaking::withdrawUnstakedCall, "withdrawUnstaked");
+        pin_call!(
+            s,
+            IHemiProveStaking::withdrawUnstakedCall,
+            "withdrawUnstaked"
+        );
         pin_call!(s, IHemiProveStaking::cancelUnstakeCall, "cancelUnstake");
         pin_call!(
             s,
@@ -1178,7 +1318,10 @@ mod tests {
 
         let g = abi("HemiProveRegistry.abi.json");
         let f = pin_call!(g, IHemiProveRegistry::getAdapterCall, "getAdapter");
-        assert_eq!(outputs(&f), "((address,uint8,uint40,bytes32,uint96,uint128,uint16,uint8))");
+        assert_eq!(
+            outputs(&f),
+            "((address,uint8,uint40,bytes32,uint96,uint128,uint16,uint8))"
+        );
         pin_call!(g, IHemiProveRegistry::isBlacklistedCall, "isBlacklisted");
         pin_call!(g, IHemiProveRegistry::pausedCall, "paused");
         let f = pin_call!(

@@ -6,8 +6,8 @@ mod common;
 use common::*;
 use zkminer_witness::ipc::exit;
 use zkminer_witness_builder::prepass::{
-    COMPILE_BUDGET_NS, MAX_BR_TABLE_TARGETS, MAX_CONTROL_DEPTH, MAX_FUNCTIONS, MAX_FUNCTION_BODY_BYTES, MAX_LOCALS,
-    MAX_MODULE_BYTES, MAX_TABLE_ELEMENTS, MAX_TYPES,
+    COMPILE_BUDGET_NS, MAX_BR_TABLE_TARGETS, MAX_CONTROL_DEPTH, MAX_FUNCTIONS,
+    MAX_FUNCTION_BODY_BYTES, MAX_LOCALS, MAX_MODULE_BYTES, MAX_TABLE_ELEMENTS, MAX_TYPES,
 };
 use zkminer_witness_builder::{prepass, prepass_with_caps, CompileCost, CostCaps, PrepassError};
 
@@ -15,7 +15,9 @@ const RUN: &str = r#"(func (export "run") (result i32) (i32.const 0))"#;
 const CLAMP: u64 = 16 << 20;
 
 fn wat_module(items: &str) -> Vec<u8> {
-    raw(&format!(r#"(module (memory (export "memory") 1) {RUN} {items})"#))
+    raw(&format!(
+        r#"(module (memory (export "memory") 1) {RUN} {items})"#
+    ))
 }
 
 fn rejected(bytes: &[u8], clamp: u64) -> String {
@@ -41,7 +43,10 @@ fn function_bodies_over_256_kib() {
     let why = rejected(&body_of(MAX_FUNCTION_BODY_BYTES + 1), CLAMP);
     assert!(why.contains("function body"), "{why}");
     // And through `run`, as INVALID_MODULE.
-    assert_eq!(run_module(&body_of(MAX_FUNCTION_BODY_BYTES + 1), cfg()).code(), exit::INVALID_MODULE);
+    assert_eq!(
+        run_module(&body_of(MAX_FUNCTION_BODY_BYTES + 1), cfg()).code(),
+        exit::INVALID_MODULE
+    );
 }
 
 #[test]
@@ -50,7 +55,11 @@ fn more_than_4096_locals() {
     accepted(&locals(MAX_LOCALS), CLAMP);
     assert!(rejected(&locals(MAX_LOCALS + 1), CLAMP).contains("locals"));
     // Split over several declarations of different types.
-    let mixed = wat_module(&format!("(func {} {})", "(local i64) ".repeat(2048), "(local f32) ".repeat(2049)));
+    let mixed = wat_module(&format!(
+        "(func {} {})",
+        "(local i64) ".repeat(2048),
+        "(local f32) ".repeat(2049)
+    ));
     assert!(rejected(&mixed, CLAMP).contains("locals"));
 }
 
@@ -66,7 +75,12 @@ fn more_than_100000_functions() {
 
 #[test]
 fn br_table_with_more_than_65520_targets() {
-    let table = |n: u32| wat_module(&format!("(func (block (br_table {} 0 (i32.const 0))))", "0 ".repeat(n as usize)));
+    let table = |n: u32| {
+        wat_module(&format!(
+            "(func (block (br_table {} 0 (i32.const 0))))",
+            "0 ".repeat(n as usize)
+        ))
+    };
     assert_eq!(MAX_BR_TABLE_TARGETS, 65_520);
     accepted(&table(MAX_BR_TABLE_TARGETS), CLAMP);
     assert!(rejected(&table(MAX_BR_TABLE_TARGETS + 1), CLAMP).contains("br_table"));
@@ -97,7 +111,9 @@ fn the_br_table_limit_is_wasmtimes_own() {
 
 #[test]
 fn more_than_one_memory_or_table() {
-    let two_memories = raw(&format!(r#"(module (memory (export "memory") 1) (memory 1) {RUN})"#));
+    let two_memories = raw(&format!(
+        r#"(module (memory (export "memory") 1) (memory 1) {RUN})"#
+    ));
     rejected(&two_memories, CLAMP);
     let two_tables = wat_module("(table 1 funcref) (table 1 funcref)");
     assert!(rejected(&two_tables, CLAMP).contains("more than one table"));
@@ -106,12 +122,22 @@ fn more_than_one_memory_or_table() {
 
 #[test]
 fn memory64() {
-    rejected(&raw(&format!(r#"(module (memory (export "memory") i64 1) {RUN})"#)), CLAMP);
+    rejected(
+        &raw(&format!(
+            r#"(module (memory (export "memory") i64 1) {RUN})"#
+        )),
+        CLAMP,
+    );
 }
 
 #[test]
 fn shared_memory() {
-    rejected(&raw(&format!(r#"(module (memory (export "memory") 1 1 shared) {RUN})"#)), CLAMP);
+    rejected(
+        &raw(&format!(
+            r#"(module (memory (export "memory") 1 1 shared) {RUN})"#
+        )),
+        CLAMP,
+    );
 }
 
 #[test]
@@ -148,8 +174,11 @@ fn oversized_element_segments_and_tables() {
     accepted(&elems(MAX_TABLE_ELEMENTS), CLAMP);
     assert!(rejected(&elems(MAX_TABLE_ELEMENTS + 1), CLAMP).contains("element"));
     // Passive segments count too, in total.
-    let passive =
-        wat_module(&format!("(func $f) (elem func {}) (elem func {})", "$f ".repeat(40_000), "$f ".repeat(30_000)));
+    let passive = wat_module(&format!(
+        "(func $f) (elem func {}) (elem func {})",
+        "$f ".repeat(40_000),
+        "$f ".repeat(30_000)
+    ));
     assert!(rejected(&passive, CLAMP).contains("element"));
     let big_table = wat_module(&format!("(table {} funcref)", MAX_TABLE_ELEMENTS + 1));
     assert!(rejected(&big_table, CLAMP).contains("table of"));
@@ -174,34 +203,62 @@ fn proposals_outside_the_profile() {
     let cases = [
         ("simd", r#"(func (drop (v128.const i64x2 0 0)))"#),
         ("simd type", r#"(func (param v128))"#),
-        ("relaxed simd", r#"(func (drop (i8x16.relaxed_swizzle (v128.const i64x2 0 0) (v128.const i64x2 0 0))))"#),
+        (
+            "relaxed simd",
+            r#"(func (drop (i8x16.relaxed_swizzle (v128.const i64x2 0 0) (v128.const i64x2 0 0))))"#,
+        ),
         ("externref", r#"(func (param externref))"#),
         ("externref table", r#"(table 1 externref)"#),
         ("tail call", r#"(func $t (return_call $t))"#),
-        ("atomics", r#"(func (drop (i32.atomic.load (i32.const 0))))"#),
+        (
+            "atomics",
+            r#"(func (drop (i32.atomic.load (i32.const 0))))"#,
+        ),
         ("exceptions", r#"(tag $e) (func (throw $e))"#),
-        ("extended const", r#"(global i32 (i32.add (i32.const 1) (i32.const 2)))"#),
-        ("function references", r#"(type $t (func)) (func (param (ref $t)))"#),
+        (
+            "extended const",
+            r#"(global i32 (i32.add (i32.const 1) (i32.const 2)))"#,
+        ),
+        (
+            "function references",
+            r#"(type $t (func)) (func (param (ref $t)))"#,
+        ),
         ("gc", r#"(type $s (struct (field i32)))"#),
-        ("wide arithmetic", r#"(func (i64.add128 (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0)) drop drop)"#),
+        (
+            "wide arithmetic",
+            r#"(func (i64.add128 (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0)) drop drop)"#,
+        ),
     ];
     for (name, items) in cases {
         let m = wat_module(items);
         let why = rejected(&m, CLAMP);
-        assert_eq!(run_module(&m, cfg()).code(), exit::INVALID_MODULE, "{name}: {why}");
+        assert_eq!(
+            run_module(&m, cfg()).code(),
+            exit::INVALID_MODULE,
+            "{name}: {why}"
+        );
     }
 }
 
 #[test]
 fn features_inside_the_profile() {
     let cases = [
-        ("sign extension", r#"(func (drop (i32.extend8_s (i32.const 1))))"#),
-        ("saturating float-to-int", r#"(func (drop (i32.trunc_sat_f32_s (f32.const 1))))"#),
+        (
+            "sign extension",
+            r#"(func (drop (i32.extend8_s (i32.const 1))))"#,
+        ),
+        (
+            "saturating float-to-int",
+            r#"(func (drop (i32.trunc_sat_f32_s (f32.const 1))))"#,
+        ),
         (
             "bulk memory",
             r#"(func (memory.copy (i32.const 0) (i32.const 1) (i32.const 2)) (memory.fill (i32.const 0) (i32.const 0) (i32.const 1)))"#,
         ),
-        ("multi-value", r#"(func (result i32 i64) (i32.const 0) (i64.const 0))"#),
+        (
+            "multi-value",
+            r#"(func (result i32 i64) (i32.const 0) (i64.const 0))"#,
+        ),
         ("mutable global", r#"(global (mut i32) (i32.const 0))"#),
         (
             "funcref table ops",
@@ -216,8 +273,17 @@ fn features_inside_the_profile() {
 
 #[test]
 fn malformed_modules() {
-    for bytes in [&b""[..], b"\0asm", b"\0asm\x01\0\0\0\x01", b"not wasm at all", b"\0asm\x0d\0\x01\0"] {
-        assert!(matches!(prepass(bytes, CLAMP), Err(PrepassError::Invalid(_))), "{bytes:?}");
+    for bytes in [
+        &b""[..],
+        b"\0asm",
+        b"\0asm\x01\0\0\0\x01",
+        b"not wasm at all",
+        b"\0asm\x0d\0\x01\0",
+    ] {
+        assert!(
+            matches!(prepass(bytes, CLAMP), Err(PrepassError::Invalid(_))),
+            "{bytes:?}"
+        );
         assert_eq!(run_module(bytes, cfg()).code(), exit::INVALID_MODULE);
     }
 }
@@ -240,7 +306,10 @@ fn unknown_imports_are_reported_before_later_invalid_bodies() {
     let m = raw(&format!(
         r#"(module (import "env" "x" (func)) (memory (export "memory") 1) {RUN} (func (drop (v128.const i64x2 0 0))))"#
     ));
-    assert!(matches!(prepass(&m, CLAMP), Err(PrepassError::UnknownImport(_))));
+    assert!(matches!(
+        prepass(&m, CLAMP),
+        Err(PrepassError::UnknownImport(_))
+    ));
 }
 
 // The compile-cost budget (`zkminer_witness_builder::cost`): one test per bomb class from the runner
@@ -250,9 +319,15 @@ fn unknown_imports_are_reported_before_later_invalid_bodies() {
 
 /// `fns` functions, each with `locals` i32 locals all read inside `depth` nested loops.
 fn nested_loops(fns: usize, locals: usize, depth: usize) -> Vec<u8> {
-    let reads: String = (0..locals).map(|i| format!("(drop (local.get {i})) ")).collect();
-    let f =
-        format!("(func (local {}) {} {reads} {})", "i32 ".repeat(locals), "(loop ".repeat(depth), ")".repeat(depth));
+    let reads: String = (0..locals)
+        .map(|i| format!("(drop (local.get {i})) "))
+        .collect();
+    let f = format!(
+        "(func (local {}) {} {reads} {})",
+        "i32 ".repeat(locals),
+        "(loop ".repeat(depth),
+        ")".repeat(depth)
+    );
     wat_module(&f.repeat(fns))
 }
 
@@ -269,7 +344,9 @@ fn nested_ifs(fns: usize, depth: usize) -> Vec<u8> {
 /// `fns` functions of `joins` sequential `(block (br_if 0 …))` joins, then every one of `locals`
 /// locals read.
 fn joins(fns: usize, locals: usize, joins: usize) -> Vec<u8> {
-    let reads: String = (0..locals).map(|i| format!("(drop (local.get {i})) ")).collect();
+    let reads: String = (0..locals)
+        .map(|i| format!("(drop (local.get {i})) "))
+        .collect();
     let f = format!(
         "(func (local {}) {} {reads})",
         "i32 ".repeat(locals),
@@ -336,14 +413,20 @@ fn empty_functions(n: u32, locals: u32) -> Vec<u8> {
 }
 
 fn cost_of(bytes: &[u8]) -> CompileCost {
-    prepass_with_caps(bytes, CLAMP, &CostCaps::UNLIMITED).unwrap().cost
+    prepass_with_caps(bytes, CLAMP, &CostCaps::UNLIMITED)
+        .unwrap()
+        .cost
 }
 
 #[test]
 fn nested_loops_over_many_locals() {
     // The review's 16.5 KB module: 4,096 locals read inside 64 loops (1.96 s, release); 20 of them
     // (39.5 s); 1,024 loops (30.7 s).
-    for m in [nested_loops(1, 4_096, 64), nested_loops(20, 4_096, 64), nested_loops(1, 4_096, 1_024)] {
+    for m in [
+        nested_loops(1, 4_096, 64),
+        nested_loops(20, 4_096, 64),
+        nested_loops(1, 4_096, 1_024),
+    ] {
         assert!(rejected(&m, CLAMP).contains("over the budget"));
     }
     // 5,000 loops (156 s, 1.8 GiB): deeper than any function may nest.
@@ -355,7 +438,11 @@ fn nested_loops_over_many_locals() {
     // And through the runner: refused before anything is compiled.
     let o = run_module(&nested_loops(1, 4_096, 64), cfg());
     assert_eq!((o.code(), o.started()), (exit::INVALID_MODULE, false));
-    assert!(o.elapsed < std::time::Duration::from_secs(1), "{:?}", o.elapsed);
+    assert!(
+        o.elapsed < std::time::Duration::from_secs(1),
+        "{:?}",
+        o.elapsed
+    );
 }
 
 #[test]
@@ -363,7 +450,9 @@ fn deeply_nested_ifs() {
     // 32,000 nested if/else (7.6 s, 5.9 GiB).
     assert!(rejected(&nested_ifs(1, 32_000), CLAMP).contains("nesting deeper than 1024"));
     accepted(&nested_ifs(1, MAX_CONTROL_DEPTH as usize), CLAMP);
-    assert!(rejected(&nested_ifs(1, MAX_CONTROL_DEPTH as usize + 1), CLAMP).contains("nesting deeper"));
+    assert!(
+        rejected(&nested_ifs(1, MAX_CONTROL_DEPTH as usize + 1), CLAMP).contains("nesting deeper")
+    );
     // At the depth cap, the budget bounds how many: 156 functions (1.95 s) but not 157.
     accepted(&nested_ifs(156, 1_024), CLAMP);
     assert!(rejected(&nested_ifs(157, 1_024), CLAMP).contains("control depth²"));
@@ -375,7 +464,8 @@ fn joins_before_many_locals() {
     assert!(rejected(&joins(1, 4_096, 35_124), CLAMP).contains("branch targets × locals"));
     // The per-function memory cap (0.96 s, 315 MiB) …
     accepted(&joins(1, 1_024, 9_765), CLAMP);
-    assert!(rejected(&joins(1, 1_024, 9_766), CLAMP).contains("a function with branch targets × locals"));
+    assert!(rejected(&joins(1, 1_024, 9_766), CLAMP)
+        .contains("a function with branch targets × locals"));
     // … and the budget across functions (1.75 s, 359 MiB).
     accepted(&joins(2, 256, 26_000), CLAMP);
     assert!(rejected(&joins(3, 256, 26_000), CLAMP).contains("over the budget"));
@@ -401,7 +491,10 @@ fn function_types() {
     assert!(rejected(&types(1, 129), CLAMP).contains("function type with 129 params"));
     // (The review's 4,000 such types are refused at the first; four make the point.)
     assert!(rejected(&types(4, 1_000), CLAMP).contains("params and results (max 128)"));
-    let results = wat_module(&format!("(type (func (param {}) (result i32)))", "i64 ".repeat(128)));
+    let results = wat_module(&format!(
+        "(type (func (param {}) (result i32)))",
+        "i64 ".repeat(128)
+    ));
     assert!(rejected(&results, CLAMP).contains("129 params and results"));
     accepted(&types(1, 128), CLAMP);
     // 10,000 distinct types × 127 params (6.6 s): the budget allows 2,900 × 128 (1.89 s) …
@@ -432,7 +525,10 @@ fn one_budget_for_every_term() {
     let b = wat_module(&format!("{loops}{half_ifs}"));
     for m in [&a, &b] {
         let c = cost_of(m);
-        assert!(c.estimate_ns() > COMPILE_BUDGET_NS / 2 && c.estimate_ns() < COMPILE_BUDGET_NS, "{c:?}");
+        assert!(
+            c.estimate_ns() > COMPILE_BUDGET_NS / 2 && c.estimate_ns() < COMPILE_BUDGET_NS,
+            "{c:?}"
+        );
         accepted(m, CLAMP);
     }
     let both = wat_module(&format!("{loops}{half_loops}{half_ifs}"));

@@ -13,7 +13,9 @@ use zkminer_witness::envelope::{encode_evm_rpc_config, CLASS_EVM_RPC_V1, METHOD_
 use zkminer_witness::ipc::FetchStatus;
 use zkminer_witness_broker::hooks::Hooks;
 use zkminer_witness_broker::logging::{env_filter, Redacting};
-use zkminer_witness_broker::testkit::{config_text, mock_node, test_hooks, TestResponse, TestServer};
+use zkminer_witness_broker::testkit::{
+    config_text, mock_node, test_hooks, TestResponse, TestServer,
+};
 
 #[derive(Clone, Default)]
 struct Buf(Arc<Mutex<Vec<u8>>>);
@@ -55,15 +57,42 @@ async fn keys_never_reach_the_logs_even_at_trace() {
     let text = config_text(
         dir.path(),
         &[
-            ep("dead", "http://127.0.0.1:1/v2/{key}".into(), "key_file = \"p.key\""),
-            ep("e500", format!("{}/v2/{{key}}", e500.url()), "key_file = \"p.key\""),
-            ep("hdr", format!("{}/h", e500.url()), "key_file = \"h.key\"\nkey_header = \"x-api-key\""),
-            ep("good", format!("{}/v2/{{key}}", good.url()), "key_file = \"p.key\""),
+            ep(
+                "dead",
+                "http://127.0.0.1:1/v2/{key}".into(),
+                "key_file = \"p.key\"",
+            ),
+            ep(
+                "e500",
+                format!("{}/v2/{{key}}", e500.url()),
+                "key_file = \"p.key\"",
+            ),
+            ep(
+                "hdr",
+                format!("{}/h", e500.url()),
+                "key_file = \"h.key\"\nkey_header = \"x-api-key\"",
+            ),
+            ep(
+                "good",
+                format!("{}/v2/{{key}}", good.url()),
+                "key_file = \"p.key\"",
+            ),
         ]
         .concat(),
     );
-    let (client, _t) = start(dir.path(), &text, Hooks { codec: test_hooks().codec, egress: Hooks::real().egress }).await;
-    let cap = (CLASS_EVM_RPC_V1, encode_evm_rpc_config(8453, false, METHOD_SET_STATE_READ, 0));
+    let (client, _t) = start(
+        dir.path(),
+        &text,
+        Hooks {
+            codec: test_hooks().codec,
+            egress: Hooks::real().egress,
+        },
+    )
+    .await;
+    let cap = (
+        CLASS_EVM_RPC_V1,
+        encode_evm_rpc_config(8453, false, METHOD_SET_STATE_READ, 0),
+    );
     let mut b = register(&client, 1, vec![cap], budget(100, 1 << 20, 1 << 20), false).await;
     let (s, body) = b.fetch(0, br#"["latest","x"]"#).await;
     assert_eq!(s, FetchStatus::Ok);
@@ -72,9 +101,19 @@ async fn keys_never_reach_the_logs_even_at_trace() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let logs = String::from_utf8_lossy(&buf.0.lock().unwrap()).to_string();
     assert!(logs.lines().count() > 10, "captured: {logs}");
-    assert!(logs.contains("evm-rpc request failed"), "the failures were logged: {logs}");
-    assert!(!logs.contains("PATHKEYSECRET123") && !logs.contains("HDRKEYSECRET456"), "a key leaked:\n{logs}");
+    assert!(
+        logs.contains("evm-rpc request failed"),
+        "the failures were logged: {logs}"
+    );
+    assert!(
+        !logs.contains("PATHKEYSECRET123") && !logs.contains("HDRKEYSECRET456"),
+        "a key leaked:\n{logs}"
+    );
     assert!(!logs.contains("http://"), "a URL reached the log:\n{logs}");
-    assert!(logs.lines().all(|l| l.bytes().all(|c| (0x20..0x7f).contains(&c))), "every line is printable ASCII");
+    assert!(
+        logs.lines()
+            .all(|l| l.bytes().all(|c| (0x20..0x7f).contains(&c))),
+        "every line is printable ASCII"
+    );
     assert!(!String::from_utf8_lossy(&body).contains("SECRET"));
 }

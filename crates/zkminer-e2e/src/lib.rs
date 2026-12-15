@@ -74,7 +74,10 @@ impl Sandbox {
             std::fs::create_dir_all(root.join(sub)).expect("create sandbox dir");
         }
 
-        let sandbox = Self { dir: Some(dir), root };
+        let sandbox = Self {
+            dir: Some(dir),
+            root,
+        };
         copy_executable(&built_binary("zkminer"), &sandbox.zkminer());
         sandbox.write_config(&format!(
             "[prover]\nworker_search_paths = [{:?}]\nbenchmark_timeout_secs = 30\n",
@@ -130,14 +133,16 @@ impl Sandbox {
         let dst = self.shims_dir().join(name);
         let _writing = EXEC_LOCK.write().unwrap_or_else(|e| e.into_inner());
         std::fs::write(&dst, script).expect("write shim");
-        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod shim");
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).expect("chmod shim");
         dst
     }
 
     /// `PATH` given to `zkminer`: shims first, then the system folders.
     pub fn path_env(&self) -> String {
-        format!("{}:/usr/local/bin:/usr/bin:/bin", self.shims_dir().display())
+        format!(
+            "{}:/usr/local/bin:/usr/bin:/bin",
+            self.shims_dir().display()
+        )
     }
 
     /// A `zkminer` command with a cleared environment pointing inside the sandbox.
@@ -194,7 +199,11 @@ pub fn leftover_workers(sandbox: &Sandbox) -> Vec<(i32, PathBuf)> {
     };
     let mut found = Vec::new();
     for entry in entries.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+        else {
             continue;
         };
         let Some(exe) = process_exe(&entry.path()) else {
@@ -368,8 +377,12 @@ pub fn run_case(case: Case) {
         failures.insert(0, format!("timed out after {:?}", case.timeout));
     }
     if real_zkminer_dir_state() != real_before {
-        let dir = real_before.map(|(d, _)| d.display().to_string()).unwrap_or_default();
-        failures.push(format!("{dir} changed: something was written outside the sandbox"));
+        let dir = real_before
+            .map(|(d, _)| d.display().to_string())
+            .unwrap_or_default();
+        failures.push(format!(
+            "{dir} changed: something was written outside the sandbox"
+        ));
     }
 
     if failures.is_empty() {
@@ -379,7 +392,10 @@ pub fn run_case(case: Case) {
     let sandbox_note = if kept {
         sandbox.keep().display().to_string()
     } else {
-        format!("{} (deleted; set ZKMINER_E2E_KEEP=1 to keep it)", sandbox.root().display())
+        format!(
+            "{} (deleted; set ZKMINER_E2E_KEEP=1 to keep it)",
+            sandbox.root().display()
+        )
     };
     panic!("{}", report(&case, &out, &failures, &sandbox_note));
 }

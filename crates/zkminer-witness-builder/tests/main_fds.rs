@@ -17,7 +17,9 @@ use std::thread;
 use std::time::Instant;
 
 use common::*;
-use zkminer_witness::ipc::{decode_summary_pipe, exit, BuilderSummary, FetchStatus, BUILDER_SUMMARY_BYTES};
+use zkminer_witness::ipc::{
+    decode_summary_pipe, exit, BuilderSummary, FetchStatus, BUILDER_SUMMARY_BYTES,
+};
 use zkminer_witness_builder::{main_with_fds, parse_args, Args, RunnerFds};
 
 const CHILD_ENV: &str = "ZKMINER_WITNESS_BUILDER_TEST_CHILD_ARGS";
@@ -26,7 +28,8 @@ fn args(s: &str) -> Vec<String> {
     s.split_whitespace().map(String::from).collect()
 }
 
-const GOOD_ARGS: &str = "--fuel 50000000 --memory-bytes 16777216 --wall-ms 20000 --max-witness-bytes 1048576 \
+const GOOD_ARGS: &str =
+    "--fuel 50000000 --memory-bytes 16777216 --wall-ms 20000 --max-witness-bytes 1048576 \
                          --max-request-bytes 1024 --max-response-bytes 1048576";
 
 #[test]
@@ -66,11 +69,17 @@ fn parse_args_requires_every_flag_once_as_a_plain_number() {
 fn memfd(bytes: &[u8]) -> OwnedFd {
     // SAFETY: plain syscalls on fds this function owns.
     unsafe {
-        let fd = libc::memfd_create(c"zkminer-test".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING);
+        let fd = libc::memfd_create(
+            c"zkminer-test".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        );
         assert!(fd >= 0);
         let fd = OwnedFd::from_raw_fd(fd);
-        File::from(fd.try_clone().unwrap()).write_all(bytes).unwrap();
-        let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+        File::from(fd.try_clone().unwrap())
+            .write_all(bytes)
+            .unwrap();
+        let seals =
+            libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
         assert_eq!(libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals), 0);
         fd
     }
@@ -116,7 +125,14 @@ fn in_process(argv: &str, module: OwnedFd, context: OwnedFd, replies: Vec<Reply>
     let (summary, summary_out) = drained_pipe();
     let (log, log_out) = drained_pipe();
     let (broker, fake) = FakeBroker::spawn(replies);
-    let fds = RunnerFds { witness: w, summary, broker: broker.into(), module, context, log };
+    let fds = RunnerFds {
+        witness: w,
+        summary,
+        broker: broker.into(),
+        module,
+        context,
+        log,
+    };
     let code = main_with_fds(&args(argv), fds, Instant::now());
     Captured {
         code,
@@ -167,12 +183,19 @@ fn main_with_fds_reads_pipes_too() {
 fn main_with_fds_writes_a_summary_for_bad_args_and_bad_modules() {
     let c = in_process("--fuel 1", memfd(&echo_module()), memfd(b""), vec![]);
     assert_eq!(c.code, exit::INTERNAL);
-    assert_eq!(BuilderSummary::decode(&c.summary).unwrap().exit_code, exit::INTERNAL);
+    assert_eq!(
+        BuilderSummary::decode(&c.summary).unwrap().exit_code,
+        exit::INTERNAL
+    );
     assert!(String::from_utf8_lossy(&c.log).contains("is required"));
 
     let c = in_process(GOOD_ARGS, memfd(b"\0asm\x01\0\0\0\x05"), memfd(b""), vec![]);
     assert_eq!(c.code, exit::INVALID_MODULE);
-    assert_eq!(c.summary.len(), BUILDER_SUMMARY_BYTES, "no marker: nothing was instantiated");
+    assert_eq!(
+        c.summary.len(),
+        BUILDER_SUMMARY_BYTES,
+        "no marker: nothing was instantiated"
+    );
     assert!(!decode_summary_pipe(&c.summary).0);
 
     let too_big = vec![0u8; zkminer_witness_builder::prepass::MAX_MODULE_BYTES + 1];
@@ -185,7 +208,9 @@ fn main_with_fds_writes_a_summary_for_bad_args_and_bad_modules() {
 /// binary minus `restrict_self`. Otherwise this test does nothing.
 #[test]
 fn child_entry() {
-    let Ok(argv) = std::env::var(CHILD_ENV) else { return };
+    let Ok(argv) = std::env::var(CHILD_ENV) else {
+        return;
+    };
     let start = Instant::now();
     // SAFETY: the parent placed fds 2–7 for this process.
     let fds = unsafe { RunnerFds::from_standard_fds() };
@@ -207,7 +232,10 @@ fn main_with_fds_in_a_child_with_fds_2_to_7() {
     let (w, w_out) = drained_pipe();
     let (summary, summary_out) = drained_pipe();
     let (log, log_out) = drained_pipe();
-    let (broker, fake) = FakeBroker::spawn(vec![Reply::Result(FetchStatus::Ok, b"from the broker".to_vec())]);
+    let (broker, fake) = FakeBroker::spawn(vec![Reply::Result(
+        FetchStatus::Ok,
+        b"from the broker".to_vec(),
+    )]);
     let module = memfd(&echo_module());
     let context = memfd(b"child context");
     // fd number in the child <- source fd here (moved high so no source sits on a target number).
@@ -245,10 +273,18 @@ fn main_with_fds_in_a_child_with_fds_2_to_7() {
     assert!(started);
     let summary = summary.expect("the marker and a 48-byte summary on fd 4");
     assert_eq!(summary.exit_code, exit::OK);
-    assert_eq!(status.code(), Some(exit::OK), "the exit status is the summary's exit code");
+    assert_eq!(
+        status.code(),
+        Some(exit::OK),
+        "the exit status is the summary's exit code"
+    );
     assert_eq!(w_out.join().unwrap(), b"child contextfrom the broker");
     let log = log_out.join().unwrap();
-    assert!(String::from_utf8_lossy(&log).contains("hi from the guest"), "{}", String::from_utf8_lossy(&log));
+    assert!(
+        String::from_utf8_lossy(&log).contains("hi from the guest"),
+        "{}",
+        String::from_utf8_lossy(&log)
+    );
     assert_eq!(fake.finish(), vec![(0, b"hi".to_vec())]);
     assert_eq!((summary.fetches, summary.witness_bytes), (1, 28));
 }
@@ -262,14 +298,22 @@ fn a_child_exits_with_the_summary_code() {
     let (broker, fake) = FakeBroker::spawn(vec![]);
     let module = memfd(&module(r#"(func (export "run") (result i32) unreachable)"#));
     let context = memfd(b"");
-    let plan: Vec<(RawFd, OwnedFd)> =
-        [(2, &log), (3, &w), (4, &summary), (5, &broker.into()), (6, &module), (7, &context)]
-            .into_iter()
-            .map(|(t, s): (RawFd, &OwnedFd)| (t, dup_high(s.as_raw_fd())))
-            .collect();
+    let plan: Vec<(RawFd, OwnedFd)> = [
+        (2, &log),
+        (3, &w),
+        (4, &summary),
+        (5, &broker.into()),
+        (6, &module),
+        (7, &context),
+    ]
+    .into_iter()
+    .map(|(t, s): (RawFd, &OwnedFd)| (t, dup_high(s.as_raw_fd())))
+    .collect();
     let pairs: Vec<(RawFd, RawFd)> = plan.iter().map(|(t, s)| (*t, s.as_raw_fd())).collect();
     let mut cmd = Command::new(std::env::current_exe().unwrap());
-    cmd.args(["--exact", "child_entry", "--test-threads=1"]).env(CHILD_ENV, GOOD_ARGS).stdout(Stdio::null());
+    cmd.args(["--exact", "child_entry", "--test-threads=1"])
+        .env(CHILD_ENV, GOOD_ARGS)
+        .stdout(Stdio::null());
     // SAFETY: only dup2 between fork and exec.
     unsafe {
         cmd.pre_exec(move || {

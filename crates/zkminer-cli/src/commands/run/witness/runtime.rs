@@ -68,20 +68,25 @@ use zkminer_chain::auction::{risc_zero_groth16_v1_id, PROVER_GRACE_SECS};
 use zkminer_chain::binding::check_journal_binding;
 use zkminer_chain::client::ChainClient;
 use zkminer_chain::da::{
-    estimate_fulfil_da_bytes, Backlog, BacklogReader, BacklogReading, BacklogSource, DaCapPolicy, Decision,
-    NonceRuleConfig, SealSpec,
+    estimate_fulfil_da_bytes, Backlog, BacklogReader, BacklogReading, BacklogSource, DaCapPolicy,
+    Decision, NonceRuleConfig, SealSpec,
 };
-use zkminer_chain::descriptor::{compute_descriptor_hash, fetch_job_descriptor_checked_with_form, FetchedDescriptor, SubmissionForm};
-use zkminer_chain::governance::{AbortReason as GovAbort, GovernanceConfig, GovernanceView, GovernanceWatcher};
+use zkminer_chain::descriptor::{
+    compute_descriptor_hash, fetch_job_descriptor_checked_with_form, FetchedDescriptor,
+    SubmissionForm,
+};
+use zkminer_chain::governance::{
+    AbortReason as GovAbort, GovernanceConfig, GovernanceView, GovernanceWatcher,
+};
 use zkminer_chain::jobs::{
-    fulfill_gas_formula, ClaimOutcome, ClaimQuote, FulfilDa, HashedFulfil, JobInfo, JOB_STATUS_FULFILLED, JOB_STATUS_LOCKED,
-    JOB_STATUS_OPEN, MAX_JOURNAL_BYTES, MAX_REOPEN_COUNT,
+    fulfill_gas_formula, ClaimOutcome, ClaimQuote, FulfilDa, HashedFulfil, JobInfo,
+    JOB_STATUS_FULFILLED, JOB_STATUS_LOCKED, JOB_STATUS_OPEN, MAX_JOURNAL_BYTES, MAX_REOPEN_COUNT,
 };
 use zkminer_chain::rpc_meter::{with_lane, Lane};
+use zkminer_config::witness::RetentionConfig;
 #[cfg(target_os = "linux")]
 use zkminer_config::witness::SandboxModeConfig;
 use zkminer_config::witness::{effective_summary, rate_expiry, validate, WitnessConfig};
-use zkminer_config::witness::RetentionConfig;
 use zkminer_config::ZkMinerConfig;
 use zkminer_contracts::bindings::{JobDescriptor, JobRecord};
 use zkminer_prover::dispatcher::{JournalDivergence, WitnessProveOutcome};
@@ -102,7 +107,8 @@ use zkminer_witness_host::pipeline::{
 use zkminer_witness_host::spawner::Spawner;
 use zkminer_witness_host::store_open::open_store;
 use zkminer_witness_store::{
-    revalidate, BundleKey, BundleRef, HostProfile, Store, StoreError, TerminalProof, TerminalState, BUNDLE_JSON_ALLOWANCE,
+    revalidate, BundleKey, BundleRef, HostProfile, Store, StoreError, TerminalProof, TerminalState,
+    BUNDLE_JSON_ALLOWANCE,
 };
 
 use super::super as run;
@@ -113,15 +119,16 @@ const PROBE_BINARY: &str = zkminer_witness_sandbox::probe::PROBE_BINARY;
 #[cfg(windows)]
 const PROBE_BINARY: &str = paths::PROBE_BINARY;
 use super::policy::{
-    caller_admitted, caller_tally_key, card_room, claims_held_reason, deadline_fits, device_caller_tally_key,
-    device_tally_key, divergence_reusable, elf_image_id_outcome, eligible_cards, estimate_prove_secs,
-    fixed_allowance_secs, host_max_guest_cycles_over, CardPlan,
-    fulfils_besides, funds_cover, gate_refusal_reason, held_lock_prove_sizes, host_max_guest_cycles,
+    caller_admitted, caller_tally_key, card_room, claims_held_reason, deadline_fits,
+    device_caller_tally_key, device_tally_key, divergence_reusable, elf_image_id_outcome,
+    eligible_cards, estimate_prove_secs, fixed_allowance_secs, fulfils_besides, funds_cover,
+    gate_refusal_reason, held_lock_prove_sizes, host_max_guest_cycles, host_max_guest_cycles_over,
     is_witness_input, lasts_until_terminal, not_claimable_reason, parse_session_cap, pin_lock_gone,
-    pin_read_needs_time, proving_cutoff, rate_secs_left, reservation_wei, segment_need, session_cap_admits, short,
-    tally_count, verdict_expires_at, verdict_plan, verdict_set_aside, watchdog_admits, ArtifactBudget, Blame,
-    PinFacts, PinRead, ProvePlan, ReservationInputs, POST_LOCK_CALLER_LIMIT, POST_LOCK_CLASSES,
-    POST_LOCK_DEVICE_LIMIT, POST_LOCK_TALLY_TTL_SECS, RISC0_CPU_CONSERVATIVE_CPS, SERVING_OFF_SET_ASIDE,
+    pin_read_needs_time, proving_cutoff, rate_secs_left, reservation_wei, segment_need,
+    session_cap_admits, short, tally_count, verdict_expires_at, verdict_plan, verdict_set_aside,
+    watchdog_admits, ArtifactBudget, Blame, CardPlan, PinFacts, PinRead, ProvePlan,
+    ReservationInputs, POST_LOCK_CALLER_LIMIT, POST_LOCK_CLASSES, POST_LOCK_DEVICE_LIMIT,
+    POST_LOCK_TALLY_TTL_SECS, RISC0_CPU_CONSERVATIVE_CPS, SERVING_OFF_SET_ASIDE,
     UNSERVED_SET_ASIDE, VERDICT_UNTIL_TERMINAL,
 };
 use super::{known_class, note_class, Class, Route};
@@ -197,7 +204,9 @@ fn shutting_down() -> bool {
 
 /// Runs store I/O, hashing and image-id derivation off the async runtime.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| anyhow!("blocking task: {e}"))
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| anyhow!("blocking task: {e}"))
 }
 
 /// What the runtime knows of a job's task.
@@ -244,7 +253,13 @@ struct Task {
 
 impl Task {
     fn new(token: AbortToken, phase: Phase) -> Self {
-        Task { token, phase, card: None, prove_secs: 0, queued: false }
+        Task {
+            token,
+            phase,
+            card: None,
+            prove_secs: 0,
+            queued: false,
+        }
     }
 }
 
@@ -340,16 +355,26 @@ fn take_card(
             let options: Vec<(Option<String>, u64)> = if fits.is_empty() {
                 vec![(None, any_card_secs)]
             } else {
-                fits.iter().map(|(d, secs)| (Some(d.clone()), *secs)).collect()
+                fits.iter()
+                    .map(|(d, secs)| (Some(d.clone()), *secs))
+                    .collect()
             };
             let Some((card, secs, _)) = options
                 .into_iter()
                 .map(|(card, secs)| {
-                    let need = q.wait_secs.saturating_add(ahead(card.as_ref())).saturating_add(secs);
+                    let need = q
+                        .wait_secs
+                        .saturating_add(ahead(card.as_ref()))
+                        .saturating_add(secs);
                     (card, secs, need)
                 })
                 .filter(|(_, _, need)| {
-                    deadline_fits(q.window, *need, run::DEADLINE_FULFILL_MARGIN_SECS, run::MIN_ATTEMPT_BUDGET_SECS)
+                    deadline_fits(
+                        q.window,
+                        *need,
+                        run::DEADLINE_FULFILL_MARGIN_SECS,
+                        run::MIN_ATTEMPT_BUDGET_SECS,
+                    )
                 })
                 .min_by_key(|(_, _, need)| *need)
             else {
@@ -409,7 +434,10 @@ impl WitnessRelease {
 impl Drop for WitnessRelease {
     fn drop(&mut self) {
         let mut tasks = lock(&self.rt.tasks);
-        if tasks.get(&self.jid).is_some_and(|t| t.phase == Phase::Releasing) {
+        if tasks
+            .get(&self.jid)
+            .is_some_and(|t| t.phase == Phase::Releasing)
+        {
             tasks.remove(&self.jid);
         }
     }
@@ -437,7 +465,9 @@ struct TaskEntry {
 
 impl Drop for TaskEntry {
     fn drop(&mut self) {
-        let held_card = lock(&self.rt.tasks).remove(&self.job_id).is_some_and(|t| t.phase.holds_card());
+        let held_card = lock(&self.rt.tasks)
+            .remove(&self.job_id)
+            .is_some_and(|t| t.phase.holds_card());
         // A witness lock that ends frees its card for a claim waiting for one.
         if held_card {
             self.rt.wake_card_waits();
@@ -483,11 +513,18 @@ struct Candidate {
 impl Candidate {
     fn from_sim(s: Simulated, elf: Vec<u8>) -> Self {
         let n = s.per_po2.len().max(1) as u64;
-        let execute_ms = s.record.execute_ms_per_po2.unwrap_or_else(|| (s.timings.execute.as_millis() as u64).div_ceil(n));
+        let execute_ms = s
+            .record
+            .execute_ms_per_po2
+            .unwrap_or_else(|| (s.timings.execute.as_millis() as u64).div_ceil(n));
         Self {
             bundle: s.bundle,
             journal: s.journal,
-            per_po2: s.per_po2.iter().map(|p| (p.po2, p.cycles, p.segment_bytes, p.peak_host_bytes)).collect(),
+            per_po2: s
+                .per_po2
+                .iter()
+                .map(|p| (p.po2, p.cycles, p.segment_bytes, p.peak_host_bytes))
+                .collect(),
             simulation_secs: (s.timings.builder + s.timings.execute).as_secs_f64(),
             execute_secs_per_po2: execute_ms.div_ceil(1000),
             record: s.record,
@@ -513,7 +550,11 @@ struct WitnessPlan {
 impl WitnessPlan {
     /// Over every card: the slowest rate and the largest fixed allowance.
     fn all(&self) -> ProvePlan {
-        ProvePlan::over(self.cards.iter().map(|c| (c.cps, c.fixed_secs)), self.margin).unwrap_or(self.floor)
+        ProvePlan::over(
+            self.cards.iter().map(|c| (c.cps, c.fixed_secs)),
+            self.margin,
+        )
+        .unwrap_or(self.floor)
     }
 
     /// The plan a proof of `cycles` (its execute `execute_secs`) is sized at, and the cards it may run
@@ -527,8 +568,14 @@ impl WitnessPlan {
         proving_timeout_secs: u64,
         fits_window: impl Fn(u64) -> bool,
     ) -> (ProvePlan, Vec<CardPlan>) {
-        let eligible =
-            eligible_cards(&self.cards, self.margin, cycles, execute_secs, proving_timeout_secs, fits_window);
+        let eligible = eligible_cards(
+            &self.cards,
+            self.margin,
+            cycles,
+            execute_secs,
+            proving_timeout_secs,
+            fits_window,
+        );
         match ProvePlan::over(eligible.iter().map(|c| (c.cps, c.fixed_secs)), self.margin) {
             Some(plan) => (plan, eligible),
             None => (self.all(), Vec::new()),
@@ -620,20 +667,36 @@ struct LockFailure {
 
 impl LockFailure {
     /// A failure on `slot` (quarantined or not when the attempt ran) of the caller's guest.
-    fn on(slot: Option<String>, class: PostLockFailureClass, quarantined: &HashSet<String>) -> Self {
+    fn on(
+        slot: Option<String>,
+        class: PostLockFailureClass,
+        quarantined: &HashSet<String>,
+    ) -> Self {
         let caller = slot.as_ref().is_some_and(|s| !quarantined.contains(s));
-        Self { slot, class, caller }
+        Self {
+            slot,
+            class,
+            caller,
+        }
     }
 
     /// A failure no device or caller caused: this host's (no card, no time left) or governance's.
     fn host(class: PostLockFailureClass) -> Self {
-        Self { slot: None, class, caller: false }
+        Self {
+            slot: None,
+            class,
+            caller: false,
+        }
     }
 
     /// A failure on the chain side after a proof (gas, RPC, blockspace), counted for the caller as
     /// every post-lock failure was.
     fn chain() -> Self {
-        Self { slot: None, class: PostLockFailureClass::GasOrRpc, caller: true }
+        Self {
+            slot: None,
+            class: PostLockFailureClass::GasOrRpc,
+            caller: true,
+        }
     }
 }
 
@@ -744,7 +807,9 @@ impl WitnessRuntime {
         let w = &config.witness;
         if run::watch_only() {
             if w.enabled {
-                tracing::info!("witness jobs: watch-only never runs builders; each is reported, not simulated");
+                tracing::info!(
+                    "witness jobs: watch-only never runs builders; each is reported, not simulated"
+                );
             }
             return None;
         }
@@ -784,7 +849,9 @@ impl WitnessRuntime {
             state,
             journal,
             config,
-            config_path.map(PathBuf::from).unwrap_or_else(ZkMinerConfig::default_path),
+            config_path
+                .map(PathBuf::from)
+                .unwrap_or_else(ZkMinerConfig::default_path),
             gov,
             backlog,
             da_policy,
@@ -794,7 +861,10 @@ impl WitnessRuntime {
         rt.open_store().await;
         if w.enabled {
             // §19: the effective configuration, whether or not serving then starts.
-            tracing::info!("{}", effective_summary(w, config.retention.as_ref(), config.broker.as_ref()));
+            tracing::info!(
+                "{}",
+                effective_summary(w, config.retention.as_ref(), config.broker.as_ref())
+            );
             // In the background: the self-tests and the broker start take seconds (minutes, bounded,
             // when something is wedged), and the brain and every inline job go on meanwhile. A start
             // that fails is tried again with the hourly self-tests.
@@ -834,7 +904,10 @@ impl WitnessRuntime {
             journal: journal.clone(),
             witness: w.clone(),
             retention: config.retention.clone(),
-            rate_expires: w.hemi_per_eth_expires.as_deref().and_then(|s| rate_expiry(s).ok()),
+            rate_expires: w
+                .hemi_per_eth_expires
+                .as_deref()
+                .and_then(|s| rate_expiry(s).ok()),
             secret_path,
             store: Mutex::new(None),
             serving: Mutex::new(None),
@@ -879,8 +952,14 @@ impl WitnessRuntime {
     /// Opens the retention store (never creating it). Unavailable: every witness lock is kept,
     /// paged, and the store is tried again on each store pass.
     async fn open_store(&self) {
-        let Some(r) = self.retention.clone() else { return };
-        let (chain, router, prover) = (self.client.chain_id, self.client.hemi_prove, self.client.address);
+        let Some(r) = self.retention.clone() else {
+            return;
+        };
+        let (chain, router, prover) = (
+            self.client.chain_id,
+            self.client.hemi_prove,
+            self.client.address,
+        );
         match blocking(move || open_store(&r, chain, router, prover)).await {
             Ok(Ok(s)) => {
                 let report = s.open_report();
@@ -917,7 +996,10 @@ impl WitnessRuntime {
     fn abort_simulations(&self, reason: AbortReason) {
         for (jid, t) in lock(&self.tasks).iter() {
             if t.phase.abortable() && t.token.abort(reason) {
-                tracing::info!("witness job {}: simulation aborted ({reason:?})", short(*jid));
+                tracing::info!(
+                    "witness job {}: simulation aborted ({reason:?})",
+                    short(*jid)
+                );
             }
         }
     }
@@ -925,7 +1007,9 @@ impl WitnessRuntime {
     /// Starts serving from the configuration the miner started with, unless a start is running, the
     /// configuration file switched serving off, or it was never enabled. `true` when it ran.
     async fn try_start_serving(self: &Arc<Self>) -> bool {
-        let Some(config) = lock(&self.serve).clone() else { return false };
+        let Some(config) = lock(&self.serve).clone() else {
+            return false;
+        };
         if self.switched_off.load(Ordering::SeqCst) || self.starting.swap(true, Ordering::SeqCst) {
             return false;
         }
@@ -936,7 +1020,12 @@ impl WitnessRuntime {
 
     async fn start_serving(self: &Arc<Self>, config: &ZkMinerConfig) {
         let w = &config.witness;
-        if let Err(e) = validate(w, config.retention.as_ref(), config.broker.as_ref(), chrono::Utc::now().timestamp()) {
+        if let Err(e) = validate(
+            w,
+            config.retention.as_ref(),
+            config.broker.as_ref(),
+            chrono::Utc::now().timestamp(),
+        ) {
             return self.disable(e.to_string());
         }
         // §5.3: witness jobs only on a deployment whose core code this host verified.
@@ -968,7 +1057,10 @@ impl WitnessRuntime {
         }
         if let Some(r) = &self.retention {
             if let Err(e) = std::fs::create_dir_all(&r.segment_dir) {
-                return self.disable(format!("the segment directory {}: {e}", r.segment_dir.display()));
+                return self.disable(format!(
+                    "the segment directory {}: {e}",
+                    r.segment_dir.display()
+                ));
             }
         }
         let bin = |configured: Option<&Path>, name: &str| -> Result<PathBuf, String> {
@@ -991,7 +1083,8 @@ impl WitnessRuntime {
             Ok(b) => b,
             Err(e) => return self.disable(e),
         };
-        if let Err(why) = bounded_self_test("sandbox", self.sandbox_self_test(&probe_binary)).await {
+        if let Err(why) = bounded_self_test("sandbox", self.sandbox_self_test(&probe_binary)).await
+        {
             return self.disable(why);
         }
         // The execute worker's build, asked before any requester's guest runs in it: what every bundle
@@ -1017,11 +1110,15 @@ impl WitnessRuntime {
         };
         let broker_client = broker.client.clone();
         let connector = broker.connector.clone();
-        if let Err(why) = bounded_self_test("broker", broker_self_test(&broker_client, &connector)).await {
+        if let Err(why) =
+            bounded_self_test("broker", broker_self_test(&broker_client, &connector)).await
+        {
             return self.disable(why);
         }
         if self.switched_off.load(Ordering::SeqCst) {
-            tracing::warn!("witness serving did not start: [witness] enabled = false in the configuration now");
+            tracing::warn!(
+                "witness serving did not start: [witness] enabled = false in the configuration now"
+            );
             return;
         }
         *lock(&self.serving) = Some(Arc::new(Serving {
@@ -1054,20 +1151,31 @@ impl WitnessRuntime {
         if self.sandbox_test_running.swap(true, Ordering::SeqCst) {
             return Err("the previous sandbox self-test has not finished".into());
         }
-        let (probe, secret, running) = (probe.to_path_buf(), self.secret_path.clone(), self.sandbox_test_running.clone());
+        let (probe, secret, running) = (
+            probe.to_path_buf(),
+            self.secret_path.clone(),
+            self.sandbox_test_running.clone(),
+        );
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let spawned = std::thread::Builder::new().name("witness-sandbox-self-test".into()).spawn(move || {
-            let report = zkminer_witness_sandbox::self_test(mode, &probe, &secret);
-            running.store(false, Ordering::SeqCst);
-            let _ = tx.send(report);
-        });
+        let spawned = std::thread::Builder::new()
+            .name("witness-sandbox-self-test".into())
+            .spawn(move || {
+                let report = zkminer_witness_sandbox::self_test(mode, &probe, &secret);
+                running.store(false, Ordering::SeqCst);
+                let _ = tx.send(report);
+            });
         if let Err(e) = spawned {
             self.sandbox_test_running.store(false, Ordering::SeqCst);
             return Err(format!("the sandbox self-test thread: {e}"));
         }
-        let report = rx.await.map_err(|_| "the sandbox self-test thread is gone".to_string())?;
+        let report = rx
+            .await
+            .map_err(|_| "the sandbox self-test thread is gone".to_string())?;
         if report.passed() {
-            tracing::info!("witness: sandbox self-test passed ({} checks)", report.checks.len());
+            tracing::info!(
+                "witness: sandbox self-test passed ({} checks)",
+                report.checks.len()
+            );
             Ok(())
         } else {
             Err(report
@@ -1088,17 +1196,25 @@ impl WitnessRuntime {
         }
         let (probe, running) = (probe.to_path_buf(), self.sandbox_test_running.clone());
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let spawned = std::thread::Builder::new().name("witness-sandbox-self-test".into()).spawn(move || {
-            let report = zkminer_witness_host::sandbox_check::self_test(&probe);
-            running.store(false, Ordering::SeqCst);
-            let _ = tx.send(report);
-        });
+        let spawned = std::thread::Builder::new()
+            .name("witness-sandbox-self-test".into())
+            .spawn(move || {
+                let report = zkminer_witness_host::sandbox_check::self_test(&probe);
+                running.store(false, Ordering::SeqCst);
+                let _ = tx.send(report);
+            });
         if let Err(e) = spawned {
             self.sandbox_test_running.store(false, Ordering::SeqCst);
             return Err(format!("the sandbox self-test thread: {e}"));
         }
-        let passed = rx.await.map_err(|_| "the sandbox self-test thread is gone".to_string())??;
-        tracing::info!("witness: sandbox self-test passed ({} checks in {} roles)", passed.checks, passed.roles);
+        let passed = rx
+            .await
+            .map_err(|_| "the sandbox self-test thread is gone".to_string())??;
+        tracing::info!(
+            "witness: sandbox self-test passed ({} checks in {} roles)",
+            passed.checks,
+            passed.roles
+        );
         Ok(())
     }
 
@@ -1125,39 +1241,57 @@ impl WitnessRuntime {
                 return SelfTestRound::NotEnabled;
             }
             tracing::warn!("witness serving did not start: trying again");
-            return if self.try_start_serving().await { SelfTestRound::StartRetried } else { SelfTestRound::Starting };
+            return if self.try_start_serving().await {
+                SelfTestRound::StartRetried
+            } else {
+                SelfTestRound::Starting
+            };
         };
         let (exited, cut_off) = {
             let mut b = lock(&s.broker);
             (b.exited(), b.cut_off())
         };
         let result = match exited {
-            _ if cut_off => Err("the connector cut the broker off (it broke the connector protocol) and killed it".into()),
+            _ if cut_off => Err(
+                "the connector cut the broker off (it broke the connector protocol) and killed it"
+                    .into(),
+            ),
             Some(status) => Err(format!("the broker exited ({status})")),
-            None => match bounded_self_test("sandbox", self.sandbox_self_test(&s.probe_binary)).await {
+            None => match bounded_self_test("sandbox", self.sandbox_self_test(&s.probe_binary))
+                .await
+            {
                 Err(why) => Err(why),
-                Ok(()) => bounded_self_test("broker", broker_self_test(&s.broker_client, &s.connector)).await,
+                Ok(()) => {
+                    bounded_self_test("broker", broker_self_test(&s.broker_client, &s.connector))
+                        .await
+                }
             },
         };
         // The execute worker's build again (its binary may have been replaced in place): new bundles
         // record it, and retained ones are revalidated against it.
         let result = match result {
-            Ok(()) => match execute_worker_build(&s.execute_binary, &s.cgroup_root, EXECUTE_BUILD_TIMEOUT).await {
-                Ok(build) => {
-                    let before = lock(&self.execute_build).replace(build.clone());
-                    if before.is_some_and(|b| b != build) {
-                        tracing::warn!("witness: the execute worker is now {build}");
+            Ok(()) => {
+                match execute_worker_build(&s.execute_binary, &s.cgroup_root, EXECUTE_BUILD_TIMEOUT)
+                    .await
+                {
+                    Ok(build) => {
+                        let before = lock(&self.execute_build).replace(build.clone());
+                        if before.is_some_and(|b| b != build) {
+                            tracing::warn!("witness: the execute worker is now {build}");
+                        }
+                        Ok(())
                     }
-                    Ok(())
+                    Err(e) => Err(format!("the execute worker's build handshake: {e}")),
                 }
-                Err(e) => Err(format!("the execute worker's build handshake: {e}")),
-            },
+            }
             Err(why) => Err(why),
         };
         match result {
             Ok(()) => {
                 // Not over a kill switch thrown while the tests ran.
-                if !self.switched_off.load(Ordering::SeqCst) && !self.enabled.swap(true, Ordering::SeqCst) {
+                if !self.switched_off.load(Ordering::SeqCst)
+                    && !self.enabled.swap(true, Ordering::SeqCst)
+                {
                     tracing::warn!("witness serving is back on: the self-tests passed");
                 }
                 SelfTestRound::Passed
@@ -1241,7 +1375,10 @@ impl WitnessRuntime {
         // A broker the connector cut off is treated as compromised: no more witness work until
         // the next self-test (which then fails) or a restart.
         if lock(&s.broker).cut_off() {
-            self.disable("the connector cut the broker off (it broke the connector protocol) and killed it".into());
+            self.disable(
+                "the connector cut the broker off (it broke the connector protocol) and killed it"
+                    .into(),
+            );
             return None;
         }
         Some(s)
@@ -1264,7 +1401,9 @@ impl WitnessRuntime {
         held: mpsc::UnboundedSender<(B256, u128, u64)>,
         done: mpsc::UnboundedSender<B256>,
     ) {
-        let first = lock(&self.brain).replace(BrainLink { held, done }).is_none();
+        let first = lock(&self.brain)
+            .replace(BrainLink { held, done })
+            .is_none();
         if first {
             tokio::spawn(self.clone().store_pass_loop());
         }
@@ -1285,7 +1424,9 @@ impl WitnessRuntime {
     /// claim in flight, a lock held or being released): what the drain waits for. A task that is
     /// still simulating holds no collateral and is aborted at shutdown.
     pub(crate) fn drives_lock(&self, jid: B256) -> bool {
-        lock(&self.tasks).get(&jid).is_some_and(|t| !matches!(t.phase, Phase::Simulating))
+        lock(&self.tasks)
+            .get(&jid)
+            .is_some_and(|t| !matches!(t.phase, Phase::Simulating))
     }
 
     /// The brain's view of the cards this tick: inline jobs still needing a card, the concurrency
@@ -1295,7 +1436,8 @@ impl WitnessRuntime {
     /// the miner runs): what a witness job is sized against and proven under from now on. A proof
     /// already running keeps the cap it started with, as an inline one does.
     pub(crate) fn note_proving_timeout(&self, timeout: Duration) {
-        self.proving_timeout_secs.store(timeout.as_secs(), Ordering::Relaxed);
+        self.proving_timeout_secs
+            .store(timeout.as_secs(), Ordering::Relaxed);
     }
 
     /// The per-attempt proving cap now (see `proving_timeout_secs`).
@@ -1305,11 +1447,17 @@ impl WitnessRuntime {
 
     /// A card freed since the brain's last view (an inline proof ended, or fewer inline jobs need
     /// one) wakes the claims waiting for one ([`Self::wake_card_waits`]).
-    pub(crate) fn note_cards(&self, inline_needing: usize, max_concurrent: usize, busy: Vec<String>) {
+    pub(crate) fn note_cards(
+        &self,
+        inline_needing: usize,
+        max_concurrent: usize,
+        busy: Vec<String>,
+    ) {
         let freed = {
             let mut cards = lock(&self.cards);
             let mut busy_now = lock(&self.busy_cards);
-            let freed = cards.is_some_and(|(inline, max)| inline_needing < inline || max_concurrent > max)
+            let freed = cards
+                .is_some_and(|(inline, max)| inline_needing < inline || max_concurrent > max)
                 || busy_now.iter().any(|c| !busy.contains(c));
             *busy_now = busy;
             *cards = Some((inline_needing, max_concurrent));
@@ -1327,7 +1475,10 @@ impl WitnessRuntime {
         if jids.is_empty() {
             return;
         }
-        tracing::debug!("witness: a card freed; {} claim(s) waiting for one looked at again", jids.len());
+        tracing::debug!(
+            "witness: a card freed; {} claim(s) waiting for one looked at again",
+            jids.len()
+        );
         let mut woken = lock(&self.woken);
         if woken.len() >= PER_JOB_CAP {
             woken.clear();
@@ -1338,7 +1489,10 @@ impl WitnessRuntime {
     /// Witness locks held (or being recovered) or being claimed here: each holds a card.
     #[cfg(test)]
     fn witness_locks(&self) -> usize {
-        lock(&self.tasks).values().filter(|t| t.phase.holds_card()).count()
+        lock(&self.tasks)
+            .values()
+            .filter(|t| t.phase.holds_card())
+            .count()
     }
 
     /// [`take_card`] on this runtime's tasks and the brain's latest view of the cards, for a job
@@ -1397,7 +1551,9 @@ impl WitnessRuntime {
         }
         *lock(&self.undecided) = undecided.into_iter().collect();
         if !self.brain_recovered.swap(true, Ordering::SeqCst) {
-            tracing::info!("witness: the brain's recovery pass handed over every witness lock it decided");
+            tracing::info!(
+                "witness: the brain's recovery pass handed over every witness lock it decided"
+            );
         }
     }
 
@@ -1407,7 +1563,8 @@ impl WitnessRuntime {
         if lock(&self.journal).witness_bundle(job_id).is_some() {
             return true;
         }
-        self.store().is_some_and(|s| s.pins().iter().any(|p| p.job_id == job_id))
+        self.store()
+            .is_some_and(|s| s.pins().iter().any(|p| p.job_id == job_id))
     }
 
     /// Takes a lock the brain's recovery is about to release (its room rule: too close to the deadline
@@ -1423,7 +1580,10 @@ impl WitnessRuntime {
             return ReleaseClaim::NotWitness;
         }
         tasks.insert(jid, Task::new(AbortToken::new(), Phase::Releasing));
-        ReleaseClaim::Witness(WitnessRelease { rt: self.clone(), jid })
+        ReleaseClaim::Witness(WitnessRelease {
+            rt: self.clone(),
+            jid,
+        })
     }
 
     /// Before a lock of `jid` is released other than by its own failure (the brain's room rule, a
@@ -1441,12 +1601,17 @@ impl WitnessRuntime {
     /// the job is terminal stays as it is).
     async fn record_release_verdict(&self, jid: B256, why: &str) {
         if let Some(s) = self.store() {
-            let held = blocking(move || s.verdict(jid)).await.ok().and_then(|r| r.ok()).flatten();
+            let held = blocking(move || s.verdict(jid))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten();
             if held.is_some_and(|v| lasts_until_terminal(v.reason, v.expires_at)) {
                 return;
             }
         }
-        self.record_verdict(jid, Address::ZERO, SkipReason::PostLockFailure, why).await;
+        self.record_verdict(jid, Address::ZERO, SkipReason::PostLockFailure, why)
+            .await;
     }
 
     /// Fires every simulation's abort token (shutdown). Held locks are left to the drain: from here no
@@ -1462,7 +1627,12 @@ impl WitnessRuntime {
     }
 
     /// See [`super::route`].
-    pub(crate) fn route(self: &Arc<Self>, job: &TrackedJob, descriptor_hash: B256, claim_predicate_jobs: bool) -> Route {
+    pub(crate) fn route(
+        self: &Arc<Self>,
+        job: &TrackedJob,
+        descriptor_hash: B256,
+        claim_predicate_jobs: bool,
+    ) -> Route {
         let jid = job.info.job_id;
         if lock(&self.tasks).contains_key(&jid) {
             // Its task is at it (perhaps queued for a simulation slot): a reservation it holds stays.
@@ -1473,7 +1643,9 @@ impl WitnessRuntime {
             Some(Class::Inline) => Route::Inline,
             Some(Class::Witness) => self.offer(job, descriptor_hash, claim_predicate_jobs),
             None => {
-                if !self.serving_enabled() || !caller_admitted(&self.witness.callers, job.info.caller) {
+                if !self.serving_enabled()
+                    || !caller_admitted(&self.witness.callers, job.info.caller)
+                {
                     return Route::Inline;
                 }
                 self.classify(job, descriptor_hash, claim_predicate_jobs);
@@ -1484,7 +1656,12 @@ impl WitnessRuntime {
 
     /// Reads an allowlisted caller's job's descriptor (with its submission form) to tell a witness
     /// job from an inline one.
-    fn classify(self: &Arc<Self>, job: &TrackedJob, descriptor_hash: B256, claim_predicate_jobs: bool) {
+    fn classify(
+        self: &Arc<Self>,
+        job: &TrackedJob,
+        descriptor_hash: B256,
+        claim_predicate_jobs: bool,
+    ) {
         let jid = job.info.job_id;
         {
             let mut c = lock(&self.classifying);
@@ -1521,20 +1698,30 @@ impl WitnessRuntime {
                             }
                             d.insert(jid, f);
                         }
-                        tracing::info!("witness job {}: classified (caller {})", short(jid), job.info.caller);
+                        tracing::info!(
+                            "witness job {}: classified (caller {})",
+                            short(jid),
+                            job.info.caller
+                        );
                         rt.offer(&job, descriptor_hash, claim_predicate_jobs);
                     } else {
                         note_class(jid, Class::Inline);
                     }
                 }
-                Ok(Err(e)) if e.downcast_ref::<zkminer_chain::descriptor::UndecodableDescriptor>().is_some() => {
+                Ok(Err(e))
+                    if e.downcast_ref::<zkminer_chain::descriptor::UndecodableDescriptor>()
+                        .is_some() =>
+                {
                     // Not decodable from its submit transaction: never a witness job this host can
                     // serve. The inline path makes its own verdict.
                     lock(&rt.classifying).remove(&jid);
                     note_class(jid, Class::Inline);
                 }
                 Ok(Err(e)) => {
-                    tracing::debug!("witness: classifying {} failed ({e:#}); retrying", short(jid));
+                    tracing::debug!(
+                        "witness: classifying {} failed ({e:#}); retrying",
+                        short(jid)
+                    );
                     lock(&rt.classifying).insert(jid, Some(Instant::now() + CLASSIFY_RETRY));
                 }
                 Err(_) => {
@@ -1556,7 +1743,12 @@ impl WitnessRuntime {
     /// Starts a known witness job's task unless one runs, a verdict holds, or it is not served, and
     /// says how the brain treats the job meanwhile: a job this host does not serve now is set aside
     /// ([`Route::WitnessUnserved`]), as the inline path sets aside one it cannot claim.
-    fn offer(self: &Arc<Self>, job: &TrackedJob, descriptor_hash: B256, claim_predicate_jobs: bool) -> Route {
+    fn offer(
+        self: &Arc<Self>,
+        job: &TrackedJob,
+        descriptor_hash: B256,
+        claim_predicate_jobs: bool,
+    ) -> Route {
         let jid = job.info.job_id;
         let unserved = |wait| Route::WitnessUnserved { wait };
         // Not served for good (not admitted, serving off, bound jobs off): room it reserved goes.
@@ -1598,7 +1790,11 @@ impl WitnessRuntime {
         // a look at it here renews it too.
         run::collateral::renew(jid);
         let now = now_unix();
-        if let Some(until) = lock(&self.verdict_until).get(&jid).copied().filter(|t| *t > now) {
+        if let Some(until) = lock(&self.verdict_until)
+            .get(&jid)
+            .copied()
+            .filter(|t| *t > now)
+        {
             // A deferral for want of a card, which has freed since, holds it back no longer.
             if !lock(&self.woken).contains(&jid) {
                 return unserved(verdict_set_aside(until, now));
@@ -1639,7 +1835,10 @@ impl WitnessRuntime {
         }
         let (rt, job) = (self.clone(), job.clone());
         tokio::spawn(async move {
-            let _entry = TaskEntry { rt: rt.clone(), job_id: jid };
+            let _entry = TaskEntry {
+                rt: rt.clone(),
+                job_id: jid,
+            };
             let locked = rt.simulate_and_lock(&job, descriptor_hash, &token).await;
             match locked {
                 Some(l) => rt.run_locked(l).await,
@@ -1654,7 +1853,10 @@ impl WitnessRuntime {
     fn abort_simulation(&self, jid: B256, reason: AbortReason) {
         if let Some(t) = lock(&self.tasks).get(&jid) {
             if t.phase.abortable() && t.token.abort(reason) {
-                tracing::info!("witness job {}: simulation aborted ({reason:?})", short(jid));
+                tracing::info!(
+                    "witness job {}: simulation aborted ({reason:?})",
+                    short(jid)
+                );
             }
         }
     }
@@ -1693,20 +1895,34 @@ impl WitnessRuntime {
     /// `po2s` (the host's sizes) only seed the floor when no card is enabled.
     async fn prove_plan(&self, po2s: &[u8]) -> WitnessPlan {
         let cards = run::current_risc0_cards(&self.state, true).await;
-        let vram: std::collections::HashMap<String, Option<u64>> = zkminer_prover::engine::worker_pool()
-            .map(|p| p.risc0_slots().into_iter().map(|(slot, _, vram)| (slot, vram)).collect())
-            .unwrap_or_default();
+        let vram: std::collections::HashMap<String, Option<u64>> =
+            zkminer_prover::engine::worker_pool()
+                .map(|p| {
+                    p.risc0_slots()
+                        .into_iter()
+                        .map(|(slot, _, vram)| (slot, vram))
+                        .collect()
+                })
+                .unwrap_or_default();
         let st = self.state.read().await;
         let margin = st.runtime_settings.deadline_safety_margin;
-        let margin = if margin.is_finite() && margin >= 1.0 { margin } else { 1.0 };
-        let suite = st.benchmark_results.as_ref().filter(|s| !run::is_synthetic_suite(s));
+        let margin = if margin.is_finite() && margin >= 1.0 {
+            margin
+        } else {
+            1.0
+        };
+        let suite = st
+            .benchmark_results
+            .as_ref()
+            .filter(|s| !run::is_synthetic_suite(s));
         let cards = cards
             .iter()
             .map(|c| {
                 let row = suite.and_then(|s| {
-                    s.device_benchmarks
-                        .iter()
-                        .find(|d| d.device_id == c.device && d.prover_backend == zkminer_prover_protocol::BACKEND_RISC0)
+                    s.device_benchmarks.iter().find(|d| {
+                        d.device_id == c.device
+                            && d.prover_backend == zkminer_prover_protocol::BACKEND_RISC0
+                    })
                 });
                 let cpu = c.device == "cpu";
                 // Priced down above the largest size the card's VRAM holds, as admission prices it.
@@ -1725,7 +1941,11 @@ impl WitnessRuntime {
                     }
                 });
                 let fixed_secs = fixed_allowance_secs(row.and_then(|r| r.wrap_secs()), cpu);
-                CardPlan { device: c.device.clone(), cps, fixed_secs }
+                CardPlan {
+                    device: c.device.clone(),
+                    cps,
+                    fixed_secs,
+                }
             })
             .collect();
         WitnessPlan {
@@ -1793,26 +2013,44 @@ impl WitnessRuntime {
                 unavailable.fetch_add(1, Ordering::SeqCst);
                 None
             };
-            let Some(pool) = zkminer_prover::engine::worker_pool() else { return give_up() };
-            if pool.measure_worker_count(zkminer_prover_protocol::BACKEND_RISC0).filter(|n| *n > 0).is_none() {
+            let Some(pool) = zkminer_prover::engine::worker_pool() else {
+                return give_up();
+            };
+            if pool
+                .measure_worker_count(zkminer_prover_protocol::BACKEND_RISC0)
+                .filter(|n| *n > 0)
+                .is_none()
+            {
                 return give_up();
             }
             let deadline = Instant::now() + IMAGE_ID_TIMEOUT;
             let id = loop {
                 let left = deadline.saturating_duration_since(Instant::now());
-                match pool.derive_program_id(zkminer_prover_protocol::BACKEND_RISC0, elf, Some(left.max(Duration::from_secs(5)))) {
+                match pool.derive_program_id(
+                    zkminer_prover_protocol::BACKEND_RISC0,
+                    elf,
+                    Some(left.max(Duration::from_secs(5))),
+                ) {
                     Ok(d) => break B256::from(d.program_id),
                     Err(e) => {
-                        let busy = e.downcast_ref::<zkminer_prover_protocol::types::MeasureSlotsBusy>().is_some()
-                            || e.downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>().is_some_and(|h| !h.attempted)
-                            || e.downcast_ref::<zkminer_prover_protocol::types::MeasureWorkerGone>().is_some();
+                        let busy = e
+                            .downcast_ref::<zkminer_prover_protocol::types::MeasureSlotsBusy>()
+                            .is_some()
+                            || e.downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>(
+                            )
+                            .is_some_and(|h| !h.attempted)
+                            || e.downcast_ref::<zkminer_prover_protocol::types::MeasureWorkerGone>(
+                            )
+                            .is_some();
                         if busy && Instant::now() + IMAGE_ID_RETRY < deadline {
                             std::thread::sleep(IMAGE_ID_RETRY);
                             continue;
                         }
                         tracing::warn!("witness: deriving an ELF's image id failed: {e:#}");
                         // The worker refused the bytes: not an ELF it knows (a verdict on them).
-                        if e.downcast_ref::<zkminer_prover_protocol::types::ProgramIdRefused>().is_some() {
+                        if e.downcast_ref::<zkminer_prover_protocol::types::ProgramIdRefused>()
+                            .is_some()
+                        {
                             return None;
                         }
                         return give_up();
@@ -1847,7 +2085,8 @@ impl WitnessRuntime {
             execute_binary: serving.execute_binary.clone(),
             host_maxima: zkminer_witness_host::pipeline::host_maxima(
                 w,
-                w.max_guest_cycles.unwrap_or_else(|| plan.max_guest_cycles(self.proving_timeout().as_secs())),
+                w.max_guest_cycles
+                    .unwrap_or_else(|| plan.max_guest_cycles(self.proving_timeout().as_secs())),
             ),
             po2s,
             // Any of its cards may prove the job: over the cap at one is a skip.
@@ -1870,14 +2109,22 @@ impl WitnessRuntime {
             return false;
         }
         let now = now_unix();
-        if lock(&self.verdict_until).get(&jid).is_some_and(|t| *t > now) {
+        if lock(&self.verdict_until)
+            .get(&jid)
+            .is_some_and(|t| *t > now)
+        {
             return true;
         }
         let s = store.clone();
         match blocking(move || s.verdict(jid)).await {
             Ok(Ok(Some(v))) if v.expires_at > now => {
                 lock(&self.verdict_until).insert(jid, v.expires_at);
-                tracing::debug!("witness job {}: verdict {:?} holds until {}", short(jid), v.reason, v.expires_at);
+                tracing::debug!(
+                    "witness job {}: verdict {:?} holds until {}",
+                    short(jid),
+                    v.reason,
+                    v.expires_at
+                );
                 true
             }
             _ => false,
@@ -1895,8 +2142,10 @@ impl WitnessRuntime {
         if !keeps_reservation(reason) {
             run::collateral::unreserve(jid);
         }
-        let retry = (keeps_reservation(reason) && run::collateral::is_reserved(jid)).then_some(CAP_WAIT_RETRY_SECS);
-        self.record_verdict_with(jid, caller, reason, detail, retry).await;
+        let retry = (keeps_reservation(reason) && run::collateral::is_reserved(jid))
+            .then_some(CAP_WAIT_RETRY_SECS);
+        self.record_verdict_with(jid, caller, reason, detail, retry)
+            .await;
     }
 
     /// `jid` passed every gate but the collateral room its claim needs, which locks held here take:
@@ -1904,18 +2153,36 @@ impl WitnessRuntime {
     /// leave it free as those locks settle, and is looked at again in [`CAP_WAIT_RETRY_SECS`].
     async fn wait_for_room(&self, jid: B256, caller: Address, wait: CapWait, step: &str) {
         if run::collateral::reserve(jid, wait.exposure, wait.caps) {
-            let detail = format!("{step}: {}; its room is reserved until they settle", wait.why);
-            self.record_verdict_with(jid, caller, SkipReason::NotAdmitted, &detail, Some(CAP_WAIT_RETRY_SECS)).await;
+            let detail = format!(
+                "{step}: {}; its room is reserved until they settle",
+                wait.why
+            );
+            self.record_verdict_with(
+                jid,
+                caller,
+                SkipReason::NotAdmitted,
+                &detail,
+                Some(CAP_WAIT_RETRY_SECS),
+            )
+            .await;
         } else {
             // Its submitter held room for as long as it may, or another job holds the room it would
             // keep: it waits as any job does.
             let detail = format!("{step}: {}; no room reserved for it (one waiting job per submitter, one for a program's or the stake's room, at most 30 minutes at a stretch)", wait.why);
-            self.record_verdict_with(jid, caller, SkipReason::NotAdmitted, &detail, None).await;
+            self.record_verdict_with(jid, caller, SkipReason::NotAdmitted, &detail, None)
+                .await;
         }
     }
 
     /// [`Self::record_verdict`], with the retry after `ttl_secs` instead of its plan's when given.
-    async fn record_verdict_with(&self, jid: B256, caller: Address, reason: SkipReason, detail: &str, ttl_secs: Option<u64>) {
+    async fn record_verdict_with(
+        &self,
+        jid: B256,
+        caller: Address,
+        reason: SkipReason,
+        detail: &str,
+        ttl_secs: Option<u64>,
+    ) {
         // Only a deferral waits for a card; a judgement of the job is not woken by one.
         if reason != SkipReason::NotAdmitted {
             lock(&self.card_waits).remove(&jid);
@@ -1925,7 +2192,11 @@ impl WitnessRuntime {
         let last = match &store {
             Some(s) => {
                 let s = s.clone();
-                blocking(move || s.verdict(jid)).await.ok().and_then(|r| r.ok()).flatten()
+                blocking(move || s.verdict(jid))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .flatten()
             }
             None => None,
         };
@@ -1961,15 +2232,23 @@ impl WitnessRuntime {
             };
             match blocking(move || s.put_verdict(&rec)).await {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::warn!("witness job {}: verdict not persisted: {e}", short(jid)),
-                Err(e) => tracing::warn!("witness job {}: verdict not persisted: {e:#}", short(jid)),
+                Ok(Err(e)) => {
+                    tracing::warn!("witness job {}: verdict not persisted: {e}", short(jid))
+                }
+                Err(e) => {
+                    tracing::warn!("witness job {}: verdict not persisted: {e:#}", short(jid))
+                }
             }
         }
         // A final verdict the job's failed simulations of several reasons forced (not this reason's
         // own budget) blames no caller: a stale node can be behind every one of them. Finality does
         // not depend on the jitter.
         let forced = plan.final_verdict && !verdict_plan(reason, carry.prior, 0.0).final_verdict;
-        let blamed = if forced { None } else { lock(&self.blame).note_verdict(caller, reason, &plan) };
+        let blamed = if forced {
+            None
+        } else {
+            lock(&self.blame).note_verdict(caller, reason, &plan)
+        };
         tracing::info!(
             "witness job {}: skipped — {reason:?} (attempt {}, {}){}: {}",
             short(jid),
@@ -1979,7 +2258,9 @@ impl WitnessRuntime {
                 (true, false) => format!("final for {} s", plan.ttl_secs),
                 (false, false) => format!("retried in {} s", plan.ttl_secs),
             },
-            blamed.map_or(String::new(), |n| format!("; caller {caller} now has {n} failed job(s)")),
+            blamed.map_or(String::new(), |n| format!(
+                "; caller {caller} now has {n} failed job(s)"
+            )),
             zkminer_chain::programs::sanitize_log(detail)
         );
     }
@@ -2086,7 +2367,13 @@ impl WitnessRuntime {
     /// builder or data source runs again). Not before the execute worker's build is known (its
     /// handshake when serving starts), and never one that does not record its execute time (the
     /// prove's execute allowance).
-    async fn retained_candidate(&self, store: &Arc<Store>, jid: B256, dh: B256, po2s: &[u8]) -> Option<Candidate> {
+    async fn retained_candidate(
+        &self,
+        store: &Arc<Store>,
+        jid: B256,
+        dh: B256,
+        po2s: &[u8],
+    ) -> Option<Candidate> {
         lock(&self.execute_build).as_ref()?;
         let profile = self.host_profile(po2s)?;
         let (s, prover, idf) = (store.clone(), self.client.address, self.image_id_fn());
@@ -2101,7 +2388,11 @@ impl WitnessRuntime {
             Some(Candidate {
                 bundle: r,
                 journal,
-                per_po2: record.po2_results.iter().map(|p| (p.po2, p.cycles, p.segment_bytes, 0)).collect(),
+                per_po2: record
+                    .po2_results
+                    .iter()
+                    .map(|p| (p.po2, p.cycles, p.segment_bytes, 0))
+                    .collect(),
                 simulation_secs: 0.0,
                 execute_secs_per_po2: execute_ms.div_ceil(1000),
                 record,
@@ -2124,7 +2415,9 @@ impl WitnessRuntime {
         claims_held_reason(
             run::held_locks_only(),
             st.paused,
-            st.runtime_settings.disabled_backends.contains(zkminer_prover_protocol::BACKEND_RISC0),
+            st.runtime_settings
+                .disabled_backends
+                .contains(zkminer_prover_protocol::BACKEND_RISC0),
         )
     }
 
@@ -2138,12 +2431,19 @@ impl WitnessRuntime {
         claims_held_reason(
             run::held_locks_only(),
             st.paused,
-            st.runtime_settings.disabled_backends.contains(zkminer_prover_protocol::BACKEND_RISC0),
+            st.runtime_settings
+                .disabled_backends
+                .contains(zkminer_prover_protocol::BACKEND_RISC0),
         )
     }
 
     /// Everything before a witness lock (§5.2 steps 0–9). `None` when the job is not locked now.
-    async fn simulate_and_lock(self: &Arc<Self>, job: &TrackedJob, dh: B256, token: &AbortToken) -> Option<LockCtx> {
+    async fn simulate_and_lock(
+        self: &Arc<Self>,
+        job: &TrackedJob,
+        dh: B256,
+        token: &AbortToken,
+    ) -> Option<LockCtx> {
         let jid = job.info.job_id;
         let caller = job.info.caller;
         let store = self.store()?;
@@ -2168,7 +2468,10 @@ impl WitnessRuntime {
         // The governance watcher must be synced before any of its gates means anything; a host-side
         // wait, never a verdict on the job.
         if let Some(r) = self.gov.sync_refusal() {
-            tracing::debug!("witness job {}: waiting for the governance watcher ({r})", short(jid));
+            tracing::debug!(
+                "witness job {}: waiting for the governance watcher ({r})",
+                short(jid)
+            );
             return None;
         }
         if self.rate_expired() {
@@ -2179,14 +2482,16 @@ impl WitnessRuntime {
             return None;
         }
         // The job's record: still Open, the window a lock gets, the callback's gas.
-        let (rec, _) = match with_lane(Lane::PreClaim, self.client.read_job_record(jid, None)).await {
+        let (rec, _) = match with_lane(Lane::PreClaim, self.client.read_job_record(jid, None)).await
+        {
             Ok(r) => r,
             Err(e) => {
                 tracing::debug!("witness job {}: job record unreadable ({e:#})", short(jid));
                 return None;
             }
         };
-        if rec.status != JOB_STATUS_OPEN || rec.prover != Address::ZERO || rec.descriptor_hash != dh {
+        if rec.status != JOB_STATUS_OPEN || rec.prover != Address::ZERO || rec.descriptor_hash != dh
+        {
             return None;
         }
         // The descriptor and its submission form, from the submit transaction.
@@ -2195,21 +2500,45 @@ impl WitnessRuntime {
             Some(f) => f,
             None => match with_lane(
                 Lane::PreClaim,
-                tokio::time::timeout(FETCH_BUDGET, fetch_job_descriptor_checked_with_form(&self.client, jid, dh)),
+                tokio::time::timeout(
+                    FETCH_BUDGET,
+                    fetch_job_descriptor_checked_with_form(&self.client, jid, dh),
+                ),
             )
             .await
             {
                 Ok(Ok(f)) => f,
-                Ok(Err(e)) if e.downcast_ref::<zkminer_chain::descriptor::UndecodableDescriptor>().is_some() => {
-                    self.record_verdict(jid, caller, SkipReason::UnsupportedSubmission, &format!("{e:#}")).await;
+                Ok(Err(e))
+                    if e.downcast_ref::<zkminer_chain::descriptor::UndecodableDescriptor>()
+                        .is_some() =>
+                {
+                    self.record_verdict(
+                        jid,
+                        caller,
+                        SkipReason::UnsupportedSubmission,
+                        &format!("{e:#}"),
+                    )
+                    .await;
                     return None;
                 }
                 Ok(Err(e)) => {
-                    self.record_verdict(jid, caller, SkipReason::OperatorEndpoint, &format!("descriptor: {e:#}")).await;
+                    self.record_verdict(
+                        jid,
+                        caller,
+                        SkipReason::OperatorEndpoint,
+                        &format!("descriptor: {e:#}"),
+                    )
+                    .await;
                     return None;
                 }
                 Err(_) => {
-                    self.record_verdict(jid, caller, SkipReason::OperatorEndpoint, "descriptor fetch timed out").await;
+                    self.record_verdict(
+                        jid,
+                        caller,
+                        SkipReason::OperatorEndpoint,
+                        "descriptor fetch timed out",
+                    )
+                    .await;
                     return None;
                 }
             },
@@ -2220,17 +2549,32 @@ impl WitnessRuntime {
             return None;
         }
         if fetched.tx_from.is_some_and(|f| f != caller) {
-            self.record_verdict(jid, caller, SkipReason::UnsupportedSubmission, "the submit transaction's sender is not the job's caller").await;
+            self.record_verdict(
+                jid,
+                caller,
+                SkipReason::UnsupportedSubmission,
+                "the submit transaction's sender is not the job's caller",
+            )
+            .await;
             return None;
         }
         let po2s = self.host_po2s().await;
         if po2s.is_empty() {
-            self.record_verdict(jid, caller, SkipReason::ProveResources, "no enabled risc0 card has a job size").await;
+            self.record_verdict(
+                jid,
+                caller,
+                SkipReason::ProveResources,
+                "no enabled risc0 card has a job size",
+            )
+            .await;
             return None;
         }
         let plan = self.prove_plan(&po2s).await;
         let Some(prove_builds) = self.prove_worker_builds() else {
-            tracing::debug!("witness job {}: no risc0 prove worker has named its build yet", short(jid));
+            tracing::debug!(
+                "witness job {}: no risc0 prove worker has named its build yet",
+                short(jid)
+            );
             return None;
         };
         let execute_build = lock(&self.execute_build).clone()?;
@@ -2245,7 +2589,11 @@ impl WitnessRuntime {
 
         let (candidate, quote) = match self.retained_candidate(&store, jid, dh, &po2s).await {
             Some(c) => {
-                tracing::info!("witness job {}: reusing its retained bundle v{}", short(jid), c.bundle.version);
+                tracing::info!(
+                    "witness job {}: reusing its retained bundle v{}",
+                    short(jid),
+                    c.bundle.version
+                );
                 match self.chain_gates(&gate_input).await {
                     Ok(q) => (c, q),
                     Err(r) => {
@@ -2255,7 +2603,14 @@ impl WitnessRuntime {
                 }
             }
             None => {
-                let ctx = self.host_context(&serving, &store, po2s.clone(), &plan, prove_builds, execute_build);
+                let ctx = self.host_context(
+                    &serving,
+                    &store,
+                    po2s.clone(),
+                    &plan,
+                    prove_builds,
+                    execute_build,
+                );
                 let hooks = Hooks {
                     rt: self.clone(),
                     gate: gate_input.clone(),
@@ -2286,7 +2641,10 @@ impl WitnessRuntime {
                         let quote = lock(&hooks.quote).take();
                         let elf = lock(&hooks.elf).take();
                         let (Some(quote), Some(elf)) = (quote, elf) else {
-                            tracing::error!("witness job {}: simulated without a claimability quote or its ELF", short(jid));
+                            tracing::error!(
+                                "witness job {}: simulated without a claimability quote or its ELF",
+                                short(jid)
+                            );
                             return None;
                         };
                         tracing::info!(
@@ -2298,13 +2656,21 @@ impl WitnessRuntime {
                         );
                         (Candidate::from_sim(sim, elf), quote)
                     }
-                    Err(Skip::Verdict { reason, step, detail }) => {
-                        self.record_verdict(jid, caller, reason, &format!("{step:?}: {detail}")).await;
+                    Err(Skip::Verdict {
+                        reason,
+                        step,
+                        detail,
+                    }) => {
+                        self.record_verdict(jid, caller, reason, &format!("{step:?}: {detail}"))
+                            .await;
                         return None;
                     }
                     Err(Skip::Aborted { reason, step }) => {
                         run::collateral::unreserve(jid);
-                        tracing::info!("witness job {}: simulation aborted at {step:?} ({reason:?})", short(jid));
+                        tracing::info!(
+                            "witness job {}: simulation aborted at {step:?} ({reason:?})",
+                            short(jid)
+                        );
                         return None;
                     }
                 }
@@ -2334,11 +2700,13 @@ impl WitnessRuntime {
                 return None;
             }
             Err((reason, detail)) => {
-                self.record_verdict(jid, caller, reason, &format!("claim gate: {detail}")).await;
+                self.record_verdict(jid, caller, reason, &format!("claim gate: {detail}"))
+                    .await;
                 return None;
             }
         };
-        self.lock(job, d, &fetched, candidate, gate, rec.reopen_count, token).await
+        self.lock(job, d, &fetched, candidate, gate, rec.reopen_count, token)
+            .await
     }
 
     // ── the claim gate (§5.2 step 7) ──────────────────────────────────────────
@@ -2508,10 +2876,17 @@ impl WitnessRuntime {
 
     /// What a claim of `info`'s job may lock: its collateral at its maximum price (or the quoted
     /// `price`, if higher) under its own snapshotted terms, as the inline gate sizes it.
-    async fn collateral_exposure(&self, info: &JobInfo, price: u128) -> Result<run::collateral::Exposure, (SkipReason, String)> {
+    async fn collateral_exposure(
+        &self,
+        info: &JobInfo,
+        price: u128,
+    ) -> Result<run::collateral::Exposure, (SkipReason, String)> {
         run::prefetch_job_collateral_terms(&self.client, &[info.job_id]).await;
         let Some(terms) = run::job_collateral_terms(info.job_id) else {
-            return Err((SkipReason::OperatorEndpoint, "its collateral terms (getJobSnapshots) are unreadable".into()));
+            return Err((
+                SkipReason::OperatorEndpoint,
+                "its collateral terms (getJobSnapshots) are unreadable".into(),
+            ));
         };
         Ok(run::claim_exposure(info, price, terms))
     }
@@ -2520,7 +2895,10 @@ impl WitnessRuntime {
     /// that read's locked figure while it is fresh, as the brain's claims are held to.
     async fn collateral_cap(&self) -> run::collateral::Caps {
         let s = self.state.read().await;
-        run::collateral::caps_at(s.stake_info.as_ref(), run::collateral::fresh_reading(s.last_refresh))
+        run::collateral::caps_at(
+            s.stake_info.as_ref(),
+            run::collateral::fresh_reading(s.last_refresh),
+        )
     }
 
     // ── the lock (§5.2 step 9) ────────────────────────────────────────────────
@@ -2536,7 +2914,8 @@ impl WitnessRuntime {
         }
         run::journal_update(&self.journal, |j| j.remove(jid));
         if let Some(s) = self.store() {
-            let _ = blocking(move || s.unpin(bundle.job_id, bundle.descriptor_hash, bundle.prover)).await;
+            let _ = blocking(move || s.unpin(bundle.job_id, bundle.descriptor_hash, bundle.prover))
+                .await;
         }
     }
 
@@ -2554,7 +2933,10 @@ impl WitnessRuntime {
             return Some("witness serving is off".into());
         }
         if self.client.signer_is_jammed() {
-            return Some(format!("the signer is jammed at nonce {:?}", self.client.jammed_nonce()));
+            return Some(format!(
+                "the signer is jammed at nonce {:?}",
+                self.client.jammed_nonce()
+            ));
         }
         if self.client.funds_short() {
             return Some("a recent send was refused for insufficient funds".into());
@@ -2562,14 +2944,22 @@ impl WitnessRuntime {
         let (_, max_fee) = self.client.base_fees().await;
         match self.client.get_eth_balance().await {
             Ok(bal) if !funds_cover(bal, fulfil_gas, max_fee, self.held_locks_besides(jid)) => {
-                return Some(format!("ETH balance {bal} wei does not fund this claim and every held fulfil"));
+                return Some(format!(
+                    "ETH balance {bal} wei does not fund this claim and every held fulfil"
+                ));
             }
             Ok(_) => {}
             Err(e) => return Some(format!("the ETH balance is unreadable ({e:#})")),
         }
-        let slots: Vec<String> = run::current_risc0_cards(&self.state, true).await.into_iter().map(|c| c.slot).collect();
+        let slots: Vec<String> = run::current_risc0_cards(&self.state, true)
+            .await
+            .into_iter()
+            .map(|c| c.slot)
+            .collect();
         if !slots.is_empty() && self.quarantined(&slots).await.len() == slots.len() {
-            return Some("every risc0 card is quarantined for witness proofs (post-lock failures)".into());
+            return Some(
+                "every risc0 card is quarantined for witness proofs (post-lock failures)".into(),
+            );
         }
         // Last, with nothing awaited after it: the card, checked and taken at once.
         if !self.take_card(jid, gate) {
@@ -2602,27 +2992,53 @@ impl WitnessRuntime {
         match blocking(move || s.verify(&b, &descriptor_hash_of_abi, &*idf)).await {
             Ok(Ok(r)) if r == c.record => {}
             Ok(Ok(_)) => {
-                self.record_verdict(jid, caller, SkipReason::HostInternal, "the bundle changed under its version").await;
+                self.record_verdict(
+                    jid,
+                    caller,
+                    SkipReason::HostInternal,
+                    "the bundle changed under its version",
+                )
+                .await;
                 return None;
             }
             Ok(Err(e)) => {
-                self.record_verdict(jid, caller, SkipReason::HostInternal, &format!("revalidation: {e}")).await;
+                self.record_verdict(
+                    jid,
+                    caller,
+                    SkipReason::HostInternal,
+                    &format!("revalidation: {e}"),
+                )
+                .await;
                 return None;
             }
             Err(e) => {
-                self.record_verdict(jid, caller, SkipReason::HostInternal, &format!("revalidation: {e:#}")).await;
+                self.record_verdict(
+                    jid,
+                    caller,
+                    SkipReason::HostInternal,
+                    &format!("revalidation: {e:#}"),
+                )
+                .await;
                 return None;
             }
         }
         let po2s = self.host_po2s().await;
         let Some(profile) = self.host_profile(&po2s) else {
-            tracing::debug!("witness job {}: a worker build is not known; not locked now", short(jid));
+            tracing::debug!(
+                "witness job {}: a worker build is not known; not locked now",
+                short(jid)
+            );
             return None;
         };
         let reval = revalidate(&c.record, &profile);
         if !reval.is_current() {
-            self.record_verdict(jid, caller, SkipReason::HostInternal, &format!("the bundle is not current on this host: {reval:?}"))
-                .await;
+            self.record_verdict(
+                jid,
+                caller,
+                SkipReason::HostInternal,
+                &format!("the bundle is not current on this host: {reval:?}"),
+            )
+            .await;
             return None;
         }
         if token.is_aborted() || shutting_down() {
@@ -2634,26 +3050,41 @@ impl WitnessRuntime {
         let _card = CardTaken { rt: &**self, jid };
         if let Some(why) = self.lock_held_back(jid, &gate).await {
             // Not the job's doing: a short, deferred verdict, and the bundle stays for the next try.
-            tracing::info!("witness job {}: not locked now — {}", short(jid), zkminer_chain::programs::sanitize_log(&why));
-            self.record_verdict(jid, caller, SkipReason::NotAdmitted, &why).await;
+            tracing::info!(
+                "witness job {}: not locked now — {}",
+                short(jid),
+                zkminer_chain::programs::sanitize_log(&why)
+            );
+            self.record_verdict(jid, caller, SkipReason::NotAdmitted, &why)
+                .await;
             return None;
         }
         // 2. Pin it, before the claim intent is journaled and before the lock is signed, with the
         //    lock instance it is for and the chain time (§15.2: a pin goes only on evidence). The
         //    instance is read at or after the head, so a lagging replica cannot record an earlier
         //    one (a later read's higher count would then look like proof the claim's lock ended).
-        let head = self.client.head_block_cached().await.unwrap_or(c.record.created_at_block);
-        let reopen_count = match with_lane(Lane::Lock, self.client.read_job_record(jid, Some(head))).await {
-            Ok((now, _)) if now.status == JOB_STATUS_OPEN && now.prover == Address::ZERO => now.reopen_count.max(reopen_count),
-            Ok(_) => {
-                tracing::info!("witness job {}: no longer Open at the lock", short(jid));
-                return None;
-            }
-            Err(e) => {
-                tracing::debug!("witness job {}: its record is unreadable at the lock ({e:#}); not locked now", short(jid));
-                return None;
-            }
-        };
+        let head = self
+            .client
+            .head_block_cached()
+            .await
+            .unwrap_or(c.record.created_at_block);
+        let reopen_count =
+            match with_lane(Lane::Lock, self.client.read_job_record(jid, Some(head))).await {
+                Ok((now, _)) if now.status == JOB_STATUS_OPEN && now.prover == Address::ZERO => {
+                    now.reopen_count.max(reopen_count)
+                }
+                Ok(_) => {
+                    tracing::info!("witness job {}: no longer Open at the lock", short(jid));
+                    return None;
+                }
+                Err(e) => {
+                    tracing::debug!(
+                    "witness job {}: its record is unreadable at the lock ({e:#}); not locked now",
+                    short(jid)
+                );
+                    return None;
+                }
+            };
         // From above: the never-confirmed rule counts the claim-intent age from here, so it must
         // never start early.
         let pinned_at_unix = zkminer_chain::client::chain_now();
@@ -2668,19 +3099,39 @@ impl WitnessRuntime {
         let pin = match pinned {
             Ok(Ok(rec)) => rec,
             Ok(Err(e)) => {
-                self.record_verdict(jid, caller, SkipReason::HostInternal, &format!("pinning: {e}")).await;
+                self.record_verdict(
+                    jid,
+                    caller,
+                    SkipReason::HostInternal,
+                    &format!("pinning: {e}"),
+                )
+                .await;
                 return None;
             }
             Err(e) => {
-                self.record_verdict(jid, caller, SkipReason::HostInternal, &format!("pinning: {e:#}")).await;
+                self.record_verdict(
+                    jid,
+                    caller,
+                    SkipReason::HostInternal,
+                    &format!("pinning: {e:#}"),
+                )
+                .await;
                 return None;
             }
         };
-        tracing::info!("WITNESS-LOCK {}: bundle v{} pinned", short(jid), c.bundle.version);
+        tracing::info!(
+            "WITNESS-LOCK {}: bundle v{} pinned",
+            short(jid),
+            c.bundle.version
+        );
         // 3. The claim intent, with the bundle it will be proven from.
         let prior = run::journal_has(&self.journal, jid);
         let wref = bundle_ref(&c.bundle);
-        let executed: Vec<u8> = c.per_po2.iter().filter_map(|p| u8::try_from(p.0).ok()).collect();
+        let executed: Vec<u8> = c
+            .per_po2
+            .iter()
+            .filter_map(|p| u8::try_from(p.0).ok())
+            .collect();
         run::journal_update(&self.journal, |j| {
             j.record_claim_intent(jid, 0, Some(fetched.submit_tx));
             j.record_witness_bundle(jid, wref);
@@ -2693,24 +3144,52 @@ impl WitnessRuntime {
             return None;
         }
         // 4. The claimability call again, right before the lock, and the governance gate.
-        let quote = match with_lane(Lane::Lock, self.client.claimability(jid, self.client.address)).await {
+        let quote = match with_lane(
+            Lane::Lock,
+            self.client.claimability(jid, self.client.address),
+        )
+        .await
+        {
             Ok(q) => q,
             Err(nc) => {
                 self.abandon_intent(jid, c.bundle, prior).await;
-                tracing::info!("witness job {}: not claimable at the lock ({nc})", short(jid));
-                self.record_verdict(jid, caller, not_claimable_reason(&nc), &format!("at the lock: {nc}")).await;
+                tracing::info!(
+                    "witness job {}: not claimable at the lock ({nc})",
+                    short(jid)
+                );
+                self.record_verdict(
+                    jid,
+                    caller,
+                    not_claimable_reason(&nc),
+                    &format!("at the lock: {nc}"),
+                )
+                .await;
                 return None;
             }
         };
         if quote.price_floor < gate.reservation {
             self.abandon_intent(jid, c.bundle, prior).await;
-            self.record_verdict(jid, caller, SkipReason::BelowReservation, "the price fell below the reservation").await;
+            self.record_verdict(
+                jid,
+                caller,
+                SkipReason::BelowReservation,
+                "the price fell below the reservation",
+            )
+            .await;
             return None;
         }
-        let deadline = zkminer_chain::client::chain_now().saturating_add(gate.window).saturating_add(PROVER_GRACE_SECS);
+        let deadline = zkminer_chain::client::chain_now()
+            .saturating_add(gate.window)
+            .saturating_add(PROVER_GRACE_SECS);
         if let Err(r) = self.gov.witness_lock_gate(jid, d.proofSystemId, deadline) {
             self.abandon_intent(jid, c.bundle, prior).await;
-            self.record_verdict(jid, caller, gate_refusal_reason(&r), &format!("at the lock: {r}")).await;
+            self.record_verdict(
+                jid,
+                caller,
+                gate_refusal_reason(&r),
+                &format!("at the lock: {r}"),
+            )
+            .await;
             return None;
         }
         if token.is_aborted() || shutting_down() {
@@ -2721,8 +3200,13 @@ impl WitnessRuntime {
         }
         if let Some(why) = self.lock_held_back(jid, &gate).await {
             self.abandon_intent(jid, c.bundle, prior).await;
-            tracing::info!("witness job {}: not locked now — {}", short(jid), zkminer_chain::programs::sanitize_log(&why));
-            self.record_verdict(jid, caller, SkipReason::NotAdmitted, &why).await;
+            tracing::info!(
+                "witness job {}: not locked now — {}",
+                short(jid),
+                zkminer_chain::programs::sanitize_log(&why)
+            );
+            self.record_verdict(jid, caller, SkipReason::NotAdmitted, &why)
+                .await;
             return None;
         }
         // The collateral cap once more, deciding and counting the claim in one step: an inline claim
@@ -2735,7 +3219,17 @@ impl WitnessRuntime {
             if cap.is_final() {
                 self.record_verdict(jid, caller, reason, &why).await;
             } else {
-                self.wait_for_room(jid, caller, CapWait { exposure: gate.exposure, caps, why }, "at the lock").await;
+                self.wait_for_room(
+                    jid,
+                    caller,
+                    CapWait {
+                        exposure: gate.exposure,
+                        caps,
+                        why,
+                    },
+                    "at the lock",
+                )
+                .await;
             }
             return None;
         }
@@ -2761,11 +3255,18 @@ impl WitnessRuntime {
         }
         {
             let mut s = self.state.write().await;
-            s.add_log(LogLevel::Info, format!("Claiming witness job {}...", short(jid)));
+            s.add_log(
+                LogLevel::Info,
+                format!("Claiming witness job {}...", short(jid)),
+            );
         }
         // 5. The claim, alone, exactly as the inline path claims (floors at a mined block, the
         //    high-water mark, the receipt, the re-read of jobs().prover).
-        let outcome = with_lane(Lane::Lock, self.client.claim_job_idempotent(jid, gate.reservation)).await;
+        let outcome = with_lane(
+            Lane::Lock,
+            self.client.claim_job_idempotent(jid, gate.reservation),
+        )
+        .await;
         let lock_block = match outcome {
             Ok(ClaimOutcome::Claimed(r)) => {
                 // The claim landed: its submitter's stretch of reservations ends without a cool-off.
@@ -2778,12 +3279,21 @@ impl WitnessRuntime {
                     run::request_recovery();
                 } else {
                     self.abandon_intent(jid, c.bundle, prior).await;
-                    tracing::info!("witness job {}: claimed by another prover first", short(jid));
+                    tracing::info!(
+                        "witness job {}: claimed by another prover first",
+                        short(jid)
+                    );
                 }
                 return None;
             }
-            Err(e) if e.downcast_ref::<zkminer_chain::revert::ClaimNotSent>().is_some() => {
-                tracing::warn!("witness job {}: claim not sent ({e:#}); retried later", short(jid));
+            Err(e)
+                if e.downcast_ref::<zkminer_chain::revert::ClaimNotSent>()
+                    .is_some() =>
+            {
+                tracing::warn!(
+                    "witness job {}: claim not sent ({e:#}); retried later",
+                    short(jid)
+                );
                 self.abandon_intent(jid, c.bundle, prior).await;
                 return None;
             }
@@ -2792,27 +3302,44 @@ impl WitnessRuntime {
                     if f.definitely_not_locked {
                         let reason = f.reason.clone();
                         self.abandon_intent(jid, c.bundle, prior).await;
-                        self.record_verdict(jid, caller, SkipReason::NotClaimable, &format!("claim refused: {reason}")).await;
+                        self.record_verdict(
+                            jid,
+                            caller,
+                            SkipReason::NotClaimable,
+                            &format!("claim refused: {reason}"),
+                        )
+                        .await;
                         return None;
                     }
                 }
                 // The claim may have mined: keep the intent and the pin; recovery decides from the
                 // chain and drives the lock from its pin if it is ours.
                 run::journal_update(&self.journal, |j| j.note_claim_unconfirmed(jid));
-                tracing::warn!("witness job {}: claim outcome unconfirmed ({e:#}); kept pinned for recovery", short(jid));
+                tracing::warn!(
+                    "witness job {}: claim outcome unconfirmed ({e:#}); kept pinned for recovery",
+                    short(jid)
+                );
                 run::request_recovery();
                 return None;
             }
         };
         run::note_lock_block(jid, lock_block);
         // 6. The post-claim view, pinned at or after the lock block: the effective deadline.
-        let mut view = with_lane(Lane::HeldLock, self.client.get_job_status_view_at(jid, lock_block)).await;
+        let mut view = with_lane(
+            Lane::HeldLock,
+            self.client.get_job_status_view_at(jid, lock_block),
+        )
+        .await;
         for _ in 0..run::DEADLINE_READ_RETRIES {
             if matches!(&view, Ok(v) if run::effective_cutoff(v) != 0) {
                 break;
             }
             tokio::time::sleep(run::DEADLINE_READ_RETRY_DELAY).await;
-            view = with_lane(Lane::HeldLock, self.client.get_job_status_view_at(jid, lock_block)).await;
+            view = with_lane(
+                Lane::HeldLock,
+                self.client.get_job_status_view_at(jid, lock_block),
+            )
+            .await;
         }
         let view = match view {
             Ok(v) if run::effective_cutoff(&v) != 0 => v,
@@ -2820,8 +3347,11 @@ impl WitnessRuntime {
                 tracing::warn!("witness job {}: locked at block {lock_block}, deadline unreadable; recovery drives it", short(jid));
                 // The receipt proved the lock: its pin and journal entry learn where, so neither ever
                 // takes this lock for a claim that did not land.
-                self.note_pin_lock(&store, pin, lock_block, reopen_count).await;
-                run::journal_update(&self.journal, |j| j.note_lock_seen(jid, Some(lock_block), reopen_count));
+                self.note_pin_lock(&store, pin, lock_block, reopen_count)
+                    .await;
+                run::journal_update(&self.journal, |j| {
+                    j.note_lock_seen(jid, Some(lock_block), reopen_count)
+                });
                 run::request_recovery();
                 return None;
             }
@@ -2830,11 +3360,15 @@ impl WitnessRuntime {
         // The pin learns where the lock was seen, and its instance: a read at or after the block
         // showing another prover, or a higher count, is proof the lock is gone (best effort; without
         // it the pin stays until other evidence).
-        self.note_pin_lock(&store, pin, lock_block, view.reopenCount).await;
-        let locked_collateral = with_lane(Lane::HeldLock, self.client.read_job_record(jid, Some(lock_block)))
-            .await
-            .map(|(r, _)| r.locked_collateral)
-            .unwrap_or(0);
+        self.note_pin_lock(&store, pin, lock_block, view.reopenCount)
+            .await;
+        let locked_collateral = with_lane(
+            Lane::HeldLock,
+            self.client.read_job_record(jid, Some(lock_block)),
+        )
+        .await
+        .map(|(r, _)| r.locked_collateral)
+        .unwrap_or(0);
         // Only onto the entry the claim's intent wrote: one gone meanwhile was settled by a release
         // (the shutdown's abandon) or recovery, and must not come back as a lock still held.
         let mut settled = false;
@@ -2847,7 +3381,10 @@ impl WitnessRuntime {
             j.note_lock_seen(jid, Some(lock_block), view.reopenCount);
         });
         if settled {
-            tracing::info!("witness job {}: its lock was released meanwhile; not tracked", short(jid));
+            tracing::info!(
+                "witness job {}: its lock was released meanwhile; not tracked",
+                short(jid)
+            );
             return None;
         }
         {
@@ -2863,9 +3400,15 @@ impl WitnessRuntime {
                 prover_backend: String::new(),
                 estimated_cycles: c.cycles(),
             });
-            s.add_log(LogLevel::Success, format!("Witness job {} claimed", short(jid)));
+            s.add_log(
+                LogLevel::Success,
+                format!("Witness job {} claimed", short(jid)),
+            );
         }
-        tracing::info!("WITNESS-LOCK {}: claimed at block {lock_block} (deadline {lock_deadline})", short(jid));
+        tracing::info!(
+            "WITNESS-LOCK {}: claimed at block {lock_block} (deadline {lock_deadline})",
+            short(jid)
+        );
         Some(LockCtx {
             job_id: jid,
             caller,
@@ -2882,8 +3425,16 @@ impl WitnessRuntime {
     }
 
     /// Re-pins `pin` with the block the lock was seen at and its reopen count (best effort).
-    async fn note_pin_lock(&self, store: &Arc<Store>, mut pin: PinRecord, lock_block: u64, reopen_count: u8) {
-        if lock_block == 0 || (pin.lock_block == lock_block && pin.reopen_count == Some(reopen_count)) {
+    async fn note_pin_lock(
+        &self,
+        store: &Arc<Store>,
+        mut pin: PinRecord,
+        lock_block: u64,
+        reopen_count: u8,
+    ) {
+        if lock_block == 0
+            || (pin.lock_block == lock_block && pin.reopen_count == Some(reopen_count))
+        {
             return;
         }
         pin.lock_block = lock_block;
@@ -2891,8 +3442,14 @@ impl WitnessRuntime {
         let (s, jid) = (store.clone(), pin.job_id);
         match blocking(move || s.pin(&pin)).await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!("witness lock {}: recording the lock block in its pin failed ({e})", short(jid)),
-            Err(e) => tracing::warn!("witness lock {}: recording the lock block in its pin failed ({e:#})", short(jid)),
+            Ok(Err(e)) => tracing::warn!(
+                "witness lock {}: recording the lock block in its pin failed ({e})",
+                short(jid)
+            ),
+            Err(e) => tracing::warn!(
+                "witness lock {}: recording the lock block in its pin failed ({e:#})",
+                short(jid)
+            ),
         }
     }
 
@@ -2911,7 +3468,10 @@ impl WitnessRuntime {
         // would race that release, and a failure then would be counted against the caller for our
         // own release.
         if run::abandoning() || (run::keep_in_progress() && run::keep_exempt(jid)) {
-            tracing::info!("WITNESS-LOCK {}: claimed while the miner abandons — left to its release", short(jid));
+            tracing::info!(
+                "WITNESS-LOCK {}: claimed while the miner abandons — left to its release",
+                short(jid)
+            );
             return;
         }
         // A lock held and not settled yet counts against its program's and caller's share of the
@@ -2921,7 +3481,9 @@ impl WitnessRuntime {
             run::collateral::Exposure {
                 program: l.descriptor.programId,
                 submitter: caller,
-                collateral: l.locked_collateral.max(run::collateral::floor().unwrap_or(0)),
+                collateral: l
+                    .locked_collateral
+                    .max(run::collateral::floor().unwrap_or(0)),
             },
         );
         // Where its lock is known (a recovered one's too), so a stake read at or after it is not
@@ -2940,31 +3502,66 @@ impl WitnessRuntime {
         match result {
             Ok(()) => {}
             Err(e) if e.downcast_ref::<run::HandBack>().is_some() => {
-                let h = e.downcast_ref::<run::HandBack>().map(|h| h.0.clone()).unwrap_or_default();
-                tracing::warn!("KEEP: witness lock {} {}", short(jid), zkminer_chain::programs::sanitize_log(&h));
+                let h = e
+                    .downcast_ref::<run::HandBack>()
+                    .map(|h| h.0.clone())
+                    .unwrap_or_default();
+                tracing::warn!(
+                    "KEEP: witness lock {} {}",
+                    short(jid),
+                    zkminer_chain::programs::sanitize_log(&h)
+                );
                 let mut s = self.state.write().await;
                 s.active_jobs.retain(|j| j.info.job_id != jid);
-                s.add_log(LogLevel::Warn, format!("Witness job {} kept: {}", short(jid), zkminer_chain::programs::sanitize_log(&h)));
+                s.add_log(
+                    LogLevel::Warn,
+                    format!(
+                        "Witness job {} kept: {}",
+                        short(jid),
+                        zkminer_chain::programs::sanitize_log(&h)
+                    ),
+                );
                 drop(s);
                 run::request_recovery();
             }
             Err(e) => {
                 let msg = zkminer_chain::programs::sanitize_log(&format!("{e:#}"));
-                let failure = l.failure.clone().unwrap_or(LockFailure { slot: None, class: failure_class(&e), caller: true });
-                tracing::error!("witness lock {} failed after the lock ({msg}); releasing", short(jid));
-                self.state.write().await.add_log(LogLevel::Error, format!("Witness job {} failed: {msg}", short(jid)));
+                let failure = l.failure.clone().unwrap_or(LockFailure {
+                    slot: None,
+                    class: failure_class(&e),
+                    caller: true,
+                });
+                tracing::error!(
+                    "witness lock {} failed after the lock ({msg}); releasing",
+                    short(jid)
+                );
+                self.state.write().await.add_log(
+                    LogLevel::Error,
+                    format!("Witness job {} failed: {msg}", short(jid)),
+                );
                 // Before the release: a restart between the two must not lock the job again.
                 self.record_post_lock_failure(jid, caller, &failure).await;
                 if run::journal_has(&self.journal, jid) {
-                    with_lane(Lane::HeldLock, run::release_and_clean(&self.client, &self.state, &self.journal, jid)).await;
+                    with_lane(
+                        Lane::HeldLock,
+                        run::release_and_clean(&self.client, &self.state, &self.journal, jid),
+                    )
+                    .await;
                 } else {
-                    self.state.write().await.active_jobs.retain(|j| j.info.job_id != jid);
+                    self.state
+                        .write()
+                        .await
+                        .active_jobs
+                        .retain(|j| j.info.job_id != jid);
                 }
                 // Released (or gone): the reopen count rose, so the pin goes; the bundle stays a cache
                 // (the job's final verdict keeps it from being locked again).
                 if !run::journal_has(&self.journal, jid) {
                     if let Some(s) = self.store() {
-                        let _ = blocking(move || s.unpin(bundle.job_id, bundle.descriptor_hash, bundle.prover)).await;
+                        let _ = blocking(move || {
+                            s.unpin(bundle.job_id, bundle.descriptor_hash, bundle.prover)
+                        })
+                        .await;
                     }
                 }
             }
@@ -2979,7 +3576,13 @@ impl WitnessRuntime {
     async fn record_post_lock_failure(&self, jid: B256, caller: Address, f: &LockFailure) {
         let class = f.class;
         let device = f.slot.as_deref().map(device_of_slot);
-        self.record_verdict(jid, caller, SkipReason::PostLockFailure, &format!("{class:?}")).await;
+        self.record_verdict(
+            jid,
+            caller,
+            SkipReason::PostLockFailure,
+            &format!("{class:?}"),
+        )
+        .await;
         let _updating = self.tally_updates.lock().await;
         let counted = if f.caller {
             let (n, until) = self.bump_tally(caller_tally_key(caller), true).await;
@@ -2987,7 +3590,11 @@ impl WitnessRuntime {
             format!(
                 "caller {caller} has {n} in the last {} days{}",
                 POST_LOCK_TALLY_TTL_SECS / 86_400,
-                if n >= POST_LOCK_CALLER_LIMIT { "; its witness jobs are no longer admitted" } else { "" }
+                if n >= POST_LOCK_CALLER_LIMIT {
+                    "; its witness jobs are no longer admitted"
+                } else {
+                    ""
+                }
             )
         } else {
             format!("not counted against caller {caller} (this host's, a quarantined device's or governance's)")
@@ -2995,7 +3602,9 @@ impl WitnessRuntime {
         tracing::error!(
             "witness lock {}: post-lock failure ({class:?}{}) — {counted}",
             short(jid),
-            device.as_deref().map_or(String::new(), |d| format!(" on {d}")),
+            device
+                .as_deref()
+                .map_or(String::new(), |d| format!(" on {d}")),
         );
         if let Some(d) = device {
             // Each caller counts once per device and class: one caller's guest alone never
@@ -3003,7 +3612,9 @@ impl WitnessRuntime {
             let marker = device_caller_tally_key(&d, class, caller);
             let counted_before = self.tally(marker).await.0 > 0;
             self.bump_tally(marker, true).await;
-            let (k, _) = self.bump_tally(device_tally_key(&d, class), !counted_before).await;
+            let (k, _) = self
+                .bump_tally(device_tally_key(&d, class), !counted_before)
+                .await;
             if k >= POST_LOCK_DEVICE_LIMIT {
                 tracing::error!(
                     "PAGE: WITNESS-DEVICE-QUARANTINED {d}: post-lock witness failures of class {class:?} from {k}                      callers in the last {} days — it takes no new witness lock until they age out (locks held                      keep proving; inline jobs are unaffected)",
@@ -3019,7 +3630,13 @@ impl WitnessRuntime {
     async fn bump_tally(&self, key: B256, increment: bool) -> (u8, u64) {
         let now = now_unix();
         let until = now.saturating_add(POST_LOCK_TALLY_TTL_SECS);
-        let step = move |prior: u8| if increment { prior.saturating_add(1) } else { prior };
+        let step = move |prior: u8| {
+            if increment {
+                prior.saturating_add(1)
+            } else {
+                prior
+            }
+        };
         let Some(store) = self.store() else {
             let mut m = lock(&self.tallies);
             let e = m.entry(key).or_insert((0, 0));
@@ -3028,7 +3645,11 @@ impl WitnessRuntime {
             return (n, until);
         };
         let result = blocking(move || {
-            let prior = store.verdict(key).ok().flatten().map_or(0, |v| tally_count(v.attempts, v.expires_at, now));
+            let prior = store
+                .verdict(key)
+                .ok()
+                .flatten()
+                .map_or(0, |v| tally_count(v.attempts, v.expires_at, now));
             let n = step(prior);
             let rec = VerdictRecord {
                 job_id: key,
@@ -3061,10 +3682,14 @@ impl WitnessRuntime {
     async fn tally(&self, key: B256) -> (u8, u64) {
         let now = now_unix();
         let Some(store) = self.store() else {
-            return lock(&self.tallies).get(&key).map_or((0, 0), |(n, t)| (tally_count(*n, *t, now), *t));
+            return lock(&self.tallies)
+                .get(&key)
+                .map_or((0, 0), |(n, t)| (tally_count(*n, *t, now), *t));
         };
         blocking(move || {
-            store.verdict(key).ok().flatten().map_or((0, 0), |v| (tally_count(v.attempts, v.expires_at, now), v.expires_at))
+            store.verdict(key).ok().flatten().map_or((0, 0), |v| {
+                (tally_count(v.attempts, v.expires_at, now), v.expires_at)
+            })
         })
         .await
         .unwrap_or((0, 0))
@@ -3077,13 +3702,17 @@ impl WitnessRuntime {
         claim_predicate_jobs
             && caller_admitted(&self.witness.callers, caller)
             && self.serving_enabled()
-            && self.caller_post_lock_failures(caller).is_none_or(|n| n < POST_LOCK_CALLER_LIMIT)
+            && self
+                .caller_post_lock_failures(caller)
+                .is_none_or(|n| n < POST_LOCK_CALLER_LIMIT)
     }
 
     /// The caller's post-lock failures as last read here (`None` when not read yet).
     fn caller_post_lock_failures(&self, caller: Address) -> Option<u8> {
         let now = now_unix();
-        lock(&self.post_lock_callers).get(&caller).map(|(n, t)| tally_count(*n, *t, now))
+        lock(&self.post_lock_callers)
+            .get(&caller)
+            .map(|(n, t)| tally_count(*n, *t, now))
     }
 
     /// The caller's post-lock failures read from the store, remembered for routing until the
@@ -3117,7 +3746,11 @@ impl WitnessRuntime {
     /// The time a held lock must be proven by: its deadline, or a pending verifier swap's `readyAt`
     /// for its proof system when that comes first (§5.5).
     fn proving_cutoff(&self, l: &LockCtx) -> u64 {
-        let ready = self.gov.state().pending_switch(l.descriptor.proofSystemId).map(|p| p.ready_at);
+        let ready = self
+            .gov
+            .state()
+            .pending_switch(l.descriptor.proofSystemId)
+            .map(|p| p.ready_at);
         proving_cutoff(l.lock_deadline, ready)
     }
 
@@ -3128,20 +3761,36 @@ impl WitnessRuntime {
             tracing::error!("PAGE: RETENTION-UNAVAILABLE witness lock {} is kept: the retention store is unavailable", short(jid));
             return Err(run::HandBack("the retention store is unavailable".into()).into());
         };
-        if let Err(e) = run::ensure_deadline_room(l.lock_deadline, run::DEADLINE_FULFILL_MARGIN_SECS) {
-            if self.client.job_clock_stopped(l.descriptor.proofSystemId).await {
-                return Err(run::HandBack(format!("{e:#} while the job's clock is stopped")).into());
+        if let Err(e) =
+            run::ensure_deadline_room(l.lock_deadline, run::DEADLINE_FULFILL_MARGIN_SECS)
+        {
+            if self
+                .client
+                .job_clock_stopped(l.descriptor.proofSystemId)
+                .await
+            {
+                return Err(
+                    run::HandBack(format!("{e:#} while the job's clock is stopped")).into(),
+                );
             }
             // No room left before any attempt ran (a lock recovered late): not the caller's.
             l.failure = Some(LockFailure::host(PostLockFailureClass::ProveTimeEstimate));
             return Err(e);
         }
         run::journal_update(&self.journal, |j| j.mark_proving(jid));
-        self.state.write().await.add_log(LogLevel::Info, format!("Proving witness job {}...", short(jid)));
+        self.state.write().await.add_log(
+            LogLevel::Info,
+            format!("Proving witness job {}...", short(jid)),
+        );
         let proved = self.prove(&store, l).await?;
         card.release();
         let proof = &proved.proof;
-        tracing::info!("WITNESS-LOCK {}: proved ({} cycles, {:.1} s)", short(jid), proof.cycles, proof.duration.as_secs_f64());
+        tracing::info!(
+            "WITNESS-LOCK {}: proved ({} cycles, {:.1} s)",
+            short(jid),
+            proof.cycles,
+            proof.duration.as_secs_f64()
+        );
         self.fulfil(l, proved).await
     }
 
@@ -3150,9 +3799,18 @@ impl WitnessRuntime {
     /// release margin. Salvage (rebuilding `W`) is not implemented: the lock is released then. A
     /// read that failed only because no image id could be derived just now is unavailability, not a
     /// verdict on the bundle (`derivation_unavailable`).
-    fn bundle_trouble(&self, jid: B256, lock_deadline: u64, e: &StoreError, derivation_unavailable: bool) -> anyhow::Error {
+    fn bundle_trouble(
+        &self,
+        jid: B256,
+        lock_deadline: u64,
+        e: &StoreError,
+        derivation_unavailable: bool,
+    ) -> anyhow::Error {
         if e.is_unavailable() || e.is_full() {
-            tracing::error!("PAGE: RETENTION-UNAVAILABLE witness lock {} is kept: {e}", short(jid));
+            tracing::error!(
+                "PAGE: RETENTION-UNAVAILABLE witness lock {} is kept: {e}",
+                short(jid)
+            );
         } else if derivation_unavailable {
             tracing::warn!(
                 "witness lock {} is kept: its ELF's image id could not be derived just now (no measure worker \
@@ -3170,8 +3828,18 @@ impl WitnessRuntime {
     }
 
     fn segment_dir(&self, jid: B256) -> PathBuf {
-        let root = self.retention.as_ref().map(|r| r.segment_dir.clone()).unwrap_or_else(std::env::temp_dir);
-        root.join(format!("{:x}", jid).trim_start_matches("0x").chars().take(16).collect::<String>())
+        let root = self
+            .retention
+            .as_ref()
+            .map(|r| r.segment_dir.clone())
+            .unwrap_or_else(std::env::temp_dir);
+        root.join(
+            format!("{:x}", jid)
+                .trim_start_matches("0x")
+                .chars()
+                .take(16)
+                .collect::<String>(),
+        )
     }
 
     /// Execute, compare, prove (§15.3), only on a card at an executed po2: one whose device is not
@@ -3180,9 +3848,12 @@ impl WitnessRuntime {
     /// `Err` that is not a hand-back, `l.failure` says on which slot and how it failed, and whether
     /// the caller's tally counts it (the post-lock tallies).
     async fn prove(self: &Arc<Self>, store: &Arc<Store>, l: &mut LockCtx) -> Result<Proved> {
-        use zkminer_prover_protocol::types::{GpuMemoryShortage, HostMemoryShortage, ProofDeadlineReached, WorkerProofError};
+        use zkminer_prover_protocol::types::{
+            GpuMemoryShortage, HostMemoryShortage, ProofDeadlineReached, WorkerProofError,
+        };
         let jid = l.job_id;
-        let pool = zkminer_prover::engine::worker_pool().ok_or_else(|| anyhow!("no worker pool available"))?;
+        let pool = zkminer_prover::engine::worker_pool()
+            .ok_or_else(|| anyhow!("no worker pool available"))?;
         let psid = l.descriptor.proofSystemId;
         let segment_dir = self.segment_dir(jid);
         let (mut attempt, mut host_waits, mut gpu_waits) = (0u32, 0u32, 0u32);
@@ -3197,12 +3868,22 @@ impl WitnessRuntime {
         let mut only_slot: Option<String> = None;
         loop {
             attempt += 1;
-            run::refresh_lock_deadline(&self.client, &self.state, &self.journal, jid, &mut l.lock_deadline).await;
+            run::refresh_lock_deadline(
+                &self.client,
+                &self.state,
+                &self.journal,
+                jid,
+                &mut l.lock_deadline,
+            )
+            .await;
             let cutoff = self.proving_cutoff(l);
             let abort_at = match run::deadline_proof_budget(cutoff) {
                 None => None,
                 Some(b) if b < Duration::from_secs(run::MIN_ATTEMPT_BUDGET_SECS) => {
-                    if !shutting_down() && cutoff == l.lock_deadline && self.client.job_clock_stopped(psid).await {
+                    if !shutting_down()
+                        && cutoff == l.lock_deadline
+                        && self.client.job_clock_stopped(psid).await
+                    {
                         tokio::time::sleep(run::FULFIL_RETRY_WAIT).await;
                         attempt = attempt.saturating_sub(1);
                         continue;
@@ -3233,8 +3914,13 @@ impl WitnessRuntime {
                 .collect();
             let slots: Vec<String> = all.iter().map(|(s, _)| s.clone()).collect();
             let quarantined = self.quarantined(&slots).await;
-            let executed: Vec<u32> =
-                l.record.po2_results.iter().filter(|r| r.exit == GuestExit::Halted(0)).map(|r| r.po2).collect();
+            let executed: Vec<u32> = l
+                .record
+                .po2_results
+                .iter()
+                .filter(|r| r.exit == GuestExit::Halted(0))
+                .map(|r| r.po2)
+                .collect();
             let sizes = held_lock_prove_sizes(&all, &quarantined, &executed);
             if sizes.keys().any(|s| quarantined.contains(s)) && !warned_quarantined {
                 warned_quarantined = true;
@@ -3247,7 +3933,10 @@ impl WitnessRuntime {
             }
             if sizes.is_empty() {
                 if shutting_down() {
-                    return Err(run::HandBack(format!("no enabled card proves at an executed po2 {executed:?}")).into());
+                    return Err(run::HandBack(format!(
+                        "no enabled card proves at an executed po2 {executed:?}"
+                    ))
+                    .into());
                 }
                 if !warned_no_card {
                     warned_no_card = true;
@@ -3275,13 +3964,20 @@ impl WitnessRuntime {
                 .ok_or_else(|| anyhow!("the bundle has no provable po2"))?;
             let wp = WitnessProve {
                 input_path: input_path.to_string_lossy().into_owned(),
-                prefix: l.record.input_prefix().map(|p| p.to_vec()).unwrap_or_default(),
+                prefix: l
+                    .record
+                    .input_prefix()
+                    .map(|p| p.to_vec())
+                    .unwrap_or_default(),
                 input_sha256: l.record.input_sha256.0,
                 w_len: l.record.w_len,
                 expect_journal_sha256: first.journal_sha256.0,
                 segment_dir: segment_dir.to_string_lossy().into_owned(),
             };
-            run::segment_disk::reserve(jid, segment_need(l.record.po2_results.iter().map(|r| r.segment_bytes)));
+            run::segment_disk::reserve(
+                jid,
+                segment_need(l.record.po2_results.iter().map(|r| r.segment_bytes)),
+            );
             // The configured cap (`prover.proving_timeout_secs`), not the inline path's tightened
             // estimate: a watchdog kill costs a witness lock its proof. The claim gate admitted the
             // lock only if its realistic estimate (the CPU wrap included) fits this cap; the deadline
@@ -3293,46 +3989,68 @@ impl WitnessRuntime {
             // (`with_card_priority`) except ahead of an inline job that would miss its latest start
             // behind it: that is judged by this estimate.
             let (fits, estimates): (Vec<String>, HashMap<String, Duration>) = {
-                let halted = l.record.po2_results.iter().filter(|r| r.exit == GuestExit::Halted(0));
+                let halted = l
+                    .record
+                    .po2_results
+                    .iter()
+                    .filter(|r| r.exit == GuestExit::Halted(0));
                 let cycles = halted.map(|r| r.cycles).max().unwrap_or(0);
                 let execute_secs = l.record.execute_ms_per_po2.unwrap_or(0).div_ceil(1000);
                 let budget = run::deadline_proof_budget(cutoff).map(|b| b.as_secs());
-                let po2s: Vec<u8> = executed.iter().filter_map(|p| u8::try_from(*p).ok()).collect();
+                let po2s: Vec<u8> = executed
+                    .iter()
+                    .filter_map(|p| u8::try_from(*p).ok())
+                    .collect();
                 let plan = self.prove_plan(&po2s).await;
-                let (_, fits) = plan.for_job(cycles, execute_secs, timeout.as_secs(), |need| budget.is_none_or(|b| need <= b));
+                let (_, fits) = plan.for_job(cycles, execute_secs, timeout.as_secs(), |need| {
+                    budget.is_none_or(|b| need <= b)
+                });
                 let estimates = all
                     .iter()
                     .filter_map(|(slot, _)| {
-                        let device = zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(slot);
+                        let device =
+                            zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(slot);
                         let card = plan.cards.iter().find(|c| c.device == device)?;
-                        let secs = estimate_prove_secs(cycles, &card.plan(plan.margin), execute_secs);
+                        let secs =
+                            estimate_prove_secs(cycles, &card.plan(plan.margin), execute_secs);
                         Some((slot.clone(), Duration::from_secs(secs)))
                     })
                     .collect();
                 (fits.into_iter().map(|c| c.device).collect(), estimates)
             };
-            let (elf, sizes2, excl, dis, program_id) = (l.elf.clone(), sizes.clone(), excluded.clone(), disabled.clone(), l.record.image_id.0);
+            let (elf, sizes2, excl, dis, program_id) = (
+                l.elf.clone(),
+                sizes.clone(),
+                excluded.clone(),
+                disabled.clone(),
+                l.record.image_id.0,
+            );
             let progress = self.progress_callback(jid);
             let (res, used) = tokio::task::spawn_blocking(move || {
                 let mut used = None;
                 let size_on = |slot: &str| sizes2.get(slot).map(|p| vec![*p]).unwrap_or_default();
-                let prove = || pool.prove_witness_min_vram(
-                    zkminer_prover_protocol::BACKEND_RISC0,
-                    &elf,
-                    &wp,
-                    None,
-                    Some(timeout),
-                    Some(progress),
-                    None,
-                    &excl,
-                    &dis,
-                    &mut used,
-                    abort_at,
-                    Some(&size_on as zkminer_prover::dispatcher::SlotPo2<'_>),
-                    Some(program_id),
-                    zkminer_prover::dispatcher::JobCards { eligible: &fits, order: &fits },
-                    0,
-                );
+                let prove = || {
+                    pool.prove_witness_min_vram(
+                        zkminer_prover_protocol::BACKEND_RISC0,
+                        &elf,
+                        &wp,
+                        None,
+                        Some(timeout),
+                        Some(progress),
+                        None,
+                        &excl,
+                        &dis,
+                        &mut used,
+                        abort_at,
+                        Some(&size_on as zkminer_prover::dispatcher::SlotPo2<'_>),
+                        Some(program_id),
+                        zkminer_prover::dispatcher::JobCards {
+                            eligible: &fits,
+                            order: &fits,
+                        },
+                        0,
+                    )
+                };
                 let r = zkminer_prover::dispatcher::with_slot_estimates(estimates, || {
                     zkminer_prover::dispatcher::with_card_priority(prove)
                 });
@@ -3345,7 +4063,11 @@ impl WitnessRuntime {
             match res {
                 Ok(WitnessProveOutcome::Proved(p)) => {
                     let on_quarantined = used.as_ref().is_some_and(|s| quarantined.contains(s));
-                    return Ok(Proved { proof: p, slot: used, on_quarantined });
+                    return Ok(Proved {
+                        proof: p,
+                        slot: used,
+                        on_quarantined,
+                    });
                 }
                 Ok(WitnessProveOutcome::JournalDiverged(dv)) => {
                     let po2 = used.as_ref().and_then(|s| sizes.get(s)).copied();
@@ -3357,7 +4079,10 @@ impl WitnessRuntime {
                     );
                     if diverged {
                         l.failure = on(PostLockFailureClass::JournalDiverged);
-                        bail!("a second journal divergence on witness lock {}: releasing", short(jid));
+                        bail!(
+                            "a second journal divergence on witness lock {}: releasing",
+                            short(jid)
+                        );
                     }
                     diverged = true;
                     if let Err(e) = self.reversion(store, l, &dv, po2).await {
@@ -3373,18 +4098,33 @@ impl WitnessRuntime {
                 Err(e) => {
                     let msg = zkminer_chain::programs::sanitize_log(&format!("{e:#}"));
                     if e.downcast_ref::<ProofDeadlineReached>().is_some() {
-                        if run::refresh_lock_deadline(&self.client, &self.state, &self.journal, jid, &mut l.lock_deadline).await
-                            && run::deadline_proof_budget(self.proving_cutoff(l))
-                                .is_some_and(|b| b >= Duration::from_secs(run::MIN_ATTEMPT_BUDGET_SECS))
+                        if run::refresh_lock_deadline(
+                            &self.client,
+                            &self.state,
+                            &self.journal,
+                            jid,
+                            &mut l.lock_deadline,
+                        )
+                        .await
+                            && run::deadline_proof_budget(self.proving_cutoff(l)).is_some_and(|b| {
+                                b >= Duration::from_secs(run::MIN_ATTEMPT_BUDGET_SECS)
+                            })
                         {
                             attempt = attempt.saturating_sub(1);
                             continue;
                         }
-                        let mut f = LockFailure::on(used.clone(), PostLockFailureClass::ProveTimeEstimate, &quarantined);
+                        let mut f = LockFailure::on(
+                            used.clone(),
+                            PostLockFailureClass::ProveTimeEstimate,
+                            &quarantined,
+                        );
                         // A verifier swap's readyAt that ended the budget is governance's.
                         f.caller &= self.proving_cutoff(l) == l.lock_deadline;
                         l.failure = Some(f);
-                        bail!("proving stopped for witness lock {} (deadline): {msg}", short(jid));
+                        bail!(
+                            "proving stopped for witness lock {} (deadline): {msg}",
+                            short(jid)
+                        );
                     }
                     if let Some(shortage) = e.downcast_ref::<GpuMemoryShortage>() {
                         if let Some(k) = used.clone() {
@@ -3395,20 +4135,27 @@ impl WitnessRuntime {
                         if gpu_waits < run::MAX_GPU_MEMORY_WAITS {
                             gpu_waits += 1;
                             attempt = attempt.saturating_sub(1);
-                            tokio::time::sleep(Duration::from_secs(run::GPU_MEMORY_BACKOFF_SECS)).await;
+                            tokio::time::sleep(Duration::from_secs(run::GPU_MEMORY_BACKOFF_SECS))
+                                .await;
                             continue;
                         }
                     } else if let Some(shortage) = e.downcast_ref::<HostMemoryShortage>() {
                         if !shortage.attempted && host_waits < run::MAX_HOST_MEMORY_WAITS {
                             host_waits += 1;
                             attempt = attempt.saturating_sub(1);
-                            tokio::time::sleep(Duration::from_secs(run::HOST_MEMORY_BACKOFF_SECS)).await;
+                            tokio::time::sleep(Duration::from_secs(run::HOST_MEMORY_BACKOFF_SECS))
+                                .await;
                             continue;
                         }
-                    } else if e.downcast_ref::<WorkerProofError>().is_some_and(|w| w.is_input_mismatch()) {
+                    } else if e
+                        .downcast_ref::<WorkerProofError>()
+                        .is_some_and(|w| w.is_input_mismatch())
+                    {
                         // The retained W failed its hash at the worker: check the bundle as §15.2 says.
                         let (s, b, idf) = (store.clone(), l.bundle, self.image_id_fn());
-                        if let Err(se) = blocking(move || s.verify(&b, &descriptor_hash_of_abi, &*idf)).await? {
+                        if let Err(se) =
+                            blocking(move || s.verify(&b, &descriptor_hash_of_abi, &*idf)).await?
+                        {
                             return Err(self.bundle_trouble(jid, l.lock_deadline, &se, false));
                         }
                         l.failure = on(PostLockFailureClass::ProverCrash);
@@ -3419,11 +4166,17 @@ impl WitnessRuntime {
                         }
                     }
                     if attempt < run::MAX_PROVE_ATTEMPTS {
-                        tracing::warn!("witness lock {}: proof attempt {attempt} failed ({msg}); retrying", short(jid));
+                        tracing::warn!(
+                            "witness lock {}: proof attempt {attempt} failed ({msg}); retrying",
+                            short(jid)
+                        );
                         continue;
                     }
                     l.failure = on(failure_class(&e));
-                    bail!("proving witness lock {} failed after {attempt} attempt(s): {msg}", short(jid));
+                    bail!(
+                        "proving witness lock {} failed after {attempt} attempt(s): {msg}",
+                        short(jid)
+                    );
                 }
             }
         }
@@ -3463,12 +4216,23 @@ impl WitnessRuntime {
     ///
     /// After the lock, the DA check is the operator cap alone: the fulfil's nonce rule waits out a
     /// high backlog (§5.5), so a transient DA reading never releases a held lock.
-    async fn reversion(&self, store: &Arc<Store>, l: &mut LockCtx, dv: &JournalDivergence, po2: Option<u8>) -> Result<()> {
+    async fn reversion(
+        &self,
+        store: &Arc<Store>,
+        l: &mut LockCtx,
+        dv: &JournalDivergence,
+        po2: Option<u8>,
+    ) -> Result<()> {
         let jid = l.job_id;
         let po2 = po2.ok_or_else(|| anyhow!("the diverged proof's po2 is unknown"))?;
         let halted = dv.exit_kind == GUEST_EXIT_HALTED && dv.exit_code == 0;
         if !divergence_reusable(halted, dv.journal.len(), dv.journal_len) {
-            bail!("the diverged execution is not provable (exit {} code {}, {} bytes)", dv.exit_kind, dv.exit_code, dv.journal_len);
+            bail!(
+                "the diverged execution is not provable (exit {} code {}, {} bytes)",
+                dv.exit_kind,
+                dv.exit_code,
+                dv.journal_len
+            );
         }
         if <[u8; 32]>::from(Sha256::digest(&dv.journal)) != dv.journal_sha256 {
             bail!("the diverged journal does not hash to what the worker reported");
@@ -3476,10 +4240,23 @@ impl WitnessRuntime {
         check_journal_binding(&l.descriptor, &dv.journal, jid, self.client.address)
             .map_err(|m| anyhow!("the diverged journal does not satisfy the binding ({m})"))?;
         let fulfil = HashedFulfil::from_descriptor(&l.descriptor);
-        let est = match estimate_fulfil_da_bytes(&self.client, jid, &fulfil, &dv.journal, &SealSpec::risc0_groth16()).await {
+        let est = match estimate_fulfil_da_bytes(
+            &self.client,
+            jid,
+            &fulfil,
+            &dv.journal,
+            &SealSpec::risc0_groth16(),
+        )
+        .await
+        {
             Ok(est) => est,
             // An unreadable estimate is the endpoint's, not the journal's: keep the lock.
-            Err(e) => return Err(run::HandBack(format!("the diverged journal's DA size is unreadable ({e:#})")).into()),
+            Err(e) => {
+                return Err(run::HandBack(format!(
+                    "the diverged journal's DA size is unreadable ({e:#})"
+                ))
+                .into())
+            }
         };
         if est.estimated_bytes > self.da_policy.cap_bytes() {
             bail!(
@@ -3488,8 +4265,18 @@ impl WitnessRuntime {
                 self.da_policy.cap_bytes()
             );
         }
-        if !session_cap_admits(dv.cycles, parse_session_cap(std::env::var("ZKMINER_RISC0_MAX_SESSION_CYCLES").ok().as_deref())) {
-            bail!("the diverged execution ({} cycles) is over ZKMINER_RISC0_MAX_SESSION_CYCLES", dv.cycles);
+        if !session_cap_admits(
+            dv.cycles,
+            parse_session_cap(
+                std::env::var("ZKMINER_RISC0_MAX_SESSION_CYCLES")
+                    .ok()
+                    .as_deref(),
+            ),
+        ) {
+            bail!(
+                "the diverged execution ({} cycles) is over ZKMINER_RISC0_MAX_SESSION_CYCLES",
+                dv.cycles
+            );
         }
         let execute_secs = l.record.execute_ms_per_po2.unwrap_or(0).div_ceil(1000);
         // On the cards it still fits, as it will be proven (see the prove call's `JobCards`).
@@ -3509,9 +4296,16 @@ impl WitnessRuntime {
             );
         }
         if run::deadline_proof_budget(self.proving_cutoff(l)).is_some_and(|b| b.as_secs() < need) {
-            bail!("the diverged execution ({} cycles, ~{need} s) no longer fits the lock's window", dv.cycles);
+            bail!(
+                "the diverged execution ({} cycles, ~{need} s) no longer fits the lock's window",
+                dv.cycles
+            );
         }
-        let old = l.record.at(u32::from(po2)).cloned().ok_or_else(|| anyhow!("po2 {po2} is not in the bundle"))?;
+        let old = l
+            .record
+            .at(u32::from(po2))
+            .cloned()
+            .ok_or_else(|| anyhow!("po2 {po2} is not in the bundle"))?;
         let deadline = l.lock_deadline;
         let trouble = |e: &StoreError| self.bundle_trouble(jid, deadline, e, false);
         let (s, b) = (store.clone(), l.bundle);
@@ -3535,10 +4329,16 @@ impl WitnessRuntime {
             Err(e) => return Err(trouble(&e)),
         };
         // The new version's pin keeps the lock evidence of the one it replaces.
-        let (s, head) = (store.clone(), self.client.head_block_cached().await.unwrap_or(0));
+        let (s, head) = (
+            store.clone(),
+            self.client.head_block_cached().await.unwrap_or(0),
+        );
         let old_pin = self.pin_of(store, &l.bundle);
-        let (reopen_count, lock_block) = (old_pin.as_ref().and_then(|p| p.reopen_count), l.lock_block);
-        let pinned_at_unix = old_pin.as_ref().map_or_else(zkminer_chain::client::chain_now, |p| p.pinned_at_unix);
+        let (reopen_count, lock_block) =
+            (old_pin.as_ref().and_then(|p| p.reopen_count), l.lock_block);
+        let pinned_at_unix = old_pin
+            .as_ref()
+            .map_or_else(zkminer_chain::client::chain_now, |p| p.pinned_at_unix);
         let pinned = blocking(move || {
             let mut rec = s.pin_record(&new_ref, head)?;
             rec.reopen_count = reopen_count;
@@ -3565,10 +4365,9 @@ impl WitnessRuntime {
 
     /// The readable pin of `r`'s key, if any.
     fn pin_of(&self, store: &Arc<Store>, r: &BundleRef) -> Option<PinRecord> {
-        store
-            .pins()
-            .into_iter()
-            .find(|p| p.job_id == r.job_id && p.descriptor_hash == r.descriptor_hash && p.prover == r.prover)
+        store.pins().into_iter().find(|p| {
+            p.job_id == r.job_id && p.descriptor_hash == r.descriptor_hash && p.prover == r.prover
+        })
     }
 
     /// `fulfillJobHashed` under the DA rules (§5.5), retried by class until the job settles or its
@@ -3578,18 +4377,30 @@ impl WitnessRuntime {
     async fn fulfil(self: &Arc<Self>, l: &mut LockCtx, proved: Proved) -> Result<()> {
         use zkminer_chain::revert::{FulfilClass, FulfilFailure};
         let jid = l.job_id;
-        let Proved { proof, slot: proved_on, on_quarantined } = proved;
+        let Proved {
+            proof,
+            slot: proved_on,
+            on_quarantined,
+        } = proved;
         // A proof the router would refuse is the proving device's failure (the caller's guest's
         // unless that device was quarantined); a fulfil that cannot land in time is the chain's (gas,
         // RPC, blockspace).
-        let proof_defect =
-            Some(LockFailure { slot: proved_on.clone(), class: PostLockFailureClass::Gpu, caller: !on_quarantined });
+        let proof_defect = Some(LockFailure {
+            slot: proved_on.clone(),
+            class: PostLockFailureClass::Gpu,
+            caller: !on_quarantined,
+        });
         let chain = Some(LockFailure::chain());
         if proof.journal.len() > MAX_JOURNAL_BYTES {
             l.failure = proof_defect;
-            bail!("the proof's journal is {} bytes, over the cap", proof.journal.len());
+            bail!(
+                "the proof's journal is {} bytes, over the cap",
+                proof.journal.len()
+            );
         }
-        if let Err(why) = check_journal_binding(&l.descriptor, &proof.journal, jid, self.client.address) {
+        if let Err(why) =
+            check_journal_binding(&l.descriptor, &proof.journal, jid, self.client.address)
+        {
             l.failure = proof_defect;
             bail!("the proof's journal does not satisfy the binding ({why}); releasing instead of publishing it");
         }
@@ -3603,7 +4414,10 @@ impl WitnessRuntime {
             if let Some(j) = s.active_jobs.iter_mut().find(|j| j.info.job_id == jid) {
                 j.status = MinerJobStatus::Submitting;
             }
-            s.add_log(LogLevel::Info, format!("Submitting witness fulfilment for {}...", short(jid)));
+            s.add_log(
+                LogLevel::Info,
+                format!("Submitting witness fulfilment for {}...", short(jid)),
+            );
         }
         let clear_submitting = |why: &'static str| {
             let state = self.state.clone();
@@ -3614,7 +4428,10 @@ impl WitnessRuntime {
                 }
             }
         };
-        let da = FulfilDa { rule: NonceRuleConfig::default(), backlog: self.backlog.clone() };
+        let da = FulfilDa {
+            rule: NonceRuleConfig::default(),
+            backlog: self.backlog.clone(),
+        };
         let hashed = HashedFulfil::from_descriptor(&l.descriptor);
         let psid = l.descriptor.proofSystemId;
         let public_values = Bytes::from(proof.journal.clone());
@@ -3622,7 +4439,14 @@ impl WitnessRuntime {
         // A release because a verifier swap's readyAt comes first is governance's: no caller's.
         let swap_cut = Some(LockFailure::host(PostLockFailureClass::GasOrRpc));
         loop {
-            run::refresh_lock_deadline(&self.client, &self.state, &self.journal, jid, &mut l.lock_deadline).await;
+            run::refresh_lock_deadline(
+                &self.client,
+                &self.state,
+                &self.journal,
+                jid,
+                &mut l.lock_deadline,
+            )
+            .await;
             let min = Duration::from_secs(run::MIN_ATTEMPT_BUDGET_SECS);
             let cutoff = self.proving_cutoff(l);
             let swap = cutoff < l.lock_deadline;
@@ -3638,7 +4462,9 @@ impl WitnessRuntime {
                         b.as_secs()
                     );
                 }
-                Some(b) if b < min && run::clock_stopped_or_unknown(&self.client, psid, b).await => {
+                Some(b)
+                    if b < min && run::clock_stopped_or_unknown(&self.client, psid, b).await =>
+                {
                     if self.client.job_clock_stopped(psid).await {
                         Some(min * 2)
                     } else {
@@ -3648,23 +4474,39 @@ impl WitnessRuntime {
                 Some(b) if b < min => {
                     clear_submitting("fulfil window closing — releasing").await;
                     l.failure = chain.clone();
-                    bail!("the fulfil window of witness lock {} is closing ({} s left); releasing", short(jid), b.as_secs());
+                    bail!(
+                        "the fulfil window of witness lock {} is closing ({} s left); releasing",
+                        short(jid),
+                        b.as_secs()
+                    );
                 }
                 Some(b) => Some(b),
             };
             let sent = self
                 .client
-                .fulfill_job_hashed(jid, hashed.clone(), public_values.clone(), seal.clone(), budget, Some(l.lock_block), Some(&da))
+                .fulfill_job_hashed(
+                    jid,
+                    hashed.clone(),
+                    public_values.clone(),
+                    seal.clone(),
+                    budget,
+                    Some(l.lock_block),
+                    Some(&da),
+                )
                 .await;
             let e = match sent {
                 Ok(()) => break,
                 Err(e) => e,
             };
-            let published_unconfirmed =
-                e.downcast_ref::<FulfilFailure>().is_some_and(|f| f.published && f.class == FulfilClass::Unknown);
+            let published_unconfirmed = e
+                .downcast_ref::<FulfilFailure>()
+                .is_some_and(|f| f.published && f.class == FulfilClass::Unknown);
             let (class, reason) = match e.downcast_ref::<FulfilFailure>() {
                 Some(f) => (f.class, f.reason.clone()),
-                None => (FulfilClass::Unknown, zkminer_chain::programs::sanitize_log(&format!("{e:#}"))),
+                None => (
+                    FulfilClass::Unknown,
+                    zkminer_chain::programs::sanitize_log(&format!("{e:#}")),
+                ),
             };
             match class {
                 FulfilClass::ProofDefect => {
@@ -3672,16 +4514,28 @@ impl WitnessRuntime {
                     l.failure = proof_defect.clone();
                     bail!("fulfil rejected ({reason}); releasing");
                 }
-                FulfilClass::VerifierFailed => match self.client.verifier_failure_has_governance_cause(psid).await {
+                FulfilClass::VerifierFailed => match self
+                    .client
+                    .verifier_failure_has_governance_cause(psid)
+                    .await
+                {
                     Ok(false) => {
                         clear_submitting("verifier rejected the proof — releasing").await;
                         l.failure = proof_defect.clone();
                         bail!("fulfil rejected by the verifier (VerifierCallFailed, no governance cause); releasing");
                     }
-                    Ok(true) => tracing::warn!("KEEP: witness lock {} VerifierCallFailed while paused or disabled", short(jid)),
-                    Err(err) => tracing::warn!("KEEP: witness lock {} VerifierCallFailed, governance unreadable ({err:#})", short(jid)),
+                    Ok(true) => tracing::warn!(
+                        "KEEP: witness lock {} VerifierCallFailed while paused or disabled",
+                        short(jid)
+                    ),
+                    Err(err) => tracing::warn!(
+                        "KEEP: witness lock {} VerifierCallFailed, governance unreadable ({err:#})",
+                        short(jid)
+                    ),
                 },
-                FulfilClass::Keep => tracing::warn!("KEEP: witness lock {} fulfil held ({reason})", short(jid)),
+                FulfilClass::Keep => {
+                    tracing::warn!("KEEP: witness lock {} fulfil held ({reason})", short(jid))
+                }
                 FulfilClass::Stale => {
                     tracing::warn!("LOCK-LOST: witness lock {} — {reason}", short(jid));
                     run::journal_update(&self.journal, |j| j.remove(jid));
@@ -3693,22 +4547,34 @@ impl WitnessRuntime {
                     return Ok(());
                 }
                 FulfilClass::Late => {
-                    tracing::error!("PAGE: LOCK-LATE: witness lock {} — {reason}; the lock will be slashed", short(jid));
+                    tracing::error!(
+                        "PAGE: LOCK-LATE: witness lock {} — {reason}; the lock will be slashed",
+                        short(jid)
+                    );
                     clear_submitting("past the fulfil window").await;
                     l.failure = chain.clone();
-                    bail!("the fulfil window of witness lock {} passed: {reason}", short(jid));
+                    bail!(
+                        "the fulfil window of witness lock {} passed: {reason}",
+                        short(jid)
+                    );
                 }
                 FulfilClass::Gas | FulfilClass::Unknown => {
-                    tracing::warn!("witness lock {}: fulfil not settled ({reason}); retrying", short(jid))
+                    tracing::warn!(
+                        "witness lock {}: fulfil not settled ({reason}); retrying",
+                        short(jid)
+                    )
                 }
             }
             if shutting_down() && matches!(class, FulfilClass::Keep | FulfilClass::VerifierFailed) {
                 clear_submitting("shutdown during a held fulfil").await;
-                return Err(run::HandBack(format!("shutdown while the fulfil is held: {reason}")).into());
+                return Err(
+                    run::HandBack(format!("shutdown while the fulfil is held: {reason}")).into(),
+                );
             }
             let cutoff = self.proving_cutoff(l);
             if cutoff < l.lock_deadline
-                && run::deadline_proof_budget(cutoff).is_some_and(|b| b <= run::FULFIL_RETRY_WAIT + min)
+                && run::deadline_proof_budget(cutoff)
+                    .is_some_and(|b| b <= run::FULFIL_RETRY_WAIT + min)
             {
                 clear_submitting("verifier swap pending — releasing").await;
                 l.failure = swap_cut.clone();
@@ -3716,7 +4582,15 @@ impl WitnessRuntime {
             }
             match run::deadline_proof_budget(l.lock_deadline) {
                 Some(b) if b <= run::FULFIL_RETRY_WAIT + min => {
-                    if run::refresh_lock_deadline(&self.client, &self.state, &self.journal, jid, &mut l.lock_deadline).await {
+                    if run::refresh_lock_deadline(
+                        &self.client,
+                        &self.state,
+                        &self.journal,
+                        jid,
+                        &mut l.lock_deadline,
+                    )
+                    .await
+                    {
                         continue;
                     }
                     if run::clock_stopped_or_unknown(&self.client, psid, b).await {
@@ -3725,7 +4599,10 @@ impl WitnessRuntime {
                     }
                     clear_submitting("fulfil window closing — releasing").await;
                     l.failure = chain.clone();
-                    bail!("the fulfil window of witness lock {} is closing; releasing", short(jid));
+                    bail!(
+                        "the fulfil window of witness lock {} is closing; releasing",
+                        short(jid)
+                    );
                 }
                 _ if published_unconfirmed => tokio::time::sleep(Duration::from_secs(1)).await,
                 _ => tokio::time::sleep(run::FULFIL_RETRY_WAIT).await,
@@ -3745,9 +4622,15 @@ impl WitnessRuntime {
                     s.completed_jobs.drain(0..excess);
                 }
             }
-            s.add_log(LogLevel::Success, format!("Witness job {} fulfilled on-chain", short(jid)));
+            s.add_log(
+                LogLevel::Success,
+                format!("Witness job {} fulfilled on-chain", short(jid)),
+            );
         }
-        tracing::info!("WITNESS-LOCK {}: fulfilled with fulfillJobHashed", short(jid));
+        tracing::info!(
+            "WITNESS-LOCK {}: fulfilled with fulfillJobHashed",
+            short(jid)
+        );
         self.unpin_or_clean(jid, l.bundle, Some(l.lock_block)).await;
         Ok(())
     }
@@ -3758,7 +4641,9 @@ impl WitnessRuntime {
     async fn unpin_or_clean(&self, jid: B256, bundle: BundleRef, min_block: Option<u64>) {
         let Some(store) = self.store() else { return };
         for i in 0..TERMINAL_READS {
-            let Ok((rec, at)) = with_lane(Lane::HeldLock, self.client.read_job_record(jid, min_block)).await else {
+            let Ok((rec, at)) =
+                with_lane(Lane::HeldLock, self.client.read_job_record(jid, min_block)).await
+            else {
                 return;
             };
             if let Some(state) = terminal_state(&rec) {
@@ -3767,8 +4652,14 @@ impl WitnessRuntime {
             }
             if rec.prover != self.client.address || rec.status == JOB_STATUS_OPEN {
                 let s = store.clone();
-                if let Ok(Ok(true)) = blocking(move || s.unpin(bundle.job_id, bundle.descriptor_hash, bundle.prover)).await {
-                    tracing::info!("witness job {}: unpinned (our lock ended; the bundle stays a cache)", short(jid));
+                if let Ok(Ok(true)) =
+                    blocking(move || s.unpin(bundle.job_id, bundle.descriptor_hash, bundle.prover))
+                        .await
+                {
+                    tracing::info!(
+                        "witness job {}: unpinned (our lock ended; the bundle stays a cache)",
+                        short(jid)
+                    );
                 }
                 return;
             }
@@ -3780,13 +4671,26 @@ impl WitnessRuntime {
     }
 
     /// Unpins every pin of a terminal job and deletes its bundles.
-    async fn delete_terminal(&self, store: &Arc<Store>, jid: B256, state: TerminalState, read_at_block: u64) {
+    async fn delete_terminal(
+        &self,
+        store: &Arc<Store>,
+        jid: B256,
+        state: TerminalState,
+        read_at_block: u64,
+    ) {
         let s = store.clone();
         let result = blocking(move || {
             for p in s.pins().into_iter().filter(|p| p.job_id == jid) {
                 s.unpin(p.job_id, p.descriptor_hash, p.prover)?;
             }
-            s.delete_job(jid, &TerminalProof { job_id: jid, state, read_at_block })
+            s.delete_job(
+                jid,
+                &TerminalProof {
+                    job_id: jid,
+                    state,
+                    read_at_block,
+                },
+            )
         })
         .await;
         match result {
@@ -3820,7 +4724,10 @@ impl WitnessRuntime {
         lock(&self.unpinned_recoveries).insert(jid);
         let rt = self.clone();
         tokio::spawn(async move {
-            let _entry = TaskEntry { rt: rt.clone(), job_id: jid };
+            let _entry = TaskEntry {
+                rt: rt.clone(),
+                job_id: jid,
+            };
             if let Some(l) = with_lane(Lane::HeldLock, rt.recover_lock(jid)).await {
                 rt.run_locked(l).await;
             }
@@ -3856,9 +4763,13 @@ impl WitnessRuntime {
         let pin = store
             .pins()
             .into_iter()
-            .filter(|p| p.job_id == jid && p.prover == us && p.descriptor_hash == rec.descriptor_hash)
+            .filter(|p| {
+                p.job_id == jid && p.prover == us && p.descriptor_hash == rec.descriptor_hash
+            })
             .max_by_key(|p| p.bundle_version);
-        let pinned = pin.as_ref().map(|p| BundleKey::of_pin(p).at(p.bundle_version));
+        let pinned = pin
+            .as_ref()
+            .map(|p| BundleKey::of_pin(p).at(p.bundle_version));
         let from_journal = lock(&self.journal)
             .witness_bundle(jid)
             .filter(|w| w.prover == us && w.descriptor_hash == rec.descriptor_hash)
@@ -3882,9 +4793,13 @@ impl WitnessRuntime {
                 }
             }
             match s.latest(jid, dh, us) {
-                Ok(r) if !tried.contains(&r) => s.verify_with_elf(&r, &descriptor_hash_of_abi, &*idf).map(|(record, elf)| (r, record, elf)),
+                Ok(r) if !tried.contains(&r) => s
+                    .verify_with_elf(&r, &descriptor_hash_of_abi, &*idf)
+                    .map(|(record, elf)| (r, record, elf)),
                 // The latest is one already tried, and its failure (set when it was) is the answer.
-                Ok(r) => Err(last.unwrap_or_else(|| StoreError::Missing { path: s.root().join(format!("v{}", r.version)) })),
+                Ok(r) => Err(last.unwrap_or_else(|| StoreError::Missing {
+                    path: s.root().join(format!("v{}", r.version)),
+                })),
                 Err(e) => Err(last.unwrap_or(e)),
             }
         })
@@ -3893,8 +4808,14 @@ impl WitnessRuntime {
         let (bref, record, elf) = match verified {
             Ok(v) => v,
             Err(e) => {
-                let derivation = e.is_corrupt() && self.image_id_unavailable.load(Ordering::SeqCst) != unavailable_before;
-                let _ = self.bundle_trouble(jid, rec.lock_deadline.saturating_add(PROVER_GRACE_SECS), &e, derivation);
+                let derivation = e.is_corrupt()
+                    && self.image_id_unavailable.load(Ordering::SeqCst) != unavailable_before;
+                let _ = self.bundle_trouble(
+                    jid,
+                    rec.lock_deadline.saturating_add(PROVER_GRACE_SECS),
+                    &e,
+                    derivation,
+                );
                 if !(e.is_unavailable() || e.is_full() || derivation) {
                     if e.is_missing() {
                         tracing::error!(
@@ -3911,20 +4832,29 @@ impl WitnessRuntime {
                 return None;
             }
         };
-        let descriptor = hex::decode(&record.descriptor_hex).ok().and_then(|b| JobDescriptor::abi_decode(&b).ok())?;
+        let descriptor = hex::decode(&record.descriptor_hex)
+            .ok()
+            .and_then(|b| JobDescriptor::abi_decode(&b).ok())?;
         if compute_descriptor_hash(&descriptor) != rec.descriptor_hash {
-            tracing::error!("PAGE: BUNDLE-MISSING witness lock {}: its bundle's descriptor is not the job's", short(jid));
+            tracing::error!(
+                "PAGE: BUNDLE-MISSING witness lock {}: its bundle's descriptor is not the job's",
+                short(jid)
+            );
             self.recovery_resolved(jid);
             return None;
         }
         // Pin what is proven, with the lock's evidence (a read here shows it ours and Locked at `at`).
         let needs_pin = pin.as_ref().is_none_or(|p| {
-            p.bundle_version != bref.version || p.lock_block == 0 || p.reopen_count != Some(rec.reopen_count)
+            p.bundle_version != bref.version
+                || p.lock_block == 0
+                || p.reopen_count != Some(rec.reopen_count)
         });
         if needs_pin {
             let (s, b) = (store.clone(), bref);
             let reopen = rec.reopen_count;
-            let pinned_at_unix = pin.as_ref().map_or_else(zkminer_chain::client::chain_now, |p| p.pinned_at_unix);
+            let pinned_at_unix = pin
+                .as_ref()
+                .map_or_else(zkminer_chain::client::chain_now, |p| p.pinned_at_unix);
             let res = blocking(move || {
                 let mut r = s.pin_record(&b, at)?;
                 r.reopen_count = Some(reopen);
@@ -3940,8 +4870,14 @@ impl WitnessRuntime {
                     }
                     self.recovery_resolved(jid);
                 }
-                Ok(Err(e)) => tracing::warn!("witness lock {}: pinning its bundle failed ({e}); eviction waits", short(jid)),
-                Err(e) => tracing::warn!("witness lock {}: pinning its bundle failed ({e:#}); eviction waits", short(jid)),
+                Ok(Err(e)) => tracing::warn!(
+                    "witness lock {}: pinning its bundle failed ({e}); eviction waits",
+                    short(jid)
+                ),
+                Err(e) => tracing::warn!(
+                    "witness lock {}: pinning its bundle failed ({e:#}); eviction waits",
+                    short(jid)
+                ),
             }
         } else {
             self.recovery_resolved(jid);
@@ -3956,7 +4892,12 @@ impl WitnessRuntime {
             j.record_witness_bundle(jid, wref);
             j.note_lock_seen(jid, Some(at), view.reopenCount);
         });
-        let cycles = record.po2_results.iter().map(|r| r.cycles).max().unwrap_or(0);
+        let cycles = record
+            .po2_results
+            .iter()
+            .map(|r| r.cycles)
+            .max()
+            .unwrap_or(0);
         {
             let mut s = self.state.write().await;
             if !s.active_jobs.iter().any(|j| j.info.job_id == jid) {
@@ -3982,7 +4923,11 @@ impl WitnessRuntime {
                 });
             }
         }
-        tracing::info!("WITNESS-LOCK {}: recovered from bundle v{}; re-driving", short(jid), bref.version);
+        tracing::info!(
+            "WITNESS-LOCK {}: recovered from bundle v{}; re-driving",
+            short(jid),
+            bref.version
+        );
         Some(LockCtx {
             job_id: jid,
             caller: rec.caller,
@@ -4030,10 +4975,25 @@ impl WitnessRuntime {
                  miner restarts — check the disk"
             );
             let owned = self.owned_jobs();
-            for pin in store.pins().into_iter().filter(|p| p.prover == us && !owned.contains(&p.job_id)) {
-                if let Ok((rec, _)) = with_lane(Lane::HeldLock, self.client.read_job_record(pin.job_id, None)).await {
-                    if rec.prover == us && rec.status == JOB_STATUS_LOCKED && self.drive_recovered(pin.job_id) {
-                        tracing::info!("witness lock {}: held, re-driven from its pinned bundle", short(pin.job_id));
+            for pin in store
+                .pins()
+                .into_iter()
+                .filter(|p| p.prover == us && !owned.contains(&p.job_id))
+            {
+                if let Ok((rec, _)) = with_lane(
+                    Lane::HeldLock,
+                    self.client.read_job_record(pin.job_id, None),
+                )
+                .await
+                {
+                    if rec.prover == us
+                        && rec.status == JOB_STATUS_LOCKED
+                        && self.drive_recovered(pin.job_id)
+                    {
+                        tracing::info!(
+                            "witness lock {}: held, re-driven from its pinned bundle",
+                            short(pin.job_id)
+                        );
                     }
                 }
             }
@@ -4047,7 +5007,9 @@ impl WitnessRuntime {
                 return;
             }
             Err(e) => {
-                tracing::error!("PAGE: RETENTION-UNAVAILABLE the retention store scan failed ({e:#})");
+                tracing::error!(
+                    "PAGE: RETENTION-UNAVAILABLE the retention store scan failed ({e:#})"
+                );
                 return;
             }
         };
@@ -4074,15 +5036,21 @@ impl WitnessRuntime {
             reads += 1;
             // At or after the pin's block (and the lock's): an earlier replica says nothing about it.
             let min_block = pin.pinned_at_block.max(pin.lock_block);
-            let Ok((rec, at)) =
-                with_lane(Lane::HeldLock, self.client.read_job_record(pin.job_id, Some(min_block))).await
+            let Ok((rec, at)) = with_lane(
+                Lane::HeldLock,
+                self.client.read_job_record(pin.job_id, Some(min_block)),
+            )
+            .await
             else {
                 complete = false;
                 continue;
             };
             if rec.prover == us && rec.status == JOB_STATUS_LOCKED && pin.prover == us {
                 if self.drive_recovered(pin.job_id) {
-                    tracing::info!("witness lock {}: held, found by the store pass; re-driving", short(pin.job_id));
+                    tracing::info!(
+                        "witness lock {}: held, found by the store pass; re-driving",
+                        short(pin.job_id)
+                    );
                 }
             } else if let Some(state) = terminal_state(&rec) {
                 self.delete_terminal(&store, pin.job_id, state, at).await;
@@ -4102,11 +5070,15 @@ impl WitnessRuntime {
                 };
                 // A claim never confirmed: the read counts only if its own block was mined late enough.
                 if pin_read_needs_time(&facts, &read, us) {
-                    read.at_timestamp = with_lane(Lane::HeldLock, self.client.block_timestamp(at)).await.ok();
+                    read.at_timestamp = with_lane(Lane::HeldLock, self.client.block_timestamp(at))
+                        .await
+                        .ok();
                 }
                 if pin_lock_gone(&facts, &read, us, run::CLAIM_INTENT_MAX_AGE_SECS) {
                     let (s, p) = (store.clone(), pin.clone());
-                    if let Ok(Ok(true)) = blocking(move || s.unpin(p.job_id, p.descriptor_hash, p.prover)).await {
+                    if let Ok(Ok(true)) =
+                        blocking(move || s.unpin(p.job_id, p.descriptor_hash, p.prover)).await
+                    {
                         tracing::info!(
                             "witness job {}: unpinned (status {}, prover {}, reopen {}): the lock it was taken for is \
                              gone; the bundle stays a cache",
@@ -4140,7 +5112,9 @@ impl WitnessRuntime {
                 break;
             }
             reads += 1;
-            if let Ok((rec, at)) = with_lane(Lane::PreClaim, self.client.read_job_record(jid, None)).await {
+            if let Ok((rec, at)) =
+                with_lane(Lane::PreClaim, self.client.read_job_record(jid, None)).await
+            {
                 if let Some(state) = terminal_state(&rec) {
                     self.delete_terminal(&store, jid, state, at).await;
                 }
@@ -4166,7 +5140,9 @@ impl WitnessRuntime {
                     break;
                 }
                 reads += 1;
-                if let Ok((rec, at)) = with_lane(Lane::PreClaim, self.client.read_job_record(jid, None)).await {
+                if let Ok((rec, at)) =
+                    with_lane(Lane::PreClaim, self.client.read_job_record(jid, None)).await
+                {
                     if let Some(state) = terminal_state(&rec) {
                         self.delete_terminal(&store, jid, state, at).await;
                         lock(&self.verdict_until).remove(&jid);
@@ -4177,16 +5153,23 @@ impl WitnessRuntime {
         // A handed-over lock that recovery could not pin, and that provably ended since (a terminal
         // read, or the journal's evidence: a risen reopen count, another prover at or after the lock
         // block), has nothing left to protect. An unpinned read alone may lag: it keeps waiting.
-        let waiting: Vec<B256> = lock(&self.unpinned_recoveries).iter().copied().filter(|j| !owned.contains(j)).collect();
+        let waiting: Vec<B256> = lock(&self.unpinned_recoveries)
+            .iter()
+            .copied()
+            .filter(|j| !owned.contains(j))
+            .collect();
         for jid in waiting {
             if reads >= STORE_PASS_MAX_READS {
                 break;
             }
             reads += 1;
-            if let Ok((rec, _)) = with_lane(Lane::HeldLock, self.client.read_job_record(jid, None)).await {
+            if let Ok((rec, _)) =
+                with_lane(Lane::HeldLock, self.client.read_job_record(jid, None)).await
+            {
                 let ended = terminal_state(&rec).is_some()
                     || (!(rec.prover == us && rec.status == JOB_STATUS_LOCKED)
-                        && run::lock_ownership(&self.client, &self.journal, jid, rec.reopen_count).await
+                        && run::lock_ownership(&self.client, &self.journal, jid, rec.reopen_count)
+                            .await
                             == run::LockOwnership::Gone);
                 if ended {
                     self.recovery_resolved(jid);
@@ -4201,7 +5184,9 @@ impl WitnessRuntime {
         let waiting = lock(&self.unpinned_recoveries).len();
         if complete && handed && waiting == 0 && !self.scan_complete.swap(true, Ordering::SeqCst) {
             store.mark_recovery_scan_complete();
-            tracing::info!("witness: the retention store's recovery scan is complete; eviction is enabled");
+            tracing::info!(
+                "witness: the retention store's recovery scan is complete; eviction is enabled"
+            );
         } else if !store.recovery_scan_complete() {
             tracing::debug!(
                 "witness: eviction waits (pass complete {complete}, brain recovery done {handed}, {waiting} recovered \
@@ -4209,10 +5194,19 @@ impl WitnessRuntime {
             );
         }
         if store.recovery_scan_complete() {
-            let (s, target) = (store.clone(), self.witness.max_witness_bytes.saturating_add(BUNDLE_JSON_ALLOWANCE));
+            let (s, target) = (
+                store.clone(),
+                self.witness
+                    .max_witness_bytes
+                    .saturating_add(BUNDLE_JSON_ALLOWANCE),
+            );
             match blocking(move || s.evict_to(target, &*eviction_by_age())).await {
                 Ok(Ok(r)) if !r.evicted.is_empty() => {
-                    tracing::info!("witness: evicted {} unpinned bundle version(s), {} bytes", r.evicted.len(), r.freed.bytes)
+                    tracing::info!(
+                        "witness: evicted {} unpinned bundle version(s), {} bytes",
+                        r.evicted.len(),
+                        r.freed.bytes
+                    )
                 }
                 Ok(Err(e)) => tracing::warn!("witness: eviction failed: {e}"),
                 _ => {}
@@ -4222,7 +5216,8 @@ impl WitnessRuntime {
         // on (a one-retry verdict is final on the second failure): drop verdicts only once they have
         // been expired for as long as a final verdict lasts.
         let s = store.clone();
-        let _ = blocking(move || s.expire_verdicts(super::policy::verdict_drop_cutoff(now_unix()))).await;
+        let _ = blocking(move || s.expire_verdicts(super::policy::verdict_drop_cutoff(now_unix())))
+            .await;
         let quota = store.options().quota_bytes;
         let used = store.usage().bytes;
         if quota > 0 && used as f64 >= RETENTION_LOW_SHARE * quota as f64 {
@@ -4301,7 +5296,9 @@ impl PipelineHooks for Hooks {
             };
             let (idf, bytes) = (rt.image_id_fn(), elf.clone());
             let before = rt.image_id_unavailable.load(Ordering::SeqCst);
-            let id = blocking(move || idf(&bytes)).await.map_err(|e| (SkipReason::HostInternal, format!("{e:#}")))?;
+            let id = blocking(move || idf(&bytes))
+                .await
+                .map_err(|e| (SkipReason::HostInternal, format!("{e:#}")))?;
             let unavailable = rt.image_id_unavailable.load(Ordering::SeqCst) != before;
             elf_image_id_outcome(id, self.program_id, unavailable)?;
             *lock(&self.elf) = Some(elf.clone());
@@ -4323,10 +5320,14 @@ fn host_abort(r: GovAbort) -> AbortReason {
 /// How a held lock's proof failed, from its typed errors (never from text, §16): the class its
 /// device's tally counts.
 fn failure_class(e: &anyhow::Error) -> PostLockFailureClass {
-    use zkminer_prover_protocol::types::{ErrorKind, GpuMemoryShortage, HostMemoryShortage, ProofDeadlineReached, WorkerProofError};
+    use zkminer_prover_protocol::types::{
+        ErrorKind, GpuMemoryShortage, HostMemoryShortage, ProofDeadlineReached, WorkerProofError,
+    };
     if e.downcast_ref::<ProofDeadlineReached>().is_some() {
         PostLockFailureClass::ProveTimeEstimate
-    } else if e.downcast_ref::<GpuMemoryShortage>().is_some() || e.downcast_ref::<HostMemoryShortage>().is_some() {
+    } else if e.downcast_ref::<GpuMemoryShortage>().is_some()
+        || e.downcast_ref::<HostMemoryShortage>().is_some()
+    {
         PostLockFailureClass::ResourceLimit
     } else if let Some(w) = e.downcast_ref::<WorkerProofError>() {
         match w.kind {
@@ -4336,7 +5337,10 @@ fn failure_class(e: &anyhow::Error) -> PostLockFailureClass {
             ErrorKind::InputMismatch => PostLockFailureClass::BundleLoss,
             _ => PostLockFailureClass::ProverCrash,
         }
-    } else if e.downcast_ref::<zkminer_chain::revert::FulfilFailure>().is_some() {
+    } else if e
+        .downcast_ref::<zkminer_chain::revert::FulfilFailure>()
+        .is_some()
+    {
         PostLockFailureClass::GasOrRpc
     } else {
         PostLockFailureClass::ProverCrash
@@ -4344,7 +5348,12 @@ fn failure_class(e: &anyhow::Error) -> PostLockFailureClass {
 }
 
 fn bundle_ref(r: &BundleRef) -> WitnessBundleRef {
-    WitnessBundleRef { job_id: r.job_id, descriptor_hash: r.descriptor_hash, prover: r.prover, version: r.version }
+    WitnessBundleRef {
+        job_id: r.job_id,
+        descriptor_hash: r.descriptor_hash,
+        prover: r.prover,
+        version: r.version,
+    }
 }
 
 /// The job's terminal state on an authoritative read (§15.2): Fulfilled, Cancelled, or Open at the
@@ -4365,9 +5374,15 @@ fn terminal_state(rec: &JobRecord) -> Option<TerminalState> {
 /// caller's doing.
 fn cap_refusal(v: run::collateral::CapVerdict) -> Option<(SkipReason, String)> {
     let why = v.describe()?;
-    Some((if v.is_final() { SkipReason::LimitsAboveHostMaxima } else { SkipReason::NotAdmitted }, why))
+    Some((
+        if v.is_final() {
+            SkipReason::LimitsAboveHostMaxima
+        } else {
+            SkipReason::NotAdmitted
+        },
+        why,
+    ))
 }
-
 
 /// What one [`WitnessRuntime::self_test_round`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4395,17 +5410,26 @@ fn configured_witness_enabled(path: &Path) -> Result<bool> {
 }
 
 /// A self-test bounded by [`SELF_TEST_TIMEOUT`]: one that does not finish is a failure.
-async fn bounded_self_test(name: &str, test: impl std::future::Future<Output = Result<(), String>>) -> Result<(), String> {
+async fn bounded_self_test(
+    name: &str,
+    test: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), String> {
     match tokio::time::timeout(SELF_TEST_TIMEOUT, test).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(why)) => Err(format!("the {name} self-test failed: {why}")),
-        Err(_) => Err(format!("the {name} self-test did not finish in {} s", SELF_TEST_TIMEOUT.as_secs())),
+        Err(_) => Err(format!(
+            "the {name} self-test did not finish in {} s",
+            SELF_TEST_TIMEOUT.as_secs()
+        )),
     }
 }
 
 /// The broker's self-test from inside its sandbox and its connector's in this process (both must
 /// pass).
-async fn broker_self_test(client: &BrokerClient, connector: &Arc<zkminer_witness_broker::connector::Connector>) -> Result<(), String> {
+async fn broker_self_test(
+    client: &BrokerClient,
+    connector: &Arc<zkminer_witness_broker::connector::Connector>,
+) -> Result<(), String> {
     match zkminer_witness_host::broker_proc::self_test(client, connector).await {
         Ok(r) if r.ok => Ok(()),
         Ok(r) => Err(r
@@ -4443,7 +5467,9 @@ mod tests {
                             Ok(n) => n,
                         };
                         buf.extend_from_slice(&chunk[..n]);
-                        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
                         let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
                         let len: usize = head
                             .split("content-length:")
@@ -4454,15 +5480,20 @@ mod tests {
                         if buf.len() < end + 4 + len {
                             continue;
                         }
-                        let req: serde_json::Value = serde_json::from_slice(&buf[end + 4..end + 4 + len]).unwrap();
+                        let req: serde_json::Value =
+                            serde_json::from_slice(&buf[end + 4..end + 4 + len]).unwrap();
                         let answer = |r: &serde_json::Value| match r["method"].as_str() {
                             Some("eth_chainId") => {
                                 serde_json::json!({"jsonrpc": "2.0", "id": r["id"], "result": format!("{TEST_CHAIN:#x}")})
                             }
-                            _ => serde_json::json!({"jsonrpc": "2.0", "id": r["id"], "error": {"code": -32601, "message": "no chain here"}}),
+                            _ => {
+                                serde_json::json!({"jsonrpc": "2.0", "id": r["id"], "error": {"code": -32601, "message": "no chain here"}})
+                            }
                         };
                         let resp = match &req {
-                            serde_json::Value::Array(rs) => serde_json::Value::Array(rs.iter().map(answer).collect()),
+                            serde_json::Value::Array(rs) => {
+                                serde_json::Value::Array(rs.iter().map(answer).collect())
+                            }
                             r => answer(r),
                         };
                         let body = serde_json::to_vec(&resp).unwrap();
@@ -4470,7 +5501,9 @@ mod tests {
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
                             body.len()
                         );
-                        if sock.write_all(hdr.as_bytes()).await.is_err() || sock.write_all(&body).await.is_err() {
+                        if sock.write_all(hdr.as_bytes()).await.is_err()
+                            || sock.write_all(&body).await.is_err()
+                        {
                             return;
                         }
                         buf.drain(..end + 4 + len);
@@ -4486,7 +5519,9 @@ mod tests {
         c.contracts.hemi_prove_registry = format!("{:#x}", Address::repeat_byte(0x12));
         c.contracts.hemi_prove_staking = format!("{:#x}", Address::repeat_byte(0x13));
         c.contracts.hemi_token = format!("{:#x}", Address::repeat_byte(0x14));
-        ChainClient::new_watch_only(&c, Address::repeat_byte(0x77)).await.unwrap()
+        ChainClient::new_watch_only(&c, Address::repeat_byte(0x77))
+            .await
+            .unwrap()
     }
 
     /// A retention store in a fresh directory, removed when dropped.
@@ -4503,18 +5538,32 @@ mod tests {
 
     fn test_store(client: &ChainClient) -> TestStore {
         static N: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir()
-            .join(format!("zkminer-witness-rt-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let dir = std::env::temp_dir().join(format!(
+            "zkminer-witness-rt-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let (chain_id, router, prover) = (client.chain_id, client.hemi_prove, client.address);
         let id = Store::init(
             &dir,
-            &StoreIdentityInit { chain_id, router, prover, require_dedicated_mount: false, allow_any_filesystem: true },
+            &StoreIdentityInit {
+                chain_id,
+                router,
+                prover,
+                require_dedicated_mount: false,
+                allow_any_filesystem: true,
+            },
         )
         .unwrap();
         let store = Store::open(
             &dir,
-            &ExpectedIdentity { chain_id, router, prover, store_uuid: id.store_uuid },
+            &ExpectedIdentity {
+                chain_id,
+                router,
+                prover,
+                store_uuid: id.store_uuid,
+            },
             StoreOptions {
                 quota_bytes: 1 << 30,
                 quota_inodes: 100_000,
@@ -4524,7 +5573,10 @@ mod tests {
             },
         )
         .unwrap();
-        TestStore { dir, store: Arc::new(store) }
+        TestStore {
+            dir,
+            store: Arc::new(store),
+        }
     }
 
     /// A runtime as `start` builds it (no serving, no tasks), with `store` open.
@@ -4535,18 +5587,40 @@ mod tests {
     fn a_collateral_cap_refusal_is_the_hosts_limit_or_deferred() {
         use run::collateral::CapVerdict;
         assert_eq!(cap_refusal(CapVerdict::Admit), None);
-        let (reason, why) = cap_refusal(CapVerdict::OverJob { required: 600, cap: 500 }).unwrap();
+        let (reason, why) = cap_refusal(CapVerdict::OverJob {
+            required: 600,
+            cap: 500,
+        })
+        .unwrap();
         assert_eq!(reason, SkipReason::LimitsAboveHostMaxima);
         assert!(why.contains("one job may lock"), "{why}");
         for v in [
-            CapVerdict::OverProgram { held: 400, required: 200, cap: 500 },
-            CapVerdict::OverSubmitter { held: 400, required: 200, cap: 500 },
+            CapVerdict::OverProgram {
+                held: 400,
+                required: 200,
+                cap: 500,
+            },
+            CapVerdict::OverSubmitter {
+                held: 400,
+                required: 200,
+                cap: 500,
+            },
         ] {
             assert_eq!(cap_refusal(v).unwrap().0, SkipReason::NotAdmitted);
         }
-        for (r, _) in [CapVerdict::OverJob { required: 2, cap: 1 }, CapVerdict::OverProgram { held: 1, required: 1, cap: 1 }]
-            .into_iter()
-            .filter_map(cap_refusal)
+        for (r, _) in [
+            CapVerdict::OverJob {
+                required: 2,
+                cap: 1,
+            },
+            CapVerdict::OverProgram {
+                held: 1,
+                required: 1,
+                cap: 1,
+            },
+        ]
+        .into_iter()
+        .filter_map(cap_refusal)
         {
             assert!(!r.verdict().blames_caller);
         }
@@ -4554,7 +5628,11 @@ mod tests {
 
     async fn test_runtime(store: bool) -> (Arc<WitnessRuntime>, Option<TestStore>) {
         let client = chainless_client().await;
-        let gov = GovernanceWatcher::new(client.clone(), GovernanceConfig::new(client.address, vec![])).view();
+        let gov = GovernanceWatcher::new(
+            client.clone(),
+            GovernanceConfig::new(client.address, vec![]),
+        )
+        .view();
         let rt = WitnessRuntime::new(
             &client,
             &zkminer_tui::state::new_shared_state(),
@@ -4573,7 +5651,11 @@ mod tests {
     }
 
     fn gpu_failure(slot: &str) -> LockFailure {
-        LockFailure::on(Some(slot.into()), PostLockFailureClass::Gpu, &HashSet::new())
+        LockFailure::on(
+            Some(slot.into()),
+            PostLockFailureClass::Gpu,
+            &HashSet::new(),
+        )
     }
 
     /// The brain's room rule released a witness lock it found too close to its deadline, with no
@@ -4586,15 +5668,32 @@ mod tests {
         let (rt, s) = test_runtime(true).await;
         let jid = B256::repeat_byte(0x51);
         note_class(jid, Class::Witness);
-        let ReleaseClaim::Witness(release) = rt.claim_release(jid) else { panic!("a witness lock") };
+        let ReleaseClaim::Witness(release) = rt.claim_release(jid) else {
+            panic!("a witness lock")
+        };
         assert!(rt.owns(jid));
-        assert!(!rt.drive_recovered(jid), "the store pass cannot re-drive it meanwhile");
-        assert!(matches!(rt.claim_release(jid), ReleaseClaim::Owned), "nor a second release");
+        assert!(
+            !rt.drive_recovered(jid),
+            "the store pass cannot re-drive it meanwhile"
+        );
+        assert!(
+            matches!(rt.claim_release(jid), ReleaseClaim::Owned),
+            "nor a second release"
+        );
         assert_eq!(rt.witness_locks(), 0, "a release holds no card");
-        release.record_verdict("released by the recovery room rule").await;
+        release
+            .record_verdict("released by the recovery room rule")
+            .await;
         let v = s.as_ref().unwrap().store.verdict(jid).unwrap().unwrap();
-        assert_eq!((v.reason, v.expires_at), (SkipReason::PostLockFailure, VERDICT_UNTIL_TERMINAL));
-        assert_eq!(rt.caller_post_lock_failures_now(Address::ZERO).await, 0, "no caller is counted");
+        assert_eq!(
+            (v.reason, v.expires_at),
+            (SkipReason::PostLockFailure, VERDICT_UNTIL_TERMINAL)
+        );
+        assert_eq!(
+            rt.caller_post_lock_failures_now(Address::ZERO).await,
+            0,
+            "no caller is counted"
+        );
         drop(release);
         assert!(!rt.owns(jid));
         // The other way round: a store pass that took the lock first keeps it, and no release goes.
@@ -4603,13 +5702,25 @@ mod tests {
         lock(&rt.tasks).insert(other, task(Phase::Locked));
         assert!(matches!(rt.claim_release(other), ReleaseClaim::Owned));
         // An inline lock is not the runtime's.
-        assert!(matches!(rt.claim_release(B256::repeat_byte(0x53)), ReleaseClaim::NotWitness));
+        assert!(matches!(
+            rt.claim_release(B256::repeat_byte(0x53)),
+            ReleaseClaim::NotWitness
+        ));
         // A shutdown release records it too, once.
         let third = B256::repeat_byte(0x54);
         note_class(third, Class::Witness);
         rt.note_release(third, "released at shutdown").await;
         rt.note_release(third, "released at shutdown").await;
-        assert_eq!(s.as_ref().unwrap().store.verdict(third).unwrap().unwrap().attempts, 1);
+        assert_eq!(
+            s.as_ref()
+                .unwrap()
+                .store
+                .verdict(third)
+                .unwrap()
+                .unwrap()
+                .attempts,
+            1
+        );
     }
 
     /// What the drain waits for: a task that drives a claim or a lock (its intent journaled, the
@@ -4620,7 +5731,12 @@ mod tests {
         let (rt, _s) = test_runtime(false).await;
         let jid = B256::repeat_byte(0x71);
         assert!(!rt.drives_lock(jid));
-        for (phase, drives) in [(Phase::Simulating, false), (Phase::Claiming, true), (Phase::Locked, true), (Phase::Releasing, true)] {
+        for (phase, drives) in [
+            (Phase::Simulating, false),
+            (Phase::Claiming, true),
+            (Phase::Locked, true),
+            (Phase::Releasing, true),
+        ] {
             lock(&rt.tasks).insert(jid, task(phase));
             assert_eq!(rt.drives_lock(jid), drives, "{phase:?}");
             assert!(rt.owns(jid));
@@ -4644,28 +5760,58 @@ mod tests {
             submitter: Address::repeat_byte(0x63),
             collateral: 100,
         };
-        rt.wait_for_room(jid, Address::repeat_byte(0x63), CapWait { exposure, caps: run::collateral::Caps::default(), why: "full".into() }, "claim gate").await;
+        rt.wait_for_room(
+            jid,
+            Address::repeat_byte(0x63),
+            CapWait {
+                exposure,
+                caps: run::collateral::Caps::default(),
+                why: "full".into(),
+            },
+            "claim gate",
+        )
+        .await;
         assert!(run::collateral::is_reserved(jid));
         let v = s.as_ref().unwrap().store.verdict(jid).unwrap().unwrap();
         assert_eq!(v.reason, SkipReason::NotAdmitted);
         assert_eq!(v.expires_at - v.recorded_at, CAP_WAIT_RETRY_SECS);
         // Renewed by the next wait, still short.
-        rt.wait_for_room(jid, Address::repeat_byte(0x63), CapWait { exposure, caps: run::collateral::Caps::default(), why: "full".into() }, "at the lock").await;
+        rt.wait_for_room(
+            jid,
+            Address::repeat_byte(0x63),
+            CapWait {
+                exposure,
+                caps: run::collateral::Caps::default(),
+                why: "full".into(),
+            },
+            "at the lock",
+        )
+        .await;
         let v = s.as_ref().unwrap().store.verdict(jid).unwrap().unwrap();
         // A deferral takes no attempt and keeps what the count is of (counts are per reason).
-        assert_eq!((v.attempts, v.expires_at - v.recorded_at), (0, CAP_WAIT_RETRY_SECS));
+        assert_eq!(
+            (v.attempts, v.expires_at - v.recorded_at),
+            (0, CAP_WAIT_RETRY_SECS)
+        );
         // Held back by this host for the moment (no card, the signer): it keeps its room, and is
         // looked at again soon, so the pass that does renews it before it lapses.
-        rt.record_verdict(jid, Address::ZERO, SkipReason::NotAdmitted, "no card free").await;
+        rt.record_verdict(jid, Address::ZERO, SkipReason::NotAdmitted, "no card free")
+            .await;
         assert!(run::collateral::is_reserved(jid));
         let v = s.as_ref().unwrap().store.verdict(jid).unwrap().unwrap();
         assert_eq!(v.expires_at - v.recorded_at, CAP_WAIT_RETRY_SECS);
         // A backoff reason (RAM, an endpoint) gives the room up: it is retried after minutes.
-        rt.record_verdict(jid, Address::ZERO, SkipReason::ProveResources, "RAM busy").await;
+        rt.record_verdict(jid, Address::ZERO, SkipReason::ProveResources, "RAM busy")
+            .await;
         assert!(!run::collateral::is_reserved(jid));
-        assert!(run::collateral::reserve(jid, exposure, run::collateral::Caps::default()));
+        assert!(run::collateral::reserve(
+            jid,
+            exposure,
+            run::collateral::Caps::default()
+        ));
         // Judged otherwise: it no longer waits for room.
-        rt.record_verdict(jid, Address::ZERO, SkipReason::DeadlineMargin, "too late").await;
+        rt.record_verdict(jid, Address::ZERO, SkipReason::DeadlineMargin, "too late")
+            .await;
         assert!(!run::collateral::is_reserved(jid));
     }
 
@@ -4677,7 +5823,10 @@ mod tests {
     async fn an_undecided_job_no_longer_holds_eviction_back() {
         let (rt, _s) = test_runtime(true).await;
         rt.note_recovery_pass(false, vec![]);
-        assert!(!rt.brain_recovered.load(Ordering::SeqCst), "a failed chain scan hands over nothing");
+        assert!(
+            !rt.brain_recovered.load(Ordering::SeqCst),
+            "a failed chain scan hands over nothing"
+        );
         let undecided = B256::repeat_byte(0x81);
         rt.note_recovery_pass(true, vec![undecided]);
         assert!(rt.brain_recovered.load(Ordering::SeqCst));
@@ -4696,9 +5845,15 @@ mod tests {
         *lock(&rt.serve) = Some(Arc::new(ZkMinerConfig::default()));
         rt.enabled.store(true, Ordering::SeqCst);
         let sim = AbortToken::new();
-        lock(&rt.tasks).insert(B256::repeat_byte(0x91), Task::new(sim.clone(), Phase::Simulating));
+        lock(&rt.tasks).insert(
+            B256::repeat_byte(0x91),
+            Task::new(sim.clone(), Phase::Simulating),
+        );
         let held = AbortToken::new();
-        lock(&rt.tasks).insert(B256::repeat_byte(0x92), Task::new(held.clone(), Phase::Locked));
+        lock(&rt.tasks).insert(
+            B256::repeat_byte(0x92),
+            Task::new(held.clone(), Phase::Locked),
+        );
 
         let dir = std::env::temp_dir().join(format!("zkminer-killswitch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -4709,13 +5864,20 @@ mod tests {
         assert!(!rt.enabled.load(Ordering::SeqCst), "switched off at once");
         assert!(sim.is_aborted(), "a running simulation is aborted");
         assert!(!held.is_aborted(), "a held lock continues");
-        assert_eq!(rt.self_test_round().await, SelfTestRound::SwitchedOff, "the self-tests do not switch it back on");
+        assert_eq!(
+            rt.self_test_round().await,
+            SelfTestRound::SwitchedOff,
+            "the self-tests do not switch it back on"
+        );
         assert!(!rt.try_start_serving().await, "nor does a start");
         std::fs::write(&path, "[witness]\nenabled = true\n").unwrap();
         rt.apply_enabled(configured_witness_enabled(&path).unwrap());
         assert!(!rt.switched_off.load(Ordering::SeqCst));
         std::fs::remove_file(&path).unwrap();
-        assert!(configured_witness_enabled(&path).is_err(), "a missing file is not the defaults");
+        assert!(
+            configured_witness_enabled(&path).is_err(),
+            "a missing file is not the defaults"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4729,9 +5891,17 @@ mod tests {
         *lock(&rt.serve) = Some(Arc::new(ZkMinerConfig::default()));
         assert_eq!(rt.self_test_round().await, SelfTestRound::StartRetried);
         assert!(!rt.enabled.load(Ordering::SeqCst));
-        assert_eq!(rt.self_test_round().await, SelfTestRound::StartRetried, "and again");
+        assert_eq!(
+            rt.self_test_round().await,
+            SelfTestRound::StartRetried,
+            "and again"
+        );
         rt.starting.store(true, Ordering::SeqCst);
-        assert_eq!(rt.self_test_round().await, SelfTestRound::Starting, "never two starts at once");
+        assert_eq!(
+            rt.self_test_round().await,
+            SelfTestRound::Starting,
+            "never two starts at once"
+        );
     }
 
     /// A sandbox self-test that did not finish held the one spawner thread, so every later builder,
@@ -4741,11 +5911,20 @@ mod tests {
     async fn a_stuck_sandbox_self_test_holds_nothing_else() {
         let (rt, _s) = test_runtime(false).await;
         rt.sandbox_test_running.store(true, Ordering::SeqCst);
-        let r = tokio::time::timeout(Duration::from_secs(5), rt.sandbox_self_test(Path::new("/nonexistent"))).await;
-        assert_eq!(r.expect("returns at once"), Err("the previous sandbox self-test has not finished".to_string()));
+        let r = tokio::time::timeout(
+            Duration::from_secs(5),
+            rt.sandbox_self_test(Path::new("/nonexistent")),
+        )
+        .await;
+        assert_eq!(
+            r.expect("returns at once"),
+            Err("the previous sandbox self-test has not finished".to_string())
+        );
         rt.sandbox_test_running.store(false, Ordering::SeqCst);
         // A probe that does not exist fails the test on its own thread, and frees it.
-        let r = rt.sandbox_self_test(Path::new("/nonexistent/zkminer-witness-sandbox-probe")).await;
+        let r = rt
+            .sandbox_self_test(Path::new("/nonexistent/zkminer-witness-sandbox-probe"))
+            .await;
         assert!(r.is_err());
         assert!(!rt.sandbox_test_running.load(Ordering::SeqCst));
     }
@@ -4769,13 +5948,26 @@ mod tests {
         let (a, b) = (Address::repeat_byte(0xa1), Address::repeat_byte(0xb1));
         let slots = vec!["gpu0".to_string()];
         for j in 1..=3u8 {
-            rt.record_post_lock_failure(B256::repeat_byte(j), a, &gpu_failure("gpu0")).await;
+            rt.record_post_lock_failure(B256::repeat_byte(j), a, &gpu_failure("gpu0"))
+                .await;
         }
         assert!(rt.quarantined(&slots).await.is_empty(), "one caller alone");
-        assert_eq!(rt.caller_post_lock_failures_now(a).await, 3, "the caller's own tally counts every one");
-        rt.record_post_lock_failure(B256::repeat_byte(9), b, &gpu_failure("gpu0")).await;
-        assert_eq!(rt.quarantined(&slots).await, slots.iter().cloned().collect(), "a second caller");
-        assert!(rt.quarantined(&["gpu1".to_string()]).await.is_empty(), "another device");
+        assert_eq!(
+            rt.caller_post_lock_failures_now(a).await,
+            3,
+            "the caller's own tally counts every one"
+        );
+        rt.record_post_lock_failure(B256::repeat_byte(9), b, &gpu_failure("gpu0"))
+            .await;
+        assert_eq!(
+            rt.quarantined(&slots).await,
+            slots.iter().cloned().collect(),
+            "a second caller"
+        );
+        assert!(
+            rt.quarantined(&["gpu1".to_string()]).await.is_empty(),
+            "another device"
+        );
     }
 
     /// A failure no attempt of the caller's guest caused (no card proved the lock, the window had no
@@ -4784,20 +5976,30 @@ mod tests {
     async fn failures_the_caller_did_not_cause_are_not_its_strikes() {
         let (rt, _s) = test_runtime(true).await;
         let c = Address::repeat_byte(0xc1);
-        rt.record_post_lock_failure(B256::repeat_byte(1), c, &LockFailure::host(PostLockFailureClass::ProveTimeEstimate))
-            .await;
+        rt.record_post_lock_failure(
+            B256::repeat_byte(1),
+            c,
+            &LockFailure::host(PostLockFailureClass::ProveTimeEstimate),
+        )
+        .await;
         let quarantined: HashSet<String> = ["gpu0".to_string()].into();
-        let on_quarantined = LockFailure::on(Some("gpu0".into()), PostLockFailureClass::Gpu, &quarantined);
+        let on_quarantined =
+            LockFailure::on(Some("gpu0".into()), PostLockFailureClass::Gpu, &quarantined);
         assert!(!on_quarantined.caller);
-        rt.record_post_lock_failure(B256::repeat_byte(2), c, &on_quarantined).await;
+        rt.record_post_lock_failure(B256::repeat_byte(2), c, &on_quarantined)
+            .await;
         assert_eq!(rt.caller_post_lock_failures_now(c).await, 0);
         // Each job still gets its final verdict.
         let store = rt.store().unwrap();
         for j in [1u8, 2] {
             let v = store.verdict(B256::repeat_byte(j)).unwrap().unwrap();
-            assert_eq!((v.reason, v.expires_at), (SkipReason::PostLockFailure, VERDICT_UNTIL_TERMINAL));
+            assert_eq!(
+                (v.reason, v.expires_at),
+                (SkipReason::PostLockFailure, VERDICT_UNTIL_TERMINAL)
+            );
         }
-        rt.record_post_lock_failure(B256::repeat_byte(3), c, &gpu_failure("gpu1")).await;
+        rt.record_post_lock_failure(B256::repeat_byte(3), c, &gpu_failure("gpu1"))
+            .await;
         assert_eq!(rt.caller_post_lock_failures_now(c).await, 1);
     }
 
@@ -4813,27 +6015,42 @@ mod tests {
         let gpu = vec!["gpu0".to_string()];
         rt.note_cards(1, 1, gpu.clone());
         lock(&rt.card_waits).insert(jid);
-        rt.record_verdict(jid, Address::ZERO, SkipReason::NotAdmitted, "no card").await;
+        rt.record_verdict(jid, Address::ZERO, SkipReason::NotAdmitted, "no card")
+            .await;
         assert!(rt.verdict_holds(&store, jid).await);
         rt.note_cards(1, 1, gpu.clone());
         assert!(rt.verdict_holds(&store, jid).await, "nothing freed");
         rt.note_cards(1, 1, Vec::new());
-        assert!(!rt.verdict_holds(&store, jid).await, "the inline proof ended: passed over once");
+        assert!(
+            !rt.verdict_holds(&store, jid).await,
+            "the inline proof ended: passed over once"
+        );
         assert!(rt.verdict_holds(&store, jid).await, "then it holds again");
         // Freed before its deferral is recorded: still woken.
         lock(&rt.card_waits).insert(jid);
         rt.note_cards(0, 1, Vec::new());
-        rt.record_verdict(jid, Address::ZERO, SkipReason::NotAdmitted, "no card").await;
-        assert!(!rt.verdict_holds(&store, jid).await, "fewer inline jobs need a card");
+        rt.record_verdict(jid, Address::ZERO, SkipReason::NotAdmitted, "no card")
+            .await;
+        assert!(
+            !rt.verdict_holds(&store, jid).await,
+            "fewer inline jobs need a card"
+        );
         // A witness lock that ends wakes it too.
         rt.note_cards(0, 1, Vec::new());
         lock(&rt.card_waits).insert(jid);
         lock(&rt.tasks).insert(other, Task::new(AbortToken::new(), Phase::Locked));
-        drop(TaskEntry { rt: rt.clone(), job_id: other });
-        assert!(!rt.verdict_holds(&store, jid).await, "the witness lock ended");
+        drop(TaskEntry {
+            rt: rt.clone(),
+            job_id: other,
+        });
+        assert!(
+            !rt.verdict_holds(&store, jid).await,
+            "the witness lock ended"
+        );
         // A judgement recorded meanwhile is not woken.
         lock(&rt.card_waits).insert(jid);
-        rt.record_verdict(jid, Address::ZERO, SkipReason::BelowReservation, "price").await;
+        rt.record_verdict(jid, Address::ZERO, SkipReason::BelowReservation, "price")
+            .await;
         rt.note_cards(0, 2, Vec::new());
         assert!(rt.verdict_holds(&store, jid).await);
     }
@@ -4844,11 +6061,18 @@ mod tests {
     async fn a_post_lock_verdict_holds_until_the_job_is_terminal() {
         let (rt, s) = test_runtime(true).await;
         let jid = B256::repeat_byte(0x42);
-        rt.record_post_lock_failure(jid, Address::repeat_byte(1), &gpu_failure("gpu0")).await;
+        rt.record_post_lock_failure(jid, Address::repeat_byte(1), &gpu_failure("gpu0"))
+            .await;
         let store = s.as_ref().unwrap().store.clone();
-        assert_eq!(store.verdict(jid).unwrap().unwrap().expires_at, VERDICT_UNTIL_TERMINAL);
+        assert_eq!(
+            store.verdict(jid).unwrap().unwrap().expires_at,
+            VERDICT_UNTIL_TERMINAL
+        );
         lock(&rt.verdict_until).clear();
-        assert!(rt.verdict_holds(&store, jid).await, "read back from the store, as after a restart");
+        assert!(
+            rt.verdict_holds(&store, jid).await,
+            "read back from the store, as after a restart"
+        );
         assert_eq!(
             verdict_set_aside(*lock(&rt.verdict_until).get(&jid).unwrap(), now_unix()),
             super::super::policy::MAX_SET_ASIDE
@@ -4877,8 +6101,14 @@ mod tests {
                 backoff_verdicts: 0,
             })
             .unwrap();
-        assert_eq!(rt.caller_post_lock_failures_now(c).await, POST_LOCK_CALLER_LIMIT);
-        assert_eq!(lock(&rt.post_lock_callers).get(&c).copied(), Some((POST_LOCK_CALLER_LIMIT, expires_at)));
+        assert_eq!(
+            rt.caller_post_lock_failures_now(c).await,
+            POST_LOCK_CALLER_LIMIT
+        );
+        assert_eq!(
+            lock(&rt.post_lock_callers).get(&c).copied(),
+            Some((POST_LOCK_CALLER_LIMIT, expires_at))
+        );
         // Once that expiry passes, routing admits the caller again.
         lock(&rt.post_lock_callers).insert(c, (POST_LOCK_CALLER_LIMIT, now_unix()));
         assert_eq!(rt.caller_post_lock_failures(c), Some(0));
@@ -4886,11 +6116,28 @@ mod tests {
 
     #[test]
     fn terminal_states_are_authoritative_reads_only() {
-        let rec = |status, reopen_count| JobRecord { status, reopen_count, ..Default::default() };
-        assert_eq!(terminal_state(&rec(JOB_STATUS_FULFILLED, 0)), Some(TerminalState::Fulfilled));
-        assert_eq!(terminal_state(&rec(JOB_STATUS_CANCELLED, 0)), Some(TerminalState::Cancelled));
-        assert_eq!(terminal_state(&rec(JOB_STATUS_OPEN, MAX_REOPEN_COUNT)), Some(TerminalState::ReopenLimit));
-        assert_eq!(terminal_state(&rec(JOB_STATUS_OPEN, 1)), None, "a risen reopen count only unpins");
+        let rec = |status, reopen_count| JobRecord {
+            status,
+            reopen_count,
+            ..Default::default()
+        };
+        assert_eq!(
+            terminal_state(&rec(JOB_STATUS_FULFILLED, 0)),
+            Some(TerminalState::Fulfilled)
+        );
+        assert_eq!(
+            terminal_state(&rec(JOB_STATUS_CANCELLED, 0)),
+            Some(TerminalState::Cancelled)
+        );
+        assert_eq!(
+            terminal_state(&rec(JOB_STATUS_OPEN, MAX_REOPEN_COUNT)),
+            Some(TerminalState::ReopenLimit)
+        );
+        assert_eq!(
+            terminal_state(&rec(JOB_STATUS_OPEN, 1)),
+            None,
+            "a risen reopen count only unpins"
+        );
         assert_eq!(terminal_state(&rec(JOB_STATUS_LOCKED, 0)), None);
     }
 
@@ -4906,7 +6153,8 @@ mod tests {
     fn two_simulations_cannot_both_claim_the_last_card() {
         let (a, b) = (B256::repeat_byte(0xa), B256::repeat_byte(0xb));
         let one_card = Some((0, 1));
-        let mut tasks: HashMap<B256, Task> = [(a, task(Phase::Simulating)), (b, task(Phase::Simulating))].into();
+        let mut tasks: HashMap<B256, Task> =
+            [(a, task(Phase::Simulating)), (b, task(Phase::Simulating))].into();
         assert!(take_card(&mut tasks, one_card, &[], a, &[], None));
         assert_eq!(tasks[&a].phase, Phase::Claiming);
         assert!(
@@ -5006,7 +6254,14 @@ mod tests {
         // A job that fits any card (none named) goes by the count alone.
         tasks.insert(B256::repeat_byte(0xc), task(Phase::Simulating));
         assert!(
-            !take_card(&mut tasks, two_cards, &[], B256::repeat_byte(0xc), &[], None),
+            !take_card(
+                &mut tasks,
+                two_cards,
+                &[],
+                B256::repeat_byte(0xc),
+                &[],
+                None
+            ),
             "two cards, two held"
         );
         assert!(take_card(
@@ -5025,7 +6280,11 @@ mod tests {
     #[test]
     fn concurrent_claims_take_one_card_once() {
         let jobs: Vec<B256> = (1..=8u8).map(B256::repeat_byte).collect();
-        let tasks = Arc::new(Mutex::new(jobs.iter().map(|j| (*j, task(Phase::Simulating))).collect::<HashMap<_, _>>()));
+        let tasks = Arc::new(Mutex::new(
+            jobs.iter()
+                .map(|j| (*j, task(Phase::Simulating)))
+                .collect::<HashMap<_, _>>(),
+        ));
         let barrier = Arc::new(std::sync::Barrier::new(jobs.len()));
         let won: usize = jobs
             .iter()
@@ -5041,7 +6300,13 @@ mod tests {
             .map(|h| usize::from(h.join().unwrap()))
             .sum();
         assert_eq!(won, 1);
-        assert_eq!(lock(&tasks).values().filter(|t| t.phase == Phase::Claiming).count(), 1);
+        assert_eq!(
+            lock(&tasks)
+                .values()
+                .filter(|t| t.phase == Phase::Claiming)
+                .count(),
+            1
+        );
     }
 
     /// With no card free, a claim queues behind a busy card when its window covers the wait for it
@@ -5049,55 +6314,130 @@ mod tests {
     /// whose window does not, or past `max_concurrent` queued claims, waits for a card as before.
     #[test]
     fn a_claim_queues_behind_a_busy_card_when_its_window_covers_the_wait() {
-        let (a, b, c) = (B256::repeat_byte(0xa), B256::repeat_byte(0xb), B256::repeat_byte(0xc));
+        let (a, b, c) = (
+            B256::repeat_byte(0xa),
+            B256::repeat_byte(0xb),
+            B256::repeat_byte(0xc),
+        );
         let gpu = "gpu-rocm0".to_string();
         let fits = [(gpu.clone(), 10)];
         let busy = std::slice::from_ref(&gpu);
-        let terms = |window| Some(QueueTerms { window, wait_secs: queue_wait_secs(3600), prove_secs: 10 });
-        let mut tasks: HashMap<B256, Task> =
-            [(a, task(Phase::Simulating)), (b, task(Phase::Simulating)), (c, task(Phase::Simulating))].into();
+        let terms = |window| {
+            Some(QueueTerms {
+                window,
+                wait_secs: queue_wait_secs(3600),
+                prove_secs: 10,
+            })
+        };
+        let mut tasks: HashMap<B256, Task> = [
+            (a, task(Phase::Simulating)),
+            (b, task(Phase::Simulating)),
+            (c, task(Phase::Simulating)),
+        ]
+        .into();
         // The one card proves an inline job and two more inline jobs wait: no card is free.
         let cards = Some((3, 1));
-        assert!(!take_card(&mut tasks, cards, busy, a, &fits, None), "no queueing without terms");
+        assert!(
+            !take_card(&mut tasks, cards, busy, a, &fits, None),
+            "no queueing without terms"
+        );
         // A 4.5-hour window covers two hour-long proofs ahead and its own 10 s.
         assert!(take_card(&mut tasks, cards, busy, a, &fits, terms(16_200)));
-        assert_eq!((tasks[&a].phase, tasks[&a].card.as_deref(), tasks[&a].queued), (Phase::Claiming, Some("gpu-rocm0"), true));
+        assert_eq!(
+            (tasks[&a].phase, tasks[&a].card.as_deref(), tasks[&a].queued),
+            (Phase::Claiming, Some("gpu-rocm0"), true)
+        );
         assert_eq!(tasks[&a].prove_secs, 10);
         // An hour's window does not.
         assert!(!take_card(&mut tasks, cards, busy, b, &fits, terms(3_600)));
         // One queued claim per proof at once (the cap is 1 here).
         assert!(!take_card(&mut tasks, cards, busy, b, &fits, terms(16_200)));
-        assert!(take_card(&mut tasks, Some((3, 2)), busy, b, &fits, terms(16_200)));
+        assert!(take_card(
+            &mut tasks,
+            Some((3, 2)),
+            busy,
+            b,
+            &fits,
+            terms(16_200)
+        ));
         // The witness proofs booked ahead count: at exactly the margin, one more 10 s proof does not
         // fit.
         let need = |ahead: u64| {
-            queue_wait_secs(3600) + ahead + 10 + run::DEADLINE_FULFILL_MARGIN_SECS + run::MIN_ATTEMPT_BUDGET_SECS
+            queue_wait_secs(3600)
+                + ahead
+                + 10
+                + run::DEADLINE_FULFILL_MARGIN_SECS
+                + run::MIN_ATTEMPT_BUDGET_SECS
                 + super::super::policy::CLAIM_MINE_ALLOWANCE_SECS
         };
-        assert!(!take_card(&mut tasks, Some((3, 3)), busy, c, &fits, terms(need(10))), "a and b are booked ahead");
-        assert!(take_card(&mut tasks, Some((3, 3)), busy, c, &fits, terms(need(20))));
+        assert!(
+            !take_card(&mut tasks, Some((3, 3)), busy, c, &fits, terms(need(10))),
+            "a and b are booked ahead"
+        );
+        assert!(take_card(
+            &mut tasks,
+            Some((3, 3)),
+            busy,
+            c,
+            &fits,
+            terms(need(20))
+        ));
         // Given back, the booking and its queueing go.
         give_back_card(&mut tasks, c);
-        assert_eq!((tasks[&c].card.as_deref(), tasks[&c].prove_secs, tasks[&c].queued), (None, 0, false));
+        assert_eq!(
+            (
+                tasks[&c].card.as_deref(),
+                tasks[&c].prove_secs,
+                tasks[&c].queued
+            ),
+            (None, 0, false)
+        );
         // A free card (one neither proving nor booked) is still taken outright, not queued.
         tasks.insert(B256::repeat_byte(0xd), task(Phase::Simulating));
         let both = [(gpu.clone(), 10), ("gpu-rocm1".to_string(), 30)];
-        assert!(take_card(&mut tasks, Some((0, 4)), busy, B256::repeat_byte(0xd), &both, terms(16_200)));
-        assert_eq!(tasks[&B256::repeat_byte(0xd)].card.as_deref(), Some("gpu-rocm1"));
+        assert!(take_card(
+            &mut tasks,
+            Some((0, 4)),
+            busy,
+            B256::repeat_byte(0xd),
+            &both,
+            terms(16_200)
+        ));
+        assert_eq!(
+            tasks[&B256::repeat_byte(0xd)].card.as_deref(),
+            Some("gpu-rocm1")
+        );
         assert!(!tasks[&B256::repeat_byte(0xd)].queued);
     }
 
     #[test]
     fn a_claiming_task_is_still_aborted_and_holds_a_card() {
-        assert!(Phase::Claiming.abortable() && Phase::Simulating.abortable() && !Phase::Locked.abortable());
-        assert!(Phase::Claiming.holds_card() && Phase::Locked.holds_card() && !Phase::Simulating.holds_card());
+        assert!(
+            Phase::Claiming.abortable()
+                && Phase::Simulating.abortable()
+                && !Phase::Locked.abortable()
+        );
+        assert!(
+            Phase::Claiming.holds_card()
+                && Phase::Locked.holds_card()
+                && !Phase::Simulating.holds_card()
+        );
     }
 
     #[test]
     fn governance_aborts_map_to_simulation_aborts() {
         let a = Address::repeat_byte(1);
-        assert_eq!(host_abort(GovAbort::Cancelled { caller: a }), AbortReason::JobCancelled);
-        assert_eq!(host_abort(GovAbort::ClaimedByOther { prover: a }), AbortReason::JobClaimed);
-        assert_eq!(host_abort(GovAbort::BidSubmitted { bidder: a }), AbortReason::BidSubmitted);
+        assert_eq!(
+            host_abort(GovAbort::Cancelled { caller: a }),
+            AbortReason::JobCancelled
+        );
+        assert_eq!(
+            host_abort(GovAbort::ClaimedByOther { prover: a }),
+            AbortReason::JobClaimed
+        );
+        assert_eq!(
+            host_abort(GovAbort::BidSubmitted { bidder: a }),
+            AbortReason::BidSubmitted
+        );
     }
 }

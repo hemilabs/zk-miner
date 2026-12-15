@@ -61,11 +61,26 @@ pub mod pins {
         b256!("47e0b59907c774b24a7d9f8ff2b9a5dbb5d2dfe826e7e1062ce6a5379f715574");
     /// The five router facets (no immutable): `CORE`, `FULFILL`, `AUX`, `FULFILL_CYCLE`, `AUX_GOV`.
     pub const FACETS: [(&str, B256); 5] = [
-        ("HemiProveCore", b256!("2f5c34ff5e6f9a5dca915a187969a81065437be9dad0350e881625dae18c5fbd")),
-        ("HemiProveFulfill", b256!("50b6fe0ea4bb38f480809014f6d7d33b24e13b455c5fb42a191d45ddbd634e0b")),
-        ("HemiProveAux", b256!("c9ea43491c3db833ba7cc6eae89e210f4a792f48810e4cb68933ce049599a682")),
-        ("HemiProveFulfillCycle", b256!("6e11d32015642d76cf294fdf82dff9195d8b0c411a628d9609d31b68334342cd")),
-        ("HemiProveAuxGov", b256!("3a7aeee0d0547b79d4dc8295531120caa0335bf4d0d110bf329bcddb6e28242f")),
+        (
+            "HemiProveCore",
+            b256!("2f5c34ff5e6f9a5dca915a187969a81065437be9dad0350e881625dae18c5fbd"),
+        ),
+        (
+            "HemiProveFulfill",
+            b256!("50b6fe0ea4bb38f480809014f6d7d33b24e13b455c5fb42a191d45ddbd634e0b"),
+        ),
+        (
+            "HemiProveAux",
+            b256!("c9ea43491c3db833ba7cc6eae89e210f4a792f48810e4cb68933ce049599a682"),
+        ),
+        (
+            "HemiProveFulfillCycle",
+            b256!("6e11d32015642d76cf294fdf82dff9195d8b0c411a628d9609d31b68334342cd"),
+        ),
+        (
+            "HemiProveAuxGov",
+            b256!("3a7aeee0d0547b79d4dc8295531120caa0335bf4d0d110bf329bcddb6e28242f"),
+        ),
     ];
     /// RiscZeroGroth16VerifierAdapter runtime (1,939 B) with its `nativeVerifier` immutable zeroed at
     /// [`RISC0_GROTH16_ADAPTER_IMMUTABLES`] (`RISC_ZERO_GROTH16_VERIFIER_ADAPTER_RUNTIME`).
@@ -283,13 +298,31 @@ pub const RISC0_STARK_FACTS_743111_CODEHASH: B256 =
 /// with [`abandoned_stack_refusal`], even under `ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT=1` (they are dead,
 /// not merely unknown; the 2026-10-29 RISC Zero adapter verifies only risc0 3.0 seals).
 pub const ABANDONED_743111: [(&str, Address); 6] = [
-    ("the 2026-10-29 router", address!("E1a492Dc6D57fCC2B6deb5B64087E69666cA470e")),
-    ("the 2026-10-29 Staking", address!("44b2DDCfBe37900917E3750A4996BA007F4aA66E")),
-    ("the 2026-10-29 Registry", address!("77fDb1DCE2224B75BA295f2Cdd87Ba5247d4BBc6")),
-    ("the 2026-10-29 ProgramRegistry", address!("CC761A929747A81e34517e1f4F98247da925cAb4")),
-    ("the old free-mint tHEMI", address!("60525eEBB1BD630Fb093d433675E28221DE1E698")),
+    (
+        "the 2026-10-29 router",
+        address!("E1a492Dc6D57fCC2B6deb5B64087E69666cA470e"),
+    ),
+    (
+        "the 2026-10-29 Staking",
+        address!("44b2DDCfBe37900917E3750A4996BA007F4aA66E"),
+    ),
+    (
+        "the 2026-10-29 Registry",
+        address!("77fDb1DCE2224B75BA295f2Cdd87Ba5247d4BBc6"),
+    ),
+    (
+        "the 2026-10-29 ProgramRegistry",
+        address!("CC761A929747A81e34517e1f4F98247da925cAb4"),
+    ),
+    (
+        "the old free-mint tHEMI",
+        address!("60525eEBB1BD630Fb093d433675E28221DE1E698"),
+    ),
     // An older stack's router (examples/testnet_submitter_cast.sh before B9-CHAIN).
-    ("an older router", address!("9ce16C8e61BFe6f1a86965f3B22C48562E82Cf76")),
+    (
+        "an older router",
+        address!("9ce16C8e61BFe6f1a86965f3B22C48562E82Cf76"),
+    ),
 ];
 
 /// Why a config naming an abandoned 743111 contract is refused, or `None`. `configured` is
@@ -419,7 +452,10 @@ impl ChainClient {
                 ("hemi_prove_staking", self.hemi_prove_staking),
                 ("hemi_prove_registry", self.hemi_prove_registry),
                 ("hemi_token", self.hemi_token),
-                ("program_registry", self.program_registry.unwrap_or(Address::ZERO)),
+                (
+                    "program_registry",
+                    self.program_registry.unwrap_or(Address::ZERO),
+                ),
             ],
         ) {
             refuse!("{why}");
@@ -445,7 +481,11 @@ impl ChainClient {
                 .map(|(n, got, want)| format!("{n} is {got}, the live deployment's is {want}"))
                 .collect();
                 if !mismatches.is_empty() {
-                    if std::env::var("ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT").ok().as_deref() == Some("1") {
+                    if std::env::var("ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT")
+                        .ok()
+                        .as_deref()
+                        == Some("1")
+                    {
                         tracing::warn!(
                             "configured contracts differ from {} ({}) — continuing because \
                              ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT=1",
@@ -512,7 +552,11 @@ impl ChainClient {
             proxies.push(("ProgramRegistry", pr, pins::PROGRAM_REGISTRY_IMPL));
         }
         for (name, proxy, impl_pin) in proxies {
-            let code = self.provider.get_code_at(proxy).await.with_context(|| format!("{name} code"))?;
+            let code = self
+                .provider
+                .get_code_at(proxy)
+                .await
+                .with_context(|| format!("{name} code"))?;
             if keccak256(&code) != pins::ERC1967_PROXY {
                 refuse!(
                     "{name} {proxy} is not the audited ERC1967Proxy (runtime keccak {})",
@@ -585,7 +629,11 @@ impl ChainClient {
             if facet == Address::ZERO || audited_facets.contains(&facet) {
                 continue; // served by the pinned router implementation itself, or already checked
             }
-            let fcode = self.provider.get_code_at(facet).await.context("facet code")?;
+            let fcode = self
+                .provider
+                .get_code_at(facet)
+                .await
+                .context("facet code")?;
             let h = keccak256(&fcode);
             if pins::FACETS.iter().any(|(_, p)| *p == h) {
                 audited_facets.insert(facet);
@@ -598,7 +646,11 @@ impl ChainClient {
         }
         if let Some(k) = known_deployment(self.chain_id) {
             if self.hemi_token == k.token {
-                let tcode = self.provider.get_code_at(self.hemi_token).await.context("token code")?;
+                let tcode = self
+                    .provider
+                    .get_code_at(self.hemi_token)
+                    .await
+                    .context("token code")?;
                 if keccak256(&tcode) != k.token_codehash {
                     refuse!(
                         "stake token {} has unexpected code (keccak {})",
@@ -631,7 +683,11 @@ impl ChainClient {
     /// claimable (Active or Deprecated), it is the audited adapter code, and it wraps the audited native
     /// verifier whose seal prefix equals `seal_prefix` (the 4 bytes zkminer prepends). Returns the
     /// adapter it verified, so a later swap (`executePendingReactivation`) can be noticed.
-    pub async fn verify_proof_system(&self, ps: ProofSystem, seal_prefix: [u8; 4]) -> Result<Address> {
+    pub async fn verify_proof_system(
+        &self,
+        ps: ProofSystem,
+        seal_prefix: [u8; 4],
+    ) -> Result<Address> {
         let reg = IHemiProveRegistry::new(self.hemi_prove_registry, &*self.provider);
         let entry = reg
             .getAdapter(ps.id())
@@ -659,7 +715,10 @@ impl ChainClient {
                     .map(|route| route.adapter);
             }
             ProofSystem::OpenVmHalo2 => {
-                bail!("{}: no pinned verifier — zkminer does not serve it yet", ps.label())
+                bail!(
+                    "{}: no pinned verifier — zkminer does not serve it yet",
+                    ps.label()
+                )
             }
         }
         let native = IVerifierAdapter::new(entry.adapter, &*self.provider)
@@ -668,7 +727,11 @@ impl ChainClient {
             .await
             .context("adapter.nativeVerifier()")?;
         if !code_pins_skipped() {
-            let acode = self.provider.get_code_at(entry.adapter).await.context("adapter code")?;
+            let acode = self
+                .provider
+                .get_code_at(entry.adapter)
+                .await
+                .context("adapter code")?;
             // Its immutables are its verifier: each must be the `nativeVerifier()` pinned below, or
             // `verifyProof` could call another one (VerifierPins._adapterProblem checks the same).
             if !adapter_matches(
@@ -689,7 +752,11 @@ impl ChainClient {
             // (0x73c457ba) or any other is refused with the reason.
             let pin = risc0_verifier_pin(seal_prefix)
                 .map_err(|why| ProofSystemRefused(format!("{}: {why}", ps.label())))?;
-            let vcode = self.provider.get_code_at(native).await.context("verifier code")?;
+            let vcode = self
+                .provider
+                .get_code_at(native)
+                .await
+                .context("verifier code")?;
             if keccak256(&vcode) != pin {
                 return Err(ProofSystemRefused(format!(
                     "{} native verifier {native} is not the audited risc0-ethereum v3.1 verifier \
@@ -770,8 +837,16 @@ impl ChainClient {
         let known = known_deployment(self.chain_id);
         if let Some((single, hybrid)) = known.and_then(|d| d.risc0_stark_adapters) {
             if !code_pins_skipped() {
-                let want = if ps == ProofSystem::Risc0Hybrid { hybrid } else { single };
-                let code = self.provider.get_code_at(adapter).await.context("adapter code")?;
+                let want = if ps == ProofSystem::Risc0Hybrid {
+                    hybrid
+                } else {
+                    single
+                };
+                let code = self
+                    .provider
+                    .get_code_at(adapter)
+                    .await
+                    .context("adapter code")?;
                 if keccak256(&code) != want {
                     return Err(ProofSystemRefused(format!(
                         "{} adapter {adapter} is not this deployment's pinned adapter runtime",
@@ -909,7 +984,13 @@ impl ChainClient {
                 .get_code_at(adapter)
                 .await
                 .context("adapter code")?;
-            if !adapter_matches(&acode, p.adapter_size, &p.adapter_immutables, p.adapter, native) {
+            if !adapter_matches(
+                &acode,
+                p.adapter_size,
+                &p.adapter_immutables,
+                p.adapter,
+                native,
+            ) {
                 return Err(ProofSystemRefused(format!(
                     "{} adapter {adapter} is not the audited {}",
                     ps.label(),
@@ -992,7 +1073,13 @@ fn sp1_pins(ps: ProofSystem) -> Option<Sp1Pins> {
 /// Whether `code` is the pinned adapter wrapping `native` (`VerifierPins._adapterProblem`): exactly
 /// `size` bytes, every immutable reference at `offsets` the left-padded `native`, and with them
 /// zeroed the runtime keccak `pin`.
-fn adapter_matches(code: &[u8], size: usize, offsets: &[usize], pin: B256, native: Address) -> bool {
+fn adapter_matches(
+    code: &[u8],
+    size: usize,
+    offsets: &[usize],
+    pin: B256,
+    native: Address,
+) -> bool {
     code.len() == size
         && immutables_are(code, offsets, B256::left_padding_from(native.as_slice()))
         && keccak_offsets_zeroed(code, offsets) == Some(pin)
@@ -1068,10 +1155,17 @@ mod tests {
         expect[3..35].fill(0);
         expect[second..second + 32].fill(0);
         assert_eq!(masked_keccak(&code, me), keccak256(&expect));
-        assert_eq!(&expect[bare..bare + 20], me.as_slice(), "the bare occurrence is kept");
+        assert_eq!(
+            &expect[bare..bare + 20],
+            me.as_slice(),
+            "the bare occurrence is kept"
+        );
         assert_ne!(masked_keccak(&code, me), keccak256(&code));
         // Another address masks nothing.
-        assert_eq!(masked_keccak(&code, Address::repeat_byte(0xCD)), keccak256(&code));
+        assert_eq!(
+            masked_keccak(&code, Address::repeat_byte(0xCD)),
+            keccak256(&code)
+        );
     }
 
     #[test]
@@ -1083,7 +1177,10 @@ mod tests {
         let pin = keccak_offsets_zeroed(&code, &[10]).unwrap();
         assert!(adapter_matches(&code, 100, &[10], pin, verifier));
         assert!(!adapter_matches(&code, 101, &[10], pin, verifier), "size");
-        assert!(!adapter_matches(&code, 100, &[10], pin, Address::repeat_byte(0xCD)), "verifier");
+        assert!(
+            !adapter_matches(&code, 100, &[10], pin, Address::repeat_byte(0xCD)),
+            "verifier"
+        );
         let mut longer = code.clone();
         longer.push(0);
         assert!(!adapter_matches(&longer, 100, &[10], pin, verifier));
@@ -1116,11 +1213,20 @@ mod tests {
         assert_eq!(pins::RISC0_V3_1_SELECTOR, [0xe7, 0x1e, 0x66, 0x20]);
         let pin = pins::RISC0_V3_1_GROTH16_VERIFIER;
         assert_eq!(risc0_verifier_pin(pins::RISC0_V3_1_SELECTOR), Ok(pin));
-        assert_eq!(risc0_verifier_pin_notice(pins::RISC0_V3_1_SELECTOR, false), None);
+        assert_eq!(
+            risc0_verifier_pin_notice(pins::RISC0_V3_1_SELECTOR, false),
+            None
+        );
         // 3.0 seals: refused, saying why and what to do.
         let old = risc0_verifier_pin(pins::RISC0_V3_0_SELECTOR).unwrap_err();
         assert_eq!(old, risc0_v3_0_refused());
-        for needed in ["0x73c457ba", "0xe71e6620", "3.1", "refused", "risc0_groth16_selector"] {
+        for needed in [
+            "0x73c457ba",
+            "0xe71e6620",
+            "3.1",
+            "refused",
+            "risc0_groth16_selector",
+        ] {
             assert!(old.contains(needed), "{needed:?} missing from: {old}");
         }
         assert_eq!(
@@ -1128,7 +1234,10 @@ mod tests {
             Some(old)
         );
         // Skipped code pins: no notice (the operator opted out of every code check).
-        assert_eq!(risc0_verifier_pin_notice(pins::RISC0_V3_0_SELECTOR, true), None);
+        assert_eq!(
+            risc0_verifier_pin_notice(pins::RISC0_V3_0_SELECTOR, true),
+            None
+        );
         // Any other selector: no pin.
         let other = risc0_verifier_pin([0xde, 0xad, 0xbe, 0xef]).unwrap_err();
         assert!(other.contains("0xdeadbeef"), "{other}");
@@ -1139,17 +1248,35 @@ mod tests {
     fn the_743111_deployment_is_known() {
         let k = known_deployment(743111).expect("743111 known");
         assert_eq!(k.scan_from_block, 7_226_094);
-        assert_eq!(k.router, address!("D931725db336B57dBB9A3123F2238A4FE3c6Ed58"));
+        assert_eq!(
+            k.router,
+            address!("D931725db336B57dBB9A3123F2238A4FE3c6Ed58")
+        );
         assert_ne!(
             k.router,
             address!("E1a492Dc6D57fCC2B6deb5B64087E69666cA470e"),
             "the 2026-10-29 stack is abandoned"
         );
-        assert_eq!(k.staking, address!("F3498fCF729Eb7d4E0323880e4E6aD1EB6da2e2D"));
-        assert_eq!(k.registry, address!("A80D9172931521f9bce0491C6374A5f28e79f10F"));
-        assert_eq!(k.program_registry, address!("eBB9Fb9B82f80518f74725eFc2f3FD24ded7695D"));
-        assert_eq!(k.token, address!("46955EdCF61b23a8c0b0d71428A9F1C07Bbf36cc"));
-        assert!(known_deployment(43111).is_none(), "mainnet has no deployment yet");
+        assert_eq!(
+            k.staking,
+            address!("F3498fCF729Eb7d4E0323880e4E6aD1EB6da2e2D")
+        );
+        assert_eq!(
+            k.registry,
+            address!("A80D9172931521f9bce0491C6374A5f28e79f10F")
+        );
+        assert_eq!(
+            k.program_registry,
+            address!("eBB9Fb9B82f80518f74725eFc2f3FD24ded7695D")
+        );
+        assert_eq!(
+            k.token,
+            address!("46955EdCF61b23a8c0b0d71428A9F1C07Bbf36cc")
+        );
+        assert!(
+            known_deployment(43111).is_none(),
+            "mainnet has no deployment yet"
+        );
         for (what, a) in ABANDONED_743111 {
             assert!(
                 ![k.router, k.staking, k.registry, k.program_registry, k.token].contains(&a),
@@ -1180,7 +1307,12 @@ mod tests {
         assert_eq!(
             abandoned_stack_refusal(
                 743111,
-                &[("r", k.router), ("s", k.staking), ("g", k.registry), ("t", k.token)]
+                &[
+                    ("r", k.router),
+                    ("s", k.staking),
+                    ("g", k.registry),
+                    ("t", k.token)
+                ]
             ),
             None
         );
@@ -1198,7 +1330,10 @@ mod tests {
             return;
         };
         let mut text = String::new();
-        for f in ["script/lib/ReleaseCorePins.sol", "script/lib/VerifierPins.sol"] {
+        for f in [
+            "script/lib/ReleaseCorePins.sol",
+            "script/lib/VerifierPins.sol",
+        ] {
             let path = std::path::Path::new(&repo).join(f);
             text += &std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
@@ -1211,13 +1346,28 @@ mod tests {
             ("REGISTRY_IMPL".into(), pins::REGISTRY_IMPL),
             ("PROGRAM_REGISTRY_IMPL".into(), pins::PROGRAM_REGISTRY_IMPL),
             ("RISC0_GROTH16_ADAPTER".into(), pins::RISC0_GROTH16_ADAPTER),
-            ("RISC0_V3_1_GROTH16_VERIFIER".into(), pins::RISC0_V3_1_GROTH16_VERIFIER),
+            (
+                "RISC0_V3_1_GROTH16_VERIFIER".into(),
+                pins::RISC0_V3_1_GROTH16_VERIFIER,
+            ),
             ("SP1_GROTH16_ADAPTER".into(), pins::SP1_GROTH16_ADAPTER),
-            ("SP1_V6_1_0_GROTH16_VERIFIER".into(), pins::SP1_V6_1_0_GROTH16_VERIFIER),
-            ("SP1_V6_1_0_GROTH16_VERIFIER_HASH".into(), pins::SP1_V6_1_0_GROTH16_VERIFIER_HASH),
+            (
+                "SP1_V6_1_0_GROTH16_VERIFIER".into(),
+                pins::SP1_V6_1_0_GROTH16_VERIFIER,
+            ),
+            (
+                "SP1_V6_1_0_GROTH16_VERIFIER_HASH".into(),
+                pins::SP1_V6_1_0_GROTH16_VERIFIER_HASH,
+            ),
             ("SP1_PLONK_ADAPTER".into(), pins::SP1_PLONK_ADAPTER),
-            ("SP1_V6_1_0_PLONK_VERIFIER".into(), pins::SP1_V6_1_0_PLONK_VERIFIER),
-            ("SP1_V6_1_0_PLONK_VERIFIER_HASH".into(), pins::SP1_V6_1_0_PLONK_VERIFIER_HASH),
+            (
+                "SP1_V6_1_0_PLONK_VERIFIER".into(),
+                pins::SP1_V6_1_0_PLONK_VERIFIER,
+            ),
+            (
+                "SP1_V6_1_0_PLONK_VERIFIER_HASH".into(),
+                pins::SP1_V6_1_0_PLONK_VERIFIER_HASH,
+            ),
         ];
         want.extend(pins::FACETS.iter().map(|(n, h)| (n.to_string(), *h)));
         let missing: Vec<String> = want
@@ -1225,11 +1375,23 @@ mod tests {
             .filter(|(_, h)| !text.contains(&format!("{h:x}")))
             .map(|(n, h)| format!("{n} {h}"))
             .collect();
-        assert!(missing.is_empty(), "pins absent from the repo's pin files: {missing:#?}");
+        assert!(
+            missing.is_empty(),
+            "pins absent from the repo's pin files: {missing:#?}"
+        );
         for (name, size) in [
-            ("risc_zero_groth16_verifier_adapter_size", pins::RISC0_GROTH16_ADAPTER_SIZE),
-            ("sp1_groth16_verifier_adapter_size", pins::SP1_GROTH16_ADAPTER_SIZE),
-            ("sp1_plonk_verifier_adapter_size", pins::SP1_PLONK_ADAPTER_SIZE),
+            (
+                "risc_zero_groth16_verifier_adapter_size",
+                pins::RISC0_GROTH16_ADAPTER_SIZE,
+            ),
+            (
+                "sp1_groth16_verifier_adapter_size",
+                pins::SP1_GROTH16_ADAPTER_SIZE,
+            ),
+            (
+                "sp1_plonk_verifier_adapter_size",
+                pins::SP1_PLONK_ADAPTER_SIZE,
+            ),
         ] {
             assert!(
                 text.contains(&format!("{name} = {size};")),
@@ -1297,7 +1459,13 @@ mod tests {
             );
         }
         // OpenVM Halo2 is not registered at launch.
-        let (adapter, status) = client.adapter_entry(ProofSystem::OpenVmHalo2).await.unwrap();
-        println!("{}: adapter {adapter}, status {status}", ProofSystem::OpenVmHalo2.label());
+        let (adapter, status) = client
+            .adapter_entry(ProofSystem::OpenVmHalo2)
+            .await
+            .unwrap();
+        println!(
+            "{}: adapter {adapter}, status {status}",
+            ProofSystem::OpenVmHalo2.label()
+        );
     }
 }

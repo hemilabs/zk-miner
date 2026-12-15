@@ -59,7 +59,9 @@ use alloy_primitives::{keccak256, Address, B256};
 use alloy_sol_types::SolValue;
 use sha2::{Digest, Sha256};
 use zkminer_chain::auction::risc_zero_groth16_v1_id;
-use zkminer_chain::binding::{check_journal_binding, marker, JOURNAL_PREFIX_MARKER, PROOF_NONCE_MARKER};
+use zkminer_chain::binding::{
+    check_journal_binding, marker, JOURNAL_PREFIX_MARKER, PROOF_NONCE_MARKER,
+};
 use zkminer_chain::descriptor::compute_descriptor_hash;
 use zkminer_contracts::bindings::JobDescriptor;
 #[cfg(target_os = "linux")]
@@ -68,20 +70,22 @@ use zkminer_prover::witness_exec::CgroupSpec;
 use zkminer_prover::witness_exec::ExecSpec;
 use zkminer_prover::witness_exec::{run_witness_execute, witness_execute_build, WitnessExecError};
 use zkminer_prover_protocol::{
-    sys_rand, WitnessExecuteFailure, WitnessExecuteRequest, WitnessExecuteResponse, GUEST_EXIT_HALTED,
-    RISC0_JOB_PO2_MAX, RISC0_JOB_PO2_MIN,
+    sys_rand, WitnessExecuteFailure, WitnessExecuteRequest, WitnessExecuteResponse,
+    GUEST_EXIT_HALTED, RISC0_JOB_PO2_MAX, RISC0_JOB_PO2_MIN,
 };
 use zkminer_witness::binding::{guest_input_prefix, input_sha256, MAX_JOURNAL_BYTES, PREFIX_BYTES};
 use zkminer_witness::bundle::{BundleV1, GuestExit, Po2Result, BUNDLE_FORMAT_VERSION};
 use zkminer_witness::context::{build_context, encode_context, DescriptorFields};
 use zkminer_witness::cycles;
 use zkminer_witness::envelope::{
-    decode, effective_limits, usable_builder_sources, BuilderSource, BuilderType, CapabilityKind, Envelope,
-    EnvelopeError, HostMaxima, Limits, MethodSet,
+    decode, effective_limits, usable_builder_sources, BuilderSource, BuilderType, CapabilityKind,
+    Envelope, EnvelopeError, HostMaxima, Limits, MethodSet,
 };
 use zkminer_witness::ipc::{ArtifactFailure, ArtifactSource, JobBudget};
 use zkminer_witness::verdict::SkipReason;
-use zkminer_witness_broker::client::{ArtifactCharge, ArtifactRequest, BrokerClient, JobRegistration};
+use zkminer_witness_broker::client::{
+    ArtifactCharge, ArtifactRequest, BrokerClient, JobRegistration,
+};
 use zkminer_witness_broker::egress::sanitize_log;
 use zkminer_witness_store::{BundleMeta, BundleRef, BundleWriter, Reject, Store, StoreError};
 
@@ -110,7 +114,10 @@ pub const MAX_HOST_GUEST_CYCLES: u64 = 1 << 34;
 /// the caller derived it: the miner from its cards and proving timeout when the configuration
 /// names none. One function for the miner and `zkminer simulate`, so a simulation is judged by the
 /// limits a miner with the same configuration applies.
-pub fn host_maxima(w: &zkminer_config::witness::WitnessConfig, max_guest_cycles: u64) -> HostMaxima {
+pub fn host_maxima(
+    w: &zkminer_config::witness::WitnessConfig,
+    max_guest_cycles: u64,
+) -> HostMaxima {
     let c = &w.builder_clamps;
     HostMaxima {
         max_witness_bytes: w.max_witness_bytes,
@@ -298,7 +305,11 @@ pub enum Skip {
     /// A §16 verdict: record it under its retry policy ([`SkipReason::verdict`]). `detail` is
     /// diagnostic text for logs (sanitized, at most [`MAX_DETAIL_BYTES`]); it can carry builder or
     /// guest output, so nothing may branch on it.
-    Verdict { reason: SkipReason, step: Step, detail: String },
+    Verdict {
+        reason: SkipReason,
+        step: Step,
+        detail: String,
+    },
     /// The abort token fired: the attempt was abandoned, and nothing about the job is judged.
     Aborted { reason: AbortReason, step: Step },
 }
@@ -306,7 +317,11 @@ pub enum Skip {
 impl Skip {
     fn new(reason: SkipReason, step: Step, detail: impl Into<String>) -> Self {
         let detail = detail.into();
-        Skip::Verdict { reason, step, detail: sanitize_log(detail.as_bytes(), MAX_DETAIL_BYTES) }
+        Skip::Verdict {
+            reason,
+            step,
+            detail: sanitize_log(detail.as_bytes(), MAX_DETAIL_BYTES),
+        }
     }
 
     /// The verdict, unless the attempt was aborted.
@@ -327,7 +342,11 @@ impl Skip {
 impl std::fmt::Display for Skip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Skip::Verdict { reason, step, detail } => write!(f, "skipped at {step:?}: {reason:?} ({detail})"),
+            Skip::Verdict {
+                reason,
+                step,
+                detail,
+            } => write!(f, "skipped at {step:?}: {reason:?} ({detail})"),
             Skip::Aborted { reason, step } => write!(f, "aborted at {step:?}: {reason:?}"),
         }
     }
@@ -337,7 +356,9 @@ impl std::fmt::Display for Skip {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactOrigin {
     Mirror,
-    HemiCode { manifest: Address },
+    HemiCode {
+        manifest: Address,
+    },
     /// The caller's own bytes ([`JobInput::artifact`]).
     Local,
 }
@@ -465,7 +486,11 @@ fn check_abort(token: &AbortToken, step: Step) -> Result<(), Skip> {
 }
 
 /// Races `fut` against the token; the token wins a tie.
-async fn abortable<T>(token: &AbortToken, step: Step, fut: impl Future<Output = T>) -> Result<T, Skip> {
+async fn abortable<T>(
+    token: &AbortToken,
+    step: Step,
+    fut: impl Future<Output = T>,
+) -> Result<T, Skip> {
     tokio::select! {
         biased;
         reason = token.aborted() => Err(Skip::Aborted { reason, step }),
@@ -474,10 +499,17 @@ async fn abortable<T>(token: &AbortToken, step: Step, fut: impl Future<Output = 
 }
 
 /// Runs `f` on a blocking thread (store I/O, hashing, the image id).
-async fn blocking<T: Send + 'static>(step: Step, f: impl FnOnce() -> T + Send + 'static) -> Result<T, Skip> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| Skip::new(SkipReason::HostInternal, step, format!("blocking task: {e}")))
+async fn blocking<T: Send + 'static>(
+    step: Step,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Skip> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| {
+        Skip::new(
+            SkipReason::HostInternal,
+            step,
+            format!("blocking task: {e}"),
+        )
+    })
 }
 
 /// A store error as a verdict: a full store is `RetentionFull`; a witness past the writer's limit is
@@ -510,8 +542,16 @@ pub fn envelope_reason(e: &EnvelopeError) -> SkipReason {
     use EnvelopeError::*;
     match e {
         NotWitnessJob | Undecodable | BodyTooLarge | NonCanonical => SkipReason::EnvelopeMalformed,
-        UnknownBuilderType | TooManyUris | UriTooLong | ParamsTooLong | SourcesCount | ConfigTooLong | UnknownClass
-        | BadConfig | UnknownMethodSet | RequestBytesOutOfRange => SkipReason::EnvelopeOutOfRange,
+        UnknownBuilderType
+        | TooManyUris
+        | UriTooLong
+        | ParamsTooLong
+        | SourcesCount
+        | ConfigTooLong
+        | UnknownClass
+        | BadConfig
+        | UnknownMethodSet
+        | RequestBytesOutOfRange => SkipReason::EnvelopeOutOfRange,
     }
 }
 
@@ -538,48 +578,100 @@ fn host_po2s(po2s: &[u8]) -> Result<Vec<u8>, String> {
     if v.is_empty() {
         return Err("the host's po2 set is empty".into());
     }
-    if let Some(p) = v.iter().find(|p| !(RISC0_JOB_PO2_MIN..=RISC0_JOB_PO2_MAX).contains(p)) {
-        return Err(format!("po2 {p} is outside {RISC0_JOB_PO2_MIN}..={RISC0_JOB_PO2_MAX}"));
+    if let Some(p) = v
+        .iter()
+        .find(|p| !(RISC0_JOB_PO2_MIN..=RISC0_JOB_PO2_MAX).contains(p))
+    {
+        return Err(format!(
+            "po2 {p} is outside {RISC0_JOB_PO2_MIN}..={RISC0_JOB_PO2_MAX}"
+        ));
     }
     Ok(v)
 }
 
-async fn static_gates(ctx: &HostContext, job: &JobInput<'_>, hooks: &dyn PipelineHooks) -> Result<Gated, Skip> {
+async fn static_gates(
+    ctx: &HostContext,
+    job: &JobInput<'_>,
+    hooks: &dyn PipelineHooks,
+) -> Result<Gated, Skip> {
     const S: Step = Step::StaticGates;
     let token = hooks.abort_token();
     let skip = |r, d: &str| Skip::new(r, S, d);
     let po2s = host_po2s(&ctx.po2s).map_err(|e| skip(SkipReason::HostInternal, &e))?;
     if !(14..=18).contains(&ctx.keccak_po2) {
-        return Err(skip(SkipReason::HostInternal, "the keccak po2 is outside 14..=18"));
+        return Err(skip(
+            SkipReason::HostInternal,
+            "the keccak po2 is outside 14..=18",
+        ));
     }
     let d = job.descriptor;
     if compute_descriptor_hash(d) != job.descriptor_hash {
-        return Err(skip(SkipReason::HostInternal, "the descriptor does not hash to descriptorHash"));
+        return Err(skip(
+            SkipReason::HostInternal,
+            "the descriptor does not hash to descriptorHash",
+        ));
     }
     let envelope = decode(&d.inputData).map_err(|e| skip(envelope_reason(&e), &e.to_string()))?;
     if envelope.builder_type != BuilderType::Wasm {
-        return Err(skip(SkipReason::UnsupportedBuilderType, "only builder type 1 (WASM) is served"));
+        return Err(skip(
+            SkipReason::UnsupportedBuilderType,
+            "only builder type 1 (WASM) is served",
+        ));
     }
     if d.proofSystemId != risc_zero_groth16_v1_id() {
-        return Err(skip(SkipReason::UnsupportedProofSystem, "only risczero.groth16.v1 is served"));
+        return Err(skip(
+            SkipReason::UnsupportedProofSystem,
+            "only risczero.groth16.v1 is served",
+        ));
     }
     binding_served(d, job.prover).map_err(|why| skip(SkipReason::UnsupportedBinding, why))?;
     let limits = effective_limits(&envelope.job.limits, &ctx.host_maxima)
         .map_err(|e| skip(SkipReason::LimitsAboveHostMaxima, &e.to_string()))?;
-    if envelope.capabilities.iter().any(|c| matches!(c, CapabilityKind::EvmRpcV1 { method_set: MethodSet::StateTrace, .. })) {
-        return Err(skip(SkipReason::CapabilityNotProvisioned, "state-trace is not served in this phase"));
+    if envelope.capabilities.iter().any(|c| {
+        matches!(
+            c,
+            CapabilityKind::EvmRpcV1 {
+                method_set: MethodSet::StateTrace,
+                ..
+            }
+        )
+    }) {
+        return Err(skip(
+            SkipReason::CapabilityNotProvisioned,
+            "state-trace is not served in this phase",
+        ));
     }
-    let sources: Vec<(B256, Vec<u8>)> = envelope.job.sources.iter().map(|c| (c.class, c.config.to_vec())).collect();
+    let sources: Vec<(B256, Vec<u8>)> = envelope
+        .job
+        .sources
+        .iter()
+        .map(|c| (c.class, c.config.to_vec()))
+        .collect();
     let provisioned = abortable(token, S, ctx.broker.check_provisioned(sources))
         .await?
-        .map_err(|e| skip(SkipReason::HostInternal, &format!("broker CheckProvisioned: {e}")))?;
+        .map_err(|e| {
+            skip(
+                SkipReason::HostInternal,
+                &format!("broker CheckProvisioned: {e}"),
+            )
+        })?;
     if let Some(i) = provisioned.iter().position(|ok| !ok) {
-        return Err(skip(SkipReason::CapabilityNotProvisioned, &format!("capability {i} is not provisioned")));
+        return Err(skip(
+            SkipReason::CapabilityNotProvisioned,
+            &format!("capability {i} is not provisioned"),
+        ));
     }
     check_abort(token, S)?;
-    abortable(token, S, hooks.claimable()).await?.map_err(|r| skip(r, "the chain gates (run.rs)"))?;
+    abortable(token, S, hooks.claimable())
+        .await?
+        .map_err(|r| skip(r, "the chain gates (run.rs)"))?;
     let prefix = guest_input_prefix(d.journalFields, job.job_id, job.prover);
-    Ok(Gated { envelope, limits, prefix, po2s })
+    Ok(Gated {
+        envelope,
+        limits,
+        prefix,
+        po2s,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -610,7 +702,9 @@ enum SourceOutcome {
 fn source_outcome(f: ArtifactFailure, mirror: bool) -> SourceOutcome {
     use ArtifactFailure::*;
     match f {
-        ManifestInvalid { .. } | ChunkInvalid { .. } | HashMismatch { .. } | IdMismatch => SourceOutcome::Bad,
+        ManifestInvalid { .. } | ChunkInvalid { .. } | HashMismatch { .. } | IdMismatch => {
+            SourceOutcome::Bad
+        }
         EmptyManifest => SourceOutcome::Empty,
         // A mirror's oversize body is unverified: the operator's mirror, not the job.
         TooLarge if mirror => SourceOutcome::Operator,
@@ -629,7 +723,10 @@ fn artifact_reason(mirror: SourceOutcome, hemi_code: &[SourceOutcome]) -> SkipRe
     let any = |o: SourceOutcome| all.clone().any(|x| x == o);
     if any(SourceOutcome::Operator) {
         SkipReason::OperatorEndpoint
-    } else if any(SourceOutcome::Empty) || hemi_code.is_empty() || hemi_code.contains(&SourceOutcome::Absent) {
+    } else if any(SourceOutcome::Empty)
+        || hemi_code.is_empty()
+        || hemi_code.contains(&SourceOutcome::Absent)
+    {
         SkipReason::ArtifactUnavailable
     } else if any(SourceOutcome::TooLarge) {
         SkipReason::LimitsAboveHostMaxima
@@ -658,13 +755,25 @@ async fn obtain_artifact(
         max_bytes: ctx.max_artifact_bytes,
         held_lock: false,
     };
-    let control = |e| Skip::new(SkipReason::HostInternal, S, format!("broker FetchArtifact: {e}"));
+    let control = |e| {
+        Skip::new(
+            SkipReason::HostInternal,
+            S,
+            format!("broker FetchArtifact: {e}"),
+        )
+    };
 
     // The operator mirror (the broker answers from its cache first).
     let mirror = abortable(
         token,
         S,
-        ctx.broker.fetch_artifact(request(ArtifactSource::Mirror { builder_type, builder_id }), |_| async { true }),
+        ctx.broker.fetch_artifact(
+            request(ArtifactSource::Mirror {
+                builder_type,
+                builder_id,
+            }),
+            |_| async { true },
+        ),
     )
     .await?
     .map_err(control)?;
@@ -687,18 +796,37 @@ async fn obtain_artifact(
         let fetched = abortable(
             token,
             S,
-            ctx.broker.fetch_artifact(request(ArtifactSource::HemiCode { chain_id: loc.chain_id, manifest: loc.manifest }), |c| {
-                charged = true;
-                hooks.admit_artifact_charge(c)
-            }),
+            ctx.broker.fetch_artifact(
+                request(ArtifactSource::HemiCode {
+                    chain_id: loc.chain_id,
+                    manifest: loc.manifest,
+                }),
+                |c| {
+                    charged = true;
+                    hooks.admit_artifact_charge(c)
+                },
+            ),
         )
         .await?
         .map_err(control)?;
         match fetched {
-            Ok(a) => return verify_artifact(ctx, a, builder_id, ArtifactOrigin::HemiCode { manifest: loc.manifest }),
+            Ok(a) => {
+                return verify_artifact(
+                    ctx,
+                    a,
+                    builder_id,
+                    ArtifactOrigin::HemiCode {
+                        manifest: loc.manifest,
+                    },
+                )
+            }
             // Only the charge hook refuses with `Budget`.
             Err(ArtifactFailure::Budget) if charged => {
-                return Err(Skip::new(SkipReason::NotAdmitted, S, "the artifact read was not admitted"));
+                return Err(Skip::new(
+                    SkipReason::NotAdmitted,
+                    S,
+                    "the artifact read was not admitted",
+                ));
             }
             Err(f) => {
                 tracing::info!(job = %job.job_id, manifest = %loc.manifest, failure = ?f, "builder artifact: hemi-code source failed");
@@ -710,7 +838,11 @@ async fn obtain_artifact(
         }
     }
     let reason = artifact_reason(mirror, &outcomes);
-    Err(Skip::new(reason, S, format!("no source yielded the artifact (mirror {mirror:?}, hemi-code {outcomes:?})")))
+    Err(Skip::new(
+        reason,
+        S,
+        format!("no source yielded the artifact (mirror {mirror:?}, hemi-code {outcomes:?})"),
+    ))
 }
 
 /// The caller's artifact ([`JobInput::artifact`]), held to what [`verify_artifact`] holds a fetched
@@ -722,7 +854,11 @@ fn local_artifact(ctx: &HostContext, bytes: &[u8], builder_id: B256) -> Result<A
         return Err(Skip::new(
             SkipReason::LimitsAboveHostMaxima,
             S,
-            format!("the builder artifact is {} bytes, above the {}-byte cap", bytes.len(), ctx.max_artifact_bytes),
+            format!(
+                "the builder artifact is {} bytes, above the {}-byte cap",
+                bytes.len(),
+                ctx.max_artifact_bytes
+            ),
         ));
     }
     let sha = B256::from(<[u8; 32]>::from(Sha256::digest(bytes)));
@@ -730,10 +866,16 @@ fn local_artifact(ctx: &HostContext, bytes: &[u8], builder_id: B256) -> Result<A
         return Err(Skip::new(
             SkipReason::ArtifactAllSourcesBad,
             S,
-            format!("the builder artifact's sha256 is {sha}, not the envelope's builderId {builder_id}"),
+            format!(
+                "the builder artifact's sha256 is {sha}, not the envelope's builderId {builder_id}"
+            ),
         ));
     }
-    Ok(Artifact { bytes: bytes.to_vec(), cached: false, origin: ArtifactOrigin::Local })
+    Ok(Artifact {
+        bytes: bytes.to_vec(),
+        cached: false,
+        origin: ArtifactOrigin::Local,
+    })
 }
 
 /// Reads the broker's sealed memfd (Windows: the bytes the client copied) and re-hashes it: the bytes the runner gets are `builderId`'s.
@@ -745,14 +887,19 @@ fn verify_artifact(
 ) -> Result<Artifact, Skip> {
     let bad = |d: String| Skip::new(SkipReason::HostInternal, Step::Artifact, d);
     if a.len > ctx.max_artifact_bytes {
-        return Err(bad(format!("the broker served {} bytes, above the {}-byte cap", a.len, ctx.max_artifact_bytes)));
+        return Err(bad(format!(
+            "the broker served {} bytes, above the {}-byte cap",
+            a.len, ctx.max_artifact_bytes
+        )));
     }
     let len = usize::try_from(a.len).map_err(|_| bad("artifact length".into()))?;
     #[cfg(unix)]
     let bytes = {
         let mut bytes = vec![0u8; len];
         // `pread`: a cached artifact's offset is shared with the broker.
-        a.memfd.read_exact_at(&mut bytes, 0).map_err(|e| bad(format!("reading the artifact memfd: {e}")))?;
+        a.memfd
+            .read_exact_at(&mut bytes, 0)
+            .map_err(|e| bad(format!("reading the artifact memfd: {e}")))?;
         bytes
     };
     // Windows: the client copied the bytes out of the broker's section already.
@@ -760,15 +907,24 @@ fn verify_artifact(
     let bytes = {
         let bytes = a.bytes;
         if bytes.len() != len {
-            return Err(bad(format!("the broker served {} bytes, not the {len} it announced", bytes.len())));
+            return Err(bad(format!(
+                "the broker served {} bytes, not the {len} it announced",
+                bytes.len()
+            )));
         }
         bytes
     };
     let sha = B256::from(<[u8; 32]>::from(Sha256::digest(&bytes)));
     if sha != builder_id || a.sha256 != builder_id {
-        return Err(bad("the broker served an artifact that does not hash to builderId".into()));
+        return Err(bad(
+            "the broker served an artifact that does not hash to builderId".into(),
+        ));
     }
-    Ok(Artifact { bytes, cached: a.cached, origin })
+    Ok(Artifact {
+        bytes,
+        cached: a.cached,
+        origin,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -818,19 +974,28 @@ pub fn check_execution(
     max_guest_cycles: u64,
 ) -> Result<Vec<u8>, (SkipReason, String)> {
     if B256::from(resp.image_id) != program_id {
-        return Err((SkipReason::ElfImageIdMismatch, format!("the ELF's image id is 0x{}", hex::encode(resp.image_id))));
+        return Err((
+            SkipReason::ElfImageIdMismatch,
+            format!("the ELF's image id is 0x{}", hex::encode(resp.image_id)),
+        ));
     }
     for r in &resp.results {
         if r.exit_kind != GUEST_EXIT_HALTED || r.exit_code != 0 {
             return Err((
                 SkipReason::GuestFailed,
-                format!("po2 {}: the guest ended with exit kind {} code {}", r.po2, r.exit_kind, r.exit_code),
+                format!(
+                    "po2 {}: the guest ended with exit kind {} code {}",
+                    r.po2, r.exit_kind, r.exit_code
+                ),
             ));
         }
     }
     let got: Vec<u8> = resp.results.iter().map(|r| r.po2).collect();
     if got != po2s {
-        return Err((SkipReason::HostInternal, format!("executed po2s {got:?}, requested {po2s:?}")));
+        return Err((
+            SkipReason::HostInternal,
+            format!("executed po2s {got:?}, requested {po2s:?}"),
+        ));
     }
     // The proof binds no seed: whatever the guest draws, a prover may choose. A journal that does not
     // follow the seed shows nothing (a randomized check of `W` passes an honest `W` under any seed),
@@ -849,15 +1014,31 @@ pub fn check_execution(
         ));
     }
     let first = &resp.results[0];
-    if let Some(r) = resp.results.iter().find(|r| (r.journal_len, r.journal_sha256) != (first.journal_len, first.journal_sha256)) {
-        return Err((SkipReason::JournalsDifferAcrossPo2, format!("po2 {} and po2 {} commit different journals", first.po2, r.po2)));
+    if let Some(r) = resp
+        .results
+        .iter()
+        .find(|r| (r.journal_len, r.journal_sha256) != (first.journal_len, first.journal_sha256))
+    {
+        return Err((
+            SkipReason::JournalsDifferAcrossPo2,
+            format!(
+                "po2 {} and po2 {} commit different journals",
+                first.po2, r.po2
+            ),
+        ));
     }
     if !cycles::within_limit(resp.results.iter().map(|r| r.cycles), max_guest_cycles) {
         let max = cycles::max_over_po2s(resp.results.iter().map(|r| r.cycles)).unwrap_or(0);
-        return Err((SkipReason::GuestCyclesAboveLimit, format!("{max} sized cycles, maxGuestCycles {max_guest_cycles}")));
+        return Err((
+            SkipReason::GuestCyclesAboveLimit,
+            format!("{max} sized cycles, maxGuestCycles {max_guest_cycles}"),
+        ));
     }
     if first.journal_len as usize > MAX_JOURNAL_BYTES {
-        return Err((SkipReason::JournalTooLarge, format!("a {}-byte journal", first.journal_len)));
+        return Err((
+            SkipReason::JournalTooLarge,
+            format!("a {}-byte journal", first.journal_len),
+        ));
     }
     Ok(first.journal.clone())
 }
@@ -868,18 +1049,29 @@ fn execute_reason(e: &WitnessExecError) -> SkipReason {
     match e {
         // The guest's cycles are capped by `maxGuestCycles`: running out of the operator's time or
         // memory is this host's resources, not the job.
-        WitnessExecError::Timeout { .. } | WitnessExecError::OomKilled { .. } => SkipReason::ProveResources,
-        WitnessExecError::Exit { failure: Some(f), .. } => match f {
-            F::InvalidElf | F::GuestFault | F::Unprovable | F::OldRisc0Guest | F::Panicked => SkipReason::GuestFailed,
+        WitnessExecError::Timeout { .. } | WitnessExecError::OomKilled { .. } => {
+            SkipReason::ProveResources
+        }
+        WitnessExecError::Exit {
+            failure: Some(f), ..
+        } => match f {
+            F::InvalidElf | F::GuestFault | F::Unprovable | F::OldRisc0Guest | F::Panicked => {
+                SkipReason::GuestFailed
+            }
             F::CycleLimit => SkipReason::GuestCyclesAboveLimit,
-            F::BadRequest | F::InputMismatch | F::Sandbox | F::Internal | F::Unsupported => SkipReason::HostInternal,
+            F::BadRequest | F::InputMismatch | F::Sandbox | F::Internal | F::Unsupported => {
+                SkipReason::HostInternal
+            }
         },
         _ => SkipReason::HostInternal,
     }
 }
 
 fn execute_detail(e: &WitnessExecError) -> String {
-    let tail = e.log_tail().map(|t| sanitize_log(t.as_bytes(), MAX_DETAIL_BYTES / 2)).unwrap_or_default();
+    let tail = e
+        .log_tail()
+        .map(|t| sanitize_log(t.as_bytes(), MAX_DETAIL_BYTES / 2))
+        .unwrap_or_default();
     format!("{e}; log tail: {tail}")
 }
 
@@ -890,11 +1082,19 @@ fn execute_detail(e: &WitnessExecError) -> String {
 /// [`HostContext::execute_build`] of later simulations. Call it before any guest runs in the binary.
 ///
 /// Windows: `cgroup_root` is unused (the worker gets a job object of its own).
-pub async fn execute_worker_build(binary: &Path, cgroup_root: &Path, timeout: Duration) -> Result<String, String> {
+pub async fn execute_worker_build(
+    binary: &Path,
+    cgroup_root: &Path,
+    timeout: Duration,
+) -> Result<String, String> {
     static N: AtomicU64 = AtomicU64::new(0);
     #[cfg(target_os = "linux")]
     let spec = CgroupSpec {
-        name: format!("wexec-build-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)),
+        name: format!(
+            "wexec-build-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ),
         memory_max: EXECUTE_BUILD_MEMORY_BYTES,
         pids_max: EXECUTE_PIDS_MAX,
         cpu_max: None,
@@ -902,7 +1102,11 @@ pub async fn execute_worker_build(binary: &Path, cgroup_root: &Path, timeout: Du
     };
     #[cfg(windows)]
     let spec = ExecSpec {
-        name: format!("wexec-build-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)),
+        name: format!(
+            "wexec-build-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ),
         memory_max: EXECUTE_BUILD_MEMORY_BYTES,
         cpu_weight: SIMULATION_CPU_WEIGHT_WINDOWS,
     };
@@ -917,7 +1121,10 @@ pub async fn execute_worker_build(binary: &Path, cgroup_root: &Path, timeout: Du
             let _ = (root, tx.send(witness_execute_build(&binary, spec, timeout)));
         })
         .map_err(|e| format!("spawning the execute build thread: {e}"))?;
-    let build = rx.await.map_err(|_| "the execute build thread is gone".to_string())?.map_err(|e| format!("{e}"))?;
+    let build = rx
+        .await
+        .map_err(|_| "the execute build thread is gone".to_string())?
+        .map_err(|e| format!("{e}"))?;
     Ok(risc0_build_id(&build.sdk_version, &build.worker_version))
 }
 
@@ -966,7 +1173,11 @@ async fn execute(
     #[cfg(windows)]
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[cfg(windows)]
-    let spec = ExecSpec { name: cgroup_name, memory_max: ctx.execute_memory_bytes, cpu_weight: SIMULATION_CPU_WEIGHT_WINDOWS };
+    let spec = ExecSpec {
+        name: cgroup_name,
+        memory_max: ctx.execute_memory_bytes,
+        cpu_weight: SIMULATION_CPU_WEIGHT_WINDOWS,
+    };
     #[cfg(windows)]
     let worker_cancel = cancel.clone();
     let (binary, root) = (ctx.execute_binary.clone(), ctx.cgroup_root.clone());
@@ -1152,7 +1363,8 @@ pub fn sealed_memfd(name: &str, bytes: &[u8]) -> io::Result<File> {
     use std::os::fd::FromRawFd;
     let cname = std::ffi::CString::new(name).map_err(|_| io::Error::other("memfd name"))?;
     // SAFETY: a plain syscall with a valid NUL-terminated name.
-    let fd = unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    let fd =
+        unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -1208,7 +1420,8 @@ pub async fn execute_once(
     const S: Step = Step::Execute;
     let (input, w_len) = input_sha256(spec.prefix.as_ref(), w)
         .map_err(|e| Skip::new(SkipReason::HostInternal, S, format!("hashing W: {e}")))?;
-    let file = sealed_memfd("zkminer-w", w).map_err(|e| Skip::new(SkipReason::HostInternal, S, format!("sealing W: {e}")))?;
+    let file = sealed_memfd("zkminer-w", w)
+        .map_err(|e| Skip::new(SkipReason::HostInternal, S, format!("sealing W: {e}")))?;
     let req = WitnessExecuteRequest {
         elf: spec.elf.to_vec(),
         prefix: spec.prefix.map(|p| p.to_vec()).unwrap_or_default(),
@@ -1221,8 +1434,14 @@ pub async fn execute_once(
         keccak_po2: spec.keccak_po2,
         max_cycles: Some(spec.max_cycles),
     };
-    let name = format!("wexec-once-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
-    let timeout = spec.timeout.map_or(ctx.execute_timeout, |t| t.min(ctx.execute_timeout));
+    let name = format!(
+        "wexec-once-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    );
+    let timeout = spec
+        .timeout
+        .map_or(ctx.execute_timeout, |t| t.min(ctx.execute_timeout));
     execute(ctx, token, req, file, name, timeout).await
 }
 
@@ -1244,7 +1463,12 @@ pub async fn simulate_witness_job(
 
     // 1. Static gates.
     check_abort(token, Step::StaticGates)?;
-    let Gated { envelope, limits, prefix, po2s } = static_gates(ctx, job, hooks).await?;
+    let Gated {
+        envelope,
+        limits,
+        prefix,
+        po2s,
+    } = static_gates(ctx, job, hooks).await?;
     let fetched_elf;
     let elf: &[u8] = match job.elf {
         Some(e) => e,
@@ -1278,18 +1502,35 @@ pub async fn simulate_witness_job(
         expected_journal_hash: d.expectedJournalHash,
         journal_fields: d.journalFields,
     };
-    let context = encode_context(&build_context(job.chain_id, job.router, &fields, &envelope.job));
+    let context = encode_context(&build_context(
+        job.chain_id,
+        job.router,
+        &fields,
+        &envelope.job,
+    ));
     let writer = {
         let (store, value) = (ctx.store.clone(), ctx.eviction_value.clone());
-        let (job_id, descriptor_hash, prover, max) = (job.job_id, job.descriptor_hash, job.prover, limits.maxWitnessBytes);
-        blocking(B, move || store.begin_bundle_evicting(job_id, descriptor_hash, prover, max, &*value))
-            .await?
-            .map_err(|e| store_skip(&e, B))?
+        let (job_id, descriptor_hash, prover, max) = (
+            job.job_id,
+            job.descriptor_hash,
+            job.prover,
+            limits.maxWitnessBytes,
+        );
+        blocking(B, move || {
+            store.begin_bundle_evicting(job_id, descriptor_hash, prover, max, &*value)
+        })
+        .await?
+        .map_err(|e| store_skip(&e, B))?
     };
     let registration = JobRegistration {
         job_key,
         caller: job.caller,
-        sources: envelope.job.sources.iter().map(|c| (c.class, c.config.to_vec())).collect(),
+        sources: envelope
+            .job
+            .sources
+            .iter()
+            .map(|c| (c.class, c.config.to_vec()))
+            .collect(),
         budget: JobBudget {
             max_fetches: limits.maxFetches,
             max_fetch_bytes: limits.maxFetchBytes,
@@ -1311,24 +1552,38 @@ pub async fn simulate_witness_job(
         &ctx.broker,
         &run,
         registration,
-        StoreSink { writer, error: None },
+        StoreSink {
+            writer,
+            error: None,
+        },
         token,
     )
     .await
     .map_err(|e| Skip::new(SkipReason::HostInternal, B, format!("builder run: {e:#}")))?;
     let StoreSink { writer, error } = sink;
     if result.aborted {
-        return Err(Skip::Aborted { reason: token.reason().unwrap_or(AbortReason::Shutdown), step: B });
+        return Err(Skip::Aborted {
+            reason: token.reason().unwrap_or(AbortReason::Shutdown),
+            step: B,
+        });
     }
     if let Some(e) = error {
         return Err(store_skip(&e, B));
     }
     if let Some(reason) = result.verdict {
-        let detail = format!("outcome {:?}; log: {}", result.outcome, tail(&result.log, MAX_DETAIL_BYTES / 2));
+        let detail = format!(
+            "outcome {:?}; log: {}",
+            result.outcome,
+            tail(&result.log, MAX_DETAIL_BYTES / 2)
+        );
         return Err(Skip::new(reason, B, detail));
     }
     if result.w_bytes != writer.written() {
-        return Err(Skip::new(SkipReason::HostInternal, B, "W read and W stored differ in length"));
+        return Err(Skip::new(
+            SkipReason::HostInternal,
+            B,
+            "W read and W stored differ in length",
+        ));
     }
     let summary = result.summary;
     let builder_stats = BuilderStats {
@@ -1337,7 +1592,9 @@ pub async fn simulate_witness_job(
         artifact_cached: artifact.cached,
         fetches: result.stats.map(|s| s.fetches).unwrap_or(0),
         fetch_bytes: result.stats.map(|s| s.fetch_bytes).unwrap_or(0),
-        fuel_used: summary.map(|s| s.fuel_used).filter(|&f| f != zkminer_witness::ipc::FUEL_USED_UNKNOWN),
+        fuel_used: summary
+            .map(|s| s.fuel_used)
+            .filter(|&f| f != zkminer_witness::ipc::FUEL_USED_UNKNOWN),
         compile_ms: summary.map(|s| s.compile_ms),
         run_ms: summary.map(|s| s.run_ms),
         wall: result.elapsed,
@@ -1354,15 +1611,27 @@ pub async fn simulate_witness_job(
     let (writer, w_file, input, w_sha256, w_len) = blocking(E, move || {
         let mut writer = writer;
         let file = writer.seal_w().map_err(|e| store_skip(&e, E))?;
-        let mut tee = Tee { file, w: Sha256::new() };
-        let (input, len) = input_sha256(prefix.as_ref(), &mut tee)
-            .map_err(|e| Skip::new(SkipReason::HostInternal, E, format!("hashing the sealed W: {e}")))?;
+        let mut tee = Tee {
+            file,
+            w: Sha256::new(),
+        };
+        let (input, len) = input_sha256(prefix.as_ref(), &mut tee).map_err(|e| {
+            Skip::new(
+                SkipReason::HostInternal,
+                E,
+                format!("hashing the sealed W: {e}"),
+            )
+        })?;
         let w_sha = B256::from(<[u8; 32]>::from(tee.w.finalize()));
         Ok::<_, Skip>((writer, tee.file, input, w_sha, len))
     })
     .await??;
     if w_len != writer.written() {
-        return Err(Skip::new(SkipReason::HostInternal, E, "the sealed W is not what was written"));
+        return Err(Skip::new(
+            SkipReason::HostInternal,
+            E,
+            "the sealed W is not what was written",
+        ));
     }
     let seed = sys_rand::risc0_seed(&program_id.0, &input.0);
     let req = WitnessExecuteRequest {
@@ -1403,7 +1672,8 @@ pub async fn simulate_witness_job(
             .await?
         }
     };
-    let journal = check_execution(&resp, &po2s, program_id, limits.maxGuestCycles).map_err(|(r, d)| Skip::new(r, E, d))?;
+    let journal = check_execution(&resp, &po2s, program_id, limits.maxGuestCycles)
+        .map_err(|(r, d)| Skip::new(r, E, d))?;
     timings.execute = t.elapsed();
     // The build recorded is the handshake's, never what the process that ran the guest says of itself.
     if risc0_build_id(&resp.sdk_version, &resp.worker_version) != ctx.execute_build {
@@ -1414,16 +1684,27 @@ pub async fn simulate_witness_job(
         ));
     }
     let execute_build = ctx.execute_build.clone();
-    let mut worker_builds: Vec<String> = ctx.worker_builds.iter().cloned().chain([execute_build.clone()]).collect();
+    let mut worker_builds: Vec<String> = ctx
+        .worker_builds
+        .iter()
+        .cloned()
+        .chain([execute_build.clone()])
+        .collect();
     worker_builds.sort();
     worker_builds.dedup();
-    let execute_ms_per_po2 = (timings.execute.as_millis() as u64).div_ceil(po2s.len().max(1) as u64);
+    let execute_ms_per_po2 =
+        (timings.execute.as_millis() as u64).div_ceil(po2s.len().max(1) as u64);
 
     // 5. The binding at every po2, as the router judges it, with the real prover.
     const BI: Step = Step::Binding;
     for r in &resp.results {
-        check_journal_binding(d, &journal, job.job_id, job.prover)
-            .map_err(|m| Skip::new(SkipReason::BindingMismatch, BI, format!("po2 {}: {m}", r.po2)))?;
+        check_journal_binding(d, &journal, job.job_id, job.prover).map_err(|m| {
+            Skip::new(
+                SkipReason::BindingMismatch,
+                BI,
+                format!("po2 {}: {m}", r.po2),
+            )
+        })?;
     }
 
     // 6. Publish: the ELF, then the bundle.
@@ -1432,12 +1713,16 @@ pub async fn simulate_witness_job(
     let t = Instant::now();
     let hold = {
         let (store, image_id_fn, elf) = (ctx.store.clone(), ctx.image_id_fn.clone(), elf.to_vec());
-        blocking(P, move || store.put_elf(program_id, &elf, &*image_id_fn)).await?.map_err(|e| match e {
-            StoreError::Rejected(Reject::Record(_)) => {
-                Skip::new(SkipReason::HostInternal, P, format!("the image-id function refused the verified ELF: {e}"))
-            }
-            e => store_skip(&e, P),
-        })?
+        blocking(P, move || store.put_elf(program_id, &elf, &*image_id_fn))
+            .await?
+            .map_err(|e| match e {
+                StoreError::Rejected(Reject::Record(_)) => Skip::new(
+                    SkipReason::HostInternal,
+                    P,
+                    format!("the image-id function refused the verified ELF: {e}"),
+                ),
+                e => store_skip(&e, P),
+            })?
     };
     let per_po2: Vec<ExecutedPo2> = resp
         .results
@@ -1487,7 +1772,9 @@ pub async fn simulate_witness_job(
     };
     let bundle = {
         let record = record.clone();
-        blocking(P, move || writer.finish(&record, &descriptor_hash_of_abi)).await?.map_err(|e| store_skip(&e, P))?
+        blocking(P, move || writer.finish(&record, &descriptor_hash_of_abi))
+            .await?
+            .map_err(|e| store_skip(&e, P))?
     };
     // The published version now references the ELF.
     drop(hold);
@@ -1547,21 +1834,54 @@ mod tests {
     fn served_bindings() {
         let me = Address::repeat_byte(7);
         let h = B256::repeat_byte(3);
-        assert!(binding_served(&descriptor(h, B256::ZERO, Address::ZERO), me).is_ok(), "FULL");
-        assert!(binding_served(&descriptor(h, slot0(32), Address::ZERO), me).is_ok(), "FIELDS");
-        assert!(binding_served(&descriptor(h, slot0(JOURNAL_PREFIX_MARKER), Address::ZERO), me).is_ok(), "prefix");
-        assert!(binding_served(&descriptor(h, slot0(PROOF_NONCE_MARKER), me), me).is_err(), "SP1 nonce");
-        assert!(binding_served(&descriptor(B256::ZERO, B256::ZERO, Address::ZERO), me).is_err(), "open NONE");
-        assert!(binding_served(&descriptor(B256::ZERO, B256::ZERO, Address::repeat_byte(8)), me).is_err());
-        assert!(binding_served(&descriptor(B256::ZERO, B256::ZERO, me), me).is_ok(), "NONE assigned to us");
-        assert!(binding_served(&descriptor(B256::ZERO, slot0(JOURNAL_PREFIX_MARKER), Address::ZERO), me).is_err());
+        assert!(
+            binding_served(&descriptor(h, B256::ZERO, Address::ZERO), me).is_ok(),
+            "FULL"
+        );
+        assert!(
+            binding_served(&descriptor(h, slot0(32), Address::ZERO), me).is_ok(),
+            "FIELDS"
+        );
+        assert!(
+            binding_served(
+                &descriptor(h, slot0(JOURNAL_PREFIX_MARKER), Address::ZERO),
+                me
+            )
+            .is_ok(),
+            "prefix"
+        );
+        assert!(
+            binding_served(&descriptor(h, slot0(PROOF_NONCE_MARKER), me), me).is_err(),
+            "SP1 nonce"
+        );
+        assert!(
+            binding_served(&descriptor(B256::ZERO, B256::ZERO, Address::ZERO), me).is_err(),
+            "open NONE"
+        );
+        assert!(binding_served(
+            &descriptor(B256::ZERO, B256::ZERO, Address::repeat_byte(8)),
+            me
+        )
+        .is_err());
+        assert!(
+            binding_served(&descriptor(B256::ZERO, B256::ZERO, me), me).is_ok(),
+            "NONE assigned to us"
+        );
+        assert!(binding_served(
+            &descriptor(B256::ZERO, slot0(JOURNAL_PREFIX_MARKER), Address::ZERO),
+            me
+        )
+        .is_err());
     }
 
     #[test]
     fn descriptor_bytes_round_trip_to_the_hash() {
         let d = descriptor(B256::repeat_byte(3), slot0(8), Address::ZERO);
         let bytes = descriptor_abi(&d);
-        assert_eq!(descriptor_hash_of_abi(&bytes), Some(compute_descriptor_hash(&d)));
+        assert_eq!(
+            descriptor_hash_of_abi(&bytes),
+            Some(compute_descriptor_hash(&d))
+        );
         let mut longer = bytes.clone();
         longer.push(0);
         assert_eq!(descriptor_hash_of_abi(&longer), None);
@@ -1571,16 +1891,50 @@ mod tests {
     #[test]
     fn artifact_verdicts() {
         use SourceOutcome::*;
-        assert_eq!(artifact_reason(Absent, &[Bad]), SkipReason::ArtifactAllSourcesBad);
-        assert_eq!(artifact_reason(Absent, &[Bad, Bad]), SkipReason::ArtifactAllSourcesBad);
-        assert_eq!(artifact_reason(Absent, &[Bad, Empty]), SkipReason::ArtifactUnavailable);
-        assert_eq!(artifact_reason(Absent, &[]), SkipReason::ArtifactUnavailable, "no usable source");
-        assert_eq!(artifact_reason(Absent, &[Absent]), SkipReason::ArtifactUnavailable, "no artifact endpoint");
-        assert_eq!(artifact_reason(Operator, &[Bad]), SkipReason::OperatorEndpoint);
-        assert_eq!(artifact_reason(Absent, &[Bad, Operator]), SkipReason::OperatorEndpoint);
-        assert_eq!(artifact_reason(Absent, &[TooLarge]), SkipReason::LimitsAboveHostMaxima);
+        assert_eq!(
+            artifact_reason(Absent, &[Bad]),
+            SkipReason::ArtifactAllSourcesBad
+        );
+        assert_eq!(
+            artifact_reason(Absent, &[Bad, Bad]),
+            SkipReason::ArtifactAllSourcesBad
+        );
+        assert_eq!(
+            artifact_reason(Absent, &[Bad, Empty]),
+            SkipReason::ArtifactUnavailable
+        );
+        assert_eq!(
+            artifact_reason(Absent, &[]),
+            SkipReason::ArtifactUnavailable,
+            "no usable source"
+        );
+        assert_eq!(
+            artifact_reason(Absent, &[Absent]),
+            SkipReason::ArtifactUnavailable,
+            "no artifact endpoint"
+        );
+        assert_eq!(
+            artifact_reason(Operator, &[Bad]),
+            SkipReason::OperatorEndpoint
+        );
+        assert_eq!(
+            artifact_reason(Absent, &[Bad, Operator]),
+            SkipReason::OperatorEndpoint
+        );
+        assert_eq!(
+            artifact_reason(Absent, &[TooLarge]),
+            SkipReason::LimitsAboveHostMaxima
+        );
         assert_eq!(source_outcome(ArtifactFailure::IdMismatch, false), Bad);
-        assert_eq!(source_outcome(ArtifactFailure::HashMismatch { at_or_below_safe: false }, false), Bad);
+        assert_eq!(
+            source_outcome(
+                ArtifactFailure::HashMismatch {
+                    at_or_below_safe: false
+                },
+                false
+            ),
+            Bad
+        );
         assert_eq!(source_outcome(ArtifactFailure::TooLarge, true), Operator);
         assert_eq!(source_outcome(ArtifactFailure::MirrorMissing, true), Absent);
     }
@@ -1611,16 +1965,37 @@ mod tests {
         };
         let ok = resp(vec![po2(16, b"j", 100), po2(18, b"j", 120)]);
         assert_eq!(check_execution(&ok, &[16, 18], id, 120).unwrap(), b"j");
-        assert_eq!(check_execution(&ok, &[16, 18], id, 119).unwrap_err().0, SkipReason::GuestCyclesAboveLimit);
-        assert_eq!(check_execution(&ok, &[16, 18], B256::ZERO, 1 << 30).unwrap_err().0, SkipReason::ElfImageIdMismatch);
+        assert_eq!(
+            check_execution(&ok, &[16, 18], id, 119).unwrap_err().0,
+            SkipReason::GuestCyclesAboveLimit
+        );
+        assert_eq!(
+            check_execution(&ok, &[16, 18], B256::ZERO, 1 << 30)
+                .unwrap_err()
+                .0,
+            SkipReason::ElfImageIdMismatch
+        );
         let differ = resp(vec![po2(16, b"a", 1), po2(18, b"b", 1)]);
-        assert_eq!(check_execution(&differ, &[16, 18], id, 10).unwrap_err().0, SkipReason::JournalsDifferAcrossPo2);
+        assert_eq!(
+            check_execution(&differ, &[16, 18], id, 10).unwrap_err().0,
+            SkipReason::JournalsDifferAcrossPo2
+        );
         let mut failed = po2(16, b"", 1);
         failed.exit_code = 1;
-        assert_eq!(check_execution(&resp(vec![failed]), &[16, 18], id, 10).unwrap_err().0, SkipReason::GuestFailed);
+        assert_eq!(
+            check_execution(&resp(vec![failed]), &[16, 18], id, 10)
+                .unwrap_err()
+                .0,
+            SkipReason::GuestFailed
+        );
         let mut big = po2(16, b"", 1);
         big.journal_len = MAX_JOURNAL_BYTES as u32 + 1;
-        assert_eq!(check_execution(&resp(vec![big]), &[16], id, 10).unwrap_err().0, SkipReason::JournalTooLarge);
+        assert_eq!(
+            check_execution(&resp(vec![big]), &[16], id, 10)
+                .unwrap_err()
+                .0,
+            SkipReason::JournalTooLarge
+        );
         // A guest that draws from sys_rand at any po2, past its runtime's own draw, is refused,
         // whatever its journals: the same journal under every seed shows nothing (a spot check of
         // W at a drawn index passes an honest W under any seed, and a forged one under the seed a
@@ -1659,10 +2034,23 @@ mod tests {
 
     #[test]
     fn execute_failures_are_judged_by_kind() {
-        let exit = |f: WitnessExecuteFailure| WitnessExecError::Exit { code: f.code(), failure: Some(f), log_tail: String::new() };
-        assert_eq!(execute_reason(&exit(WitnessExecuteFailure::GuestFault)), SkipReason::GuestFailed);
-        assert_eq!(execute_reason(&exit(WitnessExecuteFailure::CycleLimit)), SkipReason::GuestCyclesAboveLimit);
-        assert_eq!(execute_reason(&exit(WitnessExecuteFailure::InputMismatch)), SkipReason::HostInternal);
+        let exit = |f: WitnessExecuteFailure| WitnessExecError::Exit {
+            code: f.code(),
+            failure: Some(f),
+            log_tail: String::new(),
+        };
+        assert_eq!(
+            execute_reason(&exit(WitnessExecuteFailure::GuestFault)),
+            SkipReason::GuestFailed
+        );
+        assert_eq!(
+            execute_reason(&exit(WitnessExecuteFailure::CycleLimit)),
+            SkipReason::GuestCyclesAboveLimit
+        );
+        assert_eq!(
+            execute_reason(&exit(WitnessExecuteFailure::InputMismatch)),
+            SkipReason::HostInternal
+        );
         // A guest built with risc0-zkvm 3.0 is the job's to fix, and the detail says how, in the
         // host's words (the log tail, which the guest can write, comes after).
         let old = exit(WitnessExecuteFailure::OldRisc0Guest);
@@ -1674,10 +2062,19 @@ mod tests {
             "{detail}"
         );
         assert_eq!(
-            execute_reason(&WitnessExecError::OomKilled { memory_max: 1, log_tail: String::new() }),
+            execute_reason(&WitnessExecError::OomKilled {
+                memory_max: 1,
+                log_tail: String::new()
+            }),
             SkipReason::ProveResources
         );
-        assert_eq!(execute_reason(&WitnessExecError::Signaled { signal: 31, log_tail: String::new() }), SkipReason::HostInternal);
+        assert_eq!(
+            execute_reason(&WitnessExecError::Signaled {
+                signal: 31,
+                log_tail: String::new()
+            }),
+            SkipReason::HostInternal
+        );
     }
 
     #[test]

@@ -112,7 +112,9 @@ pub(super) fn route(
     match rt {
         Some(rt) => rt.route(job, descriptor_hash, claim_predicate_jobs),
         None => match known_class(job.info.job_id) {
-            Some(Class::Witness) => Route::WitnessUnserved { wait: policy::UNSERVED_SET_ASIDE },
+            Some(Class::Witness) => Route::WitnessUnserved {
+                wait: policy::UNSERVED_SET_ASIDE,
+            },
             _ => Route::Inline,
         },
     }
@@ -136,14 +138,24 @@ mod tests {
         for i in 10..(10 + CLASSES_CAP as u64 + 5) {
             note_class(id(i), Class::Inline);
         }
-        assert_eq!(known_class(id(1)), None, "the oldest are forgotten past the cap");
-        assert_eq!(known_class(id(10 + CLASSES_CAP as u64 + 4)), Some(Class::Inline));
+        assert_eq!(
+            known_class(id(1)),
+            None,
+            "the oldest are forgotten past the cap"
+        );
+        assert_eq!(
+            known_class(id(10 + CLASSES_CAP as u64 + 4)),
+            Some(Class::Inline)
+        );
     }
 
     #[test]
     fn without_a_runtime_known_witness_jobs_are_set_aside() {
         let job = |id: B256| zkminer_tui::state::TrackedJob {
-            info: zkminer_chain::jobs::JobInfo { job_id: id, ..Default::default() },
+            info: zkminer_chain::jobs::JobInfo {
+                job_id: id,
+                ..Default::default()
+            },
             status: zkminer_tui::state::MinerJobStatus::Open,
             current_price: 0,
             gpu_bus_id: None,
@@ -154,9 +166,15 @@ mod tests {
         note_class(w, Class::Witness);
         assert_eq!(
             route(None, &job(w), B256::ZERO, true),
-            Route::WitnessUnserved { wait: policy::UNSERVED_SET_ASIDE },
+            Route::WitnessUnserved {
+                wait: policy::UNSERVED_SET_ASIDE
+            },
             "unserved: set aside, as the inline path set it aside before witness jobs were served"
         );
-        assert_eq!(route(None, &job(i), B256::ZERO, true), Route::Inline, "unknown: inline, which catches it");
+        assert_eq!(
+            route(None, &job(i), B256::ZERO, true),
+            Route::Inline,
+            "unknown: inline, which catches it"
+        );
     }
 }

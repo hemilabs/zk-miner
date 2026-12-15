@@ -56,19 +56,32 @@ fn sorted_unique(v: impl IntoIterator<Item = u32>) -> Vec<u32> {
 
 /// Requested po2s the bundle has no result for (sorted, unique).
 pub fn missing_po2s(bundle: &BundleV1, requested: &[u32]) -> Vec<u32> {
-    sorted_unique(requested.iter().copied().filter(|p| bundle.at(*p).is_none()))
+    sorted_unique(
+        requested
+            .iter()
+            .copied()
+            .filter(|p| bundle.at(*p).is_none()),
+    )
 }
 
 /// Requested po2s whose recorded result is not `Halted(0)` (sorted, unique).
 pub fn unprovable_po2s(bundle: &BundleV1, requested: &[u32]) -> Vec<u32> {
-    sorted_unique(requested.iter().copied().filter(|p| bundle.at(*p).is_some_and(|r| r.exit != GuestExit::Halted(0))))
+    sorted_unique(requested.iter().copied().filter(|p| {
+        bundle
+            .at(*p)
+            .is_some_and(|r| r.exit != GuestExit::Halted(0))
+    }))
 }
 
 /// Compares a bundle with the host: missing and unprovable po2s from the host's set, the `sys_rand`
 /// rule, the keccak po2, and whether every host worker build is one the bundle records.
 pub fn revalidate(bundle: &BundleV1, host: &HostProfile) -> Revalidation {
-    let mut unrecorded: Vec<String> =
-        host.worker_builds.iter().filter(|b| !bundle.worker_builds.contains(b)).cloned().collect();
+    let mut unrecorded: Vec<String> = host
+        .worker_builds
+        .iter()
+        .filter(|b| !bundle.worker_builds.contains(b))
+        .cloned()
+        .collect();
     unrecorded.sort();
     unrecorded.dedup();
     Revalidation {
@@ -105,7 +118,11 @@ mod tests {
             submit_tx_hash: B256::ZERO,
             prefix: true,
             image_id: B256::ZERO,
-            po2_results: vec![r(19, GuestExit::Halted(0)), r(20, GuestExit::Halted(0)), r(21, GuestExit::Halted(1))],
+            po2_results: vec![
+                r(19, GuestExit::Halted(0)),
+                r(20, GuestExit::Halted(0)),
+                r(21, GuestExit::Halted(1)),
+            ],
             input_sha256: B256::ZERO,
             w_sha256: B256::ZERO,
             w_len: 0,
@@ -134,7 +151,14 @@ mod tests {
         assert!(r.unprovable_po2s.is_empty());
         assert!(r.sys_rand_rule_matches && r.keccak_po2_matches && r.worker_builds_match());
         assert!(!r.is_current());
-        assert!(revalidate(&b, &HostProfile { po2s: vec![19, 20], ..host.clone() }).is_current());
+        assert!(revalidate(
+            &b,
+            &HostProfile {
+                po2s: vec![19, 20],
+                ..host.clone()
+            }
+        )
+        .is_current());
 
         let other = HostProfile {
             po2s: vec![21],

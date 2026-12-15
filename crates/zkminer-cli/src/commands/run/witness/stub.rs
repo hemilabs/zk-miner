@@ -51,7 +51,12 @@ impl WitnessRuntime {
         None
     }
 
-    pub(crate) fn attach_brain(&self, _held: mpsc::UnboundedSender<(B256, u128, u64)>, _done: mpsc::UnboundedSender<B256>) {}
+    pub(crate) fn attach_brain(
+        &self,
+        _held: mpsc::UnboundedSender<(B256, u128, u64)>,
+        _done: mpsc::UnboundedSender<B256>,
+    ) {
+    }
 
     pub(crate) fn route(
         self: &Arc<Self>,
@@ -84,7 +89,13 @@ impl WitnessRuntime {
         false
     }
 
-    pub(crate) fn note_cards(&self, _inline_needing: usize, _max_concurrent: usize, _busy: Vec<String>) {}
+    pub(crate) fn note_cards(
+        &self,
+        _inline_needing: usize,
+        _max_concurrent: usize,
+        _busy: Vec<String>,
+    ) {
+    }
 
     pub(crate) fn note_proving_timeout(&self, _timeout: Duration) {}
 

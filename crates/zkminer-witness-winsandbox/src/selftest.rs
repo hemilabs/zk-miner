@@ -7,10 +7,10 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::Path;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
 use windows_sys::Win32::Security::{
-    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel, TokenIsAppContainer,
-    TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+    TokenIsAppContainer, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -67,11 +67,23 @@ pub fn self_test_role(role: Role, probe: &Path) -> Result<Report, SandboxError> 
     grant_program(probe, &sid)?;
     // What the sandbox must keep from it: a file of the user's, the user's temp directory, and a
     // listener on loopback.
-    let dir = std::env::temp_dir().join(format!("zkminer-winsandbox-selftest-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| SandboxError::Os { what: "creating the self-test directory", source: e })?;
+    let dir = std::env::temp_dir().join(format!(
+        "zkminer-winsandbox-selftest-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).map_err(|e| SandboxError::Os {
+        what: "creating the self-test directory",
+        source: e,
+    })?;
     let user_file = dir.join("secret.txt");
-    std::fs::write(&user_file, b"not for the sandbox").map_err(|e| SandboxError::Os { what: "writing the self-test file", source: e })?;
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| SandboxError::Os { what: "binding a loopback listener", source: e })?;
+    std::fs::write(&user_file, b"not for the sandbox").map_err(|e| SandboxError::Os {
+        what: "writing the self-test file",
+        source: e,
+    })?;
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| SandboxError::Os {
+        what: "binding a loopback listener",
+        source: e,
+    })?;
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     listener.set_nonblocking(true).ok();
 
@@ -79,7 +91,11 @@ pub fn self_test_role(role: Role, probe: &Path) -> Result<Report, SandboxError> 
     let child = spawn(
         probe,
         role,
-        Limits { memory_bytes: Some(PROBE_MEMORY_CAP), active_processes: 1, cpu_weight: None },
+        Limits {
+            memory_bytes: Some(PROBE_MEMORY_CAP),
+            active_processes: 1,
+            cpu_weight: None,
+        },
         &[write.as_raw_handle()],
         |h| {
             vec![
@@ -93,7 +109,6 @@ pub fn self_test_role(role: Role, probe: &Path) -> Result<Report, SandboxError> 
                 dir.clone().into_os_string(),
                 "--alloc".into(),
                 PROBE_ALLOC.to_string().into(),
-
             ]
         },
     )?;
@@ -104,7 +119,10 @@ pub fn self_test_role(role: Role, probe: &Path) -> Result<Report, SandboxError> 
         let _ = f.read_to_string(&mut s);
         s
     });
-    let exit = wait_or_kill(&child, Duration::from_secs(60)).map_err(|e| SandboxError::Os { what: "waiting for the probe", source: e })?;
+    let exit = wait_or_kill(&child, Duration::from_secs(60)).map_err(|e| SandboxError::Os {
+        what: "waiting for the probe",
+        source: e,
+    })?;
     let output = reader.join().unwrap_or_default();
     let memory_hit = child.memory_limit_hit();
     let package = child.package_sid().to_string();
@@ -115,18 +133,45 @@ pub fn self_test_role(role: Role, probe: &Path) -> Result<Report, SandboxError> 
 
     let mut checks = Vec::new();
     for (name, want) in EXPECTED {
-        let line = output.lines().find(|l| l.split_whitespace().next() == Some(name));
-        let observed = line.map(|l| l.split_once(' ').map_or("", |x| x.1).to_string()).unwrap_or_else(|| "missing".into());
+        let line = output
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some(name));
+        let observed = line
+            .map(|l| l.split_once(' ').map_or("", |x| x.1).to_string())
+            .unwrap_or_else(|| "missing".into());
         let ok = observed.split_whitespace().next() == Some(*want);
-        checks.push(Check { name: (*name).into(), observed, ok });
+        checks.push(Check {
+            name: (*name).into(),
+            observed,
+            ok,
+        });
     }
     // Its own AppContainer (no other process's, of its role or not), holding its role's capability.
-    let line = output.lines().find(|l| l.starts_with("container ")).unwrap_or("container missing");
+    let line = output
+        .lines()
+        .find(|l| l.starts_with("container "))
+        .unwrap_or("container missing");
     let observed = line.trim_start_matches("container ").to_string();
     let want = format!("{} {}", package, sid.to_string_sid());
-    checks.push(Check { name: "own_container".into(), ok: observed == want, observed });
-    checks.push(Check { name: "loopback_listener_untouched".into(), observed: if accepted { "a connection arrived".into() } else { "nothing arrived".into() }, ok: !accepted });
-    checks.push(Check { name: "memory_limit_reported".into(), observed: memory_hit.to_string(), ok: memory_hit });
+    checks.push(Check {
+        name: "own_container".into(),
+        ok: observed == want,
+        observed,
+    });
+    checks.push(Check {
+        name: "loopback_listener_untouched".into(),
+        observed: if accepted {
+            "a connection arrived".into()
+        } else {
+            "nothing arrived".into()
+        },
+        ok: !accepted,
+    });
+    checks.push(Check {
+        name: "memory_limit_reported".into(),
+        observed: memory_hit.to_string(),
+        ok: memory_hit,
+    });
     checks.push(Check {
         name: "probe_exit".into(),
         observed: format!("{exit:?}"),
@@ -137,7 +182,10 @@ pub fn self_test_role(role: Role, probe: &Path) -> Result<Report, SandboxError> 
 
 /// Runs [`self_test_role`] for every role. Witness serving must stay off unless all pass.
 pub fn self_test(probe: &Path) -> Result<Vec<Report>, SandboxError> {
-    Role::ALL.iter().map(|&r| self_test_role(r, probe)).collect()
+    Role::ALL
+        .iter()
+        .map(|&r| self_test_role(r, probe))
+        .collect()
 }
 
 /// An anonymous pipe (read end, write end), neither inheritable.
@@ -152,7 +200,10 @@ pub(crate) fn pipe() -> Result<(OwnedHandle, OwnedHandle), SandboxError> {
     unsafe {
         SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
         SetHandleInformation(w, HANDLE_FLAG_INHERIT, 0);
-        Ok((OwnedHandle::from_raw_handle(r as RawHandle), OwnedHandle::from_raw_handle(w as RawHandle)))
+        Ok((
+            OwnedHandle::from_raw_handle(r as RawHandle),
+            OwnedHandle::from_raw_handle(w as RawHandle),
+        ))
     }
 }
 
@@ -172,7 +223,15 @@ pub fn token_is_app_container() -> bool {
     let mut v = 0u32;
     let mut len = 0u32;
     // SAFETY: plain FFI with a u32 buffer.
-    let ok = unsafe { GetTokenInformation(t.as_raw_handle() as HANDLE, TokenIsAppContainer, &mut v as *mut _ as *mut _, 4, &mut len) };
+    let ok = unsafe {
+        GetTokenInformation(
+            t.as_raw_handle() as HANDLE,
+            TokenIsAppContainer,
+            &mut v as *mut _ as *mut _,
+            4,
+            &mut len,
+        )
+    };
     ok != 0 && v != 0
 }
 
@@ -182,7 +241,15 @@ pub fn integrity_rid() -> Option<u32> {
     let mut buf = vec![0u8; 256];
     let mut len = 0u32;
     // SAFETY: plain FFI with a buffer large enough for a label.
-    let ok = unsafe { GetTokenInformation(t.as_raw_handle() as HANDLE, TokenIntegrityLevel, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut len) };
+    let ok = unsafe {
+        GetTokenInformation(
+            t.as_raw_handle() as HANDLE,
+            TokenIntegrityLevel,
+            buf.as_mut_ptr() as *mut _,
+            buf.len() as u32,
+            &mut len,
+        )
+    };
     if ok == 0 {
         return None;
     }

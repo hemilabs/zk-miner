@@ -182,7 +182,6 @@ const MAX_CLAIM_BATCH: usize = 10;
 /// rather than by the tick.
 const MIN_EARLY_PASS_SPACING: Duration = Duration::from_secs(1);
 
-
 /// VRAM floor (30 GiB) for the retry of a job that ran out of GPU memory on a card whose VRAM is
 /// unknown (non-CUDA, or nvidia-smi unavailable); with it known, the retry asks for more than it.
 const LARGE_JOB_MIN_VRAM_BYTES: u64 = 30 * 1024 * 1024 * 1024;
@@ -1015,11 +1014,23 @@ mod stop_ladder_tests {
     /// claim and its proof as for an inline one.
     #[test]
     fn a_lock_a_witness_task_drives_is_not_idle_in_the_drain() {
-        let (claiming, proving_inline, kept) = (B256::repeat_byte(1), B256::repeat_byte(2), B256::repeat_byte(3));
-        let idle = idle_locks([claiming, proving_inline, kept], |id| id == proving_inline, |id| id == claiming);
+        let (claiming, proving_inline, kept) = (
+            B256::repeat_byte(1),
+            B256::repeat_byte(2),
+            B256::repeat_byte(3),
+        );
+        let idle = idle_locks(
+            [claiming, proving_inline, kept],
+            |id| id == proving_inline,
+            |id| id == claiming,
+        );
         assert_eq!(idle, std::collections::HashSet::from([kept]));
         // With no witness runtime, the rule is the old one.
-        let idle = idle_locks([claiming, proving_inline, kept], |id| id == proving_inline, |_| false);
+        let idle = idle_locks(
+            [claiming, proving_inline, kept],
+            |id| id == proving_inline,
+            |_| false,
+        );
         assert_eq!(idle, std::collections::HashSet::from([claiming, kept]));
         // And the drain reads it through the witness runtime, not the kept list alone.
         // (The needle is the drain's two consecutive lines, which this test never spells out whole.)
@@ -1040,7 +1051,9 @@ mod stop_ladder_tests {
     // The guard keeps the proof-start tests out (see `JOURNAL_SAVE_TESTS`); a current-thread runtime.
     #[allow(clippy::await_holding_lock)]
     async fn stop_requests_only_move_the_ladder_forward() {
-        let _serial = super::tests::JOURNAL_SAVE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let _serial = super::tests::JOURNAL_SAVE_TESTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         // The process-wide stop state goes back however the test ends (a panic too): other tests
         // read the phase (`abandoning`, `keeping_lock`) and whether proof starts still count.
         struct Reset;
@@ -1184,7 +1197,8 @@ impl std::error::Error for HandBack {}
 /// Set when a lock was handed back to recovery (a pause KEEP, an unreadable post-claim state). The
 /// brain then runs a recovery pass within `RECOVERY_REQUEST_FLOOR_TICKS` instead of waiting for the
 /// periodic cadence.
-static RECOVERY_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RECOVERY_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn request_recovery() {
     RECOVERY_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1572,11 +1586,18 @@ async fn reverify_risc0(client: &ChainClient) -> Result<alloy::primitives::Addre
             risc0_seal_selector(),
         )
         .await;
-    let mut g = RISC0_VERIFIED_ADAPTER.lock().unwrap_or_else(|p| p.into_inner());
+    let mut g = RISC0_VERIFIED_ADAPTER
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     match &r {
         Ok(a) => *g = Some(*a),
         // Only a definite refusal clears the verdict: one 429 says nothing about the adapter.
-        Err(e) if e.downcast_ref::<zkminer_chain::deployment::ProofSystemRefused>().is_some() => *g = None,
+        Err(e)
+            if e.downcast_ref::<zkminer_chain::deployment::ProofSystemRefused>()
+                .is_some() =>
+        {
+            *g = None
+        }
         Err(_) => {}
     }
     r
@@ -1624,7 +1645,6 @@ const CONSERVATIVE_SIZING_CPS: f64 = 400_000.0;
 /// not merely deadline-infeasible for typical deadlines. Still far below u64::MAX (1.8e19) and the
 /// f64 duration range, so no overflow downstream.
 const UNMEASURABLE_CYCLES: u64 = 1_000_000_000_000_000_000; // 1e18
-
 
 /// One cached measurement for a (backend, size, program, input): its cycle count, the execute's peak
 /// host RSS, and — for a NON-deterministic unmeasurable verdict — when to retry.
@@ -1771,11 +1791,8 @@ struct DescInfo {
 }
 
 /// descriptor hash -> [`DescInfo`] (input-hash resolver + over-cap verdict). See the declaration in `run`.
-type DescInputCache = std::sync::Arc<
-    std::sync::Mutex<
-        std::collections::HashMap<alloy::primitives::B256, DescInfo>,
-    >,
->;
+type DescInputCache =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<alloy::primitives::B256, DescInfo>>>;
 
 /// Insert into a `HashMap` bounded to `cap` entries: when full and the key is new, evict one existing
 /// entry first. A flood of distinct keys therefore cannot grow the long-lived brain task's heap
@@ -1887,21 +1904,24 @@ async fn admit_backfilled_jobs(
     let mut admitted = 0usize;
     for chunk in staged.chunks(CHUNK) {
         let ids: Vec<B256> = chunk.iter().map(|j| j.info.job_id).collect();
-        let open: std::collections::HashSet<B256> = match client.get_job_status_views_batch(&ids).await {
-            Ok(rows) => rows
-                .into_iter()
-                .filter(|(_, v)| {
-                    v.as_ref().is_none_or(|v| {
-                        v.status == 0 && v.prover == alloy::primitives::Address::ZERO
+        let open: std::collections::HashSet<B256> =
+            match client.get_job_status_views_batch(&ids).await {
+                Ok(rows) => rows
+                    .into_iter()
+                    .filter(|(_, v)| {
+                        v.as_ref().is_none_or(|v| {
+                            v.status == 0 && v.prover == alloy::primitives::Address::ZERO
+                        })
                     })
-                })
-                .map(|(id, _)| id)
-                .collect(),
-            Err(e) => {
-                tracing::warn!("backfill admission: status read failed ({e:#}) — admitting the chunk unpruned");
-                ids.iter().copied().collect()
-            }
-        };
+                    .map(|(id, _)| id)
+                    .collect(),
+                Err(e) => {
+                    tracing::warn!(
+                    "backfill admission: status read failed ({e:#}) — admitting the chunk unpruned"
+                );
+                    ids.iter().copied().collect()
+                }
+            };
         {
             let mut s = state.write().await;
             let present: std::collections::HashSet<B256> =
@@ -2139,7 +2159,10 @@ fn mark_desc_unfulfillable(desc_input: &DescInputCache, descriptor_hash: alloy::
 }
 
 /// True if this descriptor was found to have an over-cap fulfill payload (see [`DescInfo`]).
-fn desc_is_unfulfillable(desc_input: &DescInputCache, descriptor_hash: alloy::primitives::B256) -> bool {
+fn desc_is_unfulfillable(
+    desc_input: &DescInputCache,
+    descriptor_hash: alloy::primitives::B256,
+) -> bool {
     desc_input
         .lock()
         .map(|m| m.get(&descriptor_hash).map(|i| i.over_cap).unwrap_or(false))
@@ -2160,8 +2183,8 @@ static UNDECODABLE_JOBS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashSet<alloy::primitives::B256>>,
 > = std::sync::OnceLock::new();
 
-fn undecodable_jobs() -> &'static std::sync::Mutex<std::collections::HashSet<alloy::primitives::B256>>
-{
+fn undecodable_jobs(
+) -> &'static std::sync::Mutex<std::collections::HashSet<alloy::primitives::B256>> {
     UNDECODABLE_JOBS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
@@ -2346,10 +2369,10 @@ fn get_journal_len(
     program_id: alloy::primitives::B256,
     input_hash: alloy::primitives::B256,
 ) -> Option<u64> {
-    cache
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&(backend_tag(backend), program_id, input_hash)).copied())
+    cache.lock().ok().and_then(|m| {
+        m.get(&(backend_tag(backend), program_id, input_hash))
+            .copied()
+    })
 }
 
 /// The fulfillJob calldata carries the guest journal, the proof seal, and the submitter descriptor
@@ -2528,7 +2551,10 @@ fn claim_retry_after_map() -> &'static std::sync::Mutex<RetryAfter> {
 }
 
 /// Back off re-claiming `job_id` after a temporary refusal of `class`.
-fn note_claim_retry_after(job_id: alloy::primitives::B256, class: zkminer_chain::revert::ClaimClass) {
+fn note_claim_retry_after(
+    job_id: alloy::primitives::B256,
+    class: zkminer_chain::revert::ClaimClass,
+) {
     use zkminer_chain::revert::ClaimClass;
     // Escalating, like every other temporary pre-claim refusal: each re-dispatch holds a claim slot, so
     // a job that is perpetually refused (a decoy whose real collateral never fits) must decay rather
@@ -2581,7 +2607,8 @@ struct DivergenceState {
 impl DivergenceState {
     fn distinct_recent(&mut self) -> usize {
         let now = std::time::Instant::now();
-        self.recent.retain(|(t, _)| now.duration_since(*t) < DIVERGENCE_WINDOW);
+        self.recent
+            .retain(|(t, _)| now.duration_since(*t) < DIVERGENCE_WINDOW);
         self.recent
             .iter()
             .map(|(_, p)| *p)
@@ -2594,7 +2621,8 @@ static DIVERGENCE: std::sync::Mutex<Option<DivergenceState>> = std::sync::Mutex:
 
 fn escalate_mark(prev: Option<u32>) -> (u32, std::time::Instant) {
     let strikes = prev.unwrap_or(0).saturating_add(1);
-    let ttl = (DIVERGENCE_WINDOW * 2u32.saturating_pow((strikes - 1).min(8))).min(DIVERGENCE_MARK_MAX);
+    let ttl =
+        (DIVERGENCE_WINDOW * 2u32.saturating_pow((strikes - 1).min(8))).min(DIVERGENCE_MARK_MAX);
     (strikes, std::time::Instant::now() + ttl)
 }
 
@@ -2688,7 +2716,9 @@ fn divergence_blocks_claim(
     };
     let now = std::time::Instant::now();
     let key = (program_id, backend);
-    if st.programs.get(&key).is_some_and(|e| now < e.1) || st.submitters.get(&caller).is_some_and(|e| now < e.1) {
+    if st.programs.get(&key).is_some_and(|e| now < e.1)
+        || st.submitters.get(&caller).is_some_and(|e| now < e.1)
+    {
         return true;
     }
     st.distinct_recent() >= DIVERGENCE_HOLD_COUNT && !st.proven.contains(&key)
@@ -2698,8 +2728,12 @@ fn divergence_blocks_claim(
 /// descriptor, cached by jobId after its ONE descriptor fetch: the candidate loop then skips the job
 /// before the price-ordered measure budget, so a pile of high-priced bound decoys cannot starve an
 /// honest job's measurement. Consulted with the live setting (fixed for a run today: the config's).
-static BOUND_JOBS: std::sync::Mutex<Option<(std::collections::HashSet<B256>, std::collections::VecDeque<B256>)>> =
-    std::sync::Mutex::new(None);
+static BOUND_JOBS: std::sync::Mutex<
+    Option<(
+        std::collections::HashSet<B256>,
+        std::collections::VecDeque<B256>,
+    )>,
+> = std::sync::Mutex::new(None);
 
 /// Record a bound job. Bounded FIFO (the oldest id is forgotten first), so a new bound job is ALWAYS
 /// recorded, and pruned when the job leaves the Open set (`forget_job_bound`).
@@ -2909,7 +2943,6 @@ fn open_rank(j: &TrackedJob) -> u128 {
         j.current_price
     }
 }
-
 
 /// A job's tag for the dispatcher's memory line (`with_job_tag`): the first 8 bytes of its id.
 fn job_tag(job_id: B256) -> u64 {
@@ -3619,7 +3652,8 @@ fn claim_payload_over_cap(
     else {
         return false;
     };
-    let Some(journal_len) = get_journal_len(measured_journal, backend, program_id, input_hash) else {
+    let Some(journal_len) = get_journal_len(measured_journal, backend, program_id, input_hash)
+    else {
         return false;
     };
     let Some(payload) = desc_payload
@@ -3694,7 +3728,10 @@ fn insert_desc_input(
         bounded_insert(
             &mut m,
             descriptor_hash,
-            DescInfo { input_hash, over_cap },
+            DescInfo {
+                input_hash,
+                over_cap,
+            },
             MEASURED_CYCLES_CAP,
         );
     }
@@ -4821,15 +4858,16 @@ pub async fn run(
         // `admit_backfilled_jobs`).
         let mut backfilling = true;
         let mut staged: Vec<TrackedJob> = Vec::new();
-        let mut staged_cancelled: std::collections::HashSet<B256> = std::collections::HashSet::new();
+        let mut staged_cancelled: std::collections::HashSet<B256> =
+            std::collections::HashSet::new();
         while let Some(event) = monitor_rx.recv().await {
             // History events touch only the local staging buffer: no state lock, O(1) per event
             // (caps are applied in amortized batches), so a long history cannot stall the brain.
             if backfilling {
                 match &event {
-                    MonitorEvent::JobSubmitted { proof_system_id, .. }
-                        if resolve_backend(*proof_system_id).is_none() =>
-                    {
+                    MonitorEvent::JobSubmitted {
+                        proof_system_id, ..
+                    } if resolve_backend(*proof_system_id).is_none() => {
                         continue;
                     }
                     MonitorEvent::JobCancelled { job_id, .. } => {
@@ -4914,7 +4952,9 @@ pub async fn run(
                         if staged.len() >= 2 * MAX_STAGED_BACKFILL {
                             staged.retain(|j| !staged_cancelled.contains(&j.info.job_id));
                             enforce_per_caller_cap(&mut staged, MAX_STAGED_BACKFILL / 8);
-                            retain_top_by_key(&mut staged, MAX_STAGED_BACKFILL, |j| j.current_price);
+                            retain_top_by_key(&mut staged, MAX_STAGED_BACKFILL, |j| {
+                                j.current_price
+                            });
                         }
                         continue;
                     }
@@ -5174,8 +5214,15 @@ pub async fn run(
     // Witness-construction jobs (docs/witness-construction-jobs.md §18): the retention store, the
     // sandbox and broker self-tests and the broker, before the brain can see a witness job. Any
     // failure leaves witness serving off with a page; inline jobs are unaffected.
-    let witness_rt =
-        witness::WitnessRuntime::start(&config, config_path, &client, &state, &journal, proving_timeout).await;
+    let witness_rt = witness::WitnessRuntime::start(
+        &config,
+        config_path,
+        &client,
+        &state,
+        &journal,
+        proving_timeout,
+    )
+    .await;
     let brain_witness = witness_rt.clone();
     let cost_params = CostParams {
         electricity_cost_kwh: config.prover.electricity_cost_kwh,
@@ -5796,7 +5843,8 @@ pub async fn run(
                         // release_and_clean — which re-reads the view and backfills — before that
                         // window could close.
                         let age = now_s.saturating_sub(e.claimed_at.max(0) as u64);
-                        return age.saturating_add(DEADLINE_RELEASE_MARGIN_SECS + 60) >= MIN_JOB_WINDOW_SECS;
+                        return age.saturating_add(DEADLINE_RELEASE_MARGIN_SECS + 60)
+                            >= MIN_JOB_WINDOW_SECS;
                     }
                     // Past its RECORDED deadline too: the record goes stale during a pause, and only a
                     // re-read (release_and_clean) can tell a dead lock from a credited one.
@@ -5810,12 +5858,18 @@ pub async fn run(
                 "drain: {} has no live lifecycle and reached the release margin — releasing it now",
                 short_id(jid)
             );
-            let (c, st, jr, w) = (client.clone(), state.clone(), journal.clone(), witness_rt.clone());
+            let (c, st, jr, w) = (
+                client.clone(),
+                state.clone(),
+                journal.clone(),
+                witness_rt.clone(),
+            );
             let handle = tokio::spawn(async move {
                 // The lasting verdict unless the job is surely not ours (a read that fails keeps it).
                 if let Some(w) = &w {
                     if ownership_now(&c, jid).await != Some(false) {
-                        w.note_release(jid, "released by the shutdown drain at its release margin").await;
+                        w.note_release(jid, "released by the shutdown drain at its release margin")
+                            .await;
                     }
                 }
                 release_and_clean(&c, &st, &jr, jid).await;
@@ -6119,15 +6173,17 @@ pub async fn run(
         // (its task lets go when the ladder ends, which ends the wait) and its release ladder
         // after.
         // A keep-locks pass (`partial`) joins within a release ladder's budget: the wait fits in it.
-        let claim_settle_wait = if supervised || SUPERVISED_STOP.load(std::sync::atomic::Ordering::SeqCst) {
-            ABANDON_CLAIM_SETTLE_WAIT.min(RELEASE_JOIN_BUDGET.saturating_sub(std::time::Duration::from_secs(15)))
-        } else if partial {
-            std::time::Duration::from_secs(15)
-        } else {
-            INTERACTIVE_RELEASE_JOIN_BUDGET.saturating_sub(std::time::Duration::from_secs(
-                zkminer_chain::jobs::RELEASE_LADDER_SECS + 60,
-            ))
-        };
+        let claim_settle_wait =
+            if supervised || SUPERVISED_STOP.load(std::sync::atomic::Ordering::SeqCst) {
+                ABANDON_CLAIM_SETTLE_WAIT
+                    .min(RELEASE_JOIN_BUDGET.saturating_sub(std::time::Duration::from_secs(15)))
+            } else if partial {
+                std::time::Duration::from_secs(15)
+            } else {
+                INTERACTIVE_RELEASE_JOIN_BUDGET.saturating_sub(std::time::Duration::from_secs(
+                    zkminer_chain::jobs::RELEASE_LADDER_SECS + 60,
+                ))
+            };
         // Past their RECORDED deadline — but that record can be stale (a lock kept through a pause
         // has an effective deadline moved out by the pause). Re-checked below, after the live ones.
         let mut past_recorded: Vec<B256> = Vec::new();
@@ -6203,9 +6259,20 @@ pub async fn run(
             // only waits for that one, and a nonce it reserved and gave back after this loop ended
             // would be a hole no later release fills, holding every one behind it.
             let releasing_now = ReleaseGuard::running(jid)
-                || drain_released.get(&jid).is_some_and(|(_, h)| !h.is_finished());
-            let pre_nonce = if deadline == 0 || releasing_now { None } else { client.reserve_nonce().await.ok() };
-            let (c, st, jr, w) = (client.clone(), state.clone(), journal.clone(), witness_rt.clone());
+                || drain_released
+                    .get(&jid)
+                    .is_some_and(|(_, h)| !h.is_finished());
+            let pre_nonce = if deadline == 0 || releasing_now {
+                None
+            } else {
+                client.reserve_nonce().await.ok()
+            };
+            let (c, st, jr, w) = (
+                client.clone(),
+                state.clone(),
+                journal.clone(),
+                witness_rt.clone(),
+            );
             releasing.push((
                 jid,
                 tokio::spawn(async move {
@@ -6221,7 +6288,10 @@ pub async fn run(
                         Some(_) if deadline != 0 => true,
                         Some(w) if w.drives_lock(jid) => {
                             let w2 = w.clone();
-                            await_claim_settled(&c, &jr, jid, claim_settle_wait, move || w2.drives_lock(jid)).await
+                            await_claim_settled(&c, &jr, jid, claim_settle_wait, move || {
+                                w2.drives_lock(jid)
+                            })
+                            .await
                                 != Some(false)
                         }
                         Some(_) => ownership_now(&c, jid).await != Some(false),
@@ -6255,7 +6325,12 @@ pub async fn run(
                  deadline before giving it up",
                 short_id(jid)
             );
-            let (c, st, jr, w) = (client.clone(), state.clone(), journal.clone(), witness_rt.clone());
+            let (c, st, jr, w) = (
+                client.clone(),
+                state.clone(),
+                journal.clone(),
+                witness_rt.clone(),
+            );
             releasing.push((
                 jid,
                 tokio::spawn(async move {
@@ -8353,10 +8428,13 @@ async fn miner_brain(
                 every.tick().await;
                 let (open, predicate) = {
                     let s = st.read().await;
-                    let open: std::collections::HashSet<B256> = s.open_jobs.iter().map(|j| j.info.job_id).collect();
+                    let open: std::collections::HashSet<B256> =
+                        s.open_jobs.iter().map(|j| j.info.job_id).collect();
                     (open, s.runtime_settings.claim_predicate_jobs)
                 };
-                collateral::renew_waiting(|jid, submitter| open.contains(&jid) && w.keeps_room(submitter, predicate));
+                collateral::renew_waiting(|jid, submitter| {
+                    open.contains(&jid) && w.keeps_room(submitter, predicate)
+                });
             }
         });
     } else {
@@ -8446,8 +8524,8 @@ async fn miner_brain(
     // base window lapses and immediately re-trigger the storm. Decays after CLAIM_BACKOFF_DECAY
     // of quiet or on any successful claim.
     let mut claim_backoff_mult: u32 = 1; // effective window = RPC_BACKOFF_WINDOW * mult (cap 4)
-    // Last router/Registry pause read (handoff §11) and when it was taken; polled at most every
-    // PAUSE_POLL_EVERY so a pause stops NEW claims within ~30 s without an RPC per tick.
+                                         // Last router/Registry pause read (handoff §11) and when it was taken; polled at most every
+                                         // PAUSE_POLL_EVERY so a pause stops NEW claims within ~30 s without an RPC per tick.
     let mut pause_seen: Option<(std::time::Instant, bool)> = None;
     // When the ETH funds gate last re-quoted fees for itself.
     let mut last_fee_quote: Option<std::time::Instant> = None;
@@ -8477,10 +8555,10 @@ async fn miner_brain(
     const RECOVERY_REQUEST_FLOOR: Duration = Duration::from_secs(30);
     // Full proof-system re-verification cadence (adapter swap / disable / un-disable).
     const PROOF_SYSTEM_RECHECK: Duration = Duration::from_secs(300);
-                                          // When a recovery pass DEFERS work under a rate-limit storm, retry on this
-                                          // much shorter floor instead of waiting the full idle cadence — so a None-view job with
-                                          // an imminent deadline gets reconciled/released as soon as the storm eases, not up to
-                                          // ~5 min later. Floored so it can't hammer a still-storming endpoint every tick.
+    // When a recovery pass DEFERS work under a rate-limit storm, retry on this
+    // much shorter floor instead of waiting the full idle cadence — so a None-view job with
+    // an imminent deadline gets reconciled/released as soon as the storm eases, not up to
+    // ~5 min later. Floored so it can't hammer a still-storming endpoint every tick.
     const RECOVERY_DEFERRED_RETRY: Duration = Duration::from_secs(30);
     let mut tick_count: u64 = 0;
     let mut pages_shown: std::collections::HashMap<String, std::time::Instant> =
@@ -8692,7 +8770,9 @@ async fn miner_brain(
                              the measure-worker binary and logs.",
                         );
                     } else if !down && was_down {
-                        tracing::info!("{backend} measure pool recovered — sizing/claiming resumes.");
+                        tracing::info!(
+                            "{backend} measure pool recovered — sizing/claiming resumes."
+                        );
                     }
                     measure_pool_down.insert(backend, down);
                 }
@@ -9047,7 +9127,8 @@ async fn miner_brain(
                         inflight_work.remove(&jid);
                         queue_model.settle(&jid.0);
                     }
-                    let mut owned: std::collections::HashSet<B256> = in_flight.keys().copied().collect();
+                    let mut owned: std::collections::HashSet<B256> =
+                        in_flight.keys().copied().collect();
                     if let Some(w) = &witness_rt {
                         owned.extend(w.owned_jobs());
                     }
@@ -9184,11 +9265,15 @@ async fn miner_brain(
         // pause, stale data, the signer): renewing it only as the job is looked at let it lapse
         // whenever claims were held. A job no longer open gives it up.
         {
-            let open: std::collections::HashSet<B256> = open_jobs.iter().map(|j| j.info.job_id).collect();
+            let open: std::collections::HashSet<B256> =
+                open_jobs.iter().map(|j| j.info.job_id).collect();
             let predicate = state.read().await.runtime_settings.claim_predicate_jobs;
             // Only a job this host still means to claim (no witness runtime: none).
             collateral::renew_waiting(|jid, submitter| {
-                open.contains(&jid) && witness_rt.as_ref().is_some_and(|w| w.keeps_room(submitter, predicate))
+                open.contains(&jid)
+                    && witness_rt
+                        .as_ref()
+                        .is_some_and(|w| w.keeps_room(submitter, predicate))
             });
         }
 
@@ -9599,7 +9684,9 @@ async fn miner_brain(
                                      locks are kept (their deadlines are credited)"
                                 );
                             } else if pause_seen.is_some() {
-                                tracing::info!("UNPAUSED: protocol pause lifted — claiming resumes");
+                                tracing::info!(
+                                    "UNPAUSED: protocol pause lifted — claiming resumes"
+                                );
                                 // Locks kept through the pause are re-driven (or released) now.
                                 request_recovery();
                             }
@@ -9722,7 +9809,10 @@ async fn miner_brain(
             let short = if client.funds_short() {
                 if eth >= need {
                     client.clear_funds_short();
-                    tracing::info!("FUNDS: balance {} wei covers a fulfil again — claiming resumes", eth);
+                    tracing::info!(
+                        "FUNDS: balance {} wei covers a fulfil again — claiming resumes",
+                        eth
+                    );
                     false
                 } else {
                     true
@@ -10071,7 +10161,8 @@ async fn miner_brain(
             .collect();
         if !undecodable_now.is_empty() {
             let mut s = state.write().await;
-            s.open_jobs.retain(|j| !undecodable_now.contains(&j.info.job_id));
+            s.open_jobs
+                .retain(|j| !undecodable_now.contains(&j.info.job_id));
         }
         other_backend_in_flight.retain(|j| in_flight.contains_key(j));
         sp1_in_flight.retain(|j| in_flight.contains_key(j));
@@ -10235,7 +10326,11 @@ async fn miner_brain(
                      + seal) — proving it would waste a proof on a guaranteed-revert fulfill",
                     short_id(jid)
                 );
-                state.write().await.open_jobs.retain(|j| j.info.job_id != jid);
+                state
+                    .write()
+                    .await
+                    .open_jobs
+                    .retain(|j| j.info.job_id != jid);
                 continue;
             }
             // EVICT a program whose served ELF can never satisfy its on-chain programId: a prior prove
@@ -10256,7 +10351,11 @@ async fn miner_brain(
                      proof and release at a penalty",
                     short_id(jid)
                 );
-                state.write().await.open_jobs.retain(|j| j.info.job_id != jid);
+                state
+                    .write()
+                    .await
+                    .open_jobs
+                    .retain(|j| j.info.job_id != jid);
                 continue;
             }
             // EVICT a job whose submit tx can never be decoded into a JobDescriptor (an integrator
@@ -10272,7 +10371,11 @@ async fn miner_brain(
                      calldata) — its descriptor can never be reconstructed to prove/fulfill it",
                     short_id(jid)
                 );
-                state.write().await.open_jobs.retain(|j| j.info.job_id != jid);
+                state
+                    .write()
+                    .await
+                    .open_jobs
+                    .retain(|j| j.info.job_id != jid);
                 continue;
             }
             // SKIP (not evict) an SP1 program observed with no registry elf_hash yet. The elf_hash is set
@@ -10313,7 +10416,11 @@ async fn miner_brain(
             // (`MaxReopenCountReached`), and anyone may `cancelStaleJob` it.
             if snapshot.reopen_count >= zkminer_chain::jobs::MAX_REOPEN_COUNT {
                 zkminer_chain::jobs::forget_claim_high_water(jid);
-                state.write().await.open_jobs.retain(|j| j.info.job_id != jid);
+                state
+                    .write()
+                    .await
+                    .open_jobs
+                    .retain(|j| j.info.job_id != jid);
                 continue;
             }
             // SKIP (not evict) a job whose last claim was refused for a TEMPORARY reason (a live price
@@ -10626,8 +10733,10 @@ async fn miner_brain(
                                 // neither may ever get it (both held collateral and the claim slots
                                 // for a quarter of an hour, and were released).
                                 let sp1_proving = state.read().await.active_jobs.iter().any(|j| {
-                                    matches!(j.status, zkminer_tui::state::MinerJobStatus::Proving { .. })
-                                        && j.prover_backend.starts_with("sp1:")
+                                    matches!(
+                                        j.status,
+                                        zkminer_tui::state::MinerJobStatus::Proving { .. }
+                                    ) && j.prover_backend.starts_with("sp1:")
                                 });
                                 if waiting > sp1_waiting_limit(room, sp1_proving) {
                                     declines.note(jid, "SP1 jobs already queued");
@@ -11388,9 +11497,21 @@ async fn miner_brain(
                 }
                 tracing::debug!("job {}: {why} — not now", short_id(jid));
                 cap_hold = match cap_verdict {
-                    collateral::CapVerdict::OverProgram { held, required, cap } => Some(("program", held, required, cap)),
-                    collateral::CapVerdict::OverSubmitter { held, required, cap } => Some(("submitter", held, required, cap)),
-                    collateral::CapVerdict::OverStake { held, required, cap } => Some(("stake", held, required, cap)),
+                    collateral::CapVerdict::OverProgram {
+                        held,
+                        required,
+                        cap,
+                    } => Some(("program", held, required, cap)),
+                    collateral::CapVerdict::OverSubmitter {
+                        held,
+                        required,
+                        cap,
+                    } => Some(("submitter", held, required, cap)),
+                    collateral::CapVerdict::OverStake {
+                        held,
+                        required,
+                        cap,
+                    } => Some(("stake", held, required, cap)),
                     // Final (handled above) or admitted: no hold.
                     _ => None,
                 };
@@ -11487,7 +11608,11 @@ async fn miner_brain(
                     };
                     if declines.note(jid, why) {
                         cap_refused += 1;
-                        if collateral::refused_only_for_reservations(jid, &exposure, collateral_caps) {
+                        if collateral::refused_only_for_reservations(
+                            jid,
+                            &exposure,
+                            collateral_caps,
+                        ) {
                             kept_refused += 1;
                         }
                     }
@@ -11498,7 +11623,11 @@ async fn miner_brain(
                             required,
                             cap,
                             jobs: 0,
-                            kept_for_waiting: collateral::refused_only_for_reservations(jid, &exposure, collateral_caps),
+                            kept_for_waiting: collateral::refused_only_for_reservations(
+                                jid,
+                                &exposure,
+                                collateral_caps,
+                            ),
                         });
                     }
                 } else {
@@ -11513,7 +11642,8 @@ async fn miner_brain(
                 if !eval.collateral_sufficient && eval.deadline_feasible {
                     collateral_blocked_count += 1;
                     cheapest_collateral_block = Some(
-                        cheapest_collateral_block.map_or(required_collateral, |c| c.min(required_collateral)),
+                        cheapest_collateral_block
+                            .map_or(required_collateral, |c| c.min(required_collateral)),
                     );
                 }
                 continue;
@@ -11719,7 +11849,18 @@ async fn miner_brain(
                     .unwrap_or(None);
                 if let Some(admitted) = fresh {
                     let sizes2 = job_sizes.clone();
-                    let (c2, st2, cache, resolver, inflight, inflight_inputs, strikes2, jcache2, pcache2, acache) = (
+                    let (
+                        c2,
+                        st2,
+                        cache,
+                        resolver,
+                        inflight,
+                        inflight_inputs,
+                        strikes2,
+                        jcache2,
+                        pcache2,
+                        acache,
+                    ) = (
                         client.clone(),
                         state.clone(),
                         measured_cycles.clone(),
@@ -11978,11 +12119,12 @@ async fn miner_brain(
             }
             // The cap again, deciding and recording in one step: a witness claim may have taken the
             // program's, submitter's or stake's room since the check above.
-            let commit_verdict = if would_commit && matches!(eval.recommendation, Recommendation::Claim) {
-                collateral::admit(jid, exposure, collateral_caps)
-            } else {
-                collateral::CapVerdict::Admit
-            };
+            let commit_verdict =
+                if would_commit && matches!(eval.recommendation, Recommendation::Claim) {
+                    collateral::admit(jid, exposure, collateral_caps)
+                } else {
+                    collateral::CapVerdict::Admit
+                };
             if commit_verdict != collateral::CapVerdict::Admit {
                 segment_disk::release(jid);
                 tracing::debug!(
@@ -11991,9 +12133,21 @@ async fn miner_brain(
                 );
                 // Counted as the check above counts it (a witness claim took the room since).
                 let share = match commit_verdict {
-                    collateral::CapVerdict::OverProgram { held, required, cap } => Some(("program", held, required, cap)),
-                    collateral::CapVerdict::OverSubmitter { held, required, cap } => Some(("submitter", held, required, cap)),
-                    collateral::CapVerdict::OverStake { held, required, cap } => Some(("stake", held, required, cap)),
+                    collateral::CapVerdict::OverProgram {
+                        held,
+                        required,
+                        cap,
+                    } => Some(("program", held, required, cap)),
+                    collateral::CapVerdict::OverSubmitter {
+                        held,
+                        required,
+                        cap,
+                    } => Some(("submitter", held, required, cap)),
+                    collateral::CapVerdict::OverStake {
+                        held,
+                        required,
+                        cap,
+                    } => Some(("stake", held, required, cap)),
                     _ => None,
                 };
                 if let Some((share, held, required, cap)) = share {
@@ -12004,7 +12158,11 @@ async fn miner_brain(
                     };
                     if declines.note(jid, why) {
                         cap_refused += 1;
-                        if collateral::refused_only_for_reservations(jid, &exposure, collateral_caps) {
+                        if collateral::refused_only_for_reservations(
+                            jid,
+                            &exposure,
+                            collateral_caps,
+                        ) {
                             kept_refused += 1;
                         }
                     }
@@ -12015,7 +12173,11 @@ async fn miner_brain(
                             required,
                             cap,
                             jobs: 0,
-                            kept_for_waiting: collateral::refused_only_for_reservations(jid, &exposure, collateral_caps),
+                            kept_for_waiting: collateral::refused_only_for_reservations(
+                                jid,
+                                &exposure,
+                                collateral_caps,
+                            ),
                         });
                     }
                 }
@@ -12307,7 +12469,12 @@ async fn miner_brain(
             // No job held back by collateral this pass: a "short" verdict of an earlier one no
             // longer holds (it would show a stale remedy, and push the cap's lines off the panel).
             if cheapest_collateral_block.is_none() {
-                let stale = state.read().await.collateral_headroom.as_ref().is_some_and(|h| h.is_starved());
+                let stale = state
+                    .read()
+                    .await
+                    .collateral_headroom
+                    .as_ref()
+                    .is_some_and(|h| h.is_starved());
                 if stale {
                     state.write().await.collateral_headroom = None;
                 }
@@ -13388,7 +13555,10 @@ async fn process_job_lifecycle(
             if drop {
                 s.open_jobs.retain(|j| j.info.job_id != job_id);
             }
-            s.add_log(LogLevel::Info, format!("Skipping job {}: {why}", short_id(job_id)));
+            s.add_log(
+                LogLevel::Info,
+                format!("Skipping job {}: {why}", short_id(job_id)),
+            );
         };
         let d = match descriptor {
             Ok(d) => d,
@@ -13418,7 +13588,11 @@ async fn process_job_lifecycle(
         // here. The witness path serves it (its prefix marker included) from the next tick.
         if witness::policy::is_witness_input(&d.inputData) {
             witness::note_class(job_id, witness::Class::Witness);
-            skip("a witness-construction job: served only by the witness path".into(), false).await;
+            skip(
+                "a witness-construction job: served only by the witness path".into(),
+                false,
+            )
+            .await;
             requeue_open_job(state, requeue_job.clone()).await;
             return Ok(());
         }
@@ -13426,7 +13600,11 @@ async fn process_job_lifecycle(
         // 0xfffffffe SP1 proof nonce) needs a guest input / patched prover this build does not have.
         let marker = u32::from_be_bytes(d.journalFields.0[..4].try_into().unwrap());
         if marker >= 0xffff_fffe {
-            skip(format!("binding marker 0x{marker:08x} is not supported by this build"), true).await;
+            skip(
+                format!("binding marker 0x{marker:08x} is not supported by this build"),
+                true,
+            )
+            .await;
             return Ok(());
         }
         if d.expectedJournalHash == alloy_primitives::B256::ZERO {
@@ -13777,9 +13955,9 @@ async fn process_job_lifecycle(
             // release reason. Recovery re-reads it on its next pass and decides from that.
             Ok((rec, at)) => {
                 return Err(HandBack(format!(
-                    "jobs() at block {at} shows status {} prover {} for a lock recovery saw as ours",
-                    rec.status, rec.prover
-                ))
+                "jobs() at block {at} shows status {} prover {} for a lock recovery saw as ours",
+                rec.status, rec.prover
+            ))
                 .into())
             }
             Err(e) => return Err(HandBack(format!("ownership re-read failed: {e:#}")).into()),
@@ -13805,7 +13983,11 @@ async fn process_job_lifecycle(
         match claimed {
             Ok(ClaimOutcome::Claimed(r)) => r.block,
             Ok(ClaimOutcome::LostRace) if prior_claim => {
-                return Err(HandBack("another prover reads as holding a job an earlier claim of ours may hold".into()).into());
+                return Err(HandBack(
+                    "another prover reads as holding a job an earlier claim of ours may hold"
+                        .into(),
+                )
+                .into());
             }
             Ok(ClaimOutcome::LostRace) => {
                 journal_update(journal, |j| j.remove(job_id));
@@ -13817,14 +13999,19 @@ async fn process_job_lifecycle(
                 );
                 return Ok(());
             }
-            Err(e) if e.downcast_ref::<zkminer_chain::revert::ClaimNotSent>().is_some() => {
+            Err(e)
+                if e.downcast_ref::<zkminer_chain::revert::ClaimNotSent>()
+                    .is_some() =>
+            {
                 // Nothing was broadcast (a quote read, a nonce reservation): temporary. A one-off RPC
                 // failure must not lose a job the forward-only monitor will never show us again.
                 tracing::warn!("{}: {e:#} — retrying later", short_id(job_id));
                 note_transient_preclaim_failure(job_id);
                 requeue_open_job(state, requeue_job.clone()).await;
                 if prior_claim {
-                    return Err(HandBack("claim not sent; an earlier claim is unresolved".into()).into());
+                    return Err(
+                        HandBack("claim not sent; an earlier claim is unresolved".into()).into(),
+                    );
                 }
                 journal_update(journal, |j| j.remove(job_id));
                 return Ok(());
@@ -13855,7 +14042,11 @@ async fn process_job_lifecycle(
                             ClaimClass::Gone => "CLAIM-GONE",
                             ClaimClass::Unknown => "REFUSED",
                         };
-                        tracing::warn!("{tag}: claim of {} refused — {}", short_id(job_id), f.reason);
+                        tracing::warn!(
+                            "{tag}: claim of {} refused — {}",
+                            short_id(job_id),
+                            f.reason
+                        );
                         if keep {
                             note_claim_retry_after(job_id, f.class);
                             // The brain removed it from `open_jobs` at dispatch: put it back, or the
@@ -13868,11 +14059,18 @@ async fn process_job_lifecycle(
                         }
                         s.add_log(
                             LogLevel::Info,
-                            format!("Claim of {} refused ({tag}): {}", short_id(job_id), f.reason),
+                            format!(
+                                "Claim of {} refused ({tag}): {}",
+                                short_id(job_id),
+                                f.reason
+                            ),
                         );
                         if prior_claim {
                             drop(s);
-                            return Err(HandBack(format!("claim refused ({tag}); an earlier claim is unresolved")).into());
+                            return Err(HandBack(format!(
+                                "claim refused ({tag}); an earlier claim is unresolved"
+                            ))
+                            .into());
                         }
                         return Ok(());
                     }
@@ -14025,12 +14223,13 @@ async fn process_job_lifecycle(
     let descriptor = match descriptor_in_hand {
         Some(d) => d,
         None => {
-            let fetched = with_deadline_budget(lock_deadline, "descriptor reconstruction", job_id, async {
-                fetch_job_descriptor_checked(client, job_id, view.descriptorHash)
-                    .await
-                    .context("descriptor reconstruction failed")
-            })
-            .await;
+            let fetched =
+                with_deadline_budget(lock_deadline, "descriptor reconstruction", job_id, async {
+                    fetch_job_descriptor_checked(client, job_id, view.descriptorHash)
+                        .await
+                        .context("descriptor reconstruction failed")
+                })
+                .await;
             match fetched {
                 Ok(d) => d,
                 // A permanent verdict cannot be fulfilled: release. Anything else on a lock we hold
@@ -14203,7 +14402,8 @@ async fn process_job_lifecycle(
 
     // Size the watchdog / VRAM routing on the quantity admission used — the
     // MEASURED count — not the adversarial declared `expected_cycles`. See `prove_sizing_cycles`.
-    let sizing_cycles: u64 = prove_sizing_cycles(snapshot.expected_cycles, snapshot.measured_cycles);
+    let sizing_cycles: u64 =
+        prove_sizing_cycles(snapshot.expected_cycles, snapshot.measured_cycles);
 
     // A job re-driven at start (recovery) was never planned this run: prefer its backend's fastest
     // card, from the benchmark, as the planner would have. Without it, a 1.1 B-cycle job kept over a
@@ -14412,7 +14612,12 @@ async fn process_job_lifecycle(
                         // Not when it never ran because no card could take it: that says nothing about
                         // the guest.
                         if rode_measurement && !waiting_for_card {
-                            note_post_claim_divergence(program_id, backend, submitter, "proving budget ran out");
+                            note_post_claim_divergence(
+                                program_id,
+                                backend,
+                                submitter,
+                                "proving budget ran out",
+                            );
                         }
                         return Err(anyhow::anyhow!(
                             "abandoning {} before deadline to recover collateral: only {}s of \
@@ -14434,9 +14639,8 @@ async fn process_job_lifecycle(
             // image id; SP1 compares the vkey hash; both ARE the on-chain programId for
             // their system. OpenVM ignores it (and is declined anyway). Never enforce against a
             // zero/unknown id (mock mode) — that would reject every legitimate job.
-            let program_id_bytes: Option<[u8; 32]> = (program_id
-                != alloy::primitives::B256::ZERO)
-                .then(|| program_id.0);
+            let program_id_bytes: Option<[u8; 32]> =
+                (program_id != alloy::primitives::B256::ZERO).then(|| program_id.0);
             let mv = min_vram;
             let excl = excluded.clone();
             // A risc0 job proves only on a card at a size it measured clean at, at that card's size:
@@ -14844,7 +15048,12 @@ async fn process_job_lifecycle(
                             }
                             DeadlineRefusalAction::ReleaseNoMark => {}
                             DeadlineRefusalAction::ReleaseAndMark => {
-                                note_post_claim_divergence(program_id, backend, submitter, "proof overran its deadline budget");
+                                note_post_claim_divergence(
+                                    program_id,
+                                    backend,
+                                    submitter,
+                                    "proof overran its deadline budget",
+                                );
                             }
                         }
                         if before_start {
@@ -15135,7 +15344,12 @@ async fn process_job_lifecycle(
                         // other (a guest can balloon host memory on purpose). Only an admission refusal
                         // — nothing ran — is exempt.
                         if rode_measurement && shortage.attempted && !outside {
-                            note_post_claim_divergence(program_id, backend, submitter, "proof OOM-killed mid-run");
+                            note_post_claim_divergence(
+                                program_id,
+                                backend,
+                                submitter,
+                                "proof OOM-killed mid-run",
+                            );
                         }
                         return Err(anyhow::anyhow!(
                             "proving failed after {attempt} attempt(s): {msg}"
@@ -15199,7 +15413,12 @@ async fn process_job_lifecycle(
                         // programId permanently over-block that program under risc0 (and vice versa).
                         mark_program_vkey_mismatch(program_id, backend);
                         if rode_measurement {
-                            note_post_claim_divergence(program_id, backend, submitter, "image-id mismatch at prove");
+                            note_post_claim_divergence(
+                                program_id,
+                                backend,
+                                submitter,
+                                "image-id mismatch at prove",
+                            );
                         }
                         return Err(anyhow::anyhow!(
                             "proving stopped for {} (served ELF's vkey/image-id does not match its \
@@ -15356,7 +15575,12 @@ async fn process_job_lifecycle(
                     // Every attempt failed on a job that measured clean. Class-agnostic on purpose: the
                     // worker's kind can follow guest-chosen text (see `note_post_claim_divergence`).
                     if rode_measurement && !env_declined && !disk_short {
-                        note_post_claim_divergence(program_id, backend, submitter, "all prove attempts failed");
+                        note_post_claim_divergence(
+                            program_id,
+                            backend,
+                            submitter,
+                            "all prove attempts failed",
+                        );
                     }
                     return Err(anyhow::anyhow!(
                         "proving failed after {attempt} attempt(s): {msg}"
@@ -15425,7 +15649,12 @@ async fn process_job_lifecycle(
             // The pre-claim screens passed this job on its measured journal: a proof whose journal
             // pushes the payload over the cap means measure and prove diverged.
             if rode_measurement {
-                note_post_claim_divergence(program_id, backend, submitter, "fulfil payload over the cap");
+                note_post_claim_divergence(
+                    program_id,
+                    backend,
+                    submitter,
+                    "fulfil payload over the cap",
+                );
             }
             return Err(anyhow::anyhow!(
                 "fulfill payload for {} is {} bytes (> {} cap) — would OOG-revert under the fulfill \
@@ -15489,7 +15718,12 @@ async fn process_job_lifecycle(
     if proof.journal.len() > zkminer_chain::jobs::MAX_JOURNAL_BYTES {
         // Pre-claim screens refuse a measured journal over the cap, so this one diverged.
         if rode_measurement {
-            note_post_claim_divergence(program_id, backend, submitter, "journal over MAX_JOURNAL_BYTES");
+            note_post_claim_divergence(
+                program_id,
+                backend,
+                submitter,
+                "journal over MAX_JOURNAL_BYTES",
+            );
         }
         return Err(anyhow::anyhow!(
             "journal for {} is {} bytes (> {} MAX_JOURNAL_BYTES) — the fulfil would revert \
@@ -16034,9 +16268,9 @@ pub(crate) fn resolve_backend(proof_system_id: alloy::primitives::B256) -> Optio
         // returns an error) yet reports SIMULATED throughput, so the evaluator would find its jobs
         // attractive and claim what it cannot fulfil. Opt in with ZKMINER_ENABLE_OPENVM=1 only once
         // real Halo2 proving lands.
-        ProofSystem::OpenVmHalo2 => {
-            (std::env::var("ZKMINER_ENABLE_OPENVM").ok().as_deref() == Some("1")).then_some("openvm")
-        }
+        ProofSystem::OpenVmHalo2 => (std::env::var("ZKMINER_ENABLE_OPENVM").ok().as_deref()
+            == Some("1"))
+        .then_some("openvm"),
         // The hash-based endings (plan risc0-full §6.1): proven by the risc0 workers to the
         // succinct receipt, re-proven on the CPU unit with the Keccak identity stage, uploaded to
         // the Facts registry before the fulfil. Claimed only while the id's adapter and the CPU
@@ -16072,7 +16306,11 @@ fn effective_cutoff(view: &zkminer_contracts::bindings::JobStatusView) -> u64 {
 /// resume grace) — or while its state is UNREADABLE and some budget is still left. An exit throws the
 /// finished proof away (release_and_clean would just KEEP the lock during a pause), so one failed read
 /// must not cause it; the budget reaching zero still does.
-async fn clock_stopped_or_unknown(client: &ChainClient, proof_system_id: B256, budget: Duration) -> bool {
+async fn clock_stopped_or_unknown(
+    client: &ChainClient,
+    proof_system_id: B256,
+    budget: Duration,
+) -> bool {
     for i in 0..2 {
         match client.job_clock_state(proof_system_id).await {
             Ok(c) => return c.hold.is_some() || c.tail > 0,
@@ -16642,8 +16880,9 @@ async fn measure_cycles(
     // would force a penalized release. Not negative-cached: the cap mixes fields outside the
     // (program, input) cache key, and the per-tick re-check is cheap (no execution).
     const MAX_DESCRIPTOR_PAYLOAD_BYTES: usize = 96 * 1024;
-    let descriptor_payload =
-        descriptor.inputData.len() + descriptor.callbackExtraData.len() + descriptor.extraVerifierData.len();
+    let descriptor_payload = descriptor.inputData.len()
+        + descriptor.callbackExtraData.len()
+        + descriptor.extraVerifierData.len();
     if descriptor_payload > MAX_DESCRIPTOR_PAYLOAD_BYTES {
         // This descriptor's payload alone would OOG-revert fulfill. Flag it unclaimable (the over-cap
         // bit on its resolver entry, keyed by descriptor hash so it never mis-skips a sibling) so the
@@ -16727,7 +16966,9 @@ async fn measure_cycles(
         // check entirely and is claimed+proved into a guaranteed-revert fulfill. (If no journal length
         // was cached — an older measurement, or one that failed before producing a journal — skip the
         // check; it is re-done when the pair is next executed.)
-        if let Some(journal_len) = get_journal_len(measured_journal, backend, program_id, input_hash) {
+        if let Some(journal_len) =
+            get_journal_len(measured_journal, backend, program_id, input_hash)
+        {
             if fulfill_payload_over_cap(
                 journal_len,
                 descriptor.inputData.len(),
@@ -17504,10 +17745,11 @@ async fn fetch_elf(
             // (SP1 relies on `elf_hash`, which needs the now-unavailable registry).
             let risc0_hash = expected_risc0_hash;
             let cache_read = cache.clone();
-            let cached = tokio::task::spawn_blocking(move || cache_read.get(&program_id, risc0_hash))
-                .await
-                .ok()
-                .flatten();
+            let cached =
+                tokio::task::spawn_blocking(move || cache_read.get(&program_id, risc0_hash))
+                    .await
+                    .ok()
+                    .flatten();
             if let Some(elf) = cached {
                 tracing::warn!(
                     "ProgramRegistry unavailable ({e:#}); using cached ELF for {} ({} bytes)",
@@ -18222,7 +18464,11 @@ const ABANDON_CLAIM_SETTLE_WAIT: std::time::Duration = std::time::Duration::from
 
 /// Whether `job_id`'s record shows this prover holding it now: `None` when it cannot be read.
 async fn ownership_now(client: &ChainClient, job_id: B256) -> Option<bool> {
-    client.read_job_record(job_id, None).await.ok().map(|(rec, _)| rec.prover == client.address)
+    client
+        .read_job_record(job_id, None)
+        .await
+        .ok()
+        .map(|(rec, _)| rec.prover == client.address)
 }
 
 /// Waits until `job_id`'s record shows this prover holding it, or it is no longer Open (another
@@ -18269,7 +18515,8 @@ async fn await_claim_settled(
 }
 
 /// The jobs a release is running for in this process ([`release_and_clean_with_nonce`]).
-static RELEASING: std::sync::Mutex<Option<std::collections::HashSet<B256>>> = std::sync::Mutex::new(None);
+static RELEASING: std::sync::Mutex<Option<std::collections::HashSet<B256>>> =
+    std::sync::Mutex::new(None);
 
 /// A job's place in [`RELEASING`], given up when dropped (however the release ends).
 struct ReleaseGuard(B256);
@@ -18277,18 +18524,29 @@ struct ReleaseGuard(B256);
 impl ReleaseGuard {
     /// Whether a release of `job_id` is running now.
     fn running(job_id: B256) -> bool {
-        RELEASING.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|r| r.contains(&job_id))
+        RELEASING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|r| r.contains(&job_id))
     }
 
     /// `None` when a release of `job_id` is running already.
     fn take(job_id: B256) -> Option<Self> {
         let mut r = RELEASING.lock().unwrap_or_else(|p| p.into_inner());
-        r.get_or_insert_with(Default::default).insert(job_id).then_some(Self(job_id))
+        r.get_or_insert_with(Default::default)
+            .insert(job_id)
+            .then_some(Self(job_id))
     }
 
     /// Resolves once no release of `job_id` is running (each is bounded by its release ladder).
     async fn wait_for(job_id: B256) {
-        while RELEASING.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|r| r.contains(&job_id)) {
+        while RELEASING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|r| r.contains(&job_id))
+        {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
     }
@@ -18327,7 +18585,10 @@ async fn release_and_clean_with_nonce(
     let Some(_releasing) = ReleaseGuard::take(job_id) else {
         // The caller judges the outcome from the journal once this returns (the abandon step
         // does, then exits): it returns once that release has ended, not before.
-        tracing::info!("job {}: already being released — waiting for that release", short_id(job_id));
+        tracing::info!(
+            "job {}: already being released — waiting for that release",
+            short_id(job_id)
+        );
         if let Some(n) = pre_nonce {
             client.abort_nonce(n);
         }
@@ -18428,7 +18689,8 @@ async fn release_and_clean_with_nonce(
             }
         };
         let near_cutoff = cutoff != 0
-            && zkminer_chain::client::chain_now().saturating_add(DEADLINE_RELEASE_MARGIN_SECS) >= cutoff;
+            && zkminer_chain::client::chain_now().saturating_add(DEADLINE_RELEASE_MARGIN_SECS)
+                >= cutoff;
         if !near_cutoff {
             tracing::warn!(
                 "KEEP: {} not released — its governance or lock state is unreadable; recovery retries",
@@ -18498,9 +18760,9 @@ async fn release_and_clean_with_nonce(
         const JOB_STATUS_LOCKED: u8 = 1;
         // Keyed on the hold alone: an unreadable view must not route a Disabled-adapter lock to the
         // penalized releaseJob. graceRelease answers Ok(false) itself when the job is not our lock.
-        let ours = view_read
-            .as_ref()
-            .map_or(true, |v| v.prover == client.address && v.status == JOB_STATUS_LOCKED);
+        let ours = view_read.as_ref().map_or(true, |v| {
+            v.prover == client.address && v.status == JOB_STATUS_LOCKED
+        });
         if ours {
             if let Some(n) = pre_nonce.take() {
                 client.abort_nonce(n);
@@ -18864,11 +19126,13 @@ async fn release_and_clean_with_nonce(
             j.entries.get(&job_id).map(|e| e.lock_deadline).unwrap_or(0)
         };
         let near_cutoff = recorded != 0
-            && zkminer_chain::client::chain_now().saturating_add(DEADLINE_RELEASE_MARGIN_SECS) >= recorded
+            && zkminer_chain::client::chain_now().saturating_add(DEADLINE_RELEASE_MARGIN_SECS)
+                >= recorded
             && zkminer_chain::client::chain_now_floor() < recorded;
         if in_place >= 3
             || !near_cutoff
-            || e.downcast_ref::<zkminer_chain::revert::FulfilFailure>().is_some()
+            || e.downcast_ref::<zkminer_chain::revert::FulfilFailure>()
+                .is_some()
         {
             break;
         }
@@ -19327,7 +19591,10 @@ const RECOVERY_SCAN_OVERLAP: u64 = 64;
 /// an authoritative read shows the job terminal (Fulfilled, Cancelled, or Open at the reopen limit),
 /// no lock of it is left, and the entry goes. One batched read per pass, only while there are some.
 async fn gc_unparsed_journal_entries(client: &ChainClient, journal: &SharedJournal) {
-    let ids = journal.lock().unwrap_or_else(|p| p.into_inner()).unparsed_job_ids();
+    let ids = journal
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .unparsed_job_ids();
     if ids.is_empty() {
         return;
     }
@@ -19351,7 +19618,10 @@ async fn gc_unparsed_journal_entries(client: &ChainClient, journal: &SharedJourn
     journal_update(journal, |j| {
         let n = j.drop_unparsed(&terminal);
         if n > 0 {
-            tracing::info!("journal: dropped {n} unreadable entr{} of terminal jobs", if n == 1 { "y" } else { "ies" });
+            tracing::info!(
+                "journal: dropped {n} unreadable entr{} of terminal jobs",
+                if n == 1 { "y" } else { "ies" }
+            );
         }
     });
 }
@@ -19379,7 +19649,9 @@ async fn recover_claimed_jobs(
         let j = journal.lock().unwrap_or_else(|p| p.into_inner());
         (
             j.entries.keys().cloned().collect(),
-            j.iter().filter_map(|e| e.submit_tx.map(|t| (e.job_id, t))).collect(),
+            j.iter()
+                .filter_map(|e| e.submit_tx.map(|t| (e.job_id, t)))
+                .collect(),
         )
     };
     // A held lock's submit tx, persisted with its breadcrumb: its descriptor then rebuilds with one
@@ -19760,7 +20032,10 @@ async fn recover_claimed_jobs(
         // the failure (the fulfil cannot land until the lift) and releasing would burn the penalty
         // for nothing (handoff §11). Its clock is credited; leave it until the lift.
         if paused && is_pause_kept(jid) {
-            tracing::debug!("recover: {} kept through the pause — re-driven after the lift", short_id(jid));
+            tracing::debug!(
+                "recover: {} kept through the pause — re-driven after the lift",
+                short_id(jid)
+            );
             continue;
         }
         if !paused {
@@ -19865,8 +20140,7 @@ async fn recover_claimed_jobs(
         {
             Ok(d) => d,
             Err(e)
-                if e
-                    .downcast_ref::<zkminer_chain::descriptor::UndecodableDescriptor>()
+                if e.downcast_ref::<zkminer_chain::descriptor::UndecodableDescriptor>()
                     .is_some() =>
             {
                 tracing::error!(
@@ -19950,12 +20224,18 @@ async fn recover_claimed_jobs(
             sc.known.remove(jid);
         }
     }
-    let decided: std::collections::HashSet<B256> =
-        settled.iter().copied().chain(actions.iter().map(|(j, _)| *j)).collect();
+    let decided: std::collections::HashSet<B256> = settled
+        .iter()
+        .copied()
+        .chain(actions.iter().map(|(j, _)| *j))
+        .collect();
     RecoveryPass {
         deferred: deferred || scan_failed || open_intent,
         scan_ok: !scan_failed && next_scan.is_some(),
-        undecided: considered.into_iter().filter(|j| !decided.contains(j)).collect(),
+        undecided: considered
+            .into_iter()
+            .filter(|j| !decided.contains(j))
+            .collect(),
         actions,
         scan: next_scan,
         ended,
@@ -20173,8 +20453,16 @@ mod tests {
     #[test]
     fn sp1_claims_wait_no_deeper_than_what_can_run() {
         // `waiting > limit` declines; `waiting` counts the claimed jobs not proved yet.
-        assert_eq!(sp1_waiting_limit(1, false), 0, "none running: a second is declined");
-        assert_eq!(sp1_waiting_limit(1, true), 1, "one running: one more queues behind it");
+        assert_eq!(
+            sp1_waiting_limit(1, false),
+            0,
+            "none running: a second is declined"
+        );
+        assert_eq!(
+            sp1_waiting_limit(1, true),
+            1,
+            "one running: one more queues behind it"
+        );
         assert_eq!(sp1_waiting_limit(2, false), 1);
         assert_eq!(sp1_waiting_limit(2, true), 2);
         assert_eq!(sp1_waiting_limit(0, false), 0, "an unreadable room is one");
@@ -20218,7 +20506,10 @@ mod tests {
             zkminer_chain::deployment::risc0_verifier_pin(risc0_groth16_default_selector()),
             Ok(pins::RISC0_V3_1_GROTH16_VERIFIER)
         );
-        assert_eq!(risc0_verifier_pin_startup_notice(risc0_groth16_default_selector()), None);
+        assert_eq!(
+            risc0_verifier_pin_startup_notice(risc0_groth16_default_selector()),
+            None
+        );
     }
 
     /// The risc0 this CLI derives its selector from is the one the protocol makes a risc0 worker
@@ -20428,7 +20719,11 @@ mod tests {
             Duration::from_secs(600),
             TOO_LONG_FOR_PROVING_TIMEOUT,
         );
-        set_job_aside(elsewhere, Duration::from_secs(600), "assigned to another prover");
+        set_job_aside(
+            elsewhere,
+            Duration::from_secs(600),
+            "assigned to another prover",
+        );
         assert!(release_set_aside_for(TOO_LONG_FOR_PROVING_TIMEOUT) >= 1);
         assert!(!claim_backing_off(too_long));
         assert!(!job_set_aside(too_long));
@@ -21293,7 +21588,6 @@ async fn release_and_clean_with_nonce(",
         }
     }
 
-
     #[test]
     fn ensure_deadline_room_accepts_zero_deadline_as_unknown() {
         // A lock_deadline of 0 means we don't know the deadline yet; never block.
@@ -21447,7 +21741,11 @@ async fn release_and_clean_with_nonce(",
         ];
         let got = planner_throughputs_for_backend(&rows, "sp1");
         assert_eq!(got, throughputs_for_backend(&rows, "sp1"));
-        assert_eq!(got.len(), 2, "both cards present on the forever-refused fallback");
+        assert_eq!(
+            got.len(),
+            2,
+            "both cards present on the forever-refused fallback"
+        );
     }
 
     #[test]
@@ -21473,7 +21771,6 @@ async fn release_and_clean_with_nonce(",
         // Empty in -> empty out (-> NoUsableDevice -> not claimed this tick), same as the padded fn.
         assert!(planner_throughputs_for_backend(&[], "sp1").is_empty());
     }
-
 
     #[test]
     fn resolve_backend_maps_known_proof_systems() {
@@ -21835,7 +22132,10 @@ mod r2_sizing_tests {
         // Each strike returns the running count; the threshold is reached only on the Kth.
         for n in 1..MEASURE_TIMEOUT_STRIKES {
             assert_eq!(bump_measure_strikes(&strikes, "sp1", NO_PO2, prog, ih), n);
-            assert!(n < MEASURE_TIMEOUT_STRIKES, "below threshold -> still retryable, not blacklisted");
+            assert!(
+                n < MEASURE_TIMEOUT_STRIKES,
+                "below threshold -> still retryable, not blacklisted"
+            );
         }
         assert_eq!(
             bump_measure_strikes(&strikes, "sp1", NO_PO2, prog, ih),
@@ -21870,7 +22170,10 @@ mod r2_sizing_tests {
         assert_eq!(prove_sizing_cycles(0, Some(200_000_000)), 200_000_000);
         // A declared value LARGER than the measurement raises the sizing (harmless: a larger watchdog
         // only detects a wedge later, bounded by the cap).
-        assert_eq!(prove_sizing_cycles(500_000_000, Some(200_000_000)), 500_000_000);
+        assert_eq!(
+            prove_sizing_cycles(500_000_000, Some(200_000_000)),
+            500_000_000
+        );
 
         // With no measurement (recovery / non-measurable backend) the declared value is still
         // adversarial: a nonzero one is floored at FALLBACK, never trusted small...
@@ -21900,7 +22203,10 @@ mod r2_sizing_tests {
         let slim = B256::repeat_byte(0x22);
         assert!(!desc_is_unfulfillable(&desc_input, fat));
         mark_desc_unfulfillable(&desc_input, fat);
-        assert!(desc_is_unfulfillable(&desc_input, fat), "the over-cap descriptor is flagged");
+        assert!(
+            desc_is_unfulfillable(&desc_input, fat),
+            "the over-cap descriptor is flagged"
+        );
         assert!(
             !desc_is_unfulfillable(&desc_input, slim),
             "a different descriptor (e.g. a slim one for the same input) is NOT flagged"
@@ -21932,7 +22238,12 @@ mod r2_sizing_tests {
         assert!(fulfill_payload_over_cap(cap as u64 + 1, 0, 0, 0));
         // Exactly at the cap with the minimal seal is NOT over (strictly-greater comparison, so the
         // minimal-seal estimate can never false-fire on a payload that just fits).
-        assert!(!fulfill_payload_over_cap(30 * 1024, cap - 30 * 1024 - MIN_SEAL_BYTES, 0, 0));
+        assert!(!fulfill_payload_over_cap(
+            30 * 1024,
+            cap - 30 * 1024 - MIN_SEAL_BYTES,
+            0,
+            0
+        ));
     }
 
     #[test]
@@ -21958,8 +22269,14 @@ mod r2_sizing_tests {
         let good = B256::repeat_byte(0xcd);
         assert!(!program_vkey_mismatched(bad, "sp1"));
         mark_program_vkey_mismatch(bad, "sp1");
-        assert!(program_vkey_mismatched(bad, "sp1"), "the mismatched (program, backend) is skipped");
-        assert!(!program_vkey_mismatched(good, "sp1"), "an unrelated program is not skipped");
+        assert!(
+            program_vkey_mismatched(bad, "sp1"),
+            "the mismatched (program, backend) is skipped"
+        );
+        assert!(
+            !program_vkey_mismatched(good, "sp1"),
+            "an unrelated program is not skipped"
+        );
         // CRITICAL: a mismatch derived under SP1 must NOT block the SAME programId under risc0 — a
         // submitter-declared proofSystemId cannot be allowed to cross-contaminate a legit program's
         // real backend. This is the defect the (programId, backend) key closes.
@@ -21983,7 +22300,10 @@ mod r2_sizing_tests {
         let honest_twin_job = B256::repeat_byte(0x72); // SAME descriptor, DIFFERENT job_id
         assert!(!job_is_undecodable(decoy_job));
         mark_job_undecodable(decoy_job);
-        assert!(job_is_undecodable(decoy_job), "the undecodable job itself is skipped");
+        assert!(
+            job_is_undecodable(decoy_job),
+            "the undecodable job itself is skipped"
+        );
         assert!(
             !job_is_undecodable(honest_twin_job),
             "an honest job with a different job_id (even an identical descriptor) is NOT evicted"
@@ -22001,8 +22321,14 @@ mod r2_sizing_tests {
         let other = B256::repeat_byte(0x82);
         assert!(!sp1_elf_hash_missing_recently(no_hash));
         mark_sp1_elf_hash_missing(no_hash);
-        assert!(sp1_elf_hash_missing_recently(no_hash), "a no-elf_hash SP1 program is on cooldown");
-        assert!(!sp1_elf_hash_missing_recently(other), "an unrelated program is not affected");
+        assert!(
+            sp1_elf_hash_missing_recently(no_hash),
+            "a no-elf_hash SP1 program is on cooldown"
+        );
+        assert!(
+            !sp1_elf_hash_missing_recently(other),
+            "an unrelated program is not affected"
+        );
         // Self-heal: an expired deadline reads as not-recently (re-check, do not permanently over-block).
         if let Ok(mut m) = sp1_elf_hash_missing_map().lock() {
             m.insert(no_hash, std::time::Instant::now() - Duration::from_secs(1));
@@ -22034,7 +22360,10 @@ mod r2_sizing_tests {
         let decoy = predicate_key(&base);
         assert!(!predicate_unsatisfiable(&decoy));
         mark_predicate_unsatisfiable(decoy);
-        assert!(predicate_unsatisfiable(&decoy), "the exact baited binding is skipped");
+        assert!(
+            predicate_unsatisfiable(&decoy),
+            "the exact baited binding is skipped"
+        );
         // The honest job differing in ANY binding component is NOT skipped:
         let mut honest_input = base.clone();
         honest_input.inputData = alloy::primitives::Bytes::from_static(b"honest-input");
@@ -22122,7 +22451,11 @@ mod r2_sizing_tests {
         // ANY of the three submitter-controlled levers present means a revert could be forged on a
         // per-job cause, so the gate must refuse to attribute it to the program/tuple (no poison).
         assert!(
-            descriptor_carries_revert_lever(&mk(alloy::primitives::Address::repeat_byte(0xcc), b"", b"")),
+            descriptor_carries_revert_lever(&mk(
+                alloy::primitives::Address::repeat_byte(0xcc),
+                b"",
+                b""
+            )),
             "a callback contract is a lever"
         );
         assert!(
@@ -22165,8 +22498,14 @@ mod r2_sizing_tests {
         v.push(mk(0xBB, 100, 5));
         v.push(mk(0xBB, 101, 6));
         enforce_per_caller_cap(&mut v, cap);
-        let hostile = v.iter().filter(|j| j.info.caller == alloy::primitives::Address::repeat_byte(0xAA)).count();
-        let honest = v.iter().filter(|j| j.info.caller == alloy::primitives::Address::repeat_byte(0xBB)).count();
+        let hostile = v
+            .iter()
+            .filter(|j| j.info.caller == alloy::primitives::Address::repeat_byte(0xAA))
+            .count();
+        let honest = v
+            .iter()
+            .filter(|j| j.info.caller == alloy::primitives::Address::repeat_byte(0xBB))
+            .count();
         assert_eq!(hostile, cap, "the hostile caller is capped to `cap` jobs");
         assert_eq!(honest, 2, "the honest caller keeps all of its jobs");
         // The jobs the hostile caller keeps are its HIGHEST-priced (103,104,105 -> jids 3,4,5).
@@ -22196,7 +22535,11 @@ mod r2_sizing_tests {
         }
         let mut v = vec![mk(1, 1), mk(1, 2), mk(2, 3)];
         enforce_per_caller_cap(&mut v, 4);
-        assert_eq!(v.len(), 3, "nothing dropped when every caller is within cap");
+        assert_eq!(
+            v.len(),
+            3,
+            "nothing dropped when every caller is within cap"
+        );
     }
 
     #[test]
@@ -22237,7 +22580,10 @@ mod r2_sizing_tests {
         let jid = B256::repeat_byte(0xC1);
         assert!(!claim_backing_off(jid));
         note_transient_preclaim_failure(jid);
-        assert!(claim_backing_off(jid), "a transient failure backs the job off");
+        assert!(
+            claim_backing_off(jid),
+            "a transient failure backs the job off"
+        );
         // Escalation: the stored strike count grows (30 s, 60 s, ... capped at 15 min).
         assert_eq!(note_transient_preclaim_failure(jid), 2);
         let k = PRECLAIM_STRIKES
@@ -22259,7 +22605,10 @@ mod r2_sizing_tests {
         note_fulfil_success(prog(0xD0), "risc0");
         assert!(!divergence_blocks_claim(addr(0xD1), prog(0xD1), "risc0"));
         note_post_claim_divergence(prog(0xD1), "risc0", addr(0xD1), "test");
-        assert!(divergence_blocks_claim(addr(0xD1), prog(0xEE), "risc0"), "the submitter is marked");
+        assert!(
+            divergence_blocks_claim(addr(0xD1), prog(0xEE), "risc0"),
+            "the submitter is marked"
+        );
         assert!(
             !divergence_blocks_claim(addr(0xEE), prog(0xD1), "risc0"),
             "one submitter's failure does not block a public program for everyone"
@@ -22271,7 +22620,10 @@ mod r2_sizing_tests {
         // One wave of the same program, from the same submitter, is not a Sybil spread.
         note_post_claim_divergence(prog(0xD1), "risc0", addr(0xD1), "test");
         note_post_claim_divergence(prog(0xD1), "risc0", addr(0xD1), "test");
-        assert!(!divergence_blocks_claim(addr(0xEE), prog(0xEE), "risc0"), "distinct programs count");
+        assert!(
+            !divergence_blocks_claim(addr(0xEE), prog(0xEE), "risc0"),
+            "distinct programs count"
+        );
         assert!(!divergence_blocks_claim(addr(0xEE), prog(0xD1), "risc0"));
         // A second submitter failing on it marks the program itself.
         note_post_claim_divergence(prog(0xD1), "risc0", addr(0xD2), "test");
@@ -22282,8 +22634,14 @@ mod r2_sizing_tests {
         // Fresh programs and addresses trip the hold — for unproven programs only.
         note_post_claim_divergence(prog(0xD3), "risc0", addr(0xD3), "test");
         note_post_claim_divergence(prog(0xD4), "risc0", addr(0xD4), "test");
-        assert!(divergence_blocks_claim(addr(0xEE), prog(0xEE), "risc0"), "unproven work is held");
-        assert!(!divergence_blocks_claim(addr(0xEE), prog(0xD0), "risc0"), "proven work keeps flowing");
+        assert!(
+            divergence_blocks_claim(addr(0xEE), prog(0xEE), "risc0"),
+            "unproven work is held"
+        );
+        assert!(
+            !divergence_blocks_claim(addr(0xEE), prog(0xD0), "risc0"),
+            "proven work keeps flowing"
+        );
         // A success cannot launder a program while it is marked.
         note_fulfil_success(prog(0xD1), "risc0");
         assert!(divergence_blocks_claim(addr(0xEE), prog(0xD1), "risc0"));
@@ -22341,7 +22699,11 @@ mod r2_sizing_tests {
         assert_eq!(open_rank(&job), 1_000);
         mark_job_bound(jid);
         assert!(job_is_bound(jid));
-        assert_eq!(open_rank(&job), 0, "a bound job can never outrank a claimable one");
+        assert_eq!(
+            open_rank(&job),
+            0,
+            "a bound job can never outrank a claimable one"
+        );
         forget_job_bound(jid);
         assert!(!job_is_bound(jid));
         assert_eq!(open_rank(&job), 1_000);
@@ -22420,25 +22782,46 @@ mod r2_sizing_tests {
         let decoy = job(0xC9);
         witness::note_class(decoy.info.job_id, witness::Class::Witness);
         let route = witness::route(None, &decoy, B256::ZERO, true);
-        assert!(matches!(route, witness::Route::WitnessUnserved { .. }), "{route:?}");
+        assert!(
+            matches!(route, witness::Route::WitnessUnserved { .. }),
+            "{route:?}"
+        );
         assert!(witness_route_skips(decoy.info.job_id, route));
         assert!(job_set_aside(decoy.info.job_id) && claim_backing_off(decoy.info.job_id));
-        assert_eq!(open_rank(&decoy), 0, "a high-priced unserved witness job ranks last");
+        assert_eq!(
+            open_rank(&decoy),
+            0,
+            "a high-priced unserved witness job ranks last"
+        );
         // A served witness job is skipped by the inline path but keeps its rank; an inline job is
         // the inline path's.
         let served = job(0xC2);
-        assert!(witness_route_skips(served.info.job_id, witness::Route::Witness));
+        assert!(witness_route_skips(
+            served.info.job_id,
+            witness::Route::Witness
+        ));
         assert_eq!(open_rank(&served), served.current_price);
-        assert!(!witness_route_skips(job(0xC3).info.job_id, witness::Route::Inline));
+        assert!(!witness_route_skips(
+            job(0xC3).info.job_id,
+            witness::Route::Inline
+        ));
         // A capped Open set keeps the claimable job over a pile of unserved decoys.
         let mut open: Vec<TrackedJob> = (0xD0..0xD8u8)
             .map(|b| {
                 let j = job(b);
-                witness_route_skips(j.info.job_id, witness::Route::WitnessUnserved { wait: Duration::from_secs(600) });
+                witness_route_skips(
+                    j.info.job_id,
+                    witness::Route::WitnessUnserved {
+                        wait: Duration::from_secs(600),
+                    },
+                );
                 j
             })
             .collect();
-        let honest = TrackedJob { current_price: 1, ..job(0xE0) };
+        let honest = TrackedJob {
+            current_price: 1,
+            ..job(0xE0)
+        };
         open.push(honest.clone());
         retain_top_by_key(&mut open, 1, open_rank);
         assert_eq!(open[0].info.job_id, honest.info.job_id);
@@ -22524,7 +22907,11 @@ mod r2_sizing_tests {
         for _ in 0..5 {
             note_claim_retry_after(jid, zkminer_chain::revert::ClaimClass::StakeShort);
         }
-        assert_eq!(note_preclaim_elf_failure(jid), 1, "earlier refusals do not count as ELF failures");
+        assert_eq!(
+            note_preclaim_elf_failure(jid),
+            1,
+            "earlier refusals do not count as ELF failures"
+        );
         clear_preclaim_elf_failures(jid);
         assert_eq!(note_preclaim_elf_failure(jid), 1);
     }
@@ -22557,26 +22944,68 @@ mod r2_sizing_tests {
         let ih = keccak256(b"shared-input");
 
         // Nothing cached yet -> never blocks.
-        assert!(!claim_payload_over_cap(&desc_input, &jc, &pc, "sp1", prog, desc));
+        assert!(!claim_payload_over_cap(
+            &desc_input,
+            &jc,
+            &pc,
+            "sp1",
+            prog,
+            desc
+        ));
         // Resolver only -> cannot decide, does not block.
         insert_desc_input(&desc_input, desc, ih);
-        assert!(!claim_payload_over_cap(&desc_input, &jc, &pc, "sp1", prog, desc));
+        assert!(!claim_payload_over_cap(
+            &desc_input,
+            &jc,
+            &pc,
+            "sp1",
+            prog,
+            desc
+        ));
         // + a journal length that alone fits under the cap, but THIS descriptor's payload is not yet
         // cached -> still does not block.
         insert_journal_len(&jc, "sp1", prog, ih, 30 * 1024);
-        assert!(!claim_payload_over_cap(&desc_input, &jc, &pc, "sp1", prog, desc));
+        assert!(!claim_payload_over_cap(
+            &desc_input,
+            &jc,
+            &pc,
+            "sp1",
+            prog,
+            desc
+        ));
         // + a FAT descriptor payload that tips the full payload (journal + payload + seal) over the cap
         // -> now the claim is refused (the race-loser case).
         insert_desc_payload(&pc, desc, 100 * 1024);
-        assert!(claim_payload_over_cap(&desc_input, &jc, &pc, "sp1", prog, desc));
+        assert!(claim_payload_over_cap(
+            &desc_input,
+            &jc,
+            &pc,
+            "sp1",
+            prog,
+            desc
+        ));
         // A slim descriptor for the SAME (program, input) is independent and NOT blocked.
         let slim = B256::repeat_byte(0x66);
         insert_desc_input(&desc_input, slim, ih);
         insert_desc_payload(&pc, slim, 1024);
-        assert!(!claim_payload_over_cap(&desc_input, &jc, &pc, "sp1", prog, slim));
+        assert!(!claim_payload_over_cap(
+            &desc_input,
+            &jc,
+            &pc,
+            "sp1",
+            prog,
+            slim
+        ));
         // Journal is backend-keyed: the same descriptor under a DIFFERENT backend (no journal there)
         // does not block.
-        assert!(!claim_payload_over_cap(&desc_input, &jc, &pc, "risc0", prog, desc));
+        assert!(!claim_payload_over_cap(
+            &desc_input,
+            &jc,
+            &pc,
+            "risc0",
+            prog,
+            desc
+        ));
     }
 
     // Finding C-8: the cycle count and the execute peak live in ONE merged entry, so they resolve
@@ -23547,15 +23976,15 @@ mod r2_sizing_tests {
     #[test]
     fn wall_clock_timeout_is_classified_by_type_not_message() {
         // A genuine, dispatcher-generated typed timeout is recognised.
-        let real: anyhow::Error = anyhow::Error::new(
-            zkminer_prover_protocol::types::MeasureWallClockTimeout {
+        let real: anyhow::Error =
+            anyhow::Error::new(zkminer_prover_protocol::types::MeasureWallClockTimeout {
                 slot_key: "sp1:measure:0".to_string(),
-            },
-        );
+            });
         assert!(is_measure_wall_clock_timeout(&real));
         // A guest-forged error whose message merely CONTAINS the phrase is NOT — it is a different
         // error type, so it stays on the permanent-blacklist path.
-        let forged = anyhow::anyhow!("cycle measurement failed: Guest panicked: wall-clock watchdog");
+        let forged =
+            anyhow::anyhow!("cycle measurement failed: Guest panicked: wall-clock watchdog");
         assert!(!is_measure_wall_clock_timeout(&forged));
     }
 
@@ -23571,7 +24000,8 @@ mod r2_sizing_tests {
         // Distinct from a wall-clock timeout — a preemption must NOT take the lenient-TTL path.
         assert!(!is_measure_wall_clock_timeout(&real));
         // A guest-forged message does not win the transient treatment.
-        let forged = anyhow::anyhow!("cycle measurement failed: Guest panicked: preempted (transient)");
+        let forged =
+            anyhow::anyhow!("cycle measurement failed: Guest panicked: preempted (transient)");
         assert!(!is_measure_preempted(&forged));
     }
 
@@ -23811,14 +24241,24 @@ mod r2_sizing_tests {
         let slots: Vec<_> = vrams
             .iter()
             .enumerate()
-            .map(|(i, v)| (format!("risc0:metal:{i}"), format!("gpu-metal{i}"), Some(*v)))
+            .map(|(i, v)| {
+                (
+                    format!("risc0:metal:{i}"),
+                    format!("gpu-metal{i}"),
+                    Some(*v),
+                )
+            })
             .collect();
         let sizes = risc0_slot_sizes(&slots, None, &HashMap::new());
         let got: Vec<Option<u8>> = sizes.iter().map(|(_, _, p)| *p).collect();
         // Whatever this process's budget and knob: the table row of the smaller figure.
         let want: Vec<Option<u8>> = vrams
             .iter()
-            .map(|&v| Some(ms::job_po2_for_limit(ms::host_working_set_limit(Some(v)).unwrap())))
+            .map(|&v| {
+                Some(ms::job_po2_for_limit(
+                    ms::host_working_set_limit(Some(v)).unwrap(),
+                ))
+            })
             .collect();
         assert_eq!(got, want);
         if ms::env_working_set_budget().is_none() && ms::env_po2_table() == ms::Po2Table::M8 {

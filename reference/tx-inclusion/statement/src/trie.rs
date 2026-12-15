@@ -13,9 +13,18 @@ use hemiprove_eth_prelude::keccak::keccak256;
 use hemiprove_eth_prelude::rlp::{encode_bytes, encode_list, index_key};
 
 enum Node {
-    Leaf { path: Vec<u8>, value: Vec<u8> },
-    Extension { path: Vec<u8>, child: Box<Node> },
-    Branch { children: [Option<Box<Node>>; 16], value: Option<Vec<u8>> },
+    Leaf {
+        path: Vec<u8>,
+        value: Vec<u8>,
+    },
+    Extension {
+        path: Vec<u8>,
+        child: Box<Node>,
+    },
+    Branch {
+        children: [Option<Box<Node>>; 16],
+        value: Option<Vec<u8>>,
+    },
 }
 
 /// A built trie.
@@ -46,17 +55,27 @@ fn hex_prefix(path: &[u8], leaf: bool) -> Vec<u8> {
 
 fn build(items: &[(Vec<u8>, Vec<u8>)], depth: usize) -> Node {
     if items.len() == 1 {
-        return Node::Leaf { path: items[0].0[depth..].to_vec(), value: items[0].1.clone() };
+        return Node::Leaf {
+            path: items[0].0[depth..].to_vec(),
+            value: items[0].1.clone(),
+        };
     }
     // The longest common prefix of every key past `depth`.
     let first = &items[0].0;
     let mut common = first.len() - depth;
     for (k, _) in &items[1..] {
-        let n = k[depth..].iter().zip(&first[depth..]).take_while(|(a, b)| a == b).count();
+        let n = k[depth..]
+            .iter()
+            .zip(&first[depth..])
+            .take_while(|(a, b)| a == b)
+            .count();
         common = common.min(n);
     }
     if common > 0 {
-        return Node::Extension { path: first[depth..depth + common].to_vec(), child: Box::new(build(items, depth + common)) };
+        return Node::Extension {
+            path: first[depth..depth + common].to_vec(),
+            child: Box::new(build(items, depth + common)),
+        };
     }
     let mut children: [Option<Box<Node>>; 16] = Default::default();
     let mut value = None;
@@ -146,10 +165,15 @@ impl Node {
 
 /// The trie of `values` at keys `rlp(0)`, `rlp(1)`, …: a block's transactions or receipts trie.
 pub fn ordered(values: &[Vec<u8>]) -> Trie {
-    let mut items: Vec<(Vec<u8>, Vec<u8>)> =
-        values.iter().enumerate().map(|(i, v)| (nibbles(&index_key(i as u64)), v.clone())).collect();
+    let mut items: Vec<(Vec<u8>, Vec<u8>)> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (nibbles(&index_key(i as u64)), v.clone()))
+        .collect();
     items.sort_by(|a, b| a.0.cmp(&b.0));
-    Trie { root: (!items.is_empty()).then(|| build(&items, 0)) }
+    Trie {
+        root: (!items.is_empty()).then(|| build(&items, 0)),
+    }
 }
 
 impl Trie {

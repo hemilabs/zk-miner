@@ -48,7 +48,9 @@ use zkminer_witness::ipc::{BROKER_CONNECTOR_FD, BROKER_CONTROL_FD};
 use zkminer_witness_broker::egress::NetMode;
 use zkminer_witness_broker::hooks::RealEgress;
 use zkminer_witness_broker::logging::{env_filter, Redacting};
-use zkminer_witness_broker::{serve, BrokerConfig, HostFacts, MAX_BLOCKING_THREADS, WORKER_THREADS};
+use zkminer_witness_broker::{
+    serve, BrokerConfig, HostFacts, MAX_BLOCKING_THREADS, WORKER_THREADS,
+};
 #[cfg(target_os = "linux")]
 use zkminer_witness_sandbox::{restrict_self, seal_socket_creation, Profile};
 
@@ -73,7 +75,12 @@ fn handles_and_args() -> Result<((usize, usize), PathBuf, NetMode), String> {
     let v = all.next().ok_or(USAGE)?;
     let v = v.to_str().ok_or(USAGE)?;
     let (c, k) = v.split_once(',').ok_or(USAGE)?;
-    let parse = |s: &str| s.parse::<usize>().ok().filter(|&h| h != 0).ok_or_else(|| USAGE.to_string());
+    let parse = |s: &str| {
+        s.parse::<usize>()
+            .ok()
+            .filter(|&h| h != 0)
+            .ok_or_else(|| USAGE.to_string())
+    };
     let handles = (parse(c)?, parse(k)?);
     let (path, mode) = parse_args(all)?;
     Ok((handles, path, mode))
@@ -86,7 +93,9 @@ fn args() -> Result<(PathBuf, NetMode), String> {
 }
 
 /// `--config <path>` once, and `--dev-private-network` at most once, in either order.
-fn parse_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(PathBuf, NetMode), String> {
+fn parse_args(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(PathBuf, NetMode), String> {
     let mut path = None;
     let mut mode = NetMode::Public;
     while let Some(a) = args.next() {
@@ -147,12 +156,18 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     }
-    if let Err(e) = std::fs::DirBuilder::new().recursive(true).create(&config.spool_dir) {
+    if let Err(e) = std::fs::DirBuilder::new()
+        .recursive(true)
+        .create(&config.spool_dir)
+    {
         eprintln!("zkminer-witness-broker: creating spool_dir: {e}");
         return ExitCode::from(2);
     }
     // No readable files; blob/v1 spool files are created in spool_dir. No network.
-    let profile = Profile::Broker { readable: Vec::new(), writable: vec![config.spool_dir.clone()] };
+    let profile = Profile::Broker {
+        readable: Vec::new(),
+        writable: vec![config.spool_dir.clone()],
+    };
     if let Err(e) = restrict_self(&profile) {
         eprintln!("zkminer-witness-broker: sandbox: {e}");
         return ExitCode::from(3);
@@ -195,7 +210,9 @@ fn main() -> ExitCode {
     // Its threads, those running and those to come (the runtime's), closed to every other process
     // of the user: a GPU worker at Low could otherwise take one over and with it the broker's keys
     // and sockets (`zkminer_prover_protocol::threads`).
-    if let Err(e) = zkminer_prover_protocol::threads::keep_threads_locked(std::time::Duration::from_secs(1)) {
+    if let Err(e) =
+        zkminer_prover_protocol::threads::keep_threads_locked(std::time::Duration::from_secs(1))
+    {
         eprintln!("zkminer-witness-broker: closing its threads to other processes: {e}");
         return ExitCode::from(2);
     }
@@ -214,7 +231,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if !zkminer_witness_broker::fdpass::in_app_container() && std::env::var_os(UNSANDBOXED_TESTS_ENV).as_deref() != Some(std::ffi::OsStr::new("1")) {
+    if !zkminer_witness_broker::fdpass::in_app_container()
+        && std::env::var_os(UNSANDBOXED_TESTS_ENV).as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
         eprintln!("zkminer-witness-broker: not running in an AppContainer: refusing to serve (the miner starts the broker sandboxed)");
         return ExitCode::from(3);
     }
@@ -235,8 +254,12 @@ fn main() -> ExitCode {
     }
     // SAFETY: the values name the inherited pipe ends the miner passed for exactly this (checked
     // above); each is owned here alone.
-    let (control, connector) =
-        unsafe { (OwnedHandle::from_raw_handle(control as RawHandle), OwnedHandle::from_raw_handle(connector as RawHandle)) };
+    let (control, connector) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(control as RawHandle),
+            OwnedHandle::from_raw_handle(connector as RawHandle),
+        )
+    };
     match HostFacts::gather(&config, &RealEgress) {
         Ok(h) => {
             if let Err(e) = config.validate_host(&h) {
@@ -250,7 +273,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     }
-    if let Err(e) = std::fs::DirBuilder::new().recursive(true).create(&config.spool_dir) {
+    if let Err(e) = std::fs::DirBuilder::new()
+        .recursive(true)
+        .create(&config.spool_dir)
+    {
         eprintln!("zkminer-witness-broker: creating spool_dir: {e}");
         return ExitCode::from(2);
     }

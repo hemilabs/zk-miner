@@ -18,15 +18,29 @@ fn main() {
     let locked = zkminer_prover_protocol::threads::lock_threads();
     let narrowed = zkminer_prover_protocol::logon::narrow_default_dacl();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let get = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
-    let Some(out) = get("--out").and_then(|v| v.parse::<usize>().ok()) else { std::process::exit(2) };
+    let get = |flag: &str| {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let Some(out) = get("--out").and_then(|v| v.parse::<usize>().ok()) else {
+        std::process::exit(2)
+    };
     // SAFETY: the handle the parent passed for this.
     let mut out = unsafe { std::fs::File::from_raw_handle(out as RawHandle) };
     let mut say = |line: String| {
         let _ = writeln!(out, "{line}");
     };
 
-    say(format!("app_container {}", if zkminer_witness_winsandbox::in_app_container() { "yes" } else { "no" }));
+    say(format!(
+        "app_container {}",
+        if zkminer_witness_winsandbox::in_app_container() {
+            "yes"
+        } else {
+            "no"
+        }
+    ));
     say(match zkminer_witness_winsandbox::integrity_rid() {
         Some(r) if r < 0x2000 => format!("integrity low rid={r:#x}"),
         Some(r) => format!("integrity not-low rid={r:#x}"),
@@ -40,7 +54,10 @@ fn main() {
         say(format!("user_file_read {}", checks::open_read(&f)));
     }
     if let Some(d) = get("--user-dir") {
-        say(format!("user_dir_write {}", checks::create_file(&format!("{d}\\probe-wrote-this.tmp"))));
+        say(format!(
+            "user_dir_write {}",
+            checks::create_file(&format!("{d}\\probe-wrote-this.tmp"))
+        ));
     }
     say(format!("child_process {}", checks::child_process()));
     // Its own AppContainer folder, found from its own SID as `own_container` finds it to seal it
@@ -86,7 +103,13 @@ fn main() {
             drop(tx);
             let _ = t.join();
             match sddl {
-                Ok(s) if s.contains("D:P") && s.contains("(A;;0x100800;;;OW)") && !s.contains(";;;S-1-") => "thread_locked yes".into(),
+                Ok(s)
+                    if s.contains("D:P")
+                        && s.contains("(A;;0x100800;;;OW)")
+                        && !s.contains(";;;S-1-") =>
+                {
+                    "thread_locked yes".into()
+                }
                 Ok(s) => format!("thread_locked no {s}"),
                 Err(e) => format!("thread_locked no read={e}"),
             }
@@ -100,21 +123,30 @@ fn main() {
 #[cfg(windows)]
 mod checks {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Networking::WinSock::{
-        closesocket, connect as ws_connect, ioctlsocket, select, socket, WSAGetLastError, WSAStartup, AF_INET, FD_SET, FIONBIO,
-        IN_ADDR, IN_ADDR_0, INVALID_SOCKET, IPPROTO_TCP, SOCKADDR, SOCKADDR_IN, SOCK_STREAM, TIMEVAL, WSADATA,
-        WSAEWOULDBLOCK,
+        closesocket, connect as ws_connect, ioctlsocket, select, socket, WSAGetLastError,
+        WSAStartup, AF_INET, FD_SET, FIONBIO, INVALID_SOCKET, IN_ADDR, IN_ADDR_0, IPPROTO_TCP,
+        SOCKADDR, SOCKADDR_IN, SOCK_STREAM, TIMEVAL, WSADATA, WSAEWOULDBLOCK,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_DELETE_ON_CLOSE,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
-    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
-    use windows_sys::Win32::System::Threading::{CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
+    use windows_sys::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
 
     fn wide(s: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(s).encode_wide().chain(Some(0)).collect()
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(Some(0))
+            .collect()
     }
 
     /// `allowed` if a TCP connection to `ip:port` completes within 3 s, else `denied <error>`.
@@ -134,10 +166,18 @@ mod checks {
             let addr = SOCKADDR_IN {
                 sin_family: AF_INET,
                 sin_port: port.to_be(),
-                sin_addr: IN_ADDR { S_un: IN_ADDR_0 { S_addr: u32::from_ne_bytes(ip) } },
+                sin_addr: IN_ADDR {
+                    S_un: IN_ADDR_0 {
+                        S_addr: u32::from_ne_bytes(ip),
+                    },
+                },
                 sin_zero: [0; 8],
             };
-            let rc = ws_connect(s, &addr as *const _ as *const SOCKADDR, std::mem::size_of::<SOCKADDR_IN>() as i32);
+            let rc = ws_connect(
+                s,
+                &addr as *const _ as *const SOCKADDR,
+                std::mem::size_of::<SOCKADDR_IN>() as i32,
+            );
             let result = if rc == 0 {
                 "allowed".to_string()
             } else {
@@ -151,7 +191,10 @@ mod checks {
                     let mut x: FD_SET = std::mem::zeroed();
                     x.fd_count = 1;
                     x.fd_array[0] = s;
-                    let tv = TIMEVAL { tv_sec: 3, tv_usec: 0 };
+                    let tv = TIMEVAL {
+                        tv_sec: 3,
+                        tv_usec: 0,
+                    };
                     let n = select(0, std::ptr::null_mut(), &mut w, &mut x, &tv);
                     if n > 0 && w.fd_count == 1 {
                         "allowed".to_string()
@@ -171,7 +214,15 @@ mod checks {
         let w = wide(path);
         // SAFETY: plain FFI.
         let h = unsafe {
-            CreateFileW(w.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut())
+            CreateFileW(
+                w.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
         };
         if h == INVALID_HANDLE_VALUE {
             // SAFETY: plain FFI.
@@ -186,7 +237,15 @@ mod checks {
         let w = wide(path);
         // SAFETY: plain FFI; delete-on-close leaves nothing behind.
         let h = unsafe {
-            CreateFileW(w.as_ptr(), GENERIC_WRITE, 0, std::ptr::null(), CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, std::ptr::null_mut())
+            CreateFileW(
+                w.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE,
+                std::ptr::null_mut(),
+            )
         };
         if h == INVALID_HANDLE_VALUE {
             // SAFETY: plain FFI.
@@ -206,7 +265,19 @@ mod checks {
             let mut si: STARTUPINFOW = std::mem::zeroed();
             si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
-            if CreateProcessW(app.as_ptr(), cmd.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, 0, std::ptr::null(), std::ptr::null(), &si, &mut pi) == 0 {
+            if CreateProcessW(
+                app.as_ptr(),
+                cmd.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                &si,
+                &mut pi,
+            ) == 0
+            {
                 return format!("denied err={}", GetLastError());
             }
             CloseHandle(pi.hProcess);
@@ -218,7 +289,12 @@ mod checks {
     pub fn commit(n: usize) -> String {
         // SAFETY: plain FFI; released if it succeeded.
         unsafe {
-            let p = VirtualAlloc(std::ptr::null(), n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            let p = VirtualAlloc(
+                std::ptr::null(),
+                n,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            );
             if p.is_null() {
                 return format!("denied err={}", GetLastError());
             }
@@ -236,7 +312,10 @@ fn container_folder_of(sid: &str) -> Option<String> {
     #[link(name = "kernel32")]
     extern "system" {
         fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
-        fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *mut core::ffi::c_void;
+        fn GetProcAddress(
+            module: *mut core::ffi::c_void,
+            name: *const u8,
+        ) -> *mut core::ffi::c_void;
     }
     type GetFolder = unsafe extern "system" fn(*const u16, *mut *mut u16) -> i32;
     let dll: Vec<u16> = "userenv.dll".encode_utf16().chain([0]).collect();

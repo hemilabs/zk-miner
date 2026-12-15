@@ -44,7 +44,10 @@ pub const PRELUDE: &str = r#"
 
 /// A module: the prelude, `(memory (export "memory") <pages>)` and `body`.
 pub fn module_with_pages(pages: u32, body: &str) -> Vec<u8> {
-    wat::parse_str(format!("(module {PRELUDE} (memory (export \"memory\") {pages}) {body})")).expect("test WAT parses")
+    wat::parse_str(format!(
+        "(module {PRELUDE} (memory (export \"memory\") {pages}) {body})"
+    ))
+    .expect("test WAT parses")
 }
 
 pub fn module(body: &str) -> Vec<u8> {
@@ -136,19 +139,28 @@ impl FakeBroker {
         let handle = thread::spawn(move || {
             let mut replies = replies.into_iter();
             loop {
-                let Ok((kind, payload)) = ipc::read_frame(&mut ours, ipc::fetch_frame_max(1 << 20)) else { return };
+                let Ok((kind, payload)) = ipc::read_frame(&mut ours, ipc::fetch_frame_max(1 << 20))
+                else {
+                    return;
+                };
                 assert_eq!(kind, ipc::KIND_FETCH);
                 let (cap, req) = ipc::decode_fetch(&payload).unwrap();
                 rec.lock().unwrap().push((cap, req.to_vec()));
                 match replies.next() {
                     Some(Reply::Result(s, body)) => {
-                        let _ =
-                            ipc::write_frame(&mut ours, ipc::KIND_FETCH_RESULT, &ipc::encode_fetch_result(s, &body));
+                        let _ = ipc::write_frame(
+                            &mut ours,
+                            ipc::KIND_FETCH_RESULT,
+                            &ipc::encode_fetch_result(s, &body),
+                        );
                     }
                     Some(Reply::Delayed(d, s, body)) => {
                         thread::sleep(d);
-                        let _ =
-                            ipc::write_frame(&mut ours, ipc::KIND_FETCH_RESULT, &ipc::encode_fetch_result(s, &body));
+                        let _ = ipc::write_frame(
+                            &mut ours,
+                            ipc::KIND_FETCH_RESULT,
+                            &ipc::encode_fetch_result(s, &body),
+                        );
                     }
                     Some(Reply::Raw(kind, payload)) => {
                         let _ = ipc::write_frame(&mut ours, kind, &payload);
@@ -164,7 +176,10 @@ impl FakeBroker {
     /// Waits for EOF (the runner dropped its end) and returns what was received.
     pub fn finish(self) -> Vec<(u32, Vec<u8>)> {
         self.handle.join().unwrap();
-        Arc::try_unwrap(self.requests).unwrap().into_inner().unwrap()
+        Arc::try_unwrap(self.requests)
+            .unwrap()
+            .into_inner()
+            .unwrap()
     }
 }
 
@@ -193,7 +208,10 @@ impl Outcome {
     }
     /// W as little-endian i32s.
     pub fn w_i32s(&self) -> Vec<i32> {
-        self.w.chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect()
+        self.w
+            .chunks(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
     }
 }
 
@@ -204,12 +222,25 @@ pub fn run_full(module: &[u8], context: &[u8], cfg: RunnerConfig, replies: Vec<R
     let log = SharedBuf::default();
     let marker = SharedBuf::default();
     let t = Instant::now();
-    let io = RunnerIo { witness: w.clone(), broker, log: log.clone(), marker: marker.clone() };
+    let io = RunnerIo {
+        witness: w.clone(),
+        broker,
+        log: log.clone(),
+        marker: marker.clone(),
+    };
     let summary = run(module, context, &cfg, io);
     let elapsed = t.elapsed();
     let requests = fake.finish();
     let w_writes = w.writes.lock().unwrap().clone();
-    Outcome { summary, marker: marker.take(), w: w.take(), w_writes, log: log.take(), requests, elapsed }
+    Outcome {
+        summary,
+        marker: marker.take(),
+        w: w.take(),
+        w_writes,
+        log: log.take(),
+        requests,
+        elapsed,
+    }
 }
 
 pub fn run_module(module: &[u8], cfg: RunnerConfig) -> Outcome {
@@ -247,7 +278,12 @@ impl Write for PanickingSink {
 
 /// Runs a module with the given W and log sinks against a broker that never answers, without
 /// waiting for the execution thread (which a test may leave stuck): (summary, marker, elapsed).
-pub fn run_with_sinks<W, L>(module: &[u8], cfg: RunnerConfig, witness: W, log: L) -> (BuilderSummary, Vec<u8>, Duration)
+pub fn run_with_sinks<W, L>(
+    module: &[u8],
+    cfg: RunnerConfig,
+    witness: W,
+    log: L,
+) -> (BuilderSummary, Vec<u8>, Duration)
 where
     W: Write + Send + 'static,
     L: Write + Send + 'static,
@@ -255,13 +291,26 @@ where
     let (broker, _fake) = FakeBroker::spawn(vec![]);
     let marker = SharedBuf::default();
     let t = Instant::now();
-    let summary = run(module, b"", &cfg, RunnerIo { witness, broker, log, marker: marker.clone() });
+    let summary = run(
+        module,
+        b"",
+        &cfg,
+        RunnerIo {
+            witness,
+            broker,
+            log,
+            marker: marker.clone(),
+        },
+    );
     (summary, marker.take(), t.elapsed())
 }
 
 /// The SDK workspace (`sdk/`).
 pub fn sdk_dir() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk").canonicalize().unwrap()
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../sdk")
+        .canonicalize()
+        .unwrap()
 }
 
 /// `tool` of the toolchain the SDK's `rust-toolchain.toml` pins (`rustup which`, run in the SDK without
@@ -286,11 +335,19 @@ fn sdk_tool(tool: &str) -> std::ffi::OsString {
 /// directory.
 pub fn build_sdk(packages: &[&str], target: &std::path::Path) -> std::path::PathBuf {
     let mut cmd = std::process::Command::new(sdk_tool("cargo"));
-    cmd.current_dir(sdk_dir()).args(["build", "--locked", "--release", "--target", "wasm32-unknown-unknown"]);
+    cmd.current_dir(sdk_dir()).args([
+        "build",
+        "--locked",
+        "--release",
+        "--target",
+        "wasm32-unknown-unknown",
+    ]);
     for p in packages {
         cmd.args(["-p", p]);
     }
-    cmd.arg("--target-dir").arg(target).env("RUSTC", sdk_tool("rustc"));
+    cmd.arg("--target-dir")
+        .arg(target)
+        .env("RUSTC", sdk_tool("rustc"));
     for var in [
         "RUSTUP_TOOLCHAIN",
         "RUSTC_WRAPPER",
@@ -305,6 +362,10 @@ pub fn build_sdk(packages: &[&str], target: &std::path::Path) -> std::path::Path
         cmd.env_remove(var);
     }
     let out = cmd.output().expect("cargo runs");
-    assert!(out.status.success(), "building {packages:?} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "building {packages:?} failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     target.join("wasm32-unknown-unknown/release")
 }

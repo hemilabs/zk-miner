@@ -114,8 +114,16 @@ mod tests {
         let ejh = B256::repeat_byte(0x99);
         let jf = B256::repeat_byte(0x11);
         assert_eq!(sample(ejh, jf), sample(ejh, jf));
-        assert_ne!(sample(ejh, jf), sample(B256::ZERO, jf), "expectedJournalHash is hashed");
-        assert_ne!(sample(ejh, jf), sample(ejh, B256::ZERO), "journalFields is hashed");
+        assert_ne!(
+            sample(ejh, jf),
+            sample(B256::ZERO, jf),
+            "expectedJournalHash is hashed"
+        );
+        assert_ne!(
+            sample(ejh, jf),
+            sample(ejh, B256::ZERO),
+            "journalFields is hashed"
+        );
     }
 
     #[test]

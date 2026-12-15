@@ -80,12 +80,19 @@ pub fn journal_prefix(job_id: B256, prover: Address) -> [u8; PREFIX_BYTES] {
 
 /// The prefix the guest input starts with: `Some` exactly when slot 0 of `journalFields` carries
 /// the journal-prefix marker. The one derivation every path uses.
-pub fn guest_input_prefix(journal_fields: B256, job_id: B256, prover: Address) -> Option<[u8; PREFIX_BYTES]> {
+pub fn guest_input_prefix(
+    journal_fields: B256,
+    job_id: B256,
+    prover: Address,
+) -> Option<[u8; PREFIX_BYTES]> {
     (marker(journal_fields) == Some(JOURNAL_PREFIX_MARKER)).then(|| journal_prefix(job_id, prover))
 }
 
 /// `sha256(prefix ‖ W)` and `|W|`, streaming `w` in pieces of at most [`STREAM_CHUNK_BYTES`].
-pub fn input_sha256(prefix: Option<&[u8; PREFIX_BYTES]>, mut w: impl Read) -> io::Result<(B256, u64)> {
+pub fn input_sha256(
+    prefix: Option<&[u8; PREFIX_BYTES]>,
+    mut w: impl Read,
+) -> io::Result<(B256, u64)> {
     let mut h = Sha256::new();
     if let Some(p) = prefix {
         h.update(p);
@@ -113,14 +120,21 @@ pub fn header_from_words(words: &[B256]) -> Vec<u8> {
 /// `journalFields` that pins a header of `header_len` bytes at the start of the statement:
 /// with the prefix marker, slot 0 = marker and slot 1 = (offset 0, length H); without it,
 /// slot 0 = (offset 0, length H).
-pub fn journal_fields_for_header(header_len: usize, with_prefix: bool) -> Result<B256, BindingError> {
+pub fn journal_fields_for_header(
+    header_len: usize,
+    with_prefix: bool,
+) -> Result<B256, BindingError> {
     if header_len == 0 {
         return Err(BindingError::EmptyHeader);
     }
     if !header_len.is_multiple_of(32) {
         return Err(BindingError::NotWords);
     }
-    let limit = if with_prefix { MAX_STATEMENT_BYTES_WITH_PREFIX } else { MAX_JOURNAL_BYTES };
+    let limit = if with_prefix {
+        MAX_STATEMENT_BYTES_WITH_PREFIX
+    } else {
+        MAX_JOURNAL_BYTES
+    };
     if header_len > limit || header_len > u16::MAX as usize {
         return Err(BindingError::TooLong);
     }
@@ -167,7 +181,11 @@ pub fn fields_slots(journal_fields: B256) -> Vec<FieldsSlot> {
         .filter_map(|(index, s)| {
             let offset = u16::from_be_bytes([s[0], s[1]]) as usize;
             let length = u16::from_be_bytes([s[2], s[3]]) as usize;
-            (length != 0).then_some(FieldsSlot { index, offset, length })
+            (length != 0).then_some(FieldsSlot {
+                index,
+                offset,
+                length,
+            })
         })
         .collect()
 }
@@ -186,7 +204,9 @@ pub fn pinned_by_mutation(statement: &[u8], journal_fields: B256) -> Option<Vec<
     // Only bytes inside some range can change the hash: everything else is free without hashing.
     let mut candidate = vec![false; statement.len()];
     for s in fields_slots(journal_fields) {
-        candidate[s.offset..s.end()].iter_mut().for_each(|c| *c = true);
+        candidate[s.offset..s.end()]
+            .iter_mut()
+            .for_each(|c| *c = true);
     }
     let mut work = statement.to_vec();
     let mut pinned = vec![false; statement.len()];
@@ -269,7 +289,10 @@ mod tests {
         assert_eq!(&p[44..], &[0xbb; 20]);
         let with = journal_fields_for_header(64, true).unwrap();
         let without = journal_fields_for_header(64, false).unwrap();
-        assert_eq!(guest_input_prefix(with, B256::repeat_byte(0xaa), Address::repeat_byte(0xbb)), Some(p));
+        assert_eq!(
+            guest_input_prefix(with, B256::repeat_byte(0xaa), Address::repeat_byte(0xbb)),
+            Some(p)
+        );
         assert_eq!(guest_input_prefix(without, B256::ZERO, Address::ZERO), None);
         let mut nonce = without;
         nonce.0[..4].copy_from_slice(&PROOF_NONCE_MARKER.to_be_bytes());
@@ -299,18 +322,37 @@ mod tests {
             assert_eq!(U256::from_be_bytes(w.0), U256::from(h) << 224);
         }
         assert!(journal_fields_for_header(32_768, false).is_ok());
-        assert_eq!(journal_fields_for_header(32_800, false), Err(BindingError::TooLong));
-        assert_eq!(journal_fields_for_header(0, true), Err(BindingError::EmptyHeader));
-        assert_eq!(journal_fields_for_header(33, true), Err(BindingError::NotWords));
+        assert_eq!(
+            journal_fields_for_header(32_800, false),
+            Err(BindingError::TooLong)
+        );
+        assert_eq!(
+            journal_fields_for_header(0, true),
+            Err(BindingError::EmptyHeader)
+        );
+        assert_eq!(
+            journal_fields_for_header(33, true),
+            Err(BindingError::NotWords)
+        );
         assert!(journal_fields_for_header(32_704, true).is_ok());
-        assert_eq!(journal_fields_for_header(32_736, true), Err(BindingError::TooLong));
+        assert_eq!(
+            journal_fields_for_header(32_736, true),
+            Err(BindingError::TooLong)
+        );
         // Router round trip: prefix ‖ header ‖ outputs hashes to keccak(header).
         let header = header_from_words(&[B256::repeat_byte(3), B256::repeat_byte(4)]);
         let fields = journal_fields_for_header(header.len(), true).unwrap();
         let mut statement = header.clone();
         statement.extend_from_slice(b"free outputs");
-        assert_eq!(fields_hash(&statement, clear_marker(fields)), expected_journal_hash(&header));
-        assert_eq!(fields_hash(&header[..63], clear_marker(fields)), B256::ZERO, "range past the end");
+        assert_eq!(
+            fields_hash(&statement, clear_marker(fields)),
+            expected_journal_hash(&header)
+        );
+        assert_eq!(
+            fields_hash(&header[..63], clear_marker(fields)),
+            B256::ZERO,
+            "range past the end"
+        );
     }
 
     #[test]
@@ -326,11 +368,13 @@ mod tests {
         );
         // A guest that commits each parameter as an address leaves 12 bytes of each free.
         let as_addresses = |p: &[B256]| {
-            p.iter().flat_map(|w| {
-                let mut out = [0u8; 32];
-                out[12..].copy_from_slice(&w.0[12..]);
-                out
-            }).collect::<Vec<u8>>()
+            p.iter()
+                .flat_map(|w| {
+                    let mut out = [0u8; 32];
+                    out[12..].copy_from_slice(&w.0[12..]);
+                    out
+                })
+                .collect::<Vec<u8>>()
         };
         assert_eq!(
             mutation_check(&params, fields64, as_addresses),
@@ -338,18 +382,42 @@ mod tests {
         );
         // A range past the statement fails rather than passing vacuously.
         let fields96 = journal_fields_for_header(96, true).unwrap();
-        assert_eq!(mutation_check(&params, fields96, header_from_words), Err(MutationFailure::RangePastEnd));
+        assert_eq!(
+            mutation_check(&params, fields96, header_from_words),
+            Err(MutationFailure::RangePastEnd)
+        );
     }
 
     #[test]
     fn slots_skip_the_marker_and_unused_entries() {
         let f = journal_fields_for_header(160, true).unwrap();
-        assert_eq!(fields_slots(f), vec![FieldsSlot { index: 1, offset: 0, length: 160 }]);
+        assert_eq!(
+            fields_slots(f),
+            vec![FieldsSlot {
+                index: 1,
+                offset: 0,
+                length: 160
+            }]
+        );
         let mut w = [0u8; 32];
         w[0..4].copy_from_slice(&((8u32 << 16) | 4).to_be_bytes());
         w[12..16].copy_from_slice(&((40u32 << 16) | 2).to_be_bytes());
         let s = fields_slots(B256::from(w));
-        assert_eq!(s, vec![FieldsSlot { index: 0, offset: 8, length: 4 }, FieldsSlot { index: 3, offset: 40, length: 2 }]);
+        assert_eq!(
+            s,
+            vec![
+                FieldsSlot {
+                    index: 0,
+                    offset: 8,
+                    length: 4
+                },
+                FieldsSlot {
+                    index: 3,
+                    offset: 40,
+                    length: 2
+                }
+            ]
+        );
         assert_eq!(s[1].end(), 42);
         assert!(fields_slots(B256::ZERO).is_empty());
     }

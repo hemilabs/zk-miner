@@ -16,6 +16,8 @@ pub fn binary(configured: Option<&Path>, name: &str) -> std::io::Result<PathBuf>
         return Ok(p.to_path_buf());
     }
     let exe = std::env::current_exe()?;
-    let dir = exe.parent().ok_or_else(|| std::io::Error::other("the executable has no directory"))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| std::io::Error::other("the executable has no directory"))?;
     Ok(dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
 }

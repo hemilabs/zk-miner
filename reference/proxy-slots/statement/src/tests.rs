@@ -60,17 +60,28 @@ fn rules_name_the_documented_slots() {
     let base = alloy_primitives::keccak256(preimage);
     let got = r.slots(&i, 2);
     assert_eq!(got[0], base.0);
-    assert_eq!(alloy_primitives::U256::from_be_bytes(got[1]), alloy_primitives::U256::from_be_bytes(base.0) + alloy_primitives::U256::from(1));
+    assert_eq!(
+        alloy_primitives::U256::from_be_bytes(got[1]),
+        alloy_primitives::U256::from_be_bytes(base.0) + alloy_primitives::U256::from(1)
+    );
     // Wrapping at 2^256, as Solidity's slot arithmetic does.
     assert_eq!(add_u64(&[0xff; 32], 2), word(1));
     assert_eq!(Rule::decode([3; 32]), Err(Error::BadRule));
     assert_eq!(Rule::decode([0; 32]), Err(Error::BadRule));
-    assert_eq!(Rule::new(RuleKind::Consecutive, &[1; 32]), Err(Error::BadRule));
+    assert_eq!(
+        Rule::new(RuleKind::Consecutive, &[1; 32]),
+        Err(Error::BadRule)
+    );
 }
 
 #[test]
 fn builder_params_and_binding_words() {
-    let s = Statement { block_hash: [1; 32], proxy: [2; 20], rule: Rule::new(RuleKind::Consecutive, &word(0)).unwrap(), k: 4 };
+    let s = Statement {
+        block_hash: [1; 32],
+        proxy: [2; 20],
+        rule: Rule::new(RuleKind::Consecutive, &word(0)).unwrap(),
+        k: 4,
+    };
     let p = s.builder_params(8453);
     assert_eq!(Statement::from_builder_params(&p), Ok((8453, s)));
     for bad in [&p[..159], &[p.as_slice(), &[0]].concat()[..]] {
@@ -78,11 +89,17 @@ fn builder_params_and_binding_words() {
     }
     let mut dirty = p;
     dirty[64] = 1; // the address word's padding
-    assert_eq!(Statement::from_builder_params(&dirty), Err(Error::BadParams));
+    assert_eq!(
+        Statement::from_builder_params(&dirty),
+        Err(Error::BadParams)
+    );
     let mut big_k = p;
     big_k[159] = 0xff;
     big_k[158] = 0x01; // k = 511
-    assert_eq!(Statement::from_builder_params(&big_k), Err(Error::BadParams));
+    assert_eq!(
+        Statement::from_builder_params(&big_k),
+        Err(Error::BadParams)
+    );
     // journalFields: the prefix marker, then (offset 0, length 160) in slot 1.
     let f = journal_fields();
     assert_eq!(&f[..8], &[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0xa0]);
@@ -95,7 +112,10 @@ fn builder_params_and_binding_words() {
 // Synthetic states.
 
 /// A trie of `(key, value)` with hashed keys, and the proofs for `targets` (already hashed).
-fn trie(entries: &BTreeMap<[u8; 32], Vec<u8>>, targets: &[[u8; 32]]) -> ([u8; 32], Vec<Vec<Vec<u8>>>) {
+fn trie(
+    entries: &BTreeMap<[u8; 32], Vec<u8>>,
+    targets: &[[u8; 32]],
+) -> ([u8; 32], Vec<Vec<Vec<u8>>>) {
     let retain: Vec<Nibbles> = targets.iter().map(|t| Nibbles::unpack(t)).collect();
     let mut hb = HashBuilder::default().with_proof_retainer(ProofRetainer::new(retain.clone()));
     for (k, v) in entries {
@@ -106,11 +126,19 @@ fn trie(entries: &BTreeMap<[u8; 32], Vec<u8>>, targets: &[[u8; 32]]) -> ([u8; 32
     let proofs = retain
         .iter()
         .map(|t| {
-            let all: Vec<Vec<u8>> = nodes.matching_nodes_sorted(t).into_iter().map(|(_, n)| n.to_vec()).collect();
+            let all: Vec<Vec<u8>> = nodes
+                .matching_nodes_sorted(t)
+                .into_iter()
+                .map(|(_, n)| n.to_vec())
+                .collect();
             if root == EMPTY_ROOT {
                 return Vec::new();
             }
-            all.into_iter().enumerate().filter(|(i, n)| *i == 0 || n.len() >= 32).map(|(_, n)| n).collect()
+            all.into_iter()
+                .enumerate()
+                .filter(|(i, n)| *i == 0 || n.len() >= 32)
+                .map(|(_, n)| n)
+                .collect()
         })
         .collect();
     (root, proofs)
@@ -124,9 +152,15 @@ struct World {
 }
 
 impl World {
-    fn storage_root(storage: &BTreeMap<[u8; 32], [u8; 32]>, slots: &[[u8; 32]]) -> ([u8; 32], Vec<Vec<Vec<u8>>>) {
-        let entries =
-            storage.iter().filter(|(_, v)| **v != [0; 32]).map(|(k, v)| (keccak256(k), encode_storage_value(v))).collect();
+    fn storage_root(
+        storage: &BTreeMap<[u8; 32], [u8; 32]>,
+        slots: &[[u8; 32]],
+    ) -> ([u8; 32], Vec<Vec<Vec<u8>>>) {
+        let entries = storage
+            .iter()
+            .filter(|(_, v)| **v != [0; 32])
+            .map(|(k, v)| (keccak256(k), encode_storage_value(v)))
+            .collect();
         let targets: Vec<[u8; 32]> = slots.iter().map(|s| keccak256(s)).collect();
         trie(&entries, &targets)
     }
@@ -134,7 +168,12 @@ impl World {
     /// The header and `W` for `statement`, with proofs for the slots `slots_of(I)` names.
     fn witness(&self, statement: &Statement) -> (Header, Witness<'static>) {
         let proxy = statement.proxy;
-        let impl_value = self.accounts.get(&proxy).and_then(|a| a.2.get(&EIP1967_IMPLEMENTATION_SLOT)).copied().unwrap_or([0; 32]);
+        let impl_value = self
+            .accounts
+            .get(&proxy)
+            .and_then(|a| a.2.get(&EIP1967_IMPLEMENTATION_SLOT))
+            .copied()
+            .unwrap_or([0; 32]);
         let implementation: [u8; 20] = impl_value[12..].try_into().unwrap();
         let mut slots = vec![EIP1967_IMPLEMENTATION_SLOT];
         slots.extend(statement.rule.slots(&implementation, statement.k));
@@ -146,13 +185,19 @@ impl World {
             if *addr == proxy {
                 storage_proofs = proofs;
             }
-            let a = Account { nonce: *nonce, balance: word(1000), storage_root: root, code_hash: *code_hash };
+            let a = Account {
+                nonce: *nonce,
+                balance: word(1000),
+                storage_root: root,
+                code_hash: *code_hash,
+            };
             leaves.insert(keccak256(addr), a.encode());
         }
         if !self.accounts.contains_key(&proxy) {
             storage_proofs = vec![Vec::new(); slots.len()];
         }
-        let (state_root, account_proofs) = trie(&leaves, &[keccak256(&proxy), keccak256(&implementation)]);
+        let (state_root, account_proofs) =
+            trie(&leaves, &[keccak256(&proxy), keccak256(&implementation)]);
         let header = Header {
             parent_hash: [1; 32],
             ommers_hash: hemiprove_eth_prelude::keccak::EMPTY_OMMERS_HASH,
@@ -176,17 +221,30 @@ impl World {
             parent_beacon_block_root: Some([2; 32]),
             requests_hash: Some([3; 32]),
         };
-        let kind = |present: bool| if present { ProofKind::Inclusion } else { ProofKind::Exclusion };
+        let kind = |present: bool| {
+            if present {
+                ProofKind::Inclusion
+            } else {
+                ProofKind::Exclusion
+            }
+        };
         let proxy_storage = self.accounts.get(&proxy).map(|a| &a.2);
         let storage = slots
             .iter()
             .zip(storage_proofs)
             .map(|(s, nodes)| TrieProof {
-                kind: kind(proxy_storage.and_then(|st| st.get(s)).is_some_and(|v| *v != [0; 32])),
+                kind: kind(
+                    proxy_storage
+                        .and_then(|st| st.get(s))
+                        .is_some_and(|v| *v != [0; 32]),
+                ),
                 nodes: nodes.into_iter().map(Cow::Owned).collect(),
             })
             .collect();
-        let s = Statement { block_hash: keccak256(&header.encode().unwrap()), ..*statement };
+        let s = Statement {
+            block_hash: keccak256(&header.encode().unwrap()),
+            ..*statement
+        };
         let w = Witness {
             header_words: s.header_words().to_vec(),
             headers: vec![Cow::Owned(header.encode().unwrap())],
@@ -194,14 +252,22 @@ impl World {
                 AccountProof {
                     proof: TrieProof {
                         kind: kind(self.accounts.contains_key(&proxy)),
-                        nodes: account_proofs[0].clone().into_iter().map(Cow::Owned).collect(),
+                        nodes: account_proofs[0]
+                            .clone()
+                            .into_iter()
+                            .map(Cow::Owned)
+                            .collect(),
                     },
                     storage,
                 },
                 AccountProof {
                     proof: TrieProof {
                         kind: kind(self.accounts.contains_key(&implementation)),
-                        nodes: account_proofs[1].clone().into_iter().map(Cow::Owned).collect(),
+                        nodes: account_proofs[1]
+                            .clone()
+                            .into_iter()
+                            .map(Cow::Owned)
+                            .collect(),
                     },
                     storage: vec![],
                 },
@@ -232,13 +298,21 @@ fn world(with_impl_account: bool) -> World {
         accounts.insert(IMPL, (1, keccak256(b"impl code"), BTreeMap::new()));
     }
     for i in 0..40u8 {
-        accounts.insert([0x40 + i; 20], (u64::from(i), KECCAK_EMPTY, BTreeMap::new()));
+        accounts.insert(
+            [0x40 + i; 20],
+            (u64::from(i), KECCAK_EMPTY, BTreeMap::new()),
+        );
     }
     World { accounts }
 }
 
 fn statement(rule: Rule, k: u64) -> Statement {
-    Statement { block_hash: [0; 32], proxy: PROXY, rule, k }
+    Statement {
+        block_hash: [0; 32],
+        proxy: PROXY,
+        rule,
+        k,
+    }
 }
 
 #[test]
@@ -253,16 +327,25 @@ fn consecutive_slots_including_unset_ones() {
     assert_eq!(j.outputs.implementation, IMPL);
     assert_eq!(j.outputs.code_hash, keccak256(b"impl code"));
     let values: Vec<[u8; 32]> = j.outputs.slots.iter().map(|(_, v)| *v).collect();
-    assert_eq!(values, vec![[0; 32], word(100), word(101), word(102), [0; 32]]);
+    assert_eq!(
+        values,
+        vec![[0; 32], word(100), word(101), word(102), [0; 32]]
+    );
     assert_eq!(journal.len(), journal_len(5));
     // The binding: the requester's header is the journal's pinned range.
-    assert_eq!(&journal[PREFIX_BYTES..PREFIX_BYTES + HEADER_BYTES], &j.statement.header());
+    assert_eq!(
+        &journal[PREFIX_BYTES..PREFIX_BYTES + HEADER_BYTES],
+        &j.statement.header()
+    );
 }
 
 #[test]
 fn mapping_by_implementation_follows_the_proven_implementation() {
     let w = world(true);
-    let s = statement(Rule::new(RuleKind::MappingByImplementation, &word(5)).unwrap(), 3);
+    let s = statement(
+        Rule::new(RuleKind::MappingByImplementation, &word(5)).unwrap(),
+        3,
+    );
     let (_, wit) = w.witness(&s);
     let j = decode_journal(&run(&input(&wit.encode().unwrap())).unwrap()).unwrap();
     let values: Vec<[u8; 32]> = j.outputs.slots.iter().map(|(_, v)| *v).collect();
@@ -298,26 +381,45 @@ fn wrong_layouts_and_inputs_fail() {
     // Six header words.
     let mut six = wit.clone();
     six.header_words.push([0; 32]);
-    assert_eq!(run(&input(&six.encode().unwrap())), Err(Error::HeaderLayout));
+    assert_eq!(
+        run(&input(&six.encode().unwrap())),
+        Err(Error::HeaderLayout)
+    );
     // An unknown rule.
     let mut bad_rule = wit.clone();
     bad_rule.header_words[3][0] = 9;
-    assert_eq!(run(&input(&bad_rule.encode().unwrap())), Err(Error::BadRule));
+    assert_eq!(
+        run(&input(&bad_rule.encode().unwrap())),
+        Err(Error::BadRule)
+    );
     // k over the cap.
     let mut big = wit.clone();
     big.header_words[4] = word(256);
-    assert!(matches!(run(&input(&big.encode().unwrap())), Err(Error::Witness(ReadError::BadWord { index: 4 }))));
+    assert!(matches!(
+        run(&input(&big.encode().unwrap())),
+        Err(Error::Witness(ReadError::BadWord { index: 4 }))
+    ));
     // No prefix.
-    assert_eq!(run(&wit.encode().unwrap()[..63]), Err(Error::Guard(GuardError::BadPrefix)));
+    assert_eq!(
+        run(&wit.encode().unwrap()[..63]),
+        Err(Error::Guard(GuardError::BadPrefix))
+    );
     // A storage proof left unread.
     let mut extra = wit.clone();
     let dup = extra.accounts[0].storage[1].clone();
     extra.accounts[0].storage.push(dup);
-    assert!(matches!(run(&input(&extra.encode().unwrap())), Err(Error::Witness(ReadError::Unconsumed(_)))));
+    assert!(matches!(
+        run(&input(&extra.encode().unwrap())),
+        Err(Error::Witness(ReadError::Unconsumed(_)))
+    ));
 }
 
 /// Runs every mutation and judges it; panics on an unsound one. Returns the verdict counts.
-fn attack(honest_w: &Witness<'_>, extra: Vec<Mutation>, bytes: ByteSelection) -> BTreeMap<String, usize> {
+fn attack(
+    honest_w: &Witness<'_>,
+    extra: Vec<Mutation>,
+    bytes: ByteSelection,
+) -> BTreeMap<String, usize> {
     let honest = run(&input(&honest_w.encode().unwrap())).unwrap();
     let pinned = PREFIX_BYTES + HEADER_BYTES;
     let mut counts = BTreeMap::new();
@@ -330,7 +432,11 @@ fn attack(honest_w: &Witness<'_>, extra: Vec<Mutation>, bytes: ByteSelection) ->
         };
         let out = run(&input(&mutated));
         let verdict = judge(&honest, out.as_deref().ok(), pinned);
-        assert_ne!(verdict, Verdict::Unsound, "{m:?} gave a different answer under the same header");
+        assert_ne!(
+            verdict,
+            Verdict::Unsound,
+            "{m:?} gave a different answer under the same header"
+        );
         *counts.entry(format!("{verdict:?}")).or_default() += 1;
     }
     counts
@@ -340,13 +446,24 @@ fn attack(honest_w: &Witness<'_>, extra: Vec<Mutation>, bytes: ByteSelection) ->
 fn mutations_of_synthetic_witnesses_never_change_the_answer() {
     for (rule, k, with_impl) in [
         (Rule::new(RuleKind::Consecutive, &word(9)).unwrap(), 5, true),
-        (Rule::new(RuleKind::MappingByImplementation, &word(5)).unwrap(), 3, true),
-        (Rule::new(RuleKind::Consecutive, &word(10)).unwrap(), 1, false),
+        (
+            Rule::new(RuleKind::MappingByImplementation, &word(5)).unwrap(),
+            3,
+            true,
+        ),
+        (
+            Rule::new(RuleKind::Consecutive, &word(10)).unwrap(),
+            1,
+            false,
+        ),
     ] {
         let (header, wit) = world(with_impl).witness(&statement(rule, k));
         let mut sibling = header.clone();
         sibling.extra_data = b"sibling".to_vec();
-        let extra = vec![Mutation::ReplaceHeader { header: 0, rlp: sibling.encode().unwrap() }];
+        let extra = vec![Mutation::ReplaceHeader {
+            header: 0,
+            rlp: sibling.encode().unwrap(),
+        }];
         let counts = attack(&wit, extra, ByteSelection::All);
         assert!(counts["Rejected"] > 1000, "{counts:?}");
     }
@@ -356,7 +473,10 @@ fn mutations_of_synthetic_witnesses_never_change_the_answer() {
 // Real chains: the fixtures of hemiprove-eth-prelude.
 
 fn fixture(name: &str) -> Value {
-    let path = format!("{}/../../eth-prelude/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"));
+    let path = format!(
+        "{}/../../eth-prelude/tests/fixtures/{name}.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
@@ -374,7 +494,10 @@ fn qty(v: &Value) -> u64 {
 
 fn qty256(v: &Value) -> [u8; 32] {
     let s = v.as_str().unwrap().strip_prefix("0x").unwrap();
-    hex::decode(format!("{s:0>64}")).unwrap().try_into().unwrap()
+    hex::decode(format!("{s:0>64}"))
+        .unwrap()
+        .try_into()
+        .unwrap()
 }
 
 fn header_from_json(b: &Value) -> Header {
@@ -405,7 +528,11 @@ fn header_from_json(b: &Value) -> Header {
 }
 
 fn nodes(v: &Value) -> Vec<Cow<'static, [u8]>> {
-    v.as_array().unwrap().iter().map(|n| Cow::Owned(hex(n))).collect()
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|n| Cow::Owned(hex(n)))
+        .collect()
 }
 
 /// The statement's witness for proxy `proofs[0]`, its implementation `proofs[1]`, rule
@@ -426,18 +553,37 @@ fn real_witness(f: &Value, k: u64) -> (Statement, Witness<'static>, Value) {
     let storage = wanted
         .iter()
         .map(|slot| {
-            let p = storage.iter().find(|p| qty256(&p["key"]) == *slot).expect("the fixture has the slot");
-            let kind = if qty256(&p["value"]) == [0; 32] { ProofKind::Exclusion } else { ProofKind::Inclusion };
-            TrieProof { kind, nodes: nodes(&p["proof"]) }
+            let p = storage
+                .iter()
+                .find(|p| qty256(&p["key"]) == *slot)
+                .expect("the fixture has the slot");
+            let kind = if qty256(&p["value"]) == [0; 32] {
+                ProofKind::Exclusion
+            } else {
+                ProofKind::Inclusion
+            };
+            TrieProof {
+                kind,
+                nodes: nodes(&p["proof"]),
+            }
         })
         .collect();
     let w = Witness {
         header_words: s.header_words().to_vec(),
         headers: vec![Cow::Owned(header_from_json(&f["block"]).encode().unwrap())],
         accounts: vec![
-            AccountProof { proof: TrieProof { kind: ProofKind::Inclusion, nodes: nodes(&proxy["proof"]["accountProof"]) }, storage },
             AccountProof {
-                proof: TrieProof { kind: ProofKind::Inclusion, nodes: nodes(&implementation["proof"]["accountProof"]) },
+                proof: TrieProof {
+                    kind: ProofKind::Inclusion,
+                    nodes: nodes(&proxy["proof"]["accountProof"]),
+                },
+                storage,
+            },
+            AccountProof {
+                proof: TrieProof {
+                    kind: ProofKind::Inclusion,
+                    nodes: nodes(&implementation["proof"]["accountProof"]),
+                },
                 storage: vec![],
             },
         ],
@@ -456,13 +602,29 @@ fn real_proxies_on_ethereum_base_and_hemi() {
         let j = decode_journal(&journal).unwrap();
         assert_eq!(j.statement, s);
         let impl_json = &f["proofs"][1];
-        assert_eq!(j.outputs.implementation.to_vec(), hex(&impl_json["address"]), "{name}");
-        assert_eq!(j.outputs.code_hash, h32(&impl_json["proof"]["codeHash"]), "{name}");
+        assert_eq!(
+            j.outputs.implementation.to_vec(),
+            hex(&impl_json["address"]),
+            "{name}"
+        );
+        assert_eq!(
+            j.outputs.code_hash,
+            h32(&impl_json["proof"]["codeHash"]),
+            "{name}"
+        );
         for (slot, value) in &j.outputs.slots {
-            let p = proxy_proof["storageProof"].as_array().unwrap().iter().find(|p| qty256(&p["key"]) == *slot).unwrap();
+            let p = proxy_proof["storageProof"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| qty256(&p["key"]) == *slot)
+                .unwrap();
             assert_eq!(*value, qty256(&p["value"]), "{name} slot {slot:?}");
         }
-        eprintln!("{name}: proxy {} → {} ({} slots)", proxy_proof["address"], impl_json["address"], k);
+        eprintln!(
+            "{name}: proxy {} → {} ({} slots)",
+            proxy_proof["address"], impl_json["address"], k
+        );
     }
 }
 
@@ -474,8 +636,14 @@ fn mutations_of_real_witnesses_never_change_the_answer() {
         // Swap in the real parent, and a header of another chain.
         let other = if name == "base" { "hemi" } else { "base" };
         let extra = vec![
-            Mutation::ReplaceHeader { header: 0, rlp: header_from_json(&f["parent"]).encode().unwrap() },
-            Mutation::ReplaceHeader { header: 0, rlp: header_from_json(&fixture(other)["block"]).encode().unwrap() },
+            Mutation::ReplaceHeader {
+                header: 0,
+                rlp: header_from_json(&f["parent"]).encode().unwrap(),
+            },
+            Mutation::ReplaceHeader {
+                header: 0,
+                rlp: header_from_json(&fixture(other)["block"]).encode().unwrap(),
+            },
         ];
         let counts = attack(&w, extra, ByteSelection::Sample(24));
         eprintln!("{name}: {counts:?}");

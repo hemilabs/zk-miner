@@ -19,7 +19,12 @@ pub struct DescriptorFields {
 
 /// Builds the context for a job: the envelope's sources, declared limits and params, plus the
 /// chain, router and descriptor fields.
-pub fn build_context(hemi_chain_id: u64, router: Address, d: &DescriptorFields, job: &WitnessJobV1) -> BuilderContextV1 {
+pub fn build_context(
+    hemi_chain_id: u64,
+    router: Address,
+    d: &DescriptorFields,
+    job: &WitnessJobV1,
+) -> BuilderContextV1 {
     BuilderContextV1 {
         hemiChainId: hemi_chain_id,
         router,

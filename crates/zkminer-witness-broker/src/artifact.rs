@@ -52,7 +52,9 @@ use std::sync::{Arc, Mutex};
 use alloy_primitives::{Address, B256};
 use sha2::{Digest, Sha256};
 use zkminer_witness::ipc::{ArtifactFailure, ArtifactSource};
-use zkminer_witness::manifest::{chunk_body, parse_manifest, AssembleError, Assembler, ManifestError, MAX_CHUNK_BODY};
+use zkminer_witness::manifest::{
+    chunk_body, parse_manifest, AssembleError, Assembler, ManifestError, MAX_CHUNK_BODY,
+};
 
 use crate::cache::{ArtifactKey, Lru, ManifestKey, ManifestPairKey, PendingKey};
 use crate::config::{BrokerConfig, TimeoutConfig};
@@ -181,7 +183,11 @@ fn batch_cap(k: u64, remaining: u64) -> u64 {
 fn key_of(mkey: ManifestKey, expected: Option<B256>, invalid: Invalid) -> Option<PendingKey> {
     match invalid {
         Invalid::IdMismatch => expected.map(|builder_id| {
-            PendingKey::Pair(ManifestPairKey { chain_id: mkey.chain_id, manifest: mkey.manifest, builder_id })
+            PendingKey::Pair(ManifestPairKey {
+                chain_id: mkey.chain_id,
+                manifest: mkey.manifest,
+                builder_id,
+            })
         }),
         _ => Some(PendingKey::Manifest(mkey)),
     }
@@ -222,29 +228,59 @@ impl ArtifactReader {
     }
 
     /// Serves one `FetchArtifact` within `artifact_fetch_secs` (then `Endpoint`).
-    pub async fn fetch(&self, req: &ArtifactRequest, charge: ChargeFn) -> Result<FetchedArtifact, ArtifactFailure> {
+    pub async fn fetch(
+        &self,
+        req: &ArtifactRequest,
+        charge: ChargeFn,
+    ) -> Result<FetchedArtifact, ArtifactFailure> {
         let fut = async {
             match req.source {
-                ArtifactSource::HemiCode { chain_id, manifest } => self.hemi_code(req, chain_id, manifest, charge).await,
-                ArtifactSource::Mirror { builder_type, builder_id } => self.mirror_read(req, builder_type, builder_id).await,
+                ArtifactSource::HemiCode { chain_id, manifest } => {
+                    self.hemi_code(req, chain_id, manifest, charge).await
+                }
+                ArtifactSource::Mirror {
+                    builder_type,
+                    builder_id,
+                } => self.mirror_read(req, builder_type, builder_id).await,
             }
         };
-        tokio::time::timeout(self.timeouts.artifact_fetch(), fut).await.unwrap_or(Err(ArtifactFailure::Endpoint))
+        tokio::time::timeout(self.timeouts.artifact_fetch(), fut)
+            .await
+            .unwrap_or(Err(ArtifactFailure::Endpoint))
     }
 
     /// A cached artifact: a duplicate of the cached sealed memfd (shared offset; see the module doc).
     fn cached(&self, builder_type: u8, sha256: B256) -> Option<FetchedArtifact> {
         let (file, len) = {
             let mut c = lock(&self.cache);
-            c.get(&ArtifactKey { builder_type, sha256 }).map(|a| (a.file.clone(), a.len))
+            c.get(&ArtifactKey {
+                builder_type,
+                sha256,
+            })
+            .map(|a| (a.file.clone(), a.len))
         }?;
         let dup = file.try_clone().ok()?;
-        Some(FetchedArtifact { file: dup, len, sha256, cached: true })
+        Some(FetchedArtifact {
+            file: dup,
+            len,
+            sha256,
+            cached: true,
+        })
     }
 
     fn insert(&self, builder_type: u8, sha256: B256, file: &File, len: u64) {
         let Ok(dup) = file.try_clone() else { return };
-        lock(&self.cache).insert(ArtifactKey { builder_type, sha256 }, CachedArtifact { file: Arc::new(dup), len }, len);
+        lock(&self.cache).insert(
+            ArtifactKey {
+                builder_type,
+                sha256,
+            },
+            CachedArtifact {
+                file: Arc::new(dup),
+                len,
+            },
+            len,
+        );
     }
 
     /// Remembers a failure read at or below the safe head (final for every job and caller).
@@ -267,7 +303,9 @@ impl ArtifactReader {
         manifest: Address,
         mut charge: ChargeFn,
     ) -> Result<FetchedArtifact, ArtifactFailure> {
-        let Some(ep) = &self.endpoint else { return Err(ArtifactFailure::NotConfigured) };
+        let Some(ep) = &self.endpoint else {
+            return Err(ArtifactFailure::NotConfigured);
+        };
         if chain_id != self.chain_id {
             return Err(ArtifactFailure::NotConfigured);
         }
@@ -281,17 +319,29 @@ impl ArtifactReader {
             return Err(*f);
         }
         if let Some(exp) = req.expected_sha256 {
-            if lock(&self.bad_pairs).contains(&ManifestPairKey { chain_id, manifest, builder_id: exp }) {
+            if lock(&self.bad_pairs).contains(&ManifestPairKey {
+                chain_id,
+                manifest,
+                builder_id: exp,
+            }) {
                 return Err(ArtifactFailure::IdMismatch);
             }
         }
         let max = req.max_bytes.min(self.max_builder_bytes);
         let wait = WaitFlag::default();
-        let rpc = RpcClient { ep, held: req.held_lock, ids: &self.ids, wait: &wait };
+        let rpc = RpcClient {
+            ep,
+            held: req.held_lock,
+            ids: &self.ids,
+            wait: &wait,
+        };
         let mut charged: Option<(u64, u32)> = None;
         let mut last = String::new();
         for _attempt in 0..2 {
-            match self.read_once(&rpc, req, mkey, max, &mut charge, &mut charged).await {
+            match self
+                .read_once(&rpc, req, mkey, max, &mut charge, &mut charged)
+                .await
+            {
                 Ok(a) => return Ok(a),
                 Err(Step::Fail(f)) => return Err(f),
                 Err(Step::Retry(e)) => {
@@ -323,7 +373,11 @@ impl ArtifactReader {
         let mut p = lock(&self.pending);
         p.remove(&PendingKey::Manifest(mkey));
         if let Some(builder_id) = expected {
-            p.remove(&PendingKey::Pair(ManifestPairKey { chain_id: mkey.chain_id, manifest: mkey.manifest, builder_id }));
+            p.remove(&PendingKey::Pair(ManifestPairKey {
+                chain_id: mkey.chain_id,
+                manifest: mkey.manifest,
+                builder_id,
+            }));
         }
     }
 
@@ -339,10 +393,16 @@ impl ArtifactReader {
         let safe = safe?;
         let mut keys = vec![PendingKey::Manifest(mkey)];
         if let Some(builder_id) = expected {
-            keys.push(PendingKey::Pair(ManifestPairKey { chain_id: mkey.chain_id, manifest: mkey.manifest, builder_id }));
+            keys.push(PendingKey::Pair(ManifestPairKey {
+                chain_id: mkey.chain_id,
+                manifest: mkey.manifest,
+                builder_id,
+            }));
         }
         for key in keys {
-            let Some(p) = lock(&self.pending).get(&key).copied() else { continue };
+            let Some(p) = lock(&self.pending).get(&key).copied() else {
+                continue;
+            };
             if safe.number < p.block.number {
                 continue;
             }
@@ -374,7 +434,10 @@ impl ArtifactReader {
         charged: &mut Option<(u64, u32)>,
     ) -> Result<FetchedArtifact, Step> {
         let safe = self.safe_head(rpc).await?;
-        if let Some(f) = self.settle_pending(rpc, mkey, req.expected_sha256, safe).await {
+        if let Some(f) = self
+            .settle_pending(rpc, mkey, req.expected_sha256, safe)
+            .await
+        {
             return Err(Step::Fail(f));
         }
         if let Some(s) = safe {
@@ -395,15 +458,28 @@ impl ArtifactReader {
                 Read::Fail(f) => return Err(Step::Fail(f)),
             }
         }
-        let latest = rpc.tag_block("latest").await?.ok_or_else(|| Step::Retry("no latest block".into()))?;
-        match self.read_at(rpc, req, mkey, max, latest, charge, charged).await {
+        let latest = rpc
+            .tag_block("latest")
+            .await?
+            .ok_or_else(|| Step::Retry("no latest block".into()))?;
+        match self
+            .read_at(rpc, req, mkey, max, latest, charge, charged)
+            .await
+        {
             Read::Done(a) => {
                 self.forget_pending(mkey, req.expected_sha256);
                 Ok(a)
             }
             Read::Invalid(i) => {
                 if let Some(k) = key_of(mkey, req.expected_sha256, i) {
-                    lock(&self.pending).insert(k, Pending { invalid: i, block: latest }, 0);
+                    lock(&self.pending).insert(
+                        k,
+                        Pending {
+                            invalid: i,
+                            block: latest,
+                        },
+                        0,
+                    );
                 }
                 Err(Step::Fail(i.failure(false)))
             }
@@ -428,7 +504,9 @@ impl ArtifactReader {
         let code = match rpc.get_code(mkey.manifest, at.hash).await {
             Ok(c) => c,
             // Longer than any manifest can be.
-            Err(RpcError::CodeTooLarge | RpcError::Endpoint(EndpointError::TooLarge)) => return Read::Invalid(Invalid::Manifest),
+            Err(RpcError::CodeTooLarge | RpcError::Endpoint(EndpointError::TooLarge)) => {
+                return Read::Invalid(Invalid::Manifest)
+            }
             Err(e @ RpcError::Rpc(_)) => return Read::Unavailable(e.to_string()),
             Err(e) => return Read::Retry(e.to_string()),
         };
@@ -458,10 +536,16 @@ impl ArtifactReader {
         }
         // The memfd's `length` plus one batch's raw body in flight; batches shrink to fit the lane.
         let per_chunk = batch_cap(1, MAX_CHUNK_BODY as u64) - BATCH_SLACK;
-        let room = self.bytes.largest(req.held_lock).saturating_sub(m.length + BATCH_SLACK);
+        let room = self
+            .bytes
+            .largest(req.held_lock)
+            .saturating_sub(m.length + BATCH_SLACK);
         let k = ((room / per_chunk) as usize).clamp(1, MAX_CODE_BATCH);
         let largest_batch = batch_cap(k as u64, m.length);
-        let _bytes = rpc.wait.during(self.bytes.acquire(req.held_lock, m.length + largest_batch)).await;
+        let _bytes = rpc
+            .wait
+            .during(self.bytes.acquire(req.held_lock, m.length + largest_batch))
+            .await;
         let file = match memfd(MEMFD_NAME) {
             Ok(f) => f,
             Err(e) => return Read::Retry(format!("memfd: {e}")),
@@ -480,13 +564,18 @@ impl ArtifactReader {
             let codes = match rpc.get_codes(batch, at.hash, cap).await {
                 Ok(c) => c,
                 // More bytes than the manifest's length leaves for this batch.
-                Err(RpcError::CodeTooLarge | RpcError::Endpoint(EndpointError::TooLarge)) => return Read::Invalid(Invalid::Chunk),
+                Err(RpcError::CodeTooLarge | RpcError::Endpoint(EndpointError::TooLarge)) => {
+                    return Read::Invalid(Invalid::Chunk)
+                }
                 // A batch the endpoint refuses (an HTTP 4xx other than a timeout or a rate limit:
                 // free plans answer 400 to a batch of more than a few requests): the same chunks
                 // again in halves, down to single reads; the size that worked is kept for later
                 // reads.
                 Err(RpcError::Endpoint(EndpointError::Status(status)))
-                    if (400..500).contains(&status) && status != 408 && status != 429 && size > 1 =>
+                    if (400..500).contains(&status)
+                        && status != 408
+                        && status != 429
+                        && size > 1 =>
                 {
                     let refused = batch.len();
                     size = (refused / 2).max(1);
@@ -511,7 +600,9 @@ impl ArtifactReader {
             };
             next = end;
             for code in &codes {
-                let Ok(body) = chunk_body(code) else { return Read::Invalid(Invalid::Chunk) };
+                let Ok(body) = chunk_body(code) else {
+                    return Read::Invalid(Invalid::Chunk);
+                };
                 match asm.push(body) {
                     Ok(()) => assembled += body.len() as u64,
                     Err(AssembleError::Io(k)) => return Read::Retry(format!("memfd write: {k:?}")),
@@ -530,19 +621,34 @@ impl ArtifactReader {
         }
         self.insert(req.builder_type, sha256, &file, m.length);
         tracing::info!(endpoint = %rpc.ep.alias(), length = m.length, chunks = n, block = at.number, "hemi-code artifact read");
-        Read::Done(FetchedArtifact { file, len: m.length, sha256, cached: false })
+        Read::Done(FetchedArtifact {
+            file,
+            len: m.length,
+            sha256,
+            cached: false,
+        })
     }
 
     /// The operator artifact mirror: `GET …/{type}/{id}`, checked against the expected sha256.
-    async fn mirror_read(&self, req: &ArtifactRequest, builder_type: u8, builder_id: B256) -> Result<FetchedArtifact, ArtifactFailure> {
-        let Some(mirror) = &self.mirror else { return Err(ArtifactFailure::NotConfigured) };
+    async fn mirror_read(
+        &self,
+        req: &ArtifactRequest,
+        builder_type: u8,
+        builder_id: B256,
+    ) -> Result<FetchedArtifact, ArtifactFailure> {
+        let Some(mirror) = &self.mirror else {
+            return Err(ArtifactFailure::NotConfigured);
+        };
         if let Some(exp) = req.expected_sha256 {
             if let Some(hit) = self.cached(builder_type, exp) {
                 return Ok(hit);
             }
         }
         let max = req.max_bytes.min(self.max_builder_bytes);
-        let url = mirror.spec.url_with(&[("type", &builder_type.to_string()), ("id", &hex::encode(builder_id))]);
+        let url = mirror.spec.url_with(&[
+            ("type", &builder_type.to_string()),
+            ("id", &hex::encode(builder_id)),
+        ]);
         let wait = WaitFlag::default();
         let permit = wait.during(self.bytes.acquire(req.held_lock, max)).await;
         let cap = max.min(permit_bytes(&permit));
@@ -557,11 +663,16 @@ impl ArtifactReader {
                 ArtifactFailure::Endpoint
             }
         };
-        let mut body = mirror.get(&url, req.held_lock, cap, &wait).await.map_err(failed)?;
+        let mut body = mirror
+            .get(&url, req.held_lock, cap, &wait)
+            .await
+            .map_err(failed)?;
         let mut buf = Vec::new();
         while body.next_into(&mut buf).await.map_err(failed)? {
             hasher.update(&buf);
-            (&file).write_all(&buf).map_err(|_| ArtifactFailure::Endpoint)?;
+            (&file)
+                .write_all(&buf)
+                .map_err(|_| ArtifactFailure::Endpoint)?;
             buf.clear();
         }
         let len = body.total();
@@ -574,9 +685,16 @@ impl ArtifactReader {
             return Err(ArtifactFailure::MirrorMismatch);
         }
         let mut file = file;
-        seal(&file).and_then(|_| file.rewind()).map_err(|_| ArtifactFailure::Endpoint)?;
+        seal(&file)
+            .and_then(|_| file.rewind())
+            .map_err(|_| ArtifactFailure::Endpoint)?;
         self.insert(builder_type, sha256, &file, len);
-        Ok(FetchedArtifact { file, len, sha256, cached: false })
+        Ok(FetchedArtifact {
+            file,
+            len,
+            sha256,
+            cached: false,
+        })
     }
 }
 
@@ -589,7 +707,10 @@ mod tests {
         // 256 chunks of a manifest declaring 256 bytes: about twice that plus envelopes, not 12.6 MB.
         assert_eq!(batch_cap(256, 256), 256 * 128 + 512 + BATCH_SLACK);
         // A full batch of full chunks.
-        assert_eq!(batch_cap(256, u64::MAX), 256 * 128 + 2 * 256 * MAX_CHUNK_BODY as u64 + BATCH_SLACK);
+        assert_eq!(
+            batch_cap(256, u64::MAX),
+            256 * 128 + 2 * 256 * MAX_CHUNK_BODY as u64 + BATCH_SLACK
+        );
         assert!(batch_cap(256, u64::MAX) > 12_000_000);
     }
 }

@@ -22,13 +22,25 @@ fn main() {
     if let Err(e) = restrict_self(&Profile::BuilderRunner) {
         // SAFETY: fds 2 and 4 were placed by the miner; ManuallyDrop leaves them open for exit.
         let (mut log, mut summary) = unsafe {
-            (ManuallyDrop::new(File::from_raw_fd(abi::fd::LOG)), ManuallyDrop::new(File::from_raw_fd(abi::fd::SUMMARY)))
+            (
+                ManuallyDrop::new(File::from_raw_fd(abi::fd::LOG)),
+                ManuallyDrop::new(File::from_raw_fd(abi::fd::SUMMARY)),
+            )
         };
         let _ = writeln!(log, "[runner] sandbox: {e}");
-        let _ = summary.write_all(&BuilderSummary { exit_code: exit::INTERNAL, ..Default::default() }.encode());
+        let _ = summary.write_all(
+            &BuilderSummary {
+                exit_code: exit::INTERNAL,
+                ..Default::default()
+            }
+            .encode(),
+        );
         std::process::exit(exit::INTERNAL);
     }
-    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     // SAFETY: the miner placed fds 2–7 and nothing else in this process owns them.
     let fds = unsafe { RunnerFds::from_standard_fds() };
     std::process::exit(main_with_fds(&args, fds, process_start));
@@ -52,7 +64,9 @@ fn main() {
     // Its threads, those running and those to come, closed to every other process of the user: a
     // GPU worker at Low, or another job's sandboxed process (each has an AppContainer of its own)
     // (`zkminer_prover_protocol::threads`). Without that, no runner.
-    if zkminer_prover_protocol::threads::keep_threads_locked(std::time::Duration::from_secs(1)).is_err() {
+    if zkminer_prover_protocol::threads::keep_threads_locked(std::time::Duration::from_secs(1))
+        .is_err()
+    {
         std::process::exit(exit::INTERNAL);
     }
     // Every object it creates from now on (the loader's own threads included) closed to the GPU
@@ -60,18 +74,31 @@ fn main() {
     if zkminer_prover_protocol::logon::narrow_default_dacl().is_err() {
         std::process::exit(exit::INTERNAL);
     }
-    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     let Some((handles, rest)) = split_handles(&args) else {
         // No channels to report on: the exit status is the only signal.
         std::process::exit(exit::INTERNAL);
     };
     // SAFETY: the miner passed these six handles to this process for this purpose only.
     let fds = unsafe { RunnerFds::from_handles(handles) };
-    let unsandboxed_ok = std::env::var_os("ZKMINER_RUNNER_UNSANDBOXED_TESTS").is_some_and(|v| v == "1");
+    let unsandboxed_ok =
+        std::env::var_os("ZKMINER_RUNNER_UNSANDBOXED_TESTS").is_some_and(|v| v == "1");
     if !zkminer_witness_winsandbox::in_app_container() && !unsandboxed_ok {
         let RunnerFds { summary, log, .. } = fds;
-        let _ = writeln!(File::from(log), "[runner] sandbox: not in an AppContainer; refusing to run a builder");
-        let _ = File::from(summary).write_all(&BuilderSummary { exit_code: exit::INTERNAL, ..Default::default() }.encode());
+        let _ = writeln!(
+            File::from(log),
+            "[runner] sandbox: not in an AppContainer; refusing to run a builder"
+        );
+        let _ = File::from(summary).write_all(
+            &BuilderSummary {
+                exit_code: exit::INTERNAL,
+                ..Default::default()
+            }
+            .encode(),
+        );
         std::process::exit(exit::INTERNAL);
     }
     std::process::exit(main_with_fds(rest, fds, process_start));

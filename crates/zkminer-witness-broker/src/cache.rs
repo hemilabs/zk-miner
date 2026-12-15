@@ -82,7 +82,14 @@ struct Entry<V> {
 
 impl<K: Hash + Eq + Clone, V> Lru<K, V> {
     pub fn new(max_bytes: u64, max_entries: usize) -> Self {
-        Self { map: HashMap::new(), order: BTreeMap::new(), tick: 0, bytes: 0, max_bytes, max_entries }
+        Self {
+            map: HashMap::new(),
+            order: BTreeMap::new(),
+            tick: 0,
+            bytes: 0,
+            max_bytes,
+            max_entries,
+        }
     }
 
     /// The value, marked most recently used.
@@ -108,7 +115,9 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
             return false;
         }
         while self.bytes + size > self.max_bytes || self.map.len() >= self.max_entries {
-            let Some((_, oldest)) = self.order.pop_first() else { break };
+            let Some((_, oldest)) = self.order.pop_first() else {
+                break;
+            };
             if let Some(e) = self.map.remove(&oldest) {
                 self.bytes -= e.size;
             }
@@ -170,7 +179,10 @@ mod tests {
         assert_eq!(c.bytes(), 3 * (100 + ENTRY_OVERHEAD));
         assert!(c.insert(9, 9, 150), "evicts two to fit");
         assert!(!c.contains(&0) && !c.contains(&1) && c.contains(&2) && c.contains(&9));
-        assert!(!c.insert(10, 10, 4 * 100 + 4 * ENTRY_OVERHEAD), "larger than the cap: not stored");
+        assert!(
+            !c.insert(10, 10, 4 * 100 + 4 * ENTRY_OVERHEAD),
+            "larger than the cap: not stored"
+        );
         assert!(!c.contains(&10));
         // Replacing an entry re-charges it.
         assert!(c.insert(2, 22, 1));
@@ -184,11 +196,26 @@ mod tests {
     fn namespaces_are_distinct_types() {
         let mut rpc: Lru<RpcKey, Vec<u8>> = Lru::new(1 << 20, 10);
         let alice = Address::repeat_byte(1);
-        let k = RpcKey { caller: alice, chain_id: 1, call: b"x".to_vec() };
+        let k = RpcKey {
+            caller: alice,
+            chain_id: 1,
+            call: b"x".to_vec(),
+        };
         rpc.insert(k.clone(), b"1".to_vec(), 1);
-        assert!(!rpc.contains(&RpcKey { caller: alice, chain_id: 2, call: b"x".to_vec() }), "keyed by chain");
         assert!(
-            !rpc.contains(&RpcKey { caller: Address::repeat_byte(2), chain_id: 1, call: b"x".to_vec() }),
+            !rpc.contains(&RpcKey {
+                caller: alice,
+                chain_id: 2,
+                call: b"x".to_vec()
+            }),
+            "keyed by chain"
+        );
+        assert!(
+            !rpc.contains(&RpcKey {
+                caller: Address::repeat_byte(2),
+                chain_id: 1,
+                call: b"x".to_vec()
+            }),
             "keyed by requester"
         );
         assert_eq!(rpc.get(&k), Some(&b"1".to_vec()));

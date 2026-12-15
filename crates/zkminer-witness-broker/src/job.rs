@@ -23,18 +23,18 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(windows)]
+use crate::winpipe::{OwnedReadHalf, OwnedWriteHalf};
 use alloy_primitives::{Address, B256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(unix)]
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-#[cfg(windows)]
-use crate::winpipe::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use zkminer_witness::envelope::MethodSet;
 use zkminer_witness::ipc::{
-    decode_fetch, fetch_frame_max, ControlErrorCode, ControlResponse, FetchStatus, FrameError, JobBudget,
-    FRAME_HEADER_BYTES, KIND_FETCH, KIND_FETCH_RESULT, MAX_FRAMES_AFTER_EXHAUSTION,
+    decode_fetch, fetch_frame_max, ControlErrorCode, ControlResponse, FetchStatus, FrameError,
+    JobBudget, FRAME_HEADER_BYTES, KIND_FETCH, KIND_FETCH_RESULT, MAX_FRAMES_AFTER_EXHAUSTION,
 };
 
 use crate::broker::Broker;
@@ -128,16 +128,36 @@ pub(crate) struct Outcome {
 impl Outcome {
     pub fn status(status: FetchStatus) -> Self {
         debug_assert!(status != FetchStatus::Failed, "status 2 needs a Failure");
-        Self { status, body: Body::Empty, failure: None, _permit: None }
+        Self {
+            status,
+            body: Body::Empty,
+            failure: None,
+            _permit: None,
+        }
     }
     pub fn failed(f: Failure) -> Self {
-        Self { status: FetchStatus::Failed, body: Body::Empty, failure: Some(f), _permit: None }
+        Self {
+            status: FetchStatus::Failed,
+            body: Body::Empty,
+            failure: Some(f),
+            _permit: None,
+        }
     }
     pub fn bytes(b: Vec<u8>, permit: LanePermit) -> Self {
-        Self { status: FetchStatus::Ok, body: Body::Bytes(b), failure: None, _permit: Some(permit) }
+        Self {
+            status: FetchStatus::Ok,
+            body: Body::Bytes(b),
+            failure: None,
+            _permit: Some(permit),
+        }
     }
     pub fn spool(f: SpoolFile, permit: LanePermit) -> Self {
-        Self { status: FetchStatus::Ok, body: Body::Spool(f), failure: None, _permit: Some(permit) }
+        Self {
+            status: FetchStatus::Ok,
+            body: Body::Spool(f),
+            failure: None,
+            _permit: Some(permit),
+        }
     }
 }
 
@@ -175,7 +195,9 @@ impl Job {
     }
 
     pub fn bytes_left(&self) -> u64 {
-        self.budget.max_fetch_bytes.saturating_sub(self.acct().fetch_bytes)
+        self.budget
+            .max_fetch_bytes
+            .saturating_sub(self.acct().fetch_bytes)
     }
 
     /// Whether a builder-visible budget is spent (every further fetch is status 3).
@@ -225,19 +247,29 @@ pub(crate) fn register(
     #[cfg(unix)]
     use std::os::fd::AsFd;
     #[cfg(unix)]
-    if !crate::fdpass::is_unix_stream(sock.as_fd()) || crate::fdpass::set_nonblocking(&sock).is_err() {
-        return ControlResponse::Error { code: ControlErrorCode::Malformed };
+    if !crate::fdpass::is_unix_stream(sock.as_fd())
+        || crate::fdpass::set_nonblocking(&sock).is_err()
+    {
+        return ControlResponse::Error {
+            code: ControlErrorCode::Malformed,
+        };
     }
     // A pipe end from `crate::winpipe::pair` (the runner holds the other).
     #[cfg(windows)]
     if !crate::fdpass::is_pipe(std::os::windows::io::AsHandle::as_handle(&sock)) {
-        return ControlResponse::Error { code: ControlErrorCode::Malformed };
+        return ControlResponse::Error {
+            code: ControlErrorCode::Malformed,
+        };
     }
     let mut provisioned = Vec::with_capacity(sources.len());
     for (class, config) in sources {
         match b.provision(*class, config) {
             Some(s) => provisioned.push(s),
-            None => return ControlResponse::Error { code: ControlErrorCode::NotProvisioned },
+            None => {
+                return ControlResponse::Error {
+                    code: ControlErrorCode::NotProvisioned,
+                }
+            }
         }
     }
     #[cfg(unix)]
@@ -246,7 +278,11 @@ pub(crate) fn register(
     let stream = crate::winpipe::Pipe::from_handle(sock);
     let stream = match stream {
         Ok(s) => s,
-        Err(_) => return ControlResponse::Error { code: ControlErrorCode::Internal },
+        Err(_) => {
+            return ControlResponse::Error {
+                code: ControlErrorCode::Internal,
+            }
+        }
     };
     let (cancel, cancel_rx) = watch::channel(false);
     let job = Arc::new(Job {
@@ -265,7 +301,9 @@ pub(crate) fn register(
     {
         let mut jobs = b.jobs.lock().unwrap_or_else(|p| p.into_inner());
         if jobs.contains_key(&job_key) {
-            return ControlResponse::Error { code: ControlErrorCode::DuplicateJob };
+            return ControlResponse::Error {
+                code: ControlErrorCode::DuplicateJob,
+            };
         }
         jobs.insert(job_key, job.clone());
     }
@@ -280,8 +318,15 @@ pub(crate) fn register(
 /// `in_flight_operator_wait` whether that fetch was then in an operator-side wait or had met an
 /// operator-side failure.
 pub(crate) async fn end(b: &Arc<Broker>, job_key: B256) -> ControlResponse {
-    let Some(job) = b.jobs.lock().unwrap_or_else(|p| p.into_inner()).remove(&job_key) else {
-        return ControlResponse::Error { code: ControlErrorCode::UnknownJob };
+    let Some(job) = b
+        .jobs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&job_key)
+    else {
+        return ControlResponse::Error {
+            code: ControlErrorCode::UnknownJob,
+        };
     };
     let in_flight = job.in_flight.load(Ordering::SeqCst);
     let operator_wait = in_flight && job.operator_side_now();
@@ -289,7 +334,10 @@ pub(crate) async fn end(b: &Arc<Broker>, job_key: B256) -> ControlResponse {
     let handle = job.task.lock().unwrap_or_else(|p| p.into_inner()).take();
     if let Some(h) = handle {
         let abort = h.abort_handle();
-        if tokio::time::timeout(std::time::Duration::from_secs(5), h).await.is_err() {
+        if tokio::time::timeout(std::time::Duration::from_secs(5), h)
+            .await
+            .is_err()
+        {
             abort.abort();
         }
     }
@@ -322,7 +370,13 @@ pub(crate) async fn end(b: &Arc<Broker>, job_key: B256) -> ControlResponse {
 
 /// Cancels every job (the control channel closed).
 pub(crate) fn cancel_all(b: &Broker) {
-    let jobs: Vec<_> = b.jobs.lock().unwrap_or_else(|p| p.into_inner()).drain().map(|(_, j)| j).collect();
+    let jobs: Vec<_> = b
+        .jobs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .drain()
+        .map(|(_, j)| j)
+        .collect();
     for j in jobs {
         j.cancel.send_replace(true);
     }
@@ -435,7 +489,11 @@ async fn run(b: Arc<Broker>, job: Arc<Job>, sock: Sock, mut cancel: watch::Recei
                 // Refused before allocating; the stream cannot be resynchronized.
                 job.acct().denied += 1;
                 job.charge_refused();
-                let _ = tokio::time::timeout(partial, write_result(&mut wr, &Outcome::status(FetchStatus::Denied))).await;
+                let _ = tokio::time::timeout(
+                    partial,
+                    write_result(&mut wr, &Outcome::status(FetchStatus::Denied)),
+                )
+                .await;
                 return;
             }
             Err(e) => {
@@ -454,7 +512,12 @@ async fn run(b: Arc<Broker>, job: Arc<Job>, sock: Sock, mut cancel: watch::Recei
                 tracing::info!(job = %job.tag(), "builder keeps fetching past its spent budget; closing its socket");
                 return;
             }
-            match tokio::time::timeout(partial, write_result(&mut wr, &Outcome::status(FetchStatus::Exhausted))).await {
+            match tokio::time::timeout(
+                partial,
+                write_result(&mut wr, &Outcome::status(FetchStatus::Exhausted)),
+            )
+            .await
+            {
                 Ok(Ok(())) => continue,
                 _ => return,
             }
@@ -533,9 +596,15 @@ async fn serve_fetch(b: &Arc<Broker>, job: &Arc<Job>, payload: &[u8]) -> Outcome
             JobSource::Blob { max_bytes } => crate::blob::serve(b, job, *max_bytes, request).await,
         }
     };
-    tokio::time::timeout(b.cfg.timeouts.fetch(), fut).await.unwrap_or_else(|_| {
-        let operator = job.operator_side_now();
-        tracing::warn!(job = %job.tag(), cap, operator, "fetch timed out");
-        Outcome::failed(if operator { Failure::Operator } else { Failure::Own })
-    })
+    tokio::time::timeout(b.cfg.timeouts.fetch(), fut)
+        .await
+        .unwrap_or_else(|_| {
+            let operator = job.operator_side_now();
+            tracing::warn!(job = %job.tag(), cap, operator, "fetch timed out");
+            Outcome::failed(if operator {
+                Failure::Operator
+            } else {
+                Failure::Own
+            })
+        })
 }

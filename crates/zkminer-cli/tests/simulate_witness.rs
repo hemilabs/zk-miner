@@ -46,16 +46,26 @@ fn skip(test: &str, reason: &str) -> bool {
 /// Whether this test can run here: a delegated cgroup and anvil.
 fn unavailable(test: &str) -> bool {
     if zkminer_witness_sandbox_available().is_err() {
-        return skip(test, "no delegated cgroup (run under systemd-run --user --scope -p Delegate=yes)");
+        return skip(
+            test,
+            "no delegated cgroup (run under systemd-run --user --scope -p Delegate=yes)",
+        );
     }
-    if Command::new("anvil").arg("--version").stdout(Stdio::null()).status().is_err() {
+    if Command::new("anvil")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .status()
+        .is_err()
+    {
         return skip(test, "anvil is not on PATH");
     }
     false
 }
 
 fn zkminer_witness_sandbox_available() -> Result<(), ()> {
-    zkminer_witness_sandbox::delegated_root().map(|_| ()).map_err(|_| ())
+    zkminer_witness_sandbox::delegated_root()
+        .map(|_| ())
+        .map_err(|_| ())
 }
 
 /// One test at a time (they share the delegated cgroup).
@@ -65,11 +75,17 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn target_debug() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_zkminer")).parent().unwrap().to_path_buf()
+    PathBuf::from(env!("CARGO_BIN_EXE_zkminer"))
+        .parent()
+        .unwrap()
+        .to_path_buf()
 }
 
 fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
 }
 
 fn cargo_build(args: &[&str]) {
@@ -82,15 +98,34 @@ fn cargo_build(args: &[&str]) {
         .arg(target_debug().parent().unwrap())
         .output()
         .expect("cargo runs");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// The binaries `zkminer` finds next to itself, and the fibonacci guest with its image id.
 fn setup() -> &'static (Vec<u8>, B256) {
     static S: OnceLock<(Vec<u8>, B256)> = OnceLock::new();
     S.get_or_init(|| {
-        cargo_build(&["-p", "zkminer-witness-builder", "-p", "zkminer-witness-broker", "-p", "zkminer-witness-sandbox", "--bins"]);
-        cargo_build(&["-p", "zkminer-prove-risc0", "--features", "cpu", "--bin", "zkminer-prove-risc0-cpu"]);
+        cargo_build(&[
+            "-p",
+            "zkminer-witness-builder",
+            "-p",
+            "zkminer-witness-broker",
+            "-p",
+            "zkminer-witness-sandbox",
+            "--bins",
+        ]);
+        cargo_build(&[
+            "-p",
+            "zkminer-prove-risc0",
+            "--features",
+            "cpu",
+            "--bin",
+            "zkminer-prove-risc0-cpu",
+        ]);
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let path = dir.path().join("fib.elf");
         let out = Command::new(target_debug().join("zkminer-prove-risc0-cpu"))
@@ -99,13 +134,21 @@ fn setup() -> &'static (Vec<u8>, B256) {
             .output()
             .unwrap();
         assert!(out.status.success());
-        let id: B256 = String::from_utf8(out.stdout).unwrap().trim().parse().unwrap();
+        let id: B256 = String::from_utf8(out.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         (std::fs::read(&path).unwrap(), id)
     })
 }
 
 fn sdk_tool(tool: &str) -> std::ffi::OsString {
-    let out = Command::new("rustup").args(["which", tool]).current_dir(workspace_root().join("sdk")).env_remove("RUSTUP_TOOLCHAIN").output();
+    let out = Command::new("rustup")
+        .args(["which", tool])
+        .current_dir(workspace_root().join("sdk"))
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .output();
     match out {
         Ok(o) if o.status.success() => String::from_utf8(o.stdout).unwrap().trim().into(),
         _ => tool.into(),
@@ -119,14 +162,33 @@ fn params_echo() -> &'static [u8] {
         let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sdk-target-simulate-witness");
         let mut cmd = Command::new(sdk_tool("cargo"));
         cmd.current_dir(workspace_root().join("sdk"))
-            .args(["build", "--locked", "--release", "--target", "wasm32-unknown-unknown", "-p", "params-echo", "--target-dir"])
+            .args([
+                "build",
+                "--locked",
+                "--release",
+                "--target",
+                "wasm32-unknown-unknown",
+                "-p",
+                "params-echo",
+                "--target-dir",
+            ])
             .arg(&target)
             .env("RUSTC", sdk_tool("rustc"));
-        for v in ["RUSTUP_TOOLCHAIN", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_TARGET_DIR"] {
+        for v in [
+            "RUSTUP_TOOLCHAIN",
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_BUILD_RUSTFLAGS",
+            "CARGO_TARGET_DIR",
+        ] {
             cmd.env_remove(v);
         }
         let out = cmd.output().expect("the SDK's cargo runs");
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         std::fs::read(target.join("wasm32-unknown-unknown/release/params_echo.wasm")).unwrap()
     })
 }
@@ -149,7 +211,11 @@ impl Anvil {
     }
 
     fn start() -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         let child = Command::new("anvil")
             .args(["--port", &port.to_string(), "--block-time", "1", "--silent"])
             .stdout(Stdio::null())
@@ -167,9 +233,19 @@ impl Anvil {
     }
 
     fn try_rpc(&self, method: &str, params: Value) -> Option<Value> {
-        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+        let body =
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
         let out = Command::new("curl")
-            .args(["-s", "-m", "10", "-H", "content-type: application/json", "-d", &body, &self.url()])
+            .args([
+                "-s",
+                "-m",
+                "10",
+                "-H",
+                "content-type: application/json",
+                "-d",
+                &body,
+                &self.url(),
+            ])
             .output()
             .ok()?;
         serde_json::from_slice(&out.stdout).ok()
@@ -182,7 +258,10 @@ impl Anvil {
     }
 
     fn deploy(&self, creation_hex: &str) -> Address {
-        let tx = self.rpc("eth_sendTransaction", json!([{"from": DEV, "data": format!("0x{creation_hex}")}]));
+        let tx = self.rpc(
+            "eth_sendTransaction",
+            json!([{"from": DEV, "data": format!("0x{creation_hex}")}]),
+        );
         for _ in 0..100 {
             let r = self.rpc("eth_getTransactionReceipt", json!([tx]));
             if !r.is_null() {
@@ -268,7 +347,10 @@ impl Env {
 
     fn zkminer(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_zkminer"));
-        c.arg("-c").arg(self.path("config.toml")).args(args).env("HOME", self.dir.path());
+        c.arg("-c")
+            .arg(self.path("config.toml"))
+            .args(args)
+            .env("HOME", self.dir.path());
         c
     }
 
@@ -322,7 +404,11 @@ impl Env {
             .arg(&out_path)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         out_path
     }
 
@@ -344,7 +430,10 @@ impl Env {
             .args(args)
             .output()
             .unwrap();
-        let v = std::fs::read(&report).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        let v = std::fs::read(&report)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Value::Null);
         (out, v)
     }
 }
@@ -358,7 +447,10 @@ fn fib(n: u32) -> u64 {
 }
 
 fn full_binding(n: u32) -> String {
-    format!("prefix = false\nfull_statement = \"0x{}\"", alloy::hex::encode(fib(n).to_le_bytes()))
+    format!(
+        "prefix = false\nfull_statement = \"0x{}\"",
+        alloy::hex::encode(fib(n).to_le_bytes())
+    )
 }
 
 #[test]
@@ -386,10 +478,17 @@ fn a_descriptor_job_runs_the_miners_pipeline_and_survives_the_attacks() {
             "67108864",
         ],
     );
-    assert!(out.status.success(), "{}\n{r:#}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}\n{r:#}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(r["kind"], "witness");
     assert_eq!(r["outcome"], "simulated");
-    assert_eq!(r["journal"]["hex"], format!("0x{}", alloy::hex::encode(fib(10).to_le_bytes())));
+    assert_eq!(
+        r["journal"]["hex"],
+        format!("0x{}", alloy::hex::encode(fib(10).to_le_bytes()))
+    );
     assert_eq!(r["perPo2"].as_array().unwrap().len(), 2);
     assert_eq!(r["builder"]["artifactOrigin"], "local");
     assert!(r["builder"]["fuelUsed"].as_u64().unwrap() > 0);
@@ -398,12 +497,31 @@ fn a_descriptor_job_runs_the_miners_pipeline_and_survives_the_attacks() {
     assert_eq!(r["binding"]["ok"], true);
     assert!(r["fulfil"]["estimatedDaBytes"].as_u64().unwrap() > 0);
     assert_eq!(r["fulfil"]["withinCap"], true);
-    let not_checked: Vec<&str> = r["notChecked"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    let not_checked: Vec<&str> = r["notChecked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
     assert!(not_checked.len() >= 8, "{not_checked:?}");
-    assert!(not_checked.iter().any(|n| n.contains("--builder replaced")), "{not_checked:?}");
-    assert!(not_checked.iter().any(|n| n.contains("--elf replaced")), "{not_checked:?}");
-    assert!(not_checked.iter().any(|n| n.contains("DA backlog")), "{not_checked:?}");
-    assert!(!not_checked.iter().any(|n| n.contains("guest cycles against")), "--max-guest-cycles was given");
+    assert!(
+        not_checked.iter().any(|n| n.contains("--builder replaced")),
+        "{not_checked:?}"
+    );
+    assert!(
+        not_checked.iter().any(|n| n.contains("--elf replaced")),
+        "{not_checked:?}"
+    );
+    assert!(
+        not_checked.iter().any(|n| n.contains("DA backlog")),
+        "{not_checked:?}"
+    );
+    assert!(
+        !not_checked
+            .iter()
+            .any(|n| n.contains("guest cycles against")),
+        "--max-guest-cycles was given"
+    );
     assert_eq!(r["cycles"]["hostMaxSource"], "--max-guest-cycles");
     // The attacks: every mutation rejected, refused by the binding or harmless; no host input
     // changes the journal; both providers agree.
@@ -413,12 +531,29 @@ fn a_descriptor_job_runs_the_miners_pipeline_and_survives_the_attacks() {
     assert_eq!(a["bindingCoverage"]["wholeJournal"], true);
     assert_eq!(a["counts"]["soundnessFailures"], 0);
     assert!(a["counts"]["total"].as_u64().unwrap() >= 8);
-    assert!(a["counts"]["bindingRejects"].as_u64().unwrap() >= 1, "a changed n changes fib(n)");
-    assert!(a["counts"]["rejectedInGuest"].as_u64().unwrap() >= 1, "a truncated W fails in the guest");
-    assert!(a["counts"]["identicalJournal"].as_u64().unwrap() >= 1, "trailing bytes are never read");
-    assert!(a["notes"][0].as_str().unwrap().contains("trailing bytes"), "{:#}", a["notes"]);
+    assert!(
+        a["counts"]["bindingRejects"].as_u64().unwrap() >= 1,
+        "a changed n changes fib(n)"
+    );
+    assert!(
+        a["counts"]["rejectedInGuest"].as_u64().unwrap() >= 1,
+        "a truncated W fails in the guest"
+    );
+    assert!(
+        a["counts"]["identicalJournal"].as_u64().unwrap() >= 1,
+        "trailing bytes are never read"
+    );
+    assert!(
+        a["notes"][0].as_str().unwrap().contains("trailing bytes"),
+        "{:#}",
+        a["notes"]
+    );
     assert_eq!(a["hostInputs"].as_array().unwrap().len(), 3);
-    assert!(a["hostInputs"].as_array().unwrap().iter().all(|h| h["dependent"] == false && h["ran"] == true));
+    assert!(a["hostInputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|h| h["dependent"] == false && h["ran"] == true));
     assert_eq!(a["differential"]["journalSame"], true);
     assert_eq!(a["differential"]["runs"][1]["alias"], "anvil-b");
 }
@@ -490,7 +625,13 @@ fn a_none_bound_job_fails_the_attack_and_names_the_mutation() {
     }
     let env = Env::new();
     let prover = "0x00000000000000000000000000000000000000b0";
-    let d = env.descriptor("none", 10, "prefix = false\nnone = true", &[], &format!("assigned_prover = \"{prover}\""));
+    let d = env.descriptor(
+        "none",
+        10,
+        "prefix = false\nnone = true",
+        &[],
+        &format!("assigned_prover = \"{prover}\""),
+    );
     let wasm = env.path("echo.wasm");
     let (out, r) = env.simulate(
         &d,
@@ -517,11 +658,22 @@ fn a_none_bound_job_fails_the_attack_and_names_the_mutation() {
     assert_eq!(a["verdict"], "fail");
     // NONE binds nothing: the coverage fails first, and the flips show it.
     assert_eq!(a["bindingCoverage"]["ok"], false);
-    let failures: Vec<&str> = a["soundnessFailures"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
+    let failures: Vec<&str> = a["soundnessFailures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
     assert!(failures[0].starts_with("binding: NONE"), "{failures:?}");
-    let mutations: Vec<&&str> = failures.iter().filter(|f| f.starts_with("mutation ")).collect();
+    let mutations: Vec<&&str> = failures
+        .iter()
+        .filter(|f| f.starts_with("mutation "))
+        .collect();
     assert!(!mutations.is_empty());
-    assert!(mutations.iter().all(|f| f.starts_with("mutation flip@")), "{failures:?}");
+    assert!(
+        mutations.iter().all(|f| f.starts_with("mutation flip@")),
+        "{failures:?}"
+    );
     assert!(String::from_utf8_lossy(&out.stderr).contains("verdict is fail"));
 }
 
@@ -706,18 +858,37 @@ fn a_fulfil_over_the_configured_da_cap_is_skipped() {
     env.witness_config("fulfil_da_cap_bytes = 200");
     let d = env.descriptor("full", 10, &full_binding(10), &[], "");
     let wasm = env.path("echo.wasm");
-    let (out, r) = env.simulate(&d, &["--builder", wasm.to_str().unwrap(), "--po2", "20", "--adversarial"]);
-    assert!(!out.status.success(), "a miner on this configuration skips it");
+    let (out, r) = env.simulate(
+        &d,
+        &[
+            "--builder",
+            wasm.to_str().unwrap(),
+            "--po2",
+            "20",
+            "--adversarial",
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "a miner on this configuration skips it"
+    );
     assert_eq!(r["outcome"], "skipped");
     assert_eq!(r["verdict"]["reason"], "FulfilDaTooLarge");
     assert_eq!(r["verdict"]["step"], "claim_gate");
     assert_eq!(r["fulfil"]["capBytes"], 200);
     assert_eq!(r["fulfil"]["withinCap"], false);
     assert!(r["journal"]["hex"].is_string(), "the simulation itself ran");
-    assert!(r["adversarial"].is_null(), "a job the miner skips is not attacked");
+    assert!(
+        r["adversarial"].is_null(),
+        "a job the miner skips is not attacked"
+    );
     // Without --max-guest-cycles or [witness] max_guest_cycles, the card-derived maximum is unchecked.
     assert_eq!(r["cycles"]["hostMaxSource"], "unset");
-    assert!(r["notChecked"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("guest cycles against")));
+    assert!(r["notChecked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n.as_str().unwrap().contains("guest cycles against")));
 }
 
 #[test]
@@ -728,7 +899,9 @@ fn a_published_builder_is_fetched_by_the_miners_hemi_code_reader() {
     }
     let env = Env::new();
     // The router and staking the publisher's key checks read, and a GasPriceOracle.
-    let staking = env.anvil.deploy(&test_contracts::join(test_contracts::MOCK_STAKING));
+    let staking = env
+        .anvil
+        .deploy(&test_contracts::join(test_contracts::MOCK_STAKING));
     let router = env.anvil.deploy(&format!(
         "{}{}",
         test_contracts::join(test_contracts::MOCK_ROUTER),
@@ -736,11 +909,23 @@ fn a_published_builder_is_fetched_by_the_miners_hemi_code_reader() {
     ));
     env.anvil.rpc(
         "anvil_setCode",
-        json!(["0x420000000000000000000000000000000000000F", format!("0x{}", test_contracts::join(test_contracts::MOCK_GAS_PRICE_ORACLE_RUNTIME))]),
+        json!([
+            "0x420000000000000000000000000000000000000F",
+            format!(
+                "0x{}",
+                test_contracts::join(test_contracts::MOCK_GAS_PRICE_ORACLE_RUNTIME)
+            )
+        ]),
     );
     let key: B256 = PUBLISHER_KEY.parse().unwrap();
-    alloy::signers::local::PrivateKeySigner::encrypt_keystore(env.dir.path(), &mut rand::thread_rng(), key, "pw", Some("publisher"))
-        .unwrap();
+    alloy::signers::local::PrivateKeySigner::encrypt_keystore(
+        env.dir.path(),
+        &mut rand::thread_rng(),
+        key,
+        "pw",
+        Some("publisher"),
+    )
+    .unwrap();
     std::fs::write(env.path("echo.wasm"), params_echo()).unwrap();
 
     // `zkminer artifact publish`, its password on fd 3.
@@ -755,10 +940,26 @@ fn a_published_builder_is_fetched_by_the_miners_hemi_code_reader() {
     let mut publish = env.zkminer(&["artifact", "publish"]);
     publish
         .arg(env.path("echo.wasm"))
-        .args(["--kind", "builder", "--rpc-url", &env.anvil.url(), "--chain-id", &ANVIL_CHAIN.to_string()])
+        .args([
+            "--kind",
+            "builder",
+            "--rpc-url",
+            &env.anvil.url(),
+            "--chain-id",
+            &ANVIL_CHAIN.to_string(),
+        ])
         .arg("--keystore")
         .arg(env.path("publisher"))
-        .args(["--password-fd", "3", "--router", &format!("{router:#x}"), "--from-block", "0", "--yes", "--json"]);
+        .args([
+            "--password-fd",
+            "3",
+            "--router",
+            &format!("{router:#x}"),
+            "--from-block",
+            "0",
+            "--yes",
+            "--json",
+        ]);
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         publish.pre_exec(move || {
@@ -775,20 +976,54 @@ fn a_published_builder_is_fetched_by_the_miners_hemi_code_reader() {
     let out = publish.output().unwrap();
     // SAFETY: the parent's copy of the read end.
     unsafe { libc::close(read_end) };
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let published: Value = serde_json::from_slice(&out.stdout).unwrap();
     let locator = published["locator"].as_str().unwrap().to_string();
     assert!(locator.starts_with("hemi-code://31337/0x"), "{locator}");
-    assert_eq!(published["builderId"].as_str().unwrap().parse::<B256>().unwrap(), B256::from(sha256(params_echo())));
+    assert_eq!(
+        published["builderId"]
+            .as_str()
+            .unwrap()
+            .parse::<B256>()
+            .unwrap(),
+        B256::from(sha256(params_echo()))
+    );
 
     // The miner's reader (the sandboxed broker's `hemi-code` fetch) serves what was published.
-    let d = env.descriptor("published", 12, &full_binding(12), std::slice::from_ref(&locator), "");
+    let d = env.descriptor(
+        "published",
+        12,
+        &full_binding(12),
+        std::slice::from_ref(&locator),
+        "",
+    );
     let (out, r) = env.simulate(&d, &["--po2", "20"]);
-    assert!(out.status.success(), "{}\n{r:#}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}\n{r:#}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let origin = r["builder"]["artifactOrigin"].as_str().unwrap();
-    assert_eq!(origin, format!("hemi-code:{}", published["manifest"]["address"].as_str().unwrap().parse::<Address>().unwrap()));
+    assert_eq!(
+        origin,
+        format!(
+            "hemi-code:{}",
+            published["manifest"]["address"]
+                .as_str()
+                .unwrap()
+                .parse::<Address>()
+                .unwrap()
+        )
+    );
     assert_eq!(r["builder"]["artifactCharges"][0][0], params_echo().len());
-    assert_eq!(r["journal"]["hex"], format!("0x{}", alloy::hex::encode(fib(12).to_le_bytes())));
+    assert_eq!(
+        r["journal"]["hex"],
+        format!("0x{}", alloy::hex::encode(fib(12).to_le_bytes()))
+    );
 }
 
 /// `zkminer artifact publish --kind elf` takes a real risc0 guest, the worker's fibonacci program
@@ -803,7 +1038,11 @@ fn an_elf_publish_takes_a_risc0_program_binary() {
     std::fs::write(dir.path().join("fib.bin"), elf).unwrap();
     std::fs::write(dir.path().join("echo.wasm"), params_echo()).unwrap();
     // A closed port: the run ends at its first request, after the input check.
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     std::fs::write(
         dir.path().join("config.toml"),
         format!(
@@ -818,7 +1057,15 @@ fn an_elf_publish_takes_a_risc0_program_binary() {
     .unwrap();
     let publish = |file: &str| {
         Command::new(env!("CARGO_BIN_EXE_zkminer"))
-            .args(["-c", "config.toml", "artifact", "publish", file, "--kind", "elf"])
+            .args([
+                "-c",
+                "config.toml",
+                "artifact",
+                "publish",
+                file,
+                "--kind",
+                "elf",
+            ])
             .args(["--rpc-url", &format!("http://127.0.0.1:{port}")])
             .args([
                 "--chain-id",

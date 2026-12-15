@@ -79,7 +79,12 @@ impl<'a> Mutation<'a> {
         description: impl Into<String>,
         make: impl Fn() -> Option<Vec<u8>> + Send + Sync + 'a,
     ) -> Self {
-        Mutation { id: id.into(), kind: kind.into(), description: description.into(), make: Box::new(make) }
+        Mutation {
+            id: id.into(),
+            kind: kind.into(),
+            description: description.into(),
+            make: Box::new(make),
+        }
     }
 
     /// A mutation whose bytes are already made (a test, a small fixed change).
@@ -101,7 +106,10 @@ impl<'a> Mutation<'a> {
 
 impl std::fmt::Debug for Mutation<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Mutation").field("id", &self.id).field("kind", &self.kind).finish_non_exhaustive()
+        f.debug_struct("Mutation")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
     }
 }
 
@@ -179,8 +187,8 @@ pub async fn fetch_through_job(
     #[cfg(unix)]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use zkminer_witness::ipc::{
-        decode_fetch_result, encode_fetch, fetch_result_frame_max, FetchStatus, FRAME_HEADER_BYTES, KIND_FETCH,
-        KIND_FETCH_RESULT,
+        decode_fetch_result, encode_fetch, fetch_result_frame_max, FetchStatus, FRAME_HEADER_BYTES,
+        KIND_FETCH, KIND_FETCH_RESULT,
     };
     const MAX_RESPONSE: u32 = 4 << 20;
     const PER_CALL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -190,10 +198,17 @@ pub async fn fetch_through_job(
         return out;
     }
     let job_key = alloy_primitives::keccak256(
-        [b"zkminer/adversarial/fetch".as_slice(), &std::process::id().to_be_bytes(), &N.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_be_bytes()]
-            .concat(),
+        [
+            b"zkminer/adversarial/fetch".as_slice(),
+            &std::process::id().to_be_bytes(),
+            &N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .to_be_bytes(),
+        ]
+        .concat(),
     );
-    let Ok((ours, broker_end)) = zkminer_witness_broker::client::job_socketpair() else { return out };
+    let Ok((ours, broker_end)) = zkminer_witness_broker::client::job_socketpair() else {
+        return out;
+    };
     let reg = zkminer_witness_broker::client::JobRegistration {
         job_key,
         caller,
@@ -207,11 +222,17 @@ pub async fn fetch_through_job(
         held_lock: false,
     };
     let within = PER_CALL.min(deadline.saturating_duration_since(Instant::now()));
-    if !matches!(tokio::time::timeout(within, broker.register_job(reg, broker_end)).await, Ok(Ok(_))) {
+    if !matches!(
+        tokio::time::timeout(within, broker.register_job(reg, broker_end)).await,
+        Ok(Ok(_))
+    ) {
         return out;
     }
     #[cfg(unix)]
-    let sock = ours.set_nonblocking(true).ok().and_then(|()| tokio::net::UnixStream::from_std(ours).ok());
+    let sock = ours
+        .set_nonblocking(true)
+        .ok()
+        .and_then(|()| tokio::net::UnixStream::from_std(ours).ok());
     // Windows: the job channel is a duplex pipe.
     #[cfg(windows)]
     let sock = zkminer_witness_broker::winpipe::Pipe::from_handle(ours).ok();
@@ -287,7 +308,9 @@ impl SchemeRegistry {
     /// The journal header's length a registered scheme reads from `w` (the start of `W` is
     /// enough), with that scheme's id.
     pub fn header_bytes(&self, w: &[u8]) -> Option<(u64, usize)> {
-        self.by_id.iter().find_map(|(id, m)| m.header_bytes(w).map(|h| (*id, h)))
+        self.by_id
+            .iter()
+            .find_map(|(id, m)| m.header_bytes(w).map(|h| (*id, h)))
     }
 }
 
@@ -346,7 +369,12 @@ const MAX_FRAMED_ITEMS: usize = 1 << 16;
 
 /// Splits `w` into length-prefixed items of a fixed prefix width, `pad` aligning each body, or
 /// `None` unless they tile `w` exactly with at least two items.
-fn split_prefixed(w: &[u8], width: usize, big_endian: bool, pad: usize) -> Option<Vec<std::ops::Range<usize>>> {
+fn split_prefixed(
+    w: &[u8],
+    width: usize,
+    big_endian: bool,
+    pad: usize,
+) -> Option<Vec<std::ops::Range<usize>>> {
     let mut at = 0usize;
     let mut items = Vec::new();
     while at < w.len() {
@@ -442,7 +470,12 @@ fn rlp_list_header(len: usize) -> Vec<u8> {
 /// Every framing `w` parses as exactly.
 pub fn framings(w: &[u8]) -> Vec<Framing> {
     let mut out = Vec::new();
-    for (name, width, be, pad) in [("u32le", 4, false, 1), ("u32be", 4, true, 1), ("u64le", 8, false, 1), ("u32le-pad4", 4, false, 4)] {
+    for (name, width, be, pad) in [
+        ("u32le", 4, false, 1),
+        ("u32be", 4, true, 1),
+        ("u64le", 8, false, 1),
+        ("u32le-pad4", 4, false, 4),
+    ] {
         if let Some(items) = split_prefixed(w, width, be, pad) {
             // A padded framing that tiles identically to the unpadded one adds nothing.
             if !out.iter().any(|f: &Framing| f.items == items) {
@@ -451,7 +484,10 @@ pub fn framings(w: &[u8]) -> Vec<Framing> {
         }
     }
     if let Some((_, items)) = split_rlp_list(w) {
-        out.push(Framing { name: "rlp-list", items });
+        out.push(Framing {
+            name: "rlp-list",
+            items,
+        });
     }
     out
 }
@@ -523,9 +559,11 @@ fn item_mutations<'a>(w: &'a [u8], f: Arc<Framing>) -> Vec<Mutation<'a>> {
         }
         seen.push(op);
         let (id, kind, desc) = match op {
-            ItemOp::Drop(i) => {
-                (format!("{}:drop#{i}", f.name), "item-drop", format!("drop item {i} of {n} ({} framing)", f.name))
-            }
+            ItemOp::Drop(i) => (
+                format!("{}:drop#{i}", f.name),
+                "item-drop",
+                format!("drop item {i} of {n} ({} framing)", f.name),
+            ),
             ItemOp::Duplicate(i) => (
                 format!("{}:duplicate#{i}", f.name),
                 "item-duplicate",
@@ -538,7 +576,9 @@ fn item_mutations<'a>(w: &'a [u8], f: Arc<Framing>) -> Vec<Mutation<'a>> {
             ),
         };
         let f = f.clone();
-        out.push(Mutation::new(id, kind, desc, move || Some(reframe(w, &f, &op.order(f.items.len())))));
+        out.push(Mutation::new(id, kind, desc, move || {
+            Some(reframe(w, &f, &op.order(f.items.len())))
+        }));
     }
     out
 }
@@ -580,7 +620,12 @@ pub fn generic_mutations(w: &[u8], seed: u64, flips: usize) -> Vec<Mutation<'_>>
             ));
         }
     }
-    let mut cuts = vec![0, w.len() / 2, w.len().saturating_sub(32), w.len().saturating_sub(1)];
+    let mut cuts = vec![
+        0,
+        w.len() / 2,
+        w.len().saturating_sub(32),
+        w.len().saturating_sub(1),
+    ];
     cuts.sort_unstable();
     cuts.dedup();
     for c in cuts {
@@ -593,7 +638,11 @@ pub fn generic_mutations(w: &[u8], seed: u64, flips: usize) -> Vec<Mutation<'_>>
             ));
         }
     }
-    for (id, tail) in [("append:00", vec![0u8]), ("append:ff", vec![0xff]), ("append:32x00", vec![0u8; 32])] {
+    for (id, tail) in [
+        ("append:00", vec![0u8]),
+        ("append:ff", vec![0xff]),
+        ("append:32x00", vec![0u8; 32]),
+    ] {
         let desc = format!("{} trailing byte(s) appended", tail.len());
         out.push(Mutation::new(id, "append", desc, move || {
             let mut m = w.to_vec();
@@ -622,7 +671,10 @@ pub enum MutationOutcome {
     BindingRejects { journal_sha256: B256 },
     /// The journal changed and still satisfies the binding: the prover chose the statement. A
     /// soundness failure of the guest (or of the binding).
-    SoundnessFailure { journal_sha256: B256, first_difference: usize },
+    SoundnessFailure {
+        journal_sha256: B256,
+        first_difference: usize,
+    },
     /// This host could not run it to a journal (sandbox, worker, memory, time, or its own cycle
     /// maximum): says nothing about the guest.
     Inconclusive { why: String },
@@ -657,7 +709,10 @@ pub struct CycleLimits {
 }
 
 fn first_difference(a: &[u8], b: &[u8]) -> usize {
-    a.iter().zip(b).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()))
+    a.iter()
+        .zip(b)
+        .position(|(x, y)| x != y)
+        .unwrap_or(a.len().min(b.len()))
 }
 
 fn sha(b: &[u8]) -> B256 {
@@ -713,16 +768,31 @@ pub fn classify(
         }) => {
             let outcome = match reason {
                 SkipReason::GuestFailed if refused_by_guest(failure) => {
-                    MutationOutcome::RejectedInGuest { why: format!("{reason:?}: {}", tail(&detail)) }
+                    MutationOutcome::RejectedInGuest {
+                        why: format!("{reason:?}: {}", tail(&detail)),
+                    }
                 }
-                SkipReason::GuestCyclesAboveLimit => MutationOutcome::Inconclusive { why: over_host_cap(limits) },
-                _ => MutationOutcome::Inconclusive { why: format!("{reason:?}: {}", tail(&detail)) },
+                SkipReason::GuestCyclesAboveLimit => MutationOutcome::Inconclusive {
+                    why: over_host_cap(limits),
+                },
+                _ => MutationOutcome::Inconclusive {
+                    why: format!("{reason:?}: {}", tail(&detail)),
+                },
             };
             return (outcome, None);
         }
     };
-    if resp.results.iter().any(|r| r.exit_kind != GUEST_EXIT_HALTED || r.exit_code != 0) {
-        return (MutationOutcome::RejectedInGuest { why: "the guest did not halt with 0".into() }, None);
+    if resp
+        .results
+        .iter()
+        .any(|r| r.exit_kind != GUEST_EXIT_HALTED || r.exit_code != 0)
+    {
+        return (
+            MutationOutcome::RejectedInGuest {
+                why: "the guest did not halt with 0".into(),
+            },
+            None,
+        );
     }
     let cycles = resp.results.iter().map(|r| r.cycles).max();
     // A W under which the guest draws from sys_rand is judged on this seed's journal, but one seed
@@ -740,10 +810,24 @@ pub fn classify(
     let journal = match check_execution(&resp, po2s, judge.descriptor.programId, limits.host) {
         Ok(j) => j,
         Err((SkipReason::GuestCyclesAboveLimit, _)) => {
-            return (MutationOutcome::Inconclusive { why: over_host_cap(limits) }, cycles)
+            return (
+                MutationOutcome::Inconclusive {
+                    why: over_host_cap(limits),
+                },
+                cycles,
+            )
         }
-        Err((SkipReason::GuestFailed, d)) => return (MutationOutcome::RejectedInGuest { why: d }, cycles),
-        Err((r, d)) => return (MutationOutcome::Inconclusive { why: format!("{r:?}: {d}") }, cycles),
+        Err((SkipReason::GuestFailed, d)) => {
+            return (MutationOutcome::RejectedInGuest { why: d }, cycles)
+        }
+        Err((r, d)) => {
+            return (
+                MutationOutcome::Inconclusive {
+                    why: format!("{r:?}: {d}"),
+                },
+                cycles,
+            )
+        }
     };
     // The reference prelude's judgement, under the job's real binding as the router checks it.
     let verdict = judge_with(judge.baseline_journal, Some(&journal), |j| {
@@ -751,12 +835,16 @@ pub fn classify(
     });
     let outcome = match verdict {
         Verdict::Identical => MutationOutcome::IdenticalJournal,
-        Verdict::BindingRejects => MutationOutcome::BindingRejects { journal_sha256: sha(&journal) },
+        Verdict::BindingRejects => MutationOutcome::BindingRejects {
+            journal_sha256: sha(&journal),
+        },
         Verdict::Unsound => MutationOutcome::SoundnessFailure {
             journal_sha256: sha(&journal),
             first_difference: first_difference(&journal, judge.baseline_journal),
         },
-        Verdict::Rejected => MutationOutcome::RejectedInGuest { why: "no journal".into() },
+        Verdict::Rejected => MutationOutcome::RejectedInGuest {
+            why: "no journal".into(),
+        },
     };
     let outcome = match (outcome, draws) {
         (o @ MutationOutcome::SoundnessFailure { .. }, _) | (o, None) => o,
@@ -977,7 +1065,12 @@ pub fn other_po2(p: u8) -> u8 {
 /// The po2 the po2 check compares `p` with: the one of `asked` farthest from it, else
 /// [`other_po2`].
 pub fn alternative_po2(p: u8, asked: &[u8]) -> u8 {
-    asked.iter().copied().filter(|&q| q != p).max_by_key(|&q| (q.abs_diff(p), q)).unwrap_or_else(|| other_po2(p))
+    asked
+        .iter()
+        .copied()
+        .filter(|&q| q != p)
+        .max_by_key(|&q| (q.abs_diff(p), q))
+        .unwrap_or_else(|| other_po2(p))
 }
 
 /// The alternative keccak po2 to `k`, within 14..=18 (the range the pipeline accepts).
@@ -1008,10 +1101,16 @@ type Ran = Result<(B256, Vec<u8>, u64, Option<u64>), NoJournal>;
 fn journal_of(resp: &Result<WitnessExecuteResponse, ExecuteFailed>, i: usize) -> Ran {
     match resp {
         Ok(r) => match r.results.get(i) {
-            Some(p) if p.exit_kind == GUEST_EXIT_HALTED && p.exit_code == 0 => {
-                Ok((sha(&p.journal), p.journal.clone(), p.cycles, p.sys_rand_draws))
-            }
-            Some(p) => Err(NoJournal::Guest(format!("po2 {}: exit kind {} code {}", p.po2, p.exit_kind, p.exit_code))),
+            Some(p) if p.exit_kind == GUEST_EXIT_HALTED && p.exit_code == 0 => Ok((
+                sha(&p.journal),
+                p.journal.clone(),
+                p.cycles,
+                p.sys_rand_draws,
+            )),
+            Some(p) => Err(NoJournal::Guest(format!(
+                "po2 {}: exit kind {} code {}",
+                p.po2, p.exit_kind, p.exit_code
+            ))),
             None => Err(NoJournal::Host("no result".into())),
         },
         Err(ExecuteFailed {
@@ -1037,7 +1136,13 @@ fn journal_of(resp: &Result<WitnessExecuteResponse, ExecuteFailed>, i: usize) ->
     }
 }
 
-fn pair_result(input: HostInput, values: [String; 2], a: Ran, b: Ran, limits: CycleLimits) -> HostInputResult {
+fn pair_result(
+    input: HostInput,
+    values: [String; 2],
+    a: Ran,
+    b: Ran,
+    limits: CycleLimits,
+) -> HostInputResult {
     let (ja, jb) = (a.as_ref().ok().map(|x| x.0), b.as_ref().ok().map(|x| x.0));
     let mut notes = Vec::new();
     // A guest that draws from sys_rand depends on the seed whatever its journals say: a randomized
@@ -1084,7 +1189,14 @@ fn pair_result(input: HostInput, values: [String; 2], a: Ran, b: Ran, limits: Cy
         _ => (drew, drew),
     };
     let note = (!notes.is_empty()).then(|| notes.join("; "));
-    HostInputResult { input, values, journal_sha256: [ja, jb], dependent, note, ran }
+    HostInputResult {
+        input,
+        values,
+        journal_sha256: [ja, jb],
+        dependent,
+        note,
+        ran,
+    }
 }
 
 /// Re-executes the baseline `W` under two `sys_rand` seeds, two po2s and two keccak po2s (§21.1),
@@ -1112,13 +1224,22 @@ pub async fn host_input_checks(b: &Baseline<'_>, other_seed: [u8; 32]) -> Vec<Ho
             0,
         ))
     };
-    let values = ["rule (zkminer's)".to_string(), "random (another prover's)".to_string()];
+    let values = [
+        "rule (zkminer's)".to_string(),
+        "random (another prover's)".to_string(),
+    ];
     match &base {
         Some(a) if !b.late() => {
             let c = b
                 .execute(b.w, &[b.po2], b.keccak_po2, Some(other_seed), None)
                 .await;
-            out.push(pair_result(HostInput::SysRandSeed, values, a.clone(), journal_of(&c, 0), b.cycles));
+            out.push(pair_result(
+                HostInput::SysRandSeed,
+                values,
+                a.clone(),
+                journal_of(&c, 0),
+                b.cycles,
+            ));
         }
         _ => out.push(skipped(HostInput::SysRandSeed, values)),
     }
@@ -1127,7 +1248,13 @@ pub async fn host_input_checks(b: &Baseline<'_>, other_seed: [u8; 32]) -> Vec<Ho
     match &base {
         Some(a) if !b.late() => {
             let c = b.execute(b.w, &[p2], b.keccak_po2, None, None).await;
-            out.push(pair_result(HostInput::Po2, values, a.clone(), journal_of(&c, 0), b.cycles));
+            out.push(pair_result(
+                HostInput::Po2,
+                values,
+                a.clone(),
+                journal_of(&c, 0),
+                b.cycles,
+            ));
         }
         _ => out.push(skipped(HostInput::Po2, values)),
     }
@@ -1136,7 +1263,13 @@ pub async fn host_input_checks(b: &Baseline<'_>, other_seed: [u8; 32]) -> Vec<Ho
     match &base {
         Some(a) if !b.late() => {
             let c = b.execute(b.w, &[b.po2], k2, None, None).await;
-            out.push(pair_result(HostInput::KeccakPo2, values, a.clone(), journal_of(&c, 0), b.cycles));
+            out.push(pair_result(
+                HostInput::KeccakPo2,
+                values,
+                a.clone(),
+                journal_of(&c, 0),
+                b.cycles,
+            ));
         }
         _ => out.push(skipped(HostInput::KeccakPo2, values)),
     }
@@ -1159,14 +1292,22 @@ mod tests {
         let w: Vec<u8> = (0..200u8).collect();
         let a = generic_mutations(&w, 7, 16);
         let b = generic_mutations(&w, 7, 16);
-        assert_eq!(made(&a), made(&b), "the same W and seed give the same mutations");
+        assert_eq!(
+            made(&a),
+            made(&b),
+            "the same W and seed give the same mutations"
+        );
         let bytes: Vec<Vec<u8>> = a.iter().map(|m| m.make().unwrap()).collect();
         assert!(bytes.iter().all(|m| *m != w));
         for (i, m) in a.iter().enumerate() {
             assert!(a[..i].iter().all(|x| x.id != m.id), "{}", m.id);
             assert!(bytes[..i].iter().all(|x| *x != bytes[i]), "{}", m.id);
         }
-        let flips: Vec<(&Mutation<'_>, &Vec<u8>)> = a.iter().zip(&bytes).filter(|(m, _)| m.kind == "flip").collect();
+        let flips: Vec<(&Mutation<'_>, &Vec<u8>)> = a
+            .iter()
+            .zip(&bytes)
+            .filter(|(m, _)| m.kind == "flip")
+            .collect();
         assert_eq!(flips.len(), 16);
         assert!(
             flips.iter().any(|(m, _)| m.id.starts_with("flip@0^"))
@@ -1177,14 +1318,24 @@ mod tests {
             assert_eq!(m.iter().zip(&w).filter(|(x, y)| x != y).count(), 1);
         }
         assert!(a.iter().any(|m| m.id == "truncate@0") && a.iter().any(|m| m.id == "truncate@199"));
-        assert!(a.iter().zip(&bytes).any(|(m, b)| m.id == "append:32x00" && b.len() == 232));
-        assert_ne!(made(&generic_mutations(&w, 8, 16)), made(&a), "another seed samples other offsets");
+        assert!(a
+            .iter()
+            .zip(&bytes)
+            .any(|(m, b)| m.id == "append:32x00" && b.len() == 232));
+        assert_ne!(
+            made(&generic_mutations(&w, 8, 16)),
+            made(&a),
+            "another seed samples other offsets"
+        );
         // A one-byte W: one flip, never two of the same byte.
         let one = generic_mutations(&[9], 3, 16);
         assert_eq!(one.iter().filter(|m| m.kind == "flip").count(), 1);
         // An empty W: only the appends.
         let e = generic_mutations(&[], 1, 16);
-        assert_eq!(e.iter().map(|m| m.kind.as_str()).collect::<Vec<_>>(), ["append", "append", "append"]);
+        assert_eq!(
+            e.iter().map(|m| m.kind.as_str()).collect::<Vec<_>>(),
+            ["append", "append", "append"]
+        );
     }
 
     fn u32le_items(items: &[&[u8]]) -> Vec<u8> {
@@ -1206,18 +1357,36 @@ mod tests {
         let get = |id: &str| ms.iter().find(|m| m.id == id).unwrap().make().unwrap();
         assert_eq!(get("u32le:drop#0"), u32le_items(&[b"node-a", b"node-bb"]));
         assert_eq!(get("u32le:drop#2"), u32le_items(&[b"header", b"node-a"]));
-        assert_eq!(get("u32le:duplicate#2"), u32le_items(&[b"header", b"node-a", b"node-bb", b"node-bb"]));
-        assert_eq!(get("u32le:swap#0-1"), u32le_items(&[b"node-a", b"header", b"node-bb"]));
+        assert_eq!(
+            get("u32le:duplicate#2"),
+            u32le_items(&[b"header", b"node-a", b"node-bb", b"node-bb"])
+        );
+        assert_eq!(
+            get("u32le:swap#0-1"),
+            u32le_items(&[b"node-a", b"header", b"node-bb"])
+        );
         // Two items: each operation once.
         let two = u32le_items(&[b"a", b"b"]);
         let ms = item_mutations(&two, Arc::new(framings(&two)[0].clone()));
         let ids: Vec<&str> = ms.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["u32le:drop#0", "u32le:drop#1", "u32le:duplicate#0", "u32le:duplicate#1", "u32le:swap#0-1"]);
+        assert_eq!(
+            ids,
+            [
+                "u32le:drop#0",
+                "u32le:drop#1",
+                "u32le:duplicate#0",
+                "u32le:duplicate#1",
+                "u32le:swap#0-1"
+            ]
+        );
         // Something that does not tile is not framed.
         let mut bad = w.clone();
         bad.push(1);
         assert!(framings(&bad).iter().all(|f| f.name != "u32le"));
-        assert!(framings(&u32le_items(&[b"only-one"])).is_empty(), "one item is no sequence");
+        assert!(
+            framings(&u32le_items(&[b"only-one"])).is_empty(),
+            "one item is no sequence"
+        );
         // risc0's serde Vec<u8>: a u32 length, the bytes padded to a word.
         let mut padded = Vec::new();
         for item in [&b"abc"[..], b"defgh"] {
@@ -1225,7 +1394,9 @@ mod tests {
             padded.extend_from_slice(item);
             padded.resize(padded.len().div_ceil(4) * 4, 0);
         }
-        assert!(framings(&padded).iter().any(|f| f.name == "u32le-pad4" && f.items.len() == 2));
+        assert!(framings(&padded)
+            .iter()
+            .any(|f| f.name == "u32le-pad4" && f.items.len() == 2));
     }
 
     #[test]
@@ -1233,10 +1404,18 @@ mod tests {
         // rlp([b"cat", b"dog", 0x05])
         let w = vec![0xc9, 0x83, b'c', b'a', b't', 0x83, b'd', b'o', b'g', 0x05];
         let f = framings(&w);
-        let rlp = f.iter().find(|f| f.name == "rlp-list").expect("an RLP list");
+        let rlp = f
+            .iter()
+            .find(|f| f.name == "rlp-list")
+            .expect("an RLP list");
         assert_eq!(rlp.items, vec![1..5, 5..9, 9..10]);
         let ms = item_mutations(&w, Arc::new(rlp.clone()));
-        let drop0 = ms.iter().find(|m| m.id == "rlp-list:drop#0").unwrap().make().unwrap();
+        let drop0 = ms
+            .iter()
+            .find(|m| m.id == "rlp-list:drop#0")
+            .unwrap()
+            .make()
+            .unwrap();
         assert_eq!(drop0, vec![0xc5, 0x83, b'd', b'o', b'g', 0x05]);
         // A long payload gets a long-form header.
         assert_eq!(rlp_list_header(56), vec![0xf8, 56]);
@@ -1262,11 +1441,16 @@ mod tests {
         fn name(&self) -> &'static str {
             "fake"
         }
-        fn mutations<'a>(&self, w: &'a [u8], _: &SchemeContext<'_>) -> Result<Mutations<'a>, String> {
-            Ok(Box::new(
-                (0..)
-                    .map(move |i: u8| Mutation::new(format!("fake{i}"), "fake", "x", move || Some([w, &[i]].concat()))),
-            ))
+        fn mutations<'a>(
+            &self,
+            w: &'a [u8],
+            _: &SchemeContext<'_>,
+        ) -> Result<Mutations<'a>, String> {
+            Ok(Box::new((0..).map(move |i: u8| {
+                Mutation::new(format!("fake{i}"), "fake", "x", move || {
+                    Some([w, &[i]].concat())
+                })
+            })))
         }
     }
 
@@ -1279,7 +1463,14 @@ mod tests {
         let m: Vec<_> = r
             .get(1)
             .unwrap()
-            .mutations(b"w", &SchemeContext { statement: &[], seed: 0, answers: &[] })
+            .mutations(
+                b"w",
+                &SchemeContext {
+                    statement: &[],
+                    seed: 0,
+                    answers: &[],
+                },
+            )
             .unwrap()
             .take(2)
             .collect();
@@ -1328,11 +1519,27 @@ mod tests {
         let mut journal = journal_prefix(job, prover).to_vec();
         journal.extend_from_slice(&header);
         journal.extend_from_slice(b"out=1");
-        let judge = Judge { descriptor: &d, job_id: job, prover, baseline_journal: &journal };
-        let limits = CycleLimits { host: 1 << 30, job: 1 << 22 };
-        let run = |j: &[u8], code: u32, cycles: u64| classify(&judge, Ok(resp(j, code, pid, cycles)), &[20], limits);
-        assert_eq!(run(&journal, 0, 1 << 20), (MutationOutcome::IdenticalJournal, Some(1 << 20)));
-        assert!(matches!(run(&journal, 1, 1 << 20).0, MutationOutcome::RejectedInGuest { .. }));
+        let judge = Judge {
+            descriptor: &d,
+            job_id: job,
+            prover,
+            baseline_journal: &journal,
+        };
+        let limits = CycleLimits {
+            host: 1 << 30,
+            job: 1 << 22,
+        };
+        let run = |j: &[u8], code: u32, cycles: u64| {
+            classify(&judge, Ok(resp(j, code, pid, cycles)), &[20], limits)
+        };
+        assert_eq!(
+            run(&journal, 0, 1 << 20),
+            (MutationOutcome::IdenticalJournal, Some(1 << 20))
+        );
+        assert!(matches!(
+            run(&journal, 1, 1 << 20).0,
+            MutationOutcome::RejectedInGuest { .. }
+        ));
         // The outputs changed under the same header: the prover chose them.
         let mut out2 = journal.clone();
         *out2.last_mut().unwrap() = b'2';
@@ -1340,7 +1547,9 @@ mod tests {
             matches!(run(&out2, 0, 1 << 20).0, MutationOutcome::SoundnessFailure { first_difference, .. } if first_difference == journal.len() - 1)
         );
         // … and so they did past the job's maxGuestCycles: the router does not check cycles.
-        assert!(matches!(run(&out2, 0, 1 << 25), (MutationOutcome::SoundnessFailure { .. }, Some(c)) if c == 1 << 25));
+        assert!(
+            matches!(run(&out2, 0, 1 << 25), (MutationOutcome::SoundnessFailure { .. }, Some(c)) if c == 1 << 25)
+        );
         assert_eq!(
             run(&journal, 0, 1 << 25).0,
             MutationOutcome::IdenticalJournal,
@@ -1349,7 +1558,10 @@ mod tests {
         // A changed header: the router refuses it.
         let mut hdr = journal.clone();
         hdr[70] ^= 1;
-        assert!(matches!(run(&hdr, 0, 1 << 20).0, MutationOutcome::BindingRejects { .. }));
+        assert!(matches!(
+            run(&hdr, 0, 1 << 20).0,
+            MutationOutcome::BindingRejects { .. }
+        ));
         // A W under which the guest draws from sys_rand: this seed's journal decides a failure, and
         // nothing else (another seed may give another journal).
         let drawing = |j: &[u8]| {
@@ -1369,12 +1581,25 @@ mod tests {
             MutationOutcome::SoundnessFailure { .. }
         ));
         // Past the attack's cycle cap there is no journal to judge: inconclusive, never a rejection.
-        assert!(matches!(run(&out2, 0, (1 << 30) + 1).0, MutationOutcome::Inconclusive { .. }));
+        assert!(matches!(
+            run(&out2, 0, (1 << 30) + 1).0,
+            MutationOutcome::Inconclusive { .. }
+        ));
         let skip = |r| {
-            Err(ExecuteFailed::from(Skip::Verdict { reason: r, step: crate::pipeline::Step::Execute, detail: "d".into() }))
+            Err(ExecuteFailed::from(Skip::Verdict {
+                reason: r,
+                step: crate::pipeline::Step::Execute,
+                detail: "d".into(),
+            }))
         };
         assert!(matches!(
-            classify(&judge, skip(SkipReason::GuestCyclesAboveLimit), &[20], limits).0,
+            classify(
+                &judge,
+                skip(SkipReason::GuestCyclesAboveLimit),
+                &[20],
+                limits
+            )
+            .0,
             MutationOutcome::Inconclusive { .. }
         ));
         // Host trouble is inconclusive; a guest failure is a rejection.
@@ -1430,12 +1655,24 @@ mod tests {
         assert_eq!(alternative_po2(20, &[20]), 16);
         assert_eq!(other_keccak_po2(17), 16);
         assert_eq!(other_keccak_po2(14), 15);
-        let limits = CycleLimits { host: 1 << 30, job: 1 << 20 };
+        let limits = CycleLimits {
+            host: 1 << 30,
+            job: 1 << 20,
+        };
         let ok = |j: &[u8]| -> Ran { Ok((sha(j), j.to_vec(), 1000, Some(0))) };
         let v = || ["a".to_string(), "b".to_string()];
         assert!(!pair_result(HostInput::Po2, v(), ok(b"x"), ok(b"x"), limits).dependent);
         assert!(pair_result(HostInput::Po2, v(), ok(b"x"), ok(b"y"), limits).dependent);
-        assert!(pair_result(HostInput::Po2, v(), ok(b"x"), Err(NoJournal::Guest("boom".into())), limits).dependent);
+        assert!(
+            pair_result(
+                HostInput::Po2,
+                v(),
+                ok(b"x"),
+                Err(NoJournal::Guest("boom".into())),
+                limits
+            )
+            .dependent
+        );
         assert!(
             !pair_result(
                 HostInput::Po2,
@@ -1447,7 +1684,13 @@ mod tests {
             .dependent
         );
         // A cycle cap at one po2 is reported as such: no dependence, not compared.
-        let cap = pair_result(HostInput::Po2, v(), ok(b"x"), Err(NoJournal::CycleCap("over".into())), limits);
+        let cap = pair_result(
+            HostInput::Po2,
+            v(),
+            ok(b"x"),
+            Err(NoJournal::CycleCap("over".into())),
+            limits,
+        );
         assert!(!cap.dependent && !cap.ran);
         assert!(cap.note.unwrap().contains("past the attack's cycle cap"));
         // Past the job's cap at one po2, the journals still compare, with a note.
@@ -1456,7 +1699,13 @@ mod tests {
         assert!(r.ran && !r.dependent);
         assert!(r.note.unwrap().contains("past the job's maxGuestCycles"));
         // Host trouble is not a dependence.
-        let host = pair_result(HostInput::KeccakPo2, v(), ok(b"x"), Err(NoJournal::Host("timeout".into())), limits);
+        let host = pair_result(
+            HostInput::KeccakPo2,
+            v(),
+            ok(b"x"),
+            Err(NoJournal::Host("timeout".into())),
+            limits,
+        );
         assert!(!host.dependent && !host.ran);
         // The same journal under both seeds, but the guest drew from sys_rand (a spot check of W at
         // a drawn index): dependent, whatever the journals say. Only the count shows it.

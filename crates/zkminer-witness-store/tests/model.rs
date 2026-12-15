@@ -16,15 +16,45 @@ use zkminer_witness_store::*;
 
 #[derive(Debug, Clone)]
 enum Op {
-    Write { job: u8, desc: u8, prov: u8, len: u16, chunk: u16, prefix: bool },
-    Abort { job: u8, desc: u8, prov: u8, len: u16 },
-    Pin { job: u8, desc: u8, prov: u8 },
-    Unpin { job: u8, desc: u8, prov: u8 },
-    Evict { extra_kib: u8, salt: u32 },
-    Delete { job: u8 },
+    Write {
+        job: u8,
+        desc: u8,
+        prov: u8,
+        len: u16,
+        chunk: u16,
+        prefix: bool,
+    },
+    Abort {
+        job: u8,
+        desc: u8,
+        prov: u8,
+        len: u16,
+    },
+    Pin {
+        job: u8,
+        desc: u8,
+        prov: u8,
+    },
+    Unpin {
+        job: u8,
+        desc: u8,
+        prov: u8,
+    },
+    Evict {
+        extra_kib: u8,
+        salt: u32,
+    },
+    Delete {
+        job: u8,
+    },
     Reopen,
-    Verdict { job: u8, expires: u8 },
-    Expire { now: u8 },
+    Verdict {
+        job: u8,
+        expires: u8,
+    },
+    Expire {
+        now: u8,
+    },
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -69,33 +99,50 @@ struct Model {
 
 impl Model {
     fn latest(&self, k: &BundleKey) -> Option<u32> {
-        self.w.range(k.at(0)..=k.at(u32::MAX)).next_back().map(|(r, _)| r.version)
+        self.w
+            .range(k.at(0)..=k.at(u32::MAX))
+            .next_back()
+            .map(|(r, _)| r.version)
     }
 
     fn protected(&self, r: &BundleRef) -> bool {
-        self.pins.get(&r.key()).is_some_and(|&v| v == r.version || self.latest(&r.key()) == Some(r.version))
+        self.pins
+            .get(&r.key())
+            .is_some_and(|&v| v == r.version || self.latest(&r.key()) == Some(r.version))
     }
 }
 
 fn opts_for(quota: u64) -> StoreOptions {
-    StoreOptions { quota_bytes: quota, ..opts() }
+    StoreOptions {
+        quota_bytes: quota,
+        ..opts()
+    }
 }
 
 fn check(s: &Store, m: &Model) {
     // Every pinned bundle is readable and serves its W.
     for (k, &v) in &m.pins {
         let r = k.at(v);
-        s.verify(&r, &desc_hash, &image_id).unwrap_or_else(|e| panic!("pinned {r:?}: {e}"));
+        s.verify(&r, &desc_hash, &image_id)
+            .unwrap_or_else(|e| panic!("pinned {r:?}: {e}"));
         let mut back = Vec::new();
         s.open_w(&r).unwrap().read_to_end(&mut back).unwrap();
         assert_eq!(&back, &m.w[&r], "pinned W");
     }
     // Exactly the model's versions are on disk, and every one reads.
-    let keys: BTreeSet<BundleKey> =
-        (0..3).flat_map(|j| (0..2).flat_map(move |d| (0..2).map(move |p| key_of(j, d, p)))).collect();
+    let keys: BTreeSet<BundleKey> = (0..3)
+        .flat_map(|j| (0..2).flat_map(move |d| (0..2).map(move |p| key_of(j, d, p))))
+        .collect();
     for k in &keys {
-        let want: Vec<u32> = m.w.range(k.at(0)..=k.at(u32::MAX)).map(|(r, _)| r.version).collect();
-        assert_eq!(s.versions(k.job_id, k.descriptor_hash, k.prover).unwrap(), want, "{k:?}");
+        let want: Vec<u32> =
+            m.w.range(k.at(0)..=k.at(u32::MAX))
+                .map(|(r, _)| r.version)
+                .collect();
+        assert_eq!(
+            s.versions(k.job_id, k.descriptor_hash, k.prover).unwrap(),
+            want,
+            "{k:?}"
+        );
         match s.latest(k.job_id, k.descriptor_hash, k.prover) {
             Ok(r) => assert_eq!(Some(r.version), m.latest(k)),
             Err(e) => assert!(e.is_missing() && m.latest(k).is_none(), "{e}"),
@@ -104,12 +151,18 @@ fn check(s: &Store, m: &Model) {
     for (r, w) in &m.w {
         assert_eq!(s.read(r, &desc_hash).unwrap().w_len, w.len() as u64);
     }
-    let pins: BTreeMap<BundleKey, u32> =
-        s.pins().iter().map(|p| (BundleKey::of_pin(p), p.bundle_version)).collect();
+    let pins: BTreeMap<BundleKey, u32> = s
+        .pins()
+        .iter()
+        .map(|p| (BundleKey::of_pin(p), p.bundle_version))
+        .collect();
     assert_eq!(pins, m.pins);
     assert_eq!(s.elf_refs(sha256(&elf(1))) as usize, m.w.len());
     for j in 0..3 {
-        assert_eq!(s.verdict(job_id(j)).unwrap().map(|v| v.expires_at), m.verdicts.get(&job_id(j)).copied());
+        assert_eq!(
+            s.verdict(job_id(j)).unwrap().map(|v| v.expires_at),
+            m.verdicts.get(&job_id(j)).copied()
+        );
     }
     assert_accounting(s);
 }
@@ -122,16 +175,34 @@ fn run(ops: Vec<Op>, quota: u64) {
     let mut m = Model::default();
     for (i, op) in ops.into_iter().enumerate() {
         match op {
-            Op::Write { job, desc, prov, len, chunk, prefix } => {
+            Op::Write {
+                job,
+                desc,
+                prov,
+                len,
+                chunk,
+                prefix,
+            } => {
                 let k = key_of(job, desc, prov);
                 let w = witness(i as u8, len as usize);
-                let spec = Spec { desc, prover: prover_of(prov), prefix, block: i as u64, ..Spec::new(job_id(job)) };
+                let spec = Spec {
+                    desc,
+                    prover: prover_of(prov),
+                    prefix,
+                    block: i as u64,
+                    ..Spec::new(job_id(job))
+                };
                 let b = spec.bundle(&w);
                 assert_eq!(BundleKey::of_bundle(&b), k);
                 match publish(&s, &b, &w, chunk as usize) {
                     Ok(r) => {
                         assert_eq!(r.key(), k);
-                        assert!(r.version > m.global_max, "versions only grow: {} after {}", r.version, m.global_max);
+                        assert!(
+                            r.version > m.global_max,
+                            "versions only grow: {} after {}",
+                            r.version,
+                            m.global_max
+                        );
                         assert!(m.max_version.get(&k).is_none_or(|&v| r.version > v));
                         m.global_max = r.version;
                         m.max_version.insert(k, r.version);
@@ -140,7 +211,12 @@ fn run(ops: Vec<Op>, quota: u64) {
                     Err(e) => assert!(e.is_full(), "{e}"),
                 }
             }
-            Op::Abort { job, desc, prov, len } => {
+            Op::Abort {
+                job,
+                desc,
+                prov,
+                len,
+            } => {
                 let k = key_of(job, desc, prov);
                 match s.begin_bundle(k.job_id, k.descriptor_hash, k.prover, 1 << 20) {
                     Ok(mut wr) => {
@@ -177,14 +253,20 @@ fn run(ops: Vec<Op>, quota: u64) {
             }
             Op::Unpin { job, desc, prov } => {
                 let k = key_of(job, desc, prov);
-                assert_eq!(s.unpin(k.job_id, k.descriptor_hash, k.prover).unwrap(), m.pins.remove(&k).is_some());
+                assert_eq!(
+                    s.unpin(k.job_id, k.descriptor_hash, k.prover).unwrap(),
+                    m.pins.remove(&k).is_some()
+                );
             }
             Op::Evict { extra_kib, salt } => {
                 let value = move |meta: &BundleMeta| {
                     (meta.bundle.version as u64).wrapping_mul(2_654_435_761) ^ salt as u64
                 };
                 if !m.scan_complete {
-                    assert!(matches!(s.evict_to(u64::MAX, &value).unwrap_err(), StoreError::EvictionDisabled));
+                    assert!(matches!(
+                        s.evict_to(u64::MAX, &value).unwrap_err(),
+                        StoreError::EvictionDisabled
+                    ));
                     let scan = s.scan().unwrap();
                     assert_eq!(scan.bundles.len(), m.w.len());
                     assert!(scan.bundles.iter().all(|b| b.record.is_ok()));
@@ -202,12 +284,19 @@ fn run(ops: Vec<Op>, quota: u64) {
                 if !rep.reached {
                     // Nothing evictable is left.
                     let refs: Vec<BundleRef> = m.w.keys().copied().collect();
-                    assert!(refs.iter().all(|r| m.protected(r)), "stopped short with evictable versions");
+                    assert!(
+                        refs.iter().all(|r| m.protected(r)),
+                        "stopped short with evictable versions"
+                    );
                 }
             }
             Op::Delete { job } => {
                 let j = job_id(job);
-                let t = TerminalProof { job_id: j, state: TerminalState::Cancelled, read_at_block: i as u64 };
+                let t = TerminalProof {
+                    job_id: j,
+                    state: TerminalState::Cancelled,
+                    read_at_block: i as u64,
+                };
                 let pinned = m.pins.keys().any(|k| k.job_id == j);
                 match s.delete_job(j, &t) {
                     Ok(rep) => {
@@ -261,7 +350,10 @@ fn run(ops: Vec<Op>, quota: u64) {
 }
 
 fn cases() -> u32 {
-    std::env::var("PROPTEST_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(24)
+    std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(24)
 }
 
 proptest! {

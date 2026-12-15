@@ -86,7 +86,8 @@ impl BundleV1 {
     /// The prefix the bundle's guest input starts with (`abi.encode(jobId, prover)` for a prefix
     /// job): the one derivation the store's `W` check, the prove dispatch and recovery share.
     pub fn input_prefix(&self) -> Option<[u8; crate::binding::PREFIX_BYTES]> {
-        self.prefix.then(|| crate::binding::journal_prefix(self.job_id, self.prover))
+        self.prefix
+            .then(|| crate::binding::journal_prefix(self.job_id, self.prover))
     }
 }
 
@@ -153,7 +154,15 @@ mod tests {
             v.as_object_mut().unwrap().remove(k);
         }
         let old: PinRecord = serde_json::from_value(v).unwrap();
-        assert_eq!(old, PinRecord { reopen_count: None, lock_block: 0, pinned_at_unix: 0, ..pin });
+        assert_eq!(
+            old,
+            PinRecord {
+                reopen_count: None,
+                lock_block: 0,
+                pinned_at_unix: 0,
+                ..pin
+            }
+        );
     }
 
     #[test]
@@ -181,8 +190,18 @@ mod tests {
             execute_ms_per_po2: None,
             elf_sha256: None,
         };
-        assert_eq!(b.input_prefix(), Some(crate::binding::journal_prefix(b.job_id, b.prover)));
-        assert_eq!(BundleV1 { prefix: false, ..b.clone() }.input_prefix(), None);
+        assert_eq!(
+            b.input_prefix(),
+            Some(crate::binding::journal_prefix(b.job_id, b.prover))
+        );
+        assert_eq!(
+            BundleV1 {
+                prefix: false,
+                ..b.clone()
+            }
+            .input_prefix(),
+            None
+        );
         let mut v = serde_json::to_value(&b).unwrap();
         v.as_object_mut().unwrap().remove("execute_ms_per_po2");
         v.as_object_mut().unwrap().remove("elf_sha256");

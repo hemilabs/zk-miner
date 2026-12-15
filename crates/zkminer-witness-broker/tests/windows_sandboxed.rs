@@ -25,9 +25,13 @@ use zkminer_witness::manifest::sha256;
 use zkminer_witness_broker::client::{BrokerClient, BrokerPeer};
 use zkminer_witness_broker::connector::{Connector, SessionEnd};
 use zkminer_witness_broker::egress::NetMode;
-use zkminer_witness_broker::testkit::{config_text, test_connector, test_hooks, TestRequest, TestResponse, TestServer};
+use zkminer_witness_broker::testkit::{
+    config_text, test_connector, test_hooks, TestRequest, TestResponse, TestServer,
+};
 use zkminer_witness_broker::{winpipe, BrokerConfig};
-use zkminer_witness_winsandbox::{container_sid, grant, grant_program, spawn, wait_or_kill, Access, Limits, Role, SandboxedChild};
+use zkminer_witness_winsandbox::{
+    container_sid, grant, grant_program, spawn, wait_or_kill, Access, Limits, Role, SandboxedChild,
+};
 
 const BROKER: &str = env!("CARGO_BIN_EXE_zkminer-witness-broker");
 
@@ -39,7 +43,12 @@ struct Sandboxed {
 
 /// Starts the broker binary in its AppContainer on `text` (written to `dir`), with the connector
 /// for the same config served here.
-async fn start_sandboxed(dir: &Path, text: &str, mode: NetMode, connector: std::sync::Arc<Connector>) -> Sandboxed {
+async fn start_sandboxed(
+    dir: &Path,
+    text: &str,
+    mode: NetMode,
+    connector: std::sync::Arc<Connector>,
+) -> Sandboxed {
     let sid = container_sid(Role::Broker).unwrap();
     grant_program(Path::new(BROKER), &sid).unwrap();
     let config = dir.join("broker.toml");
@@ -54,11 +63,22 @@ async fn start_sandboxed(dir: &Path, text: &str, mode: NetMode, connector: std::
     let child = spawn(
         Path::new(BROKER),
         Role::Broker,
-        Limits { memory_bytes: Some(1 << 30), active_processes: 1, cpu_weight: None },
-        &[control_broker.as_raw_handle(), connector_broker.as_raw_handle()],
+        Limits {
+            memory_bytes: Some(1 << 30),
+            active_processes: 1,
+            cpu_weight: None,
+        },
+        &[
+            control_broker.as_raw_handle(),
+            connector_broker.as_raw_handle(),
+        ],
         |h| {
-            let mut a: Vec<std::ffi::OsString> =
-                vec!["--handles".into(), format!("{},{}", h[0], h[1]).into(), "--config".into(), config.clone().into_os_string()];
+            let mut a: Vec<std::ffi::OsString> = vec![
+                "--handles".into(),
+                format!("{},{}", h[0], h[1]).into(),
+                "--config".into(),
+                config.clone().into_os_string(),
+            ];
             if mode == NetMode::DevPrivate {
                 a.push("--dev-private-network".into());
             }
@@ -70,20 +90,41 @@ async fn start_sandboxed(dir: &Path, text: &str, mode: NetMode, connector: std::
     let peer = BrokerPeer::new(child.process_handle(), child.pid()).unwrap();
     let session = tokio::spawn(connector.serve(connector_miner, peer.clone()));
     let client = BrokerClient::new(control_miner, peer).unwrap();
-    Sandboxed { child, client, session }
+    Sandboxed {
+        child,
+        client,
+        session,
+    }
 }
 
 /// Ends the broker the way the miner does (the control pipe closes) and expects a clean exit.
 async fn stop(s: Sandboxed) {
     drop(s.client);
     let child = s.child;
-    let code = tokio::task::spawn_blocking(move || wait_or_kill(&child, Duration::from_secs(20)).unwrap()).await.unwrap();
-    assert_eq!(code, Some(0), "the broker exits 0 when its control pipe closes");
-    assert_eq!(tokio::time::timeout(Duration::from_secs(5), s.session).await.unwrap().unwrap(), SessionEnd::Closed);
+    let code =
+        tokio::task::spawn_blocking(move || wait_or_kill(&child, Duration::from_secs(20)).unwrap())
+            .await
+            .unwrap();
+    assert_eq!(
+        code,
+        Some(0),
+        "the broker exits 0 when its control pipe closes"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), s.session)
+            .await
+            .unwrap()
+            .unwrap(),
+        SessionEnd::Closed
+    );
 }
 
 fn sandbox_checks_pass(r: &zkminer_witness_broker::client::SelfTestResult) {
-    for c in [SelfTestCheck::LandlockActive, SelfTestCheck::ConnectDenied, SelfTestCheck::ConnectorRefusesBadIndex] {
+    for c in [
+        SelfTestCheck::LandlockActive,
+        SelfTestCheck::ConnectDenied,
+        SelfTestCheck::ConnectorRefusesBadIndex,
+    ] {
         assert!(r.checks.contains(&(c, true)), "{c:?}: {r:?}");
     }
 }
@@ -91,7 +132,13 @@ fn sandbox_checks_pass(r: &zkminer_witness_broker::client::SelfTestResult) {
 /// A mirror serving `content` for its own hash (404 otherwise).
 fn serving(content: Vec<u8>) -> impl Fn(TestRequest) -> TestResponse + Send + Sync + 'static {
     let path = format!("/blobs/{}", hex::encode(sha256(&content)));
-    move |req| if req.path == path { TestResponse::ok(content.clone()) } else { TestResponse::status(404) }
+    move |req| {
+        if req.path == path {
+            TestResponse::ok(content.clone())
+        } else {
+            TestResponse::status(404)
+        }
+    }
 }
 
 /// Developer mode, endpoints on loopback: the miner connects them, the AppContainer broker (which
@@ -115,24 +162,44 @@ async fn the_broker_binary_serves_in_its_app_container() {
     let connector = test_connector(&cfg, &test_hooks()).await;
     let s = start_sandboxed(dir.path(), &text, NetMode::DevPrivate, connector.clone()).await;
 
-    let r = tokio::time::timeout(Duration::from_secs(60), s.client.self_test()).await.expect("self-test in time").unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(60), s.client.self_test())
+        .await
+        .expect("self-test in time")
+        .unwrap();
     sandbox_checks_pass(&r);
-    assert!(r.checks.contains(&(SelfTestCheck::EndpointsReachable, true)), "chain id over a handed socket: {r:?}");
+    assert!(
+        r.checks
+            .contains(&(SelfTestCheck::EndpointsReachable, true)),
+        "chain id over a handed socket: {r:?}"
+    );
     assert!(r.ok, "{r:?}");
     assert!(node.hits() >= 1);
 
     // A job: its pipe duplicated into the broker; a blob fetched over a handed socket, spooled in
     // the granted spool directory, and returned whole.
-    let mut b = register(&s.client, 1, vec![(CLASS_BLOB_V1, encode_blob_config(1 << 20))], budget(10, 1 << 20, 1 << 20), false).await;
+    let mut b = register(
+        &s.client,
+        1,
+        vec![(CLASS_BLOB_V1, encode_blob_config(1 << 20))],
+        budget(10, 1 << 20, 1 << 20),
+        false,
+    )
+    .await;
     let (status, body) = b.fetch(0, &sha256(&content)).await;
     assert_eq!(status, FetchStatus::Ok);
     assert_eq!(body, content);
     assert_eq!(b.fetch(1, &[0u8; 32]).await.0, FetchStatus::Denied);
     let stats = s.client.end_job(B256::repeat_byte(1)).await.unwrap();
     assert_eq!(stats.fetch_bytes, content.len() as u64);
-    assert!(b.recv().await.is_none(), "the broker closed its end of the job pipe");
+    assert!(
+        b.recv().await.is_none(),
+        "the broker closed its end of the job pipe"
+    );
     // Nothing is left in the spool directory (delete-on-close).
-    assert_eq!(std::fs::read_dir(dir.path().join("spool")).unwrap().count(), 0);
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("spool")).unwrap().count(),
+        0
+    );
     stop(s).await;
 }
 
@@ -146,7 +213,9 @@ async fn a_handed_socket_reaches_a_public_https_endpoint() {
         HOST.to_socket_addrs()
             .ok()
             .and_then(|mut a| a.next())
-            .is_some_and(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_secs(5)).is_ok())
+            .is_some_and(|a| {
+                std::net::TcpStream::connect_timeout(&a, Duration::from_secs(5)).is_ok()
+            })
     })
     .await
     .unwrap();
@@ -159,17 +228,26 @@ async fn a_handed_socket_reaches_a_public_https_endpoint() {
         dir.path(),
         "[[evm_rpc]]\nalias = \"hemi-testnet\"\nurl = \"https://testnet.rpc.hemi.network/rpc\"\nchain_id = 743111\nmethod_sets = [\"state-read\"]\n",
     );
-    let cfg = BrokerConfig::load_for_connector(&{
-        let p = dir.path().join("connector.toml");
-        std::fs::write(&p, &text).unwrap();
-        p
-    }, NetMode::Public)
+    let cfg = BrokerConfig::load_for_connector(
+        &{
+            let p = dir.path().join("connector.toml");
+            std::fs::write(&p, &text).unwrap();
+            p
+        },
+        NetMode::Public,
+    )
     .unwrap();
     let connector = Connector::for_miner(&cfg, &[], Default::default()).unwrap();
     let s = start_sandboxed(dir.path(), &text, NetMode::Public, connector).await;
-    let r = tokio::time::timeout(Duration::from_secs(90), s.client.self_test()).await.expect("self-test in time").unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(90), s.client.self_test())
+        .await
+        .expect("self-test in time")
+        .unwrap();
     sandbox_checks_pass(&r);
-    assert!(r.checks.contains(&(SelfTestCheck::EndpointsReachable, true)), "chain id over TLS on a handed socket: {r:?}");
+    assert!(
+        r.checks
+            .contains(&(SelfTestCheck::EndpointsReachable, true)),
+        "chain id over TLS on a handed socket: {r:?}"
+    );
     stop(s).await;
 }
-

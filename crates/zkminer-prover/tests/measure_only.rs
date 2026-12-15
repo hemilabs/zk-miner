@@ -327,8 +327,15 @@ fn the_next_sp1_measure_worker_is_set_up_once_per_spawn() {
     }
     assert!(pool.warm_measure_worker("sp1", Duration::from_secs(30)));
     let (_, pid, _) = pool.test_measure_slot_state("sp1", 0).unwrap();
-    assert!(pool.warm_measure_worker("sp1", Duration::from_secs(30)), "still set up");
-    assert_eq!(pool.test_measure_slot_state("sp1", 0).unwrap().1, pid, "the same worker");
+    assert!(
+        pool.warm_measure_worker("sp1", Duration::from_secs(30)),
+        "still set up"
+    );
+    assert_eq!(
+        pool.test_measure_slot_state("sp1", 0).unwrap().1,
+        pid,
+        "the same worker"
+    );
     // It dies idle: respawned and set up before any request.
     let killed = std::process::Command::new("kill")
         .args(["-KILL", &pid.to_string()])
@@ -363,7 +370,10 @@ fn a_set_up_past_its_bound_is_killed_and_reports_not_ready() {
     assert!(started.elapsed() < Duration::from_secs(20), "bounded");
     let (live, _, failures) = pool.test_measure_slot_state("sp1", 0).unwrap();
     assert!(!live, "the watchdog killed it");
-    assert_eq!(failures, 0, "its own bound's kill is not scored against the slot");
+    assert_eq!(
+        failures, 0,
+        "its own bound's kill is not scored against the slot"
+    );
     pool.shutdown_all();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -524,22 +534,44 @@ fn the_risc0_worker_shows_which_guests_steer_on_the_segment_size() {
     let (steer, steer_id) = export(&worker, "segment-size-steer", &dir);
     let pool = real_pool("risc0", worker);
     let at = |elf: &[u8], id: [u8; 32], input: &[u8], po2: u8| {
-        pool.execute_cycles("risc0", elf, input, Some(Duration::from_secs(300)), Some(id), Some(po2))
-            .expect("execute")
+        pool.execute_cycles(
+            "risc0",
+            elf,
+            input,
+            Some(Duration::from_secs(300)),
+            Some(id),
+            Some(po2),
+        )
+        .expect("execute")
     };
     let input = 10u32.to_le_bytes();
     let base = at(&fib, fib_id, &input, 20);
     assert!(base.user_cycles.is_some_and(|c| c > 0));
     assert_eq!(base.keccak_cycles, Some(0));
     for po2 in [16u8, 18, 22] {
-        assert!(base.same_path(&at(&fib, fib_id, &input, po2)), "fibonacci at po2 {po2}");
+        assert!(
+            base.same_path(&at(&fib, fib_id, &input, po2)),
+            "fibonacci at po2 {po2}"
+        );
     }
     let at20 = at(&steer, steer_id, &[], 20);
     let at19 = at(&steer, steer_id, &[], 19);
-    assert_eq!(at20.journal, at19.journal, "one journal, so the journal alone cannot tell");
-    assert_eq!(at20.host_entropy_reads, Some(0), "and it reads no randomness");
+    assert_eq!(
+        at20.journal, at19.journal,
+        "one journal, so the journal alone cannot tell"
+    );
+    assert_eq!(
+        at20.host_entropy_reads,
+        Some(0),
+        "and it reads no randomness"
+    );
     assert!(!at20.same_path(&at19), "its own cycles differ");
-    assert!(at20.cycles > at19.cycles * 4, "{} against {}", at20.cycles, at19.cycles);
+    assert!(
+        at20.cycles > at19.cycles * 4,
+        "{} against {}",
+        at20.cycles,
+        at19.cycles
+    );
     pool.shutdown_all();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -570,7 +602,9 @@ fn a_measure_only_pool_pins_the_keccak_size_a_guest_can_see() {
     let want = format!("{RISC0_KECCAK_PO2_ENV}={RISC0_CANONICAL_KECCAK_PO2}");
     assert!(seen.lines().any(|l| l == want), "pinned: {seen}");
     assert!(
-        !seen.lines().any(|l| l == format!("{RISC0_KECCAK_PO2_ENV}=15")),
+        !seen
+            .lines()
+            .any(|l| l == format!("{RISC0_KECCAK_PO2_ENV}=15")),
         "not the host's"
     );
     pool.shutdown_all();

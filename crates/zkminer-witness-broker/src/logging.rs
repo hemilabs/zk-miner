@@ -22,11 +22,18 @@ use crate::egress::{redact_urls, sanitize_log};
 pub const LOG_LINE_MAX: usize = 4096;
 
 /// Directives forced on top of any `RUST_LOG` (an exact-target directive replaces the user's).
-pub const FORCED_DIRECTIVES: &[&str] = &["hyper=warn", "hyper_util=warn", "reqwest=warn", "rustls=warn"];
+pub const FORCED_DIRECTIVES: &[&str] = &[
+    "hyper=warn",
+    "hyper_util=warn",
+    "reqwest=warn",
+    "rustls=warn",
+];
 
 /// `spec` (`RUST_LOG`; `info` when absent or invalid) with [`FORCED_DIRECTIVES`] applied.
 pub fn env_filter(spec: Option<&str>) -> EnvFilter {
-    let mut f = spec.and_then(|s| EnvFilter::try_new(s).ok()).unwrap_or_else(|| EnvFilter::new("info"));
+    let mut f = spec
+        .and_then(|s| EnvFilter::try_new(s).ok())
+        .unwrap_or_else(|| EnvFilter::new("info"));
     for d in FORCED_DIRECTIVES {
         f = f.add_directive(d.parse().expect("a static directive"));
     }
@@ -46,7 +53,10 @@ impl<'a, M: MakeWriter<'a>> MakeWriter<'a> for Redacting<M> {
     type Writer = RedactingWriter<M::Writer>;
 
     fn make_writer(&'a self) -> Self::Writer {
-        RedactingWriter { inner: self.0.make_writer(), buf: Vec::new() }
+        RedactingWriter {
+            inner: self.0.make_writer(),
+            buf: Vec::new(),
+        }
     }
 }
 
@@ -114,7 +124,8 @@ mod tests {
         let make = Redacting(move || s2.clone());
         {
             let mut w = make.make_writer();
-            w.write_all(b"connect https://node.example/v2/SECRETKEY failed\nnext \x1b[31mline\n").unwrap();
+            w.write_all(b"connect https://node.example/v2/SECRETKEY failed\nnext \x1b[31mline\n")
+                .unwrap();
         }
         let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
         assert_eq!(out, "connect <url> failed\nnext \\x1b[31mline\n");
@@ -122,12 +133,20 @@ mod tests {
 
     #[test]
     fn the_http_stack_is_capped_at_warn() {
-        for spec in [None, Some("trace"), Some("hyper=trace,reqwest=trace,rustls=trace,hyper_util=trace"), Some("[[bad")] {
+        for spec in [
+            None,
+            Some("trace"),
+            Some("hyper=trace,reqwest=trace,rustls=trace,hyper_util=trace"),
+            Some("[[bad"),
+        ] {
             let f = env_filter(spec).to_string();
             for d in FORCED_DIRECTIVES {
                 assert!(f.contains(d), "{spec:?}: {f}");
             }
-            assert!(!f.contains("hyper=trace") && !f.contains("reqwest=trace"), "{spec:?}: {f}");
+            assert!(
+                !f.contains("hyper=trace") && !f.contains("reqwest=trace"),
+                "{spec:?}: {f}"
+            );
         }
     }
 }

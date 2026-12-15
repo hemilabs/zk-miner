@@ -356,7 +356,13 @@ pub trait NearProbe: Send + Sync + fmt::Debug {
 /// The near-hop decision for a connection to `addr` (see the module doc), from the kernel's
 /// source. Blocking (up to [`DECIDE_BUDGET`]).
 pub fn decide(probe: &dyn NearProbe, addr: SocketAddr, hops: u8) -> Verdict {
-    decide_until(probe, addr, hops, &Pin::default(), Instant::now() + DECIDE_BUDGET)
+    decide_until(
+        probe,
+        addr,
+        hops,
+        &Pin::default(),
+        Instant::now() + DECIDE_BUDGET,
+    )
 }
 
 /// [`decide`] from `pin`, given up on at `deadline` (review round 5, probe-1): a caller that stops
@@ -532,7 +538,8 @@ pub struct FixedProbe {
 impl FixedProbe {
     /// The router a staged Time Exceeded comes from (TEST-NET-2 / the IPv6 documentation prefix).
     pub const ROUTER_V4: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1));
-    pub const ROUTER_V6: IpAddr = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x99));
+    pub const ROUTER_V6: IpAddr =
+        IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x99));
 
     /// A probe that always finds the destination far: a router past the limit sends a Time
     /// Exceeded for every probe.
@@ -591,7 +598,10 @@ impl NearProbe for FixedProbe {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push((addr, hops));
-            self.pins.lock().unwrap_or_else(|e| e.into_inner()).push(*pin);
+            self.pins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(*pin);
         }
         let staged = self
             .rounds
@@ -676,7 +686,8 @@ impl Pacer {
     /// Takes a token at `now` (`Ok`), or says how long until one is there.
     pub(crate) fn take(&mut self, now: Instant) -> Result<(), Duration> {
         if let Some(at) = self.at {
-            let refill = now.saturating_duration_since(at).as_secs_f64() * f64::from(PROBES_PER_SECOND);
+            let refill =
+                now.saturating_duration_since(at).as_secs_f64() * f64::from(PROBES_PER_SECOND);
             self.tokens = (self.tokens + refill).min(f64::from(PROBE_BURST));
         }
         self.at = Some(now);
@@ -727,7 +738,8 @@ static PACED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::n
 
 /// The turns each thread took (tests: a round takes one).
 #[cfg(test)]
-static TURNS_TAKEN: std::sync::Mutex<Vec<(std::thread::ThreadId, usize)>> = std::sync::Mutex::new(Vec::new());
+static TURNS_TAKEN: std::sync::Mutex<Vec<(std::thread::ThreadId, usize)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// The turns this thread took (tests).
 #[cfg(all(test, unix))]
@@ -856,7 +868,9 @@ impl ProbeGate {
 impl ProbeGateV6 {
     /// See [`ProbeGate::enter_until`].
     fn enter_until(deadline: Instant) -> Option<Self> {
-        enter_gate_as(&PROBES_IN_FLIGHT_V6, &PROBE_TURN_V6, deadline, || ProbeGateV6)
+        enter_gate_as(&PROBES_IN_FLIGHT_V6, &PROBE_TURN_V6, deadline, || {
+            ProbeGateV6
+        })
     }
 }
 
@@ -899,7 +913,12 @@ fn set_hops(sock: &socket2::Socket, addr: SocketAddr, hops: u8) -> io::Result<()
 
 /// `setsockopt` of an `int` option.
 #[cfg(unix)]
-fn set_int(sock: &socket2::Socket, level: libc::c_int, opt: libc::c_int, v: libc::c_int) -> io::Result<()> {
+fn set_int(
+    sock: &socket2::Socket,
+    level: libc::c_int,
+    opt: libc::c_int,
+    v: libc::c_int,
+) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     // SAFETY: a valid fd and a c_int option value of the size given.
     let rc = unsafe {
@@ -1341,7 +1360,8 @@ unsafe fn errqueue_entry(m: &libc::msghdr, v6: bool) -> Option<(u8, u8, IpAddr)>
             std::mem::size_of::<libc::sockaddr_in>(),
         )
     };
-    let need = libc::CMSG_LEN((std::mem::size_of::<libc::sock_extended_err>() + addr_len) as u32) as usize;
+    let need =
+        libc::CMSG_LEN((std::mem::size_of::<libc::sock_extended_err>() + addr_len) as u32) as usize;
     let mut c = libc::CMSG_FIRSTHDR(m);
     while !c.is_null() {
         let h = &*c;
@@ -1380,7 +1400,13 @@ fn tcp_info(fd: i32, b: &mut [u8; TCP_INFO_BUF]) -> io::Result<usize> {
     let mut len = b.len() as libc::socklen_t;
     // SAFETY: `b` and `len` are valid for the size given; the kernel writes at most `len` bytes.
     let rc = unsafe {
-        libc::getsockopt(fd, libc::IPPROTO_TCP, TCP_INFO_PRIVATE, b.as_mut_ptr().cast(), &mut len)
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            TCP_INFO_PRIVATE,
+            b.as_mut_ptr().cast(),
+            &mut len,
+        )
     };
     if rc != 0 {
         return Err(io::Error::last_os_error());
@@ -1404,7 +1430,10 @@ fn isn_from(b: &[u8]) -> io::Result<Option<u32>> {
     if b.len() < TCP_INFO_NEEDED {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("TCP_INFO wrote {} bytes, not the {TCP_INFO_NEEDED} needed", b.len()),
+            format!(
+                "TCP_INFO wrote {} bytes, not the {TCP_INFO_NEEDED} needed",
+                b.len()
+            ),
         ));
     }
     if b[0] != TCPS_SYN_SENT {
@@ -1553,7 +1582,9 @@ fn read_icmp(fd: i32, dst: SocketAddr, probes: &mut [Probe]) {
             continue;
         };
         // SAFETY: the kernel wrote a sockaddr of the socket's family into `from`.
-        let Some(sender) = (unsafe { sockaddr_ip((&from as *const libc::sockaddr_storage).cast()) }) else {
+        let Some(sender) =
+            (unsafe { sockaddr_ip((&from as *const libc::sockaddr_storage).cast()) })
+        else {
             continue;
         };
         for p in probes.iter_mut() {
@@ -1577,11 +1608,14 @@ fn observe(
     use std::os::fd::AsRawFd;
     // Before any probe leaves: its copy of the answers.
     #[cfg(target_os = "macos")]
-    let ic = icmp_socket(addr.is_ipv6())
-        .map_err(|e| format!("an ICMP socket to read the probes' errors could not be opened: {e}"))?;
+    let ic = icmp_socket(addr.is_ipv6()).map_err(|e| {
+        format!("an ICMP socket to read the probes' errors could not be opened: {e}")
+    })?;
     let mut probes = Vec::new();
     for t in hops..=hops.saturating_add(extra) {
-        probes.push(Probe::open(addr, t, pin).map_err(|e| format!("a probe could not be sent: {e}"))?);
+        probes.push(
+            Probe::open(addr, t, pin).map_err(|e| format!("a probe could not be sent: {e}"))?,
+        );
     }
     #[cfg(target_os = "macos")]
     distinct_isns(&probes.iter().map(|p| p.isn).collect::<Vec<_>>())?;
@@ -1590,9 +1624,17 @@ fn observe(
         let left = end.saturating_duration_since(Instant::now());
         let seen: Vec<(u8, Option<ProbeOutcome>)> = probes
             .iter()
-            .map(|p| (p.ttl, p.end.as_ref().map(|_| settle(p.end.clone(), &p.icmp))))
+            .map(|p| {
+                (
+                    p.ttl,
+                    p.end.as_ref().map(|_| settle(p.end.clone(), &p.icmp)),
+                )
+            })
             .collect();
-        if left.is_zero() || probes.iter().all(|p| p.end.is_some()) || decided(addr.ip(), hops, &seen) {
+        if left.is_zero()
+            || probes.iter().all(|p| p.end.is_some())
+            || decided(addr.ip(), hops, &seen)
+        {
             break;
         }
         let mut pf: Vec<libc::pollfd> = probes
@@ -1697,7 +1739,12 @@ fn observe(
         let left = end.saturating_duration_since(Instant::now());
         let seen: Vec<(u8, Option<ProbeOutcome>)> = probes
             .iter()
-            .map(|p| (p.ttl, p.end.as_ref().map(|_| settle(p.end.clone(), &p.icmp))))
+            .map(|p| {
+                (
+                    p.ttl,
+                    p.end.as_ref().map(|_| settle(p.end.clone(), &p.icmp)),
+                )
+            })
             .collect();
         if left.is_zero()
             || probes.iter().all(|p| p.end.is_some())
@@ -2164,11 +2211,16 @@ mod tests {
             Verdict::NoEvidence(w) => w,
             v => panic!("{v:?}"),
         };
-        let quiet: Vec<Obs> = (0..6).map(|i| o(2 + i % 3, ProbeOutcome::TimedOut)).collect();
+        let quiet: Vec<Obs> = (0..6)
+            .map(|i| o(2 + i % 3, ProbeOutcome::TimedOut))
+            .collect();
         assert!(only_silence(&why(&quiet)), "{}", why(&quiet));
         assert!(only_silence(&why(&quiet[..3])));
         for mixed in [
-            vec![o(2, ProbeOutcome::TimedOut), o(3, ProbeOutcome::Unreachable)],
+            vec![
+                o(2, ProbeOutcome::TimedOut),
+                o(3, ProbeOutcome::Unreachable),
+            ],
             vec![o(2, ProbeOutcome::TimedOut), o(3, ProbeOutcome::Connected)],
             vec![o(2, ProbeOutcome::TimedOut), icmp(3, 3, 3, R4)],
             vec![o(2, ProbeOutcome::TimedOut), o(3, ProbeOutcome::Echoed)],
@@ -2176,7 +2228,9 @@ mod tests {
         ] {
             assert!(!only_silence(&why(&mixed)), "{}", why(&mixed));
         }
-        assert!(!only_silence("a probe failed: Network is unreachable (os error 101)"));
+        assert!(!only_silence(
+            "a probe failed: Network is unreachable (os error 101)"
+        ));
     }
 
     fn te(ttl: u8) -> Obs {
@@ -2202,32 +2256,94 @@ mod tests {
         use ProbeOutcome::*;
         assert_eq!(far_at(&rule(D4, 2, &[te(2)])), Some(2));
         assert_eq!(far_at(&rule(D4, 2, &[o(2, TimedOut), te(3)])), Some(3));
-        assert_eq!(far_at(&rule(D4, 2, &[te(2), o(5, Connected)])), Some(2), "an answer beyond");
-        assert_eq!(far_at(&rule(D4, 2, &[o(2, TimedOut), te(3), o(4, Connected)])), Some(3));
-        assert_eq!(rule(D4, 2, &[o(2, Connected), te(3)]), Verdict::Near("accepted a connection"));
-        assert_eq!(rule(D4, 2, &[o(1, Refused)]), Verdict::Near("refused a connection"));
-        assert_eq!(rule(D4, 2, &[o(2, Reset), te(2)]), Verdict::Near("reset a connection"));
-        assert!(matches!(rule(D4, 2, &[o(2, TimedOut)]), Verdict::NoEvidence(_)), "silence");
-        assert!(matches!(rule(D4, 2, &[]), Verdict::NoEvidence(_)), "nothing");
-        assert!(refused(&rule(D4, 2, &[o(2, TimedOut), o(3, Connected)])), "an answer only beyond N");
-        assert!(refused(&rule(D4, 2, &[icmp(2, 3, 1, R4)])), "destination unreachable");
-        assert!(refused(&rule(D4, 2, &[icmp(2, 3, 13, R4)])), "administratively prohibited");
-        assert!(refused(&rule(D4, 2, &[icmp(2, 11, 1, R4)])), "reassembly time exceeded");
-        assert!(refused(&rule(D4, 2, &[icmp(2, 11, 0, D4)])), "time exceeded from D");
+        assert_eq!(
+            far_at(&rule(D4, 2, &[te(2), o(5, Connected)])),
+            Some(2),
+            "an answer beyond"
+        );
+        assert_eq!(
+            far_at(&rule(D4, 2, &[o(2, TimedOut), te(3), o(4, Connected)])),
+            Some(3)
+        );
+        assert_eq!(
+            rule(D4, 2, &[o(2, Connected), te(3)]),
+            Verdict::Near("accepted a connection")
+        );
+        assert_eq!(
+            rule(D4, 2, &[o(1, Refused)]),
+            Verdict::Near("refused a connection")
+        );
+        assert_eq!(
+            rule(D4, 2, &[o(2, Reset), te(2)]),
+            Verdict::Near("reset a connection")
+        );
+        assert!(
+            matches!(rule(D4, 2, &[o(2, TimedOut)]), Verdict::NoEvidence(_)),
+            "silence"
+        );
+        assert!(
+            matches!(rule(D4, 2, &[]), Verdict::NoEvidence(_)),
+            "nothing"
+        );
+        assert!(
+            refused(&rule(D4, 2, &[o(2, TimedOut), o(3, Connected)])),
+            "an answer only beyond N"
+        );
+        assert!(
+            refused(&rule(D4, 2, &[icmp(2, 3, 1, R4)])),
+            "destination unreachable"
+        );
+        assert!(
+            refused(&rule(D4, 2, &[icmp(2, 3, 13, R4)])),
+            "administratively prohibited"
+        );
+        assert!(
+            refused(&rule(D4, 2, &[icmp(2, 11, 1, R4)])),
+            "reassembly time exceeded"
+        );
+        assert!(
+            refused(&rule(D4, 2, &[icmp(2, 11, 0, D4)])),
+            "time exceeded from D"
+        );
         assert!(refused(&rule(D4, 2, &[te(1)])), "below N");
-        assert!(refused(&rule(D4, 2, &[o(2, Unreachable)])), "unreachable without its ICMP");
-        assert!(matches!(rule(D4, 2, &[o(3, Connected), te(4)]), Verdict::Failed(w) if w.contains("inconsistent")));
-        assert!(matches!(rule(D4, 2, &[o(2, Failed("EPERM".into()))]), Verdict::Failed(w) if w.contains("EPERM")));
-        for bad in ["0.0.0.0", "224.0.0.1", "255.255.255.255", "127.0.0.1", "2001:db8::99"] {
+        assert!(
+            refused(&rule(D4, 2, &[o(2, Unreachable)])),
+            "unreachable without its ICMP"
+        );
+        assert!(
+            matches!(rule(D4, 2, &[o(3, Connected), te(4)]), Verdict::Failed(w) if w.contains("inconsistent"))
+        );
+        assert!(
+            matches!(rule(D4, 2, &[o(2, Failed("EPERM".into()))]), Verdict::Failed(w) if w.contains("EPERM"))
+        );
+        for bad in [
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "127.0.0.1",
+            "2001:db8::99",
+        ] {
             let from: IpAddr = bad.parse().unwrap();
             assert!(refused(&rule(D4, 2, &[icmp(2, 11, 0, from)])), "{bad}");
         }
         // IPv6: Time Exceeded is type 3; IPv4's type 11 is not.
         assert_eq!(far_at(&rule(D6, 2, &[icmp(2, 3, 0, R6)])), Some(2));
-        assert!(refused(&rule(D6, 2, &[icmp(2, 11, 0, R6)])), "the IPv4 type on IPv6");
-        assert!(refused(&rule(D6, 2, &[icmp(2, 1, 3, R6)])), "address unreachable");
+        assert!(
+            refused(&rule(D6, 2, &[icmp(2, 11, 0, R6)])),
+            "the IPv4 type on IPv6"
+        );
+        assert!(
+            refused(&rule(D6, 2, &[icmp(2, 1, 3, R6)])),
+            "address unreachable"
+        );
         assert!(refused(&rule(D6, 2, &[icmp(2, 3, 0, D6)])), "from D");
-        for bad in ["::", "ff02::1", "::1", "::ffff:198.51.100.1", "198.51.100.1"] {
+        for bad in [
+            "::",
+            "ff02::1",
+            "::1",
+            "::ffff:198.51.100.1",
+            "198.51.100.1",
+        ] {
             let from: IpAddr = bad.parse().unwrap();
             assert!(refused(&rule(D6, 2, &[icmp(2, 3, 0, from)])), "{bad}");
         }
@@ -2246,7 +2362,11 @@ mod tests {
         b.local = Some(local);
         assert_eq!(
             rule(D4, 2, &[a, b]),
-            Verdict::Far(FarEvidence { ttl: 2, from: R4, local: Some(local) })
+            Verdict::Far(FarEvidence {
+                ttl: 2,
+                from: R4,
+                local: Some(local)
+            })
         );
     }
 
@@ -2273,7 +2393,11 @@ mod tests {
             Just(ProbeOutcome::Unreachable),
             Just(ProbeOutcome::TimedOut),
             Just(ProbeOutcome::Failed("x".into())),
-            (prop_oneof![Just(0u8), Just(1), Just(3), Just(4), Just(11), Just(12)], 0u8..3, any_ip())
+            (
+                prop_oneof![Just(0u8), Just(1), Just(3), Just(4), Just(11), Just(12)],
+                0u8..3,
+                any_ip()
+            )
                 .prop_map(|(kind, code, from)| ProbeOutcome::Icmp { kind, code, from }),
         ]
     }
@@ -2334,17 +2458,42 @@ mod tests {
     #[test]
     fn an_answer_dominates_any_queued_icmp_error() {
         let tex = [(11u8, 0u8, R4)];
-        for answer in [ProbeOutcome::Connected, ProbeOutcome::Refused, ProbeOutcome::Reset] {
+        for answer in [
+            ProbeOutcome::Connected,
+            ProbeOutcome::Refused,
+            ProbeOutcome::Reset,
+        ] {
             assert_eq!(settle(Some(answer.clone()), &tex), answer);
         }
         assert_eq!(
             settle(Some(ProbeOutcome::Unreachable), &tex),
-            ProbeOutcome::Icmp { kind: 11, code: 0, from: R4 }
+            ProbeOutcome::Icmp {
+                kind: 11,
+                code: 0,
+                from: R4
+            }
         );
-        assert_eq!(settle(Some(ProbeOutcome::Unreachable), &[tex[0], tex[0]]), ProbeOutcome::Icmp { kind: 11, code: 0, from: R4 });
-        assert!(matches!(settle(Some(ProbeOutcome::Unreachable), &[tex[0], (3, 1, R4)]), ProbeOutcome::Failed(_)));
-        assert_eq!(settle(Some(ProbeOutcome::Unreachable), &[]), ProbeOutcome::Unreachable);
-        assert_eq!(settle(None, &tex), ProbeOutcome::TimedOut, "a soft error alone");
+        assert_eq!(
+            settle(Some(ProbeOutcome::Unreachable), &[tex[0], tex[0]]),
+            ProbeOutcome::Icmp {
+                kind: 11,
+                code: 0,
+                from: R4
+            }
+        );
+        assert!(matches!(
+            settle(Some(ProbeOutcome::Unreachable), &[tex[0], (3, 1, R4)]),
+            ProbeOutcome::Failed(_)
+        ));
+        assert_eq!(
+            settle(Some(ProbeOutcome::Unreachable), &[]),
+            ProbeOutcome::Unreachable
+        );
+        assert_eq!(
+            settle(None, &tex),
+            ProbeOutcome::TimedOut,
+            "a soft error alone"
+        );
         // And so through the rule: the queued Time Exceeded of a probe that connected is near.
         let obs = [o(2, settle(Some(ProbeOutcome::Connected), &tex)), te(3)];
         assert!(matches!(rule(D4, 2, &obs), Verdict::Near(_)));
@@ -2356,13 +2505,50 @@ mod tests {
     #[test]
     fn a_round_ends_once_decided() {
         use ProbeOutcome::*;
-        let tex = || Some(Icmp { kind: 11, code: 0, from: R4 });
-        assert!(decided(D4, 2, &[(2, tex()), (3, None), (4, None)]), "TE at N");
-        assert!(!decided(D4, 2, &[(2, None), (3, tex()), (4, None)]), "N may still answer");
-        assert!(decided(D4, 2, &[(2, Some(TimedOut)), (3, tex()), (4, None)]));
-        assert!(decided(D4, 2, &[(2, Some(Refused)), (3, None), (4, None)]), "near");
-        assert!(!decided(D4, 2, &[(2, None), (3, Some(Connected)), (4, None)]), "an answer beyond N");
-        assert!(!decided(D4, 2, &[(2, Some(Icmp { kind: 3, code: 1, from: R4 })), (3, None), (4, None)]));
+        let tex = || {
+            Some(Icmp {
+                kind: 11,
+                code: 0,
+                from: R4,
+            })
+        };
+        assert!(
+            decided(D4, 2, &[(2, tex()), (3, None), (4, None)]),
+            "TE at N"
+        );
+        assert!(
+            !decided(D4, 2, &[(2, None), (3, tex()), (4, None)]),
+            "N may still answer"
+        );
+        assert!(decided(
+            D4,
+            2,
+            &[(2, Some(TimedOut)), (3, tex()), (4, None)]
+        ));
+        assert!(
+            decided(D4, 2, &[(2, Some(Refused)), (3, None), (4, None)]),
+            "near"
+        );
+        assert!(
+            !decided(D4, 2, &[(2, None), (3, Some(Connected)), (4, None)]),
+            "an answer beyond N"
+        );
+        assert!(!decided(
+            D4,
+            2,
+            &[
+                (
+                    2,
+                    Some(Icmp {
+                        kind: 3,
+                        code: 1,
+                        from: R4
+                    })
+                ),
+                (3, None),
+                (4, None)
+            ]
+        ));
         assert!(!decided(D4, 2, &[(2, None), (3, None), (4, None)]));
     }
 
@@ -2373,12 +2559,31 @@ mod tests {
     #[test]
     fn a_soft_icmp_error_ends_no_probe() {
         let e = |n: i32| Ok(Some(io::Error::from_raw_os_error(n)));
-        assert_eq!(socket_end(e(libc::EHOSTUNREACH), false, 1, libc::POLLERR), Some(ProbeOutcome::Unreachable));
-        assert_eq!(socket_end(e(libc::ECONNREFUSED), false, 0, libc::POLLERR), Some(ProbeOutcome::Refused));
-        assert_eq!(socket_end(Ok(None), true, 1, libc::POLLOUT | libc::POLLERR), Some(ProbeOutcome::Connected));
-        assert_eq!(socket_end(Ok(None), false, 1, libc::POLLERR), None, "soft error: not ended");
-        assert!(matches!(socket_end(Ok(None), false, 0, libc::POLLHUP), Some(ProbeOutcome::Failed(_))));
-        assert!(matches!(socket_end(Err(io::Error::other("x")), false, 0, 0), Some(ProbeOutcome::Failed(_))));
+        assert_eq!(
+            socket_end(e(libc::EHOSTUNREACH), false, 1, libc::POLLERR),
+            Some(ProbeOutcome::Unreachable)
+        );
+        assert_eq!(
+            socket_end(e(libc::ECONNREFUSED), false, 0, libc::POLLERR),
+            Some(ProbeOutcome::Refused)
+        );
+        assert_eq!(
+            socket_end(Ok(None), true, 1, libc::POLLOUT | libc::POLLERR),
+            Some(ProbeOutcome::Connected)
+        );
+        assert_eq!(
+            socket_end(Ok(None), false, 1, libc::POLLERR),
+            None,
+            "soft error: not ended"
+        );
+        assert!(matches!(
+            socket_end(Ok(None), false, 0, libc::POLLHUP),
+            Some(ProbeOutcome::Failed(_))
+        ));
+        assert!(matches!(
+            socket_end(Err(io::Error::other("x")), false, 0, 0),
+            Some(ProbeOutcome::Failed(_))
+        ));
     }
 
     /// The decision's rounds, staged: the first that decides ends it; a second round follows one
@@ -2388,27 +2593,54 @@ mod tests {
         let addr: SocketAddr = "192.0.2.1:443".parse().unwrap();
         let far = Instant::now() + Duration::from_secs(30);
         let p = FixedProbe::far();
-        assert_eq!(far_at(&decide_until(&*p, addr, 2, &Pin::default(), far)), Some(2));
+        assert_eq!(
+            far_at(&decide_until(&*p, addr, 2, &Pin::default(), far)),
+            Some(2)
+        );
         assert_eq!(*p.asked.lock().unwrap(), vec![(addr, 2)]);
         // Round 1 silent (the routers' ICMP rate limit), round 2 a Time Exceeded: far.
         let p = FixedProbe::rounds(vec![vec![], vec![(0, None)]], None);
-        assert_eq!(far_at(&decide_until(&*p, addr, 2, &Pin::default(), far)), Some(2));
+        assert_eq!(
+            far_at(&decide_until(&*p, addr, 2, &Pin::default(), far)),
+            Some(2)
+        );
         // Round 1 silent, round 2 an answer within the limit: near.
         let p = FixedProbe::rounds(vec![vec![], vec![(0, Some(ProbeOutcome::Connected))]], None);
-        assert!(matches!(decide_until(&*p, addr, 2, &Pin::default(), far), Verdict::Near(_)));
+        assert!(matches!(
+            decide_until(&*p, addr, 2, &Pin::default(), far),
+            Verdict::Near(_)
+        ));
         // Round 1 a Time Exceeded at N + 1, round 2 an answer at N: decided after round 1.
-        let p = FixedProbe::rounds(vec![vec![(1, None)], vec![(0, Some(ProbeOutcome::Connected))]], None);
-        assert_eq!(far_at(&decide_until(&*p, addr, 2, &Pin::default(), far)), Some(3));
+        let p = FixedProbe::rounds(
+            vec![vec![(1, None)], vec![(0, Some(ProbeOutcome::Connected))]],
+            None,
+        );
+        assert_eq!(
+            far_at(&decide_until(&*p, addr, 2, &Pin::default(), far)),
+            Some(3)
+        );
         // Silence twice: no evidence.
         let p = FixedProbe::answering(ProbeOutcome::TimedOut);
-        assert!(matches!(decide_until(&*p, addr, 2, &Pin::default(), far), Verdict::NoEvidence(_)));
+        assert!(matches!(
+            decide_until(&*p, addr, 2, &Pin::default(), far),
+            Verdict::NoEvidence(_)
+        ));
         // Out of time: asked nothing.
         let p = FixedProbe::far();
-        let v = decide_until(&*p, addr, 2, &Pin::default(), Instant::now() - Duration::from_millis(1));
+        let v = decide_until(
+            &*p,
+            addr,
+            2,
+            &Pin::default(),
+            Instant::now() - Duration::from_millis(1),
+        );
         assert_eq!(v, Verdict::Failed(OUT_OF_TIME.into()));
         assert!(p.asked.lock().unwrap().is_empty());
         // The pin is handed to the probe; an IPv4-mapped destination is probed as IPv4.
-        let pin = Pin { source: Some("192.0.2.9".parse().unwrap()), interface: Some(7) };
+        let pin = Pin {
+            source: Some("192.0.2.9".parse().unwrap()),
+            interface: Some(7),
+        };
         let p = FixedProbe::far();
         decide_until(&*p, "[::ffff:192.0.2.1]:443".parse().unwrap(), 2, &pin, far);
         assert_eq!(*p.pins.lock().unwrap(), vec![pin]);
@@ -2423,7 +2655,16 @@ mod tests {
         struct Broken(u32);
         impl NearProbe for Broken {
             #[allow(clippy::too_many_arguments)]
-            fn round(&self, round: u32, _: SocketAddr, hops: u8, _: u8, _: &Pin, _: Duration, _: Instant) -> Result<Vec<Obs>, String> {
+            fn round(
+                &self,
+                round: u32,
+                _: SocketAddr,
+                hops: u8,
+                _: u8,
+                _: &Pin,
+                _: Duration,
+                _: Instant,
+            ) -> Result<Vec<Obs>, String> {
                 if round >= self.0 {
                     Err("no ICMP socket".into())
                 } else {
@@ -2436,8 +2677,13 @@ mod tests {
         }
         let addr: SocketAddr = "192.0.2.1:443".parse().unwrap();
         let far = Instant::now() + Duration::from_secs(30);
-        assert!(matches!(decide_until(&Broken(0), addr, 2, &Pin::default(), far), Verdict::Failed(w) if w.contains("ICMP socket")));
-        assert!(matches!(decide_until(&Broken(1), addr, 2, &Pin::default(), far), Verdict::NoEvidence(_)));
+        assert!(
+            matches!(decide_until(&Broken(0), addr, 2, &Pin::default(), far), Verdict::Failed(w) if w.contains("ICMP socket"))
+        );
+        assert!(matches!(
+            decide_until(&Broken(1), addr, 2, &Pin::default(), far),
+            Verdict::NoEvidence(_)
+        ));
     }
 
     /// Windows probe errors (review r3 G1/G2): WSAECONNREFUSED and WSAECONNRESET are answers,
@@ -2621,37 +2867,111 @@ mod tests {
         let addr: SocketAddr = "192.0.2.1:443".parse().unwrap();
         let far = Instant::now() + Duration::from_secs(30);
         let run = |round: Vec<(u8, Option<ProbeOutcome>)>| {
-            decide_until(&*FixedProbe::staged(round, None), addr, 2, &Pin::default(), far)
+            decide_until(
+                &*FixedProbe::staged(round, None),
+                addr,
+                2,
+                &Pin::default(),
+                far,
+            )
         };
         let d = addr.ip();
         let ans = |k: u8| (k, Some(Connected));
         // BASE: the near host answers at 2; far and far4 get r2's (r3's) Time Exceeded.
-        assert!(matches!(run(vec![ans(0), ans(1), ans(2)]), Verdict::Near(_)), "near");
-        assert_eq!(far_at(&run(vec![(0, None), (1, None), ans(2)])), Some(2), "far4");
-        assert_eq!(far_at(&run(vec![(0, None), ans(1), ans(2)])), Some(2), "far");
+        assert!(
+            matches!(run(vec![ans(0), ans(1), ans(2)]), Verdict::Near(_)),
+            "near"
+        );
+        assert_eq!(
+            far_at(&run(vec![(0, None), (1, None), ans(2)])),
+            Some(2),
+            "far4"
+        );
+        assert_eq!(
+            far_at(&run(vec![(0, None), ans(1), ans(2)])),
+            Some(2),
+            "far"
+        );
         // r2silent: r2 sends no Time Exceeded; the far host (hop 3) answers at 3 only: refused;
         // far4 gets r3's at 3: far.
         assert!(refused(&run(vec![ans(1), ans(2)])), "far, r2 silent");
-        assert_eq!(far_at(&run(vec![(1, None), ans(2)])), Some(3), "far4, r2 silent");
+        assert_eq!(
+            far_at(&run(vec![(1, None), ans(2)])),
+            Some(3),
+            "far4, r2 silent"
+        );
         // silent: no router sends any: refused.
         assert!(refused(&run(vec![ans(2)])), "far4, all silent");
         // HMIN / HBPF / H2b / H4 / H8: the near host drops (or delays, or answers with a hop
         // limit of 1) every low-TTL SYN: silence, refused.
         assert!(refused(&run(vec![])), "IP_MINTTL, cBPF, TTL filters, delay");
         // H2 / H7: TTL < 2 dropped (on the host or by r1): answers only beyond N: refused.
-        assert!(refused(&run(vec![ans(1), ans(2)])), "TTL filter, on-path drop");
+        assert!(
+            refused(&run(vec![ans(1), ans(2)])),
+            "TTL filter, on-path drop"
+        );
         // H5 / H5b: low-TTL SYNs rejected with a Destination Unreachable (host, net, admin, port
         // unreachable: the last reads as refused, near).
         for (kind, code) in [(3u8, 1u8), (3, 0), (3, 13)] {
-            assert!(refused(&run(vec![(0, Some(Icmp { kind, code, from: d })), ans(1)])), "{kind}/{code}");
-            assert!(refused(&run(vec![(0, Some(Icmp { kind, code, from: R4 })), ans(1)])), "{kind}/{code} from r1");
+            assert!(
+                refused(&run(vec![
+                    (
+                        0,
+                        Some(Icmp {
+                            kind,
+                            code,
+                            from: d
+                        })
+                    ),
+                    ans(1)
+                ])),
+                "{kind}/{code}"
+            );
+            assert!(
+                refused(&run(vec![
+                    (
+                        0,
+                        Some(Icmp {
+                            kind,
+                            code,
+                            from: R4
+                        })
+                    ),
+                    ans(1)
+                ])),
+                "{kind}/{code} from r1"
+            );
         }
         // H6: r1 normalises every TTL to 64: answers everywhere, near.
-        assert!(matches!(run(vec![ans(0), ans(1), ans(2)]), Verdict::Near(_)));
+        assert!(matches!(
+            run(vec![ans(0), ans(1), ans(2)]),
+            Verdict::Near(_)
+        ));
         // A2 / A3 / A4: a forged Time Exceeded from D, code 1, a Destination Unreachable: refused.
-        assert!(refused(&run(vec![(0, Some(Icmp { kind: 11, code: 0, from: d }))])));
-        assert!(refused(&run(vec![(0, Some(Icmp { kind: 11, code: 1, from: R4 }))])));
-        assert!(refused(&run(vec![(0, Some(Icmp { kind: 3, code: 1, from: R4 }))])));
+        assert!(refused(&run(vec![(
+            0,
+            Some(Icmp {
+                kind: 11,
+                code: 0,
+                from: d
+            })
+        )])));
+        assert!(refused(&run(vec![(
+            0,
+            Some(Icmp {
+                kind: 11,
+                code: 1,
+                from: R4
+            })
+        )])));
+        assert!(refused(&run(vec![(
+            0,
+            Some(Icmp {
+                kind: 3,
+                code: 1,
+                from: R4
+            })
+        )])));
         // A5 / A6: wrong ISN or source port: the kernel matches nothing, silence: refused.
         assert!(refused(&run(vec![])));
         // A1c: a forged Time Exceeded racing the near host's SYN-ACK: whichever probe the answer
@@ -2659,10 +2979,24 @@ mod tests {
         assert!(matches!(run(vec![ans(0), (1, None)]), Verdict::Near(_)));
         // C1: a container behind DNAT on the near host: Linux rewrites the Time Exceeded's
         // source to D: refused.
-        assert!(refused(&run(vec![(0, Some(Icmp { kind: 11, code: 0, from: d })), ans(1)])));
+        assert!(refused(&run(vec![
+            (
+                0,
+                Some(Icmp {
+                    kind: 11,
+                    code: 0,
+                    from: d
+                })
+            ),
+            ans(1)
+        ])));
         // A1 / A7 (documented, assumption 1): a forger who sees the SYN (root on the near host,
         // a hostile LAN) and drops it, then forges a Time Exceeded from another address: far.
-        assert_eq!(far_at(&run(vec![(0, None)])), Some(2), "forged: indistinguishable");
+        assert_eq!(
+            far_at(&run(vec![(0, None)])),
+            Some(2),
+            "forged: indistinguishable"
+        );
     }
 
     /// Induced loss (`loss_lab.sh`, r2 netem 50-90 %): a near host's answers lost leave silence or
@@ -2673,7 +3007,12 @@ mod tests {
         let addr: SocketAddr = "192.0.2.1:443".parse().unwrap();
         let far = Instant::now() + Duration::from_secs(30);
         let answered = |k: u8| (k, Some(ProbeOutcome::Connected));
-        let near_rounds = [vec![], vec![answered(1)], vec![answered(2)], vec![answered(1), answered(2)]];
+        let near_rounds = [
+            vec![],
+            vec![answered(1)],
+            vec![answered(2)],
+            vec![answered(1), answered(2)],
+        ];
         for r1 in &near_rounds {
             for r2 in &near_rounds {
                 let p = FixedProbe::rounds(vec![r1.clone(), r2.clone()], None);
@@ -2682,7 +3021,10 @@ mod tests {
             }
         }
         let p = FixedProbe::rounds(vec![vec![], vec![(1, None)]], None);
-        assert_eq!(far_at(&decide_until(&*p, addr, 2, &Pin::default(), far)), Some(3));
+        assert_eq!(
+            far_at(&decide_until(&*p, addr, 2, &Pin::default(), far)),
+            Some(3)
+        );
     }
 
     /// A listener on loopback is zero hops away: the probes connect (near); a loopback port with
@@ -2693,10 +3035,21 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let turns = turns_taken();
-        assert_eq!(decide(&TtlProbe, addr, 2), Verdict::Near("accepted a connection"));
+        assert_eq!(
+            decide(&TtlProbe, addr, 2),
+            Verdict::Near("accepted a connection")
+        );
         assert_eq!(turns_taken(), turns + 1);
         let obs = TtlProbe
-            .round(0, addr, 2, EXTRA_HOPS, &Pin::default(), PROBE_TIMEOUT, Instant::now() + DECIDE_BUDGET)
+            .round(
+                0,
+                addr,
+                2,
+                EXTRA_HOPS,
+                &Pin::default(),
+                PROBE_TIMEOUT,
+                Instant::now() + DECIDE_BUDGET,
+            )
             .unwrap();
         assert_eq!(obs.iter().map(|o| o.ttl).collect::<Vec<_>>(), vec![2, 3, 4]);
         // The round ends once decided (the answer at 2): the others may still be pending.
@@ -2716,16 +3069,38 @@ mod tests {
         let lo: IpAddr = "127.0.0.1".parse().unwrap();
         let interface = interface_of(lo).unwrap();
         assert!(interface.is_some(), "loopback's interface");
-        let pin = Pin { source: Some(lo), interface };
+        let pin = Pin {
+            source: Some(lo),
+            interface,
+        };
         let obs = TtlProbe
-            .round(0, addr, 2, 0, &pin, PROBE_TIMEOUT, Instant::now() + DECIDE_BUDGET)
+            .round(
+                0,
+                addr,
+                2,
+                0,
+                &pin,
+                PROBE_TIMEOUT,
+                Instant::now() + DECIDE_BUDGET,
+            )
             .unwrap();
         assert_eq!(obs[0].outcome, ProbeOutcome::Connected, "{obs:?}");
         assert_eq!(obs[0].local.unwrap().ip(), lo);
         // A source this host does not hold: the round cannot be sent (refused).
-        let pin = Pin { source: Some("192.0.2.200".parse().unwrap()), interface: None };
+        let pin = Pin {
+            source: Some("192.0.2.200".parse().unwrap()),
+            interface: None,
+        };
         let e = TtlProbe
-            .round(0, addr, 2, 0, &pin, PROBE_TIMEOUT, Instant::now() + DECIDE_BUDGET)
+            .round(
+                0,
+                addr,
+                2,
+                0,
+                &pin,
+                PROBE_TIMEOUT,
+                Instant::now() + DECIDE_BUDGET,
+            )
             .unwrap_err();
         assert!(e.contains("could not be sent"), "{e}");
         assert_eq!(interface_of("192.0.2.200".parse().unwrap()).unwrap(), None);
@@ -2733,17 +3108,40 @@ mod tests {
         // not leave by the default route on macOS (no route on lo0); on Linux the option is set
         // (an IPv6 one in the wrong byte order failed) but does not steer TCP.
         let public: SocketAddr = "192.0.2.1:443".parse().unwrap();
-        let pin = Pin { source: None, interface };
-        let r = TtlProbe.round(0, public, 64, 0, &pin, Duration::from_millis(300), Instant::now() + DECIDE_BUDGET);
+        let pin = Pin {
+            source: None,
+            interface,
+        };
+        let r = TtlProbe.round(
+            0,
+            public,
+            64,
+            0,
+            &pin,
+            Duration::from_millis(300),
+            Instant::now() + DECIDE_BUDGET,
+        );
         eprintln!("held to loopback's interface: {r:?}");
         #[cfg(target_os = "macos")]
-        assert!(matches!(&r, Ok(o) if matches!(&o[0].outcome, ProbeOutcome::Failed(_))), "{r:?}");
+        assert!(
+            matches!(&r, Ok(o) if matches!(&o[0].outcome, ProbeOutcome::Failed(_))),
+            "{r:?}"
+        );
         #[cfg(any(target_os = "linux", target_os = "android"))]
         assert!(r.is_ok(), "{r:?}");
         if let Some(i) = interface {
             let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
             let sock = new_socket(v6).unwrap();
-            pin_socket(&sock, v6, &Pin { source: None, interface: Some(i) }, 0).expect("the IPv6 interface pin");
+            pin_socket(
+                &sock,
+                v6,
+                &Pin {
+                    source: None,
+                    interface: Some(i),
+                },
+                0,
+            )
+            .expect("the IPv6 interface pin");
         }
     }
 
@@ -2786,19 +3184,38 @@ mod tests {
         let turns = turns_taken();
         let t = Instant::now();
         // Other tests' probes share the gate: time enough for two turns however busy it is.
-        let v = decide_until(&TtlProbe, dst, 64, &Pin::default(), t + Duration::from_secs(30));
+        let v = decide_until(
+            &TtlProbe,
+            dst,
+            64,
+            &Pin::default(),
+            t + Duration::from_secs(30),
+        );
         eprintln!("{dst} at 64 hops: {v:?} in {:?}", t.elapsed());
         if matches!(&v, Verdict::Failed(w) if w.contains("before any packet")) {
             crate::skipped(format!("no route to {dst} here: {v:?}"));
             return;
         }
-        assert!(matches!(&v, Verdict::NoEvidence(w) if w.contains("6 probes")), "{v:?}");
+        assert!(
+            matches!(&v, Verdict::NoEvidence(w) if w.contains("6 probes")),
+            "{v:?}"
+        );
         assert_eq!(turns_taken(), turns + 2);
         // A deadline that leaves no room for the second round ends the decision with the first's.
         let t = Instant::now();
-        let v = decide_until(&TtlProbe, dst, 64, &Pin::default(), t + Duration::from_millis(1200));
+        let v = decide_until(
+            &TtlProbe,
+            dst,
+            64,
+            &Pin::default(),
+            t + Duration::from_millis(1200),
+        );
         assert!(!matches!(v, Verdict::Far(_) | Verdict::Near(_)), "{v:?}");
-        assert!(t.elapsed() < Duration::from_millis(1700), "{:?}", t.elapsed());
+        assert!(
+            t.elapsed() < Duration::from_millis(1700),
+            "{:?}",
+            t.elapsed()
+        );
     }
 
     /// An IPv4-mapped destination is probed as its IPv4 address (review round 2, probe-2: an
@@ -2817,7 +3234,15 @@ mod tests {
             .parse()
             .unwrap();
         let obs = TtlProbe
-            .round(0, local, 2, 0, &Pin::default(), PROBE_TIMEOUT, Instant::now() + DECIDE_BUDGET)
+            .round(
+                0,
+                local,
+                2,
+                0,
+                &Pin::default(),
+                PROBE_TIMEOUT,
+                Instant::now() + DECIDE_BUDGET,
+            )
             .unwrap();
         assert!(obs[0].local.is_some_and(|a| a.is_ipv4()), "{obs:?}");
         assert!(matches!(decide(&TtlProbe, local, 2), Verdict::Near(_)));
@@ -2832,9 +3257,17 @@ mod tests {
         let build = |origin: u8, v6: bool, short: bool| -> Option<(u8, u8, IpAddr)> {
             let mut cbuf = [0u64; 64];
             let (level, kind, alen) = if v6 {
-                (libc::IPPROTO_IPV6, libc::IPV6_RECVERR, std::mem::size_of::<libc::sockaddr_in6>())
+                (
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_RECVERR,
+                    std::mem::size_of::<libc::sockaddr_in6>(),
+                )
             } else {
-                (libc::IPPROTO_IP, libc::IP_RECVERR, std::mem::size_of::<libc::sockaddr_in>())
+                (
+                    libc::IPPROTO_IP,
+                    libc::IP_RECVERR,
+                    std::mem::size_of::<libc::sockaddr_in>(),
+                )
             };
             let full = std::mem::size_of::<libc::sock_extended_err>() + alen;
             // SAFETY: a zeroed msghdr over our buffer; the CMSG macros stay within it.
@@ -2845,7 +3278,8 @@ mod tests {
                 let c = libc::CMSG_FIRSTHDR(&m);
                 (*c).cmsg_level = level;
                 (*c).cmsg_type = kind;
-                (*c).cmsg_len = libc::CMSG_LEN(if short { full as u32 - 4 } else { full as u32 }) as _;
+                (*c).cmsg_len =
+                    libc::CMSG_LEN(if short { full as u32 - 4 } else { full as u32 }) as _;
                 let e = libc::CMSG_DATA(c) as *mut libc::sock_extended_err;
                 (*e).ee_origin = origin;
                 (*e).ee_type = if v6 { 3 } else { 11 };
@@ -2854,7 +3288,10 @@ mod tests {
                 if v6 {
                     let a = &mut *(off as *mut libc::sockaddr_in6);
                     a.sin6_family = libc::AF_INET6 as _;
-                    a.sin6_addr.s6_addr = "2001:db8::99".parse::<std::net::Ipv6Addr>().unwrap().octets();
+                    a.sin6_addr.s6_addr = "2001:db8::99"
+                        .parse::<std::net::Ipv6Addr>()
+                        .unwrap()
+                        .octets();
                 } else {
                     let a = &mut *(off as *mut libc::sockaddr_in);
                     a.sin_family = libc::AF_INET as _;
@@ -2863,11 +3300,29 @@ mod tests {
                 errqueue_entry(&m, v6)
             }
         };
-        assert_eq!(build(libc::SO_EE_ORIGIN_ICMP, false, false), Some((11, 0, R4)));
-        assert_eq!(build(libc::SO_EE_ORIGIN_ICMP6, true, false), Some((3, 0, R6)));
-        assert_eq!(build(libc::SO_EE_ORIGIN_LOCAL, false, false), None, "a local error");
-        assert_eq!(build(libc::SO_EE_ORIGIN_ICMP6, false, false), None, "ICMPv6 on IPv4");
-        assert_eq!(build(libc::SO_EE_ORIGIN_ICMP, false, true), None, "cut short");
+        assert_eq!(
+            build(libc::SO_EE_ORIGIN_ICMP, false, false),
+            Some((11, 0, R4))
+        );
+        assert_eq!(
+            build(libc::SO_EE_ORIGIN_ICMP6, true, false),
+            Some((3, 0, R6))
+        );
+        assert_eq!(
+            build(libc::SO_EE_ORIGIN_LOCAL, false, false),
+            None,
+            "a local error"
+        );
+        assert_eq!(
+            build(libc::SO_EE_ORIGIN_ICMP6, false, false),
+            None,
+            "ICMPv6 on IPv4"
+        );
+        assert_eq!(
+            build(libc::SO_EE_ORIGIN_ICMP, false, true),
+            None,
+            "cut short"
+        );
     }
 
     /// macOS: the initial sequence number is read only from enough bytes, in `SYN_SENT`, and
@@ -2892,8 +3347,19 @@ mod tests {
 
     /// An ICMP error as macOS's ICMP socket hands it over, IPv4 (with its IP header) and ICMPv6.
     #[allow(clippy::too_many_arguments)]
-    fn datagram_v4(kind: u8, code: u8, src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, seq: u32, proto: u8) -> Vec<u8> {
-        let mut b = vec![0x45, 0, 0, 56, 0, 0, 0, 0, 64, 1, 0, 0, 198, 51, 100, 1, 192, 0, 2, 9];
+    fn datagram_v4(
+        kind: u8,
+        code: u8,
+        src: [u8; 4],
+        dst: [u8; 4],
+        sport: u16,
+        dport: u16,
+        seq: u32,
+        proto: u8,
+    ) -> Vec<u8> {
+        let mut b = vec![
+            0x45, 0, 0, 56, 0, 0, 0, 0, 64, 1, 0, 0, 198, 51, 100, 1, 192, 0, 2, 9,
+        ];
         b.extend([kind, code, 0, 0, 0, 0, 0, 0]);
         b.extend([0x45, 0, 0, 60, 0, 0, 0, 0, 1, proto, 0, 0]);
         b.extend(src);
@@ -2910,24 +3376,67 @@ mod tests {
         let b = datagram_v4(11, 0, [192, 0, 2, 9], [192, 0, 2, 1], 40000, 443, 77, 6);
         assert_eq!(
             icmp_quote(&b, dst),
-            Some(Quote { kind: 11, code: 0, src: "192.0.2.9".parse().unwrap(), sport: 40000, seq: 77 })
+            Some(Quote {
+                kind: 11,
+                code: 0,
+                src: "192.0.2.9".parse().unwrap(),
+                sport: 40000,
+                seq: 77
+            })
         );
-        assert_eq!(icmp_quote(&datagram_v4(11, 0, [192, 0, 2, 9], [192, 0, 2, 2], 40000, 443, 77, 6), dst), None, "another destination");
-        assert_eq!(icmp_quote(&datagram_v4(11, 0, [192, 0, 2, 9], [192, 0, 2, 1], 40000, 80, 77, 6), dst), None, "another port");
-        assert_eq!(icmp_quote(&datagram_v4(11, 0, [192, 0, 2, 9], [192, 0, 2, 1], 40000, 443, 77, 17), dst), None, "not TCP");
+        assert_eq!(
+            icmp_quote(
+                &datagram_v4(11, 0, [192, 0, 2, 9], [192, 0, 2, 2], 40000, 443, 77, 6),
+                dst
+            ),
+            None,
+            "another destination"
+        );
+        assert_eq!(
+            icmp_quote(
+                &datagram_v4(11, 0, [192, 0, 2, 9], [192, 0, 2, 1], 40000, 80, 77, 6),
+                dst
+            ),
+            None,
+            "another port"
+        );
+        assert_eq!(
+            icmp_quote(
+                &datagram_v4(11, 0, [192, 0, 2, 9], [192, 0, 2, 1], 40000, 443, 77, 17),
+                dst
+            ),
+            None,
+            "not TCP"
+        );
         assert_eq!(icmp_quote(&b[..b.len() - 1], dst), None, "cut short");
         assert_eq!(icmp_quote(&[], dst), None);
         // ICMPv6: no outer header; the quoted IPv6 header's next header is TCP.
         let d6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
         let mut v6 = vec![3u8, 0, 0, 0, 0, 0, 0, 0, 0x60, 0, 0, 0, 0, 20, 6, 1];
-        v6.extend("2001:db8::9".parse::<std::net::Ipv6Addr>().unwrap().octets());
-        v6.extend("2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        v6.extend(
+            "2001:db8::9"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        );
+        v6.extend(
+            "2001:db8::1"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        );
         v6.extend(40001u16.to_be_bytes());
         v6.extend(443u16.to_be_bytes());
         v6.extend(99u32.to_be_bytes());
         assert_eq!(
             icmp_quote(&v6, d6),
-            Some(Quote { kind: 3, code: 0, src: "2001:db8::9".parse().unwrap(), sport: 40001, seq: 99 })
+            Some(Quote {
+                kind: 3,
+                code: 0,
+                src: "2001:db8::9".parse().unwrap(),
+                sport: 40001,
+                seq: 99
+            })
         );
         v6[14] = 17;
         assert_eq!(icmp_quote(&v6, d6), None, "not TCP");
@@ -2937,9 +3446,18 @@ mod tests {
         assert!(quotes(&q, local, Some(77)));
         assert!(!quotes(&q, local, Some(78)), "another ISN");
         assert!(!quotes(&q, local, None), "no ISN known");
-        assert!(!quotes(&q, "192.0.2.9:40001".parse().unwrap(), Some(77)), "another port");
-        assert!(!quotes(&q, "192.0.2.10:40000".parse().unwrap(), Some(77)), "another source");
-        assert!(quotes(&q, "0.0.0.0:40000".parse().unwrap(), Some(77)), "unbound source");
+        assert!(
+            !quotes(&q, "192.0.2.9:40001".parse().unwrap(), Some(77)),
+            "another port"
+        );
+        assert!(
+            !quotes(&q, "192.0.2.10:40000".parse().unwrap(), Some(77)),
+            "another source"
+        );
+        assert!(
+            quotes(&q, "0.0.0.0:40000".parse().unwrap(), Some(77)),
+            "unbound source"
+        );
     }
 
     /// macOS: a real probe in `SYN_SENT` has its initial sequence number read.
@@ -2962,12 +3480,26 @@ mod tests {
     #[test]
     fn an_unreachable_at_once_is_a_local_failure() {
         for e in [libc::EHOSTUNREACH, libc::ENETUNREACH, libc::EPERM] {
-            assert!(matches!(at_once(io::Error::from_raw_os_error(e)), ProbeOutcome::Failed(w) if w.contains("before any packet")));
+            assert!(
+                matches!(at_once(io::Error::from_raw_os_error(e)), ProbeOutcome::Failed(w) if w.contains("before any packet"))
+            );
         }
-        assert_eq!(at_once(io::Error::from_raw_os_error(libc::ECONNREFUSED)), ProbeOutcome::Refused);
-        assert_eq!(ended(&io::Error::from_raw_os_error(libc::EHOSTUNREACH)), ProbeOutcome::Unreachable);
-        assert_eq!(ended(&io::Error::from_raw_os_error(libc::ECONNRESET)), ProbeOutcome::Reset);
-        assert!(matches!(ended(&io::Error::from_raw_os_error(libc::EACCES)), ProbeOutcome::Failed(_)));
+        assert_eq!(
+            at_once(io::Error::from_raw_os_error(libc::ECONNREFUSED)),
+            ProbeOutcome::Refused
+        );
+        assert_eq!(
+            ended(&io::Error::from_raw_os_error(libc::EHOSTUNREACH)),
+            ProbeOutcome::Unreachable
+        );
+        assert_eq!(
+            ended(&io::Error::from_raw_os_error(libc::ECONNRESET)),
+            ProbeOutcome::Reset
+        );
+        assert!(matches!(
+            ended(&io::Error::from_raw_os_error(libc::EACCES)),
+            ProbeOutcome::Failed(_)
+        ));
         let (routes, _) = crate::routes::read_routing(&[]).unwrap();
         if let Some(g) = routes.iter().find_map(|r| match (r.prefix.len, r.hop) {
             (0, crate::routes::Hop::Via(g @ std::net::IpAddr::V4(_))) => Some(g),
@@ -3022,11 +3554,28 @@ mod tests {
         // Nothing listens there: had the probes been sent, they would have been refused (near).
         let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
         let t = Instant::now();
-        let r = TtlProbe.round(0, addr, 2, 2, &Pin::default(), PROBE_TIMEOUT, t + Duration::from_millis(300));
+        let r = TtlProbe.round(
+            0,
+            addr,
+            2,
+            2,
+            &Pin::default(),
+            PROBE_TIMEOUT,
+            t + Duration::from_millis(300),
+        );
         assert!(matches!(&r, Err(w) if w.contains("no turn")), "{r:?}");
         assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
-        let v = decide_until(&TtlProbe, addr, 2, &Pin::default(), Instant::now() + Duration::from_millis(300));
-        assert!(matches!(&v, Verdict::Failed(w) if w.contains("no turn")), "{v:?}");
+        let v = decide_until(
+            &TtlProbe,
+            addr,
+            2,
+            &Pin::default(),
+            Instant::now() + Duration::from_millis(300),
+        );
+        assert!(
+            matches!(&v, Verdict::Failed(w) if w.contains("no turn")),
+            "{v:?}"
+        );
         drop(held);
         assert!(ProbeGate::enter_until(Instant::now() + Duration::from_secs(5)).is_some());
     }
@@ -3040,10 +3589,18 @@ mod tests {
         let held: Vec<ProbeGateV6> = (0..PROBES_AT_ONCE)
             .map(|_| ProbeGateV6::enter_until(far).expect("a turn"))
             .collect();
-        let in_flight = || PROBES_IN_FLIGHT_V6.lock().unwrap_or_else(|e| e.into_inner()).0;
+        let in_flight = || {
+            PROBES_IN_FLIGHT_V6
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+        };
         for _ in 0..3 {
             assert!(ProbeGateV6::enter_until(Instant::now() + Duration::from_millis(50)).is_none());
-            assert!(in_flight() >= PROBES_AT_ONCE, "a turn given back that was never taken");
+            assert!(
+                in_flight() >= PROBES_AT_ONCE,
+                "a turn given back that was never taken"
+            );
         }
         assert!(ProbeGateV6::enter_until(Instant::now() + Duration::from_millis(50)).is_none());
         drop(held);
@@ -3060,7 +3617,10 @@ mod tests {
         }
         let wait = p.take(t0).unwrap_err();
         let per = Duration::from_secs(1) / PROBES_PER_SECOND;
-        assert!(wait <= per && wait + Duration::from_millis(5) >= per, "{wait:?}");
+        assert!(
+            wait <= per && wait + Duration::from_millis(5) >= per,
+            "{wait:?}"
+        );
         assert_eq!(p.take(t0 + per + Duration::from_millis(1)), Ok(()));
         assert!(p.take(t0 + per + Duration::from_millis(2)).is_err());
         // A second's rest refills PROBES_PER_SECOND, never past the burst.
@@ -3077,7 +3637,10 @@ mod tests {
         for _ in 0..PROBE_BURST + 3 {
             drop(ProbeGate::enter_until(t + Duration::from_secs(30)).expect("a turn"));
         }
-        assert!(PACED.load(std::sync::atomic::Ordering::SeqCst) > before, "no turn waited for a token");
+        assert!(
+            PACED.load(std::sync::atomic::Ordering::SeqCst) > before,
+            "no turn waited for a token"
+        );
     }
 }
 
@@ -3094,7 +3657,10 @@ mod r6_tests {
     fn stage(g: &(Mutex<GateState>, Condvar), in_flight: usize, tokens: f64) {
         let mut s = g.0.lock().unwrap();
         s.0 = in_flight;
-        s.1 = Pacer { tokens, at: Some(Instant::now()) };
+        s.1 = Pacer {
+            tokens,
+            at: Some(Instant::now()),
+        };
     }
 
     /// parse-1 (`r6_parse_a_freed_turn_is_not_lost`, 4/4 failed before): both turns held, no
@@ -3120,7 +3686,10 @@ mod r6_tests {
             leave_gate(&g.0, &g.1);
             let (r1, r2) = (w1.join().unwrap(), w2.join().unwrap());
             assert!(!r1.0, "{r1:?}");
-            assert!(r2.0 && r2.1 < Duration::from_millis(1000), "W1 {r1:?}, W2 {r2:?}");
+            assert!(
+                r2.0 && r2.1 < Duration::from_millis(1000),
+                "W1 {r1:?}, W2 {r2:?}"
+            );
         }
     }
 
@@ -3136,7 +3705,10 @@ mod r6_tests {
             assert!(!enter_gate(&g.0, &g.1, past));
         }
         let s = g.0.lock().unwrap();
-        assert!(s.1.tokens >= f64::from(PROBE_BURST) - 0.01 && s.0 == 0 && s.2.is_empty(), "{s:?}");
+        assert!(
+            s.1.tokens >= f64::from(PROBE_BURST) - 0.01 && s.0 == 0 && s.2.is_empty(),
+            "{s:?}"
+        );
         drop(s);
         // Nothing listens there: had a probe been sent, it would have been refused at once.
         let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
@@ -3185,7 +3757,11 @@ mod r6_tests {
             .collect();
         let t = Instant::now();
         assert!(!enter_gate(&g.0, &g.1, t + Duration::from_millis(500)));
-        assert!(t.elapsed() < Duration::from_millis(100), "{:?}", t.elapsed());
+        assert!(
+            t.elapsed() < Duration::from_millis(100),
+            "{:?}",
+            t.elapsed()
+        );
         for h in hs {
             h.join().unwrap();
         }
@@ -3238,17 +3814,30 @@ mod r6_tests {
             // short (60 ms), so the k-th arrival's turn can come by about (k - burst) / rate.
             for (k, (i, _, deadline, got, took)) in results.iter().enumerate() {
                 if *got {
-                    assert!(*took <= *deadline + Duration::from_millis(5), "seed {seed} #{i}: {took:?} > {deadline:?}");
+                    assert!(
+                        *took <= *deadline + Duration::from_millis(5),
+                        "seed {seed} #{i}: {took:?} > {deadline:?}"
+                    );
                 } else {
-                    assert!(*took <= *deadline + Duration::from_millis(50), "seed {seed} #{i}: {took:?}");
+                    assert!(
+                        *took <= *deadline + Duration::from_millis(50),
+                        "seed {seed} #{i}: {took:?}"
+                    );
                 }
-                let room = (k as f64 + 1.0 - f64::from(PROBE_BURST)).max(0.0) / f64::from(PROBES_PER_SECOND);
+                let room = (k as f64 + 1.0 - f64::from(PROBE_BURST)).max(0.0)
+                    / f64::from(PROBES_PER_SECOND);
                 if deadline.as_secs_f64() > room + 0.1 * k as f64 + 1.0 {
-                    assert!(*got, "seed {seed} #{i} (arrival {k}): no turn within {deadline:?} ({results:?})");
+                    assert!(
+                        *got,
+                        "seed {seed} #{i} (arrival {k}): no turn within {deadline:?} ({results:?})"
+                    );
                 }
             }
             let s = g.0.lock().unwrap();
-            assert!(s.0 == 0 && s.2.is_empty() && s.1.tokens <= f64::from(PROBE_BURST), "{s:?}");
+            assert!(
+                s.0 == 0 && s.2.is_empty() && s.1.tokens <= f64::from(PROBE_BURST),
+                "{s:?}"
+            );
         }
     }
 
@@ -3257,7 +3846,9 @@ mod r6_tests {
     #[test]
     fn r6_each_family_has_its_own_gate() {
         let far = Instant::now() + Duration::from_secs(30);
-        let held: Vec<ProbeGate> = (0..PROBES_AT_ONCE).filter_map(|_| ProbeGate::enter_until(far)).collect();
+        let held: Vec<ProbeGate> = (0..PROBES_AT_ONCE)
+            .filter_map(|_| ProbeGate::enter_until(far))
+            .collect();
         assert_eq!(held.len(), PROBES_AT_ONCE);
         let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
         let t = Instant::now();
@@ -3273,7 +3864,15 @@ mod r6_tests {
     fn r6_a_round_ends_at_its_time() {
         let dst: SocketAddr = "192.0.2.1:9".parse().unwrap();
         let t = Instant::now();
-        let r = TtlProbe.round(0, dst, 64, 2, &Pin::default(), Duration::from_millis(300), t + Duration::from_secs(5));
+        let r = TtlProbe.round(
+            0,
+            dst,
+            64,
+            2,
+            &Pin::default(),
+            Duration::from_millis(300),
+            t + Duration::from_secs(5),
+        );
         let took = t.elapsed();
         match r {
             Ok(obs) if obs.iter().all(|o| o.outcome == ProbeOutcome::TimedOut) => {

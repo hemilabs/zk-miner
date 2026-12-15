@@ -120,7 +120,9 @@ impl ChainClient {
         let nonce = self.reserve_nonce().await?;
         // Both fee fields, with the Hemi floors (a 1-wei tip is accepted but never mined).
         let (tip, max_fee) = self.base_fees().await;
-        let tx = token.approve(spender, amount).nonce(nonce)
+        let tx = token
+            .approve(spender, amount)
+            .nonce(nonce)
             .max_priority_fee_per_gas(tip)
             .max_fee_per_gas(max_fee);
         let send_result = {
@@ -202,9 +204,11 @@ impl ChainClient {
     pub async fn stake(&self, amount: u128) -> Result<()> {
         let staking = IHemiProveStaking::new(self.hemi_prove_staking, &*self.provider);
         let nonce = self.reserve_nonce().await?; // explicit nonce via the shared allocator
-        // Both fee fields, with the Hemi floors (a 1-wei tip is accepted but never mined).
+                                                 // Both fee fields, with the Hemi floors (a 1-wei tip is accepted but never mined).
         let (tip, max_fee) = self.base_fees().await;
-        let tx = staking.stake(self.address, amount).nonce(nonce)
+        let tx = staking
+            .stake(self.address, amount)
+            .nonce(nonce)
             .max_priority_fee_per_gas(tip)
             .max_fee_per_gas(max_fee);
         let send_result = {
@@ -311,9 +315,11 @@ impl ChainClient {
             );
         }
         let nonce = self.reserve_nonce().await?; // explicit nonce via the shared allocator
-        // Both fee fields, with the Hemi floors (a 1-wei tip is accepted but never mined).
+                                                 // Both fee fields, with the Hemi floors (a 1-wei tip is accepted but never mined).
         let (tip, max_fee) = self.base_fees().await;
-        let tx = token.mint(self.address, U256::from(amount)).nonce(nonce)
+        let tx = token
+            .mint(self.address, U256::from(amount))
+            .nonce(nonce)
             .max_priority_fee_per_gas(tip)
             .max_fee_per_gas(max_fee);
         let send_result = {

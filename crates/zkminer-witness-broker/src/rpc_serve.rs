@@ -135,7 +135,10 @@ pub(crate) async fn failover<T>(
             continue;
         }
         tracing::debug!(job = %job.tag(), endpoint = %ep.alias(), "evm-rpc request");
-        match ep.post_json(job.held_lock, body.to_vec(), cap, &job.wait).await {
+        match ep
+            .post_json(job.held_lock, body.to_vec(), cap, &job.wait)
+            .await
+        {
             Ok(bytes) => match accept(&bytes) {
                 Attempt::Done(t) => return Ok((t, i)),
                 Attempt::Check(t, pins) => match lacks_a_block(b, job, ep, &pins).await {
@@ -146,7 +149,13 @@ pub(crate) async fn failover<T>(
                     }
                     Err(e) => {
                         operator = true;
-                        fault(&format!("checking the node's head failed: {}", ep.redact(&e.to_string())), ep);
+                        fault(
+                            &format!(
+                                "checking the node's head failed: {}",
+                                ep.redact(&e.to_string())
+                            ),
+                            ep,
+                        );
                     }
                 },
                 Attempt::Lagging => {
@@ -159,9 +168,14 @@ pub(crate) async fn failover<T>(
                 }
                 Attempt::Stop(s) => return Err(Outcome::status(s)),
             },
-            Err(EndpointError::TooLarge) if too_large == TooLarge::Job => return Err(Outcome::status(FetchStatus::Exhausted)),
+            Err(EndpointError::TooLarge) if too_large == TooLarge::Job => {
+                return Err(Outcome::status(FetchStatus::Exhausted))
+            }
             // For a JSON-RPC endpoint every non-2xx is the operator's (a 404 is a wrong URL).
-            Err(e) if e.operator_side() || matches!(e, EndpointError::Status(_) | EndpointError::TooLarge) => {
+            Err(e)
+                if e.operator_side()
+                    || matches!(e, EndpointError::Status(_) | EndpointError::TooLarge) =>
+            {
                 operator = true;
                 job.note_operator_fault();
                 ep.log_failure("evm-rpc request failed", &e);
@@ -240,16 +254,38 @@ async fn heads_fresh(b: &Broker, job: &Job, eps: &[&Arc<Endpoint>], fresh: Durat
 /// Asks `ep` whether it lacks any block in `pins`: its head against the highest number, and
 /// `eth_getBlockByHash` for (at most [`MAX_HASH_PROBES`]) hashes. Each probe is charged one unit
 /// of the endpoint's operator budget.
-async fn lacks_a_block(b: &Broker, job: &Job, ep: &Endpoint, pins: &[BlockPin]) -> Result<bool, crate::jsonrpc::RpcError> {
-    let rpc = RpcClient { ep, held: job.held_lock, ids: &b.ids, wait: &job.wait };
+async fn lacks_a_block(
+    b: &Broker,
+    job: &Job,
+    ep: &Endpoint,
+    pins: &[BlockPin],
+) -> Result<bool, crate::jsonrpc::RpcError> {
+    let rpc = RpcClient {
+        ep,
+        held: job.held_lock,
+        ids: &b.ids,
+        wait: &job.wait,
+    };
     let spend = || {
         if ep.try_spend(1, job.held_lock) {
             Ok(())
         } else {
-            Err(crate::jsonrpc::RpcError::Endpoint(EndpointError::Local("operator budget spent".into())))
+            Err(crate::jsonrpc::RpcError::Endpoint(EndpointError::Local(
+                "operator budget spent".into(),
+            )))
         }
     };
-    if let Some(n) = pins.iter().filter_map(|p| if let BlockPin::Number(n) = p { Some(*n) } else { None }).max() {
+    if let Some(n) = pins
+        .iter()
+        .filter_map(|p| {
+            if let BlockPin::Number(n) = p {
+                Some(*n)
+            } else {
+                None
+            }
+        })
+        .max()
+    {
         spend()?;
         if rpc.block_number().await? < n {
             return Ok(true);
@@ -304,12 +340,20 @@ async fn latest_of(b: &Broker, job: &Job, ep: &Arc<Endpoint>) -> Option<u64> {
     let codec = &b.hooks.codec;
     let id = b.next_ids(1);
     let body = codec.tag_query(BlockTag::Latest, id);
-    failover(b, job, std::slice::from_ref(ep), None, &body, 1, TAG_RESPONSE_CAP, TooLarge::Operator, |bytes| {
-        match codec.parse_tag_answer(bytes, id) {
+    failover(
+        b,
+        job,
+        std::slice::from_ref(ep),
+        None,
+        &body,
+        1,
+        TAG_RESPONSE_CAP,
+        TooLarge::Operator,
+        |bytes| match codec.parse_tag_answer(bytes, id) {
             Ok(n) => Attempt::Done(n),
             Err(_) => Attempt::Bad("tag answer"),
-        }
-    })
+        },
+    )
     .await
     .ok()
     .map(|(n, _)| n)
@@ -351,9 +395,16 @@ pub(crate) async fn serve(
     let max_response = job.budget.max_response_bytes as usize;
     // The raw body may be larger than its canonical form (whitespace, error messages).
     let raw_want = 2 * job.budget.max_response_bytes as u64 + (64 << 10);
-    let permit = job.wait.during(b.bytes.acquire(job.held_lock, raw_want)).await;
+    let permit = job
+        .wait
+        .during(b.bytes.acquire(job.held_lock, raw_want))
+        .await;
     let raw_cap = raw_want.min(permit_bytes(&permit));
-    let too_large = if raw_cap < raw_want { TooLarge::Operator } else { TooLarge::Job };
+    let too_large = if raw_cap < raw_want {
+        TooLarge::Operator
+    } else {
+        TooLarge::Job
+    };
 
     // Tags, fixed for this fetch (and `latest` for a request with an explicit number).
     let highest = req.max_block_number();
@@ -366,13 +417,21 @@ pub(crate) async fn serve(
     for tag in wanted {
         let id = b.next_ids(1);
         let body = codec.tag_query(tag, id);
-        let got = failover(b, job, endpoints, Some(head_fresh), &body, 1, TAG_RESPONSE_CAP, TooLarge::Operator, |bytes| {
-            match codec.parse_tag_answer(bytes, id) {
+        let got = failover(
+            b,
+            job,
+            endpoints,
+            Some(head_fresh),
+            &body,
+            1,
+            TAG_RESPONSE_CAP,
+            TooLarge::Operator,
+            |bytes| match codec.parse_tag_answer(bytes, id) {
                 Ok(n) => Attempt::Done(n),
                 Err(ResponseError::Lagging) => Attempt::Lagging,
                 Err(_) => Attempt::Bad("tag answer"),
-            }
-        })
+            },
+        )
         .await;
         match got {
             Ok((v, i)) => {
@@ -418,7 +477,11 @@ pub(crate) async fn serve(
             return Outcome::failed(Failure::LaggingUnconfirmed);
         }
     }
-    let resolve = |t: BlockTag| tags.get(&t).copied().expect("every tag of the request was resolved");
+    let resolve = |t: BlockTag| {
+        tags.get(&t)
+            .copied()
+            .expect("every tag of the request was resolved")
+    };
     if let Err(d) = req.check_after_resolution(&resolve) {
         tracing::debug!(job = %job.tag(), reason = %d, "evm-rpc request refused after tag resolution");
         return refuse();
@@ -426,14 +489,25 @@ pub(crate) async fn serve(
 
     // Cache hits (calls pinned to a block hash only), charged to an operator budget as misses.
     // Per requester (trust domain): another requester's answers are never served from the cache.
-    let keys: Vec<Option<RpcKey>> =
-        (0..n).map(|i| req.cache_key(i).map(|call| RpcKey { caller: job.caller, chain_id, call })).collect();
+    let keys: Vec<Option<RpcKey>> = (0..n)
+        .map(|i| {
+            req.cache_key(i).map(|call| RpcKey {
+                caller: job.caller,
+                chain_id,
+                call,
+            })
+        })
+        .collect();
     let mut answers: Vec<Option<CallAnswer>> = vec![None; n];
     {
         let mut cache = b.rpc_cache.lock().unwrap_or_else(|p| p.into_inner());
         for (i, k) in keys.iter().enumerate() {
             if let Some(v) = k.as_ref().and_then(|k| cache.get(k)) {
-                answers[i] = Some(CallAnswer { canonical: v.clone(), is_error: false, suspect: false });
+                answers[i] = Some(CallAnswer {
+                    canonical: v.clone(),
+                    is_error: false,
+                    suspect: false,
+                });
             }
         }
     }
@@ -453,11 +527,23 @@ pub(crate) async fn serve(
         };
         let first_id = b.next_ids(misses.len() as u64);
         let body = sub.outgoing(&resolve, first_id);
-        let got = failover(b, job, endpoints, Some(head_fresh), &body, misses.len() as u64, raw_cap, too_large, |bytes| {
-            match sub.parse_answers(bytes, first_id, max_response) {
+        let got = failover(
+            b,
+            job,
+            endpoints,
+            Some(head_fresh),
+            &body,
+            misses.len() as u64,
+            raw_cap,
+            too_large,
+            |bytes| match sub.parse_answers(bytes, first_id, max_response) {
                 Ok(a) if a.len() == misses.len() => {
-                    let pins: Vec<BlockPin> =
-                        a.iter().enumerate().filter(|(_, x)| x.suspect).filter_map(|(i, _)| sub.pin(i, &resolve)).collect();
+                    let pins: Vec<BlockPin> = a
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, x)| x.suspect)
+                        .filter_map(|(i, _)| sub.pin(i, &resolve))
+                        .collect();
                     if pins.is_empty() {
                         Attempt::Done(a)
                     } else {
@@ -466,8 +552,8 @@ pub(crate) async fn serve(
                 }
                 Ok(_) => Attempt::Bad("answer count does not match"),
                 Err(e) => response_attempt(e),
-            }
-        })
+            },
+        )
         .await;
         let got = match got {
             Ok((a, _)) => a,
@@ -496,7 +582,10 @@ pub(crate) async fn serve(
             answers[i] = Some(answer);
         }
     }
-    let answers: Vec<CallAnswer> = answers.into_iter().map(|a| a.expect("every call answered")).collect();
+    let answers: Vec<CallAnswer> = answers
+        .into_iter()
+        .map(|a| a.expect("every call answered"))
+        .collect();
     let rendered = req.render(&answers);
     if rendered.len() > max_response || !job.try_charge_bytes(rendered.len() as u64) {
         return Outcome::status(FetchStatus::Exhausted);

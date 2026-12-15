@@ -15,8 +15,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zkminer_witness::envelope::MethodSet;
 use zkminer_witness::ipc::{
-    decode_fetch_result, encode_fetch, fetch_result_frame_max, FetchStatus, FRAME_HEADER_BYTES, KIND_FETCH,
-    KIND_FETCH_RESULT,
+    decode_fetch_result, encode_fetch, fetch_result_frame_max, FetchStatus, FRAME_HEADER_BYTES,
+    KIND_FETCH, KIND_FETCH_RESULT,
 };
 
 use crate::client::BrokerClient;
@@ -39,7 +39,10 @@ pub struct TestRequest {
 
 impl TestRequest {
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -55,10 +58,19 @@ pub struct TestResponse {
 
 impl TestResponse {
     pub fn ok(body: impl Into<Vec<u8>>) -> Self {
-        Self { status: 200, body: body.into(), delay: None, content_length: true, headers: vec![] }
+        Self {
+            status: 200,
+            body: body.into(),
+            delay: None,
+            content_length: true,
+            headers: vec![],
+        }
     }
     pub fn status(status: u16) -> Self {
-        Self { status, ..Self::ok(Vec::new()) }
+        Self {
+            status,
+            ..Self::ok(Vec::new())
+        }
     }
     pub fn delayed(mut self, d: Duration) -> Self {
         self.delay = Some(d);
@@ -91,8 +103,12 @@ impl Drop for TestServer {
 }
 
 impl TestServer {
-    pub async fn start(handler: impl Fn(TestRequest) -> TestResponse + Send + Sync + 'static) -> Self {
-        Self::start_at("127.0.0.1:0".parse().expect("addr"), handler).await.expect("bind")
+    pub async fn start(
+        handler: impl Fn(TestRequest) -> TestResponse + Send + Sync + 'static,
+    ) -> Self {
+        Self::start_at("127.0.0.1:0".parse().expect("addr"), handler)
+            .await
+            .expect("bind")
     }
 
     /// On a given address (another loopback address, or a port another server already has on
@@ -109,14 +125,21 @@ impl TestServer {
         let (h, r, hd) = (hits.clone(), requests.clone(), handler);
         let task = tokio::spawn(async move {
             loop {
-                let Ok((conn, _)) = listener.accept().await else { return };
+                let Ok((conn, _)) = listener.accept().await else {
+                    return;
+                };
                 let (h, r, hd) = (h.clone(), r.clone(), hd.clone());
                 tokio::spawn(async move {
                     let _ = serve_conn(conn, h, r, hd).await;
                 });
             }
         });
-        Ok(Self { addr, hits, requests, task })
+        Ok(Self {
+            addr,
+            hits,
+            requests,
+            task,
+        })
     }
 
     /// `http://127.0.0.1:<port>`.
@@ -160,7 +183,10 @@ async fn serve_conn(
     let method = first.next().unwrap_or_default().to_string();
     let path = first.next().unwrap_or_default().to_string();
     let headers: Vec<(String, String)> = lines
-        .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
+        .filter_map(|l| {
+            l.split_once(':')
+                .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        })
         .collect();
     let len = headers
         .iter()
@@ -175,7 +201,12 @@ async fn serve_conn(
         }
         body.extend_from_slice(&tmp[..n]);
     }
-    let req = TestRequest { method, path, headers, body };
+    let req = TestRequest {
+        method,
+        path,
+        headers,
+        body,
+    };
     hits.fetch_add(1, Ordering::SeqCst);
     requests.lock().unwrap().push(req.clone());
     let resp = handler(req);
@@ -207,13 +238,25 @@ pub struct TestEgress {
 }
 
 impl EgressHooks for TestEgress {
-    fn host_facts(&self, _opts: &zkminer_netguard::FactsOptions) -> std::io::Result<zkminer_netguard::HostFacts> {
-        Ok(zkminer_netguard::HostFacts::new(self.connected.clone(), crate::hostinfo::own_addresses()?))
+    fn host_facts(
+        &self,
+        _opts: &zkminer_netguard::FactsOptions,
+    ) -> std::io::Result<zkminer_netguard::HostFacts> {
+        Ok(zkminer_netguard::HostFacts::new(
+            self.connected.clone(),
+            crate::hostinfo::own_addresses()?,
+        ))
     }
 
     fn redact(&self, s: &str) -> String {
         s.split(' ')
-            .map(|w| if w.contains("://") { "<url>".to_string() } else { w.escape_default().to_string() })
+            .map(|w| {
+                if w.contains("://") {
+                    "<url>".to_string()
+                } else {
+                    w.escape_default().to_string()
+                }
+            })
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -224,7 +267,10 @@ pub fn prefix(s: &str) -> Prefix {
     crate::config::parse_cidr(s).unwrap_or_else(|_| {
         let (a, l) = s.split_once('/').expect("addr/len");
         let len: u8 = l.parse().expect("len");
-        Prefix { addr: mask(a.parse().expect("addr"), len), len }
+        Prefix {
+            addr: mask(a.parse().expect("addr"), len),
+            len,
+        }
     })
 }
 
@@ -262,7 +308,10 @@ impl RpcCodec for MockCodec {
         let (calls, batch) = match v {
             serde_json::Value::String(s) => (vec![s], false),
             serde_json::Value::Array(a) => {
-                let calls: Option<Vec<String>> = a.into_iter().map(|x| x.as_str().map(str::to_string)).collect();
+                let calls: Option<Vec<String>> = a
+                    .into_iter()
+                    .map(|x| x.as_str().map(str::to_string))
+                    .collect();
                 (calls.ok_or(Denied::Malformed)?, true)
             }
             _ => return Err(Denied::Malformed),
@@ -281,14 +330,17 @@ impl RpcCodec for MockCodec {
     }
 
     fn parse_tag_answer(&self, body: &[u8], id: u64) -> Result<u64, ResponseError> {
-        let v: serde_json::Value = serde_json::from_slice(body).map_err(|_| ResponseError::Malformed)?;
+        let v: serde_json::Value =
+            serde_json::from_slice(body).map_err(|_| ResponseError::Malformed)?;
         if v.get("lagging").is_some() {
             return Err(ResponseError::Lagging);
         }
         if v.get("id").and_then(|x| x.as_u64()) != Some(id) {
             return Err(ResponseError::Mismatch);
         }
-        v.get("number").and_then(|x| x.as_u64()).ok_or(ResponseError::Malformed)
+        v.get("number")
+            .and_then(|x| x.as_u64())
+            .ok_or(ResponseError::Malformed)
     }
 }
 
@@ -313,31 +365,59 @@ impl RpcReq for MockReq {
     }
     /// Calls named `n:<decimal>` name that explicit block number.
     fn max_block_number(&self) -> Option<u64> {
-        self.calls.iter().filter_map(|c| c.strip_prefix("n:")?.parse().ok()).max()
+        self.calls
+            .iter()
+            .filter_map(|c| c.strip_prefix("n:")?.parse().ok())
+            .max()
     }
     fn pin(&self, i: usize, _resolve: &dyn Fn(BlockTag) -> u64) -> Option<BlockPin> {
-        self.calls.get(i)?.strip_prefix("n:")?.parse().ok().map(BlockPin::Number)
+        self.calls
+            .get(i)?
+            .strip_prefix("n:")?
+            .parse()
+            .ok()
+            .map(BlockPin::Number)
     }
     fn check_after_resolution(&self, _resolve: &dyn Fn(BlockTag) -> u64) -> Result<(), Denied> {
         Ok(())
     }
     fn outgoing(&self, resolve: &dyn Fn(BlockTag) -> u64, first_id: u64) -> Vec<u8> {
-        let tags: serde_json::Map<String, serde_json::Value> =
-            self.tags().into_iter().map(|t| (tag_name(t).to_string(), resolve(t).into())).collect();
-        serde_json::to_vec(&serde_json::json!({"first_id": first_id, "calls": self.calls, "tags": tags})).unwrap()
+        let tags: serde_json::Map<String, serde_json::Value> = self
+            .tags()
+            .into_iter()
+            .map(|t| (tag_name(t).to_string(), resolve(t).into()))
+            .collect();
+        serde_json::to_vec(
+            &serde_json::json!({"first_id": first_id, "calls": self.calls, "tags": tags}),
+        )
+        .unwrap()
     }
     fn subset(&self, indices: &[usize]) -> Box<dyn RpcReq> {
-        Box::new(MockReq { calls: indices.iter().map(|&i| self.calls[i].clone()).collect(), batch: self.batch })
+        Box::new(MockReq {
+            calls: indices.iter().map(|&i| self.calls[i].clone()).collect(),
+            batch: self.batch,
+        })
     }
     fn cache_key(&self, i: usize) -> Option<Vec<u8>> {
-        self.calls[i].starts_with("h:").then(|| self.calls[i].as_bytes().to_vec())
+        self.calls[i]
+            .starts_with("h:")
+            .then(|| self.calls[i].as_bytes().to_vec())
     }
-    fn parse_answers(&self, body: &[u8], first_id: u64, max_bytes: usize) -> Result<Vec<CallAnswer>, ResponseError> {
-        let v: serde_json::Value = serde_json::from_slice(body).map_err(|_| ResponseError::Malformed)?;
+    fn parse_answers(
+        &self,
+        body: &[u8],
+        first_id: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<CallAnswer>, ResponseError> {
+        let v: serde_json::Value =
+            serde_json::from_slice(body).map_err(|_| ResponseError::Malformed)?;
         if v.get("lagging").is_some() {
             return Err(ResponseError::Lagging);
         }
-        let answers = v.get("answers").and_then(|a| a.as_array()).ok_or(ResponseError::Malformed)?;
+        let answers = v
+            .get("answers")
+            .and_then(|a| a.as_array())
+            .ok_or(ResponseError::Malformed)?;
         if answers.len() != self.calls.len() {
             return Err(ResponseError::Mismatch);
         }
@@ -350,7 +430,10 @@ impl RpcReq for MockReq {
             let (canonical, is_error) = if let Some(r) = a.get("result") {
                 (serde_json::to_vec(r).unwrap(), false)
             } else if let Some(e) = a.get("error") {
-                (serde_json::to_vec(&serde_json::json!({"error": e})).unwrap(), true)
+                (
+                    serde_json::to_vec(&serde_json::json!({"error": e})).unwrap(),
+                    true,
+                )
             } else {
                 return Err(ResponseError::Malformed);
             };
@@ -358,7 +441,11 @@ impl RpcReq for MockReq {
             if total > max_bytes {
                 return Err(ResponseError::TooLarge);
             }
-            out.push(CallAnswer { canonical, is_error, suspect: false });
+            out.push(CallAnswer {
+                canonical,
+                is_error,
+                suspect: false,
+            });
         }
         Ok(out)
     }
@@ -383,7 +470,9 @@ pub fn mock_node(number: u64) -> impl Fn(TestRequest) -> TestResponse + Send + S
     move |req| {
         let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
         if let Some(id) = v.get("tag_query").and(v.get("id")) {
-            return TestResponse::ok(serde_json::to_vec(&serde_json::json!({"id": id, "number": number})).unwrap());
+            return TestResponse::ok(
+                serde_json::to_vec(&serde_json::json!({"id": id, "number": number})).unwrap(),
+            );
         }
         let first = v.get("first_id").and_then(|x| x.as_u64()).unwrap_or(0);
         let tags = v.get("tags").cloned().unwrap_or_default();
@@ -412,12 +501,18 @@ pub fn mock_node(number: u64) -> impl Fn(TestRequest) -> TestResponse + Send + S
 
 /// Test hooks: [`TestEgress`] and [`MockCodec`].
 pub fn test_hooks() -> Hooks {
-    Hooks { egress: Arc::new(TestEgress::default()), codec: Arc::new(MockCodec) }
+    Hooks {
+        egress: Arc::new(TestEgress::default()),
+        codec: Arc::new(MockCodec),
+    }
 }
 
 /// Test hooks with the real codec (merge-dependent: `evm_rpc` is a stub until then).
 pub fn test_egress_real_codec() -> Hooks {
-    Hooks { egress: Arc::new(TestEgress::default()), codec: Arc::new(crate::hooks::RealCodec) }
+    Hooks {
+        egress: Arc::new(TestEgress::default()),
+        codec: Arc::new(crate::hooks::RealCodec),
+    }
 }
 
 /// The connector the miner would run for `config` (in `config.net_mode`), over the test's facts:
@@ -430,14 +525,21 @@ pub async fn test_connector(config: &BrokerConfig, hooks: &Hooks) -> Arc<Connect
         None => crate::dns::system_servers(),
     };
     let (facts, deny) = match &config.host {
-        Some(h) => (zkminer_netguard::HostFacts::new(h.connected.clone(), h.own_addresses.clone()), config.effective_deny_for(h)),
+        Some(h) => (
+            zkminer_netguard::HostFacts::new(h.connected.clone(), h.own_addresses.clone()),
+            config.effective_deny_for(h),
+        ),
         None => {
             let (e, o) = (hooks.egress.clone(), config.facts_options.clone());
-            let facts = tokio::task::spawn_blocking(move || e.host_facts(&o)).await.expect("facts task").expect("host facts");
+            let facts = tokio::task::spawn_blocking(move || e.host_facts(&o))
+                .await
+                .expect("facts task")
+                .expect("host facts");
             (facts, config.effective_deny(&dns_servers))
         }
     };
-    let floor = zkminer_netguard::NetPolicy::with_facts(zkminer_netguard::NetMode::Public, facts, deny);
+    let floor =
+        zkminer_netguard::NetPolicy::with_facts(zkminer_netguard::NetMode::Public, facts, deny);
     Connector::with_floor(config, dns_servers, floor).expect("connector")
 }
 
@@ -453,7 +555,10 @@ pub type ChannelEnd = std::os::windows::io::OwnedHandle;
 pub async fn connector_end(config: &BrokerConfig, hooks: &Hooks) -> ChannelEnd {
     let connector = test_connector(config, hooks).await;
     let (conn_miner, conn_broker) = crate::winpipe::pair().expect("pipe pair");
-    tokio::spawn(connector.serve(conn_miner, crate::fdpass::BrokerPeer::current().expect("this process")));
+    tokio::spawn(connector.serve(
+        conn_miner,
+        crate::fdpass::BrokerPeer::current().expect("this process"),
+    ));
     conn_broker
 }
 
@@ -463,14 +568,22 @@ pub async fn connector_end(config: &BrokerConfig, hooks: &Hooks) -> ChannelEnd {
 pub async fn spawn_broker_with_connector(
     config: BrokerConfig,
     hooks: Hooks,
-) -> (BrokerClient, tokio::task::JoinHandle<anyhow::Result<()>>, (Arc<Connector>, tokio::task::JoinHandle<SessionEnd>)) {
+) -> (
+    BrokerClient,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+    (Arc<Connector>, tokio::task::JoinHandle<SessionEnd>),
+) {
     let peer = crate::fdpass::BrokerPeer::current().expect("this process");
     let connector = test_connector(&config, &hooks).await;
     let (conn_miner, conn_broker) = crate::winpipe::pair().expect("pipe pair");
     let session = tokio::spawn(connector.clone().serve(conn_miner, peer.clone()));
     let (miner, broker) = crate::winpipe::pair().expect("pipe pair");
     let task = tokio::spawn(crate::serve_with(config, broker, conn_broker, hooks));
-    (BrokerClient::new(miner, peer).expect("client"), task, (connector, session))
+    (
+        BrokerClient::new(miner, peer).expect("client"),
+        task,
+        (connector, session),
+    )
 }
 
 /// The builder's side of a job pipe (Windows).
@@ -484,7 +597,10 @@ pub struct FakeBuilder {
 impl FakeBuilder {
     /// The builder end from [`crate::client::job_socketpair`].
     pub fn new(sock: ChannelEnd, max_response_bytes: u32) -> Self {
-        Self { sock: crate::winpipe::Pipe::from_handle(sock).expect("pipe"), max_response_bytes }
+        Self {
+            sock: crate::winpipe::Pipe::from_handle(sock).expect("pipe"),
+            max_response_bytes,
+        }
     }
 }
 
@@ -500,7 +616,10 @@ pub async fn connector_end(config: &BrokerConfig, hooks: &Hooks) -> std::os::fd:
 
 /// Starts a broker in-process on a socketpair, with [`test_connector`] serving its connector
 /// socket, and returns the miner's client.
-pub async fn spawn_broker(config: BrokerConfig, hooks: Hooks) -> (BrokerClient, tokio::task::JoinHandle<anyhow::Result<()>>) {
+pub async fn spawn_broker(
+    config: BrokerConfig,
+    hooks: Hooks,
+) -> (BrokerClient, tokio::task::JoinHandle<anyhow::Result<()>>) {
     let (client, task, _) = spawn_broker_with_connector(config, hooks).await;
     (client, task)
 }
@@ -510,13 +629,26 @@ pub async fn spawn_broker(config: BrokerConfig, hooks: Hooks) -> (BrokerClient, 
 pub async fn spawn_broker_with_connector(
     config: BrokerConfig,
     hooks: Hooks,
-) -> (BrokerClient, tokio::task::JoinHandle<anyhow::Result<()>>, (Arc<Connector>, tokio::task::JoinHandle<SessionEnd>)) {
+) -> (
+    BrokerClient,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+    (Arc<Connector>, tokio::task::JoinHandle<SessionEnd>),
+) {
     let connector = test_connector(&config, &hooks).await;
     let (conn_miner, conn_broker) = std::os::unix::net::UnixStream::pair().expect("socketpair");
     let session = tokio::spawn(connector.clone().serve(conn_miner));
     let (miner, broker) = std::os::unix::net::UnixStream::pair().expect("socketpair");
-    let task = tokio::spawn(crate::serve_with(config, std::os::fd::OwnedFd::from(broker), std::os::fd::OwnedFd::from(conn_broker), hooks));
-    (BrokerClient::new(miner).expect("client"), task, (connector, session))
+    let task = tokio::spawn(crate::serve_with(
+        config,
+        std::os::fd::OwnedFd::from(broker),
+        std::os::fd::OwnedFd::from(conn_broker),
+        hooks,
+    ));
+    (
+        BrokerClient::new(miner).expect("client"),
+        task,
+        (connector, session),
+    )
 }
 
 /// The builder's side of a job socket.
@@ -530,12 +662,14 @@ pub struct FakeBuilder {
 impl FakeBuilder {
     pub fn new(sock: std::os::unix::net::UnixStream, max_response_bytes: u32) -> Self {
         sock.set_nonblocking(true).expect("nonblocking");
-        Self { sock: tokio::net::UnixStream::from_std(sock).expect("tokio socket"), max_response_bytes }
+        Self {
+            sock: tokio::net::UnixStream::from_std(sock).expect("tokio socket"),
+            max_response_bytes,
+        }
     }
 }
 
 impl FakeBuilder {
-
     /// Sends one fetch frame.
     pub async fn send(&mut self, cap: u32, request: &[u8]) {
         let payload = encode_fetch(cap, request);
@@ -551,7 +685,10 @@ impl FakeBuilder {
         self.sock.read_exact(&mut h).await.ok()?;
         assert_eq!(h[0], KIND_FETCH_RESULT);
         let len = u32::from_be_bytes(h[1..].try_into().unwrap());
-        assert!(len <= fetch_result_frame_max(self.max_response_bytes), "result frame within the job's cap");
+        assert!(
+            len <= fetch_result_frame_max(self.max_response_bytes),
+            "result frame within the job's cap"
+        );
         let mut p = vec![0u8; len as usize];
         self.sock.read_exact(&mut p).await.ok()?;
         let (s, body) = decode_fetch_result(&p).expect("result decodes");
@@ -602,27 +739,43 @@ impl Drop for TestDns {
 impl TestDns {
     pub async fn start(records: &[(&str, &[&str])]) -> Self {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let addr = listener.local_addr().expect("addr");
         let queries = Arc::new(AtomicUsize::new(0));
         let table = Arc::new(std::sync::Mutex::new(
-            records.iter().map(|(n, ips)| (n.to_string(), ips.iter().map(|s| s.parse().expect("ip")).collect())).collect(),
+            records
+                .iter()
+                .map(|(n, ips)| {
+                    (
+                        n.to_string(),
+                        ips.iter().map(|s| s.parse().expect("ip")).collect(),
+                    )
+                })
+                .collect(),
         ));
         let (q, t) = (queries.clone(), table.clone());
         let task = tokio::spawn(async move {
             let mut conns = tokio::task::JoinSet::new();
             loop {
-                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
                 while conns.try_join_next().is_some() {}
                 let (q, t) = (q.clone(), t.clone());
                 conns.spawn(async move {
                     loop {
-                        let Ok(len) = sock.read_u16().await else { return };
+                        let Ok(len) = sock.read_u16().await else {
+                            return;
+                        };
                         let mut query = vec![0u8; usize::from(len)];
                         if sock.read_exact(&mut query).await.is_err() {
                             return;
                         }
-                        let Some(answer) = dns_answer(&query, &t.lock().unwrap()) else { return };
+                        let Some(answer) = dns_answer(&query, &t.lock().unwrap()) else {
+                            return;
+                        };
                         q.fetch_add(1, Ordering::SeqCst);
                         let mut framed = (answer.len() as u16).to_be_bytes().to_vec();
                         framed.extend_from_slice(&answer);
@@ -633,7 +786,12 @@ impl TestDns {
                 });
             }
         });
-        Self { addr, queries, records: table, task }
+        Self {
+            addr,
+            queries,
+            records: table,
+            task,
+        }
     }
 
     /// `[dns]` for a broker config.
@@ -643,7 +801,10 @@ impl TestDns {
 
     /// Changes what `name` resolves to.
     pub fn set(&self, name: &str, ips: &[&str]) {
-        self.records.lock().unwrap().insert(name.to_string(), ips.iter().map(|s| s.parse().expect("ip")).collect());
+        self.records.lock().unwrap().insert(
+            name.to_string(),
+            ips.iter().map(|s| s.parse().expect("ip")).collect(),
+        );
     }
 
     pub fn queries(&self) -> usize {
@@ -671,7 +832,12 @@ fn dns_answer(q: &[u8], table: &std::collections::HashMap<String, Vec<IpAddr>>) 
     let name = labels.join(".");
     let ips: Vec<IpAddr> = table
         .get(&name)
-        .map(|v| v.iter().copied().filter(|ip| (qtype == 1 && ip.is_ipv4()) || (qtype == 28 && ip.is_ipv6())).collect())
+        .map(|v| {
+            v.iter()
+                .copied()
+                .filter(|ip| (qtype == 1 && ip.is_ipv4()) || (qtype == 28 && ip.is_ipv6()))
+                .collect()
+        })
         .unwrap_or_default();
     let rcode = if table.contains_key(&name) { 0 } else { 3 };
     let mut a = Vec::new();

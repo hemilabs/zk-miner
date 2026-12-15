@@ -5,7 +5,8 @@ use alloy::consensus::{SignableTransaction, TxEip1559};
 use alloy::primitives::{Bytes, TxKind, U256};
 use anyhow::{bail, Result};
 use zkminer_witness::manifest::{
-    chunk_runtime_code, creation_code, ArtifactBudget, MAX_CHUNK_BODY, MAX_MANIFEST_CHUNKS, MIN_PLANNED_CHUNK_BODY,
+    chunk_runtime_code, creation_code, ArtifactBudget, MAX_CHUNK_BODY, MAX_MANIFEST_CHUNKS,
+    MIN_PLANNED_CHUNK_BODY,
 };
 
 /// What is published.
@@ -54,13 +55,15 @@ pub fn check_input(bytes: &[u8], kind: Kind) -> Result<()> {
             Ok(())
         }
         Kind::Elf if bytes.starts_with(b"R0BF") => {
-            let p = risc0_binfmt::ProgramBinary::decode(bytes)
-                .map_err(|e| anyhow::anyhow!("--kind elf, but the risc0 program binary does not parse: {e}"))?;
+            let p = risc0_binfmt::ProgramBinary::decode(bytes).map_err(|e| {
+                anyhow::anyhow!("--kind elf, but the risc0 program binary does not parse: {e}")
+            })?;
             check_rv32_elf(p.user_elf, "its user ELF")?;
             check_rv32_elf(p.kernel_elf, "its kernel ELF")?;
             // Load both as the executor does: what a miner derives the image id from.
-            p.compute_image_id()
-                .map_err(|e| anyhow::anyhow!("--kind elf, but the risc0 program binary does not load: {e:#}"))?;
+            p.compute_image_id().map_err(|e| {
+                anyhow::anyhow!("--kind elf, but the risc0 program binary does not load: {e:#}")
+            })?;
             Ok(())
         }
         Kind::Elf => check_riscv_elf(bytes, "the file", &[1, 2]),
@@ -94,7 +97,14 @@ pub fn chunk_creation(body: &[u8]) -> Vec<u8> {
 }
 
 /// The unsigned EIP-1559 contract creation, as `GasPriceOracle.getL1GasUsed` takes it.
-pub fn unsigned_creation(chain_id: u64, nonce: u64, gas_limit: u64, max_fee: u128, tip: u128, input: Vec<u8>) -> TxEip1559 {
+pub fn unsigned_creation(
+    chain_id: u64,
+    nonce: u64,
+    gas_limit: u64,
+    max_fee: u128,
+    tip: u128,
+    input: Vec<u8>,
+) -> TxEip1559 {
     TxEip1559 {
         chain_id,
         nonce,
@@ -111,15 +121,25 @@ pub fn unsigned_creation(chain_id: u64, nonce: u64, gas_limit: u64, max_fee: u12
 /// A creation with every field the publisher may still change at a value at least as long in RLP
 /// as any it sends, so a chunk sized against it is never larger when sent.
 pub fn conservative_creation(chain_id: u64, input: Vec<u8>) -> Vec<u8> {
-    unsigned_creation(chain_id, u64::from(u32::MAX), u64::from(u32::MAX), u128::from(u64::MAX), u128::from(u64::MAX), input)
-        .encoded_for_signing()
+    unsigned_creation(
+        chain_id,
+        u64::from(u32::MAX),
+        u64::from(u32::MAX),
+        u128::from(u64::MAX),
+        u128::from(u64::MAX),
+        input,
+    )
+    .encoded_for_signing()
 }
 
 /// The next size to try for a chunk of `size` bytes whose transaction estimated `estimate` DA bytes
 /// (above the cap): scaled down to the cap, with a margin, never below one byte.
 pub fn shrink(size: usize, estimate: u64) -> usize {
-    let scaled = (size as u128 * u128::from(MAX_CHUNK_DA_BYTES) / u128::from(estimate.max(1))) as usize;
-    scaled.saturating_sub(64).clamp(1, size.saturating_sub(1).max(1))
+    let scaled =
+        (size as u128 * u128::from(MAX_CHUNK_DA_BYTES) / u128::from(estimate.max(1))) as usize;
+    scaled
+        .saturating_sub(64)
+        .clamp(1, size.saturating_sub(1).max(1))
 }
 
 /// The chunk sizes are a plan the manifest can hold, and one every miner whose artifact cap admits
@@ -168,12 +188,20 @@ pub fn pace(i: &PaceInputs) -> Result<(), String> {
     }
     match i.head_age_secs {
         Some(a) if a <= MAX_HEAD_AGE_SECS => {}
-        Some(a) => return Err(format!("the head is {a} s old (at most {MAX_HEAD_AGE_SECS})")),
+        Some(a) => {
+            return Err(format!(
+                "the head is {a} s old (at most {MAX_HEAD_AGE_SECS})"
+            ))
+        }
         None => return Err("the head's age is unknown".into()),
     }
     match i.safe_lag_secs {
         Some(l) if l <= MAX_SAFE_LAG_SECS => {}
-        Some(l) => return Err(format!("the safe head lags {l} s (at most {MAX_SAFE_LAG_SECS})")),
+        Some(l) => {
+            return Err(format!(
+                "the safe head lags {l} s (at most {MAX_SAFE_LAG_SECS})"
+            ))
+        }
         None => return Err("the safe-head lag is unknown".into()),
     }
     match i.backlog_bytes {
@@ -194,8 +222,12 @@ pub fn fees(base_fee: u128, tip: u128) -> (u128, u128) {
 /// A replacement's fees at the same nonce: each field raised by at least an eighth (nodes refuse a
 /// replacement below +10%) and to at least what a fresh send would carry now.
 pub fn bump(prev_tip: u128, prev_max_fee: u128, base_fee: u128, floor_tip: u128) -> (u128, u128) {
-    let tip = (prev_tip.saturating_mul(9) / 8).saturating_add(1).max(floor_tip);
-    let max_fee = (prev_max_fee.saturating_mul(9) / 8).saturating_add(1).max(fees(base_fee, tip).1);
+    let tip = (prev_tip.saturating_mul(9) / 8)
+        .saturating_add(1)
+        .max(floor_tip);
+    let max_fee = (prev_max_fee.saturating_mul(9) / 8)
+        .saturating_add(1)
+        .max(fees(base_fee, tip).1);
     (tip, max_fee)
 }
 
@@ -206,7 +238,12 @@ pub fn tip_floor(observed: impl IntoIterator<Item = u128>) -> Option<u128> {
 
 /// A transaction's effective tip in a block of `base_fee` (type 2: `min(tip, maxFee − base)`;
 /// legacy: `gasPrice − base`).
-pub fn effective_tip(base_fee: u128, max_fee: Option<u128>, tip: Option<u128>, gas_price: Option<u128>) -> Option<u128> {
+pub fn effective_tip(
+    base_fee: u128,
+    max_fee: Option<u128>,
+    tip: Option<u128>,
+    gas_price: Option<u128>,
+) -> Option<u128> {
     match (max_fee, tip, gas_price) {
         (Some(m), Some(t), _) => Some(t.min(m.saturating_sub(base_fee))),
         (_, _, Some(p)) => Some(p.saturating_sub(base_fee)),
@@ -238,14 +275,30 @@ pub struct CostPreview {
 
 impl std::fmt::Display for CostPreview {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(f, "Publishing {} bytes in {} chunk(s) of at most {} bytes, then a manifest.", self.length, self.chunks, self.largest_chunk)?;
-        writeln!(f, "  fees:       base {} wei, tip {} wei, max fee {} wei", self.base_fee_wei, self.tip_wei, self.max_fee_wei)?;
-        writeln!(f, "  L2 gas:     {} (about {} wei at base + tip)", self.l2_gas, self.l2_fee_wei)?;
+        writeln!(
+            f,
+            "Publishing {} bytes in {} chunk(s) of at most {} bytes, then a manifest.",
+            self.length, self.chunks, self.largest_chunk
+        )?;
+        writeln!(
+            f,
+            "  fees:       base {} wei, tip {} wei, max fee {} wei",
+            self.base_fee_wei, self.tip_wei, self.max_fee_wei
+        )?;
+        writeln!(
+            f,
+            "  L2 gas:     {} (about {} wei at base + tip)",
+            self.l2_gas, self.l2_fee_wei
+        )?;
         match &self.l1_fee_wei {
             Some(l1) => writeln!(f, "  L1 fee:     about {l1} wei (GasPriceOracle)")?,
             None => writeln!(f, "  L1 fee:     unknown (no GasPriceOracle on this chain)")?,
         }
-        writeln!(f, "  in flight:  {} wei needed for one chunk (gas limit × max fee + its L1 fee)", self.in_flight_balance_wei)?;
+        writeln!(
+            f,
+            "  in flight:  {} wei needed for one chunk (gas limit × max fee + its L1 fee)",
+            self.in_flight_balance_wei
+        )?;
         write!(f, "  balance:    {} wei", self.balance_wei)
     }
 }
@@ -294,7 +347,10 @@ mod tests {
         assert!(e.contains("its kernel ELF is not an ELF"), "{e}");
         let mut bad = r0bf.clone();
         bad[4] ^= 0xff;
-        assert!(check_input(&bad, Kind::Elf).unwrap_err().to_string().contains("does not parse"));
+        assert!(check_input(&bad, Kind::Elf)
+            .unwrap_err()
+            .to_string()
+            .contains("does not parse"));
         assert!(check_input(&r0bf, Kind::Builder).is_err());
     }
 
@@ -308,14 +364,47 @@ mod tests {
             head_age_secs: Some(3),
         };
         assert!(pace(&ok).is_ok());
-        assert!(pace(&PaceInputs { backlog_bytes: Some(240_000), own_unmined_bytes: 10_000, ..ok }).is_err());
-        assert!(pace(&PaceInputs { backlog_bytes: Some(249_999), ..ok }).is_ok());
-        assert!(pace(&PaceInputs { backlog_bytes: None, ..ok }).is_err());
-        assert!(pace(&PaceInputs { safe_lag_secs: Some(301), ..ok }).is_err());
-        assert!(pace(&PaceInputs { safe_lag_secs: None, ..ok }).is_err());
-        assert!(pace(&PaceInputs { router_paused: Some(true), ..ok }).is_err());
-        assert!(pace(&PaceInputs { router_paused: None, ..ok }).is_err());
-        assert!(pace(&PaceInputs { head_age_secs: Some(61), ..ok }).is_err());
+        assert!(pace(&PaceInputs {
+            backlog_bytes: Some(240_000),
+            own_unmined_bytes: 10_000,
+            ..ok
+        })
+        .is_err());
+        assert!(pace(&PaceInputs {
+            backlog_bytes: Some(249_999),
+            ..ok
+        })
+        .is_ok());
+        assert!(pace(&PaceInputs {
+            backlog_bytes: None,
+            ..ok
+        })
+        .is_err());
+        assert!(pace(&PaceInputs {
+            safe_lag_secs: Some(301),
+            ..ok
+        })
+        .is_err());
+        assert!(pace(&PaceInputs {
+            safe_lag_secs: None,
+            ..ok
+        })
+        .is_err());
+        assert!(pace(&PaceInputs {
+            router_paused: Some(true),
+            ..ok
+        })
+        .is_err());
+        assert!(pace(&PaceInputs {
+            router_paused: None,
+            ..ok
+        })
+        .is_err());
+        assert!(pace(&PaceInputs {
+            head_age_secs: Some(61),
+            ..ok
+        })
+        .is_err());
         assert!(pace(&PaceInputs::default()).is_err());
     }
 
@@ -352,11 +441,14 @@ mod tests {
         assert!(check_plan(four.div_ceil(23_000), four).is_ok());
         assert!(check_plan(four.div_ceil(19_400), four).is_ok());
         assert!(check_plan(3_956_001usize.div_ceil(23_000), 3_956_001).is_ok());
-        let e = check_plan(four.div_ceil(10_000), four).unwrap_err().to_string();
+        let e = check_plan(four.div_ceil(10_000), four)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("at most 257 chunk reads"), "{e}");
         // The conservative transaction is never shorter than a real one.
         let input = chunk_creation(&[7u8; 100]);
-        let real = unsigned_creation(743111, 5, 5_000_000, 3_000_000_000, 10, input.clone()).encoded_for_signing();
+        let real = unsigned_creation(743111, 5, 5_000_000, 3_000_000_000, 10, input.clone())
+            .encoded_for_signing();
         assert!(conservative_creation(743111, input).len() >= real.len());
     }
 }

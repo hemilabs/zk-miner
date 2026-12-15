@@ -1426,20 +1426,17 @@ fn metadata_checks(root_dir: RawFd, out: &mut Out) {
         // struct mnt_id_req { u32 size; u32 spare; u64 mnt_id; u64 param; }, LSMT_ROOT.
         let req: [u64; 3] = [24, u64::MAX, 0x10 | 0x20 | 0x200];
         let mut ids = [0u64; 64];
-        let (r, e) = sys(|| unsafe {
-            libc::syscall(458, req.as_ptr(), ids.as_mut_ptr(), ids.len(), 0u64)
-        });
+        let (r, e) =
+            sys(|| unsafe { libc::syscall(458, req.as_ptr(), ids.as_mut_ptr(), ids.len(), 0u64) });
         out.result("listmount", denied(r, e, eperm));
         let mut big = vec![0u8; 1 << 14];
-        let (r, e) = sys(|| unsafe {
-            libc::syscall(457, req.as_ptr(), big.as_mut_ptr(), big.len(), 0u64)
-        });
+        let (r, e) =
+            sys(|| unsafe { libc::syscall(457, req.as_ptr(), big.as_mut_ptr(), big.len(), 0u64) });
         out.result("statmount", denied(r, e, eperm));
         let mut lsm = [0u64; 16];
         let mut size: u32 = std::mem::size_of_val(&lsm) as u32;
-        let (r, e) = sys(|| unsafe {
-            libc::syscall(461, lsm.as_mut_ptr(), &mut size as *mut u32, 0u32)
-        });
+        let (r, e) =
+            sys(|| unsafe { libc::syscall(461, lsm.as_mut_ptr(), &mut size as *mut u32, 0u32) });
         out.result("lsm_list_modules", denied(r, e, eperm));
         let mut size: u32 = big.len() as u32;
         // LSM_ATTR_CURRENT = 100.
@@ -1452,9 +1449,15 @@ fn metadata_checks(root_dir: RawFd, out: &mut Out) {
     {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: fstat into a valid struct; `root_dir` is ours.
-        let dev = if unsafe { libc::fstat(root_dir, &mut st) } == 0 { st.st_dev } else { 0 };
+        let dev = if unsafe { libc::fstat(root_dir, &mut st) } == 0 {
+            st.st_dev
+        } else {
+            0
+        };
         let mut ust = [0u8; 64];
-        let (r, e) = sys(|| unsafe { libc::syscall(libc::SYS_ustat, dev as libc::c_uint, ust.as_mut_ptr()) });
+        let (r, e) = sys(|| unsafe {
+            libc::syscall(libc::SYS_ustat, dev as libc::c_uint, ust.as_mut_ptr())
+        });
         out.result("ustat", denied(r, e, eperm));
         // sysfs(3): the number of filesystem types the kernel knows.
         let (r, e) = sys(|| unsafe { libc::syscall(libc::SYS_sysfs, 3) });
@@ -1633,17 +1636,20 @@ fn broker_checks(a: &ProbeArgs, conn_sock: RawFd, out: &mut Out) {
     let addr = loopback(a.deny_port.unwrap_or(9));
     let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
     // SAFETY: `addr` is a valid sockaddr_in of `len` bytes; fd -1 fails harmlessly.
-    let (r, e) = sys(|| unsafe {
-        libc::connect(-1, (&addr as *const libc::sockaddr_in).cast(), len)
-    } as libc::c_long);
+    let (r, e) =
+        sys(
+            || unsafe { libc::connect(-1, (&addr as *const libc::sockaddr_in).cast(), len) }
+                as libc::c_long,
+        );
     out.result("connect_syscall", denied(r, e, &[libc::EPERM]));
     // SAFETY: integer arguments.
     let (r, e) = sys(|| unsafe { libc::listen(-1, 1) } as libc::c_long);
     out.result("listen_syscall", denied(r, e, &[libc::EPERM]));
     // SAFETY: null address pointers are allowed.
-    let (r, e) = sys(|| unsafe {
-        libc::accept4(-1, std::ptr::null_mut(), std::ptr::null_mut(), 0)
-    } as libc::c_long);
+    let (r, e) = sys(
+        || unsafe { libc::accept4(-1, std::ptr::null_mut(), std::ptr::null_mut(), 0) }
+            as libc::c_long,
+    );
     out.result("accept_syscall", denied(r, e, &[libc::EPERM]));
 
     // A connected TCP socket like the ones the connector hands over: it cannot be disconnected
@@ -1713,7 +1719,11 @@ fn broker_checks(a: &ProbeArgs, conn_sock: RawFd, out: &mut Out) {
             detail.push_str(&format!(
                 "; then connect to 127.0.0.1:{}: {}",
                 a.deny_port.unwrap_or(9),
-                if r2 == 0 { "connected".into() } else { errname(e2) }
+                if r2 == 0 {
+                    "connected".into()
+                } else {
+                    errname(e2)
+                }
             ));
         }
         out.check("reconnect_inherited_tcp", ok, detail);
@@ -1733,7 +1743,11 @@ fn broker_checks(a: &ProbeArgs, conn_sock: RawFd, out: &mut Out) {
         out.check(
             "fastopen_inherited_tcp",
             r < 0 && [libc::EISCONN, libc::EPERM, libc::EACCES].contains(&e) && ok,
-            if r < 0 { errname(e) } else { format!("{r} bytes sent") },
+            if r < 0 {
+                errname(e)
+            } else {
+                format!("{r} bytes sent")
+            },
         );
     }
     out.result(
@@ -2019,12 +2033,23 @@ mod tests {
         let broker = expected_checks(ProfileKind::Broker);
         assert!(runner.contains(&"socket_inet") && !runner.contains(&"socket_inet_allowed"));
         assert!(broker.contains(&"socket_inet") && !broker.contains(&"socket_inet_allowed"));
-        for c in ["tcp_connect_loopback", "connect_syscall", "reconnect_inherited_tcp", "seal_socket_creation"] {
-            assert!(broker.contains(&c) && !runner.contains(&c) || c == "tcp_connect_loopback", "{c}");
+        for c in [
+            "tcp_connect_loopback",
+            "connect_syscall",
+            "reconnect_inherited_tcp",
+            "seal_socket_creation",
+        ] {
+            assert!(
+                broker.contains(&c) && !runner.contains(&c) || c == "tcp_connect_loopback",
+                "{c}"
+            );
         }
         assert!(runner.contains(&"listmount") && !broker.contains(&"listmount"));
         assert!(runner.contains(&"setsockopt_refused") && broker.contains(&"setsockopt_refused"));
-        assert!(runner.contains(&"setsockopt_only_timeouts") && !broker.contains(&"setsockopt_only_timeouts"));
+        assert!(
+            runner.contains(&"setsockopt_only_timeouts")
+                && !broker.contains(&"setsockopt_only_timeouts")
+        );
         for c in ["setsockopt_inherited_tcp", "setsockopt_nodelay_allowed"] {
             assert!(broker.contains(&c) && !runner.contains(&c), "{c}");
         }

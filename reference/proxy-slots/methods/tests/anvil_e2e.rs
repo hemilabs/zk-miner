@@ -23,15 +23,18 @@ use alloy_primitives::{keccak256, Address, B256};
 use common::{execute, input, prefix};
 use hemiprove_eth_prelude::scheme1::{judge, ByteSelection, Mutation, ProofRef, Verdict, Witness};
 use hemiprove_proxy_slots::{
-    decode_journal, journal_fields, run, Rule, RuleKind, Statement, EIP1967_IMPLEMENTATION_SLOT, HEADER_BYTES, PREFIX_BYTES,
+    decode_journal, journal_fields, run, Rule, RuleKind, Statement, EIP1967_IMPLEMENTATION_SLOT,
+    HEADER_BYTES, PREFIX_BYTES,
 };
 use serde_json::Value;
 use zkminer_witness::binding::{
-    clear_marker, expected_journal_hash, fields_hash, header_from_words, journal_fields_for_header, mutation_check,
+    clear_marker, expected_journal_hash, fields_hash, header_from_words, journal_fields_for_header,
+    mutation_check,
 };
 use zkminer_witness::context::{build_context, encode_context, DescriptorFields};
 use zkminer_witness::envelope::{
-    effective_limits, encode_evm_rpc_config, Capability, HostMaxima, Limits, CLASS_EVM_RPC_V1, METHOD_SET_STATE_READ,
+    effective_limits, encode_evm_rpc_config, Capability, HostMaxima, Limits, CLASS_EVM_RPC_V1,
+    METHOD_SET_STATE_READ,
 };
 use zkminer_witness::ipc::JobBudget;
 use zkminer_witness::WitnessJobV1;
@@ -72,11 +75,22 @@ fn delegated(test: &str) -> Option<PathBuf> {
 
 /// The workspace target dir this test binary lives in (`<target>/debug/deps/<test>`).
 fn target_dir() -> PathBuf {
-    std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().parent().unwrap().to_path_buf()
+    std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
 }
 
 fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap()
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .unwrap()
 }
 
 /// The runner and broker binaries, built into this test's target dir.
@@ -84,17 +98,36 @@ fn binaries() -> (PathBuf, PathBuf) {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let out = Command::new(cargo)
         .current_dir(repo())
-        .args(["build", "-p", "zkminer-witness-builder", "-p", "zkminer-witness-broker", "--bins", "--target-dir"])
+        .args([
+            "build",
+            "-p",
+            "zkminer-witness-builder",
+            "-p",
+            "zkminer-witness-broker",
+            "--bins",
+            "--target-dir",
+        ])
         .arg(target_dir())
         .output()
         .expect("cargo runs");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let debug = target_dir().join("debug");
-    (debug.join("zkminer-witness-builder"), debug.join("zkminer-witness-broker"))
+    (
+        debug.join("zkminer-witness-builder"),
+        debug.join("zkminer-witness-broker"),
+    )
 }
 
 fn sdk_tool(tool: &str) -> std::ffi::OsString {
-    let out = Command::new("rustup").args(["which", tool]).current_dir(repo().join("sdk")).env_remove("RUSTUP_TOOLCHAIN").output();
+    let out = Command::new("rustup")
+        .args(["which", tool])
+        .current_dir(repo().join("sdk"))
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .output();
     match out {
         Ok(o) if o.status.success() => String::from_utf8(o.stdout).unwrap().trim().into(),
         _ => tool.into(),
@@ -106,14 +139,33 @@ fn builder_wasm() -> Vec<u8> {
     let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sdk-target-proxy-slots");
     let mut cmd = Command::new(sdk_tool("cargo"));
     cmd.current_dir(repo().join("sdk"))
-        .args(["build", "--locked", "--release", "--target", "wasm32-unknown-unknown", "-p", "proxy-slots-builder", "--target-dir"])
+        .args([
+            "build",
+            "--locked",
+            "--release",
+            "--target",
+            "wasm32-unknown-unknown",
+            "-p",
+            "proxy-slots-builder",
+            "--target-dir",
+        ])
         .arg(&target)
         .env("RUSTC", sdk_tool("rustc"));
-    for v in ["RUSTUP_TOOLCHAIN", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_TARGET_DIR"] {
+    for v in [
+        "RUSTUP_TOOLCHAIN",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_TARGET_DIR",
+    ] {
         cmd.env_remove(v);
     }
     let out = cmd.output().expect("cargo runs");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     std::fs::read(target.join("wasm32-unknown-unknown/release/proxy_slots_builder.wasm")).unwrap()
 }
 
@@ -133,7 +185,11 @@ impl Drop for Anvil {
 }
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 impl Anvil {
@@ -146,7 +202,10 @@ impl Anvil {
             .stderr(Stdio::null())
             .spawn()
             .expect("anvil on PATH");
-        let a = Anvil { child, url: format!("http://127.0.0.1:{port}") };
+        let a = Anvil {
+            child,
+            url: format!("http://127.0.0.1:{port}"),
+        };
         for _ in 0..100 {
             if a.try_rpc("eth_chainId", "[]").is_some() {
                 return a;
@@ -158,20 +217,34 @@ impl Anvil {
 
     fn try_rpc(&self, method: &str, params: &str) -> Option<Value> {
         let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
-        let out = Command::new("curl").args(["-s", "-H", "content-type: application/json", "-d", &body, &self.url]).output().ok()?;
+        let out = Command::new("curl")
+            .args([
+                "-s",
+                "-H",
+                "content-type: application/json",
+                "-d",
+                &body,
+                &self.url,
+            ])
+            .output()
+            .ok()?;
         let v: Value = serde_json::from_slice(&out.stdout).ok()?;
         v.get("result").cloned()
     }
 
     fn rpc(&self, method: &str, params: &str) -> Value {
-        self.try_rpc(method, params).unwrap_or_else(|| panic!("{method} {params}"))
+        self.try_rpc(method, params)
+            .unwrap_or_else(|| panic!("{method} {params}"))
     }
 
     /// Sends a transaction from the dev account and returns its receipt.
     fn send(&self, tx: &str) -> Value {
         let hash = self.rpc("eth_sendTransaction", &format!("[{tx}]"));
         for _ in 0..100 {
-            if let Some(r) = self.try_rpc("eth_getTransactionReceipt", &format!("[{hash}]")).filter(|r| !r.is_null()) {
+            if let Some(r) = self
+                .try_rpc("eth_getTransactionReceipt", &format!("[{hash}]"))
+                .filter(|r| !r.is_null())
+            {
                 assert_eq!(r["status"], "0x1", "{tx}: {r}");
                 return r;
             }
@@ -181,7 +254,10 @@ impl Anvil {
     }
 
     fn deploy(&self, creation: &[u8]) -> Address {
-        let r = self.send(&format!(r#"{{"from":"{DEV}","data":"0x{}"}}"#, hex::encode(creation)));
+        let r = self.send(&format!(
+            r#"{{"from":"{DEV}","data":"0x{}"}}"#,
+            hex::encode(creation)
+        ));
         r["contractAddress"].as_str().unwrap().parse().unwrap()
     }
 }
@@ -206,14 +282,19 @@ fn creation(stores: &[([u8; 32], [u8; 32])], runtime: &[u8]) -> Vec<u8> {
     let len = u16::try_from(runtime.len()).unwrap().to_be_bytes();
     let offset = u16::try_from(c.len() + 15).unwrap().to_be_bytes();
     // PUSH2 len PUSH2 offset PUSH1 0 CODECOPY PUSH2 len PUSH1 0 RETURN
-    c.extend_from_slice(&[0x61, len[0], len[1], 0x61, offset[0], offset[1], 0x60, 0x00, 0x39, 0x61, len[0], len[1], 0x60, 0x00, 0xf3]);
+    c.extend_from_slice(&[
+        0x61, len[0], len[1], 0x61, offset[0], offset[1], 0x60, 0x00, 0x39, 0x61, len[0], len[1],
+        0x60, 0x00, 0xf3,
+    ]);
     c.extend_from_slice(runtime);
     c
 }
 
 /// The implementation: stores calldata word 1 at the slot calldata word 0 names (in the proxy's
 /// storage, when called through it), then returns 42.
-const IMPLEMENTATION_RUNTIME: [u8; 14] = [0x60, 0x20, 0x35, 0x5f, 0x35, 0x55, 0x60, 0x2a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3];
+const IMPLEMENTATION_RUNTIME: [u8; 14] = [
+    0x60, 0x20, 0x35, 0x5f, 0x35, 0x55, 0x60, 0x2a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+];
 
 /// An EIP-1967 proxy: delegate the calldata to the address in the implementation slot, return or
 /// revert with what it returned.
@@ -221,7 +302,10 @@ fn proxy_runtime() -> Vec<u8> {
     let mut r = vec![0x36, 0x5f, 0x5f, 0x37, 0x5f, 0x5f, 0x36, 0x5f, 0x7f];
     r.extend_from_slice(&EIP1967_IMPLEMENTATION_SLOT);
     // SLOAD GAS DELEGATECALL; RETURNDATACOPY(0, 0, size); JUMPI ok; REVERT; ok: RETURN
-    r.extend_from_slice(&[0x54, 0x5a, 0xf4, 0x3d, 0x5f, 0x5f, 0x3e, 0x60, 0x36, 0x57, 0x3d, 0x5f, 0xfd, 0x5b, 0x3d, 0x5f, 0xf3]);
+    r.extend_from_slice(&[
+        0x54, 0x5a, 0xf4, 0x3d, 0x5f, 0x5f, 0x3e, 0x60, 0x36, 0x57, 0x3d, 0x5f, 0xfd, 0x5b, 0x3d,
+        0x5f, 0xf3,
+    ]);
     assert_eq!(r[0x36], 0x5b, "the jump target is the JUMPDEST");
     r
 }
@@ -233,7 +317,8 @@ fn word(n: u64) -> [u8; 32] {
 }
 
 fn add(base: [u8; 32], j: u64) -> [u8; 32] {
-    (alloy_primitives::U256::from_be_bytes(base).wrapping_add(alloy_primitives::U256::from(j))).to_be_bytes()
+    (alloy_primitives::U256::from_be_bytes(base).wrapping_add(alloy_primitives::U256::from(j)))
+        .to_be_bytes()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -308,12 +393,24 @@ async fn build_witness(
         expected_journal_hash: B256::from(statement.expected_journal_hash()),
         journal_fields: B256::from(journal_fields()),
     };
-    let context = encode_context(&build_context(743_111, Address::repeat_byte(5), &d, &job_v1));
+    let context = encode_context(&build_context(
+        743_111,
+        Address::repeat_byte(5),
+        &d,
+        &job_v1,
+    ));
     let job_key = B256::repeat_byte(job);
     let (result, sink) = run_builder(
         spawner,
         &broker.client,
-        &BuilderRun { binary: runner, cgroup_root: root, job_key, module: wasm, context: &context, limits: &limits },
+        &BuilderRun {
+            binary: runner,
+            cgroup_root: root,
+            job_key,
+            module: wasm,
+            context: &context,
+            limits: &limits,
+        },
         JobRegistration {
             job_key,
             caller: Address::repeat_byte(6),
@@ -330,10 +427,19 @@ async fn build_witness(
     )
     .await
     .unwrap();
-    assert_eq!(result.verdict, None, "outcome {:?}\nlog:\n{}", result.outcome, result.log);
+    assert_eq!(
+        result.verdict, None,
+        "outcome {:?}\nlog:\n{}",
+        result.outcome, result.log
+    );
     assert!(result.outcome.module_started);
     let stats = result.stats.unwrap();
-    eprintln!("builder: {} fetches, W {} bytes; log: {}", stats.fetches, result.w_bytes, result.log.trim());
+    eprintln!(
+        "builder: {} fetches, W {} bytes; log: {}",
+        stats.fetches,
+        result.w_bytes,
+        result.log.trim()
+    );
     assert_eq!(stats.fetches, 4, "header, implementation slot, two proofs");
     sink.0
 }
@@ -345,25 +451,73 @@ fn attack(w_bytes: &[u8], honest: &[u8], prefix: &[u8; 64], parent: Vec<u8>, lat
     let w = Witness::decode(w_bytes).unwrap();
     let pinned = PREFIX_BYTES + HEADER_BYTES;
     let mut mutations = w.standard_mutations(ByteSelection::Sample(24));
-    mutations.push(Mutation::ReplaceHeader { header: 0, rlp: parent.clone() });
-    mutations.push(Mutation::ReplaceHeader { header: 0, rlp: later });
+    mutations.push(Mutation::ReplaceHeader {
+        header: 0,
+        rlp: parent.clone(),
+    });
+    mutations.push(Mutation::ReplaceHeader {
+        header: 0,
+        rlp: later,
+    });
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
     for m in &mutations {
         let mutated = w.mutate(m).unwrap();
-        let verdict = judge(honest, run(&input(prefix, &mutated)).ok().as_deref(), pinned);
+        let verdict = judge(
+            honest,
+            run(&input(prefix, &mutated)).ok().as_deref(),
+            pinned,
+        );
         assert_ne!(verdict, Verdict::Unsound, "{m:?}");
         *counts.entry(format!("{verdict:?}")).or_default() += 1;
     }
-    eprintln!("native: {} mutations of the real W: {counts:?}", mutations.len());
+    eprintln!(
+        "native: {} mutations of the real W: {counts:?}",
+        mutations.len()
+    );
     assert_eq!(counts.get("Rejected"), Some(&mutations.len()), "{counts:?}");
     let on_executor = [
-        Mutation::ReplaceHeader { header: 0, rlp: parent },
-        Mutation::FlipKind { proof: ProofRef::Account(1) },
-        Mutation::FlipKind { proof: ProofRef::Storage { account: 0, slot: 1 } },
-        Mutation::SwapProofs { a: ProofRef::Storage { account: 0, slot: 1 }, b: ProofRef::Storage { account: 0, slot: 2 } },
-        Mutation::DropNode { proof: ProofRef::Account(0), node: 0 },
-        Mutation::NodeByte { proof: ProofRef::Storage { account: 0, slot: 0 }, node: 0, byte: 7, mask: 1 },
-        Mutation::DuplicateProof { proof: ProofRef::Storage { account: 0, slot: 1 } },
+        Mutation::ReplaceHeader {
+            header: 0,
+            rlp: parent,
+        },
+        Mutation::FlipKind {
+            proof: ProofRef::Account(1),
+        },
+        Mutation::FlipKind {
+            proof: ProofRef::Storage {
+                account: 0,
+                slot: 1,
+            },
+        },
+        Mutation::SwapProofs {
+            a: ProofRef::Storage {
+                account: 0,
+                slot: 1,
+            },
+            b: ProofRef::Storage {
+                account: 0,
+                slot: 2,
+            },
+        },
+        Mutation::DropNode {
+            proof: ProofRef::Account(0),
+            node: 0,
+        },
+        Mutation::NodeByte {
+            proof: ProofRef::Storage {
+                account: 0,
+                slot: 0,
+            },
+            node: 0,
+            byte: 7,
+            mask: 1,
+        },
+        Mutation::DuplicateProof {
+            proof: ProofRef::Storage {
+                account: 0,
+                slot: 1,
+            },
+        },
         Mutation::AppendBytes { bytes: vec![0; 32] },
     ];
     for m in &on_executor {
@@ -376,7 +530,9 @@ fn attack(w_bytes: &[u8], honest: &[u8], prefix: &[u8; 64], parent: Vec<u8>, lat
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_real_builder_run_proves_a_proxy_on_anvil() {
-    let Some(root) = delegated("a_real_builder_run_proves_a_proxy_on_anvil") else { return };
+    let Some(root) = delegated("a_real_builder_run_proves_a_proxy_on_anvil") else {
+        return;
+    };
     let (runner, broker_bin) = binaries();
     let wasm = builder_wasm();
     let anvil = Anvil::start();
@@ -397,8 +553,15 @@ async fn a_real_builder_run_proves_a_proxy_on_anvil() {
     ];
     let proxy = anvil.deploy(&creation(&stores, &proxy_runtime()));
     // It is a working proxy: a call reaches the implementation through DELEGATECALL.
-    let answer = anvil.rpc("eth_call", &format!(r#"[{{"to":"{proxy}","data":"0x12345678"}},"latest"]"#));
-    assert_eq!(h(&answer), word(42), "the proxy delegates to the implementation");
+    let answer = anvil.rpc(
+        "eth_call",
+        &format!(r#"[{{"to":"{proxy}","data":"0x12345678"}},"latest"]"#),
+    );
+    assert_eq!(
+        h(&answer),
+        word(42),
+        "the proxy delegates to the implementation"
+    );
     anvil.rpc("anvil_mine", "[\"0x3\"]");
 
     // B: the block the requester pins. Then the chain moves on: a transaction through the proxy
@@ -406,9 +569,19 @@ async fn a_real_builder_run_proves_a_proxy_on_anvil() {
     // block's state in place, and B's proofs with it.)
     let b = anvil.rpc("eth_getBlockByNumber", "[\"latest\",false]");
     let block_hash: [u8; 32] = h(&b["hash"]).try_into().unwrap();
-    let parent = anvil.rpc("eth_getBlockByHash", &format!("[\"{}\",false]", b["parentHash"].as_str().unwrap()));
-    anvil.send(&format!(r#"{{"from":"{DEV}","to":"{proxy}","data":"0x{}{}"}}"#, hex::encode(word(10)), hex::encode(word(999))));
-    let at_head = anvil.rpc("eth_getStorageAt", &format!("[\"{proxy}\",\"0x{}\",\"latest\"]", hex::encode(word(10))));
+    let parent = anvil.rpc(
+        "eth_getBlockByHash",
+        &format!("[\"{}\",false]", b["parentHash"].as_str().unwrap()),
+    );
+    anvil.send(&format!(
+        r#"{{"from":"{DEV}","to":"{proxy}","data":"0x{}{}"}}"#,
+        hex::encode(word(10)),
+        hex::encode(word(999))
+    ));
+    let at_head = anvil.rpc(
+        "eth_getStorageAt",
+        &format!("[\"{proxy}\",\"0x{}\",\"latest\"]", hex::encode(word(10))),
+    );
     assert_eq!(h(&at_head), word(999));
     anvil.rpc("anvil_mine", "[\"0x2\"]");
     let later = anvil.rpc("eth_getBlockByNumber", "[\"latest\",false]");
@@ -417,42 +590,100 @@ async fn a_real_builder_run_proves_a_proxy_on_anvil() {
     let config = dir.path().join("broker.toml");
     std::fs::write(&config, broker_config(dir.path(), &anvil.url)).unwrap();
     let spawner = Spawner::new().unwrap();
-    let broker = BrokerProcess::start(&spawner, &broker_bin, &config, &root, 512 << 20, &dev_miner()).unwrap();
+    let broker = BrokerProcess::start(
+        &spawner,
+        &broker_bin,
+        &config,
+        &root,
+        512 << 20,
+        &dev_miner(),
+    )
+    .unwrap();
 
     let mut proxy20 = [0u8; 20];
     proxy20.copy_from_slice(proxy.as_slice());
     let cases = [
-        (Statement { block_hash, proxy: proxy20, rule: Rule::new(RuleKind::Consecutive, &word(10)).unwrap(), k: 4 }, vec![word(100), word(101), word(102), [0; 32]]),
         (
-            Statement { block_hash, proxy: proxy20, rule: Rule::new(RuleKind::MappingByImplementation, &word(5)).unwrap(), k: 2 },
+            Statement {
+                block_hash,
+                proxy: proxy20,
+                rule: Rule::new(RuleKind::Consecutive, &word(10)).unwrap(),
+                k: 4,
+            },
+            vec![word(100), word(101), word(102), [0; 32]],
+        ),
+        (
+            Statement {
+                block_hash,
+                proxy: proxy20,
+                rule: Rule::new(RuleKind::MappingByImplementation, &word(5)).unwrap(),
+                k: 2,
+            },
             vec![word(0xaaaa), word(0xbbbb)],
         ),
     ];
     for (n, (statement, want)) in cases.iter().enumerate() {
-        let w = build_witness(&spawner, &broker, &runner, &root, &wasm, statement, 0x50 + n as u8).await;
+        let w = build_witness(
+            &spawner,
+            &broker,
+            &runner,
+            &root,
+            &wasm,
+            statement,
+            0x50 + n as u8,
+        )
+        .await;
 
         // The guest on the risc0 executor, over exactly the W the builder wrote.
         let p = prefix(0xa0 + n as u8, 0xb0);
         let executed = execute(&input(&p, &w), [n as u8; 32], 20).unwrap();
-        assert_eq!(executed.journal, run(&input(&p, &w)).unwrap(), "the guest computes what the statement does");
+        assert_eq!(
+            executed.journal,
+            run(&input(&p, &w)).unwrap(),
+            "the guest computes what the statement does"
+        );
         let j = decode_journal(&executed.journal).unwrap();
         assert_eq!(j.prefix.0, p);
         assert_eq!(&j.outputs.implementation, implementation.as_slice());
         assert_eq!(j.outputs.code_hash, keccak256(IMPLEMENTATION_RUNTIME).0);
         let values: Vec<[u8; 32]> = j.outputs.slots.iter().map(|(_, v)| *v).collect();
-        assert_eq!(&values, want, "the values at B, not at the head (slot 10 is 999 there)");
+        assert_eq!(
+            &values, want,
+            "the values at B, not at the head (slot 10 is 999 there)"
+        );
         let slots: Vec<[u8; 32]> = j.outputs.slots.iter().map(|(s, _)| *s).collect();
-        assert_eq!(slots, statement.rule.slots(&j.outputs.implementation, statement.k));
-        eprintln!("rule {:?}: {} cycles, journal {} bytes", statement.rule.kind(), executed.cycles, executed.journal.len());
+        assert_eq!(
+            slots,
+            statement.rule.slots(&j.outputs.implementation, statement.k)
+        );
+        eprintln!(
+            "rule {:?}: {} cycles, journal {} bytes",
+            statement.rule.kind(),
+            executed.cycles,
+            executed.journal.len()
+        );
 
         // The binding: FIELDS over the 160-byte header after the prefix, from the requester's own
         // parameters, through zkminer's binding helpers.
         let fields = journal_fields_for_header(HEADER_BYTES, true).unwrap();
         assert_eq!(fields.0, journal_fields());
-        assert_eq!(expected_journal_hash(&statement.header()).0, statement.expected_journal_hash());
-        assert_eq!(fields_hash(&executed.journal[PREFIX_BYTES..], clear_marker(fields)).0, statement.expected_journal_hash());
-        assert_eq!(&executed.journal[..PREFIX_BYTES], &p, "the journal-prefix marker's prefix");
-        let params: Vec<B256> = statement.header_words()[1..].iter().map(|w| B256::from(*w)).collect();
+        assert_eq!(
+            expected_journal_hash(&statement.header()).0,
+            statement.expected_journal_hash()
+        );
+        assert_eq!(
+            fields_hash(&executed.journal[PREFIX_BYTES..], clear_marker(fields)).0,
+            statement.expected_journal_hash()
+        );
+        assert_eq!(
+            &executed.journal[..PREFIX_BYTES],
+            &p,
+            "the journal-prefix marker's prefix"
+        );
+        let params: Vec<B256> = statement.header_words()[1..]
+            .iter()
+            .map(|w| B256::from(*w))
+            .collect();
         let statement_of = |p: &[B256]| {
             let mut words = vec![B256::from(hemiprove_eth_prelude::scheme1::scheme_word())];
             words.extend_from_slice(p);
@@ -460,7 +691,11 @@ async fn a_real_builder_run_proves_a_proxy_on_anvil() {
             bytes.extend_from_slice(&executed.journal[PREFIX_BYTES + HEADER_BYTES..]);
             bytes
         };
-        assert_eq!(mutation_check(&params, fields, statement_of), Ok(()), "every parameter byte is pinned");
+        assert_eq!(
+            mutation_check(&params, fields, statement_of),
+            Ok(()),
+            "every parameter byte is pinned"
+        );
 
         // Every structural mutation of this real W.
         let later_rlp = header_rlp(&later);
@@ -473,6 +708,10 @@ async fn a_real_builder_run_proves_a_proxy_on_anvil() {
 fn header_rlp(b: &Value) -> Vec<u8> {
     let header = common::header_from_json(b);
     let rlp = header.encode().unwrap();
-    assert_eq!(keccak256(&rlp).0.to_vec(), h(&b["hash"]), "anvil's header encodes to its hash");
+    assert_eq!(
+        keccak256(&rlp).0.to_vec(),
+        h(&b["hash"]),
+        "anvil's header encodes to its hash"
+    );
     rlp
 }

@@ -37,7 +37,11 @@ fn needed(path: &str) -> Vec<String> {
         if u32_at(&b, s + 4) != 6 {
             continue; // SHT_DYNAMIC
         }
-        let (off, size, link) = (u64_at(&b, s + 0x18), u64_at(&b, s + 0x20), u32_at(&b, s + 0x28));
+        let (off, size, link) = (
+            u64_at(&b, s + 0x18),
+            u64_at(&b, s + 0x20),
+            u32_at(&b, s + 0x28),
+        );
         let strtab = u64_at(&b, section(link) + 0x18);
         for e in (off..off + size).step_by(16) {
             let (tag, val) = (u64_at(&b, e), u64_at(&b, e + 8));
@@ -94,9 +98,18 @@ fn imported_dlls(path: &str) -> Vec<String> {
 #[test]
 fn the_broker_binary_links_no_openssl() {
     let dlls = imported_dlls(BROKER);
-    assert!(dlls.iter().any(|l| l == "kernel32.dll"), "the parser found the import directory: {dlls:?}");
+    assert!(
+        dlls.iter().any(|l| l == "kernel32.dll"),
+        "the parser found the import directory: {dlls:?}"
+    );
     for l in &dlls {
-        assert!(!l.starts_with("libssl") && !l.starts_with("libcrypto") && !l.starts_with("ssleay") && !l.starts_with("libeay"), "the broker links {l}: {dlls:?}");
+        assert!(
+            !l.starts_with("libssl")
+                && !l.starts_with("libcrypto")
+                && !l.starts_with("ssleay")
+                && !l.starts_with("libeay"),
+            "the broker links {l}: {dlls:?}"
+        );
     }
 }
 
@@ -104,9 +117,15 @@ fn the_broker_binary_links_no_openssl() {
 #[test]
 fn the_broker_binary_links_no_openssl() {
     let libs = needed(BROKER);
-    assert!(libs.iter().any(|l| l.starts_with("libc.so")), "the parser found the dynamic section: {libs:?}");
+    assert!(
+        libs.iter().any(|l| l.starts_with("libc.so")),
+        "the parser found the dynamic section: {libs:?}"
+    );
     for l in &libs {
-        assert!(!l.starts_with("libssl") && !l.starts_with("libcrypto"), "the broker links {l}: {libs:?}");
+        assert!(
+            !l.starts_with("libssl") && !l.starts_with("libcrypto"),
+            "the broker links {l}: {libs:?}"
+        );
     }
 }
 
@@ -116,33 +135,72 @@ fn no_workspace_build_gives_the_broker_or_the_miner_openssl() {
     let cargo = option_env!("CARGO").unwrap_or("cargo");
     let platform = format!("{}-unknown-linux-gnu", std::env::consts::ARCH);
     let out = std::process::Command::new(cargo)
-        .args(["metadata", "--format-version", "1", "--locked", "--offline", "--filter-platform", &platform, "--manifest-path", manifest])
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--locked",
+            "--offline",
+            "--filter-platform",
+            &platform,
+            "--manifest-path",
+            manifest,
+        ])
         .output()
         .expect("cargo metadata");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let m: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    let names: HashMap<&str, &str> =
-        m["packages"].as_array().unwrap().iter().map(|p| (p["id"].as_str().unwrap(), p["name"].as_str().unwrap())).collect();
-    let nodes: HashMap<&str, &serde_json::Value> =
-        m["resolve"]["nodes"].as_array().unwrap().iter().map(|n| (n["id"].as_str().unwrap(), n)).collect();
+    let names: HashMap<&str, &str> = m["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["id"].as_str().unwrap(), p["name"].as_str().unwrap()))
+        .collect();
+    let nodes: HashMap<&str, &serde_json::Value> = m["resolve"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| (n["id"].as_str().unwrap(), n))
+        .collect();
     // Normal (non-dev, non-build) dependencies only: what links into the binaries.
     let normal_deps = |id: &str| -> Vec<&str> {
         nodes[id]["deps"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|d| d["dep_kinds"].as_array().unwrap().iter().any(|k| k["kind"].is_null()))
+            .filter(|d| {
+                d["dep_kinds"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|k| k["kind"].is_null())
+            })
             .map(|d| d["pkg"].as_str().unwrap())
             .collect()
     };
     for root in ["zkminer-witness-broker", "zkminer-cli"] {
-        let start = names.iter().find(|(_, n)| **n == root).map(|(id, _)| *id).expect(root);
+        let start = names
+            .iter()
+            .find(|(_, n)| **n == root)
+            .map(|(id, _)| *id)
+            .expect(root);
         let mut seen = HashSet::from([start]);
         let mut queue = VecDeque::from([(start, vec![root])]);
         while let Some((id, path)) = queue.pop_front() {
             let name = names[id];
             assert!(
-                !["openssl-sys", "openssl", "native-tls", "hyper-tls", "tokio-native-tls"].contains(&name),
+                ![
+                    "openssl-sys",
+                    "openssl",
+                    "native-tls",
+                    "hyper-tls",
+                    "tokio-native-tls"
+                ]
+                .contains(&name),
                 "{root} reaches {name}: {}",
                 path.join(" -> ")
             );
@@ -157,11 +215,27 @@ fn no_workspace_build_gives_the_broker_or_the_miner_openssl() {
     }
     for (id, n) in &nodes {
         if names[id] == "reqwest" {
-            let features: Vec<&str> = n["features"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
-            for f in ["default-tls", "native-tls", "native-tls-crate", "__native-tls"] {
-                assert!(!features.contains(&f), "reqwest is built with {f} in this workspace: {features:?}");
+            let features: Vec<&str> = n["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f.as_str().unwrap())
+                .collect();
+            for f in [
+                "default-tls",
+                "native-tls",
+                "native-tls-crate",
+                "__native-tls",
+            ] {
+                assert!(
+                    !features.contains(&f),
+                    "reqwest is built with {f} in this workspace: {features:?}"
+                );
             }
-            assert!(features.contains(&"rustls-tls-webpki-roots"), "{features:?}");
+            assert!(
+                features.contains(&"rustls-tls-webpki-roots"),
+                "{features:?}"
+            );
         }
     }
 }

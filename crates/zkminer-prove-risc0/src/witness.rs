@@ -28,8 +28,7 @@ use zkminer_prover_protocol::{
 
 use super::{
     check_claim_output, groth16_proof_output, job_segment_po2, prove_session_cycle_limit,
-    prove_with_retries, sys_rand_seed, verify_program_id,
-    KECCAK_REQUEST_CYCLES,
+    prove_with_retries, sys_rand_seed, verify_program_id, KECCAK_REQUEST_CYCLES,
 };
 
 /// The only non-empty prefix: `abi.encode(jobId, prover)`.

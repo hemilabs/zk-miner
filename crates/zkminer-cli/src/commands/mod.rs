@@ -22,7 +22,7 @@ pub mod stake;
 pub mod status;
 pub mod stop;
 pub mod unstake;
-pub mod witness;
-pub mod witness_tools;
 #[cfg(windows)]
 pub mod windows_service;
+pub mod witness;
+pub mod witness_tools;

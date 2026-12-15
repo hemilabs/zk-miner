@@ -22,7 +22,10 @@ pub const BANNED_CALLEES: &[&str] = &[
 pub const SYS_RAND_CALLER: &str = "risc0_zkvm::guest::env::init";
 /// risc0's keccak batcher: `sys_keccak`'s only callers (the permutation's status stays inside), and
 /// the only code besides the wrappers that may hold its inlined `ecall`.
-pub const KECCAK_BATCHER: &[&str] = &["<risc0_zkvm::guest::env::batcher::KeccakBatcher>::update", "risc0_keccak_update"];
+pub const KECCAK_BATCHER: &[&str] = &[
+    "<risc0_zkvm::guest::env::batcher::KeccakBatcher>::update",
+    "risc0_keccak_update",
+];
 /// Symbols whose presence means a default-seeded hash map is linked.
 pub const BANNED_SYMBOLS: &[&str] = &["hashmap_random_keys", "RandomState"];
 /// The prefix of every syscall name string (`risc0_zkvm_platform::syscall::nr`).
@@ -47,9 +50,15 @@ pub fn objdump() -> PathBuf {
         return PathBuf::from(p);
     }
     let risc0 = dirs_home().join(".risc0/toolchains");
-    let bundled = std::fs::read_dir(&risc0).ok().into_iter().flatten().flatten().map(|e| {
-        e.path().join("lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objdump")
-    });
+    let bundled = std::fs::read_dir(&risc0)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| {
+            e.path()
+                .join("lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objdump")
+        });
     let system = [
         PathBuf::from("/usr/bin/llvm-objdump"),
         PathBuf::from(r"C:\Program Files\LLVM\bin\llvm-objdump.exe"),
@@ -63,18 +72,26 @@ pub fn objdump() -> PathBuf {
 }
 
 pub fn dirs_home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).expect("HOME"))
+    PathBuf::from(
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .expect("HOME"),
+    )
 }
 
 /// The user ELF inside risc0's program binary (`*_ELF` is kernel + user).
 pub fn user_elf(program: &[u8]) -> Vec<u8> {
-    risc0_binfmt::ProgramBinary::decode(program).expect("a risc0 program binary").user_elf.to_vec()
+    risc0_binfmt::ProgramBinary::decode(program)
+        .expect("a risc0 program binary")
+        .user_elf
+        .to_vec()
 }
 
 /// A platform function's plain name (`sys_read`, `syscall_0_nr`), whether or not its symbol carries
 /// the module path.
 pub fn platform_name(f: &str) -> &str {
-    f.strip_prefix("risc0_zkvm_platform::syscall::").unwrap_or(f)
+    f.strip_prefix("risc0_zkvm_platform::syscall::")
+        .unwrap_or(f)
 }
 
 /// The platform's syscall wrappers and raw entry points: where an `ecall` belongs.
@@ -88,10 +105,20 @@ pub fn is_wrapper(f: &str) -> bool {
 pub fn syscall_names(elf: &[u8]) -> BTreeMap<u32, String> {
     let u16_at = |o: usize| u16::from_le_bytes(elf[o..o + 2].try_into().unwrap()) as usize;
     let u32_at = |o: usize| u32::from_le_bytes(elf[o..o + 4].try_into().unwrap());
-    let (shoff, shentsize, shnum, shstrndx) = (u32_at(0x20) as usize, u16_at(0x2e), u16_at(0x30), u16_at(0x32));
+    let (shoff, shentsize, shnum, shstrndx) = (
+        u32_at(0x20) as usize,
+        u16_at(0x2e),
+        u16_at(0x30),
+        u16_at(0x32),
+    );
     let section = |i: usize| {
         let h = shoff + i * shentsize;
-        (u32_at(h) as usize, u32_at(h + 12), u32_at(h + 16) as usize, u32_at(h + 20) as usize)
+        (
+            u32_at(h) as usize,
+            u32_at(h + 12),
+            u32_at(h + 16) as usize,
+            u32_at(h + 20) as usize,
+        )
     };
     let strtab = section(shstrndx).2;
     let mut out = BTreeMap::new();
@@ -105,9 +132,16 @@ pub fn syscall_names(elf: &[u8]) -> BTreeMap<u32, String> {
         let mut at = 0;
         while let Some(p) = data[at..].windows(prefix.len()).position(|w| w == prefix) {
             let start = at + p;
-            let end = start + data[start..].iter().position(|&b| b == 0).unwrap_or(data.len() - start);
+            let end = start
+                + data[start..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(data.len() - start);
             let full = String::from_utf8_lossy(&data[start..end]).into_owned();
-            out.insert(addr + start as u32, full[SYSCALL_NAME_PREFIX.len()..].to_string());
+            out.insert(
+                addr + start as u32,
+                full[SYSCALL_NAME_PREFIX.len()..].to_string(),
+            );
             at = end;
         }
     }
@@ -122,8 +156,16 @@ pub fn elf_violations(program: &[u8]) -> BTreeSet<String> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("guest.elf");
     std::fs::write(&path, &user).unwrap();
-    let out = Command::new(objdump()).args(["-d", "-C", "--no-show-raw-insn"]).arg(&path).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(objdump())
+        .args(["-d", "-C", "--no-show-raw-insn"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let text = String::from_utf8(out.stdout).unwrap();
     let mut violations = BTreeSet::new();
     let mut function = String::new();
@@ -132,17 +174,27 @@ pub fn elf_violations(program: &[u8]) -> BTreeSet<String> {
     let mut regs: BTreeMap<String, u32> = BTreeMap::new();
     for line in text.lines() {
         // `0020b1a0 <risc0_zkvm::guest::env::init>:` starts a function.
-        if let Some(name) = line.strip_suffix(">:").and_then(|l| l.split_once(" <")).map(|(_, n)| n) {
+        if let Some(name) = line
+            .strip_suffix(">:")
+            .and_then(|l| l.split_once(" <"))
+            .map(|(_, n)| n)
+        {
             function = name.to_string();
             symbols.insert(function.clone());
             regs.clear();
             continue;
         }
         // `  200950:      auipc   a0, 0x14` (target comments after `<` dropped).
-        let Some((pc, insn)) = line.trim_start().split_once(':') else { continue };
-        let Ok(pc) = u32::from_str_radix(pc.trim(), 16) else { continue };
+        let Some((pc, insn)) = line.trim_start().split_once(':') else {
+            continue;
+        };
+        let Ok(pc) = u32::from_str_radix(pc.trim(), 16) else {
+            continue;
+        };
         let insn = insn.split('<').next().unwrap_or("").trim();
-        let (op, args) = insn.split_once(char::is_whitespace).map_or((insn, ""), |(o, a)| (o, a.trim()));
+        let (op, args) = insn
+            .split_once(char::is_whitespace)
+            .map_or((insn, ""), |(o, a)| (o, a.trim()));
         let args: Vec<&str> = args.split(',').map(str::trim).collect();
         let imm = |s: &str| -> Option<i64> {
             let (neg, s) = s.strip_prefix('-').map_or((false, s), |r| (true, r));
@@ -191,7 +243,12 @@ pub fn elf_violations(program: &[u8]) -> BTreeSet<String> {
             }
         }
         // An instruction whose target is a whole symbol: `jalr 0x3c0(ra) <sys_getenv>`.
-        let Some(target) = line.trim_end().strip_suffix('>').and_then(|l| l.rsplit_once('<')).map(|(_, t)| t) else {
+        let Some(target) = line
+            .trim_end()
+            .strip_suffix('>')
+            .and_then(|l| l.rsplit_once('<'))
+            .map(|(_, t)| t)
+        else {
             continue;
         };
         let callee = platform_name(target);
@@ -213,8 +270,14 @@ pub fn elf_violations(program: &[u8]) -> BTreeSet<String> {
             violations.insert(format!("links {s}"));
         }
     }
-    assert!(symbols.contains(SYS_RAND_CALLER), "the disassembly has no symbols to check");
-    assert!(names.values().any(|n| n == "SYS_RANDOM"), "no syscall name strings found: {names:?}");
+    assert!(
+        symbols.contains(SYS_RAND_CALLER),
+        "the disassembly has no symbols to check"
+    );
+    assert!(
+        names.values().any(|n| n == "SYS_RANDOM"),
+        "no syscall name strings found: {names:?}"
+    );
     violations
 }
 
@@ -298,7 +361,9 @@ pub fn code_only(src: &str) -> String {
                 }
                 out.push(' ');
             }
-            (b'r', Some(b'"' | b'#')) if i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') => {
+            (b'r', Some(b'"' | b'#'))
+                if i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') =>
+            {
                 // A raw string: r"…", r#"…"#, …
                 let mut j = i + 1;
                 let mut hashes = 0;
@@ -311,7 +376,9 @@ pub fn code_only(src: &str) -> String {
                     i += 1;
                     continue;
                 }
-                let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
+                let close: Vec<u8> = std::iter::once(b'"')
+                    .chain(std::iter::repeat_n(b'#', hashes))
+                    .collect();
                 j += 1;
                 while j < b.len() && !b[j..].starts_with(&close) {
                     j += 1;
@@ -327,7 +394,10 @@ pub fn code_only(src: &str) -> String {
                 i += 1;
                 out.push_str("\"\"");
             }
-            (b'\'', _) if b.get(i + 2) == Some(&b'\'') || (b.get(i + 1) == Some(&b'\\') && b.get(i + 3) == Some(&b'\'')) => {
+            (b'\'', _)
+                if b.get(i + 2) == Some(&b'\'')
+                    || (b.get(i + 1) == Some(&b'\\') && b.get(i + 3) == Some(&b'\'')) =>
+            {
                 // A char literal ('x', '\n'); a lifetime has no closing quote nearby.
                 i += if b[i + 1] == b'\\' { 4 } else { 3 };
                 out.push_str("' '");
@@ -357,7 +427,10 @@ pub fn banned_names(src: &str) -> BTreeSet<String> {
         while let Some(at) = code[from..].find(name) {
             let start = from + at;
             let end = start + name.len();
-            if !is_ident(before(start)) && before(start) != Some('\'') && !is_ident(code[end..].chars().next()) {
+            if !is_ident(before(start))
+                && before(start) != Some('\'')
+                && !is_ident(code[end..].chars().next())
+            {
                 found.insert(name.to_string());
             }
             from = end;
@@ -394,7 +467,9 @@ pub fn sources(dir: &Path) -> Vec<PathBuf> {
         let p = e.path();
         if p.is_dir() {
             out.extend(sources(&p));
-        } else if p.extension().is_some_and(|x| x == "rs") && p.file_name().is_some_and(|n| n != "tests.rs") {
+        } else if p.extension().is_some_and(|x| x == "rs")
+            && p.file_name().is_some_and(|n| n != "tests.rs")
+        {
             out.push(p);
         }
     }
@@ -403,6 +478,8 @@ pub fn sources(dir: &Path) -> Vec<PathBuf> {
 }
 
 pub fn reference_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
 }
-

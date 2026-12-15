@@ -11,11 +11,13 @@ use zkminer_witness::binding::journal_prefix;
 use zkminer_witness::bundle::{BundleV1, BUNDLE_FORMAT_VERSION};
 
 use crate::error::{Defect, Reject, StoreError};
-use crate::fsutil::{clear_nonblock, fchmod, fstat_file, fsync_file, is_enoent, random_name, write_all, Dir, Kind};
-use crate::layout::{b256_name, addr_name, elf_name, version_name, BUNDLE_JSON, W_BIN};
+use crate::fsutil::{
+    clear_nonblock, fchmod, fstat_file, fsync_file, is_enoent, random_name, write_all, Dir, Kind,
+};
+use crate::layout::{addr_name, b256_name, elf_name, version_name, BUNDLE_JSON, W_BIN};
 use crate::store::{
-    check_record, finalize, hash_into, BundleKey, BundleRef, BundleSummary, Inner, Store, Usage, VersionInfo,
-    BUNDLE_MAX_INODES, MAX_BUNDLE_JSON_BYTES,
+    check_record, finalize, hash_into, BundleKey, BundleRef, BundleSummary, Inner, Store, Usage,
+    VersionInfo, BUNDLE_MAX_INODES, MAX_BUNDLE_JSON_BYTES,
 };
 
 /// What [`Store::begin_bundle_evicting`] frees beyond `max_w_bytes`, for `bundle.json`.
@@ -61,14 +63,20 @@ impl std::fmt::Debug for BundleWriter {
 
 impl Inner {
     /// Reserves a version and creates the writer's directory under `tmp/`.
-    fn new_writer(self: &Arc<Self>, key: BundleKey, add: Usage, max_w_bytes: u64) -> Result<BundleWriter, StoreError> {
+    fn new_writer(
+        self: &Arc<Self>,
+        key: BundleKey,
+        add: Usage,
+        max_w_bytes: u64,
+    ) -> Result<BundleWriter, StoreError> {
         let tmp = self.tmp()?;
         let name = random_name().map_err(|e| StoreError::io(e, tmp.path()))?;
         let (version, dir) = {
             let mut st = self.state();
             self.admit(&st, add.plus(Usage::new(0, BUNDLE_MAX_INODES)))?;
             let version = self.reserve_version(&mut st)?;
-            tmp.mkdir(&name).map_err(|e| self.failed(e, &tmp.child(&name), false))?;
+            tmp.mkdir(&name)
+                .map_err(|e| self.failed(e, &tmp.child(&name), false))?;
             let dir = match tmp.sub(&name) {
                 Ok(d) => d,
                 Err(e) => {
@@ -117,9 +125,16 @@ impl Store {
     ) -> Result<BundleWriter, StoreError> {
         let inner = &self.inner;
         inner.check_usable()?;
-        let mut wr = inner.new_writer(BundleKey::new(job_id, descriptor_hash, prover), Usage::default(), max_w_bytes)?;
+        let mut wr = inner.new_writer(
+            BundleKey::new(job_id, descriptor_hash, prover),
+            Usage::default(),
+            max_w_bytes,
+        )?;
         let p = wr.dir.child(W_BIN);
-        let f = wr.dir.create_new(W_BIN, 0o600).map_err(|e| inner.failed(e, &p, false))?;
+        let f = wr
+            .dir
+            .create_new(W_BIN, 0o600)
+            .map_err(|e| inner.failed(e, &p, false))?;
         wr.file = Some(f);
         wr.account(Usage::new(0, 1));
         Ok(wr)
@@ -159,7 +174,11 @@ impl Store {
         let mut wr = inner.new_writer(from.key(), Usage::new(b.w_len, 0), b.w_len)?;
         if let Err(e) = src.link_to(W_BIN, &wr.dir, W_BIN) {
             let p = src.child(W_BIN);
-            return Err(if is_enoent(&e) { inner.vanished(from, &src, &p) } else { inner.failed(e, &p, false) });
+            return Err(if is_enoent(&e) {
+                inner.vanished(from, &src, &p)
+            } else {
+                inner.failed(e, &p, false)
+            });
         }
         wr.account(Usage::new(b.w_len, 1));
         wr.sealed = true;
@@ -171,7 +190,11 @@ impl Store {
         prefixed.update(journal_prefix(b.job_id, b.prover));
         let n = hash_into(&mut f, &mut w_hash, &mut prefixed).map_err(|e| StoreError::io(e, &p))?;
         let w = finalize(w_hash.clone());
-        let input = if b.prefix { finalize(prefixed.clone()) } else { w };
+        let input = if b.prefix {
+            finalize(prefixed.clone())
+        } else {
+            w
+        };
         if n != b.w_len {
             return Err(StoreError::corrupt(Defect::WLength, &p));
         }
@@ -229,7 +252,9 @@ impl BundleWriter {
         }
         let n = data.len() as u64;
         if self.written.saturating_add(n) > self.max_w_bytes {
-            return Err(self.fail(StoreError::Rejected(Reject::WitnessTooLarge { max: self.max_w_bytes })));
+            return Err(self.fail(StoreError::Rejected(Reject::WitnessTooLarge {
+                max: self.max_w_bytes,
+            })));
         }
         {
             let mut st = self.inner.state();
@@ -242,7 +267,11 @@ impl BundleWriter {
             self.reserved.add(Usage::new(n, 0));
         }
         let p = self.dir.child(W_BIN);
-        let res = write_all(self.file.as_mut().expect("an unsealed writer has its file"), data, &p);
+        let res = write_all(
+            self.file.as_mut().expect("an unsealed writer has its file"),
+            data,
+            &p,
+        );
         self.inner.state().pending_bytes -= n;
         if let Err(e) = res {
             return Err(self.fail(StoreError::io(e, &p)));
@@ -331,7 +360,11 @@ impl BundleWriter {
         if bundle.w_sha256 != w_sha256 {
             return Err(reject(Defect::WHash));
         }
-        let input = if bundle.prefix { finalize(self.prefixed_hash.clone()) } else { w_sha256 };
+        let input = if bundle.prefix {
+            finalize(self.prefixed_hash.clone())
+        } else {
+            w_sha256
+        };
         if bundle.input_sha256 != input {
             return Err(reject(Defect::InputHash));
         }
@@ -362,7 +395,9 @@ impl BundleWriter {
         })();
         inner.state().pending_bytes -= json_usage.bytes;
         res.map_err(|e| inner.failed(e, &json_path, false))?;
-        self.dir.fsync().map_err(|e| inner.failed(e, self.dir.path(), false))?;
+        self.dir
+            .fsync()
+            .map_err(|e| inner.failed(e, self.dir.path(), false))?;
 
         // Publish under the store lock.
         let mut st = inner.state();
@@ -380,13 +415,18 @@ impl BundleWriter {
         let key_dir = inner.ensure_sub(&mut st, &desc, &addr_name(&self.key.prover))?;
         let vname = version_name(self.version);
         let vpath = key_dir.child(&vname);
-        self.tmp.rename_to(&self.name, &key_dir, &vname, true).map_err(|e| inner.failed(e, &vpath, false))?;
+        self.tmp
+            .rename_to(&self.name, &key_dir, &vname, true)
+            .map_err(|e| inner.failed(e, &vpath, false))?;
         // Visible. Its parents' entries were made durable when they were created.
         if let Err(e) = key_dir.fsync() {
             let err = inner.failed(e, key_dir.path(), true);
             // Not durable: take it back out of view (never fsyncing that directory again) and
             // leave it unindexed, so nothing — a pin least of all — builds on it.
-            if key_dir.rename_to(&vname, &self.tmp, &self.name, true).is_err() {
+            if key_dir
+                .rename_to(&vname, &self.tmp, &self.name, true)
+                .is_err()
+            {
                 self.published = true;
                 st.transient.sub(self.reserved);
                 st.durable.add(self.reserved);
@@ -398,7 +438,13 @@ impl BundleWriter {
         st.transient.sub(self.reserved);
         st.durable.add(self.reserved);
         let r = self.key.at(self.version);
-        st.index_insert(r, VersionInfo { usage: self.reserved, record: Ok(BundleSummary::of(bundle)) });
+        st.index_insert(
+            r,
+            VersionInfo {
+                usage: self.reserved,
+                record: Ok(BundleSummary::of(bundle)),
+            },
+        );
         drop(st);
         Ok(r)
     }

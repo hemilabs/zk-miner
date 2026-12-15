@@ -8,7 +8,9 @@ use alloy_primitives::{Address, B256};
 
 use crate::error::{Reject, StoreError};
 use crate::layout::{b256_name, parse_pin_name, version_name};
-use crate::store::{BundleKey, BundleMeta, BundleRef, Inner, State, Store, TerminalProof, Usage, VersionInfo};
+use crate::store::{
+    BundleKey, BundleMeta, BundleRef, Inner, State, Store, TerminalProof, Usage, VersionInfo,
+};
 
 /// What [`Store::evict_to`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -32,7 +34,12 @@ pub struct DeleteReport {
 }
 
 fn job_range(job_id: B256) -> std::ops::RangeInclusive<BundleRef> {
-    let lo = BundleRef { job_id, descriptor_hash: B256::ZERO, prover: Address::ZERO, version: 0 };
+    let lo = BundleRef {
+        job_id,
+        descriptor_hash: B256::ZERO,
+        prover: Address::ZERO,
+        version: 0,
+    };
     let hi = BundleRef {
         job_id,
         descriptor_hash: B256::repeat_byte(0xff),
@@ -46,16 +53,21 @@ impl Inner {
     /// Removes one indexed version: its index entry goes the moment the rename into `tmp/`
     /// succeeds, and a version already gone from disk is dropped from the index as removed. Returns
     /// its index entry and whether this call removed it.
-    fn remove_version(&self, st: &mut State, r: &BundleRef) -> Result<(Option<VersionInfo>, bool), StoreError> {
+    fn remove_version(
+        &self,
+        st: &mut State,
+        r: &BundleRef,
+    ) -> Result<(Option<VersionInfo>, bool), StoreError> {
         let key_dir = match self.open_key(&r.key()) {
             Ok(d) => d,
             Err(StoreError::Missing { .. }) => return Ok((st.index_remove(r), false)),
             Err(e) => return Err(e),
         };
         let mut info = None;
-        let removed = self.remove_entry(st, &key_dir, &version_name(r.version), true, &mut |st| {
-            info = st.index_remove(r);
-        })?;
+        let removed =
+            self.remove_entry(st, &key_dir, &version_name(r.version), true, &mut |st| {
+                info = st.index_remove(r);
+            })?;
         if removed.is_none() {
             info = st.index_remove(r);
         }
@@ -107,14 +119,24 @@ impl Store {
             }
             let headroom = inner.headroom(&st)?;
             if headroom >= target_free_bytes {
-                return Ok(EvictReport { headroom, reached: true, ..Default::default() });
+                return Ok(EvictReport {
+                    headroom,
+                    reached: true,
+                    ..Default::default()
+                });
             }
             (st.metas(), st.spared.clone())
         };
         let mut ranked: Vec<(u64, u64, BundleRef)> = metas
             .iter()
             .filter(|m| !m.protected() && !spared.contains(&m.bundle.job_id))
-            .map(|m| (value_fn(m), m.record.as_ref().map_or(0, |s| s.created_at_block), m.bundle))
+            .map(|m| {
+                (
+                    value_fn(m),
+                    m.record.as_ref().map_or(0, |s| s.created_at_block),
+                    m.bundle,
+                )
+            })
             .collect();
         ranked.sort();
 
@@ -128,7 +150,9 @@ impl Store {
             if inner.headroom(&st)? >= target_free_bytes {
                 break;
             }
-            let Some(info) = st.versions.get(&r) else { continue };
+            let Some(info) = st.versions.get(&r) else {
+                continue;
+            };
             if st.meta(&r, info).protected() || st.spared.contains(&r.job_id) {
                 continue;
             }
@@ -138,11 +162,16 @@ impl Store {
                 report.evicted.push(r);
             }
             if let Some(Ok(s)) = info.map(|i| i.record) {
-                report.elfs_removed.extend(inner.collect_elfs(&mut st, &[s.image_id])?);
+                report
+                    .elfs_removed
+                    .extend(inner.collect_elfs(&mut st, &[s.image_id])?);
             }
         }
         let after = st.total();
-        report.freed = Usage::new(before.bytes.saturating_sub(after.bytes), before.inodes.saturating_sub(after.inodes));
+        report.freed = Usage::new(
+            before.bytes.saturating_sub(after.bytes),
+            before.inodes.saturating_sub(after.inodes),
+        );
         report.headroom = inner.headroom(&st)?;
         report.reached = report.headroom >= target_free_bytes;
         Ok(report)
@@ -173,7 +202,11 @@ impl Store {
     /// delete removes. The job directory is renamed into `tmp/` (its index entries dropped at once),
     /// its parent fsynced, then deleted; a symlink there is never followed
     /// ([`crate::UnavailableKind::BadLayout`]).
-    pub fn delete_job(&self, job_id: B256, terminal: &TerminalProof) -> Result<DeleteReport, StoreError> {
+    pub fn delete_job(
+        &self,
+        job_id: B256,
+        terminal: &TerminalProof,
+    ) -> Result<DeleteReport, StoreError> {
         if terminal.job_id != job_id {
             return Err(StoreError::Rejected(Reject::TerminalJobMismatch));
         }
@@ -182,10 +215,17 @@ impl Store {
         let pins = inner.pins_area()?;
         let bundles = inner.bundles()?;
         let mut st = inner.state();
-        let mut pinned: Vec<BundleKey> = st.pins.keys().filter(|k| k.job_id == job_id).copied().collect();
+        let mut pinned: Vec<BundleKey> = st
+            .pins
+            .keys()
+            .filter(|k| k.job_id == job_id)
+            .copied()
+            .collect();
         let prefix = format!("{}.", b256_name(&job_id));
         for e in pins.entries().map_err(|e| StoreError::io(e, pins.path()))? {
-            let Some(n) = e.utf8().filter(|n| n.starts_with(&prefix)) else { continue };
+            let Some(n) = e.utf8().filter(|n| n.starts_with(&prefix)) else {
+                continue;
+            };
             // A pin file of this job that does not even parse still blocks the delete.
             let k = parse_pin_name(n).unwrap_or(BundleKey::new(job_id, B256::ZERO, Address::ZERO));
             if !pinned.contains(&k) {
@@ -199,7 +239,11 @@ impl Store {
         let mut report = DeleteReport::default();
         let mut image_ids = Vec::new();
         let mut drop_index = |st: &mut State| {
-            let refs: Vec<BundleRef> = st.versions.range(job_range(job_id)).map(|(r, _)| *r).collect();
+            let refs: Vec<BundleRef> = st
+                .versions
+                .range(job_range(job_id))
+                .map(|(r, _)| *r)
+                .collect();
             for r in refs {
                 if let Some(info) = st.index_remove(&r) {
                     report.versions_removed += 1;
@@ -209,7 +253,13 @@ impl Store {
                 }
             }
         };
-        let freed = inner.remove_entry(&mut st, &bundles, &b256_name(&job_id), true, &mut drop_index)?;
+        let freed = inner.remove_entry(
+            &mut st,
+            &bundles,
+            &b256_name(&job_id),
+            true,
+            &mut drop_index,
+        )?;
         if freed.is_none() {
             drop_index(&mut st);
         }

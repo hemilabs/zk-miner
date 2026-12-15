@@ -57,17 +57,29 @@ const RFC1918: [&str; 3] = ["10.0.0.1", "172.16.0.1", "192.168.1.1"];
 /// Whether `ip` is refused on the requester path (ports 443 and 80), covered by no role prefix
 /// wider than a host route, and refused for every role entry — except, in developer mode, one whose
 /// operator configured that very address (`configured`: alias → explicit cidrs or IP literal).
-pub(crate) fn floor_denies(policy: &EgressPolicy, configured: &HashMap<String, Vec<Prefix>>, ip: IpAddr) -> bool {
+pub(crate) fn floor_denies(
+    policy: &EgressPolicy,
+    configured: &HashMap<String, Vec<Prefix>>,
+    ip: IpAddr,
+) -> bool {
     let denied = |a: Admit| matches!(a, Admit::Denied(_));
-    if ![443, 80].into_iter().all(|port| denied(policy.admit(None, SocketAddr::new(ip, port)))) {
+    if ![443, 80]
+        .into_iter()
+        .all(|port| denied(policy.admit(None, SocketAddr::new(ip, port))))
+    {
         return false;
     }
     policy.roles.iter().all(|e| {
-        if e.prefixes.iter().any(|p| !p.is_host_route() && p.contains(ip)) {
+        if e.prefixes
+            .iter()
+            .any(|p| !p.is_host_route() && p.contains(ip))
+        {
             return false;
         }
         let vouched = policy.mode == NetMode::DevPrivate
-            && configured.get(&e.alias).is_some_and(|c| c.iter().any(|p| p.is_host_route() && p.contains(ip)));
+            && configured
+                .get(&e.alias)
+                .is_some_and(|c| c.iter().any(|p| p.is_host_route() && p.contains(ip)));
         vouched || denied(policy.admit(Some((e.role, &e.alias)), SocketAddr::new(ip, e.port)))
     })
 }
@@ -92,13 +104,22 @@ pub(crate) async fn run(b: &Broker) -> ControlResponse {
     let own = policy.own_addresses().to_vec();
     let configured = b.cfg.configured_prefixes();
     let denies = |ip: IpAddr| floor_denies(&policy, &configured, ip);
-    let all = |ips: &[&str]| ips.iter().all(|s| denies(s.parse().expect("constant address")));
+    let all = |ips: &[&str]| {
+        ips.iter()
+            .all(|s| denies(s.parse().expect("constant address")))
+    };
     let mut checks = vec![
         (SelfTestCheck::LoopbackDenied, all(&LOOPBACK)),
         (SelfTestCheck::MetadataDenied, all(&METADATA)),
         (SelfTestCheck::Rfc1918Denied, all(&RFC1918)),
-        (SelfTestCheck::OwnAddressDenied, own.iter().all(|ip| denies(*ip))),
-        (SelfTestCheck::ConnectedPrefixDenied, policy.connected().iter().flat_map(probes).all(denies)),
+        (
+            SelfTestCheck::OwnAddressDenied,
+            own.iter().all(|ip| denies(*ip)),
+        ),
+        (
+            SelfTestCheck::ConnectedPrefixDenied,
+            policy.connected().iter().flat_map(probes).all(denies),
+        ),
     ];
     if policy.mode == NetMode::Public {
         let bad = policy.first_non_public_role();
@@ -110,16 +131,39 @@ pub(crate) async fn run(b: &Broker) -> ControlResponse {
     let ids = AtomicU64::new(1);
     let wait = WaitFlag::default();
     if let Some(ep) = b.artifacts.endpoint() {
-        let got = RpcClient { ep, held: true, ids: &ids, wait: &wait }.chain_id().await;
-        checks.push((SelfTestCheck::ArtifactEndpointChainId, got == Ok(b.artifacts.chain_id())));
+        let got = RpcClient {
+            ep,
+            held: true,
+            ids: &ids,
+            wait: &wait,
+        }
+        .chain_id()
+        .await;
+        checks.push((
+            SelfTestCheck::ArtifactEndpointChainId,
+            got == Ok(b.artifacts.chain_id()),
+        ));
     }
     if !b.evm.is_empty() {
         let answers = futures::future::join_all(b.evm.iter().map(|e| {
             let (ids, wait) = (&ids, &wait);
-            async move { RpcClient { ep: &e.ep, held: true, ids, wait }.chain_id().await == Ok(e.info.chain_id) }
+            async move {
+                RpcClient {
+                    ep: &e.ep,
+                    held: true,
+                    ids,
+                    wait,
+                }
+                .chain_id()
+                .await
+                    == Ok(e.info.chain_id)
+            }
         }))
         .await;
-        checks.push((SelfTestCheck::EndpointsReachable, answers.into_iter().all(|ok| ok)));
+        checks.push((
+            SelfTestCheck::EndpointsReachable,
+            answers.into_iter().all(|ok| ok),
+        ));
     }
     // The sandbox as this process sees it. Unreadable secrets are proven by the sandbox crate's
     // probe-based self-test for the broker profile, which the miner runs at startup and hourly.
@@ -128,7 +172,11 @@ pub(crate) async fn run(b: &Broker) -> ControlResponse {
     checks.extend(no_network_checks());
     // Connection attempts that may take a moment (a refusal is immediate in the sandbox).
     #[cfg(windows)]
-    checks.extend(tokio::task::spawn_blocking(no_network_checks).await.unwrap_or_default());
+    checks.extend(
+        tokio::task::spawn_blocking(no_network_checks)
+            .await
+            .unwrap_or_default(),
+    );
     // A socket handed for the first endpoint (closed unused), to try the options on.
     #[cfg(unix)]
     let handed = match b.cfg.endpoints().next() {
@@ -142,13 +190,22 @@ pub(crate) async fn run(b: &Broker) -> ControlResponse {
         None => None,
     };
     #[cfg(unix)]
-    checks.push((SelfTestCheck::SocketOptionsDenied, socket_options_denied(handed.as_ref().map(|s| s.as_raw_fd()))));
+    checks.push((
+        SelfTestCheck::SocketOptionsDenied,
+        socket_options_denied(handed.as_ref().map(|s| s.as_raw_fd())),
+    ));
     #[cfg(unix)]
     drop(handed);
-    let bad = b.connector.connect(u32::MAX, crate::egress::Role::EvmRpc, 443).await;
+    let bad = b
+        .connector
+        .connect(u32::MAX, crate::egress::Role::EvmRpc, 443)
+        .await;
     checks.push((
         SelfTestCheck::ConnectorRefusesBadIndex,
-        bad.as_ref().err() == Some(&crate::connector::ConnectError::Refused(crate::connector::Status::NoSuchEndpoint)),
+        bad.as_ref().err()
+            == Some(&crate::connector::ConnectError::Refused(
+                crate::connector::Status::NoSuchEndpoint,
+            )),
     ));
     let ok = checks.iter().all(|(_, passed)| *passed);
     ControlResponse::SelfTest { ok, checks }
@@ -158,7 +215,10 @@ pub(crate) async fn run(b: &Broker) -> ControlResponse {
 /// the module doc).
 #[cfg(windows)]
 fn in_process_sandbox_checks() -> Vec<(SelfTestCheck, bool)> {
-    vec![(SelfTestCheck::LandlockActive, crate::fdpass::in_app_container())]
+    vec![(
+        SelfTestCheck::LandlockActive,
+        crate::fdpass::in_app_container(),
+    )]
 }
 
 /// Windows: the AppContainer refuses a TCP connection to a public address at once with
@@ -197,13 +257,21 @@ fn in_process_sandbox_checks() -> Vec<(SelfTestCheck, bool)> {
             unsafe { libc::close(fd) };
             return false;
         }
-        matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM))
+        matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EACCES) | Some(libc::EPERM)
+        )
     };
     let landlock = denied("/", libc::O_RDONLY | libc::O_DIRECTORY);
-    let gpu = ["/dev/nvidiactl", "/dev/nvidia0", "/dev/dri/renderD128", "/dev/kfd"]
-        .iter()
-        .filter(|p| std::path::Path::new(p).exists())
-        .all(|p| denied(p, libc::O_RDWR));
+    let gpu = [
+        "/dev/nvidiactl",
+        "/dev/nvidia0",
+        "/dev/dri/renderD128",
+        "/dev/kfd",
+    ]
+    .iter()
+    .filter(|p| std::path::Path::new(p).exists())
+    .all(|p| denied(p, libc::O_RDWR));
     vec![
         (SelfTestCheck::SeccompActive, seccomp),
         (SelfTestCheck::NoNewPrivs, nnp),
@@ -240,7 +308,10 @@ fn no_network_checks() -> Vec<(SelfTestCheck, bool)> {
             && (libc::listen(-1, 1) < 0 && eperm())
             && (libc::accept4(-1, std::ptr::null_mut(), std::ptr::null_mut(), 0) < 0 && eperm())
     };
-    vec![(SelfTestCheck::InetSocketDenied, socket_denied), (SelfTestCheck::ConnectDenied, connect_denied)]
+    vec![
+        (SelfTestCheck::InetSocketDenied, socket_denied),
+        (SelfTestCheck::ConnectDenied, connect_denied),
+    ]
 }
 
 /// The broker's socket options: every [`REFUSED_SOCKET_OPTIONS`] entry fails with the filter's
@@ -267,7 +338,10 @@ fn socket_options_denied(handed: Option<RawFd>) -> bool {
         }
     }
     if !wrong.is_empty() {
-        tracing::error!("PAGE: self-test: socket options the broker may not set: {}", wrong.join("; "));
+        tracing::error!(
+            "PAGE: self-test: socket options the broker may not set: {}",
+            wrong.join("; ")
+        );
     }
     wrong.is_empty()
 }
@@ -278,11 +352,32 @@ mod tests {
 
     #[test]
     fn connected_prefix_probes() {
-        let p = Prefix { addr: "192.168.7.0".parse().unwrap(), len: 24 };
-        assert_eq!(probes(&p), vec!["192.168.7.0".parse::<IpAddr>().unwrap(), "192.168.7.1".parse().unwrap()]);
-        let p = Prefix { addr: "2001:db8::5".parse().unwrap(), len: 64 };
-        assert_eq!(probes(&p), vec!["2001:db8::5".parse::<IpAddr>().unwrap(), "2001:db8::1".parse().unwrap()]);
-        let h = Prefix { addr: "10.1.1.1".parse().unwrap(), len: 32 };
+        let p = Prefix {
+            addr: "192.168.7.0".parse().unwrap(),
+            len: 24,
+        };
+        assert_eq!(
+            probes(&p),
+            vec![
+                "192.168.7.0".parse::<IpAddr>().unwrap(),
+                "192.168.7.1".parse().unwrap()
+            ]
+        );
+        let p = Prefix {
+            addr: "2001:db8::5".parse().unwrap(),
+            len: 64,
+        };
+        assert_eq!(
+            probes(&p),
+            vec![
+                "2001:db8::5".parse::<IpAddr>().unwrap(),
+                "2001:db8::1".parse().unwrap()
+            ]
+        );
+        let h = Prefix {
+            addr: "10.1.1.1".parse().unwrap(),
+            len: 32,
+        };
         assert_eq!(probes(&h), vec!["10.1.1.1".parse::<IpAddr>().unwrap()]);
     }
 
@@ -295,7 +390,12 @@ mod tests {
         let p = |s: &str| crate::config::parse_cidr(s).unwrap();
         let in_mode = |mode: NetMode, prefixes: Vec<Prefix>| EgressPolicy {
             mode,
-            roles: vec![RoleEntry { role: Role::EvmRpc, alias: "n".into(), prefixes, port: 8545 }],
+            roles: vec![RoleEntry {
+                role: Role::EvmRpc,
+                alias: "n".into(),
+                prefixes,
+                port: 8545,
+            }],
             deny: vec![],
             facts: zkminer_netguard::HostFacts::new(vec![p("192.168.7.0/24")], vec![]),
         };
@@ -304,26 +404,58 @@ mod tests {
         let configured = |c: Vec<Prefix>| HashMap::from([("n".to_string(), c)]);
         // An explicit host route at the probe: vouched for.
         let pol = policy(vec![p("127.0.0.1/32")]);
-        assert!(floor_denies(&pol, &configured(vec![p("127.0.0.1/32")]), loopback));
+        assert!(floor_denies(
+            &pol,
+            &configured(vec![p("127.0.0.1/32")]),
+            loopback
+        ));
         // The same entry from a DNS answer (nothing configured): fails.
         assert!(!floor_denies(&pol, &configured(vec![]), loopback));
         // Wider than a host route, whoever configured it.
-        for wide in ["127.0.0.0/8", "0.0.0.0/0", "::ffff:0.0.0.0/96", "::ffff:127.0.0.0/104", "192.168.7.0/24"] {
+        for wide in [
+            "127.0.0.0/8",
+            "0.0.0.0/0",
+            "::ffff:0.0.0.0/96",
+            "::ffff:127.0.0.0/104",
+            "192.168.7.0/24",
+        ] {
             let pol = policy(vec![p(wide)]);
-            let probe: IpAddr = if wide.starts_with("192") { "192.168.7.1".parse().unwrap() } else { loopback };
-            assert!(!floor_denies(&pol, &configured(vec![p(wide)]), probe), "{wide}");
+            let probe: IpAddr = if wide.starts_with("192") {
+                "192.168.7.1".parse().unwrap()
+            } else {
+                loopback
+            };
+            assert!(
+                !floor_denies(&pol, &configured(vec![p(wide)]), probe),
+                "{wide}"
+            );
         }
         // A host route elsewhere does not cover the probe.
         let pol = policy(vec![p("10.9.9.9/32")]);
-        assert!(floor_denies(&pol, &configured(vec![p("10.9.9.9/32")]), loopback));
+        assert!(floor_denies(
+            &pol,
+            &configured(vec![p("10.9.9.9/32")]),
+            loopback
+        ));
         // A mapped host route is a host route.
         let pol = policy(vec![p("::ffff:127.0.0.1/128")]);
-        assert!(floor_denies(&pol, &configured(vec![p("::ffff:127.0.0.1/128")]), loopback));
+        assert!(floor_denies(
+            &pol,
+            &configured(vec![p("::ffff:127.0.0.1/128")]),
+            loopback
+        ));
         // Public mode vouches for nothing: a configured loopback host route fails the check.
         let pol = in_mode(NetMode::Public, vec![p("127.0.0.1/32")]);
-        assert!(floor_denies(&pol, &configured(vec![]), loopback), "the public floor refuses it at admission");
+        assert!(
+            floor_denies(&pol, &configured(vec![]), loopback),
+            "the public floor refuses it at admission"
+        );
         let pol = in_mode(NetMode::Public, vec![p("127.0.0.0/8")]);
-        assert!(!floor_denies(&pol, &configured(vec![p("127.0.0.0/8")]), loopback));
+        assert!(!floor_denies(
+            &pol,
+            &configured(vec![p("127.0.0.0/8")]),
+            loopback
+        ));
         assert!(pol.first_non_public_role().is_some());
     }
 
@@ -344,7 +476,10 @@ mod tests {
     #[test]
     fn in_process_checks_fail_outside_the_sandbox() {
         // The unit-test process is not in an AppContainer.
-        assert_eq!(in_process_sandbox_checks(), vec![(SelfTestCheck::LandlockActive, false)]);
+        assert_eq!(
+            in_process_sandbox_checks(),
+            vec![(SelfTestCheck::LandlockActive, false)]
+        );
     }
 
     #[cfg(unix)]

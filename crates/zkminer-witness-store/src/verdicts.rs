@@ -14,7 +14,9 @@ impl Inner {
     /// Removes a job's verdict if present.
     pub(crate) fn drop_verdict(&self, st: &mut State, job_id: &B256) -> Result<bool, StoreError> {
         let verdicts = self.verdicts()?;
-        Ok(self.remove_entry(st, &verdicts, &verdict_name(job_id), false, &mut |_| {})?.is_some())
+        Ok(self
+            .remove_entry(st, &verdicts, &verdict_name(job_id), false, &mut |_| {})?
+            .is_some())
     }
 }
 
@@ -33,7 +35,9 @@ impl Store {
         let name = verdict_name(&v.job_id);
         let mut st = inner.state();
         let add = match verdicts.stat_opt(&name) {
-            Ok(Some(s)) if s.kind == Kind::File => Usage::new((json.len() as u64).saturating_sub(s.len), 0),
+            Ok(Some(s)) if s.kind == Kind::File => {
+                Usage::new((json.len() as u64).saturating_sub(s.len), 0)
+            }
             Ok(Some(_)) => return Err(StoreError::layout(&verdicts.child(&name))),
             Ok(None) => Usage::new(json.len() as u64, 1),
             Err(e) => return Err(StoreError::io(e, &verdicts.child(&name))),
@@ -57,7 +61,9 @@ impl Store {
             Err(ReadError::Io(e)) if is_enoent(&e) => return Ok(None),
             Err(ReadError::Io(e)) => return Err(StoreError::io(e, &p)),
             Err(ReadError::TooLarge) => return Err(StoreError::corrupt(Defect::TooLarge, &p)),
-            Err(ReadError::NotRegular) => return Err(StoreError::corrupt(Defect::NotRegularFile, &p)),
+            Err(ReadError::NotRegular) => {
+                return Err(StoreError::corrupt(Defect::NotRegularFile, &p))
+            }
         };
         match serde_json::from_slice::<VerdictRecord>(&bytes) {
             Ok(v) if v.job_id == job_id => Ok(Some(v)),
@@ -74,9 +80,14 @@ impl Store {
         inner.check_usable()?;
         let verdicts = inner.verdicts()?;
         let mut out = Vec::new();
-        for e in verdicts.entries().map_err(|e| StoreError::io(e, verdicts.path()))? {
+        for e in verdicts
+            .entries()
+            .map_err(|e| StoreError::io(e, verdicts.path()))?
+        {
             let Some(name) = e.utf8() else { continue };
-            let Some(job_id) = parse_verdict_name(name) else { continue };
+            let Some(job_id) = parse_verdict_name(name) else {
+                continue;
+            };
             match read_capped(&verdicts, name, MAX_SMALL_RECORD_BYTES) {
                 Ok(b) => {
                     if let Ok(v) = serde_json::from_slice::<VerdictRecord>(&b) {
@@ -102,9 +113,14 @@ impl Store {
         let verdicts = inner.verdicts()?;
         let mut st = inner.state();
         let mut dropped = 0;
-        for e in verdicts.entries().map_err(|e| StoreError::io(e, verdicts.path()))? {
+        for e in verdicts
+            .entries()
+            .map_err(|e| StoreError::io(e, verdicts.path()))?
+        {
             let Some(name) = e.utf8() else { continue };
-            let Some(job_id) = parse_verdict_name(name) else { continue };
+            let Some(job_id) = parse_verdict_name(name) else {
+                continue;
+            };
             let keep = match read_capped(&verdicts, name, MAX_SMALL_RECORD_BYTES) {
                 Ok(b) => serde_json::from_slice::<VerdictRecord>(&b)
                     .is_ok_and(|v| v.job_id == job_id && v.expires_at > now_unix),
@@ -113,7 +129,12 @@ impl Store {
                 Err(ReadError::TooLarge | ReadError::NotRegular) => false,
             };
             // A directory planted under a verdict's name is a layout problem, not a verdict.
-            if !keep && e.kind != Kind::Dir && inner.remove_entry(&mut st, &verdicts, name, false, &mut |_| {})?.is_some() {
+            if !keep
+                && e.kind != Kind::Dir
+                && inner
+                    .remove_entry(&mut st, &verdicts, name, false, &mut |_| {})?
+                    .is_some()
+            {
                 dropped += 1;
             }
         }

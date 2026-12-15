@@ -23,7 +23,10 @@ fn endpoint(anvil: &Anvil) -> String {
 }
 
 fn cap() -> (B256, Vec<u8>) {
-    (CLASS_EVM_RPC_V1, encode_evm_rpc_config(ANVIL_CHAIN, true, METHOD_SET_STATE_READ, 0))
+    (
+        CLASS_EVM_RPC_V1,
+        encode_evm_rpc_config(ANVIL_CHAIN, true, METHOD_SET_STATE_READ, 0),
+    )
 }
 
 fn json_of(b: &[u8]) -> Value {
@@ -37,12 +40,32 @@ async fn state_reads_through_the_broker() {
     let reverter = anvil.deploy(&[0x60, 0x00, 0x60, 0x00, 0xfd]).await;
     anvil.mine(3).await;
     let dir = tempfile::tempdir().unwrap();
-    let (client, _t) = start(dir.path(), &config_text(dir.path(), &endpoint(&anvil)), Hooks::real()).await;
-    let mut b = register(&client, 1, vec![cap()], budget(100, 1 << 22, 1 << 20), false).await;
+    let (client, _t) = start(
+        dir.path(),
+        &config_text(dir.path(), &endpoint(&anvil)),
+        Hooks::real(),
+    )
+    .await;
+    let mut b = register(
+        &client,
+        1,
+        vec![cap()],
+        budget(100, 1 << 22, 1 << 20),
+        false,
+    )
+    .await;
 
-    let (s, body) = b.fetch(0, br#"{"jsonrpc":"2.0","id":7,"method":"eth_chainId","params":[]}"#).await;
+    let (s, body) = b
+        .fetch(
+            0,
+            br#"{"jsonrpc":"2.0","id":7,"method":"eth_chainId","params":[]}"#,
+        )
+        .await;
     assert_eq!(s, FetchStatus::Ok);
-    assert_eq!(json_of(&body), json!({"jsonrpc":"2.0","id":7,"result":"0x7a69"}));
+    assert_eq!(
+        json_of(&body),
+        json!({"jsonrpc":"2.0","id":7,"result":"0x7a69"})
+    );
 
     // A batch keeps request order and the builder's ids; `latest` is resolved by the broker.
     let req = format!(
@@ -56,7 +79,9 @@ async fn state_reads_through_the_broker() {
     assert!(v[0]["result"].as_str().unwrap().starts_with("0x"));
 
     // A pinned read (EIP-1898 blockHash): answered identically from the cache the second time.
-    let head = anvil.rpc("eth_getBlockByNumber", json!(["latest", false])).await;
+    let head = anvil
+        .rpc("eth_getBlockByNumber", json!(["latest", false]))
+        .await;
     let hash = head["hash"].as_str().unwrap().to_string();
     let pinned = format!(
         r#"{{"jsonrpc":"2.0","id":3,"method":"eth_getCode","params":["{}",{{"blockHash":"{hash}"}}]}}"#,
@@ -84,7 +109,11 @@ async fn state_reads_through_the_broker() {
         r#"{"jsonrpc":"2.0","id":1,"method":"eth_chainId","Method":"debug_setHead","params":[]}"#,
         r#"{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266","pending"]}"#,
     ] {
-        assert_eq!(b.fetch(0, bad.as_bytes()).await.0, FetchStatus::Denied, "{bad}");
+        assert_eq!(
+            b.fetch(0, bad.as_bytes()).await.0,
+            FetchStatus::Denied,
+            "{bad}"
+        );
     }
     let stats = client.end_job(B256::repeat_byte(1)).await.unwrap();
     assert_eq!(stats.denied, 4);
@@ -97,13 +126,34 @@ async fn tags_resolve_once_per_fetch_against_anvil() {
     let anvil = Anvil::start(&[]).await;
     anvil.mine(40).await;
     let dir = tempfile::tempdir().unwrap();
-    let (client, _t) = start(dir.path(), &config_text(dir.path(), &endpoint(&anvil)), Hooks::real()).await;
-    let mut b = register(&client, 2, vec![cap()], budget(100, 1 << 22, 1 << 20), false).await;
+    let (client, _t) = start(
+        dir.path(),
+        &config_text(dir.path(), &endpoint(&anvil)),
+        Hooks::real(),
+    )
+    .await;
+    let mut b = register(
+        &client,
+        2,
+        vec![cap()],
+        budget(100, 1 << 22, 1 << 20),
+        false,
+    )
+    .await;
     let req = r#"[{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["safe",false]},{"jsonrpc":"2.0","id":2,"method":"eth_getBlockByNumber","params":["latest",false]}]"#;
     let (s, body) = b.fetch(0, req.as_bytes()).await;
     assert_eq!(s, FetchStatus::Ok);
     let v = json_of(&body);
-    let n = |i: usize| u64::from_str_radix(v[i]["result"]["number"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+    let n = |i: usize| {
+        u64::from_str_radix(
+            v[i]["result"]["number"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x"),
+            16,
+        )
+        .unwrap()
+    };
     assert_eq!(n(1) - n(0), 32, "anvil's safe head trails latest by 32");
 }
 
@@ -124,13 +174,20 @@ async fn hemi_code_and_self_test_with_the_real_floor() {
     let req = ArtifactRequest {
         job_key: B256::ZERO,
         caller: Default::default(),
-        source: ArtifactSource::HemiCode { chain_id: ANVIL_CHAIN, manifest: p.manifest },
+        source: ArtifactSource::HemiCode {
+            chain_id: ANVIL_CHAIN,
+            manifest: p.manifest,
+        },
         builder_type: 1,
         expected_sha256: Some(p.sha256),
         max_bytes: 1 << 20,
         held_lock: false,
     };
-    let a = client.fetch_artifact(req, |_| async { true }).await.unwrap().unwrap();
+    let a = client
+        .fetch_artifact(req, |_| async { true })
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(a.len, 5_000);
     let r = client.self_test().await.unwrap();
     for c in [

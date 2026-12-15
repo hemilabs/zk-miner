@@ -1058,7 +1058,10 @@ static CARRIER_CHANGES: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::ne
 /// uplink signature now sees even when the new network is numbered like the old).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn carrier_changes() -> Vec<(u32, u32)> {
-    CARRIER_CHANGES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    CARRIER_CHANGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// One entry of the kernel's neighbour table (ARP, NDP): the interface, the neighbour's address,
@@ -1993,8 +1996,12 @@ mod sys {
             out.extend(one.into_iter().map(|l| (l, changes)));
             Ok(())
         })?;
-        *super::CARRIER_CHANGES.lock().unwrap_or_else(|e| e.into_inner()) =
-            both.iter().filter_map(|(l, c)| c.map(|c| (l.index, c))).collect();
+        *super::CARRIER_CHANGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = both
+            .iter()
+            .filter_map(|(l, c)| c.map(|c| (l.index, c)))
+            .collect();
         Ok(both.into_iter().map(|(l, _)| l).collect())
     }
 
@@ -3077,13 +3084,21 @@ mod sys {
             let kept = super::super::carrier_changes();
             let mut compared = 0;
             for l in &links {
-                let Ok(t) = std::fs::read_to_string(format!("/sys/class/net/{}/carrier_changes", l.name)) else {
+                let Ok(t) =
+                    std::fs::read_to_string(format!("/sys/class/net/{}/carrier_changes", l.name))
+                else {
                     continue;
                 };
-                let Ok(n) = t.trim().parse::<u32>() else { continue };
+                let Ok(n) = t.trim().parse::<u32>() else {
+                    continue;
+                };
                 let k = kept.iter().find(|(i, _)| *i == l.index).map(|(_, c)| *c);
                 // It may have changed since the dump; never by much.
-                assert!(k.is_some_and(|k| k <= n && n - k <= 2), "{}: kept {k:?}, sysfs {n}", l.name);
+                assert!(
+                    k.is_some_and(|k| k <= n && n - k <= 2),
+                    "{}: kept {k:?}, sysfs {n}",
+                    l.name
+                );
                 compared += 1;
             }
             if compared == 0 {
@@ -3146,30 +3161,39 @@ mod sys {
         /// one; proxy entries and entries without an address of their family are skipped.
         #[test]
         fn neighbour_messages_parse() {
-            let entry = |family: u8, ifindex: u32, state: u16, flags: u8, dst: &[u8], ll: Option<&[u8]>| {
-                let mut p = vec![0u8; NDMSG_LEN];
-                p[0] = family;
-                p[4..8].copy_from_slice(&ifindex.to_ne_bytes());
-                p[8..10].copy_from_slice(&state.to_ne_bytes());
-                p[10] = flags;
-                p.extend(attr(NDA_DST, dst));
-                if let Some(ll) = ll {
-                    p.extend(attr(NDA_LLADDR, ll));
-                }
-                p
-            };
+            let entry =
+                |family: u8, ifindex: u32, state: u16, flags: u8, dst: &[u8], ll: Option<&[u8]>| {
+                    let mut p = vec![0u8; NDMSG_LEN];
+                    p[0] = family;
+                    p[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+                    p[8..10].copy_from_slice(&state.to_ne_bytes());
+                    p[10] = flags;
+                    p.extend(attr(NDA_DST, dst));
+                    if let Some(ll) = ll {
+                        p.extend(attr(NDA_LLADDR, ll));
+                    }
+                    p
+                };
             let mac = [0xa4, 0x2b, 0xb0, 0, 0, 1];
             let v4 = libc::AF_INET as u8;
             let v6 = libc::AF_INET6 as u8;
             let mut out = Vec::new();
             // REACHABLE, STALE, DELAY, PROBE, PERMANENT, NOARP: usable.
             for state in [0x02u16, 0x04, 0x08, 0x10, 0x80, 0x40] {
-                parse_neighbour(&entry(v4, 2, state, 0, &[192, 168, 1, 1], Some(&mac)), &mut out).unwrap();
+                parse_neighbour(
+                    &entry(v4, 2, state, 0, &[192, 168, 1, 1], Some(&mac)),
+                    &mut out,
+                )
+                .unwrap();
                 assert_eq!(out.pop().unwrap().lladdr, Some(mac.to_vec()), "{state:#x}");
             }
             // INCOMPLETE, FAILED, NONE: none (a FAILED entry keeps its last address).
             for state in [0x01u16, 0x20, 0x00] {
-                parse_neighbour(&entry(v4, 2, state, 0, &[192, 168, 1, 1], Some(&mac)), &mut out).unwrap();
+                parse_neighbour(
+                    &entry(v4, 2, state, 0, &[192, 168, 1, 1], Some(&mac)),
+                    &mut out,
+                )
+                .unwrap();
                 assert_eq!(out.pop().unwrap().lladdr, None, "{state:#x}");
             }
             // A NOARP entry of a device without link-layer addresses (a tun): an empty one.
@@ -3179,10 +3203,18 @@ mod sys {
             parse_neighbour(&entry(v6, 3, 0x04, 0, &gw6.octets(), Some(&mac)), &mut out).unwrap();
             assert_eq!(
                 out.pop().unwrap(),
-                crate::routes::Neighbour { ifindex: 3, addr: IpAddr::V6(gw6), lladdr: Some(mac.to_vec()) }
+                crate::routes::Neighbour {
+                    ifindex: 3,
+                    addr: IpAddr::V6(gw6),
+                    lladdr: Some(mac.to_vec())
+                }
             );
             // Proxy entries, and an address of the wrong length for its family: skipped.
-            parse_neighbour(&entry(v4, 2, 0x80, NTF_PROXY, &[192, 168, 1, 7], None), &mut out).unwrap();
+            parse_neighbour(
+                &entry(v4, 2, 0x80, NTF_PROXY, &[192, 168, 1, 7], None),
+                &mut out,
+            )
+            .unwrap();
             parse_neighbour(&entry(v4, 2, 0x02, 0, &gw6.octets(), Some(&mac)), &mut out).unwrap();
             assert!(out.is_empty(), "{out:?}");
             assert!(parse_neighbour(&[0u8; 8], &mut out).is_err());
@@ -3200,14 +3232,22 @@ mod sys {
                 crate::skipped("no IPv4 route here");
                 return;
             }
-            let src = source(dst, Some(443)).unwrap().expect("the kernel names a source");
+            let src = source(dst, Some(443))
+                .unwrap()
+                .expect("the kernel names a source");
             let udp = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
             udp.connect((dst, 443)).unwrap();
             assert_eq!(src, udp.local_addr().unwrap().ip());
-            assert_eq!(query_from(src, dst, Some(443)).unwrap(), query(dst, Some(443)).unwrap());
+            assert_eq!(
+                query_from(src, dst, Some(443)).unwrap(),
+                query(dst, Some(443)).unwrap()
+            );
             let stranger: IpAddr = "192.0.2.123".parse().unwrap();
             let r = query_from(stranger, dst, Some(443));
-            assert!(!matches!(r, Ok(KernelAnswer::Entry(_))), "asked without RTA_SRC: {r:?}");
+            assert!(
+                !matches!(r, Ok(KernelAnswer::Entry(_))),
+                "asked without RTA_SRC: {r:?}"
+            );
         }
 
         /// The neighbour table is read unprivileged, and every default gateway this host has
@@ -3233,7 +3273,10 @@ mod sys {
             // and the kernel resolves a gateway only when sending; so send one datagram per
             // family to a public DNS server).
             let mut sent_v6 = false;
-            for (bind, dst) in [("0.0.0.0:0", "1.1.1.1:53"), ("[::]:0", "[2606:4700:4700::1111]:53")] {
+            for (bind, dst) in [
+                ("0.0.0.0:0", "1.1.1.1:53"),
+                ("[::]:0", "[2606:4700:4700::1111]:53"),
+            ] {
                 if let Ok(s) = std::net::UdpSocket::bind(bind) {
                     if s.connect(dst).is_ok() && s.send(&[0u8; 12]).is_ok() {
                         sent_v6 |= dst.starts_with('[');
@@ -3248,9 +3291,9 @@ mod sys {
                 match e {
                     // An IPv6 router can be unreachable (a FAILED entry) while IPv4 works.
                     Some(e) => assert!(e.lladdr.is_some() || g.is_ipv6(), "{e:?}"),
-                    None if g.is_ipv6() && !sent_v6 => {
-                        crate::skipped(format!("[ipv6] no IPv6 traffic could be sent to the gateway {g}"))
-                    }
+                    None if g.is_ipv6() && !sent_v6 => crate::skipped(format!(
+                        "[ipv6] no IPv6 traffic could be sent to the gateway {g}"
+                    )),
                     None => panic!("no neighbour entry for the gateway {g} after traffic to it"),
                 }
             }
@@ -3282,7 +3325,10 @@ mod sys {
             w[0] = libc::AF_INET6 as u8;
             w.extend(attr(NHA_ID, &4u32.to_ne_bytes()));
             w.extend(attr(NHA_OIF, &2u32.to_ne_bytes()));
-            w.extend(attr(NHA_GATEWAY, &"fe80::1".parse::<Ipv6Addr>().unwrap().octets()));
+            w.extend(attr(
+                NHA_GATEWAY,
+                &"fe80::1".parse::<Ipv6Addr>().unwrap().octets(),
+            ));
             let mut w4 = vec![0u8; NHMSG_LEN];
             w4[0] = libc::AF_INET as u8;
             w4.extend(attr(NHA_ID, &5u32.to_ne_bytes()));
@@ -3414,7 +3460,6 @@ mod sys {
 #[cfg(target_os = "macos")]
 #[path = "routes_macos.rs"]
 pub(crate) mod sys;
-
 
 #[cfg(windows)]
 mod sys {

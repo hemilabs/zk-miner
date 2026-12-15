@@ -133,10 +133,12 @@ pub fn lock_threads() -> io::Result<()> {
 pub fn keep_threads_locked(period: std::time::Duration) -> io::Result<()> {
     lock_threads()?;
     let descriptor = DESCRIPTOR.load(Ordering::Acquire) as usize;
-    std::thread::Builder::new().name("lock-threads".into()).spawn(move || loop {
-        std::thread::sleep(period);
-        let _ = lock_running_threads(descriptor as *mut c_void);
-    })?;
+    std::thread::Builder::new()
+        .name("lock-threads".into())
+        .spawn(move || loop {
+            std::thread::sleep(period);
+            let _ = lock_running_threads(descriptor as *mut c_void);
+        })?;
     Ok(())
 }
 

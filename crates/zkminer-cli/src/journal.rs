@@ -236,7 +236,10 @@ pub enum JournalLoadError {
     /// Written by a newer build (a later format): this build must not rewrite it.
     NewerFormat { path: PathBuf, found: u32 },
     /// The file exists but could not be read.
-    Unreadable { path: PathBuf, error: std::io::Error },
+    Unreadable {
+        path: PathBuf,
+        error: std::io::Error,
+    },
 }
 
 impl std::fmt::Display for JournalLoadError {
@@ -390,7 +393,9 @@ impl JobJournal {
     }
 
     /// [`Self::load_checked_from`] without the logging, for tests.
-    pub fn load_reporting(path: &Path) -> std::result::Result<(Self, LoadReport), JournalLoadError> {
+    pub fn load_reporting(
+        path: &Path,
+    ) -> std::result::Result<(Self, LoadReport), JournalLoadError> {
         let content = match std::fs::read_to_string(path) {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -404,10 +409,12 @@ impl JobJournal {
             }
         };
         match parse_journal(&content) {
-            Ok((j, _)) if j.format_version > JOURNAL_FORMAT_VERSION => Err(JournalLoadError::NewerFormat {
-                path: path.to_path_buf(),
-                found: j.format_version,
-            }),
+            Ok((j, _)) if j.format_version > JOURNAL_FORMAT_VERSION => {
+                Err(JournalLoadError::NewerFormat {
+                    path: path.to_path_buf(),
+                    found: j.format_version,
+                })
+            }
             Ok((j, unparsed)) => Ok((
                 j,
                 LoadReport {
@@ -475,14 +482,18 @@ impl JobJournal {
     /// Job ids of the entries that did not parse but whose key is a job id: an authoritative read
     /// of each can show it terminal ([`Self::drop_unparsed`]).
     pub fn unparsed_job_ids(&self) -> Vec<B256> {
-        self.unparsed.keys().filter_map(|k| k.parse::<B256>().ok()).collect()
+        self.unparsed
+            .keys()
+            .filter_map(|k| k.parse::<B256>().ok())
+            .collect()
     }
 
     /// Drops the unparsed entries of `terminal` jobs (read Fulfilled, Cancelled, or Open at the
     /// reopen limit: whatever the entry said, no lock of that job is left). Returns how many.
     pub fn drop_unparsed(&mut self, terminal: &[B256]) -> usize {
         let before = self.unparsed.len();
-        self.unparsed.retain(|k, _| !matches!(k.parse::<B256>(), Ok(id) if terminal.contains(&id)));
+        self.unparsed
+            .retain(|k, _| !matches!(k.parse::<B256>(), Ok(id) if terminal.contains(&id)));
         before - self.unparsed.len()
     }
 
@@ -519,7 +530,12 @@ impl JobJournal {
     /// Record that a claim is about to be sent. An EXISTING entry is kept as is: it may track an
     /// earlier claim tx of ours that is still pending (or mined unseen), and its age is what decides
     /// when that intent is given up.
-    pub fn record_claim_intent(&mut self, job_id: B256, lock_deadline: u64, submit_tx: Option<B256>) {
+    pub fn record_claim_intent(
+        &mut self,
+        job_id: B256,
+        lock_deadline: u64,
+        submit_tx: Option<B256>,
+    ) {
         let now = chrono::Utc::now().timestamp();
         let e = self.entries.entry(job_id).or_insert(JournalEntry {
             job_id,
@@ -601,7 +617,8 @@ impl JobJournal {
             }
             e.measured_po2s.sort_unstable();
             if !po2s.is_empty() {
-                e.sys_rand_rule = Some(zkminer_prover_protocol::sys_rand::SYS_RAND_RULE.to_string());
+                e.sys_rand_rule =
+                    Some(zkminer_prover_protocol::sys_rand::SYS_RAND_RULE.to_string());
             }
         }
     }
@@ -819,15 +836,23 @@ mod tests {
         j.note_measured_po2s(old, &[20]);
         j.note_measured_po2s(sp1, &[]);
         j.note_measured_po2s(unlanded, &[20]);
-        assert_eq!(j.measured_under_another_sys_rand_rule(RULE), Vec::<B256>::new());
-        assert_eq!(j.measured_under_another_sys_rand_rule("risc0-public-v4"), vec![now, old]);
+        assert_eq!(
+            j.measured_under_another_sys_rand_rule(RULE),
+            Vec::<B256>::new()
+        );
+        assert_eq!(
+            j.measured_under_another_sys_rand_rule("risc0-public-v4"),
+            vec![now, old]
+        );
         // A breadcrumb from a build before the rule was recorded: sizes, no rule.
         j.entries.get_mut(&old).unwrap().sys_rand_rule = None;
         assert_eq!(j.measured_under_another_sys_rand_rule(RULE), vec![old]);
         // And an old file still loads, the field absent.
         let path = tmp_path("rule");
         j.save_to(&path).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap().replace("\"sys_rand_rule\"", "\"ignored_field\"");
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\"sys_rand_rule\"", "\"ignored_field\"");
         std::fs::write(&path, text).unwrap();
         let loaded = JobJournal::load_checked_from(&path).unwrap();
         assert_eq!(loaded.entries.len(), 5);
@@ -861,8 +886,14 @@ mod tests {
         let (loaded, report) = JobJournal::load_reporting(&path).unwrap();
         assert!(loaded.entries.is_empty());
         let aside = report.moved_aside.expect("moved aside");
-        assert!(!path.exists(), "the corrupt file is no longer where a save would overwrite it");
-        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "not valid json {{{");
+        assert!(
+            !path.exists(),
+            "the corrupt file is no longer where a save would overwrite it"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&aside).unwrap(),
+            "not valid json {{{"
+        );
         std::fs::remove_file(&aside).unwrap();
     }
 
@@ -880,11 +911,17 @@ mod tests {
         assert_eq!(report, LoadReport::default());
         assert_eq!(j.format_version, 1);
         let e = &j.entries[&jid];
-        assert_eq!((e.state, e.lock_deadline, e.lock_block, e.witness), (JournalState::Proving, 77, 3, None));
+        assert_eq!(
+            (e.state, e.lock_deadline, e.lock_block, e.witness),
+            (JournalState::Proving, 77, 3, None)
+        );
         j.save_to(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"format_version\": 2"), "{text}");
-        assert!(!text.contains("witness"), "an inline entry writes no witness field: {text}");
+        assert!(
+            !text.contains("witness"),
+            "an inline entry writes no witness field: {text}"
+        );
         let back = JobJournal::load_checked_from(&path).unwrap();
         assert_eq!(back.format_version, JOURNAL_FORMAT_VERSION);
         assert_eq!(back.entries[&jid].measured_po2s, vec![20]);
@@ -935,7 +972,10 @@ mod tests {
     #[test]
     fn an_unloadable_journal_is_written_beside_not_over() {
         let path = PathBuf::from("/home/x/.zkminer/job_journal.json");
-        assert_eq!(aside_path(&path, 42), PathBuf::from("/home/x/.zkminer/job_journal.json.aside-42"));
+        assert_eq!(
+            aside_path(&path, 42),
+            PathBuf::from("/home/x/.zkminer/job_journal.json.aside-42")
+        );
     }
 
     /// Entries that do not parse are kept until an authoritative read shows their job terminal.
@@ -1137,7 +1177,9 @@ mod tests {
         assert_eq!(j.measured_po2s(jid), vec![19, 20, 21]);
         j.save_to(&path).unwrap();
         assert_eq!(
-            JobJournal::load_checked_from(&path).unwrap().measured_po2s(jid),
+            JobJournal::load_checked_from(&path)
+                .unwrap()
+                .measured_po2s(jid),
             vec![19, 20, 21]
         );
         std::fs::remove_file(&path).unwrap();

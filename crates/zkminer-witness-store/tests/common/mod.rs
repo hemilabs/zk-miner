@@ -39,7 +39,10 @@ pub fn target_tmp() -> PathBuf {
 }
 
 pub fn tmpdir() -> tempfile::TempDir {
-    tempfile::Builder::new().prefix("wstore-").tempdir_in(target_tmp()).expect("tempdir")
+    tempfile::Builder::new()
+        .prefix("wstore-")
+        .tempdir_in(target_tmp())
+        .expect("tempdir")
 }
 
 pub fn init_id() -> StoreIdentityInit {
@@ -55,12 +58,18 @@ pub fn init_id() -> StoreIdentityInit {
 /// The identity this miner expects for the store at `dir` (its UUID read from `identity.json`, as
 /// the miner's configuration would hold it).
 pub fn expected(dir: &Path) -> ExpectedIdentity {
-    ExpectedIdentity { chain_id: CHAIN, router: router(), prover: prover(), store_uuid: uuid_of(dir) }
+    ExpectedIdentity {
+        chain_id: CHAIN,
+        router: router(),
+        prover: prover(),
+        store_uuid: uuid_of(dir),
+    }
 }
 
 pub fn uuid_of(dir: &Path) -> String {
-    let v: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("identity.json")).expect("identity.json"))
-        .expect("identity parses");
+    let v: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("identity.json")).expect("identity.json"))
+            .expect("identity parses");
     v["store_uuid"].as_str().expect("store_uuid").to_string()
 }
 
@@ -118,7 +127,9 @@ pub fn job(n: u8) -> B256 {
 }
 
 pub fn witness(seed: u8, len: usize) -> Vec<u8> {
-    (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
 }
 
 fn po2(po2: u32, journal: &[u8]) -> Po2Result {
@@ -145,7 +156,15 @@ pub struct Spec {
 
 impl Spec {
     pub fn new(job: B256) -> Self {
-        Spec { job, desc: 0, prover: prover(), prefix: true, elf: 1, caller: Address::repeat_byte(0xca), block: 100 }
+        Spec {
+            job,
+            desc: 0,
+            prover: prover(),
+            prefix: true,
+            elf: 1,
+            caller: Address::repeat_byte(0xca),
+            block: 100,
+        }
     }
 
     /// The record for `w`, with `version` 0 (a writer's [`zkminer_witness_store::BundleWriter::version`]
@@ -183,11 +202,19 @@ impl Spec {
 
 /// `b` as published at `version`.
 pub fn at(b: &BundleV1, version: u32) -> BundleV1 {
-    BundleV1 { version, ..b.clone() }
+    BundleV1 {
+        version,
+        ..b.clone()
+    }
 }
 
 /// Streams `w` in `chunk`-byte pieces and publishes `b` at the writer's version.
-pub fn publish(store: &Store, b: &BundleV1, w: &[u8], chunk: usize) -> Result<BundleRef, StoreError> {
+pub fn publish(
+    store: &Store,
+    b: &BundleV1,
+    w: &[u8],
+    chunk: usize,
+) -> Result<BundleRef, StoreError> {
     let mut wr = store.begin_bundle(b.job_id, b.descriptor_hash, b.prover, 1 << 30)?;
     for c in w.chunks(chunk.max(1)) {
         wr.write_w(c)?;
@@ -198,7 +225,11 @@ pub fn publish(store: &Store, b: &BundleV1, w: &[u8], chunk: usize) -> Result<Bu
 
 /// Puts the spec's ELF (dropping the hold) and publishes.
 pub fn put_and_publish(store: &Store, spec: &Spec, w: &[u8]) -> BundleRef {
-    drop(store.put_elf(sha256(&elf(spec.elf)), &elf(spec.elf), &image_id).unwrap());
+    drop(
+        store
+            .put_elf(sha256(&elf(spec.elf)), &elf(spec.elf), &image_id)
+            .unwrap(),
+    );
     publish(store, &spec.bundle(w), w, 1000).unwrap()
 }
 
@@ -264,9 +295,14 @@ pub fn plant_link(target: &Path, link: &Path) {
 /// A directory junction at `link` to `target` (made absolute), through `cmd /c mklink /J`.
 #[cfg(windows)]
 pub fn plant_junction(target: &Path, link: &Path) {
-    let target = if target.is_absolute() { target.to_path_buf() } else { std::env::current_dir().unwrap().join(target) };
+    let target = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap().join(target)
+    };
     // `cmd` reads a `/` as a switch: rebuild both with `\`.
-    let (link, target): (PathBuf, PathBuf) = (link.components().collect(), target.components().collect());
+    let (link, target): (PathBuf, PathBuf) =
+        (link.components().collect(), target.components().collect());
     let link = link.as_path();
     let out = std::process::Command::new("cmd")
         .arg("/c")
@@ -276,7 +312,13 @@ pub fn plant_junction(target: &Path, link: &Path) {
         .arg(&target)
         .output()
         .expect("cmd");
-    assert!(out.status.success(), "mklink /J {} {}: {:?}", link.display(), target.display(), out);
+    assert!(
+        out.status.success(),
+        "mklink /J {} {}: {:?}",
+        link.display(),
+        target.display(),
+        out
+    );
     assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
 }
 
@@ -286,7 +328,9 @@ pub fn remove_link(link: &Path) {
     #[cfg(unix)]
     fs::remove_file(link).unwrap();
     #[cfg(windows)]
-    fs::remove_file(link).or_else(|_| fs::remove_dir(link)).unwrap();
+    fs::remove_file(link)
+        .or_else(|_| fs::remove_dir(link))
+        .unwrap();
 }
 
 /// A path that does not exist, for a dangling link.
@@ -309,12 +353,20 @@ pub fn file_identity(p: &Path) -> (u64, u128) {
 #[cfg(windows)]
 pub fn file_identity(p: &Path) -> (u64, u128) {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
     let f = fs::File::open(p).unwrap();
     // SAFETY: plain old data filled by the call for a valid handle.
     let mut bh: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    assert_ne!(unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut bh) }, 0);
-    (u64::from(bh.dwVolumeSerialNumber), (u128::from(bh.nFileIndexHigh) << 32) | u128::from(bh.nFileIndexLow))
+    assert_ne!(
+        unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut bh) },
+        0
+    );
+    (
+        u64::from(bh.dwVolumeSerialNumber),
+        (u128::from(bh.nFileIndexHigh) << 32) | u128::from(bh.nFileIndexLow),
+    )
 }
 
 /// Published files are read-only: mode 0444 on Unix, the read-only attribute on Windows.
@@ -338,7 +390,11 @@ pub fn data_usage(store: &Store, root: &Path) -> zkminer_witness_store::Usage {
 }
 
 pub fn assert_accounting(store: &Store) {
-    assert_eq!(store.usage(), store.recount_usage().unwrap(), "in-memory usage matches a re-count");
+    assert_eq!(
+        store.usage(),
+        store.recount_usage().unwrap(),
+        "in-memory usage matches a re-count"
+    );
 }
 
 /// Every path and file under `p` with its contents (symlinks as their targets), for proving a
@@ -352,7 +408,10 @@ pub fn snapshot(p: &Path) -> Vec<(PathBuf, String)> {
             out.push((rel, format!("-> {}", fs::read_link(p).unwrap().display())));
         } else if m.is_dir() {
             out.push((rel, "dir".into()));
-            let mut es: Vec<_> = fs::read_dir(p).unwrap().map(|e| e.unwrap().path()).collect();
+            let mut es: Vec<_> = fs::read_dir(p)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
             es.sort();
             for e in es {
                 walk(base, &e, out);

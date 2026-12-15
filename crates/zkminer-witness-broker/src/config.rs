@@ -170,7 +170,10 @@ const MAX_ALIAS_BYTES: usize = 64;
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("reading {path}: {source}")]
-    Io { path: PathBuf, source: std::io::Error },
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     #[error("config does not parse: {0}")]
     Parse(String),
     #[error("{0}")]
@@ -220,7 +223,10 @@ pub struct BudgetConfig {
 
 impl Default for BudgetConfig {
     fn default() -> Self {
-        Self { inflight_bytes: d_inflight(), held_lock_share: d_share() }
+        Self {
+            inflight_bytes: d_inflight(),
+            held_lock_share: d_share(),
+        }
     }
 }
 
@@ -276,7 +282,10 @@ struct DnsFile {
 
 impl Default for DnsFile {
     fn default() -> Self {
-        Self { servers: Vec::new(), reresolve_secs: d_reresolve() }
+        Self {
+            servers: Vec::new(),
+            reresolve_secs: d_reresolve(),
+        }
     }
 }
 
@@ -293,7 +302,10 @@ pub struct DnsConfig {
 
 impl Default for DnsConfig {
     fn default() -> Self {
-        Self { servers: Vec::new(), reresolve: Duration::from_secs(d_reresolve()) }
+        Self {
+            servers: Vec::new(),
+            reresolve: Duration::from_secs(d_reresolve()),
+        }
     }
 }
 
@@ -511,7 +523,10 @@ pub struct EndpointSpec {
 
 impl fmt::Debug for EndpointSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("EndpointSpec").field("role", &self.role).field("alias", &self.alias).finish_non_exhaustive()
+        f.debug_struct("EndpointSpec")
+            .field("role", &self.role)
+            .field("alias", &self.alias)
+            .finish_non_exhaustive()
     }
 }
 
@@ -605,7 +620,8 @@ impl BrokerConfig {
 
     /// Parses and validates a config in `net_mode`, reading key files relative to `base_dir`.
     pub fn from_toml(text: &str, base_dir: &Path, net_mode: NetMode) -> Result<Self, ConfigError> {
-        let file: FileConfig = toml::from_str(text).map_err(|e| ConfigError::Parse(e.message().to_string()))?;
+        let file: FileConfig =
+            toml::from_str(text).map_err(|e| ConfigError::Parse(e.message().to_string()))?;
         validate(file, base_dir, net_mode, Keys::Read)
     }
 
@@ -621,8 +637,13 @@ impl BrokerConfig {
     }
 
     /// [`Self::load_for_connector`] from text.
-    pub fn from_toml_for_connector(text: &str, base_dir: &Path, net_mode: NetMode) -> Result<Self, ConfigError> {
-        let file: FileConfig = toml::from_str(text).map_err(|e| ConfigError::Parse(e.message().to_string()))?;
+    pub fn from_toml_for_connector(
+        text: &str,
+        base_dir: &Path,
+        net_mode: NetMode,
+    ) -> Result<Self, ConfigError> {
+        let file: FileConfig =
+            toml::from_str(text).map_err(|e| ConfigError::Parse(e.message().to_string()))?;
         validate(file, base_dir, net_mode, Keys::Skip)
     }
 
@@ -669,7 +690,8 @@ impl BrokerConfig {
         if self.net_mode != NetMode::Public {
             return Ok(());
         }
-        let facts = zkminer_netguard::HostFacts::new(host.connected.clone(), host.own_addresses.clone());
+        let facts =
+            zkminer_netguard::HostFacts::new(host.connected.clone(), host.own_addresses.clone());
         check_roles_public(self, &facts, &self.effective_deny_for(host))
     }
 
@@ -679,7 +701,11 @@ impl BrokerConfig {
             .iter()
             .map(|e| &e.spec)
             .chain(self.blob_mirrors.iter())
-            .chain(self.artifacts.iter().flat_map(|a| std::iter::once(&a.spec).chain(a.mirror.iter())))
+            .chain(
+                self.artifacts
+                    .iter()
+                    .flat_map(|a| std::iter::once(&a.spec).chain(a.mirror.iter())),
+            )
     }
 
     /// The bytes reserved for held-lock work.
@@ -691,13 +717,19 @@ impl BrokerConfig {
     /// else its IP literal's host route, else nothing (a host name: DNS-derived, never counted as
     /// configured by the self-test).
     pub fn configured_prefixes(&self) -> HashMap<String, Vec<Prefix>> {
-        self.endpoints().map(|e| (e.alias.clone(), Self::role_prefixes(e))).collect()
+        self.endpoints()
+            .map(|e| (e.alias.clone(), Self::role_prefixes(e)))
+            .collect()
     }
 }
 
 /// Public mode: every endpoint's host name passes netguard's hygiene and every configured role
 /// prefix passes [`zkminer_netguard::admit_prefix`] against `facts` and `deny`.
-fn check_roles_public(cfg: &BrokerConfig, facts: &zkminer_netguard::HostFacts, deny: &[Prefix]) -> Result<(), ConfigError> {
+fn check_roles_public(
+    cfg: &BrokerConfig,
+    facts: &zkminer_netguard::HostFacts,
+    deny: &[Prefix],
+) -> Result<(), ConfigError> {
     for e in cfg.endpoints() {
         if e.literal.is_none() {
             zkminer_netguard::check_host_name(&e.host).map_err(|why| {
@@ -710,7 +742,10 @@ fn check_roles_public(cfg: &BrokerConfig, facts: &zkminer_netguard::HostFacts, d
         }
         // The role entry, and an IP-literal host's own host route even when explicit cidrs are the
         // role entry (review r1 broker F4: a loopback literal with global cidrs loaded).
-        for p in BrokerConfig::role_prefixes(e).into_iter().chain(e.literal.map(Prefix::host)) {
+        for p in BrokerConfig::role_prefixes(e)
+            .into_iter()
+            .chain(e.literal.map(Prefix::host))
+        {
             zkminer_netguard::admit_prefix(NetMode::Public, p, facts, deny).map_err(|d| {
                 ConfigError::Invalid(format!(
                     "{}: role entry {p}: {d} (outside developer mode an endpoint must be on the public internet)",
@@ -731,7 +766,10 @@ enum Keys {
 }
 
 fn read_file(path: &Path) -> Result<(String, &Path), ConfigError> {
-    let io = |source| ConfigError::Io { path: path.to_path_buf(), source };
+    let io = |source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
     let meta = std::fs::metadata(path).map_err(io)?;
     if meta.len() > MAX_CONFIG_FILE_BYTES {
         return invalid("config file larger than 1 MiB");
@@ -740,7 +778,12 @@ fn read_file(path: &Path) -> Result<(String, &Path), ConfigError> {
     Ok((text, path.parent().unwrap_or(Path::new("/"))))
 }
 
-fn validate(f: FileConfig, base: &Path, net_mode: NetMode, keys: Keys) -> Result<BrokerConfig, ConfigError> {
+fn validate(
+    f: FileConfig,
+    base: &Path,
+    net_mode: NetMode,
+    keys: Keys,
+) -> Result<BrokerConfig, ConfigError> {
     let chain_rpc_host = normalize_host_input(&f.chain_rpc_host)
         .ok_or_else(|| ConfigError::Invalid("chain_rpc_host is not a host or URL".into()))?;
     if !f.spool_dir.is_absolute() {
@@ -760,8 +803,15 @@ fn validate(f: FileConfig, base: &Path, net_mode: NetMode, keys: Keys) -> Result
         return invalid("cache entry caps must be positive");
     }
     let t = &f.timeouts;
-    if [t.connect_secs, t.request_secs, t.fetch_secs, t.partial_frame_secs, t.artifact_fetch_secs, t.charge_decision_secs]
-        .contains(&0)
+    if [
+        t.connect_secs,
+        t.request_secs,
+        t.fetch_secs,
+        t.partial_frame_secs,
+        t.artifact_fetch_secs,
+        t.charge_decision_secs,
+    ]
+    .contains(&0)
     {
         return invalid("timeouts must be positive");
     }
@@ -772,11 +822,16 @@ fn validate(f: FileConfig, base: &Path, net_mode: NetMode, keys: Keys) -> Result
         .map(|s| parse_cidr(s).map_err(|e| ConfigError::Invalid(format!("egress.deny_cidrs: {e}"))))
         .collect::<Result<Vec<_>, _>>()?;
     let facts_options = zkminer_netguard::FactsOptions {
-        ipv6_site_prefix_len: f.egress.ipv6_site_prefix_len.unwrap_or(zkminer_netguard::DEFAULT_IPV6_SITE_PREFIX_LEN),
+        ipv6_site_prefix_len: f
+            .egress
+            .ipv6_site_prefix_len
+            .unwrap_or(zkminer_netguard::DEFAULT_IPV6_SITE_PREFIX_LEN),
         discover_public_addresses: f.egress.discover_public_addresses.unwrap_or(true),
         ..zkminer_netguard::FactsOptions::default()
     };
-    facts_options.validate().map_err(|e| ConfigError::Invalid(format!("egress.{e}")))?;
+    facts_options
+        .validate()
+        .map_err(|e| ConfigError::Invalid(format!("egress.{e}")))?;
     if f.dns.reresolve_secs == 0 {
         return invalid("dns.reresolve_secs must be positive");
     }
@@ -785,7 +840,10 @@ fn validate(f: FileConfig, base: &Path, net_mode: NetMode, keys: Keys) -> Result
             .dns
             .servers
             .iter()
-            .map(|s| crate::dns::parse_server(s).map_err(|e| ConfigError::Invalid(format!("dns.servers: {e}"))))
+            .map(|s| {
+                crate::dns::parse_server(s)
+                    .map_err(|e| ConfigError::Invalid(format!("dns.servers: {e}")))
+            })
             .collect::<Result<Vec<_>, _>>()?,
         reresolve: Duration::from_secs(f.dns.reresolve_secs),
     };
@@ -794,9 +852,13 @@ fn validate(f: FileConfig, base: &Path, net_mode: NetMode, keys: Keys) -> Result
     let mut check_alias = |alias: &str| -> Result<(), ConfigError> {
         if alias.is_empty()
             || alias.len() > MAX_ALIAS_BYTES
-            || !alias.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            || !alias
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         {
-            return invalid(format!("alias {alias:?}: 1-64 characters of [A-Za-z0-9._-]"));
+            return invalid(format!(
+                "alias {alias:?}: 1-64 characters of [A-Za-z0-9._-]"
+            ));
         }
         if !aliases.insert(alias.to_string()) {
             return invalid(format!("alias {alias:?} is used twice"));
@@ -895,7 +957,12 @@ fn validate(f: FileConfig, base: &Path, net_mode: NetMode, keys: Keys) -> Result
                     Some(mirror_endpoint(Role::ArtifactMirror, m, &["type", "id"])?)
                 }
             };
-            Some(ArtifactsSpec { spec, chain_id: a.chain_id, max_builder_bytes: a.max_builder_bytes, mirror })
+            Some(ArtifactsSpec {
+                spec,
+                chain_id: a.chain_id,
+                max_builder_bytes: a.max_builder_bytes,
+                mirror,
+            })
         }
     };
 
@@ -918,13 +985,19 @@ fn validate(f: FileConfig, base: &Path, net_mode: NetMode, keys: Keys) -> Result
     // §11.1: never an endpoint on the miner's chain-RPC host.
     for e in cfg.endpoints() {
         if e.host == cfg.chain_rpc_host {
-            return invalid(format!("{}: its host is chain_rpc_host (the miner's chain RPC); use a separate endpoint", e.alias));
+            return invalid(format!(
+                "{}: its host is chain_rpc_host (the miner's chain RPC); use a separate endpoint",
+                e.alias
+            ));
         }
         // An IP literal outside its own explicit cidrs could never be connected to (the cidrs are
         // the role entry), and in public mode its own address would escape the checks.
         if let Some(ip) = e.literal {
             if !e.cidrs.is_empty() && !e.cidrs.iter().any(|p| p.contains(ip)) {
-                return invalid(format!("{}: the URL's IP literal {ip} is outside the endpoint's cidrs", e.alias));
+                return invalid(format!(
+                    "{}: the URL's IP literal {ip} is outside the endpoint's cidrs",
+                    e.alias
+                ));
             }
         }
     }
@@ -932,11 +1005,22 @@ fn validate(f: FileConfig, base: &Path, net_mode: NetMode, keys: Keys) -> Result
         NetMode::Public => {
             // The host's own facts are checked once read (`validate_host`); the file's deny CIDRs
             // and explicit DNS servers now.
-            check_roles_public(&cfg, &zkminer_netguard::HostFacts::empty(), &cfg.effective_deny(&cfg.dns.servers))?;
+            check_roles_public(
+                &cfg,
+                &zkminer_netguard::HostFacts::empty(),
+                &cfg.effective_deny(&cfg.dns.servers),
+            )?;
         }
         NetMode::DevPrivate => {
-            let chains = cfg.evm_rpc.iter().map(|e| e.chain_id).chain(cfg.artifacts.iter().map(|a| a.chain_id));
-            if let Some(id) = chains.into_iter().find(|id| zkminer_netguard::is_production_chain(*id)) {
+            let chains = cfg
+                .evm_rpc
+                .iter()
+                .map(|e| e.chain_id)
+                .chain(cfg.artifacts.iter().map(|a| a.chain_id));
+            if let Some(id) = chains
+                .into_iter()
+                .find(|id| zkminer_netguard::is_production_chain(*id))
+            {
                 return invalid(format!(
                     "developer mode (--dev-private-network, from the miner's [dev] private_network) is refused: \
                      an endpoint serves chain {id}, a production chain"
@@ -974,7 +1058,9 @@ fn rpc_endpoint(
         return invalid(format!("{alias}: url has a placeholder other than {{key}}"));
     }
     let parsed = check_url(alias, &probe)?;
-    if slots == 1 && (!parsed.path().contains(TOKEN) || parsed.query().is_some_and(|q| q.contains(TOKEN))) {
+    if slots == 1
+        && (!parsed.path().contains(TOKEN) || parsed.query().is_some_and(|q| q.contains(TOKEN)))
+    {
         return invalid(format!("{alias}: {{key}} must be in the URL path"));
     }
     let key = match key_file {
@@ -986,9 +1072,15 @@ fn rpc_endpoint(
         }
         Some(p) => {
             if (slots == 1) == key_header.is_some() {
-                return invalid(format!("{alias}: key_file needs exactly one of {{key}} in the url path or key_header"));
+                return invalid(format!(
+                    "{alias}: key_file needs exactly one of {{key}} in the url path or key_header"
+                ));
             }
-            let path = if p.is_absolute() { p.to_path_buf() } else { base.join(p) };
+            let path = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                base.join(p)
+            };
             match keys {
                 Keys::Read => Some(read_key(alias, &path)?),
                 // A stand-in that passes every check a real key must (the broker reads the real
@@ -1001,21 +1093,36 @@ fn rpc_endpoint(
     let mut header = None;
     if let Some(key) = &key {
         if slots == 1 {
-            if !key.expose().bytes().all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b)) {
-                return invalid(format!("{alias}: a key substituted into the path must be [A-Za-z0-9._~-]"));
+            if !key
+                .expose()
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b))
+            {
+                return invalid(format!(
+                    "{alias}: a key substituted into the path must be [A-Za-z0-9._~-]"
+                ));
             }
             final_url = Zeroizing::new(url.replace("{key}", key.expose()));
         } else {
             let name = key_header.unwrap_or_default().to_ascii_lowercase();
-            let name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| ConfigError::Invalid(format!("{alias}: key_header is not a header name")))?;
-            if ["host", "content-length", "content-type", "transfer-encoding", "connection", "referer"]
-                .contains(&name.as_str())
+            let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                ConfigError::Invalid(format!("{alias}: key_header is not a header name"))
+            })?;
+            if [
+                "host",
+                "content-length",
+                "content-type",
+                "transfer-encoding",
+                "connection",
+                "referer",
+            ]
+            .contains(&name.as_str())
             {
                 return invalid(format!("{alias}: key_header may not be {}", name.as_str()));
             }
-            let mut value = HeaderValue::from_str(key.expose())
-                .map_err(|_| ConfigError::Invalid(format!("{alias}: the key is not a valid header value")))?;
+            let mut value = HeaderValue::from_str(key.expose()).map_err(|_| {
+                ConfigError::Invalid(format!("{alias}: the key is not a valid header value"))
+            })?;
             value.set_sensitive(true);
             header = Some((name, value));
         }
@@ -1035,13 +1142,16 @@ fn rpc_endpoint(
     // host name.
     if key.is_some() && parsed.scheme() == "http" {
         if net_mode == NetMode::Public {
-            return invalid(format!("{alias}: a key is sent only over https outside developer mode"));
+            return invalid(format!(
+                "{alias}: a key is sent only over https outside developer mode"
+            ));
         }
         // Review r2 B3: on the operator's own wire means not global, whatever the cidrs say
         // (`0.0.0.0/0` or a public /32 would otherwise send the key in clear to the internet).
         let local = literal.is_some_and(|ip| {
             let c = crate::egress::canonical_ip(ip);
-            !zkminer_netguard::is_global(ip) && (c.is_loopback() || cidrs.iter().any(|p| p.contains(ip)))
+            !zkminer_netguard::is_global(ip)
+                && (c.is_loopback() || cidrs.iter().any(|p| p.contains(ip)))
         });
         if !local {
             return invalid(format!(
@@ -1066,13 +1176,19 @@ fn rpc_endpoint(
 }
 
 /// A mirror: a URL template whose `placeholders` each appear exactly once, in the path.
-fn mirror_endpoint(role: Role, m: &MirrorFile, placeholders: &[&str]) -> Result<EndpointSpec, ConfigError> {
+fn mirror_endpoint(
+    role: Role,
+    m: &MirrorFile,
+    placeholders: &[&str],
+) -> Result<EndpointSpec, ConfigError> {
     let alias = m.alias.as_str();
     let mut probe = m.url_template.clone();
     for p in placeholders {
         let slot = format!("{{{p}}}");
         if m.url_template.matches(&slot).count() != 1 {
-            return invalid(format!("{alias}: url_template must contain {slot} exactly once"));
+            return invalid(format!(
+                "{alias}: url_template must contain {slot} exactly once"
+            ));
         }
         probe = probe.replace(&slot, &format!("zkminerslot{p}"));
     }
@@ -1107,7 +1223,8 @@ fn mirror_endpoint(role: Role, m: &MirrorFile, placeholders: &[&str]) -> Result<
 }
 
 fn check_url(alias: &str, s: &str) -> Result<Url, ConfigError> {
-    let u = Url::parse(s).map_err(|_| ConfigError::Invalid(format!("{alias}: url does not parse")))?;
+    let u =
+        Url::parse(s).map_err(|_| ConfigError::Invalid(format!("{alias}: url does not parse")))?;
     if !matches!(u.scheme(), "http" | "https") {
         return invalid(format!("{alias}: url scheme must be http or https"));
     }
@@ -1115,7 +1232,9 @@ fn check_url(alias: &str, s: &str) -> Result<Url, ConfigError> {
         return invalid(format!("{alias}: url has no host"));
     }
     if !u.username().is_empty() || u.password().is_some() {
-        return invalid(format!("{alias}: url may not carry userinfo (use key_file)"));
+        return invalid(format!(
+            "{alias}: url may not carry userinfo (use key_file)"
+        ));
     }
     if u.fragment().is_some() {
         return invalid(format!("{alias}: url may not have a fragment"));
@@ -1145,13 +1264,20 @@ fn normalize_host_input(s: &str) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    let u = if s.contains("://") { Url::parse(s).ok()? } else { Url::parse(&format!("http://{s}")).ok()? };
+    let u = if s.contains("://") {
+        Url::parse(s).ok()?
+    } else {
+        Url::parse(&format!("http://{s}")).ok()?
+    };
     u.host()?;
     Some(host_port(&u).0)
 }
 
 fn read_key(alias: &str, path: &Path) -> Result<Secret, ConfigError> {
-    let io = |source| ConfigError::Io { path: path.to_path_buf(), source };
+    let io = |source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
     let meta = std::fs::metadata(path).map_err(io)?;
     if !meta.is_file() {
         return invalid(format!("{alias}: key_file is not a regular file"));
@@ -1161,19 +1287,26 @@ fn read_key(alias: &str, path: &Path) -> Result<Secret, ConfigError> {
     // reach afterwards: the key directory is not granted to the broker's SID).
     #[cfg(unix)]
     if meta.permissions().mode() & 0o007 != 0 {
-        return invalid(format!("{alias}: key_file is accessible by others (chmod o-rwx)"));
+        return invalid(format!(
+            "{alias}: key_file is accessible by others (chmod o-rwx)"
+        ));
     }
     if meta.len() > MAX_KEY_BYTES {
-        return invalid(format!("{alias}: key_file is larger than {MAX_KEY_BYTES} bytes"));
+        return invalid(format!(
+            "{alias}: key_file is larger than {MAX_KEY_BYTES} bytes"
+        ));
     }
     let raw = Zeroizing::new(std::fs::read(path).map_err(io)?);
-    let text = std::str::from_utf8(&raw).map_err(|_| ConfigError::Invalid(format!("{alias}: key_file is not text")))?;
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| ConfigError::Invalid(format!("{alias}: key_file is not text")))?;
     let key = text.trim();
     if key.is_empty() {
         return invalid(format!("{alias}: key_file is empty"));
     }
     if !key.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
-        return invalid(format!("{alias}: key_file holds control or non-ASCII characters"));
+        return invalid(format!(
+            "{alias}: key_file holds control or non-ASCII characters"
+        ));
     }
     Ok(Secret(Zeroizing::new(key.to_string())))
 }
@@ -1201,12 +1334,20 @@ pub(crate) fn mask(ip: IpAddr, len: u8) -> IpAddr {
     match ip {
         IpAddr::V4(v4) => {
             let bits = u32::from(v4);
-            let m = if len == 0 { 0 } else { u32::MAX << (32 - u32::from(len.min(32))) };
+            let m = if len == 0 {
+                0
+            } else {
+                u32::MAX << (32 - u32::from(len.min(32)))
+            };
             IpAddr::V4((bits & m).into())
         }
         IpAddr::V6(v6) => {
             let bits = u128::from(v6);
-            let m = if len == 0 { 0 } else { u128::MAX << (128 - u32::from(len.min(128))) };
+            let m = if len == 0 {
+                0
+            } else {
+                u128::MAX << (128 - u32::from(len.min(128)))
+            };
             IpAddr::V6((bits & m).into())
         }
     }
@@ -1299,20 +1440,29 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
         assert_eq!(c.chain_rpc_host, "rpc.hemi.network");
         assert_eq!(c.deny.len(), 2);
         assert_eq!(c.cache.rpc_max_entries, 10);
-        assert_eq!(c.cache.artifact_max_entries, 256, "defaults fill the rest of a table");
+        assert_eq!(
+            c.cache.artifact_max_entries, 256,
+            "defaults fill the rest of a table"
+        );
         let e = &c.evm_rpc[0];
         assert_eq!(e.spec.url(), "https://base.example.net/v2/abcDEF123._~-");
         assert!(e.spec.key_bearing && e.spec.key_header.is_none());
         assert_eq!(e.spec.port, 443);
         assert_eq!(e.spec.cidrs, vec![parse_cidr("198.51.100.0/24").unwrap()]);
-        assert_eq!(format!("{:?}", e.spec), "EndpointSpec { role: EvmRpc, alias: \"base-own\", .. }");
+        assert_eq!(
+            format!("{:?}", e.spec),
+            "EndpointSpec { role: EvmRpc, alias: \"base-own\", .. }"
+        );
         let h = &c.evm_rpc[1];
         let (name, value) = h.spec.key_header.as_ref().unwrap();
         assert_eq!(name.as_str(), "authorization");
         assert_eq!(value.to_str().unwrap(), "Bearer s3cret");
         assert!(value.is_sensitive());
         assert_eq!(h.spec.literal, Some("127.0.0.1".parse().unwrap()));
-        assert_eq!(h.method_sets, vec![MethodSet::StateRead, MethodSet::StateTrace]);
+        assert_eq!(
+            h.method_sets,
+            vec![MethodSet::StateRead, MethodSet::StateTrace]
+        );
         // A head this recent is at the chain's: the entry's own, else three 12-second blocks.
         assert_eq!(
             (e.head_fresh, h.head_fresh),
@@ -1327,11 +1477,20 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
             .contains("head_fresh_secs"));
         }
         let a = c.artifacts.as_ref().unwrap();
-        assert_eq!((a.chain_id, a.max_builder_bytes, a.spec.max_requests_per_sec), (743111, 4 << 20, Some(2)));
+        assert_eq!(
+            (a.chain_id, a.max_builder_bytes, a.spec.max_requests_per_sec),
+            (743111, 4 << 20, Some(2))
+        );
         assert_eq!(a.spec.cidrs, vec![host_prefix("10.0.0.5".parse().unwrap())]);
         let m = a.mirror.as_ref().unwrap();
-        assert_eq!(m.url_with(&[("type", "1"), ("id", "ab")]), "https://mirror.example/artifacts/1/ab");
-        assert_eq!(c.blob_mirrors[0].url_with(&[("sha256", "ff")]), "https://mirror.example/blobs/ff");
+        assert_eq!(
+            m.url_with(&[("type", "1"), ("id", "ab")]),
+            "https://mirror.example/artifacts/1/ab"
+        );
+        assert_eq!(
+            c.blob_mirrors[0].url_with(&[("sha256", "ff")]),
+            "https://mirror.example/blobs/ff"
+        );
         assert_eq!(c.held_lock_reserved_bytes(), 64 << 20);
     }
 
@@ -1378,7 +1537,10 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
         let dir = tempfile::tempdir().unwrap();
         for (host, url) in [
             ("rpc.hemi.network", "https://RPC.hemi.network./x"),
-            ("https://rpc.hemi.network:8545/key", "http://rpc.hemi.network:1/"),
+            (
+                "https://rpc.hemi.network:8545/key",
+                "http://rpc.hemi.network:1/",
+            ),
             ("10.1.2.3:8545", "http://10.1.2.3:9000"),
             ("[2001:db8::1]", "http://[2001:db8:0::1]/"),
         ] {
@@ -1390,7 +1552,10 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
             let text = format!(
                 "chain_rpc_host = \"{host}\"\nspool_dir = \"C:/s\"\n[artifacts]\nalias = \"a\"\nurl = \"{url}\"\nchain_id = 1\n"
             );
-            assert!(err(&text, dir.path()).contains("chain_rpc_host"), "{host} vs {url}");
+            assert!(
+                err(&text, dir.path()).contains("chain_rpc_host"),
+                "{host} vs {url}"
+            );
         }
         let text = minimal("[[blob_mirror]]\nalias = \"m\"\nurl_template = \"https://rpc.hemi.network/b/{sha256}\"\n");
         assert!(err(&text, dir.path()).contains("chain_rpc_host"));
@@ -1410,18 +1575,58 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
             ))
         };
         assert!(err(&ep("https://x.example/{key}", ""), d).contains("needs key_file"));
-        assert!(err(&ep("https://x.example/", "key_header = \"x-api-key\""), d).contains("needs key_file"));
+        assert!(
+            err(&ep("https://x.example/", "key_header = \"x-api-key\""), d)
+                .contains("needs key_file")
+        );
         assert!(err(&ep("https://x.example/", "key_file = \"ok.key\""), d).contains("exactly one"));
-        assert!(err(&ep("https://x.example/{key}", "key_file = \"ok.key\"\nkey_header = \"x\""), d).contains("exactly one"));
-        assert!(err(&ep("https://x.example/?k={key}", "key_file = \"ok.key\""), d).contains("path"));
+        assert!(err(
+            &ep(
+                "https://x.example/{key}",
+                "key_file = \"ok.key\"\nkey_header = \"x\""
+            ),
+            d
+        )
+        .contains("exactly one"));
+        assert!(err(
+            &ep("https://x.example/?k={key}", "key_file = \"ok.key\""),
+            d
+        )
+        .contains("path"));
         assert!(err(&ep("https://{key}.example/", "key_file = \"ok.key\""), d).contains("path"));
-        assert!(err(&ep("https://x.example/{key}/{key}", "key_file = \"ok.key\""), d).contains("more than once"));
+        assert!(err(
+            &ep("https://x.example/{key}/{key}", "key_file = \"ok.key\""),
+            d
+        )
+        .contains("more than once"));
         #[cfg(unix)]
-        assert!(err(&ep("https://x.example/{key}", "key_file = \"world.key\""), d).contains("others"));
-        assert!(err(&ep("https://x.example/{key}", "key_file = \"bad.key\""), d).contains("[A-Za-z0-9._~-]"));
-        assert!(err(&ep("https://x.example/{key}", "key_file = \"empty.key\""), d).contains("empty"));
-        assert!(err(&ep("https://x.example/{key}", "key_file = \"missing.key\""), d).contains("missing.key"));
-        assert!(err(&ep("https://x.example/", "key_file = \"ok.key\"\nkey_header = \"host\""), d).contains("may not be"));
+        assert!(err(
+            &ep("https://x.example/{key}", "key_file = \"world.key\""),
+            d
+        )
+        .contains("others"));
+        assert!(
+            err(&ep("https://x.example/{key}", "key_file = \"bad.key\""), d)
+                .contains("[A-Za-z0-9._~-]")
+        );
+        assert!(err(
+            &ep("https://x.example/{key}", "key_file = \"empty.key\""),
+            d
+        )
+        .contains("empty"));
+        assert!(err(
+            &ep("https://x.example/{key}", "key_file = \"missing.key\""),
+            d
+        )
+        .contains("missing.key"));
+        assert!(err(
+            &ep(
+                "https://x.example/",
+                "key_file = \"ok.key\"\nkey_header = \"host\""
+            ),
+            d
+        )
+        .contains("may not be"));
         assert!(err(&ep("https://u:p@x.example/", ""), d).contains("userinfo"));
         assert!(err(&ep("ftp://x.example/", ""), d).contains("scheme"));
         assert!(err(&ep("https://x.example/{api}", ""), d).contains("placeholder"));
@@ -1449,9 +1654,25 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
         assert!(err(&minimal("[budget]\nheld_lock_share = 1.0"), d).contains("held_lock_share"));
         assert!(err(&minimal("[budget]\ninflight_bytes = 10"), d).contains("1 MiB"));
         assert!(err(&minimal("[timeouts]\nfetch_secs = 0"), d).contains("positive"));
-        assert!(err(&minimal("[[blob_mirror]]\nalias = \"m\"\nurl_template = \"https://m.example/blobs\""), d).contains("{sha256}"));
-        assert!(err(&minimal("[[blob_mirror]]\nalias = \"m\"\nurl_template = \"https://m.example/?h={sha256}\""), d).contains("path"));
-        assert!(err(&minimal("[[blob_mirror]]\nalias = \"a b\"\nurl_template = \"https://m.example/{sha256}\""), d).contains("alias"));
+        assert!(err(
+            &minimal("[[blob_mirror]]\nalias = \"m\"\nurl_template = \"https://m.example/blobs\""),
+            d
+        )
+        .contains("{sha256}"));
+        assert!(err(
+            &minimal(
+                "[[blob_mirror]]\nalias = \"m\"\nurl_template = \"https://m.example/?h={sha256}\""
+            ),
+            d
+        )
+        .contains("path"));
+        assert!(err(
+            &minimal(
+                "[[blob_mirror]]\nalias = \"a b\"\nurl_template = \"https://m.example/{sha256}\""
+            ),
+            d
+        )
+        .contains("alias"));
         let twice = minimal("[[blob_mirror]]\nalias = \"m\"\nurl_template = \"https://m.example/{sha256}\"\n[[blob_mirror]]\nalias = \"m\"\nurl_template = \"https://n.example/{sha256}\"");
         assert!(err(&twice, d).contains("twice"));
         assert!(err("chain_rpc_host = \"x\"\nspool_dir = \"rel\"", d).contains("absolute"));
@@ -1474,21 +1695,39 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
             ("http://node.example/", hdr),
             ("http://localhost:8545/", hdr),
             ("http://10.0.0.5:8545/", hdr),
-            ("http://10.0.0.5:8545/", "key_header = \"x-api-key\"\ncidrs = [\"10.0.1.0/24\"]"),
-            ("http://node.example/", "key_header = \"x-api-key\"\ncidrs = [\"10.0.0.5/32\"]"),
+            (
+                "http://10.0.0.5:8545/",
+                "key_header = \"x-api-key\"\ncidrs = [\"10.0.1.0/24\"]",
+            ),
+            (
+                "http://node.example/",
+                "key_header = \"x-api-key\"\ncidrs = [\"10.0.0.5/32\"]",
+            ),
             // Review r2 B3: a global literal is never the operator's own wire, whatever its cidrs.
             ("http://1.1.1.1:8545/v1/{key}", "cidrs = [\"0.0.0.0/0\"]"),
             ("http://1.1.1.1:8545/v1/{key}", "cidrs = [\"1.1.1.1/32\"]"),
-            ("http://[2606:4700:4700::1111]:8545/v1/{key}", "cidrs = [\"::/0\"]"),
-            ("http://[::ffff:1.1.1.1]:8545/", "key_header = \"x-api-key\"\ncidrs = [\"::ffff:0:0/96\"]"),
+            (
+                "http://[2606:4700:4700::1111]:8545/v1/{key}",
+                "cidrs = [\"::/0\"]",
+            ),
+            (
+                "http://[::ffff:1.1.1.1]:8545/",
+                "key_header = \"x-api-key\"\ncidrs = [\"::ffff:0:0/96\"]",
+            ),
         ] {
-            assert!(err(&ep(url, extra), d).contains("only over https"), "{url} {extra}");
+            assert!(
+                err(&ep(url, extra), d).contains("only over https"),
+                "{url} {extra}"
+            );
         }
         for (url, extra) in [
             ("https://node.example/v2/{key}", ""),
             ("http://127.0.0.1:8545/v2/{key}", ""),
             ("http://[::1]:8545/", hdr),
-            ("http://10.0.0.5:8545/", "key_header = \"x-api-key\"\ncidrs = [\"10.0.0.5/32\"]"),
+            (
+                "http://10.0.0.5:8545/",
+                "key_header = \"x-api-key\"\ncidrs = [\"10.0.0.5/32\"]",
+            ),
         ] {
             assert!(dev_toml(&ep(url, extra), d).is_ok(), "{url} {extra}");
         }
@@ -1511,7 +1750,11 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
         .unwrap();
         assert_eq!(
             c.dns.servers,
-            vec!["9.9.9.9:53".parse().unwrap(), "127.0.0.1:5353".parse().unwrap(), "[2620:fe::fe]:53".parse().unwrap()]
+            vec![
+                "9.9.9.9:53".parse().unwrap(),
+                "127.0.0.1:5353".parse().unwrap(),
+                "[2620:fe::fe]:53".parse().unwrap()
+            ]
         );
         assert_eq!(c.dns.reresolve, Duration::from_secs(60));
         assert!(err(&minimal("[dns]\nservers = [\"dns.example\"]"), d).contains("dns.servers"));
@@ -1544,14 +1787,37 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
         let full = dev_toml(&text, d).unwrap();
         std::fs::remove_file(d.join("base.key")).unwrap();
         std::fs::remove_file(d.join("hdr.key")).unwrap();
-        assert!(dev_toml(&text, d).is_err(), "the broker's load reads the keys");
+        assert!(
+            dev_toml(&text, d).is_err(),
+            "the broker's load reads the keys"
+        );
         let miner = BrokerConfig::from_toml_for_connector(&text, d, NetMode::DevPrivate).unwrap();
-        let ids = |c: &BrokerConfig| c.endpoints().map(|e| (e.role, e.alias.clone(), e.host.clone(), e.port, e.cidrs.clone())).collect::<Vec<_>>();
+        let ids = |c: &BrokerConfig| {
+            c.endpoints()
+                .map(|e| {
+                    (
+                        e.role,
+                        e.alias.clone(),
+                        e.host.clone(),
+                        e.port,
+                        e.cidrs.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
         assert_eq!(ids(&miner), ids(&full));
-        assert!(miner.evm_rpc.iter().all(|e| !e.spec.url().contains("abcDEF")), "no key in the miner's copy");
+        assert!(
+            miner
+                .evm_rpc
+                .iter()
+                .all(|e| !e.spec.url().contains("abcDEF")),
+            "no key in the miner's copy"
+        );
         // A key over http is refused in public mode even when the key is not read.
         let http = minimal("[[evm_rpc]]\nalias = \"a\"\nurl = \"http://node.example.com/v2/{key}\"\nchain_id = 1\nmethod_sets = [\"state-read\"]\nkey_file = \"nope\"\n");
-        let e = BrokerConfig::from_toml_for_connector(&http, d, NetMode::Public).unwrap_err().to_string();
+        let e = BrokerConfig::from_toml_for_connector(&http, d, NetMode::Public)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("only over https"), "{e}");
     }
 
@@ -1591,19 +1857,55 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
             ("http://10.0.0.5:8545", "", "not on the public internet"),
             ("http://169.254.169.254", "", "not on the public internet"),
             ("http://[::1]:8545", "", "not on the public internet"),
-            ("http://[::ffff:127.0.0.1]:8545", "", "not on the public internet"),
+            (
+                "http://[::ffff:127.0.0.1]:8545",
+                "",
+                "not on the public internet",
+            ),
             ("http://[fd00:ec2::254]", "", "not on the public internet"),
             ("http://[64:ff9b::a00:5]", "", "not on the public internet"),
             ("http://192.0.2.10", "", "not on the public internet"),
             // Explicit cidrs: whole prefixes, judged entirely.
-            ("https://node.example.com", "cidrs = [\"0.0.0.0/0\"]", "not on the public internet"),
-            ("https://node.example.com", "cidrs = [\"::/0\"]", "not on the public internet"),
-            ("https://node.example.com", "cidrs = [\"172.0.0.0/8\"]", "not on the public internet"), // holds 172.16/12
-            ("https://node.example.com", "cidrs = [\"100.0.0.0/8\"]", "not on the public internet"), // holds CGNAT
-            ("https://node.example.com", "cidrs = [\"8.0.0.0/6\"]", "not on the public internet"),   // holds 10/8
-            ("https://node.example.com", "cidrs = [\"::ffff:0:0/96\"]", "not on the public internet"),
-            ("https://node.example.com", "cidrs = [\"1.1.1.0/24\", \"10.0.0.5/32\"]", "10.0.0.5/32"),
-            ("http://127.0.0.1:8545", "cidrs = [\"127.0.0.0/8\"]", "not on the public internet"),
+            (
+                "https://node.example.com",
+                "cidrs = [\"0.0.0.0/0\"]",
+                "not on the public internet",
+            ),
+            (
+                "https://node.example.com",
+                "cidrs = [\"::/0\"]",
+                "not on the public internet",
+            ),
+            (
+                "https://node.example.com",
+                "cidrs = [\"172.0.0.0/8\"]",
+                "not on the public internet",
+            ), // holds 172.16/12
+            (
+                "https://node.example.com",
+                "cidrs = [\"100.0.0.0/8\"]",
+                "not on the public internet",
+            ), // holds CGNAT
+            (
+                "https://node.example.com",
+                "cidrs = [\"8.0.0.0/6\"]",
+                "not on the public internet",
+            ), // holds 10/8
+            (
+                "https://node.example.com",
+                "cidrs = [\"::ffff:0:0/96\"]",
+                "not on the public internet",
+            ),
+            (
+                "https://node.example.com",
+                "cidrs = [\"1.1.1.0/24\", \"10.0.0.5/32\"]",
+                "10.0.0.5/32",
+            ),
+            (
+                "http://127.0.0.1:8545",
+                "cidrs = [\"127.0.0.0/8\"]",
+                "not on the public internet",
+            ),
             // Host names.
             ("http://localhost:8545", "", "single label"),
             ("http://node:8545", "", "single label"),
@@ -1618,7 +1920,10 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
             for (role, table) in role_tables(url, extra) {
                 let text = minimal(&table);
                 let e = public_err(&text);
-                assert!(e.contains(why) && e.contains("a:"), "{role} {url} {extra}: {e}");
+                assert!(
+                    e.contains(why) && e.contains("a:"),
+                    "{role} {url} {extra}: {e}"
+                );
                 let dir = tempfile::tempdir().unwrap();
                 let c = BrokerConfig::from_toml(&text, dir.path(), NetMode::DevPrivate)
                     .unwrap_or_else(|e| panic!("developer mode refused {role} {url} {extra}: {e}"));
@@ -1630,9 +1935,15 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
             ("https://node.example.com", ""),
             ("https://1.1.1.1", ""),
             ("https://[2606:4700:4700::1111]", ""),
-            ("https://node.example.com", "cidrs = [\"1.1.1.0/24\", \"2606:4700::/32\"]"),
+            (
+                "https://node.example.com",
+                "cidrs = [\"1.1.1.0/24\", \"2606:4700::/32\"]",
+            ),
             ("https://node.example.com", "cidrs = [\"8.0.0.0/7\"]"),
-            ("https://node.example.com", "cidrs = [\"64:ff9b::808:800/120\"]"),
+            (
+                "https://node.example.com",
+                "cidrs = [\"64:ff9b::808:800/120\"]",
+            ),
         ] {
             for (role, table) in role_tables(url, extra) {
                 let dir = tempfile::tempdir().unwrap();
@@ -1650,16 +1961,32 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
         let ep = |extra: &str| {
             format!("[[evm_rpc]]\nalias = \"a\"\nurl = \"https://node.example.com\"\nchain_id = 1\nmethod_sets = [\"state-read\"]\n{extra}\n")
         };
-        let e = public_err(&minimal(&format!("[egress]\ndeny_cidrs = [\"1.1.0.0/16\"]\n{}", ep("cidrs = [\"1.1.1.0/24\"]"))));
+        let e = public_err(&minimal(&format!(
+            "[egress]\ndeny_cidrs = [\"1.1.0.0/16\"]\n{}",
+            ep("cidrs = [\"1.1.1.0/24\"]")
+        )));
         assert!(e.contains("deny CIDR 1.1.0.0/16"), "{e}");
-        let e = public_err(&minimal(&format!("[dns]\nservers = [\"1.1.1.1\"]\n{}", ep("cidrs = [\"1.1.1.0/24\"]"))));
+        let e = public_err(&minimal(&format!(
+            "[dns]\nservers = [\"1.1.1.1\"]\n{}",
+            ep("cidrs = [\"1.1.1.0/24\"]")
+        )));
         assert!(e.contains("deny CIDR 1.1.1.1/32"), "{e}");
-        let e = public_err(&minimal(&format!("[dns]\nservers = [\"[2606:4700:4700::1111]:53\"]\n{}", ep("cidrs = [\"2606:4700::/32\"]"))));
+        let e = public_err(&minimal(&format!(
+            "[dns]\nservers = [\"[2606:4700:4700::1111]:53\"]\n{}",
+            ep("cidrs = [\"2606:4700::/32\"]")
+        )));
         assert!(e.contains("2606:4700:4700::1111/128"), "{e}");
         let dir = tempfile::tempdir().unwrap();
-        let c = BrokerConfig::from_toml(&minimal(&format!("[dns]\nservers = [\"127.0.0.53\"]\n{}", ep(""))), dir.path(), NetMode::Public)
-            .expect("a loopback DNS stub is operator infrastructure, not a destination");
-        assert_eq!(c.effective_deny(&c.dns.servers), vec![parse_cidr("127.0.0.53/32").unwrap()]);
+        let c = BrokerConfig::from_toml(
+            &minimal(&format!("[dns]\nservers = [\"127.0.0.53\"]\n{}", ep(""))),
+            dir.path(),
+            NetMode::Public,
+        )
+        .expect("a loopback DNS stub is operator infrastructure, not a destination");
+        assert_eq!(
+            c.effective_deny(&c.dns.servers),
+            vec![parse_cidr("127.0.0.53/32").unwrap()]
+        );
     }
 
     /// Once the host's facts are known: a role entry holding an own address or overlapping a
@@ -1678,10 +2005,22 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
             dns_servers: dns.iter().map(|s| s.parse().unwrap()).collect(),
             resolvers: Vec::new(),
         };
-        assert!(c.validate_host(&host(&["127.0.0.0/8", "192.168.1.0/24"], &["127.0.0.1", "192.168.1.10"], &["127.0.0.53:53"])).is_ok());
+        assert!(c
+            .validate_host(&host(
+                &["127.0.0.0/8", "192.168.1.0/24"],
+                &["127.0.0.1", "192.168.1.10"],
+                &["127.0.0.53:53"]
+            ))
+            .is_ok());
         for (h, why) in [
-            (host(&["9.9.9.0/24"], &[], &[]), "a network this host is connected to"),
-            (host(&["9.0.0.0/8"], &[], &[]), "a network this host is connected to"),
+            (
+                host(&["9.9.9.0/24"], &[], &[]),
+                "a network this host is connected to",
+            ),
+            (
+                host(&["9.0.0.0/8"], &[], &[]),
+                "a network this host is connected to",
+            ),
             (host(&[], &["9.9.200.1"], &[]), "this host's own address"),
             (host(&[], &["1.1.1.1"], &[]), "this host's own address"),
             (host(&[], &[], &["1.1.1.1:53"]), "deny CIDR 1.1.1.1/32"),
@@ -1691,7 +2030,9 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
             assert!(e.contains(why), "{e}");
         }
         let dev = BrokerConfig::from_toml(&text, dir.path(), NetMode::DevPrivate).unwrap();
-        assert!(dev.validate_host(&host(&["9.9.9.0/24"], &["1.1.1.1"], &["1.1.1.1:53"])).is_ok());
+        assert!(dev
+            .validate_host(&host(&["9.9.9.0/24"], &["1.1.1.1"], &["1.1.1.1:53"]))
+            .is_ok());
     }
 
     /// Review r1 broker F4 (PoC t1): with explicit `cidrs`, an IP-literal URL host was never
@@ -1711,15 +2052,26 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
             ("http://1.0.0.1:8545/", "\"1.1.1.0/24\""),
         ] {
             for mode in [NetMode::Public, NetMode::DevPrivate] {
-                let e = BrokerConfig::from_toml(&ep(url, cidrs), dir.path(), mode).expect_err(url).to_string();
-                assert!(e.contains("outside the endpoint's cidrs"), "{mode:?} {url}: {e}");
+                let e = BrokerConfig::from_toml(&ep(url, cidrs), dir.path(), mode)
+                    .expect_err(url)
+                    .to_string();
+                assert!(
+                    e.contains("outside the endpoint's cidrs"),
+                    "{mode:?} {url}: {e}"
+                );
             }
         }
         // A literal inside its cidrs, in any spelling, loads.
-        for (url, cidrs) in [("http://1.1.1.1:8545/", "\"1.1.1.0/24\""), ("http://[::ffff:1.1.1.1]:8545/", "\"1.1.1.0/24\"")] {
+        for (url, cidrs) in [
+            ("http://1.1.1.1:8545/", "\"1.1.1.0/24\""),
+            ("http://[::ffff:1.1.1.1]:8545/", "\"1.1.1.0/24\""),
+        ] {
             let c = BrokerConfig::from_toml(&ep(url, cidrs), dir.path(), NetMode::Public).unwrap();
             // ...and once the host owns that address, the literal's host route is refused too.
-            let host = HostFacts { own_addresses: vec!["1.1.1.1".parse().unwrap()], ..Default::default() };
+            let host = HostFacts {
+                own_addresses: vec!["1.1.1.1".parse().unwrap()],
+                ..Default::default()
+            };
             let e = c.validate_host(&host).expect_err(url).to_string();
             assert!(e.contains("this host's own address"), "{e}");
         }
@@ -1734,16 +2086,23 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
         write_key(d, "k", "SECRETKEY123", 0o600);
         for (url, extra) in [
             ("http://1.1.1.1:8545/v1/{key}", "cidrs = [\"1.1.1.1/32\"]"),
-            ("http://1.1.1.1:8545/", "key_header = \"x-api-key\"\ncidrs = [\"1.1.1.0/24\"]"),
+            (
+                "http://1.1.1.1:8545/",
+                "key_header = \"x-api-key\"\ncidrs = [\"1.1.1.0/24\"]",
+            ),
         ] {
             let text = minimal(&format!(
                 "[[evm_rpc]]\nalias = \"p\"\nurl = \"{url}\"\nchain_id = 8453\nmethod_sets = [\"state-read\"]\nkey_file = \"k\"\n{extra}\n"
             ));
-            let e = BrokerConfig::from_toml(&text, d, NetMode::Public).expect_err(url).to_string();
+            let e = BrokerConfig::from_toml(&text, d, NetMode::Public)
+                .expect_err(url)
+                .to_string();
             assert!(e.contains("only over https outside developer mode"), "{e}");
             // Review r2 B3: a global literal is not the operator's own wire in developer mode
             // either.
-            let e = BrokerConfig::from_toml(&text, d, NetMode::DevPrivate).expect_err(url).to_string();
+            let e = BrokerConfig::from_toml(&text, d, NetMode::DevPrivate)
+                .expect_err(url)
+                .to_string();
             assert!(e.contains("only over https"), "{e}");
             let https = text.replace("http://", "https://");
             let c = BrokerConfig::from_toml(&https, d, NetMode::Public).unwrap();
@@ -1760,17 +2119,31 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
         let d = dir.path();
         let c = dev_toml(&minimal(""), d).unwrap();
         assert_eq!(c.facts_options, zkminer_netguard::FactsOptions::default());
-        let c = dev_toml(&minimal("[egress]\nipv6_site_prefix_len = 56\ndiscover_public_addresses = false"), d).unwrap();
+        let c = dev_toml(
+            &minimal("[egress]\nipv6_site_prefix_len = 56\ndiscover_public_addresses = false"),
+            d,
+        )
+        .unwrap();
         assert_eq!(c.facts_options.ipv6_site_prefix_len, 56);
         assert!(!c.facts_options.discover_public_addresses);
         for bad in ["15", "65", "0"] {
-            let e = err(&minimal(&format!("[egress]\nipv6_site_prefix_len = {bad}")), d);
+            let e = err(
+                &minimal(&format!("[egress]\nipv6_site_prefix_len = {bad}")),
+                d,
+            );
             assert!(e.contains("ipv6_site_prefix_len"), "{e}");
         }
-        let text = minimal("[[blob_mirror]]\nalias = \"m\"\nurl_template = \"https://9.9.9.9/{sha256}\"\n");
+        let text = minimal(
+            "[[blob_mirror]]\nalias = \"m\"\nurl_template = \"https://9.9.9.9/{sha256}\"\n",
+        );
         let c = BrokerConfig::from_toml(&text, d, NetMode::Public).unwrap();
-        let host = HostFacts { resolvers: vec!["9.9.9.9".parse().unwrap()], ..Default::default() };
-        assert!(c.effective_deny_for(&host).contains(&parse_cidr("9.9.9.9/32").unwrap()));
+        let host = HostFacts {
+            resolvers: vec!["9.9.9.9".parse().unwrap()],
+            ..Default::default()
+        };
+        assert!(c
+            .effective_deny_for(&host)
+            .contains(&parse_cidr("9.9.9.9/32").unwrap()));
         let e = c.validate_host(&host).unwrap_err().to_string();
         assert!(e.contains("deny CIDR 9.9.9.9/32"), "{e}");
     }
@@ -1787,7 +2160,9 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
         ] {
             for mode in [NetMode::Public, NetMode::DevPrivate] {
                 let dir = tempfile::tempdir().unwrap();
-                let e = BrokerConfig::from_toml(&text, dir.path(), mode).expect_err(&text).to_string();
+                let e = BrokerConfig::from_toml(&text, dir.path(), mode)
+                    .expect_err(&text)
+                    .to_string();
                 assert!(e.contains("unknown field"), "{text}: {e}");
             }
         }
@@ -1815,11 +2190,17 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
         let p = parse_cidr("192.168.0.0/16").unwrap();
         assert!(p.contains("192.168.4.5".parse().unwrap()));
         assert!(!p.contains("192.169.0.1".parse().unwrap()));
-        assert!(p.contains("::ffff:192.168.0.1".parse().unwrap()), "a mapped address is its IPv4 address");
+        assert!(
+            p.contains("::ffff:192.168.0.1".parse().unwrap()),
+            "a mapped address is its IPv4 address"
+        );
         let all = parse_cidr("0.0.0.0/0").unwrap();
         assert!(all.contains("8.8.8.8".parse().unwrap()));
         let v6 = parse_cidr("fd00::/8").unwrap();
         assert!(v6.contains("fd12::1".parse().unwrap()));
-        assert_eq!(parse_cidr("::1").unwrap(), host_prefix("::1".parse().unwrap()));
+        assert_eq!(
+            parse_cidr("::1").unwrap(),
+            host_prefix("::1".parse().unwrap())
+        );
     }
 }

@@ -84,8 +84,17 @@ impl Lanes {
         let units = units.max(1);
         let ns = units.min(self.shared_cap);
         if !held || self.reserved_cap == 0 {
-            let p = self.shared.clone().acquire_many_owned(ns).await.expect("lane semaphores are never closed");
-            return LanePermit { _permit: p, reserved: false, units: ns };
+            let p = self
+                .shared
+                .clone()
+                .acquire_many_owned(ns)
+                .await
+                .expect("lane semaphores are never closed");
+            return LanePermit {
+                _permit: p,
+                reserved: false,
+                units: ns,
+            };
         }
         let nr = units.min(self.reserved_cap);
         tokio::select! {
@@ -101,7 +110,10 @@ impl Lanes {
 
     /// `(shared, reserved)` units free now.
     pub fn available(&self) -> (usize, usize) {
-        (self.shared.available_permits(), self.reserved.available_permits())
+        (
+            self.shared.available_permits(),
+            self.reserved.available_permits(),
+        )
     }
 
     /// The most units a request of this kind (`held` or not) can be granted at once.
@@ -252,11 +264,19 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!waiting.is_finished());
         // ...but a held lock gets through at once, on the reserved lane.
-        let held = tokio::time::timeout(Duration::from_secs(1), lanes.acquire(true, 1)).await.unwrap();
+        let held = tokio::time::timeout(Duration::from_secs(1), lanes.acquire(true, 1))
+            .await
+            .unwrap();
         assert!(held.reserved);
         drop(flood.pop());
-        let p = tokio::time::timeout(Duration::from_secs(1), waiting).await.unwrap().unwrap();
-        assert!(!p.reserved, "simulation work never draws on the reserved lane");
+        let p = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !p.reserved,
+            "simulation work never draws on the reserved lane"
+        );
     }
 
     #[tokio::test]
@@ -264,11 +284,18 @@ mod tests {
         let lanes = Lanes::new(4, 1);
         let r = lanes.acquire(true, 1).await;
         assert!(r.reserved);
-        let s = tokio::time::timeout(Duration::from_secs(1), lanes.acquire(true, 1)).await.unwrap();
-        assert!(!s.reserved, "with the reserved lane busy, held work takes a shared slot");
+        let s = tokio::time::timeout(Duration::from_secs(1), lanes.acquire(true, 1))
+            .await
+            .unwrap();
+        assert!(
+            !s.reserved,
+            "with the reserved lane busy, held work takes a shared slot"
+        );
         drop((r, s));
         // A request above every lane's size still completes (clamped).
-        let big = tokio::time::timeout(Duration::from_secs(1), lanes.acquire(false, 100)).await.unwrap();
+        let big = tokio::time::timeout(Duration::from_secs(1), lanes.acquire(false, 100))
+            .await
+            .unwrap();
         assert_eq!(lanes.available(), (0, 1));
         drop(big);
         assert_eq!(Lanes::concurrency(1).available(), (1, 0));
@@ -276,7 +303,11 @@ mod tests {
         let bytes = ByteLanes::new(256 << 20, 64 << 20);
         assert_eq!(bytes.available_kib(), (192 * 1024, 64 * 1024));
         let p = bytes.acquire(false, 1).await;
-        assert_eq!(bytes.available_kib().0, 192 * 1024 - 1, "partial KiB rounds up");
+        assert_eq!(
+            bytes.available_kib().0,
+            192 * 1024 - 1,
+            "partial KiB rounds up"
+        );
         drop(p);
     }
 
@@ -306,7 +337,10 @@ mod tests {
             t.await.unwrap();
         }
         assert_eq!(*order.lock().unwrap(), vec!["held", "n1", "n2"]);
-        assert!(start.elapsed() >= Duration::from_millis(300), "four grants at 10/s");
+        assert!(
+            start.elapsed() >= Duration::from_millis(300),
+            "four grants at 10/s"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -345,7 +379,10 @@ mod tests {
     #[tokio::test]
     async fn permits_report_what_they_hold() {
         let bytes = ByteLanes::new(4 << 20, 1 << 20);
-        assert_eq!((bytes.largest(false), bytes.largest(true)), (3 << 20, 3 << 20));
+        assert_eq!(
+            (bytes.largest(false), bytes.largest(true)),
+            (3 << 20, 3 << 20)
+        );
         let p = bytes.acquire(false, 10 << 20).await;
         assert_eq!(permit_bytes(&p), 3 << 20, "clamped to the shared lane");
         let h = bytes.acquire(true, 10 << 20).await;
@@ -359,7 +396,11 @@ mod tests {
         let inside = f.during(async { f.is_set() }).await;
         assert!(inside && !f.is_set());
         // Abandoned midway: left set.
-        let _ = tokio::time::timeout(Duration::from_millis(10), f.during(std::future::pending::<()>())).await;
+        let _ = tokio::time::timeout(
+            Duration::from_millis(10),
+            f.during(std::future::pending::<()>()),
+        )
+        .await;
         assert!(f.is_set());
         f.clear();
         assert!(!f.is_set());

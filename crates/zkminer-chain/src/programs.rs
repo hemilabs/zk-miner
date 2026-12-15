@@ -667,7 +667,10 @@ impl ElfCache {
             match std::fs::remove_file(&path) {
                 Ok(()) => {
                     total = total.saturating_sub(sz);
-                    tracing::info!("Evicted cached ELF {} ({sz} bytes) to stay under cache budget", path.display());
+                    tracing::info!(
+                        "Evicted cached ELF {} ({sz} bytes) to stay under cache budget",
+                        path.display()
+                    );
                 }
                 Err(e) => tracing::warn!("Failed to evict cached ELF {}: {e}", path.display()),
             }
@@ -935,7 +938,10 @@ pub async fn download_elf(
         let url = match storage_url(uri_info) {
             Ok(Some(url)) => url,
             Ok(None) => {
-                tracing::debug!("Skipping Custom storage URI: {}", sanitize_log(&uri_info.uri));
+                tracing::debug!(
+                    "Skipping Custom storage URI: {}",
+                    sanitize_log(&uri_info.uri)
+                );
                 continue;
             }
             Err(e) => {
@@ -1007,7 +1013,11 @@ pub async fn download_elf(
                     continue;
                 }
                 if let Some(e) = read_err {
-                    tracing::warn!("Failed to read response from {}: {}", url_log, sanitize_log(&e));
+                    tracing::warn!(
+                        "Failed to read response from {}: {}",
+                        url_log,
+                        sanitize_log(&e)
+                    );
                     last_failure = Some(format!("reading the body: {}", sanitize_log(&e)));
                     continue;
                 }
@@ -1086,10 +1096,16 @@ mod security_tests {
         let dir = std::env::temp_dir().join(format!("zkminer-elf-pin-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let cache = ElfCache { cache_dir: dir.clone() };
+        let cache = ElfCache {
+            cache_dir: dir.clone(),
+        };
 
         // Three 2 MiB ELFs (6 MiB total); pin two of them.
-        let ids = [B256::repeat_byte(0x11), B256::repeat_byte(0x22), B256::repeat_byte(0x33)];
+        let ids = [
+            B256::repeat_byte(0x11),
+            B256::repeat_byte(0x22),
+            B256::repeat_byte(0x33),
+        ];
         for id in &ids {
             let mut f = std::fs::File::create(dir.join(format!("{id}.elf"))).unwrap();
             f.write_all(&vec![0u8; 2 * 1024 * 1024]).unwrap();
@@ -1101,9 +1117,18 @@ mod security_tests {
         // Budget 3 MiB: prune must shed down toward it, but can only evict the single UNPINNED entry.
         cache.prune_with_budget(3 * 1024 * 1024);
 
-        assert!(dir.join(format!("{}.elf", ids[0])).exists(), "pinned ELF #1 must survive");
-        assert!(dir.join(format!("{}.elf", ids[1])).exists(), "pinned ELF #2 must survive");
-        assert!(!dir.join(format!("{}.elf", ids[2])).exists(), "unpinned ELF must be evicted");
+        assert!(
+            dir.join(format!("{}.elf", ids[0])).exists(),
+            "pinned ELF #1 must survive"
+        );
+        assert!(
+            dir.join(format!("{}.elf", ids[1])).exists(),
+            "pinned ELF #2 must survive"
+        );
+        assert!(
+            !dir.join(format!("{}.elf", ids[2])).exists(),
+            "unpinned ELF must be evicted"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1190,7 +1215,9 @@ mod security_tests {
             std::thread::current().id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let cache = ElfCache { cache_dir: dir.clone() };
+        let cache = ElfCache {
+            cache_dir: dir.clone(),
+        };
 
         let id = B256::repeat_byte(0x7e);
         let bytes = b"the-genuine-risc0-elf-bytes".to_vec();
@@ -1200,7 +1227,10 @@ mod security_tests {
         // No expected hash -> returned unverified.
         assert_eq!(cache.get(&id, None).as_deref(), Some(bytes.as_slice()));
         // Correct hash -> returned, entry kept.
-        assert_eq!(cache.get(&id, Some(good)).as_deref(), Some(bytes.as_slice()));
+        assert_eq!(
+            cache.get(&id, Some(good)).as_deref(),
+            Some(bytes.as_slice())
+        );
         assert!(dir.join(format!("{id}.elf")).exists());
 
         // Wrong hash (a swapped ELF would land here) -> miss AND the corrupt/stale entry is purged,
@@ -1251,7 +1281,9 @@ mod security_tests {
         // CRLF / ESC (Cc) stripped, TAB and the printable ANSI payload kept.
         assert_eq!(super::sanitize_log("a\r\nb\x1b[31mc\td"), "ab[31mc\td");
         // Bidi overrides/isolates (Cf) and line/paragraph separators (Zl/Zp) stripped.
-        for bad in ['\u{202E}', '\u{2066}', '\u{200F}', '\u{061C}', '\u{2028}', '\u{2029}'] {
+        for bad in [
+            '\u{202E}', '\u{2066}', '\u{200F}', '\u{061C}', '\u{2028}', '\u{2029}',
+        ] {
             let input = format!("safe{bad}text");
             let out = super::sanitize_log(&input);
             assert_eq!(out, "safetext", "{:?} must be stripped", bad);
@@ -1262,7 +1294,8 @@ mod security_tests {
 
     #[test]
     fn cache_prune_enforces_byte_budget() {
-        let dir = std::env::temp_dir().join(format!("zkminer-elfcache-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("zkminer-elfcache-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cache = ElfCache {
@@ -1282,8 +1315,15 @@ mod security_tests {
             .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("elf"))
             .collect();
         let total: u64 = remaining.iter().map(|e| e.metadata().unwrap().len()).sum();
-        assert!(total <= 2500, "cache not pruned under budget: {total} bytes");
-        assert_eq!(remaining.len(), 2, "exactly one oldest ELF should be evicted");
+        assert!(
+            total <= 2500,
+            "cache not pruned under budget: {total} bytes"
+        );
+        assert_eq!(
+            remaining.len(),
+            2,
+            "exactly one oldest ELF should be evicted"
+        );
 
         // Budget 0 = unbounded: nothing is evicted.
         for name in ["a", "b", "c"] {
@@ -1451,7 +1491,10 @@ mod fetch_tests {
             .to_string()
         };
         assert!(no_time_exceeded_here(&quiet.to_string()));
-        assert!(no_time_exceeded_here(&name(vec![quiet.clone(), quiet.clone()])));
+        assert!(no_time_exceeded_here(&name(vec![
+            quiet.clone(),
+            quiet.clone()
+        ])));
         assert!(!no_time_exceeded_here(&misread.to_string()));
         assert!(!no_time_exceeded_here(&name(vec![quiet.clone(), near])));
         assert!(!no_time_exceeded_here(&name(vec![quiet, misread])));

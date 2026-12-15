@@ -77,11 +77,11 @@ use zkminer_witness::ipc::{
 
 #[cfg(unix)]
 use crate::fdpass::check_sealed;
-use crate::fdpass::{recv_with_fd_async, send_with_fd_async};
 #[cfg(windows)]
 pub use crate::fdpass::BrokerPeer;
 #[cfg(windows)]
 use crate::fdpass::{duplicate_into, pull_artifact, RemoteHandle};
+use crate::fdpass::{recv_with_fd_async, send_with_fd_async};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -157,7 +157,11 @@ impl Silence {
 
     /// A control call sent at `sent` timed out at `now`: how long the broker has been silent while
     /// calls waited, or `None` when it sent something after that call went out.
-    fn timed_out(&mut self, sent: tokio::time::Instant, now: tokio::time::Instant) -> Option<Duration> {
+    fn timed_out(
+        &mut self,
+        sent: tokio::time::Instant,
+        now: tokio::time::Instant,
+    ) -> Option<Duration> {
         if self.last_frame.is_some_and(|f| f >= sent) {
             return None;
         }
@@ -374,7 +378,10 @@ struct RunnerSet {
 #[cfg(windows)]
 impl std::fmt::Debug for RunnerSet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RunnerSet").field("closed", &self.closed).field("runners", &self.cgroups.len()).finish()
+        f.debug_struct("RunnerSet")
+            .field("closed", &self.closed)
+            .field("runners", &self.cgroups.len())
+            .finish()
     }
 }
 
@@ -434,7 +441,11 @@ impl RunnerCgroups {
 
     /// Forgets a runner that is done.
     pub fn remove(&self, id: u64) {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner()).cgroups.remove(&id);
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cgroups
+            .remove(&id);
     }
 
     /// Whether the set is closed (the broker's session ended).
@@ -492,7 +503,12 @@ impl BrokerClient {
         let pending: Pending = Arc::default();
         let next_id = Arc::new(AtomicU64::new(1));
         let violation = Arc::new(Violation::default());
-        let reader = tokio::spawn(read_loop(sock.clone(), pending.clone(), next_id.clone(), violation.clone()));
+        let reader = tokio::spawn(read_loop(
+            sock.clone(),
+            pending.clone(),
+            next_id.clone(),
+            violation.clone(),
+        ));
         Ok(Self {
             sock,
             write: tokio::sync::Mutex::new(()),
@@ -597,8 +613,14 @@ impl BrokerClient {
     ) -> Result<(InFlight<'_>, mpsc::Receiver<Answer>), ClientError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(ANSWER_QUEUE);
-        self.pending.lock().unwrap_or_else(|p| p.into_inner()).insert(id, tx);
-        let req = InFlight { pending: &self.pending, id };
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, tx);
+        let req = InFlight {
+            pending: &self.pending,
+            id,
+        };
         // Nothing would read the answer (checked after the insert: the reader clears `pending`
         // before it finishes).
         // A violation is raised before the reader clears `pending`, under the same lock this insert
@@ -623,9 +645,16 @@ impl BrokerClient {
         let answer = tokio::time::timeout(limit, rx.recv()).await;
         #[cfg(windows)]
         if answer.is_err() && limit == CALL_TIMEOUT {
-            let silent_for = self.silence.lock().unwrap_or_else(|p| p.into_inner()).timed_out(sent, tokio::time::Instant::now());
+            let silent_for = self
+                .silence
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .timed_out(sent, tokio::time::Instant::now());
             if let Some(d) = silent_for.filter(|d| *d >= UNANSWERED_SILENCE) {
-                self.violation.raise(format!("it sent nothing for {}s while requests waited", d.as_secs()));
+                self.violation.raise(format!(
+                    "it sent nothing for {}s while requests waited",
+                    d.as_secs()
+                ));
                 return Err(ClientError::Violation);
             }
         }
@@ -642,7 +671,11 @@ impl BrokerClient {
     /// Windows: `broker_end` (from [`job_socketpair`]) is duplicated into the broker, which owns
     /// the duplicate from then on; the miner's copy is closed when this returns.
     #[cfg(windows)]
-    pub async fn register_job(&self, reg: JobRegistration, broker_end: OwnedHandle) -> Result<(), ClientError> {
+    pub async fn register_job(
+        &self,
+        reg: JobRegistration,
+        broker_end: OwnedHandle,
+    ) -> Result<(), ClientError> {
         let value = duplicate_into(&self.peer, broker_end.as_handle())?;
         drop(broker_end);
         let body = ControlRequest::RegisterJob {
@@ -660,7 +693,11 @@ impl BrokerClient {
 
     /// `RegisterJob`, handing the broker its end of the job's socketpair.
     #[cfg(unix)]
-    pub async fn register_job(&self, reg: JobRegistration, broker_end: OwnedFd) -> Result<(), ClientError> {
+    pub async fn register_job(
+        &self,
+        reg: JobRegistration,
+        broker_end: OwnedFd,
+    ) -> Result<(), ClientError> {
         let body = ControlRequest::RegisterJob {
             job_key: reg.job_key,
             caller: reg.caller,
@@ -766,33 +803,63 @@ impl BrokerClient {
                     return Err(ClientError::Protocol);
                 }
                 #[cfg(unix)]
-                (ControlResponse::Artifact { len, sha256, cached }, Some(fd)) => {
+                (
+                    ControlResponse::Artifact {
+                        len,
+                        sha256,
+                        cached,
+                    },
+                    Some(fd),
+                ) => {
                     if let Err(e) = check_sealed(fd.as_fd(), len) {
                         return Err(ClientError::BadMemfd(e));
                     }
-                    return Ok(Ok(FetchedArtifact { memfd: File::from(fd), len, sha256, cached }));
+                    return Ok(Ok(FetchedArtifact {
+                        memfd: File::from(fd),
+                        len,
+                        sha256,
+                        cached,
+                    }));
                 }
                 // The section is pulled out of the broker read-only and copied: the copy is the
                 // artifact. A section shorter than `len` (or no section) fails the pull.
                 #[cfg(windows)]
-                (ControlResponse::Artifact { len, sha256, cached }, Some(h)) => {
+                (
+                    ControlResponse::Artifact {
+                        len,
+                        sha256,
+                        cached,
+                    },
+                    Some(h),
+                ) => {
                     // The copy is made before the pipeline checks the length: a broker announcing more
                     // than the request allows would have the miner allocate it first.
                     if len > max_bytes {
-                        self.violation.raise(format!("an artifact of {len} bytes, over the {max_bytes} asked for"));
+                        self.violation.raise(format!(
+                            "an artifact of {len} bytes, over the {max_bytes} asked for"
+                        ));
                         return Err(ClientError::Violation);
                     }
-                    let bytes = match tokio::task::spawn_blocking(move || pull_artifact(h, len)).await {
-                        Ok(Ok(b)) => b,
-                        // A handle that is not a committed pagefile section: no honest broker sends one.
-                        Ok(Err(e)) if e.kind() == io::ErrorKind::InvalidData => {
-                            self.violation.raise(format!("an artifact handle refused ({e})"));
-                            return Err(ClientError::Violation);
-                        }
-                        Ok(Err(e)) => return Err(ClientError::BadMemfd(e)),
-                        Err(e) => return Err(ClientError::BadMemfd(io::Error::other(e.to_string()))),
-                    };
-                    return Ok(Ok(FetchedArtifact { bytes, len, sha256, cached }));
+                    let bytes =
+                        match tokio::task::spawn_blocking(move || pull_artifact(h, len)).await {
+                            Ok(Ok(b)) => b,
+                            // A handle that is not a committed pagefile section: no honest broker sends one.
+                            Ok(Err(e)) if e.kind() == io::ErrorKind::InvalidData => {
+                                self.violation
+                                    .raise(format!("an artifact handle refused ({e})"));
+                                return Err(ClientError::Violation);
+                            }
+                            Ok(Err(e)) => return Err(ClientError::BadMemfd(e)),
+                            Err(e) => {
+                                return Err(ClientError::BadMemfd(io::Error::other(e.to_string())))
+                            }
+                        };
+                    return Ok(Ok(FetchedArtifact {
+                        bytes,
+                        len,
+                        sha256,
+                        cached,
+                    }));
                 }
                 (ControlResponse::ArtifactFailed { failure }, None) => return Ok(Err(failure)),
                 (ControlResponse::Error { code }, _) => return Err(ClientError::Refused(code)),
@@ -802,9 +869,19 @@ impl BrokerClient {
     }
 
     /// `CheckProvisioned`: one answer per `(class, config)`, in order.
-    pub async fn check_provisioned(&self, sources: Vec<(B256, Vec<u8>)>) -> Result<Vec<bool>, ClientError> {
+    pub async fn check_provisioned(
+        &self,
+        sources: Vec<(B256, Vec<u8>)>,
+    ) -> Result<Vec<bool>, ClientError> {
         let n = sources.len();
-        match self.call(ControlRequest::CheckProvisioned { sources }, None, CALL_TIMEOUT).await? {
+        match self
+            .call(
+                ControlRequest::CheckProvisioned { sources },
+                None,
+                CALL_TIMEOUT,
+            )
+            .await?
+        {
             (ControlResponse::Provisioned { ok }, None) if ok.len() == n => Ok(ok),
             _ => Err(ClientError::Protocol),
         }
@@ -821,8 +898,22 @@ impl BrokerClient {
     }
 
     /// `RefreshPrefixes` (see [`crate::hostinfo::refresh_message`]): returns the prefix count.
-    pub async fn refresh_prefixes(&self, prefixes: Vec<IpPrefix>, own_addresses: Vec<IpAddr>) -> Result<u32, ClientError> {
-        match self.call(ControlRequest::RefreshPrefixes { prefixes, own_addresses }, None, CALL_TIMEOUT).await? {
+    pub async fn refresh_prefixes(
+        &self,
+        prefixes: Vec<IpPrefix>,
+        own_addresses: Vec<IpAddr>,
+    ) -> Result<u32, ClientError> {
+        match self
+            .call(
+                ControlRequest::RefreshPrefixes {
+                    prefixes,
+                    own_addresses,
+                },
+                None,
+                CALL_TIMEOUT,
+            )
+            .await?
+        {
             (ControlResponse::PrefixesRefreshed { count }, None) => Ok(count),
             _ => Err(ClientError::Protocol),
         }
@@ -861,10 +952,17 @@ async fn read_loop(
         };
         // Any frame (a late answer, a charge, a fetch's) shows the broker is taking requests.
         #[cfg(windows)]
-        silence.lock().unwrap_or_else(|p| p.into_inner()).heard(tokio::time::Instant::now());
+        silence
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .heard(tokio::time::Instant::now());
         // Windows: the value names a handle in the broker, owned (closed there) from here on.
         #[cfg(windows)]
-        let frame = OwnedFrame { kind: frame.kind, payload: frame.payload, fd: frame.fd.map(|v| RemoteHandle::new(peer.clone(), v)) };
+        let frame = OwnedFrame {
+            kind: frame.kind,
+            payload: frame.payload,
+            fd: frame.fd.map(|v| RemoteHandle::new(peer.clone(), v)),
+        };
         let msg = match frame.kind {
             KIND_CONTROL => decode_control::<ControlMessage<ControlResponse>>(&frame.payload).ok(),
             _ => None,
@@ -885,7 +983,11 @@ async fn read_loop(
         if frame.fd.is_some() && !matches!(msg.body, ControlResponse::Artifact { .. }) {
             break Some("a file descriptor on an answer other than Artifact".into());
         }
-        let tx = pending.lock().unwrap_or_else(|p| p.into_inner()).get(&msg.id).cloned();
+        let tx = pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&msg.id)
+            .cloned();
         let Some(tx) = tx else {
             // A request that ended (answered, timed out or dropped) may still get an honest
             // broker's answer, its memfd included (closed here at once). An id never issued is the
@@ -899,7 +1001,11 @@ async fn read_loop(
             Ok(()) => {}
             // The waiter is gone: the answer, and its fd, are dropped.
             Err(TrySendError::Closed(_)) => {}
-            Err(TrySendError::Full(_)) => break Some(format!("more than {ANSWER_QUEUE} answers queued for one request")),
+            Err(TrySendError::Full(_)) => {
+                break Some(format!(
+                    "more than {ANSWER_QUEUE} answers queued for one request"
+                ))
+            }
         }
     };
     if let Some(why) = why {
@@ -920,11 +1026,19 @@ mod tests {
     fn pair() -> (BrokerClient, Arc<tokio::net::UnixStream>) {
         let (miner, broker) = UnixStream::pair().unwrap();
         broker.set_nonblocking(true).unwrap();
-        (BrokerClient::new(miner).unwrap(), Arc::new(tokio::net::UnixStream::from_std(broker).unwrap()))
+        (
+            BrokerClient::new(miner).unwrap(),
+            Arc::new(tokio::net::UnixStream::from_std(broker).unwrap()),
+        )
     }
 
-    async fn request(broker: &tokio::net::UnixStream) -> (ControlMessage<ControlRequest>, Option<OwnedFd>) {
-        let f = recv_with_fd_async(broker, MAX_CONTROL_BYTES).await.unwrap().unwrap();
+    async fn request(
+        broker: &tokio::net::UnixStream,
+    ) -> (ControlMessage<ControlRequest>, Option<OwnedFd>) {
+        let f = recv_with_fd_async(broker, MAX_CONTROL_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
         (decode_control(&f.payload).unwrap(), f.fd)
     }
 
@@ -934,14 +1048,23 @@ mod tests {
         body: ControlResponse,
         fd: Option<std::os::fd::BorrowedFd<'_>>,
     ) -> io::Result<()> {
-        send_with_fd_async(broker, KIND_CONTROL, &encode_control(&ControlMessage { id, body }), fd).await
+        send_with_fd_async(
+            broker,
+            KIND_CONTROL,
+            &encode_control(&ControlMessage { id, body }),
+            fd,
+        )
+        .await
     }
 
     fn fetch_request() -> ArtifactRequest {
         ArtifactRequest {
             job_key: B256::ZERO,
             caller: Address::ZERO,
-            source: ArtifactSource::Mirror { builder_type: 1, builder_id: B256::ZERO },
+            source: ArtifactSource::Mirror {
+                builder_type: 1,
+                builder_id: B256::ZERO,
+            },
             builder_type: 1,
             expected_sha256: None,
             max_bytes: 1 << 20,
@@ -965,7 +1088,9 @@ mod tests {
         for _ in 0..500 {
             match probe.read(&mut [0u8; 1]) {
                 Ok(0) => return true,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => tokio::time::sleep(Duration::from_millis(10)).await,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
                 _ => return false,
             }
         }
@@ -986,7 +1111,10 @@ mod tests {
             async move {
                 let (msg, _) = request(&broker).await;
                 for _ in 0..1000 {
-                    let charge = ControlResponse::ArtifactCharge { length: 1, chunks: 1 };
+                    let charge = ControlResponse::ArtifactCharge {
+                        length: 1,
+                        chunks: 1,
+                    };
                     if answer(&broker, msg.id, charge, None).await.is_err() {
                         break;
                     }
@@ -1020,14 +1148,34 @@ mod tests {
             let broker = broker.clone();
             async move {
                 let (msg, _) = request(&broker).await;
-                answer(&broker, msg.id, ControlResponse::ArtifactCharge { length: 1, chunks: 1 }, None).await.unwrap();
+                answer(
+                    &broker,
+                    msg.id,
+                    ControlResponse::ArtifactCharge {
+                        length: 1,
+                        chunks: 1,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
                 let (decision, _) = request(&broker).await;
                 assert_eq!(
                     (decision.id, decision.body),
                     (msg.id, ControlRequest::ChargeDecision { proceed: false })
                 );
                 // After a refusal, and a second one at that.
-                answer(&broker, msg.id, ControlResponse::ArtifactCharge { length: 2, chunks: 1 }, None).await.unwrap();
+                answer(
+                    &broker,
+                    msg.id,
+                    ControlResponse::ArtifactCharge {
+                        length: 2,
+                        chunks: 1,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
             }
         });
         let charges = AtomicU32::new(0);
@@ -1059,8 +1207,13 @@ mod tests {
             async move {
                 let (msg, _job_socket) = request(&broker).await;
                 for _ in 0..1000 {
-                    let registered = ControlResponse::Registered { job_key: B256::ZERO };
-                    if answer(&broker, msg.id, registered, Some(passed.as_fd())).await.is_err() {
+                    let registered = ControlResponse::Registered {
+                        job_key: B256::ZERO,
+                    };
+                    if answer(&broker, msg.id, registered, Some(passed.as_fd()))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -1070,7 +1223,12 @@ mod tests {
             job_key: B256::ZERO,
             caller: Address::ZERO,
             sources: Vec::new(),
-            budget: JobBudget { max_fetches: 1, max_fetch_bytes: 1, max_request_bytes: 1, max_response_bytes: 1 },
+            budget: JobBudget {
+                max_fetches: 1,
+                max_fetch_bytes: 1,
+                max_request_bytes: 1,
+                max_response_bytes: 1,
+            },
             held_lock: false,
         };
         let (_builder_end, broker_end) = job_socketpair().unwrap();
@@ -1092,8 +1250,14 @@ mod tests {
     async fn a_descriptor_for_a_request_never_made_is_a_violation() {
         let (client, broker) = pair();
         let (probe, passed) = passed_fd();
-        let artifact = ControlResponse::Artifact { len: 0, sha256: B256::ZERO, cached: false };
-        answer(&broker, 999, artifact, Some(passed.as_fd())).await.unwrap();
+        let artifact = ControlResponse::Artifact {
+            len: 0,
+            sha256: B256::ZERO,
+            cached: false,
+        };
+        answer(&broker, 999, artifact, Some(passed.as_fd()))
+            .await
+            .unwrap();
         drop(passed);
         assert!(violated_soon(&client).await.contains("never made"));
         assert!(all_copies_closed(&probe).await);
@@ -1115,9 +1279,18 @@ mod tests {
             let broker = broker.clone();
             async move {
                 let (msg, _) = request(&broker).await;
-                answer(&broker, msg.id, ControlResponse::Provisioned { ok: Vec::new() }, None).await.unwrap();
+                answer(
+                    &broker,
+                    msg.id,
+                    ControlResponse::Provisioned { ok: Vec::new() },
+                    None,
+                )
+                .await
+                .unwrap();
                 wait_for_go.await.unwrap();
-                send_with_fd_async(&broker, KIND_CONTROL, b"not json", None).await.unwrap();
+                send_with_fd_async(&broker, KIND_CONTROL, b"not json", None)
+                    .await
+                    .unwrap();
             }
         });
         assert_eq!(
@@ -1200,10 +1373,23 @@ mod tests {
                 let (first, _) = request(&broker).await;
                 let (second, _) = request(&broker).await;
                 // The first request's waiter is gone by now: its answer comes late.
-                let artifact = ControlResponse::Artifact { len: 0, sha256: B256::ZERO, cached: false };
-                answer(&broker, first.id, artifact, Some(passed.as_fd())).await.unwrap();
+                let artifact = ControlResponse::Artifact {
+                    len: 0,
+                    sha256: B256::ZERO,
+                    cached: false,
+                };
+                answer(&broker, first.id, artifact, Some(passed.as_fd()))
+                    .await
+                    .unwrap();
                 drop(passed);
-                answer(&broker, second.id, ControlResponse::Provisioned { ok: Vec::new() }, None).await.unwrap();
+                answer(
+                    &broker,
+                    second.id,
+                    ControlResponse::Provisioned { ok: Vec::new() },
+                    None,
+                )
+                .await
+                .unwrap();
             }
         });
         let dropped = client.fetch_artifact(fetch_request(), |_| async { true });
@@ -1240,19 +1426,36 @@ mod tests_windows {
     }
 
     async fn request(broker: &Pipe) -> (ControlMessage<ControlRequest>, Option<u64>) {
-        let f = recv_with_fd_async(broker, MAX_CONTROL_BYTES).await.unwrap().unwrap();
+        let f = recv_with_fd_async(broker, MAX_CONTROL_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
         (decode_control(&f.payload).unwrap(), f.fd)
     }
 
-    async fn answer(broker: &Pipe, id: u64, body: ControlResponse, handle: Option<u64>) -> io::Result<()> {
-        send_with_fd_async(broker, KIND_CONTROL, &encode_control(&ControlMessage { id, body }), handle).await
+    async fn answer(
+        broker: &Pipe,
+        id: u64,
+        body: ControlResponse,
+        handle: Option<u64>,
+    ) -> io::Result<()> {
+        send_with_fd_async(
+            broker,
+            KIND_CONTROL,
+            &encode_control(&ControlMessage { id, body }),
+            handle,
+        )
+        .await
     }
 
     fn fetch_request() -> ArtifactRequest {
         ArtifactRequest {
             job_key: B256::ZERO,
             caller: Address::ZERO,
-            source: ArtifactSource::Mirror { builder_type: 1, builder_id: B256::ZERO },
+            source: ArtifactSource::Mirror {
+                builder_type: 1,
+                builder_id: B256::ZERO,
+            },
             builder_type: 1,
             expected_sha256: None,
             max_bytes: 1 << 20,
@@ -1265,7 +1468,12 @@ mod tests_windows {
             job_key: B256::ZERO,
             caller: Address::ZERO,
             sources: Vec::new(),
-            budget: JobBudget { max_fetches: 1, max_fetch_bytes: 1, max_request_bytes: 1, max_response_bytes: 1 },
+            budget: JobBudget {
+                max_fetches: 1,
+                max_fetch_bytes: 1,
+                max_request_bytes: 1,
+                max_response_bytes: 1,
+            },
             held_lock: false,
         }
     }
@@ -1273,16 +1481,24 @@ mod tests_windows {
     /// A handle the fake broker gives up, and a probe that reads end of file once it is closed.
     fn passed_handle() -> (Pipe, u64) {
         let (probe, passed) = crate::winpipe::pair().unwrap();
-        (Pipe::from_handle(probe).unwrap(), passed.into_raw_handle() as usize as u64)
+        (
+            Pipe::from_handle(probe).unwrap(),
+            passed.into_raw_handle() as usize as u64,
+        )
     }
 
     async fn closed(probe: &Pipe) -> bool {
         let mut b = [0u8; 1];
-        matches!(tokio::time::timeout(Duration::from_secs(5), probe.recv(&mut b)).await, Ok(Ok(0)))
+        matches!(
+            tokio::time::timeout(Duration::from_secs(5), probe.recv(&mut b)).await,
+            Ok(Ok(0))
+        )
     }
 
     async fn violated_soon(c: &BrokerClient) -> String {
-        tokio::time::timeout(Duration::from_secs(5), c.violated()).await.expect("a violation")
+        tokio::time::timeout(Duration::from_secs(5), c.violated())
+            .await
+            .expect("a violation")
     }
 
     /// The miner copies an artifact out of the broker's section before the pipeline checks its
@@ -1299,13 +1515,23 @@ mod tests_windows {
             async move {
                 let (msg, _) = request(&broker).await;
                 let h = f.share().unwrap().into_raw_handle() as usize as u64;
-                let a = ControlResponse::Artifact { len: (1 << 20) + 1, sha256: B256::ZERO, cached: false };
+                let a = ControlResponse::Artifact {
+                    len: (1 << 20) + 1,
+                    sha256: B256::ZERO,
+                    cached: false,
+                };
                 let _ = answer(&broker, msg.id, a, Some(h)).await;
             }
         });
-        let r = client.fetch_artifact(fetch_request(), |_| async { true }).await;
+        let r = client
+            .fetch_artifact(fetch_request(), |_| async { true })
+            .await;
         assert!(matches!(r, Err(ClientError::Violation)), "{r:?}");
-        assert!(client.violation().unwrap().contains("over the"), "{:?}", client.violation());
+        assert!(
+            client.violation().unwrap().contains("over the"),
+            "{:?}",
+            client.violation()
+        );
         fake.await.unwrap();
     }
 
@@ -1319,12 +1545,19 @@ mod tests_windows {
             let t0 = tokio::time::Instant::now();
             let r = client.check_provisioned(Vec::new()).await;
             assert!(matches!(r, Err(ClientError::Timeout)), "call {n}: {r:?}");
-            assert!(t0.elapsed() >= CALL_TIMEOUT && t0.elapsed() < CALL_TIMEOUT + Duration::from_secs(1));
+            assert!(
+                t0.elapsed() >= CALL_TIMEOUT
+                    && t0.elapsed() < CALL_TIMEOUT + Duration::from_secs(1)
+            );
             assert!(client.violation().is_none(), "call {n}");
         }
         let r = client.check_provisioned(Vec::new()).await;
         assert!(matches!(r, Err(ClientError::Violation)), "{r:?}");
-        assert!(client.violation().unwrap().contains("sent nothing for 90s"), "{:?}", client.violation());
+        assert!(
+            client.violation().unwrap().contains("sent nothing for 90s"),
+            "{:?}",
+            client.violation()
+        );
     }
 
     /// The rule itself: a run of timeouts with nothing heard trips at 90 s from its first send; a
@@ -1389,7 +1622,14 @@ mod tests_windows {
                 for i in 1..=5 {
                     let (msg, _) = request(&broker).await;
                     if i == 3 {
-                        answer(&broker, msg.id, ControlResponse::Provisioned { ok: Vec::new() }, None).await.unwrap();
+                        answer(
+                            &broker,
+                            msg.id,
+                            ControlResponse::Provisioned { ok: Vec::new() },
+                            None,
+                        )
+                        .await
+                        .unwrap();
                     }
                 }
             }
@@ -1414,7 +1654,18 @@ mod tests_windows {
             async move {
                 let (msg, _) = request(&broker).await;
                 for _ in 0..1000 {
-                    if answer(&broker, msg.id, ControlResponse::ArtifactCharge { length: 1, chunks: 1 }, None).await.is_err() {
+                    if answer(
+                        &broker,
+                        msg.id,
+                        ControlResponse::ArtifactCharge {
+                            length: 1,
+                            chunks: 1,
+                        },
+                        None,
+                    )
+                    .await
+                    .is_err()
+                    {
                         break;
                     }
                 }
@@ -1430,7 +1681,10 @@ mod tests_windows {
         )
         .await
         .expect("the fetch ends");
-        assert!(matches!(r, Err(ClientError::Protocol | ClientError::Violation)), "{r:?}");
+        assert!(
+            matches!(r, Err(ClientError::Protocol | ClientError::Violation)),
+            "{r:?}"
+        );
         assert!(charges.load(Ordering::SeqCst) <= 1);
         violated_soon(&client).await;
         assert_eq!(client.pending.lock().unwrap().len(), 0);
@@ -1444,17 +1698,47 @@ mod tests_windows {
             let broker = broker.clone();
             async move {
                 let (msg, _) = request(&broker).await;
-                answer(&broker, msg.id, ControlResponse::ArtifactCharge { length: 1, chunks: 1 }, None).await.unwrap();
+                answer(
+                    &broker,
+                    msg.id,
+                    ControlResponse::ArtifactCharge {
+                        length: 1,
+                        chunks: 1,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
                 let (decision, _) = request(&broker).await;
-                assert_eq!((decision.id, decision.body), (msg.id, ControlRequest::ChargeDecision { proceed: false }));
-                answer(&broker, msg.id, ControlResponse::ArtifactCharge { length: 2, chunks: 1 }, None).await.unwrap();
+                assert_eq!(
+                    (decision.id, decision.body),
+                    (msg.id, ControlRequest::ChargeDecision { proceed: false })
+                );
+                answer(
+                    &broker,
+                    msg.id,
+                    ControlResponse::ArtifactCharge {
+                        length: 2,
+                        chunks: 1,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
             }
         });
-        let r = client.fetch_artifact(fetch_request(), |_| async { false }).await;
+        let r = client
+            .fetch_artifact(fetch_request(), |_| async { false })
+            .await;
         assert!(matches!(r, Err(ClientError::Protocol)), "{r:?}");
-        assert!(violated_soon(&client).await.contains("second ArtifactCharge"));
+        assert!(violated_soon(&client)
+            .await
+            .contains("second ArtifactCharge"));
         fake.await.unwrap();
-        assert!(matches!(client.check_provisioned(Vec::new()).await, Err(ClientError::Violation)));
+        assert!(matches!(
+            client.check_provisioned(Vec::new()).await,
+            Err(ClientError::Violation)
+        ));
     }
 
     /// The job pipe reaches the broker as its own handle; a handle on an answer other than
@@ -1468,9 +1752,20 @@ mod tests_windows {
             async move {
                 let (msg, job) = request(&broker).await;
                 // SAFETY: the client duplicated the job pipe into this process for exactly this.
-                let job = unsafe { OwnedHandle::from_raw_handle(job.expect("a job handle") as usize as RawHandle) };
+                let job = unsafe {
+                    OwnedHandle::from_raw_handle(job.expect("a job handle") as usize as RawHandle)
+                };
                 assert!(crate::fdpass::is_pipe(job.as_handle()));
-                answer(&broker, msg.id, ControlResponse::Registered { job_key: B256::ZERO }, Some(passed)).await.unwrap();
+                answer(
+                    &broker,
+                    msg.id,
+                    ControlResponse::Registered {
+                        job_key: B256::ZERO,
+                    },
+                    Some(passed),
+                )
+                .await
+                .unwrap();
                 job
             }
         });
@@ -1485,14 +1780,21 @@ mod tests_windows {
         let mut got = [0u8; 5];
         job.recv_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"fetch");
-        assert!(closed(&probe).await, "the miner kept a passed handle open in the broker");
+        assert!(
+            closed(&probe).await,
+            "the miner kept a passed handle open in the broker"
+        );
     }
 
     #[tokio::test]
     async fn a_handle_for_a_request_never_made_is_a_violation() {
         let (client, broker) = pair();
         let (probe, passed) = passed_handle();
-        let artifact = ControlResponse::Artifact { len: 0, sha256: B256::ZERO, cached: false };
+        let artifact = ControlResponse::Artifact {
+            len: 0,
+            sha256: B256::ZERO,
+            cached: false,
+        };
         answer(&broker, 999, artifact, Some(passed)).await.unwrap();
         assert!(violated_soon(&client).await.contains("never made"));
         assert!(closed(&probe).await);
@@ -1502,19 +1804,33 @@ mod tests_windows {
     async fn frames_that_do_not_decode_are_tolerated_up_to_a_bound() {
         let (client, broker) = pair();
         for _ in 0..MAX_UNDECODABLE {
-            send_with_fd_async(&broker, KIND_CONTROL, b"not json", None).await.unwrap();
+            send_with_fd_async(&broker, KIND_CONTROL, b"not json", None)
+                .await
+                .unwrap();
         }
         let (go, wait_for_go) = tokio::sync::oneshot::channel::<()>();
         let fake = tokio::spawn({
             let broker = broker.clone();
             async move {
                 let (msg, _) = request(&broker).await;
-                answer(&broker, msg.id, ControlResponse::Provisioned { ok: Vec::new() }, None).await.unwrap();
+                answer(
+                    &broker,
+                    msg.id,
+                    ControlResponse::Provisioned { ok: Vec::new() },
+                    None,
+                )
+                .await
+                .unwrap();
                 wait_for_go.await.unwrap();
-                send_with_fd_async(&broker, KIND_CONTROL, b"not json", None).await.unwrap();
+                send_with_fd_async(&broker, KIND_CONTROL, b"not json", None)
+                    .await
+                    .unwrap();
             }
         });
-        assert_eq!(client.check_provisioned(Vec::new()).await.unwrap(), Vec::<bool>::new());
+        assert_eq!(
+            client.check_provisioned(Vec::new()).await.unwrap(),
+            Vec::<bool>::new()
+        );
         assert!(client.violation().is_none());
         go.send(()).unwrap();
         fake.await.unwrap();
@@ -1535,14 +1851,27 @@ mod tests_windows {
                 for len in [14, 1 << 20] {
                     let (msg, _) = request(&broker).await;
                     let h = f.share().unwrap().into_raw_handle() as usize as u64;
-                    let a = ControlResponse::Artifact { len, sha256: B256::repeat_byte(7), cached: false };
+                    let a = ControlResponse::Artifact {
+                        len,
+                        sha256: B256::repeat_byte(7),
+                        cached: false,
+                    };
                     answer(&broker, msg.id, a, Some(h)).await.unwrap();
                 }
             }
         });
-        let a = client.fetch_artifact(fetch_request(), |_| async { true }).await.unwrap().unwrap();
-        assert_eq!((&a.bytes[..], a.len, a.sha256), (&b"artifact bytes"[..], 14, B256::repeat_byte(7)));
-        let r = client.fetch_artifact(fetch_request(), |_| async { true }).await;
+        let a = client
+            .fetch_artifact(fetch_request(), |_| async { true })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (&a.bytes[..], a.len, a.sha256),
+            (&b"artifact bytes"[..], 14, B256::repeat_byte(7))
+        );
+        let r = client
+            .fetch_artifact(fetch_request(), |_| async { true })
+            .await;
         assert!(matches!(r, Err(ClientError::BadMemfd(_))), "{r:?}");
         fake.await.unwrap();
         assert!(client.violation().is_none());
@@ -1557,14 +1886,32 @@ mod tests_windows {
             async move {
                 let (first, _) = request(&broker).await;
                 let (second, _) = request(&broker).await;
-                let artifact = ControlResponse::Artifact { len: 0, sha256: B256::ZERO, cached: false };
-                answer(&broker, first.id, artifact, Some(passed)).await.unwrap();
-                answer(&broker, second.id, ControlResponse::Provisioned { ok: Vec::new() }, None).await.unwrap();
+                let artifact = ControlResponse::Artifact {
+                    len: 0,
+                    sha256: B256::ZERO,
+                    cached: false,
+                };
+                answer(&broker, first.id, artifact, Some(passed))
+                    .await
+                    .unwrap();
+                answer(
+                    &broker,
+                    second.id,
+                    ControlResponse::Provisioned { ok: Vec::new() },
+                    None,
+                )
+                .await
+                .unwrap();
             }
         });
         let dropped = client.fetch_artifact(fetch_request(), |_| async { true });
-        assert!(tokio::time::timeout(Duration::from_millis(50), dropped).await.is_err());
-        assert_eq!(client.check_provisioned(Vec::new()).await.unwrap(), Vec::<bool>::new());
+        assert!(tokio::time::timeout(Duration::from_millis(50), dropped)
+            .await
+            .is_err());
+        assert_eq!(
+            client.check_provisioned(Vec::new()).await.unwrap(),
+            Vec::<bool>::new()
+        );
         fake.await.unwrap();
         assert!(client.violation().is_none());
         assert!(closed(&probe).await);
@@ -1586,7 +1933,10 @@ mod tests_windows {
         assert_eq!(set.close_and_kill(), 1);
         assert_eq!(killed.load(Ordering::SeqCst), 1);
         assert!(set.closed());
-        assert!(set.add_killer(k(&killed)).is_none(), "registered after the end: killed at once");
+        assert!(
+            set.add_killer(k(&killed)).is_none(),
+            "registered after the end: killed at once"
+        );
         assert_eq!(killed.load(Ordering::SeqCst), 2);
     }
 }

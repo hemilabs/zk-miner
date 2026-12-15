@@ -25,11 +25,13 @@ impl Spawner {
     /// Starts the spawner thread.
     pub fn new() -> io::Result<Self> {
         let (tx, rx) = mpsc::channel::<Job>();
-        thread::Builder::new().name("witness-spawner".into()).spawn(move || {
-            for job in rx {
-                job();
-            }
-        })?;
+        thread::Builder::new()
+            .name("witness-spawner".into())
+            .spawn(move || {
+                for job in rx {
+                    job();
+                }
+            })?;
         Ok(Self { tx })
     }
 
@@ -46,7 +48,8 @@ impl Spawner {
                 let _ = rtx.send(f());
             }))
             .map_err(|_| io::Error::other("the spawner thread is gone"))?;
-        rrx.recv().map_err(|_| io::Error::other("the spawner thread is gone"))
+        rrx.recv()
+            .map_err(|_| io::Error::other("the spawner thread is gone"))
     }
 
     /// Runs `f` (which builds and spawns a `Command`) on the spawner thread.
@@ -69,7 +72,8 @@ impl Spawner {
                 let _ = rtx.send(f());
             }))
             .map_err(|_| io::Error::other("the spawner thread is gone"))?;
-        rrx.await.map_err(|_| io::Error::other("the spawner thread is gone"))
+        rrx.await
+            .map_err(|_| io::Error::other("the spawner thread is gone"))
     }
 }
 
@@ -92,7 +96,9 @@ mod tests {
             .unwrap();
         assert_ne!(rx.recv().unwrap(), caller);
         assert!(child.wait().unwrap().success());
-        assert!(s.spawn(|| Command::new("/nonexistent/binary").spawn()).is_err());
+        assert!(s
+            .spawn(|| Command::new("/nonexistent/binary").spawn())
+            .is_err());
     }
 
     #[cfg(windows)]
@@ -104,11 +110,16 @@ mod tests {
         let mut child = s
             .spawn(move || {
                 tx.send(thread::current().id()).unwrap();
-                Command::new("cmd").args(["/C", "exit", "0"]).stdin(Stdio::null()).spawn()
+                Command::new("cmd")
+                    .args(["/C", "exit", "0"])
+                    .stdin(Stdio::null())
+                    .spawn()
             })
             .unwrap();
         assert_ne!(rx.recv().unwrap(), caller);
         assert!(child.wait().unwrap().success());
-        assert!(s.spawn(|| Command::new("C:/nonexistent/binary.exe").spawn()).is_err());
+        assert!(s
+            .spawn(|| Command::new("C:/nonexistent/binary.exe").spawn())
+            .is_err());
     }
 }

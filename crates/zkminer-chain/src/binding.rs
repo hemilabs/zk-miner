@@ -163,7 +163,14 @@ pub fn proof_nonce(
     use alloy::primitives::U256;
     use alloy::sol_types::SolValue;
     let b = keccak256(
-        (PROOF_BINDING_DOMAIN_V1, U256::from(chain_id), router, job_id, prover).abi_encode_params(),
+        (
+            PROOF_BINDING_DOMAIN_V1,
+            U256::from(chain_id),
+            router,
+            job_id,
+            prover,
+        )
+            .abi_encode_params(),
     );
     let b = U256::from_be_bytes(b.0);
     let mut limbs = [0u32; 4];
@@ -191,13 +198,34 @@ mod tests {
         let live = address!("D931725db336B57dBB9A3123F2238A4FE3c6Ed58");
         let aa = Address::left_padding_from(&[0xaa]);
         for (job, prover, nonce, limbs) in [
-            (job, prover, 8157429966494166312767719768175514302u128, [823689931, 469517864, 201939907, 12948158]),
-            (job, aa, 6238643415755799344764758572637723246, [629942002, 461581846, 743445732, 599890542]),
-            (keccak256("b"), aa, 8640352386461366598656625975475374548, [872452634, 518816459, 157039485, 198773204]),
+            (
+                job,
+                prover,
+                8157429966494166312767719768175514302u128,
+                [823689931, 469517864, 201939907, 12948158],
+            ),
+            (
+                job,
+                aa,
+                6238643415755799344764758572637723246,
+                [629942002, 461581846, 743445732, 599890542],
+            ),
+            (
+                keccak256("b"),
+                aa,
+                8640352386461366598656625975475374548,
+                [872452634, 518816459, 157039485, 198773204],
+            ),
         ] {
-            assert_eq!(super::proof_nonce(743111, live, job, prover), (U256::from(nonce), limbs));
+            assert_eq!(
+                super::proof_nonce(743111, live, job, prover),
+                (U256::from(nonce), limbs)
+            );
         }
-        assert_eq!(super::PROOF_BINDING_DOMAIN_V1, keccak256("HemiProve.ProofBinding.v1"));
+        assert_eq!(
+            super::PROOF_BINDING_DOMAIN_V1,
+            keccak256("HemiProve.ProofBinding.v1")
+        );
     }
 
     use super::*;

@@ -225,7 +225,11 @@ impl<T: PlainData> Pinned<T> {
     /// The same word, its value parsed further (a rule id and parameter from a raw word); the word
     /// and its position stay as they were.
     pub fn try_map<U: PlainData, E>(self, f: fn(T) -> Result<U, E>) -> Result<Pinned<U>, E> {
-        Ok(Pinned { index: self.index, word: self.word, value: f(self.value)? })
+        Ok(Pinned {
+            index: self.index,
+            word: self.word,
+            value: f(self.value)?,
+        })
     }
 }
 
@@ -309,7 +313,23 @@ macro_rules! plain_data_primitives {
         impl PlainData for $t {}
     )*};
 }
-plain_data_primitives!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, bool, char, ());
+plain_data_primitives!(
+    u8,
+    u16,
+    u32,
+    u64,
+    u128,
+    usize,
+    i8,
+    i16,
+    i32,
+    i64,
+    i128,
+    isize,
+    bool,
+    char,
+    ()
+);
 
 impl<T: PlainData, const N: usize> sealed::Sealed for [T; N] {}
 impl<T: PlainData, const N: usize> PlainData for [T; N] {}
@@ -324,7 +344,13 @@ macro_rules! plain_data_tuples {
         impl<$($t: PlainData),+> PlainData for ($($t,)+) {}
     )*};
 }
-plain_data_tuples!((A, B), (A, B, C), (A, B, C, D), (A, B, C, D, E), (A, B, C, D, E, F));
+plain_data_tuples!(
+    (A, B),
+    (A, B, C),
+    (A, B, C, D),
+    (A, B, C, D, E),
+    (A, B, C, D, E, F)
+);
 
 /// Declares one of this crate's own value types [`PlainData`], next to its definition. The pattern
 /// names every field (or every variant and its fields), so a field added later breaks the build
@@ -459,11 +485,18 @@ impl fmt::Display for GuardError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PinnedOutOfOrder { expected, found } => {
-                write!(f, "journal: header word {found} committed where word {expected} belongs")
+                write!(
+                    f,
+                    "journal: header word {found} committed where word {expected} belongs"
+                )
             }
-            Self::OutputBeforeHeader => f.write_str("journal: output before the header is complete"),
+            Self::OutputBeforeHeader => {
+                f.write_str("journal: output before the header is complete")
+            }
             Self::HeaderIncomplete => f.write_str("journal: header words left uncommitted"),
-            Self::BadPrefix => f.write_str("guest input: no valid abi.encode(jobId, prover) prefix"),
+            Self::BadPrefix => {
+                f.write_str("guest input: no valid abi.encode(jobId, prover) prefix")
+            }
         }
     }
 }
@@ -493,7 +526,10 @@ pub fn split_prefixed(input: &[u8]) -> Result<(GuestPrefix, &[u8]), GuardError> 
     if input.len() < 64 || input[32..44].iter().any(|&b| b != 0) {
         return Err(GuardError::BadPrefix);
     }
-    Ok((GuestPrefix(input[..64].try_into().expect("64 bytes")), &input[64..]))
+    Ok((
+        GuestPrefix(input[..64].try_into().expect("64 bytes")),
+        &input[64..],
+    ))
 }
 
 /// The journal, in the order plan §7.2 fixes. Buffered: nothing reaches the real journal until the
@@ -512,13 +548,20 @@ impl JournalWriter {
         if let Some(p) = prefix {
             buf.extend_from_slice(&p.0);
         }
-        Self { buf, header_words, next_pinned: 0 }
+        Self {
+            buf,
+            header_words,
+            next_pinned: 0,
+        }
     }
 
     /// Commits the next header word. Words go in header order, each once.
     pub fn commit_pinned<T: PlainData>(&mut self, p: &Pinned<T>) -> Result<(), GuardError> {
         if p.index != self.next_pinned {
-            return Err(GuardError::PinnedOutOfOrder { expected: self.next_pinned, found: p.index });
+            return Err(GuardError::PinnedOutOfOrder {
+                expected: self.next_pinned,
+                found: p.index,
+            });
         }
         self.buf.extend_from_slice(&p.word);
         self.next_pinned += 1;
@@ -557,10 +600,25 @@ mod tests {
         let a = Pinned::new(0, [1; 32], ());
         let b = Pinned::new(1, [2; 32], ());
         let mut j = JournalWriter::new(None, 2);
-        assert_eq!(j.output(&Authenticated::new(7u64)), Err(GuardError::OutputBeforeHeader));
-        assert_eq!(j.commit_pinned(&b), Err(GuardError::PinnedOutOfOrder { expected: 0, found: 1 }));
+        assert_eq!(
+            j.output(&Authenticated::new(7u64)),
+            Err(GuardError::OutputBeforeHeader)
+        );
+        assert_eq!(
+            j.commit_pinned(&b),
+            Err(GuardError::PinnedOutOfOrder {
+                expected: 0,
+                found: 1
+            })
+        );
         j.commit_pinned(&a).unwrap();
-        assert_eq!(j.commit_pinned(&a), Err(GuardError::PinnedOutOfOrder { expected: 1, found: 0 }));
+        assert_eq!(
+            j.commit_pinned(&a),
+            Err(GuardError::PinnedOutOfOrder {
+                expected: 1,
+                found: 0
+            })
+        );
         j.commit_pinned(&b).unwrap();
         j.output(&Authenticated::new([9u8; 20])).unwrap();
         let bytes = j.into_bytes().unwrap();
@@ -569,8 +627,14 @@ mod tests {
         assert_eq!(&bytes[64..76], &[0; 12]);
         assert_eq!(&bytes[76..96], &[9; 20]);
         let mut j = JournalWriter::new(None, 1);
-        assert_eq!(j.output(&Authenticated::new(true)), Err(GuardError::OutputBeforeHeader));
-        assert_eq!(JournalWriter::new(None, 1).into_bytes(), Err(GuardError::HeaderIncomplete));
+        assert_eq!(
+            j.output(&Authenticated::new(true)),
+            Err(GuardError::OutputBeforeHeader)
+        );
+        assert_eq!(
+            JournalWriter::new(None, 1).into_bytes(),
+            Err(GuardError::HeaderIncomplete)
+        );
     }
 
     #[test]
@@ -597,7 +661,12 @@ mod tests {
         let b: Authenticated<u64> = crate::constant!(u64 = 4);
         let sum = a.zip(b).map(|(x, y)| x + y);
         assert_eq!(*sum.get(), 7);
-        assert_eq!(indices(&sum).map(Authenticated::into_inner).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            indices(&sum)
+                .map(Authenticated::into_inner)
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4, 5, 6]
+        );
         let p = Pinned::new(0, 5u64.to_word(), 5u64);
         assert_eq!(p.authenticated().into_inner(), 5);
     }
