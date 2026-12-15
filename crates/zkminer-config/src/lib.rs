@@ -1,4 +1,5 @@
 pub mod config;
+pub mod pq;
 pub mod wallet;
 #[cfg(windows)]
 pub mod wallet_win;

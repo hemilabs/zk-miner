@@ -570,6 +570,9 @@ pub struct ProverConfig {
     /// locked. Never under the deployment's per-job minimum, so a small stake still holds one job.
     #[serde(default = "default_max_locked_stake_fraction")]
     pub max_locked_stake_fraction: f64,
+    /// The Keccak STARK session uploader's `pq_*` keys (see [`crate::pq::PqUploadConfig`]).
+    #[serde(flatten)]
+    pub pq_upload: crate::pq::PqUploadConfig,
 }
 
 fn default_max_locked_stake_fraction() -> f64 {
@@ -677,6 +680,7 @@ impl Default for ProverConfig {
             skip_benchmark_gate: default_skip_benchmark_gate(),
             sp1_metal: None,
             max_locked_stake_fraction: default_max_locked_stake_fraction(),
+            pq_upload: crate::pq::PqUploadConfig::default(),
         }
     }
 }
