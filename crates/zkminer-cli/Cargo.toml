@@ -23,6 +23,7 @@ anyhow = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+bincode = "1"
 toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -34,6 +35,11 @@ dirs = { workspace = true }
 # parameters digest, first 4 bytes), so it follows the risc0 the worker is built with (3.1: e71e6620).
 # Verify-only: no prover, no GPU kernels. "3.1" refuses a 3.0 resolve, whose selector is 0x73c457ba.
 risc0-zkvm = { version = "3.1", default-features = false, features = ["std"] }
+# The Keccak STARK stage (plan risc0-full §7.3-§7.4): the registry encoding (CST-R) of a Keccak
+# identity seal for the Facts registry, and the watcher's decode the host checks it against. From
+# the same risc0 fork commit as the [patch.crates-io] entries (see the root Cargo.toml). Its
+# risc0-zkp is the patched one.
+risc0-evm-model = { git = "https://github.com/hemilabs/risc0", rev = "1cc9771a81ee6fb9be94892733d14ccbb0fa69cf" }
 # Witness-construction jobs: the envelope tag and the record types are plain data on every platform.
 zkminer-witness = { workspace = true }
 # Only needed by the optional `sp1-demo` command; made optional so the `zkminer`

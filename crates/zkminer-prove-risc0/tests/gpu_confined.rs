@@ -203,6 +203,7 @@ fn a_confined_gpu_worker_proves() {
         program_id: Some(image_id),
         witness: None,
         measured: None,
+        output: Default::default(),
     }) {
         WorkerResponse::ProofResult {
             journal,

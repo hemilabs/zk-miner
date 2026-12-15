@@ -40,6 +40,10 @@ pub struct ProofOutput {
     pub duration: Duration,
     /// Estimated cycle count.
     pub cycles: u64,
+    /// A risc0 proof whose output wants it (protocol 20, `OutputKind`): the bincode Poseidon2
+    /// succinct receipt the Keccak STARK stage re-proves. `seal` is then empty for a Keccak-only
+    /// output. `None` for every other proof.
+    pub succinct: Option<Vec<u8>>,
 }
 
 /// Trait for the proving engine, allowing mock implementations for testing.

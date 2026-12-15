@@ -13,6 +13,7 @@ pub mod revert;
 pub mod jobs;
 pub mod monitor;
 pub mod nonce;
+pub mod pq_session;
 pub mod programs;
 pub mod rpc_meter;
 pub mod send_guard;

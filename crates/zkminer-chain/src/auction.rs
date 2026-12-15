@@ -55,14 +55,23 @@ pub enum ProofSystem {
     Sp1Plonk,
     /// Not registered on 743111 at launch; joins by a timelock op after Day 1.
     OpenVmHalo2,
+    /// RISC Zero's hash-based final stage, single leg (plan risc0-full §6.1): the Keccak identity
+    /// stage's receipt verified on chain by the Facts registry, the fulfil carrying only the
+    /// adapter's 4-byte selector. The fact must exist before the fulfil.
+    Risc0KeccakStark,
+    /// The hybrid of today's Groth16 seal (260 bytes, as `risczero.groth16.v1`) and the Keccak
+    /// stage's fact: both legs must accept.
+    Risc0Hybrid,
 }
 
 impl ProofSystem {
-    pub const ALL: [ProofSystem; 4] = [
+    pub const ALL: [ProofSystem; 6] = [
         ProofSystem::Risc0Groth16,
         ProofSystem::Sp1Groth16,
         ProofSystem::Sp1Plonk,
         ProofSystem::OpenVmHalo2,
+        ProofSystem::Risc0KeccakStark,
+        ProofSystem::Risc0Hybrid,
     ];
 
     /// The registry label whose keccak256 is the `proofSystemId`.
@@ -72,6 +81,8 @@ impl ProofSystem {
             ProofSystem::Sp1Groth16 => "sp1.groth16.v1",
             ProofSystem::Sp1Plonk => "sp1.plonk.v1",
             ProofSystem::OpenVmHalo2 => "openvm.halo2.v1",
+            ProofSystem::Risc0KeccakStark => "risczero.keccak-stark.v1",
+            ProofSystem::Risc0Hybrid => "risczero.groth16+keccak-stark.v1",
         }
     }
 
@@ -90,11 +101,37 @@ impl ProofSystem {
     /// The zkVM backend (worker family) that produces this system's proofs.
     pub fn backend(self) -> &'static str {
         match self {
-            ProofSystem::Risc0Groth16 => "risc0",
+            ProofSystem::Risc0Groth16
+            | ProofSystem::Risc0KeccakStark
+            | ProofSystem::Risc0Hybrid => "risc0",
             ProofSystem::Sp1Groth16 | ProofSystem::Sp1Plonk => "sp1",
             ProofSystem::OpenVmHalo2 => "openvm",
         }
     }
+
+    /// Whether this id's proof ends in the Keccak identity stage's fact on chain (a session
+    /// uploaded to the Facts registry before the fulfil).
+    pub fn needs_keccak_stark(self) -> bool {
+        matches!(
+            self,
+            ProofSystem::Risc0KeccakStark | ProofSystem::Risc0Hybrid
+        )
+    }
+
+    /// Whether this id's fulfil carries today's 260-byte RISC Zero Groth16 seal.
+    pub fn carries_risc0_groth16(self) -> bool {
+        matches!(self, ProofSystem::Risc0Groth16 | ProofSystem::Risc0Hybrid)
+    }
+}
+
+/// `risczero.keccak-stark.v1`.
+pub fn risc_zero_keccak_stark_v1_id() -> alloy::primitives::B256 {
+    ProofSystem::Risc0KeccakStark.id()
+}
+
+/// `risczero.groth16+keccak-stark.v1`.
+pub fn risc_zero_hybrid_v1_id() -> alloy::primitives::B256 {
+    ProofSystem::Risc0Hybrid.id()
 }
 
 /// `risczero.groth16.v1`.
@@ -466,6 +503,22 @@ mod tests {
             hex(ProofSystem::OpenVmHalo2),
             "c2f840cd747be40c46b043261812b681bb030ae49b44faf1249979380dca5155"
         );
+        // keccak256 of the labels (computed independently with pycryptodome's Keccak-256).
+        assert_eq!(
+            hex(ProofSystem::Risc0KeccakStark),
+            "fc503c0ecb12ac41d557057538e446741f18ac63cedede72f13e726df46c2785"
+        );
+        assert_eq!(
+            hex(ProofSystem::Risc0Hybrid),
+            "6d67fcd2ab196dddb17005aeadd129d4df0509b22d770e428d87f33a471f8a33"
+        );
+        for p in [ProofSystem::Risc0KeccakStark, ProofSystem::Risc0Hybrid] {
+            assert_eq!(p.backend(), "risc0");
+            assert!(p.needs_keccak_stark());
+        }
+        assert!(ProofSystem::Risc0Hybrid.carries_risc0_groth16());
+        assert!(!ProofSystem::Risc0KeccakStark.carries_risc0_groth16());
+        assert!(!ProofSystem::Risc0Groth16.needs_keccak_stark());
         for p in ProofSystem::ALL {
             assert_eq!(ProofSystem::from_id(p.id()), Some(p));
         }

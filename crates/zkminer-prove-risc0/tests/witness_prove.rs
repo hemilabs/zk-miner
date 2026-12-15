@@ -117,6 +117,7 @@ impl Worker {
             program_id: Some(fibonacci().1),
             witness,
             measured: None,
+            output: Default::default(),
         });
         loop {
             match self.recv() {

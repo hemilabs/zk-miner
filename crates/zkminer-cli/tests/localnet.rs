@@ -42,6 +42,13 @@
 //!   CPU, and with `ZKMINER_LOCALNET_SP1_WORKER` the SP1 one too.
 //! - `mines_the_claimable_jobs`: the replay test with the real risc0 worker on the fibonacci guest:
 //!   real GPU proofs. Runs only with `ZKMINER_LOCALNET_MINE=1`.
+//! - `mines_keccak_stark_jobs`: the RISC Zero Keccak STARK ending end to end, on a fork late enough
+//!   to hold the Facts registry and the two Keccak STARK adapters ([`PQ_FORK_BLOCK`]), which it
+//!   registers as the Registry's owner: a FULL (unbound: the 1-query chunk withheld) and a
+//!   NONE-for-us (bound) job on each of `risczero.keccak-stark.v1` (the fibonacci guest) and
+//!   `risczero.groth16+keccak-stark.v1` (the minimal-proof guest), proven by the real CUDA worker and
+//!   re-proven by the CPU unit (`zkminer-prove-risc0-cpu`, `ZKMINER_LOCALNET_PQ_UNIT`), each session
+//!   uploaded to Facts and each job fulfilled. Runs only with `ZKMINER_LOCALNET_MINE=1`.
 //! - `serves_witness_jobs` (Linux): witness-construction jobs end to end with `[witness] enabled`,
 //!   the real broker, builder runner and CPU risc0 worker under the rootless sandbox, a builder
 //!   published on the fork as `hemi-code`: one job simulated, pinned, claimed, proven on the CPU,
@@ -138,6 +145,28 @@ use zkminer_contracts::bindings::{
 /// someone registers this test's programs on 743111 (their ids are content-derived): setup clears
 /// such a registration first (see [`register_program`]).
 const FORK_BLOCK: u64 = 7_234_420;
+/// The 743111 block the Keccak STARK test forks at: after the Facts registry (block 7,418,482, with
+/// its first facts by 7,418,504) and both Keccak STARK adapters (deployed by 7,419,420, registered as
+/// Active in blocks 7,419,543 and 7,419,553). At an earlier block with the adapters deployed (as
+/// 7,419,432) the test registers them itself, as the Registry's owner.
+const PQ_FORK_BLOCK: u64 = 7_419_560;
+/// The Keccak STARK adapters on 743111 (CREATE2): `(proofSystemId, adapter)`.
+const PQ_ADAPTERS: [(&str, Address); 2] = [
+    (
+        "risczero.keccak-stark.v1",
+        alloy::primitives::address!("DB7e1B7B49f783c2cF24B9e38839258A0ad29303"),
+    ),
+    (
+        "risczero.groth16+keccak-stark.v1",
+        alloy::primitives::address!("6AB36E3a563745922Ed01a85D982b2370B851930"),
+    ),
+];
+/// The Facts registry the adapters read (`deployment::HEMI_TESTNET_743111.risc0_stark_facts`).
+const PQ_FACTS: Address = alloy::primitives::address!("5bfBF91F510701ac6152673CdCC98328F6f6c430");
+
+/// A fork block a test asks for in place of [`FORK_BLOCK`] (`ZKMINER_LOCALNET_FORK_BLOCK` still
+/// wins): the Keccak STARK test's [`PQ_FORK_BLOCK`].
+static FORK_BLOCK_OVERRIDE: Mutex<Option<u64>> = Mutex::new(None);
 const DEFAULT_FORK_URL: &str = "https://testnet.rpc.hemi.network/rpc";
 const HEMI: u128 = 1_000_000_000_000_000_000;
 /// The fibonacci guest's jobs prove fibonacci(FIB_N), unless `ZKMINER_LOCALNET_FIB_N` says otherwise
@@ -442,6 +471,9 @@ struct Program {
     input: Vec<u8>,
     /// The journal a proof of `input` commits.
     journal: Vec<u8>,
+    /// Another `(input, journal)` the [`Case::NoneForUs`] job proves instead, so its statement (and
+    /// a Keccak STARK fact's claim) differs from the other cases': `None` keeps `input`.
+    alt: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 impl Program {
@@ -456,6 +488,34 @@ impl Program {
             elf,
             input: fib_n().to_le_bytes().to_vec(),
             journal: fib(fib_n()).to_le_bytes().to_vec(),
+            alt: None,
+        }
+    }
+
+    /// The memory-merkle guest, exported by the risc0 worker: it reads a `u32` leaf count `n` and
+    /// commits the root of a SHA-256 Merkle tree over `sha256(i.to_le_bytes())`, `i < n` (padded to
+    /// a power of two with the last leaf). Its NONE-for-us job proves `n + 1` leaves ([`Program::alt`]).
+    fn memory_merkle(worker: &Path, dir: &Path, n: u32) -> Self {
+        let (elf, id) = export_guest_named(worker, dir, "memory-merkle");
+        Program {
+            name: "memory-merkle (zkminer localnet)",
+            id,
+            proof_system: risc_zero_groth16_v1_id(),
+            elf,
+            input: n.to_le_bytes().to_vec(),
+            journal: memory_merkle_root(n).to_vec(),
+            alt: Some((
+                (n + 1).to_le_bytes().to_vec(),
+                memory_merkle_root(n + 1).to_vec(),
+            )),
+        }
+    }
+
+    /// The input and journal of `case`'s job.
+    fn statement(&self, case: Case) -> (&[u8], &[u8]) {
+        match (&self.alt, case) {
+            (Some((input, journal)), Case::NoneForUs) => (input, journal),
+            _ => (&self.input, &self.journal),
         }
     }
 
@@ -469,6 +529,7 @@ impl Program {
             elf: b"zkminer localnet: the mock worker replays this program's receipt".to_vec(),
             input: b"zkminer localnet".to_vec(),
             journal: FIXTURE_JOURNAL.to_vec(),
+            alt: None,
         }
     }
 
@@ -483,6 +544,7 @@ impl Program {
             elf,
             input: fib_n().to_le_bytes().to_vec(),
             journal: fib(fib_n()).to_le_bytes().to_vec(),
+            alt: None,
         }
     }
 
@@ -493,6 +555,35 @@ impl Program {
         j[0] ^= 0x01;
         j
     }
+}
+
+/// The memory-merkle guest's journal for `n` leaves (its `build_merkle_tree`).
+fn memory_merkle_root(n: u32) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let leaves: Vec<[u8; 32]> = (0..n)
+        .map(|i| Sha256::digest(i.to_le_bytes()).into())
+        .collect();
+    match leaves.len() {
+        0 => return [0u8; 32],
+        1 => return leaves[0],
+        _ => {}
+    }
+    let mut layer = leaves.clone();
+    while layer.len() < leaves.len().next_power_of_two() {
+        layer.push(*leaves.last().unwrap());
+    }
+    while layer.len() > 1 {
+        layer = layer
+            .chunks(2)
+            .map(|p| {
+                let mut h = Sha256::new();
+                h.update(p[0]);
+                h.update(p[1]);
+                h.finalize().into()
+            })
+            .collect();
+    }
+    layer[0]
 }
 
 /// `fmt_hemi`'s format: whole HEMI and two decimals.
@@ -648,15 +739,17 @@ fn start_anvil(dir: &Path) -> Anvil {
             b.parse::<u64>()
                 .expect("ZKMINER_LOCALNET_FORK_BLOCK is a block number"),
         ),
-        Err(_) => Some(FORK_BLOCK),
+        Err(_) => Some(
+            FORK_BLOCK_OVERRIDE
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or(FORK_BLOCK),
+        ),
     };
     let log = std::fs::File::create(dir.join("anvil.log")).expect("create anvil.log");
     let mut cmd = Command::new(std::env::var("ANVIL").unwrap_or_else(|_| "anvil".into()));
     cmd.args(["--fork-url", &fork_url])
         .args(["--chain-id", &DEPLOYMENT.chain_id.to_string()])
-        // Known, so anvil need not ask the upstream RPC for it before it can start (it failed to,
-        // on a flaky RPC, and exited).
-        .args(["--fork-chain-id", &DEPLOYMENT.chain_id.to_string()])
         .args(["--host", "127.0.0.1", "--port", &port.to_string()])
         .args(["--block-time", "1"])
         // Every setup transaction is sent from an address anvil signs for.
@@ -676,6 +769,10 @@ fn start_anvil(dir: &Path) -> Anvil {
         .stderr(log);
     if let Some(b) = fork_block {
         cmd.args(["--fork-block-number", &b.to_string()]);
+        // Known, so anvil need not ask the upstream RPC for it before it can start (it failed to,
+        // on a flaky RPC, and exited). anvil accepts it only beside a fork block: at `latest` it
+        // refuses to start ("required arguments were not provided: --fork-block-number").
+        cmd.args(["--fork-chain-id", &DEPLOYMENT.chain_id.to_string()]);
     }
     die_with_parent(&mut cmd);
     let child = cmd
@@ -747,10 +844,15 @@ fn mock_worker() -> PathBuf {
 
 /// The fibonacci guest and its image id (the jobs' `programId`), from the worker that runs it.
 fn export_guest(worker: &Path, dir: &Path) -> (Vec<u8>, B256) {
+    export_guest_named(worker, dir, "fibonacci")
+}
+
+/// [`export_guest`] for the worker's guest `name`.
+fn export_guest_named(worker: &Path, dir: &Path, name: &str) -> (Vec<u8>, B256) {
     std::fs::create_dir_all(dir).expect("create the export directory");
-    let path = dir.join("fibonacci.bin");
+    let path = dir.join(format!("{name}.bin"));
     let out = Command::new(worker)
-        .args(["--export-guest", "fibonacci"])
+        .args(["--export-guest", name])
         .arg(&path)
         .output()
         .expect("run the risc0 worker");
@@ -869,6 +971,19 @@ impl World {
         clock: Clock,
         copies: Vec<usize>,
     ) -> Self {
+        Self::with_programs_opts(dir, programs, cases, clock, copies, false).await
+    }
+
+    /// [`World::with_programs`]; with `keccak_stark`, the two Keccak STARK adapters are registered
+    /// (as the Registry's owner) before any program or job, which their ids need.
+    async fn with_programs_opts(
+        dir: &Path,
+        programs: Vec<Program>,
+        cases: &[Case],
+        clock: Clock,
+        copies: Vec<usize>,
+        keccak_stark: bool,
+    ) -> Self {
         let mut programs = programs.into_iter();
         let program = programs.next().expect("a world has a program");
         let extra: Vec<Program> = programs.collect();
@@ -923,6 +1038,9 @@ impl World {
             .raw_request("evm_setTime".into(), (unix_now() - lag,))
             .await
             .expect("evm_setTime");
+        if keccak_stark {
+            register_keccak_stark_adapters(&provider).await;
+        }
         let from_block = provider.get_block_number().await.unwrap() + 1;
 
         let (elf_url, elf_hits) = serve_file(program.elf.clone());
@@ -1430,6 +1548,44 @@ impl World {
     }
 }
 
+/// Register the two Keccak STARK adapters on the fork as the Registry's owner (anvil impersonates
+/// it), with the parameters 743111's owner will use: fee 0, minStake 100 HEMI, collateral ratio
+/// 15000, no cycle attestation. Each must already be deployed at the fork block.
+async fn register_keccak_stark_adapters(provider: &DynProvider) {
+    alloy::sol! {
+        #[sol(rpc)]
+        interface IRegistryAdmin {
+            function registerAdapter(bytes32 proofSystemId, address adapter, uint16 feeRateBps, uint128 minStake, uint96 defaultCollateralRatio, uint8 cycleAttestationMode) external;
+        }
+    }
+    let owner = funded_owner(provider, DEPLOYMENT.registry).await;
+    let registry =
+        zkminer_contracts::bindings::IHemiProveRegistry::new(DEPLOYMENT.registry, provider);
+    let admin = IRegistryAdmin::new(DEPLOYMENT.registry, provider);
+    for (label, adapter) in PQ_ADAPTERS {
+        assert!(
+            !provider.get_code_at(adapter).await.unwrap().is_empty(),
+            "no {label} adapter at {adapter} at the fork block (fork at {PQ_FORK_BLOCK} or later)"
+        );
+        let id = keccak256(label);
+        let entry = registry.getAdapter(id).call().await.expect("getAdapter");
+        if entry.status == 0 {
+            mined!(
+                admin
+                    .registerAdapter(id, adapter, 0, 100 * HEMI, U96::from(15_000u64), 0)
+                    .from(owner),
+                format!("registerAdapter({label})")
+            );
+        }
+        let entry = registry.getAdapter(id).call().await.expect("getAdapter");
+        assert_eq!(
+            (entry.adapter, entry.status),
+            (adapter, 1),
+            "{label} registered and Active"
+        );
+    }
+}
+
 async fn set_balance(provider: &DynProvider, a: Address, wei: u128) {
     let _: serde_json::Value = provider
         .raw_request("anvil_setBalance".into(), (a, U256::from(wei)))
@@ -1643,7 +1799,7 @@ fn descriptor(case: Case, program: &Program, prover: Address, copy: usize) -> Jo
         callbackContract: Address::ZERO,
         assignedProver: assigned,
         tag: keccak256(format!("zkminer localnet {case:?} {} {copy}", program.name)),
-        inputData: program.input.clone().into(),
+        inputData: program.statement(case).0.to_vec().into(),
         callbackExtraData: Bytes::new(),
         extraVerifierData: Bytes::new(),
         expectedJournalHash: expected,
@@ -3148,6 +3304,277 @@ async fn mines_the_claimable_jobs() {
     }
     let config = world.write_config(&dir.0, &worker, discover);
     mine_and_check(&mut world, &dir, &config, Vec::new(), timeout).await;
+    dir.finish();
+}
+
+/// The CPU unit of the Keccak STARK stage: `ZKMINER_LOCALNET_PQ_UNIT`, else the release build.
+fn pq_unit_worker() -> PathBuf {
+    let path = std::env::var("ZKMINER_LOCALNET_PQ_UNIT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| workspace_root().join("target/release/zkminer-prove-risc0-cpu"));
+    assert!(
+        path.is_file(),
+        "no CPU unit at {}: build it (cargo build --release -p zkminer-prove-risc0 --features cpu \
+         --bin zkminer-prove-risc0-cpu) or set ZKMINER_LOCALNET_PQ_UNIT",
+        path.display()
+    );
+    path
+}
+
+/// The claim digest a Keccak STARK fact is written for: `ReceiptClaim::ok(imageId, sha256(journal))`.
+fn keccak_claim(image_id: B256, journal: &[u8]) -> B256 {
+    use risc0_zkvm::sha::Digestible;
+    let claim = risc0_zkvm::ReceiptClaim::ok(
+        risc0_zkvm::sha::Digest::from_bytes(image_id.0),
+        journal.to_vec(),
+    );
+    B256::from_slice(claim.digest().as_bytes())
+}
+
+alloy::sol! {
+    #[sol(rpc)]
+    interface IFactsView {
+        function verifiedAt(bytes32 claimDigest) external view returns (uint256);
+    }
+}
+
+/// The RISC Zero Keccak STARK ending, end to end on a fork of 743111 with a real GPU proof: see the
+/// module docs. Each job must be fulfilled by us after its session's fact exists; the miner's log
+/// carries each job's `PQ-TIMING` line and one `PQ-TX` line per session transaction (written to
+/// `pq-evidence.txt` in the run directory): an unbound job's are `openSession`, two chunks and the
+/// withheld final chunk, mined in that order, a bound job's `openSession` and two chunks; every
+/// session transaction comes from the uploader key, not the prover.
+#[tokio::test]
+#[ignore = "needs the CUDA risc0 worker, the CPU unit, a GPU and anvil"]
+async fn mines_keccak_stark_jobs() {
+    if !env_flag("ZKMINER_LOCALNET_MINE") {
+        eprintln!(
+            "localnet: SKIPPED the Keccak STARK mining test (it did not run); set \
+             ZKMINER_LOCALNET_MINE=1 to run it"
+        );
+        return;
+    }
+    let timeout = Duration::from_secs(
+        std::env::var("ZKMINER_LOCALNET_MINE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1_800),
+    );
+    *FORK_BLOCK_OVERRIDE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(PQ_FORK_BLOCK);
+    let dir = RunDir::new("pq");
+    let worker = risc0_worker();
+    let unit = pq_unit_worker();
+    let mut single = Program::fibonacci(&worker, &dir.0);
+    single.name = "fibonacci, Keccak STARK (zkminer localnet)";
+    single.proof_system = zkminer_chain::auction::risc_zero_keccak_stark_v1_id();
+    single.alt = Some((
+        (fib_n() + 1).to_le_bytes().to_vec(),
+        fib(fib_n() + 1).to_le_bytes().to_vec(),
+    ));
+    let mut hybrid = Program::memory_merkle(&worker, &dir.0, 5);
+    hybrid.name = "memory-merkle, Groth16 + Keccak STARK (zkminer localnet)";
+    hybrid.proof_system = zkminer_chain::auction::risc_zero_hybrid_v1_id();
+    // Per program: FULL (unbound: the final chunk withheld), NONE-for-us on another input (bound:
+    // 9 + 8, nothing withheld), and FIELDS on FULL's statement, whose claim is FULL's: one of those
+    // two uploads the session and the other finds the fact and sends none.
+    let cases = [Case::Full, Case::NoneForUs, Case::Fields];
+    let mut world = World::with_programs_opts(
+        &dir.0,
+        vec![single, hybrid],
+        &cases,
+        Clock::Wall,
+        vec![1],
+        true,
+    )
+    .await;
+    let config = world.write_config(&dir.0, &worker, true);
+    // The CPU unit beside the GPU worker, where the miner looks for it.
+    let link = dir.0.join("provers").join(unit.file_name().unwrap());
+    let _ = std::fs::remove_file(&link);
+    link_or_copy(&unit, &link);
+    let uploader = zkminer_chain::pq_session::derive_uploader(&world.prover, 0)
+        .unwrap()
+        .address();
+
+    let nonce_before = world.prover_nonce().await;
+    let started = Instant::now();
+    let mut miner = start_mining(&world, &dir, &config, Vec::new(), false);
+    world.submit_after_start(&mut miner).await;
+    let (fulfilled, exited_early) = wait_fulfilled(&world, &mut miner, timeout).await;
+    let wall = started.elapsed();
+    tokio::time::sleep(SETTLE).await;
+    let stopped = miner.stop(DRAIN_GRACE);
+    let lines = miner.lines();
+
+    let mut failures = Vec::new();
+    if exited_early {
+        failures.push("the miner exited before every job was fulfilled".to_string());
+    }
+    failures.extend(stop_failure(stopped, DRAIN_GRACE));
+    let router = IHemiProveAux::new(DEPLOYMENT.router, &world.provider);
+    let facts = IFactsView::new(PQ_FACTS, &world.provider);
+    let mut evidence = Vec::new();
+    let mut sessions_per_claim: std::collections::BTreeMap<B256, Vec<(String, usize)>> =
+        Default::default();
+    for job in &world.jobs {
+        let program = world.program_of(job);
+        let label = zkminer_chain::auction::ProofSystem::from_id(program.proof_system)
+            .unwrap()
+            .label();
+        let what = format!("{label} {:?} {}", job.case, short_id(job.id));
+        if !fulfilled.contains(&job.id) {
+            failures.push(format!("{what}: not fulfilled"));
+            continue;
+        }
+        let (status, prover) = world.job_state(job.id).await;
+        if status != 2 || prover != world.prover.address() {
+            failures.push(format!("{what}: status {status}, prover {prover}"));
+        }
+        let vr = router
+            .getVerifiedResult(job.id)
+            .call()
+            .await
+            .expect("getVerifiedResult");
+        if !vr.exists || vr.proofSystemId != program.proof_system || vr.programId != program.id {
+            failures.push(format!(
+                "{what}: getVerifiedResult exists {} proofSystemId {} programId {}",
+                vr.exists, vr.proofSystemId, vr.programId
+            ));
+        }
+        let claim = keccak_claim(program.id, program.statement(job.case).1);
+        let fact = facts.verifiedAt(claim).call().await.expect("verifiedAt");
+        if fact.is_zero() {
+            failures.push(format!("{what}: no fact for claim {claim}"));
+        }
+        let short = short_id(job.id);
+        let txs: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("PQ-TX ") && l.contains(&short))
+            .collect();
+        let timing: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("PQ-TIMING ") && l.contains(&short))
+            .collect();
+        evidence.push(format!(
+            "{what}: getVerifiedResult fulfilledAt {} trust {}, fact for claim {claim} at block {fact}",
+            vr.fulfilledAt, vr.trust
+        ));
+        evidence.extend(timing.iter().map(|l| strip_ansi(l)));
+        evidence.extend(txs.iter().map(|l| strip_ansi(l)));
+        let bound = job.case == Case::NoneForUs;
+        let want = if bound { 3 } else { 4 };
+        // FULL and FIELDS share a claim: whichever reaches the uploader first sends the session,
+        // the other finds the fact and sends nothing (checked per claim below).
+        if (txs.len() != want && !(job.case != Case::NoneForUs && txs.is_empty()))
+            || timing.len() != 1
+        {
+            failures.push(format!(
+                "{what}: {} session transaction(s) and {} timing line(s) logged, want {want} (or \
+                 none, for a claim another job uploaded) and 1",
+                txs.len(),
+                timing.len()
+            ));
+        }
+        sessions_per_claim
+            .entry(claim)
+            .or_default()
+            .push((what.clone(), txs.len()));
+        if !bound && !txs.is_empty() && !txs.last().is_some_and(|l| l.contains("final chunk")) {
+            failures.push(format!("{what}: the withheld chunk was not sent last"));
+        }
+        // Every session transaction is the uploader's, in increasing blocks.
+        let mut last_block = 0u64;
+        for l in &txs {
+            let hash: Option<B256> = l
+                .split_whitespace()
+                .find(|w| w.starts_with("0x") && w.len() == 66)
+                .and_then(|h| h.parse().ok());
+            let Some(hash) = hash else {
+                failures.push(format!("{what}: no hash in {l}"));
+                continue;
+            };
+            let tx = world
+                .provider
+                .get_transaction_by_hash(hash)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{what}: no transaction {hash}"));
+            let receipt = world
+                .provider
+                .get_transaction_receipt(hash)
+                .await
+                .unwrap()
+                .unwrap();
+            use alloy::consensus::Transaction as _;
+            let from = tx.inner.signer();
+            let block = receipt.block_number.unwrap_or_default();
+            if from != uploader || tx.to() != Some(PQ_FACTS) || !receipt.status() {
+                failures.push(format!(
+                    "{what}: {hash} from {from} to {:?} status {}",
+                    tx.to(),
+                    receipt.status()
+                ));
+            }
+            if block < last_block {
+                failures.push(format!(
+                    "{what}: {hash} mined before the transaction sent before it"
+                ));
+            }
+            last_block = block;
+        }
+        // The fulfil follows the fact.
+        if let Some((_, logged)) = world
+            .logs::<IHemiProveFulfill::JobFulfilled>()
+            .await
+            .into_iter()
+            .find(|(j, _)| *j == job.id)
+        {
+            let fulfil_block = logged.block;
+            if let Ok(Some(r)) = world.provider.get_transaction_receipt(logged.tx).await {
+                evidence.push(format!(
+                    "{what}: fulfil {} in block {fulfil_block}, {} gas",
+                    logged.tx, r.gas_used
+                ));
+            }
+            if U256::from(fulfil_block) < fact {
+                failures.push(format!(
+                    "{what}: fulfilled in block {fulfil_block}, before its fact"
+                ));
+            }
+        }
+    }
+    // Exactly one session per claim.
+    for (claim, jobs) in &sessions_per_claim {
+        let uploaded = jobs.iter().filter(|(_, n)| *n > 0).count();
+        if uploaded != 1 {
+            failures.push(format!(
+                "claim {claim}: {uploaded} sessions uploaded for {jobs:?}"
+            ));
+        }
+        evidence.push(format!(
+            "claim {claim}: session transactions per job {jobs:?}"
+        ));
+    }
+    let nonce_after = world.prover_nonce().await;
+    evidence.push(format!(
+        "prover nonce {nonce_before} -> {nonce_after} (claims, fulfils and the uploader's top-ups); \
+         uploader {uploader}; {} job(s) fulfilled in {:.0}s",
+        fulfilled.len(),
+        wall.as_secs_f64()
+    ));
+    let st = world.stake().await;
+    if st.lockedCollateral != 0 {
+        failures.push(format!("{} HEMI still locked", hemi(st.lockedCollateral)));
+    }
+    std::fs::write(dir.0.join("pq-evidence.txt"), evidence.join("\n") + "\n").unwrap();
+    for l in &evidence {
+        eprintln!("PQ-EVIDENCE {l}");
+    }
+    report(&world, &dir, &miner, &failures).await;
+    drop(miner);
+    drop(world);
     dir.finish();
 }
 
@@ -5211,6 +5638,7 @@ async fn proxy_slots_witness_job(gpu: bool) {
         elf,
         input: Vec::new(),
         journal: Vec::new(),
+        alt: None,
     };
     let world = World::new(&dir.0, program, &[], Clock::Wall).await;
 

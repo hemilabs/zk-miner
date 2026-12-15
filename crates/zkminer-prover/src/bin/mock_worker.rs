@@ -270,6 +270,7 @@ fn main() {
                 program_id: _,
                 witness,
                 measured: _,
+                output: _,
             } => {
                 if std::env::var_os("MOCK_SERVER_OOM").is_some() {
                     if limit_own_cgroup_memory(256 * 1024 * 1024).is_err() {
@@ -359,6 +360,7 @@ fn main() {
                     seal: seal.clone(),
                     duration_secs: 0.01,
                     cycles: 1000 + u64::from(po2.unwrap_or(0)),
+                    succinct: None,
                 };
                 write_message(&mut stdout, &resp).unwrap();
             }
@@ -511,6 +513,19 @@ fn main() {
                         program_id: alloy_primitives::keccak256(&elf).0,
                         duration_secs: 0.01,
                     }
+                };
+                write_message(&mut stdout, &resp).unwrap();
+            }
+
+            // The mock is not a Keccak STARK CPU unit.
+            WorkerCommand::PqParams { request_id }
+            | WorkerCommand::Rewrap { request_id, .. }
+            | WorkerCommand::Grind { request_id, .. }
+            | WorkerCommand::GrindNonce { request_id, .. } => {
+                let resp = WorkerResponse::Error {
+                    request_id,
+                    kind: zkminer_prover_protocol::types::ErrorKind::InvalidInput,
+                    message: "mock: no Keccak STARK stage".to_string(),
                 };
                 write_message(&mut stdout, &resp).unwrap();
             }

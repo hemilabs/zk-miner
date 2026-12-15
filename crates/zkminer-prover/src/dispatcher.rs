@@ -4621,6 +4621,9 @@ pub struct WorkerPool {
     /// per backend (SP1 only today); its watchdog SIGKILL can never reach a proving worker's warm
     /// `sp1-gpu-server`, which is the whole point. See `SP1_MEASURE_ONLY_ENV`.
     measure_workers: HashMap<String, Vec<WorkerEntry>>,
+    /// The Keccak STARK stage's CPU unit (`pq_unit`): `zkminer-prove-risc0-cpu`, found at
+    /// discovery, started on first use.
+    pq_unit: crate::pq_unit::PqUnit,
     explicit_binaries: HashMap<String, PathBuf>,
     search_dirs: Vec<PathBuf>,
     /// Per-suite benchmark timeout. None = no timeout. The watchdog SIGKILLs
@@ -5699,6 +5702,36 @@ fn measured_run() -> Option<zkminer_prover_protocol::MeasuredRun> {
     MEASURED_RUN.with(|m| m.borrow().clone())
 }
 
+thread_local! {
+    /// What the risc0 job being dispatched on this thread must end in (`OutputKindScope`).
+    static OUTPUT_KIND: std::cell::Cell<zkminer_prover_protocol::OutputKind> =
+        const { std::cell::Cell::new(zkminer_prover_protocol::OutputKind::Groth16) };
+}
+
+/// While it lives, the risc0 job being dispatched on this thread (a `prove_min_vram` call) ends in
+/// `output` (protocol 20, `WorkerCommand::Prove::output`): a Keccak STARK output returns its
+/// succinct receipt in `ProofOutput::succinct`. After it drops, proofs end in Groth16 again. The
+/// other backends ignore it.
+pub struct OutputKindScope(());
+
+impl OutputKindScope {
+    pub fn enter(output: zkminer_prover_protocol::OutputKind) -> Self {
+        OUTPUT_KIND.with(|o| o.set(output));
+        Self(())
+    }
+}
+
+impl Drop for OutputKindScope {
+    fn drop(&mut self) {
+        OUTPUT_KIND.with(|o| o.set(zkminer_prover_protocol::OutputKind::Groth16));
+    }
+}
+
+/// What an `OutputKindScope` set on this thread.
+fn output_kind() -> zkminer_prover_protocol::OutputKind {
+    OUTPUT_KIND.with(|o| o.get())
+}
+
 /// A job waiting for host memory (`WorkerPool::memory_waiters`).
 #[derive(Debug, Clone)]
 struct MemoryWaiter {
@@ -6057,6 +6090,7 @@ impl WorkerPool {
             sp1_groth16_helper: AtomicBool::new(false),
             workers: HashMap::new(),
             measure_workers: HashMap::new(),
+            pq_unit: crate::pq_unit::PqUnit::default(),
             explicit_binaries,
             search_dirs,
             benchmark_timeout,
@@ -7188,6 +7222,9 @@ impl WorkerPool {
             crate::discovery::survey_workers(&self.explicit_binaries, &self.search_dirs, &|text| {
                 self.report_progress(text.to_string())
             });
+        // The Keccak STARK stage's CPU unit: only its binary now; it starts on first use.
+        self.pq_unit
+            .set_path(crate::discovery::pq_unit_binary(&self.search_dirs));
         self.survey_gpus = survey.gpus;
         self.survey_searched = survey.searched;
         let mut discovered = survey.workers;
@@ -10102,6 +10139,156 @@ impl WorkerPool {
     /// is CPU work in the default executor, so it must not block or contend with the proofs it
     /// exists to schedule. `timeout` bounds it — an unexpectedly enormous guest must not stall
     /// the brain loop.
+    /// The Keccak STARK stage's CPU unit (`crate::pq_unit`).
+    pub fn pq_unit(&self) -> &crate::pq_unit::PqUnit {
+        &self.pq_unit
+    }
+
+    /// Re-prove a risc0 proof's succinct receipt (`ProofOutput::succinct`) with the Keccak
+    /// identity stage on the CPU unit (protocol 20), its query proof of work searched from
+    /// `pow_start`, holding the unit's host-memory charge (`pq_unit::UNIT_RSS_BYTES`) for it.
+    /// `expected` is the host's `pq_params_digest`; the unit's answer is unverified.
+    pub fn rewrap_keccak(
+        &self,
+        expected: [u8; 32],
+        succinct: &[u8],
+        pow_start: u64,
+        timeout: Duration,
+    ) -> anyhow::Result<crate::pq_unit::Rewrapped> {
+        const KEY: &str = "risc0:pq-unit";
+        let started = Instant::now();
+        // The charge: waits (bounded by the timeout) rather than over-commit the host's RAM.
+        let _charge = loop {
+            if let Some(r) = self.reserve_host_memory(crate::pq_unit::UNIT_RSS_BYTES, KEY) {
+                break r;
+            }
+            if started.elapsed() + Duration::from_secs(2) >= timeout {
+                return Err(anyhow::Error::new(
+                    zkminer_prover_protocol::types::HostMemoryShortage {
+                        kind: zkminer_prover_protocol::types::HostMemoryKind::Ram,
+                        attempted: false,
+                        slot_key: KEY.to_string(),
+                        needed: crate::pq_unit::UNIT_RSS_BYTES,
+                        reserved: self.reserved_host_memory(),
+                        available: crate::memory::mem_available_bytes().unwrap_or(0),
+                    },
+                ));
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        };
+        let relay =
+            |state: [u8; 32], bits: u32, start: u64| self.grind_on_idle_card(state, bits, start);
+        self.pq_unit.rewrap(
+            expected,
+            succinct,
+            pow_start,
+            timeout.saturating_sub(started.elapsed()),
+            &relay,
+        )
+    }
+
+    /// The Keccak STARK stage's query proof of work on a card (risc0-full §3.4, App. B.5,
+    /// simplified): the first idle CUDA, ROCm or Intel risc0 worker (its slot free, its worker
+    /// live, not demoted) searches it with its kernel (`Grind`), bounded by the worker's
+    /// 2^36-nonce limit and a 90 s watchdog. A worker without a kernel (an older build, or one
+    /// outside Linux) refuses and is not asked again. `None` when every card is busy or none answers: the unit then grinds on its CPU. A
+    /// card that fails is skipped for the rest of the miner's run. `ZKMINER_PQ_GPU_GRIND=0` turns the
+    /// relay off.
+    fn grind_on_idle_card(&self, state: [u8; 32], bits: u32, start: u64) -> Option<(u64, String)> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        static DEMOTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        if std::env::var("ZKMINER_PQ_GPU_GRIND").as_deref() == Ok("0") {
+            return None;
+        }
+        let mut keys: Vec<&String> = self
+            .workers
+            .keys()
+            .filter(|k| {
+                k.starts_with("risc0:") && matches!(slot_gpu_tag(k), "cuda" | "rocm" | "intel")
+            })
+            .collect();
+        keys.sort();
+        for key in keys {
+            if DEMOTED
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(key)
+            {
+                continue;
+            }
+            let entry = &self.workers[key];
+            let Ok(mut slot) = entry.slot.try_lock() else {
+                continue; // proving: the plan's grind beside a proof is not built
+            };
+            let Some(handle) = slot.handle.as_mut() else {
+                continue;
+            };
+            let request_id = 0x2000_0000_0000_0000 | NEXT.fetch_add(1, Ordering::Relaxed);
+            entry.intentional_kill.store(false, Ordering::Release);
+            if let Err(e) = handle.send(&WorkerCommand::Grind {
+                request_id,
+                state,
+                bits,
+                start,
+                max_nonces: 1 << 36,
+            }) {
+                tracing::warn!("Keccak STARK: {key} could not take the proof of work: {e:#}");
+                Self::mark_slot_failed(&mut slot, entry);
+                continue;
+            }
+            let _watchdog = ProvingWatchdog::new(
+                entry.pid.clone(),
+                entry.pid_starttime.clone(),
+                Duration::from_secs(90),
+                key.clone(),
+                entry.intentional_kill.clone(),
+            );
+            loop {
+                match handle.recv() {
+                    Ok(WorkerResponse::GrindResult {
+                        request_id: id,
+                        nonce,
+                        attempts,
+                        secs,
+                    }) if id == request_id => {
+                        tracing::info!(
+                            "Keccak STARK: {key} searched the {bits}-bit proof of work: {} after \
+                             {attempts} nonces in {secs:.2}s ({:.2} GH/s)",
+                            nonce.map_or("nothing".to_string(), |n| format!("{n:#x}")),
+                            attempts as f64 / secs.max(1e-9) / 1e9
+                        );
+                        return nonce.map(|n| (n, key.clone()));
+                    }
+                    Ok(WorkerResponse::Error {
+                        request_id: id,
+                        message,
+                        ..
+                    }) if id == request_id => {
+                        tracing::warn!(
+                            "Keccak STARK: {key} refused the proof of work ({message}): not asked again"
+                        );
+                        DEMOTED
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(key.clone());
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(e) => {
+                        tracing::warn!("Keccak STARK: {key} died during the proof of work: {e:#}");
+                        DEMOTED
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(key.clone());
+                        Self::mark_slot_failed(&mut slot, entry);
+                        break;
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn execute_cycles(
         &self,
         backend: &str,
@@ -16726,6 +16913,12 @@ impl WorkerPool {
             } else {
                 None
             },
+            // risc0's alone: the other workers ignore it.
+            output: if key.split(':').next() == Some(zkminer_prover_protocol::BACKEND_RISC0) {
+                output_kind()
+            } else {
+                zkminer_prover_protocol::OutputKind::Groth16
+            },
         }) {
             // Send failed (broken pipe = worker died before receiving the command).
             Self::mark_slot_failed(&mut slot, entry);
@@ -17038,6 +17231,7 @@ impl WorkerPool {
                 seal,
                 duration_secs,
                 cycles,
+                succinct,
                 ..
             } => {
                 tracing::info!(
@@ -17078,6 +17272,7 @@ impl WorkerPool {
                     // a zero duration teaches nothing (`observed_rate`).
                     duration: Duration::try_from_secs_f64(duration_secs).unwrap_or_default(),
                     cycles,
+                    succinct,
                 }))
             }
             // A witness proof's execution that did not reproduce its bundle. The worker and its slot
@@ -18062,6 +18257,8 @@ impl WorkerPool {
     /// Phase 3: SIGKILL survivors after a brief wait.
     /// Phase 4: Lock Mutexes and clean up handles.
     pub fn shutdown_all(&self) {
+        // The Keccak STARK CPU unit: idle unless a Rewrap holds it, which its own watchdog bounds.
+        self.pq_unit.stop();
         // Phase 1: Gracefully shut down idle workers (those whose Mutex is free). Include the
         // dedicated measure worker(s) in every phase so they are not leaked as orphans on exit.
         for (key, entry) in self

@@ -6,6 +6,11 @@ mod commands;
 mod journal;
 mod logging;
 
+// risc0's test hooks (verifier trace, fault injection, the verifier model's ablation knobs) must
+// be off in every zk-miner build.
+const _: () = assert!(!risc0_zkvm::TEST_HOOKS, "a risc0 test hook is enabled");
+const _: () = assert!(!risc0_evm_model::TEST_HOOKS, "a risc0-evm-model test hook is enabled");
+
 /// Forwards each WARN/ERROR event whose message starts with `PAGE` to the dashboard's log (see
 /// `commands::run::note_page`).
 struct PageToDashboard;

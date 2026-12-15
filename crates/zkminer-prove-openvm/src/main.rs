@@ -171,6 +171,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                 program_id: _,  // for risc0 this is the image id; OpenVM has no such binding
                 witness: _,     // witness jobs are risc0-only; every Prove is refused below
                 measured: _,
+                output: _, // risc0's alone
             } => {
                 if let Err(refused) = guest_may_run(request_id) {
                     write_message(&mut stdout, &refused)?;
@@ -235,6 +236,19 @@ fn run_worker_loop(ipc_stdout: impl io::Write) -> Result<()> {
                     request_id,
                     kind: ErrorKind::Internal,
                     message: "program id derivation not supported by the openvm backend".to_string(),
+                };
+                write_message(&mut stdout, &resp)?;
+            }
+
+            // The RISC Zero Keccak STARK stage's CPU unit commands (protocol 20): not OpenVM's.
+            WorkerCommand::PqParams { request_id }
+            | WorkerCommand::Rewrap { request_id, .. }
+            | WorkerCommand::Grind { request_id, .. }
+            | WorkerCommand::GrindNonce { request_id, .. } => {
+                let resp = WorkerResponse::Error {
+                    request_id,
+                    kind: ErrorKind::InvalidInput,
+                    message: "an OpenVM worker does not run the RISC Zero Keccak stage".to_string(),
                 };
                 write_message(&mut stdout, &resp)?;
             }

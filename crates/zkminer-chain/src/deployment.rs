@@ -114,6 +114,16 @@ pub mod pins {
     /// v6.1.0 PLONK seal (964 B).
     pub const SP1_V6_1_0_PLONK_VERIFIER_HASH: B256 =
         b256!("5a093a2fcb46394f5cadfe55c44d4d572fad9cec7aeb38026b0278322ef07fac");
+    /// The single-leg Keccak STARK id's `proofBytes` (`RiscZeroKeccakStarkAdapter.SELECTOR`): plan
+    /// risc0-full §4.3's `bytes4(sha256(abi.encode("hemiprove.risc0.keccak-stark.v1", CONTROL_ID,
+    /// INNER_CONTROL_ROOT, 17, 16, 17, 32, 8, 8, 16, 16, 8)))`, recomputed in this module's tests.
+    pub const RISC0_KECCAK_STARK_SELECTOR: [u8; 4] = [0x48, 0xed, 0x06, 0x4e];
+    /// The Keccak identity program's control ID (`KECCAK_IDENTITY_CONTROL_ID`).
+    pub const RISC0_KECCAK_IDENTITY_CONTROL_ID: B256 =
+        b256!("d65f139e939d591f009dcb3c6d8a8cf32203d769911eea913f1bb77d67f2ca52");
+    /// risc0 3.1's `ALLOWED_CONTROL_ROOT`, the inner root Facts inserts into every statement.
+    pub const RISC0_V3_1_CONTROL_ROOT: B256 =
+        b256!("e6feef13db7aed4a731c7b0852de1f5c89b137726073f625d05333184d3a551d");
 }
 
 /// Why a risc0 3.0 seal prefix is refused: the deployment verifies risc0 3.1 receipts only.
@@ -200,6 +210,17 @@ pub mod risc0_preflight {
 const ERC1967_IMPL_SLOT: B256 =
     b256!("360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc");
 
+/// What a verified Keccak STARK id routes to (`ChainClient::verify_keccak_stark`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeccakStarkRoute {
+    pub adapter: Address,
+    /// The Facts registry the adapter reads, where sessions go.
+    pub facts: Address,
+    /// The single-leg id's `proofBytes` (the adapter's 4-byte `SELECTOR`); `None` for the hybrid,
+    /// whose `proofBytes` is the 260-byte Groth16 seal.
+    pub selector: Option<[u8; 4]>,
+}
+
 /// A known deployment: the addresses an operator's config must name on that chain.
 #[derive(Debug, Clone, Copy)]
 pub struct KnownDeployment {
@@ -215,6 +236,12 @@ pub struct KnownDeployment {
     pub scan_from_block: u64,
     /// Raw runtime keccak of the stake token (no repo pin exists for the testnet token).
     pub token_codehash: B256,
+    /// The RISC Zero Keccak STARK Facts registry the Keccak STARK adapters must read, and its raw
+    /// runtime keccak (immutables filled), where one is deployed.
+    pub risc0_stark_facts: Option<(Address, B256)>,
+    /// The raw runtime keccaks (immutables filled) of this deployment's Keccak STARK adapters:
+    /// `(risczero.keccak-stark.v1, risczero.groth16+keccak-stark.v1)`.
+    pub risc0_stark_adapters: Option<(B256, B256)>,
 }
 
 /// Hemi testnet, deployed 2026-11-16 from hemiprove-contracts 3bc441d (8e1808b) with the risc0 3.1
@@ -232,7 +259,25 @@ pub const HEMI_TESTNET_743111: KnownDeployment = KnownDeployment {
     // The deployment record's `fromBlock`; the router was created in block 7226099.
     scan_from_block: 7_226_094,
     token_codehash: b256!("536084d8a9d1773c86d8dd25aef9e619741e48e072dbbfdc30cad81bc2521aba"),
+    // Deployed 2026-12-13 at block 7,418,482 by CREATE2 (the prototype verifier; not
+    // wired into HemiProve until the Keccak STARK adapters are registered).
+    risc0_stark_facts: Some((
+        address!("5bfBF91F510701ac6152673CdCC98328F6f6c430"),
+        RISC0_STARK_FACTS_743111_CODEHASH,
+    )),
+    // hemiprove-contracts branch max/keccak-stark-adapters, deployed by CREATE2
+    // before block 7,419,420: RiscZeroKeccakStarkAdapter at 0xDB7e…9303 (3,269 B) and
+    // RiscZeroGroth16KeccakStarkAdapter at 0x6AB3…1930 (3,407 B), each over the Facts above (the
+    // hybrid also over the v3.1 Groth16 verifier 0x9b85…F852).
+    risc0_stark_adapters: Some((
+        b256!("cd07aa8b957522f49391c9a4eecf74f841042bd3a975ce68d36426e35d2586e7"),
+        b256!("d5cee0bf14d552da8bd3e7668d7f97b1b6c80f192abc877b6375aa34657df32c"),
+    )),
 };
+
+/// Raw runtime keccak of 743111's Facts registry (`RiscZeroStarkFacts` at 0x5bfB…c430).
+pub const RISC0_STARK_FACTS_743111_CODEHASH: B256 =
+    b256!("f7af8daa90267f612f2c813e3eb0c83c9eb4cc971f21b330371309b3b72d523a");
 
 /// Contracts of abandoned 743111 stacks: `(what, address)`. A config naming any of them is refused
 /// with [`abandoned_stack_refusal`], even under `ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT=1` (they are dead,
@@ -607,6 +652,12 @@ impl ChainClient {
             ProofSystem::Sp1Groth16 | ProofSystem::Sp1Plonk => {
                 return self.verify_sp1(ps, entry.adapter, seal_prefix).await;
             }
+            ProofSystem::Risc0KeccakStark | ProofSystem::Risc0Hybrid => {
+                return self
+                    .verify_keccak_stark(ps, entry.adapter, seal_prefix)
+                    .await
+                    .map(|route| route.adapter);
+            }
             ProofSystem::OpenVmHalo2 => {
                 bail!("{}: no pinned verifier — zkminer does not serve it yet", ps.label())
             }
@@ -698,6 +749,141 @@ impl ChainClient {
                 None => Err(anyhow::Error::new(e).context("Registry.verifyProof preflight")),
             },
         }
+    }
+
+    /// `verify_proof_system` for the two Keccak STARK ids (plan risc0-full §7.1, simplified): the
+    /// adapter reads the Facts registry this deployment pins (when it pins one: an unknown
+    /// deployment's adapter is taken at its word, as its other contracts are), whose runtime is the
+    /// pinned one; the single-leg adapter takes exactly the pinned 4-byte selector and names Facts as
+    /// its native verifier; the hybrid wraps the audited risc0-ethereum v3.1 Groth16 verifier whose
+    /// `SELECTOR()` is `groth16_prefix`. The hybrid never reads `risczero.groth16.v1`'s status.
+    /// The adapters' runtimes are pinned per deployment (raw keccak, immutables filled), so a
+    /// re-pointed adapter is refused.
+    pub async fn verify_keccak_stark(
+        &self,
+        ps: ProofSystem,
+        adapter: Address,
+        groth16_prefix: [u8; 4],
+    ) -> Result<KeccakStarkRoute> {
+        use crate::pq_session::IKeccakStarkAdapter;
+        let a = IKeccakStarkAdapter::new(adapter, &*self.provider);
+        let known = known_deployment(self.chain_id);
+        if let Some((single, hybrid)) = known.and_then(|d| d.risc0_stark_adapters) {
+            if !code_pins_skipped() {
+                let want = if ps == ProofSystem::Risc0Hybrid { hybrid } else { single };
+                let code = self.provider.get_code_at(adapter).await.context("adapter code")?;
+                if keccak256(&code) != want {
+                    return Err(ProofSystemRefused(format!(
+                        "{} adapter {adapter} is not this deployment's pinned adapter runtime",
+                        ps.label()
+                    ))
+                    .into());
+                }
+            }
+        }
+        let facts = a.facts().call().await.context("adapter.facts()")?;
+        let pinned = known.and_then(|d| d.risc0_stark_facts);
+        if let Some((want, codehash)) = pinned {
+            if facts != want {
+                return Err(ProofSystemRefused(format!(
+                    "{} adapter {adapter} reads Facts {facts}, not this deployment's {want}",
+                    ps.label()
+                ))
+                .into());
+            }
+            if !code_pins_skipped() {
+                let code = self
+                    .provider
+                    .get_code_at(facts)
+                    .await
+                    .context("Facts code")?;
+                if keccak256(&code) != codehash {
+                    return Err(ProofSystemRefused(format!(
+                        "{} Facts {facts} is not the pinned RiscZeroStarkFacts runtime",
+                        ps.label()
+                    ))
+                    .into());
+                }
+            }
+        } else if self
+            .provider
+            .get_code_at(facts)
+            .await
+            .context("Facts code")?
+            .is_empty()
+        {
+            return Err(ProofSystemRefused(format!(
+                "{} adapter {adapter} reads Facts {facts}, which has no code",
+                ps.label()
+            ))
+            .into());
+        }
+        let native = a
+            .nativeVerifier()
+            .call()
+            .await
+            .context("adapter.nativeVerifier()")?;
+        let selector = match ps {
+            ProofSystem::Risc0KeccakStark => {
+                let sel = a.SELECTOR().call().await.context("adapter.SELECTOR()")?;
+                if sel.0 != pins::RISC0_KECCAK_STARK_SELECTOR {
+                    return Err(ProofSystemRefused(format!(
+                        "{} adapter SELECTOR() is 0x{} but the Keccak stage's parameters give                          0x{}",
+                        ps.label(),
+                        alloy::hex::encode(sel),
+                        alloy::hex::encode(pins::RISC0_KECCAK_STARK_SELECTOR)
+                    ))
+                    .into());
+                }
+                if native != facts {
+                    return Err(ProofSystemRefused(format!(
+                        "{} adapter's nativeVerifier() {native} is not its Facts {facts}",
+                        ps.label()
+                    ))
+                    .into());
+                }
+                Some(sel.0)
+            }
+            ProofSystem::Risc0Hybrid => {
+                if !code_pins_skipped() {
+                    let pin = risc0_verifier_pin(groth16_prefix)
+                        .map_err(|why| ProofSystemRefused(format!("{}: {why}", ps.label())))?;
+                    let vcode = self
+                        .provider
+                        .get_code_at(native)
+                        .await
+                        .context("verifier code")?;
+                    if keccak256(&vcode) != pin {
+                        return Err(ProofSystemRefused(format!(
+                            "{} Groth16 verifier {native} is not the audited risc0-ethereum v3.1                              verifier",
+                            ps.label()
+                        ))
+                        .into());
+                    }
+                }
+                let sel = IRiscZeroSelectable::new(native, &*self.provider)
+                    .SELECTOR()
+                    .call()
+                    .await
+                    .context("verifier SELECTOR()")?;
+                if sel.0 != groth16_prefix {
+                    return Err(ProofSystemRefused(format!(
+                        "{} Groth16 verifier SELECTOR() is 0x{} but zkminer's seals are prefixed                          0x{}",
+                        ps.label(),
+                        alloy::hex::encode(sel),
+                        alloy::hex::encode(groth16_prefix)
+                    ))
+                    .into());
+                }
+                None
+            }
+            _ => bail!("{} is not a Keccak STARK id", ps.label()),
+        };
+        Ok(KeccakStarkRoute {
+            adapter,
+            facts,
+            selector,
+        })
     }
 
     /// `verify_proof_system` for `sp1.groth16.v1` and `sp1.plonk.v1`: the adapter is that wrapper's
@@ -796,7 +982,10 @@ fn sp1_pins(ps: ProofSystem) -> Option<Sp1Pins> {
             verifier: pins::SP1_V6_1_0_PLONK_VERIFIER,
             verifier_hash: pins::SP1_V6_1_0_PLONK_VERIFIER_HASH,
         }),
-        ProofSystem::Risc0Groth16 | ProofSystem::OpenVmHalo2 => None,
+        ProofSystem::Risc0Groth16
+        | ProofSystem::OpenVmHalo2
+        | ProofSystem::Risc0KeccakStark
+        | ProofSystem::Risc0Hybrid => None,
     }
 }
 
@@ -812,6 +1001,29 @@ fn adapter_matches(code: &[u8], size: usize, offsets: &[usize], pin: B256, nativ
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The single-leg Keccak STARK selector is plan §4.3's formula over the stage's parameters.
+    #[test]
+    fn the_keccak_stark_selector_is_the_plans_formula() {
+        use alloy::primitives::U256;
+        use alloy::sol_types::SolValue;
+        let u = |v: u64| U256::from(v);
+        let encoded = (
+            "hemiprove.risc0.keccak-stark.v1".to_string(),
+            pins::RISC0_KECCAK_IDENTITY_CONTROL_ID,
+            pins::RISC0_V3_1_CONTROL_ROOT,
+            // po2, inverse rate, queries, query PoW bits, PoW bits at sites A and B, FRI arities.
+            (u(17), u(16), u(17), u(32), u(8), u(8), u(16), u(16), u(8)),
+        )
+            .abi_encode_params();
+        // `abi.encode(string, bytes32, bytes32, uint256 x 9)`: the nested tuple is static, so its
+        // words sit inline, as the flat argument list's would.
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(&encoded);
+        assert_eq!(digest[..4], pins::RISC0_KECCAK_STARK_SELECTOR);
+        let known = known_deployment(743111).unwrap();
+        assert!(known.risc0_stark_facts.is_some());
+    }
 
     #[test]
     fn the_adapters_immutables_must_all_be_its_verifier() {

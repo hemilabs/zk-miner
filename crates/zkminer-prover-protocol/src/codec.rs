@@ -335,8 +335,8 @@ mod tests {
     /// max/usability's 17 (`Benchmark.po2`, `ProveStage`) are two different wires from 18.
     #[test]
     fn a_worker_of_either_v13_is_refused() {
-        assert_eq!(PROTOCOL_VERSION, 19);
-        for version in [13, 14, 15, 16, 17, 18] {
+        assert_eq!(PROTOCOL_VERSION, 20);
+        for version in [13, 14, 15, 16, 17, 18, 19] {
             let hello = bincode::serialize(&WorkerResponse::HelloAck {
                 protocol_version: version,
                 backend: "risc0".to_string(),
@@ -609,6 +609,7 @@ mod tests {
                 program_id: Some([3u8; 32]),
                 witness: w.clone(),
                 measured: None,
+                output: Default::default(),
             };
             let mut buf = Vec::new();
             write_message(&mut buf, &cmd).unwrap();
@@ -664,6 +665,7 @@ mod tests {
             program_id: None,
             witness: None,
             measured: None,
+            output: Default::default(),
         })
         .unwrap();
         assert_eq!(
@@ -673,8 +675,9 @@ mod tests {
         );
         assert_eq!(
             &v14[v13.len()..],
-            &[0u8, 0u8],
-            "and `witness: None` is one trailing byte (and v19's `measured: None` one more)"
+            &[0u8, 0u8, 0, 0, 0, 0],
+            "and `witness: None` is one trailing byte (and v19's `measured: None` one more, and \
+             v20's `output: Groth16` a four-byte variant index)"
         );
         assert!(
             bincode::deserialize::<WorkerCommand>(&v13).is_err(),
@@ -705,6 +708,7 @@ mod tests {
                 program_id: Some([5u8; 32]),
                 witness: None,
                 measured: m.clone(),
+                output: Default::default(),
             };
             let mut buf = Vec::new();
             write_message(&mut buf, &cmd).unwrap();
@@ -754,6 +758,7 @@ mod tests {
             program_id: None,
             witness: None,
             measured: None,
+            output: Default::default(),
         })
         .unwrap();
         assert_eq!(
@@ -763,14 +768,222 @@ mod tests {
         );
         assert_eq!(
             &v19[v18.len()..],
-            &[0u8],
-            "and `measured: None` is one trailing byte"
+            &[0u8, 0, 0, 0, 0],
+            "and `measured: None` is one trailing byte (then v20's `output: Groth16`)"
         );
         assert!(
             bincode::deserialize::<WorkerCommand>(&v18).is_err(),
             "a v18 Prove must not decode as v19"
         );
         const _: () = assert!(PROTOCOL_VERSION >= 19);
+    }
+
+    /// v20 appended `output` to `Prove` and `succinct` to `ProofResult`, and the CPU unit's
+    /// `PqParams`/`Rewrap` commands and their answers after every earlier variant: each round-trips,
+    /// every earlier field and variant keeps its place, and a v19 frame no longer decodes.
+    #[test]
+    fn keccak_stark_fields_and_messages_append_last() {
+        use crate::types::OutputKind;
+        for output in [
+            OutputKind::Groth16,
+            OutputKind::KeccakStark,
+            OutputKind::Hybrid,
+        ] {
+            let cmd = WorkerCommand::Prove {
+                request_id: 9,
+                elf: vec![1],
+                input_data: vec![2],
+                po2: Some(20),
+                program_id: Some([4u8; 32]),
+                witness: None,
+                measured: None,
+                output,
+            };
+            let mut buf = Vec::new();
+            write_message(&mut buf, &cmd).unwrap();
+            match read_message::<_, WorkerCommand>(&mut Cursor::new(buf)).unwrap() {
+                WorkerCommand::Prove { output: got, .. } => assert_eq!(got, output),
+                other => panic!("wrong variant: {other:?}"),
+            }
+        }
+        #[derive(serde::Serialize)]
+        enum V19Command {
+            _Hello,
+            _Capabilities,
+            _Benchmark,
+            Prove {
+                request_id: u64,
+                elf: Vec<u8>,
+                input_data: Vec<u8>,
+                po2: Option<u8>,
+                program_id: Option<[u8; 32]>,
+                witness: Option<crate::types::WitnessProve>,
+                measured: Option<crate::types::MeasuredRun>,
+            },
+        }
+        let v19 = bincode::serialize(&V19Command::Prove {
+            request_id: 9,
+            elf: vec![1],
+            input_data: vec![2],
+            po2: None,
+            program_id: None,
+            witness: None,
+            measured: None,
+        })
+        .unwrap();
+        let v20 = bincode::serialize(&WorkerCommand::Prove {
+            request_id: 9,
+            elf: vec![1],
+            input_data: vec![2],
+            po2: None,
+            program_id: None,
+            witness: None,
+            measured: None,
+            output: OutputKind::Hybrid,
+        })
+        .unwrap();
+        assert_eq!(
+            &v20[..v19.len()],
+            &v19[..],
+            "every earlier field keeps its place"
+        );
+        assert_eq!(
+            &v20[v19.len()..],
+            &2u32.to_le_bytes(),
+            "`output` is appended last"
+        );
+        assert!(
+            bincode::deserialize::<WorkerCommand>(&v19).is_err(),
+            "a v19 Prove must not decode as v20"
+        );
+
+        // `ProofResult.succinct` round-trips, appended last.
+        let resp = WorkerResponse::ProofResult {
+            request_id: 3,
+            journal: vec![7],
+            seal: vec![],
+            duration_secs: 1.5,
+            cycles: 1 << 20,
+            succinct: Some(vec![1, 2, 3]),
+        };
+        let mut buf = Vec::new();
+        write_message(&mut buf, &resp).unwrap();
+        match read_message::<_, WorkerResponse>(&mut Cursor::new(buf)).unwrap() {
+            WorkerResponse::ProofResult { succinct, seal, .. } => {
+                assert_eq!(succinct, Some(vec![1, 2, 3]));
+                assert!(seal.is_empty());
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+
+        // The new commands follow `ProgramId` (index 9) and the new answers `ProveStage` (14).
+        let index = |b: &[u8]| u32::from_le_bytes(b[4..8].try_into().unwrap());
+        for (cmd, want) in [
+            (WorkerCommand::PqParams { request_id: 1 }, 10u32),
+            (
+                WorkerCommand::Rewrap {
+                    request_id: 2,
+                    succinct: vec![9; 5],
+                    pow_start: 1 << 32,
+                },
+                11,
+            ),
+        ] {
+            let mut buf = Vec::new();
+            write_message(&mut buf, &cmd).unwrap();
+            assert_eq!(index(&buf), want, "{cmd:?}");
+            let back: WorkerCommand = read_message(&mut Cursor::new(buf)).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{cmd:?}"));
+        }
+        for (resp, want) in [
+            (
+                WorkerResponse::PqParamsResult {
+                    request_id: 1,
+                    pq_params: [5; 32],
+                },
+                15u32,
+            ),
+            (
+                WorkerResponse::RewrapResult {
+                    request_id: 2,
+                    stark_receipt: vec![1; 9],
+                    stage_secs: 50.0,
+                    grind_secs: 45.0,
+                    grind_on_gpu: true,
+                },
+                16,
+            ),
+        ] {
+            let mut buf = Vec::new();
+            write_message(&mut buf, &resp).unwrap();
+            assert_eq!(index(&buf), want, "{resp:?}");
+            let back: WorkerResponse = read_message(&mut Cursor::new(buf)).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{resp:?}"));
+        }
+        // The grind messages follow them.
+        for (cmd, want) in [
+            (
+                WorkerCommand::Grind {
+                    request_id: 3,
+                    state: [7; 32],
+                    bits: 32,
+                    start: 5 << 32,
+                    max_nonces: 1 << 36,
+                },
+                12u32,
+            ),
+            (
+                WorkerCommand::GrindNonce {
+                    request_id: 2,
+                    nonce: Some(99),
+                },
+                13,
+            ),
+        ] {
+            let mut buf = Vec::new();
+            write_message(&mut buf, &cmd).unwrap();
+            assert_eq!(index(&buf), want, "{cmd:?}");
+            let back: WorkerCommand = read_message(&mut Cursor::new(buf)).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{cmd:?}"));
+        }
+        for (resp, want) in [
+            (
+                WorkerResponse::GrindResult {
+                    request_id: 3,
+                    nonce: None,
+                    attempts: 1 << 36,
+                    secs: 20.0,
+                },
+                17u32,
+            ),
+            (
+                WorkerResponse::GrindNeeded {
+                    request_id: 2,
+                    state: [8; 32],
+                    bits: 32,
+                    start: 0,
+                },
+                18,
+            ),
+        ] {
+            let mut buf = Vec::new();
+            write_message(&mut buf, &resp).unwrap();
+            assert_eq!(index(&buf), want, "{resp:?}");
+            let back: WorkerResponse = read_message(&mut Cursor::new(buf)).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{resp:?}"));
+        }
+        const _: () = assert!(PROTOCOL_VERSION >= 20);
+    }
+
+    /// The `PqParamsResult` digest commits to every part and to their boundaries.
+    #[test]
+    fn pq_params_digest_binds_every_part() {
+        use crate::types::pq_params_digest;
+        let a = pq_params_digest(&[b"ab", b"c"]);
+        assert_eq!(a, pq_params_digest(&[b"ab", b"c"]));
+        assert_ne!(a, pq_params_digest(&[b"a", b"bc"]), "boundaries are bound");
+        assert_ne!(a, pq_params_digest(&[b"ab", b"d"]));
+        assert_ne!(a, pq_params_digest(&[b"ab"]));
     }
 
     /// v14's `JournalDiverged` is appended after `SetupProgress`, and `InputMismatch` after

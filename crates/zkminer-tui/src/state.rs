@@ -825,6 +825,9 @@ pub fn proof_system_name(system: zkminer_chain::auction::ProofSystem) -> &'stati
         ProofSystem::Sp1Groth16 => "sp1:Groth16",
         ProofSystem::Sp1Plonk => "sp1:PLONK",
         ProofSystem::OpenVmHalo2 => "openvm:Halo2",
+        // No longer than "risc0:Groth16", so the column keeps its width.
+        ProofSystem::Risc0KeccakStark => "risc0:Keccak",
+        ProofSystem::Risc0Hybrid => "risc0:Hybrid",
     }
 }
 

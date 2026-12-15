@@ -9,6 +9,8 @@ use std::time::Instant;
 mod confinement;
 mod groth16_component;
 mod groth16_wrap;
+mod grind;
+mod pq;
 mod segments;
 mod witness;
 #[cfg(feature = "metal")]
@@ -44,6 +46,10 @@ mod hip;
 mod ze;
 
 const WORKER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+// risc0's test hooks (verifier trace, fault injection) must be off in every zk-miner build. The
+// constant covers risc0-zkvm, risc0-zkp and risc0-circuit-recursion.
+const _: () = assert!(!risc0_zkvm::TEST_HOOKS, "a risc0 test hook is enabled");
 
 /// Duplicate `fd` with close-on-exec set.
 ///
@@ -325,7 +331,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(i) = args.iter().position(|a| a == "--export-guest") {
         let (Some(name), Some(path)) = (args.get(i + 1), args.get(i + 2)) else {
-            eprintln!("usage: --export-guest fibonacci|memory-merkle|sys-rand-echo|segment-size-steer <path>");
+            eprintln!("usage: --export-guest fibonacci|memory-merkle|sys-rand-echo|segment-size-steer|minimal-proof <path>");
             std::process::exit(2);
         };
         let elf = match name.as_str() {
@@ -334,9 +340,13 @@ fn main() {
             "memory-merkle" => MEMORY_MERKLE_ELF,
             "sys-rand-echo" => SYS_RAND_ECHO_ELF,
             "segment-size-steer" => SEGMENT_SIZE_STEER_ELF,
+            // A second program for the Keccak STARK localnet test (one program per proof system):
+            // it reads nothing and commits one byte, 0x42.
+            "minimal-proof" => MINIMAL_PROOF_ELF,
             other => {
                 eprintln!(
-                    "unknown guest {other:?} (known: fibonacci, memory-merkle, sys-rand-echo, segment-size-steer)"
+                    "unknown guest {other:?} (known: fibonacci, memory-merkle, sys-rand-echo, \
+                     segment-size-steer, minimal-proof)"
                 );
                 std::process::exit(2);
             }
@@ -513,7 +523,9 @@ fn guest_may_run(request_id: u64) -> std::result::Result<(), WorkerResponse> {
 }
 
 fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
-    let mut stdin = BufReader::new(io::stdin().lock());
+    // Shared, so the CPU unit's proof-of-work wait can read the host's `GrindNonce` from inside a
+    // `Rewrap` (`pq::HostGrinder`), while this loop waits for the `Rewrap` to end.
+    let input: pq::Input = std::sync::Arc::new(std::sync::Mutex::new(BufReader::new(io::stdin())));
     // Shared, so a proof's progress hook can report from inside the proof (see `report_stage`).
     let shared: IpcOut =
         std::sync::Arc::new(std::sync::Mutex::new(Box::new(BufWriter::new(ipc_stdout))));
@@ -521,7 +533,8 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
     let mut stdout = SharedOut(shared);
 
     loop {
-        let cmd: WorkerCommand = match read_message(&mut stdin) {
+        let next = read_message(&mut *input.lock().unwrap_or_else(|p| p.into_inner()));
+        let cmd: WorkerCommand = match next {
             Ok(cmd) => cmd,
             Err(zkminer_prover_protocol::FrameError::UnexpectedEof) => {
                 tracing::info!("Host closed stdin, shutting down");
@@ -618,9 +631,23 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 program_id,
                 witness: Some(witness),
                 measured: _,
+                output,
             } => {
                 if let Err(refused) = guest_may_run(request_id) {
                     write_message(&mut stdout, &refused)?;
+                    continue;
+                }
+                // Witness jobs are served on `risczero.groth16.v1` only (the Keccak STARK ids are
+                // inline jobs here).
+                if output != zkminer_prover_protocol::OutputKind::Groth16 {
+                    let resp = WorkerResponse::Error {
+                        request_id,
+                        kind: ErrorKind::InvalidInput,
+                        message: format!(
+                            "a witness proof ends in a Groth16 seal only, not {output:?}"
+                        ),
+                    };
+                    write_message(&mut stdout, &resp)?;
                     continue;
                 }
                 tracing::info!(
@@ -653,6 +680,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                         seal,
                         duration_secs,
                         cycles,
+                        succinct: None,
                     },
                     Ok(Ok(witness::WitnessOutcome::Diverged(d))) => {
                         tracing::warn!(
@@ -699,6 +727,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 program_id,
                 witness: None,
                 measured: _,
+                output,
             } => {
                 if let Err(refused) = guest_may_run(request_id) {
                     write_message(&mut stdout, &refused)?;
@@ -736,11 +765,17 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                     if let Some(refusal) = gpu_refusal() {
                         anyhow::bail!("this worker cannot prove here: {refusal}");
                     }
-                    run_proof(&elf, &input_data, po2, program_id)
+                    run_proof(&elf, &input_data, po2, program_id, output)
                 }));
                 *PROVING.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 match outcome {
-                    Ok(Ok((journal, seal, duration_secs, cycles))) => {
+                    Ok(Ok(JobProof {
+                        journal,
+                        seal,
+                        duration_secs,
+                        cycles,
+                        succinct,
+                    })) => {
                         #[cfg(feature = "testing")]
                         test_leak::after_proof();
                         let resp = WorkerResponse::ProofResult {
@@ -749,6 +784,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                             seal,
                             duration_secs,
                             cycles,
+                            succinct,
                         };
                         write_message(&mut stdout, &resp)?;
                     }
@@ -848,6 +884,128 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                         write_message(&mut stdout, &resp)?;
                     }
                 }
+            }
+
+            // The CPU unit's parameters (protocol 20): the host refuses a unit that answers
+            // another value than its own risc0 gives.
+            WorkerCommand::PqParams { request_id } => {
+                let resp = if pq::can_rewrap() {
+                    WorkerResponse::PqParamsResult {
+                        request_id,
+                        pq_params: pq::pq_params(),
+                    }
+                } else {
+                    WorkerResponse::Error {
+                        request_id,
+                        kind: ErrorKind::InvalidInput,
+                        message: "a GPU worker does not run the Keccak stage".to_string(),
+                    }
+                };
+                write_message(&mut stdout, &resp)?;
+            }
+
+            // The Keccak identity stage on the CPU (protocol 20): the unit confines first, as for
+            // any command that works on a requester's proof, and runs under the same resident-set
+            // self-guard as a measurement.
+            WorkerCommand::Rewrap {
+                request_id,
+                succinct,
+                pow_start,
+            } => {
+                if let Err(refused) = guest_may_run(request_id) {
+                    write_message(&mut stdout, &refused)?;
+                    continue;
+                }
+                tracing::info!(
+                    "Rewrap request {request_id}: Keccak identity stage of a {} byte succinct \
+                     receipt (query PoW from {pow_start:#x})",
+                    succinct.len()
+                );
+                // The query proof of work goes to the host first (a card may search it), then to
+                // this unit's CPU.
+                let grinder = pq::HostGrinder::new(request_id, input.clone());
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    with_rss_self_guard(execute_max_rss_bytes(), || {
+                        pq::rewrap(&succinct, pow_start, grinder)
+                    })
+                }));
+                let resp = match outcome {
+                    Ok(Ok(done)) => {
+                        tracing::info!(
+                            "Rewrap {request_id}: {:.1}s ({:.1}s grinding), {} byte receipt",
+                            done.stage_secs,
+                            done.grind_secs,
+                            done.stark_receipt.len()
+                        );
+                        WorkerResponse::RewrapResult {
+                            request_id,
+                            stark_receipt: done.stark_receipt,
+                            stage_secs: done.stage_secs,
+                            grind_secs: done.grind_secs,
+                            grind_on_gpu: done.grind_on_gpu,
+                        }
+                    }
+                    Ok(Err(e)) => WorkerResponse::Error {
+                        request_id,
+                        kind: if e.downcast_ref::<pq::BadSuccinct>().is_some() {
+                            ErrorKind::InvalidInput
+                        } else {
+                            ErrorKind::ProofFailed
+                        },
+                        message: format!("{e:#}"),
+                    },
+                    Err(panic) => prove_panic_response(request_id, panic),
+                };
+                write_message(&mut stdout, &resp)?;
+            }
+
+            // The query proof of work on this card (protocol 20): the CUDA worker's kernel, run
+            // only while the card is idle (the host sends it to an idle slot). Confined first, as
+            // for any command that uses the GPU.
+            WorkerCommand::Grind {
+                request_id,
+                state,
+                bits,
+                start,
+                max_nonces,
+            } => {
+                if let Err(refused) = guest_may_run(request_id) {
+                    write_message(&mut stdout, &refused)?;
+                    continue;
+                }
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    grind::grind(&state, bits, start, max_nonces)
+                }));
+                let resp = match outcome {
+                    Ok(Ok(g)) => {
+                        tracing::info!(
+                            "Grind {request_id}: {bits} bits from {start:#x}: {} after {} nonces in \
+                             {:.2}s ({:.2} GH/s)",
+                            g.nonce.map_or("none".to_string(), |n| format!("{n:#x}")),
+                            g.attempts,
+                            g.secs,
+                            g.attempts as f64 / g.secs.max(1e-9) / 1e9
+                        );
+                        WorkerResponse::GrindResult {
+                            request_id,
+                            nonce: g.nonce,
+                            attempts: g.attempts,
+                            secs: g.secs,
+                        }
+                    }
+                    Ok(Err(e)) => WorkerResponse::Error {
+                        request_id,
+                        kind: ErrorKind::Internal,
+                        message: format!("{e:#}"),
+                    },
+                    Err(panic) => prove_panic_response(request_id, panic),
+                };
+                write_message(&mut stdout, &resp)?;
+            }
+
+            // A card's late nonce for a `Rewrap` that has ended: nothing waits for it.
+            WorkerCommand::GrindNonce { request_id, .. } => {
+                tracing::debug!("dropping a GrindNonce for {request_id}: no Rewrap waits for it");
             }
 
             WorkerCommand::Cancel { request_id } => {
@@ -2211,7 +2369,8 @@ impl risc0_zkvm::SessionEvents for SegmentProgress {
 fn prove_reporting_segments(
     env: risc0_zkvm::ExecutorEnv<'_>,
     elf: &[u8],
-) -> Result<risc0_zkvm::ProveInfo> {
+    output: zkminer_prover_protocol::OutputKind,
+) -> Result<(risc0_zkvm::ProveInfo, Option<risc0_zkvm::Receipt>)> {
     // A start, also on a retry inside this worker (`run_proof`): the host starts its progress over.
     send_to_host(|request_id| WorkerResponse::Progress {
         request_id,
@@ -2224,8 +2383,28 @@ fn prove_reporting_segments(
     let total = u32::try_from(session.segments.len()).unwrap_or(u32::MAX);
     report_stage(zkminer_prover_protocol::ProveStage::Prove, 0, total);
     session.add_hook(SegmentProgress { total });
-    // In-process, or to a succinct receipt the Groth16 helper wraps (`groth16_wrap`).
-    groth16_wrap::prove_session(&session)
+    if !output.wants_succinct() {
+        // In-process, or to a succinct receipt the Groth16 helper wraps (`groth16_wrap`).
+        return Ok((groth16_wrap::prove_session(&session)?, None));
+    }
+    // The Keccak STARK stage re-proves the succinct receipt on the CPU unit; a hybrid also wraps
+    // that same receipt to Groth16 here, while this proof's GPU state is still up.
+    let mut info = groth16_wrap::prove_session_succinct(&session)?;
+    let succinct = info.receipt.clone();
+    if output.wants_groth16() {
+        info.receipt = groth16_wrap::compress(&local_prover(), &succinct)?;
+    }
+    Ok((info, Some(succinct)))
+}
+
+/// A job proof's answer: its journal, its Groth16 seal (empty for a Keccak STARK output), its time
+/// and cycles, and, when the output wants it, the bincode succinct receipt it went through.
+struct JobProof {
+    journal: Vec<u8>,
+    seal: Vec<u8>,
+    duration_secs: f64,
+    cycles: u64,
+    succinct: Option<Vec<u8>>,
 }
 
 fn run_proof(
@@ -2233,7 +2412,8 @@ fn run_proof(
     input_data: &[u8],
     po2: Option<u8>,
     program_id: Option<[u8; 32]>,
-) -> Result<(Vec<u8>, Vec<u8>, f64, u64)> {
+    output: zkminer_prover_protocol::OutputKind,
+) -> Result<JobProof> {
     // Bind the ELF to the job's programId ONCE, before the retry loop spends any GPU on it.
     let image_id = verify_program_id(elf, program_id)?;
     // A job (bound to a programId) proves at a size the host measured it at, which is always in the
@@ -2253,15 +2433,13 @@ fn run_proof(
     // ZKMINER_METAL_PREWARM_PROVE_JOIN=1.
     #[cfg(feature = "metal")]
     metal_start::before_prove(po2.unwrap_or_else(default_job_po2), elf, input_data, seed);
-    prove_with_retries(|| run_proof_once(elf, input_data, po2, seed, &image_id))
+    prove_with_retries(|| run_proof_once(elf, input_data, po2, seed, &image_id, output))
 }
 
 /// Run `prove_once` (one proof) until it succeeds, re-proving only the nondeterministic
 /// invalid-proof class; shared by the inline proof and the witness proof (which re-proves one
 /// session).
-fn prove_with_retries(
-    mut prove_once: impl FnMut() -> Result<(Vec<u8>, Vec<u8>, f64, u64)>,
-) -> Result<(Vec<u8>, Vec<u8>, f64, u64)> {
+fn prove_with_retries<T>(mut prove_once: impl FnMut() -> Result<T>) -> Result<T> {
     // Retry-on-invalid mitigation for the rare (~1.5%) nondeterministic GPU
     // timing race on RTX 5090 / Blackwell (sm_120) — an intra-kernel race
     // produces an internally-invalid segment STARK, surfaced as
@@ -2364,7 +2542,8 @@ fn run_proof_once(
     po2: Option<u8>,
     seed: [u8; 32],
     image_id: &[u8; 32],
-) -> Result<(Vec<u8>, Vec<u8>, f64, u64)> {
+    output: zkminer_prover_protocol::OutputKind,
+) -> Result<JobProof> {
     // TEST-ONLY: RISC0_TEST_INJECT_INVALID=N makes the first N calls return a
     // synthetic invalid-proof error before proving, to exercise the retry-on-
     // invalid wrapper deterministically (and cheaply, on any guest/GPU).
@@ -2421,7 +2600,7 @@ fn run_proof_once(
         // Releases on unwind too: a prove-path panic (a Metal budget panic mid-STARK) must not skip
         // returning the recursion provers' memory. The normal path releases when this scope ends.
         let _release = ReleaseOnDrop;
-        prove_reporting_segments(env, elf)
+        prove_reporting_segments(env, elf, output)
     };
     #[cfg(feature = "metal")]
     sampler.phase("proof");
@@ -2438,14 +2617,77 @@ fn run_proof_once(
             footprint.summary()
         );
     }
-    let prove_info = proved?;
+    let (prove_info, succinct) = proved?;
     let duration_secs = start.elapsed().as_secs_f64();
 
     // Verify proof locally before returning — catches GPU corruption (e.g., ROCm SHA-256 bug). The
     // image id is the one `run_proof` computed from these ELF bytes before proving (W7-M11: it was
     // computed a second time here, per attempt).
     let image_id = verify_image_id(elf, image_id)?;
-    groth16_proof_output(prove_info, image_id, duration_secs)
+    let Some(succinct) = succinct else {
+        let (journal, seal, duration_secs, cycles) =
+            groth16_proof_output(prove_info, image_id, duration_secs)?;
+        return Ok(JobProof {
+            journal,
+            seal,
+            duration_secs,
+            cycles,
+            succinct: None,
+        });
+    };
+    // The succinct receipt the Keccak stage re-proves is checked as every job receipt is.
+    check_job_receipt(&succinct, image_id)?;
+    let succinct_bytes = pq::succinct_bytes(&succinct)?;
+    if output.wants_groth16() {
+        let (journal, seal, duration_secs, cycles) =
+            groth16_proof_output(prove_info, image_id, duration_secs)?;
+        anyhow::ensure!(
+            journal == succinct.journal.bytes,
+            "the Groth16 and succinct receipts carry different journals"
+        );
+        return Ok(JobProof {
+            journal,
+            seal,
+            duration_secs,
+            cycles,
+            succinct: Some(succinct_bytes),
+        });
+    }
+    tracing::info!(
+        "Proof complete (succinct, for the Keccak stage): {} journal bytes, {} receipt bytes, \
+         {:.1}s, {} cycles",
+        succinct.journal.bytes.len(),
+        succinct_bytes.len(),
+        duration_secs,
+        prove_info.stats.total_cycles,
+    );
+    Ok(JobProof {
+        journal: succinct.journal.bytes.clone(),
+        seal: Vec::new(),
+        duration_secs,
+        cycles: prove_info.stats.total_cycles,
+        succinct: Some(succinct_bytes),
+    })
+}
+
+/// A job receipt's checks, whatever its kind: it halted with exit code 0 (a non-zero exit is a
+/// deterministic fault, never retried as a GPU race) and it verifies against `image_id`.
+fn check_job_receipt(receipt: &risc0_zkvm::Receipt, image_id: risc0_zkvm::Digest) -> Result<()> {
+    if let Ok(claim) = receipt.claim() {
+        if let Ok(rc) = claim.as_value() {
+            if !matches!(rc.exit_code, risc0_zkvm::ExitCode::Halted(0)) {
+                anyhow::bail!(
+                    "guest halted with a non-zero exit code ({:?}) — unprovable program+input, not a \
+                     GPU race",
+                    rc.exit_code
+                );
+            }
+        }
+    }
+    receipt.verify(image_id).context(
+        "Proof verification FAILED — receipt is invalid, GPU may have produced corrupt output",
+    )?;
+    Ok(())
 }
 
 /// The journal, seal, duration and cycles of a Groth16 proof of `image_id`, after checking it as every
@@ -3576,7 +3818,15 @@ mod retry_tests {
         let image = verify_program_id(FIBONACCI_ELF, None).unwrap();
         let po2 = RISC0_JOB_PO2_MIN - 1;
         // Refused before any proving, executing or seeding: no GPU needed.
-        let err = run_proof(FIBONACCI_ELF, &[], Some(po2), Some(image)).unwrap_err();
+        let err = run_proof(
+            FIBONACCI_ELF,
+            &[],
+            Some(po2),
+            Some(image),
+            zkminer_prover_protocol::OutputKind::Groth16,
+        )
+        .err()
+        .unwrap();
         assert!(format!("{err:#}").contains("po2 value"), "{err:#}");
         let err = run_execute(FIBONACCI_ELF, &[], Some(image), Some(po2)).unwrap_err();
         assert!(format!("{err:#}").contains("po2 value"), "{err:#}");

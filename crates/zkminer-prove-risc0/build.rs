@@ -1,3 +1,103 @@
+/// The GPU workers' Keccak query proof-of-work kernel (the Keccak STARK stage, `grind.rs`), over
+/// the kernels in `grind/`, built for the worker's own GPU targets and Linux only (the
+/// kernel's host code is POSIX); a build with it sets `cfg(grind_kernel)`, and a worker without it
+/// refuses `Grind`, so the host grinds on the CPU.
+/// - CUDA: `grind_ffi.cu`, linked statically with the CUDA runtime as risc0's kernels are. nvcc reads
+///   its GPU targets from NVCC_APPEND_FLAGS (the release sets every family there), else builds for
+///   the cards present.
+/// - ROCm: the same file through hipcc, with `grind/hip/cuda_runtime.h` first on the include path,
+///   for `RISC0_HIP_ARCH`'s targets (risc0's own HIP kernels'), rotations as 32-bit funnel shifts
+///   (about 10% faster on RDNA4).
+/// - Intel: `grind_sycl.cpp` (bit-interleaved 32-bit lanes: Arc has no 64-bit integer ALU) as a
+///   shared library, built and linked as risc0's Intel kernels are, for `RISC0_INTEL_SYCL_TARGETS`
+///   (`scripts/stage-intel-worker-libs.sh` stages it with them).
+fn build_grind_kernel() {
+    println!("cargo::rustc-check-cfg=cfg(grind_kernel)");
+    let feature = |f: &str| std::env::var_os(format!("CARGO_FEATURE_{f}")).is_some();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux")
+        || !(feature("CUDA") || feature("ROCM") || feature("INTEL"))
+    {
+        return;
+    }
+    for f in [
+        "grind_ffi.cu",
+        "grind_core.cuh",
+        "grind_sycl.cpp",
+        "hip/cuda_runtime.h",
+        "keccak_ref.h",
+        "keccak_round.inc",
+        "keccak_round32.inc",
+    ] {
+        println!("cargo:rerun-if-changed=grind/{f}");
+    }
+    if feature("CUDA") {
+        println!("cargo:rerun-if-env-changed=NVCC_APPEND_FLAGS");
+        let mut build = cc::Build::new();
+        build
+            .cuda(true)
+            .cudart("static")
+            .flag("-O3")
+            .flag("-std=c++17")
+            .include("grind")
+            .file("grind/grind_ffi.cu");
+        if std::env::var_os("NVCC_APPEND_FLAGS").is_none()
+            && std::env::var_os("NVCC_PREPEND_FLAGS").is_none()
+        {
+            build.flag("-arch=native");
+        }
+        build.compile("zkminer_grind");
+    } else if feature("ROCM") {
+        println!("cargo:rerun-if-env-changed=RISC0_HIP_ARCH");
+        std::env::set_var("HIP_PLATFORM", "amd");
+        cc::Build::new()
+            .compiler(risc0_build_kernel::find_hipcc())
+            .cpp(true)
+            .debug(false)
+            .flag("-x")
+            .flag("hip")
+            .flag("-std=c++17")
+            .flag("-O3")
+            .flag("-DROT_FUNNEL")
+            // The grinder's destructor ignores its cleanup calls' results.
+            .flag("-Wno-unused-value")
+            .flag(format!(
+                "--offload-arch={}",
+                risc0_build_kernel::hip_arches()
+            ))
+            .include("grind/hip")
+            .include("grind")
+            .file("grind/grind_ffi.cu")
+            .flags(risc0_build_kernel::hip_host_flags())
+            .compile("zkminer_grind");
+        risc0_build_kernel::emit_rocm_lib_link();
+    } else {
+        let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+        let grind = std::fs::canonicalize("grind").unwrap();
+        let args: Vec<std::ffi::OsString> = vec![
+            "-fsycl".into(),
+            "-std=c++17".into(),
+            "-O3".into(),
+            risc0_build_kernel::intel_sycl_targets_arg().into(),
+            format!("-I{}", grind.display()).into(),
+        ];
+        let output = risc0_build_kernel::intel_build_library(
+            &risc0_build_kernel::find_icpx(),
+            &args,
+            &[grind.join("grind_sycl.cpp")],
+            &out_dir,
+            "zkminer_grind_sycl",
+        );
+        if !output.status.success() {
+            panic!(
+                "icpx failed for the SYCL proof-of-work kernel:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        risc0_build_kernel::intel_link_library(&out_dir, "zkminer_grind_sycl");
+    }
+    println!("cargo:rustc-cfg=grind_kernel");
+}
+
 fn main() {
     // The Intel worker loads its SYCL kernels from shared libraries the risc0 -sys crates build (and
     // oneAPI's SYCL runtime), none of which is on the system's search path and none of which the build
@@ -38,6 +138,8 @@ fn main() {
         println!("cargo:rustc-link-arg-bin=zkminer-prove-risc0-cpu=/DELAYLOAD:shell32.dll");
         println!("cargo:rustc-link-arg-bin=zkminer-prove-risc0-cpu=delayimp.lib");
     }
+
+    build_grind_kernel();
 
     println!("cargo:rerun-if-env-changed=ZKMINER_RISC0_GUESTS_DIR");
     // Embed guests built elsewhere: rzup, which compiles them, does not run on Windows.
