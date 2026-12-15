@@ -1942,8 +1942,13 @@ fn run_execute(
     use std::time::Instant;
     let po2 = job_segment_po2(po2)?;
     // Bind the ELF to the job's programId before spending any execution on it (the pre-claim
-    // measurement path runs UNCLAIMED, submitter-controlled ELFs).
-    let image_id = verify_program_id(elf, program_id)?;
+    // measurement path runs UNCLAIMED, submitter-controlled ELFs). Under the RSS self-guard, as the
+    // ProgramId arm: the image id maps every loadable word up to each segment's `p_memsz` (the user
+    // ELF's and the kernel ELF's), so a few hundred bytes of crafted ELF ask for tens of GB before
+    // the execute's own guard below would start; nothing else bounds it on Windows or macOS.
+    let image_id = with_rss_self_guard(execute_max_rss_bytes(), || {
+        verify_program_id(elf, program_id)
+    })?;
     let started = Instant::now();
 
     let mut env_builder = job_env_builder(input_data, sys_rand_seed(&image_id, input_data));
