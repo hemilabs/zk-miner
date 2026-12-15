@@ -51,11 +51,12 @@
 //!   uploaded to Facts from one of three uploader keys and each job fulfilled; and two FIELDS jobs
 //!   on each FULL job's statement, one live beside it from the start: one Keccak stage and one
 //!   session serve each claim. Runs only with `ZKMINER_LOCALNET_MINE=1`.
-//! - `resumes_a_keccak_stark_session_after_a_crash`: the same ending for one FULL job, with the
-//!   miner killed (SIGKILL) while its `openSession` is recorded but not mined, that transaction then
-//!   dropped from the node, and the miner started again: it must broadcast the recorded bytes again
-//!   at their nonce, resume the session with the recorded seal and fulfil, with no other
-//!   transaction at any recorded nonce. Runs only with `ZKMINER_LOCALNET_MINE=1`.
+//! - `resumes_a_keccak_stark_session_after_a_crash`: the same ending for a FULL job and a FIELDS job
+//!   of the same claim, with the miner killed (SIGKILL) while the claim's `openSession` is recorded
+//!   but not mined, that transaction then dropped from the node, and the miner started again:
+//!   whichever job leads the claim's stage now, it must broadcast the recorded bytes again at their
+//!   nonce, resume the session with the recorded seal and fulfil both, with no other transaction at
+//!   any recorded nonce. Runs only with `ZKMINER_LOCALNET_MINE=1`.
 //! - `serves_witness_jobs` (Linux): witness-construction jobs end to end with `[witness] enabled`,
 //!   the real broker, builder runner and CPU risc0 worker under the rootless sandbox, a builder
 //!   published on the fork as `hemi-code`: one job simulated, pinned, claimed, proven on the CPU,
@@ -3905,6 +3906,12 @@ async fn resumes_a_keccak_stark_session_after_a_crash() {
         true,
     )
     .await;
+    // A second job of the FULL job's claim (FIELDS on its statement), live beside it: one stage
+    // serves both, and after the restart either may lead it.
+    world
+        .fund_deposits(U256::from(Case::Fields.deposit()))
+        .await;
+    world.submit_job(Case::Fields, 0, 1).await;
     let config = world.write_config(&dir.0, &worker, true);
     keccak_stark_config(&config, 2);
     let link = dir.0.join("provers").join(unit.file_name().unwrap());
@@ -4002,18 +4009,44 @@ async fn resumes_a_keccak_stark_session_after_a_crash() {
     let stopped = miner.stop(DRAIN_GRACE);
     let lines = miner.lines();
     if exited_early {
-        failures.push("the restarted miner exited before the job was fulfilled".to_string());
+        failures.push("the restarted miner exited before the jobs were fulfilled".to_string());
     }
     failures.extend(stop_failure(stopped, DRAIN_GRACE));
+    // Both jobs of the claim, fulfilled by us; which led the stage before and after the restart.
+    let mut leaders = Vec::new();
+    for j in &world.jobs {
+        let short = short_id(j.id);
+        if !fulfilled.contains(&j.id) {
+            failures.push(format!(
+                "{:?} {short} was not fulfilled after the restart",
+                j.case
+            ));
+        }
+        let (status, prover) = world.job_state(j.id).await;
+        if status != 2 || prover != world.prover.address() {
+            failures.push(format!(
+                "{:?} {short}: status {status}, prover {prover}",
+                j.case
+            ));
+        }
+        let before = first_run
+            .iter()
+            .any(|l| l.contains(&format!("{short}: Keccak stage done")));
+        let after = lines
+            .iter()
+            .find(|l| l.contains(&format!("PQ-TIMING {short} ")))
+            .and_then(|l| {
+                l.split_whitespace()
+                    .find_map(|w| w.strip_prefix("stage=").map(str::to_string))
+            })
+            .unwrap_or_default();
+        leaders.push(format!(
+            "{:?} {short}: ran the stage before the crash {before}, after the restart {after}",
+            j.case
+        ));
+    }
     let job = world.jobs.iter().find(|j| j.case == Case::Full).unwrap();
     let program = world.program_of(job);
-    if !fulfilled.contains(&job.id) {
-        failures.push("the job was not fulfilled after the restart".to_string());
-    }
-    let (status, prover) = world.job_state(job.id).await;
-    if status != 2 || prover != world.prover.address() {
-        failures.push(format!("job status {status}, prover {prover}"));
-    }
     let claim = keccak_claim(program.id, program.statement(job.case).1);
     let fact = IFactsView::new(PQ_FACTS, &world.provider)
         .verifiedAt(claim)
@@ -4068,9 +4101,9 @@ async fn resumes_a_keccak_stark_session_after_a_crash() {
     let (bad, checked) = check_uploader_records(&world, &dir, &keys).await;
     failures.extend(bad);
     let nonce_after = world.prover_nonce().await;
-    if nonce_after != nonce_before + 2 {
+    if nonce_after != nonce_before + 4 {
         failures.push(format!(
-            "the prover sent {} transaction(s), want a claim and a fulfil",
+            "the prover sent {} transaction(s), want a claim and a fulfil per job",
             nonce_after - nonce_before
         ));
     }
@@ -4078,9 +4111,14 @@ async fn resumes_a_keccak_stark_session_after_a_crash() {
     if st.lockedCollateral != 0 {
         failures.push(format!("{} HEMI still locked", hemi(st.lockedCollateral)));
     }
+    let other_job = lines
+        .iter()
+        .find(|l| l.contains("session was recorded by job"))
+        .map(|l| strip_ansi(l));
     eprintln!(
         "PQ-EVIDENCE restart: dropped {dropped:?}; {checked} recorded transaction(s) match the \
-         chain; fact at block {fact}; fulfilled {:.0}s after the restart",
+         chain; fact at block {fact}; fulfilled {:.0}s after the restart; {leaders:?}; resumed \
+         another job's recorded session: {other_job:?}",
         wall.as_secs_f64()
     );
     report(&world, &dir, &miner, &failures).await;
