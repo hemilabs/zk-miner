@@ -48,7 +48,13 @@
 //!   NONE-for-us (bound) job on each of `risczero.keccak-stark.v1` (the fibonacci guest) and
 //!   `risczero.groth16+keccak-stark.v1` (the minimal-proof guest), proven by the real CUDA worker and
 //!   re-proven by the CPU unit (`zkminer-prove-risc0-cpu`, `ZKMINER_LOCALNET_PQ_UNIT`), each session
-//!   uploaded to Facts and each job fulfilled. Runs only with `ZKMINER_LOCALNET_MINE=1`.
+//!   uploaded to Facts from one of three uploader keys and each job fulfilled. Runs only with
+//!   `ZKMINER_LOCALNET_MINE=1`.
+//! - `resumes_a_keccak_stark_session_after_a_crash`: the same ending for one FULL job, with the
+//!   miner killed (SIGKILL) while its `openSession` is recorded but not mined, that transaction then
+//!   dropped from the node, and the miner started again: it must broadcast the recorded bytes again
+//!   at their nonce, resume the session with the recorded seal and fulfil, with no other
+//!   transaction at any recorded nonce. Runs only with `ZKMINER_LOCALNET_MINE=1`.
 //! - `serves_witness_jobs` (Linux): witness-construction jobs end to end with `[witness] enabled`,
 //!   the real broker, builder runner and CPU risc0 worker under the rootless sandbox, a builder
 //!   published on the fork as `hemi-code`: one job simulated, pinned, claimed, proven on the CPU,
@@ -2038,6 +2044,12 @@ impl Miner {
         self.lines.lock().unwrap().clone()
     }
 
+    /// End it at once, as a crash does (SIGKILL on Unix): no drain, nothing saved on the way out.
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
     fn exit_status(&mut self) -> Option<ExitStatus> {
         self.child.try_wait().ok().flatten()
     }
@@ -3444,12 +3456,105 @@ alloy::sol! {
     }
 }
 
+/// The Keccak STARK tests' miner settings: `keys` uploader keys, and a fixed DA backlog of 0 (anvil's
+/// receipts carry no `l1GasUsed`, and an unknown reading would plan 2-query chunks).
+fn keccak_stark_config(config: &Path, keys: u32) {
+    let mut c = ZkMinerConfig::load(Some(config)).expect("read the miner config back");
+    c.prover.pq_upload.pq_uploader_keys = keys;
+    c.dev.da_backlog_bytes = Some(0);
+    c.save(Some(config)).expect("write the miner config");
+}
+
+/// The uploader keys a miner derives from `world`'s prover.
+fn uploader_keys(world: &World, n: u32) -> Vec<Address> {
+    (0..n)
+        .map(|i| {
+            zkminer_chain::pq_session::derive_uploader(&world.prover, i)
+                .unwrap()
+                .address()
+        })
+        .collect()
+}
+
+/// Every transaction mined since setup from one of `senders`: `(sender, nonce)` -> `(hash, to,
+/// input)`.
+async fn mined_from(
+    world: &World,
+    senders: &[Address],
+) -> std::collections::HashMap<(Address, u64), (B256, Option<Address>, Bytes)> {
+    use alloy::consensus::Transaction as _;
+    let head = world.provider.get_block_number().await.unwrap();
+    let mut out = std::collections::HashMap::new();
+    for n in world.from_block..=head {
+        let Some(b) = world
+            .provider
+            .get_block_by_number(alloy::eips::BlockNumberOrTag::Number(n))
+            .full()
+            .await
+            .unwrap()
+        else {
+            continue;
+        };
+        for t in b.transactions.txns() {
+            let from = t.inner.signer();
+            if senders.contains(&from) {
+                out.insert(
+                    (from, t.nonce()),
+                    (*t.inner.tx_hash(), t.to(), t.input().clone()),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// The uploader's crash journal against the chain: every recorded session transaction's nonce
+/// holds that transaction's payload (or, for a recorded self-transfer, a self-transfer or the chunk
+/// it displaced), never another one. Returns the failures and how many records were checked.
+async fn check_uploader_records(
+    world: &World,
+    dir: &RunDir,
+    keys: &[Address],
+) -> (Vec<String>, usize) {
+    use alloy::consensus::Transaction as _;
+    use zkminer_chain::pq_session::record::{scan, TxKind};
+    let mined = mined_from(world, keys).await;
+    let records = scan(&dir.0.join(".zkminer").join("pq-seals"));
+    let mut failures = Vec::new();
+    for r in &records {
+        let Some((hash, to, input)) = mined.get(&(r.key, r.nonce)) else {
+            failures.push(format!(
+                "{} recorded at nonce {} of {}: nothing mined there",
+                r.what, r.nonce, r.key
+            ));
+            continue;
+        };
+        let env = r.envelope().expect("a recorded transaction decodes");
+        let same_payload = *to == env.to() && *input == *env.input();
+        let ok = match r.kind {
+            TxKind::Fill => input.is_empty() || *to == Some(PQ_FACTS),
+            _ => same_payload,
+        };
+        if !ok {
+            failures.push(format!(
+                "nonce {} of {}: {hash} mined there is not the recorded {} ({})",
+                r.nonce,
+                r.key,
+                r.what,
+                r.hash()
+            ));
+        }
+    }
+    (failures, records.len())
+}
+
 /// The RISC Zero Keccak STARK ending, end to end on a fork of 743111 with a real GPU proof: see the
 /// module docs. Each job must be fulfilled by us after its session's fact exists; the miner's log
 /// carries each job's `PQ-TIMING` line and one `PQ-TX` line per session transaction (written to
 /// `pq-evidence.txt` in the run directory): an unbound job's are `openSession`, two chunks and the
 /// withheld final chunk, mined in that order, a bound job's `openSession` and two chunks; every
-/// session transaction comes from the uploader key, not the prover.
+/// session transaction comes from one of the three uploader keys (one key per session), not the
+/// prover, and each is the transaction recorded at its nonce.
 #[tokio::test]
 #[ignore = "needs the CUDA risc0 worker, the CPU unit, a GPU and anvil"]
 async fn mines_keccak_stark_jobs() {
@@ -3496,13 +3601,12 @@ async fn mines_keccak_stark_jobs() {
     )
     .await;
     let config = world.write_config(&dir.0, &worker, true);
+    keccak_stark_config(&config, 3);
     // The CPU unit beside the GPU worker, where the miner looks for it.
     let link = dir.0.join("provers").join(unit.file_name().unwrap());
     let _ = std::fs::remove_file(&link);
     link_or_copy(&unit, &link);
-    let uploader = zkminer_chain::pq_session::derive_uploader(&world.prover, 0)
-        .unwrap()
-        .address();
+    let uploaders = uploader_keys(&world, 3);
 
     let nonce_before = world.prover_nonce().await;
     let started = Instant::now();
@@ -3524,6 +3628,7 @@ async fn mines_keccak_stark_jobs() {
     let mut evidence = Vec::new();
     let mut sessions_per_claim: std::collections::BTreeMap<B256, Vec<(String, usize)>> =
         Default::default();
+    let mut keys_used = std::collections::BTreeSet::new();
     for job in &world.jobs {
         let program = world.program_of(job);
         let label = zkminer_chain::auction::ProofSystem::from_id(program.proof_system)
@@ -3590,8 +3695,9 @@ async fn mines_keccak_stark_jobs() {
         if !bound && !txs.is_empty() && !txs.last().is_some_and(|l| l.contains("final chunk")) {
             failures.push(format!("{what}: the withheld chunk was not sent last"));
         }
-        // Every session transaction is the uploader's, in increasing blocks.
+        // Every session transaction is one uploader key's, in increasing blocks.
         let mut last_block = 0u64;
+        let mut session_keys = std::collections::BTreeSet::new();
         for l in &txs {
             let hash: Option<B256> = l
                 .split_whitespace()
@@ -3616,7 +3722,9 @@ async fn mines_keccak_stark_jobs() {
             use alloy::consensus::Transaction as _;
             let from = tx.inner.signer();
             let block = receipt.block_number.unwrap_or_default();
-            if from != uploader || tx.to() != Some(PQ_FACTS) || !receipt.status() {
+            session_keys.insert(from);
+            keys_used.insert(from);
+            if !uploaders.contains(&from) || tx.to() != Some(PQ_FACTS) || !receipt.status() {
                 failures.push(format!(
                     "{what}: {hash} from {from} to {:?} status {}",
                     tx.to(),
@@ -3629,6 +3737,11 @@ async fn mines_keccak_stark_jobs() {
                 ));
             }
             last_block = block;
+        }
+        if session_keys.len() > 1 {
+            failures.push(format!(
+                "{what}: one session from several keys {session_keys:?}"
+            ));
         }
         // The fulfil follows the fact.
         if let Some((_, logged)) = world
@@ -3663,10 +3776,13 @@ async fn mines_keccak_stark_jobs() {
             "claim {claim}: session transactions per job {jobs:?}"
         ));
     }
+    let (bad, checked) = check_uploader_records(&world, &dir, &uploaders).await;
+    failures.extend(bad);
     let nonce_after = world.prover_nonce().await;
     evidence.push(format!(
-        "prover nonce {nonce_before} -> {nonce_after} (claims, fulfils and the uploader's top-ups); \
-         uploader {uploader}; {} job(s) fulfilled in {:.0}s",
+        "prover nonce {nonce_before} -> {nonce_after} (claims, fulfils and the uploaders' top-ups); \
+         uploader keys {uploaders:?}, used {keys_used:?}; {checked} recorded transaction(s) match \
+         the chain; {} job(s) fulfilled in {:.0}s",
         fulfilled.len(),
         wall.as_secs_f64()
     ));
@@ -3678,6 +3794,227 @@ async fn mines_keccak_stark_jobs() {
     for l in &evidence {
         eprintln!("PQ-EVIDENCE {l}");
     }
+    report(&world, &dir, &miner, &failures).await;
+    drop(miner);
+    drop(world);
+    dir.finish();
+}
+
+/// A crash in the middle of a Keccak STARK session, and the restart that finishes it: see the module
+/// docs. The uploader keys are funded beforehand, so nothing of the staked key's waits on the chain
+/// while blocks are held.
+#[tokio::test]
+#[ignore = "needs the CUDA risc0 worker, the CPU unit, a GPU and anvil"]
+async fn resumes_a_keccak_stark_session_after_a_crash() {
+    if !env_flag("ZKMINER_LOCALNET_MINE") {
+        eprintln!(
+            "localnet: SKIPPED the Keccak STARK restart test (it did not run); set \
+             ZKMINER_LOCALNET_MINE=1 to run it"
+        );
+        return;
+    }
+    let timeout = Duration::from_secs(
+        std::env::var("ZKMINER_LOCALNET_MINE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1_800),
+    );
+    *FORK_BLOCK_OVERRIDE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(PQ_FORK_BLOCK);
+    let dir = RunDir::new("pq-restart");
+    let worker = risc0_worker();
+    let unit = pq_unit_worker();
+    let mut single = Program::fibonacci(&worker, &dir.0);
+    single.name = "fibonacci, Keccak STARK restart (zkminer localnet)";
+    single.proof_system = zkminer_chain::auction::risc_zero_keccak_stark_v1_id();
+    let mut world = World::with_programs_opts(
+        &dir.0,
+        vec![single],
+        &[Case::Full],
+        Clock::Wall,
+        vec![1],
+        true,
+    )
+    .await;
+    let config = world.write_config(&dir.0, &worker, true);
+    keccak_stark_config(&config, 2);
+    let link = dir.0.join("provers").join(unit.file_name().unwrap());
+    let _ = std::fs::remove_file(&link);
+    link_or_copy(&unit, &link);
+    let keys = uploader_keys(&world, 2);
+    for k in &keys {
+        // The top-up level: above the floor, so no top-up is sent.
+        set_balance(&world.provider, *k, 10_000_000_000_000_000).await;
+    }
+    let mut failures = Vec::new();
+    let nonce_before = world.prover_nonce().await;
+
+    // First run: hold blocks once the Keccak stage is done, so the session's next transaction (its
+    // openSession, or its first chunk if the opening made a block first) is recorded and broadcast
+    // but not mined, then kill the miner.
+    let mut miner = start_mining(&world, &dir, &config, Vec::new(), false);
+    world.submit_after_start(&mut miner).await;
+    if !wait_for_line(&mut miner, "Keccak stage done", timeout).await {
+        miner.fail("no Keccak stage finished");
+    }
+    let _: serde_json::Value = world
+        .provider
+        .raw_request("evm_setIntervalMining".into(), (0u64,))
+        .await
+        .expect("evm_setIntervalMining");
+    let pooled = Instant::now();
+    loop {
+        let pool: serde_json::Value = world
+            .provider
+            .raw_request("txpool_content".into(), ())
+            .await
+            .expect("txpool_content");
+        let ours = pool["pending"].as_object().is_some_and(|p| {
+            p.keys()
+                .any(|a| a.parse::<Address>().is_ok_and(|a| keys.contains(&a)))
+        });
+        if ours {
+            break;
+        }
+        if pooled.elapsed() > Duration::from_secs(120) {
+            miner.fail("no session transaction reached the node's pool");
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    miner.kill();
+    let first_run = miner.lines();
+    std::fs::write(
+        dir.0.join("zkminer-first-run.log"),
+        first_run.join("\n") + "\n",
+    )
+    .unwrap();
+    // As if the broadcast never reached the node: drop the uploader keys' pooled transactions.
+    let pool: serde_json::Value = world
+        .provider
+        .raw_request("txpool_content".into(), ())
+        .await
+        .expect("txpool_content");
+    let mut dropped = Vec::new();
+    if let Some(pending) = pool["pending"].as_object() {
+        for (from, by_nonce) in pending {
+            let Ok(from) = from.parse::<Address>() else {
+                continue;
+            };
+            if !keys.contains(&from) {
+                continue;
+            }
+            for (nonce, tx) in by_nonce.as_object().into_iter().flatten() {
+                let hash = tx["hash"].as_str().unwrap().to_string();
+                let _: serde_json::Value = world
+                    .provider
+                    .raw_request("anvil_dropTransaction".into(), (hash.clone(),))
+                    .await
+                    .expect("anvil_dropTransaction");
+                dropped.push((from, nonce.clone(), hash));
+            }
+        }
+    }
+    if dropped.is_empty() {
+        failures.push("no uploader transaction was pending at the crash".to_string());
+    }
+    let _: serde_json::Value = world
+        .provider
+        .raw_request("evm_setIntervalMining".into(), (1u64,))
+        .await
+        .expect("evm_setIntervalMining");
+
+    // Second run, same home: it must settle the recorded nonce first and finish the session.
+    let started = Instant::now();
+    let mut miner = start_mining(&world, &dir, &config, Vec::new(), false);
+    let (fulfilled, exited_early) = wait_fulfilled(&world, &mut miner, timeout).await;
+    let wall = started.elapsed();
+    tokio::time::sleep(SETTLE).await;
+    let stopped = miner.stop(DRAIN_GRACE);
+    let lines = miner.lines();
+    if exited_early {
+        failures.push("the restarted miner exited before the job was fulfilled".to_string());
+    }
+    failures.extend(stop_failure(stopped, DRAIN_GRACE));
+    let job = world.jobs.iter().find(|j| j.case == Case::Full).unwrap();
+    let program = world.program_of(job);
+    if !fulfilled.contains(&job.id) {
+        failures.push("the job was not fulfilled after the restart".to_string());
+    }
+    let (status, prover) = world.job_state(job.id).await;
+    if status != 2 || prover != world.prover.address() {
+        failures.push(format!("job status {status}, prover {prover}"));
+    }
+    let claim = keccak_claim(program.id, program.statement(job.case).1);
+    let fact = IFactsView::new(PQ_FACTS, &world.provider)
+        .verifiedAt(claim)
+        .call()
+        .await
+        .expect("verifiedAt");
+    if fact.is_zero() {
+        failures.push(format!("no fact for claim {claim}"));
+    }
+    for needle in [
+        "broadcasting the recorded",
+        "resuming with the Keccak seal recorded before a restart",
+    ] {
+        if !lines.iter().any(|l| l.contains(needle)) {
+            failures.push(format!("the restarted miner never logged `{needle}`"));
+        }
+    }
+    // One session: one opening and three chunks in all, every one of them mined successfully.
+    let mined = mined_from(&world, &keys).await;
+    let open_sel = alloy::primitives::keccak256("openSession(bytes)");
+    let opens = mined
+        .values()
+        .filter(|(_, to, input)| *to == Some(PQ_FACTS) && input.starts_with(&open_sel[..4]))
+        .count();
+    let to_facts = mined
+        .values()
+        .filter(|(_, to, _)| *to == Some(PQ_FACTS))
+        .count();
+    if opens != 1 || to_facts != 4 {
+        failures.push(format!(
+            "{opens} openSession and {to_facts} Facts transactions mined, want 1 and 4"
+        ));
+    }
+    for (hash, _, _) in mined.values() {
+        let r = world.provider.get_transaction_receipt(*hash).await.unwrap();
+        if !r.is_some_and(|r| r.status()) {
+            failures.push(format!("{hash} reverted"));
+        }
+    }
+    // The dropped openSession is what was mined at its nonce.
+    for (from, nonce, hash) in &dropped {
+        let n = u64::from_str_radix(nonce.trim_start_matches("0x"), 16)
+            .or_else(|_| nonce.parse())
+            .unwrap();
+        match mined.get(&(*from, n)) {
+            Some((h, _, _)) if format!("{h:#x}") == hash.to_lowercase() => {}
+            other => failures.push(format!(
+                "nonce {n} of {from}: {other:?} mined, not the recorded {hash}"
+            )),
+        }
+    }
+    let (bad, checked) = check_uploader_records(&world, &dir, &keys).await;
+    failures.extend(bad);
+    let nonce_after = world.prover_nonce().await;
+    if nonce_after != nonce_before + 2 {
+        failures.push(format!(
+            "the prover sent {} transaction(s), want a claim and a fulfil",
+            nonce_after - nonce_before
+        ));
+    }
+    let st = world.stake().await;
+    if st.lockedCollateral != 0 {
+        failures.push(format!("{} HEMI still locked", hemi(st.lockedCollateral)));
+    }
+    eprintln!(
+        "PQ-EVIDENCE restart: dropped {dropped:?}; {checked} recorded transaction(s) match the \
+         chain; fact at block {fact}; fulfilled {:.0}s after the restart",
+        wall.as_secs_f64()
+    );
     report(&world, &dir, &miner, &failures).await;
     drop(miner);
     drop(world);
