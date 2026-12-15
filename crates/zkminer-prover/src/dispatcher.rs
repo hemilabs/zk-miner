@@ -10190,8 +10190,8 @@ impl WorkerPool {
     /// The Keccak STARK stage's query proof of work on a card (risc0-full §3.4, App. B.5,
     /// simplified): the first idle CUDA, ROCm or Intel risc0 worker (its slot free, its worker
     /// live, not demoted) searches it with its kernel (`Grind`), bounded by the worker's
-    /// 2^36-nonce limit and a 90 s watchdog. A worker without a kernel (an older build, or one
-    /// outside Linux) refuses and is not asked again. `None` when every card is busy or none answers: the unit then grinds on its CPU. A
+    /// 2^36-nonce limit and a 90 s watchdog. A worker without a kernel (an older build, Intel on
+    /// Windows, or one outside Linux and Windows) refuses and is not asked again. `None` when every card is busy or none answers: the unit then grinds on its CPU. A
     /// card that fails is skipped for the rest of the miner's run. `ZKMINER_PQ_GPU_GRIND=0` turns the
     /// relay off.
     fn grind_on_idle_card(&self, state: [u8; 32], bits: u32, start: u64) -> Option<(u64, String)> {

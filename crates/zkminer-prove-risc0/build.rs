@@ -1,7 +1,7 @@
 /// The GPU workers' Keccak query proof-of-work kernel (the Keccak STARK stage, `grind.rs`), over
-/// the kernels in `grind/`, built for the worker's own GPU targets and Linux only (the
-/// kernel's host code is POSIX); a build with it sets `cfg(grind_kernel)`, and a worker without it
-/// refuses `Grind`, so the host grinds on the CPU.
+/// the kernels in `grind/`, built for the worker's own GPU targets, on Linux and (CUDA and ROCm) on
+/// Windows; a build with it sets `cfg(grind_kernel)`, and a worker without it refuses `Grind`, so
+/// the host grinds on the CPU.
 /// - CUDA: `grind_ffi.cu`, linked statically with the CUDA runtime as risc0's kernels are. nvcc reads
 ///   its GPU targets from NVCC_APPEND_FLAGS (the release sets every family there), else builds for
 ///   the cards present.
@@ -10,13 +10,18 @@
 ///   (about 10% faster on RDNA4).
 /// - Intel: `grind_sycl.cpp` (bit-interleaved 32-bit lanes: Arc has no 64-bit integer ALU) as a
 ///   shared library, built and linked as risc0's Intel kernels are, for `RISC0_INTEL_SYCL_TARGETS`
-///   (`scripts/stage-intel-worker-libs.sh` stages it with them).
+///   (`scripts/stage-intel-worker-libs.sh` stages it with them). Linux only: not built or tested on
+///   Windows yet, where the Intel worker grinds on the CPU.
 fn build_grind_kernel() {
     println!("cargo::rustc-check-cfg=cfg(grind_kernel)");
     let feature = |f: &str| std::env::var_os(format!("CARGO_FEATURE_{f}")).is_some();
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux")
-        || !(feature("CUDA") || feature("ROCM") || feature("INTEL"))
-    {
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let wanted = match os.as_str() {
+        "linux" => feature("CUDA") || feature("ROCM") || feature("INTEL"),
+        "windows" => feature("CUDA") || feature("ROCM"),
+        _ => false,
+    };
+    if !wanted {
         return;
     }
     for f in [
@@ -45,11 +50,19 @@ fn build_grind_kernel() {
         {
             build.flag("-arch=native");
         }
+        // MSVC's CRT: the launch log's fopen and the CLI's sscanf, not worth its _s variants.
+        if os == "windows" {
+            build.define("_CRT_SECURE_NO_WARNINGS", None);
+        }
         build.compile("zkminer_grind");
     } else if feature("ROCM") {
         println!("cargo:rerun-if-env-changed=RISC0_HIP_ARCH");
         std::env::set_var("HIP_PLATFORM", "amd");
-        cc::Build::new()
+        let mut build = cc::Build::new();
+        if os == "windows" {
+            build.define("_CRT_SECURE_NO_WARNINGS", None);
+        }
+        build
             .compiler(risc0_build_kernel::find_hipcc())
             .cpp(true)
             .debug(false)
