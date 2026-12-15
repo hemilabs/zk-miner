@@ -48,8 +48,9 @@
 //!   NONE-for-us (bound) job on each of `risczero.keccak-stark.v1` (the fibonacci guest) and
 //!   `risczero.groth16+keccak-stark.v1` (the minimal-proof guest), proven by the real CUDA worker and
 //!   re-proven by the CPU unit (`zkminer-prove-risc0-cpu`, `ZKMINER_LOCALNET_PQ_UNIT`), each session
-//!   uploaded to Facts from one of three uploader keys and each job fulfilled. Runs only with
-//!   `ZKMINER_LOCALNET_MINE=1`.
+//!   uploaded to Facts from one of three uploader keys and each job fulfilled; and two FIELDS jobs
+//!   on each FULL job's statement, one live beside it from the start: one Keccak stage and one
+//!   session serve each claim. Runs only with `ZKMINER_LOCALNET_MINE=1`.
 //! - `resumes_a_keccak_stark_session_after_a_crash`: the same ending for one FULL job, with the
 //!   miner killed (SIGKILL) while its `openSession` is recorded but not mined, that transaction then
 //!   dropped from the node, and the miner started again: it must broadcast the recorded bytes again
@@ -3456,12 +3457,16 @@ alloy::sol! {
     }
 }
 
-/// The Keccak STARK tests' miner settings: `keys` uploader keys, and a fixed DA backlog of 0 (anvil's
-/// receipts carry no `l1GasUsed`, and an unknown reading would plan 2-query chunks).
+/// The Keccak STARK tests' miner settings: `keys` uploader keys; a fixed DA backlog of 0 (anvil's
+/// receipts carry no `l1GasUsed`: the claim gate holds hash jobs on an unknown reading, and the
+/// uploader would plan 2-query chunks); and the HEMI/ETH rate the hash ids are priced at.
 fn keccak_stark_config(config: &Path, keys: u32) {
     let mut c = ZkMinerConfig::load(Some(config)).expect("read the miner config back");
-    c.prover.pq_upload.pq_uploader_keys = keys;
+    c.prover.pq.pq_uploader_keys = Some(keys);
     c.dev.da_backlog_bytes = Some(0);
+    c.witness.hemi_per_eth = Some(1.0);
+    c.witness.hemi_per_eth_expires =
+        Some((chrono::Utc::now() + chrono::Duration::days(20)).to_rfc3339());
     c.save(Some(config)).expect("write the miner config");
 }
 
@@ -3555,6 +3560,14 @@ async fn check_uploader_records(
 /// withheld final chunk, mined in that order, a bound job's `openSession` and two chunks; every
 /// session transaction comes from one of the three uploader keys (one key per session), not the
 /// prover, and each is the transaction recorded at its nonce.
+///
+/// Two jobs of one claim live at once: beside each program's FULL job, a FIELDS job on the same
+/// statement is submitted before the miner starts, so the miner finds both in its backfill and
+/// claims them together. Each claim must get exactly one Keccak stage (one `Rewrap` on the CPU unit)
+/// and one session, whatever number of its jobs: the others wait for that stage's fact (or find
+/// it), and at least one job must have waited for another's stage. The miner prices the hash jobs
+/// (`[witness] hemi_per_eth` set, `[dev] da_backlog_bytes = 0`: anvil's receipts carry no DA
+/// figures), so every job must also pass the claim gate's pricing and time reserve.
 #[tokio::test]
 #[ignore = "needs the CUDA risc0 worker, the CPU unit, a GPU and anvil"]
 async fn mines_keccak_stark_jobs() {
@@ -3600,6 +3613,15 @@ async fn mines_keccak_stark_jobs() {
         true,
     )
     .await;
+    // Two jobs of one claim live at once: a FIELDS job on each FULL job's statement, submitted
+    // before the miner starts (the second copy of the case, so its tag differs from the one the
+    // miner sees later).
+    world
+        .fund_deposits(U256::from(2 * Case::Fields.deposit()))
+        .await;
+    for program in 0..2 {
+        world.submit_job(Case::Fields, program, 1).await;
+    }
     let config = world.write_config(&dir.0, &worker, true);
     keccak_stark_config(&config, 3);
     // The CPU unit beside the GPU worker, where the miner looks for it.
@@ -3629,6 +3651,10 @@ async fn mines_keccak_stark_jobs() {
     let mut sessions_per_claim: std::collections::BTreeMap<B256, Vec<(String, usize)>> =
         Default::default();
     let mut keys_used = std::collections::BTreeSet::new();
+    // Per claim: the jobs that ran a Keccak stage (a `Rewrap` on the CPU unit), and how each job's
+    // stage was served (`ran`, `shared:<job>`, `fact`).
+    let mut stages_per_claim: std::collections::BTreeMap<B256, Vec<(String, bool, String)>> =
+        Default::default();
     for job in &world.jobs {
         let program = world.program_of(job);
         let label = zkminer_chain::auction::ProofSystem::from_id(program.proof_system)
@@ -3662,11 +3688,12 @@ async fn mines_keccak_stark_jobs() {
         let short = short_id(job.id);
         let txs: Vec<&String> = lines
             .iter()
-            .filter(|l| l.contains("PQ-TX ") && l.contains(&short))
+            .filter(|l| l.contains(&format!("PQ-TX {short} ")))
             .collect();
         let timing: Vec<&String> = lines
             .iter()
-            .filter(|l| l.contains("PQ-TIMING ") && l.contains(&short))
+            // Its own line: a job that waited for another's stage names that job in its line.
+            .filter(|l| l.contains(&format!("PQ-TIMING {short} ")))
             .collect();
         evidence.push(format!(
             "{what}: getVerifiedResult fulfilledAt {} trust {}, fact for claim {claim} at block {fact}",
@@ -3692,6 +3719,21 @@ async fn mines_keccak_stark_jobs() {
             .entry(claim)
             .or_default()
             .push((what.clone(), txs.len()));
+        let rewrapped = lines
+            .iter()
+            .any(|l| l.contains(&format!("{short}: Keccak stage done")));
+        let served = timing
+            .first()
+            .and_then(|l| {
+                strip_ansi(l)
+                    .split_whitespace()
+                    .find_map(|w| w.strip_prefix("stage=").map(str::to_string))
+            })
+            .unwrap_or_default();
+        stages_per_claim
+            .entry(claim)
+            .or_default()
+            .push((what.clone(), rewrapped, served));
         if !bound && !txs.is_empty() && !txs.last().is_some_and(|l| l.contains("final chunk")) {
             failures.push(format!("{what}: the withheld chunk was not sent last"));
         }
@@ -3763,6 +3805,32 @@ async fn mines_keccak_stark_jobs() {
                 ));
             }
         }
+    }
+    // Exactly one Keccak stage per claim, and one job at least waited for another's.
+    let mut waited = 0;
+    for (claim, jobs) in &stages_per_claim {
+        let stages = jobs.iter().filter(|(_, ran, _)| *ran).count();
+        if stages != 1 {
+            failures.push(format!(
+                "claim {claim}: {stages} Keccak stages for {} job(s) {jobs:?}, want 1",
+                jobs.len()
+            ));
+        }
+        waited += jobs
+            .iter()
+            .filter(|(_, _, s)| s.starts_with("shared:"))
+            .count();
+        evidence.push(format!(
+            "claim {claim}: per job, whether it ran a Keccak stage and how its stage was served \
+             {jobs:?}"
+        ));
+    }
+    if waited == 0 {
+        failures.push(
+            "no job waited for another's Keccak stage: the jobs of one claim were never live at \
+             once"
+                .into(),
+        );
     }
     // Exactly one session per claim.
     for (claim, jobs) in &sessions_per_claim {

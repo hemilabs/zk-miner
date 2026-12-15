@@ -99,8 +99,9 @@ cd zkminer-<version>-macos-arm64
 
 1. Checks the Mac: arm64 and not Rosetta, macOS ≥ `min_macos`, at least 12 GiB of RAM.
 2. Checks every file against `SHA256SUMS`.
-3. Copies `zkminer` to `~/.zkminer/zkminer` and the prover to
-   `~/.zkminer/provers/zkminer-prove-risc0-metal`, which is where the miner looks for it. Each copy
+3. Copies `zkminer` to `~/.zkminer/zkminer`, the prover to
+   `~/.zkminer/provers/zkminer-prove-risc0-metal` and the CPU unit to
+   `~/.zkminer/provers/zkminer-prove-risc0-cpu`, which is where the miner looks for them. Each copy
    replaces the old file by a rename, so a running prover is never changed under it.
 4. Removes `com.apple.quarantine` from those installed files, and only from them.
 5. Installs offline GPU pipeline archives (`metal-aot/`) for this Mac's GPU family, when the kit has
@@ -351,7 +352,8 @@ When a browser downloads the tarball, macOS marks it with the `com.apple.quarant
 
 <!-- kit:no-sp1 -->
   ```sh
-  xattr -d com.apple.quarantine ./zkminer ./provers/zkminer-prove-risc0-metal
+  xattr -d com.apple.quarantine ./zkminer ./provers/zkminer-prove-risc0-metal \
+    ./provers/zkminer-prove-risc0-cpu
   # or the whole kit:
   xattr -dr com.apple.quarantine zkminer-<version>-macos-arm64
   ```
@@ -359,7 +361,7 @@ When a browser downloads the tarball, macOS marks it with the `com.apple.quarant
 <!-- kit:sp1 -->
   ```sh
   xattr -d com.apple.quarantine ./zkminer ./provers/zkminer-prove-risc0-metal \
-    ./provers/zkminer-prove-sp1 ./provers/sp1-gpu-server-metal
+    ./provers/zkminer-prove-risc0-cpu ./provers/zkminer-prove-sp1 ./provers/sp1-gpu-server-metal
   # or the whole kit:
   xattr -dr com.apple.quarantine zkminer-<version>-macos-arm64
   ```
@@ -419,6 +421,7 @@ and:
 |---|---|
 | `zkminer` | the CLI |
 | `provers/zkminer-prove-risc0-metal` | the Metal prover |
+| `provers/zkminer-prove-risc0-cpu` | the CPU unit of the RISC Zero Keccak STARK proof systems (`risczero.keccak-stark.v1`, `risczero.groth16+keccak-stark.v1`): it re-proves each of their GPU proofs on the CPU (the Metal prover does not run that stage); without it the miner claims none of their jobs |
 | `metal-aot/` | empty in this beta (no offline GPU pipeline archives; a kit with archives has them here, with `manifest.jsonl` and `SHA256SUMS`) |
 | `install.sh`, `tools/` | the installer, its archive helper, and `macos-smoke.sh` (checks that the prover starts, shows your GPU, and makes and verifies one small proof; run it from the kit folder **after** `./install.sh --with-groth16`: `tools/macos-smoke.sh`. It uses the installed copies, because the kit's own files keep the browser's quarantine flag; before installing it stops with exit 8 "quarantined", or exit 9 if an older build is still installed, and launches nothing) |
 | `BUILDINFO` | version, commit, risc0 revision, minimum macOS, Metal compiler, archive families, the Groth16 pin |

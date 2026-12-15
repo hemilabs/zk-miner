@@ -33,6 +33,8 @@
 # What it installs:
 #   <prefix>/zkminer                              the CLI
 #   <prefix>/provers/zkminer-prove-risc0-metal    the Metal worker
+#   <prefix>/provers/zkminer-prove-risc0-cpu      the CPU unit of the Keccak STARK proof systems
+#                                                 (risczero.keccak-stark.v1 and its hybrid)
 #   <prefix>/provers/metal-aot/                   this Mac's offline Metal archives, only when its GPU
 #                                                 family is one validated on hardware (BUILDINFO) and
 #                                                 the kit has a set for its macOS major version
@@ -77,6 +79,7 @@ done
 set_prefix() {
   [ -d "$prefix" ] && prefix=$(cd "$prefix" && pwd)
   provers=$prefix/provers; worker=$provers/zkminer-prove-risc0-metal
+  cpu_unit=$provers/zkminer-prove-risc0-cpu
   sp1_worker=$provers/zkminer-prove-sp1; sp1_server=$provers/sp1-gpu-server-metal
 }
 # The SP1 worker runs its server from here, whatever the prefix (crates/zkminer-prove-sp1/src/
@@ -160,7 +163,7 @@ if [ $uninstall = 1 ]; then
   # Every name a kit has installed (also for an install from before the manifest), then the
   # manifest's own list. Only paths in the install location are taken from the manifest, and never
   # the config, keys, locks, logs or segments.
-  known=("$prefix/zkminer" "$worker" "$provers/metal-aot" "$sp1_worker" "$sp1_server" "$sp1_bin")
+  known=("$prefix/zkminer" "$worker" "$cpu_unit" "$provers/metal-aot" "$sp1_worker" "$sp1_server" "$sp1_bin")
   listed=()
   if [ -f "$(manifest)" ]; then
     while IFS= read -r f; do
@@ -255,7 +258,7 @@ write_manifest() {
   {
     say "# Installed by zk-miner's macOS kit install.sh (version $(info version), commit $(info commit | cut -c1-12))."
     say "# ./install.sh --uninstall from this or any later kit removes these files. One path per line."
-    for f in "$prefix/zkminer" "$worker" "$provers/metal-aot" "$sp1_worker" "$sp1_server" "$sp1_bin"; do
+    for f in "$prefix/zkminer" "$worker" "$cpu_unit" "$provers/metal-aot" "$sp1_worker" "$sp1_server" "$sp1_bin"; do
       if [ -e "$f" ]; then say "$f"; fi
     done
   } > "$tmp"
@@ -264,12 +267,14 @@ write_manifest() {
 write_manifest
 place "$kit/zkminer" "$prefix/zkminer"
 place "$kit/provers/zkminer-prove-risc0-metal" "$worker"
-for f in "$prefix/zkminer" "$worker"; do
+place "$kit/provers/zkminer-prove-risc0-cpu" "$cpu_unit"
+for f in "$prefix/zkminer" "$worker" "$cpu_unit"; do
   if xattr -p com.apple.quarantine "$f" >/dev/null 2>&1; then die "could not clear com.apple.quarantine on $f"; fi
 done
 write_manifest
 say "installed $prefix/zkminer"
 say "installed $worker"
+say "installed $cpu_unit"
 
 # --- SP1 on Metal ---------------------------------------------------------------------------
 # A kit with SP1 (BUILDINFO sp1=yes) has its worker and Metal server. Installed on a Mac with at

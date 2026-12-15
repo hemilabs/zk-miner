@@ -78,6 +78,10 @@ pub struct JobParams {
     /// duration and the electricity charged describe the same card. `None` means "the suite
     /// average card", matching `throughput: 0.0`.
     pub device_watts: Option<f64>,
+    /// The job's on-chain costs beyond the flat `CostParams::gas_cost_usd`, in token units (wei of
+    /// the reward token): a proof system whose fulfil needs transactions of its own prices them here,
+    /// already converted. 0 for every other job.
+    pub onchain_cost: u128,
 }
 
 /// Default job params for testing.
@@ -99,6 +103,7 @@ impl Default for JobParams {
             throughput: 0.0,
             device_watts: None,
             max_price: 20_000_000_000_000_000_000, // 20 HEMI
+            onchain_cost: 0,
         }
     }
 }
@@ -194,7 +199,11 @@ pub fn evaluate_job(
         (None, Some(d)) => d,
         _ => estimated_duration,
     };
-    let cost_usd = estimate_proving_cost(&composed, cost_duration);
+    // The on-chain costs the caller priced in tokens join the cost (in USD at the token's price,
+    // and in HEMI as they are).
+    let onchain_hemi = job.onchain_cost as f64 / 1e18;
+    let cost_usd =
+        estimate_proving_cost(&composed, cost_duration) + onchain_hemi * job.token_price_usd;
 
     // Estimate reward
     let gross_reward = job.current_price + job.bonus_amount;
@@ -234,7 +243,7 @@ pub fn evaluate_job(
     let cost_hemi = if job.token_price_usd > 0.0 {
         cost_usd / job.token_price_usd
     } else {
-        0.0
+        onchain_hemi
     };
     let profit_hemi = net_reward_hemi - cost_hemi;
     // Divide by the SAME duration the cost was computed over, not by `estimated_duration`.
@@ -290,6 +299,19 @@ pub fn evaluate_job(
     } else if risk_level == RiskLevel::High {
         Recommendation::Skip {
             reason: "Risk level too high".to_string(),
+        }
+    } else if job.onchain_cost > net_reward_tokens {
+        // Whatever the threshold: the job would pay less than its own transactions cost.
+        if job.current_price < job.max_price {
+            Recommendation::WatchAndWait
+        } else {
+            Recommendation::Skip {
+                reason: format!(
+                    "On-chain cost {:.4} HEMI exceeds the reward {:.4} HEMI",
+                    onchain_hemi,
+                    net_reward_tokens as f64 / 1e18
+                ),
+            }
         }
     } else if profit_hemi_per_day < min_profit_threshold {
         if job.current_price < job.max_price {
@@ -621,5 +643,57 @@ mod tests {
             ..Default::default()
         };
         assert!(reason(&real, at_max, f64::MAX, 1.5).contains("Profit"));
+    }
+
+    /// A job's on-chain cost (a Keccak STARK session, priced in tokens by the caller) comes off its
+    /// reward: above the reward it is never claimed, whatever the threshold; below, it lowers the
+    /// profit rate by exactly that many tokens.
+    #[test]
+    fn the_onchain_cost_comes_off_the_reward() {
+        let real = real_suite(10_000_000.0);
+        let eval = |job: &JobParams, threshold: f64| {
+            evaluate_job(&real, &CostParams::default(), job, threshold, 1.5)
+        };
+        let plain = JobParams::default();
+        let base = eval(&plain, 0.0);
+        assert_eq!(base.recommendation, Recommendation::Claim);
+        // 1 HEMI of on-chain cost: still claimed, 1 HEMI less profit.
+        let costed = JobParams {
+            onchain_cost: 1_000_000_000_000_000_000,
+            ..plain.clone()
+        };
+        let e = eval(&costed, 0.0);
+        assert_eq!(e.recommendation, Recommendation::Claim);
+        let days = e.estimated_proving_time_secs / 86_400.0;
+        let lost = (base.estimated_profit_hemi_per_day - e.estimated_profit_hemi_per_day) * days;
+        assert!((lost - 1.0).abs() < 1e-3, "{lost}");
+        assert!((base.estimated_profit_usd - e.estimated_profit_usd - 0.8).abs() < 1e-6);
+        // More than the 9.5 HEMI the job nets: waits for a higher price, or is skipped at its max.
+        let over = JobParams {
+            onchain_cost: 10_000_000_000_000_000_000,
+            ..plain.clone()
+        };
+        assert_eq!(
+            eval(&over, f64::MIN).recommendation,
+            Recommendation::WatchAndWait
+        );
+        let at_max = JobParams {
+            max_price: over.current_price,
+            ..over
+        };
+        match eval(&at_max, f64::MIN).recommendation {
+            Recommendation::Skip { reason } => {
+                assert!(reason.contains("On-chain cost"), "{reason}")
+            }
+            other => panic!("expected a Skip, got {other:?}"),
+        }
+        // Without a token price the on-chain cost still counts, in HEMI.
+        let free = JobParams {
+            token_price_usd: 0.0,
+            onchain_cost: 1_000_000_000_000_000_000,
+            ..plain
+        };
+        let e = eval(&free, 0.0);
+        assert!(e.estimated_profit_hemi_per_day < base.estimated_profit_hemi_per_day);
     }
 }

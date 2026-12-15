@@ -48,7 +48,7 @@ if [ $guests = 1 ]; then
   exit 0
 fi
 
-keep=(release/zkminer release/zkminer-prove-risc0-metal)
+keep=(release/zkminer release/zkminer-prove-risc0-metal release/zkminer-prove-risc0-cpu)
 for k in "${keep[@]}"; do [ -x "$t/$k" ] || { echo "::error::macos-prune-target: no $t/$k" >&2; exit 1; }; done
 for e in "$t"/* "$t"/.[!.]*; do
   [ -e "$e" ] || continue
@@ -60,7 +60,7 @@ done
 for e in "$t"/release/* "$t"/release/.[!.]*; do
   [ -e "$e" ] || continue
   case ${e#"$t"/} in
-    release/zkminer|release/zkminer-prove-risc0-metal) ;;
+    release/zkminer|release/zkminer-prove-risc0-metal|release/zkminer-prove-risc0-cpu) ;;
     *) rm -rf "$e" ;;
   esac
 done

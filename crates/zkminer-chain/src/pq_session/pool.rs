@@ -60,7 +60,7 @@ use super::{
 use crate::client::{chain_now, ChainClient};
 use crate::da::{batcher_view, da_bytes_upper_bound, live_tx_cap, Backlog, BacklogSource};
 
-/// The uploader's settings (see the module docs; `zkminer-config`'s `PqUploadConfig` for the
+/// The uploader's settings (see the module docs; `zkminer-config`'s `PqConfig` for the
 /// operator's knobs).
 #[derive(Clone)]
 pub struct UploadPolicy {
@@ -92,7 +92,7 @@ pub struct UploadPolicy {
 impl UploadPolicy {
     /// From the operator's `[prover]` knobs, for a host with `gpus` proving cards.
     pub fn from_config(
-        c: &zkminer_config::pq::PqUploadConfig,
+        c: &zkminer_config::pq::PqConfig,
         gpus: usize,
         tip_cap_wei: u128,
         release_margin_secs: u64,
@@ -101,12 +101,12 @@ impl UploadPolicy {
     ) -> Self {
         Self {
             keys: c.uploader_keys(gpus),
-            start_tip_wei: u128::from(c.pq_upload_tip_wei.max(1)),
-            fixed_tip_wei: u128::from(c.pq_upload_fixed_tip_wei),
+            start_tip_wei: u128::from(c.upload_tip_wei()),
+            fixed_tip_wei: u128::from(c.upload_fixed_tip_wei()),
             tip_cap_wei,
-            floor_wei: u128::from(c.pq_uploader_floor_wei),
-            top_up_wei: u128::from(c.pq_uploader_top_up_wei),
-            final_chunk_margin_secs: c.pq_final_chunk_margin_secs,
+            floor_wei: u128::from(c.uploader_floor_wei()),
+            top_up_wei: u128::from(c.uploader_top_up_wei()),
+            final_chunk_margin_secs: c.final_chunk_margin_secs(),
             release_margin_secs,
             fulfil_floor_secs,
             backlog,

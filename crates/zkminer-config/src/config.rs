@@ -570,9 +570,10 @@ pub struct ProverConfig {
     /// locked. Never under the deployment's per-job minimum, so a small stake still holds one job.
     #[serde(default = "default_max_locked_stake_fraction")]
     pub max_locked_stake_fraction: f64,
-    /// The Keccak STARK session uploader's `pq_*` keys (see [`crate::pq::PqUploadConfig`]).
+    /// The Keccak STARK ids' `pq_*` keys: their pricing and claim gate, and the session uploader
+    /// (see [`crate::pq::PqConfig`]).
     #[serde(flatten)]
-    pub pq_upload: crate::pq::PqUploadConfig,
+    pub pq: crate::pq::PqConfig,
 }
 
 fn default_max_locked_stake_fraction() -> f64 {
@@ -680,7 +681,7 @@ impl Default for ProverConfig {
             skip_benchmark_gate: default_skip_benchmark_gate(),
             sp1_metal: None,
             max_locked_stake_fraction: default_max_locked_stake_fraction(),
-            pq_upload: crate::pq::PqUploadConfig::default(),
+            pq: crate::pq::PqConfig::default(),
         }
     }
 }
@@ -1012,6 +1013,7 @@ impl ZkMinerConfig {
                  share of the stake every lock held at once may come to; omit it for the default 0.5"
             );
         }
+        self.prover.pq.validate()?;
         // At least 1: under it the deadline check shrinks the estimate and claims jobs that cannot
         // finish. Finite and bounded: it multiplies a duration (`Duration::from_secs_f64` panics on a
         // negative, NaN or overflowing product).
@@ -1164,6 +1166,53 @@ mod validation_tests {
         c.artifacts.max_elf_bytes = Some(MAX_HEMI_CODE_ARTIFACT_BYTES);
         c.validate_network().unwrap();
         assert_eq!(MAX_HEMI_CODE_ARTIFACT_BYTES, 30_079_800);
+    }
+
+    /// The Keccak STARK pricing knobs: their defaults unless set, never written when unset, and held
+    /// to their ranges.
+    #[test]
+    fn pq_knobs_default_and_are_held_to_their_ranges() {
+        let c = parse("[prover]\n").unwrap();
+        assert_eq!(c.prover.pq.gas_headroom(), 3.0);
+        assert_eq!(c.prover.pq.l1_fee_headroom(), 3.0);
+        assert_eq!(c.prover.pq.claim_hold_bytes(), 1_500_000);
+        assert_eq!(c.prover.pq.fulfil_da_cap_bytes(), 7_113);
+        let written = toml::to_string(&ZkMinerConfig::default()).unwrap();
+        assert!(!written.contains("pq_"), "{written}");
+        let c = parse("[prover]\npq_gas_headroom = 1.25\npq_claim_hold_bytes = 9500000\n").unwrap();
+        assert_eq!(c.prover.pq.gas_headroom(), 1.25);
+        assert_eq!(c.prover.pq.claim_hold_bytes(), 9_500_000);
+        let refused = |f: &dyn Fn(&mut ZkMinerConfig), what: &str| {
+            let mut c = ZkMinerConfig::default();
+            f(&mut c);
+            c.validate_for_chain()
+                .err()
+                .is_some_and(|e| e.to_string().contains(what))
+        };
+        for h in [0.5, f64::NAN, 101.0] {
+            assert!(refused(
+                &|c| c.prover.pq.pq_gas_headroom = Some(h),
+                "pq_gas_headroom"
+            ));
+            assert!(refused(
+                &|c| c.prover.pq.pq_l1_fee_headroom = Some(h),
+                "pq_l1_fee_headroom"
+            ));
+        }
+        assert!(refused(
+            &|c| c.prover.pq.pq_claim_hold_bytes = Some(0),
+            "pq_claim_hold_bytes"
+        ));
+        for b in [99, 8_501] {
+            assert!(refused(
+                &|c| c.prover.pq.pq_fulfil_da_cap_bytes = Some(b),
+                "pq_fulfil_da_cap_bytes"
+            ));
+        }
+        assert!(!refused(
+            &|c| c.prover.pq.pq_gas_headroom = Some(1.0),
+            "pq_"
+        ));
     }
 
     /// The share of the stake every held lock may come to together: half unless set, and only from
