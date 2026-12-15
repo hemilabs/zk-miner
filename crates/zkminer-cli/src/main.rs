@@ -751,6 +751,31 @@ fn run_cli() -> Result<()> {
             }
         }
     }
+    // `zkminer simulate` runs requesters' guests too (in measure workers, and a witness job's builder
+    // and execute in sandboxes), so it is refused on the same accounts as `run`, and its privileges
+    // are removed the same way, before any thread or child starts. It holds no lock: a refusal is
+    // final.
+    #[cfg(windows)]
+    if matches!(cli.command, Commands::Simulate { .. }) {
+        use zkminer_prover::windows_sandbox as sandbox;
+        if let Some(refusal) = sandbox::account_refusal(
+            &sandbox::account_risk(),
+            sandbox::privileged_account_allowed(),
+        ) {
+            anyhow::bail!("zkminer simulate: {refusal}");
+        }
+        if let Err(e) = zkminer_prover::windows_account::strip_this_process() {
+            if !sandbox::privileged_account_allowed() {
+                anyhow::bail!(
+                    "zkminer simulate: refusing to run: this process's privileges could not be \
+                     removed ({e}), and the workers that run a requester's guest would hold them \
+                     too. Run it as a dedicated standard user. To run anyway, accepting that, set \
+                     {}=1",
+                    sandbox::ALLOW_PRIVILEGED_ACCOUNT_ENV
+                );
+            }
+        }
+    }
     // `--password-fd N` is taken now, while every open descriptor above 2 is one the caller passed:
     // once the runtime, the network guard or a connection has opened its own, a number the caller
     // did not open could name one of them (and reading it to the end would close it).

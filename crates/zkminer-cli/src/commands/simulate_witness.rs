@@ -1772,6 +1772,9 @@ fn hooks_and_context(
 
 /// `zkminer simulate --descriptor`.
 pub async fn run(config_path: Option<&Path>, opts: WitnessSimOptions) -> Result<()> {
+    // An account `main` let start (allowed by the operator, or an elevated console): say so.
+    #[cfg(windows)]
+    zkminer_prover::windows_sandbox::page_account_risk();
     let p = prepare(config_path, &opts)?;
     // The chain is read for the fulfil's DA estimate and, without `--elf`, the ProgramRegistry.
     let client = match ChainClient::new_watch_only(&p.config, p.prover).await {
