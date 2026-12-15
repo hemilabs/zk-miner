@@ -146,7 +146,7 @@ families the release builds.
 Never set `RISC0_SKIP_BUILD=1` — it produces empty guest ELF stubs, and every
 benchmark then silently reports zero work.
 
-`make` wraps portable Docker builds: `make cli | cuda | rocm | sp1 | openvm | all | test`.
+`make` wraps portable Docker builds: `make cli | witness | cuda | rocm | sp1 | openvm | all | test`.
 On a Mac, `make -f Makefile.mac` builds, tests and installs the Metal worker natively, see
 [macOS](#macos-apple-silicon-metal).
 
@@ -180,7 +180,12 @@ same directory (`tar --zstd -xf zkminer-provers-amd-linux-x86_64.tar.zst -C ~/.z
 `zkminer` goes elsewhere (`~/.zkminer/zkminer`, or a directory on your `PATH`), with the four witness
 binaries beside it: `zkminer-witness-sandbox-probe`, `zkminer-witness-builder`,
 `zkminer-witness-broker` and `zkminer-prove-risc0-cpu`. A miner serving witness jobs looks for them
-in its own directory, and without them serves none, saying which is missing. Each
+in its own directory, and without them serves none, saying which is missing.
+`zkminer-prove-risc0-cpu` is also the CPU unit of the RISC Zero Keccak STARK proof systems
+(`risczero.keccak-stark.v1`, `risczero.groth16+keccak-stark.v1`): it re-proves each of their GPU
+proofs with the Keccak identity stage. The miner looks for it in `~/.zkminer/provers/` and then beside
+`zkminer` (`ZKMINER_RISC0_PQ_UNIT` names one outright), checks it was built with this `zkminer`, and
+claims no job of either proof system without it. Each
 prover carries the GPU runtime it loads, so a host needs only its GPU's driver: NVIDIA's driver for
 RTX cards, and for AMD (Radeon RX 6800/6900/6950, 7000 and 9000) and Intel (Arc A and B) cards just
 the kernel driver every distribution ships (amdgpu; i915 for Arc A, xe for Arc B): no CUDA toolkit, ROCm or

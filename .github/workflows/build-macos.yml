@@ -99,7 +99,8 @@ defaults:
     shell: bash
 
 # Disk is the limit on the runner (14 GB): release profile only, no incremental build or debug
-# info, only the worker and the CLI, the cargo registry and git databases cached (never target/),
+# info, only the worker, the CLI and the CPU unit (a second risc0 build, without Metal), the cargo
+# registry and git databases cached (never target/),
 # intermediates deleted before packaging, and the disk use printed after every heavy step.
 env:
   CARGO_INCREMENTAL: '0'

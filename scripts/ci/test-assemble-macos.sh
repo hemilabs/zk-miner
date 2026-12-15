@@ -87,6 +87,8 @@ fake_repo() { # <dir> <worker> <cli>
   mkdir -p "$r/target/release"
   cp "$2" "$r/target/release/zkminer-prove-risc0-metal"
   cp "$3" "$r/target/release/zkminer"
+  # The CPU unit is a CPU program of the same build settings: the CLI stands in for it.
+  cp "$3" "$r/target/release/zkminer-prove-risc0-cpu"
 }
 assemble() { # <repo> <out> <ZKMINER_MACOS_MIN>
   env -u MACOSX_DEPLOYMENT_TARGET -u RUSTFLAGS ENV_SH=/nonexistent ASSEMBLE_SKIP_BUILD=1 AOT_ARCHES=none \

@@ -51,6 +51,9 @@ cp LICENSE "$dir/LICENSES/zkminer-LICENSE"
 
 test -f "$dir/$server.exe"
 test -f "$dir/zkminer-prove-sp1.exe"
+# The CPU worker: the Keccak STARK stage's CPU unit (without it no Keccak STARK job is claimed) and
+# the witness executor.
+test -f "$dir/zkminer-prove-risc0-cpu.exe"
 # By name: the witness part ships zkminer-prove-risc0-cpu.exe, which a wildcard would also match.
 test -f "$dir/zkminer-prove-risc0-$risc0.exe"
 # The sandbox refuses a program that loads a DLL from its own directory (the workers' MSVC runtime

@@ -2,7 +2,8 @@
 #
 # Usage:
 #   make cli          Build the main zkminer binary
-#   make witness      Build what witness jobs run beside it (sandbox probe, builder, broker, CPU executor)
+#   make witness      Build what runs beside it: the risc0 CPU worker (the Keccak STARK stage's CPU unit
+#                     and the witness executor), and witness jobs' sandbox probe, builder and broker
 #   make cuda         Build RISC Zero CUDA prover
 #   make rocm         Build RISC Zero ROCm prover
 #   make sp1          Build SP1 prover
@@ -37,7 +38,7 @@ DOCKER_BUILD = docker build -f Dockerfile.build \
 
 .PHONY: all cli cli-windows witness cuda rocm intel sp1 openvm clean distclean help test test-integration e2e
 
-all: cli cuda rocm sp1 openvm
+all: cli witness cuda rocm sp1 openvm
 
 dist/zkminer: FORCE
 	$(DOCKER_BUILD) --target dist-cli --output type=local,dest=dist/ .
@@ -106,7 +107,8 @@ help:
 	@echo "Build targets:"
 	@echo "  cli         - zkminer CLI binary (Linux)"
 	@echo "  cli-windows - zkminer CLI binary (Windows .exe, cross-compiled)"
-	@echo "  witness  - what witness jobs run beside zkminer (Linux)"
+	@echo "  witness  - what runs beside zkminer: the risc0 CPU worker (Keccak STARK stage, witness"
+	@echo "             executor) and the witness sandbox probe, builder and broker (Linux)"
 	@echo "  cuda     - RISC Zero CUDA prover (~2h build)"
 	@echo "  rocm     - RISC Zero ROCm prover (~7h build)"
 	@echo "  intel    - Intel GPU prover (placeholder, pending sppark SYCL port)"
