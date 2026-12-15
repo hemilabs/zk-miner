@@ -29,7 +29,7 @@
 //! Without `ZKMINER_PQ_INNER_RECEIPT` the test reads the risc0 fork's checked-in test receipt (the
 //! loop guest's, `identity-keccak-inner.bin`) under a checkout named by `ZKMINER_PQ_RISC0_SRC`; the
 //! CPU test is skipped when neither is set.
-#![cfg(all(feature = "cpu", target_os = "linux"))]
+#![cfg(all(feature = "cpu", any(target_os = "linux", target_os = "windows")))]
 
 use std::io::{BufReader, Read};
 use std::path::PathBuf;
@@ -57,8 +57,10 @@ struct Worker {
 
 impl Worker {
     fn spawn(path: &str, home: &std::path::Path) -> Self {
+        // The home on Linux and Windows (`dirs` reads USERPROFILE there): a temporary one.
         let mut child = Command::new(path)
             .env("HOME", home)
+            .env("USERPROFILE", home)
             .env(
                 "RUST_LOG",
                 std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()),

@@ -3,7 +3,8 @@
 //! (`grind/`: `grind_ffi.cu` for CUDA and, through hipcc, ROCm; `grind_sycl.cpp` for Intel) when the
 //! host hands them a `Grind`, which the host does only while the card is idle (the plan's kernel
 //! beside a running proof, on a grind pipe of its own, is not built). Other builds (the CPU and
-//! Metal workers, and any build outside Linux, `build.rs`) have no kernel and refuse.
+//! Metal workers, the Intel worker on Windows, and any build outside Linux and Windows, `build.rs`)
+//! have no kernel and refuse.
 //!
 //! Before its first search the kernel is checked against the CPU grinder on known answers at 12 and
 //! 16 bits (from starts that cross a high word and that wrap past the last one), and every nonce it

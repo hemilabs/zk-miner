@@ -2,15 +2,13 @@
 // libkgrind_inproc.so (the in-process LD_PRELOAD grinder). See kgrind.cu for the scheme.
 #pragma once
 #include <cuda_runtime.h>
-#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -125,15 +123,27 @@ __global__ void hash_kernel(LaunchParams p, const uint32_t *los, int n, uint64_t
 // Host side
 // ---------------------------------------------------------------------------------------------
 
+// Portable (Linux and Windows, where nvcc's host compiler is MSVC): std::chrono, not clock_gettime,
+// and the byte swaps by each compiler's own intrinsic.
 static double now_mono() {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return ts.tv_sec + ts.tv_nsec * 1e-9;
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 static double now_real() {
-  struct timespec ts;
-  clock_gettime(CLOCK_REALTIME, &ts);
-  return ts.tv_sec + ts.tv_nsec * 1e-9;
+  return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+static inline uint64_t host_bswap64(uint64_t x) {
+#if defined(_MSC_VER) && !defined(__clang__)
+  return _byteswap_uint64(x);
+#else
+  return __builtin_bswap64(x);
+#endif
+}
+static inline uint32_t host_bswap32(uint32_t x) {
+#if defined(_MSC_VER) && !defined(__clang__)
+  return _byteswap_ulong(x);
+#else
+  return __builtin_bswap32(x);
+#endif
 }
 
 static uint64_t splitmix64(uint64_t *x) {
@@ -146,7 +156,7 @@ static uint64_t splitmix64(uint64_t *x) {
 static uint64_t bits_mask(int bits) {
   // First `bits` bits of bytes 0..7 MSB first == bits of lane 0 (little-endian) under this mask.
   uint64_t be = bits >= 64 ? ~0ull : (bits <= 0 ? 0 : ~0ull << (64 - bits));
-  return __builtin_bswap64(be);
+  return host_bswap64(be);
 }
 
 static LaunchParams make_params(const uint8_t s[32], uint32_t hi, int bits) {
@@ -165,7 +175,7 @@ static LaunchParams make_params(const uint8_t s[32], uint32_t hi, int bits) {
   p.s2 = lanes[2];
   p.s3 = lanes[3];
   p.s31 = s[31];
-  p.hi_be = __builtin_bswap32(hi);
+  p.hi_be = host_bswap32(hi);
   p.mask = bits_mask(bits);
   return p;
 }
@@ -310,7 +320,7 @@ struct Grinder {
           stop_issuing = true;
           break;
         }
-        if (p.hi_be != __builtin_bswap32(cur_hi)) p = make_params(s, cur_hi, bits);
+        if (p.hi_be != host_bswap32(cur_hi)) p = make_params(s, cur_hi, bits);
         p.lo_base = cur_lo;
         p.count = count;
         int slot = (head + n_inflight) % o.depth;
