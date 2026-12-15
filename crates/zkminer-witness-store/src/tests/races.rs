@@ -18,15 +18,25 @@ fn reads_racing_eviction_are_missing_not_corrupt() {
     let reads: [(&str, &str, Read); 5] = [
         ("open_w", "w.bin", |s, r| s.open_w(r).map(drop)),
         ("open_w", "bundle.json", |s, r| s.open_w(r).map(drop)),
-        ("read", "bundle.json", |s, r| s.read(r, &desc_hash).map(drop)),
-        ("verify", "w.bin", |s, r| s.verify(r, &desc_hash, &image_id).map(drop)),
-        ("begin_version_from", "w.bin", |s, r| s.begin_version_from(r).map(drop)),
+        ("read", "bundle.json", |s, r| {
+            s.read(r, &desc_hash).map(drop)
+        }),
+        ("verify", "w.bin", |s, r| {
+            s.verify(r, &desc_hash, &image_id).map(drop)
+        }),
+        ("begin_version_from", "w.bin", |s, r| {
+            s.begin_version_from(r).map(drop)
+        }),
     ];
     for (i, (name, file, read)) in reads.into_iter().enumerate() {
         let r = put_and_publish(&s, &Spec::new(job(10 + i as u8)), &witness(10, 5000));
         let f = faults::install();
         let s2 = Arc::clone(&s);
-        let op = if name == "begin_version_from" { Op::Link } else { Op::Open };
+        let op = if name == "begin_version_from" {
+            Op::Link
+        } else {
+            Op::Open
+        };
         f.hook(op, &format!("/v{}/{file}", r.version), move || {
             let rep = s2.evict_to(u64::MAX, &|_| 0).unwrap();
             assert!(rep.evicted.contains(&r), "{rep:?}");
@@ -50,8 +60,13 @@ fn a_file_missing_from_a_present_version_is_corrupt() {
     let w_path = vdir(d.path(), &r).join("w.bin");
     let f = faults::install();
     let p = w_path.clone();
-    f.hook(Op::Open, &format!("/v{}/w.bin", r.version), move || std::fs::remove_file(&p).unwrap());
-    assert_eq!(super::defect(s.open_w(&r).unwrap_err()), Defect::FileMissing);
+    f.hook(Op::Open, &format!("/v{}/w.bin", r.version), move || {
+        std::fs::remove_file(&p).unwrap()
+    });
+    assert_eq!(
+        super::defect(s.open_w(&r).unwrap_err()),
+        Defect::FileMissing
+    );
 }
 
 /// put_elf takes its hold before verifying, so an eviction that runs in between cannot collect
@@ -66,7 +81,11 @@ fn put_elf_racing_eviction_keeps_the_elf() {
     let f = faults::install();
     let s2 = Arc::clone(&s);
     f.hook(Op::Open, &format!("/elfs/{}", hex::encode(id)), move || {
-        assert!(s2.evict_to(u64::MAX, &|_| 0).unwrap().elfs_removed.is_empty());
+        assert!(s2
+            .evict_to(u64::MAX, &|_| 0)
+            .unwrap()
+            .elfs_removed
+            .is_empty());
     });
     let hold = s.put_elf(id, &elf(3), &image_id).unwrap();
     drop(f);
@@ -83,14 +102,30 @@ fn the_floor_counts_bytes_admitted_but_not_yet_written() {
     let d = tmpdir();
     drop(open(d.path()));
     const N: u64 = 16 << 20;
-    let avail = open_with(d.path(), StoreOptions { quota_bytes: u64::MAX, ..opts() }).headroom().unwrap();
+    let avail = open_with(
+        d.path(),
+        StoreOptions {
+            quota_bytes: u64::MAX,
+            ..opts()
+        },
+    )
+    .headroom()
+    .unwrap();
     assert!(avail > 8 * N, "the test needs some free disk");
     // Room above the floor for one piece and a half.
-    let o = StoreOptions { free_space_floor_bytes: avail - N * 3 / 2, quota_bytes: u64::MAX, ..opts() };
+    let o = StoreOptions {
+        free_space_floor_bytes: avail - N * 3 / 2,
+        quota_bytes: u64::MAX,
+        ..opts()
+    };
     let s = Arc::new(open_with(d.path(), o));
     let b = Spec::new(job(30)).bundle(&[]);
-    let mut a = s.begin_bundle(b.job_id, b.descriptor_hash, b.prover, 1 << 30).unwrap();
-    let mut other = s.begin_bundle(b.job_id, b.descriptor_hash, b.prover, 1 << 30).unwrap();
+    let mut a = s
+        .begin_bundle(b.job_id, b.descriptor_hash, b.prover, 1 << 30)
+        .unwrap();
+    let mut other = s
+        .begin_bundle(b.job_id, b.descriptor_hash, b.prover, 1 << 30)
+        .unwrap();
     let f = faults::install();
     let s2 = Arc::clone(&s);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -104,7 +139,13 @@ fn the_floor_counts_bytes_admitted_but_not_yet_written() {
     drop(f);
     let (head, res) = rx.recv().unwrap();
     assert!(head < N, "headroom during the pending write: {head}");
-    assert!(matches!(res, Err(StoreError::RetentionFull(FullReason::FreeSpaceFloor))), "{res:?}");
+    assert!(
+        matches!(
+            res,
+            Err(StoreError::RetentionFull(FullReason::FreeSpaceFloor))
+        ),
+        "{res:?}"
+    );
     drop(a);
     assert_accounting(&s);
 }

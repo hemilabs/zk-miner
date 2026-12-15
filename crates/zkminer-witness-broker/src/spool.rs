@@ -55,7 +55,10 @@ impl Spool {
     pub fn new(dir: &Path, quota: u64, held_lock_share: f64) -> io::Result<Arc<Self>> {
         #[cfg(unix)]
         if !dir.exists() {
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
         }
         // The directory's ACL is inherited from its parent; the miner grants it to the broker's
         // AppContainer SID.
@@ -94,7 +97,9 @@ impl Spool {
             Err(e)
                 if matches!(
                     e.raw_os_error(),
-                    Some(libc::EOPNOTSUPP | libc::EISDIR | libc::EINVAL | libc::EACCES | libc::EPERM)
+                    Some(
+                        libc::EOPNOTSUPP | libc::EISDIR | libc::EINVAL | libc::EACCES | libc::EPERM
+                    )
                 ) =>
             {
                 let name = self.dir.join(format!(
@@ -114,16 +119,27 @@ impl Spool {
             }
             Err(e) => return Err(e),
         };
-        Ok(SpoolFile { file: Arc::new(file), spool: self.clone(), len: 0, held })
+        Ok(SpoolFile {
+            file: Arc::new(file),
+            spool: self.clone(),
+            len: 0,
+            held,
+        })
     }
 
     /// A file in the spool directory under a random name, deleted when its handle closes
     /// (`FILE_FLAG_DELETE_ON_CLOSE`), opened by nobody else (share mode 0). Blocking.
     #[cfg(windows)]
     pub fn create(self: &Arc<Self>, held: bool) -> io::Result<SpoolFile> {
-        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE,
+        };
         let nonce = u128::from_ne_bytes(crate::winpipe::random_bytes::<16>()?);
-        let name = self.dir.join(format!(".spool-{}-{}-{nonce:032x}", std::process::id(), self.seq.fetch_add(1, Ordering::Relaxed)));
+        let name = self.dir.join(format!(
+            ".spool-{}-{}-{nonce:032x}",
+            std::process::id(),
+            self.seq.fetch_add(1, Ordering::Relaxed)
+        ));
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -132,18 +148,33 @@ impl Spool {
             .attributes(FILE_ATTRIBUTE_TEMPORARY)
             .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
             .open(&name)?;
-        Ok(SpoolFile { file: Arc::new(file), spool: self.clone(), len: 0, held })
+        Ok(SpoolFile {
+            file: Arc::new(file),
+            spool: self.clone(),
+            len: 0,
+            held,
+        })
     }
 
     /// [`Spool::create`] on the blocking pool.
     pub async fn create_async(self: &Arc<Self>, held: bool) -> io::Result<SpoolFile> {
         let me = self.clone();
-        tokio::task::spawn_blocking(move || me.create(held)).await.map_err(blocking_err)?
+        tokio::task::spawn_blocking(move || me.create(held))
+            .await
+            .map_err(blocking_err)?
     }
 
     fn charge(&self, n: u64, held: bool) -> bool {
-        let limit = if held { self.quota } else { self.quota - self.reserve };
-        self.used.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |u| u.checked_add(n).filter(|&t| t <= limit)).is_ok()
+        let limit = if held {
+            self.quota
+        } else {
+            self.quota - self.reserve
+        };
+        self.used
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |u| {
+                u.checked_add(n).filter(|&t| t <= limit)
+            })
+            .is_ok()
     }
 }
 
@@ -176,7 +207,12 @@ impl PositionedIo for File {
     fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<usize> {
         use std::os::windows::fs::FileExt;
         match self.seek_read(buf, off) {
-            Err(e) if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_HANDLE_EOF as i32) => Ok(0),
+            Err(e)
+                if e.raw_os_error()
+                    == Some(windows_sys::Win32::Foundation::ERROR_HANDLE_EOF as i32) =>
+            {
+                Ok(0)
+            }
             r => r,
         }
     }
@@ -222,7 +258,9 @@ impl SpoolFile {
         let off = self.len;
         self.len += buf.len() as u64;
         let file = self.file.clone();
-        tokio::task::spawn_blocking(move || file.write_all_at(&buf, off)).await.map_err(blocking_err)?
+        tokio::task::spawn_blocking(move || file.write_all_at(&buf, off))
+            .await
+            .map_err(blocking_err)?
     }
 
     /// Up to `max` bytes at `off`, read on the blocking pool (`pread`: the offset is explicit).
@@ -270,7 +308,10 @@ mod tests {
         let mut a = spool.create(false).unwrap();
         a.write(b"123456").unwrap();
         let mut b = spool.create(false).unwrap();
-        assert_eq!(b.write(b"12345").unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(
+            b.write(b"12345").unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
         b.write(b"1234").unwrap();
         assert_eq!(spool.used(), 10);
         let mut out = [0u8; 6];
@@ -291,10 +332,18 @@ mod tests {
         let spool = Spool::new(&dir.path().join("s"), 100, 0.25).unwrap();
         let mut sim = spool.create_async(false).await.unwrap();
         sim.append(vec![1; 75]).await.unwrap();
-        assert_eq!(sim.append(vec![1; 1]).await.unwrap_err().kind(), io::ErrorKind::StorageFull, "the last 25 are reserved");
+        assert_eq!(
+            sim.append(vec![1; 1]).await.unwrap_err().kind(),
+            io::ErrorKind::StorageFull,
+            "the last 25 are reserved"
+        );
         let mut held = spool.create_async(true).await.unwrap();
         held.append(vec![2; 25]).await.unwrap();
-        assert_eq!(held.append(vec![2; 1]).await.unwrap_err().kind(), io::ErrorKind::StorageFull, "the quota itself");
+        assert_eq!(
+            held.append(vec![2; 1]).await.unwrap_err().kind(),
+            io::ErrorKind::StorageFull,
+            "the quota itself"
+        );
         assert_eq!(sim.read_at(70, 100).await.unwrap(), vec![1; 5]);
         assert_eq!(held.read_at(0, 10).await.unwrap(), vec![2; 10]);
         drop(held);

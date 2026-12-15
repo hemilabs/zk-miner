@@ -41,7 +41,10 @@ pub fn execute(input: &[u8], seed: [u8; 32], po2: u32) -> Result<Executed, Strin
     b.random_seed(seed);
     b.segment_limit_po2(po2);
     let env = b.build().map_err(|e| e.to_string())?;
-    let session = ExecutorImpl::from_elf(env, PROXY_SLOTS_ELF).map_err(|e| e.to_string())?.run().map_err(|e| e.to_string())?;
+    let session = ExecutorImpl::from_elf(env, PROXY_SLOTS_ELF)
+        .map_err(|e| e.to_string())?
+        .run()
+        .map_err(|e| e.to_string())?;
     if session.exit_code != ExitCode::Halted(0) {
         return Err(format!("exit {:?}", session.exit_code));
     }
@@ -53,7 +56,10 @@ pub fn execute(input: &[u8], seed: [u8; 32], po2: u32) -> Result<Executed, Strin
 }
 
 pub fn fixture(name: &str) -> Value {
-    let path = format!("{}/../../eth-prelude/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"));
+    let path = format!(
+        "{}/../../eth-prelude/tests/fixtures/{name}.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
@@ -71,7 +77,10 @@ pub fn qty(v: &Value) -> u64 {
 
 pub fn qty256(v: &Value) -> [u8; 32] {
     let s = v.as_str().unwrap().strip_prefix("0x").unwrap();
-    hex::decode(format!("{s:0>64}")).unwrap().try_into().unwrap()
+    hex::decode(format!("{s:0>64}"))
+        .unwrap()
+        .try_into()
+        .unwrap()
 }
 
 pub fn header_from_json(b: &Value) -> Header {
@@ -102,7 +111,11 @@ pub fn header_from_json(b: &Value) -> Header {
 }
 
 fn nodes(v: &Value) -> Vec<Cow<'static, [u8]>> {
-    v.as_array().unwrap().iter().map(|n| Cow::Owned(hex(n))).collect()
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|n| Cow::Owned(hex(n)))
+        .collect()
 }
 
 /// The statement's witness for a fixture's first proof (a proxy) and second (its implementation),
@@ -122,18 +135,37 @@ pub fn real_witness(f: &Value, k: u64) -> (Statement, Witness<'static>) {
     let storage = wanted
         .iter()
         .map(|slot| {
-            let p = storage.iter().find(|p| qty256(&p["key"]) == *slot).expect("the fixture has the slot");
-            let kind = if qty256(&p["value"]) == [0; 32] { ProofKind::Exclusion } else { ProofKind::Inclusion };
-            TrieProof { kind, nodes: nodes(&p["proof"]) }
+            let p = storage
+                .iter()
+                .find(|p| qty256(&p["key"]) == *slot)
+                .expect("the fixture has the slot");
+            let kind = if qty256(&p["value"]) == [0; 32] {
+                ProofKind::Exclusion
+            } else {
+                ProofKind::Inclusion
+            };
+            TrieProof {
+                kind,
+                nodes: nodes(&p["proof"]),
+            }
         })
         .collect();
     let w = Witness {
         header_words: s.header_words().to_vec(),
         headers: vec![Cow::Owned(header_from_json(&f["block"]).encode().unwrap())],
         accounts: vec![
-            AccountProof { proof: TrieProof { kind: ProofKind::Inclusion, nodes: nodes(&proxy["proof"]["accountProof"]) }, storage },
             AccountProof {
-                proof: TrieProof { kind: ProofKind::Inclusion, nodes: nodes(&implementation["proof"]["accountProof"]) },
+                proof: TrieProof {
+                    kind: ProofKind::Inclusion,
+                    nodes: nodes(&proxy["proof"]["accountProof"]),
+                },
+                storage,
+            },
+            AccountProof {
+                proof: TrieProof {
+                    kind: ProofKind::Inclusion,
+                    nodes: nodes(&implementation["proof"]["accountProof"]),
+                },
                 storage: vec![],
             },
         ],

@@ -2728,24 +2728,36 @@ async fn simulate_reports_every_job() {
                 // The decoy serves the risc0 guest. Its image id is not the job's: a mismatch. Under
                 // SP1, setup either derives a vkey that is not the job's (a mismatch) or refuses the
                 // bytes, which SP1 reports as a retryable failure (setup can fail for the host too).
-                let ok = outcome == "program_mismatch" || (sp1_job && outcome == "failed" && r["retryable"] == true);
+                let ok = outcome == "program_mismatch"
+                    || (sp1_job && outcome == "failed" && r["retryable"] == true);
                 if !ok {
                     failures.push(format!("{what}: {outcome}, not program_mismatch: {r}"));
                 }
             }
             Case::ElfUnreachable => {
                 if outcome != "unavailable" || r["retryable"] != true {
-                    failures.push(format!("{what}: {outcome}, not a retryable unavailable: {r}"));
+                    failures.push(format!(
+                        "{what}: {outcome}, not a retryable unavailable: {r}"
+                    ));
                 }
             }
             Case::PrefixMarker => {
                 // Its input begins with abi.encode(jobId, prover), and an open job has no prover (for
                 // now: retryable); an SP1 guest reads the prefix as a stdin buffer of its own, which
                 // simulate can never pass (final).
-                let (want, retryable) = if sp1_job { ("not_served", false) } else { ("unavailable", true) };
+                let (want, retryable) = if sp1_job {
+                    ("not_served", false)
+                } else {
+                    ("unavailable", true)
+                };
                 let reason = r["reason"].as_str().unwrap_or_default();
-                if outcome != want || r["retryable"] != retryable || !reason.contains("journal-prefix") {
-                    failures.push(format!("{what}: {outcome}, not {want} (retryable {retryable}) for its prefix: {r}"));
+                if outcome != want
+                    || r["retryable"] != retryable
+                    || !reason.contains("journal-prefix")
+                {
+                    failures.push(format!(
+                        "{what}: {outcome}, not {want} (retryable {retryable}) for its prefix: {r}"
+                    ));
                 }
             }
             case => {
@@ -2753,7 +2765,10 @@ async fn simulate_reports_every_job() {
                     failures.push(format!("{what}: {outcome}, not measured: {r}"));
                     continue;
                 }
-                let cycles: u64 = r["cycles"].as_str().and_then(|c| c.parse().ok()).unwrap_or(0);
+                let cycles: u64 = r["cycles"]
+                    .as_str()
+                    .and_then(|c| c.parse().ok())
+                    .unwrap_or(0);
                 let check = r["programCheck"].as_str().unwrap_or_default();
                 if sp1_job {
                     if check != "vkey" || cycles == 0 || !r["po2"].is_null() {
@@ -2767,7 +2782,11 @@ async fn simulate_reports_every_job() {
                 }
                 let binding = r["binding"].as_str().unwrap_or_default();
                 let want = match case {
-                    Case::Full | Case::Fields | Case::FullForAnother | Case::FullExclusiveForAnother | Case::HighCollateral => Some("satisfied"),
+                    Case::Full
+                    | Case::Fields
+                    | Case::FullForAnother
+                    | Case::FullExclusiveForAnother
+                    | Case::HighCollateral => Some("satisfied"),
                     Case::FullWrongJournal | Case::FieldsWrongJournal => Some("fails"),
                     Case::NoneForUs | Case::NoneForAnother => Some("none"),
                     _ => None,
@@ -2776,24 +2795,34 @@ async fn simulate_reports_every_job() {
                     failures.push(format!("{what}: binding {binding}, expected {want:?}: {r}"));
                 }
                 if r["inputBytes"] != program.input.len() as u64 {
-                    failures.push(format!("{what}: inputBytes {} for a {}-byte input", r["inputBytes"], program.input.len()));
+                    failures.push(format!(
+                        "{what}: inputBytes {} for a {}-byte input",
+                        r["inputBytes"],
+                        program.input.len()
+                    ));
                 }
                 // No public values were sent; the guest reads no host entropy (risc0: none past its
                 // runtime's draw, counted; SP1: none to read); the worker names its SDK.
                 if r["proven"] != "unknown" || r["hostInput"] != false || r["hostInputReads"] != 0 {
-                    failures.push(format!("{what}: proven unknown, hostInput false and 0 reads expected: {r}"));
+                    failures.push(format!(
+                        "{what}: proven unknown, hostInput false and 0 reads expected: {r}"
+                    ));
                 }
                 if !r["sdkVersion"].as_str().is_some_and(|v| !v.is_empty()) {
                     failures.push(format!("{what}: no sdkVersion: {r}"));
                 }
                 if r["journalHash"] != serde_json::json!(keccak256(&program.journal).to_string()) {
-                    failures.push(format!("{what}: the journal did not come back under a read-only HOME: {r}"));
+                    failures.push(format!(
+                        "{what}: the journal did not come back under a read-only HOME: {r}"
+                    ));
                 }
             }
         }
     }
     if sp1.is_some() && sp1_derivations != 1 {
-        failures.push(format!("the SP1 vkey was derived {sp1_derivations} times, not once and then cached"));
+        failures.push(format!(
+            "the SP1 vkey was derived {sp1_derivations} times, not once and then cached"
+        ));
     }
     match report_of(unknown) {
         Some(r) if r["outcome"] == "unavailable" => {}
@@ -2839,8 +2868,15 @@ async fn simulate_reports_every_job() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("start zkminer simulate --stdin");
-    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
-    let out = child.wait_with_output().expect("wait for zkminer simulate --stdin");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child
+        .wait_with_output()
+        .expect("wait for zkminer simulate --stdin");
     if !out.status.success() {
         failures.push(format!("zkminer simulate --stdin exited {}", out.status));
     }
@@ -2862,9 +2898,15 @@ async fn simulate_reports_every_job() {
         "sysRandRule": zkminer_prover_protocol::sys_rand::SYS_RAND_RULE,
     });
     if lines.first() != Some(&ready) {
-        failures.push(format!("--stdin's first line is {:?}, not {ready}", lines.first()));
+        failures.push(format!(
+            "--stdin's first line is {:?}, not {ready}",
+            lines.first()
+        ));
     }
-    let ids: Vec<String> = lines.iter().filter_map(|r| r["jobId"].as_str().map(str::to_string)).collect();
+    let ids: Vec<String> = lines
+        .iter()
+        .filter_map(|r| r["jobId"].as_str().map(str::to_string))
+        .collect();
     let want_ids: Vec<String> = [first.id, second.id, first.id, decoy.id, unreachable.id]
         .iter()
         .map(|id| id.to_string())
@@ -2885,30 +2927,56 @@ async fn simulate_reports_every_job() {
             }
         })
         .collect();
-    if shape != ["ready", "report", "invalid", "report", "report", "report", "report"] {
+    if shape
+        != [
+            "ready", "report", "invalid", "report", "report", "report", "report",
+        ]
+    {
         failures.push(format!("--stdin answered {shape:?}"));
     }
-    let reports: Vec<&serde_json::Value> = lines.iter().filter(|r| r["jobId"].is_string()).collect();
+    let reports: Vec<&serde_json::Value> =
+        lines.iter().filter(|r| r["jobId"].is_string()).collect();
     // A measured risc0 run names the seed rule the indexer requires; SP1, with no host seed, names none.
     for r in reports.iter().filter(|r| r["outcome"] == "measured") {
-        let want = (r["backend"] == "risc0").then_some(zkminer_prover_protocol::sys_rand::SYS_RAND_RULE);
+        let want =
+            (r["backend"] == "risc0").then_some(zkminer_prover_protocol::sys_rand::SYS_RAND_RULE);
         if r["sysRandRule"].as_str() != want {
-            failures.push(format!("--stdin: a measured report should name rule {want:?}: {r}"));
+            failures.push(format!(
+                "--stdin: a measured report should name rule {want:?}: {r}"
+            ));
         }
         let size = (r["backend"] == "risc0").then_some("same");
         if r["sizeCheck"].as_str() != size {
-            failures.push(format!("--stdin: a measured report should say sizeCheck {size:?}: {r}"));
+            failures.push(format!(
+                "--stdin: a measured report should say sizeCheck {size:?}: {r}"
+            ));
         }
     }
     // The indexer's own path gives what `--job` gave for the measurable ones, and says whether the
     // count is of the proven run: the honest journal matches, another differs, none is unknown.
-    for (r, proven) in reports.iter().take(3).zip(["matches", "unknown", "differs"]) {
+    for (r, proven) in reports
+        .iter()
+        .take(3)
+        .zip(["matches", "unknown", "differs"])
+    {
         let id: B256 = r["jobId"].as_str().unwrap().parse().unwrap();
         let Some(via_job) = report_of(id) else {
             failures.push(format!("--stdin: {id} has no --job report"));
             continue;
         };
-        for field in ["outcome", "retryable", "cycles", "po2", "binding", "programCheck", "elfHash", "inputHash", "journalHash", "hostInput", "sdkVersion"] {
+        for field in [
+            "outcome",
+            "retryable",
+            "cycles",
+            "po2",
+            "binding",
+            "programCheck",
+            "elfHash",
+            "inputHash",
+            "journalHash",
+            "hostInput",
+            "sdkVersion",
+        ] {
             if r[field] != via_job[field] {
                 failures.push(format!(
                     "--stdin's {field} for {id} is {}, --job's {}",
@@ -2916,19 +2984,29 @@ async fn simulate_reports_every_job() {
                 ));
             }
         }
-        let cycles: u64 = r["cycles"].as_str().and_then(|c| c.parse().ok()).unwrap_or(0);
+        let cycles: u64 = r["cycles"]
+            .as_str()
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
         if r["outcome"] != "measured" || cycles == 0 {
             failures.push(format!("--stdin: {id} not measured with a count: {r}"));
         }
         if r["proven"] != proven || r["hostInput"] != false {
-            failures.push(format!("--stdin: {id} should be proven {proven} with no host input: {r}"));
+            failures.push(format!(
+                "--stdin: {id} should be proven {proven} with no host input: {r}"
+            ));
         }
     }
     // Remembered: the decoy's verdict (its URI still vouches for the bytes), and the unreachable
     // ELF's fetch failure, neither fetched again.
-    for (r, outcome) in reports.iter().skip(3).zip(["program_mismatch", "unavailable"]) {
+    for (r, outcome) in reports
+        .iter()
+        .skip(3)
+        .zip(["program_mismatch", "unavailable"])
+    {
         let reason = r["reason"].as_str().unwrap_or_default();
-        if r["outcome"] != outcome || !reason.contains("remembered from") || !r["elfHash"].is_null() {
+        if r["outcome"] != outcome || !reason.contains("remembered from") || !r["elfHash"].is_null()
+        {
             failures.push(format!("--stdin: {outcome} from memory expected: {r}"));
         }
     }
@@ -2943,7 +3021,12 @@ async fn simulate_reports_every_job() {
 
     // `--max-cycles` below the count: `too_heavy`, final, the count only in the reason.
     let mut capped: Vec<String> = args.clone();
-    capped.extend(["--max-cycles".into(), "1".into(), "--job".into(), first.id.to_string()]);
+    capped.extend([
+        "--max-cycles".into(),
+        "1".into(),
+        "--job".into(),
+        first.id.to_string(),
+    ]);
     let argv: Vec<&str> = capped.iter().map(String::as_str).collect();
     let out = Miner::command(&dir.0, &config, &[], "simulate", &argv, &home_env)
         .stdin(Stdio::null())
@@ -2957,7 +3040,9 @@ async fn simulate_reports_every_job() {
         [r] if r["outcome"] == "too_heavy"
             && r["retryable"] == false
             && r["cycles"].is_null()
-            && r["reason"].as_str().is_some_and(|w| w.contains("--max-cycles")) => {}
+            && r["reason"]
+                .as_str()
+                .is_some_and(|w| w.contains("--max-cycles")) => {}
         other => failures.push(format!("--max-cycles 1: {other:?}")),
     }
     std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o700)).ok();
@@ -4482,7 +4567,9 @@ mod witness_support {
         encode_envelope, encode_evm_rpc_config, Capability, Limits, WitnessJobV1, CLASS_EVM_RPC_V1,
         METHOD_SET_STATE_READ,
     };
-    use zkminer_witness::manifest::{chunk_runtime_code, creation_code, manifest_runtime_code, sha256};
+    use zkminer_witness::manifest::{
+        chunk_runtime_code, creation_code, manifest_runtime_code, sha256,
+    };
 
     /// `<target>/debug`, where this test binary's workspace binaries are.
     pub fn target_debug_dir() -> PathBuf {
@@ -4599,7 +4686,11 @@ mod witness_support {
             cmd.env_remove(v);
         }
         let out = cmd.output().expect("run the SDK's cargo");
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         std::fs::read(target.join(format!("wasm32-unknown-unknown/release/{file}"))).unwrap()
     }
 
@@ -4621,7 +4712,14 @@ mod witness_support {
         let target = target_debug_dir().parent().unwrap().to_path_buf();
         let out = Command::new(cargo)
             .current_dir(workspace_root())
-            .args(["run", "-q", "-p", "hemiprove-proxy-slots-methods", "--example", "export-guest"])
+            .args([
+                "run",
+                "-q",
+                "-p",
+                "hemiprove-proxy-slots-methods",
+                "--example",
+                "export-guest",
+            ])
             .arg("--target-dir")
             .arg(&target)
             .args(["--", "proxy-slots"])
@@ -4646,7 +4744,9 @@ mod witness_support {
             let tx = TransactionRequest {
                 from: Some(self.submitter),
                 to: Some(alloy::primitives::TxKind::Create),
-                input: alloy::rpc::types::TransactionInput::new(Bytes::from(creation_code(runtime))),
+                input: alloy::rpc::types::TransactionInput::new(Bytes::from(creation_code(
+                    runtime,
+                ))),
                 ..Default::default()
             };
             let receipt = tokio::time::timeout(SETUP_TX_TIMEOUT, async {
@@ -4676,7 +4776,11 @@ mod witness_support {
                 chunks.push(self.deploy_code(&chunk_runtime_code(c)).await.0);
             }
             let (manifest, block) = self
-                .deploy_code(&manifest_runtime_code(bytes.len() as u64, &sha256(bytes), &chunks))
+                .deploy_code(&manifest_runtime_code(
+                    bytes.len() as u64,
+                    &sha256(bytes),
+                    &chunks,
+                ))
                 .await;
             let deadline = Instant::now() + Duration::from_secs(180);
             while self.provider.get_block_number().await.unwrap() < block + 40 {
@@ -4706,7 +4810,8 @@ mod witness_support {
 
         /// Submits `d` from `caller` directly to the router (`submitJob`, a fixed price); the jobId.
         pub async fn submit_witness(&self, caller: Address, d: JobDescriptor, what: &str) -> B256 {
-            self.submit_witness_with(caller, d, fixed_price(JOB_PRICE), what).await
+            self.submit_witness_with(caller, d, fixed_price(JOB_PRICE), what)
+                .await
         }
 
         /// [`World::submit_witness`] under `auction`.
@@ -4750,7 +4855,8 @@ mod witness_support {
             builderParams: n.to_le_bytes().to_vec().into(),
             sources: vec![Capability {
                 class: CLASS_EVM_RPC_V1,
-                config: encode_evm_rpc_config(DEPLOYMENT.chain_id, true, METHOD_SET_STATE_READ, 0).into(),
+                config: encode_evm_rpc_config(DEPLOYMENT.chain_id, true, METHOD_SET_STATE_READ, 0)
+                    .into(),
             }],
             limits: Limits {
                 maxFetches: 4,
@@ -4783,11 +4889,18 @@ mod witness_support {
 
     /// The broker's own config file: each `(alias, url, chain id)` as an `evm-rpc/v1` endpoint, and
     /// `artifacts_url` (the fork) as its `[artifacts]` endpoint for 743111.
-    pub fn write_broker_config(dir: &Path, evm_rpc: &[(&str, &str, u64)], artifacts_url: &str) -> PathBuf {
+    pub fn write_broker_config(
+        dir: &Path,
+        evm_rpc: &[(&str, &str, u64)],
+        artifacts_url: &str,
+    ) -> PathBuf {
         let spool = dir.join("broker-spool");
         std::fs::create_dir_all(&spool).unwrap();
         let path = dir.join("broker.toml");
-        let mut text = format!("chain_rpc_host = \"chain-rpc.invalid\"\nspool_dir = \"{}\"\n", spool.display());
+        let mut text = format!(
+            "chain_rpc_host = \"chain-rpc.invalid\"\nspool_dir = \"{}\"\n",
+            spool.display()
+        );
         for (alias, url, chain) in evm_rpc {
             text.push_str(&format!(
                 "[[evm_rpc]]\nalias = \"{alias}\"\nurl = \"{url}\"\nchain_id = {chain}\narchive = true\n\
@@ -4985,7 +5098,11 @@ mod witness_support {
                     ));
                 }
             }
-            (c, f) => failures.push(format!("claimed {}, fulfilled {}", c.is_some(), f.is_some())),
+            (c, f) => failures.push(format!(
+                "claimed {}, fulfilled {}",
+                c.is_some(),
+                f.is_some()
+            )),
         }
         failures
     }
@@ -5047,11 +5164,19 @@ mod witness_support {
                 .erased();
             let deadline = Instant::now() + Duration::from_secs(60);
             while provider.get_chain_id().await.ok() != Some(EVM_CHAIN_ID) {
-                assert!(Instant::now() < deadline, "the second anvil did not come up");
+                assert!(
+                    Instant::now() < deadline,
+                    "the second anvil did not come up"
+                );
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             let dev = provider.get_accounts().await.unwrap()[0];
-            EvmChain { child, url, provider, dev }
+            EvmChain {
+                child,
+                url,
+                provider,
+                dev,
+            }
         }
 
         /// Sends `input` from the dev account, to `to` or as a creation; the receipt.
@@ -5063,7 +5188,10 @@ mod witness_support {
         ) -> alloy::rpc::types::TransactionReceipt {
             let tx = TransactionRequest {
                 from: Some(self.dev),
-                to: Some(to.map_or(alloy::primitives::TxKind::Create, alloy::primitives::TxKind::Call)),
+                to: Some(to.map_or(
+                    alloy::primitives::TxKind::Create,
+                    alloy::primitives::TxKind::Call,
+                )),
                 input: alloy::rpc::types::TransactionInput::new(Bytes::from(input)),
                 ..Default::default()
             };
@@ -5112,8 +5240,8 @@ mod witness_support {
         let offset = u16::try_from(c.len() + 15).unwrap().to_be_bytes();
         // PUSH2 len PUSH2 offset PUSH1 0 CODECOPY PUSH2 len PUSH1 0 RETURN
         c.extend_from_slice(&[
-            0x61, len[0], len[1], 0x61, offset[0], offset[1], 0x60, 0x00, 0x39, 0x61, len[0], len[1],
-            0x60, 0x00, 0xf3,
+            0x61, len[0], len[1], 0x61, offset[0], offset[1], 0x60, 0x00, 0x39, 0x61, len[0],
+            len[1], 0x60, 0x00, 0xf3,
         ]);
         c.extend_from_slice(runtime);
         c
@@ -5133,8 +5261,8 @@ mod witness_support {
         r.extend_from_slice(&EIP1967_IMPLEMENTATION_SLOT);
         // SLOAD GAS DELEGATECALL; RETURNDATACOPY(0, 0, size); JUMPI ok; REVERT; ok: RETURN
         r.extend_from_slice(&[
-            0x54, 0x5a, 0xf4, 0x3d, 0x5f, 0x5f, 0x3e, 0x60, 0x36, 0x57, 0x3d, 0x5f, 0xfd, 0x5b, 0x3d,
-            0x5f, 0xf3,
+            0x54, 0x5a, 0xf4, 0x3d, 0x5f, 0x5f, 0x3e, 0x60, 0x36, 0x57, 0x3d, 0x5f, 0xfd, 0x5b,
+            0x3d, 0x5f, 0xf3,
         ]);
         assert_eq!(r[0x36], 0x5b, "the jump target is the JUMPDEST");
         r
@@ -5166,12 +5294,18 @@ mod witness_support {
             j.extend_from_slice(&self.statement.header());
             j.extend_from_slice(&address_word(self.implementation));
             j.extend_from_slice(self.code_hash.as_slice());
-            let slots = self.statement.rule.slots(&self.implementation.0 .0, self.statement.k);
+            let slots = self
+                .statement
+                .rule
+                .slots(&self.implementation.0 .0, self.statement.k);
             for (slot, value) in slots.iter().zip(&self.values) {
                 j.extend_from_slice(slot);
                 j.extend_from_slice(value);
             }
-            assert_eq!(j.len(), hemiprove_proxy_slots::journal_len(self.statement.k));
+            assert_eq!(
+                j.len(),
+                hemiprove_proxy_slots::journal_len(self.statement.k)
+            );
             j
         }
     }
@@ -5183,7 +5317,10 @@ mod witness_support {
     /// rule 1 at slot 10, k = 3. What B's state says is read back from the chain at B.
     pub async fn proxy_at_b(chain: &EvmChain) -> ProxyAtB {
         let a = chain
-            .deploy(creation(&[], &IMPLEMENTATION_RUNTIME), "deploy implementation A")
+            .deploy(
+                creation(&[], &IMPLEMENTATION_RUNTIME),
+                "deploy implementation A",
+            )
             .await;
         // B: the same, with an unreachable trailing STOP (another code hash).
         let mut b_runtime = IMPLEMENTATION_RUNTIME.to_vec();
@@ -5202,7 +5339,11 @@ mod witness_support {
             .await;
         let write = |slot: [u8; 32], value: [u8; 32]| [slot, value].concat();
         chain
-            .send(Some(proxy), write(word(11), word(201)), "set slot 11 through the proxy")
+            .send(
+                Some(proxy),
+                write(word(11), word(201)),
+                "set slot 11 through the proxy",
+            )
             .await;
         let upgrade = chain
             .send(
@@ -5215,13 +5356,21 @@ mod witness_support {
         // A working proxy: a call reaches implementation B through DELEGATECALL.
         let answer = chain
             .provider
-            .call(TransactionRequest::default().to(proxy).input(Bytes::from(vec![0x12, 0x34]).into()))
+            .call(
+                TransactionRequest::default()
+                    .to(proxy)
+                    .input(Bytes::from(vec![0x12, 0x34]).into()),
+            )
             .await
             .expect("eth_call through the proxy");
         assert_eq!(answer.as_ref(), word(42), "the proxy delegates");
         // After B.
         chain
-            .send(Some(proxy), write(word(10), word(999)), "set slot 10 through the proxy, after B")
+            .send(
+                Some(proxy),
+                write(word(10), word(999)),
+                "set slot 10 through the proxy, after B",
+            )
             .await;
         chain
             .send(
@@ -5232,7 +5381,12 @@ mod witness_support {
             .await;
         let head = BlockId::Number(BlockNumberOrTag::Latest);
         assert_eq!(chain.storage(proxy, word(10), head).await, word(999));
-        assert_eq!(chain.storage(proxy, EIP1967_IMPLEMENTATION_SLOT, head).await, address_word(a));
+        assert_eq!(
+            chain
+                .storage(proxy, EIP1967_IMPLEMENTATION_SLOT, head)
+                .await,
+            address_word(a)
+        );
 
         let statement = Statement {
             block_hash: b_hash.0,
@@ -5243,7 +5397,9 @@ mod witness_support {
         // What B's state says, read from the chain at B.
         let at_b = BlockId::hash(b_hash);
         let implementation = Address::from_word(B256::from(
-            chain.storage(proxy, EIP1967_IMPLEMENTATION_SLOT, at_b).await,
+            chain
+                .storage(proxy, EIP1967_IMPLEMENTATION_SLOT, at_b)
+                .await,
         ));
         let code = chain
             .provider
@@ -5411,7 +5567,15 @@ mod witness_support {
             dir,
             config,
             "witness",
-            &["envelope", "encode", &spec_s, "--builder", &wasm_s, "--descriptor-out", &d_s],
+            &[
+                "envelope",
+                "encode",
+                &spec_s,
+                "--builder",
+                &wasm_s,
+                "--descriptor-out",
+                &d_s,
+            ],
         );
         let d: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&d_path).unwrap()).expect("the descriptor file");
@@ -5429,19 +5593,43 @@ mod witness_support {
         assert_eq!(computed["mode"], "fields", "{out}");
         assert_eq!(computed["prefix"], true, "{out}");
         assert_eq!(computed["headerBytes"], 160, "{out}");
-        assert_eq!(out["check"]["ok"], true, "the mutation check over the header: {out}");
+        assert_eq!(
+            out["check"]["ok"], true,
+            "the mutation check over the header: {out}"
+        );
         let fields: B256 = computed["journalFields"].as_str().unwrap().parse().unwrap();
-        let expected: B256 = computed["expectedJournalHash"].as_str().unwrap().parse().unwrap();
-        assert_eq!(fields, B256::from(hemiprove_proxy_slots::journal_fields()), "FIELDS: the marker, then [0, 160)");
+        let expected: B256 = computed["expectedJournalHash"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            fields,
+            B256::from(hemiprove_proxy_slots::journal_fields()),
+            "FIELDS: the marker, then [0, 160)"
+        );
         assert_eq!(expected, B256::from(p.statement.expected_journal_hash()));
-        assert_eq!((b256("journalFields"), b256("expectedJournalHash")), (fields, expected), "envelope encode agrees");
+        assert_eq!(
+            (b256("journalFields"), b256("expectedJournalHash")),
+            (fields, expected),
+            "envelope encode agrees"
+        );
         // And the mutation check over the whole header.
         let header = format!("0x{}", alloy::hex::encode(p.statement.header()));
         zkminer_ok(
             dir,
             config,
             "witness",
-            &["binding", "check", "--descriptor", &d_s, "--statement", &header, "--header-bytes", "160"],
+            &[
+                "binding",
+                "check",
+                "--descriptor",
+                &d_s,
+                "--statement",
+                &header,
+                "--header-bytes",
+                "160",
+            ],
         );
 
         let descriptor = JobDescriptor {
@@ -5483,7 +5671,9 @@ async fn serves_witness_jobs() {
     // Three witness jobs: an allowlisted caller's good one and bad one, and an outsider's.
     let outsider = Address::from_word(keccak256(b"zkminer localnet witness outsider"));
     world.fund_deposits(U256::from(10 * JOB_PRICE)).await;
-    world.fund_caller(outsider, U256::from(10 * JOB_PRICE)).await;
+    world
+        .fund_caller(outsider, U256::from(10 * JOB_PRICE))
+        .await;
     let n = fib_n();
     let good = world
         .submit_witness(
@@ -5516,10 +5706,20 @@ async fn serves_witness_jobs() {
     // The miner's config: the fork, witness serving with the allowlist, the store, the broker (the
     // fork as its evm-rpc endpoint for 743111 and its artifact endpoint). The host proves on a CPU
     // slot, with a watchdog sized for a CPU proof.
-    let broker_config =
-        write_broker_config(&dir.0, &[("fork", &world.rpc_url, DEPLOYMENT.chain_id)], &world.rpc_url);
-    let (config, store_dir) =
-        witness_miner_config(&world, &dir, &bins, broker_config, &bins.cpu_worker, false, 1_800);
+    let broker_config = write_broker_config(
+        &dir.0,
+        &[("fork", &world.rpc_url, DEPLOYMENT.chain_id)],
+        &world.rpc_url,
+    );
+    let (config, store_dir) = witness_miner_config(
+        &world,
+        &dir,
+        &bins,
+        broker_config,
+        &bins.cpu_worker,
+        false,
+        1_800,
+    );
 
     let nonce_before = world.prover_nonce().await;
     let mut miner = start_mining(&world, &dir, &config, Vec::new(), false);
@@ -5539,10 +5739,22 @@ async fn serves_witness_jobs() {
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
     let (sg, sb, sf) = (short_id(good), short_id(bad), short_id(foreign));
-    if !wait_for_line(&mut miner, &format!("WITNESS-LOCK {sg}: bundle deleted"), Duration::from_secs(120)).await {
+    if !wait_for_line(
+        &mut miner,
+        &format!("WITNESS-LOCK {sg}: bundle deleted"),
+        Duration::from_secs(120),
+    )
+    .await
+    {
         miner.fail("the fulfilled witness job's bundle was not deleted");
     }
-    if !wait_for_line(&mut miner, &format!("witness job {sb}: skipped — BindingMismatch"), Duration::from_secs(300)).await {
+    if !wait_for_line(
+        &mut miner,
+        &format!("witness job {sb}: skipped — BindingMismatch"),
+        Duration::from_secs(300),
+    )
+    .await
+    {
         miner.fail("the bad-binding witness job was not skipped for its binding");
     }
     tokio::time::sleep(SETTLE).await;
@@ -5556,24 +5768,38 @@ async fn serves_witness_jobs() {
     // The claim gate's estimate was realistic: at least what the CPU proof took, and inside the
     // watchdog it was checked against.
     let (estimated, proved) = estimate_and_proof_secs(&lines, good);
-    eprintln!("localnet: the claim gate estimated {estimated:?} s; the CPU proof took {proved:?} s");
+    eprintln!(
+        "localnet: the claim gate estimated {estimated:?} s; the CPU proof took {proved:?} s"
+    );
     match (estimated, proved) {
         (Some(e), Some(p)) => {
             if e < p {
-                failures.push(format!("the claim gate estimated {e} s, the proof took {p} s"));
+                failures.push(format!(
+                    "the claim gate estimated {e} s, the proof took {p} s"
+                ));
             }
             if e >= 1_800.0 {
-                failures.push(format!("the claim gate admitted a {e} s estimate at a 1,800 s watchdog"));
+                failures.push(format!(
+                    "the claim gate admitted a {e} s estimate at a 1,800 s watchdog"
+                ));
             }
         }
         _ => failures.push("no claim-gate estimate or proof time in the log".into()),
     }
-    failures.extend(fulfil_failures(&world, good, &journal).await.into_iter().map(|f| format!("the good job: {f}")));
+    failures.extend(
+        fulfil_failures(&world, good, &journal)
+            .await
+            .into_iter()
+            .map(|f| format!("the good job: {f}")),
+    );
     // Its bundle and pin are gone from the store.
     failures.extend(store_failures(&store_dir, good));
     // The bad binding: simulated, never claimed. The outsider's: never simulated, never claimed.
     let claims = world.logs::<IHemiProveCore::JobClaimed>().await;
-    for (id, what) in [(bad, "the bad-binding job"), (foreign, "the outsider's job")] {
+    for (id, what) in [
+        (bad, "the bad-binding job"),
+        (foreign, "the outsider's job"),
+    ] {
         if claims.iter().any(|(j, _)| *j == id) {
             failures.push(format!("{what} was claimed"));
         }
@@ -5602,7 +5828,10 @@ async fn serves_witness_jobs() {
     }
     let stake = world.stake().await;
     if stake.lockedCollateral != 0 {
-        failures.push(format!("{} HEMI of collateral still locked", hemi(stake.lockedCollateral)));
+        failures.push(format!(
+            "{} HEMI of collateral still locked",
+            hemi(stake.lockedCollateral)
+        ));
     }
     report(&world, &dir, &miner, &failures).await;
     drop(world);
@@ -5630,9 +5859,17 @@ async fn serves_the_proxy_slots_witness_job_on_a_gpu() {
 async fn proxy_slots_witness_job(gpu: bool) {
     use witness_support::*;
 
-    let dir = RunDir::new(if gpu { "proxy-slots-gpu" } else { "proxy-slots" });
+    let dir = RunDir::new(if gpu {
+        "proxy-slots-gpu"
+    } else {
+        "proxy-slots"
+    });
     let bins = bins();
-    let worker = if gpu { risc0_worker() } else { bins.cpu_worker.clone() };
+    let worker = if gpu {
+        risc0_worker()
+    } else {
+        bins.cpu_worker.clone()
+    };
     let wasm = proxy_slots_wasm();
     let wasm_path = dir.0.join("proxy_slots_builder.wasm");
     std::fs::write(&wasm_path, &wasm).unwrap();
@@ -5684,7 +5921,10 @@ async fn proxy_slots_witness_job(gpu: bool) {
     let locator = published["locator"].as_str().unwrap().to_string();
     assert!(locator.starts_with("hemi-code://743111/0x"), "{published}");
     let builder_id: B256 = published["builderId"].as_str().unwrap().parse().unwrap();
-    assert_eq!(builder_id, B256::from(zkminer_witness::manifest::sha256(&wasm)));
+    assert_eq!(
+        builder_id,
+        B256::from(zkminer_witness::manifest::sha256(&wasm))
+    );
     eprintln!("localnet: the proxy-slots builder published at {locator}");
 
     // The job, made by the requester tools and submitted with an exclusivity window for the prover.
@@ -5701,7 +5941,12 @@ async fn proxy_slots_witness_job(gpu: bool) {
     let mut auction = fixed_price(JOB_PRICE);
     auction.exclusivityDuration = U40::from(EXCLUSIVITY.as_secs());
     let job = world
-        .submit_witness_with(world.submitter, descriptor, auction, "submit the proxy-slots witness job")
+        .submit_witness_with(
+            world.submitter,
+            descriptor,
+            auction,
+            "submit the proxy-slots witness job",
+        )
         .await;
     let journal = proxy.journal(job, world.prover.address());
     eprintln!("localnet: proxy-slots witness job {job}");
@@ -5711,7 +5956,11 @@ async fn proxy_slots_witness_job(gpu: bool) {
     let started = Instant::now();
     let timeout = Duration::from_secs(if gpu { 1_800 } else { 5_400 });
     loop {
-        if world.jobs_with::<IHemiProveFulfill::JobFulfilled>().await.contains(&job) {
+        if world
+            .jobs_with::<IHemiProveFulfill::JobFulfilled>()
+            .await
+            .contains(&job)
+        {
             break;
         }
         if miner.exited() {
@@ -5724,7 +5973,13 @@ async fn proxy_slots_witness_job(gpu: bool) {
     }
     let fulfilled_after = started.elapsed();
     let s = short_id(job);
-    if !wait_for_line(&mut miner, &format!("WITNESS-LOCK {s}: bundle deleted"), Duration::from_secs(120)).await {
+    if !wait_for_line(
+        &mut miner,
+        &format!("WITNESS-LOCK {s}: bundle deleted"),
+        Duration::from_secs(120),
+    )
+    .await
+    {
         miner.fail("the fulfilled proxy-slots job's bundle was not deleted");
     }
     tokio::time::sleep(SETTLE).await;
@@ -5756,7 +6011,10 @@ async fn proxy_slots_witness_job(gpu: bool) {
     }
     failures.extend(store_failures(&store_dir, job));
     let (estimated, proved) = estimate_and_proof_secs(&lines, job);
-    let proofs: Vec<&String> = lines.iter().filter(|l| l.contains("Proof complete on ")).collect();
+    let proofs: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("Proof complete on "))
+        .collect();
     eprintln!(
         "localnet: fulfilled {:.0} s after the miner started; the claim gate estimated {estimated:?} s, \
          the proof took {proved:?} s; {proofs:?}",
@@ -5773,7 +6031,12 @@ async fn proxy_slots_witness_job(gpu: bool) {
     // discovered card name, so the line's `[…]` reads `cpu` for it whatever it runs on.
     let slots: Vec<&str> = proofs
         .iter()
-        .filter_map(|l| l.split_once("Proof complete on ")?.1.split_once(' ').map(|(k, _)| k))
+        .filter_map(|l| {
+            l.split_once("Proof complete on ")?
+                .1
+                .split_once(' ')
+                .map(|(k, _)| k)
+        })
         .collect();
     if gpu && (slots.len() != 1 || slots[0].ends_with(":cpu") || slots[0].contains(":measure")) {
         failures.push(format!("not one proof on a GPU slot: {proofs:?}"));
@@ -5786,7 +6049,10 @@ async fn proxy_slots_witness_job(gpu: bool) {
     }
     let stake = world.stake().await;
     if stake.lockedCollateral != 0 {
-        failures.push(format!("{} HEMI of collateral still locked", hemi(stake.lockedCollateral)));
+        failures.push(format!(
+            "{} HEMI of collateral still locked",
+            hemi(stake.lockedCollateral)
+        ));
     }
     report(&world, &dir, &miner, &failures).await;
     drop(world);

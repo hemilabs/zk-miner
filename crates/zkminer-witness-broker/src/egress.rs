@@ -138,7 +138,11 @@ impl EgressPolicy {
         match role {
             Some((role, alias)) => {
                 let mut wrong_port = false;
-                for e in self.roles.iter().filter(|e| e.role == role && e.alias == alias) {
+                for e in self
+                    .roles
+                    .iter()
+                    .filter(|e| e.role == role && e.alias == alias)
+                {
                     if e.prefixes.iter().any(|p| p.contains(ip)) {
                         if e.port != addr.port() {
                             wrong_port = true;
@@ -161,7 +165,11 @@ impl EgressPolicy {
             None => {
                 if let Err(r) = self.public_floor(addr.ip()) {
                     Admit::Denied(r)
-                } else if self.roles.iter().any(|e| e.prefixes.iter().any(|p| p.contains(ip))) {
+                } else if self
+                    .roles
+                    .iter()
+                    .any(|e| e.prefixes.iter().any(|p| p.contains(ip)))
+                {
                     Admit::Denied(DenyReason::RoleOnly)
                 } else if addr.port() != REQUESTER_PORT {
                     Admit::Denied(DenyReason::WrongPort)
@@ -198,14 +206,19 @@ impl EgressPolicy {
 /// netguard's facts about this host ([`zkminer_netguard::HostFacts::gather_with`]: interfaces,
 /// routes, DNS servers, and the public addresses if `opts` says so). Only callable before the
 /// sandbox is applied (netlink).
-pub fn host_facts(opts: &zkminer_netguard::FactsOptions) -> std::io::Result<zkminer_netguard::HostFacts> {
+pub fn host_facts(
+    opts: &zkminer_netguard::FactsOptions,
+) -> std::io::Result<zkminer_netguard::HostFacts> {
     zkminer_netguard::HostFacts::gather_with(opts)
 }
 
 /// Every prefix this host's facts refuse ([`zkminer_netguard::HostFacts::refused_prefixes`]),
 /// without public-address discovery.
 pub fn connected_prefixes() -> std::io::Result<Vec<Prefix>> {
-    let opts = zkminer_netguard::FactsOptions { discover_public_addresses: false, ..Default::default() };
+    let opts = zkminer_netguard::FactsOptions {
+        discover_public_addresses: false,
+        ..Default::default()
+    };
     Ok(host_facts(&opts)?.refused_prefixes())
 }
 
@@ -439,15 +452,29 @@ mod tests {
     #[test]
     fn role_entries_match_the_address_as_given() {
         let p = |s: &str| s.parse::<Prefix>().unwrap();
-        for (prefix, addr) in [("::/64", "::a00:1"), ("::ffff:0:0/96", "::ffff:10.0.0.1"), ("10.0.0.0/8", "::ffff:10.0.0.1"), ("64:ff9b::/96", "64:ff9b::a00:1")] {
+        for (prefix, addr) in [
+            ("::/64", "::a00:1"),
+            ("::ffff:0:0/96", "::ffff:10.0.0.1"),
+            ("10.0.0.0/8", "::ffff:10.0.0.1"),
+            ("64:ff9b::/96", "64:ff9b::a00:1"),
+        ] {
             let policy = EgressPolicy {
                 mode: NetMode::DevPrivate,
-                roles: vec![RoleEntry { role: Role::EvmRpc, alias: "n".into(), prefixes: vec![p(prefix)], port: 8545 }],
+                roles: vec![RoleEntry {
+                    role: Role::EvmRpc,
+                    alias: "n".into(),
+                    prefixes: vec![p(prefix)],
+                    port: 8545,
+                }],
                 ..EgressPolicy::default()
             };
             let ip: IpAddr = addr.parse().unwrap();
             assert!(p(prefix).contains(ip), "{prefix} {addr}");
-            assert_eq!(policy.admit(Some((Role::EvmRpc, "n")), SocketAddr::new(ip, 8545)), Admit::Role, "{prefix} {addr}");
+            assert_eq!(
+                policy.admit(Some((Role::EvmRpc, "n")), SocketAddr::new(ip, 8545)),
+                Admit::Role,
+                "{prefix} {addr}"
+            );
         }
     }
     use super::*;
@@ -481,8 +508,18 @@ mod tests {
                     prefixes: vec![pfx("203.0.113.7/32")],
                     port: 443,
                 },
-                RoleEntry { role: Role::BlobMirror, alias: "m1".into(), prefixes: vec![pfx("8.8.4.0/24")], port: 443 },
-                RoleEntry { role: Role::EvmRpc, alias: "public".into(), prefixes: vec![pfx("1.0.0.0/24")], port: 443 },
+                RoleEntry {
+                    role: Role::BlobMirror,
+                    alias: "m1".into(),
+                    prefixes: vec![pfx("8.8.4.0/24")],
+                    port: 443,
+                },
+                RoleEntry {
+                    role: Role::EvmRpc,
+                    alias: "public".into(),
+                    prefixes: vec![pfx("1.0.0.0/24")],
+                    port: 443,
+                },
             ],
             deny: vec![pfx("8.8.4.4/32"), pfx("2a01:4f8::/32")],
             facts: zkminer_netguard::HostFacts::new(
@@ -501,8 +538,14 @@ mod tests {
         assert_eq!(p.admit(rpc, sa("10.1.2.3:8545")), Admit::Role);
         assert_eq!(p.admit(rpc, sa("[fd00::5]:8545")), Admit::Role);
         assert_eq!(p.admit(rpc, sa("[::ffff:10.1.2.3]:8545")), Admit::Role);
-        assert_eq!(p.admit(rpc, sa("10.1.2.3:8546")), Admit::Denied(DenyReason::WrongPort));
-        assert_eq!(p.admit(rpc, sa("10.2.0.1:8545")), Admit::Denied(DenyReason::NoRoleEntry));
+        assert_eq!(
+            p.admit(rpc, sa("10.1.2.3:8546")),
+            Admit::Denied(DenyReason::WrongPort)
+        );
+        assert_eq!(
+            p.admit(rpc, sa("10.2.0.1:8545")),
+            Admit::Denied(DenyReason::NoRoleEntry)
+        );
         // Only its own role and alias.
         assert_eq!(
             p.admit(Some((Role::EvmRpc, "other")), sa("10.1.2.3:8545")),
@@ -516,8 +559,14 @@ mod tests {
             p.admit(Some((Role::ArtifactMirror, "hemi")), sa("203.0.113.7:443")),
             Admit::Denied(DenyReason::NoRoleEntry)
         );
-        assert_eq!(p.admit(Some((Role::Artifact, "hemi")), sa("203.0.113.7:443")), Admit::Role);
-        assert_eq!(p.admit(Some((Role::BlobMirror, "m1")), sa("8.8.4.4:443")), Admit::Role);
+        assert_eq!(
+            p.admit(Some((Role::Artifact, "hemi")), sa("203.0.113.7:443")),
+            Admit::Role
+        );
+        assert_eq!(
+            p.admit(Some((Role::BlobMirror, "m1")), sa("8.8.4.4:443")),
+            Admit::Role
+        );
     }
 
     /// Public mode: a role entry is admitted only where netguard's floor admits the address too,
@@ -526,24 +575,61 @@ mod tests {
     fn public_mode_holds_role_entries_to_the_public_floor() {
         let p = policy(NetMode::Public);
         let rpc = Some((Role::EvmRpc, "base-archive"));
-        assert_eq!(p.admit(rpc, sa("10.1.2.3:8545")), Admit::Denied(DenyReason::NotGlobal));
-        assert_eq!(p.admit(rpc, sa("[fd00::5]:8545")), Admit::Denied(DenyReason::NotGlobal));
-        assert_eq!(p.admit(Some((Role::Artifact, "hemi")), sa("203.0.113.7:443")), Admit::Denied(DenyReason::NotGlobal));
-        assert_eq!(p.admit(Some((Role::BlobMirror, "m1")), sa("8.8.4.4:443")), Admit::Denied(DenyReason::DenyCidr));
-        assert_eq!(p.admit(Some((Role::BlobMirror, "m1")), sa("8.8.4.8:443")), Admit::Role);
+        assert_eq!(
+            p.admit(rpc, sa("10.1.2.3:8545")),
+            Admit::Denied(DenyReason::NotGlobal)
+        );
+        assert_eq!(
+            p.admit(rpc, sa("[fd00::5]:8545")),
+            Admit::Denied(DenyReason::NotGlobal)
+        );
+        assert_eq!(
+            p.admit(Some((Role::Artifact, "hemi")), sa("203.0.113.7:443")),
+            Admit::Denied(DenyReason::NotGlobal)
+        );
+        assert_eq!(
+            p.admit(Some((Role::BlobMirror, "m1")), sa("8.8.4.4:443")),
+            Admit::Denied(DenyReason::DenyCidr)
+        );
+        assert_eq!(
+            p.admit(Some((Role::BlobMirror, "m1")), sa("8.8.4.8:443")),
+            Admit::Role
+        );
         let public = Some((Role::EvmRpc, "public"));
         assert_eq!(p.admit(public, sa("1.0.0.1:443")), Admit::Role);
-        assert_eq!(p.admit(public, sa("1.0.0.77:443")), Admit::Denied(DenyReason::OwnAddress));
-        assert_eq!(p.admit(public, sa("[64:ff9b::100:1]:443")), Admit::Role, "NAT64 of a public address");
-        assert_eq!(p.admit(public, sa("[::100:1]:443")), Admit::Denied(DenyReason::NotGlobal), "IPv4-compatible");
+        assert_eq!(
+            p.admit(public, sa("1.0.0.77:443")),
+            Admit::Denied(DenyReason::OwnAddress)
+        );
+        assert_eq!(
+            p.admit(public, sa("[64:ff9b::100:1]:443")),
+            Admit::Role,
+            "NAT64 of a public address"
+        );
+        assert_eq!(
+            p.admit(public, sa("[::100:1]:443")),
+            Admit::Denied(DenyReason::NotGlobal),
+            "IPv4-compatible"
+        );
         // The role-set check names the first non-public entry.
-        let (alias, why) = p.first_non_public_role().expect("10.1.0.0/16 is not public");
+        let (alias, why) = p
+            .first_non_public_role()
+            .expect("10.1.0.0/16 is not public");
         assert_eq!(alias, "base-archive");
         assert!(why.to_string().contains("10.1.0.0/16"), "{why}");
         assert_eq!(policy(NetMode::DevPrivate).first_non_public_role(), None);
-        let clean = EgressPolicy { roles: p.roles[3..].to_vec(), ..p.clone() };
-        assert!(clean.first_non_public_role().is_some(), "1.0.0.0/24 holds the own address 1.0.0.77");
-        let clean = EgressPolicy { facts: zkminer_netguard::HostFacts::empty(), ..clean };
+        let clean = EgressPolicy {
+            roles: p.roles[3..].to_vec(),
+            ..p.clone()
+        };
+        assert!(
+            clean.first_non_public_role().is_some(),
+            "1.0.0.0/24 holds the own address 1.0.0.77"
+        );
+        let clean = EgressPolicy {
+            facts: zkminer_netguard::HostFacts::empty(),
+            ..clean
+        };
         assert_eq!(clean.first_non_public_role(), None);
     }
 
@@ -553,21 +639,65 @@ mod tests {
         for mode in [NetMode::Public, NetMode::DevPrivate] {
             let p = policy(mode);
             assert_eq!(p.admit(None, sa("1.1.1.1:443")), Admit::Global);
-            assert_eq!(p.admit(None, sa("[2606:4700:4700::1111]:443")), Admit::Global);
-            assert_eq!(p.admit(None, sa("1.1.1.1:80")), Admit::Denied(DenyReason::WrongPort));
-            for s in ["10.1.2.3:443", "[::ffff:10.1.2.3]:443", "169.254.169.254:443", "[fd00:ec2::254]:443", "127.0.0.1:443", "[::808:808]:443"] {
-                assert_eq!(p.admit(None, sa(s)), Admit::Denied(DenyReason::NotGlobal), "{s}");
+            assert_eq!(
+                p.admit(None, sa("[2606:4700:4700::1111]:443")),
+                Admit::Global
+            );
+            assert_eq!(
+                p.admit(None, sa("1.1.1.1:80")),
+                Admit::Denied(DenyReason::WrongPort)
+            );
+            for s in [
+                "10.1.2.3:443",
+                "[::ffff:10.1.2.3]:443",
+                "169.254.169.254:443",
+                "[fd00:ec2::254]:443",
+                "127.0.0.1:443",
+                "[::808:808]:443",
+            ] {
+                assert_eq!(
+                    p.admit(None, sa(s)),
+                    Admit::Denied(DenyReason::NotGlobal),
+                    "{s}"
+                );
             }
-            assert_eq!(p.admit(None, sa("8.8.4.4:443")), Admit::Denied(DenyReason::DenyCidr));
-            assert_eq!(p.admit(None, sa("[::ffff:8.8.4.4]:443")), Admit::Denied(DenyReason::DenyCidr));
-            assert_eq!(p.admit(None, sa("[2a01:4f8::1]:443")), Admit::Denied(DenyReason::DenyCidr));
-            assert_eq!(p.admit(None, sa("9.9.9.9:443")), Admit::Denied(DenyReason::ConnectedPrefix));
-            assert_eq!(p.admit(None, sa("[2606:4700:aaaa::1]:443")), Admit::Denied(DenyReason::ConnectedPrefix));
-            assert_eq!(p.admit(None, sa("9.9.9.10:443")), Admit::Denied(DenyReason::OwnAddress));
+            assert_eq!(
+                p.admit(None, sa("8.8.4.4:443")),
+                Admit::Denied(DenyReason::DenyCidr)
+            );
+            assert_eq!(
+                p.admit(None, sa("[::ffff:8.8.4.4]:443")),
+                Admit::Denied(DenyReason::DenyCidr)
+            );
+            assert_eq!(
+                p.admit(None, sa("[2a01:4f8::1]:443")),
+                Admit::Denied(DenyReason::DenyCidr)
+            );
+            assert_eq!(
+                p.admit(None, sa("9.9.9.9:443")),
+                Admit::Denied(DenyReason::ConnectedPrefix)
+            );
+            assert_eq!(
+                p.admit(None, sa("[2606:4700:aaaa::1]:443")),
+                Admit::Denied(DenyReason::ConnectedPrefix)
+            );
+            assert_eq!(
+                p.admit(None, sa("9.9.9.10:443")),
+                Admit::Denied(DenyReason::OwnAddress)
+            );
             // Requester-derived connections never reach a role entry's address.
-            assert_eq!(p.admit(None, sa("8.8.4.8:443")), Admit::Denied(DenyReason::RoleOnly));
-            assert_eq!(p.admit(None, sa("1.0.0.1:443")), Admit::Denied(DenyReason::RoleOnly));
-            assert_eq!(p.admit(None, sa("203.0.113.7:443")), Admit::Denied(DenyReason::NotGlobal));
+            assert_eq!(
+                p.admit(None, sa("8.8.4.8:443")),
+                Admit::Denied(DenyReason::RoleOnly)
+            );
+            assert_eq!(
+                p.admit(None, sa("1.0.0.1:443")),
+                Admit::Denied(DenyReason::RoleOnly)
+            );
+            assert_eq!(
+                p.admit(None, sa("203.0.113.7:443")),
+                Admit::Denied(DenyReason::NotGlobal)
+            );
         }
     }
 
@@ -577,7 +707,12 @@ mod tests {
     fn embedded_forms_are_judged_as_their_v4_on_the_requester_path() {
         let p = EgressPolicy {
             mode: NetMode::Public,
-            roles: vec![RoleEntry { role: Role::EvmRpc, alias: "n".into(), prefixes: vec![pfx("8.8.8.8/32")], port: 443 }],
+            roles: vec![RoleEntry {
+                role: Role::EvmRpc,
+                alias: "n".into(),
+                prefixes: vec![pfx("8.8.8.8/32")],
+                port: 443,
+            }],
             deny: vec![pfx("8.8.4.4/32")],
             facts: zkminer_netguard::HostFacts::new(vec![pfx("9.9.9.0/24")], vec![]),
         };
@@ -595,7 +730,11 @@ mod tests {
         ] {
             assert_eq!(p.admit(None, sa(s)), Admit::Denied(why), "{s}");
         }
-        assert_eq!(p.admit(None, sa("[64:ff9b::101:101]:443")), Admit::Global, "an unrelated global v4 stays admitted");
+        assert_eq!(
+            p.admit(None, sa("[64:ff9b::101:101]:443")),
+            Admit::Global,
+            "an unrelated global v4 stays admitted"
+        );
     }
 
     /// DNS answers are held to the public floor in both modes.
@@ -603,7 +742,10 @@ mod tests {
     fn dns_admission_is_public_in_both_modes() {
         for mode in [NetMode::Public, NetMode::DevPrivate] {
             let p = EgressPolicy {
-                facts: zkminer_netguard::HostFacts::new(vec![pfx("9.9.9.0/24")], vec![ip("2a00:1450:4001::77")]),
+                facts: zkminer_netguard::HostFacts::new(
+                    vec![pfx("9.9.9.0/24")],
+                    vec![ip("2a00:1450:4001::77")],
+                ),
                 ..policy(mode)
             };
             for s in ["8.8.8.8", "2606:4700:4700::1111", "64:ff9b::101:101"] {

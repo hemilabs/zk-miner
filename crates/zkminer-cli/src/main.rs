@@ -9,7 +9,10 @@ mod logging;
 // risc0's test hooks (verifier trace, fault injection, the verifier model's ablation knobs) must
 // be off in every zk-miner build.
 const _: () = assert!(!risc0_zkvm::TEST_HOOKS, "a risc0 test hook is enabled");
-const _: () = assert!(!risc0_evm_model::TEST_HOOKS, "a risc0-evm-model test hook is enabled");
+const _: () = assert!(
+    !risc0_evm_model::TEST_HOOKS,
+    "a risc0-evm-model test hook is enabled"
+);
 
 /// Forwards each WARN/ERROR event whose message starts with `PAGE` to the dashboard's log (see
 /// `commands::run::note_page`).
@@ -1000,7 +1003,10 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                 .as_deref()
                 .map(commands::simulate::parse_po2_set)
                 .transpose()?;
-            anyhow::ensure!((14..=18).contains(&keccak_po2), "--keccak-po2 must be within 14..=18");
+            anyhow::ensure!(
+                (14..=18).contains(&keccak_po2),
+                "--keccak-po2 must be within 14..=18"
+            );
             let opts = commands::simulate_witness::WitnessSimOptions {
                 descriptor,
                 builder,
@@ -1081,7 +1087,7 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                     chain_id,
                     keystore,
                     #[cfg(target_os = "linux")]
-                    password_fd: _,
+                        password_fd: _,
                     #[cfg(windows)]
                     password_file,
                     router,
@@ -1095,7 +1101,11 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                 },
         } => {
             use commands::artifact::{plan::Kind, rpc_url_from, PublishOptions, RPC_URL_ENV};
-            let kind = if kind == "elf" { Kind::Elf } else { Kind::Builder };
+            let kind = if kind == "elf" {
+                Kind::Elf
+            } else {
+                Kind::Builder
+            };
             let rpc_url = rpc_url_from(rpc_url, rpc_url_file.as_deref(), Some(RPC_URL_ENV))?
                 .ok_or_else(|| {
                     anyhow::anyhow!("name the RPC with --rpc-url, --rpc-url-file or {RPC_URL_ENV}")
@@ -1167,18 +1177,24 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                 commands::witness::self_test(config_path, probe).await
             }
             WitnessCommand::Envelope { command } => match command {
-                EnvelopeCommand::Encode { spec, builder, out, descriptor_out, json } => {
-                    commands::witness_tools::envelope_encode(
-                        &spec,
-                        builder.as_deref(),
-                        out.as_deref(),
-                        descriptor_out.as_deref(),
-                        json,
-                    )
-                }
-                EnvelopeCommand::Decode { input, chain_id, json } => {
-                    commands::witness_tools::envelope_decode(&input, chain_id, json)
-                }
+                EnvelopeCommand::Encode {
+                    spec,
+                    builder,
+                    out,
+                    descriptor_out,
+                    json,
+                } => commands::witness_tools::envelope_encode(
+                    &spec,
+                    builder.as_deref(),
+                    out.as_deref(),
+                    descriptor_out.as_deref(),
+                    json,
+                ),
+                EnvelopeCommand::Decode {
+                    input,
+                    chain_id,
+                    json,
+                } => commands::witness_tools::envelope_decode(&input, chain_id, json),
             },
             WitnessCommand::Binding { command } => match command {
                 BindingCommand::Compute {
@@ -1197,7 +1213,13 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                         full_statement,
                         none,
                     };
-                    commands::witness_tools::binding_compute(&spec, &proof_system, program_id, assigned, json)
+                    commands::witness_tools::binding_compute(
+                        &spec,
+                        &proof_system,
+                        program_id,
+                        assigned,
+                        json,
+                    )
                 }
                 BindingCommand::Check {
                     descriptor,
@@ -1309,7 +1331,8 @@ mod tests {
 
     #[test]
     fn witness_subcommands_parse() {
-        let cli = Cli::try_parse_from(["zkminer", "witness", "init-store", "--dir", "/srv/r"]).unwrap();
+        let cli =
+            Cli::try_parse_from(["zkminer", "witness", "init-store", "--dir", "/srv/r"]).unwrap();
         match cli.command {
             Commands::Witness {
                 command:
@@ -1333,12 +1356,29 @@ mod tests {
         ));
         assert!(Cli::try_parse_from(["zkminer", "witness"]).is_err());
         let cli = Cli::try_parse_from([
-            "zkminer", "witness", "binding", "compute", "--word", "uint:1", "--word", "uint:2", "--no-prefix",
+            "zkminer",
+            "witness",
+            "binding",
+            "compute",
+            "--word",
+            "uint:1",
+            "--word",
+            "uint:2",
+            "--no-prefix",
         ])
         .unwrap();
         match cli.command {
             Commands::Witness {
-                command: WitnessCommand::Binding { command: BindingCommand::Compute { words, no_prefix, none, .. } },
+                command:
+                    WitnessCommand::Binding {
+                        command:
+                            BindingCommand::Compute {
+                                words,
+                                no_prefix,
+                                none,
+                                ..
+                            },
+                    },
             } => {
                 assert_eq!(words, ["uint:1", "uint:2"]);
                 assert!(no_prefix && !none);
@@ -1346,9 +1386,30 @@ mod tests {
             _ => panic!("not witness binding compute"),
         }
         // One binding form at a time.
-        assert!(Cli::try_parse_from(["zkminer", "witness", "binding", "compute", "--word", "uint:1", "--none"]).is_err());
-        assert!(Cli::try_parse_from(["zkminer", "witness", "envelope", "encode", "job.toml", "--descriptor-out", "d.json"]).is_ok());
-        assert!(Cli::try_parse_from(["zkminer", "witness", "envelope", "decode", "0x00", "--chain-id", "31337"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "zkminer", "witness", "binding", "compute", "--word", "uint:1", "--none"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "zkminer",
+            "witness",
+            "envelope",
+            "encode",
+            "job.toml",
+            "--descriptor-out",
+            "d.json"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "zkminer",
+            "witness",
+            "envelope",
+            "decode",
+            "0x00",
+            "--chain-id",
+            "31337"
+        ])
+        .is_ok());
     }
 
     #[test]
@@ -1471,12 +1532,35 @@ mod tests {
         assert!(Cli::try_parse_from(["zkminer", "simulate", "--job", "0x12"]).is_err());
         // Descriptor mode and its flags.
         let cli = Cli::try_parse_from([
-            "zkminer", "simulate", "--descriptor", "d.json", "--builder", "b.wasm", "--po2", "16..18", "--adversarial",
-            "--adversarial-secs", "60", "--providers", "a,b", "--scheme", "1",
+            "zkminer",
+            "simulate",
+            "--descriptor",
+            "d.json",
+            "--builder",
+            "b.wasm",
+            "--po2",
+            "16..18",
+            "--adversarial",
+            "--adversarial-secs",
+            "60",
+            "--providers",
+            "a,b",
+            "--scheme",
+            "1",
         ])
         .unwrap();
         match cli.command {
-            Commands::Simulate { descriptor, builder, po2, adversarial, adversarial_secs, providers, scheme, flips, .. } => {
+            Commands::Simulate {
+                descriptor,
+                builder,
+                po2,
+                adversarial,
+                adversarial_secs,
+                providers,
+                scheme,
+                flips,
+                ..
+            } => {
                 assert_eq!(descriptor, Some("d.json".into()));
                 assert_eq!(builder, Some("b.wasm".into()));
                 assert_eq!(po2.as_deref(), Some("16..18"));
@@ -1489,9 +1573,17 @@ mod tests {
             _ => panic!("not a simulate command"),
         }
         // Descriptor mode excludes the on-chain modes; its flags need it.
-        assert!(Cli::try_parse_from(["zkminer", "simulate", "--descriptor", "d.json", "--stdin"]).is_err());
-        assert!(Cli::try_parse_from(["zkminer", "simulate", "--stdin", "--builder", "b.wasm"]).is_err());
-        assert!(Cli::try_parse_from(["zkminer", "simulate", "--descriptor", "d", "--flips", "3"]).is_err());
+        assert!(
+            Cli::try_parse_from(["zkminer", "simulate", "--descriptor", "d.json", "--stdin"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["zkminer", "simulate", "--stdin", "--builder", "b.wasm"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["zkminer", "simulate", "--descriptor", "d", "--flips", "3"])
+                .is_err()
+        );
         // A header of 0 bytes pins nothing: refused, by simulate and by `binding check`.
         assert!(Cli::try_parse_from([
             "zkminer",

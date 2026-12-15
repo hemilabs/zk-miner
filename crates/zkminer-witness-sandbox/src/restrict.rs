@@ -131,7 +131,9 @@ pub fn restrict_self(profile: &Profile) -> Result<RestrictReport, SandboxError> 
     // No network filesystem within reach: a path lookup, which Landlock does not restrict, would
     // reach its server (see `crate::localfs`). The broker's paths are judged by `statfs` too.
     let granted: Vec<std::path::PathBuf> = match profile {
-        Profile::Broker { readable, writable } => readable.iter().chain(writable).cloned().collect(),
+        Profile::Broker { readable, writable } => {
+            readable.iter().chain(writable).cloned().collect()
+        }
         Profile::BuilderRunner | Profile::ExecuteWorker => Vec::new(),
     };
     crate::localfs::check_local_filesystems(&granted)?;
@@ -526,7 +528,9 @@ const ONE: [u8; 4] = ne_int(1);
 const LSRR_VIA_LOOPBACK: [u8; 8] = [1, 0x83, 7, 4, 127, 0, 0, 1];
 /// An IPv6 type-2 routing header (8 bytes and one address, `::1`): the kernel sends the
 /// segments to the address in the header.
-const RTHDR_TYPE2_LOOPBACK: [u8; 24] = [0, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+const RTHDR_TYPE2_LOOPBACK: [u8; 24] = [
+    0, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+];
 /// A `sockaddr_in6` for `::1`, port 0.
 const SOCKADDR_IN6_LOOPBACK: [u8; 28] = {
     let mut a = [0u8; 28];
@@ -545,39 +549,119 @@ const SOCKADDR_IN6_LOOPBACK: [u8; 28] = {
 /// `IPV6_UNICAST_IF`, `IPV6_NEXTHOP`, the TTLs; the others need a capability the sandboxes do not
 /// have.
 pub const REFUSED_SOCKET_OPTIONS: &[SocketOption] = &[
-    SocketOption { name: "IPV6_RTHDR", level: libc::IPPROTO_IPV6, option: libc::IPV6_RTHDR, value: &RTHDR_TYPE2_LOOPBACK },
+    SocketOption {
+        name: "IPV6_RTHDR",
+        level: libc::IPPROTO_IPV6,
+        option: libc::IPV6_RTHDR,
+        value: &RTHDR_TYPE2_LOOPBACK,
+    },
     SocketOption {
         name: "IPV6_2292RTHDR",
         level: libc::IPPROTO_IPV6,
         option: libc::IPV6_2292RTHDR,
         value: &RTHDR_TYPE2_LOOPBACK,
     },
-    SocketOption { name: "IP_OPTIONS", level: libc::IPPROTO_IP, option: libc::IP_OPTIONS, value: &LSRR_VIA_LOOPBACK },
-    SocketOption { name: "SO_BINDTODEVICE", level: libc::SOL_SOCKET, option: libc::SO_BINDTODEVICE, value: b"lo\0" },
-    SocketOption { name: "SO_BINDTOIFINDEX", level: libc::SOL_SOCKET, option: libc::SO_BINDTOIFINDEX, value: &ONE },
+    SocketOption {
+        name: "IP_OPTIONS",
+        level: libc::IPPROTO_IP,
+        option: libc::IP_OPTIONS,
+        value: &LSRR_VIA_LOOPBACK,
+    },
+    SocketOption {
+        name: "SO_BINDTODEVICE",
+        level: libc::SOL_SOCKET,
+        option: libc::SO_BINDTODEVICE,
+        value: b"lo\0",
+    },
+    SocketOption {
+        name: "SO_BINDTOIFINDEX",
+        level: libc::SOL_SOCKET,
+        option: libc::SO_BINDTOIFINDEX,
+        value: &ONE,
+    },
     // The interface index in network byte order.
-    SocketOption { name: "IP_UNICAST_IF", level: libc::IPPROTO_IP, option: libc::IP_UNICAST_IF, value: &[0, 0, 0, 1] },
-    SocketOption { name: "IPV6_UNICAST_IF", level: libc::IPPROTO_IPV6, option: libc::IPV6_UNICAST_IF, value: &ONE },
+    SocketOption {
+        name: "IP_UNICAST_IF",
+        level: libc::IPPROTO_IP,
+        option: libc::IP_UNICAST_IF,
+        value: &[0, 0, 0, 1],
+    },
+    SocketOption {
+        name: "IPV6_UNICAST_IF",
+        level: libc::IPPROTO_IPV6,
+        option: libc::IPV6_UNICAST_IF,
+        value: &ONE,
+    },
     SocketOption {
         name: "IPV6_NEXTHOP",
         level: libc::IPPROTO_IPV6,
         option: libc::IPV6_NEXTHOP,
         value: &SOCKADDR_IN6_LOOPBACK,
     },
-    SocketOption { name: "IP_TRANSPARENT", level: libc::IPPROTO_IP, option: libc::IP_TRANSPARENT, value: &ONE },
-    SocketOption { name: "SO_MARK", level: libc::SOL_SOCKET, option: libc::SO_MARK, value: &ONE },
-    SocketOption { name: "SO_DONTROUTE", level: libc::SOL_SOCKET, option: libc::SO_DONTROUTE, value: &ONE },
-    SocketOption { name: "SO_PRIORITY", level: libc::SOL_SOCKET, option: libc::SO_PRIORITY, value: &ONE },
-    SocketOption { name: "IP_TTL", level: libc::IPPROTO_IP, option: libc::IP_TTL, value: &ONE },
-    SocketOption { name: "IPV6_UNICAST_HOPS", level: libc::IPPROTO_IPV6, option: libc::IPV6_UNICAST_HOPS, value: &ONE },
-    SocketOption { name: "TCP_ULP", level: libc::IPPROTO_TCP, option: libc::TCP_ULP, value: b"tls\0" },
-    SocketOption { name: "TCP_MAXSEG", level: libc::IPPROTO_TCP, option: libc::TCP_MAXSEG, value: &ne_int(536) },
+    SocketOption {
+        name: "IP_TRANSPARENT",
+        level: libc::IPPROTO_IP,
+        option: libc::IP_TRANSPARENT,
+        value: &ONE,
+    },
+    SocketOption {
+        name: "SO_MARK",
+        level: libc::SOL_SOCKET,
+        option: libc::SO_MARK,
+        value: &ONE,
+    },
+    SocketOption {
+        name: "SO_DONTROUTE",
+        level: libc::SOL_SOCKET,
+        option: libc::SO_DONTROUTE,
+        value: &ONE,
+    },
+    SocketOption {
+        name: "SO_PRIORITY",
+        level: libc::SOL_SOCKET,
+        option: libc::SO_PRIORITY,
+        value: &ONE,
+    },
+    SocketOption {
+        name: "IP_TTL",
+        level: libc::IPPROTO_IP,
+        option: libc::IP_TTL,
+        value: &ONE,
+    },
+    SocketOption {
+        name: "IPV6_UNICAST_HOPS",
+        level: libc::IPPROTO_IPV6,
+        option: libc::IPV6_UNICAST_HOPS,
+        value: &ONE,
+    },
+    SocketOption {
+        name: "TCP_ULP",
+        level: libc::IPPROTO_TCP,
+        option: libc::TCP_ULP,
+        value: b"tls\0",
+    },
+    SocketOption {
+        name: "TCP_MAXSEG",
+        level: libc::IPPROTO_TCP,
+        option: libc::TCP_MAXSEG,
+        value: &ne_int(536),
+    },
 ];
 
 /// A socket timeout as the runner and the worker set it: 5 s, as a 64-bit `timeval`.
 pub const SOCKET_TIMEOUT_OPTIONS: [SocketOption; 2] = [
-    SocketOption { name: "SO_RCVTIMEO", level: libc::SOL_SOCKET, option: SOCKET_TIMEOUTS[0], value: &TIMEVAL_5S },
-    SocketOption { name: "SO_SNDTIMEO", level: libc::SOL_SOCKET, option: SOCKET_TIMEOUTS[1], value: &TIMEVAL_5S },
+    SocketOption {
+        name: "SO_RCVTIMEO",
+        level: libc::SOL_SOCKET,
+        option: SOCKET_TIMEOUTS[0],
+        value: &TIMEVAL_5S,
+    },
+    SocketOption {
+        name: "SO_SNDTIMEO",
+        level: libc::SOL_SOCKET,
+        option: SOCKET_TIMEOUTS[1],
+        value: &TIMEVAL_5S,
+    },
 ];
 const TIMEVAL_5S: [u8; 16] = {
     let mut t = [0u8; 16];
@@ -591,13 +675,25 @@ const TIMEVAL_5S: [u8; 16] = {
 };
 
 /// The one socket option the broker may set (on the sockets the connector hands it).
-pub const BROKER_SOCKET_OPTION: SocketOption =
-    SocketOption { name: "TCP_NODELAY", level: libc::IPPROTO_TCP, option: libc::TCP_NODELAY, value: &ONE };
+pub const BROKER_SOCKET_OPTION: SocketOption = SocketOption {
+    name: "TCP_NODELAY",
+    level: libc::IPPROTO_TCP,
+    option: libc::TCP_NODELAY,
+    value: &ONE,
+};
 
 /// `setsockopt(fd, o.level, o.option, o.value)`: `Ok(())` or the errno.
 pub fn set_socket_option(fd: std::os::fd::RawFd, o: &SocketOption) -> Result<(), i32> {
     // SAFETY: `o.value` is a valid buffer of its stated length; the kernel only reads it.
-    let r = unsafe { libc::setsockopt(fd, o.level, o.option, o.value.as_ptr().cast(), o.value.len() as libc::socklen_t) };
+    let r = unsafe {
+        libc::setsockopt(
+            fd,
+            o.level,
+            o.option,
+            o.value.as_ptr().cast(),
+            o.value.len() as libc::socklen_t,
+        )
+    };
     if r == 0 {
         Ok(())
     } else {
@@ -860,7 +956,10 @@ fn conditional_denials(profile: &Profile) -> Result<Vec<(i64, Vec<SeccompRule>)>
     // the caller itself (0, or its own pid, fixed when the filter is built in that process).
     let me = u64::from(std::process::id());
     for nr in [libc::SYS_getsid, libc::SYS_getpgid] {
-        v.push((nr, vec![rule(vec![cond(0, Dword, Ne, 0)?, cond(0, Dword, Ne, me)?])?]));
+        v.push((
+            nr,
+            vec![rule(vec![cond(0, Dword, Ne, 0)?, cond(0, Dword, Ne, me)?])?],
+        ));
     }
     if matches!(profile, Profile::Broker { .. }) {
         // All arguments are `int`s: the kernel ignores their upper 32 bits, and so do these
@@ -892,7 +991,12 @@ fn conditional_denials(profile: &Profile) -> Result<Vec<(i64, Vec<SeccompRule>)>
             libc::SYS_setsockopt,
             vec![
                 rule(vec![cond(1, Dword, Ne, libc::SOL_SOCKET as u64)?])?,
-                rule(SOCKET_TIMEOUTS.iter().map(|&t| cond(2, Dword, Ne, t as u64)).collect::<Result<_, _>>()?)?,
+                rule(
+                    SOCKET_TIMEOUTS
+                        .iter()
+                        .map(|&t| cond(2, Dword, Ne, t as u64))
+                        .collect::<Result<_, _>>()?,
+                )?,
             ],
         ));
     }
@@ -1502,7 +1606,11 @@ mod tests {
         let runner = seccomp_filters(&Profile::BuilderRunner).unwrap();
         let socket_cases: Vec<(&str, [u64; 3], u32)> = vec![
             ("tcp", [u(AF_INET), u(SOCK_STREAM), 0], ERRNO_EPERM),
-            ("tcp flags", [u(AF_INET), u(SOCK_STREAM) | flags, 0], ERRNO_EPERM),
+            (
+                "tcp flags",
+                [u(AF_INET), u(SOCK_STREAM) | flags, 0],
+                ERRNO_EPERM,
+            ),
             (
                 "tcp6 IPPROTO_TCP",
                 [u(AF_INET6), u(SOCK_STREAM) | flags, u(IPPROTO_TCP)],
@@ -1618,8 +1726,16 @@ mod tests {
         // `connect` it cannot disconnect one with AF_UNSPEC and aim it elsewhere), and no server
         // side.
         for nr in [SYS_connect, SYS_bind, SYS_listen, SYS_accept, SYS_accept4] {
-            assert_eq!(call(&b, nr, [3, 0x1000, 16, 0, 0, 0]), ERRNO_EPERM, "broker {nr}");
-            assert_eq!(call(&runner, nr, [3, 0x1000, 16, 0, 0, 0]), ERRNO_EPERM, "runner {nr}");
+            assert_eq!(
+                call(&b, nr, [3, 0x1000, 16, 0, 0, 0]),
+                ERRNO_EPERM,
+                "broker {nr}"
+            );
+            assert_eq!(
+                call(&runner, nr, [3, 0x1000, 16, 0, 0, 0]),
+                ERRNO_EPERM,
+                "runner {nr}"
+            );
         }
     }
 
@@ -1636,16 +1752,61 @@ mod tests {
         for f in [&b, &sealed] {
             assert_eq!(call(f, SYS_setsockopt, nodelay), ALLOW);
             // The kernel takes `int`s: bits above them are not part of the level or the name.
-            assert_eq!(call(f, SYS_setsockopt, [5, (1 << 32) | u(IPPROTO_TCP), (7 << 32) | u(TCP_NODELAY), 0x1000, 4, 0]), ALLOW);
+            assert_eq!(
+                call(
+                    f,
+                    SYS_setsockopt,
+                    [
+                        5,
+                        (1 << 32) | u(IPPROTO_TCP),
+                        (7 << 32) | u(TCP_NODELAY),
+                        0x1000,
+                        4,
+                        0
+                    ]
+                ),
+                ALLOW
+            );
             for o in REFUSED_SOCKET_OPTIONS {
-                assert_eq!(call(f, SYS_setsockopt, [5, u(o.level), u(o.option), 0x1000, 4, 0]), ERRNO_EPERM, "broker {}", o.name);
+                assert_eq!(
+                    call(
+                        f,
+                        SYS_setsockopt,
+                        [5, u(o.level), u(o.option), 0x1000, 4, 0]
+                    ),
+                    ERRNO_EPERM,
+                    "broker {}",
+                    o.name
+                );
             }
             // TCP_NODELAY's number at another level, and other TCP options.
-            for (level, opt) in [(SOL_SOCKET, TCP_NODELAY), (IPPROTO_IP, TCP_NODELAY), (IPPROTO_IPV6, TCP_NODELAY), (SOL_TCP, TCP_KEEPIDLE), (SOL_TCP, TCP_USER_TIMEOUT), (SOL_TCP, 19 /* TCP_REPAIR */), (SOL_TCP, TCP_FASTOPEN_CONNECT), (SOL_TCP, TCP_MD5SIG), (0, 0), (-1, TCP_NODELAY)] {
-                assert_eq!(call(f, SYS_setsockopt, [5, u(level), u(opt), 0x1000, 4, 0]), ERRNO_EPERM, "broker {level}/{opt}");
+            for (level, opt) in [
+                (SOL_SOCKET, TCP_NODELAY),
+                (IPPROTO_IP, TCP_NODELAY),
+                (IPPROTO_IPV6, TCP_NODELAY),
+                (SOL_TCP, TCP_KEEPIDLE),
+                (SOL_TCP, TCP_USER_TIMEOUT),
+                (SOL_TCP, 19 /* TCP_REPAIR */),
+                (SOL_TCP, TCP_FASTOPEN_CONNECT),
+                (SOL_TCP, TCP_MD5SIG),
+                (0, 0),
+                (-1, TCP_NODELAY),
+            ] {
+                assert_eq!(
+                    call(f, SYS_setsockopt, [5, u(level), u(opt), 0x1000, 4, 0]),
+                    ERRNO_EPERM,
+                    "broker {level}/{opt}"
+                );
             }
             // Reading options stays.
-            assert_eq!(call(f, SYS_getsockopt, [5, u(SOL_SOCKET), u(SO_TYPE), 0x1000, 0x2000, 0]), ALLOW);
+            assert_eq!(
+                call(
+                    f,
+                    SYS_getsockopt,
+                    [5, u(SOL_SOCKET), u(SO_TYPE), 0x1000, 0x2000, 0]
+                ),
+                ALLOW
+            );
         }
         // std's timeouts are the ones the runner and the worker may set.
         assert!(SOCKET_TIMEOUTS.contains(&SO_RCVTIMEO) && SOCKET_TIMEOUTS.contains(&SO_SNDTIMEO));
@@ -1653,21 +1814,56 @@ mod tests {
             let f = seccomp_filters(&p).unwrap();
             assert_eq!(call(&f, SYS_setsockopt, nodelay), ERRNO_EPERM, "{p:?}");
             for o in REFUSED_SOCKET_OPTIONS {
-                assert_eq!(call(&f, SYS_setsockopt, [5, u(o.level), u(o.option), 0x1000, 4, 0]), ERRNO_EPERM, "{p:?} {}", o.name);
+                assert_eq!(
+                    call(
+                        &f,
+                        SYS_setsockopt,
+                        [5, u(o.level), u(o.option), 0x1000, 4, 0]
+                    ),
+                    ERRNO_EPERM,
+                    "{p:?} {}",
+                    o.name
+                );
             }
             for t in SOCKET_TIMEOUTS {
-                assert_eq!(call(&f, SYS_setsockopt, [5, u(SOL_SOCKET), u(t), 0x1000, 16, 0]), ALLOW, "{p:?} timeout {t}");
+                assert_eq!(
+                    call(&f, SYS_setsockopt, [5, u(SOL_SOCKET), u(t), 0x1000, 16, 0]),
+                    ALLOW,
+                    "{p:?} timeout {t}"
+                );
                 // The same numbers at another level.
                 for level in [IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP] {
-                    assert_eq!(call(&f, SYS_setsockopt, [5, u(level), u(t), 0x1000, 16, 0]), ERRNO_EPERM, "{p:?} {level}/{t}");
+                    assert_eq!(
+                        call(&f, SYS_setsockopt, [5, u(level), u(t), 0x1000, 16, 0]),
+                        ERRNO_EPERM,
+                        "{p:?} {level}/{t}"
+                    );
                 }
             }
-            for opt in [SO_SNDBUF, SO_RCVBUF, SO_KEEPALIVE, SO_REUSEADDR, SO_PASSCRED, SO_ATTACH_FILTER] {
-                assert_eq!(call(&f, SYS_setsockopt, [5, u(SOL_SOCKET), u(opt), 0x1000, 4, 0]), ERRNO_EPERM, "{p:?} {opt}");
+            for opt in [
+                SO_SNDBUF,
+                SO_RCVBUF,
+                SO_KEEPALIVE,
+                SO_REUSEADDR,
+                SO_PASSCRED,
+                SO_ATTACH_FILTER,
+            ] {
+                assert_eq!(
+                    call(&f, SYS_setsockopt, [5, u(SOL_SOCKET), u(opt), 0x1000, 4, 0]),
+                    ERRNO_EPERM,
+                    "{p:?} {opt}"
+                );
             }
         }
         // The broker sets no timeout.
-        assert_eq!(call(&b, SYS_setsockopt, [5, u(SOL_SOCKET), u(SO_RCVTIMEO), 0x1000, 16, 0]), ERRNO_EPERM);
+        assert_eq!(
+            call(
+                &b,
+                SYS_setsockopt,
+                [5, u(SOL_SOCKET), u(SO_RCVTIMEO), 0x1000, 16, 0]
+            ),
+            ERRNO_EPERM
+        );
         // The list holds the options that re-route a connected socket, and not the broker's own.
         for name in [
             "IPV6_RTHDR",
@@ -1681,11 +1877,15 @@ mod tests {
             "IP_TRANSPARENT",
             "SO_MARK",
         ] {
-            assert!(REFUSED_SOCKET_OPTIONS.iter().any(|o| o.name == name), "{name}");
+            assert!(
+                REFUSED_SOCKET_OPTIONS.iter().any(|o| o.name == name),
+                "{name}"
+            );
         }
         assert!(!REFUSED_SOCKET_OPTIONS
             .iter()
-            .any(|o| o.level == BROKER_SOCKET_OPTION.level && o.option == BROKER_SOCKET_OPTION.option));
+            .any(|o| o.level == BROKER_SOCKET_OPTION.level
+                && o.option == BROKER_SOCKET_OPTION.option));
     }
 
     /// After `seal_socket_creation` the broker cannot make even a Unix stream pair.
@@ -1693,12 +1893,23 @@ mod tests {
     fn the_seal_denies_every_socket_call() {
         use libc::*;
         let mut f = seccomp_filters(&broker()).unwrap();
-        let pair = [u64::from(AF_UNIX as u32), u64::from(SOCK_STREAM as u32), 0, 0x1000, 0, 0];
+        let pair = [
+            u64::from(AF_UNIX as u32),
+            u64::from(SOCK_STREAM as u32),
+            0,
+            0x1000,
+            0,
+            0,
+        ];
         assert_eq!(call(&f, SYS_socketpair, pair), ALLOW);
         f.push(sealed_sockets_filter().unwrap());
         assert_eq!(call(&f, SYS_socketpair, pair), ERRNO_EPERM);
         for &(name, nr) in SEALED_SOCKET_SYSCALLS {
-            assert_eq!(call(&f, nr, [3, 0x1000, 16, 0, 0, 0]), ERRNO_EPERM, "{name}");
+            assert_eq!(
+                call(&f, nr, [3, 0x1000, 16, 0, 0, 0]),
+                ERRNO_EPERM,
+                "{name}"
+            );
         }
         assert_eq!(call(&f, SYS_read, [3, 0x1000, 16, 0, 0, 0]), ALLOW);
         assert_eq!(call(&f, SYS_sendmsg, [3, 0x1000, 0, 0, 0, 0]), ALLOW);
@@ -1714,15 +1925,36 @@ mod tests {
             let f = seccomp_filters(&p).unwrap();
             for nr in [SYS_getsid, SYS_getpgid] {
                 assert_eq!(call(&f, nr, [0; 6]), ALLOW, "{p:?} {nr} self (0)");
-                assert_eq!(call(&f, nr, [me, 0, 0, 0, 0, 0]), ALLOW, "{p:?} {nr} own pid");
-                assert_eq!(call(&f, nr, [1, 0, 0, 0, 0, 0]), ERRNO_EPERM, "{p:?} {nr} init");
-                assert_eq!(call(&f, nr, [me + 1, 0, 0, 0, 0, 0]), ERRNO_EPERM, "{p:?} {nr} other");
+                assert_eq!(
+                    call(&f, nr, [me, 0, 0, 0, 0, 0]),
+                    ALLOW,
+                    "{p:?} {nr} own pid"
+                );
+                assert_eq!(
+                    call(&f, nr, [1, 0, 0, 0, 0, 0]),
+                    ERRNO_EPERM,
+                    "{p:?} {nr} init"
+                );
+                assert_eq!(
+                    call(&f, nr, [me + 1, 0, 0, 0, 0, 0]),
+                    ERRNO_EPERM,
+                    "{p:?} {nr} other"
+                );
             }
-            assert_eq!(call(&f, SYS_LSM_SET_SELF_ATTR, [0; 6]), ERRNO_EPERM, "{p:?}");
+            assert_eq!(
+                call(&f, SYS_LSM_SET_SELF_ATTR, [0; 6]),
+                ERRNO_EPERM,
+                "{p:?}"
+            );
         }
         for p in [Profile::BuilderRunner, Profile::ExecuteWorker] {
             let f = seccomp_filters(&p).unwrap();
-            let mut nrs = vec![SYS_STATMOUNT, SYS_LISTMOUNT, SYS_LSM_GET_SELF_ATTR, SYS_LSM_LIST_MODULES];
+            let mut nrs = vec![
+                SYS_STATMOUNT,
+                SYS_LISTMOUNT,
+                SYS_LSM_GET_SELF_ATTR,
+                SYS_LSM_LIST_MODULES,
+            ];
             #[cfg(target_arch = "x86_64")]
             nrs.extend([SYS_ustat, SYS_sysfs]);
             for nr in nrs {

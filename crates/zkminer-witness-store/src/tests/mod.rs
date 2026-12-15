@@ -31,7 +31,10 @@ pub(crate) fn defect(e: StoreError) -> Defect {
 
 pub(crate) fn poisoned<T: std::fmt::Debug>(r: Result<T, StoreError>) {
     match r {
-        Err(StoreError::Unavailable { kind: UnavailableKind::Poisoned, .. }) => {}
+        Err(StoreError::Unavailable {
+            kind: UnavailableKind::Poisoned,
+            ..
+        }) => {}
         other => panic!("expected Unavailable(Poisoned), got {other:?}"),
     }
 }

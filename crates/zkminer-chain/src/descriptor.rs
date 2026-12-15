@@ -488,7 +488,11 @@ async fn decode_descriptor_from_tx(
         .and_then(|v: &serde_json::Value| v.as_str())
         .ok_or_else(|| undecodable(format!("submitting tx {tx_hash} carries no `input` field")))?
         .parse()
-        .map_err(|e| undecodable(format!("submitting tx {tx_hash} has unparsable `input`: {e}")))?;
+        .map_err(|e| {
+            undecodable(format!(
+                "submitting tx {tx_hash} has unparsable `input`: {e}"
+            ))
+        })?;
     let calldata = &calldata[..];
     // `to` is null for a contract creation; an address that does not parse is treated the same (not
     // the router), which only ever makes the form Unsupported.
@@ -660,9 +664,13 @@ mod tests {
         // from a transient fetch error by `downcast_ref::<UndecodableDescriptor>()` on the propagated
         // anyhow::Error, and negative-caches only on the permanent one. Guard that contract: the typed
         // error must survive the `.into()` + `?` propagation used on the authoritative scan path.
-        let err: anyhow::Error = UndecodableDescriptor("Unsupported submit selector 0xdeadbeef".into()).into();
+        let err: anyhow::Error =
+            UndecodableDescriptor("Unsupported submit selector 0xdeadbeef".into()).into();
         let got = err.downcast_ref::<UndecodableDescriptor>();
-        assert!(got.is_some(), "UndecodableDescriptor must downcast through anyhow");
+        assert!(
+            got.is_some(),
+            "UndecodableDescriptor must downcast through anyhow"
+        );
         assert!(
             format!("{err:#}").contains("Unsupported submit selector"),
             "the message must be preserved for the sanitized log"
@@ -680,7 +688,9 @@ mod tests {
     /// removed log says nothing.
     #[test]
     fn only_the_routers_job_submitted_for_the_job_makes_a_hint_the_submit_tx() {
-        let router: Address = "0x00000000000000000000000000000000000000a1".parse().unwrap();
+        let router: Address = "0x00000000000000000000000000000000000000a1"
+            .parse()
+            .unwrap();
         let job = B256::repeat_byte(0x22);
         let log = |address: Address, topic0: B256, topic1: B256, removed: bool| {
             serde_json::json!({
@@ -689,10 +699,17 @@ mod tests {
                 "removed": removed,
             })
         };
-        let receipt = |logs: Vec<serde_json::Value>| serde_json::json!({ "status": "0x1", "logs": logs });
+        let receipt =
+            |logs: Vec<serde_json::Value>| serde_json::json!({ "status": "0x1", "logs": logs });
         let t = job_submitted_topic();
-        let other: Address = "0x00000000000000000000000000000000000000b2".parse().unwrap();
-        assert!(receipt_emits_job_submitted(&receipt(vec![log(router, t, job, false)]), router, job));
+        let other: Address = "0x00000000000000000000000000000000000000b2"
+            .parse()
+            .unwrap();
+        assert!(receipt_emits_job_submitted(
+            &receipt(vec![log(router, t, job, false)]),
+            router,
+            job
+        ));
         // Beside other logs, in any position.
         assert!(receipt_emits_job_submitted(
             &receipt(vec![log(other, t, job, false), log(router, t, job, false)]),
@@ -705,14 +722,25 @@ mod tests {
             log(router, t, B256::repeat_byte(0x33), false),
             log(router, t, job, true),
         ] {
-            assert!(!receipt_emits_job_submitted(&receipt(vec![wrong.clone()]), router, job), "{wrong}");
+            assert!(
+                !receipt_emits_job_submitted(&receipt(vec![wrong.clone()]), router, job),
+                "{wrong}"
+            );
         }
         assert!(!receipt_emits_job_submitted(&receipt(vec![]), router, job));
-        assert!(!receipt_emits_job_submitted(&serde_json::json!({}), router, job));
+        assert!(!receipt_emits_job_submitted(
+            &serde_json::json!({}),
+            router,
+            job
+        ));
         // Address case does not matter (nodes answer lower case; a checksum parses the same).
         let mut upper = log(router, t, job, false);
         upper["address"] = serde_json::json!("0x00000000000000000000000000000000000000A1");
-        assert!(receipt_emits_job_submitted(&receipt(vec![upper]), router, job));
+        assert!(receipt_emits_job_submitted(
+            &receipt(vec![upper]),
+            router,
+            job
+        ));
     }
 
     fn router_abi() -> alloy::json_abi::JsonAbi {
@@ -891,10 +919,16 @@ mod tests {
         let d = full_descriptor();
         let mut other_fields = d.clone();
         other_fields.journalFields = B256::repeat_byte(0x56);
-        assert_ne!(compute_descriptor_hash(&d), compute_descriptor_hash(&other_fields));
+        assert_ne!(
+            compute_descriptor_hash(&d),
+            compute_descriptor_hash(&other_fields)
+        );
         let mut other_ejh = d.clone();
         other_ejh.expectedJournalHash = B256::repeat_byte(0x34);
-        assert_ne!(compute_descriptor_hash(&d), compute_descriptor_hash(&other_ejh));
+        assert_ne!(
+            compute_descriptor_hash(&d),
+            compute_descriptor_hash(&other_ejh)
+        );
     }
 
     #[test]
@@ -938,7 +972,11 @@ mod tests {
             d.journalFields,
         );
         let reference_encoded = reference_tuple.abi_encode();
-        assert_eq!(reference_encoded.len(), 320, "abi.encode of 10 fixed-size values is 320 bytes");
+        assert_eq!(
+            reference_encoded.len(),
+            320,
+            "abi.encode of 10 fixed-size values is 320 bytes"
+        );
         assert_eq!(compute_descriptor_hash(&d), keccak256(&reference_encoded));
     }
 
@@ -952,10 +990,9 @@ mod tests {
         let vkey: B256 = "0x00122a038d1d9663aa5bd7cbd78d74f71c5e878ed253458363d8cb3ea9dafe7f"
             .parse()
             .unwrap();
-        let journal = alloy::hex::decode(
-            "48656d6950726f766520535031206e6f6e636520666978747572652076310000",
-        )
-        .unwrap();
+        let journal =
+            alloy::hex::decode("48656d6950726f766520535031206e6f6e636520666978747572652076310000")
+                .unwrap();
         let sp1_plonk_v1 = keccak256("sp1.plonk.v1");
         let domain = keccak256("HemiProve.JournalPredicate.v1");
         assert_eq!(
@@ -993,7 +1030,9 @@ mod tests {
             "descriptorHash pinned by the contract test suite"
         );
         // jobId = keccak256(abi.encode(chainid, router, uint48 jobIndex, descriptorHash)).
-        let router: Address = "0xC353289ef20D8846Fd7cf3c50111a16f06C3CbC7".parse().unwrap();
+        let router: Address = "0xC353289ef20D8846Fd7cf3c50111a16f06C3CbC7"
+            .parse()
+            .unwrap();
         let job_id = keccak256(
             (
                 alloy::primitives::U256::from(743111u64),

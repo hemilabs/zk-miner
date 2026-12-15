@@ -34,8 +34,13 @@ impl HemiCodeLocator {
         if b.len() > MAX_LOCATOR_LEN {
             return Err(LocatorError::TooLong);
         }
-        let rest = b.strip_prefix(HEMI_CODE_PREFIX.as_bytes()).ok_or(LocatorError::Prefix)?;
-        let digits_end = rest.iter().position(|c| !c.is_ascii_digit()).unwrap_or(rest.len());
+        let rest = b
+            .strip_prefix(HEMI_CODE_PREFIX.as_bytes())
+            .ok_or(LocatorError::Prefix)?;
+        let digits_end = rest
+            .iter()
+            .position(|c| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
         let digits = &rest[..digits_end];
         if digits.is_empty() || digits.len() > 20 || digits[0] == b'0' {
             return Err(LocatorError::ChainId);
@@ -47,7 +52,9 @@ impl HemiCodeLocator {
                 .and_then(|v| v.checked_add(u64::from(d - b'0')))
                 .ok_or(LocatorError::ChainId)?;
         }
-        let rest = rest[digits_end..].strip_prefix(b"/0x").ok_or(LocatorError::Separator)?;
+        let rest = rest[digits_end..]
+            .strip_prefix(b"/0x")
+            .ok_or(LocatorError::Separator)?;
         if rest.len() != 40 || !rest.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
             return Err(LocatorError::Address);
         }
@@ -57,12 +64,19 @@ impl HemiCodeLocator {
             let lo = hex_val(pair[1]);
             addr[i] = (hi << 4) | lo;
         }
-        Ok(Self { chain_id, manifest: Address::from(addr) })
+        Ok(Self {
+            chain_id,
+            manifest: Address::from(addr),
+        })
     }
 
     /// The canonical string form.
     pub fn to_uri(&self) -> String {
-        format!("{HEMI_CODE_PREFIX}{}/0x{}", self.chain_id, hex::encode(self.manifest.as_slice()))
+        format!(
+            "{HEMI_CODE_PREFIX}{}/0x{}",
+            self.chain_id,
+            hex::encode(self.manifest.as_slice())
+        )
     }
 }
 

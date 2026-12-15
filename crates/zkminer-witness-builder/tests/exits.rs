@@ -17,35 +17,62 @@ fn engine_features_are_exactly_the_profile() {
 
 #[test]
 fn ok_when_run_returns_zero() {
-    let o = run_module(&module(r#"(func (export "run") (result i32) (i32.const 0))"#), cfg());
+    let o = run_module(
+        &module(r#"(func (export "run") (result i32) (i32.const 0))"#),
+        cfg(),
+    );
     assert_eq!(o.code(), exit::OK);
     assert!(o.summary.fuel_used > 0);
-    assert_eq!((o.summary.fetches, o.summary.witness_bytes, o.summary.transient), (0, 0, false));
+    assert_eq!(
+        (
+            o.summary.fetches,
+            o.summary.witness_bytes,
+            o.summary.transient
+        ),
+        (0, 0, false)
+    );
 }
 
 #[test]
 fn nonzero_return() {
-    let o = run_module(&module(r#"(func (export "run") (result i32) (i32.const 7))"#), cfg());
+    let o = run_module(
+        &module(r#"(func (export "run") (result i32) (i32.const 7))"#),
+        cfg(),
+    );
     assert_eq!(o.code(), exit::NONZERO_RETURN);
-    let o = run_module(&module(r#"(func (export "run") (result i32) (i32.const -1))"#), cfg());
+    let o = run_module(
+        &module(r#"(func (export "run") (result i32) (i32.const -1))"#),
+        cfg(),
+    );
     assert_eq!(o.code(), exit::NONZERO_RETURN);
 }
 
 #[test]
 fn trap() {
-    let o = run_module(&module(r#"(func (export "run") (result i32) unreachable)"#), cfg());
+    let o = run_module(
+        &module(r#"(func (export "run") (result i32) unreachable)"#),
+        cfg(),
+    );
     assert_eq!(o.code(), exit::TRAP);
-    let o = run_module(&module(r#"(func (export "run") (result i32) (i32.div_u (i32.const 1) (i32.const 0)))"#), cfg());
+    let o = run_module(
+        &module(r#"(func (export "run") (result i32) (i32.div_u (i32.const 1) (i32.const 0)))"#),
+        cfg(),
+    );
     assert_eq!(o.code(), exit::TRAP);
     // Native stack exhaustion (max_wasm_stack) is a trap too.
-    let o = run_module(&module(r#"(func $f (export "run") (result i32) (call $f))"#), cfg());
+    let o = run_module(
+        &module(r#"(func $f (export "run") (result i32) (call $f))"#),
+        cfg(),
+    );
     assert_eq!(o.code(), exit::TRAP);
 }
 
 #[test]
 fn trap_in_the_start_function() {
     let o = run_module(
-        &module(r#"(func $s unreachable) (start $s) (func (export "run") (result i32) (i32.const 0))"#),
+        &module(
+            r#"(func $s unreachable) (start $s) (func (export "run") (result i32) (i32.const 0))"#,
+        ),
         cfg(),
     );
     assert_eq!(o.code(), exit::TRAP);
@@ -66,10 +93,12 @@ fn memory_grow_beyond_the_clamp_fails_then_a_trap_is_memory() {
     assert_eq!(o.code(), exit::MEMORY);
 
     // A denied growth alone does not fail a run that then succeeds.
-    let body = r#"(func (export "run") (result i32) (drop (memory.grow (i32.const 100))) (i32.const 0))"#;
+    let body =
+        r#"(func (export "run") (result i32) (drop (memory.grow (i32.const 100))) (i32.const 0))"#;
     assert_eq!(run_module(&module(body), c).code(), exit::OK);
     // Nor does it turn a non-zero return or fuel into MEMORY.
-    let body = r#"(func (export "run") (result i32) (drop (memory.grow (i32.const 100))) (i32.const 3))"#;
+    let body =
+        r#"(func (export "run") (result i32) (drop (memory.grow (i32.const 100))) (i32.const 3))"#;
     assert_eq!(run_module(&module(body), c).code(), exit::NONZERO_RETURN);
     // A host function's trap after a denied growth is MEMORY as well.
     let body = r#"(func (export "run") (result i32)
@@ -92,11 +121,17 @@ fn memory_grow_beyond_the_clamp_fails_then_a_trap_is_memory() {
 fn fuel() {
     let mut c = cfg();
     c.fuel = 100_000;
-    let o = run_module(&module(r#"(func (export "run") (result i32) (loop (br 0)) (i32.const 0))"#), c);
+    let o = run_module(
+        &module(r#"(func (export "run") (result i32) (loop (br 0)) (i32.const 0))"#),
+        c,
+    );
     assert_eq!(o.code(), exit::FUEL);
     assert_eq!(o.summary.fuel_used, 100_000);
     c.fuel = 0;
-    let o = run_module(&module(r#"(func (export "run") (result i32) (i32.const 0))"#), c);
+    let o = run_module(
+        &module(r#"(func (export "run") (result i32) (i32.const 0))"#),
+        c,
+    );
     assert_eq!(o.code(), exit::FUEL);
 }
 
@@ -104,7 +139,8 @@ fn fuel() {
 fn an_infinite_loop_in_the_start_function_exhausts_fuel() {
     let mut c = cfg();
     c.fuel = 200_000;
-    let body = r#"(func $s (loop (br 0))) (start $s) (func (export "run") (result i32) (i32.const 0))"#;
+    let body =
+        r#"(func $s (loop (br 0))) (start $s) (func (export "run") (result i32) (i32.const 0))"#;
     let o = run_module(&module(body), c);
     assert_eq!(o.code(), exit::FUEL);
     assert_eq!(o.summary.fuel_used, 200_000);
@@ -115,14 +151,22 @@ fn an_infinite_loop_with_huge_fuel_hits_the_wall_clock() {
     let mut c = cfg();
     c.fuel = u64::MAX;
     c.deadline = Instant::now() + Duration::from_millis(400);
-    let o = run_module(&module(r#"(func (export "run") (result i32) (loop (br 0)) (i32.const 0))"#), c);
+    let o = run_module(
+        &module(r#"(func (export "run") (result i32) (loop (br 0)) (i32.const 0))"#),
+        c,
+    );
     assert_eq!(o.code(), exit::WALL_CLOCK);
     assert!(o.elapsed >= Duration::from_millis(350), "{:?}", o.elapsed);
-    assert!(o.elapsed < Duration::from_millis(400) + Duration::from_secs(2), "{:?}", o.elapsed);
+    assert!(
+        o.elapsed < Duration::from_millis(400) + Duration::from_secs(2),
+        "{:?}",
+        o.elapsed
+    );
 
     // Also in a start function, and in a loop that only calls functions.
     c.deadline = Instant::now() + Duration::from_millis(300);
-    let body = r#"(func $s (loop (br 0))) (start $s) (func (export "run") (result i32) (i32.const 0))"#;
+    let body =
+        r#"(func $s (loop (br 0))) (start $s) (func (export "run") (result i32) (i32.const 0))"#;
     assert_eq!(run_module(&module(body), c).code(), exit::WALL_CLOCK);
 }
 
@@ -130,7 +174,10 @@ fn an_infinite_loop_with_huge_fuel_hits_the_wall_clock() {
 fn a_deadline_spent_before_instantiation_is_wall_clock() {
     let mut c = cfg();
     c.deadline = Instant::now();
-    let o = run_module(&module(r#"(func (export "run") (result i32) (i32.const 0))"#), c);
+    let o = run_module(
+        &module(r#"(func (export "run") (result i32) (i32.const 0))"#),
+        c,
+    );
     assert_eq!(o.code(), exit::WALL_CLOCK);
 }
 
@@ -220,7 +267,11 @@ fn witness_is_streamed_in_chunks_of_at_most_w_chunk_bytes() {
     assert_eq!(o.code(), exit::OK);
     assert_eq!(o.w.len(), len);
     assert!(o.w.iter().all(|&b| b == 0xab));
-    assert!(o.w_writes.iter().all(|&n| n <= W_CHUNK_BYTES), "{:?}", o.w_writes);
+    assert!(
+        o.w_writes.iter().all(|&n| n <= W_CHUNK_BYTES),
+        "{:?}",
+        o.w_writes
+    );
     assert_eq!(o.w_writes.len(), 3);
     assert_eq!(o.summary.witness_bytes, len as u64);
 }
@@ -333,7 +384,11 @@ fn log_out_of_bounds_within_the_budget_traps() {
         let body = format!(
             r#"(func (export "run") (result i32) (call $log (i32.const {ptr}) (i32.const {len})) (i32.const 0))"#
         );
-        assert_eq!(run_module(&module(&body), cfg()).code(), exit::TRAP, "ptr {ptr} len {len}");
+        assert_eq!(
+            run_module(&module(&body), cfg()).code(),
+            exit::TRAP,
+            "ptr {ptr} len {len}"
+        );
     }
     // A length past the budget is cut to the budget first: only what is kept must be in bounds.
     let body = r#"(func (export "run") (result i32) (call $log (i32.const 0) (i32.const -1)) (i32.const 0))"#;
@@ -375,9 +430,13 @@ fn a_request_out_of_bounds_traps_and_never_reaches_the_broker() {
 fn internal_when_the_w_sink_fails() {
     let (broker, fake) = FakeBroker::spawn(vec![]);
     let log = SharedBuf::default();
-    let body =
-        r#"(func (export "run") (result i32) (drop (call $witness_write (i32.const 0) (i32.const 8))) (i32.const 0))"#;
-    let io = RunnerIo { witness: FailingSink, broker, log: log.clone(), marker: SharedBuf::default() };
+    let body = r#"(func (export "run") (result i32) (drop (call $witness_write (i32.const 0) (i32.const 8))) (i32.const 0))"#;
+    let io = RunnerIo {
+        witness: FailingSink,
+        broker,
+        log: log.clone(),
+        marker: SharedBuf::default(),
+    };
     let s = run(&module(body), b"", &cfg(), io);
     fake.finish();
     assert_eq!(s.exit_code, exit::INTERNAL);
@@ -416,7 +475,10 @@ fn unknown_imports() {
         ));
         let o = run_module(&m, cfg());
         assert_eq!(o.code(), exit::UNKNOWN_IMPORT, "{import}");
-        assert!(String::from_utf8_lossy(&o.log).contains("unknown import"), "{import}");
+        assert!(
+            String::from_utf8_lossy(&o.log).contains("unknown import"),
+            "{import}"
+        );
     }
 }
 
@@ -443,16 +505,22 @@ fn missing_or_mistyped_exports_are_invalid() {
         r#"(module (memory (export "memory") 1) (global (export "run") i32 (i32.const 0)))"#,
     ];
     for wat in cases {
-        assert_eq!(run_module(&raw(wat), cfg()).code(), exit::INVALID_MODULE, "{wat}");
+        assert_eq!(
+            run_module(&raw(wat), cfg()).code(),
+            exit::INVALID_MODULE,
+            "{wat}"
+        );
     }
 }
 
 #[test]
 fn other_exports_are_tolerated() {
     // What a Rust cdylib exports besides `memory` and `run`, and a few more.
-    let m = raw(r#"(module (memory (export "memory") 1) (table (export "tbl") 1 funcref)
+    let m = raw(
+        r#"(module (memory (export "memory") 1) (table (export "tbl") 1 funcref)
             (global (export "__heap_base") i32 (i32.const 1024)) (global (export "__data_end") i32 (i32.const 1024))
-            (func (export "run") (result i32) (i32.const 0)) (func (export "other") (param i64)))"#);
+            (func (export "run") (result i32) (i32.const 0)) (func (export "other") (param i64)))"#,
+    );
     assert_eq!(run_module(&m, cfg()).code(), exit::OK);
 }
 
@@ -461,10 +529,22 @@ fn other_exports_are_tolerated() {
 #[test]
 fn the_marker_is_written_once_a_module_reaches_instantiation() {
     for (body, code) in [
-        (r#"(func (export "run") (result i32) (i32.const 0))"#, exit::OK),
-        (r#"(func (export "run") (result i32) (i32.const 3))"#, exit::NONZERO_RETURN),
-        (r#"(func (export "run") (result i32) unreachable)"#, exit::TRAP),
-        (r#"(func $s unreachable) (start $s) (func (export "run") (result i32) (i32.const 0))"#, exit::TRAP),
+        (
+            r#"(func (export "run") (result i32) (i32.const 0))"#,
+            exit::OK,
+        ),
+        (
+            r#"(func (export "run") (result i32) (i32.const 3))"#,
+            exit::NONZERO_RETURN,
+        ),
+        (
+            r#"(func (export "run") (result i32) unreachable)"#,
+            exit::TRAP,
+        ),
+        (
+            r#"(func $s unreachable) (start $s) (func (export "run") (result i32) (i32.const 0))"#,
+            exit::TRAP,
+        ),
     ] {
         let o = run_module(&module(body), cfg());
         assert_eq!(o.code(), code, "{body}");
@@ -472,10 +552,12 @@ fn the_marker_is_written_once_a_module_reaches_instantiation() {
     }
     // A host-side INTERNAL after the marker (here the W sink) still has it: the miner blames the
     // builder for that unless it saw its own side fail.
-    let body =
-        r#"(func (export "run") (result i32) (drop (call $witness_write (i32.const 0) (i32.const 8))) (i32.const 0))"#;
+    let body = r#"(func (export "run") (result i32) (drop (call $witness_write (i32.const 0) (i32.const 8))) (i32.const 0))"#;
     let (s, marker, _) = run_with_sinks(&module(body), cfg(), FailingSink, SharedBuf::default());
-    assert_eq!((s.exit_code, marker.as_slice()), (exit::INTERNAL, &[abi::MODULE_STARTED_MARKER][..]));
+    assert_eq!(
+        (s.exit_code, marker.as_slice()),
+        (exit::INTERNAL, &[abi::MODULE_STARTED_MARKER][..])
+    );
 }
 
 #[test]
@@ -497,7 +579,10 @@ fn no_marker_for_modules_that_never_reach_instantiation() {
     // Compiled, but the deadline passed before instantiation.
     let mut c = cfg();
     c.deadline = Instant::now();
-    let o = run_module(&module(r#"(func (export "run") (result i32) (i32.const 0))"#), c);
+    let o = run_module(
+        &module(r#"(func (export "run") (result i32) (i32.const 0))"#),
+        c,
+    );
     assert_eq!((o.code(), o.started()), (exit::WALL_CLOCK, false));
 }
 
@@ -517,10 +602,21 @@ fn slow_write_then(then: &str) -> Vec<u8> {
 fn a_run_that_returns_0_after_its_deadline_is_wall_clock() {
     let mut c = cfg();
     c.deadline = Instant::now() + Duration::from_millis(400);
-    let sink = SlowSink { delay: Duration::from_millis(500), inner: SharedBuf::default() };
-    let (s, marker, elapsed) = run_with_sinks(&slow_write_then(""), c, sink.clone(), SharedBuf::default());
-    assert_eq!(s.exit_code, exit::WALL_CLOCK, "returned 0 at {elapsed:?}, after the deadline");
-    assert!(elapsed < Duration::from_millis(400) + DEADLINE_GRACE, "the execution thread reported it: {elapsed:?}");
+    let sink = SlowSink {
+        delay: Duration::from_millis(500),
+        inner: SharedBuf::default(),
+    };
+    let (s, marker, elapsed) =
+        run_with_sinks(&slow_write_then(""), c, sink.clone(), SharedBuf::default());
+    assert_eq!(
+        s.exit_code,
+        exit::WALL_CLOCK,
+        "returned 0 at {elapsed:?}, after the deadline"
+    );
+    assert!(
+        elapsed < Duration::from_millis(400) + DEADLINE_GRACE,
+        "the execution thread reported it: {elapsed:?}"
+    );
     assert_eq!(marker, [abi::MODULE_STARTED_MARKER]);
     assert_eq!(sink.inner.take().len(), 8, "the write itself completed");
     assert_ne!(s.fuel_used, FUEL_USED_UNKNOWN);
@@ -528,16 +624,24 @@ fn a_run_that_returns_0_after_its_deadline_is_wall_clock() {
 
 #[test]
 fn witness_write_and_log_past_the_deadline_are_wall_clock() {
-    for then in
-        [r#"(drop (call $witness_write (i32.const 0) (i32.const 8)))"#, r#"(call $log (i32.const 0) (i32.const 8))"#]
-    {
+    for then in [
+        r#"(drop (call $witness_write (i32.const 0) (i32.const 8)))"#,
+        r#"(call $log (i32.const 0) (i32.const 8))"#,
+    ] {
         let mut c = cfg();
         c.deadline = Instant::now() + Duration::from_millis(400);
-        let sink = SlowSink { delay: Duration::from_millis(500), inner: SharedBuf::default() };
+        let sink = SlowSink {
+            delay: Duration::from_millis(500),
+            inner: SharedBuf::default(),
+        };
         let log = SharedBuf::default();
         let (s, _, _) = run_with_sinks(&slow_write_then(then), c, sink.clone(), log.clone());
         assert_eq!(s.exit_code, exit::WALL_CLOCK, "{then}");
-        assert_eq!(sink.inner.take().len(), 8, "{then}: the second write never reached the sink");
+        assert_eq!(
+            sink.inner.take().len(),
+            8,
+            "{then}: the second write never reached the sink"
+        );
         assert!(log.take().is_empty(), "{then}: nothing was logged");
     }
 }
@@ -549,7 +653,10 @@ fn fuel_used_is_unknown_after_an_epoch_interrupt() {
     let mut c = cfg();
     c.fuel = 1 << 60;
     c.deadline = Instant::now() + Duration::from_secs(1);
-    let o = run_module(&module(r#"(func (export "run") (result i32) (loop (br 0)) (i32.const 0))"#), c);
+    let o = run_module(
+        &module(r#"(func (export "run") (result i32) (loop (br 0)) (i32.const 0))"#),
+        c,
+    );
     assert_eq!((o.code(), o.started()), (exit::WALL_CLOCK, true));
     // `Store::get_fuel` still answers after the epoch trap, but with the fuel saved at `run`'s entry
     // (wasmtime saves it at calls, not before the epoch trap): unknown, not 0.
@@ -557,11 +664,18 @@ fn fuel_used_is_unknown_after_an_epoch_interrupt() {
     // A WALL_CLOCK raised by a host function knows it: the guest saved its fuel to make the call.
     let mut c = cfg();
     c.deadline = Instant::now() + Duration::from_millis(400);
-    let sink = SlowSink { delay: Duration::from_millis(500), inner: SharedBuf::default() };
+    let sink = SlowSink {
+        delay: Duration::from_millis(500),
+        inner: SharedBuf::default(),
+    };
     let then = r#"(call $log (i32.const 0) (i32.const 8))"#;
     let (s, _, _) = run_with_sinks(&slow_write_then(then), c, sink, SharedBuf::default());
     assert_eq!(s.exit_code, exit::WALL_CLOCK);
-    assert!(s.fuel_used > 0 && s.fuel_used < cfg().fuel, "{}", s.fuel_used);
+    assert!(
+        s.fuel_used > 0 && s.fuel_used < cfg().fuel,
+        "{}",
+        s.fuel_used
+    );
 }
 
 #[test]
@@ -570,28 +684,54 @@ fn the_waiting_thread_reports_wall_clock_when_the_execution_thread_is_stuck() {
     let t0 = Instant::now();
     c.deadline = t0 + Duration::from_millis(400);
     // The first W write blocks for 2 s, well past the deadline and the grace.
-    let sink = SlowSink { delay: Duration::from_secs(2), inner: SharedBuf::default() };
+    let sink = SlowSink {
+        delay: Duration::from_secs(2),
+        inner: SharedBuf::default(),
+    };
     let (s, marker, _) = run_with_sinks(&slow_write_then(""), c, sink, SharedBuf::default());
     let elapsed = t0.elapsed();
     assert_eq!(s.exit_code, exit::WALL_CLOCK);
-    assert_eq!(s.fuel_used, FUEL_USED_UNKNOWN, "the store is on the stuck thread");
+    assert_eq!(
+        s.fuel_used, FUEL_USED_UNKNOWN,
+        "the store is on the stuck thread"
+    );
     assert_eq!(s.witness_bytes, 0, "the write in progress is not counted");
-    assert_eq!(marker, [abi::MODULE_STARTED_MARKER], "written before the module ran");
-    assert!(elapsed >= Duration::from_millis(400) + DEADLINE_GRACE, "{elapsed:?}");
-    assert!(elapsed < Duration::from_millis(400) + DEADLINE_GRACE + Duration::from_millis(700), "{elapsed:?}");
+    assert_eq!(
+        marker,
+        [abi::MODULE_STARTED_MARKER],
+        "written before the module ran"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(400) + DEADLINE_GRACE,
+        "{elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(400) + DEADLINE_GRACE + Duration::from_millis(700),
+        "{elapsed:?}"
+    );
 }
 
 #[test]
 fn a_panic_on_the_execution_thread_is_internal() {
     // Before the marker: the log sink panics on the pre-pass's rejection message.
-    let (s, marker, _) = run_with_sinks(b"\0asm\x01\0\0\0garbage", cfg(), SharedBuf::default(), PanickingSink);
-    assert_eq!((s.exit_code, s.fuel_used), (exit::INTERNAL, FUEL_USED_UNKNOWN));
+    let (s, marker, _) = run_with_sinks(
+        b"\0asm\x01\0\0\0garbage",
+        cfg(),
+        SharedBuf::default(),
+        PanickingSink,
+    );
+    assert_eq!(
+        (s.exit_code, s.fuel_used),
+        (exit::INTERNAL, FUEL_USED_UNKNOWN)
+    );
     assert!(marker.is_empty());
     // After it: the W sink panics inside `witness_write`, and the panic crosses the wasm frames.
-    let body =
-        r#"(func (export "run") (result i32) (drop (call $witness_write (i32.const 0) (i32.const 8))) (i32.const 0))"#;
+    let body = r#"(func (export "run") (result i32) (drop (call $witness_write (i32.const 0) (i32.const 8))) (i32.const 0))"#;
     let (s, marker, _) = run_with_sinks(&module(body), cfg(), PanickingSink, SharedBuf::default());
-    assert_eq!((s.exit_code, s.fuel_used), (exit::INTERNAL, FUEL_USED_UNKNOWN));
+    assert_eq!(
+        (s.exit_code, s.fuel_used),
+        (exit::INTERNAL, FUEL_USED_UNKNOWN)
+    );
     assert_eq!(marker, [abi::MODULE_STARTED_MARKER]);
 }
 

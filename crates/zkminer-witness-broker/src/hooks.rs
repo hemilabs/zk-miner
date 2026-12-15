@@ -19,7 +19,10 @@ pub const LOG_MAX: usize = 512;
 pub trait EgressHooks: Send + Sync + 'static {
     /// netguard's facts about this host, gathered with `opts` ([`egress::host_facts`]; only
     /// callable before the sandbox is applied).
-    fn host_facts(&self, opts: &zkminer_netguard::FactsOptions) -> io::Result<zkminer_netguard::HostFacts>;
+    fn host_facts(
+        &self,
+        opts: &zkminer_netguard::FactsOptions,
+    ) -> io::Result<zkminer_netguard::HostFacts>;
     /// `redact_urls(sanitize_log(…))`: every log line built from an error or untrusted bytes.
     fn redact(&self, s: &str) -> String;
 }
@@ -29,7 +32,10 @@ pub trait EgressHooks: Send + Sync + 'static {
 pub struct RealEgress;
 
 impl EgressHooks for RealEgress {
-    fn host_facts(&self, opts: &zkminer_netguard::FactsOptions) -> io::Result<zkminer_netguard::HostFacts> {
+    fn host_facts(
+        &self,
+        opts: &zkminer_netguard::FactsOptions,
+    ) -> io::Result<zkminer_netguard::HostFacts> {
         egress::host_facts(opts)
     }
     fn redact(&self, s: &str) -> String {
@@ -64,7 +70,12 @@ pub trait RpcReq: Send + Sync {
     fn outgoing(&self, resolve: &dyn Fn(BlockTag) -> u64, first_id: u64) -> Vec<u8>;
     fn subset(&self, indices: &[usize]) -> Box<dyn RpcReq>;
     fn cache_key(&self, i: usize) -> Option<Vec<u8>>;
-    fn parse_answers(&self, body: &[u8], first_id: u64, max_bytes: usize) -> Result<Vec<CallAnswer>, ResponseError>;
+    fn parse_answers(
+        &self,
+        body: &[u8],
+        first_id: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<CallAnswer>, ResponseError>;
     fn render(&self, answers: &[CallAnswer]) -> Vec<u8>;
 }
 
@@ -109,7 +120,12 @@ impl RpcReq for ParsedRequest {
     fn cache_key(&self, i: usize) -> Option<Vec<u8>> {
         ParsedRequest::cache_key(self, i)
     }
-    fn parse_answers(&self, body: &[u8], first_id: u64, max_bytes: usize) -> Result<Vec<CallAnswer>, ResponseError> {
+    fn parse_answers(
+        &self,
+        body: &[u8],
+        first_id: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<CallAnswer>, ResponseError> {
         evm_rpc::parse_answers(self, body, first_id, max_bytes)
     }
     fn render(&self, answers: &[CallAnswer]) -> Vec<u8> {
@@ -126,6 +142,9 @@ pub struct Hooks {
 
 impl Hooks {
     pub fn real() -> Self {
-        Self { egress: Arc::new(RealEgress), codec: Arc::new(RealCodec) }
+        Self {
+            egress: Arc::new(RealEgress),
+            codec: Arc::new(RealCodec),
+        }
     }
 }

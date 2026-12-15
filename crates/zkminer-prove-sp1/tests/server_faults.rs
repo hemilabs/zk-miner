@@ -357,7 +357,9 @@ impl Worker {
     fn benchmark(&mut self) -> Option<WorkerResponse> {
         // The suite a host sends.
         self.send(&WorkerCommand::Benchmark {
-            programs: zkminer_prover_protocol::benchmark_suite(zkminer_prover_protocol::BACKEND_SP1),
+            programs: zkminer_prover_protocol::benchmark_suite(
+                zkminer_prover_protocol::BACKEND_SP1,
+            ),
             po2: None,
         });
         self.answer()
@@ -544,10 +546,7 @@ fn a_confined_server_reaches_nothing_in_dev_shm(elf: &[u8]) -> Result<(), String
     ] {
         expect(
             answer(what) == Some(libc::EACCES),
-            format!(
-                "{what} answered {:?}, not EACCES:\n{probed}",
-                answer(what)
-            ),
+            format!("{what} answered {:?}, not EACCES:\n{probed}", answer(what)),
         )?;
     }
     expect(

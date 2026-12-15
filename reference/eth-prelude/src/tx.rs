@@ -17,7 +17,10 @@ use core::fmt;
 use crate::guard::Authenticated;
 use crate::keccak::keccak256;
 use crate::mpt::{self, ProofError};
-use crate::receipt::{split_typed, TYPE_ACCESS_LIST, TYPE_BLOB, TYPE_DEPOSIT, TYPE_DYNAMIC_FEE, TYPE_LEGACY, TYPE_SET_CODE};
+use crate::receipt::{
+    split_typed, TYPE_ACCESS_LIST, TYPE_BLOB, TYPE_DEPOSIT, TYPE_DYNAMIC_FEE, TYPE_LEGACY,
+    TYPE_SET_CODE,
+};
 use crate::rlp::{self, Item, RlpError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +58,9 @@ impl fmt::Display for TxError {
             Self::UnknownType(t) => write!(f, "transaction: unknown type {t:#04x}"),
             Self::BadV => f.write_str("transaction: legacy v is neither 27/28 nor EIP-155"),
             Self::BadParity => f.write_str("transaction: yParity is neither 0 nor 1"),
-            Self::MissingField => f.write_str("transaction: required recipient, blobs or authorizations missing"),
+            Self::MissingField => {
+                f.write_str("transaction: required recipient, blobs or authorizations missing")
+            }
             Self::ChainIdTooLarge => f.write_str("transaction: chain id beyond 64 bits"),
         }
     }
@@ -127,7 +132,11 @@ fn parity(item: &Item<'_>) -> Result<bool, TxError> {
 }
 
 fn signature(y: &Item<'_>, r: &Item<'_>, s: &Item<'_>) -> Result<Signature, TxError> {
-    Ok(Signature { y_parity: parity(y)?, r: r.u256()?, s: s.u256()? })
+    Ok(Signature {
+        y_parity: parity(y)?,
+        r: r.u256()?,
+        s: s.u256()?,
+    })
 }
 
 /// `[[address, [storageKey, …]], …]`, every address 20 bytes and every key 32.
@@ -164,13 +173,30 @@ impl Transaction {
     /// Strictly decodes a transaction's EIP-2718 encoding (a transactions-trie leaf value).
     pub fn decode(bytes: &[u8]) -> Result<Self, TxError> {
         let first = *bytes.first().ok_or(RlpError::Truncated)?;
-        if first < 0xc0 && !matches!(first, TYPE_ACCESS_LIST | TYPE_DYNAMIC_FEE | TYPE_BLOB | TYPE_SET_CODE | TYPE_DEPOSIT) {
+        if first < 0xc0
+            && !matches!(
+                first,
+                TYPE_ACCESS_LIST | TYPE_DYNAMIC_FEE | TYPE_BLOB | TYPE_SET_CODE | TYPE_DEPOSIT
+            )
+        {
             return Err(TxError::UnknownType(first));
         }
         let (tx_type, payload) = split_typed(bytes)?;
         let f = payload.to_vec()?;
-        let count = |n: usize| if f.len() == n { Ok(()) } else { Err(TxError::Rlp(RlpError::WrongCount)) };
-        let signed = |chain: Option<u64>, nonce: &Item<'_>, gas: &Item<'_>, to_: Option<[u8; 20]>, value: &Item<'_>, input: &Item<'_>, sig| {
+        let count = |n: usize| {
+            if f.len() == n {
+                Ok(())
+            } else {
+                Err(TxError::Rlp(RlpError::WrongCount))
+            }
+        };
+        let signed = |chain: Option<u64>,
+                      nonce: &Item<'_>,
+                      gas: &Item<'_>,
+                      to_: Option<[u8; 20]>,
+                      value: &Item<'_>,
+                      input: &Item<'_>,
+                      sig| {
             Ok::<_, TxError>(Self {
                 tx_type,
                 chain_id: chain,
@@ -197,7 +223,11 @@ impl Transaction {
                     v if v >= 35 => (Some((v - 35) / 2), (v - 35) % 2 == 1),
                     _ => return Err(TxError::BadV),
                 };
-                let sig = Signature { y_parity: y, r: f[7].u256()?, s: f[8].u256()? };
+                let sig = Signature {
+                    y_parity: y,
+                    r: f[7].u256()?,
+                    s: f[8].u256()?,
+                };
                 signed(chain, &f[0], &f[2], to(&f[3], false)?, &f[4], &f[5], sig)
             }
             TYPE_ACCESS_LIST => {
@@ -205,7 +235,15 @@ impl Transaction {
                 count(11)?;
                 f[2].u256()?;
                 access_list(&f[7])?;
-                signed(Some(chain_id(&f[0])?), &f[1], &f[3], to(&f[4], false)?, &f[5], &f[6], signature(&f[8], &f[9], &f[10])?)
+                signed(
+                    Some(chain_id(&f[0])?),
+                    &f[1],
+                    &f[3],
+                    to(&f[4], false)?,
+                    &f[5],
+                    &f[6],
+                    signature(&f[8], &f[9], &f[10])?,
+                )
             }
             TYPE_DYNAMIC_FEE => {
                 // [chainId, nonce, maxPriorityFee, maxFee, gasLimit, to, value, data, accessList, yParity, r, s]
@@ -213,7 +251,15 @@ impl Transaction {
                 f[2].u256()?;
                 f[3].u256()?;
                 access_list(&f[8])?;
-                signed(Some(chain_id(&f[0])?), &f[1], &f[4], to(&f[5], false)?, &f[6], &f[7], signature(&f[9], &f[10], &f[11])?)
+                signed(
+                    Some(chain_id(&f[0])?),
+                    &f[1],
+                    &f[4],
+                    to(&f[5], false)?,
+                    &f[6],
+                    &f[7],
+                    signature(&f[9], &f[10], &f[11])?,
+                )
             }
             TYPE_BLOB => {
                 // [chainId, nonce, maxPriorityFee, maxFee, gasLimit, to, value, data, accessList,
@@ -230,7 +276,15 @@ impl Transaction {
                 for b in blobs {
                     b.fixed::<32>()?;
                 }
-                signed(Some(chain_id(&f[0])?), &f[1], &f[4], to(&f[5], true)?, &f[6], &f[7], signature(&f[11], &f[12], &f[13])?)
+                signed(
+                    Some(chain_id(&f[0])?),
+                    &f[1],
+                    &f[4],
+                    to(&f[5], true)?,
+                    &f[6],
+                    &f[7],
+                    signature(&f[11], &f[12], &f[13])?,
+                )
             }
             TYPE_SET_CODE => {
                 // [chainId, nonce, maxPriorityFee, maxFee, gasLimit, to, value, data, accessList,
@@ -240,7 +294,15 @@ impl Transaction {
                 f[3].u256()?;
                 access_list(&f[8])?;
                 authorization_list(&f[9])?;
-                signed(Some(chain_id(&f[0])?), &f[1], &f[4], to(&f[5], true)?, &f[6], &f[7], signature(&f[10], &f[11], &f[12])?)
+                signed(
+                    Some(chain_id(&f[0])?),
+                    &f[1],
+                    &f[4],
+                    to(&f[5], true)?,
+                    &f[6],
+                    &f[7],
+                    signature(&f[10], &f[11], &f[12])?,
+                )
             }
             TYPE_DEPOSIT => {
                 // [sourceHash, from, to, mint, value, gas, isSystemTx, data]
@@ -288,7 +350,10 @@ pub fn verify_transaction<N: AsRef<[u8]>>(
     proof: &[N],
 ) -> Result<Option<HashedTransaction>, TxError> {
     match mpt::verify(transactions_root, &rlp::index_key(index), proof)? {
-        Some(value) => Ok(Some(HashedTransaction { tx: Transaction::decode(value)?, hash: tx_hash(value) })),
+        Some(value) => Ok(Some(HashedTransaction {
+            tx: Transaction::decode(value)?,
+            hash: tx_hash(value),
+        })),
         None => Ok(None),
     }
 }
@@ -305,7 +370,9 @@ pub fn prove_transaction<N: AsRef<[u8]>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{SignableTransaction, TxEip1559, TxEip2930, TxEip4844, TxEip7702, TxEnvelope, TxLegacy};
+    use alloy_consensus::{
+        SignableTransaction, TxEip1559, TxEip2930, TxEip4844, TxEip7702, TxEnvelope, TxLegacy,
+    };
     use alloy_eips::eip2718::Encodable2718;
     use alloy_eips::eip2930::{AccessList, AccessListItem};
     use alloy_eips::eip7702::{Authorization, SignedAuthorization};
@@ -316,7 +383,10 @@ mod tests {
     }
 
     fn al() -> AccessList {
-        AccessList(vec![AccessListItem { address: Address::repeat_byte(9), storage_keys: vec![B256::repeat_byte(8)] }])
+        AccessList(vec![AccessListItem {
+            address: Address::repeat_byte(9),
+            storage_keys: vec![B256::repeat_byte(8)],
+        }])
     }
 
     #[test]
@@ -324,15 +394,40 @@ mod tests {
         let to = Address::repeat_byte(0x42);
         let input = Bytes::from(vec![1, 2, 3]);
         let envelopes: Vec<TxEnvelope> = vec![
-            TxLegacy { chain_id: Some(8453), nonce: 1, gas_price: 2, gas_limit: 21_000, to: TxKind::Call(to), value: U256::from(5u64), input: input.clone() }
-                .into_signed(sig())
-                .into(),
-            TxLegacy { chain_id: None, nonce: 1, gas_price: 2, gas_limit: 21_000, to: TxKind::Create, value: U256::ZERO, input: input.clone() }
-                .into_signed(sig())
-                .into(),
-            TxEip2930 { chain_id: 1, nonce: 2, gas_price: 3, gas_limit: 50_000, to: TxKind::Call(to), value: U256::from(1u64), input: input.clone(), access_list: al() }
-                .into_signed(sig())
-                .into(),
+            TxLegacy {
+                chain_id: Some(8453),
+                nonce: 1,
+                gas_price: 2,
+                gas_limit: 21_000,
+                to: TxKind::Call(to),
+                value: U256::from(5u64),
+                input: input.clone(),
+            }
+            .into_signed(sig())
+            .into(),
+            TxLegacy {
+                chain_id: None,
+                nonce: 1,
+                gas_price: 2,
+                gas_limit: 21_000,
+                to: TxKind::Create,
+                value: U256::ZERO,
+                input: input.clone(),
+            }
+            .into_signed(sig())
+            .into(),
+            TxEip2930 {
+                chain_id: 1,
+                nonce: 2,
+                gas_price: 3,
+                gas_limit: 50_000,
+                to: TxKind::Call(to),
+                value: U256::from(1u64),
+                input: input.clone(),
+                access_list: al(),
+            }
+            .into_signed(sig())
+            .into(),
             TxEip1559 {
                 chain_id: 43111,
                 nonce: 3,
@@ -373,7 +468,11 @@ mod tests {
                 value: U256::ZERO,
                 access_list: AccessList::default(),
                 authorization_list: vec![SignedAuthorization::new_unchecked(
-                    Authorization { chain_id: U256::from(8453u64), address: to, nonce: 9 },
+                    Authorization {
+                        chain_id: U256::from(8453u64),
+                        address: to,
+                        nonce: 9,
+                    },
                     1,
                     U256::from(3u64),
                     U256::from(4u64),
@@ -385,13 +484,17 @@ mod tests {
         ];
         for env in envelopes {
             let enc = env.encoded_2718();
-            let tx = Transaction::decode(&enc).unwrap_or_else(|e| panic!("{:?}: {e}", env.tx_type()));
+            let tx =
+                Transaction::decode(&enc).unwrap_or_else(|e| panic!("{:?}: {e}", env.tx_type()));
             assert_eq!(tx.tx_type, env.tx_type() as u8);
             assert_eq!(tx_hash(&enc), env.tx_hash().0);
             assert_eq!(tx.input, input.to_vec());
             assert_eq!(tx.gas_limit, alloy_consensus::Transaction::gas_limit(&env));
             assert_eq!(tx.chain_id, alloy_consensus::Transaction::chain_id(&env));
-            assert_eq!(tx.to.map(Address::from), alloy_consensus::Transaction::to(&env));
+            assert_eq!(
+                tx.to.map(Address::from),
+                alloy_consensus::Transaction::to(&env)
+            );
             let s = tx.signature.unwrap();
             assert!(s.y_parity);
             assert_eq!(U256::from_be_bytes(s.r), U256::from(11u64));
@@ -417,7 +520,10 @@ mod tests {
         let mut enc = vec![TYPE_BLOB];
         rlp::encode_list(&mut enc, &p);
         assert_eq!(Transaction::decode(&enc), Err(TxError::MissingField));
-        assert_eq!(Transaction::decode(&[0x05, 0xc0]), Err(TxError::UnknownType(5)));
+        assert_eq!(
+            Transaction::decode(&[0x05, 0xc0]),
+            Err(TxError::UnknownType(5))
+        );
         // Legacy v = 30.
         let mut p = Vec::new();
         for _ in 0..3 {

@@ -2163,8 +2163,21 @@ mod tests {
         #[link(name = "kernel32")]
         extern "system" {
             // As `windows_crash` declares it (one signature per symbol in a crate).
-            fn CreateEventW(attributes: *mut std::ffi::c_void, manual: i32, initial: i32, name: *const u16) -> isize;
-            fn DuplicateHandle(sp: Handle, s: Handle, tp: Handle, t: *mut Handle, access: u32, inherit: i32, options: u32) -> i32;
+            fn CreateEventW(
+                attributes: *mut std::ffi::c_void,
+                manual: i32,
+                initial: i32,
+                name: *const u16,
+            ) -> isize;
+            fn DuplicateHandle(
+                sp: Handle,
+                s: Handle,
+                tp: Handle,
+                t: *mut Handle,
+                access: u32,
+                inherit: i32,
+                options: u32,
+            ) -> i32;
             fn GetCurrentProcess() -> Handle;
         }
         // No import library for it ships with every SDK: bound to the DLL directly.
@@ -2177,7 +2190,16 @@ mod tests {
             let mut out: Handle = std::ptr::null_mut();
             // SAFETY: plain kernel32 calls on live handles; a handle duplicated is closed at once.
             unsafe {
-                if DuplicateHandle(process, ours, GetCurrentProcess(), &mut out, 0, 0, DUPLICATE_SAME_ACCESS) == 0 {
+                if DuplicateHandle(
+                    process,
+                    ours,
+                    GetCurrentProcess(),
+                    &mut out,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                ) == 0
+                {
                     return false;
                 }
                 let out = OwnedHandle::from_raw_handle(out);
@@ -2190,11 +2212,20 @@ mod tests {
             inherit_handle: 1,
         };
         // SAFETY: plain kernel32 call; the handle is owned at once.
-        let event = unsafe { CreateEventW(&inheritable as *const _ as *mut std::ffi::c_void, 1, 0, std::ptr::null()) } as Handle;
+        let event = unsafe {
+            CreateEventW(
+                &inheritable as *const _ as *mut std::ffi::c_void,
+                1,
+                0,
+                std::ptr::null(),
+            )
+        } as Handle;
         assert!(!event.is_null(), "{}", io::Error::last_os_error());
         // SAFETY: just created.
         let event = unsafe { OwnedHandle::from_raw_handle(event) };
-        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
 
         // Control: a `std` child inherits it.
         let mut control = std::process::Command::new(&cmd)
@@ -2207,21 +2238,36 @@ mod tests {
         assert!(!control_process.is_null(), "{}", io::Error::last_os_error());
         // SAFETY: just opened.
         let control_process = unsafe { OwnedHandle::from_raw_handle(control_process) };
-        assert!(control.try_wait().unwrap().is_none(), "the control child exited before the check");
+        assert!(
+            control.try_wait().unwrap().is_none(),
+            "the control child exited before the check"
+        );
         let control_has_it = holds(control_process.as_raw_handle(), event.as_raw_handle());
         let _ = control.kill();
         let _ = control.wait();
-        assert!(control_has_it, "the control child did not inherit the handle: the test proves nothing");
+        assert!(
+            control_has_it,
+            "the control child did not inherit the handle: the test proves nothing"
+        );
 
         // A worker does not.
         let env: Vec<_> = std::env::vars_os().collect();
         let mut worker = spawn_worker("test", &cmd, env).unwrap();
         // Alive while it is looked at: an exited process has no handle table, and would pass.
-        assert!(worker.try_wait().unwrap().is_none(), "the worker exited before the check");
+        assert!(
+            worker.try_wait().unwrap().is_none(),
+            "the worker exited before the check"
+        );
         let worker_has_it = holds(worker.process.as_raw_handle(), event.as_raw_handle());
-        assert!(worker.try_wait().unwrap().is_none(), "the worker exited during the check");
+        assert!(
+            worker.try_wait().unwrap().is_none(),
+            "the worker exited during the check"
+        );
         worker.kill().unwrap();
-        assert!(!worker_has_it, "a worker inherited a handle not on its list");
+        assert!(
+            !worker_has_it,
+            "a worker inherited a handle not on its list"
+        );
     }
 
     /// Locks itself down as the miner does, starts a thread, and says its pid and both thread ids,
@@ -3147,10 +3193,15 @@ mod tests {
         let env = vec![("SystemRoot".into(), system.into_os_string())];
         // Waits on its stdin, so its token can be read while it runs.
         let mut child = spawn(&cmd, &["/c", "set /p X="].map(OsStr::new), &env, true).unwrap();
-        let worker = zkminer_prover_protocol::logon::group_attributes(std::os::windows::io::AsHandle::as_handle(&child.process), &marker);
+        let worker = zkminer_prover_protocol::logon::group_attributes(
+            std::os::windows::io::AsHandle::as_handle(&child.process),
+            &marker,
+        );
         drop(child.stdin.take());
         let _ = child.wait();
-        let worker = worker.unwrap().expect("the marker is among a worker's groups");
+        let worker = worker
+            .unwrap()
+            .expect("the marker is among a worker's groups");
         assert_ne!(worker & DENY_ONLY, 0, "deny-only in a worker: {worker:#x}");
         assert_eq!(worker & ENABLED, 0, "{worker:#x}");
         // SAFETY: the current process's pseudo-handle, valid for the life of the process.

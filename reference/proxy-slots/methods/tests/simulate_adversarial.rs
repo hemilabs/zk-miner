@@ -28,7 +28,9 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use alloy_primitives::keccak256;
-use hemiprove_proxy_slots::{decode_journal, Rule, RuleKind, Statement, EIP1967_IMPLEMENTATION_SLOT};
+use hemiprove_proxy_slots::{
+    decode_journal, Rule, RuleKind, Statement, EIP1967_IMPLEMENTATION_SLOT,
+};
 use hemiprove_proxy_slots_methods::{HOSTDEP_ELF, KECCAK_3_0_ELF, PROXY_SLOTS_ELF};
 use serde_json::Value;
 
@@ -56,12 +58,23 @@ fn serial() -> MutexGuard<'static, ()> {
 }
 
 fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap()
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .unwrap()
 }
 
 /// The workspace target dir this test binary lives in (`<target>/debug/deps/<test>`).
 fn target_dir() -> PathBuf {
-    std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().parent().unwrap().to_path_buf()
+    std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
 }
 
 fn cargo_build(args: &[&str]) {
@@ -74,19 +87,46 @@ fn cargo_build(args: &[&str]) {
         .arg(target_dir())
         .output()
         .expect("cargo runs");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// `zkminer` and what it finds next to itself: the runner, the broker, the sandbox probe and the CPU
 /// risc0 worker.
 fn zkminer() -> PathBuf {
-    cargo_build(&["-p", "zkminer-cli", "--bin", "zkminer", "-p", "zkminer-witness-builder", "-p", "zkminer-witness-broker", "-p", "zkminer-witness-sandbox", "--bins"]);
-    cargo_build(&["-p", "zkminer-prove-risc0", "--features", "cpu", "--bin", "zkminer-prove-risc0-cpu"]);
+    cargo_build(&[
+        "-p",
+        "zkminer-cli",
+        "--bin",
+        "zkminer",
+        "-p",
+        "zkminer-witness-builder",
+        "-p",
+        "zkminer-witness-broker",
+        "-p",
+        "zkminer-witness-sandbox",
+        "--bins",
+    ]);
+    cargo_build(&[
+        "-p",
+        "zkminer-prove-risc0",
+        "--features",
+        "cpu",
+        "--bin",
+        "zkminer-prove-risc0-cpu",
+    ]);
     target_dir().join("debug/zkminer")
 }
 
 fn sdk_tool(tool: &str) -> std::ffi::OsString {
-    let out = Command::new("rustup").args(["which", tool]).current_dir(repo().join("sdk")).env_remove("RUSTUP_TOOLCHAIN").output();
+    let out = Command::new("rustup")
+        .args(["which", tool])
+        .current_dir(repo().join("sdk"))
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .output();
     match out {
         Ok(o) if o.status.success() => String::from_utf8(o.stdout).unwrap().trim().into(),
         _ => tool.into(),
@@ -99,14 +139,33 @@ fn sdk_wasm(package: &str, file: &str) -> Vec<u8> {
     let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sdk-target-{package}"));
     let mut cmd = Command::new(sdk_tool("cargo"));
     cmd.current_dir(repo().join("sdk"))
-        .args(["build", "--locked", "--release", "--target", "wasm32-unknown-unknown", "-p", package, "--target-dir"])
+        .args([
+            "build",
+            "--locked",
+            "--release",
+            "--target",
+            "wasm32-unknown-unknown",
+            "-p",
+            package,
+            "--target-dir",
+        ])
         .arg(&target)
         .env("RUSTC", sdk_tool("rustc"));
-    for v in ["RUSTUP_TOOLCHAIN", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_TARGET_DIR"] {
+    for v in [
+        "RUSTUP_TOOLCHAIN",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_TARGET_DIR",
+    ] {
         cmd.env_remove(v);
     }
     let out = cmd.output().expect("cargo runs");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     std::fs::read(target.join(format!("wasm32-unknown-unknown/release/{file}"))).unwrap()
 }
 
@@ -130,7 +189,11 @@ impl Drop for Anvil {
 impl Anvil {
     fn start() -> Self {
         // A free port of its own: never another test's node.
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         let child = Command::new("anvil")
             .args(["--port", &port.to_string(), "--silent"])
             .stdin(Stdio::null())
@@ -138,7 +201,10 @@ impl Anvil {
             .stderr(Stdio::null())
             .spawn()
             .expect("anvil on PATH");
-        let a = Anvil { child, url: format!("http://127.0.0.1:{port}") };
+        let a = Anvil {
+            child,
+            url: format!("http://127.0.0.1:{port}"),
+        };
         for _ in 0..100 {
             if a.try_rpc("eth_chainId", "[]").is_some() {
                 return a;
@@ -150,21 +216,44 @@ impl Anvil {
 
     fn try_rpc(&self, method: &str, params: &str) -> Option<Value> {
         let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
-        let out = Command::new("curl").args(["-s", "-H", "content-type: application/json", "-d", &body, &self.url]).output().ok()?;
+        let out = Command::new("curl")
+            .args([
+                "-s",
+                "-H",
+                "content-type: application/json",
+                "-d",
+                &body,
+                &self.url,
+            ])
+            .output()
+            .ok()?;
         let v: Value = serde_json::from_slice(&out.stdout).ok()?;
         v.get("result").cloned()
     }
 
     fn rpc(&self, method: &str, params: &str) -> Value {
-        self.try_rpc(method, params).unwrap_or_else(|| panic!("{method} {params}"))
+        self.try_rpc(method, params)
+            .unwrap_or_else(|| panic!("{method} {params}"))
     }
 
     fn deploy(&self, creation: &[u8]) -> [u8; 20] {
-        let hash = self.rpc("eth_sendTransaction", &format!(r#"[{{"from":"{DEV}","data":"0x{}"}}]"#, hex::encode(creation)));
+        let hash = self.rpc(
+            "eth_sendTransaction",
+            &format!(
+                r#"[{{"from":"{DEV}","data":"0x{}"}}]"#,
+                hex::encode(creation)
+            ),
+        );
         for _ in 0..100 {
-            if let Some(r) = self.try_rpc("eth_getTransactionReceipt", &format!("[{hash}]")).filter(|r| !r.is_null()) {
+            if let Some(r) = self
+                .try_rpc("eth_getTransactionReceipt", &format!("[{hash}]"))
+                .filter(|r| !r.is_null())
+            {
                 assert_eq!(r["status"], "0x1");
-                return hex::decode(&r["contractAddress"].as_str().unwrap()[2..]).unwrap().try_into().unwrap();
+                return hex::decode(&r["contractAddress"].as_str().unwrap()[2..])
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -184,19 +273,27 @@ fn creation(stores: &[([u8; 32], [u8; 32])], runtime: &[u8]) -> Vec<u8> {
     }
     let len = u16::try_from(runtime.len()).unwrap().to_be_bytes();
     let offset = u16::try_from(c.len() + 15).unwrap().to_be_bytes();
-    c.extend_from_slice(&[0x61, len[0], len[1], 0x61, offset[0], offset[1], 0x60, 0x00, 0x39, 0x61, len[0], len[1], 0x60, 0x00, 0xf3]);
+    c.extend_from_slice(&[
+        0x61, len[0], len[1], 0x61, offset[0], offset[1], 0x60, 0x00, 0x39, 0x61, len[0], len[1],
+        0x60, 0x00, 0xf3,
+    ]);
     c.extend_from_slice(runtime);
     c
 }
 
 /// The implementation of anvil_e2e.rs (stores calldata word 1 at the slot word 0 names, returns 42).
-const IMPLEMENTATION_RUNTIME: [u8; 14] = [0x60, 0x20, 0x35, 0x5f, 0x35, 0x55, 0x60, 0x2a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3];
+const IMPLEMENTATION_RUNTIME: [u8; 14] = [
+    0x60, 0x20, 0x35, 0x5f, 0x35, 0x55, 0x60, 0x2a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+];
 
 /// An EIP-1967 proxy (as anvil_e2e.rs).
 fn proxy_runtime() -> Vec<u8> {
     let mut r = vec![0x36, 0x5f, 0x5f, 0x37, 0x5f, 0x5f, 0x36, 0x5f, 0x7f];
     r.extend_from_slice(&EIP1967_IMPLEMENTATION_SLOT);
-    r.extend_from_slice(&[0x54, 0x5a, 0xf4, 0x3d, 0x5f, 0x5f, 0x3e, 0x60, 0x36, 0x57, 0x3d, 0x5f, 0xfd, 0x5b, 0x3d, 0x5f, 0xf3]);
+    r.extend_from_slice(&[
+        0x54, 0x5a, 0xf4, 0x3d, 0x5f, 0x5f, 0x3e, 0x60, 0x36, 0x57, 0x3d, 0x5f, 0xfd, 0x5b, 0x3d,
+        0x5f, 0xf3,
+    ]);
     r
 }
 
@@ -307,7 +404,11 @@ impl World {
             "--descriptor-out",
             "d.json",
         ]);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// `zkminer simulate --descriptor d.json` with the job's builder and guest, at po2 20, no
@@ -330,7 +431,8 @@ impl World {
             "report.json",
         ]);
         let report =
-            serde_json::from_slice(&std::fs::read(self.path("report.json")).unwrap_or_default()).unwrap_or(Value::Null);
+            serde_json::from_slice(&std::fs::read(self.path("report.json")).unwrap_or_default())
+                .unwrap_or(Value::Null);
         (out, report)
     }
 
@@ -388,9 +490,13 @@ impl World {
         args.extend_from_slice(extra);
         let started = std::time::Instant::now();
         let out = self.run(&args);
-        eprintln!("simulate --adversarial took {:.0} s", started.elapsed().as_secs_f64());
+        eprintln!(
+            "simulate --adversarial took {:.0} s",
+            started.elapsed().as_secs_f64()
+        );
         let report =
-            serde_json::from_slice(&std::fs::read(self.path("report.json")).unwrap_or_default()).unwrap_or(Value::Null);
+            serde_json::from_slice(&std::fs::read(self.path("report.json")).unwrap_or_default())
+                .unwrap_or(Value::Null);
         (out, report)
     }
 }
@@ -403,22 +509,39 @@ fn proxy_world() -> (Anvil, Statement, [u8; 20]) {
     let implementation = anvil.deploy(&creation(&[], &IMPLEMENTATION_RUNTIME));
     let mut imp_word = [0u8; 32];
     imp_word[12..].copy_from_slice(&implementation);
-    let stores = [(EIP1967_IMPLEMENTATION_SLOT, imp_word), (word(10), word(100)), (word(11), word(101)), (word(12), word(102))];
+    let stores = [
+        (EIP1967_IMPLEMENTATION_SLOT, imp_word),
+        (word(10), word(100)),
+        (word(11), word(101)),
+        (word(12), word(102)),
+    ];
     let proxy = anvil.deploy(&creation(&stores, &proxy_runtime()));
     anvil.rpc("anvil_mine", "[\"0x3\"]");
     let b = anvil.rpc("eth_getBlockByNumber", "[\"latest\",false]");
-    let block_hash: [u8; 32] = hex::decode(&b["hash"].as_str().unwrap()[2..]).unwrap().try_into().unwrap();
+    let block_hash: [u8; 32] = hex::decode(&b["hash"].as_str().unwrap()[2..])
+        .unwrap()
+        .try_into()
+        .unwrap();
     anvil.rpc("anvil_mine", "[\"0x2\"]");
     (
         anvil,
-        Statement { block_hash, proxy, rule: Rule::new(RuleKind::Consecutive, &word(10)).unwrap(), k: 3 },
+        Statement {
+            block_hash,
+            proxy,
+            rule: Rule::new(RuleKind::Consecutive, &word(10)).unwrap(),
+            k: 3,
+        },
         implementation,
     )
 }
 
 fn header_words(statement: &Statement, n: usize) -> String {
-    let words: Vec<String> =
-        statement.header_words().iter().take(n).map(|w| format!("\"word:0x{}\"", hex::encode(w))).collect();
+    let words: Vec<String> = statement
+        .header_words()
+        .iter()
+        .take(n)
+        .map(|w| format!("\"word:0x{}\"", hex::encode(w)))
+        .collect();
     format!("prefix = true\nheader = [{}]", words.join(", "))
 }
 
@@ -430,7 +553,12 @@ fn simulate_adversarial_attacks_the_real_scheme1_witness() {
     }
     let (anvil, statement, implementation) = proxy_world();
     let w = World::new(zkminer(), &anvil, &anvil);
-    w.job(PROXY_SLOTS_ELF, &builder_wasm(), &header_words(&statement, 5), &statement.builder_params(ANVIL_CHAIN));
+    w.job(
+        PROXY_SLOTS_ELF,
+        &builder_wasm(),
+        &header_words(&statement, 5),
+        &statement.builder_params(ANVIL_CHAIN),
+    );
     // The binding pins the whole header, by the requester's own tool (the header's length given:
     // without it the check cannot know the header is whole).
     let header = format!("0x{}", hex::encode(statement.header()));
@@ -445,47 +573,98 @@ fn simulate_adversarial_attacks_the_real_scheme1_witness() {
         "--header-bytes",
         "160",
     ]);
-    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     let (out, report) = w.attack(&["--flips", "4", "--max-mutations", "64"]);
-    assert_eq!(report["outcome"], "simulated", "{}\n{report:#}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        report["outcome"],
+        "simulated",
+        "{}\n{report:#}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // The honest run answers the statement at B.
     let journal = hex::decode(&report["journal"]["hex"].as_str().unwrap()[2..]).unwrap();
     let j = decode_journal(&journal).unwrap();
     assert_eq!(j.outputs.implementation, implementation);
     assert_eq!(j.outputs.code_hash, keccak256(IMPLEMENTATION_RUNTIME).0);
-    assert_eq!(j.outputs.slots.iter().map(|(_, v)| *v).collect::<Vec<_>>(), vec![word(100), word(101), word(102)]);
+    assert_eq!(
+        j.outputs.slots.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
+        vec![word(100), word(101), word(102)]
+    );
     assert_eq!(report["binding"]["ok"], true);
-    assert_eq!(report["binding"]["headerBytes"], 160, "from the scheme-1 W's word count");
-    assert_eq!(report["builder"]["fetches"], 4, "header, implementation slot, two proofs");
+    assert_eq!(
+        report["binding"]["headerBytes"], 160,
+        "from the scheme-1 W's word count"
+    );
+    assert_eq!(
+        report["builder"]["fetches"], 4,
+        "header, implementation slot, two proofs"
+    );
 
     // The attacks.
     let a = &report["adversarial"];
-    eprintln!("adversarial: {}", serde_json::to_string(&a["counts"]).unwrap());
-    assert_eq!(a["bindingCoverage"]["ok"], true, "{:#}", a["bindingCoverage"]);
+    eprintln!(
+        "adversarial: {}",
+        serde_json::to_string(&a["counts"]).unwrap()
+    );
+    assert_eq!(
+        a["bindingCoverage"]["ok"], true,
+        "{:#}",
+        a["bindingCoverage"]
+    );
     assert_eq!(a["bindingCoverage"]["headerSource"], "scheme 1 W");
     assert_eq!(a["scheme"]["id"], 1);
     assert_eq!(a["scheme"]["name"], "eth-block");
-    assert!(a["scheme"]["status"].as_str().unwrap().contains("2 of 2 fetched answers used"), "{}", a["scheme"]);
+    assert!(
+        a["scheme"]["status"]
+            .as_str()
+            .unwrap()
+            .contains("2 of 2 fetched answers used"),
+        "{}",
+        a["scheme"]
+    );
     let mutations = a["mutations"].as_array().unwrap();
     for id in ["scheme1:header0=parent", "scheme1:header0=next-block"] {
-        let m = mutations.iter().find(|m| m["id"] == id).unwrap_or_else(|| panic!("{id} not tried"));
+        let m = mutations
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap_or_else(|| panic!("{id} not tried"));
         assert_eq!(m["outcome"], "rejected_in_guest", "{m}");
     }
     assert!(mutations.iter().any(|m| m["kind"] == "flip-kind"));
     assert!(mutations.iter().any(|m| m["kind"] == "swap-proofs"));
-    assert!(mutations.iter().any(|m| m["kind"] == "flip"), "the generic mutations ran too");
+    assert!(
+        mutations.iter().any(|m| m["kind"] == "flip"),
+        "the generic mutations ran too"
+    );
     assert_eq!(a["counts"]["soundnessFailures"], 0, "{a:#}");
     assert_eq!(a["counts"]["notRun"], 0, "within the bound");
     assert!(
-        a["hostInputs"].as_array().unwrap().iter().all(|h| h["dependent"] == false && h["ran"] == true),
+        a["hostInputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h["dependent"] == false && h["ran"] == true),
         "{:#}",
         a["hostInputs"]
     );
-    assert_eq!(a["differential"]["journalSame"], true, "{:#}", a["differential"]);
+    assert_eq!(
+        a["differential"]["journalSame"], true,
+        "{:#}",
+        a["differential"]
+    );
     assert_eq!(a["verdict"], "pass", "{a:#}");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// A binding that pins only the scheme word of the five the guest commits. No mutation of `W`
@@ -500,11 +679,28 @@ fn a_binding_that_leaves_header_words_free_fails() {
     }
     let (anvil, statement, _) = proxy_world();
     let w = World::new(zkminer(), &anvil, &anvil);
-    w.job(PROXY_SLOTS_ELF, &builder_wasm(), &header_words(&statement, 1), &statement.builder_params(ANVIL_CHAIN));
+    w.job(
+        PROXY_SLOTS_ELF,
+        &builder_wasm(),
+        &header_words(&statement, 1),
+        &statement.builder_params(ANVIL_CHAIN),
+    );
     let header = format!("0x{}", hex::encode(statement.header()));
     // The reviewer's invocation (the header's length unknown), and with the length.
-    let out = w.run(&["witness", "binding", "check", "--descriptor", "d.json", "--statement", &header]);
-    assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    let out = w.run(&[
+        "witness",
+        "binding",
+        "check",
+        "--descriptor",
+        "d.json",
+        "--statement",
+        &header,
+    ]);
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     assert!(String::from_utf8_lossy(&out.stdout).contains("header length is unknown"));
     let out = w.run(&[
         "witness",
@@ -520,13 +716,19 @@ fn a_binding_that_leaves_header_words_free_fails() {
     ]);
     assert!(!out.status.success());
     let check: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(check["headerFree"], serde_json::json!([{"start": 32, "end": 160}]));
+    assert_eq!(
+        check["headerFree"],
+        serde_json::json!([{"start": 32, "end": 160}])
+    );
 
     let (out, report) = w.attack(&["--flips", "2", "--max-mutations", "16"]);
     assert!(!out.status.success(), "the verdict is fail");
     assert_eq!(report["outcome"], "simulated", "{report:#}");
     assert_eq!(report["binding"]["ok"], false);
-    assert_eq!(report["binding"]["headerFree"], serde_json::json!([{"start": 32, "end": 160}]));
+    assert_eq!(
+        report["binding"]["headerFree"],
+        serde_json::json!([{"start": 32, "end": 160}])
+    );
     let a = &report["adversarial"];
     assert_eq!(a["verdict"], "fail", "{a:#}");
     assert_eq!(a["bindingCoverage"]["ok"], false);
@@ -714,8 +916,20 @@ fn providers_that_disagree_are_a_soundness_failure() {
         "prefix = false\nheader = [\"uint256:0x77\"]",
         &[],
     );
-    let (out, report) = w.attack(&["--flips", "1", "--max-mutations", "1", "--header-bytes", "32"]);
-    assert_eq!(report["outcome"], "simulated", "{}\n{report:#}", String::from_utf8_lossy(&out.stderr));
+    let (out, report) = w.attack(&[
+        "--flips",
+        "1",
+        "--max-mutations",
+        "1",
+        "--header-bytes",
+        "32",
+    ]);
+    assert_eq!(
+        report["outcome"],
+        "simulated",
+        "{}\n{report:#}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let d = &report["adversarial"]["differential"];
     assert_eq!(d["runs"][0]["outcome"], "simulated", "{d:#}");
     assert_eq!(d["runs"][1]["outcome"], "simulated", "{d:#}");
@@ -744,10 +958,20 @@ fn a_guest_built_with_risc0_3_0_is_refused_by_name() {
     let w = World::new(zkminer(), &anvil, &anvil);
     let echo = sdk_wasm("params-echo", "params_echo.wasm");
     let n = 1000u32.to_le_bytes();
-    w.job(KECCAK_3_0_ELF, &echo, &format!("prefix = false\nfull_statement = \"0x{}\"", hex::encode(n)), &n);
+    w.job(
+        KECCAK_3_0_ELF,
+        &echo,
+        &format!("prefix = false\nfull_statement = \"0x{}\"", hex::encode(n)),
+        &n,
+    );
     let (out, report) = w.simulate();
     assert!(!out.status.success(), "a skipped job exits non-zero");
-    assert_eq!(report["outcome"], "skipped", "{}\n{report:#}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        report["outcome"],
+        "skipped",
+        "{}\n{report:#}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let v = &report["verdict"];
     assert_eq!(v["reason"], "GuestFailed", "{v:#}");
     assert_eq!(v["step"], "execute", "{v:#}");
@@ -762,10 +986,24 @@ fn a_guest_built_with_risc0_3_0_is_refused_by_name() {
     // hostdep's mode 0xA2: the same 1000 permutations through the batcher, on 3.1.0.
     let mut a2 = vec![0xa2];
     a2.extend_from_slice(&1000u16.to_le_bytes());
-    w.job(HOSTDEP_ELF, &echo, "prefix = false\nheader = [\"uint256:0x77\"]", &a2);
+    w.job(
+        HOSTDEP_ELF,
+        &echo,
+        "prefix = false\nheader = [\"uint256:0x77\"]",
+        &a2,
+    );
     let (out, report) = w.simulate();
-    assert_eq!(report["outcome"], "simulated", "{}\n{report:#}", String::from_utf8_lossy(&out.stderr));
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        report["outcome"],
+        "simulated",
+        "{}\n{report:#}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// A job within `maxGuestCycles` at some sizes only (hostdep 0xA2, 600 keccak permutations, under a

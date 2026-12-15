@@ -147,7 +147,11 @@ impl ProgramInfoCache {
         id: alloy::primitives::B256,
         info: crate::programs::ProgramInfo,
     ) {
-        if self.map.insert(id, (info, std::time::Instant::now())).is_none() {
+        if self
+            .map
+            .insert(id, (info, std::time::Instant::now()))
+            .is_none()
+        {
             self.order.push_back(id);
             while self.order.len() > PROGRAM_INFO_CACHE_CAP {
                 if let Some(old) = self.order.pop_front() {
@@ -230,7 +234,8 @@ pub enum OwnedHealOutcome {
 /// is judged by `block.timestamp`, not by this host's clock. A header from a lagging or
 /// load-balanced replica implies an EARLIER chain time and is ignored (only a header that moves the
 /// estimate forward replaces it), so one stale sample can never push the deadline guards late.
-static CHAIN_CLOCK: std::sync::Mutex<Option<(u64, std::time::Instant)>> = std::sync::Mutex::new(None);
+static CHAIN_CLOCK: std::sync::Mutex<Option<(u64, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
 
 /// The chain time implied by the best observation, if any.
 fn observed_chain_now() -> Option<u64> {
@@ -476,7 +481,11 @@ impl ChainClient {
                 .unwrap_or(0)
         });
         // Never below a fixed gas price the operator configured.
-        let fee_ceiling = ((config.chain.fee_ceiling_gwei.unwrap_or(DEFAULT_FEE_CEILING_GWEI) * 1e9)
+        let fee_ceiling = ((config
+            .chain
+            .fee_ceiling_gwei
+            .unwrap_or(DEFAULT_FEE_CEILING_GWEI)
+            * 1e9)
             .round()
             .max(1.0) as u128)
             .max(gas_price.unwrap_or(0));
@@ -554,7 +563,9 @@ impl ChainClient {
             return;
         };
         for n in mined..pending.min(mined.saturating_add(MAX_INHERITED)) {
-            tracing::warn!("nonce {n} was left pending by a previous run — displaced if it stays stuck");
+            tracing::warn!(
+                "nonce {n} was left pending by a previous run — displaced if it stays stuck"
+            );
             self.nonce_mgr.note_unresolved(n);
         }
     }
@@ -1459,7 +1470,8 @@ impl ChainClient {
         };
         match sent {
             Ok(p) => {
-                self.nonce_mgr.note_broadcast(nonce, tip, max_fee, base_max_fee);
+                self.nonce_mgr
+                    .note_broadcast(nonce, tip, max_fee, base_max_fee);
                 tracing::info!(
                     "DA nonce rule: nonce {nonce} sits below other reserved nonces — spent it on a \
                      self-transfer ({:?}) so the large fulfil goes out as the highest pending nonce",
@@ -1539,7 +1551,9 @@ impl ChainClient {
             }
             other => {
                 if let Err(e) = &other {
-                    tracing::debug!("latest block read for fees failed: {e:#}; falling back to eth_gasPrice");
+                    tracing::debug!(
+                        "latest block read for fees failed: {e:#}; falling back to eth_gasPrice"
+                    );
                 }
                 from_header = false;
                 // The last header's base fee, else eth_gasPrice as quoted. Never a fixed 1-gwei floor:
@@ -1557,7 +1571,8 @@ impl ChainClient {
             let tip = gp.max(tip);
             return (
                 tip,
-                gp.max(max_fee).max(base.saturating_mul(2).saturating_add(tip)),
+                gp.max(max_fee)
+                    .max(base.saturating_mul(2).saturating_add(tip)),
                 from_header,
             );
         }
@@ -1779,8 +1794,14 @@ mod chain_clock_tests {
         // A fresh header 3 s "ahead" of this host (a host clock running slow).
         note_chain_time(wall + 3);
         let after_fresh = chain_now();
-        assert!(after_fresh >= wall + 3, "the upper estimate follows a header ahead of the wall clock");
-        assert!(chain_now_floor() <= wall_now(), "the lower estimate never exceeds the wall clock");
+        assert!(
+            after_fresh >= wall + 3,
+            "the upper estimate follows a header ahead of the wall clock"
+        );
+        assert!(
+            chain_now_floor() <= wall_now(),
+            "the lower estimate never exceeds the wall clock"
+        );
         // A lagging replica's header, 300 s behind: ignored.
         note_chain_time(wall.saturating_sub(300));
         assert!(

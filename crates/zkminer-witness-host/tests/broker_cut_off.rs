@@ -23,7 +23,10 @@ use std::time::{Duration, Instant};
 
 use zkminer_witness_host::broker_proc::{BrokerProcess, BROKER_EXIT_GRACE};
 use zkminer_witness_host::spawner::Spawner;
-use zkminer_witness_sandbox::{delegated_root, landlock_abi, prepare_command, Cgroup, CgroupSpec, SandboxError, MIN_LANDLOCK_ABI};
+use zkminer_witness_sandbox::{
+    delegated_root, landlock_abi, prepare_command, Cgroup, CgroupSpec, SandboxError,
+    MIN_LANDLOCK_ABI,
+};
 
 fn skip(test: &str, reason: &str) {
     if std::env::var_os("ZKMINER_SANDBOX_TESTS_REQUIRED").is_some() {
@@ -48,7 +51,11 @@ fn delegated(test: &str) -> Option<PathBuf> {
 }
 
 fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
 }
 
 /// A broker config the miner loads (developer mode: a loopback endpoint), and a fake broker script
@@ -84,16 +91,29 @@ fn dev_miner() -> zkminer_config::ZkMinerConfig {
 /// A stand-in for a builder runner holding a socket: `sleep` in a cgroup of its own with a TCP
 /// connection to `listener` at fd 3 (this process keeps no copy). Returns the child, its cgroup
 /// and the listener's side of the connection.
-fn runner_with_socket(root: &Path, name: &str, listener: &TcpListener) -> (Child, Cgroup, TcpStream) {
+fn runner_with_socket(
+    root: &Path,
+    name: &str,
+    listener: &TcpListener,
+) -> (Child, Cgroup, TcpStream) {
     let cg = Cgroup::create(
         root,
-        &CgroupSpec { name: format!("{name}-{}", std::process::id()), memory_max: 64 << 20, pids_max: 4, cpu_max: None, cpu_weight: 20 },
+        &CgroupSpec {
+            name: format!("{name}-{}", std::process::id()),
+            memory_max: 64 << 20,
+            pids_max: 4,
+            cpu_max: None,
+            cpu_weight: 20,
+        },
     )
     .unwrap();
     let held = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (served, _) = listener.accept().unwrap();
     let mut cmd = Command::new("/usr/bin/sleep");
-    cmd.arg("60").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.arg("60")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     prepare_command(&mut cmd, &cg, &[(held.as_fd(), 3)]).unwrap();
     let child = cmd.spawn().unwrap();
     drop(held);
@@ -134,7 +154,9 @@ async fn wait_cut_off(bp: &BrokerProcess, within: Duration) -> bool {
 /// is killed (the socket it held closes), and a runner registered afterwards is killed at once.
 #[test]
 fn a_cut_off_kills_the_runners_registered_with_the_broker() {
-    let Some(root) = delegated("a_cut_off_kills_the_runners_registered_with_the_broker") else { return };
+    let Some(root) = delegated("a_cut_off_kills_the_runners_registered_with_the_broker") else {
+        return;
+    };
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     // Waits until the test has registered its runner (the marker file), then breaks the protocol.
     let marker = dir.path().join("go");
@@ -148,28 +170,51 @@ fn a_cut_off_kills_the_runners_registered_with_the_broker() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     runtime().block_on(async {
         let spawner = Spawner::new().unwrap();
-        let mut bp = BrokerProcess::start(&spawner, &script, &config, &root, 64 << 20, &dev_miner()).unwrap();
-        let (mut runner, runner_cg, mut served) = runner_with_socket(&root, "cut-off-runner", &listener);
-        let id = bp.client.runners().add(runner_cg.path()).expect("registered while the session is up");
-        assert!(exited_within(&mut runner, Duration::from_millis(300)).is_none(), "the runner runs");
+        let mut bp =
+            BrokerProcess::start(&spawner, &script, &config, &root, 64 << 20, &dev_miner())
+                .unwrap();
+        let (mut runner, runner_cg, mut served) =
+            runner_with_socket(&root, "cut-off-runner", &listener);
+        let id = bp
+            .client
+            .runners()
+            .add(runner_cg.path())
+            .expect("registered while the session is up");
+        assert!(
+            exited_within(&mut runner, Duration::from_millis(300)).is_none(),
+            "the runner runs"
+        );
         std::fs::write(&marker, b"").unwrap();
-        assert!(wait_cut_off(&bp, Duration::from_secs(10)).await, "the connector cut the broker off");
+        assert!(
+            wait_cut_off(&bp, Duration::from_secs(10)).await,
+            "the connector cut the broker off"
+        );
         // The broker and the runner are killed; the runner's socket is closed.
         let until = Instant::now() + Duration::from_secs(5);
         while bp.exited().is_none() && Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(bp.exited().map(|s| s.signal()), Some(Some(libc::SIGKILL)), "the broker was killed");
-        let st = exited_within(&mut runner, Duration::from_secs(5)).expect("the runner was killed with its broker");
+        assert_eq!(
+            bp.exited().map(|s| s.signal()),
+            Some(Some(libc::SIGKILL)),
+            "the broker was killed"
+        );
+        let st = exited_within(&mut runner, Duration::from_secs(5))
+            .expect("the runner was killed with its broker");
         assert_eq!(st.signal(), Some(libc::SIGKILL));
-        assert!(closed(&mut served, Duration::from_secs(2)), "the socket the runner held is closed");
+        assert!(
+            closed(&mut served, Duration::from_secs(2)),
+            "the socket the runner held is closed"
+        );
         bp.client.runners().remove(id);
         runner_cg.remove().unwrap();
         // A runner registered after the end (one spawned with a socket already queued on its job
         // socket) is killed at once.
-        let (mut late, late_cg, mut late_served) = runner_with_socket(&root, "late-runner", &listener);
+        let (mut late, late_cg, mut late_served) =
+            runner_with_socket(&root, "late-runner", &listener);
         assert!(bp.client.runners().add(late_cg.path()).is_none());
-        let st = exited_within(&mut late, Duration::from_secs(5)).expect("the late runner was killed");
+        let st =
+            exited_within(&mut late, Duration::from_secs(5)).expect("the late runner was killed");
         assert_eq!(st.signal(), Some(libc::SIGKILL));
         assert!(closed(&mut late_served, Duration::from_secs(2)));
         late_cg.remove().unwrap();
@@ -181,21 +226,41 @@ fn a_cut_off_kills_the_runners_registered_with_the_broker() {
 /// it only by exiting), and its runners are killed.
 #[test]
 fn a_broker_that_drops_its_connector_and_keeps_running_is_cut_off() {
-    let Some(root) = delegated("a_broker_that_drops_its_connector_and_keeps_running_is_cut_off") else { return };
+    let Some(root) = delegated("a_broker_that_drops_its_connector_and_keeps_running_is_cut_off")
+    else {
+        return;
+    };
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let marker = dir.path().join("go");
-    let (script, config) =
-        fake_broker(dir.path(), &format!("while [ ! -e {} ]; do /usr/bin/sleep 0.05; done\nexec 4>&-\nexec /usr/bin/sleep 60", marker.display()));
+    let (script, config) = fake_broker(
+        dir.path(),
+        &format!(
+            "while [ ! -e {} ]; do /usr/bin/sleep 0.05; done\nexec 4>&-\nexec /usr/bin/sleep 60",
+            marker.display()
+        ),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     runtime().block_on(async {
         let spawner = Spawner::new().unwrap();
-        let mut bp = BrokerProcess::start(&spawner, &script, &config, &root, 64 << 20, &dev_miner()).unwrap();
-        let (mut runner, runner_cg, mut served) = runner_with_socket(&root, "closed-runner", &listener);
-        bp.client.runners().add(runner_cg.path()).expect("registered");
+        let mut bp =
+            BrokerProcess::start(&spawner, &script, &config, &root, 64 << 20, &dev_miner())
+                .unwrap();
+        let (mut runner, runner_cg, mut served) =
+            runner_with_socket(&root, "closed-runner", &listener);
+        bp.client
+            .runners()
+            .add(runner_cg.path())
+            .expect("registered");
         std::fs::write(&marker, b"").unwrap();
         let started = Instant::now();
-        assert!(wait_cut_off(&bp, BROKER_EXIT_GRACE + Duration::from_secs(5)).await, "cut off");
-        assert!(started.elapsed() >= BROKER_EXIT_GRACE - Duration::from_millis(500), "only after the grace");
+        assert!(
+            wait_cut_off(&bp, BROKER_EXIT_GRACE + Duration::from_secs(5)).await,
+            "cut off"
+        );
+        assert!(
+            started.elapsed() >= BROKER_EXIT_GRACE - Duration::from_millis(500),
+            "only after the grace"
+        );
         let until = Instant::now() + Duration::from_secs(5);
         while bp.exited().is_none() && Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -213,25 +278,42 @@ fn a_broker_that_drops_its_connector_and_keeps_running_is_cut_off() {
 /// registered with it still end with its session.
 #[test]
 fn a_broker_that_exits_is_not_cut_off() {
-    let Some(root) = delegated("a_broker_that_exits_is_not_cut_off") else { return };
+    let Some(root) = delegated("a_broker_that_exits_is_not_cut_off") else {
+        return;
+    };
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let marker = dir.path().join("go");
-    let (script, config) = fake_broker(dir.path(), &format!("while [ ! -e {} ]; do /usr/bin/sleep 0.05; done\nexit 0", marker.display()));
+    let (script, config) = fake_broker(
+        dir.path(),
+        &format!(
+            "while [ ! -e {} ]; do /usr/bin/sleep 0.05; done\nexit 0",
+            marker.display()
+        ),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     runtime().block_on(async {
         let spawner = Spawner::new().unwrap();
-        let mut bp = BrokerProcess::start(&spawner, &script, &config, &root, 64 << 20, &dev_miner()).unwrap();
+        let mut bp =
+            BrokerProcess::start(&spawner, &script, &config, &root, 64 << 20, &dev_miner())
+                .unwrap();
         let (mut runner, runner_cg, _served) = runner_with_socket(&root, "exit-runner", &listener);
-        bp.client.runners().add(runner_cg.path()).expect("registered");
+        bp.client
+            .runners()
+            .add(runner_cg.path())
+            .expect("registered");
         std::fs::write(&marker, b"").unwrap();
         let until = Instant::now() + Duration::from_secs(5);
         while bp.exited().is_none() && Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(bp.exited().and_then(|s| s.code()), Some(0));
-        let st = exited_within(&mut runner, Duration::from_secs(5)).expect("the runner ended with the broker's session");
+        let st = exited_within(&mut runner, Duration::from_secs(5))
+            .expect("the runner ended with the broker's session");
         assert_eq!(st.signal(), Some(libc::SIGKILL));
-        assert!(!wait_cut_off(&bp, BROKER_EXIT_GRACE + Duration::from_secs(1)).await, "an exit is not a cut-off");
+        assert!(
+            !wait_cut_off(&bp, BROKER_EXIT_GRACE + Duration::from_secs(1)).await,
+            "an exit is not a cut-off"
+        );
         runner_cg.remove().unwrap();
         drop(bp);
     });

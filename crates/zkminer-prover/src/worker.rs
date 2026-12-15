@@ -2738,8 +2738,15 @@ mod tests {
         // Cc control (ESC/CR/LF) stripped, printable + tab kept.
         assert_eq!(sanitize_worker_line("a\r\nb\x1b[31mc\td"), "ab[31mc\td");
         // Bidi overrides/isolates (Cf) and line/paragraph separators (Zl/Zp) stripped too.
-        for bad in ['\u{202E}', '\u{2066}', '\u{200F}', '\u{061C}', '\u{2028}', '\u{2029}'] {
-            assert_eq!(sanitize_worker_line(&format!("safe{bad}text")), "safetext", "{:?} must go", bad);
+        for bad in [
+            '\u{202E}', '\u{2066}', '\u{200F}', '\u{061C}', '\u{2028}', '\u{2029}',
+        ] {
+            assert_eq!(
+                sanitize_worker_line(&format!("safe{bad}text")),
+                "safetext",
+                "{:?} must go",
+                bad
+            );
         }
         // Ordinary unicode preserved.
         assert_eq!(sanitize_worker_line("café-π"), "café-π");

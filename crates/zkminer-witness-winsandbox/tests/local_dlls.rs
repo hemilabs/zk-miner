@@ -25,7 +25,10 @@ impl Drop for TempDir {
 #[test]
 fn a_program_importing_a_dll_from_its_own_directory_is_found_and_refused() {
     let me = std::env::current_exe().unwrap();
-    let dir = TempDir(std::env::temp_dir().join(format!("zkminer-winsandbox-local-dlls-{}", std::process::id())));
+    let dir = TempDir(std::env::temp_dir().join(format!(
+        "zkminer-winsandbox-local-dlls-{}",
+        std::process::id()
+    )));
     std::fs::create_dir_all(dir.path()).unwrap();
     let copy = dir.path().join("program.exe");
     std::fs::copy(&me, &copy).unwrap();
@@ -42,17 +45,34 @@ fn a_program_importing_a_dll_from_its_own_directory_is_found_and_refused() {
             found
         })
     else {
-        eprintln!("this test binary imports no VC runtime DLL (built +crt-static): nothing to check");
+        eprintln!(
+            "this test binary imports no VC runtime DLL (built +crt-static): nothing to check"
+        );
         return;
     };
     std::fs::write(dir.path().join(dll), b"stand-in").unwrap();
     let imported = imported_local_dlls(&copy).unwrap();
-    assert!(imported.iter().any(|d| d.eq_ignore_ascii_case(dll)), "{imported:?}");
+    assert!(
+        imported.iter().any(|d| d.eq_ignore_ascii_case(dll)),
+        "{imported:?}"
+    );
 
     // `spawn` refuses it before creating anything.
-    let r = spawn(&copy, Role::BuilderRunner, Limits { memory_bytes: Some(64 << 20), active_processes: 1, cpu_weight: None }, &[], |_| Vec::new());
+    let r = spawn(
+        &copy,
+        Role::BuilderRunner,
+        Limits {
+            memory_bytes: Some(64 << 20),
+            active_processes: 1,
+            cpu_weight: None,
+        },
+        &[],
+        |_| Vec::new(),
+    );
     match r {
-        Err(SandboxError::Invalid(why)) => assert!(why.contains("crt-static") && why.contains(dll), "{why}"),
+        Err(SandboxError::Invalid(why)) => {
+            assert!(why.contains("crt-static") && why.contains(dll), "{why}")
+        }
         Err(e) => panic!("refused for another reason: {e}"),
         Ok(_) => panic!("a program importing {dll} from its own directory was started"),
     }

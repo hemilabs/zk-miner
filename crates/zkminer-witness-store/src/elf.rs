@@ -41,7 +41,10 @@ impl ElfHold {
 
 impl std::fmt::Debug for ElfHold {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ElfHold").field("image_id", &self.image_id).field("sha256", &self.sha256).finish()
+        f.debug_struct("ElfHold")
+            .field("image_id", &self.image_id)
+            .field("sha256", &self.sha256)
+            .finish()
     }
 }
 
@@ -61,7 +64,11 @@ impl Inner {
     /// Takes a hold; the caller holds the state lock.
     fn hold_locked(self: &Arc<Self>, st: &mut State, image_id: B256, sha256: B256) -> ElfHold {
         *st.elf_holds.entry(image_id).or_default() += 1;
-        ElfHold { inner: Arc::clone(self), image_id, sha256 }
+        ElfHold {
+            inner: Arc::clone(self),
+            image_id,
+            sha256,
+        }
     }
 
     /// Reads and verifies a retained ELF: `Missing` when absent from an available area. Bytes whose
@@ -91,7 +98,11 @@ impl Inner {
     }
 
     /// Deletes ELFs that no version references and nothing holds. Returns the ones removed.
-    pub(crate) fn collect_elfs(&self, st: &mut State, candidates: &[B256]) -> Result<Vec<B256>, StoreError> {
+    pub(crate) fn collect_elfs(
+        &self,
+        st: &mut State,
+        candidates: &[B256],
+    ) -> Result<Vec<B256>, StoreError> {
         let mut removed = Vec::new();
         let mut elfs = None;
         for id in candidates {
@@ -102,7 +113,10 @@ impl Inner {
                 Some(d) => d,
                 None => elfs.insert(self.elfs()?),
             };
-            if self.remove_entry(st, dir, &elf_name(id), false, &mut |_| {})?.is_some() {
+            if self
+                .remove_entry(st, dir, &elf_name(id), false, &mut |_| {})?
+                .is_some()
+            {
                 removed.push(*id);
             }
         }
@@ -161,7 +175,9 @@ impl Store {
             let mut st = inner.state();
             (|| {
                 let add = match elfs.stat_opt(&name) {
-                    Ok(Some(s)) if s.kind == Kind::File => Usage::new((bytes.len() as u64).saturating_sub(s.len), 0),
+                    Ok(Some(s)) if s.kind == Kind::File => {
+                        Usage::new((bytes.len() as u64).saturating_sub(s.len), 0)
+                    }
                     Ok(Some(_)) => return Err(StoreError::layout(&elfs.child(&name))),
                     Ok(None) => Usage::new(bytes.len() as u64, 1),
                     Err(e) => return Err(StoreError::io(e, &elfs.child(&name))),
@@ -184,7 +200,9 @@ impl Store {
         let p = elfs.child(&name);
         let mut st = inner.state();
         match elfs.stat_opt(&name) {
-            Ok(Some(s)) if s.kind == Kind::File => Ok(inner.hold_locked(&mut st, image_id, B256::ZERO)),
+            Ok(Some(s)) if s.kind == Kind::File => {
+                Ok(inner.hold_locked(&mut st, image_id, B256::ZERO))
+            }
             Ok(Some(_)) => Err(StoreError::corrupt(Defect::NotRegularFile, &p)),
             Ok(None) => Err(StoreError::Missing { path: p }),
             Err(e) => Err(StoreError::io(e, &p)),
@@ -193,7 +211,11 @@ impl Store {
 
     /// Reads a retained ELF, re-verifying its image id ([`StoreError::Corrupt`] when it does not
     /// match, [`StoreError::Missing`] when absent).
-    pub fn open_elf(&self, image_id: B256, image_id_fn: &dyn Fn(&[u8]) -> Option<B256>) -> Result<Vec<u8>, StoreError> {
+    pub fn open_elf(
+        &self,
+        image_id: B256,
+        image_id_fn: &dyn Fn(&[u8]) -> Option<B256>,
+    ) -> Result<Vec<u8>, StoreError> {
         self.inner.check_usable()?;
         self.inner.read_elf(&image_id, None, image_id_fn)
     }
@@ -208,11 +230,17 @@ impl Store {
         image_id_fn: &dyn Fn(&[u8]) -> Option<B256>,
     ) -> Result<Vec<u8>, StoreError> {
         self.inner.check_root()?;
-        self.inner.read_elf(&record.image_id, record.elf_sha256, image_id_fn)
+        self.inner
+            .read_elf(&record.image_id, record.elf_sha256, image_id_fn)
     }
 
     /// Readable versions referencing the ELF.
     pub fn elf_refs(&self, image_id: B256) -> u32 {
-        self.inner.state().elf_refs.get(&image_id).copied().unwrap_or(0)
+        self.inner
+            .state()
+            .elf_refs
+            .get(&image_id)
+            .copied()
+            .unwrap_or(0)
     }
 }

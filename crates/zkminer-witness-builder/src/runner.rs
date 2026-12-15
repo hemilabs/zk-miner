@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use wasmtime::{Engine, Module, Store, Trap};
 use zkminer_witness::abi;
 use zkminer_witness::envelope::{
-    HARD_MAX_BUILDER_MEMORY_BYTES, HARD_MAX_BUILDER_SECONDS, HARD_MAX_WITNESS_BYTES, MAX_REQUEST_BYTES,
+    HARD_MAX_BUILDER_MEMORY_BYTES, HARD_MAX_BUILDER_SECONDS, HARD_MAX_WITNESS_BYTES,
+    MAX_REQUEST_BYTES,
 };
 use zkminer_witness::ipc::{self, exit, BuilderSummary, FUEL_USED_UNKNOWN};
 
@@ -107,7 +108,12 @@ pub struct RunnerIo<W, B, L, M> {
 /// compilation or in a blocking write), this returns WALL_CLOCK with the fuel used unknown
 /// ([`FUEL_USED_UNKNOWN`]) and leaves that thread behind, unable to write the marker any more; the
 /// binary then exits, which ends it.
-pub fn run<W, B, L, M>(module: &[u8], context: &[u8], cfg: &RunnerConfig, io: RunnerIo<W, B, L, M>) -> BuilderSummary
+pub fn run<W, B, L, M>(
+    module: &[u8],
+    context: &[u8],
+    cfg: &RunnerConfig,
+    io: RunnerIo<W, B, L, M>,
+) -> BuilderSummary
 where
     W: Write + Send + 'static,
     B: BrokerChannel,
@@ -129,12 +135,17 @@ where
         marker: marker.clone(),
         progress: progress.clone(),
     };
-    let spawned =
-        thread::Builder::new().name("builder-exec".into()).stack_size(EXEC_THREAD_STACK_BYTES).spawn(move || {
+    let spawned = thread::Builder::new()
+        .name("builder-exec".into())
+        .stack_size(EXEC_THREAD_STACK_BYTES)
+        .spawn(move || {
             let _ = tx.send(job.execute());
         });
     if spawned.is_err() {
-        return BuilderSummary { exit_code: exit::INTERNAL, ..Default::default() };
+        return BuilderSummary {
+            exit_code: exit::INTERNAL,
+            ..Default::default()
+        };
     }
     let wait = cfg.deadline.saturating_duration_since(Instant::now()) + DEADLINE_GRACE;
     let exit_code = match rx.recv_timeout(wait) {
@@ -185,21 +196,30 @@ impl Watchdog {
     fn start(engine: Engine, deadline: Instant) -> std::io::Result<Self> {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let flag = stop.clone();
-        let handle = thread::Builder::new().name("builder-epoch".into()).stack_size(64 << 10).spawn(move || {
-            let (lock, cv) = &*flag;
-            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while !*stopped {
-                let now = Instant::now();
-                let wait = if now >= deadline {
-                    engine.increment_epoch();
-                    WATCHDOG_TICK
-                } else {
-                    deadline - now
-                };
-                stopped = cv.wait_timeout(stopped, wait).unwrap_or_else(|e| e.into_inner()).0;
-            }
-        })?;
-        Ok(Self { stop, handle: Some(handle) })
+        let handle = thread::Builder::new()
+            .name("builder-epoch".into())
+            .stack_size(64 << 10)
+            .spawn(move || {
+                let (lock, cv) = &*flag;
+                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*stopped {
+                    let now = Instant::now();
+                    let wait = if now >= deadline {
+                        engine.increment_epoch();
+                        WATCHDOG_TICK
+                    } else {
+                        deadline - now
+                    };
+                    stopped = cv
+                        .wait_timeout(stopped, wait)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            })?;
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
     }
 }
 
@@ -227,7 +247,8 @@ fn check_compiled(module: &Module) -> Result<(), PrepassError> {
         let ExternType::Func(f) = import.ty() else {
             return Err(PrepassError::UnknownImport(name));
         };
-        let same = |got: &mut dyn ExactSizeIterator<Item = ValType>, want: &[wasmparser::ValType]| {
+        let same = |got: &mut dyn ExactSizeIterator<Item = ValType>,
+                    want: &[wasmparser::ValType]| {
             got.len() == want.len()
                 && got.zip(want).all(|(g, w)| match w {
                     wasmparser::ValType::I32 => g.is_i32(),
@@ -239,7 +260,8 @@ fn check_compiled(module: &Module) -> Result<(), PrepassError> {
             return Err(PrepassError::UnknownImport(name));
         }
     }
-    let memory_ok = matches!(module.get_export(abi::EXPORT_MEMORY), Some(ExternType::Memory(m)) if !m.is_64());
+    let memory_ok =
+        matches!(module.get_export(abi::EXPORT_MEMORY), Some(ExternType::Memory(m)) if !m.is_64());
     let run_ok = matches!(module.get_export(abi::EXPORT_RUN), Some(ExternType::Func(f))
         if f.params().len() == 0 && f.results().len() == 1 && f.results().all(|r| r.is_i32()));
     if !memory_ok || !run_ok {
@@ -250,7 +272,16 @@ fn check_compiled(module: &Module) -> Result<(), PrepassError> {
 
 impl Job {
     fn execute(self) -> BuilderSummary {
-        let Job { module: bytes, context, cfg, witness, broker, mut log, marker, progress } = self;
+        let Job {
+            module: bytes,
+            context,
+            cfg,
+            witness,
+            broker,
+            mut log,
+            marker,
+            progress,
+        } = self;
         let t0 = Instant::now();
         let mut summary = BuilderSummary::default();
 
@@ -281,7 +312,9 @@ impl Job {
         };
         drop(bytes);
         summary.compile_ms = millis(t0.elapsed());
-        progress.compile_ms.store(summary.compile_ms, Ordering::Relaxed);
+        progress
+            .compile_ms
+            .store(summary.compile_ms, Ordering::Relaxed);
         if let Err(e) = check_compiled(&module) {
             let _ = writeln!(log, "[runner] {e}");
             summary.exit_code = e.exit_code();
@@ -295,7 +328,10 @@ impl Job {
         let t1 = Instant::now();
         let mut log_for_runner: Option<String> = None;
         let state = HostState {
-            limiter: Limiter { memory_bytes: cfg.memory_bytes as usize, memory_denied: false },
+            limiter: Limiter {
+                memory_bytes: cfg.memory_bytes as usize,
+                memory_denied: false,
+            },
             context,
             response: Vec::new(),
             witness,
@@ -321,7 +357,9 @@ impl Job {
         store.epoch_deadline_trap();
         let linker = match host::linker(&engine) {
             Ok(l) => l,
-            Err(e) => return internal(&mut store.data_mut().log, summary, format!("linker: {e:#}")),
+            Err(e) => {
+                return internal(&mut store.data_mut().log, summary, format!("linker: {e:#}"))
+            }
         };
         // The last step before module code can run (a start function runs inside `instantiate`).
         match mark_started(&marker) {
@@ -331,13 +369,21 @@ impl Job {
                 summary.exit_code = exit::WALL_CLOCK;
                 return summary;
             }
-            Err(e) => return internal(&mut store.data_mut().log, summary, format!("summary pipe: {e}")),
+            Err(e) => {
+                return internal(
+                    &mut store.data_mut().log,
+                    summary,
+                    format!("summary pipe: {e}"),
+                )
+            }
         }
 
-        let outcome = linker.instantiate(&mut store, &module).and_then(|instance| {
-            let run = instance.get_typed_func::<(), i32>(&mut store, abi::EXPORT_RUN)?;
-            run.call(&mut store, ())
-        });
+        let outcome = linker
+            .instantiate(&mut store, &module)
+            .and_then(|instance| {
+                let run = instance.get_typed_func::<(), i32>(&mut store, abi::EXPORT_RUN)?;
+                run.call(&mut store, ())
+            });
         let finished = Instant::now();
         drop(watchdog);
 
@@ -368,7 +414,8 @@ impl Job {
         // fuel in a register and saves it only at calls, returns and the out-of-fuel check, not before
         // the epoch trap (a loop that ran for seconds reads as 0 used). Every other outcome left it
         // saved.
-        let interrupted = matches!(&outcome, Err(e) if matches!(e.downcast_ref::<Trap>(), Some(Trap::Interrupt)));
+        let interrupted =
+            matches!(&outcome, Err(e) if matches!(e.downcast_ref::<Trap>(), Some(Trap::Interrupt)));
         summary.fuel_used = match store.get_fuel() {
             Ok(left) if !interrupted => cfg.fuel.saturating_sub(left),
             _ => FUEL_USED_UNKNOWN,
@@ -407,7 +454,11 @@ fn internal(log: &mut dyn Write, mut summary: BuilderSummary, why: String) -> Bu
 
 /// Maps a failed instantiation or call to an exit code (and, for INTERNAL, a reason to log).
 fn classify(e: &wasmtime::Error, memory_denied: bool) -> (i32, String) {
-    let trap = if memory_denied { exit::MEMORY } else { exit::TRAP };
+    let trap = if memory_denied {
+        exit::MEMORY
+    } else {
+        exit::TRAP
+    };
     if let Some(f) = e.downcast_ref::<Fault>() {
         let code = match f {
             Fault::OutOfBounds | Fault::RequestTooLarge(_) | Fault::NoMemory => trap,

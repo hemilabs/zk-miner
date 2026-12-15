@@ -62,7 +62,11 @@ impl Store {
         if b.input_sha256 != rec.input_sha256 || json_sha256 != rec.bundle_json_sha256 {
             return Err(StoreError::Rejected(Reject::Record(Defect::PinMismatch)));
         }
-        if let Some(PinState::Readable { rec: cur, durable_here: true }) = st.pins.get(&key) {
+        if let Some(PinState::Readable {
+            rec: cur,
+            durable_here: true,
+        }) = st.pins.get(&key)
+        {
             if cur == rec {
                 return Ok(());
             }
@@ -71,7 +75,13 @@ impl Store {
         let pins = inner.pins_area()?;
         match inner.write_atomic(&mut st, &pins, &pin_name(&key), &json, 0o444) {
             Ok(()) => {
-                st.pins.insert(key, PinState::Readable { rec: rec.clone(), durable_here: true });
+                st.pins.insert(
+                    key,
+                    PinState::Readable {
+                        rec: rec.clone(),
+                        durable_here: true,
+                    },
+                );
                 Ok(())
             }
             Err(e) => {
@@ -85,7 +95,12 @@ impl Store {
     /// Removes a key's pin (readable or not), durably. Returns whether one existed. A failure
     /// leaves the key's pin unknown (every version protected, the pin it had still readable); a
     /// failure after the unlink also poisons the store.
-    pub fn unpin(&self, job_id: B256, descriptor_hash: B256, prover: Address) -> Result<bool, StoreError> {
+    pub fn unpin(
+        &self,
+        job_id: B256,
+        descriptor_hash: B256,
+        prover: Address,
+    ) -> Result<bool, StoreError> {
         let inner = &self.inner;
         inner.check_usable()?;
         let key = BundleKey::new(job_id, descriptor_hash, prover);

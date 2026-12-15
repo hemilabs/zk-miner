@@ -193,7 +193,9 @@ impl Rule {
     pub fn slots(&self, implementation: &[u8; 20], k: u64) -> Vec<[u8; 32]> {
         let base = match self.kind() {
             RuleKind::Consecutive => self.param(),
-            RuleKind::MappingByImplementation => keccak256_concat(&[&implementation.to_word(), &self.param()]),
+            RuleKind::MappingByImplementation => {
+                keccak256_concat(&[&implementation.to_word(), &self.param()])
+            }
         };
         (0..k).map(|j| add_u64(&base, j)).collect()
     }
@@ -211,7 +213,13 @@ pub struct Statement {
 impl Statement {
     /// The five header words, in order.
     pub fn header_words(&self) -> [[u8; 32]; HEADER_WORDS] {
-        [scheme1::scheme_word(), self.block_hash, self.proxy.to_word(), self.rule.word(), self.k.to_word()]
+        [
+            scheme1::scheme_word(),
+            self.block_hash,
+            self.proxy.to_word(),
+            self.rule.word(),
+            self.k.to_word(),
+        ]
     }
 
     /// The 160-byte header the binding pins.
@@ -232,10 +240,13 @@ impl Statement {
     /// what the builder needs to know (they bind nothing; the header does).
     pub fn builder_params(&self, chain_id: u64) -> [u8; 160] {
         let mut out = [0u8; 160];
-        for (chunk, w) in out
-            .chunks_exact_mut(32)
-            .zip([chain_id.to_word(), self.block_hash, self.proxy.to_word(), self.rule.word(), self.k.to_word()])
-        {
+        for (chunk, w) in out.chunks_exact_mut(32).zip([
+            chain_id.to_word(),
+            self.block_hash,
+            self.proxy.to_word(),
+            self.rule.word(),
+            self.k.to_word(),
+        ]) {
             chunk.copy_from_slice(&w);
         }
         out
@@ -313,11 +324,17 @@ pub fn decode_journal(j: &[u8]) -> Result<Journal, Error> {
     if j.len() != journal_len(statement.k) || w(5)[..12].iter().any(|&b| b != 0) {
         return Err(Error::BadJournal);
     }
-    let slots = (0..statement.k as usize).map(|i| (w(7 + 2 * i), w(8 + 2 * i))).collect();
+    let slots = (0..statement.k as usize)
+        .map(|i| (w(7 + 2 * i), w(8 + 2 * i)))
+        .collect();
     Ok(Journal {
         prefix,
         statement,
-        outputs: Outputs { implementation: w(5)[12..].try_into().expect("20 bytes"), code_hash: w(6), slots },
+        outputs: Outputs {
+            implementation: w(5)[12..].try_into().expect("20 bytes"),
+            code_hash: w(6),
+            slots,
+        },
     })
 }
 
@@ -341,7 +358,9 @@ pub fn run(input: &[u8]) -> Result<Vec<u8>, Error> {
     journal.commit_pinned(&proxy)?;
     // The rule stays its pinned word (the guards hold only the prelude's plain data, never a type of
     // this crate's own); it is checked here and decoded again where the slots are derived.
-    let rule = r.pin_word()?.try_map(|w| Rule::decode(w).map(|rule| rule.word()))?;
+    let rule = r
+        .pin_word()?
+        .try_map(|w| Rule::decode(w).map(|rule| rule.word()))?;
     journal.commit_pinned(&rule)?;
     let k = r.pin_u64(MAX_SLOTS)?;
     journal.commit_pinned(&k)?;
@@ -354,7 +373,9 @@ pub fn run(input: &[u8]) -> Result<Vec<u8>, Error> {
     // (`address(uint160(value))`).
     let proxy_account = r.account(&state_root, &proxy.authenticated())?;
     let slot = hemiprove_eth_prelude::constant!([u8; 32] = EIP1967_IMPLEMENTATION_SLOT);
-    let implementation = r.storage(&proxy_account, &slot)?.map(|v| <[u8; 20]>::try_from(&v[12..]).expect("20 bytes"));
+    let implementation = r
+        .storage(&proxy_account, &slot)?
+        .map(|v| <[u8; 20]>::try_from(&v[12..]).expect("20 bytes"));
 
     // I's account: its code hash, with EXTCODEHASH semantics.
     let implementation_account = r.account(&state_root, &implementation)?;

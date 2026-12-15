@@ -43,21 +43,41 @@ pub fn init_store(
         Some(d) => d,
         None => bail!("name the store directory with --dir, or set [retention] dir"),
     };
-    let router: alloy::primitives::Address = config
-        .contracts
-        .hemi_prove
-        .parse()
-        .with_context(|| format!("contracts.hemi_prove {:?} is not an address", config.contracts.hemi_prove))?;
+    let router: alloy::primitives::Address =
+        config.contracts.hemi_prove.parse().with_context(|| {
+            format!(
+                "contracts.hemi_prove {:?} is not an address",
+                config.contracts.hemi_prove
+            )
+        })?;
     let prover = prover_address(&config)?;
     if !dir.exists() {
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    let require = require_dedicated_mount || config.retention.as_ref().is_some_and(|r| r.require_dedicated_mount);
-    let any_fs = allow_any_filesystem || config.retention.as_ref().is_some_and(|r| r.allow_any_filesystem);
-    let id = zkminer_witness_host::store_open::init_store(&dir, config.chain.chain_id, router, prover, require, any_fs)
-        .map_err(|e| anyhow::anyhow!("initialising the retention store at {}: {e}", dir.display()))?;
+    let require = require_dedicated_mount
+        || config
+            .retention
+            .as_ref()
+            .is_some_and(|r| r.require_dedicated_mount);
+    let any_fs = allow_any_filesystem
+        || config
+            .retention
+            .as_ref()
+            .is_some_and(|r| r.allow_any_filesystem);
+    let id = zkminer_witness_host::store_open::init_store(
+        &dir,
+        config.chain.chain_id,
+        router,
+        prover,
+        require,
+        any_fs,
+    )
+    .map_err(|e| anyhow::anyhow!("initialising the retention store at {}: {e}", dir.display()))?;
     println!("Retention store initialised at {}", dir.display());
-    println!("  chain id {}, router {}, prover {}", id.chain_id, id.router, id.prover);
+    println!(
+        "  chain id {}, router {}, prover {}",
+        id.chain_id, id.router, id.prover
+    );
     println!("Put this in the [retention] section of the miner's config:");
     println!("store_uuid = \"{}\"", id.store_uuid);
     Ok(())
@@ -70,7 +90,9 @@ pub async fn self_test(config_path: Option<&Path>, probe: Option<PathBuf>) -> Re
     use zkminer_witness_host::{paths, spawner::Spawner};
     let config = ZkMinerConfig::load(config_path)?;
     config.validate_network()?;
-    let secret = config_path.map(PathBuf::from).unwrap_or_else(ZkMinerConfig::default_path);
+    let secret = config_path
+        .map(PathBuf::from)
+        .unwrap_or_else(ZkMinerConfig::default_path);
     if !secret.is_file() {
         bail!(
             "the self-test checks that no sandbox can read the miner's config, so it needs one: {} does not exist",
@@ -90,9 +112,16 @@ pub async fn self_test(config_path: Option<&Path>, probe: Option<PathBuf>) -> Re
     };
     let spawner = Spawner::new()?;
     let (p, s) = (probe.clone(), secret.clone());
-    let report = spawner.run_async(move || zkminer_witness_sandbox::self_test(mode, &p, &s)).await?;
+    let report = spawner
+        .run_async(move || zkminer_witness_sandbox::self_test(mode, &p, &s))
+        .await?;
     for c in &report.checks {
-        println!("{} {}: {}", if c.passed { "PASS" } else { "FAIL" }, c.name, c.detail);
+        println!(
+            "{} {}: {}",
+            if c.passed { "PASS" } else { "FAIL" },
+            c.name,
+            c.detail
+        );
     }
     let mut failed = !report.passed();
     println!(
@@ -122,7 +151,10 @@ pub async fn self_test(config_path: Option<&Path>, probe: Option<PathBuf>) -> Re
         None => paths::binary(None, paths::PROBE_BINARY)?,
     };
     if !probe.is_file() {
-        bail!("the sandbox probe {} does not exist (it ships beside zkminer)", probe.display());
+        bail!(
+            "the sandbox probe {} does not exist (it ships beside zkminer)",
+            probe.display()
+        );
     }
     let spawner = Spawner::new()?;
     let p = probe.clone();
@@ -133,7 +165,13 @@ pub async fn self_test(config_path: Option<&Path>, probe: Option<PathBuf>) -> Re
     let mut failed = reports.is_empty();
     for r in &reports {
         for c in &r.checks {
-            println!("{} {:?}/{}: {}", if c.ok { "PASS" } else { "FAIL" }, r.role, c.name, c.observed);
+            println!(
+                "{} {:?}/{}: {}",
+                if c.ok { "PASS" } else { "FAIL" },
+                r.role,
+                c.name,
+                c.observed
+            );
         }
         failed |= !r.passed();
     }
@@ -156,7 +194,11 @@ pub async fn self_test(config_path: Option<&Path>, probe: Option<PathBuf>) -> Re
 /// The broker started in its sandbox, and its own self-test, when a `[broker]` section is configured.
 /// `true` when it failed.
 #[cfg(any(target_os = "linux", windows))]
-async fn broker_self_test(config: &ZkMinerConfig, spawner: &zkminer_witness_host::spawner::Spawner, root: &Path) -> Result<bool> {
+async fn broker_self_test(
+    config: &ZkMinerConfig,
+    spawner: &zkminer_witness_host::spawner::Spawner,
+    root: &Path,
+) -> Result<bool> {
     use zkminer_witness_host::{broker_proc::BrokerProcess, paths};
     let Some(b) = &config.broker else {
         println!("broker: not configured ([broker] section absent), not tested");

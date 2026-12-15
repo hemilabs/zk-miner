@@ -150,7 +150,12 @@ impl RpcClient<'_> {
         Ok(self.ep.post_json(self.held, body, cap, self.wait).await?)
     }
 
-    async fn call_str(&self, method: &str, params: serde_json::Value, cap: u64) -> Result<Option<String>, RpcError> {
+    async fn call_str(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        cap: u64,
+    ) -> Result<Option<String>, RpcError> {
         let id = self.next_id(1);
         let body = serde_json::to_vec(&request(id, method, params)).expect("serializes");
         let bytes = self.post(body, cap).await?;
@@ -165,16 +170,24 @@ impl RpcClient<'_> {
     }
 
     pub async fn chain_id(&self) -> Result<u64, RpcError> {
-        let s = self.call_str("eth_chainId", json!([]), SMALL_RESPONSE_CAP).await?;
+        let s = self
+            .call_str("eth_chainId", json!([]), SMALL_RESPONSE_CAP)
+            .await?;
         s.as_deref().and_then(quantity).ok_or(RpcError::Malformed)
     }
 
     pub async fn block_number(&self) -> Result<u64, RpcError> {
-        let s = self.call_str("eth_blockNumber", json!([]), SMALL_RESPONSE_CAP).await?;
+        let s = self
+            .call_str("eth_blockNumber", json!([]), SMALL_RESPONSE_CAP)
+            .await?;
         s.as_deref().and_then(quantity).ok_or(RpcError::Malformed)
     }
 
-    async fn block(&self, method: &str, params: serde_json::Value) -> Result<Option<BlockRef>, RpcError> {
+    async fn block(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<Option<BlockRef>, RpcError> {
         let id = self.next_id(1);
         let body = serde_json::to_vec(&request(id, method, params)).expect("serializes");
         let bytes = self.post(body, BLOCK_RESPONSE_CAP).await?;
@@ -221,23 +234,30 @@ impl RpcClient<'_> {
     /// The block `tag` (`"safe"`, `"finalized"`, `"latest"`) names; `None` when the node has none
     /// (a null result).
     pub async fn tag_block(&self, tag: &str) -> Result<Option<BlockRef>, RpcError> {
-        self.block("eth_getBlockByNumber", json!([tag, false])).await
+        self.block("eth_getBlockByNumber", json!([tag, false]))
+            .await
     }
 
     /// The block at height `n` on the node's canonical chain.
     pub async fn block_by_number(&self, n: u64) -> Result<Option<BlockRef>, RpcError> {
-        self.block("eth_getBlockByNumber", json!([block_param(n), false])).await
+        self.block("eth_getBlockByNumber", json!([block_param(n), false]))
+            .await
     }
 
     /// The block with hash `h`, if the node has it.
     pub async fn block_by_hash(&self, h: B256) -> Result<Option<BlockRef>, RpcError> {
-        self.block("eth_getBlockByHash", json!([h.to_string(), false])).await
+        self.block("eth_getBlockByHash", json!([h.to_string(), false]))
+            .await
     }
 
     /// `eth_getCode(address, {"blockHash": at})`.
     pub async fn get_code(&self, address: Address, at: B256) -> Result<Vec<u8>, RpcError> {
         let s = self
-            .call_str("eth_getCode", json!([address.to_string().to_ascii_lowercase(), at_hash(at)]), CODE_RESPONSE_CAP)
+            .call_str(
+                "eth_getCode",
+                json!([address.to_string().to_ascii_lowercase(), at_hash(at)]),
+                CODE_RESPONSE_CAP,
+            )
             .await?;
         code_hex(s.as_deref().ok_or(RpcError::Malformed)?)
     }
@@ -245,24 +265,39 @@ impl RpcClient<'_> {
     /// `eth_getCode` for each address at block `at`, as one JSON-RPC batch (at most
     /// [`MAX_CODE_BATCH`]) whose raw body may be at most `cap` bytes; answers in address order
     /// whatever order the node used.
-    pub async fn get_codes(&self, addresses: &[Address], at: B256, cap: u64) -> Result<Vec<Vec<u8>>, RpcError> {
+    pub async fn get_codes(
+        &self,
+        addresses: &[Address],
+        at: B256,
+        cap: u64,
+    ) -> Result<Vec<Vec<u8>>, RpcError> {
         assert!(!addresses.is_empty() && addresses.len() <= MAX_CODE_BATCH);
         let n = addresses.len() as u64;
         let first = self.next_id(n);
         let batch: Vec<_> = addresses
             .iter()
             .enumerate()
-            .map(|(i, a)| request(first + i as u64, "eth_getCode", json!([a.to_string().to_ascii_lowercase(), at_hash(at)])))
+            .map(|(i, a)| {
+                request(
+                    first + i as u64,
+                    "eth_getCode",
+                    json!([a.to_string().to_ascii_lowercase(), at_hash(at)]),
+                )
+            })
             .collect();
         let body = serde_json::to_vec(&batch).expect("serializes");
         let bytes = self.post(body, cap).await?;
-        let answers: Vec<StrResp<'_>> = serde_json::from_slice(&bytes).map_err(|_| RpcError::Malformed)?;
+        let answers: Vec<StrResp<'_>> =
+            serde_json::from_slice(&bytes).map_err(|_| RpcError::Malformed)?;
         if answers.len() != addresses.len() {
             return Err(RpcError::Malformed);
         }
         let mut out: Vec<Option<Vec<u8>>> = vec![None; addresses.len()];
         for a in answers {
-            let i = a.id.checked_sub(first).filter(|&i| i < n).ok_or(RpcError::Malformed)? as usize;
+            let i =
+                a.id.checked_sub(first)
+                    .filter(|&i| i < n)
+                    .ok_or(RpcError::Malformed)? as usize;
             if out[i].is_some() {
                 return Err(RpcError::Malformed);
             }
@@ -271,7 +306,10 @@ impl RpcClient<'_> {
             }
             out[i] = Some(code_hex(a.result.ok_or(RpcError::Malformed)?)?);
         }
-        Ok(out.into_iter().map(|c| c.expect("every id seen once")).collect())
+        Ok(out
+            .into_iter()
+            .map(|c| c.expect("every id seen once"))
+            .collect())
     }
 }
 
@@ -290,12 +328,26 @@ mod tests {
         assert_eq!(code_hex("0x00Ab").unwrap(), vec![0, 0xab]);
         assert_eq!(code_hex("0x0"), Err(RpcError::Malformed));
         assert_eq!(code_hex("00"), Err(RpcError::Malformed));
-        assert_eq!(code_hex(&format!("0x{}", "00".repeat(MAX_CODE_BYTES))).unwrap().len(), MAX_CODE_BYTES);
-        assert_eq!(code_hex(&format!("0x{}", "00".repeat(MAX_CODE_BYTES + 1))), Err(RpcError::CodeTooLarge));
+        assert_eq!(
+            code_hex(&format!("0x{}", "00".repeat(MAX_CODE_BYTES)))
+                .unwrap()
+                .len(),
+            MAX_CODE_BYTES
+        );
+        assert_eq!(
+            code_hex(&format!("0x{}", "00".repeat(MAX_CODE_BYTES + 1))),
+            Err(RpcError::CodeTooLarge)
+        );
         assert_eq!(block_param(255), "0xff");
-        assert_eq!(hash32(&format!("0x{}", "ab".repeat(32))), Some(B256::repeat_byte(0xab)));
+        assert_eq!(
+            hash32(&format!("0x{}", "ab".repeat(32))),
+            Some(B256::repeat_byte(0xab))
+        );
         assert_eq!(hash32(&format!("0x{}", "ab".repeat(31))), None);
         assert_eq!(hash32(&format!("0x{}", "zz".repeat(32))), None);
-        assert_eq!(at_hash(B256::repeat_byte(1)), json!({"blockHash": format!("0x{}", "01".repeat(32))}));
+        assert_eq!(
+            at_hash(B256::repeat_byte(1)),
+            json!({"blockHash": format!("0x{}", "01".repeat(32))})
+        );
     }
 }

@@ -162,10 +162,18 @@ fn the_build_handshake_asks_with_its_own_argument_and_takes_only_a_frame() {
     let worker = script(dir.path(), "old", "exit 80");
     let err = witness_execute_build(&worker, &root, spec("build-old"), Duration::from_secs(30))
         .expect_err("refused");
-    assert!(matches!(err, WitnessExecError::Exit { code: 80, .. }), "{err}");
+    assert!(
+        matches!(err, WitnessExecError::Exit { code: 80, .. }),
+        "{err}"
+    );
     let worker = script(dir.path(), "garbage-build", "printf 'not a frame'");
-    let err = witness_execute_build(&worker, &root, spec("build-garbage"), Duration::from_secs(30))
-        .expect_err("garbage");
+    let err = witness_execute_build(
+        &worker,
+        &root,
+        spec("build-garbage"),
+        Duration::from_secs(30),
+    )
+    .expect_err("garbage");
     assert!(
         matches!(err, WitnessExecError::MalformedOutput { .. }),
         "{err}"

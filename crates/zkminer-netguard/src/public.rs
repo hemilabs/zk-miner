@@ -247,10 +247,9 @@ fn restore_recent(s: &mut State, uplinks: [u64; 2], now: Instant) -> bool {
         if s.uplink_of[i] == Some(uplinks[i]) {
             continue;
         }
-        match s.recent[i]
-            .iter()
-            .find(|(u, _, at)| *u == uplinks[i] && now.saturating_duration_since(*at) < CONFIRMATION_LIFETIME)
-        {
+        match s.recent[i].iter().find(|(u, _, at)| {
+            *u == uplinks[i] && now.saturating_duration_since(*at) < CONFIRMATION_LIFETIME
+        }) {
             Some((u, answer, at)) => {
                 s.families[i] = answer.clone();
                 s.confirmed_at[i] = Some(*at);
@@ -298,7 +297,9 @@ fn learned_inner(uplink: Option<[u64; 2]>) -> Learned {
         }
         s.uplink = uplink;
         if changed && restore_recent(&mut s, ups, Instant::now()) {
-            tracing::debug!("network guard: back on an uplink whose public addresses were confirmed");
+            tracing::debug!(
+                "network guard: back on an uplink whose public addresses were confirmed"
+            );
             changed = false;
         }
     }
@@ -342,7 +343,12 @@ fn learned_inner(uplink: Option<[u64; 2]>) -> Learned {
     let mut out = Learned::default();
     for (i, f) in s.families.iter().enumerate() {
         out.addresses.extend(&f.addresses);
-        if still_confirmed(s.confirmed_at[i], s.uplink_of[i], s.uplink.map(|u| u[i]), now) {
+        if still_confirmed(
+            s.confirmed_at[i],
+            s.uplink_of[i],
+            s.uplink.map(|u| u[i]),
+            now,
+        ) {
             out.confirmed.extend(&f.confirmed);
             out.via_nat64.extend(&f.via_nat64);
         } else {
@@ -362,9 +368,7 @@ fn relearning(
     uplink: Option<u64>,
     now: Instant,
 ) -> bool {
-    uplink.is_some()
-        && learned_on != uplink
-        && still_confirmed(confirmed_at, None, None, now)
+    uplink.is_some() && learned_on != uplink && still_confirmed(confirmed_at, None, None, now)
 }
 
 /// Whether a family's confirmation still counts at `now`: confirmed within
@@ -1508,11 +1512,22 @@ mod tests {
         remember_recent(&mut s, 0, 2, &answer("203.0.113.9"), now);
         assert!(restore_recent(&mut s, [1, 10], now));
         assert_eq!(s.uplink_of, [Some(1), Some(10)]);
-        assert!(still_confirmed(s.confirmed_at[0], s.uplink_of[0], Some(1), now));
+        assert!(still_confirmed(
+            s.confirmed_at[0],
+            s.uplink_of[0],
+            Some(1),
+            now
+        ));
         assert!(restore_recent(&mut s, [2, 10], now), "both are recent");
-        assert!(!restore_recent(&mut s, [3, 10], now), "a new one is learned");
+        assert!(
+            !restore_recent(&mut s, [3, 10], now),
+            "a new one is learned"
+        );
         let later = now + CONFIRMATION_LIFETIME;
-        assert!(!restore_recent(&mut s, [1, 10], later), "confirmed too long ago");
+        assert!(
+            !restore_recent(&mut s, [1, 10], later),
+            "confirmed too long ago"
+        );
         for u in 0..10 {
             remember_recent(&mut s, 0, 100 + u, &answer("203.0.113.9"), now);
         }

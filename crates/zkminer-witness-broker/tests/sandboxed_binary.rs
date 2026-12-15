@@ -31,10 +31,13 @@ use zkminer_witness::ipc::{FetchStatus, JobBudget, SelfTestCheck};
 use zkminer_witness_broker::client::{job_socketpair, BrokerClient, JobRegistration};
 use zkminer_witness_broker::connector::{Connector, SessionEnd};
 use zkminer_witness_broker::egress::NetMode;
+use zkminer_witness_broker::testkit::{
+    config_text, FakeBuilder, TestDns, TestResponse, TestServer,
+};
 use zkminer_witness_broker::BrokerConfig;
-use zkminer_witness_broker::testkit::{config_text, FakeBuilder, TestDns, TestResponse, TestServer};
 use zkminer_witness_sandbox::{
-    delegated_root, landlock_abi, prepare_command, Cgroup, CgroupSpec, SandboxError, MIN_LANDLOCK_ABI,
+    delegated_root, landlock_abi, prepare_command, Cgroup, CgroupSpec, SandboxError,
+    MIN_LANDLOCK_ABI,
 };
 
 const BROKER: &str = env!("CARGO_BIN_EXE_zkminer-witness-broker");
@@ -68,9 +71,16 @@ fn delegated(test: &str) -> Option<PathBuf> {
 fn connector_session(
     config: &std::path::Path,
     mode: NetMode,
-) -> (std::os::unix::net::UnixStream, std::sync::Arc<Connector>, tokio::task::JoinHandle<SessionEnd>) {
+) -> (
+    std::os::unix::net::UnixStream,
+    std::sync::Arc<Connector>,
+    tokio::task::JoinHandle<SessionEnd>,
+) {
     let cfg = BrokerConfig::load_for_connector(config, mode).expect("the miner loads the config");
-    let facts = zkminer_netguard::FactsOptions { discover_public_addresses: false, ..Default::default() };
+    let facts = zkminer_netguard::FactsOptions {
+        discover_public_addresses: false,
+        ..Default::default()
+    };
     let connector = Connector::for_miner(&cfg, &[], facts).expect("connector");
     let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
     let session = tokio::spawn(connector.clone().serve(ours));
@@ -86,7 +96,9 @@ fn status_field(pid: u32, field: &str) -> String {
 
 #[tokio::test]
 async fn the_broker_binary_serves_under_the_sandbox() {
-    let Some(root) = delegated("the_broker_binary_serves_under_the_sandbox") else { return };
+    let Some(root) = delegated("the_broker_binary_serves_under_the_sandbox") else {
+        return;
+    };
     let anvil = Anvil::start(&[]).await;
     anvil.mine(3).await;
     // The config and spool live on the real disk (the broker refuses nothing here, but keep tmpfs out).
@@ -100,10 +112,20 @@ async fn the_broker_binary_serves_under_the_sandbox() {
 
     // anvil is on 127.0.0.1: without `--dev-private-network` (a miner without `[dev]
     // private_network`) the broker refuses this very config before it reads fd 3 or connects.
-    let refused = Command::new(BROKER).arg("--config").arg(&config).env_clear().stdin(Stdio::null()).output().unwrap();
+    let refused = Command::new(BROKER)
+        .arg("--config")
+        .arg(&config)
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert_eq!(refused.status.code(), Some(2), "{stderr}");
-    assert!(stderr.contains("anvil: role entry 127.0.0.1/32") && stderr.contains("not on the public internet"), "{stderr}");
+    assert!(
+        stderr.contains("anvil: role entry 127.0.0.1/32")
+            && stderr.contains("not on the public internet"),
+        "{stderr}"
+    );
 
     let cg = Cgroup::create(
         &root,
@@ -119,10 +141,19 @@ async fn the_broker_binary_serves_under_the_sandbox() {
     let (miner_end, broker_end) = std::os::unix::net::UnixStream::pair().unwrap();
     let (connector_end, connector, session) = connector_session(&config, NetMode::DevPrivate);
     let mut cmd = Command::new(BROKER);
-    cmd.arg("--config").arg(&config).arg("--dev-private-network");
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    cmd.arg("--config")
+        .arg(&config)
+        .arg("--dev-private-network");
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
     cmd.env("RUST_LOG", "warn");
-    prepare_command(&mut cmd, &cg, &[(broker_end.as_fd(), 3), (connector_end.as_fd(), 4)]).unwrap();
+    prepare_command(
+        &mut cmd,
+        &cg,
+        &[(broker_end.as_fd(), 3), (connector_end.as_fd(), 4)],
+    )
+    .unwrap();
     let mut child = cmd.spawn().unwrap();
     drop(broker_end);
     drop(connector_end);
@@ -137,8 +168,16 @@ async fn the_broker_binary_serves_under_the_sandbox() {
             JobRegistration {
                 job_key: B256::repeat_byte(7),
                 caller: Address::repeat_byte(8),
-                sources: vec![(CLASS_EVM_RPC_V1, encode_evm_rpc_config(ANVIL_CHAIN, true, METHOD_SET_STATE_READ, 0))],
-                budget: JobBudget { max_fetches: 10, max_fetch_bytes: 1 << 22, max_request_bytes: 65_536, max_response_bytes },
+                sources: vec![(
+                    CLASS_EVM_RPC_V1,
+                    encode_evm_rpc_config(ANVIL_CHAIN, true, METHOD_SET_STATE_READ, 0),
+                )],
+                budget: JobBudget {
+                    max_fetches: 10,
+                    max_fetch_bytes: 1 << 22,
+                    max_request_bytes: 65_536,
+                    max_response_bytes,
+                },
                 held_lock: false,
             },
             broker_job_end,
@@ -147,18 +186,30 @@ async fn the_broker_binary_serves_under_the_sandbox() {
     if let Err(e) = reg {
         let _ = child.kill();
         let out = child.wait_with_output().unwrap();
-        panic!("register_job: {e:?}; broker {:?} stderr:\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+        panic!(
+            "register_job: {e:?}; broker {:?} stderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     // The broker is up and restricted.
     assert_eq!(status_field(pid, "Seccomp:"), "2");
     assert_eq!(status_field(pid, "NoNewPrivs:"), "1");
-    assert!(std::fs::read(format!("/proc/{pid}/environ")).is_err(), "environ readable");
+    assert!(
+        std::fs::read(format!("/proc/{pid}/environ")).is_err(),
+        "environ readable"
+    );
     let threads: u32 = status_field(pid, "Threads:").parse().unwrap();
     assert!(threads <= 13, "{threads} threads");
 
     let mut b = FakeBuilder::new(builder_end, max_response_bytes);
-    let (s, body) = b.fetch(0, br#"{"jsonrpc":"2.0","id":7,"method":"eth_chainId","params":[]}"#).await;
+    let (s, body) = b
+        .fetch(
+            0,
+            br#"{"jsonrpc":"2.0","id":7,"method":"eth_chainId","params":[]}"#,
+        )
+        .await;
     assert_eq!(s, FetchStatus::Ok, "{}", String::from_utf8_lossy(&body));
     assert_eq!(body, br#"{"jsonrpc":"2.0","id":7,"result":"0x7a69"}"#);
     // A tag the broker resolves itself, inside the sandbox.
@@ -170,7 +221,12 @@ async fn the_broker_binary_serves_under_the_sandbox() {
         .await;
     assert_eq!(s, FetchStatus::Ok, "{}", String::from_utf8_lossy(&body));
     // A method outside the set is refused.
-    let (s, _) = b.fetch(0, br#"{"jsonrpc":"2.0","id":1,"method":"debug_setHead","params":["0x1"]}"#).await;
+    let (s, _) = b
+        .fetch(
+            0,
+            br#"{"jsonrpc":"2.0","id":1,"method":"debug_setHead","params":["0x1"]}"#,
+        )
+        .await;
     assert_eq!(s, FetchStatus::Denied);
 
     // The self-test, from inside the sandbox: every check passes, sandbox checks included.
@@ -200,12 +256,27 @@ async fn the_broker_binary_serves_under_the_sandbox() {
     assert_eq!(stats.fetches, 3);
     assert_eq!(stats.denied, 1);
     // Every connection the broker used came from the connector.
-    assert!(connector.stats.connected.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+    assert!(
+        connector
+            .stats
+            .connected
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= 1
+    );
 
     // Closing the control socket ends the broker, cleanly, and its connector session with it.
     drop(client);
-    let out = tokio::task::spawn_blocking(move || child.wait_with_output()).await.unwrap().unwrap();
-    assert_eq!(out.status.code(), Some(0), "{:?}; stderr:\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    let out = tokio::task::spawn_blocking(move || child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{:?}; stderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(session.await.unwrap(), SessionEnd::Closed);
     cg.remove().unwrap();
 }
@@ -217,7 +288,12 @@ fn spawn_broker_binary(
     root: &std::path::Path,
     config: &std::path::Path,
     tag: &str,
-) -> (BrokerClient, std::process::Child, Cgroup, std::sync::Arc<Connector>) {
+) -> (
+    BrokerClient,
+    std::process::Child,
+    Cgroup,
+    std::sync::Arc<Connector>,
+) {
     spawn_broker_binary_in(root, config, tag, true)
 }
 
@@ -227,22 +303,46 @@ fn spawn_broker_binary_in(
     config: &std::path::Path,
     tag: &str,
     dev: bool,
-) -> (BrokerClient, std::process::Child, Cgroup, std::sync::Arc<Connector>) {
+) -> (
+    BrokerClient,
+    std::process::Child,
+    Cgroup,
+    std::sync::Arc<Connector>,
+) {
     let cg = Cgroup::create(
         root,
-        &CgroupSpec { name: format!("broker-test-{tag}-{}", std::process::id()), memory_max: 512 << 20, pids_max: 32, cpu_max: None, cpu_weight: 50 },
+        &CgroupSpec {
+            name: format!("broker-test-{tag}-{}", std::process::id()),
+            memory_max: 512 << 20,
+            pids_max: 32,
+            cpu_max: None,
+            cpu_weight: 50,
+        },
     )
     .unwrap();
     let (miner_end, broker_end) = std::os::unix::net::UnixStream::pair().unwrap();
-    let mode = if dev { NetMode::DevPrivate } else { NetMode::Public };
+    let mode = if dev {
+        NetMode::DevPrivate
+    } else {
+        NetMode::Public
+    };
     let (connector_end, connector, _session) = connector_session(config, mode);
     let mut cmd = Command::new(BROKER);
-    cmd.arg("--config").arg(config).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    cmd.arg("--config")
+        .arg(config)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
     if dev {
         cmd.arg("--dev-private-network");
     }
     cmd.env("RUST_LOG", "warn");
-    prepare_command(&mut cmd, &cg, &[(broker_end.as_fd(), 3), (connector_end.as_fd(), 4)]).unwrap();
+    prepare_command(
+        &mut cmd,
+        &cg,
+        &[(broker_end.as_fd(), 3), (connector_end.as_fd(), 4)],
+    )
+    .unwrap();
     let child = cmd.spawn().unwrap();
     drop(broker_end);
     drop(connector_end);
@@ -254,7 +354,9 @@ fn spawn_broker_binary_in(
 /// by the miner's connector, never by the sandboxed broker.
 #[tokio::test]
 async fn blob_hemi_code_and_host_names_under_the_sandbox() {
-    let Some(root) = delegated("blob_hemi_code_and_host_names_under_the_sandbox") else { return };
+    let Some(root) = delegated("blob_hemi_code_and_host_names_under_the_sandbox") else {
+        return;
+    };
     let anvil = Anvil::start(&[]).await;
     anvil.mine(3).await;
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
@@ -263,7 +365,14 @@ async fn blob_hemi_code_and_host_names_under_the_sandbox() {
     let blob_path = format!("/b/{}", hex::encode(blob_id));
     let mirror = {
         let c = blob_content.clone();
-        TestServer::start(move |r| if r.path == blob_path { TestResponse::ok(c.clone()) } else { TestResponse::status(404) }).await
+        TestServer::start(move |r| {
+            if r.path == blob_path {
+                TestResponse::ok(c.clone())
+            } else {
+                TestResponse::status(404)
+            }
+        })
+        .await
     };
     let published = publish(&anvil, &pattern(50_000, 4), 20_000).await;
     anvil.mine(40).await;
@@ -291,10 +400,21 @@ async fn blob_hemi_code_and_host_names_under_the_sandbox() {
                 job_key: B256::repeat_byte(7),
                 caller: Address::repeat_byte(8),
                 sources: vec![
-                    (CLASS_EVM_RPC_V1, encode_evm_rpc_config(ANVIL_CHAIN, true, METHOD_SET_STATE_READ, 0)),
-                    (zkminer_witness::envelope::CLASS_BLOB_V1, zkminer_witness::envelope::encode_blob_config(1 << 20)),
+                    (
+                        CLASS_EVM_RPC_V1,
+                        encode_evm_rpc_config(ANVIL_CHAIN, true, METHOD_SET_STATE_READ, 0),
+                    ),
+                    (
+                        zkminer_witness::envelope::CLASS_BLOB_V1,
+                        zkminer_witness::envelope::encode_blob_config(1 << 20),
+                    ),
                 ],
-                budget: JobBudget { max_fetches: 10, max_fetch_bytes: 1 << 22, max_request_bytes: 65_536, max_response_bytes },
+                budget: JobBudget {
+                    max_fetches: 10,
+                    max_fetch_bytes: 1 << 22,
+                    max_request_bytes: 65_536,
+                    max_response_bytes,
+                },
                 held_lock: false,
             },
             broker_job_end,
@@ -303,7 +423,11 @@ async fn blob_hemi_code_and_host_names_under_the_sandbox() {
     if let Err(e) = reg {
         let _ = child.kill();
         let out = child.wait_with_output().unwrap();
-        panic!("register_job: {e:?}; broker {:?} stderr:\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+        panic!(
+            "register_job: {e:?}; broker {:?} stderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     assert_eq!(status_field(pid, "Seccomp:"), "2");
     let mut b = FakeBuilder::new(builder_end, max_response_bytes);
@@ -312,8 +436,15 @@ async fn blob_hemi_code_and_host_names_under_the_sandbox() {
     assert_eq!(s, FetchStatus::Ok, "{}", String::from_utf8_lossy(&body));
     // The name was resolved by the connector, in this process: the sandboxed broker has no
     // socket to ask a DNS server with (re-resolution is covered in-process by review_regressions).
-    assert!(dns.queries() >= 1, "the connector resolved the endpoint's name");
-    assert_eq!(b.fetch(0, chain_id).await.0, FetchStatus::Ok, "served again");
+    assert!(
+        dns.queries() >= 1,
+        "the connector resolved the endpoint's name"
+    );
+    assert_eq!(
+        b.fetch(0, chain_id).await.0,
+        FetchStatus::Ok,
+        "served again"
+    );
 
     // blob/v1: a spool file in spool_dir (O_TMPFILE under Landlock), written off the runtime.
     let (s, body) = b.fetch(1, &blob_id).await;
@@ -325,7 +456,10 @@ async fn blob_hemi_code_and_host_names_under_the_sandbox() {
             zkminer_witness_broker::client::ArtifactRequest {
                 job_key: B256::repeat_byte(7),
                 caller: Address::repeat_byte(8),
-                source: zkminer_witness::ipc::ArtifactSource::HemiCode { chain_id: ANVIL_CHAIN, manifest: published.manifest },
+                source: zkminer_witness::ipc::ArtifactSource::HemiCode {
+                    chain_id: ANVIL_CHAIN,
+                    manifest: published.manifest,
+                },
                 builder_type: 1,
                 expected_sha256: Some(published.sha256),
                 max_bytes: 1 << 20,
@@ -336,7 +470,10 @@ async fn blob_hemi_code_and_host_names_under_the_sandbox() {
     };
     let a = fetch().await.unwrap().expect("hemi-code under the sandbox");
     assert_eq!(a.len, 50_000);
-    let again = fetch().await.unwrap().expect("cached duplicate under the sandbox");
+    let again = fetch()
+        .await
+        .unwrap()
+        .expect("cached duplicate under the sandbox");
     assert!(again.cached);
     let mut bytes = vec![0u8; 50_000];
     std::os::unix::fs::FileExt::read_exact_at(&again.memfd, &mut bytes, 0).unwrap();
@@ -348,7 +485,16 @@ async fn blob_hemi_code_and_host_names_under_the_sandbox() {
     assert_eq!(stats.fetches, 3);
     assert!(!stats.operator_failure && !stats.unanswerable);
     drop(client);
-    let out = tokio::task::spawn_blocking(move || child.wait_with_output()).await.unwrap().unwrap();
-    assert_eq!(out.status.code(), Some(0), "{:?}; stderr:\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    let out = tokio::task::spawn_blocking(move || child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{:?}; stderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
     cg.remove().unwrap();
 }

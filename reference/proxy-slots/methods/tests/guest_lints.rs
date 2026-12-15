@@ -66,10 +66,14 @@ fn the_elf_check_catches_every_violation_of_the_control() {
         "references SYS_GETENV",
         "calls sys_keccak",
     ] {
-        assert!(text.contains(expected), "{expected:?} not found in:\n{text}");
+        assert!(
+            text.contains(expected),
+            "{expected:?} not found in:\n{text}"
+        );
     }
     assert!(
-        v.iter().any(|x| x.ends_with("holds an ecall") || x.contains("calls syscall_")),
+        v.iter()
+            .any(|x| x.ends_with("holds an ecall") || x.contains("calls syscall_")),
         "a raw syscall outside the wrappers not reported:\n{text}"
     );
 }
@@ -77,7 +81,11 @@ fn the_elf_check_catches_every_violation_of_the_control() {
 #[test]
 fn the_guest_sources_use_no_banned_name() {
     let mut violations = BTreeMap::new();
-    let dirs = ["proxy-slots/guest/src", "proxy-slots/statement/src", "eth-prelude/src"];
+    let dirs = [
+        "proxy-slots/guest/src",
+        "proxy-slots/statement/src",
+        "eth-prelude/src",
+    ];
     let mut files = 0;
     for d in dirs {
         for f in sources(&reference_dir().join(d)) {
@@ -94,7 +102,9 @@ fn the_guest_sources_use_no_banned_name() {
 
 #[test]
 fn the_source_scan_catches_the_control_and_ignores_comments() {
-    let control = std::fs::read_to_string(reference_dir().join("proxy-slots/lint-control/src/main.rs")).unwrap();
+    let control =
+        std::fs::read_to_string(reference_dir().join("proxy-slots/lint-control/src/main.rs"))
+            .unwrap();
     let found = banned_names(&control);
     for expected in [
         "HashMap",
@@ -121,25 +131,64 @@ fn the_source_scan_catches_the_control_and_ignores_comments() {
                  let n = unsafe { sys_read(fileno::STDIN, p, 4) };\n";
     assert_eq!(banned_names(quiet), BTreeSet::new());
     let one = |s: &str| banned_names(s).into_iter().collect::<Vec<_>>();
-    assert_eq!(one("fn main() { risc0_zkvm::guest::env::exit(0) }"), ["env::exit"]);
-    assert_eq!(one("x\n#[cfg(test)]\nmod tests { use std::collections::HashMap; }"), Vec::<String>::new());
+    assert_eq!(
+        one("fn main() { risc0_zkvm::guest::env::exit(0) }"),
+        ["env::exit"]
+    );
+    assert_eq!(
+        one("x\n#[cfg(test)]\nmod tests { use std::collections::HashMap; }"),
+        Vec::<String>::new()
+    );
     // The ways around the names a reviewer found, and the guard escapes the types cannot stop.
-    assert_eq!(one("unsafe { syscall_0_nr(11, nr::SYS_RANDOM, p, 8) }"), ["SYS_…", "syscall_…"]);
-    assert_eq!(one("let n = unsafe { sys_read(3, p, 16) };"), ["sys_read(fd)"]);
+    assert_eq!(
+        one("unsafe { syscall_0_nr(11, nr::SYS_RANDOM, p, 8) }"),
+        ["SYS_…", "syscall_…"]
+    );
+    assert_eq!(
+        one("let n = unsafe { sys_read(3, p, 16) };"),
+        ["sys_read(fd)"]
+    );
     assert_eq!(one("unsafe { core::arch::asm!(\"ecall\") }"), ["asm"]);
-    assert_eq!(one("static HINT: AtomicU64 = AtomicU64::new(0);"), ["Atomic…", "static"]);
-    assert_eq!(one("thread_local! { static X: u8 = 0 }"), ["static", "thread_local"]);
+    assert_eq!(
+        one("static HINT: AtomicU64 = AtomicU64::new(0);"),
+        ["Atomic…", "static"]
+    );
+    assert_eq!(
+        one("thread_local! { static X: u8 = 0 }"),
+        ["static", "thread_local"]
+    );
     assert_eq!(one("let c = std::cell::RefCell::new(0);"), ["RefCell"]);
     assert_eq!(one("let r = env::FdReader::new(3);"), ["FdReader"]);
-    assert_eq!(one("let a = hdr.derive(|_| SMUGGLED.load(Ordering::Relaxed)); static SMUGGLED: u8 = 0;"), ["static"]);
+    assert_eq!(
+        one("let a = hdr.derive(|_| SMUGGLED.load(Ordering::Relaxed)); static SMUGGLED: u8 = 0;"),
+        ["static"]
+    );
     // Every interior-mutable type, whichever the guard types would refuse to hold: a derivation
     // that captures nothing could still read one a guest keeps in a static.
-    assert_eq!(one("let c = core::cell::OnceCell::<u64>::new();"), ["OnceCell"]);
-    assert_eq!(one("let c: std::sync::OnceLock<u64> = OnceLock::new();"), ["OnceLock"]);
-    assert_eq!(one("let c = core::cell::LazyCell::new(|| 0u64);"), ["LazyCell"]);
-    assert_eq!(one("let c = std::sync::LazyLock::new(|| 0u64);"), ["LazyLock"]);
+    assert_eq!(
+        one("let c = core::cell::OnceCell::<u64>::new();"),
+        ["OnceCell"]
+    );
+    assert_eq!(
+        one("let c: std::sync::OnceLock<u64> = OnceLock::new();"),
+        ["OnceLock"]
+    );
+    assert_eq!(
+        one("let c = core::cell::LazyCell::new(|| 0u64);"),
+        ["LazyCell"]
+    );
+    assert_eq!(
+        one("let c = std::sync::LazyLock::new(|| 0u64);"),
+        ["LazyLock"]
+    );
     assert_eq!(one("let m = std::sync::Mutex::new(0u64);"), ["Mutex"]);
     assert_eq!(one("let m = std::sync::RwLock::new(0u64);"), ["RwLock"]);
-    assert_eq!(one("let a = core::sync::atomic::AtomicBool::new(false);"), ["Atomic…"]);
-    assert_eq!(one("use std::sync::atomic::{AtomicUsize, Ordering};"), ["Atomic…"]);
+    assert_eq!(
+        one("let a = core::sync::atomic::AtomicBool::new(false);"),
+        ["Atomic…"]
+    );
+    assert_eq!(
+        one("use std::sync::atomic::{AtomicUsize, Ordering};"),
+        ["Atomic…"]
+    );
 }

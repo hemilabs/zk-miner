@@ -131,8 +131,15 @@ impl BuilderType {
 /// A capability class this build understands, with its decoded config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapabilityKind {
-    EvmRpcV1 { chain_id: u64, archive: bool, method_set: MethodSet, max_proof_age: u64 },
-    BlobV1 { max_bytes: u64 },
+    EvmRpcV1 {
+        chain_id: u64,
+        archive: bool,
+        method_set: MethodSet,
+        max_proof_age: u64,
+    },
+    BlobV1 {
+        max_bytes: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -255,7 +262,11 @@ pub fn decode(input_data: &[u8]) -> Result<Envelope, EnvelopeError> {
     if job.builderURIs.len() > MAX_BUILDER_URIS {
         return Err(EnvelopeError::TooManyUris);
     }
-    if job.builderURIs.iter().any(|u| u.len() > MAX_BUILDER_URI_BYTES) {
+    if job
+        .builderURIs
+        .iter()
+        .any(|u| u.len() > MAX_BUILDER_URI_BYTES)
+    {
         return Err(EnvelopeError::UriTooLong);
     }
     if job.builderParams.len() > MAX_BUILDER_PARAMS_BYTES {
@@ -271,7 +282,11 @@ pub fn decode(input_data: &[u8]) -> Result<Envelope, EnvelopeError> {
     for cap in &job.sources {
         capabilities.push(decode_capability(cap)?);
     }
-    Ok(Envelope { job, builder_type, capabilities })
+    Ok(Envelope {
+        job,
+        builder_type,
+        capabilities,
+    })
 }
 
 /// Decodes one capability's config under its class schema (canonical encoding required).
@@ -303,21 +318,36 @@ pub fn decode_capability(cap: &Capability) -> Result<CapabilityKind, EnvelopeErr
         if c.abi_encode() != cfg {
             return Err(EnvelopeError::BadConfig);
         }
-        Ok(CapabilityKind::BlobV1 { max_bytes: c.maxBytes })
+        Ok(CapabilityKind::BlobV1 {
+            max_bytes: c.maxBytes,
+        })
     } else {
         Err(EnvelopeError::UnknownClass)
     }
 }
 
 /// Encodes an `evm-rpc/v1` config.
-pub fn encode_evm_rpc_config(chain_id: u64, archive: bool, method_set: B256, max_proof_age: u64) -> Vec<u8> {
-    EvmRpcConfigV1 { chainId: chain_id, archive, methodSet: method_set, maxProofAge: max_proof_age }
-        .abi_encode()
+pub fn encode_evm_rpc_config(
+    chain_id: u64,
+    archive: bool,
+    method_set: B256,
+    max_proof_age: u64,
+) -> Vec<u8> {
+    EvmRpcConfigV1 {
+        chainId: chain_id,
+        archive,
+        methodSet: method_set,
+        maxProofAge: max_proof_age,
+    }
+    .abi_encode()
 }
 
 /// Encodes a `blob/v1` config.
 pub fn encode_blob_config(max_bytes: u64) -> Vec<u8> {
-    BlobConfigV1 { maxBytes: max_bytes }.abi_encode()
+    BlobConfigV1 {
+        maxBytes: max_bytes,
+    }
+    .abi_encode()
 }
 
 /// A usable source for the builder artifact (plan §13.4 fetch order uses these after the cache and
@@ -341,7 +371,10 @@ pub enum IgnoredUri {
 }
 
 /// Classifies `builderURIs` for a job on `job_chain_id`, in envelope order.
-pub fn usable_builder_sources(job: &WitnessJobV1, job_chain_id: u64) -> (Vec<BuilderSource>, Vec<IgnoredUri>) {
+pub fn usable_builder_sources(
+    job: &WitnessJobV1,
+    job_chain_id: u64,
+) -> (Vec<BuilderSource>, Vec<IgnoredUri>) {
     let mut usable = Vec::new();
     let mut ignored = Vec::new();
     for uri in &job.builderURIs {
@@ -400,7 +433,9 @@ pub const DEFAULT_MAX_WITNESS_BYTES: u64 = 32 << 20;
 impl HostMaxima {
     /// Applies the hard ceilings to an operator configuration.
     pub fn with_hard_ceilings(mut self) -> Self {
-        self.max_builder_memory_bytes = self.max_builder_memory_bytes.min(HARD_MAX_BUILDER_MEMORY_BYTES);
+        self.max_builder_memory_bytes = self
+            .max_builder_memory_bytes
+            .min(HARD_MAX_BUILDER_MEMORY_BYTES);
         self.max_builder_seconds = self.max_builder_seconds.min(HARD_MAX_BUILDER_SECONDS);
         self.max_request_bytes = self.max_request_bytes.min(MAX_REQUEST_BYTES);
         self.max_witness_bytes = self.max_witness_bytes.min(HARD_MAX_WITNESS_BYTES);
@@ -432,7 +467,9 @@ pub fn effective_limits(declared: &Limits, host: &HostMaxima) -> Result<Limits, 
         maxRequestBytes: declared.maxRequestBytes.min(host.max_request_bytes),
         maxResponseBytes: declared.maxResponseBytes.min(host.max_response_bytes),
         maxBuilderFuel: declared.maxBuilderFuel.min(host.max_builder_fuel),
-        maxBuilderMemoryBytes: declared.maxBuilderMemoryBytes.min(host.max_builder_memory_bytes),
+        maxBuilderMemoryBytes: declared
+            .maxBuilderMemoryBytes
+            .min(host.max_builder_memory_bytes),
         maxBuilderSeconds: declared.maxBuilderSeconds.min(host.max_builder_seconds),
         maxWitnessBytes: declared.maxWitnessBytes,
         maxGuestCycles: declared.maxGuestCycles,
@@ -481,13 +518,22 @@ pub(crate) mod tests {
     fn round_trips_and_starts_with_the_head_offset() {
         let job = sample_job();
         let bytes = encode_envelope(&job);
-        assert_eq!(&bytes[32..64], &B256::left_padding_from(&[0x20])[..], "abi.encode(struct) head word");
+        assert_eq!(
+            &bytes[32..64],
+            &B256::left_padding_from(&[0x20])[..],
+            "abi.encode(struct) head word"
+        );
         let env = decode(&bytes).unwrap();
         assert_eq!(env.job, job);
         assert_eq!(env.builder_type, BuilderType::Wasm);
         assert_eq!(
             env.capabilities,
-            vec![CapabilityKind::EvmRpcV1 { chain_id: 8453, archive: true, method_set: MethodSet::StateRead, max_proof_age: 300 }]
+            vec![CapabilityKind::EvmRpcV1 {
+                chain_id: 8453,
+                archive: true,
+                method_set: MethodSet::StateRead,
+                max_proof_age: 300
+            }]
         );
     }
 
@@ -495,11 +541,17 @@ pub(crate) mod tests {
     fn rejects_trailing_bytes_and_dirty_bits() {
         let mut bytes = encode_envelope(&sample_job());
         bytes.push(0);
-        assert!(matches!(decode(&bytes), Err(EnvelopeError::NonCanonical | EnvelopeError::Undecodable)));
+        assert!(matches!(
+            decode(&bytes),
+            Err(EnvelopeError::NonCanonical | EnvelopeError::Undecodable)
+        ));
         let mut bytes = encode_envelope(&sample_job());
         // builderType is the first head word of the struct (after the 0x20 offset): dirty a high byte.
         bytes[32 + 32] = 0x01;
-        assert!(matches!(decode(&bytes), Err(EnvelopeError::NonCanonical | EnvelopeError::Undecodable)));
+        assert!(matches!(
+            decode(&bytes),
+            Err(EnvelopeError::NonCanonical | EnvelopeError::Undecodable)
+        ));
         assert_eq!(decode(&[0u8; 10]), Err(EnvelopeError::NotWitnessJob));
     }
 
@@ -507,25 +559,43 @@ pub(crate) mod tests {
     fn range_checks() {
         let mut j = sample_job();
         j.builderType = 9;
-        assert_eq!(decode(&encode_envelope(&j)), Err(EnvelopeError::UnknownBuilderType));
+        assert_eq!(
+            decode(&encode_envelope(&j)),
+            Err(EnvelopeError::UnknownBuilderType)
+        );
         let mut j = sample_job();
         j.builderURIs = vec!["a".into(); 5];
-        assert_eq!(decode(&encode_envelope(&j)), Err(EnvelopeError::TooManyUris));
+        assert_eq!(
+            decode(&encode_envelope(&j)),
+            Err(EnvelopeError::TooManyUris)
+        );
         let mut j = sample_job();
         j.builderURIs = vec!["a".repeat(513)];
         assert_eq!(decode(&encode_envelope(&j)), Err(EnvelopeError::UriTooLong));
         let mut j = sample_job();
         j.builderParams = vec![0u8; MAX_BUILDER_PARAMS_BYTES + 1].into();
-        assert_eq!(decode(&encode_envelope(&j)), Err(EnvelopeError::ParamsTooLong));
+        assert_eq!(
+            decode(&encode_envelope(&j)),
+            Err(EnvelopeError::ParamsTooLong)
+        );
         let mut j = sample_job();
         j.sources = vec![];
-        assert_eq!(decode(&encode_envelope(&j)), Err(EnvelopeError::SourcesCount));
+        assert_eq!(
+            decode(&encode_envelope(&j)),
+            Err(EnvelopeError::SourcesCount)
+        );
         let mut j = sample_job();
         j.sources[0].class = B256::repeat_byte(7);
-        assert_eq!(decode(&encode_envelope(&j)), Err(EnvelopeError::UnknownClass));
+        assert_eq!(
+            decode(&encode_envelope(&j)),
+            Err(EnvelopeError::UnknownClass)
+        );
         let mut j = sample_job();
         j.sources[0].config = encode_evm_rpc_config(1, false, B256::repeat_byte(9), 0).into();
-        assert_eq!(decode(&encode_envelope(&j)), Err(EnvelopeError::UnknownMethodSet));
+        assert_eq!(
+            decode(&encode_envelope(&j)),
+            Err(EnvelopeError::UnknownMethodSet)
+        );
         let mut j = sample_job();
         let mut cfg = j.sources[0].config.to_vec();
         cfg.push(0);
@@ -533,7 +603,10 @@ pub(crate) mod tests {
         assert_eq!(decode(&encode_envelope(&j)), Err(EnvelopeError::BadConfig));
         let mut j = sample_job();
         j.limits.maxRequestBytes = 65_537;
-        assert_eq!(decode(&encode_envelope(&j)), Err(EnvelopeError::RequestBytesOutOfRange));
+        assert_eq!(
+            decode(&encode_envelope(&j)),
+            Err(EnvelopeError::RequestBytesOutOfRange)
+        );
     }
 
     #[test]
@@ -549,7 +622,12 @@ pub(crate) mod tests {
         assert!(usable.is_empty());
         assert_eq!(
             ignored,
-            vec![IgnoredUri::NotInThisPhase, IgnoredUri::RefusedScheme, IgnoredUri::UnknownScheme, IgnoredUri::OtherChain]
+            vec![
+                IgnoredUri::NotInThisPhase,
+                IgnoredUri::RefusedScheme,
+                IgnoredUri::UnknownScheme,
+                IgnoredUri::OtherChain
+            ]
         );
         let (usable, _) = usable_builder_sources(&sample_job(), 743111);
         assert_eq!(usable.len(), 1);
@@ -570,7 +648,11 @@ pub(crate) mod tests {
         };
         let eff = effective_limits(&sample_job().limits, &host).unwrap();
         assert_eq!(eff.maxFetches, 10);
-        assert_eq!(eff.maxBuilderMemoryBytes, 1 << 28, "declared below the hard ceiling");
+        assert_eq!(
+            eff.maxBuilderMemoryBytes,
+            1 << 28,
+            "declared below the hard ceiling"
+        );
         assert_eq!(eff.maxBuilderSeconds, 60);
         assert_eq!(eff.maxRequestBytes, 65_536);
         let mut l = sample_job().limits;
@@ -581,10 +663,16 @@ pub(crate) mod tests {
         assert_eq!(eff.maxBuilderSeconds, HARD_MAX_BUILDER_SECONDS);
         let mut l = sample_job().limits;
         l.maxWitnessBytes = 1 << 26;
-        assert_eq!(effective_limits(&l, &host), Err(LimitsRejected::WitnessBytes));
+        assert_eq!(
+            effective_limits(&l, &host),
+            Err(LimitsRejected::WitnessBytes)
+        );
         let mut l = sample_job().limits;
         l.maxGuestCycles = 1 << 31;
-        assert_eq!(effective_limits(&l, &host), Err(LimitsRejected::GuestCycles));
+        assert_eq!(
+            effective_limits(&l, &host),
+            Err(LimitsRejected::GuestCycles)
+        );
     }
 
     #[test]
@@ -593,24 +681,41 @@ pub(crate) mod tests {
         // `sample_job()`, hashed.
         let body = sample_job().abi_encode();
         assert_eq!(body.len(), 992);
-        assert_eq!(keccak256(&body), b256!("3c00157f164915e258db1a464fad085e0a6e77306ba7dfd1730e2c8c1b53a114"));
+        assert_eq!(
+            keccak256(&body),
+            b256!("3c00157f164915e258db1a464fad085e0a6e77306ba7dfd1730e2c8c1b53a114")
+        );
         let d = crate::context::DescriptorFields {
             program_id: B256::repeat_byte(1),
             proof_system_id: B256::repeat_byte(2),
             expected_journal_hash: B256::repeat_byte(3),
             journal_fields: B256::repeat_byte(4),
         };
-        let ctx = crate::context::build_context(743111, alloy_primitives::Address::repeat_byte(5), &d, &sample_job());
+        let ctx = crate::context::build_context(
+            743111,
+            alloy_primitives::Address::repeat_byte(5),
+            &d,
+            &sample_job(),
+        );
         let enc = crate::context::encode_context(&ctx);
         assert_eq!(enc.len(), 928);
-        assert_eq!(keccak256(&enc), b256!("0d9043a9b52dbd3d89f7445c374f9a5e7b858ccc9884fbfdb95e13bcea3a45b8"));
+        assert_eq!(
+            keccak256(&enc),
+            b256!("0d9043a9b52dbd3d89f7445c374f9a5e7b858ccc9884fbfdb95e13bcea3a45b8")
+        );
     }
 
     fn maximal_job() -> WitnessJobV1 {
         let mut j = sample_job();
         j.builderURIs = vec!["u".repeat(MAX_BUILDER_URI_BYTES); MAX_BUILDER_URIS];
         j.builderParams = vec![7u8; MAX_BUILDER_PARAMS_BYTES].into();
-        j.sources = vec![Capability { class: CLASS_BLOB_V1, config: vec![0u8; MAX_CONFIG_BYTES].into() }; MAX_SOURCES];
+        j.sources = vec![
+            Capability {
+                class: CLASS_BLOB_V1,
+                config: vec![0u8; MAX_CONFIG_BYTES].into()
+            };
+            MAX_SOURCES
+        ];
         j
     }
 
@@ -647,11 +752,17 @@ pub(crate) mod tests {
         body.extend_from_slice(&word(0)); // sources offset
         body.extend_from_slice(&[0u8; 9 * 32]); // limits
         body.extend_from_slice(&word(1000)); // builderURIs length
-        assert_eq!(decode(&[WITNESS_JOB_TAG_V1.as_slice(), &body].concat()), Err(EnvelopeError::TooManyUris));
+        assert_eq!(
+            decode(&[WITNESS_JOB_TAG_V1.as_slice(), &body].concat()),
+            Err(EnvelopeError::TooManyUris)
+        );
         // The same through sources.
         let mut j = sample_job();
         j.sources = vec![j.sources[0].clone(); 9];
-        assert_eq!(decode(&encode_envelope(&j)), Err(EnvelopeError::SourcesCount));
+        assert_eq!(
+            decode(&encode_envelope(&j)),
+            Err(EnvelopeError::SourcesCount)
+        );
         // A head offset that is not 0x20.
         let mut input = encode_envelope(&sample_job());
         input[63] = 0x40;
@@ -676,11 +787,20 @@ pub(crate) mod tests {
         let mut j = sample_job();
         let mut b = encode_blob_config(5);
         b.push(0);
-        j.sources[0] = Capability { class: CLASS_BLOB_V1, config: b.into() };
+        j.sources[0] = Capability {
+            class: CLASS_BLOB_V1,
+            config: b.into(),
+        };
         assert_eq!(decode(&encode_envelope(&j)), Err(EnvelopeError::BadConfig));
         let mut j = sample_job();
-        j.sources[0] = Capability { class: CLASS_BLOB_V1, config: encode_blob_config(5).into() };
-        assert_eq!(decode(&encode_envelope(&j)).unwrap().capabilities, vec![CapabilityKind::BlobV1 { max_bytes: 5 }]);
+        j.sources[0] = Capability {
+            class: CLASS_BLOB_V1,
+            config: encode_blob_config(5).into(),
+        };
+        assert_eq!(
+            decode(&encode_envelope(&j)).unwrap().capabilities,
+            vec![CapabilityKind::BlobV1 { max_bytes: 5 }]
+        );
     }
 
     #[test]
@@ -715,7 +835,10 @@ pub(crate) mod tests {
         };
         let mut l = sample_job().limits;
         l.maxWitnessBytes = HARD_MAX_WITNESS_BYTES + 1;
-        assert_eq!(effective_limits(&l, &host), Err(LimitsRejected::WitnessBytes));
+        assert_eq!(
+            effective_limits(&l, &host),
+            Err(LimitsRejected::WitnessBytes)
+        );
         l.maxWitnessBytes = HARD_MAX_WITNESS_BYTES;
         assert!(effective_limits(&l, &host).is_ok());
     }

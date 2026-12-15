@@ -28,8 +28,9 @@ use serde::{Deserialize, Serialize};
 use zkminer_chain::binding::full_hash;
 use zkminer_contracts::bindings::JobDescriptor;
 use zkminer_witness::binding::{
-    clear_marker, fields_slots, journal_fields_for_header, marker, pinned_by_mutation, runs, FieldsSlot,
-    JOURNAL_PREFIX_MARKER, MAX_JOURNAL_BYTES, MAX_STATEMENT_BYTES_WITH_PREFIX, PREFIX_BYTES, PROOF_NONCE_MARKER,
+    clear_marker, fields_slots, journal_fields_for_header, marker, pinned_by_mutation, runs,
+    FieldsSlot, JOURNAL_PREFIX_MARKER, MAX_JOURNAL_BYTES, MAX_STATEMENT_BYTES_WITH_PREFIX,
+    PREFIX_BYTES, PROOF_NONCE_MARKER,
 };
 use zkminer_witness::requester::{encode_words, explain, EnvelopeSpec};
 
@@ -94,16 +95,24 @@ impl DescriptorFile {
     /// Reads a descriptor file and refuses one the router would refuse at submit
     /// ([`submit_binding_refusal`]): a simulation of a job that cannot exist would pass for nothing.
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let f: DescriptorFile = if path.extension().is_some_and(|e| e == "toml") {
-            toml::from_str(&text).with_context(|| format!("{} is not a descriptor file", path.display()))?
+            toml::from_str(&text)
+                .with_context(|| format!("{} is not a descriptor file", path.display()))?
         } else {
-            serde_json::from_str(&text).with_context(|| format!("{} is not a descriptor file", path.display()))?
+            serde_json::from_str(&text)
+                .with_context(|| format!("{} is not a descriptor file", path.display()))?
         };
         if f.schema != DESCRIPTOR_FILE_SCHEMA {
-            bail!("{}: descriptor file schema {} (this build reads {DESCRIPTOR_FILE_SCHEMA})", path.display(), f.schema);
+            bail!(
+                "{}: descriptor file schema {} (this build reads {DESCRIPTOR_FILE_SCHEMA})",
+                path.display(),
+                f.schema
+            );
         }
-        f.check_submit_rules().with_context(|| format!("{}", path.display()))?;
+        f.check_submit_rules()
+            .with_context(|| format!("{}", path.display()))?;
         Ok(f)
     }
 
@@ -141,7 +150,10 @@ pub fn submit_binding_refusal(
         fields = clear_marker(journal_fields);
         if m == JOURNAL_PREFIX_MARKER {
             if open_vm {
-                return Some((7, "OpenVM's verifier takes 32 public-value bytes: no room for the journal prefix"));
+                return Some((
+                    7,
+                    "OpenVM's verifier takes 32 public-value bytes: no room for the journal prefix",
+                ));
             }
             room -= PREFIX_BYTES;
         } else if proof_system_id != sp1_groth16_v1_id() && proof_system_id != sp1_plonk_v1_id() {
@@ -163,7 +175,10 @@ pub fn submit_binding_refusal(
             return Some((2, "FIELDS with no used slot binds the empty string"));
         }
         if slots.iter().any(|s| s.end() > room) {
-            return Some((if open_vm { 7 } else { 5 }, "a FIELDS range ends past the journal room"));
+            return Some((
+                if open_vm { 7 } else { 5 },
+                "a FIELDS range ends past the journal room",
+            ));
         }
     }
     None
@@ -175,8 +190,7 @@ pub fn submit_binding_refusal(
 pub fn printable(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        let bidi =
-            matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        let bidi = matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
         if c.is_control() || bidi {
             out.push_str(&format!("\\u{{{:x}}}", c as u32));
         } else {
@@ -190,7 +204,9 @@ pub fn printable(s: &str) -> String {
 pub fn parse_proof_system(s: &str) -> Result<B256> {
     match s {
         "risc0" | "risczero.groth16.v1" => Ok(zkminer_chain::auction::risc_zero_groth16_v1_id()),
-        _ => s.parse().with_context(|| format!("{s:?}: a proof system is `risc0` or a 0x… 32-byte id")),
+        _ => s
+            .parse()
+            .with_context(|| format!("{s:?}: a proof system is `risc0` or a 0x… 32-byte id")),
     }
 }
 
@@ -251,7 +267,11 @@ pub struct ComputedBinding {
 }
 
 /// `journalFields` and `expectedJournalHash` from the requester's own parameters.
-pub fn compute_binding(b: &BindingSpec, proof_system_id: B256, program_id: B256) -> Result<ComputedBinding> {
+pub fn compute_binding(
+    b: &BindingSpec,
+    proof_system_id: B256,
+    program_id: B256,
+) -> Result<ComputedBinding> {
     let marker_only = || {
         let mut w = [0u8; 32];
         if b.prefix {
@@ -262,7 +282,8 @@ pub fn compute_binding(b: &BindingSpec, proof_system_id: B256, program_id: B256)
     match (&b.header, &b.full_statement, b.none) {
         (Some(words), None, false) => {
             let header = encode_words(words).map_err(anyhow::Error::msg)?;
-            let fields = journal_fields_for_header(header.len(), b.prefix).map_err(|e| anyhow::anyhow!("the header: {e}"))?;
+            let fields = journal_fields_for_header(header.len(), b.prefix)
+                .map_err(|e| anyhow::anyhow!("the header: {e}"))?;
             Ok(ComputedBinding {
                 mode: "fields",
                 prefix: b.prefix,
@@ -273,9 +294,16 @@ pub fn compute_binding(b: &BindingSpec, proof_system_id: B256, program_id: B256)
         }
         (None, Some(hex), false) => {
             let statement = parse_hex(hex).context("full_statement")?;
-            let cap = if b.prefix { MAX_STATEMENT_BYTES_WITH_PREFIX } else { MAX_JOURNAL_BYTES };
+            let cap = if b.prefix {
+                MAX_STATEMENT_BYTES_WITH_PREFIX
+            } else {
+                MAX_JOURNAL_BYTES
+            };
             if statement.len() > cap {
-                bail!("a {}-byte statement is over the {cap}-byte journal cap", statement.len());
+                bail!(
+                    "a {}-byte statement is over the {cap}-byte journal cap",
+                    statement.len()
+                );
             }
             Ok(ComputedBinding {
                 mode: "full",
@@ -292,12 +320,17 @@ pub fn compute_binding(b: &BindingSpec, proof_system_id: B256, program_id: B256)
             expected_journal_hash: B256::ZERO,
             header_bytes: None,
         }),
-        _ => bail!("a binding is exactly one of: header (FIELDS), full_statement (FULL), none = true"),
+        _ => bail!(
+            "a binding is exactly one of: header (FIELDS), full_statement (FULL), none = true"
+        ),
     }
 }
 
 fn parse_hex(s: &str) -> Result<Vec<u8>> {
-    let h = s.trim().strip_prefix("0x").context("expected 0x-prefixed hex")?;
+    let h = s
+        .trim()
+        .strip_prefix("0x")
+        .context("expected 0x-prefixed hex")?;
     alloy::hex::decode(h).context("not hex")
 }
 
@@ -314,7 +347,8 @@ pub fn read_bytes_file(path: &Path) -> Result<Vec<u8>> {
 
 /// A spec file: TOML by its extension, else JSON.
 fn read_spec<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     if path.extension().is_some_and(|e| e == "toml") {
         toml::from_str(&text).with_context(|| format!("{}", path.display()))
     } else {
@@ -333,7 +367,12 @@ pub struct ByteRange {
 }
 
 fn ranges(r: Vec<std::ops::Range<usize>>) -> Vec<ByteRange> {
-    r.into_iter().map(|r| ByteRange { start: r.start, end: r.end }).collect()
+    r.into_iter()
+        .map(|r| ByteRange {
+            start: r.start,
+            end: r.end,
+        })
+        .collect()
 }
 
 /// One header word's bytes the binding leaves free.
@@ -411,46 +450,57 @@ pub fn check_binding(c: &CheckInput<'_>) -> BindingReport {
     };
     let len = c.statement.len();
     let mut ok = true;
-    let fields_mask =
-        |ok: &mut bool, warnings: &mut Vec<String>| match pinned_by_mutation(c.statement, c.journal_fields) {
-            Some(mask) => mask,
-            None => {
-                *ok = false;
-                warnings.push(format!(
+    let fields_mask = |ok: &mut bool, warnings: &mut Vec<String>| match pinned_by_mutation(
+        c.statement,
+        c.journal_fields,
+    ) {
+        Some(mask) => mask,
+        None => {
+            *ok = false;
+            warnings.push(format!(
                     "a pinned range ends past this {len}-byte statement: the router rejects every journal this \
                  short (a range past the journal is a mismatch, never a truncation)"
                 ));
-                let mut mask = vec![false; len];
-                for s in &slots {
-                    for b in mask.iter_mut().take(s.end().min(len)).skip(s.offset) {
-                        *b = true;
-                    }
+            let mut mask = vec![false; len];
+            for s in &slots {
+                for b in mask.iter_mut().take(s.end().min(len)).skip(s.offset) {
+                    *b = true;
                 }
-                mask
             }
-        };
+            mask
+        }
+    };
     let mask: Vec<bool> = match mode {
         "fields" => fields_mask(&mut ok, &mut warnings),
         "unknown" if fields != B256::ZERO => fields_mask(&mut ok, &mut warnings),
         "full" => vec![true; len],
         _ => vec![false; len],
     };
-    let expected_hash_matches = c.expected_journal_hash.filter(|h| *h != B256::ZERO).map(|h| {
-        let computed = if mode == "full" {
-            full_hash(c.proof_system_id, c.program_id, c.statement)
-        } else {
-            zkminer_witness::binding::fields_hash(c.statement, fields)
-        };
-        computed == h
-    });
+    let expected_hash_matches = c
+        .expected_journal_hash
+        .filter(|h| *h != B256::ZERO)
+        .map(|h| {
+            let computed = if mode == "full" {
+                full_hash(c.proof_system_id, c.program_id, c.statement)
+            } else {
+                zkminer_witness::binding::fields_hash(c.statement, fields)
+            };
+            computed == h
+        });
     if expected_hash_matches == Some(false) {
         ok = false;
-        warnings.push("expectedJournalHash does not match this statement under these journalFields".into());
+        warnings.push(
+            "expectedJournalHash does not match this statement under these journalFields".into(),
+        );
     }
     if let Some(h) = c.expected_journal_hash {
-        if let Some((code, why)) = submit_binding_refusal(c.journal_fields, h, c.proof_system_id, c.assigned_prover) {
+        if let Some((code, why)) =
+            submit_binding_refusal(c.journal_fields, h, c.proof_system_id, c.assigned_prover)
+        {
             ok = false;
-            warnings.push(format!("the router refuses this binding at submit (InvalidJournalBinding({code})): {why}"));
+            warnings.push(format!(
+                "the router refuses this binding at submit (InvalidJournalBinding({code})): {why}"
+            ));
         }
     }
     match mode {
@@ -491,13 +541,23 @@ pub fn check_binding(c: &CheckInput<'_>) -> BindingReport {
         if slots.first().is_some_and(|s| s.offset != 0) || !slots.iter().any(|s| s.offset == 0) {
             warnings.push("no range starts at offset 0: pin the header where no witness can move it (plan §7.2)".into());
         }
-        let limit = if prefix { MAX_STATEMENT_BYTES_WITH_PREFIX } else { MAX_JOURNAL_BYTES };
+        let limit = if prefix {
+            MAX_STATEMENT_BYTES_WITH_PREFIX
+        } else {
+            MAX_JOURNAL_BYTES
+        };
         if let Some(s) = slots.iter().find(|s| s.end() > limit) {
             ok = false;
-            warnings.push(format!("slot {} ends at {}, past the {limit}-byte limit for this layout", s.index, s.end()));
+            warnings.push(format!(
+                "slot {} ends at {}, past the {limit}-byte limit for this layout",
+                s.index,
+                s.end()
+            ));
         }
     }
-    let header_bytes = c.header_bytes.or((!c.words.is_empty()).then_some(32 * c.words.len()));
+    let header_bytes = c
+        .header_bytes
+        .or((!c.words.is_empty()).then_some(32 * c.words.len()));
     if header_bytes == Some(0) {
         // A header of no bytes has nothing to pin, so it would pass any binding.
         ok = false;
@@ -573,12 +633,19 @@ pub fn envelope_encode(
     descriptor_out: Option<&Path>,
     json: bool,
 ) -> Result<()> {
-    let text = std::fs::read_to_string(spec_path).with_context(|| format!("reading {}", spec_path.display()))?;
+    let text = std::fs::read_to_string(spec_path)
+        .with_context(|| format!("reading {}", spec_path.display()))?;
     // A whole job has an `envelope` table; a bare envelope spec does not.
     let is_job = if spec_path.extension().is_some_and(|e| e == "toml") {
-        toml::from_str::<toml::Value>(&text).ok().and_then(|v| v.get("envelope").cloned()).is_some()
+        toml::from_str::<toml::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("envelope").cloned())
+            .is_some()
     } else {
-        serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.get("envelope").cloned()).is_some()
+        serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("envelope").cloned())
+            .is_some()
     };
     let artifact = builder
         .map(|p| -> Result<B256> {
@@ -595,7 +662,9 @@ pub fn envelope_encode(
         if b.mode == "none" && assigned == Address::ZERO {
             bail!("a NONE binding needs assigned_prover (plan §7.2)");
         }
-        if let Some((code, why)) = submit_binding_refusal(b.journal_fields, b.expected_journal_hash, psid, assigned) {
+        if let Some((code, why)) =
+            submit_binding_refusal(b.journal_fields, b.expected_journal_hash, psid, assigned)
+        {
             bail!("the router would refuse this binding at submit (InvalidJournalBinding({code})): {why}");
         }
         let d = DescriptorFile {
@@ -626,7 +695,8 @@ pub fn envelope_encode(
         std::fs::write(p, &hex_input).with_context(|| format!("writing {}", p.display()))?;
     }
     if let (Some(p), Some((d, _))) = (descriptor_out, &descriptor) {
-        std::fs::write(p, serde_json::to_string_pretty(d)? + "\n").with_context(|| format!("writing {}", p.display()))?;
+        std::fs::write(p, serde_json::to_string_pretty(d)? + "\n")
+            .with_context(|| format!("writing {}", p.display()))?;
     }
     if json {
         let mut v = serde_json::json!({
@@ -643,7 +713,11 @@ pub fn envelope_encode(
         if out.is_none() {
             println!("{hex_input}");
         }
-        eprintln!("inputData: {} bytes, keccak256 {}", input.len(), keccak256(&input));
+        eprintln!(
+            "inputData: {} bytes, keccak256 {}",
+            input.len(),
+            keccak256(&input)
+        );
         if input.len() > zkminer_witness::requester::ENVELOPE_SIZE_ADVICE_BYTES {
             eprintln!(
                 "warning: keep the envelope under about {} bytes (plan §7.1)",
@@ -662,13 +736,20 @@ pub fn envelope_encode(
 
 /// `zkminer witness envelope decode`.
 pub fn envelope_decode(input: &str, chain_id: u64, json: bool) -> Result<()> {
-    let bytes = if input.starts_with("0x") { parse_hex(input)? } else { read_bytes_file(Path::new(input))? };
+    let bytes = if input.starts_with("0x") {
+        parse_hex(input)?
+    } else {
+        read_bytes_file(Path::new(input))?
+    };
     let r = explain(&bytes, chain_id);
     if json {
         println!("{}", serde_json::to_string_pretty(&r)?);
     } else {
         // Every field through `printable`: the URIs and the spec are the requester's bytes.
-        println!("inputData: {} bytes, keccak256 {}", r.input_bytes, r.input_keccak256);
+        println!(
+            "inputData: {} bytes, keccak256 {}",
+            r.input_bytes, r.input_keccak256
+        );
         println!("witness job: {}", r.witness_job);
         if let Some(e) = &r.error {
             println!("refused by the miner's decoder: {}", printable(e));
@@ -701,7 +782,10 @@ fn spec_text(s: &zkminer_witness::requester::EnvelopeSpec) -> Result<String> {
             serde_json::to_string_pretty(s)?,
         ),
     };
-    Ok(std::iter::once(title).chain(body.lines().map(printable)).collect::<Vec<_>>().join("\n"))
+    Ok(std::iter::once(title)
+        .chain(body.lines().map(printable))
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 /// `zkminer witness binding compute`.
@@ -735,13 +819,22 @@ pub fn binding_compute(
         assigned_prover: assigned.unwrap_or(Address::ZERO),
     });
     if json {
-        println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "binding": c, "check": report }))?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "binding": c, "check": report }))?
+        );
     } else {
-        println!("mode:                {} (journal-prefix marker: {})", c.mode, c.prefix);
+        println!(
+            "mode:                {} (journal-prefix marker: {})",
+            c.mode, c.prefix
+        );
         println!("journalFields:       {}", c.journal_fields);
         println!("expectedJournalHash: {}", c.expected_journal_hash);
         if let Some(h) = c.header_bytes {
-            println!("header:              {h} bytes ({} words), pinned at statement offset 0", h / 32);
+            println!(
+                "header:              {h} bytes ({} words), pinned at statement offset 0",
+                h / 32
+            );
         }
         print_warnings(&report);
     }
@@ -775,13 +868,22 @@ pub struct CheckArgs {
 
 /// `zkminer witness binding check`.
 pub fn binding_check(a: CheckArgs) -> Result<()> {
-    let d = a.descriptor.as_deref().map(DescriptorFile::load).transpose()?;
+    let d = a
+        .descriptor
+        .as_deref()
+        .map(DescriptorFile::load)
+        .transpose()?;
     let journal_fields = a
         .journal_fields
         .or(d.as_ref().map(|d| d.journal_fields))
         .context("give --journal-fields or --descriptor")?;
-    let expected = a.expected_journal_hash.or(d.as_ref().map(|d| d.expected_journal_hash));
-    let program_id = a.program_id.or(d.as_ref().map(|d| d.program_id)).unwrap_or_default();
+    let expected = a
+        .expected_journal_hash
+        .or(d.as_ref().map(|d| d.expected_journal_hash));
+    let program_id = a
+        .program_id
+        .or(d.as_ref().map(|d| d.program_id))
+        .unwrap_or_default();
     let psid = match &d {
         Some(d) if a.proof_system == "risc0" => d.proof_system_id,
         _ => parse_proof_system(&a.proof_system)?,
@@ -810,7 +912,10 @@ pub fn binding_check(a: CheckArgs) -> Result<()> {
         (None, None, false) => encode_words(&a.words).map_err(anyhow::Error::msg)?,
         _ => bail!("give the statement: --word … (the header), --statement, or --journal (a whole journal)"),
     };
-    let assigned = a.assigned.or(d.as_ref().map(|d| d.assigned_prover)).unwrap_or(Address::ZERO);
+    let assigned = a
+        .assigned
+        .or(d.as_ref().map(|d| d.assigned_prover))
+        .unwrap_or(Address::ZERO);
     let report = check_binding(&CheckInput {
         journal_fields,
         expected_journal_hash: expected,
@@ -824,16 +929,37 @@ pub fn binding_check(a: CheckArgs) -> Result<()> {
     if a.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        println!("mode {} (journal-prefix marker: {}), statement {} bytes", report.mode, report.prefix, report.statement_bytes);
+        println!(
+            "mode {} (journal-prefix marker: {}), statement {} bytes",
+            report.mode, report.prefix, report.statement_bytes
+        );
         for s in &report.slots {
             println!("slot {}: bytes {}..{}", s.index, s.offset, s.end());
         }
-        println!("pinned: {:?}", report.pinned.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>());
-        println!("free:   {:?}", report.free.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>());
+        println!(
+            "pinned: {:?}",
+            report
+                .pinned
+                .iter()
+                .map(|r| (r.start, r.end))
+                .collect::<Vec<_>>()
+        );
+        println!(
+            "free:   {:?}",
+            report
+                .free
+                .iter()
+                .map(|r| (r.start, r.end))
+                .collect::<Vec<_>>()
+        );
         match report.header_bytes {
             Some(h) => println!(
                 "header: {h} bytes, free {:?}",
-                report.header_free.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>()
+                report
+                    .header_free
+                    .iter()
+                    .map(|r| (r.start, r.end))
+                    .collect::<Vec<_>>()
             ),
             None => println!("header: length unknown"),
         }
@@ -843,7 +969,10 @@ pub fn binding_check(a: CheckArgs) -> Result<()> {
                     "word {} ({}): free bytes {:?}",
                     w.index,
                     printable(&w.word),
-                    w.free_bytes.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>()
+                    w.free_bytes
+                        .iter()
+                        .map(|r| (r.start, r.end))
+                        .collect::<Vec<_>>()
                 );
             }
         }
@@ -874,7 +1003,12 @@ mod tests {
 
     #[test]
     fn the_section_12_binding_pins_the_160_byte_header() {
-        let b = BindingSpec { prefix: true, header: Some(words()), full_statement: None, none: false };
+        let b = BindingSpec {
+            prefix: true,
+            header: Some(words()),
+            full_statement: None,
+            none: false,
+        };
         let c = compute_binding(&b, parse_proof_system("risc0").unwrap(), B256::ZERO).unwrap();
         assert_eq!(c.header_bytes, Some(160));
         // §7.2: bytes32((0xffffffff << 224) | (H << 192)).
@@ -917,7 +1051,13 @@ mod tests {
         });
         assert!(r.ok, "{:?}", r.warnings);
         assert_eq!(r.pinned, vec![ByteRange { start: 0, end: 160 }]);
-        assert_eq!(r.free, vec![ByteRange { start: 160, end: 167 }]);
+        assert_eq!(
+            r.free,
+            vec![ByteRange {
+                start: 160,
+                end: 167
+            }]
+        );
         assert!(r.header_free.is_empty());
         assert_eq!(r.expected_hash_matches, Some(true));
     }
@@ -938,7 +1078,13 @@ mod tests {
             assigned_prover: Address::ZERO,
         });
         assert!(!r.ok);
-        assert_eq!(r.header_free, vec![ByteRange { start: 128, end: 160 }]);
+        assert_eq!(
+            r.header_free,
+            vec![ByteRange {
+                start: 128,
+                end: 160
+            }]
+        );
         assert_eq!(r.words[4].free_bytes, vec![ByteRange { start: 0, end: 32 }]);
         assert!(r.words[..4].iter().all(|w| w.free_bytes.is_empty()));
         assert!(r.warnings.iter().any(|w| w.contains("not fully pinned")));
@@ -984,9 +1130,22 @@ mod tests {
         assert_eq!(r.mode, "full");
         assert_eq!(r.expected_hash_matches, Some(true));
         assert!(r.free.is_empty());
-        assert!(r.warnings.iter().any(|w| w.contains("no journal-prefix marker")));
+        assert!(r
+            .warnings
+            .iter()
+            .any(|w| w.contains("no journal-prefix marker")));
         // NONE.
-        let none = compute_binding(&BindingSpec { prefix: true, header: None, full_statement: None, none: true }, psid, pid).unwrap();
+        let none = compute_binding(
+            &BindingSpec {
+                prefix: true,
+                header: None,
+                full_statement: None,
+                none: true,
+            },
+            psid,
+            pid,
+        )
+        .unwrap();
         assert_eq!(none.expected_journal_hash, B256::ZERO);
         assert_eq!(marker(none.journal_fields), Some(JOURNAL_PREFIX_MARKER));
         // The SP1 proof-nonce marker is not served.
@@ -1004,7 +1163,17 @@ mod tests {
         });
         assert!(!r.ok && r.mode == "sp1-proof-nonce");
         // Exactly one binding form.
-        assert!(compute_binding(&BindingSpec { prefix: true, header: Some(words()), full_statement: None, none: true }, psid, pid).is_err());
+        assert!(compute_binding(
+            &BindingSpec {
+                prefix: true,
+                header: Some(words()),
+                full_statement: None,
+                none: true
+            },
+            psid,
+            pid
+        )
+        .is_err());
     }
 
     /// The §12 header (scheme, B, C, R, k) as `--word word:0x…` values.
@@ -1051,29 +1220,99 @@ mod tests {
         let h160 = encode_words(&words).unwrap();
         let h96 = h160[..96].to_vec();
         // A: only word 0 pinned, the header's length not given: unknown, so a failure.
-        let a = check(fields(32), Some(keccak256(&h160[..32])), &h160, None, &[], Address::ZERO);
-        assert!(!a.ok && a.warnings.iter().any(|w| w.contains("header length is unknown")), "{:?}", a.warnings);
-        // … and with the length, the 128 free bytes.
-        let a = check(fields(32), Some(keccak256(&h160[..32])), &h160, Some(160), &[], Address::ZERO);
-        assert!(!a.ok);
-        assert_eq!(a.header_free, vec![ByteRange { start: 32, end: 160 }]);
-        // B: five words but a 96-byte statement: the header is longer than the statement.
-        let b = check(fields(96), Some(keccak256(&h96)), &h96, None, &words, Address::ZERO);
+        let a = check(
+            fields(32),
+            Some(keccak256(&h160[..32])),
+            &h160,
+            None,
+            &[],
+            Address::ZERO,
+        );
         assert!(
-            !b.ok && b.warnings.iter().any(|w| w.contains("longer than this 96-byte statement")),
+            !a.ok
+                && a.warnings
+                    .iter()
+                    .any(|w| w.contains("header length is unknown")),
+            "{:?}",
+            a.warnings
+        );
+        // … and with the length, the 128 free bytes.
+        let a = check(
+            fields(32),
+            Some(keccak256(&h160[..32])),
+            &h160,
+            Some(160),
+            &[],
+            Address::ZERO,
+        );
+        assert!(!a.ok);
+        assert_eq!(
+            a.header_free,
+            vec![ByteRange {
+                start: 32,
+                end: 160
+            }]
+        );
+        // B: five words but a 96-byte statement: the header is longer than the statement.
+        let b = check(
+            fields(96),
+            Some(keccak256(&h96)),
+            &h96,
+            None,
+            &words,
+            Address::ZERO,
+        );
+        assert!(
+            !b.ok
+                && b.warnings
+                    .iter()
+                    .any(|w| w.contains("longer than this 96-byte statement")),
             "{:?}",
             b.warnings
         );
-        assert_eq!(b.header_free.last(), Some(&ByteRange { start: 96, end: 160 }));
+        assert_eq!(
+            b.header_free.last(),
+            Some(&ByteRange {
+                start: 96,
+                end: 160
+            })
+        );
         // C: the same with --header-bytes 160.
-        let c = check(fields(96), Some(keccak256(&h96)), &h96, Some(160), &[], Address::ZERO);
+        let c = check(
+            fields(96),
+            Some(keccak256(&h96)),
+            &h96,
+            Some(160),
+            &[],
+            Address::ZERO,
+        );
         assert!(!c.ok);
         // Control: the 96-byte binding against the five words, as statement.
-        let ctl = check(fields(96), Some(keccak256(&h96)), &h160, None, &words, Address::ZERO);
+        let ctl = check(
+            fields(96),
+            Some(keccak256(&h96)),
+            &h160,
+            None,
+            &words,
+            Address::ZERO,
+        );
         assert!(!ctl.ok);
-        assert_eq!(ctl.header_free, vec![ByteRange { start: 96, end: 160 }]);
+        assert_eq!(
+            ctl.header_free,
+            vec![ByteRange {
+                start: 96,
+                end: 160
+            }]
+        );
         // And the whole header pinned passes.
-        let good = check(fields(160), Some(keccak256(&h160)), &h160, None, &words, Address::ZERO);
+        let good = check(
+            fields(160),
+            Some(keccak256(&h160)),
+            &h160,
+            None,
+            &words,
+            Address::ZERO,
+        );
         assert!(good.ok, "{:?}", good.warnings);
     }
 
@@ -1083,11 +1322,32 @@ mod tests {
         let h160 = encode_words(&words).unwrap();
         let marker_only = clear_marker(fields(160)) ^ fields(160);
         // D: NONE (expectedJournalHash 0) of an open job: the router refuses it, and so does the check.
-        let d = check(marker_only, Some(B256::ZERO), &h160, None, &words, Address::ZERO);
+        let d = check(
+            marker_only,
+            Some(B256::ZERO),
+            &h160,
+            None,
+            &words,
+            Address::ZERO,
+        );
         assert_eq!(d.mode, "none");
-        assert!(!d.ok && d.warnings.iter().any(|w| w.contains("InvalidJournalBinding(3)")), "{:?}", d.warnings);
+        assert!(
+            !d.ok
+                && d.warnings
+                    .iter()
+                    .any(|w| w.contains("InvalidJournalBinding(3)")),
+            "{:?}",
+            d.warnings
+        );
         // Assigned: bilateral trust, allowed (and still nothing pinned).
-        let assigned = check(marker_only, Some(B256::ZERO), &h160, None, &words, Address::repeat_byte(0xb0));
+        let assigned = check(
+            marker_only,
+            Some(B256::ZERO),
+            &h160,
+            None,
+            &words,
+            Address::repeat_byte(0xb0),
+        );
         assert!(assigned.ok, "{:?}", assigned.warnings);
         assert_eq!(assigned.header_free, vec![ByteRange { start: 0, end: 160 }]);
         // E: no expectedJournalHash: neither FULL nor NONE assumed.
@@ -1106,26 +1366,54 @@ mod tests {
         let risc0 = parse_proof_system("risc0").unwrap();
         let hash = B256::repeat_byte(1);
         let none = clear_marker(fields(32)) ^ fields(32);
-        assert_eq!(submit_binding_refusal(none, B256::ZERO, risc0, Address::ZERO).map(|r| r.0), Some(3));
-        assert_eq!(submit_binding_refusal(none, B256::ZERO, risc0, Address::repeat_byte(2)), None);
-        assert_eq!(submit_binding_refusal(B256::ZERO, B256::ZERO, risc0, Address::ZERO).map(|r| r.0), Some(3));
         assert_eq!(
-            submit_binding_refusal(fields(32), B256::ZERO, risc0, Address::repeat_byte(2)).map(|r| r.0),
+            submit_binding_refusal(none, B256::ZERO, risc0, Address::ZERO).map(|r| r.0),
+            Some(3)
+        );
+        assert_eq!(
+            submit_binding_refusal(none, B256::ZERO, risc0, Address::repeat_byte(2)),
+            None
+        );
+        assert_eq!(
+            submit_binding_refusal(B256::ZERO, B256::ZERO, risc0, Address::ZERO).map(|r| r.0),
+            Some(3)
+        );
+        assert_eq!(
+            submit_binding_refusal(fields(32), B256::ZERO, risc0, Address::repeat_byte(2))
+                .map(|r| r.0),
             Some(1)
         );
-        assert_eq!(submit_binding_refusal(fields(32), hash, risc0, Address::ZERO), None);
-        assert_eq!(submit_binding_refusal(B256::ZERO, hash, risc0, Address::ZERO), None, "FULL");
+        assert_eq!(
+            submit_binding_refusal(fields(32), hash, risc0, Address::ZERO),
+            None
+        );
+        assert_eq!(
+            submit_binding_refusal(B256::ZERO, hash, risc0, Address::ZERO),
+            None,
+            "FULL"
+        );
         // A used range past the room under the prefix.
         let mut past = [0u8; 32];
         past[..4].copy_from_slice(&JOURNAL_PREFIX_MARKER.to_be_bytes());
-        past[4..8].copy_from_slice(&((((MAX_STATEMENT_BYTES_WITH_PREFIX - 10) as u32) << 16) | 32).to_be_bytes());
-        assert_eq!(submit_binding_refusal(B256::from(past), hash, risc0, Address::ZERO).map(|r| r.0), Some(5));
+        past[4..8].copy_from_slice(
+            &((((MAX_STATEMENT_BYTES_WITH_PREFIX - 10) as u32) << 16) | 32).to_be_bytes(),
+        );
+        assert_eq!(
+            submit_binding_refusal(B256::from(past), hash, risc0, Address::ZERO).map(|r| r.0),
+            Some(5)
+        );
         // The proof-nonce marker outside SP1, and the prefix on OpenVM.
         let mut nonce = [0u8; 32];
         nonce[..4].copy_from_slice(&PROOF_NONCE_MARKER.to_be_bytes());
-        assert_eq!(submit_binding_refusal(B256::from(nonce), hash, risc0, Address::ZERO).map(|r| r.0), Some(6));
+        assert_eq!(
+            submit_binding_refusal(B256::from(nonce), hash, risc0, Address::ZERO).map(|r| r.0),
+            Some(6)
+        );
         let openvm = zkminer_chain::auction::openvm_halo2_v1_id();
-        assert_eq!(submit_binding_refusal(fields(32), hash, openvm, Address::ZERO).map(|r| r.0), Some(7));
+        assert_eq!(
+            submit_binding_refusal(fields(32), hash, openvm, Address::ZERO).map(|r| r.0),
+            Some(7)
+        );
         // A descriptor file with NONE and no assigned prover does not load.
         let dir = tempfile::tempdir().unwrap();
         let d = DescriptorFile {
@@ -1146,8 +1434,14 @@ mod tests {
         let path = dir.path().join("none.json");
         std::fs::write(&path, serde_json::to_string(&d).unwrap()).unwrap();
         let e = DescriptorFile::load(&path).unwrap_err();
-        assert!(format!("{e:#}").contains("InvalidJournalBinding(3)"), "{e:#}");
-        let assigned = DescriptorFile { assigned_prover: Address::repeat_byte(0xb0), ..d };
+        assert!(
+            format!("{e:#}").contains("InvalidJournalBinding(3)"),
+            "{e:#}"
+        );
+        let assigned = DescriptorFile {
+            assigned_prover: Address::repeat_byte(0xb0),
+            ..d
+        };
         std::fs::write(&path, serde_json::to_string(&assigned).unwrap()).unwrap();
         assert!(DescriptorFile::load(&path).is_ok());
     }
@@ -1158,7 +1452,10 @@ mod tests {
         let p = printable(hostile);
         assert!(!p.chars().any(|c| c.is_control()), "{p}");
         assert!(
-            p.contains("\\u{1b}[1A") && p.contains("\\u{7}") && p.contains("\\u{9b}") && p.contains("\\u{202e}"),
+            p.contains("\\u{1b}[1A")
+                && p.contains("\\u{7}")
+                && p.contains("\\u{9b}")
+                && p.contains("\\u{202e}"),
             "{p}"
         );
         assert_eq!(printable("plain ascii, ünïcode"), "plain ascii, ünïcode");
@@ -1169,7 +1466,9 @@ mod tests {
         let mut spec = zkminer_witness::requester::EnvelopeSpec {
             builder_type: 1,
             builder_id: Some(B256::repeat_byte(1)),
-            builder_uris: vec!["hemi-code://743111/0x00112233445566778899aabbccddeeff00112233".into()],
+            builder_uris: vec![
+                "hemi-code://743111/0x00112233445566778899aabbccddeeff00112233".into(),
+            ],
             builder_params: Some("0x".into()),
             builder_params_abi: None,
             sources: vec![],
@@ -1238,7 +1537,10 @@ max_guest_cycles = 16777216
         envelope_encode(&spec, None, None, Some(&out), true).unwrap();
         let d = DescriptorFile::load(&out).unwrap();
         assert_eq!(d.program_id, B256::repeat_byte(0xab));
-        assert_eq!(d.proof_system_id, zkminer_chain::auction::risc_zero_groth16_v1_id());
+        assert_eq!(
+            d.proof_system_id,
+            zkminer_chain::auction::risc_zero_groth16_v1_id()
+        );
         let env = zkminer_witness::envelope::decode(&d.input_data).unwrap();
         assert_eq!(env.job.builderId, B256::repeat_byte(0x42));
         assert_eq!(marker(d.journal_fields), Some(JOURNAL_PREFIX_MARKER));
@@ -1248,7 +1550,8 @@ max_guest_cycles = 16777216
         named.job_id = Some(B256::repeat_byte(7));
         assert_eq!(named.job_id_or_default(), B256::repeat_byte(7));
         // An unknown field is refused.
-        let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        let mut v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
         v["surprise"] = 1.into();
         std::fs::write(&out, v.to_string()).unwrap();
         assert!(DescriptorFile::load(&out).is_err());

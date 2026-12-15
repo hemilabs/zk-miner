@@ -844,8 +844,7 @@ impl ZkMinerConfig {
             near_hop_limit: self.egress.near_hop_limit,
             doh_resolvers: self.egress_doh_resolvers()?,
         };
-        o.validate()
-            .map_err(|e| anyhow::anyhow!("egress.{e}"))?;
+        o.validate().map_err(|e| anyhow::anyhow!("egress.{e}"))?;
         zkminer_netguard::nat64::set_configured(&self.egress_nat64_prefixes()?)
             .map_err(|e| anyhow::anyhow!("egress.nat64_prefixes: {e}"))?;
         Ok(o)
@@ -1250,8 +1249,9 @@ mod validation_tests {
 
     #[test]
     fn dev_mode_on_a_test_network_is_announced() {
-        let c = parse("[chain]\nchain_id = 743111\n[dev]\nprivate_network = true\nchain_id = 743111\n")
-            .unwrap();
+        let c =
+            parse("[chain]\nchain_id = 743111\n[dev]\nprivate_network = true\nchain_id = 743111\n")
+                .unwrap();
         assert!(c.validate_network().is_ok());
         assert_eq!(c.net_mode(), zkminer_netguard::NetMode::DevPrivate);
         let banner = c.dev_mode_banner().expect("a banner");
@@ -1296,16 +1296,22 @@ mod validation_tests {
             assert_eq!(c.dev_mode_banner(), None, "{text}");
         }
         // Mainnet stays refused even when the ids agree.
-        let c = parse("[chain]\nchain_id = 43111\n[dev]\nprivate_network = true\nchain_id = 43111\n")
-            .unwrap();
-        assert!(c.validate_network().unwrap_err().to_string().contains("43111"));
+        let c =
+            parse("[chain]\nchain_id = 43111\n[dev]\nprivate_network = true\nchain_id = 43111\n")
+                .unwrap();
+        assert!(c
+            .validate_network()
+            .unwrap_err()
+            .to_string()
+            .contains("43111"));
         assert_eq!(c.net_mode(), zkminer_netguard::NetMode::Public);
         // A chain id alone changes nothing.
         let c = parse("[chain]\nchain_id = 31337\n[dev]\nchain_id = 31337\n").unwrap();
         assert!(c.validate_network().is_ok());
         assert_eq!(c.net_mode(), zkminer_netguard::NetMode::Public);
-        let c = parse("[chain]\nchain_id = 31337\n[dev]\nprivate_network = true\nchain_id = 31337\n")
-            .unwrap();
+        let c =
+            parse("[chain]\nchain_id = 31337\n[dev]\nprivate_network = true\nchain_id = 31337\n")
+                .unwrap();
         assert!(c.validate_network().is_ok());
         assert_eq!(c.net_mode(), zkminer_netguard::NetMode::DevPrivate);
     }
@@ -1319,7 +1325,10 @@ mod validation_tests {
         assert_eq!(c.net_mode(), zkminer_netguard::NetMode::Public);
         let text = toml::to_string_pretty(&c).unwrap();
         assert!(text.contains("da_backlog_bytes = 0"), "{text}");
-        for mainnet in ["[dev]\nda_backlog_bytes = 5\n", "[chain]\nchain_id = 43111\n[dev]\nda_backlog_bytes = 5\n"] {
+        for mainnet in [
+            "[dev]\nda_backlog_bytes = 5\n",
+            "[chain]\nchain_id = 43111\n[dev]\nda_backlog_bytes = 5\n",
+        ] {
             let c = parse(mainnet).unwrap();
             let err = c.validate_for_chain().expect_err(mainnet).to_string();
             assert!(err.contains("da_backlog_bytes"), "{err}");
@@ -1463,7 +1472,16 @@ mod validation_tests {
         assert!(text.contains("ipv6_site_prefix_len = 56"), "{text}");
         assert!(text.contains("discover_public_addresses = false"), "{text}");
         assert_eq!(parse(&text).unwrap().egress, c.egress);
-        for (len, ok) in [(15, false), (16, true), (32, true), (48, true), (56, true), (64, true), (65, false), (0, false)] {
+        for (len, ok) in [
+            (15, false),
+            (16, true),
+            (32, true),
+            (48, true),
+            (56, true),
+            (64, true),
+            (65, false),
+            (0, false),
+        ] {
             let c = parse(&format!(
                 "[chain]\nchain_id = 743111\n[egress]\nipv6_site_prefix_len = {len}\n"
             ))
@@ -1508,7 +1526,10 @@ mod validation_tests {
         );
         assert_eq!(o.near_hop_limit, 3);
         assert_eq!(o.doh_resolvers.len(), 2);
-        assert_eq!(o.doh_resolvers[1].addr, "[2620:fe::fe]:443".parse().unwrap());
+        assert_eq!(
+            o.doh_resolvers[1].addr,
+            "[2620:fe::fe]:443".parse().unwrap()
+        );
         // Internal ranges are refused like deny CIDRs.
         let deny = c.egress_deny().unwrap();
         assert!(deny.contains(&"128.112.0.0/16".parse().unwrap()));
@@ -1516,7 +1537,10 @@ mod validation_tests {
         assert_eq!(parse(&text).unwrap().egress, c.egress);
         // `internal_ranges = []` is a statement; its absence is none.
         let empty = parse("[chain]\nchain_id = 743111\n[egress]\ninternal_ranges = []\n").unwrap();
-        assert_eq!(empty.egress_facts_options().unwrap().internal_ranges, Some(vec![]));
+        assert_eq!(
+            empty.egress_facts_options().unwrap().internal_ranges,
+            Some(vec![])
+        );
         let text = toml::to_string_pretty(&empty).unwrap();
         assert!(text.contains("internal_ranges = []"), "{text}");
         for bad in [

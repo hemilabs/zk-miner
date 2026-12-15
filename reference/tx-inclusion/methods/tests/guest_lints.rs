@@ -24,9 +24,14 @@ use checks::*;
 
 fn guest_elf() -> Vec<u8> {
     match std::env::var_os("TX_INCLUSION_GUEST_ELF") {
-        Some(path) => std::fs::read(&path).unwrap_or_else(|e| panic!("TX_INCLUSION_GUEST_ELF {path:?}: {e}")),
+        Some(path) => {
+            std::fs::read(&path).unwrap_or_else(|e| panic!("TX_INCLUSION_GUEST_ELF {path:?}: {e}"))
+        }
         None => {
-            assert!(!TX_INCLUSION_ELF.is_empty(), "the guest was not built (RISC0_SKIP_BUILD?): set TX_INCLUSION_GUEST_ELF");
+            assert!(
+                !TX_INCLUSION_ELF.is_empty(),
+                "the guest was not built (RISC0_SKIP_BUILD?): set TX_INCLUSION_GUEST_ELF"
+            );
             TX_INCLUSION_ELF.to_vec()
         }
     }
@@ -41,7 +46,11 @@ fn the_guest_elf_reaches_no_host_input() {
 #[test]
 fn the_guest_sources_use_no_banned_name() {
     let mut violations = BTreeMap::new();
-    let dirs = ["tx-inclusion/guest/src", "tx-inclusion/statement/src", "eth-prelude/src"];
+    let dirs = [
+        "tx-inclusion/guest/src",
+        "tx-inclusion/statement/src",
+        "eth-prelude/src",
+    ];
     let mut files = 0;
     for d in dirs {
         for f in sources(&reference_dir().join(d)) {
@@ -72,5 +81,8 @@ fn the_clippy_list_is_the_proven_one() {
             .map(String::from)
             .collect()
     };
-    assert_eq!(lines("tx-inclusion/guest/clippy.toml"), lines("proxy-slots/guest/clippy.toml"));
+    assert_eq!(
+        lines("tx-inclusion/guest/clippy.toml"),
+        lines("proxy-slots/guest/clippy.toml")
+    );
 }

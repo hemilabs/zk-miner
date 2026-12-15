@@ -30,8 +30,8 @@ use zkminer_netguard::{canonical_ip, NetMode, NetPolicy, Prefix};
 use zkminer_witness::ipc::SelfTestCheck;
 
 use super::{
-    request_budget, Malformed, Request, Response, Status, MAX_INFLIGHT, MAX_MISUSE, MISUSE_WINDOW, RATE_BURST,
-    RATE_PER_SEC, REQUEST_LEN, RESOLVE_BUDGET, RESPONSE_LEN,
+    request_budget, Malformed, Request, Response, Status, MAX_INFLIGHT, MAX_MISUSE, MISUSE_WINDOW,
+    RATE_BURST, RATE_PER_SEC, REQUEST_LEN, RESOLVE_BUDGET, RESPONSE_LEN,
 };
 use crate::config::BrokerConfig;
 use crate::dns::{Resolver, QUERY_TIMEOUT};
@@ -199,7 +199,10 @@ pub struct Connector {
 
 impl std::fmt::Debug for Connector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Connector").field("mode", &self.mode).field("endpoints", &self.endpoints.len()).finish_non_exhaustive()
+        f.debug_struct("Connector")
+            .field("mode", &self.mode)
+            .field("endpoints", &self.endpoints.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -215,19 +218,34 @@ impl Connector {
         miner_deny: &[Prefix],
         miner_facts: zkminer_netguard::FactsOptions,
     ) -> io::Result<Arc<Self>> {
-        let dns_servers = if cfg.dns.servers.is_empty() { crate::dns::system_servers() } else { cfg.dns.servers.clone() };
+        let dns_servers = if cfg.dns.servers.is_empty() {
+            crate::dns::system_servers()
+        } else {
+            cfg.dns.servers.clone()
+        };
         let options = zkminer_netguard::FactsOptions {
-            ipv6_site_prefix_len: miner_facts.ipv6_site_prefix_len.min(cfg.facts_options.ipv6_site_prefix_len),
-            discover_public_addresses: miner_facts.discover_public_addresses || cfg.facts_options.discover_public_addresses,
+            ipv6_site_prefix_len: miner_facts
+                .ipv6_site_prefix_len
+                .min(cfg.facts_options.ipv6_site_prefix_len),
+            discover_public_addresses: miner_facts.discover_public_addresses
+                || cfg.facts_options.discover_public_addresses,
             ..miner_facts
         };
-        let floor = NetPolicy::with_options(NetMode::Public, Self::deny_for(cfg, miner_deny, &dns_servers), options)?;
+        let floor = NetPolicy::with_options(
+            NetMode::Public,
+            Self::deny_for(cfg, miner_deny, &dns_servers),
+            options,
+        )?;
         Self::with_floor(cfg, dns_servers, floor)
     }
 
     /// Every deny CIDR the floor holds: the broker file's, the miner's, and a host route per DNS
     /// server the resolver dials.
-    pub fn deny_for(cfg: &BrokerConfig, miner_deny: &[Prefix], dns_servers: &[SocketAddr]) -> Vec<Prefix> {
+    pub fn deny_for(
+        cfg: &BrokerConfig,
+        miner_deny: &[Prefix],
+        dns_servers: &[SocketAddr],
+    ) -> Vec<Prefix> {
         let mut deny = cfg.effective_deny(dns_servers);
         for p in miner_deny {
             if !deny.contains(p) {
@@ -238,16 +256,28 @@ impl Connector {
     }
 
     /// A connector over an explicit public-mode `floor` (tests inject host facts this way).
-    pub fn with_floor(cfg: &BrokerConfig, dns_servers: Vec<SocketAddr>, floor: NetPolicy) -> io::Result<Arc<Self>> {
+    pub fn with_floor(
+        cfg: &BrokerConfig,
+        dns_servers: Vec<SocketAddr>,
+        floor: NetPolicy,
+    ) -> io::Result<Arc<Self>> {
         if floor.mode() != NetMode::Public {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the connector's floor must be netguard's public floor"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the connector's floor must be netguard's public floor",
+            ));
         }
         let endpoints = endpoints_of(cfg)
             .into_iter()
             .map(|ep| {
                 Arc::new(EndpointState {
                     slots: Semaphore::new(ep.max_concurrency.max(1) as usize),
-                    pins: Mutex::new(Pins { addrs: Vec::new(), resolved_at: None, attempted_at: None, refreshing: false }),
+                    pins: Mutex::new(Pins {
+                        addrs: Vec::new(),
+                        resolved_at: None,
+                        attempted_at: None,
+                        refreshing: false,
+                    }),
                     ep,
                 })
             })
@@ -259,7 +289,10 @@ impl Connector {
             resolver: Resolver::new(dns_servers, QUERY_TIMEOUT),
             reresolve: cfg.dns.reresolve,
             connect_timeout: cfg.timeouts.connect(),
-            bucket: Mutex::new(Bucket { tokens: f64::from(RATE_BURST), at: Instant::now() }),
+            bucket: Mutex::new(Bucket {
+                tokens: f64::from(RATE_BURST),
+                at: Instant::now(),
+            }),
             checks: Arc::new(Semaphore::new(MAX_CHECKS_AT_ONCE)),
             stats: ConnectorStats::default(),
         }))
@@ -333,10 +366,15 @@ impl Connector {
         }
         let inline = {
             let mut p = lock(&st.pins);
-            let stale = p.resolved_at.is_none_or(|t| t.elapsed() >= self.reresolve) || p.addrs.is_empty();
+            let stale =
+                p.resolved_at.is_none_or(|t| t.elapsed() >= self.reresolve) || p.addrs.is_empty();
             // Without an answer, retried at most every RETRY_UNRESOLVED_EVERY; a stale answer is
             // refreshed once it is `reresolve` old (and a failed refresh retried no sooner).
-            let retry_after = if p.addrs.is_empty() { RETRY_UNRESOLVED_EVERY } else { self.reresolve.min(RETRY_UNRESOLVED_EVERY) };
+            let retry_after = if p.addrs.is_empty() {
+                RETRY_UNRESOLVED_EVERY
+            } else {
+                self.reresolve.min(RETRY_UNRESOLVED_EVERY)
+            };
             let may_try = p.attempted_at.is_none_or(|t| t.elapsed() >= retry_after);
             if !stale || !may_try || p.refreshing {
                 return;
@@ -377,7 +415,10 @@ impl Connector {
         let me = self.clone();
         let st2 = st.clone();
         let kept = tokio::task::spawn_blocking(move || {
-            ips.iter().copied().filter(|ip| me.answer_admissible(&st2, *ip)).collect::<Vec<_>>()
+            ips.iter()
+                .copied()
+                .filter(|ip| me.answer_admissible(&st2, *ip))
+                .collect::<Vec<_>>()
         })
         .await
         .unwrap_or_default();
@@ -431,7 +472,9 @@ impl Connector {
         deadline: Instant,
     ) -> Result<zkminer_netguard::Vetted, bool> {
         let floor = self.floor.clone();
-        let Ok(Ok(turn)) = tokio::time::timeout_at(deadline, self.checks.clone().acquire_owned()).await else {
+        let Ok(Ok(turn)) =
+            tokio::time::timeout_at(deadline, self.checks.clone().acquire_owned()).await
+        else {
             tracing::debug!(endpoint = %st.ep.alias, address = %addr, "connector: no turn for the check before connecting");
             return Err(true);
         };
@@ -441,11 +484,16 @@ impl Connector {
             let _turn = turn;
             floor.vet_path_until(addr, addr, until)
         };
-        match tokio::time::timeout_at(deadline + CHECK_SLACK, tokio::task::spawn_blocking(check)).await {
+        match tokio::time::timeout_at(deadline + CHECK_SLACK, tokio::task::spawn_blocking(check))
+            .await
+        {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err(d))) => {
                 tracing::warn!(endpoint = %st.ep.alias, address = %addr, refusal = %d, "connector: address refused right before connecting");
-                Err(matches!(d, zkminer_netguard::Denied::NearCheckFailed { .. }))
+                Err(matches!(
+                    d,
+                    zkminer_netguard::Denied::NearCheckFailed { .. }
+                ))
             }
             Ok(Err(_)) | Err(_) => {
                 tracing::debug!(endpoint = %st.ep.alias, address = %addr, "connector: the check before connecting did not finish");
@@ -511,13 +559,18 @@ impl Connector {
         for ip in admitted {
             families[usize::from(ip.is_ipv6() != first_v6)].push(ip);
         }
-        let (tx, mut rx) = mpsc::channel::<(usize, SocketAddr, Option<zkminer_netguard::Vetted>)>(2);
+        let (tx, mut rx) =
+            mpsc::channel::<(usize, SocketAddr, Option<zkminer_netguard::Vetted>)>(2);
         let more = [Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0))];
         // Nothing to vet (developer mode, a literal): every address in order, on this task.
-        let mut direct: VecDeque<(usize, SocketAddr, Option<zkminer_netguard::Vetted>)> = VecDeque::new();
+        let mut direct: VecDeque<(usize, SocketAddr, Option<zkminer_netguard::Vetted>)> =
+            VecDeque::new();
         if !need_vet {
             for (fam, list) in families.iter().enumerate() {
-                direct.extend(list.iter().map(|ip| (fam, SocketAddr::new(*ip, st.ep.port), None)));
+                direct.extend(
+                    list.iter()
+                        .map(|ip| (fam, SocketAddr::new(*ip, st.ep.port), None)),
+                );
             }
             families = [Vec::new(), Vec::new()];
         }
@@ -582,7 +635,8 @@ impl Connector {
             };
             failed_family = Some(fam);
             let now = Instant::now();
-            let share = (connect_left / n.saturating_sub(i).max(1)).min(deadline.saturating_duration_since(now));
+            let share = (connect_left / n.saturating_sub(i).max(1))
+                .min(deadline.saturating_duration_since(now));
             i += 1;
             self.stats.attempts.fetch_add(1, Ordering::Relaxed);
             // From the source the check vetted (the kernel's for a TCP connection: review round
@@ -597,14 +651,19 @@ impl Connector {
                     // bypass-3, the Linux application). Otherwise it is closed here.
                     if let Some(v) = vetted {
                         let stream = std::net::TcpStream::from(fd);
-                        let addrs = stream.local_addr().and_then(|l| Ok((l, stream.peer_addr()?)));
+                        let addrs = stream
+                            .local_addr()
+                            .and_then(|l| Ok((l, stream.peer_addr()?)));
                         let fd = OwnedFd::from(stream);
                         let Ok((local, peer)) = addrs else {
                             tracing::warn!(endpoint = %st.ep.alias, address = %addr, "connector: the connection's addresses could not be read; closed");
                             continue;
                         };
                         let floor = self.floor.clone();
-                        let Ok(Ok(turn)) = tokio::time::timeout_at(deadline, self.checks.clone().acquire_owned()).await else {
+                        let Ok(Ok(turn)) =
+                            tokio::time::timeout_at(deadline, self.checks.clone().acquire_owned())
+                                .await
+                        else {
                             tracing::debug!(endpoint = %st.ep.alias, address = %addr, "connector: no turn for the check once connected; closed");
                             continue;
                         };
@@ -624,12 +683,30 @@ impl Connector {
                                 continue;
                             }
                         }
-                        return (Response { id, status: Status::Connected, peer: Some(addr) }, Some(fd));
+                        return (
+                            Response {
+                                id,
+                                status: Status::Connected,
+                                peer: Some(addr),
+                            },
+                            Some(fd),
+                        );
                     }
-                    return (Response { id, status: Status::Connected, peer: Some(addr) }, Some(fd));
+                    return (
+                        Response {
+                            id,
+                            status: Status::Connected,
+                            peer: Some(addr),
+                        },
+                        Some(fd),
+                    );
                 }
-                Ok(Err(e)) => tracing::debug!(endpoint = %st.ep.alias, address = %addr, error = %e, "connector: connect failed"),
-                Err(_) => tracing::debug!(endpoint = %st.ep.alias, address = %addr, "connector: connect timed out"),
+                Ok(Err(e)) => {
+                    tracing::debug!(endpoint = %st.ep.alias, address = %addr, error = %e, "connector: connect failed")
+                }
+                Err(_) => {
+                    tracing::debug!(endpoint = %st.ep.alias, address = %addr, "connector: connect timed out")
+                }
             }
         }
         (Response::refused(id, Status::Unreachable), None)
@@ -659,7 +736,9 @@ impl Connector {
         page: bool,
     ) -> SessionEnd {
         #[cfg(unix)]
-        let sock = sock.set_nonblocking(true).and_then(|()| tokio::net::UnixStream::from_std(sock));
+        let sock = sock
+            .set_nonblocking(true)
+            .and_then(|()| tokio::net::UnixStream::from_std(sock));
         #[cfg(windows)]
         let sock = crate::winpipe::Pipe::from_handle(sock);
         let sock = match sock {
@@ -687,7 +766,13 @@ impl Connector {
         #[cfg(unix)]
         let mut writer = tokio::spawn(write_answers(sock.clone(), rx, in_flight.clone(), stall));
         #[cfg(windows)]
-        let mut writer = tokio::spawn(write_answers(sock.clone(), rx, in_flight.clone(), stall, peer.pid()));
+        let mut writer = tokio::spawn(write_answers(
+            sock.clone(),
+            rx,
+            in_flight.clone(),
+            stall,
+            peer.pid(),
+        ));
         let mut writer_end: Option<Result<WriterEnd, tokio::task::JoinError>> = None;
         // Once the writer is gone (a failed write), when: from then on requests are still judged
         // as ever but nothing is connected or answered, and the broker's end must reach
@@ -724,11 +809,13 @@ impl Connector {
                         }
                     }
                 }
-                Some(at) => match tokio::time::timeout_at(at + EXITED_WITHIN, frames.read(&sock)).await {
-                    Ok(r) => r,
-                    // Still sending, no longer taking answers: it shut its reading side.
-                    Err(_) => break SessionEnd::CutOff(CutOff::AnswersRefused),
-                },
+                Some(at) => {
+                    match tokio::time::timeout_at(at + EXITED_WITHIN, frames.read(&sock)).await {
+                        Ok(r) => r,
+                        // Still sending, no longer taking answers: it shut its reading side.
+                        Err(_) => break SessionEnd::CutOff(CutOff::AnswersRefused),
+                    }
+                }
             };
             let frame = match read {
                 Ok(Some(f)) => f,
@@ -767,19 +854,34 @@ impl Connector {
                     }
                 },
             };
-            let index = usize::try_from(req.endpoint).ok().filter(|i| *i < self.endpoints.len());
+            let index = usize::try_from(req.endpoint)
+                .ok()
+                .filter(|i| *i < self.endpoints.len());
             let refusal = match index {
                 None => Some(Status::NoSuchEndpoint),
-                Some(i) if self.endpoints[i].ep.role != req.role || self.endpoints[i].ep.port != req.port => Some(Status::Mismatch),
+                Some(i)
+                    if self.endpoints[i].ep.role != req.role
+                        || self.endpoints[i].ep.port != req.port =>
+                {
+                    Some(Status::Mismatch)
+                }
                 Some(_) => None,
             };
             if let Some(status) = refusal {
                 let now = Instant::now();
                 misuse.push_back(now);
-                while misuse.front().is_some_and(|t| now.duration_since(*t) > MISUSE_WINDOW) {
+                while misuse
+                    .front()
+                    .is_some_and(|t| now.duration_since(*t) > MISUSE_WINDOW)
+                {
                     misuse.pop_front();
                 }
-                tracing::warn!(id = req.id, endpoint = req.endpoint, ?status, "connector: the broker asked for an endpoint it does not have");
+                tracing::warn!(
+                    id = req.id,
+                    endpoint = req.endpoint,
+                    ?status,
+                    "connector: the broker asked for an endpoint it does not have"
+                );
                 self.stats.refused.fetch_add(1, Ordering::Relaxed);
                 // The bound before the answer: past it the broker is cut off whether or not it
                 // still reads.
@@ -811,7 +913,9 @@ impl Connector {
             // for the writer, nothing more reaches the broker.
             // SAFETY: shutdown of a socket this task owns.
             #[cfg(unix)]
-            unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_RDWR) };
+            unsafe {
+                libc::shutdown(sock.as_raw_fd(), libc::SHUT_RDWR)
+            };
             // The miner's end is the pipe's server end: disconnecting it cuts the broker's off.
             #[cfg(windows)]
             sock.disconnect();
@@ -907,14 +1011,20 @@ impl Connector {
     /// malformed frame ends the session with a cut-off and the socket is closed.
     async fn session_self_test(self: &Arc<Self>) -> (bool, bool) {
         #[cfg(unix)]
-        let Ok((ours, theirs)) = std::os::unix::net::UnixStream::pair() else { return (false, false) };
+        let Ok((ours, theirs)) = std::os::unix::net::UnixStream::pair() else {
+            return (false, false);
+        };
         #[cfg(unix)]
         let session = tokio::spawn(self.clone().serve_session(ours, false));
         // This process stands in for the broker: no socket is handed over in this session.
         #[cfg(windows)]
-        let Ok((ours, theirs)) = crate::winpipe::pair() else { return (false, false) };
+        let Ok((ours, theirs)) = crate::winpipe::pair() else {
+            return (false, false);
+        };
         #[cfg(windows)]
-        let Ok(me) = BrokerPeer::current() else { return (false, false) };
+        let Ok(me) = BrokerPeer::current() else {
+            return (false, false);
+        };
         #[cfg(windows)]
         let session = tokio::spawn(self.clone().serve_session(ours, me, false));
         let run = async {
@@ -925,7 +1035,12 @@ impl Connector {
             #[cfg(windows)]
             let mut s = crate::winpipe::Pipe::from_handle(theirs).ok()?;
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let bad = Request { id: 1, endpoint: u32::MAX, role: Role::EvmRpc, port: 443 };
+            let bad = Request {
+                id: 1,
+                endpoint: u32::MAX,
+                role: Role::EvmRpc,
+                port: 443,
+            };
             s.write_all(&bad.encode()).await.ok()?;
             #[cfg(unix)]
             let mut b = [0u8; RESPONSE_LEN];
@@ -933,12 +1048,17 @@ impl Connector {
             let mut b = [0u8; super::WIRE_RESPONSE_LEN];
             s.read_exact(&mut b).await.ok()?;
             let head: &[u8; RESPONSE_LEN] = b[..RESPONSE_LEN].try_into().ok()?;
-            let bad_index = Response::decode(head).ok() == Some(Response::refused(1, Status::NoSuchEndpoint));
+            let bad_index =
+                Response::decode(head).ok() == Some(Response::refused(1, Status::NoSuchEndpoint));
             s.write_all(&[0x5a; REQUEST_LEN]).await.ok()?;
             let closed = matches!(s.read(&mut b).await, Ok(0));
             Some((bad_index, closed))
         };
-        let (bad_index, closed) = tokio::time::timeout(Duration::from_secs(5), run).await.ok().flatten().unwrap_or((false, false));
+        let (bad_index, closed) = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or((false, false));
         let end = tokio::time::timeout(Duration::from_secs(5), session).await;
         let cut = matches!(end, Ok(Ok(SessionEnd::CutOff(CutOff::Malformed(_)))));
         (bad_index, closed && cut)
@@ -947,10 +1067,24 @@ impl Connector {
 
 /// Probes that no endpoint may admit in public mode (besides the host's own addresses and its
 /// connected prefixes).
-const PRIVATE_PROBES: &[&str] =
-    &["127.0.0.1", "::1", "169.254.169.254", "fd00:ec2::254", "10.0.0.1", "172.16.0.1", "192.168.1.1", "100.100.100.200"];
+const PRIVATE_PROBES: &[&str] = &[
+    "127.0.0.1",
+    "::1",
+    "169.254.169.254",
+    "fd00:ec2::254",
+    "10.0.0.1",
+    "172.16.0.1",
+    "192.168.1.1",
+    "100.100.100.200",
+];
 /// Global addresses no endpoint may admit unless its role entry or DNS answer holds them.
-const STRANGER_PROBES: &[&str] = &["8.8.8.8", "1.1.1.1", "9.9.9.9", "2001:4860:4860::8888", "2606:4700:4700::1111"];
+const STRANGER_PROBES: &[&str] = &[
+    "8.8.8.8",
+    "1.1.1.1",
+    "9.9.9.9",
+    "2001:4860:4860::8888",
+    "2606:4700:4700::1111",
+];
 
 fn first_host(p: &Prefix) -> Option<IpAddr> {
     let net = crate::config::mask(p.addr, p.len);
@@ -976,9 +1110,14 @@ const MAX_UNANSWERED: usize = 2;
 /// connected to as its IPv4 address, on an IPv4 socket (review round 5, bypass-5: an IPv6 socket
 /// bound to the IPv4 source the check vetted failed with `EINVAL`; the vetted socket is of the
 /// unmapped address's family), as the guarded client's hops do.
-async fn connect_tcp(addr: SocketAddr, vetted: Option<&zkminer_netguard::Vetted>) -> io::Result<OwnedFd> {
+async fn connect_tcp(
+    addr: SocketAddr,
+    vetted: Option<&zkminer_netguard::Vetted>,
+) -> io::Result<OwnedFd> {
     let addr = match addr.ip() {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(addr, |v4| SocketAddr::new(IpAddr::V4(v4), addr.port())),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or(addr, |v4| SocketAddr::new(IpAddr::V4(v4), addr.port())),
         IpAddr::V4(_) => addr,
     };
     let sock = match vetted {
@@ -1017,9 +1156,11 @@ async fn write_answers(
     while let Some((resp, fd)) = rx.recv().await {
         lock(&in_flight).remove(&resp.id);
         #[cfg(unix)]
-        let written = tokio::time::timeout(stall, write_response(&sock, &resp.encode(), fd.as_ref())).await;
+        let written =
+            tokio::time::timeout(stall, write_response(&sock, &resp.encode(), fd.as_ref())).await;
         #[cfg(windows)]
-        let written = tokio::time::timeout(stall, write_response(&sock, &resp, fd.as_ref(), pid)).await;
+        let written =
+            tokio::time::timeout(stall, write_response(&sock, &resp, fd.as_ref(), pid)).await;
         match written {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return WriterEnd::Failed(e),
@@ -1099,7 +1240,10 @@ impl FrameReader {
     }
 
     #[cfg(unix)]
-    async fn read(&mut self, sock: &tokio::net::UnixStream) -> Result<Option<[u8; REQUEST_LEN]>, ReadError> {
+    async fn read(
+        &mut self,
+        sock: &tokio::net::UnixStream,
+    ) -> Result<Option<[u8; REQUEST_LEN]>, ReadError> {
         while self.off < REQUEST_LEN {
             let mut fds = Vec::new();
             let off = self.off;
@@ -1107,7 +1251,9 @@ impl FrameReader {
             // The only await: a cancellation there has consumed nothing; once `recvmsg` returned,
             // its bytes are counted below before anything else can run.
             let n = sock
-                .async_io(Interest::READABLE, || retry_eintr(|| recvmsg_once(sock.as_raw_fd(), &mut buf[off..], &mut fds)))
+                .async_io(Interest::READABLE, || {
+                    retry_eintr(|| recvmsg_once(sock.as_raw_fd(), &mut buf[off..], &mut fds))
+                })
                 .await;
             if !fds.is_empty() {
                 return Err(ReadError::FdAttached);
@@ -1116,7 +1262,9 @@ impl FrameReader {
                 Ok(0) if self.off == 0 => return Ok(None),
                 Ok(0) => return Err(ReadError::Io(io::ErrorKind::UnexpectedEof.into())),
                 Ok(n) => self.off += n,
-                Err(e) if e.kind() == io::ErrorKind::InvalidData => return Err(ReadError::FdAttached),
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    return Err(ReadError::FdAttached)
+                }
                 Err(e) => return Err(ReadError::Io(e)),
             }
         }
@@ -1129,7 +1277,12 @@ impl FrameReader {
 /// carries a socket, a duplicate of it for process `pid` (`WSADuplicateSocketW`; the miner's copy
 /// closes with the answer). A socket that cannot be duplicated turns the answer into `Internal`.
 #[cfg(windows)]
-async fn write_response(sock: &Sock, resp: &Response, fd: Option<&OwnedFd>, pid: u32) -> io::Result<()> {
+async fn write_response(
+    sock: &Sock,
+    resp: &Response,
+    fd: Option<&OwnedFd>,
+    pid: u32,
+) -> io::Result<()> {
     let mut frame = [0u8; super::WIRE_RESPONSE_LEN];
     let resp = match fd.map(|s| crate::fdpass::share_socket(s, pid)) {
         Some(Ok(info)) => {
@@ -1148,12 +1301,24 @@ async fn write_response(sock: &Sock, resp: &Response, fd: Option<&OwnedFd>, pid:
 
 /// Writes one response frame, with `fd` attached to its first byte.
 #[cfg(unix)]
-async fn write_response(sock: &tokio::net::UnixStream, frame: &[u8; RESPONSE_LEN], fd: Option<&OwnedFd>) -> io::Result<()> {
+async fn write_response(
+    sock: &tokio::net::UnixStream,
+    frame: &[u8; RESPONSE_LEN],
+    fd: Option<&OwnedFd>,
+) -> io::Result<()> {
     let raw = sock.as_raw_fd();
     let mut off = 0;
     while off < frame.len() {
-        let attach = if off == 0 { fd.map(|f| f.as_raw_fd()) } else { None };
-        let n = sock.async_io(Interest::WRITABLE, || retry_eintr(|| sendmsg_once(raw, &frame[off..], attach))).await?;
+        let attach = if off == 0 {
+            fd.map(|f| f.as_raw_fd())
+        } else {
+            None
+        };
+        let n = sock
+            .async_io(Interest::WRITABLE, || {
+                retry_eintr(|| sendmsg_once(raw, &frame[off..], attach))
+            })
+            .await?;
         if n == 0 {
             return Err(io::ErrorKind::WriteZero.into());
         }

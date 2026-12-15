@@ -14,9 +14,9 @@
 //! Windows has no signals, and both are deaths, never exit codes of the runner's own.
 
 use std::fs::File;
-use std::io::{self, Read};
 #[cfg(unix)]
 use std::io::Write;
+use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 #[cfg(unix)]
@@ -36,7 +36,9 @@ use zkminer_witness::abi::{LOG_CAP_BYTES, W_CHUNK_BYTES};
 use zkminer_witness::envelope::Limits;
 use zkminer_witness::ipc::{decode_summary_pipe, BuilderSummary, SUMMARY_PIPE_MAX_BYTES};
 use zkminer_witness::verdict::{builder_verdict, BuilderOutcome, SkipReason};
-use zkminer_witness_broker::client::{job_socketpair, BrokerClient, JobRegistration, JobStats, RunnerCgroups};
+use zkminer_witness_broker::client::{
+    job_socketpair, BrokerClient, JobRegistration, JobStats, RunnerCgroups,
+};
 use zkminer_witness_broker::egress::sanitize_log;
 #[cfg(unix)]
 use zkminer_witness_sandbox::{prepare_command, Cgroup, CgroupSpec};
@@ -141,7 +143,8 @@ fn pipe() -> io::Result<(File, OwnedFd)> {
 pub fn sealed_memfd(name: &str, bytes: &[u8]) -> io::Result<OwnedFd> {
     let cname = std::ffi::CString::new(name).map_err(|_| io::Error::other("NUL in memfd name"))?;
     // SAFETY: plain syscalls on a fd we own.
-    let fd = unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    let fd =
+        unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -222,12 +225,18 @@ fn run_blocking<S: WitnessSink>(
         spawn_error: None,
         broker_gone: false,
     };
-    let name = format!("builder-{}-{}", hex_prefix(job_key), RUN_SEQ.fetch_add(1, Ordering::Relaxed));
+    let name = format!(
+        "builder-{}-{}",
+        hex_prefix(job_key),
+        RUN_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
     let cgroup = match Cgroup::create(
         &cgroup_root,
         &CgroupSpec {
             name,
-            memory_max: limits.maxBuilderMemoryBytes.saturating_add(RUNNER_MEMORY_OVERHEAD),
+            memory_max: limits
+                .maxBuilderMemoryBytes
+                .saturating_add(RUNNER_MEMORY_OVERHEAD),
             pids_max: RUNNER_PIDS_MAX,
             cpu_max: None,
             cpu_weight: 20,
@@ -250,7 +259,10 @@ fn run_blocking<S: WitnessSink>(
     let args = runner_args(&limits);
     let spawned = spawner.run(move || {
         let mut cmd = Command::new(&binary);
-        cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(log_write));
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log_write));
         let child = prepare_command(
             &mut cmd,
             &cgroup,
@@ -285,7 +297,8 @@ fn run_blocking<S: WitnessSink>(
     // already: the broker may have queued a socket on the job socket before it went).
     let registered = runners.add(cgroup.path());
     let start = Instant::now();
-    let deadline = start + Duration::from_secs(u64::from(limits.maxBuilderSeconds)) + OUTER_DEADLINE_GRACE;
+    let deadline =
+        start + Duration::from_secs(u64::from(limits.maxBuilderSeconds)) + OUTER_DEADLINE_GRACE;
     let summary_t = thread::spawn(move || read_capped(sum_read, SUMMARY_PIPE_MAX_BYTES));
     let log_t = thread::spawn(move || read_capped(log_read, MINER_LOG_CAP));
     let cg_path = cgroup.path().to_path_buf();
@@ -301,7 +314,9 @@ fn run_blocking<S: WitnessSink>(
             match child.try_wait() {
                 Ok(Some(st)) => return (st, Killed::No),
                 Ok(None) if abort.is_aborted() => return (kill(&mut child), Killed::Aborted),
-                Ok(None) if Instant::now() >= deadline => return (kill(&mut child), Killed::Deadline),
+                Ok(None) if Instant::now() >= deadline => {
+                    return (kill(&mut child), Killed::Deadline)
+                }
                 Ok(None) => thread::sleep(Duration::from_millis(20)),
                 Err(_) => return (kill(&mut child), Killed::Deadline),
             }
@@ -398,7 +413,11 @@ fn run_blocking<S: WitnessSink>(
         }
     };
     let pipes = (|| -> io::Result<_> {
-        Ok((pipe(&stop, W_CHUNK_BYTES as u32)?, pipe(&stop, 4096)?, pipe(&stop, 64 << 10)?))
+        Ok((
+            pipe(&stop, W_CHUNK_BYTES as u32)?,
+            pipe(&stop, 4096)?,
+            pipe(&stop, 64 << 10)?,
+        ))
     })();
     let ((mut w_read, w_write), (sum_read, sum_write), (log_read, log_write)) = match pipes {
         Ok(p) => p,
@@ -413,7 +432,11 @@ fn run_blocking<S: WitnessSink>(
     }
     let args = runner_args(&limits);
     let sandbox_limits = ws::Limits {
-        memory_bytes: Some(limits.maxBuilderMemoryBytes.saturating_add(RUNNER_MEMORY_OVERHEAD)),
+        memory_bytes: Some(
+            limits
+                .maxBuilderMemoryBytes
+                .saturating_add(RUNNER_MEMORY_OVERHEAD),
+        ),
         active_processes: 1,
         cpu_weight: Some(RUNNER_CPU_WEIGHT_WINDOWS),
     };
@@ -433,7 +456,11 @@ fn run_blocking<S: WitnessSink>(
         ],
         Some(log_write.as_raw_handle()),
         |h| {
-            let handles = h.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+            let handles = h
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
             let mut a: Vec<std::ffi::OsString> = vec!["--handles".into(), handles.into()];
             a.extend(args.into_iter().map(Into::into));
             a
@@ -458,7 +485,8 @@ fn run_blocking<S: WitnessSink>(
         }
     });
     let start = Instant::now();
-    let deadline = start + Duration::from_secs(u64::from(limits.maxBuilderSeconds)) + OUTER_DEADLINE_GRACE;
+    let deadline =
+        start + Duration::from_secs(u64::from(limits.maxBuilderSeconds)) + OUTER_DEADLINE_GRACE;
     let summary_t = thread::spawn(move || read_capped(sum_read, SUMMARY_PIPE_MAX_BYTES));
     let log_t = thread::spawn(move || read_capped(log_read, MINER_LOG_CAP));
     // The waiter kills the runner at the outer deadline or when the abort token fires (so the W
@@ -474,7 +502,9 @@ fn run_blocking<S: WitnessSink>(
                 match child.wait_timeout(Duration::from_millis(20)) {
                     Ok(Some(code)) => break (code, Killed::No),
                     Ok(None) if abort.is_aborted() => break (kill(&child), Killed::Aborted),
-                    Ok(None) if Instant::now() >= deadline => break (kill(&child), Killed::Deadline),
+                    Ok(None) if Instant::now() >= deadline => {
+                        break (kill(&child), Killed::Deadline)
+                    }
                     Ok(None) => {}
                     Err(_) => break (kill(&child), Killed::Deadline),
                 }
@@ -587,11 +617,29 @@ pub async fn run_builder_abortable<S: WitnessSink>(
     let spawner = spawner.clone();
     // Absolute: the sandbox launcher starts the runner in `/`.
     let binary = std::path::absolute(run.binary).unwrap_or_else(|_| run.binary.to_path_buf());
-    let (binary, root, key, limits, abort, runners) =
-        (binary, run.cgroup_root.to_path_buf(), run.job_key, run.limits.clone(), abort.clone(), broker.runners().clone());
+    let (binary, root, key, limits, abort, runners) = (
+        binary,
+        run.cgroup_root.to_path_buf(),
+        run.job_key,
+        run.limits.clone(),
+        abort.clone(),
+        broker.runners().clone(),
+    );
     #[cfg(unix)]
     let joined = tokio::task::spawn_blocking(move || {
-        run_blocking(&spawner, binary, root, key, module, context, OwnedFd::from(runner_end), limits, sink, abort, &runners)
+        run_blocking(
+            &spawner,
+            binary,
+            root,
+            key,
+            module,
+            context,
+            OwnedFd::from(runner_end),
+            limits,
+            sink,
+            abort,
+            &runners,
+        )
     })
     .await;
     // Windows: no cgroup (the runner gets a job object of its own) and no spawner thread (the job,
@@ -599,7 +647,9 @@ pub async fn run_builder_abortable<S: WitnessSink>(
     #[cfg(windows)]
     let joined = tokio::task::spawn_blocking(move || {
         let _ = (spawner, root, key);
-        run_blocking(binary, module, context, runner_end, limits, sink, abort, &runners)
+        run_blocking(
+            binary, module, context, runner_end, limits, sink, abort, &runners,
+        )
     })
     .await;
     let (raw, sink) = match joined {
@@ -612,8 +662,11 @@ pub async fn run_builder_abortable<S: WitnessSink>(
     let stats = broker.end_job(run.job_key).await.ok();
     let (module_started, summary) = decode_summary_pipe(&raw.summary_bytes);
     // An abort kill is the miner's doing, never the module's; so is a kill with the broker.
-    let miner_side_failure =
-        raw.sink_error.is_some() || raw.spawn_error.is_some() || stats.is_none() || raw.aborted || raw.broker_gone;
+    let miner_side_failure = raw.sink_error.is_some()
+        || raw.spawn_error.is_some()
+        || stats.is_none()
+        || raw.aborted
+        || raw.broker_gone;
     let outcome = BuilderOutcome {
         exit: raw.exit,
         oom_killed: raw.oom_killed,
@@ -632,7 +685,10 @@ pub async fn run_builder_abortable<S: WitnessSink>(
         builder_verdict(&outcome)
     };
     let mut log = sanitize_log(&raw.log, MINER_LOG_CAP * 2);
-    for e in [raw.spawn_error.as_deref(), raw.sink_error.as_deref()].into_iter().flatten() {
+    for e in [raw.spawn_error.as_deref(), raw.sink_error.as_deref()]
+        .into_iter()
+        .flatten()
+    {
         log.push_str("\n[miner] ");
         log.push_str(e);
     }
@@ -660,7 +716,12 @@ mod windows_tests {
 
     fn outcome(code: u32, module_started: bool) -> BuilderOutcome {
         let (exit, signal) = windows_exit(code);
-        BuilderOutcome { exit, signal, module_started, ..Default::default() }
+        BuilderOutcome {
+            exit,
+            signal,
+            module_started,
+            ..Default::default()
+        }
     }
 
     /// A Windows exit code is classified as on Linux: the runner's own codes as exit codes, the
@@ -669,18 +730,44 @@ mod windows_tests {
     fn windows_exit_codes_classify_like_linux_statuses() {
         assert_eq!(windows_exit(0), (Some(exit::OK), None));
         assert_eq!(builder_verdict(&outcome(0, true)), None);
-        assert_eq!(builder_verdict(&outcome(exit::FUEL as u32, true)), Some(SkipReason::BuilderFuelExhausted));
-        assert_eq!(builder_verdict(&outcome(exit::INTERNAL as u32, false)), Some(SkipReason::RunnerInternal));
+        assert_eq!(
+            builder_verdict(&outcome(exit::FUEL as u32, true)),
+            Some(SkipReason::BuilderFuelExhausted)
+        );
+        assert_eq!(
+            builder_verdict(&outcome(exit::INTERNAL as u32, false)),
+            Some(SkipReason::RunnerInternal)
+        );
         // An uncaught panic (101) once the module started: a trap, as on Linux.
-        assert_eq!(builder_verdict(&outcome(101, true)), Some(SkipReason::BuilderTrap));
+        assert_eq!(
+            builder_verdict(&outcome(101, true)),
+            Some(SkipReason::BuilderTrap)
+        );
         // The miner's kill.
-        assert_eq!(windows_exit(zkminer_witness_winsandbox::EXIT_KILLED), (None, Some(KILLED_SIGNAL)));
+        assert_eq!(
+            windows_exit(zkminer_witness_winsandbox::EXIT_KILLED),
+            (None, Some(KILLED_SIGNAL))
+        );
         // Crashes: an access violation, a fail-fast (Rust's abort), a stack overflow, a failed DLL
         // initialisation (the runner never started).
-        for code in [0xC000_0005u32, 0xC000_0409, 0xC000_00FD, 0xC000_0142, 0x8000_0003] {
+        for code in [
+            0xC000_0005u32,
+            0xC000_0409,
+            0xC000_00FD,
+            0xC000_0142,
+            0x8000_0003,
+        ] {
             assert_eq!(windows_exit(code), (None, Some(code as i32)));
-            assert_eq!(builder_verdict(&outcome(code, true)), Some(SkipReason::BuilderCrashed), "{code:#x}");
-            assert_eq!(builder_verdict(&outcome(code, false)), Some(SkipReason::RunnerCrashed), "{code:#x}");
+            assert_eq!(
+                builder_verdict(&outcome(code, true)),
+                Some(SkipReason::BuilderCrashed),
+                "{code:#x}"
+            );
+            assert_eq!(
+                builder_verdict(&outcome(code, false)),
+                Some(SkipReason::RunnerCrashed),
+                "{code:#x}"
+            );
         }
     }
 }

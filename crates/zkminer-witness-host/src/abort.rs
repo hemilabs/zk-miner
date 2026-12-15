@@ -44,7 +44,9 @@ impl Default for AbortToken {
 
 impl AbortToken {
     pub fn new() -> Self {
-        Self { tx: Arc::new(watch::channel(None).0) }
+        Self {
+            tx: Arc::new(watch::channel(None).0),
+        }
     }
 
     /// Fires the token with `reason`; returns whether this call fired it (the first reason wins).
@@ -70,7 +72,10 @@ impl AbortToken {
     /// Resolves once the token fires (at once if it has).
     pub async fn aborted(&self) -> AbortReason {
         let mut rx = self.tx.subscribe();
-        let fired = rx.wait_for(Option::is_some).await.map(|r| r.expect("waited for Some"));
+        let fired = rx
+            .wait_for(Option::is_some)
+            .await
+            .map(|r| r.expect("waited for Some"));
         match fired {
             Ok(reason) => reason,
             // The sender lives in `self`, so it cannot be dropped while this runs.

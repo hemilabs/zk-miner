@@ -372,7 +372,9 @@ pub fn prepare_command(
     cmd.envs(explicit);
     // Review r2 B1: the child's argv[0] is the program's file name, not its install path (the
     // kernel's AT_EXECFN still holds the path `execve` was given).
-    let name = std::path::Path::new(cmd.get_program()).file_name().map(|n| n.to_owned());
+    let name = std::path::Path::new(cmd.get_program())
+        .file_name()
+        .map(|n| n.to_owned());
     if let Some(name) = name {
         cmd.arg0(name);
     }

@@ -12,12 +12,12 @@ use hemiprove_eth_prelude::header::{Header, Variant};
 use hemiprove_eth_prelude::keccak::{keccak256, EMPTY_ROOT, KECCAK_EMPTY};
 use hemiprove_eth_prelude::receipt::{self, Log, Outcome, Receipt};
 use hemiprove_eth_prelude::rlp;
+use hemiprove_eth_prelude::scheme1::{scheme_word, Reader, Witness};
 use hemiprove_eth_prelude::state::{self, Account};
 use hemiprove_eth_prelude::tx::{self, Transaction};
-use hemiprove_eth_prelude::scheme1::{scheme_word, Reader, Witness};
 use hemiprove_eth_prelude::{anchor, mpt};
-use std::borrow::Cow;
 use serde_json::Value;
+use std::borrow::Cow;
 
 const FIXTURES: [&str; 3] = ["ethereum", "base", "hemi"];
 
@@ -106,9 +106,15 @@ fn receipt_from_json(r: &Value) -> Receipt {
 
 /// An index-keyed trie (receipts or transactions) built by alloy-trie, with proofs for `targets`.
 fn index_trie(values: &[Vec<u8>], targets: &[u64]) -> ([u8; 32], Vec<Vec<Vec<u8>>>) {
-    let entries: BTreeMap<Vec<u8>, &Vec<u8>> =
-        values.iter().enumerate().map(|(i, v)| (rlp::index_key(i as u64), v)).collect();
-    let retain: Vec<Nibbles> = targets.iter().map(|&t| Nibbles::unpack(rlp::index_key(t))).collect();
+    let entries: BTreeMap<Vec<u8>, &Vec<u8>> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (rlp::index_key(i as u64), v))
+        .collect();
+    let retain: Vec<Nibbles> = targets
+        .iter()
+        .map(|&t| Nibbles::unpack(rlp::index_key(t)))
+        .collect();
     let mut hb = HashBuilder::default().with_proof_retainer(ProofRetainer::new(retain.clone()));
     for (k, v) in &entries {
         hb.add_leaf(Nibbles::unpack(k), v);
@@ -135,13 +141,17 @@ fn index_trie(values: &[Vec<u8>], targets: &[u64]) -> ([u8; 32], Vec<Vec<Vec<u8>
 fn headers_hash_to_their_block_hashes() {
     for name in FIXTURES {
         let f = fixture(name);
-        for (b, want_variant) in [(&f["block"], Variant::Prague), (&f["parent"], Variant::Prague)] {
+        for (b, want_variant) in [
+            (&f["block"], Variant::Prague),
+            (&f["parent"], Variant::Prague),
+        ] {
             let h = header_from_json(b);
             assert_eq!(h.variant(), Some(want_variant), "{name}");
             let enc = h.encode().unwrap();
             assert_eq!(keccak256(&enc), h32(&b["hash"]), "{name} {}", b["number"]);
             assert_eq!(Header::decode(&enc).unwrap(), h);
-            let theirs: alloy_consensus::Header = alloy_rlp::Decodable::decode(&mut &enc[..]).unwrap();
+            let theirs: alloy_consensus::Header =
+                alloy_rlp::Decodable::decode(&mut &enc[..]).unwrap();
             assert_eq!(theirs.hash_slow().0, keccak256(&enc));
         }
         // Anchor 1 then anchor 2 on the real pair, through a scheme-1 reader: the block hash is a
@@ -175,9 +185,19 @@ fn headers_hash_to_their_block_hashes() {
     let want = [15, 16, 17, 20, 21];
     for (h, n) in f["headers"].as_array().unwrap().iter().zip(want) {
         let header = header_from_json(&h["block"]);
-        assert_eq!(header.variant().unwrap().field_count(), n, "block {}", h["number"]);
+        assert_eq!(
+            header.variant().unwrap().field_count(),
+            n,
+            "block {}",
+            h["number"]
+        );
         let enc = header.encode().unwrap();
-        assert_eq!(keccak256(&enc), h32(&h["block"]["hash"]), "block {}", h["number"]);
+        assert_eq!(
+            keccak256(&enc),
+            h32(&h["block"]["hash"]),
+            "block {}",
+            h["number"]
+        );
         assert_eq!(Header::decode(&enc).unwrap(), header);
     }
 }
@@ -191,7 +211,12 @@ fn accounts_and_storage_from_eth_get_proof() {
         for entry in f["proofs"].as_array().unwrap() {
             let p = &entry["proof"];
             let address: [u8; 20] = hex(&entry["address"]).try_into().unwrap();
-            let nodes: Vec<Vec<u8>> = p["accountProof"].as_array().unwrap().iter().map(hex).collect();
+            let nodes: Vec<Vec<u8>> = p["accountProof"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(hex)
+                .collect();
             let account = state::verify_account(&state_root, &address, &nodes).unwrap();
             let json = Account {
                 nonce: qty(&p["nonce"]),
@@ -228,11 +253,20 @@ fn accounts_and_storage_from_eth_get_proof() {
                 // alloy-trie agrees.
                 let expected = (value != [0; 32]).then(|| state::encode_storage_value(&value));
                 let p: Vec<Bytes> = nodes.iter().map(|n| Bytes::from(n.clone())).collect();
-                alloy_trie::proof::verify_proof(B256::from(root), Nibbles::unpack(keccak256(&slot)), expected, &p).unwrap();
+                alloy_trie::proof::verify_proof(
+                    B256::from(root),
+                    Nibbles::unpack(keccak256(&slot)),
+                    expected,
+                    &p,
+                )
+                .unwrap();
             }
         }
         // Each chain's fixture has present and absent accounts, set and unset slots.
-        assert!(seen.0 >= 2 && seen.1 >= 1 && seen.2 >= 2 && seen.3 >= 1, "{name}: {seen:?}");
+        assert!(
+            seen.0 >= 2 && seen.1 >= 1 && seen.2 >= 2 && seen.3 >= 1,
+            "{name}: {seen:?}"
+        );
     }
 }
 
@@ -242,9 +276,17 @@ fn accounts_and_storage_from_eth_get_proof() {
 fn extcodehash_of_an_empty_account_in_the_trie_is_zero_as_in_the_evm() {
     let f = fixture("anvil-empty-account");
     let header = header_from_json(&f["block"]);
-    assert_eq!(keccak256(&header.encode().unwrap()), h32(&f["block"]["hash"]));
+    assert_eq!(
+        keccak256(&header.encode().unwrap()),
+        h32(&f["block"]["hash"])
+    );
     let address: [u8; 20] = hex(&f["proof"]["address"]).try_into().unwrap();
-    let nodes: Vec<Vec<u8>> = f["proof"]["accountProof"].as_array().unwrap().iter().map(hex).collect();
+    let nodes: Vec<Vec<u8>> = f["proof"]["accountProof"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(hex)
+        .collect();
     let account = state::verify_account(&header.state_root, &address, &nodes).unwrap();
     let a = account.expect("the account is in the trie");
     assert!(a.is_empty() && a.code_hash == KECCAK_EMPTY && a.storage_root != EMPTY_ROOT);
@@ -258,7 +300,12 @@ fn every_byte_flip_of_a_real_proof_is_rejected() {
     let state_root = h32(&f["block"]["stateRoot"]);
     let entry = &f["proofs"][0];
     let address: [u8; 20] = hex(&entry["address"]).try_into().unwrap();
-    let nodes: Vec<Vec<u8>> = entry["proof"]["accountProof"].as_array().unwrap().iter().map(hex).collect();
+    let nodes: Vec<Vec<u8>> = entry["proof"]["accountProof"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(hex)
+        .collect();
     let honest = state::verify_account(&state_root, &address, &nodes).unwrap();
     let storage_root = state::storage_root(&honest);
     let s = &entry["proof"]["storageProof"][0];
@@ -271,7 +318,10 @@ fn every_byte_flip_of_a_real_proof_is_rejected() {
             let mut m = nodes.clone();
             m[n][b] ^= 0x01;
             let got = state::verify_account(&state_root, &address, &m);
-            assert!(got.is_err() || got == Ok(honest), "account node {n} byte {b}");
+            assert!(
+                got.is_err() || got == Ok(honest),
+                "account node {n} byte {b}"
+            );
             checked += 1;
         }
     }
@@ -280,7 +330,10 @@ fn every_byte_flip_of_a_real_proof_is_rejected() {
             let mut m = snodes.clone();
             m[n][b] ^= 0x80;
             let got = state::verify_storage(&storage_root, &slot, &m);
-            assert!(got.is_err() || got == Ok(honest_value), "storage node {n} byte {b}");
+            assert!(
+                got.is_err() || got == Ok(honest_value),
+                "storage node {n} byte {b}"
+            );
             checked += 1;
         }
     }
@@ -292,7 +345,12 @@ fn receipts_rebuild_the_receipts_root() {
     let mut types = std::collections::BTreeSet::new();
     for name in FIXTURES {
         let f = fixture(name);
-        let receipts: Vec<Receipt> = f["receipts"].as_array().unwrap().iter().map(receipt_from_json).collect();
+        let receipts: Vec<Receipt> = f["receipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(receipt_from_json)
+            .collect();
         let encoded: Vec<Vec<u8>> = receipts.iter().map(|r| r.encode().unwrap()).collect();
         let n = receipts.len() as u64;
         let targets: Vec<u64> = (0..=n).collect(); // every receipt, and one past the end (absent)
@@ -318,7 +376,13 @@ fn receipts_rebuild_the_receipts_root() {
             }
         }
     }
-    assert!(types.contains(&0x00) && types.contains(&0x02) && types.contains(&0x03) && types.contains(&0x7e), "{types:?}");
+    assert!(
+        types.contains(&0x00)
+            && types.contains(&0x02)
+            && types.contains(&0x03)
+            && types.contains(&0x7e),
+        "{types:?}"
+    );
 }
 
 #[test]
@@ -326,8 +390,18 @@ fn transactions_rebuild_the_transactions_root() {
     let mut types = std::collections::BTreeSet::new();
     for name in FIXTURES {
         let f = fixture(name);
-        let raw: Vec<Vec<u8>> = f["rawTransactions"].as_array().unwrap().iter().map(hex).collect();
-        let hashes: Vec<[u8; 32]> = f["block"]["transactions"].as_array().unwrap().iter().map(h32).collect();
+        let raw: Vec<Vec<u8>> = f["rawTransactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(hex)
+            .collect();
+        let hashes: Vec<[u8; 32]> = f["block"]["transactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(h32)
+            .collect();
         assert_eq!(raw.len(), hashes.len());
         let n = raw.len() as u64;
         let targets: Vec<u64> = (0..=n).collect();
@@ -354,12 +428,16 @@ fn transactions_rebuild_the_transactions_root() {
         // alloy-consensus decodes the same bytes to the same hash (deposits aside).
         for (r, h) in raw.iter().zip(&hashes) {
             if r[0] != receipt::TYPE_DEPOSIT {
-                let env: alloy_consensus::TxEnvelope = alloy_eips::eip2718::Decodable2718::decode_2718(&mut &r[..]).unwrap();
+                let env: alloy_consensus::TxEnvelope =
+                    alloy_eips::eip2718::Decodable2718::decode_2718(&mut &r[..]).unwrap();
                 assert_eq!(env.tx_hash().0, *h);
             }
         }
     }
-    assert!(types.contains(&0x00) && types.contains(&0x02) && types.contains(&0x7e), "{types:?}");
+    assert!(
+        types.contains(&0x00) && types.contains(&0x02) && types.contains(&0x7e),
+        "{types:?}"
+    );
 }
 
 #[test]
@@ -369,10 +447,23 @@ fn mpt_agrees_with_alloy_on_real_account_proofs() {
         let state_root = h32(&f["block"]["stateRoot"]);
         for entry in f["proofs"].as_array().unwrap() {
             let address: [u8; 20] = hex(&entry["address"]).try_into().unwrap();
-            let nodes: Vec<Vec<u8>> = entry["proof"]["accountProof"].as_array().unwrap().iter().map(hex).collect();
-            let ours = mpt::verify(&state_root, &keccak256(&address), &nodes).unwrap().map(<[u8]>::to_vec);
+            let nodes: Vec<Vec<u8>> = entry["proof"]["accountProof"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(hex)
+                .collect();
+            let ours = mpt::verify(&state_root, &keccak256(&address), &nodes)
+                .unwrap()
+                .map(<[u8]>::to_vec);
             let p: Vec<Bytes> = nodes.iter().map(|n| Bytes::from(n.clone())).collect();
-            alloy_trie::proof::verify_proof(B256::from(state_root), Nibbles::unpack(keccak256(&address)), ours, &p).unwrap();
+            alloy_trie::proof::verify_proof(
+                B256::from(state_root),
+                Nibbles::unpack(keccak256(&address)),
+                ours,
+                &p,
+            )
+            .unwrap();
         }
     }
 }

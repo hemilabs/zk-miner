@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use alloy_primitives::Address;
 use serde::{Deserialize, Serialize};
 use zkminer_witness::envelope::{
-    DEFAULT_MAX_WITNESS_BYTES, HARD_MAX_BUILDER_MEMORY_BYTES, HARD_MAX_BUILDER_SECONDS, HARD_MAX_WITNESS_BYTES,
-    MAX_REQUEST_BYTES,
+    DEFAULT_MAX_WITNESS_BYTES, HARD_MAX_BUILDER_MEMORY_BYTES, HARD_MAX_BUILDER_SECONDS,
+    HARD_MAX_WITNESS_BYTES, MAX_REQUEST_BYTES,
 };
 
 /// The most estimated DA bytes an operator may allow a fulfil (the lower no-stall equilibrium cap).
@@ -74,7 +74,10 @@ pub struct ProbationClamps {
 
 impl Default for ProbationClamps {
     fn default() -> Self {
-        Self { max_artifact_bytes: 1 << 20, seconds: 30 }
+        Self {
+            max_artifact_bytes: 1 << 20,
+            seconds: 30,
+        }
     }
 }
 
@@ -229,20 +232,28 @@ pub fn validate(
 ) -> Result<(), WitnessConfigErrors> {
     let mut e = Vec::new();
     if w.max_witness_bytes == 0 || w.max_witness_bytes > HARD_MAX_WITNESS_BYTES {
-        e.push(format!("witness.max_witness_bytes must be in 1..={HARD_MAX_WITNESS_BYTES}"));
+        e.push(format!(
+            "witness.max_witness_bytes must be in 1..={HARD_MAX_WITNESS_BYTES}"
+        ));
     }
     let c = &w.builder_clamps;
     if c.memory_bytes > HARD_MAX_BUILDER_MEMORY_BYTES {
         e.push(format!("witness.builder_clamps.memory_bytes above the hard ceiling {HARD_MAX_BUILDER_MEMORY_BYTES}"));
     }
     if c.seconds > HARD_MAX_BUILDER_SECONDS {
-        e.push(format!("witness.builder_clamps.seconds above the hard ceiling {HARD_MAX_BUILDER_SECONDS}"));
+        e.push(format!(
+            "witness.builder_clamps.seconds above the hard ceiling {HARD_MAX_BUILDER_SECONDS}"
+        ));
     }
     if c.request_bytes > MAX_REQUEST_BYTES {
-        e.push(format!("witness.builder_clamps.request_bytes above {MAX_REQUEST_BYTES}"));
+        e.push(format!(
+            "witness.builder_clamps.request_bytes above {MAX_REQUEST_BYTES}"
+        ));
     }
     if w.fulfil_da_cap_bytes == 0 || w.fulfil_da_cap_bytes > MAX_FULFIL_DA_CAP_BYTES {
-        e.push(format!("witness.fulfil_da_cap_bytes must be in 1..={MAX_FULFIL_DA_CAP_BYTES}"));
+        e.push(format!(
+            "witness.fulfil_da_cap_bytes must be in 1..={MAX_FULFIL_DA_CAP_BYTES}"
+        ));
     }
     if !(w.k.is_finite() && w.k > 0.0) {
         e.push("witness.k must be positive".into());
@@ -254,7 +265,9 @@ pub fn validate(
         e.push("witness.copy_rate_threshold must be in [0, 1]".into());
     }
     if w.open_admission {
-        e.push("witness.open_admission is not available in this release (allowlist mode only)".into());
+        e.push(
+            "witness.open_admission is not available in this release (allowlist mode only)".into(),
+        );
     }
     if w.builders == BuilderPolicy::Attested {
         e.push("witness.builders = \"attested\" is not available in this release".into());
@@ -290,7 +303,9 @@ pub fn validate(
                 ("provider_overage_unit_hemi", p.provider_overage_unit_hemi),
             ] {
                 if !(v.is_finite() && v >= 0.0) {
-                    e.push(format!("witness.unit_prices.{name} must be a non-negative number"));
+                    e.push(format!(
+                        "witness.unit_prices.{name} must be a non-negative number"
+                    ));
                 }
             }
         }
@@ -300,7 +315,9 @@ pub fn validate(
                     e.push("witness.hemi_per_eth must be positive".into());
                 }
                 match rate_expiry(exp) {
-                    Ok(t) if t <= now_unix => e.push("witness.hemi_per_eth_expires has passed".into()),
+                    Ok(t) if t <= now_unix => {
+                        e.push("witness.hemi_per_eth_expires has passed".into())
+                    }
                     Ok(t) if t - now_unix > MAX_RATE_VALIDITY_SECS => {
                         e.push("witness.hemi_per_eth_expires is more than 31 days ahead".into())
                     }
@@ -308,7 +325,10 @@ pub fn validate(
                     Err(m) => e.push(m),
                 }
             }
-            _ => e.push("witness serving needs witness.hemi_per_eth and witness.hemi_per_eth_expires".into()),
+            _ => e.push(
+                "witness serving needs witness.hemi_per_eth and witness.hemi_per_eth_expires"
+                    .into(),
+            ),
         }
     }
     if e.is_empty() {
@@ -326,7 +346,11 @@ pub fn rate_expiry(s: &str) -> Result<i64, String> {
 }
 
 /// One line per effective setting, for the startup log (§19). No secrets live in these sections.
-pub fn effective_summary(w: &WitnessConfig, retention: Option<&RetentionConfig>, broker: Option<&BrokerSection>) -> String {
+pub fn effective_summary(
+    w: &WitnessConfig,
+    retention: Option<&RetentionConfig>,
+    broker: Option<&BrokerSection>,
+) -> String {
     let c = &w.builder_clamps;
     let mut s = format!(
         "witness: enabled={} sandbox_mode={:?} callers={} open_admission={} builders={:?} max_witness_bytes={} \
@@ -372,7 +396,11 @@ pub fn effective_summary(w: &WitnessConfig, retention: Option<&RetentionConfig>,
         ));
     }
     if let Some(b) = broker {
-        s.push_str(&format!("; broker: config={} memory_bytes={}", b.config.display(), b.memory_bytes));
+        s.push_str(&format!(
+            "; broker: config={} memory_bytes={}",
+            b.config.display(),
+            b.memory_bytes
+        ));
     }
     s
 }
@@ -389,7 +417,9 @@ mod tests {
             callers: vec![Address::repeat_byte(1)],
             hemi_per_eth: Some(30_000.0),
             hemi_per_eth_expires: Some(
-                chrono::DateTime::from_timestamp(NOW + 7 * 86_400, 0).unwrap().to_rfc3339(),
+                chrono::DateTime::from_timestamp(NOW + 7 * 86_400, 0)
+                    .unwrap()
+                    .to_rfc3339(),
             ),
             unit_prices: Some(UnitPrices {
                 cpu_second_hemi: 0.001,
@@ -409,7 +439,11 @@ mod tests {
             require_dedicated_mount: false,
             allow_any_filesystem: false,
         };
-        let b = BrokerSection { config: "/etc/zkminer/broker.toml".into(), binary: None, memory_bytes: 1 << 30 };
+        let b = BrokerSection {
+            config: "/etc/zkminer/broker.toml".into(),
+            binary: None,
+            memory_bytes: 1 << 30,
+        };
         (w, r, b)
     }
 
@@ -425,21 +459,56 @@ mod tests {
     fn enabled_needs_everything() {
         let (w, r, b) = enabled();
         assert_eq!(validate(&w, Some(&r), Some(&b), NOW), Ok(()));
-        let errs = validate(&WitnessConfig { enabled: true, ..Default::default() }, None, None, NOW).unwrap_err();
-        for needle in ["[retention]", "[broker]", "callers", "unit_prices", "hemi_per_eth"] {
-            assert!(errs.0.iter().any(|m| m.contains(needle)), "{needle}: {errs}");
+        let errs = validate(
+            &WitnessConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            None,
+            None,
+            NOW,
+        )
+        .unwrap_err();
+        for needle in [
+            "[retention]",
+            "[broker]",
+            "callers",
+            "unit_prices",
+            "hemi_per_eth",
+        ] {
+            assert!(
+                errs.0.iter().any(|m| m.contains(needle)),
+                "{needle}: {errs}"
+            );
         }
     }
 
     #[test]
     fn rate_expiry_bounds() {
         let (mut w, r, b) = enabled();
-        w.hemi_per_eth_expires = Some(chrono::DateTime::from_timestamp(NOW - 1, 0).unwrap().to_rfc3339());
-        assert!(validate(&w, Some(&r), Some(&b), NOW).unwrap_err().to_string().contains("passed"));
-        w.hemi_per_eth_expires = Some(chrono::DateTime::from_timestamp(NOW + 32 * 86_400, 0).unwrap().to_rfc3339());
-        assert!(validate(&w, Some(&r), Some(&b), NOW).unwrap_err().to_string().contains("31 days"));
+        w.hemi_per_eth_expires = Some(
+            chrono::DateTime::from_timestamp(NOW - 1, 0)
+                .unwrap()
+                .to_rfc3339(),
+        );
+        assert!(validate(&w, Some(&r), Some(&b), NOW)
+            .unwrap_err()
+            .to_string()
+            .contains("passed"));
+        w.hemi_per_eth_expires = Some(
+            chrono::DateTime::from_timestamp(NOW + 32 * 86_400, 0)
+                .unwrap()
+                .to_rfc3339(),
+        );
+        assert!(validate(&w, Some(&r), Some(&b), NOW)
+            .unwrap_err()
+            .to_string()
+            .contains("31 days"));
         w.hemi_per_eth_expires = Some("next tuesday".into());
-        assert!(validate(&w, Some(&r), Some(&b), NOW).unwrap_err().to_string().contains("RFC 3339"));
+        assert!(validate(&w, Some(&r), Some(&b), NOW)
+            .unwrap_err()
+            .to_string()
+            .contains("RFC 3339"));
     }
 
     #[test]
@@ -457,7 +526,8 @@ mod tests {
 
     #[test]
     fn unknown_keys_are_rejected() {
-        let ok: Result<WitnessConfig, _> = toml::from_str("enabled = false\nsandbox_mode = \"rootless\"\n");
+        let ok: Result<WitnessConfig, _> =
+            toml::from_str("enabled = false\nsandbox_mode = \"rootless\"\n");
         assert_eq!(ok.unwrap().sandbox_mode, SandboxModeConfig::Rootless);
         let bad: Result<WitnessConfig, _> = toml::from_str("enabled = false\nenable = true\n");
         assert!(bad.is_err());
@@ -472,6 +542,10 @@ mod tests {
     fn summary_names_every_section() {
         let (w, r, b) = enabled();
         let s = effective_summary(&w, Some(&r), Some(&b));
-        assert!(s.contains("enabled=true") && s.contains("retention: dir=/srv/retention") && s.contains("broker: config="));
+        assert!(
+            s.contains("enabled=true")
+                && s.contains("retention: dir=/srv/retention")
+                && s.contains("broker: config=")
+        );
     }
 }

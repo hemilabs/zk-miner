@@ -14,14 +14,15 @@
 
 use wasmparser::types::{CoreTypeId, EntityType, TypesRef};
 use wasmparser::{
-    CompositeInnerType, ElementItems, FuncType, FunctionBody, Operator, Parser, Payload, TypeRef, ValType,
-    ValidPayload, Validator, WasmFeatures,
+    CompositeInnerType, ElementItems, FuncType, FunctionBody, Operator, Parser, Payload, TypeRef,
+    ValType, ValidPayload, Validator, WasmFeatures,
 };
 use zkminer_witness::{abi, ipc::exit};
 
 use crate::cost::FunctionShape;
 pub use crate::cost::{
-    CompileCost, CostCaps, COMPILE_BUDGET_NS, MAX_CONTROL_DEPTH, MAX_FUNCTION_BRANCH_LOCALS, MAX_TYPES, MAX_TYPE_ARITY,
+    CompileCost, CostCaps, COMPILE_BUDGET_NS, MAX_CONTROL_DEPTH, MAX_FUNCTION_BRANCH_LOCALS,
+    MAX_TYPES, MAX_TYPE_ARITY,
 };
 
 /// The ABI v1 WASM profile (plan §9.1): MVP (with floats), mutable globals, sign-extension,
@@ -40,8 +41,8 @@ pub const PROFILE_FEATURES: WasmFeatures = WasmFeatures::FLOATS
     .union(WasmFeatures::REFERENCE_TYPES);
 
 /// Largest module the runner accepts: the largest artifact a `hemi-code` manifest can describe.
-pub const MAX_MODULE_BYTES: usize =
-    zkminer_witness::manifest::MAX_MANIFEST_CHUNKS as usize * zkminer_witness::manifest::MAX_CHUNK_BODY;
+pub const MAX_MODULE_BYTES: usize = zkminer_witness::manifest::MAX_MANIFEST_CHUNKS as usize
+    * zkminer_witness::manifest::MAX_CHUNK_BODY;
 /// Largest function body, in bytes (its encoded size, locals included).
 pub const MAX_FUNCTION_BODY_BYTES: usize = 256 * 1024;
 /// Most declared locals in one function (parameters are capped separately, at 1,000, by wasmparser).
@@ -120,18 +121,27 @@ fn func_type<'a>(types: &'a TypesRef<'_>, id: CoreTypeId) -> Option<&'a FuncType
     }
 }
 
-fn check_import(types: &TypesRef<'_>, module: &str, name: &str, ty: Option<EntityType>) -> Result<(), PrepassError> {
+fn check_import(
+    types: &TypesRef<'_>,
+    module: &str,
+    name: &str,
+    ty: Option<EntityType>,
+) -> Result<(), PrepassError> {
     let unknown = || PrepassError::UnknownImport(format!("{module}::{name}"));
     if module != abi::MODULE {
         return Err(unknown());
     }
     let (params, results) = import_signature(name).ok_or_else(unknown)?;
     let Some(EntityType::Func(id)) = ty else {
-        return Err(PrepassError::UnknownImport(format!("{module}::{name} is not a function")));
+        return Err(PrepassError::UnknownImport(format!(
+            "{module}::{name} is not a function"
+        )));
     };
     let f = func_type(types, id).ok_or_else(unknown)?;
     if f.params() != params || f.results() != results {
-        return Err(PrepassError::UnknownImport(format!("{module}::{name} has the wrong signature {f}")));
+        return Err(PrepassError::UnknownImport(format!(
+            "{module}::{name} has the wrong signature {f}"
+        )));
     }
     Ok(())
 }
@@ -141,17 +151,24 @@ fn check_import(types: &TypesRef<'_>, module: &str, name: &str, ty: Option<Entit
 fn check_body(body: &FunctionBody<'_>, params: u64) -> Result<FunctionShape, PrepassError> {
     let size = body.range().len();
     if size > MAX_FUNCTION_BODY_BYTES {
-        return Err(invalid(format!("function body of {size} bytes (max {MAX_FUNCTION_BODY_BYTES})")));
+        return Err(invalid(format!(
+            "function body of {size} bytes (max {MAX_FUNCTION_BODY_BYTES})"
+        )));
     }
     let mut locals = 0u64;
     for decl in body.get_locals_reader().map_err(wasm_err)? {
         let (count, _) = decl.map_err(wasm_err)?;
         locals += u64::from(count);
         if locals > MAX_LOCALS {
-            return Err(invalid(format!("more than {MAX_LOCALS} locals in one function")));
+            return Err(invalid(format!(
+                "more than {MAX_LOCALS} locals in one function"
+            )));
         }
     }
-    let mut shape = FunctionShape { locals: params + locals, ..Default::default() };
+    let mut shape = FunctionShape {
+        locals: params + locals,
+        ..Default::default()
+    };
     // The open control frames, innermost last: whether each is a `loop`.
     let mut frames: Vec<bool> = Vec::new();
     let mut loops = 0u32;
@@ -191,7 +208,9 @@ fn check_body(body: &FunctionBody<'_>, params: u64) -> Result<FunctionShape, Pre
             frames.push(is_loop);
             let depth = frames.len() as u32;
             if depth > MAX_CONTROL_DEPTH {
-                return Err(invalid(format!("control nesting deeper than {MAX_CONTROL_DEPTH} in one function")));
+                return Err(invalid(format!(
+                    "control nesting deeper than {MAX_CONTROL_DEPTH} in one function"
+                )));
             }
             shape.max_depth = shape.max_depth.max(depth);
             if is_loop {
@@ -212,9 +231,16 @@ pub fn prepass(module: &[u8], memory_clamp_bytes: u64) -> Result<ModuleInfo, Pre
 /// [`prepass`] with explicit compile-cost caps, for calibration and tests. The runner always uses
 /// [`CostCaps::DEFAULT`]; the structural limits ([`MAX_CONTROL_DEPTH`], [`MAX_TYPE_ARITY`] and the
 /// rest) apply whatever `caps` says.
-pub fn prepass_with_caps(module: &[u8], memory_clamp_bytes: u64, caps: &CostCaps) -> Result<ModuleInfo, PrepassError> {
+pub fn prepass_with_caps(
+    module: &[u8],
+    memory_clamp_bytes: u64,
+    caps: &CostCaps,
+) -> Result<ModuleInfo, PrepassError> {
     if module.len() > MAX_MODULE_BYTES {
-        return Err(invalid(format!("module of {} bytes (max {MAX_MODULE_BYTES})", module.len())));
+        return Err(invalid(format!(
+            "module of {} bytes (max {MAX_MODULE_BYTES})",
+            module.len()
+        )));
     }
     let mut validator = Validator::new_with_features(PROFILE_FEATURES);
     let mut allocs = wasmparser::FuncValidatorAllocations::default();
@@ -236,8 +262,11 @@ pub fn prepass_with_caps(module: &[u8], memory_clamp_bytes: u64, caps: &CostCaps
         let payload = payload.map_err(wasm_err)?;
         // Function bodies are size-checked and scanned before the validator touches them.
         if let Payload::CodeSectionEntry(body) = &payload {
-            let params =
-                defined_types.get(bodies_seen).and_then(|&t| type_params.get(t as usize)).copied().unwrap_or(0);
+            let params = defined_types
+                .get(bodies_seen)
+                .and_then(|&t| type_params.get(t as usize))
+                .copied()
+                .unwrap_or(0);
             bodies_seen += 1;
             cost.add_function(&check_body(body, params)?);
             cost.check(caps).map_err(invalid)?;
@@ -259,10 +288,17 @@ pub fn prepass_with_caps(module: &[u8], memory_clamp_bytes: u64, caps: &CostCaps
                 cost.check(caps).map_err(invalid)?;
             }
             Payload::ImportSection(reader) => {
-                let types = validator.types(0).ok_or_else(|| invalid("no module types"))?;
+                let types = validator
+                    .types(0)
+                    .ok_or_else(|| invalid("no module types"))?;
                 for import in reader.clone().into_imports() {
                     let import = import.map_err(wasm_err)?;
-                    check_import(&types, import.module, import.name, types.entity_type_from_import(&import))?;
+                    check_import(
+                        &types,
+                        import.module,
+                        import.name,
+                        types.entity_type_from_import(&import),
+                    )?;
                     match import.ty {
                         TypeRef::Func(_) | TypeRef::FuncExact(_) => imported_funcs += 1,
                         TypeRef::Memory(_) => memories += 1,
@@ -278,7 +314,9 @@ pub fn prepass_with_caps(module: &[u8], memory_clamp_bytes: u64, caps: &CostCaps
             Payload::FunctionSection(reader) => {
                 functions = imported_funcs + u64::from(reader.count());
                 if functions > MAX_FUNCTIONS {
-                    return Err(invalid(format!("{functions} functions (max {MAX_FUNCTIONS})")));
+                    return Err(invalid(format!(
+                        "{functions} functions (max {MAX_FUNCTIONS})"
+                    )));
                 }
                 for ty in reader.clone() {
                     defined_types.push(ty.map_err(wasm_err)?);
@@ -342,7 +380,9 @@ pub fn prepass_with_caps(module: &[u8], memory_clamp_bytes: u64, caps: &CostCaps
                     };
                     element_items += u64::from(items);
                     if element_items > MAX_TABLE_ELEMENTS {
-                        return Err(invalid(format!("more than {MAX_TABLE_ELEMENTS} element segment items")));
+                        return Err(invalid(format!(
+                            "more than {MAX_TABLE_ELEMENTS} element segment items"
+                        )));
                     }
                 }
             }
@@ -356,7 +396,12 @@ pub fn prepass_with_caps(module: &[u8], memory_clamp_bytes: u64, caps: &CostCaps
             }
             ValidPayload::End(types) => {
                 check_exports(&types.as_ref())?;
-                return Ok(ModuleInfo { imports, functions, initial_memory_bytes, cost });
+                return Ok(ModuleInfo {
+                    imports,
+                    functions,
+                    initial_memory_bytes,
+                    cost,
+                });
             }
             ValidPayload::Parser(_) => return Err(invalid("nested modules and components")),
             ValidPayload::Ok => {}
@@ -369,20 +414,27 @@ pub fn prepass_with_caps(module: &[u8], memory_clamp_bytes: u64, caps: &CostCaps
 /// ignored: Rust's wasm32 cdylibs export the globals `__heap_base` and `__data_end`, and nothing can
 /// call an export the runner does not.
 fn check_exports(types: &TypesRef<'_>) -> Result<(), PrepassError> {
-    let exports = types.core_exports().ok_or_else(|| invalid("not a core module"))?;
+    let exports = types
+        .core_exports()
+        .ok_or_else(|| invalid("not a core module"))?;
     let (mut memory, mut run) = (false, false);
     for (name, ty) in exports {
         match (name, ty) {
             (abi::EXPORT_MEMORY, EntityType::Memory(m)) if !m.memory64 => memory = true,
-            (abi::EXPORT_MEMORY, _) => return Err(invalid("export `memory` is not a 32-bit memory")),
+            (abi::EXPORT_MEMORY, _) => {
+                return Err(invalid("export `memory` is not a 32-bit memory"))
+            }
             (abi::EXPORT_RUN, EntityType::Func(id)) => {
-                let ok = func_type(types, id).is_some_and(|f| f.params().is_empty() && f.results() == [ValType::I32]);
+                let ok = func_type(types, id)
+                    .is_some_and(|f| f.params().is_empty() && f.results() == [ValType::I32]);
                 if !ok {
                     return Err(invalid("export `run` is not a function () -> i32"));
                 }
                 run = true;
             }
-            (abi::EXPORT_RUN, _) => return Err(invalid("export `run` is not a function () -> i32")),
+            (abi::EXPORT_RUN, _) => {
+                return Err(invalid("export `run` is not a function () -> i32"))
+            }
             _ => {}
         }
     }

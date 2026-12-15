@@ -40,7 +40,9 @@ pub struct Rpc {
 
 impl std::fmt::Debug for Rpc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Rpc").field("host", &self.host).finish_non_exhaustive()
+        f.debug_struct("Rpc")
+            .field("host", &self.host)
+            .finish_non_exhaustive()
     }
 }
 
@@ -49,7 +51,9 @@ impl Rpc {
     /// is checked by the guard now, so a refused one fails before anything else; outside developer
     /// mode it must be `https://`.
     pub fn new(policy: &NetPolicy, url: &str, max_requests_per_sec: u32) -> Result<Self> {
-        let parsed = policy.check_url(url).map_err(|d| anyhow::anyhow!("the RPC URL is refused by the network guard: {d}"))?;
+        let parsed = policy
+            .check_url(url)
+            .map_err(|d| anyhow::anyhow!("the RPC URL is refused by the network guard: {d}"))?;
         if policy.mode() != zkminer_netguard::NetMode::DevPrivate && parsed.scheme() != "https" {
             bail!(
                 "the RPC URL must be https:// (the publisher trusts its RPC for pacing and the key checks, \
@@ -57,7 +61,8 @@ impl Rpc {
             );
         }
         let host = parsed.host_str().unwrap_or("").to_string();
-        let client = zkminer_netguard::guarded_client(policy).context("building the guarded HTTP client")?;
+        let client =
+            zkminer_netguard::guarded_client(policy).context("building the guarded HTTP client")?;
         Ok(Rpc {
             client,
             url: url.to_string(),
@@ -92,7 +97,11 @@ impl Rpc {
             .await
             .map_err(|e| anyhow::anyhow!("the RPC at {}: {e}", self.host))?;
         if !resp.status().is_success() {
-            bail!("the RPC at {} answered HTTP {}", self.host, resp.status().as_u16());
+            bail!(
+                "the RPC at {} answered HTTP {}",
+                self.host,
+                resp.status().as_u16()
+            );
         }
         let mut buf = Vec::new();
         loop {
@@ -104,35 +113,49 @@ impl Rpc {
             match chunk {
                 Some(c) => {
                     if buf.len() + c.len() > MAX_RESPONSE_BYTES {
-                        bail!("the RPC at {} answered more than {MAX_RESPONSE_BYTES} bytes", self.host);
+                        bail!(
+                            "the RPC at {} answered more than {MAX_RESPONSE_BYTES} bytes",
+                            self.host
+                        );
                     }
                     buf.extend_from_slice(&c);
                 }
                 None => break,
             }
         }
-        serde_json::from_slice(&buf).with_context(|| format!("the RPC at {} answered something that is not JSON", self.host))
+        serde_json::from_slice(&buf).with_context(|| {
+            format!(
+                "the RPC at {} answered something that is not JSON",
+                self.host
+            )
+        })
     }
 
     fn node_error(v: &Value) -> Option<NodeError> {
         let e = v.get("error")?;
         Some(NodeError {
             code: e.get("code").and_then(Value::as_i64).unwrap_or(0),
-            message: zkminer_chain::programs::sanitize_log(e.get("message").and_then(Value::as_str).unwrap_or(""))
-                .chars()
-                .take(300)
-                .collect(),
+            message: zkminer_chain::programs::sanitize_log(
+                e.get("message").and_then(Value::as_str).unwrap_or(""),
+            )
+            .chars()
+            .take(300)
+            .collect(),
         })
     }
 
     /// One call; a node error is returned as a [`NodeError`] in the chain.
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
         let id = self.ids.fetch_add(1, Ordering::Relaxed);
-        let v = self.post(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await?;
+        let v = self
+            .post(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await?;
         if let Some(e) = Self::node_error(&v) {
             return Err(anyhow::Error::new(e).context(method.to_string()));
         }
-        v.get("result").cloned().with_context(|| format!("{method}: no result"))
+        v.get("result")
+            .cloned()
+            .with_context(|| format!("{method}: no result"))
     }
 
     /// Several calls in one batch, answered in request order (each a result or a node error).
@@ -147,11 +170,21 @@ impl Rpc {
             .map(|(i, (m, p))| json!({"jsonrpc": "2.0", "id": first + i as u64, "method": m, "params": p}))
             .collect();
         let v = self.post(&Value::Array(body)).await?;
-        let arr = v.as_array().with_context(|| format!("the RPC at {} answered a batch with no array", self.host))?;
+        let arr = v
+            .as_array()
+            .with_context(|| format!("the RPC at {} answered a batch with no array", self.host))?;
         let mut out: Vec<Option<Result<Value, NodeError>>> = vec![None; calls.len()];
         for item in arr {
-            let Some(id) = item.get("id").and_then(Value::as_u64) else { continue };
-            let Some(i) = id.checked_sub(first).map(|i| i as usize).filter(|i| *i < calls.len()) else { continue };
+            let Some(id) = item.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Some(i) = id
+                .checked_sub(first)
+                .map(|i| i as usize)
+                .filter(|i| *i < calls.len())
+            else {
+                continue;
+            };
             out[i] = Some(match Self::node_error(item) {
                 Some(e) => Err(e),
                 None => Ok(item.get("result").cloned().unwrap_or(Value::Null)),
@@ -194,23 +227,57 @@ mod tests {
 
     #[test]
     fn a_refused_url_fails_before_anything_connects() {
-        let public = NetPolicy::with_facts(zkminer_netguard::NetMode::Public, zkminer_netguard::HostFacts::empty(), Vec::new());
-        for url in ["http://127.0.0.1:8545", "http://localhost:8545", "http://10.0.0.5:8545", "file:///etc/passwd"] {
+        let public = NetPolicy::with_facts(
+            zkminer_netguard::NetMode::Public,
+            zkminer_netguard::HostFacts::empty(),
+            Vec::new(),
+        );
+        for url in [
+            "http://127.0.0.1:8545",
+            "http://localhost:8545",
+            "http://10.0.0.5:8545",
+            "file:///etc/passwd",
+        ] {
             let e = Rpc::new(&public, url, 4).unwrap_err().to_string();
             assert!(e.contains("refused by the network guard"), "{url}: {e}");
         }
-        let dev = NetPolicy::with_facts(zkminer_netguard::NetMode::DevPrivate, zkminer_netguard::HostFacts::empty(), Vec::new());
-        assert_eq!(Rpc::new(&dev, "http://127.0.0.1:8545", 4).unwrap().host(), "127.0.0.1");
+        let dev = NetPolicy::with_facts(
+            zkminer_netguard::NetMode::DevPrivate,
+            zkminer_netguard::HostFacts::empty(),
+            Vec::new(),
+        );
+        assert_eq!(
+            Rpc::new(&dev, "http://127.0.0.1:8545", 4).unwrap().host(),
+            "127.0.0.1"
+        );
     }
 
     #[test]
     fn a_public_rpc_must_be_https_outside_developer_mode() {
-        let public = NetPolicy::with_facts(zkminer_netguard::NetMode::Public, zkminer_netguard::HostFacts::empty(), Vec::new());
-        let e = Rpc::new(&public, "http://rpc.example.com/v1/s3cr3t", 4).unwrap_err().to_string();
+        let public = NetPolicy::with_facts(
+            zkminer_netguard::NetMode::Public,
+            zkminer_netguard::HostFacts::empty(),
+            Vec::new(),
+        );
+        let e = Rpc::new(&public, "http://rpc.example.com/v1/s3cr3t", 4)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("https://"), "{e}");
         assert!(!e.contains("s3cr3t"), "the URL is not in the error: {e}");
-        assert_eq!(Rpc::new(&public, "https://rpc.example.com/v1/s3cr3t", 4).unwrap().host(), "rpc.example.com");
-        let dev = NetPolicy::with_facts(zkminer_netguard::NetMode::DevPrivate, zkminer_netguard::HostFacts::empty(), Vec::new());
-        assert!(Rpc::new(&dev, "http://rpc.example.com", 4).is_ok(), "developer mode allows a plain local node");
+        assert_eq!(
+            Rpc::new(&public, "https://rpc.example.com/v1/s3cr3t", 4)
+                .unwrap()
+                .host(),
+            "rpc.example.com"
+        );
+        let dev = NetPolicy::with_facts(
+            zkminer_netguard::NetMode::DevPrivate,
+            zkminer_netguard::HostFacts::empty(),
+            Vec::new(),
+        );
+        assert!(
+            Rpc::new(&dev, "http://rpc.example.com", 4).is_ok(),
+            "developer mode allows a plain local node"
+        );
     }
 }

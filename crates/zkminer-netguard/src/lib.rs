@@ -200,11 +200,18 @@ mod tests {
         assert!(!skip_fails(Some("1"), Some("sandbox, ipv6"), why));
         assert!(skip_fails(Some("1"), Some("ipv4"), why));
         // Review round 4, cross-7: an explicit token, not a part of the text.
-        assert!(skip_fails(Some("1"), Some("IPv6"), why), "a token is matched exactly");
+        assert!(
+            skip_fails(Some("1"), Some("IPv6"), why),
+            "a token is matched exactly"
+        );
         assert!(skip_fails(Some("1"), Some("6"), why));
         let untagged = "52.217.141.232:443 sent no time exceeded (no IPv6 here either)";
         assert!(skip_fails(Some("1"), Some("ipv6,IPv6"), untagged));
         assert!(skip_fails(Some("1"), Some("ipv6"), "[] nothing"));
-        assert!(skip_fails(Some("1"), Some("ipv6"), "[ipv6 no closing bracket"));
+        assert!(skip_fails(
+            Some("1"),
+            Some("ipv6"),
+            "[ipv6 no closing bracket"
+        ));
     }
 }

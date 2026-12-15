@@ -242,7 +242,11 @@ pub struct Response {
 
 impl Response {
     pub fn refused(id: u64, status: Status) -> Self {
-        Response { id, status, peer: None }
+        Response {
+            id,
+            status,
+            peer: None,
+        }
     }
 
     pub fn encode(&self) -> [u8; RESPONSE_LEN] {
@@ -293,7 +297,10 @@ impl Response {
                 if addr[..12] != [0; 12] {
                     return Err(Malformed("IPv4 address"));
                 }
-                Some(SocketAddr::new(IpAddr::from([addr[12], addr[13], addr[14], addr[15]]), port))
+                Some(SocketAddr::new(
+                    IpAddr::from([addr[12], addr[13], addr[14], addr[15]]),
+                    port,
+                ))
             }
             6 => Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(addr)), port)),
             _ => return Err(Malformed("family")),
@@ -312,11 +319,27 @@ mod tests {
 
     #[test]
     fn requests_round_trip_and_reject_every_deviation() {
-        for role in [Role::EvmRpc, Role::Artifact, Role::BlobMirror, Role::ArtifactMirror] {
-            let r = Request { id: 0x0102_0304_0506_0708, endpoint: 7, role, port: 8545 };
+        for role in [
+            Role::EvmRpc,
+            Role::Artifact,
+            Role::BlobMirror,
+            Role::ArtifactMirror,
+        ] {
+            let r = Request {
+                id: 0x0102_0304_0506_0708,
+                endpoint: 7,
+                role,
+                port: 8545,
+            };
             assert_eq!(Request::decode(&r.encode()), Ok(r));
         }
-        let good = Request { id: 1, endpoint: 0, role: Role::EvmRpc, port: 443 }.encode();
+        let good = Request {
+            id: 1,
+            endpoint: 0,
+            role: Role::EvmRpc,
+            port: 443,
+        }
+        .encode();
         // Every byte outside the id, endpoint and port fields is checked.
         for i in (0..REQUEST_LEN).filter(|i| !(8..14).contains(i) && !(16..24).contains(i)) {
             for v in [1u8, 0x80, 0xff] {
@@ -332,22 +355,52 @@ mod tests {
 
     #[test]
     fn responses_round_trip_and_reject_every_deviation() {
-        let peers = [None, Some("203.0.113.9:443".parse().unwrap()), Some("[2001:db8::1]:8545".parse().unwrap())];
+        let peers = [
+            None,
+            Some("203.0.113.9:443".parse().unwrap()),
+            Some("[2001:db8::1]:8545".parse().unwrap()),
+        ];
         for peer in peers {
-            let status = if peer.is_some() { Status::Connected } else { Status::NotAdmitted };
-            let r = Response { id: 9, status, peer };
+            let status = if peer.is_some() {
+                Status::Connected
+            } else {
+                Status::NotAdmitted
+            };
+            let r = Response {
+                id: 9,
+                status,
+                peer,
+            };
             assert_eq!(Response::decode(&r.encode()), Ok(r));
         }
         // A peer without Connected, Connected without a peer, an IPv4 with high bytes set.
-        let mut b = Response { id: 1, status: Status::Connected, peer: Some("1.2.3.4:5".parse().unwrap()) }.encode();
+        let mut b = Response {
+            id: 1,
+            status: Status::Connected,
+            peer: Some("1.2.3.4:5".parse().unwrap()),
+        }
+        .encode();
         b[5] = Status::Unreachable as u8;
         assert!(Response::decode(&b).is_err());
         let b = Response::refused(1, Status::Connected).encode();
         assert!(Response::decode(&b).is_err());
-        let mut b = Response { id: 1, status: Status::Connected, peer: Some("1.2.3.4:5".parse().unwrap()) }.encode();
+        let mut b = Response {
+            id: 1,
+            status: Status::Connected,
+            peer: Some("1.2.3.4:5".parse().unwrap()),
+        }
+        .encode();
         b[24] = 1;
         assert!(Response::decode(&b).is_err());
-        for (i, v) in [(0usize, 1u8), (4, 2), (5, 7), (6, 5), (7, 1), (18, 1), (23, 1)] {
+        for (i, v) in [
+            (0usize, 1u8),
+            (4, 2),
+            (5, 7),
+            (6, 5),
+            (7, 1),
+            (18, 1),
+            (23, 1),
+        ] {
             let mut b = Response::refused(1, Status::NotAdmitted).encode();
             b[i] = v;
             assert!(Response::decode(&b).is_err(), "byte {i} = {v}");

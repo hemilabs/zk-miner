@@ -23,7 +23,10 @@ pub enum StoreError {
     /// The store cannot be used: absent, unmounted or wrong root, wrong identity, lock held, a
     /// damaged layout, a poisoned store, or an I/O error such as EIO, EROFS or ENOENT.
     #[error("retention store unavailable ({kind}): {}", .path.display())]
-    Unavailable { kind: UnavailableKind, path: PathBuf },
+    Unavailable {
+        kind: UnavailableKind,
+        path: PathBuf,
+    },
     /// A new write would cross the store's quota or the free-space floor, or the filesystem itself
     /// is full (ENOSPC, EDQUOT).
     #[error("retention store full: {0}")]
@@ -52,21 +55,32 @@ impl StoreError {
     /// caller, which knows whether a directory or a file of an entry was expected.)
     pub(crate) fn io(e: io::Error, path: &Path) -> StoreError {
         let kind = match errno(&e) {
-            Some(errc::ENOSPC) | Some(errc::EDQUOT) => return StoreError::RetentionFull(FullReason::Filesystem),
+            Some(errc::ENOSPC) | Some(errc::EDQUOT) => {
+                return StoreError::RetentionFull(FullReason::Filesystem)
+            }
             Some(errc::EIO) => UnavailableKind::Eio,
             Some(errc::EROFS) => UnavailableKind::ReadOnly,
             Some(errc::ENOENT) => UnavailableKind::NotFound,
             errno => UnavailableKind::Io { errno },
         };
-        StoreError::Unavailable { kind, path: path.to_path_buf() }
+        StoreError::Unavailable {
+            kind,
+            path: path.to_path_buf(),
+        }
     }
 
     pub(crate) fn unavailable(kind: UnavailableKind, path: &Path) -> StoreError {
-        StoreError::Unavailable { kind, path: path.to_path_buf() }
+        StoreError::Unavailable {
+            kind,
+            path: path.to_path_buf(),
+        }
     }
 
     pub(crate) fn corrupt(defect: Defect, path: &Path) -> StoreError {
-        StoreError::Corrupt { defect, path: path.to_path_buf() }
+        StoreError::Corrupt {
+            defect,
+            path: path.to_path_buf(),
+        }
     }
 
     /// `path` is not what the layout puts there (a symlink, a file where a directory belongs, a
@@ -82,9 +96,12 @@ impl StoreError {
         match self {
             e @ StoreError::Unavailable { .. } => e,
             e @ StoreError::Rejected(Reject::AlreadyInitialised | Reject::NotEmpty) => e,
-            StoreError::RetentionFull(_) => {
-                StoreError::unavailable(UnavailableKind::Io { errno: Some(errc::ENOSPC) }, root)
-            }
+            StoreError::RetentionFull(_) => StoreError::unavailable(
+                UnavailableKind::Io {
+                    errno: Some(errc::ENOSPC),
+                },
+                root,
+            ),
             StoreError::Corrupt { path, .. } => StoreError::layout(&path),
             StoreError::Missing { path } => StoreError::layout(&path),
             _ => StoreError::layout(root),

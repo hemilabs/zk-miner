@@ -36,9 +36,9 @@ pub mod windows_snapshots;
 #[cfg(windows)]
 #[cfg(windows)]
 pub mod windows_telemetry;
-pub mod worker;
 #[cfg(any(target_os = "linux", windows))]
 pub mod witness_exec;
+pub mod worker;
 
 #[cfg(feature = "risc0")]
 pub mod risc0;

@@ -16,18 +16,21 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    GetLastError, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED,
+    ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX,
+    CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-    PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_WAIT,
 };
-use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcessId, WaitForSingleObject, INFINITE};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcessId, WaitForSingleObject, INFINITE,
+};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use crate::runner::BrokerChannel;
@@ -49,7 +52,11 @@ pub struct PipeChannel {
 impl PipeChannel {
     /// Wraps a handle opened with `FILE_FLAG_OVERLAPPED` (both ends from [`pair`] are).
     pub fn from_handle(handle: OwnedHandle) -> Self {
-        Self { handle, read_timeout_ms: AtomicU64::new(NO_TIMEOUT), write_timeout_ms: AtomicU64::new(NO_TIMEOUT) }
+        Self {
+            handle,
+            read_timeout_ms: AtomicU64::new(NO_TIMEOUT),
+            write_timeout_ms: AtomicU64::new(NO_TIMEOUT),
+        }
     }
 
     /// The handle, for passing to a child process.
@@ -89,13 +96,26 @@ impl PipeChannel {
             // SAFETY: plain FFI.
             let err = unsafe { GetLastError() };
             if err == ERROR_BROKEN_PIPE {
-                return if write { Err(io::Error::from(io::ErrorKind::BrokenPipe)) } else { Ok(0) };
+                return if write {
+                    Err(io::Error::from(io::ErrorKind::BrokenPipe))
+                } else {
+                    Ok(0)
+                };
             }
             if err != ERROR_IO_PENDING {
                 return Err(io::Error::from_raw_os_error(err as i32));
             }
-            let timeout = if write { &self.write_timeout_ms } else { &self.read_timeout_ms }.load(Ordering::Relaxed);
-            let wait_ms = if timeout == NO_TIMEOUT { INFINITE } else { timeout.min((INFINITE - 1) as u64) as u32 };
+            let timeout = if write {
+                &self.write_timeout_ms
+            } else {
+                &self.read_timeout_ms
+            }
+            .load(Ordering::Relaxed);
+            let wait_ms = if timeout == NO_TIMEOUT {
+                INFINITE
+            } else {
+                timeout.min((INFINITE - 1) as u64) as u32
+            };
             // SAFETY: plain FFI on the event we own.
             let waited = unsafe { WaitForSingleObject(event, wait_ms) };
             let timed_out = waited == WAIT_TIMEOUT;
@@ -120,7 +140,11 @@ impl PipeChannel {
                     return Err(io::Error::from(io::ErrorKind::TimedOut));
                 }
                 if err == ERROR_BROKEN_PIPE {
-                    return if write { Err(io::Error::from(io::ErrorKind::BrokenPipe)) } else { Ok(0) };
+                    return if write {
+                        Err(io::Error::from(io::ErrorKind::BrokenPipe))
+                    } else {
+                        Ok(0)
+                    };
                 }
                 return Err(io::Error::from_raw_os_error(err as i32));
             }
@@ -154,12 +178,14 @@ impl Write for PipeChannel {
 
 impl BrokerChannel for PipeChannel {
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.read_timeout_ms.store(to_ms(timeout)?, Ordering::Relaxed);
+        self.read_timeout_ms
+            .store(to_ms(timeout)?, Ordering::Relaxed);
         Ok(())
     }
 
     fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.write_timeout_ms.store(to_ms(timeout)?, Ordering::Relaxed);
+        self.write_timeout_ms
+            .store(to_ms(timeout)?, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -187,7 +213,9 @@ pub fn pair() -> io::Result<(PipeChannel, PipeChannel)> {
     // standard library seeds `RandomState` from it).
     let nonce = {
         use std::hash::{BuildHasher, Hasher};
-        std::collections::hash_map::RandomState::new().build_hasher().finish()
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
     };
     let name: Vec<u16> = format!(r"\\.\pipe\zkminer-witness-{pid}-{n}-{nonce:016x}")
         .encode_utf16()
@@ -240,7 +268,10 @@ pub fn pair() -> io::Result<(PipeChannel, PipeChannel)> {
     if ok == 0 && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
         return Err(io::Error::last_os_error());
     }
-    Ok((PipeChannel::from_handle(server), PipeChannel::from_handle(client)))
+    Ok((
+        PipeChannel::from_handle(server),
+        PipeChannel::from_handle(client),
+    ))
 }
 
 #[cfg(test)]
@@ -274,11 +305,16 @@ mod tests {
     #[test]
     fn a_read_times_out_and_the_channel_still_works() {
         let (mut a, mut b) = pair().unwrap();
-        a.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
+        a.set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
         let started = Instant::now();
         let e = a.read(&mut [0u8; 4]).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut);
-        assert!(started.elapsed() >= Duration::from_millis(140), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() >= Duration::from_millis(140),
+            "{:?}",
+            started.elapsed()
+        );
         b.write_all(b"late").unwrap();
         let mut buf = [0u8; 4];
         a.read_exact(&mut buf).unwrap();

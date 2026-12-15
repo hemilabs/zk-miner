@@ -118,7 +118,10 @@ crate::guard::plain_data!(struct Receipt {
 });
 
 fn is_known_type(t: u8) -> bool {
-    matches!(t, TYPE_ACCESS_LIST | TYPE_DYNAMIC_FEE | TYPE_BLOB | TYPE_SET_CODE | TYPE_DEPOSIT)
+    matches!(
+        t,
+        TYPE_ACCESS_LIST | TYPE_DYNAMIC_FEE | TYPE_BLOB | TYPE_SET_CODE | TYPE_DEPOSIT
+    )
 }
 
 /// Splits an EIP-2718 encoding into its type (0 for legacy) and the RLP payload list.
@@ -155,7 +158,11 @@ impl Receipt {
         let deposit = tx_type == TYPE_DEPOSIT;
         let n = fields.len();
         if !(n == 4 || (deposit && (n == 5 || n == 6))) {
-            return Err(if n > 4 { ReceiptError::BadDepositFields } else { ReceiptError::Rlp(RlpError::WrongCount) });
+            return Err(if n > 4 {
+                ReceiptError::BadDepositFields
+            } else {
+                ReceiptError::Rlp(RlpError::WrongCount)
+            });
         }
         let outcome = match fields[0].bytes()? {
             [] => Outcome::Status(false),
@@ -163,7 +170,11 @@ impl Receipt {
             root if root.len() == 32 => Outcome::PostState(root.try_into().expect("32 bytes")),
             _ => return Err(ReceiptError::BadStatus),
         };
-        let logs = fields[3].to_vec()?.iter().map(decode_log).collect::<Result<_, _>>()?;
+        let logs = fields[3]
+            .to_vec()?
+            .iter()
+            .map(decode_log)
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             tx_type,
             outcome,
@@ -251,7 +262,11 @@ pub fn logs_bloom(logs: &[Log]) -> [u8; 256] {
 
 /// Verifies a receipts-trie proof for transaction `index` under `receipts_root`: the receipt, or
 /// `None` when the proof shows no transaction at that index.
-pub fn verify_receipt<N: AsRef<[u8]>>(receipts_root: &[u8; 32], index: u64, proof: &[N]) -> Result<Option<Receipt>, ReceiptError> {
+pub fn verify_receipt<N: AsRef<[u8]>>(
+    receipts_root: &[u8; 32],
+    index: u64,
+    proof: &[N],
+) -> Result<Option<Receipt>, ReceiptError> {
     match mpt::verify(receipts_root, &rlp::index_key(index), proof)? {
         Some(value) => Ok(Some(Receipt::decode(value)?)),
         None => Ok(None),
@@ -277,8 +292,16 @@ mod tests {
 
     fn sample(tx_type: u8) -> Receipt {
         let logs = vec![
-            Log { address: [1; 20], topics: vec![[2; 32], [3; 32]], data: vec![4; 40] },
-            Log { address: [5; 20], topics: vec![], data: vec![] },
+            Log {
+                address: [1; 20],
+                topics: vec![[2; 32], [3; 32]],
+                data: vec![4; 40],
+            },
+            Log {
+                address: [5; 20],
+                topics: vec![],
+                data: vec![],
+            },
         ];
         Receipt {
             tx_type,
@@ -293,7 +316,13 @@ mod tests {
 
     #[test]
     fn typed_receipts_match_alloy() {
-        for t in [TYPE_LEGACY, TYPE_ACCESS_LIST, TYPE_DYNAMIC_FEE, TYPE_BLOB, TYPE_SET_CODE] {
+        for t in [
+            TYPE_LEGACY,
+            TYPE_ACCESS_LIST,
+            TYPE_DYNAMIC_FEE,
+            TYPE_BLOB,
+            TYPE_SET_CODE,
+        ] {
             let r = sample(t);
             let ours = r.encode().unwrap();
             assert_eq!(Receipt::decode(&ours).unwrap(), r);
@@ -303,7 +332,10 @@ mod tests {
                 .iter()
                 .map(|l| ALog {
                     address: Address::from(l.address),
-                    data: LogData::new_unchecked(l.topics.iter().map(|t| B256::from(*t)).collect(), Bytes::from(l.data.clone())),
+                    data: LogData::new_unchecked(
+                        l.topics.iter().map(|t| B256::from(*t)).collect(),
+                        Bytes::from(l.data.clone()),
+                    ),
                 })
                 .collect();
             let inner = AReceipt {
@@ -311,7 +343,10 @@ mod tests {
                 cumulative_gas_used: r.cumulative_gas_used,
                 logs,
             };
-            let with_bloom = ReceiptWithBloom { receipt: inner, logs_bloom: r.logs_bloom.into() };
+            let with_bloom = ReceiptWithBloom {
+                receipt: inner,
+                logs_bloom: r.logs_bloom.into(),
+            };
             let env = match t {
                 TYPE_LEGACY => ReceiptEnvelope::Legacy(with_bloom),
                 TYPE_ACCESS_LIST => ReceiptEnvelope::Eip2930(with_bloom),
@@ -331,10 +366,16 @@ mod tests {
         assert_eq!(Receipt::decode(&enc).unwrap(), r);
         let mut pre_canyon = r.clone();
         pre_canyon.deposit_receipt_version = None;
-        assert_eq!(Receipt::decode(&pre_canyon.encode().unwrap()).unwrap(), pre_canyon);
+        assert_eq!(
+            Receipt::decode(&pre_canyon.encode().unwrap()).unwrap(),
+            pre_canyon
+        );
         let mut pre_regolith = pre_canyon.clone();
         pre_regolith.deposit_nonce = None;
-        assert_eq!(Receipt::decode(&pre_regolith.encode().unwrap()).unwrap(), pre_regolith);
+        assert_eq!(
+            Receipt::decode(&pre_regolith.encode().unwrap()).unwrap(),
+            pre_regolith
+        );
         let mut bad = r.clone();
         bad.deposit_nonce = None;
         assert_eq!(bad.encode(), Err(ReceiptError::BadDepositFields));
@@ -344,13 +385,19 @@ mod tests {
         // Deposit fields smuggled onto a dynamic-fee receipt's encoding.
         let mut forged = enc.clone();
         forged[0] = TYPE_DYNAMIC_FEE;
-        assert_eq!(Receipt::decode(&forged), Err(ReceiptError::BadDepositFields));
+        assert_eq!(
+            Receipt::decode(&forged),
+            Err(ReceiptError::BadDepositFields)
+        );
     }
 
     #[test]
     fn malformed_receipts_are_refused() {
         assert_eq!(Receipt::decode(&[]), Err(ReceiptError::Empty));
-        assert_eq!(Receipt::decode(&[0x05, 0xc0]), Err(ReceiptError::UnknownType(0x05)));
+        assert_eq!(
+            Receipt::decode(&[0x05, 0xc0]),
+            Err(ReceiptError::UnknownType(0x05))
+        );
         let mut r = sample(TYPE_DYNAMIC_FEE);
         r.logs[0].topics = vec![[0; 32]; 5];
         assert_eq!(r.encode(), Err(ReceiptError::TooManyTopics));
@@ -362,6 +409,9 @@ mod tests {
         // Trailing bytes after a typed receipt's list.
         let mut enc = sample(TYPE_DYNAMIC_FEE).encode().unwrap();
         enc.push(0);
-        assert_eq!(Receipt::decode(&enc), Err(ReceiptError::Rlp(RlpError::TrailingBytes)));
+        assert_eq!(
+            Receipt::decode(&enc),
+            Err(ReceiptError::Rlp(RlpError::TrailingBytes))
+        );
     }
 }

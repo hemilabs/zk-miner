@@ -80,7 +80,12 @@ pub(crate) struct Limiter {
 }
 
 impl ResourceLimiter for Limiter {
-    fn memory_growing(&mut self, _current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
+    fn memory_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
         let allow = desired <= self.memory_bytes && maximum.is_none_or(|max| desired <= max);
         if !allow {
             self.memory_denied = true;
@@ -93,7 +98,12 @@ impl ResourceLimiter for Limiter {
         Ok(())
     }
 
-    fn table_growing(&mut self, _current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
+    fn table_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
         Ok(desired as u64 <= MAX_TABLE_ELEMENTS && maximum.is_none_or(|max| desired <= max))
     }
 
@@ -153,7 +163,9 @@ fn memory(caller: &mut Caller<'_, HostState>) -> wasmtime::Result<Memory> {
 
 /// `[ptr, ptr + len)` if it lies inside a memory of `size` bytes.
 fn guest_range(ptr: u32, len: u32, size: usize) -> Result<Range<usize>, wasmtime::Error> {
-    let end = ptr.checked_add(len).ok_or_else(|| fault(Fault::OutOfBounds))?;
+    let end = ptr
+        .checked_add(len)
+        .ok_or_else(|| fault(Fault::OutOfBounds))?;
     if end as usize > size {
         return Err(fault(Fault::OutOfBounds));
     }
@@ -199,7 +211,8 @@ fn witness_write(caller: &mut Caller<'_, HostState>, ptr: u32, len: u32) -> wasm
     before_deadline(caller)?;
     let state = caller.data_mut();
     // Checked before guest memory is touched. Once over, every later write is refused too.
-    if state.witness_over_limit || u64::from(len) > state.max_witness_bytes - state.witness_written {
+    if state.witness_over_limit || u64::from(len) > state.max_witness_bytes - state.witness_written
+    {
         state.witness_over_limit = true;
         return Ok(abi::WITNESS_WRITE_OVER_LIMIT);
     }
@@ -208,10 +221,16 @@ fn witness_write(caller: &mut Caller<'_, HostState>, ptr: u32, len: u32) -> wasm
     charge(caller, u64::from(len) * FUEL_PER_BYTE)?;
     let (data, state) = mem.data_and_store_mut(&mut *caller);
     for chunk in data[range].chunks(abi::W_CHUNK_BYTES) {
-        state.witness.write_all(chunk).map_err(|e| fault(Fault::Internal(format!("W sink: {e}"))))?;
+        state
+            .witness
+            .write_all(chunk)
+            .map_err(|e| fault(Fault::Internal(format!("W sink: {e}"))))?;
     }
     state.witness_written += u64::from(len);
-    state.progress.witness_bytes.store(state.witness_written, Ordering::Relaxed);
+    state
+        .progress
+        .witness_bytes
+        .store(state.witness_written, Ordering::Relaxed);
     Ok(abi::WITNESS_WRITE_OK)
 }
 
@@ -247,13 +266,23 @@ impl DeadlineIo<'_> {
         Ok(left)
     }
 
-    fn retry<T>(&mut self, mut op: impl FnMut(&mut dyn BrokerChannel, Duration) -> io::Result<T>) -> io::Result<T> {
+    fn retry<T>(
+        &mut self,
+        mut op: impl FnMut(&mut dyn BrokerChannel, Duration) -> io::Result<T>,
+    ) -> io::Result<T> {
         loop {
             let left = self.remaining()?;
             match op(&mut *self.ch, left) {
                 // SO_RCVTIMEO/SO_SNDTIMEO can fire a little before our own clock says the deadline
                 // has passed; only `remaining` decides that.
-                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 r => return r,
             }
@@ -291,7 +320,12 @@ fn io_fault(e: io::Error) -> wasmtime::Error {
     }
 }
 
-fn fetch(caller: &mut Caller<'_, HostState>, cap: u32, req_ptr: u32, req_len: u32) -> wasmtime::Result<i64> {
+fn fetch(
+    caller: &mut Caller<'_, HostState>,
+    cap: u32,
+    req_ptr: u32,
+    req_len: u32,
+) -> wasmtime::Result<i64> {
     charge(caller, FUEL_PER_HOST_CALL)?;
     if req_len > caller.data().max_request_bytes {
         // Before guest memory is touched; the broker never sees it.
@@ -310,7 +344,10 @@ fn fetch(caller: &mut Caller<'_, HostState>, cap: u32, req_ptr: u32, req_len: u3
     }
     let frame = ipc::encode_fetch(cap, &data[range]);
     let max_result = ipc::fetch_result_frame_max(state.max_response_bytes);
-    let mut io = DeadlineIo { ch: &mut *state.broker, deadline: state.deadline };
+    let mut io = DeadlineIo {
+        ch: &mut *state.broker,
+        deadline: state.deadline,
+    };
     ipc::write_frame(&mut io, ipc::KIND_FETCH, &frame).map_err(io_fault)?;
     state.progress.fetches.fetch_add(1, Ordering::Relaxed);
     let (kind, mut payload) = match ipc::read_frame(&mut io, max_result) {
@@ -319,7 +356,9 @@ fn fetch(caller: &mut Caller<'_, HostState>, cap: u32, req_ptr: u32, req_len: u3
         Err(e) => return Err(fault(Fault::Internal(format!("broker frame: {e}")))),
     };
     if kind != ipc::KIND_FETCH_RESULT {
-        return Err(fault(Fault::Internal(format!("broker frame kind {kind:#x}"))));
+        return Err(fault(Fault::Internal(format!(
+            "broker frame kind {kind:#x}"
+        ))));
     }
     let status = match ipc::decode_fetch_result(&payload) {
         Ok((status, _)) => status,
@@ -327,7 +366,10 @@ fn fetch(caller: &mut Caller<'_, HostState>, cap: u32, req_ptr: u32, req_len: u3
     };
     payload.remove(0);
     let len = payload.len() as u32; // ≤ max_response_bytes, by the frame cap
-    state.progress.fetch_bytes.fetch_add(u64::from(len), Ordering::Relaxed);
+    state
+        .progress
+        .fetch_bytes
+        .fetch_add(u64::from(len), Ordering::Relaxed);
     match status {
         ipc::FetchStatus::Failed => state.progress.transient.store(true, Ordering::Relaxed),
         ipc::FetchStatus::Exhausted => state.fetch_exhausted = true,
@@ -340,32 +382,60 @@ fn fetch(caller: &mut Caller<'_, HostState>, cap: u32, req_ptr: u32, req_len: u3
 /// A linker with exactly the six ABI v1 functions.
 pub(crate) fn linker(engine: &wasmtime::Engine) -> wasmtime::Result<Linker<HostState>> {
     let mut l = Linker::new(engine);
-    l.func_wrap(abi::MODULE, abi::IMPORT_INPUT_LEN, |mut caller: Caller<'_, HostState>| -> wasmtime::Result<i32> {
-        charge(&mut caller, FUEL_PER_HOST_CALL)?;
-        Ok(caller.data().context.len() as i32)
-    })?;
+    l.func_wrap(
+        abi::MODULE,
+        abi::IMPORT_INPUT_LEN,
+        |mut caller: Caller<'_, HostState>| -> wasmtime::Result<i32> {
+            charge(&mut caller, FUEL_PER_HOST_CALL)?;
+            Ok(caller.data().context.len() as i32)
+        },
+    )?;
     l.func_wrap(
         abi::MODULE,
         abi::IMPORT_INPUT_READ,
         |mut caller: Caller<'_, HostState>, offset: i32, ptr: i32, len: i32| {
-            read_into_guest(&mut caller, |s| &s.context, offset as u32, ptr as u32, len as u32)
+            read_into_guest(
+                &mut caller,
+                |s| &s.context,
+                offset as u32,
+                ptr as u32,
+                len as u32,
+            )
         },
     )?;
-    l.func_wrap(abi::MODULE, abi::IMPORT_FETCH, |mut caller: Caller<'_, HostState>, cap: i32, ptr: i32, len: i32| {
-        fetch(&mut caller, cap as u32, ptr as u32, len as u32)
-    })?;
+    l.func_wrap(
+        abi::MODULE,
+        abi::IMPORT_FETCH,
+        |mut caller: Caller<'_, HostState>, cap: i32, ptr: i32, len: i32| {
+            fetch(&mut caller, cap as u32, ptr as u32, len as u32)
+        },
+    )?;
     l.func_wrap(
         abi::MODULE,
         abi::IMPORT_RESPONSE_READ,
         |mut caller: Caller<'_, HostState>, offset: i32, ptr: i32, len: i32| {
-            read_into_guest(&mut caller, |s| &s.response, offset as u32, ptr as u32, len as u32)
+            read_into_guest(
+                &mut caller,
+                |s| &s.response,
+                offset as u32,
+                ptr as u32,
+                len as u32,
+            )
         },
     )?;
-    l.func_wrap(abi::MODULE, abi::IMPORT_WITNESS_WRITE, |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| {
-        witness_write(&mut caller, ptr as u32, len as u32)
-    })?;
-    l.func_wrap(abi::MODULE, abi::IMPORT_LOG, |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| {
-        log(&mut caller, ptr as u32, len as u32)
-    })?;
+    l.func_wrap(
+        abi::MODULE,
+        abi::IMPORT_WITNESS_WRITE,
+        |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| {
+            witness_write(&mut caller, ptr as u32, len as u32)
+        },
+    )?;
+    l.func_wrap(
+        abi::MODULE,
+        abi::IMPORT_LOG,
+        |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| {
+            log(&mut caller, ptr as u32, len as u32)
+        },
+    )?;
     Ok(l)
 }

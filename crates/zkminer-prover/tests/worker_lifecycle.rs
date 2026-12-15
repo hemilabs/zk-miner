@@ -1362,7 +1362,11 @@ fn a_metal_job_proves_at_the_owner_tier_its_po2_fits() {
     pool.test_force_owner(Some(OwnerForce::Active));
     assert_eq!(prove_at(&pool, None), 1000);
     assert_eq!(pool.metal_tier_jobs(), (3, 1));
-    assert_eq!(pool.test_pid("mock:metal"), pid0, "no tier respawn unenforced");
+    assert_eq!(
+        pool.test_pid("mock:metal"),
+        pid0,
+        "no tier respawn unenforced"
+    );
     assert_eq!(pool.test_spawn_vram("mock:metal"), Some(8 * GIB));
     // A count recycle while the owner is active respawns at the figure the worker had.
     pool.test_set_recycle_after("mock:metal", 1);

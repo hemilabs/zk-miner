@@ -14,6 +14,9 @@ fn main() {
     };
     std::fs::write(out, TX_INCLUSION_ELF).unwrap_or_else(|e| panic!("writing {out}: {e}"));
     // The image id's bytes are its words, little-endian (risc0's `Digest`).
-    let bytes: Vec<u8> = TX_INCLUSION_ID.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let bytes: Vec<u8> = TX_INCLUSION_ID
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
     println!("0x{}", hex::encode(bytes));
 }

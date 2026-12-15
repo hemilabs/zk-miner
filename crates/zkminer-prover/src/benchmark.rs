@@ -4191,7 +4191,9 @@ fn write_saved_benchmark(path: &std::path::Path, saved: &SavedBenchmark) -> Resu
 mod zkop_score_tests {
     use super::*;
     use crate::dispatcher::SlotBenchmarkResult;
-    use zkminer_prover_protocol::{BenchmarkEntry, BENCH_CHACHA_MIX, BENCH_ZKOP_MIX, ZKOP_MIX_SP1_CYCLES};
+    use zkminer_prover_protocol::{
+        BenchmarkEntry, BENCH_CHACHA_MIX, BENCH_ZKOP_MIX, ZKOP_MIX_SP1_CYCLES,
+    };
 
     fn entry(name: &str, cycles: u64, secs: f64, weight: f64) -> BenchmarkEntry {
         BenchmarkEntry {
@@ -4264,8 +4266,10 @@ mod zkop_score_tests {
 
     #[test]
     fn the_scoring_program_stays_out_of_job_pricing() {
-        let devices =
-            build_gpu_device_benchmarks_from_workers(&[slot("sp1:cuda:0", 0, "sp1", 5.0)], &Default::default());
+        let devices = build_gpu_device_benchmarks_from_workers(
+            &[slot("sp1:cuda:0", 0, "sp1", 5.0)],
+            &Default::default(),
+        );
         let device = &devices[0];
         assert_eq!(device.throughput, 4_000_000.0);
         assert_eq!(device.stark_rate(), Some(4_000_000.0));

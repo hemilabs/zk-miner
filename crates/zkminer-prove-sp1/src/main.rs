@@ -29,7 +29,10 @@ fn elf_hash(elf: &[u8]) -> [u8; 32] {
 /// malformed input. Used instead of `bytes32_raw()`, which panics for digests that aren't exactly 31
 /// bytes big-endian. No hex-crate dependency.
 fn decode_hex32(s: &str) -> Option<[u8; 32]> {
-    let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let s = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
     if s.len() != 64 {
         return None;
     }
@@ -699,7 +702,9 @@ fn main() {
     #[cfg(windows)]
     if let Some(lib) = bundled_server::server_lib_dir() {
         let mut dirs = vec![lib];
-        dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        dirs.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
         if let Ok(path) = std::env::join_paths(dirs) {
             std::env::set_var("PATH", path);
         }
@@ -3225,7 +3230,10 @@ fn parse_progress_line(line: &str) -> Option<KindCounts> {
     for word in words {
         let (kind, ratio) = word.split_once('=')?;
         let (done, submitted) = ratio.split_once('/')?;
-        counts.insert(kind.to_string(), (done.parse().ok()?, submitted.parse().ok()?));
+        counts.insert(
+            kind.to_string(),
+            (done.parse().ok()?, submitted.parse().ok()?),
+        );
     }
     Some(counts)
 }
@@ -4044,7 +4052,10 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 // SP1 jobs on a measured count rather than the submitter-declared `expectedCycles`.
                 // Runs on the CPU executor (no gpu-server), built once per worker: by the host's
                 // `Warmup` before the first request (below), else here.
-                tracing::info!("Execute (sizing) request {request_id} ({} bytes ELF)", elf.len());
+                tracing::info!(
+                    "Execute (sizing) request {request_id} ({} bytes ELF)",
+                    elf.len()
+                );
                 // A worker that proves starts its server before it confines itself (which takes
                 // `connect` away); one that only measures keeps no socket at all.
                 let keep_server = !sp1_measure_only();
@@ -4115,7 +4126,8 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                             journal_len: journal.len() as u64,
                             peak_host_bytes,
                             // One no fulfil could carry is reported by its length alone.
-                            journal: (journal.len() <= EXECUTE_JOURNAL_MAX_BYTES).then_some(journal),
+                            journal: (journal.len() <= EXECUTE_JOURNAL_MAX_BYTES)
+                                .then_some(journal),
                             // Nothing the guest reads is host entropy: an SP1 guest's `sys_rand` is an
                             // in-guest PRNG with a fixed seed (sp1-zkvm `syscalls/sys.rs`, PRNG_SEED),
                             // and the executor answers every syscall from the stdin (HINT_LEN /
@@ -4427,7 +4439,11 @@ fn detect_gpu() -> (bool, Option<String>) {
 /// false-cap a real job. Override with `ZKMINER_SP1_EXECUTE_MAX_CYCLES` (0 = unlimited, which removes
 /// this protection — rely on the watchdog-timeout negative-cache instead).
 fn sp1_execute_cycle_limit() -> Option<u64> {
-    parse_sp1_execute_cycle_limit(std::env::var("ZKMINER_SP1_EXECUTE_MAX_CYCLES").ok().as_deref())
+    parse_sp1_execute_cycle_limit(
+        std::env::var("ZKMINER_SP1_EXECUTE_MAX_CYCLES")
+            .ok()
+            .as_deref(),
+    )
 }
 
 /// Pure parser behind [`sp1_execute_cycle_limit`], split out so the cap logic is testable without
@@ -4612,8 +4628,7 @@ fn with_peak_rss_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
     }
     impl Drop for SamplerGuard {
         fn drop(&mut self) {
-            self.stop
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
             }
@@ -4887,7 +4902,7 @@ fn run_proof(
     program_id: Option<[u8; 32]>,
     measured: Option<zkminer_prover_protocol::MeasuredRun>,
 ) -> Result<(Vec<u8>, Vec<u8>, f64, u64)> {
-    use sp1_sdk::blocking::{Elf, Prover, ProveRequest, SP1Stdin};
+    use sp1_sdk::blocking::{Elf, ProveRequest, Prover, SP1Stdin};
     use sp1_sdk::HashableKey;
 
     let mut stdin = SP1Stdin::new();
@@ -4972,7 +4987,9 @@ fn run_proof(
                 None => {
                     // The SDK returned a vkey string we can't parse to 32 bytes; refuse rather than
                     // prove an unverifiable binding (a legit program's vkey always parses).
-                    anyhow::bail!("could not parse SP1 vkey hash for programId binding — refusing to prove");
+                    anyhow::bail!(
+                        "could not parse SP1 vkey hash for programId binding — refusing to prove"
+                    );
                 }
             }
         }
@@ -7196,7 +7213,8 @@ mod pk_cache_tests {
         assert_eq!(super::decode_hex32(&full).unwrap(), [0xabu8; 32]);
         // Malformed inputs → None (never panic).
         assert!(super::decode_hex32("0x1234").is_none()); // too short
-        assert!(super::decode_hex32(&("0x".to_owned() + &"zz".repeat(32))).is_none()); // non-hex
+        assert!(super::decode_hex32(&("0x".to_owned() + &"zz".repeat(32))).is_none());
+        // non-hex
     }
 
     /// The programId bind takes the order the chain verifies in, and only that one: a reversed id
@@ -7261,26 +7279,43 @@ mod pk_cache_tests {
     #[test]
     fn sp1_execute_cap_parses_env_forms() {
         // Default when unset or garbage (fail safe: keep the cap).
-        assert_eq!(super::parse_sp1_execute_cycle_limit(None), Some(2_000_000_000));
-        assert_eq!(super::parse_sp1_execute_cycle_limit(Some("not-a-number")), Some(2_000_000_000));
+        assert_eq!(
+            super::parse_sp1_execute_cycle_limit(None),
+            Some(2_000_000_000)
+        );
+        assert_eq!(
+            super::parse_sp1_execute_cycle_limit(Some("not-a-number")),
+            Some(2_000_000_000)
+        );
         // Explicit 0 disables the cap.
         assert_eq!(super::parse_sp1_execute_cycle_limit(Some("0")), None);
         // A concrete override wins, whitespace tolerated.
-        assert_eq!(super::parse_sp1_execute_cycle_limit(Some(" 5000000 ")), Some(5_000_000));
+        assert_eq!(
+            super::parse_sp1_execute_cycle_limit(Some(" 5000000 ")),
+            Some(5_000_000)
+        );
     }
 
     #[test]
     fn sp1_cycle_cap_trip_recognized_across_wordings() {
         // The pinned build emits this bare string from the gas accumulator.
         assert!(super::is_sp1_cycle_cap_trip("cycle limit reached"));
-        assert!(super::is_sp1_cycle_cap_trip("Error: cycle limit reached, stopping execution"));
+        assert!(super::is_sp1_cycle_cap_trip(
+            "Error: cycle limit reached, stopping execution"
+        ));
         // The SDK variant wording and the type name, for robustness across builds/paths.
-        assert!(super::is_sp1_cycle_cap_trip("exceeded cycle limit of 2000000000"));
-        assert!(super::is_sp1_cycle_cap_trip("ExceededCycleLimit(2000000000)"));
+        assert!(super::is_sp1_cycle_cap_trip(
+            "exceeded cycle limit of 2000000000"
+        ));
+        assert!(super::is_sp1_cycle_cap_trip(
+            "ExceededCycleLimit(2000000000)"
+        ));
         // A genuinely transient error must NOT be mistaken for a cap trip (else a legit program
         // would be permanently negative-cached).
         assert!(!super::is_sp1_cycle_cap_trip("no idle worker available"));
-        assert!(!super::is_sp1_cycle_cap_trip("Failed to extract public value digest"));
+        assert!(!super::is_sp1_cycle_cap_trip(
+            "Failed to extract public value digest"
+        ));
         assert!(!super::is_sp1_cycle_cap_trip("broken pipe"));
     }
 
@@ -7320,7 +7355,10 @@ mod pk_cache_tests {
         // count. `.calculate_gas(false)` would make this return Err for every guest.
         let (cycles, _journal, _dur, _peak) = super::run_execute_sp1(cpu, elf, &input)
             .expect("executing a valid guest must succeed and yield a cycle count");
-        assert!(cycles > 0, "measured cycle count must be positive, got {cycles}");
+        assert!(
+            cycles > 0,
+            "measured cycle count must be positive, got {cycles}"
+        );
     }
 
     /// The measurement keeps the digest the guest committed, and a guest that commits its public
@@ -7605,7 +7643,7 @@ mod shm_reaper_tests {
         assert!(is_sp1_executor_runner_comm("sp1-native-runner-bin-abc123")); // untruncated form
         assert!(is_sp1_executor_runner_comm("sp1-core-execut")); // override binary, truncated
         assert!(is_sp1_executor_runner_comm("sp1-native-runn\n")); // trailing newline from /proc
-        // Not the runner:
+                                                                   // Not the runner:
         assert!(!is_sp1_executor_runner_comm("sp1-gpu-server"));
         assert!(!is_sp1_executor_runner_comm("zkminer-prove-s"));
         assert!(!is_sp1_executor_runner_comm(""));

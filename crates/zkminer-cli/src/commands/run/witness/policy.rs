@@ -37,7 +37,11 @@ pub(crate) const SERVING_OFF_SET_ASIDE: Duration = Duration::from_secs(60);
 /// Why no new witness work may start now, though nothing is wrong with any job: the miner drives
 /// held locks only, the operator paused claiming, or switched risc0 off. Routing sets a witness job
 /// aside for as long as serving is off then; a task already running re-checks before each step.
-pub(crate) fn claims_held_reason(held_locks_only: bool, paused: bool, risc0_off: bool) -> Option<&'static str> {
+pub(crate) fn claims_held_reason(
+    held_locks_only: bool,
+    paused: bool,
+    risc0_off: bool,
+) -> Option<&'static str> {
     if held_locks_only {
         Some("the miner drives held locks only")
     } else if paused {
@@ -90,7 +94,10 @@ pub(crate) struct VerdictPlan {
 /// Whether `reason` judges nothing of the job (a deferral, or a refusal that holds until this host
 /// changes): it takes no attempt and carries the count through unchanged.
 fn counts_nothing(reason: SkipReason) -> bool {
-    matches!(reason.verdict().retry, Retry::Deferred | Retry::OnHostChange)
+    matches!(
+        reason.verdict().retry,
+        Retry::Deferred | Retry::OnHostChange
+    )
 }
 
 /// The reason a count is kept under: a guest failure and a binding mismatch are one (both judge the
@@ -107,7 +114,10 @@ fn count_class(reason: SkipReason) -> SkipReason {
 fn simulation_failure(reason: SkipReason) -> bool {
     matches!(
         reason,
-        SkipReason::GuestFailed | SkipReason::BindingMismatch | SkipReason::BuilderTransient | SkipReason::BuilderSourceLagging
+        SkipReason::GuestFailed
+            | SkipReason::BindingMismatch
+            | SkipReason::BuilderTransient
+            | SkipReason::BuilderSourceLagging
     )
 }
 
@@ -137,7 +147,10 @@ pub(crate) struct Carry {
 /// (an endpoint's timeout then a stale node's guest failure is one failure of each, not two), and a
 /// verdict that counts nothing (a deferral, a host change) is recorded on top without changing what
 /// the count is of. Failed simulations add up whatever their reasons.
-pub(crate) fn carry(stored: Option<&zkminer_witness::verdict::VerdictRecord>, reason: SkipReason) -> Carry {
+pub(crate) fn carry(
+    stored: Option<&zkminer_witness::verdict::VerdictRecord>,
+    reason: SkipReason,
+) -> Carry {
     let backoff = u8::from(matches!(reason.verdict().retry, Retry::Backoff { .. }));
     let Some(s) = stored else {
         return Carry {
@@ -147,14 +160,27 @@ pub(crate) fn carry(stored: Option<&zkminer_witness::verdict::VerdictRecord>, re
             backoff_verdicts: backoff,
         };
     };
-    let count_of = s.count_of.or((!counts_nothing(s.reason)).then_some(s.reason));
+    let count_of = s
+        .count_of
+        .or((!counts_nothing(s.reason)).then_some(s.reason));
     if counts_nothing(reason) {
-        return Carry { prior: s.attempts, count_of, simulation_failures: s.simulation_failures, backoff_verdicts: s.backoff_verdicts };
+        return Carry {
+            prior: s.attempts,
+            count_of,
+            simulation_failures: s.simulation_failures,
+            backoff_verdicts: s.backoff_verdicts,
+        };
     }
     Carry {
-        prior: if count_of.map(count_class) == Some(count_class(reason)) { s.attempts } else { 0 },
+        prior: if count_of.map(count_class) == Some(count_class(reason)) {
+            s.attempts
+        } else {
+            0
+        },
         count_of: Some(reason),
-        simulation_failures: s.simulation_failures.saturating_add(u8::from(simulation_failure(reason))),
+        simulation_failures: s
+            .simulation_failures
+            .saturating_add(u8::from(simulation_failure(reason))),
         backoff_verdicts: s.backoff_verdicts.saturating_add(backoff),
     }
 }
@@ -166,7 +192,11 @@ pub(crate) fn plan_with(reason: SkipReason, carry: Carry, jitter: f64) -> Verdic
     if plan.final_verdict {
         return plan;
     }
-    let final_plan = VerdictPlan { attempts: plan.attempts, ttl_secs: VERDICT_FINAL_TTL_SECS, final_verdict: true };
+    let final_plan = VerdictPlan {
+        attempts: plan.attempts,
+        ttl_secs: VERDICT_FINAL_TTL_SECS,
+        final_verdict: true,
+    };
     if simulation_failure(reason) && carry.simulation_failures >= SIMULATION_FAILURE_LIMIT {
         return final_plan;
     }
@@ -176,7 +206,9 @@ pub(crate) fn plan_with(reason: SkipReason, carry: Carry, jitter: f64) -> Verdic
         }
         // The wait doubles with the job's backoff verdicts too, whatever their reasons.
         let shift = u32::from(carry.backoff_verdicts.saturating_sub(1)).min(16);
-        plan.ttl_secs = plan.ttl_secs.max((VERDICT_BACKOFF_BASE_SECS << shift).min(VERDICT_BACKOFF_MAX_SECS));
+        plan.ttl_secs = plan
+            .ttl_secs
+            .max((VERDICT_BACKOFF_BASE_SECS << shift).min(VERDICT_BACKOFF_MAX_SECS));
     }
     plan
 }
@@ -191,18 +223,34 @@ pub(crate) fn verdict_plan(reason: SkipReason, prior_attempts: u8, jitter: f64) 
     // refusal that holds until the host changes, looked at every hour for as long as the job is
     // open.
     if matches!(reason.verdict().retry, Retry::Deferred) {
-        return VerdictPlan { attempts: prior_attempts, ttl_secs: VERDICT_DEFERRED_TTL_SECS, final_verdict: false };
+        return VerdictPlan {
+            attempts: prior_attempts,
+            ttl_secs: VERDICT_DEFERRED_TTL_SECS,
+            final_verdict: false,
+        };
     }
     if matches!(reason.verdict().retry, Retry::OnHostChange) {
-        return VerdictPlan { attempts: prior_attempts, ttl_secs: VERDICT_HOST_CHANGE_TTL_SECS, final_verdict: false };
+        return VerdictPlan {
+            attempts: prior_attempts,
+            ttl_secs: VERDICT_HOST_CHANGE_TTL_SECS,
+            final_verdict: false,
+        };
     }
     let attempts = prior_attempts.saturating_add(1);
-    let final_plan = VerdictPlan { attempts, ttl_secs: VERDICT_FINAL_TTL_SECS, final_verdict: true };
+    let final_plan = VerdictPlan {
+        attempts,
+        ttl_secs: VERDICT_FINAL_TTL_SECS,
+        final_verdict: true,
+    };
     match reason.verdict().retry {
         Retry::Never => final_plan,
         Retry::OnceJittered if attempts >= 2 => final_plan,
         Retry::OnceJittered => {
-            let j = if jitter.is_finite() { jitter.clamp(0.0, 1.0) } else { 0.0 };
+            let j = if jitter.is_finite() {
+                jitter.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             VerdictPlan {
                 attempts,
                 ttl_secs: VERDICT_RETRY_MIN_SECS + (j * VERDICT_JITTER_SECS as f64) as u64,
@@ -273,12 +321,19 @@ pub(crate) fn elf_image_id_outcome(
 ) -> Result<(), (SkipReason, String)> {
     match derived {
         Some(id) if id == program_id => Ok(()),
-        Some(id) => Err((SkipReason::ElfImageIdMismatch, format!("the ELF's image id is {id}"))),
+        Some(id) => Err((
+            SkipReason::ElfImageIdMismatch,
+            format!("the ELF's image id is {id}"),
+        )),
         None if derivation_unavailable => Err((
             SkipReason::HostBusy,
-            "the ELF's image id could not be derived now (no risc0 measure worker came free)".into(),
+            "the ELF's image id could not be derived now (no risc0 measure worker came free)"
+                .into(),
         )),
-        None => Err((SkipReason::ElfImageIdMismatch, "the ELF is not one risc0 derives an image id for".into())),
+        None => Err((
+            SkipReason::ElfImageIdMismatch,
+            "the ELF is not one risc0 derives an image id for".into(),
+        )),
     }
 }
 
@@ -360,7 +415,8 @@ pub(crate) fn reservation_wei(r: &ReservationInputs) -> u128 {
     let gas_hemi_wei = gas * nn(r.hemi_per_eth) * 1.25;
     let prove = nn(r.prove_secs) * nn(r.cpu_second_hemi) * WEI_PER_HEMI;
     let simulation = nn(r.k)
-        * (nn(r.simulation_secs) * nn(r.cpu_second_hemi) + nn(r.retained_gib_hours) * nn(r.gib_hour_retained_hemi))
+        * (nn(r.simulation_secs) * nn(r.cpu_second_hemi)
+            + nn(r.retained_gib_hours) * nn(r.gib_hour_retained_hemi))
         * WEI_PER_HEMI;
     let total = gas_hemi_wei + prove + simulation;
     if total >= u128::MAX as f64 {
@@ -417,12 +473,28 @@ impl ProvePlan {
     /// The plan over cards given as `(cycles/s, fixed seconds)`; `None` without any.
     pub(crate) fn over(cards: impl IntoIterator<Item = (f64, u64)>, margin: f64) -> Option<Self> {
         let mut plan: Option<ProvePlan> = None;
-        let margin = if margin.is_finite() && margin >= 1.0 { margin } else { 1.0 };
+        let margin = if margin.is_finite() && margin >= 1.0 {
+            margin
+        } else {
+            1.0
+        };
         for (cps, fixed) in cards {
-            let cps = if cps.is_finite() && cps >= 1.0 { cps } else { 1.0 };
+            let cps = if cps.is_finite() && cps >= 1.0 {
+                cps
+            } else {
+                1.0
+            };
             plan = Some(match plan {
-                None => ProvePlan { cps, fixed_secs: fixed, margin },
-                Some(p) => ProvePlan { cps: p.cps.min(cps), fixed_secs: p.fixed_secs.max(fixed), margin },
+                None => ProvePlan {
+                    cps,
+                    fixed_secs: fixed,
+                    margin,
+                },
+                Some(p) => ProvePlan {
+                    cps: p.cps.min(cps),
+                    fixed_secs: p.fixed_secs.max(fixed),
+                    margin,
+                },
             });
         }
         plan
@@ -443,7 +515,11 @@ pub(crate) struct CardPlan {
 impl CardPlan {
     /// The plan for a proof on this card alone.
     pub(crate) fn plan(&self, margin: f64) -> ProvePlan {
-        let margin = if margin.is_finite() && margin >= 1.0 { margin } else { 1.0 };
+        let margin = if margin.is_finite() && margin >= 1.0 {
+            margin
+        } else {
+            1.0
+        };
         ProvePlan::over([(self.cps, self.fixed_secs)], margin).unwrap_or(ProvePlan {
             cps: 1.0,
             fixed_secs: self.fixed_secs,
@@ -483,9 +559,17 @@ pub(crate) fn eligible_cards(
 /// allowance (three times the measured execute, as `execute_allowance_secs` grants inline jobs: the
 /// prove executes again and replays segments).
 pub(crate) fn estimate_prove_secs(cycles: u64, plan: &ProvePlan, execute_secs: u64) -> u64 {
-    let cps = if plan.cps.is_finite() && plan.cps >= 1.0 { plan.cps } else { 1.0 };
+    let cps = if plan.cps.is_finite() && plan.cps >= 1.0 {
+        plan.cps
+    } else {
+        1.0
+    };
     let proving = ((cycles as f64 / cps + plan.fixed_secs as f64) * plan_margin(plan)).ceil();
-    let proving = if proving >= u64::MAX as f64 { u64::MAX } else { proving as u64 };
+    let proving = if proving >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        proving as u64
+    };
     proving.saturating_add(execute_secs.saturating_mul(3))
 }
 
@@ -508,7 +592,12 @@ pub(crate) fn watchdog_admits(prove_secs: u64, proving_timeout_secs: u64) -> boo
 /// Whether a lock taken now leaves the margin before `D` (§5.2 step 7): the proof (with the safety
 /// margin, [`estimate_prove_secs`]), the lock's mining, one minimum attempt's slack and the fulfil
 /// margin all fit in the job's `fulfillmentTimeout` window.
-pub(crate) fn deadline_fits(window_secs: u64, prove_secs: u64, fulfil_margin_secs: u64, min_attempt_secs: u64) -> bool {
+pub(crate) fn deadline_fits(
+    window_secs: u64,
+    prove_secs: u64,
+    fulfil_margin_secs: u64,
+    min_attempt_secs: u64,
+) -> bool {
     // An overflowing need never fits.
     prove_secs
         .checked_add(fulfil_margin_secs)
@@ -530,15 +619,28 @@ pub(crate) fn host_max_guest_cycles(plan: &ProvePlan, proving_timeout_secs: u64)
 /// [`host_max_guest_cycles`] over the cards that may prove a witness job: the most any one of them can
 /// prove inside the watchdog, since a job is proven on a card it fits ([`eligible_cards`]), not on the
 /// slowest. Zero without a card.
-pub(crate) fn host_max_guest_cycles_over(cards: &[CardPlan], margin: f64, proving_timeout_secs: u64) -> u64 {
-    cards.iter().map(|c| host_max_guest_cycles_at(&c.plan(margin), proving_timeout_secs)).max().unwrap_or(0)
+pub(crate) fn host_max_guest_cycles_over(
+    cards: &[CardPlan],
+    margin: f64,
+    proving_timeout_secs: u64,
+) -> u64 {
+    cards
+        .iter()
+        .map(|c| host_max_guest_cycles_at(&c.plan(margin), proving_timeout_secs))
+        .max()
+        .unwrap_or(0)
 }
 
 fn host_max_guest_cycles_at(plan: &ProvePlan, proving_timeout_secs: u64) -> u64 {
     const MAX: u64 = 1 << 34; // `zkminer_witness_host::pipeline::MAX_HOST_GUEST_CYCLES` (the host crate is not built on macOS)
-    let cps = if plan.cps.is_finite() && plan.cps > 0.0 { plan.cps } else { 0.0 };
+    let cps = if plan.cps.is_finite() && plan.cps > 0.0 {
+        plan.cps
+    } else {
+        0.0
+    };
     // The watchdog admits an estimate strictly below it: (cycles / cps + fixed) x margin <= T - 1.
-    let room = proving_timeout_secs.saturating_sub(1) as f64 / plan_margin(plan) - plan.fixed_secs as f64;
+    let room =
+        proving_timeout_secs.saturating_sub(1) as f64 / plan_margin(plan) - plan.fixed_secs as f64;
     let cycles = (room.max(0.0) * cps).min(cps * 3600.0);
     if cycles >= MAX as f64 {
         MAX
@@ -550,7 +652,8 @@ fn host_max_guest_cycles_at(plan: &ProvePlan, proving_timeout_secs: u64) -> u64 
 /// `ZKMINER_RISC0_MAX_SESSION_CYCLES` as the risc0 prove worker reads it (it inherits the miner's
 /// environment): `None` when unset, unparsable or zero.
 pub(crate) fn parse_session_cap(v: Option<&str>) -> Option<u64> {
-    v.and_then(|s| s.trim().parse::<u64>().ok()).filter(|&n| n > 0)
+    v.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
 }
 
 /// Whether a proof of `cycles` (sized: segments padded to their power of two, at least what the
@@ -577,7 +680,10 @@ pub(crate) const SEGMENT_FLOOR_BYTES: u64 = 1 << 30;
 /// Whether one more proof's segments (`needed`) fit the segment filesystem's `free` bytes beside
 /// the `reserved` bytes of witness proofs already planned or running, keeping the floor.
 pub(crate) fn segments_fit(needed: u64, reserved: u64, free: u64) -> bool {
-    needed.saturating_add(reserved).saturating_add(SEGMENT_FLOOR_BYTES) <= free
+    needed
+        .saturating_add(reserved)
+        .saturating_add(SEGMENT_FLOOR_BYTES)
+        <= free
 }
 
 /// The segment bytes a proof of a bundle may write: the largest over its executed po2s (one proof
@@ -590,7 +696,9 @@ pub(crate) fn segment_need(per_po2_segment_bytes: impl IntoIterator<Item = u64>)
 /// and of this one, at `max_fee` per gas: the inline gate's funding check (`FUNDS-SHORT`), so a
 /// witness lock is never taken on a key whose fulfils the node would refuse.
 pub(crate) fn funds_cover(balance: U256, fulfil_gas: u64, max_fee: u128, held: usize) -> bool {
-    let fulfils = u128::from(fulfil_gas).saturating_mul(max_fee).saturating_mul(held as u128 + 1);
+    let fulfils = u128::from(fulfil_gas)
+        .saturating_mul(max_fee)
+        .saturating_mul(held as u128 + 1);
     let need = fulfils.saturating_add(u128::from(CLAIM_GAS).saturating_mul(max_fee));
     balance >= U256::from(need)
 }
@@ -606,7 +714,11 @@ pub(crate) fn fulfils_besides(held: impl IntoIterator<Item = B256>, jid: B256) -
 /// the witness locks held here leave room under the concurrency cap. Without it a lock may still be
 /// taken queued behind a busy card, when its window covers that wait (`take_card`): its proof goes
 /// first in the card line, so inline work queued after it does not add to the wait.
-pub(crate) fn card_room(inline_needing: usize, witness_locks: usize, max_concurrent: usize) -> bool {
+pub(crate) fn card_room(
+    inline_needing: usize,
+    witness_locks: usize,
+    max_concurrent: usize,
+) -> bool {
     inline_needing.saturating_add(witness_locks) < max_concurrent.max(1)
 }
 
@@ -620,7 +732,11 @@ pub(crate) fn witness_prove_sizes(cards: &[(String, u8)], executed: &[u32]) -> H
     cards
         .iter()
         .filter_map(|(slot, card_po2)| {
-            let p = executed.iter().copied().filter(|p| *p <= u32::from(*card_po2)).max()?;
+            let p = executed
+                .iter()
+                .copied()
+                .filter(|p| *p <= u32::from(*card_po2))
+                .max()?;
             Some((slot.clone(), u8::try_from(p).ok()?))
         })
         .collect()
@@ -641,7 +757,12 @@ const BLAME_CAP: usize = 4096;
 
 impl Blame {
     /// Records a final verdict; returns the caller's simulation-failure count if it was blamed.
-    pub(crate) fn note_verdict(&mut self, caller: Address, reason: SkipReason, plan: &VerdictPlan) -> Option<u32> {
+    pub(crate) fn note_verdict(
+        &mut self,
+        caller: Address,
+        reason: SkipReason,
+        plan: &VerdictPlan,
+    ) -> Option<u32> {
         if !(plan.final_verdict && reason.verdict().blames_caller) {
             return None;
         }
@@ -652,7 +773,6 @@ impl Blame {
         *n = n.saturating_add(1);
         Some(*n)
     }
-
 }
 
 // ── post-lock failures (§16) ──────────────────────────────────────────────────
@@ -671,21 +791,43 @@ pub(crate) const POST_LOCK_TALLY_TTL_SECS: u64 = 7 * 24 * 3600;
 /// The store key a caller's post-lock tally is kept under (a verdict record whose `attempts` is the
 /// count): domain-separated, so never a job id, and fixed-size (no attacker string is stored).
 pub(crate) fn caller_tally_key(caller: Address) -> B256 {
-    keccak256([b"zkminer/witness/post-lock/caller/v1".as_slice(), caller.as_slice()].concat())
+    keccak256(
+        [
+            b"zkminer/witness/post-lock/caller/v1".as_slice(),
+            caller.as_slice(),
+        ]
+        .concat(),
+    )
 }
 
 /// The store key of one device's tally for one failure class. `device` is this host's own name for
 /// the card (its PCI bus id, or the slot), never anything a job supplies.
 pub(crate) fn device_tally_key(device: &str, class: PostLockFailureClass) -> B256 {
-    keccak256([b"zkminer/witness/post-lock/device/v1".as_slice(), device.as_bytes(), &[class as u8]].concat())
+    keccak256(
+        [
+            b"zkminer/witness/post-lock/device/v1".as_slice(),
+            device.as_bytes(),
+            &[class as u8],
+        ]
+        .concat(),
+    )
 }
 
 /// The store key recording that `caller` had a post-lock failure of `class` on `device`: the device
 /// tally counts a caller once ([`device_tally_after`]).
-pub(crate) fn device_caller_tally_key(device: &str, class: PostLockFailureClass, caller: Address) -> B256 {
+pub(crate) fn device_caller_tally_key(
+    device: &str,
+    class: PostLockFailureClass,
+    caller: Address,
+) -> B256 {
     keccak256(
-        [b"zkminer/witness/post-lock/device-caller/v1".as_slice(), caller.as_slice(), &[class as u8], device.as_bytes()]
-            .concat(),
+        [
+            b"zkminer/witness/post-lock/device-caller/v1".as_slice(),
+            caller.as_slice(),
+            &[class as u8],
+            device.as_bytes(),
+        ]
+        .concat(),
     )
 }
 
@@ -708,7 +850,11 @@ pub(crate) fn held_lock_prove_sizes(
     quarantined: &std::collections::HashSet<String>,
     executed: &[u32],
 ) -> HashMap<String, u8> {
-    let healthy: Vec<(String, u8)> = cards.iter().filter(|(s, _)| !quarantined.contains(s)).cloned().collect();
+    let healthy: Vec<(String, u8)> = cards
+        .iter()
+        .filter(|(s, _)| !quarantined.contains(s))
+        .cloned()
+        .collect();
     let sizes = witness_prove_sizes(&healthy, executed);
     if sizes.is_empty() {
         witness_prove_sizes(cards, executed)
@@ -776,7 +922,12 @@ pub(crate) struct PinFacts {
 ///   head can be after the pin's block yet before the claim mined, however late the chain is now.
 ///
 /// A read showing the job Locked by us is never evidence that a lock of ours is gone.
-pub(crate) fn pin_lock_gone(pin: &PinFacts, read: &PinRead, us: Address, claim_intent_max_age: u64) -> bool {
+pub(crate) fn pin_lock_gone(
+    pin: &PinFacts,
+    read: &PinRead,
+    us: Address,
+    claim_intent_max_age: u64,
+) -> bool {
     const LOCKED: u8 = 1;
     if read.prover == us && read.status == LOCKED {
         return false;
@@ -789,7 +940,9 @@ pub(crate) fn pin_lock_gone(pin: &PinFacts, read: &PinRead, us: Address, claim_i
     }
     pin.pinned_at_unix != 0
         && read.at_block >= pin.pinned_at_block
-        && read.at_timestamp.is_some_and(|t| t >= pin.pinned_at_unix.saturating_add(claim_intent_max_age))
+        && read
+            .at_timestamp
+            .is_some_and(|t| t >= pin.pinned_at_unix.saturating_add(claim_intent_max_age))
 }
 
 /// Whether [`pin_lock_gone`] needs the read block's timestamp to decide: only the never-confirmed
@@ -806,7 +959,11 @@ pub(crate) fn pin_read_needs_time(pin: &PinFacts, read: &PinRead, us: Address) -
 /// The journal-divergence decision (§15.3): a re-executed journal is acceptable for one re-dispatch
 /// when the guest halted with 0, the whole journal came back, and it is within the journal cap; the
 /// binding, DA and gas checks follow (they need the chain).
-pub(crate) fn divergence_reusable(exit_halted_zero: bool, journal_len: usize, journal_len_reported: u32) -> bool {
+pub(crate) fn divergence_reusable(
+    exit_halted_zero: bool,
+    journal_len: usize,
+    journal_len_reported: u32,
+) -> bool {
     exit_halted_zero
         && journal_len as u64 == u64::from(journal_len_reported)
         && journal_len <= zkminer_chain::jobs::MAX_JOURNAL_BYTES
@@ -828,7 +985,9 @@ mod tests {
     use zkminer_witness::verdict::SkipReason::*;
 
     /// Runs `reasons` through `carry`/`plan_with` as the runtime records them; the last plan.
-    fn run(reasons: &[SkipReason]) -> (VerdictPlan, Option<zkminer_witness::verdict::VerdictRecord>) {
+    fn run(
+        reasons: &[SkipReason],
+    ) -> (VerdictPlan, Option<zkminer_witness::verdict::VerdictRecord>) {
         let mut last: Option<zkminer_witness::verdict::VerdictRecord> = None;
         let mut plan = None;
         for &r in reasons {
@@ -861,13 +1020,34 @@ mod tests {
         assert!(!run(&[OperatorEndpoint, GuestFailed]).0.final_verdict);
         // A guest failure and a binding mismatch are one class: the second is final (and blamed).
         assert!(run(&[GuestFailed, BindingMismatch]).0.final_verdict);
-        assert!(run(&[BindingMismatch, NotAdmitted, GuestFailed]).0.final_verdict);
+        assert!(
+            run(&[BindingMismatch, NotAdmitted, GuestFailed])
+                .0
+                .final_verdict
+        );
         // An endpoint-side builder failure then a stale node's guest failure: one of each.
         assert!(!run(&[BuilderTransient, GuestFailed]).0.final_verdict);
         // A deferral or host change in between keeps what the count is of.
-        assert!(!run(&[OperatorEndpoint, HostBusy, GuestFailed]).0.final_verdict);
-        assert!(!run(&[HostInternal, NotAdmitted, LimitsAboveHostMaxima, GuestFailed]).0.final_verdict);
-        assert!(run(&[GuestFailed, NotAdmitted, HostBusy, GuestFailed]).0.final_verdict);
+        assert!(
+            !run(&[OperatorEndpoint, HostBusy, GuestFailed])
+                .0
+                .final_verdict
+        );
+        assert!(
+            !run(&[
+                HostInternal,
+                NotAdmitted,
+                LimitsAboveHostMaxima,
+                GuestFailed
+            ])
+            .0
+            .final_verdict
+        );
+        assert!(
+            run(&[GuestFailed, NotAdmitted, HostBusy, GuestFailed])
+                .0
+                .final_verdict
+        );
         // Ten hourly host-change verdicts, then one backoff refusal: not final, and no count.
         let ten = [LimitsAboveHostMaxima; 10];
         assert_eq!(run(&ten).0.attempts, 0);
@@ -875,11 +1055,23 @@ mod tests {
         seq.push(ProveResources);
         assert!(!run(&seq).0.final_verdict);
         // A backoff's count goes on through deferrals.
-        let (p, _) = run(&[ProveResources, NotAdmitted, ProveResources, HostBusy, ProveResources]);
+        let (p, _) = run(&[
+            ProveResources,
+            NotAdmitted,
+            ProveResources,
+            HostBusy,
+            ProveResources,
+        ]);
         assert_eq!(p.attempts, 3);
         // A builder alternating two failures is final at the limit of failed simulations.
         let alt: Vec<SkipReason> = (0..SIMULATION_FAILURE_LIMIT as usize)
-            .map(|i| if i % 2 == 0 { BuilderSourceLagging } else { GuestFailed })
+            .map(|i| {
+                if i % 2 == 0 {
+                    BuilderSourceLagging
+                } else {
+                    GuestFailed
+                }
+            })
             .collect();
         assert!(!run(&alt[..alt.len() - 1]).0.final_verdict);
         assert!(run(&alt).0.final_verdict);
@@ -888,7 +1080,13 @@ mod tests {
         assert!(!run(&lagging).0.final_verdict);
         // Two backoff reasons taking turns: the wait grows with both, and they end.
         let turns: Vec<SkipReason> = (0..BACKOFF_VERDICT_LIMIT as usize)
-            .map(|i| if i % 2 == 0 { HostInternal } else { RetentionFull })
+            .map(|i| {
+                if i % 2 == 0 {
+                    HostInternal
+                } else {
+                    RetentionFull
+                }
+            })
             .collect();
         let (p, _) = run(&turns[..6]);
         assert!(p.ttl_secs > VERDICT_BACKOFF_BASE_SECS * 4, "{}", p.ttl_secs);
@@ -907,7 +1105,10 @@ mod tests {
             backoff_verdicts: 0,
         };
         assert_eq!(carry(Some(&old), GuestFailed).prior, 1);
-        let old = zkminer_witness::verdict::VerdictRecord { reason: HostBusy, ..old };
+        let old = zkminer_witness::verdict::VerdictRecord {
+            reason: HostBusy,
+            ..old
+        };
         assert_eq!(carry(Some(&old), GuestFailed).prior, 0);
     }
 
@@ -932,31 +1133,62 @@ mod tests {
     fn verdict_lifetimes_follow_the_retry_class() {
         // Permanent for the job: final at once, for the long TTL.
         let p = verdict_plan(BuilderTrap, 0, 0.5);
-        assert_eq!(p, VerdictPlan { attempts: 1, ttl_secs: VERDICT_FINAL_TTL_SECS, final_verdict: true });
+        assert_eq!(
+            p,
+            VerdictPlan {
+                attempts: 1,
+                ttl_secs: VERDICT_FINAL_TTL_SECS,
+                final_verdict: true
+            }
+        );
         // One jittered retry, then final.
         let first = verdict_plan(BindingMismatch, 0, 0.5);
         assert!(!first.final_verdict);
-        assert_eq!(first.ttl_secs, VERDICT_RETRY_MIN_SECS + VERDICT_JITTER_SECS / 2);
+        assert_eq!(
+            first.ttl_secs,
+            VERDICT_RETRY_MIN_SECS + VERDICT_JITTER_SECS / 2
+        );
         assert!(verdict_plan(BindingMismatch, 0, 0.0).ttl_secs >= VERDICT_RETRY_MIN_SECS);
-        assert!(verdict_plan(BindingMismatch, 0, 7.0).ttl_secs <= VERDICT_RETRY_MIN_SECS + VERDICT_JITTER_SECS);
+        assert!(
+            verdict_plan(BindingMismatch, 0, 7.0).ttl_secs
+                <= VERDICT_RETRY_MIN_SECS + VERDICT_JITTER_SECS
+        );
         assert!(verdict_plan(BindingMismatch, 0, f64::NAN).ttl_secs >= VERDICT_RETRY_MIN_SECS);
         assert!(verdict_plan(BindingMismatch, 1, 0.5).final_verdict);
         // Back-off doubles, capped, then final at its attempt limit (NotClaimable: 8).
-        let waits: Vec<u64> = (0..7).map(|n| verdict_plan(SkipReason::NotClaimable, n, 0.0).ttl_secs).collect();
+        let waits: Vec<u64> = (0..7)
+            .map(|n| verdict_plan(SkipReason::NotClaimable, n, 0.0).ttl_secs)
+            .collect();
         assert_eq!(waits, vec![30, 60, 120, 240, 480, 960, 1920]);
         assert!(verdict_plan(SkipReason::NotClaimable, 7, 0.0).final_verdict);
-        assert_eq!(verdict_plan(HostInternal, 200, 0.0).ttl_secs, VERDICT_FINAL_TTL_SECS);
+        assert_eq!(
+            verdict_plan(HostInternal, 200, 0.0).ttl_secs,
+            VERDICT_FINAL_TTL_SECS
+        );
         // ArtifactUnavailable: three tries.
         assert!(!verdict_plan(ArtifactUnavailable, 1, 0.0).final_verdict);
         assert!(verdict_plan(ArtifactUnavailable, 2, 0.0).final_verdict);
         // Host support and deferrals are never final.
         let h = verdict_plan(UnsupportedSubmission, 9, 0.0);
-        assert_eq!((h.ttl_secs, h.final_verdict), (VERDICT_HOST_CHANGE_TTL_SECS, false));
+        assert_eq!(
+            (h.ttl_secs, h.final_verdict),
+            (VERDICT_HOST_CHANGE_TTL_SECS, false)
+        );
         let d = verdict_plan(NotAdmitted, 0, 0.0);
-        assert_eq!((d.ttl_secs, d.final_verdict), (VERDICT_DEFERRED_TTL_SECS, false));
+        assert_eq!(
+            (d.ttl_secs, d.final_verdict),
+            (VERDICT_DEFERRED_TTL_SECS, false)
+        );
         // A deferral takes no attempt from the backoff reasons' count.
         assert_eq!(verdict_plan(NotAdmitted, 5, 0.0).attempts, 5);
-        assert!(!verdict_plan(ProveResources, verdict_plan(NotAdmitted, 6, 0.0).attempts, 0.0).final_verdict);
+        assert!(
+            !verdict_plan(
+                ProveResources,
+                verdict_plan(NotAdmitted, 6, 0.0).attempts,
+                0.0
+            )
+            .final_verdict
+        );
         // Attempts saturate.
         assert_eq!(verdict_plan(HostInternal, u8::MAX, 0.0).attempts, u8::MAX);
     }
@@ -967,11 +1199,20 @@ mod tests {
         let cutoff = verdict_drop_cutoff(now);
         // `expire_verdicts(cutoff)` drops `expires_at <= cutoff`.
         let expired_a_minute_ago = now - 60;
-        assert!(expired_a_minute_ago > cutoff, "kept: the job's next skip builds on its count");
+        assert!(
+            expired_a_minute_ago > cutoff,
+            "kept: the job's next skip builds on its count"
+        );
         let first = verdict_plan(BindingMismatch, 0, 0.5);
         let second = verdict_plan(BindingMismatch, first.attempts, 0.5);
-        assert!(second.final_verdict, "the retry's failure is final because the count survived");
-        assert!(now - VERDICT_FINAL_TTL_SECS - 1 <= cutoff, "dropped once expired for a final lifetime");
+        assert!(
+            second.final_verdict,
+            "the retry's failure is final because the count survived"
+        );
+        assert!(
+            now - VERDICT_FINAL_TTL_SECS - 1 <= cutoff,
+            "dropped once expired for a final lifetime"
+        );
         assert_eq!(verdict_drop_cutoff(5), 0);
     }
 
@@ -980,13 +1221,24 @@ mod tests {
         let mut b = Blame::default();
         let c = Address::repeat_byte(9);
         let first = verdict_plan(BindingMismatch, 0, 0.0);
-        assert_eq!(b.note_verdict(c, BindingMismatch, &first), None, "a retry is not final");
+        assert_eq!(
+            b.note_verdict(c, BindingMismatch, &first),
+            None,
+            "a retry is not final"
+        );
         let last = verdict_plan(BindingMismatch, 1, 0.0);
         assert_eq!(b.note_verdict(c, BindingMismatch, &last), Some(1));
         let host = verdict_plan(HostInternal, 7, 0.0);
         assert!(host.final_verdict);
-        assert_eq!(b.note_verdict(c, HostInternal, &host), None, "this host's failures are never the caller's");
-        assert_eq!(b.note_verdict(c, BuilderTrap, &verdict_plan(BuilderTrap, 0, 0.0)), Some(2));
+        assert_eq!(
+            b.note_verdict(c, HostInternal, &host),
+            None,
+            "this host's failures are never the caller's"
+        );
+        assert_eq!(
+            b.note_verdict(c, BuilderTrap, &verdict_plan(BuilderTrap, 0, 0.0)),
+            Some(2)
+        );
         // A post-lock failure is final for its job and never the caller's simulation record.
         let post = verdict_plan(PostLockFailure, 0, 0.0);
         assert!(post.final_verdict);
@@ -1000,18 +1252,33 @@ mod tests {
     fn a_busy_measure_pool_never_makes_a_final_verdict() {
         let p = B256::repeat_byte(7);
         assert_eq!(elf_image_id_outcome(Some(p), p, false), Ok(()));
-        assert_eq!(elf_image_id_outcome(Some(B256::ZERO), p, false).unwrap_err().0, ElfImageIdMismatch);
-        assert_eq!(elf_image_id_outcome(None, p, false).unwrap_err().0, ElfImageIdMismatch, "risc0 refused the bytes");
+        assert_eq!(
+            elf_image_id_outcome(Some(B256::ZERO), p, false)
+                .unwrap_err()
+                .0,
+            ElfImageIdMismatch
+        );
+        assert_eq!(
+            elf_image_id_outcome(None, p, false).unwrap_err().0,
+            ElfImageIdMismatch,
+            "risc0 refused the bytes"
+        );
         let (busy, _) = elf_image_id_outcome(None, p, true).unwrap_err();
         assert_eq!(busy, HostBusy);
         let mut attempts = 0u8;
         for _ in 0..300 {
             let plan = verdict_plan(busy, attempts, 0.5);
-            assert!(!plan.final_verdict && plan.ttl_secs == VERDICT_DEFERRED_TTL_SECS, "{plan:?}");
+            assert!(
+                !plan.final_verdict && plan.ttl_secs == VERDICT_DEFERRED_TTL_SECS,
+                "{plan:?}"
+            );
             attempts = plan.attempts;
         }
         let mut b = Blame::default();
-        assert_eq!(b.note_verdict(Address::ZERO, busy, &verdict_plan(busy, 254, 0.0)), None);
+        assert_eq!(
+            b.note_verdict(Address::ZERO, busy, &verdict_plan(busy, 254, 0.0)),
+            None
+        );
     }
 
     #[test]
@@ -1019,10 +1286,19 @@ mod tests {
         use zkminer_chain::claimability::NotClaimable as Nc;
         assert_eq!(not_claimable_reason(&Nc::Paused), SkipReason::NotClaimable);
         assert_eq!(not_claimable_reason(&Nc::NotOpen), SkipReason::NotClaimable);
-        assert_eq!(not_claimable_reason(&Nc::Unreadable("x".into())), OperatorEndpoint);
+        assert_eq!(
+            not_claimable_reason(&Nc::Unreadable("x".into())),
+            OperatorEndpoint
+        );
         assert_eq!(gate_refusal_reason(&GateRefusal::Stale), HostInternal);
-        assert_eq!(gate_refusal_reason(&GateRefusal::RouterPaused), SkipReason::NotClaimable);
-        assert_eq!(gate_refusal_reason(&GateRefusal::VerifierSwitch { ready_at: 1 }), SkipReason::NotClaimable);
+        assert_eq!(
+            gate_refusal_reason(&GateRefusal::RouterPaused),
+            SkipReason::NotClaimable
+        );
+        assert_eq!(
+            gate_refusal_reason(&GateRefusal::VerifierSwitch { ready_at: 1 }),
+            SkipReason::NotClaimable
+        );
     }
 
     #[test]
@@ -1042,9 +1318,19 @@ mod tests {
         let want = 0.075 + 0.1 + 1.5 * 1.02;
         let got = reservation_wei(&r) as f64 / 1e18;
         assert!((got - want).abs() < 1e-9, "{got} vs {want}");
-        let zero = ReservationInputs { cpu_second_hemi: f64::NAN, gib_hour_retained_hemi: -1.0, k: 0.0, hemi_per_eth: 0.0, ..r };
+        let zero = ReservationInputs {
+            cpu_second_hemi: f64::NAN,
+            gib_hour_retained_hemi: -1.0,
+            k: 0.0,
+            hemi_per_eth: 0.0,
+            ..r
+        };
         assert_eq!(reservation_wei(&zero), 0);
-        let max = ReservationInputs { hemi_per_eth: f64::MAX, max_fee_per_gas: u128::MAX, ..r };
+        let max = ReservationInputs {
+            hemi_per_eth: f64::MAX,
+            max_fee_per_gas: u128::MAX,
+            ..r
+        };
         assert_eq!(reservation_wei(&max), u128::MAX);
     }
 
@@ -1057,8 +1343,16 @@ mod tests {
         let p = plan(400_000.0, RISC0_GROTH16_ALLOWANCE_SECS, 1.5);
         let prove = estimate_prove_secs(400_000 * 100, &p, 10);
         assert_eq!(prove, (100 + RISC0_GROTH16_ALLOWANCE_SECS) * 3 / 2 + 30);
-        assert_eq!(estimate_prove_secs(10, &plan(0.0, 0, 1.0), 0), 10, "a bad rate is 1 c/s");
-        assert_eq!(estimate_prove_secs(10, &plan(1.0, 0, f64::NAN), 0), 10, "a bad margin is 1");
+        assert_eq!(
+            estimate_prove_secs(10, &plan(0.0, 0, 1.0), 0),
+            10,
+            "a bad rate is 1 c/s"
+        );
+        assert_eq!(
+            estimate_prove_secs(10, &plan(1.0, 0, f64::NAN), 0),
+            10,
+            "a bad margin is 1"
+        );
         let need = prove + 60 + 30 + CLAIM_MINE_ALLOWANCE_SECS;
         assert!(deadline_fits(need, prove, 60, 30));
         assert!(!deadline_fits(need - 1, prove, 60, 30));
@@ -1068,26 +1362,50 @@ mod tests {
     #[test]
     fn a_plan_takes_the_slowest_rate_and_the_largest_allowance() {
         let p = ProvePlan::over([(1e6, 30), (2e5, 120), (5e5, 600)], 1.5).unwrap();
-        assert_eq!(p, ProvePlan { cps: 2e5, fixed_secs: 600, margin: 1.5 });
+        assert_eq!(
+            p,
+            ProvePlan {
+                cps: 2e5,
+                fixed_secs: 600,
+                margin: 1.5
+            }
+        );
         assert_eq!(ProvePlan::over([], 1.5), None);
-        assert_eq!(ProvePlan::over([(1e6, 0)], 0.5).unwrap().margin, 1.0, "never below 1");
+        assert_eq!(
+            ProvePlan::over([(1e6, 0)], 0.5).unwrap().margin,
+            1.0,
+            "never below 1"
+        );
     }
 
     /// An RX 7900 XTX (2.2M c/s, a 30 s wrap) and an Arc A770 (116K c/s, a 60 s wrap): a job the
     /// A770 cannot prove in time is still proven on the XTX, and sized there, not refused.
     #[test]
     fn a_witness_job_is_proven_on_the_cards_it_fits() {
-        let card = |device: &str, cps, fixed_secs| CardPlan { device: device.to_string(), cps, fixed_secs };
+        let card = |device: &str, cps, fixed_secs| CardPlan {
+            device: device.to_string(),
+            cps,
+            fixed_secs,
+        };
         let cards = [card("gpu-intel0", 116e3, 60), card("gpu-rocm1", 2.2e6, 30)];
         let any = |_| true;
         // 20M cycles: both, fastest first ((20M / 116K + 60) x 1.5 = 349 s < 600).
         let both = eligible_cards(&cards, 1.5, 20_000_000, 2, 600, any);
-        assert_eq!(both.iter().map(|c| c.device.as_str()).collect::<Vec<_>>(), ["gpu-rocm1", "gpu-intel0"]);
+        assert_eq!(
+            both.iter().map(|c| c.device.as_str()).collect::<Vec<_>>(),
+            ["gpu-rocm1", "gpu-intel0"]
+        );
         // 60M cycles: the XTX only (the A770 would need ~866 s).
         let xtx = eligible_cards(&cards, 1.5, 60_000_000, 2, 600, any);
-        assert_eq!(xtx.iter().map(|c| c.device.as_str()).collect::<Vec<_>>(), ["gpu-rocm1"]);
+        assert_eq!(
+            xtx.iter().map(|c| c.device.as_str()).collect::<Vec<_>>(),
+            ["gpu-rocm1"]
+        );
         let plan = ProvePlan::over(xtx.iter().map(|c| (c.cps, c.fixed_secs)), 1.5).unwrap();
-        assert!(watchdog_admits(estimate_prove_secs(60_000_000, &plan, 2), 600));
+        assert!(watchdog_admits(
+            estimate_prove_secs(60_000_000, &plan, 2),
+            600
+        ));
         // The window binds too, and nothing fits a 10 s one.
         assert!(eligible_cards(&cards, 1.5, 20_000_000, 2, 600, |need| need <= 10).is_empty());
         // The host maximum is the fastest card's, not the slowest's.
@@ -1095,18 +1413,36 @@ mod tests {
             host_max_guest_cycles_over(&cards, 1.5, 600),
             host_max_guest_cycles(&cards[1].plan(1.5), 600)
         );
-        assert!(host_max_guest_cycles_over(&cards, 1.5, 600) > host_max_guest_cycles(&cards[0].plan(1.5), 600));
+        assert!(
+            host_max_guest_cycles_over(&cards, 1.5, 600)
+                > host_max_guest_cycles(&cards[0].plan(1.5), 600)
+        );
         assert_eq!(host_max_guest_cycles_over(&[], 1.5, 600), 0);
     }
 
     #[test]
     fn the_fixed_allowance_is_measured_or_by_kind() {
-        assert_eq!(fixed_allowance_secs(Some(2.02), false), MEASURED_WRAP_FLOOR_SECS);
+        assert_eq!(
+            fixed_allowance_secs(Some(2.02), false),
+            MEASURED_WRAP_FLOOR_SECS
+        );
         assert_eq!(fixed_allowance_secs(Some(100.0), true), 200);
-        assert_eq!(fixed_allowance_secs(None, false), RISC0_GROTH16_ALLOWANCE_SECS);
-        assert_eq!(fixed_allowance_secs(None, true), RISC0_CPU_PROOF_ALLOWANCE_SECS);
-        assert_eq!(fixed_allowance_secs(Some(f64::NAN), true), RISC0_CPU_PROOF_ALLOWANCE_SECS);
-        assert_eq!(fixed_allowance_secs(Some(-1.0), false), RISC0_GROTH16_ALLOWANCE_SECS);
+        assert_eq!(
+            fixed_allowance_secs(None, false),
+            RISC0_GROTH16_ALLOWANCE_SECS
+        );
+        assert_eq!(
+            fixed_allowance_secs(None, true),
+            RISC0_CPU_PROOF_ALLOWANCE_SECS
+        );
+        assert_eq!(
+            fixed_allowance_secs(Some(f64::NAN), true),
+            RISC0_CPU_PROOF_ALLOWANCE_SECS
+        );
+        assert_eq!(
+            fixed_allowance_secs(Some(-1.0), false),
+            RISC0_GROTH16_ALLOWANCE_SECS
+        );
     }
 
     /// The live localnet case: a CPU slot with no benchmark proved a 32,768-cycle witness job in
@@ -1115,10 +1451,17 @@ mod tests {
     /// and a timeout sized for a CPU proof admits it.
     #[test]
     fn a_cpu_proof_is_estimated_above_what_it_took() {
-        let p = ProvePlan::over([(RISC0_CPU_CONSERVATIVE_CPS, fixed_allowance_secs(None, true))], 1.5).unwrap();
+        let p = ProvePlan::over(
+            [(RISC0_CPU_CONSERVATIVE_CPS, fixed_allowance_secs(None, true))],
+            1.5,
+        )
+        .unwrap();
         let est = estimate_prove_secs(32_768, &p, 0);
         assert!(est >= 860, "{est}");
-        assert!(!watchdog_admits(est, 600), "the default watchdog would kill it");
+        assert!(
+            !watchdog_admits(est, 600),
+            "the default watchdog would kill it"
+        );
         assert!(watchdog_admits(est, 1_800));
     }
 
@@ -1128,17 +1471,30 @@ mod tests {
     /// admitted a lock that host could overrun on every attempt.
     #[test]
     fn the_margin_covers_the_fixed_allowance() {
-        let p = ProvePlan::over([(RISC0_CPU_CONSERVATIVE_CPS, fixed_allowance_secs(None, true))], 1.5).unwrap();
+        let p = ProvePlan::over(
+            [(RISC0_CPU_CONSERVATIVE_CPS, fixed_allowance_secs(None, true))],
+            1.5,
+        )
+        .unwrap();
         let est = estimate_prove_secs(32_768, &p, 1);
-        assert!(est as f64 >= 859.2 * 1.5, "{est}: the margin over the loaded host's proof");
+        assert!(
+            est as f64 >= 859.2 * 1.5,
+            "{est}: the margin over the loaded host's proof"
+        );
         assert!(!watchdog_admits(est, 950), "{est}");
         let gpu = plan(1e6, RISC0_GROTH16_ALLOWANCE_SECS, 2.0);
-        assert_eq!(estimate_prove_secs(0, &gpu, 0), 2 * RISC0_GROTH16_ALLOWANCE_SECS);
+        assert_eq!(
+            estimate_prove_secs(0, &gpu, 0),
+            2 * RISC0_GROTH16_ALLOWANCE_SECS
+        );
         // The host maximum counts the margined allowance: a job at it still fits the watchdog.
         let max = host_max_guest_cycles(&gpu, 600);
         assert_eq!(max, ((599.0 / 2.0 - 120.0) * 1e6) as u64);
         assert!(watchdog_admits(estimate_prove_secs(max, &gpu, 0), 600));
-        assert!(!watchdog_admits(estimate_prove_secs(max + 1_000_000, &gpu, 0), 600));
+        assert!(!watchdog_admits(
+            estimate_prove_secs(max + 1_000_000, &gpu, 0),
+            600
+        ));
     }
 
     /// A 900M-cycle job on a 1M c/s card in a 3-hour window passed the deadline gate and was then
@@ -1149,26 +1505,48 @@ mod tests {
         let p = plan(1_000_000.0, RISC0_GROTH16_ALLOWANCE_SECS, 1.5);
         let cycles = 900_000_000u64;
         let prove = estimate_prove_secs(cycles, &p, 20);
-        assert!(deadline_fits(3 * 3600, prove, 60, 30), "the window alone would admit it");
+        assert!(
+            deadline_fits(3 * 3600, prove, 60, 30),
+            "the window alone would admit it"
+        );
         assert!(!watchdog_admits(prove, 600));
         let max = host_max_guest_cycles(&p, 600);
         assert!(cycles > max, "{max}");
         // A job at the host maximum fits the watchdog (before its execute allowance).
         assert!(watchdog_admits(estimate_prove_secs(max, &p, 0), 600));
-        assert!(!watchdog_admits(600, 600), "the inline gate refuses at >= too");
+        assert!(
+            !watchdog_admits(600, 600),
+            "the inline gate refuses at >= too"
+        );
     }
 
     #[test]
     fn the_host_cycle_maximum_fits_the_watchdog() {
         // ((600 - 1) s / 1.5 - 120 s) x 400k c/s.
-        assert_eq!(host_max_guest_cycles(&plan(400_000.0, 120, 1.5), 600), 111_733_333);
+        assert_eq!(
+            host_max_guest_cycles(&plan(400_000.0, 120, 1.5), 600),
+            111_733_333
+        );
         // At most an hour of proving, at most 2^34.
-        assert_eq!(host_max_guest_cycles(&plan(400_000.0, 0, 1.0), 1_000_000), 1_440_000_000);
-        assert_eq!(host_max_guest_cycles(&plan(1e12, 0, 1.0), 1_000_000), 1 << 34);
+        assert_eq!(
+            host_max_guest_cycles(&plan(400_000.0, 0, 1.0), 1_000_000),
+            1_440_000_000
+        );
+        assert_eq!(
+            host_max_guest_cycles(&plan(1e12, 0, 1.0), 1_000_000),
+            1 << 34
+        );
         #[cfg(any(target_os = "linux", windows))]
-        assert_eq!(1u64 << 34, zkminer_witness_host::pipeline::MAX_HOST_GUEST_CYCLES, "simulate's default cap");
+        assert_eq!(
+            1u64 << 34,
+            zkminer_witness_host::pipeline::MAX_HOST_GUEST_CYCLES,
+            "simulate's default cap"
+        );
         // A fixed allowance that fills the watchdog: nothing can be proven here.
-        assert_eq!(host_max_guest_cycles(&plan(RISC0_CPU_CONSERVATIVE_CPS, 600, 1.5), 600), 0);
+        assert_eq!(
+            host_max_guest_cycles(&plan(RISC0_CPU_CONSERVATIVE_CPS, 600, 1.5), 600),
+            0
+        );
     }
 
     #[test]
@@ -1190,13 +1568,27 @@ mod tests {
         // 10M gas at 1 gwei per fulfil, 400k for the claim: two held locks plus this one.
         let need = 3 * 10_000_000u128 * 1_000_000_000 + 400_000 * 1_000_000_000;
         assert!(funds_cover(U256::from(need), 10_000_000, 1_000_000_000, 2));
-        assert!(!funds_cover(U256::from(need - 1), 10_000_000, 1_000_000_000, 2));
+        assert!(!funds_cover(
+            U256::from(need - 1),
+            10_000_000,
+            1_000_000_000,
+            2
+        ));
         // The re-check right before the claim runs after this claim's intent is journaled: two held
         // locks plus this one's entry still need exactly the balance the first check needed.
-        let (a, b, this) = (B256::repeat_byte(1), B256::repeat_byte(2), B256::repeat_byte(3));
+        let (a, b, this) = (
+            B256::repeat_byte(1),
+            B256::repeat_byte(2),
+            B256::repeat_byte(3),
+        );
         assert_eq!(fulfils_besides([a, b], this), 2, "before the intent");
         assert_eq!(fulfils_besides([a, this, b], this), 2, "after it");
-        assert!(funds_cover(U256::from(need), 10_000_000, 1_000_000_000, fulfils_besides([a, this, b], this)));
+        assert!(funds_cover(
+            U256::from(need),
+            10_000_000,
+            1_000_000_000,
+            fulfils_besides([a, this, b], this)
+        ));
         assert!(card_room(1, 0, 2));
         assert!(!card_room(1, 1, 2));
         assert!(!card_room(3, 0, 2), "a look-ahead queue of inline work");
@@ -1206,9 +1598,18 @@ mod tests {
     #[test]
     fn new_witness_work_waits_for_the_operator() {
         assert_eq!(claims_held_reason(false, false, false), None);
-        assert_eq!(claims_held_reason(false, false, true), Some("risc0 is switched off"));
-        assert_eq!(claims_held_reason(false, true, true), Some("claiming is paused"));
-        assert_eq!(claims_held_reason(true, false, false), Some("the miner drives held locks only"));
+        assert_eq!(
+            claims_held_reason(false, false, true),
+            Some("risc0 is switched off")
+        );
+        assert_eq!(
+            claims_held_reason(false, true, true),
+            Some("claiming is paused")
+        );
+        assert_eq!(
+            claims_held_reason(true, false, false),
+            Some("the miner drives held locks only")
+        );
     }
 
     #[test]
@@ -1228,7 +1629,10 @@ mod tests {
         for prior in [0u8, 3, 200] {
             let p = verdict_plan(PostLockFailure, prior, 0.5);
             assert!(p.final_verdict);
-            assert!(p.ttl_secs >= 7 * 24 * 3600 + 3600, "outlives the window and the cooldown");
+            assert!(
+                p.ttl_secs >= 7 * 24 * 3600 + 3600,
+                "outlives the window and the cooldown"
+            );
         }
     }
 
@@ -1242,9 +1646,15 @@ mod tests {
         let at = verdict_expires_at(PostLockFailure, p.ttl_secs, now);
         assert_eq!(at, VERDICT_UNTIL_TERMINAL);
         assert!(lasts_until_terminal(PostLockFailure, at));
-        assert!(at > verdict_drop_cutoff(u64::MAX - 1), "never dropped by expiry");
+        assert!(
+            at > verdict_drop_cutoff(u64::MAX - 1),
+            "never dropped by expiry"
+        );
         // A tally shares the reason, never the expiry.
-        assert!(!lasts_until_terminal(PostLockFailure, now + POST_LOCK_TALLY_TTL_SECS));
+        assert!(!lasts_until_terminal(
+            PostLockFailure,
+            now + POST_LOCK_TALLY_TTL_SECS
+        ));
         assert_eq!(verdict_expires_at(HostInternal, 30, now), now + 30);
         assert!(!lasts_until_terminal(HostInternal, VERDICT_UNTIL_TERMINAL));
         // The set-aside is capped (an Instant plus u64::MAX seconds panics).
@@ -1264,12 +1674,21 @@ mod tests {
             device = device_tally_after(device, !counted.insert(caller));
         }
         assert_eq!(device, 1);
-        assert!(device < POST_LOCK_DEVICE_LIMIT, "one caller never quarantines a device");
+        assert!(
+            device < POST_LOCK_DEVICE_LIMIT,
+            "one caller never quarantines a device"
+        );
         device = device_tally_after(device, !counted.insert(b));
         assert!(device >= POST_LOCK_DEVICE_LIMIT, "a second caller does");
         let gpu = PostLockFailureClass::Gpu;
-        assert_ne!(device_caller_tally_key("0000:01:00.0", gpu, a), device_caller_tally_key("0000:01:00.0", gpu, b));
-        assert_ne!(device_caller_tally_key("0000:01:00.0", gpu, a), device_tally_key("0000:01:00.0", gpu));
+        assert_ne!(
+            device_caller_tally_key("0000:01:00.0", gpu, a),
+            device_caller_tally_key("0000:01:00.0", gpu, b)
+        );
+        assert_ne!(
+            device_caller_tally_key("0000:01:00.0", gpu, a),
+            device_tally_key("0000:01:00.0", gpu)
+        );
         assert_ne!(
             device_caller_tally_key("0000:01:00.0", gpu, a),
             device_caller_tally_key("0000:01:00.0", PostLockFailureClass::ProverCrash, a)
@@ -1284,15 +1703,33 @@ mod tests {
     fn a_held_lock_keeps_proving_on_a_quarantined_card() {
         let one = vec![("gpu0".to_string(), 20u8)];
         let q: std::collections::HashSet<String> = ["gpu0".to_string()].into();
-        assert_eq!(held_lock_prove_sizes(&one, &q, &[20]).get("gpu0"), Some(&20));
-        assert_eq!(held_lock_prove_sizes(&one, &Default::default(), &[20]).get("gpu0"), Some(&20));
+        assert_eq!(
+            held_lock_prove_sizes(&one, &q, &[20]).get("gpu0"),
+            Some(&20)
+        );
+        assert_eq!(
+            held_lock_prove_sizes(&one, &Default::default(), &[20]).get("gpu0"),
+            Some(&20)
+        );
         let two = vec![("gpu0".to_string(), 20u8), ("gpu1".to_string(), 20u8)];
         let sizes = held_lock_prove_sizes(&two, &q, &[20]);
-        assert_eq!(sizes.keys().collect::<Vec<_>>(), vec!["gpu1"], "a healthy card first");
+        assert_eq!(
+            sizes.keys().collect::<Vec<_>>(),
+            vec!["gpu1"],
+            "a healthy card first"
+        );
         // Only the quarantined card executes the bundle's po2 that fits: it proves there.
         let mixed = vec![("gpu0".to_string(), 20u8), ("gpu1".to_string(), 16u8)];
-        assert_eq!(held_lock_prove_sizes(&mixed, &q, &[20]).keys().collect::<Vec<_>>(), vec!["gpu0"]);
-        assert!(held_lock_prove_sizes(&mixed, &q, &[21]).is_empty(), "never at an unexecuted size");
+        assert_eq!(
+            held_lock_prove_sizes(&mixed, &q, &[20])
+                .keys()
+                .collect::<Vec<_>>(),
+            vec!["gpu0"]
+        );
+        assert!(
+            held_lock_prove_sizes(&mixed, &q, &[21]).is_empty(),
+            "never at an unexecuted size"
+        );
     }
 
     #[test]
@@ -1300,9 +1737,15 @@ mod tests {
         let (a, b) = (Address::repeat_byte(1), Address::repeat_byte(2));
         assert_ne!(caller_tally_key(a), caller_tally_key(b));
         let gpu = |bus: &str| device_tally_key(bus, PostLockFailureClass::Gpu);
-        assert_ne!(gpu("0000:02:00.0"), device_tally_key("0000:02:00.0", PostLockFailureClass::ProverCrash));
+        assert_ne!(
+            gpu("0000:02:00.0"),
+            device_tally_key("0000:02:00.0", PostLockFailureClass::ProverCrash)
+        );
         assert_ne!(gpu("0000:02:00.0"), gpu("0000:03:00.0"));
-        assert_ne!(caller_tally_key(a), device_tally_key(&format!("{a}"), PostLockFailureClass::Gpu));
+        assert_ne!(
+            caller_tally_key(a),
+            device_tally_key(&format!("{a}"), PostLockFailureClass::Gpu)
+        );
         assert_eq!(tally_count(2, 100, 99), 2);
         assert_eq!(tally_count(2, 100, 100), 0, "expired: starts again");
         let mut classes: Vec<u8> = POST_LOCK_CLASSES.iter().map(|c| *c as u8).collect();
@@ -1314,39 +1757,122 @@ mod tests {
     fn a_pin_goes_only_on_evidence() {
         let us = Address::repeat_byte(0xaa);
         let other = Address::repeat_byte(0xbb);
-        let read = |status, prover, reopen_count, at_block| PinRead { status, prover, reopen_count, at_block, at_timestamp: None };
-        let at = |r: PinRead, t: u64| PinRead { at_timestamp: Some(t), ..r };
+        let read = |status, prover, reopen_count, at_block| PinRead {
+            status,
+            prover,
+            reopen_count,
+            at_block,
+            at_timestamp: None,
+        };
+        let at = |r: PinRead, t: u64| PinRead {
+            at_timestamp: Some(t),
+            ..r
+        };
         const AGE: u64 = 900;
         // Pinned at block 100 / t=10_000 for reopen 1; the claim never confirmed.
-        let pending = PinFacts { reopen_count: Some(1), lock_block: 0, pinned_at_block: 100, pinned_at_unix: 10_000 };
+        let pending = PinFacts {
+            reopen_count: Some(1),
+            lock_block: 0,
+            pinned_at_block: 100,
+            pinned_at_unix: 10_000,
+        };
         // A read showing it Open from a block mined before the claim-intent age keeps the pin.
-        assert!(!pin_lock_gone(&pending, &at(read(0, Address::ZERO, 1, 120), 10_100), us, AGE));
-        assert!(!pin_lock_gone(&pending, &at(read(0, Address::ZERO, 1, 99), 20_000), us, AGE), "a read below the pin");
-        assert!(!pin_lock_gone(&pending, &read(0, Address::ZERO, 1, 120), us, AGE), "its block's time unknown");
+        assert!(!pin_lock_gone(
+            &pending,
+            &at(read(0, Address::ZERO, 1, 120), 10_100),
+            us,
+            AGE
+        ));
+        assert!(
+            !pin_lock_gone(
+                &pending,
+                &at(read(0, Address::ZERO, 1, 99), 20_000),
+                us,
+                AGE
+            ),
+            "a read below the pin"
+        );
+        assert!(
+            !pin_lock_gone(&pending, &read(0, Address::ZERO, 1, 120), us, AGE),
+            "its block's time unknown"
+        );
         // A read from a block mined past the claim-intent age since the pin: never landed.
-        assert!(pin_lock_gone(&pending, &at(read(0, Address::ZERO, 1, 120), 10_900), us, AGE));
-        assert!(pin_lock_gone(&pending, &at(read(1, other, 1, 120), 10_900), us, AGE));
+        assert!(pin_lock_gone(
+            &pending,
+            &at(read(0, Address::ZERO, 1, 120), 10_900),
+            us,
+            AGE
+        ));
+        assert!(pin_lock_gone(
+            &pending,
+            &at(read(1, other, 1, 120), 10_900),
+            us,
+            AGE
+        ));
         // Ours and Locked: held, never gone.
-        assert!(!pin_lock_gone(&pending, &at(read(1, us, 1, 120), 99_999), us, AGE));
+        assert!(!pin_lock_gone(
+            &pending,
+            &at(read(1, us, 1, 120), 99_999),
+            us,
+            AGE
+        ));
         // A risen reopen count ends the instance on any read, unless the job reads Locked by us.
-        assert!(pin_lock_gone(&pending, &read(0, Address::ZERO, 2, 50), us, AGE));
+        assert!(pin_lock_gone(
+            &pending,
+            &read(0, Address::ZERO, 2, 50),
+            us,
+            AGE
+        ));
         assert!(pin_lock_gone(&pending, &read(1, other, 2, 50), us, AGE));
-        assert!(!pin_lock_gone(&pending, &read(1, us, 2, 50), us, AGE), "ours and Locked: never gone");
+        assert!(
+            !pin_lock_gone(&pending, &read(1, us, 2, 50), us, AGE),
+            "ours and Locked: never gone"
+        );
         // A confirmed lock: gone only on a read at or after the lock block.
-        let held = PinFacts { lock_block: 200, ..pending };
-        assert!(!pin_lock_gone(&held, &at(read(0, Address::ZERO, 1, 199), 99_999), us, AGE), "lags our lock");
+        let held = PinFacts {
+            lock_block: 200,
+            ..pending
+        };
+        assert!(
+            !pin_lock_gone(&held, &at(read(0, Address::ZERO, 1, 199), 99_999), us, AGE),
+            "lags our lock"
+        );
         assert!(pin_lock_gone(&held, &read(1, other, 1, 200), us, AGE));
         assert!(!pin_lock_gone(&held, &read(1, us, 1, 300), us, AGE));
         // A pin with no evidence recorded (an older pin): only the reopen count can end it, and
         // without a count, nothing.
-        let bare = PinFacts { pinned_at_block: 100, ..Default::default() };
-        assert!(!pin_lock_gone(&bare, &at(read(0, Address::ZERO, 5, 500), 99_999), us, AGE));
+        let bare = PinFacts {
+            pinned_at_block: 100,
+            ..Default::default()
+        };
+        assert!(!pin_lock_gone(
+            &bare,
+            &at(read(0, Address::ZERO, 5, 500), 99_999),
+            us,
+            AGE
+        ));
         // Only the never-confirmed rule reads a block's time, and only when nothing else decided.
-        assert!(pin_read_needs_time(&pending, &read(0, Address::ZERO, 1, 120), us));
-        assert!(!pin_read_needs_time(&pending, &read(0, Address::ZERO, 2, 120), us));
+        assert!(pin_read_needs_time(
+            &pending,
+            &read(0, Address::ZERO, 1, 120),
+            us
+        ));
+        assert!(!pin_read_needs_time(
+            &pending,
+            &read(0, Address::ZERO, 2, 120),
+            us
+        ));
         assert!(!pin_read_needs_time(&pending, &read(1, us, 1, 120), us));
-        assert!(!pin_read_needs_time(&held, &read(0, Address::ZERO, 1, 220), us));
-        assert!(!pin_read_needs_time(&pending, &read(0, Address::ZERO, 1, 99), us));
+        assert!(!pin_read_needs_time(
+            &held,
+            &read(0, Address::ZERO, 1, 220),
+            us
+        ));
+        assert!(!pin_read_needs_time(
+            &pending,
+            &read(0, Address::ZERO, 1, 99),
+            us
+        ));
     }
 
     /// The claim was pending while a lagging replica (head after the pin's block, before the claim
@@ -1356,11 +1882,28 @@ mod tests {
     #[test]
     fn a_lagging_read_never_proves_a_claim_did_not_land() {
         let us = Address::repeat_byte(0xaa);
-        let pending = PinFacts { reopen_count: Some(0), lock_block: 0, pinned_at_block: 1_000, pinned_at_unix: 50_000 };
-        let lagging =
-            PinRead { status: 0, prover: Address::ZERO, reopen_count: 0, at_block: 1_001, at_timestamp: Some(50_012) };
-        assert!(!pin_lock_gone(&pending, &lagging, us, 900), "chain time now is no evidence about that read");
-        let late = PinRead { at_block: 1_450, at_timestamp: Some(50_900), ..lagging };
+        let pending = PinFacts {
+            reopen_count: Some(0),
+            lock_block: 0,
+            pinned_at_block: 1_000,
+            pinned_at_unix: 50_000,
+        };
+        let lagging = PinRead {
+            status: 0,
+            prover: Address::ZERO,
+            reopen_count: 0,
+            at_block: 1_001,
+            at_timestamp: Some(50_012),
+        };
+        assert!(
+            !pin_lock_gone(&pending, &lagging, us, 900),
+            "chain time now is no evidence about that read"
+        );
+        let late = PinRead {
+            at_block: 1_450,
+            at_timestamp: Some(50_900),
+            ..lagging
+        };
         assert!(pin_lock_gone(&pending, &late, us, 900));
     }
 
@@ -1370,19 +1913,33 @@ mod tests {
         assert_eq!(segment_need([]), 0);
         assert!(segments_fit(1, 1, 2 + SEGMENT_FLOOR_BYTES));
         assert!(!segments_fit(1, 2, 2 + SEGMENT_FLOOR_BYTES));
-        let cards = vec![("a".to_string(), 20u8), ("b".to_string(), 18), ("c".to_string(), 16)];
+        let cards = vec![
+            ("a".to_string(), 20u8),
+            ("b".to_string(), 18),
+            ("c".to_string(), 16),
+        ];
         let sizes = witness_prove_sizes(&cards, &[18, 20]);
         assert_eq!(sizes.get("a"), Some(&20));
         assert_eq!(sizes.get("b"), Some(&18));
-        assert_eq!(sizes.get("c"), None, "no executed po2 fits it: it never proves the bundle");
-        assert!(witness_prove_sizes(&cards, &[21]).is_empty(), "no fallback to an unexecuted size");
+        assert_eq!(
+            sizes.get("c"),
+            None,
+            "no executed po2 fits it: it never proves the bundle"
+        );
+        assert!(
+            witness_prove_sizes(&cards, &[21]).is_empty(),
+            "no fallback to an unexecuted size"
+        );
     }
 
     #[test]
     fn divergence_and_rate() {
         assert!(divergence_reusable(true, 8, 8));
         assert!(!divergence_reusable(false, 8, 8));
-        assert!(!divergence_reusable(true, 0, 40_000), "a journal that did not come back whole");
+        assert!(
+            !divergence_reusable(true, 0, 40_000),
+            "a journal that did not come back whole"
+        );
         assert!(!divergence_reusable(true, 40_000, 40_000), "over the cap");
         assert_eq!(rate_secs_left(100, 40), 60);
         assert_eq!(rate_secs_left(40, 100), 0);

@@ -233,7 +233,14 @@ pub fn witness_execute_build(
 ) -> Result<WitnessExecuteBuild, WitnessExecError> {
     let memory_max = spec.memory_max;
     let cgroup = Cgroup::create(cgroup_root, &spec)?;
-    let run = run_in(&cgroup, binary, &[WITNESS_EXECUTE_BUILD_ARG], Vec::new(), None, timeout);
+    let run = run_in(
+        &cgroup,
+        binary,
+        &[WITNESS_EXECUTE_BUILD_ARG],
+        Vec::new(),
+        None,
+        timeout,
+    );
     let oom_killed = cgroup.oom_killed();
     if let Err(e) = cgroup.remove() {
         tracing::warn!("witness execute build: removing its cgroup: {e}");
@@ -314,7 +321,10 @@ fn run_in(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // fds 0-2 are std's pipes (dup2'ed before the hook runs); the hook maps targets >= 3 only.
-    let fds: Vec<(BorrowedFd, i32)> = w_fd.map(|fd| (fd, WITNESS_EXECUTE_W_FD)).into_iter().collect();
+    let fds: Vec<(BorrowedFd, i32)> = w_fd
+        .map(|fd| (fd, WITNESS_EXECUTE_W_FD))
+        .into_iter()
+        .collect();
     prepare_command(&mut cmd, cgroup, &fds)?;
     let started = Instant::now();
     let mut child = cmd.spawn().map_err(WitnessExecError::Spawn)?;
@@ -449,8 +459,7 @@ const MAX_BUILD_FIELD_BYTES: usize = 64;
 fn build_field_ok(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_BUILD_FIELD_BYTES
-        && s
-            .bytes()
+        && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'+' | b'-' | b'_'))
 }
 

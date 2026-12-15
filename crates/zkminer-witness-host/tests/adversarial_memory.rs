@@ -22,7 +22,9 @@ use std::time::Instant;
 use hemiprove_eth_prelude::scheme1::{scheme_word, AccountProof, ProofKind, TrieProof, Witness};
 use sha2::{Digest, Sha256};
 use zkminer_witness_host::adversarial::scheme1::Scheme1;
-use zkminer_witness_host::adversarial::{generic_mutations, seed_for, Mutation, SchemeContext, SchemeMutator};
+use zkminer_witness_host::adversarial::{
+    generic_mutations, seed_for, Mutation, SchemeContext, SchemeMutator,
+};
 
 fn status(key: &str) -> u64 {
     let s = std::fs::read_to_string("/proc/self/status").unwrap();
@@ -61,7 +63,11 @@ fn make_all<'a>(w: &[u8], mutations: impl IntoIterator<Item = Mutation<'a>>, max
 
 #[test]
 fn mutations_are_made_one_at_a_time() {
-    let n = std::env::var("ADVERSARIAL_MEMORY_W_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(2usize) << 20;
+    let n = std::env::var("ADVERSARIAL_MEMORY_W_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2usize)
+        << 20;
     let bound = |w_len: usize| 8 * w_len as u64 + (64 << 20);
 
     // A random W of four u32le-framed items.
@@ -92,7 +98,12 @@ fn mutations_are_made_one_at_a_time() {
         peak as f64 / n as f64
     );
     assert!(made >= 40, "{made}");
-    assert!(peak <= bound(n), "{:.0} MiB for a {:.0} MiB W", mib(peak), mib(n as u64));
+    assert!(
+        peak <= bound(n),
+        "{:.0} MiB for a {:.0} MiB W",
+        mib(peak),
+        mib(n as u64)
+    );
     drop(w);
 
     // Scheme 1, twice: trie nodes of a real proof's size (532 bytes, as a branch node), and one-byte
@@ -106,7 +117,9 @@ fn mutations_are_made_one_at_a_time() {
             accounts: vec![AccountProof {
                 proof: TrieProof {
                     kind: ProofKind::Inclusion,
-                    nodes: (0..nodes).map(|i| Cow::Owned(vec![(i % 251) as u8; node_bytes])).collect(),
+                    nodes: (0..nodes)
+                        .map(|i| Cow::Owned(vec![(i % 251) as u8; node_bytes]))
+                        .collect(),
                 },
                 storage: vec![],
             }],
@@ -119,7 +132,16 @@ fn mutations_are_made_one_at_a_time() {
         let base = status("VmRSS:");
         let t = Instant::now();
         let s = Scheme1::default();
-        let ms = s.mutations(&w, &SchemeContext { statement: &[0u8; 32], seed: 1, answers: &[] }).unwrap();
+        let ms = s
+            .mutations(
+                &w,
+                &SchemeContext {
+                    statement: &[0u8; 32],
+                    seed: 1,
+                    answers: &[],
+                },
+            )
+            .unwrap();
         let made = make_all(&w, ms, 160);
         let peak = status("VmHWM:").saturating_sub(base);
         println!(

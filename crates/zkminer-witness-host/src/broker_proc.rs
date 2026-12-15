@@ -46,14 +46,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use zkminer_witness_broker::client::{BrokerClient, ClientError, SelfTestResult};
-use zkminer_witness_broker::connector::{Connector, SessionEnd};
-use zkminer_witness_broker::egress::sanitize_log;
-use zkminer_witness_broker::BrokerConfig;
 use zkminer_config::ZkMinerConfig;
 use zkminer_netguard::NetMode;
 #[cfg(unix)]
 use zkminer_witness::ipc::{BROKER_CONNECTOR_FD, BROKER_CONTROL_FD};
+use zkminer_witness_broker::client::{BrokerClient, ClientError, SelfTestResult};
+use zkminer_witness_broker::connector::{Connector, SessionEnd};
+use zkminer_witness_broker::egress::sanitize_log;
+use zkminer_witness_broker::BrokerConfig;
 #[cfg(unix)]
 use zkminer_witness_sandbox::{prepare_command, Cgroup, CgroupSpec};
 
@@ -163,7 +163,10 @@ impl BrokerProcess {
         let facts_options = miner.egress_facts_options()?;
         let miner_deny = miner.egress_deny()?;
         if net_mode == NetMode::DevPrivate {
-            tracing::warn!("{}: the witness broker's endpoints may be on the local network", zkminer_netguard::DEV_MODE_BANNER);
+            tracing::warn!(
+                "{}: the witness broker's endpoints may be on the local network",
+                zkminer_netguard::DEV_MODE_BANNER
+            );
         }
         // The connector's only source: the operator's file as the miner reads it, in the miner's
         // mode. Nothing the broker says ever reaches it.
@@ -171,7 +174,8 @@ impl BrokerProcess {
             .with_context(|| format!("the broker config {}", config.display()))?;
         check_chain_rpc_host(&broker_cfg, miner)
             .with_context(|| format!("the broker config {}", config.display()))?;
-        let connector = Connector::for_miner(&broker_cfg, &miner_deny, facts_options.clone()).context("the broker's connector")?;
+        let connector = Connector::for_miner(&broker_cfg, &miner_deny, facts_options.clone())
+            .context("the broker's connector")?;
         let artifact_fetch = broker_cfg.timeouts.artifact_fetch();
         drop(broker_cfg);
         let cgroup = Cgroup::create(
@@ -186,14 +190,19 @@ impl BrokerProcess {
         )
         .context("creating the broker's cgroup")?;
         let (miner_end, broker_end) = UnixStream::pair().context("control socketpair")?;
-        let (connector_end, broker_connector_end) = UnixStream::pair().context("connector socketpair")?;
+        let (connector_end, broker_connector_end) =
+            UnixStream::pair().context("connector socketpair")?;
         // Absolute: the sandbox launcher starts the broker in `/`.
         let binary = std::path::absolute(binary).context("the broker binary's path")?;
         let config = std::path::absolute(config).context("the broker config's path")?;
         let (spawned, cgroup) = spawner
             .run(move || {
                 let mut cmd = Command::new(&binary);
-                cmd.arg("--config").arg(&config).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+                cmd.arg("--config")
+                    .arg(&config)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped());
                 if net_mode == NetMode::DevPrivate {
                     cmd.arg("--dev-private-network");
                 }
@@ -201,7 +210,10 @@ impl BrokerProcess {
                 let child = prepare_command(
                     &mut cmd,
                     &cgroup,
-                    &[(broker_end.as_fd(), BROKER_CONTROL_FD), (broker_connector_end.as_fd(), BROKER_CONNECTOR_FD)],
+                    &[
+                        (broker_end.as_fd(), BROKER_CONTROL_FD),
+                        (broker_connector_end.as_fd(), BROKER_CONNECTOR_FD),
+                    ],
                 )
                 .map_err(std::io::Error::other)
                 .and_then(|()| cmd.spawn());
@@ -221,12 +233,17 @@ impl BrokerProcess {
                 })
                 .ok();
         }
-        let client = Arc::new(BrokerClient::new(miner_end).context("broker client")?.with_artifact_fetch_timeout(artifact_fetch));
+        let client = Arc::new(
+            BrokerClient::new(miner_end)
+                .context("broker client")?
+                .with_artifact_fetch_timeout(artifact_fetch),
+        );
         connector.warm_up();
         let cgroup_dir = cgroup.path().to_path_buf();
         let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let session = tokio::spawn({
-            let (connector, cut, runners) = (connector.clone(), cut.clone(), client.runners().clone());
+            let (connector, cut, runners) =
+                (connector.clone(), cut.clone(), client.runners().clone());
             let violated = client.violated();
             async move {
                 let serve = connector.serve(connector_end);
@@ -257,7 +274,11 @@ impl BrokerProcess {
                 // registered later is killed at once.
                 let runners_killed = runners.close_and_kill();
                 if runners_killed > 0 {
-                    tracing::warn!(runners_killed, cut_off = why.is_some(), "the builder runners of the broker's session were killed with it");
+                    tracing::warn!(
+                        runners_killed,
+                        cut_off = why.is_some(),
+                        "the builder runners of the broker's session were killed with it"
+                    );
                 }
                 match end {
                     Some(end) => end,
@@ -268,8 +289,20 @@ impl BrokerProcess {
                 }
             }
         });
-        let refresher = Some(tokio::spawn(refresh_facts(client.clone(), facts_options, miner_deny)));
-        Ok(Self { child, cgroup: Some(cgroup), client, connector, session: Some(session), cut, refresher })
+        let refresher = Some(tokio::spawn(refresh_facts(
+            client.clone(),
+            facts_options,
+            miner_deny,
+        )));
+        Ok(Self {
+            child,
+            cgroup: Some(cgroup),
+            client,
+            connector,
+            session: Some(session),
+            cut,
+            refresher,
+        })
     }
 
     /// Whether the broker was cut off (and killed): by the connector, or for breaking the control
@@ -300,7 +333,11 @@ impl BrokerProcess {
     #[cfg(windows)]
     pub fn exited(&mut self) -> Option<std::process::ExitStatus> {
         use std::os::windows::process::ExitStatusExt;
-        self.child.try_wait().ok().flatten().map(std::process::ExitStatus::from_raw)
+        self.child
+            .try_wait()
+            .ok()
+            .flatten()
+            .map(std::process::ExitStatus::from_raw)
     }
 }
 
@@ -335,7 +372,10 @@ impl BrokerProcess {
         let facts_options = miner.egress_facts_options()?;
         let miner_deny = miner.egress_deny()?;
         if net_mode == NetMode::DevPrivate {
-            tracing::warn!("{}: the witness broker's endpoints may be on the local network", zkminer_netguard::DEV_MODE_BANNER);
+            tracing::warn!(
+                "{}: the witness broker's endpoints may be on the local network",
+                zkminer_netguard::DEV_MODE_BANNER
+            );
         }
         // The connector's only source: the operator's file as the miner reads it, in the miner's
         // mode. Nothing the broker says ever reaches it.
@@ -343,7 +383,8 @@ impl BrokerProcess {
             .with_context(|| format!("the broker config {}", config.display()))?;
         check_chain_rpc_host(&broker_cfg, miner)
             .with_context(|| format!("the broker config {}", config.display()))?;
-        let connector = Connector::for_miner(&broker_cfg, &miner_deny, facts_options.clone()).context("the broker's connector")?;
+        let connector = Connector::for_miner(&broker_cfg, &miner_deny, facts_options.clone())
+            .context("the broker's connector")?;
         let artifact_fetch = broker_cfg.timeouts.artifact_fetch();
         let spool_dir = broker_cfg.spool_dir.clone();
         drop(broker_cfg);
@@ -352,28 +393,48 @@ impl BrokerProcess {
 
         // What the broker may open: its program, its config and keys (read), its spool.
         let sid = ws::container_sid(ws::Role::Broker).context("the broker's AppContainer")?;
-        crate::winio::granted(&binary, ws::Role::Broker).context("granting the broker binary to its AppContainer")?;
-        ws::grant(&config, &sid, ws::Access::Read).context("granting the broker config to its AppContainer")?;
+        crate::winio::granted(&binary, ws::Role::Broker)
+            .context("granting the broker binary to its AppContainer")?;
+        ws::grant(&config, &sid, ws::Access::Read)
+            .context("granting the broker config to its AppContainer")?;
         for key in broker_key_files(&config)? {
-            ws::grant(&key, &sid, ws::Access::Read)
-                .with_context(|| format!("granting the key file {} to the broker's AppContainer", key.display()))?;
+            ws::grant(&key, &sid, ws::Access::Read).with_context(|| {
+                format!(
+                    "granting the key file {} to the broker's AppContainer",
+                    key.display()
+                )
+            })?;
         }
-        std::fs::create_dir_all(&spool_dir).with_context(|| format!("creating the broker's spool {}", spool_dir.display()))?;
-        ws::grant(&spool_dir, &sid, ws::Access::ReadWriteTree).context("granting the spool to the broker's AppContainer")?;
+        std::fs::create_dir_all(&spool_dir)
+            .with_context(|| format!("creating the broker's spool {}", spool_dir.display()))?;
+        ws::grant(&spool_dir, &sid, ws::Access::ReadWriteTree)
+            .context("granting the spool to the broker's AppContainer")?;
 
         let (miner_end, broker_end) = winpipe::pair().context("control pipe")?;
         let (connector_end, broker_connector_end) = winpipe::pair().context("connector pipe")?;
         let log_stop = crate::winio::StopReads::new().context("the broker log pipe")?;
-        let (log_read, log_write) = crate::winio::pipe(&log_stop, 64 << 10).context("the broker log pipe")?;
+        let (log_read, log_write) =
+            crate::winio::pipe(&log_stop, 64 << 10).context("the broker log pipe")?;
         let child = ws::spawn_with_stderr(
             &binary,
             ws::Role::Broker,
-            ws::Limits { memory_bytes: Some(memory_bytes), active_processes: 1, cpu_weight: None },
-            &[broker_end.as_raw_handle(), broker_connector_end.as_raw_handle()],
+            ws::Limits {
+                memory_bytes: Some(memory_bytes),
+                active_processes: 1,
+                cpu_weight: None,
+            },
+            &[
+                broker_end.as_raw_handle(),
+                broker_connector_end.as_raw_handle(),
+            ],
             Some(log_write.as_raw_handle()),
             |h| {
-                let mut a: Vec<std::ffi::OsString> =
-                    vec!["--handles".into(), format!("{},{}", h[0], h[1]).into(), "--config".into(), config.clone().into_os_string()];
+                let mut a: Vec<std::ffi::OsString> = vec![
+                    "--handles".into(),
+                    format!("{},{}", h[0], h[1]).into(),
+                    "--config".into(),
+                    config.clone().into_os_string(),
+                ];
                 if net_mode == NetMode::DevPrivate {
                     a.push("--dev-private-network".into());
                 }
@@ -391,13 +452,22 @@ impl BrokerProcess {
                 });
             })
             .ok();
-        let peer = BrokerPeer::new(child.process_handle(), child.pid()).context("the broker's process handle")?;
-        let client =
-            Arc::new(BrokerClient::new(miner_end, peer.clone()).context("broker client")?.with_artifact_fetch_timeout(artifact_fetch));
+        let peer = BrokerPeer::new(child.process_handle(), child.pid())
+            .context("the broker's process handle")?;
+        let client = Arc::new(
+            BrokerClient::new(miner_end, peer.clone())
+                .context("broker client")?
+                .with_artifact_fetch_timeout(artifact_fetch),
+        );
         connector.warm_up();
         let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let session = tokio::spawn({
-            let (connector, cut, runners, child) = (connector.clone(), cut.clone(), client.runners().clone(), child.clone());
+            let (connector, cut, runners, child) = (
+                connector.clone(),
+                cut.clone(),
+                client.runners().clone(),
+                child.clone(),
+            );
             let violated = client.violated();
             async move {
                 let serve = connector.serve(connector_end, peer);
@@ -427,25 +497,48 @@ impl BrokerProcess {
                 // later is killed at once.
                 let runners_killed = runners.close_and_kill();
                 if runners_killed > 0 {
-                    tracing::warn!(runners_killed, cut_off = why.is_some(), "the builder runners of the broker's session were killed with it");
+                    tracing::warn!(
+                        runners_killed,
+                        cut_off = why.is_some(),
+                        "the builder runners of the broker's session were killed with it"
+                    );
                 }
                 match end {
                     Some(end) => end,
                     // The broker was killed: its connector session ends with it.
-                    None => tokio::time::timeout(BROKER_EXIT_GRACE, serve).await.unwrap_or(SessionEnd::Closed),
+                    None => tokio::time::timeout(BROKER_EXIT_GRACE, serve)
+                        .await
+                        .unwrap_or(SessionEnd::Closed),
                 }
             }
         });
-        let refresher = Some(tokio::spawn(refresh_facts(client.clone(), facts_options, miner_deny)));
-        Ok(Self { child, log_stop: Some(log_stop), client, connector, session: Some(session), cut, refresher })
+        let refresher = Some(tokio::spawn(refresh_facts(
+            client.clone(),
+            facts_options,
+            miner_deny,
+        )));
+        Ok(Self {
+            child,
+            log_stop: Some(log_stop),
+            client,
+            connector,
+            session: Some(session),
+            cut,
+            refresher,
+        })
     }
 }
 
 /// Windows: whether the broker is still running after `grace`.
 #[cfg(windows)]
-async fn still_running_windows(child: &Arc<zkminer_witness_winsandbox::SandboxedChild>, grace: Duration) -> bool {
+async fn still_running_windows(
+    child: &Arc<zkminer_witness_winsandbox::SandboxedChild>,
+    grace: Duration,
+) -> bool {
     let child = child.clone();
-    tokio::task::spawn_blocking(move || matches!(child.wait_timeout(grace), Ok(None))).await.unwrap_or(true)
+    tokio::task::spawn_blocking(move || matches!(child.wait_timeout(grace), Ok(None)))
+        .await
+        .unwrap_or(true)
 }
 
 /// Windows: every `key_file` the broker config at `config` names (`[[evm_rpc]]` and `[artifacts]`;
@@ -453,14 +546,20 @@ async fn still_running_windows(child: &Arc<zkminer_witness_winsandbox::Sandboxed
 /// AppContainer. The broker reads its keys itself; the miner never does.
 #[cfg(windows)]
 pub fn broker_key_files(config: &Path) -> Result<Vec<std::path::PathBuf>> {
-    let text = std::fs::read_to_string(config).with_context(|| format!("reading {}", config.display()))?;
-    let v: toml::Value = toml::from_str(&text).with_context(|| format!("parsing {}", config.display()))?;
+    let text =
+        std::fs::read_to_string(config).with_context(|| format!("reading {}", config.display()))?;
+    let v: toml::Value =
+        toml::from_str(&text).with_context(|| format!("parsing {}", config.display()))?;
     let base = config.parent().unwrap_or(Path::new("."));
     let mut out = Vec::new();
     let mut take = |t: &toml::Value| {
         if let Some(k) = t.get("key_file").and_then(toml::Value::as_str) {
             let p = Path::new(k);
-            out.push(if p.is_absolute() { p.to_path_buf() } else { base.join(p) });
+            out.push(if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                base.join(p)
+            });
         }
     };
     if let Some(eps) = v.get("evm_rpc").and_then(toml::Value::as_array) {
@@ -482,7 +581,9 @@ pub const BROKER_EXIT_GRACE: Duration = Duration::from_secs(5);
 async fn still_running(dir: &Path, grace: Duration) -> bool {
     let until = tokio::time::Instant::now() + grace;
     loop {
-        let events = tokio::fs::read_to_string(dir.join("cgroup.events")).await.unwrap_or_default();
+        let events = tokio::fs::read_to_string(dir.join("cgroup.events"))
+            .await
+            .unwrap_or_default();
         if !events.lines().any(|l| l.trim() == "populated 1") {
             return false;
         }
@@ -495,7 +596,10 @@ async fn still_running(dir: &Path, grace: Duration) -> bool {
 
 /// The broker's self-test (from inside its sandbox) and its connector's (here, in the miner), as
 /// one result: `ok` only if every check of both passed.
-pub async fn self_test(client: &BrokerClient, connector: &Arc<Connector>) -> Result<SelfTestResult, ClientError> {
+pub async fn self_test(
+    client: &BrokerClient,
+    connector: &Arc<Connector>,
+) -> Result<SelfTestResult, ClientError> {
     let mut r = client.self_test().await?;
     let own = connector.self_test().await;
     r.ok &= own.iter().all(|(_, ok)| *ok);
@@ -504,14 +608,22 @@ pub async fn self_test(client: &BrokerClient, connector: &Arc<Connector>) -> Res
 }
 
 /// Sends the host's facts to the broker at start and whenever they change (see the module doc).
-async fn refresh_facts(client: Arc<BrokerClient>, opts: zkminer_netguard::FactsOptions, deny: Vec<zkminer_netguard::Prefix>) {
+async fn refresh_facts(
+    client: Arc<BrokerClient>,
+    opts: zkminer_netguard::FactsOptions,
+    deny: Vec<zkminer_netguard::Prefix>,
+) {
     let mut sent = None;
     let mut tick = tokio::time::interval(BROKER_FACTS_REFRESH_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
         let o = opts.clone();
-        let facts = match tokio::task::spawn_blocking(move || zkminer_netguard::HostFacts::gather_with(&o)).await {
+        let facts = match tokio::task::spawn_blocking(move || {
+            zkminer_netguard::HostFacts::gather_with(&o)
+        })
+        .await
+        {
             Ok(Ok(f)) => f,
             Ok(Err(e)) => {
                 tracing::warn!("network guard: re-reading this host's facts for the witness broker failed: {e}");
@@ -519,8 +631,10 @@ async fn refresh_facts(client: Arc<BrokerClient>, opts: zkminer_netguard::FactsO
             }
             Err(_) => continue,
         };
-        let zkminer_witness::ipc::ControlRequest::RefreshPrefixes { prefixes, own_addresses } =
-            zkminer_witness_broker::hostinfo::refresh_message_for(&facts, &deny)
+        let zkminer_witness::ipc::ControlRequest::RefreshPrefixes {
+            prefixes,
+            own_addresses,
+        } = zkminer_witness_broker::hostinfo::refresh_message_for(&facts, &deny)
         else {
             continue;
         };
@@ -534,7 +648,9 @@ async fn refresh_facts(client: Arc<BrokerClient>, opts: zkminer_netguard::FactsO
                 sent = now;
             }
             Err(ClientError::Closed | ClientError::Violation) => return,
-            Err(e) => tracing::warn!("network guard: refreshing the witness broker's host facts failed: {e}"),
+            Err(e) => tracing::warn!(
+                "network guard: refreshing the witness broker's host facts failed: {e}"
+            ),
         }
     }
 }
@@ -655,7 +771,10 @@ mod tests {
         // A file without the key is refused too (it is required).
         std::fs::write(
             &config,
-            format!("spool_dir = \"{}\"\n", zkminer_witness_broker::testkit::toml_path(&dir.path().join("spool"))),
+            format!(
+                "spool_dir = \"{}\"\n",
+                zkminer_witness_broker::testkit::toml_path(&dir.path().join("spool"))
+            ),
         )
         .unwrap();
         let e = match BrokerProcess::start(

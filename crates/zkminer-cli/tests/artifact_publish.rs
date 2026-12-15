@@ -16,7 +16,11 @@ struct Env {
 impl Env {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("config.toml"), "[chain]\nchain_id = 31337\n").unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[chain]\nchain_id = 31337\n",
+        )
+        .unwrap();
         // The smallest WASM module: the input check passes, so a run that gets past the descriptor
         // stops at the RPC (refused by the network guard: nothing connects).
         std::fs::write(dir.path().join("b.wasm"), b"\0asm\x01\0\0\0").unwrap();
@@ -25,14 +29,26 @@ impl Env {
     }
 
     /// `publish … --password-fd fd`, with `setup` run in the child before exec.
-    fn publish(&self, fd: &str, setup: impl FnMut() -> std::io::Result<()> + Send + Sync + 'static) -> Output {
+    fn publish(
+        &self,
+        fd: &str,
+        setup: impl FnMut() -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Output {
         let p = |n: &str| self.dir.path().join(n);
         let mut c = Command::new(env!("CARGO_BIN_EXE_zkminer"));
         c.arg("-c")
             .arg(p("config.toml"))
             .args(["artifact", "publish"])
             .arg(p("b.wasm"))
-            .args(["--kind", "builder", "--rpc-url", "http://127.0.0.1:1", "--chain-id", "31337", "--keystore"])
+            .args([
+                "--kind",
+                "builder",
+                "--rpc-url",
+                "http://127.0.0.1:1",
+                "--chain-id",
+                "31337",
+                "--keystore",
+            ])
             .arg(p("ks.json"))
             .args(["--password-fd", fd, "--yes"])
             .env("HOME", self.dir.path())
@@ -97,11 +113,17 @@ fn a_password_fd_must_be_a_pipe_or_a_file() {
     // A character device at fd 5.
     let null = std::fs::File::open("/dev/null").unwrap();
     let raw = null.as_raw_fd();
-    clean_failure(&env.publish("5", move || at_fd_5(raw)), "terminal or another device");
+    clean_failure(
+        &env.publish("5", move || at_fd_5(raw)),
+        "terminal or another device",
+    );
     // A regular file at fd 5 is taken: the run goes on, to the RPC (refused by the network guard
     // outside developer mode, before anything connects).
     std::fs::write(env.dir.path().join("pw"), "pw\n").unwrap();
     let pw = std::fs::File::open(env.dir.path().join("pw")).unwrap();
     let raw = pw.as_raw_fd();
-    clean_failure(&env.publish("5", move || at_fd_5(raw)), "refused by the network guard");
+    clean_failure(
+        &env.publish("5", move || at_fd_5(raw)),
+        "refused by the network guard",
+    );
 }

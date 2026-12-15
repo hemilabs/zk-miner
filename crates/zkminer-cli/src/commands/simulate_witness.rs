@@ -56,8 +56,8 @@ use serde::Serialize;
 
 use zkminer_chain::client::ChainClient;
 use zkminer_chain::da::{
-    conservative_fulfil_tx, da_bytes_upper_bound, estimate_fulfil_da_bytes, Backlog, DaCapPolicy, Decision, SealSpec,
-    STANDARD_FULFIL_DA_BYTES,
+    conservative_fulfil_tx, da_bytes_upper_bound, estimate_fulfil_da_bytes, Backlog, DaCapPolicy,
+    Decision, SealSpec, STANDARD_FULFIL_DA_BYTES,
 };
 use zkminer_chain::jobs::{fulfill_gas_formula, fulfill_job_hashed_calldata, HashedFulfil};
 use zkminer_config::ZkMinerConfig;
@@ -69,9 +69,9 @@ use zkminer_witness::verdict::SkipReason;
 use zkminer_witness_broker::client::ArtifactCharge;
 use zkminer_witness_host::abort::{AbortReason, AbortToken};
 use zkminer_witness_host::adversarial::{
-    fetch_through_job, framings, generic_mutations, host_input_checks, run_mutations, scheme_id_of, seed_for, Baseline,
-    CycleLimits, HostInputResult, Judge, Mutation, MutationOutcome, MutationResult, RpcCall, SchemeContext,
-    SchemeRegistry,
+    fetch_through_job, framings, generic_mutations, host_input_checks, run_mutations, scheme_id_of,
+    seed_for, Baseline, CycleLimits, HostInputResult, Judge, Mutation, MutationOutcome,
+    MutationResult, RpcCall, SchemeContext, SchemeRegistry,
 };
 use zkminer_witness_host::broker_proc::BrokerProcess;
 use zkminer_witness_host::paths;
@@ -458,7 +458,11 @@ pub struct WitnessReport {
 
 fn verdict_report(s: &Skip) -> Option<VerdictReport> {
     match s {
-        Skip::Verdict { reason, step, detail } => Some(VerdictReport::new(*reason, step.as_str(), detail)),
+        Skip::Verdict {
+            reason,
+            step,
+            detail,
+        } => Some(VerdictReport::new(*reason, step.as_str(), detail)),
         Skip::Aborted { .. } => None,
     }
 }
@@ -478,7 +482,8 @@ const NOT_CHECKED: [&str; 8] = [
 const NOT_CHECKED_BUILDER: &str =
     "builder availability via builderURIs or an operator mirror (--builder replaced the fetch)";
 /// With `--elf`: the ELF did not come the miner's way.
-const NOT_CHECKED_ELF: &str = "the ELF from the ProgramRegistry (--elf replaced the registry read and the download)";
+const NOT_CHECKED_ELF: &str =
+    "the ELF from the ProgramRegistry (--elf replaced the registry read and the download)";
 /// Without a configured maximum: the miner's own is card-derived.
 const NOT_CHECKED_CYCLES: &str =
     "guest cycles against a miner's own maximum, derived from its cards and proving timeout \
@@ -572,29 +577,49 @@ impl SimHost {
         let root = PathBuf::new();
         let spawner = Spawner::new().context("the spawner thread")?;
         let w = &config.witness;
-        let builder_binary = existing(paths::binary(w.builder_binary.as_deref(), paths::BUILDER_BINARY)?)?;
+        let builder_binary = existing(paths::binary(
+            w.builder_binary.as_deref(),
+            paths::BUILDER_BINARY,
+        )?)?;
         let execute_binary = existing(paths::binary(
-            opts.execute_worker.as_deref().or(w.execute_binary.as_deref()),
+            opts.execute_worker
+                .as_deref()
+                .or(w.execute_binary.as_deref()),
             paths::EXECUTE_BINARY,
         )?)?;
-        let broker_binary =
-            existing(paths::binary(config.broker.as_ref().and_then(|b| b.binary.as_deref()), paths::BROKER_BINARY)?)?;
+        let broker_binary = existing(paths::binary(
+            config.broker.as_ref().and_then(|b| b.binary.as_deref()),
+            paths::BROKER_BINARY,
+        )?)?;
         // The miner serves nothing without a passing sandbox self-test; neither does this.
         #[cfg(target_os = "linux")]
         {
-            let probe = existing(paths::binary(None, zkminer_witness_sandbox::probe::PROBE_BINARY)?)?;
+            let probe = existing(paths::binary(
+                None,
+                zkminer_witness_sandbox::probe::PROBE_BINARY,
+            )?)?;
             let mode = match w.sandbox_mode {
-                zkminer_config::witness::SandboxModeConfig::System => zkminer_witness_sandbox::SandboxMode::System,
-                zkminer_config::witness::SandboxModeConfig::Rootless => zkminer_witness_sandbox::SandboxMode::Rootless,
+                zkminer_config::witness::SandboxModeConfig::System => {
+                    zkminer_witness_sandbox::SandboxMode::System
+                }
+                zkminer_config::witness::SandboxModeConfig::Rootless => {
+                    zkminer_witness_sandbox::SandboxMode::Rootless
+                }
             };
             let (p, s) = (probe, secret.to_path_buf());
-            let report =
-                tokio::time::timeout(SETUP_BOUND, spawner.run_async(move || zkminer_witness_sandbox::self_test(mode, &p, &s)))
-                    .await
-                    .context("the sandbox self-test did not finish")??;
+            let report = tokio::time::timeout(
+                SETUP_BOUND,
+                spawner.run_async(move || zkminer_witness_sandbox::self_test(mode, &p, &s)),
+            )
+            .await
+            .context("the sandbox self-test did not finish")??;
             if !report.passed() {
-                let failed: Vec<String> =
-                    report.checks.iter().filter(|c| !c.passed).map(|c| format!("{}: {}", c.name, c.detail)).collect();
+                let failed: Vec<String> = report
+                    .checks
+                    .iter()
+                    .filter(|c| !c.passed)
+                    .map(|c| format!("{}: {}", c.name, c.detail))
+                    .collect();
                 bail!("the sandbox self-test failed: {}", failed.join("; "));
             }
         }
@@ -617,23 +642,47 @@ impl SimHost {
             .map_err(|e| anyhow::anyhow!("the execute worker's build handshake: {e}"))?;
         let cache = match &opts.cache_dir {
             Some(d) => d.clone(),
-            None => dirs::home_dir().context("no home directory: pass --cache-dir")?.join(".zkminer").join("simulate"),
+            None => dirs::home_dir()
+                .context("no home directory: pass --cache-dir")?
+                .join(".zkminer")
+                .join("simulate"),
         };
         // Absolute: the store and every derived broker configuration name paths the sandboxed
         // processes (which run in `/`) must find.
         let cache = std::path::absolute(&cache).with_context(|| format!("{}", cache.display()))?;
-        let work = cache.join("witness-runs").join(format!("{}-{}", std::process::id(), chrono::Utc::now().timestamp_millis()));
-        std::fs::create_dir_all(work.join("store")).with_context(|| format!("creating {}", work.display()))?;
+        let work = cache.join("witness-runs").join(format!(
+            "{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_millis()
+        ));
+        std::fs::create_dir_all(work.join("store"))
+            .with_context(|| format!("creating {}", work.display()))?;
         let store_dir = work.join("store");
         let chain_id = config.chain.chain_id;
         let id = Store::init(
             &store_dir,
-            &StoreIdentityInit { chain_id, router, prover, require_dedicated_mount: false, allow_any_filesystem: true },
+            &StoreIdentityInit {
+                chain_id,
+                router,
+                prover,
+                require_dedicated_mount: false,
+                allow_any_filesystem: true,
+            },
         )
-        .map_err(|e| anyhow::anyhow!("a throwaway retention store at {}: {e}", store_dir.display()))?;
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "a throwaway retention store at {}: {e}",
+                store_dir.display()
+            )
+        })?;
         let store = Store::open(
             &store_dir,
-            &ExpectedIdentity { chain_id, router, prover, store_uuid: id.store_uuid },
+            &ExpectedIdentity {
+                chain_id,
+                router,
+                prover,
+                store_uuid: id.store_uuid,
+            },
             StoreOptions {
                 quota_bytes: STORE_QUOTA_BYTES,
                 quota_inodes: 100_000,
@@ -695,14 +744,29 @@ impl SimHost {
 
     /// A broker on `broker_config`, after its self-test (and the connector's) passed.
     async fn broker(&self, config: &ZkMinerConfig, broker_config: &Path) -> Result<BrokerProcess> {
-        let b = BrokerProcess::start(&self.spawner, &self.broker_binary, broker_config, &self.root, self.broker_memory, config)
-            .with_context(|| format!("starting the broker on {}", broker_config.display()))?;
-        let r = tokio::time::timeout(SETUP_BOUND, zkminer_witness_host::broker_proc::self_test(&b.client, &b.connector))
-            .await
-            .context("the broker self-test did not finish")?
-            .map_err(|e| anyhow::anyhow!("the broker self-test: {e}"))?;
+        let b = BrokerProcess::start(
+            &self.spawner,
+            &self.broker_binary,
+            broker_config,
+            &self.root,
+            self.broker_memory,
+            config,
+        )
+        .with_context(|| format!("starting the broker on {}", broker_config.display()))?;
+        let r = tokio::time::timeout(
+            SETUP_BOUND,
+            zkminer_witness_host::broker_proc::self_test(&b.client, &b.connector),
+        )
+        .await
+        .context("the broker self-test did not finish")?
+        .map_err(|e| anyhow::anyhow!("the broker self-test: {e}"))?;
         if !r.ok {
-            let failed: Vec<String> = r.checks.iter().filter(|(_, ok)| !ok).map(|(c, _)| format!("{c:?}")).collect();
+            let failed: Vec<String> = r
+                .checks
+                .iter()
+                .filter(|(_, ok)| !ok)
+                .map(|(c, _)| format!("{c:?}"))
+                .collect();
             bail!("the broker self-test failed: {}", failed.join(", "));
         }
         Ok(b)
@@ -770,7 +834,10 @@ impl PipelineHooks for SimHooks {
     /// is `NotAdmitted` there, deferred for ever.
     fn admit_artifact_charge(&self, charge: ArtifactCharge) -> HookFuture<'_, bool> {
         let ok = self.budget.admits(charge.length, charge.chunks);
-        self.charges.lock().unwrap_or_else(|p| p.into_inner()).push(charge);
+        self.charges
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(charge);
         Box::pin(async move { ok })
     }
 
@@ -791,18 +858,30 @@ impl PipelineHooks for SimHooks {
     fn guest_elf(&self) -> HookFuture<'_, Result<Vec<u8>, (SkipReason, String)>> {
         Box::pin(async move {
             let Some(client) = &self.client else {
-                return Err((SkipReason::ElfUnavailable, "no --elf, and no chain client to read the ProgramRegistry".into()));
+                return Err((
+                    SkipReason::ElfUnavailable,
+                    "no --elf, and no chain client to read the ProgramRegistry".into(),
+                ));
             };
             let fetch = async {
-                let info = client.get_program_info(self.program_id).await.map_err(|e| format!("the ProgramRegistry: {e:#}"))?;
-                zkminer_chain::programs::download_elf(client.elf_fetcher(), &info.storage_uris, info.elf_hash)
+                let info = client
+                    .get_program_info(self.program_id)
                     .await
-                    .map_err(|e| format!("{e:#}"))
+                    .map_err(|e| format!("the ProgramRegistry: {e:#}"))?;
+                zkminer_chain::programs::download_elf(
+                    client.elf_fetcher(),
+                    &info.storage_uris,
+                    info.elf_hash,
+                )
+                .await
+                .map_err(|e| format!("{e:#}"))
             };
             let elf = match tokio::time::timeout(ELF_FETCH_BOUND, fetch).await {
                 Ok(Ok(elf)) => elf,
                 Ok(Err(e)) => return Err((SkipReason::ElfUnavailable, redact_urls(&e))),
-                Err(_) => return Err((SkipReason::ElfUnavailable, "the ELF fetch timed out".into())),
+                Err(_) => {
+                    return Err((SkipReason::ElfUnavailable, "the ELF fetch timed out".into()))
+                }
             };
             *self.fetched_elf.lock().unwrap_or_else(|p| p.into_inner()) = Some(elf.clone());
             Ok(elf)
@@ -816,16 +895,29 @@ impl PipelineHooks for SimHooks {
 /// The two providers of a differential run: `--providers`, else the first two `[[evm_rpc]]` entries
 /// of `broker_config` that serve the job's first `evm-rpc/v1` chain. `Err` says why there are not
 /// two.
-fn pick_providers(broker_config: &toml::Value, chain: Option<u64>, asked: Option<&[String]>) -> Result<[String; 2], String> {
-    let entries = broker_config.get("evm_rpc").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+fn pick_providers(
+    broker_config: &toml::Value,
+    chain: Option<u64>,
+    asked: Option<&[String]>,
+) -> Result<[String; 2], String> {
+    let entries = broker_config
+        .get("evm_rpc")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
     let alias = |e: &toml::Value| e.get("alias").and_then(|a| a.as_str()).map(str::to_string);
     if let Some(asked) = asked {
         if asked.len() != 2 || asked[0] == asked[1] {
             return Err("--providers names exactly two different aliases".into());
         }
         for a in asked {
-            if !entries.iter().any(|e| alias(e).as_deref() == Some(a.as_str())) {
-                return Err(format!("no [[evm_rpc]] entry {a:?} in the broker configuration"));
+            if !entries
+                .iter()
+                .any(|e| alias(e).as_deref() == Some(a.as_str()))
+            {
+                return Err(format!(
+                    "no [[evm_rpc]] entry {a:?} in the broker configuration"
+                ));
             }
         }
         return Ok([asked[0].clone(), asked[1].clone()]);
@@ -854,7 +946,9 @@ fn broker_config_for(
     spool: &Path,
 ) -> Result<String> {
     let mut v = broker_config.clone();
-    let t = v.as_table_mut().context("the broker configuration is not a table")?;
+    let t = v
+        .as_table_mut()
+        .context("the broker configuration is not a table")?;
     let absolute = |entry: &mut toml::Value| {
         if let Some(k) = entry.get_mut("key_file") {
             if let Some(p) = k.as_str().map(Path::new).filter(|p| p.is_relative()) {
@@ -882,11 +976,19 @@ fn broker_config_for(
         let kept: Vec<toml::Value> = t
             .get("evm_rpc")
             .and_then(|e| e.as_array())
-            .map(|a| a.iter().filter(|e| e.get("alias").and_then(|x| x.as_str()) == Some(alias)).cloned().collect())
+            .map(|a| {
+                a.iter()
+                    .filter(|e| e.get("alias").and_then(|x| x.as_str()) == Some(alias))
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         t.insert("evm_rpc".into(), toml::Value::Array(kept));
     }
-    t.insert("spool_dir".into(), toml::Value::String(spool.display().to_string()));
+    t.insert(
+        "spool_dir".into(),
+        toml::Value::String(spool.display().to_string()),
+    );
     Ok(toml::to_string(&v)?)
 }
 
@@ -966,8 +1068,11 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
-    let mut f = options.open(path).with_context(|| format!("creating {}", path.display()))?;
-    f.write_all(text.as_bytes()).with_context(|| format!("writing {}", path.display()))
+    let mut f = options
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    f.write_all(text.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 /// The broker configuration file, parsed, and the directory its relative `key_file`s are read from.
@@ -1075,7 +1180,12 @@ pub fn configured_card_po2s(
             if !cards.iter().any(|(d, _)| *d == row.device_id) {
                 cards.push((row.device_id.clone(), po2));
                 // A CPU slot has no VRAM: the miner sizes it as one of unknown VRAM.
-                let under = risc0_job_po2(over, Some(row), Some(RISC0_JOB_MIN_VRAM_BYTES_UNMEASURED - 1), "");
+                let under = risc0_job_po2(
+                    over,
+                    Some(row),
+                    Some(RISC0_JOB_MIN_VRAM_BYTES_UNMEASURED - 1),
+                    "",
+                );
                 if row.device_id != "cpu" && under != Some(po2) {
                     small.push((row.device_id.clone(), under));
                 }
@@ -1201,9 +1311,12 @@ fn cycle_limit_report(
 fn header_length(w_head: &[u8], asked: Option<usize>) -> (Option<usize>, Option<String>) {
     let declared = scheme_registry().header_bytes(w_head);
     match (declared, asked) {
-        (Some((id, h)), Some(a)) if a != h => {
-            (Some(h.max(a)), Some(format!("scheme {id} W ({h}) and --header-bytes ({a}): the larger")))
-        }
+        (Some((id, h)), Some(a)) if a != h => (
+            Some(h.max(a)),
+            Some(format!(
+                "scheme {id} W ({h}) and --header-bytes ({a}): the larger"
+            )),
+        ),
         (Some((id, h)), _) => (Some(h), Some(format!("scheme {id} W"))),
         (None, Some(a)) => (Some(a), Some("--header-bytes".into())),
         (None, None) => (None, None),
@@ -1232,7 +1345,13 @@ struct SuccessFacts<'a> {
 
 /// Fills `r` from a published simulation.
 fn fill_success(r: &mut WitnessReport, s: &Simulated, d: &JobDescriptor, f: SuccessFacts<'_>) {
-    let SuccessFacts { declared, host_max_cycles, host_max_source, charges, header_bytes } = f;
+    let SuccessFacts {
+        declared,
+        host_max_cycles,
+        host_max_source,
+        charges,
+        header_bytes,
+    } = f;
     let b = &s.builder;
     r.builder = Some(BuilderReport {
         artifact_origin: match b.artifact_origin {
@@ -1251,7 +1370,12 @@ fn fill_success(r: &mut WitnessReport, s: &Simulated, d: &JobDescriptor, f: Succ
         wall_ms: b.wall.as_millis() as u64,
         memory_peak_bytes: b.memory_peak,
     });
-    r.witness = Some(WitnessFacts { bytes: s.w_len, sha256: s.w_sha256, input_sha256: s.input_sha256, prefix: s.prefix });
+    r.witness = Some(WitnessFacts {
+        bytes: s.w_len,
+        sha256: s.w_sha256,
+        input_sha256: s.input_sha256,
+        prefix: s.prefix,
+    });
     r.per_po2 = s
         .per_po2
         .iter()
@@ -1265,11 +1389,20 @@ fn fill_success(r: &mut WitnessReport, s: &Simulated, d: &JobDescriptor, f: Succ
         .collect();
     r.cycles = Some(CyclesReport {
         declared_max_guest_cycles: declared.maxGuestCycles.to_string(),
-        measured: s.per_po2.iter().map(|p| p.cycles).max().map(|c| c.to_string()),
+        measured: s
+            .per_po2
+            .iter()
+            .map(|p| p.cycles)
+            .max()
+            .map(|c| c.to_string()),
         host_max_guest_cycles: host_max_cycles.to_string(),
         host_max_source,
     });
-    let statement = if s.prefix { &s.journal[PREFIX_BYTES.min(s.journal.len())..] } else { &s.journal[..] };
+    let statement = if s.prefix {
+        &s.journal[PREFIX_BYTES.min(s.journal.len())..]
+    } else {
+        &s.journal[..]
+    };
     let report = check_binding(&CheckInput {
         journal_fields: d.journalFields,
         expected_journal_hash: Some(d.expectedJournalHash),
@@ -1322,12 +1455,29 @@ async fn fulfil_report(
     let calldata_bytes = calldata.len();
     let tx_len = conservative_fulfil_tx(chain_id, router, calldata).len();
     let (estimated, source) = match client {
-        Some(c) => match tokio::time::timeout(Duration::from_secs(30), estimate_fulfil_da_bytes(c, job_id, &fulfil, journal, &seal)).await {
+        Some(c) => match tokio::time::timeout(
+            Duration::from_secs(30),
+            estimate_fulfil_da_bytes(c, job_id, &fulfil, journal, &seal),
+        )
+        .await
+        {
             Ok(Ok(e)) => (e.estimated_bytes, "GasPriceOracle".to_string()),
-            Ok(Err(e)) => (da_bytes_upper_bound(tx_len), format!("upper bound (GasPriceOracle failed: {})", redact_urls(&format!("{e:#}")))),
-            Err(_) => (da_bytes_upper_bound(tx_len), "upper bound (GasPriceOracle timed out)".into()),
+            Ok(Err(e)) => (
+                da_bytes_upper_bound(tx_len),
+                format!(
+                    "upper bound (GasPriceOracle failed: {})",
+                    redact_urls(&format!("{e:#}"))
+                ),
+            ),
+            Err(_) => (
+                da_bytes_upper_bound(tx_len),
+                "upper bound (GasPriceOracle timed out)".into(),
+            ),
         },
-        None => (da_bytes_upper_bound(tx_len), "upper bound (no chain RPC)".into()),
+        None => (
+            da_bytes_upper_bound(tx_len),
+            "upper bound (no chain RPC)".into(),
+        ),
     };
     FulfilReport {
         calldata_bytes,
@@ -1415,7 +1565,10 @@ fn adversarial_verdict(
 }
 
 fn counts(m: &[MutationResult]) -> MutationCounts {
-    let mut c = MutationCounts { total: m.len(), ..Default::default() };
+    let mut c = MutationCounts {
+        total: m.len(),
+        ..Default::default()
+    };
     for r in m {
         match r.outcome {
             MutationOutcome::RejectedInGuest { .. } => c.rejected_in_guest += 1,
@@ -1445,7 +1598,10 @@ fn coverage(binding: &BindingReport, expected: B256, source: Option<String>) -> 
             "a 0-byte header: every journal header starts with its 32-byte scheme word".to_string(),
         )
     } else if let Some(h) = h.filter(|&h| h > binding.statement_bytes) {
-        Some(format!("the header is {h} bytes, longer than the {}-byte statement", binding.statement_bytes))
+        Some(format!(
+            "the header is {h} bytes, longer than the {}-byte statement",
+            binding.statement_bytes
+        ))
     } else if !binding.header_free.is_empty() {
         Some(format!(
             "the binding leaves {} of the header's {} bytes free ({:?}): each is a value the prover chooses, with a \
@@ -1500,29 +1656,43 @@ fn prepare(config_path: Option<&Path>, opts: &WitnessSimOptions) -> Result<Prepa
     let file = DescriptorFile::load(&opts.descriptor)?;
     let descriptor = file.descriptor();
     let descriptor_hash = zkminer_chain::descriptor::compute_descriptor_hash(&descriptor);
-    let router: Address = config
-        .contracts
-        .hemi_prove
-        .parse()
-        .with_context(|| format!("contracts.hemi_prove {:?} is not an address", config.contracts.hemi_prove))?;
+    let router: Address = config.contracts.hemi_prove.parse().with_context(|| {
+        format!(
+            "contracts.hemi_prove {:?} is not an address",
+            config.contracts.hemi_prove
+        )
+    })?;
     let read = |p: &Option<PathBuf>| -> Result<Option<Vec<u8>>> {
-        p.as_ref().map(|p| std::fs::read(p).with_context(|| format!("reading {}", p.display()))).transpose()
+        p.as_ref()
+            .map(|p| std::fs::read(p).with_context(|| format!("reading {}", p.display())))
+            .transpose()
     };
     let broker_config = match (&opts.broker_config, &config.broker) {
         (Some(p), _) => p.clone(),
         (None, Some(b)) => b.config.clone(),
-        (None, None) => bail!("no broker configuration: pass --broker-config, or set [broker] config"),
+        (None, None) => {
+            bail!("no broker configuration: pass --broker-config, or set [broker] config")
+        }
     };
     // The self-test proves no sandbox can read a file outside its grants: the configuration when
     // there is one, else the descriptor file.
-    let config_file = config_path.map(PathBuf::from).unwrap_or_else(ZkMinerConfig::default_path);
-    let secret = if config_file.is_file() { config_file } else { opts.descriptor.clone() };
+    let config_file = config_path
+        .map(PathBuf::from)
+        .unwrap_or_else(ZkMinerConfig::default_path);
+    let secret = if config_file.is_file() {
+        config_file
+    } else {
+        opts.descriptor.clone()
+    };
     // Absolute: the probes run in `/`.
     let secret = std::path::absolute(&secret).with_context(|| format!("{}", secret.display()))?;
     Ok(Prepared {
         job_id: file.job_id_or_default(),
         caller: file.caller.unwrap_or(Address::ZERO),
-        prover: opts.prover.or(config.witness.prover_address).unwrap_or(Address::ZERO),
+        prover: opts
+            .prover
+            .or(config.witness.prover_address)
+            .unwrap_or(Address::ZERO),
         builder: read(&opts.builder)?,
         elf: read(&opts.elf)?,
         config,
@@ -1535,7 +1705,12 @@ fn prepare(config_path: Option<&Path>, opts: &WitnessSimOptions) -> Result<Prepa
 }
 
 /// Runs the pipeline once on `ctx` for the prepared job.
-async fn run_pipeline(p: &Prepared, ctx: &HostContext, hooks: &SimHooks, current_block: u64) -> Result<Simulated, Skip> {
+async fn run_pipeline(
+    p: &Prepared,
+    ctx: &HostContext,
+    hooks: &SimHooks,
+    current_block: u64,
+) -> Result<Simulated, Skip> {
     let job = JobInput {
         job_id: p.job_id,
         descriptor: &p.descriptor,
@@ -1586,7 +1761,11 @@ fn hooks_and_context(
     );
     let id = p.descriptor.programId;
     ctx.image_id_fn = Arc::new(move |b: &[u8]| {
-        slot.lock().unwrap_or_else(|e| e.into_inner()).as_deref().filter(|e| *e == b).map(|_| id)
+        slot.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            .filter(|e| *e == b)
+            .map(|_| id)
     });
     (hooks, ctx)
 }
@@ -1601,7 +1780,11 @@ pub async fn run(config_path: Option<&Path>, opts: WitnessSimOptions) -> Result<
             tracing::warn!(
                 "simulate: no chain client ({}): the fulfil's DA size is an upper bound{}",
                 redact_urls(&format!("{e:#}")),
-                if p.elf.is_none() { ", and the ELF cannot be read from the ProgramRegistry" } else { "" }
+                if p.elf.is_none() {
+                    ", and the ELF cannot be read from the ProgramRegistry"
+                } else {
+                    ""
+                }
             );
             None
         }
@@ -1665,7 +1848,11 @@ pub async fn run(config_path: Option<&Path>, opts: WitnessSimOptions) -> Result<
         journal: None,
         binding: None,
         fulfil: None,
-        admission: admission_parameters(&p.config, &host_maxima(w, host_max_cycles), host_max_source),
+        admission: admission_parameters(
+            &p.config,
+            &host_maxima(w, host_max_cycles),
+            host_max_source,
+        ),
         timings: None,
         not_checked,
         adversarial: None,
@@ -1673,7 +1860,12 @@ pub async fn run(config_path: Option<&Path>, opts: WitnessSimOptions) -> Result<
         protocol_version: zkminer_prover_protocol::PROTOCOL_VERSION,
     };
 
-    let broker = host.broker(&p.config, &host.own_broker_config(&broker_toml, "main", None)?).await?;
+    let broker = host
+        .broker(
+            &p.config,
+            &host.own_broker_config(&broker_toml, "main", None)?,
+        )
+        .await?;
     let (hooks, ctx) = hooks_and_context(
         &p,
         &host,
@@ -1702,11 +1894,24 @@ pub async fn run(config_path: Option<&Path>, opts: WitnessSimOptions) -> Result<
     let simulated = match result {
         Ok(s) => {
             report.outcome = "simulated";
-            let charges = hooks.charges.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|c| (c.length, c.chunks)).collect();
-            let (header_bytes, source) = header_length(&w_head(&host.store, &s.bundle), opts.header_bytes);
+            let charges = hooks
+                .charges
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|c| (c.length, c.chunks))
+                .collect();
+            let (header_bytes, source) =
+                header_length(&w_head(&host.store, &s.bundle), opts.header_bytes);
             header_source = source;
             if let Some(declared) = &declared {
-                let facts = SuccessFacts { declared, host_max_cycles, host_max_source, charges, header_bytes };
+                let facts = SuccessFacts {
+                    declared,
+                    host_max_cycles,
+                    host_max_source,
+                    charges,
+                    header_bytes,
+                };
                 fill_success(&mut report, &s, &p.descriptor, facts);
             }
             let fulfil = fulfil_report(
@@ -1722,13 +1927,21 @@ pub async fn run(config_path: Option<&Path>, opts: WitnessSimOptions) -> Result<
             // The claim gate's DA check (§5.2 step 7): the miner skips a fulfil over its cap.
             if let Some(why) = da_cap_check(fulfil.cap_bytes, fulfil.estimated_da_bytes) {
                 report.outcome = "skipped";
-                report.verdict = Some(VerdictReport::new(SkipReason::FulfilDaTooLarge, "claim_gate", &why));
+                report.verdict = Some(VerdictReport::new(
+                    SkipReason::FulfilDaTooLarge,
+                    "claim_gate",
+                    &why,
+                ));
             }
             report.fulfil = Some(fulfil);
             Some(s)
         }
         Err(skip) => {
-            report.outcome = if matches!(skip, Skip::Aborted { .. }) { "aborted" } else { "skipped" };
+            report.outcome = if matches!(skip, Skip::Aborted { .. }) {
+                "aborted"
+            } else {
+                "skipped"
+            };
             report.verdict = verdict_report(&skip);
             None
         }
@@ -1736,7 +1949,11 @@ pub async fn run(config_path: Option<&Path>, opts: WitnessSimOptions) -> Result<
 
     // A job the miner would skip is not attacked: its verdict is the answer.
     if let (Some(adv), Some(s), "simulated") = (&opts.adversarial, &simulated, report.outcome) {
-        let elf = hooks.fetched_elf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let elf = hooks
+            .fetched_elf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let binding = report.binding.clone();
         match (elf, binding) {
             (Some(elf), Some(binding)) => {
@@ -1762,12 +1979,17 @@ pub async fn run(config_path: Option<&Path>, opts: WitnessSimOptions) -> Result<
 
     let text = serde_json::to_string_pretty(&report)?;
     match &opts.out {
-        Some(path) => std::fs::write(path, text + "\n").with_context(|| format!("writing {}", path.display()))?,
+        Some(path) => std::fs::write(path, text + "\n")
+            .with_context(|| format!("writing {}", path.display()))?,
         None => println!("{text}"),
     }
     drop(host);
     if report.outcome != "simulated" {
-        let v = report.verdict.as_ref().map(|v| format!("{:?} at {}", v.reason, v.step)).unwrap_or_else(|| report.outcome.into());
+        let v = report
+            .verdict
+            .as_ref()
+            .map(|v| format!("{:?} at {}", v.reason, v.step))
+            .unwrap_or_else(|| report.outcome.into());
         let over_cap = report
             .verdict
             .as_ref()
@@ -1840,7 +2062,10 @@ struct Adversary<'a> {
 
 /// A token that fires when `main` does or at `deadline`, whichever is first; the task watching for
 /// it is aborted with the returned handle.
-fn deadline_token(main: &AbortToken, deadline: Instant) -> (AbortToken, tokio::task::JoinHandle<()>) {
+fn deadline_token(
+    main: &AbortToken,
+    deadline: Instant,
+) -> (AbortToken, tokio::task::JoinHandle<()>) {
     let t = AbortToken::new();
     let (fire, main) = (t.clone(), main.clone());
     let watcher = tokio::spawn(async move {
@@ -1893,7 +2118,11 @@ impl Adversary<'_> {
                 budget_secs: adv.budget.as_secs(),
                 elapsed_secs: started.elapsed().as_secs_f64(),
                 run_seed: String::new(),
-                scheme: SchemeReport { id: None, name: None, status: "not run".into() },
+                scheme: SchemeReport {
+                    id: None,
+                    name: None,
+                    status: "not run".into(),
+                },
                 framings: Vec::new(),
                 counts: MutationCounts::default(),
                 mutations: Vec::new(),
@@ -1908,7 +2137,9 @@ impl Adversary<'_> {
             let (store, bundle) = (self.host.store.clone(), s.bundle);
             tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
                 use std::io::Read;
-                let mut f = store.open_w(&bundle).map_err(|e| anyhow::anyhow!("reading W back: {e}"))?;
+                let mut f = store
+                    .open_w(&bundle)
+                    .map_err(|e| anyhow::anyhow!("reading W back: {e}"))?;
                 let mut w = Vec::new();
                 f.read_to_end(&mut w)?;
                 Ok(w)
@@ -1920,7 +2151,11 @@ impl Adversary<'_> {
             "the W read back is not the W the bundle records"
         );
         let prefix = guest_input_prefix(p.descriptor.journalFields, p.job_id, p.prover);
-        let statement = if prefix.is_some() { &s.journal[PREFIX_BYTES.min(s.journal.len())..] } else { &s.journal[..] };
+        let statement = if prefix.is_some() {
+            &s.journal[PREFIX_BYTES.min(s.journal.len())..]
+        } else {
+            &s.journal[..]
+        };
         let seed = seed_for(&w, 0x7a6b_6d69_6e65_7231);
         let max = adv.max_mutations.min(MAX_MUTATIONS);
 
@@ -1932,18 +2167,35 @@ impl Adversary<'_> {
         let scheme_id = adv.scheme.or_else(|| scheme_id_of(statement));
         let mut structured: Option<zkminer_witness_host::adversarial::Mutations<'_>> = None;
         let scheme = match scheme_id {
-            None => SchemeReport { id: None, name: None, status: "no scheme id in the header (pass --scheme)".into() },
+            None => SchemeReport {
+                id: None,
+                name: None,
+                status: "no scheme id in the header (pass --scheme)".into(),
+            },
             Some(id) => match registry.get(id) {
-                None => SchemeReport { id: Some(id), name: None, status: "no structured mutations registered for this scheme".into() },
+                None => SchemeReport {
+                    id: Some(id),
+                    name: None,
+                    status: "no structured mutations registered for this scheme".into(),
+                },
                 Some(m) => {
                     // What the scheme needs from outside W (the parent's header), through the job's
                     // own evm-rpc source, as a builder's fetches go.
                     let answers = match m.requests(&w) {
-                        Ok(calls) if !calls.is_empty() => self.scheme_answers(&calls, deadline).await,
+                        Ok(calls) if !calls.is_empty() => {
+                            self.scheme_answers(&calls, deadline).await
+                        }
                         _ => Vec::new(),
                     };
                     let fetched = answers.iter().filter(|a| a.is_some()).count();
-                    match m.mutations(&w, &SchemeContext { statement, seed, answers: &answers }) {
+                    match m.mutations(
+                        &w,
+                        &SchemeContext {
+                            statement,
+                            seed,
+                            answers: &answers,
+                        },
+                    ) {
                         Ok(ms) => {
                             structured = Some(ms);
                             SchemeReport {
@@ -1955,17 +2207,28 @@ impl Adversary<'_> {
                                 ),
                             }
                         }
-                        Err(e) => SchemeReport { id: Some(id), name: Some(m.name().into()), status: e },
+                        Err(e) => SchemeReport {
+                            id: Some(id),
+                            name: Some(m.name().into()),
+                            status: e,
+                        },
                     }
                 }
             },
         };
-        let scheme_room = max.saturating_sub(generic.len().min(max / 4)).min(SCHEME_MUTATIONS);
+        let scheme_room = max
+            .saturating_sub(generic.len().min(max / 4))
+            .min(SCHEME_MUTATIONS);
         let plan: Box<dyn Iterator<Item = Mutation<'_>> + Send + '_> = match structured {
             Some(ms) => Box::new(ms.take(scheme_room).chain(generic)),
             None => Box::new(generic.into_iter()),
         };
-        let judge = Judge { descriptor: &p.descriptor, job_id: p.job_id, prover: p.prover, baseline_journal: &s.journal };
+        let judge = Judge {
+            descriptor: &p.descriptor,
+            job_id: p.job_id,
+            prover: p.prover,
+            baseline_journal: &s.journal,
+        };
         let (attack_cap, attack_cap_source) = attack_cycle_cap(
             host_max_guest_cycles(&p.config, self.opts),
             s.limits.maxGuestCycles,
@@ -1997,7 +2260,10 @@ impl Adversary<'_> {
         let results = run_mutations(&baseline, plan, max).await;
 
         for m in &results {
-            if let MutationOutcome::SoundnessFailure { first_difference, .. } = &m.outcome {
+            if let MutationOutcome::SoundnessFailure {
+                first_difference, ..
+            } = &m.outcome
+            {
                 failures.push(format!(
                     "mutation {} ({}): the journal changed at byte {first_difference} and still satisfies the binding{}",
                     m.id,
@@ -2015,10 +2281,16 @@ impl Adversary<'_> {
             }
         }
         if differential.soundness_failure {
-            failures.push("differential: two providers gave different journals that both satisfy the binding".into());
+            failures.push(
+                "differential: two providers gave different journals that both satisfy the binding"
+                    .into(),
+            );
         }
         let mut notes = Vec::new();
-        if results.iter().any(|m| m.kind == "append" && m.outcome == MutationOutcome::IdenticalJournal) {
+        if results
+            .iter()
+            .any(|m| m.kind == "append" && m.outcome == MutationOutcome::IdenticalJournal)
+        {
             notes.push(
                 "the guest accepted W with trailing bytes and committed the same journal: sound, but a prelude's \
                  finish() asserting W was consumed in full (plan §8.3) would refuse it"
@@ -2043,7 +2315,10 @@ impl Adversary<'_> {
                 scheme.status
             ));
         }
-        let undecided = results.iter().filter(|m| matches!(m.outcome, MutationOutcome::Inconclusive { .. })).count();
+        let undecided = results
+            .iter()
+            .filter(|m| matches!(m.outcome, MutationOutcome::Inconclusive { .. }))
+            .count();
         if coverage.whole_journal && undecided > 0 {
             notes.push(format!(
                 "{undecided} mutation(s) did not run to a journal here; under FULL the router refuses every journal but the \
@@ -2063,7 +2338,10 @@ impl Adversary<'_> {
             elapsed_secs: started.elapsed().as_secs_f64(),
             run_seed: format!("{seed:#018x}"),
             scheme,
-            framings: framings(&w).iter().map(|f| format!("{} ({} items)", f.name, f.items.len())).collect(),
+            framings: framings(&w)
+                .iter()
+                .map(|f| format!("{} ({} items)", f.name, f.items.len()))
+                .collect(),
             counts: counts(&results),
             mutations: results,
             host_inputs,
@@ -2074,37 +2352,78 @@ impl Adversary<'_> {
     }
 
     /// The answers to a scheme's calls, through the job's first `evm-rpc/v1` capability.
-    async fn scheme_answers(&self, calls: &[RpcCall], deadline: Instant) -> Vec<Option<serde_json::Value>> {
-        let Ok(env) = decode(&self.p.descriptor.inputData) else { return vec![None; calls.len()] };
-        let Some(cap) = env.capabilities.iter().position(|c| matches!(c, CapabilityKind::EvmRpcV1 { .. })) else {
+    async fn scheme_answers(
+        &self,
+        calls: &[RpcCall],
+        deadline: Instant,
+    ) -> Vec<Option<serde_json::Value>> {
+        let Ok(env) = decode(&self.p.descriptor.inputData) else {
             return vec![None; calls.len()];
         };
-        let sources = env.job.sources.iter().map(|c| (c.class, c.config.to_vec())).collect();
-        fetch_through_job(&self.ctx.broker, self.p.caller, sources, cap as u32, calls, deadline).await
+        let Some(cap) = env
+            .capabilities
+            .iter()
+            .position(|c| matches!(c, CapabilityKind::EvmRpcV1 { .. }))
+        else {
+            return vec![None; calls.len()];
+        };
+        let sources = env
+            .job
+            .sources
+            .iter()
+            .map(|c| (c.class, c.config.to_vec()))
+            .collect();
+        fetch_through_job(
+            &self.ctx.broker,
+            self.p.caller,
+            sources,
+            cap as u32,
+            calls,
+            deadline,
+        )
+        .await
     }
 
     /// The whole pipeline against each of two providers (one po2: the journals are compared, not the
     /// po2s), each from a broker configuration holding only that provider. Each run, its broker's
     /// start included, ends at the deadline: a token fires there and kills the run's sandboxes.
-    async fn differential(&self, adv: &AdversarialOptions, s: &Simulated, deadline: Instant) -> DifferentialReport {
+    async fn differential(
+        &self,
+        adv: &AdversarialOptions,
+        s: &Simulated,
+        deadline: Instant,
+    ) -> DifferentialReport {
         let p = self.p;
-        let mut report = DifferentialReport { runs: Vec::new(), w_same: None, journal_same: None, soundness_failure: false, note: None };
+        let mut report = DifferentialReport {
+            runs: Vec::new(),
+            w_same: None,
+            journal_same: None,
+            soundness_failure: false,
+            note: None,
+        };
         let chain = decode(&p.descriptor.inputData).ok().and_then(|e| {
             e.capabilities.iter().find_map(|c| match c {
                 CapabilityKind::EvmRpcV1 { chain_id, .. } => Some(*chain_id),
                 _ => None,
             })
         });
-        let providers = match pick_providers(&self.broker_toml.value, chain, adv.providers.as_deref()) {
-            Ok(v) => v,
-            Err(e) => {
-                report.note = Some(format!("not run: {e}"));
-                return report;
-            }
-        };
+        let providers =
+            match pick_providers(&self.broker_toml.value, chain, adv.providers.as_deref()) {
+                Ok(v) => v,
+                Err(e) => {
+                    report.note = Some(format!("not run: {e}"));
+                    return report;
+                }
+            };
         let mut outcomes: Vec<Option<(B256, Vec<u8>, bool)>> = Vec::new();
         for alias in providers {
-            let mut run = ProviderRun { alias: alias.clone(), outcome: "not_run".into(), verdict: None, w_sha256: None, journal_sha256: None };
+            let mut run = ProviderRun {
+                alias: alias.clone(),
+                outcome: "not_run".into(),
+                verdict: None,
+                w_sha256: None,
+                journal_sha256: None,
+            };
             if Instant::now() >= deadline || self.token.reason().is_some() {
                 report.runs.push(run);
                 outcomes.push(None);
@@ -2120,7 +2439,9 @@ impl Adversary<'_> {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let broker = tokio::time::timeout(remaining, self.host.broker(&p.config, &path))
                     .await
-                    .map_err(|_| anyhow::anyhow!("the broker did not start within the run's time"))??;
+                    .map_err(|_| {
+                        anyhow::anyhow!("the broker did not start within the run's time")
+                    })??;
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let (hooks, ctx) = hooks_and_context(
                     p,
@@ -2143,13 +2464,16 @@ impl Adversary<'_> {
                 Ok(Ok(sim)) => {
                     run.outcome = "simulated".into();
                     run.w_sha256 = Some(sim.w_sha256);
-                    run.journal_sha256 = Some(B256::from(zkminer_witness::manifest::sha256(&sim.journal)));
+                    run.journal_sha256 =
+                        Some(B256::from(zkminer_witness::manifest::sha256(&sim.journal)));
                     outcomes.push(Some((sim.w_sha256, sim.journal.clone(), true)));
                 }
                 Ok(Err(Skip::Aborted { reason, .. })) => {
                     run.outcome = "not_run".into();
                     report.note = Some(match reason {
-                        AbortReason::Deadline => "the run's time ran out during a provider run".into(),
+                        AbortReason::Deadline => {
+                            "the run's time ran out during a provider run".into()
+                        }
                         r => format!("a provider run was aborted: {r:?}"),
                     });
                     outcomes.push(None);
@@ -2161,7 +2485,10 @@ impl Adversary<'_> {
                 }
                 Err(e) => {
                     run.outcome = "not_run".into();
-                    report.note = Some(format!("a provider run could not start: {}", redact_urls(&format!("{e:#}"))));
+                    report.note = Some(format!(
+                        "a provider run could not start: {}",
+                        redact_urls(&format!("{e:#}"))
+                    ));
                     outcomes.push(None);
                 }
             }
@@ -2177,7 +2504,8 @@ impl Adversary<'_> {
         if report.journal_same == Some(true) {
             if let Some(Some(a)) = outcomes.first() {
                 if a.1 != s.journal {
-                    report.note = Some("both providers agree, but not with the main run's journal".into());
+                    report.note =
+                        Some("both providers agree, but not with the main run's journal".into());
                 }
             }
         }
@@ -2191,7 +2519,12 @@ mod tests {
     use crate::commands::witness_tools::ByteRange;
     use zkminer_witness::binding::journal_fields_for_header;
 
-    fn binding(fields: B256, expected: B256, statement: &[u8], header_bytes: Option<usize>) -> BindingReport {
+    fn binding(
+        fields: B256,
+        expected: B256,
+        statement: &[u8],
+        header_bytes: Option<usize>,
+    ) -> BindingReport {
         check_binding(&CheckInput {
             journal_fields: fields,
             expected_journal_hash: Some(expected),
@@ -2367,23 +2700,56 @@ mod tests {
         let mut statement = header.to_vec();
         statement.extend_from_slice(&[1; 64]);
         // The whole 160-byte header: covered.
-        let all = binding(journal_fields_for_header(160, true).unwrap(), keccak256(header), &statement, Some(160));
+        let all = binding(
+            journal_fields_for_header(160, true).unwrap(),
+            keccak256(header),
+            &statement,
+            Some(160),
+        );
         let c = coverage(&all, keccak256(header), Some("scheme 1 W".into()));
         assert!(c.ok && c.failure.is_none(), "{c:?}");
         // Only the scheme word: the other four words are the prover's.
-        let one =
-            binding(journal_fields_for_header(32, true).unwrap(), keccak256(&header[..32]), &statement, Some(160));
-        assert_eq!(one.header_free, vec![ByteRange { start: 32, end: 160 }]);
+        let one = binding(
+            journal_fields_for_header(32, true).unwrap(),
+            keccak256(&header[..32]),
+            &statement,
+            Some(160),
+        );
+        assert_eq!(
+            one.header_free,
+            vec![ByteRange {
+                start: 32,
+                end: 160
+            }]
+        );
         let c = coverage(&one, keccak256(&header[..32]), None);
-        assert!(!c.ok && c.failure.as_deref().unwrap().contains("128 of the header's 160 bytes free"), "{c:?}");
+        assert!(
+            !c.ok
+                && c.failure
+                    .as_deref()
+                    .unwrap()
+                    .contains("128 of the header's 160 bytes free"),
+            "{c:?}"
+        );
         // The same binding, the header's length unknown: not shown to be covered.
-        let unknown = binding(journal_fields_for_header(32, true).unwrap(), keccak256(&header[..32]), &statement, None);
-        assert!(coverage(&unknown, keccak256(&header[..32]), None).failure.unwrap().contains("--header-bytes"));
+        let unknown = binding(
+            journal_fields_for_header(32, true).unwrap(),
+            keccak256(&header[..32]),
+            &statement,
+            None,
+        );
+        assert!(coverage(&unknown, keccak256(&header[..32]), None)
+            .failure
+            .unwrap()
+            .contains("--header-bytes"));
         // NONE (assigned): nothing binds the statement.
         let marker = journal_fields_for_header(32, true).unwrap();
         let marker_only = zkminer_witness::binding::clear_marker(marker) ^ marker;
         let none = binding(marker_only, B256::ZERO, &statement, Some(160));
-        assert!(coverage(&none, B256::ZERO, None).failure.unwrap().starts_with("NONE"));
+        assert!(coverage(&none, B256::ZERO, None)
+            .failure
+            .unwrap()
+            .starts_with("NONE"));
         // A 0-byte header pins nothing, whatever the binding: refused (the flag cannot be 0 either).
         let zero = binding(
             journal_fields_for_header(32, true).unwrap(),
@@ -2456,7 +2822,9 @@ mod tests {
             w_bytes: Some(4),
             cycles: None,
             over_job_cycles: false,
-            outcome: MutationOutcome::Inconclusive { why: "ran past this host's maximum".into() },
+            outcome: MutationOutcome::Inconclusive {
+                why: "ran past this host's maximum".into(),
+            },
         };
         let full_cov = coverage(&full, B256::repeat_byte(3), None);
         assert!(full_cov.whole_journal);
@@ -2556,9 +2924,15 @@ mod tests {
     fn the_header_length_comes_from_w_or_the_flag() {
         let mut w = b"HPW\x01\x01\x00\x05".to_vec();
         w.extend_from_slice(&[0; 32]);
-        assert_eq!(header_length(&w, None), (Some(160), Some("scheme 1 W".into())));
+        assert_eq!(
+            header_length(&w, None),
+            (Some(160), Some("scheme 1 W".into()))
+        );
         assert_eq!(header_length(&w, Some(192)).0, Some(192), "the larger");
-        assert_eq!(header_length(b"echo", Some(32)), (Some(32), Some("--header-bytes".into())));
+        assert_eq!(
+            header_length(b"echo", Some(32)),
+            (Some(32), Some("--header-bytes".into()))
+        );
         assert_eq!(header_length(b"echo", None), (None, None));
     }
 
@@ -2601,7 +2975,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         assert!(write_private(&path, "y").is_err());
     }
@@ -2726,14 +3103,20 @@ mod tests {
     #[test]
     fn verdicts_use_stable_names() {
         let v = VerdictReport::new(SkipReason::FulfilDaTooLarge, "claim_gate", "d");
-        assert_eq!((v.step.as_str(), v.retry.as_str(), v.retry_max_attempts), ("claim_gate", "backoff", Some(8)));
+        assert_eq!(
+            (v.step.as_str(), v.retry.as_str(), v.retry_max_attempts),
+            ("claim_gate", "backoff", Some(8))
+        );
         let s = Skip::Verdict {
             reason: SkipReason::BindingMismatch,
             step: zkminer_witness_host::pipeline::Step::Binding,
             detail: "x".into(),
         };
         let v = verdict_report(&s).unwrap();
-        assert_eq!((v.step.as_str(), v.retry.as_str(), v.retry_max_attempts), ("binding", "once_jittered", None));
+        assert_eq!(
+            (v.step.as_str(), v.retry.as_str(), v.retry_max_attempts),
+            ("binding", "once_jittered", None)
+        );
         let json = serde_json::to_value(&v).unwrap();
         assert!(json.get("retryMaxAttempts").is_none());
     }

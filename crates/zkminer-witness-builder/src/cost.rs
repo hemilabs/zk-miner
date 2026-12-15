@@ -123,11 +123,18 @@ pub struct CostCaps {
 }
 
 impl CostCaps {
-    pub const DEFAULT: Self =
-        Self { budget_ns: COMPILE_BUDGET_NS, types: MAX_TYPES, function_branch_locals: MAX_FUNCTION_BRANCH_LOCALS };
+    pub const DEFAULT: Self = Self {
+        budget_ns: COMPILE_BUDGET_NS,
+        types: MAX_TYPES,
+        function_branch_locals: MAX_FUNCTION_BRANCH_LOCALS,
+    };
     /// No budget and none of these caps (the structural limits still apply), to measure what a
     /// module would cost.
-    pub const UNLIMITED: Self = Self { budget_ns: u64::MAX, types: u64::MAX, function_branch_locals: u64::MAX };
+    pub const UNLIMITED: Self = Self {
+        budget_ns: u64::MAX,
+        types: u64::MAX,
+        function_branch_locals: u64::MAX,
+    };
 }
 
 /// One function's shape, as the pre-pass scans its body.
@@ -178,8 +185,12 @@ impl CompileCost {
         let branch_locals = f.branches.saturating_mul(l);
         self.functions += 1;
         self.locals = self.locals.saturating_add(l);
-        self.loop_locals_sq = self.loop_locals_sq.saturating_add(l2.saturating_mul(u64::from(f.max_loop_depth) + 1));
-        self.depth_sq = self.depth_sq.saturating_add(u64::from(f.max_depth) * u64::from(f.max_depth));
+        self.loop_locals_sq = self
+            .loop_locals_sq
+            .saturating_add(l2.saturating_mul(u64::from(f.max_loop_depth) + 1));
+        self.depth_sq = self
+            .depth_sq
+            .saturating_add(u64::from(f.max_depth) * u64::from(f.max_depth));
         self.branch_locals = self.branch_locals.saturating_add(branch_locals);
         self.max_function_locals = self.max_function_locals.max(l);
         self.max_depth = self.max_depth.max(f.max_depth);
@@ -193,22 +204,35 @@ impl CompileCost {
         [
             t("functions", self.functions, weight::FUNCTION),
             t("locals", self.locals, weight::LOCAL),
-            t("(loop depth + 1) × locals²", self.loop_locals_sq, weight::LOOP_LOCALS_SQ),
+            t(
+                "(loop depth + 1) × locals²",
+                self.loop_locals_sq,
+                weight::LOOP_LOCALS_SQ,
+            ),
             t("control depth²", self.depth_sq, weight::DEPTH_SQ),
-            t("branch targets × locals", self.branch_locals, weight::BRANCH_LOCALS),
+            t(
+                "branch targets × locals",
+                self.branch_locals,
+                weight::BRANCH_LOCALS,
+            ),
             t("type arity²", self.type_arity_sq, weight::TYPE_ARITY_SQ),
         ]
     }
 
     /// The estimated compile time, in reference-host nanoseconds.
     pub fn estimate_ns(&self) -> u64 {
-        self.priced_terms().iter().fold(0u64, |acc, (_, _, ns)| acc.saturating_add(*ns))
+        self.priced_terms()
+            .iter()
+            .fold(0u64, |acc, (_, _, ns)| acc.saturating_add(*ns))
     }
 
     /// The first cap the module is over, as a reason.
     pub fn check(&self, caps: &CostCaps) -> Result<(), String> {
         if self.types > caps.types {
-            return Err(format!("{} function types (max {})", self.types, caps.types));
+            return Err(format!(
+                "{} function types (max {})",
+                self.types, caps.types
+            ));
         }
         if self.max_function_branch_locals > caps.function_branch_locals {
             return Err(format!(
@@ -218,7 +242,11 @@ impl CompileCost {
         }
         let estimate = self.estimate_ns();
         if estimate > caps.budget_ns {
-            let (name, units, _) = self.priced_terms().into_iter().max_by_key(|t| t.2).unwrap_or(("", 0, 0));
+            let (name, units, _) = self
+                .priced_terms()
+                .into_iter()
+                .max_by_key(|t| t.2)
+                .unwrap_or(("", 0, 0));
             return Err(format!(
                 "compile cost estimated at {} ms, over the budget of {} ms (largest term: {name} = {units})",
                 estimate / 1_000_000,

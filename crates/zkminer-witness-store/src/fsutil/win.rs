@@ -82,13 +82,16 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_RENAME_INFORMATION,
 };
 use windows_sys::Win32::Foundation::{
-    RtlNtStatusToDosError, GetLastError, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, UNICODE_STRING,
+    GetLastError, RtlNtStatusToDosError, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, UNICODE_STRING,
 };
-use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+use windows_sys::Win32::Security::Cryptography::{
+    BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ExtendedFileIdType, FlushFileBuffers, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetVolumeInformationByHandleW, OpenFileById, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_ID_DESCRIPTOR,
+    CreateFileW, ExtendedFileIdType, FlushFileBuffers, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetVolumeInformationByHandleW, OpenFileById,
+    SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_ID_DESCRIPTOR,
     FILE_ID_DESCRIPTOR_0, FILE_ID_INFO, FILE_STANDARD_INFO,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
@@ -251,7 +254,12 @@ struct SysError {
 impl std::fmt::Display for SysError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.os {
-            Some(c) => write!(f, "{} (errno {})", io::Error::from_raw_os_error(c), self.errno),
+            Some(c) => write!(
+                f,
+                "{} (errno {})",
+                io::Error::from_raw_os_error(c),
+                self.errno
+            ),
             None => write!(f, "errno {}", self.errno),
         }
     }
@@ -300,25 +308,25 @@ pub(crate) fn is_not_a_real_dir(e: &io::Error) -> bool {
 fn win32_to_errno(code: u32) -> i32 {
     use errc::*;
     match code {
-        2 | 3 | 15 => ENOENT,                    // FILE_NOT_FOUND, PATH_NOT_FOUND, INVALID_DRIVE
-        5 => EACCES,                             // ACCESS_DENIED
-        1314 => EPERM,                           // PRIVILEGE_NOT_HELD
-        80 | 183 => EEXIST,                      // FILE_EXISTS, ALREADY_EXISTS
-        145 => ENOTEMPTY,                        // DIR_NOT_EMPTY
-        267 => ENOTDIR,                          // DIRECTORY
-        681 | 1921 | 4395 => ELOOP,               // STOPPED_ON_SYMLINK, CANT_RESOLVE_FILENAME, REPARSE_POINT_ENCOUNTERED
-        39 | 112 => ENOSPC,                      // HANDLE_DISK_FULL, DISK_FULL
-        1295 => EDQUOT,                          // DISK_QUOTA_EXCEEDED
-        19 => EROFS,                             // WRITE_PROTECT
-        8 | 14 | 1450 => ENOMEM,                 // NOT_ENOUGH_MEMORY, OUTOFMEMORY, NO_SYSTEM_RESOURCES
-        32 => EBUSY,                             // SHARING_VIOLATION
-        33 => EAGAIN,                            // LOCK_VIOLATION
-        17 => EXDEV,                             // NOT_SAME_DEVICE
-        87 | 123 | 161 => EINVAL,                // INVALID_PARAMETER, INVALID_NAME, BAD_PATHNAME
-        206 => ENAMETOOLONG,                     // FILENAME_EXCED_RANGE
-        1 | 50 => EOPNOTSUPP,                    // INVALID_FUNCTION, NOT_SUPPORTED
-        4 => EMFILE,                             // TOO_MANY_OPEN_FILES
-        6 => EBADF,                              // INVALID_HANDLE
+        2 | 3 | 15 => ENOENT,       // FILE_NOT_FOUND, PATH_NOT_FOUND, INVALID_DRIVE
+        5 => EACCES,                // ACCESS_DENIED
+        1314 => EPERM,              // PRIVILEGE_NOT_HELD
+        80 | 183 => EEXIST,         // FILE_EXISTS, ALREADY_EXISTS
+        145 => ENOTEMPTY,           // DIR_NOT_EMPTY
+        267 => ENOTDIR,             // DIRECTORY
+        681 | 1921 | 4395 => ELOOP, // STOPPED_ON_SYMLINK, CANT_RESOLVE_FILENAME, REPARSE_POINT_ENCOUNTERED
+        39 | 112 => ENOSPC,         // HANDLE_DISK_FULL, DISK_FULL
+        1295 => EDQUOT,             // DISK_QUOTA_EXCEEDED
+        19 => EROFS,                // WRITE_PROTECT
+        8 | 14 | 1450 => ENOMEM,    // NOT_ENOUGH_MEMORY, OUTOFMEMORY, NO_SYSTEM_RESOURCES
+        32 => EBUSY,                // SHARING_VIOLATION
+        33 => EAGAIN,               // LOCK_VIOLATION
+        17 => EXDEV,                // NOT_SAME_DEVICE
+        87 | 123 | 161 => EINVAL,   // INVALID_PARAMETER, INVALID_NAME, BAD_PATHNAME
+        206 => ENAMETOOLONG,        // FILENAME_EXCED_RANGE
+        1 | 50 => EOPNOTSUPP,       // INVALID_FUNCTION, NOT_SUPPORTED
+        4 => EMFILE,                // TOO_MANY_OPEN_FILES
+        6 => EBADF,                 // INVALID_HANDLE
         // Media and device failures: the outcome of the call is unknown, as with EIO on Linux.
         21 | 23 | 25 | 27 | 29 | 30 | 31 | 55 | 433 | 483 | 1117 | 1167 | 1392 | 1393 | 1617 => EIO,
         c => -(c.min(i32::MAX as u32) as i32),
@@ -356,12 +364,22 @@ fn cname(name: &OsStr) -> io::Result<Vec<u16>> {
 
 /// `NtCreateFile` of the single component `name` relative to the directory handle `root` (an
 /// empty `name` reopens `root` itself). A reparse point is opened as itself, never followed.
-fn nt_open(root: RawHandle, name: &[u16], access: u32, disposition: u32, options: u32) -> io::Result<OwnedHandle> {
+fn nt_open(
+    root: RawHandle,
+    name: &[u16],
+    access: u32,
+    disposition: u32,
+    options: u32,
+) -> io::Result<OwnedHandle> {
     let bytes = name.len() * 2;
     if bytes > u16::MAX as usize {
         return Err(sys_error(errc::ENAMETOOLONG, None));
     }
-    let us = UNICODE_STRING { Length: bytes as u16, MaximumLength: bytes as u16, Buffer: name.as_ptr() as *mut u16 };
+    let us = UNICODE_STRING {
+        Length: bytes as u16,
+        MaximumLength: bytes as u16,
+        Buffer: name.as_ptr() as *mut u16,
+    };
     let oa = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: root as HANDLE,
@@ -433,7 +451,9 @@ fn reopen_by_id(h: RawHandle, access: u32) -> io::Result<OwnedHandle> {
     let desc = FILE_ID_DESCRIPTOR {
         dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
         Type: ExtendedFileIdType,
-        Anonymous: FILE_ID_DESCRIPTOR_0 { ExtendedFileId: id.FileId },
+        Anonymous: FILE_ID_DESCRIPTOR_0 {
+            ExtendedFileId: id.FileId,
+        },
     };
     // SAFETY: a valid descriptor and volume hint; the handle is owned below.
     let r = unsafe {
@@ -452,7 +472,9 @@ fn reopen_by_id(h: RawHandle, access: u32) -> io::Result<OwnedHandle> {
     // SAFETY: a fresh handle owned by nothing else.
     let new = unsafe { OwnedHandle::from_raw_handle(r as RawHandle) };
     let again: FILE_ID_INFO = info(new.as_raw_handle(), FILE_ID_INFO_CLASS)?;
-    if again.VolumeSerialNumber != id.VolumeSerialNumber || again.FileId.Identifier != id.FileId.Identifier {
+    if again.VolumeSerialNumber != id.VolumeSerialNumber
+        || again.FileId.Identifier != id.FileId.Identifier
+    {
         return Err(sys_error(errc::EIO, None));
     }
     Ok(new)
@@ -489,7 +511,15 @@ fn retry_busy<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 fn info<T: Copy>(h: RawHandle, class: i32) -> io::Result<T> {
     let mut v = MaybeUninit::<T>::zeroed();
     // SAFETY: a buffer of exactly `size_of::<T>()` bytes for the class whose struct is `T`.
-    if unsafe { GetFileInformationByHandleEx(h as HANDLE, class, v.as_mut_ptr().cast(), size_of::<T>() as u32) } == 0 {
+    if unsafe {
+        GetFileInformationByHandleEx(
+            h as HANDLE,
+            class,
+            v.as_mut_ptr().cast(),
+            size_of::<T>() as u32,
+        )
+    } == 0
+    {
         return Err(last_error());
     }
     // SAFETY: filled by the call (and zeroed before it).
@@ -498,7 +528,15 @@ fn info<T: Copy>(h: RawHandle, class: i32) -> io::Result<T> {
 
 fn set_info<T>(h: RawHandle, class: i32, v: &T) -> io::Result<()> {
     // SAFETY: `v` is the struct of `class`, valid for the call.
-    if unsafe { SetFileInformationByHandle(h as HANDLE, class, (v as *const T).cast(), size_of::<T>() as u32) } == 0 {
+    if unsafe {
+        SetFileInformationByHandle(
+            h as HANDLE,
+            class,
+            (v as *const T).cast(),
+            size_of::<T>() as u32,
+        )
+    } == 0
+    {
         return Err(last_error());
     }
     Ok(())
@@ -542,17 +580,28 @@ fn handle_stat(h: RawHandle) -> io::Result<Stat> {
     let (attrs, tag) = attr_tag(h)?;
     let st: FILE_STANDARD_INFO = info(h, FILE_STANDARD_INFO_CLASS)?;
     let (dev, ino) = match info::<FILE_ID_INFO>(h, FILE_ID_INFO_CLASS) {
-        Ok(id) => (id.VolumeSerialNumber, u128::from_le_bytes(id.FileId.Identifier)),
+        Ok(id) => (
+            id.VolumeSerialNumber,
+            u128::from_le_bytes(id.FileId.Identifier),
+        ),
         Err(_) => {
             // SAFETY: plain old data filled by the call.
             let mut bh: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
             if unsafe { GetFileInformationByHandle(h as HANDLE, &mut bh) } == 0 {
                 return Err(last_error());
             }
-            (u64::from(bh.dwVolumeSerialNumber), (u128::from(bh.nFileIndexHigh) << 32) | u128::from(bh.nFileIndexLow))
+            (
+                u64::from(bh.dwVolumeSerialNumber),
+                (u128::from(bh.nFileIndexHigh) << 32) | u128::from(bh.nFileIndexLow),
+            )
         }
     };
-    Ok(Stat { kind: kind_of(attrs, tag), len: st.EndOfFile.max(0) as u64, dev, ino })
+    Ok(Stat {
+        kind: kind_of(attrs, tag),
+        len: st.EndOfFile.max(0) as u64,
+        dev,
+        ino,
+    })
 }
 
 /// `FILE_RENAME_INFORMATION` and `FILE_LINK_INFORMATION` share this layout: flags (or a
@@ -578,7 +627,8 @@ fn nt_set(h: RawHandle, class: i32, buf: &[u64], len: u32) -> Result<(), NTSTATU
     // SAFETY: plain old data filled by the call.
     let mut iosb: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
     // SAFETY: `buf` holds `len` valid bytes of the class's struct.
-    let status = unsafe { NtSetInformationFile(h as HANDLE, &mut iosb, buf.as_ptr().cast(), len, class) };
+    let status =
+        unsafe { NtSetInformationFile(h as HANDLE, &mut iosb, buf.as_ptr().cast(), len, class) };
     if status < 0 {
         Err(status)
     } else {
@@ -589,7 +639,10 @@ fn nt_set(h: RawHandle, class: i32, buf: &[u64], len: u32) -> Result<(), NTSTATU
 fn unsupported_class(status: NTSTATUS) -> bool {
     matches!(
         status as u32,
-        STATUS_INVALID_INFO_CLASS | STATUS_INVALID_PARAMETER | STATUS_NOT_SUPPORTED | STATUS_NOT_IMPLEMENTED
+        STATUS_INVALID_INFO_CLASS
+            | STATUS_INVALID_PARAMETER
+            | STATUS_NOT_SUPPORTED
+            | STATUS_NOT_IMPLEMENTED
     )
 }
 
@@ -598,16 +651,27 @@ fn unsupported_class(status: NTSTATUS) -> bool {
 /// read-only attribute and falls back to the classic delete-on-close.
 fn dispose(h: RawHandle) -> io::Result<()> {
     let ex = FILE_DISPOSITION_INFO_EX {
-        Flags: FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE,
+        Flags: FILE_DISPOSITION_DELETE
+            | FILE_DISPOSITION_POSIX_SEMANTICS
+            | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE,
     };
     match set_info(h, FILE_DISPOSITION_INFO_EX_CLASS, &ex) {
         Ok(()) => Ok(()),
-        Err(e) if matches!(e.raw_os_error().map(|c| c as u32), Some(ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION)) => {
+        Err(e)
+            if matches!(
+                e.raw_os_error().map(|c| c as u32),
+                Some(ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION)
+            ) =>
+        {
             let b: FILE_BASIC_INFO = info(h, FILE_BASIC_INFO_CLASS)?;
             if b.FileAttributes & FILE_ATTRIBUTE_READONLY != 0 {
                 set_attributes(h, b.FileAttributes & !FILE_ATTRIBUTE_READONLY)?;
             }
-            set_info(h, FILE_DISPOSITION_INFO_CLASS, &FILE_DISPOSITION_INFO { DeleteFile: 1 })
+            set_info(
+                h,
+                FILE_DISPOSITION_INFO_CLASS,
+                &FILE_DISPOSITION_INFO { DeleteFile: 1 },
+            )
         }
         Err(e) => Err(e),
     }
@@ -615,8 +679,18 @@ fn dispose(h: RawHandle) -> io::Result<()> {
 
 /// Sets the attributes, leaving the times alone (a zero time means "unchanged").
 fn set_attributes(h: RawHandle, attrs: u32) -> io::Result<()> {
-    let attrs = if attrs == 0 { FILE_ATTRIBUTE_NORMAL } else { attrs };
-    let b = FILE_BASIC_INFO { CreationTime: 0, LastAccessTime: 0, LastWriteTime: 0, ChangeTime: 0, FileAttributes: attrs };
+    let attrs = if attrs == 0 {
+        FILE_ATTRIBUTE_NORMAL
+    } else {
+        attrs
+    };
+    let b = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: 0,
+        FileAttributes: attrs,
+    };
     set_info(h, FILE_BASIC_INFO_CLASS, &b)
 }
 
@@ -625,8 +699,15 @@ fn query_volume<T: Copy>(h: RawHandle, class: i32) -> io::Result<T> {
     // SAFETY: plain old data filled by the call.
     let mut iosb: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
     // SAFETY: a buffer of `size_of::<T>()` bytes for the class whose struct is `T`.
-    let status =
-        unsafe { NtQueryVolumeInformationFile(h as HANDLE, &mut iosb, v.as_mut_ptr().cast(), size_of::<T>() as u32, class) };
+    let status = unsafe {
+        NtQueryVolumeInformationFile(
+            h as HANDLE,
+            &mut iosb,
+            v.as_mut_ptr().cast(),
+            size_of::<T>() as u32,
+            class,
+        )
+    };
     if status < 0 {
         return Err(nt_error(status));
     }
@@ -673,7 +754,10 @@ impl Dir {
         if attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
             return Err(sys_error(errc::ENOTDIR, None));
         }
-        Ok(Dir { h: detach(h, DIR_ACCESS), path: path.to_path_buf() })
+        Ok(Dir {
+            h: detach(h, DIR_ACCESS),
+            path: path.to_path_buf(),
+        })
     }
 
     /// Opens the subdirectory `name`, refusing a reparse point (`ELOOP`) or a non-directory
@@ -684,7 +768,10 @@ impl Dir {
         let w = cname(name)?;
         let h = nt_open(self.raw(), &w, DIR_ACCESS, FILE_OPEN, FILE_DIRECTORY_FILE)?;
         refuse_reparse(h.as_raw_handle())?;
-        Ok(Dir { h: detach(h, DIR_ACCESS), path: self.child(name) })
+        Ok(Dir {
+            h: detach(h, DIR_ACCESS),
+            path: self.child(name),
+        })
     }
 
     /// The entry `name` itself, never followed (`fstatat(AT_SYMLINK_NOFOLLOW)`).
@@ -715,7 +802,11 @@ impl Dir {
         if ok == 0 {
             // A longer name cannot be `\`.
             let e = last_error();
-            return if e.raw_os_error() == Some(234) { Ok(false) } else { Err(e) }; // ERROR_MORE_DATA
+            return if e.raw_os_error() == Some(234) {
+                Ok(false)
+            } else {
+                Err(e)
+            }; // ERROR_MORE_DATA
         }
         Ok(buf[0] == 2 && (buf[1] & 0xffff) == u32::from(b'\\'))
     }
@@ -760,7 +851,14 @@ impl Dir {
         let name = name.as_ref();
         faults::hit(Op::Mkdir, || self.child(name))?;
         let w = cname(name)?;
-        nt_open(self.raw(), &w, FILE_READ_DATA, FILE_CREATE, FILE_DIRECTORY_FILE).map(drop)
+        nt_open(
+            self.raw(),
+            &w,
+            FILE_READ_DATA,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE,
+        )
+        .map(drop)
     }
 
     /// Renames `self/name` to `to/to_name`; with `noreplace`, an existing destination is `EEXIST`
@@ -778,17 +876,30 @@ impl Dir {
         let flags = if noreplace {
             0
         } else {
-            FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS | FILE_RENAME_IGNORE_READONLY_ATTRIBUTE
+            FILE_RENAME_REPLACE_IF_EXISTS
+                | FILE_RENAME_POSIX_SEMANTICS
+                | FILE_RENAME_IGNORE_READONLY_ATTRIBUTE
         };
         retry_busy(|| {
             let src = nt_open(self.raw(), &a, DELETE | FILE_READ_ATTRIBUTES, FILE_OPEN, 0)?;
             let (buf, len) = name_info_buffer(flags, to.raw(), &b);
-            match nt_set(src.as_raw_handle(), FILE_RENAME_INFORMATION_EX_CLASS, &buf, len) {
+            match nt_set(
+                src.as_raw_handle(),
+                FILE_RENAME_INFORMATION_EX_CLASS,
+                &buf,
+                len,
+            ) {
                 Ok(()) => Ok(()),
                 Err(s) if unsupported_class(s) => {
                     // `ReplaceIfExists` is the first byte of the same field.
                     let (buf, len) = name_info_buffer(u32::from(!noreplace), to.raw(), &b);
-                    nt_set(src.as_raw_handle(), FILE_RENAME_INFORMATION_CLASS, &buf, len).map_err(nt_error)
+                    nt_set(
+                        src.as_raw_handle(),
+                        FILE_RENAME_INFORMATION_CLASS,
+                        &buf,
+                        len,
+                    )
+                    .map_err(nt_error)
                 }
                 Err(s) => Err(nt_error(s)),
             }
@@ -797,7 +908,12 @@ impl Dir {
 
     /// A hard link `to/to_name` of the file `self/name`; a reparse point is linked as itself,
     /// never followed; an existing destination is `EEXIST`.
-    pub(crate) fn link_to(&self, name: impl AsRef<OsStr>, to: &Dir, to_name: impl AsRef<OsStr>) -> io::Result<()> {
+    pub(crate) fn link_to(
+        &self,
+        name: impl AsRef<OsStr>,
+        to: &Dir,
+        to_name: impl AsRef<OsStr>,
+    ) -> io::Result<()> {
         let (name, to_name) = (name.as_ref(), to_name.as_ref());
         faults::hit(Op::Link, || self.child(name))?;
         let (a, b) = (cname(name)?, cname(to_name)?);
@@ -815,7 +931,13 @@ impl Dir {
         faults::hit(Op::Unlink, || self.child(name))?;
         let w = cname(name)?;
         retry_busy(|| {
-            let h = nt_open(self.raw(), &w, DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FILE_OPEN, 0)?;
+            let h = nt_open(
+                self.raw(),
+                &w,
+                DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                FILE_OPEN,
+                0,
+            )?;
             let (attrs, _) = attr_tag(h.as_raw_handle())?;
             if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 && attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
                 return Err(sys_error(errc::EISDIR, None));
@@ -846,7 +968,13 @@ impl Dir {
     /// Never retried after a failure (the caller poisons the store instead).
     pub(crate) fn fsync(&self) -> io::Result<()> {
         faults::hit(Op::Fsync, || self.path.clone())?;
-        let h = nt_open(self.raw(), &[], FILE_WRITE_DATA, FILE_OPEN, FILE_DIRECTORY_FILE)?;
+        let h = nt_open(
+            self.raw(),
+            &[],
+            FILE_WRITE_DATA,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+        )?;
         // SAFETY: a valid handle.
         if unsafe { FlushFileBuffers(h.as_raw_handle() as HANDLE) } == 0 {
             return Err(last_error());
@@ -859,7 +987,13 @@ impl Dir {
     /// listing has its own position.
     pub(crate) fn entries(&self) -> io::Result<Vec<Entry>> {
         faults::hit(Op::Open, || self.path.clone())?;
-        let h = nt_open(self.raw(), &[], FILE_READ_DATA, FILE_OPEN, FILE_DIRECTORY_FILE)?;
+        let h = nt_open(
+            self.raw(),
+            &[],
+            FILE_READ_DATA,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+        )?;
         let mut buf = vec![0u64; 8192];
         let bytes = buf.len() * 8;
         let mut out = Vec::new();
@@ -899,11 +1033,20 @@ impl Dir {
                 }
                 let mut name = vec![0u16; name_len / 2];
                 // SAFETY: `name_len` bytes of name follow the record header, within `buf`.
-                unsafe { ptr::copy_nonoverlapping(base.add(off + DIR_NAME), name.as_mut_ptr().cast::<u8>(), name_len) };
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        base.add(off + DIR_NAME),
+                        name.as_mut_ptr().cast::<u8>(),
+                        name_len,
+                    )
+                };
                 let dot = u16::from(b'.');
                 if name != [dot] && name != [dot, dot] {
                     // With FILE_ATTRIBUTE_REPARSE_POINT set, EaSize holds the reparse tag.
-                    out.push(Entry { name: OsString::from_wide(&name), kind: kind_of(attrs, ea) });
+                    out.push(Entry {
+                        name: OsString::from_wide(&name),
+                        kind: kind_of(attrs, ea),
+                    });
                 }
                 if next == 0 {
                     break;
@@ -943,13 +1086,20 @@ impl Dir {
             return Err(last_error());
         }
         let n = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-        Ok(classify_fs_name(&String::from_utf16_lossy(&name[..n]), remote))
+        Ok(classify_fs_name(
+            &String::from_utf16_lossy(&name[..n]),
+            remote,
+        ))
     }
 
     /// Bytes available to this caller (quota-aware, as `f_bavail × f_frsize`).
     pub(crate) fn avail_bytes(&self) -> io::Result<u64> {
-        let s: FsFullSizeInformation = query_volume(self.raw(), FILE_FS_FULL_SIZE_INFORMATION_CLASS)?;
-        let _ = (s.total_allocation_units, s.actual_available_allocation_units);
+        let s: FsFullSizeInformation =
+            query_volume(self.raw(), FILE_FS_FULL_SIZE_INFORMATION_CLASS)?;
+        let _ = (
+            s.total_allocation_units,
+            s.actual_available_allocation_units,
+        );
         Ok((s.caller_available_allocation_units.max(0) as u64)
             .saturating_mul(u64::from(s.sectors_per_allocation_unit))
             .saturating_mul(u64::from(s.bytes_per_sector)))
@@ -999,8 +1149,14 @@ pub(crate) fn fsync_file(f: &File, path: &Path) -> io::Result<()> {
 pub(crate) fn random_bytes(buf: &mut [u8]) -> io::Result<()> {
     for chunk in buf.chunks_mut(u32::MAX as usize) {
         // SAFETY: `chunk` is a valid writable buffer of `chunk.len()` bytes.
-        let status =
-            unsafe { BCryptGenRandom(ptr::null_mut(), chunk.as_mut_ptr(), chunk.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+        let status = unsafe {
+            BCryptGenRandom(
+                ptr::null_mut(),
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
         if status < 0 {
             return Err(nt_error(status));
         }
@@ -1023,12 +1179,21 @@ mod tests {
         assert_eq!(classify_fs_name("ReFS", false), REFS_FS_TYPE);
         assert!(supported_fs_type(classify_fs_name("NTFS", false)));
         assert!(supported_fs_type(classify_fs_name("ReFS", false)));
-        for refused in ["FAT", "FAT32", "exFAT", "UDF", "CDFS", "NTFSX", "ReFSv2", "ntfs", "refs", "", "9P", "CSVFS"] {
-            assert!(!supported_fs_type(classify_fs_name(refused, false)), "{refused}");
+        for refused in [
+            "FAT", "FAT32", "exFAT", "UDF", "CDFS", "NTFSX", "ReFSv2", "ntfs", "refs", "", "9P",
+            "CSVFS",
+        ] {
+            assert!(
+                !supported_fs_type(classify_fs_name(refused, false)),
+                "{refused}"
+            );
         }
         // A remote volume is refused whatever name it reports.
         assert!(!supported_fs_type(classify_fs_name("NTFS", true)));
-        assert_eq!(classify_fs_name("FAT32", false), u32::from_be_bytes(*b"FAT3"));
+        assert_eq!(
+            classify_fs_name("FAT32", false),
+            u32::from_be_bytes(*b"FAT3")
+        );
         assert_eq!(classify_fs_name("FAT", false), u32::from_be_bytes(*b"FAT "));
     }
 
@@ -1046,15 +1211,28 @@ mod tests {
             (1117, errc::EIO),
             (32, errc::EBUSY),
         ] {
-            assert_eq!(errno(&io::Error::from_raw_os_error(code)), Some(want), "{code}");
+            assert_eq!(
+                errno(&io::Error::from_raw_os_error(code)),
+                Some(want),
+                "{code}"
+            );
         }
         assert_eq!(errno(&io::Error::from_raw_os_error(9999)), Some(-9999));
         assert_eq!(errno(&errno_error(errc::EIO)), Some(errc::EIO));
-        assert_eq!(errno(&nt_error(STATUS_FILE_IS_A_DIRECTORY as i32)), Some(errc::EISDIR));
-        assert_eq!(errno(&nt_error(STATUS_NOT_A_DIRECTORY as i32)), Some(errc::ENOTDIR));
+        assert_eq!(
+            errno(&nt_error(STATUS_FILE_IS_A_DIRECTORY as i32)),
+            Some(errc::EISDIR)
+        );
+        assert_eq!(
+            errno(&nt_error(STATUS_NOT_A_DIRECTORY as i32)),
+            Some(errc::ENOTDIR)
+        );
         assert_eq!(errno(&nt_error(0xC000_0035u32 as i32)), Some(errc::EEXIST)); // OBJECT_NAME_COLLISION
         assert_eq!(errno(&nt_error(0xC000_0034u32 as i32)), Some(errc::ENOENT)); // OBJECT_NAME_NOT_FOUND
-        assert_eq!(errno(&nt_error(0xC000_0101u32 as i32)), Some(errc::ENOTEMPTY)); // DIRECTORY_NOT_EMPTY
+        assert_eq!(
+            errno(&nt_error(0xC000_0101u32 as i32)),
+            Some(errc::ENOTEMPTY)
+        ); // DIRECTORY_NOT_EMPTY
     }
 
     #[test]
@@ -1073,7 +1251,9 @@ mod tests {
 /// file object (`ReOpenFile`, never a path), with the right a label needs.
 pub(crate) fn label_no_read_up(f: &File) -> io::Result<()> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::Storage::FileSystem::{ReOpenFile, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        ReOpenFile, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
     #[link(name = "advapi32")]
     extern "system" {
         fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -1082,7 +1262,11 @@ pub(crate) fn label_no_read_up(f: &File) -> io::Result<()> {
             descriptor: *mut *mut core::ffi::c_void,
             size: *mut u32,
         ) -> i32;
-        fn SetKernelObjectSecurity(handle: HANDLE, information: u32, descriptor: *mut core::ffi::c_void) -> i32;
+        fn SetKernelObjectSecurity(
+            handle: HANDLE,
+            information: u32,
+            descriptor: *mut core::ffi::c_void,
+        ) -> i32;
     }
     #[link(name = "kernel32")]
     extern "system" {
@@ -1107,11 +1291,21 @@ pub(crate) fn label_no_read_up(f: &File) -> io::Result<()> {
     let sddl: Vec<u16> = "S:(ML;;NWNR;;;ME)".encode_utf16().chain([0]).collect();
     let mut sd = std::ptr::null_mut();
     // SAFETY: a NUL-terminated string; the descriptor is freed below.
-    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, std::ptr::null_mut()) } == 0 {
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: a handle with WRITE_OWNER and a valid descriptor; Medium is at or below the caller's.
-    let ok = unsafe { SetKernelObjectSecurity(h.as_raw_handle() as HANDLE, LABEL_SECURITY_INFORMATION, sd) };
+    let ok = unsafe {
+        SetKernelObjectSecurity(h.as_raw_handle() as HANDLE, LABEL_SECURITY_INFORMATION, sd)
+    };
     let err = (ok == 0).then(io::Error::last_os_error);
     // SAFETY: from ConvertStringSecurityDescriptorToSecurityDescriptorW.
     unsafe { LocalFree(sd) };

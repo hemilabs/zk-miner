@@ -8,8 +8,8 @@ use std::os::fd::AsFd;
 use alloy_primitives::B256;
 use common::*;
 use zkminer_witness::envelope::{
-    encode_blob_config, encode_evm_rpc_config, CLASS_BLOB_V1, CLASS_EVM_RPC_V1, METHOD_SET_STATE_READ,
-    METHOD_SET_STATE_TRACE,
+    encode_blob_config, encode_evm_rpc_config, CLASS_BLOB_V1, CLASS_EVM_RPC_V1,
+    METHOD_SET_STATE_READ, METHOD_SET_STATE_TRACE,
 };
 #[cfg(unix)]
 use zkminer_witness::ipc::{encode_control, ControlMessage, ControlRequest, KIND_CONTROL};
@@ -19,7 +19,9 @@ use zkminer_witness_broker::client::{job_socketpair, ClientError, JobRegistratio
 use zkminer_witness_broker::fdpass::{recv_with_fd, send_with_fd};
 use zkminer_witness_broker::hooks::Hooks;
 use zkminer_witness_broker::hostinfo::own_addresses;
-use zkminer_witness_broker::testkit::{config_text, prefix, test_hooks, MockCodec, TestEgress, TestServer};
+use zkminer_witness_broker::testkit::{
+    config_text, prefix, test_hooks, MockCodec, TestEgress, TestServer,
+};
 
 const EVM: &str = r#"
 [[evm_rpc]]
@@ -41,7 +43,10 @@ cidrs = ["127.0.0.1/32"]
 "#;
 
 fn evm(chain: u64, archive: bool, set: B256, age: u64) -> (B256, Vec<u8>) {
-    (CLASS_EVM_RPC_V1, encode_evm_rpc_config(chain, archive, set, age))
+    (
+        CLASS_EVM_RPC_V1,
+        encode_evm_rpc_config(chain, archive, set, age),
+    )
 }
 
 #[tokio::test]
@@ -62,11 +67,25 @@ async fn provisioning_is_per_configuration() {
         ])
         .await
         .unwrap();
-    assert_eq!(ok, vec![true, false, false, false, true, false, false, false, false]);
+    assert_eq!(
+        ok,
+        vec![true, false, false, false, true, false, false, false, false]
+    );
 
     let with_mirror = format!("{EVM}\n[[blob_mirror]]\nalias = \"m\"\nurl_template = \"http://127.0.0.1:3/{{sha256}}\"\ncidrs = [\"127.0.0.1/32\"]\n");
-    let (client, _t) = start(dir.path(), &config_text(dir.path(), &with_mirror), test_hooks()).await;
-    assert_eq!(client.check_provisioned(vec![(CLASS_BLOB_V1, encode_blob_config(1))]).await.unwrap(), vec![true]);
+    let (client, _t) = start(
+        dir.path(),
+        &config_text(dir.path(), &with_mirror),
+        test_hooks(),
+    )
+    .await;
+    assert_eq!(
+        client
+            .check_provisioned(vec![(CLASS_BLOB_V1, encode_blob_config(1))])
+            .await
+            .unwrap(),
+        vec![true]
+    );
 }
 
 #[tokio::test]
@@ -81,32 +100,74 @@ async fn registration_errors() {
         held_lock: false,
     };
     let (_b, end) = job_socketpair().unwrap();
-    let e = client.register_job(reg(1, vec![(CLASS_BLOB_V1, encode_blob_config(1))]), end).await.unwrap_err();
-    assert!(matches!(e, ClientError::Refused(ControlErrorCode::NotProvisioned)), "{e:?}");
+    let e = client
+        .register_job(reg(1, vec![(CLASS_BLOB_V1, encode_blob_config(1))]), end)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e, ClientError::Refused(ControlErrorCode::NotProvisioned)),
+        "{e:?}"
+    );
     let (_b, end) = job_socketpair().unwrap();
-    client.register_job(reg(2, vec![evm(1, false, METHOD_SET_STATE_READ, 0)]), end).await.unwrap();
+    client
+        .register_job(reg(2, vec![evm(1, false, METHOD_SET_STATE_READ, 0)]), end)
+        .await
+        .unwrap();
     let (_b2, end) = job_socketpair().unwrap();
-    let e = client.register_job(reg(2, vec![evm(1, false, METHOD_SET_STATE_READ, 0)]), end).await.unwrap_err();
-    assert!(matches!(e, ClientError::Refused(ControlErrorCode::DuplicateJob)), "{e:?}");
+    let e = client
+        .register_job(reg(2, vec![evm(1, false, METHOD_SET_STATE_READ, 0)]), end)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e, ClientError::Refused(ControlErrorCode::DuplicateJob)),
+        "{e:?}"
+    );
     // A job's socket must be a Unix stream socket: a memfd is refused.
     #[cfg(unix)]
     {
         let m = zkminer_witness_broker::fdpass::memfd(c"x").unwrap();
-        let e = client.register_job(reg(3, vec![evm(1, false, METHOD_SET_STATE_READ, 0)]), m.into()).await.unwrap_err();
-        assert!(matches!(e, ClientError::Refused(ControlErrorCode::Malformed)), "{e:?}");
+        let e = client
+            .register_job(
+                reg(3, vec![evm(1, false, METHOD_SET_STATE_READ, 0)]),
+                m.into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e, ClientError::Refused(ControlErrorCode::Malformed)),
+            "{e:?}"
+        );
     }
     // Windows: a job's channel must be a pipe: a file handle is refused.
     #[cfg(windows)]
     {
         let f = tempfile::tempfile().unwrap();
-        let e = client.register_job(reg(3, vec![evm(1, false, METHOD_SET_STATE_READ, 0)]), f.into()).await.unwrap_err();
-        assert!(matches!(e, ClientError::Refused(ControlErrorCode::Malformed)), "{e:?}");
+        let e = client
+            .register_job(
+                reg(3, vec![evm(1, false, METHOD_SET_STATE_READ, 0)]),
+                f.into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e, ClientError::Refused(ControlErrorCode::Malformed)),
+            "{e:?}"
+        );
     }
     let e = client.end_job(B256::repeat_byte(77)).await.unwrap_err();
-    assert!(matches!(e, ClientError::Refused(ControlErrorCode::UnknownJob)), "{e:?}");
+    assert!(
+        matches!(e, ClientError::Refused(ControlErrorCode::UnknownJob)),
+        "{e:?}"
+    );
     let stats = client.end_job(B256::repeat_byte(2)).await.unwrap();
     assert_eq!(
-        (stats.fetches, stats.fetch_bytes, stats.operator_failure, stats.unanswerable, stats.fetch_in_flight_at_end),
+        (
+            stats.fetches,
+            stats.fetch_bytes,
+            stats.operator_failure,
+            stats.unanswerable,
+            stats.fetch_in_flight_at_end
+        ),
         (0, 0, false, false, false)
     );
 }
@@ -117,10 +178,20 @@ async fn registration_errors() {
 #[tokio::test]
 async fn raw_control_frames() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = zkminer_witness_broker::BrokerConfig::from_toml(&config_text(dir.path(), EVM), dir.path(), zkminer_witness_broker::egress::NetMode::DevPrivate).unwrap();
+    let cfg = zkminer_witness_broker::BrokerConfig::from_toml(
+        &config_text(dir.path(), EVM),
+        dir.path(),
+        zkminer_witness_broker::egress::NetMode::DevPrivate,
+    )
+    .unwrap();
     let (miner, broker) = std::os::unix::net::UnixStream::pair().unwrap();
     let conn = zkminer_witness_broker::testkit::connector_end(&cfg, &test_hooks()).await;
-    let _t = tokio::spawn(zkminer_witness_broker::serve_with(cfg, broker.into(), conn, test_hooks()));
+    let _t = tokio::spawn(zkminer_witness_broker::serve_with(
+        cfg,
+        broker.into(),
+        conn,
+        test_hooks(),
+    ));
     let miner = tokio::task::spawn_blocking(move || {
         let ask = |id: u64, body: ControlRequest, fd: Option<std::os::fd::BorrowedFd<'_>>| {
             send_with_fd(&miner, KIND_CONTROL, &encode_control(&ControlMessage { id, body }), fd).unwrap();
@@ -175,20 +246,39 @@ async fn concurrent_and_reused_control_ids() {
         dir.path(),
         &format!("[[evm_rpc]]\nalias = \"slow\"\nurl = \"{}\"\nchain_id = 8453\nmethod_sets = [\"state-read\"]\ncidrs = [\"127.0.0.1/32\"]\n", slow.url()),
     );
-    let cfg = zkminer_witness_broker::BrokerConfig::from_toml(&text, dir.path(), zkminer_witness_broker::egress::NetMode::DevPrivate).unwrap();
+    let cfg = zkminer_witness_broker::BrokerConfig::from_toml(
+        &text,
+        dir.path(),
+        zkminer_witness_broker::egress::NetMode::DevPrivate,
+    )
+    .unwrap();
     let (miner, broker) = std::os::unix::net::UnixStream::pair().unwrap();
     let conn = zkminer_witness_broker::testkit::connector_end(&cfg, &test_hooks()).await;
-    let _t = tokio::spawn(zkminer_witness_broker::serve_with(cfg, broker.into(), conn, test_hooks()));
+    let _t = tokio::spawn(zkminer_witness_broker::serve_with(
+        cfg,
+        broker.into(),
+        conn,
+        test_hooks(),
+    ));
     tokio::task::spawn_blocking(move || {
         let send = |id: u64, body: ControlRequest| {
-            send_with_fd(&miner, KIND_CONTROL, &encode_control(&ControlMessage { id, body }), None).unwrap();
+            send_with_fd(
+                &miner,
+                KIND_CONTROL,
+                &encode_control(&ControlMessage { id, body }),
+                None,
+            )
+            .unwrap();
         };
         let recv = || {
             let f = recv_with_fd(&miner, 1 << 16).unwrap().unwrap();
-            let m: ControlMessage<ControlResponse> = zkminer_witness::ipc::decode_control(&f.payload).unwrap();
+            let m: ControlMessage<ControlResponse> =
+                zkminer_witness::ipc::decode_control(&f.payload).unwrap();
             (m.id, m.body)
         };
-        let check = || ControlRequest::CheckProvisioned { sources: vec![evm(8453, false, METHOD_SET_STATE_READ, 0)] };
+        let check = || ControlRequest::CheckProvisioned {
+            sources: vec![evm(8453, false, METHOD_SET_STATE_READ, 0)],
+        };
         // The long request, then 20 quick ones interleaved.
         send(7, ControlRequest::SelfTest);
         for id in 100..120 {
@@ -204,15 +294,27 @@ async fn concurrent_and_reused_control_ids() {
         for _ in 0..23 {
             let (id, body) = recv();
             match (id, body) {
-                (0, ControlResponse::Error { code: ControlErrorCode::Malformed }) => refused += 1,
+                (
+                    0,
+                    ControlResponse::Error {
+                        code: ControlErrorCode::Malformed,
+                    },
+                ) => refused += 1,
                 (id, body) => assert!(answers.insert(id, body).is_none(), "id {id} answered twice"),
             }
         }
         assert_eq!(refused, 2);
         for id in 100..120 {
-            assert_eq!(answers.get(&id), Some(&ControlResponse::Provisioned { ok: vec![true] }), "{id}");
+            assert_eq!(
+                answers.get(&id),
+                Some(&ControlResponse::Provisioned { ok: vec![true] }),
+                "{id}"
+            );
         }
-        assert!(matches!(answers.get(&7), Some(ControlResponse::SelfTest { .. })), "the pending request kept its answer");
+        assert!(
+            matches!(answers.get(&7), Some(ControlResponse::SelfTest { .. })),
+            "the pending request kept its answer"
+        );
         // Answered: 7 may be used again.
         send(7, check());
         assert_eq!(recv(), (7, ControlResponse::Provisioned { ok: vec![true] }));
@@ -249,8 +351,15 @@ chain_id = 743111
         ),
     );
     // The test floor's connected prefixes cover the host's own addresses, as the real ones do.
-    let connected: Vec<_> = own_addresses().unwrap().into_iter().map(|ip| prefix(&format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 }))).collect();
-    let hooks = Hooks { egress: std::sync::Arc::new(TestEgress { connected }), codec: std::sync::Arc::new(MockCodec) };
+    let connected: Vec<_> = own_addresses()
+        .unwrap()
+        .into_iter()
+        .map(|ip| prefix(&format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 })))
+        .collect();
+    let hooks = Hooks {
+        egress: std::sync::Arc::new(TestEgress { connected }),
+        codec: std::sync::Arc::new(MockCodec),
+    };
     let (client, _t) = start(dir.path(), &text, hooks).await;
     let r = client.self_test().await.unwrap();
     let checks: std::collections::HashMap<_, _> = r.checks.iter().copied().collect();
@@ -265,49 +374,107 @@ chain_id = 743111
     ] {
         assert_eq!(checks.get(&c), Some(&true), "{c:?}: {r:?}");
     }
-    assert_eq!(checks.get(&SelfTestCheck::ConnectorRefusesBadIndex), Some(&true), "{r:?}");
+    assert_eq!(
+        checks.get(&SelfTestCheck::ConnectorRefusesBadIndex),
+        Some(&true),
+        "{r:?}"
+    );
     // This test broker is not sandboxed, so its in-process sandbox and no-network checks fail and
     // with them `ok`; nothing else does.
-    let failing: Vec<_> = r.checks.iter().filter(|(_, p)| !p).map(|(c, _)| *c).collect();
+    let failing: Vec<_> = r
+        .checks
+        .iter()
+        .filter(|(_, p)| !p)
+        .map(|(c, _)| *c)
+        .collect();
     for c in &failing {
         assert!(in_process_only(c), "{c:?}: {r:?}");
     }
     #[cfg(unix)]
     assert!(failing.contains(&SelfTestCheck::SeccompActive));
     #[cfg(unix)]
-    assert!(failing.contains(&SelfTestCheck::InetSocketDenied) && failing.contains(&SelfTestCheck::ConnectDenied));
+    assert!(
+        failing.contains(&SelfTestCheck::InetSocketDenied)
+            && failing.contains(&SelfTestCheck::ConnectDenied)
+    );
     // Windows: not in an AppContainer; connections are not refused by a sandbox.
     #[cfg(windows)]
-    assert!(failing.contains(&SelfTestCheck::LandlockActive) && failing.contains(&SelfTestCheck::ConnectDenied), "{r:?}");
+    assert!(
+        failing.contains(&SelfTestCheck::LandlockActive)
+            && failing.contains(&SelfTestCheck::ConnectDenied),
+        "{r:?}"
+    );
     assert!(!r.ok);
 
     // The miner reports a global own address outside every connected prefix. The broker's old
     // floor refused own addresses only through their prefix, so this self-test used to fail;
     // netguard's floor refuses the host's own addresses themselves.
     // Review r2 B2: a refresh adds to the broker's own startup facts and never takes them away.
-    let base = client.refresh_prefixes(vec![], vec!["8.8.8.8".parse().unwrap()]).await.unwrap();
-    assert!(base as usize >= own_addresses().unwrap().len(), "the startup prefixes stay: {base}");
+    let base = client
+        .refresh_prefixes(vec![], vec!["8.8.8.8".parse().unwrap()])
+        .await
+        .unwrap();
+    assert!(
+        base as usize >= own_addresses().unwrap().len(),
+        "the startup prefixes stay: {base}"
+    );
     let r = client.self_test().await.unwrap();
     assert!(!r.ok, "the in-process sandbox checks still fail here");
-    assert!(r.checks.contains(&(SelfTestCheck::OwnAddressDenied, true)), "{r:?}");
-    assert!(r.checks.contains(&(SelfTestCheck::ConnectedPrefixDenied, true)), "{r:?}");
+    assert!(
+        r.checks.contains(&(SelfTestCheck::OwnAddressDenied, true)),
+        "{r:?}"
+    );
+    assert!(
+        r.checks
+            .contains(&(SelfTestCheck::ConnectedPrefixDenied, true)),
+        "{r:?}"
+    );
     // Refreshed with its prefix, it passes again; deny CIDRs count too.
     let n = client
-        .refresh_prefixes(vec![IpPrefix { addr: "8.8.8.8".parse().unwrap(), len: 24 }], vec!["8.8.8.8".parse().unwrap(), "8.8.4.4".parse().unwrap()])
+        .refresh_prefixes(
+            vec![IpPrefix {
+                addr: "8.8.8.8".parse().unwrap(),
+                len: 24,
+            }],
+            vec!["8.8.8.8".parse().unwrap(), "8.8.4.4".parse().unwrap()],
+        )
         .await
         .unwrap();
     assert_eq!(n, base + 1);
     let r = client.self_test().await.unwrap();
-    assert!(r.checks.iter().all(|(c, p)| *p || in_process_only(c)), "only the in-process sandbox checks may fail here: {r:?}");
-    let e = client.refresh_prefixes(vec![IpPrefix { addr: "1.2.3.4".parse().unwrap(), len: 40 }], vec![]).await.unwrap_err();
-    assert!(matches!(e, ClientError::Refused(ControlErrorCode::Malformed)));
+    assert!(
+        r.checks.iter().all(|(c, p)| *p || in_process_only(c)),
+        "only the in-process sandbox checks may fail here: {r:?}"
+    );
+    let e = client
+        .refresh_prefixes(
+            vec![IpPrefix {
+                addr: "1.2.3.4".parse().unwrap(),
+                len: 40,
+            }],
+            vec![],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        e,
+        ClientError::Refused(ControlErrorCode::Malformed)
+    ));
 
     // A wrong chain id fails its check.
     let wrong = TestServer::start(chain_id_node(1)).await;
-    let text = config_text(dir.path(), &format!("[artifacts]\nalias = \"hemi\"\nurl = \"{}\"\nchain_id = 743111\n", wrong.url()));
+    let text = config_text(
+        dir.path(),
+        &format!(
+            "[artifacts]\nalias = \"hemi\"\nurl = \"{}\"\nchain_id = 743111\n",
+            wrong.url()
+        ),
+    );
     let (client, _t) = start(dir.path(), &text, test_hooks()).await;
     let r = client.self_test().await.unwrap();
-    assert!(r.checks.contains(&(SelfTestCheck::ArtifactEndpointChainId, false)));
+    assert!(r
+        .checks
+        .contains(&(SelfTestCheck::ArtifactEndpointChainId, false)));
     assert!(!r.ok);
 }
 

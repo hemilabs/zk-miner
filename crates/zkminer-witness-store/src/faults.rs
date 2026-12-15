@@ -122,7 +122,13 @@ mod imp {
         /// The `count` calls of `op` whose path contains `sub`, after skipping `skip` of them,
         /// fail with `errno` without being made.
         pub(crate) fn fail(&self, op: Op, sub: &str, errno: i32, skip: u32, count: u32) {
-            self.s().rules.push(Rule { op, sub: sub.into(), errno, skip, count });
+            self.s().rules.push(Rule {
+                op,
+                sub: sub.into(),
+                errno,
+                skip,
+                count,
+            });
         }
 
         /// The `k`-th mutating call (1-based) and every later one fail with EIO without being
@@ -140,7 +146,11 @@ mod imp {
 
         /// Runs `f` once, just before the first call of `op` whose path contains `sub`.
         pub(crate) fn hook(&self, op: Op, sub: &str, f: impl FnOnce() + 'static) {
-            self.s().hooks.push(Hook { op, sub: sub.into(), f: Box::new(f) });
+            self.s().hooks.push(Hook {
+                op,
+                sub: sub.into(),
+                f: Box::new(f),
+            });
         }
 
         pub(crate) fn trace(&self, on: bool) {
@@ -154,13 +164,19 @@ mod imp {
 
         /// The mutating calls in the trace.
         pub(crate) fn take_mutations(&self) -> Vec<String> {
-            self.take_trace().into_iter().filter(|l| !l.starts_with("Open ")).collect()
+            self.take_trace()
+                .into_iter()
+                .filter(|l| !l.starts_with("Open "))
+                .collect()
         }
 
         pub(super) fn hit(&self, op: Op, path: &str) -> io::Result<()> {
             let hook = {
                 let mut s = self.s();
-                let i = s.hooks.iter().position(|h| h.op == op && path.contains(&h.sub));
+                let i = s
+                    .hooks
+                    .iter()
+                    .position(|h| h.op == op && path.contains(&h.sub));
                 i.map(|i| s.hooks.remove(i).f)
             };
             if let Some(f) = hook {
@@ -181,7 +197,11 @@ mod imp {
                 }
             }
             if fail.is_none() {
-                for r in s.rules.iter_mut().filter(|r| r.op == op && r.count > 0 && path.contains(&r.sub)) {
+                for r in s
+                    .rules
+                    .iter_mut()
+                    .filter(|r| r.op == op && r.count > 0 && path.contains(&r.sub))
+                {
                     if r.skip > 0 {
                         r.skip -= 1;
                         continue;

@@ -80,7 +80,14 @@ pub fn decode_item(buf: &[u8]) -> Result<(Item<'_>, &[u8]), RlpError> {
     let first = *buf.first().ok_or(RlpError::Truncated)?;
     let (list, header, len) = match first {
         0x00..=0x7f => {
-            return Ok((Item { list: false, payload: &buf[..1], raw: &buf[..1] }, &buf[1..]));
+            return Ok((
+                Item {
+                    list: false,
+                    payload: &buf[..1],
+                    raw: &buf[..1],
+                },
+                &buf[1..],
+            ));
         }
         0x80..=0xb7 => (false, 1, usize::from(first - 0x80)),
         0xb8..=0xbf => {
@@ -110,7 +117,10 @@ fn long_length(buf: &[u8], len_of_len: usize) -> Result<(usize, usize), RlpError
     }
     let mut len = 0usize;
     for &b in bytes {
-        len = len.checked_mul(256).and_then(|l| l.checked_add(usize::from(b))).ok_or(RlpError::TooLong)?;
+        len = len
+            .checked_mul(256)
+            .and_then(|l| l.checked_add(usize::from(b)))
+            .ok_or(RlpError::TooLong)?;
     }
     if len < 56 {
         return Err(RlpError::NonCanonicalLength);
@@ -169,7 +179,10 @@ impl<'a> Item<'a> {
 
     /// A canonical `u64`.
     pub fn u64(&self) -> Result<u64, RlpError> {
-        Ok(self.uint_bytes(8)?.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b)))
+        Ok(self
+            .uint_bytes(8)?
+            .iter()
+            .fold(0u64, |acc, &b| (acc << 8) | u64::from(b)))
     }
 
     /// A canonical 256-bit unsigned integer, left-padded to 32 big-endian bytes.
@@ -197,7 +210,11 @@ impl<'a> Item<'a> {
     /// A list of exactly `N` items.
     pub fn items<const N: usize>(&self) -> Result<[Item<'a>; N], RlpError> {
         let mut list = self.list()?;
-        let mut out = [Item { list: false, payload: &[], raw: &[] }; N];
+        let mut out = [Item {
+            list: false,
+            payload: &[],
+            raw: &[],
+        }; N];
         for slot in out.iter_mut() {
             *slot = list.next_item()?.ok_or(RlpError::WrongCount)?;
         }
@@ -367,12 +384,16 @@ mod tests {
             (&[0x82, 0x01], RlpError::Truncated),
             (&[0xc2, 0x01], RlpError::Truncated),
             (&[0x01, 0x02], RlpError::TrailingBytes),
-            (&[0xbf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], RlpError::Truncated),
+            (
+                &[0xbf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+                RlpError::Truncated,
+            ),
         ];
         for (bytes, want) in cases {
             let got = decode_exact(bytes).err();
             // An 8-byte length overflows a 32-bit usize before it is found truncated.
-            let ok = got == Some(*want) || (*want == RlpError::Truncated && got == Some(RlpError::TooLong));
+            let ok = got == Some(*want)
+                || (*want == RlpError::Truncated && got == Some(RlpError::TooLong));
             assert!(ok, "{bytes:02x?}: {got:?}, want {want:?}");
         }
     }
@@ -383,8 +404,14 @@ mod tests {
         assert_eq!(item(&[0x80]).u64(), Ok(0));
         assert_eq!(item(&[0x00]).u64(), Err(RlpError::LeadingZeros));
         assert_eq!(item(&[0x82, 0x00, 0x01]).u64(), Err(RlpError::LeadingZeros));
-        assert_eq!(item(&[0x89, 1, 0, 0, 0, 0, 0, 0, 0, 0]).u64(), Err(RlpError::IntegerTooLarge));
-        assert_eq!(item(&[0x88, 0xff, 0, 0, 0, 0, 0, 0, 1]).u64(), Ok(0xff00_0000_0000_0001));
+        assert_eq!(
+            item(&[0x89, 1, 0, 0, 0, 0, 0, 0, 0, 0]).u64(),
+            Err(RlpError::IntegerTooLarge)
+        );
+        assert_eq!(
+            item(&[0x88, 0xff, 0, 0, 0, 0, 0, 0, 1]).u64(),
+            Ok(0xff00_0000_0000_0001)
+        );
         assert_eq!(item(&[0xc0]).u64(), Err(RlpError::ExpectedString));
         assert_eq!(item(&[0x80]).bool(), Ok(false));
         assert_eq!(item(&[0x01]).bool(), Ok(true));
@@ -406,8 +433,14 @@ mod tests {
         assert_eq!(item.items::<3>().err(), Some(RlpError::WrongCount));
         assert_eq!(item.items::<1>().err(), Some(RlpError::WrongCount));
         // An item running past its list's end.
-        assert_eq!(decode_exact(&[0xc1, 0x82, 0x01, 0x02]).err(), Some(RlpError::TrailingBytes));
-        assert_eq!(decode_exact(&[0xc2, 0x82, 0x01]).unwrap().to_vec().err(), Some(RlpError::Truncated));
+        assert_eq!(
+            decode_exact(&[0xc1, 0x82, 0x01, 0x02]).err(),
+            Some(RlpError::TrailingBytes)
+        );
+        assert_eq!(
+            decode_exact(&[0xc2, 0x82, 0x01]).unwrap().to_vec().err(),
+            Some(RlpError::Truncated)
+        );
     }
 
     proptest! {

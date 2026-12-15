@@ -66,11 +66,20 @@ pub fn build_policy<'a>(
         .map(|e| RoleEntry {
             role: e.role,
             alias: e.alias.clone(),
-            prefixes: if !e.cidrs.is_empty() { e.cidrs.clone() } else { e.literal.map(host_prefix).into_iter().collect() },
+            prefixes: if !e.cidrs.is_empty() {
+                e.cidrs.clone()
+            } else {
+                e.literal.map(host_prefix).into_iter().collect()
+            },
             port: e.port,
         })
         .collect();
-    EgressPolicy { mode, roles, deny, facts: zkminer_netguard::HostFacts::new(connected, own.to_vec()) }
+    EgressPolicy {
+        mode,
+        roles,
+        deny,
+        facts: zkminer_netguard::HostFacts::new(connected, own.to_vec()),
+    }
 }
 
 /// Why a request to an endpoint failed. Messages are already redacted.
@@ -157,20 +166,35 @@ impl Target {
     /// endpoint's own; anything else is a bug, refused).
     fn is_ours(&self, uri: &http::Uri) -> bool {
         let Some(h) = uri.host() else { return false };
-        let h = h.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+        let h = h
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
         let host_ok = match self.literal {
             Some(lit) => h.parse::<IpAddr>().is_ok_and(|ip| ip == lit),
             None => h == self.host,
         };
-        let default = if uri.scheme_str() == Some("https") { 443 } else { 80 };
+        let default = if uri.scheme_str() == Some("https") {
+            443
+        } else {
+            80
+        };
         host_ok && uri.port_u16().unwrap_or(default) == self.port
     }
 
-    async fn connect(&self, uri: http::Uri) -> Result<TokioIo<tokio::net::TcpStream>, ConnectFailed> {
+    async fn connect(
+        &self,
+        uri: http::Uri,
+    ) -> Result<TokioIo<tokio::net::TcpStream>, ConnectFailed> {
         if !self.is_ours(&uri) {
             return Err(ConnectFailed::WrongDestination);
         }
-        let (stream, reported) = match tokio::time::timeout(self.connect_phase, self.connector.connect(self.index, self.role, self.port)).await
+        let (stream, reported) = match tokio::time::timeout(
+            self.connect_phase,
+            self.connector.connect(self.index, self.role, self.port),
+        )
+        .await
         {
             Ok(r) => r.map_err(ConnectFailed::Connector)?,
             Err(_) => return Err(ConnectFailed::Connector(ConnectError::Timeout)),
@@ -220,11 +244,13 @@ pub fn tls_config() -> Arc<rustls::ClientConfig> {
         .get_or_init(|| {
             let mut roots = rustls::RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let mut c = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .expect("ring supports the default protocol versions")
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+            let mut c = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
             c.alpn_protocols = vec![b"http/1.1".to_vec()];
             Arc::new(c)
         })
@@ -253,7 +279,9 @@ pub struct Endpoint {
 
 impl std::fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Endpoint").field("alias", &self.spec.alias).finish_non_exhaustive()
+        f.debug_struct("Endpoint")
+            .field("alias", &self.spec.alias)
+            .finish_non_exhaustive()
     }
 }
 
@@ -278,7 +306,9 @@ impl BodyReader<'_> {
                 Ok(Some(Ok(f))) => f,
             };
             // Trailers carry no data.
-            let Ok(chunk) = frame.into_data() else { continue };
+            let Ok(chunk) = frame.into_data() else {
+                continue;
+            };
             self.total += chunk.len() as u64;
             if self.total > self.cap {
                 return Err(EndpointError::TooLarge);
@@ -311,9 +341,14 @@ impl Endpoint {
             policy: env.policy.clone(),
             // A connection that cannot be had fails as the operator's before the request's own
             // deadline would call it the request's.
-            connect_phase: wait.min(t.request().saturating_sub(Duration::from_millis(250)).max(Duration::from_millis(250))),
+            connect_phase: wait.min(
+                t.request()
+                    .saturating_sub(Duration::from_millis(250))
+                    .max(Duration::from_millis(250)),
+            ),
         };
-        let https = hyper_rustls::HttpsConnector::from((ViaConnector(Arc::new(target)), tls_config()));
+        let https =
+            hyper_rustls::HttpsConnector::from((ViaConnector(Arc::new(target)), tls_config()));
         let client = Client::builder(TokioExecutor::new())
             .pool_idle_timeout(POOL_IDLE)
             .pool_max_idle_per_host(spec.max_concurrency as usize)
@@ -322,7 +357,9 @@ impl Endpoint {
         Arc::new(Self {
             concurrency: Lanes::concurrency(spec.max_concurrency),
             pacer: spec.max_requests_per_sec.map(Pacer::new),
-            budget: spec.max_units_per_minute.map(|u| TokenBucket::per_minute(u, env.held_lock_share)),
+            budget: spec
+                .max_units_per_minute
+                .map(|u| TokenBucket::per_minute(u, env.held_lock_share)),
             egress: env.egress.clone(),
             request_timeout: t.request(),
             spec,
@@ -353,11 +390,19 @@ impl Endpoint {
     /// `url` as the URL standard normalizes it (the host lowercased, IDNA, IP literals in canonical
     /// form, percent-encoding), as a request URI.
     fn uri(&self, url: &str) -> Result<http::Uri, EndpointError> {
-        let u = url::Url::parse(url).map_err(|_| EndpointError::Local("the endpoint URL does not parse".into()))?;
-        http::Uri::try_from(u.as_str()).map_err(|_| EndpointError::Local("the endpoint URL is not a request URI".into()))
+        let u = url::Url::parse(url)
+            .map_err(|_| EndpointError::Local("the endpoint URL does not parse".into()))?;
+        http::Uri::try_from(u.as_str())
+            .map_err(|_| EndpointError::Local("the endpoint URL is not a request URI".into()))
     }
 
-    fn request(&self, method: http::Method, uri: http::Uri, body: Vec<u8>, json: bool) -> Result<http::Request<Full<Bytes>>, EndpointError> {
+    fn request(
+        &self,
+        method: http::Method,
+        uri: http::Uri,
+        body: Vec<u8>,
+        json: bool,
+    ) -> Result<http::Request<Full<Bytes>>, EndpointError> {
         let mut req = http::Request::builder()
             .method(method)
             .uri(uri)
@@ -369,10 +414,15 @@ impl Endpoint {
         if let Some((name, value)) = &self.spec.key_header {
             req = req.header(name.clone(), value.clone());
         }
-        req.body(Full::new(Bytes::from(body))).map_err(|_| EndpointError::Local("building the request".into()))
+        req.body(Full::new(Bytes::from(body)))
+            .map_err(|_| EndpointError::Local("building the request".into()))
     }
 
-    async fn send(&self, req: http::Request<Full<Bytes>>, deadline: Instant) -> Result<hyper::Response<hyper::body::Incoming>, EndpointError> {
+    async fn send(
+        &self,
+        req: http::Request<Full<Bytes>>,
+        deadline: Instant,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, EndpointError> {
         match tokio::time::timeout_at(deadline, self.client.request(req)).await {
             Err(_) => Err(EndpointError::Timeout),
             Ok(Err(e)) => Err(self.transport(&e)),
@@ -382,7 +432,13 @@ impl Endpoint {
 
     /// POSTs a JSON body to the endpoint URL; the 2xx response body, at most `cap` bytes. `wait` is
     /// marked while the request waits for the pacer or a concurrency slot.
-    pub async fn post_json(&self, held: bool, body: Vec<u8>, cap: u64, wait: &WaitFlag) -> Result<Vec<u8>, EndpointError> {
+    pub async fn post_json(
+        &self,
+        held: bool,
+        body: Vec<u8>,
+        cap: u64,
+        wait: &WaitFlag,
+    ) -> Result<Vec<u8>, EndpointError> {
         let slot = self.gate(held, wait).await?;
         let deadline = Instant::now() + self.request_timeout;
         let req = self.request(http::Method::POST, self.uri(self.spec.url())?, body, true)?;
@@ -395,7 +451,13 @@ impl Endpoint {
 
     /// GETs `url` (built by the broker from this endpoint's template); the 2xx body is read from
     /// the returned reader, at most `cap` bytes.
-    pub async fn get(&self, url: &str, held: bool, cap: u64, wait: &WaitFlag) -> Result<BodyReader<'_>, EndpointError> {
+    pub async fn get(
+        &self,
+        url: &str,
+        held: bool,
+        cap: u64,
+        wait: &WaitFlag,
+    ) -> Result<BodyReader<'_>, EndpointError> {
         let slot = self.gate(held, wait).await?;
         let deadline = Instant::now() + self.request_timeout;
         let req = self.request(http::Method::GET, self.uri(url)?, Vec::new(), false)?;
@@ -403,16 +465,32 @@ impl Endpoint {
         self.reader(resp, cap, slot, deadline)
     }
 
-    fn reader(&self, resp: hyper::Response<hyper::body::Incoming>, cap: u64, slot: LanePermit, deadline: Instant) -> Result<BodyReader<'_>, EndpointError> {
+    fn reader(
+        &self,
+        resp: hyper::Response<hyper::body::Incoming>,
+        cap: u64,
+        slot: LanePermit,
+        deadline: Instant,
+    ) -> Result<BodyReader<'_>, EndpointError> {
         let status = resp.status();
         if !status.is_success() {
             return Err(EndpointError::Status(status.as_u16()));
         }
         let body = resp.into_body();
-        if http_body::Body::size_hint(&body).exact().is_some_and(|l| l > cap) {
+        if http_body::Body::size_hint(&body)
+            .exact()
+            .is_some_and(|l| l > cap)
+        {
             return Err(EndpointError::TooLarge);
         }
-        Ok(BodyReader { ep: self, body, deadline, cap, total: 0, _slot: slot })
+        Ok(BodyReader {
+            ep: self,
+            body,
+            deadline,
+            cap,
+            total: 0,
+            _slot: slot,
+        })
     }
 
     fn transport(&self, e: &(dyn std::error::Error + 'static)) -> EndpointError {
@@ -420,7 +498,8 @@ impl Endpoint {
         while let Some(x) = src {
             if let Some(f) = x.downcast_ref::<ConnectFailed>() {
                 match f {
-                    ConnectFailed::Connector(ConnectError::Refused(Status::NotAdmitted)) | ConnectFailed::Floor(_) => {
+                    ConnectFailed::Connector(ConnectError::Refused(Status::NotAdmitted))
+                    | ConnectFailed::Floor(_) => {
                         return EndpointError::Egress;
                     }
                     _ => {}

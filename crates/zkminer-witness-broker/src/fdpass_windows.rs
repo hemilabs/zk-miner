@@ -41,19 +41,22 @@
 
 use std::ffi::CStr;
 use std::io;
-use std::os::windows::io::{AsRawHandle, AsRawSocket, BorrowedHandle, FromRawHandle, FromRawSocket, OwnedHandle, RawHandle};
+use std::os::windows::io::{
+    AsRawHandle, AsRawSocket, BorrowedHandle, FromRawHandle, FromRawSocket, OwnedHandle, RawHandle,
+};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{
     DuplicateHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Networking::WinSock::{
-    WSADuplicateSocketW, WSAGetLastError, WSASocketW, WSAStartup, AF_INET, AF_INET6, FROM_PROTOCOL_INFO, INVALID_SOCKET,
-    IPPROTO_TCP, SOCKET, SOCK_STREAM, WSADATA, WSAPROTOCOL_INFOW, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED,
+    WSADuplicateSocketW, WSAGetLastError, WSASocketW, WSAStartup, AF_INET, AF_INET6,
+    FROM_PROTOCOL_INFO, INVALID_SOCKET, IPPROTO_TCP, SOCKET, SOCK_STREAM, WSADATA,
+    WSAPROTOCOL_INFOW, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS,
-    PAGE_READWRITE,
+    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, FILE_MAP_WRITE,
+    MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
 use zkminer_witness::ipc::{FrameError, FRAME_HEADER_BYTES};
@@ -79,12 +82,24 @@ pub struct FdFrame {
 
 fn frame_bytes(kind: u8, payload: &[u8], handle: Option<u64>) -> io::Result<Vec<u8>> {
     if kind & HANDLE_KIND_FLAG != 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a frame kind with the handle bit"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a frame kind with the handle bit",
+        ));
     }
-    let extra = if handle.is_some() { HANDLE_VALUE_BYTES } else { 0 };
-    let len = u32::try_from(payload.len() + extra).map_err(|_| io::Error::other("frame too large"))?;
+    let extra = if handle.is_some() {
+        HANDLE_VALUE_BYTES
+    } else {
+        0
+    };
+    let len =
+        u32::try_from(payload.len() + extra).map_err(|_| io::Error::other("frame too large"))?;
     let mut buf = Vec::with_capacity(FRAME_HEADER_BYTES + extra + payload.len());
-    buf.push(if handle.is_some() { kind | HANDLE_KIND_FLAG } else { kind });
+    buf.push(if handle.is_some() {
+        kind | HANDLE_KIND_FLAG
+    } else {
+        kind
+    });
     buf.extend_from_slice(&len.to_be_bytes());
     if let Some(h) = handle {
         buf.extend_from_slice(&h.to_be_bytes());
@@ -95,7 +110,12 @@ fn frame_bytes(kind: u8, payload: &[u8], handle: Option<u64>) -> io::Result<Vec<
 
 /// Writes one frame `kind ‖ len ‖ payload`, with the handle value `handle` attached. The caller
 /// serializes writers (one frame is written whole before the next starts).
-pub async fn send_with_fd_async(sock: &Pipe, kind: u8, payload: &[u8], handle: Option<u64>) -> io::Result<()> {
+pub async fn send_with_fd_async(
+    sock: &Pipe,
+    kind: u8,
+    payload: &[u8],
+    handle: Option<u64>,
+) -> io::Result<()> {
     let buf = frame_bytes(kind, payload, handle)?;
     sock.send_all(&buf).await
 }
@@ -108,7 +128,11 @@ pub async fn recv_with_fd_async(sock: &Pipe, max: u32) -> Result<Option<FdFrame>
     while got < header.len() {
         let n = sock.recv(&mut header[got..]).await?;
         if n == 0 {
-            return if got == 0 { Ok(None) } else { Err(FrameError::Io(io::ErrorKind::UnexpectedEof.into())) };
+            return if got == 0 {
+                Ok(None)
+            } else {
+                Err(FrameError::Io(io::ErrorKind::UnexpectedEof.into()))
+            };
         }
         got += n;
     }
@@ -148,20 +172,33 @@ impl BrokerPeer {
         let mut out: HANDLE = std::ptr::null_mut();
         // SAFETY: plain FFI; the caller's handle is only read.
         let ok = unsafe {
-            DuplicateHandle(GetCurrentProcess(), process as HANDLE, GetCurrentProcess(), &mut out, 0, 0, DUPLICATE_SAME_ACCESS)
+            DuplicateHandle(
+                GetCurrentProcess(),
+                process as HANDLE,
+                GetCurrentProcess(),
+                &mut out,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
         };
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: just duplicated, owned here.
-        Ok(Self { process: Arc::new(unsafe { OwnedHandle::from_raw_handle(out as RawHandle) }), pid })
+        Ok(Self {
+            process: Arc::new(unsafe { OwnedHandle::from_raw_handle(out as RawHandle) }),
+            pid,
+        })
     }
 
     /// This process as its own "broker" (tests, and the connector's self-test session, which
     /// hands over no socket).
     pub fn current() -> io::Result<Self> {
         // SAFETY: plain FFI; the pseudo handle needs no closing (and is duplicated by `new`).
-        Self::new(unsafe { GetCurrentProcess() } as RawHandle, unsafe { GetCurrentProcessId() })
+        Self::new(unsafe { GetCurrentProcess() } as RawHandle, unsafe {
+            GetCurrentProcessId()
+        })
     }
 
     pub fn pid(&self) -> u32 {
@@ -221,7 +258,10 @@ pub struct RemoteHandle {
 
 impl RemoteHandle {
     pub fn new(peer: BrokerPeer, value: u64) -> Self {
-        Self { peer, value: Some(value) }
+        Self {
+            peer,
+            value: Some(value),
+        }
     }
 }
 
@@ -255,7 +295,12 @@ struct Section {
 
 /// A new, empty artifact (the counterpart of a sealable memfd; the name is unused).
 pub fn memfd(_name: &CStr) -> io::Result<ArtifactFile> {
-    Ok(ArtifactFile { inner: Arc::new(ArtifactInner { buf: Mutex::new(Some(Vec::new())), section: OnceLock::new() }) })
+    Ok(ArtifactFile {
+        inner: Arc::new(ArtifactInner {
+            buf: Mutex::new(Some(Vec::new())),
+            section: OnceLock::new(),
+        }),
+    })
 }
 
 fn sealed() -> io::Error {
@@ -265,13 +310,26 @@ fn sealed() -> io::Error {
 /// Puts the bytes written so far into a pagefile-backed section of exactly their length, after
 /// which no write is taken (as `F_SEAL_WRITE`). Sealing twice is an error.
 pub fn seal(f: &ArtifactFile) -> io::Result<()> {
-    let bytes = f.inner.buf.lock().unwrap_or_else(|p| p.into_inner()).take().ok_or_else(sealed)?;
+    let bytes = f
+        .inner
+        .buf
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+        .ok_or_else(sealed)?;
     let len = bytes.len() as u64;
     // A section cannot be empty: an empty artifact gets one byte, and the announced length 0.
     let size = len.max(1);
     // SAFETY: plain FFI: an unnamed section backed by the paging file.
     let h = unsafe {
-        CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, (size >> 32) as u32, size as u32, std::ptr::null())
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            (size >> 32) as u32,
+            size as u32,
+            std::ptr::null(),
+        )
     };
     if h.is_null() {
         return Err(io::Error::last_os_error());
@@ -283,7 +341,10 @@ pub fn seal(f: &ArtifactFile) -> io::Result<()> {
         // SAFETY: the view is writable and `bytes.len()` long.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), view.ptr(), bytes.len()) };
     }
-    f.inner.section.set(Section { handle, len }).map_err(|_| sealed())
+    f.inner
+        .section
+        .set(Section { handle, len })
+        .map_err(|_| sealed())
 }
 
 impl ArtifactFile {
@@ -299,11 +360,23 @@ impl ArtifactFile {
 
     /// A new read-only handle (`FILE_MAP_READ`, and `SECTION_QUERY` so the receiver can check what it is) to the sealed section, for a receiver.
     pub fn share(&self) -> io::Result<OwnedHandle> {
-        let s = self.inner.section.get().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not sealed"))?;
+        let s = self
+            .inner
+            .section
+            .get()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not sealed"))?;
         let mut out: HANDLE = std::ptr::null_mut();
         // SAFETY: plain FFI within this process.
         let ok = unsafe {
-            DuplicateHandle(GetCurrentProcess(), s.handle.as_raw_handle() as HANDLE, GetCurrentProcess(), &mut out, FILE_MAP_READ | SECTION_QUERY, 0, 0)
+            DuplicateHandle(
+                GetCurrentProcess(),
+                s.handle.as_raw_handle() as HANDLE,
+                GetCurrentProcess(),
+                &mut out,
+                FILE_MAP_READ | SECTION_QUERY,
+                0,
+                0,
+            )
         };
         if ok == 0 {
             return Err(io::Error::last_os_error());
@@ -314,7 +387,11 @@ impl ArtifactFile {
 
     /// The sealed bytes (tests).
     pub fn read_all(&self) -> io::Result<Vec<u8>> {
-        let s = self.inner.section.get().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not sealed"))?;
+        let s = self
+            .inner
+            .section
+            .get()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not sealed"))?;
         copy_section(s.handle.as_raw_handle(), s.len)
     }
 
@@ -379,7 +456,8 @@ impl Drop for MappedView {
 /// The first `len` bytes of `section`, mapped read-only and copied out. A section shorter than
 /// `len` cannot be mapped that far: an error.
 fn copy_section(section: RawHandle, len: u64) -> io::Result<Vec<u8>> {
-    let n = usize::try_from(len).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "artifact too large"))?;
+    let n = usize::try_from(len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "artifact too large"))?;
     if n == 0 {
         return Ok(Vec::new());
     }
@@ -419,7 +497,10 @@ pub fn pull_artifact(mut remote: RemoteHandle, len: u64) -> io::Result<Vec<u8>> 
     // read-only mapping and a query need (`FILE_MAP_READ | SECTION_QUERY`, 0x5, which mean something
     // else on another kind of object) and only maps it. Refused here, by its kind, rather than by the mapping that would fail on it.
     if !is_section(section.as_raw_handle())? {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "the broker named a handle that is not a section"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the broker named a handle that is not a section",
+        ));
     }
     // Only a section whose pages are all there to read: one the broker reserved without committing
     // (no cost to it) faults the copy below on its first page and ends the miner; an image is not an
@@ -435,7 +516,10 @@ pub fn pull_artifact(mut remote: RemoteHandle, len: u64) -> io::Result<Vec<u8>> 
     }
     // Shorter than announced: a failed pull, as before (the mapping would refuse it).
     if size < len {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("a section of {size} bytes, {len} announced")));
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("a section of {size} bytes, {len} announced"),
+        ));
     }
     copy_section(section.as_raw_handle(), len)
 }
@@ -455,18 +539,39 @@ pub fn section_basics(h: RawHandle) -> io::Result<(u32, u64)> {
     }
     #[link(name = "ntdll")]
     extern "system" {
-        fn NtQuerySection(handle: HANDLE, class: i32, info: *mut core::ffi::c_void, len: usize, returned: *mut usize) -> i32;
+        fn NtQuerySection(
+            handle: HANDLE,
+            class: i32,
+            info: *mut core::ffi::c_void,
+            len: usize,
+            returned: *mut usize,
+        ) -> i32;
     }
-    let mut info = SectionBasicInformation { base_address: std::ptr::null_mut(), allocation_attributes: 0, maximum_size: 0 };
+    let mut info = SectionBasicInformation {
+        base_address: std::ptr::null_mut(),
+        allocation_attributes: 0,
+        maximum_size: 0,
+    };
     let mut returned = 0usize;
     // SAFETY: plain FFI with a structure of the size passed.
     let status = unsafe {
-        NtQuerySection(h as HANDLE, 0, (&mut info as *mut SectionBasicInformation).cast(), std::mem::size_of::<SectionBasicInformation>(), &mut returned)
+        NtQuerySection(
+            h as HANDLE,
+            0,
+            (&mut info as *mut SectionBasicInformation).cast(),
+            std::mem::size_of::<SectionBasicInformation>(),
+            &mut returned,
+        )
     };
     if status < 0 {
-        return Err(io::Error::other(format!("NtQuerySection: NTSTATUS {status:#x}")));
+        return Err(io::Error::other(format!(
+            "NtQuerySection: NTSTATUS {status:#x}"
+        )));
     }
-    Ok((info.allocation_attributes, u64::try_from(info.maximum_size).unwrap_or(0)))
+    Ok((
+        info.allocation_attributes,
+        u64::try_from(info.maximum_size).unwrap_or(0),
+    ))
 }
 
 /// Whether `h` is a section (a file mapping), by its object type's name.
@@ -479,7 +584,13 @@ pub fn is_section(h: RawHandle) -> io::Result<bool> {
     }
     #[link(name = "ntdll")]
     extern "system" {
-        fn NtQueryObject(handle: HANDLE, class: i32, info: *mut core::ffi::c_void, len: u32, returned: *mut u32) -> i32;
+        fn NtQueryObject(
+            handle: HANDLE,
+            class: i32,
+            info: *mut core::ffi::c_void,
+            len: u32,
+            returned: *mut u32,
+        ) -> i32;
     }
     const OBJECT_TYPE_INFORMATION: i32 = 2;
     // A PUBLIC_OBJECT_TYPE_INFORMATION and the name it points into, with room to spare.
@@ -487,10 +598,18 @@ pub fn is_section(h: RawHandle) -> io::Result<bool> {
     let mut returned = 0u32;
     // SAFETY: plain FFI with a buffer of the size passed; aligned for the structure.
     let status = unsafe {
-        NtQueryObject(h as HANDLE, OBJECT_TYPE_INFORMATION, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut returned)
+        NtQueryObject(
+            h as HANDLE,
+            OBJECT_TYPE_INFORMATION,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * 8) as u32,
+            &mut returned,
+        )
     };
     if status < 0 {
-        return Err(io::Error::other(format!("NtQueryObject: NTSTATUS {status:#x}")));
+        return Err(io::Error::other(format!(
+            "NtQueryObject: NTSTATUS {status:#x}"
+        )));
     }
     // SAFETY: on success the buffer starts with the type's name, which points into the buffer (a
     // null pointer, which the kernel does not return, is read as no name).
@@ -532,24 +651,42 @@ pub fn share_socket(sock: &impl AsRawSocket, pid: u32) -> io::Result<[u8; PROTOC
     }
     let mut out = [0u8; PROTOCOL_INFO_LEN];
     // SAFETY: WSAPROTOCOL_INFOW is plain data of exactly PROTOCOL_INFO_LEN bytes.
-    unsafe { std::ptr::copy_nonoverlapping((&info as *const WSAPROTOCOL_INFOW).cast::<u8>(), out.as_mut_ptr(), PROTOCOL_INFO_LEN) };
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (&info as *const WSAPROTOCOL_INFOW).cast::<u8>(),
+            out.as_mut_ptr(),
+            PROTOCOL_INFO_LEN,
+        )
+    };
     Ok(out)
 }
 
 /// The broker's side: a TCP stream socket from the connector's protocol info. Anything but an
 /// IPv4 or IPv6 TCP stream socket is refused before a socket is made.
-pub fn socket_from_protocol_info(bytes: &[u8; PROTOCOL_INFO_LEN]) -> io::Result<std::net::TcpStream> {
+pub fn socket_from_protocol_info(
+    bytes: &[u8; PROTOCOL_INFO_LEN],
+) -> io::Result<std::net::TcpStream> {
     wsa_startup()?;
     // SAFETY: WSAPROTOCOL_INFOW is plain data (integers and arrays) of exactly these bytes; any
     // bit pattern is a valid value.
     let info: WSAPROTOCOL_INFOW = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
     let family_ok = info.iAddressFamily == AF_INET as i32 || info.iAddressFamily == AF_INET6 as i32;
     if !family_ok || info.iSocketType != SOCK_STREAM || info.iProtocol != IPPROTO_TCP {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "the handed socket is not a TCP stream socket"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the handed socket is not a TCP stream socket",
+        ));
     }
     // SAFETY: plain FFI; the protocol info is the connector's, for this process.
     let s = unsafe {
-        WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT)
+        WSASocketW(
+            FROM_PROTOCOL_INFO,
+            FROM_PROTOCOL_INFO,
+            FROM_PROTOCOL_INFO,
+            &info,
+            0,
+            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+        )
     };
     if s == INVALID_SOCKET {
         // SAFETY: plain FFI.
@@ -574,7 +711,15 @@ pub fn in_app_container() -> bool {
     let mut v = 0u32;
     let mut len = 0u32;
     // SAFETY: plain FFI with a u32 buffer of the stated size.
-    let ok = unsafe { GetTokenInformation(t.as_raw_handle() as HANDLE, TokenIsAppContainer, (&mut v as *mut u32).cast(), 4, &mut len) };
+    let ok = unsafe {
+        GetTokenInformation(
+            t.as_raw_handle() as HANDLE,
+            TokenIsAppContainer,
+            (&mut v as *mut u32).cast(),
+            4,
+            &mut len,
+        )
+    };
     ok != 0 && v != 0
 }
 
@@ -594,19 +739,32 @@ mod tests {
     #[tokio::test]
     async fn frames_with_and_without_handles() {
         let (a, b) = pipes();
-        send_with_fd_async(&a, KIND_CONTROL, b"{}", Some(0x1234)).await.unwrap();
+        send_with_fd_async(&a, KIND_CONTROL, b"{}", Some(0x1234))
+            .await
+            .unwrap();
         send_with_fd_async(&a, 7, b"abc", None).await.unwrap();
         let f = recv_with_fd_async(&b, 1024).await.unwrap().unwrap();
-        assert_eq!((f.kind, &f.payload[..], f.fd), (KIND_CONTROL, &b"{}"[..], Some(0x1234)));
+        assert_eq!(
+            (f.kind, &f.payload[..], f.fd),
+            (KIND_CONTROL, &b"{}"[..], Some(0x1234))
+        );
         let g = recv_with_fd_async(&b, 3).await.unwrap().unwrap();
         assert_eq!((g.kind, &g.payload[..], g.fd), (7, &b"abc"[..], None));
         // The limit counts the payload, not the value.
         send_with_fd_async(&a, 1, &[0; 11], Some(1)).await.unwrap();
-        assert!(matches!(recv_with_fd_async(&b, 10).await, Err(FrameError::TooLarge { len: 11, max: 10 })));
+        assert!(matches!(
+            recv_with_fd_async(&b, 10).await,
+            Err(FrameError::TooLarge { len: 11, max: 10 })
+        ));
         // A handle frame too short for its value.
         let (a, b) = pipes();
-        a.send_all(&[KIND_CONTROL | HANDLE_KIND_FLAG, 0, 0, 0, 4, 1, 2, 3, 4]).await.unwrap();
-        assert!(matches!(recv_with_fd_async(&b, 10).await, Err(FrameError::Malformed)));
+        a.send_all(&[KIND_CONTROL | HANDLE_KIND_FLAG, 0, 0, 0, 4, 1, 2, 3, 4])
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_with_fd_async(&b, 10).await,
+            Err(FrameError::Malformed)
+        ));
         assert!(frame_bytes(HANDLE_KIND_FLAG | 1, b"", None).is_err());
     }
 
@@ -615,7 +773,10 @@ mod tests {
         let (a, b) = pipes();
         send_with_fd_async(&a, 9, b"yz", None).await.unwrap();
         drop(a);
-        assert_eq!(recv_with_fd_async(&b, 10).await.unwrap().unwrap().payload, b"yz");
+        assert_eq!(
+            recv_with_fd_async(&b, 10).await.unwrap().unwrap().payload,
+            b"yz"
+        );
         assert!(recv_with_fd_async(&b, 10).await.unwrap().is_none());
     }
 
@@ -628,7 +789,10 @@ mod tests {
         assert!(f.write_all(b"x").is_err(), "no write after the seal");
         assert!(seal(&f).is_err());
         assert_eq!(f.sealed_len(), Some(14));
-        assert_eq!(f.try_clone().unwrap().read_all().unwrap(), b"artifact bytes");
+        assert_eq!(
+            f.try_clone().unwrap().read_all().unwrap(),
+            b"artifact bytes"
+        );
         // The broker gives a read-only handle up; the miner (this process) pulls it.
         let peer = BrokerPeer::current().unwrap();
         let value = f.share().unwrap().into_raw_handle() as usize as u64;
@@ -644,7 +808,10 @@ mod tests {
         let e = memfd(c"e").unwrap();
         seal(&e).unwrap();
         let value = e.share().unwrap().into_raw_handle() as usize as u64;
-        assert_eq!(pull_artifact(RemoteHandle::new(peer, value), 0).unwrap(), Vec::<u8>::new());
+        assert_eq!(
+            pull_artifact(RemoteHandle::new(peer, value), 0).unwrap(),
+            Vec::<u8>::new()
+        );
     }
 
     /// A section the broker reserved without committing (its pages fault when read) is refused
@@ -655,12 +822,23 @@ mod tests {
         (&s).write_all(b"committed").unwrap();
         seal(&s).unwrap();
         let (attrs, size) = section_basics(s.share().unwrap().as_raw_handle()).unwrap();
-        assert_eq!(attrs & (SEC_RESERVE | SEC_IMAGE | SEC_FILE), 0, "{attrs:#x}");
+        assert_eq!(
+            attrs & (SEC_RESERVE | SEC_IMAGE | SEC_FILE),
+            0,
+            "{attrs:#x}"
+        );
         assert!(size >= 9);
         // 64 MiB reserved, nothing committed.
         // SAFETY: plain FFI; the handle is owned at once.
         let h = unsafe {
-            CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_RESERVE, 0, 64 << 20, std::ptr::null())
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                0,
+                64 << 20,
+                std::ptr::null(),
+            )
         };
         assert!(!h.is_null());
         // SAFETY: just created.
@@ -672,14 +850,24 @@ mod tests {
         let e = pull_artifact(RemoteHandle::new(peer.clone(), value), 1 << 20).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
         // A section backed by a file (its pages read from the file, a read that can fail): refused.
-        let dir = std::env::temp_dir().join(format!("zkminer-fdpass-filesection-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("zkminer-fdpass-filesection-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("backing");
         std::fs::write(&path, vec![7u8; 4096]).unwrap();
         let file = std::fs::File::open(&path).unwrap();
         const PAGE_READONLY: u32 = 0x02;
         // SAFETY: plain FFI; the handle is owned at once.
-        let h = unsafe { CreateFileMappingW(file.as_raw_handle() as HANDLE, std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null()) };
+        let h = unsafe {
+            CreateFileMappingW(
+                file.as_raw_handle() as HANDLE,
+                std::ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
         assert!(!h.is_null(), "{}", io::Error::last_os_error());
         // SAFETY: just created.
         let mapped = unsafe { OwnedHandle::from_raw_handle(h as RawHandle) };
@@ -718,9 +906,16 @@ mod tests {
         drop(passed);
         // One copy remains (the duplicate): the probe does not see end of file yet.
         let mut b = [0u8; 1];
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(200), probe.recv(&mut b)).await.is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), probe.recv(&mut b))
+                .await
+                .is_err()
+        );
         drop(RemoteHandle::new(peer, value));
-        let n = tokio::time::timeout(std::time::Duration::from_secs(5), probe.recv(&mut b)).await.unwrap().unwrap();
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), probe.recv(&mut b))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(n, 0);
     }
 

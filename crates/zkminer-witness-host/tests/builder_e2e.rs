@@ -20,7 +20,8 @@ use std::time::Duration;
 use alloy_primitives::{Address, B256};
 use zkminer_witness::context::{build_context, encode_context, DescriptorFields};
 use zkminer_witness::envelope::{
-    encode_evm_rpc_config, effective_limits, Capability, HostMaxima, Limits, CLASS_EVM_RPC_V1, METHOD_SET_STATE_READ,
+    effective_limits, encode_evm_rpc_config, Capability, HostMaxima, Limits, CLASS_EVM_RPC_V1,
+    METHOD_SET_STATE_READ,
 };
 use zkminer_witness::ipc::JobBudget;
 use zkminer_witness::verdict::SkipReason;
@@ -57,7 +58,15 @@ fn delegated(test: &str) -> Option<PathBuf> {
 
 /// The workspace target dir this test binary lives in (`<target>/debug/deps/<test>`).
 fn target_dir() -> PathBuf {
-    std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().parent().unwrap().to_path_buf()
+    std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
 }
 
 /// Builds the runner and broker binaries into this test's target dir and returns their paths.
@@ -65,21 +74,43 @@ fn binaries() -> (PathBuf, PathBuf) {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let out = Command::new(cargo)
         .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-        .args(["build", "-p", "zkminer-witness-builder", "-p", "zkminer-witness-broker", "--bins", "--target-dir"])
+        .args([
+            "build",
+            "-p",
+            "zkminer-witness-builder",
+            "-p",
+            "zkminer-witness-broker",
+            "--bins",
+            "--target-dir",
+        ])
         .arg(target_dir())
         .output()
         .expect("cargo runs");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let debug = target_dir().join("debug");
-    (debug.join("zkminer-witness-builder"), debug.join("zkminer-witness-broker"))
+    (
+        debug.join("zkminer-witness-builder"),
+        debug.join("zkminer-witness-broker"),
+    )
 }
 
 fn sdk_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk").canonicalize().unwrap()
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../sdk")
+        .canonicalize()
+        .unwrap()
 }
 
 fn sdk_tool(tool: &str) -> std::ffi::OsString {
-    let out = Command::new("rustup").args(["which", tool]).current_dir(sdk_dir()).env_remove("RUSTUP_TOOLCHAIN").output();
+    let out = Command::new("rustup")
+        .args(["which", tool])
+        .current_dir(sdk_dir())
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .output();
     match out {
         Ok(o) if o.status.success() => String::from_utf8(o.stdout).unwrap().trim().into(),
         _ => tool.into(),
@@ -91,14 +122,33 @@ fn example_wasm() -> Vec<u8> {
     let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sdk-target-host-e2e");
     let mut cmd = Command::new(sdk_tool("cargo"));
     cmd.current_dir(sdk_dir())
-        .args(["build", "--locked", "--release", "--target", "wasm32-unknown-unknown", "-p", "latest-block", "--target-dir"])
+        .args([
+            "build",
+            "--locked",
+            "--release",
+            "--target",
+            "wasm32-unknown-unknown",
+            "-p",
+            "latest-block",
+            "--target-dir",
+        ])
         .arg(&target)
         .env("RUSTC", sdk_tool("rustc"));
-    for v in ["RUSTUP_TOOLCHAIN", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_TARGET_DIR"] {
+    for v in [
+        "RUSTUP_TOOLCHAIN",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_TARGET_DIR",
+    ] {
         cmd.env_remove(v);
     }
     let out = cmd.output().expect("cargo runs");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     std::fs::read(target.join("wasm32-unknown-unknown/release/latest_block.wasm")).unwrap()
 }
 
@@ -115,13 +165,24 @@ impl Drop for Anvil {
 }
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 fn rpc(url: &str, method: &str, params: &str) -> serde_json_lite::Value {
     let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
     let out = Command::new("curl")
-        .args(["-s", "-H", "content-type: application/json", "-d", &body, url])
+        .args([
+            "-s",
+            "-H",
+            "content-type: application/json",
+            "-d",
+            &body,
+            url,
+        ])
         .output()
         .expect("curl");
     serde_json_lite::parse(&String::from_utf8_lossy(&out.stdout))
@@ -136,7 +197,10 @@ fn start_anvil() -> Anvil {
         .stderr(Stdio::null())
         .spawn()
         .expect("anvil on PATH");
-    let a = Anvil { child, url: format!("http://127.0.0.1:{port}") };
+    let a = Anvil {
+        child,
+        url: format!("http://127.0.0.1:{port}"),
+    };
     for _ in 0..100 {
         if rpc(&a.url, "eth_chainId", "[]").contains_key("result") {
             return a;
@@ -204,30 +268,60 @@ fn anvil_broker_config(dir: &Path, url: &str) -> String {
 /// no broker is spawned; and the broker binary, given the file anyway, refuses it too (status 2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_same_broker_config_is_refused_in_public_mode() {
-    let Some(root) = delegated("the_same_broker_config_is_refused_in_public_mode") else { return };
+    let Some(root) = delegated("the_same_broker_config_is_refused_in_public_mode") else {
+        return;
+    };
     let (_, broker_bin) = binaries();
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let config = dir.path().join("broker.toml");
-    std::fs::write(&config, anvil_broker_config(dir.path(), "http://127.0.0.1:8545")).unwrap();
+    std::fs::write(
+        &config,
+        anvil_broker_config(dir.path(), "http://127.0.0.1:8545"),
+    )
+    .unwrap();
     let spawner = Spawner::new().unwrap();
-    let e = match BrokerProcess::start(&spawner, &broker_bin, &config, &root, 512 << 20, &public_miner()) {
+    let e = match BrokerProcess::start(
+        &spawner,
+        &broker_bin,
+        &config,
+        &root,
+        512 << 20,
+        &public_miner(),
+    ) {
         Ok(_) => panic!("a loopback endpoint was accepted in public mode"),
         Err(e) => format!("{e:#}"),
     };
-    assert!(e.contains("anvil: role entry 127.0.0.1/32") && e.contains("not on the public internet"), "{e}");
-    let out = std::process::Command::new(&broker_bin).arg("--config").arg(&config).env_clear().output().unwrap();
-    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        e.contains("anvil: role entry 127.0.0.1/32") && e.contains("not on the public internet"),
+        "{e}"
+    );
+    let out = std::process::Command::new(&broker_bin)
+        .arg("--config")
+        .arg(&config)
+        .env_clear()
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_builder_fetches_through_the_broker_and_w_reaches_the_sink() {
-    let Some(root) = delegated("a_builder_fetches_through_the_broker_and_w_reaches_the_sink") else { return };
+    let Some(root) = delegated("a_builder_fetches_through_the_broker_and_w_reaches_the_sink")
+    else {
+        return;
+    };
     let (runner_bin, broker_bin) = binaries();
     let wasm = example_wasm();
     let anvil = start_anvil();
     rpc(&anvil.url, "anvil_mine", "[\"0x64\"]"); // 100 blocks, so `finalized` (latest − 64) is non-zero
     let finalized = rpc(&anvil.url, "eth_getBlockByNumber", "[\"finalized\",false]");
-    let want_number = u64::from_str_radix(finalized["number"].trim_start_matches("0x"), 16).unwrap();
+    let want_number =
+        u64::from_str_radix(finalized["number"].trim_start_matches("0x"), 16).unwrap();
     let want_hash = finalized["hash"].clone();
 
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
@@ -235,7 +329,15 @@ async fn a_builder_fetches_through_the_broker_and_w_reaches_the_sink() {
     std::fs::write(&config, anvil_broker_config(dir.path(), &anvil.url)).unwrap();
     let spawner = Spawner::new().unwrap();
     // anvil is on 127.0.0.1: developer mode, as a miner with `[dev] private_network` runs it.
-    let broker = BrokerProcess::start(&spawner, &broker_bin, &config, &root, 512 << 20, &dev_miner()).unwrap();
+    let broker = BrokerProcess::start(
+        &spawner,
+        &broker_bin,
+        &config,
+        &root,
+        512 << 20,
+        &dev_miner(),
+    )
+    .unwrap();
 
     let source = Capability {
         class: CLASS_EVM_RPC_V1,
@@ -283,7 +385,14 @@ async fn a_builder_fetches_through_the_broker_and_w_reaches_the_sink() {
     let (result, sink) = run_builder(
         &spawner,
         &broker.client,
-        &BuilderRun { binary: &runner_bin, cgroup_root: &root, job_key, module: &wasm, context: &context, limits: &limits },
+        &BuilderRun {
+            binary: &runner_bin,
+            cgroup_root: &root,
+            job_key,
+            module: &wasm,
+            context: &context,
+            limits: &limits,
+        },
         JobRegistration {
             job_key,
             caller: Address::repeat_byte(6),
@@ -300,11 +409,18 @@ async fn a_builder_fetches_through_the_broker_and_w_reaches_the_sink() {
     )
     .await
     .unwrap();
-    assert_eq!(result.verdict, None, "outcome {:?}\nlog:\n{}", result.outcome, result.log);
+    assert_eq!(
+        result.verdict, None,
+        "outcome {:?}\nlog:\n{}",
+        result.outcome, result.log
+    );
     assert!(result.outcome.module_started);
     let mut want = want_number.to_be_bytes().to_vec();
     want.extend_from_slice(&hex::decode(want_hash.trim_start_matches("0x")).unwrap());
-    assert_eq!(sink.0, want, "W must be the finalized block's number ‖ hash");
+    assert_eq!(
+        sink.0, want,
+        "W must be the finalized block's number ‖ hash"
+    );
     assert_eq!(result.w_bytes, 40);
     let stats = result.stats.unwrap();
     assert_eq!(stats.fetches, 1);
@@ -321,19 +437,37 @@ async fn a_builder_fetches_through_the_broker_and_w_reaches_the_sink() {
     let (result, sink) = run_builder(
         &spawner,
         &broker.client,
-        &BuilderRun { binary: &runner_bin, cgroup_root: &root, job_key, module: &spin, context: &context, limits: &small },
+        &BuilderRun {
+            binary: &runner_bin,
+            cgroup_root: &root,
+            job_key,
+            module: &spin,
+            context: &context,
+            limits: &small,
+        },
         JobRegistration {
             job_key,
             caller: Address::repeat_byte(6),
             sources: vec![(source.class, source.config.to_vec())],
-            budget: JobBudget { max_fetches: 1, max_fetch_bytes: 1, max_request_bytes: 65_536, max_response_bytes: 1 },
+            budget: JobBudget {
+                max_fetches: 1,
+                max_fetch_bytes: 1,
+                max_request_bytes: 65_536,
+                max_response_bytes: 1,
+            },
             held_lock: false,
         },
         VecSink::default(),
     )
     .await
     .unwrap();
-    assert_eq!(result.verdict, Some(SkipReason::BuilderFuelExhausted), "{:?}\n{}", result.outcome, result.log);
+    assert_eq!(
+        result.verdict,
+        Some(SkipReason::BuilderFuelExhausted),
+        "{:?}\n{}",
+        result.outcome,
+        result.log
+    );
     assert!(sink.0.is_empty());
     drop(broker);
 }
@@ -347,11 +481,18 @@ async fn a_builder_fetches_through_the_broker_and_w_reaches_the_sink() {
 /// connector socket (fd 4) and sends a malformed frame on it three seconds in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_broker_cut_off_kills_the_builder_runner_registered_with_it() {
-    let Some(root) = delegated("a_broker_cut_off_kills_the_builder_runner_registered_with_it") else { return };
+    let Some(root) = delegated("a_broker_cut_off_kills_the_builder_runner_registered_with_it")
+    else {
+        return;
+    };
     let (runner_bin, broker_bin) = binaries();
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let config = dir.path().join("broker.toml");
-    std::fs::write(&config, anvil_broker_config(dir.path(), "http://127.0.0.1:9")).unwrap();
+    std::fs::write(
+        &config,
+        anvil_broker_config(dir.path(), "http://127.0.0.1:9"),
+    )
+    .unwrap();
     let wrapper = dir.path().join("broker-wrapper.sh");
     std::fs::write(
         &wrapper,
@@ -364,7 +505,8 @@ async fn a_broker_cut_off_kills_the_builder_runner_registered_with_it() {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
     let spawner = Spawner::new().unwrap();
-    let broker = BrokerProcess::start(&spawner, &wrapper, &config, &root, 512 << 20, &dev_miner()).unwrap();
+    let broker =
+        BrokerProcess::start(&spawner, &wrapper, &config, &root, 512 << 20, &dev_miner()).unwrap();
 
     let source = Capability {
         class: CLASS_EVM_RPC_V1,
@@ -405,12 +547,24 @@ async fn a_broker_cut_off_kills_the_builder_runner_registered_with_it() {
     let (result, sink) = run_builder(
         &spawner,
         &broker.client,
-        &BuilderRun { binary: &runner_bin, cgroup_root: &root, job_key, module: &spin, context: &context, limits: &limits },
+        &BuilderRun {
+            binary: &runner_bin,
+            cgroup_root: &root,
+            job_key,
+            module: &spin,
+            context: &context,
+            limits: &limits,
+        },
         JobRegistration {
             job_key,
             caller: Address::repeat_byte(6),
             sources: vec![(source.class, source.config.to_vec())],
-            budget: JobBudget { max_fetches: 1, max_fetch_bytes: 1, max_request_bytes: 65_536, max_response_bytes: 1 },
+            budget: JobBudget {
+                max_fetches: 1,
+                max_fetch_bytes: 1,
+                max_request_bytes: 65_536,
+                max_response_bytes: 1,
+            },
             held_lock: false,
         },
         VecSink::default(),
@@ -418,10 +572,24 @@ async fn a_broker_cut_off_kills_the_builder_runner_registered_with_it() {
     .await
     .unwrap();
     assert!(broker.cut_off(), "the connector cut the broker off");
-    assert_eq!(result.outcome.signal, Some(libc::SIGKILL), "{:?}\n{}", result.outcome, result.log);
-    assert!(result.elapsed < Duration::from_secs(20), "the runner ran {:?}: not killed with its broker", result.elapsed);
+    assert_eq!(
+        result.outcome.signal,
+        Some(libc::SIGKILL),
+        "{:?}\n{}",
+        result.outcome,
+        result.log
+    );
+    assert!(
+        result.elapsed < Duration::from_secs(20),
+        "the runner ran {:?}: not killed with its broker",
+        result.elapsed
+    );
     assert!(result.outcome.miner_side_failure && !result.aborted);
-    assert_eq!(result.verdict, Some(SkipReason::RunnerInternal), "never the builder's fault");
+    assert_eq!(
+        result.verdict,
+        Some(SkipReason::RunnerInternal),
+        "never the builder's fault"
+    );
     assert!(sink.0.is_empty());
     drop(broker);
 }

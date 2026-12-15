@@ -78,7 +78,11 @@ fn a_metal_slots_streaming_benchmark_outlasting_the_configured_deadline_finishes
     let pid = pool.test_pid("risc0:metal:0").unwrap();
     let started = Instant::now();
     let run = pool.benchmark_all_streaming(&|_| {});
-    assert!(started.elapsed() >= Duration::from_secs(4), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() >= Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
     // The mock's made-up suite may be judged incomplete (no real score), but never cut off.
     for f in &run.failures {
         let e = f.error.to_lowercase();
@@ -95,8 +99,16 @@ fn a_metal_slots_streaming_benchmark_outlasting_the_configured_deadline_finishes
     assert!(!slot.entries.is_empty());
     // benchmark_all_streaming respawns every GPU worker after the suite (by design, a fresh worker
     // for proving), so the pid changes; the slot must be up again, not dead or backing off.
-    assert_eq!(pool.test_has_handle("risc0:metal:0"), Some(true), "not respawned");
-    assert_ne!(pool.test_pid("risc0:metal:0"), Some(pid), "not recycled after the suite");
+    assert_eq!(
+        pool.test_has_handle("risc0:metal:0"),
+        Some(true),
+        "not respawned"
+    );
+    assert_ne!(
+        pool.test_pid("risc0:metal:0"),
+        Some(pid),
+        "not recycled after the suite"
+    );
     assert_eq!(pool.test_consecutive_failures("risc0:metal:0"), Some(0));
 }
 
@@ -137,7 +149,10 @@ fn every_metal_slot_failing_its_warmup_reports_each() {
         .warm_up("risc0", Duration::from_secs(20))
         .expect_err("no slot can run the setup");
     let text = format!("{err:#}");
-    assert!(text.contains("risc0:metal:0") && text.contains("risc0:metal:1"), "{text}");
+    assert!(
+        text.contains("risc0:metal:0") && text.contains("risc0:metal:1"),
+        "{text}"
+    );
     assert!(!pool.backend_warmed("risc0"));
 }
 
@@ -191,6 +206,10 @@ fn the_mock_sleeps_then_answers_its_rows() {
     );
     let started = Instant::now();
     let rows = pool.benchmark("risc0").expect("benchmark");
-    assert!(started.elapsed() >= Duration::from_secs(2), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
     assert!(!rows.is_empty());
 }

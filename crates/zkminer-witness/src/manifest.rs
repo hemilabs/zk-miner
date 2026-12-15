@@ -42,8 +42,15 @@ pub struct ArtifactBudget {
 
 impl ArtifactBudget {
     pub fn for_max_bytes(max_bytes: u64) -> Self {
-        let chunks = max_bytes.div_ceil(MIN_PLANNED_CHUNK_BODY as u64).saturating_add(1);
-        Self { max_bytes, max_chunks: u32::try_from(chunks).unwrap_or(u32::MAX).min(MAX_MANIFEST_CHUNKS) }
+        let chunks = max_bytes
+            .div_ceil(MIN_PLANNED_CHUNK_BODY as u64)
+            .saturating_add(1);
+        Self {
+            max_bytes,
+            max_chunks: u32::try_from(chunks)
+                .unwrap_or(u32::MAX)
+                .min(MAX_MANIFEST_CHUNKS),
+        }
     }
 
     pub fn admits(&self, length: u64, chunks: u32) -> bool {
@@ -146,7 +153,11 @@ pub fn parse_manifest(
         }
         chunks.push(a);
     }
-    Ok(ArtifactManifest { length, sha256, chunks })
+    Ok(ArtifactManifest {
+        length,
+        sha256,
+        chunks,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -225,7 +236,9 @@ impl<W: Write> Assembler<W> {
         if self.written + body.len() as u64 > self.expected_len {
             return Err(AssembleError::TooLong);
         }
-        self.sink.write_all(body).map_err(|e| AssembleError::Io(e.kind()))?;
+        self.sink
+            .write_all(body)
+            .map_err(|e| AssembleError::Io(e.kind()))?;
         self.hasher.update(body);
         self.written += body.len() as u64;
         self.chunks += 1;
@@ -301,12 +314,18 @@ mod tests {
 
     #[test]
     fn constants() {
-        assert_eq!(ARTIFACT_MANIFEST_TAG_V1, keccak256("hemiprove.artifact-manifest.v1"));
+        assert_eq!(
+            ARTIFACT_MANIFEST_TAG_V1,
+            keccak256("hemiprove.artifact-manifest.v1")
+        );
         assert_eq!(MANIFEST_FIXED_BYTES, 77);
         assert_eq!(MAX_MANIFEST_CHUNKS, 1_224);
         const _: () = assert!(MANIFEST_FIXED_BYTES + 20 * 1_224 <= MAX_CODE_BYTES);
         const _: () = assert!(MANIFEST_FIXED_BYTES + 20 * 1_225 > MAX_CODE_BYTES);
-        assert_eq!(u64::from(MAX_MANIFEST_CHUNKS) * MAX_CHUNK_BODY as u64, 30_079_800);
+        assert_eq!(
+            u64::from(MAX_MANIFEST_CHUNKS) * MAX_CHUNK_BODY as u64,
+            30_079_800
+        );
     }
 
     #[test]
@@ -321,7 +340,10 @@ mod tests {
         // 177 chunks.
         for len in [1u64, 23_000, 1 << 20, 3_956_001, 4 << 20] {
             for chunk in [23_000u64, 19_400, MIN_PLANNED_CHUNK_BODY as u64] {
-                assert!(b.admits(len, len.div_ceil(chunk) as u32), "{len} bytes in {chunk}-byte chunks");
+                assert!(
+                    b.admits(len, len.div_ceil(chunk) as u32),
+                    "{len} bytes in {chunk}-byte chunks"
+                );
             }
         }
         assert!(b.admits(3_956_001, 177));
@@ -350,46 +372,90 @@ mod tests {
     fn manifest_checks_in_order() {
         let sha = [7u8; 32];
         let good = manifest_runtime_code(100, &sha, &[addr(1)]);
-        assert_eq!(parse_manifest(&[], addr(9), 1 << 20, None), Err(ManifestError::Empty));
+        assert_eq!(
+            parse_manifest(&[], addr(9), 1 << 20, None),
+            Err(ManifestError::Empty)
+        );
         assert_eq!(
             parse_manifest(&good[..50], addr(9), 1 << 20, None),
             Err(ManifestError::Structural(ManifestDefect::TooShort))
         );
         let mut c = good.clone();
         c[0] = 0xef;
-        assert_eq!(parse_manifest(&c, addr(9), 1 << 20, None), Err(ManifestError::Structural(ManifestDefect::Prefix)));
+        assert_eq!(
+            parse_manifest(&c, addr(9), 1 << 20, None),
+            Err(ManifestError::Structural(ManifestDefect::Prefix))
+        );
         let mut c = good.clone();
         c[5] ^= 1;
-        assert_eq!(parse_manifest(&c, addr(9), 1 << 20, None), Err(ManifestError::Structural(ManifestDefect::Tag)));
+        assert_eq!(
+            parse_manifest(&c, addr(9), 1 << 20, None),
+            Err(ManifestError::Structural(ManifestDefect::Tag))
+        );
         // n = huge: rejected before the length arithmetic.
         let mut c = good.clone();
         c[73..77].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert_eq!(parse_manifest(&c, addr(9), 1 << 20, None), Err(ManifestError::Structural(ManifestDefect::ChunkCount)));
+        assert_eq!(
+            parse_manifest(&c, addr(9), 1 << 20, None),
+            Err(ManifestError::Structural(ManifestDefect::ChunkCount))
+        );
         let mut c = good.clone();
         c.extend_from_slice(&[0u8; 20]);
-        assert_eq!(parse_manifest(&c, addr(9), 1 << 20, None), Err(ManifestError::Structural(ManifestDefect::CodeLength)));
+        assert_eq!(
+            parse_manifest(&c, addr(9), 1 << 20, None),
+            Err(ManifestError::Structural(ManifestDefect::CodeLength))
+        );
         let z = manifest_runtime_code(0, &sha, &[addr(1)]);
-        assert_eq!(parse_manifest(&z, addr(9), 1 << 20, None), Err(ManifestError::Structural(ManifestDefect::ZeroLength)));
+        assert_eq!(
+            parse_manifest(&z, addr(9), 1 << 20, None),
+            Err(ManifestError::Structural(ManifestDefect::ZeroLength))
+        );
         // 30,000 bytes need at least two chunks.
         let short = manifest_runtime_code(30_000, &sha, &[addr(1)]);
-        assert_eq!(parse_manifest(&short, addr(9), 1 << 20, None), Err(ManifestError::Structural(ManifestDefect::LengthVsChunks)));
+        assert_eq!(
+            parse_manifest(&short, addr(9), 1 << 20, None),
+            Err(ManifestError::Structural(ManifestDefect::LengthVsChunks))
+        );
         // n > length: 1,224 one-byte chunks for a 3-byte artifact.
         let many: Vec<Address> = (0..4u8).map(addr).collect();
         let m = manifest_runtime_code(3, &sha, &many);
-        assert_eq!(parse_manifest(&m, addr(99), 1 << 20, None), Err(ManifestError::Structural(ManifestDefect::LengthVsChunks)));
-        assert_eq!(parse_manifest(&good, addr(9), 99, None), Err(ManifestError::TooLarge));
-        assert_eq!(parse_manifest(&good, addr(9), 1 << 20, Some(&[8u8; 32])), Err(ManifestError::IdMismatch));
+        assert_eq!(
+            parse_manifest(&m, addr(99), 1 << 20, None),
+            Err(ManifestError::Structural(ManifestDefect::LengthVsChunks))
+        );
+        assert_eq!(
+            parse_manifest(&good, addr(9), 99, None),
+            Err(ManifestError::TooLarge)
+        );
+        assert_eq!(
+            parse_manifest(&good, addr(9), 1 << 20, Some(&[8u8; 32])),
+            Err(ManifestError::IdMismatch)
+        );
         let dup = manifest_runtime_code(100, &sha, &[addr(1), addr(1)]);
-        assert_eq!(parse_manifest(&dup, addr(9), 1 << 20, None), Err(ManifestError::Structural(ManifestDefect::DuplicateAddress)));
-        assert_eq!(parse_manifest(&good, addr(1), 1 << 20, None), Err(ManifestError::Structural(ManifestDefect::SelfReference)));
+        assert_eq!(
+            parse_manifest(&dup, addr(9), 1 << 20, None),
+            Err(ManifestError::Structural(ManifestDefect::DuplicateAddress))
+        );
+        assert_eq!(
+            parse_manifest(&good, addr(1), 1 << 20, None),
+            Err(ManifestError::Structural(ManifestDefect::SelfReference))
+        );
     }
 
     #[test]
     fn chunk_checks_and_assembler_bounds() {
         assert_eq!(chunk_body(&[]), Err(ChunkError::Empty));
-        assert_eq!(chunk_body(&[0xef, 0x01, 0x00]), Err(ChunkError::Prefix), "a 7702 designator is refused");
+        assert_eq!(
+            chunk_body(&[0xef, 0x01, 0x00]),
+            Err(ChunkError::Prefix),
+            "a 7702 designator is refused"
+        );
         assert_eq!(chunk_body(&[0x00]), Err(ChunkError::BodySize));
-        let m = ArtifactManifest { length: 4, sha256: sha256(b"abcd"), chunks: vec![addr(1), addr(2)] };
+        let m = ArtifactManifest {
+            length: 4,
+            sha256: sha256(b"abcd"),
+            chunks: vec![addr(1), addr(2)],
+        };
         let mut a = Assembler::new(&m, Vec::new());
         a.push(b"abc").unwrap();
         assert_eq!(a.push(b"de"), Err(AssembleError::TooLong));
@@ -405,7 +471,11 @@ mod tests {
         a.push(b"ce").unwrap();
         assert_eq!(a.finish(), Err(AssembleError::HashMismatch));
         // Three chunks listed: two bodies that already total `length` do not finish the artifact.
-        let m3 = ArtifactManifest { length: 4, sha256: sha256(b"abcd"), chunks: vec![addr(1), addr(2), addr(3)] };
+        let m3 = ArtifactManifest {
+            length: 4,
+            sha256: sha256(b"abcd"),
+            chunks: vec![addr(1), addr(2), addr(3)],
+        };
         let mut a = Assembler::new(&m3, Vec::new());
         a.push(b"ab").unwrap();
         a.push(b"cd").unwrap();
@@ -420,68 +490,123 @@ mod tests {
     fn adjacent_checks_fail_in_order() {
         use ManifestDefect as D;
         let sha = [7u8; 32];
-        let p = |c: &[u8], own: Address, max: u64, id: Option<&[u8; 32]>| parse_manifest(c, own, max, id);
+        let p = |c: &[u8], own: Address, max: u64, id: Option<&[u8; 32]>| {
+            parse_manifest(c, own, max, id)
+        };
         // Prefix before Tag.
         let mut c = manifest_runtime_code(100, &sha, &[addr(1)]);
         c[0] = 1;
         c[5] ^= 1;
-        assert_eq!(p(&c, addr(9), 1 << 20, None), Err(ManifestError::Structural(D::Prefix)));
+        assert_eq!(
+            p(&c, addr(9), 1 << 20, None),
+            Err(ManifestError::Structural(D::Prefix))
+        );
         // Tag before ChunkCount.
         let mut c = manifest_runtime_code(100, &sha, &[addr(1)]);
         c[5] ^= 1;
         c[73..77].copy_from_slice(&0u32.to_be_bytes());
-        assert_eq!(p(&c, addr(9), 1 << 20, None), Err(ManifestError::Structural(D::Tag)));
+        assert_eq!(
+            p(&c, addr(9), 1 << 20, None),
+            Err(ManifestError::Structural(D::Tag))
+        );
         // CodeLength before ZeroLength.
         let mut c = manifest_runtime_code(0, &sha, &[addr(1)]);
         c.push(0);
-        assert_eq!(p(&c, addr(9), 1 << 20, None), Err(ManifestError::Structural(D::CodeLength)));
+        assert_eq!(
+            p(&c, addr(9), 1 << 20, None),
+            Err(ManifestError::Structural(D::CodeLength))
+        );
         // ZeroLength before TooLarge.
         let c = manifest_runtime_code(0, &sha, &[addr(1)]);
-        assert_eq!(p(&c, addr(9), 0, None), Err(ManifestError::Structural(D::ZeroLength)));
+        assert_eq!(
+            p(&c, addr(9), 0, None),
+            Err(ManifestError::Structural(D::ZeroLength))
+        );
         // LengthVsChunks before TooLarge.
         let c = manifest_runtime_code(30_000, &sha, &[addr(1)]);
-        assert_eq!(p(&c, addr(9), 10, None), Err(ManifestError::Structural(D::LengthVsChunks)));
+        assert_eq!(
+            p(&c, addr(9), 10, None),
+            Err(ManifestError::Structural(D::LengthVsChunks))
+        );
         // TooLarge before IdMismatch.
         let c = manifest_runtime_code(100, &sha, &[addr(1)]);
-        assert_eq!(p(&c, addr(9), 99, Some(&[8u8; 32])), Err(ManifestError::TooLarge));
+        assert_eq!(
+            p(&c, addr(9), 99, Some(&[8u8; 32])),
+            Err(ManifestError::TooLarge)
+        );
         // IdMismatch before DuplicateAddress and SelfReference.
         let c = manifest_runtime_code(100, &sha, &[addr(9), addr(9)]);
-        assert_eq!(p(&c, addr(9), 1 << 20, Some(&[8u8; 32])), Err(ManifestError::IdMismatch));
+        assert_eq!(
+            p(&c, addr(9), 1 << 20, Some(&[8u8; 32])),
+            Err(ManifestError::IdMismatch)
+        );
         // SelfReference and DuplicateAddress: whichever address comes first.
-        assert_eq!(p(&c, addr(9), 1 << 20, None), Err(ManifestError::Structural(D::SelfReference)));
+        assert_eq!(
+            p(&c, addr(9), 1 << 20, None),
+            Err(ManifestError::Structural(D::SelfReference))
+        );
     }
 
     #[test]
     fn manifest_bounds() {
         let sha = [7u8; 32];
         let many = |n: u32| -> Vec<Address> {
-            (0..n).map(|i| { let mut a = [0u8; 20]; a[16..].copy_from_slice(&(i + 1).to_be_bytes()); Address::from(a) }).collect()
+            (0..n)
+                .map(|i| {
+                    let mut a = [0u8; 20];
+                    a[16..].copy_from_slice(&(i + 1).to_be_bytes());
+                    Address::from(a)
+                })
+                .collect()
         };
         let max_len = u64::from(MAX_MANIFEST_CHUNKS) * MAX_CHUNK_BODY as u64;
         let c = manifest_runtime_code(max_len, &sha, &many(MAX_MANIFEST_CHUNKS));
         assert_eq!(c.len(), 24_557);
         assert!(parse_manifest(&c, Address::ZERO, u64::MAX, None).is_ok());
         assert_eq!(
-            parse_manifest(&manifest_runtime_code(max_len + 1, &sha, &many(MAX_MANIFEST_CHUNKS)), Address::ZERO, u64::MAX, None),
+            parse_manifest(
+                &manifest_runtime_code(max_len + 1, &sha, &many(MAX_MANIFEST_CHUNKS)),
+                Address::ZERO,
+                u64::MAX,
+                None
+            ),
             Err(ManifestError::Structural(ManifestDefect::LengthVsChunks))
         );
         // n = 1,225 cannot be written by the publisher; craft it.
         let mut c = manifest_runtime_code(1_225, &sha, &many(MAX_MANIFEST_CHUNKS));
         c[73..77].copy_from_slice(&1_225u32.to_be_bytes());
         c.extend_from_slice(&[0xee; 20]);
-        assert_eq!(parse_manifest(&c, Address::ZERO, u64::MAX, None), Err(ManifestError::Structural(ManifestDefect::ChunkCount)));
+        assert_eq!(
+            parse_manifest(&c, Address::ZERO, u64::MAX, None),
+            Err(ManifestError::Structural(ManifestDefect::ChunkCount))
+        );
         // length = n: every chunk one byte.
-        assert!(parse_manifest(&manifest_runtime_code(5, &sha, &many(5)), Address::ZERO, u64::MAX, None).is_ok());
+        assert!(parse_manifest(
+            &manifest_runtime_code(5, &sha, &many(5)),
+            Address::ZERO,
+            u64::MAX,
+            None
+        )
+        .is_ok());
         // Code lengths of 77 + 20n ± 1.
         let good = manifest_runtime_code(100, &sha, &many(2));
-        assert_eq!(parse_manifest(&good[..good.len() - 1], Address::ZERO, u64::MAX, None), Err(ManifestError::Structural(ManifestDefect::CodeLength)));
+        assert_eq!(
+            parse_manifest(&good[..good.len() - 1], Address::ZERO, u64::MAX, None),
+            Err(ManifestError::Structural(ManifestDefect::CodeLength))
+        );
         let mut long = good.clone();
         long.push(0);
-        assert_eq!(parse_manifest(&long, Address::ZERO, u64::MAX, None), Err(ManifestError::Structural(ManifestDefect::CodeLength)));
+        assert_eq!(
+            parse_manifest(&long, Address::ZERO, u64::MAX, None),
+            Err(ManifestError::Structural(ManifestDefect::CodeLength))
+        );
         // An EIP-7702 designator (23 bytes) is too short to be a manifest.
         let mut d = vec![0xef, 0x01, 0x00];
         d.extend_from_slice(&[0x42; 20]);
-        assert_eq!(parse_manifest(&d, Address::ZERO, u64::MAX, None), Err(ManifestError::Structural(ManifestDefect::TooShort)));
+        assert_eq!(
+            parse_manifest(&d, Address::ZERO, u64::MAX, None),
+            Err(ManifestError::Structural(ManifestDefect::TooShort))
+        );
     }
 
     #[test]

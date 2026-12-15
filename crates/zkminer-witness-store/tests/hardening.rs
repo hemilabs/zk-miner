@@ -31,7 +31,11 @@ fn defect(e: StoreError) -> Defect {
 }
 
 fn terminal(job_id: B256) -> TerminalProof {
-    TerminalProof { job_id, state: TerminalState::Fulfilled, read_at_block: 99 }
+    TerminalProof {
+        job_id,
+        state: TerminalState::Fulfilled,
+        read_at_block: 99,
+    }
 }
 
 fn read_all(mut f: fs::File) -> Vec<u8> {
@@ -57,16 +61,38 @@ fn an_unmounted_mount_point_is_unavailable_and_untouched() {
     // Boot with the disk not mounted: the configured path is a bare directory.
     let mnt = base.path().join("mnt");
     fs::create_dir(&mnt).unwrap();
-    assert_eq!(unavailable(Store::open(&mnt, &want, opts()).unwrap_err()), UnavailableKind::IdentityMissing);
-    let dedicated = StoreOptions { require_dedicated_mount: true, ..opts() };
-    assert_eq!(unavailable(Store::open(&mnt, &want, dedicated).unwrap_err()), UnavailableKind::NotMounted);
-    let init_dedicated = StoreIdentityInit { require_dedicated_mount: true, ..init_id() };
-    assert_eq!(unavailable(Store::init(&mnt, &init_dedicated).unwrap_err()), UnavailableKind::NotMounted);
-    assert_eq!(fs::read_dir(&mnt).unwrap().count(), 0, "nothing written into the mount point");
+    assert_eq!(
+        unavailable(Store::open(&mnt, &want, opts()).unwrap_err()),
+        UnavailableKind::IdentityMissing
+    );
+    let dedicated = StoreOptions {
+        require_dedicated_mount: true,
+        ..opts()
+    };
+    assert_eq!(
+        unavailable(Store::open(&mnt, &want, dedicated).unwrap_err()),
+        UnavailableKind::NotMounted
+    );
+    let init_dedicated = StoreIdentityInit {
+        require_dedicated_mount: true,
+        ..init_id()
+    };
+    assert_eq!(
+        unavailable(Store::init(&mnt, &init_dedicated).unwrap_err()),
+        UnavailableKind::NotMounted
+    );
+    assert_eq!(
+        fs::read_dir(&mnt).unwrap().count(),
+        0,
+        "nothing written into the mount point"
+    );
 
     // A store that is a plain directory (not its own filesystem) is refused when a dedicated mount
     // is required, and accepted otherwise.
-    assert_eq!(unavailable(Store::open(&disk, &want, dedicated).unwrap_err()), UnavailableKind::NotMounted);
+    assert_eq!(
+        unavailable(Store::open(&disk, &want, dedicated).unwrap_err()),
+        UnavailableKind::NotMounted
+    );
     let s = Store::open(&disk, &want, opts()).unwrap();
     s.verify(&r, &desc_hash, &image_id).unwrap();
     assert_eq!(s.pins().len(), 1);
@@ -127,7 +153,10 @@ fn open_classifies_every_bad_top_level_entry_as_unavailable() {
     make_writable(&id);
     fs::remove_file(&id).unwrap();
     fs::create_dir(&id).unwrap();
-    assert_eq!(unavailable(Store::open(root, &expected_from(&id_saved), opts()).unwrap_err()), UnavailableKind::IdentityInvalid);
+    assert_eq!(
+        unavailable(Store::open(root, &expected_from(&id_saved), opts()).unwrap_err()),
+        UnavailableKind::IdentityInvalid
+    );
     fs::remove_dir(&id).unwrap();
     fs::write(&id, &id_saved).unwrap();
 
@@ -136,12 +165,24 @@ fn open_classifies_every_bad_top_level_entry_as_unavailable() {
         let a = p(area);
         let aside = root.join(format!("{area}.aside"));
         fs::rename(&a, &aside).unwrap();
-        assert_eq!(unavailable(open_err()), UnavailableKind::BadLayout, "{area} absent");
+        assert_eq!(
+            unavailable(open_err()),
+            UnavailableKind::BadLayout,
+            "{area} absent"
+        );
         fs::write(&a, b"x").unwrap();
-        assert_eq!(unavailable(open_err()), UnavailableKind::BadLayout, "{area} a file");
+        assert_eq!(
+            unavailable(open_err()),
+            UnavailableKind::BadLayout,
+            "{area} a file"
+        );
         fs::remove_file(&a).unwrap();
         plant_link(&aside, &a);
-        assert_eq!(unavailable(open_err()), UnavailableKind::BadLayout, "{area} a symlink");
+        assert_eq!(
+            unavailable(open_err()),
+            UnavailableKind::BadLayout,
+            "{area} a symlink"
+        );
         remove_link(&a);
         fs::rename(&aside, &a).unwrap();
     }
@@ -157,17 +198,31 @@ fn open_classifies_every_bad_top_level_entry_as_unavailable() {
 }
 
 #[cfg(unix)]
-fn unreadable_entries_are_io_errors(root: &std::path::Path, r: &BundleRef, open_err: &dyn Fn() -> StoreError) {
+fn unreadable_entries_are_io_errors(
+    root: &std::path::Path,
+    r: &BundleRef,
+    open_err: &dyn Fn() -> StoreError,
+) {
     let bj = vdir(root, r).join("bundle.json");
     fs::set_permissions(&bj, fs::Permissions::from_mode(0o000)).unwrap();
     if fs::read(&bj).is_err() {
-        assert_eq!(unavailable(open_err()), UnavailableKind::Io { errno: Some(libc::EACCES) });
+        assert_eq!(
+            unavailable(open_err()),
+            UnavailableKind::Io {
+                errno: Some(libc::EACCES)
+            }
+        );
     }
     fs::set_permissions(&bj, fs::Permissions::from_mode(0o444)).unwrap();
     let jd = root.join("bundles").join(hex::encode(r.job_id));
     fs::set_permissions(&jd, fs::Permissions::from_mode(0o000)).unwrap();
     if fs::read_dir(&jd).is_err() {
-        assert_eq!(unavailable(open_err()), UnavailableKind::Io { errno: Some(libc::EACCES) });
+        assert_eq!(
+            unavailable(open_err()),
+            UnavailableKind::Io {
+                errno: Some(libc::EACCES)
+            }
+        );
     }
     fs::set_permissions(&jd, fs::Permissions::from_mode(0o700)).unwrap();
 }
@@ -200,11 +255,40 @@ fn symlinks_at_every_level_are_never_followed() {
         fs::create_dir(&root).unwrap();
         let s = open(&root);
         let spec = Spec::new(job(6));
-        let v1 = put_and_publish(&s, &Spec { block: 1, ..Spec::new(job(6)) }, &witness(6, 2000));
-        let v2 = put_and_publish(&s, &Spec { block: 2, ..Spec::new(job(6)) }, &witness(7, 2000));
+        let v1 = put_and_publish(
+            &s,
+            &Spec {
+                block: 1,
+                ..Spec::new(job(6))
+            },
+            &witness(6, 2000),
+        );
+        let v2 = put_and_publish(
+            &s,
+            &Spec {
+                block: 2,
+                ..Spec::new(job(6))
+            },
+            &witness(7, 2000),
+        );
         // A sibling key in the same job (another descriptor), and another job: both evictable.
-        let sib = put_and_publish(&s, &Spec { desc: 1, block: 3, ..Spec::new(job(6)) }, &witness(8, 2000));
-        let other = put_and_publish(&s, &Spec { block: 4, ..Spec::new(job(9)) }, &witness(9, 2000));
+        let sib = put_and_publish(
+            &s,
+            &Spec {
+                desc: 1,
+                block: 3,
+                ..Spec::new(job(6))
+            },
+            &witness(8, 2000),
+        );
+        let other = put_and_publish(
+            &s,
+            &Spec {
+                block: 4,
+                ..Spec::new(job(9))
+            },
+            &witness(9, 2000),
+        );
         let recs = (pin_rec(&s, &v1), pin_rec(&s, &v2));
         let w1 = witness(6, 2000);
         let b = spec.bundle(&w1);
@@ -221,7 +305,8 @@ fn symlinks_at_every_level_are_never_followed() {
         fs::rename(&at_level, &outside).unwrap();
         plant_link(&outside, &at_level);
         let before = snapshot(&outside);
-        let bad = |e: StoreError| assert_eq!(unavailable(e), UnavailableKind::BadLayout, "{level:?}");
+        let bad =
+            |e: StoreError| assert_eq!(unavailable(e), UnavailableKind::BadLayout, "{level:?}");
 
         // Reads through it.
         bad(s.read(&v1, &desc_hash).unwrap_err());
@@ -235,16 +320,22 @@ fn symlinks_at_every_level_are_never_followed() {
                 // The other version of the key is still served; listing the key names the link.
                 s.verify(&v2, &desc_hash, &image_id).unwrap();
                 s.pin(&recs.1).unwrap();
-                bad(s.latest(v1.job_id, v1.descriptor_hash, v1.prover).unwrap_err());
+                bad(s
+                    .latest(v1.job_id, v1.descriptor_hash, v1.prover)
+                    .unwrap_err());
             }
             _ => {
                 bad(s.read(&v2, &desc_hash).unwrap_err());
-                bad(s.latest(v1.job_id, v1.descriptor_hash, v1.prover).unwrap_err());
+                bad(s
+                    .latest(v1.job_id, v1.descriptor_hash, v1.prover)
+                    .unwrap_err());
             }
         }
         // Publishing into it (a symlinked version leaves its key directory real: a new version
         // publishes beside it).
-        let mut wr = s.begin_bundle(b.job_id, b.descriptor_hash, b.prover, 1 << 20).unwrap();
+        let mut wr = s
+            .begin_bundle(b.job_id, b.descriptor_hash, b.prover, 1 << 20)
+            .unwrap();
         wr.write_w(&w1).unwrap();
         let v = wr.version();
         let res = wr.finish(&at(&b, v), &desc_hash);
@@ -253,18 +344,37 @@ fn symlinks_at_every_level_are_never_followed() {
             _ => bad(res.unwrap_err()),
         }
         assert_eq!(tmp_entries(&root), 0);
-        assert_eq!(snapshot(&outside), before, "{level:?}: publishing touched the outside");
+        assert_eq!(
+            snapshot(&outside),
+            before,
+            "{level:?}: publishing touched the outside"
+        );
 
         // Eviction with an index from before the link: the versions behind it are refused, not
         // followed.
         s.mark_recovery_scan_complete();
-        let first = |m: &BundleMeta| if m.bundle == v1 { 0 } else { 1 + m.bundle.version as u64 };
+        let first = |m: &BundleMeta| {
+            if m.bundle == v1 {
+                0
+            } else {
+                1 + m.bundle.version as u64
+            }
+        };
         bad(s.evict_to(u64::MAX, &first).unwrap_err());
-        assert_eq!(snapshot(&outside), before, "{level:?}: eviction touched the outside");
+        assert_eq!(
+            snapshot(&outside),
+            before,
+            "{level:?}: eviction touched the outside"
+        );
 
         // The scan reports the link and indexes nothing behind it.
         let scan = s.scan().unwrap();
-        assert!(scan.anomalies.iter().any(|a| a.path == at_level && a.kind == AnomalyKind::UnexpectedEntry), "{level:?}");
+        assert!(
+            scan.anomalies
+                .iter()
+                .any(|a| a.path == at_level && a.kind == AnomalyKind::UnexpectedEntry),
+            "{level:?}"
+        );
         assert!(scan.bundles.iter().all(|m| m.bundle != v1), "{level:?}");
         // Eviction (and pruning of emptied parents) now runs around it.
         let rep = s.evict_to(u64::MAX, &|m| m.bundle.version as u64).unwrap();
@@ -273,7 +383,11 @@ fn symlinks_at_every_level_are_never_followed() {
             Level::Job => assert!(!rep.evicted.contains(&sib)),
             _ => assert!(rep.evicted.contains(&sib), "{level:?}"),
         }
-        assert_eq!(snapshot(&outside), before, "{level:?}: eviction touched the outside");
+        assert_eq!(
+            snapshot(&outside),
+            before,
+            "{level:?}: eviction touched the outside"
+        );
 
         // Deleting the job: a symlinked job directory is refused; below it, the link itself goes
         // with the job, never its target.
@@ -284,7 +398,11 @@ fn symlinks_at_every_level_are_never_followed() {
                 s.delete_job(job(6), &terminal(job(6))).unwrap();
             }
         }
-        assert_eq!(snapshot(&outside), before, "{level:?}: deletion touched the outside");
+        assert_eq!(
+            snapshot(&outside),
+            before,
+            "{level:?}: deletion touched the outside"
+        );
         assert_eq!(tmp_entries(&root), 0);
         s.scan().unwrap();
         assert_accounting(&s);
@@ -309,12 +427,21 @@ fn swapped_versions_and_forged_pinned_records_are_corrupt() {
     fs::rename(&pb, &pa).unwrap();
     fs::rename(&tmpx, &pb).unwrap();
     for r in [ra, rb] {
-        assert_eq!(defect(s.read(&r, &desc_hash).unwrap_err()), Defect::VersionMismatch);
+        assert_eq!(
+            defect(s.read(&r, &desc_hash).unwrap_err()),
+            Defect::VersionMismatch
+        );
         assert_eq!(defect(s.open_w(&r).unwrap_err()), Defect::VersionMismatch);
-        assert_eq!(defect(s.verify(&r, &desc_hash, &image_id).unwrap_err()), Defect::VersionMismatch);
+        assert_eq!(
+            defect(s.verify(&r, &desc_hash, &image_id).unwrap_err()),
+            Defect::VersionMismatch
+        );
     }
     let scan = s.scan().unwrap();
-    assert!(scan.bundles.iter().all(|m| m.record == Err(Defect::VersionMismatch)));
+    assert!(scan
+        .bundles
+        .iter()
+        .all(|m| m.record == Err(Defect::VersionMismatch)));
     fs::rename(&pa, &tmpx).unwrap();
     fs::rename(&pb, &pa).unwrap();
     fs::rename(&tmpx, &pb).unwrap();
@@ -326,15 +453,26 @@ fn swapped_versions_and_forged_pinned_records_are_corrupt() {
     let saved = fs::read(&jb).unwrap();
     make_writable(&jb);
     fs::write(&jb, fs::read(pa.join("bundle.json")).unwrap()).unwrap();
-    assert_eq!(defect(s.read(&rb, &desc_hash).unwrap_err()), Defect::VersionMismatch);
+    assert_eq!(
+        defect(s.read(&rb, &desc_hash).unwrap_err()),
+        Defect::VersionMismatch
+    );
 
     // A record rewritten in place, consistent with its directory but not with its pin.
     let mut forged: BundleV1 = serde_json::from_slice(&saved).unwrap();
     forged.created_at_block += 1;
     fs::write(&jb, serde_json::to_vec_pretty(&forged).unwrap()).unwrap();
-    assert_eq!(defect(s.read(&rb, &desc_hash).unwrap_err()), Defect::PinMismatch);
+    assert_eq!(
+        defect(s.read(&rb, &desc_hash).unwrap_err()),
+        Defect::PinMismatch
+    );
     assert_eq!(defect(s.open_w(&rb).unwrap_err()), Defect::PinMismatch);
-    assert!(s.scan().unwrap().bundles.iter().any(|m| m.bundle == rb && m.record == Err(Defect::PinMismatch)));
+    assert!(s
+        .scan()
+        .unwrap()
+        .bundles
+        .iter()
+        .any(|m| m.bundle == rb && m.record == Err(Defect::PinMismatch)));
     // The same rewrite of an unpinned version reads (no pin to compare with).
     let ja = pa.join("bundle.json");
     make_writable(&ja);
@@ -357,16 +495,25 @@ fn verify_checks_the_elf() {
     let ep = d.path().join("elfs").join(hex::encode(sha256(&elf(1))));
     let saved = fs::read(&ep).unwrap();
     fs::remove_file(&ep).unwrap();
-    assert_eq!(defect(s.verify(&r, &desc_hash, &image_id).unwrap_err()), Defect::ElfMissing);
+    assert_eq!(
+        defect(s.verify(&r, &desc_hash, &image_id).unwrap_err()),
+        Defect::ElfMissing
+    );
     s.read(&r, &desc_hash).unwrap();
     s.open_w(&r).unwrap();
     fs::write(&ep, b"another elf").unwrap();
-    assert_eq!(defect(s.verify(&r, &desc_hash, &image_id).unwrap_err()), Defect::ImageId);
+    assert_eq!(
+        defect(s.verify(&r, &desc_hash, &image_id).unwrap_err()),
+        Defect::ImageId
+    );
     fs::write(&ep, &saved).unwrap();
     s.verify(&r, &desc_hash, &image_id).unwrap();
     // The ELF area itself gone: unavailable, not a bad bundle.
     fs::rename(d.path().join("elfs"), d.path().join("elfs.aside")).unwrap();
-    assert_eq!(unavailable(s.verify(&r, &desc_hash, &image_id).unwrap_err()), UnavailableKind::NotFound);
+    assert_eq!(
+        unavailable(s.verify(&r, &desc_hash, &image_id).unwrap_err()),
+        UnavailableKind::NotFound
+    );
 }
 
 /// F8 and the eviction races that can be driven through `value_fn` (it runs between ranking and
@@ -377,9 +524,30 @@ fn eviction_races_with_pin_delete_and_external_removal() {
     let d = tmpdir();
     let s = std::sync::Arc::new(open(d.path()));
     let w = witness(1, 1500);
-    let a = put_and_publish(&s, &Spec { block: 1, ..Spec::new(job(40)) }, &w);
-    let b = put_and_publish(&s, &Spec { block: 2, ..Spec::new(job(41)) }, &w);
-    let c = put_and_publish(&s, &Spec { block: 3, ..Spec::new(job(42)) }, &w);
+    let a = put_and_publish(
+        &s,
+        &Spec {
+            block: 1,
+            ..Spec::new(job(40))
+        },
+        &w,
+    );
+    let b = put_and_publish(
+        &s,
+        &Spec {
+            block: 2,
+            ..Spec::new(job(41))
+        },
+        &w,
+    );
+    let c = put_and_publish(
+        &s,
+        &Spec {
+            block: 3,
+            ..Spec::new(job(42))
+        },
+        &w,
+    );
     s.mark_recovery_scan_complete();
 
     // Pin `a` while eviction ranks it lowest.
@@ -393,12 +561,22 @@ fn eviction_races_with_pin_delete_and_external_removal() {
         m.bundle.version as u64
     };
     let rep = s.evict_to(s.headroom().unwrap() + 1, &value).unwrap();
-    assert!(!rep.evicted.contains(&a), "a pin taken during ranking is honoured");
+    assert!(
+        !rep.evicted.contains(&a),
+        "a pin taken during ranking is honoured"
+    );
     assert_eq!(rep.evicted, vec![b]);
     s.verify(&a, &desc_hash, &image_id).unwrap();
 
     // Delete `c`'s job while eviction ranks it.
-    let b2 = put_and_publish(&s, &Spec { block: 5, ..Spec::new(job(43)) }, &w);
+    let b2 = put_and_publish(
+        &s,
+        &Spec {
+            block: 5,
+            ..Spec::new(job(43))
+        },
+        &w,
+    );
     let deleted = std::cell::Cell::new(false);
     let value = |m: &BundleMeta| {
         if !deleted.replace(true) {
@@ -407,12 +585,30 @@ fn eviction_races_with_pin_delete_and_external_removal() {
         m.bundle.version as u64
     };
     let rep = s.evict_to(u64::MAX, &value).unwrap();
-    assert_eq!(rep.evicted, vec![b2], "the deleted version is not evicted twice");
+    assert_eq!(
+        rep.evicted,
+        vec![b2],
+        "the deleted version is not evicted twice"
+    );
     assert!(s.read(&c, &desc_hash).unwrap_err().is_missing());
 
     // A version removed behind the store's back is dropped from the index as already removed.
-    let e = put_and_publish(&s, &Spec { block: 6, ..Spec::new(job(44)) }, &w);
-    let f = put_and_publish(&s, &Spec { block: 7, ..Spec::new(job(45)) }, &w);
+    let e = put_and_publish(
+        &s,
+        &Spec {
+            block: 6,
+            ..Spec::new(job(44))
+        },
+        &w,
+    );
+    let f = put_and_publish(
+        &s,
+        &Spec {
+            block: 7,
+            ..Spec::new(job(45))
+        },
+        &w,
+    );
     fs::rename(vdir(d.path(), &e), d.path().join("gone")).unwrap();
     let rep = s.evict_to(u64::MAX, &|m| m.bundle.version as u64).unwrap();
     assert_eq!(rep.evicted, vec![f]);
@@ -430,7 +626,9 @@ fn seal_w_hands_out_the_persisted_witness_before_publication() {
     drop(s.put_elf(sha256(&elf(1)), &elf(1), &image_id).unwrap());
     let w = witness(12, 300_000);
     let b = Spec::new(job(12)).bundle(&w);
-    let mut wr = s.begin_bundle(b.job_id, b.descriptor_hash, b.prover, 1 << 20).unwrap();
+    let mut wr = s
+        .begin_bundle(b.job_id, b.descriptor_hash, b.prover, 1 << 20)
+        .unwrap();
     wr.write_w(&w[..100_000]).unwrap();
     wr.write_w(&w[100_000..]).unwrap();
     let fd = wr.seal_w().unwrap();
@@ -449,7 +647,11 @@ fn seal_w_hands_out_the_persisted_witness_before_publication() {
         assert!(fd.metadata().unwrap().permissions().readonly());
     }
     assert_eq!(read_all(fd), w);
-    assert_eq!(read_all(wr.seal_w().unwrap()), w, "a second seal hands out a fresh fd");
+    assert_eq!(
+        read_all(wr.seal_w().unwrap()),
+        w,
+        "a second seal hands out a fresh fd"
+    );
     match wr.write_w(b"more").unwrap_err() {
         StoreError::Rejected(Reject::Sealed) => {}
         e => panic!("{e:?}"),
@@ -459,7 +661,11 @@ fn seal_w_hands_out_the_persisted_witness_before_publication() {
     let r = wr.finish(&at(&b, v), &desc_hash).unwrap();
     assert_eq!(r.version, v);
     assert_eq!(s.verify(&r, &desc_hash, &image_id).unwrap(), at(&b, v));
-    assert_eq!(read_all(keep), w, "the execute fd stays valid across publication");
+    assert_eq!(
+        read_all(keep),
+        w,
+        "the execute fd stays valid across publication"
+    );
     assert_eq!(tmp_entries(d.path()), 0);
     assert_accounting(&s);
 }
@@ -522,7 +728,10 @@ fn begin_version_from_reuses_the_retained_witness() {
     let mut bytes = fs::read(&p).unwrap();
     bytes[10] ^= 1;
     fs::write(&p, &bytes).unwrap();
-    assert_eq!(defect(s.begin_version_from(&r2).unwrap_err()), Defect::WHash);
+    assert_eq!(
+        defect(s.begin_version_from(&r2).unwrap_err()),
+        Defect::WHash
+    );
     assert_eq!(tmp_entries(d.path()), 0);
     assert_accounting(&s);
 }
@@ -533,30 +742,59 @@ fn begin_version_from_reuses_the_retained_witness() {
 fn begin_bundle_evicting_makes_room_from_the_cache() {
     let d = tmpdir();
     drop(open(d.path()));
-    let s = open_with(d.path(), StoreOptions { quota_bytes: 40_000, ..opts() });
+    let s = open_with(
+        d.path(),
+        StoreOptions {
+            quota_bytes: 40_000,
+            ..opts()
+        },
+    );
     let w = witness(1, 9_000);
-    let olds: Vec<BundleRef> =
-        (0..3u8).map(|i| put_and_publish(&s, &Spec { block: i as u64, ..Spec::new(job(50 + i)) }, &w)).collect();
+    let olds: Vec<BundleRef> = (0..3u8)
+        .map(|i| {
+            put_and_publish(
+                &s,
+                &Spec {
+                    block: i as u64,
+                    ..Spec::new(job(50 + i))
+                },
+                &w,
+            )
+        })
+        .collect();
     s.pin(&pin_rec(&s, &olds[2])).unwrap();
     let spec = Spec::new(job(60));
     let b = spec.bundle(&w);
     let value = |m: &BundleMeta| m.record.as_ref().map_or(0, |r| r.created_at_block);
 
     // Without eviction the cache fills the quota.
-    let mut wr = s.begin_bundle(b.job_id, b.descriptor_hash, b.prover, 9_000).unwrap();
-    assert!(matches!(wr.write_w(&w).unwrap_err(), StoreError::RetentionFull(FullReason::QuotaBytes)));
+    let mut wr = s
+        .begin_bundle(b.job_id, b.descriptor_hash, b.prover, 9_000)
+        .unwrap();
+    assert!(matches!(
+        wr.write_w(&w).unwrap_err(),
+        StoreError::RetentionFull(FullReason::QuotaBytes)
+    ));
     drop(wr);
     // Before the recovery scan, nothing is evicted.
-    let mut wr = s.begin_bundle_evicting(b.job_id, b.descriptor_hash, b.prover, 9_000, &value).unwrap();
+    let mut wr = s
+        .begin_bundle_evicting(b.job_id, b.descriptor_hash, b.prover, 9_000, &value)
+        .unwrap();
     assert!(wr.write_w(&w).unwrap_err().is_full());
     drop(wr);
     assert_eq!(s.scan().unwrap().bundles.len(), 3);
     s.mark_recovery_scan_complete();
-    let mut wr = s.begin_bundle_evicting(b.job_id, b.descriptor_hash, b.prover, 9_000, &value).unwrap();
+    let mut wr = s
+        .begin_bundle_evicting(b.job_id, b.descriptor_hash, b.prover, 9_000, &value)
+        .unwrap();
     wr.write_w(&w).unwrap();
     let v = wr.version();
     let r = wr.finish(&at(&b, v), &desc_hash).unwrap();
     let left: Vec<BundleRef> = s.scan().unwrap().bundles.iter().map(|m| m.bundle).collect();
-    assert_eq!(left, vec![olds[2], r], "the unpinned cache went, the pinned version stayed");
+    assert_eq!(
+        left,
+        vec![olds[2], r],
+        "the unpinned cache went, the pinned version stayed"
+    );
     assert_accounting(&s);
 }

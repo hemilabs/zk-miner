@@ -26,11 +26,14 @@ use std::sync::OnceLock;
 use std::thread;
 
 use zkminer_witness::context::{build_context, encode_context, DescriptorFields};
-use zkminer_witness::envelope::{encode_evm_rpc_config, Capability, Limits, CLASS_EVM_RPC_V1, METHOD_SET_STATE_READ};
+use zkminer_witness::envelope::{
+    encode_evm_rpc_config, Capability, Limits, CLASS_EVM_RPC_V1, METHOD_SET_STATE_READ,
+};
 use zkminer_witness::ipc::{self, decode_summary_pipe, exit, BuilderSummary, FetchStatus};
 use zkminer_witness::WitnessJobV1;
 use zkminer_witness_sandbox::{
-    delegated_root, landlock_abi, prepare_command, Cgroup, CgroupSpec, SandboxError, MIN_LANDLOCK_ABI,
+    delegated_root, landlock_abi, prepare_command, Cgroup, CgroupSpec, SandboxError,
+    MIN_LANDLOCK_ABI,
 };
 
 const RUNNER: &str = env!("CARGO_BIN_EXE_zkminer-witness-builder");
@@ -62,8 +65,10 @@ fn delegated(test: &str) -> Option<PathBuf> {
 fn example_wasm() -> &'static [u8] {
     static WASM: OnceLock<Vec<u8>> = OnceLock::new();
     WASM.get_or_init(|| {
-        let out =
-            common::build_sdk(&["latest-block"], &Path::new(env!("CARGO_TARGET_TMPDIR")).join("sdk-target-sandboxed"));
+        let out = common::build_sdk(
+            &["latest-block"],
+            &Path::new(env!("CARGO_TARGET_TMPDIR")).join("sdk-target-sandboxed"),
+        );
         std::fs::read(out.join("latest_block.wasm")).unwrap()
     })
 }
@@ -100,7 +105,8 @@ fn context() -> Vec<u8> {
 }
 
 fn block_response() -> Vec<u8> {
-    format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"hash":"{HASH}","number":"0x1406f40"}}}}"#).into_bytes()
+    format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"hash":"{HASH}","number":"0x1406f40"}}}}"#)
+        .into_bytes()
 }
 
 /// A sealed memfd holding `bytes`.
@@ -112,7 +118,8 @@ fn sealed_memfd(name: &str, bytes: &[u8]) -> OwnedFd {
         assert!(fd >= 0, "memfd_create: {}", std::io::Error::last_os_error());
         let mut f = File::from_raw_fd(fd);
         f.write_all(bytes).unwrap();
-        let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+        let seals =
+            libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
         assert_eq!(libc::fcntl(fd, libc::F_ADD_SEALS, seals), 0);
         OwnedFd::from(f)
     }
@@ -153,10 +160,20 @@ fn run_sandboxed(
     on_fetch: impl Fn(u32, &Cgroup) + Send + 'static,
 ) -> Run {
     static N: AtomicU32 = AtomicU32::new(0);
-    let name = format!("runner-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst));
+    let name = format!(
+        "runner-test-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    );
     let cg = Cgroup::create(
         root,
-        &CgroupSpec { name, memory_max: 512 << 20, pids_max, cpu_max: None, cpu_weight: 10 },
+        &CgroupSpec {
+            name,
+            memory_max: 512 << 20,
+            pids_max,
+            cpu_max: None,
+            cpu_weight: 10,
+        },
     )
     .unwrap();
     let (mut w_read, w_write) = pipe();
@@ -167,7 +184,10 @@ fn run_sandboxed(
     let context_fd = sealed_memfd("context", &context());
 
     let mut cmd = Command::new(RUNNER);
-    cmd.args(argv).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(log_write));
+    cmd.args(argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log_write));
     prepare_command(
         &mut cmd,
         &cg,
@@ -195,8 +215,12 @@ fn run_sandboxed(
             let (cap, req) = ipc::decode_fetch(&payload).unwrap();
             requests.push((cap, req.to_vec()));
             on_fetch(pid, &cg);
-            ipc::write_frame(&mut broker, ipc::KIND_FETCH_RESULT, &ipc::encode_fetch_result(FetchStatus::Ok, &reply))
-                .unwrap();
+            ipc::write_frame(
+                &mut broker,
+                ipc::KIND_FETCH_RESULT,
+                &ipc::encode_fetch_result(FetchStatus::Ok, &reply),
+            )
+            .unwrap();
         }
         (requests, cg)
     });
@@ -215,28 +239,60 @@ fn run_sandboxed(
     assert!(cg_path.exists());
     cg.remove().unwrap();
     let (started, summary) = decode_summary_pipe(&summary);
-    Run { code: status.code(), w, started, summary, log: String::from_utf8_lossy(&log).into_owned(), requests }
+    Run {
+        code: status.code(),
+        w,
+        started,
+        summary,
+        log: String::from_utf8_lossy(&log).into_owned(),
+        requests,
+    }
 }
 
 const ARGV: &[&str] = &[
-    "--fuel", "100000000", "--memory-bytes", "67108864", "--wall-ms", "20000", "--max-witness-bytes", "1048576",
-    "--max-request-bytes", "65536", "--max-response-bytes", "4194304",
+    "--fuel",
+    "100000000",
+    "--memory-bytes",
+    "67108864",
+    "--wall-ms",
+    "20000",
+    "--max-witness-bytes",
+    "1048576",
+    "--max-request-bytes",
+    "65536",
+    "--max-response-bytes",
+    "4194304",
 ];
 
 #[test]
 fn the_example_runs_under_the_sandbox() {
-    let Some(root) = delegated("the_example_runs_under_the_sandbox") else { return };
-    let r = run_sandboxed(&root, 8, example_wasm(), ARGV, block_response(), |pid, cg| {
-        // The runner is blocked in `fetch`: check it from outside.
-        assert_eq!(status_field(pid, "Seccomp:"), "2", "seccomp filter mode");
-        assert_eq!(status_field(pid, "NoNewPrivs:"), "1");
-        let procs = std::fs::read_to_string(cg.path().join("cgroup.procs")).unwrap();
-        assert!(procs.lines().any(|l| l.trim() == pid.to_string()), "runner {pid} not in its job cgroup: {procs}");
-        // Non-dumpable: even its own uid cannot read its environment.
-        assert!(std::fs::read(format!("/proc/{pid}/environ")).is_err(), "environ readable");
-        let threads = status_field(pid, "Threads:").parse::<u32>().unwrap();
-        assert!(threads <= 4, "{threads} threads");
-    });
+    let Some(root) = delegated("the_example_runs_under_the_sandbox") else {
+        return;
+    };
+    let r = run_sandboxed(
+        &root,
+        8,
+        example_wasm(),
+        ARGV,
+        block_response(),
+        |pid, cg| {
+            // The runner is blocked in `fetch`: check it from outside.
+            assert_eq!(status_field(pid, "Seccomp:"), "2", "seccomp filter mode");
+            assert_eq!(status_field(pid, "NoNewPrivs:"), "1");
+            let procs = std::fs::read_to_string(cg.path().join("cgroup.procs")).unwrap();
+            assert!(
+                procs.lines().any(|l| l.trim() == pid.to_string()),
+                "runner {pid} not in its job cgroup: {procs}"
+            );
+            // Non-dumpable: even its own uid cannot read its environment.
+            assert!(
+                std::fs::read(format!("/proc/{pid}/environ")).is_err(),
+                "environ readable"
+            );
+            let threads = status_field(pid, "Threads:").parse::<u32>().unwrap();
+            assert!(threads <= 4, "{threads} threads");
+        },
+    );
     assert_eq!(r.code, Some(exit::OK), "log: {}", r.log);
     assert!(r.started, "the marker precedes the summary");
     let s = r.summary.expect("a summary");
@@ -252,14 +308,18 @@ fn the_example_runs_under_the_sandbox() {
 
 #[test]
 fn exit_classes_propagate_from_the_sandbox() {
-    let Some(root) = delegated("exit_classes_propagate_from_the_sandbox") else { return };
+    let Some(root) = delegated("exit_classes_propagate_from_the_sandbox") else {
+        return;
+    };
     // An infinite loop: out of fuel, reported as FUEL in both the exit status and the summary.
     let spin = wat::parse_str(
         r#"(module (memory (export "memory") 1) (func (export "run") (result i32) (loop $l (br $l)) (i32.const 0)))"#,
     )
     .unwrap();
-    let argv: Vec<&str> =
-        ARGV.iter().map(|a| if *a == "100000000" { "1000000" } else { *a }).collect();
+    let argv: Vec<&str> = ARGV
+        .iter()
+        .map(|a| if *a == "100000000" { "1000000" } else { *a })
+        .collect();
     let r = run_sandboxed(&root, 8, &spin, &argv, vec![], |_, _| {});
     assert_eq!(r.code, Some(exit::FUEL), "log: {}", r.log);
     assert!(r.started);
@@ -279,10 +339,14 @@ fn exit_classes_propagate_from_the_sandbox() {
 
 #[test]
 fn fewer_than_three_pids_fail_before_compiling() {
-    let Some(root) = delegated("fewer_than_three_pids_fail_before_compiling") else { return };
+    let Some(root) = delegated("fewer_than_three_pids_fail_before_compiling") else {
+        return;
+    };
     // Accepted by the pre-pass but slow to compile (~1.8 s in a release build, far longer in this
     // debug one): 4,096 locals read inside 58 nested loops.
-    let reads: String = (0..4_096).map(|i| format!("(drop (local.get {i})) ")).collect();
+    let reads: String = (0..4_096)
+        .map(|i| format!("(drop (local.get {i})) "))
+        .collect();
     let slow = wat::parse_str(format!(
         r#"(module (memory (export "memory") 1) (func (export "run") (result i32) (i32.const 0))
             (func (local {}) {} {reads} {}))"#,
@@ -296,14 +360,23 @@ fn fewer_than_three_pids_fail_before_compiling() {
     let t = std::time::Instant::now();
     let r = run_sandboxed(&root, 2, &slow, ARGV, vec![], |_, _| {});
     assert_eq!(r.code, Some(exit::INTERNAL), "log: {}", r.log);
-    assert!(r.log.contains("[runner] internal: watchdog thread"), "{}", r.log);
+    assert!(
+        r.log.contains("[runner] internal: watchdog thread"),
+        "{}",
+        r.log
+    );
     assert!(!r.started);
     assert_eq!(r.summary.unwrap().exit_code, exit::INTERNAL);
-    assert!(t.elapsed() < std::time::Duration::from_secs(3), "failed only after compiling: {:?}", t.elapsed());
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(3),
+        "failed only after compiling: {:?}",
+        t.elapsed()
+    );
     // Three are enough.
-    let quick =
-        wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "run") (result i32) (i32.const 0)))"#)
-            .unwrap();
+    let quick = wat::parse_str(
+        r#"(module (memory (export "memory") 1) (func (export "run") (result i32) (i32.const 0)))"#,
+    )
+    .unwrap();
     let r = run_sandboxed(&root, 3, &quick, ARGV, vec![], |_, _| {});
     assert_eq!(r.code, Some(exit::OK), "log: {}", r.log);
     assert!(r.started);

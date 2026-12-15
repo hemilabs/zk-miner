@@ -115,7 +115,10 @@ fn a_witness_proof_comes_back_as_a_proof() {
 #[test]
 fn a_busy_slot_still_names_its_build() {
     let pool = std::sync::Arc::new(pool(&[("MOCK_PROVE_DELAY_SECS", "3")]));
-    let named = vec![("mock:generic".to_string(), Some(("mock 0.1.0".to_string(), "0.1.0".to_string())))];
+    let named = vec![(
+        "mock:generic".to_string(),
+        Some(("mock 0.1.0".to_string(), "0.1.0".to_string())),
+    )];
     assert_eq!(pool.worker_builds("mock"), named);
     let busy = {
         let pool = pool.clone();
@@ -126,7 +129,10 @@ fn a_busy_slot_still_names_its_build() {
     };
     // While the proof holds the slot.
     std::thread::sleep(Duration::from_millis(800));
-    assert!(pool.worker_info("mock").is_none(), "the slot is busy (its info needs the slot)");
+    assert!(
+        pool.worker_info("mock").is_none(),
+        "the slot is busy (its info needs the slot)"
+    );
     assert_eq!(pool.worker_builds("mock"), named, "the build does not");
     busy.join().unwrap().expect("the proof");
     assert!(pool.worker_builds("other").is_empty());

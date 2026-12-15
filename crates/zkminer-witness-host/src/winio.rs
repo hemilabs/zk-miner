@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, ReOpenFile, DELETE, FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetDiskFreeSpaceExW, ReOpenFile, DELETE, FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 // The pipes live in the sandbox crate, which the execute worker's launcher (`zkminer-prover`) uses too.
 pub use zkminer_witness_winsandbox::pipe::{pipe, PipeReader, StopReads};
@@ -35,8 +35,14 @@ fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
 /// A name no other file of this process has, with a random part.
 fn unique(prefix: &str) -> String {
     use std::hash::{BuildHasher, Hasher};
-    let r = std::collections::hash_map::RandomState::new().build_hasher().finish();
-    format!("{prefix}-{}-{}-{r:016x}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed))
+    let r = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    format!(
+        "{prefix}-{}-{}-{r:016x}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 /// The directory the miner's [`readonly_temp`] files live in (under the user's temp directory,
@@ -55,7 +61,8 @@ pub fn readonly_temp(name: &str, bytes: &[u8]) -> io::Result<File> {
     std::fs::create_dir_all(&dir)?;
     // Every time (one call): a directory removed meanwhile (a temp cleaner) and created again above
     // would otherwise lose its label, and a failure is not kept past this file.
-    zkminer_witness_winsandbox::label_no_read_up(&dir).map_err(|e| io::Error::other(e.to_string()))?;
+    zkminer_witness_winsandbox::label_no_read_up(&dir)
+        .map_err(|e| io::Error::other(e.to_string()))?;
     let path = dir.join(unique(name));
     let mut w = std::fs::OpenOptions::new()
         .read(true)
@@ -69,7 +76,12 @@ pub fn readonly_temp(name: &str, bytes: &[u8]) -> io::Result<File> {
     w.write_all(bytes)?;
     // SAFETY: plain FFI; a second, read-only handle to the same file object's file.
     let ro = unsafe {
-        ReOpenFile(w.as_raw_handle() as HANDLE, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0)
+        ReOpenFile(
+            w.as_raw_handle() as HANDLE,
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            0,
+        )
     };
     if ro == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
@@ -109,7 +121,13 @@ mod tests {
             let prefix = format!("winio-test-{}-", std::process::id());
             std::fs::read_dir(input_dir())
                 .unwrap()
-                .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(&prefix))
+                .filter(|e| {
+                    e.as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(&prefix)
+                })
                 .count()
         };
         let f = readonly_temp("winio-test", b"module bytes").unwrap();

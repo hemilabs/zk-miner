@@ -78,7 +78,9 @@ pub struct ConnectorClient {
 
 impl std::fmt::Debug for ConnectorClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConnectorClient").field("closed", &self.closed.load(Ordering::Relaxed)).finish_non_exhaustive()
+        f.debug_struct("ConnectorClient")
+            .field("closed", &self.closed.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
     }
 }
 
@@ -95,10 +97,15 @@ impl ConnectorClient {
     #[cfg(unix)]
     pub fn new(fd: OwnedFd, wait: Duration) -> io::Result<Self> {
         if !crate::fdpass::is_unix_stream(std::os::fd::AsFd::as_fd(&fd)) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the connector fd is not a Unix stream socket"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the connector fd is not a Unix stream socket",
+            ));
         }
         crate::fdpass::set_nonblocking(&fd)?;
-        let sock = Arc::new(tokio::net::UnixStream::from_std(std::os::unix::net::UnixStream::from(fd))?);
+        let sock = Arc::new(tokio::net::UnixStream::from_std(
+            std::os::unix::net::UnixStream::from(fd),
+        )?);
         Ok(Self::with_sock(sock, wait))
     }
 
@@ -106,7 +113,10 @@ impl ConnectorClient {
     #[cfg(windows)]
     pub fn new(handle: std::os::windows::io::OwnedHandle, wait: Duration) -> io::Result<Self> {
         if !crate::fdpass::is_pipe(std::os::windows::io::AsHandle::as_handle(&handle)) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the connector handle is not a pipe"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the connector handle is not a pipe",
+            ));
         }
         let sock = Arc::new(crate::winpipe::Pipe::from_handle(handle)?);
         Ok(Self::with_sock(sock, wait))
@@ -136,7 +146,12 @@ impl ConnectorClient {
     /// A connection to endpoint `endpoint` (its index in the configuration), which this broker
     /// knows as a `role` on `port`: the connected socket and its peer, as the connector reported
     /// it. The caller checks the peer itself.
-    pub async fn connect(&self, endpoint: u32, role: Role, port: u16) -> Result<(std::net::TcpStream, SocketAddr), ConnectError> {
+    pub async fn connect(
+        &self,
+        endpoint: u32,
+        role: Role,
+        port: u16,
+    ) -> Result<(std::net::TcpStream, SocketAddr), ConnectError> {
         if self.is_closed() {
             return Err(ConnectError::Closed);
         }
@@ -147,7 +162,13 @@ impl ConnectorClient {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         lock(&self.pending).insert(id, Pending { tx, _slot: slot });
-        let frame = Request { id, endpoint, role, port }.encode();
+        let frame = Request {
+            id,
+            endpoint,
+            role,
+            port,
+        }
+        .encode();
         let wrote = {
             let _w = self.write.lock().await;
             // A whole frame or nothing usable: a failed write closes the client for everyone.
@@ -167,14 +188,18 @@ impl ConnectorClient {
             #[cfg(unix)]
             (Status::Connected, Some(fd), Some(peer)) => {
                 if !is_tcp_stream(&fd) {
-                    return Err(ConnectError::Protocol("the attached fd is not a TCP stream socket".into()));
+                    return Err(ConnectError::Protocol(
+                        "the attached fd is not a TCP stream socket".into(),
+                    ));
                 }
                 Ok((std::net::TcpStream::from(fd), peer))
             }
             // Made from protocol info that names a TCP stream socket (checked by the reader).
             #[cfg(windows)]
             (Status::Connected, Some(stream), Some(peer)) => Ok((stream, peer)),
-            (Status::Connected, _, _) => Err(ConnectError::Protocol("connected without a socket".into())),
+            (Status::Connected, _, _) => {
+                Err(ConnectError::Protocol("connected without a socket".into()))
+            }
             (status, None, _) => Err(ConnectError::Refused(status)),
             (_, Some(_), _) => Err(ConnectError::Protocol("a refusal with a socket".into())),
         }
@@ -189,7 +214,11 @@ async fn write_all(sock: &Sock, buf: &[u8]) -> io::Result<()> {
 #[cfg(unix)]
 async fn write_all(sock: &tokio::net::UnixStream, mut buf: &[u8]) -> io::Result<()> {
     while !buf.is_empty() {
-        let n = sock.async_io(Interest::WRITABLE, || retry_eintr(|| sendmsg_once(sock.as_raw_fd(), buf, None))).await?;
+        let n = sock
+            .async_io(Interest::WRITABLE, || {
+                retry_eintr(|| sendmsg_once(sock.as_raw_fd(), buf, None))
+            })
+            .await?;
         if n == 0 {
             return Err(io::ErrorKind::WriteZero.into());
         }
@@ -205,10 +234,22 @@ fn is_tcp_stream(fd: &OwnedFd) -> bool {
         let mut v: libc::c_int = 0;
         let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
         // SAFETY: getsockopt into a c_int of the stated length.
-        let r = unsafe { libc::getsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, opt, (&mut v as *mut libc::c_int).cast(), &mut len) };
+        let r = unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                opt,
+                (&mut v as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
         (r == 0).then_some(v)
     };
-    get(libc::SO_TYPE) == Some(libc::SOCK_STREAM) && matches!(get(libc::SO_DOMAIN), Some(libc::AF_INET) | Some(libc::AF_INET6))
+    get(libc::SO_TYPE) == Some(libc::SOCK_STREAM)
+        && matches!(
+            get(libc::SO_DOMAIN),
+            Some(libc::AF_INET) | Some(libc::AF_INET6)
+        )
 }
 
 /// Reads answers until the socket closes: each frame's fd may only be attached to its first byte,
@@ -252,11 +293,16 @@ async fn read_response(sock: &Sock) -> io::Result<Option<(Response, Option<Attac
         }
     }
     let head: &[u8; RESPONSE_LEN] = buf[..RESPONSE_LEN].try_into().expect("RESPONSE_LEN bytes");
-    let info: &[u8; crate::fdpass::PROTOCOL_INFO_LEN] = buf[RESPONSE_LEN..].try_into().expect("protocol info bytes");
-    let resp = Response::decode(head).map_err(|Malformed(m)| io::Error::new(io::ErrorKind::InvalidData, m))?;
+    let info: &[u8; crate::fdpass::PROTOCOL_INFO_LEN] =
+        buf[RESPONSE_LEN..].try_into().expect("protocol info bytes");
+    let resp = Response::decode(head)
+        .map_err(|Malformed(m)| io::Error::new(io::ErrorKind::InvalidData, m))?;
     let attached = info.iter().any(|&b| b != 0);
     if attached != (resp.status == Status::Connected) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "a socket exactly when connected"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a socket exactly when connected",
+        ));
     }
     if !attached {
         return Ok(Some((resp, None)));
@@ -273,18 +319,25 @@ async fn read_response(sock: &Sock) -> io::Result<Option<(Response, Option<Attac
 }
 
 #[cfg(unix)]
-async fn read_response(sock: &tokio::net::UnixStream) -> io::Result<Option<(Response, Option<OwnedFd>)>> {
+async fn read_response(
+    sock: &tokio::net::UnixStream,
+) -> io::Result<Option<(Response, Option<OwnedFd>)>> {
     let mut buf = [0u8; RESPONSE_LEN];
     let mut off = 0;
     let mut fd = None;
     while off < RESPONSE_LEN {
         let mut fds = Vec::new();
         let n = sock
-            .async_io(Interest::READABLE, || retry_eintr(|| recvmsg_once(sock.as_raw_fd(), &mut buf[off..], &mut fds)))
+            .async_io(Interest::READABLE, || {
+                retry_eintr(|| recvmsg_once(sock.as_raw_fd(), &mut buf[off..], &mut fds))
+            })
             .await?;
         if !fds.is_empty() {
             if off != 0 || fds.len() > 1 || fd.is_some() {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "an fd past a frame's first byte, or several"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "an fd past a frame's first byte, or several",
+                ));
             }
             fd = fds.pop();
         }
@@ -294,14 +347,18 @@ async fn read_response(sock: &tokio::net::UnixStream) -> io::Result<Option<(Resp
             n => off += n,
         }
     }
-    let resp = Response::decode(&buf).map_err(|Malformed(m)| io::Error::new(io::ErrorKind::InvalidData, m))?;
+    let resp = Response::decode(&buf)
+        .map_err(|Malformed(m)| io::Error::new(io::ErrorKind::InvalidData, m))?;
     Ok(Some((resp, fd)))
 }
 
 /// One request on a blocking socket (tests and probes): writes `req`, reads one answer and the fd
 /// attached to it.
 #[cfg(unix)]
-pub fn request_blocking(sock: &std::os::unix::net::UnixStream, req: &Request) -> io::Result<(Response, Option<OwnedFd>)> {
+pub fn request_blocking(
+    sock: &std::os::unix::net::UnixStream,
+    req: &Request,
+) -> io::Result<(Response, Option<OwnedFd>)> {
     use std::io::Write;
     let mut s = sock;
     s.write_all(&req.encode())?;
@@ -313,7 +370,10 @@ pub fn request_blocking(sock: &std::os::unix::net::UnixStream, req: &Request) ->
         let n = retry_eintr(|| recvmsg_once(sock.as_raw_fd(), &mut buf[off..], &mut fds))?;
         if !fds.is_empty() {
             if off != 0 || fds.len() > 1 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "an fd past a frame's first byte, or several"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "an fd past a frame's first byte, or several",
+                ));
             }
             fd = fds.pop();
         }
@@ -322,7 +382,8 @@ pub fn request_blocking(sock: &std::os::unix::net::UnixStream, req: &Request) ->
         }
         off += n;
     }
-    let resp = Response::decode(&buf).map_err(|Malformed(m)| io::Error::new(io::ErrorKind::InvalidData, m))?;
+    let resp = Response::decode(&buf)
+        .map_err(|Malformed(m)| io::Error::new(io::ErrorKind::InvalidData, m))?;
     Ok((resp, fd))
 }
 

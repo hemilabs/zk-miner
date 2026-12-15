@@ -67,7 +67,9 @@ use serde_json::{json, Value};
 use zkminer_config::ZkMinerConfig;
 use zkminer_netguard::{NetMode, NetPolicy};
 use zkminer_witness::locator::HemiCodeLocator;
-use zkminer_witness::manifest::{chunk_body, manifest_runtime_code, parse_manifest, Assembler, MAX_CODE_BYTES};
+use zkminer_witness::manifest::{
+    chunk_body, manifest_runtime_code, parse_manifest, Assembler, MAX_CODE_BYTES,
+};
 
 use plan::{Kind, PaceInputs};
 use progress::Progress;
@@ -161,14 +163,21 @@ pub struct PublishOptions {
 /// An RPC URL from argv, else from `file` (its first line), else from the environment variable
 /// `env`; `None` when none names one. A URL may carry a provider key, which argv shows to every
 /// local user (`/proc/<pid>/cmdline`); a file or this process's environment does not.
-pub fn rpc_url_from(arg: Option<String>, file: Option<&Path>, env: Option<&str>) -> Result<Option<String>> {
+pub fn rpc_url_from(
+    arg: Option<String>,
+    file: Option<&Path>,
+    env: Option<&str>,
+) -> Result<Option<String>> {
     if let Some(url) = arg {
         return Ok(Some(url));
     }
     if let Some(f) = file {
         let mut text = String::new();
         std::io::Read::read_to_string(
-            &mut std::io::Read::take(std::fs::File::open(f).with_context(|| format!("reading {}", f.display()))?, 64 << 10),
+            &mut std::io::Read::take(
+                std::fs::File::open(f).with_context(|| format!("reading {}", f.display()))?,
+                64 << 10,
+            ),
             &mut text,
         )
         .with_context(|| format!("reading {}", f.display()))?;
@@ -180,7 +189,9 @@ pub fn rpc_url_from(arg: Option<String>, file: Option<&Path>, env: Option<&str>)
     }
     if let Some(name) = env {
         if let Some(v) = std::env::var_os(name) {
-            let v = v.into_string().map_err(|_| anyhow::anyhow!("{name} is not UTF-8"))?;
+            let v = v
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("{name} is not UTF-8"))?;
             if !v.trim().is_empty() {
                 return Ok(Some(v.trim().to_string()));
             }
@@ -284,27 +295,43 @@ fn hexs(b: &[u8]) -> Value {
 
 impl Chain {
     async fn header(&self, tag: Value) -> Result<Option<Header>> {
-        let v = self.rpc.call("eth_getBlockByNumber", json!([tag, false])).await?;
+        let v = self
+            .rpc
+            .call("eth_getBlockByNumber", json!([tag, false]))
+            .await?;
         if v.is_null() {
             return Ok(None);
         }
         Ok(Some(Header {
             number: qty(&v["number"])? as u64,
-            hash: v["hash"].as_str().context("a block without a hash")?.parse()?,
+            hash: v["hash"]
+                .as_str()
+                .context("a block without a hash")?
+                .parse()?,
             timestamp: qty(&v["timestamp"])? as u64,
-            base_fee: v.get("baseFeePerGas").filter(|b| !b.is_null()).map(qty).transpose()?.unwrap_or(0),
+            base_fee: v
+                .get("baseFeePerGas")
+                .filter(|b| !b.is_null())
+                .map(qty)
+                .transpose()?
+                .unwrap_or(0),
         }))
     }
 
     async fn head(&self) -> Result<Header> {
-        self.header(json!("latest")).await?.context("the node has no latest block")
+        self.header(json!("latest"))
+            .await?
+            .context("the node has no latest block")
     }
 
     /// The safe head (`finalized` on a node without `safe`).
     async fn safe(&self) -> Result<Header> {
         match self.header(json!("safe")).await {
             Ok(Some(h)) => Ok(h),
-            _ => self.header(json!("finalized")).await?.context("the node serves neither a safe nor a finalized head"),
+            _ => self
+                .header(json!("finalized"))
+                .await?
+                .context("the node serves neither a safe nor a finalized head"),
         }
     }
 
@@ -319,45 +346,86 @@ impl Chain {
         if from == head.number {
             return Ok(None);
         }
-        let Some(first) = self.block_at(from).await? else { return Ok(None) };
-        let span_ms = head.timestamp.saturating_sub(first.timestamp).saturating_mul(1000);
+        let Some(first) = self.block_at(from).await? else {
+            return Ok(None);
+        };
+        let span_ms = head
+            .timestamp
+            .saturating_sub(first.timestamp)
+            .saturating_mul(1000);
         Ok(Some(Duration::from_millis(span_ms / (head.number - from))))
     }
 
     async fn nonce(&self, a: Address, tag: &str) -> Result<u64> {
-        Ok(qty(&self.rpc.call("eth_getTransactionCount", json!([addr_param(a), tag])).await?)? as u64)
+        Ok(qty(&self
+            .rpc
+            .call("eth_getTransactionCount", json!([addr_param(a), tag]))
+            .await?)? as u64)
     }
 
     async fn balance(&self, a: Address) -> Result<U256> {
-        let v = self.rpc.call("eth_getBalance", json!([addr_param(a), "latest"])).await?;
-        Ok(U256::from_str_radix(v.as_str().unwrap_or("0x0").trim_start_matches("0x"), 16)?)
+        let v = self
+            .rpc
+            .call("eth_getBalance", json!([addr_param(a), "latest"]))
+            .await?;
+        Ok(U256::from_str_radix(
+            v.as_str().unwrap_or("0x0").trim_start_matches("0x"),
+            16,
+        )?)
     }
 
     async fn eth_call(&self, to: Address, input: Vec<u8>) -> Result<Vec<u8>> {
-        data(&self.rpc.call("eth_call", json!([{"to": addr_param(to), "data": hexs(&input)}, "latest"])).await?)
+        data(
+            &self
+                .rpc
+                .call(
+                    "eth_call",
+                    json!([{"to": addr_param(to), "data": hexs(&input)}, "latest"]),
+                )
+                .await?,
+        )
     }
 
     async fn code(&self, a: Address, at: Value) -> Result<Vec<u8>> {
-        data(&self.rpc.call("eth_getCode", json!([addr_param(a), at])).await?)
+        data(
+            &self
+                .rpc
+                .call("eth_getCode", json!([addr_param(a), at]))
+                .await?,
+        )
     }
 
     async fn router_paused(&self, router: Address) -> Result<bool> {
-        let out = self.eth_call(router, IPublishReads::pausedCall {}.abi_encode()).await?;
+        let out = self
+            .eth_call(router, IPublishReads::pausedCall {}.abi_encode())
+            .await?;
         Ok(IPublishReads::pausedCall::abi_decode_returns(&out)?)
     }
 
     /// `GasPriceOracle.getL1GasUsed(tx) / 16`, `None` when the chain has no oracle (a local node).
     async fn l1_gas_bytes(&self, unsigned_tx: &[u8]) -> Option<u64> {
-        let input = IPublishReads::getL1GasUsedCall { _data: unsigned_tx.to_vec().into() }.abi_encode();
-        let out = self.eth_call(zkminer_contracts::bindings::GAS_PRICE_ORACLE, input).await.ok()?;
+        let input = IPublishReads::getL1GasUsedCall {
+            _data: unsigned_tx.to_vec().into(),
+        }
+        .abi_encode();
+        let out = self
+            .eth_call(zkminer_contracts::bindings::GAS_PRICE_ORACLE, input)
+            .await
+            .ok()?;
         let used = IPublishReads::getL1GasUsedCall::abi_decode_returns(&out).ok()?;
         Some((used / U256::from(16u8)).saturating_to::<u64>())
     }
 
     /// `GasPriceOracle.getL1Fee(tx)`, `None` without the oracle.
     async fn l1_fee(&self, unsigned_tx: &[u8]) -> Option<U256> {
-        let input = IPublishReads::getL1FeeCall { _data: unsigned_tx.to_vec().into() }.abi_encode();
-        let out = self.eth_call(zkminer_contracts::bindings::GAS_PRICE_ORACLE, input).await.ok()?;
+        let input = IPublishReads::getL1FeeCall {
+            _data: unsigned_tx.to_vec().into(),
+        }
+        .abi_encode();
+        let out = self
+            .eth_call(zkminer_contracts::bindings::GAS_PRICE_ORACLE, input)
+            .await
+            .ok()?;
         IPublishReads::getL1FeeCall::abi_decode_returns(&out).ok()
     }
 
@@ -365,16 +433,28 @@ impl Chain {
     async fn da_bytes(&self, unsigned_tx: &[u8]) -> (u64, bool) {
         match self.l1_gas_bytes(unsigned_tx).await {
             Some(b) => (b, true),
-            None => (zkminer_chain::da::da_bytes_upper_bound(unsigned_tx.len()), false),
+            None => (
+                zkminer_chain::da::da_bytes_upper_bound(unsigned_tx.len()),
+                false,
+            ),
         }
     }
 
     async fn estimate_gas(&self, from: Address, input: &[u8]) -> Result<u64> {
-        Ok(qty(&self.rpc.call("eth_estimateGas", json!([{"from": addr_param(from), "data": hexs(input)}])).await?)? as u64)
+        Ok(qty(&self
+            .rpc
+            .call(
+                "eth_estimateGas",
+                json!([{"from": addr_param(from), "data": hexs(input)}]),
+            )
+            .await?)? as u64)
     }
 
     async fn receipt(&self, tx: B256) -> Result<Option<Value>> {
-        let v = self.rpc.call("eth_getTransactionReceipt", json!([format!("{tx:#x}")])).await?;
+        let v = self
+            .rpc
+            .call("eth_getTransactionReceipt", json!([format!("{tx:#x}")]))
+            .await?;
         Ok((!v.is_null()).then_some(v))
     }
 
@@ -382,15 +462,33 @@ impl Chain {
     async fn measured_tip_floor(&self, head: &Header) -> Result<Option<u128>> {
         let mut tips = Vec::new();
         for n in head.number.saturating_sub(TIP_BLOCKS - 1)..=head.number {
-            let b = self.rpc.call("eth_getBlockByNumber", json!([format!("0x{n:x}"), true])).await?;
-            let base = b.get("baseFeePerGas").filter(|v| !v.is_null()).map(qty).transpose()?.unwrap_or(0);
-            for tx in b.get("transactions").and_then(Value::as_array).into_iter().flatten() {
+            let b = self
+                .rpc
+                .call("eth_getBlockByNumber", json!([format!("0x{n:x}"), true]))
+                .await?;
+            let base = b
+                .get("baseFeePerGas")
+                .filter(|v| !v.is_null())
+                .map(qty)
+                .transpose()?
+                .unwrap_or(0);
+            for tx in b
+                .get("transactions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
                 let ty = tx.get("type").map(qty).transpose()?.unwrap_or(0);
                 if ty >= 0x7c {
                     continue; // deposits and Hemi's system transactions carry no tip
                 }
                 let opt = |k: &str| tx.get(k).filter(|v| !v.is_null()).map(qty).transpose();
-                if let Some(t) = plan::effective_tip(base, opt("maxFeePerGas")?, opt("maxPriorityFeePerGas")?, opt("gasPrice")?) {
+                if let Some(t) = plan::effective_tip(
+                    base,
+                    opt("maxFeePerGas")?,
+                    opt("maxPriorityFeePerGas")?,
+                    opt("gasPrice")?,
+                ) {
                     tips.push(t);
                 }
             }
@@ -407,8 +505,13 @@ impl Chain {
         }
         let mut sum = 0u64;
         for n in safe.number + 1..=head.number {
-            let receipts = self.rpc.call("eth_getBlockReceipts", json!([format!("0x{n:x}")])).await?;
-            let Some(list) = receipts.as_array() else { return Ok(None) };
+            let receipts = self
+                .rpc
+                .call("eth_getBlockReceipts", json!([format!("0x{n:x}")]))
+                .await?;
+            let Some(list) = receipts.as_array() else {
+                return Ok(None);
+            };
             let b = zkminer_chain::da::block_da(list, n);
             if b.unreadable.is_some() {
                 return Ok(None);
@@ -433,7 +536,12 @@ enum BacklogSource {
 /// a known chain's block time, whatever the RPC reports: a lying or intercepted RPC that reports a
 /// new head every few milliseconds still gets at most one chunk per block time, as an honest
 /// chain would.
-pub fn send_floor(configured: Option<Duration>, known: Option<Duration>, measured: Option<Duration>, dev: bool) -> Result<Duration> {
+pub fn send_floor(
+    configured: Option<Duration>,
+    known: Option<Duration>,
+    measured: Option<Duration>,
+    dev: bool,
+) -> Result<Duration> {
     if dev {
         return Ok(configured.or(known).or(measured).unwrap_or(Duration::ZERO));
     }
@@ -452,7 +560,9 @@ pub fn send_floor(configured: Option<Duration>, known: Option<Duration>, measure
 
 /// A chain's block time when zkminer knows it (Hemi mainnet and testnet), not from any RPC.
 fn known_block_time(chain_id: u64) -> Option<Duration> {
-    zkminer_config::DEPLOYED_CHAIN_IDS.contains(&chain_id).then_some(HEMI_BLOCK_TIME)
+    zkminer_config::DEPLOYED_CHAIN_IDS
+        .contains(&chain_id)
+        .then_some(HEMI_BLOCK_TIME)
 }
 
 /// Whether a replacement at `(tip, max_fee)` raises both fields of the pooled `(prev_tip,
@@ -468,10 +578,14 @@ fn raises_both(prev_tip: u128, prev_max_fee: u128, tip: u128, max_fee: u128) -> 
 /// Whether a refused send's error says the node already holds that very transaction (a send whose
 /// answer was lost, sent again): it is in the pool all the same.
 fn already_pooled(e: &anyhow::Error) -> bool {
-    e.chain().filter_map(|c| c.downcast_ref::<NodeError>()).any(|n| {
-        let m = n.message.to_ascii_lowercase();
-        m.contains("already known") || m.contains("known transaction") || m.contains("already imported")
-    })
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<NodeError>())
+        .any(|n| {
+            let m = n.message.to_ascii_lowercase();
+            m.contains("already known")
+                || m.contains("known transaction")
+                || m.contains("already imported")
+        })
 }
 
 /// One publication's state.
@@ -532,7 +646,9 @@ impl Publisher {
 
     /// What is left of the wall-clock floor since the last send.
     fn floor_left(&self) -> Duration {
-        self.last_send_at.map_or(Duration::ZERO, |t| self.send_floor.saturating_sub(t.elapsed()))
+        self.last_send_at.map_or(Duration::ZERO, |t| {
+            self.send_floor.saturating_sub(t.elapsed())
+        })
     }
 
     /// Waits until the gate opens on a block after the last send's, at least [`send_floor`] after
@@ -542,7 +658,10 @@ impl Publisher {
         loop {
             let (head, mut verdict) = self.gate(0).await?;
             if verdict.is_ok() && head.base_fee.saturating_add(self.tip) > self.fee_cap {
-                verdict = Err(format!("the base fee is {} wei, above this run's fee cap ({} wei)", head.base_fee, self.fee_cap));
+                verdict = Err(format!(
+                    "the base fee is {} wei, above this run's fee cap ({} wei)",
+                    head.base_fee, self.fee_cap
+                ));
             }
             let new_block = self.last_send_head.is_none_or(|n| head.number > n);
             match verdict {
@@ -579,9 +698,18 @@ impl Publisher {
         loop {
             if let Some(r) = v.receipt(d.tx_hash).await? {
                 let block: Option<B256> = r["blockHash"].as_str().and_then(|h| h.parse().ok());
-                let address: Option<Address> = r["contractAddress"].as_str().and_then(|a| a.parse().ok());
-                if qty(&r["status"]).unwrap_or(0) == 1 && block == Some(d.block_hash) && address == Some(d.address) {
-                    let code = v.code(d.address, json!({"blockHash": format!("{:#x}", d.block_hash)})).await?;
+                let address: Option<Address> =
+                    r["contractAddress"].as_str().and_then(|a| a.parse().ok());
+                if qty(&r["status"]).unwrap_or(0) == 1
+                    && block == Some(d.block_hash)
+                    && address == Some(d.address)
+                {
+                    let code = v
+                        .code(
+                            d.address,
+                            json!({"blockHash": format!("{:#x}", d.block_hash)}),
+                        )
+                        .await?;
                     if code == runtime {
                         return Ok(());
                     }
@@ -596,7 +724,10 @@ impl Publisher {
             if let Some(r) = self.chain.receipt(d.tx_hash).await? {
                 if qty(&r["status"]).unwrap_or(0) == 1 {
                     d.block_number = qty(&r["blockNumber"])? as u64;
-                    d.block_hash = r["blockHash"].as_str().context("a receipt without a block hash")?.parse()?;
+                    d.block_hash = r["blockHash"]
+                        .as_str()
+                        .context("a receipt without a block hash")?
+                        .parse()?;
                 }
             }
             if start.elapsed() >= timeout {
@@ -610,7 +741,11 @@ impl Publisher {
                 );
             }
             if said.elapsed() >= Duration::from_secs(30) {
-                self.say(format!("{label}: waiting for the second RPC ({}) to show {}", v.rpc.host(), d.tx_hash));
+                self.say(format!(
+                    "{label}: waiting for the second RPC ({}) to show {}",
+                    v.rpc.host(),
+                    d.tx_hash
+                ));
                 said = Instant::now();
             }
             tokio::time::sleep(POLL).await;
@@ -645,21 +780,38 @@ impl Publisher {
 
     fn sign(&self, tx: TxEip1559) -> Result<(B256, Vec<u8>)> {
         let mut tx = tx;
-        let sig = self.signer.sign_transaction_sync(&mut tx).context("signing")?;
+        let sig = self
+            .signer
+            .sign_transaction_sync(&mut tx)
+            .context("signing")?;
         let env = TxEnvelope::from(tx.into_signed(sig));
         Ok((*env.tx_hash(), env.encoded_2718()))
     }
 
     async fn send_raw(&self, raw: &[u8]) -> Result<B256, anyhow::Error> {
-        let v = self.chain.rpc.call("eth_sendRawTransaction", json!([hexs(raw)])).await?;
+        let v = self
+            .chain
+            .rpc
+            .call("eth_sendRawTransaction", json!([hexs(raw)]))
+            .await?;
         Ok(v.as_str().context("no tx hash")?.parse()?)
     }
 
     /// Records in `--progress`, before it is sent, a transaction at `nonce` for `target` (a chunk's
     /// range, or the manifest).
-    fn note_send(&mut self, target: &Option<std::ops::Range<usize>>, nonce: u64, hash: B256) -> Result<()> {
+    fn note_send(
+        &mut self,
+        target: &Option<std::ops::Range<usize>>,
+        nonce: u64,
+        hash: B256,
+    ) -> Result<()> {
         if let Some(p) = &mut self.progress {
-            p.note_send(target.clone(), nonce, self.signer.address().create(nonce), hash);
+            p.note_send(
+                target.clone(),
+                nonce,
+                self.signer.address().create(nonce),
+                hash,
+            );
             p.save()?;
         }
         Ok(())
@@ -667,7 +819,12 @@ impl Publisher {
 
     /// Deploys `runtime` verbatim (one chunk, `target` its range, or the manifest), sizing nothing:
     /// the caller sized it.
-    async fn deploy(&mut self, runtime: &[u8], label: &str, target: Option<std::ops::Range<usize>>) -> Result<Deployed> {
+    async fn deploy(
+        &mut self,
+        runtime: &[u8],
+        label: &str,
+        target: Option<std::ops::Range<usize>>,
+    ) -> Result<Deployed> {
         #[cfg(test)]
         if self.faults.stop_after.is_some_and(|n| self.mined >= n) {
             bail!("stopped by the test after {} deployment(s)", self.mined);
@@ -678,7 +835,11 @@ impl Publisher {
         loop {
             let head = self.wait_to_send().await?;
             self.check_no_foreign_pending().await?;
-            let estimate = self.chain.estimate_gas(self.signer.address(), &input).await.context("eth_estimateGas")?;
+            let estimate = self
+                .chain
+                .estimate_gas(self.signer.address(), &input)
+                .await
+                .context("eth_estimateGas")?;
             #[allow(unused_mut)]
             let mut gas = (estimate + estimate * GAS_MARGIN_PERCENT / 100 + 10_000).max(gas_floor);
             #[cfg(test)]
@@ -693,10 +854,19 @@ impl Publisher {
             let mut hashes = Vec::new();
             let mut replacements = 0u32;
             let mut attempts = 0u32;
-            let (hash, raw) = self.sign(plan::unsigned_creation(self.chain.chain_id, nonce, gas, max_fee, tip, input.clone()))?;
+            let (hash, raw) = self.sign(plan::unsigned_creation(
+                self.chain.chain_id,
+                nonce,
+                gas,
+                max_fee,
+                tip,
+                input.clone(),
+            ))?;
             self.note_send(&target, nonce, hash)?;
             self.last_send_at = Some(Instant::now());
-            self.send_raw(&raw).await.with_context(|| format!("sending {label}"))?;
+            self.send_raw(&raw)
+                .await
+                .with_context(|| format!("sending {label}"))?;
             hashes.push(hash);
             // What the pool holds at this nonce: sent again as it is if the pool drops it.
             let mut pooled_raw = raw;
@@ -705,7 +875,11 @@ impl Publisher {
             self.say(format!("{label}: sent {hash} at nonce {nonce} (gas {gas}, tip {tip} wei, max fee {max_fee} wei)"));
             #[cfg(test)]
             if std::mem::take(&mut self.faults.drop_first_send) {
-                let _ = self.chain.rpc.call("anvil_dropTransaction", json!([format!("{hash:#x}")])).await;
+                let _ = self
+                    .chain
+                    .rpc
+                    .call("anvil_dropTransaction", json!([format!("{hash:#x}")]))
+                    .await;
             }
             #[cfg(test)]
             if std::mem::take(&mut self.faults.stop_after_send) {
@@ -727,11 +901,15 @@ impl Publisher {
                     break f;
                 }
                 let (now, verdict) = self.gate(0).await?;
-                if now.number >= sent_at + STUCK_BLOCKS && verdict.is_ok() && self.floor_left().is_zero() {
+                if now.number >= sent_at + STUCK_BLOCKS
+                    && verdict.is_ok()
+                    && self.floor_left().is_zero()
+                {
                     // Never an open-ended fee escalation: past the caps or the count, only waiting
                     // is left.
                     let (next_tip, next_max) = plan::bump(tip, max_fee, now.base_fee, self.tip);
-                    let (next_tip, next_max) = (next_tip.min(self.tip_cap), next_max.min(self.fee_cap));
+                    let (next_tip, next_max) =
+                        (next_tip.min(self.tip_cap), next_max.min(self.fee_cap));
                     if self.chain.nonce(self.signer.address(), "latest").await? > nonce {
                         // The nonce is used: by one of ours, whose receipt the node shows shortly, or
                         // by a transaction this publisher never sent.
@@ -739,7 +917,9 @@ impl Publisher {
                         if used_without_receipt > 10 {
                             bail!("{label}: nonce {nonce} was used by a transaction this publisher did not send");
                         }
-                    } else if attempts >= MAX_REPLACEMENTS || !raises_both(tip, max_fee, next_tip, next_max) {
+                    } else if attempts >= MAX_REPLACEMENTS
+                        || !raises_both(tip, max_fee, next_tip, next_max)
+                    {
                         // Only waiting is left, while the pool holds the transaction. One it dropped
                         // (nothing pending at this nonce) is sent again as it was, a few times;
                         // refused, the publish stops rather than wait for what is not coming.
@@ -772,7 +952,11 @@ impl Publisher {
                             if self.faults.drop_resends > 0 {
                                 self.faults.drop_resends -= 1;
                                 for h in &hashes {
-                                    let _ = self.chain.rpc.call("anvil_dropTransaction", json!([format!("{h:#x}")])).await;
+                                    let _ = self
+                                        .chain
+                                        .rpc
+                                        .call("anvil_dropTransaction", json!([format!("{h:#x}")]))
+                                        .await;
                                 }
                             }
                         } else if capped_said.elapsed() >= Duration::from_secs(60) {
@@ -785,8 +969,14 @@ impl Publisher {
                         }
                         sent_at = now.number;
                     } else {
-                        let (h2, raw2) =
-                            self.sign(plan::unsigned_creation(self.chain.chain_id, nonce, gas, next_max, next_tip, input.clone()))?;
+                        let (h2, raw2) = self.sign(plan::unsigned_creation(
+                            self.chain.chain_id,
+                            nonce,
+                            gas,
+                            next_max,
+                            next_tip,
+                            input.clone(),
+                        ))?;
                         self.note_send(&target, nonce, h2)?;
                         self.last_send_at = Some(Instant::now());
                         attempts += 1;
@@ -822,10 +1012,22 @@ impl Publisher {
             self.nonce = nonce + 1;
             let status = qty(&r["status"]).unwrap_or(0);
             let block_number = qty(&r["blockNumber"])? as u64;
-            let block_hash: B256 = r["blockHash"].as_str().context("a receipt without a block hash")?.parse()?;
+            let block_hash: B256 = r["blockHash"]
+                .as_str()
+                .context("a receipt without a block hash")?
+                .parse()?;
             let gas_used = qty(&r["gasUsed"])?;
-            let price = r.get("effectiveGasPrice").map(qty).transpose()?.unwrap_or(0);
-            let l1 = r.get("l1Fee").filter(|v| !v.is_null()).map(qty).transpose()?.unwrap_or(0);
+            let price = r
+                .get("effectiveGasPrice")
+                .map(qty)
+                .transpose()?
+                .unwrap_or(0);
+            let l1 = r
+                .get("l1Fee")
+                .filter(|v| !v.is_null())
+                .map(qty)
+                .transpose()?
+                .unwrap_or(0);
             if status != 1 {
                 // An out-of-gas creation spends the nonce and leaves the address empty: redeploy.
                 redeploys += 1;
@@ -836,7 +1038,10 @@ impl Publisher {
                 self.say(format!("{label}: {tx_hash} failed in block {block_number} (status {status}); redeploying at a new nonce with gas ≥ {gas_floor}"));
                 continue;
             }
-            let address: Address = r["contractAddress"].as_str().context("a creation receipt without contractAddress")?.parse()?;
+            let address: Address = r["contractAddress"]
+                .as_str()
+                .context("a creation receipt without contractAddress")?
+                .parse()?;
             let mut d = Deployed {
                 address,
                 tx_hash,
@@ -886,7 +1091,10 @@ impl Publisher {
                     return Ok(());
                 }
             } else if said.elapsed() >= Duration::from_secs(30) {
-                self.say(format!("waiting for the safe head ({}) to reach block {last}", safe.number));
+                self.say(format!(
+                    "waiting for the safe head ({}) to reach block {last}",
+                    safe.number
+                ));
                 said = Instant::now();
             }
             tokio::time::sleep(POLL).await;
@@ -898,14 +1106,20 @@ impl Publisher {
 /// `parse_manifest` (its sha256 must be `sha256`), the chunks read in batches of at most 256, each
 /// checked with `chunk_body` and assembled by the `Assembler` (count, length, sha256). Returns the
 /// assembled bytes.
-async fn fetch_at_safe(chain: &Chain, manifest: Address, sha256: [u8; 32], max_bytes: u64) -> Result<Vec<u8>> {
+async fn fetch_at_safe(
+    chain: &Chain,
+    manifest: Address,
+    sha256: [u8; 32],
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
     let safe = chain.safe().await?;
     let at = json!({"blockHash": format!("{:#x}", safe.hash)});
     let code = chain.code(manifest, at.clone()).await?;
     if code.len() > MAX_CODE_BYTES {
         bail!("the manifest's code is longer than {MAX_CODE_BYTES} bytes");
     }
-    let m = parse_manifest(&code, manifest, max_bytes, Some(&sha256)).map_err(|e| anyhow::anyhow!("the manifest at the safe head: {e}"))?;
+    let m = parse_manifest(&code, manifest, max_bytes, Some(&sha256))
+        .map_err(|e| anyhow::anyhow!("the manifest at the safe head: {e}"))?;
     let mut asm = Assembler::new(&m, Vec::with_capacity(m.length as usize));
     // Batches of FETCH_BATCH, halved while the RPC refuses one (free plans allow a few requests a
     // batch, some none), down to single requests.
@@ -946,17 +1160,23 @@ async fn fetch_at_safe(chain: &Chain, manifest: Address, sha256: [u8; 32], max_b
                 bail!("chunk {a}: code longer than {MAX_CODE_BYTES} bytes");
             }
             let body = chunk_body(code).map_err(|e| anyhow::anyhow!("chunk {a}: {e}"))?;
-            asm.push(body).map_err(|e| anyhow::anyhow!("chunk {a}: {e}"))?;
+            asm.push(body)
+                .map_err(|e| anyhow::anyhow!("chunk {a}: {e}"))?;
         }
         next += batch.len();
     }
-    asm.finish().map_err(|e| anyhow::anyhow!("assembling the artifact: {e}"))
+    asm.finish()
+        .map_err(|e| anyhow::anyhow!("assembling the artifact: {e}"))
 }
 
 /// Whether a running miner holds `~/.zkminer/miner.lock` (never created here).
 fn miner_running() -> bool {
-    let Some(path) = dirs::home_dir().map(|h| h.join(".zkminer").join("miner.lock")) else { return false };
-    let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path) else { return false };
+    let Some(path) = dirs::home_dir().map(|h| h.join(".zkminer").join("miner.lock")) else {
+        return false;
+    };
+    let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path) else {
+        return false;
+    };
     matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
@@ -965,7 +1185,10 @@ fn miner_running() -> bool {
 /// to `--chain-id`), else public.
 fn policy_for(config: &ZkMinerConfig, chain_id: u64) -> Result<NetPolicy> {
     let mode = if config.net_mode() == NetMode::DevPrivate && config.chain.chain_id == chain_id {
-        eprintln!("{}: the RPC may be on loopback or the local network", zkminer_netguard::DEV_MODE_BANNER);
+        eprintln!(
+            "{}: the RPC may be on loopback or the local network",
+            zkminer_netguard::DEV_MODE_BANNER
+        );
         NetMode::DevPrivate
     } else {
         NetMode::Public
@@ -978,14 +1201,21 @@ fn policy_for(config: &ZkMinerConfig, chain_id: u64) -> Result<NetPolicy> {
 /// pending it did not send.
 async fn check_key(chain: &Chain, router: Address, from_block: u64, who: Address) -> Result<()> {
     let staking = {
-        let out = chain.eth_call(router, IPublishReads::stakingCall {}.abi_encode()).await.context("router.staking()")?;
+        let out = chain
+            .eth_call(router, IPublishReads::stakingCall {}.abi_encode())
+            .await
+            .context("router.staking()")?;
         IPublishReads::stakingCall::abi_decode_returns(&out).context("router.staking()")?
     };
     let out = chain
-        .eth_call(staking, IPublishReads::getProverStakeCall { prover: who }.abi_encode())
+        .eth_call(
+            staking,
+            IPublishReads::getProverStakeCall { prover: who }.abi_encode(),
+        )
         .await
         .context("staking.getProverStake")?;
-    let s = IPublishReads::getProverStakeCall::abi_decode_returns(&out).context("staking.getProverStake")?;
+    let s = IPublishReads::getProverStakeCall::abi_decode_returns(&out)
+        .context("staking.getProverStake")?;
     if s.totalStaked != 0 || s.lockedCollateral != 0 || s.unstakeAmount != 0 {
         bail!("{who} is staked as a prover: publish with a key of its own (a stuck chunk would stall its fulfils, §13.5)");
     }
@@ -1007,7 +1237,11 @@ async fn check_key(chain: &Chain, router: Address, from_block: u64, who: Address
             .await
             .context("the operator check's log scan")?;
         for l in logs.as_array().into_iter().flatten() {
-            if let Some(p) = l["topics"].get(1).and_then(Value::as_str).and_then(|t| t.parse::<B256>().ok()) {
+            if let Some(p) = l["topics"]
+                .get(1)
+                .and_then(Value::as_str)
+                .and_then(|t| t.parse::<B256>().ok())
+            {
                 provers.insert(Address::from_slice(&p.0[12..]));
             }
         }
@@ -1015,10 +1249,18 @@ async fn check_key(chain: &Chain, router: Address, from_block: u64, who: Address
     }
     for p in provers {
         let out = chain
-            .eth_call(router, IPublishReads::operatorAuthorizationsCall { prover: p, operator: who }.abi_encode())
+            .eth_call(
+                router,
+                IPublishReads::operatorAuthorizationsCall {
+                    prover: p,
+                    operator: who,
+                }
+                .abi_encode(),
+            )
             .await
             .context("router.operatorAuthorizations")?;
-        let a = IPublishReads::operatorAuthorizationsCall::abi_decode_returns(&out).context("router.operatorAuthorizations")?;
+        let a = IPublishReads::operatorAuthorizationsCall::abi_decode_returns(&out)
+            .context("router.operatorAuthorizations")?;
         if a.permissionBitmap == U256::ZERO {
             continue;
         }
@@ -1026,10 +1268,14 @@ async fn check_key(chain: &Chain, router: Address, from_block: u64, who: Address
         // moves the prover's on, and the old authorization never holds again (a new one is a new
         // `OperatorAuthorized`). A frozen operator is still refused: the prover may unfreeze it.
         let out = chain
-            .eth_call(router, IPublishReads::proverAuthNonceCall { prover: p }.abi_encode())
+            .eth_call(
+                router,
+                IPublishReads::proverAuthNonceCall { prover: p }.abi_encode(),
+            )
             .await
             .context("router.proverAuthNonce")?;
-        let current = IPublishReads::proverAuthNonceCall::abi_decode_returns(&out).context("router.proverAuthNonce")?;
+        let current = IPublishReads::proverAuthNonceCall::abi_decode_returns(&out)
+            .context("router.proverAuthNonce")?;
         if a.authorizationNonce == current {
             bail!("{who} is authorized as prover {p}'s operator: publish with a key of its own (§13.5)");
         }
@@ -1039,14 +1285,22 @@ async fn check_key(chain: &Chain, router: Address, from_block: u64, who: Address
 
 /// Splits `bytes[from..]` into chunks whose creation transactions each estimate at most 19,500 DA
 /// bytes (ranges into `bytes`). The caller checks the whole plan.
-async fn plan_chunks(chain: &Chain, bytes: &[u8], from: usize, first: usize) -> Result<(Vec<std::ops::Range<usize>>, bool)> {
+async fn plan_chunks(
+    chain: &Chain,
+    bytes: &[u8],
+    from: usize,
+    first: usize,
+) -> Result<(Vec<std::ops::Range<usize>>, bool)> {
     let mut out = Vec::new();
     let mut at = from;
     let mut oracle = true;
     while at < bytes.len() {
         let mut size = first.min(bytes.len() - at);
         for _ in 0..16 {
-            let tx = plan::conservative_creation(chain.chain_id, plan::chunk_creation(&bytes[at..at + size]));
+            let tx = plan::conservative_creation(
+                chain.chain_id,
+                plan::chunk_creation(&bytes[at..at + size]),
+            );
             let (est, by_oracle) = chain.da_bytes(&tx).await;
             oracle &= by_oracle;
             if est <= plan::MAX_CHUNK_DA_BYTES {
@@ -1065,13 +1319,20 @@ async fn plan_chunks(chain: &Chain, bytes: &[u8], from: usize, first: usize) -> 
 pub async fn publish(config_path: Option<&Path>, opts: PublishOptions) -> Result<()> {
     let config = ZkMinerConfig::load(config_path)?;
     config.validate_network()?;
-    publish_with(&config, opts, Faults::default()).await.map(|_| ())
+    publish_with(&config, opts, Faults::default())
+        .await
+        .map(|_| ())
 }
 
 /// [`publish`] with a configuration in hand (and, in tests, faults to inject).
-pub async fn publish_with(config: &ZkMinerConfig, mut opts: PublishOptions, faults: Faults) -> Result<Published> {
+pub async fn publish_with(
+    config: &ZkMinerConfig,
+    mut opts: PublishOptions,
+    faults: Faults,
+) -> Result<Published> {
     // 1. The input, before anything else.
-    let bytes = std::fs::read(&opts.file).with_context(|| format!("reading {}", opts.file.display()))?;
+    let bytes =
+        std::fs::read(&opts.file).with_context(|| format!("reading {}", opts.file.display()))?;
     plan::check_input(&bytes, opts.kind)?;
     let sha256 = zkminer_witness::manifest::sha256(&bytes);
     let mut warnings = Vec::new();
@@ -1104,20 +1365,36 @@ pub async fn publish_with(config: &ZkMinerConfig, mut opts: PublishOptions, faul
     let policy = policy_for(config, opts.chain_id)?;
     let dev = policy.mode() == NetMode::DevPrivate;
     let rpc = Rpc::new(&policy, &opts.rpc_url, opts.max_requests_per_sec)?;
-    let chain = Chain { rpc, chain_id: opts.chain_id };
+    let chain = Chain {
+        rpc,
+        chain_id: opts.chain_id,
+    };
     let reported = qty(&chain.rpc.call("eth_chainId", json!([])).await?)? as u64;
     if reported != opts.chain_id {
-        bail!("the RPC at {} serves chain {reported}, not --chain-id {}", chain.rpc.host(), opts.chain_id);
+        bail!(
+            "the RPC at {} serves chain {reported}, not --chain-id {}",
+            chain.rpc.host(),
+            opts.chain_id
+        );
     }
     let verify = match &opts.verify_rpc_url {
         Some(url) => {
-            let v = Chain { rpc: Rpc::new(&policy, url, opts.max_requests_per_sec)?, chain_id: opts.chain_id };
+            let v = Chain {
+                rpc: Rpc::new(&policy, url, opts.max_requests_per_sec)?,
+                chain_id: opts.chain_id,
+            };
             if v.rpc.host() == chain.rpc.host() {
-                warnings.push("--verify-rpc-url names the same host as --rpc-url: it checks little".into());
+                warnings.push(
+                    "--verify-rpc-url names the same host as --rpc-url: it checks little".into(),
+                );
             }
             let id = qty(&v.rpc.call("eth_chainId", json!([])).await?)? as u64;
             if id != opts.chain_id {
-                bail!("the second RPC at {} serves chain {id}, not --chain-id {}", v.rpc.host(), opts.chain_id);
+                bail!(
+                    "the second RPC at {} serves chain {id}, not --chain-id {}",
+                    v.rpc.host(),
+                    opts.chain_id
+                );
             }
             Some(v)
         }
@@ -1127,12 +1404,21 @@ pub async fn publish_with(config: &ZkMinerConfig, mut opts: PublishOptions, faul
     let router = match (opts.router, known) {
         (Some(r), _) => r,
         (None, Some(k)) => k.router,
-        (None, None) => bail!("no known HemiProve deployment on chain {}: name its router with --router", opts.chain_id),
+        (None, None) => bail!(
+            "no known HemiProve deployment on chain {}: name its router with --router",
+            opts.chain_id
+        ),
     };
     if chain.code(router, json!("latest")).await?.is_empty() {
-        bail!("no contract at the router {router} on chain {}", opts.chain_id);
+        bail!(
+            "no contract at the router {router} on chain {}",
+            opts.chain_id
+        );
     }
-    let from_block = opts.from_block.or(known.map(|k| k.scan_from_block)).unwrap_or(0);
+    let from_block = opts
+        .from_block
+        .or(known.map(|k| k.scan_from_block))
+        .unwrap_or(0);
     // The local clock's floor between sends, whatever the RPC reports.
     let head = chain.head().await?;
     let send_floor = send_floor(
@@ -1164,7 +1450,12 @@ pub async fn publish_with(config: &ZkMinerConfig, mut opts: PublishOptions, faul
     check_key(&chain, router, from_block, me).await?;
     // 4. What an earlier run left (`--progress`), the plan and the cost preview.
     let mut progress = match &opts.progress {
-        Some(path) => Some(Progress::open(path, opts.chain_id, B256::from(sha256), bytes.len())?),
+        Some(path) => Some(Progress::open(
+            path,
+            opts.chain_id,
+            B256::from(sha256),
+            bytes.len(),
+        )?),
         None => None,
     };
     let latest = chain.nonce(me, "latest").await?;
@@ -1172,8 +1463,10 @@ pub async fn publish_with(config: &ZkMinerConfig, mut opts: PublishOptions, faul
     if pending != latest {
         // The transaction an earlier run sent before it stopped, still in the pool: checked once it
         // settles, never sent around.
-        if let Some((nonce, hashes)) =
-            progress.as_ref().and_then(|p| p.pending_send()).filter(|(n, _)| (latest..pending).contains(n))
+        if let Some((nonce, hashes)) = progress
+            .as_ref()
+            .and_then(|p| p.pending_send())
+            .filter(|(n, _)| (latest..pending).contains(n))
         {
             let hashes: Vec<String> = hashes.iter().map(|h| format!("{h:#x}")).collect();
             bail!(
@@ -1191,7 +1484,9 @@ pub async fn publish_with(config: &ZkMinerConfig, mut opts: PublishOptions, faul
         Some(p) => p.reusable(&chain, &bytes).await?,
         None => (Vec::new(), None),
     };
-    let reused_to = deployed.last().map_or(0, |d: &(std::ops::Range<usize>, Deployed)| d.0.end);
+    let reused_to = deployed
+        .last()
+        .map_or(0, |d: &(std::ops::Range<usize>, Deployed)| d.0.end);
     if let Some(p) = &mut progress {
         // Only what was found on chain stays recorded (a transaction left pending included, when
         // it created what it was for): the rest is sent again.
@@ -1203,8 +1498,15 @@ pub async fn publish_with(config: &ZkMinerConfig, mut opts: PublishOptions, faul
             "reusing {} chunk(s) ({} bytes){} from {}",
             deployed.len(),
             reused_to,
-            if reused_manifest.is_some() { " and the manifest" } else { "" },
-            opts.progress.as_deref().map(|p| p.display().to_string()).unwrap_or_default()
+            if reused_manifest.is_some() {
+                " and the manifest"
+            } else {
+                ""
+            },
+            opts.progress
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
         );
         if opts.json {
             warnings.push(s);
@@ -1215,19 +1517,29 @@ pub async fn publish_with(config: &ZkMinerConfig, mut opts: PublishOptions, faul
     let (chunks, oracle) = plan_chunks(&chain, &bytes, reused_to, opts.kind_chunk_bytes()).await?;
     plan::check_plan(deployed.len() + chunks.len(), bytes.len())?;
     if !oracle {
-        warnings.push("no GasPriceOracle on this chain: chunks were sized against the RPC-free upper bound".into());
+        warnings.push(
+            "no GasPriceOracle on this chain: chunks were sized against the RPC-free upper bound"
+                .into(),
+        );
     }
     let tip = match opts.tip_wei {
         Some(t) => t,
         None => match chain.measured_tip_floor(&head).await? {
             Some(t) => t,
-            None => qty(&chain.rpc.call("eth_maxPriorityFeePerGas", json!([])).await?)?.max(1),
+            None => qty(&chain
+                .rpc
+                .call("eth_maxPriorityFeePerGas", json!([]))
+                .await?)?
+            .max(1),
         },
     };
     #[allow(unused_mut)]
     let mut tip_cap = tip.saturating_mul(TIP_CAP_MULTIPLE).max(MIN_TIP_CAP_WEI);
     #[allow(unused_mut)]
-    let mut fee_cap = head.base_fee.saturating_mul(BASE_FEE_CAP_MULTIPLE).saturating_add(tip_cap);
+    let mut fee_cap = head
+        .base_fee
+        .saturating_mul(BASE_FEE_CAP_MULTIPLE)
+        .saturating_add(tip_cap);
     let (_, max_fee) = plan::fees(head.base_fee, tip);
     #[cfg(test)]
     if faults.no_fee_room {
@@ -1235,7 +1547,11 @@ pub async fn publish_with(config: &ZkMinerConfig, mut opts: PublishOptions, faul
     }
     let largest = chunks.iter().map(|c| c.len()).max().unwrap_or(0);
     let gas_largest = match chunks.iter().find(|c| c.len() == largest) {
-        Some(c) => chain.estimate_gas(me, &plan::chunk_creation(&bytes[c.clone()])).await?,
+        Some(c) => {
+            chain
+                .estimate_gas(me, &plan::chunk_creation(&bytes[c.clone()]))
+                .await?
+        }
         None => 0,
     };
     let all_chunks = deployed.len() + chunks.len();
@@ -1253,11 +1569,14 @@ pub async fn publish_with(config: &ZkMinerConfig, mut opts: PublishOptions, faul
             )
             .await?
     };
-    let l2_gas = gas_largest.saturating_mul(chunks.len() as u64).saturating_add(manifest_gas);
+    let l2_gas = gas_largest
+        .saturating_mul(chunks.len() as u64)
+        .saturating_add(manifest_gas);
     let mut l1_total: Option<U256> = Some(U256::ZERO);
     let mut l1_largest = U256::ZERO;
     for c in &chunks {
-        let tx = plan::conservative_creation(opts.chain_id, plan::chunk_creation(&bytes[c.clone()]));
+        let tx =
+            plan::conservative_creation(opts.chain_id, plan::chunk_creation(&bytes[c.clone()]));
         match (chain.l1_fee(&tx).await, l1_total) {
             (Some(f), Some(t)) => {
                 l1_total = Some(t + f);
@@ -1287,7 +1606,10 @@ pub async fn publish_with(config: &ZkMinerConfig, mut opts: PublishOptions, faul
         eprintln!("{}", serde_json::to_string(&preview)?);
     } else {
         eprintln!("{preview}");
-        eprintln!("  pacing:     at least {} ms between sends (the local clock)", send_floor.as_millis());
+        eprintln!(
+            "  pacing:     at least {} ms between sends (the local clock)",
+            send_floor.as_millis()
+        );
     }
     if balance < in_flight {
         bail!("{me} holds {balance} wei; one chunk in flight needs {in_flight} wei");
@@ -1317,7 +1639,13 @@ pub async fn publish_with(config: &ZkMinerConfig, mut opts: PublishOptions, faul
     };
     for c in &chunks {
         let runtime = zkminer_witness::manifest::chunk_runtime_code(&bytes[c.clone()]);
-        let d = p.deploy(&runtime, &format!("chunk {}/{}", deployed.len() + 1, all_chunks), Some(c.clone())).await?;
+        let d = p
+            .deploy(
+                &runtime,
+                &format!("chunk {}/{}", deployed.len() + 1, all_chunks),
+                Some(c.clone()),
+            )
+            .await?;
         p.record(&d, Some(c.clone()))?;
         deployed.push((c.clone(), d));
     }
@@ -1343,12 +1671,18 @@ pub async fn publish_with(config: &ZkMinerConfig, mut opts: PublishOptions, faul
         bail!("the artifact read back at the safe head is not the file");
     }
     if let Some(v) = &p.verify {
-        let fetched = fetch_at_safe(v, manifest.address, sha256, u64::MAX).await.context("the read-back on the second RPC")?;
+        let fetched = fetch_at_safe(v, manifest.address, sha256, u64::MAX)
+            .await
+            .context("the read-back on the second RPC")?;
         if fetched != bytes {
             bail!("the artifact read back at the second RPC's safe head is not the file");
         }
     }
-    let locator = HemiCodeLocator { chain_id: opts.chain_id, manifest: manifest.address }.to_uri();
+    let locator = HemiCodeLocator {
+        chain_id: opts.chain_id,
+        manifest: manifest.address,
+    }
+    .to_uri();
     let total: U256 = deployed
         .iter()
         .chain(std::iter::once(&manifest))
@@ -1389,9 +1723,18 @@ fn print_published(p: &Published) {
     println!("length:    {}", p.length);
     println!("chunks:    {}", p.chunks.len());
     for c in &p.chunks {
-        println!("  {} ({} bytes, block {}{})", c.address, c.body_bytes, c.block_number, if c.reused { ", reused" } else { "" });
+        println!(
+            "  {} ({} bytes, block {}{})",
+            c.address,
+            c.body_bytes,
+            c.block_number,
+            if c.reused { ", reused" } else { "" }
+        );
     }
-    println!("manifest:  {} (block {})", p.manifest.address, p.manifest.block_number);
+    println!(
+        "manifest:  {} (block {})",
+        p.manifest.address, p.manifest.block_number
+    );
     println!("cost:      {} wei", p.total_cost_wei);
     if let Some(id) = p.builder_id {
         println!("builderId: {id}");
@@ -1439,20 +1782,47 @@ mod tests {
         assert_eq!(known_block_time(43111), hemi);
         assert_eq!(known_block_time(31337), None);
         // Public mode on Hemi: a lying RPC's 100 ms blocks change nothing; a slower chain slows it.
-        assert_eq!(send_floor(None, hemi, Some(ms(100)), false).unwrap(), ms(12_000));
+        assert_eq!(
+            send_floor(None, hemi, Some(ms(100)), false).unwrap(),
+            ms(12_000)
+        );
         assert_eq!(send_floor(None, hemi, None, false).unwrap(), ms(12_000));
-        assert_eq!(send_floor(None, hemi, Some(ms(20_000)), false).unwrap(), ms(20_000));
-        assert!(send_floor(Some(ms(2_000)), hemi, None, false).unwrap_err().to_string().contains("12000 ms"));
-        assert_eq!(send_floor(Some(ms(15_000)), hemi, None, false).unwrap(), ms(15_000));
+        assert_eq!(
+            send_floor(None, hemi, Some(ms(20_000)), false).unwrap(),
+            ms(20_000)
+        );
+        assert!(send_floor(Some(ms(2_000)), hemi, None, false)
+            .unwrap_err()
+            .to_string()
+            .contains("12000 ms"));
+        assert_eq!(
+            send_floor(Some(ms(15_000)), hemi, None, false).unwrap(),
+            ms(15_000)
+        );
         // Public mode elsewhere: never below a second.
-        assert_eq!(send_floor(None, None, Some(Duration::ZERO), false).unwrap(), ms(1_000));
+        assert_eq!(
+            send_floor(None, None, Some(Duration::ZERO), false).unwrap(),
+            ms(1_000)
+        );
         assert_eq!(send_floor(None, None, None, false).unwrap(), ms(1_000));
-        assert_eq!(send_floor(None, None, Some(ms(2_500)), false).unwrap(), ms(2_500));
+        assert_eq!(
+            send_floor(None, None, Some(ms(2_500)), false).unwrap(),
+            ms(2_500)
+        );
         assert!(send_floor(Some(Duration::ZERO), None, None, false).is_err());
         // Developer mode: what is configured, known or measured, zero included.
-        assert_eq!(send_floor(Some(Duration::ZERO), hemi, None, true).unwrap(), Duration::ZERO);
-        assert_eq!(send_floor(None, hemi, Some(ms(100)), true).unwrap(), ms(12_000));
-        assert_eq!(send_floor(None, None, Some(ms(100)), true).unwrap(), ms(100));
+        assert_eq!(
+            send_floor(Some(Duration::ZERO), hemi, None, true).unwrap(),
+            Duration::ZERO
+        );
+        assert_eq!(
+            send_floor(None, hemi, Some(ms(100)), true).unwrap(),
+            ms(12_000)
+        );
+        assert_eq!(
+            send_floor(None, None, Some(ms(100)), true).unwrap(),
+            ms(100)
+        );
         assert_eq!(send_floor(None, None, None, true).unwrap(), Duration::ZERO);
     }
 
@@ -1460,8 +1830,14 @@ mod tests {
     fn a_replacement_must_raise_both_fees_by_a_tenth() {
         assert!(raises_both(10, 2_010, 12, 2_262));
         assert!(!raises_both(10, 2_010, 10, 2_262), "the tip did not rise");
-        assert!(!raises_both(10, 2_010, 12, 2_100), "the max fee rose by less than a tenth");
-        assert!(!raises_both(100, 2_000, 1_000, 900), "max fee below the tip");
+        assert!(
+            !raises_both(10, 2_010, 12, 2_100),
+            "the max fee rose by less than a tenth"
+        );
+        assert!(
+            !raises_both(100, 2_000, 1_000, 900),
+            "max fee below the tip"
+        );
         // Capped: bump then clamp to the caps leaves nothing to send.
         let (t, m) = plan::bump(64, 200, 50, 1);
         assert!(!raises_both(64, 200, t.min(64), m.min(200)));
@@ -1470,11 +1846,21 @@ mod tests {
 
     #[test]
     fn a_pooled_duplicate_is_recognized_through_context() {
-        let e = anyhow::Error::new(NodeError { code: -32000, message: "already known".into() }).context("eth_sendRawTransaction");
+        let e = anyhow::Error::new(NodeError {
+            code: -32000,
+            message: "already known".into(),
+        })
+        .context("eth_sendRawTransaction");
         assert!(already_pooled(&e));
-        let e = anyhow::Error::new(NodeError { code: -32000, message: "replacement transaction underpriced".into() }).context("x");
+        let e = anyhow::Error::new(NodeError {
+            code: -32000,
+            message: "replacement transaction underpriced".into(),
+        })
+        .context("x");
         assert!(!already_pooled(&e));
-        assert!(!already_pooled(&anyhow::anyhow!("already known (but not from the node)")));
+        assert!(!already_pooled(&anyhow::anyhow!(
+            "already known (but not from the node)"
+        )));
     }
 
     #[test]
@@ -1482,13 +1868,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("url");
         std::fs::write(&f, "https://rpc.example.com/v1/s3cr3t\nignored\n").unwrap();
-        assert_eq!(rpc_url_from(Some("https://a".into()), Some(&f), None).unwrap().as_deref(), Some("https://a"));
-        assert_eq!(rpc_url_from(None, Some(&f), None).unwrap().as_deref(), Some("https://rpc.example.com/v1/s3cr3t"));
+        assert_eq!(
+            rpc_url_from(Some("https://a".into()), Some(&f), None)
+                .unwrap()
+                .as_deref(),
+            Some("https://a")
+        );
+        assert_eq!(
+            rpc_url_from(None, Some(&f), None).unwrap().as_deref(),
+            Some("https://rpc.example.com/v1/s3cr3t")
+        );
         std::fs::write(&f, "\n").unwrap();
         assert!(rpc_url_from(None, Some(&f), None).is_err());
         assert!(rpc_url_from(None, Some(&dir.path().join("missing")), None).is_err());
         // A variable no test sets.
-        assert_eq!(rpc_url_from(None, None, Some("ZKMINER_TEST_NO_SUCH_RPC_URL_VARIABLE")).unwrap(), None);
+        assert_eq!(
+            rpc_url_from(None, None, Some("ZKMINER_TEST_NO_SUCH_RPC_URL_VARIABLE")).unwrap(),
+            None
+        );
         assert_eq!(rpc_url_from(None, None, None).unwrap(), None);
     }
 

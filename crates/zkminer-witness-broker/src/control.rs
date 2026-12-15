@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
 use zkminer_witness::ipc::{
-    decode_control, encode_control, ControlErrorCode, ControlMessage, ControlRequest, ControlResponse, FrameError,
-    KIND_CONTROL, MAX_CONTROL_BYTES,
+    decode_control, encode_control, ControlErrorCode, ControlMessage, ControlRequest,
+    ControlResponse, FrameError, KIND_CONTROL, MAX_CONTROL_BYTES,
 };
 
 use crate::artifact::{ArtifactRequest, ChargeFn};
@@ -88,7 +88,9 @@ pub(crate) async fn run(b: Arc<Broker>, sock: Sock) -> anyhow::Result<()> {
         // SAFETY: the miner duplicated the handle into this process before sending its value
         // (`crate::fdpass`); nothing else here owns it.
         #[cfg(windows)]
-        let fd = frame.fd.map(|v| unsafe { OwnedFd::from_raw_handle(v as usize as RawHandle) });
+        let fd = frame
+            .fd
+            .map(|v| unsafe { OwnedFd::from_raw_handle(v as usize as RawHandle) });
         if frame.kind != KIND_CONTROL {
             let _ = tx.send((0, error(ControlErrorCode::Malformed), None)).await;
             continue;
@@ -123,20 +125,37 @@ async fn dispatch(
     let id = msg.id;
     let takes_fd = matches!(msg.body, ControlRequest::RegisterJob { .. });
     if fd.is_some() != takes_fd {
-        let _ = tx.send((id, error(ControlErrorCode::Malformed), None)).await;
+        let _ = tx
+            .send((id, error(ControlErrorCode::Malformed), None))
+            .await;
         return;
     }
     // Requests served in their own task hold their id until they are answered.
-    let long = matches!(msg.body, ControlRequest::EndJob { .. } | ControlRequest::FetchArtifact { .. } | ControlRequest::SelfTest);
-    let busy = !matches!(msg.body, ControlRequest::ChargeDecision { .. }) && lock(in_flight).contains(&id);
+    let long = matches!(
+        msg.body,
+        ControlRequest::EndJob { .. }
+            | ControlRequest::FetchArtifact { .. }
+            | ControlRequest::SelfTest
+    );
+    let busy =
+        !matches!(msg.body, ControlRequest::ChargeDecision { .. }) && lock(in_flight).contains(&id);
     if busy || (long && !lock(in_flight).insert(id)) {
-        tracing::warn!(id, "control request reuses the id of a request still being served");
+        tracing::warn!(
+            id,
+            "control request reuses the id of a request still being served"
+        );
         let _ = tx.send((0, error(ControlErrorCode::Malformed), None)).await;
         return;
     }
     let answering = || Answering(in_flight.clone(), id);
     match msg.body {
-        ControlRequest::RegisterJob { job_key, caller, sources, budget, held_lock } => {
+        ControlRequest::RegisterJob {
+            job_key,
+            caller,
+            sources,
+            budget,
+            held_lock,
+        } => {
             let fd = fd.expect("checked above");
             let r = crate::job::register(b, job_key, caller, &sources, budget, held_lock, fd);
             let _ = tx.send((id, r, None)).await;
@@ -149,9 +168,28 @@ async fn dispatch(
                 let _ = tx.send((id, r, None)).await;
             });
         }
-        ControlRequest::FetchArtifact { job_key, caller, source, builder_type, expected_sha256, max_bytes, held_lock } => {
-            let req = ArtifactRequest { source, builder_type, expected_sha256, max_bytes, held_lock };
-            let charge = charge_hook(id, tx.clone(), decisions.clone(), b.cfg.timeouts.charge_decision());
+        ControlRequest::FetchArtifact {
+            job_key,
+            caller,
+            source,
+            builder_type,
+            expected_sha256,
+            max_bytes,
+            held_lock,
+        } => {
+            let req = ArtifactRequest {
+                source,
+                builder_type,
+                expected_sha256,
+                max_bytes,
+                held_lock,
+            };
+            let charge = charge_hook(
+                id,
+                tx.clone(),
+                decisions.clone(),
+                b.cfg.timeouts.charge_decision(),
+            );
             let (b, tx, done) = (b.clone(), tx.clone(), answering());
             tokio::spawn(async move {
                 let job = hex::encode(&job_key[..6]);
@@ -159,18 +197,40 @@ async fn dispatch(
                     #[cfg(unix)]
                     Ok(a) => {
                         tracing::info!(job = %job, caller = %caller, len = a.len, cached = a.cached, "artifact served");
-                        (id, ControlResponse::Artifact { len: a.len, sha256: a.sha256, cached: a.cached }, Some(OwnedFd::from(a.file)))
+                        (
+                            id,
+                            ControlResponse::Artifact {
+                                len: a.len,
+                                sha256: a.sha256,
+                                cached: a.cached,
+                            },
+                            Some(OwnedFd::from(a.file)),
+                        )
                     }
                     // A new read-only handle to the artifact's section, given to the miner.
                     #[cfg(windows)]
                     Ok(a) => match a.file.share() {
                         Ok(h) => {
                             tracing::info!(job = %job, caller = %caller, len = a.len, cached = a.cached, "artifact served");
-                            (id, ControlResponse::Artifact { len: a.len, sha256: a.sha256, cached: a.cached }, Some(h))
+                            (
+                                id,
+                                ControlResponse::Artifact {
+                                    len: a.len,
+                                    sha256: a.sha256,
+                                    cached: a.cached,
+                                },
+                                Some(h),
+                            )
                         }
                         Err(e) => {
                             tracing::warn!(job = %job, caller = %caller, error = %e, "sharing the artifact section failed");
-                            (id, ControlResponse::ArtifactFailed { failure: zkminer_witness::ipc::ArtifactFailure::Endpoint }, None)
+                            (
+                                id,
+                                ControlResponse::ArtifactFailed {
+                                    failure: zkminer_witness::ipc::ArtifactFailure::Endpoint,
+                                },
+                                None,
+                            )
                         }
                     },
                     Err(failure) => {
@@ -192,8 +252,13 @@ async fn dispatch(
             }
         }
         ControlRequest::CheckProvisioned { sources } => {
-            let ok = sources.iter().map(|(class, config)| b.provision(*class, config).is_some()).collect();
-            let _ = tx.send((id, ControlResponse::Provisioned { ok }, None)).await;
+            let ok = sources
+                .iter()
+                .map(|(class, config)| b.provision(*class, config).is_some())
+                .collect();
+            let _ = tx
+                .send((id, ControlResponse::Provisioned { ok }, None))
+                .await;
         }
         ControlRequest::SelfTest => {
             let (b, tx, done) = (b.clone(), tx.clone(), answering());
@@ -203,7 +268,10 @@ async fn dispatch(
                 let _ = tx.send((id, r, None)).await;
             });
         }
-        ControlRequest::RefreshPrefixes { prefixes, own_addresses } => {
+        ControlRequest::RefreshPrefixes {
+            prefixes,
+            own_addresses,
+        } => {
             let r = refresh(b, &prefixes, own_addresses);
             let _ = tx.send((id, r, None)).await;
         }
@@ -214,7 +282,11 @@ async fn dispatch(
 /// union of the broker's own startup facts and this refresh (review r2 B2: a refresh never takes
 /// away what the broker's own `[egress]` options found). Every prefix must be valid; otherwise
 /// nothing changes.
-fn refresh(b: &Broker, prefixes: &[zkminer_witness::ipc::IpPrefix], own: Vec<std::net::IpAddr>) -> ControlResponse {
+fn refresh(
+    b: &Broker,
+    prefixes: &[zkminer_witness::ipc::IpPrefix],
+    own: Vec<std::net::IpAddr>,
+) -> ControlResponse {
     let mut parsed: Vec<Prefix> = Vec::with_capacity(prefixes.len());
     for p in prefixes {
         if !p.is_valid() {
@@ -244,20 +316,30 @@ fn refresh(b: &Broker, prefixes: &[zkminer_witness::ipc::IpPrefix], own: Vec<std
     // agree on), and the startup prefixes carry the broker's own. Deriving one around every own
     // address sent would let a single forged reflector answer refuse an operator's role entry.
     let count = u32::try_from(parsed.len()).unwrap_or(u32::MAX);
-    b.policy.write().unwrap_or_else(|p| p.into_inner()).facts = zkminer_netguard::HostFacts::new(parsed, own);
+    b.policy.write().unwrap_or_else(|p| p.into_inner()).facts =
+        zkminer_netguard::HostFacts::new(parsed, own);
     tracing::info!(count, "connected prefixes refreshed");
     ControlResponse::PrefixesRefreshed { count }
 }
 
 /// The charge hook of one `FetchArtifact`: sends `ArtifactCharge` (same id) and waits for the
 /// miner's `ChargeDecision` (refused on timeout or a closed channel).
-fn charge_hook(id: u64, tx: mpsc::Sender<Reply>, decisions: Decisions, wait: std::time::Duration) -> ChargeFn {
+fn charge_hook(
+    id: u64,
+    tx: mpsc::Sender<Reply>,
+    decisions: Decisions,
+    wait: std::time::Duration,
+) -> ChargeFn {
     Box::new(move |length, chunks| {
         let (tx, decisions) = (tx.clone(), decisions.clone());
         Box::pin(async move {
             let (dtx, mut drx) = mpsc::unbounded_channel();
             lock(&decisions).insert(id, dtx);
-            let proceed = if tx.send((id, ControlResponse::ArtifactCharge { length, chunks }, None)).await.is_ok() {
+            let proceed = if tx
+                .send((id, ControlResponse::ArtifactCharge { length, chunks }, None))
+                .await
+                .is_ok()
+            {
                 matches!(tokio::time::timeout(wait, drx.recv()).await, Ok(Some(true)))
             } else {
                 false

@@ -89,7 +89,9 @@ impl fmt::Display for HeaderError {
         match self {
             Self::Rlp(e) => write!(f, "header: {e}"),
             Self::UnknownLayout(n) => write!(f, "header: {n} fields is no known fork's layout"),
-            Self::InconsistentFields => f.write_str("header: optional fields are not one fork's suffix"),
+            Self::InconsistentFields => {
+                f.write_str("header: optional fields are not one fork's suffix")
+            }
             Self::HashMismatch => f.write_str("header: does not hash to the expected block hash"),
             Self::NotParent => f.write_str("header: not the parent of the header before it"),
         }
@@ -139,7 +141,8 @@ impl Header {
     pub fn decode(rlp_bytes: &[u8]) -> Result<Self, HeaderError> {
         let item = rlp::decode_exact(rlp_bytes)?;
         let fields = item.to_vec()?;
-        let variant = Variant::from_field_count(fields.len()).ok_or(HeaderError::UnknownLayout(fields.len()))?;
+        let variant = Variant::from_field_count(fields.len())
+            .ok_or(HeaderError::UnknownLayout(fields.len()))?;
         let f = &fields;
         let at_least = |v: Variant| variant >= v;
         Ok(Self {
@@ -158,30 +161,71 @@ impl Header {
             extra_data: f[12].bytes()?.to_vec(),
             mix_hash: f[13].fixed()?,
             nonce: f[14].fixed()?,
-            base_fee_per_gas: if at_least(Variant::London) { Some(f[15].u256()?) } else { None },
-            withdrawals_root: if at_least(Variant::Shanghai) { Some(f[16].fixed()?) } else { None },
-            blob_gas_used: if at_least(Variant::Cancun) { Some(f[17].u64()?) } else { None },
-            excess_blob_gas: if at_least(Variant::Cancun) { Some(f[18].u64()?) } else { None },
-            parent_beacon_block_root: if at_least(Variant::Cancun) { Some(f[19].fixed()?) } else { None },
-            requests_hash: if at_least(Variant::Prague) { Some(f[20].fixed()?) } else { None },
+            base_fee_per_gas: if at_least(Variant::London) {
+                Some(f[15].u256()?)
+            } else {
+                None
+            },
+            withdrawals_root: if at_least(Variant::Shanghai) {
+                Some(f[16].fixed()?)
+            } else {
+                None
+            },
+            blob_gas_used: if at_least(Variant::Cancun) {
+                Some(f[17].u64()?)
+            } else {
+                None
+            },
+            excess_blob_gas: if at_least(Variant::Cancun) {
+                Some(f[18].u64()?)
+            } else {
+                None
+            },
+            parent_beacon_block_root: if at_least(Variant::Cancun) {
+                Some(f[19].fixed()?)
+            } else {
+                None
+            },
+            requests_hash: if at_least(Variant::Prague) {
+                Some(f[20].fixed()?)
+            } else {
+                None
+            },
         })
     }
 
     /// The layout, from which optional fields are present; `None` when they are not one fork's
     /// suffix.
     pub fn variant(&self) -> Option<Variant> {
-        let cancun = [self.blob_gas_used.is_some(), self.excess_blob_gas.is_some(), self.parent_beacon_block_root.is_some()];
+        let cancun = [
+            self.blob_gas_used.is_some(),
+            self.excess_blob_gas.is_some(),
+            self.parent_beacon_block_root.is_some(),
+        ];
         let cancun = match cancun {
             [true, true, true] => true,
             [false, false, false] => false,
             _ => return None,
         };
-        let present = [self.base_fee_per_gas.is_some(), self.withdrawals_root.is_some(), cancun, self.requests_hash.is_some()];
+        let present = [
+            self.base_fee_per_gas.is_some(),
+            self.withdrawals_root.is_some(),
+            cancun,
+            self.requests_hash.is_some(),
+        ];
         let n = present.iter().take_while(|&&p| p).count();
         if present[n..].iter().any(|&p| p) {
             return None;
         }
-        Some([Variant::Legacy, Variant::London, Variant::Shanghai, Variant::Cancun, Variant::Prague][n])
+        Some(
+            [
+                Variant::Legacy,
+                Variant::London,
+                Variant::Shanghai,
+                Variant::Cancun,
+                Variant::Prague,
+            ][n],
+        )
     }
 
     /// The canonical RLP encoding, whose keccak is the block hash.
@@ -283,19 +327,31 @@ mod tests {
     #[test]
     fn every_variant_round_trips_and_matches_alloy() {
         use alloy_rlp::Decodable;
-        for v in [Variant::Legacy, Variant::London, Variant::Shanghai, Variant::Cancun, Variant::Prague] {
+        for v in [
+            Variant::Legacy,
+            Variant::London,
+            Variant::Shanghai,
+            Variant::Cancun,
+            Variant::Prague,
+        ] {
             let h = sample(v);
             assert_eq!(h.variant(), Some(v));
             let enc = h.encode().unwrap();
             assert_eq!(Header::decode(&enc).unwrap(), h);
-            assert_eq!(rlp::decode_exact(&enc).unwrap().to_vec().unwrap().len(), v.field_count());
+            assert_eq!(
+                rlp::decode_exact(&enc).unwrap().to_vec().unwrap().len(),
+                v.field_count()
+            );
             let theirs = alloy_consensus::Header::decode(&mut &enc[..]).unwrap();
             assert_eq!(theirs.hash_slow().0, keccak256(&enc), "{v:?}");
             assert_eq!(theirs.number, h.number);
             assert_eq!(decode_with_hash(&enc, &keccak256(&enc)).unwrap(), h);
             let mut wrong = keccak256(&enc);
             wrong[0] ^= 1;
-            assert_eq!(decode_with_hash(&enc, &wrong), Err(HeaderError::HashMismatch));
+            assert_eq!(
+                decode_with_hash(&enc, &wrong),
+                Err(HeaderError::HashMismatch)
+            );
         }
     }
 
@@ -311,10 +367,21 @@ mod tests {
         let enc = sample(Variant::Shanghai).encode().unwrap();
         let item = rlp::decode_exact(&enc).unwrap();
         for extra in [1usize, 5] {
-            let mut payload: Vec<u8> = item.to_vec().unwrap().iter().flat_map(|i| i.raw().to_vec()).collect();
+            let mut payload: Vec<u8> = item
+                .to_vec()
+                .unwrap()
+                .iter()
+                .flat_map(|i| i.raw().to_vec())
+                .collect();
             if extra == 5 {
                 let p = sample(Variant::Prague).encode().unwrap();
-                payload = rlp::decode_exact(&p).unwrap().to_vec().unwrap().iter().flat_map(|i| i.raw().to_vec()).collect();
+                payload = rlp::decode_exact(&p)
+                    .unwrap()
+                    .to_vec()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|i| i.raw().to_vec())
+                    .collect();
             }
             payload.push(0x80);
             let mut out = Vec::new();
@@ -340,6 +407,9 @@ mod tests {
         }
         let mut out = Vec::new();
         rlp::encode_list(&mut out, &payload);
-        assert_eq!(Header::decode(&out), Err(HeaderError::Rlp(RlpError::WrongLength)));
+        assert_eq!(
+            Header::decode(&out),
+            Err(HeaderError::Rlp(RlpError::WrongLength))
+        );
     }
 }

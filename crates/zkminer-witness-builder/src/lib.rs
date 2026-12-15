@@ -49,8 +49,13 @@ mod runner;
 #[cfg(windows)]
 pub mod winpipe;
 
-pub use cli::{main_with_fds, parse_args, split_handles, Args, OwnedIo, RunnerFds, HANDLES_FLAG, MAX_CONTEXT_BYTES};
+pub use cli::{
+    main_with_fds, parse_args, split_handles, Args, OwnedIo, RunnerFds, HANDLES_FLAG,
+    MAX_CONTEXT_BYTES,
+};
 pub use host::{FUEL_PER_BYTE, FUEL_PER_FETCH, FUEL_PER_HOST_CALL};
-pub use prepass::{prepass, prepass_with_caps, CompileCost, CostCaps, ModuleInfo, PrepassError, PROFILE_FEATURES};
+pub use prepass::{
+    prepass, prepass_with_caps, CompileCost, CostCaps, ModuleInfo, PrepassError, PROFILE_FEATURES,
+};
 pub use runner::{run, BrokerChannel, RunnerConfig, RunnerIo, DEADLINE_GRACE};
 pub use zkminer_witness::ipc::BuilderSummary;

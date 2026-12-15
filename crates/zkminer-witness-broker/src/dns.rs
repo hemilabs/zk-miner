@@ -115,7 +115,9 @@ pub fn encode_name(name: &str) -> Result<Vec<u8>, DnsError> {
     for label in name.split('.') {
         let ok = !label.is_empty()
             && label.len() <= 63
-            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
         if !ok {
             return Err(DnsError::BadName);
         }
@@ -213,7 +215,12 @@ struct Record {
 
 /// Validates `msg` as the answer to query `id` for `qname`/`qtype` and returns the addresses it
 /// gives for the name (empty for `NXDOMAIN` or no records).
-pub fn parse_answer(msg: &[u8], id: u16, qname: &[u8], qtype: QType) -> Result<Vec<IpAddr>, Rejected> {
+pub fn parse_answer(
+    msg: &[u8],
+    id: u16,
+    qname: &[u8],
+    qtype: QType,
+) -> Result<Vec<IpAddr>, Rejected> {
     let bad = |e| Err(Rejected::Bad(e));
     if msg.len() < 12 || u16_at(msg, 0) != Some(id) {
         return Err(Rejected::NotOurs);
@@ -224,8 +231,13 @@ pub fn parse_answer(msg: &[u8], id: u16, qname: &[u8], qtype: QType) -> Result<V
         return Err(Rejected::NotOurs);
     }
     // The question must echo ours exactly.
-    let Some((name, mut off)) = read_name(msg, 12) else { return Err(Rejected::NotOurs) };
-    if name != qname || u16_at(msg, off) != Some(qtype.code()) || u16_at(msg, off + 2) != Some(CLASS_IN) {
+    let Some((name, mut off)) = read_name(msg, 12) else {
+        return Err(Rejected::NotOurs);
+    };
+    if name != qname
+        || u16_at(msg, off) != Some(qtype.code())
+        || u16_at(msg, off + 2) != Some(CLASS_IN)
+    {
         return Err(Rejected::NotOurs);
     }
     off += 4;
@@ -243,8 +255,12 @@ pub fn parse_answer(msg: &[u8], id: u16, qname: &[u8], qtype: QType) -> Result<V
     let an = usize::from(u16_at(msg, 6).ok_or(Rejected::Bad(DnsError::Malformed))?);
     let mut records = Vec::with_capacity(an.min(64));
     for _ in 0..an {
-        let Some((owner, o)) = read_name(msg, off) else { return bad(DnsError::Malformed) };
-        let (Some(rtype), Some(class), Some(rdlen)) = (u16_at(msg, o), u16_at(msg, o + 2), u16_at(msg, o + 8)) else {
+        let Some((owner, o)) = read_name(msg, off) else {
+            return bad(DnsError::Malformed);
+        };
+        let (Some(rtype), Some(class), Some(rdlen)) =
+            (u16_at(msg, o), u16_at(msg, o + 2), u16_at(msg, o + 8))
+        else {
             return bad(DnsError::Malformed);
         };
         let start = o + 10;
@@ -252,7 +268,12 @@ pub fn parse_answer(msg: &[u8], id: u16, qname: &[u8], qtype: QType) -> Result<V
         if end > msg.len() {
             return bad(DnsError::Malformed);
         }
-        records.push(Record { owner, rtype, class, rdata: (start, end) });
+        records.push(Record {
+            owner,
+            rtype,
+            class,
+            rdata: (start, end),
+        });
         off = end;
     }
     // The names that stand for the query: it, and every CNAME target at most MAX_CNAME_HOPS
@@ -262,11 +283,16 @@ pub fn parse_answer(msg: &[u8], id: u16, qname: &[u8], qtype: QType) -> Result<V
     let mut frontier = 0..1;
     for _ in 0..MAX_CNAME_HOPS {
         let reached = names.len();
-        for r in records.iter().filter(|r| r.rtype == TYPE_CNAME && r.class == CLASS_IN) {
+        for r in records
+            .iter()
+            .filter(|r| r.rtype == TYPE_CNAME && r.class == CLASS_IN)
+        {
             if !names[frontier.clone()].contains(&r.owner) {
                 continue;
             }
-            let Some((target, end)) = read_name(msg, r.rdata.0) else { return bad(DnsError::Malformed) };
+            let Some((target, end)) = read_name(msg, r.rdata.0) else {
+                return bad(DnsError::Malformed);
+            };
             if end != r.rdata.1 {
                 return bad(DnsError::Malformed);
             }
@@ -280,11 +306,16 @@ pub fn parse_answer(msg: &[u8], id: u16, qname: &[u8], qtype: QType) -> Result<V
         frontier = reached..names.len();
     }
     let mut out = Vec::new();
-    for r in records.iter().filter(|r| r.rtype == qtype.code() && r.class == CLASS_IN && names.contains(&r.owner)) {
+    for r in records
+        .iter()
+        .filter(|r| r.rtype == qtype.code() && r.class == CLASS_IN && names.contains(&r.owner))
+    {
         let data = &msg[r.rdata.0..r.rdata.1];
         let ip = match (qtype, data.len()) {
             (QType::A, 4) => IpAddr::V4(Ipv4Addr::new(data[0], data[1], data[2], data[3])),
-            (QType::Aaaa, 16) => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(data).expect("16 bytes"))),
+            (QType::Aaaa, 16) => IpAddr::V6(Ipv6Addr::from(
+                <[u8; 16]>::try_from(data).expect("16 bytes"),
+            )),
             _ => return bad(DnsError::Malformed),
         };
         if !out.contains(&ip) {
@@ -316,7 +347,10 @@ fn judge(answer: &[u8], id: u16, qname: &[u8], qtype: QType) -> Result<Vec<IpAdd
 }
 
 fn timed_out(e: &io::Error) -> bool {
-    matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
 }
 
 /// Windows: `BCryptGenRandom`, with the same fallback.
@@ -325,7 +359,9 @@ fn random_id() -> u16 {
     match crate::winpipe::random_bytes::<2>() {
         Ok(b) => u16::from_ne_bytes(b),
         Err(_) => {
-            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
             t.subsec_nanos() as u16
         }
     }
@@ -339,7 +375,9 @@ fn random_id() -> u16 {
     if n != 2 {
         // Not reached on Linux ≥ 3.17; the time is a poor but harmless fallback (the id is one of
         // several defences: the connected socket and the exact question are the others).
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
         return t.subsec_nanos() as u16;
     }
     u16::from_ne_bytes(b)
@@ -373,7 +411,10 @@ impl Resolver {
     /// `A` and `AAAA` for `host` (concurrently).
     pub async fn resolve(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
         let qname = encode_name(host)?;
-        let (a, aaaa) = tokio::join!(self.query(&qname, QType::A), self.query(&qname, QType::Aaaa));
+        let (a, aaaa) = tokio::join!(
+            self.query(&qname, QType::A),
+            self.query(&qname, QType::Aaaa)
+        );
         combine(a, aaaa)
     }
 
@@ -392,7 +433,12 @@ impl Resolver {
 
     /// One query to one server over a fresh TCP connection (`socket` + `connect`; std makes no
     /// `bind`), within the timeout.
-    fn ask_blocking(&self, server: SocketAddr, qname: &[u8], qtype: QType) -> Result<Vec<IpAddr>, DnsError> {
+    fn ask_blocking(
+        &self,
+        server: SocketAddr,
+        qname: &[u8],
+        qtype: QType,
+    ) -> Result<Vec<IpAddr>, DnsError> {
         let deadline = Instant::now() + self.timeout;
         let left = || {
             let l = deadline.saturating_duration_since(Instant::now());
@@ -402,11 +448,18 @@ impl Resolver {
                 Ok(l)
             }
         };
-        let to_dns = |e: io::Error| if timed_out(&e) { DnsError::Timeout } else { e.into() };
+        let to_dns = |e: io::Error| {
+            if timed_out(&e) {
+                DnsError::Timeout
+            } else {
+                e.into()
+            }
+        };
         let mut sock = TcpStream::connect_timeout(&server, left()?).map_err(to_dns)?;
         let id = random_id();
         sock.set_write_timeout(Some(left()?))?;
-        sock.write_all(&framed(&build_query(id, qname, qtype))).map_err(to_dns)?;
+        sock.write_all(&framed(&build_query(id, qname, qtype)))
+            .map_err(to_dns)?;
         let mut len = [0u8; 2];
         sock.set_read_timeout(Some(left()?))?;
         sock.read_exact(&mut len).map_err(to_dns)?;
@@ -431,21 +484,32 @@ impl Resolver {
 
     /// One query to one server over a fresh TCP connection (tokio: `socket(SOCK_STREAM |
     /// SOCK_NONBLOCK | SOCK_CLOEXEC, 0)` + `connect`, no `bind`), within the timeout.
-    async fn ask(&self, server: SocketAddr, qname: &[u8], qtype: QType) -> Result<Vec<IpAddr>, DnsError> {
+    async fn ask(
+        &self,
+        server: SocketAddr,
+        qname: &[u8],
+        qtype: QType,
+    ) -> Result<Vec<IpAddr>, DnsError> {
         let id = random_id();
         let exchange = async {
             let mut sock = tokio::net::TcpStream::connect(server).await?;
-            sock.write_all(&framed(&build_query(id, qname, qtype))).await?;
+            sock.write_all(&framed(&build_query(id, qname, qtype)))
+                .await?;
             let len = sock.read_u16().await?;
             let mut answer = vec![0u8; usize::from(len)];
             sock.read_exact(&mut answer).await?;
             judge(&answer, id, qname, qtype)
         };
-        tokio::time::timeout(self.timeout, exchange).await.unwrap_or(Err(DnsError::Timeout))
+        tokio::time::timeout(self.timeout, exchange)
+            .await
+            .unwrap_or(Err(DnsError::Timeout))
     }
 }
 
-fn combine(a: Result<Vec<IpAddr>, DnsError>, aaaa: Result<Vec<IpAddr>, DnsError>) -> Result<Vec<IpAddr>, DnsError> {
+fn combine(
+    a: Result<Vec<IpAddr>, DnsError>,
+    aaaa: Result<Vec<IpAddr>, DnsError>,
+) -> Result<Vec<IpAddr>, DnsError> {
     match (a, aaaa) {
         (Err(e), Err(_)) => Err(e),
         (a, aaaa) => {
@@ -465,7 +529,9 @@ pub fn parse_server(s: &str) -> Result<SocketAddr, String> {
     if let Ok(sa) = s.parse::<SocketAddr>() {
         return Ok(sa);
     }
-    s.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, DNS_PORT)).map_err(|_| format!("{s:?} is not an address or address:port"))
+    s.parse::<IpAddr>()
+        .map(|ip| SocketAddr::new(ip, DNS_PORT))
+        .map_err(|_| format!("{s:?} is not an address or address:port"))
 }
 
 /// The `nameserver` lines of a `resolv.conf` (at most three, as glibc reads; scoped IPv6
@@ -488,13 +554,18 @@ pub fn parse_resolv_conf(text: &str) -> Vec<SocketAddr> {
 /// them). Empty if they cannot be read.
 #[cfg(windows)]
 pub fn system_servers() -> Vec<SocketAddr> {
-    zkminer_netguard::system_resolvers().into_iter().map(|ip| SocketAddr::new(ip, DNS_PORT)).collect()
+    zkminer_netguard::system_resolvers()
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, DNS_PORT))
+        .collect()
 }
 
 /// The system's servers (`/etc/resolv.conf`); read before the sandbox, which grants no files.
 #[cfg(unix)]
 pub fn system_servers() -> Vec<SocketAddr> {
-    std::fs::read_to_string("/etc/resolv.conf").map(|t| parse_resolv_conf(&t)).unwrap_or_default()
+    std::fs::read_to_string("/etc/resolv.conf")
+        .map(|t| parse_resolv_conf(&t))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -503,7 +574,14 @@ mod tests {
     use proptest::prelude::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    fn answer(id: u16, qname: &[u8], qtype: QType, rcode: u8, flags_extra: u16, records: &[Vec<u8>]) -> Vec<u8> {
+    fn answer(
+        id: u16,
+        qname: &[u8],
+        qtype: QType,
+        rcode: u8,
+        flags_extra: u16,
+        records: &[Vec<u8>],
+    ) -> Vec<u8> {
         let mut m = Vec::new();
         m.extend_from_slice(&id.to_be_bytes());
         m.extend_from_slice(&(0x8180u16 | flags_extra | u16::from(rcode)).to_be_bytes());
@@ -532,9 +610,20 @@ mod tests {
 
     #[test]
     fn names_are_checked_and_lowercased() {
-        assert_eq!(encode_name("RPC.Example.com.").unwrap(), b"\x03rpc\x07example\x03com\x00");
+        assert_eq!(
+            encode_name("RPC.Example.com.").unwrap(),
+            b"\x03rpc\x07example\x03com\x00"
+        );
         assert_eq!(encode_name("localhost").unwrap(), b"\x09localhost\x00");
-        for bad in ["", ".", "a..b", "a b.com", "ä.com", &"x".repeat(64), &format!("{}.com", "a.".repeat(130))] {
+        for bad in [
+            "",
+            ".",
+            "a..b",
+            "a b.com",
+            "ä.com",
+            &"x".repeat(64),
+            &format!("{}.com", "a.".repeat(130)),
+        ] {
             assert_eq!(encode_name(bad), Err(DnsError::BadName), "{bad}");
         }
         let q = build_query(0xbeef, &encode_name("a.io").unwrap(), QType::Aaaa);
@@ -549,34 +638,81 @@ mod tests {
     fn queries_carry_the_absolute_name_only() {
         let q = build_query(1, &encode_name("secrets.zzz").unwrap(), QType::A);
         assert_eq!(&q[12..q.len() - 15], b"\x07secrets\x03zzz\x00");
-        assert_eq!(encode_name("secrets.zzz.").unwrap(), encode_name("secrets.zzz").unwrap());
+        assert_eq!(
+            encode_name("secrets.zzz.").unwrap(),
+            encode_name("secrets.zzz").unwrap()
+        );
     }
 
     #[test]
     fn answers_are_validated() {
         let q = encode_name("rpc.example.com").unwrap();
-        let ok = answer(7, &q, QType::A, 0, 0, &[rr(1, &[8, 8, 8, 8]), rr(1, &[1, 1, 1, 1]), rr(1, &[8, 8, 8, 8])]);
-        assert_eq!(parse_answer(&ok, 7, &q, QType::A).unwrap(), vec![IpAddr::from([8, 8, 8, 8]), IpAddr::from([1, 1, 1, 1])]);
+        let ok = answer(
+            7,
+            &q,
+            QType::A,
+            0,
+            0,
+            &[
+                rr(1, &[8, 8, 8, 8]),
+                rr(1, &[1, 1, 1, 1]),
+                rr(1, &[8, 8, 8, 8]),
+            ],
+        );
+        assert_eq!(
+            parse_answer(&ok, 7, &q, QType::A).unwrap(),
+            vec![IpAddr::from([8, 8, 8, 8]), IpAddr::from([1, 1, 1, 1])]
+        );
         // Another id, question or type: not ours.
         assert_eq!(parse_answer(&ok, 8, &q, QType::A), Err(Rejected::NotOurs));
-        assert_eq!(parse_answer(&ok, 7, &encode_name("rpc.example.org").unwrap(), QType::A), Err(Rejected::NotOurs));
-        assert_eq!(parse_answer(&ok, 7, &q, QType::Aaaa), Err(Rejected::NotOurs));
+        assert_eq!(
+            parse_answer(&ok, 7, &encode_name("rpc.example.org").unwrap(), QType::A),
+            Err(Rejected::NotOurs)
+        );
+        assert_eq!(
+            parse_answer(&ok, 7, &q, QType::Aaaa),
+            Err(Rejected::NotOurs)
+        );
         let mut query = ok.clone();
         query[2] &= 0x7f; // QR clear: a query, not an answer
-        assert_eq!(parse_answer(&query, 7, &q, QType::A), Err(Rejected::NotOurs));
+        assert_eq!(
+            parse_answer(&query, 7, &q, QType::A),
+            Err(Rejected::NotOurs)
+        );
         // NXDOMAIN is empty; SERVFAIL and truncation are errors.
-        assert_eq!(parse_answer(&answer(7, &q, QType::A, 3, 0, &[]), 7, &q, QType::A).unwrap(), Vec::<IpAddr>::new());
-        assert_eq!(parse_answer(&answer(7, &q, QType::A, 2, 0, &[]), 7, &q, QType::A), Err(Rejected::Bad(DnsError::Rcode(2))));
-        assert_eq!(parse_answer(&answer(7, &q, QType::A, 0, 0x0200, &[]), 7, &q, QType::A), Err(Rejected::Bad(DnsError::Truncated)));
+        assert_eq!(
+            parse_answer(&answer(7, &q, QType::A, 3, 0, &[]), 7, &q, QType::A).unwrap(),
+            Vec::<IpAddr>::new()
+        );
+        assert_eq!(
+            parse_answer(&answer(7, &q, QType::A, 2, 0, &[]), 7, &q, QType::A),
+            Err(Rejected::Bad(DnsError::Rcode(2)))
+        );
+        assert_eq!(
+            parse_answer(&answer(7, &q, QType::A, 0, 0x0200, &[]), 7, &q, QType::A),
+            Err(Rejected::Bad(DnsError::Truncated))
+        );
         // A record of the wrong size, or cut short.
-        assert!(parse_answer(&answer(7, &q, QType::A, 0, 0, &[rr(1, &[1, 2, 3])]), 7, &q, QType::A).is_err());
+        assert!(parse_answer(
+            &answer(7, &q, QType::A, 0, 0, &[rr(1, &[1, 2, 3])]),
+            7,
+            &q,
+            QType::A
+        )
+        .is_err());
         let mut cut = ok.clone();
         cut.truncate(cut.len() - 2);
-        assert_eq!(parse_answer(&cut, 7, &q, QType::A), Err(Rejected::Bad(DnsError::Malformed)));
+        assert_eq!(
+            parse_answer(&cut, 7, &q, QType::A),
+            Err(Rejected::Bad(DnsError::Malformed))
+        );
         // Records for another owner are ignored.
         let mut other = b"\x05other\x00".to_vec();
         other.extend_from_slice(&rr(1, &[9, 9, 9, 9])[2..]);
-        assert_eq!(parse_answer(&answer(7, &q, QType::A, 0, 0, &[other]), 7, &q, QType::A).unwrap(), Vec::<IpAddr>::new());
+        assert_eq!(
+            parse_answer(&answer(7, &q, QType::A, 0, 0, &[other]), 7, &q, QType::A).unwrap(),
+            Vec::<IpAddr>::new()
+        );
     }
 
     #[test]
@@ -593,8 +729,18 @@ mod tests {
         let mut stray = encode_name("stray.net").unwrap();
         stray.extend_from_slice(&edge[target.len()..edge.len() - 4]);
         stray.extend_from_slice(&[9, 9, 9, 9]);
-        let m = answer(1, &q, QType::A, 0, 0, &[rr(TYPE_CNAME, &target), edge, stray]);
-        assert_eq!(parse_answer(&m, 1, &q, QType::A).unwrap(), vec![IpAddr::from([8, 8, 4, 4])]);
+        let m = answer(
+            1,
+            &q,
+            QType::A,
+            0,
+            0,
+            &[rr(TYPE_CNAME, &target), edge, stray],
+        );
+        assert_eq!(
+            parse_answer(&m, 1, &q, QType::A).unwrap(),
+            vec![IpAddr::from([8, 8, 4, 4])]
+        );
     }
 
     /// A record owned by `owner` (written out, no compression).
@@ -610,9 +756,16 @@ mod tests {
     fn cname_chains_are_limited_in_hops() {
         let q = encode_name("rpc.example.com").unwrap();
         let chain = |hops: usize, reversed: bool| {
-            let name = |i: usize| if i == 0 { "rpc.example.com".to_string() } else { format!("c{i}.cdn.net") };
-            let mut records: Vec<Vec<u8>> =
-                (0..hops).map(|i| owned(&name(i), TYPE_CNAME, &encode_name(&name(i + 1)).unwrap())).collect();
+            let name = |i: usize| {
+                if i == 0 {
+                    "rpc.example.com".to_string()
+                } else {
+                    format!("c{i}.cdn.net")
+                }
+            };
+            let mut records: Vec<Vec<u8>> = (0..hops)
+                .map(|i| owned(&name(i), TYPE_CNAME, &encode_name(&name(i + 1)).unwrap()))
+                .collect();
             if reversed {
                 records.reverse();
             }
@@ -621,10 +774,18 @@ mod tests {
         };
         for reversed in [false, true] {
             for hops in 1..=MAX_CNAME_HOPS {
-                assert_eq!(chain(hops, reversed), vec![IpAddr::from([8, 8, 4, 4])], "{hops} hops, reversed {reversed}");
+                assert_eq!(
+                    chain(hops, reversed),
+                    vec![IpAddr::from([8, 8, 4, 4])],
+                    "{hops} hops, reversed {reversed}"
+                );
             }
             for hops in [MAX_CNAME_HOPS + 1, MAX_CNAME_HOPS + 2, 20] {
-                assert_eq!(chain(hops, reversed), Vec::<IpAddr>::new(), "{hops} hops, reversed {reversed}");
+                assert_eq!(
+                    chain(hops, reversed),
+                    Vec::<IpAddr>::new(),
+                    "{hops} hops, reversed {reversed}"
+                );
             }
         }
     }
@@ -638,20 +799,39 @@ mod tests {
         let at = self_ptr.len() as u16;
         self_ptr.extend_from_slice(&(0xc000 | at).to_be_bytes());
         self_ptr.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
-        assert_eq!(parse_answer(&self_ptr, 1, &q, QType::A), Err(Rejected::Bad(DnsError::Malformed)));
+        assert_eq!(
+            parse_answer(&self_ptr, 1, &q, QType::A),
+            Err(Rejected::Bad(DnsError::Malformed))
+        );
     }
 
     #[test]
     fn server_strings_and_resolv_conf() {
-        assert_eq!(parse_server("9.9.9.9").unwrap(), "9.9.9.9:53".parse().unwrap());
-        assert_eq!(parse_server("127.0.0.1:5353").unwrap(), "127.0.0.1:5353".parse().unwrap());
-        assert_eq!(parse_server("2620:fe::fe").unwrap(), "[2620:fe::fe]:53".parse().unwrap());
-        assert_eq!(parse_server("[2620:fe::fe]:54").unwrap(), "[2620:fe::fe]:54".parse().unwrap());
+        assert_eq!(
+            parse_server("9.9.9.9").unwrap(),
+            "9.9.9.9:53".parse().unwrap()
+        );
+        assert_eq!(
+            parse_server("127.0.0.1:5353").unwrap(),
+            "127.0.0.1:5353".parse().unwrap()
+        );
+        assert_eq!(
+            parse_server("2620:fe::fe").unwrap(),
+            "[2620:fe::fe]:53".parse().unwrap()
+        );
+        assert_eq!(
+            parse_server("[2620:fe::fe]:54").unwrap(),
+            "[2620:fe::fe]:54".parse().unwrap()
+        );
         assert!(parse_server("dns.example").is_err());
         let conf = "# c\nnameserver 127.0.0.53\nsearch .\nnameserver fe80::1%eth0\n nameserver ::1\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n";
         assert_eq!(
             parse_resolv_conf(conf),
-            vec!["127.0.0.53:53".parse().unwrap(), "[::1]:53".parse().unwrap(), "1.1.1.1:53".parse().unwrap()]
+            vec![
+                "127.0.0.53:53".parse().unwrap(),
+                "[::1]:53".parse().unwrap(),
+                "1.1.1.1:53".parse().unwrap()
+            ]
         );
     }
 
@@ -671,13 +851,17 @@ mod tests {
 
     /// A TCP server that answers every query on a connection with `respond(query)` (framed), or
     /// stays silent when it returns `None`.
-    async fn tcp_server(respond: impl Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    async fn tcp_server(
+        respond: impl Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let respond = std::sync::Arc::new(respond);
         let task = tokio::spawn(async move {
             loop {
-                let Ok((mut s, _)) = l.accept().await else { return };
+                let Ok((mut s, _)) = l.accept().await else {
+                    return;
+                };
                 let respond = respond.clone();
                 tokio::spawn(async move {
                     let Ok(len) = s.read_u16().await else { return };
@@ -701,20 +885,31 @@ mod tests {
     fn reply(query: &[u8], id_delta: u16, records: &[Vec<u8>]) -> Vec<u8> {
         let id = u16::from_be_bytes([query[0], query[1]]).wrapping_add(id_delta);
         let qname = read_name(query, 12).unwrap().0;
-        let qtype = if u16_at(query, 12 + qname.len()) == Some(28) { QType::Aaaa } else { QType::A };
+        let qtype = if u16_at(query, 12 + qname.len()) == Some(28) {
+            QType::Aaaa
+        } else {
+            QType::A
+        };
         answer(id, &qname, qtype, 0, 0, records)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn resolves_over_tcp_blocking_and_async() {
-        let dns = crate::testkit::TestDns::start(&[("rpc.test", &["192.0.2.7", "2001:db8::7"])]).await;
+        let dns =
+            crate::testkit::TestDns::start(&[("rpc.test", &["192.0.2.7", "2001:db8::7"])]).await;
         let r = Resolver::new(vec![dns.addr], QUERY_TIMEOUT);
         let want: Vec<IpAddr> = vec!["192.0.2.7".parse().unwrap(), "2001:db8::7".parse().unwrap()];
         assert_eq!(r.resolve("RPC.test.").await.unwrap(), want);
         let rb = r.clone();
-        let got = tokio::task::spawn_blocking(move || rb.resolve_blocking("rpc.test")).await.unwrap();
+        let got = tokio::task::spawn_blocking(move || rb.resolve_blocking("rpc.test"))
+            .await
+            .unwrap();
         assert_eq!(got.unwrap(), want);
-        assert_eq!(r.resolve("other.test").await.unwrap(), Vec::<IpAddr>::new(), "NXDOMAIN");
+        assert_eq!(
+            r.resolve("other.test").await.unwrap(),
+            Vec::<IpAddr>::new(),
+            "NXDOMAIN"
+        );
         assert_eq!(dns.queries(), 6);
     }
 
@@ -743,22 +938,43 @@ mod tests {
         };
         let q = encode_name("x.test").unwrap();
         let fast = Duration::from_millis(300);
-        assert_eq!(Resolver::new(vec![wrong_id], fast).query(&q, QType::A).await, Err(DnsError::NotOurs));
-        assert_eq!(Resolver::new(vec![silent], fast).query(&q, QType::A).await, Err(DnsError::Timeout));
+        assert_eq!(
+            Resolver::new(vec![wrong_id], fast)
+                .query(&q, QType::A)
+                .await,
+            Err(DnsError::NotOurs)
+        );
+        assert_eq!(
+            Resolver::new(vec![silent], fast).query(&q, QType::A).await,
+            Err(DnsError::Timeout)
+        );
         #[cfg(unix)]
-        assert!(matches!(Resolver::new(vec![closed], fast).query(&q, QType::A).await, Err(DnsError::Io(_))));
+        assert!(matches!(
+            Resolver::new(vec![closed], fast).query(&q, QType::A).await,
+            Err(DnsError::Io(_))
+        ));
         // Windows retries a refused SYN for about two seconds before it reports the refusal.
         #[cfg(windows)]
-        assert!(matches!(Resolver::new(vec![closed], fast).query(&q, QType::A).await, Err(DnsError::Io(_) | DnsError::Timeout)));
+        assert!(matches!(
+            Resolver::new(vec![closed], fast).query(&q, QType::A).await,
+            Err(DnsError::Io(_) | DnsError::Timeout)
+        ));
         let r = Resolver::new(vec![closed, wrong_id, silent, good], fast);
-        assert_eq!(r.query(&q, QType::A).await.unwrap(), vec![IpAddr::from([9, 9, 9, 9])]);
+        assert_eq!(
+            r.query(&q, QType::A).await.unwrap(),
+            vec![IpAddr::from([9, 9, 9, 9])]
+        );
         let rb = Resolver::new(vec![wrong_id, good], fast);
         let qb = q.clone();
-        let got = tokio::task::spawn_blocking(move || rb.query_blocking(&qb, QType::A)).await.unwrap();
+        let got = tokio::task::spawn_blocking(move || rb.query_blocking(&qb, QType::A))
+            .await
+            .unwrap();
         assert_eq!(got.unwrap(), vec![IpAddr::from([9, 9, 9, 9])]);
         let rs = Resolver::new(vec![silent], fast);
         let t0 = Instant::now();
-        let got = tokio::task::spawn_blocking(move || rs.query_blocking(&q, QType::A)).await.unwrap();
+        let got = tokio::task::spawn_blocking(move || rs.query_blocking(&q, QType::A))
+            .await
+            .unwrap();
         assert_eq!(got, Err(DnsError::Timeout));
         assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
     }

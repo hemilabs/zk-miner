@@ -7,12 +7,9 @@ use std::io::{self, BufReader, BufWriter};
 use std::time::Instant;
 
 mod confinement;
+mod grind;
 mod groth16_component;
 mod groth16_wrap;
-mod grind;
-mod pq;
-mod segments;
-mod witness;
 #[cfg(feature = "metal")]
 mod metal_host;
 /// The Metal sizing table and the macOS footprint ceiling, shared with the host (single source of
@@ -24,9 +21,14 @@ mod metal_host;
 mod metal_sizing;
 #[cfg(feature = "metal")]
 mod metal_start;
+mod pq;
+mod segments;
+mod witness;
 // `mac_footprint`: inline at the end of this file.
 #[cfg(all(feature = "metal", not(target_os = "macos")))]
-compile_error!("feature `metal` builds the Apple Silicon worker: build it on macOS (aarch64-apple-darwin)");
+compile_error!(
+    "feature `metal` builds the Apple Silicon worker: build it on macOS (aarch64-apple-darwin)"
+);
 
 use anyhow::{Context, Result};
 use risc0_zkvm::Prover as _;
@@ -129,8 +131,10 @@ fn main() {
     // The sandboxed execute of a witness job also re-locks its threads every second, for the
     // loader's own workers, which never run the hook (`threads::keep_threads_locked`).
     #[cfg(windows)]
-    let witness_execute =
-        std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(zkminer_prover_protocol::WITNESS_EXECUTE_ARG));
+    let witness_execute = std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(
+            zkminer_prover_protocol::WITNESS_EXECUTE_ARG,
+        ));
     #[cfg(windows)]
     if let Err(e) = if witness_execute {
         zkminer_prover_protocol::threads::keep_threads_locked(std::time::Duration::from_secs(1))
@@ -846,7 +850,8 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                             journal_len,
                             // The host checks the job's journal binding against these bytes. One no
                             // fulfil could carry is reported by its length alone.
-                            journal: (journal.len() <= EXECUTE_JOURNAL_MAX_BYTES).then_some(journal),
+                            journal: (journal.len() <= EXECUTE_JOURNAL_MAX_BYTES)
+                                .then_some(journal),
                             // risc0 is bounded by its own in-process RSS self-guard + the ledger charge
                             // (finding H4), not by the SP1-only prove-stacking claim gate (H1), so it
                             // reports no peak: 0 = "unknown", which leaves `sp1_execute_provable_beside_
@@ -1020,16 +1025,16 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 let resp = match forced_failure("warmup").map_or_else(
                     || {
                         warm_up(&mut |status, done_bytes, total_bytes| {
-                    // A closed pipe is reported by the final answer's write below.
-                    let _ = write_message(
-                        &mut stdout,
-                        &WorkerResponse::SetupProgress {
-                            request_id,
-                            status: status.to_string(),
-                            done_bytes,
-                            total_bytes,
-                        },
-                    );
+                            // A closed pipe is reported by the final answer's write below.
+                            let _ = write_message(
+                                &mut stdout,
+                                &WorkerResponse::SetupProgress {
+                                    request_id,
+                                    status: status.to_string(),
+                                    done_bytes,
+                                    total_bytes,
+                                },
+                            );
                         })
                     },
                     |forced| Err(anyhow::anyhow!(forced)),
@@ -1915,11 +1920,10 @@ mod sys_rand_draws {
             }
             let mut m = Message(None);
             event.record(&mut m);
-            if let Some(words) = m
-                .0
-                .as_deref()
-                .and_then(|t| t.strip_prefix(PREFIX))
-                .and_then(|w| w.trim().parse::<u64>().ok())
+            if let Some(words) =
+                m.0.as_deref()
+                    .and_then(|t| t.strip_prefix(PREFIX))
+                    .and_then(|w| w.trim().parse::<u64>().ok())
             {
                 note(words);
             }
@@ -3663,7 +3667,9 @@ mod sys_rand_tests {
     #[test]
     fn the_seed_rule_known_answer() {
         assert_eq!(
-            sys_rand_seed(&[7u8; 32], b"input").map(|b| format!("{b:02x}")).concat(),
+            sys_rand_seed(&[7u8; 32], b"input")
+                .map(|b| format!("{b:02x}"))
+                .concat(),
             "ba157a4c0fd9382ff3e51b1f758c75061651e6374ca1dfd38a5d648a4a37bce8"
         );
     }
@@ -3714,19 +3720,40 @@ mod sys_rand_draw_tests {
 
     #[test]
     fn a_keccak_charge_the_guest_never_assumes_is_no_evidence() {
-        assert_eq!(reads_given_keccak(Some(0), 1 << 20, 0), None, "charged, assumed by nothing");
-        assert_eq!(reads_given_keccak(Some(0), 1 << 20, 1), Some(0), "assumed: bound in the receipt");
-        assert_eq!(reads_given_keccak(Some(0), 0, 0), Some(0), "no keccak at all");
+        assert_eq!(
+            reads_given_keccak(Some(0), 1 << 20, 0),
+            None,
+            "charged, assumed by nothing"
+        );
+        assert_eq!(
+            reads_given_keccak(Some(0), 1 << 20, 1),
+            Some(0),
+            "assumed: bound in the receipt"
+        );
+        assert_eq!(
+            reads_given_keccak(Some(0), 0, 0),
+            Some(0),
+            "no keccak at all"
+        );
         assert_eq!(reads_given_keccak(Some(3), 1 << 20, 1), Some(3));
     }
 
     #[test]
     fn only_draws_past_the_runtimes_own_count() {
-        let reads = |calls, first_words| sys_rand_draws::host_entropy_reads(Draws { calls, first_words });
+        let reads =
+            |calls, first_words| sys_rand_draws::host_entropy_reads(Draws { calls, first_words });
         assert_eq!(reads(0, None), None, "no draw at all is unknown, never 0");
-        assert_eq!(reads(1, Some(4)), Some(0), "the runtime's own memory-image draw");
+        assert_eq!(
+            reads(1, Some(4)),
+            Some(0),
+            "the runtime's own memory-image draw"
+        );
         assert_eq!(reads(2, Some(4)), Some(1));
-        assert_eq!(reads(1, Some(2)), Some(1), "a first draw of another size is the guest's");
+        assert_eq!(
+            reads(1, Some(2)),
+            Some(1),
+            "a first draw of another size is the guest's"
+        );
         assert_eq!(reads(3, Some(8)), Some(3));
     }
 
@@ -3744,7 +3771,13 @@ mod sys_rand_draw_tests {
             tracing::debug!(target: "risc0_zkvm::host::server::exec::syscall::read", "SYS_RANDOM: {}", 9);
             tracing::debug!(target: "risc0_zkvm::host::server::exec::syscall::random", "SYS_READ: {}", 9);
             let d = sys_rand_draws::take();
-            assert_eq!(d, Draws { calls: 2, first_words: Some(4) });
+            assert_eq!(
+                d,
+                Draws {
+                    calls: 2,
+                    first_words: Some(4)
+                }
+            );
             assert_eq!(sys_rand_draws::host_entropy_reads(d), Some(1));
             assert_eq!(sys_rand_draws::take(), Draws::default(), "taken");
         });
@@ -4237,7 +4270,11 @@ mod sdk_version_tests {
     #[test]
     fn the_handshake_sdk_version_is_the_hosts_risc0() {
         let sdk = format!("risc0-zkvm {}", risc0_zkvm::VERSION);
-        assert_eq!(zkminer_prover_protocol::risc0_sdk_mismatch(&sdk), None, "{sdk}");
+        assert_eq!(
+            zkminer_prover_protocol::risc0_sdk_mismatch(&sdk),
+            None,
+            "{sdk}"
+        );
     }
 }
 

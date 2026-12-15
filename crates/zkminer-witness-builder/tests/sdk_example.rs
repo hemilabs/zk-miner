@@ -12,13 +12,15 @@ use wasmparser::{Parser, Payload, TypeRef};
 use zkminer_witness::abi;
 use zkminer_witness::context::{build_context, encode_context, DescriptorFields};
 use zkminer_witness::envelope::{
-    encode_evm_rpc_config, BuilderContextV1, Capability, Limits, CLASS_BLOB_V1, CLASS_EVM_RPC_V1, METHOD_SET_STATE_READ,
+    encode_evm_rpc_config, BuilderContextV1, Capability, Limits, CLASS_BLOB_V1, CLASS_EVM_RPC_V1,
+    METHOD_SET_STATE_READ,
 };
 use zkminer_witness::ipc::{exit, FetchStatus};
 use zkminer_witness::WitnessJobV1;
 use zkminer_witness_builder::{prepass, PROFILE_FEATURES};
 
-const REQUEST: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["finalized",false]}"#;
+const REQUEST: &[u8] =
+    br#"{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["finalized",false]}"#;
 const HASH: &str = "0x9b83c12c69edb74f6c8dd5d052765c1adf940e320bd1291696e6fa07829eee71";
 
 /// Builds the SDK workspace's builders once per test binary, from the SDK directory (so its
@@ -27,7 +29,10 @@ const HASH: &str = "0x9b83c12c69edb74f6c8dd5d052765c1adf940e320bd1291696e6fa0782
 fn built(name: &str) -> &'static [u8] {
     static WASM: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
     let (example, faults) = WASM.get_or_init(|| {
-        let out = build_sdk(&["latest-block", "faults"], &Path::new(env!("CARGO_TARGET_TMPDIR")).join("sdk-target"));
+        let out = build_sdk(
+            &["latest-block", "faults"],
+            &Path::new(env!("CARGO_TARGET_TMPDIR")).join("sdk-target"),
+        );
         let read = |n: &str| std::fs::read(out.join(n)).unwrap();
         (read("latest_block.wasm"), read("faults.wasm"))
     });
@@ -92,10 +97,17 @@ fn block_response(number: &str) -> Vec<u8> {
 #[test]
 fn the_example_passes_the_prepass_under_exactly_the_profile() {
     let wasm = example_wasm();
-    let info = prepass(wasm, 16 << 20).unwrap_or_else(|e| panic!("the example fails the pre-pass: {e}"));
-    assert!(info.initial_memory_bytes <= 2 << 20, "initial memory {}", info.initial_memory_bytes);
+    let info =
+        prepass(wasm, 16 << 20).unwrap_or_else(|e| panic!("the example fails the pre-pass: {e}"));
+    assert!(
+        info.initial_memory_bytes <= 2 << 20,
+        "initial memory {}",
+        info.initial_memory_bytes
+    );
     // And a validator with exactly the profile, independently of the pre-pass's own checks.
-    wasmparser::Validator::new_with_features(PROFILE_FEATURES).validate_all(wasm).unwrap();
+    wasmparser::Validator::new_with_features(PROFILE_FEATURES)
+        .validate_all(wasm)
+        .unwrap();
 }
 
 #[test]
@@ -106,7 +118,12 @@ fn the_example_imports_only_hemiprove_builder_v1_functions() {
         if let Payload::ImportSection(reader) = payload.unwrap() {
             for import in reader.into_imports() {
                 let import = import.unwrap();
-                assert!(matches!(import.ty, TypeRef::Func(_)), "{}::{} is not a function", import.module, import.name);
+                assert!(
+                    matches!(import.ty, TypeRef::Func(_)),
+                    "{}::{} is not a function",
+                    import.module,
+                    import.name
+                );
                 imports.push((import.module.to_string(), import.name.to_string()));
             }
         }
@@ -123,7 +140,17 @@ fn the_example_imports_only_hemiprove_builder_v1_functions() {
     // and logs.
     let mut names: Vec<_> = imports.iter().map(|(_, n)| n.as_str()).collect();
     names.sort();
-    assert_eq!(names, ["fetch", "input_len", "input_read", "log", "response_read", "witness_write"]);
+    assert_eq!(
+        names,
+        [
+            "fetch",
+            "input_len",
+            "input_read",
+            "log",
+            "response_read",
+            "witness_write"
+        ]
+    );
 }
 
 #[test]
@@ -141,7 +168,10 @@ fn the_example_writes_the_block_number_and_hash() {
     assert_eq!(o.w, want);
     assert_eq!(o.requests, vec![(0, REQUEST.to_vec())]);
     assert_eq!(o.summary.fetches, 1);
-    assert_eq!(o.summary.fetch_bytes, block_response("0x1406f40").len() as u64);
+    assert_eq!(
+        o.summary.fetch_bytes,
+        block_response("0x1406f40").len() as u64
+    );
     assert_eq!(o.summary.witness_bytes, 40);
     assert!(!o.summary.transient);
     assert!(o.summary.fuel_used > 0);
@@ -157,14 +187,29 @@ fn the_example_writes_the_block_number_and_hash() {
 fn the_example_fails_cleanly() {
     let ctx = context(vec![evm_rpc(1)]);
     let cases: Vec<(&str, Vec<Reply>, &str)> = vec![
-        ("denied", vec![Reply::Result(FetchStatus::Denied, vec![])], "builder failed: fetch denied"),
-        ("exhausted", vec![Reply::Result(FetchStatus::Exhausted, vec![])], "builder failed: fetch budget exhausted"),
+        (
+            "denied",
+            vec![Reply::Result(FetchStatus::Denied, vec![])],
+            "builder failed: fetch denied",
+        ),
+        (
+            "exhausted",
+            vec![Reply::Result(FetchStatus::Exhausted, vec![])],
+            "builder failed: fetch budget exhausted",
+        ),
         (
             "rpc error",
-            vec![Reply::Result(FetchStatus::Ok, br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000}}"#.to_vec())],
+            vec![Reply::Result(
+                FetchStatus::Ok,
+                br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000}}"#.to_vec(),
+            )],
             "JSON-RPC error",
         ),
-        ("not json", vec![Reply::Result(FetchStatus::Ok, b"<html>".to_vec())], "malformed JSON"),
+        (
+            "not json",
+            vec![Reply::Result(FetchStatus::Ok, b"<html>".to_vec())],
+            "malformed JSON",
+        ),
         (
             "short hash",
             vec![Reply::Result(
@@ -177,22 +222,39 @@ fn the_example_fails_cleanly() {
     for (name, replies, want) in cases {
         let o = run_full(example_wasm(), &ctx, cfg(), replies);
         assert_eq!(o.code(), exit::NONZERO_RETURN, "{name}");
-        assert!(String::from_utf8_lossy(&o.log).contains(want), "{name}: {}", String::from_utf8_lossy(&o.log));
+        assert!(
+            String::from_utf8_lossy(&o.log).contains(want),
+            "{name}: {}",
+            String::from_utf8_lossy(&o.log)
+        );
         assert!(o.w.is_empty(), "{name}");
     }
     // Status 2 marks the run transient.
-    let o = run_full(example_wasm(), &ctx, cfg(), vec![Reply::Result(FetchStatus::Failed, vec![])]);
+    let o = run_full(
+        example_wasm(),
+        &ctx,
+        cfg(),
+        vec![Reply::Result(FetchStatus::Failed, vec![])],
+    );
     assert_eq!(o.code(), exit::NONZERO_RETURN);
     assert!(o.summary.transient);
     // Capability 0 of the wrong class: no fetch at all.
-    let blob = Capability { class: CLASS_BLOB_V1, config: vec![0u8; 32].into() };
+    let blob = Capability {
+        class: CLASS_BLOB_V1,
+        config: vec![0u8; 32].into(),
+    };
     let o = run_full(example_wasm(), &context(vec![blob]), cfg(), vec![]);
     assert_eq!(o.code(), exit::NONZERO_RETURN);
     assert!(o.requests.is_empty());
     // A W limit below 40 bytes.
     let mut c = cfg();
     c.max_witness_bytes = 39;
-    let o = run_full(example_wasm(), &ctx, c, vec![Reply::Result(FetchStatus::Ok, block_response("0x1"))]);
+    let o = run_full(
+        example_wasm(),
+        &ctx,
+        c,
+        vec![Reply::Result(FetchStatus::Ok, block_response("0x1"))],
+    );
     assert_eq!(o.code(), exit::WITNESS_TOO_LARGE);
     // Too little fuel, and too little memory for the module's own initial memory.
     let mut c = cfg();
@@ -200,36 +262,64 @@ fn the_example_fails_cleanly() {
     assert_eq!(run_full(example_wasm(), &ctx, c, vec![]).code(), exit::FUEL);
     let mut c = cfg();
     c.memory_bytes = 64 << 10;
-    assert_eq!(run_full(example_wasm(), &ctx, c, vec![]).code(), exit::INVALID_MODULE);
+    assert_eq!(
+        run_full(example_wasm(), &ctx, c, vec![]).code(),
+        exit::INVALID_MODULE
+    );
     // A malformed context: the SDK's decoder refuses it.
     let o = run_full(example_wasm(), b"\x01\x02", cfg(), vec![]);
     assert_eq!(o.code(), exit::NONZERO_RETURN);
-    assert!(String::from_utf8_lossy(&o.log).contains("builder failed: context: malformed ABI encoding"));
+    assert!(
+        String::from_utf8_lossy(&o.log).contains("builder failed: context: malformed ABI encoding")
+    );
 }
 
 #[test]
 fn a_rust_panic_traps_after_logging_and_running_out_of_memory_is_memory() {
     let faults = built("faults");
     prepass(faults, 16 << 20).unwrap();
-    let o = run_full(faults, &context_with(vec![evm_rpc(1)], vec![0]), cfg(), vec![]);
+    let o = run_full(
+        faults,
+        &context_with(vec![evm_rpc(1)], vec![0]),
+        cfg(),
+        vec![],
+    );
     assert_eq!(o.code(), exit::OK);
 
-    let o = run_full(faults, &context_with(vec![evm_rpc(1)], vec![1]), cfg(), vec![]);
+    let o = run_full(
+        faults,
+        &context_with(vec![evm_rpc(1)], vec![1]),
+        cfg(),
+        vec![],
+    );
     assert_eq!(o.code(), exit::TRAP);
     let log = String::from_utf8_lossy(&o.log);
-    assert!(log.contains("panic: ") && log.contains("faults: asked to panic"), "{log}");
+    assert!(
+        log.contains("panic: ") && log.contains("faults: asked to panic"),
+        "{log}"
+    );
 
     // Allocation fails once the clamp refuses memory.grow; Rust aborts (a trap) and the runner
     // reports MEMORY.
     let mut c = cfg();
     c.memory_bytes = 8 << 20;
     let o = run_full(faults, &context_with(vec![evm_rpc(1)], vec![2]), c, vec![]);
-    assert_eq!(o.code(), exit::MEMORY, "{}", String::from_utf8_lossy(&o.log));
+    assert_eq!(
+        o.code(),
+        exit::MEMORY,
+        "{}",
+        String::from_utf8_lossy(&o.log)
+    );
     assert!(String::from_utf8_lossy(&o.log).contains("faults: 5 MiB"));
 }
 
 #[test]
 fn the_broker_vanishing_mid_fetch_is_internal() {
-    let o = run_full(example_wasm(), &context(vec![evm_rpc(1)]), cfg(), vec![Reply::Close]);
+    let o = run_full(
+        example_wasm(),
+        &context(vec![evm_rpc(1)]),
+        cfg(),
+        vec![Reply::Close],
+    );
     assert_eq!(o.code(), exit::INTERNAL);
 }

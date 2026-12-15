@@ -224,10 +224,7 @@ fn the_build_handshake_names_the_responses_build() {
     let Some(root) = delegated(test) else { return };
     let build = witness_execute_build(Path::new(WORKER), &root, spec("build"), TIMEOUT)
         .unwrap_or_else(|e| panic!("{e}\n{}", e.log_tail().unwrap_or("")));
-    assert!(
-        build.sdk_version.starts_with("risc0-zkvm "),
-        "{build:?}"
-    );
+    assert!(build.sdk_version.starts_with("risc0-zkvm "), "{build:?}");
     let dir = tempfile::tempdir().unwrap();
     let (w, req) = job(dir.path(), &10u32.to_le_bytes(), &[], &[16], [1; 32]);
     let resp = run(&root, "build-then", &w, &req).unwrap();

@@ -22,7 +22,10 @@ pub(crate) fn apply_cuda_groth16_helper() {
     else {
         return;
     };
-    tracing::info!("SP1 tuning: {VAR}={} (the GPU Groth16 prover)", helper.display());
+    tracing::info!(
+        "SP1 tuning: {VAR}={} (the GPU Groth16 prover)",
+        helper.display()
+    );
     // SAFETY: single-threaded startup, before any prover, server or thread exists.
     unsafe { std::env::set_var(VAR, &helper) };
 }

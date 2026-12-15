@@ -364,9 +364,10 @@ impl GuardedClient {
             if remaining.is_zero() {
                 return Err(FetchError::TimedOut);
             }
-            let (_name, pinned, recheck) = tokio::time::timeout(remaining, self.pin(&url, deadline))
-                .await
-                .map_err(|_| FetchError::TimedOut)??;
+            let (_name, pinned, recheck) =
+                tokio::time::timeout(remaining, self.pin(&url, deadline))
+                    .await
+                    .map_err(|_| FetchError::TimedOut)??;
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(FetchError::TimedOut);
@@ -451,7 +452,12 @@ impl GuardedClient {
     /// the response is returned whatever its status (a redirect is a non-2xx the caller refuses), so
     /// a POST body never travels to a second host. `budget` bounds the whole exchange up to the
     /// response head; the caller bounds its read of the body.
-    pub async fn post_json(&self, raw: &str, body: Vec<u8>, budget: Duration) -> Result<reqwest::Response, FetchError> {
+    pub async fn post_json(
+        &self,
+        raw: &str,
+        body: Vec<u8>,
+        budget: Duration,
+    ) -> Result<reqwest::Response, FetchError> {
         let deadline = Instant::now() + budget.min(Duration::from_secs(7 * 24 * 3600));
         let url = self.check_url(raw).await?;
         let (_name, pinned, recheck) = tokio::time::timeout(budget, self.pin(&url, deadline))
@@ -718,7 +724,10 @@ mod tests {
     /// A server on loopback that, for one connection, records the exact bytes it is sent until
     /// a request head (or 2 s pass, or 4 KiB arrive), then sends `reply` (if any) and holds the
     /// connection for `hold`.
-    fn raw_server(reply: Option<&'static [u8]>, hold: Duration) -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
+    fn raw_server(
+        reply: Option<&'static [u8]>,
+        hold: Duration,
+    ) -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
         use std::io::{Read, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
@@ -753,14 +762,28 @@ mod tests {
         );
         let (c, _) = dev_client();
         let r = c
-            .get_following_redirects(&format!("http://store.invalid:{port}/a/b.elf?x=1&y=%20z#frag"), 0, BUDGET)
+            .get_following_redirects(
+                &format!("http://store.invalid:{port}/a/b.elf?x=1&y=%20z#frag"),
+                0,
+                BUDGET,
+            )
             .await
             .unwrap();
         assert_eq!(r.text().await.unwrap(), "ok");
         let head = String::from_utf8(rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
-        assert!(head.starts_with("GET /a/b.elf?x=1&y=%20z HTTP/1.1\r\n"), "{head}");
-        let host: Vec<&str> = head.lines().filter(|l| l.to_ascii_lowercase().starts_with("host:")).collect();
-        assert_eq!(host, vec![format!("host: store.invalid:{port}").as_str()], "{head}");
+        assert!(
+            head.starts_with("GET /a/b.elf?x=1&y=%20z HTTP/1.1\r\n"),
+            "{head}"
+        );
+        let host: Vec<&str> = head
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with("host:"))
+            .collect();
+        assert_eq!(
+            host,
+            vec![format!("host: store.invalid:{port}").as_str()],
+            "{head}"
+        );
         assert!(!head.contains("frag"), "{head}");
     }
 
@@ -778,7 +801,11 @@ mod tests {
         let c = guarded_client_with(&dev, Arc::new(lookup), opts).unwrap();
         let t = Instant::now();
         let e = c
-            .get_following_redirects(&format!("http://store.invalid:{port}/x"), 0, Duration::from_secs(30))
+            .get_following_redirects(
+                &format!("http://store.invalid:{port}/x"),
+                0,
+                Duration::from_secs(30),
+            )
             .await
             .unwrap_err();
         assert!(matches!(e, FetchError::TimedOut), "{e}");
@@ -801,15 +828,28 @@ mod tests {
         let c = guarded_client_with(&dev, Arc::new(lookup), opts).unwrap();
         let t = Instant::now();
         let e = c
-            .get_following_redirects(&format!("https://store.invalid:{port}/x"), 0, Duration::from_secs(8))
+            .get_following_redirects(
+                &format!("https://store.invalid:{port}/x"),
+                0,
+                Duration::from_secs(8),
+            )
             .await
             .unwrap_err();
-        assert!(t.elapsed() < Duration::from_secs(3), "{:?}: {e}", t.elapsed());
+        assert!(
+            t.elapsed() < Duration::from_secs(3),
+            "{:?}: {e}",
+            t.elapsed()
+        );
         assert!(e.to_string().contains("TLS handshake"), "{e}");
         // cross-3 (R12): what an `https` URL sends first is a TLS ClientHello (a handshake
         // record), never the request in plaintext.
         let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(first.first(), Some(&0x16), "{:?}", String::from_utf8_lossy(&first));
+        assert_eq!(
+            first.first(),
+            Some(&0x16),
+            "{:?}",
+            String::from_utf8_lossy(&first)
+        );
         assert!(!String::from_utf8_lossy(&first).contains("GET /x"));
     }
 
@@ -848,7 +888,12 @@ mod tests {
         let to_loopback: crate::resolve::ConnectMap = Arc::new(|_| IpAddr::from([127, 0, 0, 1]));
         let lookup = FakeLookup::with(&[(
             "dual.example.com",
-            &["93.184.216.34", "93.184.216.35", "2606:2800:220:1::1", "2606:2800:220:1::2"],
+            &[
+                "93.184.216.34",
+                "93.184.216.35",
+                "2606:2800:220:1::1",
+                "2606:2800:220:1::2",
+            ],
         )]);
         let c = guarded_client_for_test(
             &public_policy().with_near_probe(probe.clone()),
@@ -869,11 +914,22 @@ mod tests {
         ips.sort();
         assert_eq!(
             ips,
-            vec![IpAddr::from([93, 184, 216, 34]), "2606:2800:220:1::1".parse().unwrap()]
+            vec![
+                IpAddr::from([93, 184, 216, 34]),
+                "2606:2800:220:1::1".parse().unwrap()
+            ]
         );
         for (_, deadline) in asked {
-            assert!(deadline <= t0 + budget + Duration::from_millis(50), "{:?}", deadline - t0);
-            assert!(deadline + Duration::from_secs(1) >= t0 + budget, "{:?}", deadline - t0);
+            assert!(
+                deadline <= t0 + budget + Duration::from_millis(50),
+                "{:?}",
+                deadline - t0
+            );
+            assert!(
+                deadline + Duration::from_secs(1) >= t0 + budget,
+                "{:?}",
+                deadline - t0
+            );
         }
     }
 
@@ -899,9 +955,14 @@ mod tests {
         ) -> Result<Vec<crate::nearhop::Obs>, String> {
             self.asked.lock().unwrap().push(addr);
             if addr.is_ipv6() {
-                std::thread::sleep(self.slow.min(deadline.saturating_duration_since(Instant::now())));
-                return crate::nearhop::FixedProbe::answering(crate::nearhop::ProbeOutcome::TimedOut)
-                    .round(round, addr, hops, extra, pin, wait, deadline);
+                std::thread::sleep(
+                    self.slow
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+                return crate::nearhop::FixedProbe::answering(
+                    crate::nearhop::ProbeOutcome::TimedOut,
+                )
+                .round(round, addr, hops, extra, pin, wait, deadline);
             }
             crate::nearhop::FixedProbe::far().round(round, addr, hops, extra, pin, wait, deadline)
         }
@@ -950,7 +1011,12 @@ mod tests {
         let to_loopback: crate::resolve::ConnectMap = Arc::new(|_| IpAddr::from([127, 0, 0, 1]));
         let lookup = FakeLookup::with(&[(
             "v6.example.com",
-            &["2606:2800:220:1::1", "2606:2800:220:1::2", "2606:2800:220:1::3", "2606:2800:220:1::4"],
+            &[
+                "2606:2800:220:1::1",
+                "2606:2800:220:1::2",
+                "2606:2800:220:1::3",
+                "2606:2800:220:1::4",
+            ],
         )]);
         let c = guarded_client_for_test(
             &public_policy().with_near_probe(probe.clone()),
@@ -959,7 +1025,10 @@ mod tests {
             ClientOptions::default(),
         )
         .unwrap();
-        assert!(c.get_following_redirects(&start(&server, "v6.example.com"), 0, BUDGET).await.is_err());
+        assert!(c
+            .get_following_redirects(&start(&server, "v6.example.com"), 0, BUDGET)
+            .await
+            .is_err());
         assert_eq!(probe.asked.lock().unwrap().len(), MAX_UNANSWERED_PER_FAMILY);
     }
 
@@ -976,9 +1045,17 @@ mod tests {
         let lookup = FakeLookup::with(&[
             (
                 "many.example.com",
-                &["93.184.216.34", "93.184.216.35", "93.184.216.36", "93.184.216.37"],
+                &[
+                    "93.184.216.34",
+                    "93.184.216.35",
+                    "93.184.216.36",
+                    "93.184.216.37",
+                ],
             ),
-            ("mixed.example.com", &["10.0.0.1", "93.184.216.40", "93.184.216.41"]),
+            (
+                "mixed.example.com",
+                &["10.0.0.1", "93.184.216.40", "93.184.216.41"],
+            ),
         ]);
         let c = guarded_client_for_test(
             &public_policy().with_near_probe(probe.clone()),
@@ -992,7 +1069,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 200);
-        let asked: Vec<IpAddr> = probe.asked.lock().unwrap().iter().map(|(a, _)| a.ip()).collect();
+        let asked: Vec<IpAddr> = probe
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(a, _)| a.ip())
+            .collect();
         assert_eq!(asked, vec![IpAddr::from([93, 184, 216, 34])]);
         probe.asked.lock().unwrap().clear();
         let r = c
@@ -1000,7 +1083,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 200);
-        let asked: Vec<IpAddr> = probe.asked.lock().unwrap().iter().map(|(a, _)| a.ip()).collect();
+        let asked: Vec<IpAddr> = probe
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(a, _)| a.ip())
+            .collect();
         assert_eq!(asked, vec![IpAddr::from([93, 184, 216, 40])]);
     }
 
@@ -1050,23 +1139,40 @@ mod tests {
         let server = canned_server(&[ok]);
         let c = public_client(public_names());
         let r = c
-            .post_json(&start(&server, "elfs.example.com"), b"{\"id\":1}".to_vec(), BUDGET)
+            .post_json(
+                &start(&server, "elfs.example.com"),
+                b"{\"id\":1}".to_vec(),
+                BUDGET,
+            )
             .await
             .unwrap();
         assert_eq!(r.status(), 200);
         let head = server.requests.lock().unwrap()[0].clone();
         assert!(head.starts_with("post /elf http/1.1\r\n"), "{head}");
-        assert!(head.contains("\r\ncontent-type: application/json\r\n"), "{head}");
+        assert!(
+            head.contains("\r\ncontent-type: application/json\r\n"),
+            "{head}"
+        );
         // A redirect is handed back, not followed: the body never reaches a second host.
         let server = canned_server(&[&redirect_to("http://cdn.example.net:{port}/x"), ok]);
-        let r = c.post_json(&start(&server, "elfs.example.com"), b"{}".to_vec(), BUDGET).await.unwrap();
+        let r = c
+            .post_json(&start(&server, "elfs.example.com"), b"{}".to_vec(), BUDGET)
+            .await
+            .unwrap();
         assert_eq!(r.status(), 302);
         assert_eq!(server.hosts(), ["elfs.example.com"]);
         // Local and private targets are refused before any connection, as for a GET.
-        for target in ["http://localhost:{port}/", "http://127.0.0.1:{port}/", "http://private.example.com:{port}/"] {
+        for target in [
+            "http://localhost:{port}/",
+            "http://127.0.0.1:{port}/",
+            "http://private.example.com:{port}/",
+        ] {
             let server = canned_server(&[ok]);
             let url = target.replace("{port}", &server.port.to_string());
-            let e = c.post_json(&url, b"{}".to_vec(), BUDGET).await.expect_err("refused");
+            let e = c
+                .post_json(&url, b"{}".to_vec(), BUDGET)
+                .await
+                .expect_err("refused");
             assert!(e.is_denied(), "{target}: {e:?}");
             assert!(server.hosts().is_empty(), "{target} was connected to");
         }
@@ -1449,7 +1555,10 @@ mod tests {
             ..v.clone()
         };
         let why = connected_as_vetted(&moved, local, remote).unwrap_err();
-        assert!(why.contains("left from 127.0.0.1") && why.contains("192.168.1.33"), "{why}");
+        assert!(
+            why.contains("left from 127.0.0.1") && why.contains("192.168.1.33"),
+            "{why}"
+        );
         let d = policy.recheck_connected(&moved, local, remote).unwrap_err();
         assert!(matches!(d, Denied::PathChanged { .. }), "{d:?}");
         assert!(d.to_string().contains("dropped once made"), "{d}");
@@ -1458,8 +1567,12 @@ mod tests {
             .unwrap_err()
             .contains("reached 127.0.0.1:1"));
         // An IPv4-mapped peer or source is its IPv4 address.
-        let mapped_peer: SocketAddr = format!("[::ffff:127.0.0.1]:{}", peer.port()).parse().unwrap();
-        let mapped_local: SocketAddr = format!("[::ffff:127.0.0.1]:{}", local.port()).parse().unwrap();
+        let mapped_peer: SocketAddr = format!("[::ffff:127.0.0.1]:{}", peer.port())
+            .parse()
+            .unwrap();
+        let mapped_local: SocketAddr = format!("[::ffff:127.0.0.1]:{}", local.port())
+            .parse()
+            .unwrap();
         assert_eq!(connected_as_vetted(&v, mapped_local, mapped_peer), Ok(()));
         // Developer mode checks nothing.
         let dev = NetPolicy::with_facts(NetMode::DevPrivate, HostFacts::empty(), Vec::new());
@@ -1493,7 +1606,12 @@ mod tests {
             .unwrap_err();
         assert!(matches!(e, FetchError::Denied(_)), "{e:?}");
         let bytes = got.join().unwrap();
-        assert!(bytes.is_empty(), "{} bytes written: {:02x?}", bytes.len(), &bytes[..bytes.len().min(8)]);
+        assert!(
+            bytes.is_empty(),
+            "{} bytes written: {:02x?}",
+            bytes.len(),
+            &bytes[..bytes.len().min(8)]
+        );
     }
 
     /// cross-6 (`client.rs:154`): with two vetted addresses, the connection is checked against
@@ -1526,16 +1644,25 @@ mod tests {
         };
         // Checked against the second (its peer): its source is the connection's.
         let ok = layer(["192.168.1.33", "127.0.0.1"]);
-        assert_eq!(ok.vetted_for(peer).and_then(|v| v.source), Some("127.0.0.1".parse().unwrap()));
+        assert_eq!(
+            ok.vetted_for(peer).and_then(|v| v.source),
+            Some("127.0.0.1".parse().unwrap())
+        );
         let r = ok.check(local, peer).await;
         assert!(!matches!(r, Err(Denied::PathChanged { .. })), "{r:?}");
         // Against the first's source it would have been refused.
         let wrong = layer(["127.0.0.1", "192.168.1.33"]);
-        assert!(matches!(wrong.check(local, peer).await, Err(Denied::PathChanged { .. })));
+        assert!(matches!(
+            wrong.check(local, peer).await,
+            Err(Denied::PathChanged { .. })
+        ));
         // A peer that was not vetted.
         let stranger: SocketAddr = "127.0.0.3:443".parse().unwrap();
         let e = ok.check(local, stranger).await.unwrap_err();
-        assert!(matches!(&e, Denied::PathChanged { why, .. } if why.contains("not vetted")), "{e:?}");
+        assert!(
+            matches!(&e, Denied::PathChanged { why, .. } if why.contains("not vetted")),
+            "{e:?}"
+        );
         assert!(ok.vetted_for(stranger).is_none());
     }
 
@@ -1597,7 +1724,11 @@ mod tests {
             .with_near_probe(crate::nearhop::FixedProbe::far());
         let addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
         let v = policy.vet_path(addr, addr).unwrap();
-        assert_eq!(v.source, Some("192.168.1.33".parse().unwrap()), "the TCP route's source");
+        assert_eq!(
+            v.source,
+            Some("192.168.1.33".parse().unwrap()),
+            "the TCP route's source"
+        );
         let local: SocketAddr = "192.168.1.33:50000".parse().unwrap();
         oracle.from.lock().unwrap().clear();
         assert_eq!(policy.recheck_connected(&v, local, addr), Ok(()));
@@ -1638,7 +1769,9 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         match hop::connect_checked(&[peer], &layer, &ClientOptions::default(), deadline).await {
             Ok(tcp) => assert_eq!(tcp.local_addr().unwrap().ip(), lan),
-            Err(e) => crate::skipped(format!("a connection from {lan} to {peer} failed here: {e}")),
+            Err(e) => crate::skipped(format!(
+                "a connection from {lan} to {peer} failed here: {e}"
+            )),
         }
     }
 
@@ -1647,9 +1780,18 @@ mod tests {
     #[tokio::test]
     async fn the_vetted_source_is_the_kernels() {
         let c = public_client(public_names());
-        let url = c.policy().check_url("http://elfs.example.com:8080/").unwrap();
-        let (_, pinned, recheck) = c.pin(&url, Instant::now() + Duration::from_secs(60)).await.unwrap();
-        assert_eq!(pinned, vec!["127.0.0.1:8080".parse::<SocketAddr>().unwrap()]);
+        let url = c
+            .policy()
+            .check_url("http://elfs.example.com:8080/")
+            .unwrap();
+        let (_, pinned, recheck) = c
+            .pin(&url, Instant::now() + Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(
+            pinned,
+            vec!["127.0.0.1:8080".parse::<SocketAddr>().unwrap()]
+        );
         assert_eq!(recheck.vetted.len(), 1);
         let v = &recheck.vetted[0];
         assert_eq!(v.addr, "93.184.216.34:8080".parse::<SocketAddr>().unwrap());
@@ -1675,21 +1817,40 @@ mod tests {
         };
         let facts = HostFacts::new(vec![], vec![]);
         let probe = crate::nearhop::FixedProbe::far_from(SocketAddr::new(src, 45678));
-        let policy = NetPolicy::with_facts(NetMode::Public, facts.clone(), Vec::new()).with_near_probe(probe.clone());
+        let policy = NetPolicy::with_facts(NetMode::Public, facts.clone(), Vec::new())
+            .with_near_probe(probe.clone());
         let v = policy.vet_path(addr, addr).unwrap();
         assert_eq!(v.source, Some(src));
         let interface = crate::nearhop::interface_of(src).unwrap();
         // Windows has no interface pin (`nearhop::bind_interface`): the source address pins the path.
         assert_eq!(interface.is_some(), !cfg!(windows));
-        assert_eq!(v.interface, interface, "the interface that holds the source");
-        assert_eq!(probe.pins.lock().unwrap()[0].interface, interface, "probed through it");
-        assert_eq!(probe.pins.lock().unwrap()[0].source, Some(src), "probed from it");
+        assert_eq!(
+            v.interface, interface,
+            "the interface that holds the source"
+        );
+        assert_eq!(
+            probe.pins.lock().unwrap()[0].interface,
+            interface,
+            "probed through it"
+        );
+        assert_eq!(
+            probe.pins.lock().unwrap()[0].source,
+            Some(src),
+            "probed from it"
+        );
         // Any local port: the connection is not the probe's 4-tuple.
-        assert_eq!(connected_as_vetted(&v, SocketAddr::new(src, 45679), addr), Ok(()));
+        assert_eq!(
+            connected_as_vetted(&v, SocketAddr::new(src, 45679), addr),
+            Ok(())
+        );
         // A probe that left from another source is no evidence for this connection.
         let other = crate::nearhop::FixedProbe::far_from("192.0.2.234:45678".parse().unwrap());
-        let policy = NetPolicy::with_facts(NetMode::Public, facts, Vec::new()).with_near_probe(other);
-        assert!(matches!(policy.vet_path(addr, addr), Err(Denied::NearCheckFailed { .. })));
+        let policy =
+            NetPolicy::with_facts(NetMode::Public, facts, Vec::new()).with_near_probe(other);
+        assert!(matches!(
+            policy.vet_path(addr, addr),
+            Err(Denied::NearCheckFailed { .. })
+        ));
         // The socket: bound to the source, a fresh port, the interface and flow label set.
         let s = v.socket().unwrap();
         let bound = s.local_addr().unwrap().as_socket().unwrap();
@@ -1701,7 +1862,15 @@ mod tests {
             let mut i: libc::c_int = 0;
             let mut l = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
             // SAFETY: a valid fd, an int option and its length.
-            let rc = unsafe { libc::getsockopt(s.as_raw_fd(), libc::IPPROTO_IP, libc::IP_BOUND_IF, (&mut i as *mut libc::c_int).cast(), &mut l) };
+            let rc = unsafe {
+                libc::getsockopt(
+                    s.as_raw_fd(),
+                    libc::IPPROTO_IP,
+                    libc::IP_BOUND_IF,
+                    (&mut i as *mut libc::c_int).cast(),
+                    &mut l,
+                )
+            };
             assert_eq!((rc, Some(i as u32)), (0, interface), "IP_BOUND_IF");
         }
         let lo6 = Vetted {
@@ -1717,7 +1886,15 @@ mod tests {
             let mut f: libc::c_int = -1;
             let mut l = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
             // SAFETY: a valid fd, an int option and its length.
-            let rc = unsafe { libc::getsockopt(s6.as_raw_fd(), libc::IPPROTO_IPV6, libc::IPV6_AUTOFLOWLABEL, (&mut f as *mut libc::c_int).cast(), &mut l) };
+            let rc = unsafe {
+                libc::getsockopt(
+                    s6.as_raw_fd(),
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_AUTOFLOWLABEL,
+                    (&mut f as *mut libc::c_int).cast(),
+                    &mut l,
+                )
+            };
             assert_eq!((rc, f), (0, 0), "the flow label is fixed");
         }
         let _ = s6;

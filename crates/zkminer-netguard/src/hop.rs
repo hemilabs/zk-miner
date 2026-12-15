@@ -166,8 +166,7 @@ where
     let mut next = 0;
     let mut start_next = tokio::time::Instant::now();
     loop {
-        if next < order.len() && (running.is_empty() || tokio::time::Instant::now() >= start_next)
-        {
+        if next < order.len() && (running.is_empty() || tokio::time::Instant::now() >= start_next) {
             running.spawn(attempt(order[next]));
             next += 1;
             start_next = later(tokio::time::Instant::now(), delay);
@@ -215,7 +214,11 @@ async fn attempt(
         };
         sock.connect(addr).await
     };
-    let limit = attempt_limit(tokio::time::Instant::now(), options.connect_timeout, deadline);
+    let limit = attempt_limit(
+        tokio::time::Instant::now(),
+        options.connect_timeout,
+        deadline,
+    );
     let what = format!("connecting to {addr}");
     let tcp = match tokio::time::timeout_at(limit, connect).await {
         Ok(Ok(tcp)) => tcp,
@@ -254,25 +257,34 @@ pub(super) async fn send(
     deadline: Instant,
 ) -> Result<reqwest::Response, FetchError> {
     let deadline = tokio::time::Instant::from_std(deadline);
-    let host = url.host_str().ok_or(FetchError::BadRedirect("a URL without a host"))?;
+    let host = url
+        .host_str()
+        .ok_or(FetchError::BadRedirect("a URL without a host"))?;
     let stream = async {
         let tcp = connect_checked(pinned, recheck, options, deadline).await?;
         if url.scheme() != "https" {
             return Ok::<Stream, FetchError>(Stream::Plain(tcp));
         }
         let name = match url.host() {
-            Some(url::Host::Ipv4(a)) => rustls::pki_types::ServerName::from(std::net::IpAddr::V4(a)),
-            Some(url::Host::Ipv6(a)) => rustls::pki_types::ServerName::from(std::net::IpAddr::V6(a)),
+            Some(url::Host::Ipv4(a)) => {
+                rustls::pki_types::ServerName::from(std::net::IpAddr::V4(a))
+            }
+            Some(url::Host::Ipv6(a)) => {
+                rustls::pki_types::ServerName::from(std::net::IpAddr::V6(a))
+            }
             _ => rustls::pki_types::ServerName::try_from(host.to_string())
                 .map_err(|e| failed("the host name for TLS", e))?,
         };
         // Review round 5, parse-1: the handshake within the connect timeout (as reqwest's
         // connector bounded it before round 4), not only the request's whole time.
         let by = later(tokio::time::Instant::now(), options.connect_timeout).min(deadline);
-        let tls = tokio::time::timeout_at(by, tokio_rustls::TlsConnector::from(tls.clone()).connect(name, tcp))
-            .await
-            .map_err(|_| failed("the TLS handshake", "timed out"))?
-            .map_err(|e| failed_with("the TLS handshake", &e))?;
+        let tls = tokio::time::timeout_at(
+            by,
+            tokio_rustls::TlsConnector::from(tls.clone()).connect(name, tcp),
+        )
+        .await
+        .map_err(|_| failed("the TLS handshake", "timed out"))?
+        .map_err(|e| failed_with("the TLS handshake", &e))?;
         Ok(Stream::Tls(Box::new(tls)))
     };
     let stream = tokio::time::timeout_at(deadline, stream)
@@ -403,7 +415,6 @@ where
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,14 +485,22 @@ mod tests {
         assert_eq!(won, v4);
         let started = started.lock().unwrap().clone();
         assert_eq!(started[0].0, v6, "IPv6 first");
-        assert!(started[1].1 >= ATTEMPT_DELAY && started[1].1 < Duration::from_secs(2), "{started:?}");
+        assert!(
+            started[1].1 >= ATTEMPT_DELAY && started[1].1 < Duration::from_secs(2),
+            "{started:?}"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(dropped.load(Ordering::SeqCst), "the losing attempt was dropped");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the losing attempt was dropped"
+        );
         // IPv6 fails at once: IPv4 starts at once.
         let t0 = tokio::time::Instant::now();
         let won = race(&[v6, v4], Duration::from_secs(5), |a| async move {
             if a.is_ipv6() {
-                Err(FetchError::Connection(format!("connecting to {a}: refused")))
+                Err(FetchError::Connection(format!(
+                    "connecting to {a}: refused"
+                )))
             } else {
                 Ok(a)
             }
@@ -492,12 +511,17 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(1));
         // Both fail: both named.
         let e = race(&[v6, v4], ATTEMPT_DELAY, |a| async move {
-            Err::<SocketAddr, _>(FetchError::Connection(format!("connecting to {a}: timed out")))
+            Err::<SocketAddr, _>(FetchError::Connection(format!(
+                "connecting to {a}: timed out"
+            )))
         })
         .await
         .unwrap_err()
         .to_string();
-        assert!(e.contains(&v6.to_string()) && e.contains(&v4.to_string()), "{e}");
+        assert!(
+            e.contains(&v6.to_string()) && e.contains(&v4.to_string()),
+            "{e}"
+        );
         // The check refuses the first connection: the hop is refused, the other never used.
         let e = race(&[v6, v4], ATTEMPT_DELAY, |a| async move {
             if a.is_ipv6() {
@@ -514,7 +538,12 @@ mod tests {
         .unwrap_err();
         assert!(e.is_denied(), "{e}");
         // One address: just it.
-        assert_eq!(race(&[v4], ATTEMPT_DELAY, |a| async move { Ok(a) }).await.unwrap(), v4);
+        assert_eq!(
+            race(&[v4], ATTEMPT_DELAY, |a| async move { Ok(a) })
+                .await
+                .unwrap(),
+            v4
+        );
     }
 
     /// cross-3 (`hop.rs:126`): an attempt's connect is bounded by its connect timeout and by
@@ -565,6 +594,9 @@ mod tests {
         let deadline = now + Duration::from_secs(5);
         assert_eq!(attempt_limit(now, Duration::MAX, deadline), deadline);
         assert!(later(now, Duration::MAX) > now + Duration::from_secs(3600 * 24 * 365));
-        assert_eq!(later(now, Duration::from_secs(1)), now + Duration::from_secs(1));
+        assert_eq!(
+            later(now, Duration::from_secs(1)),
+            now + Duration::from_secs(1)
+        );
     }
 }

@@ -1874,7 +1874,12 @@ mod benchmark_tracker_tests {
         tracker.apply(&event(key, RTX, 0, program_done("chacha-mix", 6)));
         assert_eq!(tracker.devices[0].zkops, None);
 
-        tracker.apply(&event(key, RTX, 0, program_done(zkminer_prover_protocol::BENCH_ZKOP_MIX, 7)));
+        tracker.apply(&event(
+            key,
+            RTX,
+            0,
+            program_done(zkminer_prover_protocol::BENCH_ZKOP_MIX, 7),
+        ));
         let expected = zkminer_prover_protocol::zkops_from_stark_secs(1.0);
         assert_eq!(tracker.devices[0].zkops, Some(expected));
     }

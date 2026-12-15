@@ -53,7 +53,13 @@ extern "system" {
 #[link(name = "advapi32")]
 extern "system" {
     fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
-    fn GetTokenInformation(token: Handle, class: u32, info: *mut c_void, length: u32, returned: *mut u32) -> i32;
+    fn GetTokenInformation(
+        token: Handle,
+        class: u32,
+        info: *mut c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
     fn SetTokenInformation(token: Handle, class: u32, info: *const c_void, length: u32) -> i32;
     fn ConvertSidToStringSidW(sid: *mut c_void, string: *mut *mut u16) -> i32;
     fn CreateRestrictedToken(
@@ -73,7 +79,12 @@ extern "system" {
         descriptor: *mut *mut c_void,
         size: *mut u32,
     ) -> i32;
-    fn GetSecurityDescriptorDacl(descriptor: *mut c_void, present: *mut i32, dacl: *mut *mut c_void, defaulted: *mut i32) -> i32;
+    fn GetSecurityDescriptorDacl(
+        descriptor: *mut c_void,
+        present: *mut i32,
+        dacl: *mut *mut c_void,
+        defaulted: *mut i32,
+    ) -> i32;
 }
 
 fn own_token(access: u32) -> io::Result<OwnedHandle> {
@@ -90,10 +101,27 @@ fn own_token(access: u32) -> io::Result<OwnedHandle> {
 fn token_information(token: &OwnedHandle, class: u32) -> io::Result<Vec<u64>> {
     let mut needed = 0u32;
     // SAFETY: a size query.
-    unsafe { GetTokenInformation(token.as_raw_handle(), class, std::ptr::null_mut(), 0, &mut needed) };
+    unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            class,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
     let mut buf = vec![0u64; (needed as usize).div_ceil(8).max(1)];
     // SAFETY: a buffer of the size asked for.
-    if unsafe { GetTokenInformation(token.as_raw_handle(), class, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut needed) } == 0 {
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            class,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * 8) as u32,
+            &mut needed,
+        )
+    } == 0
+    {
         return Err(io::Error::last_os_error());
     }
     Ok(buf)
@@ -118,10 +146,21 @@ fn find_marker(groups: &[u64]) -> io::Result<(SidAndAttributes, String)> {
         .find_map(|m| {
             named
                 .iter()
-                .find(|(_, s)| if m.ends_with('-') { s.starts_with(m) } else { s == m })
+                .find(|(_, s)| {
+                    if m.ends_with('-') {
+                        s.starts_with(m)
+                    } else {
+                        s == m
+                    }
+                })
                 .map(|(g, s)| (*g, s.clone()))
         })
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "none of the marker groups is enabled in this process's token"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "none of the marker groups is enabled in this process's token",
+            )
+        })
 }
 
 fn sid_string(sid: *mut c_void) -> io::Result<String> {
@@ -144,7 +183,10 @@ fn sid_string(sid: *mut c_void) -> io::Result<String> {
 
 /// The attributes `sid` (a string SID) has among the groups of `process`'s token (a handle with
 /// `PROCESS_QUERY_LIMITED_INFORMATION`), `None` if it is not one: for checks and tests.
-pub fn group_attributes(process: std::os::windows::io::BorrowedHandle<'_>, sid: &str) -> io::Result<Option<u32>> {
+pub fn group_attributes(
+    process: std::os::windows::io::BorrowedHandle<'_>,
+    sid: &str,
+) -> io::Result<Option<u32>> {
     let mut token = std::ptr::null_mut();
     // SAFETY: a live process handle; the token is owned at once.
     if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) } == 0 {
@@ -160,7 +202,10 @@ pub fn group_attributes(process: std::os::windows::io::BorrowedHandle<'_>, sid: 
         let entries = base.add(std::mem::size_of::<usize>()) as *const SidAndAttributes;
         (0..count).map(|i| *entries.add(i)).collect()
     };
-    Ok(entries.into_iter().find(|g| sid_string(g.sid).is_ok_and(|s| s == sid)).map(|g| g.attributes))
+    Ok(entries
+        .into_iter()
+        .find(|g| sid_string(g.sid).is_ok_and(|s| s == sid))
+        .map(|g| g.attributes))
 }
 
 /// This process's AppContainer SID (`None` outside one) and its capability SIDs, as strings: for
@@ -171,7 +216,11 @@ pub fn own_container() -> io::Result<(Option<String>, Vec<String>)> {
     let package = token_information(&token, TOKEN_APP_CONTAINER_SID)?;
     // SAFETY: TOKEN_APPCONTAINER_INFORMATION: one PSID, null outside an AppContainer.
     let package_sid = unsafe { *(package.as_ptr() as *const *mut c_void) };
-    let package = if package_sid.is_null() { None } else { Some(sid_string(package_sid)?) };
+    let package = if package_sid.is_null() {
+        None
+    } else {
+        Some(sid_string(package_sid)?)
+    };
     let caps = token_information(&token, TOKEN_CAPABILITIES)?;
     // SAFETY: TOKEN_GROUPS layout: a u32 count, then (aligned) that many SID_AND_ATTRIBUTES.
     let entries: Vec<SidAndAttributes> = unsafe {
@@ -180,7 +229,10 @@ pub fn own_container() -> io::Result<(Option<String>, Vec<String>)> {
         let entries = base.add(std::mem::size_of::<usize>()) as *const SidAndAttributes;
         (0..count).map(|i| *entries.add(i)).collect()
     };
-    let caps = entries.into_iter().filter_map(|g| sid_string(g.sid).ok()).collect();
+    let caps = entries
+        .into_iter()
+        .filter_map(|g| sid_string(g.sid).ok())
+        .collect();
     Ok((package, caps))
 }
 
@@ -195,10 +247,19 @@ pub fn marker_sid() -> io::Result<String> {
 /// no allow entry). For `CreateProcessAsUserW`, which takes a restricted copy of the caller's own
 /// token without any privilege.
 pub fn token_without_marker() -> io::Result<OwnedHandle> {
-    let token = own_token(TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID)?;
+    let token = own_token(
+        TOKEN_DUPLICATE
+            | TOKEN_QUERY
+            | TOKEN_ASSIGN_PRIMARY
+            | TOKEN_ADJUST_DEFAULT
+            | TOKEN_ADJUST_SESSIONID,
+    )?;
     let groups = token_information(&token, TOKEN_GROUPS)?;
     let (marker, _) = find_marker(&groups)?;
-    let disable = [SidAndAttributes { sid: marker.sid, attributes: 0 }];
+    let disable = [SidAndAttributes {
+        sid: marker.sid,
+        attributes: 0,
+    }];
     let mut restricted = std::ptr::null_mut();
     // SAFETY: a token with TOKEN_DUPLICATE; `disable` points into `groups`, alive for the call.
     if unsafe {
@@ -233,10 +294,19 @@ pub fn narrow_default_dacl() -> io::Result<bool> {
 /// [`narrow_default_dacl`] for another process (a sandboxed one the miner just created, still
 /// suspended, by the handle `CreateProcess` gave it): from before its first instruction, so the
 /// threads its loader starts before its `main` are closed too.
-pub fn narrow_default_dacl_of(process: std::os::windows::io::BorrowedHandle<'_>) -> io::Result<bool> {
+pub fn narrow_default_dacl_of(
+    process: std::os::windows::io::BorrowedHandle<'_>,
+) -> io::Result<bool> {
     let mut token = std::ptr::null_mut();
     // SAFETY: a live process handle; the token is owned at once.
-    if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &mut token) } == 0 {
+    if unsafe {
+        OpenProcessToken(
+            process.as_raw_handle(),
+            TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+            &mut token,
+        )
+    } == 0
+    {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: just opened.
@@ -259,7 +329,15 @@ fn narrow_token(token: &OwnedHandle) -> io::Result<bool> {
     let text: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
     let mut sd = std::ptr::null_mut();
     // SAFETY: a NUL-terminated string; the descriptor is freed below.
-    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), 1, &mut sd, std::ptr::null_mut()) } == 0 {
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text.as_ptr(),
+            1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
         return Err(io::Error::last_os_error());
     }
     let (mut present, mut defaulted) = (0i32, 0i32);

@@ -39,7 +39,11 @@ fn main() -> ExitCode {
         match prepass(&bytes, memory) {
             Ok(info) => {
                 let c = info.cost;
-                let (term, _, ns) = c.priced_terms().into_iter().max_by_key(|t| t.2).unwrap_or(("", 0, 0));
+                let (term, _, ns) = c
+                    .priced_terms()
+                    .into_iter()
+                    .max_by_key(|t| t.2)
+                    .unwrap_or(("", 0, 0));
                 println!(
                     "{path}: ok: {} bytes, {} functions, {} KiB initial memory; compile cost {:.1} ms of {} ms \
                      (largest: {term}, {:.1} ms); max nesting {}, max params + results {}",

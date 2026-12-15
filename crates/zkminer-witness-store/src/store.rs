@@ -18,12 +18,14 @@ use zkminer_witness::bundle::{BundleV1, PinRecord, StoreIdentity, BUNDLE_FORMAT_
 
 use crate::error::{Defect, FullReason, Reject, StoreError, UnavailableKind};
 use crate::fsutil::{
-    clear_nonblock, decode_hex, errc, errno, fstat_file, is_enoent, is_not_a_real_dir, is_uuid, read_capped,
-    supported_fs_type, uuid_v4, write_file_atomic, Dir, Entry, Ino, Kind, ReadError, Staged,
+    clear_nonblock, decode_hex, errc, errno, fstat_file, is_enoent, is_not_a_real_dir, is_uuid,
+    read_capped, supported_fs_type, uuid_v4, write_file_atomic, Dir, Entry, Ino, Kind, ReadError,
+    Staged,
 };
 use crate::layout::{
-    addr_name, b256_name, parse_addr_name, parse_b256_name, parse_pin_name, parse_version_name, version_name, AREAS,
-    BUNDLES, BUNDLE_JSON, ELFS, IDENTITY, LOCK, LOST_FOUND, NEXT_VERSION, OWNED, PINS, TMP, VERDICTS, W_BIN,
+    addr_name, b256_name, parse_addr_name, parse_b256_name, parse_pin_name, parse_version_name,
+    version_name, AREAS, BUNDLES, BUNDLE_JSON, ELFS, IDENTITY, LOCK, LOST_FOUND, NEXT_VERSION,
+    OWNED, PINS, TMP, VERDICTS, W_BIN,
 };
 
 /// The bound on `bundle.json` (the descriptor plus at most a few 32 KiB journals, hex).
@@ -103,7 +105,11 @@ pub struct BundleKey {
 
 impl BundleKey {
     pub fn new(job_id: B256, descriptor_hash: B256, prover: Address) -> Self {
-        BundleKey { job_id, descriptor_hash, prover }
+        BundleKey {
+            job_id,
+            descriptor_hash,
+            prover,
+        }
     }
 
     pub fn of_bundle(b: &BundleV1) -> Self {
@@ -115,7 +121,12 @@ impl BundleKey {
     }
 
     pub fn at(self, version: u32) -> BundleRef {
-        BundleRef { job_id: self.job_id, descriptor_hash: self.descriptor_hash, prover: self.prover, version }
+        BundleRef {
+            job_id: self.job_id,
+            descriptor_hash: self.descriptor_hash,
+            prover: self.prover,
+            version,
+        }
     }
 }
 
@@ -167,7 +178,9 @@ impl Usage {
 pub enum PinStatus {
     Unpinned,
     /// The key is pinned at `version`.
-    Pinned { version: u32 },
+    Pinned {
+        version: u32,
+    },
     /// A pin file exists but cannot be read, or a write or removal of the key's pin failed in this
     /// process (so its state on disk is unknown): every version of the key is protected.
     Unreadable,
@@ -313,7 +326,9 @@ impl PinState {
     /// The state after a write or removal of this pin failed: unknown, keeping the pin that was
     /// readable.
     pub(crate) fn after_failure(prior: Option<&PinState>) -> PinState {
-        PinState::Unknown { last: prior.and_then(PinState::readable).cloned() }
+        PinState::Unknown {
+            last: prior.and_then(PinState::readable).cloned(),
+        }
     }
 }
 
@@ -349,26 +364,48 @@ impl State {
     pub(crate) fn pin_status(&self, k: &BundleKey) -> PinStatus {
         match self.pins.get(k) {
             None => PinStatus::Unpinned,
-            Some(PinState::Readable { rec, .. }) => PinStatus::Pinned { version: rec.bundle_version },
+            Some(PinState::Readable { rec, .. }) => PinStatus::Pinned {
+                version: rec.bundle_version,
+            },
             Some(PinState::Unknown { .. }) => PinStatus::Unreadable,
         }
     }
 
     pub(crate) fn readable_pins(&self) -> Vec<PinRecord> {
-        self.pins.values().filter_map(|p| p.readable().cloned()).collect()
+        self.pins
+            .values()
+            .filter_map(|p| p.readable().cloned())
+            .collect()
     }
 
     pub(crate) fn unknown_pins(&self) -> Vec<BundleKey> {
-        self.pins.iter().filter(|(_, p)| matches!(p, PinState::Unknown { .. })).map(|(k, _)| *k).collect()
+        self.pins
+            .iter()
+            .filter(|(_, p)| matches!(p, PinState::Unknown { .. }))
+            .map(|(k, _)| *k)
+            .collect()
     }
 
-    pub(crate) fn key_versions(&self, k: &BundleKey) -> impl DoubleEndedIterator<Item = (&BundleRef, &VersionInfo)> {
+    pub(crate) fn key_versions(
+        &self,
+        k: &BundleKey,
+    ) -> impl DoubleEndedIterator<Item = (&BundleRef, &VersionInfo)> {
         self.versions.range(k.at(0)..=k.at(u32::MAX))
     }
 
     pub(crate) fn meta(&self, r: &BundleRef, info: &VersionInfo) -> BundleMeta {
-        let latest = self.key_versions(&r.key()).next_back().map(|(l, _)| l.version) == Some(r.version);
-        BundleMeta { bundle: *r, usage: info.usage, pin: self.pin_status(&r.key()), latest, record: info.record.clone() }
+        let latest = self
+            .key_versions(&r.key())
+            .next_back()
+            .map(|(l, _)| l.version)
+            == Some(r.version);
+        BundleMeta {
+            bundle: *r,
+            usage: info.usage,
+            pin: self.pin_status(&r.key()),
+            latest,
+            record: info.record.clone(),
+        }
     }
 
     pub(crate) fn metas(&self) -> Vec<BundleMeta> {
@@ -420,7 +457,9 @@ impl State {
     /// An ELF may be deleted: no readable version references it, none is held, and no unreadable
     /// version could.
     pub(crate) fn elf_collectable(&self, image_id: &B256) -> bool {
-        self.unknown_refs == 0 && !self.elf_refs.contains_key(image_id) && !self.elf_holds.contains_key(image_id)
+        self.unknown_refs == 0
+            && !self.elf_refs.contains_key(image_id)
+            && !self.elf_holds.contains_key(image_id)
     }
 }
 
@@ -456,7 +495,10 @@ pub struct Store {
 
 impl std::fmt::Debug for Store {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Store").field("root", &self.inner.root).field("identity", &self.inner.identity).finish()
+        f.debug_struct("Store")
+            .field("root", &self.inner.root)
+            .field("identity", &self.inner.identity)
+            .finish()
     }
 }
 
@@ -473,7 +515,9 @@ pub(crate) fn dir_error(e: io::Error, path: &Path) -> StoreError {
 /// A failure walking below `bundles/`: an absent directory is a missing entry (`missing`).
 fn below_bundles(e: io::Error, path: &Path, missing: &Path) -> StoreError {
     if is_enoent(&e) {
-        StoreError::Missing { path: missing.to_path_buf() }
+        StoreError::Missing {
+            path: missing.to_path_buf(),
+        }
     } else {
         dir_error(e, path)
     }
@@ -492,7 +536,10 @@ impl Inner {
     /// opened (not unmounted, not replaced).
     pub(crate) fn check_usable(&self) -> Result<(), StoreError> {
         if self.is_poisoned() {
-            return Err(StoreError::unavailable(UnavailableKind::Poisoned, &self.root));
+            return Err(StoreError::unavailable(
+                UnavailableKind::Poisoned,
+                &self.root,
+            ));
         }
         self.check_root()
     }
@@ -513,7 +560,10 @@ impl Inner {
                 .and_then(PinState::readable)
                 .is_some_and(|rec| rec.bundle_version == r.version);
             if !pinned {
-                return Err(StoreError::unavailable(UnavailableKind::Poisoned, &self.root));
+                return Err(StoreError::unavailable(
+                    UnavailableKind::Poisoned,
+                    &self.root,
+                ));
             }
         }
         self.check_root()
@@ -527,8 +577,14 @@ impl Inner {
         let id = crate::fsutil::path_stat(&self.root).map(|s| (s.dev, s.ino));
         match id {
             Ok(id) if id == self.root_id => Ok(()),
-            Ok(_) => Err(StoreError::unavailable(UnavailableKind::RootChanged, &self.root)),
-            Err(e) if is_enoent(&e) => Err(StoreError::unavailable(UnavailableKind::RootAbsent, &self.root)),
+            Ok(_) => Err(StoreError::unavailable(
+                UnavailableKind::RootChanged,
+                &self.root,
+            )),
+            Err(e) if is_enoent(&e) => Err(StoreError::unavailable(
+                UnavailableKind::RootAbsent,
+                &self.root,
+            )),
             Err(e) => Err(StoreError::io(e, &self.root)),
         }
     }
@@ -594,7 +650,9 @@ impl Inner {
     fn walk(&self, names: &[String], missing: &Path) -> Result<Dir, StoreError> {
         let mut d = self.bundles()?;
         for name in names {
-            d = d.sub(name).map_err(|e| below_bundles(e, &d.child(name), missing))?;
+            d = d
+                .sub(name)
+                .map_err(|e| below_bundles(e, &d.child(name), missing))?;
         }
         Ok(d)
     }
@@ -603,14 +661,22 @@ impl Inner {
     /// (or its job or descriptor directory) is absent, `Unavailable` when `bundles/` is, `BadLayout`
     /// when any level is a symlink or not a directory.
     pub(crate) fn open_key(&self, k: &BundleKey) -> Result<Dir, StoreError> {
-        let names = [b256_name(&k.job_id), b256_name(&k.descriptor_hash), addr_name(&k.prover)];
+        let names = [
+            b256_name(&k.job_id),
+            b256_name(&k.descriptor_hash),
+            addr_name(&k.prover),
+        ];
         self.walk(&names, &self.key_path(k))
     }
 
     /// A version's directory, as [`Inner::open_key`].
     pub(crate) fn open_version(&self, r: &BundleRef) -> Result<Dir, StoreError> {
-        let names =
-            [b256_name(&r.job_id), b256_name(&r.descriptor_hash), addr_name(&r.prover), version_name(r.version)];
+        let names = [
+            b256_name(&r.job_id),
+            b256_name(&r.descriptor_hash),
+            addr_name(&r.prover),
+            version_name(r.version),
+        ];
         self.walk(&names, &self.version_path(r))
     }
 
@@ -623,7 +689,9 @@ impl Inner {
             Err(e) => return e,
         };
         match (now.fstat(), vdir.fstat()) {
-            (Ok(a), Ok(b)) if (a.dev, a.ino) == (b.dev, b.ino) => StoreError::corrupt(Defect::FileMissing, file),
+            (Ok(a), Ok(b)) if (a.dev, a.ino) == (b.dev, b.ino) => {
+                StoreError::corrupt(Defect::FileMissing, file)
+            }
             // Another directory took the version's name meanwhile: never a verdict on this bundle.
             (Ok(_), Ok(_)) => StoreError::unavailable(UnavailableKind::NotFound, file),
             (Err(e), _) | (_, Err(e)) => StoreError::io(e, file),
@@ -632,14 +700,19 @@ impl Inner {
 
     /// Reads and parses a version's `bundle.json` through its directory fd, checking its format and
     /// that it belongs where it is stored (key and version). Returns it with the sha256 of its bytes.
-    pub(crate) fn load_record_in(&self, vdir: &Dir, r: &BundleRef) -> Result<(BundleV1, B256), StoreError> {
+    pub(crate) fn load_record_in(
+        &self,
+        vdir: &Dir,
+        r: &BundleRef,
+    ) -> Result<(BundleV1, B256), StoreError> {
         let p = vdir.child(BUNDLE_JSON);
         let bytes = match read_capped(vdir, BUNDLE_JSON, MAX_BUNDLE_JSON_BYTES) {
             Ok(b) => b,
             Err(ReadError::Io(e)) if is_enoent(&e) => return Err(self.vanished(r, vdir, &p)),
             Err(e) => return Err(entry_read_error(e, &p)),
         };
-        let b: BundleV1 = serde_json::from_slice(&bytes).map_err(|_| StoreError::corrupt(Defect::Unparseable, &p))?;
+        let b: BundleV1 = serde_json::from_slice(&bytes)
+            .map_err(|_| StoreError::corrupt(Defect::Unparseable, &p))?;
         if b.format_version != BUNDLE_FORMAT_VERSION {
             return Err(StoreError::corrupt(Defect::FormatVersion, &p));
         }
@@ -653,7 +726,12 @@ impl Inner {
     }
 
     /// `w.bin` is a regular file of `w_len` bytes (no hashing).
-    pub(crate) fn check_w_in(&self, vdir: &Dir, r: &BundleRef, w_len: u64) -> Result<(), StoreError> {
+    pub(crate) fn check_w_in(
+        &self,
+        vdir: &Dir,
+        r: &BundleRef,
+        w_len: u64,
+    ) -> Result<(), StoreError> {
         let p = vdir.child(W_BIN);
         match vdir.stat(W_BIN) {
             Ok(s) if s.kind == Kind::File && s.len == w_len => Ok(()),
@@ -692,7 +770,9 @@ impl Inner {
     }
 
     fn avail_bytes(&self) -> Result<u64, StoreError> {
-        self.root_dir.avail_bytes().map_err(|e| StoreError::io(e, &self.root))
+        self.root_dir
+            .avail_bytes()
+            .map_err(|e| StoreError::io(e, &self.root))
     }
 
     /// Refuses a write of `add` that would cross the quota or the free-space floor. The floor
@@ -756,7 +836,12 @@ impl Inner {
 
     /// Opens `parent/name`, creating it if absent; a new directory's entry is fsynced into its
     /// parent before it is used.
-    pub(crate) fn ensure_sub(&self, st: &mut State, parent: &Dir, name: &str) -> Result<Dir, StoreError> {
+    pub(crate) fn ensure_sub(
+        &self,
+        st: &mut State,
+        parent: &Dir,
+        name: &str,
+    ) -> Result<Dir, StoreError> {
         let path = parent.child(name);
         match parent.sub(name) {
             Ok(d) => return Ok(d),
@@ -764,9 +849,13 @@ impl Inner {
             Err(e) => return Err(dir_error(e, &path)),
         }
         self.admit(st, Usage::new(0, 1))?;
-        parent.mkdir(name).map_err(|e| self.failed(e, &path, false))?;
+        parent
+            .mkdir(name)
+            .map_err(|e| self.failed(e, &path, false))?;
         st.durable.add(Usage::new(0, 1));
-        parent.fsync().map_err(|e| self.failed(e, parent.path(), true))?;
+        parent
+            .fsync()
+            .map_err(|e| self.failed(e, parent.path(), true))?;
         parent.sub(name).map_err(|e| dir_error(e, &path))
     }
 
@@ -774,8 +863,16 @@ impl Inner {
     /// fsync, rename, fsync of the root) before the number is used, so no number is ever reused.
     pub(crate) fn reserve_version(&self, st: &mut State) -> Result<u32, StoreError> {
         let v = st.next_version;
-        let next = v.checked_add(1).ok_or(StoreError::Rejected(Reject::VersionsExhausted))?;
-        self.write_atomic(st, &self.root_dir, NEXT_VERSION, next.to_string().as_bytes(), 0o600)?;
+        let next = v
+            .checked_add(1)
+            .ok_or(StoreError::Rejected(Reject::VersionsExhausted))?;
+        self.write_atomic(
+            st,
+            &self.root_dir,
+            NEXT_VERSION,
+            next.to_string().as_bytes(),
+            0o600,
+        )?;
         st.next_version = next;
         Ok(v)
     }
@@ -808,7 +905,10 @@ impl Inner {
             Err(e) => return Err(StoreError::io(e, &path)),
         };
         let tmp = self.tmp()?;
-        let grave = format!("{}.del", crate::fsutil::random_name().map_err(|e| StoreError::io(e, tmp.path()))?);
+        let grave = format!(
+            "{}.del",
+            crate::fsutil::random_name().map_err(|e| StoreError::io(e, tmp.path()))?
+        );
         match parent.rename_to(name, &tmp, &grave, true) {
             Ok(()) => {}
             Err(e) if is_enoent(&e) => return Ok(None),
@@ -817,7 +917,9 @@ impl Inner {
         st.durable.sub(u);
         st.transient.add(u);
         on_renamed(st);
-        parent.fsync().map_err(|e| self.failed(e, parent.path(), true))?;
+        parent
+            .fsync()
+            .map_err(|e| self.failed(e, parent.path(), true))?;
         let res = tmp.remove_tree(&grave);
         st.transient.sub(u);
         // What a failed removal left is real usage until the next open empties `tmp/`.
@@ -831,8 +933,14 @@ impl Inner {
     /// Removes the key's directory and its parents while they are empty, never through a symlink.
     pub(crate) fn prune_empty(&self, st: &mut State, k: &BundleKey) -> Result<(), StoreError> {
         let bundles = self.bundles()?;
-        let (jn, dn, pn) = (b256_name(&k.job_id), b256_name(&k.descriptor_hash), addr_name(&k.prover));
-        let Some(job) = self.real_sub(&bundles, &jn)? else { return Ok(()) };
+        let (jn, dn, pn) = (
+            b256_name(&k.job_id),
+            b256_name(&k.descriptor_hash),
+            addr_name(&k.prover),
+        );
+        let Some(job) = self.real_sub(&bundles, &jn)? else {
+            return Ok(());
+        };
         if let Some(desc) = self.real_sub(&job, &dn)? {
             if !self.rmdir_if_empty(st, &desc, &pn)? {
                 return Ok(());
@@ -862,7 +970,14 @@ impl Inner {
                 Ok(true)
             }
             Err(e) if is_enoent(&e) => Ok(true),
-            Err(e) if matches!(errno(&e), Some(errc::ENOTEMPTY | errc::EEXIST | errc::ENOTDIR)) => Ok(false),
+            Err(e)
+                if matches!(
+                    errno(&e),
+                    Some(errc::ENOTEMPTY | errc::EEXIST | errc::ENOTDIR)
+                ) =>
+            {
+                Ok(false)
+            }
             Err(e) => Err(self.failed(e, &parent.child(name), false)),
         }
     }
@@ -900,7 +1015,8 @@ impl Inner {
                 }
                 continue;
             }
-            l.durable.add(self.root_dir.tree_usage_opt(name).map_err(io)?);
+            l.durable
+                .add(self.root_dir.tree_usage_opt(name).map_err(io)?);
         }
         self.load_pins(&mut l)?;
         self.load_bundles(&mut l)?;
@@ -909,7 +1025,10 @@ impl Inner {
 
     fn load_bundles(&self, l: &mut Loaded) -> Result<(), StoreError> {
         fn unexpected(l: &mut Loaded, path: PathBuf) {
-            l.anomalies.push(Anomaly { path, kind: AnomalyKind::UnexpectedEntry });
+            l.anomalies.push(Anomaly {
+                path,
+                kind: AnomalyKind::UnexpectedEntry,
+            });
         }
         /// The subdirectory for an entry whose name parses; an anomaly otherwise (a symlink is one).
         fn descend<T>(
@@ -936,17 +1055,31 @@ impl Inner {
         let list = |d: &Dir| d.entries().map_err(|e| StoreError::io(e, d.path()));
         let bundles = self.bundles()?;
         for je in list(&bundles)? {
-            let Some((job_id, job)) = descend(l, &bundles, &je, parse_b256_name)? else { continue };
+            let Some((job_id, job)) = descend(l, &bundles, &je, parse_b256_name)? else {
+                continue;
+            };
             for de in list(&job)? {
-                let Some((descriptor_hash, desc)) = descend(l, &job, &de, parse_b256_name)? else { continue };
+                let Some((descriptor_hash, desc)) = descend(l, &job, &de, parse_b256_name)? else {
+                    continue;
+                };
                 for pe in list(&desc)? {
-                    let Some((prover, key_dir)) = descend(l, &desc, &pe, parse_addr_name)? else { continue };
+                    let Some((prover, key_dir)) = descend(l, &desc, &pe, parse_addr_name)? else {
+                        continue;
+                    };
                     for ve in list(&key_dir)? {
-                        let Some((version, vdir)) = descend(l, &key_dir, &ve, parse_version_name)? else {
+                        let Some((version, vdir)) = descend(l, &key_dir, &ve, parse_version_name)?
+                        else {
                             continue;
                         };
-                        let r = BundleRef { job_id, descriptor_hash, prover, version };
-                        let usage = key_dir.tree_usage(&ve.name).map_err(|e| StoreError::io(e, vdir.path()))?;
+                        let r = BundleRef {
+                            job_id,
+                            descriptor_hash,
+                            prover,
+                            version,
+                        };
+                        let usage = key_dir
+                            .tree_usage(&ve.name)
+                            .map_err(|e| StoreError::io(e, vdir.path()))?;
                         let record = self.summarize(&vdir, &r, &l.pins)?;
                         l.max_version = l.max_version.max(version);
                         l.versions.insert(r, VersionInfo { usage, record });
@@ -962,19 +1095,30 @@ impl Inner {
         for e in pins.entries().map_err(|e| StoreError::io(e, pins.path()))? {
             let p = pins.child(&e.name);
             let Some(key) = e.utf8().and_then(parse_pin_name) else {
-                l.anomalies.push(Anomaly { path: p, kind: AnomalyKind::UnexpectedEntry });
+                l.anomalies.push(Anomaly {
+                    path: p,
+                    kind: AnomalyKind::UnexpectedEntry,
+                });
                 continue;
             };
             let rec = match read_capped(&pins, &e.name, MAX_SMALL_RECORD_BYTES) {
-                Ok(b) => serde_json::from_slice::<PinRecord>(&b).ok().filter(|r| BundleKey::of_pin(r) == key),
+                Ok(b) => serde_json::from_slice::<PinRecord>(&b)
+                    .ok()
+                    .filter(|r| BundleKey::of_pin(r) == key),
                 Err(ReadError::Io(err)) if is_enoent(&err) => continue,
                 Err(ReadError::Io(err)) => return Err(StoreError::io(err, &p)),
                 Err(ReadError::TooLarge | ReadError::NotRegular) => None,
             };
             let state = match rec {
-                Some(rec) => PinState::Readable { rec, durable_here: false },
+                Some(rec) => PinState::Readable {
+                    rec,
+                    durable_here: false,
+                },
                 None => {
-                    l.anomalies.push(Anomaly { path: p, kind: AnomalyKind::UnreadablePin });
+                    l.anomalies.push(Anomaly {
+                        path: p,
+                        kind: AnomalyKind::UnreadablePin,
+                    });
                     PinState::Unknown { last: None }
                 }
             };
@@ -998,7 +1142,10 @@ pub(crate) fn entry_read_error(e: ReadError, p: &Path) -> StoreError {
 /// The record checks shared by `finish` and `read`: the descriptor hashes to `descriptor_hash`
 /// (with the caller's hash function), and every po2 result is unique with a journal of at most
 /// 32 KiB hashing to its `journal_sha256`.
-pub(crate) fn check_record(b: &BundleV1, descriptor_hash_fn: &dyn Fn(&[u8]) -> Option<B256>) -> Result<(), Defect> {
+pub(crate) fn check_record(
+    b: &BundleV1,
+    descriptor_hash_fn: &dyn Fn(&[u8]) -> Option<B256>,
+) -> Result<(), Defect> {
     let d = decode_hex(&b.descriptor_hex).ok_or(Defect::DescriptorHex)?;
     if descriptor_hash_fn(&d) != Some(b.descriptor_hash) {
         return Err(Defect::DescriptorHash);
@@ -1028,7 +1175,11 @@ pub(crate) fn finalize(h: Sha256) -> B256 {
 }
 
 /// Streams `f` to its end into both hashers; returns the bytes read.
-pub(crate) fn hash_into(f: &mut File, w_hash: &mut Sha256, input_hash: &mut Sha256) -> io::Result<u64> {
+pub(crate) fn hash_into(
+    f: &mut File,
+    w_hash: &mut Sha256,
+    input_hash: &mut Sha256,
+) -> io::Result<u64> {
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     let mut total = 0u64;
     loop {
@@ -1046,10 +1197,16 @@ pub(crate) fn hash_into(f: &mut File, w_hash: &mut Sha256, input_hash: &mut Sha2
 
 /// The root checks shared by `open` and `init`: a real directory (never a symlink) on an accepted
 /// filesystem and, when required, a mount point. Writes nothing.
-fn open_root(root: &Path, require_dedicated_mount: bool, allow_any_filesystem: bool) -> Result<(Dir, (u64, Ino)), StoreError> {
+fn open_root(
+    root: &Path,
+    require_dedicated_mount: bool,
+    allow_any_filesystem: bool,
+) -> Result<(Dir, (u64, Ino)), StoreError> {
     let unavailable = |kind| StoreError::unavailable(kind, root);
     match std::fs::symlink_metadata(root) {
-        Ok(m) if m.file_type().is_symlink() => return Err(unavailable(UnavailableKind::SymlinkRoot)),
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(unavailable(UnavailableKind::SymlinkRoot))
+        }
         Ok(m) if !m.is_dir() => return Err(unavailable(UnavailableKind::NotADirectory)),
         Ok(_) => {}
         Err(e) if is_enoent(&e) => return Err(unavailable(UnavailableKind::RootAbsent)),
@@ -1063,7 +1220,9 @@ fn open_root(root: &Path, require_dedicated_mount: bool, allow_any_filesystem: b
     })?;
     let f_type = dir.fs_type().map_err(|e| StoreError::io(e, root))?;
     if !allow_any_filesystem && !supported_fs_type(f_type) {
-        return Err(unavailable(UnavailableKind::UnsupportedFilesystem { f_type }));
+        return Err(unavailable(UnavailableKind::UnsupportedFilesystem {
+            f_type,
+        }));
     }
     let st = dir.fstat().map_err(|e| StoreError::io(e, root))?;
     if require_dedicated_mount && !is_mount_root(&dir).map_err(|e| StoreError::io(e, root))? {
@@ -1094,16 +1253,35 @@ fn take_lock(root: &Path, dir: &Dir, create: bool) -> Result<File, StoreError> {
         Ok(f) => f,
         Err(e) if is_enoent(&e) => {
             // Not an initialised store (an unmounted mount point looks like this): never written to.
-            let has_identity = dir.stat_opt(IDENTITY).map_err(|e| StoreError::io(e, root))?.is_some();
-            let kind = if has_identity { UnavailableKind::BadLayout } else { UnavailableKind::IdentityMissing };
-            return Err(StoreError::unavailable(kind, if has_identity { &lock_path } else { root }));
+            let has_identity = dir
+                .stat_opt(IDENTITY)
+                .map_err(|e| StoreError::io(e, root))?
+                .is_some();
+            let kind = if has_identity {
+                UnavailableKind::BadLayout
+            } else {
+                UnavailableKind::IdentityMissing
+            };
+            return Err(StoreError::unavailable(
+                kind,
+                if has_identity { &lock_path } else { root },
+            ));
         }
-        Err(e) if matches!(errno(&e), Some(errc::ELOOP | errc::EISDIR | errc::ENXIO | errc::ENOTDIR)) => {
+        Err(e)
+            if matches!(
+                errno(&e),
+                Some(errc::ELOOP | errc::EISDIR | errc::ENXIO | errc::ENOTDIR)
+            ) =>
+        {
             return Err(StoreError::layout(&lock_path))
         }
         Err(e) => return Err(StoreError::io(e, &lock_path)),
     };
-    if fstat_file(&lock).map_err(|e| StoreError::io(e, &lock_path))?.kind != Kind::File {
+    if fstat_file(&lock)
+        .map_err(|e| StoreError::io(e, &lock_path))?
+        .kind
+        != Kind::File
+    {
         return Err(StoreError::layout(&lock_path));
     }
     match lock.try_lock() {
@@ -1115,30 +1293,49 @@ fn take_lock(root: &Path, dir: &Dir, create: bool) -> Result<File, StoreError> {
             let _ = crate::fsutil::label_no_read_up(&lock);
             Ok(lock)
         }
-        Err(TryLockError::WouldBlock) => Err(StoreError::unavailable(UnavailableKind::LockHeld, root)),
+        Err(TryLockError::WouldBlock) => {
+            Err(StoreError::unavailable(UnavailableKind::LockHeld, root))
+        }
         Err(TryLockError::Error(e)) => Err(StoreError::io(e, &lock_path)),
     }
 }
 
 /// Reads and checks `identity.json` against what this miner expects.
-fn read_identity(root: &Path, dir: &Dir, want: &ExpectedIdentity) -> Result<StoreIdentity, StoreError> {
+fn read_identity(
+    root: &Path,
+    dir: &Dir,
+    want: &ExpectedIdentity,
+) -> Result<StoreIdentity, StoreError> {
     let p = root.join(IDENTITY);
     let unavailable = |kind| StoreError::unavailable(kind, &p);
     let bytes = match read_capped(dir, IDENTITY, MAX_SMALL_RECORD_BYTES) {
         Ok(b) => b,
-        Err(ReadError::Io(e)) if is_enoent(&e) => return Err(unavailable(UnavailableKind::IdentityMissing)),
+        Err(ReadError::Io(e)) if is_enoent(&e) => {
+            return Err(unavailable(UnavailableKind::IdentityMissing))
+        }
         Err(ReadError::Io(e)) => return Err(StoreError::io(e, &p)),
-        Err(ReadError::TooLarge | ReadError::NotRegular) => return Err(unavailable(UnavailableKind::IdentityInvalid)),
+        Err(ReadError::TooLarge | ReadError::NotRegular) => {
+            return Err(unavailable(UnavailableKind::IdentityInvalid))
+        }
     };
-    let f: IdentityFile = serde_json::from_slice(&bytes).map_err(|_| unavailable(UnavailableKind::IdentityInvalid))?;
+    let f: IdentityFile = serde_json::from_slice(&bytes)
+        .map_err(|_| unavailable(UnavailableKind::IdentityInvalid))?;
     if f.store_format != STORE_FORMAT_VERSION || !is_uuid(&f.store_uuid) {
         return Err(unavailable(UnavailableKind::IdentityInvalid));
     }
-    if f.chain_id != want.chain_id || f.router != want.router || f.prover != want.prover || f.store_uuid != want.store_uuid
+    if f.chain_id != want.chain_id
+        || f.router != want.router
+        || f.prover != want.prover
+        || f.store_uuid != want.store_uuid
     {
         return Err(unavailable(UnavailableKind::IdentityMismatch));
     }
-    Ok(StoreIdentity { store_uuid: f.store_uuid, chain_id: f.chain_id, router: f.router, prover: f.prover })
+    Ok(StoreIdentity {
+        store_uuid: f.store_uuid,
+        chain_id: f.chain_id,
+        router: f.router,
+        prover: f.prover,
+    })
 }
 
 /// `init` may run here: no identity yet, and nothing but `.lock`, `lost+found` and what an
@@ -1174,13 +1371,20 @@ impl Store {
     /// writes `next_version` and, last, `identity.json`, each durably: an interrupted `init` leaves
     /// no identity, and running it again finishes it. Every other failure is
     /// [`StoreError::Unavailable`].
-    pub fn init(root: impl AsRef<Path>, identity: &StoreIdentityInit) -> Result<StoreIdentity, StoreError> {
+    pub fn init(
+        root: impl AsRef<Path>,
+        identity: &StoreIdentityInit,
+    ) -> Result<StoreIdentity, StoreError> {
         let root = root.as_ref();
         Store::init_inner(root, identity).map_err(|e| e.only_unavailable(root))
     }
 
     fn init_inner(root: &Path, want: &StoreIdentityInit) -> Result<StoreIdentity, StoreError> {
-        let (dir, _) = open_root(root, want.require_dedicated_mount, want.allow_any_filesystem)?;
+        let (dir, _) = open_root(
+            root,
+            want.require_dedicated_mount,
+            want.allow_any_filesystem,
+        )?;
         // Refused before anything is written (not even `.lock`), and checked again under the lock.
         initialisable(root, &dir)?;
         let _lock = take_lock(root, &dir, true)?;
@@ -1202,7 +1406,8 @@ impl Store {
         }
         let tmp = dir.sub(TMP).map_err(|e| dir_error(e, &root.join(TMP)))?;
         for e in tmp.entries().map_err(|e| io(e, tmp.path()))? {
-            tmp.remove_tree(&e.name).map_err(|err| io(err, &tmp.child(&e.name)))?;
+            tmp.remove_tree(&e.name)
+                .map_err(|err| io(err, &tmp.child(&e.name)))?;
         }
         let staged = |s: Staged| io(s.err, &s.path);
         write_file_atomic(&tmp, &dir, NEXT_VERSION, b"1", 0o600).map_err(staged)?;
@@ -1215,7 +1420,12 @@ impl Store {
         };
         let json = serde_json::to_vec_pretty(&f).expect("identity serializes");
         write_file_atomic(&tmp, &dir, IDENTITY, &json, 0o444).map_err(staged)?;
-        Ok(StoreIdentity { store_uuid: f.store_uuid, chain_id: f.chain_id, router: f.router, prover: f.prover })
+        Ok(StoreIdentity {
+            store_uuid: f.store_uuid,
+            chain_id: f.chain_id,
+            router: f.router,
+            prover: f.prover,
+        })
     }
 
     /// Opens the store at `root`. Never creates or initialises anything: a directory that is not
@@ -1229,29 +1439,46 @@ impl Store {
     /// from `tmp/`; scans usage, every version and every pin; and repairs a lost or stale
     /// `next_version`. Every error is [`StoreError::Unavailable`]. Eviction stays disabled until
     /// [`Store::mark_recovery_scan_complete`].
-    pub fn open(root: impl AsRef<Path>, identity: &ExpectedIdentity, opts: StoreOptions) -> Result<Store, StoreError> {
+    pub fn open(
+        root: impl AsRef<Path>,
+        identity: &ExpectedIdentity,
+        opts: StoreOptions,
+    ) -> Result<Store, StoreError> {
         let root = root.as_ref();
         Store::open_inner(root, identity, opts).map_err(|e| e.only_unavailable(root))
     }
 
-    fn open_inner(root: &Path, want: &ExpectedIdentity, opts: StoreOptions) -> Result<Store, StoreError> {
-        let (root_dir, root_id) = open_root(root, opts.require_dedicated_mount, opts.allow_any_filesystem)?;
+    fn open_inner(
+        root: &Path,
+        want: &ExpectedIdentity,
+        opts: StoreOptions,
+    ) -> Result<Store, StoreError> {
+        let (root_dir, root_id) = open_root(
+            root,
+            opts.require_dedicated_mount,
+            opts.allow_any_filesystem,
+        )?;
         let lock = take_lock(root, &root_dir, false)?;
         let ident = read_identity(root, &root_dir, want)?;
         for a in AREAS {
             let p = root.join(a);
             match root_dir.sub(a) {
                 Ok(_) => {}
-                Err(e) if is_enoent(&e) || is_not_a_real_dir(&e) => return Err(StoreError::layout(&p)),
+                Err(e) if is_enoent(&e) || is_not_a_real_dir(&e) => {
+                    return Err(StoreError::layout(&p))
+                }
                 Err(e) => return Err(StoreError::io(e, &p)),
             }
         }
 
         // Interrupted writes never became versions: drop them.
-        let tmp = root_dir.sub(TMP).map_err(|e| dir_error(e, &root.join(TMP)))?;
+        let tmp = root_dir
+            .sub(TMP)
+            .map_err(|e| dir_error(e, &root.join(TMP)))?;
         let mut tmp_entries_removed = 0;
         for e in tmp.entries().map_err(|e| StoreError::io(e, tmp.path()))? {
-            tmp.remove_tree(&e.name).map_err(|err| StoreError::io(err, &tmp.child(&e.name)))?;
+            tmp.remove_tree(&e.name)
+                .map_err(|err| StoreError::io(err, &tmp.child(&e.name)))?;
             tmp_entries_removed += 1;
         }
 
@@ -1273,10 +1500,14 @@ impl Store {
 
         // Versions come from one store-wide counter, persisted before each version is begun, so a
         // number is never reused even after its bundle is evicted or deleted.
-        let floor = max_version.checked_add(1).ok_or_else(|| StoreError::layout(&root.join(BUNDLES)))?;
+        let floor = max_version
+            .checked_add(1)
+            .ok_or_else(|| StoreError::layout(&root.join(BUNDLES)))?;
         let counter_path = root.join(NEXT_VERSION);
         let counter = match read_capped(&inner.root_dir, NEXT_VERSION, MAX_SMALL_RECORD_BYTES) {
-            Ok(b) => std::str::from_utf8(&b).ok().and_then(|s| s.trim().parse::<u32>().ok()),
+            Ok(b) => std::str::from_utf8(&b)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok()),
             Err(ReadError::Io(e)) if is_enoent(&e) => None,
             Err(ReadError::Io(e)) => return Err(StoreError::io(e, &counter_path)),
             Err(ReadError::NotRegular) => return Err(StoreError::layout(&counter_path)),
@@ -1288,11 +1519,22 @@ impl Store {
         };
         st.next_version = next;
         if recovered {
-            inner.write_atomic(&mut st, &inner.root_dir, NEXT_VERSION, next.to_string().as_bytes(), 0o600)?;
+            inner.write_atomic(
+                &mut st,
+                &inner.root_dir,
+                NEXT_VERSION,
+                next.to_string().as_bytes(),
+                0o600,
+            )?;
         }
-        inner.open_report = OpenReport { tmp_entries_removed, version_counter_recovered: recovered };
+        inner.open_report = OpenReport {
+            tmp_entries_removed,
+            version_counter_recovered: recovered,
+        };
         *inner.state.get_mut().unwrap_or_else(|e| e.into_inner()) = st;
-        Ok(Store { inner: Arc::new(inner) })
+        Ok(Store {
+            inner: Arc::new(inner),
+        })
     }
 
     pub fn identity(&self) -> &StoreIdentity {
@@ -1329,7 +1571,12 @@ impl Store {
         let _st = self.inner.state();
         let mut u = Usage::default();
         for name in OWNED {
-            u.add(self.inner.root_dir.tree_usage_opt(name).map_err(|e| StoreError::io(e, &self.inner.root.join(name)))?);
+            u.add(
+                self.inner
+                    .root_dir
+                    .tree_usage_opt(name)
+                    .map_err(|e| StoreError::io(e, &self.inner.root.join(name)))?,
+            );
         }
         Ok(u)
     }
@@ -1343,7 +1590,12 @@ impl Store {
 
     /// Every complete version of a key, ascending, from disk. A version name that is not a real
     /// directory (a planted symlink) is [`UnavailableKind::BadLayout`].
-    pub fn versions(&self, job_id: B256, descriptor_hash: B256, prover: Address) -> Result<Vec<u32>, StoreError> {
+    pub fn versions(
+        &self,
+        job_id: B256,
+        descriptor_hash: B256,
+        prover: Address,
+    ) -> Result<Vec<u32>, StoreError> {
         self.inner.check_usable()?;
         let k = BundleKey::new(job_id, descriptor_hash, prover);
         let dir = match self.inner.open_key(&k) {
@@ -1353,7 +1605,9 @@ impl Store {
         };
         let mut v = Vec::new();
         for e in dir.entries().map_err(|e| StoreError::io(e, dir.path()))? {
-            let Some(n) = e.utf8().and_then(parse_version_name) else { continue };
+            let Some(n) = e.utf8().and_then(parse_version_name) else {
+                continue;
+            };
             if e.kind != Kind::Dir {
                 return Err(StoreError::layout(&dir.child(&e.name)));
             }
@@ -1366,11 +1620,18 @@ impl Store {
     /// The highest complete version of a key; [`StoreError::Missing`] when there is none. A
     /// version is complete once its directory exists (it appears by one rename); whether it reads
     /// back cleanly is [`Store::read`]'s question.
-    pub fn latest(&self, job_id: B256, descriptor_hash: B256, prover: Address) -> Result<BundleRef, StoreError> {
+    pub fn latest(
+        &self,
+        job_id: B256,
+        descriptor_hash: B256,
+        prover: Address,
+    ) -> Result<BundleRef, StoreError> {
         let k = BundleKey::new(job_id, descriptor_hash, prover);
         match self.versions(job_id, descriptor_hash, prover)?.last() {
             Some(&v) => Ok(k.at(v)),
-            None => Err(StoreError::Missing { path: self.inner.key_path(&k) }),
+            None => Err(StoreError::Missing {
+                path: self.inner.key_path(&k),
+            }),
         }
     }
 
@@ -1386,7 +1647,8 @@ impl Store {
     ) -> Result<BundleV1, StoreError> {
         self.inner.check_readable(r)?;
         let (vdir, b) = self.inner.read_version(r)?;
-        check_record(&b, descriptor_hash_fn).map_err(|d| StoreError::corrupt(d, &vdir.child(BUNDLE_JSON)))?;
+        check_record(&b, descriptor_hash_fn)
+            .map_err(|d| StoreError::corrupt(d, &vdir.child(BUNDLE_JSON)))?;
         self.inner.check_w_in(&vdir, r, b.w_len)?;
         Ok(b)
     }
@@ -1401,7 +1663,9 @@ impl Store {
         let mut f = match vdir.open_ro(W_BIN) {
             Ok(f) => f,
             Err(e) if is_enoent(&e) => return Err(self.inner.vanished(r, &vdir, &p)),
-            Err(e) if errno(&e) == Some(errc::ELOOP) => return Err(StoreError::corrupt(Defect::NotRegularFile, &p)),
+            Err(e) if errno(&e) == Some(errc::ELOOP) => {
+                return Err(StoreError::corrupt(Defect::NotRegularFile, &p))
+            }
             Err(e) => return Err(StoreError::io(e, &p)),
         };
         let m = fstat_file(&f).map_err(|e| StoreError::io(e, &p))?;
@@ -1417,7 +1681,8 @@ impl Store {
         if let Some(p) = b.input_prefix() {
             input_hash.update(p);
         }
-        let total = hash_into(&mut f, &mut w_hash, &mut input_hash).map_err(|e| StoreError::io(e, &p))?;
+        let total =
+            hash_into(&mut f, &mut w_hash, &mut input_hash).map_err(|e| StoreError::io(e, &p))?;
         if total != b.w_len {
             return Err(StoreError::corrupt(Defect::WLength, &p));
         }
@@ -1427,7 +1692,8 @@ impl Store {
         if finalize(input_hash) != b.input_sha256 {
             return Err(StoreError::corrupt(Defect::InputHash, &p));
         }
-        f.seek(SeekFrom::Start(0)).map_err(|e| StoreError::io(e, &p))?;
+        f.seek(SeekFrom::Start(0))
+            .map_err(|e| StoreError::io(e, &p))?;
         Ok(f)
     }
 
@@ -1454,7 +1720,8 @@ impl Store {
         descriptor_hash_fn: &dyn Fn(&[u8]) -> Option<B256>,
         image_id_fn: &dyn Fn(&[u8]) -> Option<B256>,
     ) -> Result<BundleV1, StoreError> {
-        self.verify_with_elf(r, descriptor_hash_fn, image_id_fn).map(|(b, _)| b)
+        self.verify_with_elf(r, descriptor_hash_fn, image_id_fn)
+            .map(|(b, _)| b)
     }
 
     /// [`Store::verify`], also returning the verified ELF bytes.
@@ -1468,7 +1735,9 @@ impl Store {
         self.open_w(r)?;
         match self.inner.read_elf(&b.image_id, b.elf_sha256, image_id_fn) {
             Ok(elf) => Ok((b, elf)),
-            Err(StoreError::Missing { path }) => Err(StoreError::corrupt(Defect::ElfMissing, &path)),
+            Err(StoreError::Missing { path }) => {
+                Err(StoreError::corrupt(Defect::ElfMissing, &path))
+            }
             Err(e) => Err(e),
         }
     }

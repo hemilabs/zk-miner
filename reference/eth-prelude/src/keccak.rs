@@ -24,10 +24,12 @@ pub fn keccak256_concat(parts: &[&[u8]]) -> [u8; 32] {
 
 /// The root of an empty trie, `keccak256(rlp(""))` = `keccak256(0x80)`: the storage root of an
 /// account without storage, and of an absent account.
-pub const EMPTY_ROOT: [u8; 32] = crate::hex32("56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421");
+pub const EMPTY_ROOT: [u8; 32] =
+    crate::hex32("56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421");
 
 /// `keccak256("")`: the code hash of an account without code.
-pub const KECCAK_EMPTY: [u8; 32] = crate::hex32("c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470");
+pub const KECCAK_EMPTY: [u8; 32] =
+    crate::hex32("c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470");
 
 /// `keccak256(rlp([]))`: the ommers hash of every post-merge header.
 pub const EMPTY_OMMERS_HASH: [u8; 32] =

@@ -649,12 +649,38 @@ fn r4_a_failed_near_check_is_not_called_near() {
     let addr: SocketAddr = "52.216.0.1:443".parse().unwrap();
     let d = addr.ip();
     for (probe, says) in [
-        (FixedProbe::answering(ProbeOutcome::Failed("Operation not permitted".into())), "Operation not permitted"),
-        (FixedProbe::answering(ProbeOutcome::TimedOut), "silence is not taken as far"),
-        (FixedProbe::answering(ProbeOutcome::Unreachable), "no router past 2 hops"),
-        (FixedProbe::answering(ProbeOutcome::Icmp { kind: 3, code: 1, from: d }), "no router past 2 hops"),
-        (FixedProbe::answering(ProbeOutcome::Icmp { kind: 11, code: 0, from: d }), "no router past 2 hops"),
-        (FixedProbe::staged(vec![(1, Some(ProbeOutcome::Connected))], None), "no router past 2 hops"),
+        (
+            FixedProbe::answering(ProbeOutcome::Failed("Operation not permitted".into())),
+            "Operation not permitted",
+        ),
+        (
+            FixedProbe::answering(ProbeOutcome::TimedOut),
+            "silence is not taken as far",
+        ),
+        (
+            FixedProbe::answering(ProbeOutcome::Unreachable),
+            "no router past 2 hops",
+        ),
+        (
+            FixedProbe::answering(ProbeOutcome::Icmp {
+                kind: 3,
+                code: 1,
+                from: d,
+            }),
+            "no router past 2 hops",
+        ),
+        (
+            FixedProbe::answering(ProbeOutcome::Icmp {
+                kind: 11,
+                code: 0,
+                from: d,
+            }),
+            "no router past 2 hops",
+        ),
+        (
+            FixedProbe::staged(vec![(1, Some(ProbeOutcome::Connected))], None),
+            "no router past 2 hops",
+        ),
     ] {
         let p = NetPolicy::with_facts(NetMode::Public, facts.clone(), Vec::new())
             .with_near_probe(probe.clone());
@@ -664,13 +690,19 @@ fn r4_a_failed_near_check_is_not_called_near() {
             "{probe:?}: {e:?}"
         );
         let text = e.to_string();
-        assert!(text.contains("could not tell how near 52.216.0.1:443 is"), "{text}");
+        assert!(
+            text.contains("could not tell how near 52.216.0.1:443 is"),
+            "{text}"
+        );
         assert!(!text.contains("on its own network"), "{text}");
     }
     // A real near answer is still NearHop.
     let p = NetPolicy::with_facts(NetMode::Public, facts, Vec::new())
         .with_near_probe(FixedProbe::answering(ProbeOutcome::Connected));
-    assert!(matches!(p.vet_connection(addr), Err(Denied::NearHop { .. })));
+    assert!(matches!(
+        p.vet_connection(addr),
+        Err(Denied::NearHop { .. })
+    ));
 }
 
 /// The home router's own global IPv6 address (its WAN side, outside the delegated prefix) is a
@@ -706,7 +738,13 @@ fn a_destination_within_two_hops_is_refused_before_connecting() {
     for silent in [ProbeOutcome::Unreachable, ProbeOutcome::TimedOut] {
         let p = NetPolicy::with_facts(NetMode::Public, facts.clone(), Vec::new())
             .with_near_probe(FixedProbe::answering(silent.clone()));
-        assert!(matches!(p.vet_connection(cpe_wan), Err(Denied::NearCheckFailed { .. })), "{silent:?}");
+        assert!(
+            matches!(
+                p.vet_connection(cpe_wan),
+                Err(Denied::NearCheckFailed { .. })
+            ),
+            "{silent:?}"
+        );
     }
     // An IPv4-mapped destination is probed as the IPv4 address a socket connects to.
     let probe = FixedProbe::far();

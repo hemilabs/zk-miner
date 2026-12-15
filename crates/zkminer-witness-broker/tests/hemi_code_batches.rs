@@ -29,7 +29,13 @@ struct Published {
 }
 
 /// Lays out `bytes` as chunks of `chunk` bytes with a manifest at `manifest`, into `code`.
-fn publish(code: &mut HashMap<Address, Vec<u8>>, manifest: Address, first_chunk: u8, bytes: Vec<u8>, chunk: usize) -> Published {
+fn publish(
+    code: &mut HashMap<Address, Vec<u8>>,
+    manifest: Address,
+    first_chunk: u8,
+    bytes: Vec<u8>,
+    chunk: usize,
+) -> Published {
     let mut chunks = Vec::new();
     for (i, body) in bytes.chunks(chunk).enumerate() {
         let a = Address::repeat_byte(first_chunk + i as u8);
@@ -37,8 +43,15 @@ fn publish(code: &mut HashMap<Address, Vec<u8>>, manifest: Address, first_chunk:
         chunks.push(a);
     }
     let hash = sha256(&bytes);
-    code.insert(manifest, manifest_runtime_code(bytes.len() as u64, &hash, &chunks));
-    Published { manifest, bytes, sha256: B256::from(hash) }
+    code.insert(
+        manifest,
+        manifest_runtime_code(bytes.len() as u64, &hash, &chunks),
+    );
+    Published {
+        manifest,
+        bytes,
+        sha256: B256::from(hash),
+    }
 }
 
 /// The answer to one JSON-RPC call, or `None` for a method the mock does not serve.
@@ -47,11 +60,19 @@ fn answer(call: &Value, code: &HashMap<Address, Vec<u8>>) -> Value {
     let result = match call["method"].as_str().unwrap_or("") {
         "eth_chainId" => json!(format!("{CHAIN:#x}")),
         "eth_blockNumber" => json!("0x10"),
-        "eth_getBlockByNumber" | "eth_getBlockByHash" => json!({"number": "0x10", "hash": BLOCK_HASH, "timestamp": "0x1"}),
+        "eth_getBlockByNumber" | "eth_getBlockByHash" => {
+            json!({"number": "0x10", "hash": BLOCK_HASH, "timestamp": "0x1"})
+        }
         "eth_getCode" => {
-            assert_eq!(call["params"][1]["blockHash"], BLOCK_HASH, "every read is pinned to the block");
+            assert_eq!(
+                call["params"][1]["blockHash"], BLOCK_HASH,
+                "every read is pinned to the block"
+            );
             let a: Address = call["params"][0].as_str().unwrap().parse().unwrap();
-            json!(format!("0x{}", hex(code.get(&a).map_or(&[][..], |c| c.as_slice()))))
+            json!(format!(
+                "0x{}",
+                hex(code.get(&a).map_or(&[][..], |c| c.as_slice()))
+            ))
         }
         other => panic!("the mock node was asked for {other}"),
     };
@@ -64,7 +85,10 @@ fn hex(b: &[u8]) -> String {
 
 /// A node that refuses (HTTP 400) any batch of more than [`ENDPOINT_BATCH_LIMIT`] calls, and records
 /// the size of every batch it was sent and whether it took it.
-fn node(code: Arc<HashMap<Address, Vec<u8>>>, batches: Arc<Mutex<Vec<(usize, bool)>>>) -> impl Fn(zkminer_witness_broker::testkit::TestRequest) -> TestResponse + Send + Sync + 'static {
+fn node(
+    code: Arc<HashMap<Address, Vec<u8>>>,
+    batches: Arc<Mutex<Vec<(usize, bool)>>>,
+) -> impl Fn(zkminer_witness_broker::testkit::TestRequest) -> TestResponse + Send + Sync + 'static {
     move |req| {
         let body: Value = serde_json::from_slice(&req.body).expect("JSON-RPC body");
         match body {
@@ -74,24 +98,36 @@ fn node(code: Arc<HashMap<Address, Vec<u8>>>, batches: Arc<Mutex<Vec<(usize, boo
                 if !taken {
                     return TestResponse::status(400);
                 }
-                TestResponse::ok(serde_json::to_vec(&calls.iter().map(|c| answer(c, &code)).collect::<Vec<_>>()).unwrap())
+                TestResponse::ok(
+                    serde_json::to_vec(&calls.iter().map(|c| answer(c, &code)).collect::<Vec<_>>())
+                        .unwrap(),
+                )
             }
             call => TestResponse::ok(serde_json::to_vec(&answer(&call, &code)).unwrap()),
         }
     }
 }
 
-async fn fetch(client: &zkminer_witness_broker::client::BrokerClient, p: &Published) -> Result<FetchedArtifact, ArtifactFailure> {
+async fn fetch(
+    client: &zkminer_witness_broker::client::BrokerClient,
+    p: &Published,
+) -> Result<FetchedArtifact, ArtifactFailure> {
     let req = ArtifactRequest {
         job_key: B256::repeat_byte(1),
         caller: Address::repeat_byte(2),
-        source: ArtifactSource::HemiCode { chain_id: CHAIN, manifest: p.manifest },
+        source: ArtifactSource::HemiCode {
+            chain_id: CHAIN,
+            manifest: p.manifest,
+        },
         builder_type: 1,
         expected_sha256: Some(p.sha256),
         max_bytes: 1 << 20,
         held_lock: false,
     };
-    client.fetch_artifact(req, |_| async { true }).await.expect("control channel")
+    client
+        .fetch_artifact(req, |_| async { true })
+        .await
+        .expect("control channel")
 }
 
 #[cfg(unix)]
@@ -113,8 +149,20 @@ fn contents(a: &FetchedArtifact) -> Vec<u8> {
 #[tokio::test]
 async fn a_refused_batch_is_read_again_in_halves_and_the_size_is_kept() {
     let mut code = HashMap::new();
-    let first = publish(&mut code, Address::repeat_byte(0x05), 0x10, (0..1_000u32).map(|i| (i * 7) as u8).collect(), 100);
-    let second = publish(&mut code, Address::repeat_byte(0x06), 0x40, (0..900u32).map(|i| (i * 13) as u8).collect(), 100);
+    let first = publish(
+        &mut code,
+        Address::repeat_byte(0x05),
+        0x10,
+        (0..1_000u32).map(|i| (i * 7) as u8).collect(),
+        100,
+    );
+    let second = publish(
+        &mut code,
+        Address::repeat_byte(0x06),
+        0x40,
+        (0..900u32).map(|i| (i * 13) as u8).collect(),
+        100,
+    );
     let batches = Arc::new(Mutex::new(Vec::new()));
     let server = TestServer::start(node(Arc::new(code), batches.clone())).await;
 
@@ -123,23 +171,37 @@ async fn a_refused_batch_is_read_again_in_halves_and_the_size_is_kept() {
         "[artifacts]\nalias = \"mock\"\nurl = \"{}\"\nchain_id = {CHAIN}\nmax_requests_per_sec = 1000\nmax_builder_bytes = 33554432\ncidrs = [\"127.0.0.1/32\"]\n",
         server.url()
     );
-    let (client, _task) = start(dir.path(), &config_text(dir.path(), &artifacts), test_hooks()).await;
+    let (client, _task) = start(
+        dir.path(),
+        &config_text(dir.path(), &artifacts),
+        test_hooks(),
+    )
+    .await;
 
     // 10 chunks: refused at 10 and 5, read in batches of 2.
-    let a = fetch(&client, &first).await.expect("read through the refusing endpoint");
+    let a = fetch(&client, &first)
+        .await
+        .expect("read through the refusing endpoint");
     assert_eq!((a.len, a.sha256), (1_000, first.sha256));
     assert_eq!(contents(&a), first.bytes);
     let seen = std::mem::take(&mut *batches.lock().unwrap());
     let refused: Vec<usize> = seen.iter().filter(|(_, t)| !t).map(|(n, _)| *n).collect();
     let taken: Vec<usize> = seen.iter().filter(|(_, t)| *t).map(|(n, _)| *n).collect();
     assert_eq!(refused, vec![10, 5], "halved after each refusal: {seen:?}");
-    assert_eq!(taken.iter().sum::<usize>(), 10, "every chunk read once: {seen:?}");
+    assert_eq!(
+        taken.iter().sum::<usize>(),
+        10,
+        "every chunk read once: {seen:?}"
+    );
     assert!(taken.iter().all(|n| *n <= ENDPOINT_BATCH_LIMIT), "{seen:?}");
 
     // A later read (another artifact) starts at the size that worked: nothing refused.
     let b = fetch(&client, &second).await.expect("second read");
     assert_eq!(contents(&b), second.bytes);
     let seen = std::mem::take(&mut *batches.lock().unwrap());
-    assert!(seen.iter().all(|(_, t)| *t), "no batch refused on the second read: {seen:?}");
+    assert!(
+        seen.iter().all(|(_, t)| *t),
+        "no batch refused on the second read: {seen:?}"
+    );
     assert_eq!(seen.iter().map(|(n, _)| *n).sum::<usize>(), 9, "{seen:?}");
 }

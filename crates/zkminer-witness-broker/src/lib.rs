@@ -62,7 +62,11 @@ pub const MAX_BLOCKING_THREADS: usize = 8;
 /// reads the host facts itself otherwise. Runs in `config.net_mode` (the miner's); in public mode
 /// a role entry that reaches the host's own addresses, connected prefixes or DNS servers is
 /// refused here ([`BrokerConfig::validate_host`]).
-pub async fn serve(config: BrokerConfig, control: OwnedFd, connector: OwnedFd) -> anyhow::Result<()> {
+pub async fn serve(
+    config: BrokerConfig,
+    control: OwnedFd,
+    connector: OwnedFd,
+) -> anyhow::Result<()> {
     serve_with(config, control, connector, Hooks::real()).await
 }
 
@@ -70,7 +74,12 @@ pub async fn serve(config: BrokerConfig, control: OwnedFd, connector: OwnedFd) -
 ///
 /// On Windows `control` and `connector` are the broker's ends of two pipes from
 /// [`winpipe::pair`] (handles, not fds).
-pub async fn serve_with(mut config: BrokerConfig, control: OwnedFd, connector: OwnedFd, hooks: Hooks) -> anyhow::Result<()> {
+pub async fn serve_with(
+    mut config: BrokerConfig,
+    control: OwnedFd,
+    connector: OwnedFd,
+    hooks: Hooks,
+) -> anyhow::Result<()> {
     #[cfg(unix)]
     if !fdpass::is_unix_stream(control.as_fd()) {
         anyhow::bail!("the control fd is not a Unix stream socket");
@@ -79,7 +88,8 @@ pub async fn serve_with(mut config: BrokerConfig, control: OwnedFd, connector: O
     if !fdpass::is_pipe(control.as_handle()) {
         anyhow::bail!("the control handle is not a pipe");
     }
-    let wait = connector::request_budget(config.timeouts.connect()) + std::time::Duration::from_secs(2);
+    let wait =
+        connector::request_budget(config.timeouts.connect()) + std::time::Duration::from_secs(2);
     let connector = std::sync::Arc::new(connector::ConnectorClient::new(connector, wait)?);
     let host = match config.host.take() {
         Some(h) => h,
@@ -90,7 +100,10 @@ pub async fn serve_with(mut config: BrokerConfig, control: OwnedFd, connector: O
     };
     config.validate_host(&host)?;
     if config.net_mode == egress::NetMode::DevPrivate {
-        tracing::warn!("{}: operator endpoints may be on loopback and the local network", zkminer_netguard::DEV_MODE_BANNER);
+        tracing::warn!(
+            "{}: operator endpoints may be on loopback and the local network",
+            zkminer_netguard::DEV_MODE_BANNER
+        );
     }
     let broker = broker::Broker::new(config, host, hooks, connector)?;
     if let Some(ep) = broker.artifacts.endpoint().cloned() {
@@ -98,10 +111,24 @@ pub async fn serve_with(mut config: BrokerConfig, control: OwnedFd, connector: O
         tokio::spawn(async move {
             let ids = std::sync::atomic::AtomicU64::new(1);
             let wait = lanes::WaitFlag::default();
-            match (jsonrpc::RpcClient { ep: &ep, held: false, ids: &ids, wait: &wait }).chain_id().await {
-                Ok(got) if got == want => tracing::info!(endpoint = %ep.alias(), chain_id = got, "artifact endpoint chain id checked"),
-                Ok(got) => tracing::error!(endpoint = %ep.alias(), got, want, "PAGE: ARTIFACT-ENDPOINT wrong chain id"),
-                Err(e) => tracing::warn!(endpoint = %ep.alias(), error = %ep.redact(&e.to_string()), "artifact endpoint chain id check failed"),
+            match (jsonrpc::RpcClient {
+                ep: &ep,
+                held: false,
+                ids: &ids,
+                wait: &wait,
+            })
+            .chain_id()
+            .await
+            {
+                Ok(got) if got == want => {
+                    tracing::info!(endpoint = %ep.alias(), chain_id = got, "artifact endpoint chain id checked")
+                }
+                Ok(got) => {
+                    tracing::error!(endpoint = %ep.alias(), got, want, "PAGE: ARTIFACT-ENDPOINT wrong chain id")
+                }
+                Err(e) => {
+                    tracing::warn!(endpoint = %ep.alias(), error = %ep.redact(&e.to_string()), "artifact endpoint chain id check failed")
+                }
             }
         });
     }

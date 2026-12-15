@@ -29,7 +29,11 @@ enum Removal {
 }
 
 fn terminal(job_id: B256) -> TerminalProof {
-    TerminalProof { job_id, state: TerminalState::Fulfilled, read_at_block: 1 }
+    TerminalProof {
+        job_id,
+        state: TerminalState::Fulfilled,
+        read_at_block: 1,
+    }
 }
 
 /// Every kind of change the store makes, in an order a miner could.
@@ -82,7 +86,10 @@ fn child_ops(dir: &Path, log: &mut Vec<Step>) -> Result<(), StoreError> {
     log.push(Step::Begun(Removal::Of(job(20))));
     log.push(Step::Begun(Removal::Of(job(21))));
     let rep = s.evict_to(u64::MAX, &|_| 0)?;
-    assert!(rep.evicted.contains(&va) && rep.evicted.contains(&o), "{rep:?}");
+    assert!(
+        rep.evicted.contains(&va) && rep.evicted.contains(&o),
+        "{rep:?}"
+    );
     s.unpin(vb.job_id, vb.descriptor_hash, vb.prover)?;
     s.delete_job(job(20), &terminal(job(20)))?;
     s.delete_job(job(21), &terminal(job(21)))?;
@@ -91,21 +98,32 @@ fn child_ops(dir: &Path, log: &mut Vec<Step>) -> Result<(), StoreError> {
 }
 
 fn check_after_crash(dir: &Path, k: u64, log: &[Step]) {
-    let s = Store::open(dir, &expected(dir), opts()).unwrap_or_else(|e| panic!("k={k}: open {e:?}"));
+    let s =
+        Store::open(dir, &expected(dir), opts()).unwrap_or_else(|e| panic!("k={k}: open {e:?}"));
     assert_eq!(tmp_entries(dir), 0, "k={k}");
     let scan = s.scan().unwrap_or_else(|e| panic!("k={k}: scan {e:?}"));
-    assert!(scan.anomalies.is_empty() && scan.unreadable_pins.is_empty(), "k={k}: {:?}", scan.anomalies);
+    assert!(
+        scan.anomalies.is_empty() && scan.unreadable_pins.is_empty(),
+        "k={k}: {:?}",
+        scan.anomalies
+    );
     let mut max = 0;
     for m in &scan.bundles {
         assert!(m.record.is_ok(), "k={k}: partial version {:?}", m.bundle);
-        s.verify(&m.bundle, &desc_hash, &image_id).unwrap_or_else(|e| panic!("k={k}: {e:?}"));
+        s.verify(&m.bundle, &desc_hash, &image_id)
+            .unwrap_or_else(|e| panic!("k={k}: {e:?}"));
         max = max.max(m.bundle.version);
     }
     for p in &scan.pins {
         let r = BundleKey::of_pin(p).at(p.bundle_version);
-        s.verify(&r, &desc_hash, &image_id).unwrap_or_else(|e| panic!("k={k}: pin names a bad version: {e:?}"));
+        s.verify(&r, &desc_hash, &image_id)
+            .unwrap_or_else(|e| panic!("k={k}: pin names a bad version: {e:?}"));
     }
-    let nv: u32 = std::fs::read_to_string(dir.join("next_version")).unwrap().trim().parse().unwrap();
+    let nv: u32 = std::fs::read_to_string(dir.join("next_version"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
     assert!(nv > max, "k={k}");
     assert_accounting(&s);
 
@@ -114,10 +132,14 @@ fn check_after_crash(dir: &Path, k: u64, log: &[Step]) {
     for (i, step) in log.iter().enumerate() {
         match *step {
             Step::Published(r) if !removing(r.job_id, i) => {
-                s.verify(&r, &desc_hash, &image_id).unwrap_or_else(|e| panic!("k={k}: published {r:?} lost: {e:?}"));
+                s.verify(&r, &desc_hash, &image_id)
+                    .unwrap_or_else(|e| panic!("k={k}: published {r:?} lost: {e:?}"));
             }
             Step::Pinned(r) if !removing(r.job_id, i) => {
-                assert!(scan.pins.iter().any(|p| BundleKey::of_pin(p) == r.key()), "k={k}: pin of {r:?} lost")
+                assert!(
+                    scan.pins.iter().any(|p| BundleKey::of_pin(p) == r.key()),
+                    "k={k}: pin of {r:?} lost"
+                )
             }
             _ => {}
         }
@@ -170,7 +192,8 @@ fn crash_during_init_is_finished_by_running_it_again() {
             Ok(_) | Err(StoreError::Rejected(Reject::AlreadyInitialised)) => {}
             Err(e) => panic!("k={k}: re-init {e:?}"),
         }
-        let s = Store::open(d.path(), &expected(d.path()), opts()).unwrap_or_else(|e| panic!("k={k}: {e:?}"));
+        let s = Store::open(d.path(), &expected(d.path()), opts())
+            .unwrap_or_else(|e| panic!("k={k}: {e:?}"));
         assert_eq!(tmp_entries(d.path()), 0, "k={k}");
         assert_accounting(&s);
         k += 1;

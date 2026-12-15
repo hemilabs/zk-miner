@@ -3955,7 +3955,10 @@ mod tests {
         for _ in 0..100 {
             assert!(owner_reading().hid_idle.is_some());
         }
-        eprintln!("one owner reading: {:.1} us", t.elapsed().as_secs_f64() * 1e4);
+        eprintln!(
+            "one owner reading: {:.1} us",
+            t.elapsed().as_secs_f64() * 1e4
+        );
     }
 
     /// W7-M11: the host's power state answers here too (a Mac Studio on mains power, thermal
@@ -3974,7 +3977,7 @@ mod tests {
     }
 
     #[test]
-        fn parses_windows_intel_display_devices() {
+    fn parses_windows_intel_display_devices() {
         // As listed on a Windows box with an Arc Pro B70 and a Ryzen iGPU, plus an Intel iGPU
         // (Meteor Lake, 0x7d55) and a second B70 on a lower bus, to check filtering and order.
         let out = [
@@ -3995,7 +3998,9 @@ mod tests {
         assert_eq!(gpus[1].pci_bus_id, "0000:03:00.0");
         assert_eq!(gpus[1].name, "Intel(R) Arc(TM) Pro B70 Graphics");
         assert_eq!(gpus[1].device_index, 1);
-        assert!(gpus.iter().all(|g| g.gpu_tag == "intel" && g.compute_cap.is_none()));
+        assert!(gpus
+            .iter()
+            .all(|g| g.gpu_tag == "intel" && g.compute_cap.is_none()));
         let vram: Vec<Option<u64>> = parse_windows_intel_gpus_with_vram(out)
             .into_iter()
             .map(|(_, v)| v)

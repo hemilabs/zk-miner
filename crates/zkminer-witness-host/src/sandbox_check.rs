@@ -17,15 +17,27 @@ pub struct Passed {
 /// Runs the probe `probe` in every role's sandbox; `Err` names each failed check (or why the test
 /// could not run). Blocking (each probe runs for up to a minute): call it from a thread of its own.
 pub fn self_test(probe: &Path) -> Result<Passed, String> {
-    let reports = zkminer_witness_winsandbox::self_test(probe).map_err(|e| format!("the sandbox self-test could not run: {e}"))?;
+    let reports = zkminer_witness_winsandbox::self_test(probe)
+        .map_err(|e| format!("the sandbox self-test could not run: {e}"))?;
     let failures: Vec<String> = reports
         .iter()
-        .flat_map(|r| r.failures().into_iter().map(move |c| format!("{:?} {}: {}", r.role, c.name, c.observed)))
+        .flat_map(|r| {
+            r.failures()
+                .into_iter()
+                .map(move |c| format!("{:?} {}: {}", r.role, c.name, c.observed))
+        })
         .collect();
     if reports.is_empty() || reports.iter().any(|r| !r.passed()) || !failures.is_empty() {
-        return Err(if failures.is_empty() { "the sandbox self-test reported nothing".into() } else { failures.join("; ") });
+        return Err(if failures.is_empty() {
+            "the sandbox self-test reported nothing".into()
+        } else {
+            failures.join("; ")
+        });
     }
-    Ok(Passed { roles: reports.len(), checks: reports.iter().map(|r| r.checks.len()).sum() })
+    Ok(Passed {
+        roles: reports.len(),
+        checks: reports.iter().map(|r| r.checks.len()).sum(),
+    })
 }
 
 #[cfg(test)]
@@ -34,7 +46,10 @@ mod tests {
 
     #[test]
     fn a_missing_probe_fails_the_self_test() {
-        let e = self_test(Path::new(r"C:\nonexistent\zkminer-witness-winsandbox-probe.exe")).unwrap_err();
+        let e = self_test(Path::new(
+            r"C:\nonexistent\zkminer-witness-winsandbox-probe.exe",
+        ))
+        .unwrap_err();
         assert!(e.contains("could not run"), "{e}");
     }
 }

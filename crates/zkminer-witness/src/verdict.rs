@@ -144,16 +144,53 @@ impl SkipReason {
     pub const ALL: [SkipReason; 47] = {
         use SkipReason::*;
         [
-            EnvelopeMalformed, EnvelopeOutOfRange, UnsupportedBuilderType, UnsupportedProofSystem,
-            UnsupportedBinding, UnsupportedSubmission, DeploymentNotVerified, CapabilityNotProvisioned,
-            LimitsAboveHostMaxima, NotClaimable, NotAdmitted, WitnessDisabled, ElfUnavailable,
-            ElfImageIdMismatch, ArtifactAllSourcesBad, ArtifactUnavailable, BuilderInvalidModule,
-            BuilderUnknownImport, BuilderTrap, BuilderFuelExhausted, BuilderMemoryExhausted,
-            BuilderNonZeroReturn, BuilderWitnessTooLarge, BuilderTransient, BuilderSourceLagging, BuilderWallClock,
-            BuilderClampedByProbation, RunnerInternal, BuilderCrashed, RunnerCrashed, GuestFailed, GuestCyclesAboveLimit,
-            BindingMismatch, JournalsDifferAcrossPo2, GuestUsesSysRand, JournalTooLarge, FulfilDaTooLarge,
-            BelowReservation, DeadlineMargin, ProveResources, VerifierSelectorMismatch,
-            OperatorEndpoint, OperatorBudget, RetentionFull, HostInternal, HostBusy, PostLockFailure,
+            EnvelopeMalformed,
+            EnvelopeOutOfRange,
+            UnsupportedBuilderType,
+            UnsupportedProofSystem,
+            UnsupportedBinding,
+            UnsupportedSubmission,
+            DeploymentNotVerified,
+            CapabilityNotProvisioned,
+            LimitsAboveHostMaxima,
+            NotClaimable,
+            NotAdmitted,
+            WitnessDisabled,
+            ElfUnavailable,
+            ElfImageIdMismatch,
+            ArtifactAllSourcesBad,
+            ArtifactUnavailable,
+            BuilderInvalidModule,
+            BuilderUnknownImport,
+            BuilderTrap,
+            BuilderFuelExhausted,
+            BuilderMemoryExhausted,
+            BuilderNonZeroReturn,
+            BuilderWitnessTooLarge,
+            BuilderTransient,
+            BuilderSourceLagging,
+            BuilderWallClock,
+            BuilderClampedByProbation,
+            RunnerInternal,
+            BuilderCrashed,
+            RunnerCrashed,
+            GuestFailed,
+            GuestCyclesAboveLimit,
+            BindingMismatch,
+            JournalsDifferAcrossPo2,
+            GuestUsesSysRand,
+            JournalTooLarge,
+            FulfilDaTooLarge,
+            BelowReservation,
+            DeadlineMargin,
+            ProveResources,
+            VerifierSelectorMismatch,
+            OperatorEndpoint,
+            OperatorBudget,
+            RetentionFull,
+            HostInternal,
+            HostBusy,
+            PostLockFailure,
         ]
     };
 
@@ -162,11 +199,23 @@ impl SkipReason {
         use SkipReason::*;
         let (retry, blames_caller) = match self {
             // The job itself is malformed or exceeds what it declared: permanent, the caller's.
-            EnvelopeMalformed | EnvelopeOutOfRange | ElfImageIdMismatch | ArtifactAllSourcesBad
-            | BuilderInvalidModule | BuilderUnknownImport | BuilderTrap | BuilderFuelExhausted
-            | BuilderMemoryExhausted | BuilderNonZeroReturn | BuilderWitnessTooLarge | BuilderWallClock
+            EnvelopeMalformed
+            | EnvelopeOutOfRange
+            | ElfImageIdMismatch
+            | ArtifactAllSourcesBad
+            | BuilderInvalidModule
+            | BuilderUnknownImport
+            | BuilderTrap
+            | BuilderFuelExhausted
+            | BuilderMemoryExhausted
+            | BuilderNonZeroReturn
+            | BuilderWitnessTooLarge
+            | BuilderWallClock
             | BuilderCrashed
-            | GuestCyclesAboveLimit | JournalsDifferAcrossPo2 | GuestUsesSysRand | JournalTooLarge => (Never, true),
+            | GuestCyclesAboveLimit
+            | JournalsDifferAcrossPo2
+            | GuestUsesSysRand
+            | JournalTooLarge => (Never, true),
             // A stale node can cause these: one rebuild on other endpoints, then the caller's.
             GuestFailed | BindingMismatch => (OnceJittered, true),
             // Only operator-side failures (§11.2), so never the caller's.
@@ -177,13 +226,26 @@ impl SkipReason {
             // independent endpoints the broker's answer is final instead.
             BuilderSourceLagging => (Backoff { max_attempts: 6 }, false),
             // What this host supports or is configured for: re-evaluated only when that changes.
-            UnsupportedBuilderType | UnsupportedProofSystem | UnsupportedBinding | UnsupportedSubmission
-            | DeploymentNotVerified | CapabilityNotProvisioned | LimitsAboveHostMaxima
+            UnsupportedBuilderType
+            | UnsupportedProofSystem
+            | UnsupportedBinding
+            | UnsupportedSubmission
+            | DeploymentNotVerified
+            | CapabilityNotProvisioned
+            | LimitsAboveHostMaxima
             | WitnessDisabled => (OnHostChange, false),
             // State that moves on its own: chain, prices, DA backlog, resources, endpoints.
-            NotClaimable | FulfilDaTooLarge | BelowReservation | ProveResources
-            | VerifierSelectorMismatch | OperatorEndpoint | OperatorBudget | RetentionFull | HostInternal
-            | RunnerInternal | ElfUnavailable => (Backoff { max_attempts: 8 }, false),
+            NotClaimable
+            | FulfilDaTooLarge
+            | BelowReservation
+            | ProveResources
+            | VerifierSelectorMismatch
+            | OperatorEndpoint
+            | OperatorBudget
+            | RetentionFull
+            | HostInternal
+            | RunnerInternal
+            | ElfUnavailable => (Backoff { max_attempts: 8 }, false),
             // A crash while compiling: hostile input may cause it, but the module never ran, so a
             // few retries and never the caller's blame.
             RunnerCrashed => (Backoff { max_attempts: 2 }, false),
@@ -196,7 +258,10 @@ impl SkipReason {
             PostLockFailure => (Never, false),
             NotAdmitted | BuilderClampedByProbation | HostBusy => (Deferred, false),
         };
-        Verdict { retry, blames_caller }
+        Verdict {
+            retry,
+            blames_caller,
+        }
     }
 }
 
@@ -302,8 +367,15 @@ pub enum ScoreKey {
 /// manifest of another artifact is bad only for the `(manifest, builderId)` pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ArtifactVerdictKey {
-    Manifest { chain_id: u64, manifest: Address },
-    ManifestForBuilder { chain_id: u64, manifest: Address, builder_id: B256 },
+    Manifest {
+        chain_id: u64,
+        manifest: Address,
+    },
+    ManifestForBuilder {
+        chain_id: u64,
+        manifest: Address,
+        builder_id: B256,
+    },
 }
 
 /// Post-lock failure accounting (§16): per caller and per (device, failure class).
@@ -360,26 +432,72 @@ mod tests {
     fn table_matches_section_16() {
         let v = |r: SkipReason| r.verdict();
         // Permanent for the job, the caller's.
-        for r in [EnvelopeMalformed, EnvelopeOutOfRange, BuilderUnknownImport, BuilderTrap, BuilderFuelExhausted,
-            BuilderMemoryExhausted, BuilderNonZeroReturn, BuilderWallClock, JournalsDifferAcrossPo2, GuestUsesSysRand]
-        {
-            assert_eq!(v(r), Verdict { retry: Retry::Never, blames_caller: true }, "{r:?}");
+        for r in [
+            EnvelopeMalformed,
+            EnvelopeOutOfRange,
+            BuilderUnknownImport,
+            BuilderTrap,
+            BuilderFuelExhausted,
+            BuilderMemoryExhausted,
+            BuilderNonZeroReturn,
+            BuilderWallClock,
+            JournalsDifferAcrossPo2,
+            GuestUsesSysRand,
+        ] {
+            assert_eq!(
+                v(r),
+                Verdict {
+                    retry: Retry::Never,
+                    blames_caller: true
+                },
+                "{r:?}"
+            );
         }
         // One jittered retry.
         assert_eq!(v(GuestFailed).retry, Retry::OnceJittered);
         assert_eq!(v(BindingMismatch).retry, Retry::OnceJittered);
-        assert_eq!(v(BuilderTransient), Verdict { retry: Retry::OnceJittered, blames_caller: false });
+        assert_eq!(
+            v(BuilderTransient),
+            Verdict {
+                retry: Retry::OnceJittered,
+                blames_caller: false
+            }
+        );
         // Operator side and host support never blame the caller.
-        for r in [OperatorEndpoint, OperatorBudget, RetentionFull, HostInternal, RunnerInternal, UnsupportedSubmission,
-            UnsupportedBuilderType, CapabilityNotProvisioned, LimitsAboveHostMaxima, WitnessDisabled]
-        {
+        for r in [
+            OperatorEndpoint,
+            OperatorBudget,
+            RetentionFull,
+            HostInternal,
+            RunnerInternal,
+            UnsupportedSubmission,
+            UnsupportedBuilderType,
+            CapabilityNotProvisioned,
+            LimitsAboveHostMaxima,
+            WitnessDisabled,
+        ] {
             assert!(!v(r).blames_caller, "{r:?}");
         }
         assert_eq!(v(CapabilityNotProvisioned).retry, Retry::OnHostChange);
-        assert_eq!(v(ArtifactUnavailable).retry, Retry::Backoff { max_attempts: 3 });
+        assert_eq!(
+            v(ArtifactUnavailable).retry,
+            Retry::Backoff { max_attempts: 3 }
+        );
         assert_eq!(v(BuilderClampedByProbation).retry, Retry::Deferred);
-        assert_eq!(v(HostBusy), Verdict { retry: Retry::Deferred, blames_caller: false });
-        assert_eq!(v(PostLockFailure), Verdict { retry: Retry::Never, blames_caller: false });
+        assert_eq!(
+            v(HostBusy),
+            Verdict {
+                retry: Retry::Deferred,
+                blames_caller: false
+            }
+        );
+        assert_eq!(
+            v(PostLockFailure),
+            Verdict {
+                retry: Retry::Never,
+                blames_caller: false
+            }
+        );
         // ALL lists each reason once (`verdict`'s match is exhaustive, so every reason has a policy).
         let set: std::collections::HashSet<_> = SkipReason::ALL.iter().collect();
         assert_eq!(set.len(), SkipReason::ALL.len());
@@ -387,44 +505,94 @@ mod tests {
 
     #[test]
     fn builder_classifier() {
-        let o = |exit, operator_failure, fetch_in_flight_at_end, wall_clock_hit, oom_killed| BuilderOutcome {
-            exit,
-            operator_failure,
-            source_lagging: false,
-            fetch_in_flight_at_end,
-            in_flight_operator_wait: fetch_in_flight_at_end,
-            wall_clock_hit,
-            oom_killed,
-            module_started: true,
-            signal: None,
-            miner_side_failure: false,
+        let o = |exit, operator_failure, fetch_in_flight_at_end, wall_clock_hit, oom_killed| {
+            BuilderOutcome {
+                exit,
+                operator_failure,
+                source_lagging: false,
+                fetch_in_flight_at_end,
+                in_flight_operator_wait: fetch_in_flight_at_end,
+                wall_clock_hit,
+                oom_killed,
+                module_started: true,
+                signal: None,
+                miner_side_failure: false,
+            }
         };
-        assert_eq!(builder_verdict(&o(Some(exit::OK), false, false, false, false)), None);
         assert_eq!(
-            builder_verdict(&BuilderOutcome { module_started: false, ..o(Some(exit::INTERNAL), true, false, false, false) }),
+            builder_verdict(&o(Some(exit::OK), false, false, false, false)),
+            None
+        );
+        assert_eq!(
+            builder_verdict(&BuilderOutcome {
+                module_started: false,
+                ..o(Some(exit::INTERNAL), true, false, false, false)
+            }),
             Some(RunnerInternal)
         );
         // A deterministic failure after an operator-side fetch failure is transient.
-        assert_eq!(builder_verdict(&o(Some(exit::NONZERO_RETURN), true, false, false, false)), Some(BuilderTransient));
-        assert_eq!(builder_verdict(&o(Some(exit::NONZERO_RETURN), false, false, false, false)), Some(BuilderNonZeroReturn));
+        assert_eq!(
+            builder_verdict(&o(Some(exit::NONZERO_RETURN), true, false, false, false)),
+            Some(BuilderTransient)
+        );
+        assert_eq!(
+            builder_verdict(&o(Some(exit::NONZERO_RETURN), false, false, false, false)),
+            Some(BuilderNonZeroReturn)
+        );
         // The wall clock: transient only with a fetch in flight in an operator-side wait.
-        assert_eq!(builder_verdict(&o(None, false, true, true, false)), Some(BuilderTransient));
-        assert_eq!(builder_verdict(&o(None, false, false, true, false)), Some(BuilderWallClock));
-        assert_eq!(builder_verdict(&o(Some(exit::WALL_CLOCK), false, false, false, false)), Some(BuilderWallClock));
-        assert_eq!(builder_verdict(&o(None, false, false, false, true)), Some(BuilderMemoryExhausted));
-        assert_eq!(builder_verdict(&o(Some(exit::TRAP), false, false, false, false)), Some(BuilderTrap));
-        assert_eq!(builder_verdict(&o(Some(-5), false, false, false, false)), Some(BuilderTrap));
-        assert_eq!(builder_verdict(&o(Some(exit::OK), false, false, true, false)), Some(BuilderWallClock));
+        assert_eq!(
+            builder_verdict(&o(None, false, true, true, false)),
+            Some(BuilderTransient)
+        );
+        assert_eq!(
+            builder_verdict(&o(None, false, false, true, false)),
+            Some(BuilderWallClock)
+        );
+        assert_eq!(
+            builder_verdict(&o(Some(exit::WALL_CLOCK), false, false, false, false)),
+            Some(BuilderWallClock)
+        );
+        assert_eq!(
+            builder_verdict(&o(None, false, false, false, true)),
+            Some(BuilderMemoryExhausted)
+        );
+        assert_eq!(
+            builder_verdict(&o(Some(exit::TRAP), false, false, false, false)),
+            Some(BuilderTrap)
+        );
+        assert_eq!(
+            builder_verdict(&o(Some(-5), false, false, false, false)),
+            Some(BuilderTrap)
+        );
+        assert_eq!(
+            builder_verdict(&o(Some(exit::OK), false, false, true, false)),
+            Some(BuilderWallClock)
+        );
         // A signal death that is neither the OOM killer nor the miner's timeout: the module's after
         // the marker, the runner's before it.
-        let crash = BuilderOutcome { signal: Some(31), ..o(None, false, false, false, false) };
+        let crash = BuilderOutcome {
+            signal: Some(31),
+            ..o(None, false, false, false, false)
+        };
         assert_eq!(builder_verdict(&crash), Some(BuilderCrashed));
-        assert_eq!(builder_verdict(&BuilderOutcome { module_started: false, ..crash }), Some(RunnerCrashed));
+        assert_eq!(
+            builder_verdict(&BuilderOutcome {
+                module_started: false,
+                ..crash
+            }),
+            Some(RunnerCrashed)
+        );
         assert!(BuilderCrashed.verdict().blames_caller && !RunnerCrashed.verdict().blames_caller);
         // INTERNAL after the marker is the module's, unless the miner saw its own side fail.
-        assert_eq!(builder_verdict(&o(Some(exit::INTERNAL), false, false, false, false)), Some(BuilderTrap));
         assert_eq!(
-            builder_verdict(&BuilderOutcome { miner_side_failure: true, ..o(Some(exit::INTERNAL), false, false, false, false) }),
+            builder_verdict(&o(Some(exit::INTERNAL), false, false, false, false)),
+            Some(BuilderTrap)
+        );
+        assert_eq!(
+            builder_verdict(&BuilderOutcome {
+                miner_side_failure: true,
+                ..o(Some(exit::INTERNAL), false, false, false, false)
+            }),
             Some(RunnerInternal)
         );
     }
@@ -434,21 +602,53 @@ mod tests {
     /// is judged on its own exit; only operator-side failures and waits excuse it.
     #[test]
     fn only_operator_side_failures_are_transient() {
-        let base = BuilderOutcome { exit: Some(exit::TRAP), module_started: true, ..Default::default() };
+        let base = BuilderOutcome {
+            exit: Some(exit::TRAP),
+            module_started: true,
+            ..Default::default()
+        };
         // `unanswerable` is not an input at all: a trap after unanswerable fetches is a trap.
         assert_eq!(builder_verdict(&base), Some(BuilderTrap));
         // The deadline with a fetch in flight on its own cost: the wall clock is the builder's.
-        let straddle = BuilderOutcome { exit: None, wall_clock_hit: true, fetch_in_flight_at_end: true, ..base };
+        let straddle = BuilderOutcome {
+            exit: None,
+            wall_clock_hit: true,
+            fetch_in_flight_at_end: true,
+            ..base
+        };
         assert_eq!(builder_verdict(&straddle), Some(BuilderWallClock));
-        assert_eq!(builder_verdict(&BuilderOutcome { exit: Some(exit::WALL_CLOCK), wall_clock_hit: false, ..straddle }), Some(BuilderWallClock));
+        assert_eq!(
+            builder_verdict(&BuilderOutcome {
+                exit: Some(exit::WALL_CLOCK),
+                wall_clock_hit: false,
+                ..straddle
+            }),
+            Some(BuilderWallClock)
+        );
         // ...in an operator-side wait: transient, not the caller's.
-        let waiting = BuilderOutcome { in_flight_operator_wait: true, ..straddle };
+        let waiting = BuilderOutcome {
+            in_flight_operator_wait: true,
+            ..straddle
+        };
         assert_eq!(builder_verdict(&waiting), Some(BuilderTransient));
         assert!(!BuilderTransient.verdict().blames_caller);
         // The operator wait without the deadline changes nothing.
-        assert_eq!(builder_verdict(&BuilderOutcome { fetch_in_flight_at_end: true, in_flight_operator_wait: true, ..base }), Some(BuilderTrap));
+        assert_eq!(
+            builder_verdict(&BuilderOutcome {
+                fetch_in_flight_at_end: true,
+                in_flight_operator_wait: true,
+                ..base
+            }),
+            Some(BuilderTrap)
+        );
         // An operator-side failure excuses any exit.
-        assert_eq!(builder_verdict(&BuilderOutcome { operator_failure: true, ..base }), Some(BuilderTransient));
+        assert_eq!(
+            builder_verdict(&BuilderOutcome {
+                operator_failure: true,
+                ..base
+            }),
+            Some(BuilderTransient)
+        );
     }
 
     /// A source that lacked the block or state with no second independent endpoint to confirm it
@@ -567,11 +767,24 @@ mod tests {
     /// runner's; after it, the module's (a trap).
     #[test]
     fn internal_exits_after_the_module_started_are_traps() {
-        let o = BuilderOutcome { exit: Some(exit::INTERNAL), ..Default::default() };
+        let o = BuilderOutcome {
+            exit: Some(exit::INTERNAL),
+            ..Default::default()
+        };
         assert_eq!(builder_verdict(&o), Some(RunnerInternal));
-        assert_eq!(builder_verdict(&BuilderOutcome { module_started: true, ..o }), Some(BuilderTrap));
         assert_eq!(
-            builder_verdict(&BuilderOutcome { module_started: true, operator_failure: true, ..o }),
+            builder_verdict(&BuilderOutcome {
+                module_started: true,
+                ..o
+            }),
+            Some(BuilderTrap)
+        );
+        assert_eq!(
+            builder_verdict(&BuilderOutcome {
+                module_started: true,
+                operator_failure: true,
+                ..o
+            }),
             Some(BuilderTransient)
         );
     }

@@ -132,7 +132,10 @@ pub fn decode_fetch(payload: &[u8]) -> Result<(u32, &[u8]), FrameError> {
     if payload.len() < 4 {
         return Err(FrameError::Malformed);
     }
-    Ok((u32::from_be_bytes(payload[..4].try_into().unwrap()), &payload[4..]))
+    Ok((
+        u32::from_be_bytes(payload[..4].try_into().unwrap()),
+        &payload[4..],
+    ))
 }
 
 pub fn encode_fetch_result(status: FetchStatus, body: &[u8]) -> Vec<u8> {
@@ -220,7 +223,11 @@ impl BuilderSummary {
     }
 
     pub fn decode(b: &[u8]) -> Option<Self> {
-        if b.len() != BUILDER_SUMMARY_BYTES || b[0..4] != BUILDER_SUMMARY_MAGIC || b[8] > 1 || b[9..12] != [0; 3] {
+        if b.len() != BUILDER_SUMMARY_BYTES
+            || b[0..4] != BUILDER_SUMMARY_MAGIC
+            || b[8] > 1
+            || b[9..12] != [0; 3]
+        {
             return None;
         }
         let u32_at = |i: usize| u32::from_be_bytes(b[i..i + 4].try_into().unwrap());
@@ -330,11 +337,17 @@ pub enum ArtifactFailure {
     NotConfigured,
     EmptyManifest,
     /// Structural failure, permanent for the manifest address when read at or below the safe head.
-    ManifestInvalid { at_or_below_safe: bool },
+    ManifestInvalid {
+        at_or_below_safe: bool,
+    },
     IdMismatch,
-    ChunkInvalid { at_or_below_safe: bool },
+    ChunkInvalid {
+        at_or_below_safe: bool,
+    },
     /// The chunks assembled to bytes that do not hash to the manifest's own sha256.
-    HashMismatch { at_or_below_safe: bool },
+    HashMismatch {
+        at_or_below_safe: bool,
+    },
     TooLarge,
     Endpoint,
     Budget,
@@ -347,7 +360,9 @@ pub enum ArtifactFailure {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlResponse {
-    Registered { job_key: B256 },
+    Registered {
+        job_key: B256,
+    },
     /// The broker's account of a job, sent in answer to `EndJob`.
     ///
     /// A status-2 fetch sets at most one of three flags:
@@ -391,17 +406,31 @@ pub enum ControlResponse {
         #[serde(default)]
         cached: bool,
     },
-    ArtifactFailed { failure: ArtifactFailure },
-    SelfTest { ok: bool, checks: Vec<(SelfTestCheck, bool)> },
-    Error { code: ControlErrorCode },
+    ArtifactFailed {
+        failure: ArtifactFailure,
+    },
+    SelfTest {
+        ok: bool,
+        checks: Vec<(SelfTestCheck, bool)>,
+    },
+    Error {
+        code: ControlErrorCode,
+    },
     /// One entry per `CheckProvisioned` source, in order.
-    Provisioned { ok: Vec<bool> },
+    Provisioned {
+        ok: Vec<bool>,
+    },
     /// Interim answer to a `hemi-code` `FetchArtifact` (same id), sent after the manifest passed and
     /// before any chunk is read (plan §13.4 step 3): `length` bytes and `chunks` chunk reads (`chunks
     /// + 1` reads with the manifest). The broker waits for a `ChargeDecision`.
-    ArtifactCharge { length: u64, chunks: u32 },
+    ArtifactCharge {
+        length: u64,
+        chunks: u32,
+    },
     /// `RefreshPrefixes` applied: the number of prefixes now in the floor.
-    PrefixesRefreshed { count: u32 },
+    PrefixesRefreshed {
+        count: u32,
+    },
 }
 
 /// The broker's self-test checks (plan §10.3): a fixed set, no broker-supplied strings.
@@ -466,7 +495,10 @@ pub fn encode_control<T: Serialize>(msg: &T) -> Vec<u8> {
 
 pub fn decode_control<T: for<'de> Deserialize<'de>>(payload: &[u8]) -> Result<T, FrameError> {
     if payload.len() > MAX_CONTROL_BYTES as usize {
-        return Err(FrameError::TooLarge { len: payload.len() as u32, max: MAX_CONTROL_BYTES });
+        return Err(FrameError::TooLarge {
+            len: payload.len() as u32,
+            max: MAX_CONTROL_BYTES,
+        });
     }
     serde_json::from_slice(payload).map_err(|_| FrameError::Malformed)
 }
@@ -484,12 +516,18 @@ mod tests {
         assert_eq!(decode_fetch(&p).unwrap(), (3, &b"{}"[..]));
         let mut huge = vec![KIND_FETCH];
         huge.extend_from_slice(&u32::MAX.to_be_bytes());
-        assert!(matches!(read_frame(&mut &huge[..], 1024), Err(FrameError::TooLarge { .. })));
+        assert!(matches!(
+            read_frame(&mut &huge[..], 1024),
+            Err(FrameError::TooLarge { .. })
+        ));
         // EOF inside the payload is an error, not a short frame.
         let mut cut = Vec::new();
         write_frame(&mut cut, KIND_FETCH, &[1, 2, 3, 4, 5]).unwrap();
         cut.truncate(cut.len() - 2);
-        assert!(matches!(read_frame(&mut &cut[..], 1024), Err(FrameError::Io(_))));
+        assert!(matches!(
+            read_frame(&mut &cut[..], 1024),
+            Err(FrameError::Io(_))
+        ));
     }
 
     #[test]
@@ -499,33 +537,64 @@ mod tests {
         write_frame(&mut buf, KIND_FETCH, &encode_fetch(0, &req)).unwrap();
         let (_, p) = read_frame(&mut &buf[..], fetch_frame_max(65_536)).unwrap();
         assert_eq!(decode_fetch(&p).unwrap().1.len(), 65_536);
-        assert_eq!(fetch_frame_max(100), 65_540, "small limits still allow the 64 KiB floor");
+        assert_eq!(
+            fetch_frame_max(100),
+            65_540,
+            "small limits still allow the 64 KiB floor"
+        );
         assert_eq!(fetch_result_frame_max(10), 11);
-        assert!(matches!(decode_fetch_result(&[4]), Err(FrameError::Malformed)), "unknown status");
-        assert!(matches!(decode_fetch_result(&[]), Err(FrameError::Malformed)));
+        assert!(
+            matches!(decode_fetch_result(&[4]), Err(FrameError::Malformed)),
+            "unknown status"
+        );
+        assert!(matches!(
+            decode_fetch_result(&[]),
+            Err(FrameError::Malformed)
+        ));
     }
 
     #[test]
     fn summary_round_trip() {
-        let s = BuilderSummary { exit_code: exit::FUEL, transient: true, fetches: 7, fetch_bytes: 99, fuel_used: 5, witness_bytes: 3, compile_ms: 1, run_ms: 2 };
+        let s = BuilderSummary {
+            exit_code: exit::FUEL,
+            transient: true,
+            fetches: 7,
+            fetch_bytes: 99,
+            fuel_used: 5,
+            witness_bytes: 3,
+            compile_ms: 1,
+            run_ms: 2,
+        };
         assert_eq!(BuilderSummary::decode(&s.encode()), Some(s));
         let mut b = s.encode();
         b[8] = 7;
         assert_eq!(BuilderSummary::decode(&b), None);
         let mut b = s.encode();
         b[10] = 1;
-        assert_eq!(BuilderSummary::decode(&b), None, "reserved bytes must be zero");
+        assert_eq!(
+            BuilderSummary::decode(&b),
+            None,
+            "reserved bytes must be zero"
+        );
         let neg = BuilderSummary { exit_code: -9, ..s };
         assert_eq!(BuilderSummary::decode(&neg.encode()), Some(neg));
     }
 
     #[test]
     fn summary_pipe_with_and_without_the_marker() {
-        let s = BuilderSummary { exit_code: exit::TRAP, fuel_used: FUEL_USED_UNKNOWN, ..Default::default() };
+        let s = BuilderSummary {
+            exit_code: exit::TRAP,
+            fuel_used: FUEL_USED_UNKNOWN,
+            ..Default::default()
+        };
         let mut pipe = Vec::new();
         write_module_started(&mut pipe).unwrap();
         assert_eq!(pipe, [crate::abi::MODULE_STARTED_MARKER]);
-        assert_eq!(decode_summary_pipe(&pipe), (true, None), "started, then died before the summary");
+        assert_eq!(
+            decode_summary_pipe(&pipe),
+            (true, None),
+            "started, then died before the summary"
+        );
         pipe.extend_from_slice(&s.encode());
         assert_eq!(pipe.len(), SUMMARY_PIPE_MAX_BYTES);
         assert_eq!(decode_summary_pipe(&pipe), (true, Some(s)));
@@ -547,7 +616,10 @@ mod tests {
         let m = ControlRequest::FetchArtifact {
             job_key: B256::repeat_byte(1),
             caller: Address::repeat_byte(2),
-            source: ArtifactSource::HemiCode { chain_id: 743111, manifest: Address::repeat_byte(3) },
+            source: ArtifactSource::HemiCode {
+                chain_id: 743111,
+                manifest: Address::repeat_byte(3),
+            },
             builder_type: 1,
             expected_sha256: Some(B256::repeat_byte(4)),
             max_bytes: 1 << 22,
@@ -557,49 +629,107 @@ mod tests {
         assert_eq!(decode_control::<ControlRequest>(&bytes).unwrap(), m);
         assert!(decode_control::<ControlRequest>(b"not json").is_err());
         let big = vec![b' '; MAX_CONTROL_BYTES as usize + 1];
-        assert!(matches!(decode_control::<ControlRequest>(&big), Err(FrameError::TooLarge { .. })));
-        let st = ControlResponse::SelfTest { ok: false, checks: vec![(SelfTestCheck::LoopbackDenied, false)] };
-        assert_eq!(decode_control::<ControlResponse>(&encode_control(&st)).unwrap(), st);
-        assert!(decode_control::<ControlResponse>(br#"{"type":"self_test","ok":true,"checks":[["made_up",true]]}"#).is_err());
+        assert!(matches!(
+            decode_control::<ControlRequest>(&big),
+            Err(FrameError::TooLarge { .. })
+        ));
+        let st = ControlResponse::SelfTest {
+            ok: false,
+            checks: vec![(SelfTestCheck::LoopbackDenied, false)],
+        };
+        assert_eq!(
+            decode_control::<ControlResponse>(&encode_control(&st)).unwrap(),
+            st
+        );
+        assert!(decode_control::<ControlResponse>(
+            br#"{"type":"self_test","ok":true,"checks":[["made_up",true]]}"#
+        )
+        .is_err());
     }
 
     #[test]
     fn control_messages_carry_ids() {
         let m = ControlMessage {
             id: 7,
-            body: ControlRequest::CheckProvisioned { sources: vec![(B256::repeat_byte(1), vec![1, 2])] },
+            body: ControlRequest::CheckProvisioned {
+                sources: vec![(B256::repeat_byte(1), vec![1, 2])],
+            },
         };
         let bytes = encode_control(&m);
-        assert_eq!(decode_control::<ControlMessage<ControlRequest>>(&bytes).unwrap(), m);
-        let d = ControlMessage { id: 9, body: ControlRequest::ChargeDecision { proceed: false } };
-        assert_eq!(decode_control::<ControlMessage<ControlRequest>>(&encode_control(&d)).unwrap(), d);
+        assert_eq!(
+            decode_control::<ControlMessage<ControlRequest>>(&bytes).unwrap(),
+            m
+        );
+        let d = ControlMessage {
+            id: 9,
+            body: ControlRequest::ChargeDecision { proceed: false },
+        };
+        assert_eq!(
+            decode_control::<ControlMessage<ControlRequest>>(&encode_control(&d)).unwrap(),
+            d
+        );
         let r = ControlMessage {
             id: 10,
             body: ControlRequest::RefreshPrefixes {
-                prefixes: vec![IpPrefix { addr: "192.0.2.0".parse().unwrap(), len: 24 }],
+                prefixes: vec![IpPrefix {
+                    addr: "192.0.2.0".parse().unwrap(),
+                    len: 24,
+                }],
                 own_addresses: vec!["2001:db8::1".parse().unwrap()],
             },
         };
-        assert_eq!(decode_control::<ControlMessage<ControlRequest>>(&encode_control(&r)).unwrap(), r);
-        assert!(!IpPrefix { addr: "192.0.2.0".parse().unwrap(), len: 33 }.is_valid());
-        assert!(IpPrefix { addr: "::".parse().unwrap(), len: 128 }.is_valid());
+        assert_eq!(
+            decode_control::<ControlMessage<ControlRequest>>(&encode_control(&r)).unwrap(),
+            r
+        );
+        assert!(!IpPrefix {
+            addr: "192.0.2.0".parse().unwrap(),
+            len: 33
+        }
+        .is_valid());
+        assert!(IpPrefix {
+            addr: "::".parse().unwrap(),
+            len: 128
+        }
+        .is_valid());
         for r in [
-            ControlResponse::Provisioned { ok: vec![true, false] },
-            ControlResponse::ArtifactCharge { length: 5, chunks: 1 },
-            ControlResponse::Artifact { len: 3, sha256: B256::repeat_byte(2), cached: true },
-            ControlResponse::ArtifactFailed { failure: ArtifactFailure::MirrorMismatch },
-            ControlResponse::Error { code: ControlErrorCode::NotProvisioned },
+            ControlResponse::Provisioned {
+                ok: vec![true, false],
+            },
+            ControlResponse::ArtifactCharge {
+                length: 5,
+                chunks: 1,
+            },
+            ControlResponse::Artifact {
+                len: 3,
+                sha256: B256::repeat_byte(2),
+                cached: true,
+            },
+            ControlResponse::ArtifactFailed {
+                failure: ArtifactFailure::MirrorMismatch,
+            },
+            ControlResponse::Error {
+                code: ControlErrorCode::NotProvisioned,
+            },
             ControlResponse::PrefixesRefreshed { count: 3 },
         ] {
             let m = ControlMessage { id: 1, body: r };
-            assert_eq!(decode_control::<ControlMessage<ControlResponse>>(&encode_control(&m)).unwrap(), m);
+            assert_eq!(
+                decode_control::<ControlMessage<ControlResponse>>(&encode_control(&m)).unwrap(),
+                m
+            );
         }
         // `cached` defaults to false; unknown envelope keys are refused.
         let a = br#"{"id":1,"body":{"type":"artifact","len":1,"sha256":"0x0202020202020202020202020202020202020202020202020202020202020202"}}"#;
         assert!(matches!(
-            decode_control::<ControlMessage<ControlResponse>>(a).unwrap().body,
+            decode_control::<ControlMessage<ControlResponse>>(a)
+                .unwrap()
+                .body,
             ControlResponse::Artifact { cached: false, .. }
         ));
-        assert!(decode_control::<ControlMessage<ControlRequest>>(br#"{"id":1,"body":{"type":"self_test"},"x":1}"#).is_err());
+        assert!(decode_control::<ControlMessage<ControlRequest>>(
+            br#"{"id":1,"body":{"type":"self_test"},"x":1}"#
+        )
+        .is_err());
     }
 }

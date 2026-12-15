@@ -32,9 +32,13 @@ use crate::rlp::{self, Item, RlpError};
 pub enum ProofError {
     Rlp(RlpError),
     /// Node `index` of the proof does not hash to the reference that leads to it.
-    HashMismatch { index: usize },
+    HashMismatch {
+        index: usize,
+    },
     /// Node `index` is under 32 bytes but referenced by hash.
-    ShortHashedNode { index: usize },
+    ShortHashedNode {
+        index: usize,
+    },
     /// The path continues through a hash the proof has no node for.
     MissingNode,
     /// The walk ended with proof nodes left over.
@@ -67,12 +71,18 @@ impl fmt::Display for ProofError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Rlp(e) => write!(f, "trie proof: {e}"),
-            Self::HashMismatch { index } => write!(f, "trie proof: node {index} does not match its hash"),
-            Self::ShortHashedNode { index } => write!(f, "trie proof: node {index} is under 32 bytes but hashed"),
+            Self::HashMismatch { index } => {
+                write!(f, "trie proof: node {index} does not match its hash")
+            }
+            Self::ShortHashedNode { index } => {
+                write!(f, "trie proof: node {index} is under 32 bytes but hashed")
+            }
             Self::MissingNode => f.write_str("trie proof: missing node"),
             Self::TrailingNodes => f.write_str("trie proof: nodes after the end of the path"),
             Self::NodesUnderEmptyRoot => f.write_str("trie proof: nodes under the empty root"),
-            Self::BadNode => f.write_str("trie proof: node is neither a branch, an extension nor a leaf"),
+            Self::BadNode => {
+                f.write_str("trie proof: node is neither a branch, an extension nor a leaf")
+            }
             Self::BadChild => f.write_str("trie proof: malformed child reference"),
             Self::BadBranch => f.write_str("trie proof: non-canonical branch"),
             Self::BadPath => f.write_str("trie proof: malformed hex-prefix path"),
@@ -134,9 +144,17 @@ fn child<'a>(item: &Item<'a>) -> Result<Child<'a>, ProofError> {
 
 /// Walks `key` from `root` through `proof`: `Some(value)` if a leaf holds the key (the value is the
 /// leaf's byte string, borrowed from the proof), `None` if the proof shows that no leaf does.
-pub fn verify<'a, N: AsRef<[u8]>>(root: &[u8; 32], key: &[u8], proof: &'a [N]) -> Result<Option<&'a [u8]>, ProofError> {
+pub fn verify<'a, N: AsRef<[u8]>>(
+    root: &[u8; 32],
+    key: &[u8],
+    proof: &'a [N],
+) -> Result<Option<&'a [u8]>, ProofError> {
     if *root == EMPTY_ROOT {
-        return if proof.is_empty() { Ok(None) } else { Err(ProofError::NodesUnderEmptyRoot) };
+        return if proof.is_empty() {
+            Ok(None)
+        } else {
+            Err(ProofError::NodesUnderEmptyRoot)
+        };
     }
     let key = nibbles(key);
     let mut pos = 0usize;
@@ -218,7 +236,12 @@ pub fn verify<'a, N: AsRef<[u8]>>(root: &[u8; 32], key: &[u8], proof: &'a [N]) -
 }
 
 /// The next proof element, checked against the hash that references it.
-fn hashed_node<'a, N: AsRef<[u8]>>(proof: &'a [N], used: &mut usize, hash: &[u8; 32], root: bool) -> Result<&'a [u8], ProofError> {
+fn hashed_node<'a, N: AsRef<[u8]>>(
+    proof: &'a [N],
+    used: &mut usize,
+    hash: &[u8; 32],
+    root: bool,
+) -> Result<&'a [u8], ProofError> {
     let index = *used;
     let node = proof.get(index).ok_or(ProofError::MissingNode)?.as_ref();
     // The root is hashed whatever its size; any other node under 32 bytes is embedded instead.
@@ -242,7 +265,10 @@ mod tests {
     use proptest::prelude::*;
 
     /// A trie of `entries` (raw keys, not hashed) built by alloy-trie, with proofs for `targets`.
-    pub(crate) fn build(entries: &BTreeMap<Vec<u8>, Vec<u8>>, targets: &[Vec<u8>]) -> ([u8; 32], Vec<Vec<Vec<u8>>>) {
+    pub(crate) fn build(
+        entries: &BTreeMap<Vec<u8>, Vec<u8>>,
+        targets: &[Vec<u8>],
+    ) -> ([u8; 32], Vec<Vec<Vec<u8>>>) {
         let retain: Vec<Nibbles> = targets.iter().map(|k| Nibbles::unpack(k)).collect();
         let mut hb = HashBuilder::default().with_proof_retainer(ProofRetainer::new(retain.clone()));
         for (k, v) in entries {
@@ -252,7 +278,13 @@ mod tests {
         let nodes = hb.take_proof_nodes();
         let proofs = retain
             .iter()
-            .map(|t| nodes.matching_nodes_sorted(t).into_iter().map(|(_, n)| n.to_vec()).collect())
+            .map(|t| {
+                nodes
+                    .matching_nodes_sorted(t)
+                    .into_iter()
+                    .map(|(_, n)| n.to_vec())
+                    .collect()
+            })
             .collect();
         (root.0, proofs)
     }
@@ -260,7 +292,12 @@ mod tests {
     /// alloy-trie's proof retainer lists embedded nodes too; proofs (eth_getProof's, ours and the
     /// ones alloy-trie verifies) carry only hashed ones.
     pub(crate) fn hashed_only(proof: &[Vec<u8>]) -> Vec<Vec<u8>> {
-        proof.iter().enumerate().filter(|(i, n)| *i == 0 || n.len() >= 32).map(|(_, n)| n.clone()).collect()
+        proof
+            .iter()
+            .enumerate()
+            .filter(|(i, n)| *i == 0 || n.len() >= 32)
+            .map(|(_, n)| n.clone())
+            .collect()
     }
 
     fn alloy_verify(root: [u8; 32], key: &[u8], value: Option<Vec<u8>>, proof: &[Vec<u8>]) -> bool {
@@ -272,7 +309,10 @@ mod tests {
     fn empty_trie() {
         let none: [&[u8]; 0] = [];
         assert_eq!(verify(&EMPTY_ROOT, &[1; 32], &none), Ok(None));
-        assert_eq!(verify(&EMPTY_ROOT, &[1; 32], &[&[0x80u8][..]]), Err(ProofError::NodesUnderEmptyRoot));
+        assert_eq!(
+            verify(&EMPTY_ROOT, &[1; 32], &[&[0x80u8][..]]),
+            Err(ProofError::NodesUnderEmptyRoot)
+        );
     }
 
     #[test]
@@ -282,7 +322,10 @@ mod tests {
         entries.insert(vec![0x12], vec![0x34]);
         let (root, proofs) = build(&entries, &[vec![0x12], vec![0x13]]);
         assert!(proofs[0][0].len() < 32);
-        assert_eq!(verify(&root, &[0x12], &hashed_only(&proofs[0])), Ok(Some(&[0x34][..])));
+        assert_eq!(
+            verify(&root, &[0x12], &hashed_only(&proofs[0])),
+            Ok(Some(&[0x34][..]))
+        );
         assert_eq!(verify(&root, &[0x13], &hashed_only(&proofs[1])), Ok(None));
     }
 
@@ -302,9 +345,15 @@ mod tests {
         let (root, proofs) = build(&entries, &targets);
         for (t, p) in targets.iter().zip(&proofs) {
             let ours = hashed_only(p);
-            assert!(ours.len() < p.len() || t == &absent, "the leaf is embedded, not a proof element");
+            assert!(
+                ours.len() < p.len() || t == &absent,
+                "the leaf is embedded, not a proof element"
+            );
             let want = entries.get(t).cloned();
-            assert_eq!(verify(&root, t, &ours).map(|v| v.map(<[u8]>::to_vec)), Ok(want.clone()));
+            assert_eq!(
+                verify(&root, t, &ours).map(|v| v.map(<[u8]>::to_vec)),
+                Ok(want.clone())
+            );
             assert!(alloy_verify(root, t, want, &ours));
         }
     }
@@ -313,19 +362,28 @@ mod tests {
     fn every_byte_flip_of_a_proof_is_rejected() {
         let mut entries = BTreeMap::new();
         for i in 0u32..64 {
-            entries.insert(keccak256(&i.to_be_bytes()).to_vec(), vec![0x80 | (i as u8); 1 + (i as usize % 40)]);
+            entries.insert(
+                keccak256(&i.to_be_bytes()).to_vec(),
+                vec![0x80 | (i as u8); 1 + (i as usize % 40)],
+            );
         }
         let present = keccak256(&7u32.to_be_bytes()).to_vec();
         let absent = keccak256(&1000u32.to_be_bytes()).to_vec();
         let (root, proofs) = build(&entries, &[present.clone(), absent.clone()]);
-        for (key, proof) in [(&present, hashed_only(&proofs[0])), (&absent, hashed_only(&proofs[1]))] {
+        for (key, proof) in [
+            (&present, hashed_only(&proofs[0])),
+            (&absent, hashed_only(&proofs[1])),
+        ] {
             let honest = verify(&root, key, &proof).unwrap().map(<[u8]>::to_vec);
             for n in 0..proof.len() {
                 for b in 0..proof[n].len() {
                     let mut p = proof.clone();
                     p[n][b] ^= 0x01;
                     let got = verify(&root, key, &p).map(|v| v.map(<[u8]>::to_vec));
-                    assert!(got.is_err() || got == Ok(honest.clone()), "node {n} byte {b}: {got:?}");
+                    assert!(
+                        got.is_err() || got == Ok(honest.clone()),
+                        "node {n} byte {b}: {got:?}"
+                    );
                 }
                 let mut dropped = proof.clone();
                 dropped.remove(n);
@@ -336,7 +394,10 @@ mod tests {
             }
             let mut appended = proof.clone();
             appended.push(proof[0].clone());
-            assert_eq!(verify(&root, key, &appended), Err(ProofError::TrailingNodes));
+            assert_eq!(
+                verify(&root, key, &appended),
+                Err(ProofError::TrailingNodes)
+            );
         }
     }
 
@@ -364,25 +425,37 @@ mod tests {
         let mut node = Vec::new();
         rlp::encode_list(&mut node, &payload);
         let root = keccak256(&node);
-        assert_eq!(verify(&root, &[0; 32], &[node.clone()]), Err(ProofError::BadBranch));
+        assert_eq!(
+            verify(&root, &[0; 32], &[node.clone()]),
+            Err(ProofError::BadBranch)
+        );
         // A leaf with an odd-flag even path (pad nibble set).
         let mut payload = Vec::new();
         rlp::encode_bytes(&mut payload, &[0x21, 0x23]);
         rlp::encode_bytes(&mut payload, &[0x05]);
         let mut leaf = Vec::new();
         rlp::encode_list(&mut leaf, &payload);
-        assert_eq!(verify(&keccak256(&leaf), &[0x23], &[leaf.clone()]), Err(ProofError::BadPath));
+        assert_eq!(
+            verify(&keccak256(&leaf), &[0x23], &[leaf.clone()]),
+            Err(ProofError::BadPath)
+        );
         // A leaf with an empty value.
         let mut payload = Vec::new();
         rlp::encode_bytes(&mut payload, &[0x20, 0x23]);
         rlp::encode_bytes(&mut payload, &[]);
         let mut leaf = Vec::new();
         rlp::encode_list(&mut leaf, &payload);
-        assert_eq!(verify(&keccak256(&leaf), &[0x23], &[leaf.clone()]), Err(ProofError::EmptyLeafValue));
+        assert_eq!(
+            verify(&keccak256(&leaf), &[0x23], &[leaf.clone()]),
+            Err(ProofError::EmptyLeafValue)
+        );
         // A three-item node.
         let mut node = Vec::new();
         rlp::encode_list(&mut node, &[0x80, 0x80, 0x80]);
-        assert_eq!(verify(&keccak256(&node), &[0], &[node.clone()]), Err(ProofError::BadNode));
+        assert_eq!(
+            verify(&keccak256(&node), &[0], &[node.clone()]),
+            Err(ProofError::BadNode)
+        );
     }
 
     proptest! {

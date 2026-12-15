@@ -786,8 +786,15 @@ fn render_wallet_staking(f: &mut Frame, area: Rect, state: &MinerState) {
                 ),
                 theme::warning(),
             )));
-            let why = if c.kept_for_waiting { "room kept for witness" } else { "stake more" };
-            lines.push(Line::from(Span::styled(format!("→ {} held back: {why}", c.jobs), theme::warning())));
+            let why = if c.kept_for_waiting {
+                "room kept for witness"
+            } else {
+                "stake more"
+            };
+            lines.push(Line::from(Span::styled(
+                format!("→ {} held back: {why}", c.jobs),
+                theme::warning(),
+            )));
         }
 
         // Line 5: utilization bar
@@ -1206,7 +1213,12 @@ mod headroom_verdict_tests {
     /// number), with a cap rounded down so the comparison is never false.
     #[test]
     fn a_share_cap_holding_claims_back_is_shown_whole_at_every_width() {
-        let fundable = Some(HeadroomView { fundable: 4, wanted: 2, per_claim: 100 * HEMI, shortfall: 0 });
+        let fundable = Some(HeadroomView {
+            fundable: 4,
+            wanted: 2,
+            per_claim: 100 * HEMI,
+            shortfall: 0,
+        });
         for (w, h) in WIDTHS {
             let mut state = state_with(fundable);
             state.collateral_cap_limit = Some(crate::state::CapLimitView {
@@ -1225,25 +1237,54 @@ mod headroom_verdict_tests {
                 .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
                 .collect();
             // Any row showing part of the amounts shows all of them.
-            for row in rows.iter().filter(|r| r.contains("2812") || r.contains("2900")) {
-                assert!(row.contains("2812.50+100.00 > 2900.50 HEMI"), "{w}x{h}: clipped: [{}]", row.trim());
+            for row in rows
+                .iter()
+                .filter(|r| r.contains("2812") || r.contains("2900"))
+            {
+                assert!(
+                    row.contains("2812.50+100.00 > 2900.50 HEMI"),
+                    "{w}x{h}: clipped: [{}]",
+                    row.trim()
+                );
             }
             if w >= 80 && h >= 40 {
-                assert!(line_with(&rows, "by its submitter share").is_some(), "{w}x{h}:
-{}", rows.join("
-"));
-                assert!(line_with(&rows, "2812.50+100.00 > 2900.50 HEMI").is_some(), "{w}x{h}:
-{}", rows.join("
-"));
+                assert!(
+                    line_with(&rows, "by its submitter share").is_some(),
+                    "{w}x{h}:
+{}",
+                    rows.join(
+                        "
+"
+                    )
+                );
+                assert!(
+                    line_with(&rows, "2812.50+100.00 > 2900.50 HEMI").is_some(),
+                    "{w}x{h}:
+{}",
+                    rows.join(
+                        "
+"
+                    )
+                );
             }
             if let Some(more) = line_with(&rows, "held back") {
-                assert!(more.contains("→ 3 held back: stake more"), "{w}x{h}: [{}]", more.trim());
+                assert!(
+                    more.contains("→ 3 held back: stake more"),
+                    "{w}x{h}: [{}]",
+                    more.trim()
+                );
             }
             // The panel's six rows hold the cap's three lines (the verdict gives way to them).
             if w >= 80 && h >= 40 {
-                assert!(line_with(&rows, "held back").is_some(), "{w}x{h}:
-{}", rows.join("
-"));
+                assert!(
+                    line_with(&rows, "held back").is_some(),
+                    "{w}x{h}:
+{}",
+                    rows.join(
+                        "
+"
+                    )
+                );
                 assert!(line_with(&rows, "Slots fundable").is_none(), "{w}x{h}");
             }
         }

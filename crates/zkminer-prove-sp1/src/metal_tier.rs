@@ -2172,7 +2172,13 @@ mod tests {
         // alone is read may be filled no further (no memory held, nothing to count).
         let held = std::hint::black_box(vec![1u8; 768 << 20]);
         std::thread::sleep(std::time::Duration::from_secs(20));
-        assert_eq!(std::hint::black_box(&held).iter().map(|&b| u64::from(b)).sum::<u64>(), 768 << 20);
+        assert_eq!(
+            std::hint::black_box(&held)
+                .iter()
+                .map(|&b| u64::from(b))
+                .sum::<u64>(),
+            768 << 20
+        );
     }
 
     /// KS1D D1: the dispatcher's SP1 measure workers are the processes of the same binary with the

@@ -11,14 +11,26 @@ use crate::testkit::config_text;
 
 fn facts() -> zkminer_netguard::HostFacts {
     zkminer_netguard::HostFacts::new(
-        vec!["127.0.0.0/8".parse().unwrap(), "192.168.7.0/24".parse().unwrap()],
-        vec!["127.0.0.1".parse().unwrap(), "192.168.7.10".parse().unwrap()],
+        vec![
+            "127.0.0.0/8".parse().unwrap(),
+            "192.168.7.0/24".parse().unwrap(),
+        ],
+        vec![
+            "127.0.0.1".parse().unwrap(),
+            "192.168.7.10".parse().unwrap(),
+        ],
     )
 }
 
-fn connector_for(text: &str, mode: NetMode, dns: Vec<SocketAddr>) -> (Arc<Connector>, tempfile::TempDir) {
+fn connector_for(
+    text: &str,
+    mode: NetMode,
+    dns: Vec<SocketAddr>,
+) -> (Arc<Connector>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = BrokerConfig::from_toml_for_connector(&config_text(dir.path(), text), dir.path(), mode).expect("config");
+    let cfg =
+        BrokerConfig::from_toml_for_connector(&config_text(dir.path(), text), dir.path(), mode)
+            .expect("config");
     let deny = Connector::deny_for(&cfg, &["203.0.113.0/24".parse().unwrap()], &dns);
     let floor = NetPolicy::with_facts(NetMode::Public, facts(), deny);
     (Connector::with_floor(&cfg, dns, floor).unwrap(), dir)
@@ -43,11 +55,18 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 fn skipped(why: &str) {
     // A reason that starts with a token ZKMINER_CI_ALLOW_SKIP names exactly ("[ipv6] ...": a CI
     // host without IPv6) is allowed, as in netguard's own tests.
-    let token = why.strip_prefix('[').and_then(|r| r.split_once(']')).map(|(t, _)| t.trim().to_string());
+    let token = why
+        .strip_prefix('[')
+        .and_then(|r| r.split_once(']'))
+        .map(|(t, _)| t.trim().to_string());
     let allowed = std::env::var("ZKMINER_CI_ALLOW_SKIP")
         .unwrap_or_default()
         .split(',')
-        .any(|a| token.as_deref().is_some_and(|t| !t.is_empty() && a.trim() == t));
+        .any(|a| {
+            token
+                .as_deref()
+                .is_some_and(|t| !t.is_empty() && a.trim() == t)
+        });
     assert!(
         allowed || std::env::var("ZKMINER_CI_STRICT").as_deref() != Ok("1"),
         "SKIPPED under ZKMINER_CI_STRICT=1: {why}"
@@ -56,7 +75,12 @@ fn skipped(why: &str) {
 }
 
 fn req(id: u64, endpoint: u32, port: u16) -> Request {
-    Request { id, endpoint, role: Role::EvmRpc, port }
+    Request {
+        id,
+        endpoint,
+        role: Role::EvmRpc,
+        port,
+    }
 }
 
 /// Developer mode: endpoint 0 (a loopback literal with its host route) is connected, and the
@@ -67,7 +91,15 @@ async fn connects_only_to_the_configured_endpoint() {
     let other = TcpListener::bind("127.0.0.1:0").unwrap();
     other.set_nonblocking(true).unwrap();
     let port = node.local_addr().unwrap().port();
-    let (c, _d) = connector_for(&evm("n", &format!("http://127.0.0.1:{port}"), "cidrs = [\"127.0.0.1/32\"]"), NetMode::DevPrivate, vec![]);
+    let (c, _d) = connector_for(
+        &evm(
+            "n",
+            &format!("http://127.0.0.1:{port}"),
+            "cidrs = [\"127.0.0.1/32\"]",
+        ),
+        NetMode::DevPrivate,
+        vec![],
+    );
     let (b, s) = session(&c);
     let (resp, fd, other_port) = blocking(move || {
         let other_port = other.local_addr().unwrap().port();
@@ -75,14 +107,20 @@ async fn connects_only_to_the_configured_endpoint() {
         // The broker cannot name the other port: a mismatch, never a connection.
         let (m, none) = request_blocking(&b, &req(2, 0, other_port)).unwrap();
         assert_eq!((m.status, none.is_none()), (Status::Mismatch, true));
-        assert!(other.accept().is_err(), "the unconfigured listener was reached");
+        assert!(
+            other.accept().is_err(),
+            "the unconfigured listener was reached"
+        );
         drop(b);
         (resp, fd, other_port)
     })
     .await;
     assert_eq!(resp.status, Status::Connected);
     let mut stream = std::net::TcpStream::from(fd.expect("a socket"));
-    assert_eq!(stream.peer_addr().unwrap(), SocketAddr::from(([127, 0, 0, 1], port)));
+    assert_eq!(
+        stream.peer_addr().unwrap(),
+        SocketAddr::from(([127, 0, 0, 1], port))
+    );
     assert_eq!(resp.peer, Some(stream.peer_addr().unwrap()));
     let (mut served, _) = node.accept().unwrap();
     stream.write_all(b"ping").unwrap();
@@ -101,12 +139,30 @@ async fn public_mode_refuses_every_private_answer() {
     let node = TcpListener::bind("127.0.0.1:0").unwrap();
     node.set_nonblocking(true).unwrap();
     let port = node.local_addr().unwrap().port();
-    for answer in ["127.0.0.1", "::1", "10.0.0.1", "169.254.169.254", "192.168.7.20", "192.168.7.10", "203.0.113.5", "::ffff:127.0.0.1", "64:ff9b::7f00:1"] {
+    for answer in [
+        "127.0.0.1",
+        "::1",
+        "10.0.0.1",
+        "169.254.169.254",
+        "192.168.7.20",
+        "192.168.7.10",
+        "203.0.113.5",
+        "::ffff:127.0.0.1",
+        "64:ff9b::7f00:1",
+    ] {
         let dns = TestDns::start(&[("rpc.example.com", &[answer])]).await;
-        let (c, _d) = connector_for(&evm("p", &format!("http://rpc.example.com:{port}"), ""), NetMode::Public, vec![dns.addr]);
+        let (c, _d) = connector_for(
+            &evm("p", &format!("http://rpc.example.com:{port}"), ""),
+            NetMode::Public,
+            vec![dns.addr],
+        );
         let (b, s) = session(&c);
         let (resp, fd) = blocking(move || request_blocking(&b, &req(7, 0, port)).unwrap()).await;
-        assert_eq!((resp.status, fd.is_none()), (Status::NotAdmitted, true), "{answer}");
+        assert_eq!(
+            (resp.status, fd.is_none()),
+            (Status::NotAdmitted, true),
+            "{answer}"
+        );
         // A loaded host can run the test server's count after the answer: wait for it.
         let until = std::time::Instant::now() + Duration::from_secs(10);
         while dns.queries() == 0 && std::time::Instant::now() < until {
@@ -116,11 +172,21 @@ async fn public_mode_refuses_every_private_answer() {
         assert!(s.await.is_ok());
         // Every probe refused at admission too.
         let me = c.clone();
-        assert!(blocking(move || me.admit(0, answer.parse().unwrap()).is_err()).await, "{answer}");
+        assert!(
+            blocking(move || me.admit(0, answer.parse().unwrap()).is_err()).await,
+            "{answer}"
+        );
     }
     assert!(node.accept().is_err(), "a private answer was connected to");
     let dir = tempfile::tempdir().unwrap();
-    let text = config_text(dir.path(), &evm("p", &format!("http://127.0.0.1:{port}"), "cidrs = [\"127.0.0.1/32\"]"));
+    let text = config_text(
+        dir.path(),
+        &evm(
+            "p",
+            &format!("http://127.0.0.1:{port}"),
+            "cidrs = [\"127.0.0.1/32\"]",
+        ),
+    );
     assert!(BrokerConfig::from_toml_for_connector(&text, dir.path(), NetMode::Public).is_err());
 }
 
@@ -137,7 +203,11 @@ async fn dns_answers_need_cidrs_to_be_private_even_in_developer_mode() {
     let (b, _s) = session(&c);
     let (resp, _) = blocking(move || request_blocking(&b, &req(1, 0, port)).unwrap()).await;
     assert_eq!(resp.status, Status::NotAdmitted);
-    let (c, _d) = connector_for(&evm("p", &url, "cidrs = [\"127.0.0.1/32\"]"), NetMode::DevPrivate, vec![dns.addr]);
+    let (c, _d) = connector_for(
+        &evm("p", &url, "cidrs = [\"127.0.0.1/32\"]"),
+        NetMode::DevPrivate,
+        vec![dns.addr],
+    );
     let (b, _s) = session(&c);
     let (resp, fd) = blocking(move || request_blocking(&b, &req(1, 0, port)).unwrap()).await;
     assert_eq!(resp.status, Status::Connected);
@@ -147,13 +217,27 @@ async fn dns_answers_need_cidrs_to_be_private_even_in_developer_mode() {
 /// A bad index or role/port is refused; past `MAX_MISUSE` within the window the broker is cut off.
 #[tokio::test(flavor = "multi_thread")]
 async fn misuse_is_refused_then_cut_off() {
-    let (c, _d) = connector_for(&evm("n", "http://127.0.0.1:9", "cidrs = [\"127.0.0.1/32\"]"), NetMode::DevPrivate, vec![]);
+    let (c, _d) = connector_for(
+        &evm("n", "http://127.0.0.1:9", "cidrs = [\"127.0.0.1/32\"]"),
+        NetMode::DevPrivate,
+        vec![],
+    );
     let (b, s) = session(&c);
     let statuses = blocking(move || {
         let mut v = Vec::new();
-        for (i, r) in [req(1, 1, 9), req(2, u32::MAX, 9), req(3, 0, 10), Request { id: 4, endpoint: 0, role: Role::Artifact, port: 9 }]
-            .into_iter()
-            .enumerate()
+        for (i, r) in [
+            req(1, 1, 9),
+            req(2, u32::MAX, 9),
+            req(3, 0, 10),
+            Request {
+                id: 4,
+                endpoint: 0,
+                role: Role::Artifact,
+                port: 9,
+            },
+        ]
+        .into_iter()
+        .enumerate()
         {
             v.push((i, request_blocking(&b, &r).unwrap().0.status));
         }
@@ -161,7 +245,14 @@ async fn misuse_is_refused_then_cut_off() {
             let _ = request_blocking(&b, &req(id, 99, 9));
         }
         let mut buf = [0u8; 1];
-        v.push((99, if (&b).read(&mut buf).unwrap_or(0) == 0 { Status::Internal } else { Status::Connected }));
+        v.push((
+            99,
+            if (&b).read(&mut buf).unwrap_or(0) == 0 {
+                Status::Internal
+            } else {
+                Status::Connected
+            },
+        ));
         v
     })
     .await;
@@ -169,25 +260,41 @@ async fn misuse_is_refused_then_cut_off() {
     assert_eq!(statuses[1].1, Status::NoSuchEndpoint);
     assert_eq!(statuses[2].1, Status::Mismatch);
     assert_eq!(statuses[3].1, Status::Mismatch);
-    assert_eq!(statuses[4].1, Status::Internal, "the socket was closed on the broker");
+    assert_eq!(
+        statuses[4].1,
+        Status::Internal,
+        "the socket was closed on the broker"
+    );
     assert_eq!(s.await.unwrap(), SessionEnd::CutOff(CutOff::Misuse));
 }
 
 /// Strict decoding: one bad byte cuts the broker off, and so does an fd sent to the connector.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_malformed_frame_or_a_passed_fd_cuts_the_broker_off() {
-    let (c, _d) = connector_for(&evm("n", "http://127.0.0.1:9", "cidrs = [\"127.0.0.1/32\"]"), NetMode::DevPrivate, vec![]);
+    let (c, _d) = connector_for(
+        &evm("n", "http://127.0.0.1:9", "cidrs = [\"127.0.0.1/32\"]"),
+        NetMode::DevPrivate,
+        vec![],
+    );
     let mut frame = req(1, 0, 9).encode();
     frame[31] = 1;
     let (mut b, s) = session(&c);
     b.write_all(&frame).unwrap();
-    assert!(matches!(s.await.unwrap(), SessionEnd::CutOff(CutOff::Malformed(Malformed("reserved bytes")))));
+    assert!(matches!(
+        s.await.unwrap(),
+        SessionEnd::CutOff(CutOff::Malformed(Malformed("reserved bytes")))
+    ));
     let mut buf = [0u8; 8];
     assert_eq!(b.read(&mut buf).unwrap(), 0);
 
     let (b, s) = session(&c);
     let (pair, _keep) = UnixStream::pair().unwrap();
-    let sent = crate::fdpass::sendmsg_once(b.as_raw_fd(), &req(2, 0, 9).encode(), Some(pair.as_raw_fd())).unwrap();
+    let sent = crate::fdpass::sendmsg_once(
+        b.as_raw_fd(),
+        &req(2, 0, 9).encode(),
+        Some(pair.as_raw_fd()),
+    )
+    .unwrap();
     assert_eq!(sent, REQUEST_LEN);
     assert_eq!(s.await.unwrap(), SessionEnd::CutOff(CutOff::FdAttached));
 }
@@ -220,12 +327,18 @@ async fn duplicate_ids_and_floods_cut_the_broker_off() {
     // The first is in flight while its name resolves (the server never answers).
     b.write_all(&req(5, 0, 9).encode()).unwrap();
     b.write_all(&req(5, 0, 9).encode()).unwrap();
-    let end = tokio::time::timeout(Duration::from_secs(20), s).await.expect("cut off in time");
+    let end = tokio::time::timeout(Duration::from_secs(20), s)
+        .await
+        .expect("cut off in time");
     assert_eq!(end.unwrap(), SessionEnd::CutOff(CutOff::DuplicateId));
 
     // A burst drains the bucket; what follows waits for tokens (in flight), and one past
     // MAX_INFLIGHT of those is a flood.
-    let lit = evm("n", "http://127.0.0.1:9", "cidrs = [\"127.0.0.1/32\"]\nmax_concurrency = 1024");
+    let lit = evm(
+        "n",
+        "http://127.0.0.1:9",
+        "cidrs = [\"127.0.0.1/32\"]\nmax_concurrency = 1024",
+    );
     let (c, _d) = connector_for(&lit, NetMode::DevPrivate, vec![]);
     let (mut b, s) = session(&c);
     let mut frames = Vec::new();
@@ -233,7 +346,9 @@ async fn duplicate_ids_and_floods_cut_the_broker_off() {
         frames.extend_from_slice(&req(100 + id, 0, 9).encode());
     }
     b.write_all(&frames).unwrap();
-    let end = tokio::time::timeout(Duration::from_secs(20), s).await.expect("cut off in time");
+    let end = tokio::time::timeout(Duration::from_secs(20), s)
+        .await
+        .expect("cut off in time");
     assert_eq!(end.unwrap(), SessionEnd::CutOff(CutOff::Flood));
 }
 
@@ -243,7 +358,11 @@ async fn connection_attempts_are_paced() {
     let node = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = node.local_addr().unwrap().port();
     let (c, _d) = connector_for(
-        &evm("n", &format!("http://127.0.0.1:{port}"), "cidrs = [\"127.0.0.1/32\"]\nmax_concurrency = 1024"),
+        &evm(
+            "n",
+            &format!("http://127.0.0.1:{port}"),
+            "cidrs = [\"127.0.0.1/32\"]\nmax_concurrency = 1024",
+        ),
         NetMode::DevPrivate,
         vec![],
     );
@@ -261,7 +380,10 @@ async fn connection_attempts_are_paced() {
     .await;
     assert_eq!(connected, n);
     let took = started.elapsed();
-    assert!(took >= Duration::from_millis(1_800), "{n} attempts in {took:?}: not paced");
+    assert!(
+        took >= Duration::from_millis(1_800),
+        "{n} attempts in {took:?}: not paced"
+    );
     assert_eq!(c.stats.attempts.load(Ordering::Relaxed), n);
 }
 
@@ -281,7 +403,15 @@ async fn the_self_test_passes() {
     let r = c.self_test().await;
     assert_eq!(r.len(), 4, "{r:?}");
     assert!(r.iter().all(|(_, ok)| *ok), "{r:?}");
-    let dev = format!("{}{}", evm("local", "http://127.0.0.1:8545", "cidrs = [\"127.0.0.1/32\"]"), evm("named", "https://rpc.example.com/", ""));
+    let dev = format!(
+        "{}{}",
+        evm(
+            "local",
+            "http://127.0.0.1:8545",
+            "cidrs = [\"127.0.0.1/32\"]"
+        ),
+        evm("named", "https://rpc.example.com/", "")
+    );
     let (c, _d) = connector_for(&dev, NetMode::DevPrivate, vec![dns.addr]);
     let r = c.self_test().await;
     assert_eq!(r.len(), 3, "no private check in developer mode: {r:?}");
@@ -292,7 +422,11 @@ async fn the_self_test_passes() {
 /// and the session ends closed or cut off.
 #[tokio::test(flavor = "multi_thread")]
 async fn fuzz_the_reader() {
-    let (c, _d) = connector_for(&evm("n", "http://127.0.0.1:9", "cidrs = [\"127.0.0.1/32\"]"), NetMode::DevPrivate, vec![]);
+    let (c, _d) = connector_for(
+        &evm("n", "http://127.0.0.1:9", "cidrs = [\"127.0.0.1/32\"]"),
+        NetMode::DevPrivate,
+        vec![],
+    );
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = move || {
         seed ^= seed << 13;
@@ -313,12 +447,19 @@ async fn fuzz_the_reader() {
         let (mut b, s) = session(&c);
         b.write_all(&bytes).unwrap();
         b.shutdown(std::net::Shutdown::Write).unwrap();
-        let end = tokio::time::timeout(Duration::from_secs(20), s).await.expect("session ended").expect("no panic");
+        let end = tokio::time::timeout(Duration::from_secs(20), s)
+            .await
+            .expect("session ended")
+            .expect("no panic");
         assert!(matches!(end, SessionEnd::Closed | SessionEnd::CutOff(_)));
         let mut out = Vec::new();
         b.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let _ = b.read_to_end(&mut out);
-        assert_eq!(out.len() % RESPONSE_LEN, 0, "round {round}: a partial answer");
+        assert_eq!(
+            out.len() % RESPONSE_LEN,
+            0,
+            "round {round}: a partial answer"
+        );
         for chunk in out.chunks(RESPONSE_LEN) {
             Response::decode(chunk.try_into().unwrap()).expect("answers decode");
         }
@@ -332,15 +473,24 @@ async fn fuzz_the_reader() {
 async fn a_near_destination_is_refused_before_connecting() {
     let dir = tempfile::tempdir().unwrap();
     let text = evm("p", "https://93.184.216.34:8545", "");
-    let cfg = BrokerConfig::from_toml_for_connector(&config_text(dir.path(), &text), dir.path(), NetMode::Public).expect("config");
+    let cfg = BrokerConfig::from_toml_for_connector(
+        &config_text(dir.path(), &text),
+        dir.path(),
+        NetMode::Public,
+    )
+    .expect("config");
     let deny = Connector::deny_for(&cfg, &[], &[]);
     for (outcome, refused) in [
         (zkminer_netguard::ProbeOutcome::Refused, true),
         (zkminer_netguard::ProbeOutcome::Connected, true),
-        (zkminer_netguard::ProbeOutcome::Failed("Operation not permitted".into()), true),
+        (
+            zkminer_netguard::ProbeOutcome::Failed("Operation not permitted".into()),
+            true,
+        ),
     ] {
         let probe = zkminer_netguard::FixedProbe::answering(outcome.clone());
-        let floor = NetPolicy::with_facts(NetMode::Public, facts(), deny.clone()).with_near_probe(probe.clone());
+        let floor = NetPolicy::with_facts(NetMode::Public, facts(), deny.clone())
+            .with_near_probe(probe.clone());
         let c = Connector::with_floor(&cfg, vec![], floor).unwrap();
         let (b, s) = session(&c);
         let (resp, fd) = blocking(move || {
@@ -349,11 +499,19 @@ async fn a_near_destination_is_refused_before_connecting() {
             r
         })
         .await;
-        assert_eq!(resp.status == Status::Connected, !refused, "{outcome:?}: {resp:?}");
+        assert_eq!(
+            resp.status == Status::Connected,
+            !refused,
+            "{outcome:?}: {resp:?}"
+        );
         assert!(fd.is_none());
         let addr: SocketAddr = "93.184.216.34:8545".parse().unwrap();
         assert_eq!(*probe.asked.lock().unwrap(), vec![(addr, 2)], "{outcome:?}");
-        assert_eq!(c.stats.attempts.load(Ordering::Relaxed), 0, "{outcome:?}: no connection was attempted");
+        assert_eq!(
+            c.stats.attempts.load(Ordering::Relaxed),
+            0,
+            "{outcome:?}: no connection was attempted"
+        );
         assert_eq!(s.await.unwrap(), SessionEnd::Closed);
     }
 }
@@ -372,12 +530,20 @@ async fn a_connection_is_checked_again_once_made() {
     }
     impl RouteOracle for Flip {
         fn route_to(&self, _: IpAddr, dport: Option<u16>) -> io::Result<KernelAnswer> {
-            let default = Route::via("0.0.0.0/0".parse().unwrap(), "192.168.1.1".parse().unwrap(), 2);
+            let default = Route::via(
+                "0.0.0.0/0".parse().unwrap(),
+                "192.168.1.1".parse().unwrap(),
+                2,
+            );
             if dport.is_none() {
                 return Ok(KernelAnswer::Entry(vec![default]));
             }
             let n = self.asked.fetch_add(1, Ordering::SeqCst);
-            Ok(if n < self.admitted { KernelAnswer::Entry(vec![default]) } else { KernelAnswer::NoRoute })
+            Ok(if n < self.admitted {
+                KernelAnswer::Entry(vec![default])
+            } else {
+                KernelAnswer::NoRoute
+            })
         }
     }
     let peer: SocketAddr = "1.1.1.1:443".parse().unwrap();
@@ -387,14 +553,23 @@ async fn a_connection_is_checked_again_once_made() {
     }
     let dir = tempfile::tempdir().unwrap();
     let text = evm("p", "https://1.1.1.1:443", "");
-    let cfg = BrokerConfig::from_toml_for_connector(&config_text(dir.path(), &text), dir.path(), NetMode::Public).expect("config");
+    let cfg = BrokerConfig::from_toml_for_connector(
+        &config_text(dir.path(), &text),
+        dir.path(),
+        NetMode::Public,
+    )
+    .expect("config");
     let deny = Connector::deny_for(&cfg, &[], &[]);
     for (admitted, connected) in [(1, false), (2, true)] {
         let facts = zkminer_netguard::HostFacts::assemble(
             zkminer_netguard::RawFacts {
                 interface_prefixes: vec!["192.168.1.0/24".parse().unwrap()],
                 interface_addresses: vec!["192.168.1.33".parse().unwrap()],
-                routes: vec![Route::via("0.0.0.0/0".parse().unwrap(), "192.168.1.1".parse().unwrap(), 2)],
+                routes: vec![Route::via(
+                    "0.0.0.0/0".parse().unwrap(),
+                    "192.168.1.1".parse().unwrap(),
+                    2,
+                )],
                 ..Default::default()
             },
             &zkminer_netguard::FactsOptions {
@@ -403,8 +578,12 @@ async fn a_connection_is_checked_again_once_made() {
                 ..Default::default()
             },
         )
-        .with_route_oracle(Arc::new(Flip { admitted, asked: Default::default() }));
-        let floor = NetPolicy::with_facts(NetMode::Public, facts, deny.clone()).with_near_probe(zkminer_netguard::FixedProbe::far());
+        .with_route_oracle(Arc::new(Flip {
+            admitted,
+            asked: Default::default(),
+        }));
+        let floor = NetPolicy::with_facts(NetMode::Public, facts, deny.clone())
+            .with_near_probe(zkminer_netguard::FixedProbe::far());
         let c = Connector::with_floor(&cfg, vec![], floor).unwrap();
         let (b, s) = session(&c);
         let (resp, fd) = blocking(move || {
@@ -413,8 +592,16 @@ async fn a_connection_is_checked_again_once_made() {
             r
         })
         .await;
-        assert_eq!(c.stats.attempts.load(Ordering::Relaxed), 1, "connected once");
-        assert_eq!(resp.status == Status::Connected, connected, "{admitted}: {resp:?}");
+        assert_eq!(
+            c.stats.attempts.load(Ordering::Relaxed),
+            1,
+            "connected once"
+        );
+        assert_eq!(
+            resp.status == Status::Connected,
+            connected,
+            "{admitted}: {resp:?}"
+        );
         assert_eq!(fd.is_some(), connected, "{admitted}");
         assert_eq!(s.await.unwrap(), SessionEnd::Closed);
     }
@@ -455,11 +642,16 @@ impl Endpoint {
         let mut v = lock(&self.accepted);
         let mut open = 0;
         for s in v.iter_mut() {
-            let left = until.saturating_duration_since(std::time::Instant::now()).max(Duration::from_millis(1));
+            let left = until
+                .saturating_duration_since(std::time::Instant::now())
+                .max(Duration::from_millis(1));
             s.set_read_timeout(Some(left)).unwrap();
             let mut b = [0u8; 64];
             if let Err(e) = s.read(&mut b) {
-                if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) {
                     open += 1;
                 }
             }
@@ -481,7 +673,11 @@ async fn a_broker_that_never_reads_is_held_to_the_in_flight_bound() {
     let ep = Endpoint::start();
     let port = ep.port;
     let (c, _d) = connector_for(
-        &evm("n", &format!("http://127.0.0.1:{port}"), "cidrs = [\"127.0.0.1/32\"]\nmax_concurrency = 1024"),
+        &evm(
+            "n",
+            &format!("http://127.0.0.1:{port}"),
+            "cidrs = [\"127.0.0.1/32\"]\nmax_concurrency = 1024",
+        ),
         NetMode::DevPrivate,
         vec![],
     );
@@ -498,17 +694,29 @@ async fn a_broker_that_never_reads_is_held_to_the_in_flight_bound() {
         }
         (sent, b)
     });
-    let end = tokio::time::timeout(Duration::from_secs(15), s).await.expect("cut off in time").unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(15), s)
+        .await
+        .expect("cut off in time")
+        .unwrap();
     assert_eq!(end, SessionEnd::CutOff(CutOff::Flood));
     let (sent, b) = blocking(move || writer.join().unwrap()).await;
     let connected = c.stats.connected.load(Ordering::Relaxed);
     let taken = c.stats.requests.load(Ordering::Relaxed);
-    println!("requests sent {sent}, taken {taken}, connections made {connected}, endpoint accepts {}", ep.count());
-    assert!(connected <= MAX_INFLIGHT as u64 + 1 + KERNEL_QUEUE_SLACK, "{connected} connections for a broker that reads nothing");
+    println!(
+        "requests sent {sent}, taken {taken}, connections made {connected}, endpoint accepts {}",
+        ep.count()
+    );
+    assert!(
+        connected <= MAX_INFLIGHT as u64 + 1 + KERNEL_QUEUE_SLACK,
+        "{connected} connections for a broker that reads nothing"
+    );
     // The requests the connector took, not those the broker wrote: on a loaded host the connector
     // reads late, and the broker writes on into the kernel's buffer until the cut-off closes it
     // (108 written, 34 connected: val-cpu-c2, 2026-11-25).
-    assert!(taken <= MAX_INFLIGHT as u64 + 1 + KERNEL_QUEUE_SLACK + 2, "{taken} requests taken before the cut-off");
+    assert!(
+        taken <= MAX_INFLIGHT as u64 + 1 + KERNEL_QUEUE_SLACK + 2,
+        "{taken} requests taken before the cut-off"
+    );
     // The broker's end goes (the miner kills a broker it cut off): every socket made for it closes.
     drop(b);
     assert_eq!(ep.still_open(Duration::from_secs(2)), 0);
@@ -522,7 +730,11 @@ async fn a_stalled_answer_cuts_the_broker_off_after_the_request_budget() {
     let port = ep.port;
     let text = format!(
         "[timeouts]\nconnect_secs = 1\n{}",
-        evm("n", &format!("http://127.0.0.1:{port}"), "cidrs = [\"127.0.0.1/32\"]\nmax_concurrency = 1024")
+        evm(
+            "n",
+            &format!("http://127.0.0.1:{port}"),
+            "cidrs = [\"127.0.0.1/32\"]\nmax_concurrency = 1024"
+        )
     );
     let (c, _d) = connector_for(&text, NetMode::DevPrivate, vec![]);
     let (mut b, s) = session(&c);
@@ -533,11 +745,17 @@ async fn a_stalled_answer_cuts_the_broker_off_after_the_request_budget() {
     }
     b.write_all(&frames).unwrap();
     let started = std::time::Instant::now();
-    let end = tokio::time::timeout(Duration::from_secs(40), s).await.expect("cut off in time").unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(40), s)
+        .await
+        .expect("cut off in time")
+        .unwrap();
     let took = started.elapsed();
     assert_eq!(end, SessionEnd::CutOff(CutOff::AnswersStalled));
     let budget = request_budget(Duration::from_secs(1));
-    assert!(took >= budget && took < budget + Duration::from_secs(5), "cut off after {took:?}, budget {budget:?}");
+    assert!(
+        took >= budget && took < budget + Duration::from_secs(5),
+        "cut off after {took:?}, budget {budget:?}"
+    );
     assert!(c.stats.connected.load(Ordering::Relaxed) <= n);
     drop(b);
     assert_eq!(ep.still_open(Duration::from_secs(2)), 0);
@@ -552,7 +770,15 @@ async fn a_broker_that_shuts_its_reading_side_is_cut_off() {
     let ep = Endpoint::start();
     let port = ep.port;
     for misuse_after in [true, false] {
-        let (c, _d) = connector_for(&evm("n", &format!("http://127.0.0.1:{port}"), "cidrs = [\"127.0.0.1/32\"]"), NetMode::DevPrivate, vec![]);
+        let (c, _d) = connector_for(
+            &evm(
+                "n",
+                &format!("http://127.0.0.1:{port}"),
+                "cidrs = [\"127.0.0.1/32\"]",
+            ),
+            NetMode::DevPrivate,
+            vec![],
+        );
         let (b, s) = session(&c);
         let me = c.clone();
         let b = blocking(move || {
@@ -565,7 +791,9 @@ async fn a_broker_that_shuts_its_reading_side_is_cut_off() {
             // 290 ms), and 1 s left the requests below only the first answer's few milliseconds
             // inside EXITED_WITHIN, which a loaded host overran (val-cpu-r1, 2026-11-25).
             let until = std::time::Instant::now() + Duration::from_secs(30);
-            while me.stats.answer_writes_failed.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < until {
+            while me.stats.answer_writes_failed.load(Ordering::Relaxed) == 0
+                && std::time::Instant::now() < until
+            {
                 std::thread::sleep(Duration::from_millis(10));
             }
             if misuse_after {
@@ -580,11 +808,26 @@ async fn a_broker_that_shuts_its_reading_side_is_cut_off() {
             b
         })
         .await;
-        let end = tokio::time::timeout(Duration::from_secs(10), s).await.expect("ended in time").unwrap();
-        let want = if misuse_after { CutOff::Misuse } else { CutOff::AnswersRefused };
-        assert_eq!(end, SessionEnd::CutOff(want), "misuse after the shut: {misuse_after}");
+        let end = tokio::time::timeout(Duration::from_secs(10), s)
+            .await
+            .expect("ended in time")
+            .unwrap();
+        let want = if misuse_after {
+            CutOff::Misuse
+        } else {
+            CutOff::AnswersRefused
+        };
+        assert_eq!(
+            end,
+            SessionEnd::CutOff(want),
+            "misuse after the shut: {misuse_after}"
+        );
         assert_eq!(c.stats.answer_writes_failed.load(Ordering::Relaxed), 1);
-        assert_eq!(c.stats.attempts.load(Ordering::Relaxed), 1, "only the first request was connected");
+        assert_eq!(
+            c.stats.attempts.load(Ordering::Relaxed),
+            1,
+            "only the first request was connected"
+        );
         drop(b);
     }
     assert_eq!(ep.still_open(Duration::from_secs(2)), 0);
@@ -597,7 +840,11 @@ async fn a_broker_that_exits_mid_request_ends_closed() {
     let ep = Endpoint::start();
     let port = ep.port;
     let (c, _d) = connector_for(
-        &evm("n", &format!("http://127.0.0.1:{port}"), "cidrs = [\"127.0.0.1/32\"]\nmax_concurrency = 1024"),
+        &evm(
+            "n",
+            &format!("http://127.0.0.1:{port}"),
+            "cidrs = [\"127.0.0.1/32\"]\nmax_concurrency = 1024",
+        ),
         NetMode::DevPrivate,
         vec![],
     );
@@ -610,7 +857,10 @@ async fn a_broker_that_exits_mid_request_ends_closed() {
         b.write_all(&frames).unwrap();
         std::thread::sleep(Duration::from_millis(50));
         drop(b);
-        let end = tokio::time::timeout(Duration::from_secs(10), s).await.expect("ended in time").unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(10), s)
+            .await
+            .expect("ended in time")
+            .unwrap();
         assert_eq!(end, SessionEnd::Closed, "{n} requests");
     }
     assert_eq!(ep.still_open(Duration::from_secs(2)), 0);
@@ -625,7 +875,11 @@ async fn a_cut_off_delivers_no_queued_answer() {
     let ep = Endpoint::start();
     let port = ep.port;
     let (c, _d) = connector_for(
-        &evm("n", &format!("http://127.0.0.1:{port}"), "cidrs = [\"127.0.0.1/32\"]\nmax_concurrency = 1024"),
+        &evm(
+            "n",
+            &format!("http://127.0.0.1:{port}"),
+            "cidrs = [\"127.0.0.1/32\"]\nmax_concurrency = 1024",
+        ),
         NetMode::DevPrivate,
         vec![],
     );
@@ -644,8 +898,14 @@ async fn a_cut_off_delivers_no_queued_answer() {
     }
     assert_eq!(c.stats.connected.load(Ordering::Relaxed), n);
     (&b).write_all(&[0x41; REQUEST_LEN]).unwrap();
-    let end = tokio::time::timeout(Duration::from_secs(10), s).await.expect("cut off in time").unwrap();
-    assert!(matches!(end, SessionEnd::CutOff(CutOff::Malformed(_))), "{end:?}");
+    let end = tokio::time::timeout(Duration::from_secs(10), s)
+        .await
+        .expect("cut off in time")
+        .unwrap();
+    assert!(
+        matches!(end, SessionEnd::CutOff(CutOff::Malformed(_))),
+        "{end:?}"
+    );
     let (bytes, fds) = blocking(move || {
         use std::os::fd::AsRawFd;
         let mut bytes = 0usize;
@@ -667,7 +927,10 @@ async fn a_cut_off_delivers_no_queued_answer() {
     .await;
     let answers = (bytes / RESPONSE_LEN) as u64;
     println!("answers read after the cut-off: {answers} ({fds} sockets), of {n}");
-    assert!(answers <= KERNEL_QUEUE_SLACK, "{answers} answers reached a broker after its cut-off");
+    assert!(
+        answers <= KERNEL_QUEUE_SLACK,
+        "{answers} answers reached a broker after its cut-off"
+    );
     assert_eq!(ep.still_open(Duration::from_secs(2)), 0);
 }
 
@@ -677,7 +940,15 @@ async fn a_cut_off_delivers_no_queued_answer() {
 async fn requests_in_flight_at_a_cut_off_are_aborted() {
     let ep = Endpoint::start();
     let port = ep.port;
-    let (c, _d) = connector_for(&evm("n", &format!("http://127.0.0.1:{port}"), "cidrs = [\"127.0.0.1/32\"]"), NetMode::DevPrivate, vec![]);
+    let (c, _d) = connector_for(
+        &evm(
+            "n",
+            &format!("http://127.0.0.1:{port}"),
+            "cidrs = [\"127.0.0.1/32\"]",
+        ),
+        NetMode::DevPrivate,
+        vec![],
+    );
     let empty_the_bucket = |c: &Connector| {
         let mut b = lock(&c.bucket);
         // About 0.7 s until the next token.
@@ -697,10 +968,20 @@ async fn requests_in_flight_at_a_cut_off_are_aborted() {
     let mut frames = req(2, 0, port).encode().to_vec();
     frames.extend_from_slice(&[0x41; REQUEST_LEN]);
     b.write_all(&frames).unwrap();
-    let end = tokio::time::timeout(Duration::from_secs(10), s).await.expect("cut off in time").unwrap();
-    assert!(matches!(end, SessionEnd::CutOff(CutOff::Malformed(_))), "{end:?}");
+    let end = tokio::time::timeout(Duration::from_secs(10), s)
+        .await
+        .expect("cut off in time")
+        .unwrap();
+    assert!(
+        matches!(end, SessionEnd::CutOff(CutOff::Malformed(_))),
+        "{end:?}"
+    );
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(c.stats.attempts.load(Ordering::Relaxed), 1, "the request in flight at the cut-off was connected");
+    assert_eq!(
+        c.stats.attempts.load(Ordering::Relaxed),
+        1,
+        "the request in flight at the cut-off was connected"
+    );
     assert_eq!(ep.count(), 1);
 }
 
@@ -716,13 +997,24 @@ async fn a_cancelled_read_keeps_the_partial_frame() {
     let first = req(7, 0, 9).encode();
     let second = req(8, 0, 9).encode();
     theirs.write_all(&first[..13]).unwrap();
-    assert!(tokio::time::timeout(Duration::from_millis(100), frames.read(&ours)).await.is_err(), "half a frame is not a frame");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), frames.read(&ours))
+            .await
+            .is_err(),
+        "half a frame is not a frame"
+    );
     theirs.write_all(&first[13..20]).unwrap();
-    assert!(tokio::time::timeout(Duration::from_millis(100), frames.read(&ours)).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), frames.read(&ours))
+            .await
+            .is_err()
+    );
     theirs.write_all(&first[20..]).unwrap();
     theirs.write_all(&second).unwrap();
     for want in [first, second] {
-        let got = tokio::time::timeout(Duration::from_secs(1), frames.read(&ours)).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(1), frames.read(&ours))
+            .await
+            .unwrap();
         assert!(matches!(got, Ok(Some(f)) if f == want));
     }
     drop(theirs);
@@ -768,21 +1060,36 @@ impl zkminer_netguard::NearProbe for SlowFar {
 #[tokio::test(flavor = "multi_thread")]
 async fn r5_a_slow_near_hop_check_does_not_lose_its_address() {
     use crate::testkit::TestDns;
-    let peers: [SocketAddr; 2] = ["1.1.1.1:443".parse().unwrap(), "1.0.0.1:443".parse().unwrap()];
-    if peers.iter().any(|p| std::net::TcpStream::connect_timeout(p, Duration::from_secs(5)).is_err()) {
+    let peers: [SocketAddr; 2] = [
+        "1.1.1.1:443".parse().unwrap(),
+        "1.0.0.1:443".parse().unwrap(),
+    ];
+    if peers
+        .iter()
+        .any(|p| std::net::TcpStream::connect_timeout(p, Duration::from_secs(5)).is_err())
+    {
         skipped(&format!("{peers:?} unreachable here"));
         return;
     }
     let dns = TestDns::start(&[("rpc.example.com", &["1.1.1.1", "1.0.0.1"])]).await;
     let dir = tempfile::tempdir().unwrap();
     let text = evm("p", "https://rpc.example.com:443", "");
-    let cfg = BrokerConfig::from_toml_for_connector(&config_text(dir.path(), &text), dir.path(), NetMode::Public).expect("config");
+    let cfg = BrokerConfig::from_toml_for_connector(
+        &config_text(dir.path(), &text),
+        dir.path(),
+        NetMode::Public,
+    )
+    .expect("config");
     assert_eq!(cfg.timeouts.connect(), Duration::from_secs(5));
     let mut lost = Vec::new();
     for _ in 0..3 {
         let deny = Connector::deny_for(&cfg, &[], &[dns.addr]);
-        let probe = Arc::new(SlowFar { delay: Duration::from_millis(3600), asked: Mutex::new(Vec::new()) });
-        let floor = NetPolicy::with_facts(NetMode::Public, facts(), deny).with_near_probe(probe.clone());
+        let probe = Arc::new(SlowFar {
+            delay: Duration::from_millis(3600),
+            asked: Mutex::new(Vec::new()),
+        });
+        let floor =
+            NetPolicy::with_facts(NetMode::Public, facts(), deny).with_near_probe(probe.clone());
         let c = Connector::with_floor(&cfg, vec![dns.addr], floor).unwrap();
         let (b, s) = session(&c);
         let t = std::time::Instant::now();
@@ -812,14 +1119,27 @@ async fn r5_an_ipv4_mapped_address_is_connected_as_ipv4() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let mapped: SocketAddr = format!("[::ffff:127.0.0.1]:{port}").parse().unwrap();
-    let vetted = zkminer_netguard::Vetted::staged(mapped, mapped, Some("127.0.0.1".parse().unwrap()), None);
+    let vetted =
+        zkminer_netguard::Vetted::staged(mapped, mapped, Some("127.0.0.1".parse().unwrap()), None);
     let fd = connect_tcp(mapped, Some(&vetted)).await.expect("connected");
     let stream = std::net::TcpStream::from(fd);
-    assert_eq!(stream.peer_addr().unwrap(), format!("127.0.0.1:{port}").parse::<SocketAddr>().unwrap());
+    assert_eq!(
+        stream.peer_addr().unwrap(),
+        format!("127.0.0.1:{port}").parse::<SocketAddr>().unwrap()
+    );
     assert!(stream.local_addr().unwrap().is_ipv4());
-    assert_eq!(stream.local_addr().unwrap().ip(), "127.0.0.1".parse::<IpAddr>().unwrap(), "the vetted source");
-    let fd = connect_tcp(mapped, None).await.expect("connected without a source too");
-    assert!(std::net::TcpStream::from(fd).local_addr().unwrap().is_ipv4());
+    assert_eq!(
+        stream.local_addr().unwrap().ip(),
+        "127.0.0.1".parse::<IpAddr>().unwrap(),
+        "the vetted source"
+    );
+    let fd = connect_tcp(mapped, None)
+        .await
+        .expect("connected without a source too");
+    assert!(std::net::TcpStream::from(fd)
+        .local_addr()
+        .unwrap()
+        .is_ipv4());
 }
 
 /// A probe on a host one of whose families is blackholed: every round of probes of an address of
@@ -847,9 +1167,14 @@ impl zkminer_netguard::NearProbe for Blackholed {
             lock(&self.asked).push(addr);
         }
         if addr.is_ipv6() == self.v6 {
-            std::thread::sleep(self.delay.min(deadline.saturating_duration_since(std::time::Instant::now())));
-            return zkminer_netguard::FixedProbe::answering(zkminer_netguard::ProbeOutcome::TimedOut)
-                .round(round, addr, hops, extra, pin, wait, deadline);
+            std::thread::sleep(
+                self.delay
+                    .min(deadline.saturating_duration_since(std::time::Instant::now())),
+            );
+            return zkminer_netguard::FixedProbe::answering(
+                zkminer_netguard::ProbeOutcome::TimedOut,
+            )
+            .round(round, addr, hops, extra, pin, wait, deadline);
         }
         zkminer_netguard::FixedProbe::far().round(round, addr, hops, extra, pin, wait, deadline)
     }
@@ -865,22 +1190,44 @@ impl zkminer_netguard::NearProbe for Blackholed {
 #[tokio::test(flavor = "multi_thread")]
 async fn r6_a_blackholed_family_does_not_starve_the_other() {
     use crate::testkit::TestDns;
-    let v6: [SocketAddr; 2] = ["[2606:4700:4700::1111]:443".parse().unwrap(), "[2606:4700:4700::1001]:443".parse().unwrap()];
-    if v6.iter().any(|p| std::net::TcpStream::connect_timeout(p, Duration::from_secs(5)).is_err()) {
+    let v6: [SocketAddr; 2] = [
+        "[2606:4700:4700::1111]:443".parse().unwrap(),
+        "[2606:4700:4700::1001]:443".parse().unwrap(),
+    ];
+    if v6
+        .iter()
+        .any(|p| std::net::TcpStream::connect_timeout(p, Duration::from_secs(5)).is_err())
+    {
         skipped(&format!("[ipv6] {v6:?} unreachable here"));
         return;
     }
     let dns = TestDns::start(&[(
         "rpc.example.com",
-        &["1.1.1.1", "1.0.0.1", "1.1.1.2", "2606:4700:4700::1111", "2606:4700:4700::1001"],
+        &[
+            "1.1.1.1",
+            "1.0.0.1",
+            "1.1.1.2",
+            "2606:4700:4700::1111",
+            "2606:4700:4700::1001",
+        ],
     )])
     .await;
     let dir = tempfile::tempdir().unwrap();
     let text = evm("p", "https://rpc.example.com:443", "");
-    let cfg = BrokerConfig::from_toml_for_connector(&config_text(dir.path(), &text), dir.path(), NetMode::Public).expect("config");
+    let cfg = BrokerConfig::from_toml_for_connector(
+        &config_text(dir.path(), &text),
+        dir.path(),
+        NetMode::Public,
+    )
+    .expect("config");
     let deny = Connector::deny_for(&cfg, &[], &[dns.addr]);
-    let probe = Arc::new(Blackholed { v6: false, delay: Duration::from_millis(13_500), asked: Mutex::new(Vec::new()) });
-    let floor = NetPolicy::with_facts(NetMode::Public, facts(), deny).with_near_probe(probe.clone());
+    let probe = Arc::new(Blackholed {
+        v6: false,
+        delay: Duration::from_millis(13_500),
+        asked: Mutex::new(Vec::new()),
+    });
+    let floor =
+        NetPolicy::with_facts(NetMode::Public, facts(), deny).with_near_probe(probe.clone());
     let c = Connector::with_floor(&cfg, vec![dns.addr], floor).unwrap();
     let (b, s) = session(&c);
     let t = std::time::Instant::now();

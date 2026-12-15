@@ -27,9 +27,22 @@ fn corpus() -> &'static [Vec<u8>] {
         let mut out = Vec::new();
         for name in ["ethereum", "base", "hemi"] {
             let f = fixture(name);
-            out.extend(f["rawTransactions"].as_array().unwrap().iter().take(8).map(hex));
+            out.extend(
+                f["rawTransactions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .take(8)
+                    .map(hex),
+            );
             for p in f["proofs"].as_array().unwrap() {
-                out.extend(p["proof"]["accountProof"].as_array().unwrap().iter().map(hex));
+                out.extend(
+                    p["proof"]["accountProof"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(hex),
+                );
             }
         }
         out
@@ -42,7 +55,11 @@ fn decode_everything(b: &[u8]) {
         assert_eq!(item.raw(), b);
     }
     if let Ok(h) = Header::decode(b) {
-        assert_eq!(h.encode().unwrap(), b, "a header decoded from bytes it does not encode to");
+        assert_eq!(
+            h.encode().unwrap(),
+            b,
+            "a header decoded from bytes it does not encode to"
+        );
     }
     if let Ok(a) = Account::decode(b) {
         assert_eq!(a.encode(), b);

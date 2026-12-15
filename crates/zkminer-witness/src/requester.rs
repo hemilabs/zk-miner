@@ -9,9 +9,10 @@ use alloy_primitives::{keccak256, Address, B256, U256};
 use serde::{Deserialize, Serialize};
 
 use crate::envelope::{
-    decode, decode_capability, encode_blob_config, encode_envelope, encode_evm_rpc_config, usable_builder_sources,
-    Capability, CapabilityKind, EnvelopeError, IgnoredUri, Limits, MethodSet, WitnessJobV1, CLASS_BLOB_V1,
-    CLASS_EVM_RPC_V1, METHOD_SET_STATE_READ, METHOD_SET_STATE_TRACE, WITNESS_JOB_TAG_V1,
+    decode, decode_capability, encode_blob_config, encode_envelope, encode_evm_rpc_config,
+    usable_builder_sources, Capability, CapabilityKind, EnvelopeError, IgnoredUri, Limits,
+    MethodSet, WitnessJobV1, CLASS_BLOB_V1, CLASS_EVM_RPC_V1, METHOD_SET_STATE_READ,
+    METHOD_SET_STATE_TRACE, WITNESS_JOB_TAG_V1,
 };
 
 /// Keep the whole envelope under about this size (plan §7.1): the submit transaction meets the same
@@ -74,7 +75,12 @@ fn default_builder_type() -> u8 {
 #[serde(tag = "class", deny_unknown_fields)]
 pub enum SourceSpec {
     #[serde(rename = "evm-rpc/v1")]
-    EvmRpc { chain_id: u64, archive: bool, method_set: String, max_proof_age: u64 },
+    EvmRpc {
+        chain_id: u64,
+        archive: bool,
+        method_set: String,
+        max_proof_age: u64,
+    },
     #[serde(rename = "blob/v1")]
     Blob { max_bytes: u64 },
 }
@@ -150,9 +156,13 @@ pub enum SpecError {
 /// `keccak:<text>` (keccak256 of the UTF-8 text) and `word:0x…` (a raw 32-byte word). These are
 /// `abi.encode`'s words for static values, so a list of them is `abi.encode(v1, v2, …)`.
 pub fn parse_word(s: &str) -> Result<B256, String> {
-    let (ty, value) = s.split_once(':').ok_or_else(|| format!("{s:?}: expected type:value"))?;
+    let (ty, value) = s
+        .split_once(':')
+        .ok_or_else(|| format!("{s:?}: expected type:value"))?;
     let hex_exact = |v: &str, n: usize| -> Result<Vec<u8>, String> {
-        let h = v.strip_prefix("0x").ok_or_else(|| format!("{s:?}: the value must be 0x-prefixed hex"))?;
+        let h = v
+            .strip_prefix("0x")
+            .ok_or_else(|| format!("{s:?}: the value must be 0x-prefixed hex"))?;
         let b = hex::decode(h).map_err(|e| format!("{s:?}: {e}"))?;
         if b.len() != n {
             return Err(format!("{s:?}: expected {n} bytes, got {}", b.len()));
@@ -172,7 +182,9 @@ pub fn parse_word(s: &str) -> Result<B256, String> {
         "word" | "bytes32" => Ok(B256::from_slice(&hex_exact(value, 32)?)),
         "keccak" => Ok(keccak256(value.as_bytes())),
         t if t.starts_with("bytes") => {
-            let n: usize = t[5..].parse().map_err(|_| format!("{s:?}: unknown type {t}"))?;
+            let n: usize = t[5..]
+                .parse()
+                .map_err(|_| format!("{s:?}: unknown type {t}"))?;
             if !(1..=32).contains(&n) {
                 return Err(format!("{s:?}: bytesN takes N in 1..=32"));
             }
@@ -181,7 +193,13 @@ pub fn parse_word(s: &str) -> Result<B256, String> {
             Ok(B256::from(w))
         }
         t if t.starts_with("uint") => {
-            let bits: usize = if t == "uint" { 256 } else { t[4..].parse().map_err(|_| format!("{s:?}: unknown type {t}"))? };
+            let bits: usize = if t == "uint" {
+                256
+            } else {
+                t[4..]
+                    .parse()
+                    .map_err(|_| format!("{s:?}: unknown type {t}"))?
+            };
             if bits == 0 || bits > 256 || !bits.is_multiple_of(8) {
                 return Err(format!("{s:?}: uintN takes N a multiple of 8 in 8..=256"));
             }
@@ -195,7 +213,9 @@ pub fn parse_word(s: &str) -> Result<B256, String> {
             }
             Ok(B256::from(v.to_be_bytes::<32>()))
         }
-        _ => Err(format!("{s:?}: unknown type {ty} (uintN, bool, address, bytesN, bytes32, keccak, word)")),
+        _ => Err(format!(
+            "{s:?}: unknown type {ty} (uintN, bool, address, bytesN, bytes32, keccak, word)"
+        )),
     }
 }
 
@@ -219,7 +239,9 @@ impl EnvelopeSpec {
     /// one.
     pub fn to_job(&self, artifact_sha256: Option<B256>) -> Result<WitnessJobV1, SpecError> {
         let builder_id = match (self.builder_id, artifact_sha256) {
-            (Some(spec), Some(artifact)) if spec != artifact => return Err(SpecError::BuilderIdMismatch { spec, artifact }),
+            (Some(spec), Some(artifact)) if spec != artifact => {
+                return Err(SpecError::BuilderIdMismatch { spec, artifact })
+            }
             (Some(id), _) | (None, Some(id)) => id,
             (None, None) => return Err(SpecError::NoBuilderId),
         };
@@ -232,7 +254,12 @@ impl EnvelopeSpec {
         let mut sources = Vec::with_capacity(self.sources.len());
         for s in &self.sources {
             sources.push(match s {
-                SourceSpec::EvmRpc { chain_id, archive, method_set, max_proof_age } => {
+                SourceSpec::EvmRpc {
+                    chain_id,
+                    archive,
+                    method_set,
+                    max_proof_age,
+                } => {
                     let set = match method_set.as_str() {
                         "state-read" => METHOD_SET_STATE_READ,
                         "state-trace" => METHOD_SET_STATE_TRACE,
@@ -240,10 +267,14 @@ impl EnvelopeSpec {
                     };
                     Capability {
                         class: CLASS_EVM_RPC_V1,
-                        config: encode_evm_rpc_config(*chain_id, *archive, set, *max_proof_age).into(),
+                        config: encode_evm_rpc_config(*chain_id, *archive, set, *max_proof_age)
+                            .into(),
                     }
                 }
-                SourceSpec::Blob { max_bytes } => Capability { class: CLASS_BLOB_V1, config: encode_blob_config(*max_bytes).into() },
+                SourceSpec::Blob { max_bytes } => Capability {
+                    class: CLASS_BLOB_V1,
+                    config: encode_blob_config(*max_bytes).into(),
+                },
             });
         }
         let job = WitnessJobV1 {
@@ -277,7 +308,12 @@ impl EnvelopeSpec {
                 .sources
                 .iter()
                 .filter_map(|c| match decode_capability(c).ok()? {
-                    CapabilityKind::EvmRpcV1 { chain_id, archive, method_set, max_proof_age } => Some(SourceSpec::EvmRpc {
+                    CapabilityKind::EvmRpcV1 {
+                        chain_id,
+                        archive,
+                        method_set,
+                        max_proof_age,
+                    } => Some(SourceSpec::EvmRpc {
                         chain_id,
                         archive,
                         method_set: match method_set {
@@ -327,7 +363,9 @@ fn ignored_text(i: &IgnoredUri) -> String {
         IgnoredUri::RefusedScheme => "ignored: refused scheme (http)".into(),
         IgnoredUri::Malformed(e) => format!("ignored: malformed hemi-code locator ({e})"),
         IgnoredUri::OtherChain => "ignored: hemi-code locator for another chain".into(),
-        IgnoredUri::NotInThisPhase => "ignored: https/ipfs builder URIs are served from Phase 2".into(),
+        IgnoredUri::NotInThisPhase => {
+            "ignored: https/ipfs builder URIs are served from Phase 2".into()
+        }
         IgnoredUri::Duplicate => "ignored: the same locator appears earlier".into(),
     }
 }
@@ -369,9 +407,15 @@ pub fn explain(input_data: &[u8], chain_id: u64) -> EnvelopeReport {
                 seen.push(l);
                 "usable".to_string()
             }
-            _ => ignored.next().map(ignored_text).unwrap_or_else(|| "ignored".into()),
+            _ => ignored
+                .next()
+                .map(ignored_text)
+                .unwrap_or_else(|| "ignored".into()),
         };
-        r.uris.push(UriReport { uri: uri.clone(), status });
+        r.uris.push(UriReport {
+            uri: uri.clone(),
+            status,
+        });
     }
     debug_assert_eq!(seen.len(), usable.len());
     if usable.is_empty() {
@@ -381,12 +425,18 @@ pub fn explain(input_data: &[u8], chain_id: u64) -> EnvelopeReport {
         ));
     }
     for c in &env.capabilities {
-        if let CapabilityKind::EvmRpcV1 { method_set: MethodSet::StateTrace, .. } = c {
-            r.warnings.push("the state-trace method set is served from Phase 2".into());
+        if let CapabilityKind::EvmRpcV1 {
+            method_set: MethodSet::StateTrace,
+            ..
+        } = c
+        {
+            r.warnings
+                .push("the state-trace method set is served from Phase 2".into());
         }
     }
     if env.builder_type.as_u8() != 1 {
-        r.warnings.push("only builder type 1 (WASM) is served in Phase 1".into());
+        r.warnings
+            .push("only builder type 1 (WASM) is served in Phase 1".into());
     }
     r.spec = Some(EnvelopeSpec::from_job(&env.job));
     r
@@ -427,7 +477,10 @@ mod tests {
 
     #[test]
     fn words_are_abi_encode_words() {
-        assert_eq!(parse_word("uint64:8453").unwrap(), B256::from(U256::from(8453u64).to_be_bytes::<32>()));
+        assert_eq!(
+            parse_word("uint64:8453").unwrap(),
+            B256::from(U256::from(8453u64).to_be_bytes::<32>())
+        );
         assert_eq!(parse_word("uint:0xff").unwrap(), B256::with_last_byte(0xff));
         assert_eq!(parse_word("bool:true").unwrap(), B256::with_last_byte(1));
         let a = parse_word("address:0x00000000000000000000000000000000000000c0").unwrap();
@@ -435,8 +488,21 @@ mod tests {
         let b4 = parse_word("bytes4:0xdeadbeef").unwrap();
         assert_eq!(&b4.0[..4], &[0xde, 0xad, 0xbe, 0xef]);
         assert_eq!(&b4.0[4..], &[0u8; 28]);
-        assert_eq!(parse_word("keccak:state-read").unwrap(), METHOD_SET_STATE_READ);
-        for bad in ["uint8:256", "uint7:1", "uint264:1", "bytes33:0x00", "bytes2:0x00", "bool:1", "address:0x12", "int:1", "x"] {
+        assert_eq!(
+            parse_word("keccak:state-read").unwrap(),
+            METHOD_SET_STATE_READ
+        );
+        for bad in [
+            "uint8:256",
+            "uint7:1",
+            "uint264:1",
+            "bytes33:0x00",
+            "bytes2:0x00",
+            "bool:1",
+            "address:0x12",
+            "int:1",
+            "x",
+        ] {
             assert!(parse_word(bad).is_err(), "{bad}");
         }
         // abi.encode(uint64, bytes32, address) is three static words.
@@ -467,7 +533,10 @@ mod tests {
         assert_eq!(s.encode(None), Err(SpecError::NoBuilderId));
         s.builder_id = Some(B256::repeat_byte(1));
         assert!(s.encode(None).is_ok());
-        assert!(matches!(s.encode(Some(B256::repeat_byte(2))), Err(SpecError::BuilderIdMismatch { .. })));
+        assert!(matches!(
+            s.encode(Some(B256::repeat_byte(2))),
+            Err(SpecError::BuilderIdMismatch { .. })
+        ));
         assert!(s.encode(Some(B256::repeat_byte(1))).is_ok());
         s.builder_params = Some("0x00".into());
         assert_eq!(s.encode(None), Err(SpecError::BothParams));
@@ -478,19 +547,36 @@ mod tests {
         let mut s = spec();
         s.builder_id = Some(B256::ZERO);
         s.limits.max_request_bytes = 65_537;
-        assert_eq!(s.encode(None), Err(SpecError::Refused(EnvelopeError::RequestBytesOutOfRange)));
+        assert_eq!(
+            s.encode(None),
+            Err(SpecError::Refused(EnvelopeError::RequestBytesOutOfRange))
+        );
         let mut s = spec();
         s.builder_id = Some(B256::ZERO);
         s.sources.clear();
-        assert_eq!(s.encode(None), Err(SpecError::Refused(EnvelopeError::SourcesCount)));
+        assert_eq!(
+            s.encode(None),
+            Err(SpecError::Refused(EnvelopeError::SourcesCount))
+        );
         let mut s = spec();
         s.builder_id = Some(B256::ZERO);
         s.builder_type = 9;
-        assert_eq!(s.encode(None), Err(SpecError::Refused(EnvelopeError::UnknownBuilderType)));
+        assert_eq!(
+            s.encode(None),
+            Err(SpecError::Refused(EnvelopeError::UnknownBuilderType))
+        );
         let mut s = spec();
         s.builder_id = Some(B256::ZERO);
-        s.sources[0] = SourceSpec::EvmRpc { chain_id: 1, archive: false, method_set: "everything".into(), max_proof_age: 0 };
-        assert_eq!(s.encode(None), Err(SpecError::MethodSet("everything".into())));
+        s.sources[0] = SourceSpec::EvmRpc {
+            chain_id: 1,
+            archive: false,
+            method_set: "everything".into(),
+            max_proof_age: 0,
+        };
+        assert_eq!(
+            s.encode(None),
+            Err(SpecError::MethodSet("everything".into()))
+        );
     }
 
     #[test]
@@ -512,7 +598,10 @@ mod tests {
         // On another chain nothing is usable, and that is said.
         let r = explain(&s.encode(None).unwrap(), 43111);
         assert!(r.uris.iter().all(|u| u.status != "usable"));
-        assert!(r.warnings.iter().any(|w| w.contains("no builderURIs entry is usable")));
+        assert!(r
+            .warnings
+            .iter()
+            .any(|w| w.contains("no builderURIs entry is usable")));
         // Not an envelope at all.
         let r = explain(b"\x01\x02", 743111);
         assert!(!r.witness_job && r.error.is_some() && r.spec.is_none());

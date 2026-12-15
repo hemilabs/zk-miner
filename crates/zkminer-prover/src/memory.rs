@@ -4199,7 +4199,10 @@ mod budget_tests {
         // reserved 0, available 16 -> 13 <= 16. So both, biggest first.
         assert_eq!(
             plan_measure_preemption(10 * GIB, 0, 14 * GIB, 2 * GIB, total, reserve, &measures),
-            Some(vec!["sp1:measure:1".to_string(), "sp1:measure:0".to_string()]),
+            Some(vec![
+                "sp1:measure:1".to_string(),
+                "sp1:measure:0".to_string()
+            ]),
         );
         // A looser case where freeing only the biggest suffices.
         let measures2 = vec![

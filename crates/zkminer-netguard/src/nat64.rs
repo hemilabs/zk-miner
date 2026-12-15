@@ -189,8 +189,7 @@ struct Entry {
 impl Entry {
     /// Since when the entry is inactive at `now` (withdrawn, or its lifetime ran out), if it is.
     fn inactive_since(&self, now: Instant) -> Option<Instant> {
-        self.withdrawn
-            .or_else(|| self.until.filter(|u| *u <= now))
+        self.withdrawn.or_else(|| self.until.filter(|u| *u <= now))
     }
 
     /// Whether its source names it at `now` and its lifetime runs.
@@ -455,7 +454,11 @@ fn mark_unheld(r: &mut Registry, uplink: u64, source: Source, why: String) {
     if r.unheld.len() > MAX_UNHELD {
         // The oldest of another uplink first (review round 6, cross-7 T24).
         let on = r.on;
-        let i = r.unheld.iter().position(|(s, _)| Some(*s) != on).unwrap_or(0);
+        let i = r
+            .unheld
+            .iter()
+            .position(|(s, _)| Some(*s) != on)
+            .unwrap_or(0);
         r.unheld.remove(i);
     }
 }
@@ -463,13 +466,19 @@ fn mark_unheld(r: &mut Registry, uplink: u64, source: Source, why: String) {
 /// Clears `source`'s mark on `uplink`, if it has one.
 fn clear_unheld(r: &mut Registry, uplink: u64, source: Source) {
     let name = source.to_string();
-    r.unheld.retain(|(s, w)| !(*s == uplink && w.starts_with(&name)));
+    r.unheld
+        .retain(|(s, w)| !(*s == uplink && w.starts_with(&name)));
 }
 
 /// Marks `uplink` unsettled now (tests).
 #[cfg(test)]
 pub(crate) fn mark_unheld_now(uplink: u64, why: &str) {
-    mark_unheld(&mut registry(), uplink, Source::Given(u32::MAX - 1), format!("test source #{}. {why}", u32::MAX - 1));
+    mark_unheld(
+        &mut registry(),
+        uplink,
+        Source::Given(u32::MAX - 1),
+        format!("test source #{}. {why}", u32::MAX - 1),
+    );
 }
 
 /// Marks `uplink` unsettled once its round has finished (tests).
@@ -481,7 +490,12 @@ pub(crate) fn unheld_after_round(uplink: u64, why: &str) {
     {
         std::thread::sleep(Duration::from_millis(10));
     }
-    mark_unheld(&mut registry(), uplink, Source::Given(u32::MAX), format!("test source #{}. {why}", u32::MAX));
+    mark_unheld(
+        &mut registry(),
+        uplink,
+        Source::Given(u32::MAX),
+        format!("test source #{}. {why}", u32::MAX),
+    );
 }
 
 /// Starts a round on `uplink`: what could not be held there before is asked again. Its mark
@@ -599,7 +613,11 @@ fn learn(
                 continue;
             }
             let e = &mut r.learned[i];
-            let withdrawn = if withdraw { e.withdrawn.or(Some(now)) } else { None };
+            let withdrawn = if withdraw {
+                e.withdrawn.or(Some(now))
+            } else {
+                None
+            };
             changed |= e.withdrawn != withdrawn || e.until != until;
             e.seen = now;
             e.until = until;
@@ -1252,10 +1270,7 @@ impl Uplink {
 /// IPv4 Service Continuity Prefix `192.0.0.0/29` (RFC 7335; Android's and macOS's CLAT, clatd),
 /// or an IPv4 default route out of an interface a CLAT names (`clat*`, Android's `v4-*`). On
 /// macOS the configuration daemon's CLAT also numbers its interface from `192.0.0.0/29`.
-pub(crate) fn clat_in_use(
-    addresses: &[IpAddr],
-    v4_default_interfaces: &[String],
-) -> bool {
+pub(crate) fn clat_in_use(addresses: &[IpAddr], v4_default_interfaces: &[String]) -> bool {
     let service_continuity = Prefix::new(IpAddr::V4(Ipv4Addr::new(192, 0, 0, 0)), 29);
     addresses
         .iter()
@@ -2361,7 +2376,10 @@ mod tests {
         assert_eq!(d.settled, Some(4));
         assert_eq!(next_on(&mut d, v6_only(5), at(530)), Next::Nothing);
         assert_eq!(d.settled, Some(5));
-        assert_eq!(next_on(&mut d, v6_only(4), at(501 + 300)), Next::AskInBackground);
+        assert_eq!(
+            next_on(&mut d, v6_only(4), at(501 + 300)),
+            Next::AskInBackground
+        );
     }
 
     /// Review round 3, bypass-1, live (every platform since the Linux application): a new uplink
@@ -3123,7 +3141,8 @@ mod r4_tests {
             return;
         };
         let (ifindex, router) = v.split_once(',').expect("<ifindex>,<router>");
-        let (ifindex, router): (u32, Ipv6Addr) = (ifindex.parse().unwrap(), router.parse().unwrap());
+        let (ifindex, router): (u32, Ipv6Addr) =
+            (ifindex.parse().unwrap(), router.parse().unwrap());
         let rogue = |q: &Prefix| q.to_string().starts_with("2001:470:6400:");
         let conf = p("2a01:4f8:ffff:64::/96");
         set_configured(&[conf]).unwrap();
@@ -3140,7 +3159,10 @@ mod r4_tests {
         eprintln!("heard: {:?}", pref64::seen());
         assert!(pref64::seen().iter().any(rogue), "no advertisement heard");
         assert!(pref64::seen().iter().filter(|q| rogue(q)).count() <= MAX_PER_ROUTER + 1);
-        assert!(!learned().iter().any(rogue), "learned from a router that is no gateway");
+        assert!(
+            !learned().iter().any(rogue),
+            "learned from a router that is no gateway"
+        );
         assert!(prefixes().contains(&conf) && !crate::is_global(inner));
         // The sender is the uplink's default gateway: its next advertisement is learned, capped.
         on_uplink(b, &[(router, ifindex)]);
@@ -3149,7 +3171,11 @@ mod r4_tests {
             std::thread::sleep(Duration::from_millis(200));
         }
         eprintln!("learned: {:?}; unheld: {:?}", learned(), unheld(b));
-        assert!(unheld(b).is_some_and(|w| w.contains("PREF64")), "{:?}", unheld(b));
+        assert!(
+            unheld(b).is_some_and(|w| w.contains("PREF64")),
+            "{:?}",
+            unheld(b)
+        );
         assert!(learned().iter().filter(|q| rogue(q)).count() <= MAX_PER_ROUTER);
         assert!(prefixes().contains(&conf) && !crate::is_global(inner));
         assert_eq!(in_force().first(), Some(&conf));
@@ -3212,7 +3238,9 @@ mod r5_tests {
     }
 
     fn active(r: &Registry, q: &str) -> bool {
-        r.learned.iter().any(|e| e.prefix == p(q) && e.active_at(Instant::now()))
+        r.learned
+            .iter()
+            .any(|e| e.prefix == p(q) && e.active_at(Instant::now()))
     }
 
     /// cross-1 = bypass-2 = parse-2: a gateway that renumbers its PREF64 (each old prefix
@@ -3238,7 +3266,11 @@ mod r5_tests {
                 }
                 h.hear(&found, &[gw], now);
                 round(&h, &mut r, 7, gw, now);
-                assert!(r.unheld.is_empty(), "renumbering {i} (withdraw {withdraw}): {:?}", r.unheld);
+                assert!(
+                    r.unheld.is_empty(),
+                    "renumbering {i} (withdraw {withdraw}): {:?}",
+                    r.unheld
+                );
                 let named = &h.named_by(&[gw], now)[0].1;
                 assert_eq!(named.len(), 1, "{named:?}");
             }
@@ -3248,7 +3280,10 @@ mod r5_tests {
             assert_eq!(in_force_of(&r, now), vec![p("2001:db8:105::/96")]);
             // Review round 6: the one before is still refused (withdrawn, or run out, less than
             // STALE_GRACE ago); the older ones are forgotten.
-            assert!(!active(&r, "2001:db8:104::/96") && all_of_at(&r, now).contains(&p("2001:db8:104::/96")));
+            assert!(
+                !active(&r, "2001:db8:104::/96")
+                    && all_of_at(&r, now).contains(&p("2001:db8:104::/96"))
+            );
             for i in 0..4 {
                 let old = format!("2001:db8:{:x}::/96", 0x100 + i);
                 assert!(!all_of_at(&r, now).contains(&p(&old)), "{old}");
@@ -3285,7 +3320,9 @@ mod r5_tests {
                 "{why}"
             );
             // What ran out is named by nobody, even before anything prunes it (cross-3).
-            assert!(h.named_by(&[gw], t0 + Duration::from_secs(9))[0].1.is_empty());
+            assert!(h.named_by(&[gw], t0 + Duration::from_secs(9))[0]
+                .1
+                .is_empty());
             // Review round 6: the router's next advertisement (withdrawing them, or the real
             // gateway's own) replaces what was named; before, the real one was not even heard
             // while the forged ones lived.
@@ -3322,17 +3359,38 @@ mod r5_tests {
         for u in [1u64, 2] {
             for i in 0..MAX_PER_UPLINK as u64 {
                 let at = t0 + Duration::from_millis(100 * u + i);
-                learn(&mut r, u, Source::Given((u * 100 + i) as u32), &[(q(u, i), None)], at);
+                learn(
+                    &mut r,
+                    u,
+                    Source::Given((u * 100 + i) as u32),
+                    &[(q(u, i), None)],
+                    at,
+                );
             }
         }
         assert_eq!(r.learned.len(), MAX_LEARNED);
         // Uplink 1's oldest is named again.
-        learn(&mut r, 1, Source::Given(100), &[(q(1, 0), None)], t0 + Duration::from_secs(5));
+        learn(
+            &mut r,
+            1,
+            Source::Given(100),
+            &[(q(1, 0), None)],
+            t0 + Duration::from_secs(5),
+        );
         // A new uplink's prefix makes room: uplink 1's next oldest goes, not the one named again.
-        learn(&mut r, 3, Source::Given(300), &[(q(3, 0), None)], t0 + Duration::from_secs(6));
+        learn(
+            &mut r,
+            3,
+            Source::Given(300),
+            &[(q(3, 0), None)],
+            t0 + Duration::from_secs(6),
+        );
         let held: Vec<Prefix> = r.learned.iter().map(|e| e.prefix).collect();
         assert!(held.contains(&q(1, 0)) && held.contains(&q(3, 0)));
-        assert!(!held.contains(&q(1, 1)), "the least recently seen made room");
+        assert!(
+            !held.contains(&q(1, 1)),
+            "the least recently seen made room"
+        );
         assert_eq!(r.learned.len(), MAX_LEARNED);
     }
 
@@ -3346,7 +3404,10 @@ mod r5_tests {
         assert!(clat_in_use(&[a("192.0.0.2")], &["en0".into()]));
         assert!(clat_in_use(&[], &["clat".into()]));
         assert!(clat_in_use(&[], &["v4-wlan0".into()]));
-        assert!(!clat_in_use(&[a("192.0.0.8"), a("192.168.1.5")], &["eth0".into()]));
+        assert!(!clat_in_use(
+            &[a("192.0.0.8"), a("192.168.1.5")],
+            &["eth0".into()]
+        ));
         assert!(!clat_in_use(&[a("2001:db8::1")], &["wlan0".into()]));
         let up = Uplink {
             signature: 1,
@@ -3386,7 +3447,12 @@ mod r5_tests {
         for (source, named) in h.named_by(&[gw], t1) {
             learn(&mut r, 5, source, &named, t1);
         }
-        let left: Vec<&String> = r.unheld.iter().filter(|(s, _)| *s == 5).map(|(_, w)| w).collect();
+        let left: Vec<&String> = r
+            .unheld
+            .iter()
+            .filter(|(s, _)| *s == 5)
+            .map(|(_, w)| w)
+            .collect();
         assert_eq!(left.len(), 1, "{left:?}");
         assert!(left[0].starts_with("the DNS server 192.0.2.53"), "{left:?}");
         learn(&mut r, 5, dns, &[], t1);
@@ -3412,11 +3478,18 @@ mod r5_tests {
             })
             .collect();
         pref64::hear(&forged);
-        assert!(unheld(uplink).is_some_and(|w| w.contains("fe80::5e:1")), "{:?}", unheld(uplink));
+        assert!(
+            unheld(uplink).is_some_and(|w| w.contains("fe80::5e:1")),
+            "{:?}",
+            unheld(uplink)
+        );
         std::thread::sleep(Duration::from_millis(1100));
         on_uplink(uplink, &[gw]);
         assert_eq!(unheld(uplink), None);
-        assert!(learned().contains(&p("2001:db8:e71:1::/96")), "still refused");
+        assert!(
+            learned().contains(&p("2001:db8:e71:1::/96")),
+            "still refused"
+        );
     }
 
     /// parse-3: what a router heard on one uplink announced is not named on another, even by a
@@ -3460,7 +3533,10 @@ mod r5_round_tests {
     }
 
     /// A DNS64 on loopback answering each query after `delay`, with `answers[i]` for the i-th.
-    fn slow_dns64(answers: Vec<Vec<Ipv6Addr>>, delay: Duration) -> (SocketAddr, std::thread::JoinHandle<()>) {
+    fn slow_dns64(
+        answers: Vec<Vec<Ipv6Addr>>,
+        delay: Duration,
+    ) -> (SocketAddr, std::thread::JoinHandle<()>) {
         let server = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = server.local_addr().unwrap();
         let t = std::thread::spawn(move || {
@@ -3484,7 +3560,12 @@ mod r5_round_tests {
 
     fn validated(nsps: &[&str]) -> Vec<Ipv6Addr> {
         nsps.iter()
-            .flat_map(|n| [synthesize(p(n), WELL_KNOWN_V4[0]), synthesize(p(n), WELL_KNOWN_V4[1])])
+            .flat_map(|n| {
+                [
+                    synthesize(p(n), WELL_KNOWN_V4[0]),
+                    synthesize(p(n), WELL_KNOWN_V4[1]),
+                ]
+            })
             .collect()
     }
 
@@ -3506,11 +3587,17 @@ mod r5_round_tests {
         };
         ask().unwrap();
         assert!(unheld(uplink).is_some());
-        let victim = IpAddr::V6(synthesize(p("2a00:1450:3::/96"), Ipv4Addr::new(10, 0, 0, 1)));
+        let victim = IpAddr::V6(synthesize(
+            p("2a00:1450:3::/96"),
+            Ipv4Addr::new(10, 0, 0, 1),
+        ));
         for expect_after in [true, false] {
             let t = std::thread::spawn(ask);
             std::thread::sleep(Duration::from_millis(500));
-            assert!(unheld(uplink).is_some(), "the mark was cleared while the round ran");
+            assert!(
+                unheld(uplink).is_some(),
+                "the mark was cleared while the round ran"
+            );
             t.join().unwrap().unwrap();
             assert_eq!(unheld(uplink).is_some(), expect_after);
         }
@@ -3565,13 +3652,23 @@ mod r6_tests {
 
     /// What the PREF64 listener does with an advertisement (`pref64::hear`): heard, and what the
     /// gateways among its senders name learned at once.
-    fn heard(h: &mut Heard, r: &mut Registry, found: &[Announced], gateways: &[(Ipv6Addr, u32)], now: Instant) {
+    fn heard(
+        h: &mut Heard,
+        r: &mut Registry,
+        found: &[Announced],
+        gateways: &[(Ipv6Addr, u32)],
+        now: Instant,
+    ) {
         h.on(r.on);
         h.hear(found, gateways, now);
         let from: Vec<(Ipv6Addr, u32)> = gateways
             .iter()
             .copied()
-            .filter(|g| found.iter().any(|a| a.router == Some(g.0) && a.ifindex == g.1))
+            .filter(|g| {
+                found
+                    .iter()
+                    .any(|a| a.router == Some(g.0) && a.ifindex == g.1)
+            })
             .collect();
         if let Some(on) = r.on {
             for (source, named) in h.named_by(&from, now) {
@@ -3581,7 +3678,13 @@ mod r6_tests {
     }
 
     /// What a facts read does (`on_uplink`, `pref64::expire`).
-    fn facts_read(h: &mut Heard, r: &mut Registry, uplink: u64, gateways: &[(Ipv6Addr, u32)], now: Instant) {
+    fn facts_read(
+        h: &mut Heard,
+        r: &mut Registry,
+        uplink: u64,
+        gateways: &[(Ipv6Addr, u32)],
+        now: Instant,
+    ) {
         set_on(r, uplink, now);
         let before = h.len();
         h.on(Some(uplink));
@@ -3629,16 +3732,26 @@ mod r6_tests {
         let t0 = Instant::now();
         for gateway_names_pref64 in [true, false] {
             let mut h = Heard::new();
-            let mut r = Registry { on: Some(5), ..Registry::default() };
-            let forged: Vec<Announced> =
-                (1..=5).map(|i| ann(&format!("2001:db8:{i:x}::/96"), gw.0, 65528)).collect();
+            let mut r = Registry {
+                on: Some(5),
+                ..Registry::default()
+            };
+            let forged: Vec<Announced> = (1..=5)
+                .map(|i| ann(&format!("2001:db8:{i:x}::/96"), gw.0, 65528))
+                .collect();
             heard(&mut h, &mut r, &forged, &[gw], t0);
             assert!(unheld_of(&r, 5, t0).is_some());
             let mut unheld_at = Vec::new();
             for k in 1..=108u64 {
                 let now = t0 + Duration::from_secs(600 * k);
                 if gateway_names_pref64 {
-                    heard(&mut h, &mut r, &[ann("2001:db8:aaaa::/96", gw.0, 1800)], &[gw], now);
+                    heard(
+                        &mut h,
+                        &mut r,
+                        &[ann("2001:db8:aaaa::/96", gw.0, 1800)],
+                        &[gw],
+                        now,
+                    );
                 }
                 facts_read(&mut h, &mut r, 5, &[gw], now);
                 round(&mut h, &mut r, 5, &[gw], &[], now);
@@ -3648,7 +3761,8 @@ mod r6_tests {
             }
             if gateway_names_pref64 {
                 assert!(unheld_at.is_empty(), "{unheld_at:?}");
-                assert!(in_force_of(&r, t0 + Duration::from_secs(600)).contains(&p("2001:db8:aaaa::/96")));
+                assert!(in_force_of(&r, t0 + Duration::from_secs(600))
+                    .contains(&p("2001:db8:aaaa::/96")));
             } else {
                 assert!(
                     unheld_at.iter().all(|t| *t < MAX_PREF64_LIFETIME.as_secs()),
@@ -3667,17 +3781,27 @@ mod r6_tests {
         let gw = (ip6("fe80::1"), 2u32);
         let t0 = Instant::now();
         let mut h = Heard::new();
-        let mut r = Registry { on: Some(6), ..Registry::default() };
+        let mut r = Registry {
+            on: Some(6),
+            ..Registry::default()
+        };
         for k in 0..8u64 {
             let now = t0 + Duration::from_secs(10 * k);
-            let forged: Vec<Announced> =
-                (0..4).map(|i| ann(&format!("2001:db8:{:x}::/96", 0x100 + 4 * k + i), gw.0, 8)).collect();
+            let forged: Vec<Announced> = (0..4)
+                .map(|i| ann(&format!("2001:db8:{:x}::/96", 0x100 + 4 * k + i), gw.0, 8))
+                .collect();
             heard(&mut h, &mut r, &forged, &[gw], now);
             assert!(r.unheld.is_empty(), "{k}: {:?}", r.unheld);
         }
         for hour in 1..=24u64 {
             let now = t0 + Duration::from_secs(3600 * hour);
-            heard(&mut h, &mut r, &[ann("2001:db8:aaaa::/96", gw.0, 1800)], &[gw], now);
+            heard(
+                &mut h,
+                &mut r,
+                &[ann("2001:db8:aaaa::/96", gw.0, 1800)],
+                &[gw],
+                now,
+            );
             facts_read(&mut h, &mut r, 6, &[gw], now);
             assert!(unheld_of(&r, 6, now).is_none(), "{hour} h: {:?}", r.unheld);
             assert!(in_force_of(&r, now).contains(&p("2001:db8:aaaa::/96")));
@@ -3685,7 +3809,10 @@ mod r6_tests {
         // And the renumbering of parse-2 (`r6_parse_withdrawn_prefixes_fill_the_uplinks_room_for_good`):
         // 40 renumberings a second apart, each withdrawing the last, then a DNS64's new prefix.
         let mut h = Heard::new();
-        let mut r = Registry { on: Some(7), ..Registry::default() };
+        let mut r = Registry {
+            on: Some(7),
+            ..Registry::default()
+        };
         for i in 0..40u64 {
             let now = t0 + Duration::from_secs(5 * i);
             let mut found = vec![ann(&format!("2001:db8:{:x}::/96", 0x100 + i), gw.0, 1800)];
@@ -3696,7 +3823,13 @@ mod r6_tests {
             assert!(r.unheld.is_empty(), "renumbering {i}: {:?}", r.unheld);
         }
         let now = t0 + Duration::from_secs(300);
-        learn(&mut r, 7, Source::Dns64("2001:db8::53".parse().unwrap()), &[(p("2001:db8:aaaa::/96"), None)], now);
+        learn(
+            &mut r,
+            7,
+            Source::Dns64("2001:db8::53".parse().unwrap()),
+            &[(p("2001:db8:aaaa::/96"), None)],
+            now,
+        );
         assert!(r.unheld.is_empty(), "{:?}", r.unheld);
         // Every withdrawn one is still refused (less than STALE_GRACE ago).
         assert!(all_of_at(&r, now).contains(&p("2001:db8:100::/96")));
@@ -3714,14 +3847,26 @@ mod r6_tests {
         let block = p("2606:4700::/32");
         let mut r = Registry::default();
         set_on(&mut r, hotspot, t0);
-        learn(&mut r, hotspot, Source::Dns64("10.0.0.53".parse().unwrap()), &[(block, None)], t0);
-        assert!(embedded_refusals_of(&r, t0, &[]).contains(&block), "on the hotspot, all of it");
+        learn(
+            &mut r,
+            hotspot,
+            Source::Dns64("10.0.0.53".parse().unwrap()),
+            &[(block, None)],
+            t0,
+        );
+        assert!(
+            embedded_refusals_of(&r, t0, &[]).contains(&block),
+            "on the hotspot, all of it"
+        );
         let t1 = t0 + Duration::from_secs(60);
         set_on(&mut r, home, t1);
         assert!(all_of_at(&r, t1).contains(&block), "refused for its grace");
         let broker = embedded_refusals_of(&r, t1, &[]);
         assert!(!broker.contains(&block), "{broker:?}");
-        assert!(broker.iter().any(|q| q.len > 32 && block.contains(q.addr)), "{broker:?}");
+        assert!(
+            broker.iter().any(|q| q.len > 32 && block.contains(q.addr)),
+            "{broker:?}"
+        );
         let t2 = t1 + STALE_GRACE;
         assert!(!all_of_at(&r, t2).contains(&block));
         assert!(embedded_refusals_of(&r, t2, &[]).is_empty());
@@ -3730,7 +3875,13 @@ mod r6_tests {
         // Back on the hotspot within the grace, it is the hotspot's again.
         let mut r = Registry::default();
         set_on(&mut r, hotspot, t0);
-        learn(&mut r, hotspot, Source::Dns64("10.0.0.53".parse().unwrap()), &[(block, None)], t0);
+        learn(
+            &mut r,
+            hotspot,
+            Source::Dns64("10.0.0.53".parse().unwrap()),
+            &[(block, None)],
+            t0,
+        );
         set_on(&mut r, home, t1);
         set_on(&mut r, hotspot, t1 + STALE_GRACE / 2);
         assert!(!r.learned[0].stale_at(r.on, t1 + STALE_GRACE * 2));
@@ -3744,18 +3895,39 @@ mod r6_tests {
     #[test]
     fn r6_a_young_withdrawn_prefix_makes_room_only_by_refusing_its_uplink() {
         let t0 = Instant::now();
-        let mut r = Registry { on: Some(1), ..Registry::default() };
+        let mut r = Registry {
+            on: Some(1),
+            ..Registry::default()
+        };
         for i in 0..MAX_LEARNED as u64 {
             let at = t0 + Duration::from_secs(i);
-            learn(&mut r, 1, Source::Given(i as u32), &[(p(&format!("2001:db8:{i:x}::/96")), None)], at);
+            learn(
+                &mut r,
+                1,
+                Source::Given(i as u32),
+                &[(p(&format!("2001:db8:{i:x}::/96")), None)],
+                at,
+            );
             learn(&mut r, 1, Source::Given(i as u32), &[], at);
         }
         assert_eq!(r.learned.len(), MAX_LEARNED);
         let now = t0 + Duration::from_secs(100);
         assert!(unheld_of(&r, 1, now).is_none());
-        learn(&mut r, 1, Source::Given(999), &[(p("2001:db8:ffff::/96"), None)], now);
-        assert!(in_force_of(&r, now).contains(&p("2001:db8:ffff::/96")), "the new one is held");
-        assert!(!all_of_at(&r, now).contains(&p("2001:db8:0::/96")), "the oldest made room");
+        learn(
+            &mut r,
+            1,
+            Source::Given(999),
+            &[(p("2001:db8:ffff::/96"), None)],
+            now,
+        );
+        assert!(
+            in_force_of(&r, now).contains(&p("2001:db8:ffff::/96")),
+            "the new one is held"
+        );
+        assert!(
+            !all_of_at(&r, now).contains(&p("2001:db8:0::/96")),
+            "the oldest made room"
+        );
         let why = unheld_of(&r, 1, now).expect("refused until its grace would have ended");
         assert!(why.contains("had to make room"), "{why}");
         assert!(unheld_of(&r, 1, t0 + STALE_GRACE - Duration::from_secs(1)).is_some());
@@ -3769,12 +3941,30 @@ mod r6_tests {
     fn r6_a_dns_server_no_longer_asked_names_nothing() {
         let t0 = Instant::now();
         let mut h = Heard::new();
-        let mut r = Registry { on: Some(3), ..Registry::default() };
-        let (old, new): (IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
-        round(&mut h, &mut r, 3, &[], &[(old, vec![p("2001:db8:1::/96")])], t0);
+        let mut r = Registry {
+            on: Some(3),
+            ..Registry::default()
+        };
+        let (old, new): (IpAddr, IpAddr) =
+            ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
+        round(
+            &mut h,
+            &mut r,
+            3,
+            &[],
+            &[(old, vec![p("2001:db8:1::/96")])],
+            t0,
+        );
         assert_eq!(in_force_of(&r, t0), vec![p("2001:db8:1::/96")]);
         let t1 = t0 + Duration::from_secs(300);
-        round(&mut h, &mut r, 3, &[], &[(new, vec![p("2001:db8:2::/96")])], t1);
+        round(
+            &mut h,
+            &mut r,
+            3,
+            &[],
+            &[(new, vec![p("2001:db8:2::/96")])],
+            t1,
+        );
         assert_eq!(in_force_of(&r, t1), vec![p("2001:db8:2::/96")]);
         assert!(all_of_at(&r, t1).contains(&p("2001:db8:1::/96")));
     }
@@ -3784,7 +3974,11 @@ mod r6_tests {
     #[test]
     fn r6_a_round_on_an_old_uplink_learns_no_gateways_pref64() {
         let gw = (ip6("fe80::1"), 2u32);
-        let mut r = Registry { on: Some(2), gateways: vec![gw], ..Registry::default() };
+        let mut r = Registry {
+            on: Some(2),
+            gateways: vec![gw],
+            ..Registry::default()
+        };
         assert_eq!(round_gateways(&r, 2), vec![gw]);
         assert!(round_gateways(&r, 1).is_empty());
         r.on = Some(1);
@@ -3837,12 +4031,20 @@ mod r6_tests {
             }
             d.first_done = true;
             d.running = false;
-            d.uplink = Some(Uplink { signature: 0x65ba_d0e4, routed: [true, true], clat: false });
+            d.uplink = Some(Uplink {
+                signature: 0x65ba_d0e4,
+                routed: [true, true],
+                clat: false,
+            });
         }
         FAIL_SPAWN.store(true, Ordering::SeqCst);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let up = Uplink { signature: 0x65ba_d0e5, routed: [true, true], clat: false };
+            let up = Uplink {
+                signature: 0x65ba_d0e5,
+                routed: [true, true],
+                clat: false,
+            };
             let _ = tx.send(ensure_discovered_on(up));
         });
         let got = rx.recv_timeout(Duration::from_secs(5));
@@ -3855,11 +4057,19 @@ mod r6_tests {
     /// marks never pushes out the uplink in use's.
     #[test]
     fn r6_unheld_marks_are_bounded() {
-        let mut r = Registry { on: Some(1), ..Registry::default() };
+        let mut r = Registry {
+            on: Some(1),
+            ..Registry::default()
+        };
         mark_unheld(&mut r, 1, Source::Given(0), "test source #0. kept".into());
         for i in 1..500u32 {
             let up = 2 + u64::from(i % 50);
-            mark_unheld(&mut r, up, Source::Given(i), format!("test source #{i}. flood"));
+            mark_unheld(
+                &mut r,
+                up,
+                Source::Given(i),
+                format!("test source #{i}. flood"),
+            );
             assert!(r.unheld.len() <= MAX_UNHELD);
         }
         assert_eq!(r.unheld.len(), MAX_UNHELD);
@@ -3879,12 +4089,25 @@ mod r6_tests {
         for k in 0..3 * MAX_ROUTERS as u64 {
             let router = Ipv6Addr::from((0xfe80u128 << 112) | u128::from(0x100 + k));
             let now = t0 + Duration::from_secs(1 + k);
-            h.hear(&[ann(&format!("2001:db8:{:x}::/96", 0x100 + k), router, 1800)], &[gw], now);
-            assert!(h.named_by(&[gw], now)[0].1.iter().any(|(q, _)| *q == p("2001:db8:aaaa::/96")), "{k}");
+            h.hear(
+                &[ann(&format!("2001:db8:{:x}::/96", 0x100 + k), router, 1800)],
+                &[gw],
+                now,
+            );
+            assert!(
+                h.named_by(&[gw], now)[0]
+                    .1
+                    .iter()
+                    .any(|(q, _)| *q == p("2001:db8:aaaa::/96")),
+                "{k}"
+            );
         }
         let now = t0 + Duration::from_secs(600);
         h.hear(&[ann("2001:db8:bbbb::/96", gw.0, 1800)], &[gw], now);
-        assert_eq!(h.named_by(&[gw], now)[0].1, vec![(p("2001:db8:bbbb::/96"), Some(Duration::from_secs(1800)))]);
+        assert_eq!(
+            h.named_by(&[gw], now)[0].1,
+            vec![(p("2001:db8:bbbb::/96"), Some(Duration::from_secs(1800)))]
+        );
         let mut routers: Vec<_> = h.entries.iter().map(|e| (e.0, e.1)).collect();
         routers.sort();
         routers.dedup();
@@ -3901,15 +4124,23 @@ mod r6_tests {
         let t0 = Instant::now();
         let mut h = Heard::new();
         h.on(Some(1));
-        let many: Vec<Announced> = (0..9).map(|i| ann(&format!("2001:db8:{i:x}::/96"), gw.0, 65528)).collect();
+        let many: Vec<Announced> = (0..9)
+            .map(|i| ann(&format!("2001:db8:{i:x}::/96"), gw.0, 65528))
+            .collect();
         h.hear(&many, &[gw], t0);
         let named = &h.named_by(&[gw], t0)[0].1;
         assert_eq!(named.len(), MAX_PER_ROUTER + 1);
-        assert!(named.iter().all(|(_, l)| *l == Some(MAX_PREF64_LIFETIME)), "{named:?}");
+        assert!(
+            named.iter().all(|(_, l)| *l == Some(MAX_PREF64_LIFETIME)),
+            "{named:?}"
+        );
         assert!(h.named_by(&[gw], t0 + MAX_PREF64_LIFETIME)[0].1.is_empty());
         let next = t0 + Duration::from_secs(600);
         h.hear(&[ann("2001:db8:8::/96", gw.0, 600)], &[gw], next);
-        assert_eq!(h.named_by(&[gw], next)[0].1, vec![(p("2001:db8:8::/96"), Some(Duration::from_secs(600)))]);
+        assert_eq!(
+            h.named_by(&[gw], next)[0].1,
+            vec![(p("2001:db8:8::/96"), Some(Duration::from_secs(600)))]
+        );
     }
 
     /// The same, the options heard one after another within one advertisement (one netlink
@@ -3922,11 +4153,21 @@ mod r6_tests {
         let mut h = Heard::new();
         h.on(Some(1));
         for i in 0..9u64 {
-            h.hear(&[ann(&format!("2001:db8:{i:x}::/96"), gw.0, 600)], &[gw], t0 + Duration::from_millis(50 * i));
+            h.hear(
+                &[ann(&format!("2001:db8:{i:x}::/96"), gw.0, 600)],
+                &[gw],
+                t0 + Duration::from_millis(50 * i),
+            );
         }
-        let mut named: Vec<Prefix> = h.named_by(&[gw], t0 + Duration::from_millis(500))[0].1.iter().map(|n| n.0).collect();
+        let mut named: Vec<Prefix> = h.named_by(&[gw], t0 + Duration::from_millis(500))[0]
+            .1
+            .iter()
+            .map(|n| n.0)
+            .collect();
         named.sort();
-        let first: Vec<Prefix> = (0..5u64).map(|i| p(&format!("2001:db8:{i:x}::/96"))).collect();
+        let first: Vec<Prefix> = (0..5u64)
+            .map(|i| p(&format!("2001:db8:{i:x}::/96")))
+            .collect();
         assert_eq!(named, first);
     }
 
@@ -3970,12 +4211,19 @@ mod r6_tests {
             let mut rogue_gateways: Vec<(Ipv6Addr, u32)> = Vec::new();
             let stop = Duration::from_secs(4000 + rnd(30_000));
             let end = stop + BOUND + Duration::from_secs(3600);
-            let (mut now, mut next_ra, mut next_round) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+            let (mut now, mut next_ra, mut next_round) =
+                (Duration::ZERO, Duration::ZERO, Duration::ZERO);
             let mut real_since_return = false;
             let mut last_unheld = None;
             while now < end {
                 // The attacker sends often (every few seconds); then the real network alone.
-                now += Duration::from_secs(1 + if now < stop { rnd(3 + seed % 40) } else { rnd(240) });
+                now += Duration::from_secs(
+                    1 + if now < stop {
+                        rnd(3 + seed % 40)
+                    } else {
+                        rnd(240)
+                    },
+                );
                 let at = t0 + now;
                 let attacking = now < stop;
                 if !attacking {
@@ -3991,7 +4239,13 @@ mod r6_tests {
                 if now >= next_ra {
                     next_ra = now + Duration::from_secs(600);
                     if on == home {
-                        heard(&mut h, &mut r, &[ann("2001:db8:64::/96", gw.0, 1800)], &gateways, at);
+                        heard(
+                            &mut h,
+                            &mut r,
+                            &[ann("2001:db8:64::/96", gw.0, 1800)],
+                            &gateways,
+                            at,
+                        );
                         real_since_return = true;
                         if !attacking {
                             assert!(in_force_of(&r, at).contains(&real_nsp), "seed {seed}: N not in force after the gateway's advertisement at {now:?}");
@@ -4007,7 +4261,10 @@ mod r6_tests {
                             } else {
                                 Ipv6Addr::from((0xfe80u128 << 112) | u128::from(0x100 + rnd(24)))
                             };
-                            if router != gw.0 && rnd(2) == 0 && !rogue_gateways.contains(&(router, 2)) {
+                            if router != gw.0
+                                && rnd(2) == 0
+                                && !rogue_gateways.contains(&(router, 2))
+                            {
                                 rogue_gateways.push((router, 2));
                                 gateways.push((router, 2));
                             }
@@ -4030,7 +4287,9 @@ mod r6_tests {
                                 format!("198.51.100.{}", rnd(40)).parse().unwrap()
                             };
                             let found: Vec<(Prefix, Option<Duration>)> = (0..rnd(4))
-                                .map(|_| (p(&format!("2001:db8:{:x}::/64", 0x2000 + rnd(200))), None))
+                                .map(|_| {
+                                    (p(&format!("2001:db8:{:x}::/64", 0x2000 + rnd(200))), None)
+                                })
                                 .collect();
                             learn(&mut r, on, Source::Dns64(server), &found, at);
                         }
@@ -4043,7 +4302,11 @@ mod r6_tests {
                 }
                 if now >= next_round {
                     next_round = now + DISCOVERY_TTL;
-                    let answers = if on == home { vec![(dns64, vec![real_nsp])] } else { vec![] };
+                    let answers = if on == home {
+                        vec![(dns64, vec![real_nsp])]
+                    } else {
+                        vec![]
+                    };
                     round(&mut h, &mut r, on, &gateways, &answers, at);
                     if on == home {
                         real_since_return = true;
@@ -4055,10 +4318,20 @@ mod r6_tests {
                 forgot += usize::from(!r.forgotten.is_empty());
                 unsettled += usize::from(unheld_of(&r, on, at).is_some());
                 for u in [home, cafe, other] {
-                    let active = r.learned.iter().filter(|e| e.uplink == u && e.active_at(at)).count();
-                    assert!(active <= MAX_PER_UPLINK, "seed {seed}: {active} active on {u}");
+                    let active = r
+                        .learned
+                        .iter()
+                        .filter(|e| e.uplink == u && e.active_at(at))
+                        .count();
+                    assert!(
+                        active <= MAX_PER_UPLINK,
+                        "seed {seed}: {active} active on {u}"
+                    );
                 }
-                assert!(r.unheld.len() <= MAX_UNHELD && r.forgotten.len() <= MAX_FORGOTTEN, "seed {seed}");
+                assert!(
+                    r.unheld.len() <= MAX_UNHELD && r.forgotten.len() <= MAX_FORGOTTEN,
+                    "seed {seed}"
+                );
                 assert!(h.len() <= MAX_ROUTERS * (MAX_PER_ROUTER + 1), "seed {seed}");
                 // Security.
                 if on == home && real_since_return {

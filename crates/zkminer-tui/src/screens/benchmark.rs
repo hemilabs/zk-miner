@@ -1104,11 +1104,7 @@ mod tests {
         let screen = rows.join("\n");
         assert!(!screen.contains("Reference") && !screen.contains("Delta"));
         assert!(screen.contains("zkop-mix"), "the scoring program is listed");
-        assert!(
-            rows[1].contains("Benchmarking RTX 4090 SP1"),
-            "{}",
-            rows[1]
-        );
+        assert!(rows[1].contains("Benchmarking RTX 4090 SP1"), "{}", rows[1]);
         let tabs = &rows[4];
         for tab in [
             "RTX 4090  R0 \u{2713}  SP1 \u{25B6}0/6",

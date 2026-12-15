@@ -380,7 +380,11 @@ mod tests {
         // Submitter-controlled extremes: a huge settled_price and a large bps whose
         // product/10000 exceeds u128. Must return the unaffordable sentinel, not panic.
         let got = compute_collateral(u128::MAX, u64::MAX, 0);
-        assert_eq!(got, u128::MAX, "overflowing collateral must saturate to unaffordable");
+        assert_eq!(
+            got,
+            u128::MAX,
+            "overflowing collateral must saturate to unaffordable"
+        );
         // A huge min-collateral floor is likewise reported unaffordable, not panicked.
         assert_eq!(compute_collateral(0, 0, u128::MAX), u128::MAX);
         // Sanity: a normal case still computes a finite, affordable value.
@@ -524,7 +528,10 @@ mod tests {
         }
         // Retired ids are refused at submit on v2: they must never resolve.
         for retired in ["risczero.v1", "sp1.v1", "openvm.v1"] {
-            assert_eq!(ProofSystem::from_id(alloy::primitives::keccak256(retired)), None);
+            assert_eq!(
+                ProofSystem::from_id(alloy::primitives::keccak256(retired)),
+                None
+            );
         }
         assert_eq!(ProofSystem::from_id(custom_verifier_id()), None);
         assert!(is_sp1_id(sp1_groth16_v1_id()) && is_sp1_id(sp1_plonk_v1_id()));

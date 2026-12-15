@@ -1180,7 +1180,10 @@ fn witness_sandbox_verdict(enabled: bool) -> (Level, String) {
         Ok(p) => {
             return (
                 absent,
-                format!("{} is missing (it ships beside zkminer): the self-test cannot run", p.display()),
+                format!(
+                    "{} is missing (it ships beside zkminer): the self-test cannot run",
+                    p.display()
+                ),
             )
         }
         Err(e) => return (absent, format!("locating the probe: {e}")),

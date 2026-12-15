@@ -110,8 +110,10 @@ const MAX_ADDRS: usize = 8;
 /// after ~110 s; pr/37 fell back to IPv4 in ~19 s). Each family keeps its own order.
 pub(crate) fn interleaved(addrs: Vec<IpAddr>, max: usize) -> Vec<IpAddr> {
     let first_v6 = addrs.first().is_some_and(IpAddr::is_ipv6);
-    let (mut a, mut b): (std::collections::VecDeque<IpAddr>, std::collections::VecDeque<IpAddr>) =
-        addrs.into_iter().partition(|ip| ip.is_ipv6() == first_v6);
+    let (mut a, mut b): (
+        std::collections::VecDeque<IpAddr>,
+        std::collections::VecDeque<IpAddr>,
+    ) = addrs.into_iter().partition(|ip| ip.is_ipv6() == first_v6);
     let mut out = Vec::new();
     while out.len() < max && !(a.is_empty() && b.is_empty()) {
         if let Some(ip) = a.pop_front() {
@@ -558,7 +560,9 @@ pub(crate) mod tests {
     /// name with eight AAAA records keeps its IPv4 addresses (interleaved, RFC 8305 §4).
     #[tokio::test]
     async fn r6_a_name_with_eight_aaaa_keeps_its_ipv4_addresses() {
-        let v6: Vec<String> = (0..8).map(|i| format!("2607:f8b0:4001:c10::{:x}", 0x60 + i)).collect();
+        let v6: Vec<String> = (0..8)
+            .map(|i| format!("2607:f8b0:4001:c10::{:x}", 0x60 + i))
+            .collect();
         let mut all: Vec<&str> = v6.iter().map(String::as_str).collect();
         all.extend(["142.251.150.119", "142.251.156.119"]);
         let f = FakeLookup::with(&[("www.example.com", &all)]);
@@ -596,10 +600,18 @@ pub(crate) mod tests {
             let got = interleaved(addrs.clone(), max);
             assert!(got.len() == n.min(max));
             for v6 in [false, true] {
-                let of = |v: &[IpAddr]| v.iter().copied().filter(|ip| ip.is_ipv6() == v6).collect::<Vec<_>>();
+                let of = |v: &[IpAddr]| {
+                    v.iter()
+                        .copied()
+                        .filter(|ip| ip.is_ipv6() == v6)
+                        .collect::<Vec<_>>()
+                };
                 let (given, kept) = (of(&addrs), of(&got));
                 assert_eq!(kept[..], given[..kept.len()], "order kept");
-                assert!(kept.len() >= given.len().min(max / 2), "{addrs:?} {max} -> {got:?}");
+                assert!(
+                    kept.len() >= given.len().min(max / 2),
+                    "{addrs:?} {max} -> {got:?}"
+                );
             }
         }
     }
