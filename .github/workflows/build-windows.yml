@@ -993,6 +993,23 @@ jobs:
             cp "target/release/$b.exe" dist/
           done
 
+      # Building them is not enough: a binary that imports a DLL needing win32k builds fine and
+      # dies at start in its sandbox (STATUS_DLL_INIT_FAILED). Check the imports, then run the
+      # execute worker in its real sandbox on the fibonacci guest, as the miner runs it.
+      - name: Test in the sandbox
+        shell: bash
+        env:
+          RUSTFLAGS: '-C target-cpu=x86-64-v3 -C target-feature=+crt-static'
+          ZKMINER_RISC0_GUESTS_DIR: ${{ github.workspace }}\risc0-guests
+        run: |
+          set -euo pipefail
+          export HIPCC=off NVCC=off
+          python scripts/windows/check_sandboxed_imports.py dist zkminer-witness-builder.exe \
+            zkminer-witness-broker.exe zkminer-witness-winsandbox-probe.exe zkminer-prove-risc0-cpu.exe
+          jobs=$(( $(nproc) > 4 ? $(nproc) : 4 ))
+          cargo test --locked --release -j $jobs -p zkminer-prove-risc0 --features cpu \
+            --lib --test witness_execute_windows
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: part-witness
