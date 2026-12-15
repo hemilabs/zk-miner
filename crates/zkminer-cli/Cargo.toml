@@ -98,6 +98,9 @@ alloy-signer-local = { version = "1", features = ["keystore"] }
 libc = "0.2"
 # The localnet test's plan §12 job: the reference statement's header, binding and journal.
 hemiprove-proxy-slots = { workspace = true }
+# The localnet test's memory-merkle journal (`memory_merkle_root`), on every platform: the normal
+# dependency is Linux/Windows only.
+sha2 = "0.10"
 tempfile = "3"
 wat = "1"
 
