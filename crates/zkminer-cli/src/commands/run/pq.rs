@@ -185,17 +185,27 @@ pub(super) fn encode_and_model(
 type CodeTables = Mutex<Vec<(Address, Arc<CodeTable>)>>;
 
 /// The Facts registry's code table, read from the chain once per Facts address (and cached on
-/// disk), verified to hash to the Keccak identity program's control ID.
+/// disk), verified to hash to the Keccak identity program's control ID. One read at a time: stages
+/// that start together wait for the first one's table instead of each reading the registry's
+/// contracts.
 pub(super) async fn code_table(client: &ChainClient, facts: Address) -> Result<Arc<CodeTable>> {
     static TABLES: OnceLock<CodeTables> = OnceLock::new();
+    static READING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let tables = TABLES.get_or_init(|| Mutex::new(Vec::new()));
-    if let Some((_, t)) = tables
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .iter()
-        .find(|(a, _)| *a == facts)
-    {
-        return Ok(t.clone());
+    let known = || {
+        tables
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|(a, _)| *a == facts)
+            .map(|(_, t)| t.clone())
+    };
+    if let Some(t) = known() {
+        return Ok(t);
+    }
+    let _one = READING.lock().await;
+    if let Some(t) = known() {
+        return Ok(t);
     }
     let cache = dirs::home_dir().map(|h| {
         h.join(".zkminer")
