@@ -1393,16 +1393,21 @@ const PROCESS_SDDL: &str = "D:P(A;;0x1FFFFF;;;SY)(A;;0x101041;;;OW)S:(ML;;NWNRNX
 /// What a sandboxed process and its thread are created with, until [`lock_down`]: SYSTEM, the marker
 /// SID (`zkminer_prover_protocol::logon::marker_sid`) and the process's own AppContainer SID every right, the
 /// owner (this user) only `SYNCHRONIZE` (the `OW` entry also takes away the owner's implicit
-/// `WRITE_DAC`). The marker is read once per process.
+/// `WRITE_DAC`). The marker entry is conditional on this user's SID
+/// (`zkminer_prover_protocol::logon::marker_ace`): every local logon holds the marker groups, so on
+/// its own it would hand the process, until `lock_down`, to every other account of the PC. Read once
+/// per process.
 fn birth_sddl(package: &ContainerSid) -> Result<String, SandboxError> {
     static MARKER: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+    // PROCESS_ALL_ACCESS and THREAD_ALL_ACCESS are both 0x1FFFFF.
     let marker = MARKER
-        .get_or_init(|| zkminer_prover_protocol::logon::marker_sid().map_err(|e| e.to_string()))
+        .get_or_init(|| {
+            zkminer_prover_protocol::logon::own_marker_ace("0x1FFFFF").map_err(|e| e.to_string())
+        })
         .clone()
         .map_err(|e| SandboxError::Invalid(format!("the marker SID: {e}")))?;
-    // PROCESS_ALL_ACCESS and THREAD_ALL_ACCESS are both 0x1FFFFF.
     Ok(format!(
-        "D:P(A;;0x1FFFFF;;;SY)(A;;0x1FFFFF;;;{marker})(A;;0x1FFFFF;;;{})(A;;0x100000;;;OW)",
+        "D:P(A;;0x1FFFFF;;;SY){marker}(A;;0x1FFFFF;;;{})(A;;0x100000;;;OW)",
         package.to_string_sid()
     ))
 }
@@ -1909,6 +1914,89 @@ mod birth_tests {
         // At Medium too (a worker before it is lowered): still nothing.
         let worker = granted(&impersonation(&worker_primary, false), &birth);
         assert_eq!(worker & !0x0010_0000, 0, "{worker:#x}");
+        // Another account of the PC: it holds the marker enabled (every local logon does) but not
+        // this user, here this token with its user SID deny-only. Nothing either.
+        let other = granted(&impersonation(&without_user(&own), false), &birth);
+        assert_eq!(
+            other & !0x0010_0000,
+            0,
+            "a token holding the marker but not this user gets at most SYNCHRONIZE: {other:#x}"
+        );
+    }
+
+    /// `token` with its user SID deny-only: a token that holds this one's groups, the marker
+    /// enabled among them, but matches no allow entry for this user.
+    fn without_user(
+        token: &std::os::windows::io::OwnedHandle,
+    ) -> std::os::windows::io::OwnedHandle {
+        use std::os::windows::io::FromRawHandle;
+        #[repr(C)]
+        struct SidAndAttributes {
+            sid: *mut core::ffi::c_void,
+            attributes: u32,
+        }
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn GetTokenInformation(
+                token: HANDLE,
+                class: u32,
+                info: *mut core::ffi::c_void,
+                length: u32,
+                returned: *mut u32,
+            ) -> i32;
+            fn CreateRestrictedToken(
+                existing: HANDLE,
+                flags: u32,
+                disable_count: u32,
+                disable: *const SidAndAttributes,
+                delete_count: u32,
+                delete: *const core::ffi::c_void,
+                restrict_count: u32,
+                restrict: *const SidAndAttributes,
+                new: *mut HANDLE,
+            ) -> i32;
+        }
+        let mut buf = vec![0u64; 64];
+        let mut needed = 0u32;
+        // SAFETY: TokenUser (1) into a 512-byte buffer, enough for one SID_AND_ATTRIBUTES and SID.
+        assert_ne!(
+            unsafe {
+                GetTokenInformation(
+                    token.as_raw_handle() as HANDLE,
+                    1,
+                    buf.as_mut_ptr().cast(),
+                    (buf.len() * 8) as u32,
+                    &mut needed,
+                )
+            },
+            0
+        );
+        // SAFETY: TOKEN_USER: one SID_AND_ATTRIBUTES pointing into `buf`.
+        let user = unsafe { (buf.as_ptr() as *const SidAndAttributes).read() };
+        let disable = [SidAndAttributes {
+            sid: user.sid,
+            attributes: 0,
+        }];
+        let mut restricted: HANDLE = std::ptr::null_mut();
+        // SAFETY: a token with TOKEN_DUPLICATE; `disable` points into `buf`, alive for the call.
+        assert_ne!(
+            unsafe {
+                CreateRestrictedToken(
+                    token.as_raw_handle() as HANDLE,
+                    0,
+                    1,
+                    disable.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    &mut restricted,
+                )
+            },
+            0
+        );
+        // SAFETY: just created.
+        unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(restricted as _) }
     }
 }
 
