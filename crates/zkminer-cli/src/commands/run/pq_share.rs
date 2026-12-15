@@ -15,7 +15,12 @@
 //!   whole opening for an unbound job of its claim.
 //! - **Restarts.** Nothing here is persisted: after a restart the recovered locks reach the stage
 //!   again and the first to arrive runs it (its first step reads the registry, so a fact written
-//!   before the restart ends it at once).
+//!   before the restart ends it at once). Which job leads does not matter: the stage resumes the
+//!   session any job of the claim recorded before the restart (its seal, found through the claim
+//!   index beside the jobs' seals, and its transactions, on the uploader key that recorded them)
+//!   rather than starting another.
+//! - **The uploader.** It also uploads one session per (registry, claim) at a time; with this
+//!   module in front that lock is never contended, and stays as a safety net for any other caller.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};

@@ -38,8 +38,8 @@ pub mod record;
 pub mod rules;
 
 pub use pool::{
-    read_lock_view, router_lock_probe, top_up, LockProbe, LockView, UploadPolicy, UploadStop,
-    UploaderPool,
+    read_lock_view, router_lock_probe, top_up, Funding, LockProbe, LockView, UploadPolicy,
+    UploadStop, UploaderPool,
 };
 
 use std::path::Path;

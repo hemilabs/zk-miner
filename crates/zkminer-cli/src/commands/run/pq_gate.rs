@@ -18,16 +18,19 @@
 //!   claim ahead of it on the CPU unit, one simulation pass, the upload budget and two blocks.
 //! - **The fulfil's DA.** A job whose fulfil is estimated above `[prover] pq_fulfil_da_cap_bytes` is
 //!   skipped before it is claimed.
+//! - **The uploader keys.** No hash claim that needs a session while no uploader key holds one
+//!   worst-case session at the live fees (the keys' balances, read and topped up by the staked key
+//!   in the background); the upload capacity counts the uploader's keys, and the upload budget
+//!   uses its transactions' p95 latency.
 //!
-//! Simplified: the DA split's transactions are estimated (never measured), the base-fee median
-//! covers this run's samples (not 7 persisted days), there is one uploader key and no origin-timing
-//! wait, a job's binding is not known before its claim (it is planned unbound, the longer plan), its
+//! Simplified: the DA split's transactions are estimated (the deployed registry has no DA split;
+//! the uploader waits instead, so a deep band is priced and timed from above), the base-fee median
+//! covers this run's samples (not 7 persisted days), there is no origin-timing wait, a job's binding is not known before its claim (it is planned unbound, the longer plan), its
 //! submitter-set fulfil bytes are not known to the brain (the DA cap is checked with the descriptor
 //! right before the claim), and the stage is not benchmarked at startup (the model and this run's
 //! stages are used).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::AtomicUsize;
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -70,10 +73,8 @@ pub(super) const FULFIL_GAS_PER_BYTE: u64 = 48;
 
 /// Queries a seal opens.
 const QUERIES: u32 = 17;
-/// One block, and the upload budget's per-transaction allowance and fixed part (App. E.3).
+/// One block.
 pub(super) const BLOCK_SECS: u64 = 12;
-const UPLOAD_TX_SECS: u64 = 24;
-const UPLOAD_FIXED_SECS: u64 = 300;
 /// One simulation pass of a session's transactions.
 pub(super) const SIMULATION_SECS: u64 = 30;
 /// The stage without its proof of work when none was measured (3.8–7.7 s measured on 16+ cores).
@@ -252,10 +253,11 @@ fn p95(xs: &VecDeque<f64>) -> Option<f64> {
 
 /// App. E.3's upload budget for `t` sequential transactions: `max(t × 24 s + 300 s, t × p95)`.
 pub(super) fn upload_budget_secs(t: usize, p95_latency: Option<f64>) -> u64 {
-    let t = t as u64;
-    let floor = t * UPLOAD_TX_SECS + UPLOAD_FIXED_SECS;
-    let seen = p95_latency.map_or(0, |p| (t as f64 * p.max(0.0)).ceil() as u64);
-    floor.max(seen)
+    // The uploader's own rule (`UploaderPool::upload_budget_secs`, at its latency).
+    zkminer_chain::pq_session::rules::upload_budget_secs(
+        u32::try_from(t).unwrap_or(u32::MAX),
+        p95_latency.map(|p| p.max(0.0)),
+    )
 }
 
 /// One uploader key's time for one session: its transactions × max(2 blocks, p95 latency).
@@ -480,7 +482,8 @@ impl Default for Seen {
 pub(super) fn seen() -> Seen {
     let o = observed();
     Seen {
-        p95_tx: p95(&o.tx_secs),
+        // The uploader's own record of its transactions, or this gate's of the stages' reports.
+        p95_tx: super::pq::uploader_latency_p95().or_else(|| p95(&o.tx_secs)),
         stage: p95(&o.stage_secs),
         slowest_wall: o
             .rewrap_wall
@@ -557,9 +560,6 @@ pub(super) fn claim_in_flight(claim: (Address, B256)) -> bool {
         .any(|(c, verified)| !verified && *c == Some(claim))
 }
 
-/// Uploader keys sessions go out on (one in-flight session each).
-pub(super) static UPLOADER_KEYS: AtomicUsize = AtomicUsize::new(1);
-
 /// Per (Facts registry, claim): `None` once a registry read found its fact (facts are never
 /// removed), else when a read last found none.
 type FactsSeen = HashMap<(Address, B256), Option<Instant>>;
@@ -595,6 +595,8 @@ pub(super) struct Readings {
     pub tip: u128,
     pub l1: Option<(L1FeeLine, Instant)>,
     pub backlog: Option<BacklogReading>,
+    /// What the uploader keys hold (`None`: not read yet).
+    pub uploaders: Option<zkminer_chain::pq_session::Funding>,
 }
 
 struct Cache {
@@ -610,8 +612,15 @@ static CACHE: LazyLock<tokio::sync::Mutex<Cache>> = LazyLock::new(|| {
 });
 static BACKLOG_READER: LazyLock<BacklogReader> = LazyLock::new(BacklogReader::default);
 
-/// The gate's chain readings, read again at most once a minute.
+/// The gate's readings: the chain's (read again at most once a minute) and the uploader keys'
+/// balances as the uploader last read them.
 pub(super) async fn readings(client: &ChainClient) -> Readings {
+    let mut r = chain_readings(client).await;
+    r.uploaders = super::pq::uploader_funding();
+    r
+}
+
+async fn chain_readings(client: &ChainClient) -> Readings {
     let mut cache = CACHE.lock().await;
     if cache.at.is_some_and(|t| t.elapsed() < REFRESH) {
         return cache.readings.clone();
@@ -824,6 +833,26 @@ pub(super) fn claim_terms(
             capacity_secs: 0,
             band,
         });
+    }
+    // A session needs an uploader key that can pay for it (plan App. E.2 *Uploader keys*).
+    match readings.uploaders {
+        Some(f) if f.ready > 0 => {}
+        Some(f) => {
+            return Err(hold(
+                CLAIMS_HELD,
+                format!(
+                    "Keccak STARK: no uploader key holds a session's worth ({} wei; the least \
+                     holds {} wei): waiting for the staked key's top-ups",
+                    f.session_wei, f.least_wei
+                ),
+            ))
+        }
+        None => {
+            return Err(hold(
+                CLAIMS_HELD,
+                "Keccak STARK: the uploader keys' balances are not read yet",
+            ))
+        }
     }
     let wrap = pq_wrap_secs(cores, seen.stage, seen.slowest_wall);
     let budget = upload_budget_secs(session.len(), seen.p95_tx);
@@ -1140,6 +1169,21 @@ mod tests {
                 Instant::now(),
             )),
             backlog: Some(BacklogReading::fixed(backlog, Some(30))),
+            uploaders: Some(funded(1)),
+        }
+    }
+
+    fn funded(ready: usize) -> zkminer_chain::pq_session::Funding {
+        zkminer_chain::pq_session::Funding {
+            keys: 2,
+            ready,
+            session_wei: 1_600_000_000_000_000,
+            floor_wei: 3_200_000_000_000_000,
+            least_wei: if ready == 0 {
+                0
+            } else {
+                10_000_000_000_000_000
+            },
         }
     }
 
@@ -1151,6 +1195,38 @@ mod tests {
             ahead: 0,
             own_claim_in_flight: false,
         }
+    }
+
+    /// No hash claim that needs a session while no uploader key holds a session's worth, or while
+    /// their balances are unread; a claim whose fact exists needs no key. The upload capacity
+    /// counts the keys.
+    #[test]
+    fn no_hash_claim_while_no_uploader_key_can_fund_a_session() {
+        let now = 1_900_000_000;
+        let terms = |r: &Readings, j: HashJob, keys: usize| {
+            claim_terms(j, r, &cfg(), &Seen::default(), now, 16, keys)
+        };
+        let mut r = readings(Backlog::Known(0));
+        r.uploaders = Some(funded(0));
+        let h = terms(&r, job(), 2).expect_err("held");
+        assert_eq!(h.kind, CLAIMS_HELD);
+        assert!(h.detail.contains("no uploader key"), "{}", h.detail);
+        r.uploaders = None;
+        assert!(terms(&r, job(), 2)
+            .expect_err("held")
+            .detail
+            .contains("not read yet"));
+        let fact = HashJob {
+            fact_exists: true,
+            ..job()
+        };
+        assert!(terms(&r, fact, 2).is_ok(), "no session, no key needed");
+        // Three sessions (two ahead and its own) on one key, or on three.
+        r.uploaders = Some(funded(1));
+        let ahead = HashJob { ahead: 2, ..job() };
+        let one = terms(&r, ahead, 1).unwrap().capacity_secs;
+        let three = terms(&r, ahead, 3).unwrap().capacity_secs;
+        assert_eq!(one, 3 * three);
     }
 
     #[test]

@@ -511,8 +511,10 @@ key_env_var = "ZKMINER_PRIVATE_KEY"
 max_concurrent_proofs = 0           # 0 = one proof per detected GPU
 skip_benchmark_gate   = true
 max_locked_stake_fraction = 0.5     # every held lock together: at most this share of the stake
-# Keccak STARK session uploads (risczero.keccak-stark.v1, risczero.groth16+keccak-stark.v1):
-# pq_uploader_keys = 0              # keys derived from the staked key; 0 = one per GPU, plus one
+# Keccak STARK ids (risczero.keccak-stark.v1, risczero.groth16+keccak-stark.v1), all optional;
+# their jobs are priced in ETH, so they also need [witness] hemi_per_eth and hemi_per_eth_expires:
+# pq_gas_headroom = 3               # a hash job's price: this x its modelled gas (claim, session, fulfil)
+# pq_uploader_keys = 3              # session uploader keys from the staked key; unset = GPUs + 1
 # pq_upload_tip_wei = 100000000     # a session transaction's starting tip (testnet RPC floor)
 # pq_uploader_top_up_wei = 10000000000000000   # the staked key tops a key up to this (0.01 ETH)
 

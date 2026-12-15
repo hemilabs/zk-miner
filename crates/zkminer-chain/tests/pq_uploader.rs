@@ -598,6 +598,63 @@ async fn several_keys_carry_concurrent_sessions() {
     }
 }
 
+/// The keys' funding as the claim gate reads it: read, topped up from the staked key in the
+/// background (a key below the floor up to the top-up level), but not while a transaction of the
+/// staked key's own waits, and without waiting for it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs anvil"]
+async fn funding_is_read_and_topped_up_in_the_background() {
+    let w = World::new("funding").await;
+    let probe = Probe::new(3_600);
+    let pool =
+        UploaderPool::new(&w.client, policy(2, Backlog::Known(0)), None, probe.probe()).unwrap();
+    let f = pool.refresh_funding(false).await.unwrap();
+    assert_eq!((f.keys, f.ready, f.least_wei), (2, 0, 0));
+    assert!(f.floor_wei >= 2 * f.session_wei && f.session_wei > 0);
+    assert_eq!(pool.funding(), Some(f));
+
+    // A staked-key transaction waits in the pool: no top-up now, and no wait for it.
+    w.mining(false).await;
+    let staked: PrivateKeySigner = KEY.parse().unwrap();
+    let sender = ProviderBuilder::new()
+        .wallet(alloy::network::EthereumWallet::from(staked))
+        .connect_http(w._anvil.url.parse().unwrap());
+    let _pending = sender
+        .send_transaction(
+            alloy::rpc::types::TransactionRequest::default()
+                .to(Address::repeat_byte(0xee))
+                .value(U256::from(1u64))
+                .nonce(0)
+                .gas_limit(21_000)
+                .max_fee_per_gas(10_000_000_000)
+                .max_priority_fee_per_gas(1_000_000),
+        )
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let f = pool.refresh_funding(true).await.unwrap();
+    assert_eq!(f.ready, 0);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "it did not wait"
+    );
+    assert_eq!(w.pending().await, 1);
+
+    // Idle: both keys topped up to the top-up level, one transfer each.
+    w.mining(true).await;
+    wait_for("the staked key's transaction", 30, || async {
+        w.nonce(w.client.address).await == 1
+    })
+    .await;
+    let f = pool.refresh_funding(true).await.unwrap();
+    assert_eq!(f.ready, 2, "{f:?}");
+    assert_eq!(f.least_wei, pool.policy().top_up_wei);
+    assert_eq!(w.nonce(w.client.address).await, 3);
+    // Funded: nothing more is sent.
+    pool.refresh_funding(true).await.unwrap();
+    assert_eq!(w.nonce(w.client.address).await, 3);
+}
+
 /// Two jobs of one claim (FULL and FIELDS on the same statement) at once: the second waits for
 /// the first's session and finds the fact, sending nothing, though another key is free.
 #[tokio::test(flavor = "multi_thread")]
@@ -686,9 +743,12 @@ async fn a_restart_sends_the_recorded_transaction_again() {
         .unwrap(),
     );
     assert!(pool.recorded().iter().any(|r| r.nonce == 0 && r.key == key));
-    // The restart's settling and the resumed session at once (as a miner does): the session waits
-    // for the key holding its recorded opening rather than opening it again from the other key.
-    let (_, up) = tokio::join!(pool.recover(), pool.upload(&s));
+    // The restart's settling and the resumed session at once (as a miner does), resumed by another
+    // job of the claim (whichever leads after a restart): the session waits for the key holding
+    // its recorded opening rather than opening it again from the other key.
+    let mut other_job = s.clone();
+    other_job.job_id = keccak256(b"another job of the same claim");
+    let (_, up) = tokio::join!(pool.recover(), pool.upload(&other_job));
     assert_eq!(w.nonce(key).await, 4);
     let mined = w.txs_from(key).await;
     assert_eq!(

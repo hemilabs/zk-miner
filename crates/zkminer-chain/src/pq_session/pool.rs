@@ -204,6 +204,22 @@ impl std::fmt::Display for UploadStop {
 
 impl std::error::Error for UploadStop {}
 
+/// One (Facts registry, claim)'s session lock.
+type ClaimGate = Arc<tokio::sync::Mutex<()>>;
+
+/// What the uploader keys hold (see [`UploaderPool::refresh_funding`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Funding {
+    pub keys: usize,
+    /// Keys holding at least one worst-case session at the live fees.
+    pub ready: usize,
+    /// One worst-case session's cost, and the floor keys are topped up below (wei).
+    pub session_wei: u128,
+    pub floor_wei: u128,
+    /// The smallest key balance (wei).
+    pub least_wei: u128,
+}
+
 /// One uploader key's state, behind its lease.
 struct KeyState {
     index: u32,
@@ -244,7 +260,8 @@ pub struct UploaderPool {
     reading: Mutex<Option<(Instant, Backlog)>>,
     /// One session per claim at a time: jobs sharing a claim (one statement) wait for the first
     /// one's fact instead of uploading a session each.
-    claims: Mutex<HashMap<B256, Arc<tokio::sync::Mutex<()>>>>,
+    claims: Mutex<HashMap<(Address, B256), ClaimGate>>,
+    funded: Mutex<Option<Funding>>,
 }
 
 /// What to send.
@@ -402,6 +419,7 @@ impl UploaderPool {
             funding: tokio::sync::Mutex::new(()),
             reading: Mutex::new(None),
             claims: Mutex::new(HashMap::new()),
+            funded: Mutex::new(None),
         })
     }
 
@@ -510,7 +528,7 @@ impl UploaderPool {
             .claims
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .entry(s.claim)
+            .entry((s.facts, s.claim))
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone();
         let one_per_claim = match gate.clone().try_lock_owned() {
@@ -530,7 +548,7 @@ impl UploaderPool {
         {
             let mut m = self.claims.lock().unwrap_or_else(|p| p.into_inner());
             if Arc::strong_count(&gate) <= 2 {
-                m.remove(&s.claim);
+                m.remove(&(s.facts, s.claim));
             }
         }
         r.map(|()| out)
@@ -550,7 +568,12 @@ impl UploaderPool {
         let mut lock = self.lock_running(s.job_id).await?;
         let bound = !s.withheld_last;
         let mut lease = self
-            .lease(s.job_id, &mut lock, rules::session_txs(None, bound))
+            .lease(
+                s.job_id,
+                s.session_id(),
+                &mut lock,
+                rules::session_txs(None, bound),
+            )
             .await?;
         let r = self.run(&mut lease.guard, s, out, lock).await;
         if r.is_err() {
@@ -1096,7 +1119,7 @@ impl UploaderPool {
 
     /// A free key, settled and funded. Waits while every key is busy, re-checking the deadline
     /// exit for a session of `txs` transactions.
-    async fn lease(&self, job: B256, lock: &mut LockView, txs: u32) -> Result<Lease> {
+    async fn lease(&self, job: B256, sid: B256, lock: &mut LockView, txs: u32) -> Result<Lease> {
         let started = Instant::now();
         loop {
             let exit = rules::exit_point(lock.cutoff, self.policy.release_margin_secs);
@@ -1122,10 +1145,10 @@ impl UploaderPool {
             };
             let mut tried = 0;
             let mut last_err = String::new();
-            // A key holding this job's own recorded transactions (a restart, a session cut
-            // short) is waited for, not passed over: another key would read the session before
-            // those land and send them again.
-            let own = self.key_with_records_of(job);
+            // A key holding this session's recorded transactions (a restart, a session cut
+            // short, whichever job of the claim recorded them) is waited for, not passed over:
+            // another key would read the session before those land and send them again.
+            let own = self.key_with_records_of(sid);
             let order: Vec<usize> = own
                 .into_iter()
                 .chain((0..self.keys.len()).filter(|i| Some(*i) != own))
@@ -1192,10 +1215,11 @@ impl UploaderPool {
         }
     }
 
-    /// The key whose recorded, not yet settled transactions include one of `job`'s.
-    fn key_with_records_of(&self, job: B256) -> Option<usize> {
+    /// The key whose recorded, not yet settled transactions include one of session `sid`'s
+    /// (whichever job of its claim recorded them).
+    fn key_with_records_of(&self, sid: B256) -> Option<usize> {
         let r = self.records.lock().unwrap_or_else(|p| p.into_inner());
-        let key = r.values().find(|rec| rec.job_id == job)?.key;
+        let key = r.values().find(|rec| rec.session_id == sid)?.key;
         self.addrs.iter().position(|a| *a == key)
     }
 
@@ -1393,16 +1417,28 @@ impl UploaderPool {
 
     /// Top the key up from the staked key when it is below the floor (see the module docs).
     async fn ensure_funded(&self, st: &KeyState) -> Result<()> {
+        self.fund_key(st, Duration::from_secs(120)).await
+    }
+
+    /// One worst-case session's cost at `base_fee` and the fixed rung (wei).
+    pub fn session_wei(&self, base_fee: u128) -> u128 {
+        rules::cost_wei(
+            rules::worst_case_session_gas(),
+            rules::max_fee(
+                base_fee,
+                self.policy.fixed_tip_wei.max(self.policy.start_tip_wei),
+            ),
+        )
+    }
+
+    /// Top `st`'s key up to the top-up level when it is below the floor, from the staked key and
+    /// only while none of the staked key's transactions (fulfils, releases) waits: waited for up to
+    /// `wait`, after which a key holding one session's worth goes on unfunded.
+    async fn fund_key(&self, st: &KeyState, wait: Duration) -> Result<()> {
         let key = st.signer.address();
         let base = self.base_fee().await;
         let floor = self.floor_wei(base);
-        let one = rules::cost_wei(
-            rules::worst_case_session_gas(),
-            rules::max_fee(
-                base,
-                self.policy.fixed_tip_wei.max(self.policy.start_tip_wei),
-            ),
-        );
+        let one = self.session_wei(base);
         let have = self
             .client
             .provider
@@ -1421,9 +1457,8 @@ impl UploaderPool {
                 self.policy.top_up_wei
             );
         }
-        // Only while none of the staked key's transactions (fulfils, releases) waits.
         let staked = self.client.address;
-        let until = Instant::now() + Duration::from_secs(120);
+        let until = Instant::now() + wait;
         loop {
             let mined = self.count(staked, false).await?;
             let pending = self.count(staked, true).await?;
@@ -1432,7 +1467,7 @@ impl UploaderPool {
             }
             if Instant::now() >= until {
                 if have >= U256::from(one) {
-                    tracing::warn!(
+                    tracing::debug!(
                         "Keccak STARK: the staked key's transactions still wait; uploader {key} \
                          holds one session's worth ({have} wei), not topping it up now"
                     );
@@ -1444,6 +1479,61 @@ impl UploaderPool {
         }
         let value = U256::from(target).saturating_sub(have);
         top_up(&self.client, key, value).await.map(|_| ())
+    }
+
+    /// What the keys hold, as last read by [`Self::refresh_funding`].
+    pub fn funding(&self) -> Option<Funding> {
+        *self.funded.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Read every key's balance and, with `top_up`, top up each key below the floor that no
+    /// session holds (a leased key is funded at its lease), without waiting on a busy staked key.
+    /// The claim gate reads the result ([`Self::funding`]): no hash claim while no key holds one
+    /// worst-case session.
+    pub async fn refresh_funding(&self, top_up: bool) -> Result<Funding> {
+        let base = self.base_fee().await;
+        let floor = self.floor_wei(base);
+        let session = self.session_wei(base);
+        let mut ready = 0;
+        let mut least = U256::MAX;
+        for (i, a) in self.addrs.iter().enumerate() {
+            let mut have = self
+                .client
+                .provider
+                .get_balance(*a)
+                .await
+                .context("uploader balance")?;
+            if top_up && have < U256::from(floor) {
+                if let Ok(guard) = self.keys[i].clone().try_lock_owned() {
+                    match self.fund_key(&guard, Duration::ZERO).await {
+                        Ok(()) => {
+                            have = self
+                                .client
+                                .provider
+                                .get_balance(*a)
+                                .await
+                                .context("uploader balance")?;
+                        }
+                        Err(e) => tracing::debug!(
+                            "Keccak STARK: uploader key {i} ({a}) not topped up now: {e:#}"
+                        ),
+                    }
+                }
+            }
+            if have >= U256::from(session) {
+                ready += 1;
+            }
+            least = least.min(have);
+        }
+        let f = Funding {
+            keys: self.addrs.len(),
+            ready,
+            session_wei: session,
+            floor_wei: floor,
+            least_wei: least.saturating_to(),
+        };
+        *self.funded.lock().unwrap_or_else(|p| p.into_inner()) = Some(f);
+        Ok(f)
     }
 
     // ── one transaction ──────────────────────────────────────────────────────

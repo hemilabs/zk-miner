@@ -11114,7 +11114,7 @@ async fn miner_brain(
                             &pq_gate::seen(),
                             now,
                             pq_gate::cores(),
-                            pq_gate::UPLOADER_KEYS.load(std::sync::atomic::Ordering::Relaxed),
+                            pq::uploader_key_count(),
                         )
                     },
                 );
