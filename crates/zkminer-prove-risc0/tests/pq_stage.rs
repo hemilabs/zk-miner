@@ -3,7 +3,8 @@
 //! - `the_cpu_unit_rewraps_a_succinct_receipt`: the CPU worker (this crate built with `cpu`) answers
 //!   `PqParams` with the host's value and `Rewrap`s a Poseidon2 succinct receipt into a Keccak
 //!   identity receipt that verifies under `VerifierContext::keccak_identity()` with the same claim
-//!   and a 90,584-byte seal; bytes that are not a receipt are refused as `InvalidInput`. CPU only:
+//!   and a 90,584-byte seal; bytes that are not a receipt, and a receipt identity.zkr cannot
+//!   re-prove (`UnusableInnerReceipt`), are refused as `InvalidInput`. CPU only:
 //!   the 32-bit query proof of work is ground on this host's cores (≈45 s on 16, ≈85 s on 8).
 //! - `a_gpu_worker_returns_the_succinct_receipt`: the GPU worker named by `ZKMINER_GPU_WORKER`
 //!   proves the fibonacci guest with `output: KeccakStark` (no seal, the succinct receipt) and
@@ -259,16 +260,38 @@ fn the_cpu_unit_rewraps_a_succinct_receipt() {
         }
         other => panic!("{other:?}"),
     }
+    // A receipt the default context accepts but identity.zkr cannot re-prove (its control
+    // inclusion index past the 8-bit path identity.zkr reads): risc0 refuses it with
+    // `UnusableInnerReceipt`, the input's fault, and the unit serves on.
+    let mut unusable: SuccinctReceipt<ReceiptClaim> = bincode::deserialize(&succinct).unwrap();
+    unusable.control_inclusion_proof.index += 1 << 8;
+    unusable
+        .verify_integrity_with_context(&VerifierContext::default())
+        .expect("the default context accepts the altered index");
+    match unit.answer(&WorkerCommand::Rewrap {
+        request_id: 3,
+        succinct: bincode::serialize(&unusable).unwrap(),
+        pow_start: 0,
+    }) {
+        WorkerResponse::Error { kind, message, .. } => {
+            assert!(
+                matches!(kind, ErrorKind::InvalidInput),
+                "{kind:?}: {message}"
+            );
+            assert!(message.contains("unusable inner receipt"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
     assert!(!rewrap_and_check(
         &mut unit,
-        3,
+        4,
         &succinct,
         &mut |_, _, _| None
     ));
     // A wrong nonce from the "host" is checked and not used: the unit grinds on its CPU.
     assert!(!rewrap_and_check(
         &mut unit,
-        4,
+        5,
         &succinct,
         &mut |_, _, _| Some(12345)
     ));

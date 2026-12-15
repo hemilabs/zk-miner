@@ -47,6 +47,10 @@ mod ze;
 
 const WORKER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+// risc0's test hooks (verifier trace, fault injection) must be off in every zk-miner build. The
+// constant covers risc0-zkvm, risc0-zkp and risc0-circuit-recursion.
+const _: () = assert!(!risc0_zkvm::TEST_HOOKS, "a risc0 test hook is enabled");
+
 /// Duplicate `fd` with close-on-exec set.
 ///
 /// `dup` deliberately CLEARS `FD_CLOEXEC` on the new descriptor, so without this every process the

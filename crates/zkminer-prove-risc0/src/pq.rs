@@ -264,7 +264,13 @@ fn prove_stage(
     pow_start: u64,
 ) -> Result<SuccinctReceipt<ReceiptClaim>> {
     let grinder: Arc<dyn risc0_zkp::prove::pow::PowGrinder> = grinder;
-    risc0_zkvm::recursion::identity_keccak_with_pow_start(inner, Some(grinder), pow_start)
+    risc0_zkvm::recursion::identity_keccak_with_pow_start(inner, Some(grinder), pow_start).map_err(
+        |e| match e.downcast_ref::<risc0_zkvm::recursion::UnusableInnerReceipt>() {
+            // identity.zkr cannot re-prove this receipt: the input's fault, not this unit's.
+            Some(u) => anyhow::Error::new(BadSuccinct(u.to_string())),
+            None => e,
+        },
+    )
 }
 
 #[cfg(any(

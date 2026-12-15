@@ -148,7 +148,13 @@ pub(super) fn encode_and_model(
     bound: bool,
 ) -> Result<Encoded> {
     let plan = if bound { "bound" } else { "unbound" };
-    let sess = codec::encode_session(words, table, plan).context("encoding the seal")?;
+    let sess = match codec::encode_session(words, table, plan) {
+        // The codec refuses this itself under the unbound plan; the caller re-grinds on our type.
+        Err(e) if e.downcast_ref::<codec::WithheldPositionRepeats>().is_some() => {
+            return Err(WithheldPositionRepeats.into())
+        }
+        r => r.context("encoding the seal")?,
+    };
     if !bound && sess.positions[..16].contains(&sess.positions[16]) {
         return Err(WithheldPositionRepeats.into());
     }
@@ -175,10 +181,13 @@ pub(super) fn encode_and_model(
     })
 }
 
+/// The code tables read so far, one per Facts address.
+type CodeTables = Mutex<Vec<(Address, Arc<CodeTable>)>>;
+
 /// The Facts registry's code table, read from the chain once per Facts address (and cached on
 /// disk), verified to hash to the Keccak identity program's control ID.
 pub(super) async fn code_table(client: &ChainClient, facts: Address) -> Result<Arc<CodeTable>> {
-    static TABLES: OnceLock<Mutex<Vec<(Address, Arc<CodeTable>)>>> = OnceLock::new();
+    static TABLES: OnceLock<CodeTables> = OnceLock::new();
     let tables = TABLES.get_or_init(|| Mutex::new(Vec::new()));
     if let Some((_, t)) = tables
         .lock()
@@ -500,9 +509,10 @@ mod tests {
     }
 
     /// A real Keccak identity receipt (the directory `ZKMINER_PQ_SEALS` names, with
-    /// `k1-000.receipt.bincode` and the level-16 code table `code-level16.bin`) passes the host
-    /// check, encodes under both plans and is accepted by the verifier model for its claim; a seal
-    /// word changed fails the host check, and another claim is refused.
+    /// `k1-000.receipt.bincode`, the level-16 code table `code-level16.bin` and
+    /// `injected/I-DUP.seal`) passes the host check, encodes under both plans and is accepted by
+    /// the verifier model for its claim; a seal word changed fails the host check, and another
+    /// claim is refused.
     #[test]
     #[ignore = "reads a k1 seal corpus (ZKMINER_PQ_SEALS)"]
     fn a_real_keccak_receipt_passes_the_host_check_and_the_model() {
@@ -543,6 +553,23 @@ mod tests {
         assert!(host_check(&bad, claim).is_err());
         // The model refuses the seal for another claim.
         assert!(encode_and_model(&checked.words, &table, B256::repeat_byte(2), true).is_err());
+
+        // I-DUP, an honest seal of the same claim whose withheld query 16 has query 5's position:
+        // the codec refuses it under the unbound plan, and that refusal is the type the re-grind
+        // matches. Bound, it goes out whole and the model accepts it.
+        let dup = std::fs::read(dir.join("injected/I-DUP.seal")).unwrap();
+        let words: Vec<u32> = dup
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        let e = encode_and_model(&words, &table, claim, false)
+            .err()
+            .unwrap();
+        assert!(
+            e.downcast_ref::<WithheldPositionRepeats>().is_some(),
+            "{e:#}"
+        );
+        encode_and_model(&words, &table, claim, true).unwrap();
     }
 
     #[test]

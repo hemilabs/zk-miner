@@ -3479,7 +3479,7 @@ async fn mines_keccak_stark_jobs() {
         }
         sessions_per_claim
             .entry(claim)
-            .or_insert_with(Vec::new)
+            .or_default()
             .push((what.clone(), txs.len()));
         if !bound && !txs.is_empty() && !txs.last().is_some_and(|l| l.contains("final chunk")) {
             failures.push(format!("{what}: the withheld chunk was not sent last"));
