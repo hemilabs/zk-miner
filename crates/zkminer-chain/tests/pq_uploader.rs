@@ -634,26 +634,29 @@ async fn a_restart_sends_the_recorded_transaction_again() {
     let pool = Arc::new(
         UploaderPool::new(
             &w.client,
-            policy(1, Backlog::Known(0)),
+            policy(2, Backlog::Known(0)),
             Some(w.records()),
             probe.probe(),
         )
         .unwrap(),
     );
     assert!(pool.recorded().iter().any(|r| r.nonce == 0 && r.key == key));
-    pool.recover().await;
-    assert_eq!(w.nonce(key).await, 1);
+    // The restart's settling and the resumed session at once (as a miner does): the session waits
+    // for the key holding its recorded opening rather than opening it again from the other key.
+    let (_, up) = tokio::join!(pool.recover(), pool.upload(&s));
+    assert_eq!(w.nonce(key).await, 4);
     let mined = w.txs_from(key).await;
     assert_eq!(
         *mined[&0].inner.tx_hash(),
         open.hash(),
         "the recorded bytes, again"
     );
-
-    // Resume: the session is open, so only the chunks go, from nonce 1.
-    let up = pool.upload(&s).await.unwrap();
+    // Resume: the session is open, so only the chunks go, from nonce 1, on the same key.
+    let up = up.unwrap();
     assert_eq!(up.txs.len(), 3, "{:?}", up.txs);
     assert_eq!(up.txs[0].nonce, 1);
+    assert!(up.txs.iter().all(|t| t.from == key));
+    assert!(w.txs_from(pool.addresses()[1]).await.is_empty());
     assert_ne!(w.fact(s.claim).await, 0);
 
     // Second crash: a chunk still pooled when the process ends.

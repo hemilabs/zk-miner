@@ -1086,8 +1086,30 @@ impl UploaderPool {
             };
             let mut tried = 0;
             let mut last_err = String::new();
-            for k in &self.keys {
-                let Ok(mut guard) = k.clone().try_lock_owned() else {
+            // A key holding this job's own recorded transactions (a restart, a session cut
+            // short) is waited for, not passed over: another key would read the session before
+            // those land and send them again.
+            let own = self.key_with_records_of(job);
+            let order: Vec<usize> = own
+                .into_iter()
+                .chain((0..self.keys.len()).filter(|i| Some(*i) != own))
+                .collect();
+            for i in order {
+                let k = &self.keys[i];
+                let guard = if Some(i) == own {
+                    match tokio::time::timeout(
+                        Duration::from_secs(rules::BLOCK_SECS),
+                        k.clone().lock_owned(),
+                    )
+                    .await
+                    {
+                        Ok(g) => Some(g),
+                        Err(_) => break,
+                    }
+                } else {
+                    k.clone().try_lock_owned().ok()
+                };
+                let Some(mut guard) = guard else {
                     continue;
                 };
                 if guard.cool_until.is_some_and(|t| Instant::now() < t) {
@@ -1132,6 +1154,13 @@ impl UploaderPool {
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
+    }
+
+    /// The key whose recorded, not yet settled transactions include one of `job`'s.
+    fn key_with_records_of(&self, job: B256) -> Option<usize> {
+        let r = self.records.lock().unwrap_or_else(|p| p.into_inner());
+        let key = r.values().find(|rec| rec.job_id == job)?.key;
+        self.addrs.iter().position(|a| *a == key)
     }
 
     /// Bring a key's nonces level with the chain: settle every recorded or unknown pending nonce
@@ -1475,7 +1504,16 @@ impl UploaderPool {
                     || o.exit_at.is_some_and(|e| chain_now() >= e)
                 {
                     if let Some(r) = self.receipt_of(&hashes).await {
-                        return Ok(self.mined(o, r, first, bumps, resends, floor_signal));
+                        return Ok(self.mined(
+                            o,
+                            key,
+                            nonce,
+                            r,
+                            first,
+                            bumps,
+                            resends,
+                            floor_signal,
+                        ));
                     }
                     return Ok(Drove::Stopped { tip, max_fee });
                 }
@@ -1492,7 +1530,16 @@ impl UploaderPool {
                 last_head = last_head.max(head);
                 if new_block {
                     if let Some(r) = self.receipt_of(&hashes).await {
-                        return Ok(self.mined(o, r, first, bumps, resends, floor_signal));
+                        return Ok(self.mined(
+                            o,
+                            key,
+                            nonce,
+                            r,
+                            first,
+                            bumps,
+                            resends,
+                            floor_signal,
+                        ));
                     }
                     // Whether the DA cap filters it now: room in a block then says nothing of
                     // its tip, and a re-splittable chunk is replaced.
@@ -1526,7 +1573,16 @@ impl UploaderPool {
                     let mined = self.count(key, false).await.unwrap_or(0);
                     if mined > nonce {
                         if let Some(r) = self.receipt_of(&hashes).await {
-                            return Ok(self.mined(o, r, first, bumps, resends, floor_signal));
+                            return Ok(self.mined(
+                                o,
+                                key,
+                                nonce,
+                                r,
+                                first,
+                                bumps,
+                                resends,
+                                floor_signal,
+                            ));
                         }
                         tracing::info!(
                             "{}: Keccak STARK {}: nonce {nonce} of {key} was taken by another \
@@ -1534,6 +1590,7 @@ impl UploaderPool {
                             short(o.job),
                             o.what
                         );
+                        self.forget_through(key, nonce);
                         return Ok(Drove::Taken);
                     }
                     if self.count(key, true).await.unwrap_or(u64::MAX) <= nonce {
@@ -1603,9 +1660,20 @@ impl UploaderPool {
         }
     }
 
+    /// Recorded transactions of `key` up to `nonce` are consumed: nothing to settle there.
+    fn forget_through(&self, key: Address, nonce: u64) {
+        self.records
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(k, n), _| *k != key || *n > nonce);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn mined(
         &self,
         o: &DriveOpts,
+        key: Address,
+        nonce: u64,
         r: TransactionReceipt,
         first: Instant,
         bumps: u32,
@@ -1613,6 +1681,7 @@ impl UploaderPool {
         floor_signal: bool,
     ) -> Drove {
         let secs = first.elapsed().as_secs_f64();
+        self.forget_through(key, nonce);
         tracing::info!(
             "{}: Keccak STARK {}: {} in block {} ({} gas, {secs:.1}s)",
             short(o.job),
