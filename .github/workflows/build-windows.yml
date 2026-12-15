@@ -1008,7 +1008,7 @@ jobs:
             zkminer-witness-broker.exe zkminer-witness-winsandbox-probe.exe zkminer-prove-risc0-cpu.exe
           jobs=$(( $(nproc) > 4 ? $(nproc) : 4 ))
           cargo test --locked --release -j $jobs -p zkminer-prove-risc0 --features cpu \
-            --lib --test witness_execute_windows
+            --bin zkminer-prove-risc0-cpu --test witness_execute_windows
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
