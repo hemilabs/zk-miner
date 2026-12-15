@@ -200,8 +200,15 @@ fn read_prefixed(
 /// `prefix ‖ W` of a witness proof, read through ONE descriptor of `input_path`: opened once,
 /// checked with `fstat`, streamed and hashed.
 fn read_witness_input(w: &WitnessProve) -> Result<Vec<u8>, WitnessRefusal> {
-    let file = File::open(&w.input_path)
-        .map_err(|e| WitnessRefusal::InputUnreadable(format!("open {}: {e}", w.input_path)))?;
+    let file = File::open(&w.input_path).map_err(|e| {
+        // Windows refuses to open a directory, where Unix opens it and fstat says so below: a
+        // directory is no W on either, not a store that may come back.
+        if std::fs::metadata(&w.input_path).is_ok_and(|m| m.is_dir()) {
+            WitnessRefusal::InputMismatch(format!("{} is not a regular file", w.input_path))
+        } else {
+            WitnessRefusal::InputUnreadable(format!("open {}: {e}", w.input_path))
+        }
+    })?;
     let meta = file
         .metadata()
         .map_err(|e| WitnessRefusal::InputUnreadable(format!("fstat {}: {e}", w.input_path)))?;
