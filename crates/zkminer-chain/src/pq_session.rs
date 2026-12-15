@@ -97,7 +97,26 @@ pub const STUCK_AFTER: Duration = Duration::from_secs(90);
 /// At most this many replacements per transaction.
 pub const MAX_BUMPS: u32 = 4;
 /// A receipt is polled for at most this long before the transaction's state is looked at again.
-const RECEIPT_WAIT: Duration = Duration::from_secs(30);
+const RECEIPT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+/// Rounds in a row the chain is past a nonce with no receipt for any transaction sent at it before
+/// the nonce counts as used by another transaction.
+const NONCE_TAKEN_ROUNDS: u32 = 2;
+/// At most this many times a transaction is signed again at a fresh nonce.
+const MAX_NONCE_RETAKES: u32 = 3;
+
+/// Each uploader's next nonce, as the uploads of this process left it.
+static NEXT_NONCES: std::sync::Mutex<std::collections::BTreeMap<Address, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// How one attempt at a nonce ended.
+enum Attempt {
+    Done((bool, SentTx)),
+    /// The chain is at `mined`, past `nonce`, and no transaction this attempt sent has a receipt.
+    NonceTaken {
+        nonce: u64,
+        mined: u64,
+    },
+}
 
 /// `openSession`'s gas limit: 2 × its measured 2.95M (on 743111).
 pub const OPEN_SESSION_GAS: u64 = 6_000_000;
@@ -531,19 +550,40 @@ impl<'a> Uploader<'a> {
         Err(Vec::new())
     }
 
+    /// The next nonce: this upload's, or at its first send the later of the chain's pending count
+    /// and the next one an earlier upload of this process left (a pending count read from a replica
+    /// behind the chain can be lower than a nonce the last session just used).
     async fn next_nonce(&mut self) -> Result<u64> {
         if let Some(n) = self.nonce {
             return Ok(n);
         }
-        let n = self
+        let pending = self
             .client
             .provider
             .get_transaction_count(self.address())
             .pending()
             .await
             .context("uploader nonce")?;
+        let known = NEXT_NONCES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.address())
+            .copied()
+            .unwrap_or(0);
+        let n = pending.max(known);
         self.nonce = Some(n);
         Ok(n)
+    }
+
+    /// The uploader's next nonce, for this upload and the next of this process.
+    fn set_next_nonce(&mut self, n: u64) {
+        self.nonce = Some(n);
+        // Both callers move it forward: past a mined transaction of ours, or to the chain's count
+        // past a nonce another transaction took.
+        NEXT_NONCES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.address(), n);
     }
 
     async fn fees(&self) -> Result<(u128, u128)> {
@@ -579,7 +619,10 @@ impl<'a> Uploader<'a> {
         write_synced(&path, body.as_bytes())
     }
 
-    /// Send `data` to `to` at the uploader's next nonce until a receipt: `(status, tx)`.
+    /// Send `data` to `to` at the uploader's next nonce until a receipt: `(status, tx)`. If that
+    /// nonce turns out to be used by a transaction this one never sent (the nonce was read from a
+    /// replica behind the chain), it is signed again at the chain's next nonce, up to
+    /// [`MAX_NONCE_RETAKES`] times.
     async fn send(
         &mut self,
         job: B256,
@@ -589,6 +632,40 @@ impl<'a> Uploader<'a> {
         what: &str,
         deadline: Instant,
     ) -> Result<(bool, SentTx)> {
+        let mut retakes = 0;
+        loop {
+            match self
+                .send_at_next_nonce(job, to, data.clone(), gas, what, deadline)
+                .await?
+            {
+                Attempt::Done(done) => return Ok(done),
+                Attempt::NonceTaken { nonce, mined } => {
+                    retakes += 1;
+                    if retakes > MAX_NONCE_RETAKES {
+                        bail!(
+                            "{what}: nonce {nonce} was used by another transaction {retakes} times                              running"
+                        );
+                    }
+                    tracing::warn!(
+                        "{}: Keccak STARK {what}: nonce {nonce} is used (the chain is at {mined}) by                          no transaction this upload sent: the nonce was read behind the chain;                          signing it again at {mined}",
+                        short(job)
+                    );
+                    self.set_next_nonce(mined);
+                }
+            }
+        }
+    }
+
+    /// One attempt of [`Self::send`], at the uploader's next nonce.
+    async fn send_at_next_nonce(
+        &mut self,
+        job: B256,
+        to: Address,
+        data: Vec<u8>,
+        gas: u64,
+        what: &str,
+        deadline: Instant,
+    ) -> Result<Attempt> {
         let nonce = self.next_nonce().await?;
         let chain_id = self.client.chain_id;
         let (mut tip, mut max_fee) = self.fees().await?;
@@ -617,7 +694,12 @@ impl<'a> Uploader<'a> {
             raw.len(),
             self.address()
         );
+        // Since the first send at this nonce or its last replacement: a resend of the same bytes does
+        // not restart it, or a node whose pending count never shows our pooled transaction would
+        // put the replacement off forever.
         let mut last_action = Instant::now();
+        // Rounds in a row the chain was past this nonce without a receipt for any of our hashes.
+        let mut used_elsewhere = 0u32;
         loop {
             if Instant::now() >= deadline {
                 bail!("{what}: no receipt for nonce {nonce} before the session's deadline");
@@ -636,7 +718,7 @@ impl<'a> Uploader<'a> {
                 }
             }
             if let Some(r) = found {
-                self.nonce = Some(nonce + 1);
+                self.set_next_nonce(nonce + 1);
                 let tx = SentTx {
                     what: what.to_string(),
                     hash: r.transaction_hash,
@@ -657,7 +739,7 @@ impl<'a> Uploader<'a> {
                     tx.gas_used,
                     tx.secs
                 );
-                return Ok((r.status(), tx));
+                return Ok(Attempt::Done((r.status(), tx)));
             }
             // No receipt yet: is the nonce used (by a transaction of ours whose receipt the node
             // shows shortly), still pending, or dropped?
@@ -669,8 +751,16 @@ impl<'a> Uploader<'a> {
                 .await
                 .unwrap_or(0);
             if mined > nonce {
+                // Ours, with a receipt the node shows shortly, or another transaction's (our nonce
+                // was read from a replica behind the chain): after a second round with no receipt
+                // for any hash of ours, the latter.
+                used_elsewhere += 1;
+                if used_elsewhere >= NONCE_TAKEN_ROUNDS {
+                    return Ok(Attempt::NonceTaken { nonce, mined });
+                }
                 continue;
             }
+            used_elsewhere = 0;
             let pending = self
                 .client
                 .provider
@@ -686,7 +776,6 @@ impl<'a> Uploader<'a> {
                     short(job)
                 );
                 self.broadcast(&raw, what).await?;
-                last_action = Instant::now();
                 continue;
             }
             if last_action.elapsed() >= STUCK_AFTER && bumps < MAX_BUMPS {
@@ -880,5 +969,209 @@ mod tests {
         let u = IRiscZeroStarkFacts::UnknownSession {}.abi_encode();
         assert!(is_unknown_session(&u));
         assert!(!is_unknown_session(&d));
+    }
+
+    /// A replica behind the chain answers the uploader's pending count one nonce low, and the
+    /// nonce it names is already used by another transaction: the send is refused "nonce too low"
+    /// and nothing it sent ever has a receipt. The upload must sign again at the chain's next nonce,
+    /// not wait for a receipt that cannot come until its session's deadline.
+    mod stale_nonce {
+        use super::*;
+        use alloy::consensus::Transaction as _;
+        use alloy::eips::Decodable2718 as _;
+        use serde_json::{json, Value};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        const CHAIN_ID: u64 = 743111;
+        /// The chain's count for the uploader: nonce `USED` is taken by a transaction it never sent.
+        const USED: u64 = 6;
+
+        struct Stub {
+            /// The hash of the transaction the stub mined (sent at nonce USED + 1), 0 until then.
+            mined_hash: std::sync::Mutex<Option<B256>>,
+            sends_at_used: AtomicU64,
+        }
+
+        fn reply(id: &Value, result: Value) -> Value {
+            json!({ "jsonrpc": "2.0", "id": id, "result": result })
+        }
+        fn error(id: &Value, message: &str) -> Value {
+            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": message } })
+        }
+        fn hex(v: u64) -> Value {
+            json!(format!("0x{v:x}"))
+        }
+        fn zeros(n: usize) -> Value {
+            json!(format!("0x{}", "00".repeat(n)))
+        }
+
+        fn handle(req: &Value, stub: &Stub) -> Value {
+            let id = &req["id"];
+            let params = &req["params"];
+            let mined = stub.mined_hash.lock().unwrap().is_some();
+            match req["method"].as_str().unwrap_or_default() {
+                "eth_chainId" => reply(id, hex(CHAIN_ID)),
+                "eth_blockNumber" => reply(id, hex(0x100)),
+                "eth_gasPrice" | "eth_maxPriorityFeePerGas" => reply(id, json!("0x3b9aca00")),
+                "eth_getBalance" => reply(id, json!("0xde0b6b3a7640000")),
+                "eth_call" => error(id, "execution reverted"),
+                "eth_getTransactionCount" => {
+                    let latest = USED + 1 + u64::from(mined);
+                    match params[1].as_str().unwrap_or("latest") {
+                        // The lagging replica: one behind, and never showing what is pooled.
+                        "pending" => reply(id, hex(USED)),
+                        _ => reply(id, hex(latest)),
+                    }
+                }
+                "eth_getBlockByNumber" => reply(
+                    id,
+                    json!({
+                        "hash": zeros(32), "parentHash": zeros(32), "sha3Uncles": zeros(32),
+                        "miner": zeros(20), "stateRoot": zeros(32), "transactionsRoot": zeros(32),
+                        "receiptsRoot": zeros(32), "logsBloom": zeros(256), "difficulty": "0x0",
+                        "number": hex(0x100), "gasLimit": hex(30_000_000), "gasUsed": "0x0",
+                        "timestamp": hex(1_700_000_000), "extraData": "0x", "mixHash": zeros(32),
+                        "nonce": zeros(8), "baseFeePerGas": hex(1_000_000), "transactions": [],
+                        "uncles": []
+                    }),
+                ),
+                "eth_sendRawTransaction" => {
+                    let raw = params[0].as_str().unwrap_or_default();
+                    let bytes = alloy::hex::decode(raw.trim_start_matches("0x")).unwrap();
+                    let tx =
+                        alloy::consensus::TxEnvelope::decode_2718(&mut bytes.as_slice()).unwrap();
+                    if tx.nonce() <= USED {
+                        stub.sends_at_used.fetch_add(1, Ordering::SeqCst);
+                        return error(id, "nonce too low");
+                    }
+                    let hash = keccak256(&bytes);
+                    *stub.mined_hash.lock().unwrap() = Some(hash);
+                    reply(id, json!(format!("{hash:#x}")))
+                }
+                "eth_getTransactionReceipt" => {
+                    let asked: B256 = params[0].as_str().unwrap_or_default().parse().unwrap();
+                    match *stub.mined_hash.lock().unwrap() {
+                        Some(h) if h == asked => reply(
+                            id,
+                            json!({
+                                "transactionHash": format!("{h:#x}"), "transactionIndex": "0x0",
+                                "blockHash": zeros(32), "blockNumber": hex(0x101),
+                                "from": zeros(20), "to": zeros(20), "cumulativeGasUsed": hex(21_000),
+                                "gasUsed": hex(21_000), "effectiveGasPrice": hex(1_000_000),
+                                "contractAddress": null, "logs": [], "logsBloom": zeros(256),
+                                "type": "0x2", "status": "0x1"
+                            }),
+                        ),
+                        _ => reply(id, Value::Null),
+                    }
+                }
+                _ => error(id, "method not served by the stub"),
+            }
+        }
+
+        async fn start(stub: Arc<Stub>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let stub = stub.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        loop {
+                            let mut chunk = [0u8; 8192];
+                            let n = match sock.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => n,
+                            };
+                            buf.extend_from_slice(&chunk[..n]);
+                            let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                                continue;
+                            };
+                            let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                            let len: usize = head
+                                .split("content-length:")
+                                .nth(1)
+                                .and_then(|s| s.split("\r\n").next())
+                                .and_then(|s| s.trim().parse().ok())
+                                .unwrap_or(0);
+                            if buf.len() < end + 4 + len {
+                                continue;
+                            }
+                            let body: Value =
+                                serde_json::from_slice(&buf[end + 4..end + 4 + len]).unwrap();
+                            let resp = match &body {
+                                Value::Array(reqs) => {
+                                    Value::Array(reqs.iter().map(|r| handle(r, &stub)).collect())
+                                }
+                                r => handle(r, &stub),
+                            };
+                            let out = serde_json::to_vec(&resp).unwrap();
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                                 Content-Length: {}\r\n\r\n",
+                                out.len()
+                            );
+                            if sock.write_all(hdr.as_bytes()).await.is_err()
+                                || sock.write_all(&out).await.is_err()
+                            {
+                                return;
+                            }
+                            buf.drain(..end + 4 + len);
+                        }
+                    });
+                }
+            });
+            url
+        }
+
+        #[tokio::test]
+        async fn a_nonce_read_behind_the_chain_is_signed_again_at_the_next() {
+            let stub = Arc::new(Stub {
+                mined_hash: std::sync::Mutex::new(None),
+                sends_at_used: AtomicU64::new(0),
+            });
+            let url = start(stub.clone()).await;
+            let fmt = |b: u8| format!("{:#x}", Address::repeat_byte(b));
+            let mut config = zkminer_config::ZkMinerConfig::default();
+            config.chain.rpc_url = url;
+            config.chain.chain_id = CHAIN_ID;
+            config.contracts.hemi_prove = fmt(0xCC);
+            config.contracts.hemi_prove_staking = fmt(0xBB);
+            config.contracts.hemi_prove_registry = fmt(0xDD);
+            config.contracts.hemi_token = fmt(0xAA);
+            let operator = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x22)).unwrap();
+            let client = crate::client::ChainClient::new(&config, operator.clone())
+                .await
+                .unwrap();
+            let uploader_key = derive_uploader(&operator, 7).unwrap();
+            let mut up = Uploader::new(&client, uploader_key, None, MIN_TIP_WEI);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let started = Instant::now();
+            let (ok, tx) = up
+                .send(
+                    B256::repeat_byte(1),
+                    Address::repeat_byte(0xEE),
+                    vec![1, 2, 3],
+                    100_000,
+                    "openSession",
+                    deadline,
+                )
+                .await
+                .unwrap();
+            assert!(ok);
+            assert_eq!(tx.nonce, USED + 1, "signed again at the chain's next nonce");
+            assert!(stub.sends_at_used.load(Ordering::SeqCst) >= 1);
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "retaken promptly, not at the deadline: {:?}",
+                started.elapsed()
+            );
+            // The next upload of this process starts past it, whatever the replica says.
+            let mut next = Uploader::new(&client, derive_uploader(&operator, 7).unwrap(), None, 0);
+            assert_eq!(next.next_nonce().await.unwrap(), USED + 2);
+        }
     }
 }
