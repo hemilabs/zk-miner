@@ -8,11 +8,25 @@ stopped the Low-integrity workers from loading them. So these binaries are built
 `-C target-feature=+crt-static` and must import system DLLs only. This is the same test the
 sandbox makes at run time (`imported_local_dlls`), made on the package before it ships.
 
+The sandbox also disables win32k system calls, and a DLL whose initialisation needs them (user32 and
+the DLLs that import it, such as shell32 and ole32) fails the process at start with
+STATUS_DLL_INIT_FAILED, before any of its code runs. So these binaries must not import one at load
+either: one a library needs on some path is delay-loaded (`/DELAYLOAD`, which puts it in the
+delay-import directory this does not read) and so is loaded only if that path runs. The list is of
+direct imports, the common ones; the sandbox self-test and the execute tests catch the rest.
+
 Usage: check_sandboxed_imports.py <package dir> <exe> [<exe> ...]
 """
 import os
 import struct
 import sys
+
+# System DLLs whose initialisation needs win32k, directly or through what they import.
+NEEDS_WIN32K = {
+    "user32.dll", "gdi32.dll", "gdi32full.dll", "win32u.dll", "shell32.dll", "ole32.dll",
+    "oleaut32.dll", "comctl32.dll", "comdlg32.dll", "imm32.dll", "uxtheme.dll", "dwmapi.dll",
+    "shlwapi.dll", "userenv.dll",
+}
 
 
 def imports(path):
@@ -55,7 +69,7 @@ def main():
     bad = False
     for exe in sys.argv[2:]:
         path = os.path.join(pkg, exe)
-        local = []
+        local, win32k = [], []
         for d in imports(path):
             name = d.lower()
             # API-set names resolve inside the loader, never to a file beside the program.
@@ -66,12 +80,18 @@ def main():
                 name += ".dll"
             if name in beside:
                 local.append(d)
+            if name in NEEDS_WIN32K:
+                win32k.append(d)
         if local:
             print(f"::error title=witness sandbox::{exe} imports {', '.join(local)} from its own "
                   f"directory; build it with RUSTFLAGS='-C target-feature=+crt-static'")
             bad = True
-        else:
-            print(f"{exe}: imports no DLL from the package directory")
+        if win32k:
+            print(f"::error title=witness sandbox::{exe} imports {', '.join(win32k)} at load, which "
+                  f"fails its start with win32k off; delay-load it (/DELAYLOAD)")
+            bad = True
+        if not local and not win32k:
+            print(f"{exe}: imports no DLL from the package directory and none that needs win32k")
     sys.exit(1 if bad else 0)
 
 

@@ -126,16 +126,18 @@ fn main() {
         );
     }
 
-    // Windows, the CPU worker: shell32.dll (only `SHGetKnownFolderPath`, through `dirs`) is loaded on
-    // first use instead of at start. shell32 loads user32, whose initialisation fails with win32k
-    // system calls disabled, which the witness execute's sandbox does (`zkminer-witness-winsandbox`):
-    // imported normally, the worker died at start with STATUS_DLL_INIT_FAILED. The execute mode
-    // never asks for a known folder, so it never loads it; the other modes load it as before.
+    // Windows, the CPU worker: shell32.dll and ole32.dll (only `SHGetKnownFolderPath` and the
+    // `CoTaskMemFree` of its result, through `dirs`) are loaded on first use instead of at start.
+    // Both load user32 or win32u, whose initialisation fails with win32k system calls disabled, which
+    // the witness execute's sandbox does (`zkminer-witness-winsandbox`): imported normally, the
+    // worker died at start with STATUS_DLL_INIT_FAILED. The execute mode never asks for a known
+    // folder, so it never loads them; the other modes load them as before.
     if std::env::var_os("CARGO_FEATURE_CPU").is_some()
         && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
     {
         println!("cargo:rustc-link-arg-bin=zkminer-prove-risc0-cpu=/DELAYLOAD:shell32.dll");
+        println!("cargo:rustc-link-arg-bin=zkminer-prove-risc0-cpu=/DELAYLOAD:ole32.dll");
         println!("cargo:rustc-link-arg-bin=zkminer-prove-risc0-cpu=delayimp.lib");
     }
 

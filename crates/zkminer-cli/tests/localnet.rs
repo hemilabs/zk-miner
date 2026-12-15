@@ -647,6 +647,27 @@ fn link_or_copy(src: &Path, dst: &Path) {
     if std::fs::hard_link(src, dst).is_err() {
         std::fs::copy(src, dst).unwrap();
     }
+    // A hard link, unlike a Unix symlink, does not lead back to the release folder: the SP1 worker
+    // installs the server shipped beside it (`bundled_server`), so its servers and their DLLs go
+    // beside the link too.
+    let is_sp1 = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("zkminer-prove-sp1"));
+    if let (true, Some(from), Some(to)) = (is_sp1, src.parent(), dst.parent()) {
+        for entry in std::fs::read_dir(from).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let n = name.to_string_lossy();
+            let companion = (n.starts_with("sp1-gpu-server") && n.ends_with(".exe"))
+                || ["sp1gnark.dll", "sp1_gpu_sycl.dll", "groth16_gpu_helper.exe"].contains(&&*n);
+            let target = to.join(&name);
+            if companion && entry.path().is_file() && !target.exists() {
+                if std::fs::hard_link(entry.path(), &target).is_err() {
+                    std::fs::copy(entry.path(), &target).unwrap();
+                }
+            }
+        }
+    }
 }
 
 /// Send `signal` to `child`.

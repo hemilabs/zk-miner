@@ -54,7 +54,8 @@ test -f "$dir/zkminer-prove-sp1.exe"
 # By name: the witness part ships zkminer-prove-risc0-cpu.exe, which a wildcard would also match.
 test -f "$dir/zkminer-prove-risc0-$risc0.exe"
 # The sandbox refuses a program that loads a DLL from its own directory (the workers' MSVC runtime
-# is there): each of these must link the C runtime statically.
+# is there): each of these must link the C runtime statically. Its win32k is off, so none may
+# import a DLL that needs win32k at load either.
 python3 scripts/windows/check_sandboxed_imports.py "$dir" zkminer-witness-builder.exe \
   zkminer-witness-broker.exe zkminer-witness-winsandbox-probe.exe zkminer-prove-risc0-cpu.exe
 
