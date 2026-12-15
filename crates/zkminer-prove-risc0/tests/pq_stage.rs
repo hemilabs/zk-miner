@@ -10,6 +10,8 @@
 //!   proves the fibonacci guest with `output: KeccakStark` (no seal, the succinct receipt) and
 //!   `output: Hybrid` (a 256-byte Groth16 seal and the succinct receipt), and refuses `Rewrap`;
 //!   the CPU unit then re-proves the GPU's succinct receipt.
+//! - `a_gpu_worker_grinds_the_proof_of_work`: the GPU worker's kernel alone (`Grind`, no proof), its
+//!   nonces checked against the CPU grinder; `ZKMINER_GRIND_MAX_BITS` caps the widths.
 //!
 //! ```text
 //! cargo build --release -p zkminer-prove-risc0 --features cpu --bin zkminer-prove-risc0-cpu
@@ -19,6 +21,9 @@
 //! CUDA_DEVICE_ORDER=PCI_BUS_ID ZKMINER_GPU_WORKER=target/release/zkminer-prove-risc0-cuda \
 //!   cargo test --release -p zkminer-prove-risc0 --features cpu --test pq_stage -- --ignored \
 //!   --nocapture --test-threads=1 a_gpu_worker
+//! ZKMINER_GPU_WORKER=target/release/zkminer-prove-risc0-rocm ZKMINER_GRIND_MAX_BITS=28 \
+//!   cargo test --release -p zkminer-prove-risc0 --features cpu --test pq_stage -- --ignored \
+//!   --nocapture --test-threads=1 a_gpu_worker_grinds
 //! ```
 //!
 //! Without `ZKMINER_PQ_INNER_RECEIPT` the test reads the risc0 fork's checked-in test receipt (the
@@ -433,4 +438,98 @@ fn a_gpu_worker_returns_the_succinct_receipt() {
         rewrap_and_check(&mut unit, 7, &succincts[1], &mut kernel),
         "the card's nonce was used"
     );
+}
+
+/// A GPU worker's proof-of-work kernel on its own: `Grind` answers checked against the CPU grinder,
+/// with no proof. `ZKMINER_GRIND_MAX_BITS` (default 32) caps the widths, for a card that must stay
+/// on short bursts.
+#[test]
+#[ignore = "needs a GPU worker (ZKMINER_GPU_WORKER) and its card"]
+fn a_gpu_worker_grinds_the_proof_of_work() {
+    let Ok(worker) = std::env::var("ZKMINER_GPU_WORKER") else {
+        eprintln!("no GPU worker (set ZKMINER_GPU_WORKER): skipped");
+        return;
+    };
+    let max_bits: u32 = std::env::var("ZKMINER_GRIND_MAX_BITS")
+        .ok()
+        .and_then(|b| b.parse().ok())
+        .unwrap_or(32);
+    const P: u64 = 2_013_265_921;
+    let home = tempfile::tempdir().unwrap();
+    let mut gpu = Worker::spawn(&worker, home.path());
+    let mut next = 10u64;
+    let mut grind = |state: [u8; 32], bits: u32, start: u64, max_nonces: u64| {
+        next += 1;
+        gpu.answer(&WorkerCommand::Grind {
+            request_id: next,
+            state,
+            bits,
+            start,
+            max_nonces,
+        })
+    };
+    // Random states, starts across the nonce space (one near the end of a high word, one in the
+    // last high word, which wraps to 0), every width up to the cap: the CPU grinder's nonce, the
+    // smallest valid one at or after the start.
+    let mut checked = 0;
+    for bits in (12..=max_bits).step_by(4) {
+        for (k, start) in [
+            (bits as u64 * 7919) << 32 | 12_345,
+            (3 << 32) | (P - 5_000),
+            ((P - 1) << 32) | (P - 200),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let state: [u8; 32] =
+                risc0_zkp::core::hash::keccak::keccak256(&[bits as u8, k as u8, 0xa5]).into();
+            match grind(state, bits, start, 1 << 36) {
+                WorkerResponse::GrindResult {
+                    nonce,
+                    attempts,
+                    secs,
+                    ..
+                } => {
+                    let n = nonce.expect("a nonce within 2^36");
+                    eprintln!(
+                        "GRIND {bits} bits from {start:#x}: {n:#x} after {attempts} nonces in \
+                         {secs:.3}s ({:.2} GH/s)",
+                        attempts as f64 / secs.max(1e-9) / 1e9
+                    );
+                    assert!(risc0_zkp::core::hash::keccak::pow_valid(&state, bits, n));
+                    // The CPU grinder takes ~45 s at 32 bits on 16 cores: compare up to 28.
+                    if bits <= 28 {
+                        let want = risc0_zkp::prove::pow::grind_cpu(&state, bits, start);
+                        assert_eq!(n, want, "{bits} bits from {start:#x}");
+                        checked += 1;
+                    }
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    assert!(checked >= 3, "too few widths compared with the CPU grinder");
+    // A budget too small at 40 bits: nothing, after exactly that many nonces.
+    match grind([7; 32], 40, 0, 1 << 20) {
+        WorkerResponse::GrindResult {
+            nonce, attempts, ..
+        } => {
+            assert_eq!(nonce, None);
+            assert_eq!(attempts, 1 << 20);
+        }
+        other => panic!("{other:?}"),
+    }
+    // Widths outside 1..=48 are refused, and the worker serves on.
+    for bits in [0, 49] {
+        match grind([7; 32], bits, 0, 1 << 20) {
+            WorkerResponse::Error { .. } => {}
+            other => panic!("{bits} bits: {other:?}"),
+        }
+    }
+    match grind([9; 32], 8, 0, 1 << 20) {
+        WorkerResponse::GrindResult { nonce, .. } => assert!(nonce.is_some()),
+        other => panic!("{other:?}"),
+    }
+    let log = gpu.log();
+    assert!(log.contains("self-test passed"), "{log}");
 }

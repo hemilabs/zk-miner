@@ -10760,6 +10760,7 @@ dependencies = [
  "rayon",
  "reqwest",
  "risc0-build",
+ "risc0-build-kernel",
  "risc0-circuit-keccak",
  "risc0-circuit-recursion",
  "risc0-circuit-rv32im",

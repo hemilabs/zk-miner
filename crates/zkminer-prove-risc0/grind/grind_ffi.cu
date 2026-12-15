@@ -1,10 +1,12 @@
-// The Keccak STARK stage's query proof-of-work kernel in the CUDA risc0 worker (risc0-full plan §3.4,
-// App. B.5; its kernel in `grind_core.cuh`): one C entry point the worker
-// calls on its command thread for a `Grind` command.
+// The Keccak STARK stage's query proof-of-work kernel in the CUDA and ROCm risc0 workers (risc0-full
+// plan §3.4, App. B.5; its kernel in `grind_core.cuh`): one C entry
+// point the worker calls on its command thread for a `Grind` command. hipcc builds this same file
+// for the ROCm worker, with `hip/` first on its include path: `hip/cuda_runtime.h` maps each CUDA
+// runtime call the grinder makes to HIP's.
 //
-// - It runs on the process's primary CUDA context (the one risc0 retains), on a non-blocking stream
-//   at the device's greatest priority, in launches of 2^25 nonces (≈10 ms on an RTX 5080) two deep,
-//   and sets no device flag or limit (the proof's context is shared).
+// - It runs on the process's primary context (the one risc0 retains), on a non-blocking stream at
+//   the device's greatest priority, in launches of 2^25 nonces (≈10 ms on an RTX 5080, ≈25 ms on
+//   an RX 9070 XT) two deep, and sets no device flag or limit (the proof's context is shared).
 // - A search returns the smallest valid nonce at or after its start (in nonce order, both words
 //   below P, wrapping from the last high word to 0), the CPU grinder's answer, or none after
 //   `max_nonces`.

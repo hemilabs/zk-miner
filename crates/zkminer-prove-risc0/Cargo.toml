@@ -143,5 +143,7 @@ zkminer-witness-sandbox = { workspace = true }
 
 [build-dependencies]
 risc0-build = "3.0"
-# The CUDA worker's Keccak proof-of-work kernel (`build.rs`, feature `cuda`).
+# The GPU workers' Keccak proof-of-work kernel (`build.rs`: CUDA and ROCm through cc, Intel through
+# risc0-build-kernel's SYCL library helpers, which also find hipcc and icpx as risc0's kernels do).
 cc = "1"
+risc0-build-kernel = "2.1"

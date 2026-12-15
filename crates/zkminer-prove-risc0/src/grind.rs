@@ -1,8 +1,9 @@
 //! The Keccak STARK stage's query proof of work on a card (risc0-full plan §3.4, App. B.5; protocol
-//! 20 `Grind`), simplified: the CUDA worker searches with the kernel (`cuda/grind_ffi.cu`)
-//! when the host hands it a `Grind`, which the host does only while the card is idle (the plan's
-//! kernel beside a running proof, on a grind pipe of its own, is not built). Other builds have no
-//! kernel and refuse.
+//! 20 `Grind`), simplified: the CUDA, ROCm and Intel workers search with the kernels
+//! (`grind/`: `grind_ffi.cu` for CUDA and, through hipcc, ROCm; `grind_sycl.cpp` for Intel) when the
+//! host hands them a `Grind`, which the host does only while the card is idle (the plan's kernel
+//! beside a running proof, on a grind pipe of its own, is not built). Other builds (the CPU and
+//! Metal workers, and any build outside Linux, `build.rs`) have no kernel and refuse.
 //!
 //! Before its first search the kernel is checked against the CPU grinder on known answers at 12 and
 //! 16 bits (from starts that cross a high word and that wrap past the last one), and every nonce it
@@ -11,7 +12,8 @@
 use anyhow::{bail, Result};
 
 /// The most nonces one `Grind` searches before giving up: 2^36, ≈20 s on an RTX 5080 at its idle
-/// 3.4 GH/s; a 32-bit search misses within it with probability e^-16.
+/// 3.4 GH/s and ≈50 s on an RX 9070 XT or an Arc A770 (1.3-1.4 GH/s), inside the host's 90-s
+/// watchdog; a 32-bit search misses within it with probability e^-16.
 pub const MAX_NONCES: u64 = 1 << 36;
 
 /// What a search found.
@@ -23,10 +25,10 @@ pub struct Grinded {
 
 /// Whether this build has the kernel.
 pub fn available() -> bool {
-    cfg!(feature = "cuda")
+    cfg!(grind_kernel)
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(grind_kernel)]
 extern "C" {
     fn zkminer_grind(
         state: *const u8,
@@ -41,7 +43,7 @@ extern "C" {
     ) -> i32;
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(grind_kernel)]
 fn kernel_search(state: &[u8; 32], bits: u32, start: u64, max_nonces: u64) -> Result<Grinded> {
     let (mut nonce, mut attempts, mut secs) = (0u64, 0u64, 0f64);
     let mut err = vec![0u8; 512];
@@ -79,10 +81,13 @@ fn kernel_search(state: &[u8; 32], bits: u32, start: u64, max_nonces: u64) -> Re
     }
 }
 
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(grind_kernel))]
 fn kernel_search(_state: &[u8; 32], _bits: u32, _start: u64, _max_nonces: u64) -> Result<Grinded> {
-    bail!("this worker has no proof-of-work kernel (only the CUDA worker does)")
+    bail!(NO_KERNEL)
 }
+
+const NO_KERNEL: &str =
+    "this worker has no proof-of-work kernel (only the CUDA, ROCm and Intel workers on Linux do)";
 
 /// The kernel's known-answer check against the CPU grinder, once per process.
 fn self_test() -> Result<()> {
@@ -120,7 +125,7 @@ fn self_test() -> Result<()> {
 /// A nonce is returned only after it is checked here.
 pub fn grind(state: &[u8; 32], bits: u32, start: u64, max_nonces: u64) -> Result<Grinded> {
     if !available() {
-        bail!("this worker has no proof-of-work kernel (only the CUDA worker does)");
+        bail!(NO_KERNEL);
     }
     if !(1..=48).contains(&bits) {
         bail!("{bits} bits of proof of work is out of range");
