@@ -44,7 +44,7 @@
 //!   real GPU proofs. Runs only with `ZKMINER_LOCALNET_MINE=1`.
 //! - `mines_keccak_stark_jobs`: the RISC Zero Keccak STARK ending end to end, on a fork late enough
 //!   to hold the Facts registry and the two Keccak STARK adapters ([`PQ_FORK_BLOCK`]), which it
-//!   registers as the Registry's owner: a FULL (unbound: the 1-query chunk withheld) and a
+//!   points both ids at as the Registry's owner: a FULL (unbound: the 1-query chunk withheld) and a
 //!   NONE-for-us (bound) job on each of `risczero.keccak-stark.v1` (the fibonacci guest) and
 //!   `risczero.groth16+keccak-stark.v1` (the minimal-proof guest), proven by the real CUDA worker and
 //!   re-proven by the CPU unit (`zkminer-prove-risc0-cpu`, `ZKMINER_LOCALNET_PQ_UNIT`), each session
@@ -153,24 +153,25 @@ use zkminer_contracts::bindings::{
 /// someone registers this test's programs on 743111 (their ids are content-derived): setup clears
 /// such a registration first (see [`register_program`]).
 const FORK_BLOCK: u64 = 7_234_420;
-/// The 743111 block the Keccak STARK test forks at: after the Facts registry (block 7,418,482, with
-/// its first facts by 7,418,504) and both Keccak STARK adapters (deployed by 7,419,420, registered as
-/// Active in blocks 7,419,543 and 7,419,553). At an earlier block with the adapters deployed (as
-/// 7,419,432) the test registers them itself, as the Registry's owner.
-const PQ_FORK_BLOCK: u64 = 7_419_560;
+/// The 743111 block the Keccak STARK test forks at: after the production Facts registry and both
+/// Keccak STARK adapters over it (deployed in blocks 7,438,819 to 7,438,827, the registry's first
+/// fact in 7,438,847). At this block both ids still route to the prototype's adapters, so the test
+/// moves them to these as the Registry's owner ([`register_keccak_stark_adapters`]); once the owner's
+/// swap has executed on 743111, a fork after it needs no move.
+const PQ_FORK_BLOCK: u64 = 7_438_860;
 /// The Keccak STARK adapters on 743111 (CREATE2): `(proofSystemId, adapter)`.
 const PQ_ADAPTERS: [(&str, Address); 2] = [
     (
         "risczero.keccak-stark.v1",
-        alloy::primitives::address!("DB7e1B7B49f783c2cF24B9e38839258A0ad29303"),
+        alloy::primitives::address!("56C45a6dADed96a41f9A962318A65195d1741902"),
     ),
     (
         "risczero.groth16+keccak-stark.v1",
-        alloy::primitives::address!("6AB36E3a563745922Ed01a85D982b2370B851930"),
+        alloy::primitives::address!("53539211E535Cb208c46d3362E1171c580a3d6e9"),
     ),
 ];
 /// The Facts registry the adapters read (`deployment::HEMI_TESTNET_743111.risc0_stark_facts`).
-const PQ_FACTS: Address = alloy::primitives::address!("5bfBF91F510701ac6152673CdCC98328F6f6c430");
+const PQ_FACTS: Address = alloy::primitives::address!("a1e613d89137678156e81F984d957491E6d35F7F");
 
 /// A fork block a test asks for in place of [`FORK_BLOCK`] (`ZKMINER_LOCALNET_FORK_BLOCK` still
 /// wins): the Keccak STARK test's [`PQ_FORK_BLOCK`].
@@ -1063,13 +1064,15 @@ impl World {
             Clock::Wall => 0,
             Clock::Lagging(secs) => secs,
         };
+        // The adapters first: moving an id to another adapter waits out the Registry's switch delay
+        // on the fork's clock, which must not pass the wall clock set next.
+        if keccak_stark {
+            register_keccak_stark_adapters(&provider, unix_now() - lag).await;
+        }
         let _: serde_json::Value = provider
             .raw_request("evm_setTime".into(), (unix_now() - lag,))
             .await
             .expect("evm_setTime");
-        if keccak_stark {
-            register_keccak_stark_adapters(&provider).await;
-        }
         let from_block = provider.get_block_number().await.unwrap() + 1;
 
         let (elf_url, elf_hits) = serve_file(program.elf.clone());
@@ -1577,20 +1580,37 @@ impl World {
     }
 }
 
-/// Register the two Keccak STARK adapters on the fork as the Registry's owner (anvil impersonates
-/// it), with the parameters 743111's owner will use: fee 0, minStake 100 HEMI, collateral ratio
-/// 15000, no cycle attestation. Each must already be deployed at the fork block.
-async fn register_keccak_stark_adapters(provider: &DynProvider) {
+/// Point both Keccak STARK ids at [`PQ_ADAPTERS`] on the fork as the Registry's owner (anvil
+/// impersonates it). An unregistered id is registered with the parameters 743111's owner uses: fee 0,
+/// minStake 100 HEMI, collateral ratio 15000, no cycle attestation. An id Active on another adapter
+/// takes the owner's swap path (`disableAdapter`, `reactivateAdapter(id, adapter)`, then
+/// `executePendingReactivation` once the switch delay has passed), with the delay lowered to the
+/// Registry's minimum (one hour) for the swap and restored after it; the fork's clock moves forward by
+/// that hour, which must leave it at or before `clock_limit` (the time the test then sets). Each
+/// adapter must already be deployed at the fork block.
+async fn register_keccak_stark_adapters(provider: &DynProvider, clock_limit: u64) {
     alloy::sol! {
         #[sol(rpc)]
         interface IRegistryAdmin {
             function registerAdapter(bytes32 proofSystemId, address adapter, uint16 feeRateBps, uint128 minStake, uint96 defaultCollateralRatio, uint8 cycleAttestationMode) external;
+            function disableAdapter(bytes32 proofSystemId) external;
+            function reactivateAdapter(bytes32 proofSystemId, address newAdapter) external;
+            function executePendingReactivation(bytes32 proofSystemId) external;
+            function setVerifierSwitchDelay(uint32 newDelay) external;
+            function verifierSwitchDelay() external view returns (uint32);
         }
     }
+    const MIN_SWITCH_DELAY: u32 = 3600;
+    // An explicit limit: these calls update the router's union clock, whose cost depends on the
+    // block's timestamp, so an estimate against the pending block (1-s interval mining, after
+    // evm_setTime) can fall short of what the mined block needs.
+    const SWAP_GAS: u64 = 500_000;
     let owner = funded_owner(provider, DEPLOYMENT.registry).await;
     let registry =
         zkminer_contracts::bindings::IHemiProveRegistry::new(DEPLOYMENT.registry, provider);
     let admin = IRegistryAdmin::new(DEPLOYMENT.registry, provider);
+    let mut swapped = Vec::new();
+    let mut old_delay = None;
     for (label, adapter) in PQ_ADAPTERS {
         assert!(
             !provider.get_code_at(adapter).await.unwrap().is_empty(),
@@ -1605,7 +1625,77 @@ async fn register_keccak_stark_adapters(provider: &DynProvider) {
                     .from(owner),
                 format!("registerAdapter({label})")
             );
+        } else if entry.adapter != adapter {
+            assert_eq!(
+                entry.status, 1,
+                "{label} is on {}, not Active",
+                entry.adapter
+            );
+            if old_delay.is_none() {
+                let d = admin
+                    .verifierSwitchDelay()
+                    .call()
+                    .await
+                    .expect("verifierSwitchDelay");
+                if d != MIN_SWITCH_DELAY {
+                    mined!(
+                        admin
+                            .setVerifierSwitchDelay(MIN_SWITCH_DELAY)
+                            .from(owner)
+                            .gas(SWAP_GAS),
+                        "setVerifierSwitchDelay(1 h)"
+                    );
+                }
+                old_delay = Some(d);
+            }
+            mined!(
+                admin.disableAdapter(id).from(owner).gas(SWAP_GAS),
+                format!("disableAdapter({label})")
+            );
+            mined!(
+                admin
+                    .reactivateAdapter(id, adapter)
+                    .from(owner)
+                    .gas(SWAP_GAS),
+                format!("reactivateAdapter({label}, {adapter})")
+            );
+            swapped.push((label, id));
         }
+    }
+    if let Some(d) = old_delay {
+        let head = provider
+            .get_block_by_number(alloy::eips::BlockNumberOrTag::Latest)
+            .await
+            .expect("latest block")
+            .expect("a latest block");
+        let ready = head.header.timestamp + u64::from(MIN_SWITCH_DELAY) + 1;
+        assert!(
+            ready <= clock_limit,
+            "the fork block is less than an hour before the wall clock: the Registry's switch delay \
+             cannot pass on the fork (fork at an older block, or after the owner's swap on 743111)"
+        );
+        let _: serde_json::Value = provider
+            .raw_request("evm_setTime".into(), (ready,))
+            .await
+            .expect("evm_setTime");
+        for (label, id) in swapped {
+            mined!(
+                admin
+                    .executePendingReactivation(id)
+                    .from(owner)
+                    .gas(SWAP_GAS),
+                format!("executePendingReactivation({label})")
+            );
+        }
+        if d != MIN_SWITCH_DELAY {
+            mined!(
+                admin.setVerifierSwitchDelay(d).from(owner).gas(SWAP_GAS),
+                format!("setVerifierSwitchDelay({d} s)")
+            );
+        }
+    }
+    for (label, adapter) in PQ_ADAPTERS {
+        let id = keccak256(label);
         let entry = registry.getAdapter(id).call().await.expect("getAdapter");
         assert_eq!(
             (entry.adapter, entry.status),

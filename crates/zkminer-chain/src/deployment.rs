@@ -274,25 +274,25 @@ pub const HEMI_TESTNET_743111: KnownDeployment = KnownDeployment {
     // The deployment record's `fromBlock`; the router was created in block 7226099.
     scan_from_block: 7_226_094,
     token_codehash: b256!("536084d8a9d1773c86d8dd25aef9e619741e48e072dbbfdc30cad81bc2521aba"),
-    // Deployed 2026-12-13 at block 7,418,482 by CREATE2 (the prototype verifier; not
-    // wired into HemiProve until the Keccak STARK adapters are registered).
+    // The production verifier (hemiprove-contracts `src/verifiers/risc0-stark`), deployed by
+    // `scripts/risc0-stark-deploy.py` in blocks 7,438,819 to 7,438,827: its Facts registry, and
+    // RiscZeroKeccakStarkAdapter at 0x56C4…1902 (3,269 B) and RiscZeroGroth16KeccakStarkAdapter at
+    // 0x5353…d6e9 (3,407 B), each over this Facts (the hybrid also over the v3.1 Groth16 verifier
+    // 0x9b85…F852). The ids route to these adapters once the Registry owner's swap executes; until
+    // then they route to the prototype's (Facts 0x5bfB…c430), which these pins refuse.
     risc0_stark_facts: Some((
-        address!("5bfBF91F510701ac6152673CdCC98328F6f6c430"),
+        address!("a1e613d89137678156e81F984d957491E6d35F7F"),
         RISC0_STARK_FACTS_743111_CODEHASH,
     )),
-    // hemiprove-contracts branch max/keccak-stark-adapters, deployed by CREATE2
-    // before block 7,419,420: RiscZeroKeccakStarkAdapter at 0xDB7e…9303 (3,269 B) and
-    // RiscZeroGroth16KeccakStarkAdapter at 0x6AB3…1930 (3,407 B), each over the Facts above (the
-    // hybrid also over the v3.1 Groth16 verifier 0x9b85…F852).
     risc0_stark_adapters: Some((
-        b256!("cd07aa8b957522f49391c9a4eecf74f841042bd3a975ce68d36426e35d2586e7"),
-        b256!("d5cee0bf14d552da8bd3e7668d7f97b1b6c80f192abc877b6375aa34657df32c"),
+        b256!("1effe44125f9df1b60fe6210d9601505e90010ac77dae0e075f09931114a812c"),
+        b256!("ab300432afcb03a7d3cb0e90d99085adac36c4666edb70e3d510b4c89a00456d"),
     )),
 };
 
-/// Raw runtime keccak of 743111's Facts registry (`RiscZeroStarkFacts` at 0x5bfB…c430).
+/// Raw runtime keccak of 743111's Facts registry (`RiscZeroStarkFacts` at 0xa1e6…7F7F, 6,703 B).
 pub const RISC0_STARK_FACTS_743111_CODEHASH: B256 =
-    b256!("f7af8daa90267f612f2c813e3eb0c83c9eb4cc971f21b330371309b3b72d523a");
+    b256!("740d11396dc3a5eeebc3acf116d37a3c7f957add87fadc4439080f272a2ccbee");
 
 /// Contracts of abandoned 743111 stacks: `(what, address)`. A config naming any of them is refused
 /// with [`abandoned_stack_refusal`], even under `ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT=1` (they are dead,

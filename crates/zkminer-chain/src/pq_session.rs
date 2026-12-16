@@ -72,8 +72,10 @@ alloy::sol! {
         error HelperCodeHash();
         error BlobDeployFailed();
         error CodeTableRoot();
+        error HelperCallFailed();
+        error PieceMissing();
         function TABLE_DIR() external view returns (address);
-        function session(bytes32 sessionId) external view returns (address blob, uint256 doneMask);
+        function session(bytes32 sessionId) external view returns (address blob, uint256 doneMask, bytes32 claimDigest);
         function verifiedAt(bytes32 claimDigest) external view returns (uint256);
         function openSession(bytes calldata fp) external;
         function verifyQueries(bytes32 sessionId, uint64 queryMask, bytes calldata data) external;
