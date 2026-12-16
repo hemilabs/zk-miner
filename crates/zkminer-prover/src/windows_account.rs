@@ -344,7 +344,7 @@ pub fn strip_this_process() -> io::Result<Vec<String>> {
     result
 }
 
-/// For `zkminer run`, once logging is up: what [`strip_this_process`] removed, or, when it failed
+/// For `zkminer run` and `zkminer simulate`, once logging is up: what [`strip_this_process`] removed, or, when it failed
 /// and the miner started anyway ([`crate::windows_sandbox::ALLOW_PRIVILEGED_ACCOUNT_ENV`]), a page.
 pub fn log_startup_strip() {
     match STARTUP_STRIP.get() {
