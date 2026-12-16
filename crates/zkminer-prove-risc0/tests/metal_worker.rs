@@ -93,6 +93,7 @@ fn the_metal_worker_warms_up_and_proves_over_ipc() {
         program_id: None,
         witness: None,
         measured: None,
+        output: Default::default(),
     }) {
         WorkerResponse::ProofResult { seal, cycles, .. } => {
             eprintln!(
@@ -164,6 +165,7 @@ fn a_first_prove_without_warmup_proves() {
             program_id: None,
             witness: None,
             measured: None,
+            output: Default::default(),
         },
     )
     .unwrap();
@@ -339,6 +341,7 @@ fn a_tight_worker_wraps_after_keccak_and_releases_the_key_between_jobs() {
             program_id: None,
             witness: None,
             measured: None,
+            output: Default::default(),
         }) {
             WorkerResponse::ProofResult { seal, cycles, .. } => {
                 eprintln!(
@@ -523,6 +526,7 @@ fn m9_proofs_in_one_worker() {
             program_id: None,
             witness: None,
             measured: None,
+            output: Default::default(),
         }) {
             WorkerResponse::ProofResult { seal, cycles, .. } => {
                 assert!(!seal.is_empty());
