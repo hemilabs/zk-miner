@@ -67,15 +67,16 @@ after three soundness review rounds:
 Seals, receipts, control roots and the GPU paths are unchanged. The fork's `zkminer gates` workflow
 runs the seal tests zk-miner keeps `#[ignore]`d.
 
-Then to `efd3687dc` (hemilabs/risc0 branch `zkminer/release-3.2`): `release-3.1` @ `1cc9771a8` with
+Then to `d0afbd836` (hemilabs/risc0 `release-3.2`, merged as PR #49): `release-3.1` @ `1cc9771a8` with
 upstream v3.2.0 merged in, the fix of GHSA-2hwm-f3w3-mqh4. risc0-zkvm 3.2.0, the circuit crates 4.2.0,
 risc0-groth16 3.0.7 (rzup component 0.3.0, the 2026-12-01.1 setup; prover image `v2026-12-01.1`). It
 changed the recursion control root (`361e9e5b…`), the Groth16 verifier parameters (selector
 `0x2f34b762`) and the Keccak identity stage's control ID (`493156dd…`) and root (`62aaba10…`): no
 risc0 3.1 receipt verifies under 3.2, and the reverse. On top of the merge: the rv32im and recursion
 kernels regenerated for the 3.2 circuits (GPU golden seals equal to the CPU's on CUDA, HIP and Intel),
-the Keccak identity constants and `risc0-evm-model` for 3.2, and the rv32im CPU witness filled as on
-the GPU in GPU builds. zk-miner's protocol moved to 21 (a 3.1 worker is refused at the handshake),
+the Keccak identity constants and `risc0-evm-model` for 3.2, the rv32im CPU witness filled as on
+the GPU in GPU builds, the Intel multipass split re-derived and the Keccak identity stage's test
+fixtures re-recorded (hemilabs/risc0 PR #49). zk-miner's protocol moved to 21 (a 3.1 worker is refused at the handshake),
 and its risc0 3.2 verifier pins wait on deployments (placeholders in
 `crates/zkminer-chain/src/deployment.rs` that refuse those proof systems until filled).
 
@@ -97,7 +98,7 @@ must carry an equivalent fix, and then the variable names its sha.
 
 | what | source | pin |
 |---|---|---|
-| 17 risc0 crates (`risc0-zkvm`, `-zkp`, `-sys`, `-build`, `-build-kernel`, `-groth16`, `-groth16-sys`, `-circuit-{rv32im,recursion,keccak}` and their `-sys`, `-core`, `-binfmt`, `-zkos-v1compat`, `-zkvm-platform`) | `https://github.com/hemilabs/risc0`, branch **`zkminer/release-3.2`** @ `efd3687dc` (`release-3.1` @ `1cc9771a8` with upstream v3.2.0 merged in; `1cc9771a8` is #48, the merge of `zkminer/metal-m2-fix` @ `78ffcbe8a`: #47, `zkminer/keccak-identity` @ `3ee0983e2`, merged into `5ac79f1c9`; `5ac79f1c9` is on `zkminer/intel-groth16-unroll` @ `8e5ba7c97`, with `zkminer/sycl-exception-safety` @ `59f957601` merged in; that with #44 merged in, then #46; on `zkminer/metal-3.1-v2-titanv` @ `bffe8d996`, on `zkminer/metal-3.1-v2` @ `81ee699e3`) | `rev = "efd3687dc0…"` (`Cargo.toml` `[patch.crates-io]`; `risc0-evm-model` at the same rev in `crates/zkminer-cli/Cargo.toml`) |
+| 17 risc0 crates (`risc0-zkvm`, `-zkp`, `-sys`, `-build`, `-build-kernel`, `-groth16`, `-groth16-sys`, `-circuit-{rv32im,recursion,keccak}` and their `-sys`, `-core`, `-binfmt`, `-zkos-v1compat`, `-zkvm-platform`) | `https://github.com/hemilabs/risc0`, branch **`release-3.2`** @ `d0afbd836` (PR #49, merged as `4f77a8fba`, the same tree; `release-3.1` @ `1cc9771a8` with upstream v3.2.0 merged in; `1cc9771a8` is #48, the merge of `zkminer/metal-m2-fix` @ `78ffcbe8a`: #47, `zkminer/keccak-identity` @ `3ee0983e2`, merged into `5ac79f1c9`; `5ac79f1c9` is on `zkminer/intel-groth16-unroll` @ `8e5ba7c97`, with `zkminer/sycl-exception-safety` @ `59f957601` merged in; that with #44 merged in, then #46; on `zkminer/metal-3.1-v2-titanv` @ `bffe8d996`, on `zkminer/metal-3.1-v2` @ `81ee699e3`) | `rev = "d0afbd8360…"` (`Cargo.toml` `[patch.crates-io]`; `risc0-evm-model` at the same rev in `crates/zkminer-cli/Cargo.toml`) |
 | `rzup` (risc0-build's toolchain lookup) | same rev, through risc0-build | (follows the rev) |
 | `risc0-circuit-recursion-zkrs`, `risc0-circuit-recursion-control-zkrs` | crates.io | `=4.2.0` (`Cargo.toml` `[patch."https://github.com/hemilabs/risc0"]`); `Cargo.lock` checksums `25e6efbd…8795a` and `87c9d69a…157bf`; tarballs `5c3763e1…` and `a92366bb…`, the fork's LFS oids |
 | sppark | `hemilabs/risc0-sppark` | rev `5f68eb3e…` (unchanged) |
