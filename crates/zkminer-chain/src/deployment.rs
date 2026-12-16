@@ -19,9 +19,10 @@
 //! risc0 3.0 and 3.1 seals (0x73c457ba, 0xe71e6620) are refused by selector ([`risc0_verifier_pin`]), a
 //! config naming an abandoned 743111 stack is refused ([`abandoned_stack_refusal`]), and before the first
 //! RISC Zero claim `Registry.verifyProof` must accept a known-good risc0 3.2 receipt
-//! ([`risc0_preflight`]). The risc0 3.2 verifier pins that wait on deployments are placeholders
-//! ([`pins::RISC0_V3_2_GROTH16_VERIFIER`], [`Risc0StarkPins::Pending`]) that refuse those proof
-//! systems.
+//! ([`risc0_preflight`]). The risc0 3.2 verifiers were deployed on 743111 on 2026-12-16
+//! ([`pins::RISC0_V3_2_GROTH16_VERIFIER`], [`Risc0StarkPins::Pinned`]); the Registry owner moves
+//! `risczero.groth16.v1` and the `.r2` Keccak STARK ids to them by the swap path, so until those
+//! switches execute the routed adapters fail these pins and the ids are refused.
 
 use alloy::primitives::{address, b256, keccak256, Address, B256};
 use alloy::providers::Provider;
@@ -97,13 +98,15 @@ pub mod pins {
     /// proves verifies under the v3.1 verifier (26e455ef…, SELECTOR 0xe71e6620), and no risc0 3.1
     /// receipt verifies under this one.
     ///
-    /// PLACEHOLDER: `None` until the v3.2 verifier is deployed and routed by `risczero.groth16.v1`.
-    /// While it is `None`, [`super::risc0_verifier_pin`] refuses this build's selector, so neither
-    /// `risczero.groth16.v1` nor the hybrid Keccak STARK id is ever claimed (unless the operator
-    /// skips every code pin, when the on-chain `SELECTOR()` must still be 0x2f34b762), and the test
-    /// `no_risc0_3_2_pin_is_a_placeholder` fails. Fill it with the deployed runtime's keccak
-    /// (hemiprove-contracts `VerifierPins.sol`).
-    pub const RISC0_V3_2_GROTH16_VERIFIER: Option<B256> = None;
+    /// Deployed on 743111 on 2026-12-16 at `0xF8ea0FCdB28FEF180C0fD74aCaE7f7f7F8FB4CbE` (block
+    /// 7,445,349; hemiprove-contracts `VerifierPins.RISC_ZERO_V3_2_GROTH16_RUNTIME`), under the
+    /// adapter `0x0dC3EF90121A86DDeC2f0fFccBA8294A8b979B11`. `risczero.groth16.v1` routes to them
+    /// once the Registry owner's swap executes; until then it routes to the v3.1 verifier, which
+    /// fails this pin, so the id is refused. `None` would refuse this build's selector everywhere
+    /// (the test `no_risc0_3_2_pin_is_a_placeholder` keeps it filled).
+    pub const RISC0_V3_2_GROTH16_VERIFIER: Option<B256> = Some(b256!(
+        "6521d8cf0c614e2e79cc2b7c9383a9dff8c88aa5be32c06d037f35acf969e5b4"
+    ));
     /// Its `SELECTOR()`: the first 4 bytes of the risc0 3.2 Groth16ReceiptVerifierParameters digest
     /// (2f34b762b3b9…, the 2026-12-01.1 setup), the prefix of every risc0-zkvm 3.2 seal.
     pub const RISC0_V3_2_SELECTOR: [u8; 4] = [0x2f, 0x34, 0xb7, 0x62];
@@ -349,21 +352,23 @@ pub const HEMI_TESTNET_743111: KnownDeployment = KnownDeployment {
     // The deployment record's `fromBlock`; the router was created in block 7226099.
     scan_from_block: 7_226_094,
     token_codehash: b256!("536084d8a9d1773c86d8dd25aef9e619741e48e072dbbfdc30cad81bc2521aba"),
-    // PLACEHOLDER. The Keccak STARK verifier deployed in blocks 7,438,819 to 7,438,827 (Facts
-    // 0xa1e6…7F7F, RiscZeroKeccakStarkAdapter 0x56C4…1902, RiscZeroGroth16KeccakStarkAdapter
-    // 0x5353…d6e9, the hybrid over the v3.1 Groth16 verifier 0x9b85…F852) pins risc0 3.1's Keccak
-    // identity control ID (d65f139e…) and inner control root (e6feef13…), so it rejects every seal
-    // this risc0 3.2 build makes. A Facts registry and two adapters built for risc0 3.2's constants
-    // (`pins::RISC0_KECCAK_IDENTITY_CONTROL_ID`, `pins::RISC0_V3_2_CONTROL_ROOT`, adapter SELECTOR
-    // `pins::RISC0_KECCAK_STARK_SELECTOR`), the hybrid over the v3.2 Groth16 verifier, must be
-    // deployed and routed first; then this becomes `Risc0StarkPins::Pinned` with their address and
-    // runtime keccaks.
-    risc0_stark: Risc0StarkPins::Pending(
-        "the Keccak STARK verifier of risc0 3.2 (GHSA-2hwm-f3w3-mqh4: a new Keccak identity control \
-         ID and control root) is not deployed on 743111 yet; the deployed Facts registry and \
-         adapters verify risc0 3.1 seals only, so this zkminer refuses every Keccak STARK claim until \
-         a release pins the new deployment",
-    ),
+    // The risc0 3.2 Keccak STARK verifier, deployed on 2026-12-16 in blocks 7,445,360 to 7,445,414
+    // (hemiprove-contracts `scripts/risc0-stark-deploy.py`, canonical salt): Facts 0x2029…4286
+    // (`pins::RISC0_KECCAK_IDENTITY_CONTROL_ID`, `pins::RISC0_V3_2_CONTROL_ROOT`), the single-leg
+    // adapter 0x02f5…3C43 (SELECTOR `pins::RISC0_KECCAK_STARK_SELECTOR`) and the hybrid 0x0c8e…ae9C
+    // over the v3.2 Groth16 verifier 0xF8ea…4CbE. The `.r2` ids move to them from the risc0 3.1
+    // build (Facts 0xa1e6…7F7F, adapters 0x56C4…1902 and 0x5353…d6e9) by the Registry owner's swap
+    // path; until it executes, the routed adapters fail these pins and both ids are refused.
+    risc0_stark: Risc0StarkPins::Pinned {
+        facts: (
+            address!("2029A26B28727079740F7B1C118d8b8C39794286"),
+            b256!("266c37761f5c45869e272beb844450c16071a4f0b5c70414c83c38bca60200b4"),
+        ),
+        adapters: (
+            b256!("f46f7dc5bb83b64fdb92b57748e371177bf4cde64d30d5fef03da5be9100ecf1"),
+            b256!("96a74a06112e131ecbe5c2fb8e19b280d6aa8827d99958263d148151fe30f716"),
+        ),
+    },
 };
 
 /// Contracts of abandoned 743111 stacks: `(what, address)`. A config naming any of them is refused

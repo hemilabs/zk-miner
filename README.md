@@ -1828,8 +1828,9 @@ On a Mac, build the Metal worker (`--features metal --bin zkminer-prove-risc0-me
   ignore. It checks every job's verdict, that exactly the claimable jobs would be claimed, that
   every measured cycle count is a power of two, and that nothing was sent.
 - **`fulfils_with_a_replayed_receipt`** (CPU only) mines for real on a risc0 3.2 Groth16 receipt
-  of the fibonacci guest, which a v3.2.0 verifier accepts (until one is deployed on 743111, a
-  stand-in on the fork: `ZKMINER_LOCALNET_RISC0_VERIFIER_CODE`): the mock worker replays the
+  of the fibonacci guest, which the v3.2.0 verifier deployed on 743111 accepts (the test makes
+  the Registry owner's swap of `risczero.groth16.v1` to it on the fork when the fork block predates
+  it): the mock worker replays the
   receipt instead of proving. It requires exactly the claimable jobs to be claimed and then fulfilled in a
   later transaction, the exclusive and over-collateralised jobs never even dispatched, nothing
   released, and no collateral left locked.
