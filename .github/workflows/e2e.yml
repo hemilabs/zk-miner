@@ -45,6 +45,11 @@ jobs:
       - name: "Check formatting"
         run: cargo fmt --all -- --check
 
+      # The release builds' outside pins agree everywhere they are written, and no build pipes a
+      # downloaded script into a shell.
+      - name: "Check the build pins"
+        run: scripts/ci/check-docker-pins.sh
+
   advisories:
     # RustSec advisories against Cargo.lock; deny.toml lists the ones that do not reach a miner.
     runs-on: ubuntu-latest
