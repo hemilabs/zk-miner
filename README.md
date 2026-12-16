@@ -146,7 +146,7 @@ families the release builds.
 Never set `RISC0_SKIP_BUILD=1` — it produces empty guest ELF stubs, and every
 benchmark then silently reports zero work.
 
-`make` wraps portable Docker builds: `make cli | cuda | rocm | sp1 | openvm | all | test`.
+`make` wraps portable Docker builds: `make cli | witness | cuda | rocm | sp1 | openvm | all | test`.
 On a Mac, `make -f Makefile.mac` builds, tests and installs the Metal worker natively, see
 [macOS](#macos-apple-silicon-metal).
 
@@ -180,7 +180,12 @@ same directory (`tar --zstd -xf zkminer-provers-amd-linux-x86_64.tar.zst -C ~/.z
 `zkminer` goes elsewhere (`~/.zkminer/zkminer`, or a directory on your `PATH`), with the four witness
 binaries beside it: `zkminer-witness-sandbox-probe`, `zkminer-witness-builder`,
 `zkminer-witness-broker` and `zkminer-prove-risc0-cpu`. A miner serving witness jobs looks for them
-in its own directory, and without them serves none, saying which is missing. Each
+in its own directory, and without them serves none, saying which is missing.
+`zkminer-prove-risc0-cpu` is also the CPU unit of the RISC Zero Keccak STARK proof systems
+(`risczero.keccak-stark.v1.r2`, `risczero.groth16+keccak-stark.v1.r2`): it re-proves each of their GPU
+proofs with the Keccak identity stage. The miner looks for it in `~/.zkminer/provers/` and then beside
+`zkminer` (`ZKMINER_RISC0_PQ_UNIT` names one outright), checks it was built with this `zkminer`, and
+claims no job of either proof system without it. Each
 prover carries the GPU runtime it loads, so a host needs only its GPU's driver: NVIDIA's driver for
 RTX cards, and for AMD (Radeon RX 6800/6900/6950, 7000 and 9000) and Intel (Arc A and B) cards just
 the kernel driver every distribution ships (amdgpu; i915 for Arc A, xe for Arc B): no CUDA toolkit, ROCm or
@@ -506,6 +511,12 @@ key_env_var = "ZKMINER_PRIVATE_KEY"
 max_concurrent_proofs = 0           # 0 = one proof per detected GPU
 skip_benchmark_gate   = true
 max_locked_stake_fraction = 0.5     # every held lock together: at most this share of the stake
+# Keccak STARK ids (risczero.keccak-stark.v1.r2, risczero.groth16+keccak-stark.v1.r2), all optional;
+# their jobs are priced in ETH, so they also need [witness] hemi_per_eth and hemi_per_eth_expires:
+# pq_gas_headroom = 3               # a hash job's price: this x its modelled gas (claim, session, fulfil)
+# pq_uploader_keys = 3              # session uploader keys from the staked key; unset = GPUs + 1
+# pq_upload_tip_wei = 100000000     # a session transaction's starting tip (testnet RPC floor)
+# pq_uploader_top_up_wei = 10000000000000000   # the staked key tops a key up to this (0.01 ETH)
 
 [egress]                            # optional
 deny_cidrs = ["203.0.113.0/24"]     # the rest of your fleet, your VPC's ranges

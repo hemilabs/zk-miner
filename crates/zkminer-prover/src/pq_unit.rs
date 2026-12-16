@@ -468,11 +468,17 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn the_watchdog_kills_a_stuck_unit() {
+        // A worker leads its own process group (the watchdog's guard requires it on Unix), and so
+        // does this stand-in.
         #[cfg(unix)]
-        let mut stuck = std::process::Command::new("sleep")
-            .arg("60")
-            .spawn()
-            .unwrap();
+        let mut stuck = {
+            use std::os::unix::process::CommandExt;
+            std::process::Command::new("sleep")
+                .arg("60")
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        };
         #[cfg(windows)]
         let mut stuck = std::process::Command::new("ping")
             .args(["-n", "60", "127.0.0.1"])

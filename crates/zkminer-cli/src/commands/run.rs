@@ -28,6 +28,10 @@ use zkminer_chain::adapter::AdapterInfo;
 mod witness;
 // The RISC Zero Keccak STARK route's host side (plan risc0-full §7).
 mod pq;
+// One Keccak stage and one session per claim, shared by the jobs of that claim.
+mod pq_share;
+// The Keccak STARK ids' claim gate, pricing and time reserve.
+mod pq_gate;
 
 /// The collateral cap: what one job, the unsettled jobs of one program or submitter, and every lock
 /// held here together, may lock.
@@ -1410,7 +1414,7 @@ async fn check_pq_unit() {
         ),
         Err(e) => tracing::error!(
             "PAGE: Keccak STARK: the CPU unit is not ready ({e:#}) — NOT claiming \
-             risczero.keccak-stark.v1 or risczero.groth16+keccak-stark.v1 jobs"
+             risczero.keccak-stark.v1.r2 or risczero.groth16+keccak-stark.v1.r2 jobs"
         ),
         _ => {}
     }
@@ -4612,6 +4616,13 @@ pub async fn run(
     // The Keccak STARK CPU unit, now that the pool that holds it exists (its ids' adapters were
     // checked above).
     check_pq_unit().await;
+    // The Keccak STARK session uploader keys; what the last run recorded at their nonces is
+    // settled in the background.
+    pq::init_uploaders(
+        &client,
+        &config,
+        zkminer_prover::engine::worker_pool().map_or(1, |p| p.proving_gpu_count()),
+    );
     // SP1's one-time setup, in the background: SP1 jobs are not claimed until it is done (see the
     // pre-claim gate), and everything else proceeds meanwhile. Not when watching: it proves on the
     // GPU, and a watch-only run proves nothing.
@@ -5224,6 +5235,8 @@ pub async fn run(
     )
     .await;
     let brain_witness = witness_rt.clone();
+    // The Keccak STARK ids' pricing and claim gate (`[witness] hemi_per_eth`, `[prover] pq_*`).
+    pq_gate::configure(pq_gate::GateConfig::from_config(&config));
     let cost_params = CostParams {
         electricity_cost_kwh: config.prover.electricity_cost_kwh,
         // The OVERHEAD only; `evaluate_job` adds the measured CPU and card.
@@ -10166,6 +10179,7 @@ async fn miner_brain(
         }
         other_backend_in_flight.retain(|j| in_flight.contains_key(j));
         sp1_in_flight.retain(|j| in_flight.contains_key(j));
+        pq_gate::retain_locks(|j| in_flight.contains_key(j));
         // Why each job looked at this pass was not claimed (see `DeclineTally`), starting with the
         // ones this filter sets aside before the loop.
         let mut declines = DeclineTally::default();
@@ -11058,6 +11072,101 @@ async fn miner_brain(
             let execute_allowance =
                 execute_allowance_secs(backend_opt.unwrap_or(""), snapshot.measured_execute_secs);
             let prove_window = prove_window.saturating_sub(execute_allowance);
+            // The Keccak STARK ids (plan risc0-full §7.5): their holds, their on-chain cost (the
+            // session, the claim and the fulfil, in HEMI: it replaces the flat gas estimate), and
+            // the time after the proof (the CPU unit's stage and the upload) off the provable
+            // window, which must also hold the sessions ahead of this one.
+            let keccak_job = zkminer_chain::auction::ProofSystem::from_id(snapshot.proof_system_id)
+                .filter(|p| p.needs_keccak_stark());
+            let mut pq_claim_key: Option<(alloy::primitives::Address, B256)> = None;
+            let mut pq_terms: Option<pq_gate::ClaimTerms> = None;
+            if let Some(ps) = keccak_job {
+                let readings = pq_gate::readings(&client).await;
+                let route = keccak_stark_route(ps);
+                pq_claim_key = route
+                    .zip(snapshot.measured_journal.as_ref())
+                    .map(|(r, (_, j))| (r.facts, pq::claim_digest(job.info.program_id, j)));
+                let fact_exists = match pq_claim_key {
+                    Some((facts, claim)) => pq_gate::fact_exists(&client, facts, claim).await,
+                    None => false,
+                };
+                let hash_job = pq_gate::HashJob {
+                    hybrid: ps.carries_risc0_groth16(),
+                    payload_bytes: snapshot.measured_journal.as_ref().map(|(_, j)| j.len()),
+                    fact_exists,
+                    ahead: pq_gate::unverified_claims_besides(pq_claim_key),
+                    own_claim_in_flight: pq_claim_key.is_some_and(pq_gate::claim_in_flight),
+                };
+                let now = chrono::Utc::now().timestamp();
+                pq_gate::warn_rate_expiring(now);
+                let terms = pq_gate::config().map_or_else(
+                    || {
+                        Err(pq_gate::Hold {
+                            kind: pq_gate::CLAIMS_HELD,
+                            detail: "Keccak STARK: the claim gate is not configured".into(),
+                        })
+                    },
+                    |cfg| {
+                        pq_gate::claim_terms(
+                            hash_job,
+                            &readings,
+                            cfg,
+                            &pq_gate::seen(),
+                            now,
+                            pq_gate::cores(),
+                            pq::uploader_key_count(),
+                        )
+                    },
+                );
+                match terms {
+                    Ok(t) => {
+                        let window = time_remaining.saturating_sub(DEADLINE_FULFILL_MARGIN_SECS);
+                        if window < t.capacity_secs {
+                            tracing::debug!(
+                                "Skipping {}: its window ({window}s) cannot hold the Keccak STARK \
+                                 sessions ahead of it ({}s)",
+                                short_id(jid),
+                                t.capacity_secs
+                            );
+                            declines.note(jid, "Keccak STARK upload capacity");
+                            continue;
+                        }
+                        tracing::debug!(
+                            "{}: Keccak STARK terms: {} gas, L1 fee {} wei, cost {} wei ({} HEMI \
+                             wei), {}s after the proof, {}s for the sessions ahead, {:?} band",
+                            short_id(jid),
+                            t.cost.gas,
+                            t.cost.l1_fee_wei,
+                            t.cost.eth_wei,
+                            t.cost.hemi_wei,
+                            t.window_secs,
+                            t.capacity_secs,
+                            t.band
+                        );
+                        pq_terms = Some(t);
+                    }
+                    Err(h) => {
+                        if h.kind == pq_gate::FULFIL_DA_TOO_LARGE {
+                            tracing::debug!("Skipping {}: {h}", short_id(jid));
+                        } else {
+                            pq_gate::log_hold(&h);
+                        }
+                        declines.note(jid, h.kind);
+                        continue;
+                    }
+                }
+            }
+            let prove_window =
+                prove_window.saturating_sub(pq_terms.as_ref().map_or(0, |t| t.window_secs));
+            // A hash job's modelled on-chain cost replaces the flat gas estimate.
+            let cost_params = if pq_terms.is_some() {
+                CostParams {
+                    gas_cost_usd: 0.0,
+                    ..cost_params.clone()
+                }
+            } else {
+                cost_params.clone()
+            };
             // Without the planner (no queue horizon), a job claimed while every card already has a
             // job, or behind as many of its own backend as run side by side, starts only once those
             // are done: what is left of its window is what it has, not the whole of it. Checked as
@@ -11553,6 +11662,7 @@ async fn miner_brain(
                 // throughput above. `evaluate_job` composes CPU + card + overhead; passing
                 // `cost_params` through unmodified would charge the overhead term alone.
                 device_watts: None,
+                onchain_cost: pq_terms.as_ref().map_or(0, |t| t.cost.hemi_wei),
             };
             let mut eval = evaluate_job(
                 &benchmarks,
@@ -12193,6 +12303,9 @@ async fn miner_brain(
                 // dispatched after the loop; a job that doesn't actually lock has its
                 // slot freed (done_tx) by the dispatch.
                 in_flight.insert(jid, required_collateral);
+                if keccak_job.is_some() {
+                    pq_gate::note_lock(jid, pq_claim_key);
+                }
                 if !risc0_job {
                     other_backend_in_flight.insert(jid);
                 }
@@ -13660,6 +13773,29 @@ async fn process_job_lifecycle(
                 }
             }
         }
+        // A Keccak STARK job whose fulfil would be over `[prover] pq_fulfil_da_cap_bytes` (plan
+        // risc0-full §7.5 `FulfilDaTooLarge`): its measured journal and every submitter-set byte
+        // the fulfil carries, else the largest journal.
+        if let Some(ps) = zkminer_chain::auction::ProofSystem::from_id(d.proofSystemId)
+            .filter(|p| p.needs_keccak_stark())
+        {
+            let journal = snapshot
+                .measured_journal
+                .as_ref()
+                .map_or(zkminer_chain::jobs::MAX_JOURNAL_BYTES, |(_, j)| j.len());
+            let payload =
+                journal + d.inputData.len() + d.callbackExtraData.len() + d.extraVerifierData.len();
+            let cap = pq_gate::config()
+                .map_or(zkminer_config::pq::DEFAULT_PQ_FULFIL_DA_CAP_BYTES, |c| {
+                    c.fulfil_da_cap_bytes
+                });
+            if let Some(why) =
+                pq_gate::fulfil_da_too_large(ps.carries_risc0_groth16(), payload, cap)
+            {
+                skip(why, true).await;
+                return Ok(());
+            }
+        }
         descriptor_in_hand = Some(d);
     }
 
@@ -14246,6 +14382,22 @@ async fn process_job_lifecycle(
     };
     verify_descriptor_hash(&descriptor, view.descriptorHash)
         .map_err(|e| anyhow::anyhow!("descriptor hash mismatch: {e:#}"))?;
+    // A Keccak STARK job's proof leaves the post-proof reserve (plan risc0-full §7.5: the CPU unit's
+    // stage, a simulation pass, the upload and two blocks) off each attempt's budget, never off the
+    // watchdog or the fulfil's. Bound (nothing withheld): a journal-prefix or NONE-binding job.
+    if zkminer_chain::auction::ProofSystem::from_id(proof_system_id)
+        .is_some_and(|p| p.needs_keccak_stark())
+    {
+        // Counted with the hash locks the claim gate plans sessions for (a recovered one too).
+        pq_gate::note_lock_if_absent(job_id);
+    }
+    let pq_reserve_bound = zkminer_chain::auction::ProofSystem::from_id(proof_system_id)
+        .filter(|p| p.needs_keccak_stark())
+        .map(|_| {
+            zkminer_chain::binding::marker(descriptor.journalFields)
+                == Some(zkminer_chain::binding::JOURNAL_PREFIX_MARKER)
+                || descriptor.expectedJournalHash == alloy_primitives::B256::ZERO
+        });
     // A witness lock is never proven inline (its `inputData` is the envelope, not the guest's input):
     // keep it, and let recovery hand it to the witness runtime, which proves it from its bundle.
     if witness::policy::is_witness_input(&descriptor.inputData) {
@@ -14586,6 +14738,16 @@ async fn process_job_lifecycle(
             let abort_at = match deadline_proof_budget(lock_deadline) {
                 None => None,
                 Some(budget) => {
+                    let budget = match pq_reserve_bound {
+                        Some(bound) => {
+                            budget.saturating_sub(Duration::from_secs(pq_gate::prove_reserve_secs(
+                                bound,
+                                pq_share::running(),
+                                pq_gate::cores(),
+                            )))
+                        }
+                        None => budget,
+                    };
                     // While the job's clock is stopped (a hold, the resume grace after a lift) its
                     // window is not being consumed, so this budget is not shrinking: never abandon on
                     // it, and do not kill a proof at it. After a lift RESUME_GRACE (15 min) more is
@@ -15804,7 +15966,7 @@ async fn process_job_lifecycle(
             );
         }
         let stage_started = std::time::Instant::now();
-        let (proof_bytes, report) = pq::keccak_stark_stage(
+        let (proof_bytes, report, served) = pq_share::keccak_stark_stage(
             pool,
             client,
             job_id,
@@ -15819,13 +15981,16 @@ async fn process_job_lifecycle(
         )
         .await
         .with_context(|| format!("the Keccak STARK stage of {}", short_id(job_id)))?;
+        pq_gate::note_stage(&report);
+        pq_gate::note_verified(job_id);
         let gas: u64 = report.txs.iter().map(|t| t.gas_used).sum();
         tracing::info!(
-            "PQ-TIMING {} {}: gpu_proof={:.1}s rewrap_wall={:.1}s unit_stage={:.1}s grind={:.1}s \
-             grind_on={} host_check={:.2}s upload={:.1}s session_txs={} session_gas={} fact_block={} \
-             total={:.1}s",
+            "PQ-TIMING {} {}: stage={} gpu_proof={:.1}s rewrap_wall={:.1}s unit_stage={:.1}s \
+             grind={:.1}s grind_on={} host_check={:.2}s upload={:.1}s session_txs={} session_gas={} \
+             fact_block={} total={:.1}s",
             short_id(job_id),
             ps.label(),
+            served.label(),
             proof.duration.as_secs_f64(),
             report.rewrap_wall_secs,
             report.unit_stage_secs,
@@ -15840,10 +16005,12 @@ async fn process_job_lifecycle(
         );
         for t in &report.txs {
             tracing::info!(
-                "PQ-TX {} {} {} nonce={} block={} gas_used={} gas_limit={} bytes={} secs={:.1}",
+                "PQ-TX {} {} {} from={} nonce={} block={} gas_used={} gas_limit={} bytes={} \
+                 secs={:.1}",
                 short_id(job_id),
                 t.what,
                 t.hash,
+                t.from,
                 t.nonce,
                 t.block,
                 t.gas_used,

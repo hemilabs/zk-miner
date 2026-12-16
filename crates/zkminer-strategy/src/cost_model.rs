@@ -569,6 +569,7 @@ mod rate_tests {
             token_price_usd: 1.0,
             fee_rate_bps: 0,
             max_price: 1_000_000_000_000_000_000,
+            onchain_cost: 0,
         };
 
         let eval = evaluate_job(&suite, &params, &job, 0.0, 0.2);

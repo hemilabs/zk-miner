@@ -81,8 +81,8 @@ impl ProofSystem {
             ProofSystem::Sp1Groth16 => "sp1.groth16.v1",
             ProofSystem::Sp1Plonk => "sp1.plonk.v1",
             ProofSystem::OpenVmHalo2 => "openvm.halo2.v1",
-            ProofSystem::Risc0KeccakStark => "risczero.keccak-stark.v1",
-            ProofSystem::Risc0Hybrid => "risczero.groth16+keccak-stark.v1",
+            ProofSystem::Risc0KeccakStark => "risczero.keccak-stark.v1.r2",
+            ProofSystem::Risc0Hybrid => "risczero.groth16+keccak-stark.v1.r2",
         }
     }
 
@@ -124,12 +124,12 @@ impl ProofSystem {
     }
 }
 
-/// `risczero.keccak-stark.v1`.
+/// `risczero.keccak-stark.v1.r2`.
 pub fn risc_zero_keccak_stark_v1_id() -> alloy::primitives::B256 {
     ProofSystem::Risc0KeccakStark.id()
 }
 
-/// `risczero.groth16+keccak-stark.v1`.
+/// `risczero.groth16+keccak-stark.v1.r2`.
 pub fn risc_zero_hybrid_v1_id() -> alloy::primitives::B256 {
     ProofSystem::Risc0Hybrid.id()
 }
@@ -510,11 +510,11 @@ mod tests {
         // keccak256 of the labels (computed independently with pycryptodome's Keccak-256).
         assert_eq!(
             hex(ProofSystem::Risc0KeccakStark),
-            "fc503c0ecb12ac41d557057538e446741f18ac63cedede72f13e726df46c2785"
+            "b86eea59ff3b145c096acf2587334e3cff5cdc60a5be787e4d0a1397ef78d4f0"
         );
         assert_eq!(
             hex(ProofSystem::Risc0Hybrid),
-            "6d67fcd2ab196dddb17005aeadd129d4df0509b22d770e428d87f33a471f8a33"
+            "44a47926a890c98b37fb1e79a96a509fe4939f5843c345216580526355594782"
         );
         for p in [ProofSystem::Risc0KeccakStark, ProofSystem::Risc0Hybrid] {
             assert_eq!(p.backend(), "risc0");

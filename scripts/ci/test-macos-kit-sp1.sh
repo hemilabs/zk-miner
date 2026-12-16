@@ -144,6 +144,7 @@ fake_repo() { # <dir>: what assemble-macos.sh reads, the binaries in place, a st
   done
   mkdir -p "$r/target/release" "$r/target/sp1/release" "$r/target/sp1-server/release"
   cp "$kin/provers/zkminer-prove-risc0-metal" "$r/target/release/"
+  cp "$kin/provers/zkminer-prove-risc0-cpu" "$r/target/release/"
   cp "$kin/zkminer" "$r/target/release/zkminer"
   cp "$T/worker" "$r/target/sp1/release/zkminer-prove-sp1"
   cp "$server_in" "$r/target/sp1-server/release/sp1-gpu-server"
@@ -522,9 +523,9 @@ if [ -n "$sp1_kit" ]; then
   # --- 5j. the manifest and --uninstall (KS1D, U2) ---
   PU=$T/prefix-u
   inst "$k5/install.sh" --no-aot --prefix "$PU" > "$T/m1.log" 2>&1 || true
-  want_m=$(printf '%s\n' "$PU/zkminer" "$PU/provers/zkminer-prove-risc0-metal" "$PU/provers/zkminer-prove-sp1" "$PU/provers/sp1-gpu-server-metal" "$H/.sp1/bin/sp1-gpu-server-metal")
+  want_m=$(printf '%s\n' "$PU/zkminer" "$PU/provers/zkminer-prove-risc0-metal" "$PU/provers/zkminer-prove-risc0-cpu" "$PU/provers/zkminer-prove-sp1" "$PU/provers/sp1-gpu-server-metal" "$H/.sp1/bin/sp1-gpu-server-metal")
   [ "$(grep -v '^#' "$PU/install-manifest" 2>/dev/null)" = "$want_m" ] \
-    && ok "5j: install-manifest lists the 5 installed files" || { no "5j: install-manifest:"; sed 's/^/    /' "$PU/install-manifest" 2>&1; }
+    && ok "5j: install-manifest lists the 6 installed files" || { no "5j: install-manifest:"; sed 's/^/    /' "$PU/install-manifest" 2>&1; }
   mkdir -p "$H/.zkminer"; echo 'keep = true' > "$H/.zkminer/config.toml"; echo keep > "$PU/keyfile"; echo keep > "$T/outside"
   echo future > "$PU/provers/zkminer-prove-future"
   printf '%s\n' "$PU/provers/zkminer-prove-future" "$H/.zkminer/config.toml" "$PU/config.toml" "$T/outside" "$PU/../outside" >> "$PU/install-manifest"

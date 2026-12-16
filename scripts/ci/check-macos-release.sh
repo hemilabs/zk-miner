@@ -162,11 +162,11 @@ echo "== $name"
 listed=$(cd "$k" && awk '{print $2}' SHA256SUMS | sort)
 present=$(cd "$k" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort)
 [ "$listed" = "$present" ] || bad "SHA256SUMS does not list exactly the kit's files: $(diff <(echo "$listed") <(echo "$present") | grep '^[<>]' | head -5 | tr '\n' ' ')"
-for f in zkminer provers/zkminer-prove-risc0-metal install.sh README.md LICENSE BUILDINFO \
+for f in zkminer provers/zkminer-prove-risc0-metal provers/zkminer-prove-risc0-cpu install.sh README.md LICENSE BUILDINFO \
          tools/install-metal-aot.sh tools/build-metal-aot.sh tools/macos-smoke.sh metal-aot; do
   [ -e "$k/$f" ] || bad "missing $f"
 done
-for f in zkminer provers/zkminer-prove-risc0-metal install.sh tools/install-metal-aot.sh tools/build-metal-aot.sh tools/macos-smoke.sh; do
+for f in zkminer provers/zkminer-prove-risc0-metal provers/zkminer-prove-risc0-cpu install.sh tools/install-metal-aot.sh tools/build-metal-aot.sh tools/macos-smoke.sh; do
   [ -x "$k/$f" ] || bad "$f is not executable"
 done
 info() { sed -n "s/^$1=//p" "$k/BUILDINFO"; }

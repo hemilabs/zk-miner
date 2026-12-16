@@ -8,6 +8,8 @@
 # - zkminer-<version>-macos-arm64.tar.gz, which unpacks into zkminer-<version>-macos-arm64/:
 #     zkminer                            the CLI
 #     provers/zkminer-prove-risc0-metal  the Metal worker
+#     provers/zkminer-prove-risc0-cpu    the CPU unit of the Keccak STARK proof systems (risc0 on
+#                                        the CPU: the Metal worker does not run the Keccak stage)
 #     provers/zkminer-prove-sp1          with KIT_SP1=1: the SP1 worker (SP1 on Metal, on by default
 #                                        only on M5 Max Macs with 36 GB or more, KS1B; kill switch
 #                                        KS1, ZKMINER_SP1_METAL; BUILDINFO sp1_metal_default=m5max-36gb)
@@ -114,6 +116,7 @@ risc0_src=${RISC0_SRC:-git}
 name=zkminer-$version-macos-arm64
 worker=$repo/target/release/zkminer-prove-risc0-metal
 cli=$repo/target/release/zkminer
+cpu_unit=$repo/target/release/zkminer-prove-risc0-cpu
 kit_sp1=${KIT_SP1:-0}
 case "$kit_sp1" in 0|1) ;; *) die "KIT_SP1 must be 0 or 1 (got '$kit_sp1')" ;; esac
 sp1_dir=${SP1_DIR:-$(dirname "$repo")/deps/sp1-metal}
@@ -244,7 +247,7 @@ if [ "${ASSEMBLE_SKIP_BUILD:-0}" != 1 ]; then
       mac-build-sp1
   fi
 fi
-[ -x "$worker" ] && [ -x "$cli" ] || die "missing $worker or $cli"
+[ -x "$worker" ] && [ -x "$cli" ] && [ -x "$cpu_unit" ] || die "missing $worker, $cli or $cpu_unit"
 for f in ${sp1_bins[@]+"${sp1_bins[@]}"}; do
   [ -x "$f" ] || die "missing $f (KIT_SP1=1: make -f Makefile.mac mac-build-sp1, or this script without ASSEMBLE_SKIP_BUILD=1)"
 done
@@ -254,11 +257,11 @@ risc0_fix_check 1
 # the worker embeds; a Mac must satisfy both (dyld refuses an older macOS than minos, Metal a library
 # for a newer macOS than the Mac's). check-macos-release.sh repeats this on the tarball.
 if [ "$macos_min" != sdk ]; then
-  "$ci/check-macos-release.sh" --binaries "$macos_min" "$worker" "$cli" ${sp1_bins[@]+"${sp1_bins[@]}"} \
+  "$ci/check-macos-release.sh" --binaries "$macos_min" "$worker" "$cli" "$cpu_unit" ${sp1_bins[@]+"${sp1_bins[@]}"} \
     || die "the build is not for macOS $macos_min (ASSEMBLE_SKIP_BUILD=1 with a build of other settings?)"
   bin_minos=$macos_min metal_target=$macos_min
 else
-  read -r bin_minos metal_target < <("$ci/check-macos-release.sh" --requirements "$worker" "$cli" ${sp1_bins[@]+"${sp1_bins[@]}"}) \
+  read -r bin_minos metal_target < <("$ci/check-macos-release.sh" --requirements "$worker" "$cli" "$cpu_unit" ${sp1_bins[@]+"${sp1_bins[@]}"}) \
     || die "cannot read the build's minos and metallib target"
   [ "$metal_target" != none ] || die "$worker embeds no metallib"
 fi
@@ -380,6 +383,7 @@ kit=$work/$name
 mkdir -p "$kit/provers" "$kit/tools"
 cp "$cli" "$kit/zkminer"
 cp "$worker" "$kit/provers/"
+cp "$cpu_unit" "$kit/provers/"
 cp -R "$aot" "$kit/metal-aot"
 cp "$repo/packaging/macos/install.sh" "$kit/install.sh"
 # The README's SP1 and no-SP1 blocks (marker lines of their own): the kit's kind stays, the other
@@ -478,7 +482,8 @@ cat "$kit/BUILDINFO"
 # never ends up in the kit).
 find "$kit" -type d -exec chmod 0755 {} +
 find "$kit" -type f -exec chmod 0644 {} +
-chmod 0755 "$kit/zkminer" "$kit/provers/zkminer-prove-risc0-metal" "$kit/install.sh" "$kit/tools/"*.sh
+chmod 0755 "$kit/zkminer" "$kit/provers/zkminer-prove-risc0-metal" "$kit/provers/zkminer-prove-risc0-cpu" \
+  "$kit/install.sh" "$kit/tools/"*.sh
 [ "$kit_sp1" = 0 ] || chmod 0755 "$kit/provers/zkminer-prove-sp1" "$kit/provers/sp1-gpu-server-metal"
 xattr -cr "$kit" 2>/dev/null || true
 (cd "$kit" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$f"; done > SHA256SUMS)

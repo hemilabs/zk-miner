@@ -1,11 +1,11 @@
 //! The RISC Zero Keccak STARK route's host side (plan risc0-full §7.1, §7.3, §7.4; simplified for
 //! a testnet). Two proof-system ids:
 //!
-//! - `risczero.keccak-stark.v1` (single leg): the GPU worker proves to the Poseidon2 succinct
+//! - `risczero.keccak-stark.v1.r2` (single leg): the GPU worker proves to the Poseidon2 succinct
 //!   receipt (no Groth16 wrap), the CPU unit re-proves it with the Keccak identity stage, the host
 //!   verifies that receipt, encodes its seal for the Facts registry and uploads the session; the
 //!   fulfil then carries the adapter's 4-byte selector.
-//! - `risczero.groth16+keccak-stark.v1` (hybrid): the same, and the GPU worker also wraps that
+//! - `risczero.groth16+keccak-stark.v1.r2` (hybrid): the same, and the GPU worker also wraps that
 //!   succinct receipt to Groth16; the fulfil carries today's 260-byte seal.
 //!
 //! The host trusts no worker for any of it: it deserializes the unit's receipt, requires the
@@ -13,6 +13,10 @@
 //! and verification under `VerifierContext::keccak_identity()`, then encodes (the codec refuses a
 //! seal whose pinned fields differ, and checks `decode(encode(s)) == s`), runs the encoded session
 //! through the Solidity verifier's Rust model, and only then sends anything.
+//!
+//! The session goes from the uploader keys ([`init_uploaders`]; zkminer-chain's `pq_session`), and
+//! after a restart the seal recorded before the first send is used again, so a half-uploaded
+//! session resumes where the chain has it.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -27,6 +31,7 @@ use risc0_zkvm::sha::Digestible;
 use zkminer_chain::auction::ProofSystem;
 use zkminer_chain::client::ChainClient;
 use zkminer_chain::deployment::KeccakStarkRoute;
+use zkminer_chain::pq_session::{Rechunk, UploadPolicy, UploadStop, UploaderPool};
 use zkminer_prover_protocol::OutputKind;
 
 /// Bytes of a Keccak identity stage seal.
@@ -36,11 +41,145 @@ pub(super) const SEAL_BYTES: usize = 90_584;
 /// 16 cores, p99 ≈206 s; ≈83 s / 380 s on 8), with room.
 pub(super) const REWRAP_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// The uploader's balance floor and top-up (wei). A session costs ≈6.4M gas, under 13M gas of
-/// limits: at 743111's 0.1-gwei tip and ≈250-wei base fee, ≈0.0013 ETH reserved per transaction
-/// set; the floor covers two sessions' limits.
-const UPLOADER_MIN_WEI: u128 = 3_000_000_000_000_000; // 0.003 ETH
-const UPLOADER_TOP_UP_WEI: u128 = 10_000_000_000_000_000; // 0.01 ETH
+/// The session uploader's keys, shared by every job's stage ([`init_uploaders`]).
+static UPLOADERS: OnceLock<Arc<UploaderPool>> = OnceLock::new();
+
+/// Set up the uploader keys from `[prover]`'s `pq_*` knobs for a host with `gpus` proving cards,
+/// and settle, in the background, whatever the last run recorded at their nonces (plan risc0-full
+/// App. E.2 *Crash safety*). Once per process; a stage before it gets the defaults.
+pub(super) fn init_uploaders(
+    client: &ChainClient,
+    config: &zkminer_config::ZkMinerConfig,
+    gpus: usize,
+) {
+    if super::watch_only() || UPLOADERS.get().is_some() {
+        return;
+    }
+    let backlog = match config.dev_da_backlog_bytes() {
+        Some(b) => zkminer_chain::da::BacklogSource::Fixed(
+            zkminer_chain::da::BacklogReading::fixed(zkminer_chain::da::Backlog::Known(b), Some(0)),
+        ),
+        None => zkminer_chain::da::BacklogSource::Reader(Arc::new(
+            zkminer_chain::da::BacklogReader::default(),
+        )),
+    };
+    match new_pool(client, &config.prover.pq, gpus, backlog) {
+        Ok(pool) => {
+            if UPLOADERS.set(pool.clone()).is_ok() {
+                tracing::info!(
+                    "Keccak STARK: {} session uploader key(s): {}",
+                    pool.addresses().len(),
+                    pool.addresses()
+                        .iter()
+                        .map(|a| a.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                // Settle what the last run recorded first: the funder's first pass then finds
+                // every key free and tops them up before any hash claim needs one.
+                tokio::spawn(async move {
+                    zkminer_chain::rpc_meter::with_lane(
+                        zkminer_chain::rpc_meter::Lane::HeldLock,
+                        pool.recover(),
+                    )
+                    .await;
+                    fund_uploaders(pool).await;
+                });
+            }
+        }
+        Err(e) => tracing::error!("Keccak STARK: the session uploader keys: {e:#}"),
+    }
+}
+
+fn new_pool(
+    client: &ChainClient,
+    knobs: &zkminer_config::pq::PqConfig,
+    gpus: usize,
+    backlog: zkminer_chain::da::BacklogSource,
+) -> Result<Arc<UploaderPool>> {
+    let policy = UploadPolicy::from_config(
+        knobs,
+        gpus,
+        client.fee_ceiling,
+        super::DEADLINE_RELEASE_MARGIN_SECS,
+        super::MIN_ATTEMPT_BUDGET_SECS,
+        backlog,
+    );
+    let root = dirs::home_dir().map(|h| h.join(".zkminer").join("pq-seals"));
+    let probe = zkminer_chain::pq_session::router_lock_probe(client);
+    Ok(Arc::new(UploaderPool::new(client, policy, root, probe)?))
+}
+
+/// How often the keys' balances are read for the claim gate (and topped up); sooner while a key
+/// is below a session's worth (its top-up may have waited on the staked key's transactions).
+const FUNDING_EVERY: Duration = Duration::from_secs(60);
+const FUNDING_RETRY: Duration = Duration::from_secs(10);
+
+/// While the hash ids are served: read the uploader keys' balances for the claim gate and top up,
+/// from the staked key, any key below its floor that no session holds, when the staked key has no
+/// transaction waiting (plan risc0-full App. E.2 *Uploader keys*).
+async fn fund_uploaders(pool: Arc<UploaderPool>) {
+    loop {
+        let serving = !super::PQ_ROUTES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty();
+        let mut every = FUNDING_EVERY;
+        if serving {
+            match pool.refresh_funding(true).await {
+                Ok(f) => {
+                    if f.ready == 0 {
+                        tracing::warn!(
+                            "Keccak STARK: no uploader key holds a session's worth ({} wei; the \
+                             least holds {} wei): hash claims wait for the staked key's top-ups",
+                            f.session_wei,
+                            f.least_wei
+                        );
+                    }
+                    if f.ready < f.keys {
+                        every = FUNDING_RETRY;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Keccak STARK: reading the uploader keys: {e:#}");
+                    every = FUNDING_RETRY;
+                }
+            }
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+/// How many uploader keys carry sessions (1 before they are set up).
+pub(super) fn uploader_key_count() -> usize {
+    UPLOADERS.get().map_or(1, |p| p.addresses().len())
+}
+
+/// The p95 inclusion latency of the uploader's last session transactions, if any.
+pub(super) fn uploader_latency_p95() -> Option<f64> {
+    UPLOADERS.get().and_then(|p| p.latency_p95())
+}
+
+/// What the uploader keys hold, as last read (`None` before the first read).
+pub(super) fn uploader_funding() -> Option<zkminer_chain::pq_session::Funding> {
+    UPLOADERS.get().and_then(|p| p.funding())
+}
+
+/// The pool [`init_uploaders`] set up, or one with the defaults.
+fn uploaders(client: &ChainClient, gpus: usize) -> Result<Arc<UploaderPool>> {
+    if let Some(p) = UPLOADERS.get() {
+        return Ok(p.clone());
+    }
+    let pool = new_pool(
+        client,
+        &Default::default(),
+        gpus,
+        zkminer_chain::da::BacklogSource::Reader(Arc::new(
+            zkminer_chain::da::BacklogReader::default(),
+        )),
+    )?;
+    Ok(UPLOADERS.get_or_init(|| pool).clone())
+}
 
 /// The worker output a proof system's job proof must end in.
 pub(super) fn output_kind(proof_system_id: B256) -> OutputKind {
@@ -181,21 +320,71 @@ pub(super) fn encode_and_model(
     })
 }
 
+/// The seal recorded under `dir` before a session's first send, if it is this job's: same journal
+/// (so the same claim), and the encoding and the verifier model accept it again. A restart then
+/// resumes that session (same session id) instead of starting another.
+fn resume_from_disk(
+    dir: &std::path::Path,
+    journal: &[u8],
+    table: &CodeTable,
+    claim: B256,
+    bound: bool,
+) -> Option<(HostChecked, Encoded)> {
+    let seal = std::fs::read(dir.join("seal.bin")).ok()?;
+    if std::fs::read(dir.join("journal.bin")).ok()? != journal || seal.len() != SEAL_BYTES {
+        return None;
+    }
+    let words: Vec<u32> = seal
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .collect();
+    let s = risc0_evm_model::seal::Seal::parse(&words)?;
+    let query_nonce = (u64::from(s.nonce_q[0]) << 32) | u64::from(s.nonce_q[1]);
+    match encode_and_model(&words, table, claim, bound) {
+        Ok(e) => Some((
+            HostChecked {
+                words,
+                claim,
+                query_nonce,
+            },
+            e,
+        )),
+        Err(e) => {
+            tracing::warn!(
+                "the Keccak seal recorded at {} does not encode for this job ({e:#}); proving a \
+                 new one",
+                dir.display()
+            );
+            None
+        }
+    }
+}
+
 /// The code tables read so far, one per Facts address.
 type CodeTables = Mutex<Vec<(Address, Arc<CodeTable>)>>;
 
 /// The Facts registry's code table, read from the chain once per Facts address (and cached on
-/// disk), verified to hash to the Keccak identity program's control ID.
+/// disk), verified to hash to the Keccak identity program's control ID. One read at a time: stages
+/// that start together wait for the first one's table instead of each reading the registry's
+/// contracts.
 pub(super) async fn code_table(client: &ChainClient, facts: Address) -> Result<Arc<CodeTable>> {
     static TABLES: OnceLock<CodeTables> = OnceLock::new();
+    static READING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let tables = TABLES.get_or_init(|| Mutex::new(Vec::new()));
-    if let Some((_, t)) = tables
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .iter()
-        .find(|(a, _)| *a == facts)
-    {
-        return Ok(t.clone());
+    let known = || {
+        tables
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|(a, _)| *a == facts)
+            .map(|(_, t)| t.clone())
+    };
+    if let Some(t) = known() {
+        return Ok(t);
+    }
+    let _one = READING.lock().await;
+    if let Some(t) = known() {
+        return Ok(t);
     }
     let cache = dirs::home_dir().map(|h| {
         h.join(".zkminer")
@@ -226,11 +415,60 @@ pub(super) async fn code_table(client: &ChainClient, facts: Address) -> Result<A
 
 /// Where a job's seal, its encoding and the signed session transactions are kept.
 pub(super) fn job_dir(job_id: B256) -> Option<PathBuf> {
-    dirs::home_dir().map(|h| {
-        h.join(".zkminer")
-            .join("pq-seals")
-            .join(format!("{job_id:x}"))
-    })
+    seals_root().map(|r| r.join(format!("{job_id:x}")))
+}
+
+/// Where every job's seal and session records are kept.
+fn seals_root() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".zkminer").join("pq-seals"))
+}
+
+/// The claim index under `root`: which job directory holds the seal a session of `claim` was
+/// recorded with.
+fn claim_index(root: &std::path::Path, claim: B256) -> PathBuf {
+    root.join(format!("claim-{claim:x}"))
+}
+
+/// Note (fsynced) that `job`'s directory holds the seal of `claim`'s session.
+fn write_claim_index(root: &std::path::Path, claim: B256, job: B256) -> Result<()> {
+    zkminer_chain::pq_session::write_synced(
+        &claim_index(root, claim),
+        format!("{job:x}").as_bytes(),
+    )
+}
+
+/// The seal a session of `claim` was recorded with before a restart: `job`'s own, else the one
+/// another job of the claim recorded (the claim index). All jobs of a claim prove one statement, so
+/// whichever of them leads the claim's stage after a restart resumes that session instead of
+/// starting another: its recorded transactions are then the session's, not a stray one's.
+fn recorded_seal(
+    root: &std::path::Path,
+    job: B256,
+    journal: &[u8],
+    table: &CodeTable,
+    claim: B256,
+    bound: bool,
+) -> Option<(HostChecked, Encoded)> {
+    let own = root.join(format!("{job:x}"));
+    if let Some(r) = resume_from_disk(&own, journal, table, claim, bound) {
+        return Some(r);
+    }
+    let name = std::fs::read_to_string(claim_index(root, claim)).ok()?;
+    let name = name.trim();
+    if name.len() != 64 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let other = root.join(name);
+    if other == own {
+        return None;
+    }
+    let r = resume_from_disk(&other, journal, table, claim, bound)?;
+    tracing::info!(
+        "{}: claim {claim}'s session was recorded by job 0x{}: resuming it",
+        short(job),
+        &name[..8]
+    );
+    Some(r)
 }
 
 /// Timings and evidence of one job's Keccak STARK stage, for the log.
@@ -296,7 +534,19 @@ pub(super) async fn keccak_stark_stage(
     // once (fresh noise, or a start past the used nonce).
     let mut pow_start = 0u64;
     let mut attempts = 0;
+    let root = seals_root();
+    let mut resumed = root
+        .as_deref()
+        .and_then(|r| recorded_seal(r, job_id, journal, &table, claim, bound));
     let (checked, encoded) = loop {
+        if let Some(r) = resumed.take() {
+            tracing::info!(
+                "{}: resuming with the Keccak seal recorded before a restart (session {})",
+                short(job_id),
+                alloy::primitives::keccak256(&r.1.fixed)
+            );
+            break r;
+        }
         attempts += 1;
         let remaining = deadline.saturating_duration_since(Instant::now());
         ensure!(
@@ -356,6 +606,9 @@ pub(super) async fn keccak_stark_stage(
                             groth16_seal,
                         )?;
                     }
+                    if let Some(r) = &root {
+                        write_claim_index(r, claim, job_id)?;
+                    }
                 }
                 break (checked, encoded);
             }
@@ -398,16 +651,13 @@ pub(super) async fn keccak_stark_stage(
         report.check_secs
     );
 
-    // The session.
+    // The session, from a free uploader key.
     let t = Instant::now();
-    let uploader_key = zkminer_chain::pq_session::derive_uploader(&client.signer, 0)?;
-    zkminer_chain::pq_session::ensure_uploader_funded(
-        client,
-        uploader_key.address(),
-        UPLOADER_MIN_WEI,
-        UPLOADER_TOP_UP_WEI,
-    )
-    .await?;
+    let uploader = uploaders(client, pool.proving_gpu_count())?;
+    let seal =
+        risc0_evm_model::seal::Seal::parse(&checked.words).context("the seal does not parse")?;
+    let positions = encoded.positions;
+    let chunk_table = table.clone();
     let session = zkminer_chain::pq_session::Session {
         job_id,
         facts: route.facts,
@@ -415,19 +665,26 @@ pub(super) async fn keccak_stark_stage(
         fixed: encoded.fixed,
         chunks: encoded.chunks,
         withheld_last: !bound,
+        positions,
+        rechunk: Some(Rechunk(Arc::new(move |qs: &[usize]| {
+            codec::encode_chunk(&seal, &positions, qs, &chunk_table)
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        }))),
     };
-    // One session at a time per uploader key (its nonces are its own).
-    static UPLOADER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let uploaded = {
-        let _one = UPLOADER_LOCK.lock().await;
-        let mut up = zkminer_chain::pq_session::Uploader::new(
-            client,
-            uploader_key,
-            dir.clone(),
-            zkminer_chain::pq_session::MIN_TIP_WEI,
-        );
-        up.upload(&session, deadline).await?
-    };
+    let uploaded = zkminer_chain::rpc_meter::with_lane(
+        zkminer_chain::rpc_meter::Lane::HeldLock,
+        uploader.upload(&session),
+    )
+    .await
+    .map_err(|e| {
+        // Keep the lock (no release) while its clock is stopped or its state is unreadable.
+        match e.downcast_ref::<UploadStop>() {
+            Some(UploadStop::ClockStopped | UploadStop::Unreadable(_)) => {
+                anyhow::Error::new(super::HandBack(format!("Keccak STARK session: {e}")))
+            }
+            _ => e,
+        }
+    })?;
     report.upload_secs = t.elapsed().as_secs_f64();
     report.fact_block = uploaded.fact_block;
     report.txs = uploaded.txs.clone();
@@ -570,6 +827,87 @@ mod tests {
             "{e:#}"
         );
         encode_and_model(&words, &table, claim, true).unwrap();
+    }
+
+    /// After a restart the seal recorded before the first send is used again (the same session),
+    /// by whichever job of the claim leads, but only for the same journal and while the encoding
+    /// and the model still accept it for the claim; and the uploader's re-chunk encoder gives the
+    /// plan's own bytes for a plan chunk.
+    #[test]
+    #[ignore = "reads a k1 seal corpus (ZKMINER_PQ_SEALS)"]
+    fn a_recorded_seal_is_used_again_only_for_its_own_journal() {
+        let corpus = std::path::PathBuf::from(std::env::var("ZKMINER_PQ_SEALS").expect(
+            "ZKMINER_PQ_SEALS: a directory with k1-000.receipt.bincode and code-level16.bin",
+        ));
+        let receipt = std::fs::read(corpus.join("k1-000.receipt.bincode")).unwrap();
+        let table =
+            CodeTable::from_level16(&std::fs::read(corpus.join("code-level16.bin")).unwrap())
+                .unwrap();
+        let claim: B256 = LOOP_CLAIM.parse().unwrap();
+        let checked = host_check(&receipt, claim).unwrap();
+        let dir = std::env::temp_dir().join(format!("pq-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seal: Vec<u8> = checked.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(dir.join("seal.bin"), &seal).unwrap();
+        std::fs::write(dir.join("journal.bin"), b"").unwrap();
+
+        let (again, enc) = resume_from_disk(&dir, b"", &table, claim, true).expect("resumed");
+        assert_eq!(again.words, checked.words);
+        assert_eq!(again.query_nonce, checked.query_nonce);
+        let fresh = encode_and_model(&checked.words, &table, claim, true).unwrap();
+        assert_eq!(enc.fixed, fresh.fixed, "the same session id");
+        assert_eq!(enc.chunks, fresh.chunks);
+        // Another journal, another claim, or a damaged file: a new seal instead.
+        assert!(resume_from_disk(&dir, b"x", &table, claim, true).is_none());
+        assert!(resume_from_disk(&dir, b"", &table, B256::repeat_byte(2), true).is_none());
+        std::fs::write(dir.join("seal.bin"), &seal[..seal.len() - 4]).unwrap();
+        assert!(resume_from_disk(&dir, b"", &table, claim, true).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // After a restart any job of the claim resumes the session another job recorded (the
+        // claim index), its own first; an index naming nothing usable is ignored.
+        let root = std::env::temp_dir().join(format!("pq-seals-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (a, b) = (B256::repeat_byte(0xaa), B256::repeat_byte(0xbb));
+        let a_dir = root.join(format!("{a:x}"));
+        std::fs::create_dir_all(&a_dir).unwrap();
+        std::fs::write(a_dir.join("seal.bin"), &seal).unwrap();
+        std::fs::write(a_dir.join("journal.bin"), b"").unwrap();
+        assert!(
+            recorded_seal(&root, b, b"", &table, claim, true).is_none(),
+            "no index yet"
+        );
+        write_claim_index(&root, claim, a).unwrap();
+        let (by_b, enc_b) = recorded_seal(&root, b, b"", &table, claim, true).expect("A's seal");
+        assert_eq!(by_b.words, checked.words);
+        assert_eq!(enc_b.fixed, fresh.fixed, "A's session");
+        assert!(recorded_seal(&root, b, b"x", &table, claim, true).is_none());
+        std::fs::write(claim_index(&root, claim), "not a job").unwrap();
+        assert!(recorded_seal(&root, b, b"", &table, claim, true).is_none());
+        assert!(
+            recorded_seal(&root, a, b"", &table, claim, true).is_some(),
+            "its own"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // The re-chunk encoder the uploader gets reproduces each plan chunk, and encodes any
+        // other split of the queries.
+        let s = risc0_evm_model::seal::Seal::parse(&checked.words).unwrap();
+        for (mask, data) in &enc.chunks {
+            let qs: Vec<usize> = (0..17).filter(|q| mask & (1 << q) != 0).collect();
+            assert_eq!(
+                &codec::encode_chunk(&s, &enc.positions, &qs, &table).unwrap(),
+                data
+            );
+        }
+        for qs in
+            zkminer_chain::pq_session::rules::split(&(0..17).collect::<Vec<_>>(), &enc.positions, 2)
+        {
+            assert!(!codec::encode_chunk(&s, &enc.positions, &qs, &table)
+                .unwrap()
+                .is_empty());
+        }
     }
 
     #[test]
