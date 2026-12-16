@@ -547,7 +547,8 @@ pub fn privileged_account_allowed() -> bool {
     std::env::var(ALLOW_PRIVILEGED_ACCOUNT_ENV).is_ok_and(|v| v.trim() == "1")
 }
 
-/// Why `zkminer run` refuses to start as `risk` ([`account_risk`]), or `None` if it starts. A
+/// Why `zkminer run` (and `zkminer simulate`, which runs requesters' guests too) refuses to start as
+/// `risk` ([`account_risk`]), or `None` if it starts. A
 /// service account (LocalSystem, LocalService, NetworkService), an administrator under a service
 /// logon, and an account that could not be told (`Err`: fail closed) are refused unless `allowed`
 /// ([`ALLOW_PRIVILEGED_ACCOUNT_ENV`]); an administrator's console is not refused
@@ -581,7 +582,7 @@ pub fn account_refusal(risk: &io::Result<Option<AccountRisk>>, allowed: bool) ->
     }
 }
 
-/// For `zkminer run`, once logging is up: pages the operator of an account it was allowed to start
+/// For `zkminer run` and `zkminer simulate`, once logging is up: pages the operator of an account it was allowed to start
 /// as ([`account_refusal`]) or of an elevated console, which it starts as anyway, and warns of an
 /// administrator's console that is not elevated.
 pub fn page_account_risk() {
