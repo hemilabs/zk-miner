@@ -4056,6 +4056,20 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                     "Execute (sizing) request {request_id} ({} bytes ELF)",
                     elf.len()
                 );
+                // A crafted ELF is refused from its program headers alone, before the server, the
+                // confinement or the CPU prover (about 7 GiB, built on a worker's first request) is
+                // paid for. `run_execute_sp1` checks again, for any other caller.
+                if let Err(e) = refuse_oversized_elf(&elf) {
+                    write_message(
+                        &mut stdout,
+                        &WorkerResponse::Error {
+                            request_id,
+                            kind: ErrorKind::InvalidInput,
+                            message: e.to_string(),
+                        },
+                    )?;
+                    continue;
+                }
                 // A worker that proves starts its server before it confines itself (which takes
                 // `connect` away); one that only measures keeps no socket at all.
                 let keep_server = !sp1_measure_only();
@@ -4197,6 +4211,20 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                     "ProgramId request {request_id} ({} bytes ELF): SP1 setup on the CPU",
                     elf.len()
                 );
+                // A crafted ELF is refused from its program headers alone, before the server, the
+                // confinement or the CPU prover (about 7 GiB, built on a worker's first request) is
+                // paid for. `sp1_program_id` checks again, for any other caller.
+                if let Err(e) = refuse_oversized_elf(&elf) {
+                    write_message(
+                        &mut stdout,
+                        &WorkerResponse::Error {
+                            request_id,
+                            kind: ErrorKind::InvalidInput,
+                            message: e.to_string(),
+                        },
+                    )?;
+                    continue;
+                }
                 // A worker that proves starts its server before it confines itself (which takes
                 // `connect` away); one that only measures keeps no socket at all.
                 let keep_server = !sp1_measure_only();
@@ -6127,6 +6155,50 @@ mod oversized_elf_tests {
         let mut big_endian = elf64(1, 16);
         big_endian[5] = 2;
         assert!(refuse_oversized_elf(&big_endian).is_err());
+    }
+
+    /// The Execute and ProgramId arms refuse a crafted ELF first: before they start the server,
+    /// prewarm, confine the worker or build the CPU prover.
+    #[test]
+    fn the_guest_arms_refuse_a_crafted_elf_before_any_setup() {
+        let source = include_str!("main.rs");
+        let worker_loop = source
+            .split_once(
+                "
+fn run_worker_loop(",
+            )
+            .unwrap()
+            .1;
+        let worker_loop = &worker_loop[..worker_loop
+            .find(
+                "
+fn ",
+            )
+            .unwrap()];
+        for arm in ["WorkerCommand::Execute {", "WorkerCommand::ProgramId {"] {
+            let body = worker_loop.split_once(arm).unwrap().1;
+            let body = &body[..body
+                .find(
+                    "
+            WorkerCommand::",
+                )
+                .unwrap()];
+            let refuse = body.find("refuse_oversized_elf(&elf)").expect(arm);
+            for setup in [
+                "get_prover!(",
+                "make_room_for_cpu_prover(",
+                "guest_may_run(",
+                "cpu_prover(",
+            ] {
+                if let Some(at) = body.find(setup) {
+                    assert!(refuse < at, "{arm}: {setup} before the ELF check");
+                }
+            }
+            assert!(
+                body[refuse..].contains("kind: ErrorKind::InvalidInput"),
+                "{arm}"
+            );
+        }
     }
 }
 
