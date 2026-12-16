@@ -204,7 +204,9 @@ jobs:
           set -euo pipefail
           rev=$(sed -n 's/^risc0-zkvm = { git = "https:\/\/github.com\/hemilabs\/risc0", rev = "\([0-9a-f]*\)" }.*/\1/p' Cargo.toml)
           [ -n "$rev" ] || { echo "::error::no hemilabs/risc0 rev in Cargo.toml"; exit 1; }
-          CARGO_TARGET_DIR="$RUNNER_TEMP/rzup-target" cargo install --locked             --git https://github.com/hemilabs/risc0 --rev "$rev"             --no-default-features --features cli,install --root ~/.risc0 rzup
+          CARGO_TARGET_DIR="$RUNNER_TEMP/rzup-target" cargo install --locked \
+            --git https://github.com/hemilabs/risc0 --rev "$rev" \
+            --no-default-features --features cli,install --root ~/.risc0 rzup
           ~/.risc0/bin/rzup install rust "$RZUP_RUST_VERSION"
           ~/.risc0/bin/rzup default rust "$RZUP_RUST_VERSION"
           ~/.risc0/bin/rzup show
