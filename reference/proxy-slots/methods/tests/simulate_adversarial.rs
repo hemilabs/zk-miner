@@ -946,8 +946,8 @@ fn providers_that_disagree_are_a_soundness_failure() {
 
 /// A guest built with risc0-zkvm 3.0 that needs two keccak batches (1000 permutations at the miner's
 /// keccak po2, 17) executes cleanly and fails every proof here (methods/tests/keccak_batches.rs). The
-/// miner refuses it before any claim, and its report says why and what to do: rebuild with 3.1.0.
-/// The same work in a guest on 3.1.0 (hostdep) simulates.
+/// miner refuses it before any claim, and its report says why and what to do: rebuild with 3.2.0.
+/// The same work in a guest on 3.2.0 (hostdep) simulates.
 #[test]
 fn a_guest_built_with_risc0_3_0_is_refused_by_name() {
     let _g = serial();
@@ -977,13 +977,13 @@ fn a_guest_built_with_risc0_3_0_is_refused_by_name() {
     assert_eq!(v["step"], "execute", "{v:#}");
     let detail = v["detail"].as_str().unwrap();
     assert!(
-        detail.contains("the guest was built with risc0-zkvm older than 3.1")
-            && detail.contains("Rebuild the guest with risc0-zkvm 3.1.0"),
+        detail.contains("the guest was built with risc0-zkvm older than 3.2")
+            && detail.contains("Rebuild the guest with risc0-zkvm 3.2.0"),
         "{detail}"
     );
     eprintln!("the 3.0 guest's verdict: {detail}");
 
-    // hostdep's mode 0xA2: the same 1000 permutations through the batcher, on 3.1.0.
+    // hostdep's mode 0xA2: the same 1000 permutations through the batcher, on 3.2.0.
     let mut a2 = vec![0xa2];
     a2.extend_from_slice(&1000u16.to_le_bytes());
     w.job(

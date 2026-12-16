@@ -1,12 +1,13 @@
 //! Whether a guest that needs two or more keccak batches can be proven here, by the risc0-zkvm its
 //! guest crates are. A guest's keccak batcher assumes one claim per run: a lone batch under the keccak
 //! circuit's control root, and the root of two or more under risc0-circuit-recursion's
-//! `ALLOWED_CONTROL_ROOT`. The pinned 3.1 prover unions the keccak proofs under its own (0xe6feef13…,
-//! recursion 4.1), which a guest built with risc0-zkvm 3.1.0 names too. A guest built with 3.0 names
-//! recursion 4.0's (0xa54dc85a…), which no union this prover makes is under: such a guest cannot be
-//! proven here, whatever the miner does, and the miner refuses it at execute, naming the cause.
+//! `ALLOWED_CONTROL_ROOT`. The pinned 3.2 prover unions the keccak proofs under its own (0x361e9e5b…,
+//! recursion 4.2), which a guest built with risc0-zkvm 3.2.0 names too. A guest built with 3.1 names
+//! recursion 4.1's (0xe6feef13…, changed by GHSA-2hwm-f3w3-mqh4) and one built with 3.0 recursion
+//! 4.0's (0xa54dc85a…), which no union this prover makes is under: such a guest cannot be proven here,
+//! whatever the miner does, and the miner refuses it at execute, naming the cause.
 //!
-//! The reference guests are on 3.1.0 (`hostdep` here); `keccak-3-0` is a control still on 3.0.5.
+//! The reference guests are on 3.2.0 (`hostdep` here); `keccak-3-0` is a control still on 3.0.5.
 //! Executing shows the difference in the claim; proving settles it. The proofs are real (risc0's CPU
 //! prover, succinct receipts, keccak po2 14: a batch of 81 permutations; about 13 minutes each in a
 //! debug build), so they are ignored by default:
@@ -68,11 +69,11 @@ fn kept_assumption_roots(elf: &[u8], input: &[u8]) -> Vec<Digest> {
 }
 
 #[test]
-fn two_batches_of_a_3_1_guest_leave_no_assumption_and_a_3_0_guests_root_stays() {
+fn two_batches_of_a_3_2_guest_leave_no_assumption_and_a_3_0_guests_root_stays() {
     assert_eq!(
         kept_assumption_roots(HOSTDEP_ELF, &hostdep_input(120)),
         vec![],
-        "the 3.1 guest's root is the prover's"
+        "the 3.2 guest's root is the prover's"
     );
     assert_eq!(
         kept_assumption_roots(KECCAK_3_0_ELF, &keccak_3_0_input(120)),
@@ -98,22 +99,22 @@ fn one_keccak_batch_proves() {
 
 #[test]
 #[ignore = "proves on the CPU"]
-fn two_keccak_batches_of_a_3_1_guest_prove() {
+fn two_keccak_batches_of_a_3_2_guest_prove() {
     let receipt = prove(HOSTDEP_ELF, &hostdep_input(120))
-        .expect("the 3.1 guest's root of two batches is the prover's");
+        .expect("the 3.2 guest's root of two batches is the prover's");
     receipt.verify(HOSTDEP_ID).unwrap();
 }
 
 #[test]
 #[ignore = "proves on the CPU"]
-fn two_keccak_batches_of_a_3_0_guest_do_not_prove_on_the_3_1_prover() {
+fn two_keccak_batches_of_a_3_0_guest_do_not_prove_on_the_3_2_prover() {
     let e = format!(
         "{:#}",
         prove(KECCAK_3_0_ELF, &keccak_3_0_input(120))
             .expect_err("the guest's root of two batches is under 3.0's control root")
     );
     eprintln!("two batches: {e}");
-    // risc0 3.1.0: "no receipt available for unresolved assumption: Assumption { claim: …,
+    // risc0 3.2.0: "no receipt available for unresolved assumption: Assumption { claim: …,
     // control_root: Digest(a54dc85a…) }": the 3.0 recursion programs' root, which no union this
     // prover makes is under.
     assert!(

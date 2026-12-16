@@ -7,7 +7,7 @@ publish = false
 
 # A negative control, pinned to the toolchain guests must NOT be built with: risc0-zkvm 3.0.5, whose
 # keccak batcher roots two or more batches under risc0-circuit-recursion 4.0's control root, which the
-# miner's 3.1 prover cannot resolve. methods/tests/keccak_batches.rs shows such a guest unprovable
+# miner's 3.2 prover cannot resolve. methods/tests/keccak_batches.rs shows such a guest unprovable
 # here, and simulate_adversarial.rs that the miner refuses it, naming the cause. Never deployed.
 [workspace]
 
