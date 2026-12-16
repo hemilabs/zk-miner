@@ -4056,6 +4056,20 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                     "Execute (sizing) request {request_id} ({} bytes ELF)",
                     elf.len()
                 );
+                // A crafted ELF is refused from its program headers alone, before the server, the
+                // confinement or the CPU prover (about 7 GiB, built on a worker's first request) is
+                // paid for. `run_execute_sp1` checks again, for any other caller.
+                if let Err(e) = refuse_oversized_elf(&elf) {
+                    write_message(
+                        &mut stdout,
+                        &WorkerResponse::Error {
+                            request_id,
+                            kind: ErrorKind::InvalidInput,
+                            message: e.to_string(),
+                        },
+                    )?;
+                    continue;
+                }
                 // A worker that proves starts its server before it confines itself (which takes
                 // `connect` away); one that only measures keeps no socket at all.
                 let keep_server = !sp1_measure_only();
@@ -4197,6 +4211,20 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                     "ProgramId request {request_id} ({} bytes ELF): SP1 setup on the CPU",
                     elf.len()
                 );
+                // A crafted ELF is refused from its program headers alone, before the server, the
+                // confinement or the CPU prover (about 7 GiB, built on a worker's first request) is
+                // paid for. `sp1_program_id` checks again, for any other caller.
+                if let Err(e) = refuse_oversized_elf(&elf) {
+                    write_message(
+                        &mut stdout,
+                        &WorkerResponse::Error {
+                            request_id,
+                            kind: ErrorKind::InvalidInput,
+                            message: e.to_string(),
+                        },
+                    )?;
+                    continue;
+                }
                 // A worker that proves starts its server before it confines itself (which takes
                 // `connect` away); one that only measures keeps no socket at all.
                 let keep_server = !sp1_measure_only();
@@ -4682,12 +4710,84 @@ fn cpu_prover(
     slot.as_ref()
 }
 
+/// The most bytes an ELF's loadable segments may span in memory, summed over every `PT_LOAD`: 1 GiB.
+///
+/// SP1's ELF decoder (`Program::from`, which `execute` and `setup` run in this process) inserts one
+/// map entry per 8 bytes of each segment's `p_memsz`, zero-filled past its file bytes, and checks
+/// the size only against 2^48-1. So a few hundred bytes of crafted ELF, measured before any claim,
+/// ask for more memory than the host has, outside every limit: the runner child's memory monitor
+/// starts later, and the measure worker has no memory ceiling on Windows or macOS. 1 GiB of segments
+/// decodes to a few GiB, inside the measurement's charge; a real guest's text, data and bss are
+/// megabytes (its heap is not a segment).
+const SP1_MAX_LOADABLE_BYTES: u64 = 1 << 30;
+
+/// Refuse an ELF whose loadable segments would decode past [`SP1_MAX_LOADABLE_BYTES`], from its
+/// program headers alone, before the SDK sees it. An ELF whose headers cannot be read here is refused
+/// too: the decoder parses the same fields, so one it accepts is one this reads.
+fn refuse_oversized_elf(elf: &[u8]) -> anyhow::Result<()> {
+    let total = elf_loadable_bytes(elf)
+        .ok_or_else(|| anyhow::anyhow!("invalid ELF: its program headers cannot be read"))?;
+    if total > SP1_MAX_LOADABLE_BYTES {
+        anyhow::bail!(
+            "invalid ELF: its loadable segments span {total} bytes in memory, over the {} byte limit",
+            SP1_MAX_LOADABLE_BYTES
+        );
+    }
+    Ok(())
+}
+
+/// The sum of `p_memsz` over the `PT_LOAD` program headers of a little-endian ELF32 or ELF64, or
+/// `None` if the header or a program header lies outside `elf`, or the sum overflows.
+fn elf_loadable_bytes(elf: &[u8]) -> Option<u64> {
+    const PT_LOAD: u64 = 1;
+    let u16_at = |o: usize| -> Option<u64> {
+        Some(u16::from_le_bytes(elf.get(o..o.checked_add(2)?)?.try_into().ok()?) as u64)
+    };
+    let u32_at = |o: usize| -> Option<u64> {
+        Some(u32::from_le_bytes(elf.get(o..o.checked_add(4)?)?.try_into().ok()?) as u64)
+    };
+    let u64_at = |o: usize| -> Option<u64> {
+        Some(u64::from_le_bytes(
+            elf.get(o..o.checked_add(8)?)?.try_into().ok()?,
+        ))
+    };
+    if elf.get(0..4)? != b"\x7fELF" || *elf.get(5)? != 1 {
+        return None; // not an ELF, or not little-endian
+    }
+    // (e_phoff, e_phentsize, e_phnum) and, in a program header, (p_type, p_memsz), per class.
+    let (phoff, phentsize, phnum, memsz_at, wide) = match *elf.get(4)? {
+        1 => (u32_at(0x1C)?, u16_at(0x2A)?, u16_at(0x2C)?, 0x14, false),
+        2 => (u64_at(0x20)?, u16_at(0x36)?, u16_at(0x38)?, 0x28, true),
+        _ => return None,
+    };
+    let min_entry = if wide { 0x38 } else { 0x20 };
+    if phentsize < min_entry {
+        return None;
+    }
+    let mut total: u64 = 0;
+    for i in 0..phnum {
+        let at = usize::try_from(phoff.checked_add(i.checked_mul(phentsize)?)?).ok()?;
+        if u32_at(at)? != PT_LOAD {
+            continue;
+        }
+        let memsz_off = at.checked_add(memsz_at)?;
+        let memsz = if wide {
+            u64_at(memsz_off)?
+        } else {
+            u32_at(memsz_off)?
+        };
+        total = total.checked_add(memsz)?;
+    }
+    Some(total)
+}
+
 /// The SP1 program id of `elf`: its verifying-key hash, in the order `vk.bytes32()` writes it (the
 /// order the prove path's binding gate decodes). Through `bytes32()`, never `bytes32_raw()`, which
 /// panics on a digest that is not exactly 31 big-endian bytes (see `decode_hex32`).
 fn sp1_program_id(cpu: &sp1_sdk::blocking::CpuProver, elf: &[u8]) -> anyhow::Result<[u8; 32]> {
     use sp1_sdk::blocking::{Elf, Prover};
     use sp1_sdk::{HashableKey, ProvingKey};
+    refuse_oversized_elf(elf)?;
     let pk = cpu
         .setup(Elf::from(elf))
         .map_err(|e| anyhow::anyhow!("SP1 setup: {e}"))?;
@@ -4702,6 +4802,7 @@ fn run_execute_sp1(
 ) -> anyhow::Result<(u64, Vec<u8>, f64, u64)> {
     use sp1_sdk::blocking::{Prover, SP1Stdin};
 
+    refuse_oversized_elf(elf)?;
     let started = Instant::now();
 
     let mut stdin = SP1Stdin::new();
@@ -6002,6 +6103,102 @@ mod macos_zs3d_tests {
         let f = body_of(include_str!("main.rs"), "spawn_command_reader");
         assert!(f.contains("read_message::<_, WorkerCommand>(&mut stdin)"));
         assert!(f.contains("if tx.send(next).is_err() || last {"));
+    }
+}
+
+#[cfg(test)]
+mod oversized_elf_tests {
+    use super::{elf_loadable_bytes, refuse_oversized_elf, SP1_MAX_LOADABLE_BYTES};
+
+    /// A little-endian ELF64 header with one program header at 0x40 of type `p_type` and `p_memsz`.
+    fn elf64(p_type: u32, memsz: u64) -> Vec<u8> {
+        let mut b = vec![0u8; 0x40 + 0x38];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2; // ELFCLASS64
+        b[5] = 1; // little-endian
+        b[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes()); // e_phoff
+        b[0x36..0x38].copy_from_slice(&0x38u16.to_le_bytes()); // e_phentsize
+        b[0x38..0x3A].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        b[0x40..0x44].copy_from_slice(&p_type.to_le_bytes());
+        b[0x40 + 0x28..0x40 + 0x30].copy_from_slice(&memsz.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn the_real_guest_is_far_under_the_limit() {
+        let total = elf_loadable_bytes(super::FIBONACCI_SP1_GUEST_ELF).unwrap();
+        assert!(total > 0 && total < 64 << 20, "{total}");
+        refuse_oversized_elf(super::FIBONACCI_SP1_GUEST_ELF).unwrap();
+    }
+
+    #[test]
+    fn a_tiny_elf_asking_for_a_terabyte_is_refused_before_the_sdk_sees_it() {
+        let crafted = elf64(1, 1 << 40);
+        assert_eq!(elf_loadable_bytes(&crafted), Some(1 << 40));
+        let e = refuse_oversized_elf(&crafted).unwrap_err().to_string();
+        assert!(e.contains("loadable segments"), "{e}");
+        refuse_oversized_elf(&elf64(1, SP1_MAX_LOADABLE_BYTES)).unwrap();
+        // Only PT_LOAD counts.
+        refuse_oversized_elf(&elf64(4, 1 << 40)).unwrap();
+    }
+
+    #[test]
+    fn unreadable_headers_are_refused_and_never_panic() {
+        assert!(refuse_oversized_elf(b"").is_err());
+        assert!(refuse_oversized_elf(b"not an elf at all").is_err());
+        let mut far = elf64(1, 16);
+        far[0x20..0x28].copy_from_slice(&u64::MAX.to_le_bytes()); // e_phoff past the end
+        assert!(refuse_oversized_elf(&far).is_err());
+        let mut short = elf64(1, 16);
+        short.truncate(0x50); // the program header is cut off
+        assert!(refuse_oversized_elf(&short).is_err());
+        let mut big_endian = elf64(1, 16);
+        big_endian[5] = 2;
+        assert!(refuse_oversized_elf(&big_endian).is_err());
+    }
+
+    /// The Execute and ProgramId arms refuse a crafted ELF first: before they start the server,
+    /// prewarm, confine the worker or build the CPU prover.
+    #[test]
+    fn the_guest_arms_refuse_a_crafted_elf_before_any_setup() {
+        let source = include_str!("main.rs");
+        let worker_loop = source
+            .split_once(
+                "
+fn run_worker_loop(",
+            )
+            .unwrap()
+            .1;
+        let worker_loop = &worker_loop[..worker_loop
+            .find(
+                "
+fn ",
+            )
+            .unwrap()];
+        for arm in ["WorkerCommand::Execute {", "WorkerCommand::ProgramId {"] {
+            let body = worker_loop.split_once(arm).unwrap().1;
+            let body = &body[..body
+                .find(
+                    "
+            WorkerCommand::",
+                )
+                .unwrap()];
+            let refuse = body.find("refuse_oversized_elf(&elf)").expect(arm);
+            for setup in [
+                "get_prover!(",
+                "make_room_for_cpu_prover(",
+                "guest_may_run(",
+                "cpu_prover(",
+            ] {
+                if let Some(at) = body.find(setup) {
+                    assert!(refuse < at, "{arm}: {setup} before the ELF check");
+                }
+            }
+            assert!(
+                body[refuse..].contains("kind: ErrorKind::InvalidInput"),
+                "{arm}"
+            );
+        }
     }
 }
 

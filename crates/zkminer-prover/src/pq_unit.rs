@@ -442,12 +442,61 @@ fn kill_unit(pid: u32, starttime: Option<u64>) {
     }
 }
 
-#[cfg(not(unix))]
+// Windows has no process groups: the unit itself is terminated, under the same identity check the
+// proving watchdog uses. Its end of the pipes closes with it, so the blocked `recv` returns.
+#[cfg(windows)]
+fn kill_unit(pid: u32, starttime: Option<u64>) {
+    if crate::memory::terminate_if_our_worker(pid, starttime) {
+        tracing::warn!("CPU unit pid {pid} passed its watchdog: killed it");
+    } else {
+        tracing::warn!(
+            "CPU unit pid {pid} passed its watchdog, but it is no longer our worker (exited, and \
+             the number may have been reused): not killed"
+        );
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn kill_unit(_pid: u32, _starttime: Option<u64>) {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The watchdog kills what it guards on every platform it builds for: on Windows it once did
+    /// nothing, so a stuck unit held its Rewrap, and every one queued behind it, past their deadlines.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn the_watchdog_kills_a_stuck_unit() {
+        #[cfg(unix)]
+        let mut stuck = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let mut stuck = std::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let watchdog = Watchdog::arm(stuck.id(), Duration::from_millis(200));
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = stuck.try_wait().unwrap() {
+                break status;
+            }
+            if started.elapsed() > Duration::from_secs(20) {
+                let _ = stuck.kill();
+                panic!("the watchdog did not kill the stuck process");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(!status.success(), "{status:?}");
+        assert!(
+            watchdog.disarm(),
+            "the watchdog should report that it fired"
+        );
+    }
 
     #[test]
     fn a_unit_without_a_binary_says_what_to_install() {

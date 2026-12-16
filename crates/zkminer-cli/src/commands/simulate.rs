@@ -1701,6 +1701,14 @@ pub async fn run(config_path: Option<&Path>, opts: SimulateOptions) -> Result<()
     // workers that run the job's guest below.
     #[cfg(windows)]
     super::run::protect_secrets(&config);
+    // An account `main` let start (allowed by the operator, or an elevated console): say so. And
+    // the privileges `main` removed from this process (and so from its workers), or a page if it
+    // could not and was told to start anyway, as `zkminer run` logs them.
+    #[cfg(windows)]
+    {
+        zkminer_prover::windows_sandbox::page_account_risk();
+        zkminer_prover::windows_account::log_startup_strip();
+    }
     // No key is read (the client signs with a throwaway one), so none must reach a worker either.
     if config.wallet.key_source == "env" {
         zkminer_config::wallet::scrub_env_var(&config.wallet.key_env_var);

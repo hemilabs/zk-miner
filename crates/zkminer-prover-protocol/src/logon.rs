@@ -13,6 +13,11 @@
 //! the first of [`MARKERS`] the token holds enabled. Not the session's logon SID: the window
 //! station and desktop are granted to it, and a worker without it fails to start
 //! (`STATUS_DLL_INIT_FAILED`, `user32` cannot attach to the desktop).
+//!
+//! Every local logon holds these groups, other users' included, so the marker is never granted on
+//! its own: [`marker_ace`] grants it only to a token that is also this user's (a conditional entry,
+//! `Member_of` this user's SID). Another account of the PC holds the marker but not the user, and
+//! gets nothing.
 
 use std::ffi::c_void;
 use std::io;
@@ -25,6 +30,7 @@ const TOKEN_DUPLICATE: u32 = 0x0002;
 const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
 const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
+const TOKEN_USER: u32 = 1;
 const TOKEN_GROUPS: u32 = 2;
 const TOKEN_DEFAULT_DACL: u32 = 6;
 const TOKEN_APP_CONTAINER_SID: u32 = 31;
@@ -243,6 +249,33 @@ pub fn marker_sid() -> io::Result<String> {
     Ok(find_marker(&groups)?.1)
 }
 
+/// The user SID of `token`, as a string.
+fn user_sid_of(token: &OwnedHandle) -> io::Result<String> {
+    let user = token_information(token, TOKEN_USER)?;
+    // SAFETY: TOKEN_USER: one SID_AND_ATTRIBUTES, pointing into the buffer.
+    let entry = unsafe { *(user.as_ptr() as *const SidAndAttributes) };
+    sid_string(entry.sid)
+}
+
+/// The SDDL entry granting `rights` to the marker: a conditional one, for a token that is also this
+/// user's (`user`). The marker groups are in every local logon's token, so on its own the entry
+/// would grant `rights` to every other account of the PC as well; a Low worker of this user holds
+/// the marker deny-only, which no allow entry matches.
+pub fn marker_ace(rights: &str, marker: &str, user: &str) -> String {
+    format!("(XA;;{rights};;;{marker};(Member_of {{SID({user})}}))")
+}
+
+/// [`marker_ace`] for this process: its marker and its user.
+pub fn own_marker_ace(rights: &str) -> io::Result<String> {
+    let token = own_token(TOKEN_QUERY)?;
+    let groups = token_information(&token, TOKEN_GROUPS)?;
+    Ok(marker_ace(
+        rights,
+        &find_marker(&groups)?.1,
+        &user_sid_of(&token)?,
+    ))
+}
+
 /// A primary token for a GPU worker: this process's, with the marker SID deny-only (it then matches
 /// no allow entry). For `CreateProcessAsUserW`, which takes a restricted copy of the caller's own
 /// token without any privilege.
@@ -322,8 +355,8 @@ fn narrow_token(token: &OwnedHandle) -> io::Result<bool> {
     }
     let groups = token_information(&token, TOKEN_GROUPS)?;
     let sddl = format!(
-        "D:(A;;GA;;;SY)(A;;GA;;;{})(A;;GA;;;{})(A;;0x100000;;;OW)",
-        find_marker(&groups)?.1,
+        "D:(A;;GA;;;SY){}(A;;GA;;;{})(A;;0x100000;;;OW)",
+        marker_ace("GA", &find_marker(&groups)?.1, &user_sid_of(token)?),
         sid_string(package_sid)?
     );
     let text: Vec<u16> = sddl.encode_utf16().chain([0]).collect();

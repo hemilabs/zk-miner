@@ -862,7 +862,8 @@ Worth knowing:
   NetworkService (NSSM's default is LocalSystem): a guest that broke out of a worker would have
   that account's rights, and under LocalSystem the miner could not keep any worker from its key.
   It refuses an administrator's account as a service too (UAC filters no service logon), and a
-  start that cannot tell which account it runs as.
+  start that cannot tell which account it runs as. `zkminer simulate`, which runs requesters'
+  guests as well, refuses the same accounts.
   `ZKMINER_DANGEROUSLY_ALLOW_PRIVILEGED_ACCOUNT=1` runs it anyway, paged at every start. An
   elevated (administrator) console is paged (`PAGE: ELEVATED`), not refused, and so is an
   administrator's OpenSSH, WinRM or PsExec logon or a "highest privileges" scheduled task (only a
