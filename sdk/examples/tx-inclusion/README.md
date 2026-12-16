@@ -9,7 +9,7 @@ that they really are in that Hemi block. The statement, the journal and `W` are 
 | path | what |
 |---|---|
 | `reference/tx-inclusion/statement/` | `hemiprove-tx-inclusion`: the statement (`run(input) -> journal`), `Statement` with the requester's helpers, and, with feature `builder`, the transactions trie (`trie`), the transaction encoder (`txenc`) and `build_witness`. Tested against real Hemi testnet blocks (`tests/fixtures`) |
-| `reference/tx-inclusion/guest/` | the risc0 guest (risc0-zkvm 3.1.0, its own workspace and lockfile): reads `abi.encode(jobId, prover) ‖ W`, runs the statement, commits the journal or panics |
+| `reference/tx-inclusion/guest/` | the risc0 guest (risc0-zkvm 3.2.0, its own workspace and lockfile): reads `abi.encode(jobId, prover) ‖ W`, runs the statement, commits the journal or panics |
 | `reference/tx-inclusion/methods/` | builds the guest with risc0-build; `examples/export-guest.rs` writes its program binary and prints its image id |
 | `sdk/examples/tx-inclusion/` | this builder (wasm32) |
 

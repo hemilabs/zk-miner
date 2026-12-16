@@ -26,7 +26,7 @@
 #     dump tests load each library on the Metal device (no GPU work). Every metallib a dump writes must be byte-identical to one the worker embeds,
 #     else the risc0 tree is not the one the worker was built from and nothing is built. recursion has
 #     no dump test: its units come from its sys crate's lib.rs and the worker's recursion metallib.
-# Environment: RISC0_DIR (default <zk-miner>/../deps/risc0-3.1), AOT_DUMP_TARGET, AOT_JOBS (units built
+# Environment: RISC0_DIR (default <zk-miner>/../deps/risc0-3.2), AOT_DUMP_TARGET, AOT_JOBS (units built
 # at once, default 3; ~2.2 GB of RAM for the rv32im one), AOT_MACOS_MIN (default this Mac's major.0).
 # Needs metal-tt (the Metal toolchain; source env.sh) and python3. Units built: everything but
 # keccakstrict and the recursion revert variants (knob paths; they still compile at first use).
@@ -90,7 +90,7 @@ if [ ${#arches[@]} = 0 ]; then
   a=$("$worker" --metal-arch 2>/dev/null) || { echo "build-metal-aot: $worker --metal-arch failed" >&2; exit 1; }
   arches=("$a")
 fi
-RISC0_DIR=${RISC0_DIR:-$(cd "$repo/.." && pwd)/deps/risc0-3.1}
+RISC0_DIR=${RISC0_DIR:-$(cd "$repo/.." && pwd)/deps/risc0-3.2}
 AOT_DUMP_TARGET=${AOT_DUMP_TARGET:-$repo/target/aot-dump}
 AOT_JOBS=${AOT_JOBS:-3}
 AOT_MACOS_MIN=${AOT_MACOS_MIN:-$(sw_vers -productVersion | cut -d. -f1).0}

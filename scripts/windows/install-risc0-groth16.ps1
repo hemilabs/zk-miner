@@ -1,6 +1,6 @@
 # Install RISC Zero's `risc0-groth16` component on Windows, where rzup does not run.
 #
-# Every risc0 proof ends in a Groth16 wrap, which needs this component's files (~5.3 GB
+# Every risc0 proof ends in a Groth16 wrap, which needs this component's files (~6.5 GB
 # unpacked). On Linux, `rzup install risc0-groth16` provides them. This does what rzup does
 # for that component: read its distribution manifest, download the archive the manifest names
 # by SHA-256, check the hash, and unpack it where rzup would, which is where the prover looks:
@@ -12,7 +12,7 @@
 #
 # Usage: powershell -ExecutionPolicy Bypass -File scripts\install-risc0-groth16.ps1
 
-param([string]$Version = '0.1.0')
+param([string]$Version = '0.3.0')
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is far slower with it
 
@@ -36,7 +36,7 @@ $work = Join-Path ([IO.Path]::GetTempPath()) "risc0-groth16-$Version-$PID"
 New-Item -ItemType Directory $work | Out-Null
 try {
     $archive = Join-Path $work 'risc0-groth16.tar.xz'
-    Write-Host "Downloading risc0-groth16 $Version (~2.3 GB)..."
+    Write-Host "Downloading risc0-groth16 $Version (~2.6 GB)..."
     Invoke-WebRequest "$base/sha256/$sha256" -OutFile $archive
     $actual = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
     if ($actual -ne $sha256) { throw "SHA-256 mismatch: expected $sha256, got $actual" }

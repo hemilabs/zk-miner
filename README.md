@@ -36,24 +36,31 @@ export PATH="$HOME/.risc0/bin:$PATH"
 rzup install rust
 ```
 
-Running needs RISC Zero's `risc0-groth16` component, version 0.2.0 for risc0 3.1 (the Groth16
-proving key of the 2026-10-20 setup; 5.8 GB installed), but not `rzup`: the risc0 worker installs
+Running needs RISC Zero's `risc0-groth16` component, version 0.3.0 for risc0 3.2 (the Groth16
+proving key of the 2026-12-01.1 setup; 6.5 GB installed), but not `rzup`: the risc0 worker installs
 it in its one-time setup, before the miner claims any risc0 job, when
-`~/.risc0/extensions/v0.2.0-risc0-groth16` (or `RISC0_GROTH16_DIR`) does not hold it. It downloads
-the 2.4 GB archive rzup itself uses from RISC Zero's artifact store and checks its SHA-256
+`~/.risc0/extensions/v0.3.0-risc0-groth16` (or `RISC0_GROTH16_DIR`) does not hold it. It downloads
+the 2.6 GB archive rzup itself uses from RISC Zero's artifact store and checks its SHA-256
 (`crates/zkminer-prove-risc0/src/groth16_component.rs`). `rzup install risc0-groth16` installs the
-same files. risc0 3.1 refuses the 3.0 component (`v0.1.0-risc0-groth16`), which can be deleted.
+same files. risc0 3.2 refuses the 3.1 and 3.0 components (`v0.2.0-risc0-groth16`,
+`v0.1.0-risc0-groth16`), which can be deleted.
 
-### risc0 3.1 and the on-chain verifier
+### risc0 3.2 and the on-chain verifier
 
-zk-miner builds against risc0 **3.1** (risc0-zkvm 3.1.0, risc0-groth16 3.0.6,
-risc0-circuit-recursion 4.1.0; the GHSA-g6qg-9j8p-7j87 circuit and verifier fixes). Its Groth16
-seals carry the selector `0xe71e6620` and go on chain as risc0-ethereum-contracts 3.1.0's
-`encode_seal` makes them: 260 bytes, the selector then the 256-byte proof. The HemiProve deployment
-of 2026-11-16 on Hemi testnet (743111) verifies exactly these: its `risczero.groth16.v1` adapter wraps
-a risc0-ethereum v3.1.0 `RiscZeroGroth16Verifier` (`SELECTOR()` `0xe71e6620`). risc0 3.0 receipts
-(selector `0x73c457ba`) are refused there, and zkminer refuses to claim risc0 jobs with a 3.0
-selector (`prover.risc0_groth16_selector` left over in an old config: remove it).
+zk-miner builds against risc0 **3.2** (risc0-zkvm 3.2.0, risc0-groth16 3.0.7,
+risc0-circuit-recursion 4.2.0; the GHSA-2hwm-f3w3-mqh4 fix, which changed the control root, the
+Groth16 verifier parameters and the Keccak identity stage's control ID and root). Its Groth16 seals
+carry the selector `0x2f34b762` and go on chain as risc0-ethereum-contracts 3.2.0's `encode_seal`
+makes them: 260 bytes, the selector then the 256-byte proof. Only a risc0-ethereum v3.2.0
+`RiscZeroGroth16Verifier` (`SELECTOR()` `0x2f34b762`) accepts them, and it accepts no receipt of
+risc0 3.1 (`0xe71e6620`) or 3.0 (`0x73c457ba`); zkminer refuses to claim risc0 jobs with an older
+selector (`prover.risc0_groth16_selector` left over in an old config: remove it). The HemiProve
+deployment of 2026-11-16 on Hemi testnet (743111) still routes `risczero.groth16.v1` to a v3.1.0
+verifier, and its Keccak STARK verifier pins 3.1's constants: until the risc0 3.2 verifiers are
+deployed there and pinned in `crates/zkminer-chain/src/deployment.rs` (placeholders until then),
+this zkminer refuses every RISC Zero claim. A risc0-zkvm 3.1 or 3.0 worker is refused at the
+handshake (protocol 21), and a guest built with risc0-zkvm older than 3.2 that needs two or more
+keccak batches cannot be proven (its requester rebuilds it with 3.2.0).
 
 On macOS the Groth16 wrap runs natively on the Metal GPU (no Docker, no x86 host). risc0 falls back
 to its Docker prover only if Metal is unavailable or one of `RISC0_METAL=0`,
@@ -61,12 +68,12 @@ to its Docker prover only if Metal is unavailable or one of `RISC0_METAL=0`,
 
 Before claiming any risc0 job, `zkminer run` checks the chain end to end: the adapter and verifier
 code against their pins, `SELECTOR()` against the build's selector, and an `eth_call` of
-`Registry.verifyProof` with a known-good risc0 3.1 receipt from the Metal worker
+`Registry.verifyProof` with a known-good risc0 3.2 receipt of the fibonacci guest
 (`zkminer_chain::deployment::risc0_preflight`; `ZKMINER_SKIP_RISC0_RECEIPT_PREFLIGHT=1` skips that
 call).
 
 Workers and the CLI must come from the same tree: the CLI refuses a worker with another protocol
-version or another risc0 (`risc0-zkvm 3.0.x`) at the handshake.
+version or another risc0 (`risc0-zkvm 3.1.x`, `3.0.x`) at the handshake.
 
 ## Build
 
@@ -261,7 +268,7 @@ The RISC Zero worker also runs on Apple Silicon Macs, on the GPU through Metal:
 `zkminer-prove-risc0-metal`. It is built from the Metal port of the risc0 3.1 fork, which
 `Cargo.toml`'s `[patch.crates-io]` pins by git rev (hemilabs/risc0 branch `zkminer/metal-3.1`:
 hemilabs `release-3.1`, risc0 v3.1.0, with the Metal port merged onto it; one pin for every
-platform). `make -f Makefile.mac RISC0_SRC=local` builds against a checkout at `../deps/risc0-3.1`
+platform). `make -f Makefile.mac RISC0_SRC=local` builds against a checkout at `../deps/risc0-3.2`
 instead (`RELEASE-DEPS.md`). The
 segment proofs, the recursion and the Groth16 wrap run on the GPU (two steps still run on the CPU
 for now: the rv32im witness generation and the last recursion step before the wrap), and neither
@@ -275,8 +282,8 @@ The macOS beta ships as `zkminer-<version>-macos-arm64.tar.gz`, built by
 with **16 GB or more**. It contains the CLI, the Metal worker, an installer, a
 smoke test (`tools/macos-smoke.sh`, run from the kit folder after `./install.sh --with-groth16`) and a
 README. It has no offline GPU pipeline archives (its `metal-aot/` is empty). The kit is about
-0.2 GB; the Groth16 component adds 5.8 GB (5.4 GiB), and about 8.3 GB must be free while it installs
-(its 2.4 GB archive and the unpacked files are on disk together).
+0.2 GB; the Groth16 component adds 6.5 GB (6.0 GiB), and about 9.2 GB must be free while it installs
+(its 2.6 GB archive and the unpacked files are on disk together).
 
 ```sh
 shasum -a 256 -c --ignore-missing SHA256SUMS   # the release's SHA256SUMS, beside the tarball: "...: OK"
@@ -299,7 +306,7 @@ the kit's `BUILDINFO` names its version and commit, and `zkminer help` lists the
   `SHA256SUMS` and removes `com.apple.quarantine` from the files it installs. To run a binary from the
   kit directly, use `xattr -d com.apple.quarantine <file>`, or System Settings → Privacy & Security →
   Open Anyway. Over SSH a quarantined binary hangs without output instead of showing a dialog.
-- **Groth16 component.** It is not in the kit (2.4 GB). The worker downloads it at its first warm-up,
+- **Groth16 component.** It is not in the kit (2.6 GB). The worker downloads it at its first warm-up,
   checked against its pinned SHA-256; `./install.sh --with-groth16` fetches it at install time instead.
 - **First start.** Every Mac compiles its GPU pipelines once, at the worker's first start: about a
   minute on an M5 Max (60.3 s measured for the beta) and longer on base M1-M4 chips. Later starts
@@ -441,7 +448,7 @@ job's deadline (it allows the warm-up an hour); `mac-install-worker` does the sa
 
 The Metal worker wraps STARKs in Groth16 natively on the GPU (no Docker, no x86 emulation). It needs
 RISC Zero's `risc0-groth16` component, which it downloads in its one-time setup like the other
-workers (`~/.risc0/extensions/v0.2.0-risc0-groth16`, or `RISC0_GROTH16_DIR`). A wrap takes
+workers (`~/.risc0/extensions/v0.3.0-risc0-groth16`, or `RISC0_GROTH16_DIR`). A wrap takes
 1.58 s on the M5 Max (1.72-1.74 s under a 4 or 8 GiB budget) and peaks at 5.6 GB of GPU memory
 (3.9 GB under a 4 GiB budget, where the prover takes its smallest layout); the worker keeps the
 ~4.1 GB proving key loaded between proofs only when the working-set limit has room for it beside a
@@ -531,7 +538,8 @@ chain zkminer knows (743111), `run` checks the addresses, their wiring and their
 against the live deployment; a mismatch starts the miner without claiming anything (it
 still drives locks it already holds) and logs a `PAGE:` line naming the difference, so
 fix `[contracts]` and restart. On 743111 the live deployment is the 2026-11-16 one (router
-`0xD931725db336B57dBB9A3123F2238A4FE3c6Ed58`, risc0 3.1 verifier). Log scans start at block
+`0xD931725db336B57dBB9A3123F2238A4FE3c6Ed58`, risc0 3.1 verifier, which this risc0 3.2 build's
+proofs do not satisfy: see "risc0 3.2 and the on-chain verifier"). Log scans start at block
 7226094, the deployment's first block (`chain.scan_from_block`).
 
 Every older 743111 stack is abandoned. A config that still names the 2026-10-29 stack (router
@@ -1819,9 +1827,10 @@ On a Mac, build the Metal worker (`--features metal --bin zkminer-prove-risc0-me
   prover and then as an unstaked address, with an unknown `RISC0_EXECUTOR` that the worker must
   ignore. It checks every job's verdict, that exactly the claimable jobs would be claimed, that
   every measured cycle count is a power of two, and that nothing was sent.
-- **`fulfils_with_a_replayed_receipt`** (CPU only) mines for real on a risc0 3.1 Groth16 receipt
-  that the Metal worker made (the fibonacci guest), which the deployed v3.1.0 verifier accepts: the
-  mock worker replays the receipt instead of proving. It requires exactly the claimable jobs to be claimed and then fulfilled in a
+- **`fulfils_with_a_replayed_receipt`** (CPU only) mines for real on a risc0 3.2 Groth16 receipt
+  of the fibonacci guest, which a v3.2.0 verifier accepts (until one is deployed on 743111, a
+  stand-in on the fork: `ZKMINER_LOCALNET_RISC0_VERIFIER_CODE`): the mock worker replays the
+  receipt instead of proving. It requires exactly the claimable jobs to be claimed and then fulfilled in a
   later transaction, the exclusive and over-collateralised jobs never even dispatched, nothing
   released, and no collateral left locked.
 - **`holds_its_lock_through_a_pause`**: a lock held while the router pauses is kept, then

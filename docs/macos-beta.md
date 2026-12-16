@@ -378,19 +378,19 @@ what a kit with archives would ship, if one is built on a Mac. Shipping one is a
 
 ## Groth16 component
 
-- **Never bundled** (a 2.4 GB download, 5.8 GB = 5,812,781,917 bytes installed, 5.4 GiB in `du -h`).
+- **Never bundled** (a 2.6 GB download, 6.5 GB = 6,485,376,977 bytes installed, 6.1G in `du -h`).
   `check-macos-release.sh` fails if a component file or a tarball over 1 GiB shows up. While it
   installs, the archive and the unpacked staging directory coexist (`groth16_component.rs` and
-  `install.sh` delete the archive after the unpack): 8.2 GB, so the kit README asks for about 8.3 GB
+  `install.sh` delete the archive after the unpack): 9.1 GB, so the kit README asks for about 9.2 GB
   free.
 - **The worker gets it** (`groth16_component.rs`), as on Linux: at its first Warmup (the miner and
   `zkminer benchmark` send it), from RISC Zero's artifact store, SHA-256 pinned. It unpacks into a
-  staging directory and renames that into `~/.risc0/extensions/v0.2.0-risc0-groth16` under rzup's
+  staging directory and renames that into `~/.risc0/extensions/v0.3.0-risc0-groth16` under rzup's
   lock file.
 - **`install.sh --with-groth16`** fetches the same URL ahead of time (`BUILDINFO` `groth16_url`, which
   the check script verifies is the string pinned in the worker binary). curl resumes a cut download.
   The script checks the SHA-256 before it unpacks and installs into the same directory by rename,
-  holding the worker's lock file (`~/.risc0/tmp/.risc0-groth16-0.2.0.lock`, flock(2) taken through
+  holding the worker's lock file (`~/.risc0/tmp/.risc0-groth16-0.3.0.lock`, flock(2) taken through
   perl), so it and a worker installing at the same moment never both replace the directory; the one
   that comes second finds it complete (`test-assemble-macos.sh` case 6). A failed copy or unpack
   leaves no partial file (case 7).

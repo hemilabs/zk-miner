@@ -16,9 +16,12 @@
 //! `docs/metal-port-notes/B9-CHAIN.md`) from the live 743111 code at block 7234324, and then checked
 //! against the pin files at 8e1808b: `the_pins_match_the_contracts_repo` (run with
 //! `ZKMINER_CONTRACTS_REPO=<checkout>`) requires every pin here to appear in them. On top of the pins,
-//! risc0 3.0 seals (0x73c457ba) are refused by selector ([`risc0_verifier_pin`]), a config naming an
-//! abandoned 743111 stack is refused ([`abandoned_stack_refusal`]), and before the first RISC Zero claim
-//! `Registry.verifyProof` must accept a known-good risc0 3.1 receipt ([`risc0_preflight`]).
+//! risc0 3.0 and 3.1 seals (0x73c457ba, 0xe71e6620) are refused by selector ([`risc0_verifier_pin`]), a
+//! config naming an abandoned 743111 stack is refused ([`abandoned_stack_refusal`]), and before the first
+//! RISC Zero claim `Registry.verifyProof` must accept a known-good risc0 3.2 receipt
+//! ([`risc0_preflight`]). The risc0 3.2 verifier pins that wait on deployments are placeholders
+//! ([`pins::RISC0_V3_2_GROTH16_VERIFIER`], [`Risc0StarkPins::Pending`]) that refuse those proof
+//! systems.
 
 use alloy::primitives::{address, b256, keccak256, Address, B256};
 use alloy::providers::Provider;
@@ -88,13 +91,24 @@ pub mod pins {
         b256!("dc362a202817f67a52ef910bf022660f3723a4b7fc5e451f9799be71fb7b0a89");
     pub const RISC0_GROTH16_ADAPTER_SIZE: usize = 1939;
     pub const RISC0_GROTH16_ADAPTER_IMMUTABLES: [usize; 3] = [101, 526, 1245];
-    /// risc0-ethereum v3.1.0 RiscZeroGroth16Verifier runtime (immutables filled, raw keccak, 4,611 B):
-    /// `RISC_ZERO_V3_1_GROTH16_RUNTIME`. v3.1.0 fixes GHSA-mm6c-35cm-g4x2, under which the v3.0
-    /// verifier (0x0d2be77d…, SELECTOR 0x73c457ba) accepts a forged receipt for any claim.
-    pub const RISC0_V3_1_GROTH16_VERIFIER: B256 =
-        b256!("26e455ef699495f789d6b9956244b62c4ed95dc3c2d81663c4b13ce14fd81c0c");
-    /// Its `SELECTOR()`: the first 4 bytes of the risc0 3.1 Groth16ReceiptVerifierParameters digest
-    /// (`RISC_ZERO_V3_1_PARAMS_DIGEST`, e71e6620a834…), the prefix of every risc0-zkvm 3.1 seal.
+    /// The risc0-ethereum v3.2.0 RiscZeroGroth16Verifier runtime (immutables filled, raw keccak), the
+    /// verifier of risc0 3.2 receipts. risc0 3.2 fixes GHSA-2hwm-f3w3-mqh4: it changed the control
+    /// root and the Groth16 verifier parameters (the 2026-12-01.1 setup), so no receipt this build
+    /// proves verifies under the v3.1 verifier (26e455ef…, SELECTOR 0xe71e6620), and no risc0 3.1
+    /// receipt verifies under this one.
+    ///
+    /// PLACEHOLDER: `None` until the v3.2 verifier is deployed and routed by `risczero.groth16.v1`.
+    /// While it is `None`, [`super::risc0_verifier_pin`] refuses this build's selector, so neither
+    /// `risczero.groth16.v1` nor the hybrid Keccak STARK id is ever claimed (unless the operator
+    /// skips every code pin, when the on-chain `SELECTOR()` must still be 0x2f34b762), and the test
+    /// `no_risc0_3_2_pin_is_a_placeholder` fails. Fill it with the deployed runtime's keccak
+    /// (hemiprove-contracts `VerifierPins.sol`).
+    pub const RISC0_V3_2_GROTH16_VERIFIER: Option<B256> = None;
+    /// Its `SELECTOR()`: the first 4 bytes of the risc0 3.2 Groth16ReceiptVerifierParameters digest
+    /// (2f34b762b3b9…, the 2026-12-01.1 setup), the prefix of every risc0-zkvm 3.2 seal.
+    pub const RISC0_V3_2_SELECTOR: [u8; 4] = [0x2f, 0x34, 0xb7, 0x62];
+    /// The `SELECTOR()` of the risc0-ethereum v3.1 verifier: the prefix of every risc0 3.1 Groth16
+    /// seal. Kept only to name it in refusals ([`super::risc0_v3_1_refused`]).
     pub const RISC0_V3_1_SELECTOR: [u8; 4] = [0xe7, 0x1e, 0x66, 0x20];
     /// The `SELECTOR()` of the risc0-ethereum v3.0 verifier: the prefix of every risc0 3.0 Groth16
     /// seal. Kept only to name it in refusals ([`super::risc0_v3_0_refused`]): no deployment zkminer
@@ -132,42 +146,72 @@ pub mod pins {
     /// The single-leg Keccak STARK id's `proofBytes` (`RiscZeroKeccakStarkAdapter.SELECTOR`): plan
     /// risc0-full §4.3's `bytes4(sha256(abi.encode("hemiprove.risc0.keccak-stark.v1", CONTROL_ID,
     /// INNER_CONTROL_ROOT, 17, 16, 17, 32, 8, 8, 16, 16, 8)))`, recomputed in this module's tests.
-    pub const RISC0_KECCAK_STARK_SELECTOR: [u8; 4] = [0x48, 0xed, 0x06, 0x4e];
-    /// The Keccak identity program's control ID (`KECCAK_IDENTITY_CONTROL_ID`).
+    /// risc0 3.2's constants give 0x0bd8ee7e (3.1's gave 0x48ed064e).
+    pub const RISC0_KECCAK_STARK_SELECTOR: [u8; 4] = [0x0b, 0xd8, 0xee, 0x7e];
+    /// The Keccak identity program's control ID (`KECCAK_IDENTITY_CONTROL_ID`, Facts' `CONTROL_ID`)
+    /// in risc0 3.2 (3.1's was d65f139e…). zkminer-cli's tests check it against the linked
+    /// `risc0-evm-model`.
     pub const RISC0_KECCAK_IDENTITY_CONTROL_ID: B256 =
-        b256!("d65f139e939d591f009dcb3c6d8a8cf32203d769911eea913f1bb77d67f2ca52");
-    /// risc0 3.1's `ALLOWED_CONTROL_ROOT`, the inner root Facts inserts into every statement.
-    pub const RISC0_V3_1_CONTROL_ROOT: B256 =
-        b256!("e6feef13db7aed4a731c7b0852de1f5c89b137726073f625d05333184d3a551d");
+        b256!("493156dd21001e549e3d3a1e9d599109af66ad976569ef03f6ecc898e2e8dde1");
+    /// risc0 3.2's `ALLOWED_CONTROL_ROOT`, the inner root Facts inserts into every statement (3.1's
+    /// was e6feef13…). zkminer-cli's tests check it against the linked risc0.
+    pub const RISC0_V3_2_CONTROL_ROOT: B256 =
+        b256!("361e9e5b78c94f38bce5bb51b4c8c0464ade2e6b1a57500bb857a33443d0d775");
 }
 
-/// Why a risc0 3.0 seal prefix is refused: the deployment verifies risc0 3.1 receipts only.
-pub fn risc0_v3_0_refused() -> String {
+/// Why an older risc0's seal prefix is refused: this build proves risc0 3.2 receipts, which only a
+/// risc0-ethereum v3.2 verifier accepts.
+fn old_risc0_refused(version: &str, old: [u8; 4]) -> String {
     format!(
-        "risc0 3.0 Groth16 seals (SELECTOR 0x{old}) are refused: the HemiProve deployment of \
-         2026-11-16 verifies risc0-zkvm 3.1.0 receipts only (risc0-ethereum v3.1.0 verifier, \
-         SELECTOR 0x{new}), and every fulfil with a 3.0 seal would revert VerifierCallFailed. \
-         Remove prover.risc0_groth16_selector from the config so the build's own 3.1 selector is \
-         used",
-        old = alloy::hex::encode(pins::RISC0_V3_0_SELECTOR),
-        new = alloy::hex::encode(pins::RISC0_V3_1_SELECTOR),
+        "risc0 {version} Groth16 seals (SELECTOR 0x{old}) are refused: this zkminer proves \
+         risc0-zkvm 3.2 receipts (GHSA-2hwm-f3w3-mqh4), which only a risc0-ethereum v3.2 verifier \
+         (SELECTOR 0x{new}) accepts, and every fulfil with a {version} seal would revert \
+         VerifierCallFailed. Remove prover.risc0_groth16_selector from the config so the build's own \
+         3.2 selector is used",
+        old = alloy::hex::encode(old),
+        new = alloy::hex::encode(pins::RISC0_V3_2_SELECTOR),
+    )
+}
+
+/// Why a risc0 3.0 seal prefix is refused (see [`old_risc0_refused`]).
+pub fn risc0_v3_0_refused() -> String {
+    old_risc0_refused("3.0", pins::RISC0_V3_0_SELECTOR)
+}
+
+/// Why a risc0 3.1 seal prefix is refused (see [`old_risc0_refused`]).
+pub fn risc0_v3_1_refused() -> String {
+    old_risc0_refused("3.1", pins::RISC0_V3_1_SELECTOR)
+}
+
+/// Why this build's own risc0 3.2 seals have no verifier pin yet: the placeholder
+/// [`pins::RISC0_V3_2_GROTH16_VERIFIER`].
+pub fn risc0_v3_2_pin_pending() -> String {
+    format!(
+        "no risc0-ethereum v3.2 Groth16 verifier (SELECTOR 0x{}) is pinned in this zkminer yet: \
+         risc0 3.2 receipts (GHSA-2hwm-f3w3-mqh4) verify only under a v3.2 verifier, and until a \
+         zkminer release pins its deployment every risc0 Groth16 claim is refused",
+        alloy::hex::encode(pins::RISC0_V3_2_SELECTOR),
     )
 }
 
 /// The native-verifier pin (raw runtime keccak) for risc0 Groth16 seals prefixed with
-/// `seal_prefix`, or why there is none: 3.1's is [`pins::RISC0_V3_1_GROTH16_VERIFIER`]; 3.0's is
-/// refused ([`risc0_v3_0_refused`]), and so is any other selector.
+/// `seal_prefix`, or why there is none: 3.2's is [`pins::RISC0_V3_2_GROTH16_VERIFIER`] (refused
+/// while that is a placeholder, [`risc0_v3_2_pin_pending`]); 3.1's and 3.0's are refused
+/// ([`risc0_v3_1_refused`], [`risc0_v3_0_refused`]), and so is any other selector.
 pub fn risc0_verifier_pin(seal_prefix: [u8; 4]) -> std::result::Result<B256, String> {
+    if seal_prefix == pins::RISC0_V3_2_SELECTOR {
+        return pins::RISC0_V3_2_GROTH16_VERIFIER.ok_or_else(risc0_v3_2_pin_pending);
+    }
     if seal_prefix == pins::RISC0_V3_1_SELECTOR {
-        return Ok(pins::RISC0_V3_1_GROTH16_VERIFIER);
+        return Err(risc0_v3_1_refused());
     }
     if seal_prefix == pins::RISC0_V3_0_SELECTOR {
         return Err(risc0_v3_0_refused());
     }
     Err(format!(
-        "no risc0 Groth16 verifier is pinned for seal SELECTOR 0x{} (pinned: 3.1 0x{})",
+        "no risc0 Groth16 verifier is pinned for seal SELECTOR 0x{} (this build's: 3.2 0x{})",
         alloy::hex::encode(seal_prefix),
-        alloy::hex::encode(pins::RISC0_V3_1_SELECTOR),
+        alloy::hex::encode(pins::RISC0_V3_2_SELECTOR),
     ))
 }
 
@@ -182,25 +226,26 @@ pub fn risc0_verifier_pin_notice(seal_prefix: [u8; 4], pins_skipped: bool) -> Op
     risc0_verifier_pin(seal_prefix).err()
 }
 
-/// A known-good risc0 3.1 Groth16 receipt made by zkminer's Metal worker (the fibonacci benchmark
-/// guest; B9-CHAIN, 2026-11-17), as zkminer sends it: image id, journal and the 260-byte on-chain seal
-/// (`SELECTOR` 0xe71e6620 then the proof). [`ChainClient::verify_proof_system`] `eth_call`s
+/// A known-good risc0 3.2 Groth16 receipt of zkminer's fibonacci benchmark guest (input 1000, proven
+/// on the CPU by the pinned risc0 fork, the Groth16 step in the `risc0-groth16-prover:v2026-12-01.1`
+/// image), as zkminer sends it: image id, journal and the 260-byte on-chain seal (`SELECTOR`
+/// 0x2f34b762 then the proof). [`ChainClient::verify_proof_system`] `eth_call`s
 /// `Registry.verifyProof` with it (handoff §5: "check `Registry.verifyProof` ... on one of your own
-/// receipts before the first RISC Zero claim"): a risc0 3.1 seal the chain's adapter rejects would
+/// receipts before the first RISC Zero claim"): a risc0 3.2 seal the chain's adapter rejects would
 /// make every fulfil revert after the collateral-locking claim. It is a benchmark receipt bound to no
 /// job, so showing it to the RPC operator publishes nothing of value.
 pub mod risc0_preflight {
     use super::*;
     pub const IMAGE_ID: B256 =
-        b256!("245dd297a191e76f29e9263832a6653d19e34f4ebbe0ca5ad8bbd14e8e3158aa");
+        b256!("98d36d3e69c3229eae5aafafb1926faef69e3e35c47ebf3f03900c3f332c430a");
     pub const JOURNAL: [u8; 8] = [0x4b, 0x60, 0xc0, 0x5c, 0xc7, 0x4d, 0x59, 0x0b];
     pub const SEAL_HEX: &str = concat!(
-    "e71e6620146c454daa44bad2f5d36d5477dc27c2b64fd4d3f4f602457547b084f6b86e0a15d0c20accf4de29f0bc86efd99b",
-    "5daa18f1ddd867ef8f05dc8d838f187d01b3109493f74fcee83b89af088c5ac2ebcc1eb8313c0b140f6c11d5e50da2eacedb",
-    "0ecbe8c779b336b5976a31e9305f0a64396f2378766a906951290c04cc4db32902c5dca5357b00358c74f80889414fa61050",
-    "1840d0f9c88ca534d6ae62bd6d380a33174af80706d2598ac6fc60a56f8a83c6a9018115aa9cf229fb9245bfcd961b5a3b23",
-    "17d60ac7e563a8f7ef69b9dd6108f6c67bd2a4df735319fa400ed8890aef08f62664338e766b0fbda032d6f57e3d234b9e1b",
-    "6c0818e036b463dd0bab",
+    "2f34b7620c1c6245f487485aa4b946bb98040adb98d323c2a324c74f522199b10402ac4f1faccd4207df4f7e3be95c4df028",
+    "5bed1cfddd781128e66659a3080b71c90f7724911508cf6845b54b6f9fa2bfa28fd2641686b88429e096b827111ec641f843",
+    "28fe0dfc5b94893f5b22c26600543078695e8e8fd239f12c2ad71532743bd2f82874d5e3ba4eb40be69e0267b18927de55fe",
+    "0c1e5a00499ab80f661d751a821c1e49f746da259a02245b0f2439f90cbe96846218367b3290306f5bfed951d92e0071aa5f",
+    "d62c90b30fa86748ae424fbe59880b579c3c0dffbf2e0edec14292241e9f45a4046a91d70be19d3b05ddf3b3b7302e0c25dd",
+    "86f4f71699ca020df0b5",
     );
     /// Revert knob: `ZKMINER_SKIP_RISC0_RECEIPT_PREFLIGHT=1` skips the `eth_call`.
     pub const SKIP_ENV: &str = "ZKMINER_SKIP_RISC0_RECEIPT_PREFLIGHT";
@@ -224,6 +269,24 @@ pub mod risc0_preflight {
 /// ERC-1967 implementation slot: `bytes32(uint256(keccak256("eip1967.proxy.implementation")) - 1)`.
 const ERC1967_IMPL_SLOT: B256 =
     b256!("360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc");
+
+/// The Keccak STARK pins `verify_keccak_stark` checks on `chain_id`: `(Facts (address, runtime
+/// keccak), adapters' runtime keccaks)` for a known deployment that pins them, `None` for an unknown
+/// deployment (whose adapter is taken at its word), and a refusal for a known deployment whose pins
+/// are a placeholder ([`Risc0StarkPins::Pending`]). Pure: the refusal comes before any RPC.
+#[allow(clippy::type_complexity)]
+pub fn keccak_stark_pins(
+    chain_id: u64,
+    ps: ProofSystem,
+) -> std::result::Result<Option<((Address, B256), (B256, B256))>, ProofSystemRefused> {
+    match known_deployment(chain_id).map(|d| d.risc0_stark) {
+        Some(Risc0StarkPins::Pending(why)) => {
+            Err(ProofSystemRefused(format!("{}: {why}", ps.label())))
+        }
+        Some(Risc0StarkPins::Pinned { facts, adapters }) => Ok(Some((facts, adapters))),
+        None => Ok(None),
+    }
+}
 
 /// What a verified Keccak STARK id routes to (`ChainClient::verify_keccak_stark`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,12 +314,24 @@ pub struct KnownDeployment {
     pub scan_from_block: u64,
     /// Raw runtime keccak of the stake token (no repo pin exists for the testnet token).
     pub token_codehash: B256,
-    /// The RISC Zero Keccak STARK Facts registry the Keccak STARK adapters must read, and its raw
-    /// runtime keccak (immutables filled), where one is deployed.
-    pub risc0_stark_facts: Option<(Address, B256)>,
-    /// The raw runtime keccaks (immutables filled) of this deployment's Keccak STARK adapters:
+    /// This deployment's RISC Zero Keccak STARK verifier for this build's risc0.
+    pub risc0_stark: Risc0StarkPins,
+}
+
+/// A known deployment's RISC Zero Keccak STARK verifier pins (`ChainClient::verify_keccak_stark`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Risc0StarkPins {
+    /// PLACEHOLDER: the deployment has no Keccak STARK verifier for this build's risc0 yet (why).
+    /// Both Keccak STARK ids are refused before any RPC, whatever `ZKMINER_SKIP_CODE_PINS` says, and
+    /// the test `no_risc0_3_2_pin_is_a_placeholder` fails.
+    Pending(&'static str),
+    /// The Facts registry the Keccak STARK adapters must read and its raw runtime keccak (immutables
+    /// filled), and the raw runtime keccaks (immutables filled) of the adapters:
     /// `(risczero.keccak-stark.v1.r2, risczero.groth16+keccak-stark.v1.r2)`.
-    pub risc0_stark_adapters: Option<(B256, B256)>,
+    Pinned {
+        facts: (Address, B256),
+        adapters: (B256, B256),
+    },
 }
 
 /// Hemi testnet, deployed 2026-11-16 from hemiprove-contracts 3bc441d (8e1808b) with the risc0 3.1
@@ -274,26 +349,22 @@ pub const HEMI_TESTNET_743111: KnownDeployment = KnownDeployment {
     // The deployment record's `fromBlock`; the router was created in block 7226099.
     scan_from_block: 7_226_094,
     token_codehash: b256!("536084d8a9d1773c86d8dd25aef9e619741e48e072dbbfdc30cad81bc2521aba"),
-    // The production verifier (hemiprove-contracts `src/verifiers/risc0-stark`), deployed by
-    // `scripts/risc0-stark-deploy.py` in blocks 7,438,819 to 7,438,827: its Facts registry, and
-    // RiscZeroKeccakStarkAdapter at 0x56C4…1902 (3,269 B) and RiscZeroGroth16KeccakStarkAdapter at
-    // 0x5353…d6e9 (3,407 B), each over this Facts (the hybrid also over the v3.1 Groth16 verifier
-    // 0x9b85…F852). The ids `risczero.keccak-stark.v1.r2` and `risczero.groth16+keccak-stark.v1.r2`
-    // route to these adapters; the `.v1` ids, deprecated toward them, stay on the prototype's
-    // (Facts 0x5bfB…c430), which this miner does not serve.
-    risc0_stark_facts: Some((
-        address!("a1e613d89137678156e81F984d957491E6d35F7F"),
-        RISC0_STARK_FACTS_743111_CODEHASH,
-    )),
-    risc0_stark_adapters: Some((
-        b256!("1effe44125f9df1b60fe6210d9601505e90010ac77dae0e075f09931114a812c"),
-        b256!("ab300432afcb03a7d3cb0e90d99085adac36c4666edb70e3d510b4c89a00456d"),
-    )),
+    // PLACEHOLDER. The Keccak STARK verifier deployed in blocks 7,438,819 to 7,438,827 (Facts
+    // 0xa1e6…7F7F, RiscZeroKeccakStarkAdapter 0x56C4…1902, RiscZeroGroth16KeccakStarkAdapter
+    // 0x5353…d6e9, the hybrid over the v3.1 Groth16 verifier 0x9b85…F852) pins risc0 3.1's Keccak
+    // identity control ID (d65f139e…) and inner control root (e6feef13…), so it rejects every seal
+    // this risc0 3.2 build makes. A Facts registry and two adapters built for risc0 3.2's constants
+    // (`pins::RISC0_KECCAK_IDENTITY_CONTROL_ID`, `pins::RISC0_V3_2_CONTROL_ROOT`, adapter SELECTOR
+    // `pins::RISC0_KECCAK_STARK_SELECTOR`), the hybrid over the v3.2 Groth16 verifier, must be
+    // deployed and routed first; then this becomes `Risc0StarkPins::Pinned` with their address and
+    // runtime keccaks.
+    risc0_stark: Risc0StarkPins::Pending(
+        "the Keccak STARK verifier of risc0 3.2 (GHSA-2hwm-f3w3-mqh4: a new Keccak identity control \
+         ID and control root) is not deployed on 743111 yet; the deployed Facts registry and \
+         adapters verify risc0 3.1 seals only, so this zkminer refuses every Keccak STARK claim until \
+         a release pins the new deployment",
+    ),
 };
-
-/// Raw runtime keccak of 743111's Facts registry (`RiscZeroStarkFacts` at 0xa1e6…7F7F, 6,703 B).
-pub const RISC0_STARK_FACTS_743111_CODEHASH: B256 =
-    b256!("740d11396dc3a5eeebc3acf116d37a3c7f957add87fadc4439080f272a2ccbee");
 
 /// Contracts of abandoned 743111 stacks: `(what, address)`. A config naming any of them is refused
 /// with [`abandoned_stack_refusal`], even under `ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT=1` (they are dead,
@@ -749,8 +820,9 @@ impl ChainClient {
                 ))
                 .into());
             }
-            // The pin follows the seal's selector: 3.1's verifier for 0xe71e6620; a 3.0 seal prefix
-            // (0x73c457ba) or any other is refused with the reason.
+            // The pin follows the seal's selector: 3.2's verifier for 0x2f34b762 (refused while it
+            // is a placeholder); a 3.1 or 3.0 seal prefix (0xe71e6620, 0x73c457ba) or any other is
+            // refused with the reason.
             let pin = risc0_verifier_pin(seal_prefix)
                 .map_err(|why| ProofSystemRefused(format!("{}: {why}", ps.label())))?;
             let vcode = self
@@ -760,7 +832,7 @@ impl ChainClient {
                 .context("verifier code")?;
             if keccak256(&vcode) != pin {
                 return Err(ProofSystemRefused(format!(
-                    "{} native verifier {native} is not the audited risc0-ethereum v3.1 verifier \
+                    "{} native verifier {native} is not the audited risc0-ethereum v3.2 verifier \
                      (the pin for seal SELECTOR 0x{})",
                     ps.label(),
                     alloy::hex::encode(seal_prefix)
@@ -783,14 +855,14 @@ impl ChainClient {
             ))
             .into());
         }
-        if seal_prefix == pins::RISC0_V3_1_SELECTOR && !risc0_preflight::skipped() {
+        if seal_prefix == pins::RISC0_V3_2_SELECTOR && !risc0_preflight::skipped() {
             self.risc0_receipt_preflight(ps).await?;
         }
         Ok(entry.adapter)
     }
 
     /// `eth_call` `Registry.verifyProof(risczero.groth16.v1, ...)` with
-    /// [`risc0_preflight`]'s known-good risc0 3.1 Metal receipt. A revert (the chain's verifier
+    /// [`risc0_preflight`]'s known-good risc0 3.2 receipt. A revert (the chain's verifier
     /// rejects what this build makes) refuses the proof system; an RPC failure says nothing.
     async fn risc0_receipt_preflight(&self, ps: ProofSystem) -> Result<()> {
         use risc0_preflight::IRegistryVerify;
@@ -806,8 +878,8 @@ impl ChainClient {
             Ok(_) => Ok(()),
             Err(e) => match crate::revert::revert_data_of(&e) {
                 Some(data) => Err(ProofSystemRefused(format!(
-                    "{}: Registry.verifyProof rejects a known-good risc0 3.1 receipt from this \
-                     build's Metal worker (revert {}), so every fulfil would revert \
+                    "{}: Registry.verifyProof rejects a known-good risc0 3.2 receipt of this \
+                     build's fibonacci guest (revert {}), so every fulfil would revert \
                      VerifierCallFailed ({}=1 skips this check)",
                     ps.label(),
                     crate::revert::decode(&data).name(),
@@ -823,7 +895,7 @@ impl ChainClient {
     /// adapter reads the Facts registry this deployment pins (when it pins one: an unknown
     /// deployment's adapter is taken at its word, as its other contracts are), whose runtime is the
     /// pinned one; the single-leg adapter takes exactly the pinned 4-byte selector and names Facts as
-    /// its native verifier; the hybrid wraps the audited risc0-ethereum v3.1 Groth16 verifier whose
+    /// its native verifier; the hybrid wraps the audited risc0-ethereum v3.2 Groth16 verifier whose
     /// `SELECTOR()` is `groth16_prefix`. The hybrid never reads `risczero.groth16.v1`'s status.
     /// The adapters' runtimes are pinned per deployment (raw keccak, immutables filled), so a
     /// re-pointed adapter is refused.
@@ -835,8 +907,8 @@ impl ChainClient {
     ) -> Result<KeccakStarkRoute> {
         use crate::pq_session::IKeccakStarkAdapter;
         let a = IKeccakStarkAdapter::new(adapter, &*self.provider);
-        let known = known_deployment(self.chain_id);
-        if let Some((single, hybrid)) = known.and_then(|d| d.risc0_stark_adapters) {
+        let pinned = keccak_stark_pins(self.chain_id, ps)?;
+        if let Some((_, (single, hybrid))) = pinned {
             if !code_pins_skipped() {
                 let want = if ps == ProofSystem::Risc0Hybrid {
                     hybrid
@@ -858,8 +930,7 @@ impl ChainClient {
             }
         }
         let facts = a.facts().call().await.context("adapter.facts()")?;
-        let pinned = known.and_then(|d| d.risc0_stark_facts);
-        if let Some((want, codehash)) = pinned {
+        if let Some(((want, codehash), _)) = pinned {
             if facts != want {
                 return Err(ProofSystemRefused(format!(
                     "{} adapter {adapter} reads Facts {facts}, not this deployment's {want}",
@@ -904,7 +975,7 @@ impl ChainClient {
                 let sel = a.SELECTOR().call().await.context("adapter.SELECTOR()")?;
                 if sel.0 != pins::RISC0_KECCAK_STARK_SELECTOR {
                     return Err(ProofSystemRefused(format!(
-                        "{} adapter SELECTOR() is 0x{} but the Keccak stage's parameters give                          0x{}",
+                        "{} adapter SELECTOR() is 0x{} but the Keccak stage's parameters give 0x{}",
                         ps.label(),
                         alloy::hex::encode(sel),
                         alloy::hex::encode(pins::RISC0_KECCAK_STARK_SELECTOR)
@@ -931,7 +1002,7 @@ impl ChainClient {
                         .context("verifier code")?;
                     if keccak256(&vcode) != pin {
                         return Err(ProofSystemRefused(format!(
-                            "{} Groth16 verifier {native} is not the audited risc0-ethereum v3.1                              verifier",
+                            "{} Groth16 verifier {native} is not the audited risc0-ethereum v3.2 verifier",
                             ps.label()
                         ))
                         .into());
@@ -944,7 +1015,7 @@ impl ChainClient {
                     .context("verifier SELECTOR()")?;
                 if sel.0 != groth16_prefix {
                     return Err(ProofSystemRefused(format!(
-                        "{} Groth16 verifier SELECTOR() is 0x{} but zkminer's seals are prefixed                          0x{}",
+                        "{} Groth16 verifier SELECTOR() is 0x{} but zkminer's seals are prefixed 0x{}",
                         ps.label(),
                         alloy::hex::encode(sel),
                         alloy::hex::encode(groth16_prefix)
@@ -1099,7 +1170,7 @@ mod tests {
         let encoded = (
             "hemiprove.risc0.keccak-stark.v1".to_string(),
             pins::RISC0_KECCAK_IDENTITY_CONTROL_ID,
-            pins::RISC0_V3_1_CONTROL_ROOT,
+            pins::RISC0_V3_2_CONTROL_ROOT,
             // po2, inverse rate, queries, query PoW bits, PoW bits at sites A and B, FRI arities.
             (u(17), u(16), u(17), u(32), u(8), u(8), u(16), u(16), u(8)),
         )
@@ -1109,8 +1180,7 @@ mod tests {
         use sha2::Digest as _;
         let digest = sha2::Sha256::digest(&encoded);
         assert_eq!(digest[..4], pins::RISC0_KECCAK_STARK_SELECTOR);
-        let known = known_deployment(743111).unwrap();
-        assert!(known.risc0_stark_facts.is_some());
+        assert_eq!(pins::RISC0_KECCAK_STARK_SELECTOR, [0x0b, 0xd8, 0xee, 0x7e]);
     }
 
     #[test]
@@ -1207,33 +1277,61 @@ mod tests {
         assert!(keccak_offsets_zeroed(&code, &[33]).is_none());
     }
 
-    /// The risc0 verifier pin follows the seal selector: 3.1 is pinned (the 2026-11-16 deployment's
-    /// risc0-ethereum v3.1.0 verifier), 3.0 and anything else is refused with a reason.
+    /// The risc0 verifier pin follows the seal selector: 3.2's is the risc0-ethereum v3.2.0
+    /// verifier's (a placeholder until it is deployed, refused meanwhile), and 3.1, 3.0 and anything
+    /// else is refused with a reason.
     #[test]
     fn the_risc0_verifier_pin_follows_the_selector() {
+        assert_eq!(pins::RISC0_V3_2_SELECTOR, [0x2f, 0x34, 0xb7, 0x62]);
         assert_eq!(pins::RISC0_V3_1_SELECTOR, [0xe7, 0x1e, 0x66, 0x20]);
-        let pin = pins::RISC0_V3_1_GROTH16_VERIFIER;
-        assert_eq!(risc0_verifier_pin(pins::RISC0_V3_1_SELECTOR), Ok(pin));
-        assert_eq!(
-            risc0_verifier_pin_notice(pins::RISC0_V3_1_SELECTOR, false),
-            None
-        );
-        // 3.0 seals: refused, saying why and what to do.
-        let old = risc0_verifier_pin(pins::RISC0_V3_0_SELECTOR).unwrap_err();
-        assert_eq!(old, risc0_v3_0_refused());
-        for needed in [
-            "0x73c457ba",
-            "0xe71e6620",
-            "3.1",
-            "refused",
-            "risc0_groth16_selector",
-        ] {
-            assert!(old.contains(needed), "{needed:?} missing from: {old}");
+        match pins::RISC0_V3_2_GROTH16_VERIFIER {
+            Some(pin) => {
+                assert_eq!(risc0_verifier_pin(pins::RISC0_V3_2_SELECTOR), Ok(pin));
+                assert_eq!(
+                    risc0_verifier_pin_notice(pins::RISC0_V3_2_SELECTOR, false),
+                    None
+                );
+            }
+            None => {
+                // The placeholder refuses, saying so, and the startup notice says it too.
+                let why = risc0_verifier_pin(pins::RISC0_V3_2_SELECTOR).unwrap_err();
+                assert_eq!(why, risc0_v3_2_pin_pending());
+                for needed in ["0x2f34b762", "v3.2", "GHSA-2hwm-f3w3-mqh4", "refused"] {
+                    assert!(why.contains(needed), "{needed:?} missing from: {why}");
+                }
+                assert_eq!(
+                    risc0_verifier_pin_notice(pins::RISC0_V3_2_SELECTOR, false),
+                    Some(why)
+                );
+            }
         }
-        assert_eq!(
-            risc0_verifier_pin_notice(pins::RISC0_V3_0_SELECTOR, false),
-            Some(old)
-        );
+        // 3.1 and 3.0 seals: refused, saying why and what to do.
+        for (sel, refused, version) in [
+            (
+                pins::RISC0_V3_1_SELECTOR,
+                risc0_v3_1_refused(),
+                "0xe71e6620",
+            ),
+            (
+                pins::RISC0_V3_0_SELECTOR,
+                risc0_v3_0_refused(),
+                "0x73c457ba",
+            ),
+        ] {
+            let old = risc0_verifier_pin(sel).unwrap_err();
+            assert_eq!(old, refused);
+            for needed in [
+                version,
+                "0x2f34b762",
+                "3.2",
+                "GHSA-2hwm-f3w3-mqh4",
+                "refused",
+                "risc0_groth16_selector",
+            ] {
+                assert!(old.contains(needed), "{needed:?} missing from: {old}");
+            }
+            assert_eq!(risc0_verifier_pin_notice(sel, false), Some(old));
+        }
         // Skipped code pins: no notice (the operator opted out of every code check).
         assert_eq!(
             risc0_verifier_pin_notice(pins::RISC0_V3_0_SELECTOR, true),
@@ -1243,6 +1341,55 @@ mod tests {
         let other = risc0_verifier_pin([0xde, 0xad, 0xbe, 0xef]).unwrap_err();
         assert!(other.contains("0xdeadbeef"), "{other}");
         assert!(risc0_verifier_pin_notice([0xde, 0xad, 0xbe, 0xef], false).is_some());
+    }
+
+    /// PLACEHOLDERS: fails until every risc0 3.2 pin that waits on a deployment is filled in. Each
+    /// refuses its proof systems meanwhile (see the pins), so a build with one ships a miner that
+    /// claims no job of them; this test is the reminder that keeps such a build out of a release.
+    #[test]
+    fn no_risc0_3_2_pin_is_a_placeholder() {
+        let mut pending: Vec<String> = Vec::new();
+        if pins::RISC0_V3_2_GROTH16_VERIFIER.is_none() {
+            pending.push(
+                "pins::RISC0_V3_2_GROTH16_VERIFIER: the runtime keccak of the risc0-ethereum v3.2.0 \
+                 RiscZeroGroth16Verifier routed by risczero.groth16.v1"
+                    .into(),
+            );
+        }
+        for d in [&HEMI_TESTNET_743111] {
+            if let Risc0StarkPins::Pending(why) = d.risc0_stark {
+                pending.push(format!(
+                    "{}.risc0_stark: the risc0 3.2 Facts registry (address, runtime keccak) and the \
+                     two Keccak STARK adapters' runtime keccaks ({why})",
+                    d.name
+                ));
+            }
+        }
+        assert!(
+            pending.is_empty(),
+            "risc0 3.2 pins still placeholders: {pending:#?}"
+        );
+    }
+
+    /// A placeholder Keccak STARK pin refuses both ids, before any RPC; an unknown deployment pins
+    /// nothing (its adapters are taken at their word).
+    #[test]
+    fn a_pending_keccak_stark_pin_refuses_both_ids() {
+        for ps in [ProofSystem::Risc0KeccakStark, ProofSystem::Risc0Hybrid] {
+            match HEMI_TESTNET_743111.risc0_stark {
+                Risc0StarkPins::Pending(why) => {
+                    let e = keccak_stark_pins(743111, ps).unwrap_err();
+                    assert!(e.0.contains(why) && e.0.contains(ps.label()), "{e}");
+                }
+                Risc0StarkPins::Pinned { facts, adapters } => {
+                    assert_eq!(
+                        keccak_stark_pins(743111, ps).unwrap(),
+                        Some((facts, adapters))
+                    );
+                }
+            }
+            assert_eq!(keccak_stark_pins(31337, ps).unwrap(), None);
+        }
     }
 
     #[test]
@@ -1347,10 +1494,6 @@ mod tests {
             ("REGISTRY_IMPL".into(), pins::REGISTRY_IMPL),
             ("PROGRAM_REGISTRY_IMPL".into(), pins::PROGRAM_REGISTRY_IMPL),
             ("RISC0_GROTH16_ADAPTER".into(), pins::RISC0_GROTH16_ADAPTER),
-            (
-                "RISC0_V3_1_GROTH16_VERIFIER".into(),
-                pins::RISC0_V3_1_GROTH16_VERIFIER,
-            ),
             ("SP1_GROTH16_ADAPTER".into(), pins::SP1_GROTH16_ADAPTER),
             (
                 "SP1_V6_1_0_GROTH16_VERIFIER".into(),
@@ -1371,6 +1514,10 @@ mod tests {
             ),
         ];
         want.extend(pins::FACETS.iter().map(|(n, h)| (n.to_string(), *h)));
+        // The risc0 3.2 verifier, once its placeholder is filled (`no_risc0_3_2_pin_is_a_placeholder`).
+        if let Some(pin) = pins::RISC0_V3_2_GROTH16_VERIFIER {
+            want.push(("RISC0_V3_2_GROTH16_VERIFIER".into(), pin));
+        }
         let missing: Vec<String> = want
             .iter()
             .filter(|(_, h)| !text.contains(&format!("{h:x}")))
@@ -1401,14 +1548,14 @@ mod tests {
         }
     }
 
-    /// The preflight receipt is a 260-byte risc0 3.1 seal and its call is `Registry.verifyProof`
+    /// The preflight receipt is a 260-byte risc0 3.2 seal and its call is `Registry.verifyProof`
     /// (selector 0xd1140f23, handoff Appendix A).
     #[test]
-    fn the_risc0_preflight_receipt_is_a_3_1_seal() {
+    fn the_risc0_preflight_receipt_is_a_3_2_seal() {
         use alloy::sol_types::SolCall;
         let seal = risc0_preflight::seal();
         assert_eq!(seal.len(), 260);
-        assert_eq!(seal[..4], pins::RISC0_V3_1_SELECTOR);
+        assert_eq!(seal[..4], pins::RISC0_V3_2_SELECTOR);
         assert_eq!(
             risc0_preflight::IRegistryVerify::verifyProofCall::SELECTOR,
             [0xd1, 0x14, 0x0f, 0x23]
@@ -1445,7 +1592,7 @@ mod tests {
             println!("deployment: {line}");
         }
         for (ps, prefix) in [
-            (ProofSystem::Risc0Groth16, pins::RISC0_V3_1_SELECTOR),
+            (ProofSystem::Risc0Groth16, pins::RISC0_V3_2_SELECTOR),
             (ProofSystem::Sp1Groth16, [0x43, 0x88, 0xa2, 0x1c]),
             (ProofSystem::Sp1Plonk, [0x5a, 0x09, 0x3a, 0x2f]),
         ] {

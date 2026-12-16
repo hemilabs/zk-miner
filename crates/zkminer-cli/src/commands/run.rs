@@ -211,8 +211,9 @@ const DEFAULT_MONITOR_POLL_SECS: u64 = 10;
 /// verifying key), which is what risc0-ethereum's `encode_seal` prefixes and what a
 /// `RiscZeroGroth16Verifier` built for that release returns from `SELECTOR()`. On-chain verification
 /// requires the seal to be `selector ++ abi.encode(a,b,c)` (260 bytes); the worker returns the bare
-/// 256-byte proof, so the miner prepends this. risc0 3.1 (the GHSA-g6qg-9j8p-7j87 circuit and
-/// verifier fixes) is `0xe71e6620`; 3.0 was `0x73c457ba`. Derived rather than hard-coded so the
+/// 256-byte proof, so the miner prepends this. risc0 3.2 (GHSA-2hwm-f3w3-mqh4: a new control root and
+/// the 2026-12-01.1 Groth16 setup) is `0x2f34b762`; 3.1 was `0xe71e6620` and 3.0 `0x73c457ba`, and
+/// neither verifier accepts a 3.2 receipt. Derived rather than hard-coded so the
 /// default follows the risc0 the workspace links (the worker's); override it with
 /// `prover.risc0_groth16_selector` for a testnet on a different version.
 fn risc0_groth16_default_selector() -> [u8; 4] {
@@ -226,7 +227,7 @@ fn risc0_groth16_default_selector() -> [u8; 4] {
 /// The resolved seal selector for this run (config override, else the default).
 static SEAL_SELECTOR: std::sync::OnceLock<[u8; 4]> = std::sync::OnceLock::new();
 
-/// Parse a 4-byte hex selector like "0xe71e6620" (or "e71e6620"). Anything but exactly 8 hex digits
+/// Parse a 4-byte hex selector like "0x2f34b762" (or "2f34b762"). Anything but exactly 8 hex digits
 /// is refused (an odd length or a non-ASCII byte used to panic on the slice).
 fn parse_seal_selector(s: &str) -> Option<[u8; 4]> {
     let h = s.strip_prefix("0x").unwrap_or(s);
@@ -253,7 +254,7 @@ static RISC0_SELECTOR_REFUSAL: std::sync::OnceLock<String> = std::sync::OnceLock
 /// The startup policy for a configured selector. A stock `RiscZeroGroth16Verifier`'s `SELECTOR()` is
 /// the digest of its own verifier parameters, and the worker proves under the linked risc0's
 /// parameters, so a seal prefixed with any other selector cannot verify there: an override that
-/// differs from `linked` (e.g. the 3.0 value 0x73c457ba left in a config on a 3.1 build) would still
+/// differs from `linked` (e.g. the 3.1 value 0xe71e6620 left in a config on a 3.2 build) would still
 /// pass the SELECTOR() check against a verifier of that other version, and then every fulfil would
 /// revert after the collateral-locking claim. Refused (no risc0 claims) unless `acknowledged`.
 fn risc0_selector_refusal(
@@ -4397,7 +4398,7 @@ pub async fn run(
         ),
     }
     // Resolve the RISC Zero groth16 seal selector (config override or the linked risc0's default,
-    // 0xe71e6620 for 3.1) BEFORE verifying it against the live verifier: verifying the default while seals are
+    // 0x2f34b762 for 3.2) BEFORE verifying it against the live verifier: verifying the default while seals are
     // later prefixed with an override would pass the check and then revert every fulfil.
     let sel = match config.prover.risc0_groth16_selector.as_deref() {
         Some(s) => parse_seal_selector(s).ok_or_else(|| {
@@ -15859,7 +15860,7 @@ async fn process_job_lifecycle(
         ));
     }
 
-    // A RISC Zero seal goes on chain as `selector ++ 256-byte proof` (risc0-ethereum-contracts 3.1.0
+    // A RISC Zero seal goes on chain as `selector ++ 256-byte proof` (risc0-ethereum-contracts 3.2.0
     // `encode_seal`, handoff §3 and §7 step 6): any other length or prefix would revert
     // VerifierCallFailed after the fulfil's gas, so release instead of publishing it (B9-CHAIN).
     if risc0_groth16
@@ -16421,9 +16422,10 @@ pub(crate) fn resolve_backend(proof_system_id: alloy::primitives::B256) -> Optio
     use zkminer_chain::auction::ProofSystem;
     match ProofSystem::from_id(proof_system_id)? {
         // The one system this build can prove AND verify end-to-end against the deployed verifier:
-        // Groth16 receipts of the linked risc0 (3.1: SELECTOR 0xe71e6620) encoded to the 260-byte seal
+        // Groth16 receipts of the linked risc0 (3.2: SELECTOR 0x2f34b762) encoded to the 260-byte seal
         // (SELECTOR ‖ proof). Checked at startup against the live adapter's native verifier, whose
-        // SELECTOR() must equal ours (a 3.0 verifier returns 0x73c457ba and is refused).
+        // SELECTOR() must equal ours (a 3.1 or 3.0 verifier returns 0xe71e6620 or 0x73c457ba and is
+        // refused).
         ProofSystem::Risc0Groth16 => Some("risc0"),
         // SP1 6.8.1 (hemilabs/sp1 #19) Groth16 proofs of circuit v6.1.0, the circuit the 743111 SP1
         // verifiers accept; checked at startup against the live adapter's native verifier.
@@ -20636,20 +20638,22 @@ mod tests {
     }
     use alloy::primitives::B256;
 
-    /// P31-19: the default RISC Zero seal selector is the linked risc0's, and that is 3.1's
-    /// (`Groth16ReceiptVerifierParameters::default().digest()` = e71e6620a834f4d8...). A 3.0 build
-    /// (0x73c457ba) fails here: its seals would only verify against a 3.0 verifier.
+    /// The default RISC Zero seal selector is the linked risc0's, and that is 3.2's
+    /// (`Groth16ReceiptVerifierParameters::default().digest()` = 2f34b762b3b9a258...,
+    /// GHSA-2hwm-f3w3-mqh4). A 3.1 build (0xe71e6620) or a 3.0 one (0x73c457ba) fails here: its seals
+    /// would only verify against a verifier of its own version.
     #[test]
-    fn the_default_seal_selector_is_risc0_3_1s() {
-        assert_eq!(risc0_groth16_default_selector(), [0xe7, 0x1e, 0x66, 0x20]);
+    fn the_default_seal_selector_is_risc0_3_2s() {
+        assert_eq!(risc0_groth16_default_selector(), [0x2f, 0x34, 0xb7, 0x62]);
+        assert_ne!(risc0_groth16_default_selector(), [0xe7, 0x1e, 0x66, 0x20]);
         assert_ne!(risc0_groth16_default_selector(), [0x73, 0xc4, 0x57, 0xba]);
         // With no override resolved, the selector the miner prefixes is the derived default.
         if SEAL_SELECTOR.get().is_none() {
-            assert_eq!(risc0_seal_selector(), [0xe7, 0x1e, 0x66, 0x20]);
+            assert_eq!(risc0_seal_selector(), [0x2f, 0x34, 0xb7, 0x62]);
         }
         assert_eq!(
-            parse_seal_selector("0xe71e6620"),
-            Some([0xe7, 0x1e, 0x66, 0x20])
+            parse_seal_selector("0x2f34b762"),
+            Some([0x2f, 0x34, 0xb7, 0x62])
         );
         assert_eq!(
             parse_seal_selector("e71e6620"),
@@ -20663,20 +20667,65 @@ mod tests {
         assert_eq!(parse_seal_selector("0xg71e6620"), None);
     }
 
-    /// B9-ZK: zkminer-chain's 3.1 selector constant is this build's derived selector, and with the
-    /// 3.1 verifier pinned (the 2026-11-16 deployment) the startup has nothing to report.
+    /// zkminer-chain's 3.2 selector constant is this build's derived selector. With the 3.2 verifier
+    /// pinned the startup has nothing to report; while the pin is a placeholder (the v3.2 verifier
+    /// is not deployed yet) the startup says why risc0 Groth16 claims are refused.
     #[test]
-    fn the_3_1_verifier_pin_slot_matches_the_linked_risc0() {
+    fn the_3_2_verifier_pin_slot_matches_the_linked_risc0() {
         use zkminer_chain::deployment::pins;
-        assert_eq!(pins::RISC0_V3_1_SELECTOR, risc0_groth16_default_selector());
-        assert_eq!(
-            zkminer_chain::deployment::risc0_verifier_pin(risc0_groth16_default_selector()),
-            Ok(pins::RISC0_V3_1_GROTH16_VERIFIER)
-        );
-        assert_eq!(
-            risc0_verifier_pin_startup_notice(risc0_groth16_default_selector()),
-            None
-        );
+        assert_eq!(pins::RISC0_V3_2_SELECTOR, risc0_groth16_default_selector());
+        let pin = zkminer_chain::deployment::risc0_verifier_pin(risc0_groth16_default_selector());
+        match pins::RISC0_V3_2_GROTH16_VERIFIER {
+            Some(want) => {
+                assert_eq!(pin, Ok(want));
+                assert_eq!(
+                    risc0_verifier_pin_startup_notice(risc0_groth16_default_selector()),
+                    None
+                );
+            }
+            None => {
+                assert_eq!(
+                    pin,
+                    Err(zkminer_chain::deployment::risc0_v3_2_pin_pending())
+                );
+                if !zkminer_chain::deployment::code_pins_skipped() {
+                    assert_eq!(
+                        risc0_verifier_pin_startup_notice(risc0_groth16_default_selector()),
+                        pin.err()
+                    );
+                }
+            }
+        }
+    }
+
+    /// zkminer-chain's preflight receipt (what `verify_proof_system` asks the chain to accept before
+    /// the first risc0 claim) is a receipt of the linked risc0: its seal carries this build's
+    /// selector and verifies under the linked verifier for its image id and journal, and not for
+    /// another image.
+    #[test]
+    fn the_preflight_receipt_verifies_under_the_linked_risc0() {
+        use risc0_zkvm::sha::{Digest, Digestible};
+        use zkminer_chain::deployment::risc0_preflight as pf;
+        let seal = pf::seal();
+        assert_eq!(seal[..4], risc0_groth16_default_selector());
+        let params = risc0_zkvm::Groth16ReceiptVerifierParameters::default().digest();
+        let receipt = |image: Digest| {
+            let claim = risc0_zkvm::ReceiptClaim::ok(image, pf::JOURNAL.to_vec());
+            risc0_zkvm::Receipt::new(
+                risc0_zkvm::InnerReceipt::Groth16(risc0_zkvm::Groth16Receipt::new(
+                    seal[4..].to_vec(),
+                    claim.into(),
+                    params,
+                )),
+                pf::JOURNAL.to_vec(),
+            )
+        };
+        let image = Digest::from_bytes(pf::IMAGE_ID.0);
+        receipt(image)
+            .verify(image)
+            .expect("the preflight receipt verifies");
+        let other = Digest::from_bytes([7u8; 32]);
+        assert!(receipt(other).verify(other).is_err());
     }
 
     /// The risc0 this CLI derives its selector from is the one the protocol makes a risc0 worker
@@ -20691,18 +20740,25 @@ mod tests {
         );
     }
 
-    /// A 3.0 selector left in the config of a 3.1 build passes the SELECTOR() check against the
-    /// live 3.0 verifier, yet every 3.1 proof would revert there: refused unless acknowledged.
+    /// A 3.0 (or 3.1) selector left in the config of a 3.2 build passes the SELECTOR() check against a
+    /// verifier of that version, yet every 3.2 proof would revert there: refused unless acknowledged.
     #[test]
     fn a_stale_selector_override_refuses_risc0_claims() {
         let linked = risc0_groth16_default_selector();
         let v30 = parse_seal_selector("0x73c457ba").unwrap();
         let why = risc0_selector_refusal(Some(v30), linked, false).expect("refused");
         assert!(
-            why.contains("0x73c457ba") && why.contains("0xe71e6620"),
+            why.contains("0x73c457ba") && why.contains("0x2f34b762"),
             "{why}"
         );
         assert!(why.contains(RISC0_SELECTOR_OVERRIDE_ACK_ENV), "{why}");
+        // risc0 3.1's selector left in a 3.2 build's config: refused the same way.
+        let v31 = parse_seal_selector("0xe71e6620").unwrap();
+        let why = risc0_selector_refusal(Some(v31), linked, false).expect("refused");
+        assert!(
+            why.contains("0xe71e6620") && why.contains("0x2f34b762"),
+            "{why}"
+        );
         // Acknowledged (localnet's 3.0 fixture replay), no override, or an override equal to the
         // linked selector: claims allowed.
         assert_eq!(risc0_selector_refusal(Some(v30), linked, true), None);
@@ -20716,7 +20772,7 @@ mod tests {
         let proof: Vec<u8> = (0..256u32).map(|i| i as u8).collect();
         let seal = risc0_onchain_seal(risc0_groth16_default_selector(), &proof);
         assert_eq!(seal.len(), 260);
-        assert_eq!(&seal[..4], &[0xe7, 0x1e, 0x66, 0x20]);
+        assert_eq!(&seal[..4], &[0x2f, 0x34, 0xb7, 0x62]);
         assert_eq!(&seal[4..], &proof[..]);
     }
 

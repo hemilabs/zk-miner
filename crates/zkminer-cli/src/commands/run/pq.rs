@@ -744,10 +744,31 @@ mod tests {
     fn the_host_params_bind_the_keccak_verifier_parameters() {
         assert_eq!(host_pq_params(), host_pq_params());
         let p = risc0_zkvm::SuccinctReceiptVerifierParameters::keccak_identity();
-        // V1's pinned digest of these parameters.
+        // risc0 3.2's digest of these parameters (GHSA-2hwm-f3w3-mqh4 moved the Keccak identity
+        // stage's control ID and root; 3.1's was d6e0fd48...).
         assert_eq!(
             format!("{}", p.digest()),
-            "d6e0fd48297de984071051fadf4d7c9719b0aba40939a43404a3b216b7465b3e"
+            "6b5320a5732c6e7e13610d85be40d00c106a01f58d98b990a7b2f209c46bf05e"
+        );
+    }
+
+    /// zkminer-chain's Keccak STARK pins are the linked risc0's: the Keccak identity control ID is
+    /// the Facts `CONTROL_ID` risc0-evm-model encodes for, and the inner control root is both the
+    /// model's `INNER_CONTROL_ROOT` and risc0-zkvm's `ALLOWED_CONTROL_ROOT`.
+    #[test]
+    fn the_chain_pins_are_the_linked_risc0s_keccak_constants() {
+        use zkminer_chain::deployment::pins;
+        assert_eq!(
+            pins::RISC0_KECCAK_IDENTITY_CONTROL_ID.0,
+            risc0_evm_model::consts::CONTROL_ID
+        );
+        assert_eq!(
+            pins::RISC0_V3_2_CONTROL_ROOT.0,
+            risc0_evm_model::consts::INNER_CONTROL_ROOT
+        );
+        assert_eq!(
+            pins::RISC0_V3_2_CONTROL_ROOT.as_slice(),
+            risc0_zkvm::ALLOWED_CONTROL_ROOT.as_bytes()
         );
     }
 

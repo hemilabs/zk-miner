@@ -57,7 +57,7 @@ on:
         type: boolean
         default: true
       probe_proof:
-        description: 'metal-probe: also try one tiny proof (downloads the 2.4 GB risc0-groth16 component once)'
+        description: 'metal-probe: also try one tiny proof (downloads the 2.6 GB risc0-groth16 component once)'
         type: boolean
         default: true
       sp1:

@@ -75,7 +75,7 @@
 #          restored afterwards, and cargo runs --locked, so the checkout must have the pinned rev's
 #          dependency graph (RISC0_LOCAL_LOCKED=0 drops --locked for a checkout whose graph differs).
 #   auto   (default) local when $(RISC0_DIR) holds a risc0 checkout, else git
-# Local layout:  <root>/zk-miner* (this repo)   <root>/deps/risc0-3.1 (the fork)   <root>/env.sh
+# Local layout:  <root>/zk-miner* (this repo)   <root>/deps/risc0-3.2 (the fork)   <root>/env.sh
 # Don't run two local-mode recipes in one checkout at once (they share Cargo.lock).
 # Override any of ZKMINER_ROOT, ENV_SH, RISC0_DIR, RISC0_SRC, PROVERS_DIR, JOBS on the command line,
 # and for SP1 any of SP1_DIR, SP1_SRC, ZKMINER_SP1_GUESTS_DIR, SP1_TARGET_DIR, SP1_SERVER_TARGET_DIR,
@@ -87,7 +87,7 @@ SHELL := /bin/bash
 MAKEFILE_DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 ZKMINER_ROOT ?= $(abspath $(MAKEFILE_DIR)/..)
 ENV_SH       ?= $(ZKMINER_ROOT)/env.sh
-RISC0_DIR    ?= $(ZKMINER_ROOT)/deps/risc0-3.1
+RISC0_DIR    ?= $(ZKMINER_ROOT)/deps/risc0-3.2
 RISC0_SRC    ?= auto
 RISC0_LOCAL_LOCKED ?= 1
 PROVERS_DIR  ?= $(HOME)/.zkminer/provers
@@ -159,9 +159,9 @@ $$0 == "source = \"git+https://github.com/hemilabs/risc0?rev=" rev "#" rev "\"" 
 { print }
 END {
   print ""
-  print "[[patch.unused]]"; print "name = \"risc0-circuit-recursion-control-zkrs\""; print "version = \"4.1.0\""; print "source = \"registry+https://github.com/rust-lang/crates.io-index\""
+  print "[[patch.unused]]"; print "name = \"risc0-circuit-recursion-control-zkrs\""; print "version = \"4.2.0\""; print "source = \"registry+https://github.com/rust-lang/crates.io-index\""
   print ""
-  print "[[patch.unused]]"; print "name = \"risc0-circuit-recursion-zkrs\""; print "version = \"4.1.0\""; print "source = \"registry+https://github.com/rust-lang/crates.io-index\""
+  print "[[patch.unused]]"; print "name = \"risc0-circuit-recursion-zkrs\""; print "version = \"4.2.0\""; print "source = \"registry+https://github.com/rust-lang/crates.io-index\""
 }
 endef
 export RISC0_LOCAL_LOCK_AWK
@@ -205,7 +205,7 @@ CARGO_ENV = if [ -f "$(ENV_SH)" ]; then source "$(ENV_SH)"; \
 # The risc0 tree the worker builds from, for the AOT archive build (its tools/metal_aot, and dump tests
 # built in that tree's own workspace): the local checkout; in git mode, a copy of cargo's checkout of the
 # pinned rev (under $CARGO_HOME/git/checkouts, never modified) in target/aot-risc0-<rev>, in which the
-# two zkrs.tar.xz Git LFS pointer files are replaced by the crates.io 4.1.0 tarballs the build uses,
+# two zkrs.tar.xz Git LFS pointer files are replaced by the crates.io 4.2.0 tarballs the build uses,
 # each checked against its pointer's sha256 (risc0-circuit-keccak depends on risc0-circuit-recursion, so
 # the dump tests build the zkrs crates of that workspace, which refuse an LFS pointer).
 ifeq ($(RISC0_MODE),local)
@@ -431,8 +431,8 @@ mac-prereqs:
 	  || bad "no RISC Zero Rust toolchain: rzup install rust"; \
 	if [ -n "$${AR_riscv32im_risc0_zkvm_elf:-}" ]; then ok "RISC Zero C++ toolchain archiver (AR_riscv32im_risc0_zkvm_elf)"; \
 	  else warn "no AR_riscv32im_risc0_zkvm_elf (rzup install cpp): only the fork's risc0-zkvm tests need it"; fi; \
-	ls "$${RISC0_HOME:-$$HOME/.risc0}"/extensions/v0.2.0-risc0-groth16/stark_verify_final.zkey >/dev/null 2>&1 || [ -n "$${RISC0_GROTH16_DIR:-}" ] \
-	  && ok "risc0-groth16 component" || warn "no risc0-groth16 component yet: the worker downloads it (2.4 GB) at its first Warmup"; \
+	ls "$${RISC0_HOME:-$$HOME/.risc0}"/extensions/v0.3.0-risc0-groth16/stark_verify_final.zkey >/dev/null 2>&1 || [ -n "$${RISC0_GROTH16_DIR:-}" ] \
+	  && ok "risc0-groth16 component" || warn "no risc0-groth16 component yet: the worker downloads it (2.6 GB) at its first Warmup"; \
 	command -v docker >/dev/null && warn "docker found: not needed, the Groth16 wrap runs natively on Metal" || ok "no Docker needed (native Metal Groth16)"; \
 	echo "risc0 ($(RISC0_MODE) mode, RISC0_SRC=$(RISC0_SRC)):"; \
 	if [ -z "$(RISC0_REV)" ]; then bad "no hemilabs/risc0 rev found in Cargo.toml's risc0-zkvm patch"; fi; \

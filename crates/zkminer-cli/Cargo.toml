@@ -32,14 +32,15 @@ chrono = { workspace = true }
 rand = { workspace = true }
 dirs = { workspace = true }
 # The RISC Zero Groth16 seal selector is derived from the linked risc0 (its default Groth16 verifier
-# parameters digest, first 4 bytes), so it follows the risc0 the worker is built with (3.1: e71e6620).
-# Verify-only: no prover, no GPU kernels. "3.1" refuses a 3.0 resolve, whose selector is 0x73c457ba.
-risc0-zkvm = { version = "3.1", default-features = false, features = ["std"] }
+# parameters digest, first 4 bytes), so it follows the risc0 the worker is built with (3.2: 2f34b762).
+# Verify-only: no prover, no GPU kernels. "3.2" refuses a 3.1 resolve (selector 0xe71e6620, whose
+# receipts the 3.2 verifier does not accept, GHSA-2hwm-f3w3-mqh4) and a 3.0 one (0x73c457ba).
+risc0-zkvm = { version = "3.2", default-features = false, features = ["std"] }
 # The Keccak STARK stage (plan risc0-full §7.3-§7.4): the registry encoding (CST-R) of a Keccak
 # identity seal for the Facts registry, and the watcher's decode the host checks it against. From
 # the same risc0 fork commit as the [patch.crates-io] entries (see the root Cargo.toml). Its
 # risc0-zkp is the patched one.
-risc0-evm-model = { git = "https://github.com/hemilabs/risc0", rev = "1cc9771a81ee6fb9be94892733d14ccbb0fa69cf" }
+risc0-evm-model = { git = "https://github.com/hemilabs/risc0", rev = "d0afbd836bc1adf16f30c6ae0a57589a9f3c3eff" }
 # Witness-construction jobs: the envelope tag and the record types are plain data on every platform.
 zkminer-witness = { workspace = true }
 # Only needed by the optional `sp1-demo` command; made optional so the `zkminer`

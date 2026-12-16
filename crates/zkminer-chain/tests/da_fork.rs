@@ -51,17 +51,48 @@ use zkminer_contracts::bindings::{
 const FORK_BLOCK: u64 = 7_226_550;
 const DEFAULT_FORK_URL: &str = "https://testnet.rpc.hemi.network/rpc";
 const HEMI: u128 = 1_000_000_000_000_000_000;
-/// localnet.rs's receipt fixture (risc0-ethereum v3.1.0 `TestReceiptV3_1.sol`).
-const FIXTURE_IMAGE_ID: B256 =
-    alloy::primitives::b256!("c92414d80cdeb43ba0f4ff4882447c21f18b547d41ffa506a84da164e8e31f7d");
+/// A RISC Zero receipt fixture: risc0-ethereum's own test receipt for one verifier version
+/// (`contracts/test/TestReceiptV3_*.sol`, journal "just a simple receipt").
+struct Fixture {
+    /// The `SELECTOR()` of the verifier that accepts it (its seal's first 4 bytes).
+    selector: [u8; 4],
+    image_id: B256,
+    seal_hex: &'static str,
+}
+
 const FIXTURE_JOURNAL: &[u8] = b"just a simple receipt";
-const FIXTURE_SEAL_HEX: &str = concat!(
+
+/// risc0 3.2's (risc0-ethereum v3.2.0 `TestReceiptV3_2.sol`): this build's selector, which the
+/// 743111 deployment verifies once the v3.2 verifier (GHSA-2hwm-f3w3-mqh4) is deployed there.
+const FIXTURE_V3_2: Fixture = Fixture {
+    selector: [0x2f, 0x34, 0xb7, 0x62],
+    image_id: alloy::primitives::b256!(
+        "6a44d559a631f6b1cb290f1e7098e11764c86816ce7f22fd292d8b86c9f82a36"
+    ),
+    seal_hex: concat!(
+    "2f34b76200adea5bdf119988b58f8ac0fc66a87cb6793b8a5bfee75509536d174b466f852444af251e4eaee49e4eefe0fa3c4468",
+    "9bf55a3c92b955a3d3ca55d2a164d6221f9dacf548f18abba95fc14f6ae777bd162a340d521510b3bcc8b9da0994c68f22140b81",
+    "8d92a6a7cb2f462feb3b59e316fee3a931f39efc574fa1c525efcd732454fdee60cccd5983dd240ed52bd423859fe661005cdc55",
+    "2e08f0f2c4beb96e08f3b2cdb0555a96d68b0259a264859c24c5947c5bac763a8c20e3c4a432dd130ef5cfe8d489d3baa4d20238",
+    "70eef974a91cadd246c484b6845596ebf2422efa26fd69e4cd8d041b7b39177b6dbde6439eea786a4580a396954b8d099798672a",
+    ),
+};
+
+/// risc0 3.1's (risc0-ethereum v3.1.0 `TestReceiptV3_1.sol`): what the 2026-11-16 deployment's v3.1
+/// verifier accepts, for a fork at a block before the v3.2 verifier is deployed.
+const FIXTURE_V3_1: Fixture = Fixture {
+    selector: [0xe7, 0x1e, 0x66, 0x20],
+    image_id: alloy::primitives::b256!(
+        "c92414d80cdeb43ba0f4ff4882447c21f18b547d41ffa506a84da164e8e31f7d"
+    ),
+    seal_hex: concat!(
     "e71e662021a0c81a5cc1c5cddabc3eefe6a3841315ad1a1cd74da3f34db1db91d01240a70b220d069e774da52f06c0d0ca166b21",
     "9f0e1b0548a08270fa88f5e71a55bb2911fba8d9c52968295894f9b6e1804afcda16b66956ad973a290cb8d6736813502b336b4e",
     "c0382ab1a7508781f3e1a8d7ea73d4491382cae39ec9f14aff07f53623bc5d3d6a718a686588bd6027b1713110031c85fa34117a",
     "4fed94d98a41fe8e0bcf572d3389eedcc34ec00bd1aa571b0bcaa80af13b30bf3cb26741e56deabb23d1abf7efdfba3f55523687",
     "ce10ef220c8d6d879f2e9161684f044e6e3597a2087d050b687d2242476dde08f789d726635f51ccd6fc216091297f0b7b416a6a",
-);
+    ),
+};
 
 /// anvil forking 743111; killed (by its own pid) on drop.
 struct Anvil {
@@ -241,8 +272,40 @@ fn call_tx<C: SolCall>(from: Address, to: Address, call: C) -> TransactionReques
         .input(Bytes::from(call.abi_encode()).into())
 }
 
-fn fixture_seal() -> Bytes {
-    alloy::hex::decode(FIXTURE_SEAL_HEX).unwrap().into()
+impl Fixture {
+    fn seal(&self) -> Bytes {
+        alloy::hex::decode(self.seal_hex).unwrap().into()
+    }
+}
+
+/// The fixture the fork's `risczero.groth16.v1` verifier accepts: the one of its `SELECTOR()`.
+async fn fork_fixture(p: &DynProvider) -> &'static Fixture {
+    use zkminer_contracts::bindings::{IHemiProveRegistry, IRiscZeroSelectable, IVerifierAdapter};
+    let entry = IHemiProveRegistry::new(DEPLOYMENT.registry, p)
+        .getAdapter(risc_zero_groth16_v1_id())
+        .call()
+        .await
+        .expect("getAdapter(risczero.groth16.v1)");
+    let native = IVerifierAdapter::new(entry.adapter, p)
+        .nativeVerifier()
+        .call()
+        .await
+        .expect("nativeVerifier()");
+    let selector = IRiscZeroSelectable::new(native, p)
+        .SELECTOR()
+        .call()
+        .await
+        .expect("SELECTOR()")
+        .0;
+    [&FIXTURE_V3_2, &FIXTURE_V3_1]
+        .into_iter()
+        .find(|f| f.selector == selector)
+        .unwrap_or_else(|| {
+            panic!(
+                "no receipt fixture for the fork's verifier SELECTOR 0x{}",
+                alloy::hex::encode(selector)
+            )
+        })
 }
 
 /// The revert of an `eth_call` of `data` to the router from `from`, decoded.
@@ -331,8 +394,10 @@ async fn gas_price_oracle_estimates_on_the_fork() {
         }
     }
 
-    // The exact hashed fulfil: the fixture journal and seal, and a 1 KB callbackExtraData.
-    let d = descriptor(B256::repeat_byte(5), 1_024);
+    // The exact hashed fulfil: the fixture journal and seal (this build's risc0 3.2 one; only its
+    // size matters here), and a 1 KB callbackExtraData.
+    let fx = &FIXTURE_V3_2;
+    let d = descriptor(fx, B256::repeat_byte(5), 1_024);
     let f = HashedFulfil::from_descriptor(&d);
     let job = B256::repeat_byte(9);
     let exact = da::estimate_fulfil_da_bytes(
@@ -340,7 +405,7 @@ async fn gas_price_oracle_estimates_on_the_fork() {
         job,
         &f,
         FIXTURE_JOURNAL,
-        &SealSpec::Exact(fixture_seal()),
+        &SealSpec::Exact(fx.seal()),
     )
     .await
     .unwrap();
@@ -358,18 +423,18 @@ async fn gas_price_oracle_estimates_on_the_fork() {
     );
     assert_eq!(
         exact.calldata_len,
-        fulfill_job_hashed_calldata(job, &f, FIXTURE_JOURNAL, &fixture_seal()).len()
+        fulfill_job_hashed_calldata(job, &f, FIXTURE_JOURNAL, &fx.seal()).len()
     );
     assert!(exact.is_large(), "a 1 KB extra makes the fulfil large");
     assert!(exact.estimated_bytes.abs_diff(placeholder.estimated_bytes) <= 4);
     // Without the extra, the fixture's fulfil is a standard one.
-    let small = HashedFulfil::from_descriptor(&descriptor(B256::repeat_byte(5), 0));
+    let small = HashedFulfil::from_descriptor(&descriptor(fx, B256::repeat_byte(5), 0));
     let std_est = da::estimate_fulfil_da_bytes(
         &client,
         job,
         &small,
         FIXTURE_JOURNAL,
-        &SealSpec::Exact(fixture_seal()),
+        &SealSpec::Exact(fx.seal()),
     )
     .await
     .unwrap();
@@ -386,7 +451,7 @@ async fn gas_price_oracle_estimates_on_the_fork() {
         1_000_000_000,
         10_000_000,
         DEPLOYMENT.router,
-        fulfill_job_hashed_calldata(job, &small, FIXTURE_JOURNAL, &fixture_seal()),
+        fulfill_job_hashed_calldata(job, &small, FIXTURE_JOURNAL, &fx.seal()),
     );
     assert!(da::estimated_da_bytes(&client, &real).await.unwrap() <= std_est.estimated_bytes);
 }
@@ -394,10 +459,10 @@ async fn gas_price_oracle_estimates_on_the_fork() {
 /// A FULL-bound job for the receipt fixture, with `extra` bytes of incompressible
 /// `callbackExtraData` (no callback contract: the router only hashes it) and a large `inputData` that
 /// `fulfillJobHashed` must leave out.
-fn descriptor(tag: B256, extra: usize) -> JobDescriptor {
+fn descriptor(fx: &Fixture, tag: B256, extra: usize) -> JobDescriptor {
     let psid = risc_zero_groth16_v1_id();
     JobDescriptor {
-        programId: FIXTURE_IMAGE_ID,
+        programId: fx.image_id,
         proofSystemId: psid,
         callbackContract: Address::ZERO,
         assignedProver: Address::ZERO,
@@ -405,7 +470,7 @@ fn descriptor(tag: B256, extra: usize) -> JobDescriptor {
         inputData: da::incompressible(8_192, b"witness envelope"),
         callbackExtraData: da::incompressible(extra, b"callback extra"),
         extraVerifierData: Bytes::new(),
-        expectedJournalHash: full_hash(psid, FIXTURE_IMAGE_ID, FIXTURE_JOURNAL),
+        expectedJournalHash: full_hash(psid, fx.image_id, FIXTURE_JOURNAL),
         journalFields: B256::ZERO,
     }
 }
@@ -547,7 +612,14 @@ async fn fulfill_job_hashed_and_the_da_nonce_rule_on_the_fork() {
 
     // A job whose hashed fulfil is LARGE (1 KB of incompressible callbackExtraData) and whose
     // 8 KB inputData the hashed fulfil leaves out.
-    let d = descriptor(keccak256(b"da_fork large"), 1_024);
+    // The receipt the fork's verifier accepts (risc0 3.1's until the v3.2 verifier is deployed).
+    let fx = fork_fixture(&p).await;
+    eprintln!(
+        "receipt fixture: SELECTOR 0x{}, image {}",
+        alloy::hex::encode(fx.selector),
+        fx.image_id
+    );
+    let d = descriptor(fx, keccak256(b"da_fork large"), 1_024);
     let r = mined(
         &p,
         call_tx(
@@ -577,7 +649,7 @@ async fn fulfill_job_hashed_and_the_da_nonce_rule_on_the_fork() {
         .await
         .expect("client");
     let f = HashedFulfil::from_descriptor(&d);
-    let seal = fixture_seal();
+    let seal = fx.seal();
     let journal = Bytes::from_static(FIXTURE_JOURNAL);
     let calldata = fulfill_job_hashed_calldata(job, &f, &journal, &seal);
     assert_eq!(
@@ -632,7 +704,7 @@ async fn fulfill_job_hashed_and_the_da_nonce_rule_on_the_fork() {
     );
 
     // 4. Locked: the descriptor hash rebuilt from the hashed fields, the FULL binding and the real
-    //    verifier (risc0-ethereum v3.1, whose test receipt the fixture is) all pass, so the call
+    //    verifier (risc0-ethereum's, whose own test receipt the fixture is) all pass, so the call
     //    succeeds. A wrong inputData hash stops at the descriptor check instead.
     p.call(
         TransactionRequest::default()

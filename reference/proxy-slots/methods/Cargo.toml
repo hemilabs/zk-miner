@@ -10,11 +10,11 @@ publish = false
 methods = ["../guest", "../lint-control", "../hostdep", "../keccak-3-0"]
 
 [build-dependencies]
-# The workspace patches these to the fork the miner pins (risc0-zkvm 3.1.0, risc0-build 3.0.7).
+# The workspace patches these to the fork the miner pins (risc0-zkvm 3.2.0, risc0-build 3.0.8).
 risc0-build = "3.0.7"
 
 [dev-dependencies]
-risc0-zkvm = { version = "3.1", default-features = false, features = ["prove"] }
+risc0-zkvm = { version = "3.2", default-features = false, features = ["prove"] }
 anyhow = { workspace = true }
 # The user ELF inside a program binary, for the guest lints.
 risc0-binfmt = "3.0.6"

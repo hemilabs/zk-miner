@@ -69,18 +69,27 @@
 //!   with the requester tools, its `publicValues` checked against that chain's state. See the
 //!   witness section.
 //!
-//! risc0 3.1 (P31-19, B9-CHAIN): the 743111 deployment of 2026-11-16 verifies risc0 3.1 receipts only
-//! (risc0-ethereum v3.1.0 `RiscZeroGroth16Verifier`, SELECTOR 0xe71e6620, the selector this build
-//! derives from the linked risc0, see `risc0_groth16_default_selector` in `run.rs`). So:
-//! - the replay tests replay a risc0 3.1 Groth16 receipt made by the Metal worker (the fibonacci
-//!   benchmark guest, [`FIXTURE_IMAGE_ID`]), under the build's own selector: no override;
+//! risc0 3.2 (GHSA-2hwm-f3w3-mqh4): this build proves risc0 3.2 receipts (SELECTOR 0x2f34b762, the
+//! selector it derives from the linked risc0, see `risc0_groth16_default_selector` in `run.rs`), which
+//! only a risc0-ethereum v3.2.0 `RiscZeroGroth16Verifier` accepts. The 743111 deployment of
+//! 2026-11-16 runs the v3.1 verifier (0xe71e6620), and zkminer-chain's v3.2 verifier pin is a
+//! placeholder until the v3.2 one is deployed. So, until then:
+//! - every test whose miner claims risc0 jobs needs a stand-in v3.2 verifier on the fork:
+//!   `ZKMINER_LOCALNET_RISC0_VERIFIER_CODE` (see `install_stand_in_risc0_verifier`); without it the
+//!   miner refuses `risczero.groth16.v1` at startup and those tests fail;
+//! - the replay tests replay a risc0 3.2 Groth16 receipt of the fibonacci benchmark guest
+//!   ([`FIXTURE_IMAGE_ID`]), under the build's own selector: no override;
 //! - `refuses_to_claim_without_a_matching_verifier` is the negative case: a miner configured with
-//!   the risc0 3.0 selector (0x73c457ba, acknowledged with `ZKMINER_RISC0_SELECTOR_OVERRIDE_UNSAFE=1`)
-//!   must refuse every risc0 claim (zkminer-chain refuses a 3.0 seal prefix before any eth_call);
+//!   the risc0 3.1 selector (0xe71e6620, acknowledged with `ZKMINER_RISC0_SELECTOR_OVERRIDE_UNSAFE=1`)
+//!   must refuse every risc0 claim (zkminer-chain refuses a 3.1 or 3.0 seal prefix before any
+//!   eth_call);
 //! - the tests that prove with the real risc0 worker (`watch_only_reports_every_job`,
 //!   `mines_the_claimable_jobs`, `mines_on_every_gpu`) run whenever zkminer-chain pins a verifier for
-//!   the build's selector (it does: `pins::RISC0_V3_1_GROTH16_VERIFIER`). On macOS point
-//!   `ZKMINER_LOCALNET_RISC0_WORKER` at `target/release/zkminer-prove-risc0-metal`.
+//!   the build's selector (`pins::RISC0_V3_2_GROTH16_VERIFIER`) or a stand-in is installed. On macOS
+//!   point `ZKMINER_LOCALNET_RISC0_WORKER` at `target/release/zkminer-prove-risc0-metal`;
+//! - the Keccak STARK tests wait for the risc0 3.2 Facts registry and adapters: zkminer-chain refuses
+//!   both Keccak STARK ids while their pins are placeholders, and the fork's Facts at [`PQ_FACTS`]
+//!   verifies risc0 3.1 seals only.
 //!
 //! All are ignored by default: they need anvil (Foundry), the workers, and the testnet RPC, which
 //! must serve state at the fork block (it does: it is an archive node). anvil caches what it
@@ -103,6 +112,9 @@
 //! - `ZKMINER_LOCALNET_ZKMINER`: the zkminer binary to test (default: the one cargo built with this
 //!   test), and `ZKMINER_LOCALNET_TMPDIR`: where run directories go (default: `target/tmp`). The
 //!   release's GPU validation uses both to run a separately built copy of this test.
+//! - `ZKMINER_LOCALNET_RISC0_VERIFIER_CODE`: a file with the runtime bytecode (hex) of a risc0-ethereum
+//!   v3.2.0 `RiscZeroGroth16Verifier` (immutables filled), put on the fork in place of its v3.1
+//!   verifier until the v3.2 one is deployed on 743111 (see above).
 //! - `ZKMINER_LOCALNET_ECHO=1`: echo zkminer's log while it runs.
 //! - `ZKMINER_LOCALNET_KEEP=1`: keep the run directory (under `target/tmp`) after a pass; a failed
 //!   run always keeps it.
@@ -133,7 +145,7 @@ use alloy::sol_types::SolEvent;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zkminer_chain::auction::{is_sp1_id, risc_zero_groth16_v1_id, sp1_groth16_v1_id};
@@ -170,7 +182,10 @@ const PQ_ADAPTERS: [(&str, Address); 2] = [
         alloy::primitives::address!("53539211E535Cb208c46d3362E1171c580a3d6e9"),
     ),
 ];
-/// The Facts registry the adapters read (`deployment::HEMI_TESTNET_743111.risc0_stark_facts`).
+/// The Facts registry the adapters read: risc0 3.1's (Keccak identity control ID d65f139e…, inner
+/// root e6feef13…), which no risc0 3.2 seal satisfies. The Keccak STARK tests wait for the 3.2
+/// Facts registry and adapters, and then take these addresses and [`PQ_FORK_BLOCK`] from that
+/// deployment (`deployment::HEMI_TESTNET_743111.risc0_stark`).
 const PQ_FACTS: Address = alloy::primitives::address!("a1e613d89137678156e81F984d957491E6d35F7F");
 
 /// A fork block a test asks for in place of [`FORK_BLOCK`] (`ZKMINER_LOCALNET_FORK_BLOCK` still
@@ -189,21 +204,23 @@ fn fib_n() -> u32 {
         .and_then(|n| n.trim().parse().ok())
         .unwrap_or(FIB_N)
 }
-/// The replayed receipt: a risc0 3.1 Groth16 receipt of the fibonacci benchmark guest (image id
-/// below, input 1000), made by the Metal worker (`zkminer-prove-risc0-metal --benchmark` with
-/// `ZKMINER_BENCH_RECEIPT_DIR`, B9-CHAIN 2026-11-17) and checked with the stock crates.io risc0-zkvm
-/// 3.1.0 verifier and by `eth_call` against the live 743111 `RiscZeroGroth16Verifier` (v3.1.0).
+/// The replayed receipt: a risc0 3.2 Groth16 receipt of the fibonacci benchmark guest (image id
+/// below, as `zkminer-prove-risc0-cpu --export-guest fibonacci` exports it, input 1000), proven on the
+/// CPU by the pinned risc0 fork with the Groth16 step in the `risc0-groth16-prover:v2026-12-01.1`
+/// image, and checked with the fork's verifier and by `eth_call` against a risc0-ethereum v3.2.0
+/// `RiscZeroGroth16Verifier` (`SELECTOR()` 0x2f34b762). The mock worker replays it, so the image id
+/// need not be this build's own guest's.
 const FIXTURE_IMAGE_ID: B256 =
-    alloy::primitives::b256!("245dd297a191e76f29e9263832a6653d19e34f4ebbe0ca5ad8bbd14e8e3158aa");
+    alloy::primitives::b256!("98d36d3e69c3229eae5aafafb1926faef69e3e35c47ebf3f03900c3f332c430a");
 /// The fixture's journal: the guest's 8-byte commit (`4b60c05cc74d590b`).
 const FIXTURE_JOURNAL: &[u8] = &[0x4b, 0x60, 0xc0, 0x5c, 0xc7, 0x4d, 0x59, 0x0b];
-/// The fixture's 260-byte seal: the 4-byte selector (0xe71e6620), then the proof.
+/// The fixture's 260-byte seal: the 4-byte selector (0x2f34b762), then the proof.
 const FIXTURE_SEAL_HEX: &str = concat!(
-    "e71e6620146c454daa44bad2f5d36d5477dc27c2b64fd4d3f4f602457547b084f6b86e0a15d0c20accf4de29f0bc86efd99b5daa",
-    "18f1ddd867ef8f05dc8d838f187d01b3109493f74fcee83b89af088c5ac2ebcc1eb8313c0b140f6c11d5e50da2eacedb0ecbe8c7",
-    "79b336b5976a31e9305f0a64396f2378766a906951290c04cc4db32902c5dca5357b00358c74f80889414fa610501840d0f9c88c",
-    "a534d6ae62bd6d380a33174af80706d2598ac6fc60a56f8a83c6a9018115aa9cf229fb9245bfcd961b5a3b2317d60ac7e563a8f7",
-    "ef69b9dd6108f6c67bd2a4df735319fa400ed8890aef08f62664338e766b0fbda032d6f57e3d234b9e1b6c0818e036b463dd0bab",
+    "2f34b7620c1c6245f487485aa4b946bb98040adb98d323c2a324c74f522199b10402ac4f1faccd4207df4f7e3be95c4df0285bed",
+    "1cfddd781128e66659a3080b71c90f7724911508cf6845b54b6f9fa2bfa28fd2641686b88429e096b827111ec641f84328fe0dfc",
+    "5b94893f5b22c26600543078695e8e8fd239f12c2ad71532743bd2f82874d5e3ba4eb40be69e0267b18927de55fe0c1e5a00499a",
+    "b80f661d751a821c1e49f746da259a02245b0f2439f90cbe96846218367b3290306f5bfed951d92e0071aa5fd62c90b30fa86748",
+    "ae424fbe59880b579c3c0dffbf2e0edec14292241e9f45a4046a91d70be19d3b05ddf3b3b7302e0c25dd86f4f71699ca020df0b5",
 );
 
 /// This build's default RISC Zero seal selector, derived as `run.rs` derives it from the linked risc0.
@@ -215,22 +232,95 @@ fn build_selector() -> [u8; 4] {
 
 /// Whether the real risc0 worker's proofs can verify on the fork: zkminer-chain pins an audited
 /// verifier for this build's seal selector (`deployment::risc0_verifier_pin`, B9-ZK), so the gate
-/// follows the pin: on risc0 3.1 it opens by itself once `pins::RISC0_V3_1_GROTH16_VERIFIER` is
-/// filled. Until then (P31-19: the 743111 verifier is v3.0) the test reports SKIPPED unless
-/// `ZKMINER_LOCALNET_FORCE_RISC0=1`.
+/// follows the pin: on risc0 3.2 it opens by itself once `pins::RISC0_V3_2_GROTH16_VERIFIER` is
+/// filled (and [`FORK_BLOCK`] moved past that deployment). Until then the fork's verifier is v3.1,
+/// and the test reports SKIPPED unless a stand-in v3.2 verifier is installed on the fork
+/// ([`RISC0_VERIFIER_CODE_ENV`]) or `ZKMINER_LOCALNET_FORCE_RISC0=1`.
 fn risc0_proofs_verify_on_the_fork(test: &str) -> bool {
     let pin = zkminer_chain::deployment::risc0_verifier_pin(build_selector());
-    if pin.is_ok() || env_flag("ZKMINER_LOCALNET_FORCE_RISC0") {
+    if pin.is_ok()
+        || std::env::var_os(RISC0_VERIFIER_CODE_ENV).is_some()
+        || env_flag("ZKMINER_LOCALNET_FORCE_RISC0")
+    {
         return true;
     }
     eprintln!(
         "localnet: SKIPPED {test} (it did not run): this build's risc0 seals carry selector 0x{} and \
          no verifier is pinned for it ({}), so every risc0 claim is refused; set \
+         {RISC0_VERIFIER_CODE_ENV} to a v3.2 verifier's runtime (a stand-in on the fork only), or \
          ZKMINER_LOCALNET_FORCE_RISC0=1 on a fork with a matching verifier",
         alloy::hex::encode(build_selector()),
         pin.err().unwrap_or_default()
     );
     false
+}
+
+/// A file holding the runtime bytecode (hex) of a risc0-ethereum v3.2.0 `RiscZeroGroth16Verifier`,
+/// immutables filled (deploy it with risc0 3.2's `ControlID` on any chain and read its code).
+const RISC0_VERIFIER_CODE_ENV: &str = "ZKMINER_LOCALNET_RISC0_VERIFIER_CODE";
+
+/// Set once a stand-in verifier is on the fork: the miners then run with `ZKMINER_SKIP_CODE_PINS=1`.
+static STAND_IN_RISC0_VERIFIER: AtomicBool = AtomicBool::new(false);
+
+/// risc0 3.2 (GHSA-2hwm-f3w3-mqh4): until the v3.2 `RiscZeroGroth16Verifier` is deployed on 743111,
+/// the fork's `risczero.groth16.v1` adapter calls the v3.1 verifier, which rejects every receipt this
+/// build makes (and the replayed fixture). With [`RISC0_VERIFIER_CODE_ENV`] set, the code it names
+/// replaces the code at the `risczero.groth16.v1` adapter's `nativeVerifier()` on the fork only, its
+/// `SELECTOR()` must then be this build's, and the miners run with `ZKMINER_SKIP_CODE_PINS=1`: the v3.2 verifier pin is a
+/// placeholder, and the stand-in's code is not the (not yet deployed) audited one. Nothing reaches
+/// 743111 itself. Without the variable, or when the fork's verifier already has this build's
+/// selector, nothing changes.
+async fn install_stand_in_risc0_verifier(provider: &DynProvider) {
+    use zkminer_contracts::bindings::{IRiscZeroSelectable, IVerifierAdapter};
+    let Some(path) = std::env::var_os(RISC0_VERIFIER_CODE_ENV) else {
+        return;
+    };
+    let registry =
+        zkminer_contracts::bindings::IHemiProveRegistry::new(DEPLOYMENT.registry, provider);
+    let entry = registry
+        .getAdapter(risc_zero_groth16_v1_id())
+        .call()
+        .await
+        .expect("getAdapter(risczero.groth16.v1)");
+    let native = IVerifierAdapter::new(entry.adapter, provider)
+        .nativeVerifier()
+        .call()
+        .await
+        .expect("risczero.groth16.v1 adapter.nativeVerifier()");
+    let selector = || async {
+        IRiscZeroSelectable::new(native, provider)
+            .SELECTOR()
+            .call()
+            .await
+            .expect("verifier SELECTOR()")
+            .0
+    };
+    if selector().await == build_selector() {
+        eprintln!("localnet: the fork's risc0 verifier {native} already has this build's selector");
+        return;
+    }
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "{RISC0_VERIFIER_CODE_ENV} {}: {e}",
+            Path::new(&path).display()
+        )
+    });
+    let code = alloy::hex::decode(text.trim()).expect("the stand-in verifier's code is hex");
+    let _: serde_json::Value = provider
+        .raw_request("anvil_setCode".into(), (native, Bytes::from(code)))
+        .await
+        .expect("anvil_setCode");
+    assert_eq!(
+        selector().await,
+        build_selector(),
+        "the stand-in verifier's SELECTOR() is not this build's"
+    );
+    STAND_IN_RISC0_VERIFIER.store(true, Ordering::SeqCst);
+    eprintln!(
+        "localnet: a stand-in risc0 verifier (SELECTOR 0x{}) now runs at {native} on the fork; the \
+         miners skip the code pins",
+        alloy::hex::encode(build_selector())
+    );
 }
 
 /// Every job but [`Case::HighCollateral`]'s is fixed-price at this.
@@ -1068,6 +1158,7 @@ impl World {
             .raw_request("evm_setTime".into(), (unix_now() - lag,))
             .await
             .expect("evm_setTime");
+        install_stand_in_risc0_verifier(&provider).await;
         if keccak_stark {
             register_keccak_stark_adapters(&provider).await;
         }
@@ -2023,6 +2114,11 @@ impl Miner {
             .unwrap_or(false)
         {
             cmd.env("ZKMINER_RISC0_SELECTOR_OVERRIDE_UNSAFE", "1");
+        }
+        // The fork runs a stand-in risc0 verifier, not the audited (pinned) one: see
+        // `install_stand_in_risc0_verifier`.
+        if STAND_IN_RISC0_VERIFIER.load(Ordering::SeqCst) {
+            cmd.env("ZKMINER_SKIP_CODE_PINS", "1");
         }
         cmd.env("HOME", dir)
             .env("PATH", path_without_workers())
@@ -3338,16 +3434,18 @@ async fn refuses_to_claim_while_its_adapter_is_disabled() {
     no_claims_after(world, dir, &config, &needle, 1, true).await;
 }
 
-/// P31-19 / B9-CHAIN, the 3.0 negative case: a miner whose seals carry the risc0 3.0 selector
-/// (0x73c457ba, configured and acknowledged) against the fork's risc0 3.1 verifier. Its startup check
-/// refuses risczero.groth16.v1 (`deployment::risc0_verifier_pin` refuses a 3.0 seal prefix before
-/// any verifier call), so the brain holds the job and nothing is sent: a claim would lock collateral
-/// for a fulfil that can only revert.
+/// The old-selector negative case: a miner whose seals carry the risc0 3.1 selector (0xe71e6620,
+/// configured and acknowledged) on a risc0 3.2 build. On a fork whose verifier is still v3.1 its
+/// `SELECTOR()` matches, yet the startup check refuses risczero.groth16.v1
+/// (`deployment::risc0_verifier_pin` refuses a 3.1 seal prefix before any verifier call, as a 3.0
+/// one, GHSA-2hwm-f3w3-mqh4); with a stand-in v3.2 verifier the `SELECTOR()` check refuses it. So
+/// the brain holds the job and nothing is sent: a claim would lock collateral for a fulfil that can
+/// only revert.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs anvil, the mock worker and the 743111 RPC; see the module docs"]
 async fn refuses_to_claim_without_a_matching_verifier() {
-    let old = zkminer_chain::deployment::pins::RISC0_V3_0_SELECTOR;
-    assert_ne!(build_selector(), old, "this build proves risc0 3.1");
+    let old = zkminer_chain::deployment::pins::RISC0_V3_1_SELECTOR;
+    assert_ne!(build_selector(), old, "this build proves risc0 3.2");
     let dir = RunDir::new("selector");
     let worker = mock_worker();
     let world = World::new(&dir.0, Program::fixture(), &[Case::Full], Clock::Wall).await;

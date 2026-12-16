@@ -61,6 +61,16 @@ fn a_worker_on_another_risc0_or_protocol_is_refused_at_the_handshake() {
         )
         .expect_err("a risc0 3.0 worker must be refused");
     assert!(format!("{err:#}").contains("risc0-zkvm 3.0.6"), "{err:#}");
+    // risc0 3.1 (GHSA-2hwm-f3w3-mqh4): its receipts do not verify under 3.2's verifier.
+    let err = pool
+        .insert_test_worker(
+            "risc0:a31",
+            "risc0",
+            mock_worker_path(),
+            skewed("risc0-zkvm 3.1.0", None),
+        )
+        .expect_err("a risc0 3.1 worker must be refused");
+    assert!(format!("{err:#}").contains("risc0-zkvm 3.1.0"), "{err:#}");
     let old = zkminer_prover_protocol::PROTOCOL_VERSION - 1;
     let err = pool
         .insert_test_worker(

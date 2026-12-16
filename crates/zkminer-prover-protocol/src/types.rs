@@ -100,7 +100,13 @@ use serde::{Deserialize, Serialize};
 /// `RewrapResult`, a CUDA worker's `Grind` / `GrindResult` (the query proof of work on a card), and
 /// the unit's `GrindNeeded` / `GrindNonce` with the host during a `Rewrap`. A v19 worker would prove a Groth16 receipt for a Keccak job and return no
 /// succinct receipt, so the handshake refuses it.
-pub const PROTOCOL_VERSION: u32 = 20;
+/// 21: risc0 3.2 (GHSA-2hwm-f3w3-mqh4). The wire is unchanged, but 3.2 changed the recursion control
+/// root, the Groth16 verifier parameters (seal selector 0x2f34b762, the 2026-12-01.1 setup) and the
+/// Keccak identity stage's control ID and root, so no receipt a risc0 3.1 worker makes verifies under
+/// the 3.2 verifiers (and the reverse). A v20 worker under a v21 host would have every fulfil revert
+/// after the collateral-locking claim, so the handshake refuses it; [`risc0_sdk_mismatch`] guards the
+/// same skew within one protocol version.
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /// What a risc0 job proof must end in (`WorkerCommand::Prove::output`, protocol 20).
 ///
@@ -154,7 +160,7 @@ pub fn pq_params_digest(parts: &[&[u8]]) -> [u8; 32] {
 /// The risc0-zkvm `major.minor` a risc0 worker must report (`HelloAck.sdk_version`, "risc0-zkvm
 /// X.Y.Z") for this host: the risc0 whose Groth16 verifier parameters give the host's seal selector.
 /// The risc0 worker and the CLI each test that their linked risc0-zkvm has this `major.minor`.
-pub const RISC0_ZKVM_MAJOR_MINOR: &str = "3.1";
+pub const RISC0_ZKVM_MAJOR_MINOR: &str = "3.2";
 
 /// Why a worker's handshake `sdk_version` cannot serve this host's risc0 seals, if it cannot: a
 /// "risc0-zkvm X.Y.Z" whose `X.Y` is not [`RISC0_ZKVM_MAJOR_MINOR`]. Other SDK strings (SP1, OpenVM,
@@ -853,9 +859,10 @@ pub enum WitnessExecuteFailure {
     /// The guest halted with code 0, but no proof of the run can verify: no output, or an
     /// assumption other than its keccak root.
     Unprovable,
-    /// [`Self::Unprovable`] for a known cause: an assumption under risc0-circuit-recursion 4.0's
-    /// control root, which a guest built with risc0-zkvm older than 3.1 names for two or more keccak
-    /// batches and the 3.1 prover cannot resolve. Its requester rebuilds the guest with 3.1.0.
+    /// [`Self::Unprovable`] for a known cause: an assumption under the control root of an older
+    /// risc0-circuit-recursion (4.0 or 4.1), which a guest built with risc0-zkvm older than 3.2 names
+    /// for two or more keccak batches and the 3.2 prover cannot resolve. Its requester rebuilds the
+    /// guest with 3.2.0.
     OldRisc0Guest,
     /// `max_cycles` was exceeded.
     CycleLimit,
@@ -918,10 +925,11 @@ impl WitnessExecuteFailure {
                  or assumes a claim no proof here resolves"
             }
             Self::OldRisc0Guest => {
-                "the guest was built with risc0-zkvm older than 3.1: it assumes a claim under \
-                 risc0-circuit-recursion 4.0's control root (what a 3.0 guest's keccak batcher names \
-                 for two or more batches), which this risc0-zkvm 3.1 prover cannot resolve, so no \
-                 proof of it can verify. Rebuild the guest with risc0-zkvm 3.1.0 (its image id changes)"
+                "the guest was built with risc0-zkvm older than 3.2: it assumes a claim under an \
+                 older risc0-circuit-recursion's control root (4.0's or 4.1's: what a 3.0 or 3.1 \
+                 guest's keccak batcher names for two or more batches), which this risc0-zkvm 3.2 \
+                 prover cannot resolve, so no proof of it can verify. Rebuild the guest with \
+                 risc0-zkvm 3.2.0 (its image id changes)"
             }
             Self::CycleLimit => "the execution went over its cycle cap",
             Self::Sandbox => "the execute worker could not apply its sandbox",
@@ -4213,8 +4221,8 @@ mod tests {
         // The one a requester can fix themselves says how.
         let old = WitnessExecuteFailure::OldRisc0Guest.describe();
         assert!(
-            old.contains("older than 3.1")
-                && old.contains("Rebuild the guest with risc0-zkvm 3.1.0"),
+            old.contains("older than 3.2")
+                && old.contains("Rebuild the guest with risc0-zkvm 3.2.0"),
             "{old}"
         );
     }

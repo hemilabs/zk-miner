@@ -2054,8 +2054,8 @@ fn check_claim_output(
     for a in &assumptions.0 {
         let a = a.as_value().ok();
         if a != keccak_root {
-            if a.is_some_and(|a| a.control_root.to_string() == RECURSION_4_0_CONTROL_ROOT) {
-                return Err(GuestBuiltWithOldRisc0.into());
+            if let Some(root) = a.and_then(|a| old_recursion_control_root(&a.control_root)) {
+                return Err(GuestBuiltWithOldRisc0(root).into());
             }
             anyhow::bail!(
                 "execute: the guest assumes a claim no proof here resolves — every proof of this \
@@ -2070,29 +2070,50 @@ fn check_claim_output(
 ///
 /// A guest's keccak batcher assumes the root of two or more batches under the
 /// `ALLOWED_CONTROL_ROOT` of the recursion crate its own risc0-zkvm links. This prover is risc0-zkvm
-/// 3.1 (recursion 4.1, whose root is `risc0_zkvm::ALLOWED_CONTROL_ROOT`) and resolves those under its
-/// own root only, so a 3.0 guest that needs two batches executes cleanly and fails every proof ("no
-/// receipt available for unresolved assumption"). Its requester can fix that by rebuilding the guest,
-/// which [`GuestBuiltWithOldRisc0`] says.
+/// 3.2 (recursion 4.2, whose root is `risc0_zkvm::ALLOWED_CONTROL_ROOT`) and resolves those under its
+/// own root only, so a 3.0 or 3.1 guest that needs two batches executes cleanly and fails every proof
+/// ("no receipt available for unresolved assumption"). Its requester can fix that by rebuilding the
+/// guest, which [`GuestBuiltWithOldRisc0`] says.
 const RECURSION_4_0_CONTROL_ROOT: &str =
     "a54dc85ac99f851c92d7c96d7318af41dbe7c0194edfcc37eb4d422a998c1f56";
 
-/// The refusal of a guest that assumes a claim under [`RECURSION_4_0_CONTROL_ROOT`]: it was built with
-/// risc0-zkvm older than 3.1. Typed, so the sandboxed witness execute reports it by an exit code of
-/// its own (`WitnessExecuteFailure::OldRisc0Guest`) and the host can name the cause without reading
-/// the worker's log.
+/// risc0-circuit-recursion 4.1's `ALLOWED_CONTROL_ROOT`, the root risc0-zkvm 3.1.x guests name
+/// (risc0 3.2 changed it, GHSA-2hwm-f3w3-mqh4).
+const RECURSION_4_1_CONTROL_ROOT: &str =
+    "e6feef13db7aed4a731c7b0852de1f5c89b137726073f625d05333184d3a551d";
+
+/// The older recursion crate whose `ALLOWED_CONTROL_ROOT` `root` is, as (its version, the
+/// risc0-zkvm its guests were built with, the root), if it is one.
+fn old_recursion_control_root(
+    root: &risc0_zkvm::Digest,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    let hex = root.to_string();
+    [
+        ("4.0", "3.0", RECURSION_4_0_CONTROL_ROOT),
+        ("4.1", "3.1", RECURSION_4_1_CONTROL_ROOT),
+    ]
+    .into_iter()
+    .find(|(_, _, old)| *old == hex)
+}
+
+/// The refusal of a guest that assumes a claim under an older recursion crate's control root
+/// ([`RECURSION_4_0_CONTROL_ROOT`], [`RECURSION_4_1_CONTROL_ROOT`]): it was built with risc0-zkvm
+/// older than 3.2. Typed, so the sandboxed witness execute reports it by an exit code of its own
+/// (`WitnessExecuteFailure::OldRisc0Guest`) and the host can name the cause without reading the
+/// worker's log.
 #[derive(Debug)]
-pub(crate) struct GuestBuiltWithOldRisc0;
+pub(crate) struct GuestBuiltWithOldRisc0((&'static str, &'static str, &'static str));
 
 impl std::fmt::Display for GuestBuiltWithOldRisc0 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (recursion, zkvm, root) = self.0;
         write!(
             f,
-            "execute: the guest was built with risc0-zkvm older than 3.1: it assumes a claim under \
-             risc0-circuit-recursion 4.0's control root 0x{RECURSION_4_0_CONTROL_ROOT} (what a \
-             risc0-zkvm 3.0 guest's keccak batcher names for two or more batches), which this \
-             risc0-zkvm 3.1 prover cannot resolve, so every proof of this program+input would fail. \
-             Rebuild the guest with risc0-zkvm 3.1.0 (its image id changes)"
+            "execute: the guest was built with risc0-zkvm older than 3.2: it assumes a claim under \
+             risc0-circuit-recursion {recursion}'s control root 0x{root} (what a risc0-zkvm \
+             {zkvm} guest's keccak batcher names for two or more batches), which this risc0-zkvm \
+             3.2 prover cannot resolve, so every proof of this program+input would fail. Rebuild \
+             the guest with risc0-zkvm 3.2.0 (its image id changes)"
         )
     }
 }
@@ -3524,17 +3545,18 @@ mod program_id_tests {
 mod groth16_selector_tests {
     use risc0_zkvm::sha::Digestible;
 
-    /// The miner prefixes every seal with the pinned verifier's `SELECTOR()`, 0xe71e6620
-    /// (zkminer-chain `pins::RISC0_V3_1_SELECTOR`, hemiprove-contracts `RISC_ZERO_V3_1_SELECTOR`):
-    /// the first 4 bytes of this worker's Groth16 verifier parameters. A risc0 whose parameters
-    /// differ proves seals that verifier rejects, so it must move with a new verifier and selector.
+    /// The miner prefixes every seal with the pinned verifier's `SELECTOR()`, 0x2f34b762
+    /// (zkminer-chain `pins::RISC0_V3_2_SELECTOR`): the first 4 bytes of this worker's Groth16
+    /// verifier parameters. A risc0 whose parameters differ proves seals that verifier rejects, so it
+    /// must move with a new verifier and selector (risc0 3.1's were e71e6620..., which the 3.2
+    /// verifier rejects, GHSA-2hwm-f3w3-mqh4).
     #[test]
     fn groth16_verifier_parameters_match_the_pinned_selector() {
         let digest = risc0_zkvm::Groth16ReceiptVerifierParameters::default().digest();
         assert_eq!(
             digest.as_bytes(),
-            unhex("e71e6620a834f4d8dc1998476b865a9a6437a14474f9442cf8664f9ec22a5eee"),
-            "risc0 3.1's Groth16 verifier parameters (RISC_ZERO_V3_1_PARAMS_DIGEST)"
+            unhex("2f34b762b3b9a25873f167d89564d1ca82713587e94cb63d6b6da047a903e605"),
+            "risc0 3.2's Groth16 verifier parameters (the 2026-12-01.1 setup)"
         );
     }
 
@@ -3607,7 +3629,7 @@ mod keccak_audit_tests {
     }
 
     #[test]
-    fn a_keccak_root_under_recursion_4_0_is_refused_as_a_guest_built_before_3_1() {
+    fn a_keccak_root_under_an_older_recursion_is_refused_as_a_guest_built_before_3_2() {
         let audit = KeccakAudit {
             requests: vec![request(1), request(2)],
             cycles: 0,
@@ -3640,9 +3662,38 @@ mod keccak_audit_tests {
         );
         let text = format!("{e:#}");
         assert!(
-            text.contains("built with risc0-zkvm older than 3.1")
-                && text.contains("Rebuild the guest with risc0-zkvm 3.1.0")
-                && text.contains("0xa54dc85a"),
+            text.contains("built with risc0-zkvm older than 3.2")
+                && text.contains("Rebuild the guest with risc0-zkvm 3.2.0")
+                && text.contains("recursion 4.0's control root 0xa54dc85a")
+                && text.contains("risc0-zkvm 3.0 guest"),
+            "{text}"
+        );
+        // The same union as a risc0-zkvm 3.1 guest's batcher names it (recursion 4.1's root, which
+        // risc0 3.2 changed).
+        let mut root_3_1 = root.clone();
+        root_3_1.control_root = risc0_zkvm::Digest::try_from(
+            &(0..32)
+                .map(|i| {
+                    u8::from_str_radix(&RECURSION_4_1_CONTROL_ROOT[2 * i..2 * i + 2], 16).unwrap()
+                })
+                .collect::<Vec<u8>>()[..],
+        )
+        .unwrap();
+        assert_eq!(
+            root_3_1.control_root.to_string(),
+            RECURSION_4_1_CONTROL_ROOT
+        );
+        assert_ne!(root_3_1.control_root, risc0_zkvm::ALLOWED_CONTROL_ROOT);
+        let e = check_claim_output(Some(&claim_assuming(vec![root_3_1])), Some(&root)).unwrap_err();
+        assert!(
+            e.downcast_ref::<GuestBuiltWithOldRisc0>().is_some(),
+            "{e:#}"
+        );
+        let text = format!("{e:#}");
+        assert!(
+            text.contains("recursion 4.1's control root 0xe6feef13")
+                && text.contains("risc0-zkvm 3.1 guest")
+                && text.contains("Rebuild the guest with risc0-zkvm 3.2.0"),
             "{text}"
         );
         // Any other claim no proof here resolves keeps the general refusal.

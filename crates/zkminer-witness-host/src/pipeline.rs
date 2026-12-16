@@ -1960,7 +1960,7 @@ mod tests {
         let resp = |results| WitnessExecuteResponse {
             image_id: id.0,
             results,
-            sdk_version: "risc0-zkvm 3.1.0".into(),
+            sdk_version: "risc0-zkvm 3.2.0".into(),
             worker_version: "0.1.0".into(),
         };
         let ok = resp(vec![po2(16, b"j", 100), po2(18, b"j", 120)]);
@@ -2051,14 +2051,14 @@ mod tests {
             execute_reason(&exit(WitnessExecuteFailure::InputMismatch)),
             SkipReason::HostInternal
         );
-        // A guest built with risc0-zkvm 3.0 is the job's to fix, and the detail says how, in the
-        // host's words (the log tail, which the guest can write, comes after).
+        // A guest built with risc0-zkvm 3.0 or 3.1 is the job's to fix, and the detail says how, in
+        // the host's words (the log tail, which the guest can write, comes after).
         let old = exit(WitnessExecuteFailure::OldRisc0Guest);
         assert_eq!(execute_reason(&old), SkipReason::GuestFailed);
         let detail = execute_detail(&old);
         assert!(
-            detail.starts_with("the witness execute worker exited with code 90: the guest was built with risc0-zkvm older than 3.1")
-                && detail.contains("Rebuild the guest with risc0-zkvm 3.1.0"),
+            detail.starts_with("the witness execute worker exited with code 90: the guest was built with risc0-zkvm older than 3.2")
+                && detail.contains("Rebuild the guest with risc0-zkvm 3.2.0"),
             "{detail}"
         );
         assert_eq!(

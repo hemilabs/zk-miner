@@ -10,7 +10,7 @@
 #                    ~/.zkminer/config.toml: [prover] worker_search_paths = ["DIR/provers"])
 #   --no-aot         do not install the offline Metal archives (the first start compiles the GPU
 #                    pipelines, about a minute on an M5 Max, longer on smaller Macs)
-#   --with-groth16   download RISC Zero's risc0-groth16 component now (2.4 GB download, 5.8 GB on
+#   --with-groth16   download RISC Zero's risc0-groth16 component now (2.6 GB download, 6.5 GB on
 #                    disk, checked against its pinned SHA-256) instead of at the worker's first warm-up
 #   --warm           afterwards prove one small program with the worker (builds its GPU pipelines;
 #                    needs the risc0-groth16 component, so it implies --with-groth16)
@@ -184,7 +184,7 @@ if [ $uninstall = 1 ]; then
   done
   [ -f "$(manifest)" ] && rm -f "$(manifest)" && say "removed $(manifest)"
   rmdir "$provers" "$HOME/.sp1/bin" 2>/dev/null || true
-  say "Left in place: ~/.zkminer/config.toml and keys, ~/.risc0 (the risc0-groth16 component, 5.8 GB),"
+  say "Left in place: ~/.zkminer/config.toml and keys, ~/.risc0 (the risc0-groth16 component, 6.5 GB),"
   say "$HOME/.sp1/circuits (SP1's Groth16 circuit, 8.4 GB, and its stripped copy, 1.5 GB, when installed),"
   say "~/Library/Caches/com.risczero.RISC-Zero.risc0 (compiled GPU pipelines), ~/.cache/risc0-groth16 and ~/.zkminer/risc0-segments"
   say "(temporary proof files; normally empty). Remove them by hand if wanted (the segments only while the miner is stopped)."
@@ -375,7 +375,7 @@ g16_install() { # under the lock
   fi
   sha=$(info groth16_sha256); url=$(info groth16_url)
   part=$tmp/risc0-groth16-$(info groth16_version).tar.xz.part
-  say "downloading the risc0-groth16 component v$(info groth16_version) (2.4 GB) to $tmp"
+  say "downloading the risc0-groth16 component v$(info groth16_version) (2.6 GB) to $tmp"
   curl -fL -# --retry 5 --retry-delay 5 -C - -o "$part" "$url" || die "the download failed (run install.sh --with-groth16 again to resume)"
   got=$(shasum -a 256 "$part" | cut -d' ' -f1)
   if [ "$got" != "$sha" ]; then
@@ -580,7 +580,7 @@ say "  testnet ETH and tHEMI from the HemiProve team, $prefix/zkminer stake 150"
 if [ $groth16 = 1 ]; then
   say "  $prefix/zkminer benchmark      # the risc0-groth16 component is already installed"
 else
-  say "  $prefix/zkminer benchmark      # its first run downloads the risc0-groth16 component (2.4 GB)"
+  say "  $prefix/zkminer benchmark      # its first run downloads the risc0-groth16 component (2.6 GB)"
 fi
 say "  $prefix/zkminer run"
 if [ $sp1_installed = 1 ]; then

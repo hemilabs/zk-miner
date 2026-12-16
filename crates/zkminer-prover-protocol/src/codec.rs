@@ -335,8 +335,8 @@ mod tests {
     /// max/usability's 17 (`Benchmark.po2`, `ProveStage`) are two different wires from 18.
     #[test]
     fn a_worker_of_either_v13_is_refused() {
-        assert_eq!(PROTOCOL_VERSION, 20);
-        for version in [13, 14, 15, 16, 17, 18, 19] {
+        assert_eq!(PROTOCOL_VERSION, 21);
+        for version in [13, 14, 15, 16, 17, 18, 19, 20] {
             let hello = bincode::serialize(&WorkerResponse::HelloAck {
                 protocol_version: version,
                 backend: "risc0".to_string(),
@@ -381,16 +381,47 @@ mod tests {
             other => panic!("wrong variant: {other:?}"),
         }
         use crate::types::risc0_sdk_mismatch as m;
-        assert_eq!(m("risc0-zkvm 3.1.0"), None);
-        assert_eq!(m("risc0-zkvm 3.1.7"), None);
+        assert_eq!(m("risc0-zkvm 3.2.0"), None);
+        assert_eq!(m("risc0-zkvm 3.2.7"), None);
         assert!(m("risc0-zkvm 3.0.6").is_some());
-        assert!(m("risc0-zkvm 3.2.0").is_some());
+        assert!(m("risc0-zkvm 3.1.0").is_some());
+        assert!(m("risc0-zkvm 3.3.0").is_some());
         assert!(m("risc0-zkvm 31.0").is_some());
         assert!(m("risc0-zkvm garbage").is_some());
         // Not risc0 proofs: SP1, OpenVM, the test mock.
         assert_eq!(m("sp1-sdk v5.0.0"), None);
         assert_eq!(m("openvm-sdk 1.5.0-rc.1"), None);
         assert_eq!(m("mock 0.1.0"), None);
+    }
+
+    /// v21 (risc0 3.2, GHSA-2hwm-f3w3-mqh4): a v20 worker proves risc0 3.1 receipts, which the 3.2
+    /// verifiers (selector 0x2f34b762, the new control root) reject; its HelloAck still decodes, and
+    /// the version check and the sdk check each refuse it.
+    #[test]
+    fn a_risc0_3_1_worker_is_refused() {
+        const _: () = assert!(PROTOCOL_VERSION >= 21);
+        assert_eq!(crate::types::RISC0_ZKVM_MAJOR_MINOR, "3.2");
+        let hello = bincode::serialize(&WorkerResponse::HelloAck {
+            protocol_version: 20,
+            backend: "risc0".to_string(),
+            sdk_version: "risc0-zkvm 3.1.0".to_string(),
+            worker_version: "0.1.0".to_string(),
+        })
+        .unwrap();
+        let mut framed = (hello.len() as u32).to_be_bytes().to_vec();
+        framed.extend_from_slice(&hello);
+        match read_message::<_, WorkerResponse>(&mut Cursor::new(framed)).unwrap() {
+            WorkerResponse::HelloAck {
+                protocol_version,
+                sdk_version,
+                ..
+            } => {
+                assert_ne!(protocol_version, PROTOCOL_VERSION);
+                let why = crate::types::risc0_sdk_mismatch(&sdk_version).expect("refused");
+                assert!(why.contains("3.1.0") && why.contains("3.2"), "{why}");
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
     }
 
     #[test]
@@ -1111,7 +1142,7 @@ mod tests {
         let resp = WitnessExecuteResponse {
             image_id: [3; 32],
             results: vec![po2(16), po2(20), unknown],
-            sdk_version: "risc0-zkvm 3.1.0".to_string(),
+            sdk_version: "risc0-zkvm 3.2.0".to_string(),
             worker_version: "0.1.0".to_string(),
         };
         let mut buf = Vec::new();
