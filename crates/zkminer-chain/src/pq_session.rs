@@ -38,8 +38,8 @@ pub mod record;
 pub mod rules;
 
 pub use pool::{
-    read_lock_view, router_lock_probe, top_up, Funding, LockProbe, LockView, UploadPolicy,
-    UploadStop, UploaderPool,
+    lock_view, read_lock_view, router_lock_probe, top_up, Funding, LockProbe, LockView,
+    UploadPolicy, UploadStop, UploaderPool,
 };
 
 use std::path::Path;
@@ -361,6 +361,36 @@ mod tests {
         // EIP-7623's floor for a long chunk.
         assert!(chunk_gas_limit(1, 100_000) >= 21_000 + 40 * 100_000);
         const _: () = assert!(OPEN_SESSION_GAS >= 2 * 2_945_234);
+    }
+
+    /// A hold stops session transactions; a resume grace after a lift does not, and its tail
+    /// moves the cutoff (job-local time stands still for it).
+    #[test]
+    fn a_resume_grace_moves_the_cutoff_and_only_a_hold_stops_sends() {
+        use crate::jobs::{GovernanceHold, JobClockState};
+        let grace = crate::auction::PROVER_GRACE_SECS;
+        let running = JobClockState {
+            hold: None,
+            tail: 0,
+        };
+        let v = lock_view(true, 10_000, running, 7);
+        assert!(!v.clock_stopped);
+        assert_eq!((v.cutoff, v.block, v.ours), (10_000 + grace, 7, true));
+        let tail = JobClockState {
+            hold: None,
+            tail: 600,
+        };
+        let v = lock_view(true, 10_000, tail, 7);
+        assert!(!v.clock_stopped, "a resume grace is not a stop");
+        assert_eq!(v.cutoff, 10_600 + grace);
+        for hold in [GovernanceHold::Paused, GovernanceHold::AdapterDisabled] {
+            let held = JobClockState {
+                hold: Some(hold),
+                tail: 0,
+            };
+            assert!(lock_view(true, 10_000, held, 7).clock_stopped);
+        }
+        assert_eq!(lock_view(false, 0, tail, 7).cutoff, 0, "not locked");
     }
 
     #[test]

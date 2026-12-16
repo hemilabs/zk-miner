@@ -123,10 +123,13 @@ impl UploadPolicy {
 pub struct LockView {
     /// Locked to this miner.
     pub ours: bool,
-    /// A pause, a Disabled adapter or a resume grace: the job's clock is not running.
+    /// A governance hold (a router or Registry pause, a Disabled adapter): the job's clock is
+    /// stopped and no session transaction goes (App. E.2 *DA*, as for fulfils). A resume grace
+    /// after a lift is not a stop: transactions go, and the cutoff counts the grace.
     pub clock_stopped: bool,
-    /// The effective cutoff (chain seconds): the pause-credited lock deadline plus the prover's
-    /// grace; a release lands only before it. 0 when not locked.
+    /// The effective cutoff (chain seconds): the pause-credited lock deadline, plus the resume grace
+    /// still to run (job-local time stands still for it), plus the prover's grace; a release lands
+    /// only before it. 0 when not locked.
     pub cutoff: u64,
     /// The block it was read at.
     pub block: u64,
@@ -160,16 +163,30 @@ pub async fn read_lock_view(client: &ChainClient, job_id: B256) -> Result<LockVi
         .context("getJobStatusView")?;
     let ours = v.status == crate::jobs::JOB_STATUS_LOCKED && v.prover == client.address;
     let clock = client.job_clock_state(v.proofSystemId).await?;
-    let cutoff = match v.lockDeadline.to::<u64>() {
+    Ok(lock_view(ours, v.lockDeadline.to::<u64>(), clock, head))
+}
+
+/// The uploader's view of a lock: `ours`, its pause-credited `lock_deadline` (0: not locked) and
+/// its clock, read at `block`. A hold stops sends; a resume grace's tail only moves the cutoff,
+/// as `lock_deadline` counts only the credit accrued so far.
+pub fn lock_view(
+    ours: bool,
+    lock_deadline: u64,
+    clock: crate::jobs::JobClockState,
+    block: u64,
+) -> LockView {
+    let cutoff = match lock_deadline {
         0 => 0,
-        d => d.saturating_add(crate::auction::PROVER_GRACE_SECS),
+        d => d
+            .saturating_add(clock.tail)
+            .saturating_add(crate::auction::PROVER_GRACE_SECS),
     };
-    Ok(LockView {
+    LockView {
         ours,
-        clock_stopped: clock.hold.is_some() || clock.tail > 0,
+        clock_stopped: clock.hold.is_some(),
         cutoff,
-        block: head,
-    })
+        block,
+    }
 }
 
 /// Why an upload stopped without its fact.
@@ -2061,8 +2078,8 @@ impl UploaderPool {
                 return Err(UploadStop::ClockStopped.into());
             }
             tracing::info!(
-                "{}: Keccak STARK: the job's clock is stopped (a pause or a disabled adapter): no \
-                 session transaction until it runs",
+                "{}: Keccak STARK: the job's clock is held (a pause or a disabled adapter): no \
+                 session transaction until the hold lifts",
                 short(job)
             );
             tokio::time::sleep(Duration::from_secs(rules::BLOCK_SECS)).await;
