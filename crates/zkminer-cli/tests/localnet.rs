@@ -3655,8 +3655,8 @@ async fn check_uploader_records(
 /// Two jobs of one claim live at once: beside each program's FULL job, a FIELDS job on the same
 /// statement is submitted before the miner starts, so the miner finds both in its backfill and
 /// claims them together. Each claim must get exactly one Keccak stage (one `Rewrap` on the CPU unit)
-/// and one session, whatever number of its jobs: the others wait for that stage's fact (or find
-/// it), and at least one job must have waited for another's stage. The miner prices the hash jobs
+/// and one session, whatever number of its jobs: the others wait for that stage's fact or find it
+/// (which of the two is timing: the evidence says how many waited). The miner prices the hash jobs
 /// (`[witness] hemi_per_eth` set, `[dev] da_backlog_bytes = 0`: anvil's receipts carry no DA
 /// figures), so every job must also pass the claim gate's pricing and time reserve.
 #[tokio::test]
@@ -3897,32 +3897,49 @@ async fn mines_keccak_stark_jobs() {
             }
         }
     }
-    // Exactly one Keccak stage per claim, and one job at least waited for another's.
+    // Exactly one Keccak stage per claim; every other job of the claim was served by it, either by
+    // waiting for that stage (`shared:<its job>`) or by finding its fact (`fact`). Which of the two
+    // depends on timing (claims go one at a time, and a quick stage may be done before its twin
+    // arrives), so either counts; the waiting path itself is pq_share's unit tests'. How many
+    // waited is evidence.
     let mut waited = 0;
     for (claim, jobs) in &stages_per_claim {
-        let stages = jobs.iter().filter(|(_, ran, _)| *ran).count();
-        if stages != 1 {
+        let leaders: Vec<&String> = jobs
+            .iter()
+            .filter(|(_, ran, _)| *ran)
+            .map(|(what, _, _)| what)
+            .collect();
+        if leaders.len() != 1 {
             failures.push(format!(
-                "claim {claim}: {stages} Keccak stages for {} job(s) {jobs:?}, want 1",
+                "claim {claim}: {} Keccak stages for {} job(s) {jobs:?}, want 1",
+                leaders.len(),
                 jobs.len()
             ));
+            continue;
         }
-        waited += jobs
-            .iter()
-            .filter(|(_, _, s)| s.starts_with("shared:"))
-            .count();
+        let leader_short = leaders[0].rsplit(' ').next().unwrap_or_default();
+        for (what, ran, served) in jobs {
+            if *ran {
+                continue;
+            }
+            match served.strip_prefix("shared:") {
+                Some(by) if by == leader_short => waited += 1,
+                None if served == "fact" => {}
+                _ => failures.push(format!(
+                    "claim {claim}: {what} was served `{served}`, not by its claim's stage \
+                     ({leader_short}) or its fact"
+                )),
+            }
+        }
         evidence.push(format!(
             "claim {claim}: per job, whether it ran a Keccak stage and how its stage was served \
              {jobs:?}"
         ));
     }
-    if waited == 0 {
-        failures.push(
-            "no job waited for another's Keccak stage: the jobs of one claim were never live at \
-             once"
-                .into(),
-        );
-    }
+    evidence.push(format!(
+        "{waited} job(s) waited for another job's Keccak stage; the rest of each claim's jobs found \
+         its fact"
+    ));
     // Exactly one session per claim.
     for (claim, jobs) in &sessions_per_claim {
         let uploaded = jobs.iter().filter(|(_, n)| *n > 0).count();
