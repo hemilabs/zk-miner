@@ -25,6 +25,12 @@ pub const STALE_BLOCKS: u64 = 5;
 pub const ROOM_BLOCKS: u32 = 2;
 /// Session transactions whose inclusion latency the p95 is taken over.
 pub const LATENCY_SAMPLES: usize = 20;
+/// Looks in a row at a nonce the chain is past, with no receipt for any transaction sent at it,
+/// before it counts as taken by another transaction (a receipt can show a little after the count).
+pub const NONCE_TAKEN_ROUNDS: u32 = 2;
+/// Times in a row a session's transaction may find its nonce taken and go again at the chain's
+/// next nonce.
+pub const MAX_NONCE_RETAKES: u32 = 3;
 
 /// Why a pending session transaction's tip moves (App. E.2 *Tips*).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

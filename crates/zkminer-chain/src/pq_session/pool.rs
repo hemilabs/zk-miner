@@ -336,8 +336,9 @@ enum Drove {
         bumps: u32,
         resends: u32,
     },
-    /// Another transaction consumed the nonce.
-    Taken,
+    /// The chain is past the nonce (at `mined`) and none of the transactions sent at it has a
+    /// receipt, two rounds running: another transaction consumed it.
+    Taken { mined: u64 },
     /// The DA cap filters it (left pending at these fees).
     Filtered { tip: u128, max_fee: u128 },
     /// The exit point or the give-up time came (left pending at these fees).
@@ -622,6 +623,7 @@ impl UploaderPool {
         let mut held_since: Option<Instant> = None;
         let mut paged = false;
         let mut unknown_sims = 0u32;
+        let mut retakes = 0u32;
         let mut band_logged: Option<usize> = None;
         loop {
             let (blob, done) = self
@@ -838,6 +840,7 @@ impl UploaderPool {
                 } => {
                     st.next = Some(nonce + 1);
                     st.replace = None;
+                    retakes = 0;
                     let block = receipt.block_number.unwrap_or_default();
                     pinned = pinned.max(block);
                     out.txs.push(SentTx {
@@ -894,12 +897,32 @@ impl UploaderPool {
                         }
                     }
                 }
-                Drove::Taken => {
+                Drove::Taken { mined } => {
+                    // The nonce was read behind the chain, or something else sent from this key:
+                    // the transaction goes again at the chain's next nonce, reached the way any
+                    // lease reaches it (every recorded nonce settled first, never another payload
+                    // at a recorded one), at most a few times running.
+                    retakes += 1;
+                    if retakes > rules::MAX_NONCE_RETAKES {
+                        return Err(UploadStop::NoKey(format!(
+                            "{what}: nonce {nonce} of uploader {key} was used by a transaction \
+                             this session never sent, {retakes} times running"
+                        ))
+                        .into());
+                    }
+                    tracing::warn!(
+                        "{}: Keccak STARK {what}: nonce {nonce} of {key} was used by a \
+                         transaction this session never sent (the chain is at {mined}): sending \
+                         it again at the chain's next nonce",
+                        short(job)
+                    );
                     st.next = Some(nonce + 1);
                     st.replace = None;
+                    self.settle(st).await?;
                     if let Ok(h) = self.client.provider.get_block_number().await {
                         pinned = pinned.max(h);
                     }
+                    continue;
                 }
                 Drove::Filtered { tip, max_fee } => {
                     tracing::warn!(
@@ -944,7 +967,7 @@ impl UploaderPool {
                     let d = self.drive(st, nonce, &Payload::fill(key), &fill).await?;
                     st.replace = None;
                     match d {
-                        Drove::Taken => {
+                        Drove::Taken { .. } => {
                             // The final chunk took the nonce: the loop reads the session again.
                             st.next = Some(nonce + 1);
                             if let Ok(h) = self.client.provider.get_block_number().await {
@@ -1277,10 +1300,17 @@ impl UploaderPool {
             .max(st.next.unwrap_or(mined))
             .max(mined);
         for n in mined..top {
+            let rec = recs.iter().find(|r| r.nonce == n);
+            // Below the next nonce this process left, with no record: this process saw it
+            // consumed (its record is forgotten once mined or taken), whatever a count read from
+            // a replica behind the chain says. The next nonce is the later of the two.
+            if rec.is_none() && st.next.is_some_and(|k| n < k) {
+                continue;
+            }
             if self.count(addr, false).await? > n {
                 continue;
             }
-            match recs.iter().find(|r| r.nonce == n) {
+            match rec {
                 Some(r) => self.settle_record(st, r).await?,
                 None => self.settle_gap(st, n).await?,
             }
@@ -1407,7 +1437,7 @@ impl UploaderPool {
             self.drive(st, r.nonce, &Payload::fill(key), &o).await?
         };
         match drove {
-            Drove::Mined { .. } | Drove::Taken => Ok(()),
+            Drove::Mined { .. } | Drove::Taken { .. } => Ok(()),
             _ => bail!("nonce {} of {key} is still pending", r.nonce),
         }
     }
@@ -1445,7 +1475,7 @@ impl UploaderPool {
             remaining: 1,
         };
         match self.drive(st, n, &Payload::fill(key), &opts).await? {
-            Drove::Mined { .. } | Drove::Taken => Ok(()),
+            Drove::Mined { .. } | Drove::Taken { .. } => Ok(()),
             _ => bail!("nonce {n} of {key} is still pending"),
         }
     }
@@ -1628,6 +1658,7 @@ impl UploaderPool {
         let mut bumps = 0u32;
         let mut resends = 0u32;
         let mut underpriced = 0u32;
+        let mut taken_rounds = 0u32;
         let head0 = self.client.provider.get_block_number().await.unwrap_or(0);
         let mut watch = RungWatch::new(head0);
         let broadcast_head = head0;
@@ -1757,26 +1788,34 @@ impl UploaderPool {
                                 floor_signal,
                             ));
                         }
-                        tracing::info!(
-                            "{}: Keccak STARK {}: nonce {nonce} of {key} was taken by another \
-                             transaction",
-                            short(o.job),
-                            o.what
-                        );
-                        self.forget_through(key, nonce);
-                        return Ok(Drove::Taken);
-                    }
-                    if self.count(key, true).await.unwrap_or(u64::MAX) <= nonce {
-                        // Dropped from the pool: the same bytes again.
-                        resends += 1;
-                        tracing::warn!(
-                            "{}: Keccak STARK {}: the node no longer holds nonce {nonce}; sending \
-                             it again",
-                            short(o.job),
-                            o.what
-                        );
-                        send_now = true;
-                        continue;
+                        // Ours, with a receipt the node shows shortly, or another transaction's:
+                        // the latter once a second look still finds no receipt for any of ours.
+                        taken_rounds += 1;
+                        if taken_rounds >= rules::NONCE_TAKEN_ROUNDS {
+                            tracing::info!(
+                                "{}: Keccak STARK {}: nonce {nonce} of {key} was taken by \
+                                 another transaction (the chain is at {mined})",
+                                short(o.job),
+                                o.what
+                            );
+                            self.forget_through(key, nonce);
+                            return Ok(Drove::Taken { mined });
+                        }
+                    } else {
+                        taken_rounds = 0;
+                        if self.count(key, true).await.unwrap_or(u64::MAX) <= nonce {
+                            // Dropped from the pool (or a node whose pending count never shows
+                            // it): the same bytes again. Not a new rung: the ladder's blocks
+                            // still count from this rung's broadcast, so its triggers still fire.
+                            resends += 1;
+                            tracing::warn!(
+                                "{}: Keccak STARK {}: the node does not show nonce {nonce} \
+                                 pending; sending it again",
+                                short(o.job),
+                                o.what
+                            );
+                            send_now = true;
+                        }
                     }
                 }
             }
@@ -2290,5 +2329,494 @@ pub async fn top_up(client: &ChainClient, to: Address, value: U256) -> Result<B2
             client.settle_nonce(nonce, None).await;
             bail!("funding the uploader {to}: no receipt for {hash} in 180 s")
         }
+    }
+}
+
+/// The pool against a stand-in node (a loopback JSON-RPC stub): one account nonce per sender,
+/// transactions mined the moment they arrive unless their tip is under the sequencer's floor (then
+/// pooled until a replacement clears it), a nonce another transaction takes the moment one of ours
+/// arrives at it, and replicas whose counts lag the chain; and the Facts registry as the uploader
+/// sees it, from the mined `openSession` and `verifyQueries` calls. These drive the nonce rules a
+/// replica behind the chain tests: the next nonce kept between uploads, a transaction sent again at
+/// the chain's next nonce when its nonce is taken, and a resend of the same bytes that does not hold
+/// back the tip ladder.
+#[cfg(test)]
+mod stub_chain_tests {
+    use super::*;
+    use alloy::consensus::transaction::SignerRecoverable;
+    use alloy::eips::eip2718::Decodable2718;
+    use serde_json::{json, Value};
+    use std::collections::{BTreeSet, HashSet};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const CHAIN_ID: u64 = 743111;
+    const FACTS: Address = Address::repeat_byte(0xFA);
+    /// Milliseconds a block lasts.
+    const BLOCK_MS: u128 = 200;
+
+    #[derive(Default)]
+    struct Chain {
+        /// The chain's count per sender.
+        counts: HashMap<Address, u64>,
+        /// Mined transactions: hash -> (block, sender, nonce).
+        receipts: HashMap<B256, (u64, Address, u64)>,
+        /// Pooled, unmined: (sender, nonce) -> (hash, tip).
+        pooled: HashMap<(Address, u64), (B256, u128)>,
+        /// Every transaction sent: (sender, nonce, hash, tip, input).
+        sent: Vec<(Address, u64, B256, u128, Bytes)>,
+        /// Facts: session -> (claim, done mask); claim -> fact block.
+        sessions: HashMap<B256, (B256, u64)>,
+        facts: HashMap<B256, u64>,
+        /// Pending counts are this far behind the chain and never show what is pooled.
+        pending_lag: u64,
+        /// Latest counts are this far behind the chain (a replica behind it).
+        latest_lag: u64,
+        /// Tips under this stay pooled.
+        min_tip: u128,
+        /// Nonces another transaction takes the moment one of ours arrives at them.
+        steal: BTreeSet<(Address, u64)>,
+    }
+
+    struct Stub {
+        started: Instant,
+        chain: Mutex<Chain>,
+    }
+
+    impl Stub {
+        fn head(&self) -> u64 {
+            100 + (self.started.elapsed().as_millis() / BLOCK_MS) as u64
+        }
+
+        fn chain(&self) -> std::sync::MutexGuard<'_, Chain> {
+            self.chain.lock().unwrap()
+        }
+    }
+
+    fn reply(id: &Value, result: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "result": result })
+    }
+    fn error(id: &Value, message: &str) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": message } })
+    }
+    fn hex(v: u64) -> Value {
+        json!(format!("0x{v:x}"))
+    }
+    fn zeros(n: usize) -> Value {
+        json!(format!("0x{}", "00".repeat(n)))
+    }
+
+    fn block(number: u64) -> Value {
+        json!({
+            "hash": format!("{:#x}", B256::from(U256::from(number))), "parentHash": zeros(32),
+            "sha3Uncles": zeros(32), "miner": zeros(20), "stateRoot": zeros(32),
+            "transactionsRoot": zeros(32), "receiptsRoot": zeros(32), "logsBloom": zeros(256),
+            "difficulty": "0x0", "number": hex(number), "gasLimit": hex(30_000_000),
+            "gasUsed": "0x0", "timestamp": hex(1_700_000_000 + number), "extraData": "0x",
+            "mixHash": zeros(32), "nonce": zeros(8), "baseFeePerGas": hex(1_000),
+            "transactions": [], "uncles": []
+        })
+    }
+
+    /// Apply a mined transaction's Facts call.
+    fn facts_effect(c: &mut Chain, input: &[u8], at: u64) {
+        if let Ok(call) = IRiscZeroStarkFacts::openSessionCall::abi_decode(input) {
+            let sid = keccak256(&call.fp);
+            let claim = B256::from_slice(&call.fp[..32]);
+            c.sessions.entry(sid).or_insert((claim, 0));
+        } else if let Ok(call) = IRiscZeroStarkFacts::verifyQueriesCall::abi_decode(input) {
+            if let Some((claim, done)) = c.sessions.get_mut(&call.sessionId) {
+                *done |= call.queryMask;
+                if *done == ALL_QUERIES {
+                    let claim = *claim;
+                    c.facts.entry(claim).or_insert(at);
+                }
+            }
+        }
+    }
+
+    fn handle(req: &Value, stub: &Stub) -> Value {
+        let id = &req["id"];
+        let params = &req["params"];
+        let head = stub.head();
+        match req["method"].as_str().unwrap_or_default() {
+            "eth_chainId" => reply(id, hex(CHAIN_ID)),
+            "eth_blockNumber" => reply(id, hex(head)),
+            "eth_gasPrice" | "eth_maxPriorityFeePerGas" => reply(id, json!("0x3e8")),
+            "eth_getBalance" => reply(id, json!("0xde0b6b3a7640000")),
+            "eth_getBlockByNumber" => {
+                let n = match params[0].as_str().unwrap_or("latest") {
+                    "latest" | "pending" | "safe" | "finalized" => head,
+                    n => u64::from_str_radix(n.trim_start_matches("0x"), 16).unwrap_or(head),
+                };
+                reply(id, block(n.min(head)))
+            }
+            "eth_getTransactionCount" => {
+                let who: Address = params[0].as_str().unwrap_or_default().parse().unwrap();
+                let c = stub.chain();
+                let count = c.counts.get(&who).copied().unwrap_or(0);
+                let shown = match params[1].as_str().unwrap_or("latest") {
+                    "pending" => count.saturating_sub(c.pending_lag),
+                    _ => count.saturating_sub(c.latest_lag),
+                };
+                reply(id, hex(shown))
+            }
+            "eth_call" => {
+                let input: Bytes = params[0]["input"]
+                    .as_str()
+                    .or_else(|| params[0]["data"].as_str())
+                    .unwrap_or("0x")
+                    .parse()
+                    .unwrap_or_default();
+                let c = stub.chain();
+                if let Ok(q) = IRiscZeroStarkFacts::verifiedAtCall::abi_decode(&input) {
+                    let at = c.facts.get(&q.claimDigest).copied().unwrap_or(0);
+                    let out =
+                        IRiscZeroStarkFacts::verifiedAtCall::abi_encode_returns(&U256::from(at));
+                    return reply(id, json!(format!("0x{}", alloy::hex::encode(out))));
+                }
+                if let Ok(q) = IRiscZeroStarkFacts::sessionCall::abi_decode(&input) {
+                    let (blob, done, claim) = match c.sessions.get(&q.sessionId) {
+                        Some((claim, done)) => (Address::repeat_byte(0xB1), *done, *claim),
+                        None => (Address::ZERO, 0, B256::ZERO),
+                    };
+                    let out = IRiscZeroStarkFacts::sessionCall::abi_encode_returns(
+                        &IRiscZeroStarkFacts::sessionReturn {
+                            blob,
+                            doneMask: U256::from(done),
+                            claimDigest: claim,
+                        },
+                    );
+                    return reply(id, json!(format!("0x{}", alloy::hex::encode(out))));
+                }
+                // A simulated session call succeeds.
+                reply(id, json!("0x"))
+            }
+            "eth_sendRawTransaction" => {
+                let raw: Bytes = params[0].as_str().unwrap_or_default().parse().unwrap();
+                let tx = TxEnvelope::decode_2718(&mut raw.as_ref()).unwrap();
+                let from = tx.recover_signer().unwrap();
+                let (nonce, tip) = (tx.nonce(), tx.max_priority_fee_per_gas().unwrap_or(0));
+                let hash = keccak256(&raw);
+                let mut c = stub.chain();
+                c.sent.push((from, nonce, hash, tip, tx.input().clone()));
+                let count = c.counts.get(&from).copied().unwrap_or(0);
+                if nonce < count {
+                    return error(id, "nonce too low");
+                }
+                if nonce > count {
+                    return error(id, "nonce too high");
+                }
+                if c.steal.remove(&(from, nonce)) {
+                    // Pooled, but another transaction takes the nonce: no receipt for ours, ever.
+                    *c.counts.entry(from).or_default() += 1;
+                    return reply(id, json!(format!("{hash:#x}")));
+                }
+                if let Some((h, t)) = c.pooled.get(&(from, nonce)).copied() {
+                    if h == hash {
+                        return error(id, "already known");
+                    }
+                    if tip < t + t / 10 {
+                        return error(id, "replacement transaction underpriced");
+                    }
+                }
+                if tip < c.min_tip {
+                    c.pooled.insert((from, nonce), (hash, tip));
+                    return reply(id, json!(format!("{hash:#x}")));
+                }
+                c.pooled.remove(&(from, nonce));
+                *c.counts.entry(from).or_default() += 1;
+                c.receipts.insert(hash, (head, from, nonce));
+                facts_effect(&mut c, tx.input(), head);
+                reply(id, json!(format!("{hash:#x}")))
+            }
+            "eth_getTransactionReceipt" => {
+                let asked: B256 = params[0].as_str().unwrap_or_default().parse().unwrap();
+                match stub.chain().receipts.get(&asked).copied() {
+                    Some((at, from, _)) => reply(
+                        id,
+                        json!({
+                            "transactionHash": format!("{asked:#x}"), "transactionIndex": "0x0",
+                            "blockHash": format!("{:#x}", B256::from(U256::from(at))),
+                            "blockNumber": hex(at), "from": format!("{from:#x}"),
+                            "to": format!("{FACTS:#x}"), "cumulativeGasUsed": hex(100_000),
+                            "gasUsed": hex(100_000), "effectiveGasPrice": hex(1_000_000),
+                            "contractAddress": null, "logs": [], "logsBloom": zeros(256),
+                            "type": "0x2", "status": "0x1"
+                        }),
+                    ),
+                    None => reply(id, Value::Null),
+                }
+            }
+            _ => error(id, "method not served by the stub"),
+        }
+    }
+
+    async fn serve(stub: Arc<Stub>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let stub = stub.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    loop {
+                        let mut chunk = [0u8; 65536];
+                        let n = match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                        let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let hdr = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                        let len: usize = hdr
+                            .split("content-length:")
+                            .nth(1)
+                            .and_then(|s| s.split("\r\n").next())
+                            .and_then(|s| s.trim().parse().ok())
+                            .unwrap_or(0);
+                        if buf.len() < end + 4 + len {
+                            continue;
+                        }
+                        let body: Value =
+                            serde_json::from_slice(&buf[end + 4..end + 4 + len]).unwrap();
+                        let resp = match &body {
+                            Value::Array(reqs) => {
+                                Value::Array(reqs.iter().map(|r| handle(r, &stub)).collect())
+                            }
+                            r => handle(r, &stub),
+                        };
+                        let out = serde_json::to_vec(&resp).unwrap();
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\n\r\n",
+                            out.len()
+                        );
+                        if sock.write_all(head.as_bytes()).await.is_err()
+                            || sock.write_all(&out).await.is_err()
+                        {
+                            return;
+                        }
+                        buf.drain(..end + 4 + len);
+                    }
+                });
+            }
+        });
+        url
+    }
+
+    struct World {
+        stub: Arc<Stub>,
+        pool: UploaderPool,
+        key: Address,
+    }
+
+    /// The stub, its chain set up by `setup` (given the pool's first key), and a one-key pool.
+    async fn world(setup: impl FnOnce(&mut Chain, Address)) -> World {
+        let stub = Arc::new(Stub {
+            started: Instant::now(),
+            chain: Mutex::new(Chain::default()),
+        });
+        let url = serve(stub.clone()).await;
+        let fmt = |b: u8| format!("{:#x}", Address::repeat_byte(b));
+        let mut config = zkminer_config::ZkMinerConfig::default();
+        config.chain.rpc_url = url;
+        config.chain.chain_id = CHAIN_ID;
+        config.chain.max_requests_per_sec = Some(500);
+        config.contracts.hemi_prove = fmt(0xCC);
+        config.contracts.hemi_prove_staking = fmt(0xBB);
+        config.contracts.hemi_prove_registry = fmt(0xDD);
+        config.contracts.hemi_token = fmt(0xAA);
+        let operator = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x22)).unwrap();
+        let client = ChainClient::new(&config, operator).await.unwrap();
+        let policy = UploadPolicy {
+            keys: 1,
+            start_tip_wei: 1_000_000,
+            fixed_tip_wei: 10_000_000,
+            tip_cap_wei: 1_000_000_000,
+            floor_wei: 0,
+            top_up_wei: 1,
+            final_chunk_margin_secs: 0,
+            release_margin_secs: 0,
+            fulfil_floor_secs: 30,
+            backlog: BacklogSource::Fixed(crate::da::BacklogReading::fixed(
+                Backlog::Known(0),
+                Some(0),
+            )),
+            settle_timeout: Duration::from_secs(20),
+            poll: Duration::from_millis(50),
+            clock_wait: Duration::from_secs(5),
+            filtered_page_after: Duration::from_secs(10),
+        };
+        let probe: LockProbe = Arc::new(|_| {
+            Box::pin(async {
+                Ok(LockView {
+                    ours: true,
+                    clock_stopped: false,
+                    cutoff: chain_now() + 3_600,
+                    block: 0,
+                })
+            })
+        });
+        let pool = UploaderPool::new(&client, policy, None, probe).unwrap();
+        let key = pool.addresses()[0];
+        setup(&mut stub.chain(), key);
+        World { stub, pool, key }
+    }
+
+    /// An unbound session for claim `keccak256(seed)` (8 + 8 queries, then query 16 alone).
+    fn session(seed: &str) -> Session {
+        let claim = keccak256(seed.as_bytes());
+        let mut fixed = claim.to_vec();
+        fixed.resize(FIXED_LEN, 0x5A);
+        let lo: u64 = (0..8).fold(0, |m, q| m | 1 << q);
+        let hi: u64 = (8..16).fold(0, |m, q| m | 1 << q);
+        Session {
+            job_id: keccak256([seed.as_bytes(), b"job"].concat()),
+            facts: FACTS,
+            claim,
+            fixed,
+            chunks: vec![
+                (lo, vec![1; 3_000]),
+                (hi, vec![2; 3_000]),
+                (1 << 16, vec![3; 400]),
+            ],
+            withheld_last: true,
+            positions: [0; 17],
+            rechunk: None,
+        }
+    }
+
+    /// No nonce of `key` was sent two different payloads (fee bumps re-sign the same one; a
+    /// self-transfer may displace a pooled final chunk).
+    fn one_payload_per_nonce(c: &Chain, key: Address) {
+        let mut seen: HashMap<u64, HashSet<Bytes>> = HashMap::new();
+        for (from, nonce, _, _, input) in &c.sent {
+            if *from == key {
+                seen.entry(*nonce).or_default().insert(input.clone());
+            }
+        }
+        for (n, payloads) in seen {
+            assert_eq!(
+                payloads.len(),
+                1,
+                "nonce {n} carried {} payloads",
+                payloads.len()
+            );
+        }
+    }
+
+    /// The pending count of a replica behind the chain is one low and never shows what is pooled,
+    /// and that nonce is already used by a transaction the uploader never sent (#82's case). A key's
+    /// first lease reads the chain's mined count, so nothing goes at the used nonce; and the next
+    /// upload of the process starts past the last nonce used even when a replica's latest count is
+    /// behind it: the later of the two.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_count_read_behind_the_chain_never_reuses_a_nonce() {
+        const USED: u64 = 6;
+        let w = world(|c, key| {
+            c.counts.insert(key, USED + 1);
+            c.pending_lag = 1;
+        })
+        .await;
+        let started = Instant::now();
+        let up = w.pool.upload(&session("behind")).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(
+            up.txs.iter().map(|t| t.nonce).collect::<Vec<_>>(),
+            vec![USED + 1, USED + 2, USED + 3, USED + 4]
+        );
+        assert!(up.fact_block > 0);
+        assert!(
+            w.stub.chain().sent.iter().all(|(_, n, ..)| *n > USED),
+            "nothing at the used nonce"
+        );
+        // A replica now three behind the chain: the next upload starts at the nonce this process
+        // left, not at the replica's count, and sends nothing below it (no self-transfer either).
+        let next = USED + 5;
+        w.stub.chain().latest_lag = 3;
+        let sent_before = w.stub.chain().sent.len();
+        let up = w.pool.upload(&session("behind-2")).await.unwrap();
+        assert_eq!(up.txs[0].nonce, next, "{:?}", up.txs);
+        assert!(w.stub.chain().sent[sent_before..]
+            .iter()
+            .all(|(_, n, ..)| *n >= next));
+        one_payload_per_nonce(&w.stub.chain(), w.key);
+    }
+
+    /// The nonce a transaction is sent at is taken by another one (no receipt for ours ever comes):
+    /// after two looks it goes again at the chain's next nonce, reached through the key's settling,
+    /// never as another payload at a recorded nonce; three times running at most.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_taken_nonce_is_sent_again_at_the_chains_next() {
+        let w = world(|c, key| {
+            c.counts.insert(key, 7);
+            c.steal.insert((key, 7));
+        })
+        .await;
+        let started = Instant::now();
+        let up = w.pool.upload(&session("taken")).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(up.txs[0].what, "openSession");
+        assert_eq!(up.txs[0].nonce, 8, "{:?}", up.txs);
+        assert_eq!(up.txs.len(), 4);
+        {
+            let c = w.stub.chain();
+            let opens = c
+                .sent
+                .iter()
+                .filter(|(_, _, h, ..)| c.receipts.contains_key(h))
+                .filter(|(.., input)| {
+                    IRiscZeroStarkFacts::openSessionCall::abi_decode(input).is_ok()
+                })
+                .count();
+            assert_eq!(opens, 1, "one opening mined");
+            one_payload_per_nonce(&c, w.key);
+        }
+
+        // Taken four times running: the session gives up.
+        let w = world(|c, key| {
+            c.counts.insert(key, 7);
+            for n in 7..11 {
+                c.steal.insert((key, n));
+            }
+        })
+        .await;
+        let e = w.pool.upload(&session("taken-4")).await.unwrap_err();
+        assert!(
+            matches!(e.downcast_ref::<UploadStop>(), Some(UploadStop::NoKey(_))),
+            "{e:#}"
+        );
+        one_payload_per_nonce(&w.stub.chain(), w.key);
+    }
+
+    /// A node whose pending count never shows the pooled transaction makes the uploader send the
+    /// same bytes again and again; that must not hold back the tip ladder (its blocks count from the
+    /// rung's broadcast), so the transaction still reaches the tip the sequencer takes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resend_of_the_same_bytes_does_not_hold_back_the_ladder() {
+        let w = world(|c, key| {
+            c.counts.insert(key, 0);
+            c.pending_lag = 1_000;
+            c.min_tip = 5_000_000;
+        })
+        .await;
+        let started = Instant::now();
+        let up = w.pool.upload(&session("ladder")).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(30));
+        let open = &up.txs[0];
+        assert!(open.resends >= 1, "{open:?}");
+        assert!(open.bumps >= 1, "{open:?}");
+        let c = w.stub.chain();
+        let mined_tip = c
+            .sent
+            .iter()
+            .find(|(_, _, h, ..)| *h == open.hash)
+            .map(|(_, _, _, tip, _)| *tip)
+            .unwrap();
+        assert!(mined_tip >= c.min_tip, "mined at {mined_tip}");
+        one_payload_per_nonce(&c, w.key);
     }
 }
