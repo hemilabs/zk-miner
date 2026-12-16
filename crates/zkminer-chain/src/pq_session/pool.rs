@@ -279,6 +279,8 @@ pub struct UploaderPool {
     /// one's fact instead of uploading a session each.
     claims: Mutex<HashMap<(Address, B256), ClaimGate>>,
     funded: Mutex<Option<Funding>>,
+    /// Each key's balance as last read (wei), for the lease's order.
+    balances_seen: Mutex<Vec<Option<U256>>>,
 }
 
 /// What to send.
@@ -437,6 +439,7 @@ impl UploaderPool {
             reading: Mutex::new(None),
             claims: Mutex::new(HashMap::new()),
             funded: Mutex::new(None),
+            balances_seen: Mutex::new(vec![None; n as usize]),
         })
     }
 
@@ -1166,9 +1169,24 @@ impl UploaderPool {
             // short, whichever job of the claim recorded them) is waited for, not passed over:
             // another key would read the session before those land and send them again.
             let own = self.key_with_records_of(sid);
+            // Then the keys last seen holding a session's worth, so a session waits on no top-up
+            // while a funded key is free; an unfunded key is topped up at its lease.
+            let session = self.funding().map_or(0, |f| f.session_wei);
+            let funded: Vec<bool> = {
+                let seen = self.balances_seen.lock().unwrap_or_else(|p| p.into_inner());
+                (0..self.keys.len())
+                    .map(|i| {
+                        seen.get(i)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|b| session > 0 && b >= U256::from(session))
+                    })
+                    .collect()
+            };
             let order: Vec<usize> = own
                 .into_iter()
-                .chain((0..self.keys.len()).filter(|i| Some(*i) != own))
+                .chain((0..self.keys.len()).filter(|i| Some(*i) != own && funded[*i]))
+                .chain((0..self.keys.len()).filter(|i| Some(*i) != own && !funded[*i]))
                 .collect();
             for i in order {
                 let k = &self.keys[i];
@@ -1456,17 +1474,10 @@ impl UploaderPool {
         let base = self.base_fee().await;
         let floor = self.floor_wei(base);
         let one = self.session_wei(base);
-        let have = self
-            .client
-            .provider
-            .get_balance(key)
-            .await
-            .context("uploader balance")?;
+        let mut have = self.balance_of(st.index as usize, key).await?;
         if have >= U256::from(floor) {
             return Ok(());
         }
-        let _one_at_a_time = self.funding.lock().await;
-        let target = self.policy.top_up_wei.max(floor);
         if self.policy.top_up_wei < floor {
             tracing::warn!(
                 "Keccak STARK: twice a worst-case session ({floor} wei) is above \
@@ -1474,13 +1485,25 @@ impl UploaderPool {
                 self.policy.top_up_wei
             );
         }
+        // Only while none of the staked key's transactions waits; waited for without holding the
+        // funding lock, so other keys' top-ups are not held behind this wait.
         let staked = self.client.address;
         let until = Instant::now() + wait;
         loop {
-            let mined = self.count(staked, false).await?;
-            let pending = self.count(staked, true).await?;
-            if pending <= mined {
-                break;
+            if self.count(staked, true).await? <= self.count(staked, false).await? {
+                let _one_at_a_time = self.funding.lock().await;
+                // Another top-up may have been sent meanwhile: look again under the lock.
+                have = self.balance_of(st.index as usize, key).await?;
+                if have >= U256::from(floor) {
+                    return Ok(());
+                }
+                if self.count(staked, true).await? <= self.count(staked, false).await? {
+                    let target = self.policy.top_up_wei.max(floor);
+                    let value = U256::from(target).saturating_sub(have);
+                    top_up(&self.client, key, value).await?;
+                    self.balance_of(st.index as usize, key).await?;
+                    return Ok(());
+                }
             }
             if Instant::now() >= until {
                 if have >= U256::from(one) {
@@ -1494,8 +1517,25 @@ impl UploaderPool {
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
-        let value = U256::from(target).saturating_sub(have);
-        top_up(&self.client, key, value).await.map(|_| ())
+    }
+
+    /// Key `i`'s balance, read now and remembered for the lease's order.
+    async fn balance_of(&self, i: usize, key: Address) -> Result<U256> {
+        let b = self
+            .client
+            .provider
+            .get_balance(key)
+            .await
+            .context("uploader balance")?;
+        if let Some(slot) = self
+            .balances_seen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(i)
+        {
+            *slot = Some(b);
+        }
+        Ok(b)
     }
 
     /// What the keys hold, as last read by [`Self::refresh_funding`].
@@ -1514,22 +1554,12 @@ impl UploaderPool {
         let mut ready = 0;
         let mut least = U256::MAX;
         for (i, a) in self.addrs.iter().enumerate() {
-            let mut have = self
-                .client
-                .provider
-                .get_balance(*a)
-                .await
-                .context("uploader balance")?;
+            let mut have = self.balance_of(i, *a).await?;
             if top_up && have < U256::from(floor) {
                 if let Ok(guard) = self.keys[i].clone().try_lock_owned() {
                     match self.fund_key(&guard, Duration::ZERO).await {
                         Ok(()) => {
-                            have = self
-                                .client
-                                .provider
-                                .get_balance(*a)
-                                .await
-                                .context("uploader balance")?;
+                            have = self.balance_of(i, *a).await?;
                         }
                         Err(e) => tracing::debug!(
                             "Keccak STARK: uploader key {i} ({a}) not topped up now: {e:#}"

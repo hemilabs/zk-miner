@@ -655,6 +655,27 @@ async fn funding_is_read_and_topped_up_in_the_background() {
     assert_eq!(w.nonce(w.client.address).await, 3);
 }
 
+/// A session goes to a key last seen holding a session's worth before an empty one, so it waits
+/// on no top-up while a funded key is free.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs anvil"]
+async fn a_session_takes_a_funded_key_first() {
+    let w = World::new("funded-first").await;
+    let probe = Probe::new(3_600);
+    let pool =
+        UploaderPool::new(&w.client, policy(3, Backlog::Known(0)), None, probe.probe()).unwrap();
+    // Only the last key holds anything; the read records each key's balance.
+    let funded = pool.addresses()[2];
+    let half = U256::from(pool.policy().top_up_wei / 2);
+    rpc(&w.provider, "anvil_setBalance", json!([funded, half])).await;
+    let f = pool.refresh_funding(false).await.unwrap();
+    assert_eq!(f.ready, 1);
+    let up = pool.upload(&session("funded-first", false)).await.unwrap();
+    assert_eq!(up.txs.len(), 4);
+    assert!(up.txs.iter().all(|t| t.from == funded), "{:?}", up.txs);
+    assert_eq!(w.nonce(w.client.address).await, 0, "no top-up");
+}
+
 /// Two jobs of one claim (FULL and FIELDS on the same statement) at once: the second waits for
 /// the first's session and finds the fact, sending nothing, though another key is free.
 #[tokio::test(flavor = "multi_thread")]

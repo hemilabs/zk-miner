@@ -75,12 +75,16 @@ pub(super) fn init_uploaders(
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
-                let funder = pool.clone();
-                tokio::spawn(zkminer_chain::rpc_meter::with_lane(
-                    zkminer_chain::rpc_meter::Lane::HeldLock,
-                    async move { pool.recover().await },
-                ));
-                tokio::spawn(fund_uploaders(funder));
+                // Settle what the last run recorded first: the funder's first pass then finds
+                // every key free and tops them up before any hash claim needs one.
+                tokio::spawn(async move {
+                    zkminer_chain::rpc_meter::with_lane(
+                        zkminer_chain::rpc_meter::Lane::HeldLock,
+                        pool.recover(),
+                    )
+                    .await;
+                    fund_uploaders(pool).await;
+                });
             }
         }
         Err(e) => tracing::error!("Keccak STARK: the session uploader keys: {e:#}"),
@@ -106,8 +110,10 @@ fn new_pool(
     Ok(Arc::new(UploaderPool::new(client, policy, root, probe)?))
 }
 
-/// How often the keys' balances are read for the claim gate (and topped up).
+/// How often the keys' balances are read for the claim gate (and topped up); sooner while a key
+/// is below a session's worth (its top-up may have waited on the staked key's transactions).
 const FUNDING_EVERY: Duration = Duration::from_secs(60);
+const FUNDING_RETRY: Duration = Duration::from_secs(10);
 
 /// While the hash ids are served: read the uploader keys' balances for the claim gate and top up,
 /// from the staked key, any key below its floor that no session holds, when the staked key has no
@@ -118,19 +124,29 @@ async fn fund_uploaders(pool: Arc<UploaderPool>) {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .is_empty();
+        let mut every = FUNDING_EVERY;
         if serving {
             match pool.refresh_funding(true).await {
-                Ok(f) if f.ready == 0 => tracing::warn!(
-                    "Keccak STARK: no uploader key holds a session's worth ({} wei; the least \
-                     holds {} wei): hash claims wait for the staked key's top-ups",
-                    f.session_wei,
-                    f.least_wei
-                ),
-                Ok(_) => {}
-                Err(e) => tracing::warn!("Keccak STARK: reading the uploader keys: {e:#}"),
+                Ok(f) => {
+                    if f.ready == 0 {
+                        tracing::warn!(
+                            "Keccak STARK: no uploader key holds a session's worth ({} wei; the \
+                             least holds {} wei): hash claims wait for the staked key's top-ups",
+                            f.session_wei,
+                            f.least_wei
+                        );
+                    }
+                    if f.ready < f.keys {
+                        every = FUNDING_RETRY;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Keccak STARK: reading the uploader keys: {e:#}");
+                    every = FUNDING_RETRY;
+                }
             }
         }
-        tokio::time::sleep(FUNDING_EVERY).await;
+        tokio::time::sleep(every).await;
     }
 }
 
