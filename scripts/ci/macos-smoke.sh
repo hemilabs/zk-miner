@@ -387,7 +387,7 @@ if [ $proof = 0 ] || { [ $paravirtual = 1 ] && [ $try_pv = 0 ]; }; then
   rm -rf "$log"
   say "RESULT: launch and device probe ok (--no-proof)"; exit 0
 fi
-g16=${RISC0_GROTH16_DIR:-${RISC0_HOME:-$HOME/.risc0}/extensions/v0.2.0-risc0-groth16}
+g16=${RISC0_GROTH16_DIR:-${RISC0_HOME:-$HOME/.risc0}/extensions/v0.3.0-risc0-groth16}
 if [ ! -s "$g16/stark_verify_final.zkey" ]; then
   say "RESULT: the risc0-groth16 component is not in $g16: run the kit's install.sh --with-groth16 first (exit 7)"
   exit 7

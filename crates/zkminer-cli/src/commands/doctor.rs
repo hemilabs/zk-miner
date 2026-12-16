@@ -108,17 +108,17 @@ const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 /// The prover's first run downloads RISC Zero's Groth16 artifacts into `~/.risc0` and SP1's circuit
 /// artifacts into `~/.sp1`: about 16-20 GB unpacked between them. A Mac proves risc0 only: its
-/// Groth16 component's 2.4 GB archive and the 5.8 GB it unpacks to are on disk together, about 8.3 GB
-/// (packaging/macos/README.md).
+/// Groth16 component's 2.6 GB archive and the 6.5 GB it unpacks to (v0.3.0, risc0 3.2) are on disk
+/// together, about 9.2 GB (packaging/macos/README.md).
 const FIRST_RUN_DOWNLOAD_BYTES: u64 = if cfg!(target_os = "macos") {
-    8_300_000_000
+    9_200_000_000
 } else {
     20 * 1024 * 1024 * 1024
 };
 
 /// [`FIRST_RUN_DOWNLOAD_BYTES`] as the operator reads it.
 const FIRST_RUN_DOWNLOAD_TEXT: &str = if cfg!(target_os = "macos") {
-    "about 8.3 GB"
+    "about 9.2 GB"
 } else {
     "about 16-20 GB"
 };

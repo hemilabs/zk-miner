@@ -41,11 +41,11 @@ pub const HELPER_ARG: &str = "--groth16-docker-helper";
 /// multi-platform index), so a tag pushed again cannot change what runs. The same proving key as
 /// the in-process prover, so its seals verify against the same parameters.
 const IMAGE: &str = "risczero/risc0-groth16-prover@sha256:\
-                     e8c2068fb34bbc41447255aa980a89cbb7d6e5a80c0d66041264431f2a955e47";
+                     400f9671d1d89daeb1f6e9c4f5694cb7ac4b89e8d0e13945375dca0083815ac7";
 
 /// The tag [`IMAGE`]'s digest was read from: the image the pinned `risc0-groth16` runs
 /// (`prove/docker.rs`, `IMAGE`; a test checks they agree).
-const IMAGE_TAG: &str = "risczero/risc0-groth16-prover:v2026-10-20.1";
+const IMAGE_TAG: &str = "risczero/risc0-groth16-prover:v2026-12-01.1";
 
 /// The words of an `identity_p254` seal (`risc0-groth16`'s `K_SEAL_WORDS`; a test checks it against
 /// `to_json`, which takes nothing else).

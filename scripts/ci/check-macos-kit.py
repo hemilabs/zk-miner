@@ -11,7 +11,7 @@ job runs the fuller check-macos-release.sh, with the Apple tools, before uploadi
 
 For each tarball:
 - one top directory, zkminer-<version>-macos-arm64/, named like the tarball; regular files and
-  directories only (no links, no absolute or '..' paths); below 1 GiB (the 2.4 GB risc0-groth16
+  directories only (no links, no absolute or '..' paths); below 1 GiB (the 2.6 GB risc0-groth16
   component is never in the kit);
 - the kit's SHA256SUMS lists every file but the SHA256SUMS files, and every SHA256SUMS holds;
 - BUILDINFO: version equals the tarball's (and --version), commit equals --commit when given and

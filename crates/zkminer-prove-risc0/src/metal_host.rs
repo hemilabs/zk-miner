@@ -690,7 +690,9 @@ const KECCAK_PREWARM_TIGHT_MARGIN: u64 = 512 << 20;
 /// still defers keccak instead of building it and then refusing every wrap; a roomy limit is
 /// unaffected. It assumes the default `auto` split_h/tw_lent switches; with either not `auto` the
 /// smallest buildable plan can be larger, so [groth16_plan_fallback] takes
-/// [GROTH16_PLAN_FALLBACK_FORCED] instead.
+/// [GROTH16_PLAN_FALLBACK_FORCED] instead. Both were measured with risc0 3.1's v0.2.0 key; risc0
+/// 3.2's v0.3.0 component is larger on disk (6.5 GB against 5.8 GB) and has not been measured on
+/// Metal yet.
 const GROTH16_PLAN_FALLBACK: u64 = 3886 << 20;
 
 /// The fallback when the split_h or tw_lent switch is not `auto`: the whole layout's plan, the

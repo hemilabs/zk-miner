@@ -11,7 +11,7 @@
 #    recommendedMaxWorkingSetSize);
 # 3. with PROBE_PROOF=1 (default) and a Metal device that can be tried: the risc0-groth16 component
 #    (the runner's own when ~/.risc0 has it complete, else downloaded into <work dir>/g16, streamed
-#    and checked against the kit's pinned SHA-256: 2.4 GB download, 5.4 GB on disk, deleted at the
+#    and checked against the kit's pinned SHA-256: 2.6 GB download, 6.5 GB on disk, deleted at the
 #    end; skipped with a notice when the disk has less than PROBE_MIN_FREE_GIB free, default 7) and
 #    one tiny proof (macos-smoke.sh --try-paravirtual:
 #    fibonacci, lift, join, Groth16 wrap, verified by the worker). On a paravirtual (VM) device the
@@ -86,11 +86,11 @@ if [ "$proof" = 1 ] && { [ "$rc" = 0 ] || [ "$rc" = 4 ]; }; then
     export RISC0_GROTH16_DIR=$user_g16
     note "- risc0-groth16 component: the runner's ($user_g16)"
   elif [ "$free_gib" -lt "$min_free" ]; then
-    skip="$free_gib GiB free; the risc0-groth16 component takes 5.4 GB (PROBE_MIN_FREE_GIB=$min_free)"
+    skip="$free_gib GiB free; the risc0-groth16 component takes 6.5 GB (PROBE_MIN_FREE_GIB=$min_free)"
   else
-    # Into this job's temp directory, never the runner user's ~/.risc0: on a persistent runner 5.4 GB
+    # Into this job's temp directory, never the runner user's ~/.risc0: on a persistent runner 6.5 GB
     # left there would not leave the build job its room. Streamed (curl | SHA-256 | tar), so the
-    # 2.4 GB archive is never on disk; checked against the kit's pinned SHA-256 before it is used.
+    # 2.6 GB archive is never on disk; checked against the kit's pinned SHA-256 before it is used.
     echo "== the risc0-groth16 component ($(info groth16_url)), streamed into $work/g16"
     rm -rf "$work/g16" && mkdir -p "$work/g16"
     t0=$(date +%s)

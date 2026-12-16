@@ -563,7 +563,7 @@ mod tests {
             &WitnessExecuteResponse {
                 image_id: [0; 32],
                 results,
-                sdk_version: "risc0-zkvm 3.1.0".into(),
+                sdk_version: "risc0-zkvm 3.2.0".into(),
                 worker_version: "0.1.0".into(),
             },
         )
@@ -583,9 +583,9 @@ mod tests {
                 },
             )
         };
-        assert!(with("risc0-zkvm 3.1.0", "0.1.0").is_ok());
+        assert!(with("risc0-zkvm 3.2.0", "0.1.0").is_ok());
         assert!(with("", "0.1.0").is_err());
-        assert!(with("risc0-zkvm 3.1.0", "0.1.0\nPAGE: x").is_err());
+        assert!(with("risc0-zkvm 3.2.0", "0.1.0\nPAGE: x").is_err());
         assert!(with(&"a".repeat(MAX_BUILD_FIELD_BYTES + 1), "0.1.0").is_err());
     }
 
@@ -639,7 +639,7 @@ mod tests {
         let resp = WitnessExecuteResponse {
             image_id: [1; 32],
             results: vec![result(16, b"j")],
-            sdk_version: "risc0-zkvm 3.1.0".into(),
+            sdk_version: "risc0-zkvm 3.2.0".into(),
             worker_version: "0.1.0".into(),
         };
         let mut frame = Vec::new();

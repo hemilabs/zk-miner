@@ -527,11 +527,11 @@ pub struct ProverConfig {
     #[serde(default)]
     pub worker_binaries: HashMap<String, String>,
     /// Override for the RISC Zero groth16 seal selector (4-byte hex, e.g.
-    /// "0xe71e6620"). The miner prepends this to each seal for on-chain
+    /// "0x2f34b762"). The miner prepends this to each seal for on-chain
     /// verification; it must equal the target chain's verifier `SELECTOR` for
     /// the risc0 version in use. When unset it is derived from the linked risc0
     /// (first 4 bytes of its default Groth16 verifier parameters digest):
-    /// 0xe71e6620 for risc0 3.1 (3.0 was 0x73c457ba). An override does not change
+    /// 0x2f34b762 for risc0 3.2 (3.1 was 0xe71e6620, 3.0 0x73c457ba). An override does not change
     /// the proofs the worker makes, only the prefix: use it only for a chain whose
     /// verifier accepts this risc0's receipts under another selector. An override
     /// that differs from the linked risc0's selector refuses every risc0 claim

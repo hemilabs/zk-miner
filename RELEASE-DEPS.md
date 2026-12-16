@@ -67,6 +67,18 @@ after three soundness review rounds:
 Seals, receipts, control roots and the GPU paths are unchanged. The fork's `zkminer gates` workflow
 runs the seal tests zk-miner keeps `#[ignore]`d.
 
+Then to `efd3687dc` (hemilabs/risc0 branch `zkminer/release-3.2`): `release-3.1` @ `1cc9771a8` with
+upstream v3.2.0 merged in, the fix of GHSA-2hwm-f3w3-mqh4. risc0-zkvm 3.2.0, the circuit crates 4.2.0,
+risc0-groth16 3.0.7 (rzup component 0.3.0, the 2026-12-01.1 setup; prover image `v2026-12-01.1`). It
+changed the recursion control root (`361e9e5b…`), the Groth16 verifier parameters (selector
+`0x2f34b762`) and the Keccak identity stage's control ID (`493156dd…`) and root (`62aaba10…`): no
+risc0 3.1 receipt verifies under 3.2, and the reverse. On top of the merge: the rv32im and recursion
+kernels regenerated for the 3.2 circuits (GPU golden seals equal to the CPU's on CUDA, HIP and Intel),
+the Keccak identity constants and `risc0-evm-model` for 3.2, and the rv32im CPU witness filled as on
+the GPU in GPU builds. zk-miner's protocol moved to 21 (a 3.1 worker is refused at the handshake),
+and its risc0 3.2 verifier pins wait on deployments (placeholders in
+`crates/zkminer-chain/src/deployment.rs` that refuse those proof systems until filled).
+
 **Rule (item KS1F): every macOS kit's risc0 contains `f402661b0`.** A kit was built from a branch
 whose pin was still `81ee699e3` and failed every proof on an M2. So `scripts/ci/assemble-macos.sh`
 refuses a build unless the risc0 commit it builds from has the fix in its history
@@ -85,9 +97,9 @@ must carry an equivalent fix, and then the variable names its sha.
 
 | what | source | pin |
 |---|---|---|
-| 17 risc0 crates (`risc0-zkvm`, `-zkp`, `-sys`, `-build`, `-build-kernel`, `-groth16`, `-groth16-sys`, `-circuit-{rv32im,recursion,keccak}` and their `-sys`, `-core`, `-binfmt`, `-zkos-v1compat`, `-zkvm-platform`) | `https://github.com/hemilabs/risc0`, branch **`release-3.1`** @ `1cc9771a8` (#48, the merge of `zkminer/metal-m2-fix` @ `78ffcbe8a`: #47, `zkminer/keccak-identity` @ `3ee0983e2`, merged into `5ac79f1c9`; `5ac79f1c9` is on `zkminer/intel-groth16-unroll` @ `8e5ba7c97`, with `zkminer/sycl-exception-safety` @ `59f957601` merged in; that with #44 merged in, then #46; on `zkminer/metal-3.1-v2-titanv` @ `bffe8d996`, on `zkminer/metal-3.1-v2` @ `81ee699e3`) | `rev = "1cc9771a81…"` (`Cargo.toml` `[patch.crates-io]`; `risc0-evm-model` at the same rev in `crates/zkminer-cli/Cargo.toml`) |
+| 17 risc0 crates (`risc0-zkvm`, `-zkp`, `-sys`, `-build`, `-build-kernel`, `-groth16`, `-groth16-sys`, `-circuit-{rv32im,recursion,keccak}` and their `-sys`, `-core`, `-binfmt`, `-zkos-v1compat`, `-zkvm-platform`) | `https://github.com/hemilabs/risc0`, branch **`zkminer/release-3.2`** @ `efd3687dc` (`release-3.1` @ `1cc9771a8` with upstream v3.2.0 merged in; `1cc9771a8` is #48, the merge of `zkminer/metal-m2-fix` @ `78ffcbe8a`: #47, `zkminer/keccak-identity` @ `3ee0983e2`, merged into `5ac79f1c9`; `5ac79f1c9` is on `zkminer/intel-groth16-unroll` @ `8e5ba7c97`, with `zkminer/sycl-exception-safety` @ `59f957601` merged in; that with #44 merged in, then #46; on `zkminer/metal-3.1-v2-titanv` @ `bffe8d996`, on `zkminer/metal-3.1-v2` @ `81ee699e3`) | `rev = "efd3687dc0…"` (`Cargo.toml` `[patch.crates-io]`; `risc0-evm-model` at the same rev in `crates/zkminer-cli/Cargo.toml`) |
 | `rzup` (risc0-build's toolchain lookup) | same rev, through risc0-build | (follows the rev) |
-| `risc0-circuit-recursion-zkrs`, `risc0-circuit-recursion-control-zkrs` | crates.io | `=4.1.0` (`Cargo.toml` `[patch."https://github.com/hemilabs/risc0"]`); `Cargo.lock` checksums `667665b4…6fb5d` and `bc7f8b26…f1667` |
+| `risc0-circuit-recursion-zkrs`, `risc0-circuit-recursion-control-zkrs` | crates.io | `=4.2.0` (`Cargo.toml` `[patch."https://github.com/hemilabs/risc0"]`); `Cargo.lock` checksums `25e6efbd…8795a` and `87c9d69a…157bf`; tarballs `5c3763e1…` and `a92366bb…`, the fork's LFS oids |
 | sppark | `hemilabs/risc0-sppark` | rev `5f68eb3e…` (unchanged) |
 | SP1 crates | `hemilabs/sp1` | rev `70867c364…` (hemilabs/sp1 `main`, the merge of #31, the cbindgen fix on top of #30, the Metal port; before it `9c3feb5e3…`, and before that `02d758e20…`, the merge of #29; see `Cargo.toml`) |
 | guest crates (`crates/zkminer-prover/guests/risc0/*`) | crates.io (`risc0-zkvm` 3.0.5) and the RustCrypto risc0 forks on GitHub | each guest's own `Cargo.lock` (unchanged) |
@@ -227,10 +239,10 @@ Cargo.toml is never edited for this. Two ways:
 
 ```sh
 # Recommended: Makefile.mac. RISC0_SRC=auto (the default) picks `local` when $(RISC0_DIR) holds a risc0
-# checkout (default ../deps/risc0-3.1), else `git`.
+# checkout (default ../deps/risc0-3.2), else `git`.
 make -f Makefile.mac RISC0_SRC=local RISC0_DIR=/path/to/risc0 mac-build-worker
 
-# Plain cargo (paths relative to this repository: ../deps/risc0-3.1):
+# Plain cargo (paths relative to this repository: ../deps/risc0-3.2):
 cargo --config .cargo/risc0-local.toml build --release -p zkminer-prove-risc0 --features metal --bin zkminer-prove-risc0-metal
 ```
 

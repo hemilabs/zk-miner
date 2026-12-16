@@ -110,7 +110,7 @@ the Metal kernels and the guests. Run after the release build in one job, it fil
    architecture (family), unified memory and `recommendedMaxWorkingSetSize`.
 2. The risc0-groth16 component comes from the runner's own `~/.risc0` when it is complete there.
    Otherwise it is streamed into the job's temp directory (`curl | SHA-256 | tar`, checked against the
-   kit's pin, deleted at the end) and never into `~/.risc0`: 5.8 GB (5.4 GiB) left there would take
+   kit's pin, deleted at the end) and never into `~/.risc0`: 6.5 GB (6.0 GiB) left there would take
    the build job's room on a persistent runner.
 3. One fibonacci proof with its Groth16 wrap (`--try-paravirtual`). The worker's Groth16 coefficient
    cache (343 MB) goes to the work directory (`RISC0_G16_CACHE_DIR`), deleted at the end, not to
@@ -264,7 +264,7 @@ Full numbers are in the B9-CI note.
 |---|---|---|---|
 | build | 11.74-11.76 GB (end of the build) | 2.05 / 2.03 GB | `target/` 7.1 GB, of it 3.5 GB the 13 guests' builds |
 | cpu-tests | 10.90-10.97 GB | 2.89 / 2.82 GB | the test build, 6.2 GB before the guests are pruned |
-| metal-probe | 10.60 GB | 3.19 GB | the risc0-groth16 component, 5.8 GB = 5.4 GiB (temporary, in `RUNNER_TEMP`) |
+| metal-probe | 10.60 GB | 3.19 GB | the risc0-groth16 component, 6.5 GB = 6.0 GiB (temporary, in `RUNNER_TEMP`) |
 
 Without `macos-clean-home.sh`, the second build had 0.90 GB left and the second test run 1.69 GB (B9-CI
 round-1 review). The test job's extra crate sources (0.7 GB) and the probe's coefficient cache (0.34

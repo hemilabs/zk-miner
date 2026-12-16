@@ -671,7 +671,7 @@ executor:
   sees its input read-only (`/mnt`), may write only the proof file bound over `/mnt/proof.json`,
   and the helper reads that back as a regular file without following a link. The
   prover image is pinned by digest
-  (`risczero/risc0-groth16-prover@sha256:e8c2068fb34bbc41447255aa980a89cbb7d6e5a80c0d66041264431f2a955e47`,
+  (`risczero/risc0-groth16-prover@sha256:400f9671d1d89daeb1f6e9c4f5694cb7ac4b89e8d0e13945375dca0083815ac7`,
   the tag the pinned `risc0-groth16` runs) and runs with `--network none`. The supported GPU paths
   (CUDA, ROCm, Intel with the `risc0-groth16` component) wrap in-process and use no Docker.
 - **The miner** holds the signing key and is not dumpable (`PR_SET_DUMPABLE 0`): its `/proc`

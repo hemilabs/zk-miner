@@ -26,16 +26,16 @@ quarantines a downloaded copy, and Gatekeeper blocks the programs until the quar
 |---|---|
 | macOS | **26.0 (Tahoe) or later** (`BUILDINFO` `min_macos`). The GPU kernels are Metal Shading Language 3.2 libraries built for macOS 26, and the binaries refuse to start on an older macOS. `install.sh` checks this first. |
 | Mac | Apple Silicon (M1 or later) with **16 GB of RAM or more**. Not supported: Intel Macs, Macs with 8 GB, and a Terminal running under Rosetta. The prover refuses them and says why. |
-| Disk | About 0.2 GB for the kit, plus 5.8 GB for RISC Zero's Groth16 component (downloaded once, see below; `du -h` shows it as 5.4G, in GiB). While the component installs, its 2.4 GB archive and the unpacked 5.8 GB are on disk together: about 8.3 GB must be free. |
-| Network | The first warm-up downloads the 2.4 GB Groth16 component from RISC Zero's artifact store. |
+| Disk | About 0.2 GB for the kit, plus 6.5 GB for RISC Zero's Groth16 component (downloaded once, see below; `du -h` shows it as 6.1G, in GiB). While the component installs, its 2.6 GB archive and the unpacked 6.5 GB are on disk together: about 9.2 GB must be free. |
+| Network | The first warm-up downloads the 2.6 GB Groth16 component from RISC Zero's artifact store. |
 <!-- /kit:no-sp1 -->
 <!-- kit:sp1 -->
 | | |
 |---|---|
 | macOS | **26.0 (Tahoe) or later** (`BUILDINFO` `min_macos`). The GPU kernels are Metal Shading Language 3.2 libraries built for macOS 26, and the binaries refuse to start on an older macOS. `install.sh` checks this first. |
 | Mac | Apple Silicon (M1 or later) with **16 GB of RAM or more** for RISC Zero, and **24 GB or more for SP1** (`install.sh` does not install the SP1 prover on a smaller Mac). Not supported: Intel Macs, Macs with 8 GB, and a Terminal running under Rosetta. The provers refuse them and say why. |
-| Disk | About 0.35 GB for the kit, plus 5.8 GB for RISC Zero's Groth16 component (downloaded once, see below; `du -h` shows it as 5.4G, in GiB). While the component installs, its 2.4 GB archive and the unpacked 5.8 GB are on disk together: about 8.3 GB must be free. For SP1 add 8.4 GB for its Groth16 circuit and 1.5 GB for the copy its first warm-up builds; while the circuit installs, its 6.2 GB download and the unpacked 8.4 GB are on disk together (`install.sh` wants about 15 GB free). |
-| Network | The first warm-up downloads the 2.4 GB Groth16 component from RISC Zero's artifact store, and, with SP1 turned on, SP1's 6.2 GB Groth16 circuit from Succinct's (`sp1-circuits.s3-us-east-2.amazonaws.com`). |
+| Disk | About 0.35 GB for the kit, plus 6.5 GB for RISC Zero's Groth16 component (downloaded once, see below; `du -h` shows it as 6.1G, in GiB). While the component installs, its 2.6 GB archive and the unpacked 6.5 GB are on disk together: about 9.2 GB must be free. For SP1 add 8.4 GB for its Groth16 circuit and 1.5 GB for the copy its first warm-up builds; while the circuit installs, its 6.2 GB download and the unpacked 8.4 GB are on disk together (`install.sh` wants about 15 GB free). |
+| Network | The first warm-up downloads the 2.6 GB Groth16 component from RISC Zero's artifact store, and, with SP1 turned on, SP1's 6.2 GB Groth16 circuit from Succinct's (`sp1-circuits.s3-us-east-2.amazonaws.com`). |
 <!-- /kit:sp1 -->
 
 ### Memory tiers
@@ -200,8 +200,8 @@ warm-up an hour): it is not a hang.
 
 ### The Groth16 component
 
-Every proof ends in a Groth16 wrap, which needs RISC Zero's `risc0-groth16` component **v0.2.0**
-(2.4 GB download, 5.8 GB installed in `~/.risc0/extensions/v0.2.0-risc0-groth16`). It is not in this
+Every proof ends in a Groth16 wrap, which needs RISC Zero's `risc0-groth16` component **v0.3.0**
+(2.6 GB download, 6.5 GB installed in `~/.risc0/extensions/v0.3.0-risc0-groth16`). It is not in this
 kit. You get it in one of two ways:
 
 - The prover downloads it at its first warm-up. The miner and `zkminer benchmark` start that warm-up

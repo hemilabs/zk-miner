@@ -44,7 +44,7 @@ async fn client(c: &ZkMinerConfig) -> ChainClient {
     ChainClient::new_watch_only(c, addr).await.expect("connect")
 }
 
-/// Tests 1-2: chain id, addresses, wiring and every code pin; the RISC Zero 3.1 and SP1 Groth16 proof
+/// Tests 1-2: chain id, addresses, wiring and every code pin; the RISC Zero 3.2 (pin pending) and SP1 Groth16 proof
 /// systems verify (adapter status, adapter and verifier code, `SELECTOR()` / `VERIFIER_HASH()`), and a
 /// 3.0 seal prefix is refused.
 #[tokio::test]
@@ -60,11 +60,27 @@ async fn the_live_deployment_verifies() {
         report.iter().any(|l| l.contains("2026-11-16")),
         "{report:?}"
     );
+    // risc0 3.2 (GHSA-2hwm-f3w3-mqh4): this build's selector verifies once the v3.2 verifier is
+    // deployed and pinned; until then it is refused, and so is 3.1's.
     let r0 = c
+        .verify_proof_system(ProofSystem::Risc0Groth16, pins::RISC0_V3_2_SELECTOR)
+        .await;
+    match pins::RISC0_V3_2_GROTH16_VERIFIER {
+        Some(_) => eprintln!(
+            "risczero.groth16.v1 adapter {}",
+            r0.expect("risczero.groth16.v1 with the 3.2 selector")
+        ),
+        None => {
+            let e = r0.expect_err("the 3.2 verifier pin is a placeholder");
+            eprintln!("3.2 selector (pin pending): {e:#}");
+            assert!(format!("{e:#}").contains("refused"), "{e:#}");
+        }
+    }
+    let v31 = c
         .verify_proof_system(ProofSystem::Risc0Groth16, pins::RISC0_V3_1_SELECTOR)
         .await
-        .expect("risczero.groth16.v1 with the 3.1 selector");
-    eprintln!("risczero.groth16.v1 adapter {r0}");
+        .expect_err("3.1 selector refused");
+    assert!(format!("{v31:#}").contains("refused"), "{v31:#}");
     let sp1 = c
         .verify_proof_system(
             ProofSystem::Sp1Groth16,

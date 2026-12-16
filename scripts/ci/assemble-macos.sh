@@ -26,7 +26,7 @@
 #     LICENSE, BUILDINFO                 what was built from what, and what install.sh checks
 #     SHA256SUMS                         over every file above
 # - SHA256SUMS over the tarball.
-# The risc0-groth16 component (2.4 GB) and SP1's Groth16 circuit (8.4 GB) are never in the kit
+# The risc0-groth16 component (2.6 GB) and SP1's Groth16 circuit (8.4 GB) are never in the kit
 # (install.sh --with-sp1-groth16 or the SP1 worker's warm-up fetch the latter). The risc0 worker
 # downloads its component, pinned by its
 # SHA-256, at its first warm-up (install.sh --with-groth16 fetches it ahead). The kit is unsigned
@@ -145,7 +145,7 @@ mk() { make -C "$repo" -f Makefile.mac ENV_SH=/nonexistent RISC0_SRC="$risc0_src
 # source whose history cannot be read (no such commit there, a shallow clone, no Cargo.lock line)
 # refuses the build. Checked before the build (a git-mode commit cargo has not fetched yet is then
 # left to the second check) and after it, mandatory; the second sets risc0_fix_rev for BUILDINFO.
-r0dir=${RISC0_DIR:-$(dirname "$repo")/deps/risc0-3.1}
+r0dir=${RISC0_DIR:-$(dirname "$repo")/deps/risc0-3.2}
 case "$risc0_src" in
   git|local) risc0_mode=$risc0_src ;;
   auto) if [ -f "$r0dir/risc0/zkvm/Cargo.toml" ]; then risc0_mode=local; else risc0_mode=git; fi ;;

@@ -2891,7 +2891,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.2",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6312,7 +6312,7 @@ checksum = "3df6368f71f205ff9c33c076d170dd56ebf68e8161c733c0caa07a7a5509ed53"
 [[package]]
 name = "risc0-binfmt"
 version = "3.0.6"
-source = "git+https://github.com/hemilabs/risc0?rev=1cc9771a81ee6fb9be94892733d14ccbb0fa69cf#1cc9771a81ee6fb9be94892733d14ccbb0fa69cf"
+source = "git+https://github.com/hemilabs/risc0?rev=efd3687dc03b76eb1dff98692ea15b61ad3e755f#efd3687dc03b76eb1dff98692ea15b61ad3e755f"
 dependencies = [
  "anyhow",
  "borsh",
@@ -6332,8 +6332,8 @@ dependencies = [
 
 [[package]]
 name = "risc0-build"
-version = "3.0.7"
-source = "git+https://github.com/hemilabs/risc0?rev=1cc9771a81ee6fb9be94892733d14ccbb0fa69cf#1cc9771a81ee6fb9be94892733d14ccbb0fa69cf"
+version = "3.0.8"
+source = "git+https://github.com/hemilabs/risc0?rev=efd3687dc03b76eb1dff98692ea15b61ad3e755f#efd3687dc03b76eb1dff98692ea15b61ad3e755f"
 dependencies = [
  "anyhow",
  "cargo_metadata 0.19.2",
@@ -6356,7 +6356,7 @@ dependencies = [
 [[package]]
 name = "risc0-build-kernel"
 version = "2.1.0"
-source = "git+https://github.com/hemilabs/risc0?rev=1cc9771a81ee6fb9be94892733d14ccbb0fa69cf#1cc9771a81ee6fb9be94892733d14ccbb0fa69cf"
+source = "git+https://github.com/hemilabs/risc0?rev=efd3687dc03b76eb1dff98692ea15b61ad3e755f#efd3687dc03b76eb1dff98692ea15b61ad3e755f"
 dependencies = [
  "cc",
  "directories",
@@ -6369,8 +6369,8 @@ dependencies = [
 
 [[package]]
 name = "risc0-circuit-keccak"
-version = "4.1.0"
-source = "git+https://github.com/hemilabs/risc0?rev=1cc9771a81ee6fb9be94892733d14ccbb0fa69cf#1cc9771a81ee6fb9be94892733d14ccbb0fa69cf"
+version = "4.2.0"
+source = "git+https://github.com/hemilabs/risc0?rev=efd3687dc03b76eb1dff98692ea15b61ad3e755f#efd3687dc03b76eb1dff98692ea15b61ad3e755f"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -6391,8 +6391,8 @@ dependencies = [
 
 [[package]]
 name = "risc0-circuit-keccak-sys"
-version = "4.1.0"
-source = "git+https://github.com/hemilabs/risc0?rev=1cc9771a81ee6fb9be94892733d14ccbb0fa69cf#1cc9771a81ee6fb9be94892733d14ccbb0fa69cf"
+version = "4.2.0"
+source = "git+https://github.com/hemilabs/risc0?rev=efd3687dc03b76eb1dff98692ea15b61ad3e755f#efd3687dc03b76eb1dff98692ea15b61ad3e755f"
 dependencies = [
  "cc",
  "cust",
@@ -6406,8 +6406,8 @@ dependencies = [
 
 [[package]]
 name = "risc0-circuit-recursion"
-version = "4.1.0"
-source = "git+https://github.com/hemilabs/risc0?rev=1cc9771a81ee6fb9be94892733d14ccbb0fa69cf#1cc9771a81ee6fb9be94892733d14ccbb0fa69cf"
+version = "4.2.0"
+source = "git+https://github.com/hemilabs/risc0?rev=efd3687dc03b76eb1dff98692ea15b61ad3e755f#efd3687dc03b76eb1dff98692ea15b61ad3e755f"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -6432,9 +6432,9 @@ dependencies = [
 
 [[package]]
 name = "risc0-circuit-recursion-control-zkrs"
-version = "4.1.0"
+version = "4.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc7f8b264ea4dea2909c2dea39fd1952b835d4688a45ac7b0eed07c642df1667"
+checksum = "87c9d69a85915acc468be35fcc7230228f225f1e233e81588524194091b157bf"
 dependencies = [
  "liblzma",
  "phf",
@@ -6443,8 +6443,8 @@ dependencies = [
 
 [[package]]
 name = "risc0-circuit-recursion-sys"
-version = "4.1.0"
-source = "git+https://github.com/hemilabs/risc0?rev=1cc9771a81ee6fb9be94892733d14ccbb0fa69cf#1cc9771a81ee6fb9be94892733d14ccbb0fa69cf"
+version = "4.2.0"
+source = "git+https://github.com/hemilabs/risc0?rev=efd3687dc03b76eb1dff98692ea15b61ad3e755f#efd3687dc03b76eb1dff98692ea15b61ad3e755f"
 dependencies = [
  "cc",
  "glob",
@@ -6457,9 +6457,9 @@ dependencies = [
 
 [[package]]
 name = "risc0-circuit-recursion-zkrs"
-version = "4.1.0"
+version = "4.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "667665b4fafafeb5b589aaf2cc825ec688bdb2b6cddad5ce9d28001d5366fb5d"
+checksum = "25e6efbd89d0238b792fe129f003a3b0ba4e9853579fc6ea5c8161b50868795a"
 dependencies = [
  "liblzma",
  "phf",
@@ -6468,8 +6468,8 @@ dependencies = [
 
 [[package]]
 name = "risc0-circuit-rv32im"
-version = "4.1.0"
-source = "git+https://github.com/hemilabs/risc0?rev=1cc9771a81ee6fb9be94892733d14ccbb0fa69cf#1cc9771a81ee6fb9be94892733d14ccbb0fa69cf"
+version = "4.2.0"
+source = "git+https://github.com/hemilabs/risc0?rev=efd3687dc03b76eb1dff98692ea15b61ad3e755f#efd3687dc03b76eb1dff98692ea15b61ad3e755f"
 dependencies = [
  "anyhow",
  "bit-vec",
@@ -6503,8 +6503,8 @@ dependencies = [
 
 [[package]]
 name = "risc0-circuit-rv32im-sys"
-version = "4.1.0"
-source = "git+https://github.com/hemilabs/risc0?rev=1cc9771a81ee6fb9be94892733d14ccbb0fa69cf#1cc9771a81ee6fb9be94892733d14ccbb0fa69cf"
+version = "4.2.0"
+source = "git+https://github.com/hemilabs/risc0?rev=efd3687dc03b76eb1dff98692ea15b61ad3e755f#efd3687dc03b76eb1dff98692ea15b61ad3e755f"
 dependencies = [
  "cc",
  "cust",
@@ -6520,7 +6520,7 @@ dependencies = [
 [[package]]
 name = "risc0-core"
 version = "3.0.2"
-source = "git+https://github.com/hemilabs/risc0?rev=1cc9771a81ee6fb9be94892733d14ccbb0fa69cf#1cc9771a81ee6fb9be94892733d14ccbb0fa69cf"
+source = "git+https://github.com/hemilabs/risc0?rev=efd3687dc03b76eb1dff98692ea15b61ad3e755f#efd3687dc03b76eb1dff98692ea15b61ad3e755f"
 dependencies = [
  "bytemuck",
  "nvtx",
@@ -6531,7 +6531,7 @@ dependencies = [
 [[package]]
 name = "risc0-evm-model"
 version = "0.1.0"
-source = "git+https://github.com/hemilabs/risc0?rev=1cc9771a81ee6fb9be94892733d14ccbb0fa69cf#1cc9771a81ee6fb9be94892733d14ccbb0fa69cf"
+source = "git+https://github.com/hemilabs/risc0?rev=efd3687dc03b76eb1dff98692ea15b61ad3e755f#efd3687dc03b76eb1dff98692ea15b61ad3e755f"
 dependencies = [
  "anyhow",
  "hex",
@@ -6542,8 +6542,8 @@ dependencies = [
 
 [[package]]
 name = "risc0-groth16"
-version = "3.0.6"
-source = "git+https://github.com/hemilabs/risc0?rev=1cc9771a81ee6fb9be94892733d14ccbb0fa69cf#1cc9771a81ee6fb9be94892733d14ccbb0fa69cf"
+version = "3.0.7"
+source = "git+https://github.com/hemilabs/risc0?rev=efd3687dc03b76eb1dff98692ea15b61ad3e755f#efd3687dc03b76eb1dff98692ea15b61ad3e755f"
 dependencies = [
  "anyhow",
  "ark-bn254",
@@ -6574,7 +6574,7 @@ dependencies = [
 [[package]]
 name = "risc0-groth16-sys"
 version = "0.1.0"
-source = "git+https://github.com/hemilabs/risc0?rev=1cc9771a81ee6fb9be94892733d14ccbb0fa69cf#1cc9771a81ee6fb9be94892733d14ccbb0fa69cf"
+source = "git+https://github.com/hemilabs/risc0?rev=efd3687dc03b76eb1dff98692ea15b61ad3e755f#efd3687dc03b76eb1dff98692ea15b61ad3e755f"
 dependencies = [
  "anyhow",
  "ark-bn254",
@@ -6594,7 +6594,7 @@ dependencies = [
 [[package]]
 name = "risc0-sys"
 version = "1.5.1"
-source = "git+https://github.com/hemilabs/risc0?rev=1cc9771a81ee6fb9be94892733d14ccbb0fa69cf#1cc9771a81ee6fb9be94892733d14ccbb0fa69cf"
+source = "git+https://github.com/hemilabs/risc0?rev=efd3687dc03b76eb1dff98692ea15b61ad3e755f#efd3687dc03b76eb1dff98692ea15b61ad3e755f"
 dependencies = [
  "anyhow",
  "blst",
@@ -6607,7 +6607,7 @@ dependencies = [
 [[package]]
 name = "risc0-zkos-v1compat"
 version = "2.2.3"
-source = "git+https://github.com/hemilabs/risc0?rev=1cc9771a81ee6fb9be94892733d14ccbb0fa69cf#1cc9771a81ee6fb9be94892733d14ccbb0fa69cf"
+source = "git+https://github.com/hemilabs/risc0?rev=efd3687dc03b76eb1dff98692ea15b61ad3e755f#efd3687dc03b76eb1dff98692ea15b61ad3e755f"
 dependencies = [
  "include_bytes_aligned",
  "no_std_strings",
@@ -6617,7 +6617,7 @@ dependencies = [
 [[package]]
 name = "risc0-zkp"
 version = "3.0.6"
-source = "git+https://github.com/hemilabs/risc0?rev=1cc9771a81ee6fb9be94892733d14ccbb0fa69cf#1cc9771a81ee6fb9be94892733d14ccbb0fa69cf"
+source = "git+https://github.com/hemilabs/risc0?rev=efd3687dc03b76eb1dff98692ea15b61ad3e755f#efd3687dc03b76eb1dff98692ea15b61ad3e755f"
 dependencies = [
  "anyhow",
  "blake2",
@@ -6648,8 +6648,8 @@ dependencies = [
 
 [[package]]
 name = "risc0-zkvm"
-version = "3.1.0"
-source = "git+https://github.com/hemilabs/risc0?rev=1cc9771a81ee6fb9be94892733d14ccbb0fa69cf#1cc9771a81ee6fb9be94892733d14ccbb0fa69cf"
+version = "3.2.0"
+source = "git+https://github.com/hemilabs/risc0?rev=efd3687dc03b76eb1dff98692ea15b61ad3e755f#efd3687dc03b76eb1dff98692ea15b61ad3e755f"
 dependencies = [
  "addr2line 0.24.2",
  "anyhow",
@@ -6697,7 +6697,7 @@ dependencies = [
 [[package]]
 name = "risc0-zkvm-platform"
 version = "2.2.3"
-source = "git+https://github.com/hemilabs/risc0?rev=1cc9771a81ee6fb9be94892733d14ccbb0fa69cf#1cc9771a81ee6fb9be94892733d14ccbb0fa69cf"
+source = "git+https://github.com/hemilabs/risc0?rev=efd3687dc03b76eb1dff98692ea15b61ad3e755f#efd3687dc03b76eb1dff98692ea15b61ad3e755f"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -6976,8 +6976,8 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "rzup"
-version = "0.5.2"
-source = "git+https://github.com/hemilabs/risc0?rev=1cc9771a81ee6fb9be94892733d14ccbb0fa69cf#1cc9771a81ee6fb9be94892733d14ccbb0fa69cf"
+version = "0.6.1"
+source = "git+https://github.com/hemilabs/risc0?rev=efd3687dc03b76eb1dff98692ea15b61ad3e755f#efd3687dc03b76eb1dff98692ea15b61ad3e755f"
 dependencies = [
  "hex",
  "rsa",

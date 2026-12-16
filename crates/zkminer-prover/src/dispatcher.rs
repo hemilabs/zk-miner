@@ -4328,7 +4328,7 @@ fn is_intel_slot(key: &str) -> bool {
 }
 
 /// How long a backend's warm-up may take: SP1's circuit artifacts are ~8 GB to download, risc0's
-/// Groth16 component (v0.2.0, risc0 3.1) 2.4 GB (5.4 GB installed).
+/// Groth16 component (v0.3.0, risc0 3.2) 2.6 GB (6.5 GB installed).
 pub const WARMUP_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// The default bound on setting an SP1 measure worker up before a sizing request runs on it (see

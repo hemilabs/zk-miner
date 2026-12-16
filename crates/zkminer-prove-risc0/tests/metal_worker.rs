@@ -196,7 +196,7 @@ fn a_first_prove_without_warmup_proves() {
 /// `ZKMINER_B9_KECCAK_ELF`.
 const FORK_MULTI_TEST_BIN: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../deps/risc0-3.1/target/riscv-guest/risc0-zkvm-methods/risc0-zkvm-methods-guest/",
+    "/../../../deps/risc0-3.2/target/riscv-guest/risc0-zkvm-methods/risc0-zkvm-methods-guest/",
     "riscv32im-risc0-zkvm-elf/release/multi_test.bin"
 );
 
