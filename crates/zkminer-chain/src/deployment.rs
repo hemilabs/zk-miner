@@ -255,7 +255,7 @@ pub struct KnownDeployment {
     /// runtime keccak (immutables filled), where one is deployed.
     pub risc0_stark_facts: Option<(Address, B256)>,
     /// The raw runtime keccaks (immutables filled) of this deployment's Keccak STARK adapters:
-    /// `(risczero.keccak-stark.v1, risczero.groth16+keccak-stark.v1)`.
+    /// `(risczero.keccak-stark.v1.r2, risczero.groth16+keccak-stark.v1.r2)`.
     pub risc0_stark_adapters: Option<(B256, B256)>,
 }
 
@@ -278,8 +278,9 @@ pub const HEMI_TESTNET_743111: KnownDeployment = KnownDeployment {
     // `scripts/risc0-stark-deploy.py` in blocks 7,438,819 to 7,438,827: its Facts registry, and
     // RiscZeroKeccakStarkAdapter at 0x56C4…1902 (3,269 B) and RiscZeroGroth16KeccakStarkAdapter at
     // 0x5353…d6e9 (3,407 B), each over this Facts (the hybrid also over the v3.1 Groth16 verifier
-    // 0x9b85…F852). The ids route to these adapters once the Registry owner's swap executes; until
-    // then they route to the prototype's (Facts 0x5bfB…c430), which these pins refuse.
+    // 0x9b85…F852). The ids `risczero.keccak-stark.v1.r2` and `risczero.groth16+keccak-stark.v1.r2`
+    // route to these adapters; the `.v1` ids, deprecated toward them, stay on the prototype's
+    // (Facts 0x5bfB…c430), which this miner does not serve.
     risc0_stark_facts: Some((
         address!("a1e613d89137678156e81F984d957491E6d35F7F"),
         RISC0_STARK_FACTS_743111_CODEHASH,

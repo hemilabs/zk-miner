@@ -1414,7 +1414,7 @@ async fn check_pq_unit() {
         ),
         Err(e) => tracing::error!(
             "PAGE: Keccak STARK: the CPU unit is not ready ({e:#}) — NOT claiming \
-             risczero.keccak-stark.v1 or risczero.groth16+keccak-stark.v1 jobs"
+             risczero.keccak-stark.v1.r2 or risczero.groth16+keccak-stark.v1.r2 jobs"
         ),
         _ => {}
     }

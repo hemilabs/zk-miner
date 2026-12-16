@@ -106,9 +106,9 @@ pub const PROTOCOL_VERSION: u32 = 20;
 ///
 /// - `Groth16`: today's route, the Groth16 seal (`risczero.groth16.v1`).
 /// - `KeccakStark`: the Poseidon2 succinct receipt only (`ProofResult::succinct`); the CPU unit
-///   re-proves it with the Keccak identity stage (`risczero.keccak-stark.v1`). No Groth16 wrap.
+///   re-proves it with the Keccak identity stage (`risczero.keccak-stark.v1.r2`). No Groth16 wrap.
 /// - `Hybrid`: both: the Groth16 seal from the same succinct receipt, and the succinct receipt
-///   (`risczero.groth16+keccak-stark.v1`).
+///   (`risczero.groth16+keccak-stark.v1.r2`).
 ///
 /// Other backends ignore it and prove as before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

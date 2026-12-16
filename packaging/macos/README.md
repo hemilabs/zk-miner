@@ -421,7 +421,7 @@ and:
 |---|---|
 | `zkminer` | the CLI |
 | `provers/zkminer-prove-risc0-metal` | the Metal prover |
-| `provers/zkminer-prove-risc0-cpu` | the CPU unit of the RISC Zero Keccak STARK proof systems (`risczero.keccak-stark.v1`, `risczero.groth16+keccak-stark.v1`): it re-proves each of their GPU proofs on the CPU (the Metal prover does not run that stage); without it the miner claims none of their jobs |
+| `provers/zkminer-prove-risc0-cpu` | the CPU unit of the RISC Zero Keccak STARK proof systems (`risczero.keccak-stark.v1.r2`, `risczero.groth16+keccak-stark.v1.r2`): it re-proves each of their GPU proofs on the CPU (the Metal prover does not run that stage); without it the miner claims none of their jobs |
 | `metal-aot/` | empty in this beta (no offline GPU pipeline archives; a kit with archives has them here, with `manifest.jsonl` and `SHA256SUMS`) |
 | `install.sh`, `tools/` | the installer, its archive helper, and `macos-smoke.sh` (checks that the prover starts, shows your GPU, and makes and verifies one small proof; run it from the kit folder **after** `./install.sh --with-groth16`: `tools/macos-smoke.sh`. It uses the installed copies, because the kit's own files keep the browser's quarantine flag; before installing it stops with exit 8 "quarantined", or exit 9 if an older build is still installed, and launches nothing) |
 | `BUILDINFO` | version, commit, risc0 revision, minimum macOS, Metal compiler, archive families, the Groth16 pin |

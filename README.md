@@ -182,7 +182,7 @@ binaries beside it: `zkminer-witness-sandbox-probe`, `zkminer-witness-builder`,
 `zkminer-witness-broker` and `zkminer-prove-risc0-cpu`. A miner serving witness jobs looks for them
 in its own directory, and without them serves none, saying which is missing.
 `zkminer-prove-risc0-cpu` is also the CPU unit of the RISC Zero Keccak STARK proof systems
-(`risczero.keccak-stark.v1`, `risczero.groth16+keccak-stark.v1`): it re-proves each of their GPU
+(`risczero.keccak-stark.v1.r2`, `risczero.groth16+keccak-stark.v1.r2`): it re-proves each of their GPU
 proofs with the Keccak identity stage. The miner looks for it in `~/.zkminer/provers/` and then beside
 `zkminer` (`ZKMINER_RISC0_PQ_UNIT` names one outright), checks it was built with this `zkminer`, and
 claims no job of either proof system without it. Each
@@ -511,7 +511,7 @@ key_env_var = "ZKMINER_PRIVATE_KEY"
 max_concurrent_proofs = 0           # 0 = one proof per detected GPU
 skip_benchmark_gate   = true
 max_locked_stake_fraction = 0.5     # every held lock together: at most this share of the stake
-# Keccak STARK ids (risczero.keccak-stark.v1, risczero.groth16+keccak-stark.v1), all optional;
+# Keccak STARK ids (risczero.keccak-stark.v1.r2, risczero.groth16+keccak-stark.v1.r2), all optional;
 # their jobs are priced in ETH, so they also need [witness] hemi_per_eth and hemi_per_eth_expires:
 # pq_gas_headroom = 3               # a hash job's price: this x its modelled gas (claim, session, fulfil)
 # pq_uploader_keys = 3              # session uploader keys from the staked key; unset = GPUs + 1

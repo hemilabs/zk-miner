@@ -1,11 +1,11 @@
 //! The RISC Zero Keccak STARK route's host side (plan risc0-full §7.1, §7.3, §7.4; simplified for
 //! a testnet). Two proof-system ids:
 //!
-//! - `risczero.keccak-stark.v1` (single leg): the GPU worker proves to the Poseidon2 succinct
+//! - `risczero.keccak-stark.v1.r2` (single leg): the GPU worker proves to the Poseidon2 succinct
 //!   receipt (no Groth16 wrap), the CPU unit re-proves it with the Keccak identity stage, the host
 //!   verifies that receipt, encodes its seal for the Facts registry and uploads the session; the
 //!   fulfil then carries the adapter's 4-byte selector.
-//! - `risczero.groth16+keccak-stark.v1` (hybrid): the same, and the GPU worker also wraps that
+//! - `risczero.groth16+keccak-stark.v1.r2` (hybrid): the same, and the GPU worker also wraps that
 //!   succinct receipt to Groth16; the fulfil carries today's 260-byte seal.
 //!
 //! The host trusts no worker for any of it: it deserializes the unit's receipt, requires the
