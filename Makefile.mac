@@ -146,7 +146,12 @@ RISC0_PATCHED := risc0-zkvm:risc0/zkvm risc0-build:risc0/build risc0-zkp:risc0/z
 	risc0-circuit-keccak:risc0/circuit/keccak risc0-circuit-keccak-sys:risc0/circuit/keccak-sys \
 	risc0-zkos-v1compat:risc0/zkos/v1compat risc0-zkvm-platform:risc0/zkvm/platform
 RISC0_ABS := $(abspath $(RISC0_DIR))
-RISC0_LOCAL_CONFIG := $(foreach c,$(RISC0_PATCHED),--config 'patch.crates-io.$(word 1,$(subst :, ,$(c))).path="$(RISC0_ABS)/$(word 2,$(subst :, ,$(c)))"')
+# zkminer-cli takes risc0-evm-model straight from the hemilabs/risc0 git source (not crates.io), so
+# local mode patches that source too; otherwise its risc0-zkp and risc0-sys come from git beside the
+# local ones, and the two risc0-sys (`links = "risc0-sys"`) cannot both be in the graph.
+RISC0_LOCAL_GIT_CONFIG := --config 'patch."https://github.com/hemilabs/risc0".risc0-evm-model.path="$(RISC0_ABS)/risc0/evm-model"'
+RISC0_LOCAL_CONFIG := $(foreach c,$(RISC0_PATCHED),--config 'patch.crates-io.$(word 1,$(subst :, ,$(c))).path="$(RISC0_ABS)/$(word 2,$(subst :, ,$(c)))"') \
+	$(RISC0_LOCAL_GIT_CONFIG)
 
 # Cargo.lock in local mode: the committed (git) lock with the fork's git source lines dropped, and the
 # two zkrs crates (crates.io in git mode) as the fork's path crates with unused crates.io patches,
