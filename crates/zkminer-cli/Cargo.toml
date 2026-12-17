@@ -40,7 +40,7 @@ risc0-zkvm = { version = "3.2", default-features = false, features = ["std"] }
 # identity seal for the Facts registry, and the watcher's decode the host checks it against. From
 # the same risc0 fork commit as the [patch.crates-io] entries (see the root Cargo.toml). Its
 # risc0-zkp is the patched one.
-risc0-evm-model = { git = "https://github.com/hemilabs/risc0", rev = "d0afbd836bc1adf16f30c6ae0a57589a9f3c3eff" }
+risc0-evm-model = { git = "https://github.com/hemilabs/risc0", rev = "72292ef6e259749e58ea29163ff00c55b6a54744" }
 # Witness-construction jobs: the envelope tag and the record types are plain data on every platform.
 zkminer-witness = { workspace = true }
 # Only needed by the optional `sp1-demo` command; made optional so the `zkminer`

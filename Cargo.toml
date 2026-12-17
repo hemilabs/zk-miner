@@ -262,6 +262,10 @@ hemiprove-proxy-slots = { path = "reference/proxy-slots/statement" }
 # risc0-evm-model's for 3.2, the rv32im CPU witness filled as on the GPU in a GPU build, the Intel
 # multipass split re-derived, and the Keccak identity stage's test fixtures re-recorded (hemilabs/risc0
 # PR #49).
+# Then to 72292ef6e (hemilabs/risc0 `zkminer/release-3.2-metal-check`, d0afbd836 + 2): the Metal
+# re-check of the 3.2 rv32im evalfast tables (eval_check.rs's tripwire 642/484 -> 646/488, bit-exact
+# with the CPU at po2 20 on an M5 Max; without it no macOS Metal build compiles) and risc0-zkp's
+# `TAG_POW` import gated to x86_64 (the fork's -Dwarnings builds on aarch64). Nothing else changes.
 # Build at -j 4 or more: from #21, three -sys build scripts can deadlock on cargo's jobserver at -j 1..3.
 # A rev and not a branch for the reason given on `sppark` below: a branch pin follows a moved head on
 # the next `cargo update` without anyone choosing to.
@@ -270,23 +274,23 @@ hemiprove-proxy-slots = { path = "reference/proxy-slots/statement" }
 # `make -f Makefile.mac RISC0_SRC=local ...` (or `cargo --config .cargo/risc0-local.toml ...`) patches
 # these crates to ../deps/risc0-3.2 instead. RELEASE-DEPS.md explains both modes and the lockfile.
 [patch.crates-io]
-risc0-zkvm = { git = "https://github.com/hemilabs/risc0", rev = "d0afbd836bc1adf16f30c6ae0a57589a9f3c3eff" }
-risc0-build = { git = "https://github.com/hemilabs/risc0", rev = "d0afbd836bc1adf16f30c6ae0a57589a9f3c3eff" }
-risc0-zkp = { git = "https://github.com/hemilabs/risc0", rev = "d0afbd836bc1adf16f30c6ae0a57589a9f3c3eff" }
-risc0-sys = { git = "https://github.com/hemilabs/risc0", rev = "d0afbd836bc1adf16f30c6ae0a57589a9f3c3eff" }
-risc0-core = { git = "https://github.com/hemilabs/risc0", rev = "d0afbd836bc1adf16f30c6ae0a57589a9f3c3eff" }
-risc0-binfmt = { git = "https://github.com/hemilabs/risc0", rev = "d0afbd836bc1adf16f30c6ae0a57589a9f3c3eff" }
-risc0-build-kernel = { git = "https://github.com/hemilabs/risc0", rev = "d0afbd836bc1adf16f30c6ae0a57589a9f3c3eff" }
-risc0-groth16 = { git = "https://github.com/hemilabs/risc0", rev = "d0afbd836bc1adf16f30c6ae0a57589a9f3c3eff" }
-risc0-groth16-sys = { git = "https://github.com/hemilabs/risc0", rev = "d0afbd836bc1adf16f30c6ae0a57589a9f3c3eff" }
-risc0-circuit-rv32im = { git = "https://github.com/hemilabs/risc0", rev = "d0afbd836bc1adf16f30c6ae0a57589a9f3c3eff" }
-risc0-circuit-rv32im-sys = { git = "https://github.com/hemilabs/risc0", rev = "d0afbd836bc1adf16f30c6ae0a57589a9f3c3eff" }
-risc0-circuit-recursion = { git = "https://github.com/hemilabs/risc0", rev = "d0afbd836bc1adf16f30c6ae0a57589a9f3c3eff" }
-risc0-circuit-recursion-sys = { git = "https://github.com/hemilabs/risc0", rev = "d0afbd836bc1adf16f30c6ae0a57589a9f3c3eff" }
-risc0-circuit-keccak = { git = "https://github.com/hemilabs/risc0", rev = "d0afbd836bc1adf16f30c6ae0a57589a9f3c3eff" }
-risc0-circuit-keccak-sys = { git = "https://github.com/hemilabs/risc0", rev = "d0afbd836bc1adf16f30c6ae0a57589a9f3c3eff" }
-risc0-zkos-v1compat = { git = "https://github.com/hemilabs/risc0", rev = "d0afbd836bc1adf16f30c6ae0a57589a9f3c3eff" }
-risc0-zkvm-platform = { git = "https://github.com/hemilabs/risc0", rev = "d0afbd836bc1adf16f30c6ae0a57589a9f3c3eff" }
+risc0-zkvm = { git = "https://github.com/hemilabs/risc0", rev = "72292ef6e259749e58ea29163ff00c55b6a54744" }
+risc0-build = { git = "https://github.com/hemilabs/risc0", rev = "72292ef6e259749e58ea29163ff00c55b6a54744" }
+risc0-zkp = { git = "https://github.com/hemilabs/risc0", rev = "72292ef6e259749e58ea29163ff00c55b6a54744" }
+risc0-sys = { git = "https://github.com/hemilabs/risc0", rev = "72292ef6e259749e58ea29163ff00c55b6a54744" }
+risc0-core = { git = "https://github.com/hemilabs/risc0", rev = "72292ef6e259749e58ea29163ff00c55b6a54744" }
+risc0-binfmt = { git = "https://github.com/hemilabs/risc0", rev = "72292ef6e259749e58ea29163ff00c55b6a54744" }
+risc0-build-kernel = { git = "https://github.com/hemilabs/risc0", rev = "72292ef6e259749e58ea29163ff00c55b6a54744" }
+risc0-groth16 = { git = "https://github.com/hemilabs/risc0", rev = "72292ef6e259749e58ea29163ff00c55b6a54744" }
+risc0-groth16-sys = { git = "https://github.com/hemilabs/risc0", rev = "72292ef6e259749e58ea29163ff00c55b6a54744" }
+risc0-circuit-rv32im = { git = "https://github.com/hemilabs/risc0", rev = "72292ef6e259749e58ea29163ff00c55b6a54744" }
+risc0-circuit-rv32im-sys = { git = "https://github.com/hemilabs/risc0", rev = "72292ef6e259749e58ea29163ff00c55b6a54744" }
+risc0-circuit-recursion = { git = "https://github.com/hemilabs/risc0", rev = "72292ef6e259749e58ea29163ff00c55b6a54744" }
+risc0-circuit-recursion-sys = { git = "https://github.com/hemilabs/risc0", rev = "72292ef6e259749e58ea29163ff00c55b6a54744" }
+risc0-circuit-keccak = { git = "https://github.com/hemilabs/risc0", rev = "72292ef6e259749e58ea29163ff00c55b6a54744" }
+risc0-circuit-keccak-sys = { git = "https://github.com/hemilabs/risc0", rev = "72292ef6e259749e58ea29163ff00c55b6a54744" }
+risc0-zkos-v1compat = { git = "https://github.com/hemilabs/risc0", rev = "72292ef6e259749e58ea29163ff00c55b6a54744" }
+risc0-zkvm-platform = { git = "https://github.com/hemilabs/risc0", rev = "72292ef6e259749e58ea29163ff00c55b6a54744" }
 # Pinned by immutable REV, not a branch: a branch head can silently move the build
 # off a validated commit (which is why the risc0/sp1 patches below carry a
 # do-not-cargo-update warning). 5f68eb3 = hemilabs/risc0-sppark `zkminer/windows-amd`
