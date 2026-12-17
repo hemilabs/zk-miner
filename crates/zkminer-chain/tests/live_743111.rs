@@ -60,8 +60,9 @@ async fn the_live_deployment_verifies() {
         report.iter().any(|l| l.contains("2026-11-16")),
         "{report:?}"
     );
-    // risc0 3.2 (GHSA-2hwm-f3w3-mqh4): this build's selector verifies once risczero.groth16.v1
-    // routes to the pinned v3.2 verifier (the Registry owner's swap); 3.1's is refused.
+    // risc0 3.2 (GHSA-2hwm-f3w3-mqh4): this build's selector verifies, since risczero.groth16.v1
+    // routes to the pinned v3.2 verifier (the Registry owner's switch of 2026-12-17); 3.1's is
+    // refused.
     let r0 = c
         .verify_proof_system(ProofSystem::Risc0Groth16, pins::RISC0_V3_2_SELECTOR)
         .await;
