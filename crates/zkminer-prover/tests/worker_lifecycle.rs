@@ -1350,7 +1350,7 @@ fn respawn_early_on() -> bool {
 /// po2, is recorded per job, and never respawns the worker: a worker at the idle figure proves a job
 /// the active tier admits exactly as one at the active figure would (`metal_sizing::same_for_job`),
 /// so a respawn would only cost a cold worker. A count recycle while the owner is active keeps the
-/// idle figure (a worker moved to 4 GiB would refuse the next po2 19 job).
+/// idle figure (a worker moved to the 4.5 GiB active tier would refuse the next po2 19 job).
 #[test]
 fn a_metal_job_proves_at_the_owner_tier_its_po2_fits() {
     use zkminer_prover::metal_sizing::OwnerForce;
@@ -1412,11 +1412,15 @@ fn queued_idle_po2_jobs_after_the_owner_returns_respawn_the_worker_at_most_once(
         pid0,
         "no respawn for idle-po2 jobs"
     );
-    // The first job measured at the active po2: one respawn, before it, at 4 GiB.
+    // The first job measured at the active po2: one respawn, before it, at the active tier
+    // (4.5 GiB, the Groth16 floor since risc0 3.2).
     assert_eq!(prove_at(&pool, Some(18)), 1018);
     let pid1 = pool.test_pid("mock:metal");
     assert_ne!(pid1, pid0);
-    assert_eq!(pool.test_spawn_vram("mock:metal"), Some(4 * GIB));
+    assert_eq!(
+        pool.test_spawn_vram("mock:metal"),
+        Some(zkminer_prover::metal_sizing::GROTH16_MIN_LIMIT)
+    );
     for _ in 0..2 {
         assert_eq!(prove_at(&pool, Some(18)), 1018);
     }
@@ -1486,7 +1490,10 @@ fn a_metal_benchmark_runs_at_the_idle_tier() {
     pool.test_force_owner(Some(OwnerForce::Active));
     // Owner active, a job at 18: active tier (respawned before the proof).
     assert_eq!(prove_at(&pool, Some(18)), 1018);
-    assert_eq!(pool.test_spawn_vram("mock:metal"), Some(4 * GIB));
+    assert_eq!(
+        pool.test_spawn_vram("mock:metal"),
+        Some(zkminer_prover::metal_sizing::GROTH16_MIN_LIMIT)
+    );
     let pid = pool.test_pid("mock:metal");
     pool.benchmark("mock").expect("benchmark");
     assert_eq!(pool.test_spawn_vram("mock:metal"), Some(8 * GIB));

@@ -60,7 +60,7 @@ pub enum Po2Table {
     /// same footprint rule with that risc0's footprints. Needs a risc0 with W7-A1, W7-R2 and W7-G1
     /// (without W7-R2 these sizes are refused in the accum commit under an enforced budget; the
     /// footprints assume W7-G1's graph release, [`spawn_without_malloc_large_cache`]), so it is
-    /// opt-in until those are merged. Per Mac: 16 GB 19 (8 GiB) / 19 (4 GiB active), 18 GB 20 / 19.
+    /// opt-in until those are merged. Per Mac: 16 GB 19 (8 GiB) / 19 (4.5 GiB active), 18 GB 20 / 19.
     R2,
 }
 
@@ -110,6 +110,15 @@ pub const PO2_20_MIN_LIMIT: u64 = 10 * GIB;
 pub const R2_PO2_20_MIN_LIMIT: u64 = 8 * GIB;
 /// See [`R2_PO2_20_MIN_LIMIT`].
 pub const R2_PO2_19_MIN_LIMIT: u64 = 4 * GIB;
+
+/// The smallest working-set limit any proof may start under ([`min_limit_for_po2`]): the Groth16
+/// wrap's floor. risc0 3.2's v0.3.0 key made the Metal prover's smallest plan (split_h + tw_lent)
+/// 4,403,950,736 B (4199.9 MiB; whole 4416.2, split_h 4327.9), more than the 4 GiB this floor was
+/// under risc0 3.1 (3885 MiB). Under 4 GiB a proof's STARK ran and its wrap was then refused;
+/// 4.5 GiB (4608 MiB) holds the whole layout beside the worker's pipelines (~62 MiB), and the
+/// worker's tight-budget test wraps every job there (2026-12-16, M5 Max). It is the owner-active
+/// tier of a 16 or 18 GB Mac and the least a [`MAX_WORKING_SET_ENV`] budget proves under.
+pub const GROTH16_MIN_LIMIT: u64 = 4608 << 20;
 
 // ---- W7-M11: the footprint model ----
 
@@ -330,16 +339,18 @@ pub fn stark_peak_bytes(po2: u8) -> u64 {
 }
 
 /// The smallest working-set limit a proof at segment `po2` is allowed to start under (the hard
-/// ceiling, [`max_po2_for_limit_in`]).
+/// ceiling, [`max_po2_for_limit_in`]), never below [`GROTH16_MIN_LIMIT`]: a limit the wrap does not
+/// fit is refused before the STARK instead of failing after it.
 ///
 /// [`Po2Table::M8`]: the bottom of the table row that proves it (4 GiB for 18 and below, where the
-/// Groth16 wrap's 3926 MiB is the largest phase; 6 GiB for 19; [`PO2_20_MIN_LIMIT`] for 20), and above
-/// 20, where nothing was measured under a budget, [`stark_peak_bytes`] as before.
+/// Groth16 wrap is the largest phase, so [`GROTH16_MIN_LIMIT`] since risc0 3.2; 6 GiB for 19;
+/// [`PO2_20_MIN_LIMIT`] for 20), and above 20, where nothing was measured under a budget,
+/// [`stark_peak_bytes`] as before.
 /// [`Po2Table::M1`]: [`stark_peak_bytes`].
 /// [`Po2Table::W7`]: M8's. [`Po2Table::R2`]: 4 GiB up to 19 ([`R2_PO2_19_MIN_LIMIT`]),
 /// [`R2_PO2_20_MIN_LIMIT`] for 20, then [`stark_peak_bytes`].
 pub fn min_limit_for_po2(po2: u8, table: Po2Table) -> u64 {
-    match (table, po2) {
+    let row = match (table, po2) {
         (Po2Table::M1, p) => stark_peak_bytes(p),
         (Po2Table::M8 | Po2Table::W7, 0..=18) => 4 * GIB,
         (Po2Table::M8 | Po2Table::W7, 19) => 6 * GIB,
@@ -347,12 +358,13 @@ pub fn min_limit_for_po2(po2: u8, table: Po2Table) -> u64 {
         (Po2Table::R2, 0..=19) => R2_PO2_19_MIN_LIMIT,
         (Po2Table::R2, 20) => R2_PO2_20_MIN_LIMIT,
         (_, p) => stark_peak_bytes(p),
-    }
+    };
+    row.max(GROTH16_MIN_LIMIT)
 }
 
 /// The largest segment po2 allowed to start under `limit`, or `None` when none is: the worker's hard
 /// ceiling (`zkminer-prove-risc0` `metal_host::po2_refusal`), never below [`job_po2_for_limit_in`] for
-/// a limit of at least 4 GiB.
+/// a limit of at least [`GROTH16_MIN_LIMIT`].
 pub fn max_po2_for_limit_in(limit: u64, table: Po2Table) -> Option<u8> {
     (13..=24u8)
         .rev()
@@ -573,14 +585,15 @@ impl OwnerTier {
 /// The working-set limit of the owner-active tier, from the idle tier's limit.
 ///
 /// The owner's apps get as much again as macOS keeps ([`HOST_RESERVE_BYTES`]), but never less than
-/// the table's smallest row (the bottom of the lowest default row: 4 GiB, where the Groth16 wrap's
-/// 3.9 GiB is the largest phase) and never more than the idle limit. No new RAM fraction: it is the
-/// idle plan, the existing reserve and the table. Per Mac (idle limit -> active limit, M8 po2):
+/// the table's smallest row (the bottom of the lowest default row: [`GROTH16_MIN_LIMIT`], where the
+/// Groth16 wrap is the largest phase; 4 GiB before risc0 3.2) and never more than the idle limit.
+/// No new RAM fraction: it is the idle plan, the existing reserve and the table. Per Mac (idle
+/// limit -> active limit, M8 po2):
 ///
 /// | Mac | idle | active | PLAN 9.1 (active / idle) |
 /// |---|---|---|---|
-/// | 16 GB | 8 GiB, po2 19 | 4 GiB, po2 18 | ~4 GB / ~7-8 GB |
-/// | 18 GB | 10 GiB, po2 19 | 4 GiB, po2 18 | - |
+/// | 16 GB | 8 GiB, po2 19 | 4.5 GiB, po2 18 | ~4 GB / ~7-8 GB |
+/// | 18 GB | 10 GiB, po2 19 | 4.5 GiB, po2 18 | - |
 /// | 24 GB | 16 GiB, po2 20 | 8 GiB, po2 19 | 6-12 GB / 12-28 GB |
 /// | 36 GB | 28 GiB, po2 20 | 20 GiB, po2 20 | 16-64 GB / 40-180+ GB (high end) |
 pub fn active_limit_in(idle_limit: u64, table: Po2Table) -> u64 {
@@ -792,9 +805,10 @@ mod tests {
         assert_eq!(enforced_budget(10 * GIB, 12 * GIB, false), Some(10 * GIB));
         // 24 GB: 16 GiB recommended, plan 16 GiB: nothing to enforce.
         assert_eq!(enforced_budget(16 * GIB, 16 * GIB, false), None);
-        // The owner-active tier on this Mac (20 GiB) and on a simulated 16 GB one (4 GiB).
+        // The owner-active tier on this Mac (20 GiB) and on a simulated 16 GB one (4.5 GiB).
         assert_eq!(enforced_budget(20 * GIB, rec36, false), Some(20 * GIB));
-        assert_eq!(enforced_budget(4 * GIB, rec36, false), Some(4 * GIB));
+        let floor = GROTH16_MIN_LIMIT;
+        assert_eq!(enforced_budget(floor, rec36, false), Some(floor));
         // An explicit budget the plan equals (the operator's or gpu-run's): left alone.
         assert_eq!(enforced_budget(8 * GIB, 8 * GIB, false), None);
         // The knob.
@@ -813,23 +827,34 @@ mod tests {
                 OwnerTier::Idle => idle(ram),
                 OwnerTier::Active => active_limit_in(idle(ram), Po2Table::M8),
             };
-            (limit / GIB, job_po2_for_limit_in(limit, Po2Table::M8))
+            (limit >> 20, job_po2_for_limit_in(limit, Po2Table::M8))
         };
         use OwnerTier::*;
-        assert_eq!((tier(16, Idle), tier(16, Active)), ((8, 19), (4, 18)));
-        assert_eq!((tier(18, Idle), tier(18, Active)), ((10, 19), (4, 18)));
-        assert_eq!((tier(24, Idle), tier(24, Active)), ((16, 20), (8, 19)));
-        assert_eq!((tier(36, Idle), tier(36, Active)), ((28, 20), (20, 20)));
-        // The floor is the table's smallest row in either table, and the active tier is never
-        // above the idle one (a 4 GiB budget run stays at 4 GiB).
+        assert_eq!((tier(16, Idle), tier(16, Active)), ((8192, 19), (4608, 18)));
+        assert_eq!(
+            (tier(18, Idle), tier(18, Active)),
+            ((10240, 19), (4608, 18))
+        );
+        assert_eq!(
+            (tier(24, Idle), tier(24, Active)),
+            ((16384, 20), (8192, 19))
+        );
+        assert_eq!(
+            (tier(36, Idle), tier(36, Active)),
+            ((28672, 20), (20480, 20))
+        );
+        // The floor is the table's smallest row in either table, the Groth16 wrap's
+        // (risc0 3.2: 4.5 GiB), and the active tier is never above the idle one (a 4 GiB budget
+        // run stays at 4 GiB, which no proof starts under).
+        const FLOOR: u64 = GROTH16_MIN_LIMIT;
         assert_eq!(active_limit_in(4 * GIB, Po2Table::M8), 4 * GIB);
-        assert_eq!(active_limit_in(4 * GIB, Po2Table::M1), 4 * GIB);
+        assert_eq!(active_limit_in(FLOOR, Po2Table::M1), FLOOR);
         assert_eq!(active_limit_in(3 * GIB, Po2Table::M8), 3 * GIB);
-        assert_eq!(active_limit_in(10 * GIB, Po2Table::M1), 4 * GIB);
-        for mib in (4096..=256 * 1024u64).step_by(256) {
+        assert_eq!(active_limit_in(10 * GIB, Po2Table::M1), FLOOR);
+        for mib in (FLOOR >> 20..=256 * 1024u64).step_by(256) {
             let l = mib << 20;
             let a = active_limit_in(l, Po2Table::M8);
-            assert!(a <= l && a >= 4 * GIB, "{mib} MiB -> {a}");
+            assert!(a <= l && a >= FLOOR, "{mib} MiB -> {a}");
             // The active tier's default po2 is always one the hard ceiling admits.
             let ceiling = max_po2_for_limit_in(a, Po2Table::M8).unwrap();
             assert!(job_po2_for_limit_in(a, Po2Table::M8) <= ceiling);
@@ -1022,7 +1047,7 @@ mod tests {
         assert_eq!(po2(36, None), 20);
         assert_eq!(po2(128, None), 20, "never above the protocol default");
         // The fork's artificial budget wins when smaller (the 4 / 8 GB budget runs).
-        assert_eq!(po2(36, Some(4 * GIB)), 18);
+        assert_eq!(po2(36, Some(GROTH16_MIN_LIMIT)), 18);
         assert_eq!(po2(36, Some(8 * GIB)), 19);
         assert_eq!(
             po2(16, Some(64 * GIB)),
@@ -1038,7 +1063,11 @@ mod tests {
         let ceil = |gib: u64| max_po2_for_limit_in(gib * GIB, Po2Table::M1);
         assert_eq!(
             (ceil(3), ceil(4), ceil(8), ceil(16), ceil(28), ceil(180)),
-            (None, Some(17), Some(19), Some(20), Some(21), Some(23))
+            (None, None, Some(19), Some(20), Some(21), Some(23))
+        );
+        assert_eq!(
+            max_po2_for_limit_in(GROTH16_MIN_LIMIT, Po2Table::M1),
+            Some(17)
         );
     }
 
@@ -1046,7 +1075,7 @@ mod tests {
     fn the_ceiling_admits_the_default_and_stays_put_above_20() {
         for table in [Po2Table::M1, Po2Table::M8] {
             let mut last = 0;
-            for mib in (4096..=256 * 1024u64).step_by(128) {
+            for mib in (GROTH16_MIN_LIMIT >> 20..=256 * 1024u64).step_by(128) {
                 let limit = mib << 20;
                 let po2 = job_po2_for_limit_in(limit, table);
                 assert!(po2 >= last, "{table:?} {mib} MiB");
@@ -1059,7 +1088,16 @@ mod tests {
         let m8 = |gib: u64| max_po2_for_limit_in(gib * GIB, Po2Table::M8);
         assert_eq!(
             (m8(4), m8(6), m8(8), m8(10)),
-            (Some(18), Some(19), Some(19), Some(20))
+            (None, Some(19), Some(19), Some(20))
+        );
+        // risc0 3.2: the Groth16 wrap's floor, not 4 GiB, is the smallest limit a proof starts under.
+        assert_eq!(
+            max_po2_for_limit_in(GROTH16_MIN_LIMIT, Po2Table::M8),
+            Some(18)
+        );
+        assert_eq!(
+            max_po2_for_limit_in(GROTH16_MIN_LIMIT - 1, Po2Table::M8),
+            None
         );
         // Above 20 nothing was measured under a budget: the M1 ceiling, which refused po2 22 on
         // the 36 GB dev machine after it thrashed swap (M1 note).
@@ -1109,7 +1147,8 @@ mod tests {
         // 16 GB Mac, 8 GiB figure: 19 in both (R2's po2 20 needs 12 + 4.5 GiB).
         assert_eq!(w7(16, 8), 19);
         assert_eq!(r2(16, 8), 19);
-        // R2's 4 GiB row (a 16 or 18 GB Mac's owner-active tier): 19 (7 + 4.5 GiB).
+        // R2's smallest row (a 16 or 18 GB Mac's owner-active tier, 4.5 GiB since risc0 3.2; the
+        // default po2 is the same from 4 GiB): 19 (7 + 4.5 GiB of RAM).
         assert_eq!(r2(16, 4), 19);
         assert_eq!(r2(18, 4), 19);
         assert_eq!(w7(16, 4), 18);
@@ -1133,7 +1172,7 @@ mod tests {
         for t in [W7, R2] {
             for ram_gib in [12u64, 16, 18, 24, 36, 64] {
                 let mut last = 0;
-                for mib in (4096..=64 * 1024u64).step_by(256) {
+                for mib in (GROTH16_MIN_LIMIT >> 20..=64 * 1024u64).step_by(256) {
                     let limit = mib << 20;
                     let p = job_po2_in(limit, t, ram(ram_gib));
                     assert!(p >= job_po2_in(limit, M8, None), "{t:?} {ram_gib} {mib}");
@@ -1167,10 +1206,12 @@ mod tests {
         let r2 = |gib: u64| max_po2_for_limit_in(gib * GIB, R2);
         assert_eq!(
             (r2(3), r2(4), r2(6), r2(8)),
-            (None, Some(19), Some(19), Some(20))
+            (None, None, Some(19), Some(20))
         );
+        assert_eq!(max_po2_for_limit_in(GROTH16_MIN_LIMIT, R2), Some(19));
         let w7 = |gib: u64| max_po2_for_limit_in(gib * GIB, W7);
-        assert_eq!((w7(4), w7(8), w7(10)), (Some(18), Some(19), Some(20)));
+        assert_eq!((w7(4), w7(8), w7(10)), (None, Some(19), Some(20)));
+        assert_eq!(max_po2_for_limit_in(GROTH16_MIN_LIMIT, W7), Some(18));
         // Above 20 every table keeps M1's ceiling.
         for gib in [16, 28, 64, 180] {
             for t in [W7, R2] {
@@ -1180,9 +1221,9 @@ mod tests {
                 );
             }
         }
-        // The active tier's floor stays the smallest row's budget, 4 GiB.
-        assert_eq!(active_limit_in(10 * GIB, R2), 4 * GIB);
-        assert_eq!(active_limit_in(10 * GIB, W7), 4 * GIB);
+        // The active tier's floor stays the smallest row's budget, the Groth16 wrap's 4.5 GiB.
+        assert_eq!(active_limit_in(10 * GIB, R2), GROTH16_MIN_LIMIT);
+        assert_eq!(active_limit_in(10 * GIB, W7), GROTH16_MIN_LIMIT);
         // W7-G1's graph release: only with R2, below 20 GiB, and not over the operator's value.
         assert!(spawn_without_malloc_large_cache(10 * GIB, R2, false));
         assert!(!spawn_without_malloc_large_cache(10 * GIB, R2, true));

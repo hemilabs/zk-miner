@@ -321,7 +321,7 @@ families get archives.
 | Tier | Hardware | What to expect |
 |---|---|---|
 | Not supported | Intel Macs; any Mac with 8 GB (including the A18 Pro MacBook Neo); an x86_64 build or a shell under Rosetta | The worker refuses, with the reason in its log: Capabilities reports no GPU, Prove, Warmup and Benchmark answer with the refusal, and `--benchmark` exits 2. Executing guests (job measurement) still works. |
-| Minimum | M1–M6 base chip with 16 GB (7–10 GPU cores) | po2 19 at the 8 GiB tier the miner gives it (po2 18 under a 4 GiB budget). Simulated on the M5 Max only, see the limitations below. |
+| Minimum | M1–M6 base chip with 16 GB (7–10 GPU cores) | po2 19 at the 8 GiB tier the miner gives it (po2 18 under a 4.5 GiB budget, the smallest that wraps). Simulated on the M5 Max only, see the limitations below. |
 | Primary target | M4/M5 base (10 cores) with 24 GB; M4/M5 Pro with 24–48 GB | po2 19–20 |
 | High end | Max (36–128 GB), Ultra | po2 20 |
 
@@ -339,7 +339,7 @@ phase, segments / recursion / Groth16 wrap; process peak footprint):
 
 | Working-set limit | po2 | STARK, memory-merkle | Wrap | Peak GPU memory, MiB | Footprint | Typical Mac |
 |---|---|---|---|---|---|---|
-| < 6 GiB (4 GiB measured) | 18 | 13.9 s (602K c/s) | 1.72 s | 2404 / 2199 / 3944 | 4.9 GB | 16 GB under a ~4 GB budget |
+| 4.5 to < 6 GiB (4 GiB measured on risc0 3.1) | 18 | 13.9 s (602K c/s) | 1.72 s | 2404 / 2199 / 3944 | 4.9 GB | 16 GB under a ~4.5 GB budget |
 | 6 to < 10 GiB (8 GiB) | 19 | 10.2 s (770K c/s) | 1.74 s | 4738 / 4337 / 5635 | 7.3 GB | 16 / 18 GB |
 | ≥ 10 GiB (28.1 GiB) | 20 | 8.35 s (879K c/s) | 1.58 s | 9437 / 9437 / 5635 | 13.2 GB | 24 GB and up |
 
@@ -449,8 +449,9 @@ job's deadline (it allows the warm-up an hour); `mac-install-worker` does the sa
 The Metal worker wraps STARKs in Groth16 natively on the GPU (no Docker, no x86 emulation). It needs
 RISC Zero's `risc0-groth16` component, which it downloads in its one-time setup like the other
 workers (`~/.risc0/extensions/v0.3.0-risc0-groth16`, or `RISC0_GROTH16_DIR`). A wrap takes
-1.58 s on the M5 Max (1.72-1.74 s under a 4 or 8 GiB budget) and peaks at 5.6 GB of GPU memory
-(3.9 GB under a 4 GiB budget, where the prover takes its smallest layout); the worker keeps the
+1.58 s on the M5 Max (1.72-1.74 s under a 4 or 8 GiB budget on risc0 3.1) and peaks at 5.6 GB of
+GPU memory (risc0 3.2's prover plans 4.2-4.3 GiB under a tight budget, where it takes a smaller
+layout; no layout fits under 4.5 GiB beside the worker's pipelines); the worker keeps the
 ~4.1 GB proving key loaded between proofs only when the working-set limit has room for it beside a
 full STARK and 12 GiB of host state (about 29.5 GiB at po2 20, so not on 36 GB Macs and
 smaller). `RISC0_GROTH16_METAL_PROVER=docker` switches to RISC Zero's Docker prover. The CPU-only
@@ -462,7 +463,7 @@ Read at run time by the worker (they pass through the miner's environment):
 
 | Variable | Effect |
 |---|---|
-| `RISC0_METAL_MAX_WORKING_SET_BYTES` | A GPU memory budget below `recommendedMaxWorkingSetSize`, in bytes or with a `K`/`M`/`G`/`T` suffix (`8G`, `4GiB`). The worker picks its default po2 and its po2 ceiling from it, and every Metal allocation that would exceed it fails early with "Metal working-set budget exceeded" (a Prove then answers ResourceExhausted) instead of pushing the Mac into swap. Use it to leave the owner room on a shared Mac. Under 4 GiB no Groth16 wrap fits. |
+| `RISC0_METAL_MAX_WORKING_SET_BYTES` | A GPU memory budget below `recommendedMaxWorkingSetSize`, in bytes or with a `K`/`M`/`G`/`T` suffix (`8G`, `4GiB`). The worker picks its default po2 and its po2 ceiling from it, and every Metal allocation that would exceed it fails early with "Metal working-set budget exceeded" (a Prove then answers ResourceExhausted) instead of pushing the Mac into swap. Use it to leave the owner room on a shared Mac. Under 4.5 GiB no Groth16 wrap fits (risc0 3.2), so the worker refuses every proof there instead of failing the wrap after the STARK. |
 | `RISC0_METAL_RV32IM_GPU_PHASES=witgen` | Run the rv32im witness generation on the GPU. **Off by default**: the generated GPU witgen kernel is not deterministic on real segments (a proof made with it can fail verification); the default runs that phase's CPU kernel over the GPU buffers and the rest (accum, eval_check, NTTs, hashing) on the GPU. For debugging that issue only. |
 | `RISC0_METAL_RV32IM_CPU_PHASES` | Comma list of `witgen`, `accum`, `eval`: run those rv32im phases' CPU kernels over the GPU buffers (wins over `..._GPU_PHASES`). Diagnostics. |
 | `RISC0_METAL=0`, `RISC0_METAL_SKIP=<units>` | Disable Metal entirely, or for some of `zkp`, `rv32im`, `recursion`, `keccak`, `groth16` (comma list); those fall back to the CPU prover (groth16: Docker). Diagnostics. |
@@ -472,7 +473,7 @@ Read at run time by the worker (they pass through the miner's environment):
 | `RISC0_METAL_REC_KERNELS` | `monolith` (default) or `split`: which recursion eval_check kernels to use. |
 | `RISC0_METAL_ARCHIVE=0`, `RISC0_METAL_ARCHIVE_DIR` | Disable or move the keccak pipeline archive. |
 | `RISC0_METAL_DEBUG=1` (with `MTL_DEBUG_LAYER=1`) | Metal API validation and extra checks; slow, for debugging. |
-| `ZKMINER_METAL_PREWARM_KECCAK` | `auto` (default): build the keccak pipelines at start unless the Groth16 prover would then not fit the limit beside them (it fits from 4 GiB up); `on` / `off` force it. |
+| `ZKMINER_METAL_PREWARM_KECCAK` | `auto` (default): build the keccak pipelines at start unless the Groth16 prover would then not fit the limit beside them (it fits from 4.5 GiB up); `on` / `off` force it. |
 | `ZKMINER_METAL_NO_PO2_CEILING=1` | Let a po2 above what the working-set limit allows run anyway. Diagnostics. |
 | `ZKMINER_CUDA_VRAM_BYTES` | Set by the miner for each Mac worker (`hw.memsize` − 8 GiB); also caps the worker's limit. |
 
@@ -482,9 +483,10 @@ Read at run time by the worker (they pass through the miner's environment):
   (`RISC0_METAL_MAX_WORKING_SET_BYTES`, and `ZKMINER_METAL_HOST_RAM_BYTES` for the footprint model);
   a simulated 16 GB Mac proves memory-merkle at po2 19 with a 7.4 GB process footprint. Fewer GPU
   cores and less memory bandwidth will make it slower than these numbers.
-- Under a 4 GiB budget every job wraps, keccak jobs included (since risc0 B9-4G the Groth16 prover
-  plans 3885 MiB there and leaves ~150 MiB of headroom beside the worker's pipelines). It relies on
-  the worker freeing the key after each proof; two wraps with the key kept do not fit.
+- Under a 4.5 GiB budget, the smallest the worker proves under, every job wraps, keccak jobs
+  included. risc0 3.2's Groth16 key made the prover's smallest layout 4199.9 MiB (3885 MiB on
+  risc0 3.1, when the floor was 4 GiB), so a 16 or 18 GB Mac's owner-active tier is now 4.5 GiB. It
+  relies on the worker freeing the key after each proof; two wraps with the key kept do not fit.
 - **Beta.** The Mac build is a beta. It is unsigned (no Developer ID, not notarized), so Gatekeeper
   blocks a downloaded binary until its quarantine flag is removed. The kit's `install.sh` removes it,
   and building the worker yourself avoids it.
