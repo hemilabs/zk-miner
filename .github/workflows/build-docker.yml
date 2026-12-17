@@ -35,6 +35,13 @@ on:
         type: number
         default: 14
         required: false
+      # release.yml passes false: a release is built from scratch, its layers neither read from nor
+      # written to the shared build cache (see "Log in to the build cache").
+      cache:
+        description: 'Read and write the shared build cache'
+        type: boolean
+        default: true
+        required: false
 
 permissions:
   contents: read
@@ -175,11 +182,17 @@ jobs:
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       # The build cache: every layer of the target's build (mode=max), in
-      # ghcr.io/<owner>/zk-miner-build-cache:<target>, read by every build and
-      # written by those that can (not a pull request from a fork, whose token
-      # cannot write packages). The layers that matter are the toolchains and,
-      # through cargo-chef (the planner stage), each risc0 worker's compiled
-      # dependencies: the GPU kernels, rebuilt only when Cargo.lock changes.
+      # ghcr.io/<owner>/zk-miner-build-cache:<target>. The layers that matter are
+      # the toolchains and, through cargo-chef (the planner stage), each risc0
+      # worker's compiled dependencies: the GPU kernels, rebuilt only when
+      # Cargo.lock changes.
+      #
+      # Written by a push to main only: a pull request, a manual run of another
+      # branch or a fork build check reads it and writes nothing, so a branch's
+      # layers never become main's. Read by every build but a release, which
+      # builds from scratch (input cache: false): any job of this repository that
+      # can write packages (a pull request from a branch of it edits its own
+      # workflow) could write the cache, so a release must not take its layers.
       - name: "Log in to the build cache"
         if: steps.gate.outputs.run == 'true'
         id: cache
@@ -187,15 +200,25 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          MAIN_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          # Null outside a workflow_call (and null == false in an expression): compared as text.
+          USE_CACHE: ${{ format('{0}', inputs.cache) != 'false' }}
           OWNER: ${{ github.repository_owner }}
         run: |
           echo "ref=ghcr.io/${OWNER,,}/zk-miner-build-cache" >> "$GITHUB_OUTPUT"
-          if [ "$FORK" = true ]; then
+          if [ "$USE_CACHE" != true ]; then
+            echo "use=false" >> "$GITHUB_OUTPUT"
             echo "write=false" >> "$GITHUB_OUTPUT"
-            echo "a pull request from a fork: reading the cache only"
-          else
-            echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+            echo "a release build: no build cache, every layer built here"
+            exit 0
+          fi
+          echo "use=true" >> "$GITHUB_OUTPUT"
+          [ "$FORK" = true ] || echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          if [ "$MAIN_PUSH" = true ]; then
             echo "write=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "write=false" >> "$GITHUB_OUTPUT"
+            echo "not a push to main: reading the cache only"
           fi
 
       # Checkpoints first: the stages a target's build is slow to reach (a risc0
@@ -220,6 +243,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CACHE: ${{ steps.cache.outputs.ref }}
+          USE_CACHE: ${{ steps.cache.outputs.use }}
           WRITE: ${{ steps.cache.outputs.write }}
           TARGET: ${{ matrix.target }}
           ALSO: ${{ matrix.cache_from }}
@@ -252,12 +276,18 @@ jobs:
             WRITE=false
             echo "SP1 fork build check (commit: ${SP1_SERVER_REV:-as Cargo.lock pins}, repository: ${SP1_SERVER_GIT:-hemilabs/sp1 on GitHub}): reading the cache only"
           fi
-          from=(--cache-from "type=registry,ref=$CACHE:$TARGET")
-          for also in $ALSO; do from+=(--cache-from "type=registry,ref=$CACHE:$also"); done
-          for stage in $CHECKPOINTS; do
-            from+=(--cache-from "type=registry,ref=$CACHE:$TARGET-$stage")
-            for also in $ALSO; do from+=(--cache-from "type=registry,ref=$CACHE:$also-$stage"); done
-          done
+          from=()
+          if [ "$USE_CACHE" = true ]; then
+            from=(--cache-from "type=registry,ref=$CACHE:$TARGET")
+            for also in $ALSO; do from+=(--cache-from "type=registry,ref=$CACHE:$also"); done
+            for stage in $CHECKPOINTS; do
+              from+=(--cache-from "type=registry,ref=$CACHE:$TARGET-$stage")
+              for also in $ALSO; do from+=(--cache-from "type=registry,ref=$CACHE:$also-$stage"); done
+            done
+          else
+            # Nothing from the cache, and no checkpoints (they exist to save the cache).
+            CHECKPOINTS=
+          fi
           build() { # <stage> [args...]
             local stage=$1
             shift
@@ -268,7 +298,7 @@ jobs:
               ${SP1_SERVER_REV:+--build-arg SP1_SERVER_REV="$SP1_SERVER_REV"} \
               ${SP1_SERVER_GIT:+--build-arg SP1_SERVER_GIT="$SP1_SERVER_GIT"} \
               --secret id=github_token,env=GITHUB_TOKEN \
-              "${from[@]}" "$@" .
+              ${from[@]+"${from[@]}"} "$@" .
           }
           for stage in $CHECKPOINTS; do
             echo "::group::checkpoint $stage"

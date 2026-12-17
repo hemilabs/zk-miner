@@ -191,14 +191,25 @@ jobs:
           rustup toolchain install ${{ env.RUST_VERSION }} --profile minimal
           rustup default ${{ env.RUST_VERSION }}
 
-      # As Dockerfile.build's cuda-base. GITHUB_TOKEN: rzup asks GitHub's API for releases,
-      # which is rate-limited per IP when unauthenticated.
+      # As Dockerfile.build's cuda-base: rzup built --locked from the hemilabs/risc0 rev Cargo.toml
+      # pins, then the guest toolchain the benchmark guests were built and measured with (their image
+      # ids depend on it; scripts/ci/check-docker-pins.sh keeps the version equal everywhere).
+      # GITHUB_TOKEN: rzup asks GitHub's API whether the release exists, which is rate-limited per
+      # IP when unauthenticated.
       - name: Install the RISC Zero toolchain
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RZUP_RUST_VERSION: 1.97.0
         run: |
-          curl -L https://risczero.com/install | bash
-          ~/.risc0/bin/rzup install rust
+          set -euo pipefail
+          rev=$(sed -n 's/^risc0-zkvm = { git = "https:\/\/github.com\/hemilabs\/risc0", rev = "\([0-9a-f]*\)" }.*/\1/p' Cargo.toml)
+          [ -n "$rev" ] || { echo "::error::no hemilabs/risc0 rev in Cargo.toml"; exit 1; }
+          CARGO_TARGET_DIR="$RUNNER_TEMP/rzup-target" cargo install --locked \
+            --git https://github.com/hemilabs/risc0 --rev "$rev" \
+            --no-default-features --features cli,install --root ~/.risc0 rzup
+          ~/.risc0/bin/rzup install rust "$RZUP_RUST_VERSION"
+          ~/.risc0/bin/rzup default rust "$RZUP_RUST_VERSION"
+          ~/.risc0/bin/rzup show
 
       # `check` runs zkminer-prover's build script, which with `risc0` compiles the same guests
       # zkminer-prove-risc0 embeds (package.metadata.risc0) into the methods.rs it writes.

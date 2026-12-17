@@ -1,8 +1,11 @@
 name: Release
 
-# A tag is the only thing that cuts a public release. Everything it ships is
-# built by the SAME reusable workflows that run on every push and PR, so a
-# release cannot contain a binary nobody has built before.
+# A tag is the only thing that cuts a release. Everything it ships is built by
+# the SAME reusable workflows that run on every push and PR, so a release cannot
+# contain a binary nobody has built before. The tag must point at a commit on
+# main (check-version), the Linux builds start from scratch rather than from the
+# shared build cache (build-docker.yml, cache: false), and the release is
+# created as a draft: a maintainer checks it and publishes it on GitHub.
 on:
   push:
     tags:
@@ -41,6 +44,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      # Anyone who can push a tag could otherwise release any commit, a branch's
+      # included, and run it on the self-hosted GPU runner (validate).
+      - name: "A tag must point at a commit on main"
+        if: github.ref_type == 'tag'
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main: merge it first, then tag main"
+            exit 1
+          fi
+          echo "$GITHUB_SHA is on main"
 
       - id: v
         name: "Tag must match [workspace.package].version"
@@ -66,12 +83,17 @@ jobs:
   linux:
     needs: check-version
     uses: ./.github/workflows/build-docker.yml
-    # The builds keep their layer cache in this repository's container registry.
+    # build-docker.yml's job asks for packages: write (its builds on main write the
+    # layer cache); a release's neither reads nor writes it (cache: false), as any
+    # job of this repository that can write packages could have written it. Its
+    # builds therefore take longer than a push's: the GPU targets need the large
+    # runner (ZKMINER_LARGE_RUNNER) to finish in time.
     permissions:
       contents: read
       packages: write
     with:
       retention_days: 30
+      cache: false
 
   # ---------------------------------------------------------------------------
   # macOS (Apple Silicon, Metal): the beta kit zkminer-<version>-macos-arm64.tar.gz,
@@ -219,7 +241,9 @@ jobs:
           name: release-${{ needs.check-version.outputs.version }}
           path: release
 
-      - name: "Publish GitHub Release"
+      # A draft: visible to maintainers only until one checks it (the assets, the
+      # notes, the GPU validation run) and publishes it on GitHub.
+      - name: "Create the GitHub Release (draft)"
         if: ${{ github.ref_type == 'tag' && !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -300,10 +324,12 @@ jobs:
           SP1
           fi
           gh release create "${GITHUB_REF_NAME}" \
+            --draft \
             --title "zkminer ${GITHUB_REF_NAME}" \
             --notes-file notes.md \
             --verify-tag \
             release/*
+          echo "::notice title=Draft release::zkminer ${GITHUB_REF_NAME} created as a draft: check it and publish it on GitHub"
 
       - name: "Dry run — nothing published"
         if: ${{ !(github.ref_type == 'tag' && !inputs.dry_run) }}

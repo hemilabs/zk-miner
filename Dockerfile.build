@@ -25,6 +25,20 @@ ARG SP1_SERVER_GIT=
 ARG SP1_SERVER_REV=
 ARG UBUNTU_VERSION=22.04
 ARG FOUNDRY_VERSION=v1.3.5
+# Every tool a stage downloads is pinned and checked, never piped from a URL whose content can change:
+# rustup-init by its SHA-256 (the hash static.rust-lang.org publishes beside it); anvil from foundry's
+# release tarball by its SHA-256 (the digest GitHub records for the asset); sp1up from Succinct's
+# repository at a commit, by its SHA-256 (as build-windows.yml and build-macos.yml); rzup built --locked
+# from the hemilabs/risc0 rev Cargo.toml pins (scripts/ci/check-docker-pins.sh keeps the two equal),
+# then the RISC Zero guest Rust toolchain at the version the benchmark guests were built and measured
+# with, as the macOS kit (scripts/ci/macos-toolchains.sh).
+ARG RUSTUP_VERSION=1.29.3
+ARG RUSTUP_INIT_SHA256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+ARG FOUNDRY_SHA256=9746c51f76c57ee2b099aa67d8b6fb8a93c82175671b654b1b8fd8ddba8e3b42
+ARG SP1UP_SCRIPT_REV=749b0c63f226063c471a6238a94101f930c14a13
+ARG SP1UP_SCRIPT_SHA256=55d4f6ef8e79e04a7ccd064f75c6a6b44a1694b21cd41aa8e7d0d53eb880a71d
+ARG RISC0_REV=72292ef6e259749e58ea29163ff00c55b6a54744
+ARG RZUP_RUST_VERSION=1.97.0
 # nvcc compiles each kernel file for this many GPU targets at once (see build-cuda). CI raises it on a
 # runner with the memory for it.
 ARG NVCC_THREADS=2
@@ -58,6 +72,8 @@ ARG RISC0_INTEL_SYCL_TARGETS=intel_gpu_bmg_g21,intel_gpu_bmg_g31,intel_gpu_acm_g
 # ubuntu:22.04 — pinned 2026-03-05
 FROM ubuntu:${UBUNTU_VERSION}@sha256:3ba65aa20f86a0fad9df2b2c259c613df006b2e6d0bfcc8a146afb8c525a9751 AS rust-base
 ARG RUST_VERSION
+ARG RUSTUP_VERSION
+ARG RUSTUP_INIT_SHA256
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential git curl ca-certificates cmake pkg-config libssl-dev \
@@ -68,8 +84,12 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH="/usr/local/cargo/bin:${PATH}"
 
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --default-toolchain ${RUST_VERSION} --profile minimal \
+RUN curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/rustup-init \
+        https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init \
+    && echo "${RUSTUP_INIT_SHA256}  /tmp/rustup-init" | sha256sum -c - \
+    && chmod +x /tmp/rustup-init \
+    && /tmp/rustup-init -y --default-toolchain ${RUST_VERSION} --profile minimal \
+    && rm /tmp/rustup-init \
     && rustup show
 
 ENV RUSTFLAGS="-C target-cpu=x86-64-v3 -C target-feature=+adx"
@@ -113,10 +133,20 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
 # zkminer, built in build-cli). The risc0 worker builds its guests with rzup's toolchain.
 FROM rust-base AS build-witness
 ENV PATH="${PATH}:/root/.risc0/bin"
-# rzup: see cuda-base (GITHUB_TOKEN).
-RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN \
-    { [ -n "$GITHUB_TOKEN" ] || unset GITHUB_TOKEN; } && \
-    curl -fsSL https://risczero.com/install | bash && rzup install -f
+# rzup and the guest toolchain: see cuda-base.
+ARG RISC0_REV
+ARG RZUP_RUST_VERSION
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=secret,id=github_token,env=GITHUB_TOKEN \
+    { [ -n "$GITHUB_TOKEN" ] || unset GITHUB_TOKEN; } \
+    && CARGO_TARGET_DIR=/tmp/rzup-target cargo install --locked \
+        --git https://github.com/hemilabs/risc0 --rev ${RISC0_REV} \
+        --no-default-features --features cli,install --root /root/.risc0 rzup \
+    && rm -rf /tmp/rzup-target \
+    && /root/.risc0/bin/rzup install rust ${RZUP_RUST_VERSION} \
+    && /root/.risc0/bin/rzup default rust ${RZUP_RUST_VERSION} \
+    && /root/.risc0/bin/rzup show
 
 COPY . .
 
@@ -147,8 +177,13 @@ ARG FOUNDRY_VERSION
 # anvil, for the local-chain fixture
 ENV FOUNDRY_DIR=/usr/local/foundry \
     PATH="/usr/local/foundry/bin:${PATH}"
-RUN curl -L https://foundry.paradigm.xyz | bash \
-    && foundryup --install ${FOUNDRY_VERSION} \
+ARG FOUNDRY_SHA256
+RUN mkdir -p /usr/local/foundry/bin \
+    && curl -fsSL -o /tmp/foundry.tar.gz \
+        "https://github.com/foundry-rs/foundry/releases/download/${FOUNDRY_VERSION}/foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz" \
+    && echo "${FOUNDRY_SHA256}  /tmp/foundry.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/foundry.tar.gz -C /usr/local/foundry/bin \
+    && rm /tmp/foundry.tar.gz \
     && anvil --version
 
 COPY . .
@@ -209,6 +244,8 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
 # nvidia/cuda:12.8.0-devel-ubuntu22.04 — pinned 2026-03-05
 FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu22.04@sha256:54f18e2a8e1b3d03f77b9a6dc905533da46ac93a5513f10e8ba8e560db9fa5ab AS cuda-rust-base
 ARG RUST_VERSION
+ARG RUSTUP_VERSION
+ARG RUSTUP_INIT_SHA256
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential git curl ca-certificates cmake pkg-config \
@@ -219,8 +256,12 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH="/usr/local/cargo/bin:${PATH}"
 
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --default-toolchain ${RUST_VERSION} --profile minimal \
+RUN curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/rustup-init \
+        https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init \
+    && echo "${RUSTUP_INIT_SHA256}  /tmp/rustup-init" | sha256sum -c - \
+    && chmod +x /tmp/rustup-init \
+    && /tmp/rustup-init -y --default-toolchain ${RUST_VERSION} --profile minimal \
+    && rm /tmp/rustup-init \
     && rustup show
 
 ENV RUSTFLAGS="-C target-cpu=x86-64-v3 -C target-feature=+adx"
@@ -238,6 +279,8 @@ WORKDIR /build
 # nvidia/cuda:12.9.2-devel-ubuntu22.04 — pinned 2026-10-11
 FROM nvidia/cuda:${SP1_SERVER_CUDA_VERSION}-devel-ubuntu22.04@sha256:e0203e3a0d3d02b05f4210867b973b7f48997c71bc99b994f2bd350ee60f77a1 AS sp1-server-cuda-rust-base
 ARG RUST_VERSION
+ARG RUSTUP_VERSION
+ARG RUSTUP_INIT_SHA256
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential git curl ca-certificates cmake pkg-config \
@@ -248,8 +291,12 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH="/usr/local/cargo/bin:${PATH}"
 
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --default-toolchain ${RUST_VERSION} --profile minimal \
+RUN curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/rustup-init \
+        https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init \
+    && echo "${RUSTUP_INIT_SHA256}  /tmp/rustup-init" | sha256sum -c - \
+    && chmod +x /tmp/rustup-init \
+    && /tmp/rustup-init -y --default-toolchain ${RUST_VERSION} --profile minimal \
+    && rm /tmp/rustup-init \
     && rustup show
 
 ENV RUSTFLAGS="-C target-cpu=x86-64-v3 -C target-feature=+adx"
@@ -263,21 +310,26 @@ WORKDIR /build
 # on GitHub's API, which `rzup install` calls.
 FROM cuda-rust-base AS cuda-base
 
-RUN apt update
-RUN apt install -y curl 
-RUN curl -L https://risczero.com/install | bash
-RUN cat "/root/.bashrc"
 ENV PATH="$PATH:/root/.risc0/bin"
-RUN echo blah
-RUN rzup --help
-RUN rzup install --help
-# rzup asks GitHub's API for the latest release. Unauthenticated, that is limited per IP, which CI
-# runners share, and it failed builds. CI passes its token as the `github_token` secret, which rzup
-# reads as GITHUB_TOKEN, and which never goes into a layer or the cache. Without the secret (a local
-# build) BuildKit still sets GITHUB_TOKEN, to an empty string, which rzup sends and GitHub refuses
-# (401), so an empty one is unset first and rzup runs unauthenticated, as before.
-RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN \
-    { [ -n "$GITHUB_TOKEN" ] || unset GITHUB_TOKEN; } && rzup install -f
+# rzup, built from the pinned hemilabs/risc0 rev, then the pinned guest toolchain. rzup asks GitHub's
+# API whether the toolchain's release exists. Unauthenticated, that is limited per IP, which CI runners
+# share, and it failed builds. CI passes its token as the `github_token` secret, which rzup reads as
+# GITHUB_TOKEN, and which never goes into a layer or the cache. Without the secret (a local build)
+# BuildKit still sets GITHUB_TOKEN, to an empty string, which rzup sends and GitHub refuses (401), so
+# an empty one is unset first and rzup runs unauthenticated.
+ARG RISC0_REV
+ARG RZUP_RUST_VERSION
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=secret,id=github_token,env=GITHUB_TOKEN \
+    { [ -n "$GITHUB_TOKEN" ] || unset GITHUB_TOKEN; } \
+    && CARGO_TARGET_DIR=/tmp/rzup-target cargo install --locked \
+        --git https://github.com/hemilabs/risc0 --rev ${RISC0_REV} \
+        --no-default-features --features cli,install --root /root/.risc0 rzup \
+    && rm -rf /tmp/rzup-target \
+    && /root/.risc0/bin/rzup install rust ${RZUP_RUST_VERSION} \
+    && /root/.risc0/bin/rzup default rust ${RZUP_RUST_VERSION} \
+    && /root/.risc0/bin/rzup show
 
 WORKDIR /build
 
@@ -356,9 +408,21 @@ FROM cuda-rust-base AS build-sp1
 RUN apt update
 RUN apt install -y protobuf-compiler libprotobuf-dev
 
-# Install succinct/sp1 toolchain (pinned to match sp1-sdk version in Cargo.lock)
-RUN curl -L https://sp1up.succinct.xyz | bash \
-    && /root/.sp1/bin/sp1up --version 6.0.1
+# The succinct/sp1 toolchain, pinned to match sp1-sdk's version in Cargo.lock, by sp1up from Succinct's
+# repository at a pinned commit, checked against its SHA-256 (as build-windows.yml). Its downloads have
+# failed with a bad archive that a retry gets past.
+ARG SP1UP_SCRIPT_REV
+ARG SP1UP_SCRIPT_SHA256
+RUN mkdir -p /root/.sp1/bin \
+    && curl -fsSL -o /root/.sp1/bin/sp1up \
+        "https://raw.githubusercontent.com/succinctlabs/sp1/${SP1UP_SCRIPT_REV}/sp1up/sp1up" \
+    && echo "${SP1UP_SCRIPT_SHA256}  /root/.sp1/bin/sp1up" | sha256sum -c - \
+    && chmod +x /root/.sp1/bin/sp1up \
+    && for attempt in 1 2 3; do \
+        /root/.sp1/bin/sp1up --version 6.0.1 && break; \
+        [ "$attempt" -lt 3 ] || exit 1; \
+        sleep 30; \
+    done
 
 ENV PATH="/root/.sp1/bin:${PATH}"
 
@@ -556,6 +620,8 @@ RUN build-rocm71-clang.sh /out
 
 FROM rocm/dev-ubuntu-22.04:7.1@sha256:f55ecea640588a014b9a0fcaba596ed9f79656bffea23644e73f9928280103a5 AS rocm71-toolchain
 ARG RUST_VERSION
+ARG RUSTUP_VERSION
+ARG RUSTUP_INIT_SHA256
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential git curl ca-certificates cmake pkg-config libssl-dev \
@@ -576,16 +642,30 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     ROCM_PATH=/opt/rocm \
     HIP_PATH=/opt/rocm
 
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --default-toolchain ${RUST_VERSION} --profile minimal \
+RUN curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/rustup-init \
+        https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init \
+    && echo "${RUSTUP_INIT_SHA256}  /tmp/rustup-init" | sha256sum -c - \
+    && chmod +x /tmp/rustup-init \
+    && /tmp/rustup-init -y --default-toolchain ${RUST_VERSION} --profile minimal \
+    && rm /tmp/rustup-init \
     && rustup show
 
 ENV RUSTFLAGS="-C target-cpu=x86-64-v3 -C target-feature=+adx"
 
-# rzup: see cuda-base (GITHUB_TOKEN).
-RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN \
-    { [ -n "$GITHUB_TOKEN" ] || unset GITHUB_TOKEN; } && \
-    curl -fsSL https://risczero.com/install | bash && rzup install -f
+# rzup and the guest toolchain: see cuda-base.
+ARG RISC0_REV
+ARG RZUP_RUST_VERSION
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=secret,id=github_token,env=GITHUB_TOKEN \
+    { [ -n "$GITHUB_TOKEN" ] || unset GITHUB_TOKEN; } \
+    && CARGO_TARGET_DIR=/tmp/rzup-target cargo install --locked \
+        --git https://github.com/hemilabs/risc0 --rev ${RISC0_REV} \
+        --no-default-features --features cli,install --root /root/.risc0 rzup \
+    && rm -rf /tmp/rzup-target \
+    && /root/.risc0/bin/rzup install rust ${RZUP_RUST_VERSION} \
+    && /root/.risc0/bin/rzup default rust ${RZUP_RUST_VERSION} \
+    && /root/.risc0/bin/rzup show
 
 WORKDIR /build
 
@@ -732,10 +812,20 @@ ENV ONEAPI_ROOT=/opt/intel/oneapi \
 
 RUN icpx --version | head -n 1 && ocloc -version 2>/dev/null | head -n 2 || true
 
-# rzup: see cuda-base (GITHUB_TOKEN).
-RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN \
-    { [ -n "$GITHUB_TOKEN" ] || unset GITHUB_TOKEN; } && \
-    curl -fsSL https://risczero.com/install | bash && rzup install -f
+# rzup and the guest toolchain: see cuda-base.
+ARG RISC0_REV
+ARG RZUP_RUST_VERSION
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=secret,id=github_token,env=GITHUB_TOKEN \
+    { [ -n "$GITHUB_TOKEN" ] || unset GITHUB_TOKEN; } \
+    && CARGO_TARGET_DIR=/tmp/rzup-target cargo install --locked \
+        --git https://github.com/hemilabs/risc0 --rev ${RISC0_REV} \
+        --no-default-features --features cli,install --root /root/.risc0 rzup \
+    && rm -rf /tmp/rzup-target \
+    && /root/.risc0/bin/rzup install rust ${RZUP_RUST_VERSION} \
+    && /root/.risc0/bin/rzup default rust ${RZUP_RUST_VERSION} \
+    && /root/.risc0/bin/rzup show
 
 # ===========================================================================
 # Stages: cook-intel, build-intel — RISC Zero Intel prover, and the libraries it ships with
@@ -811,8 +901,13 @@ FROM rust-base AS build-localnet-test
 ARG FOUNDRY_VERSION
 ENV FOUNDRY_DIR=/usr/local/foundry \
     PATH="/usr/local/foundry/bin:${PATH}"
-RUN curl -L https://foundry.paradigm.xyz | bash \
-    && foundryup --install ${FOUNDRY_VERSION} \
+ARG FOUNDRY_SHA256
+RUN mkdir -p /usr/local/foundry/bin \
+    && curl -fsSL -o /tmp/foundry.tar.gz \
+        "https://github.com/foundry-rs/foundry/releases/download/${FOUNDRY_VERSION}/foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz" \
+    && echo "${FOUNDRY_SHA256}  /tmp/foundry.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/foundry.tar.gz -C /usr/local/foundry/bin \
+    && rm /tmp/foundry.tar.gz \
     && anvil --version
 
 COPY . .
