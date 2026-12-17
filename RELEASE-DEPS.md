@@ -77,8 +77,11 @@ kernels regenerated for the 3.2 circuits (GPU golden seals equal to the CPU's on
 the Keccak identity constants and `risc0-evm-model` for 3.2, the rv32im CPU witness filled as on
 the GPU in GPU builds, the Intel multipass split re-derived and the Keccak identity stage's test
 fixtures re-recorded (hemilabs/risc0 PR #49). zk-miner's protocol moved to 21 (a 3.1 worker is refused at the handshake),
-and its risc0 3.2 verifier pins wait on deployments (placeholders in
-`crates/zkminer-chain/src/deployment.rs` that refuse those proof systems until filled).
+and its risc0 3.2 verifier pins name the 743111 deployments of 2026-12-16
+(`crates/zkminer-chain/src/deployment.rs`: the v3.2 Groth16 verifier and the risc0 3.2 Keccak STARK
+Facts registry and adapters). `risczero.groth16.v1` and the `.r2` Keccak STARK ids reach them by the
+Registry owner's swap path; until it executes, the routed adapters fail the pins and those ids are
+refused.
 
 **Rule (item KS1F): every macOS kit's risc0 contains `f402661b0`.** A kit was built from a branch
 whose pin was still `81ee699e3` and failed every proof on an M2. So `scripts/ci/assemble-macos.sh`

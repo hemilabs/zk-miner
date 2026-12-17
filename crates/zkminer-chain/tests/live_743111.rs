@@ -44,7 +44,7 @@ async fn client(c: &ZkMinerConfig) -> ChainClient {
     ChainClient::new_watch_only(c, addr).await.expect("connect")
 }
 
-/// Tests 1-2: chain id, addresses, wiring and every code pin; the RISC Zero 3.2 (pin pending) and SP1 Groth16 proof
+/// Tests 1-2: chain id, addresses, wiring and every code pin; the RISC Zero 3.2 and SP1 Groth16 proof
 /// systems verify (adapter status, adapter and verifier code, `SELECTOR()` / `VERIFIER_HASH()`), and a
 /// 3.0 seal prefix is refused.
 #[tokio::test]
@@ -60,8 +60,8 @@ async fn the_live_deployment_verifies() {
         report.iter().any(|l| l.contains("2026-11-16")),
         "{report:?}"
     );
-    // risc0 3.2 (GHSA-2hwm-f3w3-mqh4): this build's selector verifies once the v3.2 verifier is
-    // deployed and pinned; until then it is refused, and so is 3.1's.
+    // risc0 3.2 (GHSA-2hwm-f3w3-mqh4): this build's selector verifies once risczero.groth16.v1
+    // routes to the pinned v3.2 verifier (the Registry owner's swap); 3.1's is refused.
     let r0 = c
         .verify_proof_system(ProofSystem::Risc0Groth16, pins::RISC0_V3_2_SELECTOR)
         .await;

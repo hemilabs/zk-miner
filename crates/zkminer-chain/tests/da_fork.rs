@@ -63,7 +63,8 @@ struct Fixture {
 const FIXTURE_JOURNAL: &[u8] = b"just a simple receipt";
 
 /// risc0 3.2's (risc0-ethereum v3.2.0 `TestReceiptV3_2.sol`): this build's selector, which the
-/// 743111 deployment verifies once the v3.2 verifier (GHSA-2hwm-f3w3-mqh4) is deployed there.
+/// 743111 deployment verifies once `risczero.groth16.v1` routes to the v3.2 verifier
+/// (GHSA-2hwm-f3w3-mqh4; deployed 2026-12-16).
 const FIXTURE_V3_2: Fixture = Fixture {
     selector: [0x2f, 0x34, 0xb7, 0x62],
     image_id: alloy::primitives::b256!(
@@ -79,7 +80,7 @@ const FIXTURE_V3_2: Fixture = Fixture {
 };
 
 /// risc0 3.1's (risc0-ethereum v3.1.0 `TestReceiptV3_1.sol`): what the 2026-11-16 deployment's v3.1
-/// verifier accepts, for a fork at a block before the v3.2 verifier is deployed.
+/// verifier accepts, for a fork at a block where `risczero.groth16.v1` still routes to it.
 const FIXTURE_V3_1: Fixture = Fixture {
     selector: [0xe7, 0x1e, 0x66, 0x20],
     image_id: alloy::primitives::b256!(
@@ -612,7 +613,7 @@ async fn fulfill_job_hashed_and_the_da_nonce_rule_on_the_fork() {
 
     // A job whose hashed fulfil is LARGE (1 KB of incompressible callbackExtraData) and whose
     // 8 KB inputData the hashed fulfil leaves out.
-    // The receipt the fork's verifier accepts (risc0 3.1's until the v3.2 verifier is deployed).
+    // The receipt the fork's verifier accepts (risc0 3.1's while risczero.groth16.v1 routes to it).
     let fx = fork_fixture(&p).await;
     eprintln!(
         "receipt fixture: SELECTOR 0x{}, image {}",
