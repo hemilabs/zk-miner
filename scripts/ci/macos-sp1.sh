@@ -194,7 +194,9 @@ case $cmd in
     mkdir -p "$repo/target/release"
     cp "$k0/zkminer" "$repo/target/release/zkminer"
     cp "$k0/provers/zkminer-prove-risc0-metal" "$repo/target/release/zkminer-prove-risc0-metal"
-    chmod 0755 "$repo/target/release/zkminer" "$repo/target/release/zkminer-prove-risc0-metal"
+    cp "$k0/provers/zkminer-prove-risc0-cpu" "$repo/target/release/zkminer-prove-risc0-cpu"
+    chmod 0755 "$repo/target/release/zkminer" "$repo/target/release/zkminer-prove-risc0-metal" \
+      "$repo/target/release/zkminer-prove-risc0-cpu"
     guarded env KIT_SP1=1 ASSEMBLE_SKIP_BUILD=1 AOT_ARCHES=none ENV_SH=/nonexistent \
       SP1_DIR="$SP1_DIR" SP1_SRC="$SP1_SRC" SP1_TARGET_DIR="$sp1_target" SP1_SERVER_TARGET_DIR="$server_target" \
       "$ci/assemble-macos.sh" "$out" || exit $?
