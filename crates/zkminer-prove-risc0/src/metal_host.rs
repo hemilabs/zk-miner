@@ -241,8 +241,8 @@ pub fn keccak_po2_warning(var: Option<&str>, limit: u64) -> Option<String> {
 /// (`metal_sizing::job_po2_for_limit`: W7-M11's tiers and footprint model; `ZKMINER_METAL_TIER_TABLE=m8`
 /// restores M8's, `ZKMINER_METAL_PO2_TABLE=m1` M1's).
 ///
-/// The Groth16 wrap needs ~3.9 GB under an enforced budget (the key is not kept there), so the 4 GiB
-/// tier is the floor. Never above [`zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2`].
+/// The Groth16 wrap needs ~4.1 GiB under an enforced budget (risc0 3.2; the key is not kept there),
+/// so `metal_sizing::GROTH16_MIN_LIMIT` (4.5 GiB) is the floor. Never above [`zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2`].
 pub fn job_po2_for_limit(limit: u64) -> u8 {
     crate::metal_sizing::job_po2_for_limit(limit)
         .min(zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2)
@@ -279,7 +279,8 @@ pub fn stark_peak_bytes(po2: u8) -> u64 {
 /// the whole machine starved), because with no `RISC0_METAL_MAX_WORKING_SET_BYTES` Metal
 /// over-commits past `recommendedMaxWorkingSetSize` instead of failing the allocation (M1 note, fix
 /// round 1). Below po2 21 the M8 table admits what proved under an enforced budget of that size
-/// (po2 18 at 4 GiB, where M1's ceiling was 17).
+/// (po2 18 at 4 GiB, where M1's ceiling was 17), and nothing below `metal_sizing::GROTH16_MIN_LIMIT`,
+/// where the Groth16 wrap no longer fits (risc0 3.2).
 pub fn max_po2_for_limit(limit: u64) -> Option<u8> {
     crate::metal_sizing::max_po2_for_limit(limit)
 }
@@ -631,7 +632,7 @@ fn graph_preload_refusal(knob: Option<&str>, component_installed: bool) -> Optio
 /// (risc0 caches it in a `OnceLock`), so nothing is built twice. The proving key is deliberately not
 /// loaded here (M7 note: its load, 0.13-0.55 s, already runs beside the witness and was on the wrap's
 /// critical path for at most 87 ms in 5 of 49 measured wraps, while loading it early would put
-/// 3.9 GB of device memory beside the STARK pools). Returns whether it started a build.
+/// over 4 GB of device memory beside the STARK pools). Returns whether it started a build.
 pub fn start_groth16_graph_preload(at: &str) -> bool {
     let knob = std::env::var(G16_PRELOAD_ENV).ok();
     let installed = crate::groth16_component::installed();
@@ -682,26 +683,24 @@ const KECCAK_PIPELINES_RESERVE: u64 = 32 << 20;
 /// read what they allocated.
 const KECCAK_PREWARM_TIGHT_MARGIN: u64 = 512 << 20;
 
-/// The Groth16 prover's planned footprint assumed while it cannot be read (the v0.2.0 component not
-/// installed yet: a host upgraded from risc0 3.0 gets it from the first Warmup, after this decision
-/// is latched): risc0 3.1's smallest plan, split_h + tw_lent, which a 4 GiB limit takes since B9-4G
-/// (3885.0 MiB in the worker's release line, B9-ZK; rounded up). Was 4235118872 B (P31-19, before
-/// B9-4G made the check exact and lent the NTT twiddles). Below about 3.9 GiB + the pipelines this
-/// still defers keccak instead of building it and then refusing every wrap; a roomy limit is
-/// unaffected. It assumes the default `auto` split_h/tw_lent switches; with either not `auto` the
-/// smallest buildable plan can be larger, so [groth16_plan_fallback] takes
-/// [GROTH16_PLAN_FALLBACK_FORCED] instead. Both were measured with risc0 3.1's v0.2.0 key; risc0
-/// 3.2's v0.3.0 component is larger on disk (6.5 GB against 5.8 GB) and has not been measured on
-/// Metal yet.
-const GROTH16_PLAN_FALLBACK: u64 = 3886 << 20;
+/// The Groth16 prover's planned footprint assumed while it cannot be read (the v0.3.0 component not
+/// installed yet: a host upgraded from an earlier risc0 gets it from the first Warmup, after this
+/// decision is latched): risc0 3.2's smallest plan, split_h + tw_lent, 4,403,950,736 B (4199.9 MiB,
+/// v0.3.0 key, M5 Max, 2026-12-16; rounded up). It was 3886 MiB with risc0 3.1's v0.2.0 key
+/// (B9-4G), and 4235118872 B before B9-4G made the check exact and lent the NTT twiddles. Below
+/// about 4.1 GiB + the pipelines this defers keccak instead of building it and then refusing every
+/// wrap; a roomy limit is unaffected. It assumes the default `auto` split_h/tw_lent switches; with
+/// either not `auto` the smallest buildable plan can be larger, so [groth16_plan_fallback] takes
+/// [GROTH16_PLAN_FALLBACK_FORCED] instead.
+const GROTH16_PLAN_FALLBACK: u64 = 4200 << 20;
 
 /// The fallback when the split_h or tw_lent switch is not `auto`: the whole layout's plan, the
-/// largest of the four split_h/tw_lent layouts (4141.0 MiB with the v0.2.0 key, B9-4G), rounded
-/// up. Defers keccak where the forced layout might not fit. It covers those two switches only: with
+/// largest of the four split_h/tw_lent layouts (4416.2 MiB with the v0.3.0 key; 4141.0 MiB with
+/// risc0 3.1's v0.2.0, B9-4G), rounded up. Defers keccak where the forced layout might not fit. It covers those two switches only: with
 /// compact, mmap or alias off (`RISC0_G16_METAL_G10=0`, which is the G9 layout, or
 /// `RISC0_G16_METAL_G10_OFF=compact|alias`) the real plan is about 1.3 GB larger and both fallbacks
 /// understate it. That only matters before the component is installed and with a debug knob set.
-const GROTH16_PLAN_FALLBACK_FORCED: u64 = 4142 << 20;
+const GROTH16_PLAN_FALLBACK_FORCED: u64 = 4417 << 20;
 
 /// [GROTH16_PLAN_FALLBACK] under the default switches, [GROTH16_PLAN_FALLBACK_FORCED] otherwise.
 fn groth16_plan_fallback_for(
@@ -732,9 +731,9 @@ fn groth16_plan_fallback() -> u64 {
 /// The keccak pipelines are never freed once built, so building them at start under a limit that
 /// then cannot hold the Groth16 prover beside them would fail every wrap of the worker's life,
 /// keccak or not. Before B9-4G that was the 4 GiB tier (a 4039 MiB plan + 62 MiB of pipelines >
-/// 4096 MiB). Since B9-4G the prover plans 3885 MiB there (split_h + tw_lent) and keccak is built at
-/// start (151.8 MiB of headroom measured with every pipeline built); the rule still guards
-/// smaller limits.
+/// 4096 MiB). B9-4G brought the plan there to 3885 MiB and keccak was built at start; risc0 3.2's
+/// key took the smallest plan to 4199.9 MiB, so the floor is now `metal_sizing::GROTH16_MIN_LIMIT`
+/// (4.5 GiB), where it is built again. The rule still guards smaller explicit budgets.
 fn keccak_prewarm_refusal(
     knob: Option<&str>,
     limit: Option<u64>,
@@ -939,9 +938,11 @@ mod tests {
         if !matches!(env_po2_table(), Po2Table::M8 | Po2Table::W7) {
             return;
         }
-        // W7 keeps M8's ceiling.
+        // W7 keeps M8's ceiling. Nothing starts where the Groth16 wrap cannot fit (risc0 3.2).
+        use crate::metal_sizing::GROTH16_MIN_LIMIT;
         assert_eq!(max_po2_for_limit(3 * GIB), None);
-        assert_eq!(max_po2_for_limit(4 * GIB), Some(18));
+        assert_eq!(max_po2_for_limit(4 * GIB), None);
+        assert_eq!(max_po2_for_limit(GROTH16_MIN_LIMIT), Some(18));
         assert_eq!(max_po2_for_limit(8 * GIB), Some(19));
         assert_eq!(
             max_po2_for_limit(10 * GIB),
@@ -953,7 +954,13 @@ mod tests {
         assert_eq!(max_po2_for_limit(28 * GIB), Some(21));
         assert_eq!(max_po2_for_limit(180 * GIB), Some(23));
         // Never below the default for the same limit.
-        for limit in [4 * GIB, 8 * GIB, 10_700_000_000, 16 * GIB, 28 * GIB] {
+        for limit in [
+            GROTH16_MIN_LIMIT,
+            8 * GIB,
+            10_700_000_000,
+            16 * GIB,
+            28 * GIB,
+        ] {
             assert!(max_po2_for_limit(limit).unwrap() >= job_po2_for_limit(limit));
         }
     }
@@ -1014,6 +1021,14 @@ mod tests {
             keccak_prewarm_refusal(None, Some(4 * GIB), 46 * MIB, Some(3885 * MIB), FB),
             None
         );
+        // risc0 3.2 (4199.9 MiB, split_h + tw_lent): not at 4 GiB, built at the 4.5 GiB floor.
+        let g16_32 = 4_403_950_736;
+        assert!(keccak_prewarm_refusal(None, Some(4 * GIB), 46 * MIB, Some(g16_32), FB).is_some());
+        let floor = crate::metal_sizing::GROTH16_MIN_LIMIT;
+        assert_eq!(
+            keccak_prewarm_refusal(None, Some(floor), 62 * MIB, Some(g16_32), FB),
+            None
+        );
         // Room enough: built.
         assert_eq!(
             keccak_prewarm_refusal(None, Some(8 * GIB), 46 * MIB, Some(g16), FB),
@@ -1028,13 +1043,19 @@ mod tests {
             keccak_prewarm_refusal(None, None, 46 * MIB, Some(g16), FB),
             None
         );
-        // Unknown prover footprint (a host upgraded from 3.0, the v0.2.0 component not installed
-        // yet when the decision is latched): assumed the smallest plan, as at a known 4 GiB plan
-        // (built at 4 GiB); a limit that cannot hold it beside the pipelines defers keccak.
+        // Unknown prover footprint (a host upgraded from an earlier risc0, the v0.3.0 component not
+        // installed yet when the decision is latched): assumed the smallest plan, as at a known
+        // floor plan (built at the floor); a limit that cannot hold it beside the pipelines
+        // defers keccak.
+        assert!(
+            FB >= g16_32,
+            "the fallback covers risc0 3.2's smallest plan"
+        );
         assert_eq!(
-            keccak_prewarm_refusal(None, Some(4 * GIB), 46 * MIB, None, FB),
+            keccak_prewarm_refusal(None, Some(floor), 62 * MIB, None, FB),
             None
         );
+        assert!(keccak_prewarm_refusal(None, Some(4 * GIB), 46 * MIB, None, FB).is_some());
         assert!(keccak_prewarm_refusal(None, Some(3900 * MIB), 46 * MIB, None, FB).is_some());
         assert_eq!(
             keccak_prewarm_refusal(None, Some(8 * GIB), 46 * MIB, None, FB),
@@ -1125,8 +1146,9 @@ mod tests {
     }
 
     /// Review finding: the fallback plan (no component yet) is the smallest auto plan; with a
-    /// forced switch the real plan can be larger, so the fallback is the largest one, and a 4 GiB
-    /// host then defers keccak instead of building it beside a prover that may not fit.
+    /// forced switch the real plan can be larger, so the fallback is the largest one, and a limit
+    /// between the two (4400 MiB with risc0 3.2's plans) then defers keccak instead of building it
+    /// beside a prover that may not fit.
     #[test]
     fn the_keccak_fallback_plan_follows_the_layout_switches() {
         use risc0_groth16_sys::metal::prover::{SplitH, TwLent};
@@ -1144,25 +1166,30 @@ mod tests {
                 GROTH16_PLAN_FALLBACK_FORCED
             );
         }
-        const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
-        let forced = GROTH16_PLAN_FALLBACK_FORCED;
-        assert!(keccak_prewarm_refusal(None, Some(4 * GIB), 62 * MIB, Some(forced), 0).is_some());
+        // risc0 3.2's v0.3.0 plans, rounded up: smallest (split_h + tw_lent) and whole.
+        assert_eq!(GROTH16_PLAN_FALLBACK, 4200 * MIB);
+        assert!(GROTH16_PLAN_FALLBACK >= 4_403_950_736);
+        assert_eq!(GROTH16_PLAN_FALLBACK_FORCED, 4417 * MIB);
+        let (forced, between) = (GROTH16_PLAN_FALLBACK_FORCED, 4400 * MIB);
+        assert!(keccak_prewarm_refusal(None, Some(between), 62 * MIB, Some(forced), 0).is_some());
         assert!(keccak_prewarm_refusal(
             None,
-            Some(4 * GIB),
+            Some(between),
             62 * MIB,
             Some(GROTH16_PLAN_FALLBACK),
             0
         )
         .is_none());
-        // Unknown plan: the fallback passed in decides (the default one builds keccak at 4 GiB,
-        // the forced one defers it).
-        assert!(keccak_prewarm_refusal(None, Some(4 * GIB), 46 * MIB, None, forced).is_some());
+        // Unknown plan: the fallback passed in decides (the default one builds keccak there, the
+        // forced one defers it); both build at the floor.
+        assert!(keccak_prewarm_refusal(None, Some(between), 46 * MIB, None, forced).is_some());
         assert!(
-            keccak_prewarm_refusal(None, Some(4 * GIB), 46 * MIB, None, GROTH16_PLAN_FALLBACK)
+            keccak_prewarm_refusal(None, Some(between), 46 * MIB, None, GROTH16_PLAN_FALLBACK)
                 .is_none()
         );
+        let floor = crate::metal_sizing::GROTH16_MIN_LIMIT;
+        assert!(keccak_prewarm_refusal(None, Some(floor), 62 * MIB, None, forced).is_none());
     }
 
     /// Round-2 review finding: the env-reading path, checked against the environment the suite
@@ -1170,7 +1197,6 @@ mod tests {
     /// it must be the default fallback; with any, one of the two.
     #[test]
     fn the_process_fallback_plan_reads_the_layout_knobs() {
-        const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
         let fb = groth16_plan_fallback();
         let knobs = [
@@ -1185,7 +1211,7 @@ mod tests {
             assert!(fb == GROTH16_PLAN_FALLBACK || fb == GROTH16_PLAN_FALLBACK_FORCED);
         }
         assert_eq!(
-            keccak_prewarm_refusal(None, Some(4 * GIB), 46 * MIB, None, fb).is_some(),
+            keccak_prewarm_refusal(None, Some(4400 * MIB), 46 * MIB, None, fb).is_some(),
             fb == GROTH16_PLAN_FALLBACK_FORCED
         );
     }
@@ -1203,7 +1229,7 @@ mod tests {
 
     /// W7-M10: on this Mac the dispatcher's figure (RAM less 8 GiB) is within a GiB of the
     /// device's own limit, so enforcement exports nothing; a simulated 16 GB figure, the
-    /// owner-active tier and a 4 GiB figure are enforced.
+    /// owner-active tier and a floor (4.5 GiB) figure are enforced.
     #[test]
     fn enforcement_on_this_mac() {
         use crate::metal_sizing as ms;
@@ -1227,8 +1253,9 @@ mod tests {
         }
         let active = ms::active_limit(plan);
         assert!(active <= plan);
-        assert_eq!(ms::enforced_budget(4 * GIB, rec, false), Some(4 * GIB));
-        assert_eq!(ms::enforced_budget(4 * GIB, rec, true), None, "the knob");
+        let floor = ms::GROTH16_MIN_LIMIT;
+        assert_eq!(ms::enforced_budget(floor, rec, false), Some(floor));
+        assert_eq!(ms::enforced_budget(floor, rec, true), None, "the knob");
     }
 
     #[test]

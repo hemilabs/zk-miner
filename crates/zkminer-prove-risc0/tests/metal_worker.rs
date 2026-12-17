@@ -207,15 +207,16 @@ const FORK_MULTI_TEST_BIN: &str = concat!(
 /// usize as u64 on every target).
 const KECCAK_UNION_1_WORDS: [u32; 3] = [16, 1, 0];
 
-/// B9-ZK: one worker at a tight budget (default the 4 GiB tier; `ZKMINER_B9_BUDGET` = bytes for
+/// B9-ZK: one worker at a tight budget (default the floor tier, `metal_sizing::GROTH16_MIN_LIMIT`:
+/// 4 GiB until risc0 3.2 made the smallest Groth16 plan 4199.9 MiB; `ZKMINER_B9_BUDGET` = bytes for
 /// any other limit at which the worker releases the key, i.e. below
 /// `zkminer_prover::metal_sizing::keep_groth16_cache`'s ~29.5 GiB at po2 20) through the job
 /// order that used to break the 4 GiB tier (P31-14 / P31-19): Warmup (every pipeline, keccak's included, then a verified Groth16 proof), fibonacci,
 /// a keccak job, an rv32im job (memory-merkle) and fibonacci again, each wrapped in Groth16 (the
 /// worker verifies every receipt before answering). Under such a limit the worker releases the
 /// Groth16 key after every proof; its stderr must show one release per wrap, each freeing a whole
-/// prover of one named layout (under the default layout switches, exactly 4 GiB: split_h + tw_lent;
-/// 8 GiB: whole; any other budget or any `RISC0_G16_METAL_{G10,G10_OFF,SPLIT_H,TW_LENT}` set:
+/// prover of one named layout (under the default layout switches, the 4.5 GiB floor and 8 GiB: whole,
+/// measured; any other budget or any `RISC0_G16_METAL_{G10,G10_OFF,SPLIT_H,TW_LENT}` set:
 /// whichever single layout the worker identified), back to the pipelines alone.
 ///
 ///   cargo test --release -p zkminer-prove-risc0 --features metal --test metal_worker --no-run
@@ -230,7 +231,7 @@ fn a_tight_worker_wraps_after_keccak_and_releases_the_key_between_jobs() {
     let budget: u64 = std::env::var("ZKMINER_B9_BUDGET")
         .ok()
         .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(4 * GIB);
+        .unwrap_or(zkminer_prover::metal_sizing::GROTH16_MIN_LIMIT);
     {
         use zkminer_prover::metal_sizing::{job_po2_for_limit, keep_groth16_cache};
         let po2 = job_po2_for_limit(budget);
@@ -373,7 +374,7 @@ fn a_tight_worker_wraps_after_keccak_and_releases_the_key_between_jobs() {
     // The two measured tiers name their layout under the default switches; any other budget, or
     // any Groth16 layout revert knob set, must name exactly one layout (not a tie, not
     // unidentified), whichever choose_layout took there (round-2 review: with
-    // RISC0_G16_METAL_SPLIT_H=off at 4 GiB it is whole + tw_lent).
+    // RISC0_G16_METAL_SPLIT_H=off at 4 GiB it was whole + tw_lent on risc0 3.1).
     let default_switches = [
         "RISC0_G16_METAL_G10",
         "RISC0_G16_METAL_G10_OFF",
@@ -384,8 +385,9 @@ fn a_tight_worker_wraps_after_keccak_and_releases_the_key_between_jobs() {
     .all(|k| std::env::var_os(k).is_none());
     let want = match budget {
         _ if !default_switches => None,
-        b if b == 4 * GIB => Some("prover layout split_h + tw_lent"),
-        b if b == 8 * GIB => Some("prover layout whole"),
+        b if b == zkminer_prover::metal_sizing::GROTH16_MIN_LIMIT || b == 8 * GIB => {
+            Some("prover layout whole")
+        }
         _ => None,
     };
     let number_before = |l: &str, tail: &str| -> f64 {
@@ -572,8 +574,8 @@ fn m9_proofs_in_one_worker() {
 
 /// M9's memory-growth net against a REAL leaking Metal worker, driven by the dispatcher: the
 /// worker (built with the test-only `testing` feature) leaks `ZKMINER_M9_LEAK_MIB` (default 128)
-/// MiB of host memory per proof, at a 4 GiB working-set budget (margin `clamp(4 GiB / 4, 1 GiB,
-/// 2 GiB)` = 1 GiB), with the proofs arriving back to back, after a 2.5 s idle gap and 0.6 s
+/// MiB of host memory per proof, at the floor working-set budget (`metal_sizing::GROTH16_MIN_LIMIT`,
+/// 4.5 GiB since risc0 3.2; 4 GiB before; margin `clamp(4.5 GiB / 4, 1 GiB, 2 GiB)` = 1152 MiB), with the proofs arriving back to back, after a 2.5 s idle gap and 0.6 s
 /// after the previous one (mid-reclaim), in turn. The dispatcher must recycle the worker
 /// gracefully (every proof succeeds, no failure counted, one respawn) near the predicted proof.
 /// The baseline is the maximum settled level of the first 10 proofs (up to the net's 256 MiB
@@ -617,9 +619,8 @@ fn a_leaking_metal_worker_is_recycled_by_the_dispatcher() {
     assert!(out.status.success());
     let elf = std::fs::read(&guest).unwrap();
 
-    const GIB: u64 = 1 << 30;
-    let budget = 4 * GIB;
-    let margin_mib: u64 = 1024;
+    let budget = zkminer_prover::metal_sizing::GROTH16_MIN_LIMIT;
+    let margin_mib: u64 = (budget / 4).clamp(1 << 30, 2 << 30) >> 20;
     let mut env = HashMap::new();
     env.insert(
         "RISC0_METAL_MAX_WORKING_SET_BYTES".to_string(),
