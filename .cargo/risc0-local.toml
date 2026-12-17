@@ -27,3 +27,7 @@ risc0-circuit-keccak = { path = "../deps/risc0-3.2/risc0/circuit/keccak" }
 risc0-circuit-keccak-sys = { path = "../deps/risc0-3.2/risc0/circuit/keccak-sys" }
 risc0-zkos-v1compat = { path = "../deps/risc0-3.2/risc0/zkos/v1compat" }
 risc0-zkvm-platform = { path = "../deps/risc0-3.2/risc0/zkvm/platform" }
+
+# zkminer-cli takes risc0-evm-model from the hemilabs/risc0 git source itself (not crates.io).
+[patch."https://github.com/hemilabs/risc0"]
+risc0-evm-model = { path = "../deps/risc0-3.2/risc0/evm-model" }

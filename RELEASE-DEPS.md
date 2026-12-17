@@ -83,6 +83,13 @@ Facts registry and adapters). `risczero.groth16.v1` and the `.r2` Keccak STARK i
 Registry owner's swap path; until it executes, the routed adapters fail the pins and those ids are
 refused.
 
+Then to `72292ef6e` (hemilabs/risc0 `zkminer/release-3.2-metal-check`, `d0afbd836` + 2 commits): the
+Metal re-check of the 3.2 rv32im evalfast tables that `d0afbd836` left pending (the tripwire in
+`rv32im/src/prove/hal/metal/eval_check.rs` held 3.1's 642/484, so no macOS Metal build compiled; now
+646/488, bit-exact with the CPU at po2 20 on an M5 Max) and risc0-zkp's `TAG_POW` import gated to
+x86_64 (unused on aarch64, which broke the fork's own `-Dwarnings` builds on a Mac). Seals, receipts,
+control roots and the other GPU paths are unchanged.
+
 **Rule (item KS1F): every macOS kit's risc0 contains `f402661b0`.** A kit was built from a branch
 whose pin was still `81ee699e3` and failed every proof on an M2. So `scripts/ci/assemble-macos.sh`
 refuses a build unless the risc0 commit it builds from has the fix in its history
@@ -101,7 +108,7 @@ must carry an equivalent fix, and then the variable names its sha.
 
 | what | source | pin |
 |---|---|---|
-| 17 risc0 crates (`risc0-zkvm`, `-zkp`, `-sys`, `-build`, `-build-kernel`, `-groth16`, `-groth16-sys`, `-circuit-{rv32im,recursion,keccak}` and their `-sys`, `-core`, `-binfmt`, `-zkos-v1compat`, `-zkvm-platform`) | `https://github.com/hemilabs/risc0`, branch **`release-3.2`** @ `d0afbd836` (PR #49, merged as `4f77a8fba`, the same tree; `release-3.1` @ `1cc9771a8` with upstream v3.2.0 merged in; `1cc9771a8` is #48, the merge of `zkminer/metal-m2-fix` @ `78ffcbe8a`: #47, `zkminer/keccak-identity` @ `3ee0983e2`, merged into `5ac79f1c9`; `5ac79f1c9` is on `zkminer/intel-groth16-unroll` @ `8e5ba7c97`, with `zkminer/sycl-exception-safety` @ `59f957601` merged in; that with #44 merged in, then #46; on `zkminer/metal-3.1-v2-titanv` @ `bffe8d996`, on `zkminer/metal-3.1-v2` @ `81ee699e3`) | `rev = "d0afbd8360…"` (`Cargo.toml` `[patch.crates-io]`; `risc0-evm-model` at the same rev in `crates/zkminer-cli/Cargo.toml`) |
+| 17 risc0 crates (`risc0-zkvm`, `-zkp`, `-sys`, `-build`, `-build-kernel`, `-groth16`, `-groth16-sys`, `-circuit-{rv32im,recursion,keccak}` and their `-sys`, `-core`, `-binfmt`, `-zkos-v1compat`, `-zkvm-platform`) | `https://github.com/hemilabs/risc0`, branch **`zkminer/release-3.2-metal-check`** @ `72292ef6e` (`release-3.2` @ `d0afbd836` = PR #49, merged as `4f77a8fba`, the same tree, plus the Metal re-check; `release-3.1` @ `1cc9771a8` with upstream v3.2.0 merged in; `1cc9771a8` is #48, the merge of `zkminer/metal-m2-fix` @ `78ffcbe8a`: #47, `zkminer/keccak-identity` @ `3ee0983e2`, merged into `5ac79f1c9`; `5ac79f1c9` is on `zkminer/intel-groth16-unroll` @ `8e5ba7c97`, with `zkminer/sycl-exception-safety` @ `59f957601` merged in; that with #44 merged in, then #46; on `zkminer/metal-3.1-v2-titanv` @ `bffe8d996`, on `zkminer/metal-3.1-v2` @ `81ee699e3`) | `rev = "d0afbd8360…"` (`Cargo.toml` `[patch.crates-io]`; `risc0-evm-model` at the same rev in `crates/zkminer-cli/Cargo.toml`) |
 | `rzup` (risc0-build's toolchain lookup) | same rev, through risc0-build | (follows the rev) |
 | `risc0-circuit-recursion-zkrs`, `risc0-circuit-recursion-control-zkrs` | crates.io | `=4.2.0` (`Cargo.toml` `[patch."https://github.com/hemilabs/risc0"]`); `Cargo.lock` checksums `25e6efbd…8795a` and `87c9d69a…157bf`; tarballs `5c3763e1…` and `a92366bb…`, the fork's LFS oids |
 | sppark | `hemilabs/risc0-sppark` | rev `5f68eb3e…` (unchanged) |
