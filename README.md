@@ -54,11 +54,12 @@ carry the selector `0x2f34b762` and go on chain as risc0-ethereum-contracts 3.2.
 makes them: 260 bytes, the selector then the 256-byte proof. Only a risc0-ethereum v3.2.0
 `RiscZeroGroth16Verifier` (`SELECTOR()` `0x2f34b762`) accepts them, and it accepts no receipt of
 risc0 3.1 (`0xe71e6620`) or 3.0 (`0x73c457ba`); zkminer refuses to claim risc0 jobs with an older
-selector (`prover.risc0_groth16_selector` left over in an old config: remove it). The HemiProve
-deployment of 2026-11-16 on Hemi testnet (743111) still routes `risczero.groth16.v1` to a v3.1.0
-verifier, and its Keccak STARK verifier pins 3.1's constants: until the risc0 3.2 verifiers are
-deployed there and pinned in `crates/zkminer-chain/src/deployment.rs` (placeholders until then),
-this zkminer refuses every RISC Zero claim. A risc0-zkvm 3.1 or 3.0 worker is refused at the
+selector (`prover.risc0_groth16_selector` left over in an old config: remove it). On Hemi testnet
+(743111), the HemiProve deployment of 2026-11-16 routes `risczero.groth16.v1` to a risc0-ethereum
+v3.2.0 verifier and the two `.r2` Keccak STARK ids to the risc0 3.2 Keccak STARK verifier, all
+deployed on 2026-12-16 and switched in on 2026-12-17; `crates/zkminer-chain/src/deployment.rs` pins
+them. A zkminer older than risc0 3.2 proves receipts those verifiers reject, so it cannot fulfil
+RISC Zero jobs there. A risc0-zkvm 3.1 or 3.0 worker is refused at the
 handshake (protocol 21), and a guest built with risc0-zkvm older than 3.2 that needs two or more
 keccak batches cannot be proven (its requester rebuilds it with 3.2.0).
 
@@ -540,8 +541,8 @@ chain zkminer knows (743111), `run` checks the addresses, their wiring and their
 against the live deployment; a mismatch starts the miner without claiming anything (it
 still drives locks it already holds) and logs a `PAGE:` line naming the difference, so
 fix `[contracts]` and restart. On 743111 the live deployment is the 2026-11-16 one (router
-`0xD931725db336B57dBB9A3123F2238A4FE3c6Ed58`, risc0 3.1 verifier, which this risc0 3.2 build's
-proofs do not satisfy: see "risc0 3.2 and the on-chain verifier"). Log scans start at block
+`0xD931725db336B57dBB9A3123F2238A4FE3c6Ed58`), whose RISC Zero ids have verified risc0 3.2 proofs
+since 2026-12-17: see "risc0 3.2 and the on-chain verifier". Log scans start at block
 7226094, the deployment's first block (`chain.scan_from_block`).
 
 Every older 743111 stack is abandoned. A config that still names the 2026-10-29 stack (router
@@ -1830,9 +1831,8 @@ On a Mac, build the Metal worker (`--features metal --bin zkminer-prove-risc0-me
   ignore. It checks every job's verdict, that exactly the claimable jobs would be claimed, that
   every measured cycle count is a power of two, and that nothing was sent.
 - **`fulfils_with_a_replayed_receipt`** (CPU only) mines for real on a risc0 3.2 Groth16 receipt
-  of the fibonacci guest, which the v3.2.0 verifier deployed on 743111 accepts (the test makes
-  the Registry owner's swap of `risczero.groth16.v1` to it on the fork when the fork block predates
-  it): the mock worker replays the
+  of the fibonacci guest, which the v3.2.0 verifier that `risczero.groth16.v1` routes to on 743111
+  accepts: the mock worker replays the
   receipt instead of proving. It requires exactly the claimable jobs to be claimed and then fulfilled in a
   later transaction, the exclusive and over-collateralised jobs never even dispatched, nothing
   released, and no collateral left locked.
@@ -1860,7 +1860,9 @@ On a Mac, build the Metal worker (`--features metal --bin zkminer-prove-risc0-me
 
 The tests need Foundry's `anvil` and the testnet RPC, which serves archive state; anvil caches
 what it fetches. Settings (fork URL and block, worker paths, echoing the log) are in the file's
-header. Move its `FORK_BLOCK` forward whenever `zkminer-chain/src/deployment.rs` changes.
+header. Move its `FORK_BLOCK` forward whenever `zkminer-chain/src/deployment.rs` changes or the
+live Registry switches a pinned proof system to another adapter: a fork from before that change runs
+the old contracts, and zkminer refuses them.
 
 ## Examples
 

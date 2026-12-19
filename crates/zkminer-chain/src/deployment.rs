@@ -20,9 +20,10 @@
 //! config naming an abandoned 743111 stack is refused ([`abandoned_stack_refusal`]), and before the first
 //! RISC Zero claim `Registry.verifyProof` must accept a known-good risc0 3.2 receipt
 //! ([`risc0_preflight`]). The risc0 3.2 verifiers were deployed on 743111 on 2026-12-16
-//! ([`pins::RISC0_V3_2_GROTH16_VERIFIER`], [`Risc0StarkPins::Pinned`]); the Registry owner moves
-//! `risczero.groth16.v1` and the `.r2` Keccak STARK ids to them by the swap path, so until those
-//! switches execute the routed adapters fail these pins and the ids are refused.
+//! ([`pins::RISC0_V3_2_GROTH16_VERIFIER`], [`Risc0StarkPins::Pinned`]), and the Registry owner
+//! switched `risczero.groth16.v1` and the `.r2` Keccak STARK ids to them on 2026-12-17 (blocks
+//! 7,448,727 to 7,448,733). A fork of 743111 from before those switches still routes the ids to the
+//! risc0 3.1 adapters, which fail these pins, so they are refused there.
 
 use alloy::primitives::{address, b256, keccak256, Address, B256};
 use alloy::providers::Provider;
@@ -101,9 +102,9 @@ pub mod pins {
     /// Deployed on 743111 on 2026-12-16 at `0xF8ea0FCdB28FEF180C0fD74aCaE7f7f7F8FB4CbE` (block
     /// 7,445,349; hemiprove-contracts `VerifierPins.RISC_ZERO_V3_2_GROTH16_RUNTIME`), under the
     /// adapter `0x0dC3EF90121A86DDeC2f0fFccBA8294A8b979B11`. `risczero.groth16.v1` routes to them
-    /// once the Registry owner's swap executes; until then it routes to the v3.1 verifier, which
-    /// fails this pin, so the id is refused. `None` would refuse this build's selector everywhere
-    /// (the test `no_risc0_3_2_pin_is_a_placeholder` keeps it filled).
+    /// since the Registry owner's switch of 2026-12-17 (block 7,448,727); before it, it routed to the
+    /// v3.1 verifier, which fails this pin. `None` would refuse this build's selector everywhere (the
+    /// test `no_risc0_3_2_pin_is_a_placeholder` keeps it filled).
     pub const RISC0_V3_2_GROTH16_VERIFIER: Option<B256> = Some(b256!(
         "6521d8cf0c614e2e79cc2b7c9383a9dff8c88aa5be32c06d037f35acf969e5b4"
     ));
@@ -338,9 +339,10 @@ pub enum Risc0StarkPins {
 }
 
 /// Hemi testnet, deployed 2026-11-16 from hemiprove-contracts 3bc441d (8e1808b) with the risc0 3.1
-/// verifier (handoff §1-§2). Every older 743111 stack (the 2026-10-29 one had router
-/// `0xE1a492Dc…470e`) — and the old free-mint tHEMI `0x60525eEB…E698` — is abandoned. The tHEMI token
-/// did not change.
+/// verifier (handoff §1-§2); its RISC Zero ids have routed to the risc0 3.2 verifiers since
+/// 2026-12-17 (see `risc0_stark` below and [`pins::RISC0_V3_2_GROTH16_VERIFIER`]). Every older
+/// 743111 stack (the 2026-10-29 one had router `0xE1a492Dc…470e`) — and the old free-mint tHEMI
+/// `0x60525eEB…E698` — is abandoned. The tHEMI token did not change.
 pub const HEMI_TESTNET_743111: KnownDeployment = KnownDeployment {
     name: "Hemi testnet (743111, 2026-11-16)",
     chain_id: 743111,
@@ -356,9 +358,9 @@ pub const HEMI_TESTNET_743111: KnownDeployment = KnownDeployment {
     // (hemiprove-contracts `scripts/risc0-stark-deploy.py`, canonical salt): Facts 0x2029…4286
     // (`pins::RISC0_KECCAK_IDENTITY_CONTROL_ID`, `pins::RISC0_V3_2_CONTROL_ROOT`), the single-leg
     // adapter 0x02f5…3C43 (SELECTOR `pins::RISC0_KECCAK_STARK_SELECTOR`) and the hybrid 0x0c8e…ae9C
-    // over the v3.2 Groth16 verifier 0xF8ea…4CbE. The `.r2` ids move to them from the risc0 3.1
-    // build (Facts 0xa1e6…7F7F, adapters 0x56C4…1902 and 0x5353…d6e9) by the Registry owner's swap
-    // path; until it executes, the routed adapters fail these pins and both ids are refused.
+    // over the v3.2 Groth16 verifier 0xF8ea…4CbE. The Registry owner switched the `.r2` ids to them
+    // from the risc0 3.1 build (Facts 0xa1e6…7F7F, adapters 0x56C4…1902 and 0x5353…d6e9) on
+    // 2026-12-17 (blocks 7,448,729 and 7,448,733); the 3.1 adapters fail these pins.
     risc0_stark: Risc0StarkPins::Pinned {
         facts: (
             address!("2029A26B28727079740F7B1C118d8b8C39794286"),
@@ -420,7 +422,7 @@ pub fn abandoned_stack_refusal(chain_id: u64, configured: &[(&str, Address)]) ->
     (!hits.is_empty()).then(|| {
         format!(
             "the config names an ABANDONED HemiProve stack on 743111 ({}). It was replaced on \
-             2026-11-16 by {} (router {}, verifies risc0 3.1 seals only); nothing there will ever be \
+             2026-11-16 by {} (router {}, verifies risc0 3.2 seals only); nothing there will ever be \
              paid. Rewrite [contracts] with `zkminer init --network testnet --force` (or copy the \
              addresses from the README)",
             hits.join("; "),

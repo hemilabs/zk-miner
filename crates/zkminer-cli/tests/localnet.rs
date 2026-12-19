@@ -42,10 +42,10 @@
 //!   CPU, and with `ZKMINER_LOCALNET_SP1_WORKER` the SP1 one too.
 //! - `mines_the_claimable_jobs`: the replay test with the real risc0 worker on the fibonacci guest:
 //!   real GPU proofs. Runs only with `ZKMINER_LOCALNET_MINE=1`.
-//! - `mines_keccak_stark_jobs`: the RISC Zero Keccak STARK ending end to end, on a fork late enough
-//!   to hold the risc0 3.2 Facts registry and the two Keccak STARK adapters ([`PQ_FORK_BLOCK`]),
-//!   which the Registry's owner moves the `.r2` ids to ([`move_to_the_3_2_adapters`]): a FULL (unbound: the 1-query chunk withheld) and a
-//!   NONE-for-us (bound) job on each of `risczero.keccak-stark.v1.r2` (the fibonacci guest) and
+//! - `mines_keccak_stark_jobs`: the RISC Zero Keccak STARK ending end to end, on the `.r2` ids'
+//!   risc0 3.2 Facts registry and adapters ([`FORK_BLOCK`]): a FULL (unbound: the 1-query chunk
+//!   withheld) and a NONE-for-us (bound) job on each of `risczero.keccak-stark.v1.r2` (the
+//!   fibonacci guest) and
 //!   `risczero.groth16+keccak-stark.v1.r2` (the minimal-proof guest), proven by the real CUDA worker and
 //!   re-proven by the CPU unit (`zkminer-prove-risc0-cpu`, `ZKMINER_LOCALNET_PQ_UNIT`), each session
 //!   uploaded to Facts from one of three uploader keys and each job fulfilled; and two FIELDS jobs
@@ -72,12 +72,11 @@
 //! risc0 3.2 (GHSA-2hwm-f3w3-mqh4): this build proves risc0 3.2 receipts (SELECTOR 0x2f34b762, the
 //! selector it derives from the linked risc0, see `risc0_groth16_default_selector` in `run.rs`), which
 //! only a risc0-ethereum v3.2.0 `RiscZeroGroth16Verifier` accepts. The v3.2 verifier and the risc0
-//! 3.2 Keccak STARK verifier were deployed on 743111 on 2026-12-16, and the Registry's owner moves
-//! `risczero.groth16.v1` and the two `.r2` Keccak STARK ids to them by the swap path, which takes
-//! effect 48 h after it is proposed. So:
-//! - every test forks after those deployments ([`FORK_BLOCK`]) and, where the fork block still has
-//!   an id on its risc0 3.1 adapter, makes the owner's swap itself ([`move_to_the_3_2_adapters`]):
-//!   the miners then run against the pinned contracts, with every code pin checked;
+//! 3.2 Keccak STARK verifier were deployed on 743111 on 2026-12-16, and the Registry's owner switched
+//! `risczero.groth16.v1` and the two `.r2` Keccak STARK ids to them on 2026-12-17. So:
+//! - every test forks after those switches ([`FORK_BLOCK`]) and first checks that the fork routes
+//!   the three ids to their risc0 3.2 adapters ([`require_the_3_2_adapters`]): the miners then run
+//!   against the pinned contracts, with every code pin checked;
 //! - the replay tests replay a risc0 3.2 Groth16 receipt of the fibonacci benchmark guest
 //!   ([`FIXTURE_IMAGE_ID`]), under the build's own selector: no override;
 //! - `refuses_to_claim_without_a_matching_verifier` is the negative case: a miner configured with
@@ -154,17 +153,16 @@ use zkminer_contracts::bindings::{
 };
 
 /// The 743111 block the fork starts from by default: after the 2026-11-16 stack's setup (its router
-/// exists from block 7226099) and the risc0 3.2 verifiers of 2026-12-16 (the Groth16 verifier and
-/// its adapter in blocks 7,445,349 and 7,445,350; the Keccak STARK Facts registry and adapters in
-/// 7,445,360 to 7,445,414, the three corpus facts by 7,445,439). Move it forward whenever
-/// `zkminer_chain::deployment::HEMI_TESTNET_743111` changes: the fork would otherwise run the old
-/// deployment, and zkminer's startup checks refuse it. A later block is fine even once someone
-/// registers this test's programs on 743111 (their ids are content-derived): setup clears such a
-/// registration first (see [`register_program`]).
-const FORK_BLOCK: u64 = 7_445_440;
-/// The 743111 block the Keccak STARK tests fork at: [`FORK_BLOCK`], which holds the risc0 3.2 Facts
-/// registry and both Keccak STARK adapters over it.
-const PQ_FORK_BLOCK: u64 = FORK_BLOCK;
+/// exists from block 7226099), the risc0 3.2 verifiers of 2026-12-16 (the Groth16 verifier and its
+/// adapter in blocks 7,445,349 and 7,445,350; the Keccak STARK Facts registry and adapters in
+/// 7,445,360 to 7,445,414, the three corpus facts by 7,445,439) and the Registry owner's switch of
+/// the three risc0 ids to them on 2026-12-17 (blocks 7,448,727 to 7,448,733; the switch delay back
+/// to 48 h in 7,448,734). Move it forward whenever `zkminer_chain::deployment::HEMI_TESTNET_743111`
+/// changes or the live Registry switches a pinned id to another adapter: the fork would otherwise
+/// run the old contracts, and zkminer's startup checks refuse them. A later block is fine even once
+/// someone registers this test's programs on 743111 (their ids are content-derived): setup clears
+/// such a registration first (see [`register_program`]).
+const FORK_BLOCK: u64 = 7_448_735;
 /// `risczero.groth16.v1`'s risc0 3.2 adapter on 743111, over the v3.2 Groth16 verifier
 /// 0xF8ea…4CbE (CREATE2, deployed 2026-12-16).
 const RISC0_GROTH16_ADAPTER: Address =
@@ -185,9 +183,6 @@ const PQ_ADAPTERS: [(&str, Address); 2] = [
 /// root 361e9e5b…), `deployment::HEMI_TESTNET_743111.risc0_stark`.
 const PQ_FACTS: Address = alloy::primitives::address!("2029A26B28727079740F7B1C118d8b8C39794286");
 
-/// A fork block a test asks for in place of [`FORK_BLOCK`] (`ZKMINER_LOCALNET_FORK_BLOCK` still
-/// wins): the Keccak STARK test's [`PQ_FORK_BLOCK`].
-static FORK_BLOCK_OVERRIDE: Mutex<Option<u64>> = Mutex::new(None);
 const DEFAULT_FORK_URL: &str = "https://testnet.rpc.hemi.network/rpc";
 const HEMI: u128 = 1_000_000_000_000_000_000;
 /// The fibonacci guest's jobs prove fibonacci(FIB_N), unless `ZKMINER_LOCALNET_FIB_N` says otherwise
@@ -782,12 +777,7 @@ fn start_anvil(dir: &Path) -> Anvil {
             b.parse::<u64>()
                 .expect("ZKMINER_LOCALNET_FORK_BLOCK is a block number"),
         ),
-        Err(_) => Some(
-            FORK_BLOCK_OVERRIDE
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .unwrap_or(FORK_BLOCK),
-        ),
+        Err(_) => Some(FORK_BLOCK),
     };
     let log = std::fs::File::create(dir.join("anvil.log")).expect("create anvil.log");
     let mut cmd = Command::new(std::env::var("ANVIL").unwrap_or_else(|_| "anvil".into()));
@@ -1014,19 +1004,6 @@ impl World {
         clock: Clock,
         copies: Vec<usize>,
     ) -> Self {
-        Self::with_programs_opts(dir, programs, cases, clock, copies, false).await
-    }
-
-    /// [`World::with_programs`]; with `keccak_stark`, the two Keccak STARK adapters are registered
-    /// (as the Registry's owner) before any program or job, which their ids need.
-    async fn with_programs_opts(
-        dir: &Path,
-        programs: Vec<Program>,
-        cases: &[Case],
-        clock: Clock,
-        copies: Vec<usize>,
-        keccak_stark: bool,
-    ) -> Self {
         let mut programs = programs.into_iter();
         let program = programs.next().expect("a world has a program");
         let extra: Vec<Program> = programs.collect();
@@ -1077,8 +1054,7 @@ impl World {
             Clock::Wall => 0,
             Clock::Lagging(secs) => secs,
         };
-        // The owner's swap warps the fork's clock past the switch delay, so it goes first.
-        move_to_the_3_2_adapters(&provider, keccak_stark).await;
+        require_the_3_2_adapters(&provider).await;
         let _: serde_json::Value = provider
             .raw_request("evm_setTime".into(), (unix_now() - lag,))
             .await
@@ -1590,99 +1566,17 @@ impl World {
     }
 }
 
-/// The gas limit of the owner's Registry calls, as hemiprove-contracts generates them. Not an
-/// estimate: an estimate of `executePendingReactivation` can fall short in the block that mines it
-/// (the router's `syncRegistryWindow` it calls ran out of gas under one), which reverts it.
-const OWNER_TX_GAS: u64 = 300_000;
-
-/// Put `risczero.groth16.v1` (and, with `keccak_stark`, the two `.r2` Keccak STARK ids) on the risc0
-/// 3.2 adapters, as the Registry's owner does on 743111 (anvil impersonates it), unless the fork
-/// block already has them there: the swap path (`disableAdapter`, `reactivateAdapter`, then
-/// `executePendingReactivation` once the switch delay has passed, warped here). It moves the fork's
-/// clock past the wall clock, so it runs before the clock is set. Each id must be registered and
-/// each adapter deployed at the fork block.
-async fn move_to_the_3_2_adapters(provider: &DynProvider, keccak_stark: bool) {
-    alloy::sol! {
-        #[sol(rpc)]
-        interface IRegistrySwap {
-            function disableAdapter(bytes32 proofSystemId) external;
-            function reactivateAdapter(bytes32 proofSystemId, address newAdapter) external;
-            function executePendingReactivation(bytes32 proofSystemId) external;
-            function pendingReactivation(bytes32 proofSystemId) external view returns (address newAdapter, uint40 readyAt);
-        }
-    }
-    let mut ids = vec![("risczero.groth16.v1", RISC0_GROTH16_ADAPTER)];
-    if keccak_stark {
-        ids.extend(PQ_ADAPTERS);
-    }
+/// Require `risczero.groth16.v1` and the two `.r2` Keccak STARK ids Active on their risc0 3.2
+/// adapters at the fork block, as on 743111 since the Registry owner's switch of 2026-12-17. A fork
+/// from before it (`ZKMINER_LOCALNET_FORK_BLOCK`) still routes them to the risc0 3.1 adapters, which
+/// zkminer refuses.
+async fn require_the_3_2_adapters(provider: &DynProvider) {
     let registry =
         zkminer_contracts::bindings::IHemiProveRegistry::new(DEPLOYMENT.registry, provider);
-    let admin = IRegistrySwap::new(DEPLOYMENT.registry, provider);
-    let mut owner = None;
-    let mut proposed = Vec::new();
-    let mut ready_at = 0u64;
-    for (label, adapter) in &ids {
-        assert!(
-            !provider.get_code_at(*adapter).await.unwrap().is_empty(),
-            "no {label} adapter at {adapter} at the fork block (fork at {FORK_BLOCK} or later)"
-        );
-        let id = keccak256(label);
-        let entry = registry.getAdapter(id).call().await.expect("getAdapter");
-        if entry.adapter == *adapter && entry.status == 1 {
-            continue;
-        }
-        assert_ne!(
-            entry.status, 0,
-            "{label} is not registered at the fork block"
-        );
-        let owner = match owner {
-            Some(o) => o,
-            None => *owner.insert(funded_owner(provider, DEPLOYMENT.registry).await),
-        };
-        mined!(
-            admin.disableAdapter(id).from(owner).gas(OWNER_TX_GAS),
-            format!("disableAdapter({label})")
-        );
-        mined!(
-            admin
-                .reactivateAdapter(id, *adapter)
-                .from(owner)
-                .gas(OWNER_TX_GAS),
-            format!("reactivateAdapter({label})")
-        );
-        let pending = admin
-            .pendingReactivation(id)
-            .call()
-            .await
-            .expect("pendingReactivation");
-        assert_eq!(pending.newAdapter, *adapter, "{label}: the pending switch");
-        ready_at = ready_at.max(pending.readyAt.to::<u64>());
-        proposed.push((*label, id, owner));
-    }
-    if proposed.is_empty() {
-        return;
-    }
-    let _: serde_json::Value = provider
-        .raw_request("evm_setNextBlockTimestamp".into(), (ready_at,))
-        .await
-        .expect("evm_setNextBlockTimestamp");
-    let _: serde_json::Value = provider
-        .raw_request("evm_mine".into(), ())
-        .await
-        .expect("evm_mine");
-    for (label, id, owner) in proposed {
-        mined!(
-            admin
-                .executePendingReactivation(id)
-                .from(owner)
-                .gas(OWNER_TX_GAS),
-            format!("executePendingReactivation({label})")
-        );
-        eprintln!(
-            "localnet: moved {label} to its risc0 3.2 adapter on the fork (the owner's swap)"
-        );
-    }
-    for (label, adapter) in &ids {
+    for (label, adapter) in [("risczero.groth16.v1", RISC0_GROTH16_ADAPTER)]
+        .into_iter()
+        .chain(PQ_ADAPTERS)
+    {
         let entry = registry
             .getAdapter(keccak256(label))
             .call()
@@ -1690,8 +1584,9 @@ async fn move_to_the_3_2_adapters(provider: &DynProvider, keccak_stark: bool) {
             .expect("getAdapter");
         assert_eq!(
             (entry.adapter, entry.status),
-            (*adapter, 1),
-            "{label} Active on its risc0 3.2 adapter"
+            (adapter, 1),
+            "{label} is not Active on its risc0 3.2 adapter at the fork block (fork at {FORK_BLOCK} \
+             or later)"
         );
     }
 }
@@ -2097,11 +1992,16 @@ impl Miner {
         // A config that names a selector other than this build's (the 3.0 one, in
         // `refuses_to_claim_without_a_matching_verifier`) is refused unless acknowledged (P31-19);
         // acknowledge it so that the refusal under test is zkminer-chain's verifier pin.
-        if std::fs::read_to_string(config)
-            .map(|c| c.contains("risc0_groth16_selector"))
-            .unwrap_or(false)
-        {
+        let config_text = std::fs::read_to_string(config).unwrap_or_default();
+        if config_text.contains("risc0_groth16_selector") {
             cmd.env("ZKMINER_RISC0_SELECTOR_OVERRIDE_UNSAFE", "1");
+        }
+        // The `.r2` Keccak STARK ids verify at the fork block, so a miner serving them tops up its
+        // session uploader keys from the prover's key: transactions only the Keccak STARK tests
+        // expect. Every other test (a config without `pq_uploader_keys`, which only
+        // `keccak_stark_config` sets) runs with the Keccak STARK opt-out.
+        if !config_text.contains("pq_uploader_keys") {
+            cmd.env("ZKMINER_DISABLE_KECCAK_STARK", "1");
         }
         cmd.env("HOME", dir)
             .env("PATH", path_without_workers())
@@ -3668,9 +3568,6 @@ async fn mines_keccak_stark_jobs() {
             .and_then(|s| s.parse().ok())
             .unwrap_or(1_800),
     );
-    *FORK_BLOCK_OVERRIDE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = Some(PQ_FORK_BLOCK);
     let dir = RunDir::new("pq");
     let worker = risc0_worker();
     let unit = pq_unit_worker();
@@ -3688,15 +3585,8 @@ async fn mines_keccak_stark_jobs() {
     // 9 + 8, nothing withheld), and FIELDS on FULL's statement, whose claim is FULL's: one of those
     // two uploads the session and the other finds the fact and sends none.
     let cases = [Case::Full, Case::NoneForUs, Case::Fields];
-    let mut world = World::with_programs_opts(
-        &dir.0,
-        vec![single, hybrid],
-        &cases,
-        Clock::Wall,
-        vec![1],
-        true,
-    )
-    .await;
+    let mut world =
+        World::with_programs(&dir.0, vec![single, hybrid], &cases, Clock::Wall, vec![1]).await;
     // Two jobs of one claim live at once: a FIELDS job on each FULL job's statement, submitted
     // before the miner starts (the second copy of the case, so its tag differs from the one the
     // miner sees later).
@@ -3988,24 +3878,14 @@ async fn resumes_a_keccak_stark_session_after_a_crash() {
             .and_then(|s| s.parse().ok())
             .unwrap_or(1_800),
     );
-    *FORK_BLOCK_OVERRIDE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = Some(PQ_FORK_BLOCK);
     let dir = RunDir::new("pq-restart");
     let worker = risc0_worker();
     let unit = pq_unit_worker();
     let mut single = Program::fibonacci(&worker, &dir.0);
     single.name = "fibonacci, Keccak STARK restart (zkminer localnet)";
     single.proof_system = zkminer_chain::auction::risc_zero_keccak_stark_v1_id();
-    let mut world = World::with_programs_opts(
-        &dir.0,
-        vec![single],
-        &[Case::Full],
-        Clock::Wall,
-        vec![1],
-        true,
-    )
-    .await;
+    let mut world =
+        World::with_programs(&dir.0, vec![single], &[Case::Full], Clock::Wall, vec![1]).await;
     // A second job of the FULL job's claim (FIELDS on its statement), live beside it: one stage
     // serves both, and after the restart either may lead it.
     world

@@ -79,9 +79,9 @@ the GPU in GPU builds, the Intel multipass split re-derived and the Keccak ident
 fixtures re-recorded (hemilabs/risc0 PR #49). zk-miner's protocol moved to 21 (a 3.1 worker is refused at the handshake),
 and its risc0 3.2 verifier pins name the 743111 deployments of 2026-12-16
 (`crates/zkminer-chain/src/deployment.rs`: the v3.2 Groth16 verifier and the risc0 3.2 Keccak STARK
-Facts registry and adapters). `risczero.groth16.v1` and the `.r2` Keccak STARK ids reach them by the
-Registry owner's swap path; until it executes, the routed adapters fail the pins and those ids are
-refused.
+Facts registry and adapters). The Registry owner switched `risczero.groth16.v1` and the `.r2` Keccak
+STARK ids to them on 2026-12-17 (blocks 7,448,727 to 7,448,733); before that, the routed risc0 3.1
+adapters failed the pins and those ids were refused.
 
 Then to `72292ef6e` (hemilabs/risc0 `zkminer/release-3.2-metal-check`, `d0afbd836` + 2 commits): the
 Metal re-check of the 3.2 rv32im evalfast tables that `d0afbd836` left pending (the tripwire in
