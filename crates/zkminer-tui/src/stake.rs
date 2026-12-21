@@ -6,9 +6,11 @@
 //! take a nonce a job's transaction holds (a second process on the key would: `signer_guard`). The
 //! send still waits while a fulfil or a release of this miner is being sent: those race a deadline,
 //! and a stake sent then would sit at the nonce just below a re-published fulfil, or take the ETH a
-//! fee bump needs. One stake at a time, none while the miner stops.
+//! fee bump needs. One stake at a time, none while the miner stops; a stake sent whose receipt was
+//! not seen stays pending (no other starts) until it is seen to land or fail, or a bound passes.
 
 use std::future::Future;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use alloy_primitives::B256;
@@ -125,8 +127,62 @@ impl MinerState {
         self.shutdown.is_some() || self.stop_request.is_some() || self.shutdown_requested
     }
 
+    /// Why no other stake may start now: one is under way, or one was sent whose receipt was not
+    /// seen (it may still land). `None` when none is.
+    pub fn stake_busy_reason(&self) -> Option<String> {
+        let a = self.stake_action.as_ref()?;
+        Some(match &a.stage {
+            StakeStage::Pending(tx) => format!(
+                "a stake of {} HEMI ({}) was sent in tx {tx:#x} and has not been seen to land or \
+                 fail yet: it may still land, so no other stake is sent until it is known (check \
+                 `zkminer status`); nothing was sent",
+                fmt_hemi_ceil(a.amount),
+                a.origin
+            ),
+            _ => format!(
+                "a stake of {} HEMI ({}) is already under way: one at a time; nothing was sent",
+                fmt_hemi_ceil(a.amount),
+                a.origin
+            ),
+        })
+    }
+
+    /// Locks this miner holds (proving or waiting to, sending a fulfil, or kept), and claims on
+    /// their way: each may still need its fulfil sent, which a stake from inside the miner must
+    /// leave the gas for.
+    pub fn locks_held(&self) -> usize {
+        let held = |id: &B256| {
+            self.active_jobs.iter().any(|j| {
+                j.info.job_id == *id
+                    && matches!(
+                        j.status,
+                        MinerJobStatus::Queued
+                            | MinerJobStatus::Proving { .. }
+                            | MinerJobStatus::Submitting
+                    )
+            }) || self.kept_locks.iter().any(|j| j.info.job_id == *id)
+        };
+        let mut ids: Vec<B256> = self
+            .active_jobs
+            .iter()
+            .chain(self.kept_locks.iter())
+            .map(|j| j.info.job_id)
+            .filter(|id| held(id))
+            .chain(
+                self.job_notes
+                    .iter()
+                    .filter(|(_, n)| n.kind == JobNoteKind::Claim)
+                    .map(|(id, _)| *id),
+            )
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids.len()
+    }
+
     /// Start a stake of `amount` wei asked for by `origin`, or say why not (nothing sent): the
-    /// miner is stopping, a stake is already under way, mock mode, or the wallet holds less.
+    /// miner is stopping, a stake is already under way (or not yet known to have landed), mock
+    /// mode, or the wallet holds less.
     pub fn begin_stake(&mut self, amount: u128, origin: &str) -> Result<(), String> {
         if self.mock {
             return Err("mock mode stakes nothing".into());
@@ -134,12 +190,8 @@ impl MinerState {
         if self.stopping() {
             return Err("the miner is stopping; nothing was sent".into());
         }
-        if let Some(a) = &self.stake_action {
-            return Err(format!(
-                "a stake of {} HEMI ({}) is already under way: one at a time; nothing was sent",
-                fmt_hemi_ceil(a.amount),
-                a.origin
-            ));
+        if let Some(busy) = self.stake_busy_reason() {
+            return Err(busy);
         }
         if amount == 0 {
             return Err("nothing to stake".into());
@@ -151,57 +203,120 @@ impl MinerState {
                 fmt_hemi_ceil(amount)
             ));
         }
-        self.stake_action = Some(StakeActionView {
-            amount,
-            origin: origin.to_string(),
-            stage: match self.stake_hold_reason() {
-                Some(why) => StakeStage::Waiting(why),
-                None => StakeStage::Sending,
-            },
-        });
+        let stage = match self.stake_hold_reason() {
+            Some(why) => StakeStage::Waiting(why),
+            None => StakeStage::Sending,
+        };
+        set_action(
+            self,
+            Some(StakeActionView {
+                amount,
+                origin: origin.to_string(),
+                stage,
+            }),
+        );
         Ok(())
     }
 }
 
-/// Run a stake of `amount` asked for by `origin`: start it ([`MinerState::begin_stake`]), wait while
-/// a fulfil or release is being sent ([`MinerState::stake_hold_reason`], at most `hold.max_wait`),
-/// then `send` it. `Ok` with the stake transaction's hash (`None`: it landed without its receipt
-/// being seen), `Err` with why nothing (or not all) was done. The stake under way is cleared either
-/// way.
-pub async fn run_stake<F, Fut>(
+/// The stake under way, mirrored outside the shared state for the force exit, which cannot wait
+/// for its lock (`stake_in_flight`).
+static IN_FLIGHT: Mutex<Option<StakeActionView>> = Mutex::new(None);
+
+fn set_action(s: &mut MinerState, action: Option<StakeActionView>) {
+    *IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner()) = action.clone();
+    s.stake_action = action;
+}
+
+fn set_stage(s: &mut MinerState, stage: StakeStage) {
+    if let Some(a) = s.stake_action.as_mut() {
+        a.stage = stage;
+    }
+    let action = s.stake_action.clone();
+    set_action(s, action);
+}
+
+/// The stake under way in this process, read without the shared state's lock (the force exit).
+pub fn stake_in_flight() -> Option<StakeActionView> {
+    IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// How a stake through the miner ended when it did not stake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StakeError {
+    /// Nothing was staked: refused, not sent, or definitely failed.
+    Refused(String),
+    /// The stake was sent and not yet seen to land or fail: it may still land.
+    Unknown(String),
+}
+
+impl StakeError {
+    /// Why, in words.
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Refused(why) | Self::Unknown(why) => why,
+        }
+    }
+}
+
+impl std::fmt::Display for StakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text())
+    }
+}
+
+/// What a stake's send reports when it did not stake ([`run_stake`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendFailure {
+    /// Nothing was staked (a refusal, a failed send, a mined revert).
+    Refused(String),
+    /// The stake was sent as `tx` at `nonce` and its receipt was not seen in time: it may still
+    /// land. `staked_before`: the staked total read just before it was sent.
+    Unobserved {
+        tx: B256,
+        nonce: u64,
+        staked_before: Option<u128>,
+        why: String,
+    },
+}
+
+impl SendFailure {
+    /// Why, in words.
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Refused(why) | Self::Unobserved { why, .. } => why,
+        }
+    }
+}
+
+/// Wait while a fulfil or release is being sent (at most `hold.max_wait` since `started`), or say
+/// why nothing is sent (the miner began to stop, or the wait ran out). Marks the stake `Sending`
+/// once nothing holds it.
+async fn hold_until_clear(
     state: &SharedState,
     amount: u128,
-    origin: &str,
     hold: HoldPolicy,
-    send: F,
-) -> Result<Option<B256>, String>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<Option<B256>, String>>,
-{
-    state.write().await.begin_stake(amount, origin)?;
-    let started = Instant::now();
-    let mut said = false;
-    let held = loop {
+    started: Instant,
+    said: &mut bool,
+) -> Result<(), String> {
+    loop {
         let mut s = state.write().await;
         if s.stopping() {
-            break Err("the miner began to stop; nothing was sent".to_string());
+            return Err("the miner began to stop; nothing was sent".to_string());
         }
         let Some(why) = s.stake_hold_reason() else {
-            if let Some(a) = s.stake_action.as_mut() {
-                a.stage = StakeStage::Sending;
-            }
-            break Ok(());
+            set_stage(&mut s, StakeStage::Sending);
+            return Ok(());
         };
         if started.elapsed() >= hold.max_wait {
-            break Err(format!(
+            return Err(format!(
                 "waited {} min for the fulfils and releases being sent to finish ({why}); \
                  nothing was sent, try again later",
                 hold.max_wait.as_secs().div_ceil(60)
             ));
         }
-        if !said {
-            said = true;
+        if !*said {
+            *said = true;
             s.add_log(
                 LogLevel::Info,
                 format!(
@@ -211,44 +326,285 @@ where
                 ),
             );
         }
-        if let Some(a) = s.stake_action.as_mut() {
-            a.stage = StakeStage::Waiting(why);
-        }
+        set_stage(&mut s, StakeStage::Waiting(why));
         drop(s);
         tokio::time::sleep(hold.poll).await;
-    };
-    let out = match held {
+    }
+}
+
+/// Run a stake of `amount` asked for by `origin`: start it ([`MinerState::begin_stake`]), wait while
+/// a fulfil or release is being sent ([`MinerState::stake_hold_reason`], at most `hold.max_wait`),
+/// `prepare` (the deployment check), look again (a fulfil may have begun meanwhile), then `send`
+/// it. `Ok` with the stake transaction's hash (`None`: it landed without its receipt being seen),
+/// `Err` with why nothing (or not all) was done. The stake under way is cleared, except when it was
+/// sent and its receipt not seen ([`SendFailure::Unobserved`]): it stays `Pending`, and no other
+/// stake starts, until [`resolve_pending`] clears it.
+pub async fn run_stake<P, PFut, F, Fut>(
+    state: &SharedState,
+    amount: u128,
+    origin: &str,
+    hold: HoldPolicy,
+    prepare: P,
+    send: F,
+) -> Result<Option<B256>, SendFailure>
+where
+    P: FnOnce() -> PFut,
+    PFut: Future<Output = Result<(), String>>,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Option<B256>, SendFailure>>,
+{
+    state
+        .write()
+        .await
+        .begin_stake(amount, origin)
+        .map_err(SendFailure::Refused)?;
+    let started = Instant::now();
+    let mut said = false;
+    let mut cleared = hold_until_clear(state, amount, hold, started, &mut said).await;
+    if cleared.is_ok() {
+        cleared = match prepare().await {
+            // Right before the send: the check above may be a while ago.
+            Ok(()) => hold_until_clear(state, amount, hold, started, &mut said).await,
+            Err(e) => Err(e),
+        };
+    }
+    let out = match cleared {
         Ok(()) => send().await,
-        Err(e) => Err(e),
+        Err(e) => Err(SendFailure::Refused(e)),
     };
-    state.write().await.stake_action = None;
+    let mut s = state.write().await;
+    match &out {
+        Err(SendFailure::Unobserved { tx, .. }) => set_stage(&mut s, StakeStage::Pending(*tx)),
+        _ => set_action(&mut s, None),
+    }
     out
 }
 
+/// How a stake whose receipt was not seen is looked at again.
+#[derive(Debug, Clone, Copy)]
+pub struct PendingPolicy {
+    /// How often.
+    pub poll: Duration,
+    /// How long before staking opens again with it still unknown (said in the log).
+    pub max_wait: Duration,
+}
+
+/// The miner's: a stake left in the mempool is usually mined or replaced within minutes (the
+/// miner's own later transactions resolve its nonce).
+pub const PENDING: PendingPolicy = PendingPolicy {
+    poll: Duration::from_secs(15),
+    max_wait: Duration::from_secs(30 * 60),
+};
+
+/// What a look at a pending stake found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingCheck {
+    /// It landed (its receipt, or the staked total rose by it).
+    Landed,
+    /// It cannot land now (why).
+    Failed(String),
+    /// Not known yet.
+    Unknown,
+}
+
+/// Look at the pending stake `tx` with `probe` every `policy.poll` until it is seen to land or
+/// fail, or `policy.max_wait` passes; then clear it (staking opens again) and say how it ended in
+/// the activity log. What it found.
+pub async fn resolve_pending<F, Fut>(
+    state: &SharedState,
+    amount: u128,
+    tx: B256,
+    policy: PendingPolicy,
+    mut probe: F,
+) -> PendingCheck
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = PendingCheck>,
+{
+    let started = Instant::now();
+    let found = loop {
+        tokio::time::sleep(policy.poll).await;
+        match probe().await {
+            PendingCheck::Unknown if started.elapsed() < policy.max_wait => {}
+            other => break other,
+        }
+    };
+    let mut s = state.write().await;
+    if matches!(
+        s.stake_action.as_ref().map(|a| &a.stage),
+        Some(StakeStage::Pending(t)) if *t == tx
+    ) {
+        set_action(&mut s, None);
+    }
+    let hemi = fmt_hemi_ceil(amount);
+    match &found {
+        PendingCheck::Landed => s.add_log(
+            LogLevel::Success,
+            format!(
+                "Stake: the stake of {hemi} HEMI (tx {tx:#x}) landed. It comes back only 7 days \
+                 after an unstake."
+            ),
+        ),
+        PendingCheck::Failed(why) => s.add_log(
+            LogLevel::Warn,
+            format!(
+                "Stake of {hemi} HEMI (tx {tx:#x}) did not land: {why}. Staking is open again."
+            ),
+        ),
+        PendingCheck::Unknown => s.add_log(
+            LogLevel::Warn,
+            format!(
+                "Stake of {hemi} HEMI (tx {tx:#x}): still not seen to land or fail after {} min. \
+                 Staking is open again: check `zkminer status` (the staked total) before staking \
+                 more, or the same HEMI may be staked twice.",
+                policy.max_wait.as_secs().div_ceil(60)
+            ),
+        ),
+    }
+    found
+}
+
+/// Where the pending stake `tx` (sent at `nonce`, with `before` staked just before) stands: its
+/// receipt, the account's nonce, and the staked total.
+async fn probe_pending(
+    client: &ChainClient,
+    tx: B256,
+    nonce: u64,
+    before: Option<u128>,
+    amount: u128,
+) -> PendingCheck {
+    use zkminer_chain::staking::StakeTxState;
+    let total_rose = || async {
+        match before {
+            Some(b) => client
+                .get_stake_info(client.address)
+                .await
+                .is_ok_and(|i| i.total_staked >= b.saturating_add(amount)),
+            None => false,
+        }
+    };
+    match client.stake_tx_state(tx, nonce).await {
+        Ok(StakeTxState::Mined { success: true }) => PendingCheck::Landed,
+        Ok(StakeTxState::Mined { success: false }) => PendingCheck::Failed(
+            "it was mined but reverted (its gas is spent, no HEMI moved)".into(),
+        ),
+        Ok(StakeTxState::Replaced) if !total_rose().await => PendingCheck::Failed(
+            "another transaction of this account took its nonce, so it can no longer land (no \
+             HEMI moved; an allowance its approve gave is used by the next stake)"
+                .into(),
+        ),
+        Ok(StakeTxState::Replaced) => PendingCheck::Landed,
+        Ok(StakeTxState::Pending) | Err(_) => {
+            if total_rose().await {
+                PendingCheck::Landed
+            } else {
+                PendingCheck::Unknown
+            }
+        }
+    }
+}
+
+/// How long the stop waits for a stake being sent: the approve's and the stake's receipt waits and
+/// the reads around them.
+pub const STOP_WAIT: Duration =
+    Duration::from_secs(2 * zkminer_chain::tx::TX_RECEIPT_TIMEOUT.as_secs() + 60);
+
+/// At a stop: wait (at most `max`) while a stake is waiting or being sent, and return the stake
+/// still outstanding then (`None`: none, or none sent).
+pub async fn wait_for_stake_send(
+    state: &SharedState,
+    max: Duration,
+    poll: Duration,
+) -> Option<StakeActionView> {
+    let started = Instant::now();
+    loop {
+        let action = state.read().await.stake_action.clone();
+        match action {
+            Some(a) if !matches!(a.stage, StakeStage::Pending(_)) && started.elapsed() < max => {
+                tokio::time::sleep(poll).await;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// What to tell the operator of a stake the miner exits with (`None`: nothing of it was sent).
+pub fn outstanding_note(a: &StakeActionView) -> Option<String> {
+    let hemi = fmt_hemi_ceil(a.amount);
+    match &a.stage {
+        StakeStage::Waiting(_) => None,
+        StakeStage::Sending => Some(format!(
+            "The miner exits while a stake of {hemi} HEMI ({}) was being sent: its approve may \
+             have left the staking contract an allowance of up to {hemi} HEMI, and the stake may \
+             still land. Check `zkminer status` (the staked total) before staking again; the next \
+             stake uses the allowance.",
+            a.origin
+        )),
+        StakeStage::Pending(tx) => Some(format!(
+            "The miner exits with a stake of {hemi} HEMI ({}, tx {tx:#x}) sent but not seen to \
+             land or fail: it may still land. Check `zkminer status` (the staked total) before \
+             staking again.",
+            a.origin
+        )),
+    }
+}
+
 /// [`run_stake`] through the miner's `client`: refuses a watch-only client, checks the deployment
-/// `zkminer run` checks, approves (when the allowance is short) and stakes, then reads the stake and
-/// balance back and says how it went in the activity log. What the caller shows: the outcome in
-/// words.
+/// `zkminer run` checks, approves (when the allowance is short) and stakes, keeping the gas the
+/// held locks' fulfils need, then reads the stake and balance back and says how it went in the
+/// activity log. What the caller shows: the outcome in words.
+///
+/// A stake whose receipt is not seen in time is [`StakeError::Unknown`]: it stays pending (no
+/// other stake starts) while a task looks at it again ([`resolve_pending`]).
+///
+/// Fees: the approve and the stake are priced at `base_fees()`, the price a fulfil's fee ladder
+/// starts at (`fulfill_job`'s first attempt), so neither is priced below a fulfil sent at the same
+/// time. Residual risk: a fulfil that starts after fees rose can sit behind a stake still unmined
+/// at the lower price (a lower nonce) until it mines or the nonce watchdog replaces it; the hold
+/// and its re-check right before the send keep that window to the approve and stake themselves.
 pub async fn stake_with_client(
     state: &SharedState,
     client: &ChainClient,
     amount: u128,
     origin: &str,
-) -> Result<String, String> {
+) -> Result<String, StakeError> {
     if client.is_watch_only() {
-        return Err("a watch-only miner signs nothing; nothing was sent".into());
+        return Err(StakeError::Refused(
+            "a watch-only miner signs nothing; nothing was sent".into(),
+        ));
     }
-    let sent = run_stake(state, amount, origin, HOLD, || async {
+    let prepare = || async {
         // Not into a deployment `zkminer run` would refuse: the same check `zkminer stake` makes.
-        client.verify_deployment().await.map_err(|e| {
+        client.verify_deployment().await.map(|_| ()).map_err(|e| {
             format!("the configured deployment did not pass its check, so nothing was sent: {e:#}")
-        })?;
-        client
-            .approve_and_stake(amount)
+        })
+    };
+    let send = || async {
+        let before = client
+            .get_stake_info(client.address)
             .await
-            .map_err(|e| format!("{e:#}"))
-    })
-    .await;
+            .ok()
+            .map(|s| s.total_staked);
+        let held = state.read().await.locks_held();
+        client
+            .approve_and_stake_beside_locks(amount, held)
+            .await
+            .map_err(|e| {
+                match e
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<zkminer_chain::staking::StakeUnobserved>())
+                {
+                    Some(u) => SendFailure::Unobserved {
+                        tx: u.tx_hash,
+                        nonce: u.nonce,
+                        staked_before: before,
+                        why: format!("{e:#}"),
+                    },
+                    None => SendFailure::Refused(format!("{e:#}")),
+                }
+            })
+    };
+    let sent = run_stake(state, amount, origin, HOLD, prepare, send).await;
     match sent {
         Ok(hash) => {
             let stake = client.get_stake_info(client.address).await.ok();
@@ -280,12 +636,48 @@ pub async fn stake_with_client(
             }
             Ok(done)
         }
-        Err(e) => {
+        Err(SendFailure::Unobserved {
+            tx,
+            nonce,
+            staked_before,
+            ..
+        }) => {
+            let why = format!(
+                "the stake of {} HEMI was sent (tx {tx:#x}) but its receipt was not seen in time: \
+                 it may still land. The miner sends no other stake until it knows; check `zkminer \
+                 status` (the staked total) before staking again",
+                fmt_hemi_ceil(amount)
+            );
+            state
+                .write()
+                .await
+                .add_log(LogLevel::Warn, format!("Stake not confirmed: {why}."));
+            let (state, client) = (state.clone(), client.clone());
+            tokio::spawn(async move {
+                let found = resolve_pending(&state, amount, tx, PENDING, || {
+                    probe_pending(&client, tx, nonce, staked_before, amount)
+                })
+                .await;
+                if found == PendingCheck::Landed {
+                    let stake = client.get_stake_info(client.address).await.ok();
+                    let balance = client.get_hemi_balance(client.address).await.ok();
+                    let mut s = state.write().await;
+                    if let Some(stake) = stake {
+                        s.stake_info = Some(stake);
+                    }
+                    if let Some(balance) = balance {
+                        s.hemi_balance = u128::try_from(balance).unwrap_or(u128::MAX);
+                    }
+                }
+            });
+            Err(StakeError::Unknown(why))
+        }
+        Err(SendFailure::Refused(e)) => {
             state.write().await.add_log(
                 LogLevel::Error,
                 format!("Stake of {} HEMI not done: {e}", fmt_hemi_ceil(amount)),
             );
-            Err(e)
+            Err(StakeError::Refused(e))
         }
     }
 }
@@ -458,6 +850,11 @@ mod tests {
         assert_eq!(s.stake_hold_reason(), None);
     }
 
+    /// A deployment check that passes at once.
+    async fn ready() -> Result<(), String> {
+        Ok(())
+    }
+
     const FAST: HoldPolicy = HoldPolicy {
         poll: Duration::from_millis(10),
         max_wait: Duration::from_secs(20),
@@ -477,7 +874,7 @@ mod tests {
         let flag = sent.clone();
         let st = state.clone();
         let task = tokio::spawn(async move {
-            run_stake(&st, 10 * H, "the Wallet tab", FAST, || async move {
+            run_stake(&st, 10 * H, "the Wallet tab", FAST, ready, || async move {
                 flag.store(true, Ordering::SeqCst);
                 Ok(Some(B256::repeat_byte(9)))
             })
@@ -497,8 +894,11 @@ mod tests {
             );
         }
         // A second stake meanwhile is refused, not queued.
-        let second = run_stake(&state, H, "`zkminer stake`", FAST, || async { Ok(None) }).await;
-        assert!(second.unwrap_err().contains("already under way"));
+        let second = run_stake(&state, H, "`zkminer stake`", FAST, ready, || async {
+            Ok(None)
+        })
+        .await;
+        assert!(second.unwrap_err().text().contains("already under way"));
         state.write().await.active_jobs[0].status = MinerJobStatus::Fulfilled { payout: 0 };
         let out = task.await.unwrap();
         assert_eq!(out, Ok(Some(B256::repeat_byte(9))));
@@ -519,21 +919,224 @@ mod tests {
             poll: Duration::from_millis(10),
             max_wait: Duration::from_millis(50),
         };
-        let out = run_stake(&state, H, "x", short, || async {
+        let out = run_stake(&state, H, "x", short, ready, || async {
             panic!("must not send");
         })
         .await;
-        assert!(out.unwrap_err().contains("nothing was sent"));
+        assert!(out.unwrap_err().text().contains("nothing was sent"));
         assert_eq!(state.read().await.stake_action, None);
         let st = state.clone();
         let task = tokio::spawn(async move {
-            run_stake(&st, H, "x", FAST, || async {
+            run_stake(&st, H, "x", FAST, ready, || async {
                 panic!("must not send");
             })
             .await
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         state.write().await.stop_request = Some(crate::state::StopMode::Drain);
-        assert!(task.await.unwrap().unwrap_err().contains("began to stop"));
+        assert!(task
+            .await
+            .unwrap()
+            .unwrap_err()
+            .text()
+            .contains("began to stop"));
+    }
+    fn unobserved(tx: u8) -> SendFailure {
+        SendFailure::Unobserved {
+            tx: B256::repeat_byte(tx),
+            nonce: 7,
+            staked_before: Some(100 * H),
+            why: "stake receipt not confirmed".into(),
+        }
+    }
+
+    const QUICK: PendingPolicy = PendingPolicy {
+        poll: Duration::from_millis(5),
+        max_wait: Duration::from_secs(20),
+    };
+
+    /// A stake sent whose receipt was not seen stays pending: a second stake is refused with why
+    /// (it may still land), until a later look sees it land; then staking opens again.
+    #[tokio::test]
+    async fn an_unseen_stake_stays_pending_until_it_is_seen_to_land() {
+        let state = crate::state::new_shared_state();
+        *state.write().await = state_with(100 * H);
+        let out = run_stake(&state, 10 * H, "`zkminer stake`", FAST, ready, || async {
+            Err(unobserved(5))
+        })
+        .await;
+        assert!(
+            matches!(out, Err(SendFailure::Unobserved { .. })),
+            "{out:?}"
+        );
+        {
+            let s = state.read().await;
+            let a = s.stake_action.as_ref().expect("kept while unknown");
+            assert_eq!(a.stage, StakeStage::Pending(B256::repeat_byte(5)));
+        }
+        let again = run_stake(&state, H, "the Wallet tab", FAST, ready, || async {
+            panic!("a second stake must not be sent while the first may still land");
+        })
+        .await
+        .unwrap_err();
+        assert!(again.text().contains("may still land"), "{}", again.text());
+        // Unknown twice, then landed: cleared only then.
+        let looks = std::sync::atomic::AtomicU32::new(0);
+        let found = resolve_pending(&state, 10 * H, B256::repeat_byte(5), QUICK, || async {
+            if looks.fetch_add(1, Ordering::SeqCst) < 2 {
+                PendingCheck::Unknown
+            } else {
+                PendingCheck::Landed
+            }
+        })
+        .await;
+        assert_eq!(found, PendingCheck::Landed);
+        assert_eq!(looks.load(Ordering::SeqCst), 3);
+        let s = state.read().await;
+        assert_eq!(s.stake_action, None, "staking opens again");
+        assert!(s.activity_log.iter().any(|l| l.message.contains("landed")));
+    }
+
+    /// A pending stake seen to fail, or still unknown after the bound, is cleared too, and the log
+    /// says which (the unknown one: check before staking more).
+    #[tokio::test]
+    async fn a_pending_stake_that_fails_or_stays_unknown_is_cleared_with_why() {
+        let state = crate::state::new_shared_state();
+        *state.write().await = state_with(100 * H);
+        let _ = run_stake(&state, H, "x", FAST, ready, || async { Err(unobserved(6)) }).await;
+        let found = resolve_pending(&state, H, B256::repeat_byte(6), QUICK, || async {
+            PendingCheck::Failed("another transaction took its nonce".into())
+        })
+        .await;
+        assert!(matches!(found, PendingCheck::Failed(_)));
+        assert_eq!(state.read().await.stake_action, None);
+        let _ = run_stake(&state, H, "x", FAST, ready, || async { Err(unobserved(7)) }).await;
+        let bounded = PendingPolicy {
+            poll: Duration::from_millis(5),
+            max_wait: Duration::from_millis(30),
+        };
+        let found = resolve_pending(&state, H, B256::repeat_byte(7), bounded, || async {
+            PendingCheck::Unknown
+        })
+        .await;
+        assert_eq!(found, PendingCheck::Unknown);
+        let s = state.read().await;
+        assert_eq!(s.stake_action, None);
+        assert!(s
+            .activity_log
+            .iter()
+            .any(|l| l.message.contains("may be staked twice")));
+    }
+
+    /// A fulfil that begins while the deployment is checked holds the send: the hold is looked at
+    /// again right before it.
+    #[tokio::test]
+    async fn the_hold_is_checked_again_right_before_the_send() {
+        let state = crate::state::new_shared_state();
+        *state.write().await = state_with(100 * H);
+        let sent = Arc::new(AtomicBool::new(false));
+        let (st, flag) = (state.clone(), sent.clone());
+        let task = tokio::spawn(async move {
+            let st2 = st.clone();
+            run_stake(
+                &st,
+                H,
+                "x",
+                FAST,
+                || async move {
+                    st2.write()
+                        .await
+                        .active_jobs
+                        .push(job(8, MinerJobStatus::Submitting));
+                    Ok(())
+                },
+                || async move {
+                    flag.store(true, Ordering::SeqCst);
+                    Ok(None)
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !sent.load(Ordering::SeqCst),
+            "sent while a fulfil was being sent"
+        );
+        assert!(matches!(
+            state.read().await.stake_action.as_ref().unwrap().stage,
+            StakeStage::Waiting(_)
+        ));
+        state.write().await.active_jobs[0].status = MinerJobStatus::Fulfilled { payout: 0 };
+        assert_eq!(task.await.unwrap(), Ok(None));
+        assert!(sent.load(Ordering::SeqCst));
+    }
+
+    /// The stop waits for a stake being sent (bounded), not for a pending one, and says what is
+    /// left: an allowance and a stake that may still land, or nothing when nothing was sent.
+    #[tokio::test]
+    async fn the_stop_waits_for_a_stake_being_sent() {
+        let state = crate::state::new_shared_state();
+        *state.write().await = state_with(100 * H);
+        state
+            .write()
+            .await
+            .begin_stake(H, "the Wallet tab")
+            .unwrap();
+        let st = state.clone();
+        let clear = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            st.write().await.stake_action = None;
+        });
+        let t = Instant::now();
+        let left =
+            wait_for_stake_send(&state, Duration::from_secs(20), Duration::from_millis(5)).await;
+        assert_eq!(left, None);
+        assert!(t.elapsed() >= Duration::from_millis(100), "it waited");
+        clear.await.unwrap();
+        // Still sending at the bound: returned, with what to check.
+        state
+            .write()
+            .await
+            .begin_stake(H, "the Wallet tab")
+            .unwrap();
+        let left = wait_for_stake_send(&state, Duration::from_millis(30), Duration::from_millis(5))
+            .await
+            .expect("still sending");
+        let note = outstanding_note(&left).unwrap();
+        assert!(
+            note.contains("allowance") && note.contains("zkminer status"),
+            "{note}"
+        );
+        // Pending: not waited for.
+        state.write().await.stake_action.as_mut().unwrap().stage =
+            StakeStage::Pending(B256::repeat_byte(1));
+        let t = Instant::now();
+        let left = wait_for_stake_send(&state, Duration::from_secs(20), Duration::from_millis(5))
+            .await
+            .unwrap();
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert!(outstanding_note(&left).unwrap().contains("may still land"));
+        let waiting = StakeActionView {
+            stage: StakeStage::Waiting("x".into()),
+            ..left
+        };
+        assert_eq!(outstanding_note(&waiting), None, "nothing was sent");
+    }
+
+    /// Locks held or kept and claims on their way count; finished jobs and other notes do not.
+    #[test]
+    fn locks_held_counts_what_may_still_send_a_fulfil() {
+        let mut s = state_with(100 * H);
+        s.active_jobs.push(job(1, MinerJobStatus::Queued));
+        s.active_jobs.push(job(2, MinerJobStatus::Submitting));
+        s.active_jobs
+            .push(job(3, MinerJobStatus::Fulfilled { payout: 0 }));
+        s.kept_locks.push(job(6, MinerJobStatus::Queued));
+        s.open_jobs.push(job(4, MinerJobStatus::Open));
+        s.set_job_note(B256::repeat_byte(4), JobNoteKind::Claim, "claiming");
+        s.set_job_note(B256::repeat_byte(1), JobNoteKind::Claim, "claimed");
+        s.set_job_note(B256::repeat_byte(5), JobNoteKind::Release, "releasing");
+        // Jobs 1, 2 (held), 6 (kept) and 4 (claiming); 1's claim note is not counted twice.
+        assert_eq!(s.locks_held(), 4);
     }
 }

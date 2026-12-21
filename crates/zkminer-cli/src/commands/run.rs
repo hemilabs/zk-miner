@@ -733,6 +733,13 @@ pub(crate) fn force_exit() -> ! {
             )
         }
     ));
+    // A stake being sent or not yet confirmed: say what to check, and answer its request.
+    if let Some(left) = zkminer_tui::stake::stake_in_flight() {
+        if let Some(note) = zkminer_tui::stake::outstanding_note(&left) {
+            let _ = writeln_err(&note);
+        }
+        super::stake_request::answer_unfinished(&left);
+    }
     // Reap workers first. SP1's `sp1-gpu-server` is a GRANDCHILD that does NOT die with us; it can
     // keep ~11.5 GB of VRAM allocated after the parent exited.
     //
@@ -6796,6 +6803,40 @@ pub async fn run(
             }
         }
         break;
+    }
+
+    // A stake being sent (`[s]`, `zkminer stake`): exiting between its approve and its stake
+    // leaves an allowance and no answer, so wait for it (bounded by the stake flow's own receipt
+    // waits). No new one starts while the miner stops; one waiting for a fulfil gives up within a
+    // second. What is left then is said, and its request answered.
+    if state
+        .read()
+        .await
+        .stake_action
+        .as_ref()
+        .is_some_and(|a| !matches!(a.stage, zkminer_tui::state::StakeStage::Pending(_)))
+    {
+        shutdown_status(
+            &state,
+            headless,
+            "waiting for the stake being sent...".to_string(),
+        )
+        .await;
+    }
+    if let Some(left) = zkminer_tui::stake::wait_for_stake_send(
+        &state,
+        zkminer_tui::stake::STOP_WAIT,
+        std::time::Duration::from_millis(500),
+    )
+    .await
+    {
+        if let Some(note) = zkminer_tui::stake::outstanding_note(&left) {
+            tracing::warn!("{note}");
+            if !headless {
+                shutdown_say(&state, note).await;
+            }
+        }
+        super::stake_request::answer_unfinished(&left);
     }
 
     // An exit on purpose: the proofs still running did not end in a crash.

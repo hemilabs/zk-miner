@@ -274,6 +274,10 @@ pub(crate) fn action_lines(state: &MinerState) -> Vec<Line<'static>> {
                 format!("waiting: {why}; it is sent once no fulfil or release is being sent")
             }
             StakeStage::Sending => "approving (if needed) and staking...".to_string(),
+            StakeStage::Pending(tx) => format!(
+                "sent (tx {tx:#x}), its receipt not seen yet: it may still land; no other stake \
+                 until it is known"
+            ),
         };
         lines.push(Line::from(vec![
             Span::styled(

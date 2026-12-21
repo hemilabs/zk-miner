@@ -540,10 +540,17 @@ fn wallet_stake_key(state: &mut MinerState, armed: Option<u128>) -> PostKeyActio
         return PostKeyAction::WalletStake { amount };
     }
     if let Some(a) = &state.stake_action {
-        state.wallet_stake_note = Some(format!(
-            "A stake of {} HEMI is already under way; one at a time.",
-            fmt_hemi_ceil(a.amount)
-        ));
+        state.wallet_stake_note = Some(match &a.stage {
+            crate::state::StakeStage::Pending(_) => format!(
+                "A stake of {} HEMI was sent and has not been seen to land yet; no other stake \
+                 until it is known.",
+                fmt_hemi_ceil(a.amount)
+            ),
+            _ => format!(
+                "A stake of {} HEMI is already under way; one at a time.",
+                fmt_hemi_ceil(a.amount)
+            ),
+        });
         return PostKeyAction::None;
     }
     let Some(offer) = state.stake_suggestion() else {
@@ -1003,7 +1010,7 @@ async fn setup_stake_async(state: SharedState, chain_client: std::sync::Arc<Opti
             s.setup_status
                 .refresh_from_balances(eth, need, hemi, stake.as_ref());
         }
-        Err(e) => s.setup_status.last_error = Some(e),
+        Err(e) => s.setup_status.last_error = Some(e.to_string()),
     }
 }
 
@@ -1019,6 +1026,7 @@ async fn wallet_stake_async(
         Some(client) => {
             match crate::stake::stake_with_client(&state, client, amount, "the Wallet tab").await {
                 Ok(done) => format!("Done: {done}"),
+                Err(e @ crate::stake::StakeError::Unknown(_)) => format!("Not confirmed: {e}"),
                 Err(e) => format!("Not staked: {e}"),
             }
         }

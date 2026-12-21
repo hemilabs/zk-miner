@@ -9,8 +9,9 @@
 //! for its own address and chain, at most a few minutes old, no stake already under way, and an
 //! amount no more than the wallet holds and no more than what holds claims back or one more job at
 //! once needs (`MinerState::stake_request_cap`) — logs it as a page (`STAKE-REQUEST`), stakes, and
-//! answers in `~/.zkminer/stake-response.<id>`: `ok: <what was staked, the transaction>` or
-//! `refused: <why>`. A larger stake is for `zkminer stake` with the miner stopped, which asks on
+//! answers in `~/.zkminer/stake-response.<id>`: `ok: <what was staked, the transaction>`,
+//! `refused: <why>` (nothing staked), or `unknown: <why>` (sent, and not yet seen to land or fail:
+//! it may still land). A larger stake is for `zkminer stake` with the miner stopped, which asks on
 //! its own. Anyone who can write `~/.zkminer` can already stop the miner; the cap bounds what such a
 //! file could move, and only into this prover's own stake.
 
@@ -18,8 +19,10 @@ use alloy::primitives::Address;
 use anyhow::{bail, Context, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use zkminer_chain::staking::fmt_hemi_ceil;
+use zkminer_tui::stake::StakeError;
 
 use super::run::zkminer_home;
 
@@ -287,17 +290,58 @@ pub(crate) fn vet(req: &StakeRequest, miner: &MinerView) -> Result<(), String> {
     Ok(())
 }
 
-/// Answer request `id` in `home` (tmp + rename, so it is never read half-written).
-pub(crate) fn write_response(home: &Path, id: &str, answer: &Result<String, String>) {
+/// Answer request `id` in `home`: written in full to a temp file of this request's own (created
+/// new, private), then renamed into place, so it is never read half-written and two answers being
+/// written at once (one stake's, and a refusal of another request meanwhile) cannot swap.
+pub(crate) fn write_response(home: &Path, id: &str, answer: &Result<String, StakeError>) {
     let text = match answer {
         Ok(what) => format!("ok: {what}"),
-        Err(why) => format!("refused: {why}"),
+        Err(StakeError::Refused(why)) => format!("refused: {why}"),
+        Err(StakeError::Unknown(why)) => format!("unknown: {why}"),
     };
     let path = response_path_in(home, id);
-    let tmp = home.join(format!("stake-response.tmp{}", std::process::id()));
-    if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)) {
+    let tmp = home.join(format!("stake-response.{id}.tmp"));
+    let written = (|| {
+        // One left by a miner that died mid-write is this request's own: replace it.
+        let _ = std::fs::remove_file(&tmp);
+        let mut file = zkminer_config::wallet::create_private(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &path)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
         tracing::warn!("cannot answer the stake request in {}: {e}", path.display());
     }
+}
+
+/// The id of the request whose stake is under way, until it is answered: a stop that ends the
+/// miner before the stake does answers it ([`answer_unfinished`]).
+static ANSWERING: Mutex<Option<String>> = Mutex::new(None);
+
+fn answering() -> std::sync::MutexGuard<'static, Option<String>> {
+    ANSWERING.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The miner exits with a stake under way (`action`, from `zkminer_tui::stake`): answer the
+/// request it was for, if any (`unknown:` once something was sent, `refused:` before), so
+/// `zkminer stake` says what to check instead of waiting for a miner that is gone.
+pub(crate) fn answer_unfinished(action: &zkminer_tui::state::StakeActionView) {
+    answer_unfinished_in(&zkminer_home(), action);
+}
+
+fn answer_unfinished_in(home: &Path, action: &zkminer_tui::state::StakeActionView) {
+    let Some(id) = answering().take() else {
+        return;
+    };
+    let answer = match zkminer_tui::stake::outstanding_note(action) {
+        Some(note) => StakeError::Unknown(note),
+        None => StakeError::Refused(
+            "the miner stopped before sending the stake; nothing was sent".into(),
+        ),
+    };
+    write_response(home, &id, &Err(answer));
 }
 
 /// A stake request left from before this miner started is not this miner's to act on: remove it
@@ -344,7 +388,7 @@ pub(crate) fn spawn_watcher(
                 Taken::Unusable { id, why } => {
                     tracing::warn!("ignored a stake request: {why}");
                     if let Some(id) = id {
-                        write_response(&home, &id, &Err(why));
+                        write_response(&home, &id, &Err(StakeError::Refused(why)));
                     }
                     continue;
                 }
@@ -361,28 +405,14 @@ pub(crate) fn spawn_watcher(
                     "refused a `zkminer stake` request for {} HEMI: {why}",
                     fmt_hemi_ceil(req.amount)
                 );
-                write_response(&home, &req.id, &Err(why));
+                write_response(&home, &req.id, &Err(StakeError::Refused(why)));
                 continue;
             }
-            // Refused at once when another stake is under way (one at a time): only one that may
-            // go ahead is paged.
-            if let Some(busy) = state
-                .read()
-                .await
-                .stake_action
-                .as_ref()
-                .map(|a| (a.amount, a.origin.clone()))
-            {
-                write_response(
-                    &home,
-                    &req.id,
-                    &Err(format!(
-                        "a stake of {} HEMI ({}) is already under way: one at a time; nothing \
-                         was sent",
-                        fmt_hemi_ceil(busy.0),
-                        busy.1
-                    )),
-                );
+            // Refused at once when another stake is under way (one at a time), or one sent may
+            // still land: only one that may go ahead is paged.
+            let busy = state.read().await.stake_busy_reason();
+            if let Some(busy) = busy {
+                write_response(&home, &req.id, &Err(StakeError::Refused(busy)));
                 continue;
             }
             tracing::error!(
@@ -393,6 +423,7 @@ pub(crate) fn spawn_watcher(
             );
             let (client, state, home) = (client.clone(), state.clone(), home.clone());
             tokio::spawn(async move {
+                *answering() = Some(req.id.clone());
                 let answer = zkminer_tui::stake::stake_with_client(
                     &state,
                     &client,
@@ -400,7 +431,18 @@ pub(crate) fn spawn_watcher(
                     "`zkminer stake`",
                 )
                 .await;
-                write_response(&home, &req.id, &answer);
+                // Unless a stop answered it already (`answer_unfinished`).
+                let ours = {
+                    let mut a = answering();
+                    let ours = a.as_deref() == Some(req.id.as_str());
+                    if ours {
+                        *a = None;
+                    }
+                    ours
+                };
+                if ours {
+                    write_response(&home, &req.id, &answer);
+                }
             });
         }
     });
@@ -446,7 +488,7 @@ pub(crate) async fn ask_running_miner(
 }
 
 /// Write `req`, wait for the miner (`running`: whether it still holds the lock) to take it and to
-/// answer, and return the answer (`Err` for a refusal, or no answer).
+/// answer, and return the answer (`Err` for a refusal, a stake not confirmed, or no answer).
 fn send_and_wait(
     home: &Path,
     req: &StakeRequest,
@@ -510,6 +552,12 @@ fn send_and_wait(
     };
     if let Some(why) = answer.strip_prefix("refused: ") {
         bail!("the miner refused the request: {why}");
+    }
+    if let Some(why) = answer.strip_prefix("unknown: ") {
+        bail!(
+            "the miner sent the stake but could not confirm it: {why}. It may still land: check \
+             `zkminer status` (the staked total) before running `zkminer stake` again."
+        );
     }
     Ok(answer.strip_prefix("ok: ").unwrap_or(&answer).to_string())
 }
@@ -655,7 +703,11 @@ mod tests {
         let miner_home = home.clone();
         let miner = std::thread::spawn(move || loop {
             if let Some(Taken::Request(got)) = take_request(&miner_home) {
-                write_response(&miner_home, &got.id, &Err("the wallet holds less".into()));
+                write_response(
+                    &miner_home,
+                    &got.id,
+                    &Err(StakeError::Refused("the wallet holds less".into())),
+                );
                 return got;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -672,5 +724,117 @@ mod tests {
             "{gone}"
         );
         assert!(!stake_request_path_in(&home).exists());
+    }
+    /// A stake sent and not confirmed is answered `unknown:`, and `zkminer stake` says it may still
+    /// land and to check `zkminer status`, not that it was refused.
+    #[test]
+    fn an_unconfirmed_stake_is_not_a_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let r = req(10 * H, unix_now());
+        let miner_home = home.clone();
+        let miner = std::thread::spawn(move || loop {
+            if let Some(Taken::Request(got)) = take_request(&miner_home) {
+                write_response(
+                    &miner_home,
+                    &got.id,
+                    &Err(StakeError::Unknown(
+                        "the stake was sent (tx 0xab) but its receipt was not seen".into(),
+                    )),
+                );
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        });
+        let out = format!("{:#}", send_and_wait(&home, &r, || Ok(true)).unwrap_err());
+        miner.join().unwrap();
+        assert!(!out.contains("refused"), "{out}");
+        assert!(
+            out.contains("could not confirm") && out.contains("may still land"),
+            "{out}"
+        );
+        assert!(out.contains("zkminer status"), "{out}");
+    }
+
+    /// Two answers written at once (a stake's, and the refusal of another request meanwhile) each
+    /// reach their own request: no shared temp file to swap them through.
+    #[test]
+    fn concurrent_answers_do_not_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let writers: Vec<_> = ["a-1", "b-2"]
+            .into_iter()
+            .map(|id| {
+                let home = home.clone();
+                std::thread::spawn(move || {
+                    for n in 0..200 {
+                        let answer = if id == "a-1" {
+                            Ok(format!("{id} {n}"))
+                        } else {
+                            Err(StakeError::Refused(format!("{id} {n}")))
+                        };
+                        write_response(&home, id, &answer);
+                        let got = std::fs::read_to_string(response_path_in(&home, id)).unwrap();
+                        assert!(got.contains(id), "{id} read another's answer: {got}");
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(response_path_in(&home, "a-1")).unwrap(),
+            "ok: a-1 199"
+        );
+        assert_eq!(
+            std::fs::read_to_string(response_path_in(&home, "b-2")).unwrap(),
+            "refused: b-2 199"
+        );
+        // No temp file left behind.
+        let left: Vec<_> = std::fs::read_dir(&home)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+    /// A stop that ends the miner with a stake being sent answers its request `unknown:` (with what
+    /// to check), once; before anything was sent it is a refusal.
+    #[test]
+    fn a_stop_answers_the_request_whose_stake_is_under_way() {
+        use zkminer_tui::state::{StakeActionView, StakeStage};
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let sending = StakeActionView {
+            amount: 10 * H,
+            origin: "`zkminer stake`".into(),
+            stage: StakeStage::Sending,
+        };
+        *answering() = Some("r-1".into());
+        answer_unfinished_in(home, &sending);
+        let got = std::fs::read_to_string(response_path_in(home, "r-1")).unwrap();
+        assert!(
+            got.starts_with("unknown: ") && got.contains("allowance"),
+            "{got}"
+        );
+        // Answered once: nothing attached now.
+        std::fs::remove_file(response_path_in(home, "r-1")).unwrap();
+        answer_unfinished_in(home, &sending);
+        assert!(!response_path_in(home, "r-1").exists());
+        *answering() = Some("r-2".into());
+        answer_unfinished_in(
+            home,
+            &StakeActionView {
+                stage: StakeStage::Waiting("x".into()),
+                ..sending
+            },
+        );
+        let got = std::fs::read_to_string(response_path_in(home, "r-2")).unwrap();
+        assert!(
+            got.starts_with("refused: ") && got.contains("nothing was sent"),
+            "{got}"
+        );
     }
 }

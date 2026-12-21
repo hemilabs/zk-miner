@@ -836,6 +836,10 @@ pub enum StakeStage {
     Waiting(String),
     /// Approving (when the allowance is short) and staking.
     Sending,
+    /// The stake transaction (this hash) was sent and its receipt was not seen in time: it may
+    /// still land, so no other stake starts until it is seen to land or fail
+    /// (`crate::stake::resolve_pending`).
+    Pending(alloy_primitives::B256),
 }
 
 /// The stake `MinerState::stake_suggestion` offers, and why that amount.
