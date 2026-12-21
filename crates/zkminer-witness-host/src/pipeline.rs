@@ -58,7 +58,7 @@ use std::time::{Duration, Instant};
 use alloy_primitives::{keccak256, Address, B256};
 use alloy_sol_types::SolValue;
 use sha2::{Digest, Sha256};
-use zkminer_chain::auction::risc_zero_groth16_v1_id;
+use zkminer_chain::auction::ProofSystem;
 use zkminer_chain::binding::{
     check_journal_binding, marker, JOURNAL_PREFIX_MARKER, PROOF_NONCE_MARKER,
 };
@@ -603,6 +603,17 @@ pub fn binding_served(d: &JobDescriptor, prover: Address) -> Result<(), &'static
     Ok(())
 }
 
+/// Whether witness jobs of `proof_system_id` are served (§5.3): the risc0 ids, whose guest is
+/// executed and proven by the risc0 workers: `risczero.groth16.v1`, the Keccak STARK id
+/// `risczero.keccak-stark.v1.r2` and the hybrid `risczero.groth16+keccak-stark.v1.r2` (one image
+/// id, one execution; only the proof's ending differs).
+pub fn proof_system_served(proof_system_id: B256) -> bool {
+    matches!(
+        ProofSystem::from_id(proof_system_id),
+        Some(ProofSystem::Risc0Groth16 | ProofSystem::Risc0KeccakStark | ProofSystem::Risc0Hybrid)
+    )
+}
+
 /// The host's po2 set, sorted and unique, each a job po2 the worker accepts.
 fn host_po2s(po2s: &[u8]) -> Result<Vec<u8>, String> {
     let mut v = po2s.to_vec();
@@ -651,10 +662,11 @@ async fn static_gates(
             "only builder type 1 (WASM) is served",
         ));
     }
-    if d.proofSystemId != risc_zero_groth16_v1_id() {
+    if !proof_system_served(d.proofSystemId) {
         return Err(skip(
             SkipReason::UnsupportedProofSystem,
-            "only risczero.groth16.v1 is served",
+            "only risczero.groth16.v1, risczero.keccak-stark.v1.r2 and \
+             risczero.groth16+keccak-stark.v1.r2 are served",
         ));
     }
     binding_served(d, job.prover).map_err(|why| skip(SkipReason::UnsupportedBinding, why))?;
@@ -1849,6 +1861,7 @@ pub async fn simulate_witness_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zkminer_chain::auction::risc_zero_groth16_v1_id;
     use zkminer_prover_protocol::WitnessExecutePo2;
 
     fn descriptor(expected: B256, fields: B256, assigned: Address) -> JobDescriptor {
@@ -1870,6 +1883,23 @@ mod tests {
         let mut w = B256::ZERO;
         w.0[..4].copy_from_slice(&v.to_be_bytes());
         w
+    }
+
+    /// The risc0 ids are served (one execution, three endings); SP1, OpenVM, retired and unknown
+    /// ids are not.
+    #[test]
+    fn served_proof_systems() {
+        for p in ProofSystem::ALL {
+            assert_eq!(
+                proof_system_served(p.id()),
+                p.backend() == "risc0",
+                "{}",
+                p.label()
+            );
+        }
+        assert!(proof_system_served(risc_zero_groth16_v1_id()));
+        assert!(!proof_system_served(keccak256("risczero.v1")));
+        assert!(!proof_system_served(B256::ZERO));
     }
 
     #[test]

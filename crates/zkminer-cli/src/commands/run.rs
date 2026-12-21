@@ -10631,7 +10631,11 @@ async fn miner_brain(
         }
         other_backend_in_flight.retain(|j| in_flight.contains_key(j));
         sp1_in_flight.retain(|j| in_flight.contains_key(j));
-        pq_gate::retain_locks(|j| in_flight.contains_key(j));
+        // A witness lock of a Keccak STARK id is the witness runtime's, never in `in_flight`: it
+        // stays counted while that runtime drives it.
+        pq_gate::retain_locks(|j| {
+            in_flight.contains_key(j) || witness_rt.as_ref().is_some_and(|w| w.drives_lock(*j))
+        });
         // Why each job looked at this pass was not claimed (see `DeclineTally`), starting with the
         // ones this filter sets aside before the loop.
         let mut declines = DeclineTally::default();
@@ -16443,44 +16447,14 @@ async fn process_job_lifecycle(
         )
         .await
         .with_context(|| format!("the Keccak STARK stage of {}", short_id(job_id)))?;
-        pq_gate::note_stage(&report);
-        pq_gate::note_verified(job_id);
-        let gas: u64 = report.txs.iter().map(|t| t.gas_used).sum();
-        tracing::info!(
-            "PQ-TIMING {} {}: stage={} gpu_proof={:.1}s rewrap_wall={:.1}s unit_stage={:.1}s \
-             grind={:.1}s grind_on={} host_check={:.2}s upload={:.1}s session_txs={} session_gas={} \
-             fact_block={} total={:.1}s",
-            short_id(job_id),
-            ps.label(),
-            served.label(),
-            proof.duration.as_secs_f64(),
-            report.rewrap_wall_secs,
-            report.unit_stage_secs,
-            report.unit_grind_secs,
-            report.grind_card.as_deref().unwrap_or("cpu"),
-            report.check_secs,
-            report.upload_secs,
-            report.txs.len(),
-            gas,
-            report.fact_block,
-            stage_started.elapsed().as_secs_f64()
+        pq_share::note_stage_done(
+            job_id,
+            ps,
+            served,
+            &report,
+            proof.duration,
+            stage_started.elapsed(),
         );
-        for t in &report.txs {
-            tracing::info!(
-                "PQ-TX {} {} {} from={} nonce={} block={} gas_used={} gas_limit={} bytes={} \
-                 secs={:.1}",
-                short_id(job_id),
-                t.what,
-                t.hash,
-                t.from,
-                t.nonce,
-                t.block,
-                t.gas_used,
-                t.gas_limit,
-                t.bytes,
-                t.secs
-            );
-        }
         seal_bytes = proof_bytes;
     }
 

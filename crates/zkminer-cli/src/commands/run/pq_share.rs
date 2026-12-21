@@ -477,6 +477,57 @@ pub(super) async fn keccak_stark_stage(
     }
 }
 
+/// After a job's Keccak stage, inline or witness: the claim gate learns its timings and that the
+/// job's fact is read back, and the log gets its `PQ-TIMING` line (`proof`: its GPU proof's time;
+/// `total`: the stage's wall time) and a `PQ-TX` line per session transaction.
+pub(super) fn note_stage_done(
+    job_id: B256,
+    ps: ProofSystem,
+    served: Served,
+    report: &StageReport,
+    proof: Duration,
+    total: Duration,
+) {
+    super::pq_gate::note_stage(report);
+    super::pq_gate::note_verified(job_id);
+    let gas: u64 = report.txs.iter().map(|t| t.gas_used).sum();
+    tracing::info!(
+        "PQ-TIMING {} {}: stage={} gpu_proof={:.1}s rewrap_wall={:.1}s unit_stage={:.1}s \
+         grind={:.1}s grind_on={} host_check={:.2}s upload={:.1}s session_txs={} session_gas={} \
+         fact_block={} total={:.1}s",
+        short(job_id),
+        ps.label(),
+        served.label(),
+        proof.as_secs_f64(),
+        report.rewrap_wall_secs,
+        report.unit_stage_secs,
+        report.unit_grind_secs,
+        report.grind_card.as_deref().unwrap_or("cpu"),
+        report.check_secs,
+        report.upload_secs,
+        report.txs.len(),
+        gas,
+        report.fact_block,
+        total.as_secs_f64()
+    );
+    for t in &report.txs {
+        tracing::info!(
+            "PQ-TX {} {} {} from={} nonce={} block={} gas_used={} gas_limit={} bytes={} \
+             secs={:.1}",
+            short(job_id),
+            t.what,
+            t.hash,
+            t.from,
+            t.nonce,
+            t.block,
+            t.gas_used,
+            t.gas_limit,
+            t.bytes,
+            t.secs
+        );
+    }
+}
+
 fn short(id: B256) -> String {
     let h = format!("{id:x}");
     format!("0x{}", &h[..8])

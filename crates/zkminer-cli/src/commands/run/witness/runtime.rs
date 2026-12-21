@@ -35,6 +35,15 @@
 //!   by a pending verifier swap's `readyAt`; a journal divergence is re-versioned once and proven on
 //!   the slot that diverged), the **fulfil** (`fulfillJobHashed` under the DA nonce rule), and the
 //!   **terminal cleanup** (unpin, delete).
+//! - **Proof systems** (`pipeline::proof_system_served`): `risczero.groth16.v1` and the Keccak STARK
+//!   ids, `risczero.keccak-stark.v1.r2` and the hybrid `risczero.groth16+keccak-stark.v1.r2`, all
+//!   proven by the risc0 workers from the same bundle. A Keccak STARK job is admitted as the inline
+//!   path admits one (`run::pq_gate`: its holds and uploader keys, its modelled on-chain cost in
+//!   place of the gas term, the time its stage and upload need after the proof, its route and the
+//!   CPU unit verified), proven to the succinct receipt (`OutputKindScope`), then staged on the CPU
+//!   unit and uploaded to the Facts registry (`run::pq_share`, one stage per claim, resuming a
+//!   session recorded under `pq-seals/<job>` before a restart) before its fulfil, which carries
+//!   the single leg's selector or the hybrid's Groth16 seal.
 //! - **Recovery**: the store's pins are the index of witness locks; a periodic pass re-drives the
 //!   held ones from their bundles, unpins locks that provably ended (a terminal read, a risen reopen
 //!   count, a read at or after the lock block showing another prover, or a claim that never landed:
@@ -64,7 +73,10 @@ use alloy::sol_types::SolValue;
 use anyhow::{anyhow, bail, Result};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
-use zkminer_chain::auction::{risc_zero_groth16_v1_id, PROVER_GRACE_SECS};
+use zkminer_chain::auction::{
+    risc_zero_groth16_v1_id, risc_zero_hybrid_v1_id, risc_zero_keccak_stark_v1_id, ProofSystem,
+    PROVER_GRACE_SECS,
+};
 use zkminer_chain::binding::check_journal_binding;
 use zkminer_chain::client::ChainClient;
 use zkminer_chain::da::{
@@ -612,6 +624,8 @@ struct CapWait {
 
 /// What the claim gate established.
 struct GateOk {
+    /// The job's `proofSystemId`: a Keccak STARK id is re-checked claimable at the lock.
+    proof_system_id: B256,
     reservation: u128,
     /// The job's `fulfillmentTimeout` (from its record): a lock taken now ends this long after.
     window: u64,
@@ -705,6 +719,8 @@ impl LockFailure {
 struct ChainGateInput {
     job_id: B256,
     proof_system_id: B256,
+    /// The job's descriptor (a Keccak STARK job's terms read its fulfil's extras).
+    descriptor: JobDescriptor,
     caller: Address,
     form: SubmissionForm,
     /// The job's `fulfillmentTimeout`: a lock taken now ends `window` + grace from now.
@@ -832,7 +848,15 @@ impl WitnessRuntime {
 
         let watcher = GovernanceWatcher::new(
             client.clone(),
-            GovernanceConfig::new(client.address, vec![risc_zero_groth16_v1_id()]),
+            // Every proof system a witness job is served on (`pipeline::proof_system_served`).
+            GovernanceConfig::new(
+                client.address,
+                vec![
+                    risc_zero_groth16_v1_id(),
+                    risc_zero_keccak_stark_v1_id(),
+                    risc_zero_hybrid_v1_id(),
+                ],
+            ),
         );
         let gov = watcher.view();
         tokio::spawn(with_lane(Lane::Default, async move {
@@ -2283,7 +2307,7 @@ impl WitnessRuntime {
             }
             if !run::DEPLOYMENT_VERIFIED.load(Ordering::SeqCst)
                 || zkminer_chain::deployment::code_pins_skipped()
-                || !run::risc0_claimable()
+                || !proof_system_claimable(g.proof_system_id)
             {
                 return Err(SkipReason::DeploymentNotVerified);
             }
@@ -2310,14 +2334,27 @@ impl WitnessRuntime {
                     tracing::info!("witness job {}: governance holds it ({r})", short(g.job_id));
                     gate_refusal_reason(&r)
                 })?;
+            // A Keccak STARK job is held as the inline path holds hash claims (the rate, the fees,
+            // the DA backlog, the uploader keys) before anything runs for it, and its modelled
+            // on-chain cost (the claim, the session and the fulfil) replaces the gas term.
+            let keccak = match keccak_stark_id(g.proof_system_id) {
+                Some(ps) => Some(self.keccak_terms(ps, &g.descriptor, None).await.map_err(
+                    |(r, why)| {
+                        tracing::info!("witness job {}: {why}", short(g.job_id));
+                        r
+                    },
+                )?),
+                None => None,
+            };
             let (_, max_fee) = self.client.base_fees().await;
             let reservation = reservation_wei(&self.reservation_inputs(
                 self.client.fulfill_gas_limit,
-                max_fee,
+                if keccak.is_some() { 0 } else { max_fee },
                 0.0,
                 g.expected_simulation_secs,
                 0.0,
-            ));
+            ))
+            .saturating_add(keccak.map_or(0, |t| t.cost.hemi_wei));
             if quote.price_floor < reservation {
                 tracing::info!(
                     "witness job {}: price {} below the reservation {} (HEMI wei)",
@@ -2330,6 +2367,64 @@ impl WitnessRuntime {
             Ok(quote)
         })
         .await
+    }
+
+    /// A Keccak STARK job's claim terms, read as the inline gate reads them (`run::pq_gate`): its
+    /// holds (`[witness] hemi_per_eth`, the fees, the DA backlog, the safe head, an uploader key
+    /// that can pay a session), its fulfil's DA against `[prover] pq_fulfil_da_cap_bytes`, its
+    /// on-chain cost and the time it needs after the proof (the CPU unit's stage and the upload) and
+    /// for the sessions ahead of it. `journal`: the simulated one (`None` before the simulation:
+    /// priced as the smallest fulfil, as an unmeasured inline job is). A hold is a deferral of this
+    /// host's (`NotAdmitted`), a fulfil over the cap the job's (`FulfilDaTooLarge`).
+    async fn keccak_terms(
+        &self,
+        ps: ProofSystem,
+        d: &JobDescriptor,
+        journal: Option<&[u8]>,
+    ) -> Result<run::pq_gate::ClaimTerms, (SkipReason, String)> {
+        use run::pq_gate;
+        let readings = pq_gate::readings(&self.client).await;
+        let claim = journal.and_then(|j| keccak_claim_key(ps, d.programId, j));
+        let fact_exists = match claim {
+            Some((facts, claim)) => pq_gate::fact_exists(&self.client, facts, claim).await,
+            None => false,
+        };
+        // What the hashed fulfil carries besides its seal: the journal and the raw extras
+        // (`inputData` travels as its hash only).
+        let payload =
+            journal.map(|j| j.len() + d.callbackExtraData.len() + d.extraVerifierData.len());
+        let job = pq_gate::HashJob {
+            hybrid: ps.carries_risc0_groth16(),
+            payload_bytes: payload,
+            fact_exists,
+            ahead: pq_gate::unverified_claims_besides(claim),
+            own_claim_in_flight: claim.is_some_and(pq_gate::claim_in_flight),
+        };
+        let now = chrono::Utc::now().timestamp();
+        pq_gate::warn_rate_expiring(now);
+        let cfg = pq_gate::config().ok_or_else(|| {
+            (
+                SkipReason::NotAdmitted,
+                "Keccak STARK: the claim gate is not configured".to_string(),
+            )
+        })?;
+        pq_gate::claim_terms(
+            job,
+            &readings,
+            cfg,
+            &pq_gate::seen(),
+            now,
+            pq_gate::cores(),
+            run::pq::uploader_key_count(),
+        )
+        .map_err(|h| {
+            let reason = if h.kind == pq_gate::FULFIL_DA_TOO_LARGE {
+                SkipReason::FulfilDaTooLarge
+            } else {
+                SkipReason::NotAdmitted
+            };
+            (reason, h.detail)
+        })
     }
 
     fn reservation_inputs(
@@ -2372,12 +2467,14 @@ impl WitnessRuntime {
     /// instead of simulating again (§15.2 single flight; re-locks and restarts reuse their bundle; no
     /// builder or data source runs again). Not before the execute worker's build is known (its
     /// handshake when serving starts), and never one that does not record its execute time (the
-    /// prove's execute allowance).
+    /// prove's execute allowance), nor one recorded for another proof system than the job's
+    /// `proof_system_id` (the descriptor hash binds it; the record must say the same).
     async fn retained_candidate(
         &self,
         store: &Arc<Store>,
         jid: B256,
         dh: B256,
+        proof_system_id: B256,
         po2s: &[u8],
     ) -> Option<Candidate> {
         lock(&self.execute_build).as_ref()?;
@@ -2386,6 +2483,9 @@ impl WitnessRuntime {
         blocking(move || {
             let r = s.latest(jid, dh, prover).ok()?;
             let (record, elf) = verify_bundle(&s, &r, &pidf).ok()?;
+            if record.proof_system_id != proof_system_id {
+                return None;
+            }
             let execute_ms = record.execute_ms_per_po2?;
             if !revalidate(&record, &profile).is_current() {
                 return None;
@@ -2587,13 +2687,17 @@ impl WitnessRuntime {
         let gate_input = ChainGateInput {
             job_id: jid,
             proof_system_id: d.proofSystemId,
+            descriptor: d.clone(),
             caller,
             form: fetched.form.clone(),
             window: rec.fulfillment_timeout,
             expected_simulation_secs: f64::from(self.witness.builder_clamps.seconds.min(60)),
         };
 
-        let (candidate, quote) = match self.retained_candidate(&store, jid, dh, &po2s).await {
+        let (candidate, quote) = match self
+            .retained_candidate(&store, jid, dh, d.proofSystemId, &po2s)
+            .await
+        {
             Some(c) => {
                 tracing::info!(
                     "witness job {}: reusing its retained bundle v{}",
@@ -2747,18 +2851,47 @@ impl WitnessRuntime {
                 Some((_, why)) => Some(why),
                 None => None,
             };
-            if !run::risc0_claimable() {
+            let keccak_ps = keccak_stark_id(d.proofSystemId);
+            if keccak_ps.is_none() && !run::risc0_claimable() {
                 return Err((SkipReason::VerifierSelectorMismatch, "the risc0 adapter is not verified claimable".into()));
             }
-            // The exact fulfil's DA size, against the operator cap and the backlog.
+            if let Some(ps) = keccak_ps.filter(|p| !run::keccak_stark_claimable(*p)) {
+                return Err((
+                    SkipReason::DeploymentNotVerified,
+                    format!("{} is not verified claimable (its route or the CPU unit)", ps.label()),
+                ));
+            }
+            // The exact fulfil's DA size, against the operator cap and the backlog: today's Groth16
+            // seal, or a single-leg Keccak STARK fulfil's 4-byte selector.
+            let seal_spec = fulfil_seal_spec(d.proofSystemId).map_err(|e| (SkipReason::VerifierSelectorMismatch, e))?;
             let fulfil = HashedFulfil::from_descriptor(d);
-            let est = estimate_fulfil_da_bytes(&self.client, jid, &fulfil, &c.journal, &SealSpec::risc0_groth16())
+            let est = estimate_fulfil_da_bytes(&self.client, jid, &fulfil, &c.journal, &seal_spec)
                 .await
                 .map_err(|e| (SkipReason::OperatorEndpoint, format!("DA estimate: {e:#}")))?;
             let reading = self.backlog.read(&self.client).await;
             if let Decision::Skip(s) = self.da_policy.fulfil_fits(est.estimated_bytes, reading.backlog) {
                 return Err((SkipReason::FulfilDaTooLarge, format!("{s:?}")));
             }
+            // A Keccak STARK job's terms, on its simulated journal (`keccak_terms`): its holds, its
+            // cost, the time after its proof (the CPU unit's stage and the upload), which the window
+            // must hold beside the proof, and the sessions ahead of it, which it must hold too.
+            let keccak = match keccak_ps {
+                Some(ps) => Some(self.keccak_terms(ps, d, Some(&c.journal)).await?),
+                None => None,
+            };
+            if let Some(t) = &keccak {
+                let window = rec.fulfillment_timeout.saturating_sub(run::DEADLINE_FULFILL_MARGIN_SECS);
+                if window < t.capacity_secs {
+                    return Err((
+                        SkipReason::DeadlineMargin,
+                        format!(
+                            "its {window} s window cannot hold the Keccak STARK sessions ahead of it ({} s)",
+                            t.capacity_secs
+                        ),
+                    ));
+                }
+            }
+            let after_proof = keccak.as_ref().map_or(0, |t| t.window_secs);
             // Gas, by the guide's formula (at least the configured floor), and the ETH to pay it.
             let fulfil_gas = fulfill_gas_formula(rec.callback_gas_limit, est.calldata_len, c.journal.len())
                 .max(self.client.fulfill_gas_limit);
@@ -2785,7 +2918,7 @@ impl WitnessRuntime {
             let timeout = self.proving_timeout().as_secs();
             let (plan, fits) = plan.for_job(cycles, c.execute_secs_per_po2, timeout, |need| {
                 let (fulfil, attempt) = (run::DEADLINE_FULFILL_MARGIN_SECS, run::MIN_ATTEMPT_BUDGET_SECS);
-                deadline_fits(rec.fulfillment_timeout, need, fulfil, attempt)
+                deadline_fits(rec.fulfillment_timeout, need.saturating_add(after_proof), fulfil, attempt)
             });
             let plan = &plan;
             let prove_secs = estimate_prove_secs(cycles, plan, c.execute_secs_per_po2);
@@ -2796,16 +2929,31 @@ impl WitnessRuntime {
                     format!("about {prove_secs} s to prove, at or over the {timeout} s per-attempt proving timeout"),
                 ));
             }
-            if !deadline_fits(rec.fulfillment_timeout, prove_secs, run::DEADLINE_FULFILL_MARGIN_SECS, run::MIN_ATTEMPT_BUDGET_SECS) {
+            if !deadline_fits(rec.fulfillment_timeout, prove_secs.saturating_add(after_proof), run::DEADLINE_FULFILL_MARGIN_SECS, run::MIN_ATTEMPT_BUDGET_SECS) {
                 return Err((
                     SkipReason::DeadlineMargin,
-                    format!("about {prove_secs} s to prove in a {} s window", rec.fulfillment_timeout),
+                    if after_proof == 0 {
+                        format!("about {prove_secs} s to prove in a {} s window", rec.fulfillment_timeout)
+                    } else {
+                        format!(
+                            "about {prove_secs} s to prove and {after_proof} s for the Keccak STARK stage and upload in a {} s window",
+                            rec.fulfillment_timeout
+                        )
+                    },
                 ));
             }
             // The reservation, with the measured terms (§17.2).
             let gib = c.record.w_len as f64 / f64::from(1u32 << 30);
             let hours = (rec.fulfillment_timeout as f64 + PROVER_GRACE_SECS as f64) / 3600.0;
-            let reservation = reservation_wei(&self.reservation_inputs(fulfil_gas, max_fee, prove_secs as f64, c.simulation_secs, gib * hours));
+            // A Keccak STARK job's modelled on-chain cost (claim, session, fulfil) replaces the gas term.
+            let reservation = reservation_wei(&self.reservation_inputs(
+                fulfil_gas,
+                if keccak.is_some() { 0 } else { max_fee },
+                prove_secs as f64,
+                c.simulation_secs,
+                gib * hours,
+            ))
+            .saturating_add(keccak.as_ref().map_or(0, |t| t.cost.hemi_wei));
             if price < reservation {
                 return Err((SkipReason::BelowReservation, format!("price {price} below the reservation {reservation}")));
             }
@@ -2853,13 +3001,17 @@ impl WitnessRuntime {
             }
             tracing::info!(
                 "witness job {}: claim gate passed — fulfil {} estimated DA bytes, {fulfil_gas} gas, ~{prove_secs} s to prove \
-                 ({} c/s, {} s fixed, margin {:.2}; watchdog {timeout} s; on {})",
+                 ({} c/s, {} s fixed, margin {:.2}; watchdog {timeout} s; on {}){}",
                 short(jid),
                 est.estimated_bytes,
                 plan.cps.round(),
                 plan.fixed_secs,
                 plan.margin,
-                fits.iter().map(|c| c.device.as_str()).collect::<Vec<_>>().join(", ")
+                fits.iter().map(|c| c.device.as_str()).collect::<Vec<_>>().join(", "),
+                keccak.as_ref().map_or(String::new(), |t| format!(
+                    "; Keccak STARK: {after_proof} s after the proof, {} s for the sessions ahead, cost {} HEMI wei",
+                    t.capacity_secs, t.cost.hemi_wei
+                ))
             );
             let fits = fits
                 .into_iter()
@@ -2868,7 +3020,15 @@ impl WitnessRuntime {
                     (card.device, secs)
                 })
                 .collect();
-            Ok(Ok(GateOk { reservation, window: rec.fulfillment_timeout, fulfil_gas, exposure, fits, prove_secs }))
+            Ok(Ok(GateOk {
+                proof_system_id: d.proofSystemId,
+                reservation,
+                window: rec.fulfillment_timeout,
+                fulfil_gas,
+                exposure,
+                fits,
+                prove_secs,
+            }))
         })
         .await
     }
@@ -2937,6 +3097,16 @@ impl WitnessRuntime {
         }
         if !self.serving_enabled() {
             return Some("witness serving is off".into());
+        }
+        // A Keccak STARK id whose route or CPU unit stopped being verified since the gate (the
+        // inline path claims none then either).
+        if let Some(ps) =
+            keccak_stark_id(gate.proof_system_id).filter(|p| !run::keccak_stark_claimable(*p))
+        {
+            return Some(format!(
+                "{} is not verified claimable now (its route or the CPU unit)",
+                ps.label()
+            ));
         }
         if self.client.signer_is_jammed() {
             return Some(format!(
@@ -3265,6 +3435,11 @@ impl WitnessRuntime {
                 LogLevel::Info,
                 format!("Claiming witness job {}...", short(jid)),
             );
+        }
+        // A Keccak STARK lock counts with the hash locks the claim gates plan sessions for (inline
+        // and witness alike), from its claim until its fact is read back or the lock ends.
+        if let Some(ps) = keccak_stark_id(d.proofSystemId) {
+            run::pq_gate::note_lock(jid, keccak_claim_key(ps, d.programId, &c.journal));
         }
         // 5. The claim, alone, exactly as the inline path claims (floors at a mined block, the
         //    high-water mark, the receipt, the re-read of jobs().prover).
@@ -3785,6 +3960,10 @@ impl WitnessRuntime {
             l.failure = Some(LockFailure::host(PostLockFailureClass::ProveTimeEstimate));
             return Err(e);
         }
+        // Counted with the hash locks the claim gates plan sessions for (a recovered one too).
+        if keccak_stark_id(l.descriptor.proofSystemId).is_some() {
+            run::pq_gate::note_lock_if_absent(jid);
+        }
         run::journal_update(&self.journal, |j| j.mark_proving(jid));
         self.state.write().await.add_log(
             LogLevel::Info,
@@ -3885,7 +4064,19 @@ impl WitnessRuntime {
             )
             .await;
             let cutoff = self.proving_cutoff(l);
-            let abort_at = match run::deadline_proof_budget(cutoff) {
+            // A Keccak STARK proof leaves the post-proof reserve (the CPU unit's stage, a simulation
+            // pass, the upload and two blocks) off each attempt's budget, as the inline path does;
+            // never off the watchdog or the fulfil's budget.
+            let reserve = keccak_stark_id(psid).map_or(Duration::ZERO, |_| {
+                Duration::from_secs(run::pq_gate::prove_reserve_secs(
+                    keccak_stark_bound(&l.descriptor),
+                    run::pq_share::running(),
+                    run::pq_gate::cores(),
+                ))
+            });
+            let abort_at = match run::deadline_proof_budget(cutoff)
+                .map(|b| b.saturating_sub(reserve))
+            {
                 None => None,
                 Some(b) if b < Duration::from_secs(run::MIN_ATTEMPT_BUDGET_SECS) => {
                     if !shutting_down()
@@ -4004,7 +4195,8 @@ impl WitnessRuntime {
                     .filter(|r| r.exit == GuestExit::Halted(0));
                 let cycles = halted.map(|r| r.cycles).max().unwrap_or(0);
                 let execute_secs = l.record.execute_ms_per_po2.unwrap_or(0).div_ceil(1000);
-                let budget = run::deadline_proof_budget(cutoff).map(|b| b.as_secs());
+                let budget =
+                    run::deadline_proof_budget(cutoff).map(|b| b.saturating_sub(reserve).as_secs());
                 let po2s: Vec<u8> = executed
                     .iter()
                     .filter_map(|p| u8::try_from(*p).ok())
@@ -4034,7 +4226,12 @@ impl WitnessRuntime {
                 l.record.image_id.0,
             );
             let progress = self.progress_callback(jid);
+            // The proof ends as the job's proof system wants it: Groth16, or (a Keccak STARK id) the
+            // succinct receipt the Keccak stage re-proves, with its Groth16 wrap for the hybrid.
+            let output = run::pq::output_kind(psid);
             let (res, used) = tokio::task::spawn_blocking(move || {
+                // Handed to the worker with the job, on this thread (the one the dispatch runs on).
+                let _output = zkminer_prover::dispatcher::OutputKindScope::enter(output);
                 let mut used = None;
                 let size_on = |slot: &str| sizes2.get(slot).map(|p| vec![*p]).unwrap_or_default();
                 let prove = || {
@@ -4246,24 +4443,20 @@ impl WitnessRuntime {
         check_journal_binding(&l.descriptor, &dv.journal, jid, self.client.address)
             .map_err(|m| anyhow!("the diverged journal does not satisfy the binding ({m})"))?;
         let fulfil = HashedFulfil::from_descriptor(&l.descriptor);
-        let est = match estimate_fulfil_da_bytes(
-            &self.client,
-            jid,
-            &fulfil,
-            &dv.journal,
-            &SealSpec::risc0_groth16(),
-        )
-        .await
-        {
-            Ok(est) => est,
-            // An unreadable estimate is the endpoint's, not the journal's: keep the lock.
-            Err(e) => {
-                return Err(run::HandBack(format!(
-                    "the diverged journal's DA size is unreadable ({e:#})"
-                ))
-                .into())
-            }
-        };
+        let seal_spec = fulfil_seal_spec(l.descriptor.proofSystemId).map_err(|e| anyhow!(e))?;
+        let est =
+            match estimate_fulfil_da_bytes(&self.client, jid, &fulfil, &dv.journal, &seal_spec)
+                .await
+            {
+                Ok(est) => est,
+                // An unreadable estimate is the endpoint's, not the journal's: keep the lock.
+                Err(e) => {
+                    return Err(run::HandBack(format!(
+                        "the diverged journal's DA size is unreadable ({e:#})"
+                    ))
+                    .into())
+                }
+            };
         if est.estimated_bytes > self.da_policy.cap_bytes() {
             bail!(
                 "the diverged journal's fulfil is {} estimated DA bytes, over the {}-byte cap",
@@ -4413,10 +4606,37 @@ impl WitnessRuntime {
             l.failure = proof_defect;
             bail!("the proof's journal does not satisfy the binding ({why}); releasing instead of publishing it");
         }
-        let selector = run::risc0_seal_selector();
-        let mut seal = Vec::with_capacity(selector.len() + proof.seal.len());
-        seal.extend_from_slice(&selector);
-        seal.extend_from_slice(&proof.seal);
+        let keccak = keccak_stark_id(l.descriptor.proofSystemId);
+        // Today's Groth16 seal (`risczero.groth16.v1` and the hybrid's Groth16 leg); a single-leg
+        // Keccak STARK proof has none (its fulfil carries the adapter's selector).
+        let mut seal = if keccak.is_none_or(|p| p.carries_risc0_groth16()) {
+            let selector = run::risc0_seal_selector();
+            let mut seal = Vec::with_capacity(selector.len() + proof.seal.len());
+            seal.extend_from_slice(&selector);
+            seal.extend_from_slice(&proof.seal);
+            seal
+        } else {
+            Vec::new()
+        };
+        if let Some(ps) = keccak {
+            // The hybrid's Groth16 leg goes on chain as the inline one does: any other length or
+            // prefix would revert after the fulfil's gas.
+            let selector = run::risc0_seal_selector();
+            if ps.carries_risc0_groth16()
+                && (seal.len() != run::RISC0_GROTH16_SEAL_LEN || seal[..4] != selector)
+            {
+                l.failure = proof_defect;
+                bail!(
+                    "the hybrid's Groth16 seal is {} bytes prefixed 0x{}, not {} bytes prefixed 0x{}; \
+                     releasing instead of publishing it",
+                    seal.len(),
+                    hex::encode(&seal[..seal.len().min(4)]),
+                    run::RISC0_GROTH16_SEAL_LEN,
+                    hex::encode(selector)
+                );
+            }
+            seal = self.keccak_stark_stage(l, ps, &proof, seal).await?;
+        }
         run::journal_update(&self.journal, |j| j.mark_fulfilling(jid));
         {
             let mut s = self.state.write().await;
@@ -4642,6 +4862,93 @@ impl WitnessRuntime {
         Ok(())
     }
 
+    /// A Keccak STARK lock's stage between its proof and its fulfil, as the inline path runs it
+    /// (`run::pq_share::keccak_stark_stage`, one stage and one session per claim, resumed from the
+    /// seal `pq-seals/<job>` recorded before a restart): the CPU unit re-proves the succinct
+    /// receipt, the host checks and encodes it, the session goes to the Facts registry from an
+    /// uploader key, and the fact is read back. Returns the fulfil's `proofBytes` (the single leg's
+    /// selector, or `groth16_seal`, the hybrid's checked 260-byte seal). Before every `Err` that is
+    /// not a hand-back, `l.failure` says how it failed: this host's (the CPU unit, the upload, the
+    /// time left), never the caller's.
+    async fn keccak_stark_stage(
+        &self,
+        l: &mut LockCtx,
+        ps: ProofSystem,
+        proof: &ProofOutput,
+        groth16_seal: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let jid = l.job_id;
+        let host = |class| Some(LockFailure::host(class));
+        let Some(pool) = zkminer_prover::engine::worker_pool() else {
+            l.failure = host(PostLockFailureClass::ProverCrash);
+            bail!("no worker pool for the Keccak STARK stage");
+        };
+        let Some(route) = run::keccak_stark_route(ps) else {
+            l.failure = host(PostLockFailureClass::GasOrRpc);
+            bail!("{} is no longer verified: releasing", ps.label());
+        };
+        let Some(succinct) = proof.succinct.clone() else {
+            l.failure = host(PostLockFailureClass::ProverCrash);
+            bail!("the risc0 worker returned no succinct receipt for the Keccak STARK stage");
+        };
+        let budget =
+            run::deadline_proof_budget(self.proving_cutoff(l)).unwrap_or(Duration::from_secs(3600));
+        // The fulfil keeps its own minimum attempt after the session.
+        let reserve = Duration::from_secs(2 * run::MIN_ATTEMPT_BUDGET_SECS);
+        if budget <= reserve + Duration::from_secs(60) {
+            l.failure = host(PostLockFailureClass::ProveTimeEstimate);
+            bail!(
+                "{} s left before the release cutoff, too little for the Keccak STARK stage",
+                budget.as_secs()
+            );
+        }
+        let stage_deadline = Instant::now() + (budget - reserve);
+        self.state.write().await.set_job_note(
+            jid,
+            zkminer_tui::state::JobNoteKind::Submit,
+            "Keccak STARK: re-proving on the CPU and uploading the session",
+        );
+        let started = Instant::now();
+        let staged = run::pq_share::keccak_stark_stage(
+            pool,
+            &self.client,
+            jid,
+            ps,
+            route,
+            l.descriptor.programId,
+            &proof.journal,
+            succinct,
+            &groth16_seal,
+            keccak_stark_bound(&l.descriptor),
+            stage_deadline,
+        )
+        .await;
+        match staged {
+            Ok((proof_bytes, report, served)) => {
+                run::pq_share::note_stage_done(
+                    jid,
+                    ps,
+                    served,
+                    &report,
+                    proof.duration,
+                    started.elapsed(),
+                );
+                tracing::info!(
+                    "WITNESS-LOCK {}: Keccak STARK fact for its claim at block {}",
+                    short(jid),
+                    report.fact_block
+                );
+                Ok(proof_bytes)
+            }
+            // A stopped clock or an unreadable lock keeps it (`run::HandBack`).
+            Err(e) if e.downcast_ref::<run::HandBack>().is_some() => Err(e),
+            Err(e) => {
+                l.failure = host(PostLockFailureClass::GasOrRpc);
+                Err(e.context("the Keccak STARK stage"))
+            }
+        }
+    }
+
     /// After a lock ended: on an authoritative terminal read, unpin and delete the job's bundles
     /// (§15.2); otherwise only unpin once the job reads Open or another prover's (our lock is gone).
     /// A read that fails leaves everything to the next store pass.
@@ -4842,9 +5149,12 @@ impl WitnessRuntime {
         let descriptor = hex::decode(&record.descriptor_hex)
             .ok()
             .and_then(|b| JobDescriptor::abi_decode(&b).ok())?;
-        if compute_descriptor_hash(&descriptor) != rec.descriptor_hash {
+        if compute_descriptor_hash(&descriptor) != rec.descriptor_hash
+            || record.proof_system_id != descriptor.proofSystemId
+        {
             tracing::error!(
-                "PAGE: BUNDLE-MISSING witness lock {}: its bundle's descriptor is not the job's",
+                "PAGE: BUNDLE-MISSING witness lock {}: its bundle's descriptor (or proof system) is \
+                 not the job's",
                 short(jid)
             );
             self.recovery_resolved(jid);
@@ -5315,6 +5625,52 @@ impl PipelineHooks for Hooks {
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
+
+/// The Keccak STARK id (single leg or hybrid) `proof_system_id` is, if it is one: its proof ends in
+/// the Keccak stage's fact on the Facts registry (`run::pq`), uploaded before the fulfil.
+fn keccak_stark_id(proof_system_id: B256) -> Option<ProofSystem> {
+    ProofSystem::from_id(proof_system_id).filter(|p| p.needs_keccak_stark())
+}
+
+/// Whether new witness claims of `proof_system_id` may be made now, as the inline gate claims:
+/// `risczero.groth16.v1` while its adapter is verified claimable, a Keccak STARK id while its route
+/// (adapter, Facts registry, selector or Groth16 verifier) is verified and the CPU unit answers this
+/// build's parameters. Never another id.
+fn proof_system_claimable(proof_system_id: B256) -> bool {
+    match ProofSystem::from_id(proof_system_id) {
+        Some(ProofSystem::Risc0Groth16) => run::risc0_claimable(),
+        Some(p) if p.needs_keccak_stark() => run::keccak_stark_claimable(p),
+        _ => false,
+    }
+}
+
+/// The seal a witness fulfil of `proof_system_id` carries, for its DA estimate: today's 260-byte
+/// RISC Zero Groth16 seal (`risczero.groth16.v1` and the hybrid), or exactly the single-leg
+/// adapter's 4-byte selector (the proof itself is the fact on the Facts registry).
+fn fulfil_seal_spec(proof_system_id: B256) -> Result<SealSpec, String> {
+    match keccak_stark_id(proof_system_id) {
+        Some(ps @ ProofSystem::Risc0KeccakStark) => run::keccak_stark_route(ps)
+            .and_then(|r| r.selector)
+            .map(|sel| SealSpec::Exact(Bytes::from(sel.to_vec())))
+            .ok_or_else(|| "the Keccak STARK adapter's selector is not verified".to_string()),
+        _ => Ok(SealSpec::risc0_groth16()),
+    }
+}
+
+/// Whether a Keccak STARK job's session may publish its whole opening (nothing withheld, plan
+/// risc0-full App. E.2): its journal names this prover (the journal-prefix marker), or only its
+/// assigned prover can lock it (NONE). As the inline path judges it.
+fn keccak_stark_bound(d: &JobDescriptor) -> bool {
+    zkminer_chain::binding::marker(d.journalFields)
+        == Some(zkminer_chain::binding::JOURNAL_PREFIX_MARKER)
+        || d.expectedJournalHash == B256::ZERO
+}
+
+/// The claim a Keccak STARK job's fact is written for, on its route's Facts registry: the key the
+/// claim gate plans sessions by (`run::pq_gate`). `None` while the route is not verified.
+fn keccak_claim_key(ps: ProofSystem, program_id: B256, journal: &[u8]) -> Option<(Address, B256)> {
+    run::keccak_stark_route(ps).map(|r| (r.facts, run::pq::claim_digest(program_id, journal)))
+}
 
 fn host_abort(r: GovAbort) -> AbortReason {
     match r {
@@ -6433,6 +6789,92 @@ mod tests {
                 && Phase::Locked.holds_card()
                 && !Phase::Simulating.holds_card()
         );
+    }
+
+    /// The Keccak STARK ids' fulfil and stage inputs: the single leg's DA estimate is its adapter's
+    /// selector, exactly, and only once its route is verified; Groth16 and the hybrid carry today's
+    /// 260-byte seal. A prefix or NONE job publishes its whole opening (bound), a FULL or FIELDS one
+    /// withholds the last query. Only the risc0 ids are claimable here, and none of the SP1 ones.
+    #[test]
+    fn keccak_stark_witness_jobs_fulfil_with_their_own_seal_and_plan() {
+        let (single, hybrid, groth16) = (
+            risc_zero_keccak_stark_v1_id(),
+            risc_zero_hybrid_v1_id(),
+            risc_zero_groth16_v1_id(),
+        );
+        assert_eq!(keccak_stark_id(single), Some(ProofSystem::Risc0KeccakStark));
+        assert_eq!(keccak_stark_id(hybrid), Some(ProofSystem::Risc0Hybrid));
+        assert_eq!(keccak_stark_id(groth16), None);
+        assert_eq!(
+            keccak_stark_id(zkminer_chain::auction::sp1_groth16_v1_id()),
+            None
+        );
+        for id in [
+            zkminer_chain::auction::sp1_groth16_v1_id(),
+            zkminer_chain::auction::sp1_plonk_v1_id(),
+            B256::ZERO,
+        ] {
+            assert!(!proof_system_claimable(id));
+        }
+        for id in [groth16, hybrid] {
+            assert_eq!(
+                fulfil_seal_spec(id).unwrap().bytes().len(),
+                zkminer_chain::da::RISC0_GROTH16_SEAL_LEN
+            );
+        }
+        // No route verified for the single leg: no estimate (its selector is unknown).
+        assert!(fulfil_seal_spec(single).is_err());
+        let route = zkminer_chain::deployment::KeccakStarkRoute {
+            adapter: Address::repeat_byte(0xad),
+            facts: Address::repeat_byte(0xfa),
+            selector: Some([0xde, 0xad, 0xbe, 0xef]),
+        };
+        run::PQ_ROUTES
+            .lock()
+            .unwrap()
+            .push((ProofSystem::Risc0KeccakStark, route));
+        let spec = fulfil_seal_spec(single);
+        let key = keccak_claim_key(ProofSystem::Risc0KeccakStark, B256::repeat_byte(1), b"j");
+        run::PQ_ROUTES
+            .lock()
+            .unwrap()
+            .retain(|(p, _)| *p != ProofSystem::Risc0KeccakStark);
+        assert_eq!(spec.unwrap().bytes().as_ref(), [0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(
+            key,
+            Some((
+                route.facts,
+                run::pq::claim_digest(B256::repeat_byte(1), b"j")
+            ))
+        );
+
+        let d = |expected: B256, fields: B256| JobDescriptor {
+            programId: B256::repeat_byte(1),
+            proofSystemId: single,
+            callbackContract: Address::ZERO,
+            assignedProver: Address::ZERO,
+            tag: B256::ZERO,
+            inputData: Default::default(),
+            callbackExtraData: Default::default(),
+            extraVerifierData: Default::default(),
+            expectedJournalHash: expected,
+            journalFields: fields,
+        };
+        let marker = |m: u32| {
+            let mut w = B256::ZERO;
+            w.0[..4].copy_from_slice(&m.to_be_bytes());
+            w
+        };
+        let h = B256::repeat_byte(7);
+        assert!(keccak_stark_bound(&d(
+            h,
+            marker(zkminer_chain::binding::JOURNAL_PREFIX_MARKER)
+        )));
+        assert!(keccak_stark_bound(&d(B256::ZERO, B256::ZERO)));
+        assert!(!keccak_stark_bound(&d(h, B256::ZERO)));
+        let mut fields = B256::ZERO;
+        fields.0[3] = 8;
+        assert!(!keccak_stark_bound(&d(h, fields)));
     }
 
     #[test]
