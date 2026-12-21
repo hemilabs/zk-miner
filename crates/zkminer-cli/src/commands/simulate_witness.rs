@@ -682,6 +682,7 @@ impl SimHost {
                     binary,
                     build: build.clone(),
                     memory_bytes: w.sp1_execute_memory_bytes,
+                    guest_memory_limit: zkminer_prover::memory::sp1_prove_worker_memory_limit(),
                 };
                 (build, Some(sp1))
             }

@@ -89,6 +89,7 @@ fn job(dir: &Path, w: &[u8], prefix: &[u8]) -> (File, Sp1WitnessExecuteRequest) 
         input_sha256: sha256(&[prefix, w].concat()),
         proof_nonce: None,
         max_cycles: None,
+        memory_limit: 24 << 30,
     };
     (File::open(&path).unwrap(), req)
 }

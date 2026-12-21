@@ -6891,10 +6891,7 @@ impl WorkerPool {
                 if crate::discovery::drives_cuda_without_visibility_pin(backend) {
                     env.insert(
                         "MEMORY_LIMIT".into(),
-                        crate::memory::sp1_measure_cap_bytes(
-                            crate::memory::mem_total_bytes().unwrap_or(u64::MAX),
-                        )
-                        .to_string(),
+                        crate::memory::sp1_prove_worker_memory_limit().to_string(),
                     );
                     env.insert("GAS_TRACE_CHUNK_SLOTS".into(), "2".into());
                     env.insert("TRACE_CHUNK_SLOTS".into(), "2".into());
@@ -7186,10 +7183,7 @@ impl WorkerPool {
             }
             env.insert(
                 "MEMORY_LIMIT".into(),
-                crate::memory::sp1_measure_cap_bytes(
-                    crate::memory::mem_total_bytes().unwrap_or(u64::MAX),
-                )
-                .to_string(),
+                crate::memory::sp1_prove_worker_memory_limit().to_string(),
             );
             env.insert("GAS_TRACE_CHUNK_SLOTS".into(), "2".into());
             env.insert("TRACE_CHUNK_SLOTS".into(), "2".into());

@@ -109,6 +109,7 @@ fn sp1_jobs_execute_in_the_sandbox_as_the_pipeline_runs_them() {
             binary: worker.clone(),
             build: build.clone(),
             memory_bytes: MEMORY,
+            guest_memory_limit: 24 << 30,
         };
         let token = AbortToken::new();
         let (router, prover) = (Address::repeat_byte(0x11), Address::repeat_byte(0x33));

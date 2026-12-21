@@ -5255,7 +5255,22 @@ fn run_witness_proof(
         context.proof_nonce(nonce);
     }
     let context = context.build();
-    let run = sizing_runtime()?.block_on(prover.inner().execute(elf, stdin.clone(), context));
+    let program = sp1_core_executor::Program::from(elf)
+        .map_err(|e| anyhow::anyhow!("failed to disassemble the guest: {e}"))?;
+    // Under the simulation's options (`witness_execute_opts`), not this node's: they come from the
+    // environment, where an operator's gas-chunking or shard variables would change the metered
+    // cost. The guest-memory limit is this worker's `MEMORY_LIMIT` (the dispatcher's
+    // `sp1_prove_worker_memory_limit`), which the simulation was given too.
+    let opts = witness_execute::witness_execute_opts(
+        sp1_core_executor::SP1CoreOpts::default().memory_limit,
+    );
+    let run = sizing_runtime()?.block_on(sp1_prover::worker::execute_with_options(
+        std::sync::Arc::new(program),
+        stdin.clone(),
+        context,
+        opts,
+        sp1_prover::worker::SP1ExecutorConfig::default(),
+    ));
     let (public_values, committed_digest, report) = match run {
         Ok(out) => out,
         // The cap the simulation finished within: this run is not the simulation's.

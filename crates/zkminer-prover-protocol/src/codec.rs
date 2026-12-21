@@ -1269,6 +1269,7 @@ mod tests {
             input_sha256: [1; 32],
             proof_nonce: None,
             max_cycles: Some(1 << 30),
+            memory_limit: 18 << 30,
         };
         let nonce = Sp1WitnessExecuteRequest {
             prefix: vec![],

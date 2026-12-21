@@ -268,13 +268,22 @@ bundle records each, so the proven run is the simulated one for the same reasons
   the bundle's file and hashes it, and refuses it unless it is the bundle's length and
   `sha256(prefix ‖ W)` (`InputMismatch`).
 - **No deferred proofs:** the stdin carries no proofs, so nothing a guest verifies with
-  `verify_sp1_proof` can come from the prover (the guest lints deny it, and hints and unconstrained
-  blocks, which run in the executor only, unproven).
+  `verify_sp1_proof` can come from the prover. **Not yet caught before the claim:** at the pinned
+  SP1 commit the executor treats `VERIFY_SP1_PROOF` and `COMMIT_DEFERRED_PROOFS` as no-ops and
+  reports neither (its syscall counts skip both, and the committed deferred-proofs digest is not
+  returned), so a requester's ELF that calls `verify_sp1_proof` (a non-zero deferred-proofs digest)
+  passes the sandboxed execute and the re-execute before the proof, and its proof then fails after
+  the lock (counted against the caller's post-lock tally). Refusing it as `Unprovable` before the
+  claim needs the fork's executor to return that digest; until then this is a known
+  claim-then-fail case. The guest lints deny it, and hints and unconstrained blocks, in the
+  reference guest only.
 - **Randomness:** an SP1 guest's `sys_rand` is an in-guest PRNG with a fixed seed (sp1-zkvm's
   `PRNG_SEED`), not a host input.
 - **Other host inputs:** none: no environment, arguments or clock reach the guest (the executor has
-  no such syscalls; the execute worker clears SP1's option variables and runs with
-  `SP1CoreOpts::default()`, so shard sizes are not the operator's); SP1 shards on its own, so there
+  no such syscalls; the execute worker clears SP1's option variables, and it and the prove worker's
+  re-execute both run with SP1's default options and the SP1 prove workers' `MEMORY_LIMIT`, set
+  explicitly, so neither the gas chunking nor the guest-memory limit is the operator's and the
+  simulation refuses exactly the guests the re-execute would); SP1 shards on its own, so there
   is one execution, recorded at the pseudo-po2 0, which every SP1 card proves.
 - **Executor build:** the execute worker and the prove worker's `sp1-gpu-server` are built from the
   same pinned hemilabs/sp1 fork commit (the bundle records the SP1 builds, and a response naming

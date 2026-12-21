@@ -906,6 +906,11 @@ pub struct Sp1WitnessExecuteRequest {
     /// count; [`Sp1WitnessExecuteResponse::cycles`]); `None` = no cap beyond the launcher's timeout
     /// and the sandbox's limits.
     pub max_cycles: Option<u64>,
+    /// SP1's guest-memory limit (`SP1CoreOpts::memory_limit`, what SP1 reads from `MEMORY_LIMIT`)
+    /// the execution runs under: the SP1 prove workers' (the dispatcher's
+    /// `sp1_prove_worker_memory_limit`), whose execution before a witness proof runs under it too,
+    /// so the simulation refuses exactly the guests that execution would. Never 0.
+    pub memory_limit: u64,
 }
 
 /// The answer to an [`Sp1WitnessExecuteRequest`]: one frame on fd 1 (Windows: the response handle).

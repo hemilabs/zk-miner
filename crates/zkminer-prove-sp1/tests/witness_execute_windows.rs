@@ -81,6 +81,7 @@ fn job(dir: &Path, w: &[u8], prefix: &[u8]) -> (File, Sp1WitnessExecuteRequest) 
         input_sha256: sha256(&[prefix, w].concat()),
         proof_nonce: None,
         max_cycles: None,
+        memory_limit: 24 << 30,
     };
     (File::open(&path).unwrap(), req)
 }
@@ -273,6 +274,26 @@ fn failures_are_typed_by_exit_code() {
     assert_eq!(
         fails("far-over-cap", &far, &w),
         Some(WitnessExecuteFailure::CycleLimit)
+    );
+
+    // SP1's guest-memory limit is the request's (the prove workers'), not the default: a guest over
+    // it fails in-band, as the prove worker's execution before the proof would; 0 is no limit to
+    // run under.
+    let tight = Sp1WitnessExecuteRequest {
+        memory_limit: 1 << 16,
+        ..req.clone()
+    };
+    assert_eq!(
+        fails("memory-limit", &tight, &w),
+        Some(WitnessExecuteFailure::GuestFault)
+    );
+    let zero = Sp1WitnessExecuteRequest {
+        memory_limit: 0,
+        ..req.clone()
+    };
+    assert_eq!(
+        fails("memory-limit-0", &zero, &w),
+        Some(WitnessExecuteFailure::BadRequest)
     );
 
     // W must not be writable: a handle with write access, or only with delete access, is refused.

@@ -594,6 +594,7 @@ impl Env {
                 .unwrap(),
                 binary: worker.clone(),
                 memory_bytes: 16 << 30,
+                guest_memory_limit: 24 << 30,
             }),
             None => None,
         };

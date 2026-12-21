@@ -254,6 +254,11 @@ pub struct Sp1Execute {
     pub build: String,
     /// `memory.max` of one execute (`[witness] sp1_execute_memory_bytes`).
     pub memory_bytes: u64,
+    /// SP1's own guest-memory limit for the execute
+    /// ([`Sp1WitnessExecuteRequest::memory_limit`]): the SP1 prove workers'
+    /// (`zkminer_prover::memory::sp1_prove_worker_memory_limit`), so the simulation refuses
+    /// exactly what the prove worker's execution before the proof would.
+    pub guest_memory_limit: u64,
 }
 
 /// The po2 an SP1 bundle records its one execution at: SP1 shards on its own, so there is one
@@ -1801,6 +1806,7 @@ pub async fn execute_once_sp1(
         input_sha256: input.0,
         proof_nonce: spec.proof_nonce,
         max_cycles: Some(spec.max_cycles),
+        memory_limit: sp1.guest_memory_limit,
     };
     let name = format!(
         "wexec-sp1-once-{}-{}",
@@ -2079,6 +2085,7 @@ pub async fn simulate_witness_job(
                 input_sha256: input.0,
                 proof_nonce,
                 max_cycles: Some(limits.maxGuestCycles),
+                memory_limit: sp1.guest_memory_limit,
             };
             let resp = match execute_sp1(
                 sp1,

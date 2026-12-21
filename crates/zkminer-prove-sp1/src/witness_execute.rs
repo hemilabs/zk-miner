@@ -22,7 +22,8 @@
 //! # The execution
 //! As the measure path's (`run_execute_sp1`), so the cycles and public values are what it measures:
 //! one stdin element (`prefix ‖ W`), SP1's default context (gas on) with the request's proof nonce,
-//! [`SP1CoreOpts::default`], [`SP1ExecutorConfig::default`], through
+//! [`witness_execute_opts`] (SP1's defaults, with the request's guest-memory limit: the prove
+//! workers' `MEMORY_LIMIT`), [`SP1ExecutorConfig::default`], through
 //! `sp1_prover::worker::execute_with_options` directly: no `CpuProver` (whose construction builds
 //! a prover this mode never uses) and nothing read from `~/.sp1`. The options SP1 reads from the
 //! environment are taken from an empty one: the launcher passes none, and this clears whatever was
@@ -37,6 +38,33 @@
 //! [`WitnessExecuteBuild`]: zkminer_prover_protocol::WitnessExecuteBuild
 //! [`SP1CoreOpts::default`]: sp1_core_executor::SP1CoreOpts
 //! [`SP1ExecutorConfig::default`]: sp1_prover::worker::SP1ExecutorConfig
+
+/// The options an SP1 witness execution runs under, given SP1's guest-memory limit: the sandboxed
+/// simulation's and the prove worker's execution before a witness proof (`run_witness_proof`)
+/// both take them from here, so the two accept exactly the same guests. Every field SP1 would read
+/// from the environment (`SP1CoreOpts::default`) is set to SP1's own default instead: an
+/// operator's `GAS_TRACE_CHUNK_THRESHOLD` (the metered gas depends on the chunking), `SHARD_SIZE`
+/// or `ELEMENT_THRESHOLD` in the prove worker's environment changes neither run. `memory_limit`
+/// is the prove workers' `MEMORY_LIMIT` (`Sp1WitnessExecuteRequest::memory_limit`), and the gas
+/// ring has SP1's default two slots, which the dispatcher also gives the prove workers.
+pub(crate) fn witness_execute_opts(memory_limit: u64) -> sp1_core_executor::SP1CoreOpts {
+    use sp1_core_executor as e;
+    let mut opts = e::SP1CoreOpts::default();
+    opts.minimal_trace_chunk_threshold = e::MINIMAL_TRACE_CHUNK_THRESHOLD;
+    opts.minimal_trace_chunk_cycles = e::MINIMAL_TRACE_CHUNK_CYCLES;
+    opts.gas_trace_chunk_threshold = e::GAS_TRACE_CHUNK_THRESHOLD;
+    opts.trace_chunk_slots = e::DEFAULT_TRACE_CHUNK_SLOTS;
+    opts.gas_trace_chunk_slots = e::DEFAULT_GAS_TRACE_CHUNK_SLOTS;
+    opts.memory_limit = memory_limit;
+    // `MAX_SHARD_SIZE` at the pinned commit (private there; not read by an execution).
+    opts.shard_size = 1 << 24;
+    opts.sharding_threshold = e::ShardingThreshold {
+        element_threshold: e::ELEMENT_THRESHOLD,
+        height_threshold: e::HEIGHT_THRESHOLD,
+    };
+    opts.full_size_shards = e::DEFAULT_FULL_SIZE_SHARDS;
+    opts
+}
 
 /// `--witness-execute` on a platform without the mode: refuse, with the typed code.
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -316,6 +344,9 @@ mod execute {
         if req.max_cycles == Some(0) {
             return Err(bad("a cycle cap of 0".to_string()));
         }
+        if req.memory_limit == 0 {
+            return Err(bad("a guest-memory limit of 0".to_string()));
+        }
         Ok(())
     }
 
@@ -534,7 +565,7 @@ mod execute {
             Arc::new(program),
             stdin,
             context,
-            sp1_core_executor::SP1CoreOpts::default(),
+            super::witness_execute_opts(req.memory_limit),
             sp1_prover::worker::SP1ExecutorConfig::default(),
         ));
         drop(runtime);
@@ -609,6 +640,7 @@ mod tests {
             input_sha256: [0; 32],
             proof_nonce: None,
             max_cycles: None,
+            memory_limit: 24 << 30,
         }
     }
 
@@ -638,6 +670,10 @@ mod tests {
                 max_cycles: Some(0),
                 ..request()
             },
+            Sp1WitnessExecuteRequest {
+                memory_limit: 0,
+                ..request()
+            },
         ] {
             assert_eq!(
                 validate(&bad),
@@ -645,6 +681,46 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    /// The witness options are SP1's defaults with the given guest-memory limit, whatever the
+    /// environment says: with it cleared they equal `SP1CoreOpts::default()` (so the constants
+    /// above are the pinned commit's), and an operator's gas-chunking, shard or memory variables
+    /// change nothing.
+    #[test]
+    fn the_witness_execute_options_are_the_defaults_with_the_given_memory_limit() {
+        use sp1_core_executor::SP1CoreOpts;
+        const VARS: [&str; 10] = [
+            "MINIMAL_TRACE_CHUNK_THRESHOLD",
+            "MINIMAL_TRACE_CHUNK_CYCLES",
+            "GAS_TRACE_CHUNK_THRESHOLD",
+            "TRACE_CHUNK_SLOTS",
+            "GAS_TRACE_CHUNK_SLOTS",
+            "MEMORY_LIMIT",
+            "SHARD_SIZE",
+            "ELEMENT_THRESHOLD",
+            "HEIGHT_THRESHOLD",
+            "FULL_SIZE_SHARDS",
+        ];
+        for v in VARS {
+            std::env::remove_var(v);
+        }
+        let defaults = SP1CoreOpts::default();
+        assert_eq!(super::witness_execute_opts(defaults.memory_limit), defaults);
+        for v in VARS {
+            std::env::set_var(v, "12345");
+        }
+        let got = super::witness_execute_opts(7 << 30);
+        for v in VARS {
+            std::env::remove_var(v);
+        }
+        assert_eq!(
+            got,
+            SP1CoreOpts {
+                memory_limit: 7 << 30,
+                ..defaults
+            }
+        );
     }
 
     #[test]
