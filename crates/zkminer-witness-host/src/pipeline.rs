@@ -1239,14 +1239,26 @@ pub fn check_execution_sp1(
     Ok(resp.public_values.clone())
 }
 
-/// How an execute that produced no response is judged.
-fn execute_reason(e: &WitnessExecError) -> SkipReason {
+/// How an execute (of `flavour`'s worker) that produced no response is judged.
+fn execute_reason(flavour: ExecFlavour, e: &WitnessExecError) -> SkipReason {
     use WitnessExecuteFailure as F;
     match e {
-        // The guest's cycles are capped by `maxGuestCycles`: running out of the operator's time or
-        // memory is this host's resources, not the job.
-        WitnessExecError::Timeout { .. } | WitnessExecError::OomKilled { .. } => {
+        // A risc0 guest's cycles are capped by `maxGuestCycles` and its memory by its address space
+        // and segments: running out of the operator's time or memory is this host's resources,
+        // not the job.
+        WitnessExecError::Timeout { .. } | WitnessExecError::OomKilled { .. }
+            if flavour == ExecFlavour::Risc0 =>
+        {
             SkipReason::ProveResources
+        }
+        // An SP1 guest's are not: the executor stops it only at twice its cost cap in instructions,
+        // precompile-heavy instructions cost the host far more time each, and the memory it touches
+        // grows with what it runs (SP1's own limit stops it in-band first only when the sandbox's
+        // cap is the larger). A guest that runs the sandbox out of time or memory within its cap
+        // did so by its own workload: judged as a guest failure (retried once, then the caller's),
+        // not retried as this host's resources.
+        WitnessExecError::Timeout { .. } | WitnessExecError::OomKilled { .. } => {
+            SkipReason::GuestFailed
         }
         WitnessExecError::Exit {
             failure: Some(f), ..
@@ -1388,7 +1400,7 @@ async fn execute(
         ctx.cgroup_root.clone(),
         cgroup_name,
         ctx.execute_memory_bytes,
-        EXECUTE_PIDS_MAX,
+        ExecFlavour::Risc0,
         move |sandbox| {
             #[cfg(target_os = "linux")]
             let r = run_witness_execute(
@@ -1431,7 +1443,7 @@ async fn execute_sp1(
         cgroup_root.to_path_buf(),
         cgroup_name,
         sp1.memory_bytes,
-        SP1_EXECUTE_PIDS_MAX,
+        ExecFlavour::Sp1,
         move |sandbox| {
             #[cfg(target_os = "linux")]
             let r = run_sp1_witness_execute(
@@ -1479,9 +1491,10 @@ async fn execute_in<T: Send + 'static>(
     cgroup_root: PathBuf,
     cgroup_name: String,
     memory_max: u64,
-    pids_max: u32,
+    flavour: ExecFlavour,
     run: impl FnOnce(ExecSandbox) -> Result<T, WitnessExecError> + Send + 'static,
 ) -> Result<T, ExecuteFailed> {
+    let pids_max = flavour.pids_max();
     const S: Step = Step::Execute;
     #[cfg(target_os = "linux")]
     let kill_path = cgroup_root.join(&cgroup_name).join("cgroup.kill");
@@ -1551,7 +1564,7 @@ async fn execute_in<T: Send + 'static>(
         .expect("one branch completed")
         .map_err(|_| Skip::new(SkipReason::HostInternal, S, "the execute thread died"))?;
     result.map_err(|e| ExecuteFailed {
-        skip: Skip::new(execute_reason(&e), S, execute_detail(&e)),
+        skip: Skip::new(execute_reason(flavour, &e), S, execute_detail(&e)),
         failure: match &e {
             WitnessExecError::Exit { failure, .. } => *failure,
             _ => None,
@@ -2655,39 +2668,67 @@ mod tests {
             log_tail: String::new(),
         };
         assert_eq!(
-            execute_reason(&exit(WitnessExecuteFailure::GuestFault)),
+            execute_reason(ExecFlavour::Risc0, &exit(WitnessExecuteFailure::GuestFault)),
             SkipReason::GuestFailed
         );
         assert_eq!(
-            execute_reason(&exit(WitnessExecuteFailure::CycleLimit)),
+            execute_reason(ExecFlavour::Risc0, &exit(WitnessExecuteFailure::CycleLimit)),
             SkipReason::GuestCyclesAboveLimit
         );
         assert_eq!(
-            execute_reason(&exit(WitnessExecuteFailure::InputMismatch)),
+            execute_reason(
+                ExecFlavour::Risc0,
+                &exit(WitnessExecuteFailure::InputMismatch)
+            ),
             SkipReason::HostInternal
         );
         // A guest built with risc0-zkvm 3.0 or 3.1 is the job's to fix, and the detail says how, in
         // the host's words (the log tail, which the guest can write, comes after).
         let old = exit(WitnessExecuteFailure::OldRisc0Guest);
-        assert_eq!(execute_reason(&old), SkipReason::GuestFailed);
+        assert_eq!(
+            execute_reason(ExecFlavour::Risc0, &old),
+            SkipReason::GuestFailed
+        );
         let detail = execute_detail(&old);
         assert!(
             detail.starts_with("the witness execute worker exited with code 90: the guest was built with risc0-zkvm older than 3.2")
                 && detail.contains("Rebuild the guest with risc0-zkvm 3.2.0"),
             "{detail}"
         );
+        // Out of time or memory: this host's resources for a risc0 guest (bounded by its cycles and
+        // segments), the guest's own doing for an SP1 one (retried once, then the caller's).
+        let oom = WitnessExecError::OomKilled {
+            memory_max: 1,
+            log_tail: String::new(),
+        };
+        let timeout = WitnessExecError::Timeout {
+            after: Duration::from_secs(600),
+            log_tail: String::new(),
+        };
+        for e in [&oom, &timeout] {
+            assert_eq!(
+                execute_reason(ExecFlavour::Risc0, e),
+                SkipReason::ProveResources
+            );
+            assert_eq!(execute_reason(ExecFlavour::Sp1, e), SkipReason::GuestFailed);
+        }
+        let v = SkipReason::GuestFailed.verdict();
+        assert!(v.blames_caller);
         assert_eq!(
-            execute_reason(&WitnessExecError::OomKilled {
-                memory_max: 1,
-                log_tail: String::new()
-            }),
-            SkipReason::ProveResources
+            execute_reason(
+                ExecFlavour::Sp1,
+                &exit(WitnessExecuteFailure::InputMismatch)
+            ),
+            SkipReason::HostInternal
         );
         assert_eq!(
-            execute_reason(&WitnessExecError::Signaled {
-                signal: 31,
-                log_tail: String::new()
-            }),
+            execute_reason(
+                ExecFlavour::Risc0,
+                &WitnessExecError::Signaled {
+                    signal: 31,
+                    log_tail: String::new()
+                }
+            ),
             SkipReason::HostInternal
         );
     }
