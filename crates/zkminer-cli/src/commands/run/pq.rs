@@ -266,6 +266,27 @@ pub(super) struct Encoded {
 
 /// Why a seal cannot go out under an unbound plan: its withheld query's position repeats one of
 /// queries 0..15, so its opening is already published (App. E.2 *Final chunk*). Re-grind past it.
+/// The succinct receipt the risc0 worker returned could not be staged, by its own defect: what the
+/// CPU unit made of it failed the host check twice (it proves another claim than the job's, or
+/// does not verify). With [`zkminer_prover::pq_unit::RewrapRefused`] (the unit refused it), the
+/// proof's failure, not the unit's or the chain's: see [`is_receipt_defect`].
+#[derive(Debug)]
+pub(super) struct ReceiptDefect;
+
+impl std::fmt::Display for ReceiptDefect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the risc0 worker's succinct receipt cannot be staged")
+    }
+}
+
+/// Whether a Keccak stage failed on the receipt it was given ([`ReceiptDefect`], or the CPU unit's
+/// `RewrapRefused`): the proving device's failure, as any other defect of a proof it returned.
+pub(super) fn is_receipt_defect(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<ReceiptDefect>().is_some()
+        || e.downcast_ref::<zkminer_prover::pq_unit::RewrapRefused>()
+            .is_some()
+}
+
 #[derive(Debug)]
 pub(super) struct WithheldPositionRepeats;
 
@@ -633,7 +654,11 @@ pub(super) async fn keccak_stark_stage(
                     short(job_id)
                 );
             }
-            Err(e) => return Err(e.context("the CPU unit's receipt failed the host check twice")),
+            Err(e) => {
+                return Err(e
+                    .context(ReceiptDefect)
+                    .context("the CPU unit's receipt failed the host check twice"))
+            }
         }
     };
     tracing::info!(
@@ -727,6 +752,26 @@ fn short(id: B256) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stage that failed on its receipt (refused by the unit, or failing the host check twice)
+    /// is told apart from every other stage failure, through the contexts added on the way up.
+    #[test]
+    fn a_receipt_defect_is_told_apart_from_other_stage_failures() {
+        let refused: anyhow::Error = zkminer_prover::pq_unit::RewrapRefused("bad".into()).into();
+        assert!(is_receipt_defect(
+            &refused
+                .context("the Keccak stage on the CPU unit")
+                .context("the Keccak STARK stage")
+        ));
+        let checked = anyhow::anyhow!("the CPU unit's receipt proves claim 0x01, not this job's")
+            .context(ReceiptDefect)
+            .context("the CPU unit's receipt failed the host check twice")
+            .context("the Keccak STARK stage");
+        assert!(is_receipt_defect(&checked));
+        let upload =
+            anyhow::anyhow!("the session's transaction reverted").context("the Keccak STARK stage");
+        assert!(!is_receipt_defect(&upload));
+    }
 
     #[test]
     fn the_ids_map_to_their_worker_outputs() {

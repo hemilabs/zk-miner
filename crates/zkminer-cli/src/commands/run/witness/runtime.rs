@@ -5369,7 +5369,9 @@ impl WitnessRuntime {
                     hex::encode(selector)
                 );
             }
-            seal = self.keccak_stark_stage(l, ps, &proof, seal).await?;
+            seal = self
+                .keccak_stark_stage(l, ps, &proof, seal, proof_defect.clone())
+                .await?;
         }
         self.send_fulfil(l, &proof, seal, proof_defect).await
     }
@@ -5625,6 +5627,7 @@ impl WitnessRuntime {
         ps: ProofSystem,
         proof: &ProofOutput,
         groth16_seal: Vec<u8>,
+        proof_defect: Option<LockFailure>,
     ) -> Result<Vec<u8>> {
         let jid = l.job_id;
         let host = |class| Some(LockFailure::host(class));
@@ -5691,6 +5694,13 @@ impl WitnessRuntime {
             }
             // A stopped clock or an unreadable lock keeps it (`run::HandBack`).
             Err(e) if e.downcast_ref::<run::HandBack>().is_some() => Err(e),
+            // The receipt the worker returned is at fault (the unit refused it, or what it made of
+            // it does not prove the job's claim): a defect of the proof, tallied as one (the
+            // proving card's, and the caller's guest's unless that card was quarantined).
+            Err(e) if run::pq::is_receipt_defect(&e) => {
+                l.failure = proof_defect;
+                Err(e.context("the Keccak STARK stage"))
+            }
             Err(e) => {
                 l.failure = host(PostLockFailureClass::GasOrRpc);
                 Err(e.context("the Keccak STARK stage"))
