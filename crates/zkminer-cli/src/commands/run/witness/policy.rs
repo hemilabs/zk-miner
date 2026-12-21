@@ -996,6 +996,14 @@ pub(crate) const SP1_VKEY_FAILURES_BEFORE_VERDICT: u8 = 2;
 pub(crate) const SP1_VKEY_FAILURE_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Bound on the callers and ELFs remembered.
 const SP1_VKEY_MAX_ENTRIES: usize = 4096;
+/// Failed derivations (out of time, or the worker died) of one caller's ELFs, any of them, in
+/// [`SP1_VKEY_WINDOW`] after which its new ELFs are not derived but judged its own: a caller that
+/// sends a fresh slow ELF each time would otherwise hold the one slot for two full bounds per ELF
+/// and never be blamed.
+pub(crate) const SP1_VKEY_CALLER_FAILURES: usize = 2;
+/// How long a caller refused the slot because another derivation held it keeps its place in line:
+/// a deferred job asks again about a minute later, so one that stopped asking has gone.
+pub(crate) const SP1_VKEY_WAITER_STALE: Duration = Duration::from_secs(150);
 
 /// Program ids derived so far, by backend and keccak of the ELF. Each backend has its own bounded
 /// set, so risc0's cheap image ids (milliseconds each, with no per-caller budget) never push out
@@ -1056,11 +1064,19 @@ pub(crate) enum Sp1VkeyEnd {
 /// twice), at most [`SP1_VKEY_DERIVATIONS_PER_CALLER`] per caller per [`SP1_VKEY_WINDOW`], and an
 /// ELF whose derivation failed [`SP1_VKEY_FAILURES_BEFORE_VERDICT`] times is refused as the ELF's
 /// without deriving it again.
+///
+/// A caller whose ELFs failed [`SP1_VKEY_CALLER_FAILURES`] times in the window gets no more
+/// derivations there: its new ELFs are judged its own. The one slot goes to the callers it turned
+/// away in the order they were first turned away (while they keep asking), not to whichever
+/// deferred job asks first.
 #[derive(Debug, Default)]
 pub(crate) struct Sp1VkeyBudget {
     in_flight: Option<B256>,
     per_caller: HashMap<Address, Vec<std::time::Instant>>,
     failures: HashMap<B256, (u8, std::time::Instant)>,
+    caller_failures: HashMap<Address, Vec<std::time::Instant>>,
+    /// Callers turned away while the slot was held: when first, and when they last asked.
+    waiting: HashMap<Address, (std::time::Instant, std::time::Instant)>,
 }
 
 impl Sp1VkeyBudget {
@@ -1086,10 +1102,46 @@ impl Sp1VkeyBudget {
                 ));
             }
         }
-        if self.in_flight.is_some() {
+        let failed = self.caller_failures.entry(caller).or_default();
+        failed.retain(|t| now.saturating_duration_since(*t) < SP1_VKEY_WINDOW);
+        if failed.len() >= SP1_VKEY_CALLER_FAILURES {
+            return Err((
+                SkipReason::ElfImageIdMismatch,
+                format!(
+                    "deriving the caller's SP1 ELFs' vkeys failed {} times in the last {} s (out \
+                     of time, or the worker died): no more of its ELFs are derived here for now",
+                    failed.len(),
+                    SP1_VKEY_WINDOW.as_secs()
+                ),
+            ));
+        }
+        self.waiting
+            .retain(|_, (_, last)| now.saturating_duration_since(*last) < SP1_VKEY_WAITER_STALE);
+        let first_turned_away = self.waiting.get(&caller).map(|(first, _)| *first);
+        let ahead = self.waiting.iter().any(|(c, (first, _))| {
+            *c != caller && first_turned_away.is_none_or(|mine| *first < mine)
+        });
+        if self.in_flight.is_some() || ahead {
+            let e = self.waiting.entry(caller).or_insert((now, now));
+            e.1 = now;
+            if self.waiting.len() > SP1_VKEY_MAX_ENTRIES {
+                let oldest = self
+                    .waiting
+                    .iter()
+                    .filter(|(c, _)| **c != caller)
+                    .min_by_key(|(_, (_, last))| *last)
+                    .map(|(c, _)| *c);
+                if let Some(c) = oldest {
+                    self.waiting.remove(&c);
+                }
+            }
             return Err((
                 SkipReason::HostBusy,
-                "another SP1 ELF's vkey is being derived".into(),
+                if self.in_flight.is_some() {
+                    "another SP1 ELF's vkey is being derived".into()
+                } else {
+                    "another caller's SP1 ELF waits for its vkey derivation first".into()
+                },
             ));
         }
         let starts = self.per_caller.entry(caller).or_default();
@@ -1106,6 +1158,7 @@ impl Sp1VkeyBudget {
         }
         starts.push(now);
         self.in_flight = Some(elf_hash);
+        self.waiting.remove(&caller);
         if self.per_caller.len() > SP1_VKEY_MAX_ENTRIES {
             self.per_caller.retain(|c, s| {
                 *c == caller
@@ -1143,6 +1196,15 @@ impl Sp1VkeyBudget {
                 }
                 e.0 = e.0.saturating_add(1);
                 e.1 = now;
+                // And against the caller, whichever of its ELFs it was.
+                if self.caller_failures.len() >= SP1_VKEY_MAX_ENTRIES {
+                    self.caller_failures.retain(|c, f| {
+                        *c == caller
+                            || f.iter()
+                                .any(|t| now.saturating_duration_since(*t) < SP1_VKEY_WINDOW)
+                    });
+                }
+                self.caller_failures.entry(caller).or_default().push(now);
             }
             Sp1VkeyEnd::NotRun => {
                 if let Some(starts) = self.per_caller.get_mut(&caller) {
@@ -1169,6 +1231,9 @@ mod tests {
         // One at a time, whoever asks.
         assert_eq!(g.admit(b, elf(2), now).unwrap_err().0, SkipReason::HostBusy);
         g.finish(a, elf(1), Sp1VkeyEnd::Answered, now);
+        // The caller turned away goes next.
+        g.admit(b, elf(9), now).unwrap();
+        g.finish(b, elf(9), Sp1VkeyEnd::Answered, now);
         // A caller's budget: what never ran is given back.
         g.admit(a, elf(2), now).unwrap();
         g.finish(a, elf(2), Sp1VkeyEnd::NotRun, now);
@@ -1191,6 +1256,69 @@ mod tests {
         assert_eq!(judged.0, SkipReason::ElfImageIdMismatch);
         assert!(g.admit(b, elf(5), later + SP1_VKEY_FAILURE_TTL).is_ok());
     }
+
+    /// A caller whose ELFs failed twice in the window, each a fresh one, is refused as its own
+    /// for its next ELF; another caller is not, and the window moves on.
+    #[test]
+    fn a_callers_failed_sp1_vkey_derivations_count_against_it() {
+        let now = std::time::Instant::now();
+        let (a, b) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        let elf = |n: u8| B256::repeat_byte(n);
+        let mut g = Sp1VkeyBudget::default();
+        for n in 1..=2 {
+            g.admit(a, elf(n), now).unwrap();
+            g.finish(a, elf(n), Sp1VkeyEnd::Failed, now);
+        }
+        let judged = g.admit(a, elf(3), now).unwrap_err();
+        assert_eq!(judged.0, SkipReason::ElfImageIdMismatch, "{}", judged.1);
+        assert!(judged.0.verdict().blames_caller);
+        g.admit(b, elf(3), now).unwrap();
+        g.finish(b, elf(3), Sp1VkeyEnd::Answered, now);
+        assert!(g.admit(a, elf(4), now + SP1_VKEY_WINDOW).is_ok());
+    }
+
+    /// The one slot goes to the callers it turned away in the order they were first turned away,
+    /// while they keep asking; one that stopped asking loses its place.
+    #[test]
+    fn the_sp1_vkey_slot_goes_to_the_callers_waiting_in_turn() {
+        let now = std::time::Instant::now();
+        let s = |n: u64| now + Duration::from_secs(n);
+        let (a, b, c) = (
+            Address::repeat_byte(1),
+            Address::repeat_byte(2),
+            Address::repeat_byte(3),
+        );
+        let elf = |n: u8| B256::repeat_byte(n);
+        let mut g = Sp1VkeyBudget::default();
+        g.admit(a, elf(1), s(0)).unwrap();
+        // b, then c, are turned away while a derives.
+        assert_eq!(
+            g.admit(b, elf(2), s(1)).unwrap_err().0,
+            SkipReason::HostBusy
+        );
+        assert_eq!(
+            g.admit(c, elf(3), s(2)).unwrap_err().0,
+            SkipReason::HostBusy
+        );
+        g.finish(a, elf(1), Sp1VkeyEnd::Answered, s(10));
+        // c asks first once the slot is free: b was turned away before it.
+        let e = g.admit(c, elf(3), s(11)).unwrap_err();
+        assert_eq!(e.0, SkipReason::HostBusy);
+        assert!(e.1.contains("first"), "{}", e.1);
+        // a, never turned away, waits behind both.
+        assert!(g.admit(a, elf(4), s(11)).is_err());
+        g.admit(b, elf(2), s(12)).unwrap();
+        g.finish(b, elf(2), Sp1VkeyEnd::Answered, s(20));
+        g.admit(c, elf(3), s(21)).unwrap();
+        g.finish(c, elf(3), Sp1VkeyEnd::Answered, s(30));
+        // A waiter that stopped asking loses its place.
+        g.admit(a, elf(5), s(31)).unwrap();
+        assert!(g.admit(b, elf(6), s(32)).is_err());
+        g.finish(a, elf(5), Sp1VkeyEnd::Answered, s(40));
+        let late = 32 + SP1_VKEY_WAITER_STALE.as_secs();
+        g.admit(c, elf(7), s(late)).unwrap();
+    }
+
     /// Each backend's ids are bounded on their own, the least recently used dropped first: risc0
     /// entries never push out an SP1 one, and one in use stays.
     #[test]
