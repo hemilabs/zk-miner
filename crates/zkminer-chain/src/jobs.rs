@@ -513,6 +513,55 @@ fn receipt_fulfilled_this_job(
     })
 }
 
+/// The `proverPayout` (wei) of the authentic `JobFulfilled` for `job_id` among a fulfil receipt's
+/// `logs` (emitted by the router, as [`receipt_fulfilled_this_job`] requires), when it names `prover`
+/// as the prover paid. `None` when there is no such log or its data does not decode.
+fn prover_payout_in(
+    logs: &[alloy::rpc::types::Log],
+    job_id: B256,
+    router: Address,
+    prover: Address,
+) -> Option<u128> {
+    use alloy::sol_types::SolEvent;
+    logs.iter().find_map(|log| {
+        if !log_is_authentic_fulfilled(log.inner.address, log.topics(), job_id, router)
+            || log.topics().get(2) != Some(&prover.into_word())
+        {
+            return None;
+        }
+        let event = zkminer_contracts::bindings::IHemiProveFulfill::JobFulfilled::decode_log_data(
+            log.data(),
+        )
+        .ok()?;
+        Some(u128::try_from(event.proverPayout).unwrap_or(u128::MAX))
+    })
+}
+
+/// What fulfils of this process were paid, by job, as their receipts' authentic `JobFulfilled` logs
+/// say ([`prover_payout_in`]): noted where the fulfil's receipt is read, taken by whoever records the
+/// job's end ([`take_fulfil_payout`]). Process-wide (a job id names one job on one chain), and
+/// bounded: an entry nobody takes goes after a few hundred more.
+static FULFIL_PAYOUTS: std::sync::Mutex<std::collections::VecDeque<(B256, u128)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn note_fulfil_payout(job_id: B256, payout: u128) {
+    let mut q = FULFIL_PAYOUTS.lock().unwrap_or_else(|p| p.into_inner());
+    q.retain(|(id, _)| *id != job_id);
+    if q.len() >= 256 {
+        q.pop_front();
+    }
+    q.push_back((job_id, payout));
+}
+
+/// The payout a fulfil of `job_id` in this process was paid, from its receipt's authentic
+/// `JobFulfilled` log, once (`None`: no receipt of it was read here, e.g. one that mined after its
+/// sender stopped waiting, or a fulfil of an earlier run).
+pub fn take_fulfil_payout(job_id: B256) -> Option<u128> {
+    let mut q = FULFIL_PAYOUTS.lock().unwrap_or_else(|p| p.into_inner());
+    let at = q.iter().position(|(id, _)| *id == job_id)?;
+    q.remove(at).map(|(_, payout)| payout)
+}
+
 /// Pure predicate (testable without a TransactionReceipt): a log is an authentic `JobFulfilled` for
 /// `job_id` iff it was emitted BY the router (`expected_emitter`) with topic0 == JobFulfilled and
 /// topic1 == job_id. The emitter check is what defeats a submitter callback forging the event.
@@ -1285,7 +1334,7 @@ impl ChainClient {
             }
         };
         let tx_hash = *pending.tx_hash();
-        match crate::tx::await_receipt(&*self.provider, tx_hash, RELEASE_RECEIPT_WAIT).await {
+        match self.await_own_receipt(tx_hash, RELEASE_RECEIPT_WAIT).await {
             Some(r) if r.status() => {
                 self.commit_nonce(nonce);
                 tracing::info!("Job {job_id} grace-released (penalty-free): {tx_hash:?}");
@@ -1382,7 +1431,7 @@ impl ChainClient {
             }
         };
         let tx_hash = *pending.tx_hash();
-        match crate::tx::await_receipt(&*self.provider, tx_hash, RELEASE_RECEIPT_WAIT).await {
+        match self.await_own_receipt(tx_hash, RELEASE_RECEIPT_WAIT).await {
             Some(r) if r.status() => {
                 self.commit_nonce(nonce);
                 tracing::info!("Job {job_id}: slashed our own expired lock: {tx_hash:?}");
@@ -1827,7 +1876,7 @@ impl ChainClient {
                 },
             );
 
-            match crate::tx::await_receipt(&*self.provider, tx_hash, CLAIM_RECEIPT_WAIT).await {
+            match self.await_own_receipt(tx_hash, CLAIM_RECEIPT_WAIT).await {
                 Some(receipt) => {
                     // A mined tx consumed the nonce either way.
                     self.commit_nonce(nonce);
@@ -2823,13 +2872,21 @@ impl ChainClient {
                 Some(b) => b.saturating_sub(started.elapsed()).min(FULFIL_RECEIPT_WAIT),
                 None => FULFIL_RECEIPT_WAIT,
             };
-            match crate::tx::await_receipt(&*self.provider, tx_hash, recv_budget).await {
+            match self.await_own_receipt(tx_hash, recv_budget).await {
                 Some(receipt) => {
                     self.commit_nonce(nonce);
                     let receipt_block = receipt.block_number.unwrap_or_default();
                     if receipt.status() {
                         if receipt_fulfilled_this_job(&receipt, job_id, self.hemi_prove) {
                             tracing::info!("Job fulfilled: {job_id} tx: {tx_hash:?}");
+                            if let Some(payout) = prover_payout_in(
+                                receipt.inner.logs(),
+                                job_id,
+                                self.hemi_prove,
+                                self.address,
+                            ) {
+                                note_fulfil_payout(job_id, payout);
+                            }
                             return Ok(());
                         }
                         // On v2 a callback cannot withhold settlement, so a mined fulfil with no
@@ -3426,7 +3483,7 @@ impl ChainClient {
             // timeout + RPC-error arms into the on-chain state poll below. Short rungs (~3 blocks):
             // the release window closes at D+G, and several fee-bumped same-nonce rungs must fit in
             // the margin the lifecycle reserves for it (RELEASE_LADDER_SECS).
-            match crate::tx::await_receipt(&*self.provider, tx_hash, RELEASE_RECEIPT_WAIT).await {
+            match self.await_own_receipt(tx_hash, RELEASE_RECEIPT_WAIT).await {
                 Some(receipt) => {
                     if receipt.status() {
                         self.commit_nonce(nonce);
@@ -3617,6 +3674,73 @@ mod h4_tests {
         ));
         // No topics at all → not authentic.
         assert!(!log_is_authentic_fulfilled(router, &[], job, router));
+    }
+
+    /// A `JobFulfilled` log as the router emits it, from `emitter`, paying `prover` `payout`.
+    fn fulfilled_log(
+        emitter: Address,
+        job: B256,
+        prover: Address,
+        payout: u128,
+    ) -> alloy::rpc::types::Log {
+        use alloy::primitives::{aliases::U96, Bytes, U256};
+        use alloy::sol_types::SolEvent;
+        let event = zkminer_contracts::bindings::IHemiProveFulfill::JobFulfilled {
+            jobId: job,
+            prover,
+            caller: Address::repeat_byte(0xCC),
+            settledPrice: U96::from(20u64),
+            bonusAmount: U96::ZERO,
+            proverPayout: U256::from(payout),
+            callerRefund: U256::from(1u64),
+            protocolFee: U256::from(2u64),
+            speedBonus: U256::from(3u64),
+            actualCycles: 1 << 20,
+            publicValues: Bytes::from_static(b"journal"),
+        };
+        alloy::rpc::types::Log {
+            inner: alloy::primitives::Log {
+                address: emitter,
+                data: event.encode_log_data(),
+            },
+            ..Default::default()
+        }
+    }
+
+    /// H23: the payout recorded for a fulfil is the router's own `proverPayout` for this job and
+    /// this prover; a callback's counterfeit log (another emitter), another job's or another
+    /// prover's log pays nothing here.
+    #[test]
+    fn the_payout_comes_from_the_authentic_log_only() {
+        use super::prover_payout_in;
+        let router = Address::repeat_byte(0xAA);
+        let us = Address::repeat_byte(0x01);
+        let job = B256::repeat_byte(0x11);
+        let payout = 19_500_000_000_000_000_000u128;
+        let forged = fulfilled_log(Address::repeat_byte(0xBB), job, us, 10_000 * payout);
+        let real = fulfilled_log(router, job, us, payout);
+        assert_eq!(
+            prover_payout_in(&[forged.clone(), real], job, router, us),
+            Some(payout)
+        );
+        assert_eq!(prover_payout_in(&[forged], job, router, us), None);
+        let other_job = fulfilled_log(router, B256::repeat_byte(0x22), us, payout);
+        assert_eq!(prover_payout_in(&[other_job], job, router, us), None);
+        let other_prover = fulfilled_log(router, job, Address::repeat_byte(0x02), payout);
+        assert_eq!(prover_payout_in(&[other_prover], job, router, us), None);
+    }
+
+    /// A payout noted for a job is taken once, by job.
+    #[test]
+    fn a_noted_payout_is_taken_once() {
+        use super::{note_fulfil_payout, take_fulfil_payout};
+        let (a, b) = (B256::repeat_byte(0x31), B256::repeat_byte(0x32));
+        note_fulfil_payout(a, 5);
+        note_fulfil_payout(b, 7);
+        note_fulfil_payout(a, 6);
+        assert_eq!(take_fulfil_payout(a), Some(6));
+        assert_eq!(take_fulfil_payout(a), None);
+        assert_eq!(take_fulfil_payout(b), Some(7));
     }
 }
 

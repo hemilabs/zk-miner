@@ -2316,7 +2316,10 @@ pub async fn top_up(client: &ChainClient, to: Address, value: U256) -> Result<B2
     let hash = *pending.tx_hash();
     client.note_broadcast_fee(nonce, tip, max_fee, base_max_fee);
     tracing::info!("Keccak STARK: topping up the session uploader {to} with {value} wei ({hash})");
-    match crate::tx::await_receipt(&*client.provider, hash, Duration::from_secs(180)).await {
+    match client
+        .await_own_receipt(hash, Duration::from_secs(180))
+        .await
+    {
         Some(r) if r.status() => {
             client.commit_nonce(nonce);
             Ok(hash)

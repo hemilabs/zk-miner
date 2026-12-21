@@ -73,7 +73,53 @@ pub fn fmt_eth_cents_up(wei: u128) -> String {
     format!("{}.{:02} ETH", cents / 100, cents % 100)
 }
 
+/// The gas this key's own transactions spent in this process: `gasUsed x effectiveGasPrice` of
+/// each receipt the send paths saw, counted once per transaction hash. A transaction whose receipt
+/// was never seen here (a fulfil that mined after its sender gave up waiting, a send of another
+/// process) is not in it, nor is the L1 data fee an OP-stack receipt carries beside it: a figure
+/// for the session's net, not an account statement.
+#[derive(Debug, Default)]
+pub struct SpendBook {
+    total: u128,
+    /// The hashes counted, oldest first (bounded: a receipt is only seen again within minutes).
+    seen: std::collections::VecDeque<alloy::primitives::B256>,
+}
+
+impl SpendBook {
+    const SEEN_CAP: usize = 4096;
+
+    /// Count `gas_used x effective_gas_price` for `tx_hash`, unless it was counted already.
+    pub fn note(
+        &mut self,
+        tx_hash: alloy::primitives::B256,
+        gas_used: u64,
+        effective_gas_price: u128,
+    ) {
+        if self.seen.contains(&tx_hash) {
+            return;
+        }
+        if self.seen.len() >= Self::SEEN_CAP {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(tx_hash);
+        self.total = self
+            .total
+            .saturating_add(u128::from(gas_used).saturating_mul(effective_gas_price));
+    }
+
+    /// Wei spent so far.
+    pub fn total(&self) -> u128 {
+        self.total
+    }
+}
+
 impl crate::client::ChainClient {
+    /// Wei of gas this key's own transactions spent in this process, as far as their receipts were
+    /// seen ([`SpendBook`]).
+    pub fn gas_spent(&self) -> u128 {
+        self.spend_book().total()
+    }
+
     /// [`claim_need`] for this key at today's fees (one fee quote).
     pub async fn claim_gas_need(&self, held: usize) -> u128 {
         let (_, max_fee) = self.base_fees().await;
@@ -108,6 +154,17 @@ impl crate::client::ChainClient {
 
 #[cfg(test)]
 mod tests {
+    /// The session's gas is each receipt's `gasUsed x effectiveGasPrice`, counted once per hash.
+    #[test]
+    fn the_spend_book_counts_each_receipt_once() {
+        use alloy::primitives::B256;
+        let mut book = SpendBook::default();
+        book.note(B256::repeat_byte(1), 1_000_000, 240_000_000);
+        book.note(B256::repeat_byte(1), 1_000_000, 240_000_000);
+        book.note(B256::repeat_byte(2), 21_000, 1_000_000_000);
+        assert_eq!(book.total(), 240_000_000_000_000 + 21_000_000_000_000);
+    }
+
     use super::*;
 
     const GWEI: u128 = 1_000_000_000;

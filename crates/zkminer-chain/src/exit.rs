@@ -309,7 +309,7 @@ macro_rules! send {
         };
         let tx_hash = *pending.tx_hash();
         tracing::info!("{what} tx sent: {tx_hash:?}, waiting for receipt...");
-        match crate::tx::await_receipt(&*client.provider, tx_hash, TX_RECEIPT_TIMEOUT).await {
+        match client.await_own_receipt(tx_hash, TX_RECEIPT_TIMEOUT).await {
             Some(receipt) => {
                 client.commit_nonce(nonce);
                 if !receipt.status() {
