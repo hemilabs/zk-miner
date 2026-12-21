@@ -197,7 +197,7 @@ fn deployment(config: &ZkMinerConfig) -> Deployment {
         };
     }
     match known {
-        Some(k) if c.from_builtin => Deployment {
+        Some(_) if c.from_builtin => Deployment {
             known: name,
             verdict: "builtin",
             detail: "[contracts] is filled from it (built in)".to_string(),
