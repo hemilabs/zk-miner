@@ -4700,14 +4700,22 @@ pub async fn run(
         }
 
         // Seed runtime settings from config. max_concurrent_proofs == 0 means
-        // "auto": run one job per detected proving GPU. A positive value pins it.
-        let detected_gpus = zkminer_prover::engine::worker_pool()
-            .map(|p| p.proving_gpu_count())
-            .unwrap_or(1);
-        let resolved = resolve_max_concurrent(config.prover.max_concurrent_proofs, detected_gpus);
-        if config.prover.max_concurrent_proofs == 0 {
-            tracing::info!("max_concurrent_proofs=auto → {resolved} (one job per detected GPU)");
+        // "auto": run one job per detected proving GPU. A positive value pins it, clamped to the
+        // GPUs only when every worker is on one and look-ahead is off (`decide_max_concurrent`).
+        let pool = zkminer_prover::engine::worker_pool();
+        let detected_gpus = pool.as_ref().map(|p| p.proving_gpu_count()).unwrap_or(1);
+        let concurrency = decide_max_concurrent(
+            config.prover.max_concurrent_proofs,
+            pool.as_ref().map_or(0, |p| p.pinned_gpu_count()),
+            pool.as_ref().is_some_and(|p| p.all_workers_gpu_pinned()),
+            config.prover.queue_horizon_secs > 0,
+        );
+        if let Some(warning) = &concurrency.warning {
+            tracing::warn!("{warning}");
+            s.add_log(LogLevel::Warn, warning.clone());
         }
+        tracing::info!("{}", concurrency.info);
+        let resolved = concurrency.value;
         s.runtime_settings.max_concurrent_proofs = resolved;
         s.runtime_settings.queue_horizon_secs = config.prover.queue_horizon_secs;
 
@@ -6832,6 +6840,93 @@ fn synthetic_conservative_benchmark(
 /// Resolve the effective concurrent-proof limit. A configured value of 0 means
 /// "auto" — one job per detected proving GPU (at least 1). Any positive value is
 /// an explicit override and is used as-is.
+/// The `max_concurrent_proofs` a run uses, and what to log about it ([`decide_max_concurrent`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Concurrency {
+    value: usize,
+    /// A WARN: the configured value is more than the GPU-pinned workers with look-ahead off.
+    warning: Option<String>,
+    /// The INFO line: what was used and why.
+    info: String,
+}
+
+/// `max_concurrent_proofs` from the config (`configured`, 0 = auto) against the prove workers: the
+/// physical GPUs they are pinned to (`pinned_gpus`, 0 when none), whether every one of them is
+/// (`all_pinned`), and whether look-ahead (`queue_horizon_secs`) is on.
+///
+/// Auto is one job per GPU (at least one). A value over the GPUs with look-ahead off is warned
+/// about, and clamped to them only when every worker is pinned to a GPU: then a job beyond them can
+/// only wait for a card while its lock's deadline runs. With CPU or unpinned workers besides, the
+/// extra jobs can run on those (a CPU proof, a witness overlap), so the value is kept. With
+/// look-ahead on, jobs past the cards are queued for them by design.
+fn decide_max_concurrent(
+    configured: usize,
+    pinned_gpus: usize,
+    all_pinned: bool,
+    lookahead: bool,
+) -> Concurrency {
+    if configured == 0 {
+        let value = resolve_max_concurrent(0, pinned_gpus);
+        return Concurrency {
+            value,
+            warning: None,
+            info: if pinned_gpus == 0 {
+                format!("max_concurrent_proofs: auto -> {value} (no worker is pinned to a GPU)")
+            } else {
+                format!("max_concurrent_proofs: auto -> {value} (one job per GPU)")
+            },
+        };
+    }
+    if pinned_gpus == 0 || configured <= pinned_gpus {
+        return Concurrency {
+            value: configured,
+            warning: None,
+            info: format!(
+                "max_concurrent_proofs: {configured} (as configured; {pinned_gpus} GPU(s) with \
+                 pinned workers)"
+            ),
+        };
+    }
+    if lookahead {
+        return Concurrency {
+            value: configured,
+            warning: None,
+            info: format!(
+                "max_concurrent_proofs: {configured} (as configured; look-ahead queues the jobs past \
+                 the {pinned_gpus} GPU(s) for them)"
+            ),
+        };
+    }
+    if all_pinned {
+        return Concurrency {
+            value: pinned_gpus,
+            warning: Some(format!(
+                "max_concurrent_proofs = {configured} is more than the {pinned_gpus} GPU(s) every \
+                 prove worker is pinned to, and look-ahead (queue_horizon_secs) is off: a job past \
+                 them would only wait for a card while its lock's deadline runs. Using \
+                 {pinned_gpus}; set queue_horizon_secs to queue work ahead instead."
+            )),
+            info: format!(
+                "max_concurrent_proofs: {pinned_gpus} (clamped from {configured}: one job per GPU, \
+                 every worker is pinned to one and look-ahead is off)"
+            ),
+        };
+    }
+    Concurrency {
+        value: configured,
+        warning: Some(format!(
+            "max_concurrent_proofs = {configured} is more than the {pinned_gpus} GPU(s) with pinned \
+             workers, and look-ahead (queue_horizon_secs) is off: the jobs past them prove on the \
+             CPU or unpinned workers, or wait for a card while their locks' deadlines run. Keeping \
+             {configured}; lower it if they only wait."
+        )),
+        info: format!(
+            "max_concurrent_proofs: {configured} (as configured; CPU or unpinned workers besides \
+             the {pinned_gpus} GPU(s))"
+        ),
+    }
+}
+
 fn resolve_max_concurrent(configured: usize, detected_gpus: usize) -> usize {
     if configured == 0 {
         detected_gpus.max(1)
@@ -21966,6 +22061,43 @@ async fn release_and_clean_with_nonce(",
         // Watch-only: never.
         assert_eq!(funds_verdict(Some(0), 100, false, true), Open);
         assert_eq!(funds_verdict(Some(0), 100, true, true), Open);
+    }
+
+    /// max_concurrent_proofs over the GPUs: kept with look-ahead on, warned about with it off, and
+    /// clamped only when every worker is pinned to a GPU (with CPU or unpinned workers the extra
+    /// jobs have somewhere to run). The info line says what was used and why.
+    #[test]
+    fn max_concurrent_is_clamped_only_when_every_worker_is_on_a_gpu() {
+        // Auto: one per GPU, at least one.
+        let auto = decide_max_concurrent(0, 2, true, false);
+        assert_eq!((auto.value, auto.warning.is_some()), (2, false));
+        assert!(auto.info.contains("auto -> 2"), "{}", auto.info);
+        assert_eq!(decide_max_concurrent(0, 0, false, false).value, 1);
+        // At or under the GPUs: as configured, quietly.
+        let under = decide_max_concurrent(2, 2, true, false);
+        assert_eq!((under.value, under.warning), (2, None));
+        // Over, look-ahead on: kept, no warning.
+        let ahead = decide_max_concurrent(4, 2, true, true);
+        assert_eq!((ahead.value, ahead.warning), (4, None));
+        assert!(ahead.info.contains("look-ahead"), "{}", ahead.info);
+        // Over, look-ahead off, every worker on a GPU: clamped, warned.
+        let clamped = decide_max_concurrent(4, 2, true, false);
+        assert_eq!(clamped.value, 2);
+        assert!(clamped
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("Using 2")));
+        assert!(clamped.info.contains("clamped from 4"), "{}", clamped.info);
+        // Over, look-ahead off, CPU or unpinned workers besides: kept, warned.
+        let mixed = decide_max_concurrent(4, 2, false, false);
+        assert_eq!(mixed.value, 4);
+        assert!(mixed
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("Keeping 4")));
+        // No GPU-pinned worker at all (a CPU rig): as configured, no GPU to compare with.
+        let cpu = decide_max_concurrent(3, 0, false, false);
+        assert_eq!((cpu.value, cpu.warning), (3, None));
     }
 
     #[test]

@@ -7766,15 +7766,32 @@ impl WorkerPool {
     /// concurrent-proof limit to "one job per GPU". Returns at least 1 so CPU- or
     /// generic-only setups still prove (one at a time).
     pub fn proving_gpu_count(&self) -> usize {
-        let mut gpus = std::collections::HashSet::new();
-        for key in self.workers.keys() {
-            let parts: Vec<&str> = key.split(':').collect();
-            // "backend:gpu_tag:device_index" with a real GPU tag = a pinned physical GPU.
-            if parts.len() == 3 && matches!(parts[1], "cuda" | "rocm" | "intel" | "metal") {
-                gpus.insert((parts[1].to_string(), parts[2].to_string()));
-            }
-        }
-        gpus.len().max(1)
+        self.pinned_gpu_count().max(1)
+    }
+
+    /// The physical GPU a prove worker's key pins it to, `(gpu_tag, device_index)`: a key
+    /// "backend:gpu_tag:device_index" with a real GPU tag. `None` for a CPU, generic or unindexed
+    /// (explicit-binary) worker.
+    fn pinned_gpu(key: &str) -> Option<(&str, &str)> {
+        let parts: Vec<&str> = key.split(':').collect();
+        (parts.len() == 3 && matches!(parts[1], "cuda" | "rocm" | "intel" | "metal"))
+            .then(|| (parts[1], parts[2]))
+    }
+
+    /// Distinct physical GPUs the prove workers are pinned to: [`Self::proving_gpu_count`] without
+    /// its floor, so 0 when no worker is pinned to a GPU.
+    pub fn pinned_gpu_count(&self) -> usize {
+        self.workers
+            .keys()
+            .filter_map(|k| Self::pinned_gpu(k))
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    }
+
+    /// Whether every prove worker is pinned to a GPU (none proves on the CPU or an unpinned
+    /// device). False with no workers.
+    pub fn all_workers_gpu_pinned(&self) -> bool {
+        !self.workers.is_empty() && self.workers.keys().all(|k| Self::pinned_gpu(k).is_some())
     }
 
     /// Number of dedicated measure workers provisioned for `backend`, or `None` if the backend
@@ -23463,9 +23480,22 @@ mod tests {
             "risc0",
         ]);
         assert_eq!(pool.proving_gpu_count(), 3);
-        // No GPU-pinned workers -> at least 1.
+        assert_eq!(pool.pinned_gpu_count(), 3);
+        assert!(
+            !pool.all_workers_gpu_pinned(),
+            "sp1:generic and risc0 are not pinned"
+        );
+        // No GPU-pinned workers -> at least 1, but none pinned.
         let cpu_only = pool_with_keys(&["sp1:generic", "openvm"]);
         assert_eq!(cpu_only.proving_gpu_count(), 1);
+        assert_eq!(cpu_only.pinned_gpu_count(), 0);
+        assert!(!cpu_only.all_workers_gpu_pinned());
+        let pinned = pool_with_keys(&["risc0:cuda:0", "sp1:cuda:0", "risc0:cuda:1"]);
+        assert!(pinned.all_workers_gpu_pinned());
+        assert_eq!(pinned.pinned_gpu_count(), 2);
+        // An explicit binary with no device index is not pinned.
+        assert!(!pool_with_keys(&["risc0:cuda:0", "risc0:cuda"]).all_workers_gpu_pinned());
+        assert!(!pool_with_keys(&[]).all_workers_gpu_pinned());
     }
 
     // ---- metal (Apple silicon, unified memory) ----
