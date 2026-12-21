@@ -552,12 +552,15 @@ Copy or write `~/.zkminer/config.toml`:
 rpc_url  = "https://testnet.rpc.hemi.network/rpc"
 chain_id = 743111                   # Hemi testnet (43111 is mainnet)
 
-[contracts]                         # Hemi testnet, HemiProve deployment of 2026-11-16
-hemi_prove          = "0xD931725db336B57dBB9A3123F2238A4FE3c6Ed58"   # router (diamond proxy)
-hemi_prove_staking  = "0xF3498fCF729Eb7d4E0323880e4E6aD1EB6da2e2D"
-hemi_prove_registry = "0xA80D9172931521f9bce0491C6374A5f28e79f10F"
-hemi_token          = "0x46955EdCF61b23a8c0b0d71428A9F1C07Bbf36cc"   # tHEMI (owner-minted)
-program_registry    = "0xeBB9Fb9B82f80518f74725eFc2f3FD24ded7695D"   # where programs' ELF sources are read
+# [contracts] is left out on 743111: it is filled from the built-in deployment of 2026-11-16
+# (router 0xD931725db336B57dBB9A3123F2238A4FE3c6Ed58, tHEMI 0x46955EdCF61b23a8c0b0d71428A9F1C07Bbf36cc).
+# On a chain with no deployment built in (Hemi mainnet today) write all five addresses:
+# [contracts]
+# hemi_prove          = "0x…"       # router (diamond proxy)
+# hemi_prove_staking  = "0x…"
+# hemi_prove_registry = "0x…"
+# hemi_token          = "0x…"
+# program_registry    = "0x…"       # where programs' ELF sources are read
 
 [wallet]
 key_source  = "env"                 # reads $ZKMINER_PRIVATE_KEY
@@ -568,6 +571,7 @@ max_concurrent_proofs = 0           # 0 = one proof per detected GPU
 max_locked_stake_fraction = 0.5     # every held lock together: at most this share of the stake
 # refuse_nonactive_programs = true  # decline jobs of programs the registry marks Deprecated/Revoked
 # status_line_secs = 60             # headless: one INFO status line this often (0 = off)
+# devices = ["gpu0"]                # only these devices; exclude_devices, backends: see "Choosing devices"
 # Keccak STARK ids (risczero.keccak-stark.v1.r2, risczero.groth16+keccak-stark.v1.r2), all optional;
 # their jobs are priced in ETH, so they also need [witness] hemi_per_eth and hemi_per_eth_expires:
 # pq_gas_headroom = 3               # a hash job's price: this x its modelled gas (claim, session, fulfil)
@@ -582,12 +586,23 @@ deny_cidrs = ["203.0.113.0/24"]     # the rest of your fleet, your VPC's ranges
 rpc_url = "https://hemi-testnet.example-provider.com/v1/KEY"   # NOT [chain] rpc_url's host
 ```
 
-`zkminer init` will scaffold a config, but **verify the contract addresses it writes
-against the deployment you intend to use** before running against a live market. There is no
+`zkminer init` writes a short config: the network, the key settings, and only the values that
+differ from the defaults (`zkminer config show` lists every value and where it comes from).
+`init --force` rewrites it for a network and keeps the key settings and the tuning values the old
+file had. On a chain with a deployment built into this release (743111) an empty or missing
+`[contracts]` is filled from that deployment when the config is read, so the file follows the
+release; a `[contracts]` with addresses is used as written and checked against the deployment as
+before. On another chain **verify the contract addresses you write against the deployment you
+intend to use** before running against a live market. There is no
 implicit network: without `~/.zkminer/config.toml`, the commands that touch the chain (`run`,
 `stake`, `unstake`, `withdraw`, `status`) stop with `no config at <path>; run zkminer init`, and
 a `--config` path that does not exist is an error for every command. `benchmark`, `doctor` and
 `init` run without one.
+
+`zkminer config show` prints the config the miner runs with: every value with where it comes from
+(the default, the file, an environment variable that overrides it, the built-in deployment), the
+keys it does not read, the dangerous overrides set, and the deployment the chain is checked
+against. It prints no key material, and URLs only to their host.
 
 A key the miner does not read (a misspelt `chainid`, a key in the wrong table, a misspelt table
 such as `[chian]`) would be ignored and its default used, so the commands that touch the chain
@@ -597,7 +612,7 @@ reads (`[chain] min_staking_age_secs`, `[prover] strategy`) only warns "no longe
 chain zkminer knows (743111), `run` checks the addresses, their wiring and their code
 against the live deployment; a mismatch starts the miner without claiming anything (it
 still drives locks it already holds) and logs a `PAGE:` line naming the difference, so
-fix `[contracts]` and restart. On 743111 the live deployment is the 2026-11-16 one (router
+delete `[contracts]` (it is filled from the built-in deployment) and restart. On 743111 the live deployment is the 2026-11-16 one (router
 `0xD931725db336B57dBB9A3123F2238A4FE3c6Ed58`), whose RISC Zero ids have verified risc0 3.2 proofs
 since 2026-12-17: see "risc0 3.2 and the on-chain verifier". Log scans start at block
 7226094, the deployment's first block (`chain.scan_from_block`).
@@ -605,7 +620,7 @@ since 2026-12-17: see "risc0 3.2 and the on-chain verifier". Log scans start at 
 Every older 743111 stack is abandoned. A config that still names the 2026-10-29 stack (router
 `0xE1a492Dc6D57fCC2B6deb5B64087E69666cA470e`) or the old free-mint tHEMI
 `0x60525eEBB1BD630Fb093d433675E28221DE1E698` is refused as abandoned, even with `ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT=1`:
-rewrite it with `zkminer init --network testnet --force`.
+delete its `[contracts]` (it is then filled from the built-in deployment).
 
 The code pins (`crates/zkminer-chain/src/deployment.rs`) are the contracts repo's
 `script/lib/ReleaseCorePins.sol` and `VerifierPins.sol` at 3bc441d (8e1808b); `ZKMINER_CONTRACTS_REPO=<checkout>
@@ -806,6 +821,8 @@ zkminer doctor                # will this miner claim and prove jobs, and if not
 zkminer status                # held locks, recent pages, benchmark age, balance, gas, stake, stats; --ack acknowledges the pages
 zkminer status --locks        # also list each lock in the job journal: job id, lock deadline, state
 zkminer status --address 0x…  # the same for any prover address, with no key (nothing is signed)
+zkminer status --json         # the same as one JSON document (wei as decimal strings), same exit code
+zkminer config show           # every config value and where it comes from (--json for a script)
 zkminer stake 500             # approve + stake 500 HEMI (--dry-run sends nothing, -y skips the prompt)
 zkminer benchmark             # measure real per-GPU proving throughput (--json for a script)
 zkminer benchmark --calibrate # also time each segment size (po2); saves benchmarks.json
@@ -1433,6 +1450,33 @@ sizes, each card proves the job at its own size rather than releasing it. If no 
 a size, the job waits for one (switch a card back on, or give one a po2 under Settings →
 Advanced; a config size or a calibration applies only after a restart, which releases it) and
 is released before its deadline.
+
+### Choosing devices and backends
+
+By default the miner starts a worker on every card it finds, for every backend installed. To
+choose, list devices by the same benchmark device ids as `risc0_job_po2` (`gpu0`, `gpu1`, … for
+NVIDIA, `gpu-rocm0` for AMD, `gpu-intel0` for Intel, `gpu-metal0` for a Mac's GPU, `cpu` for the
+CPU provers; the start-up log and `zkminer doctor` list them):
+
+```toml
+[prover]
+devices = ["gpu0", "gpu-rocm0"]     # only these (empty or unset: every device found)
+exclude_devices = ["gpu1"]          # never these; wins over devices
+backends = ["risc0"]                # only these backends (risc0, sp1, openvm)
+```
+
+A device or backend left out gets no worker; an id that names nothing here, and a selection that
+leaves no worker, are warned about at start. `run`, `benchmark` and `doctor` all apply them.
+`ZKMINER_GPU_NAME_FILTER=<text>` keeps only the cards (of any vendor) whose name contains it, any
+case, before that (`ZKMINER_GPU_NAME_FILTER=4090`). The miner pins each worker to its card itself,
+so a `CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES` or `ZE_AFFINITY_MASK` of your own chooses
+nothing; the miner warns once when one is set and points here.
+
+The dashboard's Settings screen turns devices, backends and device x backend pairs off and on while
+the miner runs; it saves them to `~/.zkminer/devices.toml`, which every start applies (headless
+too) among the workers the config started. So the config decides what starts, and the file what
+of that is off; a device the config leaves out cannot be turned on there. Delete the file to turn
+everything back on.
 
 ### Dangerous overrides
 
