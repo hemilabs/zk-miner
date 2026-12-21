@@ -5700,7 +5700,7 @@ mod witness_support {
         let path = dir.join("broker.toml");
         let mut text = format!(
             "chain_rpc_host = \"chain-rpc.invalid\"\nspool_dir = \"{}\"\n",
-            spool.display()
+            zkminer_witness_broker::testkit::toml_path(&spool)
         );
         for (alias, url, chain) in evm_rpc {
             text.push_str(&format!(
