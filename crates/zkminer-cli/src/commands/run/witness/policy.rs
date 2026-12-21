@@ -1147,6 +1147,9 @@ impl Sp1VkeyBudget {
         let starts = self.per_caller.entry(caller).or_default();
         starts.retain(|t| now.saturating_duration_since(*t) < SP1_VKEY_WINDOW);
         if starts.len() >= SP1_VKEY_DERIVATIONS_PER_CALLER {
+            // Out of its own budget: it gives up its place in line, which would hold the others
+            // back for as long as it keeps asking.
+            self.waiting.remove(&caller);
             return Err((
                 SkipReason::HostBusy,
                 format!(
@@ -1311,7 +1314,22 @@ mod tests {
         g.finish(b, elf(2), Sp1VkeyEnd::Answered, s(20));
         g.admit(c, elf(3), s(21)).unwrap();
         g.finish(c, elf(3), Sp1VkeyEnd::Answered, s(30));
+        // A waiter at the head of the line that is out of its own budget gives up its place.
+        let mut g = Sp1VkeyBudget::default();
+        let d = Address::repeat_byte(4);
+        for n in 0..SP1_VKEY_DERIVATIONS_PER_CALLER as u8 {
+            g.admit(d, elf(40 + n), s(0)).unwrap();
+            g.finish(d, elf(40 + n), Sp1VkeyEnd::Answered, s(0));
+        }
+        g.admit(a, elf(50), s(1)).unwrap();
+        assert!(g.admit(d, elf(51), s(2)).is_err(), "turned away: in line");
+        assert!(g.admit(b, elf(52), s(3)).is_err());
+        g.finish(a, elf(50), Sp1VkeyEnd::Answered, s(4));
+        assert!(g.admit(d, elf(51), s(5)).is_err(), "out of its budget");
+        g.admit(b, elf(52), s(6)).unwrap();
+        g.finish(b, elf(52), Sp1VkeyEnd::Answered, s(7));
         // A waiter that stopped asking loses its place.
+        let mut g = Sp1VkeyBudget::default();
         g.admit(a, elf(5), s(31)).unwrap();
         assert!(g.admit(b, elf(6), s(32)).is_err());
         g.finish(a, elf(5), Sp1VkeyEnd::Answered, s(40));
