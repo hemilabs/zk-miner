@@ -209,6 +209,11 @@ fn device_of_slot(slot: &str) -> String {
 }
 /// Bounds on the per-job memories of the runtime (the oldest are dropped past them).
 const PER_JOB_CAP: usize = 16_384;
+/// SP1 simulations of one job that ran their builder and then could not run their execute (no host
+/// RAM for its charge, or the charge taken back by a claimed proof) before the next one is a
+/// `ProveResources` verdict (a backoff with a bounded count) rather than another deferral: each
+/// re-runs the builder from scratch.
+const SP1_EXECUTE_DEFERRALS_MAX: u32 = 3;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -836,6 +841,9 @@ pub(crate) struct WitnessRuntime {
     /// Kept apart from the verdict itself, so a card that frees before the deferral is recorded
     /// still wakes the job.
     woken: Mutex<HashSet<B256>>,
+    /// SP1 simulations, by job, that ran the builder and then could not run the execute
+    /// ([`SP1_EXECUTE_DEFERRALS_MAX`]).
+    sp1_execute_deferrals: Mutex<HashMap<B256, u32>>,
     /// A brain recovery pass with a complete chain scan has handed over every witness lock it decided.
     brain_recovered: AtomicBool,
     /// Witness locks recovery handed over whose bundle is not pinned yet: eviction waits for them.
@@ -1023,6 +1031,7 @@ impl WitnessRuntime {
             inline_sp1_waiting: AtomicUsize::new(0),
             card_waits: Mutex::new(HashSet::new()),
             woken: Mutex::new(HashSet::new()),
+            sp1_execute_deferrals: Mutex::new(HashMap::new()),
             brain_recovered: AtomicBool::new(false),
             unpinned_recoveries: Mutex::new(HashSet::new()),
             undecided: Mutex::new(HashSet::new()),
@@ -3137,6 +3146,35 @@ impl WitnessRuntime {
         })
     }
 
+    /// Whether the SP1 execute's cap (`[witness] sp1_execute_memory_bytes`) fits in host RAM now,
+    /// checked without holding it: `None` when it does (or the RAM cannot be read; the charge at the
+    /// execute decides then), else the job's skip: `LimitsAboveHostMaxima` (until the host changes)
+    /// for a cap above what one proof may ever budget here, `HostBusy` for one that does not fit now.
+    fn sp1_execute_room(&self, jid: B256) -> Option<(SkipReason, String)> {
+        let pool = zkminer_prover::engine::worker_pool()?;
+        let bytes = self.witness.sp1_execute_memory_bytes;
+        let total = zkminer_prover::memory::mem_total_bytes()?;
+        sp1_execute_room_verdict(
+            bytes,
+            zkminer_prover::memory::max_admissible_budget(total),
+            pool.reserve_host_memory(bytes, &format!("witness-execute:sp1:room:{jid}"))
+                .is_some(),
+        )
+    }
+
+    /// One more SP1 simulation of `jid` that ran its builder and could not run its execute:
+    /// `reason` (a deferral) while under [`SP1_EXECUTE_DEFERRALS_MAX`], `ProveResources` (a backoff
+    /// with a bounded count, never the caller's) from then on.
+    fn sp1_execute_deferred(&self, jid: B256, reason: SkipReason) -> SkipReason {
+        let mut d = lock(&self.sp1_execute_deferrals);
+        if d.len() >= PER_JOB_CAP {
+            d.clear();
+        }
+        let n = d.entry(jid).or_default();
+        *n += 1;
+        sp1_execute_deferral_reason(*n, reason)
+    }
+
     /// The backend a witness job is proven on: `sp1` for an `sp1.groth16.v1` job, `risc0` for every
     /// other (and for a job not classified here yet).
     fn job_backend(&self, jid: B256) -> &'static str {
@@ -3362,7 +3400,15 @@ impl WitnessRuntime {
             }
             None => {
                 // An SP1 execute's host RAM is charged by the hooks around the execute alone
-                // (`Hooks::sp1_execute_charge`).
+                // (`Hooks::sp1_execute_charge`). Its cap is checked first, without holding it: one
+                // that can never fit is refused until the host changes, and one that does not fit
+                // now is deferred before the builder runs rather than after it.
+                if sp1 {
+                    if let Some((reason, why)) = self.sp1_execute_room(jid) {
+                        self.record_verdict(jid, caller, reason, &why).await;
+                        return None;
+                    }
+                }
                 let ctx = self.host_context(
                     &serving,
                     &store,
@@ -3399,6 +3445,7 @@ impl WitnessRuntime {
                 tracing::info!("witness job {}: simulating (po2 {po2s:?})", short(jid));
                 match simulate_witness_job(&ctx, &input, &hooks).await {
                     Ok(sim) => {
+                        lock(&self.sp1_execute_deferrals).remove(&jid);
                         let quote = lock(&hooks.quote).take();
                         let elf = lock(&hooks.elf).take();
                         let (Some(quote), Some(elf)) = (quote, elf) else {
@@ -3422,11 +3469,34 @@ impl WitnessRuntime {
                         step,
                         detail,
                     }) => {
+                        let reason = if sp1
+                            && reason == SkipReason::HostBusy
+                            && step == zkminer_witness_host::pipeline::Step::Execute
+                        {
+                            self.sp1_execute_deferred(jid, reason)
+                        } else {
+                            reason
+                        };
                         self.record_verdict(jid, caller, reason, &format!("{step:?}: {detail}"))
                             .await;
                         return None;
                     }
                     Err(Skip::Aborted { reason, step }) => {
+                        // The execute's charge taken back by a claimed proof: counted as a
+                        // deferral at the execute (the builder ran), and judged as one past the
+                        // bound.
+                        if sp1 && reason == AbortReason::Preempted {
+                            let r = self.sp1_execute_deferred(jid, SkipReason::HostBusy);
+                            if r != SkipReason::HostBusy {
+                                self.record_verdict(
+                                    jid,
+                                    caller,
+                                    r,
+                                    &format!("{step:?}: its execute's host RAM was taken back by claimed proofs {SP1_EXECUTE_DEFERRALS_MAX} times"),
+                                )
+                                .await;
+                            }
+                        }
                         run::collateral::unreserve(jid);
                         tracing::info!(
                             "witness job {}: simulation aborted at {step:?} ({reason:?})",
