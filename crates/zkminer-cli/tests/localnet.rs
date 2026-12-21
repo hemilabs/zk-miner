@@ -3876,7 +3876,7 @@ async fn mines_keccak_stark_jobs() {
 ///     cargo test -p zkminer-cli --test localnet serves_keccak_stark_witness_jobs -- --ignored \
 ///     --nocapture
 /// ```
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a GPU, its release risc0 worker, the CPU unit, a delegated cgroup, anvil, the SDK toolchain and the 743111 RPC"]
 async fn serves_keccak_stark_witness_jobs() {
@@ -4075,7 +4075,11 @@ async fn serves_keccak_stark_witness_jobs() {
 ///     ZKMINER_LOCALNET_SP1_WORKER=target/release/zkminer-prove-sp1 \
 ///     cargo test -p zkminer-cli --test localnet serves_sp1_witness_jobs -- --ignored --nocapture
 /// ```
-#[cfg(target_os = "linux")]
+///
+/// Windows: the SP1 worker must be a release build with `-C target-feature=+crt-static` (as CI
+/// builds it), its servers and DLLs beside it: its execute runs in an AppContainer, which reads no
+/// DLL from beside a binary. The test links it, with them, into the run directory.
+#[cfg(any(target_os = "linux", windows))]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a GPU, the release SP1 and risc0 workers, a delegated cgroup, anvil, the SDK toolchain and the 743111 RPC"]
 async fn serves_sp1_witness_jobs() {
@@ -4088,6 +4092,17 @@ async fn serves_sp1_witness_jobs() {
     let sp1_worker = PathBuf::from(
         std::env::var("ZKMINER_LOCALNET_SP1_WORKER").expect("ZKMINER_LOCALNET_SP1_WORKER"),
     );
+    // Windows: the run's own link (its servers and DLLs beside it, `link_or_copy`), which the
+    // execute's AppContainer is granted, and from which the prove worker installs its server.
+    #[cfg(windows)]
+    let sp1_worker = {
+        let own = dir.0.join("sp1-worker");
+        std::fs::create_dir_all(&own).unwrap();
+        let link = own.join(sp1_worker.file_name().unwrap());
+        let _ = std::fs::remove_file(&link);
+        link_or_copy(&sp1_worker, &link);
+        link
+    };
     let mut program = Program::sp1_fibonacci(&sp1_worker, &dir.0);
     program.name = "fibonacci SP1, nonce-bound witness (zkminer localnet)";
     let world = World::with_programs(&dir.0, vec![program], &[], Clock::Wall, vec![1]).await;
@@ -5318,17 +5333,25 @@ fn occupancy_is_measured_while_work_waits() {
 //
 // They build the builder runner, the broker, the sandbox probe and (unless
 // `ZKMINER_LOCALNET_RISC0_CPU_WORKER` names one) `zkminer-prove-risc0-cpu` into this test's target
-// dir. The miner runs in developer mode (`[dev] private_network`: anvil and the ELF server are on
+// dir. On Windows (`serves_keccak_stark_witness_jobs`, `serves_sp1_witness_jobs`) the probe is
+// `zkminer-witness-winsandbox-probe`, the sandbox the AppContainer one (no mode, no cgroup), and the
+// release workers are named by their `.exe` paths (`ZKMINER_LOCALNET_RISC0_WORKER`,
+// `ZKMINER_LOCALNET_PQ_UNIT`, `ZKMINER_LOCALNET_SP1_WORKER`), with
+// `ZKMINER_LOCALNET_WINDOWS_ISOLATED_HOME=1` as for every localnet test there. The miner runs in developer mode (`[dev] private_network`: anvil and the ELF server are on
 // 127.0.0.1) with a fixed DA backlog reading (`[dev] da_backlog_bytes`: anvil's receipts carry no
 // `l1GasUsed`). The broker's endpoints are local anvils its `chain_rpc_host` is told otherwise: a
 // real deployment never shares them with the miner's chain RPC.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
+// Windows: the proxy-slots helpers serve Linux-only tests.
+#[cfg_attr(windows, allow(dead_code))]
 mod witness_support {
     use super::*;
     use alloy::eips::{BlockId, BlockNumberOrTag};
     use hemiprove_proxy_slots::{Rule, RuleKind, Statement, EIP1967_IMPLEMENTATION_SLOT};
-    use zkminer_config::witness::{BrokerSection, RetentionConfig, SandboxModeConfig, UnitPrices};
+    #[cfg(target_os = "linux")]
+    use zkminer_config::witness::SandboxModeConfig;
+    use zkminer_config::witness::{BrokerSection, RetentionConfig, UnitPrices};
     use zkminer_witness::envelope::{
         encode_envelope, encode_evm_rpc_config, Capability, Limits, WitnessJobV1, CLASS_EVM_RPC_V1,
         METHOD_SET_STATE_READ,
@@ -5373,18 +5396,24 @@ mod witness_support {
         pub cpu_worker: PathBuf,
     }
 
-    /// The sandboxed binaries and the CPU risc0 worker (built here, one cargo at a time).
+    /// The sandboxed binaries and the CPU risc0 worker (built here, one cargo at a time). Windows:
+    /// the AppContainer sandbox's probe (`zkminer-witness-winsandbox`) instead of Linux's.
     pub fn bins() -> Bins {
+        #[cfg(target_os = "linux")]
+        let sandbox = "zkminer-witness-sandbox";
+        #[cfg(windows)]
+        let sandbox = "zkminer-witness-winsandbox";
         cargo_build(&[
             "-p",
             "zkminer-witness-builder",
             "-p",
             "zkminer-witness-broker",
             "-p",
-            "zkminer-witness-sandbox",
+            sandbox,
             "--bins",
         ]);
         let debug = target_debug_dir();
+        let exe = |name: &str| debug.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         let cpu_worker = match std::env::var_os("ZKMINER_LOCALNET_RISC0_CPU_WORKER") {
             Some(p) => PathBuf::from(p),
             None => {
@@ -5396,16 +5425,22 @@ mod witness_support {
                     "--bin",
                     "zkminer-prove-risc0-cpu",
                 ]);
-                debug.join("zkminer-prove-risc0-cpu")
+                exe("zkminer-prove-risc0-cpu")
             }
         };
         Bins {
-            builder: debug.join("zkminer-witness-builder"),
-            broker: debug.join("zkminer-witness-broker"),
-            probe: debug.join("zkminer-witness-sandbox-probe"),
+            builder: exe("zkminer-witness-builder"),
+            broker: exe("zkminer-witness-broker"),
+            probe: exe(PROBE),
             cpu_worker,
         }
     }
+
+    /// The sandbox probe the self-test runs (found next to zkminer).
+    #[cfg(target_os = "linux")]
+    const PROBE: &str = "zkminer-witness-sandbox-probe";
+    #[cfg(windows)]
+    const PROBE: &str = "zkminer-witness-winsandbox-probe";
 
     fn sdk_dir() -> PathBuf {
         workspace_root().join("sdk").canonicalize().unwrap()
@@ -5702,7 +5737,11 @@ mod witness_support {
         std::fs::create_dir_all(&store_dir).unwrap();
         let mut c = ZkMinerConfig::load(Some(&config)).unwrap();
         c.witness.enabled = true;
-        c.witness.sandbox_mode = SandboxModeConfig::Rootless;
+        // Windows has one sandbox (AppContainers and job objects): no mode to choose.
+        #[cfg(target_os = "linux")]
+        {
+            c.witness.sandbox_mode = SandboxModeConfig::Rootless;
+        }
         c.witness.callers = vec![world.submitter];
         c.witness.prover_address = Some(world.prover.address());
         c.witness.hemi_per_eth = Some(1.0);
@@ -5741,7 +5780,9 @@ mod witness_support {
         c.prover.proving_timeout_secs = proving_timeout_secs;
         c.save(Some(&config)).unwrap();
         // The probe the self-test runs is found next to zkminer (a link in the run directory).
-        let probe = dir.0.join("zkminer-witness-sandbox-probe");
+        let probe = dir
+            .0
+            .join(format!("{PROBE}{}", std::env::consts::EXE_SUFFIX));
         let _ = std::fs::remove_file(&probe);
         if std::fs::hard_link(&bins.probe, &probe).is_err() {
             std::fs::copy(&bins.probe, &probe).unwrap();
@@ -6189,7 +6230,8 @@ mod witness_support {
 
     /// `zkminer artifact publish FILE --kind builder` to the fork, from a fresh funded key in a
     /// keystore, its password on fd 3, one send a second (developer mode allows the floor below
-    /// Hemi's 12 s). The JSON it prints.
+    /// Hemi's 12 s). The JSON it prints. Linux: the password goes on an inherited fd.
+    #[cfg(target_os = "linux")]
     pub async fn publish_with_the_cli(
         world: &World,
         dir: &Path,
