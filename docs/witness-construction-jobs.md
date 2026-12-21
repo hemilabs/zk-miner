@@ -259,7 +259,10 @@ bundle records each, so the proven run is the simulated one for the same reasons
 
 - **ELF:** the same bytes, checked by vkey: before the builder runs, the miner derives the ELF's
   vkey hash on an SP1 measure worker (SP1's `setup`, cached by `keccak256(elf)`) and requires it to
-  be `programId`; the ELF is retained under it, and the prove worker proves those bytes.
+  be `programId`; the ELF is retained under it, and the prove worker proves those bytes. The
+  derivation is bounded: one at a time, at most 3 new ELFs per caller per hour, preemptible by a
+  claimed proof, and an ELF whose derivation ran out of time or killed its worker twice is refused
+  as the ELF's (`ElfImageIdMismatch`) for a day.
 - **Input:** one stdin element, the same bytes for the execute and the prove worker: `prefix ‖ W`
   under the journal-prefix marker, `W` alone under the proof-nonce marker. Each worker reads it from
   the bundle's file and hashes it, and refuses it unless it is the bundle's length and
@@ -277,8 +280,11 @@ bundle records each, so the proven run is the simulated one for the same reasons
   same pinned hemilabs/sp1 fork commit (the bundle records the SP1 builds, and a response naming
   another build skips the job).
 - **Re-execute before prove:** the prove worker executes again, with the job's nonce, before any
-  proof is spent, and proves only when `sha256(public values)` is the bundle's journal hash
-  (otherwise `JournalDiverged`, handled as for risc0); after the proof its public values must be the
+  proof is spent, under exactly the cap the simulation ran under (the job's `maxGuestCycles`,
+  recorded in the bundle and sent with the proof; never the worker's own
+  `ZKMINER_SP1_EXECUTE_MAX_CYCLES`), and proves only when `sha256(public values)` is the bundle's
+  journal hash (otherwise `JournalDiverged`, handled as for risc0; a run that stops at or goes over
+  the cap is one too, which cannot be reused); after the proof its public values must be the
   executed ones.
 - **The nonce word:** under the proof-nonce marker the seal's `[68..100]` must equal
   `getProofNonce(jobId, prover)`; the worker proves with that nonce (`with_proof_nonce`) and the
