@@ -102,6 +102,39 @@ pub const DANGEROUS_OVERRIDES: &[DangerousOverride] = &[
     },
 ];
 
+/// An environment variable that, when set to a yes/no value, overrides a config key (and wins over
+/// the file). `zkminer config show` reports each one set as the key's source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigOverride {
+    /// The variable (a flag: see [`flag`]).
+    pub name: &'static str,
+    /// The key it overrides, dotted (`prover.refuse_nonactive_programs`).
+    pub key: &'static str,
+}
+
+/// Every environment variable that overrides a config value.
+pub const CONFIG_OVERRIDES: &[ConfigOverride] = &[
+    ConfigOverride {
+        name: "ZKMINER_REFUSE_NONACTIVE_PROGRAMS",
+        key: "prover.refuse_nonactive_programs",
+    },
+    ConfigOverride {
+        name: "ZKMINER_SP1_METAL",
+        key: "prover.sp1_metal",
+    },
+];
+
+/// The config overrides set to a readable yes/no value in the environment `get` reads, with the
+/// value each gives its key.
+pub fn active_config_overrides_with(
+    get: impl Fn(&str) -> Option<String>,
+) -> Vec<(&'static ConfigOverride, bool)> {
+    CONFIG_OVERRIDES
+        .iter()
+        .filter_map(|o| Some((o, parse_flag(&get(o.name)?)?)))
+        .collect()
+}
+
 /// The dangerous overrides set (on) in the process environment.
 pub fn active_dangerous_overrides() -> Vec<&'static DangerousOverride> {
     active_dangerous_overrides_with(|name| std::env::var(name).ok())

@@ -899,8 +899,9 @@ fn toml_table<T: Serialize>(value: &T) -> Result<toml::Table> {
     }
 }
 
-/// The keys a table reads; `None` is the top level.
-fn known_keys(table: Option<&str>) -> Vec<&'static str> {
+/// The keys `[table]` reads, for the tables whose unknown keys are caught (`chain`, `contracts`,
+/// `wallet`, `prover`, with its `pq_*` keys); empty for another. `None` is the top level.
+pub fn known_keys(table: Option<&str>) -> Vec<&'static str> {
     match table {
         None => TOP_LEVEL_KEYS.to_vec(),
         Some("chain") => CHAIN_KEYS.to_vec(),

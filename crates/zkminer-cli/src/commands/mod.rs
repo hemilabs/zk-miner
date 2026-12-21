@@ -2,6 +2,7 @@
 pub mod artifact;
 pub mod benchmark;
 pub mod capability;
+pub mod config_show;
 pub mod doctor;
 pub mod init;
 pub mod mock;

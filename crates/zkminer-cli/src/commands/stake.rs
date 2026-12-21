@@ -75,36 +75,62 @@ const USUAL_COLLATERAL_BPS: u128 = 15_000;
 /// (`collateral::stake_for_slots_under`): how many jobs `total_staked` lets it hold at once, the stake
 /// for one to four GPUs, and what to stake for one more. Lines for `status` and `stake --dry-run`.
 pub(crate) fn stake_guidance(total_staked: u128, floor: u128, stake_fraction: f64) -> Vec<String> {
-    use super::run::collateral;
-    if floor == 0 {
+    let Some(g) = guidance_figures(total_staked, floor, stake_fraction) else {
         return Vec::new();
-    }
-    let (job, stake) = collateral::advice_policies(stake_fraction, floor);
-    let for_n = |n: usize| collateral::stake_for_slots_under(n, floor, job, stake);
-    let now = collateral::slots_for_stake(total_staked, floor, job, stake);
+    };
+    use super::run::collateral;
     let mut lines = vec![
         format!(
-            "Jobs at once:       {now} at the {} HEMI floor (what the stake and the lock caps admit)",
+            "Jobs at once:       {} at the {} HEMI floor (what the stake and the lock caps admit)",
+            g.jobs_at_once,
             fmt_hemi(floor)
         ),
         format!(
             "Stake for GPUs:     1: {}, 2: {}, 3: {}, 4: {} HEMI (a job locks the floor up to a {} \
              HEMI maximum price at {}%; dearer jobs lock more)",
-            fmt_hemi(for_n(1)),
-            fmt_hemi(for_n(2)),
-            fmt_hemi(for_n(3)),
-            fmt_hemi(for_n(4)),
+            fmt_hemi(g.stake_for_gpus[0]),
+            fmt_hemi(g.stake_for_gpus[1]),
+            fmt_hemi(g.stake_for_gpus[2]),
+            fmt_hemi(g.stake_for_gpus[3]),
             fmt_hemi(collateral::floor_price_limit(floor, USUAL_COLLATERAL_BPS)),
             USUAL_COLLATERAL_BPS / 100,
         ),
     ];
-    let more = for_n(now + 1).saturating_sub(total_staked);
     lines.push(format!(
         "{:<20}`zkminer stake {}`",
-        format!("For {} at once:", now + 1),
-        zkminer_chain::staking::fmt_hemi_ceil(more)
+        format!("For {} at once:", g.jobs_at_once + 1),
+        zkminer_chain::staking::fmt_hemi_ceil(g.more_for_one_more)
     ));
     lines
+}
+
+/// The figures behind [`stake_guidance`] (`None` while the floor is unknown, 0): how many jobs
+/// the stake holds at once at the floor, the stake for 1 to 4 GPUs, and what to add for one more
+/// job at once, in wei.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GuidanceFigures {
+    pub jobs_at_once: usize,
+    pub stake_for_gpus: [u128; 4],
+    pub more_for_one_more: u128,
+}
+
+pub(crate) fn guidance_figures(
+    total_staked: u128,
+    floor: u128,
+    stake_fraction: f64,
+) -> Option<GuidanceFigures> {
+    use super::run::collateral;
+    if floor == 0 {
+        return None;
+    }
+    let (job, stake) = collateral::advice_policies(stake_fraction, floor);
+    let for_n = |n: usize| collateral::stake_for_slots_under(n, floor, job, stake);
+    let now = collateral::slots_for_stake(total_staked, floor, job, stake);
+    Some(GuidanceFigures {
+        jobs_at_once: now,
+        stake_for_gpus: [for_n(1), for_n(2), for_n(3), for_n(4)],
+        more_for_one_more: for_n(now + 1).saturating_sub(total_staked),
+    })
 }
 
 pub async fn run(

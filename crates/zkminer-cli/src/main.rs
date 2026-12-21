@@ -75,6 +75,14 @@ enum Commands {
         /// nothing is signed)
         #[arg(long)]
         address: Option<alloy::primitives::Address>,
+        /// Print what status shows as one JSON document (same exit code)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect the config
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
     },
     /// Add collateral so more GPU slots can be funded (approve + stake, in HEMI)
     Stake {
@@ -394,6 +402,19 @@ enum Sp1MetalCommand {
     /// (ZKMINER_SP1_METAL), the config ([prover] sp1_metal) and the chip and RAM only: no network,
     /// no worker, nothing written.
     Status,
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// The config the miner runs with: each value and where it comes from (the built-in default,
+    /// the file, an environment variable, the built-in deployment), keys it does not read, the
+    /// dangerous overrides set, and the deployment it checks against. Prints no key material, and
+    /// URLs only to their host.
+    Show {
+        /// One JSON document instead of text
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -983,7 +1004,11 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             ack,
             locks,
             address,
-        } => commands::status::run(config_path, ack, locks, address).await,
+            json,
+        } => commands::status::run(config_path, ack, locks, address, json).await,
+        Commands::Config {
+            command: ConfigCommand::Show { json },
+        } => commands::config_show::run(config_path, json),
         Commands::Stake {
             amount,
             dry_run,
