@@ -418,6 +418,7 @@ enum ConfigCommand {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once per run
 enum WitnessCommand {
     /// Initialise the retention store in an empty (or new) directory and print its store_uuid for
     /// `[retention] store_uuid`. The miner never creates a store itself.
@@ -580,6 +581,7 @@ enum EnvelopeCommand {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once per run
 enum BindingCommand {
     /// `journalFields` and `expectedJournalHash` from the requester's own parameters: FIELDS over
     /// the whole header (one `--word` per header word, in order), FULL over a statement known in full
@@ -601,10 +603,15 @@ enum BindingCommand {
         /// Without the journal-prefix marker (the marker is the default for open witness jobs).
         #[arg(long)]
         no_prefix: bool,
+        /// The SP1 proof-nonce marker instead of the journal-prefix marker (`--proof-system sp1`
+        /// only): the seal carries getProofNonce(jobId, prover), the guest's input is W alone, and
+        /// the binding applies to the whole journal.
+        #[arg(long)]
+        proof_nonce: bool,
         /// FULL hashes the program id.
         #[arg(long)]
         program_id: Option<alloy::primitives::B256>,
-        /// `risc0` or a 0x proof-system id.
+        /// `risc0`, `sp1` (sp1.groth16.v1), a proof system's label, or a 0x proof-system id.
         #[arg(long, default_value = "risc0")]
         proof_system: String,
         #[arg(long)]
@@ -625,6 +632,8 @@ enum BindingCommand {
         expected_journal_hash: Option<alloy::primitives::B256>,
         #[arg(long)]
         program_id: Option<alloy::primitives::B256>,
+        /// `risc0`, `sp1` (sp1.groth16.v1), a proof system's label, or a 0x proof-system id
+        /// (default: the descriptor's, else risc0).
         #[arg(long, default_value = "risc0")]
         proof_system: String,
         /// The header words, as `compute` takes them: the statement is their concatenation.
@@ -643,6 +652,24 @@ enum BindingCommand {
         /// The job's assigned prover (default: the descriptor's): a NONE binding without one fails.
         #[arg(long)]
         assigned: Option<alloy::primitives::Address>,
+        /// W (raw bytes or 0x hex): report the guest input's sha256 as a bundle records it
+        /// (sha256(abi.encode(jobId, prover) ‖ W) under the journal-prefix marker, else sha256(W)).
+        #[arg(long)]
+        witness: Option<std::path::PathBuf>,
+        /// The job (default: the descriptor's, as `zkminer simulate` names it), for the prefix and the
+        /// proof nonce.
+        #[arg(long)]
+        job_id: Option<alloy::primitives::B256>,
+        /// The prover that locks the job, for the prefix and the proof nonce.
+        #[arg(long)]
+        prover: Option<alloy::primitives::Address>,
+        /// With --router, --prover and the job: under the proof-nonce marker, report
+        /// getProofNonce(jobId, prover), the word the seal must carry, and its limbs.
+        #[arg(long)]
+        chain_id: Option<u64>,
+        /// The HemiProve router proxy, for the proof nonce.
+        #[arg(long)]
+        router: Option<alloy::primitives::Address>,
         #[arg(long)]
         json: bool,
     },
@@ -1305,12 +1332,14 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                     none,
                     assigned,
                     no_prefix,
+                    proof_nonce,
                     program_id,
                     proof_system,
                     json,
                 } => {
                     let spec = commands::witness_tools::BindingSpec {
-                        prefix: !no_prefix,
+                        prefix: !no_prefix && !proof_nonce,
+                        proof_nonce,
                         header: (!words.is_empty()).then_some(words),
                         full_statement,
                         none,
@@ -1334,6 +1363,11 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                     statement,
                     header_bytes,
                     assigned,
+                    witness,
+                    job_id,
+                    prover,
+                    chain_id,
+                    router,
                     json,
                 } => commands::witness_tools::binding_check(commands::witness_tools::CheckArgs {
                     descriptor,
@@ -1346,6 +1380,11 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                     statement,
                     header_bytes,
                     assigned,
+                    witness,
+                    job_id,
+                    prover,
+                    chain_id,
+                    router,
                     json,
                 }),
             },
