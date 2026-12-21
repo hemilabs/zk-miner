@@ -1,0 +1,65 @@
+# Host inputs an SP1 guest must never let reach its journal (plan §5.4, §8.2): every read of the
+# input stream but the one stdin element (`io::read_vec`, once: the miner writes exactly one, and any
+# further read is a hint the prover's host chooses), hints and unconstrained blocks (run by the
+# executor only, unproven), deferred proof verification (the miner's stdin carries no proofs, and a
+# deferred proof is the prover's to choose), the environment and arguments, and early exits; and, as
+# for the risc0 guest, the standard hash maps and every interior-mutable type (the guard types refuse
+# to hold one). `../check-guest-sp1-lints.sh` runs clippy with them denied (SP1's toolchain, for the
+# zkVM target); `methods/tests/guest_lints.rs` scans the sources of everything this guest links from
+# this repository for the same names. SP1 paths are `allow-invalid`: clippy resolves them only where
+# the crate is linked.
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "iteration order seeded by sys_rand; use BTreeMap" },
+    { path = "std::collections::HashSet", reason = "iteration order seeded by sys_rand; use BTreeSet" },
+    { path = "std::hash::RandomState", reason = "seeded by sys_rand" },
+    { path = "std::collections::hash_map::RandomState", reason = "seeded by sys_rand" },
+    { path = "core::cell::Cell", reason = "a derivation that captures nothing could read it" },
+    { path = "core::cell::RefCell", reason = "a derivation that captures nothing could read it" },
+    { path = "core::cell::UnsafeCell", reason = "a derivation that captures nothing could read it" },
+    { path = "core::cell::OnceCell", reason = "a derivation that captures nothing could read it" },
+    { path = "core::cell::LazyCell", reason = "a derivation that captures nothing could read it" },
+    { path = "std::sync::OnceLock", reason = "a derivation that captures nothing could read it" },
+    { path = "std::sync::LazyLock", reason = "a derivation that captures nothing could read it" },
+    { path = "std::sync::Mutex", reason = "a derivation that captures nothing could read it" },
+    { path = "std::sync::RwLock", reason = "a derivation that captures nothing could read it" },
+    { path = "core::sync::atomic::AtomicBool", reason = "a derivation that captures nothing could read it", allow-invalid = true },
+    { path = "core::sync::atomic::AtomicI8", reason = "a derivation that captures nothing could read it", allow-invalid = true },
+    { path = "core::sync::atomic::AtomicU8", reason = "a derivation that captures nothing could read it", allow-invalid = true },
+    { path = "core::sync::atomic::AtomicI16", reason = "a derivation that captures nothing could read it", allow-invalid = true },
+    { path = "core::sync::atomic::AtomicU16", reason = "a derivation that captures nothing could read it", allow-invalid = true },
+    { path = "core::sync::atomic::AtomicI32", reason = "a derivation that captures nothing could read it", allow-invalid = true },
+    { path = "core::sync::atomic::AtomicU32", reason = "a derivation that captures nothing could read it", allow-invalid = true },
+    { path = "core::sync::atomic::AtomicI64", reason = "a derivation that captures nothing could read it", allow-invalid = true },
+    { path = "core::sync::atomic::AtomicU64", reason = "a derivation that captures nothing could read it", allow-invalid = true },
+    { path = "core::sync::atomic::AtomicIsize", reason = "a derivation that captures nothing could read it", allow-invalid = true },
+    { path = "core::sync::atomic::AtomicUsize", reason = "a derivation that captures nothing could read it", allow-invalid = true },
+    { path = "core::sync::atomic::AtomicPtr", reason = "a derivation that captures nothing could read it", allow-invalid = true },
+]
+disallowed-macros = [
+    { path = "std::thread_local", reason = "a derivation that captures nothing could read it" },
+    { path = "core::arch::asm", reason = "a syscall around the platform's wrappers" },
+    { path = "core::arch::global_asm", reason = "a syscall around the platform's wrappers" },
+    { path = "sp1_lib::unconstrained", reason = "unconstrained code is not proven", allow-invalid = true },
+]
+disallowed-methods = [
+    { path = "sp1_lib::io::read", reason = "a second read of the input stream: a hint the prover's host chooses", allow-invalid = true },
+    { path = "sp1_lib::io::hint", reason = "a hint: unproven, the prover's host chooses it", allow-invalid = true },
+    { path = "sp1_lib::io::hint_slice", reason = "a hint: unproven, the prover's host chooses it", allow-invalid = true },
+    { path = "sp1_lib::read_vec_raw", reason = "the input stream around io::read_vec", allow-invalid = true },
+    { path = "sp1_zkvm::read_vec_raw", reason = "the input stream around io::read_vec", allow-invalid = true },
+    { path = "sp1_lib::syscall_hint_len", reason = "the input stream around io::read_vec", allow-invalid = true },
+    { path = "sp1_lib::syscall_hint_read", reason = "the input stream around io::read_vec", allow-invalid = true },
+    { path = "sp1_zkvm::syscalls::syscall_hint_len", reason = "the input stream around io::read_vec", allow-invalid = true },
+    { path = "sp1_zkvm::syscalls::syscall_hint_read", reason = "the input stream around io::read_vec", allow-invalid = true },
+    { path = "sp1_lib::syscall_enter_unconstrained", reason = "unconstrained code is not proven", allow-invalid = true },
+    { path = "sp1_lib::syscall_exit_unconstrained", reason = "unconstrained code is not proven", allow-invalid = true },
+    { path = "sp1_zkvm::syscalls::syscall_enter_unconstrained", reason = "unconstrained code is not proven", allow-invalid = true },
+    { path = "sp1_zkvm::syscalls::syscall_exit_unconstrained", reason = "unconstrained code is not proven", allow-invalid = true },
+    { path = "sp1_lib::verify::verify_sp1_proof", reason = "a deferred proof: the prover's to choose", allow-invalid = true },
+    { path = "sp1_lib::syscall_verify_sp1_proof", reason = "a deferred proof: the prover's to choose", allow-invalid = true },
+    { path = "sp1_zkvm::syscalls::syscall_verify_sp1_proof", reason = "a deferred proof: the prover's to choose", allow-invalid = true },
+    { path = "std::env::var", reason = "the prover's host answers it" },
+    { path = "std::env::var_os", reason = "the prover's host answers it" },
+    { path = "std::env::args", reason = "the prover's host answers it" },
+    { path = "std::process::exit", reason = "a guest ends only by returning from main" },
+]
