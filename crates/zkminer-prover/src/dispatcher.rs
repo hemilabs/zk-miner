@@ -1469,6 +1469,19 @@ struct InflightMeasure {
     preempt: Arc<AtomicBool>,
     /// Host-RAM bytes this measurement reserved against the ledger (0 if it reserved none).
     host_bytes: u64,
+    /// How to stop work that runs in no pool worker (a sandboxed witness execute, which the
+    /// launcher kills when its simulation is aborted): called by the preemptor instead of a kill
+    /// by pid. `None` for a measurement on a worker.
+    cancel: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// A preemptible host-RAM charge for speculative work outside the pool's workers
+/// ([`WorkerPool::reserve_preemptible_host_memory`]): held on the ledger, so every proof and claim
+/// admitted while it lives counts it, and given back when dropped. A committed proof that cannot
+/// otherwise fit stops the work (its `cancel`) to take the room, as it preempts a measurement.
+pub struct PreemptibleHostCharge<'a> {
+    _registration: InflightMeasureGuard<'a>,
+    _reservation: crate::memory::MemoryReservation<'a>,
 }
 
 /// Source of the monotonic `InflightMeasure::generation`. A free-running counter is enough: a
@@ -10505,6 +10518,7 @@ impl WorkerPool {
                 generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
                 preempt: preempt.clone(),
                 host_bytes: _measure_mem.as_ref().map(|r| r.bytes()).unwrap_or(0),
+                cancel: None,
             };
             self.inflight_measures
                 .lock()
@@ -13161,6 +13175,44 @@ impl WorkerPool {
         None
     }
 
+    /// Charge `bytes` of host RAM for speculative work that runs in no pool worker (a sandboxed
+    /// witness execute, whose cap is `bytes`), under `key` (unique per charge), or `None` when it
+    /// does not fit now beside what is reserved. Registered as a preemptible measurement: a committed
+    /// proof that cannot otherwise fit calls `cancel`, which must stop the work and so, once its
+    /// sandbox is gone, drop the charge. Proofs and claims admitted while it lives count it.
+    pub fn reserve_preemptible_host_memory(
+        &self,
+        key: &str,
+        bytes: u64,
+        cancel: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<PreemptibleHostCharge<'_>> {
+        if self.closing.load(Ordering::Acquire) {
+            return None;
+        }
+        let reservation = self.reserve_host_memory(bytes, key)?;
+        let info = InflightMeasure {
+            pid: Arc::new(AtomicU32::new(0)),
+            pid_starttime: Arc::new(AtomicU64::new(0)),
+            expected_pid: 0,
+            expected_starttime: 0,
+            generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
+            preempt: Arc::new(AtomicBool::new(false)),
+            host_bytes: reservation.bytes(),
+            cancel: Some(cancel),
+        };
+        self.inflight_measures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string(), info);
+        Some(PreemptibleHostCharge {
+            _registration: InflightMeasureGuard {
+                pool: self,
+                key: key.to_string(),
+            },
+            _reservation: reservation,
+        })
+    }
+
     /// Host memory currently claimed by in-flight proofs, in bytes.
     pub fn reserved_host_memory(&self) -> u64 {
         self.memory_ledger.reserved_bytes()
@@ -13343,6 +13395,16 @@ impl WorkerPool {
             return false;
         }
         live.preempt.store(true, Ordering::Release);
+        // Work outside the pool (a sandboxed witness execute): stopped by its own launcher, which
+        // gives the charge back once the sandbox is gone.
+        if let Some(cancel) = &live.cancel {
+            cancel();
+            tracing::warn!(
+                "preempted {key} to free host RAM for a claimed proof ({} bytes)",
+                live.host_bytes
+            );
+            return true;
+        }
         #[cfg(unix)]
         {
             let pid = live.pid.load(Ordering::Acquire);
@@ -25089,6 +25151,7 @@ mod preemption_tests {
                 generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
                 preempt: preempt.clone(),
                 host_bytes,
+                cancel: None,
             },
             preempt,
         )
@@ -25116,6 +25179,34 @@ mod preemption_tests {
             0,
             "the guard must deregister the measurement when it drops"
         );
+    }
+
+    /// A preemptible charge for work outside the pool is on the ledger while it lives, is a
+    /// measurement a committed proof may preempt (which calls its `cancel`, never a kill by pid), and
+    /// gives everything back when dropped.
+    #[test]
+    fn a_preemptible_charge_is_held_cancelled_by_a_preemptor_and_given_back() {
+        let pool = empty_pool();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let before = pool.reserved_host_memory();
+        let charge = pool
+            .reserve_preemptible_host_memory(
+                "witness-execute:sp1:1",
+                1 << 20,
+                Arc::new(move || flag.store(true, Ordering::SeqCst)),
+            )
+            .expect("1 MiB fits");
+        assert_eq!(pool.reserved_host_memory(), before + (1 << 20));
+        assert_eq!(pool.test_inflight_measure_count(), 1);
+        let snapshot = pool.inflight_measures_snapshot();
+        let (key, m) = &snapshot[0];
+        assert_eq!(m.host_bytes, 1 << 20);
+        assert!(pool.preempt_one_measure(key, m));
+        assert!(cancelled.load(Ordering::SeqCst));
+        drop(charge);
+        assert_eq!(pool.reserved_host_memory(), before);
+        assert_eq!(pool.test_inflight_measure_count(), 0);
     }
 
     /// A measurement's charge has no collateral behind it and a claimed proof preempts it, so it must

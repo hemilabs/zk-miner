@@ -2818,6 +2818,36 @@ impl WitnessRuntime {
         m.insert(jid, proof_system_id);
     }
 
+    /// The host-RAM charge of an SP1 simulation: its execute's cap (`[witness]
+    /// sp1_execute_memory_bytes`) on the dispatcher's ledger, preemptible by a claimed proof (which
+    /// aborts the simulation through `token`). `Err` when it does not fit now; `Ok(None)` without a
+    /// worker pool (nothing else is charged there either).
+    fn charge_sp1_simulation(
+        &self,
+        jid: B256,
+        token: &AbortToken,
+    ) -> Result<Option<zkminer_prover::dispatcher::PreemptibleHostCharge<'static>>, String> {
+        let Some(pool) = zkminer_prover::engine::worker_pool() else {
+            return Ok(None);
+        };
+        let bytes = self.witness.sp1_execute_memory_bytes;
+        let token = token.clone();
+        pool.reserve_preemptible_host_memory(
+            &format!("witness-execute:sp1:{jid}"),
+            bytes,
+            Arc::new(move || {
+                token.abort(AbortReason::Preempted);
+            }),
+        )
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "the {bytes}-byte cap of its SP1 execute does not fit in host RAM beside what is \
+                 reserved now ([witness] sp1_execute_memory_bytes)"
+            )
+        })
+    }
+
     /// The backend a witness job is proven on: `sp1` for an `sp1.groth16.v1` job, `risc0` for every
     /// other (and for a job not classified here yet).
     fn job_backend(&self, jid: B256) -> &'static str {
@@ -3040,6 +3070,25 @@ impl WitnessRuntime {
                 }
             }
             None => {
+                // An SP1 execute may take its sandbox's whole cap (16 GiB by default, two
+                // simulations at once), beside the warm sp1-gpu-server and the proofs the ledger
+                // admitted: the cap is charged there before the simulation runs, so every proof and
+                // claim admitted meanwhile counts it, and a claimed proof that cannot otherwise fit
+                // takes it back (the simulation is aborted and tried again later).
+                let _execute_ram = if sp1 {
+                    match self.charge_sp1_simulation(jid, token) {
+                        Ok(c) => c,
+                        Err(why) => {
+                            tracing::debug!(
+                                "witness job {}: not simulated now ({why})",
+                                short(jid)
+                            );
+                            return None;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let ctx = self.host_context(
                     &serving,
                     &store,
@@ -5682,7 +5731,10 @@ impl WitnessRuntime {
             bref.version
         );
         let execute_peak_bytes = if is_sp1_proof_system(record.proof_system_id) {
-            sp1_bundle_peak(record.execute_peak_bytes, self.witness.sp1_execute_memory_bytes)
+            sp1_bundle_peak(
+                record.execute_peak_bytes,
+                self.witness.sp1_execute_memory_bytes,
+            )
         } else {
             0
         };

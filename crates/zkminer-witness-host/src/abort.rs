@@ -28,6 +28,9 @@ pub enum AbortReason {
     Disabled,
     /// The caller's own time bound ran out (`zkminer simulate --adversarial-secs`).
     Deadline,
+    /// A claimed proof needed the host RAM the simulation was charged (its execute's cap): the
+    /// simulation gives it up and is tried again later.
+    Preempted,
 }
 
 /// A shared, fire-once abort signal. Cloning shares it.
