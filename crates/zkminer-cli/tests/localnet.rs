@@ -4058,6 +4058,150 @@ async fn serves_keccak_stark_witness_jobs() {
     dir.finish();
 }
 
+/// An `sp1.groth16.v1` witness job end to end with a real GPU proof: the SP1 fibonacci guest (it
+/// reads one `u32` from its input), its `W` written by the `params-echo` builder, FULL-bound under the
+/// proof-nonce marker (owner decision 2: stdin = `W` alone, the proof carries
+/// `getProofNonce(jobId, prover)` and the router checks the seal's nonce word against it). The
+/// witness runtime must derive the ELF's vkey on an SP1 measure worker before the builder runs,
+/// simulate (the SP1 worker's sandboxed execute, with the nonce), pin a format-3 bundle naming the
+/// system and the nonce, claim, prove on the GPU SP1 worker (executed again with the nonce, proven in
+/// Groth16 with it), check the seal's nonce word, and fulfil with `fulfillJobHashed` (no selector
+/// prepended): the router accepts it only with the right nonce word. `getVerifiedResult` names
+/// `sp1.groth16.v1`, and the bundle is deleted after. The witness section's settings, with the SP1
+/// worker as the SP1 prover (`ZKMINER_LOCALNET_SP1_WORKER`) and as `[witness] sp1_execute_binary`.
+///
+/// ```text
+/// systemd-run --user --scope -q -p Delegate=yes -- env ZKMINER_SANDBOX_TESTS_REQUIRED=1 \
+///     ZKMINER_LOCALNET_SP1_WORKER=target/release/zkminer-prove-sp1 \
+///     cargo test -p zkminer-cli --test localnet serves_sp1_witness_jobs -- --ignored --nocapture
+/// ```
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a GPU, the release SP1 and risc0 workers, a delegated cgroup, anvil, the SDK toolchain and the 743111 RPC"]
+async fn serves_sp1_witness_jobs() {
+    use witness_support::*;
+
+    let dir = RunDir::new("witness-sp1");
+    let bins = bins();
+    let wasm = params_echo_wasm();
+    let worker = risc0_worker();
+    let sp1_worker = PathBuf::from(
+        std::env::var("ZKMINER_LOCALNET_SP1_WORKER").expect("ZKMINER_LOCALNET_SP1_WORKER"),
+    );
+    let mut program = Program::sp1_fibonacci(&sp1_worker, &dir.0);
+    program.name = "fibonacci SP1, nonce-bound witness (zkminer localnet)";
+    let world = World::with_programs(&dir.0, vec![program], &[], Clock::Wall, vec![1]).await;
+    let locator = world.publish_hemi_code(&wasm).await;
+    eprintln!("localnet: params-echo published at {locator}");
+
+    // One FULL job under the proof-nonce marker; params-echo writes the guest's `u32` input as `W`.
+    world.fund_deposits(U256::from(10 * JOB_PRICE)).await;
+    let program = &world.program;
+    let mut d = witness_descriptor(
+        program,
+        &wasm,
+        &locator,
+        fib_n(),
+        &program.journal,
+        "sp1 nonce",
+    );
+    d.journalFields.0[..4]
+        .copy_from_slice(&zkminer_chain::binding::PROOF_NONCE_MARKER.to_be_bytes());
+    let id = world
+        .submit_witness(world.submitter, d, "submit the SP1 witness job")
+        .await;
+    eprintln!("localnet: SP1 witness job {}", short_id(id));
+
+    let broker_config = write_broker_config(
+        &dir.0,
+        &[("fork", &world.rpc_url, DEPLOYMENT.chain_id)],
+        &world.rpc_url,
+    );
+    let discover = std::env::var_os("CUDA_VISIBLE_DEVICES").is_none();
+    let (config, store_dir) =
+        witness_miner_config(&world, &dir, &bins, broker_config, &worker, discover, 900);
+    // The SP1 worker proves (its servers beside it) and runs the sandboxed execute. The job's
+    // `maxGuestCycles` (2^21) is in SP1 proving-cost units there (decision 4): fib(n) costs about
+    // ten thousand.
+    let mut c = ZkMinerConfig::load(Some(&config)).unwrap();
+    c.prover
+        .worker_binaries
+        .insert("sp1".into(), sp1_worker.display().to_string());
+    c.witness.sp1_execute_binary = Some(sp1_worker.clone());
+    c.save(Some(&config)).unwrap();
+    let mut miner = start_mining(&world, &dir, &config, Vec::new(), false);
+    let started = Instant::now();
+    let timeout = Duration::from_secs(2_400);
+    loop {
+        let fulfilled = world.jobs_with::<IHemiProveFulfill::JobFulfilled>().await;
+        if fulfilled.contains(&id) {
+            break;
+        }
+        if miner.exited() {
+            miner.fail("zkminer exited before the SP1 witness job was fulfilled");
+        }
+        if started.elapsed() > timeout {
+            miner.fail("the SP1 witness job was not fulfilled in time");
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    if !wait_for_line(
+        &mut miner,
+        &format!("WITNESS-LOCK {}: bundle deleted", short_id(id)),
+        Duration::from_secs(120),
+    )
+    .await
+    {
+        miner.fail("the fulfilled SP1 witness job's bundle was not deleted");
+    }
+    tokio::time::sleep(SETTLE).await;
+    let stopped = miner.stop(DRAIN_GRACE);
+    let lines = miner.lines();
+
+    let mut failures: Vec<String> = stop_failure(stopped, DRAIN_GRACE).into_iter().collect();
+    let what = format!("sp1.groth16.v1 witness job {}", short_id(id));
+    failures.extend(
+        lock_step_failures(&lines, id)
+            .into_iter()
+            .map(|f| format!("{what}: {f}")),
+    );
+    failures.extend(
+        fulfil_failures(&world, id, &program.journal)
+            .await
+            .into_iter()
+            .map(|f| format!("{what}: {f}")),
+    );
+    failures.extend(store_failures(&store_dir, id));
+    if !lines
+        .iter()
+        .any(|l| l.contains("the SP1 execute worker is sp1/"))
+    {
+        failures.push("the SP1 execute worker's build was never logged".into());
+    }
+    let router = IHemiProveAux::new(DEPLOYMENT.router, &world.provider);
+    let vr = router
+        .getVerifiedResult(id)
+        .call()
+        .await
+        .expect("getVerifiedResult");
+    if !vr.exists || vr.proofSystemId != program.proof_system || vr.programId != program.id {
+        failures.push(format!(
+            "{what}: getVerifiedResult exists {} proofSystemId {} programId {}",
+            vr.exists, vr.proofSystemId, vr.programId
+        ));
+    }
+    let stake = world.stake().await;
+    if stake.lockedCollateral != 0 {
+        failures.push(format!(
+            "{} HEMI of collateral still locked",
+            hemi(stake.lockedCollateral)
+        ));
+    }
+    report(&world, &dir, &miner, &failures).await;
+    drop(world);
+    dir.finish();
+}
+
 /// A crash in the middle of a Keccak STARK session, and the restart that finishes it: see the module
 /// docs. The uploader keys are funded beforehand, so nothing of the staked key's waits on the chain
 /// while blocks are held.

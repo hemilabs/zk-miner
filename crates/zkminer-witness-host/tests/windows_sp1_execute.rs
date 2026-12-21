@@ -146,6 +146,10 @@ fn sp1_jobs_execute_in_the_sandbox_as_the_pipeline_runs_them() {
             build
         );
         let got = check_execution_sp1(&resp, 1 << 30).unwrap();
+        eprintln!(
+            "fib({n}) under the nonce marker: {} SP1 proving-cost units, peak {} bytes",
+            resp.cycles, resp.peak_host_bytes
+        );
         assert_eq!(got, journal);
         assert!(resp.cycles > 0 && resp.peak_host_bytes > 0);
         check_statement_binding(&d, &got, job_id, prover).unwrap();

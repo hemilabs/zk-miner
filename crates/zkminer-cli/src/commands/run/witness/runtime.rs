@@ -111,10 +111,13 @@ use zkminer_witness_broker::client::{ArtifactCharge, BrokerClient};
 use zkminer_witness_host::abort::{AbortReason, AbortToken};
 use zkminer_witness_host::broker_proc::BrokerProcess;
 use zkminer_witness_host::paths;
+#[cfg(target_os = "linux")]
+use zkminer_witness_host::pipeline::execute_worker_build_of;
 use zkminer_witness_host::pipeline::{
-    descriptor_hash_of_abi, eviction_by_age, execute_worker_build, risc0_build_id,
-    simulate_witness_job, sys_rand_rule, verify_bundle, CycleJudging, HookFuture, HostContext,
-    JobInput, PipelineHooks, ProgramIdFn, Simulated, Skip,
+    descriptor_hash_of_abi, eviction_by_age, execute_worker_build, is_sp1_proof_system,
+    risc0_build_id, simulate_witness_job, sp1_build_id, sys_rand_rule, verify_bundle, CycleJudging,
+    HookFuture, HostContext, JobInput, PipelineHooks, ProgramIdFn, Simulated, Skip, Sp1Execute,
+    SP1_PO2,
 };
 use zkminer_witness_host::spawner::Spawner;
 use zkminer_witness_host::store_open::open_store;
@@ -191,6 +194,9 @@ const TERMINAL_READS: u32 = 4;
 /// Bound on deriving one ELF's image id, waiting for a measure worker included (the derivation is
 /// milliseconds of work; the measure workers may all be busy measuring inline jobs).
 const IMAGE_ID_TIMEOUT: Duration = Duration::from_secs(120);
+/// The same for an SP1 ELF's vkey hash: SP1's `setup` on a measure worker's CPU takes minutes for a
+/// large program (owner decision 5: paid once per new ELF, before its builder runs).
+const SP1_VKEY_TIMEOUT: Duration = Duration::from_secs(900);
 /// How often a derivation that found every measure worker busy tries again.
 const IMAGE_ID_RETRY: Duration = Duration::from_millis(250);
 /// A device (its PCI bus id, or the slot for a card without one) named for the post-lock tallies.
@@ -506,6 +512,9 @@ struct Serving {
     builder_binary: PathBuf,
     execute_binary: PathBuf,
     probe_binary: PathBuf,
+    /// The SP1 execute worker (`zkminer-prove-sp1 --witness-execute`), when it passed its checks at
+    /// the start: `None` serves no SP1 witness job (risc0 ones are unaffected).
+    sp1_execute_binary: Option<PathBuf>,
 }
 
 /// One job ready for the claim gate: a freshly simulated bundle, or a retained one revalidated.
@@ -653,6 +662,9 @@ struct LockCtx {
     lock_deadline: u64,
     locked_collateral: u128,
     cycles: u64,
+    /// The simulation's measured execute peak (host bytes; 0 when unknown: a retained or recovered
+    /// bundle), which an SP1 proof's dispatch charges as an inline SP1 job's (`execute_peak_bytes`).
+    execute_peak_bytes: u64,
     /// How the lock failed, for the post-lock tallies (set before every `Err` that is not a hand-back).
     failure: Option<LockFailure>,
 }
@@ -767,6 +779,12 @@ pub(crate) struct WitnessRuntime {
     /// The execute worker's build, from its handshake when serving started, before any guest ran in
     /// it (`None` until serving started): never from a response of a process that ran a guest.
     execute_build: Mutex<Option<String>>,
+    /// The SP1 execute worker's build, as `execute_build` is the risc0 one's: `None` while no SP1
+    /// execute worker passed its checks (no SP1 witness job is served then).
+    sp1_execute_build: Mutex<Option<String>>,
+    /// Each classified witness job's `proofSystemId`, so routing and the holds can tell the backend a
+    /// job needs before its descriptor is read again.
+    job_systems: Mutex<HashMap<B256, B256>>,
     /// The brain's view of the cards, each tick: inline jobs still needing a card, and the cap.
     cards: Mutex<Option<(usize, usize)>>,
     /// The cards (benchmark device ids) inline jobs are proving on, each tick (the brain's view).
@@ -855,6 +873,7 @@ impl WitnessRuntime {
                     risc_zero_groth16_v1_id(),
                     risc_zero_keccak_stark_v1_id(),
                     risc_zero_hybrid_v1_id(),
+                    zkminer_chain::auction::sp1_groth16_v1_id(),
                 ],
             ),
         );
@@ -955,6 +974,8 @@ impl WitnessRuntime {
             noticed: Mutex::new(HashSet::new()),
             store_pass_running: AtomicBool::new(false),
             execute_build: Mutex::new(None),
+            sp1_execute_build: Mutex::new(None),
+            job_systems: Mutex::new(HashMap::new()),
             cards: Mutex::new(None),
             busy_cards: Mutex::new(Vec::new()),
             card_waits: Mutex::new(HashSet::new()),
@@ -1122,6 +1143,7 @@ impl WitnessRuntime {
             }
             Err(e) => return self.disable(format!("the execute worker's build handshake: {e}")),
         }
+        let sp1_execute_binary = self.sp1_execute_worker(&root).await;
         let broker = match BrokerProcess::start(
             &spawner,
             &broker_binary,
@@ -1155,12 +1177,54 @@ impl WitnessRuntime {
             builder_binary,
             execute_binary,
             probe_binary,
+            sp1_execute_binary,
         }));
         self.enabled.store(true, Ordering::SeqCst);
         tracing::info!(
             "witness serving is on: {} allowlisted caller(s), sandbox and broker self-tests passed",
             w.callers.len()
         );
+    }
+
+    /// The SP1 execute worker, when SP1 witness jobs can be served here: `[witness]
+    /// sp1_execute_binary` (default `zkminer-prove-sp1` beside the miner), which must start in the
+    /// execute worker's sandbox and answer its build handshake as the SP1 worker (Windows:
+    /// `sandbox_check::sp1_execute_check`, since a program fails there by what it loads), asked
+    /// before any requester's guest ran in it. Its build is what SP1 bundles record. Any failure
+    /// leaves SP1 witness jobs unserved, with a warning; risc0 ones are unaffected.
+    async fn sp1_execute_worker(&self, root: &Path) -> Option<PathBuf> {
+        let configured = self.witness.sp1_execute_binary.as_deref();
+        let checked = async {
+            let bin = paths::binary(configured, paths::SP1_EXECUTE_BINARY)
+                .map_err(|e| format!("locating {}: {e}", paths::SP1_EXECUTE_BINARY))?;
+            if !bin.is_file() {
+                return Err(format!("{} does not exist", bin.display()));
+            }
+            let build = sp1_execute_build(&bin, root).await?;
+            Ok::<_, String>((bin, build))
+        }
+        .await;
+        match checked {
+            Ok((bin, build)) => {
+                tracing::info!(
+                    "witness: the SP1 execute worker is {build} ({}); sp1.groth16.v1 witness jobs are served",
+                    bin.display()
+                );
+                *lock(&self.sp1_execute_build) = Some(build);
+                Some(bin)
+            }
+            Err(why) => {
+                *lock(&self.sp1_execute_build) = None;
+                if configured.is_some() {
+                    tracing::warn!(
+                        "witness: sp1.groth16.v1 witness jobs are not served: the SP1 execute worker failed its checks ({why})"
+                    );
+                } else {
+                    tracing::info!("witness: sp1.groth16.v1 witness jobs are not served ({why})");
+                }
+                None
+            }
+        }
     }
 
     /// The sandbox self-test, on a thread of its own (its probes die with that thread, which lives
@@ -1311,6 +1375,25 @@ impl WitnessRuntime {
             }
             Err(why) => Err(why),
         };
+        // The SP1 execute worker's too: one that fails now serves no SP1 job until it passes again
+        // (risc0 serving does not depend on it).
+        if let (Ok(()), Some(bin)) = (&result, s.sp1_execute_binary.as_ref()) {
+            match sp1_execute_build(bin, &s.cgroup_root).await {
+                Ok(build) => {
+                    let before = lock(&self.sp1_execute_build).replace(build.clone());
+                    if before.as_ref() != Some(&build) {
+                        tracing::warn!("witness: the SP1 execute worker is now {build}");
+                    }
+                }
+                Err(why) => {
+                    if lock(&self.sp1_execute_build).take().is_some() {
+                        tracing::warn!(
+                            "witness: sp1.groth16.v1 witness jobs are not served until the SP1 execute worker passes its checks again ({why})"
+                        );
+                    }
+                }
+            }
+        }
         match result {
             Ok(()) => {
                 // Not over a kill switch thrown while the tests ran.
@@ -1716,6 +1799,7 @@ impl WitnessRuntime {
                     lock(&rt.classifying).remove(&jid);
                     if is_witness_input(&f.descriptor.inputData) {
                         note_class(jid, Class::Witness);
+                        rt.note_job_system(jid, f.descriptor.proofSystemId);
                         {
                             let mut d = lock(&rt.descriptors);
                             if d.len() >= PER_JOB_CAP {
@@ -1791,10 +1875,23 @@ impl WitnessRuntime {
             }
             return unserved(UNSERVED_SET_ASIDE);
         }
-        // Not served while the operator holds new work back (risc0 switched off): set aside like a job
-        // with serving off, instead of starting a task that only finds this out.
-        if !self.serving_enabled() || self.claims_held_now().is_some() {
+        // Not served while the operator holds new work back (its backend switched off): set aside
+        // like a job with serving off, instead of starting a task that only finds this out.
+        let backend = self.job_backend(jid);
+        if !self.serving_enabled() || self.claims_held_now(backend).is_some() {
             return unserved(SERVING_OFF_SET_ASIDE);
+        }
+        // An SP1 job on a host whose SP1 execute worker did not pass its checks: not served now.
+        if backend == zkminer_prover_protocol::BACKEND_SP1
+            && lock(&self.sp1_execute_build).is_none()
+        {
+            if self.notice(jid, "no-sp1-execute") {
+                tracing::info!(
+                    "witness job {}: an sp1.groth16.v1 job, and this host has no SP1 execute worker — not simulated",
+                    short(jid)
+                );
+            }
+            return unserved(UNSERVED_SET_ASIDE);
         }
         if shutting_down() {
             return Route::Witness;
@@ -1847,7 +1944,11 @@ impl WitnessRuntime {
         // Not now, and not the job's doing: the brain has not said what its cards are doing yet, or
         // the host's prove-worker builds are not all known yet. A busy card does not hold the
         // simulation back: it runs on the CPU, and only the claim waits for a card ([`take_card`]).
-        if lock(&self.cards).is_none() || self.worker_builds().is_none() {
+        if lock(&self.cards).is_none()
+            || self
+                .worker_builds(backend == zkminer_prover_protocol::BACKEND_SP1)
+                .is_none()
+        {
             return Route::Witness;
         }
         let token = AbortToken::new();
@@ -1988,13 +2089,19 @@ impl WitnessRuntime {
     /// slot's, as its worker named it at its last handshake, published at spawn and read without
     /// waiting on a busy slot. A slot whose worker has never started has no build to record (it
     /// cannot prove; if it starts with another build, revalidation at the lock sees it). `None` when
-    /// no slot's build is known yet: nothing is recorded or compared against a placeholder.
-    fn prove_worker_builds(&self) -> Option<Vec<String>> {
+    /// no slot's build is known yet: nothing is recorded or compared against a placeholder. `sp1`:
+    /// the SP1 prove workers', for an SP1 job ([`sp1_build_id`]).
+    fn prove_worker_builds(&self, sp1: bool) -> Option<Vec<String>> {
         let pool = zkminer_prover::engine::worker_pool()?;
+        let (backend, name): (_, fn(&str, &str) -> String) = if sp1 {
+            (zkminer_prover_protocol::BACKEND_SP1, sp1_build_id)
+        } else {
+            (zkminer_prover_protocol::BACKEND_RISC0, risc0_build_id)
+        };
         let mut builds: Vec<String> = pool
-            .worker_builds(zkminer_prover_protocol::BACKEND_RISC0)
+            .worker_builds(backend)
             .into_iter()
-            .filter_map(|(_slot, build)| build.map(|(sdk, worker)| risc0_build_id(&sdk, &worker)))
+            .filter_map(|(_slot, build)| build.map(|(sdk, worker)| name(&sdk, &worker)))
             .collect();
         builds.sort();
         builds.dedup();
@@ -2002,28 +2109,157 @@ impl WitnessRuntime {
     }
 
     /// [`Self::prove_worker_builds`] and the execute worker's build (its handshake's; its journals are
-    /// the bundle's): what revalidation compares a bundle with (§15.2).
-    fn worker_builds(&self) -> Option<Vec<String>> {
-        let mut builds = self.prove_worker_builds()?;
-        builds.extend(lock(&self.execute_build).clone());
+    /// the bundle's): what revalidation compares a bundle with (§15.2). `sp1`: the SP1 workers'.
+    fn worker_builds(&self, sp1: bool) -> Option<Vec<String>> {
+        let mut builds = self.prove_worker_builds(sp1)?;
+        builds.extend(if sp1 {
+            lock(&self.sp1_execute_build).clone()
+        } else {
+            lock(&self.execute_build).clone()
+        });
         builds.sort();
         builds.dedup();
         Some(builds)
     }
 
-    /// The host as it is now, for revalidation; `None` while a worker build is unknown.
-    fn host_profile(&self, po2s: &[u8]) -> Option<HostProfile> {
+    /// The host as it is now, for revalidation; `None` while a worker build is unknown. `sp1`: as
+    /// an SP1 bundle is held to it (`po2s` is then `[SP1_PO2]`, the SP1 workers' builds).
+    fn host_profile(&self, po2s: &[u8], sp1: bool) -> Option<HostProfile> {
         Some(HostProfile {
             po2s: po2s.iter().map(|p| u32::from(*p)).collect(),
             sys_rand_rule: sys_rand_rule(),
             keccak_po2: u32::from(self.keccak_po2),
-            worker_builds: self.worker_builds()?,
+            worker_builds: self.worker_builds(sp1)?,
         })
+    }
+
+    /// The po2s a job of the backend `sp1` says is executed at: the risc0 cards' sizes, or SP1's one
+    /// pseudo-po2 ([`SP1_PO2`]).
+    async fn job_po2s(&self, sp1: bool) -> Vec<u8> {
+        if sp1 {
+            vec![SP1_PO2]
+        } else {
+            self.host_po2s().await
+        }
+    }
+
+    /// [`Self::prove_plan`] for the job's backend: the risc0 cards at `po2s`, or the SP1 cards
+    /// ([`Self::sp1_prove_plan`]).
+    async fn plan_for(&self, sp1: bool, po2s: &[u8]) -> WitnessPlan {
+        if sp1 {
+            self.sp1_prove_plan().await
+        } else {
+            self.prove_plan(po2s).await
+        }
+    }
+
+    /// The SP1 prove slots that may prove a witness job now: every SP1 prove slot that has not
+    /// declined, less the ones the operator switched off; none at all while SP1 is switched off and
+    /// `for_claims` (a held lock keeps proving, as the dispatcher always lets it).
+    async fn sp1_slots(&self, for_claims: bool) -> Vec<String> {
+        let Some(pool) = zkminer_prover::engine::worker_pool() else {
+            return Vec::new();
+        };
+        let st = self.state.read().await;
+        let rs = &st.runtime_settings;
+        if for_claims
+            && rs
+                .disabled_backends
+                .contains(zkminer_prover_protocol::BACKEND_SP1)
+        {
+            return Vec::new();
+        }
+        let disabled = pool.slots_disabled_by(&rs.disabled_devices, &rs.disabled_device_backends);
+        pool.worker_builds(zkminer_prover_protocol::BACKEND_SP1)
+            .into_iter()
+            .map(|(slot, _)| slot)
+            .filter(|slot| !for_claims || !disabled.contains(slot))
+            .collect()
+    }
+
+    /// The cards (slots) a new witness claim of the backend `sp1` may be proven on: the enabled
+    /// risc0 cards, or the enabled SP1 slots.
+    async fn claim_slots(&self, sp1: bool) -> Vec<String> {
+        if sp1 {
+            self.sp1_slots(true).await
+        } else {
+            run::current_risc0_cards(&self.state, true)
+                .await
+                .into_iter()
+                .map(|c| c.slot)
+                .collect()
+        }
+    }
+
+    /// How SP1 witness proofs are planned, as the inline path sizes an SP1 job: each SP1 card's
+    /// benchmarked rate (in the proving-cost units its jobs are measured in) scaled by the shard-size
+    /// cap it runs under since (`sp1_rate_factor`), else the conservative floor; its fixed allowance
+    /// (its measured Groth16 wrap with headroom, else the 120 s an SP1 proof is allowed, a CPU
+    /// slot's minutes); the operator's `deadline_safety_margin`. The Groth16 wrap's host memory
+    /// (some 28 GB beside the resident `sp1-gpu-server`) is the dispatcher's charge at the claim
+    /// gate (`sp1_proof_charge`) and at the proof.
+    async fn sp1_prove_plan(&self) -> WitnessPlan {
+        let slots = self.sp1_slots(true).await;
+        let pool = zkminer_prover::engine::worker_pool();
+        let st = self.state.read().await;
+        let margin = st.runtime_settings.deadline_safety_margin;
+        let margin = if margin.is_finite() && margin >= 1.0 {
+            margin
+        } else {
+            1.0
+        };
+        let suite = st
+            .benchmark_results
+            .as_ref()
+            .filter(|s| !run::is_synthetic_suite(s));
+        let benchmarked = suite.and_then(|s| run::benchmark_unix_secs(&s.timestamp));
+        let mut cards: Vec<CardPlan> = Vec::new();
+        for slot in slots {
+            let device = zkminer_prover::dispatcher::WorkerPool::benchmark_device_id(&slot);
+            if cards.iter().any(|c| c.device == device) {
+                continue;
+            }
+            let row = suite.and_then(|s| {
+                s.device_benchmarks.iter().find(|d| {
+                    d.device_id == device
+                        && d.prover_backend == zkminer_prover_protocol::BACKEND_SP1
+                })
+            });
+            let cpu = device == "cpu";
+            let measured = row
+                .map(|r| {
+                    r.throughput
+                        * pool.map_or(1.0, |p| p.sp1_rate_factor(&r.pci_bus_id, benchmarked))
+                })
+                .filter(|t| t.is_finite() && *t > 0.0);
+            let cps = measured.unwrap_or(if cpu {
+                RISC0_CPU_CONSERVATIVE_CPS
+            } else {
+                run::CONSERVATIVE_SIZING_CPS
+            });
+            cards.push(CardPlan {
+                device,
+                cps,
+                fixed_secs: fixed_allowance_secs(row.and_then(|r| r.wrap_secs()), cpu),
+            });
+        }
+        WitnessPlan {
+            cards,
+            margin,
+            floor: ProvePlan {
+                cps: run::CONSERVATIVE_SIZING_CPS,
+                fixed_secs: run::fixed_proving_allowance_secs(zkminer_prover_protocol::BACKEND_SP1),
+                margin,
+            },
+        }
     }
 
     /// An ELF's program id under a proof system: for the risc0 ids (Groth16, Keccak STARK, hybrid:
     /// one image id), risc0's, derived on a risc0 measure worker (cached by the ELF's keccak),
-    /// waiting up to [`IMAGE_ID_TIMEOUT`] for one to be free; `None` for any other system. `None`
+    /// waiting up to [`IMAGE_ID_TIMEOUT`] for one to be free; for `sp1.groth16.v1` its vkey hash,
+    /// derived on an SP1 measure worker (SP1's `setup` on the CPU, minutes; owner decision 5),
+    /// cached by the ELF's keccak the same way and bounded by [`SP1_VKEY_TIMEOUT`]; `None` for any
+    /// other system. `None`
     /// also without a measure pool (deriving on a prove worker could cost it a proof), or when none
     /// came free in time: that is counted in `image_id_unavailable`, so a caller can tell "could not
     /// derive now" from "not this program id". A held lock's reads need no derivation (its bundle
@@ -2032,9 +2268,13 @@ impl WitnessRuntime {
         let cache = self.program_ids.clone();
         let unavailable = self.image_id_unavailable.clone();
         Arc::new(move |proof_system_id: B256, elf: &[u8]| {
-            let backend = zkminer_chain::auction::ProofSystem::from_id(proof_system_id)
-                .map(|p| p.backend())
-                .filter(|b| *b == zkminer_prover_protocol::BACKEND_RISC0)?;
+            let backend = if is_sp1_proof_system(proof_system_id) {
+                zkminer_prover_protocol::BACKEND_SP1
+            } else {
+                zkminer_chain::auction::ProofSystem::from_id(proof_system_id)
+                    .map(|p| p.backend())
+                    .filter(|b| *b == zkminer_prover_protocol::BACKEND_RISC0)?
+            };
             let key = (backend, keccak256(elf));
             if let Some(id) = lock(&cache).get(&key) {
                 return Some(*id);
@@ -2047,20 +2287,21 @@ impl WitnessRuntime {
                 return give_up();
             };
             if pool
-                .measure_worker_count(zkminer_prover_protocol::BACKEND_RISC0)
+                .measure_worker_count(backend)
                 .filter(|n| *n > 0)
                 .is_none()
             {
                 return give_up();
             }
-            let deadline = Instant::now() + IMAGE_ID_TIMEOUT;
+            let bound = if backend == zkminer_prover_protocol::BACKEND_SP1 {
+                SP1_VKEY_TIMEOUT
+            } else {
+                IMAGE_ID_TIMEOUT
+            };
+            let deadline = Instant::now() + bound;
             let id = loop {
                 let left = deadline.saturating_duration_since(Instant::now());
-                match pool.derive_program_id(
-                    zkminer_prover_protocol::BACKEND_RISC0,
-                    elf,
-                    Some(left.max(Duration::from_secs(5))),
-                ) {
+                match pool.derive_program_id(backend, elf, Some(left.max(Duration::from_secs(5)))) {
                     Ok(d) => break B256::from(d.program_id),
                     Err(e) => {
                         let busy = e
@@ -2076,7 +2317,9 @@ impl WitnessRuntime {
                             std::thread::sleep(IMAGE_ID_RETRY);
                             continue;
                         }
-                        tracing::warn!("witness: deriving an ELF's image id failed: {e:#}");
+                        tracing::warn!(
+                            "witness: deriving an ELF's {backend} program id failed: {e:#}"
+                        );
                         // The worker refused the bytes: not an ELF it knows (a verdict on them).
                         if e.downcast_ref::<zkminer_prover_protocol::types::ProgramIdRefused>()
                             .is_some()
@@ -2096,6 +2339,7 @@ impl WitnessRuntime {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn host_context(
         &self,
         serving: &Serving,
@@ -2104,6 +2348,7 @@ impl WitnessRuntime {
         plan: &WitnessPlan,
         worker_builds: Vec<String>,
         execute_build: String,
+        sp1_execute: Option<Sp1Execute>,
     ) -> HostContext {
         let w = &self.witness;
         HostContext {
@@ -2129,7 +2374,7 @@ impl WitnessRuntime {
             max_artifact_bytes: MAX_ARTIFACT_BYTES,
             program_id_fn: self.program_id_fn(),
             eviction_value: eviction_by_age(),
-            sp1_execute: None,
+            sp1_execute,
         }
     }
 
@@ -2478,8 +2723,13 @@ impl WitnessRuntime {
         proof_system_id: B256,
         po2s: &[u8],
     ) -> Option<Candidate> {
-        lock(&self.execute_build).as_ref()?;
-        let profile = self.host_profile(po2s)?;
+        let sp1 = is_sp1_proof_system(proof_system_id);
+        if sp1 {
+            lock(&self.sp1_execute_build).as_ref()?;
+        } else {
+            lock(&self.execute_build).as_ref()?;
+        }
+        let profile = self.host_profile(po2s, sp1)?;
         let (s, prover, pidf) = (store.clone(), self.client.address, self.program_id_fn());
         blocking(move || {
             let r = s.latest(jid, dh, prover).ok()?;
@@ -2511,10 +2761,11 @@ impl WitnessRuntime {
         .flatten()
     }
 
-    /// Why new witness work must not start now, though nothing is wrong with any job: a lock of
-    /// this prover was slashed or a stake fall is being checked (the slash latch), the operator
-    /// paused claiming (or the miner drives held locks only), or switched risc0 off.
-    async fn claims_held(&self) -> Option<&'static str> {
+    /// Why new witness work of `backend` (the job's: `risc0` or `sp1`) must not start now, though
+    /// nothing is wrong with any job: a lock of this prover was slashed or a stake fall is being
+    /// checked (the slash latch), the operator paused claiming (or the miner drives held locks
+    /// only), or switched the job's backend off.
+    async fn claims_held(&self, backend: &'static str) -> Option<&'static str> {
         if let Some(why) = run::slash_latch::hold_short() {
             return Some(why);
         }
@@ -2522,15 +2773,14 @@ impl WitnessRuntime {
         claims_held_reason(
             run::held_locks_only(),
             st.paused,
-            st.runtime_settings
-                .disabled_backends
-                .contains(zkminer_prover_protocol::BACKEND_RISC0),
+            st.runtime_settings.disabled_backends.contains(backend),
+            backend,
         )
     }
 
     /// [`Self::claims_held`] for the brain's routing, without waiting on the state: `None` while it
     /// is being written just now (the task's own check then decides).
-    fn claims_held_now(&self) -> Option<&'static str> {
+    fn claims_held_now(&self, backend: &'static str) -> Option<&'static str> {
         if let Some(why) = run::slash_latch::hold_short() {
             return Some(why);
         }
@@ -2538,10 +2788,27 @@ impl WitnessRuntime {
         claims_held_reason(
             run::held_locks_only(),
             st.paused,
-            st.runtime_settings
-                .disabled_backends
-                .contains(zkminer_prover_protocol::BACKEND_RISC0),
+            st.runtime_settings.disabled_backends.contains(backend),
+            backend,
         )
+    }
+
+    /// Remembers a classified witness job's proof system (see `job_systems`).
+    fn note_job_system(&self, jid: B256, proof_system_id: B256) {
+        let mut m = lock(&self.job_systems);
+        if m.len() >= PER_JOB_CAP {
+            m.clear();
+        }
+        m.insert(jid, proof_system_id);
+    }
+
+    /// The backend a witness job is proven on: `sp1` for an `sp1.groth16.v1` job, `risc0` for every
+    /// other (and for a job not classified here yet).
+    fn job_backend(&self, jid: B256) -> &'static str {
+        match lock(&self.job_systems).get(&jid) {
+            Some(ps) => backend_of(*ps),
+            None => zkminer_prover_protocol::BACKEND_RISC0,
+        }
     }
 
     /// Everything before a witness lock (§5.2 steps 0–9). `None` when the job is not locked now.
@@ -2560,7 +2827,7 @@ impl WitnessRuntime {
         if run::journal_has(&self.journal, jid) || self.is_witness_lock(jid) {
             return None;
         }
-        if let Some(why) = self.claims_held().await {
+        if let Some(why) = self.claims_held(self.job_backend(jid)).await {
             tracing::debug!("witness job {}: not simulated now ({why})", short(jid));
             return None;
         }
@@ -2665,7 +2932,24 @@ impl WitnessRuntime {
             .await;
             return None;
         }
-        let po2s = self.host_po2s().await;
+        // An SP1 job is executed and proven by the SP1 workers: its own hold (SP1 switched off), its
+        // execute worker, its cards and its builds.
+        let sp1 = is_sp1_proof_system(d.proofSystemId);
+        self.note_job_system(jid, d.proofSystemId);
+        if sp1 {
+            if let Some(why) = self.claims_held(zkminer_prover_protocol::BACKEND_SP1).await {
+                tracing::debug!("witness job {}: not simulated now ({why})", short(jid));
+                return None;
+            }
+            if lock(&self.sp1_execute_build).is_none() {
+                tracing::debug!(
+                    "witness job {}: an sp1.groth16.v1 job, and no SP1 execute worker passed its checks",
+                    short(jid)
+                );
+                return None;
+            }
+        }
+        let po2s = self.job_po2s(sp1).await;
         if po2s.is_empty() {
             self.record_verdict(
                 jid,
@@ -2676,15 +2960,41 @@ impl WitnessRuntime {
             .await;
             return None;
         }
-        let plan = self.prove_plan(&po2s).await;
-        let Some(prove_builds) = self.prove_worker_builds() else {
+        let plan = self.plan_for(sp1, &po2s).await;
+        if sp1 && plan.cards.is_empty() {
+            self.record_verdict(
+                jid,
+                caller,
+                SkipReason::ProveResources,
+                "no enabled SP1 card proves witness jobs here",
+            )
+            .await;
+            return None;
+        }
+        let Some(prove_builds) = self.prove_worker_builds(sp1) else {
             tracing::debug!(
-                "witness job {}: no risc0 prove worker has named its build yet",
-                short(jid)
+                "witness job {}: no {} prove worker has named its build yet",
+                short(jid),
+                backend_of(d.proofSystemId)
             );
             return None;
         };
         let execute_build = lock(&self.execute_build).clone()?;
+        let sp1_execute = if sp1 {
+            let (Some(binary), Some(build)) = (
+                serving.sp1_execute_binary.clone(),
+                lock(&self.sp1_execute_build).clone(),
+            ) else {
+                return None;
+            };
+            Some(Sp1Execute {
+                binary,
+                build,
+                memory_bytes: self.witness.sp1_execute_memory_bytes,
+            })
+        } else {
+            None
+        };
         let gate_input = ChainGateInput {
             job_id: jid,
             proof_system_id: d.proofSystemId,
@@ -2721,6 +3031,7 @@ impl WitnessRuntime {
                     &plan,
                     prove_builds,
                     execute_build,
+                    sp1_execute,
                 );
                 let hooks = Hooks {
                     rt: self.clone(),
@@ -2853,7 +3164,12 @@ impl WitnessRuntime {
                 None => None,
             };
             let keccak_ps = keccak_stark_id(d.proofSystemId);
-            if keccak_ps.is_none() && !run::risc0_claimable() {
+            let sp1 = is_sp1_proof_system(d.proofSystemId);
+            if sp1 {
+                if !run::sp1_claimable() {
+                    return Err((SkipReason::VerifierSelectorMismatch, "the SP1 adapter is not verified claimable".into()));
+                }
+            } else if keccak_ps.is_none() && !run::risc0_claimable() {
                 return Err((SkipReason::VerifierSelectorMismatch, "the risc0 adapter is not verified claimable".into()));
             }
             if let Some(ps) = keccak_ps.filter(|p| !run::keccak_stark_claimable(*p)) {
@@ -2863,7 +3179,7 @@ impl WitnessRuntime {
                 ));
             }
             // The exact fulfil's DA size, against the operator cap and the backlog: today's Groth16
-            // seal, or a single-leg Keccak STARK fulfil's 4-byte selector.
+            // seal, an SP1 Groth16 seal, or a single-leg Keccak STARK fulfil's 4-byte selector.
             let seal_spec = fulfil_seal_spec(d.proofSystemId).map_err(|e| (SkipReason::VerifierSelectorMismatch, e))?;
             let fulfil = HashedFulfil::from_descriptor(d);
             let est = estimate_fulfil_da_bytes(&self.client, jid, &fulfil, &c.journal, &seal_spec)
@@ -2905,9 +3221,9 @@ impl WitnessRuntime {
                     ));
                 }
             }
-            // The operator's risc0 session cap (the prove worker applies it), on the sized cycles.
+            // The operator's risc0 session cap (the risc0 prove worker applies it), on the sized cycles.
             let cycles = c.cycles();
-            let cap = parse_session_cap(std::env::var("ZKMINER_RISC0_MAX_SESSION_CYCLES").ok().as_deref());
+            let cap = if sp1 { None } else { parse_session_cap(std::env::var("ZKMINER_RISC0_MAX_SESSION_CYCLES").ok().as_deref()) };
             if !session_cap_admits(cycles, cap) {
                 return Err((
                     SkipReason::LimitsAboveHostMaxima,
@@ -2961,19 +3277,23 @@ impl WitnessRuntime {
             // Every gate that judges the job passed: only the room its collateral needs is missing.
             // It keeps that room (the caller reserves it) rather than taking card, disk or RAM now.
             if let Some(why) = cap_wait {
-                // A job no card could take (every risc0 card quarantined for witness proofs) keeps
-                // no room: the lock would refuse it anyway.
-                let slots: Vec<String> = run::current_risc0_cards(&self.state, true).await.into_iter().map(|c| c.slot).collect();
+                // A job no card could take (every card of its backend quarantined for witness proofs)
+                // keeps no room: the lock would refuse it anyway.
+                let slots = self.claim_slots(sp1).await;
                 if !slots.is_empty() && self.quarantined(&slots).await.len() == slots.len() {
-                    return Err((SkipReason::NotAdmitted, "every risc0 card is quarantined for witness proofs (post-lock failures)".into()));
+                    return Err((
+                        SkipReason::NotAdmitted,
+                        format!("every {} card is quarantined for witness proofs (post-lock failures)", backend_of(d.proofSystemId)),
+                    ));
                 }
                 return Ok(Err(CapWait { exposure, caps, why }));
             }
             // Prove resources: segment disk (reserved now, for this job, against every other proof
             // planned or running, inline ones included: `run::segment_disk`), then host RAM through
             // the dispatcher's ledger.
+            // SP1 writes no segments: its proof executes again in memory.
             let need = segment_need(c.per_po2.iter().map(|p| p.2));
-            if let Some(dir) = self.retention.as_ref().map(|r| r.segment_dir.clone()) {
+            if let Some(dir) = self.retention.as_ref().map(|r| r.segment_dir.clone()).filter(|_| !sp1) {
                 run::segment_disk::try_reserve(jid, need, &dir).map_err(|e| (SkipReason::ProveResources, e))?;
             }
             if let (Some(pool), Some(available), Some(total)) = (
@@ -2981,14 +3301,22 @@ impl WitnessRuntime {
                 zkminer_prover::memory::mem_available_bytes(),
                 zkminer_prover::memory::mem_total_bytes(),
             ) {
-                let peak = c
-                    .per_po2
-                    .iter()
-                    .map(|p| p.3)
-                    .max()
-                    .unwrap_or(0)
-                    .max(zkminer_prover::memory::unmeasured_peak_for(zkminer_prover_protocol::BACKEND_RISC0))
-                    .saturating_add(c.record.w_len);
+                let measured = c.per_po2.iter().map(|p| p.3).max().unwrap_or(0);
+                // An SP1 proof: as the inline gate admits one, its measured execute beside a warm
+                // sp1-gpu-server, then what the dispatcher charges its proof (the Groth16 wrap's
+                // figure, with its guest on a Mac).
+                if sp1 && !pool.sp1_execute_provable_beside_server(measured) {
+                    return Err((
+                        SkipReason::ProveResources,
+                        format!("host RAM: its {measured}-byte execute does not fit beside a warm sp1-gpu-server"),
+                    ));
+                }
+                let floor = if sp1 {
+                    pool.sp1_proof_charge(measured).want
+                } else {
+                    zkminer_prover::memory::unmeasured_peak_for(zkminer_prover_protocol::BACKEND_RISC0)
+                };
+                let peak = measured.max(floor).saturating_add(c.record.w_len);
                 if !zkminer_prover::memory::can_admit(
                     peak,
                     0,
@@ -3093,11 +3421,17 @@ impl WitnessRuntime {
     /// when it does not claim.
     async fn lock_held_back(&self, jid: B256, gate: &GateOk) -> Option<String> {
         let fulfil_gas = gate.fulfil_gas;
-        if let Some(why) = self.claims_held().await {
+        let sp1 = is_sp1_proof_system(gate.proof_system_id);
+        if let Some(why) = self.claims_held(backend_of(gate.proof_system_id)).await {
             return Some(why.to_string());
         }
         if !self.serving_enabled() {
             return Some("witness serving is off".into());
+        }
+        // An SP1 job whose adapter stopped being verified since the gate (the inline path claims
+        // none then either).
+        if sp1 && !run::sp1_claimable() {
+            return Some("sp1.groth16.v1 is not verified claimable now".into());
         }
         // A Keccak STARK id whose route or CPU unit stopped being verified since the gate (the
         // inline path claims none then either).
@@ -3128,15 +3462,12 @@ impl WitnessRuntime {
             Ok(_) => {}
             Err(e) => return Some(format!("the ETH balance is unreadable ({e:#})")),
         }
-        let slots: Vec<String> = run::current_risc0_cards(&self.state, true)
-            .await
-            .into_iter()
-            .map(|c| c.slot)
-            .collect();
+        let slots = self.claim_slots(sp1).await;
         if !slots.is_empty() && self.quarantined(&slots).await.len() == slots.len() {
-            return Some(
-                "every risc0 card is quarantined for witness proofs (post-lock failures)".into(),
-            );
+            return Some(format!(
+                "every {} card is quarantined for witness proofs (post-lock failures)",
+                backend_of(gate.proof_system_id)
+            ));
         }
         // Last, with nothing awaited after it: the card, checked and taken at once.
         if !self.take_card(jid, gate) {
@@ -3199,8 +3530,9 @@ impl WitnessRuntime {
                 return None;
             }
         }
-        let po2s = self.host_po2s().await;
-        let Some(profile) = self.host_profile(&po2s) else {
+        let sp1 = is_sp1_proof_system(d.proofSystemId);
+        let po2s = self.job_po2s(sp1).await;
+        let Some(profile) = self.host_profile(&po2s, sp1) else {
             tracing::debug!(
                 "witness job {}: a worker build is not known; not locked now",
                 short(jid)
@@ -3597,6 +3929,7 @@ impl WitnessRuntime {
             descriptor: d,
             bundle: c.bundle,
             cycles: c.cycles(),
+            execute_peak_bytes: c.per_po2.iter().map(|p| p.3).max().unwrap_or(0),
             record: c.record,
             elf: c.elf,
             lock_block,
@@ -4015,6 +4348,17 @@ impl WitnessRuntime {
         run::HandBack(format!("its bundle: {e}")).into()
     }
 
+    /// [`proof_nonce_of`] for a held lock of this prover on this router.
+    fn job_proof_nonce(&self, l: &LockCtx) -> Option<[u32; 4]> {
+        proof_nonce_of(
+            &l.descriptor,
+            self.client.chain_id,
+            self.client.hemi_prove,
+            l.job_id,
+            self.client.address,
+        )
+    }
+
     fn segment_dir(&self, jid: B256) -> PathBuf {
         let root = self
             .retention
@@ -4043,6 +4387,20 @@ impl WitnessRuntime {
         let pool = zkminer_prover::engine::worker_pool()
             .ok_or_else(|| anyhow!("no worker pool available"))?;
         let psid = l.descriptor.proofSystemId;
+        // The backend its bundle was simulated for (the descriptor's, which recovery checked the
+        // record names): an SP1 bundle is proven by the SP1 workers.
+        let sp1 = is_sp1_proof_system(l.record.proof_system_id);
+        let backend = backend_of(l.record.proof_system_id);
+        let proof_nonce = self.job_proof_nonce(l);
+        if sp1 && l.record.proof_nonce != proof_nonce {
+            // Never proven with a nonce other than the router's: the seal would revert.
+            tracing::warn!(
+                "witness lock {}: its bundle records the proof nonce {:?}, the job's is {:?}; proving with the job's",
+                short(jid),
+                l.record.proof_nonce,
+                proof_nonce
+            );
+        }
         let segment_dir = self.segment_dir(jid);
         let (mut attempt, mut host_waits, mut gpu_waits) = (0u32, 0u32, 0u32);
         let mut excluded: Vec<String> = Vec::new();
@@ -4105,12 +4463,25 @@ impl WitnessRuntime {
                 Some(b) => Some(Instant::now() + b),
             };
             let disabled = run::operator_disabled_slots(&self.state).await;
-            let all: Vec<(String, u8)> = run::current_risc0_cards(&self.state, false)
-                .await
+            // Each card that may prove it, with the size it proves at: a risc0 card's job po2, or
+            // SP1's one pseudo-po2 on every SP1 slot.
+            let cards: Vec<(String, u8)> = if sp1 {
+                self.sp1_slots(false)
+                    .await
+                    .into_iter()
+                    .map(|slot| (slot, SP1_PO2))
+                    .collect()
+            } else {
+                run::current_risc0_cards(&self.state, false)
+                    .await
+                    .into_iter()
+                    .map(|c| (c.slot, c.po2))
+                    .collect()
+            };
+            let all: Vec<(String, u8)> = cards
                 .into_iter()
-                .filter(|c| !disabled.contains(&c.slot))
-                .filter(|c| only_slot.as_ref().is_none_or(|s| *s == c.slot))
-                .map(|c| (c.slot, c.po2))
+                .filter(|(slot, _)| !disabled.contains(slot))
+                .filter(|(slot, _)| only_slot.as_ref().is_none_or(|s| s == slot))
                 .collect();
             let slots: Vec<String> = all.iter().map(|(s, _)| s.clone()).collect();
             let quarantined = self.quarantined(&slots).await;
@@ -4173,7 +4544,7 @@ impl WitnessRuntime {
                 w_len: l.record.w_len,
                 expect_journal_sha256: first.journal_sha256.0,
                 segment_dir: segment_dir.to_string_lossy().into_owned(),
-                proof_nonce: None,
+                proof_nonce: proof_nonce.filter(|_| sp1),
             };
             run::segment_disk::reserve(
                 jid,
@@ -4203,7 +4574,7 @@ impl WitnessRuntime {
                     .iter()
                     .filter_map(|p| u8::try_from(*p).ok())
                     .collect();
-                let plan = self.prove_plan(&po2s).await;
+                let plan = self.plan_for(sp1, &po2s).await;
                 let (_, fits) = plan.for_job(cycles, execute_secs, timeout.as_secs(), |need| {
                     budget.is_none_or(|b| need <= b)
                 });
@@ -4220,10 +4591,20 @@ impl WitnessRuntime {
                     .collect();
                 (fits.into_iter().map(|c| c.device).collect(), estimates)
             };
-            let (elf, sizes2, excl, dis, program_id) = (
+            // An SP1 proof has no size to restrict its cards by: the cards the quarantine (or the
+            // divergence) leaves out are excluded instead.
+            let mut excl = excluded.clone();
+            if sp1 {
+                for (slot, _) in &all {
+                    if !sizes.contains_key(slot) && !excl.contains(slot) {
+                        excl.push(slot.clone());
+                    }
+                }
+            }
+            let execute_peak = if sp1 { l.execute_peak_bytes } else { 0 };
+            let (elf, sizes2, dis, program_id) = (
                 l.elf.clone(),
                 sizes.clone(),
-                excluded.clone(),
                 disabled.clone(),
                 l.record.image_id.0,
             );
@@ -4238,7 +4619,7 @@ impl WitnessRuntime {
                 let size_on = |slot: &str| sizes2.get(slot).map(|p| vec![*p]).unwrap_or_default();
                 let prove = || {
                     pool.prove_witness_min_vram(
-                        zkminer_prover_protocol::BACKEND_RISC0,
+                        backend,
                         &elf,
                         &wp,
                         None,
@@ -4249,13 +4630,14 @@ impl WitnessRuntime {
                         &dis,
                         &mut used,
                         abort_at,
-                        Some(&size_on as zkminer_prover::dispatcher::SlotPo2<'_>),
+                        // A risc0 card proves only at an executed po2; SP1 sizes nothing.
+                        (!sp1).then_some(&size_on as zkminer_prover::dispatcher::SlotPo2<'_>),
                         Some(program_id),
                         zkminer_prover::dispatcher::JobCards {
                             eligible: &fits,
                             order: &fits,
                         },
-                        0,
+                        execute_peak,
                     )
                 };
                 let r = zkminer_prover::dispatcher::with_slot_estimates(estimates, || {
@@ -4442,7 +4824,8 @@ impl WitnessRuntime {
         if <[u8; 32]>::from(Sha256::digest(&dv.journal)) != dv.journal_sha256 {
             bail!("the diverged journal does not hash to what the worker reported");
         }
-        check_journal_binding(&l.descriptor, &dv.journal, jid, self.client.address)
+        let sp1 = is_sp1_proof_system(l.record.proof_system_id);
+        journal_binding(&l.descriptor, &dv.journal, jid, self.client.address)
             .map_err(|m| anyhow!("the diverged journal does not satisfy the binding ({m})"))?;
         let fulfil = HashedFulfil::from_descriptor(&l.descriptor);
         let seal_spec = fulfil_seal_spec(l.descriptor.proofSystemId).map_err(|e| anyhow!(e))?;
@@ -4466,14 +4849,16 @@ impl WitnessRuntime {
                 self.da_policy.cap_bytes()
             );
         }
-        if !session_cap_admits(
-            dv.cycles,
-            parse_session_cap(
-                std::env::var("ZKMINER_RISC0_MAX_SESSION_CYCLES")
-                    .ok()
-                    .as_deref(),
-            ),
-        ) {
+        if !sp1
+            && !session_cap_admits(
+                dv.cycles,
+                parse_session_cap(
+                    std::env::var("ZKMINER_RISC0_MAX_SESSION_CYCLES")
+                        .ok()
+                        .as_deref(),
+                ),
+            )
+        {
             bail!(
                 "the diverged execution ({} cycles) is over ZKMINER_RISC0_MAX_SESSION_CYCLES",
                 dv.cycles
@@ -4482,7 +4867,7 @@ impl WitnessRuntime {
         let execute_secs = l.record.execute_ms_per_po2.unwrap_or(0).div_ceil(1000);
         // On the cards it still fits, as it will be proven (see the prove call's `JobCards`).
         let budget = run::deadline_proof_budget(self.proving_cutoff(l)).map(|b| b.as_secs());
-        let (plan, _) = self.prove_plan(&[po2]).await.for_job(
+        let (plan, _) = self.plan_for(sp1, &[po2]).await.for_job(
             dv.cycles,
             execute_secs,
             self.proving_timeout().as_secs(),
@@ -4579,7 +4964,6 @@ impl WitnessRuntime {
     /// its proof system (a proof for the old verifier can then only be released): every attempt is
     /// budgeted by [`Self::proving_cutoff`], as the proof was.
     async fn fulfil(self: &Arc<Self>, l: &mut LockCtx, proved: Proved) -> Result<()> {
-        use zkminer_chain::revert::{FulfilClass, FulfilFailure};
         let jid = l.job_id;
         let Proved {
             proof,
@@ -4594,7 +4978,6 @@ impl WitnessRuntime {
             class: PostLockFailureClass::Gpu,
             caller: !on_quarantined,
         });
-        let chain = Some(LockFailure::chain());
         if proof.journal.len() > MAX_JOURNAL_BYTES {
             l.failure = proof_defect;
             bail!(
@@ -4602,11 +4985,21 @@ impl WitnessRuntime {
                 proof.journal.len()
             );
         }
-        if let Err(why) =
-            check_journal_binding(&l.descriptor, &proof.journal, jid, self.client.address)
-        {
+        if let Err(why) = journal_binding(&l.descriptor, &proof.journal, jid, self.client.address) {
             l.failure = proof_defect;
             bail!("the proof's journal does not satisfy the binding ({why}); releasing instead of publishing it");
+        }
+        // An SP1 job's seal goes on chain as the worker made it (the verifier hash's 4 bytes are
+        // its own prefix: no selector is prepended), held first to what the router and the
+        // verifier check before they accept it: its length, its prefix and, under the proof-nonce
+        // marker, its nonce word, `getProofNonce(jobId, prover)`.
+        if is_sp1_proof_system(l.descriptor.proofSystemId) {
+            if let Err(why) = check_sp1_fulfil_seal(&proof.seal, self.job_proof_nonce(l)) {
+                l.failure = proof_defect;
+                bail!("the SP1 proof's seal would not settle the job ({why}); releasing instead of publishing it");
+            }
+            let seal = proof.seal.clone();
+            return self.send_fulfil(l, &proof, seal, proof_defect).await;
         }
         let keccak = keccak_stark_id(l.descriptor.proofSystemId);
         // Today's Groth16 seal (`risczero.groth16.v1` and the hybrid's Groth16 leg); a single-leg
@@ -4639,6 +5032,21 @@ impl WitnessRuntime {
             }
             seal = self.keccak_stark_stage(l, ps, &proof, seal).await?;
         }
+        self.send_fulfil(l, &proof, seal, proof_defect).await
+    }
+
+    /// The fulfil itself, once its `proofBytes` (`seal`) are final: see [`Self::fulfil`].
+    /// `proof_defect` is how a proof the router refuses is tallied.
+    async fn send_fulfil(
+        self: &Arc<Self>,
+        l: &mut LockCtx,
+        proof: &ProofOutput,
+        seal: Vec<u8>,
+        proof_defect: Option<LockFailure>,
+    ) -> Result<()> {
+        use zkminer_chain::revert::{FulfilClass, FulfilFailure};
+        let jid = l.job_id;
+        let chain = Some(LockFailure::chain());
         run::journal_update(&self.journal, |j| j.mark_fulfilling(jid));
         {
             let mut s = self.state.write().await;
@@ -5258,6 +5666,7 @@ impl WitnessRuntime {
             lock_deadline,
             locked_collateral: 0,
             cycles,
+            execute_peak_bytes: 0,
             failure: None,
         })
     }
@@ -5628,6 +6037,98 @@ impl PipelineHooks for Hooks {
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
+/// The SP1 execute worker `bin`'s build id (`sp1/<sdk>/<worker>`), from its handshake in the execute
+/// worker's sandbox with the SP1 flavour's limits, asked before any guest ran in it; refused unless
+/// it answers as the SP1 worker (the risc0 CPU worker answers the same handshake). Windows: the
+/// sandbox check, on a thread of its own (it blocks), which is that handshake in the AppContainer.
+async fn sp1_execute_build(bin: &Path, root: &Path) -> Result<String, String> {
+    #[cfg(windows)]
+    let build = {
+        let _ = root;
+        let bin = bin.to_path_buf();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("witness-sp1-execute-check".into())
+            .spawn(move || {
+                let _ = tx.send(zkminer_witness_host::sandbox_check::sp1_execute_check(
+                    &bin,
+                    EXECUTE_BUILD_TIMEOUT,
+                ));
+            })
+            .map_err(|e| format!("spawning the SP1 execute check: {e}"))?;
+        rx.await
+            .map_err(|_| "the SP1 execute check thread is gone".to_string())??
+    };
+    #[cfg(target_os = "linux")]
+    let build = execute_worker_build_of(
+        zkminer_prover::witness_exec::ExecFlavour::Sp1,
+        bin,
+        root,
+        EXECUTE_BUILD_TIMEOUT,
+    )
+    .await
+    .map_err(|e| format!("its build handshake: {e}"))?;
+    if !build.starts_with("sp1/sp1-sdk ") {
+        return Err(format!(
+            "{} is not the SP1 worker: its execute mode names {build} (set [witness] \
+             sp1_execute_binary to zkminer-prove-sp1)",
+            bin.display()
+        ));
+    }
+    Ok(build)
+}
+
+/// The backend whose workers execute and prove a witness job of `proof_system_id`: the SP1 workers
+/// for `sp1.groth16.v1`, the risc0 workers for every other id served (the risc0 ids).
+fn backend_of(proof_system_id: B256) -> &'static str {
+    if is_sp1_proof_system(proof_system_id) {
+        zkminer_prover_protocol::BACKEND_SP1
+    } else {
+        zkminer_prover_protocol::BACKEND_RISC0
+    }
+}
+
+/// The router's journal check for a witness job's journal: `check_journal_binding`, or for an SP1
+/// job the journal's part of it (`check_statement_binding`: under the proof-nonce marker FULL and
+/// FIELDS bind the whole journal, and the seal's nonce word is checked before the fulfil).
+fn journal_binding(
+    d: &JobDescriptor,
+    journal: &[u8],
+    jid: B256,
+    prover: Address,
+) -> Result<(), zkminer_chain::binding::BindingMismatch> {
+    if is_sp1_proof_system(d.proofSystemId) {
+        zkminer_chain::binding::check_statement_binding(d, journal, jid, prover)
+    } else {
+        check_journal_binding(d, journal, jid, prover)
+    }
+}
+
+/// Whether an SP1 proof's seal would settle its job: `check_sp1_seal` with the job's nonce
+/// (`nonce`: its limbs under the proof-nonce marker, from [`proof_nonce_of`]), checked before the
+/// fulfil is sent, so a seal the router or the verifier would refuse never costs its gas.
+fn check_sp1_fulfil_seal(
+    seal: &[u8],
+    nonce: Option<[u32; 4]>,
+) -> Result<(), zkminer_chain::binding::Sp1SealMismatch> {
+    zkminer_chain::binding::check_sp1_seal(seal, nonce.map(zkminer_chain::binding::nonce_of_limbs))
+}
+
+/// The proof nonce an SP1 job under the proof-nonce marker is proven with, as `getProofNonce(jobId,
+/// prover)` limbs on `router`; `None` for every other job.
+fn proof_nonce_of(
+    d: &JobDescriptor,
+    chain_id: u64,
+    router: Address,
+    jid: B256,
+    prover: Address,
+) -> Option<[u32; 4]> {
+    (is_sp1_proof_system(d.proofSystemId)
+        && zkminer_chain::binding::marker(d.journalFields)
+            == Some(zkminer_chain::binding::PROOF_NONCE_MARKER))
+    .then(|| zkminer_chain::binding::proof_nonce(chain_id, router, jid, prover).1)
+}
+
 /// The Keccak STARK id (single leg or hybrid) `proof_system_id` is, if it is one: its proof ends in
 /// the Keccak stage's fact on the Facts registry (`run::pq`), uploaded before the fulfil.
 fn keccak_stark_id(proof_system_id: B256) -> Option<ProofSystem> {
@@ -5637,19 +6138,27 @@ fn keccak_stark_id(proof_system_id: B256) -> Option<ProofSystem> {
 /// Whether new witness claims of `proof_system_id` may be made now, as the inline gate claims:
 /// `risczero.groth16.v1` while its adapter is verified claimable, a Keccak STARK id while its route
 /// (adapter, Facts registry, selector or Groth16 verifier) is verified and the CPU unit answers this
-/// build's parameters. Never another id.
+/// build's parameters, `sp1.groth16.v1` while its adapter and circuit v6.1.0 verifier are verified
+/// claimable. Never another id.
 fn proof_system_claimable(proof_system_id: B256) -> bool {
     match ProofSystem::from_id(proof_system_id) {
         Some(ProofSystem::Risc0Groth16) => run::risc0_claimable(),
+        Some(ProofSystem::Sp1Groth16) => run::sp1_claimable(),
         Some(p) if p.needs_keccak_stark() => run::keccak_stark_claimable(p),
         _ => false,
     }
 }
 
 /// The seal a witness fulfil of `proof_system_id` carries, for its DA estimate: today's 260-byte
-/// RISC Zero Groth16 seal (`risczero.groth16.v1` and the hybrid), or exactly the single-leg
-/// adapter's 4-byte selector (the proof itself is the fact on the Facts registry).
+/// RISC Zero Groth16 seal (`risczero.groth16.v1` and the hybrid), an SP1 Groth16 seal's 356 bytes
+/// (`sp1.groth16.v1`: no selector is prepended), or exactly the single-leg adapter's 4-byte selector
+/// (the proof itself is the fact on the Facts registry).
 fn fulfil_seal_spec(proof_system_id: B256) -> Result<SealSpec, String> {
+    if is_sp1_proof_system(proof_system_id) {
+        return Ok(SealSpec::Placeholder {
+            len: zkminer_chain::binding::SP1_GROTH16_SEAL_BYTES,
+        });
+    }
     match keccak_stark_id(proof_system_id) {
         Some(ps @ ProofSystem::Risc0KeccakStark) => run::keccak_stark_route(ps)
             .and_then(|r| r.selector)
@@ -6877,6 +7386,143 @@ mod tests {
         let mut fields = B256::ZERO;
         fields.0[3] = 8;
         assert!(!keccak_stark_bound(&d(h, fields)));
+    }
+
+    /// `sp1.groth16.v1` witness jobs: proven by the SP1 workers, claimable only while the SP1
+    /// adapter is verified, their fulfil's DA estimated on a 356-byte seal (no selector); the journal
+    /// check is the statement binding (the nonce marker's FULL over the whole journal, which the
+    /// risc0 check refuses to judge), and the nonce only an SP1 nonce-marker job carries.
+    #[test]
+    fn sp1_witness_jobs_are_bound_and_estimated_as_sp1_proofs() {
+        use zkminer_chain::auction::{sp1_groth16_v1_id, sp1_plonk_v1_id};
+        use zkminer_chain::binding::{
+            full_hash, proof_nonce, BindingMismatch, JOURNAL_PREFIX_MARKER, PROOF_NONCE_MARKER,
+            SP1_GROTH16_SEAL_BYTES,
+        };
+        let sp1 = sp1_groth16_v1_id();
+        assert_eq!(backend_of(sp1), zkminer_prover_protocol::BACKEND_SP1);
+        for id in [
+            risc_zero_groth16_v1_id(),
+            risc_zero_keccak_stark_v1_id(),
+            risc_zero_hybrid_v1_id(),
+        ] {
+            assert_eq!(backend_of(id), zkminer_prover_protocol::BACKEND_RISC0);
+        }
+        // Not verified here (no deployment check ran): not claimable.
+        assert!(!proof_system_claimable(sp1));
+        assert!(!proof_system_claimable(sp1_plonk_v1_id()));
+        match fulfil_seal_spec(sp1).unwrap() {
+            SealSpec::Placeholder { len } => assert_eq!(len, SP1_GROTH16_SEAL_BYTES),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(SP1_GROTH16_SEAL_BYTES, 356);
+
+        let marker = |m: u32| {
+            let mut w = B256::ZERO;
+            w.0[..4].copy_from_slice(&m.to_be_bytes());
+            w
+        };
+        let (jid, prover, router) = (
+            B256::repeat_byte(0x22),
+            Address::repeat_byte(0x33),
+            Address::repeat_byte(0x11),
+        );
+        let journal = 55u64.to_le_bytes();
+        let d = |ps: B256, fields: B256| JobDescriptor {
+            programId: B256::repeat_byte(1),
+            proofSystemId: ps,
+            callbackContract: Address::ZERO,
+            assignedProver: Address::ZERO,
+            tag: B256::ZERO,
+            inputData: Default::default(),
+            callbackExtraData: Default::default(),
+            extraVerifierData: Default::default(),
+            expectedJournalHash: full_hash(ps, B256::repeat_byte(1), &journal),
+            journalFields: fields,
+        };
+        let nonce_job = d(sp1, marker(PROOF_NONCE_MARKER));
+        assert_eq!(journal_binding(&nonce_job, &journal, jid, prover), Ok(()));
+        assert_eq!(
+            check_journal_binding(&nonce_job, &journal, jid, prover),
+            Err(BindingMismatch::NonceUnchecked)
+        );
+        assert!(matches!(
+            journal_binding(&nonce_job, b"other", jid, prover),
+            Err(BindingMismatch::Journal { .. })
+        ));
+        // A risc0 job keeps the risc0 check, whatever its fields.
+        let risc0 = d(risc_zero_groth16_v1_id(), marker(PROOF_NONCE_MARKER));
+        assert_eq!(
+            journal_binding(&risc0, &journal, jid, prover),
+            Err(BindingMismatch::NonceUnchecked)
+        );
+        // The nonce: an SP1 job under the nonce marker only, on this router, for this prover.
+        let limbs = proof_nonce(743111, router, jid, prover).1;
+        assert_eq!(
+            proof_nonce_of(&nonce_job, 743111, router, jid, prover),
+            Some(limbs)
+        );
+        assert_eq!(proof_nonce_of(&risc0, 743111, router, jid, prover), None);
+        assert_eq!(
+            proof_nonce_of(
+                &d(sp1, marker(JOURNAL_PREFIX_MARKER)),
+                743111,
+                router,
+                jid,
+                prover
+            ),
+            None
+        );
+        assert_eq!(
+            proof_nonce_of(&d(sp1, B256::ZERO), 743111, router, jid, prover),
+            None
+        );
+        assert_ne!(
+            proof_nonce_of(&nonce_job, 743111, Address::repeat_byte(0x12), jid, prover),
+            Some(limbs)
+        );
+    }
+
+    /// The fulfil's pre-check of an SP1 seal (`check_sp1_fulfil_seal`), on a mock seal laid out as
+    /// an SP1 circuit v6.1.0 Groth16 seal: it passes with the job's nonce word, and is refused with
+    /// another nonce, another prefix or another length (a risc0 seal), so such a proof is released
+    /// instead of costing a fulfil that reverts. A job without the nonce marker is not held to a
+    /// nonce word.
+    #[test]
+    fn an_sp1_seal_is_checked_for_its_nonce_before_the_fulfil() {
+        use zkminer_chain::binding::{proof_nonce, Sp1SealMismatch, SP1_SEAL_NONCE_RANGE};
+        let (nonce, limbs) = proof_nonce(
+            743111,
+            Address::repeat_byte(0x11),
+            B256::repeat_byte(0x22),
+            Address::repeat_byte(0x33),
+        );
+        let h = zkminer_chain::deployment::pins::SP1_V6_1_0_GROTH16_VERIFIER_HASH;
+        let mock = |word: [u8; 32]| {
+            let mut seal = vec![0x5au8; zkminer_chain::binding::SP1_GROTH16_SEAL_BYTES];
+            seal[..4].copy_from_slice(&h[..4]);
+            seal[SP1_SEAL_NONCE_RANGE].copy_from_slice(&word);
+            seal
+        };
+        let good = mock(nonce.to_be_bytes::<32>());
+        assert_eq!(check_sp1_fulfil_seal(&good, Some(limbs)), Ok(()));
+        let other = mock(alloy::primitives::U256::from(7u8).to_be_bytes::<32>());
+        assert!(matches!(
+            check_sp1_fulfil_seal(&other, Some(limbs)),
+            Err(Sp1SealMismatch::Nonce { expected, .. }) if expected == nonce
+        ));
+        // No nonce marker: the word is the SDK's default, never looked at.
+        assert_eq!(check_sp1_fulfil_seal(&other, None), Ok(()));
+        let mut prefixed = good.clone();
+        prefixed[0] ^= 0xff;
+        assert!(matches!(
+            check_sp1_fulfil_seal(&prefixed, Some(limbs)),
+            Err(Sp1SealMismatch::Prefix(_))
+        ));
+        assert_eq!(
+            check_sp1_fulfil_seal(&good[..260], None),
+            Err(Sp1SealMismatch::Length(260))
+        );
     }
 
     #[test]
