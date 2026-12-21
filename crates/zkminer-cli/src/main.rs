@@ -654,8 +654,10 @@ enum BindingCommand {
         /// The job's assigned prover (default: the descriptor's): a NONE binding without one fails.
         #[arg(long)]
         assigned: Option<alloy::primitives::Address>,
-        /// W (raw bytes or 0x hex): report the guest input's sha256 as a bundle records it
-        /// (sha256(abi.encode(jobId, prover) ‖ W) under the journal-prefix marker, else sha256(W)).
+        /// W, the file's raw bytes as the builder wrote them (never decoded, even when they read as
+        /// 0x hex: the guest gets these bytes): report the guest input's sha256 as a bundle records
+        /// it (sha256(abi.encode(jobId, prover) ‖ W) under the journal-prefix marker, else
+        /// sha256(W)).
         #[arg(long)]
         witness: Option<std::path::PathBuf>,
         /// The job (default: the descriptor's, as `zkminer simulate` names it), for the prefix and the

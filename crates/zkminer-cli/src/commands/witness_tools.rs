@@ -744,6 +744,13 @@ pub fn guest_input_sha256(
     Ok(h)
 }
 
+/// `W` from `path`: its raw bytes, as the miner hashes them and the guest reads them. Never decoded
+/// as hex ([`read_bytes_file`] is for envelopes, journals and statements): W is arbitrary builder
+/// output, so a W whose bytes happen to read as `0x…` text is still those bytes.
+pub fn read_witness_file(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).with_context(|| format!("reading {}", path.display()))
+}
+
 // ---------------------------------------------------------------------------------------------
 // The commands.
 
@@ -985,7 +992,7 @@ pub struct CheckArgs {
     pub header_bytes: Option<usize>,
     /// The job's assigned prover (a NONE binding fails without one; default the descriptor's).
     pub assigned: Option<Address>,
-    /// `W` (a file of raw bytes or 0x hex), for the guest input's hash.
+    /// `W`: the file's raw bytes (never decoded as hex), for the guest input's hash.
     pub witness: Option<PathBuf>,
     /// The job (default: the descriptor's, as `zkminer simulate` names it) and the prover, for the
     /// prefix and the proof nonce.
@@ -1059,7 +1066,7 @@ pub fn binding_check(a: CheckArgs) -> Result<()> {
     });
     let job_id = a.job_id.or(d.as_ref().map(|d| d.job_id_or_default()));
     if let Some(p) = &a.witness {
-        let w = read_bytes_file(p)?;
+        let w = read_witness_file(p)?;
         report.input_sha256 = Some(guest_input_sha256(journal_fields, job_id, a.prover, &w)?);
     }
     if report.proof_nonce {
@@ -1900,6 +1907,16 @@ max_guest_cycles = 16777216
         assert_eq!(
             guest_input_sha256(prefix, Some(job), Some(prover), w).unwrap(),
             sha(&input)
+        );
+        // W is hashed as the file's raw bytes, even when they read as 0x hex.
+        let dir = tempfile::tempdir().unwrap();
+        let hexlike = dir.path().join("w.txt");
+        std::fs::write(&hexlike, b" 0x1234\n").unwrap();
+        let raw = read_witness_file(&hexlike).unwrap();
+        assert_eq!(raw, b" 0x1234\n");
+        assert_eq!(
+            guest_input_sha256(nonce, None, None, &raw).unwrap(),
+            sha(b" 0x1234\n")
         );
         // Handoff §8's vector (chain 743111, router 0x1111…).
         let (word, limbs) = proof_nonce_of(743111, Address::repeat_byte(0x11), job, prover);
