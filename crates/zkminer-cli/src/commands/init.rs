@@ -380,14 +380,17 @@ pub fn run(config_path: Option<&Path>, force: bool, network: &str, req: KeyReque
 }
 
 /// What `init` prints after writing the config: the network it targets (on testnet the built-in
-/// deployment; on mainnet, that none is built in and `[contracts]` must be filled in).
+/// deployment; on mainnet, that none is built in and `[contracts]` must be filled in, which `run`
+/// then checks for wiring and audited code: `ChainClient::verify_deployment`).
 fn summary(network: &str) -> Vec<String> {
     if network != "testnet" {
         return vec![
             format!("Hemi mainnet (chain ID {MAINNET_CHAIN_ID}) has no HemiProve deployment yet:"),
-            "  fill in [contracts] in the config before running; `zkminer run` refuses an"
+            "  fill in [contracts] in the config before running. With no deployment built in,"
                 .to_string(),
-            "  unknown deployment unless ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT=1.".to_string(),
+            "  `zkminer run` trusts those addresses, and checks the router's wiring and that"
+                .to_string(),
+            "  every contract it calls runs the audited code.".to_string(),
         ];
     }
     vec![
@@ -611,5 +614,10 @@ mod tests {
         assert!(!text.contains("tHEMI"), "{text}");
         assert!(text.contains("43111"), "{text}");
         assert!(text.contains("[contracts]"), "{text}");
+        assert!(text.contains("audited code"), "{text}");
+        // `run` does not need an opt-in on a chain with no known deployment, and the miner never
+        // suggests turning the code pins off.
+        assert!(!text.contains("ALLOW_UNKNOWN_DEPLOYMENT"), "{text}");
+        assert!(!text.contains("SKIP_CODE_PINS"), "{text}");
     }
 }

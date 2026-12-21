@@ -397,7 +397,7 @@ pub const ABANDONED_743111: [(&str, Address); 6] = [
         "the old free-mint tHEMI",
         address!("60525eEBB1BD630Fb093d433675E28221DE1E698"),
     ),
-    // An older stack's router (examples/testnet_submitter_cast.sh before B9-CHAIN).
+    // An older stack's router (the since-deleted example cast submitter's, before B9-CHAIN).
     (
         "an older router",
         address!("9ce16C8e61BFe6f1a86965f3B22C48562E82Cf76"),
@@ -517,10 +517,12 @@ macro_rules! refuse {
 }
 
 impl ChainClient {
-    /// Verify the configured stack before the first transaction (handoff §13 test 1): the chain is a
-    /// known deployment's (or the operator explicitly allowed another), the router's own wiring names
-    /// the configured Staking/Registry/token, and every proxy, implementation and router facet zkminer
-    /// calls through is the audited code. Returns a human summary on success.
+    /// Verify the configured stack before the first transaction (handoff §13 test 1): no address is
+    /// an abandoned stack's; on a chain with a known deployment the addresses are that deployment's
+    /// (unless `ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT=1` targets another on purpose), while on a chain with
+    /// none (Hemi mainnet today) they are trusted as configured; and on every chain the router's own
+    /// wiring names the configured Staking/Registry/token, and every proxy, implementation and router
+    /// facet zkminer calls through is the audited code. Returns a human summary on success.
     pub async fn verify_deployment(&self) -> Result<Vec<String>> {
         let mut report = Vec::new();
         // 0. An abandoned stack is refused outright (no opt-out: it is dead, not unknown).
