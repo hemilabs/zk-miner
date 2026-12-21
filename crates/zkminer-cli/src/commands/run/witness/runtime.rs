@@ -415,6 +415,21 @@ fn take_card(
     true
 }
 
+/// For a claim that queued for its card ([`take_card`]): what it needs before its proof ends, as
+/// `take_card` counted it: `wait_secs`, the witness proofs booked on its card besides its own (one
+/// booked for any card may land there too), and its own proof's estimate there. `None` when `jid`
+/// did not queue (its card was free).
+fn queued_before_stage_secs(tasks: &HashMap<B256, Task>, jid: B256, wait_secs: u64) -> Option<u64> {
+    let t = tasks.get(&jid).filter(|t| t.queued)?;
+    let ahead = tasks
+        .iter()
+        .filter(|(j, o)| **j != jid && o.phase.holds_card())
+        .filter(|(_, o)| t.card.is_none() || o.card.is_none() || o.card == t.card)
+        .map(|(_, o)| o.prove_secs)
+        .fold(0u64, u64::saturating_add);
+    Some(wait_secs.saturating_add(ahead).saturating_add(t.prove_secs))
+}
+
 /// Gives back the card [`take_card`] took for `jid` when its claim is not sent (a held lock keeps
 /// its card).
 fn give_back_card(tasks: &mut HashMap<B256, Task>, jid: B256) {
@@ -2768,18 +2783,21 @@ impl WitnessRuntime {
         d: &JobDescriptor,
         journal: Option<&[u8]>,
     ) -> Result<run::pq_gate::ClaimTerms, (SkipReason, String)> {
-        self.keccak_terms_priced(ps, d, journal)
+        self.keccak_terms_priced(ps, d, journal, None)
             .await
             .map(|(terms, _)| terms)
     }
 
     /// [`Self::keccak_terms`], with the hash job they were priced for (the sessions ahead of it
     /// and whether its claim rides a staged one): what the lock re-checks as it notes its claim.
+    /// `own_job`: a held lock pricing a new claim of its own, whose entry in the lock table (still
+    /// under its old claim) is neither a session ahead of it nor a stage it rides.
     async fn keccak_terms_priced(
         &self,
         ps: ProofSystem,
         d: &JobDescriptor,
         journal: Option<&[u8]>,
+        own_job: Option<B256>,
     ) -> Result<(run::pq_gate::ClaimTerms, run::pq_gate::HashJob), (SkipReason, String)> {
         use run::pq_gate;
         let readings = pq_gate::readings(&self.client).await;
@@ -2796,8 +2814,14 @@ impl WitnessRuntime {
             hybrid: ps.carries_risc0_groth16(),
             payload_bytes: payload,
             fact_exists,
-            ahead: pq_gate::unverified_claims_besides(claim),
-            own_claim_in_flight: claim.is_some_and(pq_gate::claim_in_flight),
+            ahead: match own_job {
+                Some(j) => pq_gate::unverified_claims_besides_job(claim, j),
+                None => pq_gate::unverified_claims_besides(claim),
+            },
+            own_claim_in_flight: claim.is_some_and(|c| match own_job {
+                Some(j) => pq_gate::claim_in_flight_besides_job(c, j),
+                None => pq_gate::claim_in_flight(c),
+            }),
         };
         let now = chrono::Utc::now().timestamp();
         pq_gate::warn_rate_expiring(now);
@@ -3642,7 +3666,17 @@ impl WitnessRuntime {
     ) -> Result<(), (SkipReason, String)> {
         let claim = keccak_claim_key(ps, d.programId, journal);
         for _ in 0..2 {
-            let (terms, job) = self.keccak_terms_priced(ps, d, Some(journal)).await?;
+            let (terms, job) = self.keccak_terms_priced(ps, d, Some(journal), None).await?;
+            // What comes before the stage: a claim that queued for its card waits for it, behind
+            // the witness proofs booked there, and then proves on it, as `take_card` judged it with
+            // the gate's post-proof time; the re-priced time is checked on top of that, not of
+            // its proof alone.
+            let before_stage = queued_before_stage_secs(
+                &lock(&self.tasks),
+                jid,
+                queue_wait_secs(self.proving_timeout().as_secs()),
+            )
+            .unwrap_or(gate.prove_secs);
             let window = gate
                 .window
                 .saturating_sub(run::DEADLINE_FULFILL_MARGIN_SECS);
@@ -3657,15 +3691,15 @@ impl WitnessRuntime {
             }
             if !deadline_fits(
                 gate.window,
-                gate.prove_secs.saturating_add(terms.window_secs),
+                before_stage.saturating_add(terms.window_secs),
                 run::DEADLINE_FULFILL_MARGIN_SECS,
                 run::MIN_ATTEMPT_BUDGET_SECS,
             ) {
                 return Err((
                     SkipReason::DeadlineMargin,
                     format!(
-                        "about {} s to prove and {} s for the Keccak STARK stage and upload in a {} s window",
-                        gate.prove_secs, terms.window_secs, gate.window
+                        "about {before_stage} s to its proof's end (with any wait for its card) and {} s for the Keccak STARK stage and upload in a {} s window",
+                        terms.window_secs, gate.window
                     ),
                 ));
             }
@@ -5158,11 +5192,12 @@ impl WitnessRuntime {
         // stage's own budget decides then.
         let keccak = match keccak_stark_id(l.descriptor.proofSystemId) {
             Some(ps) => {
+                // Without this lock's own entry, which the table still holds under the old claim.
                 match self
-                    .keccak_terms(ps, &l.descriptor, Some(&dv.journal))
+                    .keccak_terms_priced(ps, &l.descriptor, Some(&dv.journal), Some(jid))
                     .await
                 {
-                    Ok(t) => Some((ps, t.window_secs)),
+                    Ok((t, _)) => Some((ps, t.window_secs)),
                     Err((SkipReason::FulfilDaTooLarge, why)) => {
                         bail!("the diverged journal's Keccak STARK fulfil is over the PQ DA cap ({why})")
                     }
@@ -7643,6 +7678,48 @@ mod tests {
             terms(need + 2400, 2400)
         ));
         assert!(tasks[&a].queued);
+        // At the lock, its re-priced stage is checked on top of the wait and its proof there
+        // (`keccak_lock_terms`), as `take_card` counted them, with the proofs booked on its card
+        // since: here none.
+        let wait = queue_wait_secs(1800);
+        assert_eq!(queued_before_stage_secs(&tasks, a, wait), Some(wait + 900));
+    }
+
+    /// What a queued claim needs before its stage: the wait, the witness proofs booked on its card
+    /// (or on any card) besides its own, and its proof; nothing for a claim whose card was free.
+    #[test]
+    fn a_queued_claim_counts_the_wait_and_the_proofs_ahead_before_its_stage() {
+        let (a, b, c, d) = (
+            B256::repeat_byte(0xa),
+            B256::repeat_byte(0xb),
+            B256::repeat_byte(0xc),
+            B256::repeat_byte(0xd),
+        );
+        let booked = |card: Option<&str>, secs, queued| Task {
+            card: card.map(str::to_string),
+            prove_secs: secs,
+            queued,
+            ..task(Phase::Claiming)
+        };
+        let mut tasks: HashMap<B256, Task> = [
+            (a, booked(Some("gpu0"), 600, true)),
+            (b, booked(Some("gpu0"), 300, false)),
+            (c, booked(Some("gpu1"), 1000, false)),
+            (d, booked(None, 50, false)),
+        ]
+        .into();
+        assert_eq!(
+            queued_before_stage_secs(&tasks, a, 1200),
+            Some(1200 + 300 + 50 + 600)
+        );
+        assert_eq!(queued_before_stage_secs(&tasks, b, 1200), None);
+        tasks.get_mut(&b).unwrap().phase = Phase::Simulating;
+        assert_eq!(
+            queued_before_stage_secs(&tasks, a, 1200),
+            Some(1200 + 50 + 600),
+            "a claim that gave its card back is not ahead"
+        );
+        assert_eq!(queued_before_stage_secs(&tasks, B256::ZERO, 1200), None);
     }
 
     /// With no card free, a claim queues behind a busy card when its window covers the wait for it

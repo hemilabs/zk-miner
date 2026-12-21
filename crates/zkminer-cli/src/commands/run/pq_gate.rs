@@ -536,8 +536,8 @@ impl Locks {
         ahead: usize,
         own_claim_in_flight: bool,
     ) -> bool {
-        let now_ahead = unverified_claims_besides_in(self, claim);
-        let now_own = claim.is_some_and(|c| claim_in_flight_in(self, c));
+        let now_ahead = unverified_claims_besides_in(self, claim, None);
+        let now_own = claim.is_some_and(|c| claim_in_flight_in(self, c, None));
         if now_ahead > ahead || (own_claim_in_flight && !now_own) {
             return false;
         }
@@ -571,14 +571,25 @@ pub(super) fn retain_locks(keep: impl Fn(&B256) -> bool) {
 /// The distinct claims of the hash locks not yet `Verified`, besides `claim` (a lock of unknown
 /// claim counts as its own): the sessions ahead of a job of `claim`.
 pub(super) fn unverified_claims_besides(claim: Option<(Address, B256)>) -> usize {
-    unverified_claims_besides_in(&locks(), claim)
+    unverified_claims_besides_in(&locks(), claim, None)
 }
 
-fn unverified_claims_besides_in(l: &Locks, claim: Option<(Address, B256)>) -> usize {
+/// [`unverified_claims_besides`] without `job`'s own entry: a lock pricing a new claim of its own
+/// (a re-versioned journal) while the table still holds it under its old one, which is not a
+/// session ahead of it.
+pub(super) fn unverified_claims_besides_job(claim: Option<(Address, B256)>, job: B256) -> usize {
+    unverified_claims_besides_in(&locks(), claim, Some(job))
+}
+
+fn unverified_claims_besides_in(
+    l: &Locks,
+    claim: Option<(Address, B256)>,
+    skip_job: Option<B256>,
+) -> usize {
     let mut known = HashSet::new();
     let mut unknown = 0;
-    for (c, verified) in l.held.values() {
-        if *verified {
+    for (j, (c, verified)) in &l.held {
+        if *verified || Some(*j) == skip_job {
             continue;
         }
         match c {
@@ -595,13 +606,18 @@ fn unverified_claims_besides_in(l: &Locks, claim: Option<(Address, B256)>) -> us
 /// Whether a lock of ours already stages `claim` (a job of it pays no session of its own once
 /// that lock's fact is written; until then it is priced as if it did).
 pub(super) fn claim_in_flight(claim: (Address, B256)) -> bool {
-    claim_in_flight_in(&locks(), claim)
+    claim_in_flight_in(&locks(), claim, None)
 }
 
-fn claim_in_flight_in(l: &Locks, claim: (Address, B256)) -> bool {
+/// [`claim_in_flight`] by a lock other than `job`.
+pub(super) fn claim_in_flight_besides_job(claim: (Address, B256), job: B256) -> bool {
+    claim_in_flight_in(&locks(), claim, Some(job))
+}
+
+fn claim_in_flight_in(l: &Locks, claim: (Address, B256), skip_job: Option<B256>) -> bool {
     l.held
-        .values()
-        .any(|(c, verified)| !verified && *c == Some(claim))
+        .iter()
+        .any(|(j, (c, verified))| Some(*j) != skip_job && !verified && *c == Some(claim))
 }
 
 /// Per (Facts registry, claim): `None` once a registry read found its fact (facts are never
@@ -1017,6 +1033,22 @@ mod tests {
         l.held.remove(&job(3));
         assert!(!l.note_if_terms_hold(job(4), claim(1), 1, true));
         assert!(l.note_if_terms_hold(job(4), claim(1), 1, false));
+    }
+
+    /// A lock re-pricing a new claim of its own (a re-versioned journal) does not count its own
+    /// entry, still under the old claim, as a session ahead, nor as staging the claim.
+    #[test]
+    fn a_lock_pricing_its_new_claim_skips_its_own_entry() {
+        let claim = |n: u8| Some((Address::repeat_byte(1), B256::repeat_byte(n)));
+        let job = B256::repeat_byte;
+        let mut l = Locks::default();
+        l.held.insert(job(1), (claim(1), false));
+        l.held.insert(job(2), (claim(2), false));
+        assert_eq!(unverified_claims_besides_in(&l, claim(3), None), 2);
+        assert_eq!(unverified_claims_besides_in(&l, claim(3), Some(job(1))), 1);
+        assert!(claim_in_flight_in(&l, claim(1).unwrap(), None));
+        assert!(!claim_in_flight_in(&l, claim(1).unwrap(), Some(job(1))));
+        assert!(claim_in_flight_in(&l, claim(2).unwrap(), Some(job(1))));
     }
 
     #[test]
