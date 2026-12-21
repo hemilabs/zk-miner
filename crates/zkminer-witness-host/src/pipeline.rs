@@ -2862,9 +2862,8 @@ mod tests {
             sp1_execute_timeout(1200 * rate, base),
             (Duration::from_secs(1200), true)
         );
-        assert_eq!(
+        assert!(
             sp1_execute_timeout(MAX_HOST_GUEST_CYCLES, base).1,
-            true,
             "the hard ceiling is covered"
         );
         assert_eq!(
