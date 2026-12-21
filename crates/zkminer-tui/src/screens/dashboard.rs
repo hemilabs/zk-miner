@@ -138,20 +138,6 @@ fn render_hardware(f: &mut Frame, area: Rect, state: &MinerState) {
     let mut lines: Vec<Line> = Vec::new();
 
     let cpu_usage_color = theme::usage_color(cpu.usage_percent as u32);
-    let zkops_spans: Vec<Span> = if let Some(ref bench) = state.benchmark_results {
-        vec![
-            Span::styled(" | ", theme::separator()),
-            Span::styled(
-                zkminer_prover::benchmark::format_mzkops(bench.zkops),
-                theme::metric(),
-            ),
-        ]
-    } else {
-        vec![
-            Span::styled(" | ", theme::separator()),
-            Span::styled("-- MzkOP/s", theme::dim()),
-        ]
-    };
 
     let mem_pct = if mem.total_bytes > 0 {
         (mem.used_bytes as f64 / mem.total_bytes as f64 * 100.0) as u32
@@ -214,7 +200,7 @@ fn render_hardware(f: &mut Frame, area: Rect, state: &MinerState) {
             Style::default().fg(theme::usage_color(mem_pct)),
         ),
     ]);
-    cpu_spans.extend(zkops_spans);
+    // No MzkOP/s here: the CPU proves nothing, and the score is the cards' (GPU table).
     lines.push(Line::from(cpu_spans));
 
     let block = Block::default()
@@ -336,34 +322,36 @@ fn render_gpu(f: &mut Frame, area: Rect, state: &MinerState) {
         return;
     }
 
-    let header = Row::new(vec![
-        Cell::from("Name").style(theme::table_header()),
-        Cell::from("MzkOP/s").style(theme::table_header()),
-        Cell::from("Core").style(theme::table_header()),
-        Cell::from("GClk").style(theme::table_header()),
-        Cell::from("MClk").style(theme::table_header()),
-        Cell::from("VRAM").style(theme::table_header()),
-        Cell::from("Temp").style(theme::table_header()),
-        Cell::from("Power").style(theme::table_header()),
-        Cell::from("zkVM").style(theme::table_header()),
-        Cell::from("Job").style(theme::table_header()),
-        Cell::from("Progress").style(theme::table_header()),
-    ]);
+    // Below `WIDE_COLUMNS` the clock columns go, for the job and its progress.
+    let wide = area.width >= WIDE_COLUMNS;
+    let mut header = vec!["Name", "MzkOP/s", "Core"];
+    if wide {
+        header.extend(["GClk", "MClk"]);
+    }
+    header.extend(["VRAM", "Temp", "Power", "zkVM", "Job", "Progress"]);
+    let header = Row::new(
+        header
+            .into_iter()
+            .map(|h| Cell::from(h).style(theme::table_header())),
+    );
 
     let rows: Vec<Row> = hw
         .gpus
         .iter()
         .enumerate()
-        .map(|(i, gpu)| gpu_row(gpu, state).style(theme::striped(i)))
+        .map(|(i, gpu)| gpu_row(gpu, state, wide).style(theme::striped(i)))
         .collect();
 
-    let widths = [
-        // As wide as the longest name here, not a share of the spare width: Progress gets that.
+    // As wide as the longest name here, not a share of the spare width: Progress gets that.
+    let mut widths = vec![
         Constraint::Length(name_column_width(&hw.gpus)),
         Constraint::Length(9),
         Constraint::Length(5),
-        Constraint::Length(8),
-        Constraint::Length(8),
+    ];
+    if wide {
+        widths.extend([Constraint::Length(8), Constraint::Length(8)]);
+    }
+    widths.extend([
         Constraint::Length(12),
         Constraint::Length(10),
         Constraint::Length(10),
@@ -371,7 +359,7 @@ fn render_gpu(f: &mut Frame, area: Rect, state: &MinerState) {
         Constraint::Length(crate::state::proof_system_column_width()),
         Constraint::Length(12),
         Constraint::Min(18),
-    ];
+    ]);
 
     let table = Table::new(rows, widths).header(header).block(block);
 
@@ -438,6 +426,15 @@ fn throttle_marker(reasons: &[String]) -> String {
     }
 }
 
+/// The width from which the GPU table shows its clock columns.
+const WIDE_COLUMNS: u16 = 120;
+
+/// The card's live figures (load, VRAM in use, power) are not read: Windows has no reader for an
+/// AMD or Intel card's (`windows_gpus`), so they show "—", not a 0 that reads as an idle card.
+fn live_unread(gpu: &GpuInfo) -> bool {
+    cfg!(windows) && matches!(gpu.vendor, GpuVendor::Amd | GpuVendor::Intel)
+}
+
 /// A clock for the GPU table: "—" for 0, which the readers use for "not reported".
 fn fmt_mhz(mhz: u32) -> String {
     if mhz == 0 {
@@ -478,7 +475,7 @@ fn spill_text(spill: zkminer_prover::dispatcher::GpuSpill) -> String {
     }
 }
 
-fn gpu_row<'a>(gpu: &'a GpuInfo, state: &'a MinerState) -> Row<'a> {
+fn gpu_row<'a>(gpu: &'a GpuInfo, state: &'a MinerState, wide: bool) -> Row<'a> {
     let gpu_color = theme::usage_color(gpu.gpu_usage_percent);
 
     let pwr_pct = if gpu.power_cap_watts > 0.0 {
@@ -566,7 +563,8 @@ fn gpu_row<'a>(gpu: &'a GpuInfo, state: &'a MinerState) -> Row<'a> {
         ("—".to_string(), "Idle".to_string(), theme::dim())
     };
 
-    Row::new(vec![
+    let unread = live_unread(gpu);
+    let mut cells = vec![
         Cell::from(Line::from(vec![
             Span::styled(
                 vendor_tag(&gpu.vendor),
@@ -582,26 +580,43 @@ fn gpu_row<'a>(gpu: &'a GpuInfo, state: &'a MinerState) -> Row<'a> {
             Span::styled(throttle_marker(&gpu.throttle_reasons), theme::warning()),
         ])),
         Cell::from(zkops_str).style(theme::metric()),
-        Cell::from(format!("{:3}%", gpu.gpu_usage_percent)).style(Style::default().fg(gpu_color)),
+        if unread {
+            Cell::from("  —").style(theme::dim())
+        } else {
+            Cell::from(format!("{:3}%", gpu.gpu_usage_percent))
+                .style(Style::default().fg(gpu_color))
+        },
+    ];
+    if wide {
         // 0 is "not reported": xe exposes no memory clock, and an Intel core clock is not read
         // while the card sleeps (reading it wakes the card).
-        Cell::from(fmt_mhz(gpu.gpu_clock_mhz)),
-        Cell::from(fmt_mhz(gpu.mem_clock_mhz)),
-        Cell::from(format!(
-            "{}/{}",
-            fmt_bytes(gpu.vram_used_bytes),
-            fmt_bytes(gpu.vram_total_bytes)
-        )),
-        Cell::from(temp_cell(gpu)),
+        cells.push(Cell::from(fmt_mhz(gpu.gpu_clock_mhz)));
+        cells.push(Cell::from(fmt_mhz(gpu.mem_clock_mhz)));
+    }
+    let total = if gpu.vram_total_bytes > 0 {
+        fmt_bytes(gpu.vram_total_bytes)
+    } else {
+        "—".to_string()
+    };
+    cells.push(Cell::from(if unread {
+        format!("—/{total}")
+    } else {
+        format!("{}/{}", fmt_bytes(gpu.vram_used_bytes), total)
+    }));
+    cells.push(Cell::from(temp_cell(gpu)));
+    cells.push(if unread {
+        Cell::from("—").style(theme::dim())
+    } else {
         Cell::from(format!(
             "{:.0}/{:.0}W",
             gpu.power_watts, gpu.power_cap_watts
         ))
-        .style(Style::default().fg(pwr_color)),
-        Cell::from(zkvm_str),
-        Cell::from(job_str).style(theme::identifier()),
-        Cell::from(progress_str).style(progress_style),
-    ])
+        .style(Style::default().fg(pwr_color))
+    });
+    cells.push(Cell::from(zkvm_str));
+    cells.push(Cell::from(job_str).style(theme::identifier()));
+    cells.push(Cell::from(progress_str).style(progress_style));
+    Row::new(cells)
 }
 
 // ---------------------------------------------------------------------------
@@ -609,51 +624,32 @@ fn gpu_row<'a>(gpu: &'a GpuInfo, state: &'a MinerState) -> Row<'a> {
 // ---------------------------------------------------------------------------
 
 fn render_wallet_staking(f: &mut Frame, area: Rect, state: &MinerState) {
-    let addr_display = if state.address.len() > 10 {
+    // In full where the panel has room for it (inside its borders), so it can be copied.
+    let full_fits = state.address.len() + 2 <= area.width as usize;
+    let addr_display = if state.address.is_empty() {
+        "N/A".to_string()
+    } else if full_fits || state.address.len() <= 10 {
+        state.address.clone()
+    } else {
         format!(
             "{}...{}",
             &state.address[..6],
             &state.address[state.address.len() - 4..]
         )
-    } else if state.address.is_empty() {
-        "N/A".to_string()
-    } else {
-        state.address.clone()
     };
 
-    let (status_tag, status_bg) = if state.claims_latched.is_some() {
-        (" SLASHED ", theme::red())
-    } else if state.paused {
-        (" PAUSED ", theme::yellow())
-    } else {
-        match state.chain_link() {
-            crate::state::ChainLink::Up => ("  UP  ", theme::green()),
-            crate::state::ChainLink::Stale(_) => (" STALE ", theme::yellow()),
-            crate::state::ChainLink::Down => (" DOWN ", theme::red()),
-        }
-    };
-
+    // The mining state, the RPC and the block are in the status bar, once.
     let mut lines: Vec<Line> = vec![
-        // Line 1: address + status badge + block
+        // Line 1: the address (in full on the Wallet tab, 4)
         Line::from(vec![
-            Span::styled(&addr_display, theme::identifier()),
-            Span::raw(" "),
+            Span::styled(addr_display, theme::identifier()),
             Span::styled(
-                status_tag,
-                Style::default()
-                    .fg(theme::base())
-                    .bg(status_bg)
-                    .add_modifier(ratatui::style::Modifier::BOLD),
-            ),
-            Span::styled("  Block ", theme::dim()),
-            Span::styled(
-                format!("{}", state.block_number),
-                Style::default().fg(theme::text()),
-            ),
-            Span::styled("  RPC ", theme::dim()),
-            Span::styled(
-                format!("{} ({}/min)", state.rpc_total, state.rpc_last_minute),
-                Style::default().fg(theme::text()),
+                if full_fits {
+                    ""
+                } else {
+                    "  4:wallet for the full address"
+                },
+                theme::dim(),
             ),
         ]),
         // Line 2: balances
@@ -692,7 +688,7 @@ fn render_wallet_staking(f: &mut Frame, area: Rect, state: &MinerState) {
                 format_token_amount(stake.locked_collateral),
                 Style::default().fg(theme::text()),
             ),
-            Span::styled("  Liquid ", theme::dim()),
+            Span::styled("  Free collateral ", theme::dim()),
             Span::styled(
                 format_token_amount(stake.available_collateral),
                 theme::positive(),
@@ -706,7 +702,7 @@ fn render_wallet_staking(f: &mut Frame, area: Rect, state: &MinerState) {
             ));
         }
 
-        // Line 3: staked / locked / liquid
+        // Line 3: staked / locked / free collateral
         lines.push(Line::from(staking_spans));
 
         // Line 4: the verdict — "can I actually feed all my GPUs?"
@@ -825,7 +821,7 @@ fn render_wallet_staking(f: &mut Frame, area: Rect, state: &MinerState) {
         ]));
     } else {
         lines.push(Line::from(Span::styled(
-            "Loading staking info...",
+            no_data_text(state, "staking info"),
             theme::placeholder(),
         )));
     }
@@ -906,7 +902,7 @@ fn render_performance(f: &mut Frame, area: Rect, state: &MinerState) {
         ]));
     } else {
         lines.push(Line::from(Span::styled(
-            "Loading stats...",
+            no_data_text(state, "stats"),
             theme::placeholder(),
         )));
     }
@@ -1069,7 +1065,7 @@ fn render_activity(f: &mut Frame, area: Rect, state: &MinerState) {
                 LogLevel::Success => theme::green(),
             };
 
-            let time = entry.timestamp.format("%H:%M:%S").to_string();
+            let time = crate::clock::local_hms(entry.timestamp);
             ListItem::new(Line::from(vec![
                 Span::styled(format!("[{}] ", time), theme::dim()),
                 Span::styled(&entry.message, Style::default().fg(color)),
@@ -1090,6 +1086,31 @@ fn render_activity(f: &mut Frame, area: Rect, state: &MinerState) {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// What a panel shows before it has data: "Loading …" while the first chain read can still be on
+/// its way, then that the RPC is unreachable and since when, instead of loading for ever.
+pub fn no_data_text(state: &MinerState, what: &str) -> String {
+    no_data_text_at(state, what, state.chain_link(), state.started_at.elapsed())
+}
+
+pub(crate) fn no_data_text_at(
+    state: &MinerState,
+    what: &str,
+    link: crate::state::ChainLink,
+    since_start: std::time::Duration,
+) -> String {
+    use crate::state::ChainLink;
+    match (link, state.last_refresh) {
+        (ChainLink::Down, Some(last)) => format!(
+            "No data — RPC unreachable (last ok {})",
+            crate::clock::local_hms(last)
+        ),
+        (ChainLink::Down, None) if since_start.as_secs() >= crate::state::CHAIN_UP_SECS => {
+            "No data — RPC unreachable (no read has succeeded yet)".to_string()
+        }
+        _ => format!("Loading {what}..."),
+    }
+}
 
 /// Format a token amount from raw wei (u128) to human-readable string.
 pub fn format_token_amount(amount: u128) -> String {
@@ -1800,6 +1821,7 @@ mod claims_line_tests {
                 declined: vec![("below the profit threshold".into(), 5)],
                 claimed: 0,
                 not_evaluated: 0,
+                held_code: None,
             },
             ..MinerState::default()
         };
@@ -1818,6 +1840,59 @@ mod claims_line_tests {
             out.contains("WAITING") && out.contains("waiting for jobs"),
             "{out}"
         );
+    }
+
+    /// Before the first read a panel is loading; once the RPC is lost it says so, and since when.
+    #[test]
+    fn a_lost_rpc_is_not_shown_as_loading() {
+        use crate::state::ChainLink;
+        use std::time::Duration;
+        let mut state = MinerState::default();
+        let at = |s: u64| Duration::from_secs(s);
+        assert_eq!(
+            no_data_text_at(&state, "stats", ChainLink::Down, at(5)),
+            "Loading stats..."
+        );
+        assert_eq!(
+            no_data_text_at(&state, "stats", ChainLink::Down, at(60)),
+            "No data — RPC unreachable (no read has succeeded yet)"
+        );
+        let last = chrono::Utc::now() - chrono::Duration::seconds(300);
+        state.last_refresh = Some(last);
+        assert_eq!(
+            no_data_text_at(&state, "stats", ChainLink::Down, at(600)),
+            format!(
+                "No data — RPC unreachable (last ok {})",
+                crate::clock::local_hms(last)
+            )
+        );
+        assert_eq!(
+            no_data_text_at(&state, "stats", ChainLink::Up, at(600)),
+            "Loading stats..."
+        );
+    }
+
+    /// The Wallet & Staking panel has no badge of its own (the status bar has the one), and says
+    /// "Free collateral".
+    #[test]
+    fn the_staking_panel_has_no_second_badge() {
+        let state = MinerState {
+            stake_info: Some(zkminer_chain::staking::StakeInfo {
+                total_staked: 0,
+                locked_collateral: 0,
+                available_collateral: 0,
+                unstake_amount: 0,
+                unstake_request_time: 0,
+                deposit_block: 0,
+                read_block: None,
+            }),
+            last_refresh: Some(chrono::Utc::now()),
+            ..MinerState::default()
+        };
+        let out = rendered(&state, 140, 40);
+        assert!(out.contains("Free collateral"), "{out}");
+        assert!(!out.contains("Liquid") && !out.contains("  UP  "), "{out}");
+        assert!(!out.contains("RPC "), "the RPC is in the status bar: {out}");
     }
 
     /// With the readiness banner up too, both lines show and the panels below keep their places

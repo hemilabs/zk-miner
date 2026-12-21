@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use crossterm::{
-    event::{DisableMouseCapture, EnableMouseCapture, KeyCode, KeyModifiers},
+    event::{KeyCode, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -21,7 +21,7 @@ use crate::event::{spawn_event_reader, AppEvent};
 use crate::gpu_tuning::GpuTuningState;
 use crate::screens;
 use crate::screens::settings::SettingsAction;
-use crate::state::{LogLevel, MinerState, Screen, SharedState, MIN_STAKE_WEI};
+use crate::state::{BenchmarkRequest, LogLevel, MinerState, Screen, SharedState, MIN_STAKE_WEI};
 use crate::theme;
 use zkminer_chain::client::ChainClient;
 
@@ -29,10 +29,8 @@ use zkminer_chain::client::ChainClient;
 enum PostKeyAction {
     None,
     Quit,
-    /// Re-benchmark a single device by device_id.
-    RebenchmarkDevice(String),
-    /// Run full benchmark suite.
-    RebenchmarkAll,
+    /// Measure every GPU once (the streaming GPU benchmark): `[b]`, or after a tuning change.
+    RunBenchmark,
     /// Apply all pending GPU tuning changes for a device.
     ApplyGpuTuningAll {
         device_id: String,
@@ -77,8 +75,9 @@ pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> R
         stdout,
         crossterm::style::ResetColor,
         crossterm::style::SetAttribute(crossterm::style::Attribute::Reset),
+        // No mouse capture: the dashboard has no mouse actions, and capturing the mouse kept the
+        // terminal from selecting and copying text (a job id, an address).
         EnterAlternateScreen,
-        EnableMouseCapture,
     )?;
     enable_raw_mode()?;
     // Restore on EVERY exit path, not just the `q` break below. `run()` in zkminer-cli
@@ -98,17 +97,14 @@ pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> R
             // would move the cursor over what was printed since.
             if !*TERMINAL.lock().unwrap_or_else(|p| p.into_inner()) {
                 let _ = disable_raw_mode();
-                let _ = execute!(
-                    io::stdout(),
-                    LeaveAlternateScreen,
-                    DisableMouseCapture,
-                    crossterm::cursor::Show
-                );
+                let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
             }
         }
     }
     let _restore = TermRestore;
     RUNNING.store(true, std::sync::atomic::Ordering::SeqCst);
+    // The theme chosen last time (`~/.zkminer/tui.toml`).
+    theme::load_saved_theme();
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -161,7 +157,7 @@ pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> R
                             pool.setup_status(key).map(|step| step.describe())
                         });
                     }
-                    PostKeyAction::None
+                    benchmark_when_free(&mut s)
                 }
                 AppEvent::Resize(_, _) => PostKeyAction::None,
             };
@@ -184,16 +180,10 @@ pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> R
             // Process actions that need the lock released
             match action {
                 PostKeyAction::Quit => break,
-                PostKeyAction::RebenchmarkDevice(device_id) => {
+                PostKeyAction::RunBenchmark => {
                     let st = state.clone();
                     tokio::spawn(async move {
-                        run_device_benchmark(st, &device_id).await;
-                    });
-                }
-                PostKeyAction::RebenchmarkAll => {
-                    let st = state.clone();
-                    tokio::spawn(async move {
-                        run_full_benchmark(st).await;
+                        run_streaming_gpu_benchmark(st).await;
                     });
                 }
                 PostKeyAction::ApplyGpuTuningAll { device_id, tuning } => {
@@ -225,11 +215,7 @@ pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> R
         return Ok(());
     }
     disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
 
     Ok(())
@@ -261,19 +247,80 @@ pub fn restore_terminal() {
     *taken = true;
     ENDED.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = disable_raw_mode();
-    let _ = execute!(
-        io::stdout(),
-        LeaveAlternateScreen,
-        DisableMouseCapture,
-        crossterm::cursor::Show
-    );
+    let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
 }
 
 fn handle_key(state: &mut MinerState, key: crossterm::event::KeyEvent) -> PostKeyAction {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    // The `?` overlay is on top of everything: any key closes it.
+    if state.help_open {
+        state.help_open = false;
+        return PostKeyAction::None;
+    }
+    let stopping = state.shutdown.is_some() || state.stop_prompt.is_some();
+    // Typing the Logs tab's filter (`/`): keys are text until Enter (keep it) or Esc (clear it).
+    // Not while the miner stops: its keys come first then.
+    if state.log_filter_editing && !stopping && !ctrl {
+        match key.code {
+            KeyCode::Char(c) => state.log_filter.get_or_insert_with(String::new).push(c),
+            KeyCode::Backspace => {
+                if let Some(f) = state.log_filter.as_mut() {
+                    f.pop();
+                }
+            }
+            KeyCode::Enter => state.log_filter_editing = false,
+            KeyCode::Esc => {
+                state.log_filter_editing = false;
+                state.log_filter = None;
+            }
+            _ => {}
+        }
+        if state.log_filter.as_deref() == Some("") {
+            state.log_filter = None;
+        }
+        state.log_scroll = 0;
+        return PostKeyAction::None;
+    }
+    state.log_filter_editing = false;
+    // A benchmark's question (proofs are in flight), then its wait: Enter and Esc answer it.
+    if !stopping {
+        match (state.benchmark_request, key.code) {
+            (Some(BenchmarkRequest::Asking), KeyCode::Enter) => {
+                state.benchmark_request = Some(BenchmarkRequest::Waiting);
+                state.benchmark_wait_pass = state.claim_passes;
+                state.add_log(
+                    LogLevel::Info,
+                    format!(
+                        "Benchmark: holding new claims; it starts when the {} proof(s) in flight \
+                         finish ([Esc] cancels)",
+                        state.proofs_in_flight()
+                    ),
+                );
+                return PostKeyAction::None;
+            }
+            (Some(_), KeyCode::Esc) => {
+                cancel_benchmark_request(state);
+                return PostKeyAction::None;
+            }
+            _ => {}
+        }
+    }
     // Under `zkminer run`, quitting asks how to stop and the stop runs with the dashboard open
     // (screens::stop); the keys below then never see a quit.
     if state.stop_handled_by_miner && screens::stop::handle_key(state, key) {
         return PostKeyAction::None;
+    }
+    match key.code {
+        KeyCode::Char('?') => {
+            state.help_open = true;
+            return PostKeyAction::None;
+        }
+        // Acknowledge the PAGE banner (and `zkminer status`'s pages with it).
+        KeyCode::Char('A') if !state.active_pages.is_empty() => {
+            state.acknowledge_pages();
+            return PostKeyAction::None;
+        }
+        _ => {}
     }
     let quitting = matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q'))
         || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL));
@@ -341,10 +388,25 @@ fn handle_key(state: &mut MinerState, key: crossterm::event::KeyEvent) -> PostKe
             state.add_log(level, msg);
         }
 
-        // Theme cycle
+        // Theme cycle, kept for the next start in ~/.zkminer/tui.toml.
         KeyCode::Char('T') => {
             let t = theme::cycle_theme();
-            state.add_log(LogLevel::Info, format!("Theme: {}", t.name()));
+            match theme::save_theme(t) {
+                Ok(()) => state.add_log_logged(LogLevel::Info, format!("Theme: {}", t.name())),
+                Err(e) => state.add_log(
+                    LogLevel::Warn,
+                    format!(
+                        "Theme: {} (not kept for the next start: writing {}: {e})",
+                        t.name(),
+                        theme::tui_settings_path().display()
+                    ),
+                ),
+            }
+        }
+
+        // Logs: type a filter.
+        KeyCode::Char('/') if state.current_screen == Screen::Logs => {
+            state.log_filter_editing = true;
         }
 
         // Screen navigation
@@ -430,33 +492,15 @@ fn handle_key(state: &mut MinerState, key: crossterm::event::KeyEvent) -> PostKe
             }
         }
 
-        // Benchmark: re-benchmark selected device
-        KeyCode::Char('r') => {
+        // Benchmark: measure every GPU once. (The workers cannot measure one card alone, so there
+        // is no per-card key.)
+        KeyCode::Char('b')
             if state.current_screen == Screen::Benchmark
                 && !state.benchmark_running
                 && state.benchmark_device_in_progress.is_none()
-            {
-                if let Some(device_id) = screens::benchmark::selected_device_id(state) {
-                    state.benchmark_device_in_progress = Some(device_id.clone());
-                    state.add_log(
-                        LogLevel::Info,
-                        format!("Re-benchmarking device: {device_id}..."),
-                    );
-                    return PostKeyAction::RebenchmarkDevice(device_id);
-                }
-            }
-        }
-
-        // Benchmark: run full suite
-        KeyCode::Char('b') => {
-            if state.current_screen == Screen::Benchmark
-                && !state.benchmark_running
-                && state.benchmark_device_in_progress.is_none()
-            {
-                state.benchmark_running = true;
-                state.add_log(LogLevel::Info, "Running full benchmark suite...");
-                return PostKeyAction::RebenchmarkAll;
-            }
+                && state.benchmark_request.is_none() =>
+        {
+            return request_benchmark(state);
         }
 
         _ => {}
@@ -465,14 +509,53 @@ fn handle_key(state: &mut MinerState, key: crossterm::event::KeyEvent) -> PostKe
     PostKeyAction::None
 }
 
-/// Re-benchmark the selected device. The worker pool can't isolate a single GPU, so all GPUs are
-/// re-measured by the real streaming benchmark (actual proving) -- identity and throughput come from
-/// real measurement, matching how the miner records them, so the selected GPU's name/order stays
-/// stable (the old path used a CPU-extrapolation model that was instant and used a different
-/// id/name scheme, which flipped names and never actually proved). There is no CPU entry to pick:
-/// the benchmark has no CPU rows.
-async fn run_device_benchmark(state: SharedState, _device_id: &str) {
-    run_streaming_gpu_benchmark(state).await;
+/// A benchmark asked for (`[b]`, or a GPU tuning's re-measure): at once when no proof is in flight
+/// (and in mock mode, whose proofs are simulated), else ask first. The benchmark needs the cards: a
+/// proof beside it slows both and measures the card wrong.
+fn request_benchmark(state: &mut MinerState) -> PostKeyAction {
+    if state.mock || state.proofs_in_flight() == 0 {
+        return start_benchmark(state);
+    }
+    state.benchmark_request = Some(BenchmarkRequest::Asking);
+    PostKeyAction::None
+}
+
+/// Starts the benchmark: from here the brain holds new claims (`MinerState::benchmark_hold`).
+fn start_benchmark(state: &mut MinerState) -> PostKeyAction {
+    state.benchmark_request = None;
+    state.benchmark_running = true;
+    PostKeyAction::RunBenchmark
+}
+
+/// `[Esc]` on a benchmark's question or wait: claims resume, nothing is measured.
+fn cancel_benchmark_request(state: &mut MinerState) {
+    state.benchmark_request = None;
+    state.benchmark_device_in_progress = None;
+    state.gpu_tuning_bench_before = None;
+    state.add_log(
+        LogLevel::Info,
+        "Benchmark cancelled: claims resume, nothing was measured",
+    );
+}
+
+/// Each tick: a benchmark waiting for the cards starts once nothing is in flight and the brain's
+/// latest pass began after the wait did (two passes on: the first may have begun before it) and
+/// claimed nothing. A pass that began earlier could still be claiming.
+fn benchmark_when_free(state: &mut MinerState) -> PostKeyAction {
+    let held_since = state.claim_passes >= state.benchmark_wait_pass.saturating_add(2)
+        && state.claim_outlook.claimed == 0;
+    if state.benchmark_request == Some(BenchmarkRequest::Waiting)
+        && state.shutdown.is_none()
+        && held_since
+        && state.proofs_in_flight() == 0
+    {
+        state.add_log(
+            LogLevel::Info,
+            "Benchmark: the proofs in flight have finished; measuring every GPU",
+        );
+        return start_benchmark(state);
+    }
+    PostKeyAction::None
 }
 
 /// Run the REAL GPU streaming benchmark (actual proving on each GPU worker) and
@@ -589,10 +672,12 @@ async fn run_streaming_gpu_benchmark(state: SharedState) {
         existing.zkops = benchmark::machine_zkops(&existing.device_benchmarks);
         existing.gpu_power_watts = suite.gpu_power_watts;
         existing.timestamp = suite.timestamp;
-        benchmark::save_benchmark(existing);
     } else {
-        benchmark::save_benchmark(&suite);
         s.benchmark_results = Some(suite);
+    }
+    if let Some(merged) = s.benchmark_results.take() {
+        save_unless_mock(&mut s, &merged, benchmark::save_benchmark);
+        s.benchmark_results = Some(merged);
     }
 
     // Report a GPU-tuning before/after delta if one was requested for a device.
@@ -633,6 +718,25 @@ async fn run_streaming_gpu_benchmark(state: SharedState) {
     s.benchmark_running = false;
     s.benchmark_tracker = None;
     s.benchmark_device_in_progress = None;
+}
+
+/// Saves `suite` as the miner's benchmark cache (`save`, `benchmark::save_benchmark`), except in
+/// mock mode: a mock run shares `~/.zkminer` with the real miner, whose job pricing reads that
+/// file. Returns whether it saved.
+fn save_unless_mock(
+    s: &mut MinerState,
+    suite: &zkminer_prover::benchmark::BenchmarkSuite,
+    save: fn(&zkminer_prover::benchmark::BenchmarkSuite),
+) -> bool {
+    if s.mock {
+        s.add_log(
+            LogLevel::Info,
+            "Mock mode: these results are for this session only; benchmarks.json is not changed",
+        );
+        return false;
+    }
+    save(suite);
+    true
 }
 
 /// Logs why a benchmark run is not used: the failed workers with their errors and what to try, or
@@ -707,45 +811,6 @@ pub async fn start_benchmark_if_incomplete(state: &SharedState, show: bool) {
     });
 }
 
-/// Run a full benchmark suite asynchronously: CPU (measured) then GPUs (measured
-/// via the real streaming worker benchmark).
-async fn run_full_benchmark(state: SharedState) {
-    use zkminer_prover::benchmark;
-
-    let suite = tokio::task::spawn_blocking(benchmark::run_benchmark)
-        .await
-        .unwrap_or_default();
-
-    {
-        let mut s = state.write().await;
-        // W10-BENCH: a failed run, or a simulated one (no worker at all), is reported and dropped:
-        // never saved, never shown as the results, never priced from.
-        if suite.failed() || suite.is_simulated() {
-            report_unusable_benchmark(&mut s, &suite);
-            s.benchmark_running = false;
-            s.benchmark_tracker = None;
-            s.benchmark_device_in_progress = None;
-            return;
-        }
-        for line in benchmark::describe_not_benchmarked(&suite.not_benchmarked) {
-            tracing::warn!("{line}");
-            s.add_log_logged(LogLevel::Warn, line);
-        }
-        benchmark::save_benchmark(&suite);
-        s.add_log(
-            LogLevel::Success,
-            format!(
-                "CPU benchmark complete ({})",
-                benchmark::format_mzkops(suite.zkops)
-            ),
-        );
-        s.benchmark_results = Some(suite);
-    }
-
-    // Measure the GPUs for real and merge them in (keeps benchmark_running set).
-    run_streaming_gpu_benchmark(state).await;
-}
-
 /// Convert a SettingsAction into a PostKeyAction.
 fn settings_action_to_post_key(action: SettingsAction, state: &mut MinerState) -> PostKeyAction {
     match action {
@@ -780,7 +845,7 @@ fn settings_action_to_post_key(action: SettingsAction, state: &mut MinerState) -
                 LogLevel::Info,
                 format!("Re-benchmarking {device_id} after tuning changes..."),
             );
-            PostKeyAction::RebenchmarkDevice(device_id)
+            request_benchmark(state)
         }
     }
 }
@@ -922,12 +987,17 @@ fn draw(f: &mut Frame, state: &MinerState) {
     // Paint the entire terminal background with the theme's base color.
     f.render_widget(Block::default().style(theme::canvas()), f.area());
 
+    // A line each for an unacknowledged PAGE and a benchmark waiting for the cards, on every tab.
+    let page_h = u16::from(!state.active_pages.is_empty());
+    let wait_h = u16::from(state.benchmark_request == Some(BenchmarkRequest::Waiting));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // Tab bar (compact)
-            Constraint::Min(0),    // Content
-            Constraint::Length(1), // Status bar
+            Constraint::Length(1),      // Tab bar (compact)
+            Constraint::Length(page_h), // PAGE banner
+            Constraint::Length(wait_h), // Benchmark waiting
+            Constraint::Min(0),         // Content
+            Constraint::Length(1),      // Status bar
         ])
         .split(f.area());
 
@@ -962,17 +1032,39 @@ fn draw(f: &mut Frame, state: &MinerState) {
 
     f.render_widget(tabs, chunks[0]);
 
+    if page_h > 0 {
+        f.render_widget(Paragraph::new(page_banner(state)), chunks[1]);
+    }
+    if wait_h > 0 {
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" BENCHMARK WAITING ", theme::badge_warn()),
+                Span::styled(
+                    format!(
+                        " for {} proof(s) in flight to finish; new claims are held. ",
+                        state.proofs_in_flight()
+                    ),
+                    theme::warning(),
+                ),
+                Span::styled("[Esc]", theme::accent()),
+                Span::styled(" cancel", theme::dim()),
+            ])),
+            chunks[2],
+        );
+    }
+
     // --- Content --- (with the shutdown panel under it while the miner stops)
+    let content = chunks[3];
     let (content_area, panel_area) = match &state.shutdown {
         Some(view) => {
-            let h = screens::stop::panel_height(view, chunks[1].width).min(chunks[1].height / 2);
+            let h = screens::stop::panel_height(view, content.width).min(content.height / 2);
             let split = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Min(0), Constraint::Length(h)])
-                .split(chunks[1]);
+                .split(content);
             (split[0], Some(split[1]))
         }
-        None => (chunks[1], None),
+        None => (content, None),
     };
     match state.current_screen {
         Screen::Setup => screens::setup::render(f, content_area, state),
@@ -987,56 +1079,107 @@ fn draw(f: &mut Frame, state: &MinerState) {
     if let (Some(view), Some(area)) = (&state.shutdown, panel_area) {
         screens::stop::render_panel(f, area, view);
     }
-    screens::stop::render_prompt(f, chunks[1], state);
-
-    // --- Status bar ---
-    let mut left_spans: Vec<Span> = Vec::new();
-
-    // Connection badge, from the age of the last successful chain read
-    match state.chain_link() {
-        crate::state::ChainLink::Up => {
-            left_spans.push(Span::styled(" CONNECTED ", theme::badge_ok()));
-        }
-        crate::state::ChainLink::Stale(age) => {
-            left_spans.push(Span::styled(format!(" STALE {age}s "), theme::badge_warn()));
-        }
-        crate::state::ChainLink::Down => {
-            let badge = if state.tick_count.is_multiple_of(2) {
-                theme::badge_error()
-            } else {
-                theme::error()
-            };
-            left_spans.push(Span::styled(" DISCONNECTED ", badge));
-        }
+    if state.benchmark_request == Some(BenchmarkRequest::Asking) {
+        screens::help::render_benchmark_question(f, content, state);
+    }
+    screens::stop::render_prompt(f, content, state);
+    if state.help_open {
+        screens::help::render(f, content, state);
     }
 
+    // --- Status bar ---
+    f.render_widget(
+        Paragraph::new(status_bar(state, state.chain_link())).style(theme::status_bar()),
+        chunks[4],
+    );
+}
+
+/// The PAGE banner: the latest unacknowledged page, how many more, and how to acknowledge them.
+fn page_banner(state: &MinerState) -> Line<'static> {
+    let mut spans = vec![Span::styled(" PAGE ", theme::badge_error())];
+    if let Some(latest) = state.active_pages.values().max_by_key(|p| p.at) {
+        let text = latest
+            .text
+            .strip_prefix("PAGE")
+            .unwrap_or(&latest.text)
+            .trim_start_matches(':')
+            .trim();
+        spans.push(Span::styled(format!(" {text}"), theme::error()));
+    }
+    let more = state.active_pages.len().saturating_sub(1);
+    if more > 0 {
+        spans.push(Span::styled(
+            format!("  (+{more} more: 6:logs)"),
+            theme::error(),
+        ));
+    }
+    // During a stop `A` is the abandon key: the banner stays, its key waits.
+    if state.shutdown.is_none() && state.stop_prompt.is_none() {
+        spans.push(Span::styled("  [A]", theme::accent()));
+        spans.push(Span::styled(" acknowledge", theme::dim()));
+    }
+    Line::from(spans)
+}
+
+/// The badge's style for a mining state.
+fn mining_badge_style(state: crate::state::MiningState, tick: u64) -> Style {
+    use crate::state::MiningState as M;
+    match state {
+        M::Slashed => theme::badge_error(),
+        // Blinks: the miner can see nothing.
+        M::Disconnected if tick.is_multiple_of(2) => theme::badge_error(),
+        M::Disconnected => theme::error(),
+        M::Stopping | M::Paused | M::Held(_) => theme::badge_warn(),
+        M::Proving(_) | M::Claiming => theme::badge_ok(),
+        M::Idle => Style::default().fg(theme::text()),
+    }
+}
+
+/// The status bar: what the miner is doing (one badge), the RPC and block, the job counts, keys.
+fn status_bar(state: &MinerState, link: crate::state::ChainLink) -> Line<'static> {
+    let mut left_spans: Vec<Span> = Vec::new();
+
+    // A simulated market: never out of sight, so it is not mistaken for the real miner.
+    if state.mock {
+        left_spans.push(Span::styled(" MOCK ", theme::badge_error()));
+        left_spans.push(Span::raw(" "));
+    }
     // Developer mode: never on a public market, so it is never out of sight.
     if state.dev_private_network {
-        left_spans.push(Span::raw(" "));
         left_spans.push(Span::styled(
             " DEV MODE: PRIVATE NETWORK ",
             theme::badge_error(),
         ));
+        left_spans.push(Span::raw(" "));
     }
 
-    // A lock was slashed: no new claims until `zkminer resume-claims`. Never out of sight.
-    if state.claims_latched.is_some() {
-        left_spans.push(Span::raw(" "));
-        left_spans.push(Span::styled(
-            " SLASHED: CLAIMS STOPPED (zkminer resume-claims) ",
-            theme::badge_error(),
-        ));
-    }
+    let mining = state.mining_state_with(link);
+    let label = match mining {
+        // The way out, beside it.
+        crate::state::MiningState::Slashed => {
+            format!(" {} (zkminer resume-claims) ", mining.label())
+        }
+        _ => format!(" {} ", mining.label()),
+    };
+    left_spans.push(Span::styled(
+        label,
+        mining_badge_style(mining, state.tick_count),
+    ));
 
-    // Paused badge (STOPPING once the miner is shutting down: it is paused for that, and `p`
-    // cannot resume it)
-    if state.shutdown.is_some() {
-        left_spans.push(Span::raw(" "));
-        left_spans.push(Span::styled(" STOPPING ", theme::badge_warn()));
-    } else if state.paused {
-        left_spans.push(Span::raw(" "));
-        left_spans.push(Span::styled(" PAUSED ", theme::badge_warn()));
-    }
+    // The RPC as a small tag (the badge says DISCONNECTED once it is lost).
+    let rpc_style = match link {
+        crate::state::ChainLink::Up => theme::dim(),
+        crate::state::ChainLink::Stale(_) => theme::warning(),
+        crate::state::ChainLink::Down => theme::error(),
+    };
+    left_spans.push(Span::styled(
+        format!(
+            "  {} ({}/min)",
+            state.rpc_tag_with(link),
+            state.rpc_last_minute
+        ),
+        rpc_style,
+    ));
 
     // Block number with heartbeat
     let spinner = ["|", "/", "-", "\\"];
@@ -1055,44 +1198,30 @@ fn draw(f: &mut Frame, state: &MinerState) {
         left_spans.push(Span::styled(format!("{scan}  "), theme::metric()));
     }
 
-    // Job counts
+    // Job counts: locks held (claimed or held idle, each once), and the open market.
     left_spans.push(Span::styled(
         format!(
-            "Locked: {}  Available: {}  ",
-            // Held locks hold collateral too (`kept_locks`); each job once.
-            state.active_jobs.len()
-                + state
-                    .kept_locks
-                    .iter()
-                    .filter(|k| !state
-                        .active_jobs
-                        .iter()
-                        .any(|a| a.info.job_id == k.info.job_id))
-                    .count(),
+            "Jobs held: {}  Open: {}  ",
+            state.jobs_held(),
             state.open_jobs.len()
         ),
         Style::default().fg(theme::text()),
     ));
 
     // Right-aligned keybind hints
-    let mut right_spans: Vec<Span> = Vec::new();
     // While stopping, the panel above names the keys; quit and pause no longer apply.
     if state.shutdown.is_none() {
-        right_spans.extend(theme::status_keybind("q", ":quit  "));
-        right_spans.extend(theme::status_keybind("p", ":pause  "));
+        left_spans.extend(theme::status_keybind("q", ":quit  "));
+        left_spans.extend(theme::status_keybind("p", ":pause  "));
     }
-    right_spans.push(Span::styled("T", Style::default().fg(theme::peach())));
-    right_spans.push(Span::styled(
+    left_spans.extend(theme::status_keybind("?", ":help  "));
+    left_spans.push(Span::styled("T", Style::default().fg(theme::peach())));
+    left_spans.push(Span::styled(
         format!(":{name}  ", name = theme::active_theme().name()),
         Style::default().fg(theme::text()),
     ));
-    right_spans.extend(theme::status_keybind("1-7", ":screens"));
-
-    // Combine left + spacer + right
-    left_spans.extend(right_spans);
-    let status = Paragraph::new(Line::from(left_spans)).style(theme::status_bar());
-
-    f.render_widget(status, chunks[2]);
+    left_spans.extend(theme::status_keybind("1-7", ":screens"));
+    Line::from(left_spans)
 }
 
 /// W10-BENCH: what the Benchmark screen's log says about a run it does not use.
@@ -1241,5 +1370,280 @@ mod stop_view_tests {
         };
         let out = screen(&state, 40, 10);
         assert!(out.contains("RELEASING"), "the panel itself: {out}");
+    }
+}
+
+#[cfg(test)]
+mod batch4_tests {
+    use super::*;
+    use crate::state::{ActivePage, JobNoteKind, MinerJobStatus, TrackedJob};
+    use crossterm::event::{KeyEvent, KeyEventKind, KeyEventState};
+    use ratatui::backend::TestBackend;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    fn screen(state: &MinerState, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw(f, state)).unwrap();
+        let buf = t.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn proving_job(id: u8) -> TrackedJob {
+        TrackedJob {
+            info: zkminer_chain::jobs::JobInfo {
+                job_id: alloy_primitives::B256::repeat_byte(id),
+                ..Default::default()
+            },
+            status: MinerJobStatus::Proving {
+                progress: 0.0,
+                elapsed_secs: 0,
+            },
+            current_price: 0,
+            gpu_bus_id: None,
+            prover_backend: String::new(),
+            estimated_cycles: 0,
+        }
+    }
+
+    fn on_benchmark() -> MinerState {
+        MinerState {
+            current_screen: Screen::Benchmark,
+            ..MinerState::default()
+        }
+    }
+
+    /// `[b]` with nothing in flight measures at once (once: the streaming GPU benchmark).
+    #[test]
+    fn b_measures_at_once_when_nothing_is_in_flight() {
+        let mut s = on_benchmark();
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('b'))),
+            PostKeyAction::RunBenchmark
+        ));
+        assert!(s.benchmark_running);
+        assert_eq!(
+            s.benchmark_hold(),
+            Some("a benchmark is running (Benchmark screen); held jobs continue")
+        );
+        // A second press while it runs starts nothing.
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('b'))),
+            PostKeyAction::None
+        ));
+        // There is no per-card key any more.
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('r'))),
+            PostKeyAction::None
+        ));
+    }
+
+    /// With proofs in flight `[b]` asks; Enter holds claims and waits; the benchmark starts only
+    /// after a brain pass begun since then claimed nothing and nothing is in flight; Esc cancels.
+    #[test]
+    fn b_with_proofs_in_flight_asks_then_waits_for_them() {
+        let mut s = on_benchmark();
+        s.active_jobs.push(proving_job(1));
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('b'))),
+            PostKeyAction::None
+        ));
+        assert_eq!(s.benchmark_request, Some(BenchmarkRequest::Asking));
+        let out = screen(&s, 120, 30);
+        assert!(
+            out.contains("1 proof(s) in flight") && out.contains("[Esc]"),
+            "{out}"
+        );
+        assert!(!s.benchmark_running);
+
+        s.claim_passes = 7;
+        handle_key(&mut s, key(KeyCode::Enter));
+        assert_eq!(s.benchmark_request, Some(BenchmarkRequest::Waiting));
+        assert!(
+            s.benchmark_hold().is_some(),
+            "claims are held while it waits"
+        );
+        assert!(screen(&s, 120, 30).contains("BENCHMARK WAITING"));
+        // Still proving: no start.
+        assert!(matches!(benchmark_when_free(&mut s), PostKeyAction::None));
+        s.active_jobs.clear();
+        // Nothing in flight, but no pass has begun since the wait.
+        s.claim_passes = 8;
+        assert!(matches!(benchmark_when_free(&mut s), PostKeyAction::None));
+        // A pass begun since claimed one: that job is in flight next.
+        s.claim_passes = 9;
+        s.claim_outlook.claimed = 1;
+        assert!(matches!(benchmark_when_free(&mut s), PostKeyAction::None));
+        s.claim_outlook.claimed = 0;
+        s.claim_passes = 10;
+        assert!(matches!(
+            benchmark_when_free(&mut s),
+            PostKeyAction::RunBenchmark
+        ));
+        assert!(s.benchmark_running && s.benchmark_request.is_none());
+
+        // Esc on the question cancels it, and claims go on.
+        let mut s = on_benchmark();
+        s.set_job_note(
+            alloy_primitives::B256::repeat_byte(9),
+            JobNoteKind::Claim,
+            "claiming",
+        );
+        handle_key(&mut s, key(KeyCode::Char('b')));
+        assert_eq!(s.benchmark_request, Some(BenchmarkRequest::Asking));
+        handle_key(&mut s, key(KeyCode::Esc));
+        assert_eq!(s.benchmark_request, None);
+        assert_eq!(s.benchmark_hold(), None);
+    }
+
+    /// Mock mode never writes the miner's benchmarks.json; a real run does.
+    #[test]
+    fn mock_mode_does_not_save_benchmarks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SAVED: AtomicUsize = AtomicUsize::new(0);
+        fn save(_: &zkminer_prover::benchmark::BenchmarkSuite) {
+            SAVED.fetch_add(1, Ordering::SeqCst);
+        }
+        let suite = zkminer_prover::benchmark::BenchmarkSuite::default();
+        let mut s = MinerState {
+            mock: true,
+            ..MinerState::default()
+        };
+        assert!(!save_unless_mock(&mut s, &suite, save));
+        assert_eq!(SAVED.load(Ordering::SeqCst), 0);
+        assert!(s
+            .activity_log
+            .back()
+            .is_some_and(|e| e.message.contains("benchmarks.json is not changed")));
+        s.mock = false;
+        assert!(save_unless_mock(&mut s, &suite, save));
+        assert_eq!(SAVED.load(Ordering::SeqCst), 1);
+    }
+
+    /// The status bar: one mining badge, the RPC as a tag, "Jobs held", and MOCK always in mock.
+    #[test]
+    fn the_status_bar_has_one_badge_and_the_rpc_tag() {
+        let mut s = MinerState {
+            last_refresh: Some(chrono::Utc::now()),
+            ..MinerState::default()
+        };
+        s.active_jobs.push(proving_job(1));
+        let bar = screen(&s, 160, 30)
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_string();
+        assert!(bar.contains(" PROVING 1 "), "{bar}");
+        assert!(bar.contains("RPC ok"), "{bar}");
+        assert!(bar.contains("Jobs held: 1"), "{bar}");
+        assert!(!bar.contains("CONNECTED") && !bar.contains("MOCK"), "{bar}");
+        s.mock = true;
+        s.claim_outlook.held_code = Some("GAS");
+        let bar = screen(&s, 160, 30)
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            bar.contains(" MOCK ") && bar.contains(" HELD:GAS "),
+            "{bar}"
+        );
+        s.last_refresh = None;
+        let bar = screen(&s, 160, 30)
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            bar.contains(" DISCONNECTED ") && bar.contains("RPC down"),
+            "{bar}"
+        );
+    }
+
+    /// An unacknowledged page is a red line on every tab until `[A]`.
+    #[test]
+    fn the_page_banner_is_on_every_tab_until_acknowledged() {
+        let mut s = MinerState::default();
+        s.active_pages.insert(
+            "FUNDS-SHORT".into(),
+            ActivePage {
+                at: 5,
+                text: "PAGE: FUNDS-SHORT — send ETH to 0xabc".into(),
+            },
+        );
+        for tab in Screen::all() {
+            s.current_screen = *tab;
+            let out = screen(&s, 120, 30);
+            let line = out.lines().nth(1).unwrap_or_default();
+            assert!(
+                line.contains("PAGE")
+                    && line.contains("FUNDS-SHORT — send ETH")
+                    && line.contains("[A]"),
+                "{tab:?}: {line}"
+            );
+        }
+        handle_key(&mut s, key(KeyCode::Char('A')));
+        assert!(s.active_pages.is_empty());
+        assert!(!screen(&s, 120, 30)
+            .lines()
+            .nth(1)
+            .unwrap_or_default()
+            .contains("PAGE"));
+    }
+
+    /// `/` on the Logs tab types a filter (q included); Enter keeps it, Esc clears it.
+    #[test]
+    fn slash_types_a_log_filter() {
+        let mut s = MinerState {
+            current_screen: Screen::Logs,
+            ..MinerState::default()
+        };
+        handle_key(&mut s, key(KeyCode::Char('/')));
+        assert!(s.log_filter_editing);
+        for c in "gasq".chars() {
+            assert!(matches!(
+                handle_key(&mut s, key(KeyCode::Char(c))),
+                PostKeyAction::None
+            ));
+        }
+        handle_key(&mut s, key(KeyCode::Backspace));
+        handle_key(&mut s, key(KeyCode::Enter));
+        assert_eq!(s.log_filter.as_deref(), Some("gas"));
+        assert!(!s.log_filter_editing);
+        handle_key(&mut s, key(KeyCode::Char('/')));
+        handle_key(&mut s, key(KeyCode::Esc));
+        assert_eq!(s.log_filter, None);
+    }
+
+    /// `?` opens the help over any tab; the next key closes it and does nothing else.
+    #[test]
+    fn question_mark_opens_help_and_any_key_closes_it() {
+        let mut s = MinerState::default();
+        handle_key(&mut s, key(KeyCode::Char('?')));
+        assert!(s.help_open);
+        let out = screen(&s, 120, 40);
+        assert!(
+            out.contains("Glossary") && out.contains("free collateral"),
+            "{out}"
+        );
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('q'))),
+            PostKeyAction::None
+        ));
+        assert!(!s.help_open);
     }
 }

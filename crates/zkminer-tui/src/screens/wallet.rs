@@ -142,7 +142,10 @@ pub fn render(f: &mut Frame, area: ratatui::layout::Rect, state: &MinerState) {
             )
         } else {
             (
-                Line::from(Span::styled("Loading performance...", theme::placeholder())),
+                Line::from(Span::styled(
+                    super::dashboard::no_data_text(state, "performance"),
+                    theme::placeholder(),
+                )),
                 Line::from(""),
                 Line::from(""),
             )
@@ -178,11 +181,12 @@ pub fn render(f: &mut Frame, area: ratatui::layout::Rect, state: &MinerState) {
                 ),
             ]),
             Line::from(vec![
-                Span::styled("  Liquid:         ", theme::dim()),
+                Span::styled("  Free collateral:", theme::dim()),
                 Span::styled(
-                    format!("{} $HEMI", format_token_amount(stake.available_collateral)),
+                    format!(" {} $HEMI", format_token_amount(stake.available_collateral)),
                     theme::positive(),
                 ),
+                Span::styled("  (what new claims can lock)", theme::dim()),
             ]),
             Line::from(vec![
                 Span::styled("Unstake Pending:  ", theme::dim()),
@@ -199,7 +203,7 @@ pub fn render(f: &mut Frame, area: ratatui::layout::Rect, state: &MinerState) {
         ]
     } else {
         vec![Line::from(Span::styled(
-            "Loading staking info...",
+            super::dashboard::no_data_text(state, "staking info"),
             theme::placeholder(),
         ))]
     };

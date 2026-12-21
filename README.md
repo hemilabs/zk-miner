@@ -567,6 +567,7 @@ key_env_var = "ZKMINER_PRIVATE_KEY"
 max_concurrent_proofs = 0           # 0 = one proof per detected GPU
 max_locked_stake_fraction = 0.5     # every held lock together: at most this share of the stake
 # refuse_nonactive_programs = true  # decline jobs of programs the registry marks Deprecated/Revoked
+# status_line_secs = 60             # headless: one INFO status line this often (0 = off)
 # Keccak STARK ids (risczero.keccak-stark.v1.r2, risczero.groth16+keccak-stark.v1.r2), all optional;
 # their jobs are priced in ETH, so they also need [witness] hemi_per_eth and hemi_per_eth_expires:
 # pq_gas_headroom = 3               # a hash job's price: this x its modelled gas (claim, session, fulfil)
@@ -1200,6 +1201,8 @@ Worth knowing:
   source zkminer) or a monitoring agent can alert on them. `zkminer status` prints the last ten
   pages and exits 2 while one is unacknowledged or locks are held with no miner running to drive
   them (0 otherwise, 1 when it cannot run); `zkminer status --ack` acknowledges the pages shown.
+  The dashboard keeps each page of the run as a red line on every tab until `A` acknowledges it,
+  in the same `pages.ack` (so `zkminer status` then counts it acknowledged too, and the reverse).
   The NSSM recipe above keeps the service's own stdout and stderr in the account's
   `.zkminer\logs\service.log` (a start-up error or a refusal is said there only), rotated at 10
   MB while the miner runs too (without `AppRotateOnline 1` NSSM rotates only when the service

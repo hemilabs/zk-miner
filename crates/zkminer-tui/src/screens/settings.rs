@@ -73,56 +73,63 @@ pub fn render(f: &mut Frame, area: Rect, state: &MinerState) {
     let adv_h = (adv_lines as u16 + 2).max(3);
     let tuning_h = gpu_tuning_height(state);
 
+    // Every section, in order, with its height. A terminal too short for all of them shows the
+    // ones from where the cursor's section still fits: the view scrolls with the cursor.
+    let sections = [
+        (SettingsSection::Devices, dev_h),
+        (SettingsSection::Backends, bk_h),
+        (SettingsSection::DeviceGrid, grid_h),
+        (SettingsSection::Parameters, pm_h),
+        (SettingsSection::Advanced, adv_h),
+        (SettingsSection::GpuTuning, tuning_h),
+    ];
+    let heights: Vec<u16> = sections.iter().map(|(_, h)| *h).collect();
+    let active = sections
+        .iter()
+        .position(|(s, _)| *s == ui.active_section)
+        .unwrap_or(0);
+    // The session line above and the hint bar below.
+    let avail = area.height.saturating_sub(2);
+    let (first, last) = visible_sections(&heights, active, avail);
+
+    let mut constraints = vec![Constraint::Length(1)];
+    constraints.extend(heights[first..=last].iter().map(|h| Constraint::Length(*h)));
+    constraints.push(Constraint::Length(1)); // hint bar
+    constraints.push(Constraint::Min(0)); // spacer
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(dev_h),
-            Constraint::Length(bk_h),
-            Constraint::Length(grid_h),
-            Constraint::Length(pm_h),
-            Constraint::Length(adv_h),
-            Constraint::Length(tuning_h),
-            Constraint::Length(1), // hint bar
-            Constraint::Min(0),    // spacer
-        ])
+        .constraints(constraints)
         .split(area);
 
-    render_devices(
-        f,
-        chunks[0],
-        state,
-        ui.active_section == SettingsSection::Devices,
-    );
-    render_backends(
-        f,
-        chunks[1],
-        state,
-        ui.active_section == SettingsSection::Backends,
-    );
-    render_device_grid(
-        f,
-        chunks[2],
-        state,
-        ui.active_section == SettingsSection::DeviceGrid,
-    );
-    render_parameters(
-        f,
-        chunks[3],
-        state,
-        ui.active_section == SettingsSection::Parameters,
-    );
-    render_advanced(
-        f,
-        chunks[4],
-        state,
-        ui.active_section == SettingsSection::Advanced,
-    );
-    render_gpu_tuning(
-        f,
-        chunks[5],
-        state,
-        ui.active_section == SettingsSection::GpuTuning,
-    );
+    // H30: nothing here is written to config.toml (rewriting it would drop its comments). The
+    // scroll marks first, where a narrow terminal does not cut them off.
+    let mut session = Vec::new();
+    if first > 0 {
+        session.push(Span::styled(format!("  ↑ {first} above"), theme::dim()));
+    }
+    if last + 1 < sections.len() {
+        session.push(Span::styled(
+            format!("  ↓ {} below", sections.len() - last - 1),
+            theme::dim(),
+        ));
+    }
+    session.push(Span::styled(
+        "  Session only: edit config.toml to keep a change (GPU tuning is set on the card)",
+        theme::warning(),
+    ));
+    f.render_widget(Paragraph::new(Line::from(session)), chunks[0]);
+
+    for (chunk, (section, _)) in chunks[1..].iter().zip(&sections[first..=last]) {
+        let focused = ui.active_section == *section;
+        match section {
+            SettingsSection::Devices => render_devices(f, *chunk, state, focused),
+            SettingsSection::Backends => render_backends(f, *chunk, state, focused),
+            SettingsSection::DeviceGrid => render_device_grid(f, *chunk, state, focused),
+            SettingsSection::Parameters => render_parameters(f, *chunk, state, focused),
+            SettingsSection::Advanced => render_advanced(f, *chunk, state, focused),
+            SettingsSection::GpuTuning => render_gpu_tuning(f, *chunk, state, focused),
+        }
+    }
 
     // Hint bar
     let hints = Line::from(vec![
@@ -136,7 +143,24 @@ pub fn render(f: &mut Frame, area: Rect, state: &MinerState) {
         Span::styled("Space", Style::default().fg(theme::peach())),
         Span::styled("] Toggle", theme::dim()),
     ]);
-    f.render_widget(Paragraph::new(hints), chunks[6]);
+    f.render_widget(Paragraph::new(hints), chunks[last - first + 2]);
+}
+
+/// The sections shown (first and last index) when `avail` rows hold the sections of `heights`:
+/// from the top, unless the cursor's section (`active`) would not fit, then from the first one
+/// that lets it; then as many after it as fit. The active one is always shown, even if clipped.
+pub(crate) fn visible_sections(heights: &[u16], active: usize, avail: u16) -> (usize, usize) {
+    let active = active.min(heights.len().saturating_sub(1));
+    let sum = |a: usize, b: usize| heights[a..=b].iter().map(|h| u32::from(*h)).sum::<u32>();
+    let mut first = 0;
+    while first < active && sum(first, active) > u32::from(avail) {
+        first += 1;
+    }
+    let mut last = active;
+    while last + 1 < heights.len() && sum(first, last + 1) <= u32::from(avail) {
+        last += 1;
+    }
+    (first, last)
 }
 
 // ---------------------------------------------------------------------------
@@ -2138,5 +2162,47 @@ mod param_row_tests {
             st.runtime_settings.po2_overrides.get(&key),
             Some(&zkminer_prover_protocol::RISC0_JOB_PO2_MAX)
         );
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::visible_sections;
+
+    /// Everything shows when it fits; otherwise the view starts late enough for the cursor's
+    /// section, and the active one shows even when it alone is too tall.
+    #[test]
+    fn the_sections_scroll_with_the_cursor() {
+        let h = [5, 5, 6, 11, 3, 9];
+        assert_eq!(visible_sections(&h, 0, 60), (0, 5));
+        assert_eq!(visible_sections(&h, 0, 20), (0, 2));
+        assert_eq!(visible_sections(&h, 3, 20), (2, 4));
+        assert_eq!(visible_sections(&h, 5, 20), (4, 5));
+        assert_eq!(visible_sections(&h, 5, 4), (5, 5));
+        assert_eq!(visible_sections(&h, 9, 60), (0, 5));
+    }
+
+    /// H30: the screen says its changes last for the session only, and a short terminal still
+    /// shows the section the cursor is in.
+    #[test]
+    fn settings_say_they_are_session_only_and_follow_the_cursor() {
+        use crate::state::{MinerState, SettingsSection};
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut state = MinerState::default();
+        state.settings_ui.active_section = SettingsSection::Parameters;
+        let mut t = Terminal::new(TestBackend::new(130, 20)).unwrap();
+        t.draw(|f| super::render(f, f.area(), &state)).unwrap();
+        let buf = t.backend().buffer().clone();
+        let out: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect();
+        assert!(out.contains("Session only"), "{out}");
+        assert!(out.contains("Parameters"), "{out}");
+        assert!(out.contains("above"), "{out}");
     }
 }

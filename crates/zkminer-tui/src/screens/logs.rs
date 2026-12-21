@@ -49,7 +49,7 @@ pub fn render(f: &mut Frame, area: ratatui::layout::Rect, state: &MinerState) {
                 LogLevel::Success => " OK  ",
             };
 
-            let time = entry.timestamp.format("%H:%M:%S%.3f").to_string();
+            let time = crate::clock::local_hms_millis(entry.timestamp);
             ListItem::new(Line::from(vec![
                 Span::styled(format!("{} ", time), theme::dim()),
                 Span::styled(format!("[{}] ", level_str), Style::default().fg(color)),

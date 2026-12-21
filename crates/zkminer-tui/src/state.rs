@@ -476,7 +476,14 @@ pub struct ClaimOutlook {
     pub claimed: usize,
     /// Open jobs this pass did not reach (already set aside, backing off, or past the claim limit).
     pub not_evaluated: usize,
+    /// A short code for `held`, for the status bar's badge (`HELD:GAS`) and the headless status
+    /// line: set with it, `None` when jobs were evaluated. [`HELD_FULL`] is the claim limit, which
+    /// is a busy miner rather than a held one.
+    pub held_code: Option<&'static str>,
 }
+
+/// The `held_code` of a pass held at the claim limit: the miner has all the work it takes at once.
+pub const HELD_FULL: &str = "FULL";
 
 impl ClaimOutlook {
     /// How many reasons the one-line summary names before folding the rest into "N other".
@@ -694,7 +701,7 @@ pub struct MinerState {
     /// `collateral_headroom()` call that drives the log warning.
     ///
     /// Published rather than recomputed on purpose. The dashboard has the raw numbers
-    /// (Staked/Locked/Liquid) but deriving a verdict from them here would reproduce the
+    /// (Staked/Locked/Free collateral) but deriving a verdict from them here would reproduce the
     /// three-different-meanings-of-"available" trap: the brain nets out the current tick's
     /// own reservations and subtracts in-flight locks a second time as a documented
     /// fail-safe, and a TUI that skipped either would show a green verdict while the miner
@@ -768,6 +775,52 @@ pub struct MinerState {
     /// `[dev] private_network` is in force: requesters' ELF URLs may reach this host's private
     /// network. The status bar says so on every frame.
     pub dev_private_network: bool,
+    /// `zkminer run --mock`: a simulated market. The status bar says so on every frame, and its
+    /// benchmarks are never saved over the real miner's.
+    pub mock: bool,
+    /// The PAGE lines this run has shown and nobody has acknowledged, by page code (the latest of
+    /// each): the red banner on every tab, until `[A]` or `zkminer status --ack`.
+    pub active_pages: std::collections::BTreeMap<String, ActivePage>,
+    /// How the dashboard reads and writes the acknowledgement `zkminer status --ack` keeps (set by
+    /// the miner; `None`, e.g. in mock mode, acknowledges for this session only).
+    pub page_ack: Option<PageAck>,
+    /// A benchmark asked for while proofs were in flight (`[b]`): the question, then the wait.
+    pub benchmark_request: Option<BenchmarkRequest>,
+    /// How many passes the brain has published (`claim_outlook`), and that count when the
+    /// benchmark's wait began: it starts only after a pass that began after the wait.
+    pub claim_passes: u64,
+    pub benchmark_wait_pass: u64,
+    /// The `?` overlay (the tab's keys and a glossary) is open.
+    pub help_open: bool,
+    /// `/` on the Logs tab: keys type into `log_filter` until Enter or Esc.
+    pub log_filter_editing: bool,
+    /// When this state was made: before the first chain read, how long "loading" is honest.
+    pub started_at: std::time::Instant,
+}
+
+/// One unacknowledged PAGE line (`MinerState::active_pages`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivePage {
+    /// When it was logged, in unix seconds (as `pages.log` stamps it).
+    pub at: i64,
+    pub text: String,
+}
+
+/// The acknowledgement file `zkminer status --ack` keeps (`~/.zkminer/logs/pages.ack`): read
+/// gives the unix time up to which pages are acknowledged, write sets it.
+#[derive(Debug, Clone, Copy)]
+pub struct PageAck {
+    pub read: fn() -> i64,
+    pub write: fn(i64) -> std::io::Result<()>,
+}
+
+/// A benchmark asked for on the Benchmark screen while proofs were in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BenchmarkRequest {
+    /// Asking whether to wait for them: `[Enter]` start when they finish, `[Esc]` cancel.
+    Asking,
+    /// Claims are held; the benchmark starts once nothing is in flight.
+    Waiting,
 }
 
 /// Phase of a single benchmark program on a device.
@@ -1254,6 +1307,15 @@ impl Default for MinerState {
             setup_status: SetupStatus::default(),
             chain_id: 0,
             dev_private_network: false,
+            mock: false,
+            active_pages: std::collections::BTreeMap::new(),
+            page_ack: None,
+            benchmark_request: None,
+            claim_passes: 0,
+            benchmark_wait_pass: 0,
+            help_open: false,
+            log_filter_editing: false,
+            started_at: std::time::Instant::now(),
         }
     }
 }
@@ -1321,6 +1383,247 @@ impl MinerState {
     /// The chain link now (`ChainLink::of` the last refresh).
     pub fn chain_link(&self) -> ChainLink {
         ChainLink::of(self.last_refresh, chrono::Utc::now())
+    }
+}
+
+/// What the miner is doing, as one word for the status bar's badge and the headless status line:
+/// the first of these that holds, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MiningState {
+    /// The miner is shutting down.
+    Stopping,
+    /// A lock was slashed: no new claims until `zkminer resume-claims`.
+    Slashed,
+    /// The chain has not been read for [`CHAIN_DOWN_SECS`] (or ever).
+    Disconnected,
+    /// Paused from the dashboard.
+    Paused,
+    /// The brain's last pass held every claim, for this reason (`ClaimOutlook::held_code`).
+    Held(&'static str),
+    /// This many jobs are proving on a card.
+    Proving(usize),
+    /// A claim is being made, or a claimed job waits for its card.
+    Claiming,
+    /// Nothing to do: no job worth claiming.
+    Idle,
+}
+
+impl MiningState {
+    /// The badge's text, e.g. `HELD:GAS` or `PROVING 2`.
+    pub fn label(&self) -> String {
+        match self {
+            MiningState::Stopping => "STOPPING".into(),
+            MiningState::Slashed => "SLASHED: CLAIMS STOPPED".into(),
+            MiningState::Disconnected => "DISCONNECTED".into(),
+            MiningState::Paused => "PAUSED".into(),
+            MiningState::Held(code) => format!("HELD:{code}"),
+            MiningState::Proving(n) => format!("PROVING {n}"),
+            MiningState::Claiming => "CLAIMING".into(),
+            MiningState::Idle => "IDLE".into(),
+        }
+    }
+}
+
+impl MinerState {
+    /// The mining state now, in the badge's order (see [`MiningState`]), with `link` the chain
+    /// link (`chain_link()`, passed in so a test can fix it).
+    pub fn mining_state_with(&self, link: ChainLink) -> MiningState {
+        if self.shutdown.is_some() {
+            return MiningState::Stopping;
+        }
+        if self.claims_latched.is_some() {
+            return MiningState::Slashed;
+        }
+        if link == ChainLink::Down {
+            return MiningState::Disconnected;
+        }
+        if self.paused {
+            return MiningState::Paused;
+        }
+        let proving = self
+            .active_jobs
+            .iter()
+            .filter(|j| matches!(j.status, MinerJobStatus::Proving { .. }))
+            .count();
+        // At the claim limit the miner is busy, not held: it shows what it is busy with.
+        match self.claim_outlook.held_code {
+            Some(code) if code != HELD_FULL => return MiningState::Held(code),
+            _ => {}
+        }
+        if proving > 0 {
+            return MiningState::Proving(proving);
+        }
+        let claiming = self.claim_outlook.claimed > 0
+            || self
+                .active_jobs
+                .iter()
+                .any(|j| matches!(j.status, MinerJobStatus::Queued))
+            || self
+                .job_notes
+                .values()
+                .any(|n| n.kind == JobNoteKind::Claim);
+        if claiming {
+            MiningState::Claiming
+        } else {
+            MiningState::Idle
+        }
+    }
+
+    /// The mining state now.
+    pub fn mining_state(&self) -> MiningState {
+        self.mining_state_with(self.chain_link())
+    }
+
+    /// Locks this miner holds: the claimed jobs being worked on and the locks held idle, each once.
+    pub fn jobs_held(&self) -> usize {
+        self.active_jobs.len()
+            + self
+                .kept_locks
+                .iter()
+                .filter(|k| {
+                    !self
+                        .active_jobs
+                        .iter()
+                        .any(|a| a.info.job_id == k.info.job_id)
+                })
+                .count()
+    }
+
+    /// The RPC as a short tag: `RPC ok`, `RPC stale 45s`, `RPC down`.
+    pub fn rpc_tag_with(&self, link: ChainLink) -> String {
+        match link {
+            ChainLink::Up => "RPC ok".into(),
+            ChainLink::Stale(age) => format!("RPC stale {age}s"),
+            ChainLink::Down => "RPC down".into(),
+        }
+    }
+
+    /// The headless status line, from the same state as the dashboard's badge: e.g. `status:
+    /// PROVING 2 · RPC ok · block 1234 · 2 jobs held, 5 open · not claimed: 5 below the profit
+    /// threshold`.
+    pub fn status_line_with(&self, link: ChainLink) -> String {
+        let mut parts = vec![
+            self.mining_state_with(link).label(),
+            self.rpc_tag_with(link),
+            format!("block {}", self.block_number),
+            format!(
+                "{} job(s) held, {} open",
+                self.jobs_held(),
+                self.open_jobs.len()
+            ),
+        ];
+        if let Some(page) = self.active_pages.values().max_by_key(|p| p.at) {
+            parts.push(format!(
+                "{} unacknowledged page(s), latest: {}",
+                self.active_pages.len(),
+                page.text
+            ));
+        }
+        parts.push(self.claim_outlook.summary());
+        format!("status: {}", parts.join(" · "))
+    }
+
+    /// The headless status line now.
+    pub fn status_line(&self) -> String {
+        self.status_line_with(self.chain_link())
+    }
+
+    /// Proofs in flight: claims being made, and claimed jobs queued for or proving on a card. A
+    /// benchmark asked for from the dashboard waits for these (it needs the cards).
+    pub fn proofs_in_flight(&self) -> usize {
+        let mut ids: HashSet<alloy_primitives::B256> = self
+            .active_jobs
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j.status,
+                    MinerJobStatus::Queued | MinerJobStatus::Proving { .. }
+                )
+            })
+            .map(|j| j.info.job_id)
+            .collect();
+        ids.extend(
+            self.job_notes
+                .iter()
+                .filter(|(_, n)| n.kind == JobNoteKind::Claim)
+                .map(|(id, _)| *id),
+        );
+        ids.len()
+    }
+
+    /// Why the brain holds new claims for a benchmark, if it does: the startup benchmark, one run
+    /// from the Benchmark screen, or one waiting there for the proofs in flight.
+    pub fn benchmark_hold(&self) -> Option<&'static str> {
+        if self.startup_benchmark_pending {
+            Some("the startup benchmark is still running")
+        } else if self.benchmark_running {
+            Some("a benchmark is running (Benchmark screen); held jobs continue")
+        } else if self.benchmark_request == Some(BenchmarkRequest::Waiting) {
+            Some(
+                "a benchmark waits for the proofs in flight to finish (Benchmark screen); held \
+                 jobs continue",
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Shows a PAGE line on the banner until it is acknowledged (the latest of each code). `at`:
+    /// when it was logged, unix seconds.
+    pub fn note_active_page(&mut self, at: i64, text: impl Into<String>) {
+        let text = text.into();
+        let code = page_code(&text).to_string();
+        self.active_pages.insert(code, ActivePage { at, text });
+    }
+
+    /// Drops the pages acknowledged up to `acked` (unix seconds), as `zkminer status` counts them:
+    /// a page logged after `acked` is not acknowledged.
+    pub fn drop_acked_pages(&mut self, acked: i64) {
+        self.active_pages.retain(|_, p| p.at > acked);
+    }
+
+    /// `[A]`: acknowledges every page shown, in the file `zkminer status --ack` writes, up to the
+    /// latest of them, so both agree on what is acknowledged.
+    pub fn acknowledge_pages(&mut self) {
+        let Some(latest) = self.active_pages.values().map(|p| p.at).max() else {
+            return;
+        };
+        let n = self.active_pages.len();
+        if let Some(ack) = self.page_ack {
+            // Never back: `zkminer status --ack` may have acknowledged later ones.
+            let upto = latest.max((ack.read)());
+            if let Err(e) = (ack.write)(upto) {
+                self.add_log(
+                    LogLevel::Error,
+                    format!(
+                        "Could not acknowledge the pages: {e}. They stay up; `zkminer status --ack` \
+                         acknowledges them too"
+                    ),
+                );
+                return;
+            }
+        }
+        self.drop_acked_pages(latest);
+        self.add_log(
+            LogLevel::Info,
+            format!("{n} page(s) acknowledged (`zkminer status` counts them acknowledged too)"),
+        );
+    }
+}
+
+/// The code of a page line (`PAGE: LOCK-AT-RISK — …` → `LOCK-AT-RISK`), or `PAGE` for one without.
+pub fn page_code(message: &str) -> &str {
+    let rest = message
+        .strip_prefix("PAGE")
+        .unwrap_or(message)
+        .trim_start_matches(':')
+        .trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-'))
+        .unwrap_or(rest.len());
+    match &rest[..end] {
+        "" => "PAGE",
+        code => code,
     }
 }
 
@@ -1794,6 +2097,7 @@ mod benchmark_tracker_tests {
             ],
             claimed: 2,
             not_evaluated: 4,
+            held_code: None,
         };
         assert_eq!(
             o.summary(),
@@ -2055,5 +2359,219 @@ mod benchmark_tracker_tests {
             "Arc Pro B70"
         );
         assert_eq!(short_gpu_name("AMD Radeon RX 9070 XT"), "Radeon RX 9070 XT");
+    }
+}
+
+#[cfg(test)]
+mod mining_state_tests {
+    use super::*;
+    use alloy_primitives::B256;
+
+    fn job(id: u8, status: MinerJobStatus) -> TrackedJob {
+        TrackedJob {
+            info: JobInfo {
+                job_id: B256::repeat_byte(id),
+                ..Default::default()
+            },
+            status,
+            current_price: 0,
+            gpu_bus_id: None,
+            prover_backend: String::new(),
+            estimated_cycles: 0,
+        }
+    }
+
+    fn proving() -> MinerJobStatus {
+        MinerJobStatus::Proving {
+            progress: 0.0,
+            elapsed_secs: 0,
+        }
+    }
+
+    /// The badge names the first state that holds, in the order STOPPING > SLASHED >
+    /// DISCONNECTED > PAUSED > HELD > PROVING / CLAIMING > IDLE.
+    #[test]
+    fn the_badge_is_the_first_state_that_holds() {
+        let up = ChainLink::Up;
+        let mut s = MinerState::default();
+        assert_eq!(s.mining_state_with(up), MiningState::Idle);
+        s.claim_outlook.claimed = 1;
+        assert_eq!(s.mining_state_with(up), MiningState::Claiming);
+        s.claim_outlook.claimed = 0;
+        s.active_jobs.push(job(1, MinerJobStatus::Queued));
+        assert_eq!(s.mining_state_with(up), MiningState::Claiming);
+        s.active_jobs.push(job(2, proving()));
+        s.active_jobs.push(job(3, proving()));
+        assert_eq!(s.mining_state_with(up), MiningState::Proving(2));
+        // At the claim limit it is busy, not held.
+        s.claim_outlook.held_code = Some(HELD_FULL);
+        assert_eq!(s.mining_state_with(up), MiningState::Proving(2));
+        s.claim_outlook.held_code = Some("GAS");
+        assert_eq!(s.mining_state_with(up), MiningState::Held("GAS"));
+        s.paused = true;
+        assert_eq!(s.mining_state_with(up), MiningState::Paused);
+        assert_eq!(
+            s.mining_state_with(ChainLink::Stale(40)),
+            MiningState::Paused,
+            "stale is not lost"
+        );
+        assert_eq!(
+            s.mining_state_with(ChainLink::Down),
+            MiningState::Disconnected
+        );
+        s.claims_latched = Some("slashed".into());
+        assert_eq!(s.mining_state_with(ChainLink::Down), MiningState::Slashed);
+        s.shutdown = Some(ShutdownView::new(ShutdownStage::Draining));
+        assert_eq!(s.mining_state_with(ChainLink::Down), MiningState::Stopping);
+
+        let labels: Vec<String> = [
+            MiningState::Stopping,
+            MiningState::Slashed,
+            MiningState::Disconnected,
+            MiningState::Paused,
+            MiningState::Held("GAS"),
+            MiningState::Proving(2),
+            MiningState::Claiming,
+            MiningState::Idle,
+        ]
+        .iter()
+        .map(MiningState::label)
+        .collect();
+        assert_eq!(
+            labels,
+            [
+                "STOPPING",
+                "SLASHED: CLAIMS STOPPED",
+                "DISCONNECTED",
+                "PAUSED",
+                "HELD:GAS",
+                "PROVING 2",
+                "CLAIMING",
+                "IDLE"
+            ]
+        );
+    }
+
+    /// The headless status line starts with the badge's state and carries the RPC, block, job
+    /// counts, the latest page and the claims summary.
+    #[test]
+    fn the_status_line_is_the_badge_as_a_log_line() {
+        let mut s = MinerState {
+            block_number: 1234,
+            ..MinerState::default()
+        };
+        s.active_jobs.push(job(1, proving()));
+        s.kept_locks.push(job(1, MinerJobStatus::Queued));
+        s.kept_locks.push(job(2, MinerJobStatus::Queued));
+        s.open_jobs.push(job(3, MinerJobStatus::Open));
+        s.claim_outlook.declined = vec![("below the profit threshold".into(), 5)];
+        assert_eq!(
+            s.status_line_with(ChainLink::Up),
+            "status: PROVING 1 · RPC ok · block 1234 · 2 job(s) held, 1 open · not claimed: 5 \
+             below the profit threshold"
+        );
+        s.note_active_page(10, "PAGE: FUNDS-SHORT — send ETH");
+        let line = s.status_line_with(ChainLink::Stale(45));
+        assert!(line.contains("RPC stale 45s"), "{line}");
+        assert!(
+            line.contains("1 unacknowledged page(s), latest: PAGE: FUNDS-SHORT — send ETH"),
+            "{line}"
+        );
+    }
+
+    fn ack_file() -> &'static std::sync::Mutex<i64> {
+        static ACK: std::sync::Mutex<i64> = std::sync::Mutex::new(0);
+        &ACK
+    }
+
+    /// `[A]` writes the acknowledgement `zkminer status --ack` reads, up to the latest page shown
+    /// (never back), and the banner drops what either acknowledged, by the same `at > acked` rule.
+    #[test]
+    fn acknowledging_pages_agrees_with_status() {
+        let mut s = MinerState {
+            page_ack: Some(PageAck {
+                read: || *ack_file().lock().unwrap(),
+                write: |at| {
+                    *ack_file().lock().unwrap() = at;
+                    Ok(())
+                },
+            }),
+            ..MinerState::default()
+        };
+        s.note_active_page(100, "PAGE: LOCK-AT-RISK — job 0x1");
+        s.note_active_page(105, "PAGE: LOCK-AT-RISK — job 0x2");
+        s.note_active_page(103, "PAGE: FUNDS-SHORT — send ETH");
+        assert_eq!(s.active_pages.len(), 2, "one per code, the latest");
+        assert_eq!(s.active_pages["LOCK-AT-RISK"].at, 105);
+        s.acknowledge_pages();
+        assert!(s.active_pages.is_empty());
+        assert_eq!(*ack_file().lock().unwrap(), 105);
+
+        // `zkminer status --ack` at 200: a page of 200 is acknowledged, one of 201 is not.
+        s.note_active_page(200, "PAGE: DISK-LOW — 1 GB");
+        s.note_active_page(201, "PAGE: SLASHED — job 0x3");
+        *ack_file().lock().unwrap() = 200;
+        s.drop_acked_pages((s.page_ack.unwrap().read)());
+        assert_eq!(
+            s.active_pages.keys().collect::<Vec<_>>(),
+            [&"SLASHED".to_string()]
+        );
+        // Acknowledged later elsewhere: `[A]` does not move it back.
+        *ack_file().lock().unwrap() = 300;
+        s.acknowledge_pages();
+        assert_eq!(*ack_file().lock().unwrap(), 300);
+
+        assert_eq!(page_code("PAGE: CLOCK-SKEW — x"), "CLOCK-SKEW");
+        assert_eq!(page_code("PAGE something"), "PAGE");
+    }
+
+    /// A failed write leaves the banner up and says so.
+    #[test]
+    fn an_ack_that_cannot_be_written_keeps_the_banner() {
+        let mut s = MinerState {
+            page_ack: Some(PageAck {
+                read: || 0,
+                write: |_| Err(std::io::Error::other("read-only")),
+            }),
+            ..MinerState::default()
+        };
+        s.note_active_page(1, "PAGE: DISK-LOW — 1 GB");
+        s.acknowledge_pages();
+        assert_eq!(s.active_pages.len(), 1);
+        assert!(s
+            .activity_log
+            .back()
+            .is_some_and(|e| e.message.contains("Could not acknowledge")));
+    }
+
+    /// Proofs in flight count claims being made and claimed jobs queued or proving, once each; the
+    /// brain holds claims for any benchmark, running or waiting.
+    #[test]
+    fn benchmarks_hold_claims_and_wait_for_the_proofs_in_flight() {
+        let mut s = MinerState::default();
+        assert_eq!(s.proofs_in_flight(), 0);
+        assert_eq!(s.benchmark_hold(), None);
+        s.active_jobs.push(job(1, proving()));
+        s.active_jobs.push(job(2, MinerJobStatus::Queued));
+        s.active_jobs.push(job(3, MinerJobStatus::Submitting));
+        s.set_job_note(B256::repeat_byte(2), JobNoteKind::Claim, "claiming");
+        // Being claimed, in no list yet.
+        s.set_job_note(B256::repeat_byte(4), JobNoteKind::Claim, "claiming");
+        assert_eq!(s.proofs_in_flight(), 3);
+        s.benchmark_request = Some(BenchmarkRequest::Asking);
+        assert_eq!(s.benchmark_hold(), None, "not until Enter");
+        s.benchmark_request = Some(BenchmarkRequest::Waiting);
+        assert!(s.benchmark_hold().unwrap().contains("waits for the proofs"));
+        s.benchmark_request = None;
+        s.benchmark_running = true;
+        assert_eq!(
+            s.benchmark_hold(),
+            Some("a benchmark is running (Benchmark screen); held jobs continue")
+        );
+        s.startup_benchmark_pending = true;
+        assert_eq!(
+            s.benchmark_hold(),
+            Some("the startup benchmark is still running")
+        );
     }
 }

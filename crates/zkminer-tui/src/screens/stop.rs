@@ -139,10 +139,9 @@ fn now_secs() -> u64 {
     chrono::Utc::now().timestamp().max(0) as u64
 }
 
+/// A time to act by, local with its zone (`crate::clock::local_cutoff`).
 fn fmt_time(unix: u64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp(unix as i64, 0)
-        .map(|t| t.format("%H:%M UTC").to_string())
-        .unwrap_or_else(|| "?".into())
+    crate::clock::local_cutoff(unix)
 }
 
 fn fmt_penalty(held: &HeldJobs) -> String {
@@ -255,7 +254,8 @@ fn navigation(state: &MinerState, code: KeyCode) -> bool {
         | KeyCode::Char('j')
         | KeyCode::PageUp
         | KeyCode::PageDown
-        | KeyCode::Char('T') => true,
+        | KeyCode::Char('T')
+        | KeyCode::Char('?') => true,
         // Settings uses Tab between sections; Enter on Jobs opens a job's detail.
         KeyCode::Tab | KeyCode::BackTab => state.current_screen == Screen::Settings,
         KeyCode::Enter => state.current_screen == Screen::Jobs,

@@ -1,4 +1,5 @@
 pub mod app;
+pub mod clock;
 pub mod event;
 pub mod gpu_tuning;
 pub mod hardware;

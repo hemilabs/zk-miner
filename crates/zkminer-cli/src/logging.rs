@@ -62,18 +62,8 @@ pub fn clean_line(text: &str) -> String {
 /// The code of a page (`PAGE: LOCK-LATE — …` → `LOCK-LATE`), or `PAGE` for one without.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn page_code(message: &str) -> &str {
-    let rest = message
-        .strip_prefix("PAGE")
-        .unwrap_or(message)
-        .trim_start_matches(':')
-        .trim_start();
-    let end = rest
-        .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-'))
-        .unwrap_or(rest.len());
-    match &rest[..end] {
-        "" => "PAGE",
-        code => code,
-    }
+    // One parser: the dashboard's banner keys its pages by the same code.
+    zkminer_tui::state::page_code(message)
 }
 
 /// The event id a page code is reported under (fixed, so a trigger or a monitoring rule can name

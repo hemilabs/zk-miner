@@ -2939,20 +2939,29 @@ fn claim_exposure(
     }
 }
 
-/// PAGE lines waiting for the dashboard (see `PageToDashboard` in main.rs). Bounded: the oldest go.
-static PAGES: std::sync::Mutex<std::collections::VecDeque<String>> =
+/// PAGE lines waiting for the dashboard (see `PageToDashboard` in main.rs), with when they were
+/// logged (unix seconds, as `pages.log` stamps them, so the dashboard's acknowledgement and `zkminer
+/// status --ack` agree on which are acknowledged). Bounded: the oldest go.
+static PAGES: std::sync::Mutex<std::collections::VecDeque<(i64, String)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
-/// Queue a PAGE line for the dashboard's log.
+/// Queue a PAGE line for the dashboard's log and banner.
 pub(crate) fn note_page(msg: String) {
+    let at = chrono::Utc::now().timestamp();
     let mut q = PAGES.lock().unwrap_or_else(|p| p.into_inner());
     if q.len() >= 64 {
         q.pop_front();
     }
-    q.push_back(msg);
+    q.push_back((at, msg));
 }
 
-fn take_pages() -> Vec<String> {
+/// The dashboard's access to `pages.ack` in the logs directory (`zkminer status --ack`'s).
+pub(crate) const PAGE_ACK: zkminer_tui::state::PageAck = zkminer_tui::state::PageAck {
+    read: || crate::logging::read_ack(&crate::logging::logs_dir()),
+    write: |at| crate::logging::write_ack(&crate::logging::logs_dir(), at),
+};
+
+fn take_pages() -> Vec<(i64, String)> {
     PAGES
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -5545,6 +5554,13 @@ pub async fn run(
     // The dashboard, when there is one. It stays open through the shutdown below and closes when
     // the miner is about to exit.
     let mut tui_task: Option<tokio::task::JoinHandle<Result<()>>> = None;
+    // Headless, one INFO line of what the miner is doing, built as the dashboard's badge is.
+    let _status_line = (headless && config.prover.status_line_secs > 0).then(|| {
+        spawn_status_line(
+            state.clone(),
+            Duration::from_secs(config.prover.status_line_secs),
+        )
+    });
     if headless {
         // Watch-only takes no stop requests (it may share a home with the real miner, which
         // `zkminer stop` would stop).
@@ -5588,6 +5604,8 @@ pub async fn run(
         {
             let mut st = state.write().await;
             st.stop_handled_by_miner = true;
+            // The PAGE banner's `[A]` acknowledges in `pages.ack`, as `zkminer status --ack` does.
+            st.page_ack = Some(PAGE_ACK);
             st.release_margin_secs = RESTART_BY_SECS;
             st.keep_horizon_secs = RESTART_BY_SECS + KEEP_LOCKS_EXIT_SLACK_SECS;
         }
@@ -7375,6 +7393,7 @@ impl DeclineTally {
             declined,
             claimed,
             not_evaluated: 0,
+            held_code: None,
         }
     }
 }
@@ -7433,6 +7452,7 @@ async fn publish_claim_outlook(
             outlook.not_evaluated = open.len().saturating_sub(looked_at);
         }
         s.claim_outlook = outlook.clone();
+        s.claim_passes = s.claim_passes.wrapping_add(1);
     }
     let key = outlook.summary_key();
     if claim_summary_due(last_logged.as_ref(), &key, std::time::Instant::now()) {
@@ -7527,14 +7547,32 @@ fn stake_to_lift_stake_share(held: u128, required: u128, total_staked: u128) -> 
     Some(need.saturating_sub(total_staked)).filter(|more| *more > 0)
 }
 
+/// Logs [`zkminer_tui::state::MinerState::status_line`] every `every` (`[prover] status_line_secs`),
+/// the headless counterpart of the dashboard's badge.
+fn spawn_status_line(state: SharedState, every: Duration) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        // The first tick is immediate; the first line after one period, once there is something.
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let line = state.read().await.status_line();
+            tracing::info!("{line}");
+        }
+    })
+}
+
 /// Publishes a pass that held every claim before looking at a job.
+/// `code` is the short form the status bar's badge shows (`HELD:<code>`).
 async fn publish_claim_hold(
     state: &SharedState,
+    code: &'static str,
     why: String,
     last_logged: &mut Option<(std::time::Instant, String)>,
 ) {
     let outlook = ClaimOutlook {
         held: Some(why),
+        held_code: Some(code),
         ..ClaimOutlook::default()
     };
     // A pass held back decides no cap: the share-cap line of an earlier pass no longer holds.
@@ -8969,20 +9007,31 @@ async fn miner_brain(
         last_pass = std::time::Instant::now();
         // PAGE lines logged since the last tick (only collected in TUI mode, where the log file is
         // all the operator would otherwise see of them), each shown again at most every 10 minutes.
-        for msg in take_pages() {
-            let now = std::time::Instant::now();
-            if pages_shown
-                .get(&msg)
-                .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(600))
-            {
-                if pages_shown.len() >= 256 {
-                    pages_shown.clear();
+        // Each also stays on the banner until acknowledged (`[A]` or `zkminer status --ack`).
+        let pages = take_pages();
+        if !pages.is_empty() {
+            let mut s = state.write().await;
+            for (at, msg) in pages {
+                let msg = zkminer_chain::programs::sanitize_log(&msg);
+                s.note_active_page(at, msg.clone());
+                let now = std::time::Instant::now();
+                if pages_shown
+                    .get(&msg)
+                    .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(600))
+                {
+                    if pages_shown.len() >= 256 {
+                        pages_shown.clear();
+                    }
+                    pages_shown.insert(msg.clone(), now);
+                    s.add_log_logged(LogLevel::Error, msg);
                 }
-                pages_shown.insert(msg.clone(), now);
-                state
-                    .write()
-                    .await
-                    .add_log_logged(LogLevel::Error, zkminer_chain::programs::sanitize_log(&msg));
+            }
+        }
+        // Acknowledged elsewhere (`zkminer status --ack`): off the banner here too.
+        if !state.read().await.active_pages.is_empty() {
+            if let Some(ack) = state.read().await.page_ack {
+                let acked = tokio::task::spawn_blocking(ack.read).await.unwrap_or(0);
+                state.write().await.drop_acked_pages(acked);
             }
         }
 
@@ -9564,14 +9613,17 @@ async fn miner_brain(
 
         if paused || held_locks_only() || open_jobs.is_empty() {
             if paused || held_locks_only() {
-                let why = if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
-                    "shutting down"
+                let (code, why) = if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                    ("STOPPING", "shutting down")
                 } else if held_locks_only() {
-                    "the lock journal could not be loaded: only the locks held are driven"
+                    (
+                        "JOURNAL",
+                        "the lock journal could not be loaded: only the locks held are driven",
+                    )
                 } else {
-                    "paused (p in the dashboard resumes)"
+                    ("PAUSED", "paused (p in the dashboard resumes)")
                 };
-                publish_claim_hold(&state, why.into(), &mut last_claim_summary).await;
+                publish_claim_hold(&state, code, why.into(), &mut last_claim_summary).await;
             } else {
                 // Nothing open: no share cap holds anything back.
                 set_cap_limit(&state, None).await;
@@ -9782,6 +9834,7 @@ async fn miner_brain(
                 );
                 publish_claim_hold(
                     &state,
+                    "MEMORY",
                     format!("host memory under pressure ({avail_gib:.1} GiB free)"),
                     &mut last_claim_summary,
                 )
@@ -9805,6 +9858,7 @@ async fn miner_brain(
                 );
                 publish_claim_hold(
                     &state,
+                    "MEMORY",
                     format!("host memory critical ({avail_gib:.1} GiB free)"),
                     &mut last_claim_summary,
                 )
@@ -9837,6 +9891,7 @@ async fn miner_brain(
         if needing_card(&in_flight, &proved) >= claim_ceiling {
             publish_claim_hold(
                 &state,
+                zkminer_tui::state::HELD_FULL,
                 // The claim limit, not the cards: jobs beyond the cards wait for one.
                 format!(
                     "{} job(s) being claimed or proven, the most it takes at once ({}); more as \
@@ -9881,6 +9936,7 @@ async fn miner_brain(
             }
             publish_claim_hold(
                 &state,
+                "NONCE",
                 format!(
                     "a transaction is stuck at nonce {:?}; held jobs continue",
                     client.jammed_nonce()
@@ -9894,7 +9950,7 @@ async fn miner_brain(
         // A lock of this prover was slashed, or its stake fell unexplained (`slash_latch`): no new
         // collateral until the operator clears it. Held locks continue.
         if let Some(why) = slash_latch::hold_reason() {
-            publish_claim_hold(&state, why, &mut last_claim_summary).await;
+            publish_claim_hold(&state, "LATCH", why, &mut last_claim_summary).await;
             continue;
         }
 
@@ -9930,6 +9986,7 @@ async fn miner_brain(
             if pause_seen.is_some_and(|(_, p)| p) {
                 publish_claim_hold(
                     &state,
+                    "PROTOCOL",
                     "the protocol is paused on-chain".into(),
                     &mut last_claim_summary,
                 )
@@ -9998,6 +10055,7 @@ async fn miner_brain(
                     clock_skew_held = true;
                     publish_claim_hold(
                         &state,
+                        "CLOCK",
                         format!("clock skew — {why}"),
                         &mut last_claim_summary,
                     )
@@ -10099,6 +10157,7 @@ async fn miner_brain(
                 }
                 publish_claim_hold(
                     &state,
+                    "GAS",
                     format!(
                         "not enough ETH for gas: have {}, need {} for {held} held fulfil(s) plus one \
                          claim; send ETH to {address}",
@@ -10159,6 +10218,7 @@ async fn miner_brain(
                 }
                 publish_claim_hold(
                     &state,
+                    "RATE-LIMIT",
                     "the RPC is rate-limiting this miner; backing off".into(),
                     &mut last_claim_summary,
                 )
@@ -10202,6 +10262,7 @@ async fn miner_brain(
                 }
                 publish_claim_hold(
                     &state,
+                    "STALE",
                     format!(
                         "chain data is stale (no successful refresh in {}s; is the RPC failing?)",
                         CLAIM_FRESHNESS_MAX.as_secs()
@@ -10213,14 +10274,11 @@ async fn miner_brain(
             }
         }
 
-        // The startup benchmark has the cards. Held-lock recovery is not behind this.
-        if state.read().await.startup_benchmark_pending {
-            publish_claim_hold(
-                &state,
-                "the startup benchmark is still running".into(),
-                &mut last_claim_summary,
-            )
-            .await;
+        // A benchmark has the cards (the startup one, or one run from the Benchmark screen), or
+        // waits for them. Held-lock recovery is not behind this.
+        let benchmark_hold = state.read().await.benchmark_hold();
+        if let Some(why) = benchmark_hold {
+            publish_claim_hold(&state, "BENCHMARK", why.into(), &mut last_claim_summary).await;
             continue;
         }
 
@@ -10251,6 +10309,7 @@ async fn miner_brain(
                 // No benchmarks yet — evaluator can't make a safe decision.
                 publish_claim_hold(
                     &state,
+                    "NO-BENCHMARK",
                     "no benchmark results yet (run `zkminer benchmark --calibrate` with the miner stopped)".into(),
                     &mut last_claim_summary,
                 )
@@ -25394,7 +25453,7 @@ mod r2_sizing_tests {
         let paged = |n: usize| {
             let q = PAGES.lock().unwrap_or_else(|p| p.into_inner());
             q.iter()
-                .filter(|p| p.contains("ESTIMATE-OVERRUN") && p.contains(slot))
+                .filter(|(_, p)| p.contains("ESTIMATE-OVERRUN") && p.contains(slot))
                 .count()
                 == n
         };

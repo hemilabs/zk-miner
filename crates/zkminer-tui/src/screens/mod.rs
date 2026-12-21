@@ -1,5 +1,6 @@
 pub mod benchmark;
 pub mod dashboard;
+pub mod help;
 pub mod job_detail;
 pub mod jobs;
 pub mod logs;
