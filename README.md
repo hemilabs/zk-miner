@@ -880,7 +880,11 @@ measure workers and RPC budget the WOULD CLAIM decisions use, so on a busy marke
 come a tick or two later than a real miner's would, and the per-job reports can lag well
 behind the market.
 
-Verbosity is `-v`/`-vv`, before or after the subcommand (`RUST_LOG` is ignored). Where logs go
+Verbosity is `-v`/`-vv`/`-vvv`, before or after the subcommand. Without `-v`, `RUST_LOG` is honoured
+when set (`RUST_LOG=zkminer=debug,warn`; one that does not parse is warned about and the default
+used); `-v` overrides it. The dashboard's activity lines are logged too (at their level, a line
+the miner has already logged once only), so a headless run and the log file show the same events
+as the Logs screen. Where logs go
 depends on the command: the dashboard (`zkminer run`) writes them only to
 `~/.zkminer/logs/zkminer.log.<date>` (a new file each day, UTC), a headless run to stderr and that
 file, and every other command to stderr only, so `zkminer benchmark --json` on stdout stays

@@ -548,7 +548,7 @@ async fn run_streaming_gpu_benchmark(state: SharedState) {
     // fail a run in which another card measured; say which.
     for line in benchmark::describe_not_benchmarked(&suite.not_benchmarked) {
         tracing::warn!("{line}");
-        s.add_log(LogLevel::Warn, line);
+        s.add_log_logged(LogLevel::Warn, line);
     }
 
     // A run that produced no GPU rows must not overwrite ones that had them, and must never be
@@ -570,7 +570,7 @@ async fn run_streaming_gpu_benchmark(state: SharedState) {
             "GPU benchmark produced no device rows — keeping the previous results and NOT saving, \
              rather than persisting a suite that prices every card at 0W"
         );
-        s.add_log(
+        s.add_log_logged(
             LogLevel::Warn,
             "GPU benchmark produced no results — see the log; press [b] on this screen to retry",
         );
@@ -644,17 +644,17 @@ fn report_unusable_benchmark(
     if suite.failed() {
         let message = "Benchmark FAILED: previous results kept, nothing saved";
         tracing::error!("{message}");
-        s.add_log(LogLevel::Error, message);
+        s.add_log_logged(LogLevel::Error, message);
         for line in zkminer_prover::benchmark::describe_failures(&suite.failures) {
             tracing::error!("{line}");
-            s.add_log(LogLevel::Error, line);
+            s.add_log_logged(LogLevel::Error, line);
         }
     } else {
         let message =
             "No prover worker answered: the benchmark would be SIMULATED, so nothing was \
                        measured or saved. Install a prover worker and press [b] again";
         tracing::warn!("{message}");
-        s.add_log(LogLevel::Warn, message);
+        s.add_log_logged(LogLevel::Warn, message);
     }
 }
 
@@ -682,7 +682,7 @@ pub async fn start_benchmark_if_incomplete(state: &SharedState, show: bool) {
         let missing: Vec<String> = missing.iter().map(|(d, b)| format!("{d}/{b}")).collect();
         let message = format!("Benchmarking: no saved results for {}", missing.join(", "));
         tracing::info!("{message}");
-        s.add_log(LogLevel::Info, message);
+        s.add_log_logged(LogLevel::Info, message);
     }
 
     let state = state.clone();
@@ -702,7 +702,7 @@ pub async fn start_benchmark_if_incomplete(state: &SharedState, show: bool) {
             .collect();
         for row in rows {
             tracing::info!("Benchmark result: {row}");
-            s.add_log(LogLevel::Success, row);
+            s.add_log_logged(LogLevel::Success, row);
         }
     });
 }
@@ -729,7 +729,7 @@ async fn run_full_benchmark(state: SharedState) {
         }
         for line in benchmark::describe_not_benchmarked(&suite.not_benchmarked) {
             tracing::warn!("{line}");
-            s.add_log(LogLevel::Warn, line);
+            s.add_log_logged(LogLevel::Warn, line);
         }
         benchmark::save_benchmark(&suite);
         s.add_log(

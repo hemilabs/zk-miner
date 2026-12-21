@@ -4632,7 +4632,7 @@ pub async fn run(
         {
             let mut st = state.write().await;
             for line in &attention {
-                st.add_log(zkminer_tui::state::LogLevel::Warn, line.clone());
+                st.add_log_logged(zkminer_tui::state::LogLevel::Warn, line.clone());
             }
         }
         // On the splash, a few seconds each: the first three, then a pointer to the rest. A worker
@@ -4739,7 +4739,7 @@ pub async fn run(
         if let Some(suite) = load_cached_benchmark() {
             let score = zkminer_prover::benchmark::format_mzkops(suite.zkops);
             tracing::info!("Loaded cached benchmarks ({score})");
-            s.add_log(
+            s.add_log_logged(
                 LogLevel::Info,
                 format!("Loaded cached benchmarks ({score})"),
             );
@@ -4759,7 +4759,7 @@ pub async fn run(
         );
         if let Some(warning) = &concurrency.warning {
             tracing::warn!("{warning}");
-            s.add_log(LogLevel::Warn, warning.clone());
+            s.add_log_logged(LogLevel::Warn, warning.clone());
         }
         tracing::info!("{}", concurrency.info);
         let resolved = concurrency.value;
@@ -4783,7 +4783,7 @@ pub async fn run(
         s.chain_id = config.chain.chain_id;
         if let Some(banner) = config.dev_mode_banner() {
             s.dev_private_network = true;
-            s.add_log(LogLevel::Warn, banner.to_string());
+            s.add_log_logged(LogLevel::Warn, banner.to_string());
         }
 
         // Hydrate head + ETH/HEMI balances + stake + prover-stats in
@@ -4834,7 +4834,7 @@ pub async fn run(
                              ({locked} locked). The miner may be unable to claim jobs — stake more, or \
                              wait for locked collateral to release."
                         );
-                        s.add_log(
+                        s.add_log_logged(
                             LogLevel::Warn,
                             format!("Low available collateral: {avail}/{total} HEMI free ({locked} locked)"),
                         );
@@ -5127,7 +5127,7 @@ pub async fn run(
                 }
                 MonitorEvent::Error(msg) => {
                     tracing::warn!("Monitor error: {}", msg);
-                    s.add_log(LogLevel::Error, format!("Monitor: {}", msg));
+                    s.add_log_logged(LogLevel::Error, format!("Monitor: {}", msg));
                 }
                 _ => {}
             }
@@ -8981,7 +8981,7 @@ async fn miner_brain(
                 state
                     .write()
                     .await
-                    .add_log(LogLevel::Error, zkminer_chain::programs::sanitize_log(&msg));
+                    .add_log_logged(LogLevel::Error, zkminer_chain::programs::sanitize_log(&msg));
             }
         }
 
@@ -9197,7 +9197,7 @@ async fn miner_brain(
                     tracing::error!("{msg}");
                 } else {
                     tracing::warn!("{msg}");
-                    state.write().await.add_log(level, msg);
+                    state.write().await.add_log_logged(level, msg);
                 }
             }
         }
@@ -9214,7 +9214,7 @@ async fn miner_brain(
                         "sp1.groth16.v1 verified (adapter {adapter}) — SP1 jobs can be claimed"
                     );
                     tracing::warn!("{msg}");
-                    state.write().await.add_log(LogLevel::Warn, msg);
+                    state.write().await.add_log_logged(LogLevel::Warn, msg);
                 }
                 Err(e) if was_sp1 && !sp1_adapter_verified() => tracing::error!(
                     "PAGE: sp1.groth16.v1 no longer verifies ({e:#}) — not claiming SP1 jobs; held \
@@ -9248,7 +9248,7 @@ async fn miner_brain(
                     tracing::error!("{msg}");
                 } else {
                     tracing::warn!("{msg}");
-                    state.write().await.add_log(level, msg);
+                    state.write().await.add_log_logged(level, msg);
                 }
             }
         }
@@ -10005,7 +10005,7 @@ async fn miner_brain(
                 None if clock_skew_held => {
                     let msg = "clock skew cleared — claiming resumes".to_string();
                     tracing::info!("{msg}");
-                    state.write().await.add_log(LogLevel::Info, msg);
+                    state.write().await.add_log_logged(LogLevel::Info, msg);
                     clock_skew_held = false;
                 }
                 None => {}
@@ -10080,7 +10080,7 @@ async fn miner_brain(
                         fmt_eth(need.saturating_sub(have), true),
                     );
                     tracing::error!("{msg}");
-                    state.write().await.add_log(LogLevel::Error, msg);
+                    state.write().await.add_log_logged(LogLevel::Error, msg);
                 } else if tick_count.is_multiple_of(WEDGE_CHECK_TICKS) {
                     tracing::warn!(
                         "FUNDS-SHORT: {address} holds {}, under the {} that {held} held fulfil(s) \
@@ -10147,7 +10147,7 @@ async fn miner_brain(
                         in_flight.len(),
                     );
                     let mut s = state.write().await;
-                    s.add_log(
+                    s.add_log_logged(
                         LogLevel::Warn,
                         format!(
                             "RPC rate-limited — pausing new claims ({} open job(s) waiting)",
@@ -10941,7 +10941,7 @@ async fn miner_brain(
                                 state
                                     .write()
                                     .await
-                                    .add_log(LogLevel::Warn, detail.to_string());
+                                    .add_log_logged(LogLevel::Warn, detail.to_string());
                             } else {
                                 let detail = "Not claiming risc0 jobs: no enabled card here has a risc0 \
                                           job size. A card with under 6.5 GiB of VRAM (14 GiB on \
@@ -10954,7 +10954,7 @@ async fn miner_brain(
                                 state
                                     .write()
                                     .await
-                                    .add_log(LogLevel::Warn, detail.to_string());
+                                    .add_log_logged(LogLevel::Warn, detail.to_string());
                             }
                         }
                         declines.note(
@@ -11028,7 +11028,7 @@ async fn miner_brain(
                             if let Some(line) = sp1_metal_pause_note(backend, sp1_pause.as_deref())
                             {
                                 tracing::warn!("{line}");
-                                state.write().await.add_log(
+                                state.write().await.add_log_logged(
                                     if sp1_pause.is_some() {
                                         LogLevel::Warn
                                     } else {
@@ -11160,7 +11160,7 @@ async fn miner_brain(
                                     // is not reading — so the gate that actually fires on this box
                                     // produced nothing at all on the dashboard, while the job list
                                     // showed "Queued (waiting for GPU)" about idle cards.
-                                    state.write().await.add_log(LogLevel::Warn, detail);
+                                    state.write().await.add_log_logged(LogLevel::Warn, detail);
                                 }
                                 declines.note(
                                     jid,
@@ -11588,7 +11588,7 @@ async fn miner_brain(
                                 },
                             );
                             tracing::warn!("{detail}");
-                            state.write().await.add_log(LogLevel::Warn, detail);
+                            state.write().await.add_log_logged(LogLevel::Warn, detail);
                         }
                         continue;
                     }
@@ -12911,7 +12911,7 @@ async fn miner_brain(
                             )
                         );
                         let mut st = state.write().await;
-                        st.add_log(
+                        st.add_log_logged(
                             LogLevel::Warn,
                             format!(
                                 "Only {fundable}/{wanted} GPU slots fundable — run \
@@ -12959,7 +12959,7 @@ async fn miner_brain(
                         needed_hemi,
                     );
                     let mut s = state.write().await;
-                    s.add_log(
+                    s.add_log_logged(
                         LogLevel::Warn,
                         format!(
                             "Insufficient collateral: {avail_hemi} HEMI spendable now, cheapest of {collateral_blocked_count} blocked job(s) needs {needed_hemi} HEMI"
@@ -13791,7 +13791,7 @@ fn spawn_lifecycle_task(
             tracing::error!("Job {} lifecycle error: {emsg}", short_id(jid));
             {
                 let mut s = state.write().await;
-                s.add_log(
+                s.add_log_logged(
                     zkminer_tui::state::LogLevel::Error,
                     format!("Job {} failed: {emsg}", short_id(jid)),
                 );
@@ -14467,7 +14467,7 @@ async fn process_job_lifecycle(
                         if !keep {
                             s.open_jobs.retain(|j| j.info.job_id != job_id);
                         }
-                        s.add_log(
+                        s.add_log_logged(
                             LogLevel::Info,
                             format!(
                                 "Claim of {} refused ({tag}): {}",
@@ -15149,7 +15149,7 @@ async fn process_job_lifecycle(
                             short_id(job_id)
                         );
                         tracing::warn!("{detail}");
-                        state.write().await.add_log(LogLevel::Warn, detail);
+                        state.write().await.add_log_logged(LogLevel::Warn, detail);
                     }
                     attempt = attempt.saturating_sub(1);
                     tokio::time::sleep(no_card_wait(deadline_proof_budget(lock_deadline))).await;
@@ -16047,7 +16047,7 @@ async fn process_job_lifecycle(
                 j.prover_backend = slot.clone();
             }
         }
-        s.add_log(
+        s.add_log_logged(
             LogLevel::Success,
             format!(
                 "Proof done for {} on {} ({:.1}s, {} cycles)",
@@ -19475,7 +19475,7 @@ async fn release_and_clean_with_nonce(
                         let mut s = state.write().await;
                         s.record_finished(job_id, MinerJobStatus::Slashed { by_us: true });
                         s.active_jobs.retain(|j| j.info.job_id != job_id);
-                        s.add_log(LogLevel::Warn, detail);
+                        s.add_log_logged(LogLevel::Warn, detail);
                         return;
                     }
                     Ok(false) => tracing::info!(

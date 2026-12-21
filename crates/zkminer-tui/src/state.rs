@@ -1635,15 +1635,27 @@ impl MinerState {
         gpu.benchmark_device_id(suite)
     }
 
-    /// Records why workers could not start, where the operator will see it.
+    /// Records why workers could not start, where the operator will see it. (The worker pool
+    /// logged each one when it happened.)
     pub fn note_startup_problems(&mut self, problems: &[String]) {
         for problem in problems {
-            self.add_log(LogLevel::Error, problem.clone());
+            self.add_log_logged(LogLevel::Error, problem.clone());
         }
         self.startup_problems = problems.to_vec();
     }
 
+    /// Adds a line to the dashboard's activity log and logs it through `tracing` at the matching
+    /// level (Success as INFO), so a headless run and the log file have it too. A caller that has
+    /// just logged the same event itself uses [`Self::add_log_logged`], so the log does not say
+    /// it twice.
     pub fn add_log(&mut self, level: LogLevel, message: impl Into<String>) {
+        let message = message.into();
+        trace_activity(level, &message);
+        self.add_log_logged(level, message);
+    }
+
+    /// Adds a line to the dashboard's activity log only: for a line its caller has already logged.
+    pub fn add_log_logged(&mut self, level: LogLevel, message: impl Into<String>) {
         self.activity_log.push_back(ActivityEntry {
             timestamp: chrono::Utc::now(),
             level,
@@ -1657,10 +1669,84 @@ impl MinerState {
     }
 }
 
+/// The `tracing` event [`MinerState::add_log`] emits for an activity line. Not for a `PAGE` line:
+/// a page is logged by its caller as an ERROR or WARN that the miner's log layer forwards to the
+/// dashboard and `pages.log`, and logging it again here would page it twice.
+fn trace_activity(level: LogLevel, message: &str) {
+    if message.starts_with("PAGE") {
+        return;
+    }
+    match level {
+        LogLevel::Error => tracing::error!("{message}"),
+        LogLevel::Warn => tracing::warn!("{message}"),
+        LogLevel::Info | LogLevel::Success => tracing::info!("{message}"),
+    }
+}
+
 pub type SharedState = Arc<RwLock<MinerState>>;
 
 pub fn new_shared_state() -> SharedState {
     Arc::new(RwLock::new(MinerState::default()))
+}
+
+#[cfg(test)]
+mod activity_log_tests {
+    use super::{LogLevel, MinerState};
+    use std::sync::{Arc, Mutex};
+
+    /// Records each event's level and message.
+    struct Capture(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Msg(String);
+            impl tracing::field::Visit for Msg {
+                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    if f.name() == "message" {
+                        self.0 = format!("{v:?}");
+                    }
+                }
+            }
+            let mut m = Msg(String::new());
+            event.record(&mut m);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), m.0));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// `add_log` shows the line and logs it at its level; `add_log_logged` and a PAGE line only
+    /// show it.
+    #[test]
+    fn add_log_also_logs_once() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut s = MinerState::default();
+        tracing::subscriber::with_default(Capture(seen.clone()), || {
+            s.add_log(LogLevel::Warn, "a warning");
+            s.add_log(LogLevel::Success, "done");
+            s.add_log_logged(LogLevel::Error, "logged by the caller");
+            s.add_log(LogLevel::Error, "PAGE: already paged");
+        });
+        assert_eq!(s.activity_log.len(), 4);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (tracing::Level::WARN, "a warning".to_string()),
+                (tracing::Level::INFO, "done".to_string()),
+            ]
+        );
+    }
 }
 
 #[cfg(test)]

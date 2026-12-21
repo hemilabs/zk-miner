@@ -3400,7 +3400,7 @@ impl WitnessRuntime {
                 prover_backend: String::new(),
                 estimated_cycles: c.cycles(),
             });
-            s.add_log(
+            s.add_log_logged(
                 LogLevel::Success,
                 format!("Witness job {} claimed", short(jid)),
             );
@@ -3513,7 +3513,7 @@ impl WitnessRuntime {
                 );
                 let mut s = self.state.write().await;
                 s.active_jobs.retain(|j| j.info.job_id != jid);
-                s.add_log(
+                s.add_log_logged(
                     LogLevel::Warn,
                     format!(
                         "Witness job {} kept: {}",
@@ -3535,7 +3535,7 @@ impl WitnessRuntime {
                     "witness lock {} failed after the lock ({msg}); releasing",
                     short(jid)
                 );
-                self.state.write().await.add_log(
+                self.state.write().await.add_log_logged(
                     LogLevel::Error,
                     format!("Witness job {} failed: {msg}", short(jid)),
                 );
@@ -4624,7 +4624,7 @@ impl WitnessRuntime {
                     s.completed_jobs.drain(0..excess);
                 }
             }
-            s.add_log(
+            s.add_log_logged(
                 LogLevel::Success,
                 format!("Witness job {} fulfilled on-chain", short(jid)),
             );
