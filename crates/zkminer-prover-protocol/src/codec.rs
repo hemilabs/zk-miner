@@ -1196,6 +1196,68 @@ mod tests {
         const _: () = assert!(PROTOCOL_VERSION >= 16);
     }
 
+    /// The SP1 execute's request and response are frames of their own: each round-trips, with and
+    /// without its options, and neither decodes as the risc0 frame of the same role (a worker of the
+    /// other zkVM handed one fails to read it rather than run something else).
+    #[test]
+    fn an_sp1_witness_execute_request_and_response_round_trip() {
+        use crate::types::{
+            Sp1WitnessExecuteRequest, Sp1WitnessExecuteResponse, WitnessExecuteRequest,
+            WitnessExecuteResponse,
+        };
+        let req = Sp1WitnessExecuteRequest {
+            elf: vec![0x7f, b'E', b'L', b'F'],
+            prefix: vec![9; 64],
+            w_len: 12,
+            input_sha256: [1; 32],
+            proof_nonce: None,
+            max_cycles: Some(1 << 30),
+        };
+        let nonce = Sp1WitnessExecuteRequest {
+            prefix: vec![],
+            proof_nonce: Some([1, 2, 3, u32::MAX]),
+            max_cycles: None,
+            ..req.clone()
+        };
+        for r in [&req, &nonce] {
+            let mut buf = Vec::new();
+            write_message(&mut buf, r).unwrap();
+            let got: Sp1WitnessExecuteRequest = read_message(&mut Cursor::new(&buf)).unwrap();
+            assert_eq!(&got, r);
+            assert!(
+                read_message::<_, WitnessExecuteRequest>(&mut Cursor::new(&buf)).is_err(),
+                "an SP1 request must not decode as a risc0 one"
+            );
+        }
+
+        let resp = Sp1WitnessExecuteResponse {
+            public_values: vec![5; 8],
+            public_values_len: 8,
+            public_values_sha256: [4; 32],
+            exit_code: 0,
+            cycles: 123_456,
+            peak_host_bytes: 1 << 30,
+            sdk_version: "sp1-sdk v6.0.0".to_string(),
+            worker_version: "0.1.0".to_string(),
+        };
+        let halted = Sp1WitnessExecuteResponse {
+            public_values: vec![],
+            public_values_len: 0,
+            exit_code: u64::MAX,
+            ..resp.clone()
+        };
+        for r in [&resp, &halted] {
+            let mut buf = Vec::new();
+            write_message(&mut buf, r).unwrap();
+            let got: Sp1WitnessExecuteResponse = read_message(&mut Cursor::new(&buf)).unwrap();
+            assert_eq!(&got, r);
+            assert!(
+                read_message::<_, WitnessExecuteResponse>(&mut Cursor::new(&buf)).is_err(),
+                "an SP1 response must not decode as a risc0 one"
+            );
+        }
+    }
+
     /// v17 gave `Benchmark` the segment size a risc0 card's suite is proved at: every value
     /// round-trips, `None` included (the default size), and the programs keep their place.
     #[test]

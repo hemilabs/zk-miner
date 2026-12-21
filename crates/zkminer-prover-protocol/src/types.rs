@@ -843,6 +843,60 @@ pub struct WitnessExecuteResponse {
     pub worker_version: String,
 }
 
+/// What a sandboxed SP1 witness execute runs: the guest once, on `prefix ‖ W` (the journal-prefix
+/// marker) or on `W` with the job's proof nonce (the proof-nonce marker), as one stdin element.
+///
+/// The SP1 worker's `--witness-execute` mode reads it on fd 0 (Windows: the request handle), with
+/// the same channels, build handshake and [`WitnessExecuteFailure`] exit codes as the risc0 CPU
+/// worker's ([`WITNESS_EXECUTE_ARG`]); `W` is read from fd [`WITNESS_EXECUTE_W_FD`]. A frame of its
+/// own, not a [`WitnessExecuteRequest`]: SP1 has no segment size, keccak po2 or `sys_rand` seed, and
+/// a risc0 worker handed this frame fails to decode it rather than run it as something else. Like
+/// the risc0 frames it is not part of the IPC stream, and ships with the workers (protocol 22).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sp1WitnessExecuteRequest {
+    /// The guest ELF.
+    pub elf: Vec<u8>,
+    /// Prepended to `W`: 0 or 64 bytes (see [`WitnessProve::prefix`]). Empty when `proof_nonce` is
+    /// set: the two markers bind the job in different ways, never both.
+    pub prefix: Vec<u8>,
+    /// `|W|`: fd 3's size must be exactly this.
+    pub w_len: u64,
+    /// `sha256(prefix ‖ W)`: the worker refuses any other input ([`WitnessExecuteFailure::InputMismatch`]).
+    pub input_sha256: [u8; 32],
+    /// The proof nonce the job is proven with under the proof-nonce marker
+    /// (`getProofNonce(jobId, job.prover)` as SP1's four words), which the execution carries as a
+    /// proof does; `None`: SP1's default (zero), for a job without that marker.
+    pub proof_nonce: Option<[u32; 4]>,
+    /// A cap in SP1 proving-cost units (SP1's gas, as the measure path and every SP1 cycle figure
+    /// count; [`Sp1WitnessExecuteResponse::cycles`]); `None` = no cap beyond the launcher's timeout
+    /// and the sandbox's limits.
+    pub max_cycles: Option<u64>,
+}
+
+/// The answer to an [`Sp1WitnessExecuteRequest`]: one frame on fd 1 (Windows: the response handle).
+/// A guest that halted with a non-zero exit code is answered (with its code), as a risc0 guest
+/// that did not halt with 0 is; one whose public values are committed under another digest than
+/// SHA-256 (which the on-chain verifier refuses) is [`WitnessExecuteFailure::Unprovable`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sp1WitnessExecuteResponse {
+    /// The public values (the job's journal): empty when longer than [`EXECUTE_JOURNAL_MAX_BYTES`].
+    pub public_values: Vec<u8>,
+    pub public_values_len: u32,
+    /// `sha256` of the full public values.
+    pub public_values_sha256: [u8; 32],
+    /// The guest's exit code: only 0 is provable.
+    pub exit_code: u64,
+    /// What the execution costs to prove: SP1's gas (the measure path's `sp1_proving_cost`), or its
+    /// instruction count where no gas was computed.
+    pub cycles: u64,
+    /// The worker's peak resident set (Windows: peak working set) after the execution, in bytes.
+    /// SP1's portable executor runs the guest in the worker, so this is the execution's footprint.
+    pub peak_host_bytes: u64,
+    /// The executor's build, as the binary's `Hello` and its build handshake name it.
+    pub sdk_version: String,
+    pub worker_version: String,
+}
+
 /// How a sandboxed witness execute failed, as its exit code: never parsed from text (its stderr can
 /// carry guest-controlled bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -851,13 +905,15 @@ pub enum WitnessExecuteFailure {
     BadRequest,
     /// `W`'s length or `sha256(prefix ‖ W)` differs from the request.
     InputMismatch,
-    /// risc0 refused the ELF.
+    /// risc0 (or, for an [`Sp1WitnessExecuteRequest`], SP1) refused the ELF.
     InvalidElf,
     /// The execution failed: a guest panic or trap, an execution the pinned risc0 refuses because no
-    /// proof of it could verify, or a keccak request that does not match its input.
+    /// proof of it could verify, or a keccak request that does not match its input. SP1: the
+    /// executor stopped with an error.
     GuestFault,
     /// The guest halted with code 0, but no proof of the run can verify: no output, or an
-    /// assumption other than its keccak root.
+    /// assumption other than its keccak root. SP1: its public values are committed under a digest
+    /// other than SHA-256.
     Unprovable,
     /// [`Self::Unprovable`] for a known cause: an assumption under the control root of an older
     /// risc0-circuit-recursion (4.0 or 4.1), which a guest built with risc0-zkvm older than 3.2 names
@@ -915,7 +971,7 @@ impl WitnessExecuteFailure {
         match self {
             Self::BadRequest => "the request or W's descriptor is malformed",
             Self::InputMismatch => "W's length or sha256(prefix ‖ W) is not the request's",
-            Self::InvalidElf => "risc0 refused the ELF",
+            Self::InvalidElf => "the zkVM (risc0 or SP1) refused the ELF",
             Self::GuestFault => {
                 "the execution failed: a guest panic or trap, an execution no proof of which could \
                  verify, or a keccak request that does not match its input"
