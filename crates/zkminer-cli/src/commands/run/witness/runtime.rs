@@ -803,9 +803,9 @@ pub(crate) struct WitnessRuntime {
     /// The brain's view of the cards, each tick: inline jobs still needing a card, and the cap.
     cards: Mutex<Option<(usize, usize)>>,
     /// The cards (benchmark device ids) inline risc0 jobs are proving on, each tick (the brain's
-    /// view): busy for a risc0 witness claim.
+    /// view). Busy for every witness claim, of either backend ([`Self::busy_cards_now`]).
     busy_cards: Mutex<Vec<String>>,
-    /// The same for inline SP1 jobs: busy for an SP1 witness claim.
+    /// The same for inline SP1 jobs: as busy, for a claim of either backend.
     busy_sp1_cards: Mutex<Vec<String>>,
     /// Jobs whose claim found no card it could take or queue for ([`take_card`]): their deferral
     /// ends as a card frees ([`WitnessRuntime::wake_card_waits`]), not after its fixed retry.
@@ -1638,16 +1638,25 @@ impl WitnessRuntime {
             .count()
     }
 
+    /// The cards inline proofs hold, of either backend: a device id names a physical card
+    /// (`benchmark_device_id` drops the backend), and the dispatcher's per-card lock runs a risc0
+    /// and an SP1 proof on one card one after the other, so a card proving an inline proof of the
+    /// other backend is as busy for a witness claim as one proving its own.
+    fn busy_cards_now(&self) -> Vec<String> {
+        let mut busy = lock(&self.busy_cards).clone();
+        for c in lock(&self.busy_sp1_cards).iter() {
+            if !busy.contains(c) {
+                busy.push(c.clone());
+            }
+        }
+        busy
+    }
+
     /// [`take_card`] on this runtime's tasks and the brain's latest view of the cards, for a job
     /// with `gate`'s terms. A job it turns away waits for a card to free ([`Self::wake_card_waits`]).
     fn take_card(&self, jid: B256, gate: &GateOk) -> bool {
         let cards = *lock(&self.cards);
-        // The cards inline proofs of the job's own backend hold.
-        let busy = if is_sp1_proof_system(gate.proof_system_id) {
-            lock(&self.busy_sp1_cards).clone()
-        } else {
-            lock(&self.busy_cards).clone()
-        };
+        let busy = self.busy_cards_now();
         let queue = QueueTerms {
             window: gate.window,
             wait_secs: queue_wait_secs(self.proving_timeout().as_secs()),
@@ -7304,11 +7313,17 @@ mod tests {
             !rt.verdict_holds(&store, jid).await,
             "the witness lock ended"
         );
-        // An inline SP1 proof's card ending wakes it as well, and the SP1 cards are kept apart
-        // from the risc0 ones (an SP1 witness claim reads only them).
+        // An inline SP1 proof's card ending wakes it as well. A card busy with an inline proof of
+        // either backend is busy for every witness claim (one physical card, one card line).
         rt.note_cards(0, 2, Vec::new(), gpu.clone());
         assert_eq!(*lock(&rt.busy_sp1_cards), gpu);
         assert!(lock(&rt.busy_cards).is_empty());
+        assert_eq!(rt.busy_cards_now(), gpu);
+        rt.note_cards(0, 2, gpu.clone(), vec!["gpu0".into(), "gpu1".into()]);
+        assert_eq!(rt.busy_cards_now(), vec!["gpu0".to_string(), "gpu1".into()]);
+        rt.note_cards(0, 2, gpu.clone(), Vec::new());
+        assert_eq!(rt.busy_cards_now(), gpu);
+        rt.note_cards(0, 2, Vec::new(), gpu.clone());
         lock(&rt.card_waits).insert(jid);
         rt.record_verdict(jid, Address::ZERO, SkipReason::NotAdmitted, "no card")
             .await;
