@@ -130,3 +130,44 @@ fn first_run_has_no_log_directory_error() {
     assert!(home.join(".zkminer/logs").is_dir());
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// No implicit network: without a config, the chain commands stop and name `zkminer init`; a
+/// `--config` path that does not exist is an error for any command; a misspelt key stops `status`.
+#[test]
+fn a_missing_or_misspelt_config_stops_chain_commands() {
+    let home = fresh_home("noconfig");
+    for args in [
+        &["status"][..],
+        &["stake", "1", "--dry-run"],
+        &["withdraw", "--dry-run"],
+    ] {
+        let out = zkminer(&home, args);
+        let (stdout, stderr) = text(&out);
+        assert!(
+            !out.status.success(),
+            "{args:?} succeeded:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stderr.contains("no config at") && stderr.contains("zkminer init"),
+            "{args:?}:\n{stderr}"
+        );
+    }
+    let out = zkminer(&home, &["-c", "nope.toml", "benchmark", "--json"]);
+    let (_, stderr) = text(&out);
+    assert!(
+        !out.status.success() && stderr.contains("nope.toml"),
+        "{stderr}"
+    );
+    assert!(zkminer(&home, &["init"]).status.success());
+    let config = home.join(".zkminer/config.toml");
+    let mut text_cfg = std::fs::read_to_string(&config).unwrap();
+    text_cfg = text_cfg.replacen("[chain]\n", "[chain]\nchainid = 5\n", 1);
+    std::fs::write(&config, text_cfg).unwrap();
+    let out = zkminer(&home, &["status"]);
+    let (_, stderr) = text(&out);
+    assert!(
+        stderr.contains("unknown key [chain] chainid (did you mean chain_id?)"),
+        "{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}

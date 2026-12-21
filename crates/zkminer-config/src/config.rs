@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// Top-level configuration for zkminer.
@@ -30,6 +30,13 @@ pub struct ZkMinerConfig {
     /// Where guest ELFs stored on Hemi as contract code are read. Not written when empty.
     #[serde(default, skip_serializing_if = "ArtifactsConfig::is_empty")]
     pub artifacts: ArtifactsConfig,
+    /// Top-level keys and tables no field reads (a misspelt `[chian]`): reported by
+    /// [`Self::key_issues`], never written back.
+    #[serde(flatten, skip_serializing)]
+    pub unknown: BTreeMap<String, toml::Value>,
+    /// The file this config was read from (`None`: built in code, or the defaults). For messages.
+    #[serde(skip)]
+    pub source: Option<PathBuf>,
 }
 
 /// `[artifacts]`: the endpoint guest ELFs stored on Hemi as contract code (`hemi-code://` storage
@@ -319,11 +326,6 @@ pub struct ChainConfig {
     /// set e.g. 1.0 to force 1 gwei. None = use the provider's automatic pricing.
     #[serde(default)]
     pub gas_price_gwei: Option<f64>,
-    /// Retired: the contracts no longer have a minimum staking age (a stake can claim from the
-    /// block after it lands), so nothing reads this. Still accepted so an old config loads;
-    /// [`ZkMinerConfig::load`] warns that it is ignored, and a save leaves it out.
-    #[serde(default, skip_serializing)]
-    pub min_staking_age_secs: Option<u64>,
     /// How many blocks back to scan on startup for jobs this miner locked but
     /// never fulfilled (crash/restart recovery). None = built-in default (108,150: a lock can
     /// live a 7-day window plus grace, a downtime extension and pause credit — keep it that long).
@@ -378,6 +380,9 @@ pub struct ChainConfig {
     /// Share of the chain limiter that pre-claim reads may use (witness plan §17.6). None = 0.25.
     #[serde(default)]
     pub preclaim_read_share: Option<f64>,
+    /// Keys of `[chain]` no field reads: see [`ZkMinerConfig::key_issues`].
+    #[serde(flatten, skip_serializing)]
+    pub unknown: BTreeMap<String, toml::Value>,
 }
 
 fn default_rpc_url() -> String {
@@ -395,7 +400,6 @@ impl Default for ChainConfig {
             ws_url: None,
             chain_id: default_chain_id(),
             gas_price_gwei: None,
-            min_staking_age_secs: None,
             recovery_lookback_blocks: None,
             monitor_backfill_blocks: None,
             monitor_poll_secs: None,
@@ -405,6 +409,7 @@ impl Default for ChainConfig {
             claim_predicate_jobs: None,
             max_requests_per_sec: None,
             preclaim_read_share: None,
+            unknown: BTreeMap::new(),
         }
     }
 }
@@ -427,6 +432,9 @@ pub struct ContractAddresses {
     /// deployment's for the chain. On a known chain it must be the live one.
     #[serde(default)]
     pub program_registry: String,
+    /// Keys of `[contracts]` no field reads: see [`ZkMinerConfig::key_issues`].
+    #[serde(flatten, skip_serializing)]
+    pub unknown: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -443,6 +451,9 @@ pub struct WalletConfig {
     /// Path to plaintext key file (when key_source = "file")
     #[serde(default)]
     pub key_file_path: Option<String>,
+    /// Keys of `[wallet]` no field reads: see [`ZkMinerConfig::key_issues`].
+    #[serde(flatten, skip_serializing)]
+    pub unknown: BTreeMap<String, toml::Value>,
 }
 
 fn default_key_source() -> String {
@@ -460,6 +471,7 @@ impl Default for WalletConfig {
             key_env_var: default_key_env_var(),
             keystore_path: None,
             key_file_path: None,
+            unknown: BTreeMap::new(),
         }
     }
 }
@@ -577,6 +589,11 @@ pub struct ProverConfig {
     /// (see [`crate::pq::PqConfig`]).
     #[serde(flatten)]
     pub pq: crate::pq::PqConfig,
+    /// Keys of `[prover]` no field reads: see [`ZkMinerConfig::key_issues`]. Declared after `pq`:
+    /// serde hands each flattened field the keys still left, so the `pq_*` keys are taken first
+    /// and only the rest land here.
+    #[serde(flatten, skip_serializing)]
+    pub unknown: BTreeMap<String, toml::Value>,
 }
 
 fn default_max_locked_stake_fraction() -> f64 {
@@ -689,7 +706,244 @@ impl Default for ProverConfig {
             sp1_metal: None,
             max_locked_stake_fraction: default_max_locked_stake_fraction(),
             pq: crate::pq::PqConfig::default(),
+            unknown: BTreeMap::new(),
         }
+    }
+}
+
+/// How strictly a command reads the config: see [`ZkMinerConfig::load_for`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigUse {
+    /// A command that touches the chain (`run`, `stake`, `unstake`, `withdraw`, `status`): a
+    /// missing default file and unknown keys are errors.
+    Chain,
+    /// Every other command: the defaults when the default file is missing, unknown keys WARN.
+    Local,
+    /// A read again of a file already checked at start (the witness kill switch's): nothing logged.
+    Quiet,
+}
+
+/// Keys this release no longer reads, with why: accepted with a WARN ("no longer used"), never an
+/// error, so a config written by an older release still runs.
+const RETIRED_KEYS: &[(&str, &str)] = &[
+    (
+        "chain.min_staking_age_secs",
+        "the contracts no longer have a minimum staking age",
+    ),
+    (
+        "prover.strategy",
+        "every value mined the same; nothing read it",
+    ),
+];
+
+/// The tables (and top-level keys) a config has.
+const TOP_LEVEL_KEYS: &[&str] = &[
+    "chain",
+    "contracts",
+    "wallet",
+    "prover",
+    "witness",
+    "retention",
+    "broker",
+    "dev",
+    "egress",
+    "artifacts",
+];
+
+/// `[chain]`'s keys. (The tables with a catch-all are deserialized as maps, so serde does not list
+/// their fields: these lists are kept by hand, and a test checks them against the structs.)
+const CHAIN_KEYS: &[&str] = &[
+    "rpc_url",
+    "ws_url",
+    "chain_id",
+    "gas_price_gwei",
+    "recovery_lookback_blocks",
+    "monitor_backfill_blocks",
+    "monitor_poll_secs",
+    "fulfill_gas_limit",
+    "fee_ceiling_gwei",
+    "scan_from_block",
+    "claim_predicate_jobs",
+    "max_requests_per_sec",
+    "preclaim_read_share",
+];
+
+/// `[contracts]`'s keys.
+const CONTRACTS_KEYS: &[&str] = &[
+    "hemi_prove",
+    "hemi_prove_staking",
+    "hemi_prove_registry",
+    "hemi_token",
+    "program_registry",
+];
+
+/// `[wallet]`'s keys.
+const WALLET_KEYS: &[&str] = &[
+    "key_source",
+    "key_env_var",
+    "keystore_path",
+    "key_file_path",
+];
+
+/// `[prover]`'s own keys (the `pq_*` ones come from [`crate::pq::PqConfig`]).
+const PROVER_KEYS: &[&str] = &[
+    "max_concurrent_proofs",
+    "queue_horizon_secs",
+    "min_profit_threshold",
+    "deadline_safety_margin",
+    "electricity_cost_kwh",
+    "system_power_watts",
+    "token_price_usd",
+    "gas_cost_usd",
+    "proving_timeout_secs",
+    "benchmark_timeout_secs",
+    "worker_search_paths",
+    "worker_binaries",
+    "risc0_groth16_selector",
+    "risc0_job_po2",
+    "skip_benchmark_gate",
+    "sp1_metal",
+    "max_locked_stake_fraction",
+];
+
+/// The keys a table reads; `None` is the top level.
+fn known_keys(table: Option<&str>) -> Vec<&'static str> {
+    match table {
+        None => TOP_LEVEL_KEYS.to_vec(),
+        Some("chain") => CHAIN_KEYS.to_vec(),
+        Some("contracts") => CONTRACTS_KEYS.to_vec(),
+        Some("wallet") => WALLET_KEYS.to_vec(),
+        Some("prover") => {
+            let mut k = PROVER_KEYS.to_vec();
+            k.extend(struct_fields::<crate::pq::PqConfig>());
+            k
+        }
+        Some(_) => Vec::new(),
+    }
+}
+
+/// The field names serde's derive gives a struct without a flattened field (it passes them to
+/// `deserialize_struct`), read by a deserializer that records them and stops.
+fn struct_fields<'de, T: Deserialize<'de>>() -> Vec<&'static str> {
+    use serde::de::{self, Visitor};
+    struct Probe<'a>(&'a mut &'static [&'static str]);
+    impl<'de> de::Deserializer<'de> for Probe<'_> {
+        type Error = de::value::Error;
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+            Err(de::Error::custom("probe"))
+        }
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            *self.0 = fields;
+            Err(de::Error::custom("probe"))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+            option unit unit_struct newtype_struct seq tuple tuple_struct map enum identifier
+            ignored_any
+        }
+    }
+    let mut fields: &'static [&'static str] = &[];
+    let _ = T::deserialize(Probe(&mut fields));
+    fields.to_vec()
+}
+
+/// The edit distance between two keys (insertions, deletions, substitutions, and swaps of two
+/// neighbours, each 1): enough to suggest the key a typo meant.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for j in 0..=b.len() {
+        d[0][j] = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()]
+}
+
+/// A key of the config that no field reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyIssue {
+    /// Its dotted path: `chain.chainid`, `chian` (a top-level table or key).
+    pub path: String,
+    /// Why a retired key is no longer read; `None` for an unknown one.
+    pub retired: Option<&'static str>,
+    /// The key it probably meant, as written in the file: `chain_id`, `[chain]`, `[prover]
+    /// max_concurrent_proofs` (a key of another table).
+    pub did_you_mean: Option<String>,
+}
+
+impl KeyIssue {
+    fn new(table: Option<&str>, key: &str) -> Self {
+        let path = match table {
+            Some(t) => format!("{t}.{key}"),
+            None => key.to_string(),
+        };
+        let retired = RETIRED_KEYS
+            .iter()
+            .find(|(k, _)| *k == path)
+            .map(|(_, why)| *why);
+        let did_you_mean = retired.is_none().then(|| suggest(table, key)).flatten();
+        KeyIssue {
+            path,
+            retired,
+            did_you_mean,
+        }
+    }
+}
+
+/// The key `key` of `table` probably meant: the nearest of its table's keys (a typo), else the
+/// same key in another table (a key placed in the wrong table, or above every table).
+fn suggest(table: Option<&str>, key: &str) -> Option<String> {
+    let lower = key.to_ascii_lowercase();
+    let near = known_keys(table)
+        .into_iter()
+        .map(|k| (edit_distance(&lower, k), k))
+        .filter(|(d, k)| *d <= (k.len() / 4).max(2))
+        .min_by_key(|(d, _)| *d);
+    if let Some((_, k)) = near {
+        return Some(match table {
+            None => format!("[{k}]"),
+            Some(_) => k.to_string(),
+        });
+    }
+    ["chain", "contracts", "wallet", "prover"]
+        .into_iter()
+        .filter(|t| Some(*t) != table)
+        .find(|t| known_keys(Some(t)).contains(&lower.as_str()))
+        .map(|t| format!("[{t}] {lower}"))
+}
+
+impl std::fmt::Display for KeyIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = match self.path.split_once('.') {
+            Some((table, key)) => format!("[{table}] {key}"),
+            None => format!("`{}` (a top-level key or table)", self.path),
+        };
+        if let Some(why) = self.retired {
+            return write!(f, "{shown} is no longer used ({why}); delete it");
+        }
+        write!(f, "unknown key {shown}")?;
+        if let Some(m) = &self.did_you_mean {
+            write!(f, " (did you mean {m}?)")?;
+        }
+        Ok(())
     }
 }
 
@@ -706,31 +960,117 @@ impl ZkMinerConfig {
         Self::default_dir().join("config.toml")
     }
 
-    /// Load config from the given path, or default path if None.
+    /// Load config from the given path, or the default path if None, for a command that does not
+    /// touch the chain: [`ConfigUse::Local`].
     pub fn load(path: Option<&Path>) -> Result<Self> {
+        Self::load_for(path, ConfigUse::Local)
+    }
+
+    /// Load config from the given path, or the default path if None, as `usage` reads it:
+    ///
+    /// - A `--config` path that does not exist is an error for every command.
+    /// - A missing default file is an error for [`ConfigUse::Chain`] (there is no implicit
+    ///   network), and the defaults otherwise.
+    /// - A key no field reads (a misspelt key, or a key in the wrong table) is an error for
+    ///   [`ConfigUse::Chain`] and a WARN otherwise: such a key is ignored and its default
+    ///   applies, which on a money path is not a choice anyone made. A retired key only WARNs.
+    pub fn load_for(path: Option<&Path>, usage: ConfigUse) -> Result<Self> {
+        let explicit = path.is_some();
         let path = path.map(PathBuf::from).unwrap_or_else(Self::default_path);
 
         if !path.exists() {
-            tracing::info!(
-                "Config file not found at {}, using defaults",
-                path.display()
-            );
+            if explicit {
+                anyhow::bail!(
+                    "no config at {} (given with --config); check the path, or create one there \
+                     with `zkminer -c {} init`",
+                    path.display(),
+                    path.display()
+                );
+            }
+            if usage == ConfigUse::Chain {
+                anyhow::bail!("no config at {}; run `zkminer init`", path.display());
+            }
+            if usage != ConfigUse::Quiet {
+                tracing::info!(
+                    "Config file not found at {}, using defaults",
+                    path.display()
+                );
+            }
             return Ok(Self::default());
         }
 
         let content = std::fs::read_to_string(&path)
             .with_context(|| format!("Failed to read config from {}", path.display()))?;
 
-        let config: Self = toml::from_str(&content)
+        let mut config: Self = toml::from_str(&content)
             .with_context(|| format!("Failed to parse config from {}", path.display()))?;
-        if config.chain.min_staking_age_secs.is_some() {
-            tracing::warn!(
-                "{}: [chain] min_staking_age_secs is ignored (the contracts no longer have a \
-                 minimum staking age); delete the line",
-                path.display()
-            );
+        config.source = Some(path);
+        if usage != ConfigUse::Quiet {
+            config.check_keys(usage == ConfigUse::Chain)?;
         }
         Ok(config)
+    }
+
+    /// Where this config came from, for messages: its file, else the default path.
+    pub fn source_display(&self) -> String {
+        self.source
+            .clone()
+            .unwrap_or_else(Self::default_path)
+            .display()
+            .to_string()
+    }
+
+    /// The keys of this config no field reads, with their dotted path, in file order of tables
+    /// (top level, `[chain]`, `[contracts]`, `[wallet]`, `[prover]`). The other tables refuse
+    /// unknown keys when they are parsed.
+    pub fn key_issues(&self) -> Vec<KeyIssue> {
+        let mut out = Vec::new();
+        for key in self.unknown.keys() {
+            out.push(KeyIssue::new(None, key));
+        }
+        for (table, unknown) in [
+            ("chain", &self.chain.unknown),
+            ("contracts", &self.contracts.unknown),
+            ("wallet", &self.wallet.unknown),
+            ("prover", &self.prover.unknown),
+        ] {
+            for key in unknown.keys() {
+                out.push(KeyIssue::new(Some(table), key));
+            }
+        }
+        out
+    }
+
+    /// WARNs for each retired key; for the other unknown keys an error when `strict`, else a WARN.
+    fn check_keys(&self, strict: bool) -> Result<()> {
+        let issues = self.key_issues();
+        let src = self.source_display();
+        let mut unknown = Vec::new();
+        for i in &issues {
+            if i.retired.is_some() {
+                tracing::warn!("{src}: {i}");
+            } else {
+                unknown.push(i);
+            }
+        }
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        if strict {
+            anyhow::bail!(
+                "{src}: {}. A key the miner does not know is ignored and its default applies, so \
+                 these are refused for commands that touch the chain: fix or delete them",
+                unknown
+                    .iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+        }
+        for i in unknown {
+            tracing::warn!("{src}: {i} (ignored; `zkminer run` refuses it)");
+        }
+        Ok(())
     }
 
     /// Save config to the given path, creating directories as needed.
@@ -1041,12 +1381,14 @@ impl ZkMinerConfig {
         }
         if self.contracts.hemi_prove.is_empty() {
             anyhow::bail!(
-                "hemi_prove address not set. Run `zkminer init` and edit ~/.zkminer/config.toml"
+                "[contracts] hemi_prove is not set in {}: run `zkminer init`, or set it there",
+                self.source_display()
             );
         }
         if self.contracts.hemi_token.is_empty() {
             anyhow::bail!(
-                "hemi_token address not set. Run `zkminer init` and edit ~/.zkminer/config.toml"
+                "[contracts] hemi_token is not set in {}: run `zkminer init`, or set it there",
+                self.source_display()
             );
         }
         if !(self.prover.token_price_usd.is_finite() && self.prover.token_price_usd > 0.0) {
@@ -1113,20 +1455,200 @@ mod validation_tests {
     }
 
     /// `[chain] min_staking_age_secs` is retired (the contracts have no minimum staking age): an old
-    /// config that has it still loads, through `load` too, and a save leaves it out.
+    /// config that has it still loads, through `load_for(Chain)` too (a WARN, not an error), it is
+    /// reported as retired, and a save leaves it out.
     #[test]
     fn retired_min_staking_age_loads_and_is_not_written() {
         let c = parse("[chain]\nmin_staking_age_secs = 60\n").unwrap();
-        assert_eq!(c.chain.min_staking_age_secs, Some(60));
+        let issues = c.key_issues();
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].path, "chain.min_staking_age_secs");
+        assert!(issues[0].retired.is_some());
+        assert!(
+            issues[0].to_string().contains("no longer used"),
+            "{}",
+            issues[0]
+        );
         let text = toml::to_string_pretty(&c).unwrap();
         assert!(!text.contains("min_staking_age_secs"), "{text}");
-        let dir = std::env::temp_dir().join(format!("zkminer-cfg-age-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
-        std::fs::write(&path, "[chain]\nmin_staking_age_secs = 60\n").unwrap();
-        let loaded = ZkMinerConfig::load(Some(&path));
-        std::fs::remove_dir_all(&dir).ok();
-        assert_eq!(loaded.unwrap().chain.min_staking_age_secs, Some(60));
+        let dir = TempDir::new("age");
+        let path = dir.write("[chain]\nmin_staking_age_secs = 60\n");
+        ZkMinerConfig::load_for(Some(&path), ConfigUse::Chain).unwrap();
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "zkminer-cfg-{tag}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+
+        fn write(&self, text: &str) -> PathBuf {
+            let path = self.0.join("config.toml");
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    /// The `pq_*` keys are read by the flattened `PqConfig` and never reported unknown; a misspelt
+    /// key in each old table and a misspelt table name are, each with its dotted path and the key
+    /// it probably meant.
+    #[test]
+    fn unknown_keys_are_reported_with_a_suggestion_and_pq_keys_are_not() {
+        let c = parse(
+            "rpc_url = \"https://above.example\"\n\
+             [chian]\nchain_id = 1\n\
+             [chain]\nchainid = 743111\nmax_concurrent_proofs = 2\n\
+             [contracts]\nhemi_prvoe = \"0x01\"\n\
+             [wallet]\nkey_sourc = \"env\"\n\
+             [prover]\npq_gas_headroom = 1.5\npq_claim_hold_bytes = 9500000\n\
+             pq_fulfil_da_cap_bytes = 7000\nmax_concurent_proofs = 3\nzzz_unrelated = 1\n",
+        )
+        .unwrap();
+        assert_eq!(c.prover.pq.gas_headroom(), 1.5);
+        let got: Vec<(String, Option<String>)> = c
+            .key_issues()
+            .into_iter()
+            .map(|i| {
+                assert!(i.retired.is_none(), "{i:?}");
+                (i.path, i.did_you_mean)
+            })
+            .collect();
+        let want = |p: &str, m: Option<&str>| (p.to_string(), m.map(str::to_string));
+        assert_eq!(
+            got,
+            vec![
+                want("chian", Some("[chain]")),
+                want("rpc_url", Some("[chain] rpc_url")),
+                want("chain.chainid", Some("chain_id")),
+                want(
+                    "chain.max_concurrent_proofs",
+                    Some("[prover] max_concurrent_proofs")
+                ),
+                want("contracts.hemi_prvoe", Some("hemi_prove")),
+                want("wallet.key_sourc", Some("key_source")),
+                want("prover.max_concurent_proofs", Some("max_concurrent_proofs")),
+                want("prover.zzz_unrelated", None),
+            ]
+        );
+        assert!(got.iter().all(|(p, _)| !p.contains("pq_")), "{got:?}");
+        let shown = c.key_issues()[2].to_string();
+        assert_eq!(
+            shown,
+            "unknown key [chain] chainid (did you mean chain_id?)"
+        );
+    }
+
+    /// Unknown keys are an error for a command that touches the chain and a WARN otherwise; the
+    /// error names the file, every key and its suggestion. `prover.strategy` (retired) is neither.
+    #[test]
+    fn unknown_keys_refuse_chain_commands_only() {
+        let dir = TempDir::new("unknown");
+        let path =
+            dir.write("[chain]\nchain_id = 743111\nchainid = 5\n[prover]\nstrategy = \"auto\"\n");
+        let local = ZkMinerConfig::load_for(Some(&path), ConfigUse::Local).unwrap();
+        assert_eq!(local.chain.chain_id, 743111);
+        assert_eq!(local.source.as_deref(), Some(path.as_path()));
+        ZkMinerConfig::load(Some(&path)).unwrap();
+        ZkMinerConfig::load_for(Some(&path), ConfigUse::Quiet).unwrap();
+        let e = ZkMinerConfig::load_for(Some(&path), ConfigUse::Chain)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(&path.display().to_string()), "{e}");
+        assert!(
+            e.contains("[chain] chainid (did you mean chain_id?)"),
+            "{e}"
+        );
+        assert!(!e.contains("strategy"), "{e}");
+        let path = dir.write("[chain]\nchain_id = 743111\n[prover]\nstrategy = \"auto\"\n");
+        ZkMinerConfig::load_for(Some(&path), ConfigUse::Chain).unwrap();
+    }
+
+    /// A `--config` path that does not exist is an error for every command; a missing default
+    /// file only for a command that touches the chain.
+    #[test]
+    fn a_missing_config_file() {
+        let dir = TempDir::new("missing");
+        let gone = dir.0.join("nope.toml");
+        for usage in [ConfigUse::Chain, ConfigUse::Local, ConfigUse::Quiet] {
+            let e = ZkMinerConfig::load_for(Some(&gone), usage)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("no config at") && e.contains("nope.toml"), "{e}");
+        }
+        // The default path: the test kit's HOME has no ~/.zkminer/config.toml.
+        if !ZkMinerConfig::default_path().exists() {
+            let e = ZkMinerConfig::load_for(None, ConfigUse::Chain)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("run `zkminer init`"), "{e}");
+            let c = ZkMinerConfig::load_for(None, ConfigUse::Local).unwrap();
+            assert!(c.source.is_none());
+        }
+    }
+
+    /// validate_for_chain names the file the config came from.
+    #[test]
+    fn missing_contracts_name_the_source_file() {
+        let mut c = ZkMinerConfig::default();
+        c.source = Some(PathBuf::from("/srv/miner/zk.toml"));
+        let e = c.validate_for_chain().unwrap_err().to_string();
+        assert!(e.contains("hemi_prove") && e.contains("zk.toml"), "{e}");
+    }
+
+    /// The key lists the suggestions are drawn from cover every key a default config writes, and
+    /// the probe reads the plain tables' fields.
+    #[test]
+    fn known_key_lists_cover_the_written_keys() {
+        let text = toml::to_string_pretty(&ZkMinerConfig::default()).unwrap();
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        for (top, v) in &table {
+            assert!(known_keys(None).contains(&top.as_str()), "{top}");
+            let listed = ["chain", "contracts", "wallet", "prover"].contains(&top.as_str());
+            if let Some(t) = v.as_table().filter(|_| listed) {
+                let known = known_keys(Some(top));
+                for k in t.keys() {
+                    assert!(known.contains(&k.as_str()), "[{top}] {k}");
+                }
+            }
+        }
+        assert!(struct_fields::<crate::pq::PqConfig>().contains(&"pq_gas_headroom"));
+        // Every listed key is a field: set to a string, it is either read (no issue) or refused
+        // as the wrong type, never reported unknown.
+        for (table, keys) in [
+            ("chain", CHAIN_KEYS),
+            ("contracts", CONTRACTS_KEYS),
+            ("wallet", WALLET_KEYS),
+            ("prover", PROVER_KEYS),
+            ("", TOP_LEVEL_KEYS),
+        ] {
+            for k in keys {
+                let text = if table.is_empty() {
+                    format!("{k} = \"x\"\n")
+                } else {
+                    format!("[{table}]\n{k} = \"x\"\n")
+                };
+                if let Ok(c) = parse(&text) {
+                    assert!(c.key_issues().is_empty(), "{text}: {:?}", c.key_issues());
+                }
+            }
+        }
+        assert_eq!(edit_distance("chainid", "chain_id"), 1);
+        assert_eq!(edit_distance("hemi_prvoe", "hemi_prove"), 1);
+        assert_eq!(edit_distance("", "abc"), 3);
     }
 
     /// `skip_benchmark_gate` is written only when it differs from its default (true), and reads

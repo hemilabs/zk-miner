@@ -5408,7 +5408,11 @@ fn configured_witness_enabled(path: &Path) -> Result<bool> {
     if !path.is_file() {
         bail!("{} is not a file", path.display());
     }
-    Ok(ZkMinerConfig::load(Some(path))?.witness.enabled)
+    Ok(
+        ZkMinerConfig::load_for(Some(path), zkminer_config::ConfigUse::Quiet)?
+            .witness
+            .enabled,
+    )
 }
 
 /// A self-test bounded by [`SELF_TEST_TIMEOUT`]: one that does not finish is a failure.

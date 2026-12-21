@@ -581,10 +581,17 @@ rpc_url = "https://hemi-testnet.example-provider.com/v1/KEY"   # NOT [chain] rpc
 ```
 
 `zkminer init` will scaffold a config, but **verify the contract addresses it writes
-against the deployment you intend to use** before running against a live market. Without a
-config file (none at `~/.zkminer/config.toml`, or none where `--config` points) every command runs
-on the built-in defaults, which are Hemi mainnet's (chain 43111, `https://rpc.hemi.network`), where
-HemiProve has no deployment yet: write a config first. On a
+against the deployment you intend to use** before running against a live market. There is no
+implicit network: without `~/.zkminer/config.toml`, the commands that touch the chain (`run`,
+`stake`, `unstake`, `withdraw`, `status`) stop with `no config at <path>; run zkminer init`, and
+a `--config` path that does not exist is an error for every command. `benchmark`, `doctor` and
+`init` run without one.
+
+A key the miner does not read (a misspelt `chainid`, a key in the wrong table, a misspelt table
+such as `[chian]`) would be ignored and its default used, so the commands that touch the chain
+refuse the file and name each key with the one it probably meant (`unknown key [chain] chainid
+(did you mean chain_id?)`); the others, and `zkminer doctor`, warn. A key this release no longer
+reads (`[chain] min_staking_age_secs`, `[prover] strategy`) only warns "no longer used". On a
 chain zkminer knows (743111), `run` checks the addresses, their wiring and their code
 against the live deployment; a mismatch starts the miner without claiming anything (it
 still drives locks it already holds) and logs a `PAGE:` line naming the difference, so

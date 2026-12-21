@@ -258,7 +258,7 @@ pub(super) async fn hold_and_release(
     refusal: &str,
     release_held: bool,
 ) -> Result<()> {
-    let config = ZkMinerConfig::load(config_path)?;
+    let config = ZkMinerConfig::load_for(config_path, zkminer_config::ConfigUse::Chain)?;
     config.validate_for_chain()?;
     hold_instance_lock("miner")?;
     // Nothing here claims, but every check of it says the same.

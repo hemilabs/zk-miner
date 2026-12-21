@@ -6,7 +6,7 @@ pub mod wallet_win;
 pub mod witness;
 
 pub use config::{
-    is_production_chain, rpc_on_loopback, ArtifactsConfig, ZkMinerConfig,
+    is_production_chain, rpc_on_loopback, ArtifactsConfig, ConfigUse, KeyIssue, ZkMinerConfig,
     DEFAULT_ARTIFACT_REQUESTS_PER_SEC, DEFAULT_MAX_HEMI_CODE_ELF_BYTES, DEPLOYED_CHAIN_IDS,
     DEV_MODE_BANNER, MAX_HEMI_CODE_ARTIFACT_BYTES, PRODUCTION_CHAIN_IDS,
 };

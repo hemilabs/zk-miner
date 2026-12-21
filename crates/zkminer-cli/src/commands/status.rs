@@ -184,7 +184,7 @@ async fn chain_status(
     config_path: Option<&Path>,
     address: Option<alloy_primitives::Address>,
 ) -> Result<()> {
-    let config = ZkMinerConfig::load(config_path)?;
+    let config = ZkMinerConfig::load_for(config_path, zkminer_config::ConfigUse::Chain)?;
     config.validate_for_chain()?;
     let client = match address {
         Some(address) => ChainClient::new_watch_only(&config, address).await?,

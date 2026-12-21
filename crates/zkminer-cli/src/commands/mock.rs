@@ -93,7 +93,9 @@ pub async fn run(headless: bool) -> Result<()> {
     // Windows, with Low-integrity workers: the key file of the default config, `.env` and the
     // journal unreadable to them.
     #[cfg(windows)]
-    if let Ok(config) = zkminer_config::ZkMinerConfig::load(None) {
+    if let Ok(config) =
+        zkminer_config::ZkMinerConfig::load_for(None, zkminer_config::ConfigUse::Quiet)
+    {
         super::run::protect_secrets(&config);
     }
 

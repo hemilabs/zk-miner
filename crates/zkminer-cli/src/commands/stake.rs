@@ -116,7 +116,7 @@ pub async fn run(
 ) -> Result<()> {
     let wei = parse_hemi(&amount)?;
 
-    let config = ZkMinerConfig::load(config_path)?;
+    let config = ZkMinerConfig::load_for(config_path, zkminer_config::ConfigUse::Chain)?;
     config.validate_for_chain()?;
     let signer = load_signer(&config.wallet)?;
     let client = ChainClient::new(&config, signer).await?;
