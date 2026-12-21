@@ -11562,6 +11562,9 @@ async fn miner_brain(
                 .filter(|p| p.needs_keccak_stark());
             let mut pq_claim_key: Option<(alloy::primitives::Address, B256)> = None;
             let mut pq_terms: Option<pq_gate::ClaimTerms> = None;
+            // What the terms were priced on (the sessions ahead, whether its claim rides a staged
+            // one), re-checked as its lock is noted.
+            let mut pq_priced_on: Option<(usize, bool)> = None;
             if let Some(ps) = keccak_job {
                 let readings = pq_gate::readings(&client).await;
                 let route = keccak_stark_route(ps);
@@ -11579,6 +11582,7 @@ async fn miner_brain(
                     ahead: pq_gate::unverified_claims_besides(pq_claim_key),
                     own_claim_in_flight: pq_claim_key.is_some_and(pq_gate::claim_in_flight),
                 };
+                pq_priced_on = Some((hash_job.ahead, hash_job.own_claim_in_flight));
                 let now = chrono::Utc::now().timestamp();
                 pq_gate::warn_rate_expiring(now);
                 let terms = pq_gate::config().map_or_else(
@@ -12780,6 +12784,22 @@ async fn miner_brain(
                 continue;
             }
             if would_commit && matches!(eval.recommendation, Recommendation::Claim) {
+                // A Keccak STARK lock is noted only while the sessions ahead are still those its
+                // terms were priced on: witness claim gates note theirs concurrently on the same
+                // table (with the same check), and one noted since this job was priced would leave
+                // it a session and its stage short. Priced again next tick.
+                if keccak_job.is_some() {
+                    let (ahead, own) = pq_priced_on.unwrap_or((0, false));
+                    if !pq_gate::note_lock_if_terms_hold(jid, pq_claim_key, ahead, own) {
+                        tracing::debug!(
+                            "Skipping {} this tick: other Keccak STARK locks were noted while its \
+                             terms were priced",
+                            short_id(jid)
+                        );
+                        declines.note(jid, "Keccak STARK terms changed");
+                        continue;
+                    }
+                }
                 claimed_this_tick = true;
                 // Reserve the slot + collateral NOW (like the single-claim path always
                 // did): inserting into in_flight immediately makes the loop-top
@@ -12789,9 +12809,6 @@ async fn miner_brain(
                 // dispatched after the loop; a job that doesn't actually lock has its
                 // slot freed (done_tx) by the dispatch.
                 in_flight.insert(jid, required_collateral);
-                if keccak_job.is_some() {
-                    pq_gate::note_lock(jid, pq_claim_key);
-                }
                 if !risc0_job {
                     other_backend_in_flight.insert(jid);
                 }
