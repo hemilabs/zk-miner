@@ -101,7 +101,9 @@ pub struct WitnessConfig {
     pub open_admission: bool,
     pub builders: BuilderPolicy,
     pub max_witness_bytes: u64,
-    /// Host maximum for `maxGuestCycles`; derived from the enabled cards when unset.
+    /// Host maximum for `maxGuestCycles`; derived from the enabled cards when unset. One setting,
+    /// read in the job's unit (docs/witness-construction-jobs.md §7.1): risc0's sized cycles, and
+    /// SP1's proving-cost units for an `sp1.groth16.v1` job.
     pub max_guest_cycles: Option<u64>,
     pub builder_clamps: BuilderClamps,
     pub probation_clamps: ProbationClamps,
