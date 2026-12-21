@@ -1269,6 +1269,8 @@ fn sp1_witness_jobs_publish_a_format_3_bundle_or_skip_by_binding() {
         // The cap the prove's execution runs under is the one simulated under, and the peak the
         // claim gate and a retained lock charge is measured (never 0).
         assert_eq!(rec.max_guest_cycles, Some(spec.limits.maxGuestCycles));
+        // And the guest-memory limit it ran under, which a retained bundle's reuse checks.
+        assert_eq!(rec.guest_memory_limit, Some(24 << 30));
         assert!(rec.execute_peak_bytes.is_some_and(|p| p > 0));
         assert_eq!(
             rec.input_sha256,

@@ -3016,6 +3016,7 @@ impl WitnessRuntime {
         let profile = self.host_profile(po2s, sp1)?;
         let (s, prover, pidf) = (store.clone(), self.client.address, self.program_id_fn());
         let sp1_cap = self.witness.sp1_execute_memory_bytes;
+        let guest_memory_limit = zkminer_prover::memory::sp1_prove_worker_memory_limit();
         blocking(move || {
             let r = s.latest(jid, dh, prover).ok()?;
             let (record, elf) = verify_bundle(&s, &r, &pidf).ok()?;
@@ -3026,6 +3027,12 @@ impl WitnessRuntime {
             // An SP1 lock's execution before its proof runs under the cap its simulation did: a
             // record without it is not reused (it is simulated again).
             if sp1 && record.max_guest_cycles.is_none() {
+                return None;
+            }
+            // And under the guest-memory limit its simulation did, or a larger one: a bundle
+            // simulated under a larger limit than the prove workers have now (the environment or
+            // the host's RAM changed) could be stopped for its memory after the claim.
+            if sp1 && !sp1_memory_limit_holds(record.guest_memory_limit, guest_memory_limit) {
                 return None;
             }
             if !revalidate(&record, &profile).is_current() {
@@ -6712,6 +6719,48 @@ fn keccak_verifier_refusal(fact_held: Option<bool>, groth16_leg: bool) -> Keccak
     }
 }
 
+/// [`WitnessRuntime::sp1_execute_room`] from the cap `bytes`, the most one proof may budget here
+/// (`max_admissible_budget`) and whether the cap was admitted now.
+fn sp1_execute_room_verdict(
+    bytes: u64,
+    admissible: u64,
+    fits_now: bool,
+) -> Option<(SkipReason, String)> {
+    if bytes > admissible {
+        return Some((
+            SkipReason::LimitsAboveHostMaxima,
+            format!(
+                "the {bytes}-byte cap of its SP1 execute ([witness] sp1_execute_memory_bytes) is \
+                 above the {admissible} bytes one proof may budget on this host"
+            ),
+        ));
+    }
+    (!fits_now).then(|| {
+        (
+            SkipReason::HostBusy,
+            format!(
+                "the {bytes}-byte cap of its SP1 execute does not fit in host RAM beside what is \
+                 reserved now ([witness] sp1_execute_memory_bytes); not simulated until it does"
+            ),
+        )
+    })
+}
+
+/// Whether an SP1 bundle simulated under the guest-memory limit `recorded` may be proven under the
+/// prove workers' limit `now`: only at least as large (a record without one is simulated again).
+fn sp1_memory_limit_holds(recorded: Option<u64>, now: u64) -> bool {
+    recorded.is_some_and(|r| r <= now)
+}
+
+/// The `n`-th SP1 simulation of a job that ran its builder and could not run its execute.
+fn sp1_execute_deferral_reason(n: u32, reason: SkipReason) -> SkipReason {
+    if n >= SP1_EXECUTE_DEFERRALS_MAX {
+        SkipReason::ProveResources
+    } else {
+        reason
+    }
+}
+
 /// Why one more SP1 claim must wait, given the SP1 claims not proving yet (`inline` and `witness`),
 /// the SP1 proofs the host can stage at once (`room`) and whether one is running: the inline gate's
 /// rule (`run::sp1_waiting_limit`).
@@ -7265,6 +7314,43 @@ mod tests {
         assert!(anyhow::Error::new(KeccakFactMissing)
             .downcast_ref::<KeccakFactMissing>()
             .is_some());
+    }
+
+    /// A retained SP1 bundle is reused only while the prove workers' guest-memory limit is at least
+    /// the one it was simulated under.
+    #[test]
+    fn a_retained_sp1_bundle_needs_its_guest_memory_limit() {
+        let gib = 1u64 << 30;
+        assert!(sp1_memory_limit_holds(Some(16 * gib), 24 * gib));
+        assert!(sp1_memory_limit_holds(Some(24 * gib), 24 * gib));
+        assert!(!sp1_memory_limit_holds(Some(24 * gib), 16 * gib));
+        assert!(!sp1_memory_limit_holds(None, 24 * gib));
+    }
+
+    /// An SP1 execute's cap that can never fit is refused until the host changes, one that does
+    /// not fit now is deferred before the builder; one that ran its builder and then could not run
+    /// its execute is deferred a bounded number of times, then a bounded backoff, never the
+    /// caller's.
+    #[test]
+    fn an_sp1_execute_without_room_is_judged_before_the_builder_and_bounded_after() {
+        let gib = 1u64 << 30;
+        assert_eq!(sp1_execute_room_verdict(16 * gib, 40 * gib, true), None);
+        assert_eq!(
+            sp1_execute_room_verdict(16 * gib, 40 * gib, false).map(|v| v.0),
+            Some(SkipReason::HostBusy)
+        );
+        let never = sp1_execute_room_verdict(16 * gib, 9 * gib, true).unwrap();
+        assert_eq!(never.0, SkipReason::LimitsAboveHostMaxima);
+        assert!(!never.0.verdict().blames_caller);
+        for n in 1..SP1_EXECUTE_DEFERRALS_MAX {
+            assert_eq!(
+                sp1_execute_deferral_reason(n, SkipReason::HostBusy),
+                SkipReason::HostBusy
+            );
+        }
+        let r = sp1_execute_deferral_reason(SP1_EXECUTE_DEFERRALS_MAX, SkipReason::HostBusy);
+        assert_eq!(r, SkipReason::ProveResources);
+        assert!(!r.verdict().blames_caller);
     }
 
     /// One more SP1 claim waits when the SP1 claims not proving yet, inline and witness together,

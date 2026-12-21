@@ -2344,6 +2344,7 @@ pub async fn simulate_witness_job(
                 .max()
                 .unwrap_or(0)
         }),
+        guest_memory_limit: sp1.as_ref().map(|s| s.guest_memory_limit),
     };
     let bundle = {
         let record = record.clone();

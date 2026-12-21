@@ -107,6 +107,13 @@ pub struct BundleV1 {
     /// simulation's is. `None` for a risc0 job (not written), and in a format-2 record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execute_peak_bytes: Option<u64>,
+    /// For an SP1 job: the guest-memory limit (bytes) its sandboxed execute ran under, the prove
+    /// workers' `MEMORY_LIMIT` then. The prove executes the guest again under the workers' limit at
+    /// that time, which the environment and the host's RAM set: a retained bundle is reused only
+    /// while that limit is at least this one (else it is simulated again). `None` for a risc0 job
+    /// (not written), and in a format-2 record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_memory_limit: Option<u64>,
 }
 
 impl BundleV1 {
@@ -120,7 +127,8 @@ impl BundleV1 {
                 if self.proof_system_id == risc0_groth16_proof_system_id()
                     && self.proof_nonce.is_none()
                     && self.max_guest_cycles.is_none()
-                    && self.execute_peak_bytes.is_none() =>
+                    && self.execute_peak_bytes.is_none()
+                    && self.guest_memory_limit.is_none() =>
             {
                 None
             }
@@ -246,6 +254,7 @@ mod tests {
             proof_nonce: None,
             max_guest_cycles: None,
             execute_peak_bytes: None,
+            guest_memory_limit: None,
         };
         assert_eq!(
             b.input_prefix(),
@@ -292,6 +301,7 @@ mod tests {
             proof_nonce: None,
             max_guest_cycles: None,
             execute_peak_bytes: None,
+            guest_memory_limit: None,
         }
     }
 
@@ -311,6 +321,7 @@ mod tests {
         // A risc0 record writes neither SP1 field: its JSON is what it was before they existed.
         let json = serde_json::to_value(&v2).unwrap();
         assert!(json.get("max_guest_cycles").is_none() && json.get("execute_peak_bytes").is_none());
+        assert!(json.get("guest_memory_limit").is_none());
         assert_eq!(
             risc0_groth16_proof_system_id(),
             alloy_primitives::b256!(
@@ -328,6 +339,7 @@ mod tests {
         v3.proof_nonce = Some([1, 2, 3, 0x3fff_ffff]);
         v3.max_guest_cycles = Some(3 << 30);
         v3.execute_peak_bytes = Some(5 << 30);
+        v3.guest_memory_limit = Some(24 << 30);
         let back: BundleV1 = serde_json::from_slice(&serde_json::to_vec(&v3).unwrap()).unwrap();
         assert_eq!(back, v3);
         assert_eq!(back.format_defect(), None);
@@ -346,9 +358,21 @@ mod tests {
             proof_system_id: risc0_groth16_proof_system_id(),
             proof_nonce: None,
             execute_peak_bytes: None,
+            guest_memory_limit: None,
             ..v2.clone()
         };
         assert!(v2_cap.format_defect().is_some());
+        let v2_limit = BundleV1 {
+            max_guest_cycles: None,
+            ..v2_cap.clone()
+        };
+        assert_eq!(v2_limit.format_defect(), None);
+        assert!(BundleV1 {
+            guest_memory_limit: Some(1),
+            ..v2_limit
+        }
+        .format_defect()
+        .is_some());
         for f in [1, 4] {
             assert!(record(f).format_defect().is_some(), "format {f}");
         }

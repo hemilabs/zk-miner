@@ -200,6 +200,7 @@ impl Spec {
             proof_nonce: None,
             max_guest_cycles: None,
             execute_peak_bytes: None,
+            guest_memory_limit: None,
         }
     }
 }
