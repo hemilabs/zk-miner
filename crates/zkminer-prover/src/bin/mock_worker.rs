@@ -38,6 +38,9 @@
 //!   contract suite's RISC Zero fixture), the miner can claim and fulfil on a chain whose verifier
 //!   accepts it, without proving (crates/zkminer-cli/tests/localnet.rs). Unset = an empty journal
 //!   and seal.
+//! - `MOCK_SUCCINCT_HEX`: the succinct receipt a Prove whose `output` wants one (a Keccak STARK
+//!   id's) returns beside its journal (default the bytes `mock succinct`); the single leg then
+//!   returns no seal, the hybrid the Groth16 one.
 //! - `MOCK_PROVE_DELAY_SECS`: how long a Prove takes (default 0), so a test can act while a lock
 //!   is held.
 //! - `MOCK_HOST_ENTROPY_READS`: what an Execute reports as `host_entropy_reads`: a number, or
@@ -270,7 +273,7 @@ fn main() {
                 program_id: _,
                 witness,
                 measured: _,
-                output: _,
+                output,
             } => {
                 if std::env::var_os("MOCK_SERVER_OOM").is_some() {
                     if limit_own_cgroup_memory(256 * 1024 * 1024).is_err() {
@@ -353,14 +356,26 @@ fn main() {
                     write_message(&mut stdout, &resp).unwrap();
                     continue;
                 }
-                // 1,000 cycles, plus the segment size asked for, so a test can see which arrived.
+                // 1,000 cycles, plus the segment size asked for, so a test can see which arrived. A
+                // proof asked to end in the Keccak STARK stage's input (`output`, protocol 20) returns
+                // a stand-in succinct receipt (`MOCK_SUCCINCT_HEX`, default `mock succinct`), and the
+                // single leg no Groth16 seal, as the risc0 worker answers.
+                let succinct = output.wants_succinct().then(|| {
+                    Some(hex_env("MOCK_SUCCINCT_HEX"))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| b"mock succinct".to_vec())
+                });
                 let resp = WorkerResponse::ProofResult {
                     request_id,
                     journal: journal.clone(),
-                    seal: seal.clone(),
+                    seal: if output.wants_groth16() {
+                        seal.clone()
+                    } else {
+                        Vec::new()
+                    },
                     duration_secs: 0.01,
                     cycles: 1000 + u64::from(po2.unwrap_or(0)),
-                    succinct: None,
+                    succinct,
                 };
                 write_message(&mut stdout, &resp).unwrap();
             }

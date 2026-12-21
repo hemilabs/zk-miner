@@ -11704,8 +11704,10 @@ impl WorkerPool {
     /// mismatch: `ErrorKind::InputMismatch`, see `WorkerProofError::is_input_mismatch`), executes it
     /// once with its segments under `witness.segment_dir`, and proves that execution only if its
     /// journal hashes to `witness.expect_journal_sha256`. A run that does not reproduce the bundle is
-    /// `Ok(WitnessProveOutcome::JournalDiverged)`, never an error and never retried here. Every other
-    /// parameter, and every other outcome, is `prove_min_vram`'s. risc0 only: other workers refuse it.
+    /// `Ok(WitnessProveOutcome::JournalDiverged)`, never an error and never retried here. The proof
+    /// ends as an [`OutputKindScope`] on this thread says, as an inline one does (a Keccak STARK id's
+    /// succinct receipt in `ProofOutput::succinct`). Every other parameter, and every other outcome,
+    /// is `prove_min_vram`'s. risc0 only: other workers refuse it.
     #[allow(clippy::too_many_arguments)]
     pub fn prove_witness_min_vram(
         &self,
