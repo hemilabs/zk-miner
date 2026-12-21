@@ -550,8 +550,12 @@ pub struct ProverConfig {
     /// benchmark profile when no cached benchmark is available, rather
     /// than waiting for the user to run `[b]` on the Benchmark screen.
     /// Intended for operators who know their hardware and want the brain
-    /// to start claiming jobs immediately on fresh installs.
-    #[serde(default = "default_skip_benchmark_gate")]
+    /// to start claiming jobs immediately on fresh installs. Written only when false, so
+    /// `zkminer init` does not freeze the default into the file.
+    #[serde(
+        default = "default_skip_benchmark_gate",
+        skip_serializing_if = "is_default_skip_benchmark_gate"
+    )]
     pub skip_benchmark_gate: bool,
     /// SP1 on the Apple GPU (macOS only; SP1 Metal port KS1): `true` turns it on for this host,
     /// `false` turns it off. Unset, the default applies: ON on an M5 Max (not an Ultra) with at least
@@ -581,6 +585,10 @@ fn default_max_locked_stake_fraction() -> f64 {
 
 fn default_skip_benchmark_gate() -> bool {
     true
+}
+
+fn is_default_skip_benchmark_gate(v: &bool) -> bool {
+    *v == default_skip_benchmark_gate()
 }
 
 fn default_max_concurrent() -> usize {
@@ -1119,6 +1127,23 @@ mod validation_tests {
         let loaded = ZkMinerConfig::load(Some(&path));
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(loaded.unwrap().chain.min_staking_age_secs, Some(60));
+    }
+
+    /// `skip_benchmark_gate` is written only when it differs from its default (true), and reads
+    /// back either way.
+    #[test]
+    fn skip_benchmark_gate_is_written_only_when_off() {
+        let c = ZkMinerConfig::default();
+        assert!(c.prover.skip_benchmark_gate);
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("skip_benchmark_gate"), "{text}");
+        assert!(parse("[prover]\n").unwrap().prover.skip_benchmark_gate);
+        let mut off = ZkMinerConfig::default();
+        off.prover.skip_benchmark_gate = false;
+        let text = toml::to_string_pretty(&off).unwrap();
+        assert!(text.contains("skip_benchmark_gate = false"), "{text}");
+        let again: ZkMinerConfig = toml::from_str(&text).unwrap();
+        assert!(!again.prover.skip_benchmark_gate);
     }
 
     /// `[artifacts]`: off unless `rpc_url` is set, defaults filled in, unknown keys refused, and
