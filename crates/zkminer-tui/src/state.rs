@@ -72,36 +72,23 @@ impl Screen {
 
 /// Minimum HEMI stake required to prove (in wei). 100 HEMI.
 pub const MIN_STAKE_WEI: u128 = 100 * 1_000_000_000_000_000_000;
-/// Minimum staking age in seconds before the prover is eligible.
-/// Mirrors `Constants.MIN_STAKING_AGE` in HemiProve Solidity (1 hour).
-pub const MIN_STAKING_AGE_SECS: u64 = zkminer_chain::auction::MIN_STAKING_AGE;
 /// Hemi Testnet chain ID. Re-exported from `zkminer_chain::staking` to keep one source of truth.
 pub use zkminer_chain::staking::TESTNET_CHAIN_ID;
-/// Default testnet mint amount: 1000 tHEMI (in wei).
-pub const TESTNET_MINT_AMOUNT: u128 = 1_000 * 1_000_000_000_000_000_000;
 
 /// Tracks what the miner still needs before it can accept jobs.
 #[derive(Debug, Clone, Default)]
 pub struct SetupStatus {
     /// Whether all checks have been performed at least once.
     pub checked: bool,
-    /// The wallet has some ETH for gas.
+    /// The wallet's ETH covers one claim and its fulfil at today's fees (the miner's gas need, or
+    /// any ETH before the miner has published one).
     pub has_gas: bool,
     /// The wallet has HEMI tokens (balance > 0).
     pub has_hemi: bool,
     /// The wallet has an active stake >= MIN_STAKE_WEI.
     pub has_stake: bool,
-    /// The stake is old enough to be eligible (>= MIN_STAKING_AGE_SECS).
-    pub stake_mature: bool,
-    /// The chain is a testnet with public mint capability.
+    /// The chain is Hemi testnet (743111), whose tHEMI only the HemiProve team mints.
     pub is_testnet: bool,
-    /// Seconds remaining until stake is mature (0 if already mature or no stake).
-    pub staking_age_remaining: u64,
-    /// On-chain staking maturity in seconds for this deployment. 0 = unset, use
-    /// the built-in default. Set from `chain.min_staking_age_secs` config so the
-    /// countdown matches the deployment (the value is a Solidity compile-time
-    /// constant with no on-chain getter, so it can't be read from the contract).
-    pub min_staking_age_secs: u64,
     /// Whether the user has dismissed the setup wizard (skip to dashboard).
     pub dismissed: bool,
     /// In-progress operation description, if any.
@@ -112,12 +99,15 @@ pub struct SetupStatus {
     pub selected_step: usize,
     /// `s` was pressed once: the next `s` stakes (any other key disarms it).
     pub stake_armed: bool,
+    /// The amount (wei) the first `s` offered: what the second one stakes, so the figure confirmed
+    /// is the figure sent.
+    pub stake_offered: Option<u128>,
 }
 
 impl SetupStatus {
     /// Returns true if the miner is fully ready to prove.
     pub fn is_ready(&self) -> bool {
-        self.has_gas && self.has_hemi && self.has_stake && self.stake_mature
+        self.has_gas && self.has_hemi && self.has_stake
     }
 
     /// Returns a short summary of what's blocking readiness.
@@ -126,7 +116,7 @@ impl SetupStatus {
             return Some("Checking wallet status...".to_string());
         }
         if !self.has_gas {
-            return Some("No ETH for gas fees".to_string());
+            return Some("Not enough ETH for gas fees".to_string());
         }
         if !self.has_hemi {
             return Some("No HEMI tokens".to_string());
@@ -141,35 +131,32 @@ impl SetupStatus {
     pub fn refresh(&mut self, state: &MinerState) {
         self.refresh_from_balances(
             state.eth_balance,
+            state.gas_need,
             state.hemi_balance,
             state.stake_info.as_ref(),
         );
     }
 
     /// Update from individual balance/stake values (avoids borrow issues when
-    /// the caller already holds a mutable reference to MinerState).
+    /// the caller already holds a mutable reference to MinerState). `eth_balance` `None`: not read
+    /// yet, which is not checked (and no gas); `gas_need`, the miner's (`MinerState::gas_need`).
     pub fn refresh_from_balances(
         &mut self,
-        eth_balance: u128,
+        eth_balance: Option<u128>,
+        gas_need: Option<u128>,
         hemi_balance: u128,
         stake_info: Option<&StakeInfo>,
     ) {
-        self.has_gas = eth_balance > 0;
+        let Some(eth_balance) = eth_balance else {
+            self.has_gas = false;
+            return;
+        };
+        self.has_gas = eth_balance >= gas_need.unwrap_or(1).max(1);
         self.has_hemi = hemi_balance > 0;
 
-        // The 1h MIN_STAKING_AGE claim gate was removed on-chain; a stake is
-        // claimable from the next block after it lands (block.number > depositBlock),
-        // which is always satisfied by the time we evaluate jobs. So maturity simply
-        // tracks "has an active stake". `deposit_block` is a block number (not a
-        // wall-clock timestamp), so no age countdown is computed.
-        if let Some(stake) = stake_info {
-            self.has_stake = stake.total_staked >= MIN_STAKE_WEI;
-            self.stake_mature = self.has_stake;
-        } else {
-            self.has_stake = false;
-            self.stake_mature = false;
-        }
-        self.staking_age_remaining = 0;
+        // A stake can claim from the block after it lands (block.number > depositBlock): the
+        // contracts no longer have a minimum staking age, so there is nothing to wait for.
+        self.has_stake = stake_info.is_some_and(|stake| stake.total_staked >= MIN_STAKE_WEI);
 
         self.checked = true;
     }
@@ -430,6 +417,26 @@ impl HeadroomView {
     }
 }
 
+/// The stake this rig's GPU slots need for each to hold a job at once, from the miner's collateral
+/// caps at the deployment's floor (`collateral::stake_for_slots_under`): what the setup wizard offers
+/// to stake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StakeTarget {
+    /// The GPU slots it is for.
+    pub slots: usize,
+    /// Wei of total stake.
+    pub total: u128,
+    /// Wei of total stake one job at once needs (at the floor).
+    pub one: u128,
+}
+
+impl StakeTarget {
+    /// Wei to stake on top of `staked` to reach the target (0 when there).
+    pub fn to_add(&self, staked: u128) -> u128 {
+        self.total.saturating_sub(staked)
+    }
+}
+
 /// A collateral share cap holding claims back this pass, though collateral is free: the unsettled
 /// jobs of one program or one submitter held here, or every lock held here, would come to more than
 /// their share of the stake with one more job (`[prover] max_locked_stake_fraction` for the stake,
@@ -450,6 +457,9 @@ pub struct CapLimitView {
     /// The first refusal holds only for room kept for a waiting witness job (the locks held alone
     /// would admit it): more stake is not what it needs.
     pub kept_for_waiting: bool,
+    /// Wei to stake for the stake-wide share to admit the refused job beside the locks held, when
+    /// that share is the one refusing and more stake is what it needs (`None` otherwise).
+    pub stake_more: Option<u128>,
 }
 
 /// What the brain's most recent pass did with the open work: claimed some, held every claim for one
@@ -466,7 +476,14 @@ pub struct ClaimOutlook {
     pub claimed: usize,
     /// Open jobs this pass did not reach (already set aside, backing off, or past the claim limit).
     pub not_evaluated: usize,
+    /// A short code for `held`, for the status bar's badge (`HELD:GAS`) and the headless status
+    /// line: set with it, `None` when jobs were evaluated. [`HELD_FULL`] is the claim limit, which
+    /// is a busy miner rather than a held one.
+    pub held_code: Option<&'static str>,
 }
+
+/// The `held_code` of a pass held at the claim limit: the miner has all the work it takes at once.
+pub const HELD_FULL: &str = "FULL";
 
 impl ClaimOutlook {
     /// How many reasons the one-line summary names before folding the rest into "N other".
@@ -594,9 +611,17 @@ pub const RECENT_ROWS: usize = 8;
 /// The complete miner state, shared between TUI and background tasks.
 #[derive(Debug)]
 pub struct MinerState {
+    /// While the start-up (or a full) recovery scan reads the chain for this miner's locks, how far
+    /// it has got, for the status bar; `None` otherwise.
+    pub recovery_scan: Option<String>,
     // Wallet & staking
     pub address: String,
-    pub eth_balance: u128,
+    /// Wei of ETH (gas), once read: `None` until the first balance read, which is not the same as 0
+    /// (the claim gate holds on 0, but not on a balance it has not read yet).
+    pub eth_balance: Option<u128>,
+    /// Wei of ETH the miner's claim gate wants now: one claim and the fulfil of it and of every lock
+    /// held, at today's fees (`zkminer_chain::gas::claim_need`). `None` until it has been worked out.
+    pub gas_need: Option<u128>,
     pub hemi_balance: u128,
     pub stake_info: Option<StakeInfo>,
     pub prover_stats: Option<ProverStatistics>,
@@ -676,7 +701,7 @@ pub struct MinerState {
     /// `collateral_headroom()` call that drives the log warning.
     ///
     /// Published rather than recomputed on purpose. The dashboard has the raw numbers
-    /// (Staked/Locked/Liquid) but deriving a verdict from them here would reproduce the
+    /// (Staked/Locked/Free collateral) but deriving a verdict from them here would reproduce the
     /// three-different-meanings-of-"available" trap: the brain nets out the current tick's
     /// own reservations and subtracts in-flight locks a second time as a documented
     /// fail-safe, and a TUI that skipped either would show a green verdict while the miner
@@ -685,6 +710,8 @@ pub struct MinerState {
     pub collateral_headroom: Option<HeadroomView>,
     /// A share cap that refused claims in the brain's last pass (`None`: none did).
     pub collateral_cap_limit: Option<CapLimitView>,
+    /// The stake this rig's GPU slots need (`None` until the miner has read the deployment's floor).
+    pub stake_target: Option<StakeTarget>,
 
     // Status
     pub paused: bool,
@@ -726,6 +753,9 @@ pub struct MinerState {
     // Settings
     pub runtime_settings: RuntimeSettings,
     pub settings_ui: SettingsUiState,
+    /// Where the Settings screen saves its device and backend toggles (`~/.zkminer/devices.toml`,
+    /// applied at the next start); `None`: not saved (a mock run, a test).
+    pub devices_file: Option<std::path::PathBuf>,
 
     // GPU tuning
     pub gpu_tuning: Vec<GpuTuningState>,
@@ -748,6 +778,172 @@ pub struct MinerState {
     /// `[dev] private_network` is in force: requesters' ELF URLs may reach this host's private
     /// network. The status bar says so on every frame.
     pub dev_private_network: bool,
+    /// `zkminer run --mock`: a simulated market. The status bar says so on every frame, and its
+    /// benchmarks are never saved over the real miner's.
+    pub mock: bool,
+    /// The PAGE lines this run has shown and nobody has acknowledged, by page code (the latest of
+    /// each): the red banner on every tab, until `[A]` or `zkminer status --ack`.
+    pub active_pages: std::collections::BTreeMap<String, ActivePage>,
+    /// How the dashboard reads and writes the acknowledgement `zkminer status --ack` keeps (set by
+    /// the miner; `None`, e.g. in mock mode, acknowledges for this session only).
+    pub page_ack: Option<PageAck>,
+    /// A benchmark asked for while proofs were in flight (`[b]`): the question, then the wait.
+    pub benchmark_request: Option<BenchmarkRequest>,
+    /// How many passes the brain has published (`claim_outlook`), and that count when the
+    /// benchmark's wait began: it starts only after a pass that began after the wait.
+    pub claim_passes: u64,
+    pub benchmark_wait_pass: u64,
+    /// The `?` overlay (the tab's keys and a glossary) is open.
+    pub help_open: bool,
+    /// `/` on the Logs tab: keys type into `log_filter` until Enter or Esc.
+    pub log_filter_editing: bool,
+    /// When this state was made: before the first chain read, how long "loading" is honest.
+    pub started_at: std::time::Instant,
+    /// The total stake `n` jobs at once need at the deployment's floor under the miner's caps
+    /// (`collateral::stake_for_slots_under`), for n = 1, 2, ...: what "one more job at once" costs.
+    /// Empty until the miner has read the floor.
+    pub stake_ladder: Vec<u128>,
+    /// A stake of more HEMI under way in this process (`[s]` on the Wallet tab, or `zkminer stake`
+    /// beside the miner): one at a time.
+    pub stake_action: Option<StakeActionView>,
+    /// `[s]` was pressed once on the Wallet tab offering this amount (wei): the next `[s]` stakes it,
+    /// any other key disarms it.
+    pub wallet_stake_armed: Option<u128>,
+    /// The Wallet tab's line about staking: the confirmation asked for, or how the last stake ended.
+    pub wallet_stake_note: Option<String>,
+    /// What this session's finished jobs earned and cost (`record_finished`).
+    pub session_money: SessionMoney,
+    /// Wei of gas this key's transactions spent this session, as far as their receipts were seen
+    /// (`ChainClient::gas_spent`), published by the balance refresh.
+    pub gas_spent: u128,
+}
+
+/// A stake under way in the miner (`MinerState::stake_action`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StakeActionView {
+    /// Wei being staked.
+    pub amount: u128,
+    /// Who asked: "the Wallet tab" or "`zkminer stake`".
+    pub origin: String,
+    /// What it is doing.
+    pub stage: StakeStage,
+}
+
+/// The stage of a stake under way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StakeStage {
+    /// Held until no fulfil or release of this miner is being sent (why, in words).
+    Waiting(String),
+    /// Approving (when the allowance is short) and staking.
+    Sending,
+    /// The stake transaction (this hash) was sent and its receipt was not seen in time: it may
+    /// still land, so no other stake starts until it is seen to land or fail
+    /// (`crate::stake::resolve_pending`).
+    Pending(alloy_primitives::B256),
+}
+
+/// The stake `MinerState::stake_suggestion` offers, and why that amount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StakeSuggestion {
+    /// Wei.
+    pub amount: u128,
+    pub why: &'static str,
+}
+
+/// What this session's finished jobs earned and cost, in wei, from the history as it is recorded
+/// (`MinerState::record_finished`): payouts from the fulfils' `JobFulfilled` logs, release penalties
+/// as read before each release, and the collateral of each lock lost past its deadline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionMoney {
+    pub fulfilled: u64,
+    pub released: u64,
+    pub slashed: u64,
+    /// Payouts.
+    pub earned: u128,
+    /// Fulfils whose payout was not read here (counted as 0 in `earned`).
+    pub payouts_unknown: u64,
+    pub penalties: u128,
+    /// Collateral of locks slashed or ended past their deadline (a slash of our own gets the keeper
+    /// share back, which is not counted here).
+    pub slashed_collateral: u128,
+}
+
+impl SessionMoney {
+    /// Jobs finished this session: fulfilled, released or slashed.
+    pub fn finished(&self) -> u64 {
+        self.fulfilled + self.released + self.slashed
+    }
+
+    /// HEMI wei earned less penalties and slashed collateral (negative when it lost more than it
+    /// earned). Before gas, which is paid in ETH (`MinerState::gas_spent`) and shown beside it: the
+    /// miner has no HEMI price of ETH to net it with.
+    pub fn net_before_gas(&self) -> i128 {
+        let clamp = |v: u128| i128::try_from(v).unwrap_or(i128::MAX);
+        clamp(self.earned)
+            .saturating_sub(clamp(self.penalties))
+            .saturating_sub(clamp(self.slashed_collateral))
+    }
+
+    /// Add (`sign` +1) or take back (-1) what a finished job's row says it earned or cost.
+    fn apply(&mut self, row: &TrackedJob, sign: i8) {
+        let add = |v: &mut u128, x: u128| {
+            *v = if sign > 0 {
+                v.saturating_add(x)
+            } else {
+                v.saturating_sub(x)
+            }
+        };
+        let count = |v: &mut u64| {
+            *v = if sign > 0 {
+                v.saturating_add(1)
+            } else {
+                v.saturating_sub(1)
+            }
+        };
+        match row.status {
+            MinerJobStatus::Fulfilled { payout } => {
+                count(&mut self.fulfilled);
+                add(&mut self.earned, payout);
+                if payout == 0 {
+                    count(&mut self.payouts_unknown);
+                }
+            }
+            MinerJobStatus::Released { penalty } => {
+                count(&mut self.released);
+                add(&mut self.penalties, penalty);
+            }
+            MinerJobStatus::Slashed { .. } | MinerJobStatus::EndedPastDeadline => {
+                count(&mut self.slashed);
+                add(&mut self.slashed_collateral, row.info.locked_collateral);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// One unacknowledged PAGE line (`MinerState::active_pages`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivePage {
+    /// When it was logged, in unix seconds (as `pages.log` stamps it).
+    pub at: i64,
+    pub text: String,
+}
+
+/// The acknowledgement file `zkminer status --ack` keeps (`~/.zkminer/logs/pages.ack`): read
+/// gives the unix time up to which pages are acknowledged, write sets it.
+#[derive(Debug, Clone, Copy)]
+pub struct PageAck {
+    pub read: fn() -> i64,
+    pub write: fn(i64) -> std::io::Result<()>,
+}
+
+/// A benchmark asked for on the Benchmark screen while proofs were in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BenchmarkRequest {
+    /// Asking whether to wait for them: `[Enter]` start when they finish, `[Esc]` cancel.
+    Asking,
+    /// Claims are held; the benchmark starts once nothing is in flight.
+    Waiting,
 }
 
 /// Phase of a single benchmark program on a device.
@@ -1166,8 +1362,10 @@ impl BenchmarkTracker {
 impl Default for MinerState {
     fn default() -> Self {
         Self {
+            recovery_scan: None,
             address: String::new(),
-            eth_balance: 0,
+            eth_balance: None,
+            gas_need: None,
             hemi_balance: 0,
             stake_info: None,
             prover_stats: None,
@@ -1204,6 +1402,7 @@ impl Default for MinerState {
             log_scroll: 0,
             collateral_headroom: None,
             collateral_cap_limit: None,
+            stake_target: None,
             log_filter: None,
             last_refresh: None,
             paused: false,
@@ -1223,6 +1422,7 @@ impl Default for MinerState {
             block_just_updated: false,
             runtime_settings: RuntimeSettings::default(),
             settings_ui: SettingsUiState::default(),
+            devices_file: None,
             gpu_tuning: Vec::new(),
             gpu_tuning_bench_before: None,
             gpu_tuning_bench_result: None,
@@ -1231,6 +1431,21 @@ impl Default for MinerState {
             setup_status: SetupStatus::default(),
             chain_id: 0,
             dev_private_network: false,
+            mock: false,
+            active_pages: std::collections::BTreeMap::new(),
+            page_ack: None,
+            benchmark_request: None,
+            claim_passes: 0,
+            benchmark_wait_pass: 0,
+            help_open: false,
+            log_filter_editing: false,
+            started_at: std::time::Instant::now(),
+            stake_ladder: Vec::new(),
+            stake_action: None,
+            wallet_stake_armed: None,
+            wallet_stake_note: None,
+            session_money: SessionMoney::default(),
+            gas_spent: 0,
         }
     }
 }
@@ -1298,6 +1513,247 @@ impl MinerState {
     /// The chain link now (`ChainLink::of` the last refresh).
     pub fn chain_link(&self) -> ChainLink {
         ChainLink::of(self.last_refresh, chrono::Utc::now())
+    }
+}
+
+/// What the miner is doing, as one word for the status bar's badge and the headless status line:
+/// the first of these that holds, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MiningState {
+    /// The miner is shutting down.
+    Stopping,
+    /// A lock was slashed: no new claims until `zkminer resume-claims`.
+    Slashed,
+    /// The chain has not been read for [`CHAIN_DOWN_SECS`] (or ever).
+    Disconnected,
+    /// Paused from the dashboard.
+    Paused,
+    /// The brain's last pass held every claim, for this reason (`ClaimOutlook::held_code`).
+    Held(&'static str),
+    /// This many jobs are proving on a card.
+    Proving(usize),
+    /// A claim is being made, or a claimed job waits for its card.
+    Claiming,
+    /// Nothing to do: no job worth claiming.
+    Idle,
+}
+
+impl MiningState {
+    /// The badge's text, e.g. `HELD:GAS` or `PROVING 2`.
+    pub fn label(&self) -> String {
+        match self {
+            MiningState::Stopping => "STOPPING".into(),
+            MiningState::Slashed => "SLASHED: CLAIMS STOPPED".into(),
+            MiningState::Disconnected => "DISCONNECTED".into(),
+            MiningState::Paused => "PAUSED".into(),
+            MiningState::Held(code) => format!("HELD:{code}"),
+            MiningState::Proving(n) => format!("PROVING {n}"),
+            MiningState::Claiming => "CLAIMING".into(),
+            MiningState::Idle => "IDLE".into(),
+        }
+    }
+}
+
+impl MinerState {
+    /// The mining state now, in the badge's order (see [`MiningState`]), with `link` the chain
+    /// link (`chain_link()`, passed in so a test can fix it).
+    pub fn mining_state_with(&self, link: ChainLink) -> MiningState {
+        if self.shutdown.is_some() {
+            return MiningState::Stopping;
+        }
+        if self.claims_latched.is_some() {
+            return MiningState::Slashed;
+        }
+        if link == ChainLink::Down {
+            return MiningState::Disconnected;
+        }
+        if self.paused {
+            return MiningState::Paused;
+        }
+        let proving = self
+            .active_jobs
+            .iter()
+            .filter(|j| matches!(j.status, MinerJobStatus::Proving { .. }))
+            .count();
+        // At the claim limit the miner is busy, not held: it shows what it is busy with.
+        match self.claim_outlook.held_code {
+            Some(code) if code != HELD_FULL => return MiningState::Held(code),
+            _ => {}
+        }
+        if proving > 0 {
+            return MiningState::Proving(proving);
+        }
+        let claiming = self.claim_outlook.claimed > 0
+            || self
+                .active_jobs
+                .iter()
+                .any(|j| matches!(j.status, MinerJobStatus::Queued))
+            || self
+                .job_notes
+                .values()
+                .any(|n| n.kind == JobNoteKind::Claim);
+        if claiming {
+            MiningState::Claiming
+        } else {
+            MiningState::Idle
+        }
+    }
+
+    /// The mining state now.
+    pub fn mining_state(&self) -> MiningState {
+        self.mining_state_with(self.chain_link())
+    }
+
+    /// Locks this miner holds: the claimed jobs being worked on and the locks held idle, each once.
+    pub fn jobs_held(&self) -> usize {
+        self.active_jobs.len()
+            + self
+                .kept_locks
+                .iter()
+                .filter(|k| {
+                    !self
+                        .active_jobs
+                        .iter()
+                        .any(|a| a.info.job_id == k.info.job_id)
+                })
+                .count()
+    }
+
+    /// The RPC as a short tag: `RPC ok`, `RPC stale 45s`, `RPC down`.
+    pub fn rpc_tag_with(&self, link: ChainLink) -> String {
+        match link {
+            ChainLink::Up => "RPC ok".into(),
+            ChainLink::Stale(age) => format!("RPC stale {age}s"),
+            ChainLink::Down => "RPC down".into(),
+        }
+    }
+
+    /// The headless status line, from the same state as the dashboard's badge: e.g. `status:
+    /// PROVING 2 · RPC ok · block 1234 · 2 jobs held, 5 open · not claimed: 5 below the profit
+    /// threshold`.
+    pub fn status_line_with(&self, link: ChainLink) -> String {
+        let mut parts = vec![
+            self.mining_state_with(link).label(),
+            self.rpc_tag_with(link),
+            format!("block {}", self.block_number),
+            format!(
+                "{} job(s) held, {} open",
+                self.jobs_held(),
+                self.open_jobs.len()
+            ),
+        ];
+        if let Some(page) = self.active_pages.values().max_by_key(|p| p.at) {
+            parts.push(format!(
+                "{} unacknowledged page(s), latest: {}",
+                self.active_pages.len(),
+                page.text
+            ));
+        }
+        parts.push(self.claim_outlook.summary());
+        format!("status: {}", parts.join(" · "))
+    }
+
+    /// The headless status line now.
+    pub fn status_line(&self) -> String {
+        self.status_line_with(self.chain_link())
+    }
+
+    /// Proofs in flight: claims being made, and claimed jobs queued for or proving on a card. A
+    /// benchmark asked for from the dashboard waits for these (it needs the cards).
+    pub fn proofs_in_flight(&self) -> usize {
+        let mut ids: HashSet<alloy_primitives::B256> = self
+            .active_jobs
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j.status,
+                    MinerJobStatus::Queued | MinerJobStatus::Proving { .. }
+                )
+            })
+            .map(|j| j.info.job_id)
+            .collect();
+        ids.extend(
+            self.job_notes
+                .iter()
+                .filter(|(_, n)| n.kind == JobNoteKind::Claim)
+                .map(|(id, _)| *id),
+        );
+        ids.len()
+    }
+
+    /// Why the brain holds new claims for a benchmark, if it does: the startup benchmark, one run
+    /// from the Benchmark screen, or one waiting there for the proofs in flight.
+    pub fn benchmark_hold(&self) -> Option<&'static str> {
+        if self.startup_benchmark_pending {
+            Some("the startup benchmark is still running")
+        } else if self.benchmark_running {
+            Some("a benchmark is running (Benchmark screen); held jobs continue")
+        } else if self.benchmark_request == Some(BenchmarkRequest::Waiting) {
+            Some(
+                "a benchmark waits for the proofs in flight to finish (Benchmark screen); held \
+                 jobs continue",
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Shows a PAGE line on the banner until it is acknowledged (the latest of each code). `at`:
+    /// when it was logged, unix seconds.
+    pub fn note_active_page(&mut self, at: i64, text: impl Into<String>) {
+        let text = text.into();
+        let code = page_code(&text).to_string();
+        self.active_pages.insert(code, ActivePage { at, text });
+    }
+
+    /// Drops the pages acknowledged up to `acked` (unix seconds), as `zkminer status` counts them:
+    /// a page logged after `acked` is not acknowledged.
+    pub fn drop_acked_pages(&mut self, acked: i64) {
+        self.active_pages.retain(|_, p| p.at > acked);
+    }
+
+    /// `[A]`: acknowledges every page shown, in the file `zkminer status --ack` writes, up to the
+    /// latest of them, so both agree on what is acknowledged.
+    pub fn acknowledge_pages(&mut self) {
+        let Some(latest) = self.active_pages.values().map(|p| p.at).max() else {
+            return;
+        };
+        let n = self.active_pages.len();
+        if let Some(ack) = self.page_ack {
+            // Never back: `zkminer status --ack` may have acknowledged later ones.
+            let upto = latest.max((ack.read)());
+            if let Err(e) = (ack.write)(upto) {
+                self.add_log(
+                    LogLevel::Error,
+                    format!(
+                        "Could not acknowledge the pages: {e}. They stay up; `zkminer status --ack` \
+                         acknowledges them too"
+                    ),
+                );
+                return;
+            }
+        }
+        self.drop_acked_pages(latest);
+        self.add_log(
+            LogLevel::Info,
+            format!("{n} page(s) acknowledged (`zkminer status` counts them acknowledged too)"),
+        );
+    }
+}
+
+/// The code of a page line (`PAGE: LOCK-AT-RISK — …` → `LOCK-AT-RISK`), or `PAGE` for one without.
+pub fn page_code(message: &str) -> &str {
+    let rest = message
+        .strip_prefix("PAGE")
+        .unwrap_or(message)
+        .trim_start_matches(':')
+        .trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-'))
+        .unwrap_or(rest.len());
+    match &rest[..end] {
+        "" => "PAGE",
+        code => code,
     }
 }
 
@@ -1583,6 +2039,12 @@ impl MinerState {
         };
         row.status = status;
         row.gpu_bus_id = None;
+        // The session's money: a job recorded again (its end re-read) replaces what it said before.
+        if let Some(before) = self.completed_jobs.iter().find(|j| j.info.job_id == job_id) {
+            let before = before.clone();
+            self.session_money.apply(&before, -1);
+        }
+        self.session_money.apply(&row, 1);
         self.completed_jobs.retain(|j| j.info.job_id != job_id);
         self.completed_jobs.push(row);
         let now = std::time::SystemTime::now()
@@ -1616,15 +2078,27 @@ impl MinerState {
         gpu.benchmark_device_id(suite)
     }
 
-    /// Records why workers could not start, where the operator will see it.
+    /// Records why workers could not start, where the operator will see it. (The worker pool
+    /// logged each one when it happened.)
     pub fn note_startup_problems(&mut self, problems: &[String]) {
         for problem in problems {
-            self.add_log(LogLevel::Error, problem.clone());
+            self.add_log_logged(LogLevel::Error, problem.clone());
         }
         self.startup_problems = problems.to_vec();
     }
 
+    /// Adds a line to the dashboard's activity log and logs it through `tracing` at the matching
+    /// level (Success as INFO), so a headless run and the log file have it too. A caller that has
+    /// just logged the same event itself uses [`Self::add_log_logged`], so the log does not say
+    /// it twice.
     pub fn add_log(&mut self, level: LogLevel, message: impl Into<String>) {
+        let message = message.into();
+        trace_activity(level, &message);
+        self.add_log_logged(level, message);
+    }
+
+    /// Adds a line to the dashboard's activity log only: for a line its caller has already logged.
+    pub fn add_log_logged(&mut self, level: LogLevel, message: impl Into<String>) {
         self.activity_log.push_back(ActivityEntry {
             timestamp: chrono::Utc::now(),
             level,
@@ -1638,10 +2112,84 @@ impl MinerState {
     }
 }
 
+/// The `tracing` event [`MinerState::add_log`] emits for an activity line. Not for a `PAGE` line:
+/// a page is logged by its caller as an ERROR or WARN that the miner's log layer forwards to the
+/// dashboard and `pages.log`, and logging it again here would page it twice.
+fn trace_activity(level: LogLevel, message: &str) {
+    if message.starts_with("PAGE") {
+        return;
+    }
+    match level {
+        LogLevel::Error => tracing::error!("{message}"),
+        LogLevel::Warn => tracing::warn!("{message}"),
+        LogLevel::Info | LogLevel::Success => tracing::info!("{message}"),
+    }
+}
+
 pub type SharedState = Arc<RwLock<MinerState>>;
 
 pub fn new_shared_state() -> SharedState {
     Arc::new(RwLock::new(MinerState::default()))
+}
+
+#[cfg(test)]
+mod activity_log_tests {
+    use super::{LogLevel, MinerState};
+    use std::sync::{Arc, Mutex};
+
+    /// Records each event's level and message.
+    struct Capture(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Msg(String);
+            impl tracing::field::Visit for Msg {
+                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    if f.name() == "message" {
+                        self.0 = format!("{v:?}");
+                    }
+                }
+            }
+            let mut m = Msg(String::new());
+            event.record(&mut m);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), m.0));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// `add_log` shows the line and logs it at its level; `add_log_logged` and a PAGE line only
+    /// show it.
+    #[test]
+    fn add_log_also_logs_once() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut s = MinerState::default();
+        tracing::subscriber::with_default(Capture(seen.clone()), || {
+            s.add_log(LogLevel::Warn, "a warning");
+            s.add_log(LogLevel::Success, "done");
+            s.add_log_logged(LogLevel::Error, "logged by the caller");
+            s.add_log(LogLevel::Error, "PAGE: already paged");
+        });
+        assert_eq!(s.activity_log.len(), 4);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (tracing::Level::WARN, "a warning".to_string()),
+                (tracing::Level::INFO, "done".to_string()),
+            ]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1685,6 +2233,7 @@ mod benchmark_tracker_tests {
             ],
             claimed: 2,
             not_evaluated: 4,
+            held_code: None,
         };
         assert_eq!(
             o.summary(),
@@ -1946,5 +2495,219 @@ mod benchmark_tracker_tests {
             "Arc Pro B70"
         );
         assert_eq!(short_gpu_name("AMD Radeon RX 9070 XT"), "Radeon RX 9070 XT");
+    }
+}
+
+#[cfg(test)]
+mod mining_state_tests {
+    use super::*;
+    use alloy_primitives::B256;
+
+    fn job(id: u8, status: MinerJobStatus) -> TrackedJob {
+        TrackedJob {
+            info: JobInfo {
+                job_id: B256::repeat_byte(id),
+                ..Default::default()
+            },
+            status,
+            current_price: 0,
+            gpu_bus_id: None,
+            prover_backend: String::new(),
+            estimated_cycles: 0,
+        }
+    }
+
+    fn proving() -> MinerJobStatus {
+        MinerJobStatus::Proving {
+            progress: 0.0,
+            elapsed_secs: 0,
+        }
+    }
+
+    /// The badge names the first state that holds, in the order STOPPING > SLASHED >
+    /// DISCONNECTED > PAUSED > HELD > PROVING / CLAIMING > IDLE.
+    #[test]
+    fn the_badge_is_the_first_state_that_holds() {
+        let up = ChainLink::Up;
+        let mut s = MinerState::default();
+        assert_eq!(s.mining_state_with(up), MiningState::Idle);
+        s.claim_outlook.claimed = 1;
+        assert_eq!(s.mining_state_with(up), MiningState::Claiming);
+        s.claim_outlook.claimed = 0;
+        s.active_jobs.push(job(1, MinerJobStatus::Queued));
+        assert_eq!(s.mining_state_with(up), MiningState::Claiming);
+        s.active_jobs.push(job(2, proving()));
+        s.active_jobs.push(job(3, proving()));
+        assert_eq!(s.mining_state_with(up), MiningState::Proving(2));
+        // At the claim limit it is busy, not held.
+        s.claim_outlook.held_code = Some(HELD_FULL);
+        assert_eq!(s.mining_state_with(up), MiningState::Proving(2));
+        s.claim_outlook.held_code = Some("GAS");
+        assert_eq!(s.mining_state_with(up), MiningState::Held("GAS"));
+        s.paused = true;
+        assert_eq!(s.mining_state_with(up), MiningState::Paused);
+        assert_eq!(
+            s.mining_state_with(ChainLink::Stale(40)),
+            MiningState::Paused,
+            "stale is not lost"
+        );
+        assert_eq!(
+            s.mining_state_with(ChainLink::Down),
+            MiningState::Disconnected
+        );
+        s.claims_latched = Some("slashed".into());
+        assert_eq!(s.mining_state_with(ChainLink::Down), MiningState::Slashed);
+        s.shutdown = Some(ShutdownView::new(ShutdownStage::Draining));
+        assert_eq!(s.mining_state_with(ChainLink::Down), MiningState::Stopping);
+
+        let labels: Vec<String> = [
+            MiningState::Stopping,
+            MiningState::Slashed,
+            MiningState::Disconnected,
+            MiningState::Paused,
+            MiningState::Held("GAS"),
+            MiningState::Proving(2),
+            MiningState::Claiming,
+            MiningState::Idle,
+        ]
+        .iter()
+        .map(MiningState::label)
+        .collect();
+        assert_eq!(
+            labels,
+            [
+                "STOPPING",
+                "SLASHED: CLAIMS STOPPED",
+                "DISCONNECTED",
+                "PAUSED",
+                "HELD:GAS",
+                "PROVING 2",
+                "CLAIMING",
+                "IDLE"
+            ]
+        );
+    }
+
+    /// The headless status line starts with the badge's state and carries the RPC, block, job
+    /// counts, the latest page and the claims summary.
+    #[test]
+    fn the_status_line_is_the_badge_as_a_log_line() {
+        let mut s = MinerState {
+            block_number: 1234,
+            ..MinerState::default()
+        };
+        s.active_jobs.push(job(1, proving()));
+        s.kept_locks.push(job(1, MinerJobStatus::Queued));
+        s.kept_locks.push(job(2, MinerJobStatus::Queued));
+        s.open_jobs.push(job(3, MinerJobStatus::Open));
+        s.claim_outlook.declined = vec![("below the profit threshold".into(), 5)];
+        assert_eq!(
+            s.status_line_with(ChainLink::Up),
+            "status: PROVING 1 · RPC ok · block 1234 · 2 job(s) held, 1 open · not claimed: 5 \
+             below the profit threshold"
+        );
+        s.note_active_page(10, "PAGE: FUNDS-SHORT — send ETH");
+        let line = s.status_line_with(ChainLink::Stale(45));
+        assert!(line.contains("RPC stale 45s"), "{line}");
+        assert!(
+            line.contains("1 unacknowledged page(s), latest: PAGE: FUNDS-SHORT — send ETH"),
+            "{line}"
+        );
+    }
+
+    fn ack_file() -> &'static std::sync::Mutex<i64> {
+        static ACK: std::sync::Mutex<i64> = std::sync::Mutex::new(0);
+        &ACK
+    }
+
+    /// `[A]` writes the acknowledgement `zkminer status --ack` reads, up to the latest page shown
+    /// (never back), and the banner drops what either acknowledged, by the same `at > acked` rule.
+    #[test]
+    fn acknowledging_pages_agrees_with_status() {
+        let mut s = MinerState {
+            page_ack: Some(PageAck {
+                read: || *ack_file().lock().unwrap(),
+                write: |at| {
+                    *ack_file().lock().unwrap() = at;
+                    Ok(())
+                },
+            }),
+            ..MinerState::default()
+        };
+        s.note_active_page(100, "PAGE: LOCK-AT-RISK — job 0x1");
+        s.note_active_page(105, "PAGE: LOCK-AT-RISK — job 0x2");
+        s.note_active_page(103, "PAGE: FUNDS-SHORT — send ETH");
+        assert_eq!(s.active_pages.len(), 2, "one per code, the latest");
+        assert_eq!(s.active_pages["LOCK-AT-RISK"].at, 105);
+        s.acknowledge_pages();
+        assert!(s.active_pages.is_empty());
+        assert_eq!(*ack_file().lock().unwrap(), 105);
+
+        // `zkminer status --ack` at 200: a page of 200 is acknowledged, one of 201 is not.
+        s.note_active_page(200, "PAGE: DISK-LOW — 1 GB");
+        s.note_active_page(201, "PAGE: SLASHED — job 0x3");
+        *ack_file().lock().unwrap() = 200;
+        s.drop_acked_pages((s.page_ack.unwrap().read)());
+        assert_eq!(
+            s.active_pages.keys().collect::<Vec<_>>(),
+            [&"SLASHED".to_string()]
+        );
+        // Acknowledged later elsewhere: `[A]` does not move it back.
+        *ack_file().lock().unwrap() = 300;
+        s.acknowledge_pages();
+        assert_eq!(*ack_file().lock().unwrap(), 300);
+
+        assert_eq!(page_code("PAGE: CLOCK-SKEW — x"), "CLOCK-SKEW");
+        assert_eq!(page_code("PAGE something"), "PAGE");
+    }
+
+    /// A failed write leaves the banner up and says so.
+    #[test]
+    fn an_ack_that_cannot_be_written_keeps_the_banner() {
+        let mut s = MinerState {
+            page_ack: Some(PageAck {
+                read: || 0,
+                write: |_| Err(std::io::Error::other("read-only")),
+            }),
+            ..MinerState::default()
+        };
+        s.note_active_page(1, "PAGE: DISK-LOW — 1 GB");
+        s.acknowledge_pages();
+        assert_eq!(s.active_pages.len(), 1);
+        assert!(s
+            .activity_log
+            .back()
+            .is_some_and(|e| e.message.contains("Could not acknowledge")));
+    }
+
+    /// Proofs in flight count claims being made and claimed jobs queued or proving, once each; the
+    /// brain holds claims for any benchmark, running or waiting.
+    #[test]
+    fn benchmarks_hold_claims_and_wait_for_the_proofs_in_flight() {
+        let mut s = MinerState::default();
+        assert_eq!(s.proofs_in_flight(), 0);
+        assert_eq!(s.benchmark_hold(), None);
+        s.active_jobs.push(job(1, proving()));
+        s.active_jobs.push(job(2, MinerJobStatus::Queued));
+        s.active_jobs.push(job(3, MinerJobStatus::Submitting));
+        s.set_job_note(B256::repeat_byte(2), JobNoteKind::Claim, "claiming");
+        // Being claimed, in no list yet.
+        s.set_job_note(B256::repeat_byte(4), JobNoteKind::Claim, "claiming");
+        assert_eq!(s.proofs_in_flight(), 3);
+        s.benchmark_request = Some(BenchmarkRequest::Asking);
+        assert_eq!(s.benchmark_hold(), None, "not until Enter");
+        s.benchmark_request = Some(BenchmarkRequest::Waiting);
+        assert!(s.benchmark_hold().unwrap().contains("waits for the proofs"));
+        s.benchmark_request = None;
+        s.benchmark_running = true;
+        assert_eq!(
+            s.benchmark_hold(),
+            Some("a benchmark is running (Benchmark screen); held jobs continue")
+        );
+        s.startup_benchmark_pending = true;
+        assert_eq!(
+            s.benchmark_hold(),
+            Some("the startup benchmark is still running")
+        );
     }
 }

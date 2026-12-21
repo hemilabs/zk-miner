@@ -62,18 +62,8 @@ pub fn clean_line(text: &str) -> String {
 /// The code of a page (`PAGE: LOCK-LATE — …` → `LOCK-LATE`), or `PAGE` for one without.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn page_code(message: &str) -> &str {
-    let rest = message
-        .strip_prefix("PAGE")
-        .unwrap_or(message)
-        .trim_start_matches(':')
-        .trim_start();
-    let end = rest
-        .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-'))
-        .unwrap_or(rest.len());
-    match &rest[..end] {
-        "" => "PAGE",
-        code => code,
-    }
+    // One parser: the dashboard's banner keys its pages by the same code.
+    zkminer_tui::state::page_code(message)
 }
 
 /// The event id a page code is reported under (fixed, so a trigger or a monitoring rule can name
@@ -115,6 +105,8 @@ pub fn event_id(code: &str) -> u32 {
         // The slash latch's stake check, and the refused-account hold.
         "STAKE-DROP" => 140,
         "SLEPT-WHILE-HOLDING" => 141,
+        // A stake `zkminer stake` asked the running miner for.
+        "STAKE-REQUEST" => 142,
         // Chain watch, workers and the host.
         "LOCK-AT-RISK" => 150,
         "WORKERS-RECYCLED" => 151,
@@ -352,6 +344,16 @@ impl<'a, M: tracing_subscriber::fmt::MakeWriter<'a>> tracing_subscriber::fmt::Ma
     fn make_writer(&'a self) -> Self::Writer {
         Redacting(self.0.make_writer())
     }
+}
+
+/// Today's file of [`rolling_file`] in [`logs_dir`], for messages that send the operator to it:
+/// the appender names each day's file `zkminer.log.<UTC date>`, so a bare `zkminer.log` does not
+/// exist.
+pub fn todays_log_path() -> PathBuf {
+    logs_dir().join(format!(
+        "zkminer.log.{}",
+        chrono::Utc::now().format("%Y-%m-%d")
+    ))
 }
 
 /// The daily rolling `zkminer.log` in `dir`, two weeks of it (the dashboard's and a headless run's).

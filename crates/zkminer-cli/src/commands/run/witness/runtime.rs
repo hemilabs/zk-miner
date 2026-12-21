@@ -3400,7 +3400,7 @@ impl WitnessRuntime {
                 prover_backend: String::new(),
                 estimated_cycles: c.cycles(),
             });
-            s.add_log(
+            s.add_log_logged(
                 LogLevel::Success,
                 format!("Witness job {} claimed", short(jid)),
             );
@@ -3513,7 +3513,7 @@ impl WitnessRuntime {
                 );
                 let mut s = self.state.write().await;
                 s.active_jobs.retain(|j| j.info.job_id != jid);
-                s.add_log(
+                s.add_log_logged(
                     LogLevel::Warn,
                     format!(
                         "Witness job {} kept: {}",
@@ -3535,7 +3535,7 @@ impl WitnessRuntime {
                     "witness lock {} failed after the lock ({msg}); releasing",
                     short(jid)
                 );
-                self.state.write().await.add_log(
+                self.state.write().await.add_log_logged(
                     LogLevel::Error,
                     format!("Witness job {} failed: {msg}", short(jid)),
                 );
@@ -3617,7 +3617,9 @@ impl WitnessRuntime {
                 .await;
             if k >= POST_LOCK_DEVICE_LIMIT {
                 tracing::error!(
-                    "PAGE: WITNESS-DEVICE-QUARANTINED {d}: post-lock witness failures of class {class:?} from {k}                      callers in the last {} days — it takes no new witness lock until they age out (locks held                      keep proving; inline jobs are unaffected)",
+                    "PAGE: WITNESS-DEVICE-QUARANTINED {d}: post-lock witness failures of class {class:?} from {k} \
+                     callers in the last {} days — it takes no new witness lock until they age out (locks held \
+                     keep proving; inline jobs are unaffected)",
                     POST_LOCK_TALLY_TTL_SECS / 86_400
                 );
             }
@@ -4612,17 +4614,15 @@ impl WitnessRuntime {
         run::journal_update(&self.journal, |j| j.remove(jid));
         {
             let mut s = self.state.write().await;
-            let completed = s.active_jobs.iter().find(|j| j.info.job_id == jid).cloned();
+            // Into the history (bounded there) with what the fulfil's JobFulfilled log paid.
+            s.record_finished(
+                jid,
+                MinerJobStatus::Fulfilled {
+                    payout: run::fulfil_payout(jid),
+                },
+            );
             s.active_jobs.retain(|j| j.info.job_id != jid);
-            if let Some(mut cj) = completed {
-                cj.status = MinerJobStatus::Fulfilled { payout: 0 };
-                s.completed_jobs.push(cj);
-                if s.completed_jobs.len() > 500 {
-                    let excess = s.completed_jobs.len() - 500;
-                    s.completed_jobs.drain(0..excess);
-                }
-            }
-            s.add_log(
+            s.add_log_logged(
                 LogLevel::Success,
                 format!("Witness job {} fulfilled on-chain", short(jid)),
             );
@@ -5406,7 +5406,11 @@ fn configured_witness_enabled(path: &Path) -> Result<bool> {
     if !path.is_file() {
         bail!("{} is not a file", path.display());
     }
-    Ok(ZkMinerConfig::load(Some(path))?.witness.enabled)
+    Ok(
+        ZkMinerConfig::load_for(Some(path), zkminer_config::ConfigUse::Quiet)?
+            .witness
+            .enabled,
+    )
 }
 
 /// A self-test bounded by [`SELF_TEST_TIMEOUT`]: one that does not finish is a failure.

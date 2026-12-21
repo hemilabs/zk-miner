@@ -139,6 +139,27 @@ pub fn lock_exits_of(
     out
 }
 
+/// How far a chunked log scan ([`ChainClient::get_logs_chunked_with_progress`]) has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanProgress {
+    /// The scan's first and last block.
+    pub from: u64,
+    pub to: u64,
+    /// Chunks read so far (0: the scan is starting), and how many it has.
+    pub chunks_done: u64,
+    pub chunks: u64,
+}
+
+/// How many [`LOG_CHUNK`]-block chunks `[from, to]` takes (0 for an empty range).
+pub fn chunk_count(from: u64, to: u64) -> u64 {
+    if from > to {
+        0
+    } else {
+        // Each chunk reads LOG_CHUNK + 1 blocks (`start..=start + LOG_CHUNK`).
+        (to - from) / (LOG_CHUNK + 1) + 1
+    }
+}
+
 impl ChainClient {
     /// Every log matching `filter` (its address and topics; its block range is replaced) in
     /// `[from, to]`, read [`LOG_CHUNK`] blocks at a time, each chunk tried up to three times. `what`
@@ -150,8 +171,28 @@ impl ChainClient {
         to: u64,
         what: &str,
     ) -> Result<Vec<Log>> {
+        self.get_logs_chunked_with_progress(filter, from, to, what, &|_| {})
+            .await
+    }
+
+    /// [`Self::get_logs_chunked`], calling `progress` before the first chunk and after each.
+    pub async fn get_logs_chunked_with_progress(
+        &self,
+        filter: &Filter,
+        from: u64,
+        to: u64,
+        what: &str,
+        progress: &(dyn Fn(ScanProgress) + Send + Sync),
+    ) -> Result<Vec<Log>> {
         let mut out = Vec::new();
         let mut start = from;
+        let mut at = ScanProgress {
+            from,
+            to,
+            chunks_done: 0,
+            chunks: chunk_count(from, to),
+        };
+        progress(at);
         while start <= to {
             let end = start.saturating_add(LOG_CHUNK).min(to);
             let f = filter.clone().from_block(start).to_block(end);
@@ -172,6 +213,8 @@ impl ChainClient {
                 }
             };
             out.extend(logs);
+            at.chunks_done += 1;
+            progress(at);
             start = end.saturating_add(1);
         }
         Ok(out)
@@ -214,6 +257,27 @@ impl ChainClient {
 mod tests {
     use super::*;
     use alloy::primitives::{Log as PrimLog, U256};
+
+    /// The chunk count matches the loop's chunks: `start..=start + LOG_CHUNK` each.
+    #[test]
+    fn chunk_count_matches_the_scan_loop() {
+        for (from, to) in [
+            (0, 0),
+            (5, 5),
+            (0, LOG_CHUNK),
+            (0, LOG_CHUNK + 1),
+            (7, 108_157),
+        ] {
+            let mut n = 0;
+            let mut start = from;
+            while start <= to {
+                n += 1;
+                start = start.saturating_add(LOG_CHUNK).min(to).saturating_add(1);
+            }
+            assert_eq!(chunk_count(from, to), n, "{from}..={to}");
+        }
+        assert_eq!(chunk_count(10, 9), 0);
+    }
 
     const STAKING: Address = Address::repeat_byte(0x5a);
     const ROUTER: Address = Address::repeat_byte(0xa1);

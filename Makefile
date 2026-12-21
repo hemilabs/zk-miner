@@ -16,13 +16,11 @@
 #
 # Override versions:
 #   make cuda CUDA_VERSION=13.1.1
-#   make rocm ROCM_IMAGE=rocm/dev-ubuntu-22.04:6.3
 
 export DOCKER_BUILDKIT := 1
 
 RUST_VERSION  ?= 1.97.1
 CUDA_VERSION  ?= 12.8.0
-ROCM_IMAGE    ?= rocm/dev-ubuntu-22.04:6.4
 UBUNTU_VERSION ?= 22.04
 FOUNDRY_VERSION ?= v1.3.5
 
@@ -32,7 +30,6 @@ DOCKER_BUILD = docker build -f Dockerfile.build \
 	--progress=$(PROGRESS) \
 	--build-arg RUST_VERSION=$(RUST_VERSION) \
 	--build-arg CUDA_VERSION=$(CUDA_VERSION) \
-	--build-arg ROCM_IMAGE=$(ROCM_IMAGE) \
 	--build-arg UBUNTU_VERSION=$(UBUNTU_VERSION) \
 	--build-arg FOUNDRY_VERSION=$(FOUNDRY_VERSION)
 
@@ -123,7 +120,6 @@ help:
 	@echo ""
 	@echo "Override versions:"
 	@echo "  make cuda CUDA_VERSION=13.1.1"
-	@echo "  make rocm ROCM_IMAGE=rocm/dev-ubuntu-22.04:6.3"
 	@echo "  make cuda PROGRESS=plain    (full build output)"
 
 FORCE:

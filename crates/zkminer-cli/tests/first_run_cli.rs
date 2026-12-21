@@ -54,11 +54,16 @@ fn init_names_the_stake_command() {
     let out = zkminer(&home, &["init"]);
     let (stdout, stderr) = text(&out);
     assert!(out.status.success(), "init failed:\n{stdout}\n{stderr}");
-    assert!(home.join(".zkminer/config.toml").is_file());
+    // A short file: the network and key, no frozen defaults, no [contracts] on testnet (it is
+    // filled from the built-in deployment when read).
+    let written = std::fs::read_to_string(home.join(".zkminer/config.toml")).unwrap();
+    assert!(written.contains("chain_id = 743111"), "{written}");
+    assert!(!written.contains("\n[contracts]"), "{written}");
+    assert!(!written.contains("min_profit_threshold"), "{written}");
     for step in [
         "set ZKMINER_PRIVATE_KEY",
         "HemiProve team",
-        "zkminer stake 150",
+        "zkminer stake 100",
         "zkminer status",
         "zkminer run",
     ] {
@@ -73,6 +78,25 @@ fn init_names_the_stake_command() {
     let (stdout2, _) = text(&again);
     assert!(again.status.success());
     assert!(stdout2.contains("already exists"), "{stdout2}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// `status` without a readable key (and without `--address`) stops before the chain, saying it can
+/// read any prover by address instead.
+#[test]
+fn status_without_a_key_names_the_address_flag() {
+    let home = fresh_home("status");
+    assert!(zkminer(&home, &["init"]).status.success());
+    let out = zkminer(&home, &["status"]);
+    let (stdout, stderr) = text(&out);
+    assert!(
+        !out.status.success(),
+        "status without a key succeeded:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("zkminer status --address 0x"),
+        "no --address hint:\n{stderr}"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -109,5 +133,68 @@ fn first_run_has_no_log_directory_error() {
         "not the key error:\n{stderr}"
     );
     assert!(home.join(".zkminer/logs").is_dir());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// No implicit network: without a config, the chain commands stop and name `zkminer init`; a
+/// `--config` path that does not exist is an error for any command; a misspelt key stops `status`.
+#[test]
+fn a_missing_or_misspelt_config_stops_chain_commands() {
+    let home = fresh_home("noconfig");
+    for args in [
+        &["status"][..],
+        &["stake", "1", "--dry-run"],
+        &["withdraw", "--dry-run"],
+    ] {
+        let out = zkminer(&home, args);
+        let (stdout, stderr) = text(&out);
+        assert!(
+            !out.status.success(),
+            "{args:?} succeeded:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stderr.contains("no config at") && stderr.contains("zkminer init"),
+            "{args:?}:\n{stderr}"
+        );
+    }
+    // `artifact publish` takes its chain settings from flags: no config file is needed (it stops at
+    // its input here, a file that does not exist), but a misspelt key stops it (below).
+    let publish: &[&str] = &[
+        "artifact",
+        "publish",
+        "no-such.wasm",
+        "--kind",
+        "builder",
+        "--rpc-url",
+        "http://127.0.0.1:1",
+        "--chain-id",
+        "31337",
+        "--keystore",
+        "no-such.json",
+        "--yes",
+    ];
+    let out = zkminer(&home, publish);
+    let (_, stderr) = text(&out);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(!stderr.contains("no config at"), "{stderr}");
+    let out = zkminer(&home, &["-c", "nope.toml", "benchmark", "--json"]);
+    let (_, stderr) = text(&out);
+    assert!(
+        !out.status.success() && stderr.contains("nope.toml"),
+        "{stderr}"
+    );
+    assert!(zkminer(&home, &["init"]).status.success());
+    let config = home.join(".zkminer/config.toml");
+    let mut text_cfg = std::fs::read_to_string(&config).unwrap();
+    text_cfg = text_cfg.replacen("[chain]\n", "[chain]\nchainid = 5\n", 1);
+    std::fs::write(&config, text_cfg).unwrap();
+    for args in [&["status"][..], publish] {
+        let out = zkminer(&home, args);
+        let (_, stderr) = text(&out);
+        assert!(
+            stderr.contains("unknown key [chain] chainid (did you mean chain_id?)"),
+            "{args:?}: {stderr}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&home);
 }

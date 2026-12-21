@@ -60,12 +60,6 @@ pub fn benchmark_navigate_down(state: &mut MinerState) {
     state.benchmark_selected_device = (state.benchmark_selected_device + 1).min(max);
 }
 
-/// Get the device_id of the currently selected device.
-pub fn selected_device_id(state: &MinerState) -> Option<String> {
-    let ids = device_ids(state);
-    ids.get(state.benchmark_selected_device).cloned()
-}
-
 pub fn render(f: &mut Frame, area: Rect, state: &MinerState) {
     // If benchmark tracker is active and not complete, show progress view
     if let Some(tracker) = &state.benchmark_tracker {
@@ -349,8 +343,7 @@ fn render_gpu_programs(f: &mut Frame, area: Rect, state: &MinerState, gpus: &[Gp
         theme::title(),
     )];
     title.extend(theme::keybind("[j/k]", " select GPU  "));
-    title.extend(theme::keybind("[r]", " re-benchmark  "));
-    title.extend(theme::keybind("[b]", " run all "));
+    title.extend(theme::keybind("[b]", " measure every GPU "));
     let block = Block::default()
         .title(Line::from(title))
         .borders(Borders::ALL)

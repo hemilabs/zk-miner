@@ -7,6 +7,7 @@ pub mod da;
 pub mod deployment;
 pub mod descriptor;
 pub mod exit;
+pub mod gas;
 pub mod governance;
 pub mod hemi_code;
 pub mod jobs;

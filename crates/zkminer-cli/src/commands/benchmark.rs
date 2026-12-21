@@ -44,6 +44,10 @@ pub async fn run(config_path: Option<&Path>, json: bool, calibrate: bool) -> Res
             .collect(),
         benchmark_timeout,
     );
+    // `[prover] devices`, `exclude_devices`, `backends`: what `run` would start is what is measured.
+    pool.select_devices(zkminer_prover::discovery::DeviceSelection::from_config(
+        &config.prover,
+    ));
     // Each card's SP1 shard-size cap, recorded when a job that ran out of GPU memory there proved
     // at a smaller size, so a
     // benchmark measures the size jobs run at.

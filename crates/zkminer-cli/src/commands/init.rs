@@ -7,6 +7,9 @@ use zkminer_config::ZkMinerConfig;
 /// The live Hemi testnet deployment (743111, 2026-11-16). Every older 743111 stack is abandoned;
 /// `zkminer run` claims nothing on a config that names one (and pages).
 use zkminer_chain::deployment::HEMI_TESTNET_743111 as TESTNET;
+/// 743111's per-job collateral floor (`MIN_COLLATERAL_AMOUNT`, 100 HEMI), for the staking advice
+/// `init` prints offline (`status` and `stake --dry-run` read it from the chain).
+const TESTNET_MIN_COLLATERAL_WEI: u128 = 100 * 1_000_000_000_000_000_000;
 const TESTNET_RPC: &str = "https://testnet.rpc.hemi.network/rpc";
 use zkminer_chain::staking::TESTNET_CHAIN_ID;
 const MAINNET_CHAIN_ID: u64 = 43111;
@@ -208,6 +211,11 @@ pub fn run(config_path: Option<&Path>, force: bool, network: &str, req: KeyReque
         apply_network(&mut config, network)?;
         config
     };
+    // `--force` rewrites the file for the network and keeps the tuning the old one had.
+    let carried = match &existing {
+        Some(old) if !import_only => config.carry_tuning_from(old),
+        _ => Vec::new(),
+    };
     config.wallet.key_env_var = key_env_var.clone();
 
     // The key lives beside the config, readable by this user only (see `generate_key_file`).
@@ -280,12 +288,16 @@ pub fn run(config_path: Option<&Path>, force: bool, network: &str, req: KeyReque
         }
     }
 
-    config.save(Some(&path))?;
+    // Short: the network, the key settings and what differs from the defaults.
+    config.save_template(Some(&path))?;
 
     if import_only {
         println!("Config file at {} now uses the key file.", path.display());
     } else {
         println!("Config file created at {}", path.display());
+        if !carried.is_empty() {
+            println!("Kept from the old config: {}", carried.join(", "));
+        }
         println!();
         for line in summary(network) {
             println!("{line}");
@@ -380,14 +392,17 @@ pub fn run(config_path: Option<&Path>, force: bool, network: &str, req: KeyReque
 }
 
 /// What `init` prints after writing the config: the network it targets (on testnet the built-in
-/// deployment; on mainnet, that none is built in and `[contracts]` must be filled in).
+/// deployment; on mainnet, that none is built in and `[contracts]` must be filled in, which `run`
+/// then checks for wiring and audited code: `ChainClient::verify_deployment`).
 fn summary(network: &str) -> Vec<String> {
     if network != "testnet" {
         return vec![
             format!("Hemi mainnet (chain ID {MAINNET_CHAIN_ID}) has no HemiProve deployment yet:"),
-            "  fill in [contracts] in the config before running; `zkminer run` refuses an"
+            "  fill in [contracts] in the config before running. With no deployment built in,"
                 .to_string(),
-            "  unknown deployment unless ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT=1.".to_string(),
+            "  `zkminer run` trusts those addresses, and checks the router's wiring and that"
+                .to_string(),
+            "  every contract it calls runs the audited code.".to_string(),
         ];
     }
     vec![
@@ -402,20 +417,46 @@ fn summary(network: &str) -> Vec<String> {
 /// does it (W10-DOC). On testnet tHEMI is minted only by its owner, and the first claim can come
 /// one block after the first stake.
 fn funding_steps(network: &str, address_hint: &str) -> Vec<String> {
+    // What one GPU, and each GPU after the second, needs staked at the testnet floor, by the miner's
+    // own caps (`collateral::stake_for_slots_under`, at the default fractions).
+    let (job, stake) = super::run::collateral::advice_policies(
+        super::run::collateral::DEFAULT_STAKE_FRACTION,
+        TESTNET_MIN_COLLATERAL_WEI,
+    );
+    let for_n = |n| {
+        super::run::collateral::stake_for_slots_under(n, TESTNET_MIN_COLLATERAL_WEI, job, stake)
+    };
+    let hemi = |wei: u128| {
+        super::stake::fmt_hemi(wei)
+            .trim_end_matches(".000")
+            .to_string()
+    };
+    let (one, two, per_more) = (for_n(1), for_n(2), for_n(3).saturating_sub(for_n(2)));
     let mut lines = if network == "testnet" {
         vec![
             format!("  2. Send testnet ETH (gas) and tHEMI to the address{address_hint}. tHEMI is"),
-            "     minted only by its owner: ask the HemiProve team. A claim typically locks"
+            "     minted only by its owner: ask the HemiProve team. A claim usually locks the"
                 .to_string(),
-            "     about 150 tHEMI, so stake at least that per job you want to hold at once."
-                .to_string(),
+            format!(
+                "     {} tHEMI floor, and the jobs held at once may lock at most half the stake: stake",
+                hemi(TESTNET_MIN_COLLATERAL_WEI)
+            ),
+            format!(
+                "     {} for one GPU, {} for two and {} more for each GPU after that.",
+                hemi(one),
+                hemi(two),
+                hemi(per_more)
+            ),
         ]
     } else {
         vec![format!(
             "  2. Send ETH (gas) and HEMI to the address{address_hint}."
         )]
     };
-    lines.push("  3. Stake it:          zkminer stake 150".to_string());
+    lines.push(format!(
+        "  3. Stake it:          zkminer stake {}   (one GPU; `zkminer status` shows more)",
+        hemi(one)
+    ));
     if network == "testnet" {
         lines.push(
             "                        (the first claim can come one block after the first stake)"
@@ -430,12 +471,9 @@ fn apply_network(config: &mut ZkMinerConfig, network: &str) -> Result<()> {
         "testnet" => {
             config.chain.rpc_url = TESTNET_RPC.to_string();
             config.chain.chain_id = TESTNET_CHAIN_ID;
-            config.contracts.hemi_prove = TESTNET.router.to_string();
-            config.contracts.hemi_prove_staking = TESTNET.staking.to_string();
-            config.contracts.hemi_prove_registry = TESTNET.registry.to_string();
-            config.contracts.hemi_token = TESTNET.token.to_string();
-            config.contracts.program_registry = TESTNET.program_registry.to_string();
-            config.chain.scan_from_block = Some(TESTNET.scan_from_block);
+            // No [contracts] and no scan_from_block in the file: both come from the built-in
+            // deployment at load, so the file follows the release when the deployment changes.
+            config.fill_builtin_contracts();
         }
         "mainnet" => {
             config.chain.rpc_url = MAINNET_RPC.to_string();
@@ -594,7 +632,12 @@ mod tests {
             .concat()
             .join("\n");
         assert!(text.contains("HemiProve team"), "{text}");
-        assert!(text.contains("zkminer stake 150"), "{text}");
+        // The stake for one GPU at the 100 tHEMI floor, then 400 for two and 200 per GPU more.
+        assert!(text.contains("zkminer stake 100 "), "{text}");
+        assert!(
+            text.contains("100 for one GPU, 400 for two and 200 more for each GPU"),
+            "{text}"
+        );
         assert!(text.contains("one block after the first stake"), "{text}");
         assert!(text.contains("(0xabc)"), "{text}");
         assert!(!text.contains("Wallet screen"), "{text}");
@@ -611,5 +654,10 @@ mod tests {
         assert!(!text.contains("tHEMI"), "{text}");
         assert!(text.contains("43111"), "{text}");
         assert!(text.contains("[contracts]"), "{text}");
+        assert!(text.contains("audited code"), "{text}");
+        // `run` does not need an opt-in on a chain with no known deployment, and the miner never
+        // suggests turning the code pins off.
+        assert!(!text.contains("ALLOW_UNKNOWN_DEPLOYMENT"), "{text}");
+        assert!(!text.contains("SKIP_CODE_PINS"), "{text}");
     }
 }

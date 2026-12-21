@@ -68,6 +68,21 @@ enum Commands {
         /// exit code 2
         #[arg(long)]
         ack: bool,
+        /// List every lock in the job journal: job id, lock deadline and state
+        #[arg(long)]
+        locks: bool,
+        /// Read the chain as this prover address instead of the configured key's (no key needed;
+        /// nothing is signed)
+        #[arg(long)]
+        address: Option<alloy::primitives::Address>,
+        /// Print what status shows as one JSON document (same exit code)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect the config
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
     },
     /// Add collateral so more GPU slots can be funded (approve + stake, in HEMI)
     Stake {
@@ -318,6 +333,11 @@ enum Commands {
         /// filesystem, not tmpfs, which the store refuses.
         #[arg(long)]
         cache_dir: Option<std::path::PathBuf>,
+        /// Run although a miner (or a benchmark) holds ~/.zkminer/miner.lock: simulate's workers
+        /// then share the cards and the RPC with it (a witness simulation's broker takes half of
+        /// each endpoint's rates). Without it, simulate refuses to start beside one.
+        #[arg(long)]
+        beside_miner: bool,
     },
     /// Register fibonacci-sp1-guest and submit a test job (SP1 demo)
     #[cfg(feature = "sp1-demo")]
@@ -382,6 +402,19 @@ enum Sp1MetalCommand {
     /// (ZKMINER_SP1_METAL), the config ([prover] sp1_metal) and the chip and RAM only: no network,
     /// no worker, nothing written.
     Status,
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// The config the miner runs with: each value and where it comes from (the built-in default,
+    /// the file, an environment variable, the built-in deployment), keys it does not read, the
+    /// dangerous overrides set, and the deployment it checks against. Prints no key material, and
+    /// URLs only to their host.
+    Show {
+        /// One JSON document instead of text
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -638,6 +671,33 @@ impl Early {
     }
 }
 
+/// The log filter: `-v` (debug), `-vv` (debug everywhere), `-vvv` (trace) when given; else
+/// `RUST_LOG` when it is set and parses; else `quiet`. A `RUST_LOG` that does not parse is
+/// returned as a warning to log, and `quiet` is used.
+fn log_filter(verbose: u8, quiet: &str, rust_log: Option<String>) -> (String, Option<String>) {
+    let by_flag = match verbose {
+        0 => None,
+        1 => Some("info,zkminer=debug"),
+        2 => Some("debug"),
+        _ => Some("trace"),
+    };
+    if let Some(f) = by_flag {
+        return (f.to_string(), None);
+    }
+    match rust_log.filter(|v| !v.trim().is_empty()) {
+        None => (quiet.to_string(), None),
+        Some(v) => match EnvFilter::try_new(&v) {
+            Ok(_) => (v, None),
+            Err(e) => (
+                quiet.to_string(),
+                Some(format!(
+                    "RUST_LOG={v:?} is not a log filter ({e}): ignored, using the default"
+                )),
+            ),
+        },
+    }
+}
+
 /// Runs the command; an error it returns is printed as `main -> Result` would print it, but with
 /// every URL cut to its scheme and host: an RPC client's error embeds the request URL, and an
 /// operator's RPC URL carries its API key in the path, the query or the userinfo.
@@ -817,6 +877,7 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
     let is_tui = tui_requested && !no_terminal;
     // Hold the log guard until main() returns so the non-blocking writer flushes on shutdown.
     let mut _log_guard: Option<tracing_appender::non_blocking::WorkerGuard> = None;
+    let log_filter_warning: Option<String>;
 
     if is_tui {
         // TUI mode: suppress forwarding of worker-process stderr. The worker dup2's each guest's
@@ -848,16 +909,16 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
         let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
         _log_guard = Some(guard);
 
-        let filter = match cli.verbose {
-            0 => "warn,zkminer=info",
-            1 => "info,zkminer=debug",
-            2 => "debug",
-            _ => "trace",
-        };
+        let (filter, rust_log_refused) = log_filter(
+            cli.verbose,
+            "warn,zkminer=info",
+            std::env::var("RUST_LOG").ok(),
+        );
+        log_filter_warning = rust_log_refused;
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::util::SubscriberInitExt;
         tracing_subscriber::registry()
-            .with(EnvFilter::new(filter))
+            .with(EnvFilter::new(&filter))
             .with(
                 tracing_subscriber::fmt::layer()
                     .with_writer(logging::RedactingMake(non_blocking))
@@ -881,33 +942,37 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
         } else {
             zkminer_prover::worker::WorkerOutput::Tally
         });
-        let filter = match cli.verbose {
-            // `doctor` prints its own report; the probes' INFO lines would only interleave with it.
-            0 if matches!(cli.command, Commands::Doctor) => "error",
-            0 => "warn,zkminer=info",
-            1 => "info,zkminer=debug",
-            2 => "debug",
-            _ => "trace",
+        // `doctor` prints its own report; the probes' INFO lines would only interleave with it.
+        let quiet = if matches!(cli.command, Commands::Doctor) {
+            "error"
+        } else {
+            "warn,zkminer=info"
         };
+        let (filter, rust_log_refused) =
+            log_filter(cli.verbose, quiet, std::env::var("RUST_LOG").ok());
+        log_filter_warning = rust_log_refused;
         // Logs go to STDERR so stdout carries only command output. Without this
         // `zkminer benchmark --json` interleaves INFO lines with the JSON document
         // and emits unparseable output (the default `fmt()` writer is stdout).
         if matches!(cli.command, Commands::Run { mock: false, .. }) {
             // A headless run (a service's included) also keeps the rolling file and its pages,
             // which a service wrapper may otherwise drop with stderr (review 6 D1).
-            _log_guard = Some(logging::init_headless_run(filter, &logging::logs_dir()));
+            _log_guard = Some(logging::init_headless_run(&filter, &logging::logs_dir()));
             // NSSM keeps every file it rotates: keep the newest few of the service's.
             #[cfg(windows)]
             commands::windows_service::prune_rotated_service_logs();
         } else {
             tracing_subscriber::fmt()
-                .with_env_filter(EnvFilter::new(filter))
+                .with_env_filter(EnvFilter::new(&filter))
                 .with_writer(std::io::stderr)
                 .with_target(false)
                 // Colour codes only for a terminal: journald and `docker logs` show them as text.
                 .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
                 .init();
         }
+    }
+    if let Some(w) = log_filter_warning {
+        tracing::warn!("{w}");
     }
     if no_terminal {
         tracing::warn!(
@@ -935,7 +1000,15 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
     }
 
     match cli.command {
-        Commands::Status { ack } => commands::status::run(config_path, ack).await,
+        Commands::Status {
+            ack,
+            locks,
+            address,
+            json,
+        } => commands::status::run(config_path, ack, locks, address, json).await,
+        Commands::Config {
+            command: ConfigCommand::Show { json },
+        } => commands::config_show::run(config_path, json),
         Commands::Stake {
             amount,
             dry_run,
@@ -985,7 +1058,7 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             commands::benchmark::run(config_path, json, calibrate).await
         }
         Commands::Run { headless, mock, .. } if mock => {
-            commands::mock::run(headless || no_terminal).await
+            commands::mock::run(config_path, headless || no_terminal).await
         }
         Commands::Run {
             headless,
@@ -1020,8 +1093,10 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             execute_timeout_secs,
             risc0_worker,
             cache_dir,
+            beside_miner,
             ..
         } => {
+            commands::simulate::refuse_beside_miner(beside_miner)?;
             // Without --po2: this configuration's cards' sizes when it names them, else every job size,
             // each judged on its own (see `simulate_witness::po2_plan`).
             let po2s = po2
@@ -1068,8 +1143,10 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             risc0_worker,
             sp1_worker,
             cache_dir,
+            beside_miner,
             ..
         } => {
+            commands::simulate::refuse_beside_miner(beside_miner)?;
             let po2 = match po2.as_deref() {
                 None => zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2,
                 Some(s) => match commands::simulate::parse_po2_set(s)?.as_slice() {
@@ -1306,6 +1383,26 @@ fn simulate_bound(flag: &str, secs: u64) -> std::time::Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `-v` wins; without it RUST_LOG is honoured when it parses, else the default with a warning.
+    #[test]
+    fn rust_log_is_honoured_without_v() {
+        let q = "warn,zkminer=info";
+        assert_eq!(log_filter(0, q, None), (q.to_string(), None));
+        assert_eq!(log_filter(0, q, Some(" ".into())), (q.to_string(), None));
+        assert_eq!(
+            log_filter(0, q, Some("zkminer=trace".into())),
+            ("zkminer=trace".to_string(), None)
+        );
+        assert_eq!(
+            log_filter(1, q, Some("zkminer=trace".into())).0,
+            "info,zkminer=debug"
+        );
+        assert_eq!(log_filter(3, q, None).0, "trace");
+        let (f, w) = log_filter(0, q, Some("zkminer=nonsense[".into()));
+        assert_eq!(f, q);
+        assert!(w.unwrap().contains("RUST_LOG"));
+    }
 
     /// A start-up error that embeds the RPC URL (the API key in its path, query or userinfo) is
     /// printed with the URL cut to its scheme and host, its context chain kept.

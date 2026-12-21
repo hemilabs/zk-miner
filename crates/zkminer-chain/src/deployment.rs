@@ -259,7 +259,7 @@ pub mod risc0_preflight {
     }
 
     pub fn skipped() -> bool {
-        std::env::var(SKIP_ENV).ok().as_deref() == Some("1")
+        zkminer_config::env::flag(SKIP_ENV, false)
     }
 
     alloy::sol! {
@@ -338,6 +338,10 @@ pub enum Risc0StarkPins {
     },
 }
 
+/// 743111's addresses, shared with the config's fill of an empty `[contracts]`.
+const TESTNET_CONTRACTS: zkminer_config::BuiltinContracts =
+    zkminer_config::config::HEMI_TESTNET_743111_CONTRACTS;
+
 /// Hemi testnet, deployed 2026-11-16 from hemiprove-contracts 3bc441d (8e1808b) with the risc0 3.1
 /// verifier (handoff §1-§2); its RISC Zero ids have routed to the risc0 3.2 verifiers since
 /// 2026-12-17 (see `risc0_stark` below and [`pins::RISC0_V3_2_GROTH16_VERIFIER`]). Every older
@@ -345,12 +349,13 @@ pub enum Risc0StarkPins {
 /// `0x60525eEB…E698` — is abandoned. The tHEMI token did not change.
 pub const HEMI_TESTNET_743111: KnownDeployment = KnownDeployment {
     name: "Hemi testnet (743111, 2026-11-16)",
-    chain_id: 743111,
-    router: address!("D931725db336B57dBB9A3123F2238A4FE3c6Ed58"),
-    staking: address!("F3498fCF729Eb7d4E0323880e4E6aD1EB6da2e2D"),
-    registry: address!("A80D9172931521f9bce0491C6374A5f28e79f10F"),
-    token: address!("46955EdCF61b23a8c0b0d71428A9F1C07Bbf36cc"),
-    program_registry: address!("eBB9Fb9B82f80518f74725eFc2f3FD24ded7695D"),
+    chain_id: TESTNET_CONTRACTS.chain_id,
+    // The addresses an empty `[contracts]` is filled from at load: one list for both.
+    router: TESTNET_CONTRACTS.router,
+    staking: TESTNET_CONTRACTS.staking,
+    registry: TESTNET_CONTRACTS.registry,
+    token: TESTNET_CONTRACTS.token,
+    program_registry: TESTNET_CONTRACTS.program_registry,
     // The deployment record's `fromBlock`; the router was created in block 7226099.
     scan_from_block: 7_226_094,
     token_codehash: b256!("536084d8a9d1773c86d8dd25aef9e619741e48e072dbbfdc30cad81bc2521aba"),
@@ -397,7 +402,7 @@ pub const ABANDONED_743111: [(&str, Address); 6] = [
         "the old free-mint tHEMI",
         address!("60525eEBB1BD630Fb093d433675E28221DE1E698"),
     ),
-    // An older stack's router (examples/testnet_submitter_cast.sh before B9-CHAIN).
+    // An older stack's router (the since-deleted example cast submitter's, before B9-CHAIN).
     (
         "an older router",
         address!("9ce16C8e61BFe6f1a86965f3B22C48562E82Cf76"),
@@ -423,13 +428,42 @@ pub fn abandoned_stack_refusal(chain_id: u64, configured: &[(&str, Address)]) ->
         format!(
             "the config names an ABANDONED HemiProve stack on 743111 ({}). It was replaced on \
              2026-11-16 by {} (router {}, verifies risc0 3.2 seals only); nothing there will ever be \
-             paid. Rewrite [contracts] with `zkminer init --network testnet --force` (or copy the \
-             addresses from the README)",
+             paid. Delete [contracts] from the config (it is filled from the built-in deployment)",
             hits.join("; "),
             HEMI_TESTNET_743111.name,
             HEMI_TESTNET_743111.router
         )
     })
+}
+
+/// How the configured `[router, staking, registry, token, program_registry]` differ from `k`'s,
+/// one line each (none: they are `k`'s).
+pub fn deployment_mismatches(k: &KnownDeployment, configured: [Address; 5]) -> Vec<String> {
+    [
+        ("hemi_prove (router)", k.router),
+        ("hemi_prove_staking", k.staking),
+        ("hemi_prove_registry", k.registry),
+        ("hemi_token", k.token),
+        // Program metadata (ELF URIs) comes only from here: a missing or stale address would pass
+        // every other check and then refuse every program's ELF.
+        ("program_registry", k.program_registry),
+    ]
+    .into_iter()
+    .zip(configured)
+    .filter(|((_, want), got)| got != want)
+    .map(|((n, want), got)| format!("{n} is {got}, the live deployment's is {want}"))
+    .collect()
+}
+
+/// Why a config whose `[contracts]` differ from the known deployment `k` is refused.
+pub fn mismatch_refusal(k: &KnownDeployment, mismatches: &[String]) -> String {
+    format!(
+        "the configured contracts are not {} — {}. Older stacks on this chain are abandoned: delete \
+         [contracts] from the config (it is filled from the built-in deployment), or set \
+         ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT=1 to target another deployment on purpose",
+        k.name,
+        mismatches.join("; ")
+    )
 }
 
 /// The known deployment on `chain_id`, if any. (Hemi mainnet, 43111, has none yet.)
@@ -481,7 +515,7 @@ pub fn immutables_are(code: &[u8], offsets: &[usize], word: B256) -> bool {
 /// Whether the operator opted out of the audited-code checks (e.g. a governance upgrade landed
 /// before this zkminer shipped its pins). Never skips the chain-id, address or wiring checks.
 pub fn code_pins_skipped() -> bool {
-    std::env::var("ZKMINER_SKIP_CODE_PINS").ok().as_deref() == Some("1")
+    zkminer_config::env::flag("ZKMINER_SKIP_CODE_PINS", false)
 }
 
 /// A proof system that was READ and is definitely not serveable right now (disabled, swapped to
@@ -517,10 +551,12 @@ macro_rules! refuse {
 }
 
 impl ChainClient {
-    /// Verify the configured stack before the first transaction (handoff §13 test 1): the chain is a
-    /// known deployment's (or the operator explicitly allowed another), the router's own wiring names
-    /// the configured Staking/Registry/token, and every proxy, implementation and router facet zkminer
-    /// calls through is the audited code. Returns a human summary on success.
+    /// Verify the configured stack before the first transaction (handoff §13 test 1): no address is
+    /// an abandoned stack's; on a chain with a known deployment the addresses are that deployment's
+    /// (unless `ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT=1` targets another on purpose), while on a chain with
+    /// none (Hemi mainnet today) they are trusted as configured; and on every chain the router's own
+    /// wiring names the configured Staking/Registry/token, and every proxy, implementation and router
+    /// facet zkminer calls through is the audited code. Returns a human summary on success.
     pub async fn verify_deployment(&self) -> Result<Vec<String>> {
         let mut report = Vec::new();
         // 0. An abandoned stack is refused outright (no opt-out: it is dead, not unknown).
@@ -542,29 +578,18 @@ impl ChainClient {
         // 1. Known deployment: refuse a dead stack on a known chain.
         match known_deployment(self.chain_id) {
             Some(k) => {
-                let mismatches: Vec<String> = [
-                    ("hemi_prove (router)", self.hemi_prove, k.router),
-                    ("hemi_prove_staking", self.hemi_prove_staking, k.staking),
-                    ("hemi_prove_registry", self.hemi_prove_registry, k.registry),
-                    ("hemi_token", self.hemi_token, k.token),
-                    // Program metadata (ELF URIs) comes only from here: a missing or stale address
-                    // would pass every other check and then refuse every program's ELF.
-                    (
-                        "program_registry",
+                let mismatches = deployment_mismatches(
+                    k,
+                    [
+                        self.hemi_prove,
+                        self.hemi_prove_staking,
+                        self.hemi_prove_registry,
+                        self.hemi_token,
                         self.program_registry.unwrap_or(Address::ZERO),
-                        k.program_registry,
-                    ),
-                ]
-                .into_iter()
-                .filter(|(_, got, want)| got != want)
-                .map(|(n, got, want)| format!("{n} is {got}, the live deployment's is {want}"))
-                .collect();
+                    ],
+                );
                 if !mismatches.is_empty() {
-                    if std::env::var("ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT")
-                        .ok()
-                        .as_deref()
-                        == Some("1")
-                    {
+                    if zkminer_config::env::flag("ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT", false) {
                         tracing::warn!(
                             "configured contracts differ from {} ({}) — continuing because \
                              ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT=1",
@@ -572,14 +597,7 @@ impl ChainClient {
                             mismatches.join("; ")
                         );
                     } else {
-                        refuse!(
-                            "the configured contracts are not {} — {}. Older stacks on this chain are \
-                             abandoned; fix [contracts] in the config (`zkminer init --network testnet \
-                             --force` rewrites the whole file), or set ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT=1 \
-                             to target another deployment on purpose",
-                            k.name,
-                            mismatches.join("; ")
-                        );
+                        refuse!("{}", mismatch_refusal(k, &mismatches));
                     }
                 } else {
                     report.push(format!("addresses: {}", k.name));
@@ -1452,10 +1470,12 @@ mod tests {
             "2026-10-29 router",
             "0xE1a492Dc6D57fCC2B6deb5B64087E69666cA470e",
             "0xD931725db336B57dBB9A3123F2238A4FE3c6Ed58",
-            "zkminer init --network testnet --force",
+            "Delete [contracts]",
+            "filled from the built-in deployment",
         ] {
             assert!(why.contains(needed), "{needed:?} missing from: {why}");
         }
+        assert!(!why.contains("--force"), "{why}");
         let old_token = address!("60525eEBB1BD630Fb093d433675E28221DE1E698");
         assert!(abandoned_stack_refusal(743111, &[("hemi_token", old_token)]).is_some());
         let k = &HEMI_TESTNET_743111;
@@ -1472,6 +1492,55 @@ mod tests {
             None
         );
         assert_eq!(abandoned_stack_refusal(31337, &[("r", old_router)]), None);
+    }
+
+    /// The built-in contracts an empty `[contracts]` is filled from are the known deployments'
+    /// addresses, chain for chain, so the fill can never name what `verify_deployment` refuses.
+    #[test]
+    fn the_config_fill_is_the_known_deployment() {
+        for chain_id in [43111, 743111, 31337] {
+            let k = known_deployment(chain_id);
+            let b = zkminer_config::builtin_contracts(chain_id);
+            assert_eq!(k.is_some(), b.is_some(), "chain {chain_id}");
+            if let (Some(k), Some(b)) = (k, b) {
+                assert_eq!(
+                    deployment_mismatches(
+                        k,
+                        [b.router, b.staking, b.registry, b.token, b.program_registry]
+                    ),
+                    Vec::<String>::new()
+                );
+            }
+        }
+        assert_eq!(
+            HEMI_TESTNET_743111.router,
+            address!("D931725db336B57dBB9A3123F2238A4FE3c6Ed58")
+        );
+    }
+
+    /// A `[contracts]` that differs from the known deployment is still refused, field by field, and
+    /// the refusal says to delete the table (it is filled from the deployment), not to rewrite the
+    /// whole config with `init --force`.
+    #[test]
+    fn a_mismatched_contracts_table_is_refused_with_delete_advice() {
+        let k = &HEMI_TESTNET_743111;
+        let live = [k.router, k.staking, k.registry, k.token, k.program_registry];
+        assert!(deployment_mismatches(k, live).is_empty());
+        let mut other = live;
+        other[1] = Address::repeat_byte(0x11);
+        other[4] = Address::ZERO;
+        let m = deployment_mismatches(k, other);
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert!(m[0].starts_with("hemi_prove_staking is 0x1111"), "{m:?}");
+        assert!(m[1].starts_with("program_registry is 0x0000"), "{m:?}");
+        let why = mismatch_refusal(k, &m);
+        assert!(
+            why.contains("delete [contracts]")
+                && why.contains("filled from the built-in deployment")
+                && why.contains("ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT=1")
+                && !why.contains("--force"),
+            "{why}"
+        );
     }
 
     /// Cross-check every pin against the contracts repo's own pin files (`script/lib/

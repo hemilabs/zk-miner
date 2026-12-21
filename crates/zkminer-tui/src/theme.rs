@@ -63,6 +63,57 @@ pub fn set_theme(theme: ThemeId) {
     ACTIVE_THEME_IDX.store(idx, Ordering::Relaxed);
 }
 
+/// The theme of this name (`ThemeId::name`), if there is one.
+pub fn theme_named(name: &str) -> Option<ThemeId> {
+    THEME_ORDER.iter().copied().find(|t| t.name() == name)
+}
+
+/// `~/.zkminer/tui.toml`: the dashboard's own preferences (the theme), kept apart from
+/// `config.toml` so writing them never rewrites the operator's config (and its comments).
+pub fn tui_settings_path() -> std::path::PathBuf {
+    zkminer_config::ZkMinerConfig::default_dir().join("tui.toml")
+}
+
+/// The theme a `tui.toml` names (`theme = "Kanagawa"`), if it names one this build has.
+pub fn theme_from_settings(text: &str) -> Option<ThemeId> {
+    text.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        if key.trim() != "theme" {
+            return None;
+        }
+        theme_named(value.trim().trim_matches('"'))
+    })
+}
+
+/// The `tui.toml` text that keeps `theme`.
+pub fn settings_text(theme: ThemeId) -> String {
+    format!(
+        "# zkminer dashboard preferences, written by the dashboard (T cycles the theme).\n\
+         theme = \"{}\"\n",
+        theme.name()
+    )
+}
+
+/// Applies the theme `~/.zkminer/tui.toml` names; nothing when it names none.
+pub fn load_saved_theme() {
+    if let Some(theme) = std::fs::read_to_string(tui_settings_path())
+        .ok()
+        .as_deref()
+        .and_then(theme_from_settings)
+    {
+        set_theme(theme);
+    }
+}
+
+/// Keeps `theme` in `~/.zkminer/tui.toml` for the next start.
+pub fn save_theme(theme: ThemeId) -> std::io::Result<()> {
+    let path = tui_settings_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, settings_text(theme))
+}
+
 // ---------------------------------------------------------------------------
 // Progress bar style
 // ---------------------------------------------------------------------------
@@ -750,4 +801,23 @@ pub fn status_keybind<'a>(key: &'a str, label: &'a str) -> Vec<Span<'a>> {
         Span::styled(key, Style::default().fg(peach())),
         Span::styled(label, Style::default().fg(text())),
     ]
+}
+
+#[cfg(test)]
+mod settings_file_tests {
+    use super::*;
+
+    /// The theme round-trips through `tui.toml`; an unknown or missing name changes nothing.
+    #[test]
+    fn the_theme_is_kept_in_tui_toml() {
+        for theme in THEME_ORDER {
+            assert_eq!(theme_from_settings(&settings_text(*theme)), Some(*theme));
+        }
+        assert_eq!(theme_from_settings("theme = \"Nope\""), None);
+        assert_eq!(theme_from_settings("# theme only in a comment"), None);
+        assert_eq!(
+            theme_from_settings("other = 1\ntheme=\"Kanagawa\"\n"),
+            Some(ThemeId::Kanagawa)
+        );
+    }
 }

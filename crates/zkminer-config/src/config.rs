@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// Top-level configuration for zkminer.
@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 pub struct ZkMinerConfig {
     #[serde(default)]
     pub chain: ChainConfig,
-    #[serde(default)]
+    /// Empty on a chain with a built-in deployment: filled from it at load, and then not written.
+    #[serde(default, skip_serializing_if = "ContractAddresses::is_from_builtin")]
     pub contracts: ContractAddresses,
     #[serde(default)]
     pub wallet: WalletConfig,
@@ -30,6 +31,13 @@ pub struct ZkMinerConfig {
     /// Where guest ELFs stored on Hemi as contract code are read. Not written when empty.
     #[serde(default, skip_serializing_if = "ArtifactsConfig::is_empty")]
     pub artifacts: ArtifactsConfig,
+    /// Top-level keys and tables no field reads (a misspelt `[chian]`): reported by
+    /// [`Self::key_issues`], never written back.
+    #[serde(flatten, skip_serializing)]
+    pub unknown: BTreeMap<String, toml::Value>,
+    /// The file this config was read from (`None`: built in code, or the defaults). For messages.
+    #[serde(skip)]
+    pub source: Option<PathBuf>,
 }
 
 /// `[artifacts]`: the endpoint guest ELFs stored on Hemi as contract code (`hemi-code://` storage
@@ -319,12 +327,6 @@ pub struct ChainConfig {
     /// set e.g. 1.0 to force 1 gwei. None = use the provider's automatic pricing.
     #[serde(default)]
     pub gas_price_gwei: Option<f64>,
-    /// On-chain staking maturity (seconds) for this deployment, used only for the
-    /// maturity countdown/readiness display. It's a Solidity compile-time constant
-    /// with no getter, so it can't be read from the chain; set it to match the
-    /// deployment (e.g. 60). None = use the built-in default (3600).
-    #[serde(default)]
-    pub min_staking_age_secs: Option<u64>,
     /// How many blocks back to scan on startup for jobs this miner locked but
     /// never fulfilled (crash/restart recovery). None = built-in default (108,150: a lock can
     /// live a 7-day window plus grace, a downtime extension and pause credit — keep it that long).
@@ -379,6 +381,9 @@ pub struct ChainConfig {
     /// Share of the chain limiter that pre-claim reads may use (witness plan §17.6). None = 0.25.
     #[serde(default)]
     pub preclaim_read_share: Option<f64>,
+    /// Keys of `[chain]` no field reads: see [`ZkMinerConfig::key_issues`].
+    #[serde(flatten, skip_serializing)]
+    pub unknown: BTreeMap<String, toml::Value>,
 }
 
 fn default_rpc_url() -> String {
@@ -396,7 +401,6 @@ impl Default for ChainConfig {
             ws_url: None,
             chain_id: default_chain_id(),
             gas_price_gwei: None,
-            min_staking_age_secs: None,
             recovery_lookback_blocks: None,
             monitor_backfill_blocks: None,
             monitor_poll_secs: None,
@@ -406,8 +410,40 @@ impl Default for ChainConfig {
             claim_predicate_jobs: None,
             max_requests_per_sec: None,
             preclaim_read_share: None,
+            unknown: BTreeMap::new(),
         }
     }
+}
+
+/// The contracts of a deployment built into this release: what an empty `[contracts]` is filled
+/// from at load ([`ZkMinerConfig::fill_builtin_contracts`]). `zkminer_chain::deployment`'s
+/// `KnownDeployment` for the chain takes its addresses from here, so the two cannot drift, and
+/// `verify_deployment` checks a config against them (and their wiring and code) as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinContracts {
+    pub chain_id: u64,
+    pub router: alloy_primitives::Address,
+    pub staking: alloy_primitives::Address,
+    pub registry: alloy_primitives::Address,
+    pub token: alloy_primitives::Address,
+    pub program_registry: alloy_primitives::Address,
+}
+
+/// Hemi testnet's live deployment (743111, 2026-11-16).
+pub const HEMI_TESTNET_743111_CONTRACTS: BuiltinContracts = BuiltinContracts {
+    chain_id: 743111,
+    router: alloy_primitives::address!("D931725db336B57dBB9A3123F2238A4FE3c6Ed58"),
+    staking: alloy_primitives::address!("F3498fCF729Eb7d4E0323880e4E6aD1EB6da2e2D"),
+    registry: alloy_primitives::address!("A80D9172931521f9bce0491C6374A5f28e79f10F"),
+    token: alloy_primitives::address!("46955EdCF61b23a8c0b0d71428A9F1C07Bbf36cc"),
+    program_registry: alloy_primitives::address!("eBB9Fb9B82f80518f74725eFc2f3FD24ded7695D"),
+};
+
+/// The built-in deployment on `chain_id`, if any (Hemi mainnet, 43111, has none yet).
+pub fn builtin_contracts(chain_id: u64) -> Option<&'static BuiltinContracts> {
+    [&HEMI_TESTNET_743111_CONTRACTS]
+        .into_iter()
+        .find(|d| d.chain_id == chain_id)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -428,6 +464,32 @@ pub struct ContractAddresses {
     /// deployment's for the chain. On a known chain it must be the live one.
     #[serde(default)]
     pub program_registry: String,
+    /// Keys of `[contracts]` no field reads: see [`ZkMinerConfig::key_issues`].
+    #[serde(flatten, skip_serializing)]
+    pub unknown: BTreeMap<String, toml::Value>,
+    /// Filled from the built-in deployment at load (the file had no addresses): never written
+    /// back, so the file keeps following the release's deployment.
+    #[serde(skip)]
+    pub from_builtin: bool,
+}
+
+impl ContractAddresses {
+    /// Whether no address is set (the file has no `[contracts]`, or only empty values).
+    pub fn is_unset(&self) -> bool {
+        [
+            &self.hemi_prove,
+            &self.hemi_prove_staking,
+            &self.hemi_prove_registry,
+            &self.hemi_token,
+            &self.program_registry,
+        ]
+        .iter()
+        .all(|a| a.trim().is_empty())
+    }
+
+    fn is_from_builtin(&self) -> bool {
+        self.from_builtin
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -444,6 +506,9 @@ pub struct WalletConfig {
     /// Path to plaintext key file (when key_source = "file")
     #[serde(default)]
     pub key_file_path: Option<String>,
+    /// Keys of `[wallet]` no field reads: see [`ZkMinerConfig::key_issues`].
+    #[serde(flatten, skip_serializing)]
+    pub unknown: BTreeMap<String, toml::Value>,
 }
 
 fn default_key_source() -> String {
@@ -461,6 +526,7 @@ impl Default for WalletConfig {
             key_env_var: default_key_env_var(),
             keystore_path: None,
             key_file_path: None,
+            unknown: BTreeMap::new(),
         }
     }
 }
@@ -551,8 +617,12 @@ pub struct ProverConfig {
     /// benchmark profile when no cached benchmark is available, rather
     /// than waiting for the user to run `[b]` on the Benchmark screen.
     /// Intended for operators who know their hardware and want the brain
-    /// to start claiming jobs immediately on fresh installs.
-    #[serde(default = "default_skip_benchmark_gate")]
+    /// to start claiming jobs immediately on fresh installs. Written only when false, so
+    /// `zkminer init` does not freeze the default into the file.
+    #[serde(
+        default = "default_skip_benchmark_gate",
+        skip_serializing_if = "is_default_skip_benchmark_gate"
+    )]
     pub skip_benchmark_gate: bool,
     /// SP1 on the Apple GPU (macOS only; SP1 Metal port KS1): `true` turns it on for this host,
     /// `false` turns it off. Unset, the default applies: ON on an M5 Max (not an Ultra) with at least
@@ -570,18 +640,62 @@ pub struct ProverConfig {
     /// locked. Never under the deployment's per-job minimum, so a small stake still holds one job.
     #[serde(default = "default_max_locked_stake_fraction")]
     pub max_locked_stake_fraction: f64,
+    /// Decline jobs whose program the ProgramRegistry marks other than Active (Deprecated or
+    /// Revoked: its author pulled it). Default false: such jobs are proven, with a WARN, since the
+    /// registry's status numbering is not in its ABI and a wrong reading would refuse Active
+    /// programs. `ZKMINER_REFUSE_NONACTIVE_PROGRAMS` (a yes/no flag) overrides it. Not written when
+    /// false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refuse_nonactive_programs: bool,
+    /// Seconds between the headless run's one-line status (`status: PROVING 2 · RPC ok · …`, the
+    /// dashboard's badge as a log line); 0 turns it off. Not written when the default.
+    #[serde(
+        default = "default_status_line_secs",
+        skip_serializing_if = "is_default_status_line_secs"
+    )]
+    pub status_line_secs: u64,
+    /// The devices to prove on, by benchmark device id (`gpu0`, `gpu1`, … for NVIDIA cards,
+    /// `gpu-rocm0` for AMD, `gpu-intel0` for Intel, `gpu-metal0` for the Apple GPU, `cpu` for the
+    /// CPU provers; the log and `zkminer doctor` list them). Empty (the default): every device
+    /// found. A device left out gets no worker. Not written when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<String>,
+    /// Devices to leave out, by the same ids; wins over `devices`. Not written when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_devices: Vec<String>,
+    /// The backends to start workers for (`risc0`, `sp1`, `openvm`). Empty (the default): every
+    /// backend found. Not written when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backends: Vec<String>,
     /// The Keccak STARK ids' `pq_*` keys: their pricing and claim gate, and the session uploader
     /// (see [`crate::pq::PqConfig`]).
     #[serde(flatten)]
     pub pq: crate::pq::PqConfig,
+    /// Keys of `[prover]` no field reads: see [`ZkMinerConfig::key_issues`]. Declared after `pq`:
+    /// serde hands each flattened field the keys still left, so the `pq_*` keys are taken first
+    /// and only the rest land here.
+    #[serde(flatten, skip_serializing)]
+    pub unknown: BTreeMap<String, toml::Value>,
 }
 
 fn default_max_locked_stake_fraction() -> f64 {
     0.5
 }
 
+fn default_status_line_secs() -> u64 {
+    60
+}
+
+fn is_default_status_line_secs(v: &u64) -> bool {
+    *v == default_status_line_secs()
+}
+
 fn default_skip_benchmark_gate() -> bool {
     true
+}
+
+fn is_default_skip_benchmark_gate(v: &bool) -> bool {
+    *v == default_skip_benchmark_gate()
 }
 
 fn default_max_concurrent() -> usize {
@@ -681,8 +795,268 @@ impl Default for ProverConfig {
             skip_benchmark_gate: default_skip_benchmark_gate(),
             sp1_metal: None,
             max_locked_stake_fraction: default_max_locked_stake_fraction(),
+            refuse_nonactive_programs: false,
+            status_line_secs: default_status_line_secs(),
+            devices: Vec::new(),
+            exclude_devices: Vec::new(),
+            backends: Vec::new(),
             pq: crate::pq::PqConfig::default(),
+            unknown: BTreeMap::new(),
         }
+    }
+}
+
+/// How strictly a command reads the config: see [`ZkMinerConfig::load_for`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigUse {
+    /// A command that touches the chain (`run`, `stake`, `unstake`, `withdraw`, `status`): a
+    /// missing default file and unknown keys are errors.
+    Chain,
+    /// A command that signs with chain settings it takes from its own flags (`artifact publish`):
+    /// unknown keys are errors, as for [`ConfigUse::Chain`], but a missing default file is not
+    /// (its defaults stand behind the flags).
+    ChainFromFlags,
+    /// Every other command: the defaults when the default file is missing, unknown keys WARN.
+    Local,
+    /// A read again of a file already checked at start (the witness kill switch's): nothing logged.
+    Quiet,
+}
+
+/// Keys this release no longer reads, with why: accepted with a WARN ("no longer used"), never an
+/// error, so a config written by an older release still runs.
+const RETIRED_KEYS: &[(&str, &str)] = &[
+    (
+        "chain.min_staking_age_secs",
+        "the contracts no longer have a minimum staking age",
+    ),
+    (
+        "prover.strategy",
+        "every value mined the same; nothing read it",
+    ),
+];
+
+/// The tables (and top-level keys) a config has.
+const TOP_LEVEL_KEYS: &[&str] = &[
+    "chain",
+    "contracts",
+    "wallet",
+    "prover",
+    "witness",
+    "retention",
+    "broker",
+    "dev",
+    "egress",
+    "artifacts",
+];
+
+/// `[chain]`'s keys. (The tables with a catch-all are deserialized as maps, so serde does not list
+/// their fields: these lists are kept by hand, and a test checks them against the structs.)
+const CHAIN_KEYS: &[&str] = &[
+    "rpc_url",
+    "ws_url",
+    "chain_id",
+    "gas_price_gwei",
+    "recovery_lookback_blocks",
+    "monitor_backfill_blocks",
+    "monitor_poll_secs",
+    "fulfill_gas_limit",
+    "fee_ceiling_gwei",
+    "scan_from_block",
+    "claim_predicate_jobs",
+    "max_requests_per_sec",
+    "preclaim_read_share",
+];
+
+/// `[contracts]`'s keys.
+const CONTRACTS_KEYS: &[&str] = &[
+    "hemi_prove",
+    "hemi_prove_staking",
+    "hemi_prove_registry",
+    "hemi_token",
+    "program_registry",
+];
+
+/// `[wallet]`'s keys.
+const WALLET_KEYS: &[&str] = &[
+    "key_source",
+    "key_env_var",
+    "keystore_path",
+    "key_file_path",
+];
+
+/// `[prover]`'s own keys (the `pq_*` ones come from [`crate::pq::PqConfig`]).
+const PROVER_KEYS: &[&str] = &[
+    "max_concurrent_proofs",
+    "queue_horizon_secs",
+    "min_profit_threshold",
+    "deadline_safety_margin",
+    "electricity_cost_kwh",
+    "system_power_watts",
+    "token_price_usd",
+    "gas_cost_usd",
+    "proving_timeout_secs",
+    "benchmark_timeout_secs",
+    "worker_search_paths",
+    "worker_binaries",
+    "risc0_groth16_selector",
+    "risc0_job_po2",
+    "skip_benchmark_gate",
+    "sp1_metal",
+    "max_locked_stake_fraction",
+    "refuse_nonactive_programs",
+    "status_line_secs",
+    "devices",
+    "exclude_devices",
+    "backends",
+];
+
+/// `value` serialized to a TOML table (what the file would hold).
+fn toml_table<T: Serialize>(value: &T) -> Result<toml::Table> {
+    match toml::Value::try_from(value).context("Failed to serialize config")? {
+        toml::Value::Table(t) => Ok(t),
+        _ => anyhow::bail!("config did not serialize to a table"),
+    }
+}
+
+/// The keys `[table]` reads, for the tables whose unknown keys are caught (`chain`, `contracts`,
+/// `wallet`, `prover`, with its `pq_*` keys); empty for another. `None` is the top level.
+pub fn known_keys(table: Option<&str>) -> Vec<&'static str> {
+    match table {
+        None => TOP_LEVEL_KEYS.to_vec(),
+        Some("chain") => CHAIN_KEYS.to_vec(),
+        Some("contracts") => CONTRACTS_KEYS.to_vec(),
+        Some("wallet") => WALLET_KEYS.to_vec(),
+        Some("prover") => {
+            let mut k = PROVER_KEYS.to_vec();
+            k.extend(struct_fields::<crate::pq::PqConfig>());
+            k
+        }
+        Some(_) => Vec::new(),
+    }
+}
+
+/// The field names serde's derive gives a struct without a flattened field (it passes them to
+/// `deserialize_struct`), read by a deserializer that records them and stops.
+fn struct_fields<'de, T: Deserialize<'de>>() -> Vec<&'static str> {
+    use serde::de::{self, Visitor};
+    struct Probe<'a>(&'a mut &'static [&'static str]);
+    impl<'de> de::Deserializer<'de> for Probe<'_> {
+        type Error = de::value::Error;
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+            Err(de::Error::custom("probe"))
+        }
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            *self.0 = fields;
+            Err(de::Error::custom("probe"))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+            option unit unit_struct newtype_struct seq tuple tuple_struct map enum identifier
+            ignored_any
+        }
+    }
+    let mut fields: &'static [&'static str] = &[];
+    let _ = T::deserialize(Probe(&mut fields));
+    fields.to_vec()
+}
+
+/// The edit distance between two keys (insertions, deletions, substitutions, and swaps of two
+/// neighbours, each 1): enough to suggest the key a typo meant.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()]
+}
+
+/// A key of the config that no field reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyIssue {
+    /// Its dotted path: `chain.chainid`, `chian` (a top-level table or key).
+    pub path: String,
+    /// Why a retired key is no longer read; `None` for an unknown one.
+    pub retired: Option<&'static str>,
+    /// The key it probably meant, as written in the file: `chain_id`, `[chain]`, `[prover]
+    /// max_concurrent_proofs` (a key of another table).
+    pub did_you_mean: Option<String>,
+}
+
+impl KeyIssue {
+    fn new(table: Option<&str>, key: &str) -> Self {
+        let path = match table {
+            Some(t) => format!("{t}.{key}"),
+            None => key.to_string(),
+        };
+        let retired = RETIRED_KEYS
+            .iter()
+            .find(|(k, _)| *k == path)
+            .map(|(_, why)| *why);
+        let did_you_mean = retired.is_none().then(|| suggest(table, key)).flatten();
+        KeyIssue {
+            path,
+            retired,
+            did_you_mean,
+        }
+    }
+}
+
+/// The key `key` of `table` probably meant: the nearest of its table's keys (a typo), else the
+/// same key in another table (a key placed in the wrong table, or above every table).
+fn suggest(table: Option<&str>, key: &str) -> Option<String> {
+    let lower = key.to_ascii_lowercase();
+    let near = known_keys(table)
+        .into_iter()
+        .map(|k| (edit_distance(&lower, k), k))
+        .filter(|(d, k)| *d <= (k.len() / 4).max(2))
+        .min_by_key(|(d, _)| *d);
+    if let Some((_, k)) = near {
+        return Some(match table {
+            None => format!("[{k}]"),
+            Some(_) => k.to_string(),
+        });
+    }
+    ["chain", "contracts", "wallet", "prover"]
+        .into_iter()
+        .filter(|t| Some(*t) != table)
+        .find(|t| known_keys(Some(t)).contains(&lower.as_str()))
+        .map(|t| format!("[{t}] {lower}"))
+}
+
+impl std::fmt::Display for KeyIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = match self.path.split_once('.') {
+            Some((table, key)) => format!("[{table}] {key}"),
+            None => format!("`{}` (a top-level key or table)", self.path),
+        };
+        if let Some(why) = self.retired {
+            return write!(f, "{shown} is no longer used ({why}); delete it");
+        }
+        write!(f, "unknown key {shown}")?;
+        if let Some(m) = &self.did_you_mean {
+            write!(f, " (did you mean {m}?)")?;
+        }
+        Ok(())
     }
 }
 
@@ -699,27 +1073,288 @@ impl ZkMinerConfig {
         Self::default_dir().join("config.toml")
     }
 
-    /// Load config from the given path, or default path if None.
+    /// Load config from the given path, or the default path if None, for a command that does not
+    /// touch the chain: [`ConfigUse::Local`].
     pub fn load(path: Option<&Path>) -> Result<Self> {
+        Self::load_for(path, ConfigUse::Local)
+    }
+
+    /// Load config from the given path, or the default path if None, as `usage` reads it:
+    ///
+    /// - A `--config` path that does not exist is an error for every command.
+    /// - A missing default file is an error for [`ConfigUse::Chain`] (there is no implicit
+    ///   network), and the defaults otherwise.
+    /// - A key no field reads (a misspelt key, or a key in the wrong table) is an error for
+    ///   [`ConfigUse::Chain`] and a WARN otherwise: such a key is ignored and its default
+    ///   applies, which on a money path is not a choice anyone made. A retired key only WARNs.
+    pub fn load_for(path: Option<&Path>, usage: ConfigUse) -> Result<Self> {
+        let explicit = path.is_some();
         let path = path.map(PathBuf::from).unwrap_or_else(Self::default_path);
 
         if !path.exists() {
-            tracing::info!(
-                "Config file not found at {}, using defaults",
-                path.display()
-            );
+            if explicit {
+                anyhow::bail!(
+                    "no config at {} (given with --config); check the path, or create one there \
+                     with `zkminer -c {} init`",
+                    path.display(),
+                    path.display()
+                );
+            }
+            if usage == ConfigUse::Chain {
+                anyhow::bail!("no config at {}; run `zkminer init`", path.display());
+            }
+            if usage != ConfigUse::Quiet {
+                tracing::info!(
+                    "Config file not found at {}, using defaults",
+                    path.display()
+                );
+            }
             return Ok(Self::default());
         }
 
         let content = std::fs::read_to_string(&path)
             .with_context(|| format!("Failed to read config from {}", path.display()))?;
 
-        toml::from_str(&content)
-            .with_context(|| format!("Failed to parse config from {}", path.display()))
+        let mut config: Self = toml::from_str(&content)
+            .with_context(|| format!("Failed to parse config from {}", path.display()))?;
+        config.source = Some(path);
+        config.fill_builtin_contracts();
+        if usage != ConfigUse::Quiet {
+            config.check_keys(matches!(
+                usage,
+                ConfigUse::Chain | ConfigUse::ChainFromFlags
+            ))?;
+        }
+        Ok(config)
+    }
+
+    /// Fill an empty `[contracts]` from the chain's built-in deployment ([`builtin_contracts`]), so
+    /// a config needs no addresses on a chain this release knows and follows the release when the
+    /// deployment changes. A `[contracts]` with any address set is left as written:
+    /// `verify_deployment` then checks it against the deployment as always. Whether it was filled:
+    /// [`ContractAddresses::from_builtin`].
+    pub fn fill_builtin_contracts(&mut self) -> bool {
+        let Some(d) = builtin_contracts(self.chain.chain_id) else {
+            return false;
+        };
+        if !self.contracts.is_unset() {
+            return false;
+        }
+        let unknown = std::mem::take(&mut self.contracts.unknown);
+        self.contracts = ContractAddresses {
+            hemi_prove: d.router.to_string(),
+            hemi_prove_staking: d.staking.to_string(),
+            hemi_prove_registry: d.registry.to_string(),
+            hemi_token: d.token.to_string(),
+            program_registry: d.program_registry.to_string(),
+            unknown,
+            from_builtin: true,
+        };
+        true
+    }
+
+    /// Where this config came from, for messages: its file, else the default path.
+    pub fn source_display(&self) -> String {
+        self.source
+            .clone()
+            .unwrap_or_else(Self::default_path)
+            .display()
+            .to_string()
+    }
+
+    /// The keys of this config no field reads, with their dotted path, in file order of tables
+    /// (top level, `[chain]`, `[contracts]`, `[wallet]`, `[prover]`). The other tables refuse
+    /// unknown keys when they are parsed.
+    pub fn key_issues(&self) -> Vec<KeyIssue> {
+        let mut out = Vec::new();
+        for key in self.unknown.keys() {
+            out.push(KeyIssue::new(None, key));
+        }
+        for (table, unknown) in [
+            ("chain", &self.chain.unknown),
+            ("contracts", &self.contracts.unknown),
+            ("wallet", &self.wallet.unknown),
+            ("prover", &self.prover.unknown),
+        ] {
+            for key in unknown.keys() {
+                out.push(KeyIssue::new(Some(table), key));
+            }
+        }
+        out
+    }
+
+    /// WARNs for each retired key; for the other unknown keys an error when `strict`, else a WARN.
+    fn check_keys(&self, strict: bool) -> Result<()> {
+        let issues = self.key_issues();
+        let src = self.source_display();
+        let mut unknown = Vec::new();
+        for i in &issues {
+            if i.retired.is_some() {
+                tracing::warn!("{src}: {i}");
+            } else {
+                unknown.push(i);
+            }
+        }
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        if strict {
+            anyhow::bail!(
+                "{src}: {}. A key the miner does not know is ignored and its default applies, so \
+                 these are refused for commands that touch the chain: fix or delete them",
+                unknown
+                    .iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+        }
+        for i in unknown {
+            tracing::warn!("{src}: {i} (ignored; `zkminer run` refuses it)");
+        }
+        Ok(())
+    }
+
+    /// The config as `zkminer init` writes it: a short commented file with the network, the key
+    /// settings and only the values that differ from the defaults, so a later release's better
+    /// default reaches it (a file holding every default froze them). On a chain with no built-in
+    /// deployment `[contracts]` is written with every address, to be filled in. Read back, it is
+    /// this config again (`template_round_trips`).
+    pub fn to_template(&self) -> Result<String> {
+        let mine = toml_table(self)?;
+        let defaults = toml_table(&Self::default())?;
+        let builtin = builtin_contracts(self.chain.chain_id);
+        let mut out = String::from(
+            "# zkminer config, written by `zkminer init`. Only the settings that differ from the\n\
+             # built-in defaults are here; every other key keeps its default, so a release's new\n\
+             # default reaches this file. `zkminer config show` lists every value and where it\n\
+             # comes from.\n",
+        );
+        if let Some(d) = builtin {
+            out.push_str(&format!(
+                "# [contracts] is left out: on chain {} it is filled from the deployment built into\n\
+                 # this release when the config is read.\n",
+                d.chain_id
+            ));
+        }
+        for &name in TOP_LEVEL_KEYS {
+            let Some(value) = mine.get(name) else {
+                continue;
+            };
+            let kept: toml::Value = match (value, defaults.get(name)) {
+                (toml::Value::Table(t), Some(toml::Value::Table(d))) => {
+                    let mut kept = toml::Table::new();
+                    for (k, v) in t {
+                        let always = matches!(
+                            (name, k.as_str()),
+                            ("chain", "rpc_url" | "chain_id")
+                                | ("wallet", "key_source" | "key_env_var")
+                        ) || (name == "contracts" && builtin.is_none());
+                        if always || d.get(k) != Some(v) {
+                            kept.insert(k.clone(), v.clone());
+                        }
+                    }
+                    if kept.is_empty() {
+                        continue;
+                    }
+                    toml::Value::Table(kept)
+                }
+                (v, Some(d)) if v == d => continue,
+                (v, _) => v.clone(),
+            };
+            let comment = match name {
+                "chain" => "# The network: the RPC endpoint the miner reads and sends through, and its chain id.",
+                "contracts" if builtin.is_some() => {
+                    "# The addresses as given (delete this table to use the built-in deployment's)."
+                }
+                "contracts" => {
+                    "# No HemiProve deployment is built in for this chain: fill in every address before\n\
+                     # `zkminer run`, which checks their wiring and that they run the audited code."
+                }
+                "wallet" => "# Where the miner's key comes from. The key itself is never written here.",
+                "prover" => "# Proving and claiming: only the values that differ from the defaults.",
+                _ => "",
+            };
+            out.push('\n');
+            if !comment.is_empty() {
+                out.push_str(comment);
+                out.push('\n');
+            }
+            let mut one = toml::Table::new();
+            one.insert(name.to_string(), kept);
+            out.push_str(&toml::to_string_pretty(&one).context("Failed to serialize config")?);
+        }
+        Ok(out)
+    }
+
+    /// Write [`Self::to_template`] to `path` (the default path when `None`), as [`Self::save`]
+    /// writes.
+    pub fn save_template(&self, path: Option<&Path>) -> Result<()> {
+        let content = self.to_template()?;
+        self.write_file(path, &content)
+    }
+
+    /// `zkminer init --force`: carry the tuning `old` had onto this config, freshly written for a
+    /// network. Kept: `[prover]`, `[chain]`'s tuning keys, the witness, retention, broker, egress
+    /// and artifacts tables, and — when the chain id is unchanged — `[chain]` rpc_url and ws_url.
+    /// Not kept: `[contracts]` and `scan_from_block` (the network's), `[dev]`, and an old release's
+    /// default that `init` used to write (the 600 s timeouts). Returns the keys kept that differ
+    /// from this config's, as `[table] key`, for the operator.
+    pub fn carry_tuning_from(&mut self, old: &ZkMinerConfig) -> Vec<String> {
+        let before = toml_table(self).unwrap_or_default();
+        let unknown = std::mem::take(&mut self.prover.unknown);
+        self.prover = old.prover.clone();
+        self.prover.unknown = unknown;
+        if self.prover.proving_timeout_secs == PROVING_TIMEOUT_OLD_DEFAULT_SECS {
+            self.prover.proving_timeout_secs = PROVING_TIMEOUT_DEFAULT_SECS;
+        }
+        if self.prover.benchmark_timeout_secs == BENCHMARK_TIMEOUT_OLD_DEFAULT_SECS {
+            self.prover.benchmark_timeout_secs = BENCHMARK_TIMEOUT_DEFAULT_SECS;
+        }
+        let (c, o) = (&mut self.chain, &old.chain);
+        if c.chain_id == o.chain_id {
+            c.rpc_url = o.rpc_url.clone();
+            c.ws_url = o.ws_url.clone();
+        }
+        c.gas_price_gwei = o.gas_price_gwei;
+        c.recovery_lookback_blocks = o.recovery_lookback_blocks;
+        c.monitor_backfill_blocks = o.monitor_backfill_blocks;
+        c.monitor_poll_secs = o.monitor_poll_secs;
+        c.fulfill_gas_limit = o.fulfill_gas_limit;
+        c.fee_ceiling_gwei = o.fee_ceiling_gwei;
+        c.claim_predicate_jobs = o.claim_predicate_jobs;
+        c.max_requests_per_sec = o.max_requests_per_sec;
+        c.preclaim_read_share = o.preclaim_read_share;
+        self.witness = old.witness.clone();
+        self.retention = old.retention.clone();
+        self.broker = old.broker.clone();
+        self.egress = old.egress.clone();
+        self.artifacts = old.artifacts.clone();
+        let after = toml_table(self).unwrap_or_default();
+        let mut kept = Vec::new();
+        for (name, value) in &after {
+            match (value, before.get(name)) {
+                (toml::Value::Table(t), Some(toml::Value::Table(b))) => {
+                    for (k, v) in t {
+                        if b.get(k) != Some(v) {
+                            kept.push(format!("[{name}] {k}"));
+                        }
+                    }
+                }
+                (v, b) if b != Some(v) => kept.push(format!("[{name}]")),
+                _ => {}
+            }
+        }
+        kept
     }
 
     /// Save config to the given path, creating directories as needed.
     pub fn save(&self, path: Option<&Path>) -> Result<()> {
+        let content = toml::to_string_pretty(self).context("Failed to serialize config")?;
+        self.write_file(path, &content)
+    }
+
+    fn write_file(&self, path: Option<&Path>, content: &str) -> Result<()> {
         let path = path.map(PathBuf::from).unwrap_or_else(Self::default_path);
 
         if let Some(parent) = path.parent() {
@@ -727,8 +1362,6 @@ impl ZkMinerConfig {
                 format!("Failed to create config directory {}", parent.display())
             })?;
         }
-
-        let content = toml::to_string_pretty(self).context("Failed to serialize config")?;
 
         std::fs::write(&path, content)
             .with_context(|| format!("Failed to write config to {}", path.display()))?;
@@ -1026,12 +1659,14 @@ impl ZkMinerConfig {
         }
         if self.contracts.hemi_prove.is_empty() {
             anyhow::bail!(
-                "hemi_prove address not set. Run `zkminer init` and edit ~/.zkminer/config.toml"
+                "[contracts] hemi_prove is not set in {}: run `zkminer init`, or set it there",
+                self.source_display()
             );
         }
         if self.contracts.hemi_token.is_empty() {
             anyhow::bail!(
-                "hemi_token address not set. Run `zkminer init` and edit ~/.zkminer/config.toml"
+                "[contracts] hemi_token is not set in {}: run `zkminer init`, or set it there",
+                self.source_display()
             );
         }
         if !(self.prover.token_price_usd.is_finite() && self.prover.token_price_usd > 0.0) {
@@ -1095,6 +1730,247 @@ mod validation_tests {
             assert_eq!(again.prover.sp1_metal, want, "{line}");
         }
         assert!(parse("[prover]\nsp1_metal = \"yes\"\n").is_err());
+    }
+
+    /// `[chain] min_staking_age_secs` is retired (the contracts have no minimum staking age): an old
+    /// config that has it still loads, through `load_for(Chain)` too (a WARN, not an error), it is
+    /// reported as retired, and a save leaves it out.
+    #[test]
+    fn retired_min_staking_age_loads_and_is_not_written() {
+        let c = parse("[chain]\nmin_staking_age_secs = 60\n").unwrap();
+        let issues = c.key_issues();
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].path, "chain.min_staking_age_secs");
+        assert!(issues[0].retired.is_some());
+        assert!(
+            issues[0].to_string().contains("no longer used"),
+            "{}",
+            issues[0]
+        );
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("min_staking_age_secs"), "{text}");
+        let dir = TempDir::new("age");
+        let path = dir.write("[chain]\nmin_staking_age_secs = 60\n");
+        ZkMinerConfig::load_for(Some(&path), ConfigUse::Chain).unwrap();
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "zkminer-cfg-{tag}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+
+        fn write(&self, text: &str) -> PathBuf {
+            let path = self.0.join("config.toml");
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    /// The `pq_*` keys are read by the flattened `PqConfig` and never reported unknown; a misspelt
+    /// key in each old table and a misspelt table name are, each with its dotted path and the key
+    /// it probably meant.
+    #[test]
+    fn unknown_keys_are_reported_with_a_suggestion_and_pq_keys_are_not() {
+        let c = parse(
+            "rpc_url = \"https://above.example\"\n\
+             [chian]\nchain_id = 1\n\
+             [chain]\nchainid = 743111\nmax_concurrent_proofs = 2\n\
+             [contracts]\nhemi_prvoe = \"0x01\"\n\
+             [wallet]\nkey_sourc = \"env\"\n\
+             [prover]\npq_gas_headroom = 1.5\npq_claim_hold_bytes = 9500000\n\
+             pq_fulfil_da_cap_bytes = 7000\nmax_concurent_proofs = 3\nzzz_unrelated = 1\n",
+        )
+        .unwrap();
+        assert_eq!(c.prover.pq.gas_headroom(), 1.5);
+        let got: Vec<(String, Option<String>)> = c
+            .key_issues()
+            .into_iter()
+            .map(|i| {
+                assert!(i.retired.is_none(), "{i:?}");
+                (i.path, i.did_you_mean)
+            })
+            .collect();
+        let want = |p: &str, m: Option<&str>| (p.to_string(), m.map(str::to_string));
+        assert_eq!(
+            got,
+            vec![
+                want("chian", Some("[chain]")),
+                want("rpc_url", Some("[chain] rpc_url")),
+                want("chain.chainid", Some("chain_id")),
+                want(
+                    "chain.max_concurrent_proofs",
+                    Some("[prover] max_concurrent_proofs")
+                ),
+                want("contracts.hemi_prvoe", Some("hemi_prove")),
+                want("wallet.key_sourc", Some("key_source")),
+                want("prover.max_concurent_proofs", Some("max_concurrent_proofs")),
+                want("prover.zzz_unrelated", None),
+            ]
+        );
+        assert!(got.iter().all(|(p, _)| !p.contains("pq_")), "{got:?}");
+        let shown = c.key_issues()[2].to_string();
+        assert_eq!(
+            shown,
+            "unknown key [chain] chainid (did you mean chain_id?)"
+        );
+    }
+
+    /// Unknown keys are an error for a command that touches the chain and a WARN otherwise; the
+    /// error names the file, every key and its suggestion. `prover.strategy` (retired) is neither.
+    #[test]
+    fn unknown_keys_refuse_chain_commands_only() {
+        let dir = TempDir::new("unknown");
+        let path =
+            dir.write("[chain]\nchain_id = 743111\nchainid = 5\n[prover]\nstrategy = \"auto\"\n");
+        let local = ZkMinerConfig::load_for(Some(&path), ConfigUse::Local).unwrap();
+        assert_eq!(local.chain.chain_id, 743111);
+        assert_eq!(local.source.as_deref(), Some(path.as_path()));
+        ZkMinerConfig::load(Some(&path)).unwrap();
+        ZkMinerConfig::load_for(Some(&path), ConfigUse::Quiet).unwrap();
+        let e = ZkMinerConfig::load_for(Some(&path), ConfigUse::Chain)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(&path.display().to_string()), "{e}");
+        // `artifact publish` refuses them too.
+        let flags = ZkMinerConfig::load_for(Some(&path), ConfigUse::ChainFromFlags)
+            .unwrap_err()
+            .to_string();
+        assert!(flags.contains("chainid"), "{flags}");
+        assert!(
+            e.contains("[chain] chainid (did you mean chain_id?)"),
+            "{e}"
+        );
+        assert!(!e.contains("strategy"), "{e}");
+        let path = dir.write("[chain]\nchain_id = 743111\n[prover]\nstrategy = \"auto\"\n");
+        ZkMinerConfig::load_for(Some(&path), ConfigUse::Chain).unwrap();
+    }
+
+    /// A `--config` path that does not exist is an error for every command; a missing default
+    /// file only for a command that touches the chain.
+    #[test]
+    fn a_missing_config_file() {
+        let dir = TempDir::new("missing");
+        let gone = dir.0.join("nope.toml");
+        for usage in [
+            ConfigUse::Chain,
+            ConfigUse::ChainFromFlags,
+            ConfigUse::Local,
+            ConfigUse::Quiet,
+        ] {
+            let e = ZkMinerConfig::load_for(Some(&gone), usage)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("no config at") && e.contains("nope.toml"), "{e}");
+        }
+        // The default path: the test kit's HOME has no ~/.zkminer/config.toml.
+        if !ZkMinerConfig::default_path().exists() {
+            let e = ZkMinerConfig::load_for(None, ConfigUse::Chain)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("run `zkminer init`"), "{e}");
+            let c = ZkMinerConfig::load_for(None, ConfigUse::Local).unwrap();
+            assert!(c.source.is_none());
+            // `artifact publish` takes its chain settings from flags: no file is needed.
+            let c = ZkMinerConfig::load_for(None, ConfigUse::ChainFromFlags).unwrap();
+            assert!(c.source.is_none());
+        }
+    }
+
+    /// The headless status line's interval: 60 s unless set, 0 turns it off, and the default is
+    /// not written.
+    #[test]
+    fn status_line_secs_defaults_to_a_minute_and_zero_is_off() {
+        let p = |text: &str| toml::from_str::<ProverConfig>(text).unwrap();
+        assert_eq!(p("").status_line_secs, 60);
+        assert_eq!(p("status_line_secs = 0").status_line_secs, 0);
+        assert!(p("status_line_secs = 0").unknown.is_empty());
+        let written = toml::to_string(&ProverConfig::default()).unwrap();
+        assert!(!written.contains("status_line_secs"), "{written}");
+    }
+
+    /// validate_for_chain names the file the config came from.
+    #[test]
+    fn missing_contracts_name_the_source_file() {
+        let c = ZkMinerConfig {
+            source: Some(PathBuf::from("/srv/miner/zk.toml")),
+            ..Default::default()
+        };
+        let e = c.validate_for_chain().unwrap_err().to_string();
+        assert!(e.contains("hemi_prove") && e.contains("zk.toml"), "{e}");
+    }
+
+    /// The key lists the suggestions are drawn from cover every key a default config writes, and
+    /// the probe reads the plain tables' fields.
+    #[test]
+    fn known_key_lists_cover_the_written_keys() {
+        let text = toml::to_string_pretty(&ZkMinerConfig::default()).unwrap();
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        for (top, v) in &table {
+            assert!(known_keys(None).contains(&top.as_str()), "{top}");
+            let listed = ["chain", "contracts", "wallet", "prover"].contains(&top.as_str());
+            if let Some(t) = v.as_table().filter(|_| listed) {
+                let known = known_keys(Some(top));
+                for k in t.keys() {
+                    assert!(known.contains(&k.as_str()), "[{top}] {k}");
+                }
+            }
+        }
+        assert!(struct_fields::<crate::pq::PqConfig>().contains(&"pq_gas_headroom"));
+        // Every listed key is a field: set to a string, it is either read (no issue) or refused
+        // as the wrong type, never reported unknown.
+        for (table, keys) in [
+            ("chain", CHAIN_KEYS),
+            ("contracts", CONTRACTS_KEYS),
+            ("wallet", WALLET_KEYS),
+            ("prover", PROVER_KEYS),
+            ("", TOP_LEVEL_KEYS),
+        ] {
+            for k in keys {
+                let text = if table.is_empty() {
+                    format!("{k} = \"x\"\n")
+                } else {
+                    format!("[{table}]\n{k} = \"x\"\n")
+                };
+                if let Ok(c) = parse(&text) {
+                    assert!(c.key_issues().is_empty(), "{text}: {:?}", c.key_issues());
+                }
+            }
+        }
+        assert_eq!(edit_distance("chainid", "chain_id"), 1);
+        assert_eq!(edit_distance("hemi_prvoe", "hemi_prove"), 1);
+        assert_eq!(edit_distance("", "abc"), 3);
+    }
+
+    /// `skip_benchmark_gate` is written only when it differs from its default (true), and reads
+    /// back either way.
+    #[test]
+    fn skip_benchmark_gate_is_written_only_when_off() {
+        let c = ZkMinerConfig::default();
+        assert!(c.prover.skip_benchmark_gate);
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("skip_benchmark_gate"), "{text}");
+        assert!(parse("[prover]\n").unwrap().prover.skip_benchmark_gate);
+        let mut off = ZkMinerConfig::default();
+        off.prover.skip_benchmark_gate = false;
+        let text = toml::to_string_pretty(&off).unwrap();
+        assert!(text.contains("skip_benchmark_gate = false"), "{text}");
+        let again: ZkMinerConfig = toml::from_str(&text).unwrap();
+        assert!(!again.prover.skip_benchmark_gate);
     }
 
     /// `[artifacts]`: off unless `rpc_url` is set, defaults filled in, unknown keys refused, and
@@ -1653,6 +2529,20 @@ mod validation_tests {
         }
     }
 
+    /// `refuse_nonactive_programs`: off unless set, not written while off, read back when on.
+    #[test]
+    fn refuse_nonactive_programs_defaults_off_and_is_written_only_when_on() {
+        let c = ZkMinerConfig::default();
+        assert!(!c.prover.refuse_nonactive_programs);
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("refuse_nonactive_programs"), "{text}");
+        let c = parse("[prover]\nrefuse_nonactive_programs = true\n").unwrap();
+        assert!(c.prover.refuse_nonactive_programs);
+        assert!(c.key_issues().is_empty());
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("refuse_nonactive_programs = true"), "{text}");
+    }
+
     /// The guard must not reject a genuine value — it is easy to write one that rejects all.
     #[test]
     fn a_normal_gas_price_passes_the_wei_guard() {
@@ -1678,5 +2568,179 @@ mod validation_tests {
         assert_eq!(p.proving_timeout_secs(), 3600);
         p.proving_timeout_secs = 900;
         assert_eq!(p.proving_timeout_secs(), 900);
+    }
+
+    /// An empty `[contracts]` on a chain with a built-in deployment is filled from it at load and
+    /// not written back; one with any address set is left as written (the deployment check then
+    /// refuses what differs); a chain without one is never filled.
+    #[test]
+    fn an_empty_contracts_table_is_filled_from_the_builtin_deployment() {
+        let d = &HEMI_TESTNET_743111_CONTRACTS;
+        let dir = TempDir::new("fill");
+        for text in [
+            "[chain]\nchain_id = 743111\n",
+            "[chain]\nchain_id = 743111\n[contracts]\nhemi_prove = \"\"\n",
+        ] {
+            let c = ZkMinerConfig::load_for(Some(&dir.write(text)), ConfigUse::Chain).unwrap();
+            assert!(c.contracts.from_builtin, "{text}");
+            assert_eq!(c.contracts.hemi_prove, d.router.to_string());
+            assert_eq!(c.contracts.hemi_prove_staking, d.staking.to_string());
+            assert_eq!(c.contracts.hemi_prove_registry, d.registry.to_string());
+            assert_eq!(c.contracts.hemi_token, d.token.to_string());
+            assert_eq!(c.contracts.program_registry, d.program_registry.to_string());
+            c.validate_for_chain().unwrap();
+            let written = toml::to_string_pretty(&c).unwrap();
+            assert!(!written.contains("[contracts]"), "{written}");
+            assert!(!written.contains(&d.router.to_string()), "{written}");
+        }
+        // Any address set: as written, even a wrong one (`verify_deployment` refuses it).
+        let partial = "[chain]\nchain_id = 743111\n[contracts]\nhemi_prove = \"0x0000000000000000000000000000000000000001\"\n";
+        let c = ZkMinerConfig::load_for(Some(&dir.write(partial)), ConfigUse::Chain).unwrap();
+        assert!(!c.contracts.from_builtin);
+        assert_eq!(
+            c.contracts.hemi_prove,
+            "0x0000000000000000000000000000000000000001"
+        );
+        assert!(c.contracts.hemi_token.is_empty());
+        assert!(toml::to_string_pretty(&c).unwrap().contains("[contracts]"));
+        // No built-in deployment (mainnet today): nothing filled, the table stays to be filled in.
+        let c = ZkMinerConfig::load_for(
+            Some(&dir.write("[chain]\nchain_id = 43111\n")),
+            ConfigUse::Chain,
+        )
+        .unwrap();
+        assert!(!c.contracts.from_builtin && c.contracts.is_unset());
+        assert!(c.validate_for_chain().is_err());
+    }
+
+    /// A testnet config with the given changes, as `init` builds one (the contracts filled).
+    fn testnet(edit: impl FnOnce(&mut ZkMinerConfig)) -> ZkMinerConfig {
+        let mut c = ZkMinerConfig::default();
+        c.chain.rpc_url = "https://testnet.rpc.hemi.network/rpc".into();
+        c.chain.chain_id = 743111;
+        c.fill_builtin_contracts();
+        edit(&mut c);
+        c
+    }
+
+    /// `init`'s template holds the network, the key settings and only what differs from the
+    /// defaults, and reads back as the same config: on testnet (no [contracts]), on mainnet (an
+    /// empty [contracts] to fill in), and with tuning in [chain], [prover] and its sub-tables.
+    #[test]
+    fn template_round_trips() {
+        let dir = TempDir::new("template");
+        let mainnet = {
+            let mut c = ZkMinerConfig::default();
+            c.wallet.key_source = "file".into();
+            c.wallet.key_file_path = Some("/home/m/.zkminer/key".into());
+            c
+        };
+        let tuned = testnet(|c| {
+            c.chain.fee_ceiling_gwei = Some(6.5);
+            c.chain.max_requests_per_sec = Some(2);
+            c.prover.max_concurrent_proofs = 3;
+            c.prover.min_profit_threshold = 2.5;
+            c.prover.skip_benchmark_gate = false;
+            c.prover.status_line_secs = 0;
+            c.prover.risc0_job_po2.insert("gpu1".into(), 19);
+            c.prover
+                .worker_binaries
+                .insert("risc0".into(), "/opt/zk/zkminer-prove-risc0-cuda".into());
+            c.prover.pq.pq_uploader_keys = Some(4);
+        });
+        for (what, c) in [
+            ("testnet", testnet(|_| {})),
+            ("mainnet", mainnet),
+            ("tuned", tuned),
+        ] {
+            let text = c.to_template().unwrap();
+            let back = ZkMinerConfig::load_for(Some(&dir.write(&text)), ConfigUse::Chain)
+                .unwrap_or_else(|e| panic!("{what}: {e:#}\n{text}"));
+            assert_eq!(
+                toml::Value::try_from(&back).unwrap(),
+                toml::Value::try_from(&c).unwrap(),
+                "{what}:\n{text}"
+            );
+            assert_eq!(
+                back.contracts.from_builtin, c.contracts.from_builtin,
+                "{what}"
+            );
+            assert!(
+                back.key_issues().is_empty(),
+                "{what}: {:?}",
+                back.key_issues()
+            );
+            assert!(text.starts_with("# zkminer config"), "{what}:\n{text}");
+            for key in ["[chain]", "rpc_url", "chain_id", "[wallet]", "key_source"] {
+                assert!(text.contains(key), "{what}: no {key}:\n{text}");
+            }
+            // Defaults are not frozen into the file.
+            for default in [
+                "deadline_safety_margin",
+                "electricity_cost_kwh",
+                "token_price_usd",
+            ] {
+                assert!(!text.contains(default), "{what}: {default}:\n{text}");
+            }
+        }
+        let t = testnet(|_| {}).to_template().unwrap();
+        assert!(
+            !t.contains("\n[contracts]") && !t.contains("scan_from_block"),
+            "{t}"
+        );
+        assert!(!t.contains("[prover]"), "{t}");
+        let m = ZkMinerConfig::default().to_template().unwrap();
+        assert!(
+            m.contains("[contracts]") && m.contains("hemi_prove = \"\""),
+            "{m}"
+        );
+        assert!(m.contains("fill in every address"), "{m}");
+    }
+
+    /// `init --force` keeps the tuning of the file it rewrites, not its network: [prover], the
+    /// [chain] tuning keys, the RPC only on the same chain, never [contracts] or [dev]; an old
+    /// release's written default (600 s timeouts) becomes today's.
+    #[test]
+    fn force_carries_the_old_tuning_over() {
+        let mut old = testnet(|c| {
+            c.chain.rpc_url = "https://my-node.example/rpc".into();
+            c.chain.fee_ceiling_gwei = Some(7.0);
+            c.chain.scan_from_block = Some(1);
+            c.prover.max_concurrent_proofs = 2;
+            c.prover.proving_timeout_secs = 600;
+            c.prover.benchmark_timeout_secs = 600;
+            c.prover.risc0_job_po2.insert("gpu-rocm0".into(), 18);
+            c.dev.private_network = true;
+        });
+        old.contracts.from_builtin = false;
+        old.contracts.hemi_prove = "0x0000000000000000000000000000000000000001".into();
+        let mut fresh = testnet(|_| {});
+        let kept = fresh.carry_tuning_from(&old);
+        assert_eq!(fresh.chain.rpc_url, "https://my-node.example/rpc");
+        assert_eq!(fresh.chain.fee_ceiling_gwei, Some(7.0));
+        assert_eq!(fresh.chain.scan_from_block, None);
+        assert_eq!(fresh.prover.max_concurrent_proofs, 2);
+        assert_eq!(fresh.prover.proving_timeout_secs, 3600);
+        assert_eq!(fresh.prover.benchmark_timeout_secs, 1800);
+        assert_eq!(fresh.prover.risc0_job_po2.get("gpu-rocm0"), Some(&18));
+        assert!(!fresh.dev.private_network);
+        assert!(fresh.contracts.from_builtin);
+        for k in [
+            "[chain] rpc_url",
+            "[chain] fee_ceiling_gwei",
+            "[prover] max_concurrent_proofs",
+            "[prover] risc0_job_po2",
+        ] {
+            assert!(kept.contains(&k.to_string()), "{k}: {kept:?}");
+        }
+        assert!(!kept.iter().any(|k| k.contains("timeout")), "{kept:?}");
+        let text = fresh.to_template().unwrap();
+        assert!(text.contains("max_concurrent_proofs = 2"), "{text}");
+        assert!(!text.contains("proving_timeout_secs"), "{text}");
+        // Another chain: its own RPC, the tuning still kept.
+        let mut mainnet = ZkMinerConfig::default();
+        mainnet.carry_tuning_from(&old);
+        assert_eq!(mainnet.chain.rpc_url, "https://rpc.hemi.network");
+        assert_eq!(mainnet.prover.max_concurrent_proofs, 2);
     }
 }

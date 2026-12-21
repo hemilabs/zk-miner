@@ -2202,7 +2202,7 @@ impl Drop for ProvingWatchdog {
 
 /// Compound key for a worker slot.
 /// With device_index: `"backend:gpu_tag:idx"`, without: `"backend:gpu_tag"`.
-fn slot_key(backend: &str, gpu_tag: &str, device_index: Option<u32>) -> String {
+pub(crate) fn slot_key(backend: &str, gpu_tag: &str, device_index: Option<u32>) -> String {
     match device_index {
         Some(idx) => format!("{backend}:{gpu_tag}:{idx}"),
         None => format!("{backend}:{gpu_tag}"),
@@ -2311,7 +2311,23 @@ pub fn check_workers(
     explicit_binaries: &HashMap<String, PathBuf>,
     search_dirs: &[PathBuf],
 ) -> WorkerSurvey {
-    let survey = crate::discovery::survey_workers(explicit_binaries, search_dirs, &|_| {});
+    check_selected_workers(
+        explicit_binaries,
+        search_dirs,
+        &crate::discovery::DeviceSelection::default(),
+    )
+    .0
+}
+
+/// [`check_workers`] for the devices and backends `selection` keeps, as `discover_and_spawn` would
+/// start them, with the selection's warnings (`DeviceSelection::apply`).
+pub fn check_selected_workers(
+    explicit_binaries: &HashMap<String, PathBuf>,
+    search_dirs: &[PathBuf],
+    selection: &crate::discovery::DeviceSelection,
+) -> (WorkerSurvey, Vec<String>) {
+    let mut survey = crate::discovery::survey_workers(explicit_binaries, search_dirs, &|_| {});
+    let warnings = selection.apply(&mut survey.workers);
     let slots = survey
         .workers
         .into_iter()
@@ -2339,11 +2355,14 @@ pub fn check_workers(
             }
         })
         .collect();
-    WorkerSurvey {
-        gpus: survey.gpus,
-        slots,
-        searched: survey.searched,
-    }
+    (
+        WorkerSurvey {
+            gpus: survey.gpus,
+            slots,
+            searched: survey.searched,
+        },
+        warnings,
+    )
 }
 
 /// Why `backend`'s worker at `path` must not be started for this card, or `None` when nothing
@@ -2408,8 +2427,7 @@ fn spawn_refusal(
     // Unknown is not "cannot": a binary this cannot read, or a card whose compute capability
     // `nvidia-smi` did not report, is allowed through. `ZKMINER_ALLOW_BROKEN_GPU` overrides
     // it, as it does the gate above.
-    if let Some(cap) = compute_cap.filter(|_| crate::env::var("ZKMINER_ALLOW_BROKEN_GPU").is_none())
-    {
+    if let Some(cap) = compute_cap.filter(|_| !crate::env::allow_broken_gpu()) {
         if let Some(binary) = crate::discovery::gpu_code_binary(backend, path) {
             match crate::gpu_code::EmbeddedGpuCode::read(&binary) {
                 Ok(Some(code)) if !code.runs_on(cap) => {
@@ -2440,7 +2458,7 @@ fn spawn_refusal(
     // kernel's KFD topology, else (Windows) the HIP runtime or the card's PCI device id (see
     // `discovery::amd_gfx_target`); the binary is the risc0 worker, or the HIP server the SP1
     // worker runs. Unknown is again not "cannot".
-    if gpu_tag == "rocm" && crate::env::var("ZKMINER_ALLOW_BROKEN_GPU").is_none() {
+    if gpu_tag == "rocm" && !crate::env::allow_broken_gpu() {
         if let (Some(gfx), Some(binary)) = (
             pci_bus_id.and_then(crate::discovery::amd_gfx_target),
             crate::discovery::hip_code_binary(backend, path),
@@ -4705,6 +4723,9 @@ pub struct WorkerPool {
     /// When set, `discover_and_spawn` starts workers for these backends only (see
     /// [`Self::only_backends`]).
     only_backends: Option<HashSet<String>>,
+    /// `[prover] devices`, `exclude_devices` and `backends`: the workers discovery keeps
+    /// ([`Self::select_devices`]).
+    device_selection: crate::discovery::DeviceSelection,
     /// Told what `discover_and_spawn` is doing, for a startup display.
     progress: Option<Box<dyn Fn(String) + Send + Sync>>,
     /// When set, `discover_and_spawn` starts the dedicated measure pools only, and no prove worker
@@ -6113,6 +6134,7 @@ impl WorkerPool {
             last_measure_eviction: Mutex::new(None),
             inflight_measures: Mutex::new(HashMap::new()),
             only_backends: None,
+            device_selection: crate::discovery::DeviceSelection::default(),
             progress: None,
             measure_only: false,
             owner: Mutex::new(crate::metal_sizing::OwnerTierState::default()),
@@ -6804,6 +6826,12 @@ impl WorkerPool {
         self.only_backends = Some(backends.into_iter().map(Into::into).collect());
     }
 
+    /// Start workers only for the devices and backends `selection` keeps (`[prover] devices`,
+    /// `exclude_devices`, `backends`). The default keeps every one.
+    pub fn select_devices(&mut self, selection: crate::discovery::DeviceSelection) {
+        self.device_selection = selection;
+    }
+
     /// Build GPU environment variables for a given gpu_tag, PCI bus ID, and device index.
     ///
     /// CUDA uses PCI bus IDs with CUDA_DEVICE_ORDER=PCI_BUS_ID.
@@ -7230,6 +7258,21 @@ impl WorkerPool {
         let mut discovered = survey.workers;
         if let Some(only) = &self.only_backends {
             discovered.retain(|w| only.contains(&w.backend));
+        }
+        for warning in self.device_selection.apply(&mut discovered) {
+            tracing::warn!("{warning}");
+        }
+        // Once per process: a user's own *_VISIBLE_DEVICES chooses nothing here.
+        static VISIBILITY_WARNED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        let overridden =
+            crate::discovery::visibility_overrides(&discovered, |v| std::env::var(v).ok());
+        if !overridden.is_empty()
+            && !VISIBILITY_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            for warning in overridden {
+                tracing::warn!("{warning}");
+            }
         }
         let mut connected = Vec::new();
         // Binary path of the first SP1 worker seen, used to spawn the dedicated measure worker below.
@@ -7766,15 +7809,32 @@ impl WorkerPool {
     /// concurrent-proof limit to "one job per GPU". Returns at least 1 so CPU- or
     /// generic-only setups still prove (one at a time).
     pub fn proving_gpu_count(&self) -> usize {
-        let mut gpus = std::collections::HashSet::new();
-        for key in self.workers.keys() {
-            let parts: Vec<&str> = key.split(':').collect();
-            // "backend:gpu_tag:device_index" with a real GPU tag = a pinned physical GPU.
-            if parts.len() == 3 && matches!(parts[1], "cuda" | "rocm" | "intel" | "metal") {
-                gpus.insert((parts[1].to_string(), parts[2].to_string()));
-            }
-        }
-        gpus.len().max(1)
+        self.pinned_gpu_count().max(1)
+    }
+
+    /// The physical GPU a prove worker's key pins it to, `(gpu_tag, device_index)`: a key
+    /// "backend:gpu_tag:device_index" with a real GPU tag. `None` for a CPU, generic or unindexed
+    /// (explicit-binary) worker.
+    fn pinned_gpu(key: &str) -> Option<(&str, &str)> {
+        let parts: Vec<&str> = key.split(':').collect();
+        (parts.len() == 3 && matches!(parts[1], "cuda" | "rocm" | "intel" | "metal"))
+            .then(|| (parts[1], parts[2]))
+    }
+
+    /// Distinct physical GPUs the prove workers are pinned to: [`Self::proving_gpu_count`] without
+    /// its floor, so 0 when no worker is pinned to a GPU.
+    pub fn pinned_gpu_count(&self) -> usize {
+        self.workers
+            .keys()
+            .filter_map(|k| Self::pinned_gpu(k))
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    }
+
+    /// Whether every prove worker is pinned to a GPU (none proves on the CPU or an unpinned
+    /// device). False with no workers.
+    pub fn all_workers_gpu_pinned(&self) -> bool {
+        !self.workers.is_empty() && self.workers.keys().all(|k| Self::pinned_gpu(k).is_some())
     }
 
     /// Number of dedicated measure workers provisioned for `backend`, or `None` if the backend
@@ -23463,9 +23523,22 @@ mod tests {
             "risc0",
         ]);
         assert_eq!(pool.proving_gpu_count(), 3);
-        // No GPU-pinned workers -> at least 1.
+        assert_eq!(pool.pinned_gpu_count(), 3);
+        assert!(
+            !pool.all_workers_gpu_pinned(),
+            "sp1:generic and risc0 are not pinned"
+        );
+        // No GPU-pinned workers -> at least 1, but none pinned.
         let cpu_only = pool_with_keys(&["sp1:generic", "openvm"]);
         assert_eq!(cpu_only.proving_gpu_count(), 1);
+        assert_eq!(cpu_only.pinned_gpu_count(), 0);
+        assert!(!cpu_only.all_workers_gpu_pinned());
+        let pinned = pool_with_keys(&["risc0:cuda:0", "sp1:cuda:0", "risc0:cuda:1"]);
+        assert!(pinned.all_workers_gpu_pinned());
+        assert_eq!(pinned.pinned_gpu_count(), 2);
+        // An explicit binary with no device index is not pinned.
+        assert!(!pool_with_keys(&["risc0:cuda:0", "risc0:cuda"]).all_workers_gpu_pinned());
+        assert!(!pool_with_keys(&[]).all_workers_gpu_pinned());
     }
 
     // ---- metal (Apple silicon, unified memory) ----

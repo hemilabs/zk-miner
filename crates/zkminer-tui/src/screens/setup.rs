@@ -1,6 +1,6 @@
 //! First-run setup wizard screen.
 //!
-//! Guides new users through: wallet check -> mint tokens (testnet) -> stake -> wait for maturity.
+//! Guides new users through: wallet check -> HEMI tokens -> stake -> ready.
 //! Shown automatically when the miner detects it is not ready to prove.
 //! Can be dismissed with Esc (experienced users) or skipped entirely if already set up.
 
@@ -14,14 +14,14 @@ use ratatui::{
 use super::dashboard::format_token_amount;
 use crate::state::{MinerState, SetupStatus, MIN_STAKE_WEI};
 use crate::theme;
+use zkminer_chain::staking::fmt_hemi_ceil;
 
 /// Step indices in the setup wizard.
 const STEP_WALLET: usize = 0;
 const STEP_TOKENS: usize = 1;
 const STEP_STAKE: usize = 2;
-const STEP_MATURITY: usize = 3;
-const STEP_READY: usize = 4;
-const TOTAL_STEPS: usize = 5;
+const STEP_READY: usize = 3;
+const TOTAL_STEPS: usize = 4;
 
 /// Render the setup wizard screen.
 pub fn render(f: &mut Frame, area: Rect, state: &MinerState) {
@@ -124,18 +124,7 @@ fn render_steps(f: &mut Frame, area: Rect, state: &MinerState) {
         setup.has_stake,
     );
 
-    // Step 4: Staking maturity
-    render_step(
-        f,
-        step_chunks[STEP_MATURITY],
-        STEP_MATURITY,
-        setup,
-        "Staking Age",
-        &maturity_description(state),
-        setup.stake_mature,
-    );
-
-    // Step 5: Ready
+    // Step 4: Ready
     render_step(
         f,
         step_chunks[STEP_READY],
@@ -210,16 +199,20 @@ fn wallet_description(state: &MinerState) -> Vec<Line<'static>> {
         state.address.clone()
     };
 
-    let eth_str = format_token_amount(state.eth_balance);
+    let eth_str = super::dashboard::format_eth_balance(state.eth_balance);
     let eth_style = if setup.has_gas {
         theme::positive()
     } else {
         theme::error()
     };
-    let gas_note = if setup.has_gas {
-        String::new()
-    } else {
-        " (need ETH for gas fees)".to_string()
+    // What the miner's claim gate wants (one claim and its fulfil at today's fees), once known.
+    let gas_note = match (setup.has_gas, state.gas_need) {
+        (true, _) => String::new(),
+        (false, Some(need)) => format!(
+            " (need {} for gas: one claim and its fulfil)",
+            zkminer_chain::gas::fmt_eth(need, true)
+        ),
+        (false, None) => " (need ETH for gas fees)".to_string(),
     };
 
     vec![Line::from(vec![
@@ -247,23 +240,33 @@ fn tokens_description(state: &MinerState) -> Vec<Line<'static>> {
         theme::warning()
     };
 
-    let mut spans = vec![
+    let spans = vec![
         Span::styled("      Balance: ", theme::dim()),
         Span::styled(format!("{balance_str} $HEMI"), balance_style),
     ];
 
-    if !setup.has_hemi && setup.is_testnet {
-        spans.push(Span::styled("  |  Press ", theme::dim()));
-        spans.push(Span::styled("[m]", theme::accent()));
-        spans.push(Span::styled(" to mint 1000 tHEMI", theme::dim()));
-    } else if !setup.has_hemi {
-        spans.push(Span::styled(
-            "  |  Transfer HEMI tokens to your wallet",
-            theme::dim(),
-        ));
+    if setup.has_hemi {
+        return vec![Line::from(spans)];
     }
-
-    vec![Line::from(spans)]
+    // The 743111 tHEMI's `mint` is owner-only (a prover's call reverts), so the wizard cannot mint
+    // it: the operator asks for it, and the full address is shown so it can be copied.
+    let address = if state.address.is_empty() {
+        "your address".to_string()
+    } else {
+        state.address.clone()
+    };
+    let ask = if setup.is_testnet {
+        "      tHEMI is minted by the HemiProve team: send them "
+    } else {
+        "      Transfer HEMI to "
+    };
+    vec![
+        Line::from(spans),
+        Line::from(vec![
+            Span::styled(ask, theme::dim()),
+            Span::styled(address, theme::identifier()),
+        ]),
+    ]
 }
 
 fn stake_description(state: &MinerState) -> Vec<Line<'static>> {
@@ -286,46 +289,49 @@ fn stake_description(state: &MinerState) -> Vec<Line<'static>> {
     } else {
         theme::warning()
     };
-    let min_str = format_token_amount(MIN_STAKE_WEI);
+    // The rig's figure once the miner has worked it out (its GPU slots, at the deployment's floor),
+    // else the minimum one job needs.
+    let need = match state.stake_target {
+        Some(t) if t.slots > 1 => format!(
+            " ({} GPUs: {} lets each hold a job at once; one job needs {})",
+            t.slots,
+            fmt_hemi_ceil(t.total),
+            fmt_hemi_ceil(t.one)
+        ),
+        Some(t) => format!(" (one GPU: {})", fmt_hemi_ceil(t.total)),
+        None => format!(" (min: {})", format_token_amount(MIN_STAKE_WEI)),
+    };
 
-    let mut spans = vec![
+    let mut lines = vec![Line::from(vec![
         Span::styled("      Staked: ", theme::dim()),
         Span::styled(format!("{staked_str} $HEMI"), staked_style),
-        Span::styled(format!(" (min: {min_str})"), theme::dim()),
-    ];
+        Span::styled(need, theme::dim()),
+    ])];
 
     if !setup.has_stake && setup.has_hemi {
-        spans.push(Span::styled("  |  Press ", theme::dim()));
-        spans.push(Span::styled("[s]", theme::accent()));
-        spans.push(Span::styled(" to approve + stake", theme::dim()));
+        lines.push(Line::from(vec![
+            Span::styled("      Press ", theme::dim()),
+            Span::styled("[s]", theme::accent()),
+            Span::styled(
+                format!(
+                    " to approve + stake {} HEMI",
+                    fmt_hemi_ceil(offered_stake(state))
+                ),
+                theme::dim(),
+            ),
+        ]));
     }
 
-    vec![Line::from(spans)]
+    lines
 }
 
-fn maturity_description(state: &MinerState) -> Vec<Line<'static>> {
-    let setup = &state.setup_status;
-    if !setup.has_stake {
-        return vec![Line::from(Span::styled(
-            "      Stake first",
-            theme::placeholder(),
-        ))];
-    }
-
-    if setup.stake_mature {
-        vec![Line::from(vec![
-            Span::styled("      ", theme::dim()),
-            Span::styled("Stake is mature", theme::positive()),
-        ])]
-    } else {
-        vec![Line::from(vec![
-            Span::styled("      Waiting... ", theme::dim()),
-            Span::styled(
-                format!("{}s remaining", setup.staking_age_remaining),
-                theme::warning(),
-            ),
-            Span::styled(" (auto-refreshing)", theme::dim()),
-        ])]
+/// What the wizard's `s` stakes (wei): what takes the stake up to this rig's figure
+/// ([`MinerState::stake_target`]), or the minimum before the miner has worked that out.
+pub fn offered_stake(state: &MinerState) -> u128 {
+    let staked = state.stake_info.as_ref().map_or(0, |s| s.total_staked);
+    match state.stake_target.map(|t| t.to_add(staked)) {
+        Some(more) if more > 0 => more,
+        _ => MIN_STAKE_WEI,
     }
 }
 
@@ -358,9 +364,6 @@ fn render_action_bar(f: &mut Frame, area: Rect, state: &MinerState) {
         spans.push(Span::styled(format!(" Error: {err} "), theme::error()));
     } else {
         // Keybind hints
-        if setup.is_testnet && !setup.has_hemi {
-            spans.extend(theme::status_keybind("m", ":mint  "));
-        }
         if setup.has_hemi && !setup.has_stake {
             spans.extend(theme::status_keybind("s", ":stake  "));
         }
@@ -381,8 +384,6 @@ pub enum SetupAction {
     None,
     /// Dismiss the wizard and go to Dashboard.
     Dismiss,
-    /// Mint testnet tokens.
-    MintTokens,
     /// Approve + stake HEMI.
     ApproveAndStake,
     /// Navigate up in steps.
@@ -408,30 +409,20 @@ pub fn handle_setup_key(state: &mut MinerState, key: crossterm::event::KeyCode) 
                 SetupAction::None
             }
         }
-        crossterm::event::KeyCode::Char('m') | crossterm::event::KeyCode::Char('M') => {
-            if state.setup_status.is_testnet
-                && !state.setup_status.has_hemi
-                && state.setup_status.pending_action.is_none()
-            {
-                state.setup_status.pending_action = Some("Minting tHEMI tokens...".to_string());
-                state.setup_status.last_error = None;
-                SetupAction::MintTokens
-            } else {
-                SetupAction::None
-            }
-        }
         crossterm::event::KeyCode::Char('s') | crossterm::event::KeyCode::Char('S') => {
             if state.setup_status.has_hemi
                 && !state.setup_status.has_stake
                 && state.setup_status.pending_action.is_none()
                 && !armed
             {
+                let amount = offered_stake(state);
                 state.setup_status.stake_armed = true;
-                state.setup_status.last_error = Some(
-                    "Press s again to approve and stake 100 HEMI. Staked HEMI comes back only 7 \
-                     days after an unstake (`zkminer unstake`)."
-                        .to_string(),
-                );
+                state.setup_status.stake_offered = Some(amount);
+                state.setup_status.last_error = Some(format!(
+                    "Press s again to approve and stake {} HEMI. Staked HEMI comes back only 7 \
+                     days after an unstake (`zkminer unstake`).",
+                    fmt_hemi_ceil(amount)
+                ));
                 SetupAction::None
             } else if state.setup_status.has_hemi
                 && !state.setup_status.has_stake
@@ -454,5 +445,138 @@ pub fn handle_setup_key(state: &mut MinerState, key: crossterm::event::KeyCode) 
             SetupAction::NavigateDown
         }
         _ => SetupAction::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyCode;
+
+    fn text(lines: &[Line]) -> String {
+        lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+            .collect()
+    }
+
+    /// The testnet tHEMI is owner-minted, so the wizard offers no mint: `m` does nothing, and the
+    /// tokens step says who mints it and shows the whole address to send them.
+    #[test]
+    fn testnet_tokens_step_asks_the_team_instead_of_minting() {
+        let mut state = MinerState {
+            address: "0x1111111111111111111111111111111111111111".to_string(),
+            ..MinerState::default()
+        };
+        state.setup_status.checked = true;
+        state.setup_status.is_testnet = true;
+        let shown = text(&tokens_description(&state));
+        assert!(
+            shown.contains("tHEMI is minted by the HemiProve team: send them"),
+            "{shown}"
+        );
+        assert!(shown.contains(&state.address), "{shown}");
+        assert!(!shown.contains("[m]"), "{shown}");
+        assert!(matches!(
+            handle_setup_key(&mut state, KeyCode::Char('m')),
+            SetupAction::None
+        ));
+        assert_eq!(state.setup_status.pending_action, None);
+    }
+
+    /// H21: the wizard offers the stake this rig's GPU slots need (less what is staked), names it on
+    /// the first press, and the second press stakes that same figure; before the miner has worked
+    /// it out, the minimum.
+    #[test]
+    fn the_wizard_offers_the_stake_for_the_detected_gpus() {
+        const H: u128 = 1_000_000_000_000_000_000;
+        let mut state = MinerState::default();
+        state.setup_status.checked = true;
+        state.setup_status.has_hemi = true;
+        assert_eq!(offered_stake(&state), MIN_STAKE_WEI);
+        state.stake_target = Some(crate::state::StakeTarget {
+            slots: 2,
+            total: 400 * H,
+            one: 100 * H,
+        });
+        assert_eq!(offered_stake(&state), 400 * H);
+        let shown = text(&stake_description(&state));
+        assert!(
+            shown.contains("2 GPUs: 400.00") && shown.contains("stake 400.00 HEMI"),
+            "{shown}"
+        );
+        // Two presses: the first names the amount, the second stakes it.
+        assert!(matches!(
+            handle_setup_key(&mut state, KeyCode::Char('s')),
+            SetupAction::None
+        ));
+        assert!(state
+            .setup_status
+            .last_error
+            .as_deref()
+            .is_some_and(|m| m.contains("stake 400.00 HEMI")));
+        assert_eq!(state.setup_status.stake_offered, Some(400 * H));
+        assert!(matches!(
+            handle_setup_key(&mut state, KeyCode::Char('s')),
+            SetupAction::ApproveAndStake
+        ));
+        assert_eq!(state.setup_status.stake_offered, Some(400 * H));
+        // Part of it staked already: only the rest.
+        state.stake_info = Some(zkminer_chain::staking::StakeInfo {
+            total_staked: 50 * H,
+            locked_collateral: 0,
+            available_collateral: 50 * H,
+            unstake_amount: 0,
+            unstake_request_time: 0,
+            deposit_block: 1,
+            read_block: None,
+        });
+        assert_eq!(offered_stake(&state), 350 * H);
+    }
+
+    /// There is no staking-age step: gas, HEMI and a stake of the minimum make the miner ready.
+    #[test]
+    fn ready_needs_no_staking_age() {
+        let mut setup = SetupStatus::default();
+        let stake = zkminer_chain::staking::StakeInfo {
+            total_staked: MIN_STAKE_WEI,
+            locked_collateral: 0,
+            available_collateral: MIN_STAKE_WEI,
+            unstake_amount: 0,
+            unstake_request_time: 0,
+            deposit_block: 1,
+            read_block: None,
+        };
+        setup.refresh_from_balances(Some(1), None, 1, Some(&stake));
+        assert!(setup.is_ready());
+        setup.refresh_from_balances(Some(1), None, 1, None);
+        assert!(!setup.is_ready());
+    }
+
+    /// H22: the wizard's gas check is the miner's gas need, not "any ETH"; a balance not read yet is
+    /// not a check (and not an empty wallet either).
+    #[test]
+    fn has_gas_means_enough_for_one_claim_and_its_fulfil() {
+        let mut setup = SetupStatus::default();
+        setup.refresh_from_balances(None, Some(10), 1, None);
+        assert!(!setup.checked && !setup.has_gas, "not read yet");
+        setup.refresh_from_balances(Some(9), Some(10), 1, None);
+        assert!(setup.checked && !setup.has_gas, "under the need");
+        setup.refresh_from_balances(Some(10), Some(10), 1, None);
+        assert!(setup.has_gas);
+        // Before the miner has published a need: any ETH, as before.
+        setup.refresh_from_balances(Some(1), None, 1, None);
+        assert!(setup.has_gas);
+        setup.refresh_from_balances(Some(0), None, 1, None);
+        assert!(!setup.has_gas);
+        let state = MinerState {
+            eth_balance: Some(9),
+            gas_need: Some(41_200_000_000_000_000),
+            setup_status: setup,
+            ..MinerState::default()
+        };
+        let shown = text(&wallet_description(&state));
+        assert!(shown.contains("need 0.0412 ETH for gas"), "{shown}");
+        assert_eq!(super::super::dashboard::format_eth_balance(None), "—");
     }
 }

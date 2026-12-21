@@ -107,12 +107,13 @@ fn detect_all_gpus_with(
 
     report("Looking for AMD GPUs");
     #[cfg(windows)]
-    let amd = detect_amd_gpus_windows(explicit_binaries, search_dirs);
+    let mut amd = detect_amd_gpus_windows(explicit_binaries, search_dirs);
     #[cfg(not(windows))]
-    let amd = {
+    let mut amd = {
         let _ = (explicit_binaries, search_dirs);
         detect_amd_gpus()
     };
+    apply_gpu_name_filter(&mut amd, "AMD");
     if !amd.is_empty() {
         let names: Vec<_> = amd
             .iter()
@@ -127,6 +128,10 @@ fn detect_all_gpus_with(
     let mut intel = detect_intel_gpus();
     if !intel.is_empty() {
         number_intel_gpus_by_level_zero(&mut intel, explicit_binaries, search_dirs);
+        // After the numbering: a card keeps the Level Zero index its pin selects it by.
+        apply_gpu_name_filter(&mut intel, "Intel");
+    }
+    if !intel.is_empty() {
         let names: Vec<_> = intel
             .iter()
             .map(|g| format!("[{}] {} ({})", g.device_index, g.name, g.pci_bus_id))
@@ -150,7 +155,8 @@ fn detect_all_gpus_with(
 
     #[cfg(target_os = "macos")]
     {
-        let apple = detect_apple_gpus();
+        let mut apple = detect_apple_gpus();
+        apply_gpu_name_filter(&mut apple, "Apple");
         if !apple.is_empty() {
             let names: Vec<_> = apple
                 .iter()
@@ -697,9 +703,49 @@ fn detect_nvidia_via_smi() -> Option<Vec<DetectedGpu>> {
 /// `ZKMINER_GPU_NAME_FILTER` (a case-insensitive substring of the GPU name; unset or empty keeps every
 /// card): whether an NVIDIA card named `name` is kept.
 fn passes_gpu_name_filter(name: &str) -> bool {
-    match std::env::var("ZKMINER_GPU_NAME_FILTER") {
-        Ok(filter) if !filter.is_empty() => name.to_lowercase().contains(&filter.to_lowercase()),
-        _ => true,
+    name_filter_keeps(gpu_name_filter().as_deref(), name)
+}
+
+/// The variable naming the cards to use by name, for every vendor.
+pub const GPU_NAME_FILTER_ENV: &str = "ZKMINER_GPU_NAME_FILTER";
+
+fn gpu_name_filter() -> Option<String> {
+    std::env::var(GPU_NAME_FILTER_ENV)
+        .ok()
+        .filter(|f| !f.is_empty())
+}
+
+/// Whether a card named `name` passes `filter` (a case-insensitive substring; `None` keeps every
+/// card).
+fn name_filter_keeps(filter: Option<&str>, name: &str) -> bool {
+    filter.is_none_or(|f| name.to_lowercase().contains(&f.to_lowercase()))
+}
+
+/// [`GPU_NAME_FILTER_ENV`] over an AMD, Intel or Apple list (NVIDIA's is filtered as `nvidia-smi`
+/// is read): the cards whose name passes `filter`, each keeping its index, which is its device pin.
+/// Returns the names left out.
+fn retain_by_name(gpus: &mut Vec<DetectedGpu>, filter: Option<&str>) -> Vec<String> {
+    let mut dropped = Vec::new();
+    gpus.retain(|g| {
+        let keep = name_filter_keeps(filter, &g.name);
+        if !keep {
+            dropped.push(format!("[{}] {}", g.device_index, g.name));
+        }
+        keep
+    });
+    dropped
+}
+
+/// [`retain_by_name`] with the process's filter, saying what it left out.
+fn apply_gpu_name_filter(gpus: &mut Vec<DetectedGpu>, vendor: &str) {
+    let filter = gpu_name_filter();
+    let dropped = retain_by_name(gpus, filter.as_deref());
+    if !dropped.is_empty() {
+        tracing::info!(
+            "{GPU_NAME_FILTER_ENV}={:?} leaves out {vendor} GPU(s): {}",
+            filter.unwrap_or_default(),
+            dropped.join(", ")
+        );
     }
 }
 
@@ -2383,6 +2429,138 @@ pub fn survey_workers(
     }
 }
 
+/// Which devices and backends get workers (`[prover] devices`, `exclude_devices`, `backends`):
+/// device ids are benchmark device ids (`gpu0` NVIDIA, `gpu-rocm0` AMD, `gpu-intel0` Intel,
+/// `gpu-metal0` Apple, `cpu` the CPU provers), matched without regard to case. Empty lists select
+/// everything, so the default leaves discovery exactly as it was.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceSelection {
+    /// Only these devices (empty: all).
+    pub devices: Vec<String>,
+    /// Never these devices; wins over `devices`.
+    pub exclude_devices: Vec<String>,
+    /// Only these backends (empty: all).
+    pub backends: Vec<String>,
+}
+
+impl DeviceSelection {
+    pub fn from_config(p: &zkminer_config::config::ProverConfig) -> Self {
+        DeviceSelection {
+            devices: p.devices.clone(),
+            exclude_devices: p.exclude_devices.clone(),
+            backends: p.backends.clone(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.devices.is_empty() && self.exclude_devices.is_empty() && self.backends.is_empty()
+    }
+
+    fn has(list: &[String], id: &str) -> bool {
+        list.iter().any(|d| d.trim().eq_ignore_ascii_case(id))
+    }
+
+    /// Whether a `backend` worker on `device` is kept.
+    pub fn keeps(&self, backend: &str, device: &str) -> bool {
+        (self.backends.is_empty() || Self::has(&self.backends, backend))
+            && (self.devices.is_empty() || Self::has(&self.devices, device))
+            && !Self::has(&self.exclude_devices, device)
+    }
+
+    /// Keep the workers this selection allows. Returns what to WARN about: an id or backend that
+    /// names nothing found here (a typo selects nothing, silently, otherwise), and a selection
+    /// that leaves no worker at all.
+    pub fn apply(&self, workers: &mut Vec<DiscoveredWorker>) -> Vec<String> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        let mut found: Vec<String> = workers.iter().map(worker_device_id).collect();
+        found.sort();
+        found.dedup();
+        let mut warnings = Vec::new();
+        for (key, list) in [
+            ("devices", &self.devices),
+            ("exclude_devices", &self.exclude_devices),
+        ] {
+            for id in list {
+                if !found.iter().any(|f| f.eq_ignore_ascii_case(id.trim())) {
+                    warnings.push(format!(
+                        "[prover] {key} names {id:?}, which no worker here has (found: {})",
+                        if found.is_empty() {
+                            "none".to_string()
+                        } else {
+                            found.join(", ")
+                        }
+                    ));
+                }
+            }
+        }
+        for b in &self.backends {
+            if !ALL_BACKENDS
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(b.trim()))
+            {
+                warnings.push(format!(
+                    "[prover] backends names {b:?}, which is not a backend (use {})",
+                    ALL_BACKENDS.join(", ")
+                ));
+            }
+        }
+        let before = workers.len();
+        workers.retain(|w| self.keeps(&w.backend, &worker_device_id(w)));
+        if before > 0 && workers.is_empty() {
+            warnings.push(
+                "[prover] devices / exclude_devices / backends leave no prover worker: this host \
+                 proves nothing"
+                    .to_string(),
+            );
+        }
+        warnings
+    }
+}
+
+/// A worker's benchmark device id, as `SlotCheck::device_id` names its slot: `cpu` for a generic
+/// worker, else its vendor's card (card 0 for an explicit vendor binary with no index).
+pub fn worker_device_id(w: &DiscoveredWorker) -> String {
+    match (w.gpu_tag.as_str(), w.device_index) {
+        ("generic", _) => "cpu".to_string(),
+        (tag, Some(i)) => crate::dispatcher::WorkerPool::gpu_device_id(tag, &i.to_string()),
+        (tag, None) => crate::dispatcher::WorkerPool::gpu_device_id(tag, "0"),
+    }
+}
+
+/// The visibility variables the miner sets for each pinned worker, by vendor tag.
+const VISIBILITY_VARS: &[(&str, &str)] = &[
+    ("cuda", "CUDA_VISIBLE_DEVICES"),
+    ("rocm", "HIP_VISIBLE_DEVICES"),
+    ("intel", "ZE_AFFINITY_MASK"),
+];
+
+/// The WARN for each visibility variable set in the miner's environment (`get`) that its per-card
+/// pins replace: a worker pinned to one card gets that card's index whatever the operator set, so
+/// the variable selects nothing. `[prover] devices` is the way to choose cards.
+pub fn visibility_overrides(
+    workers: &[DiscoveredWorker],
+    get: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    VISIBILITY_VARS
+        .iter()
+        .filter(|(tag, _)| {
+            workers
+                .iter()
+                .any(|w| w.gpu_tag == *tag && w.device_index.is_some())
+        })
+        .filter_map(|(_, var)| {
+            let v = get(var).filter(|v| !v.trim().is_empty())?;
+            Some(format!(
+                "{var}={v} is set, but the miner pins each worker to its own card and replaces it, \
+                 so it does not choose the cards: use [prover] devices / exclude_devices (by the \
+                 ids the log lists, e.g. gpu0, gpu-rocm1) or {GPU_NAME_FILTER_ENV}"
+            ))
+        })
+        .collect()
+}
+
 /// Check the one assumption every device pin in this program rests on.
 ///
 /// We take `device_index` from `nvidia-smi`'s own index column and hand it to CUDA under
@@ -2498,7 +2676,7 @@ pub fn drives_cuda_without_visibility_pin(backend: &str) -> bool {
 ///
 /// `ZKMINER_ALLOW_BROKEN_GPU=1` still bypasses this, for reaching a card while debugging it.
 pub fn backend_broken_on_compute_cap(backend: &str, cap: Option<(u32, u32)>) -> bool {
-    if std::env::var("ZKMINER_ALLOW_BROKEN_GPU").is_ok() {
+    if zkminer_config::env::flag("ZKMINER_ALLOW_BROKEN_GPU", false) {
         return false;
     }
     let _ = (backend, cap);
@@ -2951,6 +3129,224 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn worker(backend: &str, tag: &str, index: Option<u32>, name: &str) -> DiscoveredWorker {
+        DiscoveredWorker {
+            backend: backend.into(),
+            gpu_tag: tag.into(),
+            device_index: index,
+            pci_bus_id: index.map(|i| format!("0000:0{i}:00.0")),
+            gpu_name: (tag != "generic").then(|| name.to_string()),
+            compute_cap: None,
+            path: PathBuf::from(format!("zkminer-prove-{backend}-{tag}")),
+        }
+    }
+
+    /// A box with every vendor: two NVIDIA cards (risc0, and SP1's generic binary expanded per
+    /// card), an AMD card, an Intel card, the Apple GPU, an explicit AMD binary with no index, and
+    /// a CPU prover.
+    fn every_vendor() -> Vec<DiscoveredWorker> {
+        vec![
+            worker("risc0", "cuda", Some(0), "NVIDIA GeForce RTX 5090"),
+            worker("risc0", "cuda", Some(1), "NVIDIA GeForce RTX 4070"),
+            worker("sp1", "cuda", Some(0), "NVIDIA GeForce RTX 5090"),
+            worker("sp1", "cuda", Some(1), "NVIDIA GeForce RTX 4070"),
+            worker("risc0", "rocm", Some(0), "AMD Radeon RX 9070 XT"),
+            worker("risc0", "intel", Some(0), "Intel Arc Pro B70"),
+            worker("risc0", "metal", Some(0), "Apple M5 Max"),
+            worker("openvm", "rocm", None, "AMD"),
+            worker("sp1", "generic", None, ""),
+        ]
+    }
+
+    fn ids(workers: &[DiscoveredWorker]) -> Vec<String> {
+        workers
+            .iter()
+            .map(|w| format!("{}@{}", w.backend, worker_device_id(w)))
+            .collect()
+    }
+
+    /// The ids are the benchmark device ids for every vendor (what `risc0_job_po2` is keyed by).
+    #[test]
+    fn worker_device_ids_are_the_benchmark_ids() {
+        assert_eq!(
+            ids(&every_vendor()),
+            [
+                "risc0@gpu0",
+                "risc0@gpu1",
+                "sp1@gpu0",
+                "sp1@gpu1",
+                "risc0@gpu-rocm0",
+                "risc0@gpu-intel0",
+                "risc0@gpu-metal0",
+                "openvm@gpu-rocm0",
+                "sp1@cpu",
+            ]
+        );
+        for w in every_vendor() {
+            let key = crate::dispatcher::slot_key(&w.backend, &w.gpu_tag, w.device_index);
+            assert_eq!(
+                crate::dispatcher::WorkerPool::benchmark_device_id(&key),
+                worker_device_id(&w),
+                "{key}"
+            );
+        }
+    }
+
+    /// With nothing selected, discovery keeps exactly the workers it found, in order.
+    #[test]
+    fn no_selection_keeps_every_worker() {
+        let mut w = every_vendor();
+        assert!(DeviceSelection::default().apply(&mut w).is_empty());
+        assert_eq!(ids(&w), ids(&every_vendor()));
+        let empty = DeviceSelection::from_config(&zkminer_config::config::ProverConfig::default());
+        assert!(empty.is_empty());
+    }
+
+    /// `devices` keeps only the ids named (any case), `exclude_devices` wins over it, `backends`
+    /// keeps only those backends; each across vendors.
+    #[test]
+    fn the_selection_filters_every_vendor() {
+        let pick = |sel: DeviceSelection| {
+            let mut w = every_vendor();
+            let warnings = sel.apply(&mut w);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            ids(&w)
+        };
+        assert_eq!(
+            pick(DeviceSelection {
+                devices: vec!["gpu1".into(), "GPU-ROCM0".into(), " gpu-metal0 ".into()],
+                ..Default::default()
+            }),
+            [
+                "risc0@gpu1",
+                "sp1@gpu1",
+                "risc0@gpu-rocm0",
+                "risc0@gpu-metal0",
+                "openvm@gpu-rocm0"
+            ]
+        );
+        assert_eq!(
+            pick(DeviceSelection {
+                exclude_devices: vec!["gpu0".into(), "gpu-intel0".into(), "cpu".into()],
+                ..Default::default()
+            }),
+            [
+                "risc0@gpu1",
+                "sp1@gpu1",
+                "risc0@gpu-rocm0",
+                "risc0@gpu-metal0",
+                "openvm@gpu-rocm0"
+            ]
+        );
+        assert_eq!(
+            pick(DeviceSelection {
+                devices: vec!["gpu0".into(), "gpu1".into()],
+                exclude_devices: vec!["gpu1".into()],
+                backends: vec!["SP1".into()],
+            }),
+            ["sp1@gpu0"]
+        );
+        assert_eq!(
+            pick(DeviceSelection {
+                backends: vec!["risc0".into()],
+                ..Default::default()
+            }),
+            [
+                "risc0@gpu0",
+                "risc0@gpu1",
+                "risc0@gpu-rocm0",
+                "risc0@gpu-intel0",
+                "risc0@gpu-metal0"
+            ]
+        );
+    }
+
+    /// A typo selects nothing silently otherwise: an id no worker has and a backend that does not
+    /// exist are warned about, and so is a selection that leaves no worker.
+    #[test]
+    fn a_selection_naming_nothing_is_warned_about() {
+        let mut w = every_vendor();
+        let warnings = DeviceSelection {
+            devices: vec!["gpu3".into()],
+            backends: vec!["risc5".into()],
+            ..Default::default()
+        }
+        .apply(&mut w);
+        assert!(w.is_empty());
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(
+            warnings[0].contains("\"gpu3\"") && warnings[0].contains("gpu0, gpu1"),
+            "{warnings:?}"
+        );
+        assert!(warnings[1].contains("risc5") && warnings[1].contains("risc0, sp1, openvm"));
+        assert!(warnings[2].contains("proves nothing"), "{warnings:?}");
+    }
+
+    /// ZKMINER_GPU_NAME_FILTER for AMD, Intel and Apple lists: by name, any case, each card keeping
+    /// its index (its device pin); unset keeps every card.
+    #[test]
+    fn the_name_filter_keeps_indices_for_every_vendor() {
+        let card = |tag: &str, i: u32, name: &str| DetectedGpu {
+            gpu_tag: tag.into(),
+            device_index: i,
+            pci_bus_id: format!("0000:0{i}:00.0"),
+            name: name.into(),
+            compute_cap: None,
+        };
+        let all = vec![
+            card("rocm", 0, "AMD Radeon RX 6750 XT"),
+            card("rocm", 1, "AMD Radeon RX 9070 XT"),
+            card("intel", 0, "Intel Arc B580"),
+            card("intel", 1, "Intel Arc Pro B70"),
+            card("metal", 0, "Apple M5 Max"),
+        ];
+        let mut kept = all.clone();
+        assert!(retain_by_name(&mut kept, None).is_empty());
+        assert_eq!(kept.len(), all.len());
+        let mut kept = all.clone();
+        let dropped = retain_by_name(&mut kept, Some("9070"));
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            (kept[0].gpu_tag.as_str(), kept[0].device_index),
+            ("rocm", 1)
+        );
+        assert_eq!(dropped.len(), 4);
+        let mut kept = all.clone();
+        retain_by_name(&mut kept, Some("pro b70"));
+        assert_eq!(
+            (kept[0].gpu_tag.as_str(), kept[0].device_index),
+            ("intel", 1)
+        );
+        let mut kept = all;
+        retain_by_name(&mut kept, Some("m5"));
+        assert_eq!(kept[0].gpu_tag, "metal");
+        assert!(name_filter_keeps(Some("4090"), "NVIDIA GeForce RTX 4090"));
+        assert!(!name_filter_keeps(Some("4090"), "NVIDIA GeForce RTX 5090"));
+    }
+
+    /// A user's CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES / ZE_AFFINITY_MASK is warned about when a
+    /// pinned worker of that vendor replaces it, and only then.
+    #[test]
+    fn a_users_visibility_variable_is_warned_about() {
+        let env = |v: &str| match v {
+            "CUDA_VISIBLE_DEVICES" => Some("1".to_string()),
+            "HIP_VISIBLE_DEVICES" => Some("0".to_string()),
+            "ZE_AFFINITY_MASK" => Some(" ".to_string()),
+            _ => None,
+        };
+        let warnings = visibility_overrides(&every_vendor(), env);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("CUDA_VISIBLE_DEVICES=1")
+                && warnings[0].contains("[prover] devices")
+        );
+        assert!(warnings[1].starts_with("HIP_VISIBLE_DEVICES=0"));
+        // No pinned NVIDIA worker (an explicit binary keeps the user's variable): no warning.
+        let unpinned = vec![worker("risc0", "cuda", None, "")];
+        assert!(visibility_overrides(&unpinned, env).is_empty());
+        assert!(visibility_overrides(&every_vendor(), |_| None).is_empty());
+    }
 
     fn intel_card(index: u32, pci: &str) -> DetectedGpu {
         DetectedGpu {

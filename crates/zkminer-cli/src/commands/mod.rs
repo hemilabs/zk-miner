@@ -2,6 +2,7 @@
 pub mod artifact;
 pub mod benchmark;
 pub mod capability;
+pub mod config_show;
 pub mod doctor;
 pub mod init;
 pub mod mock;
@@ -19,6 +20,7 @@ pub mod simulate_witness;
 pub mod sp1_demo;
 pub mod sp1_metal;
 pub mod stake;
+pub mod stake_request;
 pub mod status;
 pub mod stop;
 pub mod unstake;

@@ -946,6 +946,18 @@ fn sweep_process_group_in(
 }
 
 /// Handle to a running worker subprocess.
+/// The usual cause of a worker from another build, for its refusal: an old binary in
+/// `~/.zkminer/provers`, which is searched before the workers shipped beside the miner.
+fn stale_worker_hint() -> String {
+    format!(
+        "Usually an old worker in {} (searched before the ones beside the miner): replace it with \
+         the worker built with this zkminer, or remove it",
+        zkminer_config::ZkMinerConfig::default_dir()
+            .join("provers")
+            .display()
+    )
+}
+
 pub struct WorkerHandle {
     pub backend: String,
     pub path: PathBuf,
@@ -1684,16 +1696,23 @@ impl WorkerHandle {
                     // is usually an old one in `~/.zkminer/provers`, which is searched before the
                     // workers shipped beside the miner.
                     bail!(
-                        "{} Protocol version mismatch with {}: expected {PROTOCOL_VERSION}, got \
-                         {protocol_version}; replace the worker binary",
+                        "{} Protocol version mismatch with {} ({}): expected {PROTOCOL_VERSION}, \
+                         got {protocol_version}. {}",
                         zkminer_prover_protocol::types::WORKER_DECLINED,
-                        self.backend
+                        self.backend,
+                        self.path.display(),
+                        stale_worker_hint()
                     );
                 }
                 // The host's seal selector is its own risc0's (3.2); a worker on another risc0
                 // makes proofs no such seal verifies.
                 if let Some(why) = zkminer_prover_protocol::risc0_sdk_mismatch(&sdk_version) {
-                    bail!("Worker {}: {why}", self.backend);
+                    bail!(
+                        "Worker {} ({}): {why}. {}",
+                        self.backend,
+                        self.path.display(),
+                        stale_worker_hint()
+                    );
                 }
                 if backend != self.backend {
                     tracing::warn!(

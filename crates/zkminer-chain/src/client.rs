@@ -113,6 +113,9 @@ pub struct ChainClient {
     /// Downloads programs' ELFs through the network guard, under the config's `[dev]` and
     /// `[egress]` settings (see [`crate::programs::ElfFetcher`]). Shared across clones.
     elf_fetcher: crate::programs::ElfFetcher,
+    /// Gas this key's own transactions spent in this process ([`crate::gas::SpendBook`]). Shared
+    /// across clones.
+    spend: Arc<std::sync::Mutex<crate::gas::SpendBook>>,
 }
 
 /// FIFO-bounded programId → ProgramInfo cache (see `ChainClient::program_info_cache`) with a TTL:
@@ -329,6 +332,27 @@ impl ChainClient {
         Self::connect(config, PrivateKeySigner::random(), address, true).await
     }
 
+    /// The book of gas this key's transactions spent ([`crate::gas::SpendBook`]).
+    pub(crate) fn spend_book(&self) -> std::sync::MutexGuard<'_, crate::gas::SpendBook> {
+        self.spend.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// [`crate::tx::await_receipt`] for a transaction this key sent, counting the gas its receipt
+    /// says it spent ([`crate::gas::SpendBook`]). The wait itself is the same.
+    pub(crate) async fn await_own_receipt(
+        &self,
+        tx_hash: alloy::primitives::B256,
+        budget: std::time::Duration,
+    ) -> Option<alloy::rpc::types::TransactionReceipt> {
+        let receipt = crate::tx::await_receipt(&*self.provider, tx_hash, budget).await?;
+        self.spend_book().note(
+            receipt.transaction_hash,
+            receipt.gas_used,
+            receipt.effective_gas_price,
+        );
+        Some(receipt)
+    }
+
     /// Whether this client was built by [`Self::new_watch_only`].
     pub fn is_watch_only(&self) -> bool {
         self.watch_only
@@ -451,8 +475,7 @@ impl ChainClient {
 
         // Verify the RPC's chain_id matches what the config claims. Prevents
         // silent misconfiguration (e.g., testnet config pointed at mainnet RPC)
-        // which would cause EIP-712 signatures to fail on-chain and wasted gas
-        // on testnet-only guards like mint_testnet_tokens.
+        // which would cause EIP-712 signatures to fail on-chain and wasted gas.
         let rpc_chain_id = provider
             .get_chain_id()
             .await
@@ -517,6 +540,7 @@ impl ChainClient {
             abandoned_fulfill_nonces: Arc::new(std::sync::Mutex::new(Default::default())),
             da_book: Arc::new(std::sync::Mutex::new(Default::default())),
             rpc_meter,
+            spend: Arc::new(std::sync::Mutex::new(Default::default())),
         })
     }
 
@@ -1355,7 +1379,7 @@ impl ChainClient {
         // spawned lifecycle task), so a long wait here stalls claim dispatch. On None the
         // watchdog simply re-probes next tick — if the fill tx mined meanwhile the gap is
         // gone; if not, the retry re-sends at the same claimed nonce with a higher fee.
-        match crate::tx::await_receipt(&*self.provider, tx_hash, receipt_budget).await {
+        match self.await_own_receipt(tx_hash, receipt_budget).await {
             Some(r) if r.status() => {
                 tracing::info!(
                     "nonce gap at {hole} filled (tx {:?}) — signer unwedged",

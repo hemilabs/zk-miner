@@ -35,6 +35,44 @@ struct Captured {
     /// When true the stub ACCEPTS sends but never produces a receipt — the
     /// "accepted, receipt unobserved" state, which is NOT the same as "did not land".
     no_receipt: bool,
+    /// The account's ETH (gas) balance.
+    eth: U256,
+    /// Revert data an `eth_call` of `stake` answers with (the pre-check refused).
+    stake_call_revert: Option<Bytes>,
+    /// Revert data the gas estimate of `stake` answers with (the send refused before broadcast).
+    stake_estimate_revert: Option<Bytes>,
+}
+
+impl Captured {
+    fn new(allowance: U256, balance: U256) -> Self {
+        Captured {
+            allowance,
+            balance,
+            eth: U256::from(10u64).pow(U256::from(18)), // 1 ETH
+            ..Default::default()
+        }
+    }
+}
+
+/// A JSON-RPC "execution reverted" error carrying `data`, as a node answers a reverting call.
+fn reverted(req: &Value, data: &Bytes) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": req["id"].clone(),
+        "error": { "code": 3, "message": "execution reverted", "data": format!("{data}") },
+    })
+}
+
+fn calldata_selector(params: &Value) -> [u8; 4] {
+    let data = params[0]["input"]
+        .as_str()
+        .or_else(|| params[0]["data"].as_str())
+        .unwrap_or("0x");
+    let bytes = alloy::hex::decode(data.trim_start_matches("0x")).unwrap_or_default();
+    bytes
+        .get(..4)
+        .and_then(|s| s.try_into().ok())
+        .unwrap_or([0; 4])
 }
 
 fn word(v: U256) -> String {
@@ -50,7 +88,18 @@ fn handle(req: &Value, cap: &Arc<Mutex<Captured>>) -> Value {
         "eth_getTransactionCount" => json!(format!("0x{:x}", PENDING_NONCE)),
         "eth_gasPrice" => json!("0x3b9aca00"),
         "eth_maxPriorityFeePerGas" => json!("0x3b9aca00"),
-        "eth_estimateGas" => json!("0x186a0"),
+        "eth_getBalance" => json!(word(cap.lock().unwrap().eth)),
+        "eth_estimateGas" => {
+            let refused = cap.lock().unwrap().stake_estimate_revert.clone();
+            match refused {
+                Some(data)
+                    if calldata_selector(params) == IHemiProveStaking::stakeCall::SELECTOR =>
+                {
+                    return reverted(req, &data)
+                }
+                _ => json!("0x186a0"),
+            }
+        }
         "eth_feeHistory" => json!({
             "oldestBlock": "0xfe",
             "baseFeePerGas": ["0x7", "0x7", "0x7"],
@@ -69,6 +118,11 @@ fn handle(req: &Value, cap: &Arc<Mutex<Captured>>) -> Value {
                 .and_then(|s| s.try_into().ok())
                 .unwrap_or([0; 4]);
             let c = cap.lock().unwrap();
+            if sel == IHemiProveStaking::stakeCall::SELECTOR {
+                if let Some(data) = &c.stake_call_revert {
+                    return reverted(req, data);
+                }
+            }
             if sel == IERC20::balanceOfCall::SELECTOR {
                 json!(word(c.balance))
             } else if sel == IERC20::allowanceCall::SELECTOR {
@@ -192,18 +246,17 @@ async fn run_stake(
     allowance: U256,
     balance: U256,
 ) -> (Vec<Bytes>, anyhow::Result<()>) {
-    let cap = Arc::new(Mutex::new(Captured {
-        raw_txs: Vec::new(),
-        allowance,
-        balance,
-        no_receipt: false,
-    }));
+    run_stake_with(amount_wei, Captured::new(allowance, balance)).await
+}
+
+async fn run_stake_with(amount_wei: u128, captured: Captured) -> (Vec<Bytes>, anyhow::Result<()>) {
+    let cap = Arc::new(Mutex::new(captured));
     let url = start_stub(cap.clone()).await;
     let signer: alloy::signers::local::PrivateKeySigner = KEY.parse().unwrap();
     let client = ChainClient::new(&config(&url), signer).await.unwrap();
     let res = client.approve_and_stake(amount_wei).await;
     let txs = cap.lock().unwrap().raw_txs.clone();
-    (txs, res)
+    (txs, res.map(|_| ()))
 }
 
 /// TRAP 1+2: the ABI is `stake(address,uint128)`, and the allowance starts at 0 so an
@@ -281,6 +334,85 @@ async fn insufficient_balance_sends_nothing_at_all() {
     assert!(txs.is_empty(), "no approval may be left dangling: {txs:?}");
 }
 
+/// Without the ETH for approve + stake (+ a revoke), nothing is sent, and the refusal says so and
+/// names the address to fund.
+#[tokio::test(flavor = "multi_thread")]
+async fn too_little_eth_for_gas_sends_nothing_at_all() {
+    let captured = Captured {
+        eth: U256::from(1u64),
+        ..Captured::new(U256::ZERO, U256::MAX)
+    };
+    let (txs, res) = run_stake_with(100 * 10u128.pow(18), captured).await;
+    let err = format!("{:#}", res.unwrap_err());
+    assert!(
+        err.contains("Not enough ETH for gas") && err.contains("Nothing was sent"),
+        "got: {err}"
+    );
+    assert!(
+        err.to_lowercase()
+            .contains("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"),
+        "names the address to fund: {err}"
+    );
+    assert!(txs.is_empty(), "nothing may be sent: {txs:?}");
+}
+
+/// Staking refusing the stake (the pre-check, after the approve landed): the reason is decoded,
+/// no stake is sent, and the approve made for it is revoked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_stake_is_explained_and_its_approve_revoked() {
+    use alloy_sol_types::SolError;
+    let refusal = zkminer_contracts::bindings::IHemiProveErrors::MaxTotalStakedExceeded {
+        newTotal: U256::from(1_100u64) * U256::from(10u64).pow(U256::from(18)),
+        max: U256::from(1_000u64) * U256::from(10u64).pow(U256::from(18)),
+    }
+    .abi_encode();
+    let captured = Captured {
+        stake_call_revert: Some(refusal.into()),
+        ..Captured::new(U256::ZERO, U256::MAX)
+    };
+    let (txs, res) = run_stake_with(100 * 10u128.pow(18), captured).await;
+    let err = format!("{:#}", res.unwrap_err());
+    assert!(
+        err.contains("cap on all stake") && err.contains("the stake was not sent"),
+        "got: {err}"
+    );
+    assert!(err.contains("allowance was revoked"), "got: {err}");
+    assert_eq!(txs.len(), 2, "approve, then its revoke; no stake");
+    for raw in &txs {
+        let tx = alloy::consensus::TxEnvelope::decode_2718(&mut raw.as_ref()).unwrap();
+        assert_eq!(tx.to(), Some(TOKEN), "no stake may be sent");
+    }
+    let revoke = alloy::consensus::TxEnvelope::decode_2718(&mut txs[1].as_ref()).unwrap();
+    assert_eq!(
+        IERC20::approveCall::abi_decode(revoke.input())
+            .unwrap()
+            .amount,
+        U256::ZERO
+    );
+}
+
+/// A node that refuses the stake at its gas estimate (the pre-check passed): the send's revert data
+/// is decoded too, and nothing is broadcast for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stake_refused_at_send_is_explained() {
+    use alloy_sol_types::SolError;
+    let refusal = zkminer_contracts::bindings::IHemiProveErrors::Unauthorized {}.abi_encode();
+    let captured = Captured {
+        stake_estimate_revert: Some(refusal.into()),
+        ..Captured::new(U256::MAX, U256::MAX)
+    };
+    let (txs, res) = run_stake_with(100 * 10u128.pow(18), captured).await;
+    let err = format!("{:#}", res.unwrap_err());
+    assert!(
+        err.contains("only the prover itself may stake") && err.contains("not sent"),
+        "got: {err}"
+    );
+    assert!(
+        txs.is_empty(),
+        "the allowance was already there; nothing sent: {txs:?}"
+    );
+}
+
 /// An allowance that already covers the amount must not be re-approved.
 #[tokio::test(flavor = "multi_thread")]
 async fn sufficient_allowance_skips_the_approve() {
@@ -307,12 +439,7 @@ async fn sufficient_allowance_skips_the_approve() {
 /// coordination ever moves INTO the chain layer, invert it then.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_processes_over_one_signer_collide_on_the_same_nonce() {
-    let cap = Arc::new(Mutex::new(Captured {
-        raw_txs: Vec::new(),
-        allowance: U256::MAX,
-        balance: U256::MAX,
-        no_receipt: false,
-    }));
+    let cap = Arc::new(Mutex::new(Captured::new(U256::MAX, U256::MAX)));
     let url = start_stub(cap).await;
     let signer: alloy::signers::local::PrivateKeySigner = KEY.parse().unwrap();
 
@@ -347,11 +474,10 @@ async fn two_processes_over_one_signer_collide_on_the_same_nonce() {
 /// Worth the wall clock: this is a silent fund-loss path with no other coverage.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unobserved_receipt_does_not_recycle_the_nonce() {
+    // Skip the approve (a full allowance); exercise the stake send alone.
     let cap = Arc::new(Mutex::new(Captured {
-        raw_txs: Vec::new(),
-        allowance: U256::MAX, // skip the approve; exercise the stake send alone
-        balance: U256::MAX,
         no_receipt: true,
+        ..Captured::new(U256::MAX, U256::MAX)
     }));
     let url = start_stub(cap.clone()).await;
     let signer: alloy::signers::local::PrivateKeySigner = KEY.parse().unwrap();
@@ -372,5 +498,59 @@ async fn an_unobserved_receipt_does_not_recycle_the_nonce() {
         !client.nonce_is_freed(PENDING_NONCE),
         "nonce {PENDING_NONCE} was recycled after an ACCEPTED send — that arms the gap \
          detector against our own live stake, and the watchdog will evict it"
+    );
+}
+
+/// From inside the miner, the ETH pre-flight keeps the held locks' fulfil gas: a balance that pays
+/// for the stake alone is refused beside many held locks, and nothing is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stake_beside_held_locks_keeps_their_fulfil_gas() {
+    let cap = Arc::new(Mutex::new(Captured::new(U256::ZERO, U256::MAX)));
+    let url = start_stub(cap.clone()).await;
+    let signer: alloy::signers::local::PrivateKeySigner = KEY.parse().unwrap();
+    let client = ChainClient::new(&config(&url), signer).await.unwrap();
+    // 1 ETH: the stake flow fits, a thousand 10M-gas fulfils do not.
+    let err = client
+        .approve_and_stake_beside_locks(10 * 10u128.pow(18), 1000)
+        .await
+        .unwrap_err();
+    let err = format!("{err:#}");
+    assert!(
+        err.contains("the 1000 lock(s) the miner holds") && err.contains("nothing was sent"),
+        "got: {err}"
+    );
+    assert!(
+        cap.lock().unwrap().raw_txs.is_empty(),
+        "nothing may be sent"
+    );
+}
+
+/// A stake whose receipt was not seen is looked up later: mined, still pending (the account's mined
+/// nonce has not passed it), or replaced (it has, and the stake has no receipt).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unobserved_stake_is_resolved_by_receipt_or_nonce() {
+    use zkminer_chain::staking::StakeTxState;
+    let cap = Arc::new(Mutex::new(Captured {
+        no_receipt: true,
+        ..Captured::new(U256::MAX, U256::MAX)
+    }));
+    let url = start_stub(cap.clone()).await;
+    let signer: alloy::signers::local::PrivateKeySigner = KEY.parse().unwrap();
+    let client = ChainClient::new(&config(&url), signer).await.unwrap();
+    let tx = alloy::primitives::B256::repeat_byte(0x42);
+    // The stub's mined count is PENDING_NONCE: a stake at it is still pending, one below it was
+    // replaced.
+    assert_eq!(
+        client.stake_tx_state(tx, PENDING_NONCE).await.unwrap(),
+        StakeTxState::Pending
+    );
+    assert_eq!(
+        client.stake_tx_state(tx, PENDING_NONCE - 1).await.unwrap(),
+        StakeTxState::Replaced
+    );
+    cap.lock().unwrap().no_receipt = false;
+    assert_eq!(
+        client.stake_tx_state(tx, PENDING_NONCE - 1).await.unwrap(),
+        StakeTxState::Mined { success: true }
     );
 }

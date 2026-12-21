@@ -73,8 +73,7 @@ pub fn render(f: &mut Frame, area: ratatui::layout::Rect, state: &MinerState) {
         .constraints([
             Constraint::Length(12), // Job info
             Constraint::Length(4),  // Cycles
-            Constraint::Length(8),  // Economics
-            Constraint::Length(5),  // Risk
+            Constraint::Length(6),  // Economics
             Constraint::Min(3),     // Progress
         ])
         .margin(1)
@@ -223,7 +222,7 @@ pub fn render(f: &mut Frame, area: ratatui::layout::Rect, state: &MinerState) {
         ]),
         Line::from(vec![
             Span::styled("Collateral:   ", theme::dim()),
-            Span::raw(format!("{}bps", job.info.lock_collateral_bps)),
+            Span::raw(collateral_text(job, claimed, unknown)),
         ]),
     ];
 
@@ -259,8 +258,48 @@ pub fn render(f: &mut Frame, area: ratatui::layout::Rect, state: &MinerState) {
             .gauge_style(Style::default().fg(theme::green()))
             .percent((progress * 100.0).clamp(0.0, 100.0) as u16)
             .label(label);
-        f.render_widget(gauge, chunks[4]);
+        f.render_widget(gauge, chunks[3]);
     }
+}
+
+/// The Economics box's collateral: what the claim locked, in HEMI, and the job's rate as a share of
+/// the price; for a market job, what a claim at today's price would lock before the deployment's
+/// per-job minimum (which is often more).
+pub(crate) fn collateral_text(job: &TrackedJob, claimed: bool, unknown: bool) -> String {
+    let bps = job.info.lock_collateral_bps;
+    let pct = if bps.is_multiple_of(100) {
+        format!("{}%", bps / 100)
+    } else {
+        format!("{:.2}%", bps as f64 / 100.0)
+    };
+    if claimed {
+        if unknown || job.info.locked_collateral == 0 {
+            return "- (not known for a lock recovered after a restart)".to_string();
+        }
+        return if bps > 0 {
+            format!(
+                "{} HEMI locked ({pct} of the price, or the per-job minimum)",
+                format_token_amount(job.info.locked_collateral)
+            )
+        } else {
+            format!(
+                "{} HEMI locked",
+                format_token_amount(job.info.locked_collateral)
+            )
+        };
+    }
+    if bps == 0 {
+        return "set at the claim".to_string();
+    }
+    let at_price = zkminer_chain::auction::compute_collateral(
+        job.current_price,
+        u64::try_from(bps).unwrap_or(u64::MAX),
+        0,
+    );
+    format!(
+        "{pct} of the price: ≈ {} HEMI now, or the per-job minimum if that is more",
+        format_token_amount(at_price)
+    )
 }
 
 /// The Cycles box's "Measured" line: the count the miner sized the job on, or that it could not be
@@ -391,6 +430,29 @@ mod tests {
             "not yet: the miner has not looked at this job"
         );
         assert!(measured_text(&ours, &state, true).starts_with("not recorded in this run"));
+    }
+
+    /// Collateral reads in HEMI with the job's rate as a share of the price.
+    #[test]
+    fn collateral_is_shown_in_hemi_and_percent() {
+        const HEMI: u128 = 1_000_000_000_000_000_000;
+        let mut j = job(7);
+        j.info.lock_collateral_bps = 15_000;
+        j.current_price = 20 * HEMI;
+        assert_eq!(
+            collateral_text(&j, false, false),
+            "150% of the price: ≈ 30.0 HEMI now, or the per-job minimum if that is more"
+        );
+        j.info.locked_collateral = 100 * HEMI;
+        assert_eq!(
+            collateral_text(&j, true, false),
+            "100.0 HEMI locked (150% of the price, or the per-job minimum)"
+        );
+        assert!(collateral_text(&j, true, true).starts_with("- (not known"));
+        j.info.lock_collateral_bps = 0;
+        assert_eq!(collateral_text(&j, false, false), "set at the claim");
+        j.info.lock_collateral_bps = 12_550;
+        assert!(collateral_text(&j, false, false).starts_with("125.50% of the price"));
     }
 
     #[test]

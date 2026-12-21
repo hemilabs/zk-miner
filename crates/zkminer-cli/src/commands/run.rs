@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use zkminer_chain::client::ChainClient;
 use zkminer_chain::descriptor::{fetch_job_descriptor_checked, verify_descriptor_hash};
+use zkminer_chain::gas::fmt_eth;
 use zkminer_chain::jobs::ClaimOutcome;
 use zkminer_chain::monitor::{JobMonitor, MonitorEvent};
 use zkminer_config::wallet::load_signer;
@@ -281,10 +282,7 @@ fn risc0_selector_refusal(
 }
 
 fn risc0_selector_override_acknowledged() -> bool {
-    matches!(
-        std::env::var(RISC0_SELECTOR_OVERRIDE_ACK_ENV).as_deref(),
-        Ok("1") | Ok("true")
-    )
+    zkminer_config::env::flag(RISC0_SELECTOR_OVERRIDE_ACK_ENV, false)
 }
 
 /// What is missing before this build's risc0 seals can be checked against an audited verifier
@@ -735,6 +733,13 @@ pub(crate) fn force_exit() -> ! {
             )
         }
     ));
+    // A stake being sent or not yet confirmed: say what to check, and answer its request.
+    if let Some(left) = zkminer_tui::stake::stake_in_flight() {
+        if let Some(note) = zkminer_tui::stake::outstanding_note(&left) {
+            let _ = writeln_err(&note);
+        }
+        super::stake_request::answer_unfinished(&left);
+    }
     // Reap workers first. SP1's `sp1-gpu-server` is a GRANDCHILD that does NOT die with us; it can
     // keep ~11.5 GB of VRAM allocated after the parent exited.
     //
@@ -1177,6 +1182,84 @@ fn held_locks_only() -> bool {
 /// slashed unless that key drives them. Set once by `main`, before `run`.
 pub static FORGET_FOREIGN_LOCKS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// The variable that overrides `[prover] refuse_nonactive_programs` (a yes/no flag).
+const REFUSE_NONACTIVE_ENV: &str = "ZKMINER_REFUSE_NONACTIVE_PROGRAMS";
+
+/// `[prover] refuse_nonactive_programs`, set by [`run`] from the config.
+static REFUSE_NONACTIVE_CONFIG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether jobs of a program the registry marks non-Active are declined: the environment's
+/// [`REFUSE_NONACTIVE_ENV`] when it is a readable yes/no, else the config's setting. (An
+/// unreadable value is warned about once, at start.)
+fn refuse_nonactive_programs() -> bool {
+    refuse_nonactive_from(
+        std::env::var(REFUSE_NONACTIVE_ENV).ok().as_deref(),
+        REFUSE_NONACTIVE_CONFIG.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+fn refuse_nonactive_from(env: Option<&str>, configured: bool) -> bool {
+    env.and_then(zkminer_config::env::parse_flag)
+        .unwrap_or(configured)
+}
+
+/// Turn off, among the workers started, what `~/.zkminer/devices.toml` (the Settings screen's
+/// toggles, saved there) says, and have the screen save to it. An unreadable file is warned about
+/// and ignored (everything stays on).
+fn apply_device_toggles(s: &mut zkminer_tui::state::MinerState, path: &std::path::Path) {
+    s.devices_file = Some(path.to_path_buf());
+    match zkminer_config::devices::DeviceToggles::load(path) {
+        Ok(None) => {}
+        Ok(Some(t)) => {
+            if !t.is_empty() {
+                let off: Vec<String> = t
+                    .disabled_devices
+                    .iter()
+                    .cloned()
+                    .chain(t.disabled_backends.iter().cloned())
+                    .chain(t.disabled_pairs.iter().map(|(d, b)| format!("{b} on {d}")))
+                    .collect();
+                let line = format!(
+                    "{} turns off: {} (the Settings screen's toggles; delete the file to turn them \
+                     back on)",
+                    path.display(),
+                    off.join(", ")
+                );
+                tracing::info!("{line}");
+                s.add_log_logged(LogLevel::Info, line);
+            }
+            let rs = &mut s.runtime_settings;
+            rs.disabled_devices.extend(t.disabled_devices);
+            rs.disabled_backends.extend(t.disabled_backends);
+            rs.disabled_device_backends.extend(t.disabled_pairs);
+        }
+        Err(e) => {
+            let line = format!("{e:#}: ignored, every device and backend is on");
+            tracing::warn!("{line}");
+            s.add_log_logged(LogLevel::Warn, line);
+        }
+    }
+}
+
+/// A WARN for each dangerous override set in this process's environment
+/// (`zkminer_config::env::DANGEROUS_OVERRIDES`): each turns off a check that protects the stake or
+/// the host, and should not outlive the reason it was set.
+fn warn_dangerous_overrides() {
+    for o in zkminer_config::env::active_dangerous_overrides() {
+        let whose = if o.in_worker {
+            " (passed to the prover workers)"
+        } else {
+            ""
+        };
+        tracing::warn!(
+            "{}{whose} is set: {} is OFF. Unset it once you no longer need it",
+            o.name,
+            o.disables
+        );
+    }
+}
 
 /// The options of `zkminer run --watch-only`.
 pub struct WatchOnly {
@@ -2681,19 +2764,24 @@ fn note_post_claim_divergence_for(
     let distinct = st.distinct_recent();
     tracing::error!(
         "POST-CLAIM FAILURE: program {} ({backend}) from submitter {caller} measured clean but failed \
-         after the claim ({why}) — not claiming {} for a while",
+         after the claim ({why}) — not claiming {} for {}h (each repeat doubles the hold, up to {}h)",
         short_id(program_id),
         if failers >= PROGRAM_MARK_SUBMITTERS {
             "this program or submitter"
         } else {
             "this submitter's jobs"
-        }
+        },
+        DIVERGENCE_WINDOW.as_secs() / 3600,
+        DIVERGENCE_MARK_MAX.as_secs() / 3600,
     );
     if distinct >= DIVERGENCE_HOLD_COUNT {
         tracing::error!(
-            "PAGE: {distinct} programs failed after a clean measurement within {}s — claiming only \
-             programs already proven in this session (hostile guests, or our own GPUs failing)",
-            DIVERGENCE_WINDOW.as_secs()
+            "PAGE: {distinct} programs failed after a clean measurement within {}h — claiming only \
+             programs already proven in this session (hostile guests, or our own GPUs failing). \
+             This lifts by itself once fewer than {DIVERGENCE_HOLD_COUNT} programs have failed in \
+             the last {}h; a restart also clears it",
+            DIVERGENCE_WINDOW.as_secs() / 3600,
+            DIVERGENCE_WINDOW.as_secs() / 3600,
         );
     }
 }
@@ -2896,20 +2984,29 @@ fn claim_exposure(
     }
 }
 
-/// PAGE lines waiting for the dashboard (see `PageToDashboard` in main.rs). Bounded: the oldest go.
-static PAGES: std::sync::Mutex<std::collections::VecDeque<String>> =
+/// PAGE lines waiting for the dashboard (see `PageToDashboard` in main.rs), with when they were
+/// logged (unix seconds, as `pages.log` stamps them, so the dashboard's acknowledgement and `zkminer
+/// status --ack` agree on which are acknowledged). Bounded: the oldest go.
+static PAGES: std::sync::Mutex<std::collections::VecDeque<(i64, String)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
-/// Queue a PAGE line for the dashboard's log.
+/// Queue a PAGE line for the dashboard's log and banner.
 pub(crate) fn note_page(msg: String) {
+    let at = chrono::Utc::now().timestamp();
     let mut q = PAGES.lock().unwrap_or_else(|p| p.into_inner());
     if q.len() >= 64 {
         q.pop_front();
     }
-    q.push_back(msg);
+    q.push_back((at, msg));
 }
 
-fn take_pages() -> Vec<String> {
+/// The dashboard's access to `pages.ack` in the logs directory (`zkminer status --ack`'s).
+pub(crate) const PAGE_ACK: zkminer_tui::state::PageAck = zkminer_tui::state::PageAck {
+    read: || crate::logging::read_ack(&crate::logging::logs_dir()),
+    write: |at| crate::logging::write_ack(&crate::logging::logs_dir(), at),
+};
+
+fn take_pages() -> Vec<(i64, String)> {
     PAGES
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -2974,14 +3071,27 @@ fn lock_end(
     if view.is_some_and(|(status, prover)| {
         status == zkminer_chain::jobs::JOB_STATUS_FULFILLED && prover == us
     }) {
-        Some(MinerJobStatus::Fulfilled { payout: 0 })
+        Some(MinerJobStatus::Fulfilled {
+            payout: fulfil_payout(job_id),
+        })
     } else if held && past {
         Some(MinerJobStatus::EndedPastDeadline)
     } else if held {
-        Some(MinerJobStatus::Released { penalty: 0 })
+        // A release of ours that this process sent noted its penalty before the send; one it did
+        // not (an earlier run's) is not known here.
+        Some(MinerJobStatus::Released {
+            penalty: slash_latch::noted_release_penalty(job_id).unwrap_or(0),
+        })
     } else {
         None
     }
+}
+
+/// What a fulfil of `job_id` was paid, from its receipt's authentic `JobFulfilled` log when this
+/// process read it (`zkminer_chain::jobs::take_fulfil_payout`); 0 when it did not (the history then
+/// shows no amount).
+fn fulfil_payout(job_id: B256) -> u128 {
+    zkminer_chain::jobs::take_fulfil_payout(job_id).unwrap_or(0)
 }
 
 /// The block our lock on `job_id` was read locked at (`JournalEntry::lock_block`, 0 when not
@@ -4028,23 +4138,6 @@ fn fmt_hemi(wei: u128) -> String {
     format!("{whole}.{cents:02}")
 }
 
-/// Render a wei amount as ETH with its unit, e.g. "0.0400 ETH" (gas balances are fractions of an
-/// ETH, so whole-ETH or raw-wei text tells the operator nothing): 4 decimals, 6 below 0.01 ETH so a
-/// small balance and a small need do not print the same. `up` rounds up (for an amount needed).
-fn fmt_eth(wei: u128, up: bool) -> String {
-    const ONE_ETH: u128 = 1_000_000_000_000_000_000;
-    let places: u32 = if wei < ONE_ETH / 100 { 6 } else { 4 };
-    let unit = ONE_ETH / 10u128.pow(places);
-    let units = wei / unit + u128::from(up && !wei.is_multiple_of(unit));
-    let scale = 10u128.pow(places);
-    format!(
-        "{}.{:0width$} ETH",
-        units / scale,
-        units % scale,
-        width = places as usize
-    )
-}
-
 /// Build the collateral-starvation warning.
 ///
 /// A FUNCTION, not two inline format! calls, because there are two output channels (the
@@ -4175,7 +4268,17 @@ pub async fn run(
     headless: bool,
     watch: Option<WatchOnly>,
 ) -> Result<()> {
-    let config = ZkMinerConfig::load(config_path)?;
+    let config = ZkMinerConfig::load_for(config_path, zkminer_config::ConfigUse::Chain)?;
+    warn_dangerous_overrides();
+    REFUSE_NONACTIVE_CONFIG.store(
+        config.prover.refuse_nonactive_programs,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    // Once, so an unreadable value is warned about at start rather than at every program.
+    zkminer_config::env::flag(
+        REFUSE_NONACTIVE_ENV,
+        config.prover.refuse_nonactive_programs,
+    );
     // SP1 on Metal's kill switch from the config (SP1 Metal port KS1), before any worker is found.
     zkminer_prover::discovery::set_sp1_metal_config(config.prover.sp1_metal);
     // On a Mac, why SP1 on Metal is on or off (KS1A/KS1B: the M5 Max and RAM default, the config or
@@ -4266,6 +4369,8 @@ pub async fn run(
                 stop_request_path().display()
             ),
         }
+        // Likewise a stake request: one left unread was never this miner's to act on.
+        super::stake_request::remove_stale_request();
         // Root: allowed (the dashboard's GPU tuning needs it), but said loudly on a bare host.
         #[cfg(target_os = "linux")]
         {
@@ -4520,6 +4625,11 @@ pub async fn run(
             .collect(),
         benchmark_timeout,
     );
+    // `[prover] devices`, `exclude_devices`, `backends`: the workers discovery starts. The
+    // dashboard's toggles (`~/.zkminer/devices.toml`) then turn some of these off at start.
+    pool.select_devices(zkminer_prover::discovery::DeviceSelection::from_config(
+        &config.prover,
+    ));
     // Each card's SP1 shard-size cap, recorded when a job that ran out of GPU memory there
     // proved at a smaller size.
     pool.use_sp1_shard_caps(zkminer_prover::sp1_shard_caps::default_path());
@@ -4596,7 +4706,7 @@ pub async fn run(
         {
             let mut st = state.write().await;
             for line in &attention {
-                st.add_log(zkminer_tui::state::LogLevel::Warn, line.clone());
+                st.add_log_logged(zkminer_tui::state::LogLevel::Warn, line.clone());
             }
         }
         // On the splash, a few seconds each: the first three, then a pointer to the rest. A worker
@@ -4703,7 +4813,7 @@ pub async fn run(
         if let Some(suite) = load_cached_benchmark() {
             let score = zkminer_prover::benchmark::format_mzkops(suite.zkops);
             tracing::info!("Loaded cached benchmarks ({score})");
-            s.add_log(
+            s.add_log_logged(
                 LogLevel::Info,
                 format!("Loaded cached benchmarks ({score})"),
             );
@@ -4711,14 +4821,22 @@ pub async fn run(
         }
 
         // Seed runtime settings from config. max_concurrent_proofs == 0 means
-        // "auto": run one job per detected proving GPU. A positive value pins it.
-        let detected_gpus = zkminer_prover::engine::worker_pool()
-            .map(|p| p.proving_gpu_count())
-            .unwrap_or(1);
-        let resolved = resolve_max_concurrent(config.prover.max_concurrent_proofs, detected_gpus);
-        if config.prover.max_concurrent_proofs == 0 {
-            tracing::info!("max_concurrent_proofs=auto → {resolved} (one job per detected GPU)");
+        // "auto": run one job per detected proving GPU. A positive value pins it, clamped to the
+        // GPUs only when every worker is on one and look-ahead is off (`decide_max_concurrent`).
+        let pool = zkminer_prover::engine::worker_pool();
+        let detected_gpus = pool.as_ref().map(|p| p.proving_gpu_count()).unwrap_or(1);
+        let concurrency = decide_max_concurrent(
+            config.prover.max_concurrent_proofs,
+            pool.as_ref().map_or(0, |p| p.pinned_gpu_count()),
+            pool.as_ref().is_some_and(|p| p.all_workers_gpu_pinned()),
+            config.prover.queue_horizon_secs > 0,
+        );
+        if let Some(warning) = &concurrency.warning {
+            tracing::warn!("{warning}");
+            s.add_log_logged(LogLevel::Warn, warning.clone());
         }
+        tracing::info!("{}", concurrency.info);
+        let resolved = concurrency.value;
         s.runtime_settings.max_concurrent_proofs = resolved;
         s.runtime_settings.queue_horizon_secs = config.prover.queue_horizon_secs;
 
@@ -4731,6 +4849,11 @@ pub async fn run(
         // As the brain and the witness runtime take it: under 60 is 60.
         s.runtime_settings.proving_timeout_secs = config.prover.proving_timeout_secs().max(60);
         s.runtime_settings.risc0_job_po2_config = config.prover.risc0_job_po2.clone();
+        // The Settings screen's device and backend toggles, kept from the last session.
+        apply_device_toggles(
+            &mut s,
+            &zkminer_config::devices::DeviceToggles::default_path(),
+        );
         // Default TRUE: every open-market job is journal-bound, and each is claimed only when the
         // journal its (program, input) measured satisfies its binding.
         s.runtime_settings.claim_predicate_jobs = config.chain.claim_predicate_jobs.unwrap_or(true);
@@ -4739,7 +4862,7 @@ pub async fn run(
         s.chain_id = config.chain.chain_id;
         if let Some(banner) = config.dev_mode_banner() {
             s.dev_private_network = true;
-            s.add_log(LogLevel::Warn, banner.to_string());
+            s.add_log_logged(LogLevel::Warn, banner.to_string());
         }
 
         // Hydrate head + ETH/HEMI balances + stake + prover-stats in
@@ -4759,7 +4882,7 @@ pub async fn run(
                     s.block_number = block;
                 }
                 if let Some(eth) = data.eth_balance {
-                    s.eth_balance = eth.to::<u128>();
+                    s.eth_balance = Some(eth.to::<u128>());
                 }
                 if let Some(hemi) = data.hemi_balance {
                     s.hemi_balance = hemi.to::<u128>();
@@ -4790,7 +4913,7 @@ pub async fn run(
                              ({locked} locked). The miner may be unable to claim jobs — stake more, or \
                              wait for locked collateral to release."
                         );
-                        s.add_log(
+                        s.add_log_logged(
                             LogLevel::Warn,
                             format!("Low available collateral: {avail}/{total} HEMI free ({locked} locked)"),
                         );
@@ -4810,13 +4933,33 @@ pub async fn run(
             }
         }
 
+        // The deployment's per-job floor, for the caps and for the wizard's stake figure (the brain
+        // reads it again later when this fails).
+        if collateral::floor().is_none() {
+            if let Ok(wei) = client.get_min_collateral_amount().await {
+                collateral::set_floor(wei);
+            }
+        }
+        s.stake_target = stake_target(resolved.min(detected_gpus.max(1)));
+        s.stake_ladder = stake_ladder();
+
+        // What one claim and its fulfil need for gas at today's fees, for the wizard's gas check
+        // until the brain publishes its own figure (with the locks it holds).
+        if !watch_only() {
+            s.gas_need = Some(client.claim_gas_need(0).await);
+        }
+
         // Initialize setup status for first-run detection
-        let (eth, hemi, stake) = (s.eth_balance, s.hemi_balance, s.stake_info.clone());
+        let (eth, need, hemi, stake) = (
+            s.eth_balance,
+            s.gas_need,
+            s.hemi_balance,
+            s.stake_info.clone(),
+        );
         s.setup_status.is_testnet =
             config.chain.chain_id == zkminer_chain::staking::TESTNET_CHAIN_ID;
-        s.setup_status.min_staking_age_secs = config.chain.min_staking_age_secs.unwrap_or(0);
         s.setup_status
-            .refresh_from_balances(eth, hemi, stake.as_ref());
+            .refresh_from_balances(eth, need, hemi, stake.as_ref());
 
         // Show setup wizard if not ready (first-run experience). Only when the
         // startup hydration actually SUCCEEDED — otherwise a transient RPC blip in the boot
@@ -5064,7 +5207,7 @@ pub async fn run(
                 }
                 MonitorEvent::Error(msg) => {
                     tracing::warn!("Monitor error: {}", msg);
-                    s.add_log(LogLevel::Error, format!("Monitor: {}", msg));
+                    s.add_log_logged(LogLevel::Error, format!("Monitor: {}", msg));
                 }
                 _ => {}
             }
@@ -5140,7 +5283,7 @@ pub async fn run(
                         s.block_number = block;
                     }
                     if let Some(eth) = data.eth_balance {
-                        s.eth_balance = eth.to::<u128>();
+                        s.eth_balance = Some(eth.to::<u128>());
                     }
                     if let Some(hemi) = data.hemi_balance {
                         s.hemi_balance = hemi.to::<u128>();
@@ -5160,9 +5303,16 @@ pub async fn run(
                     if let Some(stats) = data.stats {
                         s.prover_stats = Some(stats);
                     }
+                    // The session's gas, for its net figure (as far as receipts were seen).
+                    s.gas_spent = refresh_client.gas_spent();
                     // Refresh setup status (tracks staking maturity countdown, etc.)
-                    let (e, h, st) = (s.eth_balance, s.hemi_balance, s.stake_info.clone());
-                    s.setup_status.refresh_from_balances(e, h, st.as_ref());
+                    let (e, n, h, st) = (
+                        s.eth_balance,
+                        s.gas_need,
+                        s.hemi_balance,
+                        s.stake_info.clone(),
+                    );
+                    s.setup_status.refresh_from_balances(e, n, h, st.as_ref());
                 }
                 Err(e) => {
                     tracing::debug!("state refresh batch failed: {e:#}");
@@ -5471,12 +5621,21 @@ pub async fn run(
     // holds no instance lock, and may run beside the real miner).
     if !watch_only() {
         spawn_stop_watcher(sig_tx.clone(), state.clone());
+        // Stakes asked for by `zkminer stake` beside this miner, sent through this client.
+        super::stake_request::spawn_watcher(client.clone(), state.clone());
     }
     spawn_spill_publisher(state.clone());
 
     // The dashboard, when there is one. It stays open through the shutdown below and closes when
     // the miner is about to exit.
     let mut tui_task: Option<tokio::task::JoinHandle<Result<()>>> = None;
+    // Headless, one INFO line of what the miner is doing, built as the dashboard's badge is.
+    let _status_line = (headless && config.prover.status_line_secs > 0).then(|| {
+        spawn_status_line(
+            state.clone(),
+            Duration::from_secs(config.prover.status_line_secs),
+        )
+    });
     if headless {
         // Watch-only takes no stop requests (it may share a home with the real miner, which
         // `zkminer stop` would stop).
@@ -5520,6 +5679,8 @@ pub async fn run(
         {
             let mut st = state.write().await;
             st.stop_handled_by_miner = true;
+            // The PAGE banner's `[A]` acknowledges in `pages.ack`, as `zkminer status --ack` does.
+            st.page_ack = Some(PAGE_ACK);
             st.release_margin_secs = RESTART_BY_SECS;
             st.keep_horizon_secs = RESTART_BY_SECS + KEEP_LOCKS_EXIT_SLACK_SECS;
         }
@@ -5817,7 +5978,8 @@ pub async fn run(
                         format!(
                             "Drain complete — nothing in flight, but {retained} past-deadline \
                              breadcrumb(s) remain: that collateral is STILL LOCKED until a keeper \
-                             slash — details in ~/.zkminer/logs/zkminer.log"
+                             slash — details in {}",
+                            crate::logging::todays_log_path().display()
                         ),
                     )
                     .await;
@@ -5925,7 +6087,7 @@ pub async fn run(
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        // In TUI mode every line above goes to ~/.zkminer/logs/zkminer.log and NOTHING to the
+        // In TUI mode every line above goes to ~/.zkminer/logs/zkminer.log.<date> and NOTHING to the
         // terminal, so without this the operator could not tell a working drain from a wedged
         // process — and the usual response is a kill that strands collateral. On the dashboard's
         // shutdown panel while it is open, else on stdout.
@@ -6606,8 +6768,8 @@ pub async fn run(
                 format!(
                     "shutdown summary: {released} released, {stranded} STILL LOCKED (past \
                      deadline or failed release), {still_held} journal breadcrumb(s) \
-                     ({recoverable} recoverable on restart) — details in \
-                     ~/.zkminer/logs/zkminer.log"
+                     ({recoverable} recoverable on restart) — details in {}",
+                    crate::logging::todays_log_path().display()
                 ),
             )
             .await;
@@ -6641,6 +6803,40 @@ pub async fn run(
             }
         }
         break;
+    }
+
+    // A stake being sent (`[s]`, `zkminer stake`): exiting between its approve and its stake
+    // leaves an allowance and no answer, so wait for it (bounded by the stake flow's own receipt
+    // waits). No new one starts while the miner stops; one waiting for a fulfil gives up within a
+    // second. What is left then is said, and its request answered.
+    if state
+        .read()
+        .await
+        .stake_action
+        .as_ref()
+        .is_some_and(|a| !matches!(a.stage, zkminer_tui::state::StakeStage::Pending(_)))
+    {
+        shutdown_status(
+            &state,
+            headless,
+            "waiting for the stake being sent...".to_string(),
+        )
+        .await;
+    }
+    if let Some(left) = zkminer_tui::stake::wait_for_stake_send(
+        &state,
+        zkminer_tui::stake::STOP_WAIT,
+        std::time::Duration::from_millis(500),
+    )
+    .await
+    {
+        if let Some(note) = zkminer_tui::stake::outstanding_note(&left) {
+            tracing::warn!("{note}");
+            if !headless {
+                shutdown_say(&state, note).await;
+            }
+        }
+        super::stake_request::answer_unfinished(&left);
     }
 
     // An exit on purpose: the proofs still running did not end in a crash.
@@ -6818,6 +7014,93 @@ fn synthetic_conservative_benchmark(
 /// Resolve the effective concurrent-proof limit. A configured value of 0 means
 /// "auto" — one job per detected proving GPU (at least 1). Any positive value is
 /// an explicit override and is used as-is.
+/// The `max_concurrent_proofs` a run uses, and what to log about it ([`decide_max_concurrent`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Concurrency {
+    value: usize,
+    /// A WARN: the configured value is more than the GPU-pinned workers with look-ahead off.
+    warning: Option<String>,
+    /// The INFO line: what was used and why.
+    info: String,
+}
+
+/// `max_concurrent_proofs` from the config (`configured`, 0 = auto) against the prove workers: the
+/// physical GPUs they are pinned to (`pinned_gpus`, 0 when none), whether every one of them is
+/// (`all_pinned`), and whether look-ahead (`queue_horizon_secs`) is on.
+///
+/// Auto is one job per GPU (at least one). A value over the GPUs with look-ahead off is warned
+/// about, and clamped to them only when every worker is pinned to a GPU: then a job beyond them can
+/// only wait for a card while its lock's deadline runs. With CPU or unpinned workers besides, the
+/// extra jobs can run on those (a CPU proof, a witness overlap), so the value is kept. With
+/// look-ahead on, jobs past the cards are queued for them by design.
+fn decide_max_concurrent(
+    configured: usize,
+    pinned_gpus: usize,
+    all_pinned: bool,
+    lookahead: bool,
+) -> Concurrency {
+    if configured == 0 {
+        let value = resolve_max_concurrent(0, pinned_gpus);
+        return Concurrency {
+            value,
+            warning: None,
+            info: if pinned_gpus == 0 {
+                format!("max_concurrent_proofs: auto -> {value} (no worker is pinned to a GPU)")
+            } else {
+                format!("max_concurrent_proofs: auto -> {value} (one job per GPU)")
+            },
+        };
+    }
+    if pinned_gpus == 0 || configured <= pinned_gpus {
+        return Concurrency {
+            value: configured,
+            warning: None,
+            info: format!(
+                "max_concurrent_proofs: {configured} (as configured; {pinned_gpus} GPU(s) with \
+                 pinned workers)"
+            ),
+        };
+    }
+    if lookahead {
+        return Concurrency {
+            value: configured,
+            warning: None,
+            info: format!(
+                "max_concurrent_proofs: {configured} (as configured; look-ahead queues the jobs past \
+                 the {pinned_gpus} GPU(s) for them)"
+            ),
+        };
+    }
+    if all_pinned {
+        return Concurrency {
+            value: pinned_gpus,
+            warning: Some(format!(
+                "max_concurrent_proofs = {configured} is more than the {pinned_gpus} GPU(s) every \
+                 prove worker is pinned to, and look-ahead (queue_horizon_secs) is off: a job past \
+                 them would only wait for a card while its lock's deadline runs. Using \
+                 {pinned_gpus}; set queue_horizon_secs to queue work ahead instead."
+            )),
+            info: format!(
+                "max_concurrent_proofs: {pinned_gpus} (clamped from {configured}: one job per GPU, \
+                 every worker is pinned to one and look-ahead is off)"
+            ),
+        };
+    }
+    Concurrency {
+        value: configured,
+        warning: Some(format!(
+            "max_concurrent_proofs = {configured} is more than the {pinned_gpus} GPU(s) with pinned \
+             workers, and look-ahead (queue_horizon_secs) is off: the jobs past them prove on the \
+             CPU or unpinned workers, or wait for a card while their locks' deadlines run. Keeping \
+             {configured}; lower it if they only wait."
+        )),
+        info: format!(
+            "max_concurrent_proofs: {configured} (as configured; CPU or unpinned workers besides \
+             the {pinned_gpus} GPU(s))"
+        ),
+    }
+}
+
 fn resolve_max_concurrent(configured: usize, detected_gpus: usize) -> usize {
     if configured == 0 {
         detected_gpus.max(1)
@@ -7219,6 +7502,7 @@ impl DeclineTally {
             declined,
             claimed,
             not_evaluated: 0,
+            held_code: None,
         }
     }
 }
@@ -7277,6 +7561,7 @@ async fn publish_claim_outlook(
             outlook.not_evaluated = open.len().saturating_sub(looked_at);
         }
         s.claim_outlook = outlook.clone();
+        s.claim_passes = s.claim_passes.wrapping_add(1);
     }
     let key = outlook.summary_key();
     if claim_summary_due(last_logged.as_ref(), &key, std::time::Instant::now()) {
@@ -7314,14 +7599,103 @@ async fn set_cap_limit(state: &SharedState, v: Option<zkminer_tui::state::CapLim
     }
 }
 
+/// The ETH funds gate's verdict on a balance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FundsVerdict {
+    /// Claims may go on.
+    Open,
+    /// A send was refused for insufficient funds a while ago, and the balance covers the need
+    /// again: clear that and go on.
+    Recovered,
+    /// Hold new claims.
+    Short,
+}
+
+/// The gate's verdict for `eth` (wei; `None` until it has been read) against `need` (the claim need
+/// with every held fulfil), with a recent send refused for insufficient funds (`refused`). A balance
+/// not read yet holds nothing (the refresh reads it within seconds, and holding on it would hold
+/// every start), while one read as 0 is short: that key can send nothing. `watch_only` sends
+/// nothing and holds no lock, so the address it watches may hold no ETH at all.
+fn funds_verdict(eth: Option<u128>, need: u128, refused: bool, watch_only: bool) -> FundsVerdict {
+    if watch_only {
+        return FundsVerdict::Open;
+    }
+    let covers = eth.is_some_and(|e| e >= need);
+    match (refused, eth) {
+        (true, _) if covers => FundsVerdict::Recovered,
+        (true, _) => FundsVerdict::Short,
+        (false, Some(_)) if !covers => FundsVerdict::Short,
+        _ => FundsVerdict::Open,
+    }
+}
+
+/// The stake this rig's GPU slots (`slots`: the jobs it takes at once, at most one per GPU) need for
+/// each to hold a job at once, at the deployment's floor, under both collateral caps
+/// (`collateral::stake_for_slots_under`): what the setup wizard offers to stake. `None` until the
+/// floor has been read.
+fn stake_target(slots: usize) -> Option<zkminer_tui::state::StakeTarget> {
+    let floor = collateral::floor()?;
+    let (job, stake) = (collateral::policy(), collateral::stake_policy());
+    let slots = slots.max(1);
+    Some(zkminer_tui::state::StakeTarget {
+        slots,
+        total: collateral::stake_for_slots_under(slots, floor, job, stake),
+        one: collateral::stake_for_slots_under(1, floor, job, stake),
+    })
+}
+
+/// The total stake `n` jobs at once need at the deployment's floor under both caps, for n = 1 up to
+/// `STAKE_LADDER_STEPS` (`MinerState::stake_ladder`): what the Wallet tab's "one more job at once"
+/// and a `zkminer stake` request's cap are read from. Empty until the floor has been read.
+fn stake_ladder() -> Vec<u128> {
+    const STAKE_LADDER_STEPS: usize = 64;
+    let Some(floor) = collateral::floor() else {
+        return Vec::new();
+    };
+    let (job, stake) = (collateral::policy(), collateral::stake_policy());
+    (1..=STAKE_LADDER_STEPS)
+        .map(|n| collateral::stake_for_slots_under(n, floor, job, stake))
+        .collect()
+}
+
+/// Wei to add to `total_staked` for the stake-wide share to admit a job of `required` beside
+/// `held` (the dashboard's "→ zkminer stake X" when that share refuses claims): the stake at which
+/// the share holds them all, less the stake there is. `None` when it needs none.
+fn stake_to_lift_stake_share(held: u128, required: u128, total_staked: u128) -> Option<u128> {
+    let need = collateral::stake_for_locks(
+        held.saturating_add(required),
+        collateral::stake_fraction(),
+        collateral::floor().unwrap_or(0),
+    );
+    Some(need.saturating_sub(total_staked)).filter(|more| *more > 0)
+}
+
+/// Logs [`zkminer_tui::state::MinerState::status_line`] every `every` (`[prover] status_line_secs`),
+/// the headless counterpart of the dashboard's badge.
+fn spawn_status_line(state: SharedState, every: Duration) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        // The first tick is immediate; the first line after one period, once there is something.
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let line = state.read().await.status_line();
+            tracing::info!("{line}");
+        }
+    })
+}
+
 /// Publishes a pass that held every claim before looking at a job.
+/// `code` is the short form the status bar's badge shows (`HELD:<code>`).
 async fn publish_claim_hold(
     state: &SharedState,
+    code: &'static str,
     why: String,
     last_logged: &mut Option<(std::time::Instant, String)>,
 ) {
     let outlook = ClaimOutlook {
         held: Some(why),
+        held_code: Some(code),
         ..ClaimOutlook::default()
     };
     // A pass held back decides no cap: the share-cap line of an earlier pass no longer holds.
@@ -8500,6 +8874,7 @@ async fn miner_brain(
                 .unwrap_or_default(),
             None,
             witness_rt.as_ref(),
+            &state,
         )
         .await
     };
@@ -8543,6 +8918,8 @@ async fn miner_brain(
     let mut pause_seen: Option<(std::time::Instant, bool)> = None;
     // When the ETH funds gate last re-quoted fees for itself.
     let mut last_fee_quote: Option<std::time::Instant> = None;
+    // When the funds gate last paged that the locks held cannot all get their fulfils sent.
+    let mut last_funds_page: Option<std::time::Instant> = None;
     // Whether the clock-skew claim gate is closed (to log its opening and closing once), and when it
     // last re-read a header to confirm a large skew.
     let mut clock_skew_held = false;
@@ -8753,20 +9130,31 @@ async fn miner_brain(
         last_pass = std::time::Instant::now();
         // PAGE lines logged since the last tick (only collected in TUI mode, where the log file is
         // all the operator would otherwise see of them), each shown again at most every 10 minutes.
-        for msg in take_pages() {
-            let now = std::time::Instant::now();
-            if pages_shown
-                .get(&msg)
-                .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(600))
-            {
-                if pages_shown.len() >= 256 {
-                    pages_shown.clear();
+        // Each also stays on the banner until acknowledged (`[A]` or `zkminer status --ack`).
+        let pages = take_pages();
+        if !pages.is_empty() {
+            let mut s = state.write().await;
+            for (at, msg) in pages {
+                let msg = zkminer_chain::programs::sanitize_log(&msg);
+                s.note_active_page(at, msg.clone());
+                let now = std::time::Instant::now();
+                if pages_shown
+                    .get(&msg)
+                    .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(600))
+                {
+                    if pages_shown.len() >= 256 {
+                        pages_shown.clear();
+                    }
+                    pages_shown.insert(msg.clone(), now);
+                    s.add_log_logged(LogLevel::Error, msg);
                 }
-                pages_shown.insert(msg.clone(), now);
-                state
-                    .write()
-                    .await
-                    .add_log(LogLevel::Error, zkminer_chain::programs::sanitize_log(&msg));
+            }
+        }
+        // Acknowledged elsewhere (`zkminer status --ack`): off the banner here too.
+        if !state.read().await.active_pages.is_empty() {
+            if let Some(ack) = state.read().await.page_ack {
+                let acked = tokio::task::spawn_blocking(ack.read).await.unwrap_or(0);
+                state.write().await.drop_acked_pages(acked);
             }
         }
 
@@ -8982,7 +9370,7 @@ async fn miner_brain(
                     tracing::error!("{msg}");
                 } else {
                     tracing::warn!("{msg}");
-                    state.write().await.add_log(level, msg);
+                    state.write().await.add_log_logged(level, msg);
                 }
             }
         }
@@ -8999,7 +9387,7 @@ async fn miner_brain(
                         "sp1.groth16.v1 verified (adapter {adapter}) — SP1 jobs can be claimed"
                     );
                     tracing::warn!("{msg}");
-                    state.write().await.add_log(LogLevel::Warn, msg);
+                    state.write().await.add_log_logged(LogLevel::Warn, msg);
                 }
                 Err(e) if was_sp1 && !sp1_adapter_verified() => tracing::error!(
                     "PAGE: sp1.groth16.v1 no longer verifies ({e:#}) — not claiming SP1 jobs; held \
@@ -9033,7 +9421,7 @@ async fn miner_brain(
                     tracing::error!("{msg}");
                 } else {
                     tracing::warn!("{msg}");
-                    state.write().await.add_log(level, msg);
+                    state.write().await.add_log_logged(level, msg);
                 }
             }
         }
@@ -9153,6 +9541,7 @@ async fn miner_brain(
                         &owned,
                         recovery_scan.take(),
                         witness_rt.as_ref(),
+                        &state,
                     )
                     .await;
                     recovery_deferred = pass.deferred;
@@ -9347,14 +9736,17 @@ async fn miner_brain(
 
         if paused || held_locks_only() || open_jobs.is_empty() {
             if paused || held_locks_only() {
-                let why = if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
-                    "shutting down"
+                let (code, why) = if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                    ("STOPPING", "shutting down")
                 } else if held_locks_only() {
-                    "the lock journal could not be loaded: only the locks held are driven"
+                    (
+                        "JOURNAL",
+                        "the lock journal could not be loaded: only the locks held are driven",
+                    )
                 } else {
-                    "paused (p in the dashboard resumes)"
+                    ("PAUSED", "paused (p in the dashboard resumes)")
                 };
-                publish_claim_hold(&state, why.into(), &mut last_claim_summary).await;
+                publish_claim_hold(&state, code, why.into(), &mut last_claim_summary).await;
             } else {
                 // Nothing open: no share cap holds anything back.
                 set_cap_limit(&state, None).await;
@@ -9510,7 +9902,7 @@ async fn miner_brain(
         };
         let avail_gib = mem_avail.unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0);
         // Tell the OPERATOR, not just the log file. Every memory message in this module was
-        // `tracing`-only, and in TUI mode tracing goes to `~/.zkminer/logs/zkminer.log` with no
+        // `tracing`-only, and in TUI mode tracing goes to `~/.zkminer/logs/zkminer.log.<date>` with no
         // bridge to the activity log. A braked miner therefore showed "Active 0/2", jobs piling up
         // in Open, no badge and no line — indistinguishable from an idle market. The collateral gate
         // a few hundred lines below does both, and this is the same class of decision.
@@ -9565,6 +9957,7 @@ async fn miner_brain(
                 );
                 publish_claim_hold(
                     &state,
+                    "MEMORY",
                     format!("host memory under pressure ({avail_gib:.1} GiB free)"),
                     &mut last_claim_summary,
                 )
@@ -9588,6 +9981,7 @@ async fn miner_brain(
                 );
                 publish_claim_hold(
                     &state,
+                    "MEMORY",
                     format!("host memory critical ({avail_gib:.1} GiB free)"),
                     &mut last_claim_summary,
                 )
@@ -9620,6 +10014,7 @@ async fn miner_brain(
         if needing_card(&in_flight, &proved) >= claim_ceiling {
             publish_claim_hold(
                 &state,
+                zkminer_tui::state::HELD_FULL,
                 // The claim limit, not the cards: jobs beyond the cards wait for one.
                 format!(
                     "{} job(s) being claimed or proven, the most it takes at once ({}); more as \
@@ -9664,6 +10059,7 @@ async fn miner_brain(
             }
             publish_claim_hold(
                 &state,
+                "NONCE",
                 format!(
                     "a transaction is stuck at nonce {:?}; held jobs continue",
                     client.jammed_nonce()
@@ -9677,7 +10073,7 @@ async fn miner_brain(
         // A lock of this prover was slashed, or its stake fell unexplained (`slash_latch`): no new
         // collateral until the operator clears it. Held locks continue.
         if let Some(why) = slash_latch::hold_reason() {
-            publish_claim_hold(&state, why, &mut last_claim_summary).await;
+            publish_claim_hold(&state, "LATCH", why, &mut last_claim_summary).await;
             continue;
         }
 
@@ -9713,6 +10109,7 @@ async fn miner_brain(
             if pause_seen.is_some_and(|(_, p)| p) {
                 publish_claim_hold(
                     &state,
+                    "PROTOCOL",
                     "the protocol is paused on-chain".into(),
                     &mut last_claim_summary,
                 )
@@ -9781,6 +10178,7 @@ async fn miner_brain(
                     clock_skew_held = true;
                     publish_claim_hold(
                         &state,
+                        "CLOCK",
                         format!("clock skew — {why}"),
                         &mut last_claim_summary,
                     )
@@ -9790,7 +10188,7 @@ async fn miner_brain(
                 None if clock_skew_held => {
                     let msg = "clock skew cleared — claiming resumes".to_string();
                     tracing::info!("{msg}");
-                    state.write().await.add_log(LogLevel::Info, msg);
+                    state.write().await.add_log_logged(LogLevel::Info, msg);
                     clock_skew_held = false;
                 }
                 None => {}
@@ -9802,54 +10200,92 @@ async fn miner_brain(
         // covers `gas limit x maxFee` — about 33x the claim's. Without this a draining key keeps
         // claiming and proving jobs whose fulfils the node refuses, and each one ends in a release
         // penalty. Hold new claims while the balance cannot fund every held lock's fulfil plus this
-        // claim, or while a recent send was refused for insufficient funds.
+        // claim (`gas::claim_need`, the figure doctor and status show), or while a recent send was
+        // refused for insufficient funds. `in_flight` counts every lock this miner holds (recovered
+        // ones, and proved ones waiting for their fulfil) and claims on their way.
         {
+            // `None`: not read yet, which holds nothing (a balance read as 0 does).
             let eth = state.read().await.eth_balance;
+            let held = in_flight.len();
             let need_at = |max_fee: u128| {
-                let max_fee = max_fee.max(zkminer_chain::client::MIN_PRIORITY_FEE_WEI);
-                (client.fulfill_gas_limit as u128)
-                    .saturating_mul(max_fee)
-                    .saturating_mul(in_flight.len() as u128 + 1)
-                    .saturating_add(300_000u128.saturating_mul(max_fee))
+                zkminer_chain::gas::claim_need(client.fulfill_gas_limit, max_fee, held)
             };
             let mut need = need_at(client.last_max_fee());
             // About to close on a quote from the last SEND, which nothing refreshes while the gate is
             // shut: re-quote first (rate-limited), or one stale fee could lock an idle miner out.
-            if eth < need && last_fee_quote.is_none_or(|t| t.elapsed() >= PAUSE_POLL_EVERY) {
+            if eth.is_some_and(|e| e < need)
+                && last_fee_quote.is_none_or(|t| t.elapsed() >= PAUSE_POLL_EVERY)
+            {
                 last_fee_quote = Some(std::time::Instant::now());
                 client.base_fees().await;
                 need = need_at(client.last_max_fee());
             }
-            let short = if client.funds_short() {
-                if eth >= need {
+            // The wizard's gas check and `status` read the same figure.
+            if state.read().await.gas_need != Some(need) {
+                state.write().await.gas_need = Some(need);
+            }
+            let short = match funds_verdict(eth, need, client.funds_short(), watch_only()) {
+                FundsVerdict::Open => false,
+                FundsVerdict::Recovered => {
                     client.clear_funds_short();
                     tracing::info!(
-                        "FUNDS: balance {} wei covers a fulfil again — claiming resumes",
-                        eth
+                        "FUNDS: balance {} covers a fulfil again — claiming resumes",
+                        fmt_eth(eth.unwrap_or(0), false)
                     );
                     false
-                } else {
-                    true
                 }
-            } else {
-                eth > 0 && eth < need
+                FundsVerdict::Short => true,
             };
             if short {
-                if tick_count.is_multiple_of(WEDGE_CHECK_TICKS) {
+                let have = eth.unwrap_or(0);
+                let address = client.address;
+                // The locks already held: their fulfils alone outrun the balance, so one of them may
+                // not get its fulfil sent (a release at the penalty, or a slash). Paged, throttled.
+                let held_need = zkminer_chain::gas::held_need(
+                    client.fulfill_gas_limit,
+                    client.last_max_fee(),
+                    held,
+                );
+                if held > 0
+                    && have < held_need
+                    && last_funds_page.is_none_or(|t| {
+                        t.elapsed()
+                            >= Duration::from_secs(zkminer_chain::client::FUNDS_SHORT_HOLD_SECS)
+                    })
+                {
+                    last_funds_page = Some(std::time::Instant::now());
+                    let msg = format!(
+                        "PAGE: FUNDS-SHORT — {address} holds {}, under the {} the fulfils of the {held} \
+                         lock(s) it holds need at today's fees: a fulfil the node refuses for gas ends \
+                         in a release (penalty) or a slash. Send at least {} to {address} now.",
+                        fmt_eth(have, false),
+                        fmt_eth(held_need, true),
+                        fmt_eth(need.saturating_sub(have), true),
+                    );
+                    tracing::error!("{msg}");
+                    state.write().await.add_log_logged(LogLevel::Error, msg);
+                } else if tick_count.is_multiple_of(WEDGE_CHECK_TICKS) {
                     tracing::warn!(
-                        "FUNDS-SHORT: ETH balance {eth} wei < {need} wei needed to fund {} held \
-                         fulfil(s) plus one claim — not claiming new work; held jobs continue",
-                        in_flight.len()
+                        "FUNDS-SHORT: {address} holds {}, under the {} that {held} held fulfil(s) \
+                         plus one claim need at today's fees — not claiming new work; held jobs \
+                         continue. Send at least {} to {address} (keep about {} per job held at once).",
+                        fmt_eth(have, false),
+                        fmt_eth(need, true),
+                        fmt_eth(need.saturating_sub(have), true),
+                        zkminer_chain::gas::fmt_eth_cents_up(zkminer_chain::gas::reserve_per_lock(
+                            client.fulfill_gas_limit,
+                            client.fee_ceiling
+                        )),
                     );
                 }
                 publish_claim_hold(
                     &state,
+                    "GAS",
                     format!(
-                        "not enough ETH for gas: have {}, need {} for {} held fulfil(s) plus one \
-                         claim",
-                        fmt_eth(eth, false),
+                        "not enough ETH for gas: have {}, need {} for {held} held fulfil(s) plus one \
+                         claim; send ETH to {address}",
+                        fmt_eth(have, false),
                         fmt_eth(need, true),
-                        in_flight.len()
                     ),
                     &mut last_claim_summary,
                 )
@@ -9895,7 +10331,7 @@ async fn miner_brain(
                         in_flight.len(),
                     );
                     let mut s = state.write().await;
-                    s.add_log(
+                    s.add_log_logged(
                         LogLevel::Warn,
                         format!(
                             "RPC rate-limited — pausing new claims ({} open job(s) waiting)",
@@ -9905,6 +10341,7 @@ async fn miner_brain(
                 }
                 publish_claim_hold(
                     &state,
+                    "RATE-LIMIT",
                     "the RPC is rate-limiting this miner; backing off".into(),
                     &mut last_claim_summary,
                 )
@@ -9948,6 +10385,7 @@ async fn miner_brain(
                 }
                 publish_claim_hold(
                     &state,
+                    "STALE",
                     format!(
                         "chain data is stale (no successful refresh in {}s; is the RPC failing?)",
                         CLAIM_FRESHNESS_MAX.as_secs()
@@ -9959,14 +10397,11 @@ async fn miner_brain(
             }
         }
 
-        // The startup benchmark has the cards. Held-lock recovery is not behind this.
-        if state.read().await.startup_benchmark_pending {
-            publish_claim_hold(
-                &state,
-                "the startup benchmark is still running".into(),
-                &mut last_claim_summary,
-            )
-            .await;
+        // A benchmark has the cards (the startup one, or one run from the Benchmark screen), or
+        // waits for them. Held-lock recovery is not behind this.
+        let benchmark_hold = state.read().await.benchmark_hold();
+        if let Some(why) = benchmark_hold {
+            publish_claim_hold(&state, "BENCHMARK", why.into(), &mut last_claim_summary).await;
             continue;
         }
 
@@ -9997,6 +10432,7 @@ async fn miner_brain(
                 // No benchmarks yet — evaluator can't make a safe decision.
                 publish_claim_hold(
                     &state,
+                    "NO-BENCHMARK",
                     "no benchmark results yet (run `zkminer benchmark --calibrate` with the miner stopped)".into(),
                     &mut last_claim_summary,
                 )
@@ -10141,6 +10577,21 @@ async fn miner_brain(
                 Err(e) => tracing::debug!(
                     "MIN_COLLATERAL_AMOUNT unreadable ({e:#}): the collateral cap has no floor yet"
                 ),
+            }
+        }
+        // The wizard's stake figure follows the jobs this rig takes at once (Settings can change it).
+        {
+            let detected = zkminer_prover::engine::worker_pool()
+                .map(|p| p.proving_gpu_count())
+                .unwrap_or(1)
+                .max(1);
+            let target = stake_target(max_concurrent.min(detected));
+            if target.is_some() && state.read().await.stake_target != target {
+                state.write().await.stake_target = target;
+            }
+            let ladder = stake_ladder();
+            if !ladder.is_empty() && state.read().await.stake_ladder != ladder {
+                state.write().await.stake_ladder = ladder;
             }
         }
         let total_staked = stake_info.as_ref().map_or(0, |si| si.total_staked);
@@ -10678,7 +11129,7 @@ async fn miner_brain(
                                 state
                                     .write()
                                     .await
-                                    .add_log(LogLevel::Warn, detail.to_string());
+                                    .add_log_logged(LogLevel::Warn, detail.to_string());
                             } else {
                                 let detail = "Not claiming risc0 jobs: no enabled card here has a risc0 \
                                           job size. A card with under 6.5 GiB of VRAM (14 GiB on \
@@ -10691,7 +11142,7 @@ async fn miner_brain(
                                 state
                                     .write()
                                     .await
-                                    .add_log(LogLevel::Warn, detail.to_string());
+                                    .add_log_logged(LogLevel::Warn, detail.to_string());
                             }
                         }
                         declines.note(
@@ -10765,7 +11216,7 @@ async fn miner_brain(
                             if let Some(line) = sp1_metal_pause_note(backend, sp1_pause.as_deref())
                             {
                                 tracing::warn!("{line}");
-                                state.write().await.add_log(
+                                state.write().await.add_log_logged(
                                     if sp1_pause.is_some() {
                                         LogLevel::Warn
                                     } else {
@@ -10897,7 +11348,7 @@ async fn miner_brain(
                                     // is not reading — so the gate that actually fires on this box
                                     // produced nothing at all on the dashboard, while the job list
                                     // showed "Queued (waiting for GPU)" about idle cards.
-                                    state.write().await.add_log(LogLevel::Warn, detail);
+                                    state.write().await.add_log_logged(LogLevel::Warn, detail);
                                 }
                                 declines.note(
                                     jid,
@@ -11256,11 +11707,13 @@ async fn miner_brain(
                         // choice, so a program each would be one warning each, every tick.
                         if memory_skips_this_tick.insert("sp1:provable".to_string()) {
                             tracing::warn!(
-                                "Not claiming SP1 job {}: its measured execute peak (~{:.1} GiB) plus \
-                                 a warm sp1-gpu-server would exceed host RAM at prove time, so it is \
-                                 not provable here. The gate assumes the server is warm at prove time \
-                                 (it persists across proofs), so on this host this is effectively a \
-                                 permanent decline for a job this heavy — a bigger host is required.",
+                                "Not claiming SP1 jobs whose measured execute peak plus a warm \
+                                 sp1-gpu-server would exceed host RAM at prove time (this tick's \
+                                 first: job {}, program {}, ~{:.1} GiB), so they are not provable \
+                                 here. The gate assumes the server is warm at prove time (it \
+                                 persists across proofs), so on this host this is effectively a \
+                                 permanent decline for jobs this heavy — a bigger host is required.",
+                                short_id(job.info.job_id),
                                 short_id(job.info.program_id),
                                 peak as f64 / (1024.0 * 1024.0 * 1024.0),
                             );
@@ -11323,7 +11776,7 @@ async fn miner_brain(
                                 },
                             );
                             tracing::warn!("{detail}");
-                            state.write().await.add_log(LogLevel::Warn, detail);
+                            state.write().await.add_log_logged(LogLevel::Warn, detail);
                         }
                         continue;
                     }
@@ -11739,6 +12192,7 @@ async fn miner_brain(
                                 &exposure,
                                 collateral_caps,
                             ),
+                            stake_more: None,
                         });
                     }
                 } else {
@@ -12289,6 +12743,7 @@ async fn miner_brain(
                                 &exposure,
                                 collateral_caps,
                             ),
+                            stake_more: None,
                         });
                     }
                 }
@@ -12561,6 +13016,11 @@ async fn miner_brain(
                 c.jobs = cap_refused;
                 // "Room kept for witness" only when every one of them is held back for that alone.
                 c.kept_for_waiting = cap_refused > 0 && kept_refused == cap_refused;
+                // The stake-wide share refusing for the locks held (not for room kept): how much
+                // more stake admits the job beside them.
+                c.stake_more = (c.share == "stake" && !c.kept_for_waiting)
+                    .then(|| stake_to_lift_stake_share(c.held, c.required, total_staked))
+                    .flatten();
                 c
             }),
         )
@@ -12639,7 +13099,7 @@ async fn miner_brain(
                             )
                         );
                         let mut st = state.write().await;
-                        st.add_log(
+                        st.add_log_logged(
                             LogLevel::Warn,
                             format!(
                                 "Only {fundable}/{wanted} GPU slots fundable — run \
@@ -12687,7 +13147,7 @@ async fn miner_brain(
                         needed_hemi,
                     );
                     let mut s = state.write().await;
-                    s.add_log(
+                    s.add_log_logged(
                         LogLevel::Warn,
                         format!(
                             "Insufficient collateral: {avail_hemi} HEMI spendable now, cheapest of {collateral_blocked_count} blocked job(s) needs {needed_hemi} HEMI"
@@ -13519,7 +13979,7 @@ fn spawn_lifecycle_task(
             tracing::error!("Job {} lifecycle error: {emsg}", short_id(jid));
             {
                 let mut s = state.write().await;
-                s.add_log(
+                s.add_log_logged(
                     zkminer_tui::state::LogLevel::Error,
                     format!("Job {} failed: {emsg}", short_id(jid)),
                 );
@@ -14057,7 +14517,8 @@ async fn process_job_lifecycle(
         );
         if !held {
             tracing::warn!(
-                "not re-claiming {}: its program was proved unclaimable (vkey/image-id mismatch) and                  we do not hold it — leaving it for the abandon path",
+                "not re-claiming {}: its program was proved unclaimable (vkey/image-id mismatch) and \
+                 we do not hold it — leaving it for the abandon path",
                 short_id(job_id)
             );
             let mut s = state.write().await;
@@ -14194,7 +14655,7 @@ async fn process_job_lifecycle(
                         if !keep {
                             s.open_jobs.retain(|j| j.info.job_id != job_id);
                         }
-                        s.add_log(
+                        s.add_log_logged(
                             LogLevel::Info,
                             format!(
                                 "Claim of {} refused ({tag}): {}",
@@ -14876,7 +15337,7 @@ async fn process_job_lifecycle(
                             short_id(job_id)
                         );
                         tracing::warn!("{detail}");
-                        state.write().await.add_log(LogLevel::Warn, detail);
+                        state.write().await.add_log_logged(LogLevel::Warn, detail);
                     }
                     attempt = attempt.saturating_sub(1);
                     tokio::time::sleep(no_card_wait(deadline_proof_budget(lock_deadline))).await;
@@ -15774,7 +16235,7 @@ async fn process_job_lifecycle(
                 j.prover_backend = slot.clone();
             }
         }
-        s.add_log(
+        s.add_log_logged(
             LogLevel::Success,
             format!(
                 "Proof done for {} on {} ({:.1}s, {} cycles)",
@@ -16334,10 +16795,19 @@ async fn process_job_lifecycle(
     {
         let mut s = state.write().await;
         // Into the Jobs page's history, with the time (bounded there).
-        s.record_finished(job_id, MinerJobStatus::Fulfilled { payout: 0 });
+        let payout = fulfil_payout(job_id);
+        s.record_finished(job_id, MinerJobStatus::Fulfilled { payout });
         s.add_log(
             LogLevel::Success,
-            format!("Job {} fulfilled on-chain", short_id(job_id)),
+            if payout > 0 {
+                format!(
+                    "Job {} fulfilled on-chain: paid {} HEMI",
+                    short_id(job_id),
+                    zkminer_chain::staking::fmt_hemi_ceil(payout)
+                )
+            } else {
+                format!("Job {} fulfilled on-chain", short_id(job_id))
+            },
         );
     }
 
@@ -17943,20 +18413,17 @@ async fn fetch_elf(
     // ZKMINER_REFUSE_NONACTIVE_PROGRAMS=1 to refuse non-Active programs outright on a deployment
     // whose status mapping you have confirmed.
     if info.status != 0 {
-        if std::env::var("ZKMINER_REFUSE_NONACTIVE_PROGRAMS")
-            .ok()
-            .as_deref()
-            == Some("1")
-        {
+        if refuse_nonactive_programs() {
             return Err(anyhow::anyhow!(
-                "program {} has non-Active registry status {} — refusing (ZKMINER_REFUSE_NONACTIVE_PROGRAMS=1)",
+                "program {} has non-Active registry status {} — refusing ([prover] \
+                 refuse_nonactive_programs, or {REFUSE_NONACTIVE_ENV})",
                 program_id,
                 info.status
             ));
         }
         tracing::warn!(
             "program {} has non-Active registry status {} (Deprecated/Revoked) — proving anyway; \
-             set ZKMINER_REFUSE_NONACTIVE_PROGRAMS=1 to decline",
+             set [prover] refuse_nonactive_programs = true to decline",
             program_id,
             info.status
         );
@@ -19205,7 +19672,7 @@ async fn release_and_clean_with_nonce(
                         let mut s = state.write().await;
                         s.record_finished(job_id, MinerJobStatus::Slashed { by_us: true });
                         s.active_jobs.retain(|j| j.info.job_id != job_id);
-                        s.add_log(LogLevel::Warn, detail);
+                        s.add_log_logged(LogLevel::Warn, detail);
                         return;
                     }
                     Ok(false) => tracing::info!(
@@ -19352,7 +19819,9 @@ async fn release_and_clean_with_nonce(
         s.record_finished(
             job_id,
             if fulfilled {
-                MinerJobStatus::Fulfilled { payout: 0 }
+                MinerJobStatus::Fulfilled {
+                    payout: fulfil_payout(job_id),
+                }
             } else {
                 MinerJobStatus::Released {
                     penalty: penalty.unwrap_or(0),
@@ -19753,6 +20222,25 @@ struct RecoveryScan {
     known: std::collections::HashSet<B256>,
 }
 
+/// The full recovery scan logs its progress every this many chunks (of 9,000 blocks).
+const RECOVERY_PROGRESS_EVERY: u64 = 4;
+
+/// The INFO line for a full recovery scan at `p`: its start (with the block range), then every
+/// [`RECOVERY_PROGRESS_EVERY`] chunks before the last; `None` otherwise.
+fn recovery_progress_line(p: &zkminer_chain::stake_logs::ScanProgress) -> Option<String> {
+    if p.chunks_done == 0 {
+        return Some(format!(
+            "recovery scan: blocks {}..={} ({} blocks, {} chunk(s)) for jobs this miner locked",
+            p.from,
+            p.to,
+            p.to.saturating_sub(p.from) + 1,
+            p.chunks
+        ));
+    }
+    (p.chunks_done < p.chunks && p.chunks_done.is_multiple_of(RECOVERY_PROGRESS_EVERY))
+        .then(|| format!("recovery scan: {}/{} chunks read", p.chunks_done, p.chunks))
+}
+
 /// Blocks each incremental recovery scan re-reads behind its cursor (see `recover_claimed_jobs`).
 const RECOVERY_SCAN_OVERLAP: u64 = 64;
 
@@ -19809,6 +20297,7 @@ async fn recover_claimed_jobs(
     skip: &std::collections::HashSet<B256>,
     scan: Option<RecoveryScan>,
     witness_rt: Option<&Arc<witness::WitnessRuntime>>,
+    state: &zkminer_tui::state::SharedState,
 ) -> RecoveryPass {
     gc_unparsed_journal_entries(client, journal).await;
     // Reconcile everything the journal is tracking, PLUS any job this miner has
@@ -19834,10 +20323,39 @@ async fn recover_claimed_jobs(
     let mut next_scan = scan;
     let scanned = match client.head_block_cached().await {
         Ok(head) => match &next_scan {
-            None => client
-                .find_locked_jobs_in(head.saturating_sub(lookback_blocks), head)
-                .await
-                .map(|(ids, to)| (ids, to, true)),
+            None => {
+                // The full scan: up to ~12 chunks of 9,000 blocks at the default lookback, which
+                // on a slow or rate-limited RPC takes a while. Said as it goes, in the log and on
+                // the dashboard's status bar, so a start does not look hung.
+                let progress = |p: zkminer_chain::stake_logs::ScanProgress| {
+                    if let Some(line) = recovery_progress_line(&p) {
+                        tracing::info!("{line}");
+                    }
+                    if let Ok(mut s) = state.try_write() {
+                        s.recovery_scan = (p.chunks_done < p.chunks).then(|| {
+                            format!(
+                                "Recovering locks: blocks {}..{} ({}/{})",
+                                p.from, p.to, p.chunks_done, p.chunks
+                            )
+                        });
+                    }
+                };
+                let found = client
+                    .find_locked_jobs_in_with_progress(
+                        head.saturating_sub(lookback_blocks),
+                        head,
+                        &progress,
+                    )
+                    .await;
+                state.write().await.recovery_scan = None;
+                if let Ok((ids, _)) = &found {
+                    tracing::info!(
+                        "recovery scan done: {} job(s) this miner locked in the window",
+                        ids.len()
+                    );
+                }
+                found.map(|(ids, to)| (ids, to, true))
+            }
             // Overlapping the last RECOVERY_SCAN_OVERLAP blocks: the cursor moves to the head we
             // asked for, and a lagging replica can answer for less without an error.
             Some(sc) if head > sc.cursor => client
@@ -20537,6 +21055,38 @@ fn spawn_recovery_actions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The full recovery scan says its range at the start and its progress every few chunks.
+    #[test]
+    fn recovery_scan_progress_lines() {
+        let at = |done, chunks| zkminer_chain::stake_logs::ScanProgress {
+            from: 7_226_094,
+            to: 7_334_243,
+            chunks_done: done,
+            chunks,
+        };
+        let start = recovery_progress_line(&at(0, 13)).unwrap();
+        assert!(
+            start.contains("7226094..=7334243") && start.contains("13 chunk"),
+            "{start}"
+        );
+        assert_eq!(recovery_progress_line(&at(1, 13)), None);
+        assert!(recovery_progress_line(&at(4, 13)).unwrap().contains("4/13"));
+        assert!(recovery_progress_line(&at(8, 13)).is_some());
+        assert_eq!(recovery_progress_line(&at(13, 13)), None);
+    }
+
+    /// `[prover] refuse_nonactive_programs` decides unless the variable is a readable yes/no,
+    /// which overrides it either way; an unreadable value keeps the config's.
+    #[test]
+    fn refuse_nonactive_programs_from_config_and_env() {
+        assert!(!refuse_nonactive_from(None, false));
+        assert!(refuse_nonactive_from(None, true));
+        assert!(refuse_nonactive_from(Some("1"), false));
+        assert!(!refuse_nonactive_from(Some("0"), true));
+        assert!(refuse_nonactive_from(Some("junk"), true));
+        assert!(!refuse_nonactive_from(Some("junk"), false));
+    }
 
     /// ZS13 (F1, owner decision 3): refusals for host memory warn once they have run 5 minutes with
     /// no measurement succeeding, then at most every 10 minutes; a success starts over.
@@ -21816,6 +22366,62 @@ async fn release_and_clean_with_nonce(",
         // A lock_deadline of 0 means we don't know the deadline yet; never block.
         assert!(ensure_deadline_room(0, 60).is_ok());
         assert!(ensure_deadline_room(0, 10_000).is_ok());
+    }
+
+    /// H22: a balance not read yet holds nothing, a balance read as 0 holds claims (it used to
+    /// pass as "not read"), a refused send holds until the balance covers the need, and watch-only is
+    /// never held.
+    #[test]
+    fn the_funds_gate_tells_an_unread_balance_from_zero() {
+        use FundsVerdict::*;
+        assert_eq!(funds_verdict(None, 100, false, false), Open);
+        assert_eq!(funds_verdict(Some(0), 100, false, false), Short);
+        assert_eq!(funds_verdict(Some(99), 100, false, false), Short);
+        assert_eq!(funds_verdict(Some(100), 100, false, false), Open);
+        // A send refused for funds: held until the balance is read and covers it.
+        assert_eq!(funds_verdict(None, 100, true, false), Short);
+        assert_eq!(funds_verdict(Some(99), 100, true, false), Short);
+        assert_eq!(funds_verdict(Some(100), 100, true, false), Recovered);
+        // Watch-only: never.
+        assert_eq!(funds_verdict(Some(0), 100, false, true), Open);
+        assert_eq!(funds_verdict(Some(0), 100, true, true), Open);
+    }
+
+    /// max_concurrent_proofs over the GPUs: kept with look-ahead on, warned about with it off, and
+    /// clamped only when every worker is pinned to a GPU (with CPU or unpinned workers the extra
+    /// jobs have somewhere to run). The info line says what was used and why.
+    #[test]
+    fn max_concurrent_is_clamped_only_when_every_worker_is_on_a_gpu() {
+        // Auto: one per GPU, at least one.
+        let auto = decide_max_concurrent(0, 2, true, false);
+        assert_eq!((auto.value, auto.warning.is_some()), (2, false));
+        assert!(auto.info.contains("auto -> 2"), "{}", auto.info);
+        assert_eq!(decide_max_concurrent(0, 0, false, false).value, 1);
+        // At or under the GPUs: as configured, quietly.
+        let under = decide_max_concurrent(2, 2, true, false);
+        assert_eq!((under.value, under.warning), (2, None));
+        // Over, look-ahead on: kept, no warning.
+        let ahead = decide_max_concurrent(4, 2, true, true);
+        assert_eq!((ahead.value, ahead.warning), (4, None));
+        assert!(ahead.info.contains("look-ahead"), "{}", ahead.info);
+        // Over, look-ahead off, every worker on a GPU: clamped, warned.
+        let clamped = decide_max_concurrent(4, 2, true, false);
+        assert_eq!(clamped.value, 2);
+        assert!(clamped
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("Using 2")));
+        assert!(clamped.info.contains("clamped from 4"), "{}", clamped.info);
+        // Over, look-ahead off, CPU or unpinned workers besides: kept, warned.
+        let mixed = decide_max_concurrent(4, 2, false, false);
+        assert_eq!(mixed.value, 4);
+        assert!(mixed
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("Keeping 4")));
+        // No GPU-pinned worker at all (a CPU rig): as configured, no GPU to compare with.
+        let cpu = decide_max_concurrent(3, 0, false, false);
+        assert_eq!((cpu.value, cpu.warning), (3, None));
     }
 
     #[test]
@@ -24985,7 +25591,7 @@ mod r2_sizing_tests {
         let paged = |n: usize| {
             let q = PAGES.lock().unwrap_or_else(|p| p.into_inner());
             q.iter()
-                .filter(|p| p.contains("ESTIMATE-OVERRUN") && p.contains(slot))
+                .filter(|(_, p)| p.contains("ESTIMATE-OVERRUN") && p.contains(slot))
                 .count()
                 == n
         };

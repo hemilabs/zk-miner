@@ -491,7 +491,13 @@ fn init_logging() {
         )
         .log_internal_errors(false)
         .init();
+    for w in zkminer_prover_protocol::env_flag::override_warnings(PROGRAM_ID_CHECK_ENV) {
+        tracing::warn!("{w}");
+    }
 }
+
+/// The variable that turns the vkey-hash↔programId check off (a yes/no flag).
+const PROGRAM_ID_CHECK_ENV: &str = "ZKMINER_SP1_SKIP_PROGRAM_ID_CHECK";
 
 fn main() {
     // First, while the process has one thread: no capability on any thread it will ever have, nor
@@ -1916,7 +1922,8 @@ fn server_needs_no_download() -> std::result::Result<(), String> {
     if !server.exists() {
         return Err(format!(
             "there is no sp1-gpu-server at {}, and this worker has no network to download one \
-             with: install the one this release ships",
+             with: install the sp1-gpu-server shipped beside this worker (built from the same \
+             hemilabs/sp1 commit)",
             server.display()
         ));
     }
@@ -1929,7 +1936,8 @@ fn server_needs_no_download() -> std::result::Result<(), String> {
     match outcome {
         Outcome::Ran { .. } if stdout.trim() != want => Err(format!(
             "{} reports version {:?}, not {want:?}; the SDK would download another, and this \
-             worker has no network to: install the one this release ships",
+             worker has no network to: install the sp1-gpu-server shipped beside this worker \
+             (built from the same hemilabs/sp1 commit)",
             server.display(),
             stdout.trim()
         )),
@@ -2684,7 +2692,8 @@ fn sp1_usability() -> Result<(), String> {
         // its job was claimed.
         return Err(format!(
             "there is no sp1-gpu-server at {}, and a worker has no network to download one with \
-             once it proves: install the one this release ships",
+             once it proves: install the sp1-gpu-server shipped beside this worker (built from \
+             the same hemilabs/sp1 commit)",
             server.display()
         ));
     }
@@ -2916,7 +2925,8 @@ fn metal_capability_of(server: &std::path::Path, outcome: Outcome, stdout: &str)
     let lacks = |detail: String| {
         Capability::Absent(format!(
             "{} is not the Metal build of sp1-gpu-server, which is the only one that runs on a \
-             Mac: {detail}. Install the sp1-gpu-server-metal this release ships",
+             Mac: {detail}. Install the sp1-gpu-server-metal shipped beside this worker (built \
+             from the same hemilabs/sp1 commit)",
             server.display()
         ))
     };
@@ -5064,12 +5074,7 @@ fn run_proof(
     // guaranteed revert. Reject BEFORE proving, in the order the chain reads it
     // (`vkey_matches_program_id`). Default-on; ZKMINER_SP1_SKIP_PROGRAM_ID_CHECK=1 disables.
     if let Some(pid) = program_id {
-        let skip = matches!(
-            std::env::var("ZKMINER_SP1_SKIP_PROGRAM_ID_CHECK")
-                .ok()
-                .as_deref(),
-            Some("1") | Some("true") | Some("TRUE")
-        );
+        let skip = zkminer_prover_protocol::env_flag::flag(PROGRAM_ID_CHECK_ENV, false).0;
         if !skip {
             // Use bytes32() (a 0x-prefixed 64-hex string, zero-padded) and decode it, NOT
             // bytes32_raw(): the latter does `result[1..].copy_from_slice(&digest.to_bytes_be())`,
