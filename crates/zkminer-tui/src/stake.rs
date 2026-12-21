@@ -7,7 +7,7 @@
 //! send still waits while a fulfil or a release of this miner is being sent: those race a deadline,
 //! and a stake sent then would sit at the nonce just below a re-published fulfil, or take the ETH a
 //! fee bump needs. One stake at a time, none while the miner stops; a stake sent whose receipt was
-//! not seen stays pending (no other starts) until it is seen to land or fail, or a bound passes.
+//! not seen stays pending (no other starts) until it is seen to land or fail, or the miner restarts.
 
 use std::future::Future;
 use std::sync::Mutex;
@@ -134,8 +134,8 @@ impl MinerState {
         Some(match &a.stage {
             StakeStage::Pending(tx) => format!(
                 "a stake of {} HEMI ({}) was sent in tx {tx:#x} and has not been seen to land or \
-                 fail yet: it may still land, so no other stake is sent until it is known (check \
-                 `zkminer status`); nothing was sent",
+                 fail yet: it may still land, so no other stake is sent until it is known; nothing \
+                 was sent (restart the miner to override after checking `zkminer status`)",
                 fmt_hemi_ceil(a.amount),
                 a.origin
             ),
@@ -380,20 +380,23 @@ where
     out
 }
 
-/// How a stake whose receipt was not seen is looked at again.
+/// How a stake whose receipt was not seen is looked at again. Staking stays shut until it is seen
+/// to land or fail (or the miner restarts): opening it on a timeout could stake the same HEMI twice.
 #[derive(Debug, Clone, Copy)]
 pub struct PendingPolicy {
-    /// How often.
+    /// How often, at first.
     pub poll: Duration,
-    /// How long before staking opens again with it still unknown (said in the log).
-    pub max_wait: Duration,
+    /// After this long still unknown, it is said in the log and looked at every `slow_poll`.
+    pub slow_after: Duration,
+    pub slow_poll: Duration,
 }
 
 /// The miner's: a stake left in the mempool is usually mined or replaced within minutes (the
 /// miner's own later transactions resolve its nonce).
 pub const PENDING: PendingPolicy = PendingPolicy {
     poll: Duration::from_secs(15),
-    max_wait: Duration::from_secs(30 * 60),
+    slow_after: Duration::from_secs(30 * 60),
+    slow_poll: Duration::from_secs(60),
 };
 
 /// What a look at a pending stake found.
@@ -407,9 +410,10 @@ pub enum PendingCheck {
     Unknown,
 }
 
-/// Look at the pending stake `tx` with `probe` every `policy.poll` until it is seen to land or
-/// fail, or `policy.max_wait` passes; then clear it (staking opens again) and say how it ended in
-/// the activity log. What it found.
+/// Look at the pending stake `tx` with `probe` every `policy.poll` (every `policy.slow_poll` after
+/// `policy.slow_after`, said once in the log) until it is seen to land or fail; then clear it
+/// (staking opens again) and say how it ended in the activity log. What it found: `Landed` or
+/// `Failed`, never `Unknown` (it keeps looking for the life of the miner).
 pub async fn resolve_pending<F, Fut>(
     state: &SharedState,
     amount: u128,
@@ -422,10 +426,27 @@ where
     Fut: Future<Output = PendingCheck>,
 {
     let started = Instant::now();
+    let mut slow = false;
     let found = loop {
-        tokio::time::sleep(policy.poll).await;
+        tokio::time::sleep(if slow { policy.slow_poll } else { policy.poll }).await;
         match probe().await {
-            PendingCheck::Unknown if started.elapsed() < policy.max_wait => {}
+            PendingCheck::Unknown => {
+                if !slow && started.elapsed() >= policy.slow_after {
+                    slow = true;
+                    state.write().await.add_log(
+                        LogLevel::Warn,
+                        format!(
+                            "Stake of {} HEMI (tx {tx:#x}): still not seen to land or fail after \
+                             {} min; looking again every {}s. No other stake is sent until it is \
+                             known: restart the miner to override after checking `zkminer \
+                             status` (the staked total), or the same HEMI may be staked twice.",
+                            fmt_hemi_ceil(amount),
+                            policy.slow_after.as_secs().div_ceil(60),
+                            policy.slow_poll.as_secs()
+                        ),
+                    );
+                }
+            }
             other => break other,
         }
     };
@@ -451,15 +472,7 @@ where
                 "Stake of {hemi} HEMI (tx {tx:#x}) did not land: {why}. Staking is open again."
             ),
         ),
-        PendingCheck::Unknown => s.add_log(
-            LogLevel::Warn,
-            format!(
-                "Stake of {hemi} HEMI (tx {tx:#x}): still not seen to land or fail after {} min. \
-                 Staking is open again: check `zkminer status` (the staked total) before staking \
-                 more, or the same HEMI may be staked twice.",
-                policy.max_wait.as_secs().div_ceil(60)
-            ),
-        ),
+        PendingCheck::Unknown => {}
     }
     found
 }
@@ -952,7 +965,8 @@ mod tests {
 
     const QUICK: PendingPolicy = PendingPolicy {
         poll: Duration::from_millis(5),
-        max_wait: Duration::from_secs(20),
+        slow_after: Duration::from_secs(20),
+        slow_poll: Duration::from_millis(5),
     };
 
     /// A stake sent whose receipt was not seen stays pending: a second stake is refused with why
@@ -997,10 +1011,11 @@ mod tests {
         assert!(s.activity_log.iter().any(|l| l.message.contains("landed")));
     }
 
-    /// A pending stake seen to fail, or still unknown after the bound, is cleared too, and the log
-    /// says which (the unknown one: check before staking more).
+    /// A pending stake seen to fail is cleared with why; one still unknown past the first stretch
+    /// keeps staking shut (said once, with how to override) and is looked at more slowly until it
+    /// resolves.
     #[tokio::test]
-    async fn a_pending_stake_that_fails_or_stays_unknown_is_cleared_with_why() {
+    async fn a_pending_stake_that_fails_is_cleared_and_an_unknown_one_keeps_the_gate_shut() {
         let state = crate::state::new_shared_state();
         *state.write().await = state_with(100 * H);
         let _ = run_stake(&state, H, "x", FAST, ready, || async { Err(unobserved(6)) }).await;
@@ -1011,21 +1026,56 @@ mod tests {
         assert!(matches!(found, PendingCheck::Failed(_)));
         assert_eq!(state.read().await.stake_action, None);
         let _ = run_stake(&state, H, "x", FAST, ready, || async { Err(unobserved(7)) }).await;
-        let bounded = PendingPolicy {
+        let soon = PendingPolicy {
             poll: Duration::from_millis(5),
-            max_wait: Duration::from_millis(30),
+            slow_after: Duration::from_millis(30),
+            slow_poll: Duration::from_millis(20),
         };
-        let found = resolve_pending(&state, H, B256::repeat_byte(7), bounded, || async {
-            PendingCheck::Unknown
+        let resolved = Arc::new(AtomicBool::new(false));
+        let (st, flag) = (state.clone(), resolved.clone());
+        let task = tokio::spawn(async move {
+            resolve_pending(&st, H, B256::repeat_byte(7), soon, || {
+                let flag = flag.clone();
+                async move {
+                    if flag.load(Ordering::SeqCst) {
+                        PendingCheck::Landed
+                    } else {
+                        PendingCheck::Unknown
+                    }
+                }
+            })
+            .await
+        });
+        // Well past the first stretch: still pending, said once, and a new stake is refused.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        {
+            let s = state.read().await;
+            assert_eq!(
+                s.stake_action.as_ref().map(|a| a.stage.clone()),
+                Some(StakeStage::Pending(B256::repeat_byte(7)))
+            );
+            let said = s
+                .activity_log
+                .iter()
+                .filter(|l| l.message.contains("restart the miner to override"))
+                .count();
+            assert_eq!(said, 1);
+        }
+        let refused = run_stake(&state, H, "x", FAST, ready, || async {
+            panic!("must not send while the first may still land");
         })
-        .await;
-        assert_eq!(found, PendingCheck::Unknown);
-        let s = state.read().await;
-        assert_eq!(s.stake_action, None);
-        assert!(s
-            .activity_log
-            .iter()
-            .any(|l| l.message.contains("may be staked twice")));
+        .await
+        .unwrap_err();
+        assert!(
+            refused
+                .text()
+                .contains("restart the miner to override after checking `zkminer status`"),
+            "{}",
+            refused.text()
+        );
+        resolved.store(true, Ordering::SeqCst);
+        assert_eq!(task.await.unwrap(), PendingCheck::Landed);
+        assert_eq!(state.read().await.stake_action, None);
     }
 
     /// A fulfil that begins while the deployment is checked holds the send: the hold is looked at
