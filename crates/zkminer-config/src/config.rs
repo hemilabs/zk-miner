@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 pub struct ZkMinerConfig {
     #[serde(default)]
     pub chain: ChainConfig,
-    #[serde(default)]
+    /// Empty on a chain with a built-in deployment: filled from it at load, and then not written.
+    #[serde(default, skip_serializing_if = "ContractAddresses::is_from_builtin")]
     pub contracts: ContractAddresses,
     #[serde(default)]
     pub wallet: WalletConfig,
@@ -414,6 +415,37 @@ impl Default for ChainConfig {
     }
 }
 
+/// The contracts of a deployment built into this release: what an empty `[contracts]` is filled
+/// from at load ([`ZkMinerConfig::fill_builtin_contracts`]). `zkminer_chain::deployment`'s
+/// `KnownDeployment` for the chain takes its addresses from here, so the two cannot drift, and
+/// `verify_deployment` checks a config against them (and their wiring and code) as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinContracts {
+    pub chain_id: u64,
+    pub router: alloy_primitives::Address,
+    pub staking: alloy_primitives::Address,
+    pub registry: alloy_primitives::Address,
+    pub token: alloy_primitives::Address,
+    pub program_registry: alloy_primitives::Address,
+}
+
+/// Hemi testnet's live deployment (743111, 2026-11-16).
+pub const HEMI_TESTNET_743111_CONTRACTS: BuiltinContracts = BuiltinContracts {
+    chain_id: 743111,
+    router: alloy_primitives::address!("D931725db336B57dBB9A3123F2238A4FE3c6Ed58"),
+    staking: alloy_primitives::address!("F3498fCF729Eb7d4E0323880e4E6aD1EB6da2e2D"),
+    registry: alloy_primitives::address!("A80D9172931521f9bce0491C6374A5f28e79f10F"),
+    token: alloy_primitives::address!("46955EdCF61b23a8c0b0d71428A9F1C07Bbf36cc"),
+    program_registry: alloy_primitives::address!("eBB9Fb9B82f80518f74725eFc2f3FD24ded7695D"),
+};
+
+/// The built-in deployment on `chain_id`, if any (Hemi mainnet, 43111, has none yet).
+pub fn builtin_contracts(chain_id: u64) -> Option<&'static BuiltinContracts> {
+    [&HEMI_TESTNET_743111_CONTRACTS]
+        .into_iter()
+        .find(|d| d.chain_id == chain_id)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ContractAddresses {
     /// HemiProve router proxy (diamond) — all Core/Fulfill/Aux calls target this.
@@ -435,6 +467,29 @@ pub struct ContractAddresses {
     /// Keys of `[contracts]` no field reads: see [`ZkMinerConfig::key_issues`].
     #[serde(flatten, skip_serializing)]
     pub unknown: BTreeMap<String, toml::Value>,
+    /// Filled from the built-in deployment at load (the file had no addresses): never written
+    /// back, so the file keeps following the release's deployment.
+    #[serde(skip)]
+    pub from_builtin: bool,
+}
+
+impl ContractAddresses {
+    /// Whether no address is set (the file has no `[contracts]`, or only empty values).
+    pub fn is_unset(&self) -> bool {
+        [
+            &self.hemi_prove,
+            &self.hemi_prove_staking,
+            &self.hemi_prove_registry,
+            &self.hemi_token,
+            &self.program_registry,
+        ]
+        .iter()
+        .all(|a| a.trim().is_empty())
+    }
+
+    fn is_from_builtin(&self) -> bool {
+        self.from_builtin
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1035,6 +1090,7 @@ impl ZkMinerConfig {
         let mut config: Self = toml::from_str(&content)
             .with_context(|| format!("Failed to parse config from {}", path.display()))?;
         config.source = Some(path);
+        config.fill_builtin_contracts();
         if usage != ConfigUse::Quiet {
             config.check_keys(matches!(
                 usage,
@@ -1042,6 +1098,31 @@ impl ZkMinerConfig {
             ))?;
         }
         Ok(config)
+    }
+
+    /// Fill an empty `[contracts]` from the chain's built-in deployment ([`builtin_contracts`]), so
+    /// a config needs no addresses on a chain this release knows and follows the release when the
+    /// deployment changes. A `[contracts]` with any address set is left as written:
+    /// `verify_deployment` then checks it against the deployment as always. Whether it was filled:
+    /// [`ContractAddresses::from_builtin`].
+    pub fn fill_builtin_contracts(&mut self) -> bool {
+        let Some(d) = builtin_contracts(self.chain.chain_id) else {
+            return false;
+        };
+        if !self.contracts.is_unset() {
+            return false;
+        }
+        let unknown = std::mem::take(&mut self.contracts.unknown);
+        self.contracts = ContractAddresses {
+            hemi_prove: d.router.to_string(),
+            hemi_prove_staking: d.staking.to_string(),
+            hemi_prove_registry: d.registry.to_string(),
+            hemi_token: d.token.to_string(),
+            program_registry: d.program_registry.to_string(),
+            unknown,
+            from_builtin: true,
+        };
+        true
     }
 
     /// Where this config came from, for messages: its file, else the default path.
@@ -2323,5 +2404,48 @@ mod validation_tests {
         assert_eq!(p.proving_timeout_secs(), 3600);
         p.proving_timeout_secs = 900;
         assert_eq!(p.proving_timeout_secs(), 900);
+    }
+
+    /// An empty `[contracts]` on a chain with a built-in deployment is filled from it at load and
+    /// not written back; one with any address set is left as written (the deployment check then
+    /// refuses what differs); a chain without one is never filled.
+    #[test]
+    fn an_empty_contracts_table_is_filled_from_the_builtin_deployment() {
+        let d = &HEMI_TESTNET_743111_CONTRACTS;
+        let dir = TempDir::new("fill");
+        for text in [
+            "[chain]\nchain_id = 743111\n",
+            "[chain]\nchain_id = 743111\n[contracts]\nhemi_prove = \"\"\n",
+        ] {
+            let c = ZkMinerConfig::load_for(Some(&dir.write(text)), ConfigUse::Chain).unwrap();
+            assert!(c.contracts.from_builtin, "{text}");
+            assert_eq!(c.contracts.hemi_prove, d.router.to_string());
+            assert_eq!(c.contracts.hemi_prove_staking, d.staking.to_string());
+            assert_eq!(c.contracts.hemi_prove_registry, d.registry.to_string());
+            assert_eq!(c.contracts.hemi_token, d.token.to_string());
+            assert_eq!(c.contracts.program_registry, d.program_registry.to_string());
+            c.validate_for_chain().unwrap();
+            let written = toml::to_string_pretty(&c).unwrap();
+            assert!(!written.contains("[contracts]"), "{written}");
+            assert!(!written.contains(&d.router.to_string()), "{written}");
+        }
+        // Any address set: as written, even a wrong one (`verify_deployment` refuses it).
+        let partial = "[chain]\nchain_id = 743111\n[contracts]\nhemi_prove = \"0x0000000000000000000000000000000000000001\"\n";
+        let c = ZkMinerConfig::load_for(Some(&dir.write(partial)), ConfigUse::Chain).unwrap();
+        assert!(!c.contracts.from_builtin);
+        assert_eq!(
+            c.contracts.hemi_prove,
+            "0x0000000000000000000000000000000000000001"
+        );
+        assert!(c.contracts.hemi_token.is_empty());
+        assert!(toml::to_string_pretty(&c).unwrap().contains("[contracts]"));
+        // No built-in deployment (mainnet today): nothing filled, the table stays to be filled in.
+        let c = ZkMinerConfig::load_for(
+            Some(&dir.write("[chain]\nchain_id = 43111\n")),
+            ConfigUse::Chain,
+        )
+        .unwrap();
+        assert!(!c.contracts.from_builtin && c.contracts.is_unset());
+        assert!(c.validate_for_chain().is_err());
     }
 }

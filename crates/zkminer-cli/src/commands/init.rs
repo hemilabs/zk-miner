@@ -462,12 +462,9 @@ fn apply_network(config: &mut ZkMinerConfig, network: &str) -> Result<()> {
         "testnet" => {
             config.chain.rpc_url = TESTNET_RPC.to_string();
             config.chain.chain_id = TESTNET_CHAIN_ID;
-            config.contracts.hemi_prove = TESTNET.router.to_string();
-            config.contracts.hemi_prove_staking = TESTNET.staking.to_string();
-            config.contracts.hemi_prove_registry = TESTNET.registry.to_string();
-            config.contracts.hemi_token = TESTNET.token.to_string();
-            config.contracts.program_registry = TESTNET.program_registry.to_string();
-            config.chain.scan_from_block = Some(TESTNET.scan_from_block);
+            // No [contracts] and no scan_from_block in the file: both come from the built-in
+            // deployment at load, so the file follows the release when the deployment changes.
+            config.fill_builtin_contracts();
         }
         "mainnet" => {
             config.chain.rpc_url = MAINNET_RPC.to_string();
