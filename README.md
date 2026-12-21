@@ -794,7 +794,8 @@ zkminer init --generate-key   # a key file only you can read (or: read -rs ZKMIN
 zkminer init --import-env-key # copy a key you already give as ZKMINER_PRIVATE_KEY into that key file
 
 zkminer doctor                # will this miner claim and prove jobs, and if not, why not
-zkminer status                # held locks, recent pages, balance, stake, stats; --ack acknowledges the pages
+zkminer status                # held locks, recent pages, balance, gas, stake, stats; --ack acknowledges the pages
+zkminer status --address 0x…  # the same for any prover address, with no key (nothing is signed)
 zkminer stake 500             # approve + stake 500 HEMI (--dry-run sends nothing, -y skips the prompt)
 zkminer benchmark             # measure real per-GPU proving throughput (--json for a script)
 zkminer benchmark --calibrate # also time each segment size (po2); saves benchmarks.json

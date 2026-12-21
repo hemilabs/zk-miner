@@ -1,8 +1,13 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::Path;
 use zkminer_chain::client::ChainClient;
 use zkminer_config::wallet::load_signer;
 use zkminer_config::ZkMinerConfig;
+
+/// What `status` says when the configured key cannot be read: it only needs an address.
+const NO_KEY_HINT: &str = "`zkminer status` reads the chain as the configured key's address, and \
+     that key could not be read; to check any prover without it, name the address: `zkminer \
+     status --address 0x…`";
 
 /// What this home's own files say, read before (and without) the chain: the locks the journal
 /// holds, and whether a miner is running to drive them.
@@ -139,7 +144,11 @@ pub(crate) fn exit_code(local: &Local, pages: &Pages) -> i32 {
     }
 }
 
-pub async fn run(config_path: Option<&Path>, ack: bool) -> Result<()> {
+pub async fn run(
+    config_path: Option<&Path>,
+    ack: bool,
+    address: Option<alloy_primitives::Address>,
+) -> Result<()> {
     println!("zkminer status");
     println!("══════════════════════════════════════════════════");
     // This home's own state first: it needs no chain, and an operator moving a service checks it.
@@ -155,7 +164,7 @@ pub async fn run(config_path: Option<&Path>, ack: bool) -> Result<()> {
     for line in &pages.lines {
         println!("{line}");
     }
-    let chain = chain_status(config_path).await;
+    let chain = chain_status(config_path, address).await;
     match exit_code(&local, &pages) {
         0 => chain,
         code => {
@@ -169,12 +178,20 @@ pub async fn run(config_path: Option<&Path>, ack: bool) -> Result<()> {
     }
 }
 
-/// The chain's half of `zkminer status`.
-async fn chain_status(config_path: Option<&Path>) -> Result<()> {
+/// The chain's half of `zkminer status`: as `address` when given (a watch-only client: no key is
+/// read and nothing can be sent), else as the configured key's address.
+async fn chain_status(
+    config_path: Option<&Path>,
+    address: Option<alloy_primitives::Address>,
+) -> Result<()> {
     let config = ZkMinerConfig::load(config_path)?;
     config.validate_for_chain()?;
-    let signer = load_signer(&config.wallet)?;
-    let client = ChainClient::new(&config, signer).await?;
+    let client = match address {
+        Some(address) => ChainClient::new_watch_only(&config, address).await?,
+        None => {
+            ChainClient::new(&config, load_signer(&config.wallet).context(NO_KEY_HINT)?).await?
+        }
+    };
     if let Some(banner) = config.dev_mode_banner() {
         println!("!! {banner} !!");
         println!("══════════════════════════════════════════════════");

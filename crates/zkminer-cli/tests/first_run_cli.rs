@@ -58,7 +58,7 @@ fn init_names_the_stake_command() {
     for step in [
         "set ZKMINER_PRIVATE_KEY",
         "HemiProve team",
-        "zkminer stake 150",
+        "zkminer stake 100",
         "zkminer status",
         "zkminer run",
     ] {
@@ -73,6 +73,25 @@ fn init_names_the_stake_command() {
     let (stdout2, _) = text(&again);
     assert!(again.status.success());
     assert!(stdout2.contains("already exists"), "{stdout2}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// `status` without a readable key (and without `--address`) stops before the chain, saying it can
+/// read any prover by address instead.
+#[test]
+fn status_without_a_key_names_the_address_flag() {
+    let home = fresh_home("status");
+    assert!(zkminer(&home, &["init"]).status.success());
+    let out = zkminer(&home, &["status"]);
+    let (stdout, stderr) = text(&out);
+    assert!(
+        !out.status.success(),
+        "status without a key succeeded:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("zkminer status --address 0x"),
+        "no --address hint:\n{stderr}"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }
 

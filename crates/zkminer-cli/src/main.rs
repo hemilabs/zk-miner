@@ -68,6 +68,10 @@ enum Commands {
         /// exit code 2
         #[arg(long)]
         ack: bool,
+        /// Read the chain as this prover address instead of the configured key's (no key needed;
+        /// nothing is signed)
+        #[arg(long)]
+        address: Option<alloy::primitives::Address>,
     },
     /// Add collateral so more GPU slots can be funded (approve + stake, in HEMI)
     Stake {
@@ -935,7 +939,7 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
     }
 
     match cli.command {
-        Commands::Status { ack } => commands::status::run(config_path, ack).await,
+        Commands::Status { ack, address } => commands::status::run(config_path, ack, address).await,
         Commands::Stake {
             amount,
             dry_run,
