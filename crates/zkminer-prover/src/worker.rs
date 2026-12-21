@@ -72,7 +72,8 @@ const GUEST_VISIBLE_ENV: &[&str] = &["DUMP_ELF_OUTPUT"];
 /// The directories a risc0 worker's witness proofs use: the retention store (read) and the root of
 /// the segment directories (written). Passed to every risc0 worker spawned from now on
 /// (`WITNESS_READ_DIR_ENV`, `WITNESS_SEGMENT_DIR_ENV`), which confines itself to them before its
-/// first guest. Unset: a worker reads and writes neither (no witness jobs).
+/// first guest; the retention store alone to every SP1 worker (`witness_dirs_env`). Unset: a
+/// worker reads and writes neither (no witness jobs).
 static RISC0_WITNESS_DIRS: std::sync::OnceLock<(PathBuf, PathBuf)> = std::sync::OnceLock::new();
 
 /// Set the directories passed to risc0 workers spawned from now on (see `RISC0_WITNESS_DIRS`). Once
@@ -136,14 +137,32 @@ fn worker_env(
     // risc0's own default anyway (the workers call the local prover and executor directly); set so
     // anything that asks `default_prover` gets it too.
     env.push(("RISC0_PROVER".into(), "local".into()));
-    if backend.starts_with("risc0") {
-        if let Some((retention, segments)) = RISC0_WITNESS_DIRS.get() {
-            use zkminer_prover_protocol::types::{WITNESS_READ_DIR_ENV, WITNESS_SEGMENT_DIR_ENV};
-            env.push((WITNESS_READ_DIR_ENV.into(), retention.into()));
-            env.push((WITNESS_SEGMENT_DIR_ENV.into(), segments.into()));
-        }
-    }
+    env.extend(witness_dirs_env(backend, RISC0_WITNESS_DIRS.get()));
     env
+}
+
+/// The witness directories a worker for `backend` is given: a risc0 worker the retention store (to
+/// read) and the segment root (to write); an SP1 worker the retention store alone, read-only (its
+/// witness proof reads `W` there, after it confined itself; it writes no segments). Nothing without
+/// `dirs` (no witness jobs).
+fn witness_dirs_env(
+    backend: &str,
+    dirs: Option<&(PathBuf, PathBuf)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    use zkminer_prover_protocol::types::{WITNESS_READ_DIR_ENV, WITNESS_SEGMENT_DIR_ENV};
+    let Some((retention, segments)) = dirs else {
+        return Vec::new();
+    };
+    if backend.starts_with("risc0") {
+        vec![
+            (WITNESS_READ_DIR_ENV.into(), retention.into()),
+            (WITNESS_SEGMENT_DIR_ENV.into(), segments.into()),
+        ]
+    } else if backend == zkminer_prover_protocol::BACKEND_SP1 {
+        vec![(WITNESS_READ_DIR_ENV.into(), retention.into())]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Windows, before the warm-up of a worker at Low integrity: what the warm-up downloads or builds
@@ -2930,6 +2949,33 @@ mod tests {
             let last = env.iter().rev().find(|(k, _)| k == "MEMORY_LIMIT").unwrap();
             assert_eq!(last.1, "2", "{backend}");
         }
+    }
+
+    /// A risc0 worker gets both witness directories; an SP1 worker the retention store alone (read
+    /// only: it writes no segments); no worker gets either when witness jobs are not served.
+    #[test]
+    fn sp1_workers_get_the_retention_store_and_no_segment_dir() {
+        use zkminer_prover_protocol::types::{WITNESS_READ_DIR_ENV, WITNESS_SEGMENT_DIR_ENV};
+        let dirs = (PathBuf::from("/ret"), PathBuf::from("/seg"));
+        let names = |backend| {
+            witness_dirs_env(backend, Some(&dirs))
+                .into_iter()
+                .map(|(k, v)| (k.into_string().unwrap(), v.into_string().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names("risc0"),
+            vec![
+                (WITNESS_READ_DIR_ENV.to_string(), "/ret".to_string()),
+                (WITNESS_SEGMENT_DIR_ENV.to_string(), "/seg".to_string())
+            ]
+        );
+        assert_eq!(
+            names("sp1"),
+            vec![(WITNESS_READ_DIR_ENV.to_string(), "/ret".to_string())]
+        );
+        assert!(witness_dirs_env("sp1", None).is_empty());
+        assert!(witness_dirs_env("risc0", None).is_empty());
     }
 
     /// A throwaway `/proc`-shaped tree. Removed on drop.
