@@ -152,6 +152,26 @@ fn a_missing_or_misspelt_config_stops_chain_commands() {
             "{args:?}:\n{stderr}"
         );
     }
+    // `artifact publish` takes its chain settings from flags: no config file is needed (it stops at
+    // its input here, a file that does not exist), but a misspelt key stops it (below).
+    let publish: &[&str] = &[
+        "artifact",
+        "publish",
+        "no-such.wasm",
+        "--kind",
+        "builder",
+        "--rpc-url",
+        "http://127.0.0.1:1",
+        "--chain-id",
+        "31337",
+        "--keystore",
+        "no-such.json",
+        "--yes",
+    ];
+    let out = zkminer(&home, publish);
+    let (_, stderr) = text(&out);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(!stderr.contains("no config at"), "{stderr}");
     let out = zkminer(&home, &["-c", "nope.toml", "benchmark", "--json"]);
     let (_, stderr) = text(&out);
     assert!(
@@ -163,11 +183,13 @@ fn a_missing_or_misspelt_config_stops_chain_commands() {
     let mut text_cfg = std::fs::read_to_string(&config).unwrap();
     text_cfg = text_cfg.replacen("[chain]\n", "[chain]\nchainid = 5\n", 1);
     std::fs::write(&config, text_cfg).unwrap();
-    let out = zkminer(&home, &["status"]);
-    let (_, stderr) = text(&out);
-    assert!(
-        stderr.contains("unknown key [chain] chainid (did you mean chain_id?)"),
-        "{stderr}"
-    );
+    for args in [&["status"][..], publish] {
+        let out = zkminer(&home, args);
+        let (_, stderr) = text(&out);
+        assert!(
+            stderr.contains("unknown key [chain] chainid (did you mean chain_id?)"),
+            "{args:?}: {stderr}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&home);
 }

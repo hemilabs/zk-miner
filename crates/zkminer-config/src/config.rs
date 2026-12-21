@@ -741,6 +741,10 @@ pub enum ConfigUse {
     /// A command that touches the chain (`run`, `stake`, `unstake`, `withdraw`, `status`): a
     /// missing default file and unknown keys are errors.
     Chain,
+    /// A command that signs with chain settings it takes from its own flags (`artifact publish`):
+    /// unknown keys are errors, as for [`ConfigUse::Chain`], but a missing default file is not
+    /// (its defaults stand behind the flags).
+    ChainFromFlags,
     /// Every other command: the defaults when the default file is missing, unknown keys WARN.
     Local,
     /// A read again of a file already checked at start (the witness kill switch's): nothing logged.
@@ -1032,7 +1036,10 @@ impl ZkMinerConfig {
             .with_context(|| format!("Failed to parse config from {}", path.display()))?;
         config.source = Some(path);
         if usage != ConfigUse::Quiet {
-            config.check_keys(usage == ConfigUse::Chain)?;
+            config.check_keys(matches!(
+                usage,
+                ConfigUse::Chain | ConfigUse::ChainFromFlags
+            ))?;
         }
         Ok(config)
     }
@@ -1594,6 +1601,11 @@ mod validation_tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains(&path.display().to_string()), "{e}");
+        // `artifact publish` refuses them too.
+        let flags = ZkMinerConfig::load_for(Some(&path), ConfigUse::ChainFromFlags)
+            .unwrap_err()
+            .to_string();
+        assert!(flags.contains("chainid"), "{flags}");
         assert!(
             e.contains("[chain] chainid (did you mean chain_id?)"),
             "{e}"
@@ -1609,7 +1621,12 @@ mod validation_tests {
     fn a_missing_config_file() {
         let dir = TempDir::new("missing");
         let gone = dir.0.join("nope.toml");
-        for usage in [ConfigUse::Chain, ConfigUse::Local, ConfigUse::Quiet] {
+        for usage in [
+            ConfigUse::Chain,
+            ConfigUse::ChainFromFlags,
+            ConfigUse::Local,
+            ConfigUse::Quiet,
+        ] {
             let e = ZkMinerConfig::load_for(Some(&gone), usage)
                 .unwrap_err()
                 .to_string();
@@ -1622,6 +1639,9 @@ mod validation_tests {
                 .to_string();
             assert!(e.contains("run `zkminer init`"), "{e}");
             let c = ZkMinerConfig::load_for(None, ConfigUse::Local).unwrap();
+            assert!(c.source.is_none());
+            // `artifact publish` takes its chain settings from flags: no file is needed.
+            let c = ZkMinerConfig::load_for(None, ConfigUse::ChainFromFlags).unwrap();
             assert!(c.source.is_none());
         }
     }
