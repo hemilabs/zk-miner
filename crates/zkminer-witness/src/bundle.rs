@@ -95,6 +95,18 @@ pub struct BundleV1 {
     /// `None` for every other job, and in a format-2 record.
     #[serde(default)]
     pub proof_nonce: Option<[u32; 4]>,
+    /// For an SP1 job: the cap in proving-cost units its sandboxed execute ran under (the job's
+    /// `maxGuestCycles`). The execution before its proof runs under exactly this cap, so a lock is
+    /// never refused there for a run the simulation accepted. `None` for a risc0 job (not written),
+    /// and in a format-2 record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_guest_cycles: Option<u64>,
+    /// For an SP1 job: the execute's measured host peak in bytes (the larger of the launcher's job
+    /// or cgroup peak and the worker's report). The prove executes the guest again beside the warm
+    /// sp1-gpu-server, so a lock taken on a retained or recovered bundle is charged this as a fresh
+    /// simulation's is. `None` for a risc0 job (not written), and in a format-2 record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execute_peak_bytes: Option<u64>,
 }
 
 impl BundleV1 {
@@ -106,11 +118,15 @@ impl BundleV1 {
             BUNDLE_FORMAT_VERSION => None,
             BUNDLE_FORMAT_V2
                 if self.proof_system_id == risc0_groth16_proof_system_id()
-                    && self.proof_nonce.is_none() =>
+                    && self.proof_nonce.is_none()
+                    && self.max_guest_cycles.is_none()
+                    && self.execute_peak_bytes.is_none() =>
             {
                 None
             }
-            BUNDLE_FORMAT_V2 => Some("a format-2 record names a proof system or nonce of format 3"),
+            BUNDLE_FORMAT_V2 => {
+                Some("a format-2 record names a proof system, nonce, cap or peak of format 3")
+            }
             _ => Some("an unknown record format"),
         }
     }
@@ -228,6 +244,8 @@ mod tests {
             elf_sha256: None,
             proof_system_id: risc0_groth16_proof_system_id(),
             proof_nonce: None,
+            max_guest_cycles: None,
+            execute_peak_bytes: None,
         };
         assert_eq!(
             b.input_prefix(),
@@ -272,6 +290,8 @@ mod tests {
             elf_sha256: Some(B256::repeat_byte(12)),
             proof_system_id: risc0_groth16_proof_system_id(),
             proof_nonce: None,
+            max_guest_cycles: None,
+            execute_peak_bytes: None,
         }
     }
 
@@ -288,6 +308,9 @@ mod tests {
         assert_eq!(read.proof_system_id, risc0_groth16_proof_system_id());
         assert_eq!(read.proof_nonce, None);
         assert_eq!(read.format_defect(), None);
+        // A risc0 record writes neither SP1 field: its JSON is what it was before they existed.
+        let json = serde_json::to_value(&v2).unwrap();
+        assert!(json.get("max_guest_cycles").is_none() && json.get("execute_peak_bytes").is_none());
         assert_eq!(
             risc0_groth16_proof_system_id(),
             alloy_primitives::b256!(
@@ -303,6 +326,8 @@ mod tests {
         let mut v3 = record(BUNDLE_FORMAT_VERSION);
         v3.proof_system_id = keccak256("sp1.groth16.v1");
         v3.proof_nonce = Some([1, 2, 3, 0x3fff_ffff]);
+        v3.max_guest_cycles = Some(3 << 30);
+        v3.execute_peak_bytes = Some(5 << 30);
         let back: BundleV1 = serde_json::from_slice(&serde_json::to_vec(&v3).unwrap()).unwrap();
         assert_eq!(back, v3);
         assert_eq!(back.format_defect(), None);
@@ -317,6 +342,13 @@ mod tests {
             ..v2.clone()
         };
         assert!(v2_nonce.format_defect().is_some());
+        let v2_cap = BundleV1 {
+            proof_system_id: risc0_groth16_proof_system_id(),
+            proof_nonce: None,
+            execute_peak_bytes: None,
+            ..v2.clone()
+        };
+        assert!(v2_cap.format_defect().is_some());
         for f in [1, 4] {
             assert!(record(f).format_defect().is_some(), "format {f}");
         }

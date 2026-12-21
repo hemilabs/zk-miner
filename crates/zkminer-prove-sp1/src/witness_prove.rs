@@ -16,6 +16,7 @@ use std::io::Read;
 use sha2::{Digest as _, Sha256};
 use zkminer_prover_protocol::{
     ErrorKind, OutputKind, WitnessProve, EXECUTE_JOURNAL_MAX_BYTES, GUEST_EXIT_HALTED,
+    GUEST_EXIT_SESSION_LIMIT,
 };
 
 /// The only non-empty prefix: `abi.encode(jobId, prover)`.
@@ -71,6 +72,9 @@ pub(crate) struct WitnessInput {
     pub proof_nonce: Option<[u32; 4]>,
     /// `sha256` of the journal the bundle recorded.
     pub expect_journal_sha256: [u8; 32],
+    /// The job's cap in proving-cost units, the one its simulation ran under
+    /// ([`WitnessProve::max_cycles`]).
+    pub max_cycles: u64,
 }
 
 /// How a witness execution ended where it did not reproduce its bundle: the protocol's
@@ -115,6 +119,14 @@ pub(crate) fn read_input(
             "both a prefix and a proof nonce: the two markers never bind one job".to_string(),
         ));
     }
+    // The execution before the proof runs under the simulation's cap, never this worker's own: a cap
+    // of its own could refuse, after the lock, a run the simulation accepted.
+    let Some(max_cycles) = w.max_cycles.filter(|c| *c > 0) else {
+        return Err(WitnessRefusal::Protocol(
+            "no cycle cap: an SP1 witness proof runs under the cap its simulation ran under"
+                .to_string(),
+        ));
+    };
     let file = File::open(&w.input_path).map_err(|e| {
         if std::fs::metadata(&w.input_path).is_ok_and(|m| m.is_dir()) {
             WitnessRefusal::InputMismatch(format!("{} is not a regular file", w.input_path))
@@ -144,6 +156,7 @@ pub(crate) fn read_input(
         input,
         proof_nonce: w.proof_nonce,
         expect_journal_sha256: w.expect_journal_sha256,
+        max_cycles,
     })
 }
 
@@ -231,6 +244,22 @@ pub(crate) fn divergence(
     })
 }
 
+/// The divergence a run that stopped at, or went over, the job's cap answers with: the simulation
+/// ran the same guest on the same input under the same cap and finished within it, so a run that does
+/// not is the guest's own (one that behaves differently from run to run), never the card's. Typed as
+/// a session limit with no journal, which the host can never reuse: the lock is released as a
+/// divergence.
+pub(crate) fn over_the_cap(cycles: u64) -> Divergence {
+    Divergence {
+        journal: Vec::new(),
+        journal_len: 0,
+        journal_sha256: Sha256::digest([]).into(),
+        exit_kind: GUEST_EXIT_SESSION_LIMIT,
+        exit_code: 0,
+        cycles,
+    }
+}
+
 /// The nonce word a seal proven with `with_proof_nonce(limbs)` carries, big-endian: the nonce
 /// `Σ limb_i << 31 (3 - i)` the router computes in `getProofNonce` (at most 124 bits).
 pub(crate) fn nonce_word(limbs: [u32; 4]) -> [u8; 32] {
@@ -280,6 +309,7 @@ mod tests {
             expect_journal_sha256: sha256(b"journal"),
             segment_dir: String::new(),
             proof_nonce: None,
+            max_cycles: Some(1 << 30),
         }
     }
 
@@ -293,6 +323,7 @@ mod tests {
         let got = read_input(&w, &[], OutputKind::Groth16).unwrap();
         assert_eq!(got.input, [&prefix[..], b"w-bytes"].concat());
         assert_eq!(got.proof_nonce, None);
+        assert_eq!(got.max_cycles, 1 << 30);
 
         let nonce = WitnessProve {
             proof_nonce: Some([1, 2, 3, 4]),
@@ -347,6 +378,18 @@ mod tests {
             kind(&wrong_len, &[], OutputKind::Groth16),
             Some(ErrorKind::InputMismatch)
         ));
+        // Without the simulation's cap (or with none at all) the host broke the contract: the worker
+        // never falls back to a cap of its own.
+        for max_cycles in [None, Some(0)] {
+            let uncapped = WitnessProve {
+                max_cycles,
+                ..w.clone()
+            };
+            assert!(matches!(
+                kind(&uncapped, &[], OutputKind::Groth16),
+                Some(ErrorKind::ProtocolError)
+            ));
+        }
         let gone = WitnessProve {
             input_path: dir.path().join("nope").to_str().unwrap().to_string(),
             ..w.clone()
@@ -380,6 +423,16 @@ mod tests {
         let d = divergence(&big, 0, 5, &expect).unwrap();
         assert!(d.journal.is_empty());
         assert_eq!(d.journal_len as usize, big.len());
+    }
+
+    /// A run over the job's cap is a divergence the host cannot reuse (not halted, no journal), so
+    /// the lock is released as the guest's, never charged to the card.
+    #[test]
+    fn a_run_over_the_cap_is_an_unreusable_divergence() {
+        let d = over_the_cap(7);
+        assert_eq!(d.exit_kind, GUEST_EXIT_SESSION_LIMIT);
+        assert_eq!((d.journal_len, d.cycles), (0, 7));
+        assert!(d.journal.is_empty());
     }
 
     /// The nonce word is the router's packing of the limbs (the handoff's vector), at

@@ -662,8 +662,10 @@ struct LockCtx {
     lock_deadline: u64,
     locked_collateral: u128,
     cycles: u64,
-    /// The simulation's measured execute peak (host bytes; 0 when unknown: a retained or recovered
-    /// bundle), which an SP1 proof's dispatch charges as an inline SP1 job's (`execute_peak_bytes`).
+    /// The simulation's measured execute peak (host bytes), which an SP1 proof's dispatch charges as
+    /// an inline SP1 job's (`execute_peak_bytes`): a retained or recovered SP1 bundle's recorded
+    /// peak, or the SP1 sandbox's cap where it records none (`sp1_bundle_peak`), never 0. 0 for a
+    /// risc0 lock (not charged).
     execute_peak_bytes: u64,
     /// How the lock failed, for the post-lock tallies (set before every `Err` that is not a hand-back).
     failure: Option<LockFailure>,
@@ -2731,6 +2733,7 @@ impl WitnessRuntime {
         }
         let profile = self.host_profile(po2s, sp1)?;
         let (s, prover, pidf) = (store.clone(), self.client.address, self.program_id_fn());
+        let sp1_cap = self.witness.sp1_execute_memory_bytes;
         blocking(move || {
             let r = s.latest(jid, dh, prover).ok()?;
             let (record, elf) = verify_bundle(&s, &r, &pidf).ok()?;
@@ -2738,17 +2741,30 @@ impl WitnessRuntime {
                 return None;
             }
             let execute_ms = record.execute_ms_per_po2?;
+            // An SP1 lock's execution before its proof runs under the cap its simulation did: a
+            // record without it is not reused (it is simulated again).
+            if sp1 && record.max_guest_cycles.is_none() {
+                return None;
+            }
             if !revalidate(&record, &profile).is_current() {
                 return None;
             }
             let journal = hex::decode(&record.po2_results.first()?.journal_hex).ok()?;
+            // The execute peak the claim gate and the dispatch charge: an SP1 bundle's recorded one
+            // (never 0, which skips the check beside the warm sp1-gpu-server); a risc0 one's floor
+            // is the gate's own.
+            let peak = if sp1 {
+                sp1_bundle_peak(record.execute_peak_bytes, sp1_cap)
+            } else {
+                0
+            };
             Some(Candidate {
                 bundle: r,
                 journal,
                 per_po2: record
                     .po2_results
                     .iter()
-                    .map(|p| (p.po2, p.cycles, p.segment_bytes, 0))
+                    .map(|p| (p.po2, p.cycles, p.segment_bytes, peak))
                     .collect(),
                 simulation_secs: 0.0,
                 execute_secs_per_po2: execute_ms.div_ceil(1000),
@@ -3302,6 +3318,13 @@ impl WitnessRuntime {
                 zkminer_prover::memory::mem_total_bytes(),
             ) {
                 let measured = c.per_po2.iter().map(|p| p.3).max().unwrap_or(0);
+                // An SP1 execute that measured nothing is charged its sandbox's cap: 0 would skip
+                // the check beside the warm server.
+                let measured = if sp1 {
+                    zkminer_witness_host::pipeline::sp1_execute_peak(measured, self.witness.sp1_execute_memory_bytes)
+                } else {
+                    measured
+                };
                 // An SP1 proof: as the inline gate admits one, its measured execute beside a warm
                 // sp1-gpu-server, then what the dispatcher charges its proof (the Groth16 wrap's
                 // figure, with its guest on a Mac).
@@ -4545,6 +4568,9 @@ impl WitnessRuntime {
                 expect_journal_sha256: first.journal_sha256.0,
                 segment_dir: segment_dir.to_string_lossy().into_owned(),
                 proof_nonce: proof_nonce.filter(|_| sp1),
+                // The cap the simulation ran under: the SP1 worker's execution before the proof
+                // stops exactly where it did (a risc0 worker ignores it).
+                max_cycles: l.record.max_guest_cycles.filter(|_| sp1),
             };
             run::segment_disk::reserve(
                 jid,
@@ -5655,6 +5681,11 @@ impl WitnessRuntime {
             short(jid),
             bref.version
         );
+        let execute_peak_bytes = if is_sp1_proof_system(record.proof_system_id) {
+            sp1_bundle_peak(record.execute_peak_bytes, self.witness.sp1_execute_memory_bytes)
+        } else {
+            0
+        };
         Some(LockCtx {
             job_id: jid,
             caller: rec.caller,
@@ -5666,7 +5697,7 @@ impl WitnessRuntime {
             lock_deadline,
             locked_collateral: 0,
             cycles,
-            execute_peak_bytes: 0,
+            execute_peak_bytes,
             failure: None,
         })
     }
@@ -6193,6 +6224,12 @@ fn host_abort(r: GovAbort) -> AbortReason {
 
 /// How a held lock's proof failed, from its typed errors (never from text, §16): the class its
 /// device's tally counts.
+/// The execute peak a retained or recovered SP1 bundle is charged by: the one it recorded, else the
+/// SP1 sandbox's cap `memory_cap` (the most its execute could have used). Never 0.
+fn sp1_bundle_peak(recorded: Option<u64>, memory_cap: u64) -> u64 {
+    zkminer_witness_host::pipeline::sp1_execute_peak(recorded.unwrap_or(0), memory_cap)
+}
+
 fn failure_class(e: &anyhow::Error) -> PostLockFailureClass {
     use zkminer_prover_protocol::types::{
         ErrorKind, GpuMemoryShortage, HostMemoryShortage, ProofDeadlineReached, WorkerProofError,
@@ -6323,6 +6360,15 @@ async fn broker_self_test(
 
 #[cfg(test)]
 mod tests {
+    /// A retained or recovered SP1 bundle is charged the execute peak it recorded, or its sandbox's
+    /// cap when it recorded none or 0: never 0, which skips the check beside the warm server.
+    #[test]
+    fn a_retained_sp1_bundle_is_charged_its_recorded_peak_or_the_cap() {
+        assert_eq!(super::sp1_bundle_peak(Some(5 << 30), 16 << 30), 5 << 30);
+        assert_eq!(super::sp1_bundle_peak(None, 16 << 30), 16 << 30);
+        assert_eq!(super::sp1_bundle_peak(Some(0), 16 << 30), 16 << 30);
+    }
+
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use zkminer_witness_store::{ExpectedIdentity, StoreIdentityInit, StoreOptions};

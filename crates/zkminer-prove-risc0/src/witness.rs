@@ -1239,6 +1239,7 @@ mod tests {
             expect_journal_sha256: sha256(expect_journal),
             segment_dir: dir.join("segments").to_str().unwrap().to_string(),
             proof_nonce: None,
+            max_cycles: None,
         }
     }
 

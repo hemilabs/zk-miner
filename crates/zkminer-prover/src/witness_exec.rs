@@ -225,7 +225,7 @@ pub fn run_witness_execute(
         frame,
         w_fd,
         timeout,
-        |out, over| parse_response(req, out, over),
+        |out, over, _peak| parse_response(req, out, over),
     )
 }
 
@@ -252,12 +252,13 @@ pub fn run_sp1_witness_execute(
         frame,
         w_fd,
         timeout,
-        parse_sp1_response,
+        |out, over, peak| parse_sp1_response(out, over).map(|r| with_launcher_peak(r, peak)),
     )
 }
 
 #[cfg(target_os = "linux")]
-/// One execute of `frame` in a fresh cgroup, its stdout judged by `parse` when the worker exits 0.
+/// One execute of `frame` in a fresh cgroup, its stdout judged by `parse` when the worker exits 0
+/// (given the cgroup's `memory.peak` too, which the worker cannot forge).
 fn run_execute_frame<T>(
     binary: &Path,
     cgroup_root: &Path,
@@ -265,7 +266,7 @@ fn run_execute_frame<T>(
     frame: Vec<u8>,
     w_fd: BorrowedFd,
     timeout: Duration,
-    parse: impl FnOnce(&[u8], bool) -> Result<T, String>,
+    parse: impl FnOnce(&[u8], bool, Option<u64>) -> Result<T, String>,
 ) -> Result<T, WitnessExecError> {
     let memory_max = spec.memory_max;
     let cgroup = Cgroup::create(cgroup_root, &spec)?;
@@ -296,7 +297,7 @@ fn run_execute_frame<T>(
         });
     }
     match finished.status.code() {
-        Some(0) => parse(&finished.stdout, finished.stdout_overflowed)
+        Some(0) => parse(&finished.stdout, finished.stdout_overflowed, memory_peak)
             .map_err(|reason| WitnessExecError::MalformedOutput { reason, log_tail }),
         Some(code) => Err(WitnessExecError::Exit {
             code,
@@ -308,6 +309,18 @@ fn run_execute_frame<T>(
             log_tail,
         }),
     }
+}
+
+/// An SP1 response with its peak no lower than the launcher's: the cgroup's `memory.peak` (Windows:
+/// the job's peak commit), which the process that ran the requester's guest cannot lower. The
+/// worker's own figure (its peak resident set, or working set) can only add to it: the claim gate
+/// charges the prove's execution beside the warm sp1-gpu-server by this.
+fn with_launcher_peak(
+    mut resp: Sp1WitnessExecuteResponse,
+    launcher_peak: Option<u64>,
+) -> Sp1WitnessExecuteResponse {
+    resp.peak_host_bytes = resp.peak_host_bytes.max(launcher_peak.unwrap_or(0));
+    resp
 }
 
 #[cfg(target_os = "linux")]
@@ -793,6 +806,20 @@ mod tests {
         let mut frame = Vec::new();
         write_message(&mut frame, &resp).unwrap();
         assert_eq!(parse_sp1_response(&frame, false).unwrap(), resp);
+        // The launcher's peak stands whatever the worker reports below it; a higher report adds.
+        let low = Sp1WitnessExecuteResponse {
+            peak_host_bytes: 0,
+            ..resp.clone()
+        };
+        assert_eq!(
+            with_launcher_peak(low.clone(), Some(9 << 30)).peak_host_bytes,
+            9 << 30
+        );
+        assert_eq!(with_launcher_peak(low, None).peak_host_bytes, 0);
+        assert_eq!(
+            with_launcher_peak(resp.clone(), Some(1)).peak_host_bytes,
+            resp.peak_host_bytes.max(1)
+        );
         assert!(parse_sp1_response(&frame, true).is_err(), "overflowed");
         let mut extra = frame.clone();
         extra.push(0);

@@ -490,13 +490,10 @@ mod execute {
         (usage.ru_maxrss.max(0) as u64).saturating_mul(1024)
     }
 
-    /// The instruction cap the executor stops at, for a cap of `max_cycles` in proving-cost units.
-    /// SP1 counts its own `max_cycles` in instructions, and gas is at least ~0.89 of the instruction
-    /// count on code without precompiles (more with them), so an execution within the cost cap never
-    /// reaches twice it in instructions: the executor stops a runaway guest there, and the cost cap
-    /// itself is judged on the report.
+    /// The instruction cap the executor stops at, for a cap of `max_cycles` in proving-cost units:
+    /// the protocol's, which the prove worker's execution before a witness proof uses too.
     pub(super) fn instruction_cap(max_cycles: u64) -> u64 {
-        max_cycles.saturating_mul(2)
+        zkminer_prover_protocol::sp1_witness_instruction_cap(max_cycles)
     }
 
     /// Execute the guest on `input` as the measure path does (`run_execute_sp1`), with the request's

@@ -851,6 +851,8 @@ fn a_full_binding_job_publishes_a_bundle_the_store_reads_back_verified() {
         );
         assert_eq!(b.proof_system_id, risc_zero_groth16_v1_id());
         assert_eq!(b.proof_nonce, None);
+        // Nor the SP1 cap and peak.
+        assert_eq!((b.max_guest_cycles, b.execute_peak_bytes), (None, None));
         assert_eq!(b, sim.record);
         let mut w = Vec::new();
         std::io::Read::read_to_end(&mut env.ctx.store.open_w(&sim.bundle).unwrap(), &mut w)
@@ -1246,6 +1248,10 @@ fn sp1_witness_jobs_publish_a_format_3_bundle_or_skip_by_binding() {
             rec.proof_nonce,
             Some(proof_nonce(ANVIL_CHAIN, env.router, spec.job_id, env.prover).1)
         );
+        // The cap the prove's execution runs under is the one simulated under, and the peak the
+        // claim gate and a retained lock charge is measured (never 0).
+        assert_eq!(rec.max_guest_cycles, Some(spec.limits.maxGuestCycles));
+        assert!(rec.execute_peak_bytes.is_some_and(|p| p > 0));
         assert_eq!(
             rec.input_sha256,
             B256::from(<[u8; 32]>::from(Sha256::digest(1000u32.to_le_bytes())))

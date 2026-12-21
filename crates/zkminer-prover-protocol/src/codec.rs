@@ -623,17 +623,20 @@ mod tests {
             expect_journal_sha256: [0x22; 32],
             segment_dir: "/segments/risc0-cuda-0".to_string(),
             proof_nonce: None,
+            max_cycles: None,
         }
     }
 
-    /// v22 appended `proof_nonce` to `WitnessProve`: it round-trips, and a v21 `WitnessProve` (one
-    /// field short) no longer decodes as the last field of a `Prove`, which is why the version moved.
+    /// v22 appended `proof_nonce` and the SP1 cap `max_cycles` to `WitnessProve`: they round-trip,
+    /// and a v21 `WitnessProve` (two fields short) no longer decodes as the last field of a `Prove`,
+    /// which is why the version moved.
     #[test]
     fn a_witness_proof_nonce_round_trips_and_appends_last() {
         const _: () = assert!(PROTOCOL_VERSION >= 22);
         let with_nonce = crate::types::WitnessProve {
             prefix: Vec::new(),
             proof_nonce: Some([1, 2, 3, 0x3fff_ffff]),
+            max_cycles: Some(3 << 30),
             ..witness()
         };
         let prove = |w: crate::types::WitnessProve| WorkerCommand::Prove {

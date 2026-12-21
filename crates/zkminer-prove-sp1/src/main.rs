@@ -5226,10 +5226,12 @@ fn run_proof(
 }
 
 /// The proof of a witness job (owner decision 6; see `witness_prove`): the input read and checked
-/// already (`input`), the guest executed again on it with the job's nonce, capped as the measurement
-/// is and refused as an inline execution is when no proof of it can be accepted (public values not
-/// under SHA-256); a run whose public values do not hash to the bundle's journal, or that exits
-/// non-zero, is the divergence answered instead of any proof. Then the Groth16 proof with the nonce,
+/// already (`input`), the guest executed again on it with the job's nonce, under exactly the cap its
+/// sandboxed simulation ran under (the job's, never `ZKMINER_SP1_EXECUTE_MAX_CYCLES`: a cap of this
+/// worker's own could refuse, after the lock, a run the simulation accepted), and refused as an
+/// inline execution is when no proof of it can be accepted (public values not under SHA-256); a run
+/// that stops at or goes over that cap, whose public values do not hash to the bundle's journal, or
+/// that exits non-zero, is the divergence answered instead of any proof. Then the Groth16 proof with the nonce,
 /// held to the executed public values, verified, committing SHA-256, and carrying the job's nonce
 /// word. Errors are classified as an inline proof's (`prove_error_kind`).
 fn run_witness_proof(
@@ -5246,17 +5248,32 @@ fn run_witness_proof(
     stdin.write_slice(&input.input);
 
     let mut context = sp1_sdk::SP1ContextBuilder::new();
-    if let Some(limit) = sp1_execute_cycle_limit() {
-        context.max_cycles(limit);
-    }
+    context.max_cycles(zkminer_prover_protocol::sp1_witness_instruction_cap(
+        input.max_cycles,
+    ));
     if let Some(nonce) = input.proof_nonce {
         context.proof_nonce(nonce);
     }
     let context = context.build();
-    let (public_values, committed_digest, report) = sizing_runtime()?
-        .block_on(prover.inner().execute(elf, stdin.clone(), context))
-        .map_err(|e| canonicalize_sp1_execute_error(&e.to_string()))?;
+    let run = sizing_runtime()?.block_on(prover.inner().execute(elf, stdin.clone(), context));
+    let (public_values, committed_digest, report) = match run {
+        Ok(out) => out,
+        // The cap the simulation finished within: this run is not the simulation's.
+        Err(e) if is_sp1_cycle_cap_trip(&e.to_string()) => {
+            return Ok(witness_prove::WitnessOutcome::Diverged(
+                witness_prove::over_the_cap(zkminer_prover_protocol::sp1_witness_instruction_cap(
+                    input.max_cycles,
+                )),
+            ));
+        }
+        Err(e) => return Err(canonicalize_sp1_execute_error(&e.to_string())),
+    };
     let cycles = sp1_proving_cost(&report);
+    if cycles > input.max_cycles {
+        return Ok(witness_prove::WitnessOutcome::Diverged(
+            witness_prove::over_the_cap(cycles),
+        ));
+    }
     if let Some(d) = witness_prove::divergence(
         &public_values.to_vec(),
         report.exit_code,

@@ -37,6 +37,7 @@ fn witness() -> WitnessProve {
         expect_journal_sha256: [3; 32],
         segment_dir: "/segments/mock-0".to_string(),
         proof_nonce: None,
+        max_cycles: None,
     }
 }
 

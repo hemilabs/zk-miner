@@ -15,8 +15,8 @@ use zkminer_prover_protocol::{
 use zkminer_witness_winsandbox::{self as ws, pipe};
 
 use super::{
-    parse_build, parse_response, parse_sp1_response, read_capped, read_tail, WitnessExecError,
-    LOG_TAIL_BYTES, MAX_RESPONSE_BYTES,
+    parse_build, parse_response, parse_sp1_response, read_capped, read_tail, with_launcher_peak,
+    WitnessExecError, LOG_TAIL_BYTES, MAX_RESPONSE_BYTES,
 };
 
 /// The signal a kill by the miner reads as: `SIGKILL`, what `cgroup.kill` delivers on Linux.
@@ -85,7 +85,11 @@ pub fn run_sp1_witness_execute(
     let mut frame = Vec::new();
     write_message(&mut frame, req).map_err(|e| WitnessExecError::Request(e.to_string()))?;
     let finished = run_in(binary, &spec, Some(frame), Some(w), timeout, cancel)?;
-    finished.outcome(&spec, timeout, parse_sp1_response)
+    // The job's peak commit: what the cap limits, and no figure the worker reports of itself.
+    let peak = finished.peak_memory;
+    finished
+        .outcome(&spec, timeout, parse_sp1_response)
+        .map(|r| with_launcher_peak(r, Some(peak).filter(|&p| p > 0)))
 }
 
 /// Asks the execute worker `binary` which build it is (see the Linux function's docs): run in the
@@ -107,6 +111,8 @@ struct Finished {
     timed_out: bool,
     cancelled: bool,
     memory_limit_hit: bool,
+    /// The job's peak commit (`PeakJobMemoryUsed`), in bytes.
+    peak_memory: u64,
     stdout: Vec<u8>,
     stdout_overflowed: bool,
     log_tail: String,
@@ -288,11 +294,11 @@ fn run_in(
         }
         poll = (poll * 2).min(POLL_MAX);
     };
+    let peak_memory = child.peak_memory();
     tracing::debug!(
-        "witness execute {}: {code:?} after {:.2}s, job peak commit {} bytes",
+        "witness execute {}: {code:?} after {:.2}s, job peak commit {peak_memory} bytes",
         spec.name,
         started.elapsed().as_secs_f64(),
-        child.peak_memory()
     );
     // The worker is gone: everything it wrote is in the pipes. End the reads once they are drained,
     // and a write it never read.
@@ -308,6 +314,7 @@ fn run_in(
         timed_out,
         cancelled,
         memory_limit_hit,
+        peak_memory,
         stdout,
         stdout_overflowed,
         log_tail,
@@ -338,6 +345,7 @@ mod tests {
             timed_out: false,
             cancelled: false,
             memory_limit_hit: false,
+            peak_memory: 0,
             stdout: Vec::new(),
             stdout_overflowed: false,
             log_tail: "tail".into(),

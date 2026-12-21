@@ -260,6 +260,18 @@ pub struct Sp1Execute {
 /// execution, which every SP1 card proves (a bundle's results are keyed by po2).
 pub const SP1_PO2: u8 = 0;
 
+/// The host peak an SP1 execute is charged by: the launcher's figure, or the worker's if higher
+/// (`with_launcher_peak`), and the sandbox's cap when neither measured anything. Never 0, which the
+/// claim gate would read as 'unknown, do not gate' and so skip the check that the prove's execution
+/// fits beside the warm sp1-gpu-server.
+pub fn sp1_execute_peak(measured: u64, memory_cap: u64) -> u64 {
+    if measured == 0 {
+        memory_cap
+    } else {
+        measured
+    }
+}
+
 /// Whether `proof_system_id` is one whose witness jobs the SP1 workers execute and prove:
 /// `sp1.groth16.v1` (never `sp1.plonk.v1`, not served).
 pub fn is_sp1_proof_system(proof_system_id: B256) -> bool {
@@ -2112,7 +2124,7 @@ pub async fn simulate_witness_job(
                 cycles: resp.cycles,
                 // SP1 writes no segments: its prove executes again in memory.
                 segment_bytes: 0,
-                peak_host_bytes: resp.peak_host_bytes,
+                peak_host_bytes: sp1_execute_peak(resp.peak_host_bytes, sp1.memory_bytes),
                 sys_rand_draws: None,
             };
             (
@@ -2213,6 +2225,15 @@ pub async fn simulate_witness_job(
         elf_sha256: Some(hold.sha256()),
         proof_system_id: d.proofSystemId,
         proof_nonce,
+        // The cap the prove's execution runs under, and the peak it is charged by (SP1 only: a
+        // risc0 record is written as before).
+        max_guest_cycles: sp1.is_some().then_some(limits.maxGuestCycles),
+        execute_peak_bytes: sp1.is_some().then(|| {
+            runs.iter()
+                .map(|(r, _)| r.peak_host_bytes)
+                .max()
+                .unwrap_or(0)
+        }),
     };
     let bundle = {
         let record = record.clone();
@@ -2253,6 +2274,14 @@ mod tests {
     use super::*;
     use zkminer_chain::auction::risc_zero_groth16_v1_id;
     use zkminer_prover_protocol::WitnessExecutePo2;
+
+    /// An SP1 execute is charged what was measured, or its sandbox's cap when nothing was: never
+    /// 0, which the claim gate reads as 'do not gate'.
+    #[test]
+    fn an_sp1_execute_that_measured_nothing_is_charged_its_cap() {
+        assert_eq!(sp1_execute_peak(3 << 30, 16 << 30), 3 << 30);
+        assert_eq!(sp1_execute_peak(0, 16 << 30), 16 << 30);
+    }
 
     fn descriptor(expected: B256, fields: B256, assigned: Address) -> JobDescriptor {
         JobDescriptor {

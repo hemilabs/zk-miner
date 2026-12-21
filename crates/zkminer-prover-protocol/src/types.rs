@@ -742,6 +742,24 @@ pub struct WitnessProve {
     /// Appended last, as bincode is positional.
     #[serde(default)]
     pub proof_nonce: Option<[u32; 4]>,
+    /// The cap the job was simulated under, in SP1 proving-cost units: its `maxGuestCycles`, which
+    /// the sandboxed execute was given ([`Sp1WitnessExecuteRequest::max_cycles`]). An SP1 worker's
+    /// execution before the proof stops where that one did ([`sp1_witness_instruction_cap`]) and
+    /// judges the cost against it, never under its own `ZKMINER_SP1_EXECUTE_MAX_CYCLES`: the proof
+    /// accepts exactly what the simulation accepted. Required for an SP1 witness proof; `None` for a
+    /// risc0 one (its worker ignores it). Part of protocol 22, after `proof_nonce`.
+    #[serde(default)]
+    pub max_cycles: Option<u64>,
+}
+
+/// The instruction cap an SP1 witness execution stops at, for a cap of `max_cycles` in proving-cost
+/// units: the sandboxed simulation's and the prove worker's re-execution's, one function so the two
+/// never differ. SP1 counts its own `max_cycles` in instructions, and gas is at least ~0.89 of the
+/// instruction count on code without precompiles (more with them), so an execution within the cost
+/// cap never reaches twice it in instructions: the executor stops a runaway guest there, and the cost
+/// cap itself is judged on the report.
+pub const fn sp1_witness_instruction_cap(max_cycles: u64) -> u64 {
+    max_cycles.saturating_mul(2)
 }
 
 /// `JournalDiverged.exit_kind` / [`WitnessExecutePo2`]`.exit_kind`: how a risc0 guest ended
