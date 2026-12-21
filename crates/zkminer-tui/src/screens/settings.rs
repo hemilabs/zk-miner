@@ -1477,14 +1477,17 @@ pub fn settings_activate(state: &mut MinerState) -> SettingsAction {
     match state.settings_ui.active_section {
         SettingsSection::Devices => {
             toggle_device(state);
+            save_device_toggles(state);
             SettingsAction::None
         }
         SettingsSection::Backends => {
             toggle_backend(state);
+            save_device_toggles(state);
             SettingsAction::None
         }
         SettingsSection::DeviceGrid => {
             toggle_grid_cell(state);
+            save_device_toggles(state);
             SettingsAction::None
         }
         SettingsSection::Parameters => settings_adjust_right(state),
@@ -1816,6 +1819,30 @@ fn adjust_clock(ts: &mut GpuTuningState, dir: i32, is_core: bool) -> bool {
 // ---------------------------------------------------------------------------
 // Toggle helpers
 // ---------------------------------------------------------------------------
+
+/// The device and backend toggles as `~/.zkminer/devices.toml` keeps them.
+pub fn device_toggles(state: &MinerState) -> zkminer_config::devices::DeviceToggles {
+    let rs = &state.runtime_settings;
+    zkminer_config::devices::DeviceToggles {
+        disabled_devices: rs.disabled_devices.iter().cloned().collect(),
+        disabled_backends: rs.disabled_backends.iter().cloned().collect(),
+        disabled_pairs: rs.disabled_device_backends.iter().cloned().collect(),
+    }
+}
+
+/// Save the toggles to [`MinerState::devices_file`] (when set), so the next start applies them; a
+/// failure is logged and the toggle still holds for this session.
+fn save_device_toggles(state: &mut MinerState) {
+    let Some(path) = state.devices_file.clone() else {
+        return;
+    };
+    if let Err(e) = device_toggles(state).save(&path) {
+        state.add_log(
+            crate::state::LogLevel::Warn,
+            format!("{e:#}: the toggle holds until the miner stops"),
+        );
+    }
+}
 
 fn toggle_device(state: &mut MinerState) {
     let idx = state.settings_ui.row_index;
@@ -2204,5 +2231,36 @@ mod scroll_tests {
         assert!(out.contains("Session only"), "{out}");
         assert!(out.contains("Parameters"), "{out}");
         assert!(out.contains("above"), "{out}");
+    }
+
+    /// A backend toggle is saved to `devices.toml` (when the miner set where), and turning it back
+    /// on saves that too; with no file set (a mock run) nothing is written.
+    #[test]
+    fn backend_toggles_are_saved_to_the_devices_file() {
+        use super::{device_toggles, settings_activate};
+        use crate::state::{MinerState, SettingsSection};
+        let dir = std::env::temp_dir().join(format!("zkminer-tui-devices-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("devices.toml");
+        let mut st = MinerState::default();
+        st.settings_ui.active_section = SettingsSection::Backends;
+        st.settings_ui.row_index = 1; // sp1
+        settings_activate(&mut st);
+        assert!(st.runtime_settings.disabled_backends.contains("sp1"));
+        assert!(!path.exists(), "saved without a devices file");
+        st.devices_file = Some(path.clone());
+        settings_activate(&mut st); // back on
+        settings_activate(&mut st); // off again
+        let saved = zkminer_config::devices::DeviceToggles::load(&path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved, device_toggles(&st));
+        assert!(saved.disabled_backends.contains("sp1"));
+        settings_activate(&mut st);
+        let saved = zkminer_config::devices::DeviceToggles::load(&path)
+            .unwrap()
+            .unwrap();
+        assert!(saved.is_empty(), "{saved:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

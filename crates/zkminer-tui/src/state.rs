@@ -753,6 +753,9 @@ pub struct MinerState {
     // Settings
     pub runtime_settings: RuntimeSettings,
     pub settings_ui: SettingsUiState,
+    /// Where the Settings screen saves its device and backend toggles (`~/.zkminer/devices.toml`,
+    /// applied at the next start); `None`: not saved (a mock run, a test).
+    pub devices_file: Option<std::path::PathBuf>,
 
     // GPU tuning
     pub gpu_tuning: Vec<GpuTuningState>,
@@ -1415,6 +1418,7 @@ impl Default for MinerState {
             block_just_updated: false,
             runtime_settings: RuntimeSettings::default(),
             settings_ui: SettingsUiState::default(),
+            devices_file: None,
             gpu_tuning: Vec::new(),
             gpu_tuning_bench_before: None,
             gpu_tuning_bench_result: None,

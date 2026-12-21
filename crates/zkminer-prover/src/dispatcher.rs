@@ -2202,7 +2202,7 @@ impl Drop for ProvingWatchdog {
 
 /// Compound key for a worker slot.
 /// With device_index: `"backend:gpu_tag:idx"`, without: `"backend:gpu_tag"`.
-fn slot_key(backend: &str, gpu_tag: &str, device_index: Option<u32>) -> String {
+pub(crate) fn slot_key(backend: &str, gpu_tag: &str, device_index: Option<u32>) -> String {
     match device_index {
         Some(idx) => format!("{backend}:{gpu_tag}:{idx}"),
         None => format!("{backend}:{gpu_tag}"),
@@ -2311,7 +2311,24 @@ pub fn check_workers(
     explicit_binaries: &HashMap<String, PathBuf>,
     search_dirs: &[PathBuf],
 ) -> WorkerSurvey {
-    let survey = crate::discovery::survey_workers(explicit_binaries, search_dirs, &|_| {});
+    check_selected_workers(
+        explicit_binaries,
+        search_dirs,
+        &crate::discovery::DeviceSelection::default(),
+    )
+}
+
+/// [`check_workers`] for the devices and backends `selection` keeps, as `discover_and_spawn` would
+/// start them; its warnings are logged.
+pub fn check_selected_workers(
+    explicit_binaries: &HashMap<String, PathBuf>,
+    search_dirs: &[PathBuf],
+    selection: &crate::discovery::DeviceSelection,
+) -> WorkerSurvey {
+    let mut survey = crate::discovery::survey_workers(explicit_binaries, search_dirs, &|_| {});
+    for warning in selection.apply(&mut survey.workers) {
+        tracing::warn!("{warning}");
+    }
     let slots = survey
         .workers
         .into_iter()
@@ -4704,6 +4721,9 @@ pub struct WorkerPool {
     /// When set, `discover_and_spawn` starts workers for these backends only (see
     /// [`Self::only_backends`]).
     only_backends: Option<HashSet<String>>,
+    /// `[prover] devices`, `exclude_devices` and `backends`: the workers discovery keeps
+    /// ([`Self::select_devices`]).
+    device_selection: crate::discovery::DeviceSelection,
     /// Told what `discover_and_spawn` is doing, for a startup display.
     progress: Option<Box<dyn Fn(String) + Send + Sync>>,
     /// When set, `discover_and_spawn` starts the dedicated measure pools only, and no prove worker
@@ -6112,6 +6132,7 @@ impl WorkerPool {
             last_measure_eviction: Mutex::new(None),
             inflight_measures: Mutex::new(HashMap::new()),
             only_backends: None,
+            device_selection: crate::discovery::DeviceSelection::default(),
             progress: None,
             measure_only: false,
             owner: Mutex::new(crate::metal_sizing::OwnerTierState::default()),
@@ -6803,6 +6824,12 @@ impl WorkerPool {
         self.only_backends = Some(backends.into_iter().map(Into::into).collect());
     }
 
+    /// Start workers only for the devices and backends `selection` keeps (`[prover] devices`,
+    /// `exclude_devices`, `backends`). The default keeps every one.
+    pub fn select_devices(&mut self, selection: crate::discovery::DeviceSelection) {
+        self.device_selection = selection;
+    }
+
     /// Build GPU environment variables for a given gpu_tag, PCI bus ID, and device index.
     ///
     /// CUDA uses PCI bus IDs with CUDA_DEVICE_ORDER=PCI_BUS_ID.
@@ -7229,6 +7256,21 @@ impl WorkerPool {
         let mut discovered = survey.workers;
         if let Some(only) = &self.only_backends {
             discovered.retain(|w| only.contains(&w.backend));
+        }
+        for warning in self.device_selection.apply(&mut discovered) {
+            tracing::warn!("{warning}");
+        }
+        // Once per process: a user's own *_VISIBLE_DEVICES chooses nothing here.
+        static VISIBILITY_WARNED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        let overridden =
+            crate::discovery::visibility_overrides(&discovered, |v| std::env::var(v).ok());
+        if !overridden.is_empty()
+            && !VISIBILITY_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            for warning in overridden {
+                tracing::warn!("{warning}");
+            }
         }
         let mut connected = Vec::new();
         // Binary path of the first SP1 worker seen, used to spawn the dedicated measure worker below.

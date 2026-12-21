@@ -1,4 +1,5 @@
 pub mod config;
+pub mod devices;
 pub mod env;
 pub mod pq;
 pub mod wallet;

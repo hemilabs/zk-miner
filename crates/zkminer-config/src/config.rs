@@ -654,6 +654,19 @@ pub struct ProverConfig {
         skip_serializing_if = "is_default_status_line_secs"
     )]
     pub status_line_secs: u64,
+    /// The devices to prove on, by benchmark device id (`gpu0`, `gpu1`, … for NVIDIA cards,
+    /// `gpu-rocm0` for AMD, `gpu-intel0` for Intel, `gpu-metal0` for the Apple GPU, `cpu` for the
+    /// CPU provers; the log and `zkminer doctor` list them). Empty (the default): every device
+    /// found. A device left out gets no worker. Not written when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<String>,
+    /// Devices to leave out, by the same ids; wins over `devices`. Not written when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_devices: Vec<String>,
+    /// The backends to start workers for (`risc0`, `sp1`, `openvm`). Empty (the default): every
+    /// backend found. Not written when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backends: Vec<String>,
     /// The Keccak STARK ids' `pq_*` keys: their pricing and claim gate, and the session uploader
     /// (see [`crate::pq::PqConfig`]).
     #[serde(flatten)]
@@ -784,6 +797,9 @@ impl Default for ProverConfig {
             max_locked_stake_fraction: default_max_locked_stake_fraction(),
             refuse_nonactive_programs: false,
             status_line_secs: default_status_line_secs(),
+            devices: Vec::new(),
+            exclude_devices: Vec::new(),
+            backends: Vec::new(),
             pq: crate::pq::PqConfig::default(),
             unknown: BTreeMap::new(),
         }
@@ -889,6 +905,9 @@ const PROVER_KEYS: &[&str] = &[
     "max_locked_stake_fraction",
     "refuse_nonactive_programs",
     "status_line_secs",
+    "devices",
+    "exclude_devices",
+    "backends",
 ];
 
 /// `value` serialized to a TOML table (what the file would hold).

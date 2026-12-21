@@ -1198,6 +1198,44 @@ fn refuse_nonactive_from(env: Option<&str>, configured: bool) -> bool {
         .unwrap_or(configured)
 }
 
+/// Turn off, among the workers started, what `~/.zkminer/devices.toml` (the Settings screen's
+/// toggles, saved there) says, and have the screen save to it. An unreadable file is warned about
+/// and ignored (everything stays on).
+fn apply_device_toggles(s: &mut zkminer_tui::state::MinerState, path: &std::path::Path) {
+    s.devices_file = Some(path.to_path_buf());
+    match zkminer_config::devices::DeviceToggles::load(path) {
+        Ok(None) => {}
+        Ok(Some(t)) => {
+            if !t.is_empty() {
+                let off: Vec<String> = t
+                    .disabled_devices
+                    .iter()
+                    .cloned()
+                    .chain(t.disabled_backends.iter().cloned())
+                    .chain(t.disabled_pairs.iter().map(|(d, b)| format!("{b} on {d}")))
+                    .collect();
+                let line = format!(
+                    "{} turns off: {} (the Settings screen's toggles; delete the file to turn them \
+                     back on)",
+                    path.display(),
+                    off.join(", ")
+                );
+                tracing::info!("{line}");
+                s.add_log_logged(LogLevel::Info, line);
+            }
+            let rs = &mut s.runtime_settings;
+            rs.disabled_devices.extend(t.disabled_devices);
+            rs.disabled_backends.extend(t.disabled_backends);
+            rs.disabled_device_backends.extend(t.disabled_pairs);
+        }
+        Err(e) => {
+            let line = format!("{e:#}: ignored, every device and backend is on");
+            tracing::warn!("{line}");
+            s.add_log_logged(LogLevel::Warn, line);
+        }
+    }
+}
+
 /// A WARN for each dangerous override set in this process's environment
 /// (`zkminer_config::env::DANGEROUS_OVERRIDES`): each turns off a check that protects the stake or
 /// the host, and should not outlive the reason it was set.
@@ -4580,6 +4618,11 @@ pub async fn run(
             .collect(),
         benchmark_timeout,
     );
+    // `[prover] devices`, `exclude_devices`, `backends`: the workers discovery starts. The
+    // dashboard's toggles (`~/.zkminer/devices.toml`) then turn some of these off at start.
+    pool.select_devices(zkminer_prover::discovery::DeviceSelection::from_config(
+        &config.prover,
+    ));
     // Each card's SP1 shard-size cap, recorded when a job that ran out of GPU memory there
     // proved at a smaller size.
     pool.use_sp1_shard_caps(zkminer_prover::sp1_shard_caps::default_path());
@@ -4799,6 +4842,11 @@ pub async fn run(
         // As the brain and the witness runtime take it: under 60 is 60.
         s.runtime_settings.proving_timeout_secs = config.prover.proving_timeout_secs().max(60);
         s.runtime_settings.risc0_job_po2_config = config.prover.risc0_job_po2.clone();
+        // The Settings screen's device and backend toggles, kept from the last session.
+        apply_device_toggles(
+            &mut s,
+            &zkminer_config::devices::DeviceToggles::default_path(),
+        );
         // Default TRUE: every open-market job is journal-bound, and each is claimed only when the
         // journal its (program, input) measured satisfies its binding.
         s.runtime_settings.claim_predicate_jobs = config.chain.claim_predicate_jobs.unwrap_or(true);
