@@ -10762,10 +10762,12 @@ impl WorkerPool {
     /// backend has NO measure
     /// pool and the request falls back to a prove worker, nothing is charged at all, and a watchdog
     /// kill would group-kill that prove worker (an SP1 one with its `sp1-gpu-server`): a miner must not
-    /// call it then. Not registered as preemptible: only a process that proves nothing calls it
-    /// (`zkminer simulate`, whose pool is measure-only), so no committed proof can need its memory. A
-    /// worker found dead when the request is sent is the typed `MeasureWorkerGone`; one that dies
-    /// while deriving (not by the watchdog) is the typed `MeasureWorkerDied`.
+    /// call it then. An SP1 derivation on a dedicated measure worker is registered as a preemptible
+    /// measurement, as `execute_cycles` registers one: the miner derives a witness job's vkey before
+    /// the claim, beside committed proofs, and a claimed proof that cannot otherwise fit kills it
+    /// (the typed `MeasurePreempted`, nothing about the program). A risc0 derivation (milliseconds)
+    /// is not. A worker found dead when the request is sent is the typed `MeasureWorkerGone`; one that
+    /// dies while deriving (not by the watchdog or a preemptor) is the typed `MeasureWorkerDied`.
     pub fn derive_program_id(
         &self,
         backend: &str,
@@ -10826,13 +10828,49 @@ impl WorkerPool {
             None
         };
 
+        // An SP1 derivation on a measure worker is preemptible from here to its answer (see the
+        // docs): its setup traces the program for minutes beside whatever the host proves.
+        let preempt = Arc::new(AtomicBool::new(false));
+        let _inflight = (backend == zkminer_prover_protocol::BACKEND_SP1
+            && self.measure_workers.contains_key(backend))
+        .then(|| {
+            let info = InflightMeasure {
+                pid: entry.pid.clone(),
+                pid_starttime: entry.pid_starttime.clone(),
+                expected_pid: entry.pid.load(Ordering::Acquire),
+                expected_starttime: entry.pid_starttime.load(Ordering::Acquire),
+                generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
+                preempt: preempt.clone(),
+                host_bytes: _mem.as_ref().map(|r| r.bytes()).unwrap_or(0),
+                cancel: None,
+            };
+            self.inflight_measures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.to_string(), info);
+            InflightMeasureGuard {
+                pool: self,
+                key: key.to_string(),
+            }
+        });
+        let preempted = || {
+            preempt.load(Ordering::Acquire).then(|| {
+                anyhow::Error::new(zkminer_prover_protocol::types::MeasurePreempted {
+                    slot_key: key.to_string(),
+                })
+            })
+        };
+
         // The setup the derivation runs on, first and under its own bound, as in `execute_cycles`.
         if let Some(bound) = self
             .measure_setup_bound
             .filter(|_| backend == zkminer_prover_protocol::BACKEND_SP1)
             .filter(|_| self.measure_workers.contains_key(backend))
         {
-            if let Err(e) = self.set_up_measure_slot(key, &mut slot, entry, bound, None) {
+            if let Err(e) = self.set_up_measure_slot(key, &mut slot, entry, bound, Some(&preempt)) {
+                if let Some(p) = preempted() {
+                    return Err(p);
+                }
                 return Err(e.into_request_error(key));
             }
             entry.intentional_kill.store(false, Ordering::Release);
@@ -10847,6 +10885,9 @@ impl WorkerPool {
             // A closed pipe: the worker died while idle. Clear the slot so the next request revives
             // it (see the same arm in `execute_cycles`), and say so typed: nothing ran.
             Self::mark_slot_dead(&mut slot, entry);
+            if let Some(p) = preempted() {
+                return Err(p);
+            }
             return Err(anyhow::Error::new(
                 zkminer_prover_protocol::types::MeasureWorkerGone {
                     slot_key: key.to_string(),
@@ -10866,6 +10907,11 @@ impl WorkerPool {
         let response = match handle.recv_proof(request_id, &None) {
             Ok(r) => r,
             Err(e) => {
+                // A claimed proof took its memory: before the timeout, which can race it.
+                if let Some(p) = preempted() {
+                    Self::mark_slot_dead(&mut slot, entry);
+                    return Err(p);
+                }
                 if entry.intentional_kill.load(Ordering::Acquire) {
                     // Our own watchdog: a wall-clock timeout, not a crash.
                     Self::mark_slot_dead(&mut slot, entry);

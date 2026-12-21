@@ -983,9 +983,172 @@ pub(crate) fn short(id: B256) -> String {
     format!("{id}")[..10].to_string()
 }
 
+/// How many vkeys of SP1 ELFs this host has not derived before one caller may make it derive in
+/// [`SP1_VKEY_WINDOW`]: each costs minutes of an SP1 measure worker and its host-RAM charge.
+pub(crate) const SP1_VKEY_DERIVATIONS_PER_CALLER: usize = 3;
+/// The window [`SP1_VKEY_DERIVATIONS_PER_CALLER`] counts over.
+pub(crate) const SP1_VKEY_WINDOW: Duration = Duration::from_secs(3600);
+/// Derivations of one ELF that ended without an answer (the wall clock, or its worker died) before
+/// that is judged the ELF's: the derivation is a function of the bytes alone, so a repeat is not
+/// bad luck.
+pub(crate) const SP1_VKEY_FAILURES_BEFORE_VERDICT: u8 = 2;
+/// How long a failed ELF is remembered.
+pub(crate) const SP1_VKEY_FAILURE_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Bound on the callers and ELFs remembered.
+const SP1_VKEY_MAX_ENTRIES: usize = 4096;
+
+/// How an SP1 vkey derivation the budget admitted ended, for [`Sp1VkeyBudget::finish`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sp1VkeyEnd {
+    /// A vkey, or the worker refused the bytes (a verdict on them either way).
+    Answered,
+    /// The wall clock ran out or the worker died while deriving: counted against the ELF.
+    Failed,
+    /// It never ran to an answer for a reason that is not the ELF's (preempted by a claimed proof,
+    /// no worker free, aborted): neither the ELF's nor the caller's, whose budget gets it back.
+    NotRun,
+}
+
+/// The pre-claim derivations of new SP1 ELFs' vkeys (owner decision 5): one at a time (the other
+/// SP1 measure worker stays free for inline measurements, and two jobs of one ELF never derive it
+/// twice), at most [`SP1_VKEY_DERIVATIONS_PER_CALLER`] per caller per [`SP1_VKEY_WINDOW`], and an
+/// ELF whose derivation failed [`SP1_VKEY_FAILURES_BEFORE_VERDICT`] times is refused as the ELF's
+/// without deriving it again.
+#[derive(Debug, Default)]
+pub(crate) struct Sp1VkeyBudget {
+    in_flight: Option<B256>,
+    per_caller: HashMap<Address, Vec<std::time::Instant>>,
+    failures: HashMap<B256, (u8, std::time::Instant)>,
+}
+
+impl Sp1VkeyBudget {
+    /// Whether `caller`'s ELF `elf_hash` may be derived now (and if so it is counted and in
+    /// flight until [`Self::finish`]); otherwise the job's skip: the ELF's own verdict, or a
+    /// deferral.
+    pub(crate) fn admit(
+        &mut self,
+        caller: Address,
+        elf_hash: B256,
+        now: std::time::Instant,
+    ) -> Result<(), (SkipReason, String)> {
+        if let Some((n, at)) = self.failures.get(&elf_hash) {
+            if now.saturating_duration_since(*at) < SP1_VKEY_FAILURE_TTL
+                && *n >= SP1_VKEY_FAILURES_BEFORE_VERDICT
+            {
+                return Err((
+                    SkipReason::ElfImageIdMismatch,
+                    format!(
+                        "deriving the ELF's SP1 vkey failed {n} times (out of time, or its worker \
+                         died): not an ELF this host can prove"
+                    ),
+                ));
+            }
+        }
+        if self.in_flight.is_some() {
+            return Err((
+                SkipReason::HostBusy,
+                "another SP1 ELF's vkey is being derived".into(),
+            ));
+        }
+        let starts = self.per_caller.entry(caller).or_default();
+        starts.retain(|t| now.saturating_duration_since(*t) < SP1_VKEY_WINDOW);
+        if starts.len() >= SP1_VKEY_DERIVATIONS_PER_CALLER {
+            return Err((
+                SkipReason::HostBusy,
+                format!(
+                    "the caller had {} new SP1 ELFs' vkeys derived here in the last {} s",
+                    starts.len(),
+                    SP1_VKEY_WINDOW.as_secs()
+                ),
+            ));
+        }
+        starts.push(now);
+        self.in_flight = Some(elf_hash);
+        if self.per_caller.len() > SP1_VKEY_MAX_ENTRIES {
+            self.per_caller.retain(|c, s| {
+                *c == caller
+                    || s.iter()
+                        .any(|t| now.saturating_duration_since(*t) < SP1_VKEY_WINDOW)
+            });
+        }
+        Ok(())
+    }
+
+    /// The derivation [`Self::admit`] let `caller` start for `elf_hash` ended as `end`.
+    pub(crate) fn finish(
+        &mut self,
+        caller: Address,
+        elf_hash: B256,
+        end: Sp1VkeyEnd,
+        now: std::time::Instant,
+    ) {
+        if self.in_flight == Some(elf_hash) {
+            self.in_flight = None;
+        }
+        match end {
+            Sp1VkeyEnd::Answered => {
+                self.failures.remove(&elf_hash);
+            }
+            Sp1VkeyEnd::Failed => {
+                if self.failures.len() >= SP1_VKEY_MAX_ENTRIES {
+                    self.failures.retain(|_, (_, at)| {
+                        now.saturating_duration_since(*at) < SP1_VKEY_FAILURE_TTL
+                    });
+                }
+                let e = self.failures.entry(elf_hash).or_insert((0, now));
+                if now.saturating_duration_since(e.1) >= SP1_VKEY_FAILURE_TTL {
+                    *e = (0, now);
+                }
+                e.0 = e.0.saturating_add(1);
+                e.1 = now;
+            }
+            Sp1VkeyEnd::NotRun => {
+                if let Some(starts) = self.per_caller.get_mut(&caller) {
+                    starts.pop();
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One SP1 vkey derivation at a time, a few per caller per window (a start that never ran is
+    /// given back), and an ELF that failed twice is the ELF's verdict without a third try.
+    #[test]
+    fn sp1_vkey_derivations_are_bounded_per_caller_and_failures_are_remembered() {
+        let now = std::time::Instant::now();
+        let (a, b) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        let elf = |n: u8| B256::repeat_byte(n);
+        let mut g = Sp1VkeyBudget::default();
+        g.admit(a, elf(1), now).unwrap();
+        // One at a time, whoever asks.
+        assert_eq!(g.admit(b, elf(2), now).unwrap_err().0, SkipReason::HostBusy);
+        g.finish(a, elf(1), Sp1VkeyEnd::Answered, now);
+        // A caller's budget: what never ran is given back.
+        g.admit(a, elf(2), now).unwrap();
+        g.finish(a, elf(2), Sp1VkeyEnd::NotRun, now);
+        for n in 2..=3 {
+            g.admit(a, elf(n), now).unwrap();
+            g.finish(a, elf(n), Sp1VkeyEnd::Answered, now);
+        }
+        let over = g.admit(a, elf(4), now).unwrap_err();
+        assert_eq!(over.0, SkipReason::HostBusy, "{}", over.1);
+        // Another caller is not held by it, and the window moves on.
+        g.admit(b, elf(4), now).unwrap();
+        g.finish(b, elf(4), Sp1VkeyEnd::Answered, now);
+        let later = now + SP1_VKEY_WINDOW;
+        g.admit(a, elf(5), later).unwrap();
+        g.finish(a, elf(5), Sp1VkeyEnd::Failed, later);
+        // One failure is retried; the second is the ELF's, for any caller, until it expires.
+        g.admit(b, elf(5), later).unwrap();
+        g.finish(b, elf(5), Sp1VkeyEnd::Failed, later);
+        let judged = g.admit(b, elf(5), later).unwrap_err();
+        assert_eq!(judged.0, SkipReason::ElfImageIdMismatch);
+        assert!(g.admit(b, elf(5), later + SP1_VKEY_FAILURE_TTL).is_ok());
+    }
     use zkminer_witness::verdict::SkipReason::*;
 
     /// Runs `reasons` through `carry`/`plan_with` as the runtime records them; the last plan.

@@ -142,9 +142,9 @@ use super::policy::{
     pin_read_needs_time, proving_cutoff, rate_secs_left, reservation_wei, segment_need,
     session_cap_admits, short, tally_count, verdict_expires_at, verdict_plan, verdict_set_aside,
     watchdog_admits, ArtifactBudget, Blame, CardPlan, PinFacts, PinRead, ProvePlan,
-    ReservationInputs, POST_LOCK_CALLER_LIMIT, POST_LOCK_CLASSES, POST_LOCK_DEVICE_LIMIT,
-    POST_LOCK_TALLY_TTL_SECS, RISC0_CPU_CONSERVATIVE_CPS, SERVING_OFF_SET_ASIDE,
-    UNSERVED_SET_ASIDE, VERDICT_UNTIL_TERMINAL,
+    ReservationInputs, Sp1VkeyBudget, Sp1VkeyEnd, POST_LOCK_CALLER_LIMIT, POST_LOCK_CLASSES,
+    POST_LOCK_DEVICE_LIMIT, POST_LOCK_TALLY_TTL_SECS, RISC0_CPU_CONSERVATIVE_CPS,
+    SERVING_OFF_SET_ASIDE, UNSERVED_SET_ASIDE, VERDICT_UNTIL_TERMINAL,
 };
 use super::{known_class, note_class, Class, Route};
 use crate::journal::WitnessBundleRef;
@@ -767,6 +767,9 @@ pub(crate) struct WitnessRuntime {
     blame: Mutex<Blame>,
     /// Program ids derived so far, by (backend, keccak of the ELF).
     program_ids: Arc<Mutex<HashMap<(&'static str, B256), B256>>>,
+    /// The pre-claim derivations of new SP1 ELFs' vkeys: one at a time, a budget per caller, and
+    /// the ELFs whose derivation failed (`Sp1VkeyBudget`).
+    sp1_vkeys: Arc<Mutex<Sp1VkeyBudget>>,
     brain: Mutex<Option<BrainLink>>,
     sim_slots: Arc<tokio::sync::Semaphore>,
     classify_slots: Arc<tokio::sync::Semaphore>,
@@ -967,6 +970,7 @@ impl WitnessRuntime {
             verdict_until: Mutex::new(HashMap::new()),
             blame: Mutex::new(Blame::default()),
             program_ids: Arc::new(Mutex::new(HashMap::new())),
+            sp1_vkeys: Arc::new(Mutex::new(Sp1VkeyBudget::default())),
             brain: Mutex::new(None),
             sim_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SIMULATIONS)),
             classify_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CLASSIFICATIONS)),
@@ -2339,6 +2343,96 @@ impl WitnessRuntime {
             c.insert(key, id);
             Some(id)
         })
+    }
+
+    /// The vkey of a job's SP1 ELF before its builder runs (owner decision 5), as `program_id_fn`
+    /// derives it, but bounded for a requester's ELF: cached by the ELF's keccak; else derived only
+    /// as `Sp1VkeyBudget` admits it (one at a time, a budget per caller, an ELF that failed twice is
+    /// the ELF's verdict), on an SP1 measure worker where it is preemptible by a claimed proof, and
+    /// given up between tries once `token` fires or the miner stops.
+    async fn derive_sp1_vkey(
+        &self,
+        caller: Address,
+        elf: Vec<u8>,
+        token: &AbortToken,
+    ) -> Result<B256, (SkipReason, String)> {
+        use zkminer_prover_protocol::types as t;
+        let backend = zkminer_prover_protocol::BACKEND_SP1;
+        let hash = keccak256(&elf);
+        if let Some(id) = lock(&self.program_ids).get(&(backend, hash)) {
+            return Ok(*id);
+        }
+        fn busy(why: &str) -> (SkipReason, String) {
+            (SkipReason::HostBusy, why.to_string())
+        }
+        let pool = zkminer_prover::engine::worker_pool()
+            .filter(|p| p.measure_worker_count(backend).is_some_and(|n| n > 0))
+            .ok_or_else(|| busy("no SP1 measure worker derives the ELF's vkey"))?;
+        lock(&self.sp1_vkeys).admit(caller, hash, Instant::now())?;
+        // Everything after the admission runs on the blocking thread, its end recorded there: a
+        // pipeline that drops this future (an abort) leaves a derivation running, which must keep
+        // its place until it is over.
+        let (budget, cache, token) = (
+            self.sp1_vkeys.clone(),
+            self.program_ids.clone(),
+            token.clone(),
+        );
+        blocking(move || {
+            let end = |e: Sp1VkeyEnd| lock(&budget).finish(caller, hash, e, Instant::now());
+            let deadline = Instant::now() + SP1_VKEY_TIMEOUT;
+            let e = loop {
+                if token.is_aborted() || shutting_down() {
+                    end(Sp1VkeyEnd::NotRun);
+                    return Err(busy(
+                        "the SP1 vkey derivation was given up (the job was aborted, or the miner is stopping)",
+                    ));
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                match pool.derive_program_id(backend, &elf, Some(left.max(Duration::from_secs(5)))) {
+                    Ok(d) => {
+                        end(Sp1VkeyEnd::Answered);
+                        let id = B256::from(d.program_id);
+                        let mut c = lock(&cache);
+                        if c.len() >= 1024 {
+                            c.clear();
+                        }
+                        c.insert((backend, hash), id);
+                        return Ok(id);
+                    }
+                    Err(e) => {
+                        let wait = e.downcast_ref::<t::MeasureSlotsBusy>().is_some()
+                            || e.downcast_ref::<t::MeasurePreempted>().is_some()
+                            || e.downcast_ref::<t::HostMemoryShortage>().is_some_and(|h| !h.attempted)
+                            || e.downcast_ref::<t::MeasureWorkerGone>().is_some();
+                        if wait && Instant::now() + IMAGE_ID_RETRY < deadline {
+                            std::thread::sleep(IMAGE_ID_RETRY);
+                            continue;
+                        }
+                        break e;
+                    }
+                }
+            };
+            tracing::warn!("witness: deriving an SP1 ELF's vkey failed: {e:#}");
+            if e.downcast_ref::<t::ProgramIdRefused>().is_some() {
+                end(Sp1VkeyEnd::Answered);
+                return Err((
+                    SkipReason::ElfImageIdMismatch,
+                    "the ELF is not one SP1 derives a vkey for".to_string(),
+                ));
+            }
+            // The derivation is a function of the bytes alone: a wall clock or a death while
+            // deriving counts against the ELF (twice and it is the ELF's verdict).
+            if e.downcast_ref::<t::MeasureWallClockTimeout>().is_some()
+                || e.downcast_ref::<t::MeasureWorkerDied>().is_some()
+            {
+                end(Sp1VkeyEnd::Failed);
+            } else {
+                end(Sp1VkeyEnd::NotRun);
+            }
+            Err(busy("the ELF's SP1 vkey could not be derived now"))
+        })
+        .await
+        .map_err(|e| (SkipReason::HostInternal, format!("{e:#}")))?
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6105,6 +6199,15 @@ impl PipelineHooks for Hooks {
                 Ok(Err(e)) => return Err((SkipReason::ElfUnavailable, format!("{e:#}"))),
                 Err(_) => return Err((SkipReason::ElfUnavailable, "ELF fetch timed out".into())),
             };
+            // A requester's new SP1 ELF: bounded as `derive_sp1_vkey` says.
+            if is_sp1_proof_system(self.gate.proof_system_id) {
+                let id = rt
+                    .derive_sp1_vkey(self.gate.caller, elf.clone(), &self.token)
+                    .await?;
+                elf_image_id_outcome(Some(id), self.program_id, false)?;
+                *lock(&self.elf) = Some(elf.clone());
+                return Ok(elf);
+            }
             let (pidf, bytes, ps) = (rt.program_id_fn(), elf.clone(), self.gate.proof_system_id);
             let before = rt.image_id_unavailable.load(Ordering::SeqCst);
             let id = blocking(move || pidf(ps, &bytes))
