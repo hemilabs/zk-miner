@@ -592,6 +592,13 @@ pub struct ProverConfig {
     /// false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refuse_nonactive_programs: bool,
+    /// Seconds between the headless run's one-line status (`status: PROVING 2 · RPC ok · …`, the
+    /// dashboard's badge as a log line); 0 turns it off. Not written when the default.
+    #[serde(
+        default = "default_status_line_secs",
+        skip_serializing_if = "is_default_status_line_secs"
+    )]
+    pub status_line_secs: u64,
     /// The Keccak STARK ids' `pq_*` keys: their pricing and claim gate, and the session uploader
     /// (see [`crate::pq::PqConfig`]).
     #[serde(flatten)]
@@ -605,6 +612,14 @@ pub struct ProverConfig {
 
 fn default_max_locked_stake_fraction() -> f64 {
     0.5
+}
+
+fn default_status_line_secs() -> u64 {
+    60
+}
+
+fn is_default_status_line_secs(v: &u64) -> bool {
+    *v == default_status_line_secs()
 }
 
 fn default_skip_benchmark_gate() -> bool {
@@ -713,6 +728,7 @@ impl Default for ProverConfig {
             sp1_metal: None,
             max_locked_stake_fraction: default_max_locked_stake_fraction(),
             refuse_nonactive_programs: false,
+            status_line_secs: default_status_line_secs(),
             pq: crate::pq::PqConfig::default(),
             unknown: BTreeMap::new(),
         }
@@ -813,6 +829,7 @@ const PROVER_KEYS: &[&str] = &[
     "sp1_metal",
     "max_locked_stake_fraction",
     "refuse_nonactive_programs",
+    "status_line_secs",
 ];
 
 /// The keys a table reads; `None` is the top level.
@@ -1607,6 +1624,18 @@ mod validation_tests {
             let c = ZkMinerConfig::load_for(None, ConfigUse::Local).unwrap();
             assert!(c.source.is_none());
         }
+    }
+
+    /// The headless status line's interval: 60 s unless set, 0 turns it off, and the default is
+    /// not written.
+    #[test]
+    fn status_line_secs_defaults_to_a_minute_and_zero_is_off() {
+        let p = |text: &str| toml::from_str::<ProverConfig>(text).unwrap();
+        assert_eq!(p("").status_line_secs, 60);
+        assert_eq!(p("status_line_secs = 0").status_line_secs, 0);
+        assert!(p("status_line_secs = 0").unknown.is_empty());
+        let written = toml::to_string(&ProverConfig::default()).unwrap();
+        assert!(!written.contains("status_line_secs"), "{written}");
     }
 
     /// validate_for_chain names the file the config came from.
