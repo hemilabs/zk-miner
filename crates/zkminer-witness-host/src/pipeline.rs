@@ -4,9 +4,10 @@
 //!
 //! [`simulate_witness_job`] runs, in order:
 //!
-//! 1. **Static gates** (§5.3): the envelope decodes strictly; builder type 1 (WASM); the risc0
-//!    Groth16 proof system; a binding this host serves (FULL, FIELDS, the journal-prefix marker, NONE
-//!    only when assigned to this prover; never the SP1 proof-nonce marker); the limits within the
+//! 1. **Static gates** (§5.3): the envelope decodes strictly; builder type 1 (WASM); a proof system
+//!    served here (the risc0 ids, and `sp1.groth16.v1` when the host has an SP1 execute worker); a
+//!    binding this host serves (FULL, FIELDS, the journal-prefix marker, NONE only when assigned to
+//!    this prover; the SP1 proof-nonce marker for an SP1 job only); the limits within the
 //!    host's maxima (§7.1: `maxWitnessBytes` and `maxGuestCycles` reject, the builder-side limits
 //!    clamp); every capability provisioned by the broker; then run.rs's chain gates through
 //!    [`PipelineHooks::claimable`] (claimability `eth_call`, submission form, deployment, admission).
@@ -25,8 +26,16 @@
 //!    the sandboxed CPU worker run once at every po2 of the host's set, in its own cgroup, with
 //!    `maxGuestCycles` as its cycle cap. Every po2 must halt with 0 and commit the same journal of at
 //!    most 32,768 bytes, within `maxGuestCycles`, under an image id equal to `programId`.
+//!    An SP1 job ([`HostContext::sp1_execute`]) runs the SP1 worker's sandboxed execute once instead,
+//!    on `prefix ‖ W` (the journal-prefix marker) or on `W` with the job's proof nonce (the
+//!    proof-nonce marker: `getProofNonce(jobId, prover)`), `maxGuestCycles` in SP1 proving-cost units
+//!    (decision 4); it must exit 0 with public values of at most 32,768 bytes. Its one execution is
+//!    recorded at the pseudo-po2 [`SP1_PO2`]; its `programId` (the vkey hash) is checked when the ELF
+//!    is retained (and by the miner before the builder runs, `PipelineHooks::guest_elf`).
 //! 5. **Binding** (§7.2): the router's own check (`zkminer_chain::binding`) at every po2, with the
-//!    real prover address for prefix jobs.
+//!    real prover address for prefix jobs; for an SP1 job the journal part of it
+//!    (`check_statement_binding`: under the nonce marker FULL and FIELDS bind the whole journal, and
+//!    the seal's nonce word is the prove step's to check).
 //! 6. **Publish** (§15.1): the ELF retained under its image id, then the bundle record with every
 //!    field of §15.1, verified by the store against what was written, fsynced and renamed into place.
 //!
@@ -60,7 +69,8 @@ use alloy_sol_types::SolValue;
 use sha2::{Digest, Sha256};
 use zkminer_chain::auction::ProofSystem;
 use zkminer_chain::binding::{
-    check_journal_binding, marker, JOURNAL_PREFIX_MARKER, PROOF_NONCE_MARKER,
+    check_journal_binding, check_statement_binding, marker, proof_nonce, JOURNAL_PREFIX_MARKER,
+    PROOF_NONCE_MARKER,
 };
 use zkminer_chain::descriptor::compute_descriptor_hash;
 use zkminer_contracts::bindings::JobDescriptor;
@@ -69,11 +79,13 @@ use zkminer_prover::witness_exec::CgroupSpec;
 #[cfg(windows)]
 use zkminer_prover::witness_exec::ExecSpec;
 use zkminer_prover::witness_exec::{
-    run_witness_execute, witness_execute_build, ExecFlavour, WitnessExecError,
+    run_sp1_witness_execute, run_witness_execute, witness_execute_build, ExecFlavour,
+    WitnessExecError,
 };
 use zkminer_prover_protocol::{
-    sys_rand, WitnessExecuteFailure, WitnessExecuteRequest, WitnessExecuteResponse,
-    GUEST_EXIT_HALTED, RISC0_JOB_PO2_MAX, RISC0_JOB_PO2_MIN,
+    sys_rand, Sp1WitnessExecuteRequest, Sp1WitnessExecuteResponse, WitnessExecuteFailure,
+    WitnessExecuteRequest, WitnessExecuteResponse, GUEST_EXIT_HALTED, RISC0_JOB_PO2_MAX,
+    RISC0_JOB_PO2_MIN,
 };
 use zkminer_witness::binding::{guest_input_prefix, input_sha256, MAX_JOURNAL_BYTES, PREFIX_BYTES};
 use zkminer_witness::bundle::{BundleV1, GuestExit, Po2Result, BUNDLE_FORMAT_VERSION};
@@ -224,6 +236,34 @@ pub struct HostContext {
     pub program_id_fn: ProgramIdFn,
     /// Which unpinned bundles go first when the store needs room for a new one.
     pub eviction_value: EvictionValueFn,
+    /// The SP1 execute worker, when this host serves `sp1.groth16.v1` witness jobs: `None` refuses
+    /// them at the static gates. For an SP1 job [`HostContext::worker_builds`] are the SP1 prove
+    /// workers' ([`sp1_build_id`]), and `po2s`, `cycle_judging`'s po2s and the risc0 execute worker
+    /// are not used.
+    pub sp1_execute: Option<Sp1Execute>,
+}
+
+/// The SP1 execute worker of a host that serves SP1 witness jobs: `zkminer-prove-sp1` in its
+/// `--witness-execute` mode, in the execute worker's sandbox with [`ExecFlavour::Sp1`]'s limits.
+#[derive(Debug, Clone)]
+pub struct Sp1Execute {
+    pub binary: PathBuf,
+    /// Its build id from its handshake before any guest ran in it
+    /// ([`execute_worker_build_of`] with [`ExecFlavour::Sp1`]); a response naming another build
+    /// skips the job, as for risc0.
+    pub build: String,
+    /// `memory.max` of one execute (`[witness] sp1_execute_memory_bytes`).
+    pub memory_bytes: u64,
+}
+
+/// The po2 an SP1 bundle records its one execution at: SP1 shards on its own, so there is one
+/// execution, which every SP1 card proves (a bundle's results are keyed by po2).
+pub const SP1_PO2: u8 = 0;
+
+/// Whether `proof_system_id` is one whose witness jobs the SP1 workers execute and prove:
+/// `sp1.groth16.v1` (never `sp1.plonk.v1`, not served).
+pub fn is_sp1_proof_system(proof_system_id: B256) -> bool {
+    ProofSystem::from_id(proof_system_id) == Some(ProofSystem::Sp1Groth16)
 }
 
 /// How the execute step judges `maxGuestCycles` (§7.1: over the po2s the prover may use).
@@ -476,8 +516,8 @@ pub struct Simulated {
     pub limits: Limits,
     pub builder: BuilderStats,
     pub timings: Timings,
-    /// The execute worker's build ([`risc0_build_id`]), which the bundle records with the prove
-    /// workers'.
+    /// The execute worker's build ([`risc0_build_id`], or [`sp1_build_id`] for an SP1 job), which
+    /// the bundle records with the prove workers'.
     pub execute_build: String,
 }
 
@@ -584,7 +624,13 @@ struct Gated {
     envelope: Envelope,
     limits: Limits,
     prefix: Option<[u8; PREFIX_BYTES]>,
+    /// The host's po2 set (risc0), or `[SP1_PO2]` (SP1).
     po2s: Vec<u8>,
+    /// An SP1 job's execute worker; `None` for a risc0 job.
+    sp1: Option<Sp1Execute>,
+    /// The proof nonce of an SP1 job under the proof-nonce marker
+    /// (`getProofNonce(jobId, prover).limbs`): what it executes and is proven with.
+    proof_nonce: Option<[u32; 4]>,
 }
 
 /// How an envelope error is judged: malformed bytes, or well-formed but out of range.
@@ -606,12 +652,16 @@ pub fn envelope_reason(e: &EnvelopeError) -> SkipReason {
 }
 
 /// Whether this host serves the job's binding (§5.3): FULL, FIELDS and the journal-prefix marker;
-/// NONE (no `expectedJournalHash`, with or without the prefix) only when the job is assigned to this
-/// prover; never the SP1 proof-nonce marker, which binds a seal this host does not produce.
+/// NONE (no `expectedJournalHash`, with or without a marker) only when the job is assigned to this
+/// prover; the SP1 proof-nonce marker only for an SP1 job (the seal it binds is an SP1 proof's,
+/// proven with the job's nonce), never for a risc0 one.
 pub fn binding_served(d: &JobDescriptor, prover: Address) -> Result<(), &'static str> {
     match marker(d.journalFields) {
         None | Some(JOURNAL_PREFIX_MARKER) => {}
-        Some(PROOF_NONCE_MARKER) => return Err("the SP1 proof-nonce marker"),
+        Some(PROOF_NONCE_MARKER) if is_sp1_proof_system(d.proofSystemId) => {}
+        Some(PROOF_NONCE_MARKER) => {
+            return Err("the SP1 proof-nonce marker on a job that is not an SP1 one")
+        }
         Some(_) => return Err("an unknown journalFields marker"),
     }
     if d.expectedJournalHash == B256::ZERO && d.assignedProver != prover {
@@ -623,11 +673,17 @@ pub fn binding_served(d: &JobDescriptor, prover: Address) -> Result<(), &'static
 /// Whether witness jobs of `proof_system_id` are served (§5.3): the risc0 ids, whose guest is
 /// executed and proven by the risc0 workers: `risczero.groth16.v1`, the Keccak STARK id
 /// `risczero.keccak-stark.v1.r2` and the hybrid `risczero.groth16+keccak-stark.v1.r2` (one image
-/// id, one execution; only the proof's ending differs).
+/// id, one execution; only the proof's ending differs); and `sp1.groth16.v1`, executed and proven by
+/// the SP1 workers (on a host with an SP1 execute worker, [`HostContext::sp1_execute`]).
 pub fn proof_system_served(proof_system_id: B256) -> bool {
     matches!(
         ProofSystem::from_id(proof_system_id),
-        Some(ProofSystem::Risc0Groth16 | ProofSystem::Risc0KeccakStark | ProofSystem::Risc0Hybrid)
+        Some(
+            ProofSystem::Risc0Groth16
+                | ProofSystem::Risc0KeccakStark
+                | ProofSystem::Risc0Hybrid
+                | ProofSystem::Sp1Groth16
+        )
     )
 }
 
@@ -658,14 +714,19 @@ async fn static_gates(
     const S: Step = Step::StaticGates;
     let token = hooks.abort_token();
     let skip = |r, d: &str| Skip::new(r, S, d);
-    let po2s = host_po2s(&ctx.po2s).map_err(|e| skip(SkipReason::HostInternal, &e))?;
+    let d = job.descriptor;
+    let sp1_job = is_sp1_proof_system(d.proofSystemId);
+    let po2s = if sp1_job {
+        vec![SP1_PO2]
+    } else {
+        host_po2s(&ctx.po2s).map_err(|e| skip(SkipReason::HostInternal, &e))?
+    };
     if !(14..=18).contains(&ctx.keccak_po2) {
         return Err(skip(
             SkipReason::HostInternal,
             "the keccak po2 is outside 14..=18",
         ));
     }
-    let d = job.descriptor;
     if compute_descriptor_hash(d) != job.descriptor_hash {
         return Err(skip(
             SkipReason::HostInternal,
@@ -682,10 +743,20 @@ async fn static_gates(
     if !proof_system_served(d.proofSystemId) {
         return Err(skip(
             SkipReason::UnsupportedProofSystem,
-            "only risczero.groth16.v1, risczero.keccak-stark.v1.r2 and \
-             risczero.groth16+keccak-stark.v1.r2 are served",
+            "only risczero.groth16.v1, risczero.keccak-stark.v1.r2, \
+             risczero.groth16+keccak-stark.v1.r2 and sp1.groth16.v1 are served",
         ));
     }
+    let sp1 = match (sp1_job, &ctx.sp1_execute) {
+        (false, _) => None,
+        (true, Some(e)) => Some(e.clone()),
+        (true, None) => {
+            return Err(skip(
+                SkipReason::UnsupportedProofSystem,
+                "sp1.groth16.v1 is not served here: this host has no SP1 execute worker",
+            ))
+        }
+    };
     binding_served(d, job.prover).map_err(|why| skip(SkipReason::UnsupportedBinding, why))?;
     let limits = effective_limits(&envelope.job.limits, &ctx.host_maxima)
         .map_err(|e| skip(SkipReason::LimitsAboveHostMaxima, &e.to_string()))?;
@@ -728,11 +799,16 @@ async fn static_gates(
         .await?
         .map_err(|r| skip(r, "the chain gates (run.rs)"))?;
     let prefix = guest_input_prefix(d.journalFields, job.job_id, job.prover);
+    // The nonce the router holds the seal's word to, on the router proxy the job is on.
+    let proof_nonce = (sp1.is_some() && marker(d.journalFields) == Some(PROOF_NONCE_MARKER))
+        .then(|| proof_nonce(job.chain_id, job.router, job.job_id, job.prover).1);
     Ok(Gated {
         envelope,
         limits,
         prefix,
         po2s,
+        sp1,
+        proof_nonce,
     })
 }
 
@@ -1105,6 +1181,47 @@ pub fn check_execution(
     Ok(first.journal.clone())
 }
 
+/// Checks an SP1 execute response against the job (§5.2 steps 6–7, as [`check_execution`] for risc0):
+/// the guest exited with 0, cost at most `maxGuestCycles` (SP1 proving-cost units), and committed
+/// public values of at most 32,768 bytes, carried in full and hashing to what the worker reported.
+/// There is no image id to compare: the vkey hash is checked against `programId` when the ELF is
+/// retained. Returns the journal (the public values).
+pub fn check_execution_sp1(
+    resp: &Sp1WitnessExecuteResponse,
+    max_guest_cycles: u64,
+) -> Result<Vec<u8>, (SkipReason, String)> {
+    if resp.exit_code != 0 {
+        return Err((
+            SkipReason::GuestFailed,
+            format!("the guest exited with code {}", resp.exit_code),
+        ));
+    }
+    if !cycles::within_limit([resp.cycles], max_guest_cycles) {
+        return Err((
+            SkipReason::GuestCyclesAboveLimit,
+            format!(
+                "{} SP1 proving-cost units, maxGuestCycles {max_guest_cycles}",
+                resp.cycles
+            ),
+        ));
+    }
+    if resp.public_values_len as usize > MAX_JOURNAL_BYTES {
+        return Err((
+            SkipReason::JournalTooLarge,
+            format!("a {}-byte journal", resp.public_values_len),
+        ));
+    }
+    if resp.public_values.len() != resp.public_values_len as usize
+        || <[u8; 32]>::from(Sha256::digest(&resp.public_values)) != resp.public_values_sha256
+    {
+        return Err((
+            SkipReason::HostInternal,
+            "the SP1 execute's public values are not what it reported".to_string(),
+        ));
+    }
+    Ok(resp.public_values.clone())
+}
+
 /// How an execute that produced no response is judged.
 fn execute_reason(e: &WitnessExecError) -> SkipReason {
     use WitnessExecuteFailure as F;
@@ -1248,41 +1365,141 @@ async fn execute(
     cgroup_name: String,
     timeout: Duration,
 ) -> Result<WitnessExecuteResponse, ExecuteFailed> {
+    let binary = ctx.execute_binary.clone();
+    execute_in(
+        token,
+        ctx.cgroup_root.clone(),
+        cgroup_name,
+        ctx.execute_memory_bytes,
+        EXECUTE_PIDS_MAX,
+        move |sandbox| {
+            #[cfg(target_os = "linux")]
+            let r = run_witness_execute(
+                &binary,
+                &sandbox.root,
+                sandbox.spec,
+                &req,
+                w.as_fd(),
+                timeout,
+            );
+            #[cfg(windows)]
+            let r = run_witness_execute(
+                &binary,
+                sandbox.spec,
+                &req,
+                w.as_handle(),
+                timeout,
+                &sandbox.cancel,
+            );
+            drop(w);
+            r
+        },
+    )
+    .await
+}
+
+/// [`execute`] for an SP1 job: the SP1 worker of `sp1`, with its frames and its limits.
+async fn execute_sp1(
+    sp1: &Sp1Execute,
+    cgroup_root: &Path,
+    token: &AbortToken,
+    req: Sp1WitnessExecuteRequest,
+    w: File,
+    cgroup_name: String,
+    timeout: Duration,
+) -> Result<Sp1WitnessExecuteResponse, ExecuteFailed> {
+    let binary = sp1.binary.clone();
+    execute_in(
+        token,
+        cgroup_root.to_path_buf(),
+        cgroup_name,
+        sp1.memory_bytes,
+        SP1_EXECUTE_PIDS_MAX,
+        move |sandbox| {
+            #[cfg(target_os = "linux")]
+            let r = run_sp1_witness_execute(
+                &binary,
+                &sandbox.root,
+                sandbox.spec,
+                &req,
+                w.as_fd(),
+                timeout,
+            );
+            #[cfg(windows)]
+            let r = run_sp1_witness_execute(
+                &binary,
+                sandbox.spec,
+                &req,
+                w.as_handle(),
+                timeout,
+                &sandbox.cancel,
+            );
+            drop(w);
+            r
+        },
+    )
+    .await
+}
+
+/// What one execute runs in: on Linux a cgroup of its own under `root`, on Windows a job object
+/// whose waiter kills it once `cancel` is set.
+struct ExecSandbox {
+    #[cfg(target_os = "linux")]
+    root: PathBuf,
+    #[cfg(target_os = "linux")]
+    spec: CgroupSpec,
+    #[cfg(windows)]
+    spec: ExecSpec,
+    #[cfg(windows)]
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Runs one sandboxed execute (`run`, given its sandbox) on a thread of its own (the worker's
+/// `PR_SET_PDEATHSIG` is tied to the spawning thread, which stays until the worker is gone), killing
+/// its cgroup (Windows: its job) when the token fires.
+async fn execute_in<T: Send + 'static>(
+    token: &AbortToken,
+    cgroup_root: PathBuf,
+    cgroup_name: String,
+    memory_max: u64,
+    pids_max: u32,
+    run: impl FnOnce(ExecSandbox) -> Result<T, WitnessExecError> + Send + 'static,
+) -> Result<T, ExecuteFailed> {
     const S: Step = Step::Execute;
     #[cfg(target_os = "linux")]
-    let kill_path = ctx.cgroup_root.join(&cgroup_name).join("cgroup.kill");
+    let kill_path = cgroup_root.join(&cgroup_name).join("cgroup.kill");
     #[cfg(target_os = "linux")]
-    let spec = CgroupSpec {
-        name: cgroup_name,
-        memory_max: ctx.execute_memory_bytes,
-        pids_max: EXECUTE_PIDS_MAX,
-        cpu_max: None,
-        cpu_weight: SIMULATION_CPU_WEIGHT,
+    let sandbox = ExecSandbox {
+        root: cgroup_root,
+        spec: CgroupSpec {
+            name: cgroup_name,
+            memory_max,
+            pids_max,
+            cpu_max: None,
+            cpu_weight: SIMULATION_CPU_WEIGHT,
+        },
     };
-    // Windows: no cgroup to kill by path; the worker's waiter polls `cancel` and kills its job.
+    // Windows: no cgroup to kill by path; the worker's waiter polls `cancel` and kills its job. A
+    // job is held to one process, whatever its threads.
     #[cfg(windows)]
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[cfg(windows)]
-    let spec = ExecSpec {
-        name: cgroup_name,
-        memory_max: ctx.execute_memory_bytes,
-        cpu_weight: SIMULATION_CPU_WEIGHT_WINDOWS,
+    let sandbox = {
+        let _ = (cgroup_root, pids_max);
+        ExecSandbox {
+            spec: ExecSpec {
+                name: cgroup_name,
+                memory_max,
+                cpu_weight: SIMULATION_CPU_WEIGHT_WINDOWS,
+            },
+            cancel: cancel.clone(),
+        }
     };
-    #[cfg(windows)]
-    let worker_cancel = cancel.clone();
-    let (binary, root) = (ctx.execute_binary.clone(), ctx.cgroup_root.clone());
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("witness-execute".into())
         .spawn(move || {
-            #[cfg(target_os = "linux")]
-            let r = run_witness_execute(&binary, &root, spec, &req, w.as_fd(), timeout);
-            #[cfg(windows)]
-            let r = {
-                let _ = root;
-                run_witness_execute(&binary, spec, &req, w.as_handle(), timeout, &worker_cancel)
-            };
-            drop(w);
+            let r = run(sandbox);
             let _ = tx.send(r);
         })
         .map_err(|e| {
@@ -1535,6 +1752,52 @@ pub async fn execute_once(
     execute(ctx, token, req, file, name, timeout).await
 }
 
+/// One SP1 execution of bytes the caller holds, outside a pipeline run, as [`ExecuteOnce`] is for
+/// risc0: the request [`simulate_witness_job`] makes for an SP1 job.
+pub struct ExecuteOnceSp1<'a> {
+    pub elf: &'a [u8],
+    /// The journal prefix ([`guest_input_prefix`]), when the job carries the prefix marker.
+    pub prefix: Option<[u8; PREFIX_BYTES]>,
+    /// The proof nonce (`getProofNonce(jobId, prover).limbs`), when it carries the nonce marker.
+    pub proof_nonce: Option<[u32; 4]>,
+    /// In SP1 proving-cost units.
+    pub max_cycles: u64,
+    /// The wall clock; past it the worker's cgroup (Windows: its job) is killed.
+    pub timeout: Duration,
+}
+
+/// Runs [`ExecuteOnceSp1`] on `w` (sealed as the execute worker takes it) in the SP1 execute worker
+/// `sp1`, and returns its response unjudged: the caller applies [`check_execution_sp1`] and the
+/// binding. Windows: `cgroup_root` is unused.
+pub async fn execute_once_sp1(
+    sp1: &Sp1Execute,
+    cgroup_root: &Path,
+    token: &AbortToken,
+    w: &[u8],
+    spec: &ExecuteOnceSp1<'_>,
+) -> Result<Sp1WitnessExecuteResponse, ExecuteFailed> {
+    static N: AtomicU64 = AtomicU64::new(0);
+    const S: Step = Step::Execute;
+    let (input, w_len) = input_sha256(spec.prefix.as_ref(), w)
+        .map_err(|e| Skip::new(SkipReason::HostInternal, S, format!("hashing W: {e}")))?;
+    let file = sealed_memfd("zkminer-w", w)
+        .map_err(|e| Skip::new(SkipReason::HostInternal, S, format!("sealing W: {e}")))?;
+    let req = Sp1WitnessExecuteRequest {
+        elf: spec.elf.to_vec(),
+        prefix: spec.prefix.map(|p| p.to_vec()).unwrap_or_default(),
+        w_len,
+        input_sha256: input.0,
+        proof_nonce: spec.proof_nonce,
+        max_cycles: Some(spec.max_cycles),
+    };
+    let name = format!(
+        "wexec-sp1-once-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    );
+    execute_sp1(sp1, cgroup_root, token, req, file, name, spec.timeout).await
+}
+
 // ---------------------------------------------------------------------------------------------
 // The pipeline.
 
@@ -1558,6 +1821,8 @@ pub async fn simulate_witness_job(
         limits,
         prefix,
         po2s,
+        sp1,
+        proof_nonce,
     } = static_gates(ctx, job, hooks).await?;
     let fetched_elf;
     let elf: &[u8] = match job.elf {
@@ -1571,7 +1836,7 @@ pub async fn simulate_witness_job(
     };
     timings.static_gates = started.elapsed();
     let job_key = attempt_key(job);
-    tracing::info!(job = %job.job_id, attempt = %short(job_key), ?po2s, prefix = prefix.is_some(), "witness job: static gates passed");
+    tracing::info!(job = %job.job_id, attempt = %short(job_key), ?po2s, prefix = prefix.is_some(), sp1 = sp1.is_some(), nonce = proof_nonce.is_some(), "witness job: static gates passed");
 
     // 2. The builder artifact.
     check_abort(token, Step::Artifact)?;
@@ -1723,21 +1988,89 @@ pub async fn simulate_witness_job(
             "the sealed W is not what was written",
         ));
     }
-    let seed = sys_rand::risc0_seed(&program_id.0, &input.0);
-    let req = WitnessExecuteRequest {
-        elf: elf.to_vec(),
-        prefix: prefix.map(|p| p.to_vec()).unwrap_or_default(),
-        w_len,
-        input_sha256: input.0,
-        sys_rand_seed: seed,
-        po2s: po2s.clone(),
-        keccak_po2: ctx.keccak_po2,
-        max_cycles: Some(limits.maxGuestCycles),
-    };
-    let (resp, po2s) = match &ctx.cycle_judging {
-        CycleJudging::EveryPo2 => {
-            let resp = execute(
-                ctx,
+    // (each run's facts, its journal's sha256) per po2 executed, the journal, the execute's build.
+    let (runs, journal, execute_build): (Vec<(ExecutedPo2, B256)>, Vec<u8>, String) = match &sp1 {
+        None => {
+            let seed = sys_rand::risc0_seed(&program_id.0, &input.0);
+            let req = WitnessExecuteRequest {
+                elf: elf.to_vec(),
+                prefix: prefix.map(|p| p.to_vec()).unwrap_or_default(),
+                w_len,
+                input_sha256: input.0,
+                sys_rand_seed: seed,
+                po2s: po2s.clone(),
+                keccak_po2: ctx.keccak_po2,
+                max_cycles: Some(limits.maxGuestCycles),
+            };
+            let (resp, po2s) = match &ctx.cycle_judging {
+                CycleJudging::EveryPo2 => {
+                    let resp = execute(
+                        ctx,
+                        token,
+                        req,
+                        w_file,
+                        format!("wexec-{}", short(job_key)),
+                        ctx.execute_timeout,
+                    )
+                    .await
+                    .map_err(|f| f.skip)?;
+                    (resp, po2s)
+                }
+                CycleJudging::PerPo2 { required } => {
+                    execute_per_po2(
+                        ctx,
+                        hooks,
+                        &req,
+                        &w_file,
+                        job_key,
+                        &po2s,
+                        required,
+                        limits.maxGuestCycles,
+                    )
+                    .await?
+                }
+            };
+            let journal = check_execution(&resp, &po2s, program_id, limits.maxGuestCycles)
+                .map_err(|(r, d)| Skip::new(r, E, d))?;
+            // The build recorded is the handshake's, never what the process that ran the guest says
+            // of itself.
+            if risc0_build_id(&resp.sdk_version, &resp.worker_version) != ctx.execute_build {
+                return Err(Skip::new(
+                    SkipReason::HostInternal,
+                    E,
+                    "the execute worker named a build other than its handshake's (was its binary replaced?)",
+                ));
+            }
+            let runs = resp
+                .results
+                .iter()
+                .map(|r| {
+                    (
+                        ExecutedPo2 {
+                            po2: u32::from(r.po2),
+                            cycles: r.cycles,
+                            segment_bytes: r.segment_bytes,
+                            peak_host_bytes: r.peak_host_bytes,
+                            sys_rand_draws: r.sys_rand_draws,
+                        },
+                        B256::from(r.journal_sha256),
+                    )
+                })
+                .collect();
+            (runs, journal, ctx.execute_build.clone())
+        }
+        Some(sp1) => {
+            let req = Sp1WitnessExecuteRequest {
+                elf: elf.to_vec(),
+                prefix: prefix.map(|p| p.to_vec()).unwrap_or_default(),
+                w_len,
+                input_sha256: input.0,
+                proof_nonce,
+                max_cycles: Some(limits.maxGuestCycles),
+            };
+            let resp = match execute_sp1(
+                sp1,
+                &ctx.cgroup_root,
                 token,
                 req,
                 w_file,
@@ -1745,35 +2078,51 @@ pub async fn simulate_witness_job(
                 ctx.execute_timeout,
             )
             .await
-            .map_err(|f| f.skip)?;
-            (resp, po2s)
-        }
-        CycleJudging::PerPo2 { required } => {
-            execute_per_po2(
-                ctx,
-                hooks,
-                &req,
-                &w_file,
-                job_key,
-                &po2s,
-                required,
-                limits.maxGuestCycles,
+            {
+                Ok(r) => r,
+                Err(f) => {
+                    if matches!(ctx.cycle_judging, CycleJudging::PerPo2 { .. })
+                        && f.skip.reason() == Some(SkipReason::GuestCyclesAboveLimit)
+                    {
+                        hooks.executed_po2(SP1_PO2, None);
+                    }
+                    return Err(f.skip);
+                }
+            };
+            let journal = check_execution_sp1(&resp, limits.maxGuestCycles).map_err(|(r, d)| {
+                if r == SkipReason::GuestCyclesAboveLimit
+                    && matches!(ctx.cycle_judging, CycleJudging::PerPo2 { .. })
+                {
+                    hooks.executed_po2(SP1_PO2, None);
+                }
+                Skip::new(r, E, d)
+            })?;
+            if matches!(ctx.cycle_judging, CycleJudging::PerPo2 { .. }) {
+                hooks.executed_po2(SP1_PO2, Some(resp.cycles));
+            }
+            if sp1_build_id(&resp.sdk_version, &resp.worker_version) != sp1.build {
+                return Err(Skip::new(
+                    SkipReason::HostInternal,
+                    E,
+                    "the SP1 execute worker named a build other than its handshake's (was its binary replaced?)",
+                ));
+            }
+            let run = ExecutedPo2 {
+                po2: u32::from(SP1_PO2),
+                cycles: resp.cycles,
+                // SP1 writes no segments: its prove executes again in memory.
+                segment_bytes: 0,
+                peak_host_bytes: resp.peak_host_bytes,
+                sys_rand_draws: None,
+            };
+            (
+                vec![(run, B256::from(resp.public_values_sha256))],
+                journal,
+                sp1.build.clone(),
             )
-            .await?
         }
     };
-    let journal = check_execution(&resp, &po2s, program_id, limits.maxGuestCycles)
-        .map_err(|(r, d)| Skip::new(r, E, d))?;
     timings.execute = t.elapsed();
-    // The build recorded is the handshake's, never what the process that ran the guest says of itself.
-    if risc0_build_id(&resp.sdk_version, &resp.worker_version) != ctx.execute_build {
-        return Err(Skip::new(
-            SkipReason::HostInternal,
-            E,
-            "the execute worker named a build other than its handshake's (was its binary replaced?)",
-        ));
-    }
-    let execute_build = ctx.execute_build.clone();
     let mut worker_builds: Vec<String> = ctx
         .worker_builds
         .iter()
@@ -1783,12 +2132,19 @@ pub async fn simulate_witness_job(
     worker_builds.sort();
     worker_builds.dedup();
     let execute_ms_per_po2 =
-        (timings.execute.as_millis() as u64).div_ceil(po2s.len().max(1) as u64);
+        (timings.execute.as_millis() as u64).div_ceil(runs.len().max(1) as u64);
 
-    // 5. The binding at every po2, as the router judges it, with the real prover.
+    // 5. The binding at every po2, as the router judges it, with the real prover. An SP1 job: the
+    //    journal's part of it (its seal's nonce word, under the nonce marker, is checked before its
+    //    fulfil).
     const BI: Step = Step::Binding;
-    for r in &resp.results {
-        check_journal_binding(d, &journal, job.job_id, job.prover).map_err(|m| {
+    for (r, _) in &runs {
+        let bound = if sp1.is_some() {
+            check_statement_binding(d, &journal, job.job_id, job.prover)
+        } else {
+            check_journal_binding(d, &journal, job.job_id, job.prover)
+        };
+        bound.map_err(|m| {
             Skip::new(
                 SkipReason::BindingMismatch,
                 BI,
@@ -1821,17 +2177,7 @@ pub async fn simulate_witness_job(
             e => store_skip(&e, P),
         })?
     };
-    let per_po2: Vec<ExecutedPo2> = resp
-        .results
-        .iter()
-        .map(|r| ExecutedPo2 {
-            po2: u32::from(r.po2),
-            cycles: r.cycles,
-            segment_bytes: r.segment_bytes,
-            peak_host_bytes: r.peak_host_bytes,
-            sys_rand_draws: r.sys_rand_draws,
-        })
-        .collect();
+    let per_po2: Vec<ExecutedPo2> = runs.iter().map(|(r, _)| *r).collect();
     let journal_hex = hex::encode(&journal);
     let record = BundleV1 {
         format_version: BUNDLE_FORMAT_VERSION,
@@ -1843,13 +2189,12 @@ pub async fn simulate_witness_job(
         submit_tx_hash: job.submit_tx_hash,
         prefix: prefix.is_some(),
         image_id: program_id,
-        po2_results: resp
-            .results
+        po2_results: runs
             .iter()
-            .map(|r| Po2Result {
-                po2: u32::from(r.po2),
+            .map(|(r, journal_sha256)| Po2Result {
+                po2: r.po2,
                 journal_hex: journal_hex.clone(),
-                journal_sha256: B256::from(r.journal_sha256),
+                journal_sha256: *journal_sha256,
                 cycles: r.cycles,
                 exit: GuestExit::Halted(0),
                 segment_bytes: r.segment_bytes,
@@ -1867,7 +2212,7 @@ pub async fn simulate_witness_job(
         execute_ms_per_po2: Some(execute_ms_per_po2),
         elf_sha256: Some(hold.sha256()),
         proof_system_id: d.proofSystemId,
-        proof_nonce: None,
+        proof_nonce,
     };
     let bundle = {
         let record = record.clone();
@@ -1930,14 +2275,20 @@ mod tests {
         w
     }
 
-    /// The risc0 ids are served (one execution, three endings); SP1, OpenVM, retired and unknown
-    /// ids are not.
+    /// The risc0 ids are served (one execution, three endings) and `sp1.groth16.v1`; SP1 PLONK,
+    /// OpenVM, retired and unknown ids are not.
     #[test]
     fn served_proof_systems() {
         for p in ProofSystem::ALL {
             assert_eq!(
                 proof_system_served(p.id()),
-                p.backend() == "risc0",
+                p.backend() == "risc0" || p == ProofSystem::Sp1Groth16,
+                "{}",
+                p.label()
+            );
+            assert_eq!(
+                is_sp1_proof_system(p.id()),
+                p == ProofSystem::Sp1Groth16,
                 "{}",
                 p.label()
             );
@@ -1969,7 +2320,7 @@ mod tests {
         );
         assert!(
             binding_served(&descriptor(h, slot0(PROOF_NONCE_MARKER), me), me).is_err(),
-            "SP1 nonce"
+            "the SP1 nonce marker on a risc0 job"
         );
         assert!(
             binding_served(&descriptor(B256::ZERO, B256::ZERO, Address::ZERO), me).is_err(),
@@ -1989,6 +2340,117 @@ mod tests {
             me
         )
         .is_err());
+    }
+
+    /// An SP1 job's bindings (owner decision 2): the prefix marker, the nonce marker (FULL or FIELDS
+    /// over the whole journal), FULL, FIELDS, and NONE only when assigned here, with or without a
+    /// marker.
+    #[test]
+    fn served_sp1_bindings() {
+        let me = Address::repeat_byte(7);
+        let h = B256::repeat_byte(3);
+        let sp1 = |expected, fields, assigned| JobDescriptor {
+            proofSystemId: zkminer_chain::auction::sp1_groth16_v1_id(),
+            ..descriptor(expected, fields, assigned)
+        };
+        let mut nonce_fields = slot0(PROOF_NONCE_MARKER);
+        nonce_fields.0[4..8].copy_from_slice(&[0, 0, 0, 8]);
+        for (d, what) in [
+            (sp1(h, B256::ZERO, Address::ZERO), "FULL"),
+            (sp1(h, slot0(32), Address::ZERO), "FIELDS"),
+            (
+                sp1(h, slot0(JOURNAL_PREFIX_MARKER), Address::ZERO),
+                "prefix",
+            ),
+            (
+                sp1(h, slot0(PROOF_NONCE_MARKER), Address::ZERO),
+                "nonce + FULL",
+            ),
+            (sp1(h, nonce_fields, Address::ZERO), "nonce + FIELDS"),
+            (sp1(B256::ZERO, B256::ZERO, me), "NONE assigned to us"),
+            (
+                sp1(B256::ZERO, slot0(PROOF_NONCE_MARKER), me),
+                "nonce, NONE assigned to us",
+            ),
+        ] {
+            assert!(binding_served(&d, me).is_ok(), "{what}");
+        }
+        for (d, what) in [
+            (sp1(B256::ZERO, B256::ZERO, Address::ZERO), "open NONE"),
+            (
+                sp1(B256::ZERO, slot0(PROOF_NONCE_MARKER), Address::ZERO),
+                "open NONE, nonce",
+            ),
+            (
+                sp1(
+                    B256::ZERO,
+                    slot0(PROOF_NONCE_MARKER),
+                    Address::repeat_byte(8),
+                ),
+                "another's",
+            ),
+        ] {
+            assert!(binding_served(&d, me).is_err(), "{what}");
+        }
+        // SP1 PLONK is not SP1 Groth16: its nonce-marker jobs are not served either.
+        let plonk = JobDescriptor {
+            proofSystemId: zkminer_chain::auction::sp1_plonk_v1_id(),
+            ..descriptor(h, slot0(PROOF_NONCE_MARKER), Address::ZERO)
+        };
+        assert!(binding_served(&plonk, me).is_err());
+    }
+
+    fn sp1_resp(public_values: &[u8], cycles: u64) -> Sp1WitnessExecuteResponse {
+        Sp1WitnessExecuteResponse {
+            public_values: public_values.to_vec(),
+            public_values_len: public_values.len() as u32,
+            public_values_sha256: Sha256::digest(public_values).into(),
+            exit_code: 0,
+            cycles,
+            peak_host_bytes: 1,
+            sdk_version: "sp1-sdk 6.1.0".into(),
+            worker_version: "0.1.0".into(),
+        }
+    }
+
+    /// An SP1 execution is judged as a risc0 one is: exit 0, the cap in proving-cost units, the
+    /// journal cap, and public values that are what the worker said they are.
+    #[test]
+    fn sp1_execution_checks() {
+        let ok = sp1_resp(b"pv", 1_000);
+        assert_eq!(check_execution_sp1(&ok, 1_000).unwrap(), b"pv");
+        assert_eq!(
+            check_execution_sp1(&ok, 999).unwrap_err().0,
+            SkipReason::GuestCyclesAboveLimit
+        );
+        let mut failed = ok.clone();
+        failed.exit_code = 1;
+        assert_eq!(
+            check_execution_sp1(&failed, 1 << 30).unwrap_err().0,
+            SkipReason::GuestFailed
+        );
+        let mut big = sp1_resp(b"", 1);
+        big.public_values_len = MAX_JOURNAL_BYTES as u32 + 1;
+        assert_eq!(
+            check_execution_sp1(&big, 1 << 30).unwrap_err().0,
+            SkipReason::JournalTooLarge
+        );
+        let mut at_cap = sp1_resp(&vec![7; MAX_JOURNAL_BYTES], 1);
+        assert_eq!(
+            check_execution_sp1(&at_cap, 1 << 30).unwrap().len(),
+            MAX_JOURNAL_BYTES
+        );
+        at_cap.public_values_sha256 = [0; 32];
+        assert_eq!(
+            check_execution_sp1(&at_cap, 1 << 30).unwrap_err().0,
+            SkipReason::HostInternal
+        );
+        let mut short = sp1_resp(b"pv", 1);
+        short.public_values_len = 3;
+        assert_eq!(
+            check_execution_sp1(&short, 1 << 30).unwrap_err().0,
+            SkipReason::HostInternal
+        );
     }
 
     #[test]

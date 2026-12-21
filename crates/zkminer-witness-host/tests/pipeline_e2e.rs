@@ -17,7 +17,10 @@
 //! ```
 //!
 //! `ZKMINER_TEST_RISC0_CPU_WORKER` may name a prebuilt `zkminer-prove-risc0-cpu`; otherwise it is
-//! built into this test's target dir. The tests run one at a time (they share the delegated cgroup
+//! built into this test's target dir. The SP1 cases need a prebuilt `zkminer-prove-sp1`
+//! (`ZKMINER_TEST_SP1_WORKER`, built with its guests) and the SP1 fibonacci guest's ELF
+//! (`ZKMINER_TEST_SP1_FIBONACCI_ELF`; it reads one u32 `n` from its input and commits `fib(n)`, as
+//! the risc0 one does); they are skipped without them. The tests run one at a time (they share the delegated cgroup
 //! root, and the abort test watches it).
 //!
 //! Linux only (cgroups, Landlock, seccomp); see `windows_builder_e2e.rs` for Windows.
@@ -34,10 +37,11 @@ use std::time::{Duration, Instant};
 use alloy_primitives::{keccak256, Address, B256};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use zkminer_chain::auction::risc_zero_groth16_v1_id;
-use zkminer_chain::binding::full_hash;
+use zkminer_chain::auction::{risc_zero_groth16_v1_id, sp1_groth16_v1_id};
+use zkminer_chain::binding::{full_hash, proof_nonce, JOURNAL_PREFIX_MARKER, PROOF_NONCE_MARKER};
 use zkminer_chain::descriptor::compute_descriptor_hash;
 use zkminer_contracts::bindings::JobDescriptor;
+use zkminer_prover::witness_exec::ExecFlavour;
 use zkminer_witness::envelope::{
     encode_envelope, encode_evm_rpc_config, Capability, HostMaxima, Limits, WitnessJobV1,
     CLASS_EVM_RPC_V1, METHOD_SET_STATE_READ,
@@ -48,9 +52,10 @@ use zkminer_witness_broker::client::ArtifactCharge;
 use zkminer_witness_host::abort::{AbortReason, AbortToken};
 use zkminer_witness_host::broker_proc::BrokerProcess;
 use zkminer_witness_host::pipeline::{
-    descriptor_hash_of_abi, eviction_by_age, execute_worker_build, program_id_for,
-    simulate_witness_job, sys_rand_rule, ArtifactOrigin, CycleJudging, HookFuture, HostContext,
-    JobInput, PipelineHooks, ProgramIdFn, Simulated, Skip, Step,
+    descriptor_hash_of_abi, eviction_by_age, execute_worker_build, execute_worker_build_of,
+    program_id_for, simulate_witness_job, sys_rand_rule, verify_bundle, ArtifactOrigin,
+    CycleJudging, HookFuture, HostContext, JobInput, PipelineHooks, ProgramIdFn, Simulated, Skip,
+    Sp1Execute, Step, SP1_PO2,
 };
 use zkminer_witness_host::spawner::Spawner;
 use zkminer_witness_sandbox::{delegated_root, landlock_abi, SandboxError, MIN_LANDLOCK_ABI};
@@ -249,6 +254,21 @@ fn fibonacci() -> &'static (Vec<u8>, B256) {
         (std::fs::read(&path).unwrap(), id)
     })
 }
+
+/// The SP1 worker and its fibonacci guest, when both are named (see the module docs).
+fn sp1_bins() -> Option<&'static (PathBuf, Vec<u8>)> {
+    static SP1: OnceLock<Option<(PathBuf, Vec<u8>)>> = OnceLock::new();
+    SP1.get_or_init(|| {
+        let worker = std::env::var_os("ZKMINER_TEST_SP1_WORKER")?;
+        let elf = std::env::var_os("ZKMINER_TEST_SP1_FIBONACCI_ELF")?;
+        Some((PathBuf::from(worker), std::fs::read(elf).unwrap()))
+    })
+    .as_ref()
+}
+
+/// The program id the SP1 cases' jobs name (the test's program-id function vouches for it: a vkey
+/// derivation is SP1's `setup`, minutes on the CPU, and the miner's to run before the pipeline).
+const SP1_VKEY: B256 = B256::repeat_byte(0x5b);
 
 fn fib(n: u32) -> u64 {
     let (mut a, mut b) = (0u64, 1u64);
@@ -550,7 +570,11 @@ impl Env {
         anvil.mine(40).await;
 
         let known = elf.clone();
+        let sp1_known = sp1_bins().map(|(_, e)| e.clone());
         let program_id_fn: ProgramIdFn = Arc::new(move |ps: B256, b: &[u8]| {
+            if ps == sp1_groth16_v1_id() {
+                return (sp1_known.as_deref() == Some(b)).then_some(SP1_VKEY);
+            }
             (ps == risc_zero_groth16_v1_id() && b == known.as_slice()).then_some(image_id)
         });
         // The execute worker's build, from its handshake before any guest ran in it, as the runtime
@@ -558,6 +582,21 @@ impl Env {
         let execute_build = execute_worker_build(&bins.worker, &root, Duration::from_secs(60))
             .await
             .unwrap();
+        let sp1_execute = match sp1_bins() {
+            Some((worker, _)) => Some(Sp1Execute {
+                build: execute_worker_build_of(
+                    ExecFlavour::Sp1,
+                    worker,
+                    &root,
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap(),
+                binary: worker.clone(),
+                memory_bytes: 16 << 30,
+            }),
+            None => None,
+        };
         let ctx = HostContext {
             spawner,
             broker: broker.client.clone(),
@@ -576,6 +615,7 @@ impl Env {
             max_artifact_bytes: 4 << 20,
             program_id_fn,
             eviction_value: eviction_by_age(),
+            sp1_execute,
         };
         Some(Env {
             anvil,
@@ -606,6 +646,8 @@ struct Spec {
     limits: Limits,
     expected: B256,
     fields: B256,
+    /// An `sp1.groth16.v1` job of the SP1 fibonacci guest (programId [`SP1_VKEY`]).
+    sp1: bool,
 }
 
 fn anvil_source(chain_id: u64) -> Capability {
@@ -654,6 +696,16 @@ impl Env {
                 &fib(n).to_le_bytes(),
             ),
             fields: B256::ZERO,
+            sp1: false,
+        }
+    }
+
+    /// [`Env::full`] for the SP1 fibonacci guest.
+    fn sp1_full(&self, n: u32) -> Spec {
+        Spec {
+            expected: full_hash(sp1_groth16_v1_id(), SP1_VKEY, &fib(n).to_le_bytes()),
+            sp1: true,
+            ..self.full(n)
         }
     }
 
@@ -666,9 +718,14 @@ impl Env {
             sources: s.sources.clone(),
             limits: s.limits.clone(),
         };
+        let (program_id, proof_system_id) = if s.sp1 {
+            (SP1_VKEY, sp1_groth16_v1_id())
+        } else {
+            (self.image_id(), risc_zero_groth16_v1_id())
+        };
         JobDescriptor {
-            programId: self.image_id(),
-            proofSystemId: risc_zero_groth16_v1_id(),
+            programId: program_id,
+            proofSystemId: proof_system_id,
             callbackContract: Address::ZERO,
             assignedProver: Address::ZERO,
             tag: B256::ZERO,
@@ -692,7 +749,11 @@ impl Env {
             prover: self.prover,
             chain_id: ANVIL_CHAIN,
             router: self.router,
-            elf: Some(&fibonacci().0),
+            elf: Some(if s.sp1 {
+                &sp1_bins().expect("an SP1 case without the SP1 worker").1
+            } else {
+                &fibonacci().0
+            }),
             artifact: None,
             current_block: block,
         };
@@ -721,6 +782,11 @@ impl Env {
             .filter(|n| n.starts_with("builder-") || n.starts_with("wexec-"))
             .collect()
     }
+}
+
+/// `journalFields` with `marker` in slot 0.
+fn marked(marker: u32) -> B256 {
+    slots(&[marker])
 }
 
 fn verdict(r: &Result<Simulated, Skip>) -> (SkipReason, Step, String) {
@@ -1134,4 +1200,106 @@ fn an_abort_mid_builder_kills_the_runner() {
         // An aborted attempt never consults the chain gates again, and a new token works afresh.
         assert_eq!(hooks.claimable_calls(), 1);
     })
+}
+
+/// An SP1 job under the proof-nonce marker (decision 2: stdin = `W` alone, proven with the job's
+/// nonce, FULL over the whole journal) runs the SP1 worker's sandboxed execute once and publishes a
+/// format-3 bundle at the pseudo-po2 0 that names `sp1.groth16.v1` and the nonce
+/// `getProofNonce(jobId, prover)` it executed with; the store reads it back verified under the SP1
+/// program id. Under the journal-prefix marker the guest runs on `prefix ‖ W` (here it reads its `n`
+/// from the prefix and commits no prefix: a binding mismatch, nothing published). A host without an
+/// SP1 execute worker refuses SP1 jobs at the static gates, before any builder runs.
+#[test]
+fn sp1_witness_jobs_publish_a_format_3_bundle_or_skip_by_binding() {
+    serial(|| async {
+        if sp1_bins().is_none() {
+            skip(
+                "sp1",
+                "ZKMINER_TEST_SP1_WORKER or ZKMINER_TEST_SP1_FIBONACCI_ELF unset",
+            );
+            return;
+        }
+        let Some(mut env) = Env::start("sp1").await else {
+            return;
+        };
+        let mut spec = env.sp1_full(1000);
+        spec.job_id = keccak256("sp1-nonce-job");
+        spec.fields = marked(PROOF_NONCE_MARKER);
+        let hooks = Hooks::new();
+        let (d, r) = env.run(&spec, &hooks).await;
+        let sim = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(sim.journal, fib(1000).to_le_bytes());
+        assert_eq!((sim.w_len, sim.prefix), (4, false));
+        assert_eq!(
+            sim.per_po2.iter().map(|p| p.po2).collect::<Vec<_>>(),
+            vec![u32::from(SP1_PO2)]
+        );
+        assert!(sim.per_po2[0].cycles > 0 && sim.per_po2[0].segment_bytes == 0);
+        let rec = &sim.record;
+        assert_eq!(
+            rec.format_version,
+            zkminer_witness::bundle::BUNDLE_FORMAT_VERSION
+        );
+        assert_eq!(rec.proof_system_id, sp1_groth16_v1_id());
+        assert_eq!(rec.image_id, SP1_VKEY);
+        assert_eq!(
+            rec.proof_nonce,
+            Some(proof_nonce(ANVIL_CHAIN, env.router, spec.job_id, env.prover).1)
+        );
+        assert_eq!(
+            rec.input_sha256,
+            B256::from(<[u8; 32]>::from(Sha256::digest(1000u32.to_le_bytes())))
+        );
+        let sp1_build = env.ctx.sp1_execute.as_ref().unwrap().build.clone();
+        assert!(sp1_build.starts_with("sp1/"), "{sp1_build}");
+        assert_eq!(sim.execute_build, sp1_build);
+        assert!(rec.worker_builds.contains(&sp1_build));
+        assert!(!rec.worker_builds.contains(&env.ctx.execute_build));
+        let (read, elf) = verify_bundle(&env.ctx.store, &sim.bundle, &env.ctx.program_id_fn)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(&read, rec);
+        assert_eq!(elf, sp1_bins().unwrap().1);
+        assert_eq!(
+            env.ctx
+                .store
+                .latest(spec.job_id, compute_descriptor_hash(&d), env.prover)
+                .unwrap(),
+            sim.bundle
+        );
+
+        // The prefix marker: the guest reads n = 20 from the prefix's first word.
+        let mut spec = env.sp1_full(1000);
+        spec.job_id = B256::repeat_byte(0x44);
+        spec.job_id.0[..4].copy_from_slice(&20u32.to_le_bytes());
+        spec.fields = marked(JOURNAL_PREFIX_MARKER);
+        let (d, r) = env.run(&spec, &Hooks::new()).await;
+        let (reason, step, _) = verdict(&r);
+        assert_eq!((reason, step), (SkipReason::BindingMismatch, Step::Binding));
+        assert!(matches!(
+            env.ctx
+                .store
+                .latest(spec.job_id, compute_descriptor_hash(&d), env.prover),
+            Err(StoreError::Missing { .. })
+        ));
+
+        // No SP1 execute worker: refused before the chain gates and the builder.
+        env.ctx.sp1_execute = None;
+        let mut spec = env.sp1_full(10);
+        spec.job_id = keccak256("sp1-unserved");
+        let hooks = Hooks::new();
+        let (d, r) = env.run(&spec, &hooks).await;
+        let (reason, step, _) = verdict(&r);
+        assert_eq!(
+            (reason, step),
+            (SkipReason::UnsupportedProofSystem, Step::StaticGates)
+        );
+        assert_eq!(hooks.claimable_calls(), 0);
+        assert!(matches!(
+            env.ctx
+                .store
+                .latest(spec.job_id, compute_descriptor_hash(&d), env.prover),
+            Err(StoreError::Missing { .. })
+        ));
+        assert!(env.leftover_sandboxes().is_empty());
+    });
 }

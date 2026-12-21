@@ -2129,6 +2129,7 @@ impl WitnessRuntime {
             max_artifact_bytes: MAX_ARTIFACT_BYTES,
             program_id_fn: self.program_id_fn(),
             eviction_value: eviction_by_age(),
+            sp1_execute: None,
         }
     }
 

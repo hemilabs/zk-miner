@@ -803,6 +803,8 @@ impl SimHost {
             max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
             program_id_fn,
             eviction_value: eviction_by_age(),
+            // SP1 witness jobs are not simulated here yet: they are refused at the static gates.
+            sp1_execute: None,
         }
     }
 }
