@@ -12796,6 +12796,9 @@ async fn miner_brain(
                              terms were priced",
                             short_id(jid)
                         );
+                        // Its segment reservation and collateral admission were taken above; a job
+                        // that never reaches in_flight has nothing else that gives them back.
+                        undo_commit_admission(jid);
                         declines.note(jid, "Keccak STARK terms changed");
                         continue;
                     }
@@ -21069,9 +21072,52 @@ fn spawn_recovery_actions(
     }
 }
 
+/// Gives back what the inline commit step took for `jid` (its segment-disk reservation and its
+/// collateral admission) when its claim is then not sent this tick. Both are otherwise freed only for
+/// jobs that reach `in_flight` (the done channel and CARDS_FREED): a dropped job would keep its
+/// segment bytes reserved for the life of the process, until risc0 claims no longer fit.
+fn undo_commit_admission(jid: B256) {
+    segment_disk::release(jid);
+    collateral::forget(jid);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A job dropped after the commit step's segment reservation and collateral admission gives
+    /// both back: another job's segments and the program's share are free again.
+    #[test]
+    fn a_job_dropped_after_its_commit_admission_gives_it_back() {
+        let _turn = collateral::registry_turn();
+        let (jid, other) = (B256::repeat_byte(0xd1), B256::repeat_byte(0xd2));
+        let exposure = |c| collateral::Exposure {
+            program: B256::repeat_byte(0xd3),
+            submitter: alloy::primitives::Address::repeat_byte(0xd4),
+            collateral: c,
+        };
+        let caps = collateral::Caps {
+            job: Some(100),
+            stake: None,
+            chain: None,
+        };
+        segment_disk::reserve(jid, 1 << 30);
+        assert_eq!(
+            collateral::admit(jid, exposure(100), caps),
+            collateral::CapVerdict::Admit
+        );
+        assert_ne!(
+            collateral::check(other, &exposure(100), caps),
+            collateral::CapVerdict::Admit,
+            "the program's share is held"
+        );
+        undo_commit_admission(jid);
+        assert_eq!(segment_disk::reserved(jid), None);
+        assert_eq!(
+            collateral::check(other, &exposure(100), caps),
+            collateral::CapVerdict::Admit
+        );
+    }
 
     /// The full recovery scan says its range at the start and its progress every few chunks.
     #[test]

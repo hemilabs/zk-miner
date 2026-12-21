@@ -104,6 +104,12 @@ pub(crate) fn release(jid: B256) {
     });
 }
 
+/// What `jid` has reserved, if anything.
+#[cfg(test)]
+pub(crate) fn reserved(jid: B256) -> Option<u64> {
+    with_reserved(|reserved| reserved.get(&jid).copied())
+}
+
 /// Whether this host's segment disk, as it reads now, is short of room for an inline proof of
 /// `cycles` sized cycles beside the other reservations: a failed attempt then failed for want of
 /// this host's disk, whatever its worker said. `false` where it cannot be read.
