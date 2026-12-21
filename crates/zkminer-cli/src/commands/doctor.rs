@@ -1018,11 +1018,14 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
         .iter()
         .map(PathBuf::from)
         .collect();
-    let survey = zkminer_prover::dispatcher::check_selected_workers(
+    let (survey, selection_warnings) = zkminer_prover::dispatcher::check_selected_workers(
         &explicit,
         &search,
         &zkminer_prover::discovery::DeviceSelection::from_config(&config.prover),
     );
+    for warning in &selection_warnings {
+        report.say(Level::Warn, "devices", warning);
+    }
     let sizes: super::capability::Risc0Sizes = config
         .prover
         .risc0_job_po2

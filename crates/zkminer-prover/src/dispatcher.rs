@@ -2316,19 +2316,18 @@ pub fn check_workers(
         search_dirs,
         &crate::discovery::DeviceSelection::default(),
     )
+    .0
 }
 
 /// [`check_workers`] for the devices and backends `selection` keeps, as `discover_and_spawn` would
-/// start them; its warnings are logged.
+/// start them, with the selection's warnings (`DeviceSelection::apply`).
 pub fn check_selected_workers(
     explicit_binaries: &HashMap<String, PathBuf>,
     search_dirs: &[PathBuf],
     selection: &crate::discovery::DeviceSelection,
-) -> WorkerSurvey {
+) -> (WorkerSurvey, Vec<String>) {
     let mut survey = crate::discovery::survey_workers(explicit_binaries, search_dirs, &|_| {});
-    for warning in selection.apply(&mut survey.workers) {
-        tracing::warn!("{warning}");
-    }
+    let warnings = selection.apply(&mut survey.workers);
     let slots = survey
         .workers
         .into_iter()
@@ -2356,11 +2355,14 @@ pub fn check_selected_workers(
             }
         })
         .collect();
-    WorkerSurvey {
-        gpus: survey.gpus,
-        slots,
-        searched: survey.searched,
-    }
+    (
+        WorkerSurvey {
+            gpus: survey.gpus,
+            slots,
+            searched: survey.searched,
+        },
+        warnings,
+    )
 }
 
 /// Why `backend`'s worker at `path` must not be started for this card, or `None` when nothing
