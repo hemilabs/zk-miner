@@ -439,6 +439,7 @@ mod warmup;
 mod windows_job;
 #[cfg(windows)]
 mod windows_tuning;
+mod witness_execute;
 
 const WORKER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -509,9 +510,33 @@ fn main() {
     }
     // Windows: its threads, those running and those to come, closed to every other process of the
     // user, another worker included (`zkminer_prover_protocol::threads`).
+    // The sandboxed execute of a witness job also re-locks its threads every second, for the
+    // loader's own workers, which never run the hook (`threads::keep_threads_locked`), as the risc0
+    // CPU worker's does.
+    let witness_execute = std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(
+            zkminer_prover_protocol::WITNESS_EXECUTE_ARG,
+        ));
     #[cfg(windows)]
-    if let Err(e) = zkminer_prover_protocol::threads::lock_threads() {
+    if let Err(e) = if witness_execute {
+        zkminer_prover_protocol::threads::keep_threads_locked(std::time::Duration::from_secs(1))
+            .and_then(|()| zkminer_prover_protocol::logon::narrow_default_dacl().map(|_| ()))
+    } else {
+        zkminer_prover_protocol::threads::lock_threads()
+    } {
         eprintln!("zkminer: this worker could not close its threads to other processes ({e})");
+        // A sandboxed execute does not run a guest open to other processes: the miner reads it as
+        // a sandbox failure.
+        if witness_execute {
+            std::process::exit(zkminer_prover_protocol::WitnessExecuteFailure::Sandbox.code());
+        }
+    }
+
+    // `--witness-execute`: the one-shot sandboxed execute of an SP1 witness job
+    // (witness_execute.rs). Before anything can start a thread, read a file or set up logging: on
+    // Linux it restricts itself while the process still has one thread. No return.
+    if witness_execute {
+        witness_execute::execute_main();
     }
 
     // Started by the SDK as `~/.sp1/bin/zkminer-confined-<server>`: the shim that runs the real

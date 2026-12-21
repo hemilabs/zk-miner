@@ -778,16 +778,34 @@ jobs:
           key: windows-sp1-worker-${{ hashFiles('Cargo.lock') }}
           restore-keys: windows-sp1-worker-
 
+      # The C runtime linked in (`+crt-static`): the worker also runs SP1 witness executes in the
+      # witness sandbox, which refuses a program that imports a DLL from its own directory, and the
+      # package ships the GPU workers' MSVC runtime beside it.
       - name: Build
         shell: bash
         env:
-          RUSTFLAGS: '-C target-cpu=x86-64-v3 -C target-feature=+adx'
+          RUSTFLAGS: '-C target-cpu=x86-64-v3 -C target-feature=+adx,+crt-static'
           LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
           ZKMINER_SP1_GUESTS_DIR: ${{ github.workspace }}\sp1-guests
         run: |
           start=$(date +%s)
           cargo build --locked --release -p zkminer-prove-sp1 --bin zkminer-prove-sp1
           echo "::notice title=sp1 worker build::$(( ($(date +%s) - start) / 60 )) min"
+
+      # As for the risc0 CPU worker: a binary that imports a DLL needing win32k builds fine and dies
+      # at start in its sandbox. Check the imports, then run the SP1 witness execute in its real
+      # sandbox on the fibonacci guest, as the miner runs it.
+      - name: Test the witness execute in the sandbox
+        shell: bash
+        env:
+          RUSTFLAGS: '-C target-cpu=x86-64-v3 -C target-feature=+adx,+crt-static'
+          LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
+          ZKMINER_SP1_GUESTS_DIR: ${{ github.workspace }}\sp1-guests
+        run: |
+          set -euo pipefail
+          python scripts/windows/check_sandboxed_imports.py target/release zkminer-prove-sp1.exe
+          cargo test --locked --release -p zkminer-prove-sp1 --bin zkminer-prove-sp1 \
+            --test witness_execute_windows
 
       - name: Collect the worker and its DLLs
         shell: pwsh

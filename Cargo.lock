@@ -10802,8 +10802,10 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber 0.3.22",
+ "zkminer-prover",
  "zkminer-prover-protocol",
  "zkminer-witness-sandbox",
+ "zkminer-witness-winsandbox",
 ]
 
 [[package]]

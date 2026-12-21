@@ -58,9 +58,10 @@ test -f "$dir/zkminer-prove-risc0-cpu.exe"
 test -f "$dir/zkminer-prove-risc0-$risc0.exe"
 # The sandbox refuses a program that loads a DLL from its own directory (the workers' MSVC runtime
 # is there): each of these must link the C runtime statically. Its win32k is off, so none may
-# import a DLL that needs win32k at load either.
+# import a DLL that needs win32k at load either. The SP1 worker runs SP1 jobs' witness executes.
 python3 scripts/windows/check_sandboxed_imports.py "$dir" zkminer-witness-builder.exe \
-  zkminer-witness-broker.exe zkminer-witness-winsandbox-probe.exe zkminer-prove-risc0-cpu.exe
+  zkminer-witness-broker.exe zkminer-witness-winsandbox-probe.exe zkminer-prove-risc0-cpu.exe \
+  zkminer-prove-sp1.exe
 
 (cd "$dir" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS && cat SHA256SUMS)
 (cd "$out" && zip -qr "$name.zip" "$name")
