@@ -2681,19 +2681,24 @@ fn note_post_claim_divergence_for(
     let distinct = st.distinct_recent();
     tracing::error!(
         "POST-CLAIM FAILURE: program {} ({backend}) from submitter {caller} measured clean but failed \
-         after the claim ({why}) — not claiming {} for a while",
+         after the claim ({why}) — not claiming {} for {}h (each repeat doubles the hold, up to {}h)",
         short_id(program_id),
         if failers >= PROGRAM_MARK_SUBMITTERS {
             "this program or submitter"
         } else {
             "this submitter's jobs"
-        }
+        },
+        DIVERGENCE_WINDOW.as_secs() / 3600,
+        DIVERGENCE_MARK_MAX.as_secs() / 3600,
     );
     if distinct >= DIVERGENCE_HOLD_COUNT {
         tracing::error!(
-            "PAGE: {distinct} programs failed after a clean measurement within {}s — claiming only \
-             programs already proven in this session (hostile guests, or our own GPUs failing)",
-            DIVERGENCE_WINDOW.as_secs()
+            "PAGE: {distinct} programs failed after a clean measurement within {}h — claiming only \
+             programs already proven in this session (hostile guests, or our own GPUs failing). \
+             This lifts by itself once fewer than {DIVERGENCE_HOLD_COUNT} programs have failed in \
+             the last {}h; a restart also clears it",
+            DIVERGENCE_WINDOW.as_secs() / 3600,
+            DIVERGENCE_WINDOW.as_secs() / 3600,
         );
     }
 }
@@ -5816,7 +5821,8 @@ pub async fn run(
                         format!(
                             "Drain complete — nothing in flight, but {retained} past-deadline \
                              breadcrumb(s) remain: that collateral is STILL LOCKED until a keeper \
-                             slash — details in ~/.zkminer/logs/zkminer.log"
+                             slash — details in {}",
+                            crate::logging::todays_log_path().display()
                         ),
                     )
                     .await;
@@ -5924,7 +5930,7 @@ pub async fn run(
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        // In TUI mode every line above goes to ~/.zkminer/logs/zkminer.log and NOTHING to the
+        // In TUI mode every line above goes to ~/.zkminer/logs/zkminer.log.<date> and NOTHING to the
         // terminal, so without this the operator could not tell a working drain from a wedged
         // process — and the usual response is a kill that strands collateral. On the dashboard's
         // shutdown panel while it is open, else on stdout.
@@ -6605,8 +6611,8 @@ pub async fn run(
                 format!(
                     "shutdown summary: {released} released, {stranded} STILL LOCKED (past \
                      deadline or failed release), {still_held} journal breadcrumb(s) \
-                     ({recoverable} recoverable on restart) — details in \
-                     ~/.zkminer/logs/zkminer.log"
+                     ({recoverable} recoverable on restart) — details in {}",
+                    crate::logging::todays_log_path().display()
                 ),
             )
             .await;
@@ -9509,7 +9515,7 @@ async fn miner_brain(
         };
         let avail_gib = mem_avail.unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0);
         // Tell the OPERATOR, not just the log file. Every memory message in this module was
-        // `tracing`-only, and in TUI mode tracing goes to `~/.zkminer/logs/zkminer.log` with no
+        // `tracing`-only, and in TUI mode tracing goes to `~/.zkminer/logs/zkminer.log.<date>` with no
         // bridge to the activity log. A braked miner therefore showed "Active 0/2", jobs piling up
         // in Open, no badge and no line — indistinguishable from an idle market. The collateral gate
         // a few hundred lines below does both, and this is the same class of decision.
@@ -11255,11 +11261,13 @@ async fn miner_brain(
                         // choice, so a program each would be one warning each, every tick.
                         if memory_skips_this_tick.insert("sp1:provable".to_string()) {
                             tracing::warn!(
-                                "Not claiming SP1 job {}: its measured execute peak (~{:.1} GiB) plus \
-                                 a warm sp1-gpu-server would exceed host RAM at prove time, so it is \
-                                 not provable here. The gate assumes the server is warm at prove time \
-                                 (it persists across proofs), so on this host this is effectively a \
-                                 permanent decline for a job this heavy — a bigger host is required.",
+                                "Not claiming SP1 jobs whose measured execute peak plus a warm \
+                                 sp1-gpu-server would exceed host RAM at prove time (this tick's \
+                                 first: job {}, program {}, ~{:.1} GiB), so they are not provable \
+                                 here. The gate assumes the server is warm at prove time (it \
+                                 persists across proofs), so on this host this is effectively a \
+                                 permanent decline for jobs this heavy — a bigger host is required.",
+                                short_id(job.info.job_id),
                                 short_id(job.info.program_id),
                                 peak as f64 / (1024.0 * 1024.0 * 1024.0),
                             );
@@ -14056,7 +14064,8 @@ async fn process_job_lifecycle(
         );
         if !held {
             tracing::warn!(
-                "not re-claiming {}: its program was proved unclaimable (vkey/image-id mismatch) and                  we do not hold it — leaving it for the abandon path",
+                "not re-claiming {}: its program was proved unclaimable (vkey/image-id mismatch) and \
+                 we do not hold it — leaving it for the abandon path",
                 short_id(job_id)
             );
             let mut s = state.write().await;

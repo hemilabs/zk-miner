@@ -3617,7 +3617,9 @@ impl WitnessRuntime {
                 .await;
             if k >= POST_LOCK_DEVICE_LIMIT {
                 tracing::error!(
-                    "PAGE: WITNESS-DEVICE-QUARANTINED {d}: post-lock witness failures of class {class:?} from {k}                      callers in the last {} days — it takes no new witness lock until they age out (locks held                      keep proving; inline jobs are unaffected)",
+                    "PAGE: WITNESS-DEVICE-QUARANTINED {d}: post-lock witness failures of class {class:?} from {k} \
+                     callers in the last {} days — it takes no new witness lock until they age out (locks held \
+                     keep proving; inline jobs are unaffected)",
                     POST_LOCK_TALLY_TTL_SECS / 86_400
                 );
             }

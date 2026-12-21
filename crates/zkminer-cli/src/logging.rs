@@ -354,6 +354,16 @@ impl<'a, M: tracing_subscriber::fmt::MakeWriter<'a>> tracing_subscriber::fmt::Ma
     }
 }
 
+/// Today's file of [`rolling_file`] in [`logs_dir`], for messages that send the operator to it:
+/// the appender names each day's file `zkminer.log.<UTC date>`, so a bare `zkminer.log` does not
+/// exist.
+pub fn todays_log_path() -> PathBuf {
+    logs_dir().join(format!(
+        "zkminer.log.{}",
+        chrono::Utc::now().format("%Y-%m-%d")
+    ))
+}
+
 /// The daily rolling `zkminer.log` in `dir`, two weeks of it (the dashboard's and a headless run's).
 pub fn rolling_file(dir: &Path) -> tracing_appender::rolling::RollingFileAppender {
     // The directory first, as the dashboard's path does (W10-DOC): the builder prunes old files

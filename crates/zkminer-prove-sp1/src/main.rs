@@ -1916,7 +1916,8 @@ fn server_needs_no_download() -> std::result::Result<(), String> {
     if !server.exists() {
         return Err(format!(
             "there is no sp1-gpu-server at {}, and this worker has no network to download one \
-             with: install the one this release ships",
+             with: install the sp1-gpu-server shipped beside this worker (built from the same \
+             hemilabs/sp1 commit)",
             server.display()
         ));
     }
@@ -1929,7 +1930,8 @@ fn server_needs_no_download() -> std::result::Result<(), String> {
     match outcome {
         Outcome::Ran { .. } if stdout.trim() != want => Err(format!(
             "{} reports version {:?}, not {want:?}; the SDK would download another, and this \
-             worker has no network to: install the one this release ships",
+             worker has no network to: install the sp1-gpu-server shipped beside this worker \
+             (built from the same hemilabs/sp1 commit)",
             server.display(),
             stdout.trim()
         )),
@@ -2684,7 +2686,8 @@ fn sp1_usability() -> Result<(), String> {
         // its job was claimed.
         return Err(format!(
             "there is no sp1-gpu-server at {}, and a worker has no network to download one with \
-             once it proves: install the one this release ships",
+             once it proves: install the sp1-gpu-server shipped beside this worker (built from \
+             the same hemilabs/sp1 commit)",
             server.display()
         ));
     }
@@ -2916,7 +2919,8 @@ fn metal_capability_of(server: &std::path::Path, outcome: Outcome, stdout: &str)
     let lacks = |detail: String| {
         Capability::Absent(format!(
             "{} is not the Metal build of sp1-gpu-server, which is the only one that runs on a \
-             Mac: {detail}. Install the sp1-gpu-server-metal this release ships",
+             Mac: {detail}. Install the sp1-gpu-server-metal shipped beside this worker (built \
+             from the same hemilabs/sp1 commit)",
             server.display()
         ))
     };

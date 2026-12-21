@@ -42,7 +42,8 @@ pub(crate) fn check_server(server: &Path) -> Result<(), String> {
         Ok(None) => Ok(()),
         Ok(Some(marker)) => Err(format!(
             "{} was built with SP1's native x86-64 executor (it contains {:?}), and zk-miner runs \
-             SP1's portable one: install the sp1-gpu-server this release ships",
+             SP1's portable one: install the sp1-gpu-server shipped beside this worker, or build \
+             one from the same hemilabs/sp1 commit with SP1_USE_PORTABLE_EXECUTOR=1",
             server.display(),
             String::from_utf8_lossy(marker)
         )),

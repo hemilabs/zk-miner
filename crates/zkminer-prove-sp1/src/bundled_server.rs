@@ -86,7 +86,8 @@ pub(crate) fn install_bundled_server() {
         Err(e) => {
             let failure = format!(
                 "could not install {} as {} ({e:#}), and what is there instead is not the server \
-                 this release ships",
+                 shipped beside this worker (built from the same hemilabs/sp1 commit): fix the \
+                 install, or put that server there",
                 bundled.display(),
                 target.display()
             );
