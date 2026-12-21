@@ -170,34 +170,33 @@ impl ChainClient {
         // Poll for the receipt (no heartbeat watcher). None (no receipt within budget,
         // incl. transient RPC/429) → resync + bail, WITHOUT recycling the nonce. The node
         // accepted this send, so the tx may still be resident (see the timeout branch below).
-        let receipt =
-            match crate::tx::await_receipt(&*self.provider, tx_hash, TX_RECEIPT_TIMEOUT).await {
-                Some(r) => r,
-                None => {
-                    // Do NOT abort here. The node ACCEPTED this send — only the RECEIPT
-                    // was not observed — so the tx may well still be resident. `abort` inserts
-                    // into `freed` AND writes an abort record, and the `resync` below cannot undo
-                    // either: the stake is unmined, so the mined frontier IS this nonce and
-                    // `freed.retain(f >= chain_nonce)` keeps it. That is the gap detector's
-                    // branch (B) trigger, and the watchdog consumes branch (B) ungated — ~45-105s
-                    // later it bids max(4x base, 2 gwei) with no floor to lift over (staking
-                    // records no fee) and replaces the live stake with a 0-value self-transfer.
-                    // Nothing retries: the caller's StakeUnobserved arm deliberately neither
-                    // re-sends nor revokes, precisely because "the stake tx may still be in the
-                    // mempool".
-                    //
-                    // Leaving the nonce reserved-but-unresolved is safe: if the tx really was
-                    // dropped, the gap detector's branch (A) finds the hole off the node's pending
-                    // count as soon as anything is reserved above it, and a restart re-anchors at
-                    // that same pending count. Do NOT substitute `note_unresolved` — it writes the
-                    // abort record, which is the other half of branch (B)'s disjunction.
-                    // The broadcast tx may mine AFTER the budget; without a resync the aborted
-                    // nonce would be re-issued from `freed` → permanent "nonce too low" collision
-                    // with no job task around to self-heal.
-                    self.resync_nonce().await.ok();
-                    anyhow::bail!("approve receipt not confirmed (tx {tx_hash:?})");
-                }
-            };
+        let receipt = match self.await_own_receipt(tx_hash, TX_RECEIPT_TIMEOUT).await {
+            Some(r) => r,
+            None => {
+                // Do NOT abort here. The node ACCEPTED this send — only the RECEIPT
+                // was not observed — so the tx may well still be resident. `abort` inserts
+                // into `freed` AND writes an abort record, and the `resync` below cannot undo
+                // either: the stake is unmined, so the mined frontier IS this nonce and
+                // `freed.retain(f >= chain_nonce)` keeps it. That is the gap detector's
+                // branch (B) trigger, and the watchdog consumes branch (B) ungated — ~45-105s
+                // later it bids max(4x base, 2 gwei) with no floor to lift over (staking
+                // records no fee) and replaces the live stake with a 0-value self-transfer.
+                // Nothing retries: the caller's StakeUnobserved arm deliberately neither
+                // re-sends nor revokes, precisely because "the stake tx may still be in the
+                // mempool".
+                //
+                // Leaving the nonce reserved-but-unresolved is safe: if the tx really was
+                // dropped, the gap detector's branch (A) finds the hole off the node's pending
+                // count as soon as anything is reserved above it, and a restart re-anchors at
+                // that same pending count. Do NOT substitute `note_unresolved` — it writes the
+                // abort record, which is the other half of branch (B)'s disjunction.
+                // The broadcast tx may mine AFTER the budget; without a resync the aborted
+                // nonce would be re-issued from `freed` → permanent "nonce too low" collision
+                // with no job task around to self-heal.
+                self.resync_nonce().await.ok();
+                anyhow::bail!("approve receipt not confirmed (tx {tx_hash:?})");
+            }
+        };
         // Mined (success or revert) consumed the nonce.
         self.commit_nonce(nonce);
         if !receipt.status() {
@@ -226,8 +225,8 @@ impl ChainClient {
         Ok(())
     }
 
-    /// Stake HEMI tokens for a prover.
-    pub async fn stake(&self, amount: u128) -> Result<()> {
+    /// Stake HEMI tokens for a prover. The stake transaction's hash once it is confirmed.
+    pub async fn stake(&self, amount: u128) -> Result<alloy::primitives::TxHash> {
         let staking = IHemiProveStaking::new(self.hemi_prove_staking, &*self.provider);
         let nonce = self.reserve_nonce().await?; // explicit nonce via the shared allocator
                                                  // Both fee fields, with the Hemi floors (a 1-wei tip is accepted but never mined).
@@ -271,36 +270,35 @@ impl ChainClient {
         tracing::info!("stake tx sent: {:?}, waiting for receipt...", tx_hash);
         // Poll for the receipt (no heartbeat watcher); None → resync + bail, and
         // deliberately NO abort — see the timeout branch below.
-        let receipt =
-            match crate::tx::await_receipt(&*self.provider, tx_hash, TX_RECEIPT_TIMEOUT).await {
-                Some(r) => r,
-                None => {
-                    // Do NOT abort here. The node ACCEPTED this send — only the RECEIPT
-                    // was not observed — so the tx may well still be resident. `abort` inserts
-                    // into `freed` AND writes an abort record, and the `resync` below cannot undo
-                    // either: the stake is unmined, so the mined frontier IS this nonce and
-                    // `freed.retain(f >= chain_nonce)` keeps it. That is the gap detector's
-                    // branch (B) trigger, and the watchdog consumes branch (B) ungated — ~45-105s
-                    // later it bids max(4x base, 2 gwei) with no floor to lift over (staking
-                    // records no fee) and replaces the live stake with a 0-value self-transfer.
-                    // Nothing retries: the caller's StakeUnobserved arm deliberately neither
-                    // re-sends nor revokes, precisely because "the stake tx may still be in the
-                    // mempool".
-                    //
-                    // Leaving the nonce reserved-but-unresolved is safe: if the tx really was
-                    // dropped, the gap detector's branch (A) finds the hole off the node's pending
-                    // count as soon as anything is reserved above it, and a restart re-anchors at
-                    // that same pending count. Do NOT substitute `note_unresolved` — it writes the
-                    // abort record, which is the other half of branch (B)'s disjunction.
-                    self.resync_nonce().await.ok(); // late-mine self-heal
-                                                    // Typed, not a string: the caller MUST be able to tell "not observed" from
-                                                    // "definitely failed". await_receipt returns None after absorbing RPC errors
-                                                    // and 429s (see tx.rs), so the dominant cause is a tx STILL PENDING, not one
-                                                    // that failed. Everything the caller would do to clean up — revoke, retry —
-                                                    // is destructive against a live tx.
-                    return Err(anyhow::Error::new(StakeUnobserved { tx_hash }));
-                }
-            };
+        let receipt = match self.await_own_receipt(tx_hash, TX_RECEIPT_TIMEOUT).await {
+            Some(r) => r,
+            None => {
+                // Do NOT abort here. The node ACCEPTED this send — only the RECEIPT
+                // was not observed — so the tx may well still be resident. `abort` inserts
+                // into `freed` AND writes an abort record, and the `resync` below cannot undo
+                // either: the stake is unmined, so the mined frontier IS this nonce and
+                // `freed.retain(f >= chain_nonce)` keeps it. That is the gap detector's
+                // branch (B) trigger, and the watchdog consumes branch (B) ungated — ~45-105s
+                // later it bids max(4x base, 2 gwei) with no floor to lift over (staking
+                // records no fee) and replaces the live stake with a 0-value self-transfer.
+                // Nothing retries: the caller's StakeUnobserved arm deliberately neither
+                // re-sends nor revokes, precisely because "the stake tx may still be in the
+                // mempool".
+                //
+                // Leaving the nonce reserved-but-unresolved is safe: if the tx really was
+                // dropped, the gap detector's branch (A) finds the hole off the node's pending
+                // count as soon as anything is reserved above it, and a restart re-anchors at
+                // that same pending count. Do NOT substitute `note_unresolved` — it writes the
+                // abort record, which is the other half of branch (B)'s disjunction.
+                self.resync_nonce().await.ok(); // late-mine self-heal
+                                                // Typed, not a string: the caller MUST be able to tell "not observed" from
+                                                // "definitely failed". await_receipt returns None after absorbing RPC errors
+                                                // and 429s (see tx.rs), so the dominant cause is a tx STILL PENDING, not one
+                                                // that failed. Everything the caller would do to clean up — revoke, retry —
+                                                // is destructive against a live tx.
+                return Err(anyhow::Error::new(StakeUnobserved { tx_hash }));
+            }
+        };
         self.commit_nonce(nonce);
         if !receipt.status() {
             let why = match staking
@@ -325,7 +323,7 @@ impl ChainClient {
             fmt_hemi_ceil(amount),
             receipt.transaction_hash
         );
-        Ok(())
+        Ok(receipt.transaction_hash)
     }
 
     /// Whether Staking would accept `stake(self, amount)` from this account now: `eth_call` from
@@ -369,7 +367,13 @@ impl ChainClient {
     /// allowance from a guaranteed-to-fail stake). If stake fails after approve
     /// succeeded, attempts to revoke the residual allowance and reports both
     /// errors so the user isn't left with an invisible standing approval.
-    pub async fn approve_and_stake(&self, amount: u128) -> Result<()> {
+    ///
+    /// The stake transaction's hash, or `None` when its receipt was not seen but the staked total
+    /// shows it landed.
+    pub async fn approve_and_stake(
+        &self,
+        amount: u128,
+    ) -> Result<Option<alloy::primitives::TxHash>> {
         let amount_u256 = U256::from(amount);
 
         // Snapshot the staked total so a failed-looking stake can be checked against
@@ -437,7 +441,7 @@ impl ChainClient {
             Err(refused) => Err(refused),
         };
         match staked {
-            Ok(()) => Ok(()),
+            Ok(hash) => Ok(Some(hash)),
             Err(stake_err) => {
                 // `await_receipt` returns None for "not observed" — an RPC hiccup or a 429 —
                 // NOT for "did not land"; tx.rs tells callers to poll on-chain STATE before
@@ -453,7 +457,7 @@ impl ChainClient {
                                 before,
                                 after.total_staked,
                             );
-                            return Ok(());
+                            return Ok(None);
                         }
                     }
                 }

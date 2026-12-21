@@ -4614,16 +4614,14 @@ impl WitnessRuntime {
         run::journal_update(&self.journal, |j| j.remove(jid));
         {
             let mut s = self.state.write().await;
-            let completed = s.active_jobs.iter().find(|j| j.info.job_id == jid).cloned();
+            // Into the history (bounded there) with what the fulfil's JobFulfilled log paid.
+            s.record_finished(
+                jid,
+                MinerJobStatus::Fulfilled {
+                    payout: run::fulfil_payout(jid),
+                },
+            );
             s.active_jobs.retain(|j| j.info.job_id != jid);
-            if let Some(mut cj) = completed {
-                cj.status = MinerJobStatus::Fulfilled { payout: 0 };
-                s.completed_jobs.push(cj);
-                if s.completed_jobs.len() > 500 {
-                    let excess = s.completed_jobs.len() - 500;
-                    s.completed_jobs.drain(0..excess);
-                }
-            }
             s.add_log_logged(
                 LogLevel::Success,
                 format!("Witness job {} fulfilled on-chain", short(jid)),

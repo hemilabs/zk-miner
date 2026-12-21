@@ -815,6 +815,23 @@ pub(crate) fn note_release_sending(job_id: B256, penalty: u128) {
     with_live(|live| live.update(|l, now| l.note_own_penalty(Some(job_id), penalty, now, false)));
 }
 
+/// The penalty noted for a release of ours on `job_id` ([`note_release_sending`] or
+/// [`note_own_release`]), while it is still kept: what the history shows for a release this process
+/// sent whose end a later pass records.
+pub(crate) fn noted_release_penalty(job_id: B256) -> Option<u128> {
+    with_live(|live| noted_penalty_in(&live.latch, job_id)).flatten()
+}
+
+/// [`noted_release_penalty`] in `latch`.
+fn noted_penalty_in(latch: &ProverLatch, job_id: B256) -> Option<u128> {
+    latch
+        .own_penalties
+        .iter()
+        .rev()
+        .find(|p| p.job == Some(job_id))
+        .and_then(|p| p.wei)
+}
+
 /// A release of ours on `job_id` took nothing (its fulfil landed first): forget its penalty.
 pub(crate) fn withdraw_own_release(job_id: B256) {
     with_live(|live| live.update(|l, _| l.withdraw_own_penalty(job_id)));
@@ -1409,6 +1426,19 @@ mod tests {
         assert_eq!(l.own_penalties[0].wei, Some(6 * H));
         assert_eq!(l.own_penalties[0].confirmed_at, Some(110));
         assert!(!l.confirm_own_penalty(b, 111));
+    }
+
+    /// H23: the history of a release this process sent shows the penalty noted before its send.
+    #[test]
+    fn the_history_reads_the_noted_penalty_by_job() {
+        let mut l = ProverLatch::default();
+        let a = B256::repeat_byte(1);
+        assert_eq!(noted_penalty_in(&l, a), None);
+        l.note_own_penalty(Some(a), 5 * H, 100, false);
+        l.note_own_penalty(Some(B256::repeat_byte(2)), 7 * H, 100, false);
+        assert_eq!(noted_penalty_in(&l, a), Some(5 * H));
+        l.withdraw_own_penalty(a);
+        assert_eq!(noted_penalty_in(&l, a), None);
     }
 
     /// LD-3: a lock that ended past its deadline is a release when the router says one of ours

@@ -307,6 +307,45 @@ fn check_private(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether a file this user made with [`create_private`] (a request another `zkminer` left for the
+/// miner) is still private to this user, by the key file's rule: unix, no group or other bits;
+/// Windows, owned by this user (or Administrators) with a DACL that inherits nothing and grants no
+/// one else. `Err` says what is wrong, or that it could not be read.
+pub fn ensure_private_file(path: &std::path::Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .with_context(|| format!("Failed to read metadata for {}", path.display()))?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode & 0o077 != 0 {
+            bail!(
+                "{} is readable or writable by other users (mode {mode:04o})",
+                path.display()
+            );
+        }
+    }
+    #[cfg(windows)]
+    {
+        let user = current_user_sid().context("cannot read this process's user")?;
+        let sddl = win_security::sddl(path, win_security::OWNER | win_security::DACL)
+            .with_context(|| format!("cannot read the owner and ACL of {}", path.display()))?;
+        let problems = key_acl_problems(&sddl, &user, &win_security::resolve_alias);
+        if !problems.is_empty() {
+            bail!(
+                "{} is not private to this user ({})",
+                path.display(),
+                problems.join("; ")
+            );
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = path;
+    Ok(())
+}
+
 /// Windows: what makes the key file at `path` not private to this user (`key_acl_problems`), or
 /// `None` when nothing does or its ACL cannot be read (reading the key then reports the error).
 #[cfg(windows)]
@@ -659,7 +698,7 @@ pub const KEY_BACKUP_ADVICE: &[&str] = &[
 
 /// Create `path`, which must not exist, readable and writable by this user only (unix: 0600).
 #[cfg(not(windows))]
-fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+pub fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -677,7 +716,7 @@ fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 /// the default owner is Administrators, and a later non-elevated miner could then not read its own
 /// key.
 #[cfg(windows)]
-fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+pub fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let user = current_user_sid()?;
     // Labelled Medium no-read-up/no-write-up from its creation, as the miner labels it at start
     // (`windows_sandbox`): a restore point taken before then would otherwise keep a copy that

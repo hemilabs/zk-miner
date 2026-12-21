@@ -19,6 +19,7 @@ pub mod simulate_witness;
 pub mod sp1_demo;
 pub mod sp1_metal;
 pub mod stake;
+pub mod stake_request;
 pub mod status;
 pub mod stop;
 pub mod unstake;

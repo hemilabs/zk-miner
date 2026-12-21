@@ -822,6 +822,15 @@ zkminer withdraw              # 7 days after an unstake: withdraw it, and any pa
 the miner running on the key, which risks displacing a pending fulfil). `zkminer --help` lists the
 rest (`simulate`, `witness`, `artifact`, `sp1-metal`).
 
+With the miner running in the same home, `zkminer stake N` does not send from a second process:
+it asks the miner (a file, `~/.zkminer/stake-request`, private to you), which stakes with its own
+transactions and answers with the transaction or why not, and logs `PAGE: STAKE-REQUEST`. The
+miner sends it once no fulfil or release of its own is being sent, and stakes on request at most
+the larger of what holds its claims back and the stake for one more job at once (and never more
+than the wallet holds); for more, stop it and run `zkminer stake N`. The dashboard's Wallet tab
+does the same with `[s]` (press twice), offering that amount. Staked HEMI comes back only 7 days
+after an unstake.
+
 ### How much to stake
 
 A claim locks the job's collateral at its maximum price, `max(ceil(max price x rate / 10,000),
@@ -1196,7 +1205,7 @@ Worth knowing:
   goes to the Application event log, source `zkminer`, at most once per code every 5 minutes,
   with a fixed event id per code (`SLASHED` 100, `LOCK-LATE` 101, `JOB-CRASH-LOOP` 106,
   `SECRETS-UNLABELLED` 110, `PRIVILEGED-ACCOUNT` 111, `PASSWORD-EXPIRES` 117, `STAKE-DROP` 140,
-  `SLEPT-WHILE-HOLDING` 141, others 199; see
+  `SLEPT-WHILE-HOLDING` 141, `STAKE-REQUEST` 142, others 199; see
   `crates/zkminer-cli/src/logging.rs`): a Task Scheduler task "On an event" (log Application,
   source zkminer) or a monitoring agent can alert on them. `zkminer status` prints the last ten
   pages and exits 2 while one is unacknowledged or locks are held with no miner running to drive

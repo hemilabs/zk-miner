@@ -42,6 +42,10 @@ enum PostKeyAction {
     },
     /// Setup wizard: approve + stake HEMI.
     SetupStake,
+    /// Wallet tab, `[s]` pressed twice: stake this many wei in the miner's process.
+    WalletStake {
+        amount: u128,
+    },
 }
 
 /// Whether `run_tui` has the terminal (raw mode, alternate screen). Cleared however it ends,
@@ -205,6 +209,13 @@ pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> R
                         setup_stake_async(st, cc).await;
                     });
                 }
+                PostKeyAction::WalletStake { amount } => {
+                    let st = state.clone();
+                    let cc = chain_client.clone();
+                    tokio::spawn(async move {
+                        wallet_stake_async(st, cc, amount).await;
+                    });
+                }
                 PostKeyAction::None => {}
             }
         }
@@ -366,6 +377,17 @@ fn handle_key(state: &mut MinerState, key: crossterm::event::KeyEvent) -> PostKe
         };
     }
 
+    // Wallet: `[s]` stakes, pressed twice; any other key in between disarms it.
+    if state.current_screen == Screen::Wallet {
+        let armed = state.wallet_stake_armed.take();
+        if matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+            return wallet_stake_key(state, armed);
+        }
+        if armed.is_some() {
+            state.wallet_stake_note = Some("Stake cancelled; nothing was sent.".into());
+        }
+    }
+
     match key.code {
         KeyCode::Char('q') | KeyCode::Char('Q') => return PostKeyAction::Quit,
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -506,6 +528,47 @@ fn handle_key(state: &mut MinerState, key: crossterm::event::KeyEvent) -> PostKe
         _ => {}
     }
 
+    PostKeyAction::None
+}
+
+/// `[s]` on the Wallet tab: the first press offers the stake (`MinerState::stake_suggestion`) and
+/// says what it commits to; the second (`armed`, the amount the first offered) stakes it.
+fn wallet_stake_key(state: &mut MinerState, armed: Option<u128>) -> PostKeyAction {
+    use zkminer_chain::staking::fmt_hemi_ceil;
+    if let Some(amount) = armed {
+        state.wallet_stake_note = Some(format!("Staking {} HEMI...", fmt_hemi_ceil(amount)));
+        return PostKeyAction::WalletStake { amount };
+    }
+    if let Some(a) = &state.stake_action {
+        state.wallet_stake_note = Some(format!(
+            "A stake of {} HEMI is already under way; one at a time.",
+            fmt_hemi_ceil(a.amount)
+        ));
+        return PostKeyAction::None;
+    }
+    let Some(offer) = state.stake_suggestion() else {
+        state.wallet_stake_note = Some(
+            "Nothing to offer yet: the stake or the deployment's floor has not been read.              `zkminer stake <amount>` stakes any amount."
+                .into(),
+        );
+        return PostKeyAction::None;
+    };
+    if offer.amount > state.hemi_balance {
+        state.wallet_stake_note = Some(format!(
+            "The wallet holds {} HEMI, less than the {} HEMI to stake: send HEMI to {} first.",
+            screens::dashboard::format_token_amount(state.hemi_balance),
+            fmt_hemi_ceil(offer.amount),
+            state.address
+        ));
+        return PostKeyAction::None;
+    }
+    state.wallet_stake_armed = Some(offer.amount);
+    state.wallet_stake_note = Some(format!(
+        "Press s again to stake {} HEMI ({}). Staked HEMI comes back only 7 days after an unstake \
+         (`zkminer unstake`, then `zkminer withdraw`). Any other key cancels.",
+        fmt_hemi_ceil(offer.amount),
+        offer.why
+    ));
     PostKeyAction::None
 }
 
@@ -907,28 +970,15 @@ async fn reset_gpu_tuning_async(state: SharedState, device_id: String) {
     }
 }
 
-/// Approve + stake HEMI tokens asynchronously (setup wizard action).
+/// Approve + stake HEMI tokens asynchronously (setup wizard action): the miner's stake action
+/// (`crate::stake::stake_with_client`) at the amount the wizard's first press offered.
 async fn setup_stake_async(state: SharedState, chain_client: std::sync::Arc<Option<ChainClient>>) {
-    let client = match chain_client.as_ref() {
-        Some(c) => c,
-        None => {
-            let mut s = state.write().await;
-            s.setup_status.pending_action = None;
-            s.setup_status.last_error = Some("No chain client available".to_string());
-            return;
-        }
-    };
-
-    // Not into a deployment `zkminer run` would refuse (a stale config naming an abandoned stack):
-    // the same check `zkminer stake` makes.
-    if let Err(e) = client.verify_deployment().await {
+    let Some(client) = chain_client.as_ref() else {
         let mut s = state.write().await;
         s.setup_status.pending_action = None;
-        let msg = format!("Not staking: the configured deployment did not pass its check: {e:#}");
-        s.setup_status.last_error = Some(msg.clone());
-        s.add_log(LogLevel::Error, msg);
+        s.setup_status.last_error = Some("No chain client available".to_string());
         return;
-    }
+    };
     // The amount the first press offered (the rig's GPU slots' figure, or the minimum).
     let stake_amount = state
         .write()
@@ -937,48 +987,53 @@ async fn setup_stake_async(state: SharedState, chain_client: std::sync::Arc<Opti
         .stake_offered
         .take()
         .unwrap_or(MIN_STAKE_WEI);
-    match client.approve_and_stake(stake_amount).await {
-        Ok(()) => {
-            // Refresh stake info and balance after staking
-            let new_stake = client.get_stake_info(client.address).await.ok();
-            let new_balance = client.get_hemi_balance(client.address).await.ok();
-            let mut s = state.write().await;
-            if let Some(stake) = new_stake {
-                s.stake_info = Some(stake);
-            }
-            if let Some(balance) = new_balance {
-                s.hemi_balance = balance.to::<u128>();
-            }
+    let out =
+        crate::stake::stake_with_client(&state, client, stake_amount, "the setup wizard").await;
+    let mut s = state.write().await;
+    s.setup_status.pending_action = None;
+    match out {
+        Ok(_) => {
             let (eth, need, hemi, stake) = (
                 s.eth_balance,
                 s.gas_need,
                 s.hemi_balance,
                 s.stake_info.clone(),
             );
-            s.setup_status.pending_action = None;
             s.setup_status.last_error = None;
             s.setup_status
                 .refresh_from_balances(eth, need, hemi, stake.as_ref());
-            s.add_log(
-                LogLevel::Success,
-                format!(
-                    "Staked {} HEMI",
-                    zkminer_chain::staking::fmt_hemi_ceil(stake_amount)
-                ),
-            );
-            drop(s);
-            // Staked, but every claim would be held for gas: say so beside the stake.
-            if let Some(warning) = client.eth_short_of_a_claim().await {
-                state.write().await.add_log(LogLevel::Warn, warning);
+        }
+        Err(e) => s.setup_status.last_error = Some(e),
+    }
+}
+
+/// `[s]` pressed twice on the Wallet tab: stake `amount` through the miner's client, and say how it
+/// went on the tab.
+async fn wallet_stake_async(
+    state: SharedState,
+    chain_client: std::sync::Arc<Option<ChainClient>>,
+    amount: u128,
+) {
+    let note = match chain_client.as_ref() {
+        None => "Not staked: there is no chain client here (mock mode).".to_string(),
+        Some(client) => {
+            match crate::stake::stake_with_client(&state, client, amount, "the Wallet tab").await {
+                Ok(done) => format!("Done: {done}"),
+                Err(e) => format!("Not staked: {e}"),
             }
         }
-        Err(e) => {
-            let mut s = state.write().await;
-            s.setup_status.pending_action = None;
-            s.setup_status.last_error = Some(format!("{e:#}"));
-            s.add_log(LogLevel::Error, format!("Stake failed: {e:#}"));
-        }
-    }
+    };
+    let mut s = state.write().await;
+    // Its stake line holds the setup wizard's figures too.
+    let (eth, need, hemi, stake) = (
+        s.eth_balance,
+        s.gas_need,
+        s.hemi_balance,
+        s.stake_info.clone(),
+    );
+    s.setup_status
+        .refresh_from_balances(eth, need, hemi, stake.as_ref());
+    s.wallet_stake_note = Some(note);
 }
 
 fn draw(f: &mut Frame, state: &MinerState) {
@@ -1645,5 +1700,174 @@ mod batch4_tests {
             PostKeyAction::None
         ));
         assert!(!s.help_open);
+    }
+}
+
+#[cfg(test)]
+mod batch5_tests {
+    use super::*;
+    use crate::state::{MinerJobStatus, TrackedJob};
+    use crossterm::event::{KeyEvent, KeyEventKind, KeyEventState};
+    use ratatui::backend::TestBackend;
+    use zkminer_chain::staking::StakeInfo;
+
+    const H: u128 = 1_000_000_000_000_000_000;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    fn screen(state: &MinerState, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw(f, state)).unwrap();
+        let buf = t.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn wallet(staked: u128) -> MinerState {
+        MinerState {
+            current_screen: Screen::Wallet,
+            hemi_balance: 1_000 * H,
+            stake_info: Some(StakeInfo {
+                total_staked: staked,
+                locked_collateral: 0,
+                available_collateral: staked,
+                unstake_amount: 0,
+                unstake_request_time: 0,
+                deposit_block: 1,
+                read_block: None,
+            }),
+            stake_ladder: vec![100 * H, 400 * H, 600 * H],
+            ..Default::default()
+        }
+    }
+
+    /// `[s]` asks first, naming the amount and the 7-day exit; the second press stakes that amount;
+    /// any other key in between cancels.
+    #[test]
+    fn wallet_s_asks_then_stakes_the_amount_it_named() {
+        let mut s = wallet(100 * H);
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('s'))),
+            PostKeyAction::None
+        ));
+        let note = s.wallet_stake_note.clone().unwrap();
+        assert!(note.contains("stake 300.00 HEMI"), "{note}");
+        assert!(note.contains("7 days after an unstake"), "{note}");
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('x'))),
+            PostKeyAction::None
+        ));
+        assert_eq!(s.wallet_stake_armed, None);
+        assert!(s
+            .wallet_stake_note
+            .as_deref()
+            .unwrap()
+            .contains("cancelled"));
+        handle_key(&mut s, key(KeyCode::Char('s')));
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('s'))),
+            PostKeyAction::WalletStake { amount } if amount == 300 * H
+        ));
+        // More than the wallet holds is not offered.
+        let mut s = wallet(100 * H);
+        s.hemi_balance = 10 * H;
+        handle_key(&mut s, key(KeyCode::Char('s')));
+        assert_eq!(s.wallet_stake_armed, None);
+        assert!(s
+            .wallet_stake_note
+            .as_deref()
+            .unwrap()
+            .contains("send HEMI to"));
+    }
+
+    /// The NOT READY banner names a key that does something: `4 then s` for a stake.
+    #[test]
+    fn the_not_ready_banner_names_the_stake_key() {
+        let mut s = wallet(0);
+        s.current_screen = Screen::Dashboard;
+        s.setup_status.checked = true;
+        s.setup_status.has_gas = true;
+        s.setup_status.has_hemi = true;
+        s.setup_status.has_stake = false;
+        let out = screen(&s, 160, 40);
+        assert!(
+            out.contains("Press 4 then s: stake from the Wallet tab"),
+            "{out}"
+        );
+        assert!(!out.contains("for actions"), "{out}");
+        s.setup_status.has_gas = false;
+        let out = screen(&s, 160, 40);
+        assert!(
+            out.contains("Press 4:wallet shows the address to fund"),
+            "{out}"
+        );
+    }
+
+    fn finished(id: u8, collateral: u128) -> TrackedJob {
+        TrackedJob {
+            info: zkminer_chain::jobs::JobInfo {
+                job_id: alloy_primitives::B256::repeat_byte(id),
+                locked_collateral: collateral,
+                ..Default::default()
+            },
+            status: MinerJobStatus::Queued,
+            current_price: 20,
+            gpu_bus_id: None,
+            prover_backend: String::new(),
+            estimated_cycles: 0,
+        }
+    }
+
+    /// H23: the session's net is payouts less penalties and slashed collateral, gas beside it; a
+    /// job whose end is recorded again replaces what it said; "—" before anything finished.
+    #[test]
+    fn the_session_net_counts_payouts_penalties_and_slashes() {
+        let mut s = wallet(400 * H);
+        assert_eq!(
+            screens::dashboard::session_net_text(&s),
+            "— (no job finished yet)"
+        );
+        let id = |b: u8| alloy_primitives::B256::repeat_byte(b);
+        s.active_jobs = vec![
+            finished(1, 100 * H),
+            finished(2, 100 * H),
+            finished(3, 100 * H),
+        ];
+        s.record_finished(id(1), MinerJobStatus::Fulfilled { payout: 20 * H });
+        s.record_finished(id(2), MinerJobStatus::Released { penalty: 5 * H });
+        s.record_finished(id(3), MinerJobStatus::EndedPastDeadline);
+        let m = s.session_money;
+        assert_eq!((m.fulfilled, m.released, m.slashed), (1, 1, 1));
+        assert_eq!(m.net_before_gas(), -85 * H as i128);
+        // Re-read: the past-deadline end was a late release of ours after all.
+        s.active_jobs = vec![finished(3, 100 * H)];
+        s.record_finished(id(3), MinerJobStatus::Released { penalty: 5 * H });
+        let m = s.session_money;
+        assert_eq!((m.fulfilled, m.released, m.slashed), (1, 2, 0));
+        assert_eq!(m.net_before_gas(), 10 * H as i128);
+        s.gas_spent = 240_000_000_000_000;
+        assert_eq!(
+            screens::dashboard::session_net_text(&s),
+            "+10.0 $HEMI before gas · gas 0.000240 ETH"
+        );
+        let out = screen(&s, 160, 45);
+        assert!(out.contains("This session:"), "{out}");
+        assert!(
+            out.contains("earned 20.0 − penalties 10.0 − slashed 0.0"),
+            "{out}"
+        );
     }
 }

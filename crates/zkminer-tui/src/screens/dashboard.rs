@@ -77,22 +77,40 @@ fn render_readiness_banner(f: &mut Frame, area: Rect, state: &MinerState) {
         .blocking_reason()
         .unwrap_or_else(|| "Not ready".to_string());
 
-    let line = Line::from(vec![
-        Span::styled(
-            " NOT READY ",
-            Style::default()
-                .fg(theme::base())
-                .bg(theme::yellow())
-                .add_modifier(ratatui::style::Modifier::BOLD),
-        ),
-        Span::styled(format!(" {reason} ",), theme::warning()),
-        Span::styled("  Press ", theme::dim()),
-        Span::styled("4", theme::accent()),
-        Span::styled(":wallet for actions", theme::dim()),
-    ]);
+    let line = Line::from(
+        vec![
+            Span::styled(
+                " NOT READY ",
+                Style::default()
+                    .fg(theme::base())
+                    .bg(theme::yellow())
+                    .add_modifier(ratatui::style::Modifier::BOLD),
+            ),
+            Span::styled(format!(" {reason} ",), theme::warning()),
+            Span::styled("  ", theme::dim()),
+        ]
+        .into_iter()
+        .chain(readiness_remedy(&state.setup_status))
+        .collect::<Vec<_>>(),
+    );
 
     let paragraph = Paragraph::new(line).style(Style::default().bg(theme::base()));
     f.render_widget(paragraph, area);
+}
+
+/// What the NOT READY banner tells the operator to press: the Wallet tab's `[s]` stakes; gas and
+/// HEMI come from outside, to the address the Wallet tab shows in full.
+fn readiness_remedy(setup: &crate::state::SetupStatus) -> Vec<Span<'static>> {
+    let (key, what) = if setup.checked && setup.has_gas && setup.has_hemi && !setup.has_stake {
+        ("4 then s", ": stake from the Wallet tab")
+    } else {
+        ("4", ":wallet shows the address to fund")
+    };
+    vec![
+        Span::styled("Press ", theme::dim()),
+        Span::styled(key, theme::accent()),
+        Span::styled(what, theme::dim()),
+    ]
 }
 
 /// One line under the banner saying what the brain's last pass did with the open work: claimed some,
@@ -854,10 +872,13 @@ fn render_performance(f: &mut Frame, area: Rect, state: &MinerState) {
         };
         let daily_wei = compute_daily_earning_rate(stats);
 
-        // Line 1: success rate
+        // Line 1: success rate ("—" with no finished job: 0 of 0 is no rate, not 100%)
         lines.push(Line::from(vec![
             Span::styled("Success  ", theme::dim()),
-            Span::styled(format!("{:.1}%", rate_pct), rate_style),
+            Span::styled(
+                format_rate(rate_pct, total),
+                if total == 0 { theme::dim() } else { rate_style },
+            ),
             Span::styled(
                 format!("  ({}/{})", stats.jobs_fulfilled, total),
                 theme::dim(),
@@ -900,6 +921,9 @@ fn render_performance(f: &mut Frame, area: Rect, state: &MinerState) {
                 Style::default().fg(theme::text()),
             ),
         ]));
+
+        // Line 5: this session's net (the lines above are the prover's on-chain totals, gross).
+        lines.push(session_net_line("Session  ", state));
     } else {
         lines.push(Line::from(Span::styled(
             no_data_text(state, "stats"),
@@ -1007,6 +1031,7 @@ fn render_active_jobs(f: &mut Frame, area: Rect, state: &MinerState) {
                 // rather than falling through to a generic label.
                 MinerJobStatus::Queued => "Queued (waiting for GPU)".to_string(),
                 MinerJobStatus::Submitting => "Submitting...".to_string(),
+                MinerJobStatus::Fulfilled { payout: 0 } => "Fulfilled".to_string(),
                 MinerJobStatus::Fulfilled { payout } => {
                     format!("Fulfilled ({})", format_token_amount(*payout))
                 }
@@ -1142,6 +1167,51 @@ fn format_compact(n: f64) -> String {
 
 /// Compute success rate from prover statistics.
 /// Returns (rate 0.0–1.0, total_jobs). Returns (1.0, 0) if no jobs yet.
+/// A success rate as a percentage, or "—" with no finished job (`total` 0).
+pub fn format_rate(rate_pct: f64, total: u64) -> String {
+    if total == 0 {
+        "—".to_string()
+    } else {
+        format!("{rate_pct:.1}%")
+    }
+}
+
+/// HEMI wei with its sign: "+12.5", "-3.0".
+pub fn format_signed_hemi(wei: i128) -> String {
+    let sign = if wei < 0 { "-" } else { "+" };
+    format!("{sign}{}", format_token_amount(wei.unsigned_abs()))
+}
+
+/// This session's net in HEMI (payouts less release penalties and slashed collateral) and the gas
+/// it spent in ETH, which the miner cannot price in HEMI: "+12.5 $HEMI before gas · gas 0.0012 ETH".
+pub fn session_net_text(state: &MinerState) -> String {
+    let m = &state.session_money;
+    if m.finished() == 0 && state.gas_spent == 0 {
+        return "— (no job finished yet)".to_string();
+    }
+    format!(
+        "{} $HEMI before gas · gas {}",
+        format_signed_hemi(m.net_before_gas()),
+        zkminer_chain::gas::fmt_eth(state.gas_spent, true)
+    )
+}
+
+/// [`session_net_text`] after `label`, coloured by its sign.
+pub fn session_net_line(label: &'static str, state: &MinerState) -> Line<'static> {
+    let net = state.session_money.net_before_gas();
+    let style = if state.session_money.finished() == 0 {
+        theme::dim()
+    } else if net < 0 {
+        theme::error()
+    } else {
+        theme::positive()
+    };
+    Line::from(vec![
+        Span::styled(label, theme::dim()),
+        Span::styled(session_net_text(state), style),
+    ])
+}
+
 pub fn compute_success_rate(stats: &ProverStatistics) -> (f64, u64) {
     let total = stats.jobs_fulfilled + stats.jobs_slashed + stats.jobs_released;
     if total == 0 {

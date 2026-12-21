@@ -796,6 +796,122 @@ pub struct MinerState {
     pub log_filter_editing: bool,
     /// When this state was made: before the first chain read, how long "loading" is honest.
     pub started_at: std::time::Instant,
+    /// The total stake `n` jobs at once need at the deployment's floor under the miner's caps
+    /// (`collateral::stake_for_slots_under`), for n = 1, 2, ...: what "one more job at once" costs.
+    /// Empty until the miner has read the floor.
+    pub stake_ladder: Vec<u128>,
+    /// A stake of more HEMI under way in this process (`[s]` on the Wallet tab, or `zkminer stake`
+    /// beside the miner): one at a time.
+    pub stake_action: Option<StakeActionView>,
+    /// `[s]` was pressed once on the Wallet tab offering this amount (wei): the next `[s]` stakes it,
+    /// any other key disarms it.
+    pub wallet_stake_armed: Option<u128>,
+    /// The Wallet tab's line about staking: the confirmation asked for, or how the last stake ended.
+    pub wallet_stake_note: Option<String>,
+    /// What this session's finished jobs earned and cost (`record_finished`).
+    pub session_money: SessionMoney,
+    /// Wei of gas this key's transactions spent this session, as far as their receipts were seen
+    /// (`ChainClient::gas_spent`), published by the balance refresh.
+    pub gas_spent: u128,
+}
+
+/// A stake under way in the miner (`MinerState::stake_action`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StakeActionView {
+    /// Wei being staked.
+    pub amount: u128,
+    /// Who asked: "the Wallet tab" or "`zkminer stake`".
+    pub origin: String,
+    /// What it is doing.
+    pub stage: StakeStage,
+}
+
+/// The stage of a stake under way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StakeStage {
+    /// Held until no fulfil or release of this miner is being sent (why, in words).
+    Waiting(String),
+    /// Approving (when the allowance is short) and staking.
+    Sending,
+}
+
+/// The stake `MinerState::stake_suggestion` offers, and why that amount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StakeSuggestion {
+    /// Wei.
+    pub amount: u128,
+    pub why: &'static str,
+}
+
+/// What this session's finished jobs earned and cost, in wei, from the history as it is recorded
+/// (`MinerState::record_finished`): payouts from the fulfils' `JobFulfilled` logs, release penalties
+/// as read before each release, and the collateral of each lock lost past its deadline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionMoney {
+    pub fulfilled: u64,
+    pub released: u64,
+    pub slashed: u64,
+    /// Payouts.
+    pub earned: u128,
+    /// Fulfils whose payout was not read here (counted as 0 in `earned`).
+    pub payouts_unknown: u64,
+    pub penalties: u128,
+    /// Collateral of locks slashed or ended past their deadline (a slash of our own gets the keeper
+    /// share back, which is not counted here).
+    pub slashed_collateral: u128,
+}
+
+impl SessionMoney {
+    /// Jobs finished this session: fulfilled, released or slashed.
+    pub fn finished(&self) -> u64 {
+        self.fulfilled + self.released + self.slashed
+    }
+
+    /// HEMI wei earned less penalties and slashed collateral (negative when it lost more than it
+    /// earned). Before gas, which is paid in ETH (`MinerState::gas_spent`) and shown beside it: the
+    /// miner has no HEMI price of ETH to net it with.
+    pub fn net_before_gas(&self) -> i128 {
+        let clamp = |v: u128| i128::try_from(v).unwrap_or(i128::MAX);
+        clamp(self.earned)
+            .saturating_sub(clamp(self.penalties))
+            .saturating_sub(clamp(self.slashed_collateral))
+    }
+
+    /// Add (`sign` +1) or take back (-1) what a finished job's row says it earned or cost.
+    fn apply(&mut self, row: &TrackedJob, sign: i8) {
+        let add = |v: &mut u128, x: u128| {
+            *v = if sign > 0 {
+                v.saturating_add(x)
+            } else {
+                v.saturating_sub(x)
+            }
+        };
+        let count = |v: &mut u64| {
+            *v = if sign > 0 {
+                v.saturating_add(1)
+            } else {
+                v.saturating_sub(1)
+            }
+        };
+        match row.status {
+            MinerJobStatus::Fulfilled { payout } => {
+                count(&mut self.fulfilled);
+                add(&mut self.earned, payout);
+                if payout == 0 {
+                    count(&mut self.payouts_unknown);
+                }
+            }
+            MinerJobStatus::Released { penalty } => {
+                count(&mut self.released);
+                add(&mut self.penalties, penalty);
+            }
+            MinerJobStatus::Slashed { .. } | MinerJobStatus::EndedPastDeadline => {
+                count(&mut self.slashed);
+                add(&mut self.slashed_collateral, row.info.locked_collateral);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// One unacknowledged PAGE line (`MinerState::active_pages`).
@@ -1316,6 +1432,12 @@ impl Default for MinerState {
             help_open: false,
             log_filter_editing: false,
             started_at: std::time::Instant::now(),
+            stake_ladder: Vec::new(),
+            stake_action: None,
+            wallet_stake_armed: None,
+            wallet_stake_note: None,
+            session_money: SessionMoney::default(),
+            gas_spent: 0,
         }
     }
 }
@@ -1909,6 +2031,12 @@ impl MinerState {
         };
         row.status = status;
         row.gpu_bus_id = None;
+        // The session's money: a job recorded again (its end re-read) replaces what it said before.
+        if let Some(before) = self.completed_jobs.iter().find(|j| j.info.job_id == job_id) {
+            let before = before.clone();
+            self.session_money.apply(&before, -1);
+        }
+        self.session_money.apply(&row, 1);
         self.completed_jobs.retain(|j| j.info.job_id != job_id);
         self.completed_jobs.push(row);
         let now = std::time::SystemTime::now()

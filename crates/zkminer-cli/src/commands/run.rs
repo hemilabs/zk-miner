@@ -3026,14 +3026,27 @@ fn lock_end(
     if view.is_some_and(|(status, prover)| {
         status == zkminer_chain::jobs::JOB_STATUS_FULFILLED && prover == us
     }) {
-        Some(MinerJobStatus::Fulfilled { payout: 0 })
+        Some(MinerJobStatus::Fulfilled {
+            payout: fulfil_payout(job_id),
+        })
     } else if held && past {
         Some(MinerJobStatus::EndedPastDeadline)
     } else if held {
-        Some(MinerJobStatus::Released { penalty: 0 })
+        // A release of ours that this process sent noted its penalty before the send; one it did
+        // not (an earlier run's) is not known here.
+        Some(MinerJobStatus::Released {
+            penalty: slash_latch::noted_release_penalty(job_id).unwrap_or(0),
+        })
     } else {
         None
     }
+}
+
+/// What a fulfil of `job_id` was paid, from its receipt's authentic `JobFulfilled` log when this
+/// process read it (`zkminer_chain::jobs::take_fulfil_payout`); 0 when it did not (the history then
+/// shows no amount).
+fn fulfil_payout(job_id: B256) -> u128 {
+    zkminer_chain::jobs::take_fulfil_payout(job_id).unwrap_or(0)
 }
 
 /// The block our lock on `job_id` was read locked at (`JournalEntry::lock_block`, 0 when not
@@ -4311,6 +4324,8 @@ pub async fn run(
                 stop_request_path().display()
             ),
         }
+        // Likewise a stake request: one left unread was never this miner's to act on.
+        super::stake_request::remove_stale_request();
         // Root: allowed (the dashboard's GPU tuning needs it), but said loudly on a bare host.
         #[cfg(target_os = "linux")]
         {
@@ -4871,6 +4886,7 @@ pub async fn run(
             }
         }
         s.stake_target = stake_target(resolved.min(detected_gpus.max(1)));
+        s.stake_ladder = stake_ladder();
 
         // What one claim and its fulfil need for gas at today's fees, for the wizard's gas check
         // until the brain publishes its own figure (with the locks it holds).
@@ -5232,6 +5248,8 @@ pub async fn run(
                     if let Some(stats) = data.stats {
                         s.prover_stats = Some(stats);
                     }
+                    // The session's gas, for its net figure (as far as receipts were seen).
+                    s.gas_spent = refresh_client.gas_spent();
                     // Refresh setup status (tracks staking maturity countdown, etc.)
                     let (e, n, h, st) = (
                         s.eth_balance,
@@ -5548,6 +5566,8 @@ pub async fn run(
     // holds no instance lock, and may run beside the real miner).
     if !watch_only() {
         spawn_stop_watcher(sig_tx.clone(), state.clone());
+        // Stakes asked for by `zkminer stake` beside this miner, sent through this client.
+        super::stake_request::spawn_watcher(client.clone(), state.clone());
     }
     spawn_spill_publisher(state.clone());
 
@@ -7533,6 +7553,20 @@ fn stake_target(slots: usize) -> Option<zkminer_tui::state::StakeTarget> {
         total: collateral::stake_for_slots_under(slots, floor, job, stake),
         one: collateral::stake_for_slots_under(1, floor, job, stake),
     })
+}
+
+/// The total stake `n` jobs at once need at the deployment's floor under both caps, for n = 1 up to
+/// `STAKE_LADDER_STEPS` (`MinerState::stake_ladder`): what the Wallet tab's "one more job at once"
+/// and a `zkminer stake` request's cap are read from. Empty until the floor has been read.
+fn stake_ladder() -> Vec<u128> {
+    const STAKE_LADDER_STEPS: usize = 64;
+    let Some(floor) = collateral::floor() else {
+        return Vec::new();
+    };
+    let (job, stake) = (collateral::policy(), collateral::stake_policy());
+    (1..=STAKE_LADDER_STEPS)
+        .map(|n| collateral::stake_for_slots_under(n, floor, job, stake))
+        .collect()
 }
 
 /// Wei to add to `total_staked` for the stake-wide share to admit a job of `required` beside
@@ -10465,6 +10499,10 @@ async fn miner_brain(
             let target = stake_target(max_concurrent.min(detected));
             if target.is_some() && state.read().await.stake_target != target {
                 state.write().await.stake_target = target;
+            }
+            let ladder = stake_ladder();
+            if !ladder.is_empty() && state.read().await.stake_ladder != ladder {
+                state.write().await.stake_ladder = ladder;
             }
         }
         let total_staked = stake_info.as_ref().map_or(0, |si| si.total_staked);
@@ -16668,10 +16706,19 @@ async fn process_job_lifecycle(
     {
         let mut s = state.write().await;
         // Into the Jobs page's history, with the time (bounded there).
-        s.record_finished(job_id, MinerJobStatus::Fulfilled { payout: 0 });
+        let payout = fulfil_payout(job_id);
+        s.record_finished(job_id, MinerJobStatus::Fulfilled { payout });
         s.add_log(
             LogLevel::Success,
-            format!("Job {} fulfilled on-chain", short_id(job_id)),
+            if payout > 0 {
+                format!(
+                    "Job {} fulfilled on-chain: paid {} HEMI",
+                    short_id(job_id),
+                    zkminer_chain::staking::fmt_hemi_ceil(payout)
+                )
+            } else {
+                format!("Job {} fulfilled on-chain", short_id(job_id))
+            },
         );
     }
 
@@ -19683,7 +19730,9 @@ async fn release_and_clean_with_nonce(
         s.record_finished(
             job_id,
             if fulfilled {
-                MinerJobStatus::Fulfilled { payout: 0 }
+                MinerJobStatus::Fulfilled {
+                    payout: fulfil_payout(job_id),
+                }
             } else {
                 MinerJobStatus::Released {
                     penalty: penalty.unwrap_or(0),

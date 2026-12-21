@@ -140,9 +140,20 @@ pub async fn run(
         println!("Available now:  {} HEMI", fmt_hemi(b.available_collateral));
     }
 
+    // A miner in this home sends with this home's key: the stake is asked of it, not sent from here
+    // (see `stake_request`). `--force` does not change that.
+    let miner_running = super::stop::instance_running()?
+        && super::run::instance_lock_holder().as_deref() == Some("miner");
+
     if dry_run {
         println!();
         println!("--dry-run: nothing sent.");
+        if miner_running {
+            println!(
+                "A miner is running here: without --dry-run this asks it to stake (at most what \
+                 holds its claims back, or the stake for one more job at once)."
+            );
+        }
         // Do NOT eth_call the stake as a "check": `stake` is access-controlled, and a call
         // without an explicit `from` is made from the zero address, so it reverts
         // Unauthorized() even when the real transaction would succeed. A pre-flight that
@@ -182,6 +193,10 @@ pub async fn run(
             );
         }
         return Ok(());
+    }
+
+    if miner_running {
+        return super::stake_request::ask_running_miner(&client, wei, yes).await;
     }
 
     // ── D1: cross-process nonce guard (see `signer_guard`) ────────────────────────

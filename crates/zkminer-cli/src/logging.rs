@@ -105,6 +105,8 @@ pub fn event_id(code: &str) -> u32 {
         // The slash latch's stake check, and the refused-account hold.
         "STAKE-DROP" => 140,
         "SLEPT-WHILE-HOLDING" => 141,
+        // A stake `zkminer stake` asked the running miner for.
+        "STAKE-REQUEST" => 142,
         // Chain watch, workers and the host.
         "LOCK-AT-RISK" => 150,
         "WORKERS-RECYCLED" => 151,

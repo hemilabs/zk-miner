@@ -256,7 +256,7 @@ async fn run_stake_with(amount_wei: u128, captured: Captured) -> (Vec<Bytes>, an
     let client = ChainClient::new(&config(&url), signer).await.unwrap();
     let res = client.approve_and_stake(amount_wei).await;
     let txs = cap.lock().unwrap().raw_txs.clone();
-    (txs, res)
+    (txs, res.map(|_| ()))
 }
 
 /// TRAP 1+2: the ABI is `stake(address,uint128)`, and the allowance starts at 0 so an

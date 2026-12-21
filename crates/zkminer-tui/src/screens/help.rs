@@ -31,7 +31,11 @@ fn tab_keys(screen: Screen) -> &'static [(&'static str, &'static str)] {
         Screen::Dashboard => &[],
         Screen::Jobs => &[("j/k", "move"), ("Enter", "open the job's detail")],
         Screen::JobDetail => &[("2", "back to the job list")],
-        Screen::Wallet => &[],
+        Screen::Wallet => &[(
+            "s",
+            "stake the amount shown (press twice; it is sent once no fulfil or release is being \
+             sent; staked HEMI comes back only 7 days after an unstake)",
+        )],
         Screen::Benchmark => &[
             ("j/k", "select a GPU"),
             (
@@ -212,5 +216,7 @@ mod tests {
         }
         assert!(text(Screen::Logs).contains("filter"));
         assert!(text(Screen::Benchmark).contains("measure every GPU once"));
+        assert!(text(Screen::Wallet).contains("[s]"));
+        assert!(text(Screen::Wallet).contains("7 days after an unstake"));
     }
 }

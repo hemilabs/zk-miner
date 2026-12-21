@@ -289,8 +289,17 @@ pub(crate) fn job_status_text(job: &TrackedJob, state: &MinerState) -> String {
         MinerJobStatus::Queued => "Queued".to_string(),
         MinerJobStatus::Proving { .. } => "Proving".to_string(),
         MinerJobStatus::Submitting => "Submitting".to_string(),
-        MinerJobStatus::Fulfilled { .. } => "Fulfilled".to_string(),
-        MinerJobStatus::Released { .. } => "Released".to_string(),
+        // An amount not read here (0) is not shown: "paid 0" would be wrong.
+        MinerJobStatus::Fulfilled { payout: 0 } => "Fulfilled".to_string(),
+        MinerJobStatus::Fulfilled { payout } => format!(
+            "Fulfilled, paid {} HEMI",
+            zkminer_chain::staking::fmt_hemi_ceil(*payout)
+        ),
+        MinerJobStatus::Released { penalty: 0 } => "Released".to_string(),
+        MinerJobStatus::Released { penalty } => format!(
+            "Released, penalty {} HEMI",
+            zkminer_chain::staking::fmt_hemi_ceil(*penalty)
+        ),
         MinerJobStatus::Slashed { .. } => "Slashed".to_string(),
         MinerJobStatus::EndedPastDeadline => "Ended past its deadline".to_string(),
         MinerJobStatus::Skipped { reason } => format!("Skipped: {reason}"),
