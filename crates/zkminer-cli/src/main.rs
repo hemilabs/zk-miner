@@ -324,7 +324,9 @@ enum Commands {
         /// --descriptor, the execute worker (default: [witness] execute_binary).
         #[arg(long)]
         risc0_worker: Option<std::path::PathBuf>,
-        /// The SP1 worker binary (zkminer-prove-sp1); overrides the config.
+        /// The SP1 worker binary (zkminer-prove-sp1); overrides the config. With --descriptor, for an
+        /// sp1.groth16.v1 job: its sandboxed execute (default: [witness] sp1_execute_binary) and the
+        /// measure worker that checks the ELF's vkey hash against programId.
         #[arg(long)]
         sp1_worker: Option<std::path::PathBuf>,
         /// Where to keep the ELF and program-id caches (default ~/.zkminer/simulate). With
@@ -1118,7 +1120,9 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             header_bytes,
             po2,
             execute_timeout_secs,
+            program_id_timeout_secs,
             risc0_worker,
+            sp1_worker,
             cache_dir,
             beside_miner,
             ..
@@ -1143,6 +1147,11 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                 keccak_po2,
                 broker_config,
                 execute_worker: risc0_worker,
+                sp1_worker,
+                program_id_timeout: simulate_bound(
+                    "--program-id-timeout-secs",
+                    program_id_timeout_secs,
+                ),
                 cache_dir,
                 execute_timeout: simulate_bound("--execute-timeout-secs", execute_timeout_secs),
                 out,

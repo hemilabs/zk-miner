@@ -28,6 +28,8 @@ pub struct WitnessSimOptions {
     pub keccak_po2: u8,
     pub broker_config: Option<PathBuf>,
     pub execute_worker: Option<PathBuf>,
+    pub sp1_worker: Option<PathBuf>,
+    pub program_id_timeout: Duration,
     pub cache_dir: Option<PathBuf>,
     pub execute_timeout: Duration,
     pub out: Option<PathBuf>,
