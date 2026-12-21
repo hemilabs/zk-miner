@@ -513,6 +513,44 @@ pub(super) fn note_lock(job: B256, claim: Option<(Address, B256)>) {
     locks().held.insert(job, (claim, false));
 }
 
+/// [`note_lock`], in one step with the check that the terms its admission was priced on still hold:
+/// no more sessions ahead of `claim` than `ahead`, and its own claim still staged by a lock when it
+/// was priced as such (`own_claim_in_flight`). `false` (nothing noted) when they no longer hold: a
+/// lock noted since (another claim gate's, inline or witness) changed what the job must plan for,
+/// and its terms are to be priced again. Two admissions priced on the same table cannot both note.
+pub(super) fn note_lock_if_terms_hold(
+    job: B256,
+    claim: Option<(Address, B256)>,
+    ahead: usize,
+    own_claim_in_flight: bool,
+) -> bool {
+    locks().note_if_terms_hold(job, claim, ahead, own_claim_in_flight)
+}
+
+impl Locks {
+    /// See [`note_lock_if_terms_hold`].
+    fn note_if_terms_hold(
+        &mut self,
+        job: B256,
+        claim: Option<(Address, B256)>,
+        ahead: usize,
+        own_claim_in_flight: bool,
+    ) -> bool {
+        let now_ahead = unverified_claims_besides_in(self, claim);
+        let now_own = claim.is_some_and(|c| claim_in_flight_in(self, c));
+        if now_ahead > ahead || (own_claim_in_flight && !now_own) {
+            return false;
+        }
+        self.held.insert(job, (claim, false));
+        true
+    }
+}
+
+/// A lock noted for an admission that did not claim after all.
+pub(super) fn forget_lock(job: B256) {
+    locks().held.remove(&job);
+}
+
 /// A hash lock this host proves (a recovered one included), if it was not noted at its admission.
 pub(super) fn note_lock_if_absent(job: B256) {
     locks().held.entry(job).or_insert((None, false));
@@ -533,7 +571,10 @@ pub(super) fn retain_locks(keep: impl Fn(&B256) -> bool) {
 /// The distinct claims of the hash locks not yet `Verified`, besides `claim` (a lock of unknown
 /// claim counts as its own): the sessions ahead of a job of `claim`.
 pub(super) fn unverified_claims_besides(claim: Option<(Address, B256)>) -> usize {
-    let l = locks();
+    unverified_claims_besides_in(&locks(), claim)
+}
+
+fn unverified_claims_besides_in(l: &Locks, claim: Option<(Address, B256)>) -> usize {
     let mut known = HashSet::new();
     let mut unknown = 0;
     for (c, verified) in l.held.values() {
@@ -554,8 +595,11 @@ pub(super) fn unverified_claims_besides(claim: Option<(Address, B256)>) -> usize
 /// Whether a lock of ours already stages `claim` (a job of it pays no session of its own once
 /// that lock's fact is written; until then it is priced as if it did).
 pub(super) fn claim_in_flight(claim: (Address, B256)) -> bool {
-    locks()
-        .held
+    claim_in_flight_in(&locks(), claim)
+}
+
+fn claim_in_flight_in(l: &Locks, claim: (Address, B256)) -> bool {
+    l.held
         .values()
         .any(|(c, verified)| !verified && *c == Some(claim))
 }
@@ -954,6 +998,26 @@ pub(super) fn config() -> Option<&'static GateConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two admissions priced on the same lock table: the first to note its lock wins, and the
+    /// second, now with one more session ahead of it than it was priced for, notes nothing (its
+    /// terms are priced again). One priced as riding a staged claim notes nothing once that claim is
+    /// no longer staged.
+    #[test]
+    fn a_lock_is_noted_only_while_its_terms_hold() {
+        let claim = |n: u8| Some((Address::repeat_byte(1), B256::repeat_byte(n)));
+        let job = B256::repeat_byte;
+        let mut l = Locks::default();
+        assert!(l.note_if_terms_hold(job(1), claim(1), 0, false));
+        assert!(!l.note_if_terms_hold(job(2), claim(2), 0, false));
+        assert!(l.note_if_terms_hold(job(2), claim(2), 1, false));
+        // A job of claim 1 rides job 1's session while it is staged.
+        assert!(l.note_if_terms_hold(job(3), claim(1), 1, true));
+        l.held.remove(&job(1));
+        l.held.remove(&job(3));
+        assert!(!l.note_if_terms_hold(job(4), claim(1), 1, true));
+        assert!(l.note_if_terms_hold(job(4), claim(1), 1, false));
+    }
 
     #[test]
     fn the_session_plans_are_the_plans_transaction_counts() {

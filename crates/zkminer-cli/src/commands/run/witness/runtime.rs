@@ -291,6 +291,9 @@ struct QueueTerms {
     wait_secs: u64,
     /// Its proof's estimate over every card, for a job that fits any card (`fits` empty).
     prove_secs: u64,
+    /// What the job still needs inside its window once its proof is done: a Keccak STARK or hybrid
+    /// job's stage and upload (the claim gate's `after_proof`); 0 for every other job.
+    post_proof_secs: u64,
 }
 
 /// The longest a witness proof may wait for a busy card before it starts: the proof running there,
@@ -315,8 +318,9 @@ fn queue_wait_secs(proving_timeout_secs: u64) -> u64 {
 ///   free, and its proof waited there past its cutoff. Two simulations that finish together can
 ///   then never both claim the host's last card; or
 /// - none is, and `queue` lets it wait for one: on a card it fits, the wait its terms allow for
-///   ([`queue_wait_secs`]), the witness proofs already booked there and its own proof fit its
-///   window with the margins every claim keeps ([`deadline_fits`]). It goes first in the card line
+///   ([`queue_wait_secs`]), the witness proofs already booked there, its own proof and what it
+///   needs after the proof (a Keccak STARK stage and upload) fit its window with the margins every
+///   claim keeps ([`deadline_fits`]). It goes first in the card line
 ///   once locked (`with_card_priority`), so inline work claimed after it does not hold it back. At
 ///   most `max_concurrent` claims wait so at once. A witness proof is small next to its window
 ///   (seconds against hours): claiming only on a free card left it behind every inline job claimed
@@ -383,7 +387,8 @@ fn take_card(
                     let need = q
                         .wait_secs
                         .saturating_add(ahead(card.as_ref()))
-                        .saturating_add(secs);
+                        .saturating_add(secs)
+                        .saturating_add(q.post_proof_secs);
                     (card, secs, need)
                 })
                 .filter(|(_, _, need)| {
@@ -648,6 +653,9 @@ struct GateOk {
     fits: Vec<(String, u64)>,
     /// Its proof's estimate over the cards it fits (every card when `fits` is empty), seconds.
     prove_secs: u64,
+    /// What it needs inside its window after the proof (a Keccak STARK job's stage and upload),
+    /// seconds; 0 for every other job. A claim that queues for a card must fit it too.
+    post_proof_secs: u64,
 }
 
 /// A held witness lock, as the prove and fulfil steps need it.
@@ -1618,6 +1626,7 @@ impl WitnessRuntime {
             window: gate.window,
             wait_secs: queue_wait_secs(self.proving_timeout().as_secs()),
             prove_secs: gate.prove_secs,
+            post_proof_secs: gate.post_proof_secs,
         };
         let took = {
             let mut tasks = lock(&self.tasks);
@@ -2724,6 +2733,19 @@ impl WitnessRuntime {
         d: &JobDescriptor,
         journal: Option<&[u8]>,
     ) -> Result<run::pq_gate::ClaimTerms, (SkipReason, String)> {
+        self.keccak_terms_priced(ps, d, journal)
+            .await
+            .map(|(terms, _)| terms)
+    }
+
+    /// [`Self::keccak_terms`], with the hash job they were priced for (the sessions ahead of it
+    /// and whether its claim rides a staged one): what the lock re-checks as it notes its claim.
+    async fn keccak_terms_priced(
+        &self,
+        ps: ProofSystem,
+        d: &JobDescriptor,
+        journal: Option<&[u8]>,
+    ) -> Result<(run::pq_gate::ClaimTerms, run::pq_gate::HashJob), (SkipReason, String)> {
         use run::pq_gate;
         let readings = pq_gate::readings(&self.client).await;
         let claim = journal.and_then(|j| keccak_claim_key(ps, d.programId, j));
@@ -2759,6 +2781,7 @@ impl WitnessRuntime {
             pq_gate::cores(),
             run::pq::uploader_key_count(),
         )
+        .map(|terms| (terms, job))
         .map_err(|h| {
             let reason = if h.kind == pq_gate::FULFIL_DA_TOO_LARGE {
                 SkipReason::FulfilDaTooLarge
@@ -3523,6 +3546,7 @@ impl WitnessRuntime {
                 exposure,
                 fits,
                 prove_secs,
+                post_proof_secs: after_proof,
             }))
         })
         .await
@@ -3585,6 +3609,59 @@ impl WitnessRuntime {
     /// it bonds collateral (a pause, a jammed signer, funds, a card, serving switched off). The card
     /// is taken for `jid` here, in one step with its check ([`take_card`]); the caller gives it back
     /// when it does not claim.
+    /// A Keccak STARK job's terms at its lock (see the call): its holds and the PQ DA cap, the
+    /// sessions ahead against its window, its proof and stage against the deadline, and its lock
+    /// noted while the sessions ahead are still those its terms were priced for (one retry when a
+    /// lock noted meanwhile changed them). `Err`: the job's skip.
+    async fn keccak_lock_terms(
+        &self,
+        ps: ProofSystem,
+        jid: B256,
+        d: &JobDescriptor,
+        journal: &[u8],
+        gate: &GateOk,
+    ) -> Result<(), (SkipReason, String)> {
+        let claim = keccak_claim_key(ps, d.programId, journal);
+        for _ in 0..2 {
+            let (terms, job) = self.keccak_terms_priced(ps, d, Some(journal)).await?;
+            let window = gate
+                .window
+                .saturating_sub(run::DEADLINE_FULFILL_MARGIN_SECS);
+            if window < terms.capacity_secs {
+                return Err((
+                    SkipReason::DeadlineMargin,
+                    format!(
+                        "its {window} s window cannot hold the Keccak STARK sessions ahead of it ({} s)",
+                        terms.capacity_secs
+                    ),
+                ));
+            }
+            if !deadline_fits(
+                gate.window,
+                gate.prove_secs.saturating_add(terms.window_secs),
+                run::DEADLINE_FULFILL_MARGIN_SECS,
+                run::MIN_ATTEMPT_BUDGET_SECS,
+            ) {
+                return Err((
+                    SkipReason::DeadlineMargin,
+                    format!(
+                        "about {} s to prove and {} s for the Keccak STARK stage and upload in a {} s window",
+                        gate.prove_secs, terms.window_secs, gate.window
+                    ),
+                ));
+            }
+            if run::pq_gate::note_lock_if_terms_hold(jid, claim, job.ahead, job.own_claim_in_flight)
+            {
+                return Ok(());
+            }
+        }
+        Err((
+            SkipReason::NotAdmitted,
+            "Keccak STARK: other locks were noted while its terms were priced; priced again later"
+                .into(),
+        ))
+    }
+
     async fn lock_held_back(&self, jid: B256, gate: &GateOk) -> Option<String> {
         let fulfil_gas = gate.fulfil_gas;
         let sp1 = is_sp1_proof_system(gate.proof_system_id);
@@ -3908,6 +3985,24 @@ impl WitnessRuntime {
             }
             return None;
         }
+        // A Keccak STARK job's terms once more, on its journal, right before its claim: the claim
+        // gates run concurrently (and the inline brain beside them), so the sessions ahead it was
+        // priced for may have grown since. Its lock is noted in one step with the check that they
+        // have not (`note_lock_if_terms_hold`), so two gates priced on the same table never both
+        // claim; the note goes if the claim is not sent.
+        if let Some(ps) = keccak_stark_id(d.proofSystemId) {
+            if let Err(why) = self.keccak_lock_terms(ps, jid, &d, &c.journal, &gate).await {
+                run::collateral::forget(jid);
+                self.abandon_intent(jid, c.bundle, prior).await;
+                tracing::info!(
+                    "witness job {}: not locked now — {}",
+                    short(jid),
+                    zkminer_chain::programs::sanitize_log(&why.1)
+                );
+                self.record_verdict(jid, caller, why.0, &why.1).await;
+                return None;
+            }
+        }
         // From here the task holds (or may hold) a lock: no abort reaches it, and it counts against
         // the cards. The abort is checked in the same step (under the task table's lock, as
         // `abort_simulations` fires it): a shutdown that came during the checks above must not see a
@@ -3925,6 +4020,7 @@ impl WitnessRuntime {
         if aborted {
             run::collateral::forget(jid);
             run::collateral::unreserve(jid);
+            run::pq_gate::forget_lock(jid);
             self.abandon_intent(jid, c.bundle, prior).await;
             return None;
         }
@@ -3936,10 +4032,8 @@ impl WitnessRuntime {
             );
         }
         // A Keccak STARK lock counts with the hash locks the claim gates plan sessions for (inline
-        // and witness alike), from its claim until its fact is read back or the lock ends.
-        if let Some(ps) = keccak_stark_id(d.proofSystemId) {
-            run::pq_gate::note_lock(jid, keccak_claim_key(ps, d.programId, &c.journal));
-        }
+        // and witness alike), from its claim until its fact is read back or the lock ends: noted
+        // above, with its terms.
         // 5. The claim, alone, exactly as the inline path claims (floors at a mined block, the
         //    high-water mark, the receipt, the re-read of jobs().prover).
         let outcome = with_lane(
@@ -5018,6 +5112,26 @@ impl WitnessRuntime {
                 self.da_policy.cap_bytes()
             );
         }
+        // A Keccak STARK lock's terms on the new journal, which is the claim its stage uploads: the
+        // operator's PQ DA cap, and the stage and upload after the proof in the time left. Another
+        // hold (a rate, a fee, the uploader) is transient and does not release a held lock: its
+        // stage's own budget decides then.
+        let keccak = match keccak_stark_id(l.descriptor.proofSystemId) {
+            Some(ps) => {
+                match self
+                    .keccak_terms(ps, &l.descriptor, Some(&dv.journal))
+                    .await
+                {
+                    Ok(t) => Some((ps, t.window_secs)),
+                    Err((SkipReason::FulfilDaTooLarge, why)) => {
+                        bail!("the diverged journal's Keccak STARK fulfil is over the PQ DA cap ({why})")
+                    }
+                    Err(_) => Some((ps, 0)),
+                }
+            }
+            None => None,
+        };
+        let after_proof = keccak.map_or(0, |(_, secs)| secs);
         if !sp1
             && !session_cap_admits(
                 dv.cycles,
@@ -5043,6 +5157,7 @@ impl WitnessRuntime {
             |need| budget.is_none_or(|b| need <= b),
         );
         let need = estimate_prove_secs(dv.cycles, &plan, execute_secs);
+        let need_after = need.saturating_add(after_proof);
         if !watchdog_admits(need, self.proving_timeout().as_secs()) {
             bail!(
                 "the diverged execution ({} cycles, ~{need} s) does not fit the {} s proving timeout",
@@ -5050,10 +5165,17 @@ impl WitnessRuntime {
                 self.proving_timeout().as_secs()
             );
         }
-        if run::deadline_proof_budget(self.proving_cutoff(l)).is_some_and(|b| b.as_secs() < need) {
+        if run::deadline_proof_budget(self.proving_cutoff(l))
+            .is_some_and(|b| b.as_secs() < need_after)
+        {
             bail!(
-                "the diverged execution ({} cycles, ~{need} s) no longer fits the lock's window",
-                dv.cycles
+                "the diverged execution ({} cycles, ~{need} s{}) no longer fits the lock's window",
+                dv.cycles,
+                if after_proof == 0 {
+                    String::new()
+                } else {
+                    format!(" and {after_proof} s for the Keccak STARK stage and upload")
+                }
             );
         }
         let old = l
@@ -5118,6 +5240,14 @@ impl WitnessRuntime {
         l.bundle = new_ref;
         l.record = record;
         l.cycles = dv.cycles;
+        // The lock table carries the claim the stage will upload now, for every other gate's
+        // pricing (sessions ahead, a claim in flight).
+        if let Some((ps, _)) = keccak {
+            run::pq_gate::note_lock(
+                jid,
+                keccak_claim_key(ps, l.descriptor.programId, &dv.journal),
+            );
+        }
         Ok(())
     }
 
@@ -7388,6 +7518,49 @@ mod tests {
         );
     }
 
+    /// A Keccak STARK claim that queues for a card must fit its stage and upload after the proof in
+    /// its window too, not just the wait and the proof.
+    #[test]
+    fn a_queued_keccak_claim_fits_its_post_proof_stage_too() {
+        let a = B256::repeat_byte(0xa);
+        let gpu = "gpu-cuda0".to_string();
+        let fits = [(gpu.clone(), 900)];
+        let busy = std::slice::from_ref(&gpu);
+        let terms = |window, post_proof_secs| {
+            Some(QueueTerms {
+                window,
+                wait_secs: queue_wait_secs(1800),
+                prove_secs: 900,
+                post_proof_secs,
+            })
+        };
+        let need = queue_wait_secs(1800)
+            + 900
+            + run::DEADLINE_FULFILL_MARGIN_SECS
+            + run::MIN_ATTEMPT_BUDGET_SECS
+            + super::super::policy::CLAIM_MINE_ALLOWANCE_SECS;
+        let mut tasks: HashMap<B256, Task> = [(a, task(Phase::Simulating))].into();
+        let cards = Some((1, 1));
+        // The window holds the wait and the proof, not the 2400 s stage after it.
+        assert!(!take_card(
+            &mut tasks,
+            cards,
+            busy,
+            a,
+            &fits,
+            terms(need, 2400)
+        ));
+        assert!(take_card(
+            &mut tasks,
+            cards,
+            busy,
+            a,
+            &fits,
+            terms(need + 2400, 2400)
+        ));
+        assert!(tasks[&a].queued);
+    }
+
     /// With no card free, a claim queues behind a busy card when its window covers the wait for it
     /// (two proving caps), the witness proofs booked there and its own proof, with every margin; one
     /// whose window does not, or past `max_concurrent` queued claims, waits for a card as before.
@@ -7406,6 +7579,7 @@ mod tests {
                 window,
                 wait_secs: queue_wait_secs(3600),
                 prove_secs: 10,
+                post_proof_secs: 0,
             })
         };
         let mut tasks: HashMap<B256, Task> = [
