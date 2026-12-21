@@ -8,15 +8,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use zkminer_prover_protocol::{
-    write_message, WitnessExecuteBuild, WitnessExecuteFailure, WitnessExecuteRequest,
-    WitnessExecuteResponse, WITNESS_EXECUTE_ARG, WITNESS_EXECUTE_BUILD_ARG,
-    WITNESS_EXECUTE_HANDLES_ARG,
+    write_message, Sp1WitnessExecuteRequest, Sp1WitnessExecuteResponse, WitnessExecuteBuild,
+    WitnessExecuteFailure, WitnessExecuteRequest, WitnessExecuteResponse, WITNESS_EXECUTE_ARG,
+    WITNESS_EXECUTE_BUILD_ARG, WITNESS_EXECUTE_HANDLES_ARG,
 };
 use zkminer_witness_winsandbox::{self as ws, pipe};
 
 use super::{
-    parse_build, parse_response, read_capped, read_tail, WitnessExecError, LOG_TAIL_BYTES,
-    MAX_RESPONSE_BYTES,
+    parse_build, parse_response, parse_sp1_response, read_capped, read_tail, WitnessExecError,
+    LOG_TAIL_BYTES, MAX_RESPONSE_BYTES,
 };
 
 /// The signal a kill by the miner reads as: `SIGKILL`, what `cgroup.kill` delivers on Linux.
@@ -44,7 +44,8 @@ pub struct ExecSpec {
 ///
 /// - `binary`: the risc0 CPU worker (`zkminer-prove-risc0-cpu`), run with [`WITNESS_EXECUTE_ARG`]
 ///   inside `Role::ExecuteWorker`'s sandbox; the program file (only: it links the C runtime
-///   statically) is granted read and execute to that AppContainer once per process.
+///   statically) is granted read and execute to that AppContainer once per process. (The SP1
+///   worker: [`run_sp1_witness_execute`].)
 /// - `req`: written to the worker's request pipe as one frame.
 /// - `w`: `W`, a read-only file handle (the store's sealed `w.bin`, or a read-only temp file);
 ///   the worker refuses one it could write. It must stay open until this returns.
@@ -67,6 +68,24 @@ pub fn run_witness_execute(
     finished.outcome(&spec, timeout, |stdout, overflowed| {
         parse_response(req, stdout, overflowed)
     })
+}
+
+/// [`run_witness_execute`] for an SP1 job: the SP1 worker (`zkminer-prove-sp1`) as `binary`, in the
+/// same sandbox (`Role::ExecuteWorker`), with the SP1 frames and the job memory cap configured for
+/// it in `spec`. The SP1 worker must import no DLL from its own directory, as the risc0 CPU worker
+/// must (the spawn refuses it otherwise): the release builds it with the C runtime linked in.
+pub fn run_sp1_witness_execute(
+    binary: &Path,
+    spec: ExecSpec,
+    req: &Sp1WitnessExecuteRequest,
+    w: BorrowedHandle<'_>,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Sp1WitnessExecuteResponse, WitnessExecError> {
+    let mut frame = Vec::new();
+    write_message(&mut frame, req).map_err(|e| WitnessExecError::Request(e.to_string()))?;
+    let finished = run_in(binary, &spec, Some(frame), Some(w), timeout, cancel)?;
+    finished.outcome(&spec, timeout, parse_sp1_response)
 }
 
 /// Asks the execute worker `binary` which build it is (see the Linux function's docs): run in the
