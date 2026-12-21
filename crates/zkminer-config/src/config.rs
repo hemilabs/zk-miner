@@ -869,8 +869,8 @@ fn edit_distance(a: &str, b: &str) -> usize {
     for (i, row) in d.iter_mut().enumerate() {
         row[0] = i;
     }
-    for j in 0..=b.len() {
-        d[0][j] = j;
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
     }
     for i in 1..=a.len() {
         for j in 1..=b.len() {
@@ -1612,8 +1612,10 @@ mod validation_tests {
     /// validate_for_chain names the file the config came from.
     #[test]
     fn missing_contracts_name_the_source_file() {
-        let mut c = ZkMinerConfig::default();
-        c.source = Some(PathBuf::from("/srv/miner/zk.toml"));
+        let c = ZkMinerConfig {
+            source: Some(PathBuf::from("/srv/miner/zk.toml")),
+            ..Default::default()
+        };
         let e = c.validate_for_chain().unwrap_err().to_string();
         assert!(e.contains("hemi_prove") && e.contains("zk.toml"), "{e}");
     }
