@@ -211,6 +211,11 @@ pub fn run(config_path: Option<&Path>, force: bool, network: &str, req: KeyReque
         apply_network(&mut config, network)?;
         config
     };
+    // `--force` rewrites the file for the network and keeps the tuning the old one had.
+    let carried = match &existing {
+        Some(old) if !import_only => config.carry_tuning_from(old),
+        _ => Vec::new(),
+    };
     config.wallet.key_env_var = key_env_var.clone();
 
     // The key lives beside the config, readable by this user only (see `generate_key_file`).
@@ -283,12 +288,16 @@ pub fn run(config_path: Option<&Path>, force: bool, network: &str, req: KeyReque
         }
     }
 
-    config.save(Some(&path))?;
+    // Short: the network, the key settings and what differs from the defaults.
+    config.save_template(Some(&path))?;
 
     if import_only {
         println!("Config file at {} now uses the key file.", path.display());
     } else {
         println!("Config file created at {}", path.display());
+        if !carried.is_empty() {
+            println!("Kept from the old config: {}", carried.join(", "));
+        }
         println!();
         for line in summary(network) {
             println!("{line}");

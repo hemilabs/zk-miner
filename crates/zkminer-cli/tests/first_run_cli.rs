@@ -54,7 +54,12 @@ fn init_names_the_stake_command() {
     let out = zkminer(&home, &["init"]);
     let (stdout, stderr) = text(&out);
     assert!(out.status.success(), "init failed:\n{stdout}\n{stderr}");
-    assert!(home.join(".zkminer/config.toml").is_file());
+    // A short file: the network and key, no frozen defaults, no [contracts] on testnet (it is
+    // filled from the built-in deployment when read).
+    let written = std::fs::read_to_string(home.join(".zkminer/config.toml")).unwrap();
+    assert!(written.contains("chain_id = 743111"), "{written}");
+    assert!(!written.contains("\n[contracts]"), "{written}");
+    assert!(!written.contains("min_profit_threshold"), "{written}");
     for step in [
         "set ZKMINER_PRIVATE_KEY",
         "HemiProve team",

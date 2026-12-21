@@ -891,6 +891,14 @@ const PROVER_KEYS: &[&str] = &[
     "status_line_secs",
 ];
 
+/// `value` serialized to a TOML table (what the file would hold).
+fn toml_table<T: Serialize>(value: &T) -> Result<toml::Table> {
+    match toml::Value::try_from(value).context("Failed to serialize config")? {
+        toml::Value::Table(t) => Ok(t),
+        _ => anyhow::bail!("config did not serialize to a table"),
+    }
+}
+
 /// The keys a table reads; `None` is the top level.
 fn known_keys(table: Option<&str>) -> Vec<&'static str> {
     match table {
@@ -1187,8 +1195,146 @@ impl ZkMinerConfig {
         Ok(())
     }
 
+    /// The config as `zkminer init` writes it: a short commented file with the network, the key
+    /// settings and only the values that differ from the defaults, so a later release's better
+    /// default reaches it (a file holding every default froze them). On a chain with no built-in
+    /// deployment `[contracts]` is written with every address, to be filled in. Read back, it is
+    /// this config again (`template_round_trips`).
+    pub fn to_template(&self) -> Result<String> {
+        let mine = toml_table(self)?;
+        let defaults = toml_table(&Self::default())?;
+        let builtin = builtin_contracts(self.chain.chain_id);
+        let mut out = String::from(
+            "# zkminer config, written by `zkminer init`. Only the settings that differ from the\n\
+             # built-in defaults are here; every other key keeps its default, so a release's new\n\
+             # default reaches this file. `zkminer config show` lists every value and where it\n\
+             # comes from.\n",
+        );
+        if let Some(d) = builtin {
+            out.push_str(&format!(
+                "# [contracts] is left out: on chain {} it is filled from the deployment built into\n\
+                 # this release when the config is read.\n",
+                d.chain_id
+            ));
+        }
+        for &name in TOP_LEVEL_KEYS {
+            let Some(value) = mine.get(name) else {
+                continue;
+            };
+            let kept: toml::Value = match (value, defaults.get(name)) {
+                (toml::Value::Table(t), Some(toml::Value::Table(d))) => {
+                    let mut kept = toml::Table::new();
+                    for (k, v) in t {
+                        let always = matches!(
+                            (name, k.as_str()),
+                            ("chain", "rpc_url" | "chain_id")
+                                | ("wallet", "key_source" | "key_env_var")
+                        ) || (name == "contracts" && builtin.is_none());
+                        if always || d.get(k) != Some(v) {
+                            kept.insert(k.clone(), v.clone());
+                        }
+                    }
+                    if kept.is_empty() {
+                        continue;
+                    }
+                    toml::Value::Table(kept)
+                }
+                (v, Some(d)) if v == d => continue,
+                (v, _) => v.clone(),
+            };
+            let comment = match name {
+                "chain" => "# The network: the RPC endpoint the miner reads and sends through, and its chain id.",
+                "contracts" if builtin.is_some() => {
+                    "# The addresses as given (delete this table to use the built-in deployment's)."
+                }
+                "contracts" => {
+                    "# No HemiProve deployment is built in for this chain: fill in every address before\n\
+                     # `zkminer run`, which checks their wiring and that they run the audited code."
+                }
+                "wallet" => "# Where the miner's key comes from. The key itself is never written here.",
+                "prover" => "# Proving and claiming: only the values that differ from the defaults.",
+                _ => "",
+            };
+            out.push('\n');
+            if !comment.is_empty() {
+                out.push_str(comment);
+                out.push('\n');
+            }
+            let mut one = toml::Table::new();
+            one.insert(name.to_string(), kept);
+            out.push_str(&toml::to_string_pretty(&one).context("Failed to serialize config")?);
+        }
+        Ok(out)
+    }
+
+    /// Write [`Self::to_template`] to `path` (the default path when `None`), as [`Self::save`]
+    /// writes.
+    pub fn save_template(&self, path: Option<&Path>) -> Result<()> {
+        let content = self.to_template()?;
+        self.write_file(path, &content)
+    }
+
+    /// `zkminer init --force`: carry the tuning `old` had onto this config, freshly written for a
+    /// network. Kept: `[prover]`, `[chain]`'s tuning keys, the witness, retention, broker, egress
+    /// and artifacts tables, and — when the chain id is unchanged — `[chain]` rpc_url and ws_url.
+    /// Not kept: `[contracts]` and `scan_from_block` (the network's), `[dev]`, and an old release's
+    /// default that `init` used to write (the 600 s timeouts). Returns the keys kept that differ
+    /// from this config's, as `[table] key`, for the operator.
+    pub fn carry_tuning_from(&mut self, old: &ZkMinerConfig) -> Vec<String> {
+        let before = toml_table(self).unwrap_or_default();
+        let unknown = std::mem::take(&mut self.prover.unknown);
+        self.prover = old.prover.clone();
+        self.prover.unknown = unknown;
+        if self.prover.proving_timeout_secs == PROVING_TIMEOUT_OLD_DEFAULT_SECS {
+            self.prover.proving_timeout_secs = PROVING_TIMEOUT_DEFAULT_SECS;
+        }
+        if self.prover.benchmark_timeout_secs == BENCHMARK_TIMEOUT_OLD_DEFAULT_SECS {
+            self.prover.benchmark_timeout_secs = BENCHMARK_TIMEOUT_DEFAULT_SECS;
+        }
+        let (c, o) = (&mut self.chain, &old.chain);
+        if c.chain_id == o.chain_id {
+            c.rpc_url = o.rpc_url.clone();
+            c.ws_url = o.ws_url.clone();
+        }
+        c.gas_price_gwei = o.gas_price_gwei;
+        c.recovery_lookback_blocks = o.recovery_lookback_blocks;
+        c.monitor_backfill_blocks = o.monitor_backfill_blocks;
+        c.monitor_poll_secs = o.monitor_poll_secs;
+        c.fulfill_gas_limit = o.fulfill_gas_limit;
+        c.fee_ceiling_gwei = o.fee_ceiling_gwei;
+        c.claim_predicate_jobs = o.claim_predicate_jobs;
+        c.max_requests_per_sec = o.max_requests_per_sec;
+        c.preclaim_read_share = o.preclaim_read_share;
+        self.witness = old.witness.clone();
+        self.retention = old.retention.clone();
+        self.broker = old.broker.clone();
+        self.egress = old.egress.clone();
+        self.artifacts = old.artifacts.clone();
+        let after = toml_table(self).unwrap_or_default();
+        let mut kept = Vec::new();
+        for (name, value) in &after {
+            match (value, before.get(name)) {
+                (toml::Value::Table(t), Some(toml::Value::Table(b))) => {
+                    for (k, v) in t {
+                        if b.get(k) != Some(v) {
+                            kept.push(format!("[{name}] {k}"));
+                        }
+                    }
+                }
+                (v, b) if b != Some(v) => kept.push(format!("[{name}]")),
+                _ => {}
+            }
+        }
+        kept
+    }
+
     /// Save config to the given path, creating directories as needed.
     pub fn save(&self, path: Option<&Path>) -> Result<()> {
+        let content = toml::to_string_pretty(self).context("Failed to serialize config")?;
+        self.write_file(path, &content)
+    }
+
+    fn write_file(&self, path: Option<&Path>, content: &str) -> Result<()> {
         let path = path.map(PathBuf::from).unwrap_or_else(Self::default_path);
 
         if let Some(parent) = path.parent() {
@@ -1196,8 +1342,6 @@ impl ZkMinerConfig {
                 format!("Failed to create config directory {}", parent.display())
             })?;
         }
-
-        let content = toml::to_string_pretty(self).context("Failed to serialize config")?;
 
         std::fs::write(&path, content)
             .with_context(|| format!("Failed to write config to {}", path.display()))?;
@@ -2447,5 +2591,136 @@ mod validation_tests {
         .unwrap();
         assert!(!c.contracts.from_builtin && c.contracts.is_unset());
         assert!(c.validate_for_chain().is_err());
+    }
+
+    /// A testnet config with the given changes, as `init` builds one (the contracts filled).
+    fn testnet(edit: impl FnOnce(&mut ZkMinerConfig)) -> ZkMinerConfig {
+        let mut c = ZkMinerConfig::default();
+        c.chain.rpc_url = "https://testnet.rpc.hemi.network/rpc".into();
+        c.chain.chain_id = 743111;
+        c.fill_builtin_contracts();
+        edit(&mut c);
+        c
+    }
+
+    /// `init`'s template holds the network, the key settings and only what differs from the
+    /// defaults, and reads back as the same config: on testnet (no [contracts]), on mainnet (an
+    /// empty [contracts] to fill in), and with tuning in [chain], [prover] and its sub-tables.
+    #[test]
+    fn template_round_trips() {
+        let dir = TempDir::new("template");
+        let mainnet = {
+            let mut c = ZkMinerConfig::default();
+            c.wallet.key_source = "file".into();
+            c.wallet.key_file_path = Some("/home/m/.zkminer/key".into());
+            c
+        };
+        let tuned = testnet(|c| {
+            c.chain.fee_ceiling_gwei = Some(6.5);
+            c.chain.max_requests_per_sec = Some(2);
+            c.prover.max_concurrent_proofs = 3;
+            c.prover.min_profit_threshold = 2.5;
+            c.prover.skip_benchmark_gate = false;
+            c.prover.status_line_secs = 0;
+            c.prover.risc0_job_po2.insert("gpu1".into(), 19);
+            c.prover
+                .worker_binaries
+                .insert("risc0".into(), "/opt/zk/zkminer-prove-risc0-cuda".into());
+            c.prover.pq.pq_uploader_keys = Some(4);
+        });
+        for (what, c) in [
+            ("testnet", testnet(|_| {})),
+            ("mainnet", mainnet),
+            ("tuned", tuned),
+        ] {
+            let text = c.to_template().unwrap();
+            let back = ZkMinerConfig::load_for(Some(&dir.write(&text)), ConfigUse::Chain)
+                .unwrap_or_else(|e| panic!("{what}: {e:#}\n{text}"));
+            assert_eq!(
+                toml::Value::try_from(&back).unwrap(),
+                toml::Value::try_from(&c).unwrap(),
+                "{what}:\n{text}"
+            );
+            assert_eq!(
+                back.contracts.from_builtin, c.contracts.from_builtin,
+                "{what}"
+            );
+            assert!(
+                back.key_issues().is_empty(),
+                "{what}: {:?}",
+                back.key_issues()
+            );
+            assert!(text.starts_with("# zkminer config"), "{what}:\n{text}");
+            for key in ["[chain]", "rpc_url", "chain_id", "[wallet]", "key_source"] {
+                assert!(text.contains(key), "{what}: no {key}:\n{text}");
+            }
+            // Defaults are not frozen into the file.
+            for default in [
+                "deadline_safety_margin",
+                "electricity_cost_kwh",
+                "token_price_usd",
+            ] {
+                assert!(!text.contains(default), "{what}: {default}:\n{text}");
+            }
+        }
+        let t = testnet(|_| {}).to_template().unwrap();
+        assert!(
+            !t.contains("\n[contracts]") && !t.contains("scan_from_block"),
+            "{t}"
+        );
+        assert!(!t.contains("[prover]"), "{t}");
+        let m = ZkMinerConfig::default().to_template().unwrap();
+        assert!(
+            m.contains("[contracts]") && m.contains("hemi_prove = \"\""),
+            "{m}"
+        );
+        assert!(m.contains("fill in every address"), "{m}");
+    }
+
+    /// `init --force` keeps the tuning of the file it rewrites, not its network: [prover], the
+    /// [chain] tuning keys, the RPC only on the same chain, never [contracts] or [dev]; an old
+    /// release's written default (600 s timeouts) becomes today's.
+    #[test]
+    fn force_carries_the_old_tuning_over() {
+        let mut old = testnet(|c| {
+            c.chain.rpc_url = "https://my-node.example/rpc".into();
+            c.chain.fee_ceiling_gwei = Some(7.0);
+            c.chain.scan_from_block = Some(1);
+            c.prover.max_concurrent_proofs = 2;
+            c.prover.proving_timeout_secs = 600;
+            c.prover.benchmark_timeout_secs = 600;
+            c.prover.risc0_job_po2.insert("gpu-rocm0".into(), 18);
+            c.dev.private_network = true;
+        });
+        old.contracts.from_builtin = false;
+        old.contracts.hemi_prove = "0x0000000000000000000000000000000000000001".into();
+        let mut fresh = testnet(|_| {});
+        let kept = fresh.carry_tuning_from(&old);
+        assert_eq!(fresh.chain.rpc_url, "https://my-node.example/rpc");
+        assert_eq!(fresh.chain.fee_ceiling_gwei, Some(7.0));
+        assert_eq!(fresh.chain.scan_from_block, None);
+        assert_eq!(fresh.prover.max_concurrent_proofs, 2);
+        assert_eq!(fresh.prover.proving_timeout_secs, 3600);
+        assert_eq!(fresh.prover.benchmark_timeout_secs, 1800);
+        assert_eq!(fresh.prover.risc0_job_po2.get("gpu-rocm0"), Some(&18));
+        assert!(!fresh.dev.private_network);
+        assert!(fresh.contracts.from_builtin);
+        for k in [
+            "[chain] rpc_url",
+            "[chain] fee_ceiling_gwei",
+            "[prover] max_concurrent_proofs",
+            "[prover] risc0_job_po2",
+        ] {
+            assert!(kept.contains(&k.to_string()), "{k}: {kept:?}");
+        }
+        assert!(!kept.iter().any(|k| k.contains("timeout")), "{kept:?}");
+        let text = fresh.to_template().unwrap();
+        assert!(text.contains("max_concurrent_proofs = 2"), "{text}");
+        assert!(!text.contains("proving_timeout_secs"), "{text}");
+        // Another chain: its own RPC, the tuning still kept.
+        let mut mainnet = ZkMinerConfig::default();
+        mainnet.carry_tuning_from(&old);
+        assert_eq!(mainnet.chain.rpc_url, "https://rpc.hemi.network");
+        assert_eq!(mainnet.prover.max_concurrent_proofs, 2);
     }
 }
