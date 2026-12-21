@@ -45,7 +45,7 @@
 //!
 //! Every network read is bounded: [`RPC_READ_BUDGET`] for each chain read outside the descriptor
 //! and ELF fetches, `MEASURE_FETCH_BUDGET` for each of those two; the derivation and the execution
-//! by their flags. The README's Simulate section gives the worst case of one request.
+//! by their flags. docs/simulate.md (Bounds) gives the worst case of one request.
 //!
 //! In `--stdin` mode a READY line comes first, once the measure workers run (an SP1 one with its CPU
 //! prover built) and before any request is read:

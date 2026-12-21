@@ -427,7 +427,7 @@ admits an abandoned stack.
    Docker. Suggest: the Metal worker refuses to start (or its warm-up fails) when Groth16 would not
    be Metal (`crates/zkminer-prove-risc0`, not this item's).
 5. `examples/testnet_submitter*.sh` target an abandoned stack and the old descriptor and id. They are
-   marked STALE and not fixed.
+   marked STALE and not fixed (deleted since, with the rest of `examples/`).
 6. The Foundry attestation was not verified (it needs an authenticated `gh attestation verify`). The
    asset's sha256 matches GitHub's published digest.
 7. Handoff section 13 tests 17 and 18 were not scripted end to end, and test 19 (pause drill) needs
