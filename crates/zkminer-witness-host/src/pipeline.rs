@@ -1307,11 +1307,35 @@ pub async fn execute_worker_build_of(
     timeout: Duration,
 ) -> Result<String, String> {
     let build = execute_worker_build_frame(flavour, binary, cgroup_root, timeout).await?;
-    Ok(execute_build_id(
-        flavour,
-        &build.sdk_version,
-        &build.worker_version,
-    ))
+    let id = execute_build_id(flavour, &build.sdk_version, &build.worker_version);
+    check_execute_build_flavour(flavour, &id).map_err(|e| format!("{} {e}", binary.display()))?;
+    Ok(id)
+}
+
+/// Refuses a build id ([`execute_build_id`]) whose SDK is not `flavour`'s executor (the error reads
+/// after the binary's path): both workers
+/// answer the same build handshake, so a binary of the other zkVM would otherwise be taken for
+/// this one, and every job it is handed would be skipped with nothing naming the mix-up.
+pub fn check_execute_build_flavour(flavour: ExecFlavour, id: &str) -> Result<(), String> {
+    let (prefix, worker, key) = match flavour {
+        ExecFlavour::Risc0 => (
+            "risc0/risc0-zkvm ",
+            "the risc0 execute worker",
+            "[witness] execute_binary to zkminer-prove-risc0-cpu",
+        ),
+        ExecFlavour::Sp1 => (
+            "sp1/sp1-sdk ",
+            "the SP1 worker",
+            "[witness] sp1_execute_binary to zkminer-prove-sp1",
+        ),
+    };
+    if id.starts_with(prefix) {
+        Ok(())
+    } else {
+        Err(format!(
+            "is not {worker}: its execute mode names {id} (set {key})"
+        ))
+    }
 }
 
 /// The build handshake of `binary` (an execute worker of `flavour`) on a thread of its own: what
@@ -2292,6 +2316,32 @@ pub async fn simulate_witness_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both execute workers answer the same build handshake: each flavour takes only its own
+    /// worker's build id, so a binary of the other zkVM is refused when serving starts.
+    #[test]
+    fn an_execute_build_of_the_other_zkvm_is_refused() {
+        let risc0 = risc0_build_id("risc0-zkvm 3.0.3", "0.1.0");
+        let sp1 = sp1_build_id("sp1-sdk v6.0.0", "0.1.0");
+        assert_eq!(
+            check_execute_build_flavour(ExecFlavour::Risc0, &risc0),
+            Ok(())
+        );
+        assert_eq!(check_execute_build_flavour(ExecFlavour::Sp1, &sp1), Ok(()));
+        let e = check_execute_build_flavour(
+            ExecFlavour::Risc0,
+            &risc0_build_id("sp1-sdk v6.0.0", "0.1.0"),
+        )
+        .unwrap_err();
+        assert!(e.contains("is not the risc0 execute worker"), "{e}");
+        assert!(e.contains("zkminer-prove-risc0-cpu"), "{e}");
+        let e = check_execute_build_flavour(
+            ExecFlavour::Sp1,
+            &sp1_build_id("risc0-zkvm 3.0.3", "0.1.0"),
+        )
+        .unwrap_err();
+        assert!(e.contains("is not the SP1 worker"), "{e}");
+    }
     use zkminer_chain::auction::risc_zero_groth16_v1_id;
     use zkminer_prover_protocol::WitnessExecutePo2;
 
