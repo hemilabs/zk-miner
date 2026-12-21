@@ -100,8 +100,8 @@ pub(crate) fn stake_guidance(total_staked: u128, floor: u128, stake_fraction: f6
     ];
     let more = for_n(now + 1).saturating_sub(total_staked);
     lines.push(format!(
-        "For {} at once:     `zkminer stake {}`",
-        now + 1,
+        "{:<20}`zkminer stake {}`",
+        format!("For {} at once:", now + 1),
         zkminer_chain::staking::fmt_hemi_ceil(more)
     ));
     lines
@@ -312,6 +312,23 @@ mod tests {
                  staking it leaves the slot unfundable and the warning repeating"
             );
         }
+    }
+
+    /// H21: what `status` prints of a stake, at the 100 HEMI floor and the default half.
+    #[test]
+    fn stake_guidance_names_the_figures_and_the_next_stake() {
+        let floor = 100 * WEI_PER_HEMI;
+        let lines = stake_guidance(250 * WEI_PER_HEMI, floor, 0.5);
+        assert!(
+            lines[0].contains("Jobs at once:       1 at the 100.000 HEMI floor"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("1: 100.000, 2: 400.000, 3: 600.000, 4: 800.000 HEMI"),
+            "{lines:?}"
+        );
+        assert_eq!(lines[2], "For 2 at once:      `zkminer stake 150.00`");
+        assert!(stake_guidance(0, 0, 0.5).is_empty());
     }
 
     /// A whole-HEMI amount must never be mistaken for wei — the 1e18 error that looks like
