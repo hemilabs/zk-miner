@@ -109,6 +109,12 @@ fn a_worker_of_another_protocol_version_declines() {
         "not a decline: {err}"
     );
     assert!(err.contains("Protocol version mismatch"), "{err}");
+    // It names the binary and the usual cause.
+    assert!(
+        err.contains(&mock_worker_path().display().to_string()),
+        "{err}"
+    );
+    assert!(err.contains("provers"), "{err}");
     // This build's version is accepted.
     zkminer_prover::worker::WorkerHandle::spawn("mock", &mock_worker_path(), &mock_env("", ""))
         .expect("a worker of this protocol version");
