@@ -209,13 +209,25 @@ async fn chain_status(config_path: Option<&Path>) -> Result<()> {
         }
     }
 
-    // ETH balance
-    match client.get_eth_balance().await {
+    // ETH balance, and what it has to cover (the miner's claim gate's figure, `gas::claim_need`).
+    let eth = client.get_eth_balance().await;
+    match &eth {
         Ok(balance) => {
-            let eth = format_wei(balance);
+            let eth = format_wei(*balance);
             println!("ETH Balance:    {} ETH", eth);
         }
         Err(e) => println!("ETH Balance:    Error: {}", e),
+    }
+    let need = client.claim_gas_need(0).await;
+    let per_lock =
+        zkminer_chain::gas::reserve_per_lock(client.fulfill_gas_limit, client.fee_ceiling);
+    for line in gas_lines(
+        eth.ok().map(|b| u128::try_from(b).unwrap_or(u128::MAX)),
+        need,
+        per_lock,
+        client.address,
+    ) {
+        println!("{line}");
     }
 
     // HEMI balance
@@ -350,6 +362,33 @@ async fn chain_status(config_path: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+/// `status`'s gas lines: what one claim and its fulfil need at today's fees (`need`) against the
+/// balance (`have`, `None` when unreadable), and what to keep per lock held at once (`per_lock`, at
+/// the fee ceiling the fulfil ladder may climb to).
+fn gas_lines(
+    have: Option<u128>,
+    need: u128,
+    per_lock: u128,
+    address: alloy_primitives::Address,
+) -> Vec<String> {
+    use zkminer_chain::gas::{fmt_eth, fmt_eth_cents_up};
+    let mut lines = vec![format!(
+        "Gas:            one claim and its fulfil need {} at today's fees{}",
+        fmt_eth(need, true),
+        match have {
+            Some(have) if have < need =>
+                format!("; [!] short: the miner claims nothing until {address} has it"),
+            _ => String::new(),
+        }
+    )];
+    lines.push(format!(
+        "                keep ~{} per lock held at once (the fulfil gas limit at the fee \
+         ceiling); with look-ahead (queue_horizon_secs) up to 3 locks per GPU",
+        fmt_eth_cents_up(per_lock)
+    ));
+    lines
+}
+
 fn format_wei(value: alloy_primitives::U256) -> String {
     let divisor = alloy_primitives::U256::from(1_000_000_000_000_000_000u128);
     let whole = value / divisor;
@@ -402,6 +441,33 @@ mod tests {
         );
         let unread = held_locks(&Err("denied".into()), now, Some(false));
         assert!(unread.lines[0].contains("unknown") && !unread.harmful);
+    }
+
+    /// H22: the gas line names the need and, when short, the address to fund; the reserve per held
+    /// lock comes from the shared helper (~0.05 ETH at the 10M default and the 4 gwei ceiling).
+    #[test]
+    fn the_gas_lines_say_what_to_keep() {
+        const GWEI: u128 = 1_000_000_000;
+        let address = alloy_primitives::Address::repeat_byte(0xab);
+        let need = zkminer_chain::gas::claim_need(10_000_000, GWEI / 10, 0);
+        let per_lock = zkminer_chain::gas::reserve_per_lock(10_000_000, 4 * GWEI);
+        let ok = gas_lines(Some(need), need, per_lock, address);
+        assert!(
+            ok[0].contains("0.001030 ETH") && !ok[0].contains("short"),
+            "{ok:?}"
+        );
+        assert!(
+            ok[1].contains("keep ~0.05 ETH per lock held at once"),
+            "{ok:?}"
+        );
+        assert!(ok[1].contains("up to 3 locks per GPU"), "{ok:?}");
+        let short = gas_lines(Some(0), need, per_lock, address);
+        assert!(
+            short[0].contains("[!] short") && short[0].contains(&format!("{address}")),
+            "{short:?}"
+        );
+        // Unreadable: no verdict.
+        assert!(!gas_lines(None, need, per_lock, address)[0].contains("short"));
     }
 
     /// Review 6 D1: the pages section from a fixture `pages.log`, acknowledgement, and the exit

@@ -660,7 +660,7 @@ fn render_wallet_staking(f: &mut Frame, area: Rect, state: &MinerState) {
         Line::from(vec![
             Span::styled("ETH ", theme::dim()),
             Span::styled(
-                format_token_amount(state.eth_balance),
+                format_eth_balance(state.eth_balance),
                 Style::default().fg(theme::text()),
             ),
             Span::styled("     HEMI ", theme::dim()),
@@ -1100,6 +1100,12 @@ pub fn format_token_amount(amount: u128) -> String {
     } else {
         format!("{}.0", whole)
     }
+}
+
+/// The ETH balance as [`format_token_amount`] does, or "—" before it has been read (not "0.0",
+/// which would read as an empty wallet).
+pub fn format_eth_balance(balance: Option<u128>) -> String {
+    balance.map_or_else(|| "—".to_string(), format_token_amount)
 }
 
 /// Format a large number with K/M suffix (e.g. 98432 → "98.4K", 1200000 → "1.20M").

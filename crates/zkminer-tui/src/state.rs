@@ -80,7 +80,8 @@ pub use zkminer_chain::staking::TESTNET_CHAIN_ID;
 pub struct SetupStatus {
     /// Whether all checks have been performed at least once.
     pub checked: bool,
-    /// The wallet has some ETH for gas.
+    /// The wallet's ETH covers one claim and its fulfil at today's fees (the miner's gas need, or
+    /// any ETH before the miner has published one).
     pub has_gas: bool,
     /// The wallet has HEMI tokens (balance > 0).
     pub has_hemi: bool,
@@ -115,7 +116,7 @@ impl SetupStatus {
             return Some("Checking wallet status...".to_string());
         }
         if !self.has_gas {
-            return Some("No ETH for gas fees".to_string());
+            return Some("Not enough ETH for gas fees".to_string());
         }
         if !self.has_hemi {
             return Some("No HEMI tokens".to_string());
@@ -130,20 +131,27 @@ impl SetupStatus {
     pub fn refresh(&mut self, state: &MinerState) {
         self.refresh_from_balances(
             state.eth_balance,
+            state.gas_need,
             state.hemi_balance,
             state.stake_info.as_ref(),
         );
     }
 
     /// Update from individual balance/stake values (avoids borrow issues when
-    /// the caller already holds a mutable reference to MinerState).
+    /// the caller already holds a mutable reference to MinerState). `eth_balance` `None`: not read
+    /// yet, which is not checked (and no gas); `gas_need`, the miner's (`MinerState::gas_need`).
     pub fn refresh_from_balances(
         &mut self,
-        eth_balance: u128,
+        eth_balance: Option<u128>,
+        gas_need: Option<u128>,
         hemi_balance: u128,
         stake_info: Option<&StakeInfo>,
     ) {
-        self.has_gas = eth_balance > 0;
+        let Some(eth_balance) = eth_balance else {
+            self.has_gas = false;
+            return;
+        };
+        self.has_gas = eth_balance >= gas_need.unwrap_or(1).max(1);
         self.has_hemi = hemi_balance > 0;
 
         // A stake can claim from the block after it lands (block.number > depositBlock): the
@@ -598,7 +606,12 @@ pub const RECENT_ROWS: usize = 8;
 pub struct MinerState {
     // Wallet & staking
     pub address: String,
-    pub eth_balance: u128,
+    /// Wei of ETH (gas), once read: `None` until the first balance read, which is not the same as 0
+    /// (the claim gate holds on 0, but not on a balance it has not read yet).
+    pub eth_balance: Option<u128>,
+    /// Wei of ETH the miner's claim gate wants now: one claim and the fulfil of it and of every lock
+    /// held, at today's fees (`zkminer_chain::gas::claim_need`). `None` until it has been worked out.
+    pub gas_need: Option<u128>,
     pub hemi_balance: u128,
     pub stake_info: Option<StakeInfo>,
     pub prover_stats: Option<ProverStatistics>,
@@ -1171,7 +1184,8 @@ impl Default for MinerState {
     fn default() -> Self {
         Self {
             address: String::new(),
-            eth_balance: 0,
+            eth_balance: None,
+            gas_need: None,
             hemi_balance: 0,
             stake_info: None,
             prover_stats: None,

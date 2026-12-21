@@ -51,7 +51,7 @@ fn seed_state(state: &mut zkminer_tui::state::MinerState) {
     state.address = format!("{}", mock_address());
     state.last_refresh = Some(chrono::Utc::now());
     state.block_number = START_BLOCK;
-    state.eth_balance = INITIAL_ETH;
+    state.eth_balance = Some(INITIAL_ETH);
     state.hemi_balance = INITIAL_HEMI.saturating_sub(INITIAL_STAKE);
     state.stake_info = Some(StakeInfo {
         total_staked: INITIAL_STAKE,
@@ -725,7 +725,7 @@ async fn miner_brain(state: SharedState) {
 
             // Credit payout, deduct gas
             s.hemi_balance += net_payout;
-            s.eth_balance = s.eth_balance.saturating_sub(GAS_FEE);
+            s.eth_balance = s.eth_balance.map(|e| e.saturating_sub(GAS_FEE));
 
             // Update prover stats
             if let Some(ref mut stats) = s.prover_stats {

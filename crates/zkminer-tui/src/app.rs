@@ -884,11 +884,16 @@ async fn setup_stake_async(state: SharedState, chain_client: std::sync::Arc<Opti
             if let Some(balance) = new_balance {
                 s.hemi_balance = balance.to::<u128>();
             }
-            let (eth, hemi, stake) = (s.eth_balance, s.hemi_balance, s.stake_info.clone());
+            let (eth, need, hemi, stake) = (
+                s.eth_balance,
+                s.gas_need,
+                s.hemi_balance,
+                s.stake_info.clone(),
+            );
             s.setup_status.pending_action = None;
             s.setup_status.last_error = None;
             s.setup_status
-                .refresh_from_balances(eth, hemi, stake.as_ref());
+                .refresh_from_balances(eth, need, hemi, stake.as_ref());
             s.add_log(
                 LogLevel::Success,
                 format!(

@@ -30,7 +30,10 @@ pub fn render(f: &mut Frame, area: ratatui::layout::Rect, state: &MinerState) {
         Line::from(""),
         Line::from(vec![
             Span::styled("ETH Balance:  ", theme::dim()),
-            Span::styled(format_token_amount(state.eth_balance), theme::positive()),
+            Span::styled(
+                super::dashboard::format_eth_balance(state.eth_balance),
+                theme::positive(),
+            ),
         ]),
         Line::from(vec![
             Span::styled("HEMI Balance: ", theme::dim()),

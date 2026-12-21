@@ -4748,7 +4748,7 @@ pub async fn run(
                     s.block_number = block;
                 }
                 if let Some(eth) = data.eth_balance {
-                    s.eth_balance = eth.to::<u128>();
+                    s.eth_balance = Some(eth.to::<u128>());
                 }
                 if let Some(hemi) = data.hemi_balance {
                     s.hemi_balance = hemi.to::<u128>();
@@ -4808,12 +4808,23 @@ pub async fn run(
         }
         s.stake_target = stake_target(resolved.min(detected_gpus.max(1)));
 
+        // What one claim and its fulfil need for gas at today's fees, for the wizard's gas check
+        // until the brain publishes its own figure (with the locks it holds).
+        if !watch_only() {
+            s.gas_need = Some(client.claim_gas_need(0).await);
+        }
+
         // Initialize setup status for first-run detection
-        let (eth, hemi, stake) = (s.eth_balance, s.hemi_balance, s.stake_info.clone());
+        let (eth, need, hemi, stake) = (
+            s.eth_balance,
+            s.gas_need,
+            s.hemi_balance,
+            s.stake_info.clone(),
+        );
         s.setup_status.is_testnet =
             config.chain.chain_id == zkminer_chain::staking::TESTNET_CHAIN_ID;
         s.setup_status
-            .refresh_from_balances(eth, hemi, stake.as_ref());
+            .refresh_from_balances(eth, need, hemi, stake.as_ref());
 
         // Show setup wizard if not ready (first-run experience). Only when the
         // startup hydration actually SUCCEEDED — otherwise a transient RPC blip in the boot
@@ -5137,7 +5148,7 @@ pub async fn run(
                         s.block_number = block;
                     }
                     if let Some(eth) = data.eth_balance {
-                        s.eth_balance = eth.to::<u128>();
+                        s.eth_balance = Some(eth.to::<u128>());
                     }
                     if let Some(hemi) = data.hemi_balance {
                         s.hemi_balance = hemi.to::<u128>();
@@ -5158,8 +5169,13 @@ pub async fn run(
                         s.prover_stats = Some(stats);
                     }
                     // Refresh setup status (tracks staking maturity countdown, etc.)
-                    let (e, h, st) = (s.eth_balance, s.hemi_balance, s.stake_info.clone());
-                    s.setup_status.refresh_from_balances(e, h, st.as_ref());
+                    let (e, n, h, st) = (
+                        s.eth_balance,
+                        s.gas_need,
+                        s.hemi_balance,
+                        s.stake_info.clone(),
+                    );
+                    s.setup_status.refresh_from_balances(e, n, h, st.as_ref());
                 }
                 Err(e) => {
                     tracing::debug!("state refresh batch failed: {e:#}");
@@ -7312,6 +7328,36 @@ async fn set_cap_limit(state: &SharedState, v: Option<zkminer_tui::state::CapLim
     }
 }
 
+/// The ETH funds gate's verdict on a balance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FundsVerdict {
+    /// Claims may go on.
+    Open,
+    /// A send was refused for insufficient funds a while ago, and the balance covers the need
+    /// again: clear that and go on.
+    Recovered,
+    /// Hold new claims.
+    Short,
+}
+
+/// The gate's verdict for `eth` (wei; `None` until it has been read) against `need` (the claim need
+/// with every held fulfil), with a recent send refused for insufficient funds (`refused`). A balance
+/// not read yet holds nothing (the refresh reads it within seconds, and holding on it would hold
+/// every start), while one read as 0 is short: that key can send nothing. `watch_only` sends
+/// nothing and holds no lock, so the address it watches may hold no ETH at all.
+fn funds_verdict(eth: Option<u128>, need: u128, refused: bool, watch_only: bool) -> FundsVerdict {
+    if watch_only {
+        return FundsVerdict::Open;
+    }
+    let covers = eth.is_some_and(|e| e >= need);
+    match (refused, eth) {
+        (true, _) if covers => FundsVerdict::Recovered,
+        (true, _) => FundsVerdict::Short,
+        (false, Some(_)) if !covers => FundsVerdict::Short,
+        _ => FundsVerdict::Open,
+    }
+}
+
 /// The stake this rig's GPU slots (`slots`: the jobs it takes at once, at most one per GPU) need for
 /// each to hold a job at once, at the deployment's floor, under both collateral caps
 /// (`collateral::stake_for_slots_under`): what the setup wizard offers to stake. `None` until the
@@ -8568,6 +8614,8 @@ async fn miner_brain(
     let mut pause_seen: Option<(std::time::Instant, bool)> = None;
     // When the ETH funds gate last re-quoted fees for itself.
     let mut last_fee_quote: Option<std::time::Instant> = None;
+    // When the funds gate last paged that the locks held cannot all get their fulfils sent.
+    let mut last_funds_page: Option<std::time::Instant> = None;
     // Whether the clock-skew claim gate is closed (to log its opening and closing once), and when it
     // last re-read a header to confirm a large skew.
     let mut clock_skew_held = false;
@@ -9827,54 +9875,91 @@ async fn miner_brain(
         // covers `gas limit x maxFee` — about 33x the claim's. Without this a draining key keeps
         // claiming and proving jobs whose fulfils the node refuses, and each one ends in a release
         // penalty. Hold new claims while the balance cannot fund every held lock's fulfil plus this
-        // claim, or while a recent send was refused for insufficient funds.
+        // claim (`gas::claim_need`, the figure doctor and status show), or while a recent send was
+        // refused for insufficient funds. `in_flight` counts every lock this miner holds (recovered
+        // ones, and proved ones waiting for their fulfil) and claims on their way.
         {
+            // `None`: not read yet, which holds nothing (a balance read as 0 does).
             let eth = state.read().await.eth_balance;
+            let held = in_flight.len();
             let need_at = |max_fee: u128| {
-                let max_fee = max_fee.max(zkminer_chain::client::MIN_PRIORITY_FEE_WEI);
-                (client.fulfill_gas_limit as u128)
-                    .saturating_mul(max_fee)
-                    .saturating_mul(in_flight.len() as u128 + 1)
-                    .saturating_add(300_000u128.saturating_mul(max_fee))
+                zkminer_chain::gas::claim_need(client.fulfill_gas_limit, max_fee, held)
             };
             let mut need = need_at(client.last_max_fee());
             // About to close on a quote from the last SEND, which nothing refreshes while the gate is
             // shut: re-quote first (rate-limited), or one stale fee could lock an idle miner out.
-            if eth < need && last_fee_quote.is_none_or(|t| t.elapsed() >= PAUSE_POLL_EVERY) {
+            if eth.is_some_and(|e| e < need)
+                && last_fee_quote.is_none_or(|t| t.elapsed() >= PAUSE_POLL_EVERY)
+            {
                 last_fee_quote = Some(std::time::Instant::now());
                 client.base_fees().await;
                 need = need_at(client.last_max_fee());
             }
-            let short = if client.funds_short() {
-                if eth >= need {
+            // The wizard's gas check and `status` read the same figure.
+            if state.read().await.gas_need != Some(need) {
+                state.write().await.gas_need = Some(need);
+            }
+            let short = match funds_verdict(eth, need, client.funds_short(), watch_only()) {
+                FundsVerdict::Open => false,
+                FundsVerdict::Recovered => {
                     client.clear_funds_short();
                     tracing::info!(
-                        "FUNDS: balance {} wei covers a fulfil again — claiming resumes",
-                        eth
+                        "FUNDS: balance {} covers a fulfil again — claiming resumes",
+                        fmt_eth(eth.unwrap_or(0), false)
                     );
                     false
-                } else {
-                    true
                 }
-            } else {
-                eth > 0 && eth < need
+                FundsVerdict::Short => true,
             };
             if short {
-                if tick_count.is_multiple_of(WEDGE_CHECK_TICKS) {
+                let have = eth.unwrap_or(0);
+                let address = client.address;
+                // The locks already held: their fulfils alone outrun the balance, so one of them may
+                // not get its fulfil sent (a release at the penalty, or a slash). Paged, throttled.
+                let held_need = zkminer_chain::gas::held_need(
+                    client.fulfill_gas_limit,
+                    client.last_max_fee(),
+                    held,
+                );
+                if held > 0
+                    && have < held_need
+                    && last_funds_page.is_none_or(|t| {
+                        t.elapsed()
+                            >= Duration::from_secs(zkminer_chain::client::FUNDS_SHORT_HOLD_SECS)
+                    })
+                {
+                    last_funds_page = Some(std::time::Instant::now());
+                    let msg = format!(
+                        "PAGE: FUNDS-SHORT — {address} holds {}, under the {} the fulfils of the {held} \
+                         lock(s) it holds need at today's fees: a fulfil the node refuses for gas ends \
+                         in a release (penalty) or a slash. Send at least {} to {address} now.",
+                        fmt_eth(have, false),
+                        fmt_eth(held_need, true),
+                        fmt_eth(need.saturating_sub(have), true),
+                    );
+                    tracing::error!("{msg}");
+                    state.write().await.add_log(LogLevel::Error, msg);
+                } else if tick_count.is_multiple_of(WEDGE_CHECK_TICKS) {
                     tracing::warn!(
-                        "FUNDS-SHORT: ETH balance {eth} wei < {need} wei needed to fund {} held \
-                         fulfil(s) plus one claim — not claiming new work; held jobs continue",
-                        in_flight.len()
+                        "FUNDS-SHORT: {address} holds {}, under the {} that {held} held fulfil(s) \
+                         plus one claim need at today's fees — not claiming new work; held jobs \
+                         continue. Send at least {} to {address} (keep about {} per job held at once).",
+                        fmt_eth(have, false),
+                        fmt_eth(need, true),
+                        fmt_eth(need.saturating_sub(have), true),
+                        zkminer_chain::gas::fmt_eth_cents_up(zkminer_chain::gas::reserve_per_lock(
+                            client.fulfill_gas_limit,
+                            client.fee_ceiling
+                        )),
                     );
                 }
                 publish_claim_hold(
                     &state,
                     format!(
-                        "not enough ETH for gas: have {}, need {} for {} held fulfil(s) plus one \
-                         claim",
-                        fmt_eth(eth, false),
+                        "not enough ETH for gas: have {}, need {} for {held} held fulfil(s) plus one \
+                         claim; send ETH to {address}",
+                        fmt_eth(have, false),
                         fmt_eth(need, true),
-                        in_flight.len()
                     ),
                     &mut last_claim_summary,
                 )
@@ -21862,6 +21947,25 @@ async fn release_and_clean_with_nonce(",
         // A lock_deadline of 0 means we don't know the deadline yet; never block.
         assert!(ensure_deadline_room(0, 60).is_ok());
         assert!(ensure_deadline_room(0, 10_000).is_ok());
+    }
+
+    /// H22: a balance not read yet holds nothing, a balance read as 0 holds claims (it used to
+    /// pass as "not read"), a refused send holds until the balance covers the need, and watch-only is
+    /// never held.
+    #[test]
+    fn the_funds_gate_tells_an_unread_balance_from_zero() {
+        use FundsVerdict::*;
+        assert_eq!(funds_verdict(None, 100, false, false), Open);
+        assert_eq!(funds_verdict(Some(0), 100, false, false), Short);
+        assert_eq!(funds_verdict(Some(99), 100, false, false), Short);
+        assert_eq!(funds_verdict(Some(100), 100, false, false), Open);
+        // A send refused for funds: held until the balance is read and covers it.
+        assert_eq!(funds_verdict(None, 100, true, false), Short);
+        assert_eq!(funds_verdict(Some(99), 100, true, false), Short);
+        assert_eq!(funds_verdict(Some(100), 100, true, false), Recovered);
+        // Watch-only: never.
+        assert_eq!(funds_verdict(Some(0), 100, false, true), Open);
+        assert_eq!(funds_verdict(Some(0), 100, true, true), Open);
     }
 
     #[test]

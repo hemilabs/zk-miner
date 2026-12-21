@@ -199,16 +199,20 @@ fn wallet_description(state: &MinerState) -> Vec<Line<'static>> {
         state.address.clone()
     };
 
-    let eth_str = format_token_amount(state.eth_balance);
+    let eth_str = super::dashboard::format_eth_balance(state.eth_balance);
     let eth_style = if setup.has_gas {
         theme::positive()
     } else {
         theme::error()
     };
-    let gas_note = if setup.has_gas {
-        String::new()
-    } else {
-        " (need ETH for gas fees)".to_string()
+    // What the miner's claim gate wants (one claim and its fulfil at today's fees), once known.
+    let gas_note = match (setup.has_gas, state.gas_need) {
+        (true, _) => String::new(),
+        (false, Some(need)) => format!(
+            " (need {} for gas: one claim and its fulfil)",
+            zkminer_chain::gas::fmt_eth(need, true)
+        ),
+        (false, None) => " (need ETH for gas fees)".to_string(),
     };
 
     vec![Line::from(vec![
@@ -543,9 +547,36 @@ mod tests {
             deposit_block: 1,
             read_block: None,
         };
-        setup.refresh_from_balances(1, 1, Some(&stake));
+        setup.refresh_from_balances(Some(1), None, 1, Some(&stake));
         assert!(setup.is_ready());
-        setup.refresh_from_balances(1, 1, None);
+        setup.refresh_from_balances(Some(1), None, 1, None);
         assert!(!setup.is_ready());
+    }
+
+    /// H22: the wizard's gas check is the miner's gas need, not "any ETH"; a balance not read yet is
+    /// not a check (and not an empty wallet either).
+    #[test]
+    fn has_gas_means_enough_for_one_claim_and_its_fulfil() {
+        let mut setup = SetupStatus::default();
+        setup.refresh_from_balances(None, Some(10), 1, None);
+        assert!(!setup.checked && !setup.has_gas, "not read yet");
+        setup.refresh_from_balances(Some(9), Some(10), 1, None);
+        assert!(setup.checked && !setup.has_gas, "under the need");
+        setup.refresh_from_balances(Some(10), Some(10), 1, None);
+        assert!(setup.has_gas);
+        // Before the miner has published a need: any ETH, as before.
+        setup.refresh_from_balances(Some(1), None, 1, None);
+        assert!(setup.has_gas);
+        setup.refresh_from_balances(Some(0), None, 1, None);
+        assert!(!setup.has_gas);
+        let state = MinerState {
+            eth_balance: Some(9),
+            gas_need: Some(41_200_000_000_000_000),
+            setup_status: setup,
+            ..MinerState::default()
+        };
+        let shown = text(&wallet_description(&state));
+        assert!(shown.contains("need 0.0412 ETH for gas"), "{shown}");
+        assert_eq!(super::super::dashboard::format_eth_balance(None), "—");
     }
 }

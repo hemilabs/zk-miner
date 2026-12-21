@@ -835,6 +835,22 @@ Dearer jobs lock more: at a 150 HEMI lock, one job needs 300 HEMI and two need 6
 for the GPUs it found; and when the stake-wide cap holds claims back, the dashboard names the
 `zkminer stake` that lifts it.
 
+### ETH for gas
+
+The node admits a transaction only while the balance covers its gas limit at its fee cap, and a
+fulfil is sent with a 10M gas limit (`[chain] fulfill_gas_limit`). So the miner claims only while
+the key's ETH covers the fulfil of every lock it holds plus one more claim (300k gas) and its fulfil,
+at today's fee; below that it holds new claims and logs `FUNDS-SHORT` in ETH, with the address and
+what to send (a `PAGE: FUNDS-SHORT` when even the locks already held are short of their fulfils).
+Keep about **0.05 ETH per lock held at once**: 10.3M gas at the 4 gwei fee ceiling the fulfil ladder
+may climb to (`[chain] fee_ceiling_gwei`) is 0.041 ETH. Without look-ahead the miner holds one lock
+per GPU; with `queue_horizon_secs` it may hold up to 3 x `max_concurrent_proofs`, so up to about
+0.15 ETH per GPU. What a job really spends is much less: its claim and fulfil use about 1M gas,
+about 0.00024 ETH at the fees `hemiprove-abi/INTERACTION_GUIDE.md` works with. `zkminer status`
+and `zkminer doctor` print the need at today's fees; `zkminer stake` refuses before sending anything
+when the ETH cannot pay the approve and the stake, and warns after a stake when the balance is below
+one claim's need.
+
 `run --watch-only` runs every check up to the claim against the live market and logs each
 job's verdict instead of claiming it: `WATCH <job>: WOULD CLAIM at …` for a job this miner
 would take, and for every open job, what its descriptor, measurement, journal binding and
