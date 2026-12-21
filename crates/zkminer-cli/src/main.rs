@@ -660,8 +660,8 @@ enum BindingCommand {
         /// sha256(W)).
         #[arg(long)]
         witness: Option<std::path::PathBuf>,
-        /// The job (default: the descriptor's, as `zkminer simulate` names it), for the prefix and the
-        /// proof nonce.
+        /// The job id the router assigned at submit (default: the `jobId` the descriptor file names),
+        /// for the prefix and the proof nonce.
         #[arg(long)]
         job_id: Option<alloy::primitives::B256>,
         /// The prover that locks the job, for the prefix and the proof nonce.

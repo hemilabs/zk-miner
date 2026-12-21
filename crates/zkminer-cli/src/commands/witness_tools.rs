@@ -732,7 +732,7 @@ pub fn guest_input_sha256(
     let prefix = if marker(journal_fields) == Some(JOURNAL_PREFIX_MARKER) {
         let (Some(job), Some(prover)) = (job_id, prover) else {
             bail!(
-                "a journal-prefix job's input is abi.encode(jobId, prover) ‖ W: give --job-id (or a descriptor) and --prover"
+                "a journal-prefix job's input is abi.encode(jobId, prover) ‖ W: give --job-id (the id the router assigned at submit, or a descriptor file that names its jobId) and --prover"
             );
         };
         Some(zkminer_witness::binding::journal_prefix(job, prover))
@@ -994,8 +994,8 @@ pub struct CheckArgs {
     pub assigned: Option<Address>,
     /// `W`: the file's raw bytes (never decoded as hex), for the guest input's hash.
     pub witness: Option<PathBuf>,
-    /// The job (default: the descriptor's, as `zkminer simulate` names it) and the prover, for the
-    /// prefix and the proof nonce.
+    /// The job (default: the `jobId` the descriptor file names; never the id `zkminer simulate`
+    /// makes up for a file without one) and the prover, for the prefix and the proof nonce.
     pub job_id: Option<B256>,
     pub prover: Option<Address>,
     /// The HemiProve chain and router proxy, for the proof nonce.
@@ -1064,7 +1064,11 @@ pub fn binding_check(a: CheckArgs) -> Result<()> {
         words: &a.words,
         assigned_prover: assigned,
     });
-    let job_id = a.job_id.or(d.as_ref().map(|d| d.job_id_or_default()));
+    // Only a real job id: `--job-id`, or a `jobId` the descriptor file names. The id `zkminer
+    // simulate` makes up for a file without one ([`DescriptorFile::job_id_or_default`]) is never a
+    // real job's, and a prefix or a proof nonce derived from it would match no job on chain (a seal
+    // built with its nonce reverts after the fulfil's gas is spent).
+    let job_id = a.job_id.or(d.as_ref().and_then(|d| d.job_id));
     if let Some(p) = &a.witness {
         let w = read_witness_file(p)?;
         report.input_sha256 = Some(guest_input_sha256(journal_fields, job_id, a.prover, &w)?);
@@ -1077,7 +1081,7 @@ pub fn binding_check(a: CheckArgs) -> Result<()> {
                 report.proof_nonce_limbs = Some(limbs);
             }
             _ if a.chain_id.is_some() || a.router.is_some() || a.prover.is_some() => bail!(
-                "the proof nonce needs --chain-id, --router, --prover and the job (--job-id or a descriptor)"
+                "the proof nonce needs --chain-id, --router, --prover and the real job id (--job-id, the id the router assigned at submit, or a descriptor file that names its jobId)"
             ),
             _ => {}
         }
@@ -1627,6 +1631,98 @@ mod tests {
         };
         std::fs::write(&path, serde_json::to_string(&assigned).unwrap()).unwrap();
         assert!(DescriptorFile::load(&path).is_ok());
+    }
+
+    #[test]
+    fn binding_check_takes_only_a_real_job_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = dir.path().join("w.bin");
+        std::fs::write(&w, b"witness").unwrap();
+        let marker_only = |m: u32| {
+            let mut f = [0u8; 32];
+            f[..4].copy_from_slice(&m.to_be_bytes());
+            B256::from(f)
+        };
+        let file = |name: &str, psid: B256, m: u32, job_id: Option<B256>| {
+            let d = DescriptorFile {
+                schema: DESCRIPTOR_FILE_SCHEMA,
+                job_id,
+                caller: None,
+                program_id: B256::repeat_byte(3),
+                proof_system_id: psid,
+                callback_contract: Address::ZERO,
+                assigned_prover: Address::ZERO,
+                tag: B256::ZERO,
+                input_data: Bytes::new(),
+                callback_extra_data: Bytes::new(),
+                extra_verifier_data: Bytes::new(),
+                expected_journal_hash: B256::repeat_byte(1),
+                journal_fields: marker_only(m),
+            };
+            let path = dir.path().join(name);
+            std::fs::write(&path, serde_json::to_string(&d).unwrap()).unwrap();
+            path
+        };
+        let args = |descriptor: PathBuf, proof_system: &str| CheckArgs {
+            descriptor: Some(descriptor),
+            journal_fields: None,
+            expected_journal_hash: None,
+            program_id: None,
+            proof_system: proof_system.to_string(),
+            words: Vec::new(),
+            journal: None,
+            statement: Some("0x01".to_string()),
+            header_bytes: None,
+            assigned: None,
+            witness: None,
+            job_id: None,
+            prover: Some(Address::repeat_byte(0xb0)),
+            chain_id: None,
+            router: None,
+            json: true,
+        };
+        let risc0 = parse_proof_system("risc0").unwrap();
+        let sp1 = parse_proof_system("sp1").unwrap();
+        // The journal-prefix input hash: a file without a jobId is refused (the id `zkminer
+        // simulate` makes up is no job's); one that names it, or --job-id, is used.
+        let unnamed = file("prefix.json", risc0, JOURNAL_PREFIX_MARKER, None);
+        let e = binding_check(CheckArgs {
+            witness: Some(w.clone()),
+            ..args(unnamed.clone(), "risc0")
+        })
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("--job-id"), "{e:#}");
+        binding_check(CheckArgs {
+            witness: Some(w.clone()),
+            job_id: Some(B256::repeat_byte(9)),
+            ..args(unnamed, "risc0")
+        })
+        .unwrap();
+        let named = file(
+            "prefix-named.json",
+            risc0,
+            JOURNAL_PREFIX_MARKER,
+            Some(B256::repeat_byte(9)),
+        );
+        binding_check(CheckArgs {
+            witness: Some(w.clone()),
+            ..args(named, "risc0")
+        })
+        .unwrap();
+        // The proof nonce: the same rule.
+        let unnamed = file("nonce.json", sp1, PROOF_NONCE_MARKER, None);
+        let nonce_args = |d: PathBuf| CheckArgs {
+            chain_id: Some(743111),
+            router: Some(Address::repeat_byte(0x44)),
+            ..args(d, "sp1")
+        };
+        let e = binding_check(nonce_args(unnamed.clone())).unwrap_err();
+        assert!(format!("{e:#}").contains("real job id"), "{e:#}");
+        binding_check(CheckArgs {
+            job_id: Some(B256::repeat_byte(9)),
+            ..nonce_args(unnamed)
+        })
+        .unwrap();
     }
 
     #[test]
