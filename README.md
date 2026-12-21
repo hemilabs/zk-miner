@@ -84,7 +84,7 @@ v3.2.0 verifier and the two `.r2` Keccak STARK ids to the risc0 3.2 Keccak STARK
 deployed on 2026-12-16 and switched in on 2026-12-17; `crates/zkminer-chain/src/deployment.rs` pins
 them. A zkminer older than risc0 3.2 proves receipts those verifiers reject, so it cannot fulfil
 RISC Zero jobs there. A risc0-zkvm 3.1 or 3.0 worker is refused at the
-handshake (protocol 21), and a guest built with risc0-zkvm older than 3.2 that needs two or more
+handshake (protocol 21 and later; this build's is 22), and a guest built with risc0-zkvm older than 3.2 that needs two or more
 keccak batches cannot be proven (its requester rebuilds it with 3.2.0).
 
 On macOS the Groth16 wrap runs natively on the Metal GPU (no Docker, no x86 host). risc0 falls back

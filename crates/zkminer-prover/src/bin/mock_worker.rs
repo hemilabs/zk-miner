@@ -54,6 +54,9 @@
 //!   a worker with) is set to at most this: a program, or a card, that fits only at the smaller size.
 //! - `MOCK_RECORD_TO`: a file each Benchmark and Prove appends a line to, saying what it was sent
 //!   (`benchmark po2=<po2>`) or what it ran with (`prove cap=<ZKMINER_SP1_ELEMENT_THRESHOLD_CAP>`).
+//! - A witness Prove with a proof nonce (an SP1 job's, protocol 22) returns `MOCK_SEAL_HEX` with
+//!   the nonce's word at `seal[68..100]`, where an SP1 Groth16 seal carries it (a seal shorter than
+//!   that is returned as it is).
 //! - `MOCK_WITNESS_DIVERGE`: set to anything to answer a witness Prove with `JournalDiverged`: the
 //!   journal is the bundle's `input_path`, the hash the complement of the expected one, and the cycles
 //!   its `w_len`. Unset = a witness Prove is answered as an inline one.
@@ -365,14 +368,27 @@ fn main() {
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| b"mock succinct".to_vec())
                 });
+                let mut seal = if output.wants_groth16() {
+                    seal.clone()
+                } else {
+                    Vec::new()
+                };
+                // As an SP1 worker proves a nonce-marker job: its seal carries the nonce word.
+                if let (Some(limbs), Some(word)) = (
+                    witness.as_ref().and_then(|w| w.proof_nonce),
+                    seal.get_mut(68..100),
+                ) {
+                    let n = limbs
+                        .iter()
+                        .enumerate()
+                        .fold(0u128, |n, (i, l)| n | (u128::from(*l) << (31 * (3 - i))));
+                    word.fill(0);
+                    word[16..].copy_from_slice(&n.to_be_bytes());
+                }
                 let resp = WorkerResponse::ProofResult {
                     request_id,
                     journal: journal.clone(),
-                    seal: if output.wants_groth16() {
-                        seal.clone()
-                    } else {
-                        Vec::new()
-                    },
+                    seal,
                     duration_secs: 0.01,
                     cycles: 1000 + u64::from(po2.unwrap_or(0)),
                     succinct,

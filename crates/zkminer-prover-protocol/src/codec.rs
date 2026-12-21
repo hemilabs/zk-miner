@@ -335,8 +335,8 @@ mod tests {
     /// max/usability's 17 (`Benchmark.po2`, `ProveStage`) are two different wires from 18.
     #[test]
     fn a_worker_of_either_v13_is_refused() {
-        assert_eq!(PROTOCOL_VERSION, 21);
-        for version in [13, 14, 15, 16, 17, 18, 19, 20] {
+        assert_eq!(PROTOCOL_VERSION, 22);
+        for version in [13, 14, 15, 16, 17, 18, 19, 20, 21] {
             let hello = bincode::serialize(&WorkerResponse::HelloAck {
                 protocol_version: version,
                 backend: "risc0".to_string(),
@@ -622,7 +622,61 @@ mod tests {
             w_len: 1 << 20,
             expect_journal_sha256: [0x22; 32],
             segment_dir: "/segments/risc0-cuda-0".to_string(),
+            proof_nonce: None,
         }
+    }
+
+    /// v22 appended `proof_nonce` to `WitnessProve`: it round-trips, and a v21 `WitnessProve` (one
+    /// field short) no longer decodes as the last field of a `Prove`, which is why the version moved.
+    #[test]
+    fn a_witness_proof_nonce_round_trips_and_appends_last() {
+        const _: () = assert!(PROTOCOL_VERSION >= 22);
+        let with_nonce = crate::types::WitnessProve {
+            prefix: Vec::new(),
+            proof_nonce: Some([1, 2, 3, 0x3fff_ffff]),
+            ..witness()
+        };
+        let prove = |w: crate::types::WitnessProve| WorkerCommand::Prove {
+            request_id: 9,
+            elf: vec![1],
+            input_data: vec![],
+            po2: None,
+            program_id: None,
+            witness: Some(w),
+            measured: None,
+            output: Default::default(),
+        };
+        for w in [witness(), with_nonce.clone()] {
+            let mut buf = Vec::new();
+            write_message(&mut buf, &prove(w.clone())).unwrap();
+            match read_message::<_, WorkerCommand>(&mut Cursor::new(buf)).unwrap() {
+                WorkerCommand::Prove { witness, .. } => assert_eq!(witness, Some(w)),
+                other => panic!("wrong variant: {other:?}"),
+            }
+        }
+        // The v22 frame is the v21 one with the nonce after `segment_dir`.
+        let v22 = bincode::serialize(&with_nonce).unwrap();
+        #[derive(serde::Serialize)]
+        struct V21WitnessProve {
+            input_path: String,
+            prefix: Vec<u8>,
+            input_sha256: [u8; 32],
+            w_len: u64,
+            expect_journal_sha256: [u8; 32],
+            segment_dir: String,
+        }
+        let w = witness();
+        let v21 = bincode::serialize(&V21WitnessProve {
+            input_path: w.input_path,
+            prefix: Vec::new(),
+            input_sha256: w.input_sha256,
+            w_len: w.w_len,
+            expect_journal_sha256: w.expect_journal_sha256,
+            segment_dir: w.segment_dir,
+        })
+        .unwrap();
+        assert_eq!(&v22[..v21.len()], &v21[..]);
+        assert!(bincode::deserialize::<crate::types::WitnessProve>(&v21).is_err());
     }
 
     /// v14 appended `witness` to `Prove`: it round-trips both ways, the fields before it keep their

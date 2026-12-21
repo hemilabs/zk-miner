@@ -36,6 +36,7 @@ fn witness() -> WitnessProve {
         w_len: 4096,
         expect_journal_sha256: [3; 32],
         segment_dir: "/segments/mock-0".to_string(),
+        proof_nonce: None,
     }
 }
 
@@ -196,4 +197,68 @@ fn a_busy_slot_still_names_its_build() {
     assert_eq!(pool.worker_builds("mock"), named, "the build does not");
     busy.join().unwrap().expect("the proof");
     assert!(pool.worker_builds("other").is_empty());
+}
+
+/// An SP1 witness proof (protocol 22) is dispatched to an SP1 slot like an inline SP1 job (no segment
+/// size, its measured execute peak charged): its proof nonce reaches the worker in the frame, and
+/// the seal comes back with the nonce's word where an SP1 seal carries it (the mock writes it there,
+/// as the SP1 worker's `with_proof_nonce` proof does). A job without the nonce marker sends none.
+#[test]
+fn an_sp1_witness_proof_carries_its_nonce_to_the_worker() {
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    let env: HashMap<String, String> = [
+        ("MOCK_BACKEND".to_string(), "sp1".to_string()),
+        ("MOCK_SEAL_HEX".to_string(), "11".repeat(356)),
+        ("MOCK_JOURNAL_HEX".to_string(), "0102".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    pool.insert_test_worker("sp1:generic", "sp1", mock_worker_path(), env)
+        .expect("spawn the mock worker");
+    pool.test_set_expected_host_peak("sp1", 64 << 20);
+    // Handoff §8's vector: these limbs stand for 0x31a212f6a33a73d8f21a9d5966b4653.
+    let limbs = [0x18d1097b, 0x28ce9cf6, 0x1e4353ab, 0x166b4653];
+    let prove = |w: &WitnessProve| {
+        let mut used = None;
+        let out = pool.prove_witness_min_vram(
+            zkminer_prover_protocol::BACKEND_SP1,
+            b"elf",
+            w,
+            None,
+            Some(Duration::from_secs(10)),
+            None,
+            None,
+            &[],
+            &[],
+            &mut used,
+            None,
+            None,
+            Some([4; 32]),
+            zkminer_prover::dispatcher::JobCards::default(),
+            1 << 20,
+        );
+        assert_eq!(used.as_deref(), Some("sp1:generic"));
+        match out.unwrap() {
+            WitnessProveOutcome::Proved(p) => p,
+            other => panic!("{other:?}"),
+        }
+    };
+    let nonce_job = WitnessProve {
+        prefix: Vec::new(),
+        proof_nonce: Some(limbs),
+        ..witness()
+    };
+    let p = prove(&nonce_job);
+    assert_eq!(p.journal, [1, 2]);
+    assert_eq!(p.seal.len(), 356);
+    let mut word = [0u8; 32];
+    word[16..].copy_from_slice(&0x31a212f6a33a73d8f21a9d5966b4653u128.to_be_bytes());
+    assert_eq!(&p.seal[68..100], &word);
+    assert!(p.seal[..68]
+        .iter()
+        .chain(&p.seal[100..])
+        .all(|b| *b == 0x11));
+    // Without the nonce marker: the seal as the worker made it.
+    let p = prove(&witness());
+    assert!(p.seal.iter().all(|b| *b == 0x11));
 }

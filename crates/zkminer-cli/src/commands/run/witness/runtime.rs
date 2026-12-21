@@ -4173,6 +4173,7 @@ impl WitnessRuntime {
                 w_len: l.record.w_len,
                 expect_journal_sha256: first.journal_sha256.0,
                 segment_dir: segment_dir.to_string_lossy().into_owned(),
+                proof_nonce: None,
             };
             run::segment_disk::reserve(
                 jid,

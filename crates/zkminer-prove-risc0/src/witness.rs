@@ -312,6 +312,13 @@ pub(crate) fn run_witness_proof(
         ))
         .into());
     }
+    // An SP1 job's: no risc0 proof carries a nonce.
+    if witness.proof_nonce.is_some() {
+        return Err(WitnessRefusal::Protocol(
+            "a proof nonce, which only an SP1 job's witness proof carries".to_string(),
+        )
+        .into());
+    }
     // As an inline job: bound to its programId, at a job size.
     let image_id = verify_program_id(elf, program_id)?;
     let po2 = job_segment_po2(po2)?;
@@ -1231,6 +1238,7 @@ mod tests {
             w_len: w.len() as u64,
             expect_journal_sha256: sha256(expect_journal),
             segment_dir: dir.join("segments").to_str().unwrap().to_string(),
+            proof_nonce: None,
         }
     }
 
@@ -1554,6 +1562,25 @@ mod tests {
             Some(20),
             Some(image),
             &witness,
+            OutputKind::Groth16,
+        )
+        .err()
+        .expect("refused");
+        assert!(matches!(
+            err.downcast_ref::<WitnessRefusal>().unwrap().kind(),
+            ErrorKind::ProtocolError
+        ));
+        // So is an SP1 job's proof nonce: no risc0 proof carries one.
+        let with_nonce = WitnessProve {
+            proof_nonce: Some([1, 2, 3, 4]),
+            ..witness.clone()
+        };
+        let err = run_witness_proof(
+            FIBONACCI_ELF,
+            &[],
+            Some(20),
+            Some(image),
+            &with_nonce,
             OutputKind::Groth16,
         )
         .err()

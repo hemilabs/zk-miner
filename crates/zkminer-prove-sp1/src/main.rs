@@ -440,6 +440,7 @@ mod windows_job;
 #[cfg(windows)]
 mod windows_tuning;
 mod witness_execute;
+mod witness_prove;
 
 const WORKER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -3877,20 +3878,28 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 program_id,
                 witness,
                 measured,
-                output: _, // risc0's alone
+                output,
             } => {
                 tracing::info!("Proving request {request_id} ({} bytes ELF)", elf.len());
-                // Witness-construction jobs are risc0-only (plan §5.3): proving the empty inline
-                // input of one would prove the wrong statement.
-                if witness.is_some() {
-                    let resp = WorkerResponse::Error {
-                        request_id,
-                        kind: ErrorKind::ProtocolError,
-                        message: "the SP1 worker does not prove witness jobs".to_string(),
-                    };
-                    write_message(&mut stdout, &resp)?;
-                    continue;
-                }
+                // A witness-construction job (protocol 22): its input is read from its bundle and
+                // checked before anything else is paid for; a command that breaks the witness
+                // contract, or an input that is not the bundle's, is refused here (typed).
+                let witness_input = match witness
+                    .as_ref()
+                    .map(|w| witness_prove::read_input(w, &input_data, output))
+                {
+                    None => None,
+                    Some(Ok(input)) => Some(input),
+                    Some(Err(refusal)) => {
+                        let resp = WorkerResponse::Error {
+                            request_id,
+                            kind: refusal.kind(),
+                            message: refusal.to_string(),
+                        };
+                        write_message(&mut stdout, &resp)?;
+                        continue;
+                    }
+                };
                 if sp1_measure_only() {
                     // Proving builds the CudaProver (forks sp1-gpu-server) — exactly what a
                     // measure-only worker must never do. Refuse on the protocol; the dispatcher never
@@ -3974,19 +3983,35 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 // Reports the server's task counts while the proof runs; stopped (and joined) before
                 // the answer is written.
                 let poller = ProgressPoller::start(request_id);
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_proof(
-                        prover_for_proof,
-                        &mut held.pk_cache,
-                        &elf,
-                        &input_data,
-                        program_id,
-                        measured,
-                    )
-                }));
+                let outcome =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        || match &witness_input {
+                            None => run_proof(
+                                prover_for_proof,
+                                &mut held.pk_cache,
+                                &elf,
+                                &input_data,
+                                program_id,
+                                measured,
+                            )
+                            .map(witness_prove::WitnessOutcome::Proved),
+                            Some(input) => run_witness_proof(
+                                prover_for_proof,
+                                &mut held.pk_cache,
+                                &elf,
+                                input,
+                                program_id,
+                            ),
+                        },
+                    ));
                 drop(poller);
                 match outcome {
-                    Ok(Ok((journal, seal, duration_secs, cycles))) => {
+                    Ok(Ok(witness_prove::WitnessOutcome::Proved((
+                        journal,
+                        seal,
+                        duration_secs,
+                        cycles,
+                    )))) => {
                         let resp = WorkerResponse::ProofResult {
                             request_id,
                             journal,
@@ -3994,6 +4019,24 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                             duration_secs,
                             cycles,
                             succinct: None,
+                        };
+                        write_message(&mut stdout, &resp)?;
+                    }
+                    Ok(Ok(witness_prove::WitnessOutcome::Diverged(d))) => {
+                        tracing::warn!(
+                            "witness proof {request_id}: the execution did not reproduce its bundle \
+                             (a {}-byte journal, exit code {}); nothing was proven",
+                            d.journal_len,
+                            d.exit_code
+                        );
+                        let resp = WorkerResponse::JournalDiverged {
+                            request_id,
+                            journal: d.journal,
+                            journal_len: d.journal_len,
+                            journal_sha256: d.journal_sha256,
+                            exit_kind: d.exit_kind,
+                            exit_code: d.exit_code,
+                            cycles: d.cycles,
                         };
                         write_message(&mut stdout, &resp)?;
                     }
@@ -5030,47 +5073,17 @@ fn execute_before_proof<P: sp1_sdk::blocking::Prover>(
     Ok((public_values, report))
 }
 
-fn run_proof(
+/// The proving key of `elf` (cached per ELF, see `pk_cache` in `run_worker_loop`), bound to the job's
+/// on-chain `program_id`: refused when its verifying-key hash is not it. Shared by the inline and
+/// the witness prove paths.
+fn bound_proving_key<'a>(
     prover: &sp1_sdk::blocking::CudaProver,
-    pk_cache: &mut PkCache,
+    pk_cache: &'a mut PkCache,
     elf: &[u8],
-    input_data: &[u8],
     program_id: Option<[u8; 32]>,
-    measured: Option<zkminer_prover_protocol::MeasuredRun>,
-) -> Result<(Vec<u8>, Vec<u8>, f64, u64)> {
-    use sp1_sdk::blocking::{Elf, ProveRequest, Prover, SP1Stdin};
+) -> Result<&'a CudaPk> {
+    use sp1_sdk::blocking::{Elf, Prover};
     use sp1_sdk::HashableKey;
-
-    let mut stdin = SP1Stdin::new();
-    // NOTE: this pushes the ENTIRE input as ONE SP1 input element (SP1Stdin.buffer
-    // is a Vec<Vec<u8>> and the read syscall consumes one element per read). Guests
-    // must therefore read the whole blob once (io::read_vec) and parse fields from
-    // it — NOT call io::read::<u32>() per field, since the 2nd such read would find
-    // no element and halt (empty journal). See guests/sp1/*/src/main.rs.
-    stdin.write_slice(input_data);
-
-    // What the proof must commit, and what it costs. A job this host measured comes with what the
-    // measurement found (`measured`): it executed this ELF on this input (the host's measurement is
-    // keyed by both), capped and checked as `execute_before_proof` would, so it is not executed
-    // again. Otherwise (a job recovered after a restart, an older host) execute first. Cap the cycles
-    // exactly as the MEASURE path does (`run_execute_sp1`): without it this prove-time execute was the
-    // one SP1 run with no cycle bound, so a claimed-but-hostile guest could spin the executor far past
-    // the measured budget on the prove worker (where it stacks on the warm sp1-gpu-server). The same
-    // ELF+input measured feasible, so the cap never trips a legitimate claimed job.
-    let (public_values, cycles) = match measured {
-        Some(measured) => {
-            tracing::info!(
-                "proving as measured ({} cycles, a {}-byte journal), without executing it again",
-                measured.cycles,
-                measured.journal.len()
-            );
-            (measured.journal, measured.cycles)
-        }
-        None => {
-            let (public_values, report) = execute_before_proof(prover, elf, &stdin)?;
-            (public_values.to_vec(), sp1_proving_cost(&report))
-        }
-    };
 
     // Get-or-create the proving key for this ELF. The key depends only on the
     // program (not the input), so it's cached and reused across proofs — no per-proof
@@ -5126,6 +5139,52 @@ fn run_proof(
         }
     }
 
+    Ok(pk)
+}
+
+fn run_proof(
+    prover: &sp1_sdk::blocking::CudaProver,
+    pk_cache: &mut PkCache,
+    elf: &[u8],
+    input_data: &[u8],
+    program_id: Option<[u8; 32]>,
+    measured: Option<zkminer_prover_protocol::MeasuredRun>,
+) -> Result<(Vec<u8>, Vec<u8>, f64, u64)> {
+    use sp1_sdk::blocking::{ProveRequest, Prover, SP1Stdin};
+
+    let mut stdin = SP1Stdin::new();
+    // NOTE: this pushes the ENTIRE input as ONE SP1 input element (SP1Stdin.buffer
+    // is a Vec<Vec<u8>> and the read syscall consumes one element per read). Guests
+    // must therefore read the whole blob once (io::read_vec) and parse fields from
+    // it — NOT call io::read::<u32>() per field, since the 2nd such read would find
+    // no element and halt (empty journal). See guests/sp1/*/src/main.rs.
+    stdin.write_slice(input_data);
+
+    // What the proof must commit, and what it costs. A job this host measured comes with what the
+    // measurement found (`measured`): it executed this ELF on this input (the host's measurement is
+    // keyed by both), capped and checked as `execute_before_proof` would, so it is not executed
+    // again. Otherwise (a job recovered after a restart, an older host) execute first. Cap the cycles
+    // exactly as the MEASURE path does (`run_execute_sp1`): without it this prove-time execute was the
+    // one SP1 run with no cycle bound, so a claimed-but-hostile guest could spin the executor far past
+    // the measured budget on the prove worker (where it stacks on the warm sp1-gpu-server). The same
+    // ELF+input measured feasible, so the cap never trips a legitimate claimed job.
+    let (public_values, cycles) = match measured {
+        Some(measured) => {
+            tracing::info!(
+                "proving as measured ({} cycles, a {}-byte journal), without executing it again",
+                measured.cycles,
+                measured.journal.len()
+            );
+            (measured.journal, measured.cycles)
+        }
+        None => {
+            let (public_values, report) = execute_before_proof(prover, elf, &stdin)?;
+            (public_values.to_vec(), sp1_proving_cost(&report))
+        }
+    };
+
+    let pk = bound_proving_key(prover, pk_cache, elf, program_id)?;
+
     // Generate Groth16 proof for on-chain verification.
     // The SP1 on-chain verifier expects: vkey_hash[0..4] || encoded_groth16_proof
     let start = Instant::now();
@@ -5164,6 +5223,86 @@ fn run_proof(
     let seal = proof.bytes();
 
     Ok((journal, seal, duration_secs, cycles))
+}
+
+/// The proof of a witness job (owner decision 6; see `witness_prove`): the input read and checked
+/// already (`input`), the guest executed again on it with the job's nonce, capped as the measurement
+/// is and refused as an inline execution is when no proof of it can be accepted (public values not
+/// under SHA-256); a run whose public values do not hash to the bundle's journal, or that exits
+/// non-zero, is the divergence answered instead of any proof. Then the Groth16 proof with the nonce,
+/// held to the executed public values, verified, committing SHA-256, and carrying the job's nonce
+/// word. Errors are classified as an inline proof's (`prove_error_kind`).
+fn run_witness_proof(
+    prover: &sp1_sdk::blocking::CudaProver,
+    pk_cache: &mut PkCache,
+    elf: &[u8],
+    input: &witness_prove::WitnessInput,
+    program_id: Option<[u8; 32]>,
+) -> Result<witness_prove::WitnessOutcome> {
+    use sp1_sdk::blocking::{ProveRequest, Prover, SP1Stdin};
+    refuse_oversized_elf(elf)?;
+    // One element, as the sandboxed execute and the measurement wrote it.
+    let mut stdin = SP1Stdin::new();
+    stdin.write_slice(&input.input);
+
+    let mut context = sp1_sdk::SP1ContextBuilder::new();
+    if let Some(limit) = sp1_execute_cycle_limit() {
+        context.max_cycles(limit);
+    }
+    if let Some(nonce) = input.proof_nonce {
+        context.proof_nonce(nonce);
+    }
+    let context = context.build();
+    let (public_values, committed_digest, report) = sizing_runtime()?
+        .block_on(prover.inner().execute(elf, stdin.clone(), context))
+        .map_err(|e| canonicalize_sp1_execute_error(&e.to_string()))?;
+    let cycles = sp1_proving_cost(&report);
+    if let Some(d) = witness_prove::divergence(
+        &public_values.to_vec(),
+        report.exit_code,
+        cycles,
+        &input.expect_journal_sha256,
+    ) {
+        return Ok(witness_prove::WitnessOutcome::Diverged(d));
+    }
+    refuse_non_sha256_commitment(&public_values, &committed_digest)?;
+    let public_values = public_values.to_vec();
+
+    let pk = bound_proving_key(prover, pk_cache, elf, program_id)?;
+    let start = Instant::now();
+    let mut request = prover.prove(pk, stdin).groth16();
+    if let Some(nonce) = input.proof_nonce {
+        request = request.with_proof_nonce(nonce);
+    }
+    let proof = request.run().map_err(|e| server_error(prover, e))?;
+    let duration_secs = start.elapsed().as_secs_f64();
+    // As for an inline proof: of this job's input (the execution above saw what it commits), valid,
+    // and committing SHA-256, the only digest the on-chain verifier accepts.
+    if proof.public_values.to_vec() != public_values {
+        return Err(anyhow::Error::new(ServerLost {
+            detail: "the proof it returned is not of this job's input".to_string(),
+        }));
+    }
+    if let Err(e) = prover.verify(&proof, pk.verifying_key(), None) {
+        return Err(anyhow::anyhow!(
+            "Proof verification FAILED — SP1 proof is invalid: {e}"
+        ));
+    }
+    if !proof_commits_sha256(&proof) {
+        anyhow::bail!("{NOT_SHA256_COMMITTED}: the on-chain verifier would reject it");
+    }
+    let seal = proof.bytes();
+    // The router checks the seal's nonce word against getProofNonce before the verifier: a proof
+    // without the job's would revert after the fulfil's gas.
+    if let Some(nonce) = input.proof_nonce {
+        witness_prove::check_seal_nonce(&seal, nonce)?;
+    }
+    Ok(witness_prove::WitnessOutcome::Proved((
+        public_values,
+        seal,
+        duration_secs,
+        cycles,
+    )))
 }
 
 /// What a benchmark run came to.

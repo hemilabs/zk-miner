@@ -11707,7 +11707,10 @@ impl WorkerPool {
     /// `Ok(WitnessProveOutcome::JournalDiverged)`, never an error and never retried here. The proof
     /// ends as an [`OutputKindScope`] on this thread says, as an inline one does (a Keccak STARK id's
     /// succinct receipt in `ProofOutput::succinct`). Every other parameter, and every other outcome,
-    /// is `prove_min_vram`'s. risc0 only: other workers refuse it.
+    /// is `prove_min_vram`'s. risc0 and (protocol 22) SP1: an SP1 worker executes `prefix ‖ W` (or
+    /// `W` with `witness.proof_nonce`) again, proves Groth16 with the nonce and checks its seal's
+    /// nonce word; pass the job's measured execute peak as `execute_peak_bytes`, as for an inline
+    /// SP1 job. Other workers refuse it.
     #[allow(clippy::too_many_arguments)]
     pub fn prove_witness_min_vram(
         &self,

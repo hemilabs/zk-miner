@@ -106,7 +106,14 @@ use serde::{Deserialize, Serialize};
 /// the 3.2 verifiers (and the reverse). A v20 worker under a v21 host would have every fulfil revert
 /// after the collateral-locking claim, so the handshake refuses it; [`risc0_sdk_mismatch`] guards the
 /// same skew within one protocol version.
-pub const PROTOCOL_VERSION: u32 = 21;
+/// 22: SP1 witness jobs. [`WitnessProve`] gained `proof_nonce`, appended last: the nonce an SP1 job
+/// under the proof-nonce marker executes and is proven with (`with_proof_nonce`), whose word its
+/// seal must carry. An SP1 worker now proves a witness `Prove` (it refused every one), and the
+/// sandboxed SP1 execute frames ([`Sp1WitnessExecuteRequest`]) ship with it. A v21 worker's
+/// `WitnessProve` is one field short, and a v21 SP1 worker refuses the job outright, so the
+/// handshake refuses both. The proof's ending is `Prove::output`, as for an inline proof (an SP1
+/// worker proves Groth16 and refuses any other).
+pub const PROTOCOL_VERSION: u32 = 22;
 
 /// What a risc0 job proof must end in (`WorkerCommand::Prove::output`, protocol 20).
 ///
@@ -335,8 +342,8 @@ pub enum WorkerCommand {
         /// A witness-construction job's input, by path (protocol v14): `None` for every other
         /// proof. When set, `input_data` must be empty: the worker reads `prefix ‖ W` itself, refuses
         /// it on a length or hash mismatch ([`ErrorKind::InputMismatch`]), and proves only if the
-        /// execution's journal hashes to `expect_journal_sha256` (else `JournalDiverged`). risc0
-        /// only; the other workers refuse it. Appended last, as bincode is positional.
+        /// execution's journal hashes to `expect_journal_sha256` (else `JournalDiverged`). risc0 and
+        /// (protocol 22) SP1; the other workers refuse it. Appended last, as bincode is positional.
         #[serde(default)]
         witness: Option<WitnessProve>,
         /// What this host's pre-claim measurement of the job found (protocol v19), when it measured
@@ -348,7 +355,8 @@ pub enum WorkerCommand {
         #[serde(default)]
         measured: Option<MeasuredRun>,
         /// What the proof must end in (protocol 20): a Groth16 seal, the succinct receipt for the
-        /// Keccak STARK stage, or both. risc0 only; the other workers ignore it. Appended last.
+        /// Keccak STARK stage, or both. risc0 only; the other workers ignore it, except that an SP1
+        /// worker refuses a witness proof that asks for anything but Groth16. Appended last.
         #[serde(default)]
         output: OutputKind,
     },
@@ -723,8 +731,17 @@ pub struct WitnessProve {
     pub expect_journal_sha256: [u8; 32],
     /// The directory the execution's segments are written to: an absolute path on an
     /// operator-configured, non-tmpfs filesystem, one per prove slot. Created if missing; everything
-    /// in it is deleted before the execution and after the proof.
+    /// in it is deleted before the execution and after the proof. risc0 only: SP1 writes no
+    /// segments (its worker ignores it).
     pub segment_dir: String,
+    /// The proof nonce of an SP1 job under the proof-nonce marker (protocol 22):
+    /// `getProofNonce(jobId, prover).limbs`, which the execution and the proof carry
+    /// (`with_proof_nonce`), so the seal's nonce word is the one the router checks. Set only with an
+    /// empty `prefix` (the two markers never bind one job); `None` for every other job, for which
+    /// the SP1 default (zero) applies. A risc0 worker refuses a witness proof that sets it.
+    /// Appended last, as bincode is positional.
+    #[serde(default)]
+    pub proof_nonce: Option<[u32; 4]>,
 }
 
 /// `JournalDiverged.exit_kind` / [`WitnessExecutePo2`]`.exit_kind`: how a risc0 guest ended
