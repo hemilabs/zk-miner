@@ -4814,7 +4814,6 @@ pub async fn run(
         let (eth, hemi, stake) = (s.eth_balance, s.hemi_balance, s.stake_info.clone());
         s.setup_status.is_testnet =
             config.chain.chain_id == zkminer_chain::staking::TESTNET_CHAIN_ID;
-        s.setup_status.min_staking_age_secs = config.chain.min_staking_age_secs.unwrap_or(0);
         s.setup_status
             .refresh_from_balances(eth, hemi, stake.as_ref());
 

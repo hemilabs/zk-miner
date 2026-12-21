@@ -23,9 +23,6 @@ impl CurveType {
 // Constants (matching Constants.sol)
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// The on-chain 1-hour MIN_STAKING_AGE gate was removed; eligibility is now `block.number >
-/// depositBlock`. Kept only for the TUI's display constant.
-pub const MIN_STAKING_AGE: u64 = 3600; // 1 hour
 pub const GLOBAL_DEFAULT_COLLATERAL_BPS: u64 = 15000; // 150%
 /// Upper bound of a job's snapshotted release penalty (governance bounds 1%..30% on v2; the
 /// live default is 5% of the lock's collateral — read a job's own value with `getJobSnapshots`).

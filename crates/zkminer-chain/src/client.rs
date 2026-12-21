@@ -451,8 +451,7 @@ impl ChainClient {
 
         // Verify the RPC's chain_id matches what the config claims. Prevents
         // silent misconfiguration (e.g., testnet config pointed at mainnet RPC)
-        // which would cause EIP-712 signatures to fail on-chain and wasted gas
-        // on testnet-only guards like mint_testnet_tokens.
+        // which would cause EIP-712 signatures to fail on-chain and wasted gas.
         let rpc_chain_id = provider
             .get_chain_id()
             .await

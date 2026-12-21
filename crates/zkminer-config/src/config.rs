@@ -319,11 +319,10 @@ pub struct ChainConfig {
     /// set e.g. 1.0 to force 1 gwei. None = use the provider's automatic pricing.
     #[serde(default)]
     pub gas_price_gwei: Option<f64>,
-    /// On-chain staking maturity (seconds) for this deployment, used only for the
-    /// maturity countdown/readiness display. It's a Solidity compile-time constant
-    /// with no getter, so it can't be read from the chain; set it to match the
-    /// deployment (e.g. 60). None = use the built-in default (3600).
-    #[serde(default)]
+    /// Retired: the contracts no longer have a minimum staking age (a stake can claim from the
+    /// block after it lands), so nothing reads this. Still accepted so an old config loads;
+    /// [`ZkMinerConfig::load`] warns that it is ignored, and a save leaves it out.
+    #[serde(default, skip_serializing)]
     pub min_staking_age_secs: Option<u64>,
     /// How many blocks back to scan on startup for jobs this miner locked but
     /// never fulfilled (crash/restart recovery). None = built-in default (108,150: a lock can
@@ -714,8 +713,16 @@ impl ZkMinerConfig {
         let content = std::fs::read_to_string(&path)
             .with_context(|| format!("Failed to read config from {}", path.display()))?;
 
-        toml::from_str(&content)
-            .with_context(|| format!("Failed to parse config from {}", path.display()))
+        let config: Self = toml::from_str(&content)
+            .with_context(|| format!("Failed to parse config from {}", path.display()))?;
+        if config.chain.min_staking_age_secs.is_some() {
+            tracing::warn!(
+                "{}: [chain] min_staking_age_secs is ignored (the contracts no longer have a \
+                 minimum staking age); delete the line",
+                path.display()
+            );
+        }
+        Ok(config)
     }
 
     /// Save config to the given path, creating directories as needed.
@@ -1095,6 +1102,23 @@ mod validation_tests {
             assert_eq!(again.prover.sp1_metal, want, "{line}");
         }
         assert!(parse("[prover]\nsp1_metal = \"yes\"\n").is_err());
+    }
+
+    /// `[chain] min_staking_age_secs` is retired (the contracts have no minimum staking age): an old
+    /// config that has it still loads, through `load` too, and a save leaves it out.
+    #[test]
+    fn retired_min_staking_age_loads_and_is_not_written() {
+        let c = parse("[chain]\nmin_staking_age_secs = 60\n").unwrap();
+        assert_eq!(c.chain.min_staking_age_secs, Some(60));
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("min_staking_age_secs"), "{text}");
+        let dir = std::env::temp_dir().join(format!("zkminer-cfg-age-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[chain]\nmin_staking_age_secs = 60\n").unwrap();
+        let loaded = ZkMinerConfig::load(Some(&path));
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(loaded.unwrap().chain.min_staking_age_secs, Some(60));
     }
 
     /// `[artifacts]`: off unless `rpc_url` is set, defaults filled in, unknown keys refused, and

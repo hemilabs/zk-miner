@@ -1,6 +1,6 @@
 //! First-run setup wizard screen.
 //!
-//! Guides new users through: wallet check -> mint tokens (testnet) -> stake -> wait for maturity.
+//! Guides new users through: wallet check -> HEMI tokens -> stake -> ready.
 //! Shown automatically when the miner detects it is not ready to prove.
 //! Can be dismissed with Esc (experienced users) or skipped entirely if already set up.
 
@@ -19,9 +19,8 @@ use crate::theme;
 const STEP_WALLET: usize = 0;
 const STEP_TOKENS: usize = 1;
 const STEP_STAKE: usize = 2;
-const STEP_MATURITY: usize = 3;
-const STEP_READY: usize = 4;
-const TOTAL_STEPS: usize = 5;
+const STEP_READY: usize = 3;
+const TOTAL_STEPS: usize = 4;
 
 /// Render the setup wizard screen.
 pub fn render(f: &mut Frame, area: Rect, state: &MinerState) {
@@ -124,18 +123,7 @@ fn render_steps(f: &mut Frame, area: Rect, state: &MinerState) {
         setup.has_stake,
     );
 
-    // Step 4: Staking maturity
-    render_step(
-        f,
-        step_chunks[STEP_MATURITY],
-        STEP_MATURITY,
-        setup,
-        "Staking Age",
-        &maturity_description(state),
-        setup.stake_mature,
-    );
-
-    // Step 5: Ready
+    // Step 4: Ready
     render_step(
         f,
         step_chunks[STEP_READY],
@@ -247,23 +235,33 @@ fn tokens_description(state: &MinerState) -> Vec<Line<'static>> {
         theme::warning()
     };
 
-    let mut spans = vec![
+    let spans = vec![
         Span::styled("      Balance: ", theme::dim()),
         Span::styled(format!("{balance_str} $HEMI"), balance_style),
     ];
 
-    if !setup.has_hemi && setup.is_testnet {
-        spans.push(Span::styled("  |  Press ", theme::dim()));
-        spans.push(Span::styled("[m]", theme::accent()));
-        spans.push(Span::styled(" to mint 1000 tHEMI", theme::dim()));
-    } else if !setup.has_hemi {
-        spans.push(Span::styled(
-            "  |  Transfer HEMI tokens to your wallet",
-            theme::dim(),
-        ));
+    if setup.has_hemi {
+        return vec![Line::from(spans)];
     }
-
-    vec![Line::from(spans)]
+    // The 743111 tHEMI's `mint` is owner-only (a prover's call reverts), so the wizard cannot mint
+    // it: the operator asks for it, and the full address is shown so it can be copied.
+    let address = if state.address.is_empty() {
+        "your address".to_string()
+    } else {
+        state.address.clone()
+    };
+    let ask = if setup.is_testnet {
+        "      tHEMI is minted by the HemiProve team: send them "
+    } else {
+        "      Transfer HEMI to "
+    };
+    vec![
+        Line::from(spans),
+        Line::from(vec![
+            Span::styled(ask, theme::dim()),
+            Span::styled(address, theme::identifier()),
+        ]),
+    ]
 }
 
 fn stake_description(state: &MinerState) -> Vec<Line<'static>> {
@@ -303,32 +301,6 @@ fn stake_description(state: &MinerState) -> Vec<Line<'static>> {
     vec![Line::from(spans)]
 }
 
-fn maturity_description(state: &MinerState) -> Vec<Line<'static>> {
-    let setup = &state.setup_status;
-    if !setup.has_stake {
-        return vec![Line::from(Span::styled(
-            "      Stake first",
-            theme::placeholder(),
-        ))];
-    }
-
-    if setup.stake_mature {
-        vec![Line::from(vec![
-            Span::styled("      ", theme::dim()),
-            Span::styled("Stake is mature", theme::positive()),
-        ])]
-    } else {
-        vec![Line::from(vec![
-            Span::styled("      Waiting... ", theme::dim()),
-            Span::styled(
-                format!("{}s remaining", setup.staking_age_remaining),
-                theme::warning(),
-            ),
-            Span::styled(" (auto-refreshing)", theme::dim()),
-        ])]
-    }
-}
-
 fn ready_description(state: &MinerState) -> Vec<Line<'static>> {
     let setup = &state.setup_status;
     if setup.is_ready() {
@@ -358,9 +330,6 @@ fn render_action_bar(f: &mut Frame, area: Rect, state: &MinerState) {
         spans.push(Span::styled(format!(" Error: {err} "), theme::error()));
     } else {
         // Keybind hints
-        if setup.is_testnet && !setup.has_hemi {
-            spans.extend(theme::status_keybind("m", ":mint  "));
-        }
         if setup.has_hemi && !setup.has_stake {
             spans.extend(theme::status_keybind("s", ":stake  "));
         }
@@ -381,8 +350,6 @@ pub enum SetupAction {
     None,
     /// Dismiss the wizard and go to Dashboard.
     Dismiss,
-    /// Mint testnet tokens.
-    MintTokens,
     /// Approve + stake HEMI.
     ApproveAndStake,
     /// Navigate up in steps.
@@ -404,18 +371,6 @@ pub fn handle_setup_key(state: &mut MinerState, key: crossterm::event::KeyCode) 
             if state.setup_status.is_ready() {
                 state.setup_status.dismissed = true;
                 SetupAction::Dismiss
-            } else {
-                SetupAction::None
-            }
-        }
-        crossterm::event::KeyCode::Char('m') | crossterm::event::KeyCode::Char('M') => {
-            if state.setup_status.is_testnet
-                && !state.setup_status.has_hemi
-                && state.setup_status.pending_action.is_none()
-            {
-                state.setup_status.pending_action = Some("Minting tHEMI tokens...".to_string());
-                state.setup_status.last_error = None;
-                SetupAction::MintTokens
             } else {
                 SetupAction::None
             }
@@ -454,5 +409,61 @@ pub fn handle_setup_key(state: &mut MinerState, key: crossterm::event::KeyCode) 
             SetupAction::NavigateDown
         }
         _ => SetupAction::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyCode;
+
+    fn text(lines: &[Line]) -> String {
+        lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+            .collect()
+    }
+
+    /// The testnet tHEMI is owner-minted, so the wizard offers no mint: `m` does nothing, and the
+    /// tokens step says who mints it and shows the whole address to send them.
+    #[test]
+    fn testnet_tokens_step_asks_the_team_instead_of_minting() {
+        let mut state = MinerState {
+            address: "0x1111111111111111111111111111111111111111".to_string(),
+            ..MinerState::default()
+        };
+        state.setup_status.checked = true;
+        state.setup_status.is_testnet = true;
+        let shown = text(&tokens_description(&state));
+        assert!(
+            shown.contains("tHEMI is minted by the HemiProve team: send them"),
+            "{shown}"
+        );
+        assert!(shown.contains(&state.address), "{shown}");
+        assert!(!shown.contains("[m]"), "{shown}");
+        assert!(matches!(
+            handle_setup_key(&mut state, KeyCode::Char('m')),
+            SetupAction::None
+        ));
+        assert_eq!(state.setup_status.pending_action, None);
+    }
+
+    /// There is no staking-age step: gas, HEMI and a stake of the minimum make the miner ready.
+    #[test]
+    fn ready_needs_no_staking_age() {
+        let mut setup = SetupStatus::default();
+        let stake = zkminer_chain::staking::StakeInfo {
+            total_staked: MIN_STAKE_WEI,
+            locked_collateral: 0,
+            available_collateral: MIN_STAKE_WEI,
+            unstake_amount: 0,
+            unstake_request_time: 0,
+            deposit_block: 1,
+            read_block: None,
+        };
+        setup.refresh_from_balances(1, 1, Some(&stake));
+        assert!(setup.is_ready());
+        setup.refresh_from_balances(1, 1, None);
+        assert!(!setup.is_ready());
     }
 }

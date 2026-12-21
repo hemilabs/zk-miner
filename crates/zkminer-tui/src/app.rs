@@ -21,7 +21,7 @@ use crate::event::{spawn_event_reader, AppEvent};
 use crate::gpu_tuning::GpuTuningState;
 use crate::screens;
 use crate::screens::settings::SettingsAction;
-use crate::state::{LogLevel, MinerState, Screen, SharedState, MIN_STAKE_WEI, TESTNET_MINT_AMOUNT};
+use crate::state::{LogLevel, MinerState, Screen, SharedState, MIN_STAKE_WEI};
 use crate::theme;
 use zkminer_chain::client::ChainClient;
 
@@ -42,8 +42,6 @@ enum PostKeyAction {
     ResetGpuTuning {
         device_id: String,
     },
-    /// Setup wizard: mint testnet tokens.
-    SetupMint,
     /// Setup wizard: approve + stake HEMI.
     SetupStake,
 }
@@ -69,7 +67,7 @@ pub fn dashboard_ended() -> bool {
 /// Run the full interactive TUI.
 ///
 /// If `chain_client` is provided, the setup wizard can perform on-chain actions
-/// (mint testnet tokens, approve + stake). Without it, setup is display-only.
+/// (approve + stake). Without it, setup is display-only.
 pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> Result<()> {
     let chain_client = std::sync::Arc::new(chain_client);
     // Setup terminal — reset attributes first in case prior tracing output
@@ -210,13 +208,6 @@ pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> R
                         reset_gpu_tuning_async(st, device_id).await;
                     });
                 }
-                PostKeyAction::SetupMint => {
-                    let st = state.clone();
-                    let cc = chain_client.clone();
-                    tokio::spawn(async move {
-                        setup_mint_async(st, cc).await;
-                    });
-                }
                 PostKeyAction::SetupStake => {
                     let st = state.clone();
                     let cc = chain_client.clone();
@@ -321,7 +312,6 @@ fn handle_key(state: &mut MinerState, key: crossterm::event::KeyEvent) -> PostKe
                 state.current_screen = Screen::Dashboard;
                 PostKeyAction::None
             }
-            screens::setup::SetupAction::MintTokens => PostKeyAction::SetupMint,
             screens::setup::SetupAction::ApproveAndStake => PostKeyAction::SetupStake,
             screens::setup::SetupAction::NavigateUp
             | screens::setup::SetupAction::NavigateDown
@@ -849,42 +839,6 @@ async fn reset_gpu_tuning_async(state: SharedState, device_id: String) {
     match result {
         Ok(msg) => s.add_log(LogLevel::Success, msg),
         Err(e) => s.add_log(LogLevel::Error, format!("Tuning reset failed: {e}")),
-    }
-}
-
-/// Mint testnet HEMI tokens asynchronously (setup wizard action).
-async fn setup_mint_async(state: SharedState, chain_client: std::sync::Arc<Option<ChainClient>>) {
-    let client = match chain_client.as_ref() {
-        Some(c) => c,
-        None => {
-            let mut s = state.write().await;
-            s.setup_status.pending_action = None;
-            s.setup_status.last_error = Some("No chain client available".to_string());
-            return;
-        }
-    };
-
-    match client.mint_testnet_tokens(TESTNET_MINT_AMOUNT).await {
-        Ok(()) => {
-            // Refresh balance after mint
-            let new_balance = client.get_hemi_balance(client.address).await.ok();
-            let mut s = state.write().await;
-            if let Some(balance) = new_balance {
-                s.hemi_balance = balance.to::<u128>();
-            }
-            let (eth, hemi, stake) = (s.eth_balance, s.hemi_balance, s.stake_info.clone());
-            s.setup_status.pending_action = None;
-            s.setup_status.last_error = None;
-            s.setup_status
-                .refresh_from_balances(eth, hemi, stake.as_ref());
-            s.add_log(LogLevel::Success, "Minted 1000 tHEMI tokens");
-        }
-        Err(e) => {
-            let mut s = state.write().await;
-            s.setup_status.pending_action = None;
-            s.setup_status.last_error = Some(format!("{e:#}"));
-            s.add_log(LogLevel::Error, format!("Mint failed: {e:#}"));
-        }
     }
 }
 

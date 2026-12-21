@@ -72,13 +72,8 @@ impl Screen {
 
 /// Minimum HEMI stake required to prove (in wei). 100 HEMI.
 pub const MIN_STAKE_WEI: u128 = 100 * 1_000_000_000_000_000_000;
-/// Minimum staking age in seconds before the prover is eligible.
-/// Mirrors `Constants.MIN_STAKING_AGE` in HemiProve Solidity (1 hour).
-pub const MIN_STAKING_AGE_SECS: u64 = zkminer_chain::auction::MIN_STAKING_AGE;
 /// Hemi Testnet chain ID. Re-exported from `zkminer_chain::staking` to keep one source of truth.
 pub use zkminer_chain::staking::TESTNET_CHAIN_ID;
-/// Default testnet mint amount: 1000 tHEMI (in wei).
-pub const TESTNET_MINT_AMOUNT: u128 = 1_000 * 1_000_000_000_000_000_000;
 
 /// Tracks what the miner still needs before it can accept jobs.
 #[derive(Debug, Clone, Default)]
@@ -91,17 +86,8 @@ pub struct SetupStatus {
     pub has_hemi: bool,
     /// The wallet has an active stake >= MIN_STAKE_WEI.
     pub has_stake: bool,
-    /// The stake is old enough to be eligible (>= MIN_STAKING_AGE_SECS).
-    pub stake_mature: bool,
-    /// The chain is a testnet with public mint capability.
+    /// The chain is Hemi testnet (743111), whose tHEMI only the HemiProve team mints.
     pub is_testnet: bool,
-    /// Seconds remaining until stake is mature (0 if already mature or no stake).
-    pub staking_age_remaining: u64,
-    /// On-chain staking maturity in seconds for this deployment. 0 = unset, use
-    /// the built-in default. Set from `chain.min_staking_age_secs` config so the
-    /// countdown matches the deployment (the value is a Solidity compile-time
-    /// constant with no on-chain getter, so it can't be read from the contract).
-    pub min_staking_age_secs: u64,
     /// Whether the user has dismissed the setup wizard (skip to dashboard).
     pub dismissed: bool,
     /// In-progress operation description, if any.
@@ -117,7 +103,7 @@ pub struct SetupStatus {
 impl SetupStatus {
     /// Returns true if the miner is fully ready to prove.
     pub fn is_ready(&self) -> bool {
-        self.has_gas && self.has_hemi && self.has_stake && self.stake_mature
+        self.has_gas && self.has_hemi && self.has_stake
     }
 
     /// Returns a short summary of what's blocking readiness.
@@ -157,19 +143,9 @@ impl SetupStatus {
         self.has_gas = eth_balance > 0;
         self.has_hemi = hemi_balance > 0;
 
-        // The 1h MIN_STAKING_AGE claim gate was removed on-chain; a stake is
-        // claimable from the next block after it lands (block.number > depositBlock),
-        // which is always satisfied by the time we evaluate jobs. So maturity simply
-        // tracks "has an active stake". `deposit_block` is a block number (not a
-        // wall-clock timestamp), so no age countdown is computed.
-        if let Some(stake) = stake_info {
-            self.has_stake = stake.total_staked >= MIN_STAKE_WEI;
-            self.stake_mature = self.has_stake;
-        } else {
-            self.has_stake = false;
-            self.stake_mature = false;
-        }
-        self.staking_age_remaining = 0;
+        // A stake can claim from the block after it lands (block.number > depositBlock): the
+        // contracts no longer have a minimum staking age, so there is nothing to wait for.
+        self.has_stake = stake_info.is_some_and(|stake| stake.total_staked >= MIN_STAKE_WEI);
 
         self.checked = true;
     }
