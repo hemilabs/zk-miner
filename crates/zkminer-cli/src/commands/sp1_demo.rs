@@ -66,7 +66,9 @@ pub async fn run(config_path: Option<&Path>, n: u32) -> Result<()> {
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
     // 3. Chain client
-    let config = ZkMinerConfig::load(config_path)?;
+    // It signs and sends transactions: refused without a config, or with a key it does not read,
+    // as `zkminer run` and `stake` are.
+    let config = ZkMinerConfig::load_for(config_path, zkminer_config::ConfigUse::Chain)?;
     config.validate_for_chain()?;
     let signer = load_signer(&config.wallet)?;
     let client = ChainClient::new(&config, signer).await?;

@@ -1496,10 +1496,12 @@ zkminer --config simulate.toml simulate --stdin   # one request per line: a job 
 
 It signs and sends nothing and starts measure workers only, so it runs on a host without a GPU.
 **Never run it on a host that runs a miner**: the miner's host-RAM ledger does not see its
-measurements. [docs/simulate.md](docs/simulate.md) has the rest: the report's outcomes and fields,
-when a count is evidence of the proven run, the segment-size check, the failure memory, the time
-bounds, the `--stdin` protocol and how to read the counts. `zkminer simulate --descriptor` (a
-witness job not on chain) is under [Witness jobs: requester tools](#witness-jobs-requester-tools).
+measurements. It refuses to start while a miner (or a benchmark) holds `~/.zkminer/miner.lock`;
+`--beside-miner` starts it anyway. [docs/simulate.md](docs/simulate.md) has the rest: the report's
+outcomes and fields, when a count is evidence of the proven run, the segment-size check, the
+failure memory, the time bounds, the `--stdin` protocol and how to read the counts. `zkminer
+simulate --descriptor` (a witness job not on chain) is under [Witness jobs: requester
+tools](#witness-jobs-requester-tools).
 
 ## Witness jobs: requester tools
 

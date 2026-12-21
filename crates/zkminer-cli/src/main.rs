@@ -325,6 +325,11 @@ enum Commands {
         /// filesystem, not tmpfs, which the store refuses.
         #[arg(long)]
         cache_dir: Option<std::path::PathBuf>,
+        /// Run although a miner (or a benchmark) holds ~/.zkminer/miner.lock: simulate's workers
+        /// then share the cards and the RPC with it (a witness simulation's broker takes half of
+        /// each endpoint's rates). Without it, simulate refuses to start beside one.
+        #[arg(long)]
+        beside_miner: bool,
     },
     /// Register fibonacci-sp1-guest and submit a test job (SP1 demo)
     #[cfg(feature = "sp1-demo")]
@@ -1028,7 +1033,7 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             commands::benchmark::run(config_path, json, calibrate).await
         }
         Commands::Run { headless, mock, .. } if mock => {
-            commands::mock::run(headless || no_terminal).await
+            commands::mock::run(config_path, headless || no_terminal).await
         }
         Commands::Run {
             headless,
@@ -1063,8 +1068,10 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             execute_timeout_secs,
             risc0_worker,
             cache_dir,
+            beside_miner,
             ..
         } => {
+            commands::simulate::refuse_beside_miner(beside_miner)?;
             // Without --po2: this configuration's cards' sizes when it names them, else every job size,
             // each judged on its own (see `simulate_witness::po2_plan`).
             let po2s = po2
@@ -1111,8 +1118,10 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             risc0_worker,
             sp1_worker,
             cache_dir,
+            beside_miner,
             ..
         } => {
+            commands::simulate::refuse_beside_miner(beside_miner)?;
             let po2 = match po2.as_deref() {
                 None => zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2,
                 Some(s) => match commands::simulate::parse_po2_set(s)?.as_slice() {

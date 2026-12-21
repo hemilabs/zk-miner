@@ -86,28 +86,60 @@ fn seed_state(state: &mut zkminer_tui::state::MinerState) {
     );
 }
 
-pub async fn run(headless: bool) -> Result<()> {
+/// `zkminer run --mock`: a simulated market on this machine's real cards and workers. `config_path`
+/// is `--config`'s (its worker paths and benchmark timeout are used; a `--config` that does not
+/// exist is an error).
+pub async fn run(config_path: Option<&std::path::Path>, headless: bool) -> Result<()> {
+    let config = zkminer_config::ZkMinerConfig::load_for(
+        config_path,
+        if config_path.is_some() {
+            zkminer_config::ConfigUse::Local
+        } else {
+            zkminer_config::ConfigUse::Quiet
+        },
+    )?;
+    // Its workers are real and take the cards: not beside a running miner (or a benchmark), whose
+    // proofs and measurements they would slow and skew.
+    super::run::hold_instance_lock("mock").map_err(|e| {
+        if e.downcast_ref::<super::run::InstanceLockBusy>().is_some() {
+            anyhow::anyhow!(
+                "{e:#}\n`zkminer run --mock` starts real prover workers on this machine's GPUs, so \
+                 it does not run beside a miner or a benchmark; stop that first"
+            )
+        } else {
+            e
+        }
+    })?;
     let splash = zkminer_tui::splash::Splash::start(!headless);
     splash.status("Looking for GPUs and prover workers");
     let state = new_shared_state();
-    // Windows, with Low-integrity workers: the key file of the default config, `.env` and the
-    // journal unreadable to them.
+    // Windows, with Low-integrity workers: the config's key file, `.env` and the journal
+    // unreadable to them.
     #[cfg(windows)]
-    if let Ok(config) =
-        zkminer_config::ZkMinerConfig::load_for(None, zkminer_config::ConfigUse::Quiet)
-    {
-        super::run::protect_secrets(&config);
-    }
+    super::run::protect_secrets(&config);
 
+    // SP1 on Metal's kill switch from the config, before any worker is found (as `benchmark`).
+    zkminer_prover::discovery::set_sp1_metal_config(config.prover.sp1_metal);
     // Spawn worker pool so GPU provers are available for real benchmarks.
-    // This discovers binaries in ~/.zkminer/provers/, $PATH, etc.
+    // This discovers binaries in the config's worker paths, ~/.zkminer/provers/, $PATH, etc.
     let (found, mut startup_problems) = {
         let mut pool = zkminer_prover::dispatcher::WorkerPool::new(
-            HashMap::new(), // no explicit binaries in mock mode
-            Vec::new(),     // default search paths
-            zkminer_config::config::ProverConfig::default().benchmark_timeout(),
+            config
+                .prover
+                .worker_binaries
+                .iter()
+                .map(|(k, v)| (k.clone(), std::path::PathBuf::from(v)))
+                .collect::<HashMap<_, _>>(),
+            config
+                .prover
+                .worker_search_paths
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect(),
+            config.prover.benchmark_timeout(),
         );
-        // Real SP1 workers, benchmarked into the miner's own benchmarks.json: the same caps.
+        // Real SP1 workers: the same per-card shard caps the miner uses (read here; mock proves no
+        // job, so it records none).
         pool.use_sp1_shard_caps(zkminer_prover::sp1_shard_caps::default_path());
         let status = splash.status_line();
         pool.set_progress(move |text| status.set(text));
@@ -125,6 +157,8 @@ pub async fn run(headless: bool) -> Result<()> {
     {
         let mut s = state.write().await;
         seed_state(&mut s);
+        // The MOCK badge, and its benchmarks are never saved over the real miner's.
+        s.mock = true;
     }
 
     // A first run's downloads, on the splash where they can be watched.
@@ -228,7 +262,10 @@ pub async fn run(headless: bool) -> Result<()> {
     let hw_handle = tokio::spawn(hardware_receiver(state.clone(), hw_rx));
 
     if headless {
-        println!("zkminer running in mock mode (headless). Press Ctrl+C to stop.");
+        println!(
+            "zkminer running in MOCK mode (headless): a simulated market, nothing is sent and no \
+             benchmark is saved. Press Ctrl+C to stop."
+        );
         // In headless mode, print logs to stdout
         let log_state = state.clone();
         let log_handle = tokio::spawn(async move {
@@ -251,7 +288,7 @@ pub async fn run(headless: bool) -> Result<()> {
                 {
                     println!(
                         "[{}] {:?}: {}",
-                        entry.timestamp.format("%H:%M:%S"),
+                        zkminer_tui::clock::local_hms(entry.timestamp),
                         entry.level,
                         entry.message
                     );

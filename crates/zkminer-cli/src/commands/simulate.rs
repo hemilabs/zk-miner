@@ -1873,8 +1873,58 @@ pub async fn run(config_path: Option<&Path>, opts: SimulateOptions) -> Result<()
     Ok(())
 }
 
+/// `zkminer simulate` refuses to start while a miner (or a benchmark) holds `~/.zkminer/miner.lock`,
+/// unless `--beside-miner`: its measure workers would take the cards and the RPC from the miner's
+/// proofs, and a measurement taken beside a proof is not the one the miner would make.
+pub fn refuse_beside_miner(beside_miner: bool) -> Result<()> {
+    let lock = dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".zkminer")
+        .join("miner.lock");
+    refuse_beside_lock(beside_miner, &lock)
+}
+
+fn refuse_beside_lock(beside_miner: bool, lock: &Path) -> Result<()> {
+    if beside_miner || !lock_held(lock) {
+        return Ok(());
+    }
+    let holder = std::fs::read_to_string(lock.with_file_name("miner.lock.holder"))
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "another zkminer".to_string());
+    anyhow::bail!(
+        "{} is held ({holder}): simulate would share the cards and the RPC with it. Stop it first, \
+         or pass --beside-miner to run beside it anyway",
+        lock.display()
+    )
+}
+
+/// Whether another open file holds an exclusive lock on `path` (a missing file is not held).
+fn lock_held(path: &Path) -> bool {
+    let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) else {
+        return false;
+    };
+    matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
 #[cfg(test)]
 mod tests {
+    /// simulate refuses beside a held miner lock unless --beside-miner, and runs with none.
+    #[test]
+    fn simulate_refuses_beside_a_held_miner_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("miner.lock");
+        assert!(refuse_beside_lock(false, &lock).is_ok(), "no lock file");
+        let held = std::fs::File::create(&lock).unwrap();
+        assert!(refuse_beside_lock(false, &lock).is_ok(), "nobody holds it");
+        held.lock().unwrap();
+        std::fs::write(dir.path().join("miner.lock.holder"), "miner").unwrap();
+        let e = refuse_beside_lock(false, &lock).unwrap_err().to_string();
+        assert!(e.contains("(miner)") && e.contains("--beside-miner"), "{e}");
+        assert!(refuse_beside_lock(true, &lock).is_ok(), "--beside-miner");
+    }
+
     use super::*;
 
     fn id(byte: u8) -> B256 {

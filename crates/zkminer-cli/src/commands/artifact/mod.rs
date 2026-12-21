@@ -1317,7 +1317,9 @@ async fn plan_chunks(
 /// `zkminer artifact publish`.
 #[allow(clippy::default_constructed_unit_structs)] // `Faults` has fields in test builds
 pub async fn publish(config_path: Option<&Path>, opts: PublishOptions) -> Result<()> {
-    let config = ZkMinerConfig::load(config_path)?;
+    // It signs and sends transactions: refused without a config, or with a key it does not read,
+    // as `zkminer run` and `stake` are.
+    let config = ZkMinerConfig::load_for(config_path, zkminer_config::ConfigUse::Chain)?;
     config.validate_network()?;
     publish_with(&config, opts, Faults::default())
         .await
