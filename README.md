@@ -802,7 +802,8 @@ zkminer init --generate-key   # a key file only you can read (or: read -rs ZKMIN
 zkminer init --import-env-key # copy a key you already give as ZKMINER_PRIVATE_KEY into that key file
 
 zkminer doctor                # will this miner claim and prove jobs, and if not, why not
-zkminer status                # held locks, recent pages, balance, gas, stake, stats; --ack acknowledges the pages
+zkminer status                # held locks, recent pages, benchmark age, balance, gas, stake, stats; --ack acknowledges the pages
+zkminer status --locks        # also list each lock in the job journal: job id, lock deadline, state
 zkminer status --address 0x…  # the same for any prover address, with no key (nothing is signed)
 zkminer stake 500             # approve + stake 500 HEMI (--dry-run sends nothing, -y skips the prompt)
 zkminer benchmark             # measure real per-GPU proving throughput (--json for a script)
@@ -928,6 +929,13 @@ Worth knowing:
   the locks, `zkminer stop --abandon` releases everything and `zkminer stop --force-exit`
   exits at once; `--wait` waits for the miner to exit. It works on Windows too. It talks to
   the miner running under the same home directory, so run it as the same user.
+
+  **To change the config**, edit it, then `zkminer stop --keep-locks` and start the miner again
+  (a supervisor with `Restart=on-failure` does that for you): the miner reads its config at start
+  (only `[witness] enabled` is read again while it runs), and a keep-locks stop hands the held jobs to the next start instead of releasing them.
+  At start it scans the chain for the jobs it locked (`recovery scan: blocks A..=B` in the log,
+  progress every few chunks, and `Recovering locks` on the dashboard's status bar), then drives
+  them on. `zkminer status --locks` lists what the journal holds meanwhile.
 
   Signals, for headless and supervised runs: SIGINT (Ctrl+C) drains, a second one abandons,
   a third exits at once. A signal during a drain already under way counts as the second: a

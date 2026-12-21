@@ -604,6 +604,9 @@ pub const RECENT_ROWS: usize = 8;
 /// The complete miner state, shared between TUI and background tasks.
 #[derive(Debug)]
 pub struct MinerState {
+    /// While the start-up (or a full) recovery scan reads the chain for this miner's locks, how far
+    /// it has got, for the status bar; `None` otherwise.
+    pub recovery_scan: Option<String>,
     // Wallet & staking
     pub address: String,
     /// Wei of ETH (gas), once read: `None` until the first balance read, which is not the same as 0
@@ -1183,6 +1186,7 @@ impl BenchmarkTracker {
 impl Default for MinerState {
     fn default() -> Self {
         Self {
+            recovery_scan: None,
             address: String::new(),
             eth_balance: None,
             gas_need: None,

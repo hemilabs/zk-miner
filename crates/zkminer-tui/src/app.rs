@@ -1051,6 +1051,10 @@ fn draw(f: &mut Frame, state: &MinerState) {
         block_style,
     ));
 
+    if let Some(scan) = &state.recovery_scan {
+        left_spans.push(Span::styled(format!("{scan}  "), theme::metric()));
+    }
+
     // Job counts
     left_spans.push(Span::styled(
         format!(
@@ -1212,6 +1216,18 @@ mod stop_view_tests {
             let out = screen(&state, 100, 30);
             assert!(out.contains("Abandon?") && out.contains("[y]"), "{out}");
         }
+    }
+
+    /// The status bar shows the recovery scan's progress while it runs.
+    #[test]
+    fn the_status_bar_shows_the_recovery_scan() {
+        let mut state = MinerState::default();
+        let out = screen(&state, 140, 30);
+        assert!(!out.contains("Recovering locks"), "{out}");
+        state.recovery_scan = Some("Recovering locks: blocks 1..9 (1/3)".into());
+        let out = screen(&state, 140, 30);
+        let bar = out.lines().last().unwrap_or_default();
+        assert!(bar.contains("Recovering locks: blocks 1..9 (1/3)"), "{bar}");
     }
 
     /// The smallest terminal still shows the panel without panicking.

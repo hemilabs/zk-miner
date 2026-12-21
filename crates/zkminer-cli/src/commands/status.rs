@@ -75,6 +75,88 @@ pub(crate) fn held_locks(
     Local { lines, harmful }
 }
 
+/// `status --locks`: every lock in the job journal, one line each (job id, lock deadline, state),
+/// soonest deadline first, at `now` (unix seconds).
+pub(crate) fn lock_lines(
+    journal: &std::result::Result<crate::journal::JobJournal, String>,
+    now: u64,
+) -> Vec<String> {
+    let Ok(journal) = journal else {
+        // `held_locks` says why already.
+        return Vec::new();
+    };
+    let mut entries: Vec<_> = journal.iter().collect();
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    entries.sort_by_key(|e| (e.lock_deadline == 0, e.lock_deadline));
+    let mut lines = vec![
+        "  Job id                                                              \
+                          Lock deadline (UTC)            State"
+            .to_string(),
+    ];
+    for e in entries {
+        let deadline = if e.lock_deadline == 0 {
+            "not read yet".to_string()
+        } else {
+            let at = chrono::DateTime::<chrono::Utc>::from_timestamp(e.lock_deadline as i64, 0)
+                .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_else(|| e.lock_deadline.to_string());
+            if e.lock_deadline > now {
+                format!("{at} (in {})", short_duration(e.lock_deadline - now))
+            } else {
+                format!("{at} (past)")
+            }
+        };
+        lines.push(format!("  {:#x}  {deadline:<29}  {:?}", e.job_id, e.state));
+    }
+    lines
+}
+
+/// `secs` as `3d 4h`, `2h 5m` or `12m`.
+fn short_duration(secs: u64) -> String {
+    let (d, h, m) = (secs / 86_400, secs % 86_400 / 3_600, secs % 3_600 / 60);
+    if d > 0 {
+        format!("{d}d {h}h")
+    } else if h > 0 {
+        format!("{h}h {m}m")
+    } else {
+        format!("{m}m")
+    }
+}
+
+/// The line about the saved benchmark's age (`timestamp` in `benchmarks.json`, RFC 3339) at `now`.
+pub(crate) fn benchmark_age_line(
+    saved: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let Some(text) = saved else {
+        return "Benchmark:      none saved (the miner benchmarks at its first start)".to_string();
+    };
+    match chrono::DateTime::parse_from_rfc3339(text) {
+        Ok(at) => {
+            let days = (now - at.with_timezone(&chrono::Utc)).num_days().max(0);
+            let age = match days {
+                0 => "less than a day old".to_string(),
+                1 => "1 day old".to_string(),
+                n => format!("{n} days old"),
+            };
+            format!(
+                "Benchmark:      {age} (re-run `zkminer benchmark` after driver or hardware \
+                 changes)"
+            )
+        }
+        Err(_) => format!("Benchmark:      saved, at an unreadable time ({text:?})"),
+    }
+}
+
+/// The saved benchmark's `timestamp`, read without checking it against this host.
+fn saved_benchmark_timestamp() -> Option<String> {
+    let text = std::fs::read_to_string(zkminer_prover::benchmark::benchmark_cache_path()).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v.get("timestamp")?.as_str().map(str::to_string)
+}
+
 /// [`Local`] for this home now.
 pub(crate) fn local() -> Local {
     let now = std::time::SystemTime::now()
@@ -147,6 +229,7 @@ pub(crate) fn exit_code(local: &Local, pages: &Pages) -> i32 {
 pub async fn run(
     config_path: Option<&Path>,
     ack: bool,
+    locks: bool,
     address: Option<alloy_primitives::Address>,
 ) -> Result<()> {
     println!("zkminer status");
@@ -156,6 +239,18 @@ pub async fn run(
     for line in &local.lines {
         println!("{line}");
     }
+    if locks {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        for line in lock_lines(&crate::journal::JobJournal::peek_checked(), now) {
+            println!("{line}");
+        }
+    }
+    println!(
+        "{}",
+        benchmark_age_line(saved_benchmark_timestamp().as_deref(), chrono::Utc::now())
+    );
     let pages = pages_report(
         &crate::logging::logs_dir(),
         ack,
@@ -458,6 +553,45 @@ mod tests {
         );
         let unread = held_locks(&Err("denied".into()), now, Some(false));
         assert!(unread.lines[0].contains("unknown") && !unread.harmful);
+    }
+
+    /// `status --locks`: one line per journal lock, soonest deadline first, with its state; nothing
+    /// for an empty or unreadable journal.
+    #[test]
+    fn locks_are_listed_soonest_first() {
+        let now = 1_900_000_000;
+        assert!(lock_lines(&Ok(JobJournal::default()), now).is_empty());
+        assert!(lock_lines(&Err("denied".into()), now).is_empty());
+        let mut j = JobJournal::default();
+        j.record_claim_intent(B256::repeat_byte(1), now + 7_500, None);
+        j.record_claim_intent(B256::repeat_byte(2), now - 10, None);
+        let lines = lock_lines(&Ok(j), now);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[1].contains(&format!("{:#x}", B256::repeat_byte(2))),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("(past)") && lines[1].contains("Claiming"),
+            "{lines:?}"
+        );
+        assert!(lines[2].contains("(in 2h 5m)"), "{lines:?}");
+        assert_eq!(short_duration(3 * 86_400 + 4 * 3_600), "3d 4h");
+        assert_eq!(short_duration(720), "12m");
+    }
+
+    /// The benchmark line: none saved, its age in days, an unreadable time.
+    #[test]
+    fn the_benchmark_line_says_how_old_it_is() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-21T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert!(benchmark_age_line(None, now).contains("none saved"));
+        let l = benchmark_age_line(Some("2026-12-09T08:00:00+00:00"), now);
+        assert!(l.contains("12 days old") && l.contains("driver"), "{l}");
+        assert!(benchmark_age_line(Some("2026-12-21T01:00:00Z"), now).contains("less than a day"));
+        assert!(benchmark_age_line(Some("2026-12-20T11:00:00Z"), now).contains("1 day old"));
+        assert!(benchmark_age_line(Some("now"), now).contains("unreadable"));
     }
 
     /// H22: the gas line names the need and, when short, the address to fund; the reserve per held

@@ -998,6 +998,18 @@ impl ChainClient {
     /// Every jobId with a JobClaimed(prover = us) log in `[from, to]` (floored at the deployment's
     /// first block), and the block the scan covered up to — the cursor for the next incremental scan.
     pub async fn find_locked_jobs_in(&self, from: u64, to: u64) -> Result<(Vec<B256>, u64)> {
+        self.find_locked_jobs_in_with_progress(from, to, &|_| {})
+            .await
+    }
+
+    /// [`Self::find_locked_jobs_in`], reporting how far the scan has got to `progress` (before the
+    /// first chunk and after each; its `from` is the floored first block).
+    pub async fn find_locked_jobs_in_with_progress(
+        &self,
+        from: u64,
+        to: u64,
+        progress: &(dyn Fn(crate::stake_logs::ScanProgress) + Send + Sync),
+    ) -> Result<(Vec<B256>, u64)> {
         use alloy::rpc::types::Filter;
         let head = to;
         let from = from.max(self.scan_from_block.min(head));
@@ -1010,7 +1022,7 @@ impl ChainClient {
             .event_signature(topic)
             .topic2(prover_topic);
         let logs = self
-            .get_logs_chunked(&filter, from, head, "JobClaimed scan")
+            .get_logs_chunked_with_progress(&filter, from, head, "JobClaimed scan", progress)
             .await
             .map_err(|e| anyhow::anyhow!("LOOKBACK-FAILED: {e:#}"))?;
         let mut job_ids: Vec<B256> = Vec::new();

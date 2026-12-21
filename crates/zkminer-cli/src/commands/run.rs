@@ -8713,6 +8713,7 @@ async fn miner_brain(
                 .unwrap_or_default(),
             None,
             witness_rt.as_ref(),
+            &state,
         )
         .await
     };
@@ -9368,6 +9369,7 @@ async fn miner_brain(
                         &owned,
                         recovery_scan.take(),
                         witness_rt.as_ref(),
+                        &state,
                     )
                     .await;
                     recovery_deferred = pass.deferred;
@@ -20023,6 +20025,25 @@ struct RecoveryScan {
     known: std::collections::HashSet<B256>,
 }
 
+/// The full recovery scan logs its progress every this many chunks (of 9,000 blocks).
+const RECOVERY_PROGRESS_EVERY: u64 = 4;
+
+/// The INFO line for a full recovery scan at `p`: its start (with the block range), then every
+/// [`RECOVERY_PROGRESS_EVERY`] chunks before the last; `None` otherwise.
+fn recovery_progress_line(p: &zkminer_chain::stake_logs::ScanProgress) -> Option<String> {
+    if p.chunks_done == 0 {
+        return Some(format!(
+            "recovery scan: blocks {}..={} ({} blocks, {} chunk(s)) for jobs this miner locked",
+            p.from,
+            p.to,
+            p.to.saturating_sub(p.from) + 1,
+            p.chunks
+        ));
+    }
+    (p.chunks_done < p.chunks && p.chunks_done.is_multiple_of(RECOVERY_PROGRESS_EVERY))
+        .then(|| format!("recovery scan: {}/{} chunks read", p.chunks_done, p.chunks))
+}
+
 /// Blocks each incremental recovery scan re-reads behind its cursor (see `recover_claimed_jobs`).
 const RECOVERY_SCAN_OVERLAP: u64 = 64;
 
@@ -20079,6 +20100,7 @@ async fn recover_claimed_jobs(
     skip: &std::collections::HashSet<B256>,
     scan: Option<RecoveryScan>,
     witness_rt: Option<&Arc<witness::WitnessRuntime>>,
+    state: &zkminer_tui::state::SharedState,
 ) -> RecoveryPass {
     gc_unparsed_journal_entries(client, journal).await;
     // Reconcile everything the journal is tracking, PLUS any job this miner has
@@ -20104,10 +20126,39 @@ async fn recover_claimed_jobs(
     let mut next_scan = scan;
     let scanned = match client.head_block_cached().await {
         Ok(head) => match &next_scan {
-            None => client
-                .find_locked_jobs_in(head.saturating_sub(lookback_blocks), head)
-                .await
-                .map(|(ids, to)| (ids, to, true)),
+            None => {
+                // The full scan: up to ~12 chunks of 9,000 blocks at the default lookback, which
+                // on a slow or rate-limited RPC takes a while. Said as it goes, in the log and on
+                // the dashboard's status bar, so a start does not look hung.
+                let progress = |p: zkminer_chain::stake_logs::ScanProgress| {
+                    if let Some(line) = recovery_progress_line(&p) {
+                        tracing::info!("{line}");
+                    }
+                    if let Ok(mut s) = state.try_write() {
+                        s.recovery_scan = (p.chunks_done < p.chunks).then(|| {
+                            format!(
+                                "Recovering locks: blocks {}..{} ({}/{})",
+                                p.from, p.to, p.chunks_done, p.chunks
+                            )
+                        });
+                    }
+                };
+                let found = client
+                    .find_locked_jobs_in_with_progress(
+                        head.saturating_sub(lookback_blocks),
+                        head,
+                        &progress,
+                    )
+                    .await;
+                state.write().await.recovery_scan = None;
+                if let Ok((ids, _)) = &found {
+                    tracing::info!(
+                        "recovery scan done: {} job(s) this miner locked in the window",
+                        ids.len()
+                    );
+                }
+                found.map(|(ids, to)| (ids, to, true))
+            }
             // Overlapping the last RECOVERY_SCAN_OVERLAP blocks: the cursor moves to the head we
             // asked for, and a lagging replica can answer for less without an error.
             Some(sc) if head > sc.cursor => client
@@ -20807,6 +20858,26 @@ fn spawn_recovery_actions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The full recovery scan says its range at the start and its progress every few chunks.
+    #[test]
+    fn recovery_scan_progress_lines() {
+        let at = |done, chunks| zkminer_chain::stake_logs::ScanProgress {
+            from: 7_226_094,
+            to: 7_334_243,
+            chunks_done: done,
+            chunks,
+        };
+        let start = recovery_progress_line(&at(0, 13)).unwrap();
+        assert!(
+            start.contains("7226094..=7334243") && start.contains("13 chunk"),
+            "{start}"
+        );
+        assert_eq!(recovery_progress_line(&at(1, 13)), None);
+        assert!(recovery_progress_line(&at(4, 13)).unwrap().contains("4/13"));
+        assert!(recovery_progress_line(&at(8, 13)).is_some());
+        assert_eq!(recovery_progress_line(&at(13, 13)), None);
+    }
 
     /// `[prover] refuse_nonactive_programs` decides unless the variable is a readable yes/no,
     /// which overrides it either way; an unreadable value keeps the config's.

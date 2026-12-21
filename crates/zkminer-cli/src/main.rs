@@ -68,6 +68,9 @@ enum Commands {
         /// exit code 2
         #[arg(long)]
         ack: bool,
+        /// List every lock in the job journal: job id, lock deadline and state
+        #[arg(long)]
+        locks: bool,
         /// Read the chain as this prover address instead of the configured key's (no key needed;
         /// nothing is signed)
         #[arg(long)]
@@ -971,7 +974,11 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
     }
 
     match cli.command {
-        Commands::Status { ack, address } => commands::status::run(config_path, ack, address).await,
+        Commands::Status {
+            ack,
+            locks,
+            address,
+        } => commands::status::run(config_path, ack, locks, address).await,
         Commands::Stake {
             amount,
             dry_run,
