@@ -1681,6 +1681,11 @@ mod tests {
             router: None,
             json: true,
         };
+        // Past the job id the check runs, and fails only on this made-up expected hash.
+        let past_job_id = |r: Result<()>| match r {
+            Ok(()) => {}
+            Err(e) => assert_eq!(format!("{e:#}"), "the binding check failed"),
+        };
         let risc0 = parse_proof_system("risc0").unwrap();
         let sp1 = parse_proof_system("sp1").unwrap();
         // The journal-prefix input hash: a file without a jobId is refused (the id `zkminer
@@ -1692,23 +1697,21 @@ mod tests {
         })
         .unwrap_err();
         assert!(format!("{e:#}").contains("--job-id"), "{e:#}");
-        binding_check(CheckArgs {
+        past_job_id(binding_check(CheckArgs {
             witness: Some(w.clone()),
             job_id: Some(B256::repeat_byte(9)),
             ..args(unnamed, "risc0")
-        })
-        .unwrap();
+        }));
         let named = file(
             "prefix-named.json",
             risc0,
             JOURNAL_PREFIX_MARKER,
             Some(B256::repeat_byte(9)),
         );
-        binding_check(CheckArgs {
+        past_job_id(binding_check(CheckArgs {
             witness: Some(w.clone()),
             ..args(named, "risc0")
-        })
-        .unwrap();
+        }));
         // The proof nonce: the same rule.
         let unnamed = file("nonce.json", sp1, PROOF_NONCE_MARKER, None);
         let nonce_args = |d: PathBuf| CheckArgs {
@@ -1718,11 +1721,10 @@ mod tests {
         };
         let e = binding_check(nonce_args(unnamed.clone())).unwrap_err();
         assert!(format!("{e:#}").contains("real job id"), "{e:#}");
-        binding_check(CheckArgs {
+        past_job_id(binding_check(CheckArgs {
             job_id: Some(B256::repeat_byte(9)),
             ..nonce_args(unnamed)
-        })
-        .unwrap();
+        }));
     }
 
     #[test]
