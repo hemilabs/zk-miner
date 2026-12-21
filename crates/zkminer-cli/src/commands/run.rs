@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use zkminer_chain::client::ChainClient;
 use zkminer_chain::descriptor::{fetch_job_descriptor_checked, verify_descriptor_hash};
+use zkminer_chain::gas::fmt_eth;
 use zkminer_chain::jobs::ClaimOutcome;
 use zkminer_chain::monitor::{JobMonitor, MonitorEvent};
 use zkminer_config::wallet::load_signer;
@@ -4031,23 +4032,6 @@ fn fmt_hemi(wei: u128) -> String {
     let whole = wei / ONE_HEMI_WEI;
     let cents = (wei % ONE_HEMI_WEI) / (ONE_HEMI_WEI / 100);
     format!("{whole}.{cents:02}")
-}
-
-/// Render a wei amount as ETH with its unit, e.g. "0.0400 ETH" (gas balances are fractions of an
-/// ETH, so whole-ETH or raw-wei text tells the operator nothing): 4 decimals, 6 below 0.01 ETH so a
-/// small balance and a small need do not print the same. `up` rounds up (for an amount needed).
-fn fmt_eth(wei: u128, up: bool) -> String {
-    const ONE_ETH: u128 = 1_000_000_000_000_000_000;
-    let places: u32 = if wei < ONE_ETH / 100 { 6 } else { 4 };
-    let unit = ONE_ETH / 10u128.pow(places);
-    let units = wei / unit + u128::from(up && !wei.is_multiple_of(unit));
-    let scale = 10u128.pow(places);
-    format!(
-        "{}.{:0width$} ETH",
-        units / scale,
-        units % scale,
-        width = places as usize
-    )
 }
 
 /// Build the collateral-starvation warning.

@@ -375,11 +375,8 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
             ),
         ),
     }
-    // What the miner's own gas gate needs for one claim and its fulfil (see its ETH funds gate).
-    let max_fee = max_fee.max(zkminer_chain::client::MIN_PRIORITY_FEE_WEI);
-    let need = (client.fulfill_gas_limit as u128)
-        .saturating_mul(max_fee)
-        .saturating_add(300_000u128.saturating_mul(max_fee));
+    // What the miner's own gas gate needs for one claim and its fulfil (its ETH funds gate's figure).
+    let need = zkminer_chain::gas::claim_need(client.fulfill_gas_limit, max_fee, 0);
     match client.get_eth_balance().await {
         Ok(b) => {
             let have: u128 = b.try_into().unwrap_or(u128::MAX);

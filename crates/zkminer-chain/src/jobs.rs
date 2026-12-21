@@ -537,7 +537,7 @@ use zkminer_contracts::bindings::{
 // claimJob is a fixed, loop-free path measured at ~144k; 300k is >2x headroom, refunded if
 // unused. (releaseJob deliberately does NOT set one —
 // it is heavier and an under-provisioned OOG revert is treated as terminal → stranded.)
-const CLAIM_JOB_GAS_LIMIT: u64 = 300_000;
+pub(crate) const CLAIM_JOB_GAS_LIMIT: u64 = 300_000;
 
 /// Marker in the error text for "we cannot outbid the transaction resident at this
 /// nonce within the ratchet cap".

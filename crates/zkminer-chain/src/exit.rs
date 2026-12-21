@@ -153,6 +153,86 @@ pub fn explain_exit_revert(d: &Decoded) -> String {
     }
 }
 
+/// Which staking transaction a refusal is for: a few errors mean different things on the way in
+/// and on the way out, and call for different remedies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StakingOp {
+    /// The HEMI token's `approve` of the staking contract.
+    Approve,
+    /// Staking's `stake(prover, amount)`.
+    Stake,
+    /// An exit transaction ([`ExitTx`]).
+    Exit,
+}
+
+alloy::sol! {
+    /// The HEMI token's own errors (OpenZeppelin ERC-20, and SafeERC20 in Staking), which a stake
+    /// bubbles up from its `transferFrom`. Not in the router's error set.
+    #[derive(Debug)]
+    interface ITokenErrors {
+        error ERC20InsufficientBalance(address sender, uint256 balance, uint256 needed);
+        error ERC20InsufficientAllowance(address spender, uint256 allowance, uint256 needed);
+        error ERC20InvalidSpender(address spender);
+        error ERC20InvalidApprover(address approver);
+        error SafeERC20FailedOperation(address token);
+    }
+}
+
+/// HEMI for an amount the token reports in 256 bits (saturated: only shown).
+fn hemi256(v: U256) -> String {
+    hemi(u128::try_from(v).unwrap_or(u128::MAX))
+}
+
+/// Why the staking contract (or the HEMI token under it) refused `op`, for the operator, from the
+/// raw revert data: what it refused and what to do about it. The exits' reasons are
+/// [`explain_exit_revert`]'s.
+pub fn explain_staking_revert(op: StakingOp, data: &[u8]) -> String {
+    use alloy::sol_types::SolInterface;
+    use ITokenErrors::ITokenErrorsErrors as T;
+    if let Ok(t) = T::abi_decode(data) {
+        return match t {
+            T::ERC20InsufficientBalance(e) => format!(
+                "the wallet holds {} and the stake needs {}: get more HEMI to this address, or \
+                 stake less",
+                hemi256(e.balance),
+                hemi256(e.needed)
+            ),
+            T::ERC20InsufficientAllowance(e) => format!(
+                "the staking contract may take only {} of this wallet's HEMI and the stake needs \
+                 {}: the approve did not land (or was replaced); run the stake again",
+                hemi256(e.allowance),
+                hemi256(e.needed)
+            ),
+            T::ERC20InvalidSpender(_) => "the HEMI token refused a zero spender: check \
+                 [contracts] hemi_prove_staking in the config"
+                .into(),
+            T::ERC20InvalidApprover(_) => "the HEMI token refused this account as approver".into(),
+            T::SafeERC20FailedOperation(_) => "the HEMI token refused the transfer into the \
+                 staking contract: check the wallet's HEMI balance and the allowance"
+                .into(),
+        };
+    }
+    let d = decode(data);
+    match (op, &d) {
+        (StakingOp::Stake, Decoded::Hemi(E::Unauthorized(_))) => {
+            "only the prover itself may \
+             stake for its address, and this key is not that prover: check the wallet in the config"
+                .into()
+        }
+        (StakingOp::Stake, Decoded::Hemi(E::MaxTotalStakedExceeded(e))) => format!(
+            "the staking contract's cap on all stake together has no room for it (the total would \
+             be {} against a cap of {}): stake less, or wait for room",
+            hemi256(e.newTotal),
+            hemi256(e.max)
+        ),
+        (StakingOp::Stake | StakingOp::Approve, Decoded::Hemi(E::EnforcedPause(_))) => {
+            "the contract is paused: nothing can be staked until it is unpaused; try again later"
+                .into()
+        }
+        _ => explain_exit_revert(&d),
+    }
+}
+
 /// One of the exit transactions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitTx {
@@ -188,7 +268,7 @@ macro_rules! precheck {
             Err(e) => match revert_data_of(&e) {
                 Some(data) => Err(anyhow::Error::new(ExitRefused {
                     what: $what,
-                    reason: explain_exit_revert(&decode(&data)),
+                    reason: explain_staking_revert(StakingOp::Exit, &data),
                 })),
                 None => Err(anyhow::Error::new(e))
                     .with_context(|| format!("{}: pre-check failed", $what)),
@@ -387,5 +467,71 @@ mod tests {
         ));
         assert!(explain_exit_revert(&d).contains("unstake --cancel"));
         assert_eq!(fmt_unix(0), "1970-01-01 00:00 UTC");
+    }
+
+    /// A refused approve or stake says what the contract (or the token under it) refused and what
+    /// to do, from the raw revert data; an exit's reasons are unchanged.
+    #[test]
+    fn staking_refusals_are_explained_in_words() {
+        use alloy::sol_types::SolError;
+        const H: u128 = 1_000_000_000_000_000_000;
+        let prover = Address::repeat_byte(1);
+        let short = ITokenErrors::ERC20InsufficientBalance {
+            sender: prover,
+            balance: U256::from(40 * H),
+            needed: U256::from(100 * H),
+        }
+        .abi_encode();
+        let why = explain_staking_revert(StakingOp::Stake, &short);
+        assert!(
+            why.contains("40.00 HEMI") && why.contains("100.00 HEMI") && why.contains("stake less"),
+            "{why}"
+        );
+        let allowance = ITokenErrors::ERC20InsufficientAllowance {
+            spender: prover,
+            allowance: U256::ZERO,
+            needed: U256::from(100 * H),
+        }
+        .abi_encode();
+        assert!(
+            explain_staking_revert(StakingOp::Stake, &allowance).contains("run the stake again")
+        );
+        let unauthorized = IHemiProveErrors::Unauthorized {}.abi_encode();
+        assert!(
+            explain_staking_revert(StakingOp::Stake, &unauthorized).contains("only the prover"),
+            "{}",
+            explain_staking_revert(StakingOp::Stake, &unauthorized)
+        );
+        let cap = IHemiProveErrors::MaxTotalStakedExceeded {
+            newTotal: U256::from(1_100 * H),
+            max: U256::from(1_000 * H),
+        }
+        .abi_encode();
+        let why = explain_staking_revert(StakingOp::Stake, &cap);
+        assert!(
+            why.contains("1100.00 HEMI")
+                && why.contains("1000.00 HEMI")
+                && why.contains("stake less"),
+            "{why}"
+        );
+        // On the way out the same error means the cancel cannot count the request back.
+        assert!(explain_staking_revert(StakingOp::Exit, &cap).contains("stays pending"));
+        let paused = IHemiProveErrors::EnforcedPause {}.abi_encode();
+        assert!(explain_staking_revert(StakingOp::Approve, &paused).contains("paused"));
+        // Exit reasons come through as before.
+        let not_ready = IHemiProveErrors::UnstakeNotReady {
+            prover,
+            readyAt: U40::from(1_800_000_000u64),
+        }
+        .abi_encode();
+        assert_eq!(
+            explain_staking_revert(StakingOp::Exit, &not_ready),
+            explain_exit_revert(&decode(&not_ready))
+        );
+        // Nothing to go on: still a name, never an empty reason.
+        assert_eq!(
+            explain_staking_revert(StakingOp::Stake, &[]),
+            "revert without data"
+        );
     }
 }

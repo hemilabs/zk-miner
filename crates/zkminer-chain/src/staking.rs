@@ -1,6 +1,8 @@
 use alloy::primitives::{Address, U256};
 use anyhow::{Context, Result};
 
+use crate::exit::{explain_staking_revert, StakingOp};
+use crate::revert::revert_data_of;
 use crate::tx::TX_RECEIPT_TIMEOUT;
 use zkminer_contracts::bindings::{IHemiProveStaking, IERC20};
 
@@ -152,6 +154,14 @@ impl ChainClient {
                 // the job path. The match sits outside the tx_lock so the resync read never
                 // holds up concurrent senders.
                 self.resync_nonce().await.ok();
+                // A node that ran the call first (gas estimation) and saw it revert says why:
+                // nothing was broadcast.
+                if let Some(data) = revert_data_of(&e) {
+                    return Err(anyhow::Error::new(StakingRefused {
+                        what: "approve",
+                        reason: explain_staking_revert(StakingOp::Approve, &data),
+                    }));
+                }
                 return Err(e).context("Failed to send approve tx");
             }
         };
@@ -191,7 +201,23 @@ impl ChainClient {
         // Mined (success or revert) consumed the nonce.
         self.commit_nonce(nonce);
         if !receipt.status() {
-            anyhow::bail!("Approve transaction reverted");
+            // A receipt carries no revert data: run the same call again to learn why.
+            let why = match token
+                .approve(spender, amount)
+                .from(self.address)
+                .call()
+                .await
+            {
+                Ok(_) => MINED_REVERT_GONE.to_string(),
+                Err(e) => revert_data_of(&e).map_or_else(
+                    || format!("the call could not be re-run to say why: {e}"),
+                    |data| explain_staking_revert(StakingOp::Approve, &data),
+                ),
+            };
+            anyhow::bail!(
+                "the approve transaction {tx_hash:?} was mined but reverted (its gas is spent): \
+                 {why}"
+            );
         }
         tracing::info!(
             "HEMI token approval confirmed: {:?}",
@@ -232,6 +258,12 @@ impl ChainClient {
             Err(e) => {
                 self.abort_nonce(nonce);
                 self.resync_nonce().await.ok();
+                if let Some(data) = revert_data_of(&e) {
+                    return Err(anyhow::Error::new(StakingRefused {
+                        what: "stake",
+                        reason: explain_staking_revert(StakingOp::Stake, &data),
+                    }));
+                }
                 return Err(e).context("Failed to send stake tx");
             }
         };
@@ -271,7 +303,22 @@ impl ChainClient {
             };
         self.commit_nonce(nonce);
         if !receipt.status() {
-            anyhow::bail!("Stake transaction reverted");
+            let why = match staking
+                .stake(self.address, amount)
+                .from(self.address)
+                .call()
+                .await
+            {
+                Ok(_) => MINED_REVERT_GONE.to_string(),
+                Err(e) => revert_data_of(&e).map_or_else(
+                    || format!("the call could not be re-run to say why: {e}"),
+                    |data| explain_staking_revert(StakingOp::Stake, &data),
+                ),
+            };
+            anyhow::bail!(
+                "the stake transaction {tx_hash:?} was mined but reverted (its gas is spent, no \
+                 HEMI moved): {why}"
+            );
         }
         tracing::info!(
             "Staked {} HEMI: {:?}",
@@ -279,6 +326,33 @@ impl ChainClient {
             receipt.transaction_hash
         );
         Ok(())
+    }
+
+    /// Whether Staking would accept `stake(self, amount)` from this account now: `eth_call` from
+    /// our own address (a call without one comes from the zero address, which `stake` refuses
+    /// `Unauthorized` whatever the amount). `Err(StakingRefused)` says why not; nothing is sent.
+    /// A call that fails without revert data (the RPC) is not a refusal: `Ok`, and the send's own
+    /// gas estimate checks again.
+    pub async fn precheck_stake(&self, amount: u128) -> Result<()> {
+        let staking = IHemiProveStaking::new(self.hemi_prove_staking, &*self.provider);
+        match staking
+            .stake(self.address, amount)
+            .from(self.address)
+            .call()
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => match revert_data_of(&e) {
+                Some(data) => Err(anyhow::Error::new(StakingRefused {
+                    what: "stake",
+                    reason: explain_staking_revert(StakingOp::Stake, &data),
+                })),
+                None => {
+                    tracing::warn!("stake pre-check could not run ({e}); sending the stake anyway");
+                    Ok(())
+                }
+            },
+        }
     }
 
     /// Revoke a previously granted allowance by setting it to zero.
@@ -319,6 +393,28 @@ impl ChainClient {
             );
         }
 
+        // Pre-flight: the ETH for the approve, the stake and a possible revoke. Short, the approve
+        // would land and the stake be refused for gas, leaving the allowance behind with no ETH
+        // to revoke it.
+        let (_, max_fee) = self.base_fees().await;
+        let gas_need = crate::gas::stake_flow_need(max_fee);
+        let eth: u128 = self
+            .get_eth_balance()
+            .await
+            .context("Failed to read the ETH balance before staking")?
+            .try_into()
+            .unwrap_or(u128::MAX);
+        if eth < gas_need {
+            anyhow::bail!(
+                "Not enough ETH for gas: {} holds {}, and approving and staking can take up to {} \
+                 at today's fees. Nothing was sent: send ETH to {} and try again.",
+                self.address,
+                crate::gas::fmt_eth(eth, false),
+                crate::gas::fmt_eth(gas_need, true),
+                self.address,
+            );
+        }
+
         let current_allowance = self
             .get_hemi_allowance(self.address, self.hemi_prove_staking)
             .await?;
@@ -334,7 +430,13 @@ impl ChainClient {
             false
         };
 
-        match self.stake(amount).await {
+        // Ask Staking first, now that the allowance is in place: a refusal is explained and costs
+        // no stake transaction (the revoke below still cleans up an approve made here).
+        let staked = match self.precheck_stake(amount).await {
+            Ok(()) => self.stake(amount).await,
+            Err(refused) => Err(refused),
+        };
+        match staked {
             Ok(()) => Ok(()),
             Err(stake_err) => {
                 // `await_receipt` returns None for "not observed" — an RPC hiccup or a 429 —
@@ -392,6 +494,32 @@ impl ChainClient {
         }
     }
 }
+
+/// What [`ChainClient::approve_hemi_token`] and [`ChainClient::stake`] say of a mined revert whose
+/// call succeeds when it is run again.
+const MINED_REVERT_GONE: &str = "the same call succeeds now, so what refused it has changed \
+     since (another transaction of this account, or the contract's state): check `zkminer status` \
+     and try again";
+
+/// The contract refused a staking transaction before it was broadcast (an `eth_call` pre-check, or
+/// the node's gas estimate): what it refused, in words. The transaction itself was not sent.
+#[derive(Debug, Clone)]
+pub struct StakingRefused {
+    pub what: &'static str,
+    pub reason: String,
+}
+
+impl std::fmt::Display for StakingRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the contract refused the {}: {} (the {} was not sent)",
+            self.what, self.reason, self.what
+        )
+    }
+}
+
+impl std::error::Error for StakingRefused {}
 
 /// The stake tx was accepted by the node but no receipt was observed within the timeout.
 ///

@@ -884,6 +884,11 @@ async fn setup_stake_async(state: SharedState, chain_client: std::sync::Arc<Opti
             s.setup_status
                 .refresh_from_balances(eth, hemi, stake.as_ref());
             s.add_log(LogLevel::Success, "Staked 100 HEMI");
+            drop(s);
+            // Staked, but every claim would be held for gas: say so beside the stake.
+            if let Some(warning) = client.eth_short_of_a_claim().await {
+                state.write().await.add_log(LogLevel::Warn, warning);
+            }
         }
         Err(e) => {
             let mut s = state.write().await;

@@ -196,6 +196,11 @@ pub async fn run(
         }
         Err(e) => println!("(staked, but could not re-read stake info: {e:#})"),
     }
+    // Staked, but a miner on this key would hold every claim for gas: say so now, not at `run`.
+    if let Some(warning) = client.eth_short_of_a_claim().await {
+        println!();
+        println!("WARNING: {warning}");
+    }
     Ok(())
 }
 
