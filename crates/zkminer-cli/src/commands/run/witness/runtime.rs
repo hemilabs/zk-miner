@@ -765,6 +765,8 @@ struct ChainGateInput {
     form: SubmissionForm,
     /// The job's `fulfillmentTimeout`: a lock taken now ends `window` + grace from now.
     window: u64,
+    /// The job's `callbackGasLimit` (a Keccak STARK job's terms price its callback's gas).
+    callback_gas_limit: u32,
     /// The simulation's expected CPU seconds, for the pre-simulation reservation.
     expected_simulation_secs: f64,
 }
@@ -2746,12 +2748,14 @@ impl WitnessRuntime {
             // the DA backlog, the uploader keys) before anything runs for it, and its modelled
             // on-chain cost (the claim, the session and the fulfil) replaces the gas term.
             let keccak = match keccak_stark_id(g.proof_system_id) {
-                Some(ps) => Some(self.keccak_terms(ps, &g.descriptor, None).await.map_err(
-                    |(r, why)| {
-                        tracing::info!("witness job {}: {why}", short(g.job_id));
-                        r
-                    },
-                )?),
+                Some(ps) => Some(
+                    self.keccak_terms(ps, &g.descriptor, None, g.callback_gas_limit)
+                        .await
+                        .map_err(|(r, why)| {
+                            tracing::info!("witness job {}: {why}", short(g.job_id));
+                            r
+                        })?,
+                ),
                 None => None,
             };
             let (_, max_fee) = self.client.base_fees().await;
@@ -2783,28 +2787,38 @@ impl WitnessRuntime {
     /// on-chain cost and the time it needs after the proof (the CPU unit's stage and the upload) and
     /// for the sessions ahead of it. `journal`: the simulated one (`None` before the simulation:
     /// priced as the smallest fulfil, as an unmeasured inline job is). A hold is a deferral of this
-    /// host's (`NotAdmitted`), a fulfil over the cap the job's (`FulfilDaTooLarge`).
+    /// host's (`NotAdmitted`), a fulfil over the cap the job's (`FulfilDaTooLarge`). The cost
+    /// includes the gas its callback may burn (`callback_gas_limit`, the job's `callbackGasLimit`).
     async fn keccak_terms(
         &self,
         ps: ProofSystem,
         d: &JobDescriptor,
         journal: Option<&[u8]>,
+        callback_gas_limit: u32,
     ) -> Result<run::pq_gate::ClaimTerms, (SkipReason, String)> {
-        self.keccak_terms_priced(ps, d, journal, None)
-            .await
-            .map(|(terms, _)| terms)
+        self.keccak_terms_priced(
+            ps,
+            d,
+            journal,
+            None,
+            run::pq_gate::callback_gas(callback_gas_limit),
+        )
+        .await
+        .map(|(terms, _)| terms)
     }
 
     /// [`Self::keccak_terms`], with the hash job they were priced for (the sessions ahead of it
     /// and whether its claim rides a staged one): what the lock re-checks as it notes its claim.
     /// `own_job`: a held lock pricing a new claim of its own, whose entry in the lock table (still
-    /// under its old claim) is neither a session ahead of it nor a stage it rides.
+    /// under its old claim) is neither a session ahead of it nor a stage it rides. `callback_gas`:
+    /// what the cost counts for the job's callback (0 where only the windows are read).
     async fn keccak_terms_priced(
         &self,
         ps: ProofSystem,
         d: &JobDescriptor,
         journal: Option<&[u8]>,
         own_job: Option<B256>,
+        callback_gas: u64,
     ) -> Result<(run::pq_gate::ClaimTerms, run::pq_gate::HashJob), (SkipReason, String)> {
         use run::pq_gate;
         let readings = pq_gate::readings(&self.client).await;
@@ -2829,6 +2843,7 @@ impl WitnessRuntime {
                 Some(j) => pq_gate::claim_in_flight_besides_job(c, j),
                 None => pq_gate::claim_in_flight(c),
             }),
+            callback_gas,
         };
         let now = chrono::Utc::now().timestamp();
         pq_gate::warn_rate_expiring(now);
@@ -3232,6 +3247,7 @@ impl WitnessRuntime {
             caller,
             form: fetched.form.clone(),
             window: rec.fulfillment_timeout,
+            callback_gas_limit: rec.callback_gas_limit,
             expected_simulation_secs: f64::from(self.witness.builder_clamps.seconds.min(60)),
         };
 
@@ -3425,7 +3441,10 @@ impl WitnessRuntime {
             // cost, the time after its proof (the CPU unit's stage and the upload), which the window
             // must hold beside the proof, and the sessions ahead of it, which it must hold too.
             let keccak = match keccak_ps {
-                Some(ps) => Some(self.keccak_terms(ps, d, Some(&c.journal)).await?),
+                Some(ps) => Some(
+                    self.keccak_terms(ps, d, Some(&c.journal), rec.callback_gas_limit)
+                        .await?,
+                ),
                 None => None,
             };
             if let Some(t) = &keccak {
@@ -3673,7 +3692,10 @@ impl WitnessRuntime {
     ) -> Result<(), (SkipReason, String)> {
         let claim = keccak_claim_key(ps, d.programId, journal);
         for _ in 0..2 {
-            let (terms, job) = self.keccak_terms_priced(ps, d, Some(journal), None).await?;
+            // Its windows and the sessions ahead (the cost was judged at the claim gate).
+            let (terms, job) = self
+                .keccak_terms_priced(ps, d, Some(journal), None, 0)
+                .await?;
             // What comes before the stage: a claim that queued for its card waits for it, behind
             // the witness proofs booked there, and then proves on it, as `take_card` judged it with
             // the gate's post-proof time; the re-priced time is checked on top of that, not of
@@ -5201,7 +5223,7 @@ impl WitnessRuntime {
             Some(ps) => {
                 // Without this lock's own entry, which the table still holds under the old claim.
                 match self
-                    .keccak_terms_priced(ps, &l.descriptor, Some(&dv.journal), Some(jid))
+                    .keccak_terms_priced(ps, &l.descriptor, Some(&dv.journal), Some(jid), 0)
                     .await
                 {
                     Ok((t, _)) => Some((ps, t.window_secs)),

@@ -11581,6 +11581,8 @@ async fn miner_brain(
                     fact_exists,
                     ahead: pq_gate::unverified_claims_besides(pq_claim_key),
                     own_claim_in_flight: pq_claim_key.is_some_and(pq_gate::claim_in_flight),
+                    // The job's callbackGasLimit is not read here: priced at the most it can be.
+                    callback_gas: pq_gate::CALLBACK_GAS_CEILING,
                 };
                 pq_priced_on = Some((hash_job.ahead, hash_job.own_claim_in_flight));
                 let now = chrono::Utc::now().timestamp();

@@ -193,6 +193,20 @@ pub(super) fn session_txs(band: Band, bound: bool) -> Vec<Tx> {
     txs
 }
 
+/// The most gas a job's callback can be given: `callbackGasLimit` is fixed at submit, 0 meaning
+/// 200k, else 50k–500k (the router's F4).
+pub(super) const CALLBACK_GAS_CEILING: u64 = 500_000;
+
+/// The gas a fulfil's callback may burn on the prover's account, from the job's `callbackGasLimit`
+/// (0 meaning 200k), as `fulfill_gas_formula` counts it.
+pub(super) fn callback_gas(callback_gas_limit: u32) -> u64 {
+    if callback_gas_limit == 0 {
+        200_000
+    } else {
+        u64::from(callback_gas_limit)
+    }
+}
+
 /// The fulfil of a hash job whose journal and submitter-set bytes (input, extras) come to
 /// `payload_bytes` besides the measured fulfil's eight.
 pub(super) fn fulfil_tx(hybrid: bool, payload_bytes: usize) -> Tx {
@@ -755,6 +769,10 @@ pub(super) struct HashJob {
     /// Claims ahead of it (unverified, besides its own) and whether its own is staged by a lock.
     pub ahead: usize,
     pub own_claim_in_flight: bool,
+    /// The gas its callback may burn on the fulfil ([`callback_gas`]; [`CALLBACK_GAS_CEILING`]
+    /// where its limit is not read), priced on the fulfil: the requester sets it, and a callback that
+    /// burns it all is paid by the prover.
+    pub callback_gas: u64,
 }
 
 /// Why a hash job is not claimed now: a short kind (the decline tally's reason) and the detail.
@@ -879,7 +897,11 @@ pub(super) fn claim_terms(
             bytes: CLAIM_BYTES,
             uploader: false,
         },
-        fulfil_tx(job.hybrid, payload),
+        {
+            let mut fulfil = fulfil_tx(job.hybrid, payload);
+            fulfil.gas = fulfil.gas.saturating_add(job.callback_gas);
+            fulfil
+        },
     ];
     if !job.fact_exists {
         txs.extend(session.iter().copied());
@@ -1290,7 +1312,37 @@ mod tests {
             fact_exists: false,
             ahead: 0,
             own_claim_in_flight: false,
+            callback_gas: callback_gas(0),
         }
+    }
+
+    /// The callback gas the requester set is priced on the fulfil: a larger limit costs more.
+    #[test]
+    fn the_callback_gas_is_priced_on_the_fulfil() {
+        let now = 1_900_000_000;
+        let terms = |j: HashJob| {
+            claim_terms(
+                j,
+                &readings(Backlog::Known(0)),
+                &cfg(),
+                &Seen::default(),
+                now,
+                16,
+                1,
+            )
+            .unwrap()
+            .cost
+        };
+        let default = terms(job());
+        let most = terms(HashJob {
+            callback_gas: callback_gas(500_000),
+            ..job()
+        });
+        assert_eq!(most.gas, default.gas + 300_000);
+        assert!(most.hemi_wei > default.hemi_wei);
+        assert_eq!(callback_gas(0), 200_000);
+        assert_eq!(callback_gas(50_000), 50_000);
+        assert_eq!(callback_gas(500_000), CALLBACK_GAS_CEILING);
     }
 
     /// No hash claim that needs a session while no uploader key holds a session's worth, or while
