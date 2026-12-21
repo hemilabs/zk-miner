@@ -5407,7 +5407,7 @@ impl WitnessRuntime {
         let keccak = keccak_stark_id(l.descriptor.proofSystemId);
         // Today's Groth16 seal (`risczero.groth16.v1` and the hybrid's Groth16 leg); a single-leg
         // Keccak STARK proof has none (its fulfil carries the adapter's selector).
-        let mut seal = if keccak.is_none_or(|p| p.carries_risc0_groth16()) {
+        let seal = if keccak.is_none_or(|p| p.carries_risc0_groth16()) {
             let selector = run::risc0_seal_selector();
             let mut seal = Vec::with_capacity(selector.len() + proof.seal.len());
             seal.extend_from_slice(&selector);
@@ -5433,11 +5433,53 @@ impl WitnessRuntime {
                     hex::encode(selector)
                 );
             }
-            seal = self
-                .keccak_stark_stage(l, ps, &proof, seal, proof_defect.clone())
-                .await?;
+            // The verifier refusing the fulfil while the registry holds no fact for the claim (an
+            // endpoint that answered for a fact not there, a reorg of the fact's block) is no fault
+            // of the proof: the session is staged again, once, and the fulfil retried.
+            let mut restaged = false;
+            loop {
+                let staged = self
+                    .keccak_stark_stage(l, ps, &proof, seal.clone(), proof_defect.clone())
+                    .await?;
+                match self
+                    .send_fulfil(l, &proof, staged, proof_defect.clone())
+                    .await
+                {
+                    Err(e) if !restaged && e.downcast_ref::<KeccakFactMissing>().is_some() => {
+                        tracing::warn!(
+                            "witness lock {}: the verifier refused the fulfil and the Facts \
+                             registry holds no fact for its claim: staging its session again",
+                            short(jid)
+                        );
+                        restaged = true;
+                    }
+                    r => return r,
+                }
+            }
         }
         self.send_fulfil(l, &proof, seal, proof_defect).await
+    }
+
+    /// Whether the Facts registry holds the fact for the claim `proof` proves under `ps` (read at
+    /// the head); `None` when it cannot be read or `ps` has no verified route.
+    async fn keccak_fact_held(
+        &self,
+        l: &LockCtx,
+        ps: ProofSystem,
+        proof: &ProofOutput,
+    ) -> Option<bool> {
+        let route = run::keccak_stark_route(ps)?;
+        let claim = run::pq::claim_digest(l.descriptor.programId, &proof.journal);
+        match zkminer_chain::pq_session::verified_at(&self.client, route.facts, claim, None).await {
+            Ok(block) => Some(block != 0),
+            Err(e) => {
+                tracing::warn!(
+                    "witness lock {}: reading the Keccak STARK fact for claim {claim}: {e:#}",
+                    short(l.job_id)
+                );
+                None
+            }
+        }
     }
 
     /// The fulfil itself, once its `proofBytes` (`seal`) are final: see [`Self::fulfil`].
@@ -5565,6 +5607,31 @@ impl WitnessRuntime {
                 {
                     Ok(false) => {
                         clear_submitting("verifier rejected the proof — releasing").await;
+                        // A Keccak STARK adapter checks the Facts registry for the claim the host
+                        // computed and the CPU unit and the host check already proved: a refusal
+                        // without the fact is the session's (staged again by the caller, once), and
+                        // with it the single leg has nothing of the proof's left to refuse. Only the
+                        // hybrid's Groth16 leg can then be the proof's.
+                        if let Some(ps) = keccak_stark_id(psid) {
+                            let held = self.keccak_fact_held(l, ps, proof).await;
+                            match keccak_verifier_refusal(held, ps.carries_risc0_groth16()) {
+                                KeccakRefusal::FactMissing => {
+                                    l.failure =
+                                        Some(LockFailure::host(PostLockFailureClass::GasOrRpc));
+                                    return Err(anyhow::Error::new(KeccakFactMissing));
+                                }
+                                KeccakRefusal::Host => {
+                                    l.failure =
+                                        Some(LockFailure::host(PostLockFailureClass::GasOrRpc));
+                                    bail!(
+                                        "fulfil rejected by the Keccak STARK verifier (VerifierCallFailed, \
+                                         no governance cause; the fact for its claim {}); releasing",
+                                        if held.is_some() { "is held" } else { "could not be read" }
+                                    );
+                                }
+                                KeccakRefusal::Proof => {}
+                            }
+                        }
                         l.failure = proof_defect.clone();
                         bail!("fulfil rejected by the verifier (VerifierCallFailed, no governance cause); releasing");
                     }
@@ -6482,6 +6549,44 @@ impl PipelineHooks for Hooks {
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
+/// A Keccak STARK fulfil the verifier refused while the Facts registry holds no fact for its claim:
+/// [`WitnessRuntime::fulfil`] stages the session again (once) and retries; past that the lock is
+/// released as the host's (`GasOrRpc`), never the proof's.
+#[derive(Debug)]
+struct KeccakFactMissing;
+
+impl std::fmt::Display for KeccakFactMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "fulfil rejected by the Keccak STARK verifier (VerifierCallFailed, no governance \
+             cause) and the Facts registry holds no fact for its claim; releasing",
+        )
+    }
+}
+
+impl std::error::Error for KeccakFactMissing {}
+
+/// How a Keccak STARK fulfil's `VerifierCallFailed` with no governance cause is judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeccakRefusal {
+    /// The fact is not held: the session's, staged again.
+    FactMissing,
+    /// The host's (the fact unreadable, or held for a single leg, which checks nothing else).
+    Host,
+    /// The hybrid's Groth16 leg, with the fact held: the proof's.
+    Proof,
+}
+
+/// [`KeccakRefusal`] from whether the fact is held (`None`: unreadable) and whether the proof
+/// system carries a Groth16 leg.
+fn keccak_verifier_refusal(fact_held: Option<bool>, groth16_leg: bool) -> KeccakRefusal {
+    match (fact_held, groth16_leg) {
+        (Some(false), _) => KeccakRefusal::FactMissing,
+        (Some(true), true) => KeccakRefusal::Proof,
+        _ => KeccakRefusal::Host,
+    }
+}
+
 /// The SP1 execute worker `bin`'s build id (`sp1/<sdk>/<worker>`), from its handshake in the execute
 /// worker's sandbox with the SP1 flavour's limits, asked before any guest ran in it; refused unless
 /// it answers as the SP1 worker (the risc0 CPU worker answers the same handshake). Windows: the
@@ -7006,6 +7111,22 @@ mod tests {
         assert!(lock(&rt.sp1_execute_build).is_none(), "not served");
         rt.witness.sp1_execute_binary = Some(dir.path().join("missing"));
         assert_eq!(rt.sp1_execute_worker(dir.path()).await, None);
+    }
+
+    /// A Keccak STARK fulfil refused by its verifier is the proof's only when the fact is held and
+    /// the hybrid's Groth16 leg is left to refuse; a missing fact is the session's, staged again.
+    #[test]
+    fn a_keccak_verifier_refusal_is_the_proofs_only_with_the_fact_held() {
+        use KeccakRefusal::*;
+        assert_eq!(keccak_verifier_refusal(Some(false), false), FactMissing);
+        assert_eq!(keccak_verifier_refusal(Some(false), true), FactMissing);
+        assert_eq!(keccak_verifier_refusal(Some(true), false), Host);
+        assert_eq!(keccak_verifier_refusal(None, false), Host);
+        assert_eq!(keccak_verifier_refusal(None, true), Host);
+        assert_eq!(keccak_verifier_refusal(Some(true), true), Proof);
+        assert!(anyhow::Error::new(KeccakFactMissing)
+            .downcast_ref::<KeccakFactMissing>()
+            .is_some());
     }
 
     fn gpu_failure(slot: &str) -> LockFailure {
