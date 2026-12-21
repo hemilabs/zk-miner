@@ -2212,6 +2212,7 @@ key. The rows marked *(broker file)* below are keys of that file.
 | `[egress] near_hop_limit` | 2 (2..=16) | Hop limit of the probes sent right before each connection under the floor (at `N`, `N+1`, `N+2`); far only on a router's "time exceeded" past the limit, anything else refused |
 | `[egress] doh_resolvers` | Cloudflare, Google, Quad9 | DNS-over-HTTPS resolvers for requester names: https URLs with a public IP-literal host |
 | `[witness] builder_binary`, `execute_binary`, `execute_memory_bytes`; `[broker] binary`, `memory_bytes` | next to `zkminer`; 10 GiB; 1 GiB | Sandboxed binaries and their memory caps |
+| `[witness] sp1_execute_binary`, `sp1_execute_memory_bytes` | `zkminer-prove-sp1` next to `zkminer`; 16 GiB | The SP1 jobs' execute worker (its `--witness-execute` mode, in the execute worker's sandbox) and its memory cap |
 
 ## 20. Operations
 

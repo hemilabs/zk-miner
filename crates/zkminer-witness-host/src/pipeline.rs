@@ -68,7 +68,9 @@ use zkminer_contracts::bindings::JobDescriptor;
 use zkminer_prover::witness_exec::CgroupSpec;
 #[cfg(windows)]
 use zkminer_prover::witness_exec::ExecSpec;
-use zkminer_prover::witness_exec::{run_witness_execute, witness_execute_build, WitnessExecError};
+use zkminer_prover::witness_exec::{
+    run_witness_execute, witness_execute_build, ExecFlavour, WitnessExecError,
+};
 use zkminer_prover_protocol::{
     sys_rand, WitnessExecuteFailure, WitnessExecuteRequest, WitnessExecuteResponse,
     GUEST_EXIT_HALTED, RISC0_JOB_PO2_MAX, RISC0_JOB_PO2_MIN,
@@ -166,15 +168,17 @@ pub fn host_maxima(
 }
 
 /// The `pids.max` of an execute cgroup: the worker runs in two tasks (its main thread and the
-/// executor's segment thread); the rest is slack.
-pub const EXECUTE_PIDS_MAX: u32 = 4;
+/// executor's segment thread); the rest is slack. The SP1 worker's: [`SP1_EXECUTE_PIDS_MAX`].
+pub const EXECUTE_PIDS_MAX: u32 = ExecFlavour::Risc0.pids_max();
+/// The `pids.max` of an SP1 execute cgroup ([`ExecFlavour::pids_max`]): a few runtime threads.
+pub const SP1_EXECUTE_PIDS_MAX: u32 = ExecFlavour::Sp1.pids_max();
 /// The `cpu.weight` of simulation sandboxes (§10.2: a low-priority cgroup).
 pub const SIMULATION_CPU_WEIGHT: u32 = 20;
 /// [`SIMULATION_CPU_WEIGHT`] on a Windows job object's CPU weight scale (1–9, 5 the default):
 /// low priority, as a fifth of a cgroup's default 100 is.
 pub const SIMULATION_CPU_WEIGHT_WINDOWS: u32 = 2;
 /// `memory.max` of the execute worker's build handshake (it loads its binary and answers).
-const EXECUTE_BUILD_MEMORY_BYTES: u64 = 256 << 20;
+pub(crate) const EXECUTE_BUILD_MEMORY_BYTES: u64 = 256 << 20;
 /// The longest diagnostic text a [`Skip`] carries.
 pub const MAX_DETAIL_BYTES: usize = 4_096;
 /// How often a fired abort token re-sends `cgroup.kill` until the execute worker is gone (the
@@ -303,6 +307,19 @@ pub trait PipelineHooks: Send + Sync {
 /// `Hello` (or a witness execute's response) names them.
 pub fn risc0_build_id(sdk_version: &str, worker_version: &str) -> String {
     format!("risc0/{sdk_version}/{worker_version}")
+}
+
+/// [`risc0_build_id`] for the SP1 worker: `sp1/<sdk>/<worker>`.
+pub fn sp1_build_id(sdk_version: &str, worker_version: &str) -> String {
+    format!("sp1/{sdk_version}/{worker_version}")
+}
+
+/// The build id of an execute worker of `flavour` ([`risc0_build_id`], [`sp1_build_id`]).
+pub fn execute_build_id(flavour: ExecFlavour, sdk_version: &str, worker_version: &str) -> String {
+    match flavour {
+        ExecFlavour::Risc0 => risc0_build_id(sdk_version, worker_version),
+        ExecFlavour::Sp1 => sp1_build_id(sdk_version, worker_version),
+    }
 }
 
 /// Where in the pipeline a job was skipped.
@@ -1132,6 +1149,33 @@ pub async fn execute_worker_build(
     cgroup_root: &Path,
     timeout: Duration,
 ) -> Result<String, String> {
+    execute_worker_build_of(ExecFlavour::Risc0, binary, cgroup_root, timeout).await
+}
+
+/// [`execute_worker_build`] for the execute worker of `flavour` (the SP1 worker for
+/// [`ExecFlavour::Sp1`], in its flavour's cgroup limits), named by [`execute_build_id`].
+pub async fn execute_worker_build_of(
+    flavour: ExecFlavour,
+    binary: &Path,
+    cgroup_root: &Path,
+    timeout: Duration,
+) -> Result<String, String> {
+    let build = execute_worker_build_frame(flavour, binary, cgroup_root, timeout).await?;
+    Ok(execute_build_id(
+        flavour,
+        &build.sdk_version,
+        &build.worker_version,
+    ))
+}
+
+/// The build handshake of `binary` (an execute worker of `flavour`) on a thread of its own: what
+/// [`execute_worker_build_of`] names.
+async fn execute_worker_build_frame(
+    flavour: ExecFlavour,
+    binary: &Path,
+    cgroup_root: &Path,
+    timeout: Duration,
+) -> Result<zkminer_prover_protocol::WitnessExecuteBuild, String> {
     static N: AtomicU64 = AtomicU64::new(0);
     #[cfg(target_os = "linux")]
     let spec = CgroupSpec {
@@ -1141,10 +1185,13 @@ pub async fn execute_worker_build(
             N.fetch_add(1, Ordering::Relaxed)
         ),
         memory_max: EXECUTE_BUILD_MEMORY_BYTES,
-        pids_max: EXECUTE_PIDS_MAX,
+        pids_max: flavour.pids_max(),
         cpu_max: None,
         cpu_weight: SIMULATION_CPU_WEIGHT,
     };
+    // Windows: a job is held to one process, whatever its threads.
+    #[cfg(windows)]
+    let _ = flavour;
     #[cfg(windows)]
     let spec = ExecSpec {
         name: format!(
@@ -1166,11 +1213,9 @@ pub async fn execute_worker_build(
             let _ = (root, tx.send(witness_execute_build(&binary, spec, timeout)));
         })
         .map_err(|e| format!("spawning the execute build thread: {e}"))?;
-    let build = rx
-        .await
+    rx.await
         .map_err(|_| "the execute build thread is gone".to_string())?
-        .map_err(|e| format!("{e}"))?;
-    Ok(risc0_build_id(&build.sdk_version, &build.worker_version))
+        .map_err(|e| format!("{e}"))
 }
 
 /// Why an execute produced no response: the verdict the pipeline gives it, and what the worker's
