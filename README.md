@@ -811,6 +811,30 @@ zkminer withdraw              # 7 days after an unstake: withdraw it, and any pa
 the miner running on the key, which risks displacing a pending fulfil). `zkminer --help` lists the
 rest (`simulate`, `witness`, `artifact`, `sp1-metal`).
 
+### How much to stake
+
+A claim locks the job's collateral at its maximum price, `max(ceil(max price x rate / 10,000),
+floor)`, where the floor is the deployment's `MIN_COLLATERAL_AMOUNT` (100 HEMI on 743111). At the
+usual 150% rate a job with a maximum price up to 66 HEMI locks the floor; most testnet jobs do. The
+collateral caps (see the notes below) let the jobs held at once lock at most half the stake, but
+never less than the floor, so one job fits a stake of the floor, and from two jobs at once the stake
+must be twice what they lock:
+
+| GPUs (jobs at once) | Stake, jobs at the 100 HEMI floor |
+|---|---|
+| 1 | 100 HEMI |
+| 2 | 400 HEMI |
+| 3 | 600 HEMI |
+| 4 | 800 HEMI |
+| each GPU more | +200 HEMI |
+
+Dearer jobs lock more: at a 150 HEMI lock, one job needs 300 HEMI and two need 600. With other
+`max_locked_stake_fraction` or `ZKMINER_MAX_JOB_COLLATERAL_FRACTION` values the figures change:
+`zkminer status` prints them for your settings, with how many jobs your stake holds at once and the
+`zkminer stake` for one more; `stake --dry-run` shows the change; the setup wizard offers the figure
+for the GPUs it found; and when the stake-wide cap holds claims back, the dashboard names the
+`zkminer stake` that lifts it.
+
 `run --watch-only` runs every check up to the claim against the live market and logs each
 job's verdict instead of claiming it: `WATCH <job>: WOULD CLAIM at …` for a job this miner
 would take, and for every open job, what its descriptor, measurement, journal binding and

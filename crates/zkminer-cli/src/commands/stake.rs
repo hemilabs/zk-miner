@@ -67,6 +67,46 @@ pub(crate) fn parse_hemi(s: &str) -> Result<u128> {
     Ok(wei)
 }
 
+/// The collateral rate the guidance assumes for a job (150%, the adapters' default): a job locks the
+/// floor up to `floor x 10,000 / this` of maximum price.
+const USUAL_COLLATERAL_BPS: u128 = 15_000;
+
+/// What a stake buys at the deployment's `floor` (H21), from the miner's own caps
+/// (`collateral::stake_for_slots_under`): how many jobs `total_staked` lets it hold at once, the stake
+/// for one to four GPUs, and what to stake for one more. Lines for `status` and `stake --dry-run`.
+pub(crate) fn stake_guidance(total_staked: u128, floor: u128, stake_fraction: f64) -> Vec<String> {
+    use super::run::collateral;
+    if floor == 0 {
+        return Vec::new();
+    }
+    let (job, stake) = collateral::advice_policies(stake_fraction, floor);
+    let for_n = |n: usize| collateral::stake_for_slots_under(n, floor, job, stake);
+    let now = collateral::slots_for_stake(total_staked, floor, job, stake);
+    let mut lines = vec![
+        format!(
+            "Jobs at once:       {now} at the {} HEMI floor (what the stake and the lock caps admit)",
+            fmt_hemi(floor)
+        ),
+        format!(
+            "Stake for GPUs:     1: {}, 2: {}, 3: {}, 4: {} HEMI (a job locks the floor up to a {} \
+             HEMI maximum price at {}%; dearer jobs lock more)",
+            fmt_hemi(for_n(1)),
+            fmt_hemi(for_n(2)),
+            fmt_hemi(for_n(3)),
+            fmt_hemi(for_n(4)),
+            fmt_hemi(collateral::floor_price_limit(floor, USUAL_COLLATERAL_BPS)),
+            USUAL_COLLATERAL_BPS / 100,
+        ),
+    ];
+    let more = for_n(now + 1).saturating_sub(total_staked);
+    lines.push(format!(
+        "For {} at once:     `zkminer stake {}`",
+        now + 1,
+        zkminer_chain::staking::fmt_hemi_ceil(more)
+    ));
+    lines
+}
+
 pub async fn run(
     config_path: Option<&Path>,
     amount: String,
@@ -106,27 +146,40 @@ pub async fn run(
         // Do NOT eth_call the stake as a "check": `stake` is access-controlled, and a call
         // without an explicit `from` is made from the zero address, so it reverts
         // Unauthorized() even when the real transaction would succeed. A pre-flight that
-        // fails on every healthy input is worse than none.
-        if let Some(b) = &before {
-            if per_claim > 0 {
-                let now = b.available_collateral / per_claim;
-                let after = (b.available_collateral.saturating_add(wei)) / per_claim;
-                // Quote this the way `status` does — as a ceiling at the contract floor,
-                // never as a bare before->after count. A real claim locks the auction
-                // max_price, which has run 5-15x the 10 HEMI minimum, so the bare number
-                // reads "healthy" on precisely the wallet that is starving. An operator
-                // dry-running before committing would conclude the miner's warning is
-                // bogus and under-stake.
-                println!(
-                    "Fundable claims: <= {now} -> <= {after}, at the {} HEMI contract minimum.",
-                    fmt_hemi(per_claim)
-                );
-                println!(
-                    "These are UPPER BOUNDS, not a forecast: a claim locks the auction \
-                     max_price, so the real number is lower — often several times lower. \
-                     Size the stake from the shortfall the miner reports, not from this line."
-                );
+        // fails on every healthy input is worse than none. (The real stake is pre-checked from
+        // the prover's own address once its approve has landed: `approve_and_stake`.)
+        //
+        // What the stake buys, before and after, from the caps the miner applies: a claim locks at
+        // least the floor (`per_claim`, 100 HEMI on 743111), and from two jobs at once the stake
+        // must be twice what they lock.
+        if per_claim > 0 {
+            let staked = before.as_ref().map_or(0, |b| b.total_staked);
+            let (job, stake) = super::run::collateral::advice_policies(
+                config.prover.max_locked_stake_fraction,
+                per_claim,
+            );
+            let now = super::run::collateral::slots_for_stake(staked, per_claim, job, stake);
+            let after = super::run::collateral::slots_for_stake(
+                staked.saturating_add(wei),
+                per_claim,
+                job,
+                stake,
+            );
+            println!(
+                "Jobs at once:   {now} -> {after}, each at the {} HEMI floor",
+                fmt_hemi(per_claim)
+            );
+            // The per-GPU figures (the first line restates the count above; the last is "for one
+            // more", which a dry run of a chosen amount does not need).
+            if let Some(line) =
+                stake_guidance(staked, per_claim, config.prover.max_locked_stake_fraction).get(1)
+            {
+                println!("{line}");
             }
+            println!(
+                "These are for jobs at the floor: a dearer job locks more, so size the stake from the \
+                 shortfall the miner reports when it shows one."
+            );
         }
         return Ok(());
     }

@@ -7,6 +7,9 @@ use zkminer_config::ZkMinerConfig;
 /// The live Hemi testnet deployment (743111, 2026-11-16). Every older 743111 stack is abandoned;
 /// `zkminer run` claims nothing on a config that names one (and pages).
 use zkminer_chain::deployment::HEMI_TESTNET_743111 as TESTNET;
+/// 743111's per-job collateral floor (`MIN_COLLATERAL_AMOUNT`, 100 HEMI), for the staking advice
+/// `init` prints offline (`status` and `stake --dry-run` read it from the chain).
+const TESTNET_MIN_COLLATERAL_WEI: u128 = 100 * 1_000_000_000_000_000_000;
 const TESTNET_RPC: &str = "https://testnet.rpc.hemi.network/rpc";
 use zkminer_chain::staking::TESTNET_CHAIN_ID;
 const MAINNET_CHAIN_ID: u64 = 43111;
@@ -405,20 +408,46 @@ fn summary(network: &str) -> Vec<String> {
 /// does it (W10-DOC). On testnet tHEMI is minted only by its owner, and the first claim can come
 /// one block after the first stake.
 fn funding_steps(network: &str, address_hint: &str) -> Vec<String> {
+    // What one GPU, and each GPU after the second, needs staked at the testnet floor, by the miner's
+    // own caps (`collateral::stake_for_slots_under`, at the default fractions).
+    let (job, stake) = super::run::collateral::advice_policies(
+        super::run::collateral::DEFAULT_STAKE_FRACTION,
+        TESTNET_MIN_COLLATERAL_WEI,
+    );
+    let for_n = |n| {
+        super::run::collateral::stake_for_slots_under(n, TESTNET_MIN_COLLATERAL_WEI, job, stake)
+    };
+    let hemi = |wei: u128| {
+        super::stake::fmt_hemi(wei)
+            .trim_end_matches(".000")
+            .to_string()
+    };
+    let (one, two, per_more) = (for_n(1), for_n(2), for_n(3).saturating_sub(for_n(2)));
     let mut lines = if network == "testnet" {
         vec![
             format!("  2. Send testnet ETH (gas) and tHEMI to the address{address_hint}. tHEMI is"),
-            "     minted only by its owner: ask the HemiProve team. A claim typically locks"
+            "     minted only by its owner: ask the HemiProve team. A claim usually locks the"
                 .to_string(),
-            "     about 150 tHEMI, so stake at least that per job you want to hold at once."
-                .to_string(),
+            format!(
+                "     {} tHEMI floor, and the jobs held at once may lock at most half the stake: stake",
+                hemi(TESTNET_MIN_COLLATERAL_WEI)
+            ),
+            format!(
+                "     {} for one GPU, {} for two and {} more for each GPU after that.",
+                hemi(one),
+                hemi(two),
+                hemi(per_more)
+            ),
         ]
     } else {
         vec![format!(
             "  2. Send ETH (gas) and HEMI to the address{address_hint}."
         )]
     };
-    lines.push("  3. Stake it:          zkminer stake 150".to_string());
+    lines.push(format!(
+        "  3. Stake it:          zkminer stake {}   (one GPU; `zkminer status` shows more)",
+        hemi(one)
+    ));
     if network == "testnet" {
         lines.push(
             "                        (the first claim can come one block after the first stake)"
@@ -597,7 +626,12 @@ mod tests {
             .concat()
             .join("\n");
         assert!(text.contains("HemiProve team"), "{text}");
-        assert!(text.contains("zkminer stake 150"), "{text}");
+        // The stake for one GPU at the 100 tHEMI floor, then 400 for two and 200 per GPU more.
+        assert!(text.contains("zkminer stake 100 "), "{text}");
+        assert!(
+            text.contains("100 for one GPU, 400 for two and 200 more for each GPU"),
+            "{text}"
+        );
         assert!(text.contains("one block after the first stake"), "{text}");
         assert!(text.contains("(0xabc)"), "{text}");
         assert!(!text.contains("Wallet screen"), "{text}");

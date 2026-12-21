@@ -98,6 +98,9 @@ pub struct SetupStatus {
     pub selected_step: usize,
     /// `s` was pressed once: the next `s` stakes (any other key disarms it).
     pub stake_armed: bool,
+    /// The amount (wei) the first `s` offered: what the second one stakes, so the figure confirmed
+    /// is the figure sent.
+    pub stake_offered: Option<u128>,
 }
 
 impl SetupStatus {
@@ -406,6 +409,26 @@ impl HeadroomView {
     }
 }
 
+/// The stake this rig's GPU slots need for each to hold a job at once, from the miner's collateral
+/// caps at the deployment's floor (`collateral::stake_for_slots_under`): what the setup wizard offers
+/// to stake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StakeTarget {
+    /// The GPU slots it is for.
+    pub slots: usize,
+    /// Wei of total stake.
+    pub total: u128,
+    /// Wei of total stake one job at once needs (at the floor).
+    pub one: u128,
+}
+
+impl StakeTarget {
+    /// Wei to stake on top of `staked` to reach the target (0 when there).
+    pub fn to_add(&self, staked: u128) -> u128 {
+        self.total.saturating_sub(staked)
+    }
+}
+
 /// A collateral share cap holding claims back this pass, though collateral is free: the unsettled
 /// jobs of one program or one submitter held here, or every lock held here, would come to more than
 /// their share of the stake with one more job (`[prover] max_locked_stake_fraction` for the stake,
@@ -426,6 +449,9 @@ pub struct CapLimitView {
     /// The first refusal holds only for room kept for a waiting witness job (the locks held alone
     /// would admit it): more stake is not what it needs.
     pub kept_for_waiting: bool,
+    /// Wei to stake for the stake-wide share to admit the refused job beside the locks held, when
+    /// that share is the one refusing and more stake is what it needs (`None` otherwise).
+    pub stake_more: Option<u128>,
 }
 
 /// What the brain's most recent pass did with the open work: claimed some, held every claim for one
@@ -661,6 +687,8 @@ pub struct MinerState {
     pub collateral_headroom: Option<HeadroomView>,
     /// A share cap that refused claims in the brain's last pass (`None`: none did).
     pub collateral_cap_limit: Option<CapLimitView>,
+    /// The stake this rig's GPU slots need (`None` until the miner has read the deployment's floor).
+    pub stake_target: Option<StakeTarget>,
 
     // Status
     pub paused: bool,
@@ -1180,6 +1208,7 @@ impl Default for MinerState {
             log_scroll: 0,
             collateral_headroom: None,
             collateral_cap_limit: None,
+            stake_target: None,
             log_filter: None,
             last_refresh: None,
             paused: false,

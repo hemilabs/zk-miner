@@ -773,10 +773,21 @@ fn render_wallet_staking(f: &mut Frame, area: Rect, state: &MinerState) {
         // must be whole at any width (the panel is ~38 cells at 80 columns). The cap is rounded
         // down and the rest up, so the comparison shown is never false.
         if let Some(c) = &state.collateral_cap_limit {
-            lines.push(Line::from(vec![
+            // The stake-wide share with an amount that lifts it: the remedy takes the third line
+            // (shortest, like the one above, so no width clips it to a smaller legal number) and the
+            // count moves up beside the share.
+            let stake_more = c.stake_more.filter(|_| !c.kept_for_waiting);
+            let mut capped = vec![
                 Span::styled("Capped ", theme::dim()),
                 Span::styled(format!("by its {} share", c.share), theme::warning()),
-            ]));
+            ];
+            if stake_more.is_some() {
+                capped.push(Span::styled(
+                    format!(", {} held back", c.jobs),
+                    theme::warning(),
+                ));
+            }
+            lines.push(Line::from(capped));
             lines.push(Line::from(Span::styled(
                 format!(
                     "{}+{} > {} HEMI",
@@ -792,7 +803,13 @@ fn render_wallet_staking(f: &mut Frame, area: Rect, state: &MinerState) {
                 "stake more"
             };
             lines.push(Line::from(Span::styled(
-                format!("→ {} held back: {why}", c.jobs),
+                match stake_more {
+                    Some(more) => format!(
+                        "→ zkminer stake {}",
+                        zkminer_chain::staking::fmt_hemi_ceil(more)
+                    ),
+                    None => format!("→ {} held back: {why}", c.jobs),
+                },
                 theme::warning(),
             )));
         }
@@ -1229,6 +1246,7 @@ mod headroom_verdict_tests {
                 cap: 2900 * HEMI + HEMI / 2 + HEMI / 200,
                 jobs: 3,
                 kept_for_waiting: false,
+                stake_more: None,
             });
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
             term.draw(|f| render(f, f.area(), &state)).unwrap();
@@ -1291,6 +1309,62 @@ mod headroom_verdict_tests {
         // No cap refusal this pass: no line.
         let rows = screen(fundable, 128, 40);
         assert!(line_with(&rows, "Capped").is_none());
+    }
+
+    /// H21: when the stake-wide share holds claims back, the dashboard says how much to stake, and
+    /// like every remedy on screen the amount is whole at every width.
+    #[test]
+    fn the_stake_share_line_names_the_stake_that_lifts_it() {
+        let fundable = Some(HeadroomView {
+            fundable: 4,
+            wanted: 2,
+            per_claim: 100 * HEMI,
+            shortfall: 0,
+        });
+        for (w, h) in WIDTHS {
+            let mut state = state_with(fundable);
+            state.collateral_cap_limit = Some(crate::state::CapLimitView {
+                share: "stake",
+                held: 100 * HEMI,
+                required: 100 * HEMI,
+                cap: 100 * HEMI,
+                jobs: 2,
+                kept_for_waiting: false,
+                stake_more: Some(200 * HEMI + 1),
+            });
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| render(f, f.area(), &state)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let rows: Vec<String> = (0..buf.area.height)
+                .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+                .collect();
+            if let Some(cmd) = line_with(&rows, "zkminer stake") {
+                assert!(
+                    cmd.contains("→ zkminer stake 200.01"),
+                    "{w}x{h}: clipped: [{}]",
+                    cmd.trim()
+                );
+            }
+            if w >= 80 && h >= 40 {
+                assert!(
+                    line_with(&rows, "zkminer stake 200.01").is_some(),
+                    "{w}x{h}"
+                );
+            }
+            // Room kept for a waiting witness job: more stake is not the remedy, no amount.
+            state
+                .collateral_cap_limit
+                .as_mut()
+                .unwrap()
+                .kept_for_waiting = true;
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| render(f, f.area(), &state)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let rows: Vec<String> = (0..buf.area.height)
+                .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+                .collect();
+            assert!(line_with(&rows, "zkminer stake").is_none(), "{w}x{h}");
+        }
     }
 
     /// THE fund-safety invariant: whatever amount reaches the screen must be the FULL amount.

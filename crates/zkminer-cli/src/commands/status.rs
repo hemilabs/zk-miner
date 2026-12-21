@@ -267,31 +267,30 @@ async fn chain_status(config_path: Option<&Path>) -> Result<()> {
             }
             // Derived verdict: `status` printed the three numbers and left the division to
             // the reader, which is how a 4.25 HEMI shortfall idled a GPU unnoticed.
+            // How many jobs the stake lets the miner hold at once, by the caps it applies (H21):
+            // at the floor, which is what a claim locks while `ceil(max_price x bps / 10,000)` is
+            // under it (most testnet jobs). From two jobs on the stake must be twice what they lock.
+            for line in super::stake::stake_guidance(
+                stake.total_staked,
+                per_claim,
+                config.prover.max_locked_stake_fraction,
+            ) {
+                println!("{line}");
+            }
             // Reported as ADDITIONAL slots: from chain alone a live lock is indistinguishable
-            // from a stranded one (this operator has 2,955 HEMI permanently stranded), so
-            // `locked / per_claim` would print a healthy "2 of 2" on a starving wallet.
-            if per_claim > 0 {
-                let extra = stake.available_collateral / per_claim;
-                // Label the basis explicitly. `per_claim` here is the CONTRACT MINIMUM, a
-                // hard lower bound: a real claim reserves at the auction's max_price and in
-                // practice locked ~150 HEMI against this 10 HEMI floor — a 15x gap. Printing
-                // a bare "48 more" would have looked perfectly healthy on the wallet that was
-                // starving, which is the exact failure this line exists to prevent. The
-                // realistic figure needs a live auction price; until the brain's
-                // `cheapest_collateral_block` is plumbed here, state the bound honestly.
+            // from a stranded one, so `locked / per_claim` would print a healthy "2 of 2" on a
+            // starving wallet. `per_claim` is the floor, a lower bound on what a claim locks (a
+            // claim reserves at the auction's max_price, under the job's own rate), so this is a
+            // ceiling: say so.
+            if let Some(extra) = stake.available_collateral.checked_div(per_claim) {
                 println!(
-                    "Slots fundable:     <= {} more at the {} HEMI contract minimum",
+                    "Free now:           <= {} more claim(s) at the {} HEMI floor (free stake only)",
                     extra,
                     format_token(per_claim)
                 );
                 if extra == 0 {
                     println!(
                         "                    [!] cannot fund even a minimum claim — stake more"
-                    );
-                } else {
-                    println!(
-                        "                    (a real claim locks the auction max_price, so the \
-true figure is lower)"
                     );
                 }
             }

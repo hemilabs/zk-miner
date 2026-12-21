@@ -864,8 +864,14 @@ async fn setup_stake_async(state: SharedState, chain_client: std::sync::Arc<Opti
         s.add_log(LogLevel::Error, msg);
         return;
     }
-    // Stake the minimum amount (100 HEMI)
-    let stake_amount = MIN_STAKE_WEI;
+    // The amount the first press offered (the rig's GPU slots' figure, or the minimum).
+    let stake_amount = state
+        .write()
+        .await
+        .setup_status
+        .stake_offered
+        .take()
+        .unwrap_or(MIN_STAKE_WEI);
     match client.approve_and_stake(stake_amount).await {
         Ok(()) => {
             // Refresh stake info and balance after staking
@@ -883,7 +889,13 @@ async fn setup_stake_async(state: SharedState, chain_client: std::sync::Arc<Opti
             s.setup_status.last_error = None;
             s.setup_status
                 .refresh_from_balances(eth, hemi, stake.as_ref());
-            s.add_log(LogLevel::Success, "Staked 100 HEMI");
+            s.add_log(
+                LogLevel::Success,
+                format!(
+                    "Staked {} HEMI",
+                    zkminer_chain::staking::fmt_hemi_ceil(stake_amount)
+                ),
+            );
             drop(s);
             // Staked, but every claim would be held for gas: say so beside the stake.
             if let Some(warning) = client.eth_short_of_a_claim().await {

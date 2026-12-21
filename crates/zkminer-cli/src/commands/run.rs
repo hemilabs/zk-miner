@@ -4799,6 +4799,15 @@ pub async fn run(
             }
         }
 
+        // The deployment's per-job floor, for the caps and for the wizard's stake figure (the brain
+        // reads it again later when this fails).
+        if collateral::floor().is_none() {
+            if let Ok(wei) = client.get_min_collateral_amount().await {
+                collateral::set_floor(wei);
+            }
+        }
+        s.stake_target = stake_target(resolved.min(detected_gpus.max(1)));
+
         // Initialize setup status for first-run detection
         let (eth, hemi, stake) = (s.eth_balance, s.hemi_balance, s.stake_info.clone());
         s.setup_status.is_testnet =
@@ -7301,6 +7310,33 @@ async fn set_cap_limit(state: &SharedState, v: Option<zkminer_tui::state::CapLim
     if state.read().await.collateral_cap_limit != v {
         state.write().await.collateral_cap_limit = v;
     }
+}
+
+/// The stake this rig's GPU slots (`slots`: the jobs it takes at once, at most one per GPU) need for
+/// each to hold a job at once, at the deployment's floor, under both collateral caps
+/// (`collateral::stake_for_slots_under`): what the setup wizard offers to stake. `None` until the
+/// floor has been read.
+fn stake_target(slots: usize) -> Option<zkminer_tui::state::StakeTarget> {
+    let floor = collateral::floor()?;
+    let (job, stake) = (collateral::policy(), collateral::stake_policy());
+    let slots = slots.max(1);
+    Some(zkminer_tui::state::StakeTarget {
+        slots,
+        total: collateral::stake_for_slots_under(slots, floor, job, stake),
+        one: collateral::stake_for_slots_under(1, floor, job, stake),
+    })
+}
+
+/// Wei to add to `total_staked` for the stake-wide share to admit a job of `required` beside
+/// `held` (the dashboard's "→ zkminer stake X" when that share refuses claims): the stake at which
+/// the share holds them all, less the stake there is. `None` when it needs none.
+fn stake_to_lift_stake_share(held: u128, required: u128, total_staked: u128) -> Option<u128> {
+    let need = collateral::stake_for_locks(
+        held.saturating_add(required),
+        collateral::stake_fraction(),
+        collateral::floor().unwrap_or(0),
+    );
+    Some(need.saturating_sub(total_staked)).filter(|more| *more > 0)
 }
 
 /// Publishes a pass that held every claim before looking at a job.
@@ -10132,6 +10168,17 @@ async fn miner_brain(
                 ),
             }
         }
+        // The wizard's stake figure follows the jobs this rig takes at once (Settings can change it).
+        {
+            let detected = zkminer_prover::engine::worker_pool()
+                .map(|p| p.proving_gpu_count())
+                .unwrap_or(1)
+                .max(1);
+            let target = stake_target(max_concurrent.min(detected));
+            if target.is_some() && state.read().await.stake_target != target {
+                state.write().await.stake_target = target;
+            }
+        }
         let total_staked = stake_info.as_ref().map_or(0, |si| si.total_staked);
         collateral::note_stake(total_staked);
         // The stake-wide cap also counts the chain's own locked figure while it is fresh: locks this
@@ -11730,6 +11777,7 @@ async fn miner_brain(
                                 &exposure,
                                 collateral_caps,
                             ),
+                            stake_more: None,
                         });
                     }
                 } else {
@@ -12280,6 +12328,7 @@ async fn miner_brain(
                                 &exposure,
                                 collateral_caps,
                             ),
+                            stake_more: None,
                         });
                     }
                 }
@@ -12552,6 +12601,11 @@ async fn miner_brain(
                 c.jobs = cap_refused;
                 // "Room kept for witness" only when every one of them is held back for that alone.
                 c.kept_for_waiting = cap_refused > 0 && kept_refused == cap_refused;
+                // The stake-wide share refusing for the locks held (not for room kept): how much
+                // more stake admits the job beside them.
+                c.stake_more = (c.share == "stake" && !c.kept_for_waiting)
+                    .then(|| stake_to_lift_stake_share(c.held, c.required, total_staked))
+                    .flatten();
                 c
             }),
         )

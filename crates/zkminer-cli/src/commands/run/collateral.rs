@@ -111,6 +111,92 @@ impl CapPolicy {
     }
 }
 
+/// The least total stake at which locks coming to `total` together fit under a cap of `fraction`
+/// with `floor` (`max(fraction x stake, floor)`, as [`CapPolicy::cap`]), and which also covers them
+/// on chain (a claim locks free stake): `max(floor, total)` when the floor alone admits them, else
+/// `ceil(total / fraction)`. 0 for no locks; with the cap off, the total itself.
+pub(crate) fn stake_for_locks(total: u128, fraction: f64, floor: u128) -> u128 {
+    if total == 0 {
+        return 0;
+    }
+    if fraction <= 0.0 || total <= floor {
+        return total.max(floor);
+    }
+    let policy = CapPolicy { fraction, floor };
+    let mut stake = ((total as f64) / fraction).ceil().min(u128::MAX as f64) as u128;
+    // The cap is taken in f64 and truncated: step up until it really admits the total, so a stake
+    // this advises is never a few wei short of the next job.
+    while policy.cap(stake).is_some_and(|cap| cap < total) && stake < u128::MAX {
+        stake = stake.saturating_add((stake >> 40).max(1));
+    }
+    stake.max(total)
+}
+
+/// The stake one share cap (`fraction`, `floor`) needs for `n` jobs at once that lock `lock` each
+/// (for a job with no terms in view, the floor: what a claim locks while `ceil(max_price x bps /
+/// 10,000)` is under it). With the default half and 743111's 100 HEMI floor: 100 HEMI for one job,
+/// then 400, 600, 800 for two, three, four, since from two jobs on the stake must be twice what they
+/// lock.
+pub(crate) fn stake_for_slots(n: usize, lock: u128, fraction: f64, floor: u128) -> u128 {
+    stake_for_locks(lock.saturating_mul(n as u128), fraction, floor)
+}
+
+/// [`stake_for_slots`] under both caps a claim is held to: the per-job one (which also bounds one
+/// program's or one submitter's jobs, and the jobs of one GPU rig often are one submitter's) and the
+/// stake-wide one. The larger.
+pub(crate) fn stake_for_slots_under(
+    n: usize,
+    lock: u128,
+    job: CapPolicy,
+    stake: CapPolicy,
+) -> u128 {
+    stake_for_slots(n, lock, job.fraction, job.floor).max(stake_for_slots(
+        n,
+        lock,
+        stake.fraction,
+        stake.floor,
+    ))
+}
+
+/// How many jobs at once (each locking `lock`) `total_staked` lets the caps admit: the largest `n`
+/// whose [`stake_for_slots_under`] it covers (0 when not even one).
+pub(crate) fn slots_for_stake(
+    total_staked: u128,
+    lock: u128,
+    job: CapPolicy,
+    stake: CapPolicy,
+) -> usize {
+    const MOST: usize = 256;
+    (1..=MOST)
+        .take_while(|n| stake_for_slots_under(*n, lock, job, stake) <= total_staked)
+        .last()
+        .unwrap_or(0)
+}
+
+/// The policies `status`, `stake --dry-run` and `init` advise by: the per-job fraction
+/// ([`FRACTION_ENV`]), the configured stake-wide one, and the deployment's floor.
+pub(crate) fn advice_policies(stake_fraction: f64, floor: u128) -> (CapPolicy, CapPolicy) {
+    (
+        CapPolicy {
+            fraction: fraction(),
+            floor,
+        },
+        CapPolicy {
+            fraction: stake_fraction,
+            floor,
+        },
+    )
+}
+
+/// The highest maximum price (wei) whose lock at `bps` is still the `floor`: below it a job locks the
+/// floor, whatever its price.
+pub(crate) fn floor_price_limit(floor: u128, bps: u128) -> u128 {
+    if bps == 0 {
+        return u128::MAX;
+    }
+    floor.saturating_mul(10_000) / bps
+}
+
 /// The fraction, read once.
 static FRACTION: OnceLock<f64> = OnceLock::new();
 /// The stake-wide fraction the config set (`set_stake_fraction`), if it did.
@@ -1121,6 +1207,90 @@ mod tests {
         for bad in ["", "half", "-0.5", "NaN", "inf", "50%"] {
             assert_eq!(parse_fraction(Some(bad)), Err(bad.to_string()), "{bad:?}");
         }
+    }
+
+    /// H21: the stake `n` jobs need, from the caps themselves. One job fits at the floor; from two on
+    /// the stake must be twice what they lock (two at the floor: 400 HEMI, not 200), and the advised
+    /// stake is exactly enough: the gate admits the n-th job beside the others at it, and a stake one
+    /// HEMI under it refuses that job.
+    #[test]
+    fn stake_for_slots_is_what_the_gate_admits() {
+        assert_eq!(stake_for_slots(0, FLOOR, 0.5, FLOOR), 0);
+        // One job under (at) the floor: the floor.
+        assert_eq!(stake_for_slots(1, FLOOR, 0.5, FLOOR), FLOOR);
+        // One job over the floor: twice its lock.
+        assert_eq!(stake_for_slots(1, 150 * HEMI, 0.5, FLOOR), 300 * HEMI);
+        for n in 2..=4usize {
+            assert_eq!(
+                stake_for_slots(n, FLOOR, 0.5, FLOOR),
+                2 * n as u128 * FLOOR,
+                "{n}"
+            );
+        }
+        assert_eq!(stake_for_slots(2, 150 * HEMI, 0.5, FLOOR), 600 * HEMI);
+        // Another share: a quarter wants four times the locks.
+        assert_eq!(stake_for_slots(2, FLOOR, 0.25, FLOOR), 800 * HEMI);
+        // The cap off: only the chain's free-stake check, the locks themselves.
+        assert_eq!(stake_for_slots(3, FLOOR, 0.0, FLOOR), 300 * HEMI);
+        // A share over 1 never advises less than the locks.
+        assert_eq!(stake_for_slots(2, FLOOR, 2.0, FLOOR), 200 * HEMI);
+        // Both caps: the larger.
+        assert_eq!(
+            stake_for_slots_under(2, FLOOR, policy(0.25), policy(0.5)),
+            800 * HEMI
+        );
+
+        // Against the gate: n jobs of one program and submitter at the advised stake.
+        for (n, lock) in [
+            (1usize, FLOOR),
+            (1, 150 * HEMI),
+            (2, FLOOR),
+            (3, FLOOR),
+            (2, 333 * HEMI + 7),
+        ] {
+            let stake = stake_for_slots_under(n, lock, policy(0.5), policy(0.5));
+            let held: HashMap<B256, Exposure> = (1..n as u8)
+                .map(|i| (B256::repeat_byte(i), job(1, 1, lock)))
+                .collect();
+            let at = |stake: u128| {
+                let caps = Caps {
+                    job: policy(0.5).cap(stake),
+                    stake: policy(0.5).cap(stake),
+                    chain: None,
+                };
+                decide(B256::ZERO, &job(1, 1, lock), caps, &held)
+            };
+            assert_eq!(at(stake), CapVerdict::Admit, "{n} x {lock} at {stake}");
+            assert!(stake >= n as u128 * lock, "the free stake covers them");
+            if stake > FLOOR {
+                assert_ne!(
+                    at(stake - HEMI),
+                    CapVerdict::Admit,
+                    "{n} x {lock}: not over-advised"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_jobs_a_stake_holds_at_once() {
+        let p = policy(0.5);
+        assert_eq!(slots_for_stake(0, FLOOR, p, p), 0);
+        assert_eq!(slots_for_stake(99 * HEMI, FLOOR, p, p), 0);
+        assert_eq!(slots_for_stake(100 * HEMI, FLOOR, p, p), 1);
+        // 200-399: still one (two at the floor lock half of no less than 400).
+        assert_eq!(slots_for_stake(399 * HEMI, FLOOR, p, p), 1);
+        assert_eq!(slots_for_stake(400 * HEMI, FLOOR, p, p), 2);
+        assert_eq!(slots_for_stake(850 * HEMI, FLOOR, p, p), 4);
+    }
+
+    /// Below this maximum price a job at the default 150% locks the floor.
+    #[test]
+    fn the_floor_holds_up_to_two_thirds_of_it_at_the_default_rate() {
+        let limit = floor_price_limit(FLOOR, 15_000);
+        assert_eq!(compute_collateral(limit, 15_000, FLOOR), FLOOR);
+        assert!(compute_collateral(limit + HEMI, 15_000, FLOOR) > FLOOR);
+        assert_eq!(limit / HEMI, 66);
     }
 
     #[test]
