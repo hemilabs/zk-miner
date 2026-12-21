@@ -172,6 +172,10 @@ mod execute {
         };
         // 3. Logs to fd 2.
         init_logging();
+        // 4. A build with SP1's native executor cannot run a guest here (its runner opens shm files
+        //    and execs itself, which the sandbox denies): fail the build handshake and every
+        //    execution as this worker's, so it is never served and never blamed on a guest.
+        refuse_native_executor();
         if std::env::args_os().nth(2).as_deref()
             == Some(std::ffi::OsStr::new(WITNESS_EXECUTE_BUILD_ARG))
         {
@@ -214,6 +218,7 @@ mod execute {
         guest_stdout_to_stderr();
         // 4. Logs to the standard error handle.
         init_logging();
+        refuse_native_executor();
         // SAFETY: each value is a handle the miner passed to this process for this purpose only,
         // taken once.
         let take = |v: usize| unsafe { File::from_raw_handle(v as RawHandle) };
@@ -222,6 +227,15 @@ mod execute {
         }
         let (request, response, w) = (take(handles[0]), take(handles[1]), handles[2]);
         std::process::exit(serve(request, response, move || take(w)))
+    }
+
+    /// Exits with [`Failure::Unsupported`] when this binary's SP1 was built with the native x86-64
+    /// executor ([`crate::executor_build::check_worker`], as the prove worker's handshake checks).
+    fn refuse_native_executor() {
+        if let Err(why) = crate::executor_build::check_worker() {
+            let _ = writeln!(std::io::stderr(), "witness execute: {why}");
+            std::process::exit(Failure::Unsupported.code());
+        }
     }
 
     /// `--handles A,B,…` with exactly `count` non-zero decimal values, and nothing after it.
