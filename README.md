@@ -1501,6 +1501,26 @@ These and the other yes/no `ZKMINER_*` flags read `1`, `true`, `yes`, `on` as on
 program the registry marks Deprecated or Revoked, is a stricter setting, not an override: it is
 also `[prover] refuse_nonactive_programs = true`, and the variable, when set, wins.)
 
+## Upgrading: stricter config and flags
+
+Check these before restarting a miner (or a script) on this version:
+
+- The commands that touch the chain (`run`, `stake`, `unstake`, `withdraw`, `status`, `sp1-demo`,
+  `artifact publish`) need a config file: with no `--config` and no `~/.zkminer/config.toml` they
+  stop with an error instead of running on mainnet defaults. Run `zkminer init` to write one (or
+  pass `--config`). A `--config` that does not exist is an error for every command.
+- Those commands also refuse a config with a key nothing reads (a misspelt `chainid`, a key in the
+  wrong table, a misspelt `[chian]`), naming each key and the one it probably meant; other commands
+  warn. `zkminer doctor` lists them. Fix or delete the key.
+- Yes/no `ZKMINER_*` flags read `0`, `false`, `no`, `off` as off: `ZKMINER_ALLOW_BROKEN_GPU=0` (and
+  the like) used to turn the override on, and now leaves it off. Any other value is warned about
+  and ignored.
+- `max_concurrent_proofs` above the number of GPUs, with look-ahead off and every prove worker
+  pinned to a GPU, is clamped to the GPUs (the start-up INFO line says so). Otherwise it is kept,
+  with a warning when look-ahead is off.
+- `zkminer simulate` refuses while a miner holds this home's `miner.lock`; add `--beside-miner` to
+  run it beside the miner anyway.
+
 ## Upgrading from a version without `zkminer stop`
 
 The miner already running is the old binary, which never reads `zkminer stop` requests (they
