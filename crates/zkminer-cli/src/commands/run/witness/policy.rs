@@ -997,6 +997,48 @@ pub(crate) const SP1_VKEY_FAILURE_TTL: Duration = Duration::from_secs(24 * 3600)
 /// Bound on the callers and ELFs remembered.
 const SP1_VKEY_MAX_ENTRIES: usize = 4096;
 
+/// Program ids derived so far, by backend and keccak of the ELF. Each backend has its own bounded
+/// set, so risc0's cheap image ids (milliseconds each, with no per-caller budget) never push out
+/// SP1's vkeys (minutes of a measure worker each, under a caller's budget); a full set drops its
+/// least recently used entry, never all at once, so an ELF in use stays.
+#[derive(Debug)]
+pub(crate) struct ProgramIdCache {
+    capacity: usize,
+    tick: u64,
+    sets: HashMap<&'static str, HashMap<B256, (B256, u64)>>,
+}
+
+impl ProgramIdCache {
+    pub(crate) fn new(capacity: usize) -> Self {
+        ProgramIdCache {
+            capacity: capacity.max(1),
+            tick: 0,
+            sets: HashMap::new(),
+        }
+    }
+
+    /// The id of `backend`'s ELF `elf_hash`, if derived; marks it used.
+    pub(crate) fn get(&mut self, backend: &'static str, elf_hash: &B256) -> Option<B256> {
+        self.tick += 1;
+        let tick = self.tick;
+        let e = self.sets.get_mut(backend)?.get_mut(elf_hash)?;
+        e.1 = tick;
+        Some(e.0)
+    }
+
+    pub(crate) fn insert(&mut self, backend: &'static str, elf_hash: B256, id: B256) {
+        self.tick += 1;
+        let tick = self.tick;
+        let set = self.sets.entry(backend).or_default();
+        if set.len() >= self.capacity && !set.contains_key(&elf_hash) {
+            if let Some(oldest) = set.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| *k) {
+                set.remove(&oldest);
+            }
+        }
+        set.insert(elf_hash, (id, tick));
+    }
+}
+
 /// How an SP1 vkey derivation the budget admitted ended, for [`Sp1VkeyBudget::finish`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Sp1VkeyEnd {
@@ -1148,6 +1190,29 @@ mod tests {
         let judged = g.admit(b, elf(5), later).unwrap_err();
         assert_eq!(judged.0, SkipReason::ElfImageIdMismatch);
         assert!(g.admit(b, elf(5), later + SP1_VKEY_FAILURE_TTL).is_ok());
+    }
+    /// Each backend's ids are bounded on their own, the least recently used dropped first: risc0
+    /// entries never push out an SP1 one, and one in use stays.
+    #[test]
+    fn program_ids_are_bounded_per_backend_least_recently_used_first() {
+        let (risc0, sp1) = ("risc0", "sp1");
+        let h = |n: u8| B256::repeat_byte(n);
+        let mut c = ProgramIdCache::new(2);
+        c.insert(sp1, h(1), h(101));
+        c.insert(sp1, h(2), h(102));
+        for n in 10..50 {
+            c.insert(risc0, h(n), h(n));
+        }
+        assert_eq!(c.get(sp1, &h(1)), Some(h(101)));
+        assert_eq!(c.get(sp1, &h(2)), Some(h(102)));
+        // h(1) used since h(2) was: h(2) goes first... unless used again.
+        assert_eq!(c.get(sp1, &h(1)), Some(h(101)));
+        c.insert(sp1, h(3), h(103));
+        assert_eq!(c.get(sp1, &h(2)), None);
+        assert_eq!(c.get(sp1, &h(1)), Some(h(101)));
+        assert_eq!(c.get(sp1, &h(3)), Some(h(103)));
+        assert_eq!(c.get(risc0, &h(49)), Some(h(49)));
+        assert_eq!(c.get(risc0, &h(10)), None);
     }
     use zkminer_witness::verdict::SkipReason::*;
 

@@ -141,7 +141,7 @@ use super::policy::{
     is_witness_input, lasts_until_terminal, not_claimable_reason, parse_session_cap, pin_lock_gone,
     pin_read_needs_time, proving_cutoff, rate_secs_left, reservation_wei, segment_need,
     session_cap_admits, short, tally_count, verdict_expires_at, verdict_plan, verdict_set_aside,
-    watchdog_admits, ArtifactBudget, Blame, CardPlan, PinFacts, PinRead, ProvePlan,
+    watchdog_admits, ArtifactBudget, Blame, CardPlan, PinFacts, PinRead, ProgramIdCache, ProvePlan,
     ReservationInputs, Sp1VkeyBudget, Sp1VkeyEnd, POST_LOCK_CALLER_LIMIT, POST_LOCK_CLASSES,
     POST_LOCK_DEVICE_LIMIT, POST_LOCK_TALLY_TTL_SECS, RISC0_CPU_CONSERVATIVE_CPS,
     SERVING_OFF_SET_ASIDE, UNSERVED_SET_ASIDE, VERDICT_UNTIL_TERMINAL,
@@ -199,6 +199,8 @@ const IMAGE_ID_TIMEOUT: Duration = Duration::from_secs(120);
 const SP1_VKEY_TIMEOUT: Duration = Duration::from_secs(900);
 /// How often a derivation that found every measure worker busy tries again.
 const IMAGE_ID_RETRY: Duration = Duration::from_millis(250);
+/// The program ids kept per backend (`ProgramIdCache`).
+const PROGRAM_ID_CACHE_ENTRIES: usize = 1024;
 /// A device (its PCI bus id, or the slot for a card without one) named for the post-lock tallies.
 fn device_of_slot(slot: &str) -> String {
     zkminer_prover::engine::worker_pool()
@@ -793,8 +795,8 @@ pub(crate) struct WitnessRuntime {
     /// Unix seconds until which a job's verdict holds (a cache of the store's verdicts).
     verdict_until: Mutex<HashMap<B256, u64>>,
     blame: Mutex<Blame>,
-    /// Program ids derived so far, by (backend, keccak of the ELF).
-    program_ids: Arc<Mutex<HashMap<(&'static str, B256), B256>>>,
+    /// Program ids derived so far, by backend and keccak of the ELF (`ProgramIdCache`).
+    program_ids: Arc<Mutex<ProgramIdCache>>,
     /// The pre-claim derivations of new SP1 ELFs' vkeys: one at a time, a budget per caller, and
     /// the ELFs whose derivation failed (`Sp1VkeyBudget`).
     sp1_vkeys: Arc<Mutex<Sp1VkeyBudget>>,
@@ -1000,7 +1002,7 @@ impl WitnessRuntime {
             descriptors: Mutex::new(HashMap::new()),
             verdict_until: Mutex::new(HashMap::new()),
             blame: Mutex::new(Blame::default()),
-            program_ids: Arc::new(Mutex::new(HashMap::new())),
+            program_ids: Arc::new(Mutex::new(ProgramIdCache::new(PROGRAM_ID_CACHE_ENTRIES))),
             sp1_vkeys: Arc::new(Mutex::new(Sp1VkeyBudget::default())),
             brain: Mutex::new(None),
             sim_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SIMULATIONS)),
@@ -2330,14 +2332,14 @@ impl WitnessRuntime {
 
     /// An ELF's program id under a proof system: for the risc0 ids (Groth16, Keccak STARK, hybrid:
     /// one image id), risc0's, derived on a risc0 measure worker (cached by the ELF's keccak),
-    /// waiting up to [`IMAGE_ID_TIMEOUT`] for one to be free; for `sp1.groth16.v1` its vkey hash,
-    /// derived on an SP1 measure worker (SP1's `setup` on the CPU, minutes; owner decision 5),
-    /// cached by the ELF's keccak the same way and bounded by [`SP1_VKEY_TIMEOUT`]; `None` for any
-    /// other system. `None`
-    /// also without a measure pool (deriving on a prove worker could cost it a proof), or when none
-    /// came free in time: that is counted in `image_id_unavailable`, so a caller can tell "could not
-    /// derive now" from "not this program id". A held lock's reads need no derivation (its bundle
-    /// records the ELF's digest).
+    /// waiting up to [`IMAGE_ID_TIMEOUT`] for one to be free; for `sp1.groth16.v1` its vkey hash
+    /// only as [`Self::derive_sp1_vkey`] derived it (cached by the ELF's keccak): this never starts
+    /// an SP1 `setup` (minutes of a measure worker) outside that derivation's budget, whoever's
+    /// bytes it is handed (the store's twin check, a re-read); `None` for any other system. `None`
+    /// also without a measure pool (deriving on a prove worker could cost it a proof), when none
+    /// came free in time, or for an SP1 ELF not derived: that is counted in
+    /// `image_id_unavailable`, so a caller can tell "could not derive now" from "not this program
+    /// id". A held lock's reads need no derivation (its bundle records the ELF's digest).
     fn program_id_fn(&self) -> ProgramIdFn {
         let cache = self.program_ids.clone();
         let unavailable = self.image_id_unavailable.clone();
@@ -2349,14 +2351,17 @@ impl WitnessRuntime {
                     .map(|p| p.backend())
                     .filter(|b| *b == zkminer_prover_protocol::BACKEND_RISC0)?
             };
-            let key = (backend, keccak256(elf));
-            if let Some(id) = lock(&cache).get(&key) {
-                return Some(*id);
+            let hash = keccak256(elf);
+            if let Some(id) = lock(&cache).get(backend, &hash) {
+                return Some(id);
             }
             let give_up = || {
                 unavailable.fetch_add(1, Ordering::SeqCst);
                 None
             };
+            if backend == zkminer_prover_protocol::BACKEND_SP1 {
+                return give_up();
+            }
             let Some(pool) = zkminer_prover::engine::worker_pool() else {
                 return give_up();
             };
@@ -2367,12 +2372,7 @@ impl WitnessRuntime {
             {
                 return give_up();
             }
-            let bound = if backend == zkminer_prover_protocol::BACKEND_SP1 {
-                SP1_VKEY_TIMEOUT
-            } else {
-                IMAGE_ID_TIMEOUT
-            };
-            let deadline = Instant::now() + bound;
+            let deadline = Instant::now() + IMAGE_ID_TIMEOUT;
             let id = loop {
                 let left = deadline.saturating_duration_since(Instant::now());
                 match pool.derive_program_id(backend, elf, Some(left.max(Duration::from_secs(5)))) {
@@ -2404,11 +2404,7 @@ impl WitnessRuntime {
                     }
                 }
             };
-            let mut c = lock(&cache);
-            if c.len() >= 1024 {
-                c.clear();
-            }
-            c.insert(key, id);
+            lock(&cache).insert(backend, hash, id);
             Some(id)
         })
     }
@@ -2417,7 +2413,10 @@ impl WitnessRuntime {
     /// derives it, but bounded for a requester's ELF: cached by the ELF's keccak; else derived only
     /// as `Sp1VkeyBudget` admits it (one at a time, a budget per caller, an ELF that failed twice is
     /// the ELF's verdict), on an SP1 measure worker where it is preemptible by a claimed proof, and
-    /// given up between tries once `token` fires or the miner stops.
+    /// given up between tries once `token` fires or the miner stops. Each try gets the whole
+    /// [`SP1_VKEY_TIMEOUT`] (a later try is not left the remains of a first one preempted, or of a
+    /// wait for a worker), so a wall-clock timeout is one the ELF ran into; the bound limits only
+    /// how long tries are started.
     async fn derive_sp1_vkey(
         &self,
         caller: Address,
@@ -2427,8 +2426,8 @@ impl WitnessRuntime {
         use zkminer_prover_protocol::types as t;
         let backend = zkminer_prover_protocol::BACKEND_SP1;
         let hash = keccak256(&elf);
-        if let Some(id) = lock(&self.program_ids).get(&(backend, hash)) {
-            return Ok(*id);
+        if let Some(id) = lock(&self.program_ids).get(backend, &hash) {
+            return Ok(id);
         }
         fn busy(why: &str) -> (SkipReason, String) {
             (SkipReason::HostBusy, why.to_string())
@@ -2455,16 +2454,11 @@ impl WitnessRuntime {
                         "the SP1 vkey derivation was given up (the job was aborted, or the miner is stopping)",
                     ));
                 }
-                let left = deadline.saturating_duration_since(Instant::now());
-                match pool.derive_program_id(backend, &elf, Some(left.max(Duration::from_secs(5)))) {
+                match pool.derive_program_id(backend, &elf, Some(SP1_VKEY_TIMEOUT)) {
                     Ok(d) => {
                         end(Sp1VkeyEnd::Answered);
                         let id = B256::from(d.program_id);
-                        let mut c = lock(&cache);
-                        if c.len() >= 1024 {
-                            c.clear();
-                        }
-                        c.insert((backend, hash), id);
+                        lock(&cache).insert(backend, hash, id);
                         return Ok(id);
                     }
                     Err(e) => {
@@ -2488,8 +2482,9 @@ impl WitnessRuntime {
                     "the ELF is not one SP1 derives a vkey for".to_string(),
                 ));
             }
-            // The derivation is a function of the bytes alone: a wall clock or a death while
-            // deriving counts against the ELF (twice and it is the ELF's verdict).
+            // The derivation is a function of the bytes alone: a wall clock (over the whole bound)
+            // or a death while deriving counts against the ELF (twice and it is the ELF's verdict)
+            // and its caller.
             if e.downcast_ref::<t::MeasureWallClockTimeout>().is_some()
                 || e.downcast_ref::<t::MeasureWorkerDied>().is_some()
             {
