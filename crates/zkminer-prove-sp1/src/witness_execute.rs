@@ -49,21 +49,23 @@
 /// ring has SP1's default two slots, which the dispatcher also gives the prove workers.
 pub(crate) fn witness_execute_opts(memory_limit: u64) -> sp1_core_executor::SP1CoreOpts {
     use sp1_core_executor as e;
-    let mut opts = e::SP1CoreOpts::default();
-    opts.minimal_trace_chunk_threshold = e::MINIMAL_TRACE_CHUNK_THRESHOLD;
-    opts.minimal_trace_chunk_cycles = e::MINIMAL_TRACE_CHUNK_CYCLES;
-    opts.gas_trace_chunk_threshold = e::GAS_TRACE_CHUNK_THRESHOLD;
-    opts.trace_chunk_slots = e::DEFAULT_TRACE_CHUNK_SLOTS;
-    opts.gas_trace_chunk_slots = e::DEFAULT_GAS_TRACE_CHUNK_SLOTS;
-    opts.memory_limit = memory_limit;
-    // `MAX_SHARD_SIZE` at the pinned commit (private there; not read by an execution).
-    opts.shard_size = 1 << 24;
-    opts.sharding_threshold = e::ShardingThreshold {
-        element_threshold: e::ELEMENT_THRESHOLD,
-        height_threshold: e::HEIGHT_THRESHOLD,
-    };
-    opts.full_size_shards = e::DEFAULT_FULL_SIZE_SHARDS;
-    opts
+    e::SP1CoreOpts {
+        minimal_trace_chunk_threshold: e::MINIMAL_TRACE_CHUNK_THRESHOLD,
+        minimal_trace_chunk_cycles: e::MINIMAL_TRACE_CHUNK_CYCLES,
+        gas_trace_chunk_threshold: e::GAS_TRACE_CHUNK_THRESHOLD,
+        trace_chunk_slots: e::DEFAULT_TRACE_CHUNK_SLOTS,
+        gas_trace_chunk_slots: e::DEFAULT_GAS_TRACE_CHUNK_SLOTS,
+        memory_limit,
+        // `MAX_SHARD_SIZE` at the pinned commit (private there; not read by an execution).
+        shard_size: 1 << 24,
+        sharding_threshold: e::ShardingThreshold {
+            element_threshold: e::ELEMENT_THRESHOLD,
+            height_threshold: e::HEIGHT_THRESHOLD,
+        },
+        full_size_shards: e::DEFAULT_FULL_SIZE_SHARDS,
+        // The rest reads no environment.
+        ..e::SP1CoreOpts::default()
+    }
 }
 
 /// `--witness-execute` on a platform without the mode: refuse, with the typed code.
