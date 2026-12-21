@@ -534,8 +534,9 @@ struct Serving {
     builder_binary: PathBuf,
     execute_binary: PathBuf,
     probe_binary: PathBuf,
-    /// The SP1 execute worker (`zkminer-prove-sp1 --witness-execute`), when it passed its checks at
-    /// the start: `None` serves no SP1 witness job (risc0 ones are unaffected).
+    /// The SP1 execute worker (`zkminer-prove-sp1 --witness-execute`), when it exists: `None`
+    /// serves no SP1 witness job (risc0 ones are unaffected). Whether it passed its checks is
+    /// `sp1_execute_build`, which each self-test round re-checks.
     sp1_execute_binary: Option<PathBuf>,
 }
 
@@ -1231,40 +1232,46 @@ impl WitnessRuntime {
     /// execute worker's sandbox and answer its build handshake as the SP1 worker (Windows:
     /// `sandbox_check::sp1_execute_check`, since a program fails there by what it loads), asked
     /// before any requester's guest ran in it. Its build is what SP1 bundles record. Any failure
-    /// leaves SP1 witness jobs unserved, with a warning; risc0 ones are unaffected.
+    /// leaves SP1 witness jobs unserved, with a warning; risc0 ones are unaffected. A binary that
+    /// exists is returned even when its checks fail (a handshake past its bound on a loaded host, a
+    /// first launch held up by a scanner), so each self-test round checks it again, as it does one
+    /// that fails later; only one that is missing or cannot be located is left out for good.
     async fn sp1_execute_worker(&self, root: &Path) -> Option<PathBuf> {
         let configured = self.witness.sp1_execute_binary.as_deref();
-        let checked = async {
-            let bin = paths::binary(configured, paths::SP1_EXECUTE_BINARY)
-                .map_err(|e| format!("locating {}: {e}", paths::SP1_EXECUTE_BINARY))?;
-            if !bin.is_file() {
-                return Err(format!("{} does not exist", bin.display()));
+        let unserved = |why: &str| {
+            if configured.is_some() {
+                tracing::warn!(
+                    "witness: sp1.groth16.v1 witness jobs are not served: the SP1 execute worker failed its checks ({why})"
+                );
+            } else {
+                tracing::info!("witness: sp1.groth16.v1 witness jobs are not served ({why})");
             }
-            let build = sp1_execute_build(&bin, root).await?;
-            Ok::<_, String>((bin, build))
-        }
-        .await;
-        match checked {
-            Ok((bin, build)) => {
+        };
+        *lock(&self.sp1_execute_build) = None;
+        let bin = match paths::binary(configured, paths::SP1_EXECUTE_BINARY) {
+            Ok(bin) if bin.is_file() => bin,
+            Ok(bin) => {
+                unserved(&format!("{} does not exist", bin.display()));
+                return None;
+            }
+            Err(e) => {
+                unserved(&format!("locating {}: {e}", paths::SP1_EXECUTE_BINARY));
+                return None;
+            }
+        };
+        match sp1_execute_build(&bin, root).await {
+            Ok(build) => {
                 tracing::info!(
                     "witness: the SP1 execute worker is {build} ({}); sp1.groth16.v1 witness jobs are served",
                     bin.display()
                 );
                 *lock(&self.sp1_execute_build) = Some(build);
-                Some(bin)
             }
-            Err(why) => {
-                *lock(&self.sp1_execute_build) = None;
-                if configured.is_some() {
-                    tracing::warn!(
-                        "witness: sp1.groth16.v1 witness jobs are not served: the SP1 execute worker failed its checks ({why})"
-                    );
-                } else {
-                    tracing::info!("witness: sp1.groth16.v1 witness jobs are not served ({why})");
-                }
-                None
-            }
+            Err(why) => unserved(&format!(
+                "{why}; checked again at each sandbox self-test round"
+            )),
         }
+        Some(bin)
     }
 
     /// The sandbox self-test, on a thread of its own (its probes die with that thread, which lives
@@ -6957,6 +6964,26 @@ mod tests {
         let ts = store.then(|| test_store(&client));
         *lock(&rt.store) = ts.as_ref().map(|t| t.store.clone());
         (Arc::new(rt), ts)
+    }
+
+    /// An SP1 execute worker that exists but fails its first check (a handshake that timed out on a
+    /// loaded host, say) is kept, unserved, so the self-test rounds check it again; one that does
+    /// not exist is left out.
+    #[tokio::test]
+    async fn an_sp1_execute_worker_that_fails_its_first_check_is_checked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_worker = dir.path().join("zkminer-prove-sp1-not-a-worker");
+        std::fs::write(&not_a_worker, b"not a program").unwrap();
+        let (rt, _) = test_runtime(false).await;
+        let mut rt = Arc::try_unwrap(rt).ok().unwrap();
+        rt.witness.sp1_execute_binary = Some(not_a_worker.clone());
+        assert_eq!(
+            rt.sp1_execute_worker(dir.path()).await,
+            Some(not_a_worker.clone())
+        );
+        assert!(lock(&rt.sp1_execute_build).is_none(), "not served");
+        rt.witness.sp1_execute_binary = Some(dir.path().join("missing"));
+        assert_eq!(rt.sp1_execute_worker(dir.path()).await, None);
     }
 
     fn gpu_failure(slot: &str) -> LockFailure {
