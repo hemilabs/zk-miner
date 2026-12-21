@@ -14,7 +14,7 @@ use alloy_primitives::{Address, B256};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zkminer_witness::binding::{MAX_JOURNAL_BYTES, STREAM_CHUNK_BYTES};
-use zkminer_witness::bundle::{BundleV1, PinRecord, StoreIdentity, BUNDLE_FORMAT_VERSION};
+use zkminer_witness::bundle::{BundleV1, PinRecord, StoreIdentity};
 
 use crate::error::{Defect, FullReason, Reject, StoreError, UnavailableKind};
 use crate::fsutil::{
@@ -713,7 +713,8 @@ impl Inner {
         };
         let b: BundleV1 = serde_json::from_slice(&bytes)
             .map_err(|_| StoreError::corrupt(Defect::Unparseable, &p))?;
-        if b.format_version != BUNDLE_FORMAT_VERSION {
+        // This build's format, or a format-2 record (risc0 Groth16, as it was written).
+        if b.format_defect().is_some() {
             return Err(StoreError::corrupt(Defect::FormatVersion, &p));
         }
         if BundleKey::of_bundle(&b) != r.key() {

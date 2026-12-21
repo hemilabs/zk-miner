@@ -77,7 +77,7 @@ use zkminer_witness_host::broker_proc::BrokerProcess;
 use zkminer_witness_host::paths;
 use zkminer_witness_host::pipeline::{
     eviction_by_age, execute_worker_build, host_maxima, po2_list, simulate_witness_job,
-    ArtifactOrigin, CycleJudging, HookFuture, HostContext, ImageIdFn, JobInput, PipelineHooks,
+    ArtifactOrigin, CycleJudging, HookFuture, HostContext, JobInput, PipelineHooks, ProgramIdFn,
     Simulated, Skip, DEFAULT_MAX_ARTIFACT_BYTES, MAX_HOST_GUEST_CYCLES,
 };
 use zkminer_witness_host::spawner::Spawner;
@@ -772,8 +772,8 @@ impl SimHost {
         Ok(b)
     }
 
-    /// A pipeline context on `broker`. Its `image_id_fn` names nothing; [`hooks_and_context`] sets the
-    /// real one.
+    /// A pipeline context on `broker`. Its `program_id_fn` names nothing; [`hooks_and_context`]
+    /// sets the real one.
     fn context(
         &self,
         broker: &BrokerProcess,
@@ -784,7 +784,7 @@ impl SimHost {
         execute_timeout: Duration,
     ) -> HostContext {
         let w = &config.witness;
-        let image_id_fn: ImageIdFn = Arc::new(|_: &[u8]| None);
+        let program_id_fn: ProgramIdFn = Arc::new(|_: B256, _: &[u8]| None);
         HostContext {
             spawner: self.spawner.clone(),
             broker: broker.client.clone(),
@@ -801,7 +801,7 @@ impl SimHost {
             execute_memory_bytes: w.execute_memory_bytes,
             execute_timeout,
             max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
-            image_id_fn,
+            program_id_fn,
             eviction_value: eviction_by_age(),
         }
     }
@@ -1760,7 +1760,9 @@ fn hooks_and_context(
         execute_timeout,
     );
     let id = p.descriptor.programId;
-    ctx.image_id_fn = Arc::new(move |b: &[u8]| {
+    // The ELF the hook fetched (and checked against `programId`) is the only one it names, under
+    // whichever proof system: the pipeline asks only for the job's.
+    ctx.program_id_fn = Arc::new(move |_: B256, b: &[u8]| {
         slot.lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_deref()

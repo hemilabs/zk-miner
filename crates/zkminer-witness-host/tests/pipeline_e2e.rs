@@ -48,9 +48,9 @@ use zkminer_witness_broker::client::ArtifactCharge;
 use zkminer_witness_host::abort::{AbortReason, AbortToken};
 use zkminer_witness_host::broker_proc::BrokerProcess;
 use zkminer_witness_host::pipeline::{
-    descriptor_hash_of_abi, eviction_by_age, execute_worker_build, simulate_witness_job,
-    sys_rand_rule, ArtifactOrigin, CycleJudging, HookFuture, HostContext, ImageIdFn, JobInput,
-    PipelineHooks, Simulated, Skip, Step,
+    descriptor_hash_of_abi, eviction_by_age, execute_worker_build, program_id_for,
+    simulate_witness_job, sys_rand_rule, ArtifactOrigin, CycleJudging, HookFuture, HostContext,
+    JobInput, PipelineHooks, ProgramIdFn, Simulated, Skip, Step,
 };
 use zkminer_witness_host::spawner::Spawner;
 use zkminer_witness_sandbox::{delegated_root, landlock_abi, SandboxError, MIN_LANDLOCK_ABI};
@@ -550,8 +550,9 @@ impl Env {
         anvil.mine(40).await;
 
         let known = elf.clone();
-        let image_id_fn: ImageIdFn =
-            Arc::new(move |b: &[u8]| (b == known.as_slice()).then_some(image_id));
+        let program_id_fn: ProgramIdFn = Arc::new(move |ps: B256, b: &[u8]| {
+            (ps == risc_zero_groth16_v1_id() && b == known.as_slice()).then_some(image_id)
+        });
         // The execute worker's build, from its handshake before any guest ran in it, as the runtime
         // asks when serving starts.
         let execute_build = execute_worker_build(&bins.worker, &root, Duration::from_secs(60))
@@ -573,7 +574,7 @@ impl Env {
             execute_memory_bytes: 512 << 20,
             execute_timeout: Duration::from_secs(120),
             max_artifact_bytes: 4 << 20,
-            image_id_fn,
+            program_id_fn,
             eviction_value: eviction_by_age(),
         };
         Some(Env {
@@ -771,12 +772,19 @@ fn a_full_binding_job_publishes_a_bundle_the_store_reads_back_verified() {
         assert!(!sim.builder.artifact_cached);
 
         // The store reads it back verified: record, W, ELF.
-        let image_id_fn = env.ctx.image_id_fn.clone();
+        let program_id_fn = env.ctx.program_id_fn.clone();
+        let image_id_fn = program_id_for(&program_id_fn, risc_zero_groth16_v1_id());
         let b = env
             .ctx
             .store
-            .verify(&sim.bundle, &descriptor_hash_of_abi, &*image_id_fn)
+            .verify(&sim.bundle, &descriptor_hash_of_abi, &image_id_fn)
             .unwrap();
+        assert_eq!(
+            b.format_version,
+            zkminer_witness::bundle::BUNDLE_FORMAT_VERSION
+        );
+        assert_eq!(b.proof_system_id, risc_zero_groth16_v1_id());
+        assert_eq!(b.proof_nonce, None);
         assert_eq!(b, sim.record);
         let mut w = Vec::new();
         std::io::Read::read_to_end(&mut env.ctx.store.open_w(&sim.bundle).unwrap(), &mut w)
@@ -835,7 +843,7 @@ fn a_full_binding_job_publishes_a_bundle_the_store_reads_back_verified() {
         assert_eq!(
             env.ctx
                 .store
-                .open_elf(env.image_id(), &*image_id_fn)
+                .open_elf(env.image_id(), &image_id_fn)
                 .unwrap(),
             fibonacci().0
         );

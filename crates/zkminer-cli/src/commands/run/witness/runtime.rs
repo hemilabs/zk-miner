@@ -101,8 +101,8 @@ use zkminer_witness_host::broker_proc::BrokerProcess;
 use zkminer_witness_host::paths;
 use zkminer_witness_host::pipeline::{
     descriptor_hash_of_abi, eviction_by_age, execute_worker_build, risc0_build_id,
-    simulate_witness_job, sys_rand_rule, CycleJudging, HookFuture, HostContext, ImageIdFn,
-    JobInput, PipelineHooks, Simulated, Skip,
+    simulate_witness_job, sys_rand_rule, verify_bundle, CycleJudging, HookFuture, HostContext,
+    JobInput, PipelineHooks, ProgramIdFn, Simulated, Skip,
 };
 use zkminer_witness_host::spawner::Spawner;
 use zkminer_witness_host::store_open::open_store;
@@ -735,7 +735,8 @@ pub(crate) struct WitnessRuntime {
     /// Unix seconds until which a job's verdict holds (a cache of the store's verdicts).
     verdict_until: Mutex<HashMap<B256, u64>>,
     blame: Mutex<Blame>,
-    image_ids: Arc<Mutex<HashMap<B256, B256>>>,
+    /// Program ids derived so far, by (backend, keccak of the ELF).
+    program_ids: Arc<Mutex<HashMap<(&'static str, B256), B256>>>,
     brain: Mutex<Option<BrainLink>>,
     sim_slots: Arc<tokio::sync::Semaphore>,
     classify_slots: Arc<tokio::sync::Semaphore>,
@@ -920,7 +921,7 @@ impl WitnessRuntime {
             descriptors: Mutex::new(HashMap::new()),
             verdict_until: Mutex::new(HashMap::new()),
             blame: Mutex::new(Blame::default()),
-            image_ids: Arc::new(Mutex::new(HashMap::new())),
+            program_ids: Arc::new(Mutex::new(HashMap::new())),
             brain: Mutex::new(None),
             sim_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SIMULATIONS)),
             classify_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CLASSIFICATIONS)),
@@ -1996,16 +1997,21 @@ impl WitnessRuntime {
         })
     }
 
-    /// risc0's image id of an ELF, derived on a risc0 measure worker (cached by the ELF's keccak),
-    /// waiting up to [`IMAGE_ID_TIMEOUT`] for one to be free. `None` without a measure pool (deriving
-    /// on a prove worker could cost it a proof), or when none came free in time: that is counted in
-    /// `image_id_unavailable`, so a caller can tell "could not derive now" from "not this image id".
-    /// A held lock's reads need no derivation (its bundle records the ELF's digest).
-    fn image_id_fn(&self) -> ImageIdFn {
-        let cache = self.image_ids.clone();
+    /// An ELF's program id under a proof system: for the risc0 ids (Groth16, Keccak STARK, hybrid:
+    /// one image id), risc0's, derived on a risc0 measure worker (cached by the ELF's keccak),
+    /// waiting up to [`IMAGE_ID_TIMEOUT`] for one to be free; `None` for any other system. `None`
+    /// also without a measure pool (deriving on a prove worker could cost it a proof), or when none
+    /// came free in time: that is counted in `image_id_unavailable`, so a caller can tell "could not
+    /// derive now" from "not this program id". A held lock's reads need no derivation (its bundle
+    /// records the ELF's digest).
+    fn program_id_fn(&self) -> ProgramIdFn {
+        let cache = self.program_ids.clone();
         let unavailable = self.image_id_unavailable.clone();
-        Arc::new(move |elf: &[u8]| {
-            let key = keccak256(elf);
+        Arc::new(move |proof_system_id: B256, elf: &[u8]| {
+            let backend = zkminer_chain::auction::ProofSystem::from_id(proof_system_id)
+                .map(|p| p.backend())
+                .filter(|b| *b == zkminer_prover_protocol::BACKEND_RISC0)?;
+            let key = (backend, keccak256(elf));
             if let Some(id) = lock(&cache).get(&key) {
                 return Some(*id);
             }
@@ -2097,7 +2103,7 @@ impl WitnessRuntime {
             execute_memory_bytes: w.execute_memory_bytes,
             execute_timeout: EXECUTE_TIMEOUT,
             max_artifact_bytes: MAX_ARTIFACT_BYTES,
-            image_id_fn: self.image_id_fn(),
+            program_id_fn: self.program_id_fn(),
             eviction_value: eviction_by_age(),
         }
     }
@@ -2376,10 +2382,10 @@ impl WitnessRuntime {
     ) -> Option<Candidate> {
         lock(&self.execute_build).as_ref()?;
         let profile = self.host_profile(po2s)?;
-        let (s, prover, idf) = (store.clone(), self.client.address, self.image_id_fn());
+        let (s, prover, pidf) = (store.clone(), self.client.address, self.program_id_fn());
         blocking(move || {
             let r = s.latest(jid, dh, prover).ok()?;
-            let (record, elf) = s.verify_with_elf(&r, &descriptor_hash_of_abi, &*idf).ok()?;
+            let (record, elf) = verify_bundle(&s, &r, &pidf).ok()?;
             let execute_ms = record.execute_ms_per_po2?;
             if !revalidate(&record, &profile).is_current() {
                 return None;
@@ -2988,9 +2994,9 @@ impl WitnessRuntime {
         let store = self.store()?;
         // 1. Revalidate the bundle against the host as it is now: the cards' po2 set read again here,
         //    not the one the simulation began with.
-        let (s, b, idf) = (store.clone(), c.bundle, self.image_id_fn());
-        match blocking(move || s.verify(&b, &descriptor_hash_of_abi, &*idf)).await {
-            Ok(Ok(r)) if r == c.record => {}
+        let (s, b, pidf) = (store.clone(), c.bundle, self.program_id_fn());
+        match blocking(move || verify_bundle(&s, &b, &pidf)).await {
+            Ok(Ok((r, _))) if r == c.record => {}
             Ok(Ok(_)) => {
                 self.record_verdict(
                     jid,
@@ -4154,10 +4160,8 @@ impl WitnessRuntime {
                         .is_some_and(|w| w.is_input_mismatch())
                     {
                         // The retained W failed its hash at the worker: check the bundle as §15.2 says.
-                        let (s, b, idf) = (store.clone(), l.bundle, self.image_id_fn());
-                        if let Err(se) =
-                            blocking(move || s.verify(&b, &descriptor_hash_of_abi, &*idf)).await?
-                        {
+                        let (s, b, pidf) = (store.clone(), l.bundle, self.program_id_fn());
+                        if let Err(se) = blocking(move || verify_bundle(&s, &b, &pidf)).await? {
                             return Err(self.bundle_trouble(jid, l.lock_deadline, &se, false));
                         }
                         l.failure = on(PostLockFailureClass::ProverCrash);
@@ -4317,6 +4321,9 @@ impl WitnessRuntime {
         };
         let mut record = l.record.clone();
         record.version = writer.version();
+        // Written in this build's format: a format-2 record's proof system and nonce already read as
+        // what format 2 meant (risc0 Groth16, none).
+        record.format_version = zkminer_witness::bundle::BUNDLE_FORMAT_VERSION;
         record.po2_results = vec![Po2Result {
             po2: u32::from(po2),
             journal_hex: hex::encode(&dv.journal),
@@ -4774,7 +4781,7 @@ impl WitnessRuntime {
             .witness_bundle(jid)
             .filter(|w| w.prover == us && w.descriptor_hash == rec.descriptor_hash)
             .map(|w| BundleKey::new(w.job_id, w.descriptor_hash, w.prover).at(w.version));
-        let (s, idf) = (store.clone(), self.image_id_fn());
+        let (s, pidf) = (store.clone(), self.program_id_fn());
         let unavailable_before = self.image_id_unavailable.load(Ordering::SeqCst);
         let dh = rec.descriptor_hash;
         let verified = blocking(move || {
@@ -4785,7 +4792,7 @@ impl WitnessRuntime {
                     continue;
                 }
                 tried.push(r);
-                match s.verify_with_elf(&r, &descriptor_hash_of_abi, &*idf) {
+                match verify_bundle(&s, &r, &pidf) {
                     Ok((record, elf)) => return Ok((r, record, elf)),
                     // An unavailable store is not a reason to look elsewhere.
                     Err(e) if e.is_unavailable() => return Err(e),
@@ -4793,9 +4800,9 @@ impl WitnessRuntime {
                 }
             }
             match s.latest(jid, dh, us) {
-                Ok(r) if !tried.contains(&r) => s
-                    .verify_with_elf(&r, &descriptor_hash_of_abi, &*idf)
-                    .map(|(record, elf)| (r, record, elf)),
+                Ok(r) if !tried.contains(&r) => {
+                    verify_bundle(&s, &r, &pidf).map(|(record, elf)| (r, record, elf))
+                }
                 // The latest is one already tried, and its failure (set when it was) is the answer.
                 Ok(r) => Err(last.unwrap_or_else(|| StoreError::Missing {
                     path: s.root().join(format!("v{}", r.version)),
@@ -5294,9 +5301,9 @@ impl PipelineHooks for Hooks {
                 Ok(Err(e)) => return Err((SkipReason::ElfUnavailable, format!("{e:#}"))),
                 Err(_) => return Err((SkipReason::ElfUnavailable, "ELF fetch timed out".into())),
             };
-            let (idf, bytes) = (rt.image_id_fn(), elf.clone());
+            let (pidf, bytes, ps) = (rt.program_id_fn(), elf.clone(), self.gate.proof_system_id);
             let before = rt.image_id_unavailable.load(Ordering::SeqCst);
-            let id = blocking(move || idf(&bytes))
+            let id = blocking(move || pidf(ps, &bytes))
                 .await
                 .map_err(|e| (SkipReason::HostInternal, format!("{e:#}")))?;
             let unavailable = rt.image_id_unavailable.load(Ordering::SeqCst) != before;

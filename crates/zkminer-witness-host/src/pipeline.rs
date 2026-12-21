@@ -93,9 +93,42 @@ use crate::abort::{AbortReason, AbortToken};
 use crate::builder_run::{run_builder_abortable, BuilderRun, WitnessSink};
 use crate::spawner::Spawner;
 
-/// risc0's image-id computation (or a lookup of ids the caller already verified): `None` when the
-/// bytes are not an ELF it knows.
-pub type ImageIdFn = Arc<dyn Fn(&[u8]) -> Option<B256> + Send + Sync>;
+/// An ELF's program id under a proof system, by its `proofSystemId`: risc0's image id for the
+/// risc0 ids, the vkey hash for the SP1 ids (or a lookup of ids the caller already verified).
+/// `None` when the bytes are not an ELF of that system, the system is not served here, or the id
+/// cannot be derived now. The store's ELF checks take it bound to one system ([`program_id_for`]).
+pub type ProgramIdFn = Arc<dyn Fn(B256, &[u8]) -> Option<B256> + Send + Sync>;
+/// `f` for the ELFs of `proof_system_id`'s programs, as the store's ELF checks take it.
+pub fn program_id_for(
+    f: &ProgramIdFn,
+    proof_system_id: B256,
+) -> impl Fn(&[u8]) -> Option<B256> + '_ {
+    move |elf| f(proof_system_id, elf)
+}
+
+/// [`Store::verify_with_elf`] with the ELF checked under the proof system the record names (a
+/// format-2 record: `risczero.groth16.v1`). The record is read first to learn it; a record that
+/// names another system by the time it is verified (replaced in between) is corrupt.
+pub fn verify_bundle(
+    store: &Store,
+    r: &BundleRef,
+    program_id_fn: &ProgramIdFn,
+) -> Result<(BundleV1, Vec<u8>), StoreError> {
+    let ps = store.read(r, &descriptor_hash_of_abi)?.proof_system_id;
+    let (record, elf) = store.verify_with_elf(
+        r,
+        &descriptor_hash_of_abi,
+        &program_id_for(program_id_fn, ps),
+    )?;
+    if record.proof_system_id != ps {
+        return Err(StoreError::Corrupt {
+            defect: zkminer_witness_store::Defect::FormatVersion,
+            path: store.root().join(format!("v{}", r.version)),
+        });
+    }
+    Ok((record, elf))
+}
+
 /// The eviction value of an unpinned bundle (lowest evicted first, §15.2).
 pub type EvictionValueFn = Arc<dyn Fn(&BundleMeta) -> u64 + Send + Sync>;
 /// A hook's answer.
@@ -182,9 +215,9 @@ pub struct HostContext {
     /// The largest builder artifact this host reads (the broker also caps it at its
     /// `[artifacts] max_builder_bytes`).
     pub max_artifact_bytes: u64,
-    /// Verifies the guest ELF's image id when it is retained ([`Store::put_elf`]). CPU-heavy for a
-    /// real computation: it runs on a blocking thread.
-    pub image_id_fn: ImageIdFn,
+    /// Verifies the guest ELF's program id under the job's proof system when it is retained
+    /// ([`Store::put_elf`]). CPU-heavy for a real computation: it runs on a blocking thread.
+    pub program_id_fn: ProgramIdFn,
     /// Which unpinned bundles go first when the store needs room for a new one.
     pub eviction_value: EvictionValueFn,
 }
@@ -1712,17 +1745,24 @@ pub async fn simulate_witness_job(
     check_abort(token, P)?;
     let t = Instant::now();
     let hold = {
-        let (store, image_id_fn, elf) = (ctx.store.clone(), ctx.image_id_fn.clone(), elf.to_vec());
-        blocking(P, move || store.put_elf(program_id, &elf, &*image_id_fn))
-            .await?
-            .map_err(|e| match e {
-                StoreError::Rejected(Reject::Record(_)) => Skip::new(
-                    SkipReason::HostInternal,
-                    P,
-                    format!("the image-id function refused the verified ELF: {e}"),
-                ),
-                e => store_skip(&e, P),
-            })?
+        let (store, program_id_fn, elf, ps) = (
+            ctx.store.clone(),
+            ctx.program_id_fn.clone(),
+            elf.to_vec(),
+            d.proofSystemId,
+        );
+        blocking(P, move || {
+            store.put_elf(program_id, &elf, &program_id_for(&program_id_fn, ps))
+        })
+        .await?
+        .map_err(|e| match e {
+            StoreError::Rejected(Reject::Record(_)) => Skip::new(
+                SkipReason::HostInternal,
+                P,
+                format!("the program-id function refused the verified ELF: {e}"),
+            ),
+            e => store_skip(&e, P),
+        })?
     };
     let per_po2: Vec<ExecutedPo2> = resp
         .results
@@ -1769,6 +1809,8 @@ pub async fn simulate_witness_job(
         caller: job.caller,
         execute_ms_per_po2: Some(execute_ms_per_po2),
         elf_sha256: Some(hold.sha256()),
+        proof_system_id: d.proofSystemId,
+        proof_nonce: None,
     };
     let bundle = {
         let record = record.clone();

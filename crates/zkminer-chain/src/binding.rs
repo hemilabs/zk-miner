@@ -10,9 +10,10 @@
 //! `src/core/HemiProveFulfill.sol` `_checkBinding`):
 //! - slot 0 of `journalFields` may hold a marker. `0xffffffff` (journal prefix) requires
 //!   `journal[0:64] == jobId ‖ uint256(prover)` and moves the statement check to `journal[64:]`;
-//!   `0xfffffffe` (SP1 proof nonce) is a check on the SEAL, which this module does not see, so a job
-//!   carrying it is refused here (`NonceUnchecked`) rather than passed. Slot 0 is then cleared
-//!   before the mode is chosen.
+//!   `0xfffffffe` (SP1 proof nonce) is a check on the SEAL: [`check_journal_binding`], which sees
+//!   only the journal, refuses a job carrying it (`NonceUnchecked`) rather than pass it;
+//!   [`check_statement_binding`] checks the statement (the whole journal) and leaves the seal to
+//!   [`check_sp1_seal`]. Slot 0 is then cleared before the mode is chosen.
 //! - `expectedJournalHash == 0` is NONE: nothing to check.
 //! - the remaining `journalFields == 0` is FULL: `keccak256(abi.encode(JOURNAL_PREDICATE_DOMAIN_V1,
 //!   proofSystemId, programId, journal))`.
@@ -105,8 +106,25 @@ pub fn fields_hash(journal: &[u8], fields: B256) -> B256 {
 
 /// Does `journal` satisfy `d`'s binding for job `job_id` locked by `prover`? Mirrors the router's
 /// `_checkBinding`. The SP1 proof-nonce marker binds the seal, not the journal, so a job carrying it
-/// is never reported satisfied (`NonceUnchecked`).
+/// is never reported satisfied (`NonceUnchecked`): a caller that also checks the seal uses
+/// [`check_statement_binding`] and [`check_sp1_seal`].
 pub fn check_journal_binding(
+    d: &JobDescriptor,
+    journal: &[u8],
+    job_id: B256,
+    prover: Address,
+) -> Result<(), BindingMismatch> {
+    if marker(d.journalFields) == Some(PROOF_NONCE_MARKER) {
+        return Err(BindingMismatch::NonceUnchecked);
+    }
+    check_statement_binding(d, journal, job_id, prover)
+}
+
+/// The journal's part of the router's `_checkBinding`: the journal-prefix marker and the statement
+/// binding. Under the SP1 proof-nonce marker the statement is the whole journal (FULL and FIELDS
+/// apply to all of it) and the nonce word of the seal is NOT checked here: a caller serving such a
+/// job must also hold its seal to [`check_sp1_seal`] with [`proof_nonce`] before it is sent.
+pub fn check_statement_binding(
     d: &JobDescriptor,
     journal: &[u8],
     job_id: B256,
@@ -116,9 +134,6 @@ pub fn check_journal_binding(
     let mut statement = journal;
     if let Some(m) = marker(fields) {
         fields.0[..4].fill(0);
-        if m == PROOF_NONCE_MARKER {
-            return Err(BindingMismatch::NonceUnchecked);
-        }
         if m == JOURNAL_PREFIX_MARKER {
             if journal.len() < JOURNAL_PREFIX_BYTES
                 || journal[..32] != job_id.0
@@ -145,6 +160,83 @@ pub fn check_journal_binding(
     }
 }
 
+/// An SP1 Groth16 seal as the router receives it (SP1 circuit v6): the verifier hash's first 4
+/// bytes, the exit code, the vk root and the proof nonce (32 bytes each), then the 256-byte proof.
+pub const SP1_GROTH16_SEAL_BYTES: usize = 4 + 3 * 32 + 256;
+/// Where the nonce word sits in an SP1 seal (`proofBytes[68:100]`, either wrapper).
+pub const SP1_SEAL_NONCE_RANGE: std::ops::Range<usize> = 68..100;
+
+/// Why an SP1 Groth16 seal would not settle its job: the verifier would revert on its shape, or the
+/// router `ProofNonceMismatch` on its nonce word.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sp1SealMismatch {
+    /// Not `SP1_GROTH16_SEAL_BYTES` long.
+    Length(usize),
+    /// Its first 4 bytes are not the circuit v6.1.0 Groth16 verifier hash's.
+    Prefix([u8; 4]),
+    /// `ProofNonceMismatch(expected, actual)`.
+    Nonce {
+        expected: alloy::primitives::U256,
+        actual: alloy::primitives::U256,
+    },
+}
+
+impl std::fmt::Display for Sp1SealMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Sp1SealMismatch::Length(n) => write!(
+                f,
+                "a {n}-byte seal, not an SP1 Groth16 seal ({SP1_GROTH16_SEAL_BYTES} bytes)"
+            ),
+            Sp1SealMismatch::Prefix(p) => write!(
+                f,
+                "a seal prefixed 0x{}, not the circuit v6.1.0 Groth16 verifier's",
+                alloy::hex::encode(p)
+            ),
+            Sp1SealMismatch::Nonce { expected, actual } => {
+                write!(
+                    f,
+                    "ProofNonceMismatch(expected {expected}, actual {actual})"
+                )
+            }
+        }
+    }
+}
+
+/// Would `seal` settle an SP1 Groth16 job? Its length and prefix are the circuit v6.1.0 Groth16
+/// verifier's, and, for a job with the proof-nonce marker (`nonce`: its [`proof_nonce`]), its nonce
+/// word `seal[68..100]` equals the nonce, as the router checks before the verifier. `nonce` `None`:
+/// the job has no nonce marker, and the word is not looked at.
+pub fn check_sp1_seal(
+    seal: &[u8],
+    nonce: Option<alloy::primitives::U256>,
+) -> Result<(), Sp1SealMismatch> {
+    if seal.len() != SP1_GROTH16_SEAL_BYTES {
+        return Err(Sp1SealMismatch::Length(seal.len()));
+    }
+    let h = crate::deployment::pins::SP1_V6_1_0_GROTH16_VERIFIER_HASH;
+    let prefix: [u8; 4] = seal[..4].try_into().unwrap();
+    if prefix != [h[0], h[1], h[2], h[3]] {
+        return Err(Sp1SealMismatch::Prefix(prefix));
+    }
+    if let Some(expected) = nonce {
+        let actual = alloy::primitives::U256::from_be_slice(&seal[SP1_SEAL_NONCE_RANGE]);
+        if actual != expected {
+            return Err(Sp1SealMismatch::Nonce { expected, actual });
+        }
+    }
+    Ok(())
+}
+
+/// The nonce `limbs` stand for (`Σ limb_i << 31 (3 - i)`, SP1's packing): what the router computes
+/// from them in `getProofNonce`, and what a seal proven with `with_proof_nonce(limbs)` carries.
+pub fn nonce_of_limbs(limbs: [u32; 4]) -> alloy::primitives::U256 {
+    use alloy::primitives::U256;
+    limbs.iter().enumerate().fold(U256::ZERO, |n, (i, l)| {
+        n | (U256::from(*l) << (31 * (3 - i)))
+    })
+}
+
 /// `keccak256("HemiProve.ProofBinding.v1")`.
 pub const PROOF_BINDING_DOMAIN_V1: B256 =
     b256!("d9d0b06eb5709bf8ec053d0c242bcb55e68556ff65978aa7ecadc92fd79cde4a");
@@ -152,8 +244,8 @@ pub const PROOF_BINDING_DOMAIN_V1: B256 =
 /// The SP1 proof nonce of `job_id` locked by `prover` on `router` (handoff §8; the router's pure
 /// view `getProofNonce`): `B = keccak256(abi.encode(DOMAIN, chainid, router, jobId, prover))`,
 /// `limb_i = (B >> (96 - 32 i)) & 0x3fffffff`, `nonce = Σ limb_i << (31 (3 - i))`. `router` is the
-/// router PROXY's address. zkminer serves no nonce-marker job yet (`NonceUnchecked`); this is the
-/// pre-check a nonce-bound seal (`seal[68..100]`) would be held to, and pins the derivation.
+/// router PROXY's address. The limbs are what a nonce-marker job is proven with, the nonce what its
+/// seal's word (`seal[68..100]`) is held to ([`check_sp1_seal`]).
 pub fn proof_nonce(
     chain_id: u64,
     router: Address,
@@ -447,6 +539,127 @@ mod tests {
             check_journal_binding(&none, JOURNAL, JOB, PROVER),
             Err(BindingMismatch::NonceUnchecked)
         );
+    }
+
+    /// Under the nonce marker the statement is the whole journal: FULL and FIELDS apply to all of
+    /// it (FIELDS offsets from byte 0), NONE checks nothing, and the journal check alone still
+    /// never reports the job satisfied.
+    #[test]
+    fn under_the_nonce_marker_the_statement_is_the_whole_journal() {
+        let ps = crate::auction::sp1_groth16_v1_id();
+        let full = full_hash(ps, IMAGE_ID, JOURNAL);
+        let mut d = desc(full, slots(&[PROOF_NONCE_MARKER]));
+        d.proofSystemId = ps;
+        assert_eq!(check_statement_binding(&d, JOURNAL, JOB, PROVER), Ok(()));
+        assert!(matches!(
+            check_statement_binding(&d, b"zkpool e2e tesT", JOB, PROVER),
+            Err(BindingMismatch::Journal { .. })
+        ));
+        // A prefix in front is not skipped: it is part of the statement.
+        assert!(check_statement_binding(&d, &prefixed(JOURNAL), JOB, PROVER).is_err());
+        assert_eq!(
+            check_journal_binding(&d, JOURNAL, JOB, PROVER),
+            Err(BindingMismatch::NonceUnchecked)
+        );
+
+        // FIELDS in slots 1..7, offsets from byte 0 of the journal.
+        let f = slots(&[PROOF_NONCE_MARKER, 7]);
+        let mut d = desc(fields_hash(JOURNAL, slots(&[7])), f);
+        d.proofSystemId = ps;
+        assert_eq!(check_statement_binding(&d, JOURNAL, JOB, PROVER), Ok(()));
+        assert_eq!(
+            check_statement_binding(&d, b"zkpool other", JOB, PROVER),
+            Ok(())
+        );
+        assert!(check_statement_binding(&d, b"zkpoo", JOB, PROVER).is_err());
+
+        let none = desc(B256::ZERO, slots(&[PROOF_NONCE_MARKER]));
+        assert_eq!(check_statement_binding(&none, b"", JOB, PROVER), Ok(()));
+        // Without a marker, the statement check is the journal check.
+        let f = desc(full_hash(ps, IMAGE_ID, JOURNAL), B256::ZERO);
+        assert_eq!(
+            check_statement_binding(&f, JOURNAL, JOB, PROVER),
+            check_journal_binding(&f, JOURNAL, JOB, PROVER)
+        );
+    }
+
+    fn sp1_seal(nonce: alloy::primitives::U256) -> Vec<u8> {
+        let h = crate::deployment::pins::SP1_V6_1_0_GROTH16_VERIFIER_HASH;
+        let mut seal = vec![0x5a; SP1_GROTH16_SEAL_BYTES];
+        seal[..4].copy_from_slice(&h[..4]);
+        seal[SP1_SEAL_NONCE_RANGE].copy_from_slice(&nonce.to_be_bytes::<32>());
+        seal
+    }
+
+    /// The nonce word of the handoff vector's job: a seal carrying it passes, one carrying another
+    /// job's or prover's nonce is `ProofNonceMismatch` with both values, and a seal of another shape
+    /// is refused before its word is read.
+    #[test]
+    fn an_sp1_seal_carries_its_jobs_nonce() {
+        use alloy::primitives::U256;
+        let router = Address::repeat_byte(0x11);
+        let (nonce, limbs) = proof_nonce(743111, router, JOB, PROVER);
+        assert_eq!(nonce, U256::from(0x31a212f6a33a73d8f21a9d5966b4653u128));
+        assert_eq!(nonce_of_limbs(limbs), nonce);
+        let seal = sp1_seal(nonce);
+        assert_eq!(check_sp1_seal(&seal, Some(nonce)), Ok(()));
+        // No nonce marker: the word is not looked at.
+        assert_eq!(check_sp1_seal(&sp1_seal(U256::ZERO), None), Ok(()));
+
+        let (other, _) = proof_nonce(
+            743111,
+            router,
+            JOB,
+            address!("4444444444444444444444444444444444444444"),
+        );
+        assert_eq!(
+            check_sp1_seal(&sp1_seal(other), Some(nonce)),
+            Err(Sp1SealMismatch::Nonce {
+                expected: nonce,
+                actual: other
+            })
+        );
+        let (other_job, _) = proof_nonce(743111, router, B256::repeat_byte(9), PROVER);
+        assert!(check_sp1_seal(&sp1_seal(other_job), Some(nonce)).is_err());
+        // Another chain or router is another nonce.
+        assert_ne!(proof_nonce(1, router, JOB, PROVER).0, nonce);
+        assert_ne!(
+            proof_nonce(743111, Address::repeat_byte(0x12), JOB, PROVER).0,
+            nonce
+        );
+
+        assert_eq!(
+            check_sp1_seal(&seal[..SP1_GROTH16_SEAL_BYTES - 1], Some(nonce)),
+            Err(Sp1SealMismatch::Length(SP1_GROTH16_SEAL_BYTES - 1))
+        );
+        let mut risc0 = seal.clone();
+        risc0[..4].copy_from_slice(&[0x73, 0xc4, 0x57, 0xba]);
+        assert!(matches!(
+            check_sp1_seal(&risc0, Some(nonce)),
+            Err(Sp1SealMismatch::Prefix(_))
+        ));
+    }
+
+    /// The limbs' packing agrees with every vector the live router answered.
+    #[test]
+    fn nonce_limbs_pack_as_sp1_packs_them() {
+        use alloy::primitives::U256;
+        for (nonce, limbs) in [
+            (
+                8157429966494166312767719768175514302u128,
+                [823689931, 469517864, 201939907, 12948158],
+            ),
+            (
+                6238643415755799344764758572637723246,
+                [629942002, 461581846, 743445732, 599890542],
+            ),
+            (
+                8640352386461366598656625975475374548,
+                [872452634, 518816459, 157039485, 198773204],
+            ),
+        ] {
+            assert_eq!(nonce_of_limbs(limbs), U256::from(nonce));
+        }
     }
 
     #[test]

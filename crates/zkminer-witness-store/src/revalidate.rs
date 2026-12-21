@@ -134,6 +134,8 @@ mod tests {
             caller: Address::ZERO,
             execute_ms_per_po2: None,
             elf_sha256: None,
+            proof_system_id: zkminer_witness::bundle::risc0_groth16_proof_system_id(),
+            proof_nonce: None,
         }
     }
 

@@ -1,13 +1,23 @@
 //! The retention bundle schema (plan §15.1). The store crate owns the on-disk layout; this module
 //! owns the record types so the miner, the store and tooling agree on them.
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{keccak256, Address, B256};
 use serde::{Deserialize, Serialize};
 
-/// The record format this build writes and reads. 2: `sys_rand_rule` replaced version 1's key
-/// fingerprint when the risc0 `sys_rand` seed became a public rule; a version-1 record does not
-/// load.
-pub const BUNDLE_FORMAT_VERSION: u32 = 2;
+/// The record format this build writes. 3: the record names its job's `proofSystemId` and, for an
+/// SP1 job bound by the proof-nonce marker, the nonce it is proven with. 2: `sys_rand_rule`
+/// replaced version 1's key fingerprint when the risc0 `sys_rand` seed became a public rule; a
+/// version-1 record does not load.
+pub const BUNDLE_FORMAT_VERSION: u32 = 3;
+/// The older format this build still reads ([`BundleV1::format_defect`]): written only for
+/// `risczero.groth16.v1`, so a version-2 record reads as one.
+pub const BUNDLE_FORMAT_V2: u32 = 2;
+
+/// `keccak256("risczero.groth16.v1")`: the proof system of every format-2 record (the chain crate's
+/// `risc_zero_groth16_v1_id`, which this crate does not depend on).
+pub fn risc0_groth16_proof_system_id() -> B256 {
+    keccak256("risczero.groth16.v1")
+}
 
 /// Per-po2 execution results.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,9 +85,36 @@ pub struct BundleV1 {
     /// kept: the ELF's image id is derived again.
     #[serde(default)]
     pub elf_sha256: Option<B256>,
+    /// The job's `proofSystemId` (the descriptor's, recorded so a held lock is proven by the system
+    /// it was simulated for without decoding the descriptor first). A format-2 record has none and
+    /// reads as `risczero.groth16.v1`.
+    #[serde(default = "risc0_groth16_proof_system_id")]
+    pub proof_system_id: B256,
+    /// For an SP1 job bound by the proof-nonce marker: `getProofNonce(jobId, prover).limbs`, the
+    /// argument the prove passes to `with_proof_nonce` (and the nonce word its seal must carry).
+    /// `None` for every other job, and in a format-2 record.
+    #[serde(default)]
+    pub proof_nonce: Option<[u32; 4]>,
 }
 
 impl BundleV1 {
+    /// Why this record's format is not one this build reads: its `format_version` is neither
+    /// [`BUNDLE_FORMAT_VERSION`] nor [`BUNDLE_FORMAT_V2`], or it says 2 but carries what only
+    /// format 3 records (another proof system, a nonce). `None`: it reads.
+    pub fn format_defect(&self) -> Option<&'static str> {
+        match self.format_version {
+            BUNDLE_FORMAT_VERSION => None,
+            BUNDLE_FORMAT_V2
+                if self.proof_system_id == risc0_groth16_proof_system_id()
+                    && self.proof_nonce.is_none() =>
+            {
+                None
+            }
+            BUNDLE_FORMAT_V2 => Some("a format-2 record names a proof system or nonce of format 3"),
+            _ => Some("an unknown record format"),
+        }
+    }
+
     /// The po2 result for `po2`, if executed.
     pub fn at(&self, po2: u32) -> Option<&Po2Result> {
         self.po2_results.iter().find(|r| r.po2 == po2)
@@ -189,6 +226,8 @@ mod tests {
             caller: Address::ZERO,
             execute_ms_per_po2: None,
             elf_sha256: None,
+            proof_system_id: risc0_groth16_proof_system_id(),
+            proof_nonce: None,
         };
         assert_eq!(
             b.input_prefix(),
@@ -206,5 +245,80 @@ mod tests {
         v.as_object_mut().unwrap().remove("execute_ms_per_po2");
         v.as_object_mut().unwrap().remove("elf_sha256");
         assert_eq!(serde_json::from_value::<BundleV1>(v).unwrap(), b);
+    }
+
+    fn record(format_version: u32) -> BundleV1 {
+        BundleV1 {
+            format_version,
+            job_id: B256::repeat_byte(0xaa),
+            descriptor_hash: B256::repeat_byte(1),
+            prover: Address::repeat_byte(0xbb),
+            version: 2,
+            descriptor_hex: "00".into(),
+            submit_tx_hash: B256::repeat_byte(2),
+            prefix: false,
+            image_id: B256::repeat_byte(3),
+            po2_results: Vec::new(),
+            input_sha256: B256::repeat_byte(4),
+            w_sha256: B256::repeat_byte(5),
+            w_len: 6,
+            sys_rand_rule: B256::repeat_byte(7),
+            keccak_po2: 17,
+            worker_builds: vec!["risc0 3.0".into()],
+            created_at_block: 8,
+            builder_id: B256::repeat_byte(9),
+            caller: Address::repeat_byte(10),
+            execute_ms_per_po2: Some(11),
+            elf_sha256: Some(B256::repeat_byte(12)),
+            proof_system_id: risc0_groth16_proof_system_id(),
+            proof_nonce: None,
+        }
+    }
+
+    /// A format-2 record (written before the proof system was recorded) reads as risc0 Groth16
+    /// with no nonce, exactly as it was proven before.
+    #[test]
+    fn a_format_2_record_reads_as_risc0_groth16() {
+        let v2 = record(BUNDLE_FORMAT_V2);
+        let mut v = serde_json::to_value(&v2).unwrap();
+        v.as_object_mut().unwrap().remove("proof_system_id");
+        v.as_object_mut().unwrap().remove("proof_nonce");
+        let read: BundleV1 = serde_json::from_value(v).unwrap();
+        assert_eq!(read, v2);
+        assert_eq!(read.proof_system_id, risc0_groth16_proof_system_id());
+        assert_eq!(read.proof_nonce, None);
+        assert_eq!(read.format_defect(), None);
+        assert_eq!(
+            risc0_groth16_proof_system_id(),
+            alloy_primitives::b256!(
+                "f8fe527fde36a1f428dcd6b89b775a345a829f12ff8f54ba488149a8dc3960c5"
+            )
+        );
+    }
+
+    /// Format 3 carries the proof system and the nonce through a round trip; format 2 cannot
+    /// claim them, and other formats do not read.
+    #[test]
+    fn only_format_3_names_another_proof_system_or_a_nonce() {
+        let mut v3 = record(BUNDLE_FORMAT_VERSION);
+        v3.proof_system_id = keccak256("sp1.groth16.v1");
+        v3.proof_nonce = Some([1, 2, 3, 0x3fff_ffff]);
+        let back: BundleV1 = serde_json::from_slice(&serde_json::to_vec(&v3).unwrap()).unwrap();
+        assert_eq!(back, v3);
+        assert_eq!(back.format_defect(), None);
+
+        let v2 = BundleV1 {
+            format_version: BUNDLE_FORMAT_V2,
+            ..v3.clone()
+        };
+        assert!(v2.format_defect().is_some());
+        let v2_nonce = BundleV1 {
+            proof_system_id: risc0_groth16_proof_system_id(),
+            ..v2.clone()
+        };
+        assert!(v2_nonce.format_defect().is_some());
+        for f in [1, 4] {
+            assert!(record(f).format_defect().is_some(), "format {f}");
+        }
     }
 }
