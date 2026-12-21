@@ -500,3 +500,57 @@ async fn an_unobserved_receipt_does_not_recycle_the_nonce() {
          detector against our own live stake, and the watchdog will evict it"
     );
 }
+
+/// From inside the miner, the ETH pre-flight keeps the held locks' fulfil gas: a balance that pays
+/// for the stake alone is refused beside many held locks, and nothing is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stake_beside_held_locks_keeps_their_fulfil_gas() {
+    let cap = Arc::new(Mutex::new(Captured::new(U256::ZERO, U256::MAX)));
+    let url = start_stub(cap.clone()).await;
+    let signer: alloy::signers::local::PrivateKeySigner = KEY.parse().unwrap();
+    let client = ChainClient::new(&config(&url), signer).await.unwrap();
+    // 1 ETH: the stake flow fits, a thousand 10M-gas fulfils do not.
+    let err = client
+        .approve_and_stake_beside_locks(10 * 10u128.pow(18), 1000)
+        .await
+        .unwrap_err();
+    let err = format!("{err:#}");
+    assert!(
+        err.contains("the 1000 lock(s) the miner holds") && err.contains("nothing was sent"),
+        "got: {err}"
+    );
+    assert!(
+        cap.lock().unwrap().raw_txs.is_empty(),
+        "nothing may be sent"
+    );
+}
+
+/// A stake whose receipt was not seen is looked up later: mined, still pending (the account's mined
+/// nonce has not passed it), or replaced (it has, and the stake has no receipt).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unobserved_stake_is_resolved_by_receipt_or_nonce() {
+    use zkminer_chain::staking::StakeTxState;
+    let cap = Arc::new(Mutex::new(Captured {
+        no_receipt: true,
+        ..Captured::new(U256::MAX, U256::MAX)
+    }));
+    let url = start_stub(cap.clone()).await;
+    let signer: alloy::signers::local::PrivateKeySigner = KEY.parse().unwrap();
+    let client = ChainClient::new(&config(&url), signer).await.unwrap();
+    let tx = alloy::primitives::B256::repeat_byte(0x42);
+    // The stub's mined count is PENDING_NONCE: a stake at it is still pending, one below it was
+    // replaced.
+    assert_eq!(
+        client.stake_tx_state(tx, PENDING_NONCE).await.unwrap(),
+        StakeTxState::Pending
+    );
+    assert_eq!(
+        client.stake_tx_state(tx, PENDING_NONCE - 1).await.unwrap(),
+        StakeTxState::Replaced
+    );
+    cap.lock().unwrap().no_receipt = false;
+    assert_eq!(
+        client.stake_tx_state(tx, PENDING_NONCE - 1).await.unwrap(),
+        StakeTxState::Mined { success: true }
+    );
+}

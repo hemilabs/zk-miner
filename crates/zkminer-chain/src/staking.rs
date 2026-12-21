@@ -296,7 +296,7 @@ impl ChainClient {
                                                 // and 429s (see tx.rs), so the dominant cause is a tx STILL PENDING, not one
                                                 // that failed. Everything the caller would do to clean up — revoke, retry —
                                                 // is destructive against a live tx.
-                return Err(anyhow::Error::new(StakeUnobserved { tx_hash }));
+                return Err(anyhow::Error::new(StakeUnobserved { tx_hash, nonce }));
             }
         };
         self.commit_nonce(nonce);
@@ -374,6 +374,17 @@ impl ChainClient {
         &self,
         amount: u128,
     ) -> Result<Option<alloy::primitives::TxHash>> {
+        self.approve_and_stake_beside_locks(amount, 0).await
+    }
+
+    /// [`Self::approve_and_stake`] from inside a running miner that holds `held_locks` locks: the
+    /// ETH pre-flight also keeps what their fulfils need ([`crate::gas::held_need`]), so the
+    /// approve and the stake cannot spend the gas a held lock's fulfil needs.
+    pub async fn approve_and_stake_beside_locks(
+        &self,
+        amount: u128,
+        held_locks: usize,
+    ) -> Result<Option<alloy::primitives::TxHash>> {
         let amount_u256 = U256::from(amount);
 
         // Snapshot the staked total so a failed-looking stake can be checked against
@@ -397,27 +408,23 @@ impl ChainClient {
             );
         }
 
-        // Pre-flight: the ETH for the approve, the stake and a possible revoke. Short, the approve
-        // would land and the stake be refused for gas, leaving the allowance behind with no ETH
-        // to revoke it.
+        // Pre-flight: the ETH for the approve, the stake and a possible revoke (and, beside held
+        // locks, their fulfils). Short, the approve would land and the stake be refused for gas,
+        // leaving the allowance behind with no ETH to revoke it.
         let (_, max_fee) = self.base_fees().await;
-        let gas_need = crate::gas::stake_flow_need(max_fee);
         let eth: u128 = self
             .get_eth_balance()
             .await
             .context("Failed to read the ETH balance before staking")?
             .try_into()
             .unwrap_or(u128::MAX);
-        if eth < gas_need {
-            anyhow::bail!(
-                "Not enough ETH for gas: {} holds {}, and approving and staking can take up to {} \
-                 at today's fees. Nothing was sent: send ETH to {} and try again.",
-                self.address,
-                crate::gas::fmt_eth(eth, false),
-                crate::gas::fmt_eth(gas_need, true),
-                self.address,
-            );
-        }
+        stake_gas_check(
+            self.address,
+            eth,
+            max_fee,
+            self.fulfill_gas_limit,
+            held_locks,
+        )?;
 
         let current_allowance = self
             .get_hemi_allowance(self.address, self.hemi_prove_staking)
@@ -499,6 +506,100 @@ impl ChainClient {
     }
 }
 
+/// Whether `eth` (wei) pays for approving and staking at `max_fee` while keeping what the fulfils
+/// of `held_locks` locks need ([`crate::gas::held_need`]): `Err` says how short, and that nothing
+/// was sent.
+pub fn stake_gas_check(
+    address: Address,
+    eth: u128,
+    max_fee: u128,
+    fulfill_gas_limit: u64,
+    held_locks: usize,
+) -> Result<()> {
+    let flow = crate::gas::stake_flow_need(max_fee);
+    let held = crate::gas::held_need(fulfill_gas_limit, max_fee, held_locks);
+    let need = flow.saturating_add(held);
+    if eth >= need {
+        return Ok(());
+    }
+    let fmt = crate::gas::fmt_eth;
+    if held_locks == 0 {
+        anyhow::bail!(
+            "Not enough ETH for gas: {address} holds {}, and approving and staking can take up to \
+             {} at today's fees. Nothing was sent: send ETH to {address} and try again.",
+            fmt(eth, false),
+            fmt(flow, true),
+        );
+    }
+    anyhow::bail!(
+        "Not enough ETH for gas: {address} holds {}, and the fulfils of the {held_locks} lock(s) \
+         the miner holds need {} of it at today's fees, plus up to {} for approving and staking \
+         ({} in all). Staking now could spend the gas a held lock's fulfil needs, so nothing was \
+         sent: send at least {} to {address}, or stake once the held jobs are done.",
+        fmt(eth, false),
+        fmt(held, true),
+        fmt(flow, true),
+        fmt(need, true),
+        fmt(need - eth, true),
+    );
+}
+
+/// Where a stake transaction whose receipt was not seen in time stands now
+/// ([`ChainClient::stake_tx_state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StakeTxState {
+    /// Mined: `success` false is a revert (no HEMI moved).
+    Mined { success: bool },
+    /// A later nonce of this account has mined and this transaction has no receipt: another
+    /// transaction took its nonce, and it can no longer land.
+    Replaced,
+    /// Neither yet: it may still land.
+    Pending,
+}
+
+impl ChainClient {
+    /// Look up the stake transaction `tx_hash` sent at `nonce` (a [`StakeUnobserved`]): its
+    /// receipt, else whether this account's mined nonce has passed it.
+    pub async fn stake_tx_state(
+        &self,
+        tx_hash: alloy::primitives::TxHash,
+        nonce: u64,
+    ) -> Result<StakeTxState> {
+        use alloy::providers::Provider as _;
+        let mined_state = |r: Option<alloy::rpc::types::TransactionReceipt>| {
+            r.map(|r| StakeTxState::Mined {
+                success: r.status(),
+            })
+        };
+        let receipt = self
+            .provider
+            .get_transaction_receipt(tx_hash)
+            .await
+            .context("Failed to read the stake transaction's receipt")?;
+        if let Some(state) = mined_state(receipt) {
+            return Ok(state);
+        }
+        let mined = self
+            .provider
+            .get_transaction_count(self.address)
+            .await
+            .context("Failed to read the account's mined nonce")?;
+        if mined <= nonce {
+            return Ok(StakeTxState::Pending);
+        }
+        // The nonce is used: by this transaction (mined between the two reads), or by another.
+        let receipt = self
+            .provider
+            .get_transaction_receipt(tx_hash)
+            .await
+            .context("Failed to read the stake transaction's receipt")?;
+        Ok(match mined_state(receipt) {
+            Some(state) => state,
+            None => StakeTxState::Replaced,
+        })
+    }
+}
+
 /// What [`ChainClient::approve_hemi_token`] and [`ChainClient::stake`] say of a mined revert whose
 /// call succeeds when it is run again.
 const MINED_REVERT_GONE: &str = "the same call succeeds now, so what refused it has changed \
@@ -534,6 +635,8 @@ impl std::error::Error for StakingRefused {}
 #[derive(Debug)]
 pub struct StakeUnobserved {
     pub tx_hash: alloy::primitives::TxHash,
+    /// The nonce it was sent at ([`ChainClient::stake_tx_state`] tells later whether it landed).
+    pub nonce: u64,
 }
 
 impl std::fmt::Display for StakeUnobserved {
@@ -811,5 +914,35 @@ mod headroom_tests {
     #[test]
     fn zero_wanted_is_never_starved() {
         assert!(!collateral_headroom(0, 150 * H, 0, 0, true).is_starved());
+    }
+}
+
+#[cfg(test)]
+mod stake_gas_tests {
+    use super::*;
+
+    const GWEI: u128 = 1_000_000_000;
+
+    /// Beside held locks, the stake must leave their fulfils' gas: the pre-flight asks for both, and
+    /// says so; with none held it asks for the stake flow alone, as before.
+    #[test]
+    fn the_stake_keeps_the_gas_held_locks_need() {
+        let us = Address::repeat_byte(0x11);
+        let fee = GWEI;
+        let flow = crate::gas::stake_flow_need(fee);
+        let held = crate::gas::held_need(10_000_000, fee, 2);
+        assert!(stake_gas_check(us, flow, fee, 10_000_000, 0).is_ok());
+        let alone = stake_gas_check(us, flow - 1, fee, 10_000_000, 0).unwrap_err();
+        assert!(format!("{alone}").contains("Nothing was sent"), "{alone}");
+        // Enough for the stake, not for the stake and the two held fulfils.
+        let short = format!(
+            "{}",
+            stake_gas_check(us, flow + held - 1, fee, 10_000_000, 2).unwrap_err()
+        );
+        assert!(
+            short.contains("the 2 lock(s) the miner holds") && short.contains("nothing was sent"),
+            "{short}"
+        );
+        assert!(stake_gas_check(us, flow + held, fee, 10_000_000, 2).is_ok());
     }
 }
