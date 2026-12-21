@@ -8,6 +8,7 @@
 //! worker in the miner, which may be busy); one that does not (another copy replaced it, or an
 //! older record without the digest) falls back to `image_id_fn`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use alloy_primitives::B256;
@@ -80,6 +81,17 @@ impl Inner {
         expected_sha256: Option<B256>,
         image_id_fn: &dyn Fn(&[u8]) -> Option<B256>,
     ) -> Result<Vec<u8>, StoreError> {
+        self.read_elf_trusting(image_id, &|d| Some(*d) == expected_sha256, image_id_fn)
+    }
+
+    /// [`Inner::read_elf`], with the bytes passing without `image_id_fn` whenever `trusted` holds
+    /// for their `sha256`.
+    fn read_elf_trusting(
+        &self,
+        image_id: &B256,
+        trusted: &dyn Fn(&B256) -> bool,
+        image_id_fn: &dyn Fn(&[u8]) -> Option<B256>,
+    ) -> Result<Vec<u8>, StoreError> {
         let elfs = self.elfs()?;
         let name = elf_name(image_id);
         let p = elfs.child(&name);
@@ -88,7 +100,7 @@ impl Inner {
             Err(ReadError::Io(e)) if is_enoent(&e) => return Err(StoreError::Missing { path: p }),
             Err(e) => return Err(entry_read_error(e, &p)),
         };
-        if expected_sha256.is_some_and(|d| sha256(&bytes) == d) {
+        if trusted(&sha256(&bytes)) {
             return Ok(bytes);
         }
         if image_id_fn(&bytes) != Some(*image_id) {
@@ -140,8 +152,12 @@ impl Store {
     /// by the caller), and holds it until the returned [`ElfHold`] is dropped. The hold is taken
     /// before the area is looked at, so a concurrent eviction cannot collect the copy this call
     /// accepts. An existing copy that verifies is kept (stripped and unstripped copies share an
-    /// image id); one that does not is replaced. [`crate::BundleWriter::finish`] requires the ELF
-    /// to be present. The hold carries the `sha256` of the copy retained ([`ElfHold::sha256`]).
+    /// image id); one that does not is replaced. A copy whose digest a readable version recorded
+    /// (verified when it was retained, and what that version's reads check) is kept without
+    /// `image_id_fn`: a twin never replaces a copy other bundles (a held lock's) read, whether or
+    /// not the twin's derivation can run now (an SP1 vkey costs minutes and may be unavailable, which
+    /// would read as a mismatch). [`crate::BundleWriter::finish`] requires the ELF to be present.
+    /// The hold carries the `sha256` of the copy retained ([`ElfHold::sha256`]).
     pub fn put_elf(
         &self,
         image_id: B256,
@@ -156,11 +172,26 @@ impl Store {
         if image_id_fn(bytes) != Some(image_id) {
             return Err(StoreError::Rejected(Reject::Record(Defect::ImageId)));
         }
-        let mut hold = {
+        let (mut hold, recorded) = {
             let mut st = inner.state();
-            inner.hold_locked(&mut st, image_id, sha256(bytes))
+            let recorded: HashSet<B256> = st
+                .versions
+                .values()
+                .filter_map(|v| v.record.as_ref().ok())
+                .filter(|s| s.image_id == image_id)
+                .filter_map(|s| s.elf_sha256)
+                .collect();
+            (
+                inner.hold_locked(&mut st, image_id, sha256(bytes)),
+                recorded,
+            )
         };
-        match inner.read_elf(&image_id, Some(hold.sha256), image_id_fn) {
+        let new_sha = hold.sha256;
+        match inner.read_elf_trusting(
+            &image_id,
+            &|d| *d == new_sha || recorded.contains(d),
+            image_id_fn,
+        ) {
             Ok(existing) => {
                 // A twin with the same image id may be the copy kept: the digest is of what is held.
                 hold.sha256 = sha256(&existing);

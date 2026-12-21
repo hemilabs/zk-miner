@@ -1240,6 +1240,39 @@ fn elf_area_verifies_and_shares() {
     );
 }
 
+/// A twin (another copy with the same program id) never replaces a copy a published version
+/// recorded, even when the existing copy's id cannot be derived now (an SP1 vkey derivation that is
+/// unavailable reads as `None`): the version's reads keep their digest. An unreferenced copy that
+/// does not verify is still replaced.
+#[test]
+fn a_twin_never_replaces_a_copy_a_version_recorded() {
+    let d = tmpdir();
+    let s = open(d.path());
+    let id = sha256(&elf(1));
+    let spec = Spec::new(job(50));
+    put_and_publish(&s, &spec, &witness(1, 100));
+    let twin = [elf(1), b"another section".to_vec()].concat();
+    // Only the twin derives (the existing copy's derivation is unavailable).
+    let twin_only = |b: &[u8]| (b == twin.as_slice()).then_some(id);
+    let h = s.put_elf(id, &twin, &twin_only).unwrap();
+    assert_eq!(h.sha256(), sha256(&elf(1)), "the recorded copy is kept");
+    assert_eq!(s.open_elf(id, &image_id).unwrap(), elf(1));
+    let rec = spec.bundle(&witness(1, 100));
+    assert_eq!(
+        s.open_bundle_elf(&rec, &|_: &[u8]| None).unwrap(),
+        elf(1),
+        "read by its digest, no derivation"
+    );
+    drop(h);
+    // No version references a copy: one that does not verify is replaced.
+    let id2 = sha256(&elf(2));
+    drop(s.put_elf(id2, &elf(2), &image_id).unwrap());
+    let twin2 = [elf(2), b"x".to_vec()].concat();
+    let only2 = |b: &[u8]| (b == twin2.as_slice()).then_some(id2);
+    let h = s.put_elf(id2, &twin2, &only2).unwrap();
+    assert_eq!(h.sha256(), sha256(&twin2));
+}
+
 #[test]
 fn verdicts_persist_expire_and_stay_fixed() {
     let d = tmpdir();
