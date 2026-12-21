@@ -153,6 +153,27 @@ pub type HookFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 4 << 20;
 /// Wall clock of one sandboxed execute (every po2 of the host's set).
 pub const DEFAULT_EXECUTE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The rate, in SP1 proving-cost units per second, an SP1 job's sandboxed execute is assumed to
+/// reach at least: the portable executor with gas metering, at the simulation's low CPU weight
+/// beside proofs that keep the CPUs busy (measured well above this; kept low on purpose).
+pub const SP1_CONSERVATIVE_EXECUTE_UNITS_PER_SEC: u64 = 5_000_000;
+
+/// The longest wall clock an SP1 job's execute gets, however large its cap: at
+/// [`SP1_CONSERVATIVE_EXECUTE_UNITS_PER_SEC`] it covers [`MAX_HOST_GUEST_CYCLES`].
+pub const SP1_MAX_EXECUTE_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// The wall clock of an SP1 job's execute under the cap `max_guest_cycles` (proving-cost units):
+/// `base`, or the time the cap takes at [`SP1_CONSERVATIVE_EXECUTE_UNITS_PER_SEC`] when that is
+/// longer, at most [`SP1_MAX_EXECUTE_TIMEOUT`] (or `base` when that is longer). With it, whether a
+/// guest within its cap could have finished in time: only then is a timeout the guest's own doing
+/// (the host advertised that cap, so running out of time below it is the host's).
+pub fn sp1_execute_timeout(max_guest_cycles: u64, base: Duration) -> (Duration, bool) {
+    let need =
+        Duration::from_secs(max_guest_cycles.div_ceil(SP1_CONSERVATIVE_EXECUTE_UNITS_PER_SEC));
+    let timeout = need.max(base).min(SP1_MAX_EXECUTE_TIMEOUT.max(base));
+    (timeout, need <= timeout)
+}
 /// The most `maxGuestCycles` a host admits when its configuration names no maximum and nothing
 /// lower is derived from its cards (the miner's own derivation is capped here too).
 pub const MAX_HOST_GUEST_CYCLES: u64 = 1 << 34;
@@ -788,6 +809,16 @@ async fn static_gates(
     binding_served(d, job.prover).map_err(|why| skip(SkipReason::UnsupportedBinding, why))?;
     let limits = effective_limits(&envelope.job.limits, &ctx.host_maxima)
         .map_err(|e| skip(SkipReason::LimitsAboveHostMaxima, &e.to_string()))?;
+    // An SP1 guest cannot run in zero cycles, and the execute worker refuses a cap of 0 as a bad
+    // request (which is no one's fault, so retried): the job's own defect, judged here before any
+    // builder, ELF or vkey work. (A risc0 job with the same cap ends at its execute as
+    // GuestCyclesAboveLimit, also the caller's; that path is unchanged.)
+    if sp1.is_some() && limits.maxGuestCycles == 0 {
+        return Err(skip(
+            SkipReason::EnvelopeOutOfRange,
+            "maxGuestCycles is 0: no SP1 guest runs within it",
+        ));
+    }
     if envelope.capabilities.iter().any(|c| {
         matches!(
             c,
@@ -1267,7 +1298,9 @@ fn execute_reason(flavour: ExecFlavour, e: &WitnessExecError) -> SkipReason {
         // grows with what it runs (SP1's own limit stops it in-band first only when the sandbox's
         // cap is the larger). A guest that runs the sandbox out of time or memory within its cap
         // did so by its own workload: judged as a guest failure (retried once, then the caller's),
-        // not retried as this host's resources.
+        // not retried as this host's resources. The pipeline gives an SP1 execute the time its cap
+        // takes at a conservative rate ([`sp1_execute_timeout`]), and judges a timeout the host's
+        // when that time did not fit its bound.
         WitnessExecError::Timeout { .. } | WitnessExecError::OomKilled { .. } => {
             SkipReason::GuestFailed
         }
@@ -2140,6 +2173,8 @@ pub async fn simulate_witness_job(
             let charge = hooks
                 .sp1_execute_charge()
                 .map_err(|(r, d)| Skip::new(r, E, d))?;
+            let (timeout, covers_cap) =
+                sp1_execute_timeout(limits.maxGuestCycles, ctx.execute_timeout);
             let resp = execute_sp1(
                 sp1,
                 &ctx.cgroup_root,
@@ -2147,12 +2182,26 @@ pub async fn simulate_witness_job(
                 req,
                 w_file,
                 format!("wexec-{}", short(job_key)),
-                ctx.execute_timeout,
+                timeout,
             )
             .await;
             drop(charge);
             let resp = match resp {
                 Ok(r) => r,
+                // Out of time before a guest within its cap could have finished at the assumed
+                // rate: this host's resources, never the caller's.
+                Err(f) if f.timed_out && !covers_cap => {
+                    return Err(Skip::new(
+                        SkipReason::ProveResources,
+                        E,
+                        format!(
+                            "the SP1 execute ran out of its {} s before a guest within its cap of \
+                             {} could finish here",
+                            timeout.as_secs(),
+                            limits.maxGuestCycles
+                        ),
+                    ));
+                }
                 Err(f) => {
                     if matches!(ctx.cycle_judging, CycleJudging::PerPo2 { .. })
                         && f.skip.reason() == Some(SkipReason::GuestCyclesAboveLimit)
@@ -2798,6 +2847,32 @@ mod tests {
             ),
             SkipReason::HostInternal
         );
+    }
+
+    /// An SP1 execute's wall clock follows its cap at the conservative rate, from the base up to
+    /// the bound; every cap up to the hard ceiling is covered, so its timeout is the guest's.
+    #[test]
+    fn an_sp1_execute_timeout_follows_its_cap() {
+        let base = Duration::from_secs(600);
+        let rate = SP1_CONSERVATIVE_EXECUTE_UNITS_PER_SEC;
+        assert_eq!(sp1_execute_timeout(1, base), (base, true));
+        assert_eq!(sp1_execute_timeout(600 * rate, base), (base, true));
+        assert_eq!(
+            sp1_execute_timeout(1200 * rate, base),
+            (Duration::from_secs(1200), true)
+        );
+        assert_eq!(
+            sp1_execute_timeout(MAX_HOST_GUEST_CYCLES, base).1,
+            true,
+            "the hard ceiling is covered"
+        );
+        assert_eq!(
+            sp1_execute_timeout(u64::MAX, base),
+            (SP1_MAX_EXECUTE_TIMEOUT, false)
+        );
+        // A caller's own longer base is kept.
+        let long = Duration::from_secs(7200);
+        assert_eq!(sp1_execute_timeout(1, long), (long, true));
     }
 
     #[test]

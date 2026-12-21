@@ -1320,6 +1320,21 @@ fn sp1_witness_jobs_publish_a_format_3_bundle_or_skip_by_binding() {
             Err(StoreError::Missing { .. })
         ));
 
+        // maxGuestCycles = 0: the job's own defect, the caller's, at the static gates (before the
+        // chain gates and the builder), never a host error retried.
+        let mut zero = env.sp1_full(10);
+        zero.job_id = keccak256("sp1-zero-cycles");
+        zero.limits.maxGuestCycles = 0;
+        let hooks = Hooks::new();
+        let (_, r) = env.run(&zero, &hooks).await;
+        let (reason, step, _) = verdict(&r);
+        assert_eq!(
+            (reason, step),
+            (SkipReason::EnvelopeOutOfRange, Step::StaticGates)
+        );
+        assert!(SkipReason::EnvelopeOutOfRange.verdict().blames_caller);
+        assert_eq!(hooks.claimable_calls(), 0);
+
         // No SP1 execute worker: refused before the chain gates and the builder.
         env.ctx.sp1_execute = None;
         let mut spec = env.sp1_full(10);
