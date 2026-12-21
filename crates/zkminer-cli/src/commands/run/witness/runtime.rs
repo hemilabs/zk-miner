@@ -3223,25 +3223,8 @@ impl WitnessRuntime {
                 }
             }
             None => {
-                // An SP1 execute may take its sandbox's whole cap (16 GiB by default, two
-                // simulations at once), beside the warm sp1-gpu-server and the proofs the ledger
-                // admitted: the cap is charged there before the simulation runs, so every proof and
-                // claim admitted meanwhile counts it, and a claimed proof that cannot otherwise fit
-                // takes it back (the simulation is aborted and tried again later).
-                let _execute_ram = if sp1 {
-                    match self.charge_sp1_simulation(jid, token) {
-                        Ok(c) => c,
-                        Err(why) => {
-                            tracing::debug!(
-                                "witness job {}: not simulated now ({why})",
-                                short(jid)
-                            );
-                            return None;
-                        }
-                    }
-                } else {
-                    None
-                };
+                // An SP1 execute's host RAM is charged by the hooks around the execute alone
+                // (`Hooks::sp1_execute_charge`).
                 let ctx = self.host_context(
                     &serving,
                     &store,
@@ -6364,6 +6347,21 @@ impl PipelineHooks for Hooks {
 
     fn abort_token(&self) -> &AbortToken {
         &self.token
+    }
+
+    /// An SP1 execute may take its sandbox's whole cap (16 GiB by default, two simulations at
+    /// once), beside the warm sp1-gpu-server and the proofs the ledger admitted: the cap is charged
+    /// there for the execute alone (not across the vkey derivation, whose own measure charge must
+    /// fit beside it, or the builder), so every proof and claim admitted meanwhile counts it, and a
+    /// claimed proof that cannot otherwise fit takes it back (the simulation is aborted and tried
+    /// again later). Room that is not there now defers the job (`HostBusy`, never the caller's).
+    fn sp1_execute_charge(
+        &self,
+    ) -> Result<zkminer_witness_host::pipeline::ExecuteCharge, (SkipReason, String)> {
+        match self.rt.charge_sp1_simulation(self.gate.job_id, &self.token) {
+            Ok(c) => Ok(c.map(|c| Box::new(c) as Box<dyn Send>)),
+            Err(why) => Err((SkipReason::HostBusy, why)),
+        }
     }
 
     /// Today's ELF path (after the static gates, §5.2 step 3), then the image id derived on a

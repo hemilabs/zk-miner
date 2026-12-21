@@ -358,7 +358,18 @@ pub trait PipelineHooks: Send + Sync {
     /// when the guest halted within the cap, `None` when it went over. Called for every po2 that ran
     /// to either outcome, before the verdict.
     fn executed_po2(&self, _po2: u8, _cycles: Option<u64>) {}
+
+    /// Right before an SP1 job's sandboxed execute (after the ELF, its vkey and the builder): what
+    /// is held for that execute alone, such as the host RAM its sandbox may take on the
+    /// dispatcher's ledger, dropped as soon as the execute ends. `Err` skips the job with that
+    /// verdict.
+    fn sp1_execute_charge(&self) -> Result<ExecuteCharge, (SkipReason, String)> {
+        Ok(None)
+    }
 }
+
+/// What [`PipelineHooks::sp1_execute_charge`] holds for one execute (dropped when it ends).
+pub type ExecuteCharge = Option<Box<dyn Send>>;
 
 /// The build id a witness bundle records for a risc0 worker: its SDK and worker versions as its
 /// `Hello` (or a witness execute's response) names them.
@@ -2124,7 +2135,12 @@ pub async fn simulate_witness_job(
                 max_cycles: Some(limits.maxGuestCycles),
                 memory_limit: sp1.guest_memory_limit,
             };
-            let resp = match execute_sp1(
+            // Held for the execute alone: not across the ELF's vkey derivation or the builder,
+            // which need host RAM of their own.
+            let charge = hooks
+                .sp1_execute_charge()
+                .map_err(|(r, d)| Skip::new(r, E, d))?;
+            let resp = execute_sp1(
                 sp1,
                 &ctx.cgroup_root,
                 token,
@@ -2133,8 +2149,9 @@ pub async fn simulate_witness_job(
                 format!("wexec-{}", short(job_key)),
                 ctx.execute_timeout,
             )
-            .await
-            {
+            .await;
+            drop(charge);
+            let resp = match resp {
                 Ok(r) => r,
                 Err(f) => {
                     if matches!(ctx.cycle_judging, CycleJudging::PerPo2 { .. })

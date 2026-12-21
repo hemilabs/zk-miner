@@ -54,8 +54,8 @@ use zkminer_witness_host::broker_proc::BrokerProcess;
 use zkminer_witness_host::pipeline::{
     descriptor_hash_of_abi, eviction_by_age, execute_worker_build, execute_worker_build_of,
     program_id_for, simulate_witness_job, sys_rand_rule, verify_bundle, ArtifactOrigin,
-    CycleJudging, HookFuture, HostContext, JobInput, PipelineHooks, ProgramIdFn, Simulated, Skip,
-    Sp1Execute, Step, SP1_PO2,
+    CycleJudging, ExecuteCharge, HookFuture, HostContext, JobInput, PipelineHooks, ProgramIdFn,
+    Simulated, Skip, Sp1Execute, Step, SP1_PO2,
 };
 use zkminer_witness_host::spawner::Spawner;
 use zkminer_witness_sandbox::{delegated_root, landlock_abi, SandboxError, MIN_LANDLOCK_ABI};
@@ -424,6 +424,9 @@ struct Hooks {
     token: AbortToken,
     claimable_calls: AtomicU32,
     charges: Mutex<Vec<ArtifactCharge>>,
+    /// SP1 execute charges taken, and whether to refuse them (no host RAM now).
+    sp1_execute_charges: AtomicU32,
+    refuse_sp1_execute_charge: bool,
 }
 
 impl Hooks {
@@ -432,6 +435,8 @@ impl Hooks {
             token: AbortToken::new(),
             claimable_calls: AtomicU32::new(0),
             charges: Mutex::default(),
+            sp1_execute_charges: AtomicU32::new(0),
+            refuse_sp1_execute_charge: false,
         }
     }
     fn claimable_calls(&self) -> u32 {
@@ -458,6 +463,16 @@ impl PipelineHooks for Hooks {
     }
     fn abort_token(&self) -> &AbortToken {
         &self.token
+    }
+    fn sp1_execute_charge(&self) -> Result<ExecuteCharge, (SkipReason, String)> {
+        self.sp1_execute_charges.fetch_add(1, Ordering::SeqCst);
+        if self.refuse_sp1_execute_charge {
+            return Err((
+                SkipReason::HostBusy,
+                "no host RAM for the execute now".into(),
+            ));
+        }
+        Ok(None)
     }
 }
 
@@ -1231,6 +1246,8 @@ fn sp1_witness_jobs_publish_a_format_3_bundle_or_skip_by_binding() {
         let hooks = Hooks::new();
         let (d, r) = env.run(&spec, &hooks).await;
         let sim = r.unwrap_or_else(|e| panic!("{e}"));
+        // The execute's host-RAM charge is taken once, for the execute.
+        assert_eq!(hooks.sp1_execute_charges.load(Ordering::SeqCst), 1);
         assert_eq!(sim.journal, fib(1000).to_le_bytes());
         assert_eq!((sim.w_len, sim.prefix), (4, false));
         assert_eq!(
@@ -1273,6 +1290,20 @@ fn sp1_witness_jobs_publish_a_format_3_bundle_or_skip_by_binding() {
                 .unwrap(),
             sim.bundle
         );
+
+        // No room for the execute's charge: deferred at the execute (the builder has run), never
+        // the caller's.
+        let mut refused = env.sp1_full(1000);
+        refused.job_id = keccak256("sp1-no-room");
+        refused.fields = marked(PROOF_NONCE_MARKER);
+        let hooks = Hooks {
+            refuse_sp1_execute_charge: true,
+            ..Hooks::new()
+        };
+        let (_, r) = env.run(&refused, &hooks).await;
+        let (reason, step, _) = verdict(&r);
+        assert_eq!((reason, step), (SkipReason::HostBusy, Step::Execute));
+        assert!(!SkipReason::HostBusy.verdict().blames_caller);
 
         // The prefix marker: the guest reads n = 20 from the prefix's first word.
         let mut spec = env.sp1_full(1000);
