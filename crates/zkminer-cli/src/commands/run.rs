@@ -8801,7 +8801,8 @@ async fn miner_brain(
     refresh_kept_locks(&state, &journal, &in_flight, &mut kept_rows).await;
     // Witness locks join `in_flight` when they are locked (or recovered), with their collateral and
     // sized cycles, and leave it through `done_tx` like every other lock.
-    let (witness_held_tx, mut witness_held_rx) = mpsc::unbounded_channel::<(B256, u128, u64)>();
+    let (witness_held_tx, mut witness_held_rx) =
+        mpsc::unbounded_channel::<(B256, u128, u64, &'static str)>();
     // The witness locks among `in_flight` (their tasks take a card of their own): the witness runtime
     // is told each tick how many inline jobs still need a card besides them.
     let mut witness_held: std::collections::HashSet<B256> = std::collections::HashSet::new();
@@ -9182,10 +9183,15 @@ async fn miner_brain(
         }
 
         // Witness locks taken (or recovered) since the last tick hold a slot like any lock. Before the
-        // reap below, so a lock that already ended is counted and then reaped in the same pass.
-        while let Ok((jid, collateral, cycles)) = witness_held_rx.try_recv() {
+        // reap below, so a lock that already ended is counted and then reaped in the same pass. Each
+        // is counted as work of its own backend: an SP1 lock also with the SP1 jobs waiting for a
+        // card and the memory their proofs need (`sp1_in_flight`), never as risc0 work.
+        while let Ok((jid, collateral, cycles, backend)) = witness_held_rx.try_recv() {
             in_flight.insert(jid, collateral);
-            inflight_work.insert(jid, (cycles, zkminer_prover_protocol::BACKEND_RISC0));
+            inflight_work.insert(jid, (cycles, backend));
+            if backend == zkminer_prover_protocol::BACKEND_SP1 {
+                sp1_in_flight.insert(jid);
+            }
             witness_held.insert(jid);
         }
         witness_held.retain(|j| in_flight.contains_key(j));
@@ -9645,7 +9651,8 @@ async fn miner_brain(
         };
 
         // The cards as a witness lock sees them: inline jobs still needing one, the cap, and the
-        // cards inline jobs are proving on.
+        // cards inline jobs are proving on (risc0 placements; an SP1 proof's slot, which its
+        // progress names on its row).
         if let Some(w) = &witness_rt {
             let inline = || {
                 in_flight
@@ -9661,7 +9668,26 @@ async fn miner_brain(
                     })
                     .collect()
             };
-            w.note_cards(inline().count(), max_concurrent, busy);
+            let busy_sp1: Vec<String> = {
+                let inline: std::collections::HashSet<B256> = inline().copied().collect();
+                state
+                    .read()
+                    .await
+                    .active_jobs
+                    .iter()
+                    .filter(|j| inline.contains(&j.info.job_id))
+                    .filter(|j| {
+                        j.prover_backend
+                            .starts_with(&format!("{}:", zkminer_prover_protocol::BACKEND_SP1))
+                    })
+                    .map(|j| {
+                        zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(
+                            &j.prover_backend,
+                        )
+                    })
+                    .collect()
+            };
+            w.note_cards(inline().count(), max_concurrent, busy, busy_sp1);
         }
         // Room reserved for a waiting job stays reserved for as long as the job is open, every
         // tick, before anything below can hold claims and skip the candidates (the ceiling, a

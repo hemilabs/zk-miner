@@ -502,7 +502,9 @@ impl Drop for TaskEntry {
 /// its end, like an inline one.
 #[derive(Clone)]
 struct BrainLink {
-    held: mpsc::UnboundedSender<(B256, u128, u64)>,
+    /// A held lock: its job, collateral, cycles and backend (the brain counts it as that backend's
+    /// work).
+    held: mpsc::UnboundedSender<(B256, u128, u64, &'static str)>,
     done: mpsc::UnboundedSender<B256>,
 }
 
@@ -800,8 +802,11 @@ pub(crate) struct WitnessRuntime {
     job_systems: Mutex<HashMap<B256, B256>>,
     /// The brain's view of the cards, each tick: inline jobs still needing a card, and the cap.
     cards: Mutex<Option<(usize, usize)>>,
-    /// The cards (benchmark device ids) inline jobs are proving on, each tick (the brain's view).
+    /// The cards (benchmark device ids) inline risc0 jobs are proving on, each tick (the brain's
+    /// view): busy for a risc0 witness claim.
     busy_cards: Mutex<Vec<String>>,
+    /// The same for inline SP1 jobs: busy for an SP1 witness claim.
+    busy_sp1_cards: Mutex<Vec<String>>,
     /// Jobs whose claim found no card it could take or queue for ([`take_card`]): their deferral
     /// ends as a card frees ([`WitnessRuntime::wake_card_waits`]), not after its fixed retry.
     card_waits: Mutex<HashSet<B256>>,
@@ -992,6 +997,7 @@ impl WitnessRuntime {
             job_systems: Mutex::new(HashMap::new()),
             cards: Mutex::new(None),
             busy_cards: Mutex::new(Vec::new()),
+            busy_sp1_cards: Mutex::new(Vec::new()),
             card_waits: Mutex::new(HashSet::new()),
             woken: Mutex::new(HashSet::new()),
             brain_recovered: AtomicBool::new(false),
@@ -1054,8 +1060,13 @@ impl WitnessRuntime {
 
     /// Fires every running simulation's abort token (a held lock's task is never aborted).
     fn abort_simulations(&self, reason: AbortReason) {
+        self.abort_simulations_where(reason, |_| true);
+    }
+
+    /// [`Self::abort_simulations`], of the jobs `which` picks.
+    fn abort_simulations_where(&self, reason: AbortReason, which: impl Fn(B256) -> bool) {
         for (jid, t) in lock(&self.tasks).iter() {
-            if t.phase.abortable() && t.token.abort(reason) {
+            if t.phase.abortable() && which(*jid) && t.token.abort(reason) {
                 tracing::info!(
                     "witness job {}: simulation aborted ({reason:?})",
                     short(*jid)
@@ -1405,6 +1416,12 @@ impl WitnessRuntime {
                             "witness: sp1.groth16.v1 witness jobs are not served until the SP1 execute worker passes its checks again ({why})"
                         );
                     }
+                    // The SP1 simulations running in the worker just judged unfit stop too (risc0
+                    // ones go on), and none of them locks (`lock` requires a passing SP1 execute
+                    // worker of the bundle's build).
+                    self.abort_simulations_where(AbortReason::Disabled, |jid| {
+                        self.job_backend(jid) == zkminer_prover_protocol::BACKEND_SP1
+                    });
                 }
             }
         }
@@ -1520,7 +1537,7 @@ impl WitnessRuntime {
     /// locks, so only once the brain can account for them).
     pub(crate) fn attach_brain(
         self: &Arc<Self>,
-        held: mpsc::UnboundedSender<(B256, u128, u64)>,
+        held: mpsc::UnboundedSender<(B256, u128, u64, &'static str)>,
         done: mpsc::UnboundedSender<B256>,
     ) {
         let first = lock(&self.brain)
@@ -1574,14 +1591,18 @@ impl WitnessRuntime {
         inline_needing: usize,
         max_concurrent: usize,
         busy: Vec<String>,
+        busy_sp1: Vec<String>,
     ) {
         let freed = {
             let mut cards = lock(&self.cards);
             let mut busy_now = lock(&self.busy_cards);
+            let mut busy_sp1_now = lock(&self.busy_sp1_cards);
             let freed = cards
                 .is_some_and(|(inline, max)| inline_needing < inline || max_concurrent > max)
-                || busy_now.iter().any(|c| !busy.contains(c));
+                || busy_now.iter().any(|c| !busy.contains(c))
+                || busy_sp1_now.iter().any(|c| !busy_sp1.contains(c));
             *busy_now = busy;
+            *busy_sp1_now = busy_sp1;
             *cards = Some((inline_needing, max_concurrent));
             freed
         };
@@ -1621,7 +1642,12 @@ impl WitnessRuntime {
     /// with `gate`'s terms. A job it turns away waits for a card to free ([`Self::wake_card_waits`]).
     fn take_card(&self, jid: B256, gate: &GateOk) -> bool {
         let cards = *lock(&self.cards);
-        let busy = lock(&self.busy_cards).clone();
+        // The cards inline proofs of the job's own backend hold.
+        let busy = if is_sp1_proof_system(gate.proof_system_id) {
+            lock(&self.busy_sp1_cards).clone()
+        } else {
+            lock(&self.busy_cards).clone()
+        };
         let queue = QueueTerms {
             window: gate.window,
             wait_secs: queue_wait_secs(self.proving_timeout().as_secs()),
@@ -3985,6 +4011,22 @@ impl WitnessRuntime {
             }
             return None;
         }
+        // An SP1 job locks only while the SP1 execute worker that simulated it is the one passing
+        // its checks now: one that failed them since (or was replaced) is no witness for the
+        // journal the bundle records.
+        if is_sp1_proof_system(d.proofSystemId)
+            && !lock(&self.sp1_execute_build)
+                .as_ref()
+                .is_some_and(|b| c.record.worker_builds.contains(b))
+        {
+            run::collateral::forget(jid);
+            self.abandon_intent(jid, c.bundle, prior).await;
+            let why = "the SP1 execute worker that simulated it does not pass its checks now";
+            tracing::info!("witness job {}: not locked now — {why}", short(jid));
+            self.record_verdict(jid, caller, SkipReason::NotAdmitted, why)
+                .await;
+            return None;
+        }
         // A Keccak STARK job's terms once more, on its journal, right before its claim: the claim
         // gates run concurrently (and the inline brain beside them), so the sessions ahead it was
         // priced for may have grown since. Its lock is noted in one step with the check that they
@@ -4268,7 +4310,12 @@ impl WitnessRuntime {
         }
         let link = lock(&self.brain).clone();
         let _slot = link.map(|b| {
-            let _ = b.held.send((jid, l.locked_collateral, l.cycles));
+            let _ = b.held.send((
+                jid,
+                l.locked_collateral,
+                l.cycles,
+                backend_of(l.record.proof_system_id),
+            ));
             run::SlotGuard(jid, b.done)
         });
         let result = with_lane(Lane::HeldLock, self.prove_and_fulfil(&mut l)).await;
@@ -7222,14 +7269,14 @@ mod tests {
         let store = s.as_ref().unwrap().store.clone();
         let (jid, other) = (B256::repeat_byte(0xd1), B256::repeat_byte(0xd2));
         let gpu = vec!["gpu0".to_string()];
-        rt.note_cards(1, 1, gpu.clone());
+        rt.note_cards(1, 1, gpu.clone(), Vec::new());
         lock(&rt.card_waits).insert(jid);
         rt.record_verdict(jid, Address::ZERO, SkipReason::NotAdmitted, "no card")
             .await;
         assert!(rt.verdict_holds(&store, jid).await);
-        rt.note_cards(1, 1, gpu.clone());
+        rt.note_cards(1, 1, gpu.clone(), Vec::new());
         assert!(rt.verdict_holds(&store, jid).await, "nothing freed");
-        rt.note_cards(1, 1, Vec::new());
+        rt.note_cards(1, 1, Vec::new(), Vec::new());
         assert!(
             !rt.verdict_holds(&store, jid).await,
             "the inline proof ended: passed over once"
@@ -7237,7 +7284,7 @@ mod tests {
         assert!(rt.verdict_holds(&store, jid).await, "then it holds again");
         // Freed before its deferral is recorded: still woken.
         lock(&rt.card_waits).insert(jid);
-        rt.note_cards(0, 1, Vec::new());
+        rt.note_cards(0, 1, Vec::new(), Vec::new());
         rt.record_verdict(jid, Address::ZERO, SkipReason::NotAdmitted, "no card")
             .await;
         assert!(
@@ -7245,7 +7292,7 @@ mod tests {
             "fewer inline jobs need a card"
         );
         // A witness lock that ends wakes it too.
-        rt.note_cards(0, 1, Vec::new());
+        rt.note_cards(0, 1, Vec::new(), Vec::new());
         lock(&rt.card_waits).insert(jid);
         lock(&rt.tasks).insert(other, Task::new(AbortToken::new(), Phase::Locked));
         drop(TaskEntry {
@@ -7256,11 +7303,24 @@ mod tests {
             !rt.verdict_holds(&store, jid).await,
             "the witness lock ended"
         );
+        // An inline SP1 proof's card ending wakes it as well, and the SP1 cards are kept apart
+        // from the risc0 ones (an SP1 witness claim reads only them).
+        rt.note_cards(0, 2, Vec::new(), gpu.clone());
+        assert_eq!(*lock(&rt.busy_sp1_cards), gpu);
+        assert!(lock(&rt.busy_cards).is_empty());
+        lock(&rt.card_waits).insert(jid);
+        rt.record_verdict(jid, Address::ZERO, SkipReason::NotAdmitted, "no card")
+            .await;
+        rt.note_cards(0, 2, Vec::new(), Vec::new());
+        assert!(
+            !rt.verdict_holds(&store, jid).await,
+            "the inline SP1 proof ended"
+        );
         // A judgement recorded meanwhile is not woken.
         lock(&rt.card_waits).insert(jid);
         rt.record_verdict(jid, Address::ZERO, SkipReason::BelowReservation, "price")
             .await;
-        rt.note_cards(0, 2, Vec::new());
+        rt.note_cards(0, 2, Vec::new(), Vec::new());
         assert!(rt.verdict_holds(&store, jid).await);
     }
 
