@@ -1445,6 +1445,26 @@ const SYSMEM_BEHAVIOUR: &str = "not readable here (the NVIDIA driver hides its C
      runs is paged by Windows either way: the miner sees it, shows it on the dashboard, and runs \
      the proof again where it fits";
 
+/// Each dangerous override set in the environment (`zkminer_config::env::DANGEROUS_OVERRIDES`), as
+/// a warning naming what it turns off; one passing line when none is.
+fn dangerous_overrides_check(report: &mut Report, get: impl Fn(&str) -> Option<String>) {
+    let active = zkminer_config::env::active_dangerous_overrides_with(get);
+    if active.is_empty() {
+        report.say(
+            Level::Pass,
+            "overrides",
+            "no dangerous override is set (README: Dangerous overrides)",
+        );
+    }
+    for o in active {
+        report.say(
+            Level::Warn,
+            "override",
+            format!("{} is set: {} is OFF", o.name, o.disables),
+        );
+    }
+}
+
 pub async fn run(config_path: Option<&Path>) -> Result<()> {
     let mut report = Report::default();
     println!("zkminer doctor — signs and sends nothing, starts no worker");
@@ -1510,6 +1530,7 @@ pub async fn run(config_path: Option<&Path>) -> Result<()> {
             None
         }
     };
+    dangerous_overrides_check(&mut report, |name| std::env::var(name).ok());
     if let Some(c) = &config {
         match c.validate_for_chain() {
             Ok(()) => chain_checks(&mut report, c).await,
@@ -1552,6 +1573,44 @@ pub async fn run(config_path: Option<&Path>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// doctor warns of each dangerous override set on, and only those.
+    #[test]
+    fn doctor_names_each_dangerous_override_set() {
+        let mut report = Report::default();
+        dangerous_overrides_check(&mut report, |n| {
+            (n == "ZKMINER_SKIP_CODE_PINS" || n == "ZKMINER_ALLOW_BROKEN_GPU")
+                .then(|| if n.contains("CODE") { "1" } else { "0" }.to_string())
+        });
+        assert_eq!(report.warnings, 1);
+        assert!(
+            report.lines[0].2.contains("ZKMINER_SKIP_CODE_PINS"),
+            "{:?}",
+            report.lines
+        );
+        let mut report = Report::default();
+        dangerous_overrides_check(&mut report, |_| None);
+        assert_eq!((report.warnings, report.lines[0].0), (0, Level::Pass));
+    }
+
+    /// The workers' copy of the flag rules and of their overrides' table (they do not depend on
+    /// zkminer-config) agrees with zkminer-config's.
+    #[test]
+    fn the_workers_flag_rules_and_overrides_match_the_miners() {
+        use zkminer_config::env as cfg;
+        use zkminer_prover_protocol::env_flag as worker;
+        for v in [
+            "1", "0", "true", "FALSE", " yes", "no ", "on", "off", "", "2", "y", "enable",
+        ] {
+            assert_eq!(cfg::parse_flag(v), worker::parse_flag(v), "{v:?}");
+        }
+        let in_worker: Vec<(&str, &str)> = cfg::DANGEROUS_OVERRIDES
+            .iter()
+            .filter(|o| o.in_worker)
+            .map(|o| (o.name, o.disables))
+            .collect();
+        assert_eq!(in_worker, worker::WORKER_OVERRIDES);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

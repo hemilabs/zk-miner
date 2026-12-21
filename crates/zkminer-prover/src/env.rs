@@ -15,6 +15,12 @@ pub(crate) fn var(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
+/// `ZKMINER_ALLOW_BROKEN_GPU` as a flag (`zkminer_config::env::flag`), through [`var`].
+pub(crate) fn allow_broken_gpu() -> bool {
+    const NAME: &str = "ZKMINER_ALLOW_BROKEN_GPU";
+    zkminer_config::env::flag_from(NAME, var(NAME).as_deref(), false)
+}
+
 #[cfg(test)]
 thread_local! {
     static HERMETIC: std::cell::RefCell<Option<std::collections::HashMap<String, String>>> =

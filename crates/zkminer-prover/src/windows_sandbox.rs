@@ -542,9 +542,9 @@ pub fn account_risk() -> io::Result<Option<AccountRisk>> {
     ))
 }
 
-/// Whether [`ALLOW_PRIVILEGED_ACCOUNT_ENV`] is `1`.
+/// Whether [`ALLOW_PRIVILEGED_ACCOUNT_ENV`] is on (`zkminer_config::env::flag`).
 pub fn privileged_account_allowed() -> bool {
-    std::env::var(ALLOW_PRIVILEGED_ACCOUNT_ENV).is_ok_and(|v| v.trim() == "1")
+    zkminer_config::env::flag(ALLOW_PRIVILEGED_ACCOUNT_ENV, false)
 }
 
 /// Why `zkminer run` (and `zkminer simulate`, which runs requesters' guests too) refuses to start as

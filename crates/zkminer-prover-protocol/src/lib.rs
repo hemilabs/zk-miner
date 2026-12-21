@@ -1,4 +1,5 @@
 pub mod codec;
+pub mod env_flag;
 #[cfg(windows)]
 pub mod ipc;
 #[cfg(windows)]

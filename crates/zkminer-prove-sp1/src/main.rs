@@ -491,7 +491,13 @@ fn init_logging() {
         )
         .log_internal_errors(false)
         .init();
+    for w in zkminer_prover_protocol::env_flag::override_warnings(PROGRAM_ID_CHECK_ENV) {
+        tracing::warn!("{w}");
+    }
 }
+
+/// The variable that turns the vkey-hash↔programId check off (a yes/no flag).
+const PROGRAM_ID_CHECK_ENV: &str = "ZKMINER_SP1_SKIP_PROGRAM_ID_CHECK";
 
 fn main() {
     // First, while the process has one thread: no capability on any thread it will ever have, nor
@@ -5068,12 +5074,7 @@ fn run_proof(
     // guaranteed revert. Reject BEFORE proving, in the order the chain reads it
     // (`vkey_matches_program_id`). Default-on; ZKMINER_SP1_SKIP_PROGRAM_ID_CHECK=1 disables.
     if let Some(pid) = program_id {
-        let skip = matches!(
-            std::env::var("ZKMINER_SP1_SKIP_PROGRAM_ID_CHECK")
-                .ok()
-                .as_deref(),
-            Some("1") | Some("true") | Some("TRUE")
-        );
+        let skip = zkminer_prover_protocol::env_flag::flag(PROGRAM_ID_CHECK_ENV, false).0;
         if !skip {
             // Use bytes32() (a 0x-prefixed 64-hex string, zero-padded) and decode it, NOT
             // bytes32_raw(): the latter does `result[1..].copy_from_slice(&digest.to_bytes_be())`,

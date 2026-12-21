@@ -412,6 +412,9 @@ fn main() {
     }
     // Said on stderr before logging was up; again through it.
     segments::log_fallback();
+    for w in zkminer_prover_protocol::env_flag::override_warnings(PROGRAM_ID_CHECK_ENV) {
+        tracing::warn!("{w}");
+    }
 
     // `--install-artifacts`: the Groth16 component only, answered as a `Warmup` is, then exit. For the
     // Windows miner, at its own integrity, before a Low-integrity worker's warm-up. No GPU, no guest.
@@ -1440,15 +1443,13 @@ fn image_id_matches(image_id: &[u8], program_id: &[u8; 32]) -> bool {
     image_id == program_id.as_slice()
 }
 
+/// The variable that turns the image-id↔programId binding off (a yes/no flag).
+const PROGRAM_ID_CHECK_ENV: &str = "ZKMINER_RISC0_SKIP_PROGRAM_ID_CHECK";
+
 /// Set `ZKMINER_RISC0_SKIP_PROGRAM_ID_CHECK=1` to disable the image-id↔programId binding (only for a
 /// deployment whose risc0 programId is NOT the raw image id). Enforced by default.
 fn program_id_check_disabled() -> bool {
-    matches!(
-        std::env::var("ZKMINER_RISC0_SKIP_PROGRAM_ID_CHECK")
-            .ok()
-            .as_deref(),
-        Some("1") | Some("true") | Some("TRUE")
-    )
+    zkminer_prover_protocol::env_flag::flag(PROGRAM_ID_CHECK_ENV, false).0
 }
 
 /// Refuse to run an ELF whose computed risc0 image id does not match the job's on-chain `programId`,

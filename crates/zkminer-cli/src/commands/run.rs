@@ -282,10 +282,7 @@ fn risc0_selector_refusal(
 }
 
 fn risc0_selector_override_acknowledged() -> bool {
-    matches!(
-        std::env::var(RISC0_SELECTOR_OVERRIDE_ACK_ENV).as_deref(),
-        Ok("1") | Ok("true")
-    )
+    zkminer_config::env::flag(RISC0_SELECTOR_OVERRIDE_ACK_ENV, false)
 }
 
 /// What is missing before this build's risc0 seals can be checked against an audited verifier
@@ -1178,6 +1175,46 @@ fn held_locks_only() -> bool {
 /// slashed unless that key drives them. Set once by `main`, before `run`.
 pub static FORGET_FOREIGN_LOCKS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// The variable that overrides `[prover] refuse_nonactive_programs` (a yes/no flag).
+const REFUSE_NONACTIVE_ENV: &str = "ZKMINER_REFUSE_NONACTIVE_PROGRAMS";
+
+/// `[prover] refuse_nonactive_programs`, set by [`run`] from the config.
+static REFUSE_NONACTIVE_CONFIG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether jobs of a program the registry marks non-Active are declined: the environment's
+/// [`REFUSE_NONACTIVE_ENV`] when it is a readable yes/no, else the config's setting. (An
+/// unreadable value is warned about once, at start.)
+fn refuse_nonactive_programs() -> bool {
+    refuse_nonactive_from(
+        std::env::var(REFUSE_NONACTIVE_ENV).ok().as_deref(),
+        REFUSE_NONACTIVE_CONFIG.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+fn refuse_nonactive_from(env: Option<&str>, configured: bool) -> bool {
+    env.and_then(zkminer_config::env::parse_flag)
+        .unwrap_or(configured)
+}
+
+/// A WARN for each dangerous override set in this process's environment
+/// (`zkminer_config::env::DANGEROUS_OVERRIDES`): each turns off a check that protects the stake or
+/// the host, and should not outlive the reason it was set.
+fn warn_dangerous_overrides() {
+    for o in zkminer_config::env::active_dangerous_overrides() {
+        let whose = if o.in_worker {
+            " (passed to the prover workers)"
+        } else {
+            ""
+        };
+        tracing::warn!(
+            "{}{whose} is set: {} is OFF. Unset it once you no longer need it",
+            o.name,
+            o.disables
+        );
+    }
+}
 
 /// The options of `zkminer run --watch-only`.
 pub struct WatchOnly {
@@ -4165,6 +4202,16 @@ pub async fn run(
     watch: Option<WatchOnly>,
 ) -> Result<()> {
     let config = ZkMinerConfig::load_for(config_path, zkminer_config::ConfigUse::Chain)?;
+    warn_dangerous_overrides();
+    REFUSE_NONACTIVE_CONFIG.store(
+        config.prover.refuse_nonactive_programs,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    // Once, so an unreadable value is warned about at start rather than at every program.
+    zkminer_config::env::flag(
+        REFUSE_NONACTIVE_ENV,
+        config.prover.refuse_nonactive_programs,
+    );
     // SP1 on Metal's kill switch from the config (SP1 Metal port KS1), before any worker is found.
     zkminer_prover::discovery::set_sp1_metal_config(config.prover.sp1_metal);
     // On a Mac, why SP1 on Metal is on or off (KS1A/KS1B: the M5 Max and RAM default, the config or
@@ -18169,20 +18216,17 @@ async fn fetch_elf(
     // ZKMINER_REFUSE_NONACTIVE_PROGRAMS=1 to refuse non-Active programs outright on a deployment
     // whose status mapping you have confirmed.
     if info.status != 0 {
-        if std::env::var("ZKMINER_REFUSE_NONACTIVE_PROGRAMS")
-            .ok()
-            .as_deref()
-            == Some("1")
-        {
+        if refuse_nonactive_programs() {
             return Err(anyhow::anyhow!(
-                "program {} has non-Active registry status {} — refusing (ZKMINER_REFUSE_NONACTIVE_PROGRAMS=1)",
+                "program {} has non-Active registry status {} — refusing ([prover] \
+                 refuse_nonactive_programs, or {REFUSE_NONACTIVE_ENV})",
                 program_id,
                 info.status
             ));
         }
         tracing::warn!(
             "program {} has non-Active registry status {} (Deprecated/Revoked) — proving anyway; \
-             set ZKMINER_REFUSE_NONACTIVE_PROGRAMS=1 to decline",
+             set [prover] refuse_nonactive_programs = true to decline",
             program_id,
             info.status
         );
@@ -20763,6 +20807,18 @@ fn spawn_recovery_actions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `[prover] refuse_nonactive_programs` decides unless the variable is a readable yes/no,
+    /// which overrides it either way; an unreadable value keeps the config's.
+    #[test]
+    fn refuse_nonactive_programs_from_config_and_env() {
+        assert!(!refuse_nonactive_from(None, false));
+        assert!(refuse_nonactive_from(None, true));
+        assert!(refuse_nonactive_from(Some("1"), false));
+        assert!(!refuse_nonactive_from(Some("0"), true));
+        assert!(refuse_nonactive_from(Some("junk"), true));
+        assert!(!refuse_nonactive_from(Some("junk"), false));
+    }
 
     /// ZS13 (F1, owner decision 3): refusals for host memory warn once they have run 5 minutes with
     /// no measurement succeeding, then at most every 10 minutes; a success starts over.

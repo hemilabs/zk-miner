@@ -2498,7 +2498,7 @@ pub fn drives_cuda_without_visibility_pin(backend: &str) -> bool {
 ///
 /// `ZKMINER_ALLOW_BROKEN_GPU=1` still bypasses this, for reaching a card while debugging it.
 pub fn backend_broken_on_compute_cap(backend: &str, cap: Option<(u32, u32)>) -> bool {
-    if std::env::var("ZKMINER_ALLOW_BROKEN_GPU").is_ok() {
+    if zkminer_config::env::flag("ZKMINER_ALLOW_BROKEN_GPU", false) {
         return false;
     }
     let _ = (backend, cap);

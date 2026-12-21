@@ -2408,8 +2408,7 @@ fn spawn_refusal(
     // Unknown is not "cannot": a binary this cannot read, or a card whose compute capability
     // `nvidia-smi` did not report, is allowed through. `ZKMINER_ALLOW_BROKEN_GPU` overrides
     // it, as it does the gate above.
-    if let Some(cap) = compute_cap.filter(|_| crate::env::var("ZKMINER_ALLOW_BROKEN_GPU").is_none())
-    {
+    if let Some(cap) = compute_cap.filter(|_| !crate::env::allow_broken_gpu()) {
         if let Some(binary) = crate::discovery::gpu_code_binary(backend, path) {
             match crate::gpu_code::EmbeddedGpuCode::read(&binary) {
                 Ok(Some(code)) if !code.runs_on(cap) => {
@@ -2440,7 +2439,7 @@ fn spawn_refusal(
     // kernel's KFD topology, else (Windows) the HIP runtime or the card's PCI device id (see
     // `discovery::amd_gfx_target`); the binary is the risc0 worker, or the HIP server the SP1
     // worker runs. Unknown is again not "cannot".
-    if gpu_tag == "rocm" && crate::env::var("ZKMINER_ALLOW_BROKEN_GPU").is_none() {
+    if gpu_tag == "rocm" && !crate::env::allow_broken_gpu() {
         if let (Some(gfx), Some(binary)) = (
             pci_bus_id.and_then(crate::discovery::amd_gfx_target),
             crate::discovery::hip_code_binary(backend, path),

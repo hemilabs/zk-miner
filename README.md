@@ -566,6 +566,7 @@ key_env_var = "ZKMINER_PRIVATE_KEY"
 [prover]
 max_concurrent_proofs = 0           # 0 = one proof per detected GPU
 max_locked_stake_fraction = 0.5     # every held lock together: at most this share of the stake
+# refuse_nonactive_programs = true  # decline jobs of programs the registry marks Deprecated/Revoked
 # Keccak STARK ids (risczero.keccak-stark.v1.r2, risczero.groth16+keccak-stark.v1.r2), all optional;
 # their jobs are priced in ETH, so they also need [witness] hemi_per_eth and hemi_per_eth_expires:
 # pq_gas_headroom = 3               # a hash job's price: this x its modelled gas (claim, session, fulfil)
@@ -1235,12 +1236,10 @@ Worth knowing:
   was measured under: a guest whose journal or path follows its random bytes may then fail or commit
   something else, and that lock is released at the job's release penalty (5% by default). So for such a release let the locks finish first
   (SIGINT, and wait), not SIGINT then SIGKILL. A restart that finds such a lock says so on a `PAGE:` line.
-- **Escape hatches, for after you've checked by hand:** `ZKMINER_SKIP_CODE_PINS=1` skips
-  the audited-code checks (router, Staking, Registry, facets, and the risc0 and SP1 adapters
-  and verifiers), `ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT=1` accepts contract addresses that aren't
-  the known deployment's, `ZKMINER_RISC0_SKIP_PROGRAM_ID_CHECK=1` proves an ELF whose image
-  id isn't the job's program id, and `ZKMINER_SP1_SKIP_PROGRAM_ID_CHECK=1` proves an SP1 ELF whose
-  verifying key hash isn't. Each one turns off a guard against losing collateral.
+- **Escape hatches, for after you've checked by hand:** the variables in
+  [Dangerous overrides](#dangerous-overrides) (`ZKMINER_SKIP_CODE_PINS`,
+  `ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT`, `ZKMINER_RISC0_SKIP_PROGRAM_ID_CHECK`,
+  `ZKMINER_SP1_SKIP_PROGRAM_ID_CHECK`, ...). Each one turns off a guard against losing collateral.
 - **Rebuild every worker with the miner.** A worker built for another protocol version is
   refused at start, and its proof system is not offered on that card. Workers in
   `~/.zkminer/provers` are found before the ones shipped beside the miner: replace them too, or
@@ -1410,6 +1409,29 @@ sizes, each card proves the job at its own size rather than releasing it. If no 
 a size, the job waits for one (switch a card back on, or give one a po2 under Settings →
 Advanced; a config size or a calibration applies only after a restart, which releases it) and
 is released before its deadline.
+
+### Dangerous overrides
+
+Each of these environment variables turns a safety check off. The miner logs a WARN for each
+one set at every start, `zkminer doctor` lists them, and the workers warn for the two they read.
+Set one only after checking by hand what it skips, and unset it after.
+
+| Variable | Turns off |
+|---|---|
+| `ZKMINER_SKIP_CODE_PINS` | the audited-code checks of the router, Staking, Registry, their facets and the risc0 and SP1 adapters and verifiers |
+| `ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT` | the check that `[contracts]` are the known deployment's addresses |
+| `ZKMINER_SKIP_RISC0_RECEIPT_PREFLIGHT` | the check, before risc0 claims, that the chain's verifier accepts this build's receipts |
+| `ZKMINER_RISC0_SELECTOR_OVERRIDE_UNSAFE` | the refusal of a `[prover] risc0_groth16_selector` that is not the linked risc0's |
+| `ZKMINER_ALLOW_BROKEN_GPU` | the refusal of GPU and prover combinations known to crash or make bad proofs |
+| `ZKMINER_DANGEROUSLY_ALLOW_PRIVILEGED_ACCOUNT` | the refusal to mine as a Windows service or administrator account, or with privileges that could not be removed |
+| `ZKMINER_RISC0_SKIP_PROGRAM_ID_CHECK` | the risc0 worker's check that an ELF's image id is the job's program id |
+| `ZKMINER_SP1_SKIP_PROGRAM_ID_CHECK` | the SP1 worker's check that an ELF's verifying key hash is the job's program id |
+
+These and the other yes/no `ZKMINER_*` flags read `1`, `true`, `yes`, `on` as on and `0`,
+`false`, `no`, `off` as off (any case). Any other value is warned about and ignored, so
+`ZKMINER_ALLOW_BROKEN_GPU=0` is off. (`ZKMINER_REFUSE_NONACTIVE_PROGRAMS`, which declines jobs of a
+program the registry marks Deprecated or Revoked, is a stricter setting, not an override: it is
+also `[prover] refuse_nonactive_programs = true`, and the variable, when set, wins.)
 
 ## Upgrading from a version without `zkminer stop`
 

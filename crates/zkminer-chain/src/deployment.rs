@@ -259,7 +259,7 @@ pub mod risc0_preflight {
     }
 
     pub fn skipped() -> bool {
-        std::env::var(SKIP_ENV).ok().as_deref() == Some("1")
+        zkminer_config::env::flag(SKIP_ENV, false)
     }
 
     alloy::sol! {
@@ -481,7 +481,7 @@ pub fn immutables_are(code: &[u8], offsets: &[usize], word: B256) -> bool {
 /// Whether the operator opted out of the audited-code checks (e.g. a governance upgrade landed
 /// before this zkminer shipped its pins). Never skips the chain-id, address or wiring checks.
 pub fn code_pins_skipped() -> bool {
-    std::env::var("ZKMINER_SKIP_CODE_PINS").ok().as_deref() == Some("1")
+    zkminer_config::env::flag("ZKMINER_SKIP_CODE_PINS", false)
 }
 
 /// A proof system that was READ and is definitely not serveable right now (disabled, swapped to
@@ -562,11 +562,7 @@ impl ChainClient {
                 .map(|(n, got, want)| format!("{n} is {got}, the live deployment's is {want}"))
                 .collect();
                 if !mismatches.is_empty() {
-                    if std::env::var("ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT")
-                        .ok()
-                        .as_deref()
-                        == Some("1")
-                    {
+                    if zkminer_config::env::flag("ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT", false) {
                         tracing::warn!(
                             "configured contracts differ from {} ({}) — continuing because \
                              ZKMINER_ALLOW_UNKNOWN_DEPLOYMENT=1",

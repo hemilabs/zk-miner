@@ -585,6 +585,13 @@ pub struct ProverConfig {
     /// locked. Never under the deployment's per-job minimum, so a small stake still holds one job.
     #[serde(default = "default_max_locked_stake_fraction")]
     pub max_locked_stake_fraction: f64,
+    /// Decline jobs whose program the ProgramRegistry marks other than Active (Deprecated or
+    /// Revoked: its author pulled it). Default false: such jobs are proven, with a WARN, since the
+    /// registry's status numbering is not in its ABI and a wrong reading would refuse Active
+    /// programs. `ZKMINER_REFUSE_NONACTIVE_PROGRAMS` (a yes/no flag) overrides it. Not written when
+    /// false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refuse_nonactive_programs: bool,
     /// The Keccak STARK ids' `pq_*` keys: their pricing and claim gate, and the session uploader
     /// (see [`crate::pq::PqConfig`]).
     #[serde(flatten)]
@@ -705,6 +712,7 @@ impl Default for ProverConfig {
             skip_benchmark_gate: default_skip_benchmark_gate(),
             sp1_metal: None,
             max_locked_stake_fraction: default_max_locked_stake_fraction(),
+            refuse_nonactive_programs: false,
             pq: crate::pq::PqConfig::default(),
             unknown: BTreeMap::new(),
         }
@@ -804,6 +812,7 @@ const PROVER_KEYS: &[&str] = &[
     "skip_benchmark_gate",
     "sp1_metal",
     "max_locked_stake_fraction",
+    "refuse_nonactive_programs",
 ];
 
 /// The keys a table reads; `None` is the top level.
@@ -2222,6 +2231,20 @@ mod validation_tests {
             assert!(err.contains("egress.nat64_prefixes"), "{bad}: {err}");
             assert!(c.egress_facts_options().is_err(), "{bad}");
         }
+    }
+
+    /// `refuse_nonactive_programs`: off unless set, not written while off, read back when on.
+    #[test]
+    fn refuse_nonactive_programs_defaults_off_and_is_written_only_when_on() {
+        let c = ZkMinerConfig::default();
+        assert!(!c.prover.refuse_nonactive_programs);
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("refuse_nonactive_programs"), "{text}");
+        let c = parse("[prover]\nrefuse_nonactive_programs = true\n").unwrap();
+        assert!(c.prover.refuse_nonactive_programs);
+        assert!(c.key_issues().is_empty());
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("refuse_nonactive_programs = true"), "{text}");
     }
 
     /// The guard must not reject a genuine value — it is easy to write one that rejects all.
