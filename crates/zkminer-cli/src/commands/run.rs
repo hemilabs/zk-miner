@@ -7362,7 +7362,7 @@ fn with_observed(
 /// How many SP1 jobs may be claimed and not proved yet, on a host where `room` SP1 proofs fit at
 /// once: that many, plus one queued behind them while an SP1 proof is running (it starts as that one
 /// ends); with none running, no more than can run at once (each would wait for the same memory).
-fn sp1_waiting_limit(room: usize, sp1_proving: bool) -> usize {
+pub(crate) fn sp1_waiting_limit(room: usize, sp1_proving: bool) -> usize {
     if sp1_proving {
         room.max(1)
     } else {
@@ -9688,6 +9688,9 @@ async fn miner_brain(
                     .collect()
             };
             w.note_cards(inline().count(), max_concurrent, busy, busy_sp1);
+            // The inline SP1 jobs claimed and not proved yet: a witness SP1 claim is held to the
+            // same room as an inline one (`sp1_waiting_limit`), counting them with its own.
+            w.note_inline_sp1_waiting(inline().filter(|j| sp1_in_flight.contains(*j)).count());
         }
         // Room reserved for a waiting job stays reserved for as long as the job is open, every
         // tick, before anything below can hold claims and skip the candidates (the ceiling, a

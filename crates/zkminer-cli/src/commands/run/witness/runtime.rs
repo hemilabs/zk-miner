@@ -64,7 +64,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -827,6 +827,8 @@ pub(crate) struct WitnessRuntime {
     busy_cards: Mutex<Vec<String>>,
     /// The same for inline SP1 jobs: as busy, for a claim of either backend.
     busy_sp1_cards: Mutex<Vec<String>>,
+    /// Inline SP1 jobs claimed and not proved yet, as the brain last counted them.
+    inline_sp1_waiting: AtomicUsize,
     /// Jobs whose claim found no card it could take or queue for ([`take_card`]): their deferral
     /// ends as a card frees ([`WitnessRuntime::wake_card_waits`]), not after its fixed retry.
     card_waits: Mutex<HashSet<B256>>,
@@ -1018,6 +1020,7 @@ impl WitnessRuntime {
             cards: Mutex::new(None),
             busy_cards: Mutex::new(Vec::new()),
             busy_sp1_cards: Mutex::new(Vec::new()),
+            inline_sp1_waiting: AtomicUsize::new(0),
             card_waits: Mutex::new(HashSet::new()),
             woken: Mutex::new(HashSet::new()),
             brain_recovered: AtomicBool::new(false),
@@ -1637,6 +1640,48 @@ impl WitnessRuntime {
         }
     }
 
+    /// The inline SP1 jobs claimed and not proved yet (the brain's `sp1_in_flight`, less its proved
+    /// jobs and the witness locks it counts there), for [`Self::sp1_claim_held_back`].
+    pub(crate) fn note_inline_sp1_waiting(&self, waiting: usize) {
+        self.inline_sp1_waiting.store(waiting, Ordering::Relaxed);
+    }
+
+    /// Why one more SP1 witness claim (`jid`'s) must wait, as the inline SP1 gate decides one: the
+    /// SP1 claims made here and not proving yet (inline ones and witness ones holding a card), against
+    /// the proofs the host's RAM can stage beside the warm server (`sp1_concurrent_capacity`): two
+    /// claims that each fit the RAM alone, claimed together, would wait for the same memory, and the
+    /// one that does not get it is released with a strike that is the miner's own doing.
+    async fn sp1_claim_held_back(&self, jid: B256) -> Option<String> {
+        let room = zkminer_prover::engine::worker_pool()?
+            .sp1_concurrent_capacity()
+            .unwrap_or(usize::MAX);
+        let proving: HashSet<B256> = {
+            let st = self.state.read().await;
+            st.active_jobs
+                .iter()
+                .filter(|j| {
+                    matches!(j.status, MinerJobStatus::Proving { .. })
+                        && j.prover_backend
+                            .starts_with(&format!("{}:", zkminer_prover_protocol::BACKEND_SP1))
+                })
+                .map(|j| j.info.job_id)
+                .collect()
+        };
+        let holding: Vec<B256> = lock(&self.tasks)
+            .iter()
+            .filter(|(j, t)| **j != jid && t.phase.holds_card())
+            .map(|(j, _)| *j)
+            .collect();
+        let witness = holding
+            .into_iter()
+            .filter(|j| {
+                self.job_backend(*j) == zkminer_prover_protocol::BACKEND_SP1 && !proving.contains(j)
+            })
+            .count();
+        let inline = self.inline_sp1_waiting.load(Ordering::Relaxed);
+        sp1_claims_queued(inline, witness, room, !proving.is_empty())
+    }
+
     /// Ends the deferral of every claim that found no card ([`take_card`]): a card may be free for it
     /// now, and the brain's next tick looks at it again (`woken`).
     fn wake_card_waits(&self) {
@@ -1680,7 +1725,7 @@ impl WitnessRuntime {
 
     /// [`take_card`] on this runtime's tasks and the brain's latest view of the cards, for a job
     /// with `gate`'s terms. A job it turns away waits for a card to free ([`Self::wake_card_waits`]).
-    fn take_card(&self, jid: B256, gate: &GateOk) -> bool {
+    fn take_card(&self, jid: B256, gate: &GateOk, fits: &[(String, u64)]) -> bool {
         let cards = *lock(&self.cards);
         let busy = self.busy_cards_now();
         let queue = QueueTerms {
@@ -1692,7 +1737,7 @@ impl WitnessRuntime {
         let took = {
             let mut tasks = lock(&self.tasks);
             let had = tasks.get(&jid).is_some_and(|t| t.phase.holds_card());
-            let took = take_card(&mut tasks, cards, &busy, jid, &gate.fits, Some(queue));
+            let took = take_card(&mut tasks, cards, &busy, jid, fits, Some(queue));
             if let Some(t) = tasks.get(&jid).filter(|t| took && !had && t.queued) {
                 tracing::info!(
                     "witness job {}: no card free; its claim queues behind the proof on {} (~{} s to prove, {} s window, up to {} s wait allowed for)",
@@ -2094,9 +2139,18 @@ impl WitnessRuntime {
     /// card with no row is never left out) and its fixed allowance (its measured Groth16 wrap, else
     /// the allowance for its kind; a CPU slot's wrap is minutes), with the operator's
     /// `deadline_safety_margin`. A job is sized on the cards it fits ([`WitnessPlan::for_job`]).
-    /// `po2s` (the host's sizes) only seed the floor when no card is enabled.
-    async fn prove_plan(&self, po2s: &[u8]) -> WitnessPlan {
-        let cards = run::current_risc0_cards(&self.state, true).await;
+    /// `po2s` (the host's sizes) only seed the floor when no card is enabled. `held`: for a lock
+    /// held already, on the cards it proves on (risc0 switched off included, the cards the operator
+    /// switched off left out, as its proof runs), not on those a new claim may take.
+    async fn prove_plan(&self, po2s: &[u8], held: bool) -> WitnessPlan {
+        let cards = if held {
+            let disabled = run::operator_disabled_slots(&self.state).await;
+            let mut cards = run::current_risc0_cards(&self.state, false).await;
+            cards.retain(|c| !disabled.contains(&c.slot));
+            cards
+        } else {
+            run::current_risc0_cards(&self.state, true).await
+        };
         let vram: std::collections::HashMap<String, Option<u64>> =
             zkminer_prover::engine::worker_pool()
                 .map(|p| {
@@ -2220,12 +2274,23 @@ impl WitnessRuntime {
     }
 
     /// [`Self::prove_plan`] for the job's backend: the risc0 cards at `po2s`, or the SP1 cards
-    /// ([`Self::sp1_prove_plan`]).
+    /// ([`Self::sp1_prove_plan`]), as a new claim may take them.
     async fn plan_for(&self, sp1: bool, po2s: &[u8]) -> WitnessPlan {
         if sp1 {
-            self.sp1_prove_plan().await
+            self.sp1_prove_plan(false).await
         } else {
-            self.prove_plan(po2s).await
+            self.prove_plan(po2s, false).await
+        }
+    }
+
+    /// [`Self::plan_for`] for a lock held already: on the cards its proof runs on (its backend
+    /// switched off included), so it keeps the estimates and the card priority its claim was
+    /// admitted on.
+    async fn plan_for_held(&self, sp1: bool, po2s: &[u8]) -> WitnessPlan {
+        if sp1 {
+            self.sp1_prove_plan(true).await
+        } else {
+            self.prove_plan(po2s, true).await
         }
     }
 
@@ -2267,15 +2332,39 @@ impl WitnessRuntime {
         }
     }
 
+    /// The cards (benchmark device ids) of `slots`, the claim slots of the backend `sp1`.
+    async fn claim_devices(&self, sp1: bool, slots: &[String]) -> Vec<String> {
+        if sp1 {
+            slots
+                .iter()
+                .map(|s| zkminer_prover::dispatcher::WorkerPool::benchmark_device_id(s))
+                .collect()
+        } else {
+            run::current_risc0_cards(&self.state, true)
+                .await
+                .into_iter()
+                .filter(|c| slots.contains(&c.slot))
+                .map(|c| c.device)
+                .collect()
+        }
+    }
+
     /// How SP1 witness proofs are planned, as the inline path sizes an SP1 job: each SP1 card's
     /// benchmarked rate (in the proving-cost units its jobs are measured in) scaled by the shard-size
     /// cap it runs under since (`sp1_rate_factor`), else the conservative floor; its fixed allowance
     /// (its measured Groth16 wrap with headroom, else the 120 s an SP1 proof is allowed, a CPU
     /// slot's minutes); the operator's `deadline_safety_margin`. The Groth16 wrap's host memory
     /// (some 28 GB beside the resident `sp1-gpu-server`) is the dispatcher's charge at the claim
-    /// gate (`sp1_proof_charge`) and at the proof.
-    async fn sp1_prove_plan(&self) -> WitnessPlan {
-        let slots = self.sp1_slots(true).await;
+    /// gate (`sp1_proof_charge`) and at the proof. `held`: as [`Self::prove_plan`]'s.
+    async fn sp1_prove_plan(&self, held: bool) -> WitnessPlan {
+        let slots = if held {
+            let disabled = run::operator_disabled_slots(&self.state).await;
+            let mut slots = self.sp1_slots(false).await;
+            slots.retain(|s| !disabled.contains(s));
+            slots
+        } else {
+            self.sp1_slots(true).await
+        };
         let pool = zkminer_prover::engine::worker_pool();
         let st = self.state.read().await;
         let margin = st.runtime_settings.deadline_safety_margin;
@@ -3564,6 +3653,13 @@ impl WitnessRuntime {
                         format!("host RAM: its {measured}-byte execute does not fit beside a warm sp1-gpu-server"),
                     ));
                 }
+                // The RAM below is what running proofs reserved: the SP1 claims waiting for a proof
+                // are held to the room as the inline gate holds them (a deferral, never the job's).
+                if sp1 {
+                    if let Some(why) = self.sp1_claim_held_back(jid).await {
+                        return Err((SkipReason::HostBusy, why));
+                    }
+                }
                 let floor = if sp1 {
                     pool.sp1_proof_charge(measured).want
                 } else {
@@ -3783,14 +3879,39 @@ impl WitnessRuntime {
             Err(e) => return Some(format!("the ETH balance is unreadable ({e:#})")),
         }
         let slots = self.claim_slots(sp1).await;
-        if !slots.is_empty() && self.quarantined(&slots).await.len() == slots.len() {
+        // The cards as they are now, not as the gate saw them before the simulation (minutes, for
+        // an SP1 job's vkey and execute): a card switched off since is not claimed onto.
+        if slots.is_empty() {
+            return Some(format!(
+                "no {} card is enabled for new claims now",
+                backend_of(gate.proof_system_id)
+            ));
+        }
+        if self.quarantined(&slots).await.len() == slots.len() {
             return Some(format!(
                 "every {} card is quarantined for witness proofs (post-lock failures)",
                 backend_of(gate.proof_system_id)
             ));
         }
+        let enabled = self.claim_devices(sp1, &slots).await;
+        let fits = enabled_fits(&gate.fits, &enabled);
+        if fits.is_empty() && !gate.fits.is_empty() {
+            return Some(format!(
+                "none of the cards it was judged to fit ({}) is enabled for new claims now",
+                gate.fits
+                    .iter()
+                    .map(|(d, _)| d.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if sp1 {
+            if let Some(why) = self.sp1_claim_held_back(jid).await {
+                return Some(why);
+            }
+        }
         // Last, with nothing awaited after it: the card, checked and taken at once.
-        if !self.take_card(jid, gate) {
+        if !self.take_card(jid, gate, &fits) {
             return Some(
                 "no card it fits is free for its proof, nor would its deadline cover waiting for one \
                  (looked at again as a card frees)"
@@ -4935,7 +5056,7 @@ impl WitnessRuntime {
                     .iter()
                     .filter_map(|p| u8::try_from(*p).ok())
                     .collect();
-                let plan = self.plan_for(sp1, &po2s).await;
+                let plan = self.plan_for_held(sp1, &po2s).await;
                 let (_, fits) = plan.for_job(cycles, execute_secs, timeout.as_secs(), |need| {
                     budget.is_none_or(|b| need <= b)
                 });
@@ -5249,7 +5370,7 @@ impl WitnessRuntime {
         let execute_secs = l.record.execute_ms_per_po2.unwrap_or(0).div_ceil(1000);
         // On the cards it still fits, as it will be proven (see the prove call's `JobCards`).
         let budget = run::deadline_proof_budget(self.proving_cutoff(l)).map(|b| b.as_secs());
-        let (plan, _) = self.plan_for(sp1, &[po2]).await.for_job(
+        let (plan, _) = self.plan_for_held(sp1, &[po2]).await.for_job(
             dv.cycles,
             execute_secs,
             self.proving_timeout().as_secs(),
@@ -6544,6 +6665,15 @@ impl PipelineHooks for Hooks {
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
+/// The gate's `fits` (cards, fastest first, with its estimate on each) less the cards no longer
+/// `enabled`; empty `fits` (any card) stays empty.
+fn enabled_fits(fits: &[(String, u64)], enabled: &[String]) -> Vec<(String, u64)> {
+    fits.iter()
+        .filter(|(d, _)| enabled.contains(d))
+        .cloned()
+        .collect()
+}
+
 /// A Keccak STARK fulfil the verifier refused while the Facts registry holds no fact for its claim:
 /// [`WitnessRuntime::fulfil`] stages the session again (once) and retries; past that the lock is
 /// released as the host's (`GasOrRpc`), never the proof's.
@@ -6580,6 +6710,19 @@ fn keccak_verifier_refusal(fact_held: Option<bool>, groth16_leg: bool) -> Keccak
         (Some(true), true) => KeccakRefusal::Proof,
         _ => KeccakRefusal::Host,
     }
+}
+
+/// Why one more SP1 claim must wait, given the SP1 claims not proving yet (`inline` and `witness`),
+/// the SP1 proofs the host can stage at once (`room`) and whether one is running: the inline gate's
+/// rule (`run::sp1_waiting_limit`).
+fn sp1_claims_queued(inline: usize, witness: usize, room: usize, proving: bool) -> Option<String> {
+    let waiting = inline.saturating_add(witness);
+    (waiting > run::sp1_waiting_limit(room, proving)).then(|| {
+        format!(
+            "{waiting} SP1 claim(s) already wait for a proof ({inline} inline, {witness} witness), \
+             and this host stages {room} SP1 proof(s) at once"
+        )
+    })
 }
 
 /// The SP1 execute worker `bin`'s build id (`sp1/<sdk>/<worker>`), from its handshake in the execute
@@ -7122,6 +7265,34 @@ mod tests {
         assert!(anyhow::Error::new(KeccakFactMissing)
             .downcast_ref::<KeccakFactMissing>()
             .is_some());
+    }
+
+    /// One more SP1 claim waits when the SP1 claims not proving yet, inline and witness together,
+    /// already fill what the host stages, as the inline gate rules.
+    #[test]
+    fn an_sp1_witness_claim_counts_the_sp1_claims_waiting() {
+        // Room for one, nothing proving: one claim may wait, not two.
+        assert!(sp1_claims_queued(0, 0, 1, false).is_none());
+        assert!(sp1_claims_queued(0, 1, 1, false).is_some());
+        assert!(sp1_claims_queued(1, 0, 1, false).is_some());
+        // One proving: one may queue behind it.
+        assert!(sp1_claims_queued(1, 0, 1, true).is_none());
+        let why = sp1_claims_queued(1, 1, 1, true).unwrap();
+        assert!(why.contains("1 inline, 1 witness"), "{why}");
+        // Room unread: no limit.
+        assert!(sp1_claims_queued(5, 5, usize::MAX, false).is_none());
+    }
+
+    /// The lock takes a card only among those still enabled; a gate that fit any card still does.
+    #[test]
+    fn a_lock_takes_only_cards_still_enabled() {
+        let fits = vec![("gpu0".to_string(), 10), ("gpu1".to_string(), 20)];
+        assert_eq!(
+            enabled_fits(&fits, &["gpu1".to_string()]),
+            vec![("gpu1".to_string(), 20)]
+        );
+        assert!(enabled_fits(&fits, &["gpu2".to_string()]).is_empty());
+        assert!(enabled_fits(&[], &["gpu0".to_string()]).is_empty());
     }
 
     fn gpu_failure(slot: &str) -> LockFailure {
