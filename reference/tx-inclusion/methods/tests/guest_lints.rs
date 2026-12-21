@@ -132,8 +132,26 @@ fn the_sp1_checks_catch_hints_unconstrained_blocks_and_deferred_proofs() {
             "verify_sp1_proof",
         ),
         ("unsafe { syscall_hint_read(p, n) }", "syscall_hint_read"),
+        // Imports that would hide a second read from the names.
+        (
+            "use sp1_zkvm::io::*;\nlet extra: Vec<u8> = read();",
+            "use sp1…::*",
+        ),
+        ("use sp1_zkvm::io::{read_vec, read};", "io::read"),
+        ("use sp1_zkvm::io::{read_vec, read as r};", "use sp1… as"),
+        ("use sp1_zkvm::{io::*, lib};", "use sp1…::*"),
+        ("use sp1_zkvm::io as sio;", "use sp1… as"),
+        ("pub use sp1_lib::io::*;", "use sp1…::*"),
     ] {
         assert!(sp1_banned_names(src).contains(name), "{src}");
+    }
+    // Spelled-out paths, and imports of other crates, are fine.
+    for ok in [
+        "use sp1_zkvm::io::{commit_slice, read_vec};",
+        "use std::io::*; use std::io::Read as _;",
+        "fn reuse() {} let used = 1;",
+    ] {
+        assert!(sp1_banned_names(ok).is_empty(), "{ok}");
     }
     // Not in comments, strings or other identifiers.
     let clean =

@@ -792,9 +792,20 @@ jobs:
           cargo build --locked --release -p zkminer-prove-sp1 --bin zkminer-prove-sp1
           echo "::notice title=sp1 worker build::$(( ($(date +%s) - start) / 60 )) min"
 
+      # Before the tests: what ships is the Build step's binary, not the one `cargo test` rebuilds.
+      - name: Collect the worker and its DLLs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\zkminer-prove-sp1.exe dist\
+          scripts\windows\collect-dlls.ps1 -Binaries dist\zkminer-prove-sp1.exe `
+            -SearchDirs ($env:ZKMINER_RUNTIME_DIRS -split ';') -Dest dist
+
       # As for the risc0 CPU worker: a binary that imports a DLL needing win32k builds fine and dies
-      # at start in its sandbox. Check the imports, then run the SP1 witness execute in its real
-      # sandbox on the fibonacci guest, as the miner runs it.
+      # at start in its sandbox. Check the imports of the binary that ships (dist/, the Build step's,
+      # collected above), then run the SP1 witness execute in its real sandbox on the fibonacci
+      # guest, as the miner runs it. `cargo test` rebuilds target/release/zkminer-prove-sp1.exe with
+      # the dev-dependencies' features (resolver 2): that build is the test's only, never shipped.
       - name: Test the witness execute in the sandbox
         shell: bash
         env:
@@ -803,17 +814,9 @@ jobs:
           ZKMINER_SP1_GUESTS_DIR: ${{ github.workspace }}\sp1-guests
         run: |
           set -euo pipefail
-          python scripts/windows/check_sandboxed_imports.py target/release zkminer-prove-sp1.exe
+          python scripts/windows/check_sandboxed_imports.py dist zkminer-prove-sp1.exe
           cargo test --locked --release -p zkminer-prove-sp1 --bin zkminer-prove-sp1 \
             --test witness_execute_windows
-
-      - name: Collect the worker and its DLLs
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target\release\zkminer-prove-sp1.exe dist\
-          scripts\windows\collect-dlls.ps1 -Binaries dist\zkminer-prove-sp1.exe `
-            -SearchDirs ($env:ZKMINER_RUNTIME_DIRS -split ';') -Dest dist
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
