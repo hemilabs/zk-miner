@@ -1316,6 +1316,16 @@ impl WitnessRuntime {
                     bin.display()
                 );
                 *lock(&self.sp1_execute_build) = Some(build);
+                // A cap the host-RAM ledger can never charge skips every SP1 witness job
+                // (`sp1_execute_room`): say so once, at start, with the figure that would work.
+                if let Some(warning) = zkminer_prover::memory::mem_total_bytes().and_then(|t| {
+                    sp1_execute_cap_warning(
+                        self.witness.sp1_execute_memory_bytes,
+                        zkminer_prover::memory::max_admissible_budget(t),
+                    )
+                }) {
+                    tracing::warn!("{warning}");
+                }
             }
             Err(why) => unserved(&format!(
                 "{why}; checked again at each sandbox self-test round"
@@ -3489,6 +3499,16 @@ impl WitnessRuntime {
             ) else {
                 return None;
             };
+            // The simulation's executor must be the prove workers': a bundle's cycles, journal
+            // and cap result hold only for the SP1 executor commit that produced them.
+            if let Some(why) = sp1_execute_build_mismatch(&build, &prove_builds) {
+                if zkminer_prover::dispatcher::refusal_warn_due("witness-sp1-execute-build") {
+                    tracing::warn!("witness: sp1.groth16.v1 witness jobs are not simulated: {why}");
+                } else {
+                    tracing::debug!("witness job {}: not simulated: {why}", short(jid));
+                }
+                return None;
+            }
             Some(Sp1Execute {
                 binary,
                 build,
@@ -5008,7 +5028,33 @@ impl WitnessRuntime {
             LogLevel::Info,
             format!("Proving witness job {}...", short(jid)),
         );
-        let proved = self.prove(&store, l).await?;
+        // An SP1 bundle simulated under a guest-memory limit above the prove workers' limit now
+        // (lowered since the claim: `ZKMINER_SP1_MEASURE_PEAK_BYTES`, less RAM): their execute
+        // before the proof may stop the guest the simulation accepted. That is this host's change,
+        // so a failure to prove it is the host's, never the caller's or the card's.
+        let lowered = held_sp1_limit_lowered(
+            is_sp1_proof_system(l.record.proof_system_id),
+            l.record.guest_memory_limit,
+            zkminer_prover::memory::sp1_prove_worker_memory_limit,
+        );
+        if let Some((recorded, now)) = lowered {
+            tracing::warn!(
+                "witness lock {}: its SP1 bundle was simulated under a {recorded}-byte guest-memory \
+                 limit, above the prove workers' {now} bytes now; a guest needing more fails its \
+                 proof on this host's account (restore the limit, e.g. ZKMINER_SP1_MEASURE_PEAK_BYTES \
+                 or the host's RAM, to prove it)",
+                short(jid)
+            );
+        }
+        let proved = match self.prove(&store, l).await {
+            Ok(p) => p,
+            Err(e) => {
+                if lowered.is_some() && e.downcast_ref::<run::HandBack>().is_none() {
+                    l.failure = Some(LockFailure::host(PostLockFailureClass::ResourceLimit));
+                }
+                return Err(e);
+            }
+        };
         card.release();
         let proof = &proved.proof;
         tracing::info!(
@@ -7130,6 +7176,50 @@ fn sp1_execute_room_verdict(
     })
 }
 
+/// The start-time warning for an SP1 execute cap (`bytes`) above the most one proof may budget on
+/// this host (`admissible`): every SP1 witness job would be skipped (`sp1_execute_room_verdict`).
+fn sp1_execute_cap_warning(bytes: u64, admissible: u64) -> Option<String> {
+    const GIB: f64 = (1u64 << 30) as f64;
+    (bytes > admissible).then(|| {
+        let guest = admissible
+            .saturating_sub(zkminer_witness_host::pipeline::SP1_EXECUTE_RING_HEADROOM_BYTES);
+        format!(
+            "witness: every sp1.groth16.v1 witness job will be skipped: [witness] \
+             sp1_execute_memory_bytes ({bytes} bytes, {:.1} GiB) is above the {admissible} bytes \
+             ({:.1} GiB) one proof may budget on this host's RAM, so its SP1 execute can never be \
+             admitted. Set it to at most {admissible} (guests then get up to about {:.1} GiB)",
+            bytes as f64 / GIB,
+            admissible as f64 / GIB,
+            guest as f64 / GIB,
+        )
+    })
+}
+
+/// Why the SP1 execute worker's build (`execute`) may not simulate for the SP1 prove workers whose
+/// builds are `prove`: it is none of theirs (another install's binary, another SP1 fork commit).
+fn sp1_execute_build_mismatch(execute: &str, prove: &[String]) -> Option<String> {
+    (!prove.iter().any(|b| b == execute)).then(|| {
+        format!(
+            "the SP1 execute worker is {execute} and the SP1 prove workers are {} — point [witness] \
+             sp1_execute_binary at the zkminer-prove-sp1 the prove workers run",
+            prove.join(", ")
+        )
+    })
+}
+
+/// For a held SP1 lock (`sp1`) whose bundle recorded the guest-memory limit `recorded`: that limit
+/// and the prove workers' (`now`, read only for an SP1 lock) when theirs is lower now. A record
+/// without one (an older format) is not judged.
+fn held_sp1_limit_lowered(
+    sp1: bool,
+    recorded: Option<u64>,
+    now: impl FnOnce() -> u64,
+) -> Option<(u64, u64)> {
+    let recorded = recorded.filter(|_| sp1)?;
+    let now = now();
+    (recorded > now).then_some((recorded, now))
+}
+
 /// Whether an SP1 bundle simulated under the guest-memory limit `recorded` may be proven under the
 /// prove workers' limit `now`: only at least as large (a record without one is simulated again).
 fn sp1_memory_limit_holds(recorded: Option<u64>, now: u64) -> bool {
@@ -7801,6 +7891,72 @@ mod tests {
         assert!(sp1_memory_limit_holds(Some(24 * gib), 24 * gib));
         assert!(!sp1_memory_limit_holds(Some(24 * gib), 16 * gib));
         assert!(!sp1_memory_limit_holds(None, 24 * gib));
+    }
+
+    /// An SP1 execute worker simulates only for prove workers of its own build (one SP1 executor
+    /// commit); the build ids name that commit.
+    #[test]
+    fn an_sp1_execute_worker_of_another_build_does_not_simulate() {
+        let ours = sp1_build_id("sp1-sdk v6.1.0", "0.1.0+sp1-70867c364bb8");
+        let other = sp1_build_id("sp1-sdk v6.1.0", "0.1.0+sp1-9c3feb5e3aaa");
+        assert_ne!(ours, other);
+        assert_eq!(
+            sp1_execute_build_mismatch(&ours, std::slice::from_ref(&ours)),
+            None
+        );
+        assert_eq!(
+            sp1_execute_build_mismatch(&ours, &[other.clone(), ours.clone()]),
+            None
+        );
+        let why = sp1_execute_build_mismatch(&ours, std::slice::from_ref(&other)).expect("refused");
+        assert!(why.contains(&ours) && why.contains(&other), "{why}");
+    }
+
+    /// A held SP1 lock whose bundle's guest-memory limit is above the prove workers' now is the
+    /// host's to fail; at or below it, a risc0 lock, or a record without a limit is not judged.
+    #[test]
+    fn a_held_sp1_lock_under_a_lowered_limit_is_the_hosts() {
+        let gib = 1u64 << 30;
+        assert_eq!(
+            held_sp1_limit_lowered(true, Some(24 * gib), || 16 * gib),
+            Some((24 * gib, 16 * gib))
+        );
+        assert_eq!(
+            held_sp1_limit_lowered(true, Some(16 * gib), || 16 * gib),
+            None
+        );
+        assert_eq!(
+            held_sp1_limit_lowered(true, Some(9 * gib), || 24 * gib),
+            None
+        );
+        assert_eq!(held_sp1_limit_lowered(true, None, || 1), None);
+        assert_eq!(
+            held_sp1_limit_lowered(false, Some(24 * gib), || unreachable!("risc0")),
+            None
+        );
+        let f = LockFailure::host(PostLockFailureClass::ResourceLimit);
+        assert!(!f.caller && f.slot.is_none());
+    }
+
+    /// A cap above one proof's budget is warned about at start (every SP1 witness job would be
+    /// skipped), with the figure that works and the guest size it gives; one within it is not.
+    /// On a 32 GB host (about 31.3 GiB seen) the budget is about 20.5 GiB, so 31 GiB is refused.
+    #[test]
+    fn an_sp1_execute_cap_the_host_can_never_charge_is_warned_about() {
+        let gib = 1u64 << 30;
+        let admissible = zkminer_prover::memory::max_admissible_budget(31 * gib + gib / 4);
+        assert!(
+            admissible < 21 * gib && admissible > 20 * gib,
+            "{admissible}"
+        );
+        let w = sp1_execute_cap_warning(31 * gib, admissible).expect("warned");
+        assert!(w.contains("sp1_execute_memory_bytes"), "{w}");
+        assert!(w.contains(&format!("at most {admissible}")), "{w}");
+        assert!(w.contains("13."), "{w}");
+        assert_eq!(sp1_execute_cap_warning(16 * gib, admissible), None);
+        assert_eq!(sp1_execute_cap_warning(admissible, admissible), None);
+        // Whatever the warning names is admitted by the room check.
+        assert_eq!(sp1_execute_room_verdict(admissible, admissible, true), None);
     }
 
     /// An SP1 execute's cap that can never fit is refused until the host changes, one that does

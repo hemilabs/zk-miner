@@ -285,12 +285,17 @@ bundle records each, so the proven run is the simulated one for the same reasons
   operator's. The simulation's guest-memory limit is the SP1 prove workers' `MEMORY_LIMIT`,
   lowered to what `[witness] sp1_execute_memory_bytes` holds beside the ~7 GiB trace ring, and
   recorded in the bundle; the re-execute runs under the prove workers' own, which is at least that
-  (a bundle recording more is simulated again), so every guest the simulation accepts, the
-  re-execute accepts); SP1 shards on its own, so there
+  (a bundle recording more is simulated again before a claim), so every guest the simulation
+  accepts, the re-execute accepts. A lock already held when that limit goes down (a lower
+  `ZKMINER_SP1_MEASURE_PEAK_BYTES`, less RAM after a restart) is warned about, and a failure to
+  prove it is this host's (`ResourceLimit`), not the caller's or the card's); SP1 shards on its own, so there
   is one execution, recorded at the pseudo-po2 0, which every SP1 card proves.
 - **Executor build:** the execute worker and the prove worker's `sp1-gpu-server` are built from the
-  same pinned hemilabs/sp1 fork commit (the bundle records the SP1 builds, and a response naming
-  another build skips the job).
+  same pinned hemilabs/sp1 fork commit. Their build ids name that commit (`zkminer-prove-sp1`'s
+  version is `<crate version>+sp1-<12 hex digits of the sp1-core-executor commit in Cargo.lock>`,
+  `local` for a path build), the bundle records the SP1 builds, an execute worker whose build is
+  none of the SP1 prove workers' simulates nothing (a WARN names both), and a bundle recorded by
+  another build is simulated again.
 - **Re-execute before prove:** the prove worker executes again, with the job's nonce, before any
   proof is spent, under exactly the cap the simulation ran under (the job's `maxGuestCycles`,
   recorded in the bundle and sent with the proof; never the worker's own
@@ -2285,7 +2290,7 @@ key. The rows marked *(broker file)* below are keys of that file.
 | `[egress] near_hop_limit` | 2 (2..=16) | Hop limit of the probes sent right before each connection under the floor (at `N`, `N+1`, `N+2`); far only on a router's "time exceeded" past the limit, anything else refused |
 | `[egress] doh_resolvers` | Cloudflare, Google, Quad9 | DNS-over-HTTPS resolvers for requester names: https URLs with a public IP-literal host |
 | `[witness] builder_binary`, `execute_binary`, `execute_memory_bytes`; `[broker] binary`, `memory_bytes` | next to `zkminer`; 10 GiB; 1 GiB | Sandboxed binaries and their memory caps |
-| `[witness] sp1_execute_binary`, `sp1_execute_memory_bytes` | `zkminer-prove-sp1` next to `zkminer`; 16 GiB | The SP1 jobs' execute worker (its `--witness-execute` mode, in the execute worker's sandbox) and its memory cap. The guest gets what the cap holds beside the ~7 GiB trace ring (or the prove workers' limit, up to 24 GiB, when less) and a guest needing more is the caller's guest failure: the prove workers' limit plus 7 GiB (31 GiB on a host of about 32 GB or more) serves every guest they accept |
+| `[witness] sp1_execute_binary`, `sp1_execute_memory_bytes` | `zkminer-prove-sp1` next to `zkminer`; 16 GiB | The SP1 jobs' execute worker (its `--witness-execute` mode, in the execute worker's sandbox) and its memory cap. The guest gets what the cap holds beside the ~7 GiB trace ring (or the prove workers' limit, up to 24 GiB, when less) and a guest needing more is the caller's guest failure. The cap is charged whole to the host-RAM ledger, so it must be at most one proof's budget, about min(0.75 x RAM - 3 GiB, RAM - 6 GiB): about 20.5 GiB on a 32 GB host (guests up to about 13.5 GiB), 8.5 GiB on 16 GB. A larger cap skips every SP1 witness job (`LimitsAboveHostMaxima`), and the miner warns at start. The prove workers' limit plus 7 GiB (31 GiB), which serves every guest they accept, needs about 48 GB of RAM or more |
 
 ## 20. Operations
 

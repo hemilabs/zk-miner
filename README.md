@@ -141,8 +141,12 @@ mode (`zkminer-prove-sp1 --witness-execute`): `[witness] sp1_execute_binary` (de
 `zkminer-prove-sp1` beside zkminer) and `[witness] sp1_execute_memory_bytes` (default 16 GiB). The
 simulation gives a guest what that cap holds beside SP1's ~7 GiB trace ring (9 GiB at the
 default), or the SP1 prove workers' own limit (up to 24 GiB) when that is less; a guest needing
-more is declined as a guest failure, the caller's. To serve every guest the prove workers accept,
-set the cap to their limit plus 7 GiB (31 GiB on a host of about 32 GB or more). It
+more is declined as a guest failure, the caller's. The whole cap is charged to the host-RAM ledger,
+so it can be at most what one proof may budget on the host, about min(0.75 x RAM - 3 GiB, RAM -
+6 GiB): about 20.5 GiB on a 32 GB host (guests up to about 13.5 GiB), 14.5 GiB on 24 GB, 8.5 GiB on
+16 GB (below the default: lower it there). A larger cap skips every SP1 witness job, and the miner
+warns at start naming the figure that fits. Serving every guest the prove workers accept (their
+limit plus 7 GiB, 31 GiB) needs about 48 GB of RAM or more. It
 is the SP1 GPU worker itself, built as for proving; on Windows with `-C target-feature=+crt-static`
 too (CI's release does), since its execute runs in an AppContainer. Without one that passes its
 checks, SP1 witness jobs are not served (risc0 ones are).
