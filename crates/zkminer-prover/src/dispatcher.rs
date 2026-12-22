@@ -3799,6 +3799,13 @@ fn oom_may_be_recorded(admitted_foreign: Option<u64>, foreign_now: Option<u64>) 
 /// it at once.
 pub const RISC0_SHORT_FOR: Duration = Duration::from_secs(300);
 
+/// The size an SP1 slot's short mark is kept under (`WorkerPool::sp1_card_short`): SP1 has no
+/// segment size, and a mark made for it never meets a risc0 size.
+const SP1_SHORT_PO2: u8 = u8::MAX;
+
+/// Foreign VRAM below this is driver bookkeeping, not an occupant: no claim is held back for it.
+const NOTABLE_FOREIGN_VRAM: u64 = 64 << 20;
+
 /// A risc0 slot short of VRAM: until when, what its proof needs at which segment size, and whether
 /// a check is reading it.
 #[derive(Debug, Clone, Copy)]
@@ -6632,6 +6639,75 @@ impl WorkerPool {
         }
     }
 
+    /// Whether SP1 jobs should not be claimed for `key`'s card for now: an SP1 proof there (or a
+    /// check before a claim, [`Self::card_short_now`]) found too little VRAM free because another
+    /// program holds it, and no check since has found the room. As [`Self::risc0_card_short`].
+    /// Only reads: a risc0 slot's mark (kept under its segment size) is not this, and stays.
+    pub fn sp1_card_short(&self, key: &str) -> bool {
+        self.risc0_short
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .is_some_and(|s| s.po2 == SP1_SHORT_PO2)
+    }
+
+    /// Reads `key`'s card now, before a job is claimed for it: whether a proof of its backend (a
+    /// risc0 one at `risc0_po2`) would be refused for VRAM another program holds, with every
+    /// sibling of ours that its room-making recycles gone. Short, and the card is marked as a
+    /// refused proof marks it (claims skip it until a check finds the room); room enough clears a
+    /// mark. `false` when the card cannot be read, needs no floor, or only our own memory stands in
+    /// the way (that moves). Reads the card (`nvidia-smi`, up to seconds): call off the async
+    /// threads.
+    pub fn card_short_now(&self, key: &str, risc0_po2: Option<u8>) -> bool {
+        let backend = key.split(':').next().unwrap_or(key);
+        let Some(card) = self.read_card(key) else {
+            return false;
+        };
+        if card.apps_unread || card.foreign() < NOTABLE_FOREIGN_VRAM {
+            return false;
+        }
+        let (need, mark) = match (backend, risc0_po2) {
+            // Marked at the card's own size when the job's is at or below it, as a refused
+            // proof marks it: the claim side asks at the card's size.
+            (zkminer_prover_protocol::BACKEND_RISC0, Some(po2)) => (
+                crate::discovery::risc0_proof_vram_bytes(
+                    po2,
+                    key.split(':').nth(1).unwrap_or(""),
+                    Some(card.total),
+                ),
+                self.card_po2(key)
+                    .filter(|&card| po2 <= card)
+                    .unwrap_or(po2),
+            ),
+            (zkminer_prover_protocol::BACKEND_SP1, _) => (
+                crate::discovery::min_available_vram_bytes_for_backend(
+                    backend,
+                    slot_gpu_tag(key),
+                    Some(card.total),
+                ),
+                SP1_SHORT_PO2,
+            ),
+            _ => (None, 0),
+        };
+        let Some(need) = need else {
+            return false;
+        };
+        match self.risc0_card_fits(key, need) {
+            Some(false) => {
+                self.note_risc0_card_short(key, need, mark);
+                true
+            }
+            Some(true) => {
+                self.risc0_short
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(key);
+                false
+            }
+            None => false,
+        }
+    }
+
     /// The short risc0 slots whose [`RISC0_SHORT_FOR`] has run out and that no check is reading
     /// yet, marked as being read: the caller runs `recheck_risc0_short` for each, off its own
     /// thread (the check reads the card, which can take seconds).
@@ -6672,7 +6748,10 @@ impl WorkerPool {
             _ => {
                 short.remove(key);
                 drop(short);
-                tracing::info!("{key}: room for a risc0 proof again; claiming risc0 jobs for it");
+                let backend = key.split(':').next().unwrap_or(key);
+                tracing::info!(
+                    "{key}: room for a {backend} proof again; claiming {backend} jobs for it"
+                );
             }
         }
     }
@@ -6717,9 +6796,10 @@ impl WorkerPool {
                 },
             );
         if was.is_none() {
+            let backend = key.split(':').next().unwrap_or(key);
             tracing::warn!(
-                "{key}: not enough VRAM free for a risc0 proof here ({:.1} GiB needed); claiming no \
-                 risc0 job for this card until a check every {} minutes finds the room",
+                "{key}: not enough VRAM free for a {backend} proof here ({:.1} GiB needed); claiming \
+                 no {backend} job for this card until a check every {} minutes finds the room",
                 need as f64 / (1u64 << 30) as f64,
                 RISC0_SHORT_FOR.as_secs() / 60
             );
@@ -16429,10 +16509,17 @@ impl WorkerPool {
                     .filter(|&card| po2 <= card)
                     .unwrap_or(po2);
                 self.note_risc0_card_short(key, needed, mark);
+            } else if backend == zkminer_prover_protocol::BACKEND_SP1
+                && !card.apps_unread
+                && foreign >= NOTABLE_FOREIGN_VRAM
+            {
+                // SP1 too, when another program holds the memory: each job claimed for this card
+                // meanwhile would wait for it and, on a single card, be released.
+                self.note_risc0_card_short(key, needed, SP1_SHORT_PO2);
             }
             return Err(anyhow::Error::new(shortage));
         }
-        if risc0_proof {
+        if risc0_proof || backend == zkminer_prover_protocol::BACKEND_SP1 {
             self.risc0_short
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -20430,6 +20517,34 @@ mod tests {
         assert!(pool.risc0_card_short(key, 19));
         pool.recheck_risc0_short(key);
         assert!(!pool.risc0_card_short(key, 19));
+    }
+
+    /// An SP1 card another program's VRAM left too little room on claims no SP1 job until a check
+    /// finds the room, as a risc0 one: its mark is kept under SP1's own size, which no risc0 size
+    /// meets. A check before a claim (`card_short_now`) on a card it cannot read holds nothing
+    /// back and leaves a mark as it is.
+    #[test]
+    fn an_sp1_card_short_of_vram_claims_none_until_a_check_finds_room() {
+        let key = "sp1:rocm:7";
+        let pool = pool_with_keys(&[key]);
+        assert!(!pool.sp1_card_short(key));
+        assert!(!pool.card_short_now(key, None));
+        pool.note_risc0_card_short(key, 10 << 30, SP1_SHORT_PO2);
+        assert!(pool.sp1_card_short(key));
+        assert!(
+            !pool.card_short_now(key, None),
+            "no reading: nothing held back"
+        );
+        assert!(pool.sp1_card_short(key), "and the mark stands");
+        pool.risc0_short.lock().unwrap().get_mut(key).unwrap().until =
+            Instant::now() - Duration::from_secs(1);
+        assert_eq!(pool.risc0_short_due(), vec![key.to_string()]);
+        pool.recheck_risc0_short(key);
+        assert!(!pool.sp1_card_short(key));
+        // A risc0 card's mark is not an SP1 one.
+        pool.note_risc0_card_short("risc0:rocm:6", 8 << 30, 19);
+        assert!(!pool.sp1_card_short("risc0:rocm:6"));
+        assert!(pool.risc0_card_short("risc0:rocm:6", 19));
     }
 
     #[test]
@@ -25904,12 +26019,24 @@ mod spill_and_cap_tests {
         let e = pool.check_vram_budget(key, None, None).unwrap_err();
         assert_eq!(shortage(&e).needed_bytes, Some(floor));
         assert_eq!(pool.test_admitted_foreign(key), None);
-        // An SP1 refusal never marks a card short for risc0.
-        assert!(pool.risc0_short.lock().unwrap().is_empty());
+        // An SP1 refusal for another program's memory marks this SP1 slot short for SP1 claims
+        // (`sp1_card_short`), and no card short for risc0.
+        assert!(pool.sp1_card_short(key));
+        assert_eq!(
+            pool.risc0_short
+                .lock()
+                .unwrap()
+                .values()
+                .map(|s| s.po2)
+                .collect::<Vec<_>>(),
+            vec![SP1_SHORT_PO2]
+        );
 
-        // Admitted again, then a card that cannot be read: no opinion, and no stale reading.
+        // Admitted again (which clears the mark), then a card that cannot be read: no opinion, and
+        // no stale reading.
         pool.test_set_cards(key, vec![Some(card(0, 0))]);
         pool.check_vram_budget(key, None, None).unwrap().unwrap();
+        assert!(!pool.sp1_card_short(key));
         assert_eq!(pool.test_admitted_foreign(key), Some(0));
         pool.test_set_cards(key, vec![None]);
         assert!(pool.check_vram_budget(key, None, None).unwrap().is_none());

@@ -146,12 +146,33 @@ const HOST_MEMORY_HOPELESS_WAIT: Duration = Duration::from_secs(60);
 /// the OTHER card, which may have been busy with our own work on the previous attempt and free now.
 const GPU_MEMORY_BACKOFF_SECS: u64 = 5;
 
-/// How many free waits one job may take for held VRAM before it starts costing attempts.
+/// How many free waits one job may take for held VRAM before it starts costing attempts, when the
+/// job has no estimate or no deadline to bound them by (see [`gpu_memory_wait_fits`]).
 ///
 /// Bounded for the same reason as `MAX_HOST_MEMORY_WAITS`: a refusal that refunds its attempt means
 /// `MAX_PROVE_ATTEMPTS` no longer bounds the loop on its own, so a permanently occupied card must not
 /// be able to hold a claim until its deadline.
 const MAX_GPU_MEMORY_WAITS: u32 = 24;
+
+/// Whether a held lock whose proof was refused for GPU memory held elsewhere may wait once more,
+/// free. With an estimate (the fastest card's: its benchmarked or observed rate over the job's
+/// measured cycles, with the plan's margin) and a deadline budget, it waits while the time left
+/// still covers that estimate after one more backoff and a minimum attempt: a lock with most of
+/// its window left keeps it, as one that cannot finish anyway stops while its release can land.
+/// Without either, the old cap of [`MAX_GPU_MEMORY_WAITS`].
+pub(crate) fn gpu_memory_wait_fits(
+    estimate: Option<Duration>,
+    left: Option<Duration>,
+    waits: u32,
+) -> bool {
+    match (estimate, left) {
+        (Some(estimate), Some(left)) => {
+            left >= estimate.max(Duration::from_secs(MIN_ATTEMPT_BUDGET_SECS))
+                + Duration::from_secs(GPU_MEMORY_BACKOFF_SECS)
+        }
+        _ => waits < MAX_GPU_MEMORY_WAITS,
+    }
+}
 
 /// How many times one job's proof may be retried free after the outage recycle stopped its worker
 /// (`WorkerRecycled`). A recycle is not the job's failure, but a guest that holds the network on
@@ -3554,8 +3575,8 @@ fn witness_route_skips(job_id: B256, route: witness::Route) -> bool {
     match route {
         witness::Route::Inline => false,
         witness::Route::Witness => true,
-        witness::Route::WitnessUnserved { wait } => {
-            set_job_aside(job_id, wait, "a witness job this host does not serve");
+        witness::Route::WitnessUnserved { wait, why } => {
+            set_job_aside(job_id, wait, why);
             true
         }
     }
@@ -8449,6 +8470,53 @@ async fn current_risc0_cards(
         .disabled_backends
         .contains(zkminer_prover_protocol::BACKEND_RISC0);
     risc0_job_cards(&sizes, &disabled, off)
+}
+
+/// Whether every card enabled for `backend`'s claims is short of the VRAM its proof needs because
+/// another program holds it: marked so by a refused proof or an earlier check, or found so on a
+/// reading now (`WorkerPool::card_short_now`; a risc0 card at its own size). `false` with no such
+/// card (the other gates speak for that) or no pool.
+async fn vram_held_elsewhere_on_every_card(
+    state: &zkminer_tui::state::SharedState,
+    backend: &str,
+) -> bool {
+    let Some(pool) = zkminer_prover::engine::worker_pool() else {
+        return false;
+    };
+    let slots: Vec<(String, Option<u8>)> = if backend == zkminer_prover_protocol::BACKEND_RISC0 {
+        current_risc0_cards(state, true)
+            .await
+            .into_iter()
+            .map(|c| (c.slot, Some(c.po2)))
+            .collect()
+    } else if backend == zkminer_prover_protocol::BACKEND_SP1 {
+        let disabled = {
+            let st = state.read().await;
+            let rs = &st.runtime_settings;
+            pool.slots_disabled_by(&rs.disabled_devices, &rs.disabled_device_backends)
+        };
+        pool.slot_keys_for(backend)
+            .into_iter()
+            .filter(|s| !disabled.contains(s))
+            .map(|s| (s, None))
+            .collect()
+    } else {
+        return false;
+    };
+    if slots.is_empty() {
+        return false;
+    }
+    tokio::task::spawn_blocking(move || {
+        slots.iter().all(|(slot, po2)| {
+            let marked = match po2 {
+                Some(po2) => pool.risc0_card_short(slot, *po2),
+                None => pool.sp1_card_short(slot),
+            };
+            marked || pool.card_short_now(slot, *po2)
+        })
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// The slots a claimed risc0 job measured at `measured` (sizes) may be proven on, each with the sizes to
@@ -14492,6 +14560,28 @@ async fn process_job_lifecycle(
         return Ok(());
     }
 
+    // Not while another program holds the VRAM its proof needs on every card that could prove it:
+    // the lock would wait for that memory and, on a single card, be released. Read now; each card
+    // found short is marked, so claims skip it until a check finds the room.
+    if !is_recovery {
+        if let Some(backend) = resolve_backend(snapshot.proof_system_id) {
+            if vram_held_elsewhere_on_every_card(state, backend).await {
+                tracing::info!(
+                    "Not claiming {} now: another program holds the VRAM its {backend} proof needs \
+                     on every card that proves it — nothing locked",
+                    short_id(job_id)
+                );
+                note_job_retry_after(
+                    job_id,
+                    Duration::from_secs(60),
+                    "held: another program holds the VRAM its proof needs",
+                );
+                requeue_open_job(state, requeue_job.clone()).await;
+                return Ok(());
+            }
+        }
+    }
+
     // Watch-only: every check above ran as it would before a real claim. Report what the claim would
     // meet instead of sending it; no breadcrumb is written.
     if watch_only() {
@@ -15511,6 +15601,8 @@ async fn process_job_lifecycle(
                 !retried_on_benchmark,
             )
             .await;
+            // The fastest card's estimate, for the GPU-memory waits below (moved into the proof).
+            let shortest_estimate = estimates_for_prove.values().min().copied();
             let started_flag = proof_started.clone();
             let counted_start = prove_start.clone();
             // For the out-of-memory arm, which steps a slot down a size (see `po2_caps`).
@@ -15779,22 +15871,29 @@ async fn process_job_lifecycle(
                                 excluded.push(k);
                             }
                         }
-                        if gpu_memory_waits < MAX_GPU_MEMORY_WAITS {
+                        if gpu_memory_wait_fits(
+                            shortest_estimate,
+                            deadline_proof_budget(lock_deadline),
+                            gpu_memory_waits,
+                        ) {
                             gpu_memory_waits += 1;
                             attempt = attempt.saturating_sub(1);
-                            tracing::warn!(
-                                "{} is waiting for GPU memory, not failing: {shortage} Retrying in \
-                                 {}s (wait {}/{}), {}; the deadline budget decides when to give up.",
-                                short_id(job_id),
-                                GPU_MEMORY_BACKOFF_SECS,
-                                gpu_memory_waits,
-                                MAX_GPU_MEMORY_WAITS,
-                                if shortage.ours_in_the_way {
-                                    "this card included"
-                                } else {
-                                    "preferring another card"
-                                },
-                            );
+                            // Once, then about once a minute: the wait can last most of the window.
+                            if gpu_memory_waits % 12 == 1 {
+                                tracing::warn!(
+                                    "{} is waiting for GPU memory, not failing: {shortage} Retrying \
+                                     every {}s (wait {}), {}, while the time left covers its \
+                                     estimated proof.",
+                                    short_id(job_id),
+                                    GPU_MEMORY_BACKOFF_SECS,
+                                    gpu_memory_waits,
+                                    if shortage.ours_in_the_way {
+                                        "this card included"
+                                    } else {
+                                        "preferring another card"
+                                    },
+                                );
+                            }
                             state.write().await.set_job_note(
                                 job_id,
                                 zkminer_tui::state::JobNoteKind::Wait,
@@ -21825,6 +21924,51 @@ mod tests {
         assert!(spills_by_card(&[], bus).is_empty());
     }
 
+    /// A held lock refused for GPU memory another program holds waits while the time left covers
+    /// its fastest card's estimate after one more backoff (and at least a minimum attempt): in the
+    /// soak, a lock with 55 minutes left was released after two. With no estimate or no deadline,
+    /// the old cap.
+    #[test]
+    fn a_gpu_memory_wait_lasts_while_the_deadline_covers_the_estimated_proof() {
+        let s = Duration::from_secs;
+        // 55 minutes left, a 49 s proof: waits, the 25th time too.
+        assert!(gpu_memory_wait_fits(Some(s(49)), Some(s(3300)), 24));
+        assert!(gpu_memory_wait_fits(Some(s(49)), Some(s(3300)), 500));
+        // Down to the estimate plus one backoff, then no more.
+        assert!(gpu_memory_wait_fits(
+            Some(s(49)),
+            Some(s(49 + GPU_MEMORY_BACKOFF_SECS)),
+            0
+        ));
+        assert!(!gpu_memory_wait_fits(
+            Some(s(49)),
+            Some(s(48 + GPU_MEMORY_BACKOFF_SECS)),
+            0
+        ));
+        // A tiny estimate still needs a minimum attempt's time.
+        assert!(!gpu_memory_wait_fits(
+            Some(s(1)),
+            Some(s(MIN_ATTEMPT_BUDGET_SECS + GPU_MEMORY_BACKOFF_SECS - 1)),
+            0
+        ));
+        // No estimate, or no deadline: the old cap.
+        assert!(gpu_memory_wait_fits(
+            None,
+            Some(s(3300)),
+            MAX_GPU_MEMORY_WAITS - 1
+        ));
+        assert!(!gpu_memory_wait_fits(
+            None,
+            Some(s(3300)),
+            MAX_GPU_MEMORY_WAITS
+        ));
+        assert!(!gpu_memory_wait_fits(
+            Some(s(49)),
+            None,
+            MAX_GPU_MEMORY_WAITS
+        ));
+    }
+
     #[test]
     fn a_risc0_card_short_at_its_size_is_not_claimable() {
         let card = |slot: &str, device: &str, po2| Risc0Card {
@@ -23710,6 +23854,7 @@ mod r2_sizing_tests {
                     j.info.job_id,
                     witness::Route::WitnessUnserved {
                         wait: Duration::from_secs(600),
+                        why: witness::UNSERVED_CALLER,
                     },
                 );
                 j

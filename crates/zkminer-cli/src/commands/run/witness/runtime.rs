@@ -1989,7 +1989,7 @@ impl WitnessRuntime {
         claim_predicate_jobs: bool,
     ) -> Route {
         let jid = job.info.job_id;
-        let unserved = |wait| Route::WitnessUnserved { wait };
+        let unserved = |wait, why| Route::WitnessUnserved { wait, why };
         // Not served for good (not admitted, serving off, bound jobs off): room it reserved goes.
         // A hold of the operator's keeps it (below).
         if !self.keeps_room(job.info.caller, claim_predicate_jobs) {
@@ -2003,13 +2003,16 @@ impl WitnessRuntime {
                     job.info.caller
                 );
             }
-            return unserved(UNSERVED_SET_ASIDE);
+            return unserved(UNSERVED_SET_ASIDE, super::UNSERVED_CALLER);
         }
         // Not served while the operator holds new work back (its backend switched off): set aside
         // like a job with serving off, instead of starting a task that only finds this out.
         let backend = self.job_backend(jid);
-        if !self.serving_enabled() || self.claims_held_now(backend).is_some() {
-            return unserved(SERVING_OFF_SET_ASIDE);
+        if !self.serving_enabled() {
+            return unserved(SERVING_OFF_SET_ASIDE, super::UNSERVED_SERVING_OFF);
+        }
+        if self.claims_held_now(backend).is_some() {
+            return unserved(SERVING_OFF_SET_ASIDE, super::UNSERVED_HELD);
         }
         // An SP1 job on a host whose SP1 execute worker did not pass its checks: not served now.
         if backend == zkminer_prover_protocol::BACKEND_SP1
@@ -2021,7 +2024,7 @@ impl WitnessRuntime {
                     short(jid)
                 );
             }
-            return unserved(UNSERVED_SET_ASIDE);
+            return unserved(UNSERVED_SET_ASIDE, super::UNSERVED_NO_SP1_EXECUTE);
         }
         if shutting_down() {
             return Route::Witness;
@@ -2034,7 +2037,7 @@ impl WitnessRuntime {
                     short(jid)
                 );
             }
-            return unserved(UNSERVED_SET_ASIDE);
+            return unserved(UNSERVED_SET_ASIDE, super::UNSERVED_PREDICATE);
         }
         // A job waiting for collateral room keeps it while a deferral holds it back (no card, the
         // signer): the brain renews it every tick while this host still means to claim the job
@@ -2049,7 +2052,7 @@ impl WitnessRuntime {
         {
             // A deferral for want of a card, which has freed since, holds it back no longer.
             if !lock(&self.woken).contains(&jid) {
-                return unserved(verdict_set_aside(until, now));
+                return unserved(verdict_set_aside(until, now), super::UNSERVED_RETRY);
             }
         }
         // A claim of ours may be pending or held (a journal entry, or a pin): recovery's, never
@@ -2068,7 +2071,7 @@ impl WitnessRuntime {
                         POST_LOCK_TALLY_TTL_SECS / 86_400
                     );
                 }
-                return unserved(UNSERVED_SET_ASIDE);
+                return unserved(UNSERVED_SET_ASIDE, super::UNSERVED_POST_LOCK);
             }
         }
         // Not now, and not the job's doing: the brain has not said what its cards are doing yet, or
@@ -2339,6 +2342,61 @@ impl WitnessRuntime {
                 .map(|c| c.slot)
                 .collect()
         }
+    }
+
+    /// Those of `fits` (benchmark device ids, each with the proof's estimate there) whose card has
+    /// room for the proof now, at the card's own size (a risc0 card's; what the inline claim side
+    /// asks about too): not marked short of VRAM by a refused proof or an earlier check
+    /// (`risc0_card_short`, `sp1_card_short`), and not short on a reading taken now
+    /// (`card_short_now`: memory another program holds; ours moves). A card that cannot be read
+    /// keeps its place.
+    async fn fits_with_room(
+        &self,
+        sp1: bool,
+        slots: &[String],
+        fits: Vec<(String, u64)>,
+    ) -> Vec<(String, u64)> {
+        let Some(pool) = zkminer_prover::engine::worker_pool() else {
+            return fits;
+        };
+        // Each slot with its card and, for risc0, the card's own size.
+        let cards: Vec<(String, String, Option<u8>)> = if sp1 {
+            slots
+                .iter()
+                .map(|s| {
+                    (
+                        s.clone(),
+                        zkminer_prover::dispatcher::WorkerPool::benchmark_device_id(s),
+                        None,
+                    )
+                })
+                .collect()
+        } else {
+            run::current_risc0_cards(&self.state, true)
+                .await
+                .into_iter()
+                .filter(|c| slots.contains(&c.slot))
+                .map(|c| (c.slot, c.device, Some(c.po2)))
+                .collect()
+        };
+        let all = fits.clone();
+        blocking(move || {
+            fits.into_iter()
+                .filter(|(device, _)| {
+                    let on_card: Vec<_> = cards.iter().filter(|(_, d, _)| d == device).collect();
+                    on_card.is_empty()
+                        || on_card.iter().any(|(slot, _, card_po2)| match card_po2 {
+                            Some(card_po2) => {
+                                !pool.risc0_card_short(slot, *card_po2)
+                                    && !pool.card_short_now(slot, Some(*card_po2))
+                            }
+                            None => !pool.sp1_card_short(slot) && !pool.card_short_now(slot, None),
+                        })
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or(all)
     }
 
     /// The cards (benchmark device ids) of `slots`, the claim slots of the backend `sp1`.
@@ -3982,6 +4040,23 @@ impl WitnessRuntime {
                     .join(", ")
             ));
         }
+        // Not onto a card where another program holds the VRAM its proof needs: the lock would wait
+        // for that memory and, with no other card, be released. Read now (and marked, so the cards
+        // are skipped until a check finds the room).
+        let fits =
+            if fits.is_empty() {
+                fits
+            } else {
+                let roomy = self.fits_with_room(sp1, &slots, fits.clone()).await;
+                if roomy.is_empty() {
+                    return Some(format!(
+                    "another program holds the VRAM its proof needs on every card it fits ({}); \
+                     looked at again when a check finds the room",
+                    fits.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>().join(", ")
+                ));
+                }
+                roomy
+            };
         if sp1 {
             if let Some(why) = self.sp1_claim_held_back(jid).await {
                 return Some(why);
@@ -5150,6 +5225,8 @@ impl WitnessRuntime {
                     .collect();
                 (fits.into_iter().map(|c| c.device).collect(), estimates)
             };
+            // The fastest card's estimate, for the GPU-memory waits below (moved into the proof).
+            let shortest_estimate = estimates.values().min().copied();
             // An SP1 proof has no size to restrict its cards by: the cards the quarantine (or the
             // divergence) leaves out are excluded instead.
             let mut excl = excluded.clone();
@@ -5280,9 +5357,20 @@ impl WitnessRuntime {
                                 excluded.push(k);
                             }
                         }
-                        if gpu_waits < run::MAX_GPU_MEMORY_WAITS {
+                        let left =
+                            run::deadline_proof_budget(cutoff).map(|b| b.saturating_sub(reserve));
+                        if run::gpu_memory_wait_fits(shortest_estimate, left, gpu_waits) {
                             gpu_waits += 1;
                             attempt = attempt.saturating_sub(1);
+                            // Once, then about once a minute: the wait can last most of the window.
+                            if gpu_waits % 12 == 1 {
+                                tracing::warn!(
+                                    "witness lock {} is waiting for GPU memory, not failing: {shortage} \
+                                     Retrying every {}s while the time left covers its estimated proof",
+                                    short(jid),
+                                    run::GPU_MEMORY_BACKOFF_SECS
+                                );
+                            }
                             tokio::time::sleep(Duration::from_secs(run::GPU_MEMORY_BACKOFF_SECS))
                                 .await;
                             continue;
