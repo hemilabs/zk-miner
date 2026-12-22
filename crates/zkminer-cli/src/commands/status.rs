@@ -361,8 +361,9 @@ pub async fn run(
         println!("{}", serde_json::to_string_pretty(&report)?);
     }
     match (chain, code) {
-        // An error with nothing else wrong is the command's error (exit 1).
-        (Err(e), 1) => Err(e),
+        // An error with nothing else wrong is the command's error (exit 1), cleaned as below: it
+        // carries the RPC's own error text, which may hold terminal escapes.
+        (Err(e), 1) => Err(cleaned_error(&e)),
         (Ok(_), 0) => Ok(()),
         (chain, code) => {
             if let Err(e) = &chain {
@@ -376,6 +377,12 @@ pub async fn run(
             std::process::exit(code)
         }
     }
+}
+
+/// `e` as one line with control characters stripped and URLs cut to the host
+/// (`clean_error_text`): main prints a command's error as it is.
+fn cleaned_error(e: &anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(zkminer_chain::programs::clean_error_text(&format!("{e:#}")))
 }
 
 /// `status --json`: what the text shows, as one document. Amounts are decimal strings of wei (they
@@ -1180,5 +1187,22 @@ mod tests {
             assert!(!text.chars().any(char::is_control), "{text:?}");
         }
         assert!(read_error(&e, true).contains("]52;c;QUFB"));
+    }
+
+    /// A chain error returned to main carries no terminal escapes from the RPC's own text, nor its
+    /// URL's key.
+    #[test]
+    fn a_chain_error_is_returned_cleaned() {
+        let e = anyhow::anyhow!("rpc said \u{1b}]52;c;QUJD\u{7}\u{1b}[2J boom")
+            .context("Failed to query RPC chain_id at startup at https://rpc.example/key123");
+        let shown = format!("{:?}", cleaned_error(&e));
+        assert!(
+            !shown.contains('\u{1b}') && !shown.contains('\u{7}'),
+            "{shown:?}"
+        );
+        assert!(
+            shown.contains("boom") && !shown.contains("key123"),
+            "{shown}"
+        );
     }
 }
