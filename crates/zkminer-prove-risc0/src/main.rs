@@ -1609,6 +1609,31 @@ fn self_vmrss_bytes() -> Option<u64> {
     None
 }
 
+/// What the self-guard compares with its limit: the resident set, and on macOS also how far the
+/// process footprint grew since the guard started (`start`). macOS compresses memory that is not
+/// touched again, and compressed (or swapped) pages are not resident: a guest that fills memory it
+/// never reads would stay under the limit by resident size alone, while the Mac runs out. The
+/// footprint counts them; its growth, not its total, so the Metal buffers a warm worker held
+/// before the execute are not charged to it.
+fn self_execute_bytes(start: Option<u64>) -> Option<u64> {
+    let rss = self_vmrss_bytes();
+    #[cfg(target_os = "macos")]
+    {
+        let grown = start
+            .zip(mac_footprint::self_footprint())
+            .map(|(before, (now, _))| now.saturating_sub(before));
+        match (rss, grown) {
+            (Some(rss), Some(grown)) => Some(rss.max(grown)),
+            (rss, grown) => rss.or(grown),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = start;
+        rss
+    }
+}
+
 /// Run `f` while a background thread watches this process's resident set; if it crosses
 /// `limit_bytes`, abort the worker to contain the in-process execute balloon (finding H4). Returns
 /// `f`'s result on the normal path. `limit_bytes == None` → no guard.
@@ -1619,11 +1644,16 @@ fn with_rss_self_guard<T>(limit_bytes: Option<u64>, f: impl FnOnce() -> T) -> T 
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     let stop = Arc::new(AtomicBool::new(false));
+    // macOS: what this process held before the execute (a warm worker's Metal buffers among it).
+    #[cfg(target_os = "macos")]
+    let start = mac_footprint::self_footprint().map(|(now, _)| now);
+    #[cfg(not(target_os = "macos"))]
+    let start = None;
     let handle = {
         let stop = stop.clone();
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                if let Some(rss) = self_vmrss_bytes() {
+                if let Some(rss) = self_execute_bytes(start) {
                     if rss > limit {
                         tracing::error!(
                             "risc0 execute resident set {} MiB exceeded the {} MiB self-guard — \
@@ -4062,7 +4092,13 @@ mod mac_footprint {
                                 now >> 20,
                                 limit >> 20
                             );
-                            std::process::exit(v.exit_code());
+                            // `_exit`, not `exit`: the Metal and CPU proving threads are still
+                            // running, and `exit` would run atexit handlers and library destructors
+                            // under them (a crash with another status, or a hang while the
+                            // footprint keeps growing). The dispatcher reads this status as the
+                            // memory death it is.
+                            // SAFETY: ends the process at once; nothing after it runs.
+                            unsafe { libc::_exit(v.exit_code()) }
                         }
                         // Reparented (to launchd) means the dispatcher died: nothing will read
                         // this proof, and its memory is the owner's.
@@ -4236,6 +4272,23 @@ mod m6_tests {
 /// M6 round 1: the footprint guard's decisions (ceiling and orphan exit) and the ceiling's parsing,
 /// plus one end-to-end check that a process over the ceiling really exits with 137. None of these
 /// exist on base 7469b2a (no guard at all), so they fail to compile there.
+/// macOS: the execute self-guard's reading counts memory the process made since the guard started,
+/// whether resident or not, and not what it held before.
+#[cfg(all(test, target_os = "macos"))]
+mod execute_guard_reading_tests {
+    #[test]
+    fn the_reading_counts_growth_since_the_start() {
+        let start = super::mac_footprint::self_footprint().map(|(now, _)| now);
+        assert!(start.is_some());
+        let before = super::self_execute_bytes(start).expect("a reading");
+        let block = vec![1u8; 512 << 20];
+        std::hint::black_box(&block);
+        let after = super::self_execute_bytes(start).expect("a reading");
+        assert!(after >= before + (400 << 20), "{before} -> {after}");
+        drop(block);
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod mac_footprint_tests {
     use super::mac_footprint::{guard_verdict, parse_ceiling, Verdict};

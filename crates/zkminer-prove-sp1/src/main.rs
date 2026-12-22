@@ -1382,7 +1382,8 @@ fn prewarm_server(
             );
             let servers = server_lifecycle::server_processes(macos_procs::SERVER_NAME_PREFIX);
             drop_on_runtime(prover);
-            server_lifecycle::end_processes(&servers, server_lifecycle::RETIRE_WAIT);
+            let left = server_lifecycle::end_processes(&servers, server_lifecycle::RETIRE_WAIT);
+            unlink_socket_of_dying_server(&left);
             metal_tier::server_ended();
             None
         }
@@ -1591,6 +1592,23 @@ fn release_cpu_prover_in_the_way(
     }
 }
 
+/// After ending this worker's servers: when one is still exiting (`left` not empty), take its socket
+/// away, so the next server binds a fresh one and no client connects to the dying server, which
+/// accepts until it has finished exiting (macOS). `remove_own_socket_if_ours` leaves a socket a
+/// server of another worker holds.
+#[cfg(target_os = "macos")]
+fn unlink_socket_of_dying_server(left: &[macos_procs::Proc]) {
+    if left.is_empty() {
+        return;
+    }
+    if let Some(path) = macos_procs::remove_own_socket_if_ours() {
+        tracing::info!(
+            "removed {} so the next server does not share it with the one still exiting",
+            path.display()
+        );
+    }
+}
+
 /// End every server process of this worker (and its Groth16 helper) and wait until they are gone:
 /// how an abandoned prewarm's server is ended (macOS, ZS9). Only called while no client in `held`
 /// exists (a prewarm is started only then, and taken before one is built).
@@ -1606,6 +1624,7 @@ fn end_server_processes() {
                 "prewarmed sp1-gpu-server {pids:?} still exiting (stuck in the kernel?)"
             );
         }
+        unlink_socket_of_dying_server(&left);
     }
 }
 
@@ -1639,6 +1658,7 @@ fn retire_server(held: &mut ServerHolders, why: &str) {
             server_lifecycle::RETIRE_WAIT
         );
     }
+    unlink_socket_of_dying_server(&left);
 }
 
 /// How often an idle worker loop looks at the runtime adaptation's level (macOS, ZS3d).

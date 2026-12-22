@@ -3305,11 +3305,18 @@ async fn record_lock_ends(
     }
 }
 
-/// Windows: keep the machine from sleeping while this miner holds collateral (`holding`: a claim in
-/// flight or a lock on record). Asleep it proves nothing, and its locks run past their deadlines to a
-/// slash. The request belongs to the thread that makes it (`SetThreadExecutionState`), so a thread
-/// of its own makes it and keeps it. The display may still turn off, and a sleep asked for (the power
-/// button, the Start menu) still happens. Nothing elsewhere.
+/// Keep the machine from sleeping while this miner holds collateral (`holding`: a claim in flight or a
+/// lock on record). Asleep it proves nothing, and its locks run past their deadlines to a slash.
+///
+/// - Windows: the request belongs to the thread that makes it (`SetThreadExecutionState`), so a
+///   thread of its own makes it and keeps it. The display may still turn off, and a sleep asked for
+///   (the power button, the Start menu) still happens.
+/// - macOS: `/usr/bin/caffeinate -i -w <this pid>` runs while it holds (an idle-sleep assertion, as
+///   `pmset -g assertions` lists it), and is ended when it holds nothing. `-w` ends it with this
+///   process however this one ends (a crash, SIGKILL), so the assertion never outlives the miner.
+///   The display may still sleep, and a sleep asked for (the Apple menu, closing a laptop's lid
+///   without an external display) still happens.
+/// - Nothing elsewhere.
 fn keep_awake(holding: bool) {
     #[cfg(windows)]
     {
@@ -3355,8 +3362,77 @@ fn keep_awake(holding: bool) {
             }
         });
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static HOLDING: AtomicBool = AtomicBool::new(false);
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        HOLDING.store(holding, Ordering::Relaxed);
+        STARTED.call_once(|| {
+            let spawned = std::thread::Builder::new()
+                .name("keep-awake".into())
+                .spawn(|| {
+                    let mut child: Option<std::process::Child> = None;
+                    let mut warned = false;
+                    loop {
+                        let want = HOLDING.load(Ordering::Relaxed);
+                        // Ended by itself (killed by hand, say): asked for again below.
+                        if let Some(c) = child.as_mut() {
+                            if !matches!(c.try_wait(), Ok(None)) {
+                                child = None;
+                            }
+                        }
+                        if want && child.is_none() {
+                            match caffeinate() {
+                                Ok(c) => {
+                                    tracing::debug!(
+                                        "holding collateral: keeping this Mac from idle sleep \
+                                         (caffeinate, PID {})",
+                                        c.id()
+                                    );
+                                    child = Some(c);
+                                    warned = false;
+                                }
+                                Err(e) if !warned => {
+                                    tracing::warn!(
+                                        "could not keep this Mac awake while holding collateral \
+                                         (/usr/bin/caffeinate: {e}): if it sleeps, its locks can run \
+                                         past their deadlines and be slashed"
+                                    );
+                                    warned = true;
+                                }
+                                Err(_) => {}
+                            }
+                        } else if !want {
+                            if let Some(mut c) = child.take() {
+                                let _ = c.kill();
+                                let _ = c.wait();
+                                tracing::debug!("no collateral held: this Mac may sleep again");
+                            }
+                        }
+                        std::thread::sleep(Duration::from_secs(5));
+                    }
+                });
+            if let Err(e) = spawned {
+                tracing::warn!("could not keep this Mac awake while holding collateral: {e}");
+            }
+        });
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = holding;
+}
+
+/// macOS: `caffeinate -i -w <this pid>`, its output discarded, as a child of this process.
+#[cfg(target_os = "macos")]
+fn caffeinate() -> std::io::Result<std::process::Child> {
+    std::process::Command::new("/usr/bin/caffeinate")
+        .arg("-i")
+        .arg("-w")
+        .arg(std::process::id().to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
 }
 
 /// Why a lock this miner holds is not being worked on, recorded where its lifecycle let it go (kept

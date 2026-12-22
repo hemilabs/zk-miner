@@ -602,7 +602,7 @@ fn await_exit_visible_of(pid: u32, budget: Duration) {
 /// is either the one killed (SIGKILL), or gets a SIGTERM from systemd, or sees its server gone first
 /// and exits by itself. Measured with a child OOM-killed in a capped scope: SIGTERM and the exit code
 /// each came up about half the time, and the plain SIGKILL test missed every one of them.
-#[cfg(unix)]
+#[cfg(all(unix, any(test, not(target_os = "macos"))))]
 fn exit_can_be_a_host_oom(exit: &ExitProbe) -> bool {
     matches!(
         exit,
@@ -615,6 +615,34 @@ fn exit_can_be_a_host_oom(exit: &ExitProbe) -> bool {
         }
     )
 }
+
+/// macOS: whether a worker's exit is a memory death (see `WorkerHandle::died_of_host_oom`). There is
+/// no cgroup counter to ask, and the two ways a Metal worker dies of memory say so themselves:
+/// - its footprint guard ends it with exit status 137 (`FOOTPRINT_EXIT_CODE` in the RISC Zero and
+///   SP1 workers) when its footprint passes the ceiling the dispatcher gave it;
+/// - jetsam, the kernel's memory-pressure killer, ends it with SIGKILL.
+///
+/// A SIGKILL the dispatcher sent itself (a timeout, a cancel) never reaches this: those are marked
+/// intentional and handled first. One sent by hand reads as a memory death, the safe direction: the
+/// job waits for memory and the Mac's one GPU slot is not counted failed.
+#[cfg(target_os = "macos")]
+fn exit_is_a_macos_memory_death(exit: &ExitProbe) -> bool {
+    matches!(
+        exit,
+        ExitProbe::Exited {
+            signal: Some(libc::SIGKILL),
+            ..
+        } | ExitProbe::Exited {
+            signal: None,
+            code: Some(MACOS_FOOTPRINT_EXIT_CODE),
+        }
+    )
+}
+
+/// The exit status of a Metal worker's footprint guard (`metal_sizing::FOOTPRINT_EXIT_CODE` in
+/// `zkminer-prove-risc0`, `macos_procs::FOOTPRINT_EXIT_CODE` in `zkminer-prove-sp1`).
+#[cfg(target_os = "macos")]
+const MACOS_FOOTPRINT_EXIT_CODE: i32 = 137;
 
 /// Whether a worker's exit is its decline: see `WorkerHandle::exited_declined`.
 #[cfg(unix)]
@@ -2008,9 +2036,21 @@ impl WorkerHandle {
         if self.reaped {
             return None;
         }
-        let before = self.oom_kills_at_spawn?;
-        let now = crate::memory::oom_kill_count()?;
-        Some(exit_can_be_a_host_oom(&probe_exit_nowait(self.child.id())) && now > before)
+        // macOS has no OOM-kill counter to compare: its memory deaths are the exit itself
+        // (`exit_is_a_macos_memory_death`).
+        #[cfg(target_os = "macos")]
+        {
+            let _ = self.oom_kills_at_spawn; // always None here: no cgroups
+            Some(exit_is_a_macos_memory_death(&probe_exit_nowait(
+                self.child.id(),
+            )))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let before = self.oom_kills_at_spawn?;
+            let now = crate::memory::oom_kill_count()?;
+            Some(exit_can_be_a_host_oom(&probe_exit_nowait(self.child.id())) && now > before)
+        }
     }
 
     /// Whether the worker exited [`WORKER_EXIT_DECLINED`]: it found, after its handshake, that its
@@ -2581,6 +2621,8 @@ mod group_shm_tests {
 
 #[cfg(all(test, unix))]
 mod exit_classification_tests {
+    #[cfg(target_os = "macos")]
+    use super::exit_is_a_macos_memory_death;
     use super::{
         await_exit_visible_of, exit_can_be_a_host_oom, exit_is_a_decline, probe_exit_nowait,
         ExitProbe,
@@ -2635,6 +2677,35 @@ mod exit_classification_tests {
         assert!(!exit_can_be_a_host_oom(&exited(Some(libc::SIGABRT), None)));
         assert!(!exit_can_be_a_host_oom(&ExitProbe::Running));
         assert!(!exit_can_be_a_host_oom(&ExitProbe::Gone));
+    }
+
+    /// macOS: a Metal worker's footprint-guard exit (137) and a jetsam SIGKILL are memory deaths;
+    /// a crash, a decline or a clean exit is not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_memory_deaths_are_the_guard_exit_and_sigkill() {
+        let exited = |signal, code| ExitProbe::Exited { signal, code };
+        assert!(exit_is_a_macos_memory_death(&exited(None, Some(137))));
+        assert!(exit_is_a_macos_memory_death(&exited(
+            Some(libc::SIGKILL),
+            None
+        )));
+        assert!(!exit_is_a_macos_memory_death(&exited(None, Some(0))));
+        assert!(!exit_is_a_macos_memory_death(&exited(None, Some(1))));
+        assert!(!exit_is_a_macos_memory_death(&exited(
+            None,
+            Some(zkminer_prover_protocol::types::WORKER_EXIT_DECLINED)
+        )));
+        assert!(!exit_is_a_macos_memory_death(&exited(
+            Some(libc::SIGSEGV),
+            None
+        )));
+        assert!(!exit_is_a_macos_memory_death(&exited(
+            Some(libc::SIGTERM),
+            None
+        )));
+        assert!(!exit_is_a_macos_memory_death(&ExitProbe::Running));
+        assert!(!exit_is_a_macos_memory_death(&ExitProbe::Gone));
     }
 
     /// The reader of an EOF can be ahead of the exit, and must not take "running" for an answer. A

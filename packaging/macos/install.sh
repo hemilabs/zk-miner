@@ -175,8 +175,16 @@ if [ $uninstall = 1 ]; then
       listed+=("$f")
     done < "$(manifest)"
   fi
+  # Files (or links) only, and the one directory a kit installs (provers/metal-aot): with an unusual
+  # --prefix (say ~), "<prefix>/zkminer" may be a directory of the user's own, never this kit's.
   for f in "${known[@]}" ${listed[@]+"${listed[@]}"}; do
-    if [ -e "$f" ] || [ -L "$f" ]; then rm -rf "$f" && say "removed $f"; fi
+    if [ -L "$f" ] || [ -f "$f" ]; then
+      rm -f "$f" && say "removed $f"
+    elif [ -d "$f" ] && [ "$(squeeze_slashes "$f")" = "$(squeeze_slashes "$provers/metal-aot")" ]; then
+      rm -rf "$f" && say "removed $f"
+    elif [ -e "$f" ]; then
+      say "left $f: not a file this kit installs (a directory of the same name?)"
+    fi
   done
   # A copy an interrupted install left (place() below: .<name>.tmp.<pid>).
   for f in "$prefix"/.zkminer.tmp.* "$provers"/.zkminer-prove-*.tmp.* "$provers"/.sp1-gpu-server-*.tmp.* "$HOME"/.sp1/bin/.sp1-gpu-server-*.tmp.*; do
@@ -239,6 +247,9 @@ trap 'for c in ${cleanup[@]+"${cleanup[@]}"}; do rm -rf "$c"; done' EXIT
 # sees a signed binary modified in place (it kills such a process).
 place() { # <src> <dest>
   local tmp
+  # mv -f onto a directory (or a link to one) moves INTO it: the file would not be where it is
+  # recorded, and --uninstall would later meet the directory.
+  if [ -d "$2" ]; then die "$2 is a directory: install into another --prefix, or move it away first"; fi
   tmp="$(dirname "$2")/.$(basename "$2").tmp.$$"
   cleanup+=("$tmp")
   cp "$1" "$tmp"

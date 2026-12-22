@@ -519,11 +519,23 @@ impl JobJournal {
         // Windows, with Low-integrity workers: unreadable to them from its creation.
         #[cfg(windows)]
         let written = zkminer_prover::windows_sandbox::write_secret_file(&tmp, content.as_bytes());
+        // Flushed before the rename, and the rename after it: a power loss (a laptop's battery) leaves
+        // the old file or the new one, never an empty one. On macOS `sync_all` is `F_FULLFSYNC`.
         #[cfg(not(windows))]
-        let written = std::fs::write(&tmp, content);
+        let written = (|| {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(content.as_bytes())?;
+            f.sync_all()
+        })();
         written.with_context(|| format!("Failed to write journal tmp {}", tmp.display()))?;
         std::fs::rename(&tmp, path)
             .with_context(|| format!("Failed to rename journal tmp to {}", path.display()))?;
+        // And the rename itself (best effort: the file is already complete either way).
+        #[cfg(unix)]
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+        }
         Ok(())
     }
 

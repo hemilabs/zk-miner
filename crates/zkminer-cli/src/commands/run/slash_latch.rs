@@ -535,11 +535,23 @@ pub(crate) fn save(path: &Path, file: &LatchFile) -> Result<()> {
     let content = serde_json::to_string_pretty(file).context("serialize the slash latch")?;
     #[cfg(windows)]
     let written = zkminer_prover::windows_sandbox::write_secret_file(&tmp, content.as_bytes());
+    // Flushed before the rename, and the rename after it: a power loss (a laptop's battery) leaves
+    // the old file or the new one, never an empty one. On macOS `sync_all` is `F_FULLFSYNC`.
     #[cfg(not(windows))]
-    let written = std::fs::write(&tmp, content);
+    let written = (|| {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()
+    })();
     written.with_context(|| format!("write {}", tmp.display()))?;
     std::fs::rename(&tmp, path)
         .with_context(|| format!("rename {} to {}", tmp.display(), path.display()))?;
+    // And the rename itself (best effort: the file is already complete either way).
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
     Ok(())
 }
 

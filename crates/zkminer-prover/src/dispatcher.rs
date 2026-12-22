@@ -17490,6 +17490,15 @@ impl WorkerPool {
                             .map(|b| format!("{:.1} GiB", b as f64 / 1024.0 / 1024.0 / 1024.0))
                             .unwrap_or_else(|| "unknown".to_string()),
                     );
+                } else if cfg!(target_os = "macos") {
+                    tracing::error!(
+                        "Worker {key} ran out of memory: its footprint passed the ceiling it was \
+                         given, or macOS ended it for memory (jetsam). This is an environmental \
+                         limit, not a prover fault, and it is not counted against this GPU: the \
+                         Mac does not have enough memory free for this proof now (other apps, or a \
+                         larger job than its tier). `log show --last 10m --predicate 'eventMessage \
+                         CONTAINS \"jetsam\"'` lists jetsam kills."
+                    );
                 } else {
                     tracing::error!(
                         "Worker {key} was killed because the HOST RAN OUT OF MEMORY. This is an \
@@ -18401,7 +18410,15 @@ impl WorkerPool {
                 .unwrap_or(false);
             #[cfg(not(unix))]
             let host_oom = false;
-            if host_oom {
+            if host_oom && cfg!(target_os = "macos") {
+                tracing::error!(
+                    "Worker {}:{} ran out of memory ({reason}): its footprint passed its ceiling, \
+                     or macOS ended it for memory (jetsam). This is an environmental limit, not a \
+                     prover fault: the Mac did not have enough memory free.",
+                    slot.backend,
+                    slot.gpu_tag
+                );
+            } else if host_oom {
                 tracing::error!(
                     "Worker {}:{} was killed because the HOST RAN OUT OF MEMORY ({reason}). \
                      This is an environmental limit, not a prover fault: the box does not have \
