@@ -269,7 +269,7 @@ bundle records each, so the proven run is the simulated one for the same reasons
   `sha256(prefix ‖ W)` (`InputMismatch`).
 - **No deferred proofs:** the stdin carries no proofs, so nothing a guest verifies with
   `verify_sp1_proof` can come from the prover. Such a guest commits a non-zero deferred-proofs digest
-  at halt (`COMMIT_DEFERRED_PROOFS`), which the pinned SP1 executor (hemilabs/sp1
+  at halt (`COMMIT_DEFERRED_PROOFS`), which the pinned SP1 executor (hemilabs/sp1 #32,
   `zkminer/executor-caps`) reports on its execution report; the sandboxed execute refuses it as
   `Unprovable` before any claim, and so do the measure and the re-execute before a proof (the
   executor treats the verification itself as a no-op, so the run looks clean otherwise). The native
