@@ -13796,6 +13796,14 @@ impl WorkerPool {
     /// cursor — so it reaches the warm slot within a pass or two, and the free waits are capped
     /// independently of the deadline. Latency, not an outage. `prove_min_vram` also now prefers a slot
     /// whose worker is already warm, which closes most of the gap directly.
+    /// What the warmest worker of `backend` holds in RAM now (on Windows its whole process tree, an
+    /// SP1 worker's `sp1-gpu-server` included), which free RAM is already net of: what a claim gate
+    /// credits when a proof of `backend` would land on that worker and nothing else of it is
+    /// outstanding (`memory::can_admit`'s `resident`).
+    pub fn warm_host_bytes_for_backend(&self, backend: &str) -> u64 {
+        self.resident_host_bytes_for_backend(backend)
+    }
+
     fn resident_host_bytes_for_backend(&self, backend: &str) -> u64 {
         self.workers
             .keys()

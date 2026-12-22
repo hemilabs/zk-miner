@@ -1705,6 +1705,29 @@ impl WitnessRuntime {
     /// the proofs the host's RAM can stage beside the warm server (`sp1_concurrent_capacity`): two
     /// claims that each fit the RAM alone, claimed together, would wait for the same memory, and the
     /// one that does not get it is released with a strike that is the miner's own doing.
+    /// Whether no job of `backend` but `jid` is outstanding here: no inline job unfinished on it (or
+    /// on a backend not known yet), and no other witness lock of it holding a card. Then a proof of
+    /// `jid` lands on a warm worker of `backend` that nothing else is using.
+    async fn backend_has_nothing_outstanding(&self, backend: &str, jid: B256) -> bool {
+        let unfinished: Vec<String> = {
+            let st = self.state.read().await;
+            st.active_jobs
+                .iter()
+                .filter(|j| j.info.job_id != jid && !proof_finished(&j.status))
+                .map(|j| j.prover_backend.clone())
+                .collect()
+        };
+        let witness = lock(&self.tasks)
+            .iter()
+            .filter(|(j, t)| **j != jid && t.phase.holds_card())
+            .map(|(j, _)| *j)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter(|j| self.job_backend(*j) == backend)
+            .count();
+        nothing_outstanding_on(backend, &unfinished, witness)
+    }
+
     async fn sp1_claim_held_back(&self, jid: B256) -> Option<String> {
         let room = zkminer_prover::engine::worker_pool()?
             .sp1_concurrent_capacity()
@@ -3892,9 +3915,24 @@ impl WitnessRuntime {
                     zkminer_prover::memory::unmeasured_peak_for(zkminer_prover_protocol::BACKEND_RISC0)
                 };
                 let peak = measured.max(floor).saturating_add(c.record.w_len);
+                // The warm worker the proof would land on holds memory free RAM is already net of
+                // (an idle SP1 server keeps tens of GB): credited, once, when nothing else of its
+                // backend is outstanding, as the inline gate credits it. Charging the whole peak on
+                // top of it refused every SP1 witness job beside an idle warm server until it was
+                // recycled.
+                let backend = if sp1 {
+                    zkminer_prover_protocol::BACKEND_SP1
+                } else {
+                    zkminer_prover_protocol::BACKEND_RISC0
+                };
+                let resident = if self.backend_has_nothing_outstanding(backend, jid).await {
+                    pool.warm_host_bytes_for_backend(backend)
+                } else {
+                    0
+                };
                 if !zkminer_prover::memory::can_admit(
                     peak,
-                    0,
+                    resident,
                     pool.reserved_host_memory(),
                     available,
                     total,
@@ -7425,6 +7463,16 @@ fn host_abort(r: GovAbort) -> AbortReason {
     }
 }
 
+/// [`WitnessRuntime::backend_has_nothing_outstanding`] on what it read: the prover backends of the
+/// unfinished inline jobs (a slot key such as `sp1:cuda:0`, empty before a proof starts: unknown,
+/// so counted) and how many other witness locks of `backend` hold a card.
+fn nothing_outstanding_on(backend: &str, unfinished: &[String], witness_holding: usize) -> bool {
+    witness_holding == 0
+        && unfinished
+            .iter()
+            .all(|b| !b.is_empty() && b.split(':').next() != Some(backend))
+}
+
 /// Clears a witness claim's note (`JobNoteKind::Claim`) when its claim attempt ends, whichever way.
 struct ClaimNote {
     state: SharedState,
@@ -8255,6 +8303,22 @@ mod tests {
         assert!(lock(&set).contains(&j));
         note_lasting(&set, j, false);
         assert!(!lock(&set).contains(&j));
+    }
+
+    /// The warm worker is credited at the claim gate only when nothing else of its backend is
+    /// outstanding: no other witness lock of it holding a card, and no unfinished inline job on it
+    /// or on a backend not known yet.
+    #[test]
+    fn a_warm_worker_is_credited_only_when_nothing_else_of_its_backend_is_outstanding() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(nothing_outstanding_on("sp1", &[], 0));
+        assert!(nothing_outstanding_on("sp1", &s(&["risc0:cuda:0"]), 0));
+        assert!(!nothing_outstanding_on("sp1", &s(&["sp1:intel:0"]), 0));
+        assert!(
+            !nothing_outstanding_on("sp1", &s(&[""]), 0),
+            "not known yet: counted"
+        );
+        assert!(!nothing_outstanding_on("sp1", &[], 1));
     }
 
     fn gpu_failure(slot: &str) -> LockFailure {
