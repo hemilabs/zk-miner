@@ -324,6 +324,12 @@ fn answering() -> std::sync::MutexGuard<'static, Option<String>> {
     ANSWERING.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Whether a request's stake is under way or done but not answered yet (its read-backs run after
+/// the stake ends): a stop waits a little for the answer before the miner exits.
+pub(crate) fn answer_pending() -> bool {
+    answering().is_some()
+}
+
 /// The miner exits with a stake under way (`action`, from `zkminer_tui::stake`): answer the
 /// request it was for, if any (`unknown:` once something was sent, `refused:` before), so
 /// `zkminer stake` says what to check instead of waiting for a miner that is gone.

@@ -433,61 +433,8 @@ fn clean_reason(text: &str) -> String {
     redact_urls(&sanitize_log(text))
 }
 
-/// `text` with every URL cut to its scheme and host. An RPC client's error embeds the request URL,
-/// and an operator's RPC URL carries its API key in the path, the query or the userinfo: a report is
-/// stored and served by its reader, so no reason may carry one.
-pub fn redact_urls(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(i) = rest.find("://") {
-        // The scheme: the ASCII letters (and + - .) just before "://".
-        let head = &rest[..i];
-        // On a char boundary: the char before the scheme may be multi-byte ("“https://…").
-        let scheme_start = head
-            .char_indices()
-            .rev()
-            .find(|&(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-            .map_or(0, |(p, c)| p + c.len_utf8());
-        let after = &rest[i + 3..];
-        // The URL ends at white space, a quote or backtick, or a closing bracket that is not an
-        // IPv6 host's (`[::1]`): the text's own `)`, `>` or `]` stays in the output.
-        let mut bracket = false;
-        let end = after
-            .char_indices()
-            .find(|&(_, c)| {
-                if c == '[' {
-                    bracket = true;
-                }
-                c.is_whitespace()
-                    || matches!(c, '"' | '\'' | '`' | ')' | '>' | '<')
-                    || (c == ']' && !std::mem::take(&mut bracket))
-            })
-            .map_or(after.len(), |(p, _)| p);
-        let span = &after[..end];
-        // Drop userinfo (`user:pass@host`) up to the LAST `@`: a password may hold an unencoded
-        // `/`, `?` or `#`, which would otherwise end the authority inside it and show the rest.
-        let host_start = span.rfind('@').map_or(0, |p| p + 1);
-        let tail = &span[host_start..];
-        let authority_end = host_start + tail.find(['/', '?', '#']).unwrap_or(tail.len());
-        let host = &span[host_start..authority_end];
-        out.push_str(&rest[..scheme_start]);
-        if scheme_start == i {
-            // No scheme letters: not a URL, keep the text as it is.
-            out.push_str("://");
-            rest = after;
-            continue;
-        }
-        out.push_str(&head[scheme_start..]);
-        out.push_str("://");
-        out.push_str(host);
-        if end > authority_end || host_start > 0 {
-            out.push_str("/…");
-        }
-        rest = &after[end..];
-    }
-    out.push_str(rest);
-    out
-}
+/// URLs cut to their host (see `zkminer_chain::programs::redact_urls`).
+pub use zkminer_chain::programs::redact_urls;
 
 /// Whether `derived` (as a worker reports it) is `program_id`: in the native order only, the one the
 /// chain verifies. risc0: the deployed adapter's (see the risc0 worker's `image_id_matches`). SP1: the

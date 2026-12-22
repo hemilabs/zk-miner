@@ -6951,6 +6951,12 @@ pub async fn run(
         }
         super::stake_request::answer_unfinished(&left);
     }
+    // A request whose stake ended during the stop is answered after its read-backs: give that a
+    // little time, or `zkminer stake` hears nothing and says the stake may yet happen.
+    let answer_by = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while super::stake_request::answer_pending() && std::time::Instant::now() < answer_by {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
 
     // An exit on purpose: the proofs still running did not end in a crash.
     end_counted_prove_starts();
@@ -17257,9 +17263,9 @@ pub(crate) fn resolve_backend(proof_system_id: alloy::primitives::B256) -> Optio
         // returns an error) yet reports SIMULATED throughput, so the evaluator would find its jobs
         // attractive and claim what it cannot fulfil. Opt in with ZKMINER_ENABLE_OPENVM=1 only once
         // real Halo2 proving lands.
-        ProofSystem::OpenVmHalo2 => (std::env::var("ZKMINER_ENABLE_OPENVM").ok().as_deref()
-            == Some("1"))
-        .then_some("openvm"),
+        ProofSystem::OpenVmHalo2 => {
+            crate::commands::capability::openvm_enabled().then_some("openvm")
+        }
         // The hash-based endings (plan risc0-full §6.1): proven by the risc0 workers to the
         // succinct receipt, re-proven on the CPU unit with the Keccak identity stage, uploaded to
         // the Facts registry before the fulfil. Claimed only while the id's adapter and the CPU
@@ -23244,7 +23250,7 @@ async fn release_and_clean_with_nonce(",
         assert_eq!(resolve_backend(sp1_groth16_v1_id()), Some("sp1"));
         assert_eq!(resolve_backend(sp1_plonk_v1_id()), None);
         // OpenVM is declined by default (its worker cannot prove).
-        if std::env::var("ZKMINER_ENABLE_OPENVM").ok().as_deref() != Some("1") {
+        if !crate::commands::capability::openvm_enabled() {
             assert_eq!(resolve_backend(openvm_halo2_v1_id()), None);
         }
         // The RETIRED ids (refused at submit on v2) never resolve.

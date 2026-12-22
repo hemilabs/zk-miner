@@ -98,9 +98,10 @@ fn free_vram_checked(gpu_tag: &str, vram_known: bool) -> bool {
             })
 }
 
-/// Whether the miner mines OpenVM jobs (`ZKMINER_ENABLE_OPENVM=1`; see `resolve_backend`).
+/// Whether the miner mines OpenVM jobs (`ZKMINER_ENABLE_OPENVM`, a yes/no flag read like the other
+/// `ZKMINER_*` flags; see `resolve_backend`).
 pub fn openvm_enabled() -> bool {
-    std::env::var("ZKMINER_ENABLE_OPENVM").ok().as_deref() == Some("1")
+    zkminer_config::env::flag("ZKMINER_ENABLE_OPENVM", false)
 }
 
 /// The verdict for a slot whose worker runs (or would): whether jobs will reach it.
