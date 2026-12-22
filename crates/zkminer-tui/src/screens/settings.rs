@@ -101,8 +101,10 @@ pub fn render(f: &mut Frame, area: Rect, state: &MinerState) {
         .constraints(constraints)
         .split(area);
 
-    // H30: nothing here is written to config.toml (rewriting it would drop its comments). The
-    // scroll marks first, where a narrow terminal does not cut them off.
+    // H30: nothing here is written to config.toml (rewriting it would drop its comments), but the
+    // device, backend and pair toggles are saved to devices.toml when the miner set it (applied at
+    // every start): say which is which. The scroll marks first, where a narrow terminal does not
+    // cut them off.
     let mut session = Vec::new();
     if first > 0 {
         session.push(Span::styled(format!("  ↑ {first} above"), theme::dim()));
@@ -114,7 +116,12 @@ pub fn render(f: &mut Frame, area: Rect, state: &MinerState) {
         ));
     }
     session.push(Span::styled(
-        "  Session only: edit config.toml to keep a change (GPU tuning is set on the card)",
+        if state.devices_file.is_some() {
+            "  Device/backend/pair toggles: kept in ~/.zkminer/devices.toml (delete to reset); \
+             rest: this session only"
+        } else {
+            "  Session only: edit config.toml to keep a change (GPU tuning is set on the card)"
+        },
         theme::warning(),
     ));
     f.render_widget(Paragraph::new(Line::from(session)), chunks[0]);
@@ -2209,27 +2216,41 @@ mod scroll_tests {
         assert_eq!(visible_sections(&h, 9, 60), (0, 5));
     }
 
-    /// H30: the screen says its changes last for the session only, and a short terminal still
-    /// shows the section the cursor is in.
+    /// H30: the screen says what lasts: the device, backend and pair toggles are kept in
+    /// devices.toml when the miner saves them there, the other rows are for the session only (all of
+    /// it when nothing is saved); and a short terminal still shows the section the cursor is in.
     #[test]
-    fn settings_say_they_are_session_only_and_follow_the_cursor() {
+    fn settings_say_what_lasts_and_follow_the_cursor() {
         use crate::state::{MinerState, SettingsSection};
         use ratatui::{backend::TestBackend, Terminal};
+        let render = |state: &MinerState| {
+            let mut t = Terminal::new(TestBackend::new(130, 20)).unwrap();
+            t.draw(|f| super::render(f, f.area(), state)).unwrap();
+            let buf = t.backend().buffer().clone();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                        + "\n"
+                })
+                .collect::<String>()
+        };
         let mut state = MinerState::default();
         state.settings_ui.active_section = SettingsSection::Parameters;
-        let mut t = Terminal::new(TestBackend::new(130, 20)).unwrap();
-        t.draw(|f| super::render(f, f.area(), &state)).unwrap();
-        let buf = t.backend().buffer().clone();
-        let out: String = (0..buf.area.height)
-            .map(|y| {
-                (0..buf.area.width)
-                    .map(|x| buf[(x, y)].symbol())
-                    .collect::<String>()
-                    + "\n"
-            })
-            .collect();
+        let out = render(&state);
         assert!(out.contains("Session only"), "{out}");
+        assert!(!out.contains("devices.toml"), "{out}");
         assert!(out.contains("Parameters"), "{out}");
+        assert!(out.contains("above"), "{out}");
+        state.devices_file = Some(std::path::PathBuf::from("devices.toml"));
+        let out = render(&state);
+        assert!(
+            out.contains("kept in ~/.zkminer/devices.toml")
+                && out.contains("rest: this session only")
+                && !out.contains("Session only:"),
+            "{out}"
+        );
         assert!(out.contains("above"), "{out}");
     }
 

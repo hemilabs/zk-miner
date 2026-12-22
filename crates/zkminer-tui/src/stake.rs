@@ -110,10 +110,18 @@ impl MinerState {
                 short(&j.info.job_id)
             ));
         }
+        // Only a job still listed (worked on, or a lock kept) can be sending a release: a note
+        // left behind on a job that has gone from the lists is stale and must not hold a stake.
+        let listed = |id: &B256| {
+            self.active_jobs
+                .iter()
+                .chain(self.kept_locks.iter())
+                .any(|j| j.info.job_id == *id)
+        };
         let mut releasing: Vec<&B256> = self
             .job_notes
             .iter()
-            .filter(|(_, n)| n.kind == JobNoteKind::Release)
+            .filter(|(id, n)| n.kind == JobNoteKind::Release && listed(id))
             .map(|(id, _)| id)
             .collect();
         releasing.sort();
@@ -380,6 +388,37 @@ where
     out
 }
 
+/// A two-press stake (the Wallet tab's `[s]`, the setup wizard's `s`): the second press counts only
+/// this long after the first at the earliest (a held key's auto-repeat comes faster, and must not
+/// send a stake)...
+pub const CONFIRM_MIN_GAP: Duration = Duration::from_millis(300);
+/// ...and this long at the latest: a later press asks again.
+pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// What a second press of a two-press stake armed at `armed_at` is, pressed at `now`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecondPress {
+    /// Within [`CONFIRM_MIN_GAP`]: an auto-repeat, or a bounce. It sends nothing; the arm's clock
+    /// starts again, so a held key never sends.
+    TooSoon,
+    /// The confirmation: send.
+    InTime,
+    /// After [`CONFIRM_TIMEOUT`]: the arm has lapsed, and the press is a first press again.
+    Expired,
+}
+
+/// [`SecondPress`] of a press at `now` on an arm made at `armed_at`.
+pub fn second_press(armed_at: Instant, now: Instant) -> SecondPress {
+    let gap = now.saturating_duration_since(armed_at);
+    if gap < CONFIRM_MIN_GAP {
+        SecondPress::TooSoon
+    } else if gap > CONFIRM_TIMEOUT {
+        SecondPress::Expired
+    } else {
+        SecondPress::InTime
+    }
+}
+
 /// How a stake whose receipt was not seen is looked at again. Staking stays shut until it is seen
 /// to land or fail (or the miner restarts): opening it on a timeout could stake the same HEMI twice.
 #[derive(Debug, Clone, Copy)]
@@ -477,14 +516,47 @@ where
     found
 }
 
+/// How many blocks past the first `Replaced` answer a later look must be, still `Replaced` and
+/// with no rise in the staked total at its own head, before the stake is said to have failed. One
+/// answer is not enough: a load-balanced RPC can serve the nonce count from a replica that has
+/// mined the stake and the receipt from one a block or two behind.
+pub const REPLACED_CONFIRM_BLOCKS: u64 = 4;
+
+/// What a `Replaced` answer at block `head` means, given the first block one was seen at
+/// (`first`, updated here) and whether the staked total read at `head` had risen by the stake
+/// (`None`: that read failed). `Failed` only once a `Replaced` answer has been seen at least
+/// [`REPLACED_CONFIRM_BLOCKS`] blocks after the first and the total still has not risen.
+fn replaced_verdict(first: &mut Option<u64>, head: u64, rose: Option<bool>) -> PendingCheck {
+    match rose {
+        Some(true) => return PendingCheck::Landed,
+        None => return PendingCheck::Unknown,
+        Some(false) => {}
+    }
+    match *first {
+        Some(f) if head >= f.saturating_add(REPLACED_CONFIRM_BLOCKS) => PendingCheck::Failed(
+            "another transaction of this account took its nonce, so it can no longer land (no \
+             HEMI moved; an allowance its approve gave is used by the next stake)"
+                .into(),
+        ),
+        Some(_) => PendingCheck::Unknown,
+        None => {
+            *first = Some(head);
+            PendingCheck::Unknown
+        }
+    }
+}
+
 /// Where the pending stake `tx` (sent at `nonce`, with `before` staked just before) stands: its
-/// receipt, the account's nonce, and the staked total.
+/// receipt, the account's nonce, and the staked total. `first_replaced` carries, from one look
+/// to the next, the head block of the first look that found its nonce taken
+/// ([`replaced_verdict`]).
 async fn probe_pending(
     client: &ChainClient,
     tx: B256,
     nonce: u64,
     before: Option<u128>,
     amount: u128,
+    first_replaced: &std::sync::Mutex<Option<u64>>,
 ) -> PendingCheck {
     use zkminer_chain::staking::StakeTxState;
     let total_rose = || async {
@@ -501,12 +573,20 @@ async fn probe_pending(
         Ok(StakeTxState::Mined { success: false }) => PendingCheck::Failed(
             "it was mined but reverted (its gas is spent, no HEMI moved)".into(),
         ),
-        Ok(StakeTxState::Replaced) if !total_rose().await => PendingCheck::Failed(
-            "another transaction of this account took its nonce, so it can no longer land (no \
-             HEMI moved; an allowance its approve gave is used by the next stake)"
-                .into(),
-        ),
-        Ok(StakeTxState::Replaced) => PendingCheck::Landed,
+        Ok(StakeTxState::Replaced { head }) => {
+            // The total as of the block the nonce count was read at: a replica behind it fails
+            // the read rather than answering from before the stake.
+            let rose = match before {
+                Some(b) => client
+                    .get_total_staked_at(client.address, head)
+                    .await
+                    .ok()
+                    .map(|t| t >= b.saturating_add(amount)),
+                None => Some(false),
+            };
+            let mut first = first_replaced.lock().unwrap_or_else(|e| e.into_inner());
+            replaced_verdict(&mut first, head, rose)
+        }
         Ok(StakeTxState::Pending) | Err(_) => {
             if total_rose().await {
                 PendingCheck::Landed
@@ -667,8 +747,9 @@ pub async fn stake_with_client(
                 .add_log(LogLevel::Warn, format!("Stake not confirmed: {why}."));
             let (state, client) = (state.clone(), client.clone());
             tokio::spawn(async move {
+                let first_replaced = std::sync::Mutex::new(None);
                 let found = resolve_pending(&state, amount, tx, PENDING, || {
-                    probe_pending(&client, tx, nonce, staked_before, amount)
+                    probe_pending(&client, tx, nonce, staked_before, amount, &first_replaced)
                 })
                 .await;
                 if found == PendingCheck::Landed {
@@ -853,14 +934,78 @@ mod tests {
             .unwrap()
             .contains("is sending its fulfil"));
         s.active_jobs.clear();
+        // A release note on a job no longer listed is stale: it holds nothing.
         s.set_job_note(B256::repeat_byte(3), JobNoteKind::Release, "releasing");
+        assert_eq!(s.stake_hold_reason(), None);
+        s.active_jobs.push(job(3, MinerJobStatus::Queued));
         assert!(s
             .stake_hold_reason()
             .unwrap()
             .contains("is sending its release"));
+        s.active_jobs.clear();
+        s.kept_locks.push(job(3, MinerJobStatus::Queued));
+        assert!(s
+            .stake_hold_reason()
+            .unwrap()
+            .contains("is sending its release"));
+        s.kept_locks.clear();
         s.clear_job_notes(B256::repeat_byte(3));
         s.set_job_note(B256::repeat_byte(4), JobNoteKind::Claim, "claiming");
         assert_eq!(s.stake_hold_reason(), None);
+    }
+
+    /// A second press counts only between the minimum gap and the timeout.
+    #[test]
+    fn a_second_press_counts_only_in_its_window() {
+        let t0 = Instant::now();
+        assert_eq!(second_press(t0, t0), SecondPress::TooSoon);
+        assert_eq!(
+            second_press(t0, t0 + Duration::from_millis(299)),
+            SecondPress::TooSoon
+        );
+        assert_eq!(second_press(t0, t0 + CONFIRM_MIN_GAP), SecondPress::InTime);
+        assert_eq!(second_press(t0, t0 + CONFIRM_TIMEOUT), SecondPress::InTime);
+        assert_eq!(
+            second_press(t0, t0 + CONFIRM_TIMEOUT + Duration::from_millis(1)),
+            SecondPress::Expired
+        );
+    }
+
+    /// A nonce found taken fails the pending stake only when a later look, some blocks on, still
+    /// finds it taken and the staked total at that block has not risen: one answer (which a lagging
+    /// replica can give for a stake that landed) is not enough.
+    #[test]
+    fn a_replaced_stake_fails_only_when_confirmed_blocks_later() {
+        let mut first = None;
+        assert_eq!(
+            replaced_verdict(&mut first, 100, Some(false)),
+            PendingCheck::Unknown
+        );
+        assert_eq!(first, Some(100));
+        // Too soon after the first: still unknown, and the first block is kept.
+        let soon = 100 + REPLACED_CONFIRM_BLOCKS - 1;
+        assert_eq!(
+            replaced_verdict(&mut first, soon, Some(false)),
+            PendingCheck::Unknown
+        );
+        assert_eq!(first, Some(100));
+        // The total could not be read at the head: unknown.
+        let later = 100 + REPLACED_CONFIRM_BLOCKS;
+        assert_eq!(
+            replaced_verdict(&mut first, later, None),
+            PendingCheck::Unknown
+        );
+        assert!(matches!(
+            replaced_verdict(&mut first, later, Some(false)),
+            PendingCheck::Failed(_)
+        ));
+        // A total that rose means it landed, at any look.
+        let mut first = None;
+        assert_eq!(
+            replaced_verdict(&mut first, 7, Some(true)),
+            PendingCheck::Landed
+        );
+        assert_eq!(first, None);
     }
 
     /// A deployment check that passes at once.

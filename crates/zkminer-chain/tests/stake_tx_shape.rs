@@ -546,7 +546,7 @@ async fn an_unobserved_stake_is_resolved_by_receipt_or_nonce() {
     );
     assert_eq!(
         client.stake_tx_state(tx, PENDING_NONCE - 1).await.unwrap(),
-        StakeTxState::Replaced
+        StakeTxState::Replaced { head: 0x100 }
     );
     cap.lock().unwrap().no_receipt = false;
     assert_eq!(

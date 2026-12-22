@@ -550,16 +550,20 @@ pub fn stake_gas_check(
 pub enum StakeTxState {
     /// Mined: `success` false is a revert (no HEMI moved).
     Mined { success: bool },
-    /// A later nonce of this account has mined and this transaction has no receipt: another
-    /// transaction took its nonce, and it can no longer land.
-    Replaced,
+    /// At block `head`, a later nonce of this account had mined and this transaction had no
+    /// receipt: another transaction took its nonce, so it can no longer land. One such answer is
+    /// not proof: behind a load-balanced RPC the count and the receipt can come from replicas a
+    /// block or two apart, so callers confirm it on a later look some blocks past `head` (and
+    /// check the staked total at that block) before treating it as failed.
+    Replaced { head: u64 },
     /// Neither yet: it may still land.
     Pending,
 }
 
 impl ChainClient {
     /// Look up the stake transaction `tx_hash` sent at `nonce` (a [`StakeUnobserved`]): its
-    /// receipt, else whether this account's mined nonce has passed it.
+    /// receipt, else whether this account's mined nonce (read at the head block, which a
+    /// `Replaced` answer carries) has passed it.
     pub async fn stake_tx_state(
         &self,
         tx_hash: alloy::primitives::TxHash,
@@ -579,9 +583,15 @@ impl ChainClient {
         if let Some(state) = mined_state(receipt) {
             return Ok(state);
         }
+        let head = self
+            .provider
+            .get_block_number()
+            .await
+            .context("Failed to read the head block")?;
         let mined = self
             .provider
             .get_transaction_count(self.address)
+            .block_id(alloy::eips::BlockId::number(head))
             .await
             .context("Failed to read the account's mined nonce")?;
         if mined <= nonce {
@@ -595,8 +605,21 @@ impl ChainClient {
             .context("Failed to read the stake transaction's receipt")?;
         Ok(match mined_state(receipt) {
             Some(state) => state,
-            None => StakeTxState::Replaced,
+            None => StakeTxState::Replaced { head },
         })
+    }
+
+    /// `prover`'s staked total as of block `block` (a read pinned to that block: a replica that
+    /// has not reached it fails the read rather than answering from an older state).
+    pub async fn get_total_staked_at(&self, prover: Address, block: u64) -> Result<u128> {
+        let staking = IHemiProveStaking::new(self.hemi_prove_staking, &*self.provider);
+        let stake = staking
+            .getProverStake(prover)
+            .call()
+            .block(alloy::eips::BlockId::number(block))
+            .await
+            .context("Failed to get prover stake")?;
+        Ok(stake.totalStaked)
     }
 }
 

@@ -278,12 +278,11 @@ fn stake_description(state: &MinerState) -> Vec<Line<'static>> {
         ))];
     }
 
-    let staked = state
-        .stake_info
-        .as_ref()
-        .map(|s| s.total_staked)
-        .unwrap_or(0);
-    let staked_str = format_token_amount(staked);
+    // Not read yet is not zero: offering a stake on it could stake twice what the rig needs.
+    let staked_str = match state.stake_info.as_ref() {
+        Some(s) => format!("{} $HEMI", format_token_amount(s.total_staked)),
+        None => "not read yet".to_string(),
+    };
     let staked_style = if setup.has_stake {
         theme::positive()
     } else {
@@ -304,35 +303,39 @@ fn stake_description(state: &MinerState) -> Vec<Line<'static>> {
 
     let mut lines = vec![Line::from(vec![
         Span::styled("      Staked: ", theme::dim()),
-        Span::styled(format!("{staked_str} $HEMI"), staked_style),
+        Span::styled(staked_str, staked_style),
         Span::styled(need, theme::dim()),
     ])];
 
     if !setup.has_stake && setup.has_hemi {
-        lines.push(Line::from(vec![
-            Span::styled("      Press ", theme::dim()),
-            Span::styled("[s]", theme::accent()),
-            Span::styled(
-                format!(
-                    " to approve + stake {} HEMI",
-                    fmt_hemi_ceil(offered_stake(state))
+        lines.push(match offered_stake(state) {
+            Some(amount) => Line::from(vec![
+                Span::styled("      Press ", theme::dim()),
+                Span::styled("[s]", theme::accent()),
+                Span::styled(
+                    format!(" to approve + stake {} HEMI", fmt_hemi_ceil(amount)),
+                    theme::dim(),
                 ),
-                theme::dim(),
-            ),
-        ]));
+            ]),
+            None => Line::from(Span::styled(
+                "      The stake has not been read yet: nothing to offer until it is",
+                theme::placeholder(),
+            )),
+        });
     }
 
     lines
 }
 
 /// What the wizard's `s` stakes (wei): what takes the stake up to this rig's figure
-/// ([`MinerState::stake_target`]), or the minimum before the miner has worked that out.
-pub fn offered_stake(state: &MinerState) -> u128 {
-    let staked = state.stake_info.as_ref().map_or(0, |s| s.total_staked);
-    match state.stake_target.map(|t| t.to_add(staked)) {
+/// ([`MinerState::stake_target`]), or the minimum before the miner has worked that out. `None`
+/// while the stake has not been read: an unknown stake is not zero, and nothing is offered on it.
+pub fn offered_stake(state: &MinerState) -> Option<u128> {
+    let staked = state.stake_info.as_ref()?.total_staked;
+    Some(match state.stake_target.map(|t| t.to_add(staked)) {
         Some(more) if more > 0 => more,
         _ => MIN_STAKE_WEI,
-    }
+    })
 }
 
 fn ready_description(state: &MinerState) -> Vec<Line<'static>> {
@@ -364,7 +367,7 @@ fn render_action_bar(f: &mut Frame, area: Rect, state: &MinerState) {
         spans.push(Span::styled(format!(" Error: {err} "), theme::error()));
     } else {
         // Keybind hints
-        if setup.has_hemi && !setup.has_stake {
+        if setup.has_hemi && !setup.has_stake && offered_stake(state).is_some() {
             spans.extend(theme::status_keybind("s", ":stake  "));
         }
         if setup.is_ready() {
@@ -394,8 +397,9 @@ pub enum SetupAction {
 
 /// Handle a key press on the setup screen.
 pub fn handle_setup_key(state: &mut MinerState, key: crossterm::event::KeyCode) -> SetupAction {
-    // Staking takes two presses of `s`: any other key in between disarms it.
-    let armed = std::mem::take(&mut state.setup_status.stake_armed);
+    // Staking takes two presses of `s`, the second within the confirmation window
+    // (`crate::stake::second_press`): any other key in between disarms it.
+    let armed = state.setup_status.stake_armed.take();
     match key {
         crossterm::event::KeyCode::Esc => {
             state.setup_status.dismissed = true;
@@ -410,30 +414,45 @@ pub fn handle_setup_key(state: &mut MinerState, key: crossterm::event::KeyCode) 
             }
         }
         crossterm::event::KeyCode::Char('s') | crossterm::event::KeyCode::Char('S') => {
-            if state.setup_status.has_hemi
-                && !state.setup_status.has_stake
-                && state.setup_status.pending_action.is_none()
-                && !armed
+            use crate::stake::{second_press, SecondPress};
+            if !state.setup_status.has_hemi
+                || state.setup_status.has_stake
+                || state.setup_status.pending_action.is_some()
             {
-                let amount = offered_stake(state);
-                state.setup_status.stake_armed = true;
-                state.setup_status.stake_offered = Some(amount);
-                state.setup_status.last_error = Some(format!(
-                    "Press s again to approve and stake {} HEMI. Staked HEMI comes back only 7 \
-                     days after an unstake (`zkminer unstake`).",
-                    fmt_hemi_ceil(amount)
-                ));
-                SetupAction::None
-            } else if state.setup_status.has_hemi
-                && !state.setup_status.has_stake
-                && state.setup_status.pending_action.is_none()
-            {
-                state.setup_status.pending_action = Some("Approving + staking HEMI...".to_string());
-                state.setup_status.last_error = None;
-                SetupAction::ApproveAndStake
-            } else {
-                SetupAction::None
+                return SetupAction::None;
             }
+            let now = std::time::Instant::now();
+            match armed.map(|at| second_press(at, now)) {
+                Some(SecondPress::InTime) => {
+                    state.setup_status.pending_action =
+                        Some("Approving + staking HEMI...".to_string());
+                    state.setup_status.last_error = None;
+                    return SetupAction::ApproveAndStake;
+                }
+                // A held key's auto-repeat: still armed, its clock started again; nothing sent.
+                Some(SecondPress::TooSoon) => {
+                    state.setup_status.stake_armed = Some(now);
+                    return SetupAction::None;
+                }
+                Some(SecondPress::Expired) | None => {}
+            }
+            let Some(amount) = offered_stake(state) else {
+                state.setup_status.stake_offered = None;
+                state.setup_status.last_error = Some(
+                    "The stake has not been read yet, so there is nothing to offer; nothing was \
+                     sent."
+                        .into(),
+                );
+                return SetupAction::None;
+            };
+            state.setup_status.stake_armed = Some(now);
+            state.setup_status.stake_offered = Some(amount);
+            state.setup_status.last_error = Some(format!(
+                "Press s again to approve and stake {} HEMI. Staked HEMI comes back only 7 days \
+                 after an unstake (`zkminer unstake`).",
+                fmt_hemi_ceil(amount)
+            ));
+            SetupAction::None
         }
         crossterm::event::KeyCode::Up | crossterm::event::KeyCode::Char('k') => {
             state.setup_status.selected_step = state.setup_status.selected_step.saturating_sub(1);
@@ -490,16 +509,26 @@ mod tests {
     #[test]
     fn the_wizard_offers_the_stake_for_the_detected_gpus() {
         const H: u128 = 1_000_000_000_000_000_000;
+        let staked = |total: u128| zkminer_chain::staking::StakeInfo {
+            total_staked: total,
+            locked_collateral: 0,
+            available_collateral: total,
+            unstake_amount: 0,
+            unstake_request_time: 0,
+            deposit_block: 1,
+            read_block: None,
+        };
         let mut state = MinerState::default();
         state.setup_status.checked = true;
         state.setup_status.has_hemi = true;
-        assert_eq!(offered_stake(&state), MIN_STAKE_WEI);
+        state.stake_info = Some(staked(0));
+        assert_eq!(offered_stake(&state), Some(MIN_STAKE_WEI));
         state.stake_target = Some(crate::state::StakeTarget {
             slots: 2,
             total: 400 * H,
             one: 100 * H,
         });
-        assert_eq!(offered_stake(&state), 400 * H);
+        assert_eq!(offered_stake(&state), Some(400 * H));
         let shown = text(&stake_description(&state));
         assert!(
             shown.contains("2 GPUs: 400.00") && shown.contains("stake 400.00 HEMI"),
@@ -516,22 +545,73 @@ mod tests {
             .as_deref()
             .is_some_and(|m| m.contains("stake 400.00 HEMI")));
         assert_eq!(state.setup_status.stake_offered, Some(400 * H));
+        // At once (a held key's auto-repeat): nothing sent, still armed.
+        assert!(matches!(
+            handle_setup_key(&mut state, KeyCode::Char('s')),
+            SetupAction::None
+        ));
+        assert!(state.setup_status.stake_armed.is_some());
+        backdate(&mut state, crate::stake::CONFIRM_MIN_GAP);
         assert!(matches!(
             handle_setup_key(&mut state, KeyCode::Char('s')),
             SetupAction::ApproveAndStake
         ));
         assert_eq!(state.setup_status.stake_offered, Some(400 * H));
         // Part of it staked already: only the rest.
-        state.stake_info = Some(zkminer_chain::staking::StakeInfo {
-            total_staked: 50 * H,
-            locked_collateral: 0,
-            available_collateral: 50 * H,
-            unstake_amount: 0,
-            unstake_request_time: 0,
-            deposit_block: 1,
-            read_block: None,
+        state.stake_info = Some(staked(50 * H));
+        assert_eq!(offered_stake(&state), Some(350 * H));
+        // An arm that lapsed asks again instead of sending.
+        state.setup_status.pending_action = None;
+        handle_setup_key(&mut state, KeyCode::Char('s'));
+        backdate(
+            &mut state,
+            crate::stake::CONFIRM_TIMEOUT + std::time::Duration::from_secs(1),
+        );
+        assert!(matches!(
+            handle_setup_key(&mut state, KeyCode::Char('s')),
+            SetupAction::None
+        ));
+        assert!(state.setup_status.stake_armed.is_some());
+        assert_eq!(state.setup_status.stake_offered, Some(350 * H));
+    }
+
+    /// Move the wizard's stake arm `by` into the past, as if its first press came that long ago.
+    fn backdate(state: &mut MinerState, by: std::time::Duration) {
+        let at = state.setup_status.stake_armed.as_mut().unwrap();
+        *at = at.checked_sub(by).unwrap();
+    }
+
+    /// A stake that could not be read is not zero: the wizard offers nothing, shows no `s`, and
+    /// `s` arms nothing.
+    #[test]
+    fn the_wizard_offers_nothing_while_the_stake_is_unknown() {
+        let mut state = MinerState::default();
+        state.setup_status.checked = true;
+        state.setup_status.has_hemi = true;
+        state.stake_target = Some(crate::state::StakeTarget {
+            slots: 2,
+            total: 400 * 1_000_000_000_000_000_000,
+            one: 100 * 1_000_000_000_000_000_000,
         });
-        assert_eq!(offered_stake(&state), 350 * H);
+        assert_eq!(offered_stake(&state), None);
+        let shown = text(&stake_description(&state));
+        assert!(
+            shown.contains("not read yet") && !shown.contains("[s]"),
+            "{shown}"
+        );
+        for _ in 0..2 {
+            assert!(matches!(
+                handle_setup_key(&mut state, KeyCode::Char('s')),
+                SetupAction::None
+            ));
+            assert!(state.setup_status.stake_armed.is_none());
+            assert_eq!(state.setup_status.stake_offered, None);
+        }
+        assert!(state
+            .setup_status
+            .last_error
+            .as_deref()
+            .is_some_and(|m| m.contains("nothing was sent")));
     }
 
     /// There is no staking-age step: gas, HEMI and a stake of the minimum make the miner ready.
