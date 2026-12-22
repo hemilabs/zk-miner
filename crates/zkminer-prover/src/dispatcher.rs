@@ -6666,10 +6666,9 @@ impl WorkerPool {
         }
     }
 
-    /// Whether SP1 jobs should not be claimed for `key`'s card for now: an SP1 proof there (or a
-    /// check before a claim, [`Self::card_short_now`]) found too little VRAM free because another
-    /// program holds it, and no check since has found the room. As [`Self::risc0_card_short`].
-    /// Only reads: a risc0 slot's mark (kept under its segment size) is not this, and stays.
+    /// Whether an SP1 proof on `key`'s card was refused for VRAM another program alone holds, and
+    /// no check since has found the room (as [`Self::risc0_card_short`] for risc0). Only reads: a
+    /// risc0 slot's mark (kept under its segment size) is not this, and stays.
     pub fn sp1_card_short(&self, key: &str) -> bool {
         self.risc0_short
             .lock()
@@ -6682,8 +6681,8 @@ impl WorkerPool {
     /// risc0 one whose smallest size for the card is `risc0_po2`, the floor admission checks) would
     /// be refused for VRAM another program holds. Short only when that memory alone rules the proof
     /// out ([`foreign_alone_defeats`]) and it does not fit with every sibling of ours that
-    /// room-making recycles gone; then the card is marked as a refused proof marks it (claims skip
-    /// it until a check finds the room). Room enough clears a mark. `false` when the card cannot be
+    /// room-making recycles gone; nothing is marked (a refused proof marks the card). Room enough
+    /// clears a mark. `false` when the card cannot be
     /// read or its applications were not, when admission sets no floor (a Windows Intel card, free-
     /// VRAM checks off), or when only our own memory stands in the way. One reading, shared for
     /// [`CARD_CHECK_TTL`]; it runs `nvidia-smi` (up to seconds): call off the async threads.
@@ -6721,28 +6720,22 @@ impl WorkerPool {
         if card.apps_unread {
             return false;
         }
-        let (need, mark) = match (backend, risc0_po2) {
-            // Marked at the card's own size when the floor is at or below it, as a refused proof
-            // marks it: the claim side asks at the card's size.
-            (zkminer_prover_protocol::BACKEND_RISC0, Some(po2)) => (
+        let need = match (backend, risc0_po2) {
+            (zkminer_prover_protocol::BACKEND_RISC0, Some(po2)) => {
                 crate::discovery::risc0_proof_vram_bytes(
                     po2,
                     key.split(':').nth(1).unwrap_or(""),
                     Some(card.total),
-                ),
-                self.card_po2(key)
-                    .filter(|&card| po2 <= card)
-                    .unwrap_or(po2),
-            ),
-            (zkminer_prover_protocol::BACKEND_SP1, _) => (
+                )
+            }
+            (zkminer_prover_protocol::BACKEND_SP1, _) => {
                 crate::discovery::min_available_vram_bytes_for_backend(
                     backend,
                     slot_gpu_tag(key),
                     Some(card.total),
-                ),
-                SP1_SHORT_PO2,
-            ),
-            _ => (None, 0),
+                )
+            }
+            _ => None,
         };
         let Some(need) = need else {
             return false;
@@ -6754,11 +6747,10 @@ impl WorkerPool {
                 .remove(key);
             return false;
         }
-        if card.foreign() < NOTABLE_FOREIGN_VRAM || !foreign_alone_defeats(&card, need) {
-            return false;
-        }
-        self.note_risc0_card_short(key, need, mark);
-        true
+        // Short for this claim only: no mark, which would hold claims back for minutes on one
+        // reading (memory of a worker of ours just exited can read as another program's for a
+        // moment). A proof refused at admission marks the card.
+        card.foreign() >= NOTABLE_FOREIGN_VRAM && foreign_alone_defeats(&card, need)
     }
 
     /// The short risc0 slots whose [`RISC0_SHORT_FOR`] has run out and that no check is reading
@@ -26129,9 +26121,9 @@ mod spill_and_cap_tests {
         assert_eq!(pool.test_admitted_foreign(key), None);
     }
 
-    /// A check before a claim (`card_short_now`) marks a card short only when another program's
-    /// memory alone leaves too little for the proof: room clears the mark, our own memory that
-    /// cannot move marks nothing, nor does a reading whose applications were not read.
+    /// A check before a claim (`card_short_now`) finds a card short only when another program's
+    /// memory alone leaves too little for the proof, and marks nothing; room clears a mark; our own
+    /// memory that cannot move, or a reading whose applications were not read, is not short.
     #[test]
     fn a_check_before_a_claim_marks_a_card_only_for_another_programs_memory() {
         let _env = Hermetic::new(&[]);
@@ -26149,8 +26141,9 @@ mod spill_and_cap_tests {
         assert!(!pool.sp1_card_short(key));
         pool.test_set_cards(key, vec![Some(card(fits + 1, 0))]);
         assert!(pool.card_short_now(key, None));
-        assert!(pool.sp1_card_short(key));
-        // Room again: the mark goes.
+        assert!(!pool.sp1_card_short(key), "the check alone marks nothing");
+        // A mark a refused proof made goes when a check finds room.
+        pool.note_risc0_card_short(key, floor, SP1_SHORT_PO2);
         pool.test_set_cards(key, vec![Some(card(0, 0))]);
         assert!(!pool.card_short_now(key, None));
         assert!(!pool.sp1_card_short(key));
@@ -26177,8 +26170,7 @@ mod spill_and_cap_tests {
         assert!(!pool.sp1_card_short(key));
     }
 
-    /// A risc0 card is checked at the floor the caller names (the job's smallest size there) and
-    /// marked at it when the card's own size is not known.
+    /// A risc0 card is checked at the floor the caller names (the job's smallest size there).
     #[test]
     fn a_check_before_a_claim_reads_a_risc0_card_at_the_floor_it_is_given() {
         let _env = Hermetic::new(&[]);
@@ -26194,7 +26186,42 @@ mod spill_and_cap_tests {
         assert!(!pool.card_short_now(key, Some(19)));
         pool.test_set_cards(key, vec![Some(card(fits + 1, 0))]);
         assert!(pool.card_short_now(key, Some(19)));
-        assert!(pool.risc0_card_short(key, 19));
+        assert!(
+            !pool.risc0_card_short(key, 19),
+            "the check alone marks nothing"
+        );
+    }
+
+    /// A refusal that only our own memory that cannot move makes (a worker pinned to another card
+    /// holding a context here) is made after room-making, as before, and marks no SP1 card: the
+    /// early refusal before room-making is only for another program's memory alone.
+    #[test]
+    fn an_sp1_refusal_our_own_memory_makes_comes_after_room_making_and_marks_nothing() {
+        let _env = Hermetic::new(&[]);
+        let key = "sp1:cuda:1";
+        let pool = pool(&[key]);
+        let floor = crate::discovery::min_available_vram_bytes_for_backend(
+            "sp1",
+            "cuda",
+            Some(TOTAL_MIB * MIB),
+        )
+        .expect("SP1 needs free VRAM");
+        let fits = TOTAL_MIB - RESERVED_MIB - floor.div_ceil(MIB);
+        pool.test_set_cards(
+            key,
+            vec![Some(TestCard {
+                held_mib: vec![("risc0:cuda:9".to_string(), 200)],
+                ..card(fits - 100, 0)
+            })],
+        );
+        let e = pool.check_vram_budget(key, None, None).unwrap_err();
+        assert_eq!(shortage(&e).needed_bytes, Some(floor));
+        assert!(!pool.sp1_card_short(key));
+        // Another program's memory alone over the floor: refused, and marked.
+        pool.test_set_cards(key, vec![Some(card(fits + 1, 0))]);
+        let e = pool.check_vram_budget(key, None, None).unwrap_err();
+        assert_eq!(shortage(&e).needed_bytes, Some(floor));
+        assert!(pool.sp1_card_short(key));
     }
 
     /// The readings given for a card are used in order, and the last one stands.

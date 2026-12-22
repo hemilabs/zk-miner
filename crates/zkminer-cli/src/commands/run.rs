@@ -8490,16 +8490,17 @@ fn risc0_job_cards(
 /// device memory, and a card may only prove a job at a size the job measured at. Without it, the only
 /// answer to an outside program's memory was another card, which a single-card rig does not have.
 /// Apple GPUs keep their own sizing (the owner-active tier) and measure as before.
-/// The smallest size a risc0 job runs at on `card`: its fallback a size below (see
-/// [`risc0_job_sizes`]), else its own. The floor its admission checks free VRAM against, and so
-/// the one a check before a claim must ask about.
-fn risc0_card_floor_po2(card: &Risc0Card) -> u8 {
-    let floor = zkminer_prover_protocol::RISC0_JOB_PO2_MIN;
-    if !zkminer_prover::benchmark::is_metal_device_id(&card.device) && card.po2 > floor {
-        card.po2 - 1
-    } else {
-        card.po2
-    }
+/// The smallest size a risc0 job runs at on `card`, of `sizes` (the sizes every job is measured at
+/// before its claim, [`risc0_job_sizes`] over every card): the smallest at or below the card's own
+/// size, which on a rig of several sizes can be another card's. The floor its admission checks free
+/// VRAM against, and so the one a check before a claim must ask about.
+fn risc0_card_floor_po2(card: &Risc0Card, sizes: &[u8]) -> u8 {
+    sizes
+        .iter()
+        .copied()
+        .filter(|&p| p <= card.po2)
+        .min()
+        .unwrap_or(card.po2)
 }
 
 fn risc0_job_sizes(cards: &[Risc0Card]) -> Vec<u8> {
@@ -8546,53 +8547,51 @@ async fn current_risc0_cards(
     risc0_job_cards(&sizes, &disabled, off)
 }
 
-/// Whether every card enabled for `backend`'s claims is short of the VRAM its proof needs because
-/// another program holds it: marked so by a refused proof or an earlier check, or found so on a
-/// reading now (`WorkerPool::card_short_now`; a risc0 card at its own size). `false` with no such
-/// card (the other gates speak for that) or no pool.
+/// Whether every card enabled for `backend`'s claims that the job was admitted on (`eligible`,
+/// benchmark device ids; empty: any) is short of the VRAM its proof needs because another program
+/// holds it, on a reading now (`WorkerPool::card_short_now`, shared for a few seconds; a risc0 card
+/// at the job's smallest size there). Read fresh rather than from a mark, which outlives the other
+/// program by minutes. `false` with no such card (the other gates speak for that) or no pool.
 async fn vram_held_elsewhere_on_every_card(
     state: &zkminer_tui::state::SharedState,
     backend: &str,
+    eligible: &[String],
 ) -> bool {
     let Some(pool) = zkminer_prover::engine::worker_pool() else {
         return false;
     };
-    // Each slot with, for risc0, the card's own size (its mark's) and the job's smallest size there
-    // (what admission checks).
-    let slots: Vec<(String, Option<(u8, u8)>)> =
-        if backend == zkminer_prover_protocol::BACKEND_RISC0 {
-            current_risc0_cards(state, true)
-                .await
-                .into_iter()
-                .map(|c| {
-                    let floor = risc0_card_floor_po2(&c);
-                    (c.slot, Some((c.po2, floor)))
-                })
-                .collect()
-        } else if backend == zkminer_prover_protocol::BACKEND_SP1 {
-            let disabled = {
-                let st = state.read().await;
-                let rs = &st.runtime_settings;
-                pool.slots_disabled_by(&rs.disabled_devices, &rs.disabled_device_backends)
-            };
-            pool.slot_keys_for(backend)
-                .into_iter()
-                .filter(|s| !disabled.contains(s))
-                .map(|s| (s, None))
-                .collect()
-        } else {
-            return false;
+    let admitted = |device: &str| eligible.is_empty() || eligible.iter().any(|d| d == device);
+    // Each slot with, for risc0, the job's smallest size there (what admission checks).
+    let slots: Vec<(String, Option<u8>)> = if backend == zkminer_prover_protocol::BACKEND_RISC0 {
+        let cards = current_risc0_cards(state, true).await;
+        let sizes = risc0_job_sizes(&cards);
+        cards
+            .iter()
+            .filter(|c| admitted(&c.device))
+            .map(|c| (c.slot.clone(), Some(risc0_card_floor_po2(c, &sizes))))
+            .collect()
+    } else if backend == zkminer_prover_protocol::BACKEND_SP1 {
+        let disabled = {
+            let st = state.read().await;
+            let rs = &st.runtime_settings;
+            pool.slots_disabled_by(&rs.disabled_devices, &rs.disabled_device_backends)
         };
+        pool.slot_keys_for(backend)
+            .into_iter()
+            .filter(|s| !disabled.contains(s))
+            .filter(|s| admitted(&zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(s)))
+            .map(|s| (s, None))
+            .collect()
+    } else {
+        return false;
+    };
     if slots.is_empty() {
         return false;
     }
     tokio::task::spawn_blocking(move || {
-        slots.iter().all(|(slot, sizes)| match sizes {
-            Some((card_po2, floor)) => {
-                pool.risc0_card_short(slot, *card_po2) || pool.card_short_now(slot, Some(*floor))
-            }
-            None => pool.sp1_card_short(slot) || pool.card_short_now(slot, None),
-        })
+        slots
+            .iter()
+            .all(|(slot, floor)| pool.card_short_now(slot, *floor))
     })
     .await
     .unwrap_or(false)
@@ -14607,6 +14606,29 @@ async fn process_job_lifecycle(
         }
     }
 
+    // Not while another program holds the VRAM its proof needs on every card it was admitted on:
+    // the lock would wait for that memory and, on a single card, be released. Read now (one reading
+    // per card shared for a few seconds). Before the last shutdown and gate re-checks below, so no
+    // await comes between them and the claim.
+    if !is_recovery {
+        if let Some(backend) = resolve_backend(snapshot.proof_system_id) {
+            if vram_held_elsewhere_on_every_card(state, backend, &snapshot.eligible_devices).await {
+                tracing::info!(
+                    "Not claiming {} now: another program holds the VRAM its {backend} proof needs \
+                     on every card that proves it — nothing locked",
+                    short_id(job_id)
+                );
+                note_job_retry_after(
+                    job_id,
+                    Duration::from_secs(60),
+                    "held: another program holds the VRAM its proof needs",
+                );
+                requeue_open_job(state, requeue_job.clone()).await;
+                return Ok(());
+            }
+        }
+    }
+
     // Re-check shutdown AFTER the ELF-obtainability fetch above. That fetch is an await of up to
     // MEASURE_FETCH_BUDGET (a submitter can stall the ELF host), and the earlier
     // `!is_recovery && SHUTTING_DOWN` gate ran BEFORE it — so without this a signal landing during the
@@ -14637,28 +14659,6 @@ async fn process_job_lifecycle(
         );
         requeue_open_job(state, requeue_job.clone()).await;
         return Ok(());
-    }
-
-    // Not while another program holds the VRAM its proof needs on every card that could prove it:
-    // the lock would wait for that memory and, on a single card, be released. Read now; each card
-    // found short is marked, so claims skip it until a check finds the room.
-    if !is_recovery {
-        if let Some(backend) = resolve_backend(snapshot.proof_system_id) {
-            if vram_held_elsewhere_on_every_card(state, backend).await {
-                tracing::info!(
-                    "Not claiming {} now: another program holds the VRAM its {backend} proof needs \
-                     on every card that proves it — nothing locked",
-                    short_id(job_id)
-                );
-                note_job_retry_after(
-                    job_id,
-                    Duration::from_secs(60),
-                    "held: another program holds the VRAM its proof needs",
-                );
-                requeue_open_job(state, requeue_job.clone()).await;
-                return Ok(());
-            }
-        }
     }
 
     // Watch-only: every check above ran as it would before a real claim. Report what the claim would
@@ -15375,6 +15375,10 @@ async fn process_job_lifecycle(
         // Whether a proof of it was refused for GPU memory another program held (see the wait
         // below): with no proof started, a budget that ran out is the host's.
         let mut waited_for_gpu_memory = false;
+        // The job clock as this pass read it: held, and the credit still coming (a hold's grace,
+        // a running grace's tail), for the GPU-memory wait's bound as for the loop's own.
+        let mut clock_held = false;
+        let mut clock_coming = Duration::ZERO;
         // Whether an attempt (or a wait for a card or memory) came before this pass.
         let mut retrying = false;
         // Whether the pass before this one was a failed attempt (not a wait or a refund).
@@ -15440,6 +15444,8 @@ async fn process_job_lifecycle(
                         None => Duration::ZERO,
                     };
                     let held = clock.is_some_and(|c| c.hold.is_some());
+                    clock_held = held;
+                    clock_coming = coming;
                     if budget < Duration::from_secs(MIN_ATTEMPT_BUDGET_SECS)
                         && (held || budget + coming < Duration::from_secs(MIN_ATTEMPT_BUDGET_SECS))
                     {
@@ -15679,12 +15685,22 @@ async fn process_job_lifecycle(
             .await;
             // The fastest usable card's estimate, for the GPU-memory waits below (the estimates are
             // moved into the proof).
+            // With the claim gate's margin (the operator's `deadline_safety_margin`): the estimates
+            // carry only a small pad, and a wait bounded by them alone would start the proof with
+            // none of the slack it was admitted with.
+            let margin = state
+                .read()
+                .await
+                .runtime_settings
+                .deadline_safety_margin
+                .max(1.0);
             let shortest_estimate = shortest_usable_estimate(
                 &estimates_for_prove,
                 &disabled_slots,
                 &eligible_for_prove,
                 job_sizes.as_ref(),
-            );
+            )
+            .map(|e| e.mul_f64(margin));
             let started_flag = proof_started.clone();
             let counted_start = prove_start.clone();
             // For the out-of-memory arm, which steps a slot down a size (see `po2_caps`).
@@ -15962,15 +15978,36 @@ async fn process_job_lifecycle(
                             ))
                             .into());
                         }
-                        let next = gpu_memory_wait(
-                            shortest_estimate,
-                            inline_attempt_budget(lock_deadline, pq_reserve_bound),
-                            gpu_memory_waits,
-                        );
+                        // A proof stopped part-way (Windows' eviction) ran the guest: its waits
+                        // stay the old cap's, then cost attempts.
+                        let estimate = shortest_estimate.filter(|_| shortage.evicted_bytes == 0);
+                        // While the job clock is held, its window is not running out: wait. Else the
+                        // credit still coming counts, as it does for the loop's own bound.
+                        let next = if clock_held && estimate.is_some() {
+                            GpuMemoryWait::Wait
+                        } else {
+                            gpu_memory_wait(
+                                estimate,
+                                inline_attempt_budget(lock_deadline, pq_reserve_bound)
+                                    .map(|b| b + clock_coming),
+                                gpu_memory_waits,
+                            )
+                        };
                         if next == GpuMemoryWait::ReleaseForTime {
-                            // Nothing of the job ran, and the window no longer covers its proof:
-                            // released now, the host's (no attempt, no mark on the program or the
-                            // submitter).
+                            // The window no longer covers its proof: released now. The host's (no
+                            // attempt, no mark), unless a proof of it ran before and the loop's own
+                            // abandon would have judged it.
+                            if rode_measurement
+                                && !waiting_for_card
+                                && proof_started.load(std::sync::atomic::Ordering::SeqCst)
+                            {
+                                note_post_claim_divergence(
+                                    program_id,
+                                    backend,
+                                    submitter,
+                                    "proving budget ran out",
+                                );
+                            }
                             return Err(anyhow::anyhow!(
                                 "releasing {}: another program held the GPU memory its proof needs \
                                  for as long as its window allowed ({shortage})",
@@ -22107,11 +22144,17 @@ mod tests {
             device: device.into(),
             po2,
         };
-        assert_eq!(risc0_card_floor_po2(&card("gpu0", 21)), 20);
+        let one = [card("gpu0", 21)];
+        assert_eq!(risc0_card_floor_po2(&one[0], &risc0_job_sizes(&one)), 20);
+        // Another card's smaller size is a size every job measured at: the floor on this card too.
+        let two = [card("gpu0", 21), card("gpu1", 19)];
+        assert_eq!(risc0_card_floor_po2(&two[0], &risc0_job_sizes(&two)), 18);
+        assert_eq!(risc0_card_floor_po2(&two[1], &risc0_job_sizes(&two)), 18);
         let min = zkminer_prover_protocol::RISC0_JOB_PO2_MIN;
-        assert_eq!(risc0_card_floor_po2(&card("gpu0", min)), min);
-        assert!(
-            risc0_job_sizes(&[card("gpu0", 21)]).contains(&risc0_card_floor_po2(&card("gpu0", 21)))
+        let small = [card("gpu0", min)];
+        assert_eq!(
+            risc0_card_floor_po2(&small[0], &risc0_job_sizes(&small)),
+            min
         );
     }
 

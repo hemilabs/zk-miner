@@ -144,8 +144,7 @@ use super::policy::{
     watchdog_admits, ArtifactBudget, Blame, CardPlan, PinFacts, PinRead, ProgramIdCache, ProvePlan,
     ReservationInputs, Sp1VkeyBudget, Sp1VkeyEnd, POST_LOCK_CALLER_LIMIT, POST_LOCK_CLASSES,
     POST_LOCK_DEVICE_LIMIT, POST_LOCK_TALLY_TTL_SECS, RISC0_CPU_CONSERVATIVE_CPS,
-    SERVING_OFF_SET_ASIDE, UNSERVED_SET_ASIDE, VERDICT_HOST_CHANGE_TTL_SECS,
-    VERDICT_UNTIL_TERMINAL,
+    SERVING_OFF_SET_ASIDE, UNSERVED_SET_ASIDE, VERDICT_UNTIL_TERMINAL,
 };
 use super::{known_class, note_class, Class, Route};
 use crate::journal::WitnessBundleRef;
@@ -800,6 +799,9 @@ pub(crate) struct WitnessRuntime {
     descriptors: Mutex<HashMap<B256, FetchedDescriptor>>,
     /// Unix seconds until which a job's verdict holds (a cache of the store's verdicts).
     verdict_until: Mutex<HashMap<B256, u64>>,
+    /// The jobs in `verdict_until` whose verdict lasts (final, until this host changes, until the
+    /// job is terminal): what the status line counts as declined rather than waiting.
+    verdict_lasting: Mutex<HashSet<B256>>,
     blame: Mutex<Blame>,
     /// Program ids derived so far, by backend and keccak of the ELF (`ProgramIdCache`).
     program_ids: Arc<Mutex<ProgramIdCache>>,
@@ -1012,6 +1014,7 @@ impl WitnessRuntime {
             classifying: Mutex::new(HashMap::new()),
             descriptors: Mutex::new(HashMap::new()),
             verdict_until: Mutex::new(HashMap::new()),
+            verdict_lasting: Mutex::new(HashSet::new()),
             blame: Mutex::new(Blame::default()),
             program_ids: Arc::new(Mutex::new(ProgramIdCache::new(PROGRAM_ID_CACHE_ENTRIES))),
             sp1_vkeys: Arc::new(Mutex::new(Sp1VkeyBudget::default())),
@@ -2056,7 +2059,7 @@ impl WitnessRuntime {
                 // A verdict that lasts (final, until the host changes, until the job is
                 // terminal) declines it; a shorter one is a retry still to come.
                 let why = if until == VERDICT_UNTIL_TERMINAL
-                    || until.saturating_sub(now) > VERDICT_HOST_CHANGE_TTL_SECS
+                    || lock(&self.verdict_lasting).contains(&jid)
                 {
                     super::UNSERVED_DECLINED
                 } else {
@@ -2355,11 +2358,10 @@ impl WitnessRuntime {
     }
 
     /// Those of `fits` (benchmark device ids, each with the proof's estimate there) whose card has
-    /// room for the proof now (a risc0 card at the job's smallest size there, its fallback, as
-    /// admission checks; the inline claim side asks the same): not marked short of VRAM by a refused proof or an earlier check
-    /// (`risc0_card_short`, `sp1_card_short`), and not short on a reading taken now
-    /// (`card_short_now`: memory another program holds; ours moves). A card that cannot be read
-    /// keeps its place.
+    /// room for the proof now, on a reading taken now (`card_short_now`, shared for a few seconds:
+    /// memory another program holds; ours moves), a risc0 card at the job's smallest size there as
+    /// admission checks. Read fresh rather than from a mark, which outlives the other program by
+    /// minutes. A card that cannot be read keeps its place.
     async fn fits_with_room(
         &self,
         sp1: bool,
@@ -2369,10 +2371,8 @@ impl WitnessRuntime {
         let Some(pool) = zkminer_prover::engine::worker_pool() else {
             return fits;
         };
-        // Each slot with its card and, for risc0, the card's own size (its mark's) and the job's
-        // smallest size there (what admission checks).
-        type SlotCard = (String, String, Option<(u8, u8)>);
-        let cards: Vec<SlotCard> = if sp1 {
+        // Each slot with its card and, for risc0, the job's smallest size there.
+        let cards: Vec<(String, String, Option<u8>)> = if sp1 {
             slots
                 .iter()
                 .map(|s| {
@@ -2384,13 +2384,16 @@ impl WitnessRuntime {
                 })
                 .collect()
         } else {
-            run::current_risc0_cards(&self.state, true)
-                .await
-                .into_iter()
+            let all = run::current_risc0_cards(&self.state, true).await;
+            let sizes = run::risc0_job_sizes(&all);
+            all.iter()
                 .filter(|c| slots.contains(&c.slot))
                 .map(|c| {
-                    let floor = run::risc0_card_floor_po2(&c);
-                    (c.slot, c.device, Some((c.po2, floor)))
+                    (
+                        c.slot.clone(),
+                        c.device.clone(),
+                        Some(run::risc0_card_floor_po2(c, &sizes)),
+                    )
                 })
                 .collect()
         };
@@ -2400,13 +2403,9 @@ impl WitnessRuntime {
                 .filter(|(device, _)| {
                     let on_card: Vec<_> = cards.iter().filter(|(_, d, _)| d == device).collect();
                     on_card.is_empty()
-                        || on_card.iter().any(|(slot, _, sizes)| match sizes {
-                            Some((card_po2, floor)) => {
-                                !pool.risc0_card_short(slot, *card_po2)
-                                    && !pool.card_short_now(slot, Some(*floor))
-                            }
-                            None => !pool.sp1_card_short(slot) && !pool.card_short_now(slot, None),
-                        })
+                        || on_card
+                            .iter()
+                            .any(|(slot, _, floor)| !pool.card_short_now(slot, *floor))
                 })
                 .collect()
         })
@@ -2725,6 +2724,11 @@ impl WitnessRuntime {
         match blocking(move || s.verdict(jid)).await {
             Ok(Ok(Some(v))) if v.expires_at > now => {
                 lock(&self.verdict_until).insert(jid, v.expires_at);
+                note_lasting(
+                    &self.verdict_lasting,
+                    jid,
+                    verdict_lasts(v.reason, v.expires_at, false),
+                );
                 tracing::debug!(
                     "witness job {}: verdict {:?} holds until {}",
                     short(jid),
@@ -2824,6 +2828,11 @@ impl WitnessRuntime {
             }
             v.insert(jid, expires_at);
         }
+        note_lasting(
+            &self.verdict_lasting,
+            jid,
+            verdict_lasts(reason, expires_at, plan.final_verdict),
+        );
         if let Some(s) = store {
             let rec = VerdictRecord {
                 job_id: jid,
@@ -5379,11 +5388,20 @@ impl WitnessRuntime {
                             attempt = attempt.saturating_sub(1);
                             continue;
                         }
-                        let mut f = LockFailure::on(
-                            used.clone(),
-                            PostLockFailureClass::ProveTimeEstimate,
-                            &quarantined,
-                        );
+                        // Refused before it started (no time left to start, after waits that were
+                        // not the job's): the host's, unless an earlier attempt ran the guest and
+                        // failed.
+                        let mut f = if refused_before_start(&e) {
+                            guest_failure.take().unwrap_or(LockFailure::host(
+                                PostLockFailureClass::ProveTimeEstimate,
+                            ))
+                        } else {
+                            LockFailure::on(
+                                used.clone(),
+                                PostLockFailureClass::ProveTimeEstimate,
+                                &quarantined,
+                            )
+                        };
                         // A verifier swap's readyAt that ended the budget is governance's.
                         f.caller &= self.proving_cutoff(l) == l.lock_deadline;
                         l.failure = Some(f);
@@ -5408,7 +5426,10 @@ impl WitnessRuntime {
                         }
                         let left =
                             run::deadline_proof_budget(cutoff).map(|b| b.saturating_sub(reserve));
-                        match run::gpu_memory_wait(shortest_estimate, left, gpu_waits) {
+                        // A proof stopped part-way (Windows' eviction) ran the guest: its waits
+                        // stay the old cap's, then cost attempts.
+                        let estimate = shortest_estimate.filter(|_| shortage.evicted_bytes == 0);
+                        match run::gpu_memory_wait(estimate, left, gpu_waits) {
                             run::GpuMemoryWait::Wait => {
                                 gpu_waits += 1;
                                 attempt = attempt.saturating_sub(1);
@@ -7226,6 +7247,32 @@ fn refused_before_start(e: &anyhow::Error) -> bool {
             .is_some_and(|d| d.before_start)
 }
 
+/// Whether a verdict of `reason` that expires at `expires_at` declines its job for good, for the
+/// status line: final (`final_verdict`, or a reason that never retries), until this host changes,
+/// or until the job is terminal.
+fn verdict_lasts(reason: SkipReason, expires_at: u64, final_verdict: bool) -> bool {
+    final_verdict
+        || expires_at == VERDICT_UNTIL_TERMINAL
+        || matches!(
+            reason.verdict().retry,
+            zkminer_witness::verdict::Retry::OnHostChange | zkminer_witness::verdict::Retry::Never
+        )
+}
+
+/// Records in `lasting` whether `jid`'s verdict lasts ([`verdict_lasts`]), bounded as the verdict
+/// map is.
+fn note_lasting(lasting: &Mutex<HashSet<B256>>, jid: B256, lasts: bool) {
+    let mut set = lock(lasting);
+    if lasts {
+        if set.len() >= PER_JOB_CAP {
+            set.clear();
+        }
+        set.insert(jid);
+    } else {
+        set.remove(&jid);
+    }
+}
+
 fn failure_class(e: &anyhow::Error) -> PostLockFailureClass {
     use zkminer_prover_protocol::types::{
         ErrorKind, GpuMemoryShortage, HostMemoryShortage, ProofDeadlineReached, WorkerProofError,
@@ -7757,6 +7804,31 @@ mod tests {
             before_start: true,
         });
         assert!(refused_before_start(&late));
+    }
+
+    /// The status line counts a verdict as declining its job when it lasts: final, until this
+    /// host changes, or until the job is terminal; a deferral or a backoff still to run is a retry.
+    #[test]
+    fn a_lasting_verdict_is_counted_as_declined_not_as_a_retry() {
+        let now = now_unix();
+        assert!(verdict_lasts(
+            SkipReason::CapabilityNotProvisioned,
+            now + 60,
+            false
+        ));
+        assert!(verdict_lasts(
+            SkipReason::NotAdmitted,
+            VERDICT_UNTIL_TERMINAL,
+            false
+        ));
+        assert!(verdict_lasts(SkipReason::NotAdmitted, now + 60, true));
+        assert!(!verdict_lasts(SkipReason::NotAdmitted, now + 60, false));
+        let set = Mutex::new(HashSet::new());
+        let j = B256::repeat_byte(0x77);
+        note_lasting(&set, j, true);
+        assert!(lock(&set).contains(&j));
+        note_lasting(&set, j, false);
+        assert!(!lock(&set).contains(&j));
     }
 
     fn gpu_failure(slot: &str) -> LockFailure {

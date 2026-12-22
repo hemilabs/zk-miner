@@ -66,12 +66,12 @@ pub(super) enum Route {
 }
 
 /// Why a witness job is set aside ([`Route::WitnessUnserved`]), as the status line counts it.
-pub(super) const UNSERVED_SERVING_OFF: &str = "a witness job, and witness serving is off";
+pub(super) const UNSERVED_SERVING_OFF: &str = "a witness job (witness serving is off)";
 pub(super) const UNSERVED_CALLER: &str = "a witness job from a caller not on [witness] callers";
-pub(super) const UNSERVED_HELD: &str = "a witness job, and new witness work is held back";
-pub(super) const UNSERVED_NO_SP1_EXECUTE: &str = "an SP1 witness job, and no SP1 execute worker";
+pub(super) const UNSERVED_HELD: &str = "a witness job (new witness work is held back)";
+pub(super) const UNSERVED_NO_SP1_EXECUTE: &str = "an SP1 witness job (no SP1 execute worker)";
 pub(super) const UNSERVED_PREDICATE: &str =
-    "a witness job, and claim_predicate_jobs is off (witness jobs are journal-bound)";
+    "a witness job (claim_predicate_jobs is off: witness jobs are journal-bound)";
 pub(super) const UNSERVED_RETRY: &str = "a witness job waiting to be looked at again";
 pub(super) const UNSERVED_DECLINED: &str = "a witness job its verdict declines";
 pub(super) const UNSERVED_WATCH_ONLY: &str = "a witness job (watch-only simulates none)";
