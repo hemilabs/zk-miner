@@ -7913,10 +7913,10 @@ mod pk_cache_tests {
             .unwrap_err()
             .to_string();
         assert!(e.starts_with(super::DEFERRED_PROOFS));
-        assert_eq!(
+        assert!(matches!(
             super::prove_error_kind(&e),
             zkminer_prover_protocol::ErrorKind::InvalidInput
-        );
+        ));
     }
 
     /// A Groth16 proof whose public inputs commit `digest` as their second element.

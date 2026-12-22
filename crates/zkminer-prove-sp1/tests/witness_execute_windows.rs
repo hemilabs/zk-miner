@@ -208,6 +208,63 @@ fn the_build_handshake_names_the_responses_build() {
     );
 }
 
+/// A RISC-V ELF of one executable segment at `STACK_TOP` (0x7800_0000) holding `code` (little-endian
+/// instruction words), entered at its start: no guest toolchain needed.
+fn elf_of(code: &[u32]) -> Vec<u8> {
+    const VADDR: u64 = 0x7800_0000;
+    let text: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut e = Vec::new();
+    // ELF64 header: little-endian, version 1, executable, RISC-V.
+    e.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    e.extend_from_slice(&2u16.to_le_bytes()); // e_type: ET_EXEC
+    e.extend_from_slice(&0xf3u16.to_le_bytes()); // e_machine: EM_RISCV
+    e.extend_from_slice(&1u32.to_le_bytes()); // e_version
+    e.extend_from_slice(&VADDR.to_le_bytes()); // e_entry
+    e.extend_from_slice(&64u64.to_le_bytes()); // e_phoff
+    e.extend_from_slice(&0u64.to_le_bytes()); // e_shoff
+    e.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+    e.extend_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    e.extend_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    e.extend_from_slice(&1u16.to_le_bytes()); // e_phnum
+    e.extend_from_slice(&[0; 6]); // e_shentsize, e_shnum, e_shstrndx
+                                  // The one program header: PT_LOAD, R|X, its bytes right after it.
+    let offset = 64u64 + 56;
+    e.extend_from_slice(&1u32.to_le_bytes()); // p_type
+    e.extend_from_slice(&5u32.to_le_bytes()); // p_flags: R|X
+    e.extend_from_slice(&offset.to_le_bytes());
+    e.extend_from_slice(&VADDR.to_le_bytes()); // p_vaddr
+    e.extend_from_slice(&VADDR.to_le_bytes()); // p_paddr
+    e.extend_from_slice(&(text.len() as u64).to_le_bytes()); // p_filesz
+    e.extend_from_slice(&(text.len() as u64).to_le_bytes()); // p_memsz
+    e.extend_from_slice(&4u64.to_le_bytes()); // p_align
+    e.extend_from_slice(&text);
+    e
+}
+
+/// A guest that loops on a register for ever (`addi x29, x29, 1; jal x0, -4`), touching no memory,
+/// is stopped at its cap by the executor itself, in seconds: before the pinned SP1 checked the cap
+/// only as a gas chunk closed, which such a guest never makes happen, and the execute ran to its
+/// wall-clock timeout.
+#[test]
+fn a_guest_that_touches_no_memory_stops_at_its_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, req) = job(dir.path(), &[0u8; 4], &[]);
+    let looping = Sp1WitnessExecuteRequest {
+        elf: elf_of(&[0x001e_8e93, 0xffdf_f06f]),
+        max_cycles: Some(20_000_000),
+        ..req
+    };
+    let started = Instant::now();
+    let e = run("register-loop", &w, &looping).unwrap_err();
+    eprintln!("register loop: {e} after {:?}", started.elapsed());
+    assert_eq!(exit_failure(&e), Some(WitnessExecuteFailure::CycleLimit));
+    assert!(
+        started.elapsed() < Duration::from_secs(120),
+        "stopped by the timeout, not the cap: {:?}",
+        started.elapsed()
+    );
+}
+
 /// The typed failures: an input that is not the request's, both markers at once, an ELF SP1
 /// refuses, the cost cap, a writable W.
 #[test]
