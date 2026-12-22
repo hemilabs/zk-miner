@@ -9337,11 +9337,18 @@ async fn miner_brain(
             }
         }
         // Acknowledged elsewhere (`zkminer status --ack`): off the banner here too.
-        if !state.read().await.active_pages.is_empty() {
-            if let Some(ack) = state.read().await.page_ack {
-                let acked = tokio::task::spawn_blocking(ack.read).await.unwrap_or(0);
-                state.write().await.drop_acked_pages(acked);
-            }
+        // The read guard must end before the write below: an `if let` scrutinee's temporaries live
+        // through its body (edition 2021), and this task waiting on its own read guard froze the
+        // brain and, the lock being fair, every task behind it.
+        let page_ack = {
+            let st = state.read().await;
+            (!st.active_pages.is_empty())
+                .then_some(st.page_ack)
+                .flatten()
+        };
+        if let Some(ack) = page_ack {
+            let acked = tokio::task::spawn_blocking(ack.read).await.unwrap_or(0);
+            state.write().await.drop_acked_pages(acked);
         }
 
         // Surface measure-pool unavailability to headless logs (see `measure_pool_down`).
@@ -22102,6 +22109,27 @@ mod tests {
         );
         assert_eq!(shown["0000:03:00.0"], spill(9_000, false));
         assert!(spills_by_card(&[], bus).is_empty());
+    }
+
+    /// No `if let` or `match` takes the shared state's read guard in its scrutinee: the guard lives
+    /// through the body (edition 2021), and a write there waits on it forever (the brain froze on
+    /// its first PAGE this way). Read into a local first.
+    #[test]
+    fn no_scrutinee_holds_the_state_read_guard() {
+        let src = include_str!("run.rs");
+        for (n, line) in src.lines().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            let scrutinee =
+                t.starts_with("if let ") || t.starts_with("while let ") || t.starts_with("match ");
+            assert!(
+                !(scrutinee && t.contains(".read().await")),
+                "run.rs:{}: a scrutinee holds a read guard: {t}",
+                n + 1
+            );
+        }
     }
 
     /// A held lock refused for GPU memory another program holds waits while the time left covers
