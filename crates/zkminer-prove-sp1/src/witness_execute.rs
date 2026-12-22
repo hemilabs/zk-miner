@@ -41,11 +41,13 @@
 
 /// The options an SP1 witness execution runs under, given SP1's guest-memory limit: the sandboxed
 /// simulation's and the prove worker's execution before a witness proof (`run_witness_proof`)
-/// both take them from here, so the two accept exactly the same guests. Every field SP1 would read
+/// both take them from here, so every guest the simulation accepts the re-execute accepts too (its
+/// limit, the prove workers', is at least the simulation's). Every field SP1 would read
 /// from the environment (`SP1CoreOpts::default`) is set to SP1's own default instead: an
 /// operator's `GAS_TRACE_CHUNK_THRESHOLD` (the metered gas depends on the chunking), `SHARD_SIZE`
 /// or `ELEMENT_THRESHOLD` in the prove worker's environment changes neither run. `memory_limit`
-/// is the prove workers' `MEMORY_LIMIT` (`Sp1WitnessExecuteRequest::memory_limit`), and the gas
+/// is the request's (`Sp1WitnessExecuteRequest::memory_limit`: the prove workers' `MEMORY_LIMIT`,
+/// lowered to what the sandbox holds) or the prove worker's own `MEMORY_LIMIT`, and the gas
 /// ring has SP1's default two slots, which the dispatcher also gives the prove workers.
 pub(crate) fn witness_execute_opts(memory_limit: u64) -> sp1_core_executor::SP1CoreOpts {
     use sp1_core_executor as e;

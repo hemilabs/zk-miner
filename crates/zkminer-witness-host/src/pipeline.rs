@@ -275,11 +275,42 @@ pub struct Sp1Execute {
     pub build: String,
     /// `memory.max` of one execute (`[witness] sp1_execute_memory_bytes`).
     pub memory_bytes: u64,
-    /// SP1's own guest-memory limit for the execute
-    /// ([`Sp1WitnessExecuteRequest::memory_limit`]): the SP1 prove workers'
-    /// (`zkminer_prover::memory::sp1_prove_worker_memory_limit`), so the simulation refuses
-    /// exactly what the prove worker's execution before the proof would.
+    /// The SP1 prove workers' guest-memory limit
+    /// (`zkminer_prover::memory::sp1_prove_worker_memory_limit`). The execute runs under
+    /// [`Sp1Execute::simulation_guest_limit`], which is at most this.
     pub guest_memory_limit: u64,
+}
+
+impl Sp1Execute {
+    /// SP1's own guest-memory limit for the execute ([`Sp1WitnessExecuteRequest::memory_limit`])
+    /// and the one its bundle records: [`sp1_simulation_guest_limit`] of the sandbox's cap and
+    /// the prove workers' limit.
+    pub fn simulation_guest_limit(&self) -> u64 {
+        sp1_simulation_guest_limit(self.memory_bytes, self.guest_memory_limit)
+    }
+}
+
+/// The smallest guest-memory limit an SP1 execute is given, however small its sandbox's cap.
+pub const SP1_MIN_SIMULATION_GUEST_LIMIT_BYTES: u64 = 1 << 30;
+
+/// The guest-memory limit an SP1 simulation runs under, in a sandbox capped at `memory_max`, for
+/// prove workers whose limit is `prove_limit`: the prove workers' limit, lowered so the sandbox
+/// holds it beside the trace ring ([`SP1_EXECUTE_RING_HEADROOM_BYTES`]), and never below
+/// [`SP1_MIN_SIMULATION_GUEST_LIMIT_BYTES`].
+///
+/// So a guest that grows past what this host can simulate is stopped by SP1 in-band
+/// (`TooMuchMemory`, a guest fault) before the sandbox's cap kills it, and an OOM kill stays the
+/// guest's: a spin-then-allocate guest earns a bounded guest failure, not an unbounded run of
+/// unblamed host-limit verdicts. A guest the simulation accepts the prove worker accepts too: its
+/// execution before the proof runs under its own limit, which is at least this (the bundle
+/// records this limit, and a bundle recording more than the prove workers have now is simulated
+/// again). Guests needing more are declined here until `[witness] sp1_execute_memory_bytes`
+/// holds the prove workers' limit plus the ring.
+pub fn sp1_simulation_guest_limit(memory_max: u64, prove_limit: u64) -> u64 {
+    prove_limit
+        .min(memory_max.saturating_sub(SP1_EXECUTE_RING_HEADROOM_BYTES))
+        .max(SP1_MIN_SIMULATION_GUEST_LIMIT_BYTES.min(prove_limit))
+        .max(1)
 }
 
 /// The po2 an SP1 bundle records its one execution at: SP1 shards on its own, so there is one
@@ -1286,9 +1317,10 @@ pub fn check_execution_sp1(
 /// options `witness_execute_opts` fixes), the chunk being filled, and the executor and program.
 pub const SP1_EXECUTE_RING_HEADROOM_BYTES: u64 = 7 << 30;
 
-/// Whether an SP1 sandbox's cap (`memory_max`) can hold a guest up to SP1's own limit
-/// (`guest_memory_limit`, the prove workers') beside the trace ring. When it cannot, an OOM kill
-/// may be of a guest the prove worker would accept: this host's limit, not the guest's doing.
+/// Whether an SP1 sandbox's cap (`memory_max`) can hold a guest up to the execute's guest-memory
+/// limit ([`sp1_simulation_guest_limit`]) beside the trace ring. When it cannot (only a cap below
+/// the ring plus [`SP1_MIN_SIMULATION_GUEST_LIMIT_BYTES`]), an OOM kill may be of a guest SP1's
+/// limit would have let run: this host's limit, not the guest's doing.
 pub fn sp1_sandbox_holds_guest_limit(memory_max: u64, guest_memory_limit: u64) -> bool {
     memory_max >= guest_memory_limit.saturating_add(SP1_EXECUTE_RING_HEADROOM_BYTES)
 }
@@ -1318,10 +1350,11 @@ fn execute_reason(
         // not retried as this host's resources. The pipeline gives an SP1 execute the time its cap
         // takes at a conservative rate ([`sp1_execute_timeout`]), and judges a timeout the host's
         // when that time did not fit its bound.
-        // Killed for memory by a cap too small to hold SP1's own limit and the trace ring
-        // (`[witness] sp1_execute_memory_bytes` below the prove workers' limit, its default on a
-        // host of about 32 GB or more): the guest may be one the prove worker accepts, so it is not
-        // the caller's. This host's limit: looked at again only when the host changes.
+        // The execute's guest-memory limit is lowered to what the cap holds beside the trace ring
+        // (`sp1_simulation_guest_limit`), so SP1 stops a guest in-band before the cap kills it and
+        // an OOM kill is the guest's. Only a cap too small to hold even the smallest limit and the
+        // ring (`[witness] sp1_execute_memory_bytes` below about 8 GiB) is this host's limit:
+        // looked at again only when the host changes.
         WitnessExecError::OomKilled { memory_max, .. }
             if guest_memory_limit
                 .is_some_and(|g| !sp1_sandbox_holds_guest_limit(*memory_max, g)) =>
@@ -1540,7 +1573,7 @@ async fn execute_sp1(
         cgroup_name,
         sp1.memory_bytes,
         ExecFlavour::Sp1,
-        Some(sp1.guest_memory_limit),
+        Some(sp1.simulation_guest_limit()),
         move |sandbox| {
             #[cfg(target_os = "linux")]
             let r = run_sp1_witness_execute(
@@ -1921,7 +1954,7 @@ pub async fn execute_once_sp1(
         input_sha256: input.0,
         proof_nonce: spec.proof_nonce,
         max_cycles: Some(spec.max_cycles),
-        memory_limit: sp1.guest_memory_limit,
+        memory_limit: sp1.simulation_guest_limit(),
     };
     let name = format!(
         "wexec-sp1-once-{}-{}",
@@ -2200,7 +2233,7 @@ pub async fn simulate_witness_job(
                 input_sha256: input.0,
                 proof_nonce,
                 max_cycles: Some(limits.maxGuestCycles),
-                memory_limit: sp1.guest_memory_limit,
+                memory_limit: sp1.simulation_guest_limit(),
             };
             // Held for the execute alone: not across the ELF's vkey derivation or the builder,
             // which need host RAM of their own.
@@ -2378,7 +2411,7 @@ pub async fn simulate_witness_job(
                 .max()
                 .unwrap_or(0)
         }),
-        guest_memory_limit: sp1.as_ref().map(|s| s.guest_memory_limit),
+        guest_memory_limit: sp1.as_ref().map(Sp1Execute::simulation_guest_limit),
     };
     let bundle = {
         let record = record.clone();
@@ -2876,25 +2909,53 @@ mod tests {
                 SkipReason::GuestFailed
             );
         }
-        // A cap below the guest limit plus the ring (16 GiB under a 24 GiB limit): an OOM kill is
-        // this host's limit, never the caller's; a timeout is still the guest's.
+        // The default cap (16 GiB) under the prove workers' 24 GiB limit: the execute runs under
+        // 9 GiB, which the cap holds beside the ring, so an OOM kill is the guest's, as a timeout is.
         let oom16 = WitnessExecError::OomKilled {
             memory_max: 16 << 30,
             log_tail: String::new(),
         };
-        let r = execute_reason(ExecFlavour::Sp1, &oom16, Some(24 << 30));
-        assert_eq!(r, SkipReason::LimitsAboveHostMaxima);
-        assert!(!r.verdict().blames_caller);
+        let limit = sp1_simulation_guest_limit(16 << 30, 24 << 30);
+        assert_eq!(limit, 9 << 30);
         assert_eq!(
-            execute_reason(ExecFlavour::Sp1, &oom16, Some(9 << 30)),
+            execute_reason(ExecFlavour::Sp1, &oom16, Some(limit)),
             SkipReason::GuestFailed
         );
+        // Only a cap too small for the smallest limit and the ring is this host's limit.
+        let oom4 = WitnessExecError::OomKilled {
+            memory_max: 4 << 30,
+            log_tail: String::new(),
+        };
+        let r = execute_reason(
+            ExecFlavour::Sp1,
+            &oom4,
+            Some(sp1_simulation_guest_limit(4 << 30, 24 << 30)),
+        );
+        assert_eq!(r, SkipReason::LimitsAboveHostMaxima);
+        assert!(!r.verdict().blames_caller);
         assert_eq!(
             execute_reason(ExecFlavour::Sp1, &timeout, Some(24 << 30)),
             SkipReason::GuestFailed
         );
         assert!(sp1_sandbox_holds_guest_limit(31 << 30, 24 << 30));
         assert!(!sp1_sandbox_holds_guest_limit(30 << 30, 24 << 30));
+        // The simulation's limit: the prove workers' when the cap holds it and the ring, else
+        // what the cap holds, never below 1 GiB (or the prove workers' own, when smaller).
+        assert_eq!(sp1_simulation_guest_limit(32 << 30, 24 << 30), 24 << 30);
+        assert_eq!(sp1_simulation_guest_limit(20 << 30, 24 << 30), 13 << 30);
+        assert_eq!(sp1_simulation_guest_limit(6 << 30, 24 << 30), 1 << 30);
+        assert_eq!(sp1_simulation_guest_limit(6 << 30, 1 << 20), 1 << 20);
+        for (cap, prove) in [
+            (16u64 << 30, 24u64 << 30),
+            (8 << 30, 24 << 30),
+            (32 << 30, 8 << 30),
+        ] {
+            let g = sp1_simulation_guest_limit(cap, prove);
+            assert!(
+                g <= prove && sp1_sandbox_holds_guest_limit(cap, g),
+                "{cap} {prove}"
+            );
+        }
         let v = SkipReason::GuestFailed.verdict();
         assert!(v.blames_caller);
         assert_eq!(

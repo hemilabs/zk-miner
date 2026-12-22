@@ -138,7 +138,11 @@ Remove-Item Env:RUSTFLAGS, Env:NVCC, Env:HIPCC   # not for the GPU workers below
 
 A miner that also serves `sp1.groth16.v1` witness jobs runs the SP1 worker in its sandboxed execute
 mode (`zkminer-prove-sp1 --witness-execute`): `[witness] sp1_execute_binary` (default
-`zkminer-prove-sp1` beside zkminer) and `[witness] sp1_execute_memory_bytes` (default 16 GiB). It
+`zkminer-prove-sp1` beside zkminer) and `[witness] sp1_execute_memory_bytes` (default 16 GiB). The
+simulation gives a guest what that cap holds beside SP1's ~7 GiB trace ring (9 GiB at the
+default), or the SP1 prove workers' own limit (up to 24 GiB) when that is less; a guest needing
+more is declined as a guest failure, the caller's. To serve every guest the prove workers accept,
+set the cap to their limit plus 7 GiB (31 GiB on a host of about 32 GB or more). It
 is the SP1 GPU worker itself, built as for proving; on Windows with `-C target-feature=+crt-static`
 too (CI's release does), since its execute runs in an AppContainer. Without one that passes its
 checks, SP1 witness jobs are not served (risc0 ones are).

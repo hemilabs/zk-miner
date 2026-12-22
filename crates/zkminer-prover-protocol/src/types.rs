@@ -907,9 +907,10 @@ pub struct Sp1WitnessExecuteRequest {
     /// and the sandbox's limits.
     pub max_cycles: Option<u64>,
     /// SP1's guest-memory limit (`SP1CoreOpts::memory_limit`, what SP1 reads from `MEMORY_LIMIT`)
-    /// the execution runs under: the SP1 prove workers' (the dispatcher's
-    /// `sp1_prove_worker_memory_limit`), whose execution before a witness proof runs under it too,
-    /// so the simulation refuses exactly the guests that execution would. Never 0.
+    /// the execution runs under: at most the SP1 prove workers' (the dispatcher's
+    /// `sp1_prove_worker_memory_limit`), lowered so the sandbox holds it beside the trace ring;
+    /// their execution before a witness proof runs under their own, so every guest the simulation
+    /// accepts, that execution accepts too. Never 0.
     pub memory_limit: u64,
 }
 

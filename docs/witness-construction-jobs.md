@@ -281,9 +281,12 @@ bundle records each, so the proven run is the simulated one for the same reasons
   `PRNG_SEED`), not a host input.
 - **Other host inputs:** none: no environment, arguments or clock reach the guest (the executor has
   no such syscalls; the execute worker clears SP1's option variables, and it and the prove worker's
-  re-execute both run with SP1's default options and the SP1 prove workers' `MEMORY_LIMIT`, set
-  explicitly, so neither the gas chunking nor the guest-memory limit is the operator's and the
-  simulation refuses exactly the guests the re-execute would); SP1 shards on its own, so there
+  re-execute both run with SP1's default options, set explicitly, so the gas chunking is not the
+  operator's. The simulation's guest-memory limit is the SP1 prove workers' `MEMORY_LIMIT`,
+  lowered to what `[witness] sp1_execute_memory_bytes` holds beside the ~7 GiB trace ring, and
+  recorded in the bundle; the re-execute runs under the prove workers' own, which is at least that
+  (a bundle recording more is simulated again), so every guest the simulation accepts, the
+  re-execute accepts); SP1 shards on its own, so there
   is one execution, recorded at the pseudo-po2 0, which every SP1 card proves.
 - **Executor build:** the execute worker and the prove worker's `sp1-gpu-server` are built from the
   same pinned hemilabs/sp1 fork commit (the bundle records the SP1 builds, and a response naming
@@ -1992,7 +1995,7 @@ Witness serving stays disabled in code until the steps of its phase are in place
 | Builder transient (an operator-side fetch failure, or the wall clock expiring while a fetch waited on the operator side; not an unanswerable request) | one jittered retry on other endpoints, then permanent; never counted against the caller |
 | Builder source-lagging (a fetch the job's source answered as lacking the block or state, or naming a block above its head, with fewer than two independent endpoints of that chain agreeing, the one that did behind the chain's head or unreadable, and the block within the pruning horizon, §9.2; then a non-zero return or a trap — never fuel, memory or the wall clock) | retried with backoff (6 attempts, about 16 minutes), then permanent; never counted against the caller |
 | Guest failure or binding mismatch | one jittered rebuild on other endpoints (a stale node can cause it), then permanent |
-| Execute out of time or memory | risc0: this host's resources (its cycles and segments bound both), retried with backoff and never the caller's; SP1: a guest failure, since its cost cap bounds neither (the executor stops it only at twice the cap in instructions, and the memory it touches grows with what it runs) |
+| Execute out of time or memory | risc0: this host's resources (its cycles and segments bound both), retried with backoff and never the caller's; SP1: a guest failure, since its cost cap bounds neither (the executor stops it only at twice the cap in instructions, and the memory it touches grows with what it runs). An SP1 guest runs under a guest-memory limit lowered to what `sp1_execute_memory_bytes` holds beside the ~7 GiB trace ring (9 GiB at the 16 GiB default, at most the prove workers' 24 GiB), so SP1 stops it in-band before the sandbox's cap and either way it is the guest's; only a cap below about 8 GiB, too small for even a 1 GiB limit and the ring, makes an out-of-memory kill this host's limit (looked at again when the host changes) |
 | Counting | each reason's attempts are its own: a verdict of another reason starts the count over, and a deferral or a host-change verdict leaves it as it is. Across reasons, a job's failed simulations (guest failure, binding mismatch, builder transient, source-lagging) end it at 7, a final verdict that blames no caller, and its backoff verdicts end it at 12, their wait doubling with all of them |
 | Journals differ across po2 | permanent |
 | The guest calls `sys_rand` past its runtime's own draw (`GuestUsesSysRand`, §5.4) | permanent; counted against the caller |
@@ -2282,7 +2285,7 @@ key. The rows marked *(broker file)* below are keys of that file.
 | `[egress] near_hop_limit` | 2 (2..=16) | Hop limit of the probes sent right before each connection under the floor (at `N`, `N+1`, `N+2`); far only on a router's "time exceeded" past the limit, anything else refused |
 | `[egress] doh_resolvers` | Cloudflare, Google, Quad9 | DNS-over-HTTPS resolvers for requester names: https URLs with a public IP-literal host |
 | `[witness] builder_binary`, `execute_binary`, `execute_memory_bytes`; `[broker] binary`, `memory_bytes` | next to `zkminer`; 10 GiB; 1 GiB | Sandboxed binaries and their memory caps |
-| `[witness] sp1_execute_binary`, `sp1_execute_memory_bytes` | `zkminer-prove-sp1` next to `zkminer`; 16 GiB | The SP1 jobs' execute worker (its `--witness-execute` mode, in the execute worker's sandbox) and its memory cap |
+| `[witness] sp1_execute_binary`, `sp1_execute_memory_bytes` | `zkminer-prove-sp1` next to `zkminer`; 16 GiB | The SP1 jobs' execute worker (its `--witness-execute` mode, in the execute worker's sandbox) and its memory cap. The guest gets what the cap holds beside the ~7 GiB trace ring (or the prove workers' limit, up to 24 GiB, when less) and a guest needing more is the caller's guest failure: the prove workers' limit plus 7 GiB (31 GiB on a host of about 32 GB or more) serves every guest they accept |
 
 ## 20. Operations
 
