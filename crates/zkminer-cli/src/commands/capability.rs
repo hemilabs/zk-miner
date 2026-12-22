@@ -18,6 +18,10 @@ pub struct Row {
     /// "RISC Zero", "SP1", "OpenVM".
     pub zkvm: &'static str,
     pub verdict: Verdict,
+    /// The (benchmark device id, backend) pairs the row's worker proves on, as the Settings
+    /// toggles name them (`gpu0`, `risc0`); empty for the "no GPU" row. A generic worker that
+    /// lands on CUDA device 0 lists `gpu0` too.
+    pub pairs: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,20 +346,33 @@ pub fn rows(
                 card: card.clone(),
                 zkvm: zkvm_name(backend),
                 verdict,
+                pairs: vec![(
+                    zkminer_prover::dispatcher::WorkerPool::gpu_device_id(
+                        &gpu.gpu_tag,
+                        &gpu.device_index.to_string(),
+                    ),
+                    backend.to_string(),
+                )],
             });
         }
     }
     for slot in survey.slots.iter().filter(|s| s.device_index.is_none()) {
+        let mut pairs = vec![(slot.device_id(), slot.backend.clone())];
+        if zkminer_prover::discovery::lands_on_cuda_device_0(&slot.backend, &slot.gpu_tag) {
+            pairs.push(("gpu0".to_string(), slot.backend.clone()));
+        }
         rows.push(Row {
             card: card_label(&slot.gpu_tag, None, None, None),
             zkvm: zkvm_name(&slot.backend),
             verdict: verdict_of(slot),
+            pairs,
         });
     }
     if survey.gpus.is_empty() && !survey.slots.iter().any(|s| s.device_index.is_none()) {
         rows.push(Row {
             card: "this machine".to_string(),
             zkvm: "any",
+            pairs: Vec::new(),
             verdict: Verdict::Missing(
                 "no GPU found (nvidia-smi, the amdgpu driver and the Intel xe driver were asked) \
                  and no CPU worker configured"

@@ -1033,12 +1033,23 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
         .map(|(k, v)| (k.clone(), *v))
         .collect();
     let suite = zkminer_prover::benchmark::load_cached_benchmark();
-    let rows = super::capability::rows(
+    let mut rows = super::capability::rows(
         &survey,
         &super::run::served_backends(),
         &sizes,
         suite.as_ref(),
     );
+    // The Settings toggles `zkminer run` applies at every start (headless too).
+    let toggles_path = zkminer_config::devices::DeviceToggles::default_path();
+    match zkminer_config::devices::DeviceToggles::load(&toggles_path) {
+        Ok(Some(t)) => mark_turned_off(&mut rows, &t, &toggles_path),
+        Ok(None) => {}
+        Err(e) => report.say(
+            Level::Warn,
+            "devices",
+            format!("{e:#}: `zkminer run` ignores it, and turns every device and backend on"),
+        ),
+    }
     for row in &rows {
         let (level, word, why) = match &row.verdict {
             super::capability::Verdict::Ready(w) => (Level::Pass, "proves", w),
@@ -1096,6 +1107,26 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
         zkminer_chain::programs::near_hop_supported(),
     ) {
         report.say(level, "network guard", detail);
+    }
+}
+
+/// Mark the `rows` whose worker proves only on pairs `toggles` (read from `path`, the Settings
+/// screen's `devices.toml`) turns off: the miner claims nothing for them, so they do not prove.
+fn mark_turned_off(
+    rows: &mut [super::capability::Row],
+    toggles: &zkminer_config::devices::DeviceToggles,
+    path: &Path,
+) {
+    use super::capability::Verdict;
+    for row in rows.iter_mut() {
+        let off = !row.pairs.is_empty() && row.pairs.iter().any(|(d, b)| toggles.turns_off(d, b));
+        if off && !matches!(row.verdict, Verdict::Missing(_)) {
+            row.verdict = Verdict::Idle(format!(
+                "turned off in {} (the dashboard's Settings): the miner claims nothing for it; \
+                 turn it on in Settings, or delete the file to turn everything back on",
+                path.display()
+            ));
+        }
     }
 }
 
@@ -2138,5 +2169,41 @@ mod tests {
         assert!(SYSMEM_BEHAVIOUR.contains("retried one shard size smaller"));
         assert!(SYSMEM_BEHAVIOUR.contains("another program"));
         assert!(!SYSMEM_BEHAVIOUR.contains("  "), "{SYSMEM_BEHAVIOUR}");
+    }
+
+    /// A pair devices.toml turns off is reported as not proving (naming the file), and counts so
+    /// for "nothing on this host can prove"; a row it does not touch keeps its verdict.
+    #[test]
+    fn devices_toml_turns_rows_off() {
+        use super::super::capability::{anything_proves, Row, Verdict};
+        let row = |device: &str, backend: &str| Row {
+            card: format!("{device} card"),
+            zkvm: "RISC Zero",
+            verdict: Verdict::Ready("segment size 2^20".into()),
+            pairs: vec![(device.to_string(), backend.to_string())],
+        };
+        let mut rows = vec![
+            row("gpu0", "risc0"),
+            row("gpu1", "risc0"),
+            row("gpu1", "sp1"),
+        ];
+        let mut generic = row("cpu", "sp1");
+        generic.pairs.push(("gpu0".into(), "sp1".into()));
+        rows.push(generic);
+        let mut t = zkminer_config::devices::DeviceToggles::default();
+        t.disabled_devices.insert("gpu1".into());
+        t.disabled_pairs.insert(("gpu0".into(), "risc0".into()));
+        let path = Path::new("devices.toml");
+        mark_turned_off(&mut rows, &t, path);
+        let idle = |r: &Row| matches!(&r.verdict, Verdict::Idle(w) if w.contains("devices.toml"));
+        assert!(idle(&rows[0]) && idle(&rows[1]) && idle(&rows[2]));
+        assert!(rows[3].verdict.is_ready(), "{:?}", rows[3]);
+        assert!(anything_proves(&rows[3..]));
+        assert!(!anything_proves(&rows[..3]));
+        // The generic SP1 worker lands on gpu0: turning gpu0 off turns it off too.
+        t.disabled_devices.insert("gpu0".into());
+        mark_turned_off(&mut rows, &t, path);
+        assert!(idle(&rows[3]));
+        assert!(!anything_proves(&rows));
     }
 }

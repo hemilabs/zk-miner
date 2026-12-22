@@ -38,6 +38,16 @@ impl DeviceToggles {
             && self.disabled_pairs.is_empty()
     }
 
+    /// Whether `backend` on benchmark device `device` is turned off: the device, the backend or the
+    /// pair.
+    pub fn turns_off(&self, device: &str, backend: &str) -> bool {
+        self.disabled_devices.contains(device)
+            || self.disabled_backends.contains(backend)
+            || self
+                .disabled_pairs
+                .contains(&(device.to_string(), backend.to_string()))
+    }
+
     /// The file at `path`; `None` when there is none.
     pub fn load(path: &Path) -> Result<Option<Self>> {
         let text = match std::fs::read_to_string(path) {
