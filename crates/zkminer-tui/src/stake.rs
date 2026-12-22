@@ -546,6 +546,14 @@ fn replaced_verdict(first: &mut Option<u64>, head: u64, rose: Option<bool>) -> P
     }
 }
 
+/// Whether the staked total `after` shows a stake of `amount` over `before`: `None` when either is
+/// not known. Never `Some(false)` without both figures: a `Replaced` answer counts toward `Failed`
+/// only with the total read and not risen ([`replaced_verdict`]), so a missing figure must not
+/// stand in for "not risen" (a receipt from a lagging replica would then reopen staking alone).
+fn total_rose_by(before: Option<u128>, after: Option<u128>, amount: u128) -> Option<bool> {
+    Some(after? >= before?.saturating_add(amount))
+}
+
 /// Where the pending stake `tx` (sent at `nonce`, with `before` staked just before) stands: its
 /// receipt, the account's nonce, and the staked total. `first_replaced` carries, from one look
 /// to the next, the head block of the first look that found its nonce taken
@@ -575,15 +583,13 @@ async fn probe_pending(
         ),
         Ok(StakeTxState::Replaced { head }) => {
             // The total as of the block the nonce count was read at: a replica behind it fails
-            // the read rather than answering from before the stake.
-            let rose = match before {
-                Some(b) => client
-                    .get_total_staked_at(client.address, head)
-                    .await
-                    .ok()
-                    .map(|t| t >= b.saturating_add(amount)),
-                None => Some(false),
+            // the read rather than answering from before the stake. With no total from before
+            // the send there is nothing to compare it with, so no read.
+            let total = match before {
+                Some(_) => client.get_total_staked_at(client.address, head).await.ok(),
+                None => None,
             };
+            let rose = total_rose_by(before, total, amount);
             let mut first = first_replaced.lock().unwrap_or_else(|e| e.into_inner());
             replaced_verdict(&mut first, head, rose)
         }
@@ -642,6 +648,12 @@ pub fn outstanding_note(a: &StakeActionView) -> Option<String> {
     }
 }
 
+/// A stake error as the dashboard shows and keeps it: an RPC's error text (its JSON-RPC message, a
+/// request URL with the provider's key) with control characters stripped and URLs cut to the host.
+fn error_text(e: &anyhow::Error) -> String {
+    zkminer_chain::programs::clean_error_text(&format!("{e:#}"))
+}
+
 /// [`run_stake`] through the miner's `client`: refuses a watch-only client, checks the deployment
 /// `zkminer run` checks, approves (when the allowance is short) and stakes, keeping the gas the
 /// held locks' fulfils need, then reads the stake and balance back and says how it went in the
@@ -669,7 +681,10 @@ pub async fn stake_with_client(
     let prepare = || async {
         // Not into a deployment `zkminer run` would refuse: the same check `zkminer stake` makes.
         client.verify_deployment().await.map(|_| ()).map_err(|e| {
-            format!("the configured deployment did not pass its check, so nothing was sent: {e:#}")
+            format!(
+                "the configured deployment did not pass its check, so nothing was sent: {}",
+                error_text(&e)
+            )
         })
     };
     let send = || async {
@@ -691,9 +706,9 @@ pub async fn stake_with_client(
                         tx: u.tx_hash,
                         nonce: u.nonce,
                         staked_before: before,
-                        why: format!("{e:#}"),
+                        why: error_text(&e),
                     },
-                    None => SendFailure::Refused(format!("{e:#}")),
+                    None => SendFailure::Refused(error_text(&e)),
                 }
             })
     };
@@ -1006,6 +1021,39 @@ mod tests {
             PendingCheck::Landed
         );
         assert_eq!(first, None);
+    }
+
+    /// With no staked total from before the send, a `Replaced` answer never counts toward
+    /// `Failed`: however many looks and blocks, the stake stays unknown (pending).
+    #[test]
+    fn a_replaced_stake_with_no_total_before_never_fails() {
+        assert_eq!(total_rose_by(None, Some(500 * H), 100 * H), None);
+        assert_eq!(total_rose_by(Some(H), None, 100 * H), None);
+        assert_eq!(total_rose_by(Some(H), Some(H), 100 * H), Some(false));
+        assert_eq!(total_rose_by(Some(H), Some(101 * H), 100 * H), Some(true));
+        let mut first = None;
+        for head in [
+            100,
+            100 + REPLACED_CONFIRM_BLOCKS,
+            100 + 10 * REPLACED_CONFIRM_BLOCKS,
+        ] {
+            let rose = total_rose_by(None, None, 100 * H);
+            assert_eq!(
+                replaced_verdict(&mut first, head, rose),
+                PendingCheck::Unknown
+            );
+        }
+    }
+
+    /// A stake error from the RPC reaches the dashboard with no terminal escapes and no RPC key.
+    #[test]
+    fn stake_error_text_is_cleaned() {
+        let e = anyhow::anyhow!("server said \u{1b}]52;c;QUFB\u{7}")
+            .context("error sending request for url (https://rpc.example/v2/SECRETKEY)");
+        let text = error_text(&e);
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+        assert!(!text.contains("SECRETKEY"), "{text}");
+        assert!(text.contains("https://rpc.example/…"), "{text}");
     }
 
     /// A deployment check that passes at once.

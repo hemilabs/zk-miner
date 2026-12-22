@@ -72,6 +72,10 @@ pub fn dashboard_ended() -> bool {
 /// (approve + stake). Without it, setup is display-only.
 pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> Result<()> {
     let chain_client = std::sync::Arc::new(chain_client);
+    // The PAGE banner starts with the pages `zkminer status` counts unacknowledged (an earlier
+    // run's, and those logged before the dashboard came up), so `[A]` acknowledges only pages it
+    // has shown.
+    state.write().await.seed_pages_from_log();
     // Setup terminal — reset attributes first in case prior tracing output
     // left ANSI escape state (colors, bold, etc.) that would bleed into the TUI.
     let mut stdout = io::stdout();

@@ -194,7 +194,12 @@ pub struct PageSink {
 }
 
 impl PageSink {
+    /// The miner's sink. The dashboard reads its pages back from `dir` too, so the PAGE banner
+    /// shows the unacknowledged pages of an earlier run before `[A]` can acknowledge them
+    /// ([`zkminer_tui::state::set_page_log`]).
     pub fn new(dir: PathBuf) -> Self {
+        let read_dir = dir.clone();
+        zkminer_tui::state::set_page_log(move || read_pages(&read_dir));
         Self {
             dir,
             event_log: true,
@@ -203,12 +208,14 @@ impl PageSink {
         }
     }
 
-    /// A sink that writes `pages.log` only.
+    /// A sink that writes `pages.log` only (and that the dashboard does not read from).
     #[cfg(test)]
     fn files_only(dir: PathBuf) -> Self {
         Self {
+            dir,
             event_log: false,
-            ..Self::new(dir)
+            #[cfg(windows)]
+            last_event: Default::default(),
         }
     }
 

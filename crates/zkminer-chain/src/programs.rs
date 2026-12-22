@@ -35,6 +35,70 @@ pub fn sanitize_log(s: &str) -> String {
     out
 }
 
+/// Error text from an RPC or a remote endpoint, made safe to show and keep: control and bidi
+/// characters stripped and the length bounded first (so none can hide a URL from the redaction: a
+/// control char between a scheme and its `://`, stripped after, would rejoin it), then every URL
+/// cut to its scheme and host ([`redact_urls`]).
+pub fn clean_error_text(text: &str) -> String {
+    redact_urls(&sanitize_log(text))
+}
+
+/// `text` with every URL cut to its scheme and host. An RPC client's error embeds the request URL,
+/// and an operator's RPC URL carries its API key in the path, the query or the userinfo: a report is
+/// stored and served by its reader, so no reason may carry one.
+pub fn redact_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("://") {
+        // The scheme: the ASCII letters (and + - .) just before "://".
+        let head = &rest[..i];
+        // On a char boundary: the char before the scheme may be multi-byte ("“https://…").
+        let scheme_start = head
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(0, |(p, c)| p + c.len_utf8());
+        let after = &rest[i + 3..];
+        // The URL ends at white space, a quote or backtick, or a closing bracket that is not an
+        // IPv6 host's (`[::1]`): the text's own `)`, `>` or `]` stays in the output.
+        let mut bracket = false;
+        let end = after
+            .char_indices()
+            .find(|&(_, c)| {
+                if c == '[' {
+                    bracket = true;
+                }
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '`' | ')' | '>' | '<')
+                    || (c == ']' && !std::mem::take(&mut bracket))
+            })
+            .map_or(after.len(), |(p, _)| p);
+        let span = &after[..end];
+        // Drop userinfo (`user:pass@host`) up to the LAST `@`: a password may hold an unencoded
+        // `/`, `?` or `#`, which would otherwise end the authority inside it and show the rest.
+        let host_start = span.rfind('@').map_or(0, |p| p + 1);
+        let tail = &span[host_start..];
+        let authority_end = host_start + tail.find(['/', '?', '#']).unwrap_or(tail.len());
+        let host = &span[host_start..authority_end];
+        out.push_str(&rest[..scheme_start]);
+        if scheme_start == i {
+            // No scheme letters: not a URL, keep the text as it is.
+            out.push_str("://");
+            rest = after;
+            continue;
+        }
+        out.push_str(&head[scheme_start..]);
+        out.push_str("://");
+        out.push_str(host);
+        if end > authority_end || host_start > 0 {
+            out.push_str("/…");
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Bidi controls / explicit directional format chars and the line/paragraph separators that
 /// `char::is_control()` (Cc-only) does not catch but that can still reorder or forge log lines.
 fn is_log_unsafe_format(c: char) -> bool {
@@ -1274,6 +1338,24 @@ mod security_tests {
             Some(bytes.as_slice())
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_error_text_strips_escapes_and_cuts_urls() {
+        let e =
+            "rpc said \u{1b}]52;c;QUJD\u{7} at https://u:pw@rpc.example/v2/KEY?k=KEY2 (\u{202e}x)";
+        let out = clean_error_text(e);
+        assert!(!out.chars().any(|c| c.is_control()), "{out:?}");
+        assert!(!out.contains('\u{202e}'), "{out:?}");
+        assert!(!out.contains("KEY") && !out.contains("u:pw"), "{out}");
+        assert!(out.contains("https://rpc.example/…"), "{out}");
+        // A control char between a scheme and its `://` cannot hide the URL from the redaction.
+        assert!(!clean_error_text("at https\u{1b}://h/KEY").contains("KEY"));
+        assert_eq!(
+            redact_urls("at http://[::1]:8545/KEY down"),
+            "at http://[::1]:8545/… down"
+        );
+        assert_eq!(redact_urls("no url here :// odd"), "no url here :// odd");
     }
 
     #[test]

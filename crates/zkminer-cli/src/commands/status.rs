@@ -366,7 +366,10 @@ pub async fn run(
         (Ok(_), 0) => Ok(()),
         (chain, code) => {
             if let Err(e) = &chain {
-                eprintln!("Error: {}", super::simulate::redact_urls(&format!("{e:#}")));
+                eprintln!(
+                    "Error: {}",
+                    zkminer_chain::programs::clean_error_text(&format!("{e:#}"))
+                );
             }
             use std::io::Write;
             let _ = std::io::stdout().flush();
@@ -409,7 +412,7 @@ fn status_json(
         },
         "chain": chain.as_ref().ok().map(ChainReport::json),
         "chain_error": chain.as_ref().err().map(|e| {
-            super::simulate::redact_urls(&format!("{e:#}"))
+            zkminer_chain::programs::clean_error_text(&format!("{e:#}"))
         }),
         "exit_code": exit_code,
     });
@@ -702,15 +705,18 @@ impl ChainReport {
 }
 
 /// A chain read's error as [`ChainReport`] keeps it (its whole context chain when `chain`, else
-/// its outer message), every URL cut to its scheme and host: an RPC client's error embeds the
-/// request URL, which carries the provider's API key, and the report is printed and served as JSON.
+/// its outer message), control characters stripped and every URL cut to its scheme and host: an
+/// RPC client's error embeds the request URL, which carries the provider's API key, and the RPC's
+/// own error message, and the report is printed and served as JSON.
 fn read_error(e: &anyhow::Error, chain: bool) -> String {
     let text = if chain {
         format!("{e:#}")
     } else {
         e.to_string()
     };
-    super::simulate::redact_urls(&text)
+    // An RPC's error text: no control characters (an RPC that lies could send terminal escapes
+    // to the operator's shell) and no URL past its host (the provider's key).
+    zkminer_chain::programs::clean_error_text(&text)
 }
 
 /// The chain's half of `zkminer status`: as `address` when given (a watch-only client: no key is
@@ -1162,5 +1168,17 @@ mod tests {
         c.exit = Err(read_error(&e, true));
         let v = c.json().to_string();
         assert!(!v.contains("KEY"), "{v}");
+    }
+
+    /// A lying RPC's error message reaches the text report with no terminal escapes.
+    #[test]
+    fn read_errors_carry_no_terminal_escapes() {
+        let e = anyhow::anyhow!("execution reverted: \u{1b}]52;c;QUFB\u{7}\u{1b}[2J")
+            .context("Failed to get ETH balance");
+        for chain in [false, true] {
+            let text = read_error(&e, chain);
+            assert!(!text.chars().any(char::is_control), "{text:?}");
+        }
+        assert!(read_error(&e, true).contains("]52;c;QUFB"));
     }
 }
