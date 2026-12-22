@@ -653,6 +653,16 @@ mod tests {
         assert!(!anything_proves(&rows));
     }
 
+    /// Each backend the miner serves is listed once, so each card has one row per zkVM.
+    #[test]
+    fn served_backends_lists_each_backend_once() {
+        let served = super::super::run::served_backends();
+        let mut unique = served.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(served.len(), unique.len(), "{served:?}");
+    }
+
     #[test]
     fn no_gpu_and_no_cpu_worker_is_one_row() {
         let rows = rows(

@@ -17342,7 +17342,10 @@ pub(crate) fn served_backends() -> Vec<&'static str> {
         .iter()
         .filter_map(|p| resolve_backend(p.id()))
         .collect();
-    out.dedup();
+    // Once each, in `ALL`'s order: RISC Zero's ids are not adjacent there (Groth16 first, the
+    // Keccak STARK ids last), so `dedup` alone listed it twice.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|b| seen.insert(*b));
     out
 }
 
