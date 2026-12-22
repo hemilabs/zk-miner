@@ -29,6 +29,16 @@
 //! and a crash (an NTSTATUS exit code, `0x80000000` and above) as `Signaled` with that code. The
 //! job's memory cap refuses a commit rather than killing: a hit with a non-zero exit is
 //! [`WitnessExecError::OomKilled`]. No thread affinity is needed (there is no `PR_SET_PDEATHSIG`).
+//!
+//! # SP1
+//! [`run_sp1_witness_execute`] runs the SP1 worker (`zkminer-prove-sp1`) in its own
+//! `--witness-execute` mode the same way: the same sandbox, channels, build handshake
+//! ([`witness_execute_build`] asks either binary) and typed exit codes, with the SP1 frames
+//! ([`Sp1WitnessExecuteRequest`](zkminer_prover_protocol::Sp1WitnessExecuteRequest) /
+//! [`Sp1WitnessExecuteResponse`]). What differs is the
+//! [`ExecFlavour`]: the binary, `pids.max` ([`ExecFlavour::pids_max`]: SP1's executor runs on a few
+//! runtime threads) and the memory cap the caller configures for it (`[witness]
+//! sp1_execute_memory_bytes`: SP1's gas pass keeps a trace ring of several GiB).
 
 #[cfg(target_os = "linux")]
 use std::io::Write;
@@ -47,12 +57,13 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use zkminer_prover_protocol::{
-    read_message, WitnessExecuteBuild, WitnessExecuteFailure, WitnessExecuteRequest,
-    WitnessExecuteResponse, EXECUTE_JOURNAL_MAX_BYTES, GUEST_EXIT_HALTED,
+    read_message, Sp1WitnessExecuteResponse, WitnessExecuteBuild, WitnessExecuteFailure,
+    WitnessExecuteRequest, WitnessExecuteResponse, EXECUTE_JOURNAL_MAX_BYTES, GUEST_EXIT_HALTED,
 };
 #[cfg(target_os = "linux")]
 use zkminer_prover_protocol::{
-    write_message, WITNESS_EXECUTE_ARG, WITNESS_EXECUTE_BUILD_ARG, WITNESS_EXECUTE_W_FD,
+    write_message, Sp1WitnessExecuteRequest, WITNESS_EXECUTE_ARG, WITNESS_EXECUTE_BUILD_ARG,
+    WITNESS_EXECUTE_W_FD,
 };
 #[cfg(target_os = "linux")]
 pub use zkminer_witness_sandbox::CgroupSpec;
@@ -64,7 +75,7 @@ use zkminer_witness_winsandbox::SandboxError;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{run_witness_execute, witness_execute_build, ExecSpec};
+pub use windows::{run_sp1_witness_execute, run_witness_execute, witness_execute_build, ExecSpec};
 
 /// How much of the end of the worker's stderr an error carries. Diagnostic only: it can hold guest
 /// text, so nothing may branch on it.
@@ -72,6 +83,39 @@ pub const LOG_TAIL_BYTES: usize = 16 * 1024;
 
 /// The largest response read. A real one is at most seven po2s (16..=22) of a 32 KiB journal each.
 const MAX_RESPONSE_BYTES: usize = 4 << 20;
+
+/// Which zkVM's execute worker a sandboxed execute runs, and what its sandbox must allow it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExecFlavour {
+    /// The risc0 CPU worker (`zkminer-prove-risc0-cpu`) with [`WitnessExecuteRequest`].
+    Risc0,
+    /// The SP1 worker (`zkminer-prove-sp1`) with
+    /// [`Sp1WitnessExecuteRequest`](zkminer_prover_protocol::Sp1WitnessExecuteRequest).
+    Sp1,
+}
+
+impl ExecFlavour {
+    /// The `pids.max` of the worker's cgroup (Linux; a Windows job is held to one process, whatever
+    /// its threads). risc0: two tasks (the main thread and the executor's segment thread) and slack.
+    /// SP1: the main thread (which runs the gas pass's workers), at most four blocking threads of
+    /// its runtime (the executor, and deferred-proof checks), and rayon's one (the ELF decoder's),
+    /// and slack. The worker cannot fork or exec under its seccomp profile either way; this bounds
+    /// what a hostile ELF could make the executor spawn.
+    pub const fn pids_max(self) -> u32 {
+        match self {
+            Self::Risc0 => 4,
+            Self::Sp1 => 8,
+        }
+    }
+
+    /// For logs and cgroup names.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Risc0 => "risc0",
+            Self::Sp1 => "sp1",
+        }
+    }
+}
 
 /// How a sandboxed witness execute failed.
 #[derive(Debug, thiserror::Error)]
@@ -174,6 +218,56 @@ pub fn run_witness_execute(
 ) -> Result<WitnessExecuteResponse, WitnessExecError> {
     let mut frame = Vec::new();
     write_message(&mut frame, req).map_err(|e| WitnessExecError::Request(e.to_string()))?;
+    run_execute_frame(
+        binary,
+        cgroup_root,
+        spec,
+        frame,
+        w_fd,
+        timeout,
+        |out, over, _peak| parse_response(req, out, over),
+    )
+}
+
+#[cfg(target_os = "linux")]
+/// [`run_witness_execute`] for an SP1 job: the SP1 worker (`zkminer-prove-sp1`) as `binary`, with
+/// [`ExecFlavour::Sp1`]'s `pids.max` in `spec` (and the memory cap configured for it), the SP1
+/// frames, and otherwise the same launch, channels, limits and errors.
+///
+/// Spawn from a long-lived thread: see the module docs.
+pub fn run_sp1_witness_execute(
+    binary: &Path,
+    cgroup_root: &Path,
+    spec: CgroupSpec,
+    req: &Sp1WitnessExecuteRequest,
+    w_fd: BorrowedFd,
+    timeout: Duration,
+) -> Result<Sp1WitnessExecuteResponse, WitnessExecError> {
+    let mut frame = Vec::new();
+    write_message(&mut frame, req).map_err(|e| WitnessExecError::Request(e.to_string()))?;
+    run_execute_frame(
+        binary,
+        cgroup_root,
+        spec,
+        frame,
+        w_fd,
+        timeout,
+        |out, over, peak| parse_sp1_response(out, over).map(|r| with_launcher_peak(r, peak)),
+    )
+}
+
+#[cfg(target_os = "linux")]
+/// One execute of `frame` in a fresh cgroup, its stdout judged by `parse` when the worker exits 0
+/// (given the cgroup's `memory.peak` too, which the worker cannot forge).
+fn run_execute_frame<T>(
+    binary: &Path,
+    cgroup_root: &Path,
+    spec: CgroupSpec,
+    frame: Vec<u8>,
+    w_fd: BorrowedFd,
+    timeout: Duration,
+    parse: impl FnOnce(&[u8], bool, Option<u64>) -> Result<T, String>,
+) -> Result<T, WitnessExecError> {
     let memory_max = spec.memory_max;
     let cgroup = Cgroup::create(cgroup_root, &spec)?;
     let run = run_in(&cgroup, binary, &[], frame, Some(w_fd), timeout);
@@ -203,7 +297,7 @@ pub fn run_witness_execute(
         });
     }
     match finished.status.code() {
-        Some(0) => parse_response(req, &finished.stdout, finished.stdout_overflowed)
+        Some(0) => parse(&finished.stdout, finished.stdout_overflowed, memory_peak)
             .map_err(|reason| WitnessExecError::MalformedOutput { reason, log_tail }),
         Some(code) => Err(WitnessExecError::Exit {
             code,
@@ -215,6 +309,18 @@ pub fn run_witness_execute(
             log_tail,
         }),
     }
+}
+
+/// An SP1 response with its peak no lower than the launcher's: the cgroup's `memory.peak` (Windows:
+/// the job's peak commit), which the process that ran the requester's guest cannot lower. The
+/// worker's own figure (its peak resident set, or working set) can only add to it: the claim gate
+/// charges the prove's execution beside the warm sp1-gpu-server by this.
+fn with_launcher_peak(
+    mut resp: Sp1WitnessExecuteResponse,
+    launcher_peak: Option<u64>,
+) -> Sp1WitnessExecuteResponse {
+    resp.peak_host_bytes = resp.peak_host_bytes.max(launcher_peak.unwrap_or(0));
+    resp
 }
 
 #[cfg(target_os = "linux")]
@@ -448,6 +554,52 @@ fn parse_response(
     Ok(resp)
 }
 
+/// The SP1 response in `stdout`: exactly one frame, and one the worker can have given.
+fn parse_sp1_response(
+    stdout: &[u8],
+    overflowed: bool,
+) -> Result<Sp1WitnessExecuteResponse, String> {
+    if overflowed {
+        return Err(format!("more than {MAX_RESPONSE_BYTES} bytes on stdout"));
+    }
+    let mut cursor = Cursor::new(stdout);
+    let resp: Sp1WitnessExecuteResponse =
+        read_message(&mut cursor).map_err(|e| format!("not an SP1 response frame: {e}"))?;
+    let rest = stdout.len() as u64 - cursor.position();
+    if rest != 0 {
+        return Err(format!("{rest} bytes after the response"));
+    }
+    validate_sp1_response(&resp)?;
+    Ok(resp)
+}
+
+/// Whether `resp` is a response the SP1 worker can have given: a usable build, the public values
+/// carried exactly when they fit the cap and hashing to their hash, some cycles.
+fn validate_sp1_response(resp: &Sp1WitnessExecuteResponse) -> Result<(), String> {
+    if !build_field_ok(&resp.sdk_version) || !build_field_ok(&resp.worker_version) {
+        return Err("the response names no usable executor build".to_string());
+    }
+    let len = resp.public_values_len as usize;
+    let fits = len <= EXECUTE_JOURNAL_MAX_BYTES;
+    if fits && resp.public_values.len() != len {
+        return Err(format!(
+            "{len} bytes of public values carried as {} bytes",
+            resp.public_values.len()
+        ));
+    }
+    if !fits && !resp.public_values.is_empty() {
+        return Err("public values over the cap were carried".to_string());
+    }
+    if fits && <[u8; 32]>::from(Sha256::digest(&resp.public_values)) != resp.public_values_sha256 {
+        return Err("the public values do not hash to their hash".to_string());
+    }
+    // Every execution runs at least one instruction.
+    if resp.cycles == 0 {
+        return Err("no cycles".to_string());
+    }
+    Ok(())
+}
+
 /// Whether `resp` is a response the worker can have given to `req`: a result per po2, in order, up to
 /// and including the first that did not halt with code 0 (and only then fewer than requested); each
 /// journal carried exactly when it fits the cap, and hashing to its hash; some cycles each.
@@ -631,6 +783,96 @@ mod tests {
         let mut r = result(16, b"j");
         r.cycles = 0;
         assert!(check(&req, vec![r]).is_err(), "no segment");
+    }
+
+    fn sp1_response(public_values: &[u8]) -> Sp1WitnessExecuteResponse {
+        Sp1WitnessExecuteResponse {
+            public_values: public_values.to_vec(),
+            public_values_len: public_values.len() as u32,
+            public_values_sha256: Sha256::digest(public_values).into(),
+            exit_code: 0,
+            cycles: 10_000,
+            peak_host_bytes: 1 << 20,
+            sdk_version: "sp1-sdk v6.0.0".into(),
+            worker_version: "0.1.0".into(),
+        }
+    }
+
+    /// The SP1 response: one frame, public values carried exactly when they fit and hashing to their
+    /// hash, some cycles, a build a bundle may record; a guest's non-zero exit is an answer.
+    #[test]
+    fn an_sp1_response_is_one_frame_that_holds_together() {
+        let resp = sp1_response(b"public values");
+        let mut frame = Vec::new();
+        write_message(&mut frame, &resp).unwrap();
+        assert_eq!(parse_sp1_response(&frame, false).unwrap(), resp);
+        // The launcher's peak stands whatever the worker reports below it; a higher report adds.
+        let low = Sp1WitnessExecuteResponse {
+            peak_host_bytes: 0,
+            ..resp.clone()
+        };
+        assert_eq!(
+            with_launcher_peak(low.clone(), Some(9 << 30)).peak_host_bytes,
+            9 << 30
+        );
+        assert_eq!(with_launcher_peak(low, None).peak_host_bytes, 0);
+        assert_eq!(
+            with_launcher_peak(resp.clone(), Some(1)).peak_host_bytes,
+            resp.peak_host_bytes.max(1)
+        );
+        assert!(parse_sp1_response(&frame, true).is_err(), "overflowed");
+        let mut extra = frame.clone();
+        extra.push(0);
+        assert!(parse_sp1_response(&extra, false)
+            .unwrap_err()
+            .contains("after the response"));
+        assert!(parse_sp1_response(&frame[..frame.len() - 1], false).is_err());
+        // A risc0 response is not an SP1 one.
+        let mut risc0 = Vec::new();
+        write_message(
+            &mut risc0,
+            &WitnessExecuteResponse {
+                image_id: [1; 32],
+                results: vec![result(16, b"j")],
+                sdk_version: "risc0-zkvm 3.2.0".into(),
+                worker_version: "0.1.0".into(),
+            },
+        )
+        .unwrap();
+        assert!(parse_sp1_response(&risc0, false).is_err());
+
+        let mut r = sp1_response(b"pv");
+        r.public_values_sha256[0] ^= 1;
+        assert!(validate_sp1_response(&r).is_err(), "wrong hash");
+        let mut r = sp1_response(b"pv");
+        r.public_values.pop();
+        assert!(validate_sp1_response(&r).is_err(), "short");
+        // Over the cap: length and hash only.
+        let mut r = sp1_response(b"");
+        r.public_values_len = EXECUTE_JOURNAL_MAX_BYTES as u32 + 1;
+        r.public_values_sha256 = [7; 32];
+        assert!(validate_sp1_response(&r).is_ok());
+        r.public_values = vec![0; 3];
+        assert!(validate_sp1_response(&r).is_err(), "carried over the cap");
+        let mut r = sp1_response(b"pv");
+        r.cycles = 0;
+        assert!(validate_sp1_response(&r).is_err(), "no cycles");
+        let mut r = sp1_response(b"pv");
+        r.sdk_version = "sp1\nsdk".into();
+        assert!(validate_sp1_response(&r).is_err(), "free text");
+        let mut r = sp1_response(b"");
+        r.exit_code = 1;
+        assert!(
+            validate_sp1_response(&r).is_ok(),
+            "a guest's exit code is answered"
+        );
+    }
+
+    #[test]
+    fn flavours_bound_their_workers_threads() {
+        assert_eq!(ExecFlavour::Risc0.pids_max(), 4);
+        assert!(ExecFlavour::Sp1.pids_max() > ExecFlavour::Risc0.pids_max());
+        assert_ne!(ExecFlavour::Risc0.name(), ExecFlavour::Sp1.name());
     }
 
     #[test]

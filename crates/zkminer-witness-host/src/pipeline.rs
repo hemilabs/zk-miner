@@ -4,9 +4,10 @@
 //!
 //! [`simulate_witness_job`] runs, in order:
 //!
-//! 1. **Static gates** (§5.3): the envelope decodes strictly; builder type 1 (WASM); the risc0
-//!    Groth16 proof system; a binding this host serves (FULL, FIELDS, the journal-prefix marker, NONE
-//!    only when assigned to this prover; never the SP1 proof-nonce marker); the limits within the
+//! 1. **Static gates** (§5.3): the envelope decodes strictly; builder type 1 (WASM); a proof system
+//!    served here (the risc0 ids, and `sp1.groth16.v1` when the host has an SP1 execute worker); a
+//!    binding this host serves (FULL, FIELDS, the journal-prefix marker, NONE only when assigned to
+//!    this prover; the SP1 proof-nonce marker for an SP1 job only); the limits within the
 //!    host's maxima (§7.1: `maxWitnessBytes` and `maxGuestCycles` reject, the builder-side limits
 //!    clamp); every capability provisioned by the broker; then run.rs's chain gates through
 //!    [`PipelineHooks::claimable`] (claimability `eth_call`, submission form, deployment, admission).
@@ -25,8 +26,16 @@
 //!    the sandboxed CPU worker run once at every po2 of the host's set, in its own cgroup, with
 //!    `maxGuestCycles` as its cycle cap. Every po2 must halt with 0 and commit the same journal of at
 //!    most 32,768 bytes, within `maxGuestCycles`, under an image id equal to `programId`.
+//!    An SP1 job ([`HostContext::sp1_execute`]) runs the SP1 worker's sandboxed execute once instead,
+//!    on `prefix ‖ W` (the journal-prefix marker) or on `W` with the job's proof nonce (the
+//!    proof-nonce marker: `getProofNonce(jobId, prover)`), `maxGuestCycles` in SP1 proving-cost units
+//!    (decision 4); it must exit 0 with public values of at most 32,768 bytes. Its one execution is
+//!    recorded at the pseudo-po2 [`SP1_PO2`]; its `programId` (the vkey hash) is checked when the ELF
+//!    is retained (and by the miner before the builder runs, `PipelineHooks::guest_elf`).
 //! 5. **Binding** (§7.2): the router's own check (`zkminer_chain::binding`) at every po2, with the
-//!    real prover address for prefix jobs.
+//!    real prover address for prefix jobs; for an SP1 job the journal part of it
+//!    (`check_statement_binding`: under the nonce marker FULL and FIELDS bind the whole journal, and
+//!    the seal's nonce word is the prove step's to check).
 //! 6. **Publish** (§15.1): the ELF retained under its image id, then the bundle record with every
 //!    field of §15.1, verified by the store against what was written, fsynced and renamed into place.
 //!
@@ -58,9 +67,10 @@ use std::time::{Duration, Instant};
 use alloy_primitives::{keccak256, Address, B256};
 use alloy_sol_types::SolValue;
 use sha2::{Digest, Sha256};
-use zkminer_chain::auction::risc_zero_groth16_v1_id;
+use zkminer_chain::auction::ProofSystem;
 use zkminer_chain::binding::{
-    check_journal_binding, marker, JOURNAL_PREFIX_MARKER, PROOF_NONCE_MARKER,
+    check_journal_binding, check_statement_binding, marker, proof_nonce, JOURNAL_PREFIX_MARKER,
+    PROOF_NONCE_MARKER,
 };
 use zkminer_chain::descriptor::compute_descriptor_hash;
 use zkminer_contracts::bindings::JobDescriptor;
@@ -68,10 +78,14 @@ use zkminer_contracts::bindings::JobDescriptor;
 use zkminer_prover::witness_exec::CgroupSpec;
 #[cfg(windows)]
 use zkminer_prover::witness_exec::ExecSpec;
-use zkminer_prover::witness_exec::{run_witness_execute, witness_execute_build, WitnessExecError};
+use zkminer_prover::witness_exec::{
+    run_sp1_witness_execute, run_witness_execute, witness_execute_build, ExecFlavour,
+    WitnessExecError,
+};
 use zkminer_prover_protocol::{
-    sys_rand, WitnessExecuteFailure, WitnessExecuteRequest, WitnessExecuteResponse,
-    GUEST_EXIT_HALTED, RISC0_JOB_PO2_MAX, RISC0_JOB_PO2_MIN,
+    sys_rand, Sp1WitnessExecuteRequest, Sp1WitnessExecuteResponse, WitnessExecuteFailure,
+    WitnessExecuteRequest, WitnessExecuteResponse, GUEST_EXIT_HALTED, RISC0_JOB_PO2_MAX,
+    RISC0_JOB_PO2_MIN,
 };
 use zkminer_witness::binding::{guest_input_prefix, input_sha256, MAX_JOURNAL_BYTES, PREFIX_BYTES};
 use zkminer_witness::bundle::{BundleV1, GuestExit, Po2Result, BUNDLE_FORMAT_VERSION};
@@ -93,9 +107,42 @@ use crate::abort::{AbortReason, AbortToken};
 use crate::builder_run::{run_builder_abortable, BuilderRun, WitnessSink};
 use crate::spawner::Spawner;
 
-/// risc0's image-id computation (or a lookup of ids the caller already verified): `None` when the
-/// bytes are not an ELF it knows.
-pub type ImageIdFn = Arc<dyn Fn(&[u8]) -> Option<B256> + Send + Sync>;
+/// An ELF's program id under a proof system, by its `proofSystemId`: risc0's image id for the
+/// risc0 ids, the vkey hash for the SP1 ids (or a lookup of ids the caller already verified).
+/// `None` when the bytes are not an ELF of that system, the system is not served here, or the id
+/// cannot be derived now. The store's ELF checks take it bound to one system ([`program_id_for`]).
+pub type ProgramIdFn = Arc<dyn Fn(B256, &[u8]) -> Option<B256> + Send + Sync>;
+/// `f` for the ELFs of `proof_system_id`'s programs, as the store's ELF checks take it.
+pub fn program_id_for(
+    f: &ProgramIdFn,
+    proof_system_id: B256,
+) -> impl Fn(&[u8]) -> Option<B256> + '_ {
+    move |elf| f(proof_system_id, elf)
+}
+
+/// [`Store::verify_with_elf`] with the ELF checked under the proof system the record names (a
+/// format-2 record: `risczero.groth16.v1`). The record is read first to learn it; a record that
+/// names another system by the time it is verified (replaced in between) is corrupt.
+pub fn verify_bundle(
+    store: &Store,
+    r: &BundleRef,
+    program_id_fn: &ProgramIdFn,
+) -> Result<(BundleV1, Vec<u8>), StoreError> {
+    let ps = store.read(r, &descriptor_hash_of_abi)?.proof_system_id;
+    let (record, elf) = store.verify_with_elf(
+        r,
+        &descriptor_hash_of_abi,
+        &program_id_for(program_id_fn, ps),
+    )?;
+    if record.proof_system_id != ps {
+        return Err(StoreError::Corrupt {
+            defect: zkminer_witness_store::Defect::FormatVersion,
+            path: store.root().join(format!("v{}", r.version)),
+        });
+    }
+    Ok((record, elf))
+}
+
 /// The eviction value of an unpinned bundle (lowest evicted first, §15.2).
 pub type EvictionValueFn = Arc<dyn Fn(&BundleMeta) -> u64 + Send + Sync>;
 /// A hook's answer.
@@ -106,6 +153,27 @@ pub type HookFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 4 << 20;
 /// Wall clock of one sandboxed execute (every po2 of the host's set).
 pub const DEFAULT_EXECUTE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The rate, in SP1 proving-cost units per second, an SP1 job's sandboxed execute is assumed to
+/// reach at least: the portable executor with gas metering, at the simulation's low CPU weight
+/// beside proofs that keep the CPUs busy (measured well above this; kept low on purpose).
+pub const SP1_CONSERVATIVE_EXECUTE_UNITS_PER_SEC: u64 = 5_000_000;
+
+/// The longest wall clock an SP1 job's execute gets, however large its cap: at
+/// [`SP1_CONSERVATIVE_EXECUTE_UNITS_PER_SEC`] it covers [`MAX_HOST_GUEST_CYCLES`].
+pub const SP1_MAX_EXECUTE_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// The wall clock of an SP1 job's execute under the cap `max_guest_cycles` (proving-cost units):
+/// `base`, or the time the cap takes at [`SP1_CONSERVATIVE_EXECUTE_UNITS_PER_SEC`] when that is
+/// longer, at most [`SP1_MAX_EXECUTE_TIMEOUT`] (or `base` when that is longer). With it, whether a
+/// guest within its cap could have finished in time: only then is a timeout the guest's own doing
+/// (the host advertised that cap, so running out of time below it is the host's).
+pub fn sp1_execute_timeout(max_guest_cycles: u64, base: Duration) -> (Duration, bool) {
+    let need =
+        Duration::from_secs(max_guest_cycles.div_ceil(SP1_CONSERVATIVE_EXECUTE_UNITS_PER_SEC));
+    let timeout = need.max(base).min(SP1_MAX_EXECUTE_TIMEOUT.max(base));
+    (timeout, need <= timeout)
+}
 /// The most `maxGuestCycles` a host admits when its configuration names no maximum and nothing
 /// lower is derived from its cards (the miner's own derivation is capped here too).
 pub const MAX_HOST_GUEST_CYCLES: u64 = 1 << 34;
@@ -133,15 +201,17 @@ pub fn host_maxima(
 }
 
 /// The `pids.max` of an execute cgroup: the worker runs in two tasks (its main thread and the
-/// executor's segment thread); the rest is slack.
-pub const EXECUTE_PIDS_MAX: u32 = 4;
+/// executor's segment thread); the rest is slack. The SP1 worker's: [`SP1_EXECUTE_PIDS_MAX`].
+pub const EXECUTE_PIDS_MAX: u32 = ExecFlavour::Risc0.pids_max();
+/// The `pids.max` of an SP1 execute cgroup ([`ExecFlavour::pids_max`]): a few runtime threads.
+pub const SP1_EXECUTE_PIDS_MAX: u32 = ExecFlavour::Sp1.pids_max();
 /// The `cpu.weight` of simulation sandboxes (§10.2: a low-priority cgroup).
 pub const SIMULATION_CPU_WEIGHT: u32 = 20;
 /// [`SIMULATION_CPU_WEIGHT`] on a Windows job object's CPU weight scale (1–9, 5 the default):
 /// low priority, as a fifth of a cgroup's default 100 is.
 pub const SIMULATION_CPU_WEIGHT_WINDOWS: u32 = 2;
 /// `memory.max` of the execute worker's build handshake (it loads its binary and answers).
-const EXECUTE_BUILD_MEMORY_BYTES: u64 = 256 << 20;
+pub(crate) const EXECUTE_BUILD_MEMORY_BYTES: u64 = 256 << 20;
 /// The longest diagnostic text a [`Skip`] carries.
 pub const MAX_DETAIL_BYTES: usize = 4_096;
 /// How often a fired abort token re-sends `cgroup.kill` until the execute worker is gone (the
@@ -182,11 +252,87 @@ pub struct HostContext {
     /// The largest builder artifact this host reads (the broker also caps it at its
     /// `[artifacts] max_builder_bytes`).
     pub max_artifact_bytes: u64,
-    /// Verifies the guest ELF's image id when it is retained ([`Store::put_elf`]). CPU-heavy for a
-    /// real computation: it runs on a blocking thread.
-    pub image_id_fn: ImageIdFn,
+    /// Verifies the guest ELF's program id under the job's proof system when it is retained
+    /// ([`Store::put_elf`]). CPU-heavy for a real computation: it runs on a blocking thread.
+    pub program_id_fn: ProgramIdFn,
     /// Which unpinned bundles go first when the store needs room for a new one.
     pub eviction_value: EvictionValueFn,
+    /// The SP1 execute worker, when this host serves `sp1.groth16.v1` witness jobs: `None` refuses
+    /// them at the static gates. For an SP1 job [`HostContext::worker_builds`] are the SP1 prove
+    /// workers' ([`sp1_build_id`]), and `po2s`, `cycle_judging`'s po2s and the risc0 execute worker
+    /// are not used.
+    pub sp1_execute: Option<Sp1Execute>,
+}
+
+/// The SP1 execute worker of a host that serves SP1 witness jobs: `zkminer-prove-sp1` in its
+/// `--witness-execute` mode, in the execute worker's sandbox with [`ExecFlavour::Sp1`]'s limits.
+#[derive(Debug, Clone)]
+pub struct Sp1Execute {
+    pub binary: PathBuf,
+    /// Its build id from its handshake before any guest ran in it
+    /// ([`execute_worker_build_of`] with [`ExecFlavour::Sp1`]); a response naming another build
+    /// skips the job, as for risc0.
+    pub build: String,
+    /// `memory.max` of one execute (`[witness] sp1_execute_memory_bytes`).
+    pub memory_bytes: u64,
+    /// The SP1 prove workers' guest-memory limit
+    /// (`zkminer_prover::memory::sp1_prove_worker_memory_limit`). The execute runs under
+    /// [`Sp1Execute::simulation_guest_limit`], which is at most this.
+    pub guest_memory_limit: u64,
+}
+
+impl Sp1Execute {
+    /// SP1's own guest-memory limit for the execute ([`Sp1WitnessExecuteRequest::memory_limit`])
+    /// and the one its bundle records: [`sp1_simulation_guest_limit`] of the sandbox's cap and
+    /// the prove workers' limit.
+    pub fn simulation_guest_limit(&self) -> u64 {
+        sp1_simulation_guest_limit(self.memory_bytes, self.guest_memory_limit)
+    }
+}
+
+/// The smallest guest-memory limit an SP1 execute is given, however small its sandbox's cap.
+pub const SP1_MIN_SIMULATION_GUEST_LIMIT_BYTES: u64 = 1 << 30;
+
+/// The guest-memory limit an SP1 simulation runs under, in a sandbox capped at `memory_max`, for
+/// prove workers whose limit is `prove_limit`: the prove workers' limit, lowered so the sandbox
+/// holds it beside the trace ring ([`SP1_EXECUTE_RING_HEADROOM_BYTES`]), and never below
+/// [`SP1_MIN_SIMULATION_GUEST_LIMIT_BYTES`].
+///
+/// So a guest that grows past what this host can simulate is stopped by SP1 in-band
+/// (`TooMuchMemory`, a guest fault) before the sandbox's cap kills it, and an OOM kill stays the
+/// guest's: a spin-then-allocate guest earns a bounded guest failure, not an unbounded run of
+/// unblamed host-limit verdicts. A guest the simulation accepts the prove worker accepts too: its
+/// execution before the proof runs under its own limit, which is at least this (the bundle
+/// records this limit, and a bundle recording more than the prove workers have now is simulated
+/// again). Guests needing more are declined here until `[witness] sp1_execute_memory_bytes`
+/// holds the prove workers' limit plus the ring.
+pub fn sp1_simulation_guest_limit(memory_max: u64, prove_limit: u64) -> u64 {
+    prove_limit
+        .min(memory_max.saturating_sub(SP1_EXECUTE_RING_HEADROOM_BYTES))
+        .max(SP1_MIN_SIMULATION_GUEST_LIMIT_BYTES.min(prove_limit))
+        .max(1)
+}
+
+/// The po2 an SP1 bundle records its one execution at: SP1 shards on its own, so there is one
+/// execution, which every SP1 card proves (a bundle's results are keyed by po2).
+pub const SP1_PO2: u8 = 0;
+
+/// The host peak an SP1 execute is charged by: the launcher's figure, or the worker's if higher
+/// (`with_launcher_peak`), and the sandbox's cap when neither measured anything. Never 0, which the
+/// claim gate would read as 'unknown, do not gate' and so skip the check that the prove's execution
+/// fits beside the warm sp1-gpu-server.
+pub fn sp1_execute_peak(measured: u64, memory_cap: u64) -> u64 {
+    if measured == 0 {
+        memory_cap
+    } else {
+        measured
+    }
+}
+
+/// Whether `proof_system_id` is one whose witness jobs the SP1 workers execute and prove:
+/// `sp1.groth16.v1` (never `sp1.plonk.v1`, not served).
+pub fn is_sp1_proof_system(proof_system_id: B256) -> bool {
+    ProofSystem::from_id(proof_system_id) == Some(ProofSystem::Sp1Groth16)
 }
 
 /// How the execute step judges `maxGuestCycles` (§7.1: over the po2s the prover may use).
@@ -264,12 +410,36 @@ pub trait PipelineHooks: Send + Sync {
     /// when the guest halted within the cap, `None` when it went over. Called for every po2 that ran
     /// to either outcome, before the verdict.
     fn executed_po2(&self, _po2: u8, _cycles: Option<u64>) {}
+
+    /// Right before an SP1 job's sandboxed execute (after the ELF, its vkey and the builder): what
+    /// is held for that execute alone, such as the host RAM its sandbox may take on the
+    /// dispatcher's ledger, dropped as soon as the execute ends. `Err` skips the job with that
+    /// verdict.
+    fn sp1_execute_charge(&self) -> Result<ExecuteCharge, (SkipReason, String)> {
+        Ok(None)
+    }
 }
+
+/// What [`PipelineHooks::sp1_execute_charge`] holds for one execute (dropped when it ends).
+pub type ExecuteCharge = Option<Box<dyn Send>>;
 
 /// The build id a witness bundle records for a risc0 worker: its SDK and worker versions as its
 /// `Hello` (or a witness execute's response) names them.
 pub fn risc0_build_id(sdk_version: &str, worker_version: &str) -> String {
     format!("risc0/{sdk_version}/{worker_version}")
+}
+
+/// [`risc0_build_id`] for the SP1 worker: `sp1/<sdk>/<worker>`.
+pub fn sp1_build_id(sdk_version: &str, worker_version: &str) -> String {
+    format!("sp1/{sdk_version}/{worker_version}")
+}
+
+/// The build id of an execute worker of `flavour` ([`risc0_build_id`], [`sp1_build_id`]).
+pub fn execute_build_id(flavour: ExecFlavour, sdk_version: &str, worker_version: &str) -> String {
+    match flavour {
+        ExecFlavour::Risc0 => risc0_build_id(sdk_version, worker_version),
+        ExecFlavour::Sp1 => sp1_build_id(sdk_version, worker_version),
+    }
 }
 
 /// Where in the pipeline a job was skipped.
@@ -426,8 +596,8 @@ pub struct Simulated {
     pub limits: Limits,
     pub builder: BuilderStats,
     pub timings: Timings,
-    /// The execute worker's build ([`risc0_build_id`]), which the bundle records with the prove
-    /// workers'.
+    /// The execute worker's build ([`risc0_build_id`], or [`sp1_build_id`] for an SP1 job), which
+    /// the bundle records with the prove workers'.
     pub execute_build: String,
 }
 
@@ -534,7 +704,13 @@ struct Gated {
     envelope: Envelope,
     limits: Limits,
     prefix: Option<[u8; PREFIX_BYTES]>,
+    /// The host's po2 set (risc0), or `[SP1_PO2]` (SP1).
     po2s: Vec<u8>,
+    /// An SP1 job's execute worker; `None` for a risc0 job.
+    sp1: Option<Sp1Execute>,
+    /// The proof nonce of an SP1 job under the proof-nonce marker
+    /// (`getProofNonce(jobId, prover).limbs`): what it executes and is proven with.
+    proof_nonce: Option<[u32; 4]>,
 }
 
 /// How an envelope error is judged: malformed bytes, or well-formed but out of range.
@@ -556,18 +732,39 @@ pub fn envelope_reason(e: &EnvelopeError) -> SkipReason {
 }
 
 /// Whether this host serves the job's binding (§5.3): FULL, FIELDS and the journal-prefix marker;
-/// NONE (no `expectedJournalHash`, with or without the prefix) only when the job is assigned to this
-/// prover; never the SP1 proof-nonce marker, which binds a seal this host does not produce.
+/// NONE (no `expectedJournalHash`, with or without a marker) only when the job is assigned to this
+/// prover; the SP1 proof-nonce marker only for an SP1 job (the seal it binds is an SP1 proof's,
+/// proven with the job's nonce), never for a risc0 one.
 pub fn binding_served(d: &JobDescriptor, prover: Address) -> Result<(), &'static str> {
     match marker(d.journalFields) {
         None | Some(JOURNAL_PREFIX_MARKER) => {}
-        Some(PROOF_NONCE_MARKER) => return Err("the SP1 proof-nonce marker"),
+        Some(PROOF_NONCE_MARKER) if is_sp1_proof_system(d.proofSystemId) => {}
+        Some(PROOF_NONCE_MARKER) => {
+            return Err("the SP1 proof-nonce marker on a job that is not an SP1 one")
+        }
         Some(_) => return Err("an unknown journalFields marker"),
     }
     if d.expectedJournalHash == B256::ZERO && d.assignedProver != prover {
         return Err("a NONE binding not assigned to this prover");
     }
     Ok(())
+}
+
+/// Whether witness jobs of `proof_system_id` are served (§5.3): the risc0 ids, whose guest is
+/// executed and proven by the risc0 workers: `risczero.groth16.v1`, the Keccak STARK id
+/// `risczero.keccak-stark.v1.r2` and the hybrid `risczero.groth16+keccak-stark.v1.r2` (one image
+/// id, one execution; only the proof's ending differs); and `sp1.groth16.v1`, executed and proven by
+/// the SP1 workers (on a host with an SP1 execute worker, [`HostContext::sp1_execute`]).
+pub fn proof_system_served(proof_system_id: B256) -> bool {
+    matches!(
+        ProofSystem::from_id(proof_system_id),
+        Some(
+            ProofSystem::Risc0Groth16
+                | ProofSystem::Risc0KeccakStark
+                | ProofSystem::Risc0Hybrid
+                | ProofSystem::Sp1Groth16
+        )
+    )
 }
 
 /// The host's po2 set, sorted and unique, each a job po2 the worker accepts.
@@ -597,14 +794,19 @@ async fn static_gates(
     const S: Step = Step::StaticGates;
     let token = hooks.abort_token();
     let skip = |r, d: &str| Skip::new(r, S, d);
-    let po2s = host_po2s(&ctx.po2s).map_err(|e| skip(SkipReason::HostInternal, &e))?;
+    let d = job.descriptor;
+    let sp1_job = is_sp1_proof_system(d.proofSystemId);
+    let po2s = if sp1_job {
+        vec![SP1_PO2]
+    } else {
+        host_po2s(&ctx.po2s).map_err(|e| skip(SkipReason::HostInternal, &e))?
+    };
     if !(14..=18).contains(&ctx.keccak_po2) {
         return Err(skip(
             SkipReason::HostInternal,
             "the keccak po2 is outside 14..=18",
         ));
     }
-    let d = job.descriptor;
     if compute_descriptor_hash(d) != job.descriptor_hash {
         return Err(skip(
             SkipReason::HostInternal,
@@ -618,15 +820,36 @@ async fn static_gates(
             "only builder type 1 (WASM) is served",
         ));
     }
-    if d.proofSystemId != risc_zero_groth16_v1_id() {
+    if !proof_system_served(d.proofSystemId) {
         return Err(skip(
             SkipReason::UnsupportedProofSystem,
-            "only risczero.groth16.v1 is served",
+            "only risczero.groth16.v1, risczero.keccak-stark.v1.r2, \
+             risczero.groth16+keccak-stark.v1.r2 and sp1.groth16.v1 are served",
         ));
     }
+    let sp1 = match (sp1_job, &ctx.sp1_execute) {
+        (false, _) => None,
+        (true, Some(e)) => Some(e.clone()),
+        (true, None) => {
+            return Err(skip(
+                SkipReason::UnsupportedProofSystem,
+                "sp1.groth16.v1 is not served here: this host has no SP1 execute worker",
+            ))
+        }
+    };
     binding_served(d, job.prover).map_err(|why| skip(SkipReason::UnsupportedBinding, why))?;
     let limits = effective_limits(&envelope.job.limits, &ctx.host_maxima)
         .map_err(|e| skip(SkipReason::LimitsAboveHostMaxima, &e.to_string()))?;
+    // An SP1 guest cannot run in zero cycles, and the execute worker refuses a cap of 0 as a bad
+    // request (which is no one's fault, so retried): the job's own defect, judged here before any
+    // builder, ELF or vkey work. (A risc0 job with the same cap ends at its execute as
+    // GuestCyclesAboveLimit, also the caller's; that path is unchanged.)
+    if sp1.is_some() && limits.maxGuestCycles == 0 {
+        return Err(skip(
+            SkipReason::EnvelopeOutOfRange,
+            "maxGuestCycles is 0: no SP1 guest runs within it",
+        ));
+    }
     if envelope.capabilities.iter().any(|c| {
         matches!(
             c,
@@ -666,11 +889,16 @@ async fn static_gates(
         .await?
         .map_err(|r| skip(r, "the chain gates (run.rs)"))?;
     let prefix = guest_input_prefix(d.journalFields, job.job_id, job.prover);
+    // The nonce the router holds the seal's word to, on the router proxy the job is on.
+    let proof_nonce = (sp1.is_some() && marker(d.journalFields) == Some(PROOF_NONCE_MARKER))
+        .then(|| proof_nonce(job.chain_id, job.router, job.job_id, job.prover).1);
     Ok(Gated {
         envelope,
         limits,
         prefix,
         po2s,
+        sp1,
+        proof_nonce,
     })
 }
 
@@ -1043,14 +1271,98 @@ pub fn check_execution(
     Ok(first.journal.clone())
 }
 
-/// How an execute that produced no response is judged.
-fn execute_reason(e: &WitnessExecError) -> SkipReason {
+/// Checks an SP1 execute response against the job (§5.2 steps 6–7, as [`check_execution`] for risc0):
+/// the guest exited with 0, cost at most `maxGuestCycles` (SP1 proving-cost units), and committed
+/// public values of at most 32,768 bytes, carried in full and hashing to what the worker reported.
+/// There is no image id to compare: the vkey hash is checked against `programId` when the ELF is
+/// retained. Returns the journal (the public values).
+pub fn check_execution_sp1(
+    resp: &Sp1WitnessExecuteResponse,
+    max_guest_cycles: u64,
+) -> Result<Vec<u8>, (SkipReason, String)> {
+    if resp.exit_code != 0 {
+        return Err((
+            SkipReason::GuestFailed,
+            format!("the guest exited with code {}", resp.exit_code),
+        ));
+    }
+    if !cycles::within_limit([resp.cycles], max_guest_cycles) {
+        return Err((
+            SkipReason::GuestCyclesAboveLimit,
+            format!(
+                "{} SP1 proving-cost units, maxGuestCycles {max_guest_cycles}",
+                resp.cycles
+            ),
+        ));
+    }
+    if resp.public_values_len as usize > MAX_JOURNAL_BYTES {
+        return Err((
+            SkipReason::JournalTooLarge,
+            format!("a {}-byte journal", resp.public_values_len),
+        ));
+    }
+    if resp.public_values.len() != resp.public_values_len as usize
+        || <[u8; 32]>::from(Sha256::digest(&resp.public_values)) != resp.public_values_sha256
+    {
+        return Err((
+            SkipReason::HostInternal,
+            "the SP1 execute's public values are not what it reported".to_string(),
+        ));
+    }
+    Ok(resp.public_values.clone())
+}
+
+/// What an SP1 execute's sandbox holds beside the guest's own memory: the gas pass's trace ring
+/// (SP1's default two slots of `GAS_TRACE_CHUNK_THRESHOLD` = 2^27 16-byte values, 2 GiB each, the
+/// options `witness_execute_opts` fixes), the chunk being filled, and the executor and program.
+pub const SP1_EXECUTE_RING_HEADROOM_BYTES: u64 = 7 << 30;
+
+/// Whether an SP1 sandbox's cap (`memory_max`) can hold a guest up to the execute's guest-memory
+/// limit ([`sp1_simulation_guest_limit`]) beside the trace ring. When it cannot (only a cap below
+/// the ring plus [`SP1_MIN_SIMULATION_GUEST_LIMIT_BYTES`]), an OOM kill may be of a guest SP1's
+/// limit would have let run: this host's limit, not the guest's doing.
+pub fn sp1_sandbox_holds_guest_limit(memory_max: u64, guest_memory_limit: u64) -> bool {
+    memory_max >= guest_memory_limit.saturating_add(SP1_EXECUTE_RING_HEADROOM_BYTES)
+}
+
+/// How an execute (of `flavour`'s worker) that produced no response is judged. `guest_memory_limit`
+/// is an SP1 execute's [`Sp1Execute::guest_memory_limit`].
+fn execute_reason(
+    flavour: ExecFlavour,
+    e: &WitnessExecError,
+    guest_memory_limit: Option<u64>,
+) -> SkipReason {
     use WitnessExecuteFailure as F;
     match e {
-        // The guest's cycles are capped by `maxGuestCycles`: running out of the operator's time or
-        // memory is this host's resources, not the job.
-        WitnessExecError::Timeout { .. } | WitnessExecError::OomKilled { .. } => {
+        // A risc0 guest's cycles are capped by `maxGuestCycles` and its memory by its address space
+        // and segments: running out of the operator's time or memory is this host's resources,
+        // not the job.
+        WitnessExecError::Timeout { .. } | WitnessExecError::OomKilled { .. }
+            if flavour == ExecFlavour::Risc0 =>
+        {
             SkipReason::ProveResources
+        }
+        // An SP1 guest's are not: the executor stops it only at twice its cost cap in instructions,
+        // precompile-heavy instructions cost the host far more time each, and the memory it touches
+        // grows with what it runs (SP1's own limit stops it in-band first only when the sandbox's
+        // cap is the larger). A guest that runs the sandbox out of time or memory within its cap
+        // did so by its own workload: judged as a guest failure (retried once, then the caller's),
+        // not retried as this host's resources. The pipeline gives an SP1 execute the time its cap
+        // takes at a conservative rate ([`sp1_execute_timeout`]), and judges a timeout the host's
+        // when that time did not fit its bound.
+        // The execute's guest-memory limit is lowered to what the cap holds beside the trace ring
+        // (`sp1_simulation_guest_limit`), so SP1 stops a guest in-band before the cap kills it and
+        // an OOM kill is the guest's. Only a cap too small to hold even the smallest limit and the
+        // ring (`[witness] sp1_execute_memory_bytes` below about 8 GiB) is this host's limit:
+        // looked at again only when the host changes.
+        WitnessExecError::OomKilled { memory_max, .. }
+            if guest_memory_limit
+                .is_some_and(|g| !sp1_sandbox_holds_guest_limit(*memory_max, g)) =>
+        {
+            SkipReason::LimitsAboveHostMaxima
+        }
+        WitnessExecError::Timeout { .. } | WitnessExecError::OomKilled { .. } => {
+            SkipReason::GuestFailed
         }
         WitnessExecError::Exit {
             failure: Some(f), ..
@@ -1087,6 +1399,57 @@ pub async fn execute_worker_build(
     cgroup_root: &Path,
     timeout: Duration,
 ) -> Result<String, String> {
+    execute_worker_build_of(ExecFlavour::Risc0, binary, cgroup_root, timeout).await
+}
+
+/// [`execute_worker_build`] for the execute worker of `flavour` (the SP1 worker for
+/// [`ExecFlavour::Sp1`], in its flavour's cgroup limits), named by [`execute_build_id`].
+pub async fn execute_worker_build_of(
+    flavour: ExecFlavour,
+    binary: &Path,
+    cgroup_root: &Path,
+    timeout: Duration,
+) -> Result<String, String> {
+    let build = execute_worker_build_frame(flavour, binary, cgroup_root, timeout).await?;
+    let id = execute_build_id(flavour, &build.sdk_version, &build.worker_version);
+    check_execute_build_flavour(flavour, &id).map_err(|e| format!("{} {e}", binary.display()))?;
+    Ok(id)
+}
+
+/// Refuses a build id ([`execute_build_id`]) whose SDK is not `flavour`'s executor (the error reads
+/// after the binary's path): both workers
+/// answer the same build handshake, so a binary of the other zkVM would otherwise be taken for
+/// this one, and every job it is handed would be skipped with nothing naming the mix-up.
+pub fn check_execute_build_flavour(flavour: ExecFlavour, id: &str) -> Result<(), String> {
+    let (prefix, worker, key) = match flavour {
+        ExecFlavour::Risc0 => (
+            "risc0/risc0-zkvm ",
+            "the risc0 execute worker",
+            "[witness] execute_binary to zkminer-prove-risc0-cpu",
+        ),
+        ExecFlavour::Sp1 => (
+            "sp1/sp1-sdk ",
+            "the SP1 worker",
+            "[witness] sp1_execute_binary to zkminer-prove-sp1",
+        ),
+    };
+    if id.starts_with(prefix) {
+        Ok(())
+    } else {
+        Err(format!(
+            "is not {worker}: its execute mode names {id} (set {key})"
+        ))
+    }
+}
+
+/// The build handshake of `binary` (an execute worker of `flavour`) on a thread of its own: what
+/// [`execute_worker_build_of`] names.
+async fn execute_worker_build_frame(
+    flavour: ExecFlavour,
+    binary: &Path,
+    cgroup_root: &Path,
+    timeout: Duration,
+) -> Result<zkminer_prover_protocol::WitnessExecuteBuild, String> {
     static N: AtomicU64 = AtomicU64::new(0);
     #[cfg(target_os = "linux")]
     let spec = CgroupSpec {
@@ -1096,10 +1459,13 @@ pub async fn execute_worker_build(
             N.fetch_add(1, Ordering::Relaxed)
         ),
         memory_max: EXECUTE_BUILD_MEMORY_BYTES,
-        pids_max: EXECUTE_PIDS_MAX,
+        pids_max: flavour.pids_max(),
         cpu_max: None,
         cpu_weight: SIMULATION_CPU_WEIGHT,
     };
+    // Windows: a job is held to one process, whatever its threads.
+    #[cfg(windows)]
+    let _ = flavour;
     #[cfg(windows)]
     let spec = ExecSpec {
         name: format!(
@@ -1121,11 +1487,9 @@ pub async fn execute_worker_build(
             let _ = (root, tx.send(witness_execute_build(&binary, spec, timeout)));
         })
         .map_err(|e| format!("spawning the execute build thread: {e}"))?;
-    let build = rx
-        .await
+    rx.await
         .map_err(|_| "the execute build thread is gone".to_string())?
-        .map_err(|e| format!("{e}"))?;
-    Ok(risc0_build_id(&build.sdk_version, &build.worker_version))
+        .map_err(|e| format!("{e}"))
 }
 
 /// Why an execute produced no response: the verdict the pipeline gives it, and what the worker's
@@ -1158,41 +1522,145 @@ async fn execute(
     cgroup_name: String,
     timeout: Duration,
 ) -> Result<WitnessExecuteResponse, ExecuteFailed> {
+    let binary = ctx.execute_binary.clone();
+    execute_in(
+        token,
+        ctx.cgroup_root.clone(),
+        cgroup_name,
+        ctx.execute_memory_bytes,
+        ExecFlavour::Risc0,
+        None,
+        move |sandbox| {
+            #[cfg(target_os = "linux")]
+            let r = run_witness_execute(
+                &binary,
+                &sandbox.root,
+                sandbox.spec,
+                &req,
+                w.as_fd(),
+                timeout,
+            );
+            #[cfg(windows)]
+            let r = run_witness_execute(
+                &binary,
+                sandbox.spec,
+                &req,
+                w.as_handle(),
+                timeout,
+                &sandbox.cancel,
+            );
+            drop(w);
+            r
+        },
+    )
+    .await
+}
+
+/// [`execute`] for an SP1 job: the SP1 worker of `sp1`, with its frames and its limits.
+async fn execute_sp1(
+    sp1: &Sp1Execute,
+    cgroup_root: &Path,
+    token: &AbortToken,
+    req: Sp1WitnessExecuteRequest,
+    w: File,
+    cgroup_name: String,
+    timeout: Duration,
+) -> Result<Sp1WitnessExecuteResponse, ExecuteFailed> {
+    let binary = sp1.binary.clone();
+    execute_in(
+        token,
+        cgroup_root.to_path_buf(),
+        cgroup_name,
+        sp1.memory_bytes,
+        ExecFlavour::Sp1,
+        Some(sp1.simulation_guest_limit()),
+        move |sandbox| {
+            #[cfg(target_os = "linux")]
+            let r = run_sp1_witness_execute(
+                &binary,
+                &sandbox.root,
+                sandbox.spec,
+                &req,
+                w.as_fd(),
+                timeout,
+            );
+            #[cfg(windows)]
+            let r = run_sp1_witness_execute(
+                &binary,
+                sandbox.spec,
+                &req,
+                w.as_handle(),
+                timeout,
+                &sandbox.cancel,
+            );
+            drop(w);
+            r
+        },
+    )
+    .await
+}
+
+/// What one execute runs in: on Linux a cgroup of its own under `root`, on Windows a job object
+/// whose waiter kills it once `cancel` is set.
+struct ExecSandbox {
+    #[cfg(target_os = "linux")]
+    root: PathBuf,
+    #[cfg(target_os = "linux")]
+    spec: CgroupSpec,
+    #[cfg(windows)]
+    spec: ExecSpec,
+    #[cfg(windows)]
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Runs one sandboxed execute (`run`, given its sandbox) on a thread of its own (the worker's
+/// `PR_SET_PDEATHSIG` is tied to the spawning thread, which stays until the worker is gone), killing
+/// its cgroup (Windows: its job) when the token fires.
+async fn execute_in<T: Send + 'static>(
+    token: &AbortToken,
+    cgroup_root: PathBuf,
+    cgroup_name: String,
+    memory_max: u64,
+    flavour: ExecFlavour,
+    guest_memory_limit: Option<u64>,
+    run: impl FnOnce(ExecSandbox) -> Result<T, WitnessExecError> + Send + 'static,
+) -> Result<T, ExecuteFailed> {
+    let pids_max = flavour.pids_max();
     const S: Step = Step::Execute;
     #[cfg(target_os = "linux")]
-    let kill_path = ctx.cgroup_root.join(&cgroup_name).join("cgroup.kill");
+    let kill_path = cgroup_root.join(&cgroup_name).join("cgroup.kill");
     #[cfg(target_os = "linux")]
-    let spec = CgroupSpec {
-        name: cgroup_name,
-        memory_max: ctx.execute_memory_bytes,
-        pids_max: EXECUTE_PIDS_MAX,
-        cpu_max: None,
-        cpu_weight: SIMULATION_CPU_WEIGHT,
+    let sandbox = ExecSandbox {
+        root: cgroup_root,
+        spec: CgroupSpec {
+            name: cgroup_name,
+            memory_max,
+            pids_max,
+            cpu_max: None,
+            cpu_weight: SIMULATION_CPU_WEIGHT,
+        },
     };
-    // Windows: no cgroup to kill by path; the worker's waiter polls `cancel` and kills its job.
+    // Windows: no cgroup to kill by path; the worker's waiter polls `cancel` and kills its job. A
+    // job is held to one process, whatever its threads.
     #[cfg(windows)]
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[cfg(windows)]
-    let spec = ExecSpec {
-        name: cgroup_name,
-        memory_max: ctx.execute_memory_bytes,
-        cpu_weight: SIMULATION_CPU_WEIGHT_WINDOWS,
+    let sandbox = {
+        let _ = (cgroup_root, pids_max);
+        ExecSandbox {
+            spec: ExecSpec {
+                name: cgroup_name,
+                memory_max,
+                cpu_weight: SIMULATION_CPU_WEIGHT_WINDOWS,
+            },
+            cancel: cancel.clone(),
+        }
     };
-    #[cfg(windows)]
-    let worker_cancel = cancel.clone();
-    let (binary, root) = (ctx.execute_binary.clone(), ctx.cgroup_root.clone());
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("witness-execute".into())
         .spawn(move || {
-            #[cfg(target_os = "linux")]
-            let r = run_witness_execute(&binary, &root, spec, &req, w.as_fd(), timeout);
-            #[cfg(windows)]
-            let r = {
-                let _ = root;
-                run_witness_execute(&binary, spec, &req, w.as_handle(), timeout, &worker_cancel)
-            };
-            drop(w);
+            let r = run(sandbox);
             let _ = tx.send(r);
         })
         .map_err(|e| {
@@ -1227,7 +1695,11 @@ async fn execute(
         .expect("one branch completed")
         .map_err(|_| Skip::new(SkipReason::HostInternal, S, "the execute thread died"))?;
     result.map_err(|e| ExecuteFailed {
-        skip: Skip::new(execute_reason(&e), S, execute_detail(&e)),
+        skip: Skip::new(
+            execute_reason(flavour, &e, guest_memory_limit),
+            S,
+            execute_detail(&e),
+        ),
         failure: match &e {
             WitnessExecError::Exit { failure, .. } => *failure,
             _ => None,
@@ -1445,6 +1917,53 @@ pub async fn execute_once(
     execute(ctx, token, req, file, name, timeout).await
 }
 
+/// One SP1 execution of bytes the caller holds, outside a pipeline run, as [`ExecuteOnce`] is for
+/// risc0: the request [`simulate_witness_job`] makes for an SP1 job.
+pub struct ExecuteOnceSp1<'a> {
+    pub elf: &'a [u8],
+    /// The journal prefix ([`guest_input_prefix`]), when the job carries the prefix marker.
+    pub prefix: Option<[u8; PREFIX_BYTES]>,
+    /// The proof nonce (`getProofNonce(jobId, prover).limbs`), when it carries the nonce marker.
+    pub proof_nonce: Option<[u32; 4]>,
+    /// In SP1 proving-cost units.
+    pub max_cycles: u64,
+    /// The wall clock; past it the worker's cgroup (Windows: its job) is killed.
+    pub timeout: Duration,
+}
+
+/// Runs [`ExecuteOnceSp1`] on `w` (sealed as the execute worker takes it) in the SP1 execute worker
+/// `sp1`, and returns its response unjudged: the caller applies [`check_execution_sp1`] and the
+/// binding. Windows: `cgroup_root` is unused.
+pub async fn execute_once_sp1(
+    sp1: &Sp1Execute,
+    cgroup_root: &Path,
+    token: &AbortToken,
+    w: &[u8],
+    spec: &ExecuteOnceSp1<'_>,
+) -> Result<Sp1WitnessExecuteResponse, ExecuteFailed> {
+    static N: AtomicU64 = AtomicU64::new(0);
+    const S: Step = Step::Execute;
+    let (input, w_len) = input_sha256(spec.prefix.as_ref(), w)
+        .map_err(|e| Skip::new(SkipReason::HostInternal, S, format!("hashing W: {e}")))?;
+    let file = sealed_memfd("zkminer-w", w)
+        .map_err(|e| Skip::new(SkipReason::HostInternal, S, format!("sealing W: {e}")))?;
+    let req = Sp1WitnessExecuteRequest {
+        elf: spec.elf.to_vec(),
+        prefix: spec.prefix.map(|p| p.to_vec()).unwrap_or_default(),
+        w_len,
+        input_sha256: input.0,
+        proof_nonce: spec.proof_nonce,
+        max_cycles: Some(spec.max_cycles),
+        memory_limit: sp1.simulation_guest_limit(),
+    };
+    let name = format!(
+        "wexec-sp1-once-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    );
+    execute_sp1(sp1, cgroup_root, token, req, file, name, spec.timeout).await
+}
+
 // ---------------------------------------------------------------------------------------------
 // The pipeline.
 
@@ -1468,6 +1987,8 @@ pub async fn simulate_witness_job(
         limits,
         prefix,
         po2s,
+        sp1,
+        proof_nonce,
     } = static_gates(ctx, job, hooks).await?;
     let fetched_elf;
     let elf: &[u8] = match job.elf {
@@ -1481,7 +2002,7 @@ pub async fn simulate_witness_job(
     };
     timings.static_gates = started.elapsed();
     let job_key = attempt_key(job);
-    tracing::info!(job = %job.job_id, attempt = %short(job_key), ?po2s, prefix = prefix.is_some(), "witness job: static gates passed");
+    tracing::info!(job = %job.job_id, attempt = %short(job_key), ?po2s, prefix = prefix.is_some(), sp1 = sp1.is_some(), nonce = proof_nonce.is_some(), "witness job: static gates passed");
 
     // 2. The builder artifact.
     check_abort(token, Step::Artifact)?;
@@ -1633,57 +2154,164 @@ pub async fn simulate_witness_job(
             "the sealed W is not what was written",
         ));
     }
-    let seed = sys_rand::risc0_seed(&program_id.0, &input.0);
-    let req = WitnessExecuteRequest {
-        elf: elf.to_vec(),
-        prefix: prefix.map(|p| p.to_vec()).unwrap_or_default(),
-        w_len,
-        input_sha256: input.0,
-        sys_rand_seed: seed,
-        po2s: po2s.clone(),
-        keccak_po2: ctx.keccak_po2,
-        max_cycles: Some(limits.maxGuestCycles),
-    };
-    let (resp, po2s) = match &ctx.cycle_judging {
-        CycleJudging::EveryPo2 => {
-            let resp = execute(
-                ctx,
+    // (each run's facts, its journal's sha256) per po2 executed, the journal, the execute's build.
+    let (runs, journal, execute_build): (Vec<(ExecutedPo2, B256)>, Vec<u8>, String) = match &sp1 {
+        None => {
+            let seed = sys_rand::risc0_seed(&program_id.0, &input.0);
+            let req = WitnessExecuteRequest {
+                elf: elf.to_vec(),
+                prefix: prefix.map(|p| p.to_vec()).unwrap_or_default(),
+                w_len,
+                input_sha256: input.0,
+                sys_rand_seed: seed,
+                po2s: po2s.clone(),
+                keccak_po2: ctx.keccak_po2,
+                max_cycles: Some(limits.maxGuestCycles),
+            };
+            let (resp, po2s) = match &ctx.cycle_judging {
+                CycleJudging::EveryPo2 => {
+                    let resp = execute(
+                        ctx,
+                        token,
+                        req,
+                        w_file,
+                        format!("wexec-{}", short(job_key)),
+                        ctx.execute_timeout,
+                    )
+                    .await
+                    .map_err(|f| f.skip)?;
+                    (resp, po2s)
+                }
+                CycleJudging::PerPo2 { required } => {
+                    execute_per_po2(
+                        ctx,
+                        hooks,
+                        &req,
+                        &w_file,
+                        job_key,
+                        &po2s,
+                        required,
+                        limits.maxGuestCycles,
+                    )
+                    .await?
+                }
+            };
+            let journal = check_execution(&resp, &po2s, program_id, limits.maxGuestCycles)
+                .map_err(|(r, d)| Skip::new(r, E, d))?;
+            // The build recorded is the handshake's, never what the process that ran the guest says
+            // of itself.
+            if risc0_build_id(&resp.sdk_version, &resp.worker_version) != ctx.execute_build {
+                return Err(Skip::new(
+                    SkipReason::HostInternal,
+                    E,
+                    "the execute worker named a build other than its handshake's (was its binary replaced?)",
+                ));
+            }
+            let runs = resp
+                .results
+                .iter()
+                .map(|r| {
+                    (
+                        ExecutedPo2 {
+                            po2: u32::from(r.po2),
+                            cycles: r.cycles,
+                            segment_bytes: r.segment_bytes,
+                            peak_host_bytes: r.peak_host_bytes,
+                            sys_rand_draws: r.sys_rand_draws,
+                        },
+                        B256::from(r.journal_sha256),
+                    )
+                })
+                .collect();
+            (runs, journal, ctx.execute_build.clone())
+        }
+        Some(sp1) => {
+            let req = Sp1WitnessExecuteRequest {
+                elf: elf.to_vec(),
+                prefix: prefix.map(|p| p.to_vec()).unwrap_or_default(),
+                w_len,
+                input_sha256: input.0,
+                proof_nonce,
+                max_cycles: Some(limits.maxGuestCycles),
+                memory_limit: sp1.simulation_guest_limit(),
+            };
+            // Held for the execute alone: not across the ELF's vkey derivation or the builder,
+            // which need host RAM of their own.
+            let charge = hooks
+                .sp1_execute_charge()
+                .map_err(|(r, d)| Skip::new(r, E, d))?;
+            let (timeout, covers_cap) =
+                sp1_execute_timeout(limits.maxGuestCycles, ctx.execute_timeout);
+            let resp = execute_sp1(
+                sp1,
+                &ctx.cgroup_root,
                 token,
                 req,
                 w_file,
                 format!("wexec-{}", short(job_key)),
-                ctx.execute_timeout,
+                timeout,
             )
-            .await
-            .map_err(|f| f.skip)?;
-            (resp, po2s)
-        }
-        CycleJudging::PerPo2 { required } => {
-            execute_per_po2(
-                ctx,
-                hooks,
-                &req,
-                &w_file,
-                job_key,
-                &po2s,
-                required,
-                limits.maxGuestCycles,
+            .await;
+            drop(charge);
+            let resp = match resp {
+                Ok(r) => r,
+                // Out of time before a guest within its cap could have finished at the assumed
+                // rate: this host's resources, never the caller's.
+                Err(f) if f.timed_out && !covers_cap => {
+                    return Err(Skip::new(
+                        SkipReason::ProveResources,
+                        E,
+                        format!(
+                            "the SP1 execute ran out of its {} s before a guest within its cap of \
+                             {} could finish here",
+                            timeout.as_secs(),
+                            limits.maxGuestCycles
+                        ),
+                    ));
+                }
+                Err(f) => {
+                    if matches!(ctx.cycle_judging, CycleJudging::PerPo2 { .. })
+                        && f.skip.reason() == Some(SkipReason::GuestCyclesAboveLimit)
+                    {
+                        hooks.executed_po2(SP1_PO2, None);
+                    }
+                    return Err(f.skip);
+                }
+            };
+            let journal = check_execution_sp1(&resp, limits.maxGuestCycles).map_err(|(r, d)| {
+                if r == SkipReason::GuestCyclesAboveLimit
+                    && matches!(ctx.cycle_judging, CycleJudging::PerPo2 { .. })
+                {
+                    hooks.executed_po2(SP1_PO2, None);
+                }
+                Skip::new(r, E, d)
+            })?;
+            if matches!(ctx.cycle_judging, CycleJudging::PerPo2 { .. }) {
+                hooks.executed_po2(SP1_PO2, Some(resp.cycles));
+            }
+            if sp1_build_id(&resp.sdk_version, &resp.worker_version) != sp1.build {
+                return Err(Skip::new(
+                    SkipReason::HostInternal,
+                    E,
+                    "the SP1 execute worker named a build other than its handshake's (was its binary replaced?)",
+                ));
+            }
+            let run = ExecutedPo2 {
+                po2: u32::from(SP1_PO2),
+                cycles: resp.cycles,
+                // SP1 writes no segments: its prove executes again in memory.
+                segment_bytes: 0,
+                peak_host_bytes: sp1_execute_peak(resp.peak_host_bytes, sp1.memory_bytes),
+                sys_rand_draws: None,
+            };
+            (
+                vec![(run, B256::from(resp.public_values_sha256))],
+                journal,
+                sp1.build.clone(),
             )
-            .await?
         }
     };
-    let journal = check_execution(&resp, &po2s, program_id, limits.maxGuestCycles)
-        .map_err(|(r, d)| Skip::new(r, E, d))?;
     timings.execute = t.elapsed();
-    // The build recorded is the handshake's, never what the process that ran the guest says of itself.
-    if risc0_build_id(&resp.sdk_version, &resp.worker_version) != ctx.execute_build {
-        return Err(Skip::new(
-            SkipReason::HostInternal,
-            E,
-            "the execute worker named a build other than its handshake's (was its binary replaced?)",
-        ));
-    }
-    let execute_build = ctx.execute_build.clone();
     let mut worker_builds: Vec<String> = ctx
         .worker_builds
         .iter()
@@ -1693,12 +2321,19 @@ pub async fn simulate_witness_job(
     worker_builds.sort();
     worker_builds.dedup();
     let execute_ms_per_po2 =
-        (timings.execute.as_millis() as u64).div_ceil(po2s.len().max(1) as u64);
+        (timings.execute.as_millis() as u64).div_ceil(runs.len().max(1) as u64);
 
-    // 5. The binding at every po2, as the router judges it, with the real prover.
+    // 5. The binding at every po2, as the router judges it, with the real prover. An SP1 job: the
+    //    journal's part of it (its seal's nonce word, under the nonce marker, is checked before its
+    //    fulfil).
     const BI: Step = Step::Binding;
-    for r in &resp.results {
-        check_journal_binding(d, &journal, job.job_id, job.prover).map_err(|m| {
+    for (r, _) in &runs {
+        let bound = if sp1.is_some() {
+            check_statement_binding(d, &journal, job.job_id, job.prover)
+        } else {
+            check_journal_binding(d, &journal, job.job_id, job.prover)
+        };
+        bound.map_err(|m| {
             Skip::new(
                 SkipReason::BindingMismatch,
                 BI,
@@ -1712,29 +2347,26 @@ pub async fn simulate_witness_job(
     check_abort(token, P)?;
     let t = Instant::now();
     let hold = {
-        let (store, image_id_fn, elf) = (ctx.store.clone(), ctx.image_id_fn.clone(), elf.to_vec());
-        blocking(P, move || store.put_elf(program_id, &elf, &*image_id_fn))
-            .await?
-            .map_err(|e| match e {
-                StoreError::Rejected(Reject::Record(_)) => Skip::new(
-                    SkipReason::HostInternal,
-                    P,
-                    format!("the image-id function refused the verified ELF: {e}"),
-                ),
-                e => store_skip(&e, P),
-            })?
-    };
-    let per_po2: Vec<ExecutedPo2> = resp
-        .results
-        .iter()
-        .map(|r| ExecutedPo2 {
-            po2: u32::from(r.po2),
-            cycles: r.cycles,
-            segment_bytes: r.segment_bytes,
-            peak_host_bytes: r.peak_host_bytes,
-            sys_rand_draws: r.sys_rand_draws,
+        let (store, program_id_fn, elf, ps) = (
+            ctx.store.clone(),
+            ctx.program_id_fn.clone(),
+            elf.to_vec(),
+            d.proofSystemId,
+        );
+        blocking(P, move || {
+            store.put_elf(program_id, &elf, &program_id_for(&program_id_fn, ps))
         })
-        .collect();
+        .await?
+        .map_err(|e| match e {
+            StoreError::Rejected(Reject::Record(_)) => Skip::new(
+                SkipReason::HostInternal,
+                P,
+                format!("the program-id function refused the verified ELF: {e}"),
+            ),
+            e => store_skip(&e, P),
+        })?
+    };
+    let per_po2: Vec<ExecutedPo2> = runs.iter().map(|(r, _)| *r).collect();
     let journal_hex = hex::encode(&journal);
     let record = BundleV1 {
         format_version: BUNDLE_FORMAT_VERSION,
@@ -1746,13 +2378,12 @@ pub async fn simulate_witness_job(
         submit_tx_hash: job.submit_tx_hash,
         prefix: prefix.is_some(),
         image_id: program_id,
-        po2_results: resp
-            .results
+        po2_results: runs
             .iter()
-            .map(|r| Po2Result {
-                po2: u32::from(r.po2),
+            .map(|(r, journal_sha256)| Po2Result {
+                po2: r.po2,
                 journal_hex: journal_hex.clone(),
-                journal_sha256: B256::from(r.journal_sha256),
+                journal_sha256: *journal_sha256,
                 cycles: r.cycles,
                 exit: GuestExit::Halted(0),
                 segment_bytes: r.segment_bytes,
@@ -1769,6 +2400,18 @@ pub async fn simulate_witness_job(
         caller: job.caller,
         execute_ms_per_po2: Some(execute_ms_per_po2),
         elf_sha256: Some(hold.sha256()),
+        proof_system_id: d.proofSystemId,
+        proof_nonce,
+        // The cap the prove's execution runs under, and the peak it is charged by (SP1 only: a
+        // risc0 record is written as before).
+        max_guest_cycles: sp1.is_some().then_some(limits.maxGuestCycles),
+        execute_peak_bytes: sp1.is_some().then(|| {
+            runs.iter()
+                .map(|(r, _)| r.peak_host_bytes)
+                .max()
+                .unwrap_or(0)
+        }),
+        guest_memory_limit: sp1.as_ref().map(Sp1Execute::simulation_guest_limit),
     };
     let bundle = {
         let record = record.clone();
@@ -1807,7 +2450,42 @@ pub async fn simulate_witness_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both execute workers answer the same build handshake: each flavour takes only its own
+    /// worker's build id, so a binary of the other zkVM is refused when serving starts.
+    #[test]
+    fn an_execute_build_of_the_other_zkvm_is_refused() {
+        let risc0 = risc0_build_id("risc0-zkvm 3.0.3", "0.1.0");
+        let sp1 = sp1_build_id("sp1-sdk v6.0.0", "0.1.0");
+        assert_eq!(
+            check_execute_build_flavour(ExecFlavour::Risc0, &risc0),
+            Ok(())
+        );
+        assert_eq!(check_execute_build_flavour(ExecFlavour::Sp1, &sp1), Ok(()));
+        let e = check_execute_build_flavour(
+            ExecFlavour::Risc0,
+            &risc0_build_id("sp1-sdk v6.0.0", "0.1.0"),
+        )
+        .unwrap_err();
+        assert!(e.contains("is not the risc0 execute worker"), "{e}");
+        assert!(e.contains("zkminer-prove-risc0-cpu"), "{e}");
+        let e = check_execute_build_flavour(
+            ExecFlavour::Sp1,
+            &sp1_build_id("risc0-zkvm 3.0.3", "0.1.0"),
+        )
+        .unwrap_err();
+        assert!(e.contains("is not the SP1 worker"), "{e}");
+    }
+    use zkminer_chain::auction::risc_zero_groth16_v1_id;
     use zkminer_prover_protocol::WitnessExecutePo2;
+
+    /// An SP1 execute is charged what was measured, or its sandbox's cap when nothing was: never
+    /// 0, which the claim gate reads as 'do not gate'.
+    #[test]
+    fn an_sp1_execute_that_measured_nothing_is_charged_its_cap() {
+        assert_eq!(sp1_execute_peak(3 << 30, 16 << 30), 3 << 30);
+        assert_eq!(sp1_execute_peak(0, 16 << 30), 16 << 30);
+    }
 
     fn descriptor(expected: B256, fields: B256, assigned: Address) -> JobDescriptor {
         JobDescriptor {
@@ -1828,6 +2506,29 @@ mod tests {
         let mut w = B256::ZERO;
         w.0[..4].copy_from_slice(&v.to_be_bytes());
         w
+    }
+
+    /// The risc0 ids are served (one execution, three endings) and `sp1.groth16.v1`; SP1 PLONK,
+    /// OpenVM, retired and unknown ids are not.
+    #[test]
+    fn served_proof_systems() {
+        for p in ProofSystem::ALL {
+            assert_eq!(
+                proof_system_served(p.id()),
+                p.backend() == "risc0" || p == ProofSystem::Sp1Groth16,
+                "{}",
+                p.label()
+            );
+            assert_eq!(
+                is_sp1_proof_system(p.id()),
+                p == ProofSystem::Sp1Groth16,
+                "{}",
+                p.label()
+            );
+        }
+        assert!(proof_system_served(risc_zero_groth16_v1_id()));
+        assert!(!proof_system_served(keccak256("risczero.v1")));
+        assert!(!proof_system_served(B256::ZERO));
     }
 
     #[test]
@@ -1852,7 +2553,7 @@ mod tests {
         );
         assert!(
             binding_served(&descriptor(h, slot0(PROOF_NONCE_MARKER), me), me).is_err(),
-            "SP1 nonce"
+            "the SP1 nonce marker on a risc0 job"
         );
         assert!(
             binding_served(&descriptor(B256::ZERO, B256::ZERO, Address::ZERO), me).is_err(),
@@ -1872,6 +2573,117 @@ mod tests {
             me
         )
         .is_err());
+    }
+
+    /// An SP1 job's bindings (owner decision 2): the prefix marker, the nonce marker (FULL or FIELDS
+    /// over the whole journal), FULL, FIELDS, and NONE only when assigned here, with or without a
+    /// marker.
+    #[test]
+    fn served_sp1_bindings() {
+        let me = Address::repeat_byte(7);
+        let h = B256::repeat_byte(3);
+        let sp1 = |expected, fields, assigned| JobDescriptor {
+            proofSystemId: zkminer_chain::auction::sp1_groth16_v1_id(),
+            ..descriptor(expected, fields, assigned)
+        };
+        let mut nonce_fields = slot0(PROOF_NONCE_MARKER);
+        nonce_fields.0[4..8].copy_from_slice(&[0, 0, 0, 8]);
+        for (d, what) in [
+            (sp1(h, B256::ZERO, Address::ZERO), "FULL"),
+            (sp1(h, slot0(32), Address::ZERO), "FIELDS"),
+            (
+                sp1(h, slot0(JOURNAL_PREFIX_MARKER), Address::ZERO),
+                "prefix",
+            ),
+            (
+                sp1(h, slot0(PROOF_NONCE_MARKER), Address::ZERO),
+                "nonce + FULL",
+            ),
+            (sp1(h, nonce_fields, Address::ZERO), "nonce + FIELDS"),
+            (sp1(B256::ZERO, B256::ZERO, me), "NONE assigned to us"),
+            (
+                sp1(B256::ZERO, slot0(PROOF_NONCE_MARKER), me),
+                "nonce, NONE assigned to us",
+            ),
+        ] {
+            assert!(binding_served(&d, me).is_ok(), "{what}");
+        }
+        for (d, what) in [
+            (sp1(B256::ZERO, B256::ZERO, Address::ZERO), "open NONE"),
+            (
+                sp1(B256::ZERO, slot0(PROOF_NONCE_MARKER), Address::ZERO),
+                "open NONE, nonce",
+            ),
+            (
+                sp1(
+                    B256::ZERO,
+                    slot0(PROOF_NONCE_MARKER),
+                    Address::repeat_byte(8),
+                ),
+                "another's",
+            ),
+        ] {
+            assert!(binding_served(&d, me).is_err(), "{what}");
+        }
+        // SP1 PLONK is not SP1 Groth16: its nonce-marker jobs are not served either.
+        let plonk = JobDescriptor {
+            proofSystemId: zkminer_chain::auction::sp1_plonk_v1_id(),
+            ..descriptor(h, slot0(PROOF_NONCE_MARKER), Address::ZERO)
+        };
+        assert!(binding_served(&plonk, me).is_err());
+    }
+
+    fn sp1_resp(public_values: &[u8], cycles: u64) -> Sp1WitnessExecuteResponse {
+        Sp1WitnessExecuteResponse {
+            public_values: public_values.to_vec(),
+            public_values_len: public_values.len() as u32,
+            public_values_sha256: Sha256::digest(public_values).into(),
+            exit_code: 0,
+            cycles,
+            peak_host_bytes: 1,
+            sdk_version: "sp1-sdk 6.1.0".into(),
+            worker_version: "0.1.0".into(),
+        }
+    }
+
+    /// An SP1 execution is judged as a risc0 one is: exit 0, the cap in proving-cost units, the
+    /// journal cap, and public values that are what the worker said they are.
+    #[test]
+    fn sp1_execution_checks() {
+        let ok = sp1_resp(b"pv", 1_000);
+        assert_eq!(check_execution_sp1(&ok, 1_000).unwrap(), b"pv");
+        assert_eq!(
+            check_execution_sp1(&ok, 999).unwrap_err().0,
+            SkipReason::GuestCyclesAboveLimit
+        );
+        let mut failed = ok.clone();
+        failed.exit_code = 1;
+        assert_eq!(
+            check_execution_sp1(&failed, 1 << 30).unwrap_err().0,
+            SkipReason::GuestFailed
+        );
+        let mut big = sp1_resp(b"", 1);
+        big.public_values_len = MAX_JOURNAL_BYTES as u32 + 1;
+        assert_eq!(
+            check_execution_sp1(&big, 1 << 30).unwrap_err().0,
+            SkipReason::JournalTooLarge
+        );
+        let mut at_cap = sp1_resp(&vec![7; MAX_JOURNAL_BYTES], 1);
+        assert_eq!(
+            check_execution_sp1(&at_cap, 1 << 30).unwrap().len(),
+            MAX_JOURNAL_BYTES
+        );
+        at_cap.public_values_sha256 = [0; 32];
+        assert_eq!(
+            check_execution_sp1(&at_cap, 1 << 30).unwrap_err().0,
+            SkipReason::HostInternal
+        );
+        let mut short = sp1_resp(b"pv", 1);
+        short.public_values_len = 3;
+        assert_eq!(
+            check_execution_sp1(&short, 1 << 30).unwrap_err().0,
+            SkipReason::HostInternal
+        );
     }
 
     #[test]
@@ -2040,41 +2852,156 @@ mod tests {
             log_tail: String::new(),
         };
         assert_eq!(
-            execute_reason(&exit(WitnessExecuteFailure::GuestFault)),
+            execute_reason(
+                ExecFlavour::Risc0,
+                &exit(WitnessExecuteFailure::GuestFault),
+                None
+            ),
             SkipReason::GuestFailed
         );
         assert_eq!(
-            execute_reason(&exit(WitnessExecuteFailure::CycleLimit)),
+            execute_reason(
+                ExecFlavour::Risc0,
+                &exit(WitnessExecuteFailure::CycleLimit),
+                None
+            ),
             SkipReason::GuestCyclesAboveLimit
         );
         assert_eq!(
-            execute_reason(&exit(WitnessExecuteFailure::InputMismatch)),
+            execute_reason(
+                ExecFlavour::Risc0,
+                &exit(WitnessExecuteFailure::InputMismatch),
+                None
+            ),
             SkipReason::HostInternal
         );
         // A guest built with risc0-zkvm 3.0 or 3.1 is the job's to fix, and the detail says how, in
         // the host's words (the log tail, which the guest can write, comes after).
         let old = exit(WitnessExecuteFailure::OldRisc0Guest);
-        assert_eq!(execute_reason(&old), SkipReason::GuestFailed);
+        assert_eq!(
+            execute_reason(ExecFlavour::Risc0, &old, None),
+            SkipReason::GuestFailed
+        );
         let detail = execute_detail(&old);
         assert!(
             detail.starts_with("the witness execute worker exited with code 90: the guest was built with risc0-zkvm older than 3.2")
                 && detail.contains("Rebuild the guest with risc0-zkvm 3.2.0"),
             "{detail}"
         );
+        // Out of time or memory: this host's resources for a risc0 guest (bounded by its cycles and
+        // segments), the guest's own doing for an SP1 one (retried once, then the caller's).
+        let oom = WitnessExecError::OomKilled {
+            memory_max: 1,
+            log_tail: String::new(),
+        };
+        let timeout = WitnessExecError::Timeout {
+            after: Duration::from_secs(600),
+            log_tail: String::new(),
+        };
+        for e in [&oom, &timeout] {
+            assert_eq!(
+                execute_reason(ExecFlavour::Risc0, e, None),
+                SkipReason::ProveResources
+            );
+            // No guest limit known (or a cap that holds it and the ring): the guest's own doing.
+            assert_eq!(
+                execute_reason(ExecFlavour::Sp1, e, None),
+                SkipReason::GuestFailed
+            );
+        }
+        // The default cap (16 GiB) under the prove workers' 24 GiB limit: the execute runs under
+        // 9 GiB, which the cap holds beside the ring, so an OOM kill is the guest's, as a timeout is.
+        let oom16 = WitnessExecError::OomKilled {
+            memory_max: 16 << 30,
+            log_tail: String::new(),
+        };
+        let limit = sp1_simulation_guest_limit(16 << 30, 24 << 30);
+        assert_eq!(limit, 9 << 30);
         assert_eq!(
-            execute_reason(&WitnessExecError::OomKilled {
-                memory_max: 1,
-                log_tail: String::new()
-            }),
-            SkipReason::ProveResources
+            execute_reason(ExecFlavour::Sp1, &oom16, Some(limit)),
+            SkipReason::GuestFailed
         );
+        // Only a cap too small for the smallest limit and the ring is this host's limit.
+        let oom4 = WitnessExecError::OomKilled {
+            memory_max: 4 << 30,
+            log_tail: String::new(),
+        };
+        let r = execute_reason(
+            ExecFlavour::Sp1,
+            &oom4,
+            Some(sp1_simulation_guest_limit(4 << 30, 24 << 30)),
+        );
+        assert_eq!(r, SkipReason::LimitsAboveHostMaxima);
+        assert!(!r.verdict().blames_caller);
         assert_eq!(
-            execute_reason(&WitnessExecError::Signaled {
-                signal: 31,
-                log_tail: String::new()
-            }),
+            execute_reason(ExecFlavour::Sp1, &timeout, Some(24 << 30)),
+            SkipReason::GuestFailed
+        );
+        assert!(sp1_sandbox_holds_guest_limit(31 << 30, 24 << 30));
+        assert!(!sp1_sandbox_holds_guest_limit(30 << 30, 24 << 30));
+        // The simulation's limit: the prove workers' when the cap holds it and the ring, else
+        // what the cap holds, never below 1 GiB (or the prove workers' own, when smaller).
+        assert_eq!(sp1_simulation_guest_limit(32 << 30, 24 << 30), 24 << 30);
+        assert_eq!(sp1_simulation_guest_limit(20 << 30, 24 << 30), 13 << 30);
+        assert_eq!(sp1_simulation_guest_limit(6 << 30, 24 << 30), 1 << 30);
+        assert_eq!(sp1_simulation_guest_limit(6 << 30, 1 << 20), 1 << 20);
+        for (cap, prove) in [
+            (16u64 << 30, 24u64 << 30),
+            (8 << 30, 24 << 30),
+            (32 << 30, 8 << 30),
+        ] {
+            let g = sp1_simulation_guest_limit(cap, prove);
+            assert!(
+                g <= prove && sp1_sandbox_holds_guest_limit(cap, g),
+                "{cap} {prove}"
+            );
+        }
+        let v = SkipReason::GuestFailed.verdict();
+        assert!(v.blames_caller);
+        assert_eq!(
+            execute_reason(
+                ExecFlavour::Sp1,
+                &exit(WitnessExecuteFailure::InputMismatch),
+                None
+            ),
             SkipReason::HostInternal
         );
+        assert_eq!(
+            execute_reason(
+                ExecFlavour::Risc0,
+                &WitnessExecError::Signaled {
+                    signal: 31,
+                    log_tail: String::new()
+                },
+                None
+            ),
+            SkipReason::HostInternal
+        );
+    }
+
+    /// An SP1 execute's wall clock follows its cap at the conservative rate, from the base up to
+    /// the bound; every cap up to the hard ceiling is covered, so its timeout is the guest's.
+    #[test]
+    fn an_sp1_execute_timeout_follows_its_cap() {
+        let base = Duration::from_secs(600);
+        let rate = SP1_CONSERVATIVE_EXECUTE_UNITS_PER_SEC;
+        assert_eq!(sp1_execute_timeout(1, base), (base, true));
+        assert_eq!(sp1_execute_timeout(600 * rate, base), (base, true));
+        assert_eq!(
+            sp1_execute_timeout(1200 * rate, base),
+            (Duration::from_secs(1200), true)
+        );
+        assert!(
+            sp1_execute_timeout(MAX_HOST_GUEST_CYCLES, base).1,
+            "the hard ceiling is covered"
+        );
+        assert_eq!(
+            sp1_execute_timeout(u64::MAX, base),
+            (SP1_MAX_EXECUTE_TIMEOUT, false)
+        );
+        // A caller's own longer base is kept.
+        let long = Duration::from_secs(7200);
+        assert_eq!(sp1_execute_timeout(1, long), (long, true));
     }
 
     #[test]

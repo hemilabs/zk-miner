@@ -41,6 +41,15 @@ struct Captured {
     stake_call_revert: Option<Bytes>,
     /// Revert data the gas estimate of `stake` answers with (the send refused before broadcast).
     stake_estimate_revert: Option<Bytes>,
+    /// Revert data an `eth_call` or gas estimate of `stake` answers with when it reads the head
+    /// rather than a pinned block: a replica that has not seen the approve yet.
+    stake_latest_revert: Option<Bytes>,
+    /// When true a read pinned to a block (not the head) fails with no revert data, as a replica
+    /// still behind that block answers ("header not found").
+    pinned_reads_fail: bool,
+    /// When true the stub takes the stake's raw transaction and then closes the connection
+    /// without answering: the node has it, the miner sees a transport error.
+    drop_stake_send_answer: bool,
 }
 
 impl Captured {
@@ -75,6 +84,14 @@ fn calldata_selector(params: &Value) -> [u8; 4] {
         .unwrap_or([0; 4])
 }
 
+/// Whether a call's block parameter (`params[1]`) reads the head rather than a pinned block.
+fn reads_head(params: &Value) -> bool {
+    matches!(
+        params.get(1).and_then(Value::as_str),
+        None | Some("latest" | "pending")
+    )
+}
+
 fn word(v: U256) -> String {
     format!("0x{:064x}", v)
 }
@@ -82,6 +99,16 @@ fn word(v: U256) -> String {
 fn handle(req: &Value, cap: &Arc<Mutex<Captured>>) -> Value {
     let method = req["method"].as_str().unwrap_or_default();
     let params = &req["params"];
+    if matches!(method, "eth_estimateGas" | "eth_call")
+        && !reads_head(params)
+        && cap.lock().unwrap().pinned_reads_fail
+    {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": req["id"].clone(),
+            "error": { "code": -32000, "message": "header not found" },
+        });
+    }
     let result: Value = match method {
         "eth_chainId" => json!(format!("0x{:x}", CHAIN_ID)),
         "eth_blockNumber" => json!("0x100"),
@@ -90,7 +117,14 @@ fn handle(req: &Value, cap: &Arc<Mutex<Captured>>) -> Value {
         "eth_maxPriorityFeePerGas" => json!("0x3b9aca00"),
         "eth_getBalance" => json!(word(cap.lock().unwrap().eth)),
         "eth_estimateGas" => {
-            let refused = cap.lock().unwrap().stake_estimate_revert.clone();
+            let (refused, stale) = {
+                let c = cap.lock().unwrap();
+                (
+                    c.stake_estimate_revert.clone(),
+                    c.stake_latest_revert.clone(),
+                )
+            };
+            let refused = refused.or(stale.filter(|_| reads_head(params)));
             match refused {
                 Some(data)
                     if calldata_selector(params) == IHemiProveStaking::stakeCall::SELECTOR =>
@@ -120,6 +154,13 @@ fn handle(req: &Value, cap: &Arc<Mutex<Captured>>) -> Value {
             let c = cap.lock().unwrap();
             if sel == IHemiProveStaking::stakeCall::SELECTOR {
                 if let Some(data) = &c.stake_call_revert {
+                    return reverted(req, data);
+                }
+                if let Some(data) = c
+                    .stake_latest_revert
+                    .as_ref()
+                    .filter(|_| reads_head(params))
+                {
                     return reverted(req, data);
                 }
             }
@@ -200,6 +241,20 @@ async fn start_stub(cap: Arc<Mutex<Captured>>) -> String {
                     }
                     let body: Value =
                         serde_json::from_slice(&buf[hdr_end + 4..hdr_end + 4 + len]).unwrap();
+                    // The stake's raw transaction (the second, after an approve, or the only one):
+                    // taken, and the connection closed with no answer.
+                    let takes_stake = |r: &Value| {
+                        r["method"] == "eth_sendRawTransaction" && {
+                            let raw: Bytes =
+                                r["params"][0].as_str().unwrap_or("0x").parse().unwrap();
+                            alloy::consensus::TxEnvelope::decode_2718(&mut raw.as_ref())
+                                .is_ok_and(|t| t.to() == Some(STAKING))
+                        }
+                    };
+                    if cap.lock().unwrap().drop_stake_send_answer && takes_stake(&body) {
+                        handle(&body, &cap);
+                        return;
+                    }
                     let resp = match &body {
                         Value::Array(reqs) => {
                             Value::Array(reqs.iter().map(|r| handle(r, &cap)).collect())
@@ -546,11 +601,108 @@ async fn an_unobserved_stake_is_resolved_by_receipt_or_nonce() {
     );
     assert_eq!(
         client.stake_tx_state(tx, PENDING_NONCE - 1).await.unwrap(),
-        StakeTxState::Replaced
+        StakeTxState::Replaced { head: 0x100 }
     );
     cap.lock().unwrap().no_receipt = false;
     assert_eq!(
         client.stake_tx_state(tx, PENDING_NONCE - 1).await.unwrap(),
         StakeTxState::Mined { success: true }
+    );
+}
+
+/// A stake send that errors after the node took the raw transaction (here: the connection closes
+/// with no answer) is not "nothing staked": the nonce is not recycled, the approve is not revoked,
+/// and the stake is followed to its receipt by the signed envelope's hash.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stake_send_without_an_answer_is_followed_not_revoked() {
+    let cap = Arc::new(Mutex::new(Captured {
+        drop_stake_send_answer: true,
+        ..Captured::new(U256::ZERO, U256::MAX)
+    }));
+    let url = start_stub(cap.clone()).await;
+    let signer: alloy::signers::local::PrivateKeySigner = KEY.parse().unwrap();
+    let client = ChainClient::new(&config(&url), signer).await.unwrap();
+    let hash = client
+        .approve_and_stake(10 * 10u128.pow(18))
+        .await
+        .expect("the stake mined: its receipt is found by the envelope's hash");
+    let txs = cap.lock().unwrap().raw_txs.clone();
+    assert_eq!(
+        txs.len(),
+        2,
+        "the approve and the stake, and no revoke: {txs:?}"
+    );
+    let stake = alloy::consensus::TxEnvelope::decode_2718(&mut txs[1].as_ref()).unwrap();
+    assert_eq!(stake.to(), Some(STAKING));
+    assert_eq!(hash, Some(*stake.tx_hash()));
+    assert!(
+        !client.nonce_is_freed(PENDING_NONCE + 1),
+        "the stake's nonce was recycled though the node may hold the stake"
+    );
+}
+
+/// Right after an approve, the pre-check and the stake's gas estimate read as of the approve's
+/// block: a replica still behind it (here: every read of the head) refuses the stake for the
+/// allowance it does not see, and that must not refuse the stake and revoke the approve.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_behind_the_approve_does_not_refuse_the_stake() {
+    use alloy_sol_types::SolError;
+    alloy::sol! {
+        error ERC20InsufficientAllowance(address spender, uint256 allowance, uint256 needed);
+    }
+    let short = ERC20InsufficientAllowance {
+        spender: STAKING,
+        allowance: U256::ZERO,
+        needed: U256::from(10u64),
+    }
+    .abi_encode();
+    let captured = Captured {
+        stake_latest_revert: Some(short.into()),
+        ..Captured::new(U256::ZERO, U256::MAX)
+    };
+    let (txs, res) = run_stake_with(10 * 10u128.pow(18), captured).await;
+    res.unwrap();
+    assert_eq!(
+        txs.len(),
+        2,
+        "the approve and the stake, and no revoke: {txs:?}"
+    );
+    let stake = alloy::consensus::TxEnvelope::decode_2718(&mut txs[1].as_ref()).unwrap();
+    assert_eq!(stake.to(), Some(STAKING));
+}
+
+/// A replica that stays behind the approve's block for longer than the pinned estimate's tries
+/// (every pinned read fails with no revert data, the head refuses for the allowance): the stake is
+/// sent with a fixed gas limit instead of an estimate at the head, so it is not refused and its
+/// approve is not revoked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_long_behind_the_approve_still_does_not_refuse_the_stake() {
+    use alloy_sol_types::SolError;
+    alloy::sol! {
+        error ERC20InsufficientAllowance(address spender, uint256 allowance, uint256 needed);
+    }
+    let short = ERC20InsufficientAllowance {
+        spender: STAKING,
+        allowance: U256::ZERO,
+        needed: U256::from(10u64),
+    }
+    .abi_encode();
+    let captured = Captured {
+        stake_latest_revert: Some(short.into()),
+        pinned_reads_fail: true,
+        ..Captured::new(U256::ZERO, U256::MAX)
+    };
+    let (txs, res) = run_stake_with(10 * 10u128.pow(18), captured).await;
+    res.unwrap();
+    assert_eq!(
+        txs.len(),
+        2,
+        "the approve and the stake, and no revoke: {txs:?}"
+    );
+    let stake = alloy::consensus::TxEnvelope::decode_2718(&mut txs[1].as_ref()).unwrap();
+    assert_eq!(stake.to(), Some(STAKING));
+    assert_eq!(
+        stake.gas_limit(),
+        zkminer_chain::staking::FALLBACK_STAKE_GAS
     );
 }

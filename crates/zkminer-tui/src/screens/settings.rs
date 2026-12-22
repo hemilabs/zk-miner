@@ -101,8 +101,10 @@ pub fn render(f: &mut Frame, area: Rect, state: &MinerState) {
         .constraints(constraints)
         .split(area);
 
-    // H30: nothing here is written to config.toml (rewriting it would drop its comments). The
-    // scroll marks first, where a narrow terminal does not cut them off.
+    // H30: nothing here is written to config.toml (rewriting it would drop its comments), but the
+    // device, backend and pair toggles are saved to devices.toml when the miner set it (applied at
+    // every start): say which is which. The scroll marks first, where a narrow terminal does not
+    // cut them off.
     let mut session = Vec::new();
     if first > 0 {
         session.push(Span::styled(format!("  ↑ {first} above"), theme::dim()));
@@ -114,7 +116,12 @@ pub fn render(f: &mut Frame, area: Rect, state: &MinerState) {
         ));
     }
     session.push(Span::styled(
-        "  Session only: edit config.toml to keep a change (GPU tuning is set on the card)",
+        if state.devices_file.is_some() {
+            "  Device/backend/pair toggles: kept in ~/.zkminer/devices.toml (delete to reset); \
+             rest: this session only"
+        } else {
+            "  Session only: edit config.toml to keep a change (GPU tuning is set on the card)"
+        },
         theme::warning(),
     ));
     f.render_widget(Paragraph::new(Line::from(session)), chunks[0]);
@@ -188,13 +195,17 @@ fn render_devices(f: &mut Frame, area: Rect, state: &MinerState, focused: bool) 
         // A card with no benchmark row cannot prove; show it, but never as
         // "enabled for proving", and never joined to another card's row.
         let provable = device_id.is_some();
+        let excluded = not_started(state, gpu);
         let enabled = provable
             && !device_id
                 .as_ref()
                 .is_some_and(|id| rs.disabled_devices.contains(id));
         let sel = focused && ui.active_section == SettingsSection::Devices && ui.row_index == i + 1;
         let vram = fmt_bytes(gpu.vram_total_bytes);
-        let label = format!("GPU{}   {:<24} {}", gpu.index, gpu.name, vram);
+        let mut label = format!("GPU{}   {:<24} {}", gpu.index, gpu.name, vram);
+        if excluded {
+            label.push_str("  not started (config: [prover] devices / exclude_devices)");
+        }
         let color = match gpu.vendor {
             GpuVendor::Amd => theme::amd_red(),
             GpuVendor::Nvidia => theme::nvidia_green(),
@@ -1211,11 +1222,9 @@ fn enabled_devices(state: &MinerState) -> Vec<DeviceEntry> {
         .collect()
 }
 
+/// The grid's rows: [`enabled_devices`].
 fn enabled_device_count(state: &MinerState) -> usize {
-    let rs = &state.runtime_settings;
-    let total = 1 + state.hardware.gpus.len();
-    let disabled = rs.disabled_devices.len();
-    total.saturating_sub(disabled)
+    enabled_devices(state).len()
 }
 
 /// Backend keys+display names not globally disabled (for the grid columns).
@@ -1246,8 +1255,24 @@ fn enabled_backend_count(state: &MinerState) -> usize {
 /// stored as `gpu1` and applied to `risc0:cuda:1` -- the RTX 4090 -- pushing a
 /// 32GB-sized segment onto a 24GB card. A `None` here means the card is not a
 /// proving target and must be excluded from po2 and disable lists entirely.
+///
+/// A card the config's device selection left out (no slot in the pool, `live_devices`) is no
+/// proving target either, though the saved suite keeps its rows: `None`.
 fn gpu_key(state: &MinerState, gpu: &crate::hardware::GpuInfo) -> Option<String> {
-    gpu.benchmark_device_id(state.benchmark_results.as_ref()?)
+    let id = gpu.benchmark_device_id(state.benchmark_results.as_ref()?)?;
+    match &state.live_devices {
+        Some(live) if !live.contains(&id) => None,
+        _ => Some(id),
+    }
+}
+
+/// Whether `gpu` has benchmark rows but no worker: the config's device selection left it out.
+fn not_started(state: &MinerState, gpu: &crate::hardware::GpuInfo) -> bool {
+    let (Some(suite), Some(live)) = (state.benchmark_results.as_ref(), &state.live_devices) else {
+        return false;
+    };
+    gpu.benchmark_device_id(suite)
+        .is_some_and(|id| !live.contains(&id))
 }
 
 /// All device IDs.
@@ -2209,27 +2234,41 @@ mod scroll_tests {
         assert_eq!(visible_sections(&h, 9, 60), (0, 5));
     }
 
-    /// H30: the screen says its changes last for the session only, and a short terminal still
-    /// shows the section the cursor is in.
+    /// H30: the screen says what lasts: the device, backend and pair toggles are kept in
+    /// devices.toml when the miner saves them there, the other rows are for the session only (all of
+    /// it when nothing is saved); and a short terminal still shows the section the cursor is in.
     #[test]
-    fn settings_say_they_are_session_only_and_follow_the_cursor() {
+    fn settings_say_what_lasts_and_follow_the_cursor() {
         use crate::state::{MinerState, SettingsSection};
         use ratatui::{backend::TestBackend, Terminal};
+        let render = |state: &MinerState| {
+            let mut t = Terminal::new(TestBackend::new(130, 20)).unwrap();
+            t.draw(|f| super::render(f, f.area(), state)).unwrap();
+            let buf = t.backend().buffer().clone();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                        + "\n"
+                })
+                .collect::<String>()
+        };
         let mut state = MinerState::default();
         state.settings_ui.active_section = SettingsSection::Parameters;
-        let mut t = Terminal::new(TestBackend::new(130, 20)).unwrap();
-        t.draw(|f| super::render(f, f.area(), &state)).unwrap();
-        let buf = t.backend().buffer().clone();
-        let out: String = (0..buf.area.height)
-            .map(|y| {
-                (0..buf.area.width)
-                    .map(|x| buf[(x, y)].symbol())
-                    .collect::<String>()
-                    + "\n"
-            })
-            .collect();
+        let out = render(&state);
         assert!(out.contains("Session only"), "{out}");
+        assert!(!out.contains("devices.toml"), "{out}");
         assert!(out.contains("Parameters"), "{out}");
+        assert!(out.contains("above"), "{out}");
+        state.devices_file = Some(std::path::PathBuf::from("devices.toml"));
+        let out = render(&state);
+        assert!(
+            out.contains("kept in ~/.zkminer/devices.toml")
+                && out.contains("rest: this session only")
+                && !out.contains("Session only:"),
+            "{out}"
+        );
         assert!(out.contains("above"), "{out}");
     }
 
@@ -2262,5 +2301,52 @@ mod scroll_tests {
             .unwrap();
         assert!(saved.is_empty(), "{saved:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod excluded_device_tests {
+    use super::*;
+    use crate::hardware::gpu_identity_tests::{gpu, row, suite};
+    use crate::state::MinerState;
+
+    /// A card the config's device selection left out keeps its saved rows, but has no worker:
+    /// Settings shows it as not started, with no toggle, grid row or po2 knob.
+    #[test]
+    fn a_card_left_out_by_the_config_is_shown_not_started() {
+        let mut st = MinerState::default();
+        st.hardware.gpus = vec![
+            gpu(0, "GeForce RTX 5090", GpuVendor::Nvidia, "0000:01:00.0"),
+            gpu(1, "GeForce RTX 4070", GpuVendor::Nvidia, "0000:02:00.0"),
+        ];
+        st.benchmark_results = Some(suite(vec![
+            row("gpu0", "GPU0 RTX 5090", "0000:01:00.0", 2.0e6),
+            row("gpu1", "GPU1 RTX 4070", "0000:02:00.0", 1.0e6),
+        ]));
+        // Before the pool is known: every card with rows, as before.
+        assert_eq!(device_ids(&st), ["cpu", "gpu0", "gpu1"]);
+        st.live_devices = Some(["cpu", "gpu0"].iter().map(|s| s.to_string()).collect());
+        assert_eq!(device_ids(&st), ["cpu", "gpu0"]);
+        assert_eq!(enabled_device_count(&st), 2);
+        assert!(fully_enabled_pairs(&st).iter().all(|(d, _)| d != "gpu1"));
+        assert!(all_devices(&st).iter().all(|d| d.id != "gpu1"));
+        // Toggling it changes nothing.
+        st.settings_ui.active_section = SettingsSection::Devices;
+        st.settings_ui.row_index = 2;
+        toggle_device(&mut st);
+        assert!(st.runtime_settings.disabled_devices.is_empty());
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut t = Terminal::new(TestBackend::new(160, 60)).unwrap();
+        t.draw(|f| render(f, f.area(), &st)).unwrap();
+        let buf = t.backend().buffer().clone();
+        let lines: Vec<String> = (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let card = |name: &str| lines.iter().find(|l| l.contains(name)).cloned().unwrap();
+        assert!(
+            card("RTX 4070").contains("not started (config"),
+            "{lines:#?}"
+        );
+        assert!(!card("RTX 5090").contains("not started"), "{lines:#?}");
     }
 }

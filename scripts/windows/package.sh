@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Assemble one vendor's Windows zip from build-windows.yml's parts, in the layout the miner runs
 # from: zkminer.exe with the workers beside it (each worker's DLLs beside it too), the SP1
-# server the SP1 worker installs, with sp1gnark.dll and `<server>-lib/`, beside that, and the
-# witness sandbox's binaries (which must import no DLL from beside them: checked below).
+# server the SP1 worker installs, with `<server>-lib/` (its sp1gnark.dll among them), beside that,
+# and the witness sandbox's binaries (which must import no DLL from beside them: checked below).
 #
 # Usage: package.sh <nvidia|amd|intel> <parts dir> <out dir>
 set -euo pipefail
@@ -50,6 +50,9 @@ merge "$parts/part-sp1-server-$vendor"
 cp LICENSE "$dir/LICENSES/zkminer-LICENSE"
 
 test -f "$dir/$server.exe"
+# Its own build of gnark's prover, in its own directory: never one beside it in ~/.sp1/bin, which
+# every vendor's server shares (see bundled_server.rs).
+test -f "$dir/$server-lib/sp1gnark.dll"
 test -f "$dir/zkminer-prove-sp1.exe"
 # The CPU worker: the Keccak STARK stage's CPU unit (without it no Keccak STARK job is claimed) and
 # the witness executor.
@@ -58,9 +61,10 @@ test -f "$dir/zkminer-prove-risc0-cpu.exe"
 test -f "$dir/zkminer-prove-risc0-$risc0.exe"
 # The sandbox refuses a program that loads a DLL from its own directory (the workers' MSVC runtime
 # is there): each of these must link the C runtime statically. Its win32k is off, so none may
-# import a DLL that needs win32k at load either.
+# import a DLL that needs win32k at load either. The SP1 worker runs SP1 jobs' witness executes.
 python3 scripts/windows/check_sandboxed_imports.py "$dir" zkminer-witness-builder.exe \
-  zkminer-witness-broker.exe zkminer-witness-winsandbox-probe.exe zkminer-prove-risc0-cpu.exe
+  zkminer-witness-broker.exe zkminer-witness-winsandbox-probe.exe zkminer-prove-risc0-cpu.exe \
+  zkminer-prove-sp1.exe
 
 (cd "$dir" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS && cat SHA256SUMS)
 (cd "$out" && zip -qr "$name.zip" "$name")

@@ -86,3 +86,76 @@ fn the_clippy_list_is_the_proven_one() {
         lines("proxy-slots/guest/clippy.toml")
     );
 }
+
+/// The SP1 guest (`guest-sp1`, built with SP1's toolchain, not here): its sources and those of what
+/// it links from this repository use none of the risc0 guests' banned names and none of SP1's
+/// (hints, unconstrained blocks, deferred proofs, a read of the input stream but its one stdin
+/// element), and the guest reads that element exactly once. Its clippy run is
+/// `../check-guest-sp1-lints.sh`.
+#[test]
+fn the_sp1_guest_sources_read_one_element_and_no_hint() {
+    let mut violations = BTreeMap::new();
+    let dirs = [
+        "tx-inclusion/guest-sp1/src",
+        "tx-inclusion/statement/src",
+        "eth-prelude/src",
+    ];
+    let mut files = 0;
+    let mut reads = 0;
+    for d in dirs {
+        for f in sources(&reference_dir().join(d)) {
+            files += 1;
+            let src = std::fs::read_to_string(&f).unwrap();
+            let mut found = banned_names(&src);
+            found.extend(sp1_banned_names(&src));
+            reads += name_uses(&src, SP1_INPUT_READ);
+            if !found.is_empty() {
+                violations.insert(f.display().to_string(), found);
+            }
+        }
+    }
+    assert!(files >= 14, "only {files} source files found");
+    assert!(violations.is_empty(), "{violations:#?}");
+    assert_eq!(reads, 1, "the SP1 guest reads its one stdin element once");
+}
+
+/// The SP1 checks catch what they are for (no SP1 lint control guest is built here).
+#[test]
+fn the_sp1_checks_catch_hints_unconstrained_blocks_and_deferred_proofs() {
+    for (src, name) in [
+        ("let x: u32 = sp1_zkvm::io::read();", "io::read"),
+        ("sp1_zkvm::io::hint(&x);", "hint"),
+        ("sp1_zkvm::io::hint_slice(&b);", "hint_slice"),
+        ("sp1_zkvm::lib::unconstrained! { f(); }", "unconstrained"),
+        (
+            "sp1_zkvm::lib::verify::verify_sp1_proof(&vk, &pv);",
+            "verify_sp1_proof",
+        ),
+        ("unsafe { syscall_hint_read(p, n) }", "syscall_hint_read"),
+        // Imports that would hide a second read from the names.
+        (
+            "use sp1_zkvm::io::*;\nlet extra: Vec<u8> = read();",
+            "use sp1…::*",
+        ),
+        ("use sp1_zkvm::io::{read_vec, read};", "io::read"),
+        ("use sp1_zkvm::io::{read_vec, read as r};", "use sp1… as"),
+        ("use sp1_zkvm::{io::*, lib};", "use sp1…::*"),
+        ("use sp1_zkvm::io as sio;", "use sp1… as"),
+        ("pub use sp1_lib::io::*;", "use sp1…::*"),
+    ] {
+        assert!(sp1_banned_names(src).contains(name), "{src}");
+    }
+    // Spelled-out paths, and imports of other crates, are fine.
+    for ok in [
+        "use sp1_zkvm::io::{commit_slice, read_vec};",
+        "use std::io::*; use std::io::Read as _;",
+        "fn reuse() {} let used = 1;",
+    ] {
+        assert!(sp1_banned_names(ok).is_empty(), "{ok}");
+    }
+    // Not in comments, strings or other identifiers.
+    let clean =
+        "// io::hint(x)\nlet s = \"unconstrained\"; let v = sp1_zkvm::io::read_vec(); hinter();";
+    assert!(sp1_banned_names(clean).is_empty());
+    assert_eq!(name_uses(clean, SP1_INPUT_READ), 1);
+}

@@ -97,8 +97,9 @@ pub struct SetupStatus {
     pub last_error: Option<String>,
     /// Currently highlighted step in the wizard (0-indexed).
     pub selected_step: usize,
-    /// `s` was pressed once: the next `s` stakes (any other key disarms it).
-    pub stake_armed: bool,
+    /// When `s` offered the stake: `y` stakes it while the offer stands
+    /// (`crate::stake::offer_stands`); another `s` keeps it; any other key disarms it.
+    pub stake_armed: Option<std::time::Instant>,
     /// The amount (wei) the first `s` offered: what the second one stakes, so the figure confirmed
     /// is the figure sent.
     pub stake_offered: Option<u128>,
@@ -258,6 +259,18 @@ impl Default for RuntimeSettings {
             proving_timeout_secs: 3600,
             claim_predicate_jobs: true,
         }
+    }
+}
+
+impl RuntimeSettings {
+    /// Whether the operator turned `backend` on benchmark device `device` (`gpu0`) off: the device,
+    /// the backend, or the pair (Settings, kept in `devices.toml`).
+    pub fn pair_turned_off(&self, device: &str, backend: &str) -> bool {
+        self.disabled_devices.contains(device)
+            || self.disabled_backends.contains(backend)
+            || self
+                .disabled_device_backends
+                .contains(&(device.to_string(), backend.to_string()))
     }
 }
 
@@ -694,6 +707,10 @@ pub struct MinerState {
 
     // Hardware
     pub hardware: HardwareInfo,
+    /// The benchmark device ids (`gpu0`, `cpu`) the worker pool has a slot on, after the config's
+    /// device selection (`[prover] devices` / `exclude_devices`); `None` until the pool is known.
+    /// A card the selection left out has no worker, though the saved suite may still hold its rows.
+    pub live_devices: Option<HashSet<String>>,
     pub cpu_stat_snapshot: CpuStatSnapshot,
     pub intel_gpu_energy: std::collections::HashMap<u32, crate::hardware::IntelGpuEnergySnapshot>,
 
@@ -806,9 +823,9 @@ pub struct MinerState {
     /// A stake of more HEMI under way in this process (`[s]` on the Wallet tab, or `zkminer stake`
     /// beside the miner): one at a time.
     pub stake_action: Option<StakeActionView>,
-    /// `[s]` was pressed once on the Wallet tab offering this amount (wei): the next `[s]` stakes it,
-    /// any other key disarms it.
-    pub wallet_stake_armed: Option<u128>,
+    /// `[s]` on the Wallet tab offered this amount (wei), at this time: `y` stakes it while the
+    /// offer stands (`crate::stake::offer_stands`); another `s` keeps it; any other key disarms it.
+    pub wallet_stake_armed: Option<(u128, std::time::Instant)>,
     /// The Wallet tab's line about staking: the confirmation asked for, or how the last stake ended.
     pub wallet_stake_note: Option<String>,
     /// What this session's finished jobs earned and cost (`record_finished`).
@@ -927,6 +944,30 @@ pub struct ActivePage {
     /// When it was logged, in unix seconds (as `pages.log` stamps it).
     pub at: i64,
     pub text: String,
+}
+
+/// Where the dashboard reads `pages.log` from (`zkminer status` counts its pages): set by the
+/// miner's page sink when it starts ([`set_page_log`]). Unset (a mock run, a test): the banner
+/// knows only the pages logged while it runs.
+type PageLogReader = Box<dyn Fn() -> Vec<(i64, String)> + Send + Sync>;
+static PAGE_LOG: std::sync::OnceLock<PageLogReader> = std::sync::OnceLock::new();
+
+/// Tell the dashboard how to read the pages log: every page in it, oldest first, as (unix seconds,
+/// line as written, its timestamp first). The first call wins.
+pub fn set_page_log(read: impl Fn() -> Vec<(i64, String)> + Send + Sync + 'static) {
+    let _ = PAGE_LOG.set(Box::new(read));
+}
+
+fn read_page_log() -> Option<Vec<(i64, String)>> {
+    PAGE_LOG.get().map(|read| read())
+}
+
+/// A `pages.log` line's text, without the timestamp it starts with.
+fn page_log_text(line: &str) -> &str {
+    match line.split_once(' ') {
+        Some((stamp, rest)) if !stamp.starts_with("PAGE") => rest,
+        _ => line,
+    }
 }
 
 /// The acknowledgement file `zkminer status --ack` keeps (`~/.zkminer/logs/pages.ack`): read
@@ -1394,6 +1435,7 @@ impl Default for MinerState {
             benchmark_selected_device: 0,
             benchmark_device_in_progress: None,
             hardware: HardwareInfo::default(),
+            live_devices: None,
             cpu_stat_snapshot: CpuStatSnapshot::default(),
             intel_gpu_energy: std::collections::HashMap::new(),
             current_screen: Screen::Dashboard,
@@ -1712,16 +1754,83 @@ impl MinerState {
         self.active_pages.retain(|_, p| p.at > acked);
     }
 
+    /// Puts on the banner every page of `pages` (`pages.log`'s, oldest first) logged after
+    /// `acked`, as `zkminer status` counts them unacknowledged: pages from before the dashboard
+    /// came up (an earlier run's included) are shown before `[A]` can acknowledge them. A page of a
+    /// code the banner already holds a later one of is not shown again.
+    pub fn seed_pages(&mut self, pages: &[(i64, String)], acked: i64) {
+        for (at, line) in pages.iter().filter(|(at, _)| *at > acked) {
+            let text = zkminer_chain::programs::sanitize_log(page_log_text(line));
+            let newer_held = self
+                .active_pages
+                .get(page_code(&text))
+                .is_some_and(|p| p.at > *at);
+            if !newer_held {
+                self.note_active_page(*at, text);
+            }
+        }
+    }
+
+    /// [`Self::seed_pages`] from the pages log, when the dashboard can read it and acknowledges in
+    /// `pages.ack` ([`Self::page_ack`]).
+    pub fn seed_pages_from_log(&mut self) {
+        if let (Some(ack), Some(pages)) = (self.page_ack, read_page_log()) {
+            self.seed_pages(&pages, (ack.read)());
+        }
+    }
+
     /// `[A]`: acknowledges every page shown, in the file `zkminer status --ack` writes, up to the
     /// latest of them, so both agree on what is acknowledged.
     pub fn acknowledge_pages(&mut self) {
+        let log = read_page_log();
+        self.acknowledge_pages_in(log.as_deref());
+    }
+
+    /// [`Self::acknowledge_pages`] with `log`, the pages log as read now (`None`: not readable
+    /// here). The acknowledgement is a time, so it covers every page of the log up to it: a page
+    /// in it the banner does not show (logged by another process since, or missed) is put on the
+    /// banner instead, and nothing is acknowledged until `[A]` is pressed again with it shown. The
+    /// log line counts the pages of the log acknowledged, as `zkminer status` counts them.
+    pub fn acknowledge_pages_in(&mut self, log: Option<&[(i64, String)]>) {
         let Some(latest) = self.active_pages.values().map(|p| p.at).max() else {
             return;
         };
-        let n = self.active_pages.len();
+        let mut n = self.active_pages.len();
         if let Some(ack) = self.page_ack {
+            let acked = (ack.read)();
             // Never back: `zkminer status --ack` may have acknowledged later ones.
-            let upto = latest.max((ack.read)());
+            let upto = latest.max(acked);
+            if let Some(log) = log {
+                let covered: Vec<&(i64, String)> = log
+                    .iter()
+                    .filter(|(at, _)| *at > acked && *at <= upto)
+                    .collect();
+                let unshown = covered
+                    .iter()
+                    .filter(|(at, line)| {
+                        let text = zkminer_chain::programs::sanitize_log(page_log_text(line));
+                        // A second's slack: the banner's copy and the log's are stamped apart.
+                        self.active_pages
+                            .get(page_code(&text))
+                            .is_none_or(|p| p.at.saturating_add(1) < *at)
+                    })
+                    .count();
+                if unshown > 0 {
+                    self.seed_pages(log, acked);
+                    self.add_log(
+                        LogLevel::Warn,
+                        format!(
+                            "Not acknowledged: {unshown} more page(s) in the pages log were not on \
+                             the banner. They are now; read them (6:logs, `zkminer status`) and \
+                             press [A] again"
+                        ),
+                    );
+                    return;
+                }
+                if !covered.is_empty() {
+                    n = covered.len();
+                }
+            }
             if let Err(e) = (ack.write)(upto) {
                 self.add_log(
                     LogLevel::Error,
@@ -2099,10 +2208,24 @@ impl MinerState {
 
     /// Adds a line to the dashboard's activity log only: for a line its caller has already logged.
     pub fn add_log_logged(&mut self, level: LogLevel, message: impl Into<String>) {
+        let mut message = message.into();
+        // The dashboard draws a line's characters as they are: a control character (an ESC
+        // sequence in an RPC's error text) would reach the terminal. Callers clean such text; this
+        // is the backstop.
+        if message.chars().any(char::is_control) {
+            message = message
+                .chars()
+                .filter_map(|c| match c {
+                    '\n' | '\r' | '\t' => Some(' '),
+                    c if c.is_control() => None,
+                    c => Some(c),
+                })
+                .collect();
+        }
         self.activity_log.push_back(ActivityEntry {
             timestamp: chrono::Utc::now(),
             level,
-            message: message.into(),
+            message,
         });
         self.log_total_added += 1;
         // Keep last 1000 entries
@@ -2176,6 +2299,9 @@ mod activity_log_tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mut s = MinerState::default();
         tracing::subscriber::with_default(Capture(seen.clone()), || {
+            // Another test's thread may have registered these callsites with no subscriber while
+            // this one ran (a cached "never"): ask every callsite again under this subscriber.
+            tracing::callsite::rebuild_interest_cache();
             s.add_log(LogLevel::Warn, "a warning");
             s.add_log(LogLevel::Success, "done");
             s.add_log_logged(LogLevel::Error, "logged by the caller");
@@ -2659,6 +2785,105 @@ mod mining_state_tests {
 
         assert_eq!(page_code("PAGE: CLOCK-SKEW — x"), "CLOCK-SKEW");
         assert_eq!(page_code("PAGE something"), "PAGE");
+    }
+
+    /// Pages in `pages.log` from before the dashboard came up are on the banner from the start;
+    /// `[A]` never acknowledges a page of the log the banner did not show, and its log line counts
+    /// the log's pages it acknowledged.
+    #[test]
+    fn the_banner_shows_the_logs_pages_before_it_acknowledges_them() {
+        fn ack() -> &'static std::sync::Mutex<i64> {
+            static ACK: std::sync::Mutex<i64> = std::sync::Mutex::new(50);
+            &ACK
+        }
+        let mut s = MinerState {
+            page_ack: Some(PageAck {
+                read: || *ack().lock().unwrap(),
+                write: |at| {
+                    *ack().lock().unwrap() = at;
+                    Ok(())
+                },
+            }),
+            ..MinerState::default()
+        };
+        let mut log = vec![
+            (
+                40,
+                "1970-01-01T00:00:40Z PAGE: DISK-LOW — acknowledged".to_string(),
+            ),
+            (
+                60,
+                "1970-01-01T00:01:00Z PAGE: SLASHED — job 0x1".to_string(),
+            ),
+            (
+                70,
+                "1970-01-01T00:01:10Z PAGE: LOCK-LATE — job 0x2".to_string(),
+            ),
+            (
+                80,
+                "1970-01-01T00:01:20Z PAGE: LOCK-LATE — job 0x3 \u{1b}[2J".to_string(),
+            ),
+        ];
+        s.seed_pages(&log, 50);
+        assert_eq!(
+            s.active_pages.keys().collect::<Vec<_>>(),
+            [&"LOCK-LATE".to_string(), &"SLASHED".to_string()],
+            "the unacknowledged pages, one per code"
+        );
+        assert_eq!(s.active_pages["LOCK-LATE"].at, 80);
+        assert_eq!(
+            s.active_pages["LOCK-LATE"].text,
+            "PAGE: LOCK-LATE — job 0x3 [2J"
+        );
+        // A newer page of a code is not replaced by an older one of the log.
+        s.note_active_page(90, "PAGE: LOCK-LATE — job 0x4");
+        s.seed_pages(&log, 50);
+        assert_eq!(s.active_pages["LOCK-LATE"].at, 90);
+
+        // Another process logs a page the banner does not hold, before the latest shown: `[A]`
+        // shows it and acknowledges nothing.
+        log.push((
+            85,
+            "1970-01-01T00:01:25Z PAGE: FUNDS-SHORT — send ETH".to_string(),
+        ));
+        log.push((
+            90,
+            "1970-01-01T00:01:30Z PAGE: LOCK-LATE — job 0x4".to_string(),
+        ));
+        s.acknowledge_pages_in(Some(&log));
+        assert_eq!(*ack().lock().unwrap(), 50, "nothing acknowledged");
+        assert!(s.active_pages.contains_key("FUNDS-SHORT"));
+        assert!(s
+            .activity_log
+            .back()
+            .unwrap()
+            .message
+            .contains("1 more page(s)"));
+
+        // Now every page up to the latest is shown: acknowledged, and counted as status counts.
+        s.acknowledge_pages_in(Some(&log));
+        assert_eq!(*ack().lock().unwrap(), 90);
+        assert!(s.active_pages.is_empty());
+        assert!(
+            s.activity_log
+                .back()
+                .unwrap()
+                .message
+                .starts_with("5 page(s) acknowledged"),
+            "{:?}",
+            s.activity_log.back()
+        );
+    }
+
+    /// A control character in an activity line never reaches the terminal.
+    #[test]
+    fn activity_lines_carry_no_control_characters() {
+        let mut s = MinerState::default();
+        s.add_log_logged(LogLevel::Error, "bad \u{1b}]52;c;QUFB\u{7} news\nnext");
+        assert_eq!(
+            s.activity_log.back().unwrap().message,
+            "bad ]52;c;QUFB news next"
+        );
     }
 
     /// A failed write leaves the banner up and says so.

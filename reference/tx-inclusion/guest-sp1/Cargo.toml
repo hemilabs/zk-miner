@@ -1,0 +1,17 @@
+[package]
+name = "tx-inclusion-sp1"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Its own workspace and lockfile, like every guest in this repository, so no zkminer or Windows build
+# compiles it: built for riscv64im-succinct-zkvm-elf with SP1's toolchain, reproducibly in its docker
+# image (`cargo prove build --docker`, from this directory).
+[workspace]
+
+[dependencies]
+# sp1-zkvm 6.8.1: the SP1 SDK the miner's SP1 worker executes and proves with.
+sp1-zkvm = "=6.8.1"
+# The statement, unchanged: the same code (and checks) as the risc0 guest's.
+hemiprove-tx-inclusion = { path = "../statement" }

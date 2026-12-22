@@ -57,9 +57,26 @@ pub(super) enum Route {
     /// A witness job this host does not serve now (no runtime, serving off, its caller not admitted,
     /// journal-bound jobs off, a verdict that holds): the brain sets it aside for `wait`, as the
     /// inline path sets aside a job it cannot claim, so it neither keeps its price rank in the
-    /// capped Open set nor takes a slot of the per-tick cut.
-    WitnessUnserved { wait: std::time::Duration },
+    /// capped Open set nor takes a slot of the per-tick cut. `why` is what the status line counts it
+    /// under.
+    WitnessUnserved {
+        wait: std::time::Duration,
+        why: &'static str,
+    },
 }
+
+/// Why a witness job is set aside ([`Route::WitnessUnserved`]), as the status line counts it.
+pub(super) const UNSERVED_SERVING_OFF: &str = "a witness job (witness serving is off)";
+pub(super) const UNSERVED_CALLER: &str = "a witness job from a caller not on [witness] callers";
+pub(super) const UNSERVED_HELD: &str = "a witness job (new witness work is held back)";
+pub(super) const UNSERVED_NO_SP1_EXECUTE: &str = "an SP1 witness job (no SP1 execute worker)";
+pub(super) const UNSERVED_PREDICATE: &str =
+    "a witness job (claim_predicate_jobs is off: witness jobs are journal-bound)";
+pub(super) const UNSERVED_RETRY: &str = "a witness job waiting to be looked at again";
+pub(super) const UNSERVED_DECLINED: &str = "a witness job its verdict declines";
+pub(super) const UNSERVED_WATCH_ONLY: &str = "a witness job (watch-only simulates none)";
+pub(super) const UNSERVED_POST_LOCK: &str =
+    "a witness job from a caller with too many post-lock failures";
 
 /// What a job's `inputData` says it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +131,11 @@ pub(super) fn route(
         None => match known_class(job.info.job_id) {
             Some(Class::Witness) => Route::WitnessUnserved {
                 wait: policy::UNSERVED_SET_ASIDE,
+                why: if super::watch_only() {
+                    UNSERVED_WATCH_ONLY
+                } else {
+                    UNSERVED_SERVING_OFF
+                },
             },
             _ => Route::Inline,
         },
@@ -167,7 +189,8 @@ mod tests {
         assert_eq!(
             route(None, &job(w), B256::ZERO, true),
             Route::WitnessUnserved {
-                wait: policy::UNSERVED_SET_ASIDE
+                wait: policy::UNSERVED_SET_ASIDE,
+                why: UNSERVED_SERVING_OFF,
             },
             "unserved: set aside, as the inline path set it aside before witness jobs were served"
         );

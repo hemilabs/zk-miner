@@ -25,6 +25,15 @@
 //! measure worker would skip it before the builder ran). The `sys_rand` seed is the public rule's,
 //! as a miner's.
 //!
+//! **SP1 (`sp1.groth16.v1`).** The SP1 worker (`--sp1-worker`, else `[witness]
+//! sp1_execute_binary`) in its execute mode replaces the risc0 CPU worker, its build handshake asked
+//! as the miner asks it; the ELF (`--elf`'s too) is held to `programId` by its vkey hash, derived on
+//! an SP1 measure worker of the same binary before the builder runs (`--program-id-timeout-secs`);
+//! the guest runs once, recorded at the pseudo-po2 0, on `prefix ‖ W` or, under the proof-nonce
+//! marker, on `W` with the job's `getProofNonce(jobId, prover)`; `maxGuestCycles` is in SP1
+//! proving-cost units; the fulfil is estimated with a 356-byte seal. `--adversarial` and `--po2`
+//! are refused for SP1 jobs.
+//!
 //! **Outputs (§16):** fuel, fetches, bytes, the builder's peak memory, `|W|`, cycles in the
 //! `maxGuestCycles` unit and the journal per po2, the pinned bytes and the binding's mutation check,
 //! the estimated fulfil DA size, and this host's admission parameters; one JSON document.
@@ -76,9 +85,10 @@ use zkminer_witness_host::adversarial::{
 use zkminer_witness_host::broker_proc::BrokerProcess;
 use zkminer_witness_host::paths;
 use zkminer_witness_host::pipeline::{
-    eviction_by_age, execute_worker_build, host_maxima, po2_list, simulate_witness_job,
-    ArtifactOrigin, CycleJudging, HookFuture, HostContext, ImageIdFn, JobInput, PipelineHooks,
-    Simulated, Skip, DEFAULT_MAX_ARTIFACT_BYTES, MAX_HOST_GUEST_CYCLES,
+    eviction_by_age, execute_worker_build, host_maxima, is_sp1_proof_system, po2_list,
+    simulate_witness_job, ArtifactOrigin, CycleJudging, HookFuture, HostContext, JobInput,
+    PipelineHooks, ProgramIdFn, Simulated, Skip, Sp1Execute, DEFAULT_MAX_ARTIFACT_BYTES,
+    MAX_HOST_GUEST_CYCLES, SP1_PO2,
 };
 use zkminer_witness_host::spawner::Spawner;
 use zkminer_witness_store::{ExpectedIdentity, Store, StoreIdentityInit, StoreOptions};
@@ -141,6 +151,12 @@ pub struct WitnessSimOptions {
     pub keccak_po2: u8,
     pub broker_config: Option<PathBuf>,
     pub execute_worker: Option<PathBuf>,
+    /// The SP1 worker (`zkminer-prove-sp1`) for an `sp1.groth16.v1` job: its sandboxed execute
+    /// (default `[witness] sp1_execute_binary`) and, on a measure worker of the same binary, the
+    /// ELF's vkey hash.
+    pub sp1_worker: Option<PathBuf>,
+    /// Bound on deriving an SP1 ELF's vkey hash (SP1's `setup` on the CPU: minutes for a large one).
+    pub program_id_timeout: Duration,
     pub cache_dir: Option<PathBuf>,
     pub execute_timeout: Duration,
     pub out: Option<PathBuf>,
@@ -262,6 +278,9 @@ pub struct WitnessFacts {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CyclesReport {
+    /// What `maxGuestCycles` counts for this job's proof system: `cycles` (risc0's sized cycles) or
+    /// `sp1-proving-cost` (SP1's proving-cost units, owner decision 4).
+    pub unit: &'static str,
     pub declared_max_guest_cycles: String,
     /// The largest over the executed po2s.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -535,6 +554,9 @@ struct SimHost {
     broker_binary: PathBuf,
     broker_memory: u64,
     execute_build: String,
+    /// The SP1 execute worker, for an `sp1.groth16.v1` job (then also `execute_binary` and
+    /// `execute_build`, which the report names; no risc0 worker is needed).
+    sp1: Option<Sp1Execute>,
     work: PathBuf,
     store: Arc<Store>,
     /// This run's `maxGuestCycles` maximum (see [`CyclesReport::host_max_source`]).
@@ -567,6 +589,7 @@ impl SimHost {
         opts: &WitnessSimOptions,
         router: Address,
         prover: Address,
+        sp1_job: bool,
     ) -> Result<Self> {
         #[cfg(target_os = "linux")]
         let root = zkminer_witness_sandbox::delegated_root().context(
@@ -581,12 +604,25 @@ impl SimHost {
             w.builder_binary.as_deref(),
             paths::BUILDER_BINARY,
         )?)?;
-        let execute_binary = existing(paths::binary(
-            opts.execute_worker
-                .as_deref()
-                .or(w.execute_binary.as_deref()),
-            paths::EXECUTE_BINARY,
-        )?)?;
+        // The execute worker of the job's proof system: the risc0 CPU worker, or for an
+        // sp1.groth16.v1 job the SP1 worker (`--sp1-worker`, else `[witness] sp1_execute_binary`).
+        let (execute_binary, sp1_binary) = if sp1_job {
+            let b = existing(paths::binary(
+                opts.sp1_worker
+                    .as_deref()
+                    .or(w.sp1_execute_binary.as_deref()),
+                paths::SP1_EXECUTE_BINARY,
+            )?)?;
+            (b.clone(), Some(b))
+        } else {
+            let b = existing(paths::binary(
+                opts.execute_worker
+                    .as_deref()
+                    .or(w.execute_binary.as_deref()),
+                paths::EXECUTE_BINARY,
+            )?)?;
+            (b, None)
+        };
         let broker_binary = existing(paths::binary(
             config.broker.as_ref().and_then(|b| b.binary.as_deref()),
             paths::BROKER_BINARY,
@@ -637,9 +673,26 @@ impl SimHost {
             .context("the sandbox self-test did not finish")??
             .map_err(|e| anyhow::anyhow!("the sandbox self-test failed: {e}"))?;
         }
-        let execute_build = execute_worker_build(&execute_binary, &root, SETUP_BOUND)
-            .await
-            .map_err(|e| anyhow::anyhow!("the execute worker's build handshake: {e}"))?;
+        let (execute_build, sp1) = match sp1_binary {
+            Some(binary) => {
+                let build = sp1_execute_build(&binary, &root)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("the SP1 execute worker: {e}"))?;
+                let sp1 = Sp1Execute {
+                    binary,
+                    build: build.clone(),
+                    memory_bytes: w.sp1_execute_memory_bytes,
+                    guest_memory_limit: zkminer_prover::memory::sp1_prove_worker_memory_limit(),
+                };
+                (build, Some(sp1))
+            }
+            None => (
+                execute_worker_build(&execute_binary, &root, SETUP_BOUND)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("the execute worker's build handshake: {e}"))?,
+                None,
+            ),
+        };
         let cache = match &opts.cache_dir {
             Some(d) => d.clone(),
             None => dirs::home_dir()
@@ -707,6 +760,7 @@ impl SimHost {
             broker_binary,
             broker_memory: config.broker.as_ref().map_or(1 << 30, |b| b.memory_bytes),
             execute_build,
+            sp1,
             work,
             store: Arc::new(store),
             max_guest_cycles: host_max_guest_cycles(config, opts).0,
@@ -772,8 +826,8 @@ impl SimHost {
         Ok(b)
     }
 
-    /// A pipeline context on `broker`. Its `image_id_fn` names nothing; [`hooks_and_context`] sets the
-    /// real one.
+    /// A pipeline context on `broker`. Its `program_id_fn` names nothing; [`hooks_and_context`]
+    /// sets the real one.
     fn context(
         &self,
         broker: &BrokerProcess,
@@ -784,7 +838,7 @@ impl SimHost {
         execute_timeout: Duration,
     ) -> HostContext {
         let w = &config.witness;
-        let image_id_fn: ImageIdFn = Arc::new(|_: &[u8]| None);
+        let program_id_fn: ProgramIdFn = Arc::new(|_: B256, _: &[u8]| None);
         HostContext {
             spawner: self.spawner.clone(),
             broker: broker.client.clone(),
@@ -801,10 +855,55 @@ impl SimHost {
             execute_memory_bytes: w.execute_memory_bytes,
             execute_timeout,
             max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
-            image_id_fn,
+            program_id_fn,
             eviction_value: eviction_by_age(),
+            // An SP1 job's execute; `worker_builds` is then the SP1 worker's build (no prove worker
+            // runs here, as the risc0 execute build stands for risc0's).
+            sp1_execute: self.sp1.clone(),
         }
     }
+}
+
+/// The SP1 worker `bin`'s build id (`sp1/<sdk>/<worker>`) from its execute mode's handshake in the
+/// execute worker's sandbox, asked before any guest ran in it, as the miner asks it: Linux, the
+/// handshake in the SP1 flavour's cgroup limits; Windows, `sandbox_check::sp1_execute_check` (the
+/// handshake in the AppContainer, which fails a program by what it loads). Refused unless it answers
+/// as the SP1 worker (the risc0 CPU worker answers the same handshake).
+async fn sp1_execute_build(bin: &Path, root: &Path) -> Result<String, String> {
+    #[cfg(windows)]
+    let build = {
+        let _ = root;
+        let bin = bin.to_path_buf();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("simulate-sp1-execute-check".into())
+            .spawn(move || {
+                let _ = tx.send(zkminer_witness_host::sandbox_check::sp1_execute_check(
+                    &bin,
+                    SETUP_BOUND,
+                ));
+            })
+            .map_err(|e| format!("spawning the SP1 execute check: {e}"))?;
+        rx.await
+            .map_err(|_| "the SP1 execute check thread is gone".to_string())??
+    };
+    #[cfg(target_os = "linux")]
+    let build = zkminer_witness_host::pipeline::execute_worker_build_of(
+        zkminer_prover::witness_exec::ExecFlavour::Sp1,
+        bin,
+        root,
+        SETUP_BOUND,
+    )
+    .await
+    .map_err(|e| format!("its build handshake: {e}"))?;
+    if !build.starts_with("sp1/sp1-sdk ") {
+        return Err(format!(
+            "{} is not the SP1 worker: its execute mode names {build} (give --sp1-worker or set \
+             [witness] sp1_execute_binary to zkminer-prove-sp1)",
+            bin.display()
+        ));
+    }
+    Ok(build)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -823,6 +922,95 @@ struct SimHooks {
     fetched_elf: Arc<Mutex<Option<Vec<u8>>>>,
     /// Each executed po2 against `maxGuestCycles` ([`PipelineHooks::executed_po2`]).
     executed: Mutex<Vec<(u8, Option<u64>)>>,
+    /// An SP1 job: its ELF's vkey hash, derived on the SP1 measure worker and checked against
+    /// `programId` before the builder runs, as the miner checks it (owner decision 5). SP1's
+    /// execute does not check it, so the hook serves `--elf`'s bytes too (`given_elf`), through
+    /// the same check.
+    sp1_vkey: Option<VkeyFn>,
+    given_elf: Option<Vec<u8>>,
+}
+
+/// An SP1 ELF's vkey hash (`WorkerPool::derive_program_id` on an SP1 measure worker), or why not:
+/// `Err((refused, detail))`, `refused` when the worker refused the bytes as no SP1 program.
+type VkeyFn = Arc<dyn Fn(&[u8]) -> Result<B256, (bool, String)> + Send + Sync>;
+
+/// The SP1 measure worker for an SP1 job's vkey hash: a measure-only pool of `binary` (the SP1
+/// worker), as `zkminer simulate` measures SP1 jobs. Its `setup` is held by `timeout` alone.
+async fn sp1_vkey_fn(config: &ZkMinerConfig, binary: &Path, timeout: Duration) -> Result<VkeyFn> {
+    use zkminer_prover_protocol::BACKEND_SP1;
+    // Windows, with Low-integrity workers: the secrets unreadable to the worker that reads the
+    // requester's ELF, as every command that starts workers does first.
+    #[cfg(windows)]
+    super::run::protect_secrets(config);
+    let binaries =
+        std::collections::HashMap::from([(BACKEND_SP1.to_string(), binary.to_path_buf())]);
+    let mut pool = zkminer_prover::dispatcher::WorkerPool::new(
+        binaries,
+        config
+            .prover
+            .worker_search_paths
+            .iter()
+            .map(PathBuf::from)
+            .collect(),
+        None,
+    );
+    pool.only_backends([BACKEND_SP1]);
+    pool.measure_only();
+    pool.measure_setup_bound(None);
+    let pool = tokio::task::spawn_blocking(move || {
+        pool.discover_and_spawn();
+        pool
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("worker discovery task panicked: {e}"))?;
+    zkminer_prover::engine::init_worker_pool(pool);
+    let pool = zkminer_prover::engine::worker_pool().context("worker pool not initialised")?;
+    if pool.measure_workers_live(BACKEND_SP1) == 0 {
+        bail!(
+            "the SP1 measure worker ({}) did not start: an SP1 job's ELF is checked against programId (its vkey hash) on it",
+            binary.display()
+        );
+    }
+    Ok(Arc::new(move |elf: &[u8]| {
+        pool.derive_program_id(BACKEND_SP1, elf, Some(timeout))
+            .map(|d| B256::from(d.program_id))
+            .map_err(|e| {
+                (
+                    e.downcast_ref::<zkminer_prover_protocol::types::ProgramIdRefused>()
+                        .is_some(),
+                    format!("{e:#}"),
+                )
+            })
+    }))
+}
+
+/// The guest-ELF hook's verdict on an SP1 ELF's derived vkey hash (the miner's
+/// `elf_image_id_outcome` for SP1).
+fn sp1_vkey_outcome(
+    derived: Result<B256, (bool, String)>,
+    program_id: B256,
+) -> Result<(), (SkipReason, String)> {
+    match derived {
+        Ok(id) if id == program_id => Ok(()),
+        Ok(id) => Err((
+            SkipReason::ElfImageIdMismatch,
+            format!("the ELF's vkey hash is {id}, not the job's programId"),
+        )),
+        Err((true, e)) => Err((
+            SkipReason::ElfImageIdMismatch,
+            format!(
+                "the SP1 worker derives no vkey hash for the ELF: {}",
+                redact_urls(&e)
+            ),
+        )),
+        Err((false, e)) => Err((
+            SkipReason::HostInternal,
+            format!(
+                "deriving the ELF's vkey hash on the SP1 measure worker failed: {}",
+                redact_urls(&e)
+            ),
+        )),
+    }
 }
 
 impl PipelineHooks for SimHooks {
@@ -853,39 +1041,55 @@ impl PipelineHooks for SimHooks {
     }
 
     /// The miner's ELF path: the registry entry, then the bytes its `elf_hash` names from any URI
-    /// that serves them, else the first URI that answers (`download_elf`, guarded). Its image id is
-    /// checked by the execute worker.
+    /// that serves them, else the first URI that answers (`download_elf`, guarded). A risc0 ELF's
+    /// image id is checked by the execute worker; an SP1 ELF's vkey hash here, before the builder
+    /// runs ([`SimHooks::sp1_vkey`]).
     fn guest_elf(&self) -> HookFuture<'_, Result<Vec<u8>, (SkipReason, String)>> {
         Box::pin(async move {
-            let Some(client) = &self.client else {
-                return Err((
-                    SkipReason::ElfUnavailable,
-                    "no --elf, and no chain client to read the ProgramRegistry".into(),
-                ));
+            let elf = match &self.given_elf {
+                Some(elf) => elf.clone(),
+                None => self.fetch_elf().await?,
             };
-            let fetch = async {
-                let info = client
-                    .get_program_info(self.program_id)
+            if let Some(vkey) = &self.sp1_vkey {
+                let (f, bytes) = (vkey.clone(), elf.clone());
+                let derived = tokio::task::spawn_blocking(move || f(&bytes))
                     .await
-                    .map_err(|e| format!("the ProgramRegistry: {e:#}"))?;
-                zkminer_chain::programs::download_elf(
-                    client.elf_fetcher(),
-                    &info.storage_uris,
-                    info.elf_hash,
-                )
-                .await
-                .map_err(|e| format!("{e:#}"))
-            };
-            let elf = match tokio::time::timeout(ELF_FETCH_BOUND, fetch).await {
-                Ok(Ok(elf)) => elf,
-                Ok(Err(e)) => return Err((SkipReason::ElfUnavailable, redact_urls(&e))),
-                Err(_) => {
-                    return Err((SkipReason::ElfUnavailable, "the ELF fetch timed out".into()))
-                }
-            };
+                    .map_err(|e| (SkipReason::HostInternal, format!("{e}")))?;
+                sp1_vkey_outcome(derived, self.program_id)?;
+            }
             *self.fetched_elf.lock().unwrap_or_else(|p| p.into_inner()) = Some(elf.clone());
             Ok(elf)
         })
+    }
+}
+
+impl SimHooks {
+    /// The ELF from the ProgramRegistry, as the miner reads it.
+    async fn fetch_elf(&self) -> Result<Vec<u8>, (SkipReason, String)> {
+        let Some(client) = &self.client else {
+            return Err((
+                SkipReason::ElfUnavailable,
+                "no --elf, and no chain client to read the ProgramRegistry".into(),
+            ));
+        };
+        let fetch = async {
+            let info = client
+                .get_program_info(self.program_id)
+                .await
+                .map_err(|e| format!("the ProgramRegistry: {e:#}"))?;
+            zkminer_chain::programs::download_elf(
+                client.elf_fetcher(),
+                &info.storage_uris,
+                info.elf_hash,
+            )
+            .await
+            .map_err(|e| format!("{e:#}"))
+        };
+        match tokio::time::timeout(ELF_FETCH_BOUND, fetch).await {
+            Ok(Ok(elf)) => Ok(elf),
+            Ok(Err(e)) => Err((SkipReason::ElfUnavailable, redact_urls(&e))),
+            Err(_) => Err((SkipReason::ElfUnavailable, "the ELF fetch timed out".into())),
+        }
     }
 }
 
@@ -1148,6 +1352,19 @@ pub fn po2_plan(asked: Option<&[u8]>, cards: Option<(Vec<u8>, String)>) -> Po2Pl
     }
 }
 
+/// An SP1 job's plan: its one execution, recorded at the pseudo-po2 [`SP1_PO2`], which every SP1
+/// card proves (SP1 shards on its own), judged there.
+pub fn sp1_po2_plan() -> Po2Plan {
+    Po2Plan {
+        po2s: vec![SP1_PO2],
+        required: vec![SP1_PO2],
+        source: format!(
+            "sp1: one execution, at the pseudo-po2 {SP1_PO2}, which every SP1 card proves (SP1 shards on its own)"
+        ),
+        provers: "every SP1 card proves",
+    }
+}
+
 /// The sizes this configuration's risc0 cards prove jobs at, sized as the miner sizes them
 /// (`benchmark::risc0_job_po2`): each risc0 row of `suite` (the benchmark cache, while this
 /// hardware still matches it) at its `prover.risc0_job_po2` size, else its calibration or the
@@ -1388,6 +1605,11 @@ fn fill_success(r: &mut WitnessReport, s: &Simulated, d: &JobDescriptor, f: Succ
         })
         .collect();
     r.cycles = Some(CyclesReport {
+        unit: if is_sp1_proof_system(d.proofSystemId) {
+            "sp1-proving-cost"
+        } else {
+            "cycles"
+        },
         declared_max_guest_cycles: declared.maxGuestCycles.to_string(),
         measured: s
             .per_po2
@@ -1436,8 +1658,28 @@ fn fill_success(r: &mut WitnessReport, s: &Simulated, d: &JobDescriptor, f: Succ
     });
 }
 
-/// The exact `fulfillJobHashed` this job's fulfil would send (a placeholder seal of a Groth16
-/// seal's length), its DA estimate by the chain's `GasPriceOracle` when the configured RPC answers,
+/// The `proofBytes` a fulfil of a job of `proof_system_id` carries, as the miner's claim gate sizes
+/// it (`fulfil_seal_spec`): an SP1 Groth16 seal's 356 bytes; for the single-leg Keccak STARK id
+/// only the adapter's 4-byte selector (the seal goes to the Facts registry as a session; the pinned
+/// selector, which a verified route must equal); a risc0 Groth16 seal's 260 bytes otherwise
+/// (Groth16 and the hybrid, whose `proofBytes` is that seal).
+fn fulfil_seal(proof_system_id: B256) -> SealSpec {
+    use zkminer_chain::auction::ProofSystem;
+    if is_sp1_proof_system(proof_system_id) {
+        return SealSpec::Placeholder {
+            len: zkminer_chain::binding::SP1_GROTH16_SEAL_BYTES,
+        };
+    }
+    match ProofSystem::from_id(proof_system_id) {
+        Some(ProofSystem::Risc0KeccakStark) => SealSpec::Exact(alloy::primitives::Bytes::from(
+            zkminer_chain::deployment::pins::RISC0_KECCAK_STARK_SELECTOR.to_vec(),
+        )),
+        _ => SealSpec::risc0_groth16(),
+    }
+}
+
+/// The exact `fulfillJobHashed` this job's fulfil would send (its seal by [`fulfil_seal`]: a
+/// placeholder of a proof's length, or the Keccak STARK selector), its DA estimate by the chain's `GasPriceOracle` when the configured RPC answers,
 /// else the RPC-free upper bound, held to the claim gate's operator cap `cap_bytes` as the miner's
 /// `DaCapPolicy` holds it (the backlog is not on this side: `notChecked`).
 async fn fulfil_report(
@@ -1450,7 +1692,7 @@ async fn fulfil_report(
     cap_bytes: u64,
 ) -> FulfilReport {
     let fulfil = HashedFulfil::from_descriptor(d);
-    let seal = SealSpec::risc0_groth16();
+    let seal = fulfil_seal(d.proofSystemId);
     let calldata = fulfill_job_hashed_calldata(job_id, &fulfil, journal, &seal.bytes());
     let calldata_bytes = calldata.len();
     let tx_len = conservative_fulfil_tx(chain_id, router, calldata).len();
@@ -1720,7 +1962,11 @@ async fn run_pipeline(
         prover: p.prover,
         chain_id: p.config.chain.chain_id,
         router: p.router,
-        elf: p.elf.as_deref(),
+        // An SP1 job's `--elf` goes through the guest-ELF hook, which checks its vkey hash.
+        elf: p
+            .elf
+            .as_deref()
+            .filter(|_| !is_sp1_proof_system(p.descriptor.proofSystemId)),
         artifact: p.builder.as_deref(),
         current_block,
     };
@@ -1740,8 +1986,11 @@ fn hooks_and_context(
     cycle_judging: CycleJudging,
     keccak_po2: u8,
     execute_timeout: Duration,
+    sp1_vkey: Option<VkeyFn>,
 ) -> (SimHooks, HostContext) {
-    let slot = Arc::new(Mutex::new(p.elf.clone()));
+    // An SP1 job's ELF, `--elf`'s too, is named only once the hook checked its vkey hash.
+    let sp1 = sp1_vkey.is_some();
+    let slot = Arc::new(Mutex::new(if sp1 { None } else { p.elf.clone() }));
     let hooks = SimHooks {
         token: token.clone(),
         charges: Mutex::new(Vec::new()),
@@ -1750,6 +1999,8 @@ fn hooks_and_context(
         program_id: p.descriptor.programId,
         fetched_elf: slot.clone(),
         executed: Mutex::new(Vec::new()),
+        sp1_vkey,
+        given_elf: if sp1 { p.elf.clone() } else { None },
     };
     let mut ctx = host.context(
         broker,
@@ -1760,7 +2011,9 @@ fn hooks_and_context(
         execute_timeout,
     );
     let id = p.descriptor.programId;
-    ctx.image_id_fn = Arc::new(move |b: &[u8]| {
+    // The ELF the hook fetched (and checked against `programId`) is the only one it names, under
+    // whichever proof system: the pipeline asks only for the job's.
+    ctx.program_id_fn = Arc::new(move |_: B256, b: &[u8]| {
         slot.lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_deref()
@@ -1781,6 +2034,19 @@ pub async fn run(config_path: Option<&Path>, opts: WitnessSimOptions) -> Result<
         zkminer_prover::windows_account::log_startup_strip();
     }
     let p = prepare(config_path, &opts)?;
+    let sp1 = is_sp1_proof_system(p.descriptor.proofSystemId);
+    if sp1 && opts.adversarial.is_some() {
+        bail!(
+            "zkminer simulate --adversarial does not support sp1.groth16.v1 witness jobs yet: run it without \
+             --adversarial (the simulation, the binding check and the fulfil estimate), and check the binding \
+             with `zkminer witness binding check`"
+        );
+    }
+    if sp1 && opts.po2s.is_some() {
+        bail!(
+            "--po2 sizes risc0 segments: an sp1.groth16.v1 job is executed once (SP1 shards on its own); drop --po2"
+        );
+    }
     // The chain is read for the fulfil's DA estimate and, without `--elf`, the ProgramRegistry.
     let client = match ChainClient::new_watch_only(&p.config, p.prover).await {
         Ok(c) => Some(c),
@@ -1801,7 +2067,12 @@ pub async fn run(config_path: Option<&Path>, opts: WitnessSimOptions) -> Result<
         Some(c) => c.get_block_number().await.unwrap_or(0),
         None => 0,
     };
-    let host = SimHost::start(&p.config, &p.secret, &opts, p.router, p.prover).await?;
+    let host = SimHost::start(&p.config, &p.secret, &opts, p.router, p.prover, sp1).await?;
+    // An SP1 job's ELF is checked against its vkey hash on an SP1 measure worker of the same binary.
+    let sp1_vkey = match &host.sp1 {
+        Some(e) => Some(sp1_vkey_fn(&p.config, &e.binary, opts.program_id_timeout).await?),
+        None => None,
+    };
     let broker_toml = read_broker_config(&p.broker_config)?;
     let token = AbortToken::new();
     {
@@ -1815,6 +2086,7 @@ pub async fn run(config_path: Option<&Path>, opts: WitnessSimOptions) -> Result<
     let w = &p.config.witness;
     let (host_max_cycles, host_max_source) = host_max_guest_cycles(&p.config, &opts);
     let plan = match &opts.po2s {
+        _ if sp1 => sp1_po2_plan(),
         Some(asked) => po2_plan(Some(asked), None),
         None => po2_plan(
             None,
@@ -1887,6 +2159,7 @@ pub async fn run(config_path: Option<&Path>, opts: WitnessSimOptions) -> Result<
         },
         opts.keccak_po2,
         opts.execute_timeout,
+        sp1_vkey,
     );
     let result = run_pipeline(&p, &ctx, &hooks, current_block).await;
     let declared = decode(&p.descriptor.inputData).map(|e| e.job.limits).ok();
@@ -2003,6 +2276,10 @@ pub async fn run(config_path: Option<&Path>, opts: WitnessSimOptions) -> Result<
             .as_ref()
             .is_some_and(|v| v.reason == SkipReason::GuestCyclesAboveLimit);
         match (&report.cycle_limit, over_cap) {
+            (Some(c), true) if sp1 => bail!(
+                "a miner would skip this job: {v}, over maxGuestCycles {} (SP1 proving-cost units)",
+                c.max_guest_cycles
+            ),
             (Some(c), true) if !plan.required.is_empty() => {
                 let over: Vec<u8> = c.over_at.iter().copied().filter(|p| plan.required.contains(p)).collect();
                 bail!(
@@ -2461,6 +2738,8 @@ impl Adversary<'_> {
                     CycleJudging::EveryPo2,
                     self.opts.keccak_po2,
                     self.opts.execute_timeout.min(remaining),
+                    // Never an SP1 job: `--adversarial` refuses those.
+                    None,
                 );
                 let r = run_pipeline(p, &ctx, &hooks, self.current_block).await;
                 drop(broker);
@@ -3127,5 +3406,47 @@ mod tests {
         );
         let json = serde_json::to_value(&v).unwrap();
         assert!(json.get("retryMaxAttempts").is_none());
+    }
+
+    /// The fulfil's DA estimate sizes the `proofBytes` the miner's claim gate sizes: an SP1 Groth16
+    /// seal, the single-leg Keccak STARK selector, a risc0 Groth16 seal (Groth16 and the hybrid).
+    #[test]
+    fn the_fulfil_seal_follows_the_proof_system() {
+        use zkminer_chain::auction::ProofSystem;
+        let len = |ps: ProofSystem| fulfil_seal(ps.id()).bytes().len();
+        assert_eq!(len(ProofSystem::Sp1Groth16), 356);
+        assert_eq!(len(ProofSystem::Risc0Groth16), 260);
+        assert_eq!(len(ProofSystem::Risc0Hybrid), 260);
+        assert_eq!(
+            fulfil_seal(ProofSystem::Risc0KeccakStark.id()),
+            SealSpec::Exact(alloy::primitives::Bytes::from(vec![0x0b, 0xd8, 0xee, 0x7e]))
+        );
+    }
+
+    /// An SP1 job is executed once, at the pseudo-po2, and its ELF is held to the vkey hash.
+    #[test]
+    fn an_sp1_job_runs_once_and_its_vkey_must_be_the_program_id() {
+        let plan = sp1_po2_plan();
+        assert_eq!((plan.po2s, plan.required), (vec![SP1_PO2], vec![SP1_PO2]));
+        let pid = B256::repeat_byte(7);
+        assert_eq!(sp1_vkey_outcome(Ok(pid), pid), Ok(()));
+        assert_eq!(
+            sp1_vkey_outcome(Ok(B256::repeat_byte(8)), pid)
+                .unwrap_err()
+                .0,
+            SkipReason::ElfImageIdMismatch
+        );
+        assert_eq!(
+            sp1_vkey_outcome(Err((true, "not an ELF".into())), pid)
+                .unwrap_err()
+                .0,
+            SkipReason::ElfImageIdMismatch
+        );
+        assert_eq!(
+            sp1_vkey_outcome(Err((false, "timed out".into())), pid)
+                .unwrap_err()
+                .0,
+            SkipReason::HostInternal
+        );
     }
 }

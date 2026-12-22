@@ -415,6 +415,97 @@ pub fn is_ident(c: Option<char>) -> bool {
     c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Names an SP1 guest's sources may not use, besides [`BANNED_NAMES`]: every read of the input
+/// stream but `io::read_vec` (one stdin element, [`SP1_INPUT_READ`]), hints, unconstrained blocks
+/// and deferred proof verification. SP1 runs hints and unconstrained code in its executor only,
+/// unproven, and the miner's stdin carries no proofs.
+pub const SP1_BANNED_NAMES: &[&str] = &[
+    "io::read",
+    "hint",
+    "hint_slice",
+    "read_vec_raw",
+    "syscall_hint_len",
+    "syscall_hint_read",
+    "unconstrained",
+    "syscall_enter_unconstrained",
+    "syscall_exit_unconstrained",
+    "verify_sp1_proof",
+    "syscall_verify_sp1_proof",
+    "write_proof",
+];
+/// The one read an SP1 guest makes: its one stdin element.
+pub const SP1_INPUT_READ: &str = "read_vec";
+
+/// How often `src` uses `name` as a whole identifier path, outside comments, strings and test
+/// modules (`static` but not the lifetime `'static`).
+pub fn name_uses(src: &str, name: &str) -> usize {
+    let code = code_only(src);
+    let before = |start: usize| code[..start].chars().next_back();
+    let mut n = 0;
+    let mut from = 0;
+    while let Some(at) = code[from..].find(name) {
+        let start = from + at;
+        let end = start + name.len();
+        if !is_ident(before(start))
+            && before(start) != Some('\'')
+            && !is_ident(code[end..].chars().next())
+        {
+            n += 1;
+        }
+        from = end;
+    }
+    n
+}
+
+/// The SP1 names `src` uses ([`SP1_BANNED_NAMES`]), and the imports from SP1's crates that would
+/// hide one from a scan of names ([`sp1_import_violations`]).
+pub fn sp1_banned_names(src: &str) -> BTreeSet<String> {
+    let mut found: BTreeSet<String> = SP1_BANNED_NAMES
+        .iter()
+        .filter(|n| name_uses(src, n) > 0)
+        .map(|n| n.to_string())
+        .collect();
+    found.extend(sp1_import_violations(src));
+    found
+}
+
+/// The `use` statements of `src` naming `sp1_zkvm` or `sp1_lib` that a scan of names cannot see
+/// through: a glob (`io::*`: a bare `read()` after it reads a second stdin element), an alias
+/// (`io as i`, `read as r`), or a brace list that brings in `read` (`io::{read_vec, read}`).
+/// Paths are spelled out instead (`sp1_zkvm::io::read_vec()`), which the names catch.
+pub fn sp1_import_violations(src: &str) -> BTreeSet<String> {
+    let code = code_only(src);
+    let mut found = BTreeSet::new();
+    let mut from = 0;
+    while let Some(at) = code[from..].find("use") {
+        let start = from + at;
+        let end = start + "use".len();
+        from = end;
+        let before = code[..start].chars().next_back();
+        if is_ident(before) || !code[end..].starts_with(|c: char| c.is_whitespace()) {
+            continue;
+        }
+        let stmt = &code[end..code[end..].find(';').map_or(code.len(), |i| end + i)];
+        if !(stmt.contains("sp1_zkvm") || stmt.contains("sp1_lib")) {
+            continue;
+        }
+        let words: Vec<&str> = stmt
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '*'))
+            .filter(|w| !w.is_empty())
+            .collect();
+        if stmt.contains('*') {
+            found.insert("use sp1…::*".to_string());
+        }
+        if words.contains(&"as") {
+            found.insert("use sp1… as".to_string());
+        }
+        if words.contains(&"read") {
+            found.insert("io::read".to_string());
+        }
+    }
+    found
+}
+
 /// The banned names `src` uses, each as a whole identifier path (`static` but not the lifetime
 /// `'static`), the banned prefixes as `syscall_…`/`SYS_…`, and a `sys_read` of an fd other than
 /// stdin as `sys_read(fd)`.

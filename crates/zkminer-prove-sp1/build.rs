@@ -9,7 +9,33 @@ const EMBEDDED_GUESTS: [&str; 7] = [
     "zkop-mix",
 ];
 
+#[path = "src/executor_rev.rs"]
+mod executor_rev;
+
 fn main() {
+    // The hemilabs/sp1 commit of this build's executor, for its build id (`WORKER_VERSION`).
+    let lock = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+    println!("cargo:rerun-if-changed={}", lock.display());
+    let rev = std::fs::read_to_string(&lock)
+        .map(|l| executor_rev::sp1_executor_rev(&l))
+        .unwrap_or_else(|_| "unknown".to_string());
+    println!("cargo:rustc-env=ZKMINER_SP1_EXECUTOR_REV={rev}");
+
+    // Windows: shell32.dll and ole32.dll (only `SHGetKnownFolderPath` and the `CoTaskMemFree` of its
+    // result, through `dirs`, for `~/.sp1`) are loaded on first use instead of at start. Both load
+    // user32 or win32u, whose initialisation fails with win32k system calls disabled, which the
+    // witness execute's sandbox does (`zkminer-witness-winsandbox`): imported normally, the worker
+    // would die at start with STATUS_DLL_INIT_FAILED there, as the risc0 CPU worker did. The
+    // `--witness-execute` mode never asks for a known folder, so it never loads them; the other
+    // modes load them as before.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg-bin=zkminer-prove-sp1=/DELAYLOAD:shell32.dll");
+        println!("cargo:rustc-link-arg-bin=zkminer-prove-sp1=/DELAYLOAD:ole32.dll");
+        println!("cargo:rustc-link-arg-bin=zkminer-prove-sp1=delayimp.lib");
+    }
+
     println!("cargo:rerun-if-env-changed=ZKMINER_SP1_GUESTS_DIR");
     // Embed guests built elsewhere: Succinct's toolchain, which compiles them, has no Windows build.
     if let Some(dir) = std::env::var_os("ZKMINER_SP1_GUESTS_DIR") {

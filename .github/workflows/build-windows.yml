@@ -778,10 +778,13 @@ jobs:
           key: windows-sp1-worker-${{ hashFiles('Cargo.lock') }}
           restore-keys: windows-sp1-worker-
 
+      # The C runtime linked in (`+crt-static`): the worker also runs SP1 witness executes in the
+      # witness sandbox, which refuses a program that imports a DLL from its own directory, and the
+      # package ships the GPU workers' MSVC runtime beside it.
       - name: Build
         shell: bash
         env:
-          RUSTFLAGS: '-C target-cpu=x86-64-v3 -C target-feature=+adx'
+          RUSTFLAGS: '-C target-cpu=x86-64-v3 -C target-feature=+adx,+crt-static'
           LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
           ZKMINER_SP1_GUESTS_DIR: ${{ github.workspace }}\sp1-guests
         run: |
@@ -789,6 +792,7 @@ jobs:
           cargo build --locked --release -p zkminer-prove-sp1 --bin zkminer-prove-sp1
           echo "::notice title=sp1 worker build::$(( ($(date +%s) - start) / 60 )) min"
 
+      # Before the tests: what ships is the Build step's binary, not the one `cargo test` rebuilds.
       - name: Collect the worker and its DLLs
         shell: pwsh
         run: |
@@ -796,6 +800,23 @@ jobs:
           Copy-Item target\release\zkminer-prove-sp1.exe dist\
           scripts\windows\collect-dlls.ps1 -Binaries dist\zkminer-prove-sp1.exe `
             -SearchDirs ($env:ZKMINER_RUNTIME_DIRS -split ';') -Dest dist
+
+      # As for the risc0 CPU worker: a binary that imports a DLL needing win32k builds fine and dies
+      # at start in its sandbox. Check the imports of the binary that ships (dist/, the Build step's,
+      # collected above), then run the SP1 witness execute in its real sandbox on the fibonacci
+      # guest, as the miner runs it. `cargo test` rebuilds target/release/zkminer-prove-sp1.exe with
+      # the dev-dependencies' features (resolver 2): that build is the test's only, never shipped.
+      - name: Test the witness execute in the sandbox
+        shell: bash
+        env:
+          RUSTFLAGS: '-C target-cpu=x86-64-v3 -C target-feature=+adx,+crt-static'
+          LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
+          ZKMINER_SP1_GUESTS_DIR: ${{ github.workspace }}\sp1-guests
+        run: |
+          set -euo pipefail
+          python scripts/windows/check_sandboxed_imports.py dist zkminer-prove-sp1.exe
+          cargo test --locked --release -p zkminer-prove-sp1 --bin zkminer-prove-sp1 \
+            --test witness_execute_windows
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -905,9 +926,13 @@ jobs:
             }
           }
 
-      # The server goes beside the SP1 worker under its vendor's name, with sp1gnark.dll (gnark's
-      # Groth16 prover, which the server loads from beside itself) and, for HIP and SYCL, its
-      # libraries in `<name>-lib/`, which the worker puts on the PATH of the server it starts.
+      # The server goes beside the SP1 worker under its vendor's name, with its libraries in
+      # `<name>-lib/`, which the worker puts first on the PATH of the server it starts. That is where
+      # its sp1gnark.dll (gnark's Groth16 prover, built with this server) goes too: every vendor's
+      # server is installed in the one ~/.sp1/bin, so a copy beside them would be shared, and each
+      # vendor's build differs (a host with an NVIDIA and an Intel card had each worker install its
+      # own over the other's). The CUDA build's GPU Groth16 helper, which loads it from beside itself,
+      # keeps a copy beside the worker.
       - name: Collect the server and its DLLs
         if: steps.want.outputs.build == 'true'
         shell: pwsh
@@ -935,7 +960,8 @@ jobs:
           # So does the server's own library (SYCL: sp1_gpu_sycl.dll), which must always be the one
           # built with it.
           Get-ChildItem $lib | Where-Object Name -match '^(vcruntime140(_1)?|msvcp140|sp1_gpu_sycl)\.dll$' | Move-Item -Destination $out -Force
-          if (-not (Get-ChildItem $lib)) { Remove-Item $lib }
+          Copy-Item "$out\sp1gnark.dll" $lib
+          if (-not (Test-Path "$out\groth16_gpu_helper.exe")) { Remove-Item "$out\sp1gnark.dll" }
           New-Item -ItemType Directory -Force dist\LICENSES | Out-Null
           $env:ZKMINER_LICENSES -split ';' | Where-Object { $_ } | ForEach-Object {
             Copy-Item $_ "dist\LICENSES\$(Split-Path (Split-Path $_ -Parent) -Leaf)-$(Split-Path $_ -Leaf)" }

@@ -193,6 +193,20 @@ pub(super) fn session_txs(band: Band, bound: bool) -> Vec<Tx> {
     txs
 }
 
+/// The most gas a job's callback can be given: `callbackGasLimit` is fixed at submit, 0 meaning
+/// 200k, else 50k–500k (the router's F4).
+pub(super) const CALLBACK_GAS_CEILING: u64 = 500_000;
+
+/// The gas a fulfil's callback may burn on the prover's account, from the job's `callbackGasLimit`
+/// (0 meaning 200k), as `fulfill_gas_formula` counts it.
+pub(super) fn callback_gas(callback_gas_limit: u32) -> u64 {
+    if callback_gas_limit == 0 {
+        200_000
+    } else {
+        u64::from(callback_gas_limit)
+    }
+}
+
 /// The fulfil of a hash job whose journal and submitter-set bytes (input, extras) come to
 /// `payload_bytes` besides the measured fulfil's eight.
 pub(super) fn fulfil_tx(hybrid: bool, payload_bytes: usize) -> Tx {
@@ -513,6 +527,44 @@ pub(super) fn note_lock(job: B256, claim: Option<(Address, B256)>) {
     locks().held.insert(job, (claim, false));
 }
 
+/// [`note_lock`], in one step with the check that the terms its admission was priced on still hold:
+/// no more sessions ahead of `claim` than `ahead`, and its own claim still staged by a lock when it
+/// was priced as such (`own_claim_in_flight`). `false` (nothing noted) when they no longer hold: a
+/// lock noted since (another claim gate's, inline or witness) changed what the job must plan for,
+/// and its terms are to be priced again. Two admissions priced on the same table cannot both note.
+pub(super) fn note_lock_if_terms_hold(
+    job: B256,
+    claim: Option<(Address, B256)>,
+    ahead: usize,
+    own_claim_in_flight: bool,
+) -> bool {
+    locks().note_if_terms_hold(job, claim, ahead, own_claim_in_flight)
+}
+
+impl Locks {
+    /// See [`note_lock_if_terms_hold`].
+    fn note_if_terms_hold(
+        &mut self,
+        job: B256,
+        claim: Option<(Address, B256)>,
+        ahead: usize,
+        own_claim_in_flight: bool,
+    ) -> bool {
+        let now_ahead = unverified_claims_besides_in(self, claim, None);
+        let now_own = claim.is_some_and(|c| claim_in_flight_in(self, c, None));
+        if now_ahead > ahead || (own_claim_in_flight && !now_own) {
+            return false;
+        }
+        self.held.insert(job, (claim, false));
+        true
+    }
+}
+
+/// A lock noted for an admission that did not claim after all.
+pub(super) fn forget_lock(job: B256) {
+    locks().held.remove(&job);
+}
+
 /// A hash lock this host proves (a recovered one included), if it was not noted at its admission.
 pub(super) fn note_lock_if_absent(job: B256) {
     locks().held.entry(job).or_insert((None, false));
@@ -533,11 +585,25 @@ pub(super) fn retain_locks(keep: impl Fn(&B256) -> bool) {
 /// The distinct claims of the hash locks not yet `Verified`, besides `claim` (a lock of unknown
 /// claim counts as its own): the sessions ahead of a job of `claim`.
 pub(super) fn unverified_claims_besides(claim: Option<(Address, B256)>) -> usize {
-    let l = locks();
+    unverified_claims_besides_in(&locks(), claim, None)
+}
+
+/// [`unverified_claims_besides`] without `job`'s own entry: a lock pricing a new claim of its own
+/// (a re-versioned journal) while the table still holds it under its old one, which is not a
+/// session ahead of it.
+pub(super) fn unverified_claims_besides_job(claim: Option<(Address, B256)>, job: B256) -> usize {
+    unverified_claims_besides_in(&locks(), claim, Some(job))
+}
+
+fn unverified_claims_besides_in(
+    l: &Locks,
+    claim: Option<(Address, B256)>,
+    skip_job: Option<B256>,
+) -> usize {
     let mut known = HashSet::new();
     let mut unknown = 0;
-    for (c, verified) in l.held.values() {
-        if *verified {
+    for (j, (c, verified)) in &l.held {
+        if *verified || Some(*j) == skip_job {
             continue;
         }
         match c {
@@ -554,10 +620,18 @@ pub(super) fn unverified_claims_besides(claim: Option<(Address, B256)>) -> usize
 /// Whether a lock of ours already stages `claim` (a job of it pays no session of its own once
 /// that lock's fact is written; until then it is priced as if it did).
 pub(super) fn claim_in_flight(claim: (Address, B256)) -> bool {
-    locks()
-        .held
-        .values()
-        .any(|(c, verified)| !verified && *c == Some(claim))
+    claim_in_flight_in(&locks(), claim, None)
+}
+
+/// [`claim_in_flight`] by a lock other than `job`.
+pub(super) fn claim_in_flight_besides_job(claim: (Address, B256), job: B256) -> bool {
+    claim_in_flight_in(&locks(), claim, Some(job))
+}
+
+fn claim_in_flight_in(l: &Locks, claim: (Address, B256), skip_job: Option<B256>) -> bool {
+    l.held
+        .iter()
+        .any(|(j, (c, verified))| Some(*j) != skip_job && !verified && *c == Some(claim))
 }
 
 /// Per (Facts registry, claim): `None` once a registry read found its fact (facts are never
@@ -695,6 +769,10 @@ pub(super) struct HashJob {
     /// Claims ahead of it (unverified, besides its own) and whether its own is staged by a lock.
     pub ahead: usize,
     pub own_claim_in_flight: bool,
+    /// The gas its callback may burn on the fulfil ([`callback_gas`]; [`CALLBACK_GAS_CEILING`]
+    /// where its limit is not read), priced on the fulfil: the requester sets it, and a callback that
+    /// burns it all is paid by the prover.
+    pub callback_gas: u64,
 }
 
 /// Why a hash job is not claimed now: a short kind (the decline tally's reason) and the detail.
@@ -819,7 +897,11 @@ pub(super) fn claim_terms(
             bytes: CLAIM_BYTES,
             uploader: false,
         },
-        fulfil_tx(job.hybrid, payload),
+        {
+            let mut fulfil = fulfil_tx(job.hybrid, payload);
+            fulfil.gas = fulfil.gas.saturating_add(job.callback_gas);
+            fulfil
+        },
     ];
     if !job.fact_exists {
         txs.extend(session.iter().copied());
@@ -954,6 +1036,42 @@ pub(super) fn config() -> Option<&'static GateConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two admissions priced on the same lock table: the first to note its lock wins, and the
+    /// second, now with one more session ahead of it than it was priced for, notes nothing (its
+    /// terms are priced again). One priced as riding a staged claim notes nothing once that claim is
+    /// no longer staged.
+    #[test]
+    fn a_lock_is_noted_only_while_its_terms_hold() {
+        let claim = |n: u8| Some((Address::repeat_byte(1), B256::repeat_byte(n)));
+        let job = B256::repeat_byte;
+        let mut l = Locks::default();
+        assert!(l.note_if_terms_hold(job(1), claim(1), 0, false));
+        assert!(!l.note_if_terms_hold(job(2), claim(2), 0, false));
+        assert!(l.note_if_terms_hold(job(2), claim(2), 1, false));
+        // A job of claim 1 rides job 1's session while it is staged.
+        assert!(l.note_if_terms_hold(job(3), claim(1), 1, true));
+        l.held.remove(&job(1));
+        l.held.remove(&job(3));
+        assert!(!l.note_if_terms_hold(job(4), claim(1), 1, true));
+        assert!(l.note_if_terms_hold(job(4), claim(1), 1, false));
+    }
+
+    /// A lock re-pricing a new claim of its own (a re-versioned journal) does not count its own
+    /// entry, still under the old claim, as a session ahead, nor as staging the claim.
+    #[test]
+    fn a_lock_pricing_its_new_claim_skips_its_own_entry() {
+        let claim = |n: u8| Some((Address::repeat_byte(1), B256::repeat_byte(n)));
+        let job = B256::repeat_byte;
+        let mut l = Locks::default();
+        l.held.insert(job(1), (claim(1), false));
+        l.held.insert(job(2), (claim(2), false));
+        assert_eq!(unverified_claims_besides_in(&l, claim(3), None), 2);
+        assert_eq!(unverified_claims_besides_in(&l, claim(3), Some(job(1))), 1);
+        assert!(claim_in_flight_in(&l, claim(1).unwrap(), None));
+        assert!(!claim_in_flight_in(&l, claim(1).unwrap(), Some(job(1))));
+        assert!(claim_in_flight_in(&l, claim(2).unwrap(), Some(job(1))));
+    }
 
     #[test]
     fn the_session_plans_are_the_plans_transaction_counts() {
@@ -1194,7 +1312,37 @@ mod tests {
             fact_exists: false,
             ahead: 0,
             own_claim_in_flight: false,
+            callback_gas: callback_gas(0),
         }
+    }
+
+    /// The callback gas the requester set is priced on the fulfil: a larger limit costs more.
+    #[test]
+    fn the_callback_gas_is_priced_on_the_fulfil() {
+        let now = 1_900_000_000;
+        let terms = |j: HashJob| {
+            claim_terms(
+                j,
+                &readings(Backlog::Known(0)),
+                &cfg(),
+                &Seen::default(),
+                now,
+                16,
+                1,
+            )
+            .unwrap()
+            .cost
+        };
+        let default = terms(job());
+        let most = terms(HashJob {
+            callback_gas: callback_gas(500_000),
+            ..job()
+        });
+        assert_eq!(most.gas, default.gas + 300_000);
+        assert!(most.hemi_wei > default.hemi_wei);
+        assert_eq!(callback_gas(0), 200_000);
+        assert_eq!(callback_gas(50_000), 50_000);
+        assert_eq!(callback_gas(500_000), CALLBACK_GAS_CEILING);
     }
 
     /// No hash claim that needs a session while no uploader key holds a session's worth, or while

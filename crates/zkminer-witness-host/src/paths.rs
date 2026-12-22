@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 pub const BUILDER_BINARY: &str = "zkminer-witness-builder";
 pub const BROKER_BINARY: &str = "zkminer-witness-broker";
 pub const EXECUTE_BINARY: &str = "zkminer-prove-risc0-cpu";
+/// The SP1 jobs' execute worker (its `--witness-execute` mode), `[witness] sp1_execute_binary`.
+pub const SP1_EXECUTE_BINARY: &str = "zkminer-prove-sp1";
 /// The Windows sandbox's self-test probe (`zkminer-witness-winsandbox`), shipped beside the others.
 #[cfg(windows)]
 pub const PROBE_BINARY: &str = "zkminer-witness-winsandbox-probe";

@@ -189,6 +189,26 @@ fn hemi256(v: U256) -> String {
 pub fn explain_staking_revert(op: StakingOp, data: &[u8]) -> String {
     use alloy::sol_types::SolInterface;
     use ITokenErrors::ITokenErrorsErrors as T;
+    // On the way out the token moves HEMI from the staking contract (or the router) to this
+    // account: its error is about the contract's holdings, not the wallet's, and no stake advice
+    // fits it.
+    if op == StakingOp::Exit {
+        if let Ok(t) = T::abi_decode(data) {
+            let held = match t {
+                T::ERC20InsufficientBalance(e) => format!(
+                    " (it holds {}, the payout needs {})",
+                    hemi256(e.balance),
+                    hemi256(e.needed)
+                ),
+                _ => String::new(),
+            };
+            return format!(
+                "the HEMI token refused the transfer out of the contract to this account{held}: \
+                 the contract cannot pay this out now, and nothing on this side changes that; \
+                 try again later, and report it if it persists"
+            );
+        }
+    }
     if let Ok(t) = T::abi_decode(data) {
         return match t {
             T::ERC20InsufficientBalance(e) => format!(
@@ -516,6 +536,15 @@ mod tests {
         );
         // On the way out the same error means the cancel cannot count the request back.
         assert!(explain_staking_revert(StakingOp::Exit, &cap).contains("stays pending"));
+        // And a token error is the contract's transfer out, not the wallet's: no stake advice.
+        let why = explain_staking_revert(StakingOp::Exit, &short);
+        assert!(
+            why.contains("transfer out of the contract")
+                && why.contains("40.00 HEMI")
+                && !why.contains("stake less")
+                && !why.contains("get more HEMI"),
+            "{why}"
+        );
         let paused = IHemiProveErrors::EnforcedPause {}.abi_encode();
         assert!(explain_staking_revert(StakingOp::Approve, &paused).contains("paused"));
         // Exit reasons come through as before.

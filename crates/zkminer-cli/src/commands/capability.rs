@@ -7,6 +7,7 @@
 //! mined.
 
 use std::collections::HashMap;
+use zkminer_prover::discovery::DeviceSelection;
 use zkminer_prover::dispatcher::{SlotCheck, SlotOutcome, WorkerSurvey};
 use zkminer_prover_protocol::{BACKEND_OPENVM, BACKEND_RISC0, BACKEND_SP1};
 
@@ -18,6 +19,10 @@ pub struct Row {
     /// "RISC Zero", "SP1", "OpenVM".
     pub zkvm: &'static str,
     pub verdict: Verdict,
+    /// The (benchmark device id, backend) pairs the row's worker proves on, as the Settings
+    /// toggles name them (`gpu0`, `risc0`); empty for the "no GPU" row. A generic worker that
+    /// lands on CUDA device 0 lists `gpu0` too.
+    pub pairs: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +35,8 @@ pub enum Verdict {
     Idle(String),
     /// No worker for it here (why, and what changes that).
     Missing(String),
+    /// Left out on purpose by `[prover] devices` / `exclude_devices` / `backends` (which).
+    Excluded(String),
 }
 
 impl Verdict {
@@ -98,9 +105,10 @@ fn free_vram_checked(gpu_tag: &str, vram_known: bool) -> bool {
             })
 }
 
-/// Whether the miner mines OpenVM jobs (`ZKMINER_ENABLE_OPENVM=1`; see `resolve_backend`).
+/// Whether the miner mines OpenVM jobs (`ZKMINER_ENABLE_OPENVM`, a yes/no flag read like the other
+/// `ZKMINER_*` flags; see `resolve_backend`).
 pub fn openvm_enabled() -> bool {
-    std::env::var("ZKMINER_ENABLE_OPENVM").ok().as_deref() == Some("1")
+    zkminer_config::env::flag("ZKMINER_ENABLE_OPENVM", false)
 }
 
 /// The verdict for a slot whose worker runs (or would): whether jobs will reach it.
@@ -249,13 +257,33 @@ fn running_verdict(
     }
 }
 
+/// Why `selection` leaves `backend` on `device` out, or `None` when it keeps it.
+fn left_out_by(selection: &DeviceSelection, backend: &str, device: &str) -> Option<String> {
+    if selection.keeps(backend, device) {
+        return None;
+    }
+    let has = |list: &[String], id: &str| list.iter().any(|d| d.trim().eq_ignore_ascii_case(id));
+    let why = if has(&selection.exclude_devices, device) {
+        format!("{device} is in [prover] exclude_devices")
+    } else if !selection.devices.is_empty() && !has(&selection.devices, device) {
+        format!("{device} is not in [prover] devices")
+    } else {
+        format!("{backend} is not in [prover] backends")
+    };
+    Some(format!(
+        "{why}, so the miner starts no worker for it; edit config.toml to use it"
+    ))
+}
+
 /// The table: a row per card and zkVM this miner serves (OpenVM only where its worker was found),
-/// plus a row per worker with no card. `served` are the backends the miner claims jobs for.
+/// plus a row per worker with no card. `served` are the backends the miner claims jobs for;
+/// `selection` is the config's device selection, so a card it leaves out says so.
 pub fn rows(
     survey: &WorkerSurvey,
     served: &[&str],
     risc0_sizes: &Risc0Sizes,
     suite: Option<&zkminer_prover::benchmark::BenchmarkSuite>,
+    selection: &DeviceSelection,
 ) -> Vec<Row> {
     let mut rows = Vec::new();
     let searched = |backend: &str, gpu_tag: &str| -> String {
@@ -304,8 +332,16 @@ pub fn rows(
                     && s.device_index == Some(gpu.device_index)
             });
             let sp1_found = survey.slots.iter().find(|s| s.backend == BACKEND_SP1);
+            let device = zkminer_prover::dispatcher::WorkerPool::gpu_device_id(
+                &gpu.gpu_tag,
+                &gpu.device_index.to_string(),
+            );
             let verdict = match slot {
                 Some(slot) => verdict_of(slot),
+                // Left out by the config: not a missing worker, whatever the search found.
+                None if left_out_by(selection, backend, &device).is_some() => {
+                    Verdict::Excluded(left_out_by(selection, backend, &device).unwrap_or_default())
+                }
                 // The SP1 worker runs an AMD or Intel card through its vendor's server, which nothing
                 // downloads: without it the worker serves no such card, though the worker is there.
                 None if backend == BACKEND_SP1
@@ -341,20 +377,27 @@ pub fn rows(
                 card: card.clone(),
                 zkvm: zkvm_name(backend),
                 verdict,
+                pairs: vec![(device, backend.to_string())],
             });
         }
     }
     for slot in survey.slots.iter().filter(|s| s.device_index.is_none()) {
+        let mut pairs = vec![(slot.device_id(), slot.backend.clone())];
+        if zkminer_prover::discovery::lands_on_cuda_device_0(&slot.backend, &slot.gpu_tag) {
+            pairs.push(("gpu0".to_string(), slot.backend.clone()));
+        }
         rows.push(Row {
             card: card_label(&slot.gpu_tag, None, None, None),
             zkvm: zkvm_name(&slot.backend),
             verdict: verdict_of(slot),
+            pairs,
         });
     }
     if survey.gpus.is_empty() && !survey.slots.iter().any(|s| s.device_index.is_none()) {
         rows.push(Row {
             card: "this machine".to_string(),
             zkvm: "any",
+            pairs: Vec::new(),
             verdict: Verdict::Missing(
                 "no GPU found (nvidia-smi, the amdgpu driver and the Intel xe driver were asked) \
                  and no CPU worker configured"
@@ -374,6 +417,7 @@ pub fn lines(rows: &[Row]) -> Vec<String> {
                 Verdict::Risky(why) => ("RISKY", why),
                 Verdict::Idle(why) => ("IDLE", why),
                 Verdict::Missing(why) => ("NOT AVAILABLE", why),
+                Verdict::Excluded(why) => ("excluded", why),
             };
             if why.is_empty() {
                 format!("{} · {}: {word}", r.card, r.zkvm)
@@ -447,6 +491,7 @@ mod tests {
             &[BACKEND_RISC0, BACKEND_SP1],
             &HashMap::new(),
             None,
+            &DeviceSelection::default(),
         );
         assert_eq!(
             verdict(&rows, "GPU 0", "RISC Zero"),
@@ -472,7 +517,13 @@ mod tests {
         assert!(anything_proves(&rows));
         // A size set for the card makes RISC Zero prove there.
         let sizes = HashMap::from([("gpu2".to_string(), 18u8)]);
-        let rows = super::rows(&survey, &[BACKEND_RISC0, BACKEND_SP1], &sizes, None);
+        let rows = super::rows(
+            &survey,
+            &[BACKEND_RISC0, BACKEND_SP1],
+            &sizes,
+            None,
+            &DeviceSelection::default(),
+        );
         assert_eq!(
             verdict(&rows, "GPU 2", "RISC Zero"),
             &Verdict::Ready("segment size 2^18 (set in the config)".into())
@@ -483,7 +534,13 @@ mod tests {
             slots: vec![slot(BACKEND_RISC0, 3, 4, SlotOutcome::Started)],
             searched: vec![],
         };
-        let rows = super::rows(&survey, &[BACKEND_RISC0], &HashMap::new(), None);
+        let rows = super::rows(
+            &survey,
+            &[BACKEND_RISC0],
+            &HashMap::new(),
+            None,
+            &DeviceSelection::default(),
+        );
         let Verdict::Idle(why) = verdict(&rows, "GPU 3", "RISC Zero") else {
             panic!("{rows:#?}")
         };
@@ -506,7 +563,13 @@ mod tests {
             slots: vec![amd(0, 8), amd(1, 12)],
             searched: vec![],
         };
-        let rows = super::rows(&survey, &[BACKEND_RISC0], &HashMap::new(), None);
+        let rows = super::rows(
+            &survey,
+            &[BACKEND_RISC0],
+            &HashMap::new(),
+            None,
+            &DeviceSelection::default(),
+        );
         let Verdict::Idle(why) = verdict(&rows, "AMD GPU 0", "RISC Zero") else {
             panic!("{rows:#?}")
         };
@@ -551,6 +614,7 @@ mod tests {
             &[BACKEND_RISC0, BACKEND_SP1],
             &HashMap::new(),
             None,
+            &DeviceSelection::default(),
         );
         let Verdict::Missing(why) = verdict(&rows, "GPU 0", "RISC Zero") else {
             panic!("{rows:#?}")
@@ -576,7 +640,13 @@ mod tests {
             slots: vec![slot(BACKEND_OPENVM, 0, 24, SlotOutcome::Started)],
             searched: vec![],
         };
-        let rows = rows(&survey, &[BACKEND_RISC0], &HashMap::new(), None);
+        let rows = rows(
+            &survey,
+            &[BACKEND_RISC0],
+            &HashMap::new(),
+            None,
+            &DeviceSelection::default(),
+        );
         assert!(
             matches!(verdict(&rows, "GPU 0", "OpenVM"), Verdict::Idle(w) if w.contains("not mined"))
         );
@@ -590,8 +660,53 @@ mod tests {
             &[BACKEND_RISC0],
             &HashMap::new(),
             None,
+            &DeviceSelection::default(),
         );
         assert_eq!(rows.len(), 1);
         assert!(!anything_proves(&rows));
+    }
+
+    /// A card the config leaves out says so, by the list that does it, not "no worker".
+    #[test]
+    fn an_excluded_card_says_it_is_excluded() {
+        let mut intel = gpu(0, "Arc Pro B70");
+        intel.gpu_tag = "intel".into();
+        let survey = WorkerSurvey {
+            gpus: vec![gpu(0, "RTX 5090"), intel],
+            slots: vec![slot(BACKEND_RISC0, 0, 32, SlotOutcome::Started)],
+            searched: vec![],
+        };
+        let selection = DeviceSelection {
+            exclude_devices: vec!["GPU-Intel0".into()],
+            ..DeviceSelection::default()
+        };
+        let r = super::rows(&survey, &[BACKEND_RISC0], &HashMap::new(), None, &selection);
+        let line = lines(&r)
+            .into_iter()
+            .find(|l| l.contains("Arc Pro B70"))
+            .expect("a B70 row");
+        assert!(
+            line.contains("excluded — gpu-intel0 is in [prover] exclude_devices"),
+            "{line}"
+        );
+        assert!(!line.contains("NOT AVAILABLE"), "{line}");
+        let only = DeviceSelection {
+            devices: vec!["gpu-intel0".into()],
+            ..DeviceSelection::default()
+        };
+        let r = super::rows(&survey, &[BACKEND_RISC0], &HashMap::new(), None, &only);
+        assert!(
+            matches!(verdict(&r, "GPU 0", "RISC Zero"), Verdict::Ready(_)),
+            "a worker that runs is shown as it is"
+        );
+        let survey = WorkerSurvey {
+            gpus: vec![gpu(1, "RTX 4070")],
+            ..WorkerSurvey::default()
+        };
+        let r = super::rows(&survey, &[BACKEND_RISC0], &HashMap::new(), None, &only);
+        assert!(
+            matches!(&r[0].verdict, Verdict::Excluded(w) if w.contains("gpu1 is not in [prover] devices")),
+            "{r:#?}"
+        );
     }
 }

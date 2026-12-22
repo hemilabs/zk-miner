@@ -21,7 +21,7 @@ use crate::event::{spawn_event_reader, AppEvent};
 use crate::gpu_tuning::GpuTuningState;
 use crate::screens;
 use crate::screens::settings::SettingsAction;
-use crate::state::{BenchmarkRequest, LogLevel, MinerState, Screen, SharedState, MIN_STAKE_WEI};
+use crate::state::{BenchmarkRequest, LogLevel, MinerState, Screen, SharedState};
 use crate::theme;
 use zkminer_chain::client::ChainClient;
 
@@ -42,7 +42,7 @@ enum PostKeyAction {
     },
     /// Setup wizard: approve + stake HEMI.
     SetupStake,
-    /// Wallet tab, `[s]` pressed twice: stake this many wei in the miner's process.
+    /// Wallet tab, `[s]` then `y`: stake this many wei in the miner's process.
     WalletStake {
         amount: u128,
     },
@@ -72,6 +72,10 @@ pub fn dashboard_ended() -> bool {
 /// (approve + stake). Without it, setup is display-only.
 pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> Result<()> {
     let chain_client = std::sync::Arc::new(chain_client);
+    // The PAGE banner starts with the pages `zkminer status` counts unacknowledged (an earlier
+    // run's, and those logged before the dashboard came up), so `[A]` acknowledges only pages it
+    // has shown.
+    state.write().await.seed_pages_from_log();
     // Setup terminal — reset attributes first in case prior tracing output
     // left ANSI escape state (colors, bold, etc.) that would bleed into the TUI.
     let mut stdout = io::stdout();
@@ -153,6 +157,16 @@ pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> R
                     let mut s = state.write().await;
                     s.tick_count = s.tick_count.wrapping_add(1);
                     s.block_just_updated = false;
+                    if s.live_devices.is_none() {
+                        if let Some(pool) = zkminer_prover::engine::worker_pool() {
+                            s.live_devices = Some(
+                                pool.registered_backends()
+                                    .iter()
+                                    .map(|k| zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(k))
+                                    .collect(),
+                            );
+                        }
+                    }
                     if let (Some(tracker), Some(pool)) = (
                         s.benchmark_tracker.as_mut(),
                         zkminer_prover::engine::worker_pool(),
@@ -261,7 +275,40 @@ pub fn restore_terminal() {
     let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
 }
 
+/// What a stake cancelled by another key says (the Wallet tab's note, the wizard's message line).
+const STAKE_CANCELLED: &str = "Stake cancelled; nothing was sent.";
+
 fn handle_key(state: &mut MinerState, key: crossterm::event::KeyEvent) -> PostKeyAction {
+    // A two-press stake (Wallet `[s]`, the wizard's `s`, both confirmed with `y`) is disarmed by
+    // every key but its own `s` and `y`: each key takes the arm here, before any key handler can return early, and only
+    // the stake's own handler gives it back (or sends). A key handled anywhere else (`?`, a help
+    // close, `A`, the stop prompt's keys) leaves it disarmed, and its note says so.
+    let wallet_armed = state.wallet_stake_armed.take();
+    let setup_armed = state.setup_status.stake_armed.take();
+    let wallet_note = state.wallet_stake_note.clone();
+    let setup_note = state.setup_status.last_error.clone();
+    let action = handle_key_inner(state, key, wallet_armed, setup_armed);
+    if wallet_armed.is_some()
+        && state.wallet_stake_armed.is_none()
+        && state.wallet_stake_note == wallet_note
+    {
+        state.wallet_stake_note = Some(STAKE_CANCELLED.into());
+    }
+    if setup_armed.is_some()
+        && state.setup_status.stake_armed.is_none()
+        && state.setup_status.last_error == setup_note
+    {
+        state.setup_status.last_error = Some(STAKE_CANCELLED.into());
+    }
+    action
+}
+
+fn handle_key_inner(
+    state: &mut MinerState,
+    key: crossterm::event::KeyEvent,
+    wallet_armed: Option<(u128, std::time::Instant)>,
+    setup_armed: Option<std::time::Instant>,
+) -> PostKeyAction {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     // The `?` overlay is on top of everything: any key closes it.
     if state.help_open {
@@ -269,8 +316,28 @@ fn handle_key(state: &mut MinerState, key: crossterm::event::KeyEvent) -> PostKe
         return PostKeyAction::None;
     }
     let stopping = state.shutdown.is_some() || state.stop_prompt.is_some();
+    // A stop began (`zkminer stop`, a signal) while the Logs filter was being typed: the keys being
+    // typed are no commands, and must never reach the stop's keys ('a' then 'y', as in "payout",
+    // would abandon every lock). They are dropped until Enter (keep the filter) or Esc (clear it)
+    // ends the typing; then the stop's keys work.
+    if state.log_filter_editing && stopping && !ctrl {
+        match key.code {
+            KeyCode::Enter => state.log_filter_editing = false,
+            KeyCode::Esc => {
+                state.log_filter_editing = false;
+                state.log_filter = None;
+            }
+            _ => {
+                const DROPPED: &str = "The miner is stopping: keys typed into the log filter are \
+                     ignored. Press Enter or Esc to end the filter, then the stop's keys work.";
+                if state.activity_log.back().map(|e| e.message.as_str()) != Some(DROPPED) {
+                    state.add_log(LogLevel::Warn, DROPPED);
+                }
+            }
+        }
+        return PostKeyAction::None;
+    }
     // Typing the Logs tab's filter (`/`): keys are text until Enter (keep it) or Esc (clear it).
-    // Not while the miner stops: its keys come first then.
     if state.log_filter_editing && !stopping && !ctrl {
         match key.code {
             KeyCode::Char(c) => state.log_filter.get_or_insert_with(String::new).push(c),
@@ -364,6 +431,8 @@ fn handle_key(state: &mut MinerState, key: crossterm::event::KeyEvent) -> PostKe
             _ => {}
         }
 
+        // The wizard's own key handler: the only one that may keep its stake armed.
+        state.setup_status.stake_armed = setup_armed;
         let action = screens::setup::handle_setup_key(state, key.code);
         return match action {
             screens::setup::SetupAction::Dismiss => {
@@ -377,14 +446,18 @@ fn handle_key(state: &mut MinerState, key: crossterm::event::KeyEvent) -> PostKe
         };
     }
 
-    // Wallet: `[s]` stakes, pressed twice; any other key in between disarms it.
+    // Wallet: `[s]` offers a stake and `y` sends it; any other key in between disarms it.
     if state.current_screen == Screen::Wallet {
-        let armed = state.wallet_stake_armed.take();
         if matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
-            return wallet_stake_key(state, armed);
+            return wallet_stake_key(state, wallet_armed);
         }
-        if armed.is_some() {
-            state.wallet_stake_note = Some("Stake cancelled; nothing was sent.".into());
+        if let (KeyCode::Char(c), Some((amount, at))) = (key.code, wallet_armed) {
+            if crate::stake::is_confirm_key(c) {
+                return wallet_confirm_key(state, amount, at);
+            }
+        }
+        if wallet_armed.is_some() {
+            state.wallet_stake_note = Some(STAKE_CANCELLED.into());
         }
     }
 
@@ -531,13 +604,21 @@ fn handle_key(state: &mut MinerState, key: crossterm::event::KeyEvent) -> PostKe
     PostKeyAction::None
 }
 
-/// `[s]` on the Wallet tab: the first press offers the stake (`MinerState::stake_suggestion`) and
-/// says what it commits to; the second (`armed`, the amount the first offered) stakes it.
-fn wallet_stake_key(state: &mut MinerState, armed: Option<u128>) -> PostKeyAction {
+/// `[s]` on the Wallet tab: offers the stake (`MinerState::stake_suggestion`) and says what it
+/// commits to; `y` then stakes it ([`wallet_confirm_key`]). An `s` while the offer stands (a held
+/// key's auto-repeat, or a second press) keeps it and sends nothing.
+fn wallet_stake_key(
+    state: &mut MinerState,
+    armed: Option<(u128, std::time::Instant)>,
+) -> PostKeyAction {
     use zkminer_chain::staking::fmt_hemi_ceil;
-    if let Some(amount) = armed {
-        state.wallet_stake_note = Some(format!("Staking {} HEMI...", fmt_hemi_ceil(amount)));
-        return PostKeyAction::WalletStake { amount };
+    let now = std::time::Instant::now();
+    if let Some((amount, at)) = armed {
+        if crate::stake::offer_stands(at, now) {
+            state.wallet_stake_armed = Some((amount, at));
+            return PostKeyAction::None;
+        }
+        // Lapsed: this press asks again.
     }
     if let Some(a) = &state.stake_action {
         state.wallet_stake_note = Some(match &a.stage {
@@ -569,9 +650,9 @@ fn wallet_stake_key(state: &mut MinerState, armed: Option<u128>) -> PostKeyActio
         ));
         return PostKeyAction::None;
     }
-    state.wallet_stake_armed = Some(offer.amount);
+    state.wallet_stake_armed = Some((offer.amount, now));
     state.wallet_stake_note = Some(format!(
-        "Press s again to stake {} HEMI ({}). Staked HEMI comes back only 7 days after an unstake \
+        "Press y to stake {} HEMI ({}). Staked HEMI comes back only 7 days after an unstake \
          (`zkminer unstake`, then `zkminer withdraw`). Any other key cancels.",
         fmt_hemi_ceil(offer.amount),
         offer.why
@@ -579,15 +660,46 @@ fn wallet_stake_key(state: &mut MinerState, armed: Option<u128>) -> PostKeyActio
     PostKeyAction::None
 }
 
+/// `y` on the Wallet tab while `[s]`'s offer of `amount` (made at `at`) is armed: stake it, unless
+/// the offer has lapsed.
+fn wallet_confirm_key(
+    state: &mut MinerState,
+    amount: u128,
+    at: std::time::Instant,
+) -> PostKeyAction {
+    use zkminer_chain::staking::fmt_hemi_ceil;
+    if !crate::stake::offer_stands(at, std::time::Instant::now()) {
+        state.wallet_stake_note =
+            Some("The stake offer lapsed; nothing was sent. Press s to be asked again.".into());
+        return PostKeyAction::None;
+    }
+    state.wallet_stake_note = Some(format!("Staking {} HEMI...", fmt_hemi_ceil(amount)));
+    PostKeyAction::WalletStake { amount }
+}
+
 /// A benchmark asked for (`[b]`, or a GPU tuning's re-measure): at once when no proof is in flight
 /// (and in mock mode, whose proofs are simulated), else ask first. The benchmark needs the cards: a
 /// proof beside it slows both and measures the card wrong.
 fn request_benchmark(state: &mut MinerState) -> PostKeyAction {
+    if benchmark_busy(state) {
+        state.add_log(
+            LogLevel::Warn,
+            "A benchmark is already running or waiting to start: not starting another",
+        );
+        return PostKeyAction::None;
+    }
     if state.mock || state.proofs_in_flight() == 0 {
         return start_benchmark(state);
     }
     state.benchmark_request = Some(BenchmarkRequest::Asking);
     PostKeyAction::None
+}
+
+/// Whether a benchmark runs, waits for the cards, or the startup one is still to come: a second
+/// one beside it would measure the cards against each other, and the first to finish would let
+/// claims resume while the other still measures.
+fn benchmark_busy(state: &MinerState) -> bool {
+    state.benchmark_running || state.startup_benchmark_pending || state.benchmark_request.is_some()
 }
 
 /// Starts the benchmark: from here the brain holds new claims (`MinerState::benchmark_hold`).
@@ -836,25 +948,40 @@ fn report_unusable_benchmark(
 /// this miner started. `show` opens the Benchmark screen for it. Call before the miner can claim:
 /// `startup_benchmark_pending` holds claims back until the cards are free.
 pub async fn start_benchmark_if_incomplete(state: &SharedState, show: bool) {
-    use zkminer_prover::{benchmark, engine};
+    use zkminer_prover::engine;
 
     let targets = engine::worker_pool()
         .map(|p| p.benchmark_targets())
         .unwrap_or_default();
     {
         let mut s = state.write().await;
-        let missing = benchmark::missing_device_benchmarks(s.benchmark_results.as_ref(), &targets);
-        if missing.is_empty() {
-            return;
-        }
+        let missing = match startup_benchmark_plan(&s, &targets) {
+            StartupBenchmark::Complete => return,
+            StartupBenchmark::Held { missing, off } => {
+                let message = format!(
+                    "Benchmark: no saved results for {}, but it is not run at start: a benchmark \
+                     proves on every card, and {} are turned off (Settings, kept in devices.toml). \
+                     Turn them on and press [b] on the Benchmark tab, or press [b] to benchmark \
+                     every card anyway.",
+                    pairs_text(&missing),
+                    pairs_text(&off)
+                );
+                tracing::warn!("{message}");
+                s.add_log_logged(LogLevel::Warn, message);
+                return;
+            }
+            StartupBenchmark::Run(missing) => missing,
+        };
         s.benchmark_running = true;
         s.startup_benchmark_pending = true;
         if show {
             s.return_to_setup_after_benchmark = s.current_screen == Screen::Setup;
             s.current_screen = Screen::Benchmark;
         }
-        let missing: Vec<String> = missing.iter().map(|(d, b)| format!("{d}/{b}")).collect();
-        let message = format!("Benchmarking: no saved results for {}", missing.join(", "));
+        let message = format!(
+            "Benchmarking: no saved results for {}",
+            pairs_text(&missing)
+        );
         tracing::info!("{message}");
         s.add_log_logged(LogLevel::Info, message);
     }
@@ -881,6 +1008,51 @@ pub async fn start_benchmark_if_incomplete(state: &SharedState, show: bool) {
     });
 }
 
+/// What the startup benchmark does ([`startup_benchmark_plan`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StartupBenchmark {
+    /// Every card that is on has its rows: nothing to run.
+    Complete,
+    /// Run it: these (device, backend) pairs have no rows.
+    Run(Vec<(String, String)>),
+    /// Rows are missing (`missing`, pairs that are on), but the benchmark would also prove on the
+    /// pairs the operator turned off (`off`): not run at start.
+    Held {
+        missing: Vec<(String, String)>,
+        off: Vec<(String, String)>,
+    },
+}
+
+/// The startup benchmark for the pool's `targets` (device, backend), the saved rows and the
+/// operator's toggles in `s`. A pair turned off needs no rows; and since the benchmark proves on
+/// every card the pool has (it takes no list), it does not start by itself while any pair is off:
+/// a card turned off because it shares the desktop, or because it crashed the PC under load, must
+/// not get minutes of full-load proofs at every start.
+fn startup_benchmark_plan(s: &MinerState, targets: &[(String, String)]) -> StartupBenchmark {
+    let (off, on): (Vec<_>, Vec<_>) = targets
+        .iter()
+        .cloned()
+        .partition(|(d, b)| s.runtime_settings.pair_turned_off(d, b));
+    let missing =
+        zkminer_prover::benchmark::missing_device_benchmarks(s.benchmark_results.as_ref(), &on);
+    if missing.is_empty() {
+        StartupBenchmark::Complete
+    } else if off.is_empty() {
+        StartupBenchmark::Run(missing)
+    } else {
+        StartupBenchmark::Held { missing, off }
+    }
+}
+
+/// `gpu0/risc0, gpu1/sp1`.
+fn pairs_text(pairs: &[(String, String)]) -> String {
+    pairs
+        .iter()
+        .map(|(d, b)| format!("{d}/{b}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Convert a SettingsAction into a PostKeyAction.
 fn settings_action_to_post_key(action: SettingsAction, state: &mut MinerState) -> PostKeyAction {
     match action {
@@ -890,6 +1062,13 @@ fn settings_action_to_post_key(action: SettingsAction, state: &mut MinerState) -
         }
         SettingsAction::GpuTuningReset { device_id } => PostKeyAction::ResetGpuTuning { device_id },
         SettingsAction::GpuTuningBenchmark { device_id } => {
+            if benchmark_busy(state) || state.benchmark_device_in_progress.is_some() {
+                state.add_log(
+                    LogLevel::Warn,
+                    "A benchmark is already running or waiting to start: not starting another",
+                );
+                return PostKeyAction::None;
+            }
             // `device_id` here is a TUNING id (PCI bus). Benchmark rows are keyed
             // in the prover's namespace, so map across before summing -- comparing
             // them directly made the baseline read a neighbouring card, and made
@@ -986,14 +1165,14 @@ async fn setup_stake_async(state: SharedState, chain_client: std::sync::Arc<Opti
         s.setup_status.last_error = Some("No chain client available".to_string());
         return;
     };
-    // The amount the first press offered (the rig's GPU slots' figure, or the minimum).
-    let stake_amount = state
-        .write()
-        .await
-        .setup_status
-        .stake_offered
-        .take()
-        .unwrap_or(MIN_STAKE_WEI);
+    // The amount the first press offered (the rig's GPU slots' figure, or the minimum); none
+    // offered (the stake was not read), nothing sent.
+    let Some(stake_amount) = state.write().await.setup_status.stake_offered.take() else {
+        let mut s = state.write().await;
+        s.setup_status.pending_action = None;
+        s.setup_status.last_error = Some("No stake was offered; nothing was sent.".to_string());
+        return;
+    };
     let out =
         crate::stake::stake_with_client(&state, client, stake_amount, "the setup wizard").await;
     let mut s = state.write().await;
@@ -1014,7 +1193,7 @@ async fn setup_stake_async(state: SharedState, chain_client: std::sync::Arc<Opti
     }
 }
 
-/// `[s]` pressed twice on the Wallet tab: stake `amount` through the miner's client, and say how it
+/// `[s]` then `y` on the Wallet tab: stake `amount` through the miner's client, and say how it
 /// went on the tab.
 async fn wallet_stake_async(
     state: SharedState,
@@ -1573,6 +1752,36 @@ mod batch4_tests {
         assert_eq!(s.benchmark_hold(), None);
     }
 
+    /// A second benchmark is not started beside one that runs, waits for the cards, or is still
+    /// to come at startup: the first to finish would let claims resume while the other measures.
+    #[test]
+    fn a_second_benchmark_is_refused_while_one_runs_or_waits() {
+        for set in [
+            |s: &mut MinerState| s.benchmark_running = true,
+            |s: &mut MinerState| s.startup_benchmark_pending = true,
+            |s: &mut MinerState| s.benchmark_request = Some(BenchmarkRequest::Asking),
+        ] {
+            let mut s = MinerState::default();
+            set(&mut s);
+            assert!(matches!(request_benchmark(&mut s), PostKeyAction::None));
+            assert!(matches!(
+                settings_action_to_post_key(
+                    SettingsAction::GpuTuningBenchmark {
+                        device_id: "0000:01:00.0".into()
+                    },
+                    &mut s
+                ),
+                PostKeyAction::None
+            ));
+            assert!(s.benchmark_device_in_progress.is_none());
+        }
+        let mut s = MinerState::default();
+        assert!(matches!(
+            request_benchmark(&mut s),
+            PostKeyAction::RunBenchmark
+        ));
+    }
+
     /// Mock mode never writes the miner's benchmarks.json; a real run does.
     #[test]
     fn mock_mode_does_not_save_benchmarks() {
@@ -1762,8 +1971,8 @@ mod batch5_tests {
         }
     }
 
-    /// `[s]` asks first, naming the amount and the 7-day exit; the second press stakes that amount;
-    /// any other key in between cancels.
+    /// `[s]` asks first, naming the amount and the 7-day exit; `y` stakes that amount; any other
+    /// key in between cancels.
     #[test]
     fn wallet_s_asks_then_stakes_the_amount_it_named() {
         let mut s = wallet(100 * H);
@@ -1785,9 +1994,15 @@ mod batch5_tests {
             .unwrap()
             .contains("cancelled"));
         handle_key(&mut s, key(KeyCode::Char('s')));
+        assert!(s.wallet_stake_note.as_deref().unwrap().contains("Press y"));
         assert!(matches!(
-            handle_key(&mut s, key(KeyCode::Char('s'))),
+            handle_key(&mut s, key(KeyCode::Char('y'))),
             PostKeyAction::WalletStake { amount } if amount == 300 * H
+        ));
+        // `y` with no offer standing sends nothing.
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('y'))),
+            PostKeyAction::None
         ));
         // More than the wallet holds is not offered.
         let mut s = wallet(100 * H);
@@ -1799,6 +2014,166 @@ mod batch5_tests {
             .as_deref()
             .unwrap()
             .contains("send HEMI to"));
+    }
+
+    /// Move the Wallet tab's stake arm `by` into the past, as if its first press came that long ago.
+    fn backdate_wallet_arm(s: &mut MinerState, by: Duration) {
+        let (_, at) = s.wallet_stake_armed.as_mut().unwrap();
+        *at = at.checked_sub(by).unwrap();
+    }
+
+    /// The Wallet tab's `[s]` arm is disarmed by keys handled before the Wallet tab's own (`?`, the
+    /// help close, `A`), so a later `s` asks again; a held `s` never sends, however long it is held
+    /// (its auto-repeats come as plain presses, the first after the OS repeat delay); and a `y` on
+    /// an offer older than the timeout sends nothing.
+    #[test]
+    fn the_wallet_stake_arm_survives_no_other_key_nor_a_held_s() {
+        let armed = |s: &mut MinerState| {
+            handle_key(s, key(KeyCode::Char('s')));
+            assert!(s.wallet_stake_armed.is_some());
+        };
+        let mut s = wallet(100 * H);
+        // `?` then any key to close the help: both handled before the Wallet tab's keys.
+        armed(&mut s);
+        handle_key(&mut s, key(KeyCode::Char('?')));
+        assert_eq!(s.wallet_stake_armed, None);
+        assert!(s
+            .wallet_stake_note
+            .as_deref()
+            .unwrap()
+            .contains("cancelled"));
+        handle_key(&mut s, key(KeyCode::Char('y')));
+        assert!(!s.help_open);
+        assert_eq!(s.wallet_stake_armed, None);
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('y'))),
+            PostKeyAction::None
+        ));
+        armed(&mut s);
+        // A held `s`: repeats at any gap (the first after the OS repeat delay, about 500 ms, then
+        // faster) send nothing and keep the offer.
+        for gap in [600, 30, 30, 1_000, 30] {
+            backdate_wallet_arm(&mut s, Duration::from_millis(gap));
+            assert!(matches!(
+                handle_key(&mut s, key(KeyCode::Char('s'))),
+                PostKeyAction::None
+            ));
+            assert!(s.wallet_stake_armed.is_some());
+        }
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('y'))),
+            PostKeyAction::WalletStake { .. }
+        ));
+        // A `y` on an offer past the timeout sends nothing; `s` then asks again.
+        let mut s = wallet(100 * H);
+        armed(&mut s);
+        backdate_wallet_arm(
+            &mut s,
+            crate::stake::CONFIRM_TIMEOUT + Duration::from_secs(1),
+        );
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('y'))),
+            PostKeyAction::None
+        ));
+        assert!(s.wallet_stake_note.as_deref().unwrap().contains("lapsed"));
+        assert_eq!(s.wallet_stake_armed, None);
+        armed(&mut s);
+        backdate_wallet_arm(
+            &mut s,
+            crate::stake::CONFIRM_TIMEOUT + Duration::from_secs(1),
+        );
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('s'))),
+            PostKeyAction::None
+        ));
+        assert!(s.wallet_stake_note.as_deref().unwrap().contains("Press y"));
+        let (_, at) = s.wallet_stake_armed.unwrap();
+        assert!(at.elapsed() < crate::stake::CONFIRM_TIMEOUT, "asked again");
+        // A key handled before the Wallet tab's, with a stop under way: disarmed too.
+        let mut s = wallet(100 * H);
+        s.stop_handled_by_miner = true;
+        armed(&mut s);
+        s.shutdown = Some(crate::state::ShutdownView::new(
+            crate::state::ShutdownStage::Draining,
+        ));
+        handle_key(&mut s, key(KeyCode::Char('q')));
+        handle_key(&mut s, key(KeyCode::Esc));
+        assert_eq!(s.wallet_stake_armed, None);
+    }
+
+    /// The setup wizard's `s` arm is disarmed by keys handled before the wizard's own (`?`).
+    #[test]
+    fn the_setup_stake_arm_survives_no_other_key() {
+        let mut s = MinerState {
+            current_screen: Screen::Setup,
+            stake_info: wallet(0).stake_info,
+            ..Default::default()
+        };
+        s.setup_status.checked = true;
+        s.setup_status.has_hemi = true;
+        handle_key(&mut s, key(KeyCode::Char('s')));
+        assert!(s.setup_status.stake_armed.is_some());
+        handle_key(&mut s, key(KeyCode::Char('?')));
+        assert!(s.setup_status.stake_armed.is_none());
+        assert!(s
+            .setup_status
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("cancelled"));
+        handle_key(&mut s, key(KeyCode::Char('s')));
+        assert!(!s.help_open);
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('s'))),
+            PostKeyAction::None
+        ));
+        assert!(
+            s.setup_status.stake_armed.is_some(),
+            "a fresh first press asks again"
+        );
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('y'))),
+            PostKeyAction::SetupStake
+        ));
+    }
+
+    /// A stop that begins while the Logs filter is being typed never turns the typed keys into the
+    /// stop's: "pay" (an 'a' then a 'y') is dropped, not an abandon; Esc ends the typing, and then
+    /// the stop's keys work.
+    #[test]
+    fn filter_keys_typed_into_a_stop_are_not_stop_commands() {
+        let mut s = MinerState {
+            current_screen: Screen::Logs,
+            stop_handled_by_miner: true,
+            ..MinerState::default()
+        };
+        handle_key(&mut s, key(KeyCode::Char('/')));
+        handle_key(&mut s, key(KeyCode::Char('d')));
+        s.shutdown = Some(crate::state::ShutdownView::new(
+            crate::state::ShutdownStage::Draining,
+        ));
+        for c in "payout".chars() {
+            handle_key(&mut s, key(KeyCode::Char(c)));
+        }
+        assert_eq!(s.stop_prompt, None);
+        assert_eq!(s.stop_request, None);
+        assert_eq!(s.log_filter.as_deref(), Some("d"));
+        assert!(s.log_filter_editing);
+        let warned = s
+            .activity_log
+            .iter()
+            .filter(|e| {
+                e.message
+                    .contains("keys typed into the log filter are ignored")
+            })
+            .count();
+        assert_eq!(warned, 1, "said once, not per key");
+        handle_key(&mut s, key(KeyCode::Esc));
+        assert!(!s.log_filter_editing);
+        assert_eq!(s.log_filter, None);
+        // Now the stop's keys: 'a' asks, 'y' confirms.
+        handle_key(&mut s, key(KeyCode::Char('a')));
+        assert!(s.stop_prompt.is_some());
     }
 
     /// The NOT READY banner names a key that does something: `4 then s` for a stake.
@@ -1876,6 +2251,52 @@ mod batch5_tests {
         assert!(
             out.contains("earned 20.0 − penalties 10.0 − slashed 0.0"),
             "{out}"
+        );
+    }
+
+    /// The startup benchmark never proves on a card the operator turned off: a pair turned off
+    /// needs no rows, and while any is off the benchmark (which runs on every card) is held.
+    #[test]
+    fn the_startup_benchmark_spares_cards_turned_off() {
+        let pair = |d: &str, b: &str| (d.to_string(), b.to_string());
+        let targets = [
+            pair("gpu0", "risc0"),
+            pair("gpu1", "risc0"),
+            pair("gpu1", "sp1"),
+        ];
+        let mut s = MinerState::default();
+        assert_eq!(
+            startup_benchmark_plan(&s, &targets),
+            StartupBenchmark::Run(targets.to_vec())
+        );
+        // gpu1 off: gpu0's row is still missing, but the run would prove on gpu1 too.
+        s.runtime_settings.disabled_devices.insert("gpu1".into());
+        assert_eq!(
+            startup_benchmark_plan(&s, &targets),
+            StartupBenchmark::Held {
+                missing: vec![pair("gpu0", "risc0")],
+                off: vec![pair("gpu1", "risc0"), pair("gpu1", "sp1")],
+            }
+        );
+        // A backend, or one pair, turned off counts the same.
+        s.runtime_settings.disabled_devices.clear();
+        s.runtime_settings.disabled_backends.insert("sp1".into());
+        assert!(matches!(
+            startup_benchmark_plan(&s, &targets),
+            StartupBenchmark::Held { off, .. } if off == [pair("gpu1", "sp1")]
+        ));
+        s.runtime_settings.disabled_backends.clear();
+        s.runtime_settings
+            .disabled_device_backends
+            .insert(pair("gpu0", "risc0"));
+        assert!(matches!(
+            startup_benchmark_plan(&s, &targets),
+            StartupBenchmark::Held { off, .. } if off == [pair("gpu0", "risc0")]
+        ));
+        // Only the pair turned off lacks rows: nothing to run.
+        assert_eq!(
+            startup_benchmark_plan(&s, &[pair("gpu0", "risc0")]),
+            StartupBenchmark::Complete
         );
     }
 }

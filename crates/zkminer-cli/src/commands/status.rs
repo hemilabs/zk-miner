@@ -361,18 +361,28 @@ pub async fn run(
         println!("{}", serde_json::to_string_pretty(&report)?);
     }
     match (chain, code) {
-        // An error with nothing else wrong is the command's error (exit 1).
-        (Err(e), 1) => Err(e),
+        // An error with nothing else wrong is the command's error (exit 1), cleaned as below: it
+        // carries the RPC's own error text, which may hold terminal escapes.
+        (Err(e), 1) => Err(cleaned_error(&e)),
         (Ok(_), 0) => Ok(()),
         (chain, code) => {
             if let Err(e) = &chain {
-                eprintln!("Error: {}", super::simulate::redact_urls(&format!("{e:#}")));
+                eprintln!(
+                    "Error: {}",
+                    zkminer_chain::programs::clean_error_text(&format!("{e:#}"))
+                );
             }
             use std::io::Write;
             let _ = std::io::stdout().flush();
             std::process::exit(code)
         }
     }
+}
+
+/// `e` as one line with control characters stripped and URLs cut to the host
+/// (`clean_error_text`): main prints a command's error as it is.
+fn cleaned_error(e: &anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(zkminer_chain::programs::clean_error_text(&format!("{e:#}")))
 }
 
 /// `status --json`: what the text shows, as one document. Amounts are decimal strings of wei (they
@@ -409,7 +419,7 @@ fn status_json(
         },
         "chain": chain.as_ref().ok().map(ChainReport::json),
         "chain_error": chain.as_ref().err().map(|e| {
-            super::simulate::redact_urls(&format!("{e:#}"))
+            zkminer_chain::programs::clean_error_text(&format!("{e:#}"))
         }),
         "exit_code": exit_code,
     });
@@ -633,7 +643,12 @@ impl ChainReport {
                 "jobs_at_once": g.map(|g| g.jobs_at_once),
                 "stake_for_gpus_wei": g.map(|g| g.stake_for_gpus.map(wei)),
                 "stake_for_one_more_job_wei": g.map(|g| wei(g.more_for_one_more)),
-                "free_claims_at_floor": s.available_collateral.checked_div(self.per_claim),
+                // A string like the amounts: a tiny floor (a dev deployment, a lying RPC) can make
+                // it pass u64, which serde_json cannot hold as a number.
+                "free_claims_at_floor": s
+                    .available_collateral
+                    .checked_div(self.per_claim)
+                    .map(|n| n.to_string()),
                 "deposit_block": (s.deposit_block > 0).then_some(s.deposit_block),
             })
         });
@@ -696,6 +711,21 @@ impl ChainReport {
     }
 }
 
+/// A chain read's error as [`ChainReport`] keeps it (its whole context chain when `chain`, else
+/// its outer message), control characters stripped and every URL cut to its scheme and host: an
+/// RPC client's error embeds the request URL, which carries the provider's API key, and the RPC's
+/// own error message, and the report is printed and served as JSON.
+fn read_error(e: &anyhow::Error, chain: bool) -> String {
+    let text = if chain {
+        format!("{e:#}")
+    } else {
+        e.to_string()
+    };
+    // An RPC's error text: no control characters (an RPC that lies could send terminal escapes
+    // to the operator's shell) and no URL past its host (the provider's key).
+    zkminer_chain::programs::clean_error_text(&text)
+}
+
 /// The chain's half of `zkminer status`: as `address` when given (a watch-only client: no key is
 /// read and nothing can be sent), else as the configured key's address.
 async fn chain_status(
@@ -714,15 +744,18 @@ async fn chain_status(
         .verify_deployment()
         .await
         .map(|_| ())
-        .map_err(|e| format!("{e:#}"));
-    let eth = client.get_eth_balance().await.map_err(|e| e.to_string());
+        .map_err(|e| read_error(&e, true));
+    let eth = client
+        .get_eth_balance()
+        .await
+        .map_err(|e| read_error(&e, false));
     let gas_need = client.claim_gas_need(0).await;
     let gas_per_lock =
         zkminer_chain::gas::reserve_per_lock(client.fulfill_gas_limit, client.fee_ceiling);
     let hemi = client
         .get_hemi_balance(client.address)
         .await
-        .map_err(|e| e.to_string());
+        .map_err(|e| read_error(&e, false));
     // Floor on what a claim locks. The contract minimum is a LOWER bound (a real claim
     // reserves at the auction's max_price, so it locks more), which keeps the derived
     // "slots fundable" optimistic rather than alarmist — the right bias for a status line.
@@ -730,17 +763,20 @@ async fn chain_status(
     let stake = client
         .get_stake_info(client.address)
         .await
-        .map_err(|e| e.to_string());
+        .map_err(|e| read_error(&e, false));
     let exit = client
         .get_exit_state(client.address)
         .await
-        .map_err(|e| format!("{e:#}"));
+        .map_err(|e| read_error(&e, true));
     let stats = client
         .get_prover_stats(client.address)
         .await
-        .map_err(|e| e.to_string());
+        .map_err(|e| read_error(&e, false));
     let (latched, latch_lines) = super::run::slash_latch::describe(client.chain_id, client.address);
-    let block = client.get_block_number().await.map_err(|e| e.to_string());
+    let block = client
+        .get_block_number()
+        .await
+        .map_err(|e| read_error(&e, false));
     Ok(ChainReport {
         address: client.address,
         chain_id: client.chain_id,
@@ -1079,7 +1115,7 @@ mod tests {
             c["stake"]["stake_for_gpus_wei"][0],
             (100 * HEMI).to_string()
         );
-        assert_eq!(c["stake"]["free_claims_at_floor"], 3);
+        assert_eq!(c["stake"]["free_claims_at_floor"], "3");
         assert_eq!(
             c["unstake_and_payouts"]["payouts_held_wei"],
             (5 * HEMI).to_string()
@@ -1102,5 +1138,71 @@ mod tests {
         assert_eq!(v["locks"]["unattended"], true);
         assert!(v["locks"].get("list").is_none());
         assert_eq!(v["exit_code"], 2);
+    }
+
+    /// A floor of 1 wei under 20 HEMI free gives a count past u64: `status --json` still prints it
+    /// (as a string) instead of panicking.
+    #[test]
+    fn a_tiny_floor_does_not_break_the_json() {
+        let mut c = chain_fixture();
+        c.per_claim = 1;
+        if let Ok(s) = c.stake.as_mut() {
+            s.available_collateral = 20 * HEMI;
+        }
+        let v = c.json();
+        assert_eq!(v["stake"]["free_claims_at_floor"], (20 * HEMI).to_string());
+    }
+
+    /// A chain read's error keeps its text but no URL's path, query or userinfo (where RPC
+    /// providers put the API key), in the context chain too, so neither the text nor the JSON
+    /// report carries the key.
+    #[test]
+    fn read_errors_keep_no_rpc_key() {
+        let e =
+            anyhow::anyhow!("error sending request for url (https://u:pw@h.example/v2/KEY?k=KEY2)")
+                .context("Failed to get prover stake");
+        for chain in [false, true] {
+            let text = read_error(&e, chain);
+            assert!(!text.contains("KEY") && !text.contains("u:pw"), "{text}");
+        }
+        let full = read_error(&e, true);
+        assert!(
+            full.contains("Failed to get prover stake") && full.contains("https://h.example"),
+            "{full}"
+        );
+        let mut c = chain_fixture();
+        c.deployment = Err(read_error(&e, true));
+        c.exit = Err(read_error(&e, true));
+        let v = c.json().to_string();
+        assert!(!v.contains("KEY"), "{v}");
+    }
+
+    /// A lying RPC's error message reaches the text report with no terminal escapes.
+    #[test]
+    fn read_errors_carry_no_terminal_escapes() {
+        let e = anyhow::anyhow!("execution reverted: \u{1b}]52;c;QUFB\u{7}\u{1b}[2J")
+            .context("Failed to get ETH balance");
+        for chain in [false, true] {
+            let text = read_error(&e, chain);
+            assert!(!text.chars().any(char::is_control), "{text:?}");
+        }
+        assert!(read_error(&e, true).contains("]52;c;QUFB"));
+    }
+
+    /// A chain error returned to main carries no terminal escapes from the RPC's own text, nor its
+    /// URL's key.
+    #[test]
+    fn a_chain_error_is_returned_cleaned() {
+        let e = anyhow::anyhow!("rpc said \u{1b}]52;c;QUJD\u{7}\u{1b}[2J boom")
+            .context("Failed to query RPC chain_id at startup at https://rpc.example/key123");
+        let shown = format!("{:?}", cleaned_error(&e));
+        assert!(
+            !shown.contains('\u{1b}') && !shown.contains('\u{7}'),
+            "{shown:?}"
+        );
+        assert!(
+            shown.contains("boom") && !shown.contains("key123"),
+            "{shown}"
+        );
     }
 }

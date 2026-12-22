@@ -136,6 +136,14 @@ pub fn sp1_measure_cap_bytes(total: u64) -> u64 {
     )
 }
 
+/// The `MEMORY_LIMIT` an SP1 prove worker is spawned with on this host: [`sp1_measure_cap_bytes`]
+/// of its RAM, as the measure worker's. One function, so the sandboxed witness execute
+/// (`Sp1WitnessExecuteRequest::memory_limit`) runs under at most the limit the prove worker's
+/// execution before a witness proof does (lowered to what its sandbox holds).
+pub fn sp1_prove_worker_memory_limit() -> u64 {
+    sp1_measure_cap_bytes(mem_total_bytes().unwrap_or(u64::MAX))
+}
+
 /// [`sp1_measure_cap_bytes`] for a host with `total` bytes of RAM (already bounded by physical
 /// memory), a Mac or not (`mac`), and the operator's `ZKMINER_SP1_MEASURE_PEAK_BYTES` (`operator`):
 /// pure, so both platforms' rules are tested on either.

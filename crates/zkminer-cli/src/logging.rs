@@ -194,7 +194,12 @@ pub struct PageSink {
 }
 
 impl PageSink {
+    /// The miner's sink. The dashboard reads its pages back from `dir` too, so the PAGE banner
+    /// shows the unacknowledged pages of an earlier run before `[A]` can acknowledge them
+    /// ([`zkminer_tui::state::set_page_log`]).
     pub fn new(dir: PathBuf) -> Self {
+        let read_dir = dir.clone();
+        zkminer_tui::state::set_page_log(move || read_pages(&read_dir));
         Self {
             dir,
             event_log: true,
@@ -203,12 +208,14 @@ impl PageSink {
         }
     }
 
-    /// A sink that writes `pages.log` only.
+    /// A sink that writes `pages.log` only (and that the dashboard does not read from).
     #[cfg(test)]
     fn files_only(dir: PathBuf) -> Self {
         Self {
+            dir,
             event_log: false,
-            ..Self::new(dir)
+            #[cfg(windows)]
+            last_event: Default::default(),
         }
     }
 
@@ -385,8 +392,28 @@ pub fn worker_output_to_stderr() -> bool {
     worker_output_opt_in(std::env::var(WORKER_OUTPUT_ENV).ok().as_deref())
 }
 
-/// The subscriber of a headless `zkminer run`: `stderr` as before (colour when `ansi`), the
-/// rolling `file`, and [`PageSink`] in `dir`, everything at `filter`; URLs cut to their host in both
+/// The filter of a log writer: `filter` (which may come from `RUST_LOG`), but never below WARN for
+/// this program's own targets (`zkminer*`): an inherited `RUST_LOG=error`, or one that names only
+/// other crates, would otherwise hide the miner's warnings and its `PAGE` lines.
+pub fn writer_filter<S>(filter: &str) -> impl tracing_subscriber::layer::Filter<S>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    use tracing_subscriber::filter::FilterExt;
+    tracing_subscriber::EnvFilter::new(filter).or(tracing_subscriber::filter::filter_fn(|m| {
+        *m.level() <= tracing::Level::WARN && m.target().starts_with("zkminer")
+    }))
+}
+
+/// The filter of a layer that takes `PAGE` lines ([`PageSink`], the dashboard's): WARN and above,
+/// whatever the log filter says, so no `RUST_LOG` value can stop a page.
+pub fn page_filter() -> tracing_subscriber::filter::LevelFilter {
+    tracing_subscriber::filter::LevelFilter::WARN
+}
+
+/// The subscriber of a headless `zkminer run`: `stderr` as before (colour when `ansi`) and the
+/// rolling `file` at `filter` ([`writer_filter`]), and [`PageSink`] in `dir` at [`page_filter`]
+/// (out of reach of `filter`); URLs cut to their host in both
 /// writers. Worker output (target `worker`) is kept out of the file always, and out of stderr unless
 /// `worker_to_stderr` ([`WORKER_OUTPUT_ENV`]): a service wrapper keeps stderr in a file it does not
 /// bound (review 7 LD-2).
@@ -405,7 +432,6 @@ where
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::Layer;
     tracing_subscriber::registry()
-        .with(tracing_subscriber::EnvFilter::new(filter))
         .with(
             tracing_subscriber::fmt::layer()
                 .with_writer(RedactingMake(stderr))
@@ -413,7 +439,8 @@ where
                 .with_ansi(ansi)
                 .with_filter(tracing_subscriber::filter::filter_fn(move |m| {
                     worker_to_stderr || m.target() != "worker"
-                })),
+                }))
+                .with_filter(writer_filter(filter)),
         )
         .with(
             tracing_subscriber::fmt::layer()
@@ -422,9 +449,10 @@ where
                 .with_ansi(false)
                 .with_filter(tracing_subscriber::filter::filter_fn(|m| {
                     m.target() != "worker"
-                })),
+                }))
+                .with_filter(writer_filter(filter)),
         )
-        .with(sink)
+        .with(sink.with_filter(page_filter()))
 }
 
 /// Logging for a headless `zkminer run` ([`headless_subscriber`] on stderr and the daily rolling
@@ -576,6 +604,44 @@ mod tests {
     impl Shared {
         fn text(&self) -> String {
             String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    /// No log filter (an inherited `RUST_LOG`) stops a page or hides the miner's own warnings: at
+    /// `error`, or one naming only another crate, a WARN page still reaches `pages.log`, stderr and
+    /// the file, and a zkminer warning the writers; a zkminer INFO line follows the filter.
+    #[test]
+    fn no_log_filter_stops_pages_or_zkminer_warnings() {
+        for (n, filter) in ["error", "hyper=debug", "zkminer=off"]
+            .into_iter()
+            .enumerate()
+        {
+            let dir = temp_dir(&format!("floor-{n}"));
+            let (stderr, file) = (Shared::default(), Shared::default());
+            let subscriber = headless_subscriber(
+                filter,
+                stderr.clone(),
+                false,
+                false,
+                file.clone(),
+                PageSink::files_only(dir.clone()),
+            );
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::warn!(target: "zkminer::run", "PAGE: STAKE-DROP — the stake fell");
+                tracing::warn!(target: "zkminer_chain::jobs", "an ordinary zkminer warning");
+                tracing::info!(target: "zkminer::run", "an info line");
+            });
+            let pages = read_pages(&dir);
+            assert_eq!(pages.len(), 1, "{filter}: {pages:?}");
+            for text in [stderr.text(), file.text()] {
+                assert!(
+                    text.contains("PAGE: STAKE-DROP")
+                        && text.contains("an ordinary zkminer warning")
+                        && !text.contains("an info line"),
+                    "{filter}: {text}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 

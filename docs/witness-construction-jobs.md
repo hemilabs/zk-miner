@@ -142,10 +142,10 @@ the witness is obtained.
 | 0 | Decode the descriptor from the submit transaction; check it hashes to `descriptorHash` | chain | skip |
 | 1 | Classify: `inputData` starts with `WITNESS_JOB_TAG_V1` (§7.1) → witness job | none | — |
 | 2 | **Static gates** (§5.3) | chain reads | skip |
-| 3 | Fetch the guest ELF (ProgramRegistry, today's path) and check its image id equals `programId` | ELF fetch | skip |
+| 3 | Fetch the guest ELF (ProgramRegistry, today's path) and check its image id (SP1: its vkey hash, derived on a measure worker) equals `programId` | ELF fetch | skip |
 | 4 | Obtain the builder artifact: local cache → operator mirror → `hemi-code` (§13); verify its content id | artifact endpoint | per §16 |
 | 5 | Run the builder in its sandbox (§10); `W` streams to the retention store | broker | per §16 |
-| 6 | Execute the guest in the execute sandbox (§10.1) on `prefix ‖ W` at every po2 this host may prove at | none | per §16 |
+| 6 | Execute the guest in the execute sandbox (§10.1) on `prefix ‖ W` at every po2 this host may prove at (SP1: once, on its one stdin element, §7.2) | none | per §16 |
 | 7 | **Claim gate:** `J` ≤ 32,768 bytes; binding satisfied at every po2 with identical journals; fulfil DA size (§5.5); gas by the guide's formula; price ≥ reservation (§17.2); prove time leaves a margin before `D`, and each proof attempt fits the per-attempt proving timeout ((sized cycles at the slowest eligible card's benchmarked rate, else a floor for its kind, plus the card's measured Groth16 wrap, else an allowance for its kind — minutes on a CPU) × `deadline_safety_margin`, plus three times the measured execute); the collateral cap, as inline jobs have it (the job's collateral at its maximum price within `max(fraction × stake, MIN_COLLATERAL_AMOUNT)`, and with the unproven jobs of its program and of its caller held here, inline or witness, within it too: over by its own terms is this host's limit, over a share is deferred; taken again with the count right before the lock); prove resources fit (host RAM for `W`, segment disk, VRAM, operator session cap — §15.3); the adapter's `SELECTOR()` matches this toolchain | chain reads | skip |
 | 8 | Publish the bundle and its pin (§15) | none | skip |
 | 9 | Revalidate the bundle against the host as it is now (§15.2); re-run the claimability `eth_call` (§5.3); send the lock transaction | chain | — |
@@ -186,10 +186,14 @@ lines); another is declined for its own reason.
 ### 5.3 Static gates (step 2)
 
 - The envelope decodes strictly and every field is in range (§7.1).
-- **Proof system:** the risc0 Groth16 adapter in Phase 1. Never `CUSTOM_VERIFIER` (its verifier is a
+- **Proof system:** the risc0 ids — `risczero.groth16.v1` (Phase 1), the Keccak STARK single leg
+  `risczero.keccak-stark.v1.r2` and the hybrid `risczero.groth16+keccak-stark.v1.r2` — and
+  `sp1.groth16.v1` on a host whose SP1 execute worker (`[witness] sp1_execute_binary`) passed its
+  checks. Never `sp1.plonk.v1` (not served), never `CUSTOM_VERIFIER` (its verifier is a
   submitter-controlled contract that can change behaviour after a lock, F5); never OpenVM (its
   32-byte journal cannot hold §7.2's layout and refuses the prefix marker).
-- **Binding mode** served (§7.2): FULL, FIELDS, journal prefix (risc0); NONE only when assigned to
+- **Binding mode** served (§7.2): FULL, FIELDS, the journal-prefix marker; the SP1 proof-nonce marker
+  for an `sp1.groth16.v1` job only (a risc0 job carrying it is refused); NONE only when assigned to
   this host's prover.
 - **Submission form:** a direct `submitJob`, `submitJobSimple`, `submitJobBatch` or
   `submitJobDefault` transaction to the router — not inside the router's `multicall`, not through a
@@ -204,11 +208,11 @@ lines); another is declined for its own reason.
   limit, pauses, the adapter's state and stake — and the price it returns clears the reservation
   now, or, on a ramp, will by now plus the expected simulation time.
 - **Admission** (§17) and **witness serving enabled with a passing self-test** (§10.3).
-- **Right before the claim intent and again before the claim:** claiming is not paused and risc0 is
-  not switched off; the signer is not jammed; the balance funds this claim and every held lock's
+- **Right before the claim intent and again before the claim:** claiming is not paused and the job's
+  backend (risc0, or SP1 for an SP1 job) is not switched off; the signer is not jammed; the balance funds this claim and every held lock's
   fulfil; a card is free (inline jobs needing a card plus witness locks below the concurrency cap),
-  taken in the same step as the check, so a claim in progress holds it. While risc0 is switched off,
-  witness jobs are set aside.
+  taken in the same step as the check, so a claim in progress holds it. While a backend is switched
+  off, its witness jobs are set aside (held locks continue).
 
 ### 5.4 Why the proven run equals the simulated run
 
@@ -248,7 +252,66 @@ adds exit-code, output-digest, assumption and keccak checks. Proving still runs 
 does not (GPU kernels, segment memory, the keccak circuit, the Groth16 wrap), and those can fail: GPU
 defects, resource limits, circuit rejections the fork does not yet catch. They are the same failures
 inline jobs hit, a hostile guest can steer its workload toward them, and they are the miner's risk,
-mitigated by step 7's resource gates and the worker's retries. SP1 needs its own argument (Phase 2).
+mitigated by step 7's resource gates and the worker's retries.
+
+**SP1 (`sp1.groth16.v1`).** An SP1 proof attests one execution of one ELF on one stdin, and the
+bundle records each, so the proven run is the simulated one for the same reasons:
+
+- **ELF:** the same bytes, checked by vkey: before the builder runs, the miner derives the ELF's
+  vkey hash on an SP1 measure worker (SP1's `setup`, cached by `keccak256(elf)`) and requires it to
+  be `programId`; the ELF is retained under it, and the prove worker proves those bytes. The
+  derivation is bounded: one at a time, at most 3 new ELFs per caller per hour, preemptible by a
+  claimed proof, and an ELF whose derivation ran out of time or killed its worker twice is refused
+  as the ELF's (`ElfImageIdMismatch`) for a day.
+- **Input:** one stdin element, the same bytes for the execute and the prove worker: `prefix ‖ W`
+  under the journal-prefix marker, `W` alone under the proof-nonce marker. Each worker reads it from
+  the bundle's file and hashes it, and refuses it unless it is the bundle's length and
+  `sha256(prefix ‖ W)` (`InputMismatch`).
+- **No deferred proofs:** the stdin carries no proofs, so nothing a guest verifies with
+  `verify_sp1_proof` can come from the prover. Such a guest commits a non-zero deferred-proofs digest
+  at halt (`COMMIT_DEFERRED_PROOFS`), which the pinned SP1 executor (hemilabs/sp1 #32,
+  `zkminer/executor-caps`) reports on its execution report; the sandboxed execute refuses it as
+  `Unprovable` before any claim, and so do the measure and the re-execute before a proof (the
+  executor treats the verification itself as a no-op, so the run looks clean otherwise). The native
+  executor does not report the digest; the sandboxed execute runs the portable one only. The guest
+  lints deny it, and hints and unconstrained blocks, in the reference guest too.
+- **The cycle cap:** the portable executor stops at the instruction cap (`maxGuestCycles`'s,
+  `sp1_witness_instruction_cap`) as it runs, counting every instruction, unconstrained ones
+  included: a guest that loops on registers, or reads memory rarely, is refused as `CycleLimit` at
+  once, not killed at the sandbox's wall-clock timeout.
+- **Randomness:** an SP1 guest's `sys_rand` is an in-guest PRNG with a fixed seed (sp1-zkvm's
+  `PRNG_SEED`), not a host input.
+- **Other host inputs:** none: no environment, arguments or clock reach the guest (the executor has
+  no such syscalls; the execute worker clears SP1's option variables, and it and the prove worker's
+  re-execute both run with SP1's default options, set explicitly, so the gas chunking is not the
+  operator's. The simulation's guest-memory limit is the SP1 prove workers' `MEMORY_LIMIT`,
+  lowered to what `[witness] sp1_execute_memory_bytes` holds beside the ~7 GiB trace ring, and
+  recorded in the bundle; the re-execute runs under the prove workers' own, which is at least that
+  (a bundle recording more is simulated again before a claim), so every guest the simulation
+  accepts, the re-execute accepts. A lock already held when that limit goes down (a lower
+  `ZKMINER_SP1_MEASURE_PEAK_BYTES`, less RAM after a restart) is warned about, and a failure to
+  prove it is this host's (`ResourceLimit`), not the caller's or the card's); SP1 shards on its own, so there
+  is one execution, recorded at the pseudo-po2 0, which every SP1 card proves.
+- **Executor build:** the execute worker and the prove worker's `sp1-gpu-server` are built from the
+  same pinned hemilabs/sp1 fork commit. Their build ids name that commit (`zkminer-prove-sp1`'s
+  version is `<crate version>+sp1-<12 hex digits of the sp1-core-executor commit in Cargo.lock>`,
+  `local` for a path build), the bundle records the SP1 builds, an execute worker whose build is
+  none of the SP1 prove workers' simulates nothing (a WARN names both), and a bundle recorded by
+  another build is simulated again.
+- **Re-execute before prove:** the prove worker executes again, with the job's nonce, before any
+  proof is spent, under exactly the cap the simulation ran under (the job's `maxGuestCycles`,
+  recorded in the bundle and sent with the proof; never the worker's own
+  `ZKMINER_SP1_EXECUTE_MAX_CYCLES`), and proves only when `sha256(public values)` is the bundle's
+  journal hash (otherwise `JournalDiverged`, handled as for risc0; a run that stops at or goes over
+  the cap is one too, which cannot be reused); after the proof its public values must be the
+  executed ones.
+- **The nonce word:** under the proof-nonce marker the seal's `[68..100]` must equal
+  `getProofNonce(jobId, prover)`; the worker proves with that nonce (`with_proof_nonce`) and the
+  miner checks the word, the seal's length (356 bytes) and its 4-byte verifier prefix before the
+  fulfil is sent.
+
+The same caveat as risc0's applies: proving runs paths an execution does not (the GPU prover, the
+Groth16 wrap), and their failures are the miner's risk, as for inline SP1 jobs.
 
 ### 5.5 What can still go wrong after a lock
 
@@ -428,18 +491,21 @@ struct Limits {
   yields the artifact.
 - **Host maxima:** `maxWitnessBytes` and `maxGuestCycles` above this host's maxima → reject (they
   decide retention and proving); the builder-side limits → clamp (a builder that needed more fails).
-- **`maxGuestCycles`** is in the unit every prover computes the same way: the maximum, over the po2s
-  the prover may use, of Σ over segments of 2^po2 plus 2^(keccak po2 + 3) per keccak request (2^20
-  at the default keccak po2 17). `zkminer simulate` prints it per po2, and says at which po2s a job
-  goes over it (§16).
+- **`maxGuestCycles`** is in the unit every prover computes the same way, per proof system. risc0:
+  the maximum, over the po2s the prover may use, of Σ over segments of 2^po2 plus 2^(keccak po2 + 3)
+  per keccak request (2^20 at the default keccak po2 17). SP1 (`sp1.groth16.v1`): SP1's proving-cost
+  units of its one execution (`sp1_proving_cost`, with SP1's default options). `zkminer simulate`
+  prints it per po2 (the pseudo-po2 0 for SP1), and says at which po2s a job goes over it (§16). A
+  host's `[witness] max_guest_cycles` is one setting, read in the job's unit.
 - **Versioning.** Any change to the struct or a field's meaning is a new tag; a tag a miner does not
   know makes the job look inline, and it fails its binding in simulation, harmlessly. A new
   `builderURIs` scheme is not a new tag; a known scheme's format changes only under a new scheme
   name.
 - **Size.** Keep the whole envelope under about 8 KB: the submit transaction is subject to the same
   DA throttle (§5.5), and above 20,000 estimated bytes it loses inclusion under any throttle.
-- **The guest input is `W`** (after the prefix when the marker is set). Witness formats are a
-  contract between builder and guest.
+- **The guest input is `W`** (after the prefix when the journal-prefix marker is set; an SP1 guest
+  gets it as one stdin element, read with one `io::read_vec`). Witness formats are a contract
+  between builder and guest.
 - **The tag** is 32 bytes, so an inline input starting with it is a 2^-256 accident, and
   misclassification cannot cause a bad lock: the claim gate judges the execution the miner actually
   performed.
@@ -463,8 +529,9 @@ sit at offsets no witness can move. Witness jobs use one layout:
 
 - **Write the header with `env::commit_slice` only.** (The reference guest assembles `prefix ‖
   header ‖ outputs` in memory and commits it with one `commit_slice` after the witness is consumed,
-  so a failed check commits nothing.) Never `env::commit` (risc0 serde frames each value, writing
-  128 bytes per 32-byte word) and never alloy `abi_encode()` of a struct with a dynamic member (its
+  so a failed check commits nothing; an SP1 guest does the same with `sp1_zkvm::io::commit_slice`.)
+  Never `env::commit` (risc0 serde frames each value, writing 128 bytes per 32-byte word; SP1's
+  `io::commit` serializes too) and never alloy `abi_encode()` of a struct with a dynamic member (its
   leading `0x20` head word shifts everything).
 - **Pin the whole header.** With the prefix marker:
   `journalFields = bytes32((uint256(0xffffffff) << 224) | (uint256(H) << 192))` — slot 1 = (offset 0,
@@ -491,8 +558,20 @@ sit at offsets no witness can move. Witness jobs use one layout:
   caller cancels it.
 - **The journal-prefix marker is the default for open risc0 witness jobs.** Without it a public proof
   of the same statement settles any sibling job, so a copier can settle duplicates without proving.
-- **SP1 witness jobs are not served until Phase 2** (they need SP1's separate prefix buffer and the
-  proof-nonce marker). **NONE** is allowed only with `assignedProver`: bilateral trust. zkminer's
+- **SP1 witness jobs (`sp1.groth16.v1`) take either marker, with one stdin element** (there is no
+  separate prefix buffer). The **journal-prefix marker** `0xffffffff`, exactly as for risc0: the
+  stdin element is `prefix ‖ W` with `prefix = abi.encode(jobId, job.prover)`, the guest commits
+  the prefix first, `input_sha256` means the same, and FULL/FIELDS apply after the prefix. The
+  **proof-nonce marker** `0xfffffffe`: the stdin element is `W` alone, the proof is made with
+  `getProofNonce(jobId, job.prover)` (`with_proof_nonce`), the router requires the seal's
+  `[68..100]` to equal its nonce, and FULL and FIELDS apply to the whole journal (FIELDS:
+  `journalFields = bytes32((uint256(0xfffffffe) << 224) | (uint256(H) << 192))`, slot 1 = (offset 0,
+  length H) from journal byte 0, ending at most at 32,768). The nonce binds the proof to the job and
+  its prover, so the copier argument does not apply. FULL, FIELDS and NONE (assigned) are served
+  under both; the proof-nonce marker on any other proof system is refused. `zkminer witness binding
+  compute --proof-system sp1 --proof-nonce` computes it; `binding check --witness W --job-id …
+  --prover … --chain-id … --router …` reports the guest input's hash and the nonce the seal must
+  carry. **NONE** is allowed only with `assignedProver`: bilateral trust. zkminer's
   requester tools refuse a descriptor the router would refuse at submit (`_bindingMode`): NONE
   without an assigned prover, FIELDS ranges without a hash, a range past the journal room, a marker
   the proof system does not carry.
@@ -1923,6 +2002,7 @@ Witness serving stays disabled in code until the steps of its phase are in place
 | Builder transient (an operator-side fetch failure, or the wall clock expiring while a fetch waited on the operator side; not an unanswerable request) | one jittered retry on other endpoints, then permanent; never counted against the caller |
 | Builder source-lagging (a fetch the job's source answered as lacking the block or state, or naming a block above its head, with fewer than two independent endpoints of that chain agreeing, the one that did behind the chain's head or unreadable, and the block within the pruning horizon, §9.2; then a non-zero return or a trap — never fuel, memory or the wall clock) | retried with backoff (6 attempts, about 16 minutes), then permanent; never counted against the caller |
 | Guest failure or binding mismatch | one jittered rebuild on other endpoints (a stale node can cause it), then permanent |
+| Execute out of time or memory | risc0: this host's resources (its cycles and segments bound both), retried with backoff and never the caller's; SP1: a guest failure, since its cost cap bounds neither (the executor stops it only at twice the cap in instructions, and the memory it touches grows with what it runs). An SP1 guest runs under a guest-memory limit lowered to what `sp1_execute_memory_bytes` holds beside the ~7 GiB trace ring (9 GiB at the 16 GiB default, at most the prove workers' 24 GiB), so SP1 stops it in-band before the sandbox's cap and either way it is the guest's; only a cap below about 8 GiB, too small for even a 1 GiB limit and the ring, makes an out-of-memory kill this host's limit (looked at again when the host changes) |
 | Counting | each reason's attempts are its own: a verdict of another reason starts the count over, and a deferral or a host-change verdict leaves it as it is. Across reasons, a job's failed simulations (guest failure, binding mismatch, builder transient, source-lagging) end it at 7, a final verdict that blames no caller, and its backoff verdicts end it at 12, their wait doubling with all of them |
 | Journals differ across po2 | permanent |
 | The guest calls `sys_rand` past its runtime's own draw (`GuestUsesSysRand`, §5.4) | permanent; counted against the caller |
@@ -2175,7 +2255,7 @@ key. The rows marked *(broker file)* below are keys of that file.
 | `[witness] open_admission` | `false` | Serve non-allowlisted callers through the lanes of §17.3 |
 | `[witness] builders` | `"any"` | `"attested"` serves only builder ids signed in the builder registry |
 | `[witness] max_witness_bytes` | 32 MiB | Host maximum for `maxWitnessBytes` |
-| `[witness] max_guest_cycles` | host-derived | Host maximum for `maxGuestCycles`: the sized cycles one proof attempt can prove within `proving_timeout_secs` at the slowest eligible card's rate and the safety margin, after its fixed allowance; at most an hour of proving |
+| `[witness] max_guest_cycles` | host-derived | Host maximum for `maxGuestCycles`, one setting read in the job's unit (§7.1): risc0's sized cycles, SP1's proving-cost units for `sp1.groth16.v1`. Unset: what one proof attempt can prove within `proving_timeout_secs` at the slowest eligible card's rate and the safety margin, after its fixed allowance; at most an hour of proving |
 | `[witness] builder_clamps` | fuel, 512 MiB memory, 120 s, fetch counts and bytes | Clamps for builder-side limits (hard ceilings: 1 GiB, 300 s) |
 | `[witness] probation_clamps` | ≥ 1 MiB artifact, 30 s | Clamps for probation callers |
 | `[witness] fulfil_da_cap_bytes` | 2,048 | Estimated DA bytes of the fulfil (max about 8,500) |
@@ -2212,6 +2292,7 @@ key. The rows marked *(broker file)* below are keys of that file.
 | `[egress] near_hop_limit` | 2 (2..=16) | Hop limit of the probes sent right before each connection under the floor (at `N`, `N+1`, `N+2`); far only on a router's "time exceeded" past the limit, anything else refused |
 | `[egress] doh_resolvers` | Cloudflare, Google, Quad9 | DNS-over-HTTPS resolvers for requester names: https URLs with a public IP-literal host |
 | `[witness] builder_binary`, `execute_binary`, `execute_memory_bytes`; `[broker] binary`, `memory_bytes` | next to `zkminer`; 10 GiB; 1 GiB | Sandboxed binaries and their memory caps |
+| `[witness] sp1_execute_binary`, `sp1_execute_memory_bytes` | `zkminer-prove-sp1` next to `zkminer`; 16 GiB | The SP1 jobs' execute worker (its `--witness-execute` mode, in the execute worker's sandbox) and its memory cap. The guest gets what the cap holds beside the ~7 GiB trace ring (or the prove workers' limit, up to 24 GiB, when less) and a guest needing more is the caller's guest failure. The cap is charged whole to the host-RAM ledger, so it must be at most one proof's budget, about min(0.75 x RAM - 3 GiB, RAM - 6 GiB): about 20.5 GiB on a 32 GB host (guests up to about 13.5 GiB), 8.5 GiB on 16 GB. A larger cap skips every SP1 witness job (`LimitsAboveHostMaxima`), and the miner warns at start. The prove workers' limit plus 7 GiB (31 GiB), which serves every guest they accept, needs about 48 GB of RAM or more |
 
 ## 20. Operations
 
@@ -2328,8 +2409,12 @@ provider units, retention bytes.
    `RwLock`, `Atomic*`) in guests.
    Three layers: clippy, the built ELF (the `ecall`, caller and name-string rules), and a source
    scan. Every risc0 guest's runtime draws memory-image entropy through `sys_rand` in `env::init`,
-   which never reaches the journal; the check allows that one caller and no other. **No mainnet
-   serving until audited.**
+   which never reaches the journal; the check allows that one caller and no other. SP1 guests
+   (`reference/tx-inclusion/guest-sp1`) are held to the same source scan plus SP1's own list: no
+   read of the input stream but the one stdin element (`io::read_vec`, once), no hints
+   (`io::hint*`, `syscall_hint_*`), no `unconstrained!` block, no deferred proof verification
+   (`verify_sp1_proof`); clippy with them denied is `check-guest-sp1-lints.sh` (SP1's toolchain), and
+   the ELF check is risc0's only. **No mainnet serving until audited.**
 5. A reference builder and guest for §12: `sdk/examples/proxy-slots`, `reference/proxy-slots`.
 6. The contracts-repo documentation (§7.3).
 
@@ -2344,10 +2429,18 @@ provider units, retention bytes.
 - **Phase 2:** `https`/`ipfs` builder URIs through the artifact egress; the ELF fetch behind the broker
   (with its migration) and `hemi-code` ELFs; type-2 and type-3 builders; placed segments; `ipfs/v1`,
   `btc-rpc/v1` (policy enforced by the broker's typed re-encoding, `rpcwhitelist` only a second
-  layer), `https-pool/v1`; `state-trace`; SP1 witness jobs (prefix buffer, proof nonce, a pre-claim
-  vkey check, proven public values compared with `J`, an executor-equivalence argument); competitive
-  bidding; open admission with expected-value ranking and P̂(win); traced descriptor recovery; witness
+  layer), `https-pool/v1`; `state-trace`; competitive bidding; open admission with expected-value ranking and P̂(win); traced descriptor recovery; witness
   reuse keyed by `keccak256(abi.encode(BuilderContextV1))`.
+- **Done in Phase 2 (protocol 22):** risc0 Keccak STARK (`risczero.keccak-stark.v1.r2`) and hybrid
+  witness jobs; SP1 witness jobs (`sp1.groth16.v1`): both bindings with one stdin element (§7.2),
+  the proof nonce (`WitnessProve::proof_nonce`, checked in the seal before the fulfil), the
+  pre-claim vkey check, the sandboxed SP1 execute (`zkminer-prove-sp1 --witness-execute`, `[witness]
+  sp1_execute_binary` and `sp1_execute_memory_bytes`), proven public values compared with `J`
+  (re-executed before the proof), the executor-equivalence argument (§5.4), the bundle format 3
+  naming the proof system and the nonce, `zkminer simulate --descriptor` and the binding tools for
+  SP1 jobs, the SP1 guest lints and an SP1 build of the tx-inclusion guest
+  (`reference/tx-inclusion/guest-sp1`). Not yet: `simulate --adversarial` for SP1 jobs,
+  `sp1.plonk.v1`.
 - **Phase 3:** native builders in a microVM; Tier-2 requester content; proof composition.
 - **Gates:** 743111 first, with the caller allowlist and exclusivity jobs; the kill switch available
   from day one. Before open admission or mainnet: zero post-lock releases caused by job content across

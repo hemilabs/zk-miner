@@ -84,7 +84,7 @@ v3.2.0 verifier and the two `.r2` Keccak STARK ids to the risc0 3.2 Keccak STARK
 deployed on 2026-12-16 and switched in on 2026-12-17; `crates/zkminer-chain/src/deployment.rs` pins
 them. A zkminer older than risc0 3.2 proves receipts those verifiers reject, so it cannot fulfil
 RISC Zero jobs there. A risc0-zkvm 3.1 or 3.0 worker is refused at the
-handshake (protocol 21), and a guest built with risc0-zkvm older than 3.2 that needs two or more
+handshake (protocol 21 and later; this build's is 22), and a guest built with risc0-zkvm older than 3.2 that needs two or more
 keccak batches cannot be proven (its requester rebuilds it with 3.2.0).
 
 On macOS the Groth16 wrap runs natively on the Metal GPU (no Docker, no x86 host). risc0 falls back
@@ -135,6 +135,21 @@ $env:ZKMINER_RISC0_GUESTS_DIR = "C:\path\to\risc0-guests"
 cargo build --release -p zkminer-prove-risc0 --features cpu --bin zkminer-prove-risc0-cpu
 Remove-Item Env:RUSTFLAGS, Env:NVCC, Env:HIPCC   # not for the GPU workers below
 ```
+
+A miner that also serves `sp1.groth16.v1` witness jobs runs the SP1 worker in its sandboxed execute
+mode (`zkminer-prove-sp1 --witness-execute`): `[witness] sp1_execute_binary` (default
+`zkminer-prove-sp1` beside zkminer) and `[witness] sp1_execute_memory_bytes` (default 16 GiB). The
+simulation gives a guest what that cap holds beside SP1's ~7 GiB trace ring (9 GiB at the
+default), or the SP1 prove workers' own limit (up to 24 GiB) when that is less; a guest needing
+more is declined as a guest failure, the caller's. The whole cap is charged to the host-RAM ledger,
+so it can be at most what one proof may budget on the host, about min(0.75 x RAM - 3 GiB, RAM -
+6 GiB): about 20.5 GiB on a 32 GB host (guests up to about 13.5 GiB), 14.5 GiB on 24 GB, 8.5 GiB on
+16 GB (below the default: lower it there). A larger cap skips every SP1 witness job, and the miner
+warns at start naming the figure that fits. Serving every guest the prove workers accept (their
+limit plus 7 GiB, 31 GiB) needs about 48 GB of RAM or more. It
+is the SP1 GPU worker itself, built as for proving; on Windows with `-C target-feature=+crt-static`
+too (CI's release does), since its execute runs in an AppContainer. Without one that passes its
+checks, SP1 witness jobs are not served (risc0 ones are).
 
 See [docs/witness-construction-jobs.md](docs/witness-construction-jobs.md) §10.5 for the Windows
 sandbox and its self-test (`zkminer witness self-test`).
@@ -845,8 +860,8 @@ transactions and answers with the transaction or why not, and logs `PAGE: STAKE-
 miner sends it once no fulfil or release of its own is being sent, and stakes on request at most
 the larger of what holds its claims back and the stake for one more job at once (and never more
 than the wallet holds); for more, stop it and run `zkminer stake N`. The dashboard's Wallet tab
-does the same with `[s]` (press twice), offering that amount. Staked HEMI comes back only 7 days
-after an unstake.
+does the same with `[s]`, then `y` within 15 s to confirm, offering that amount. Staked HEMI comes
+back only 7 days after an unstake.
 
 ### How much to stake
 
@@ -1592,10 +1607,12 @@ adds the program, the binding and the envelope, and with `--descriptor-out` also
 descriptor file `zkminer simulate --descriptor` reads:
 
 ```toml
-program_id = "0x…"                 # the guest's risc0 image id
+program_id = "0x…"                 # the guest's risc0 image id (SP1: its vkey hash)
+# proof_system = "sp1"             # sp1.groth16.v1 (default risc0, risczero.groth16.v1; or a label)
 # assigned_prover = "0x…"          # needed for a NONE binding
 [binding]
 prefix = true                      # the journal-prefix marker (the default for open witness jobs)
+# proof_nonce = true               # SP1 only: the proof-nonce marker instead (prefix is then off)
 header = ["uint:1", "bytes32:0x…", "address:0x…", "keccak:my-layout-rule", "uint:3"]   # FIELDS
 # full_statement = "0x…"           # or FULL, for a journal known in full at submit
 [envelope]
@@ -1629,8 +1646,10 @@ would skip the job, and 0 for any envelope the miner decodes.
 **The binding.** `zkminer witness binding compute --word TYPE:VALUE …` derives `journalFields` and
 `expectedJournalHash` from your own parameters, FIELDS over the whole header (`H = 32 × words`,
 pinned at statement offset 0, with the journal-prefix marker unless `--no-prefix`); `--full-statement
-0x… --program-id …` is FULL, `--none --assigned 0x…` is NONE. Never take these from a prover's
-journal. Word types: `uintN`, `bool`, `address`, `bytesN`, `bytes32`, `word` (raw), `keccak:<text>`.
+0x… --program-id …` is FULL, `--none --assigned 0x…` is NONE. For an SP1 job (`--proof-system sp1`)
+`--proof-nonce` uses the proof-nonce marker instead of the prefix: the guest's input is `W` alone,
+the proof carries `getProofNonce(jobId, prover)` in its seal, and FULL and FIELDS apply to the whole
+journal. Never take these from a prover's journal. Word types: `uintN`, `bool`, `address`, `bytesN`, `bytes32`, `word` (raw), `keccak:<text>`.
 `zkminer witness binding check` is the mutation check: give the binding (`--journal-fields` and
 `--expected-journal-hash`, or `--descriptor`) and the statement (`--word …`, `--statement 0x…`, or a
 whole `--journal`), and it changes each byte in turn, recomputes the router's hash, and reports the
@@ -1642,7 +1661,15 @@ whether the expected hash matches. It exits non-zero when:
 - no expected hash is given (the mode is reported `unknown`: FULL and NONE look alike without it);
 - the binding is NONE without `--assigned` (or the descriptor's assigned prover);
 - the router would refuse the binding at submit (`InvalidJournalBinding`), a range ends past the
-  statement, or the hash does not match.
+  statement, or the hash does not match;
+- the proof-nonce marker is on a job that is not `sp1.groth16.v1`;
+- the binding is FULL and the statement is longer than the journal can be (32,768 bytes, or that less
+  the 64-byte prefix under the journal-prefix marker): no prover could fulfil it.
+
+`binding check --witness W` also reports the guest input's sha256 as a bundle records it
+(`sha256(abi.encode(jobId, prover) ‖ W)` under the journal-prefix marker, give `--job-id` or the
+descriptor and `--prover`; `sha256(W)` otherwise), and under the proof-nonce marker `--chain-id N
+--router 0x… --prover 0x…` (and the job) report the nonce word the seal must carry and its limbs.
 
 A descriptor file whose binding the router would refuse at submit (NONE without an assigned prover,
 FIELDS without a hash, a range past the journal) does not load anywhere.
@@ -1658,8 +1685,10 @@ endpoints: `--broker-config` (the broker's TOML; default `[broker] config`), cop
 work directory with a spool of its own, so a simulation never shares a running miner's. The
 configuration's `[witness]` limits apply, the miner's per-job artifact budget (bytes and chunk reads)
 holds `hemi-code` reads, and `[witness] sandbox_mode = "rootless"` on a host without root; the
-sandbox and broker self-tests must pass first. A miner without `[witness] max_guest_cycles` derives
-its cycle maximum from its cards and proving timeout; give `--max-guest-cycles` to judge the job by
+sandbox and broker self-tests must pass first. `[witness] max_guest_cycles` is one setting, read in
+the job's unit: risc0's sized cycles, SP1's proving-cost units for an `sp1.groth16.v1` job (the
+report's `cycles.unit`). A miner without it derives its cycle maximum from its cards and proving
+timeout; give `--max-guest-cycles` to judge the job by
 one (else 2^34 applies, and the check is listed as not done). Without `--po2`, `maxGuestCycles` is
 judged at the sizes this configuration's risc0 cards prove at (its benchmark cache and
 `prover.risc0_job_po2`), else every job size is executed and judged at po2 20, the size every card
@@ -1673,6 +1702,15 @@ systemd-run --user --scope -q -p Delegate=yes -- \
     zkminer -c simulate.toml simulate --descriptor d.json --builder b.wasm --elf guest.elf \
     --prover 0x… --out report.json
 ```
+
+An `sp1.groth16.v1` job runs on the SP1 worker instead of the risc0 CPU worker (`--sp1-worker`,
+else `[witness] sp1_execute_binary`): its sandboxed execute, once (`po2s` is the pseudo-po2 0),
+on `prefix ‖ W` or, under the proof-nonce marker, on `W` with the job's nonce; the ELF (`--elf`'s
+too) is held to `programId` by its vkey hash, derived on an SP1 measure worker of the same binary
+before the builder runs (`--program-id-timeout-secs`, minutes for a large guest); the fulfil is
+estimated with a 356-byte SP1 seal (a Keccak STARK job's with the adapter's 4-byte selector).
+`--po2` and `--adversarial` are refused for SP1 jobs (the adversarial run does not support them
+yet).
 
 The report (one JSON document, `"kind": "witness"`) has the outcome (`simulated`, or `skipped` with
 the verdict, its step — `static_gates`, `artifact`, `builder`, `execute`, `binding`, `publish` or
@@ -1930,6 +1968,11 @@ On a Mac, build the Metal worker (`--features metal --bin zkminer-prove-risc0-me
   with the real broker, builder runner and CPU worker under the rootless sandbox: one simulated,
   claimed, proven and fulfilled with `fulfillJobHashed`; one whose binding the guest does not meet,
   never claimed; one from a caller not allowed, never simulated.
+- **`serves_keccak_stark_witness_jobs`** and **`serves_sp1_witness_jobs`** (Linux, and Windows with
+  `ZKMINER_LOCALNET_WINDOWS_ISOLATED_HOME=1`; a GPU) serve a `risczero.keccak-stark.v1.r2` witness
+  job and its hybrid (the Keccak stage's session to the Facts registry, then the fulfil), and an
+  `sp1.groth16.v1` one under the proof-nonce marker with FULL (`ZKMINER_LOCALNET_SP1_WORKER`, also
+  the sandboxed execute; on Windows a release `+crt-static` build with its servers beside it).
 - **`serves_the_proxy_slots_witness_job`** (Linux, a delegated cgroup, the risc0 toolchain) runs the
   plan's §12 job: an EIP-1967 proxy changed by real transactions on a second anvil (the `evm-rpc`
   chain), the reference builder published with `zkminer artifact publish`, the job made with

@@ -36,6 +36,8 @@ fn witness() -> WitnessProve {
         w_len: 4096,
         expect_journal_sha256: [3; 32],
         segment_dir: "/segments/mock-0".to_string(),
+        proof_nonce: None,
+        max_cycles: None,
     }
 }
 
@@ -109,6 +111,66 @@ fn a_witness_proof_comes_back_as_a_proof() {
     }
 }
 
+/// A Keccak STARK witness proof (`OutputKindScope`, as the witness runtime enters it on the thread
+/// that dispatches) reaches a risc0 worker with its `output`, and comes back with its succinct
+/// receipt for the Keccak stage: no Groth16 seal for the single leg, both for the hybrid. Once the
+/// scope ends, a witness proof ends in Groth16 again, with no succinct receipt.
+#[test]
+fn a_keccak_stark_witness_proof_comes_back_with_its_succinct_receipt() {
+    use zkminer_prover::dispatcher::OutputKindScope;
+    use zkminer_prover_protocol::OutputKind;
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    let env: HashMap<String, String> = [
+        ("MOCK_BACKEND", "risc0"),
+        ("MOCK_SEAL_HEX", "5a5a"),
+        ("MOCK_SUCCINCT_HEX", "0x00c0ffee"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    pool.insert_test_worker("risc0:generic", "risc0", mock_worker_path(), env)
+        .expect("spawn the mock worker");
+    let prove = |pool: &WorkerPool| {
+        let mut used = None;
+        let out = pool.prove_witness_min_vram(
+            "risc0",
+            b"elf",
+            &witness(),
+            Some(19),
+            Some(Duration::from_secs(10)),
+            None,
+            None,
+            &[],
+            &[],
+            &mut used,
+            None,
+            None,
+            Some([4; 32]),
+            zkminer_prover::dispatcher::JobCards::default(),
+            0,
+        );
+        match out.expect("a witness proof") {
+            WitnessProveOutcome::Proved(p) => p,
+            other => panic!("{other:?}"),
+        }
+    };
+    {
+        let _output = OutputKindScope::enter(OutputKind::KeccakStark);
+        let p = prove(&pool);
+        assert_eq!(p.succinct.as_deref(), Some(&[0x00, 0xc0, 0xff, 0xee][..]));
+        assert!(p.seal.is_empty(), "the single leg has no Groth16 seal");
+    }
+    {
+        let _output = OutputKindScope::enter(OutputKind::Hybrid);
+        let p = prove(&pool);
+        assert_eq!(p.succinct.as_deref(), Some(&[0x00, 0xc0, 0xff, 0xee][..]));
+        assert_eq!(p.seal, [0x5a, 0x5a]);
+    }
+    let p = prove(&pool);
+    assert_eq!(p.succinct, None, "out of the scope: Groth16 again");
+    assert_eq!(p.seal, [0x5a, 0x5a]);
+}
+
 /// A witness bundle records the build of every worker that may prove it, read at simulation and at
 /// the lock. It is published when a worker starts, outside the slot's mutex: a slot that is busy
 /// proving still names its build (it once read as "none", and every revalidation flapped).
@@ -136,4 +198,68 @@ fn a_busy_slot_still_names_its_build() {
     assert_eq!(pool.worker_builds("mock"), named, "the build does not");
     busy.join().unwrap().expect("the proof");
     assert!(pool.worker_builds("other").is_empty());
+}
+
+/// An SP1 witness proof (protocol 22) is dispatched to an SP1 slot like an inline SP1 job (no segment
+/// size, its measured execute peak charged): its proof nonce reaches the worker in the frame, and
+/// the seal comes back with the nonce's word where an SP1 seal carries it (the mock writes it there,
+/// as the SP1 worker's `with_proof_nonce` proof does). A job without the nonce marker sends none.
+#[test]
+fn an_sp1_witness_proof_carries_its_nonce_to_the_worker() {
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    let env: HashMap<String, String> = [
+        ("MOCK_BACKEND".to_string(), "sp1".to_string()),
+        ("MOCK_SEAL_HEX".to_string(), "11".repeat(356)),
+        ("MOCK_JOURNAL_HEX".to_string(), "0102".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    pool.insert_test_worker("sp1:generic", "sp1", mock_worker_path(), env)
+        .expect("spawn the mock worker");
+    pool.test_set_expected_host_peak("sp1", 64 << 20);
+    // Handoff §8's vector: these limbs stand for 0x31a212f6a33a73d8f21a9d5966b4653.
+    let limbs = [0x18d1097b, 0x28ce9cf6, 0x1e4353ab, 0x166b4653];
+    let prove = |w: &WitnessProve| {
+        let mut used = None;
+        let out = pool.prove_witness_min_vram(
+            zkminer_prover_protocol::BACKEND_SP1,
+            b"elf",
+            w,
+            None,
+            Some(Duration::from_secs(10)),
+            None,
+            None,
+            &[],
+            &[],
+            &mut used,
+            None,
+            None,
+            Some([4; 32]),
+            zkminer_prover::dispatcher::JobCards::default(),
+            1 << 20,
+        );
+        assert_eq!(used.as_deref(), Some("sp1:generic"));
+        match out.unwrap() {
+            WitnessProveOutcome::Proved(p) => p,
+            other => panic!("{other:?}"),
+        }
+    };
+    let nonce_job = WitnessProve {
+        prefix: Vec::new(),
+        proof_nonce: Some(limbs),
+        ..witness()
+    };
+    let p = prove(&nonce_job);
+    assert_eq!(p.journal, [1, 2]);
+    assert_eq!(p.seal.len(), 356);
+    let mut word = [0u8; 32];
+    word[16..].copy_from_slice(&0x31a212f6a33a73d8f21a9d5966b4653u128.to_be_bytes());
+    assert_eq!(&p.seal[68..100], &word);
+    assert!(p.seal[..68]
+        .iter()
+        .chain(&p.seal[100..])
+        .all(|b| *b == 0x11));
+    // Without the nonce marker: the seal as the worker made it.
+    let p = prove(&witness());
+    assert!(p.seal.iter().all(|b| *b == 0x11));
 }

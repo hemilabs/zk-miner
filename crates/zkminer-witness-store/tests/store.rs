@@ -598,6 +598,49 @@ fn an_interrupted_write_is_never_a_version_and_is_cleaned() {
     assert_accounting(&s);
 }
 
+/// A record written by a build of format 2 (no proof system, no nonce) still reads, as risc0
+/// Groth16; one that says format 2 but names another proof system is corrupt, not read as either.
+#[test]
+fn a_format_2_record_reads_as_risc0_groth16() {
+    use zkminer_witness::bundle::{risc0_groth16_proof_system_id, BundleV1, BUNDLE_FORMAT_V2};
+    let d = tmpdir();
+    let s = open(d.path());
+    let w = witness(3, 4000);
+    let refs: Vec<BundleRef> = (20..22)
+        .map(|j| put_and_publish(&s, &Spec::new(job(j)), &w))
+        .collect();
+    let rewrite = |r: &BundleRef, f: &dyn Fn(&mut serde_json::Value)| {
+        let p = vdir(d.path(), r).join("bundle.json");
+        make_writable(&p);
+        let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        f(&mut v);
+        fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+    };
+    let as_v2 = |v: &mut serde_json::Value| {
+        let o = v.as_object_mut().unwrap();
+        o.insert("format_version".into(), BUNDLE_FORMAT_V2.into());
+        o.remove("proof_system_id");
+        o.remove("proof_nonce");
+    };
+    rewrite(&refs[0], &as_v2);
+    let b: BundleV1 = s.verify(&refs[0], &desc_hash, &image_id).unwrap();
+    assert_eq!(b.format_version, BUNDLE_FORMAT_V2);
+    assert_eq!(b.proof_system_id, risc0_groth16_proof_system_id());
+    assert_eq!(b.proof_nonce, None);
+
+    rewrite(&refs[1], &|v| {
+        as_v2(v);
+        v.as_object_mut().unwrap().insert(
+            "proof_system_id".into(),
+            serde_json::to_value(B256::repeat_byte(0x51)).unwrap(),
+        );
+    });
+    assert_eq!(
+        defect(s.read(&refs[1], &desc_hash).unwrap_err()),
+        Defect::FormatVersion
+    );
+}
+
 #[test]
 fn corruption_is_corrupt_and_absence_is_missing() {
     let d = tmpdir();
@@ -1195,6 +1238,39 @@ fn elf_area_verifies_and_shares() {
         2,
         "refcounts are rebuilt from bundle records"
     );
+}
+
+/// A twin (another copy with the same program id) never replaces a copy a published version
+/// recorded, even when the existing copy's id cannot be derived now (an SP1 vkey derivation that is
+/// unavailable reads as `None`): the version's reads keep their digest. An unreferenced copy that
+/// does not verify is still replaced.
+#[test]
+fn a_twin_never_replaces_a_copy_a_version_recorded() {
+    let d = tmpdir();
+    let s = open(d.path());
+    let id = sha256(&elf(1));
+    let spec = Spec::new(job(50));
+    put_and_publish(&s, &spec, &witness(1, 100));
+    let twin = [elf(1), b"another section".to_vec()].concat();
+    // Only the twin derives (the existing copy's derivation is unavailable).
+    let twin_only = |b: &[u8]| (b == twin.as_slice()).then_some(id);
+    let h = s.put_elf(id, &twin, &twin_only).unwrap();
+    assert_eq!(h.sha256(), sha256(&elf(1)), "the recorded copy is kept");
+    assert_eq!(s.open_elf(id, &image_id).unwrap(), elf(1));
+    let rec = spec.bundle(&witness(1, 100));
+    assert_eq!(
+        s.open_bundle_elf(&rec, &|_: &[u8]| None).unwrap(),
+        elf(1),
+        "read by its digest, no derivation"
+    );
+    drop(h);
+    // No version references a copy: one that does not verify is replaced.
+    let id2 = sha256(&elf(2));
+    drop(s.put_elf(id2, &elf(2), &image_id).unwrap());
+    let twin2 = [elf(2), b"x".to_vec()].concat();
+    let only2 = |b: &[u8]| (b == twin2.as_slice()).then_some(id2);
+    let h = s.put_elf(id2, &twin2, &only2).unwrap();
+    assert_eq!(h.sha256(), sha256(&twin2));
 }
 
 #[test]

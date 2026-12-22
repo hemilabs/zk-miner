@@ -15,7 +15,7 @@ static NVML: OnceLock<Option<nvml_wrapper::Nvml>> = OnceLock::new();
 /// kernel stalls.
 pub fn nvml() -> Option<&'static nvml_wrapper::Nvml> {
     NVML.get_or_init(|| {
-        if std::env::var("ZKMINER_NO_NVML").is_ok() {
+        if zkminer_config::env::flag("ZKMINER_NO_NVML", false) {
             tracing::info!("NVML disabled via ZKMINER_NO_NVML");
             return None;
         }

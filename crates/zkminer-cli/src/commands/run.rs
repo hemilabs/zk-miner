@@ -146,12 +146,115 @@ const HOST_MEMORY_HOPELESS_WAIT: Duration = Duration::from_secs(60);
 /// the OTHER card, which may have been busy with our own work on the previous attempt and free now.
 const GPU_MEMORY_BACKOFF_SECS: u64 = 5;
 
-/// How many free waits one job may take for held VRAM before it starts costing attempts.
+/// How many free waits one job may take for held VRAM before it starts costing attempts, when the
+/// job has no estimate or no deadline to bound them by (see [`gpu_memory_wait`]).
 ///
 /// Bounded for the same reason as `MAX_HOST_MEMORY_WAITS`: a refusal that refunds its attempt means
 /// `MAX_PROVE_ATTEMPTS` no longer bounds the loop on its own, so a permanently occupied card must not
 /// be able to hold a claim until its deadline.
 const MAX_GPU_MEMORY_WAITS: u32 = 24;
+
+/// What a GPU-memory wait leaves free of the attempt budget besides the proof itself: two backoffs
+/// and the slack a pass takes before its next admission (the lock-deadline refresh and job-clock
+/// RPCs, the card reads), so the pass after the last wait never meets the budget's own abandon
+/// (which judges the job) instead of this wait's release (which is the host's).
+const GPU_MEMORY_WAIT_HEADROOM_SECS: u64 = 2 * GPU_MEMORY_BACKOFF_SECS + 20;
+
+/// What a held lock whose proof was refused for GPU memory held elsewhere does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GpuMemoryWait {
+    /// Wait once more, free (no attempt spent).
+    Wait,
+    /// The time left no longer covers the proof: release now, as the host's failure (nothing of
+    /// the job ran), while the release can still land.
+    ReleaseForTime,
+    /// No estimate or no deadline bounds the waits, and the old cap is reached: the refusal costs
+    /// an attempt from now on.
+    CapReached,
+}
+
+/// Whether a held lock whose proof was refused for GPU memory held elsewhere may wait once more.
+/// With an estimate (the fastest usable card's: its benchmarked or observed rate over the job's
+/// measured cycles, with the plan's margin) and `left`, the attempt budget the loop holds the
+/// proof to (the Keccak STARK reserve already off), it waits while `left` still covers that
+/// estimate (at least a minimum attempt) plus [`GPU_MEMORY_WAIT_HEADROOM_SECS`]; past that the lock
+/// is released. Without either, the old cap of [`MAX_GPU_MEMORY_WAITS`].
+///
+/// The estimate carries no admission margin (the inline loop's is the card's own, the witness
+/// plan's is taken off `plan.margin`): the wait gives the lock up only once the proof itself no
+/// longer fits. And never for time when our own memory is in the way (`ours_in_the_way`: a
+/// sibling's memory still draining after a recycle or a teardown, a slot held for a moment), which
+/// clears in seconds: those get the old cap's waits, and the loop's own budget check ends the lock
+/// if the window really closes.
+pub(crate) fn gpu_memory_wait(
+    estimate: Option<Duration>,
+    left: Option<Duration>,
+    waits: u32,
+    ours_in_the_way: bool,
+) -> GpuMemoryWait {
+    match (estimate, left) {
+        (Some(estimate), Some(left)) if !ours_in_the_way => {
+            if left
+                >= estimate.max(Duration::from_secs(MIN_ATTEMPT_BUDGET_SECS))
+                    + Duration::from_secs(GPU_MEMORY_WAIT_HEADROOM_SECS)
+            {
+                GpuMemoryWait::Wait
+            } else {
+                GpuMemoryWait::ReleaseForTime
+            }
+        }
+        _ if waits < MAX_GPU_MEMORY_WAITS => GpuMemoryWait::Wait,
+        _ => GpuMemoryWait::CapReached,
+    }
+}
+
+/// Whether [`gpu_memory_wait`] judges by the old cap for these arguments (no estimate or no
+/// deadline bounds the wait, or our own memory is in the way): only such waits are counted toward
+/// [`MAX_GPU_MEMORY_WAITS`], so a long wait bounded by the deadline, or one while the job clock is
+/// held, leaves the cap's waits whole for a refusal of our own memory after it.
+pub(crate) fn gpu_memory_wait_is_capped(
+    estimate: Option<Duration>,
+    left: Option<Duration>,
+    ours_in_the_way: bool,
+) -> bool {
+    estimate.is_none() || left.is_none() || ours_in_the_way
+}
+
+/// The attempt budget of an inline lock now: [`deadline_proof_budget`] less, for a Keccak STARK
+/// job (`pq_reserve_bound`), the reserve its stage and upload need after the proof. What the loop
+/// abandons on and the GPU-memory wait is bounded by: one figure, so the two cannot disagree.
+fn inline_attempt_budget(lock_deadline: u64, pq_reserve_bound: Option<bool>) -> Option<Duration> {
+    deadline_proof_budget(lock_deadline).map(|budget| match pq_reserve_bound {
+        Some(bound) => budget.saturating_sub(Duration::from_secs(pq_gate::prove_reserve_secs(
+            bound,
+            pq_share::running(),
+            pq_gate::cores(),
+        ))),
+        None => budget,
+    })
+}
+
+/// The fastest of `estimates` (slot -> estimated proof) among the slots this attempt's dispatch
+/// may use: not switched off, on a card the job was admitted on (`eligible`, benchmark device ids;
+/// empty: any), and for risc0 one with a size for the job (`sizes`). `None` when none is.
+fn shortest_usable_estimate(
+    estimates: &HashMap<String, Duration>,
+    disabled: &[String],
+    eligible: &[String],
+    sizes: Option<&HashMap<String, Vec<u8>>>,
+) -> Option<Duration> {
+    estimates
+        .iter()
+        .filter(|(slot, _)| !disabled.contains(slot))
+        .filter(|(slot, _)| {
+            eligible.is_empty()
+                || eligible
+                    .contains(&zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(slot))
+        })
+        .filter(|(slot, _)| sizes.is_none_or(|m| m.get(*slot).is_some_and(|l| !l.is_empty())))
+        .map(|(_, d)| *d)
+        .min()
+}
 
 /// How many times one job's proof may be retried free after the outage recycle stopped its worker
 /// (`WorkerRecycled`). A recycle is not the job's failure, but a guest that holds the network on
@@ -381,6 +484,26 @@ const RELEASE_JOIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(
 const INTERACTIVE_RELEASE_JOIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(800);
 
 const SUBMITTING_FULFIL_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// How far into a supervised stop the waits for a stake being sent (and for its request's
+/// answer) may run. systemd's default kill comes at 90 s; the bounded worker reap (10 s) and the
+/// exit-75 verdict must still fit after them, so a stake still in its receipt waits then is
+/// reported as outstanding rather than waited for until the SIGKILL lands mid-stake anyway.
+const SUPERVISED_STAKE_WAIT_END: std::time::Duration = std::time::Duration::from_secs(70);
+
+/// The longest a stop may still wait on a stake (`max` at most): all of `max` on an interactive
+/// stop, what is left of `SUPERVISED_STAKE_WAIT_END` since the stop began on a supervised one.
+fn stake_wait_bound(
+    supervised: bool,
+    since_stop: std::time::Duration,
+    max: std::time::Duration,
+) -> std::time::Duration {
+    if supervised {
+        max.min(SUPERVISED_STAKE_WAIT_END.saturating_sub(since_stop))
+    } else {
+        max
+    }
+}
 
 /// Longest a claim-intent breadcrumb (`lock_deadline` still 0) can plausibly belong to a LIVE
 /// claim: `claim_job` is 5 attempts x `TX_RECEIPT_TIMEOUT` (120s) plus the post-claim
@@ -1380,11 +1503,21 @@ static PQ_ROUTES: std::sync::Mutex<
 /// Whether the Keccak STARK stage's CPU unit last answered its parameters as this build's.
 static PQ_UNIT_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Opt-out: `ZKMINER_DISABLE_KECCAK_STARK=1` claims no Keccak STARK job.
+/// Opt-out: `ZKMINER_DISABLE_KECCAK_STARK=1` (or any yes value `zkminer_config::env::flag`
+/// reads) claims no Keccak STARK job.
 const DISABLE_KECCAK_STARK_ENV: &str = "ZKMINER_DISABLE_KECCAK_STARK";
 
 fn keccak_stark_disabled() -> bool {
-    std::env::var(DISABLE_KECCAK_STARK_ENV).ok().as_deref() == Some("1")
+    // Read once: an unreadable value is warned about once, not on every claim check.
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        keccak_stark_disabled_from(std::env::var(DISABLE_KECCAK_STARK_ENV).ok().as_deref())
+    })
+}
+
+/// [`keccak_stark_disabled`] for a value already read (`None`: unset).
+fn keccak_stark_disabled_from(value: Option<&str>) -> bool {
+    zkminer_config::env::flag_from(DISABLE_KECCAK_STARK_ENV, value, false)
 }
 
 /// The verified route of a Keccak STARK id, if it passed its last check.
@@ -1424,7 +1557,7 @@ async fn reverify_keccak_stark(
             if keccak_stark_disabled() {
                 return Err(anyhow::Error::new(
                     zkminer_chain::deployment::ProofSystemRefused(format!(
-                        "{DISABLE_KECCAK_STARK_ENV}=1"
+                        "{DISABLE_KECCAK_STARK_ENV} is set"
                     )),
                 ));
             }
@@ -3554,8 +3687,8 @@ fn witness_route_skips(job_id: B256, route: witness::Route) -> bool {
     match route {
         witness::Route::Inline => false,
         witness::Route::Witness => true,
-        witness::Route::WitnessUnserved { wait } => {
-            set_job_aside(job_id, wait, "a witness job this host does not serve");
+        witness::Route::WitnessUnserved { wait, why } => {
+            set_job_aside(job_id, wait, why);
             true
         }
     }
@@ -4686,11 +4819,15 @@ pub async fn run(
             &served_backends(),
             &sizes,
             suite.as_ref(),
+            &zkminer_prover::discovery::DeviceSelection::from_config(&config.prover),
         );
         tracing::info!("What this host can prove (`zkminer doctor` checks it again):");
         let mut attention = Vec::new();
         for (row, line) in rows.iter().zip(super::capability::lines(&rows)) {
-            if row.verdict.is_ready() {
+            // A card the config leaves out is the operator's choice: logged, not raised.
+            if row.verdict.is_ready()
+                || matches!(row.verdict, super::capability::Verdict::Excluded(_))
+            {
                 tracing::info!("  {line}");
             } else {
                 tracing::warn!("  {line}");
@@ -5776,6 +5913,9 @@ pub async fn run(
     //    work and the claim gas, even at 99% complete, and the job then had to be
     //    re-proved from scratch by the recovery path on the next start.
     let mut exit_code = 0i32;
+    // When the stop began: the supervised budget below counts from here (from before the
+    // SIGTERM, if a supervisor's signal follows an operator's stop, which only shortens it).
+    let stop_started = std::time::Instant::now();
     let supervised = SUPERVISED_STOP.load(std::sync::atomic::Ordering::SeqCst);
     let drain_budget = if supervised {
         SUPERVISED_DRAIN_TIMEOUT
@@ -6823,9 +6963,16 @@ pub async fn run(
         )
         .await;
     }
+    // Bounded by a supervised stop's budget: a supervisor's kill must not land before the
+    // worker reap below.
+    let supervised_now = supervised || SUPERVISED_STOP.load(std::sync::atomic::Ordering::SeqCst);
     if let Some(left) = zkminer_tui::stake::wait_for_stake_send(
         &state,
-        zkminer_tui::stake::STOP_WAIT,
+        stake_wait_bound(
+            supervised_now,
+            stop_started.elapsed(),
+            zkminer_tui::stake::STOP_WAIT,
+        ),
         std::time::Duration::from_millis(500),
     )
     .await
@@ -6837,6 +6984,17 @@ pub async fn run(
             }
         }
         super::stake_request::answer_unfinished(&left);
+    }
+    // A request whose stake ended during the stop is answered after its read-backs: give that a
+    // little time, or `zkminer stake` hears nothing and says the stake may yet happen.
+    let answer_by = std::time::Instant::now()
+        + stake_wait_bound(
+            supervised || SUPERVISED_STOP.load(std::sync::atomic::Ordering::SeqCst),
+            stop_started.elapsed(),
+            std::time::Duration::from_secs(30),
+        );
+    while super::stake_request::answer_pending() && std::time::Instant::now() < answer_by {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
 
     // An exit on purpose: the proofs still running did not end in a crash.
@@ -7362,7 +7520,7 @@ fn with_observed(
 /// How many SP1 jobs may be claimed and not proved yet, on a host where `room` SP1 proofs fit at
 /// once: that many, plus one queued behind them while an SP1 proof is running (it starts as that one
 /// ends); with none running, no more than can run at once (each would wait for the same memory).
-fn sp1_waiting_limit(room: usize, sp1_proving: bool) -> usize {
+pub(crate) fn sp1_waiting_limit(room: usize, sp1_proving: bool) -> usize {
     if sp1_proving {
         room.max(1)
     } else {
@@ -8140,13 +8298,25 @@ fn benchmark_unix_secs(timestamp: &str) -> Option<u64> {
 /// priced down above the largest size its VRAM holds (`risc0_vram`, by slot); an SP1 row is scaled
 /// by `sp1_factor(bus id, benchmarked)` (`WorkerPool::sp1_rate_factor`): a card whose shard size was
 /// capped after its benchmark proves slower than the benchmark did.
+///
+/// A row of another backend counts only on a card that has a live slot of that backend
+/// (`live_slots`, from `live_backend_devices`; `None` when there is no pool to ask): the cached
+/// suite is keyed on the hardware, not on the device selection, so a card later left out
+/// (`[prover] devices` / `exclude_devices`, devices.toml, a Settings toggle) keeps its rows, and a
+/// job admitted on such a row has no card to prove on once its collateral is bonded.
 fn planned_throughput(
     d: &zkminer_prover::benchmark::DeviceBenchmark,
     risc0_cards: &[Risc0Card],
     risc0_vram: &HashMap<String, Option<u64>>,
+    live_slots: Option<&std::collections::HashSet<(String, String)>>,
     benchmarked: Option<u64>,
     sp1_factor: impl Fn(&str, Option<u64>) -> f64,
 ) -> Option<f64> {
+    if d.prover_backend != zkminer_prover_protocol::BACKEND_RISC0
+        && live_slots.is_some_and(|l| !l.contains(&(d.device_id.clone(), d.prover_backend.clone())))
+    {
+        return None;
+    }
     if d.prover_backend == zkminer_prover_protocol::BACKEND_RISC0 {
         let card = risc0_cards.iter().find(|c| c.device == d.device_id)?;
         let fit = zkminer_prover::benchmark::risc0_largest_fitting_po2(
@@ -8161,6 +8331,25 @@ fn planned_throughput(
     } else {
         Some(d.throughput)
     }
+}
+
+/// The (benchmark device, backend) pairs that have a slot not switched off (`disabled_slots`), for
+/// `planned_throughput`. A slot with no card (`sp1:generic`) maps to `cpu`, which no GPU row names.
+fn live_backend_devices(
+    slot_keys: impl IntoIterator<Item = String>,
+    disabled_slots: &[String],
+) -> std::collections::HashSet<(String, String)> {
+    slot_keys
+        .into_iter()
+        .filter(|k| !disabled_slots.contains(k))
+        .filter_map(|k| {
+            let backend = k.split(':').next()?.to_string();
+            Some((
+                zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(&k),
+                backend,
+            ))
+        })
+        .collect()
 }
 
 /// Whether a prove error is a refusal before the proof started on its card that a retry pin should
@@ -8407,6 +8596,19 @@ fn risc0_job_cards(
 /// device memory, and a card may only prove a job at a size the job measured at. Without it, the only
 /// answer to an outside program's memory was another card, which a single-card rig does not have.
 /// Apple GPUs keep their own sizing (the owner-active tier) and measure as before.
+/// The smallest size a risc0 job runs at on `card`, of `sizes` (the sizes every job is measured at
+/// before its claim, [`risc0_job_sizes`] over every card): the smallest at or below the card's own
+/// size, which on a rig of several sizes can be another card's. The floor its admission checks free
+/// VRAM against, and so the one a check before a claim must ask about.
+fn risc0_card_floor_po2(card: &Risc0Card, sizes: &[u8]) -> u8 {
+    sizes
+        .iter()
+        .copied()
+        .filter(|&p| p <= card.po2)
+        .min()
+        .unwrap_or(card.po2)
+}
+
 fn risc0_job_sizes(cards: &[Risc0Card]) -> Vec<u8> {
     let floor = zkminer_prover_protocol::RISC0_JOB_PO2_MIN;
     let mut sizes: Vec<u8> = cards
@@ -8449,6 +8651,65 @@ async fn current_risc0_cards(
         .disabled_backends
         .contains(zkminer_prover_protocol::BACKEND_RISC0);
     risc0_job_cards(&sizes, &disabled, off)
+}
+
+/// Whether every card enabled for `backend`'s claims that the job was admitted on (`eligible`,
+/// benchmark device ids; empty: any) is short of the VRAM its proof needs because another program
+/// holds it, on a reading now (`WorkerPool::card_short_now`, shared for a few seconds; a risc0 card
+/// at the job's smallest size there). Read fresh rather than from a mark, which outlives the other
+/// program by minutes. `false` with no such card (the other gates speak for that) or no pool.
+/// The rate-limit key of the pre-claim VRAM hold-back's INFO line: one per backend and set of
+/// cards the job may prove on (empty: every card).
+fn vram_hold_back_log_key(backend: &str, eligible: &[String]) -> String {
+    let mut cards = eligible.to_vec();
+    cards.sort();
+    cards.dedup();
+    format!("claim-vram:{backend}:{}", cards.join(","))
+}
+
+async fn vram_held_elsewhere_on_every_card(
+    state: &zkminer_tui::state::SharedState,
+    backend: &str,
+    eligible: &[String],
+) -> bool {
+    let Some(pool) = zkminer_prover::engine::worker_pool() else {
+        return false;
+    };
+    let admitted = |device: &str| eligible.is_empty() || eligible.iter().any(|d| d == device);
+    // Each slot with, for risc0, the job's smallest size there (what admission checks).
+    let slots: Vec<(String, Option<u8>)> = if backend == zkminer_prover_protocol::BACKEND_RISC0 {
+        let cards = current_risc0_cards(state, true).await;
+        let sizes = risc0_job_sizes(&cards);
+        cards
+            .iter()
+            .filter(|c| admitted(&c.device))
+            .map(|c| (c.slot.clone(), Some(risc0_card_floor_po2(c, &sizes))))
+            .collect()
+    } else if backend == zkminer_prover_protocol::BACKEND_SP1 {
+        let disabled = {
+            let st = state.read().await;
+            let rs = &st.runtime_settings;
+            pool.slots_disabled_by(&rs.disabled_devices, &rs.disabled_device_backends)
+        };
+        pool.slot_keys_for(backend)
+            .into_iter()
+            .filter(|s| !disabled.contains(s))
+            .filter(|s| admitted(&zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(s)))
+            .map(|s| (s, None))
+            .collect()
+    } else {
+        return false;
+    };
+    if slots.is_empty() {
+        return false;
+    }
+    tokio::task::spawn_blocking(move || {
+        slots
+            .iter()
+            .all(|(slot, floor)| pool.card_short_now(slot, *floor))
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// The slots a claimed risc0 job measured at `measured` (sizes) may be proven on, each with the sizes to
@@ -8801,7 +9062,8 @@ async fn miner_brain(
     refresh_kept_locks(&state, &journal, &in_flight, &mut kept_rows).await;
     // Witness locks join `in_flight` when they are locked (or recovered), with their collateral and
     // sized cycles, and leave it through `done_tx` like every other lock.
-    let (witness_held_tx, mut witness_held_rx) = mpsc::unbounded_channel::<(B256, u128, u64)>();
+    let (witness_held_tx, mut witness_held_rx) =
+        mpsc::unbounded_channel::<(B256, u128, u64, &'static str)>();
     // The witness locks among `in_flight` (their tasks take a card of their own): the witness runtime
     // is told each tick how many inline jobs still need a card besides them.
     let mut witness_held: std::collections::HashSet<B256> = std::collections::HashSet::new();
@@ -9189,10 +9451,15 @@ async fn miner_brain(
         }
 
         // Witness locks taken (or recovered) since the last tick hold a slot like any lock. Before the
-        // reap below, so a lock that already ended is counted and then reaped in the same pass.
-        while let Ok((jid, collateral, cycles)) = witness_held_rx.try_recv() {
+        // reap below, so a lock that already ended is counted and then reaped in the same pass. Each
+        // is counted as work of its own backend: an SP1 lock also with the SP1 jobs waiting for a
+        // card and the memory their proofs need (`sp1_in_flight`), never as risc0 work.
+        while let Ok((jid, collateral, cycles, backend)) = witness_held_rx.try_recv() {
             in_flight.insert(jid, collateral);
-            inflight_work.insert(jid, (cycles, zkminer_prover_protocol::BACKEND_RISC0));
+            inflight_work.insert(jid, (cycles, backend));
+            if backend == zkminer_prover_protocol::BACKEND_SP1 {
+                sp1_in_flight.insert(jid);
+            }
             witness_held.insert(jid);
         }
         witness_held.retain(|j| in_flight.contains_key(j));
@@ -9652,7 +9919,8 @@ async fn miner_brain(
         };
 
         // The cards as a witness lock sees them: inline jobs still needing one, the cap, and the
-        // cards inline jobs are proving on.
+        // cards inline jobs are proving on (risc0 placements; an SP1 proof's slot, which its
+        // progress names on its row).
         if let Some(w) = &witness_rt {
             let inline = || {
                 in_flight
@@ -9668,7 +9936,29 @@ async fn miner_brain(
                     })
                     .collect()
             };
-            w.note_cards(inline().count(), max_concurrent, busy);
+            let busy_sp1: Vec<String> = {
+                let inline: std::collections::HashSet<B256> = inline().copied().collect();
+                state
+                    .read()
+                    .await
+                    .active_jobs
+                    .iter()
+                    .filter(|j| inline.contains(&j.info.job_id))
+                    .filter(|j| {
+                        j.prover_backend
+                            .starts_with(&format!("{}:", zkminer_prover_protocol::BACKEND_SP1))
+                    })
+                    .map(|j| {
+                        zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(
+                            &j.prover_backend,
+                        )
+                    })
+                    .collect()
+            };
+            w.note_cards(inline().count(), max_concurrent, busy, busy_sp1);
+            // The inline SP1 jobs claimed and not proved yet: a witness SP1 claim is held to the
+            // same room as an inline one (`sp1_waiting_limit`), counting them with its own.
+            w.note_inline_sp1_waiting(inline().filter(|j| sp1_in_flight.contains(*j)).count());
         }
         // Room reserved for a waiting job stays reserved for as long as the job is open, every
         // tick, before anything below can hold claims and skip the candidates (the ceiling, a
@@ -10501,18 +10791,38 @@ async fn miner_brain(
                         .collect()
                 })
                 .unwrap_or_default();
+            // The cards each other backend has a live slot on: a row of a card left out has none.
+            let live_slots = zkminer_prover::engine::worker_pool().map(|p| {
+                let mut backends: Vec<&str> = benchmarks
+                    .device_benchmarks
+                    .iter()
+                    .map(|d| d.prover_backend.as_str())
+                    .filter(|b| *b != zkminer_prover_protocol::BACKEND_RISC0)
+                    .collect();
+                backends.sort_unstable();
+                backends.dedup();
+                live_backend_devices(
+                    backends.into_iter().flat_map(|b| p.slot_keys_for(b)),
+                    &disabled_slots_by_backend,
+                )
+            });
             let mut v: Vec<(String, String, f64)> = Vec::new();
             let benchmarked = benchmark_unix_secs(&benchmarks.timestamp);
             for d in &benchmarks.device_benchmarks {
                 if !d.device_id.starts_with("gpu") {
                     continue; // CPU rows are not proving slots here
                 }
-                let Some(throughput) =
-                    planned_throughput(d, &risc0_cards, &risc0_vram, benchmarked, |bus, at| {
+                let Some(throughput) = planned_throughput(
+                    d,
+                    &risc0_cards,
+                    &risc0_vram,
+                    live_slots.as_ref(),
+                    benchmarked,
+                    |bus, at| {
                         zkminer_prover::engine::worker_pool()
                             .map_or(1.0, |p| p.sp1_rate_factor(bus, at))
-                    })
-                else {
+                    },
+                ) else {
                     continue;
                 };
                 v.push((d.device_id.clone(), d.prover_backend.clone(), throughput));
@@ -10638,7 +10948,11 @@ async fn miner_brain(
         }
         other_backend_in_flight.retain(|j| in_flight.contains_key(j));
         sp1_in_flight.retain(|j| in_flight.contains_key(j));
-        pq_gate::retain_locks(|j| in_flight.contains_key(j));
+        // A witness lock of a Keccak STARK id is the witness runtime's, never in `in_flight`: it
+        // stays counted while that runtime drives it.
+        pq_gate::retain_locks(|j| {
+            in_flight.contains_key(j) || witness_rt.as_ref().is_some_and(|w| w.drives_lock(*j))
+        });
         // Why each job looked at this pass was not claimed (see `DeclineTally`), starting with the
         // ones this filter sets aside before the loop.
         let mut declines = DeclineTally::default();
@@ -11539,6 +11853,9 @@ async fn miner_brain(
                 .filter(|p| p.needs_keccak_stark());
             let mut pq_claim_key: Option<(alloy::primitives::Address, B256)> = None;
             let mut pq_terms: Option<pq_gate::ClaimTerms> = None;
+            // What the terms were priced on (the sessions ahead, whether its claim rides a staged
+            // one), re-checked as its lock is noted.
+            let mut pq_priced_on: Option<(usize, bool)> = None;
             if let Some(ps) = keccak_job {
                 let readings = pq_gate::readings(&client).await;
                 let route = keccak_stark_route(ps);
@@ -11555,7 +11872,10 @@ async fn miner_brain(
                     fact_exists,
                     ahead: pq_gate::unverified_claims_besides(pq_claim_key),
                     own_claim_in_flight: pq_claim_key.is_some_and(pq_gate::claim_in_flight),
+                    // The job's callbackGasLimit is not read here: priced at the most it can be.
+                    callback_gas: pq_gate::CALLBACK_GAS_CEILING,
                 };
+                pq_priced_on = Some((hash_job.ahead, hash_job.own_claim_in_flight));
                 let now = chrono::Utc::now().timestamp();
                 pq_gate::warn_rate_expiring(now);
                 let terms = pq_gate::config().map_or_else(
@@ -12757,6 +13077,25 @@ async fn miner_brain(
                 continue;
             }
             if would_commit && matches!(eval.recommendation, Recommendation::Claim) {
+                // A Keccak STARK lock is noted only while the sessions ahead are still those its
+                // terms were priced on: witness claim gates note theirs concurrently on the same
+                // table (with the same check), and one noted since this job was priced would leave
+                // it a session and its stage short. Priced again next tick.
+                if keccak_job.is_some() {
+                    let (ahead, own) = pq_priced_on.unwrap_or((0, false));
+                    if !pq_gate::note_lock_if_terms_hold(jid, pq_claim_key, ahead, own) {
+                        tracing::debug!(
+                            "Skipping {} this tick: other Keccak STARK locks were noted while its \
+                             terms were priced",
+                            short_id(jid)
+                        );
+                        // Its segment reservation and collateral admission were taken above; a job
+                        // that never reaches in_flight has nothing else that gives them back.
+                        undo_commit_admission(jid);
+                        declines.note(jid, "Keccak STARK terms changed");
+                        continue;
+                    }
+                }
                 claimed_this_tick = true;
                 // Reserve the slot + collateral NOW (like the single-claim path always
                 // did): inserting into in_flight immediately makes the loop-top
@@ -12766,9 +13105,6 @@ async fn miner_brain(
                 // dispatched after the loop; a job that doesn't actually lock has its
                 // slot freed (done_tx) by the dispatch.
                 in_flight.insert(jid, required_collateral);
-                if keccak_job.is_some() {
-                    pq_gate::note_lock(jid, pq_claim_key);
-                }
                 if !risc0_job {
                     other_backend_in_flight.insert(jid);
                 }
@@ -14412,6 +14748,43 @@ async fn process_job_lifecycle(
         }
     }
 
+    // Not while another program holds the VRAM its proof needs on every card it was admitted on:
+    // the lock would wait for that memory and, on a single card, be released. Read now (one reading
+    // per card shared for a few seconds). Before the last shutdown and gate re-checks below, so no
+    // await comes between them and the claim.
+    if !is_recovery {
+        if let Some(backend) = resolve_backend(snapshot.proof_system_id) {
+            if vram_held_elsewhere_on_every_card(state, backend, &snapshot.eligible_devices).await {
+                // A host condition that can last for hours, met by every open job each minute:
+                // said once a minute per backend and card set, at DEBUG in between.
+                if zkminer_prover::dispatcher::refusal_warn_due(&vram_hold_back_log_key(
+                    backend,
+                    &snapshot.eligible_devices,
+                )) {
+                    tracing::info!(
+                        "Not claiming {} now: another program holds the VRAM its {backend} proof \
+                         needs on every card that proves it — nothing locked (said once a \
+                         minute while it lasts)",
+                        short_id(job_id)
+                    );
+                } else {
+                    tracing::debug!(
+                        "Not claiming {} now: another program holds the VRAM its {backend} proof \
+                         needs on every card that proves it — nothing locked",
+                        short_id(job_id)
+                    );
+                }
+                note_job_retry_after(
+                    job_id,
+                    Duration::from_secs(60),
+                    "held: another program holds the VRAM its proof needs",
+                );
+                requeue_open_job(state, requeue_job.clone()).await;
+                return Ok(());
+            }
+        }
+    }
+
     // Re-check shutdown AFTER the ELF-obtainability fetch above. That fetch is an await of up to
     // MEASURE_FETCH_BUDGET (a submitter can stall the ELF host), and the earlier
     // `!is_recovery && SHUTTING_DOWN` gate ran BEFORE it — so without this a signal landing during the
@@ -15124,6 +15497,8 @@ async fn process_job_lifecycle(
         // remedies and different timescales, and sharing one budget would let a card occupied by a
         // desktop consume the waits a genuine host-RAM dip needs.
         let mut gpu_memory_waits = 0u32;
+        // The waits the old cap counts (`gpu_memory_wait_is_capped`).
+        let mut capped_gpu_memory_waits = 0u32;
         // Free retries after the outage recycle stopped the worker (`free_retry_after_recycle`).
         let mut recycled_retries = 0u32;
         // Set once a proof of this job has started on a worker (its `Started` event), by any
@@ -15155,6 +15530,13 @@ async fn process_job_lifecycle(
         let mut warned_no_card = false;
         // Whether the last look found no card to take it (see the wait below).
         let mut waiting_for_card = false;
+        // Whether a proof of it was refused for GPU memory another program held (see the wait
+        // below): with no proof started, a budget that ran out is the host's.
+        let mut waited_for_gpu_memory = false;
+        // The job clock as this pass read it: held, and the credit still coming (a hold's grace,
+        // a running grace's tail), for the GPU-memory wait's bound as for the loop's own.
+        let mut clock_held = false;
+        let mut clock_coming = Duration::ZERO;
         // Whether an attempt (or a wait for a card or memory) came before this pass.
         let mut retrying = false;
         // Whether the pass before this one was a failed attempt (not a wait or a refund).
@@ -15204,19 +15586,9 @@ async fn process_job_lifecycle(
             // watchdog. Recomputed each attempt because retries consume wall-clock;
             // once the budget runs dry, the next iteration bails here (so a
             // deadline-driven kill never fans out into pointless cross-GPU retries).
-            let abort_at = match deadline_proof_budget(lock_deadline) {
+            let abort_at = match inline_attempt_budget(lock_deadline, pq_reserve_bound) {
                 None => None,
                 Some(budget) => {
-                    let budget = match pq_reserve_bound {
-                        Some(bound) => {
-                            budget.saturating_sub(Duration::from_secs(pq_gate::prove_reserve_secs(
-                                bound,
-                                pq_share::running(),
-                                pq_gate::cores(),
-                            )))
-                        }
-                        None => budget,
-                    };
                     // While the job's clock is stopped (a hold, the resume grace after a lift) its
                     // window is not being consumed, so this budget is not shrinking: never abandon on
                     // it, and do not kill a proof at it. After a lift RESUME_GRACE (15 min) more is
@@ -15230,6 +15602,8 @@ async fn process_job_lifecycle(
                         None => Duration::ZERO,
                     };
                     let held = clock.is_some_and(|c| c.hold.is_some());
+                    clock_held = held;
+                    clock_coming = coming;
                     if budget < Duration::from_secs(MIN_ATTEMPT_BUDGET_SECS)
                         && (held || budget + coming < Duration::from_secs(MIN_ATTEMPT_BUDGET_SECS))
                     {
@@ -15240,9 +15614,11 @@ async fn process_job_lifecycle(
                             attempt = attempt.saturating_sub(1);
                             continue;
                         }
-                        // Not when it never ran because no card could take it: that says nothing about
-                        // the guest.
-                        if rode_measurement && !waiting_for_card {
+                        // Not when it never ran because no card could take it, or because another
+                        // program held the card's memory: that says nothing about the guest.
+                        // Nor when it waited for GPU memory: its proof (if any) started late on the
+                        // host's account.
+                        if rode_measurement && !waiting_for_card && !waited_for_gpu_memory {
                             note_post_claim_divergence(
                                 program_id,
                                 backend,
@@ -15463,6 +15839,17 @@ async fn process_job_lifecycle(
                 !retried_on_benchmark,
             )
             .await;
+            // The fastest usable card's estimate, for the GPU-memory waits below (the estimates are
+            // moved into the proof). Without the claim gate's margin: the wait releases only once
+            // the time left no longer covers the proof itself, as the dispatcher's own start gate
+            // judges it. A proof started late in that slack and then overrunning is the host's
+            // (`waited_for_gpu_memory` keeps the overrun from marking the program).
+            let shortest_estimate = shortest_usable_estimate(
+                &estimates_for_prove,
+                &disabled_slots,
+                &eligible_for_prove,
+                job_sizes.as_ref(),
+            );
             let started_flag = proof_started.clone();
             let counted_start = prove_start.clone();
             // For the out-of-memory arm, which steps a slot down a size (see `po2_caps`).
@@ -15678,6 +16065,9 @@ async fn process_job_lifecycle(
                                 continue;
                             }
                             DeadlineRefusalAction::ReleaseNoMark => {}
+                            // A lock that waited for GPU memory started its proof late, in the
+                            // slack the wait spent: an overrun then is the host's, not the guest's.
+                            DeadlineRefusalAction::ReleaseAndMark if waited_for_gpu_memory => {}
                             DeadlineRefusalAction::ReleaseAndMark => {
                                 note_post_claim_divergence(
                                     program_id,
@@ -15731,22 +16121,70 @@ async fn process_job_lifecycle(
                                 excluded.push(k);
                             }
                         }
-                        if gpu_memory_waits < MAX_GPU_MEMORY_WAITS {
+                        waited_for_gpu_memory = true;
+                        // Not through a stop: the lock is kept for the next start (or released by
+                        // an abandon), as a lock waiting for a card is.
+                        if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Err(HandBack(format!(
+                                "waiting for GPU memory another program holds ({shortage})"
+                            ))
+                            .into());
+                        }
+                        // A proof stopped part-way (Windows' eviction) ran the guest: its waits
+                        // stay the old cap's, then cost attempts.
+                        let estimate = shortest_estimate.filter(|_| shortage.evicted_bytes == 0);
+                        // While the job clock is held, its window is not running out: wait. Else the
+                        // credit still coming counts, as it does for the loop's own bound.
+                        let left = inline_attempt_budget(lock_deadline, pq_reserve_bound)
+                            .map(|b| b + clock_coming);
+                        let held_wait = clock_held && estimate.is_some();
+                        let next = if held_wait {
+                            GpuMemoryWait::Wait
+                        } else {
+                            gpu_memory_wait(
+                                estimate,
+                                left,
+                                capped_gpu_memory_waits,
+                                shortage.ours_in_the_way,
+                            )
+                        };
+                        if next == GpuMemoryWait::ReleaseForTime {
+                            // The window no longer covers its proof: released now, as the host's (no
+                            // attempt, no mark: the lock waited for GPU memory).
+                            return Err(anyhow::anyhow!(
+                                "releasing {}: another program held the GPU memory its proof needs \
+                                 for as long as its window allowed ({shortage})",
+                                short_id(job_id)
+                            ));
+                        }
+                        if next == GpuMemoryWait::Wait {
                             gpu_memory_waits += 1;
+                            if !held_wait
+                                && gpu_memory_wait_is_capped(
+                                    estimate,
+                                    left,
+                                    shortage.ours_in_the_way,
+                                )
+                            {
+                                capped_gpu_memory_waits += 1;
+                            }
                             attempt = attempt.saturating_sub(1);
-                            tracing::warn!(
-                                "{} is waiting for GPU memory, not failing: {shortage} Retrying in \
-                                 {}s (wait {}/{}), {}; the deadline budget decides when to give up.",
-                                short_id(job_id),
-                                GPU_MEMORY_BACKOFF_SECS,
-                                gpu_memory_waits,
-                                MAX_GPU_MEMORY_WAITS,
-                                if shortage.ours_in_the_way {
-                                    "this card included"
-                                } else {
-                                    "preferring another card"
-                                },
-                            );
+                            // Once, then about once a minute: the wait can last most of the window.
+                            if gpu_memory_waits % 12 == 1 {
+                                tracing::warn!(
+                                    "{} is waiting for GPU memory, not failing: {shortage} Retrying \
+                                     every {}s (wait {}), {}, while the time left covers its \
+                                     estimated proof.",
+                                    short_id(job_id),
+                                    GPU_MEMORY_BACKOFF_SECS,
+                                    gpu_memory_waits,
+                                    if shortage.ours_in_the_way {
+                                        "this card included"
+                                    } else {
+                                        "preferring another card"
+                                    },
+                                );
+                            }
                             state.write().await.set_job_note(
                                 job_id,
                                 zkminer_tui::state::JobNoteKind::Wait,
@@ -15765,6 +16203,9 @@ async fn process_job_lifecycle(
                             short_id(job_id),
                         );
                         if attempt < MAX_PROVE_ATTEMPTS {
+                            // Backed off still: a refusal that clears in seconds must not take
+                            // the attempts left back to back.
+                            tokio::time::sleep(Duration::from_secs(GPU_MEMORY_BACKOFF_SECS)).await;
                             continue;
                         }
                         return Err(anyhow::anyhow!(
@@ -16450,44 +16891,14 @@ async fn process_job_lifecycle(
         )
         .await
         .with_context(|| format!("the Keccak STARK stage of {}", short_id(job_id)))?;
-        pq_gate::note_stage(&report);
-        pq_gate::note_verified(job_id);
-        let gas: u64 = report.txs.iter().map(|t| t.gas_used).sum();
-        tracing::info!(
-            "PQ-TIMING {} {}: stage={} gpu_proof={:.1}s rewrap_wall={:.1}s unit_stage={:.1}s \
-             grind={:.1}s grind_on={} host_check={:.2}s upload={:.1}s session_txs={} session_gas={} \
-             fact_block={} total={:.1}s",
-            short_id(job_id),
-            ps.label(),
-            served.label(),
-            proof.duration.as_secs_f64(),
-            report.rewrap_wall_secs,
-            report.unit_stage_secs,
-            report.unit_grind_secs,
-            report.grind_card.as_deref().unwrap_or("cpu"),
-            report.check_secs,
-            report.upload_secs,
-            report.txs.len(),
-            gas,
-            report.fact_block,
-            stage_started.elapsed().as_secs_f64()
+        pq_share::note_stage_done(
+            job_id,
+            ps,
+            served,
+            &report,
+            proof.duration,
+            stage_started.elapsed(),
         );
-        for t in &report.txs {
-            tracing::info!(
-                "PQ-TX {} {} {} from={} nonce={} block={} gas_used={} gas_limit={} bytes={} \
-                 secs={:.1}",
-                short_id(job_id),
-                t.what,
-                t.hash,
-                t.from,
-                t.nonce,
-                t.block,
-                t.gas_used,
-                t.gas_limit,
-                t.bytes,
-                t.secs
-            );
-        }
         seal_bytes = proof_bytes;
     }
 
@@ -16914,9 +17325,9 @@ pub(crate) fn resolve_backend(proof_system_id: alloy::primitives::B256) -> Optio
         // returns an error) yet reports SIMULATED throughput, so the evaluator would find its jobs
         // attractive and claim what it cannot fulfil. Opt in with ZKMINER_ENABLE_OPENVM=1 only once
         // real Halo2 proving lands.
-        ProofSystem::OpenVmHalo2 => (std::env::var("ZKMINER_ENABLE_OPENVM").ok().as_deref()
-            == Some("1"))
-        .then_some("openvm"),
+        ProofSystem::OpenVmHalo2 => {
+            crate::commands::capability::openvm_enabled().then_some("openvm")
+        }
         // The hash-based endings (plan risc0-full §6.1): proven by the risc0 workers to the
         // succinct receipt, re-proven on the CPU unit with the Keccak identity stage, uploaded to
         // the Facts registry before the fulfil. Claimed only while the id's adapter and the CPU
@@ -19261,6 +19672,7 @@ async fn release_and_clean_with_nonce(
         }
         let mut s = state.write().await;
         s.active_jobs.retain(|j| j.info.job_id != job_id);
+        s.clear_job_notes(job_id);
         return;
     }
     // Read the view first: the governance-hold decision needs the job's proof system.
@@ -19347,11 +19759,9 @@ async fn release_and_clean_with_nonce(
                 job_id,
                 "its governance or lock state could not be read; the recovery pass retries",
             );
-            state
-                .write()
-                .await
-                .active_jobs
-                .retain(|j| j.info.job_id != job_id);
+            let mut s = state.write().await;
+            s.active_jobs.retain(|j| j.info.job_id != job_id);
+            s.clear_job_notes(job_id);
             return;
         }
     }
@@ -19387,11 +19797,9 @@ async fn release_and_clean_with_nonce(
         if let Some(n) = pre_nonce {
             client.abort_nonce(n);
         }
-        state
-            .write()
-            .await
-            .active_jobs
-            .retain(|j| j.info.job_id != job_id);
+        let mut s = state.write().await;
+        s.active_jobs.retain(|j| j.info.job_id != job_id);
+        s.clear_job_notes(job_id);
         return;
     }
     // The job's adapter is DISABLED: a live lock cannot be slashed (its clock is frozen) and
@@ -19422,11 +19830,9 @@ async fn release_and_clean_with_nonce(
                         "its adapter is Disabled and the grace release was refused; the recovery \
                          pass reads it again",
                     );
-                    state
-                        .write()
-                        .await
-                        .active_jobs
-                        .retain(|j| j.info.job_id != job_id);
+                    let mut s = state.write().await;
+                    s.active_jobs.retain(|j| j.info.job_id != job_id);
+                    s.clear_job_notes(job_id);
                     return;
                 }
                 Ok(false) => {}
@@ -19436,6 +19842,7 @@ async fn release_and_clean_with_nonce(
                     let mut s = state.write().await;
                     s.record_finished(job_id, MinerJobStatus::Released { penalty: 0 });
                     s.active_jobs.retain(|j| j.info.job_id != job_id);
+                    s.clear_job_notes(job_id);
                     s.add_log(
                         LogLevel::Warn,
                         format!(
@@ -19457,11 +19864,9 @@ async fn release_and_clean_with_nonce(
                         "its adapter is Disabled and the grace release failed; the recovery pass \
                          retries",
                     );
-                    state
-                        .write()
-                        .await
-                        .active_jobs
-                        .retain(|j| j.info.job_id != job_id);
+                    let mut s = state.write().await;
+                    s.active_jobs.retain(|j| j.info.job_id != job_id);
+                    s.clear_job_notes(job_id);
                     return;
                 }
             }
@@ -19559,6 +19964,7 @@ async fn release_and_clean_with_nonce(
                 );
                 let mut s = state.write().await;
                 s.active_jobs.retain(|j| j.info.job_id != job_id);
+                s.clear_job_notes(job_id);
                 return;
             }
             // How the lock ended, for the history (`MinerState::record_finished`): only one this
@@ -19612,6 +20018,7 @@ async fn release_and_clean_with_nonce(
                 s.record_finished(job_id, ended);
             }
             s.active_jobs.retain(|j| j.info.job_id != job_id);
+            s.clear_job_notes(job_id);
             s.add_log(
                 if slashed {
                     LogLevel::Warn
@@ -19679,6 +20086,7 @@ async fn release_and_clean_with_nonce(
                         let mut s = state.write().await;
                         s.record_finished(job_id, MinerJobStatus::Slashed { by_us: true });
                         s.active_jobs.retain(|j| j.info.job_id != job_id);
+                        s.clear_job_notes(job_id);
                         s.add_log_logged(LogLevel::Warn, detail);
                         return;
                     }
@@ -19718,6 +20126,7 @@ async fn release_and_clean_with_nonce(
             }
             let mut s = state.write().await;
             s.active_jobs.retain(|j| j.info.job_id != job_id);
+            s.clear_job_notes(job_id);
             note_kept_reason(
                 job_id,
                 if slash_opens != 0 && now >= slash_opens {
@@ -19837,6 +20246,7 @@ async fn release_and_clean_with_nonce(
         );
     }
     s.active_jobs.retain(|j| j.info.job_id != job_id);
+    s.clear_job_notes(job_id);
     if release_ok && fulfilled {
         s.add_log(
             LogLevel::Info,
@@ -21059,9 +21469,95 @@ fn spawn_recovery_actions(
     }
 }
 
+/// Gives back what the inline commit step took for `jid` (its segment-disk reservation and its
+/// collateral admission) when its claim is then not sent this tick. Both are otherwise freed only for
+/// jobs that reach `in_flight` (the done channel and CARDS_FREED): a dropped job would keep its
+/// segment bytes reserved for the life of the process, until risc0 claims no longer fit.
+fn undo_commit_admission(jid: B256) {
+    segment_disk::release(jid);
+    collateral::forget(jid);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The VRAM hold-back's INFO line is said once a minute per backend and card set, whatever
+    /// order the job lists its cards in; other backends and card sets have their own minute.
+    #[test]
+    fn the_vram_hold_back_line_is_rate_limited_per_backend_and_cards() {
+        let a = vram_hold_back_log_key("sp1-test-holdback", &["gpu1".into(), "gpu0".into()]);
+        let b = vram_hold_back_log_key("sp1-test-holdback", &["gpu0".into(), "gpu1".into()]);
+        assert_eq!(a, b);
+        assert!(zkminer_prover::dispatcher::refusal_warn_due(&a));
+        assert!(!zkminer_prover::dispatcher::refusal_warn_due(&b));
+        let other = vram_hold_back_log_key("risc0-test-holdback", &[]);
+        assert_ne!(a, other);
+        assert!(zkminer_prover::dispatcher::refusal_warn_due(&other));
+        assert!(!zkminer_prover::dispatcher::refusal_warn_due(&other));
+    }
+
+    /// A supervised stop waits on a stake only until 70 s into the stop, so the worker reap and
+    /// the exit verdict still land before a 90 s supervisor kill; an interactive stop waits all
+    /// of the stake flow's own bound.
+    #[test]
+    fn a_supervised_stop_bounds_its_stake_waits() {
+        let s = std::time::Duration::from_secs;
+        let stop_wait = zkminer_tui::stake::STOP_WAIT;
+        assert_eq!(stake_wait_bound(false, s(60), stop_wait), stop_wait);
+        assert_eq!(stake_wait_bound(true, s(0), stop_wait), s(70));
+        assert_eq!(stake_wait_bound(true, s(50), stop_wait), s(20));
+        assert_eq!(stake_wait_bound(true, s(65), s(30)), s(5));
+        assert_eq!(stake_wait_bound(true, s(90), stop_wait), s(0));
+        assert_eq!(stake_wait_bound(true, s(0), s(30)), s(30));
+    }
+
+    /// `ZKMINER_DISABLE_KECCAK_STARK` reads like every other yes/no flag: `true`/`yes`/`on` turn
+    /// the opt-out on, `0`/`off` and an unreadable value leave Keccak STARK claims on.
+    #[test]
+    fn the_keccak_stark_opt_out_reads_every_yes_spelling() {
+        for on in ["1", "true", "YES", " on "] {
+            assert!(keccak_stark_disabled_from(Some(on)), "{on}");
+        }
+        for off in ["0", "false", "off", "maybe", ""] {
+            assert!(!keccak_stark_disabled_from(Some(off)), "{off}");
+        }
+        assert!(!keccak_stark_disabled_from(None));
+    }
+
+    /// A job dropped after the commit step's segment reservation and collateral admission gives
+    /// both back: another job's segments and the program's share are free again.
+    #[test]
+    fn a_job_dropped_after_its_commit_admission_gives_it_back() {
+        let _turn = collateral::registry_turn();
+        let (jid, other) = (B256::repeat_byte(0xd1), B256::repeat_byte(0xd2));
+        let exposure = |c| collateral::Exposure {
+            program: B256::repeat_byte(0xd3),
+            submitter: alloy::primitives::Address::repeat_byte(0xd4),
+            collateral: c,
+        };
+        let caps = collateral::Caps {
+            job: Some(100),
+            stake: None,
+            chain: None,
+        };
+        segment_disk::reserve(jid, 1 << 30);
+        assert_eq!(
+            collateral::admit(jid, exposure(100), caps),
+            collateral::CapVerdict::Admit
+        );
+        assert_ne!(
+            collateral::check(other, &exposure(100), caps),
+            collateral::CapVerdict::Admit,
+            "the program's share is held"
+        );
+        undo_commit_admission(jid);
+        assert_eq!(segment_disk::reserved(jid), None);
+        assert_eq!(
+            collateral::check(other, &exposure(100), caps),
+            collateral::CapVerdict::Admit
+        );
+    }
 
     /// The full recovery scan says its range at the start and its progress every few chunks.
     #[test]
@@ -21785,6 +22281,128 @@ mod tests {
         }
     }
 
+    /// A held lock refused for GPU memory another program holds waits while the time left covers
+    /// its fastest card's estimate after one more backoff (and at least a minimum attempt), not a
+    /// fixed two minutes that released a lock with most of its window left. With no estimate or no
+    /// deadline, the old cap.
+    #[test]
+    fn a_gpu_memory_wait_lasts_while_the_deadline_covers_the_estimated_proof() {
+        use GpuMemoryWait::*;
+        let s = Duration::from_secs;
+        let room = GPU_MEMORY_WAIT_HEADROOM_SECS;
+        // 55 minutes left, a 49 s proof: waits, the 25th time too.
+        assert_eq!(gpu_memory_wait(Some(s(49)), Some(s(3300)), 24, false), Wait);
+        assert_eq!(
+            gpu_memory_wait(Some(s(49)), Some(s(3300)), 500, false),
+            Wait
+        );
+        // Down to the estimate plus the headroom, then released (the host's), never past it.
+        assert_eq!(
+            gpu_memory_wait(Some(s(49)), Some(s(49 + room)), 0, false),
+            Wait
+        );
+        assert_eq!(
+            gpu_memory_wait(Some(s(49)), Some(s(48 + room)), 0, false),
+            ReleaseForTime
+        );
+        // A tiny estimate still keeps a minimum attempt's time.
+        assert_eq!(
+            gpu_memory_wait(
+                Some(s(1)),
+                Some(s(MIN_ATTEMPT_BUDGET_SECS + room - 1)),
+                0,
+                false
+            ),
+            ReleaseForTime
+        );
+        // The headroom covers more than one backoff: the pass after the last wait still has a
+        // minimum attempt's budget, so the loop's own abandon (which judges the job) is not met.
+        assert!(room >= 2 * GPU_MEMORY_BACKOFF_SECS + 10);
+        // No estimate, or no deadline: the old cap, then attempts.
+        assert_eq!(
+            gpu_memory_wait(None, Some(s(3300)), MAX_GPU_MEMORY_WAITS - 1, false),
+            Wait
+        );
+        assert_eq!(
+            gpu_memory_wait(None, Some(s(3300)), MAX_GPU_MEMORY_WAITS, false),
+            CapReached
+        );
+        assert_eq!(
+            gpu_memory_wait(Some(s(49)), None, MAX_GPU_MEMORY_WAITS, false),
+            CapReached
+        );
+        // Our own memory in the way (it clears in seconds): never released for time, the old
+        // cap's waits instead, however little time is left.
+        assert_eq!(gpu_memory_wait(Some(s(49)), Some(s(1)), 0, true), Wait);
+        // Only the cap's own waits count toward it: deadline-bounded ones do not.
+        assert!(!gpu_memory_wait_is_capped(
+            Some(s(49)),
+            Some(s(3300)),
+            false
+        ));
+        assert!(gpu_memory_wait_is_capped(Some(s(49)), Some(s(3300)), true));
+        assert!(gpu_memory_wait_is_capped(None, Some(s(3300)), false));
+        assert!(gpu_memory_wait_is_capped(Some(s(49)), None, false));
+        assert_eq!(
+            gpu_memory_wait(Some(s(49)), Some(s(3300)), MAX_GPU_MEMORY_WAITS, true),
+            CapReached
+        );
+    }
+
+    /// The wait is bounded by the fastest card the job can go to on this attempt: not one switched
+    /// off, not admitted, or (risc0) without a size for it.
+    #[test]
+    fn the_gpu_memory_wait_is_bounded_by_a_card_the_job_can_use() {
+        let s = Duration::from_secs;
+        let est: HashMap<String, Duration> = [
+            ("risc0:cuda:0".to_string(), s(10)),
+            ("risc0:cuda:1".to_string(), s(40)),
+            ("risc0:cuda:2".to_string(), s(90)),
+        ]
+        .into();
+        assert_eq!(shortest_usable_estimate(&est, &[], &[], None), Some(s(10)));
+        assert_eq!(
+            shortest_usable_estimate(&est, &["risc0:cuda:0".to_string()], &[], None),
+            Some(s(40))
+        );
+        let sizes: HashMap<String, Vec<u8>> = [
+            ("risc0:cuda:1".to_string(), vec![]),
+            ("risc0:cuda:2".to_string(), vec![20]),
+        ]
+        .into();
+        assert_eq!(
+            shortest_usable_estimate(&est, &[], &[], Some(&sizes)),
+            Some(s(90))
+        );
+        assert_eq!(
+            shortest_usable_estimate(&est, &["risc0:cuda:2".to_string()], &[], Some(&sizes)),
+            None
+        );
+    }
+
+    /// A check before a claim asks about the job's smallest size on a card: its fallback a size
+    /// below, as admission does, not the card's own size.
+    #[test]
+    fn a_check_before_a_claim_asks_about_the_cards_fallback_size() {
+        let card = |device: &str, po2| Risc0Card {
+            slot: "risc0:cuda:0".into(),
+            device: device.into(),
+            po2,
+        };
+        let one = [card("gpu0", 21)];
+        assert_eq!(risc0_card_floor_po2(&one[0], &risc0_job_sizes(&one)), 20);
+        // Another card's smaller size is a size every job measured at: the floor on this card too.
+        let two = [card("gpu0", 21), card("gpu1", 19)];
+        assert_eq!(risc0_card_floor_po2(&two[0], &risc0_job_sizes(&two)), 18);
+        assert_eq!(risc0_card_floor_po2(&two[1], &risc0_job_sizes(&two)), 18);
+        let min = zkminer_prover_protocol::RISC0_JOB_PO2_MIN;
+        let small = [card("gpu0", min)];
+        assert_eq!(
+            risc0_card_floor_po2(&small[0], &risc0_job_sizes(&small)),
+            min
+        );
+    }
+
     #[test]
     fn a_risc0_card_short_at_its_size_is_not_claimable() {
         let card = |slot: &str, device: &str, po2| Risc0Card {
@@ -21823,7 +22441,7 @@ mod tests {
         };
         let none = HashMap::new();
         let sp1 = row("gpu1", "sp1", "0000:03:00.0");
-        let rate = planned_throughput(&sp1, &[], &none, Some(42), factor).unwrap();
+        let rate = planned_throughput(&sp1, &[], &none, None, Some(42), factor).unwrap();
         assert!((rate - 790_000.0).abs() < 1e-6);
         assert_eq!(
             *asked.lock().unwrap(),
@@ -21831,19 +22449,72 @@ mod tests {
         );
         // A risc0 row of a card that proves no risc0 job: none.
         let r0 = row("gpu0", "risc0", "");
-        assert_eq!(planned_throughput(&r0, &[], &none, None, |_, _| 1.0), None);
+        assert_eq!(
+            planned_throughput(&r0, &[], &none, None, None, |_, _| 1.0),
+            None
+        );
         let cards = [Risc0Card {
             slot: "risc0:cuda:0".to_string(),
             device: "gpu0".to_string(),
             po2: 20,
         }];
-        assert!(planned_throughput(&r0, &cards, &none, None, |_, _| 1.0).is_some());
+        assert!(planned_throughput(&r0, &cards, &none, None, None, |_, _| 1.0).is_some());
         // Another backend: as measured, with no factor asked.
         let ovm = row("gpu0", "openvm", "");
         assert_eq!(
-            planned_throughput(&ovm, &[], &none, None, |_, _| panic!("not SP1")),
+            planned_throughput(&ovm, &[], &none, None, None, |_, _| panic!("not SP1")),
             Some(1_000_000.0)
         );
+    }
+
+    /// An SP1 row of a card with no live SP1 slot (left out by `[prover] devices` /
+    /// `exclude_devices` or devices.toml, so the pool has no slot there, or switched off) feeds no
+    /// admission: a job admitted on it would have no card to prove on.
+    #[test]
+    fn a_row_of_a_card_with_no_live_slot_of_its_backend_is_dropped() {
+        let live = live_backend_devices(
+            [
+                "sp1:cuda:1".to_string(),
+                "sp1:cuda:2".to_string(),
+                "sp1:generic".to_string(),
+            ],
+            &["sp1:cuda:2".to_string()],
+        );
+        assert_eq!(
+            live,
+            std::collections::HashSet::from([
+                ("gpu1".to_string(), "sp1".to_string()),
+                ("cpu".to_string(), "sp1".to_string()),
+            ])
+        );
+        let none = HashMap::new();
+        let one = |_: &str, _: Option<u64>| 1.0;
+        // gpu0: excluded, no slot at all; gpu2: its slot switched off; gpu1: live.
+        for (dev, kept) in [("gpu0", false), ("gpu1", true), ("gpu2", false)] {
+            let sp1 = row(dev, "sp1", "");
+            assert_eq!(
+                planned_throughput(&sp1, &[], &none, Some(&live), None, one).is_some(),
+                kept,
+                "{dev}"
+            );
+        }
+        // Another backend is held to its own slots, not SP1's.
+        let ovm = row("gpu1", "openvm", "");
+        assert_eq!(
+            planned_throughput(&ovm, &[], &none, Some(&live), None, one),
+            None
+        );
+        // A risc0 row is judged by its risc0 card, not by this set.
+        let cards = [Risc0Card {
+            slot: "risc0:cuda:0".to_string(),
+            device: "gpu0".to_string(),
+            po2: 20,
+        }];
+        let r0 = row("gpu0", "risc0", "");
+        assert!(planned_throughput(&r0, &cards, &none, Some(&live), None, one).is_some());
+        // No pool to ask: every row is kept, as before.
+        let sp1 = row("gpu0", "sp1", "");
+        assert!(planned_throughput(&sp1, &[], &none, None, None, one).is_some());
     }
 
     /// `f`'s body in `src`, up to the next item at module or impl depth.
@@ -22252,6 +22923,29 @@ async fn release_and_clean_with_nonce(",
         assert!(f.contains("let now = zkminer_chain::client::chain_now_floor();"));
     }
 
+    /// Every path of a release that drops the job's row also drops its notes. The "releasing the
+    /// lock" note set at the start holds every stake while it stands, and a path that skips
+    /// `record_finished` (a claim that never confirmed, a kept lock, a failed release) would
+    /// otherwise leave it in place long after the release ended.
+    #[test]
+    fn every_release_path_that_drops_the_row_drops_its_notes() {
+        let f = body(
+            include_str!("run.rs"),
+            "
+async fn release_and_clean_with_nonce(",
+        );
+        let retains: Vec<usize> = f
+            .match_indices("s.active_jobs.retain(|j| j.info.job_id != job_id);")
+            .map(|(i, _)| i)
+            .collect();
+        assert!(retains.len() >= 10);
+        for i in retains {
+            let next = f[i..].lines().nth(1).unwrap_or("").trim();
+            assert_eq!(next, "s.clear_job_notes(job_id);", "at byte {i}");
+        }
+        assert!(!f.contains(".active_jobs\n"));
+    }
+
     /// A worker that died carries its last lines of output in its error (`death_note`), and those
     /// can be a job's guest program's. Their text trips the classifiers, so it must never reach
     /// them: a guest that prints "proof is invalid" and then crashes the worker would end the job,
@@ -22648,7 +23342,7 @@ async fn release_and_clean_with_nonce(",
         assert_eq!(resolve_backend(sp1_groth16_v1_id()), Some("sp1"));
         assert_eq!(resolve_backend(sp1_plonk_v1_id()), None);
         // OpenVM is declined by default (its worker cannot prove).
-        if std::env::var("ZKMINER_ENABLE_OPENVM").ok().as_deref() != Some("1") {
+        if !crate::commands::capability::openvm_enabled() {
             assert_eq!(resolve_backend(openvm_halo2_v1_id()), None);
         }
         // The RETIRED ids (refused at submit on v2) never resolve.
@@ -23670,6 +24364,7 @@ mod r2_sizing_tests {
                     j.info.job_id,
                     witness::Route::WitnessUnserved {
                         wait: Duration::from_secs(600),
+                        why: witness::UNSERVED_CALLER,
                     },
                 );
                 j

@@ -335,8 +335,8 @@ mod tests {
     /// max/usability's 17 (`Benchmark.po2`, `ProveStage`) are two different wires from 18.
     #[test]
     fn a_worker_of_either_v13_is_refused() {
-        assert_eq!(PROTOCOL_VERSION, 21);
-        for version in [13, 14, 15, 16, 17, 18, 19, 20] {
+        assert_eq!(PROTOCOL_VERSION, 22);
+        for version in [13, 14, 15, 16, 17, 18, 19, 20, 21] {
             let hello = bincode::serialize(&WorkerResponse::HelloAck {
                 protocol_version: version,
                 backend: "risc0".to_string(),
@@ -622,7 +622,64 @@ mod tests {
             w_len: 1 << 20,
             expect_journal_sha256: [0x22; 32],
             segment_dir: "/segments/risc0-cuda-0".to_string(),
+            proof_nonce: None,
+            max_cycles: None,
         }
+    }
+
+    /// v22 appended `proof_nonce` and the SP1 cap `max_cycles` to `WitnessProve`: they round-trip,
+    /// and a v21 `WitnessProve` (two fields short) no longer decodes as the last field of a `Prove`,
+    /// which is why the version moved.
+    #[test]
+    fn a_witness_proof_nonce_round_trips_and_appends_last() {
+        const _: () = assert!(PROTOCOL_VERSION >= 22);
+        let with_nonce = crate::types::WitnessProve {
+            prefix: Vec::new(),
+            proof_nonce: Some([1, 2, 3, 0x3fff_ffff]),
+            max_cycles: Some(3 << 30),
+            ..witness()
+        };
+        let prove = |w: crate::types::WitnessProve| WorkerCommand::Prove {
+            request_id: 9,
+            elf: vec![1],
+            input_data: vec![],
+            po2: None,
+            program_id: None,
+            witness: Some(w),
+            measured: None,
+            output: Default::default(),
+        };
+        for w in [witness(), with_nonce.clone()] {
+            let mut buf = Vec::new();
+            write_message(&mut buf, &prove(w.clone())).unwrap();
+            match read_message::<_, WorkerCommand>(&mut Cursor::new(buf)).unwrap() {
+                WorkerCommand::Prove { witness, .. } => assert_eq!(witness, Some(w)),
+                other => panic!("wrong variant: {other:?}"),
+            }
+        }
+        // The v22 frame is the v21 one with the nonce after `segment_dir`.
+        let v22 = bincode::serialize(&with_nonce).unwrap();
+        #[derive(serde::Serialize)]
+        struct V21WitnessProve {
+            input_path: String,
+            prefix: Vec<u8>,
+            input_sha256: [u8; 32],
+            w_len: u64,
+            expect_journal_sha256: [u8; 32],
+            segment_dir: String,
+        }
+        let w = witness();
+        let v21 = bincode::serialize(&V21WitnessProve {
+            input_path: w.input_path,
+            prefix: Vec::new(),
+            input_sha256: w.input_sha256,
+            w_len: w.w_len,
+            expect_journal_sha256: w.expect_journal_sha256,
+            segment_dir: w.segment_dir,
+        })
+        .unwrap();
+        assert_eq!(&v22[..v21.len()], &v21[..]);
+        assert!(bincode::deserialize::<crate::types::WitnessProve>(&v21).is_err());
     }
 
     /// v14 appended `witness` to `Prove`: it round-trips both ways, the fields before it keep their
@@ -1194,6 +1251,69 @@ mod tests {
             "a v15 response must not decode as v16"
         );
         const _: () = assert!(PROTOCOL_VERSION >= 16);
+    }
+
+    /// The SP1 execute's request and response are frames of their own: each round-trips, with and
+    /// without its options, and neither decodes as the risc0 frame of the same role (a worker of the
+    /// other zkVM handed one fails to read it rather than run something else).
+    #[test]
+    fn an_sp1_witness_execute_request_and_response_round_trip() {
+        use crate::types::{
+            Sp1WitnessExecuteRequest, Sp1WitnessExecuteResponse, WitnessExecuteRequest,
+            WitnessExecuteResponse,
+        };
+        let req = Sp1WitnessExecuteRequest {
+            elf: vec![0x7f, b'E', b'L', b'F'],
+            prefix: vec![9; 64],
+            w_len: 12,
+            input_sha256: [1; 32],
+            proof_nonce: None,
+            max_cycles: Some(1 << 30),
+            memory_limit: 18 << 30,
+        };
+        let nonce = Sp1WitnessExecuteRequest {
+            prefix: vec![],
+            proof_nonce: Some([1, 2, 3, u32::MAX]),
+            max_cycles: None,
+            ..req.clone()
+        };
+        for r in [&req, &nonce] {
+            let mut buf = Vec::new();
+            write_message(&mut buf, r).unwrap();
+            let got: Sp1WitnessExecuteRequest = read_message(&mut Cursor::new(&buf)).unwrap();
+            assert_eq!(&got, r);
+            assert!(
+                read_message::<_, WitnessExecuteRequest>(&mut Cursor::new(&buf)).is_err(),
+                "an SP1 request must not decode as a risc0 one"
+            );
+        }
+
+        let resp = Sp1WitnessExecuteResponse {
+            public_values: vec![5; 8],
+            public_values_len: 8,
+            public_values_sha256: [4; 32],
+            exit_code: 0,
+            cycles: 123_456,
+            peak_host_bytes: 1 << 30,
+            sdk_version: "sp1-sdk v6.0.0".to_string(),
+            worker_version: "0.1.0".to_string(),
+        };
+        let halted = Sp1WitnessExecuteResponse {
+            public_values: vec![],
+            public_values_len: 0,
+            exit_code: u64::MAX,
+            ..resp.clone()
+        };
+        for r in [&resp, &halted] {
+            let mut buf = Vec::new();
+            write_message(&mut buf, r).unwrap();
+            let got: Sp1WitnessExecuteResponse = read_message(&mut Cursor::new(&buf)).unwrap();
+            assert_eq!(&got, r);
+            assert!(
+                read_message::<_, WitnessExecuteResponse>(&mut Cursor::new(&buf)).is_err(),
+                "an SP1 response must not decode as a risc0 one"
+            );
+        }
     }
 
     /// v17 gave `Benchmark` the segment size a risc0 card's suite is proved at: every value

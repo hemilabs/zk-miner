@@ -101,7 +101,9 @@ pub struct WitnessConfig {
     pub open_admission: bool,
     pub builders: BuilderPolicy,
     pub max_witness_bytes: u64,
-    /// Host maximum for `maxGuestCycles`; derived from the enabled cards when unset.
+    /// Host maximum for `maxGuestCycles`; derived from the enabled cards when unset. One setting,
+    /// read in the job's unit (docs/witness-construction-jobs.md §7.1): risc0's sized cycles, and
+    /// SP1's proving-cost units for an `sp1.groth16.v1` job.
     pub max_guest_cycles: Option<u64>,
     pub builder_clamps: BuilderClamps,
     pub probation_clamps: ProbationClamps,
@@ -124,7 +126,16 @@ pub struct WitnessConfig {
     pub execute_binary: Option<PathBuf>,
     /// Memory cap for one sandboxed execute (risc0's executor peaks at several GiB).
     pub execute_memory_bytes: u64,
+    /// The SP1 worker used for the sandboxed execute of SP1 jobs (default: `zkminer-prove-sp1`
+    /// next to the zkminer binary).
+    pub sp1_execute_binary: Option<PathBuf>,
+    /// Memory cap for one sandboxed SP1 execute: SP1's gas pass holds trace chunks of up to
+    /// ~2 GiB each, a few at once, beside the guest's own memory.
+    pub sp1_execute_memory_bytes: u64,
 }
+
+/// `[witness] sp1_execute_memory_bytes` by default.
+pub const DEFAULT_SP1_EXECUTE_MEMORY_BYTES: u64 = 16 << 30;
 
 impl Default for WitnessConfig {
     fn default() -> Self {
@@ -150,6 +161,8 @@ impl Default for WitnessConfig {
             builder_binary: None,
             execute_binary: None,
             execute_memory_bytes: 10 << 30,
+            sp1_execute_binary: None,
+            sp1_execute_memory_bytes: DEFAULT_SP1_EXECUTE_MEMORY_BYTES,
         }
     }
 }
@@ -356,7 +369,7 @@ pub fn effective_summary(
         "witness: enabled={} sandbox_mode={:?} callers={} open_admission={} builders={:?} max_witness_bytes={} \
          max_guest_cycles={} clamps(fuel={} memory={} seconds={} fetches={} fetch_bytes={} request={} response={}) \
          fulfil_da_cap_bytes={} da_backlog_hold_bytes={} hemi_per_eth={} expires={} k={} credit_c={} \
-         copy_rate_threshold={} execute_memory_bytes={}",
+         copy_rate_threshold={} execute_memory_bytes={} sp1_execute_memory_bytes={}",
         w.enabled,
         w.sandbox_mode,
         w.callers.len(),
@@ -379,6 +392,7 @@ pub fn effective_summary(
         w.credit_c,
         w.copy_rate_threshold,
         w.execute_memory_bytes,
+        w.sp1_execute_memory_bytes,
     );
     if let Some(r) = retention {
         s.push_str(&format!(
@@ -536,6 +550,30 @@ mod tests {
         let bad: Result<RetentionConfig, _> =
             toml::from_str("dir = \"/a\"\nstore_uuid = \"x\"\nsegment_dir = \"/b\"\nquota = 1\n");
         assert!(bad.is_err());
+    }
+
+    /// The SP1 execute worker's binary and memory cap are keys of their own, apart from the risc0
+    /// worker's, with a default cap of their own.
+    #[test]
+    fn the_sp1_execute_worker_is_configured_on_its_own() {
+        let d = WitnessConfig::default();
+        assert_eq!(
+            (d.sp1_execute_binary.as_deref(), d.sp1_execute_memory_bytes),
+            (None, DEFAULT_SP1_EXECUTE_MEMORY_BYTES)
+        );
+        let w: WitnessConfig = toml::from_str(
+            "execute_binary = \"/opt/zk/zkminer-prove-risc0-cpu\"\n\
+             sp1_execute_binary = \"/opt/zk/zkminer-prove-sp1\"\n\
+             sp1_execute_memory_bytes = 1234\n",
+        )
+        .unwrap();
+        assert_eq!(
+            w.sp1_execute_binary.as_deref(),
+            Some(std::path::Path::new("/opt/zk/zkminer-prove-sp1"))
+        );
+        assert_eq!(w.sp1_execute_memory_bytes, 1234);
+        assert_eq!(w.execute_memory_bytes, d.execute_memory_bytes);
+        assert!(effective_summary(&w, None, None).contains("sp1_execute_memory_bytes=1234"));
     }
 
     #[test]

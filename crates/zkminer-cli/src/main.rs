@@ -324,7 +324,9 @@ enum Commands {
         /// --descriptor, the execute worker (default: [witness] execute_binary).
         #[arg(long)]
         risc0_worker: Option<std::path::PathBuf>,
-        /// The SP1 worker binary (zkminer-prove-sp1); overrides the config.
+        /// The SP1 worker binary (zkminer-prove-sp1); overrides the config. With --descriptor, for an
+        /// sp1.groth16.v1 job: its sandboxed execute (default: [witness] sp1_execute_binary) and the
+        /// measure worker that checks the ELF's vkey hash against programId.
         #[arg(long)]
         sp1_worker: Option<std::path::PathBuf>,
         /// Where to keep the ELF and program-id caches (default ~/.zkminer/simulate). With
@@ -418,6 +420,7 @@ enum ConfigCommand {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once per run
 enum WitnessCommand {
     /// Initialise the retention store in an empty (or new) directory and print its store_uuid for
     /// `[retention] store_uuid`. The miner never creates a store itself.
@@ -580,6 +583,7 @@ enum EnvelopeCommand {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once per run
 enum BindingCommand {
     /// `journalFields` and `expectedJournalHash` from the requester's own parameters: FIELDS over
     /// the whole header (one `--word` per header word, in order), FULL over a statement known in full
@@ -601,10 +605,15 @@ enum BindingCommand {
         /// Without the journal-prefix marker (the marker is the default for open witness jobs).
         #[arg(long)]
         no_prefix: bool,
+        /// The SP1 proof-nonce marker instead of the journal-prefix marker (`--proof-system sp1`
+        /// only): the seal carries getProofNonce(jobId, prover), the guest's input is W alone, and
+        /// the binding applies to the whole journal.
+        #[arg(long)]
+        proof_nonce: bool,
         /// FULL hashes the program id.
         #[arg(long)]
         program_id: Option<alloy::primitives::B256>,
-        /// `risc0` or a 0x proof-system id.
+        /// `risc0`, `sp1` (sp1.groth16.v1), a proof system's label, or a 0x proof-system id.
         #[arg(long, default_value = "risc0")]
         proof_system: String,
         #[arg(long)]
@@ -625,6 +634,8 @@ enum BindingCommand {
         expected_journal_hash: Option<alloy::primitives::B256>,
         #[arg(long)]
         program_id: Option<alloy::primitives::B256>,
+        /// `risc0`, `sp1` (sp1.groth16.v1), a proof system's label, or a 0x proof-system id
+        /// (default: the descriptor's, else risc0).
         #[arg(long, default_value = "risc0")]
         proof_system: String,
         /// The header words, as `compute` takes them: the statement is their concatenation.
@@ -643,6 +654,26 @@ enum BindingCommand {
         /// The job's assigned prover (default: the descriptor's): a NONE binding without one fails.
         #[arg(long)]
         assigned: Option<alloy::primitives::Address>,
+        /// W, the file's raw bytes as the builder wrote them (never decoded, even when they read as
+        /// 0x hex: the guest gets these bytes): report the guest input's sha256 as a bundle records
+        /// it (sha256(abi.encode(jobId, prover) ‖ W) under the journal-prefix marker, else
+        /// sha256(W)).
+        #[arg(long)]
+        witness: Option<std::path::PathBuf>,
+        /// The job id the router assigned at submit (default: the `jobId` the descriptor file names),
+        /// for the prefix and the proof nonce.
+        #[arg(long)]
+        job_id: Option<alloy::primitives::B256>,
+        /// The prover that locks the job, for the prefix and the proof nonce.
+        #[arg(long)]
+        prover: Option<alloy::primitives::Address>,
+        /// With --router, --prover and the job: under the proof-nonce marker, report
+        /// getProofNonce(jobId, prover), the word the seal must carry, and its limbs.
+        #[arg(long)]
+        chain_id: Option<u64>,
+        /// The HemiProve router proxy, for the proof nonce.
+        #[arg(long)]
+        router: Option<alloy::primitives::Address>,
         #[arg(long)]
         json: bool,
     },
@@ -674,6 +705,9 @@ impl Early {
 /// The log filter: `-v` (debug), `-vv` (debug everywhere), `-vvv` (trace) when given; else
 /// `RUST_LOG` when it is set and parses; else `quiet`. A `RUST_LOG` that does not parse is
 /// returned as a warning to log, and `quiet` is used.
+///
+/// A run's writers keep the miner's own warnings, and its page layers every page, whatever this
+/// filter says (`logging::writer_filter`, `logging::page_filter`).
 fn log_filter(verbose: u8, quiet: &str, rust_log: Option<String>) -> (String, Option<String>) {
     let by_flag = match verbose {
         0 => None,
@@ -696,6 +730,11 @@ fn log_filter(verbose: u8, quiet: &str, rust_log: Option<String>) -> (String, Op
             ),
         },
     }
+}
+
+/// The `RUST_LOG` value [`log_filter`] uses when no `-v` is given: set, not blank, and parsing.
+fn rust_log_in_use(rust_log: Option<String>) -> Option<String> {
+    rust_log.filter(|v| !v.trim().is_empty() && EnvFilter::try_new(v).is_ok())
 }
 
 /// Runs the command; an error it returns is printed as `main -> Result` would print it, but with
@@ -917,21 +956,25 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
         log_filter_warning = rust_log_refused;
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::util::SubscriberInitExt;
+        use tracing_subscriber::Layer as _;
+        // The filter (`RUST_LOG` included) is per writer, with a WARN floor for the miner's own
+        // targets; the page layers have their own, so no filter can stop a page.
         tracing_subscriber::registry()
-            .with(EnvFilter::new(&filter))
             .with(
                 tracing_subscriber::fmt::layer()
                     .with_writer(logging::RedactingMake(non_blocking))
                     .with_target(false)
-                    .with_ansi(false),
+                    .with_ansi(false)
+                    .with_filter(logging::writer_filter(&filter)),
             )
             // PAGE lines (claims stopped, a lock at risk) also reach the dashboard: in this mode the
             // log file is all the operator would otherwise see of them.
-            .with(PageToDashboard)
+            .with(PageToDashboard.with_filter(logging::page_filter()))
             // And to `pages.log` and the event log (review 6 D1), except a mock run's.
             .with(
-                matches!(cli.command, Commands::Run { mock: false, .. })
-                    .then(|| logging::PageSink::new(log_dir.clone())),
+                matches!(cli.command, Commands::Run { mock: false, .. }).then(|| {
+                    logging::PageSink::new(log_dir.clone()).with_filter(logging::page_filter())
+                }),
             )
             .init();
     } else {
@@ -973,6 +1016,16 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
     }
     if let Some(w) = log_filter_warning {
         tracing::warn!("{w}");
+    }
+    // A run whose filter came from RUST_LOG says so (an inherited one is easy to miss), at WARN so
+    // the miner's own floor keeps the line whatever the filter is.
+    if matches!(cli.command, Commands::Run { .. }) && cli.verbose == 0 {
+        if let Some(v) = rust_log_in_use(std::env::var("RUST_LOG").ok()) {
+            tracing::warn!(
+                "Log filter from RUST_LOG: {v:?} (the miner's own warnings and its PAGE lines are \
+                 kept whatever it says; unset RUST_LOG for the default)"
+            );
+        }
     }
     if no_terminal {
         tracing::warn!(
@@ -1091,7 +1144,9 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             header_bytes,
             po2,
             execute_timeout_secs,
+            program_id_timeout_secs,
             risc0_worker,
+            sp1_worker,
             cache_dir,
             beside_miner,
             ..
@@ -1116,6 +1171,11 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                 keccak_po2,
                 broker_config,
                 execute_worker: risc0_worker,
+                sp1_worker,
+                program_id_timeout: simulate_bound(
+                    "--program-id-timeout-secs",
+                    program_id_timeout_secs,
+                ),
                 cache_dir,
                 execute_timeout: simulate_bound("--execute-timeout-secs", execute_timeout_secs),
                 out,
@@ -1305,12 +1365,14 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                     none,
                     assigned,
                     no_prefix,
+                    proof_nonce,
                     program_id,
                     proof_system,
                     json,
                 } => {
                     let spec = commands::witness_tools::BindingSpec {
-                        prefix: !no_prefix,
+                        prefix: !no_prefix && !proof_nonce,
+                        proof_nonce,
                         header: (!words.is_empty()).then_some(words),
                         full_statement,
                         none,
@@ -1334,6 +1396,11 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                     statement,
                     header_bytes,
                     assigned,
+                    witness,
+                    job_id,
+                    prover,
+                    chain_id,
+                    router,
                     json,
                 } => commands::witness_tools::binding_check(commands::witness_tools::CheckArgs {
                     descriptor,
@@ -1346,6 +1413,11 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                     statement,
                     header_bytes,
                     assigned,
+                    witness,
+                    job_id,
+                    prover,
+                    chain_id,
+                    router,
                     json,
                 }),
             },
@@ -1402,6 +1474,11 @@ mod tests {
         let (f, w) = log_filter(0, q, Some("zkminer=nonsense[".into()));
         assert_eq!(f, q);
         assert!(w.unwrap().contains("RUST_LOG"));
+        // The value a run says it uses: only one log_filter would use.
+        assert_eq!(rust_log_in_use(Some("error".into())), Some("error".into()));
+        assert_eq!(rust_log_in_use(Some(" ".into())), None);
+        assert_eq!(rust_log_in_use(Some("zkminer=nonsense[".into())), None);
+        assert_eq!(rust_log_in_use(None), None);
     }
 
     /// A start-up error that embeds the RPC URL (the API key in its path, query or userinfo) is

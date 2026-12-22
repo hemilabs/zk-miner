@@ -233,16 +233,27 @@ mod imp {
         let tmp = TMPDIR
             .get()
             .ok_or("no private temporary directory to confine this worker to")?;
-        let c = worker_policy(tmp, keep_server);
+        let c = worker_policy(tmp, keep_server, witness_read_dir().as_deref());
         let report = confine::confine_all_threads(&c).map_err(|e| e.to_string())?;
         tracing::info!("worker confined: {report}");
         Ok(())
     }
 
-    /// The worker's confinement: see the module docs.
-    fn worker_policy(tmp: &Path, keep_server: bool) -> Confinement {
+    /// The worker's confinement: see the module docs. `witness`: the retention store its witness
+    /// proofs read (`witness_read_dir`).
+    fn worker_policy(tmp: &Path, keep_server: bool, witness: Option<&Path>) -> Confinement {
         let mut c = Confinement::with_system(Sockets::KeepConnected);
         common_rules(&mut c, tmp);
+        // A witness proof reads its `W` from the retention store (the dispatcher's
+        // `WITNESS_READ_DIR_ENV`), possibly after an earlier command confined this worker: read only,
+        // for a proving worker alone (a measuring one, and the server, read no witness input). Not
+        // in or above `/dev/shm`.
+        if let Some(dir) = witness
+            .filter(|_| keep_server)
+            .filter(|d| !reaches_dev_shm(d))
+        {
+            c.allow(dir, Rights::READ);
+        }
         if keep_server {
             // A later warm-up asks the server about its Groth16 helper (`--sp1-groth16-cpu-helper
             // --help`, `--prepare`); what it starts is confined as this worker is.
@@ -251,6 +262,15 @@ mod imp {
             }
         }
         c
+    }
+
+    /// The retention store a witness proof reads from, when the dispatcher named one that reaches no
+    /// part of `/dev/shm`.
+    fn witness_read_dir() -> Option<PathBuf> {
+        std::env::var_os(zkminer_prover_protocol::types::WITNESS_READ_DIR_ENV)
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .filter(|d| !reaches_dev_shm(d))
     }
 
     /// What the worker and its server both need.
@@ -427,8 +447,8 @@ mod imp {
             let server = std::env::current_exe().unwrap();
             let home_queue = tmp.join(".zkminer/locks");
             let mut policies = vec![
-                ("measuring worker", worker_policy(&tmp, false)),
-                ("proving worker", worker_policy(&tmp, true)),
+                ("measuring worker", worker_policy(&tmp, false, None)),
+                ("proving worker", worker_policy(&tmp, true, None)),
                 ("server", server_policy(&server, &tmp, None)),
                 ("server", server_policy(&server, &tmp, Some(&home_queue))),
             ];
@@ -448,6 +468,10 @@ mod imp {
                 PathBuf::from("/dev/./shm/../shm/locks"),
             ];
             for queue in &queues {
+                policies.push((
+                    "proving worker",
+                    worker_policy(&tmp, true, Some(queue.as_path())),
+                ));
                 assert!(
                     reaches_dev_shm(queue),
                     "{} is not seen to reach /dev/shm",
@@ -468,6 +492,35 @@ mod imp {
                     }
                 }
             }
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        /// A proving worker reads the retention store its witness proofs' `W` is in (so a witness
+        /// proof after its first command still opens it), and only reads it; a measuring worker and
+        /// the server get none of it.
+        #[test]
+        fn a_proving_worker_reads_the_retention_store_and_nothing_more() {
+            let tmp =
+                std::env::temp_dir().join(format!("zkminer-sp1-witness-{}", std::process::id()));
+            let store = tmp.join("retention");
+            std::fs::create_dir_all(&store).unwrap();
+            let rule = |c: &Confinement| {
+                c.rules()
+                    .iter()
+                    .find(|(p, _)| p.as_path() == store.as_path())
+                    .map(|(_, r)| *r)
+            };
+            assert_eq!(
+                rule(&worker_policy(&tmp, true, Some(store.as_path()))),
+                Some(Rights::READ)
+            );
+            assert_eq!(
+                rule(&worker_policy(&tmp, false, Some(store.as_path()))),
+                None
+            );
+            assert_eq!(rule(&worker_policy(&tmp, true, None)), None);
+            let server = std::env::current_exe().unwrap();
+            assert_eq!(rule(&server_policy(&server, &tmp, None)), None);
             let _ = std::fs::remove_dir_all(&tmp);
         }
     }

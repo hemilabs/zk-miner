@@ -110,10 +110,18 @@ impl MinerState {
                 short(&j.info.job_id)
             ));
         }
+        // Only a job still listed (worked on, or a lock kept) can be sending a release: a note
+        // left behind on a job that has gone from the lists is stale and must not hold a stake.
+        let listed = |id: &B256| {
+            self.active_jobs
+                .iter()
+                .chain(self.kept_locks.iter())
+                .any(|j| j.info.job_id == *id)
+        };
         let mut releasing: Vec<&B256> = self
             .job_notes
             .iter()
-            .filter(|(_, n)| n.kind == JobNoteKind::Release)
+            .filter(|(id, n)| n.kind == JobNoteKind::Release && listed(id))
             .map(|(id, _)| id)
             .collect();
         releasing.sort();
@@ -380,6 +388,25 @@ where
     out
 }
 
+/// A two-press stake (the Wallet tab's `[s]`, the setup wizard's `s`): `s` offers it, and only
+/// [`is_confirm_key`] (`y`) sends it. The confirming key is a different key on purpose: a held key's
+/// auto-repeat reaches the miner as ordinary presses of that key (crossterm tells no repeat from a
+/// press on Windows, nor on Unix terminals without the keyboard enhancement protocol), and its
+/// first repeat comes after the OS repeat delay, so no gap on the clock tells a held `s` from a
+/// second press. A held `s` keeps the offer and sends nothing; a held `y` sends once (the offer is
+/// gone after it).
+pub fn is_confirm_key(c: char) -> bool {
+    matches!(c, 'y' | 'Y')
+}
+
+/// An offer lapses this long after it was made: a later `y` sends nothing, and `s` asks again.
+pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Whether an offer made at `armed_at` still stands at `now` (see [`CONFIRM_TIMEOUT`]).
+pub fn offer_stands(armed_at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(armed_at) <= CONFIRM_TIMEOUT
+}
+
 /// How a stake whose receipt was not seen is looked at again. Staking stays shut until it is seen
 /// to land or fail (or the miner restarts): opening it on a timeout could stake the same HEMI twice.
 #[derive(Debug, Clone, Copy)]
@@ -477,14 +504,55 @@ where
     found
 }
 
+/// How many blocks past the first `Replaced` answer a later look must be, still `Replaced` and
+/// with no rise in the staked total at its own head, before the stake is said to have failed. One
+/// answer is not enough: a load-balanced RPC can serve the nonce count from a replica that has
+/// mined the stake and the receipt from one a block or two behind.
+pub const REPLACED_CONFIRM_BLOCKS: u64 = 4;
+
+/// What a `Replaced` answer at block `head` means, given the first block one was seen at
+/// (`first`, updated here) and whether the staked total read at `head` had risen by the stake
+/// (`None`: that read failed). `Failed` only once a `Replaced` answer has been seen at least
+/// [`REPLACED_CONFIRM_BLOCKS`] blocks after the first and the total still has not risen.
+fn replaced_verdict(first: &mut Option<u64>, head: u64, rose: Option<bool>) -> PendingCheck {
+    match rose {
+        Some(true) => return PendingCheck::Landed,
+        None => return PendingCheck::Unknown,
+        Some(false) => {}
+    }
+    match *first {
+        Some(f) if head >= f.saturating_add(REPLACED_CONFIRM_BLOCKS) => PendingCheck::Failed(
+            "another transaction of this account took its nonce, so it can no longer land (no \
+             HEMI moved; an allowance its approve gave is used by the next stake)"
+                .into(),
+        ),
+        Some(_) => PendingCheck::Unknown,
+        None => {
+            *first = Some(head);
+            PendingCheck::Unknown
+        }
+    }
+}
+
+/// Whether the staked total `after` shows a stake of `amount` over `before`: `None` when either is
+/// not known. Never `Some(false)` without both figures: a `Replaced` answer counts toward `Failed`
+/// only with the total read and not risen ([`replaced_verdict`]), so a missing figure must not
+/// stand in for "not risen" (a receipt from a lagging replica would then reopen staking alone).
+fn total_rose_by(before: Option<u128>, after: Option<u128>, amount: u128) -> Option<bool> {
+    Some(after? >= before?.saturating_add(amount))
+}
+
 /// Where the pending stake `tx` (sent at `nonce`, with `before` staked just before) stands: its
-/// receipt, the account's nonce, and the staked total.
+/// receipt, the account's nonce, and the staked total. `first_replaced` carries, from one look
+/// to the next, the head block of the first look that found its nonce taken
+/// ([`replaced_verdict`]).
 async fn probe_pending(
     client: &ChainClient,
     tx: B256,
     nonce: u64,
     before: Option<u128>,
     amount: u128,
+    first_replaced: &std::sync::Mutex<Option<u64>>,
 ) -> PendingCheck {
     use zkminer_chain::staking::StakeTxState;
     let total_rose = || async {
@@ -501,12 +569,18 @@ async fn probe_pending(
         Ok(StakeTxState::Mined { success: false }) => PendingCheck::Failed(
             "it was mined but reverted (its gas is spent, no HEMI moved)".into(),
         ),
-        Ok(StakeTxState::Replaced) if !total_rose().await => PendingCheck::Failed(
-            "another transaction of this account took its nonce, so it can no longer land (no \
-             HEMI moved; an allowance its approve gave is used by the next stake)"
-                .into(),
-        ),
-        Ok(StakeTxState::Replaced) => PendingCheck::Landed,
+        Ok(StakeTxState::Replaced { head }) => {
+            // The total as of the block the nonce count was read at: a replica behind it fails
+            // the read rather than answering from before the stake. With no total from before
+            // the send there is nothing to compare it with, so no read.
+            let total = match before {
+                Some(_) => client.get_total_staked_at(client.address, head).await.ok(),
+                None => None,
+            };
+            let rose = total_rose_by(before, total, amount);
+            let mut first = first_replaced.lock().unwrap_or_else(|e| e.into_inner());
+            replaced_verdict(&mut first, head, rose)
+        }
         Ok(StakeTxState::Pending) | Err(_) => {
             if total_rose().await {
                 PendingCheck::Landed
@@ -562,6 +636,12 @@ pub fn outstanding_note(a: &StakeActionView) -> Option<String> {
     }
 }
 
+/// A stake error as the dashboard shows and keeps it: an RPC's error text (its JSON-RPC message, a
+/// request URL with the provider's key) with control characters stripped and URLs cut to the host.
+fn error_text(e: &anyhow::Error) -> String {
+    zkminer_chain::programs::clean_error_text(&format!("{e:#}"))
+}
+
 /// [`run_stake`] through the miner's `client`: refuses a watch-only client, checks the deployment
 /// `zkminer run` checks, approves (when the allowance is short) and stakes, keeping the gas the
 /// held locks' fulfils need, then reads the stake and balance back and says how it went in the
@@ -589,7 +669,10 @@ pub async fn stake_with_client(
     let prepare = || async {
         // Not into a deployment `zkminer run` would refuse: the same check `zkminer stake` makes.
         client.verify_deployment().await.map(|_| ()).map_err(|e| {
-            format!("the configured deployment did not pass its check, so nothing was sent: {e:#}")
+            format!(
+                "the configured deployment did not pass its check, so nothing was sent: {}",
+                error_text(&e)
+            )
         })
     };
     let send = || async {
@@ -611,9 +694,9 @@ pub async fn stake_with_client(
                         tx: u.tx_hash,
                         nonce: u.nonce,
                         staked_before: before,
-                        why: format!("{e:#}"),
+                        why: error_text(&e),
                     },
-                    None => SendFailure::Refused(format!("{e:#}")),
+                    None => SendFailure::Refused(error_text(&e)),
                 }
             })
     };
@@ -667,8 +750,9 @@ pub async fn stake_with_client(
                 .add_log(LogLevel::Warn, format!("Stake not confirmed: {why}."));
             let (state, client) = (state.clone(), client.clone());
             tokio::spawn(async move {
+                let first_replaced = std::sync::Mutex::new(None);
                 let found = resolve_pending(&state, amount, tx, PENDING, || {
-                    probe_pending(&client, tx, nonce, staked_before, amount)
+                    probe_pending(&client, tx, nonce, staked_before, amount, &first_replaced)
                 })
                 .await;
                 if found == PendingCheck::Landed {
@@ -853,14 +937,108 @@ mod tests {
             .unwrap()
             .contains("is sending its fulfil"));
         s.active_jobs.clear();
+        // A release note on a job no longer listed is stale: it holds nothing.
         s.set_job_note(B256::repeat_byte(3), JobNoteKind::Release, "releasing");
+        assert_eq!(s.stake_hold_reason(), None);
+        s.active_jobs.push(job(3, MinerJobStatus::Queued));
         assert!(s
             .stake_hold_reason()
             .unwrap()
             .contains("is sending its release"));
+        s.active_jobs.clear();
+        s.kept_locks.push(job(3, MinerJobStatus::Queued));
+        assert!(s
+            .stake_hold_reason()
+            .unwrap()
+            .contains("is sending its release"));
+        s.kept_locks.clear();
         s.clear_job_notes(B256::repeat_byte(3));
         s.set_job_note(B256::repeat_byte(4), JobNoteKind::Claim, "claiming");
         assert_eq!(s.stake_hold_reason(), None);
+    }
+
+    /// An offer stands up to the timeout, and only `y` confirms it.
+    #[test]
+    fn an_offer_stands_until_its_timeout_and_only_y_confirms() {
+        let t0 = Instant::now();
+        assert!(offer_stands(t0, t0));
+        assert!(offer_stands(t0, t0 + CONFIRM_TIMEOUT));
+        assert!(!offer_stands(
+            t0,
+            t0 + CONFIRM_TIMEOUT + Duration::from_millis(1)
+        ));
+        assert!(is_confirm_key('y') && is_confirm_key('Y'));
+        assert!(!is_confirm_key('s') && !is_confirm_key('S'));
+    }
+
+    /// A nonce found taken fails the pending stake only when a later look, some blocks on, still
+    /// finds it taken and the staked total at that block has not risen: one answer (which a lagging
+    /// replica can give for a stake that landed) is not enough.
+    #[test]
+    fn a_replaced_stake_fails_only_when_confirmed_blocks_later() {
+        let mut first = None;
+        assert_eq!(
+            replaced_verdict(&mut first, 100, Some(false)),
+            PendingCheck::Unknown
+        );
+        assert_eq!(first, Some(100));
+        // Too soon after the first: still unknown, and the first block is kept.
+        let soon = 100 + REPLACED_CONFIRM_BLOCKS - 1;
+        assert_eq!(
+            replaced_verdict(&mut first, soon, Some(false)),
+            PendingCheck::Unknown
+        );
+        assert_eq!(first, Some(100));
+        // The total could not be read at the head: unknown.
+        let later = 100 + REPLACED_CONFIRM_BLOCKS;
+        assert_eq!(
+            replaced_verdict(&mut first, later, None),
+            PendingCheck::Unknown
+        );
+        assert!(matches!(
+            replaced_verdict(&mut first, later, Some(false)),
+            PendingCheck::Failed(_)
+        ));
+        // A total that rose means it landed, at any look.
+        let mut first = None;
+        assert_eq!(
+            replaced_verdict(&mut first, 7, Some(true)),
+            PendingCheck::Landed
+        );
+        assert_eq!(first, None);
+    }
+
+    /// With no staked total from before the send, a `Replaced` answer never counts toward
+    /// `Failed`: however many looks and blocks, the stake stays unknown (pending).
+    #[test]
+    fn a_replaced_stake_with_no_total_before_never_fails() {
+        assert_eq!(total_rose_by(None, Some(500 * H), 100 * H), None);
+        assert_eq!(total_rose_by(Some(H), None, 100 * H), None);
+        assert_eq!(total_rose_by(Some(H), Some(H), 100 * H), Some(false));
+        assert_eq!(total_rose_by(Some(H), Some(101 * H), 100 * H), Some(true));
+        let mut first = None;
+        for head in [
+            100,
+            100 + REPLACED_CONFIRM_BLOCKS,
+            100 + 10 * REPLACED_CONFIRM_BLOCKS,
+        ] {
+            let rose = total_rose_by(None, None, 100 * H);
+            assert_eq!(
+                replaced_verdict(&mut first, head, rose),
+                PendingCheck::Unknown
+            );
+        }
+    }
+
+    /// A stake error from the RPC reaches the dashboard with no terminal escapes and no RPC key.
+    #[test]
+    fn stake_error_text_is_cleaned() {
+        let e = anyhow::anyhow!("server said \u{1b}]52;c;QUFB\u{7}")
+            .context("error sending request for url (https://rpc.example/v2/SECRETKEY)");
+        let text = error_text(&e);
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+        assert!(!text.contains("SECRETKEY"), "{text}");
+        assert!(text.contains("https://rpc.example/…"), "{text}");
     }
 
     /// A deployment check that passes at once.

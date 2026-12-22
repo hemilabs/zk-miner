@@ -53,7 +53,7 @@ impl WitnessRuntime {
 
     pub(crate) fn attach_brain(
         &self,
-        _held: mpsc::UnboundedSender<(B256, u128, u64)>,
+        _held: mpsc::UnboundedSender<(B256, u128, u64, &'static str)>,
         _done: mpsc::UnboundedSender<B256>,
     ) {
     }
@@ -98,6 +98,7 @@ impl WitnessRuntime {
         _inline_needing: usize,
         _max_concurrent: usize,
         _busy: Vec<String>,
+        _busy_sp1: Vec<String>,
     ) {
     }
 

@@ -196,6 +196,11 @@ impl Spec {
             caller: self.caller,
             execute_ms_per_po2: Some(5),
             elf_sha256: Some(sha256(&elf(self.elf))),
+            proof_system_id: zkminer_witness::bundle::risc0_groth16_proof_system_id(),
+            proof_nonce: None,
+            max_guest_cycles: None,
+            execute_peak_bytes: None,
+            guest_memory_limit: None,
         }
     }
 }

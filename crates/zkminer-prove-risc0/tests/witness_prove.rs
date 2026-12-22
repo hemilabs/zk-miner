@@ -175,6 +175,8 @@ fn bundle(dir: &Path, w: &[u8], prefix: &[u8], journal: &[u8]) -> WitnessProve {
         w_len: w.len() as u64,
         expect_journal_sha256: sha256(journal),
         segment_dir: segments(dir).to_str().unwrap().to_string(),
+        proof_nonce: None,
+        max_cycles: None,
     }
 }
 

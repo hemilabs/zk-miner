@@ -67,6 +67,10 @@ pub(crate) struct EnvOverride {
     pub variable: &'static str,
     pub key: &'static str,
     pub value: bool,
+    /// The variable holds a value that is not a yes/no word, which still decides the key (the
+    /// miner reads `ZKMINER_SP1_METAL` so: SP1 Metal off).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
 }
 
 /// A dangerous override set.
@@ -331,17 +335,22 @@ pub(crate) fn report(
             } else {
                 Source::Default
             };
-            if let Some((o, v)) = env.iter().find(|(o, _)| o.key == dotted) {
-                note = Some(format!(
-                    "{}={} overrides {}",
-                    o.name,
-                    if *v { "on" } else { "off" },
-                    match &value {
-                        serde_json::Value::Null => "the unset key".to_string(),
-                        other => format!("the {} value {other}", source.label()),
-                    }
-                ));
-                value = serde_json::Value::Bool(*v);
+            if let Some(a) = env.iter().find(|a| a.over.key == dotted) {
+                let was = match &value {
+                    serde_json::Value::Null => "the unset key".to_string(),
+                    other => format!("the {} value {other}", source.label()),
+                };
+                let on = if a.value { "on" } else { "off" };
+                note = Some(if a.unreadable {
+                    format!(
+                        "{} holds a value that is not a yes/no word, which the miner reads as \
+                         {on}: it overrides {was}",
+                        a.over.name
+                    )
+                } else {
+                    format!("{}={on} overrides {was}", a.over.name)
+                });
+                value = serde_json::Value::Bool(a.value);
                 source = Source::Env;
             }
             values.push(Entry {
@@ -370,10 +379,11 @@ pub(crate) fn report(
         key_issues,
         env_overrides: env
             .iter()
-            .map(|(o, v)| EnvOverride {
-                variable: o.name,
-                key: o.key,
-                value: *v,
+            .map(|a| EnvOverride {
+                variable: a.over.name,
+                key: a.over.key,
+                value: a.value,
+                unreadable: a.unreadable,
             })
             .collect(),
         dangerous_overrides: zkminer_config::env::active_dangerous_overrides_with(get)
@@ -456,10 +466,15 @@ pub(crate) fn text(r: &Report) -> Vec<String> {
         lines.push("Environment overrides of config keys:".to_string());
         lines.extend(r.env_overrides.iter().map(|o| {
             format!(
-                "  {}={} overrides {}",
+                "  {}={} overrides {}{}",
                 o.variable,
                 if o.value { "on" } else { "off" },
-                o.key
+                o.key,
+                if o.unreadable {
+                    " (its value is not a yes/no word, which the miner reads as off)"
+                } else {
+                    ""
+                }
             )
         }));
     }
@@ -490,7 +505,11 @@ pub fn run(config_path: Option<&Path>, json: bool) -> Result<()> {
         Some(p) => Some(toml::from_str::<toml::Table>(&std::fs::read_to_string(p)?)?),
         None => None,
     };
-    let r = report(&config, file.as_ref(), &|name| std::env::var(name).ok())?;
+    // A value that is not UTF-8 is read as the miner reads it (`discovery::sp1_metal_switch`):
+    // lossily, so it is an unreadable value, not an unset one.
+    let r = report(&config, file.as_ref(), &|name| {
+        std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
+    })?;
     if json {
         println!("{}", serde_json::to_string_pretty(&r)?);
     } else {
@@ -653,5 +672,38 @@ mod tests {
         assert_eq!(first["key"], "chain.rpc_url");
         assert_eq!(first["source"], "default");
         assert_eq!(v["deployment"]["verdict"], "builtin");
+    }
+
+    /// An unreadable ZKMINER_SP1_METAL is shown as the miner reads it: Metal off, from the
+    /// environment, whatever the file says; and it is listed among the overrides.
+    #[test]
+    fn an_unreadable_sp1_metal_shows_metal_off() {
+        let (c, f) = parse(
+            "[chain]\nchain_id = 743111\nrpc_url = \"https://testnet.rpc.hemi.network/rpc\"\n\
+             [prover]\nsp1_metal = true\n",
+        );
+        let env = |name: &str| (name == "ZKMINER_SP1_METAL").then(|| "enable".to_string());
+        let r = report(&c, Some(&f), &env).unwrap();
+        let m = entry(&r, "prover.sp1_metal");
+        assert_eq!((m.source, m.value.clone()), (Source::Env, false.into()));
+        assert!(
+            m.note.as_deref().unwrap().contains("not a yes/no word"),
+            "{m:?}"
+        );
+        assert_eq!(r.env_overrides.len(), 1);
+        assert!(r.env_overrides[0].unreadable && !r.env_overrides[0].value);
+        let shown = text(&r).join("\n");
+        assert!(
+            shown.contains("ZKMINER_SP1_METAL=off overrides prover.sp1_metal (its value"),
+            "{shown}"
+        );
+        // The miner's own reading of the same value agrees.
+        let miner = zkminer_prover_protocol::Sp1MetalSwitch::resolve(
+            Some("enable"),
+            Some(true),
+            None,
+            None,
+        );
+        assert!(!miner.enabled);
     }
 }

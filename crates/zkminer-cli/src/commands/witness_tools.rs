@@ -200,14 +200,44 @@ pub fn printable(s: &str) -> String {
     out
 }
 
-/// The proof system by name (`risc0`, the only one witness jobs are served on in Phase 1) or id.
+/// The proof system by name (`risc0` for `risczero.groth16.v1`, `sp1` for `sp1.groth16.v1`, or any
+/// proof system's label, e.g. `risczero.keccak-stark.v1.r2`) or id.
 pub fn parse_proof_system(s: &str) -> Result<B256> {
+    use zkminer_chain::auction::ProofSystem;
     match s {
-        "risc0" | "risczero.groth16.v1" => Ok(zkminer_chain::auction::risc_zero_groth16_v1_id()),
-        _ => s
-            .parse()
-            .with_context(|| format!("{s:?}: a proof system is `risc0` or a 0x… 32-byte id")),
+        "risc0" => Ok(ProofSystem::Risc0Groth16.id()),
+        "sp1" => Ok(ProofSystem::Sp1Groth16.id()),
+        _ => match ProofSystem::ALL.into_iter().find(|p| p.label() == s) {
+            Some(p) => Ok(p.id()),
+            None => s.parse().with_context(|| {
+                format!(
+                    "{s:?}: a proof system is `risc0`, `sp1`, a proof system's label or a 0x… 32-byte id"
+                )
+            }),
+        },
     }
+}
+
+/// Whether `proof_system_id` is `sp1.groth16.v1`, the one proof system whose witness jobs may
+/// carry the SP1 proof-nonce marker (the miner serves no other).
+fn is_sp1_groth16(proof_system_id: B256) -> bool {
+    proof_system_id == zkminer_chain::auction::sp1_groth16_v1_id()
+}
+
+/// `journalFields` with the SP1 proof-nonce marker in slot 0 and, for FIELDS, the header's range
+/// `(offset 0, length H)` in slot 1. The statement is the whole journal (no prefix), so `H` may run
+/// to the journal cap.
+fn nonce_journal_fields(header_len: Option<usize>) -> Result<B256> {
+    let mut w = [0u8; 32];
+    if let Some(h) = header_len {
+        // The plain layout's checks (non-empty, whole words, within the cap), then the range moved to
+        // slot 1 behind the marker.
+        let plain =
+            journal_fields_for_header(h, false).map_err(|e| anyhow::anyhow!("the header: {e}"))?;
+        w[4..8].copy_from_slice(&plain.0[..4]);
+    }
+    w[..4].copy_from_slice(&PROOF_NONCE_MARKER.to_be_bytes());
+    Ok(B256::from(w))
 }
 
 /// How a job binds its journal (plan §7.2).
@@ -217,6 +247,11 @@ pub struct BindingSpec {
     /// The journal-prefix marker (the default for open risc0 witness jobs).
     #[serde(default = "yes")]
     pub prefix: bool,
+    /// The SP1 proof-nonce marker instead of the journal-prefix marker (`sp1.groth16.v1` only): the
+    /// proof carries `getProofNonce(jobId, prover)` in its seal, the guest's input is `W` alone, and
+    /// FULL and FIELDS apply to the whole journal. `prefix` is then off.
+    #[serde(default)]
+    pub proof_nonce: bool,
     /// FIELDS over the whole header: each word `type:value` (`zkminer_witness::requester::parse_word`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<Vec<String>>,
@@ -259,6 +294,9 @@ pub struct JobSpec {
 pub struct ComputedBinding {
     pub mode: &'static str,
     pub prefix: bool,
+    /// The SP1 proof-nonce marker.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub proof_nonce: bool,
     pub journal_fields: B256,
     pub expected_journal_hash: B256,
     /// FIELDS: the pinned header's length `H` (32 × the words).
@@ -272,21 +310,35 @@ pub fn compute_binding(
     proof_system_id: B256,
     program_id: B256,
 ) -> Result<ComputedBinding> {
+    if b.proof_nonce && !is_sp1_groth16(proof_system_id) {
+        bail!(
+            "the proof-nonce marker is SP1's: witness jobs carry it on sp1.groth16.v1 only (give --proof-system sp1)"
+        );
+    }
+    // The nonce marker takes slot 0, so a job has one marker or none.
+    let prefix = b.prefix && !b.proof_nonce;
     let marker_only = || {
         let mut w = [0u8; 32];
-        if b.prefix {
+        if prefix {
             w[..4].copy_from_slice(&JOURNAL_PREFIX_MARKER.to_be_bytes());
+        } else if b.proof_nonce {
+            w[..4].copy_from_slice(&PROOF_NONCE_MARKER.to_be_bytes());
         }
         B256::from(w)
     };
     match (&b.header, &b.full_statement, b.none) {
         (Some(words), None, false) => {
             let header = encode_words(words).map_err(anyhow::Error::msg)?;
-            let fields = journal_fields_for_header(header.len(), b.prefix)
-                .map_err(|e| anyhow::anyhow!("the header: {e}"))?;
+            let fields = if b.proof_nonce {
+                nonce_journal_fields(Some(header.len()))?
+            } else {
+                journal_fields_for_header(header.len(), prefix)
+                    .map_err(|e| anyhow::anyhow!("the header: {e}"))?
+            };
             Ok(ComputedBinding {
                 mode: "fields",
-                prefix: b.prefix,
+                prefix,
+                proof_nonce: b.proof_nonce,
                 journal_fields: fields,
                 expected_journal_hash: keccak256(&header),
                 header_bytes: Some(header.len()),
@@ -294,7 +346,7 @@ pub fn compute_binding(
         }
         (None, Some(hex), false) => {
             let statement = parse_hex(hex).context("full_statement")?;
-            let cap = if b.prefix {
+            let cap = if prefix {
                 MAX_STATEMENT_BYTES_WITH_PREFIX
             } else {
                 MAX_JOURNAL_BYTES
@@ -307,7 +359,8 @@ pub fn compute_binding(
             }
             Ok(ComputedBinding {
                 mode: "full",
-                prefix: b.prefix,
+                prefix,
+                proof_nonce: b.proof_nonce,
                 journal_fields: marker_only(),
                 expected_journal_hash: full_hash(proof_system_id, program_id, &statement),
                 header_bytes: None,
@@ -315,7 +368,8 @@ pub fn compute_binding(
         }
         (None, None, true) => Ok(ComputedBinding {
             mode: "none",
-            prefix: b.prefix,
+            prefix,
+            proof_nonce: b.proof_nonce,
             journal_fields: marker_only(),
             expected_journal_hash: B256::ZERO,
             header_bytes: None,
@@ -390,9 +444,11 @@ pub struct WordCheck {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BindingReport {
-    /// `fields`, `full`, `none`, or `sp1-proof-nonce` (not served for witness jobs).
+    /// `fields`, `full`, `none`, or `unknown` (no `expectedJournalHash` given).
     pub mode: &'static str,
     pub prefix: bool,
+    /// The SP1 proof-nonce marker: the statement is the whole journal.
+    pub proof_nonce: bool,
     pub slots: Vec<FieldsSlot>,
     pub statement_bytes: usize,
     /// Statement bytes the router's hash covers, and those it leaves free (FULL: all, NONE: none).
@@ -409,6 +465,17 @@ pub struct BindingReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_hash_matches: Option<bool>,
     pub warnings: Vec<String>,
+    /// `binding check --witness`: the guest input's hash as a bundle records it, `sha256(prefix ‖ W)`
+    /// under the journal-prefix marker, else `sha256(W)` (the proof-nonce marker has no prefix).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_sha256: Option<B256>,
+    /// Under the proof-nonce marker, with the job, prover, chain and router given:
+    /// `getProofNonce(jobId, prover)`, the word the seal's `[68..100]` must equal...
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proof_nonce_word: Option<B256>,
+    /// ...and the limbs the proof is made with (`with_proof_nonce`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proof_nonce_limbs: Option<[u32; 4]>,
     /// The mode is known, the router would accept the binding at submit (NONE: assigned), the
     /// header's length is known and within the statement, no header byte is free, no range ends past
     /// the statement, and the expected hash matched.
@@ -436,15 +503,17 @@ pub struct CheckInput<'a> {
 pub fn check_binding(c: &CheckInput<'_>) -> BindingReport {
     let m = marker(c.journal_fields);
     let prefix = m == Some(JOURNAL_PREFIX_MARKER);
+    // Under the SP1 proof-nonce marker the statement is the whole journal: FULL, FIELDS and NONE
+    // read as without a marker, and the seal's nonce word binds the proof to the job and prover.
+    let proof_nonce = m == Some(PROOF_NONCE_MARKER);
     let slots = fields_slots(c.journal_fields);
     let fields = clear_marker(c.journal_fields);
     let mut warnings = Vec::new();
     // Without the expected hash, FULL and NONE look the same and nothing can be matched: never
     // assume one.
-    let mode = match (m, c.expected_journal_hash) {
-        (Some(PROOF_NONCE_MARKER), _) => "sp1-proof-nonce",
-        (_, None) => "unknown",
-        (_, Some(h)) if h == B256::ZERO => "none",
+    let mode = match c.expected_journal_hash {
+        None => "unknown",
+        Some(h) if h == B256::ZERO => "none",
         _ if fields == B256::ZERO => "full",
         _ => "fields",
     };
@@ -512,10 +581,6 @@ pub fn check_binding(c: &CheckInput<'_>) -> BindingReport {
                     .into(),
             );
         }
-        "sp1-proof-nonce" => {
-            ok = false;
-            warnings.push("the SP1 proof-nonce marker: SP1 witness jobs are not served until Phase 2 (plan §7.2)".into());
-        }
         "none" => warnings.push(
             "NONE binds nothing: allowed only with assignedProver, as bilateral trust (plan §7.2)".into(),
         ),
@@ -537,15 +602,42 @@ pub fn check_binding(c: &CheckInput<'_>) -> BindingReport {
                 .into(),
         );
     }
+    if proof_nonce {
+        if is_sp1_groth16(c.proof_system_id) {
+            warnings.push(
+                "the SP1 proof-nonce marker: the proof must carry getProofNonce(jobId, prover) in its seal \
+                 (seal[68..100]), the guest's input is W alone, and the binding applies to the whole journal \
+                 (plan §7.2)"
+                    .into(),
+            );
+        } else {
+            ok = false;
+            warnings.push(
+                "the proof-nonce marker on a job that is not sp1.groth16.v1: no miner serves it as a witness job"
+                    .into(),
+            );
+        }
+    }
+    // The statement's cap for this layout, the one `compute_binding` uses: the journal cap, less the
+    // 64-byte prefix under the prefix marker.
+    let limit = if prefix {
+        MAX_STATEMENT_BYTES_WITH_PREFIX
+    } else {
+        MAX_JOURNAL_BYTES
+    };
+    if mode == "full" && len > limit {
+        // FULL fixes the whole statement, so every journal of the job is over the cap: the router
+        // refuses every fulfil (JournalTooLarge) and the job can never be settled.
+        ok = false;
+        warnings.push(format!(
+            "a {len}-byte statement is over the {limit}-byte limit for this layout: under FULL every journal \
+             of this job is over the router's journal cap, so no fulfil can ever succeed"
+        ));
+    }
     if mode == "fields" {
         if slots.first().is_some_and(|s| s.offset != 0) || !slots.iter().any(|s| s.offset == 0) {
             warnings.push("no range starts at offset 0: pin the header where no witness can move it (plan §7.2)".into());
         }
-        let limit = if prefix {
-            MAX_STATEMENT_BYTES_WITH_PREFIX
-        } else {
-            MAX_JOURNAL_BYTES
-        };
         if let Some(s) = slots.iter().find(|s| s.end() > limit) {
             ok = false;
             warnings.push(format!(
@@ -609,6 +701,7 @@ pub fn check_binding(c: &CheckInput<'_>) -> BindingReport {
     BindingReport {
         mode,
         prefix,
+        proof_nonce,
         slots,
         statement_bytes: len,
         pinned: ranges(runs(&mask, true)),
@@ -617,9 +710,56 @@ pub fn check_binding(c: &CheckInput<'_>) -> BindingReport {
         header_free,
         words,
         expected_hash_matches,
+        input_sha256: None,
+        proof_nonce_word: None,
+        proof_nonce_limbs: None,
         warnings,
         ok,
     }
+}
+
+/// The SP1 proof nonce of `job_id` locked by `prover` on `router` (the router proxy) of `chain_id`
+/// (`getProofNonce`): the 32-byte word a nonce-marker job's seal carries at `[68..100]`, and the
+/// limbs its proof is made with.
+pub fn proof_nonce_of(
+    chain_id: u64,
+    router: Address,
+    job_id: B256,
+    prover: Address,
+) -> (B256, [u32; 4]) {
+    let (nonce, limbs) = zkminer_chain::binding::proof_nonce(chain_id, router, job_id, prover);
+    (B256::from(nonce.to_be_bytes::<32>()), limbs)
+}
+
+/// The guest input's hash for `W` as the miner executes and proves it: `sha256(abi.encode(jobId,
+/// prover) ‖ W)` under the journal-prefix marker, else `sha256(W)` (no prefix: the proof-nonce
+/// marker carries the job in the seal instead). The prefix needs the job and the prover.
+pub fn guest_input_sha256(
+    journal_fields: B256,
+    job_id: Option<B256>,
+    prover: Option<Address>,
+    w: &[u8],
+) -> Result<B256> {
+    let prefix = if marker(journal_fields) == Some(JOURNAL_PREFIX_MARKER) {
+        let (Some(job), Some(prover)) = (job_id, prover) else {
+            bail!(
+                "a journal-prefix job's input is abi.encode(jobId, prover) ‖ W: give --job-id (the id the router assigned at submit, or a descriptor file that names its jobId) and --prover"
+            );
+        };
+        Some(zkminer_witness::binding::journal_prefix(job, prover))
+    } else {
+        None
+    };
+    let (h, _) = zkminer_witness::binding::input_sha256(prefix.as_ref(), w)
+        .context("hashing the guest input")?;
+    Ok(h)
+}
+
+/// `W` from `path`: its raw bytes, as the miner hashes them and the guest reads them. Never decoded
+/// as hex ([`read_bytes_file`] is for envelopes, journals and statements): W is arbitrary builder
+/// output, so a W whose bytes happen to read as `0x…` text is still those bytes.
+pub fn read_witness_file(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).with_context(|| format!("reading {}", path.display()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -825,8 +965,8 @@ pub fn binding_compute(
         );
     } else {
         println!(
-            "mode:                {} (journal-prefix marker: {})",
-            c.mode, c.prefix
+            "mode:                {} (journal-prefix marker: {}, proof-nonce marker: {})",
+            c.mode, c.prefix, c.proof_nonce
         );
         println!("journalFields:       {}", c.journal_fields);
         println!("expectedJournalHash: {}", c.expected_journal_hash);
@@ -863,6 +1003,15 @@ pub struct CheckArgs {
     pub header_bytes: Option<usize>,
     /// The job's assigned prover (a NONE binding fails without one; default the descriptor's).
     pub assigned: Option<Address>,
+    /// `W`: the file's raw bytes (never decoded as hex), for the guest input's hash.
+    pub witness: Option<PathBuf>,
+    /// The job (default: the `jobId` the descriptor file names; never the id `zkminer simulate`
+    /// makes up for a file without one) and the prover, for the prefix and the proof nonce.
+    pub job_id: Option<B256>,
+    pub prover: Option<Address>,
+    /// The HemiProve chain and router proxy, for the proof nonce.
+    pub chain_id: Option<u64>,
+    pub router: Option<Address>,
     pub json: bool,
 }
 
@@ -916,7 +1065,7 @@ pub fn binding_check(a: CheckArgs) -> Result<()> {
         .assigned
         .or(d.as_ref().map(|d| d.assigned_prover))
         .unwrap_or(Address::ZERO);
-    let report = check_binding(&CheckInput {
+    let mut report = check_binding(&CheckInput {
         journal_fields,
         expected_journal_hash: expected,
         proof_system_id: psid,
@@ -926,12 +1075,34 @@ pub fn binding_check(a: CheckArgs) -> Result<()> {
         words: &a.words,
         assigned_prover: assigned,
     });
+    // Only a real job id: `--job-id`, or a `jobId` the descriptor file names. The id `zkminer
+    // simulate` makes up for a file without one ([`DescriptorFile::job_id_or_default`]) is never a
+    // real job's, and a prefix or a proof nonce derived from it would match no job on chain (a seal
+    // built with its nonce reverts after the fulfil's gas is spent).
+    let job_id = a.job_id.or(d.as_ref().and_then(|d| d.job_id));
+    if let Some(p) = &a.witness {
+        let w = read_witness_file(p)?;
+        report.input_sha256 = Some(guest_input_sha256(journal_fields, job_id, a.prover, &w)?);
+    }
+    if report.proof_nonce {
+        match (a.chain_id, a.router, job_id, a.prover) {
+            (Some(chain), Some(router), Some(job), Some(prover)) => {
+                let (word, limbs) = proof_nonce_of(chain, router, job, prover);
+                report.proof_nonce_word = Some(word);
+                report.proof_nonce_limbs = Some(limbs);
+            }
+            _ if a.chain_id.is_some() || a.router.is_some() || a.prover.is_some() => bail!(
+                "the proof nonce needs --chain-id, --router, --prover and the real job id (--job-id, the id the router assigned at submit, or a descriptor file that names its jobId)"
+            ),
+            _ => {}
+        }
+    }
     if a.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "mode {} (journal-prefix marker: {}), statement {} bytes",
-            report.mode, report.prefix, report.statement_bytes
+            "mode {} (journal-prefix marker: {}, proof-nonce marker: {}), statement {} bytes",
+            report.mode, report.prefix, report.proof_nonce, report.statement_bytes
         );
         for s in &report.slots {
             println!("slot {}: bytes {}..{}", s.index, s.offset, s.end());
@@ -979,6 +1150,12 @@ pub fn binding_check(a: CheckArgs) -> Result<()> {
         if let Some(m) = report.expected_hash_matches {
             println!("expectedJournalHash matches this statement: {m}");
         }
+        if let Some(h) = report.input_sha256 {
+            println!("guest input sha256: {h}");
+        }
+        if let (Some(w), Some(l)) = (report.proof_nonce_word, report.proof_nonce_limbs) {
+            println!("proof nonce (seal[68..100]): {w}, limbs {l:?}");
+        }
         print_warnings(&report);
     }
     if !report.ok {
@@ -1008,6 +1185,7 @@ mod tests {
             header: Some(words()),
             full_statement: None,
             none: false,
+            proof_nonce: false,
         };
         let c = compute_binding(&b, parse_proof_system("risc0").unwrap(), B256::ZERO).unwrap();
         assert_eq!(c.header_bytes, Some(160));
@@ -1113,6 +1291,7 @@ mod tests {
             header: None,
             full_statement: Some(format!("0x{}", alloy::hex::encode(&statement))),
             none: false,
+            proof_nonce: false,
         };
         let c = compute_binding(&b, psid, pid).unwrap();
         assert_eq!(c.journal_fields, B256::ZERO);
@@ -1141,6 +1320,7 @@ mod tests {
                 header: None,
                 full_statement: None,
                 none: true,
+                proof_nonce: false,
             },
             psid,
             pid,
@@ -1148,12 +1328,13 @@ mod tests {
         .unwrap();
         assert_eq!(none.expected_journal_hash, B256::ZERO);
         assert_eq!(marker(none.journal_fields), Some(JOURNAL_PREFIX_MARKER));
-        // The SP1 proof-nonce marker is not served.
+        // The SP1 proof-nonce marker on a risc0 job: the router refuses it at submit, and no miner
+        // serves it.
         let mut nonce = [0u8; 32];
         nonce[..4].copy_from_slice(&PROOF_NONCE_MARKER.to_be_bytes());
         let r = check_binding(&CheckInput {
             journal_fields: B256::from(nonce),
-            expected_journal_hash: Some(B256::repeat_byte(1)),
+            expected_journal_hash: Some(full_hash(psid, pid, &statement)),
             proof_system_id: psid,
             program_id: pid,
             statement: &statement,
@@ -1161,14 +1342,31 @@ mod tests {
             words: &[],
             assigned_prover: Address::ZERO,
         });
-        assert!(!r.ok && r.mode == "sp1-proof-nonce");
+        assert!(r.proof_nonce && !r.ok, "{:?}", r.warnings);
+        assert!(r
+            .warnings
+            .iter()
+            .any(|w| w.contains("InvalidJournalBinding(6)")));
+        assert!(compute_binding(
+            &BindingSpec {
+                prefix: false,
+                header: None,
+                full_statement: Some("0x00".into()),
+                none: false,
+                proof_nonce: true,
+            },
+            psid,
+            pid
+        )
+        .is_err());
         // Exactly one binding form.
         assert!(compute_binding(
             &BindingSpec {
                 prefix: true,
                 header: Some(words()),
                 full_statement: None,
-                none: true
+                none: true,
+                proof_nonce: false,
             },
             psid,
             pid
@@ -1212,6 +1410,34 @@ mod tests {
             words,
             assigned_prover: assigned,
         })
+    }
+
+    /// A FULL binding over a statement past its layout's cap can never be fulfilled: the check fails
+    /// it, at the caps `compute_binding` uses (less the prefix under the prefix marker).
+    #[test]
+    fn a_full_binding_over_the_journal_cap_fails() {
+        let risc0 = parse_proof_system("risc0").unwrap();
+        let mut prefixed = [0u8; 32];
+        prefixed[..4].copy_from_slice(&JOURNAL_PREFIX_MARKER.to_be_bytes());
+        let prefixed = B256::from(prefixed);
+        for (fields, cap) in [
+            (prefixed, MAX_STATEMENT_BYTES_WITH_PREFIX),
+            (B256::ZERO, MAX_JOURNAL_BYTES),
+        ] {
+            for (len, fits) in [(cap, true), (cap + 1, false)] {
+                let statement = vec![7u8; len];
+                let hash = full_hash(risc0, B256::ZERO, &statement);
+                let r = check(fields, Some(hash), &statement, Some(32), &[], Address::ZERO);
+                assert_eq!(r.mode, "full");
+                assert_eq!(r.ok, fits, "{len}: {:?}", r.warnings);
+                assert_eq!(
+                    r.warnings.iter().any(|w| w.contains("journal cap")),
+                    !fits,
+                    "{len}: {:?}",
+                    r.warnings
+                );
+            }
+        }
     }
 
     #[test]
@@ -1447,6 +1673,100 @@ mod tests {
     }
 
     #[test]
+    fn binding_check_takes_only_a_real_job_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = dir.path().join("w.bin");
+        std::fs::write(&w, b"witness").unwrap();
+        let marker_only = |m: u32| {
+            let mut f = [0u8; 32];
+            f[..4].copy_from_slice(&m.to_be_bytes());
+            B256::from(f)
+        };
+        let file = |name: &str, psid: B256, m: u32, job_id: Option<B256>| {
+            let d = DescriptorFile {
+                schema: DESCRIPTOR_FILE_SCHEMA,
+                job_id,
+                caller: None,
+                program_id: B256::repeat_byte(3),
+                proof_system_id: psid,
+                callback_contract: Address::ZERO,
+                assigned_prover: Address::ZERO,
+                tag: B256::ZERO,
+                input_data: Bytes::new(),
+                callback_extra_data: Bytes::new(),
+                extra_verifier_data: Bytes::new(),
+                expected_journal_hash: B256::repeat_byte(1),
+                journal_fields: marker_only(m),
+            };
+            let path = dir.path().join(name);
+            std::fs::write(&path, serde_json::to_string(&d).unwrap()).unwrap();
+            path
+        };
+        let args = |descriptor: PathBuf, proof_system: &str| CheckArgs {
+            descriptor: Some(descriptor),
+            journal_fields: None,
+            expected_journal_hash: None,
+            program_id: None,
+            proof_system: proof_system.to_string(),
+            words: Vec::new(),
+            journal: None,
+            statement: Some("0x01".to_string()),
+            header_bytes: None,
+            assigned: None,
+            witness: None,
+            job_id: None,
+            prover: Some(Address::repeat_byte(0xb0)),
+            chain_id: None,
+            router: None,
+            json: true,
+        };
+        // Past the job id the check runs, and fails only on this made-up expected hash.
+        let past_job_id = |r: Result<()>| match r {
+            Ok(()) => {}
+            Err(e) => assert_eq!(format!("{e:#}"), "the binding check failed"),
+        };
+        let risc0 = parse_proof_system("risc0").unwrap();
+        let sp1 = parse_proof_system("sp1").unwrap();
+        // The journal-prefix input hash: a file without a jobId is refused (the id `zkminer
+        // simulate` makes up is no job's); one that names it, or --job-id, is used.
+        let unnamed = file("prefix.json", risc0, JOURNAL_PREFIX_MARKER, None);
+        let e = binding_check(CheckArgs {
+            witness: Some(w.clone()),
+            ..args(unnamed.clone(), "risc0")
+        })
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("--job-id"), "{e:#}");
+        past_job_id(binding_check(CheckArgs {
+            witness: Some(w.clone()),
+            job_id: Some(B256::repeat_byte(9)),
+            ..args(unnamed, "risc0")
+        }));
+        let named = file(
+            "prefix-named.json",
+            risc0,
+            JOURNAL_PREFIX_MARKER,
+            Some(B256::repeat_byte(9)),
+        );
+        past_job_id(binding_check(CheckArgs {
+            witness: Some(w.clone()),
+            ..args(named, "risc0")
+        }));
+        // The proof nonce: the same rule.
+        let unnamed = file("nonce.json", sp1, PROOF_NONCE_MARKER, None);
+        let nonce_args = |d: PathBuf| CheckArgs {
+            chain_id: Some(743111),
+            router: Some(Address::repeat_byte(0x44)),
+            ..args(d, "sp1")
+        };
+        let e = binding_check(nonce_args(unnamed.clone())).unwrap_err();
+        assert!(format!("{e:#}").contains("real job id"), "{e:#}");
+        past_job_id(binding_check(CheckArgs {
+            job_id: Some(B256::repeat_byte(9)),
+            ..nonce_args(unnamed)
+        }));
+    }
+
+    #[test]
     fn text_output_escapes_terminal_controls() {
         let hostile = "hemi-code://1/0x00\x1b[1A\x1b[2Kwitness job: false\x1b]52;c;Y3VybA==\x07\u{9b}31m\u{202e}txt";
         let p = printable(hostile);
@@ -1566,5 +1886,192 @@ max_guest_cycles = 16777216
         let raw = dir.path().join("a.bin");
         std::fs::write(&raw, [0u8, 0x78, 1]).unwrap();
         assert_eq!(read_bytes_file(&raw).unwrap(), vec![0, 0x78, 1]);
+    }
+
+    /// Owner decision 2: an SP1 job under the proof-nonce marker binds its whole journal (FULL and
+    /// FIELDS), exactly as the router's `_checkBinding` does, and is otherwise judged like a job
+    /// without a marker.
+    #[test]
+    fn the_sp1_proof_nonce_marker_binds_the_whole_journal() {
+        let sp1 = parse_proof_system("sp1").unwrap();
+        assert_eq!(sp1, zkminer_chain::auction::sp1_groth16_v1_id());
+        assert_eq!(parse_proof_system("sp1.groth16.v1").unwrap(), sp1);
+        let pid = B256::repeat_byte(5);
+        let (job, prover) = (B256::repeat_byte(9), Address::repeat_byte(8));
+        let descriptor = |c: &ComputedBinding| JobDescriptor {
+            programId: pid,
+            proofSystemId: sp1,
+            callbackContract: Address::ZERO,
+            assignedProver: Address::ZERO,
+            tag: B256::ZERO,
+            inputData: Bytes::new(),
+            callbackExtraData: Bytes::new(),
+            extraVerifierData: Bytes::new(),
+            expectedJournalHash: c.expected_journal_hash,
+            journalFields: c.journal_fields,
+        };
+        // FIELDS: the marker in slot 0, the header's range in slot 1, at journal offset 0.
+        let header = encode_words(&words()).unwrap();
+        let fields = BindingSpec {
+            prefix: true,
+            header: Some(words()),
+            full_statement: None,
+            none: false,
+            proof_nonce: true,
+        };
+        let c = compute_binding(&fields, sp1, pid).unwrap();
+        assert!(c.proof_nonce && !c.prefix);
+        let mut want = [0u8; 32];
+        want[..4].copy_from_slice(&PROOF_NONCE_MARKER.to_be_bytes());
+        want[4..8].copy_from_slice(&160u32.to_be_bytes());
+        assert_eq!(c.journal_fields, B256::from(want));
+        assert_eq!(
+            submit_binding_refusal(
+                c.journal_fields,
+                c.expected_journal_hash,
+                sp1,
+                Address::ZERO
+            ),
+            None
+        );
+        let mut journal = header.clone();
+        journal.extend_from_slice(b"outputs are free");
+        let d = descriptor(&c);
+        assert_eq!(
+            zkminer_chain::binding::check_statement_binding(&d, &journal, job, prover),
+            Ok(())
+        );
+        // A prefix in front of the header moves it: the router refuses that journal.
+        let mut prefixed = zkminer_witness::binding::journal_prefix(job, prover).to_vec();
+        prefixed.extend_from_slice(&journal);
+        assert!(
+            zkminer_chain::binding::check_statement_binding(&d, &prefixed, job, prover).is_err()
+        );
+        let r = check_binding(&CheckInput {
+            journal_fields: c.journal_fields,
+            expected_journal_hash: Some(c.expected_journal_hash),
+            proof_system_id: sp1,
+            program_id: pid,
+            statement: &journal,
+            header_bytes: None,
+            words: &words(),
+            assigned_prover: Address::ZERO,
+        });
+        assert!(
+            r.ok && r.proof_nonce && !r.prefix && r.mode == "fields",
+            "{:?}",
+            r.warnings
+        );
+        assert_eq!(r.pinned, vec![ByteRange { start: 0, end: 160 }]);
+        assert!(!r
+            .warnings
+            .iter()
+            .any(|w| w.contains("no journal-prefix marker")));
+        // FULL over the whole journal, up to the journal cap (no prefix room taken).
+        let full = BindingSpec {
+            prefix: false,
+            header: None,
+            full_statement: Some(format!("0x{}", alloy::hex::encode(&journal))),
+            none: false,
+            proof_nonce: true,
+        };
+        let c = compute_binding(&full, sp1, pid).unwrap();
+        assert_eq!(marker(c.journal_fields), Some(PROOF_NONCE_MARKER));
+        assert_eq!(c.expected_journal_hash, full_hash(sp1, pid, &journal));
+        let d = descriptor(&c);
+        assert_eq!(
+            zkminer_chain::binding::check_statement_binding(&d, &journal, job, prover),
+            Ok(())
+        );
+        let r = check_binding(&CheckInput {
+            journal_fields: c.journal_fields,
+            expected_journal_hash: Some(c.expected_journal_hash),
+            proof_system_id: sp1,
+            program_id: pid,
+            statement: &journal,
+            header_bytes: Some(160),
+            words: &[],
+            assigned_prover: Address::ZERO,
+        });
+        assert!(
+            r.ok && r.mode == "full" && r.free.is_empty(),
+            "{:?}",
+            r.warnings
+        );
+        let big = BindingSpec {
+            full_statement: Some(format!("0x{}", "00".repeat(MAX_JOURNAL_BYTES))),
+            ..full.clone()
+        };
+        assert!(compute_binding(&big, sp1, pid).is_ok());
+        let over = BindingSpec {
+            full_statement: Some(format!("0x{}", "00".repeat(MAX_JOURNAL_BYTES + 1))),
+            ..full
+        };
+        assert!(compute_binding(&over, sp1, pid).is_err());
+        // The marker on sp1.plonk.v1 is the router's to accept, but no miner serves it.
+        let plonk = zkminer_chain::auction::sp1_plonk_v1_id();
+        let r = check_binding(&CheckInput {
+            journal_fields: c.journal_fields,
+            expected_journal_hash: Some(full_hash(plonk, pid, &journal)),
+            proof_system_id: plonk,
+            program_id: pid,
+            statement: &journal,
+            header_bytes: Some(160),
+            words: &[],
+            assigned_prover: Address::ZERO,
+        });
+        assert!(!r.ok && r.proof_nonce);
+    }
+
+    /// Under the nonce marker the guest's input is W alone; under the prefix marker it is
+    /// `abi.encode(jobId, prover) ‖ W`. The nonce is the router's `getProofNonce`.
+    #[test]
+    fn the_input_hash_and_the_proof_nonce_follow_the_marker() {
+        use sha2::Digest;
+        let (job, prover) = (B256::repeat_byte(0x22), Address::repeat_byte(0x33));
+        let w = b"the witness".as_slice();
+        let sha = |b: &[u8]| B256::from(<[u8; 32]>::from(sha2::Sha256::digest(b)));
+        let nonce = nonce_journal_fields(None).unwrap();
+        assert_eq!(guest_input_sha256(nonce, None, None, w).unwrap(), sha(w));
+        assert_eq!(
+            guest_input_sha256(B256::ZERO, None, None, w).unwrap(),
+            sha(w)
+        );
+        let prefix = fields(32);
+        assert!(guest_input_sha256(prefix, Some(job), None, w).is_err());
+        let mut input = zkminer_witness::binding::journal_prefix(job, prover).to_vec();
+        input.extend_from_slice(w);
+        assert_eq!(
+            guest_input_sha256(prefix, Some(job), Some(prover), w).unwrap(),
+            sha(&input)
+        );
+        // W is hashed as the file's raw bytes, even when they read as 0x hex.
+        let dir = tempfile::tempdir().unwrap();
+        let hexlike = dir.path().join("w.txt");
+        std::fs::write(&hexlike, b" 0x1234\n").unwrap();
+        let raw = read_witness_file(&hexlike).unwrap();
+        assert_eq!(raw, b" 0x1234\n");
+        assert_eq!(
+            guest_input_sha256(nonce, None, None, &raw).unwrap(),
+            sha(b" 0x1234\n")
+        );
+        // Handoff §8's vector (chain 743111, router 0x1111…).
+        let (word, limbs) = proof_nonce_of(743111, Address::repeat_byte(0x11), job, prover);
+        assert_eq!(limbs, [0x18d1097b, 0x28ce9cf6, 0x1e4353ab, 0x166b4653]);
+        assert_eq!(
+            alloy::primitives::U256::from_be_bytes(word.0),
+            alloy::primitives::U256::from(0x31a212f6a33a73d8f21a9d5966b4653u128)
+        );
+        // The seal check the miner applies before a fulfil accepts exactly that word.
+        let h = zkminer_chain::deployment::pins::SP1_V6_1_0_GROTH16_VERIFIER_HASH;
+        let mut seal = vec![0u8; zkminer_chain::binding::SP1_GROTH16_SEAL_BYTES];
+        seal[..4].copy_from_slice(&h[..4]);
+        seal[68..100].copy_from_slice(&word.0);
+        let (n, _) =
+            zkminer_chain::binding::proof_nonce(743111, Address::repeat_byte(0x11), job, prover);
+        assert_eq!(
+            zkminer_chain::binding::check_sp1_seal(&seal, Some(n)),
+            Ok(())
+        );
     }
 }

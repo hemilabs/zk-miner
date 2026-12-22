@@ -40,6 +40,10 @@ zkminer-witness-sandbox = { workspace = true }
 # Finds the native executor's markers in a server binary (`executor_build`). Already in the tree.
 memchr = "2"
 
+# Windows: the miner sandboxes the witness execute; the worker only checks it runs in its AppContainer.
+[target.'cfg(windows)'.dependencies]
+zkminer-witness-winsandbox = { path = "../zkminer-witness-winsandbox" }
+
 [build-dependencies]
 sp1-build = "6.0"
 
@@ -49,6 +53,8 @@ sp1-build = "6.0"
 sp1-cuda = "6.0"
 # tests/gpu_confined.rs: a directory for the exported guest.
 tempfile = "3"
+# tests/witness_execute*.rs drive the worker's sandboxed execute through the miner's launcher.
+zkminer-prover = { workspace = true, features = ["testing"] }
 
 [[test]]
 name = "server_faults"

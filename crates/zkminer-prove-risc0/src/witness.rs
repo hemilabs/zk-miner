@@ -22,13 +22,13 @@ use anyhow::Result;
 use risc0_zkvm::ExitCode;
 use sha2::{Digest as _, Sha256};
 use zkminer_prover_protocol::{
-    ErrorKind, WitnessProve, EXECUTE_JOURNAL_MAX_BYTES, GUEST_EXIT_HALTED, GUEST_EXIT_PAUSED,
-    GUEST_EXIT_SESSION_LIMIT, GUEST_EXIT_SYSTEM_SPLIT, GUEST_EXIT_UNKNOWN,
+    ErrorKind, OutputKind, WitnessProve, EXECUTE_JOURNAL_MAX_BYTES, GUEST_EXIT_HALTED,
+    GUEST_EXIT_PAUSED, GUEST_EXIT_SESSION_LIMIT, GUEST_EXIT_SYSTEM_SPLIT, GUEST_EXIT_UNKNOWN,
 };
 
 use super::{
-    check_claim_output, groth16_proof_output, job_segment_po2, prove_session_cycle_limit,
-    prove_with_retries, sys_rand_seed, verify_program_id, KECCAK_REQUEST_CYCLES,
+    check_claim_output, job_proof, job_segment_po2, prove_session_cycle_limit, prove_with_retries,
+    sys_rand_seed, verify_program_id, JobProof, KECCAK_REQUEST_CYCLES,
 };
 
 /// The only non-empty prefix: `abi.encode(jobId, prover)`.
@@ -92,8 +92,9 @@ pub(crate) struct Divergence {
 }
 
 pub(crate) enum WitnessOutcome {
-    /// `(journal, seal, duration_secs, cycles)`, as an inline proof's.
-    Proved((Vec<u8>, Vec<u8>, f64, u64)),
+    /// As an inline proof's: the journal, the Groth16 seal (none for a Keccak STARK output), the
+    /// time and cycles, and the succinct receipt when the output wants it.
+    Proved(JobProof),
     /// The execution did not reproduce the bundle; nothing was proven.
     Diverged(Divergence),
 }
@@ -293,20 +294,29 @@ impl Drop for WipeOnDrop<'_> {
     }
 }
 
-/// The proof of a witness job (see the module docs). Errors other than a [`WitnessRefusal`] are
-/// classified exactly as an inline proof's.
+/// The proof of a witness job (see the module docs), ending in `output` as an inline proof of its
+/// proof system does. Errors other than a [`WitnessRefusal`] are classified exactly as an inline
+/// proof's.
 pub(crate) fn run_witness_proof(
     elf: &[u8],
     input_data: &[u8],
     po2: Option<u8>,
     program_id: Option<[u8; 32]>,
     witness: &WitnessProve,
+    output: OutputKind,
 ) -> Result<WitnessOutcome> {
     if !input_data.is_empty() {
         return Err(WitnessRefusal::Protocol(format!(
             "{} bytes of inline input beside a witness, whose input is read from its bundle",
             input_data.len()
         ))
+        .into());
+    }
+    // An SP1 job's: no risc0 proof carries a nonce.
+    if witness.proof_nonce.is_some() {
+        return Err(WitnessRefusal::Protocol(
+            "a proof nonce, which only an SP1 job's witness proof carries".to_string(),
+        )
         .into());
     }
     // As an inline job: bound to its programId, at a job size.
@@ -328,7 +338,8 @@ pub(crate) fn run_witness_proof(
     }
     let image_id = risc0_zkvm::Digest::from(image_id);
     // The SAME session on every attempt: an invalid-proof retry re-proves, it never re-executes.
-    prove_with_retries(|| witness_prove_once(&session, image_id)).map(WitnessOutcome::Proved)
+    prove_with_retries(|| witness_prove_once(&session, image_id, output))
+        .map(WitnessOutcome::Proved)
 }
 
 /// Execute the guest once as an inline proof of `input` at `po2` would (`run_proof_once`: the input,
@@ -412,13 +423,14 @@ fn check_witness_session(
     }))
 }
 
-/// One Groth16 proof of `session`, as `prove_with_opts` makes one after its own execution
-/// (`ProverImpl::prove_with_ctx` is `ExecutorImpl::run` then `prove_session`), checked as
-/// `run_proof_once` checks its receipt.
+/// One proof of `session` to `output`, as an inline proof makes one after its own execution
+/// (`prove_session_to`: `ProverImpl::prove_with_ctx` is `ExecutorImpl::run` then `prove_session`),
+/// checked as `run_proof_once` checks its receipts (`job_proof`).
 fn witness_prove_once(
     session: &risc0_zkvm::Session,
     image_id: risc0_zkvm::Digest,
-) -> Result<(Vec<u8>, Vec<u8>, f64, u64)> {
+    output: OutputKind,
+) -> Result<JobProof> {
     // TEST-ONLY, as in `run_proof_once`: RISC0_TEST_INJECT_INVALID=N fails the first N attempts as an
     // invalid proof, before proving (so a test sees the retries reuse the session).
     if let Ok(n) = std::env::var("RISC0_TEST_INJECT_INVALID") {
@@ -436,14 +448,20 @@ fn witness_prove_once(
     #[cfg(feature = "metal")]
     let proved = {
         let _release = crate::ReleaseOnDrop;
-        crate::groth16_wrap::prove_session(session)
+        crate::prove_session_to(session, output)
     };
     #[cfg(not(feature = "metal"))]
-    let proved = crate::groth16_wrap::prove_session(session);
+    let proved = crate::prove_session_to(session, output);
     #[cfg(not(feature = "metal"))]
     crate::release_groth16_cache_if_tight();
-    let prove_info = proved?;
-    groth16_proof_output(prove_info, image_id, start.elapsed().as_secs_f64())
+    let (prove_info, succinct) = proved?;
+    job_proof(
+        prove_info,
+        succinct,
+        image_id,
+        start.elapsed().as_secs_f64(),
+        output,
+    )
 }
 
 /// Counts the keccak requests a witness session holds, for a divergence's cycles.
@@ -1220,6 +1238,8 @@ mod tests {
             w_len: w.len() as u64,
             expect_journal_sha256: sha256(expect_journal),
             segment_dir: dir.join("segments").to_str().unwrap().to_string(),
+            proof_nonce: None,
+            max_cycles: None,
         }
     }
 
@@ -1460,8 +1480,15 @@ mod tests {
         let stale = Path::new(&witness.segment_dir).join("stale.bincode");
         std::fs::write(&stale, b"from a crashed proof").unwrap();
         let started = Instant::now();
-        let outcome =
-            run_witness_proof(FIBONACCI_ELF, &[], Some(20), Some(image), &witness).unwrap();
+        let outcome = run_witness_proof(
+            FIBONACCI_ELF,
+            &[],
+            Some(20),
+            Some(image),
+            &witness,
+            OutputKind::Groth16,
+        )
+        .unwrap();
         let WitnessOutcome::Diverged(d) = outcome else {
             panic!("proved a run whose journal is not the bundle's")
         };
@@ -1483,9 +1510,15 @@ mod tests {
         let mut prefix = [0u8; 64];
         prefix[..4].copy_from_slice(&12u32.to_le_bytes());
         witness = witness_for(dir.path(), b"ignored by fibonacci", &prefix, b"nope");
-        let WitnessOutcome::Diverged(d) =
-            run_witness_proof(FIBONACCI_ELF, &[], Some(18), Some(image), &witness).unwrap()
-        else {
+        let WitnessOutcome::Diverged(d) = run_witness_proof(
+            FIBONACCI_ELF,
+            &[],
+            Some(18),
+            Some(image),
+            &witness,
+            OutputKind::KeccakStark,
+        )
+        .unwrap() else {
             panic!("proved a diverged run")
         };
         assert_eq!(d.journal, 144u64.to_le_bytes());
@@ -1504,9 +1537,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let witness = witness_for(dir.path(), &10u32.to_le_bytes(), &[], &55u64.to_le_bytes());
         std::fs::write(&witness.input_path, 11u32.to_le_bytes()).unwrap();
-        let err = run_witness_proof(FIBONACCI_ELF, &[], Some(20), Some(image), &witness)
-            .err()
-            .expect("refused");
+        let err = run_witness_proof(
+            FIBONACCI_ELF,
+            &[],
+            Some(20),
+            Some(image),
+            &witness,
+            OutputKind::Groth16,
+        )
+        .err()
+        .expect("refused");
         let refusal = err.downcast_ref::<WitnessRefusal>().expect("typed");
         assert!(
             matches!(refusal.kind(), ErrorKind::InputMismatch),
@@ -1517,17 +1557,50 @@ mod tests {
             "nothing executed"
         );
         // Inline input beside a witness is the host's protocol error.
-        let err = run_witness_proof(FIBONACCI_ELF, &[1], Some(20), Some(image), &witness)
-            .err()
-            .expect("refused");
+        let err = run_witness_proof(
+            FIBONACCI_ELF,
+            &[1],
+            Some(20),
+            Some(image),
+            &witness,
+            OutputKind::Groth16,
+        )
+        .err()
+        .expect("refused");
+        assert!(matches!(
+            err.downcast_ref::<WitnessRefusal>().unwrap().kind(),
+            ErrorKind::ProtocolError
+        ));
+        // So is an SP1 job's proof nonce: no risc0 proof carries one.
+        let with_nonce = WitnessProve {
+            proof_nonce: Some([1, 2, 3, 4]),
+            ..witness.clone()
+        };
+        let err = run_witness_proof(
+            FIBONACCI_ELF,
+            &[],
+            Some(20),
+            Some(image),
+            &with_nonce,
+            OutputKind::Groth16,
+        )
+        .err()
+        .expect("refused");
         assert!(matches!(
             err.downcast_ref::<WitnessRefusal>().unwrap().kind(),
             ErrorKind::ProtocolError
         ));
         // And a size outside the job range, as for an inline job.
-        let err = run_witness_proof(FIBONACCI_ELF, &[], Some(15), Some(image), &witness)
-            .err()
-            .expect("refused");
+        let err = run_witness_proof(
+            FIBONACCI_ELF,
+            &[],
+            Some(15),
+            Some(image),
+            &witness,
+            OutputKind::Hybrid,
+        )
+        .err()
+        .expect("refused");
         assert!(format!("{err:#}").contains("po2 value"), "{err:#}");
     }
 

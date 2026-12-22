@@ -644,21 +644,12 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                     write_message(&mut stdout, &refused)?;
                     continue;
                 }
-                // Witness jobs are served on `risczero.groth16.v1` only (the Keccak STARK ids are
-                // inline jobs here).
-                if output != zkminer_prover_protocol::OutputKind::Groth16 {
-                    let resp = WorkerResponse::Error {
-                        request_id,
-                        kind: ErrorKind::InvalidInput,
-                        message: format!(
-                            "a witness proof ends in a Groth16 seal only, not {output:?}"
-                        ),
-                    };
-                    write_message(&mut stdout, &resp)?;
-                    continue;
-                }
+                // A witness proof ends as the job's proof system wants it, as an inline one does:
+                // Groth16 (`risczero.groth16.v1`), or the succinct receipt the Keccak STARK stage
+                // re-proves (`risczero.keccak-stark.v1.r2`, and with its Groth16 wrap the hybrid).
                 tracing::info!(
-                    "Proving witness request {request_id} ({} bytes ELF, {} bytes W, po2={po2:?})",
+                    "Proving witness request {request_id} ({} bytes ELF, {} bytes W, po2={po2:?}, \
+                     {output:?})",
                     elf.len(),
                     witness.w_len
                 );
@@ -671,23 +662,24 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 write_message(&mut stdout, &started)?;
                 // Contained as the inline arm's is: see there.
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    witness::run_witness_proof(&elf, &input_data, po2, program_id, &witness)
+                    witness::run_witness_proof(&elf, &input_data, po2, program_id, &witness, output)
                 }));
                 #[cfg(feature = "metal")]
                 let outcome_panicked = outcome.is_err();
                 let resp = match outcome {
-                    Ok(Ok(witness::WitnessOutcome::Proved((
+                    Ok(Ok(witness::WitnessOutcome::Proved(JobProof {
                         journal,
                         seal,
                         duration_secs,
                         cycles,
-                    )))) => WorkerResponse::ProofResult {
+                        succinct,
+                    }))) => WorkerResponse::ProofResult {
                         request_id,
                         journal,
                         seal,
                         duration_secs,
                         cycles,
-                        succinct: None,
+                        succinct,
                     },
                     Ok(Ok(witness::WitnessOutcome::Diverged(d))) => {
                         tracing::warn!(
@@ -2414,13 +2406,23 @@ fn prove_reporting_segments(
     let total = u32::try_from(session.segments.len()).unwrap_or(u32::MAX);
     report_stage(zkminer_prover_protocol::ProveStage::Prove, 0, total);
     session.add_hook(SegmentProgress { total });
+    prove_session_to(&session, output)
+}
+
+/// `session` proven to `output` (the inline proof after its execution, and the witness proof of the
+/// session it executed): Groth16 through the helper, or the succinct receipt the Keccak stage
+/// re-proves, returned beside the proof (and, for a hybrid, also wrapped to Groth16).
+fn prove_session_to(
+    session: &risc0_zkvm::Session,
+    output: zkminer_prover_protocol::OutputKind,
+) -> Result<(risc0_zkvm::ProveInfo, Option<risc0_zkvm::Receipt>)> {
     if !output.wants_succinct() {
         // In-process, or to a succinct receipt the Groth16 helper wraps (`groth16_wrap`).
-        return Ok((groth16_wrap::prove_session(&session)?, None));
+        return Ok((groth16_wrap::prove_session(session)?, None));
     }
     // The Keccak STARK stage re-proves the succinct receipt on the CPU unit; a hybrid also wraps
     // that same receipt to Groth16 here, while this proof's GPU state is still up.
-    let mut info = groth16_wrap::prove_session_succinct(&session)?;
+    let mut info = groth16_wrap::prove_session_succinct(session)?;
     let succinct = info.receipt.clone();
     if output.wants_groth16() {
         info.receipt = groth16_wrap::compress(&local_prover(), &succinct)?;
@@ -2655,6 +2657,19 @@ fn run_proof_once(
     // image id is the one `run_proof` computed from these ELF bytes before proving (W7-M11: it was
     // computed a second time here, per attempt).
     let image_id = verify_image_id(elf, image_id)?;
+    job_proof(prove_info, succinct, image_id, duration_secs, output)
+}
+
+/// A job proof's answer from what [`prove_session_to`] returned for `output`, every receipt checked
+/// as a job receipt is (inline and witness alike): the Groth16 seal (none for a Keccak STARK
+/// output), and the succinct receipt the Keccak stage re-proves when the output wants it.
+fn job_proof(
+    prove_info: risc0_zkvm::ProveInfo,
+    succinct: Option<risc0_zkvm::Receipt>,
+    image_id: risc0_zkvm::Digest,
+    duration_secs: f64,
+    output: zkminer_prover_protocol::OutputKind,
+) -> Result<JobProof> {
     let Some(succinct) = succinct else {
         let (journal, seal, duration_secs, cycles) =
             groth16_proof_output(prove_info, image_id, duration_secs)?;
