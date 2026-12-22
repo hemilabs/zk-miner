@@ -485,6 +485,26 @@ const INTERACTIVE_RELEASE_JOIN_BUDGET: std::time::Duration = std::time::Duration
 
 const SUBMITTING_FULFIL_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
 
+/// How far into a supervised stop the waits for a stake being sent (and for its request's
+/// answer) may run. systemd's default kill comes at 90 s; the bounded worker reap (10 s) and the
+/// exit-75 verdict must still fit after them, so a stake still in its receipt waits then is
+/// reported as outstanding rather than waited for until the SIGKILL lands mid-stake anyway.
+const SUPERVISED_STAKE_WAIT_END: std::time::Duration = std::time::Duration::from_secs(70);
+
+/// The longest a stop may still wait on a stake (`max` at most): all of `max` on an interactive
+/// stop, what is left of `SUPERVISED_STAKE_WAIT_END` since the stop began on a supervised one.
+fn stake_wait_bound(
+    supervised: bool,
+    since_stop: std::time::Duration,
+    max: std::time::Duration,
+) -> std::time::Duration {
+    if supervised {
+        max.min(SUPERVISED_STAKE_WAIT_END.saturating_sub(since_stop))
+    } else {
+        max
+    }
+}
+
 /// Longest a claim-intent breadcrumb (`lock_deadline` still 0) can plausibly belong to a LIVE
 /// claim: `claim_job` is 5 attempts x `TX_RECEIPT_TIMEOUT` (120s) plus the post-claim
 /// `DEADLINE_READ_RETRIES`. Past this, a zero-deadline entry has no lifecycle behind it and
@@ -5889,6 +5909,9 @@ pub async fn run(
     //    work and the claim gas, even at 99% complete, and the job then had to be
     //    re-proved from scratch by the recovery path on the next start.
     let mut exit_code = 0i32;
+    // When the stop began: the supervised budget below counts from here (from before the
+    // SIGTERM, if a supervisor's signal follows an operator's stop, which only shortens it).
+    let stop_started = std::time::Instant::now();
     let supervised = SUPERVISED_STOP.load(std::sync::atomic::Ordering::SeqCst);
     let drain_budget = if supervised {
         SUPERVISED_DRAIN_TIMEOUT
@@ -6936,9 +6959,16 @@ pub async fn run(
         )
         .await;
     }
+    // Bounded by a supervised stop's budget: a supervisor's kill must not land before the
+    // worker reap below.
+    let supervised_now = supervised || SUPERVISED_STOP.load(std::sync::atomic::Ordering::SeqCst);
     if let Some(left) = zkminer_tui::stake::wait_for_stake_send(
         &state,
-        zkminer_tui::stake::STOP_WAIT,
+        stake_wait_bound(
+            supervised_now,
+            stop_started.elapsed(),
+            zkminer_tui::stake::STOP_WAIT,
+        ),
         std::time::Duration::from_millis(500),
     )
     .await
@@ -6953,7 +6983,12 @@ pub async fn run(
     }
     // A request whose stake ended during the stop is answered after its read-backs: give that a
     // little time, or `zkminer stake` hears nothing and says the stake may yet happen.
-    let answer_by = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let answer_by = std::time::Instant::now()
+        + stake_wait_bound(
+            supervised || SUPERVISED_STOP.load(std::sync::atomic::Ordering::SeqCst),
+            stop_started.elapsed(),
+            std::time::Duration::from_secs(30),
+        );
     while super::stake_request::answer_pending() && std::time::Instant::now() < answer_by {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
@@ -8619,6 +8654,15 @@ async fn current_risc0_cards(
 /// holds it, on a reading now (`WorkerPool::card_short_now`, shared for a few seconds; a risc0 card
 /// at the job's smallest size there). Read fresh rather than from a mark, which outlives the other
 /// program by minutes. `false` with no such card (the other gates speak for that) or no pool.
+/// The rate-limit key of the pre-claim VRAM hold-back's INFO line: one per backend and set of
+/// cards the job may prove on (empty: every card).
+fn vram_hold_back_log_key(backend: &str, eligible: &[String]) -> String {
+    let mut cards = eligible.to_vec();
+    cards.sort();
+    cards.dedup();
+    format!("claim-vram:{backend}:{}", cards.join(","))
+}
+
 async fn vram_held_elsewhere_on_every_card(
     state: &zkminer_tui::state::SharedState,
     backend: &str,
@@ -14707,11 +14751,25 @@ async fn process_job_lifecycle(
     if !is_recovery {
         if let Some(backend) = resolve_backend(snapshot.proof_system_id) {
             if vram_held_elsewhere_on_every_card(state, backend, &snapshot.eligible_devices).await {
-                tracing::info!(
-                    "Not claiming {} now: another program holds the VRAM its {backend} proof needs \
-                     on every card that proves it — nothing locked",
-                    short_id(job_id)
-                );
+                // A host condition that can last for hours, met by every open job each minute:
+                // said once a minute per backend and card set, at DEBUG in between.
+                if zkminer_prover::dispatcher::refusal_warn_due(&vram_hold_back_log_key(
+                    backend,
+                    &snapshot.eligible_devices,
+                )) {
+                    tracing::info!(
+                        "Not claiming {} now: another program holds the VRAM its {backend} proof \
+                         needs on every card that proves it — nothing locked (said once a \
+                         minute while it lasts)",
+                        short_id(job_id)
+                    );
+                } else {
+                    tracing::debug!(
+                        "Not claiming {} now: another program holds the VRAM its {backend} proof \
+                         needs on every card that proves it — nothing locked",
+                        short_id(job_id)
+                    );
+                }
                 note_job_retry_after(
                     job_id,
                     Duration::from_secs(60),
@@ -21419,6 +21477,36 @@ fn undo_commit_admission(jid: B256) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The VRAM hold-back's INFO line is said once a minute per backend and card set, whatever
+    /// order the job lists its cards in; other backends and card sets have their own minute.
+    #[test]
+    fn the_vram_hold_back_line_is_rate_limited_per_backend_and_cards() {
+        let a = vram_hold_back_log_key("sp1-test-holdback", &["gpu1".into(), "gpu0".into()]);
+        let b = vram_hold_back_log_key("sp1-test-holdback", &["gpu0".into(), "gpu1".into()]);
+        assert_eq!(a, b);
+        assert!(zkminer_prover::dispatcher::refusal_warn_due(&a));
+        assert!(!zkminer_prover::dispatcher::refusal_warn_due(&b));
+        let other = vram_hold_back_log_key("risc0-test-holdback", &[]);
+        assert_ne!(a, other);
+        assert!(zkminer_prover::dispatcher::refusal_warn_due(&other));
+        assert!(!zkminer_prover::dispatcher::refusal_warn_due(&other));
+    }
+
+    /// A supervised stop waits on a stake only until 70 s into the stop, so the worker reap and
+    /// the exit verdict still land before a 90 s supervisor kill; an interactive stop waits all
+    /// of the stake flow's own bound.
+    #[test]
+    fn a_supervised_stop_bounds_its_stake_waits() {
+        let s = std::time::Duration::from_secs;
+        let stop_wait = zkminer_tui::stake::STOP_WAIT;
+        assert_eq!(stake_wait_bound(false, s(60), stop_wait), stop_wait);
+        assert_eq!(stake_wait_bound(true, s(0), stop_wait), s(70));
+        assert_eq!(stake_wait_bound(true, s(50), stop_wait), s(20));
+        assert_eq!(stake_wait_bound(true, s(65), s(30)), s(5));
+        assert_eq!(stake_wait_bound(true, s(90), stop_wait), s(0));
+        assert_eq!(stake_wait_bound(true, s(0), s(30)), s(30));
+    }
 
     /// `ZKMINER_DISABLE_KECCAK_STARK` reads like every other yes/no flag: `true`/`yes`/`on` turn
     /// the opt-out on, `0`/`off` and an unreadable value leave Keccak STARK claims on.

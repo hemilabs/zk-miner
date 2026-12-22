@@ -3809,8 +3809,8 @@ pub const RISC0_SHORT_FOR: Duration = Duration::from_secs(300);
 const REFUSAL_WARN_EVERY: Duration = Duration::from_secs(60);
 
 /// Whether `key`'s GPU-memory refusal is due a WARN now ([`REFUSAL_WARN_EVERY`]): at most once per
-/// slot in that time.
-fn refusal_warn_due(key: &str) -> bool {
+/// slot in that time. The miner's pre-claim VRAM hold-back uses it too, with its own key prefix.
+pub fn refusal_warn_due(key: &str) -> bool {
     static LAST: std::sync::OnceLock<Mutex<HashMap<String, Instant>>> = std::sync::OnceLock::new();
     let mut last = LAST
         .get_or_init(|| Mutex::new(HashMap::new()))
