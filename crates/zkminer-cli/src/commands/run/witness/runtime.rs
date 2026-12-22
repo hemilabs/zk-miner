@@ -5318,7 +5318,7 @@ impl WitnessRuntime {
                         );
                         continue;
                     }
-                    l.failure = on(failure_class(&e));
+                    l.failure = Some(prove_failure(&e, used.clone(), &quarantined));
                     bail!(
                         "proving witness lock {} failed after {attempt} attempt(s): {msg}",
                         short(jid)
@@ -7006,6 +7006,29 @@ fn sp1_bundle_peak(recorded: Option<u64>, memory_cap: u64) -> u64 {
     zkminer_witness_host::pipeline::sp1_execute_peak(recorded.unwrap_or(0), memory_cap)
 }
 
+/// The failure a held lock's last proof attempt leaves: [`failure_class`]'s on the card it ran on,
+/// except a proof refused before it started for want of memory (GPU memory held elsewhere, or host
+/// RAM the attempt never reached; not one stopped part-way for Windows' eviction), which is this
+/// host's: the caller's guest never ran, and a card
+/// that was busy is not a faulty one, so neither tally counts it.
+fn prove_failure(
+    e: &anyhow::Error,
+    used: Option<String>,
+    quarantined: &HashSet<String>,
+) -> LockFailure {
+    use zkminer_prover_protocol::types::{GpuMemoryShortage, HostMemoryShortage};
+    let refused_before_start = e
+        .downcast_ref::<GpuMemoryShortage>()
+        .is_some_and(|g| g.evicted_bytes == 0)
+        || e.downcast_ref::<HostMemoryShortage>()
+            .is_some_and(|h| !h.attempted);
+    if refused_before_start {
+        LockFailure::host(PostLockFailureClass::ResourceLimit)
+    } else {
+        LockFailure::on(used, failure_class(e), quarantined)
+    }
+}
+
 fn failure_class(e: &anyhow::Error) -> PostLockFailureClass {
     use zkminer_prover_protocol::types::{
         ErrorKind, GpuMemoryShortage, HostMemoryShortage, ProofDeadlineReached, WorkerProofError,
@@ -7449,6 +7472,48 @@ mod tests {
         );
         assert!(enabled_fits(&fits, &["gpu2".to_string()]).is_empty());
         assert!(enabled_fits(&[], &["gpu0".to_string()]).is_empty());
+    }
+
+    /// A proof refused before it started because the card's memory was held elsewhere (or host RAM
+    /// the attempt never reached) is this host's: in the soak, an operator's own GPU use made three
+    /// locks' proofs wait out their memory waits, and each counted against the caller, which was then
+    /// no longer admitted. One stopped part-way (Windows' eviction) and a GPU OOM stay the card's,
+    /// counted for the caller.
+    #[test]
+    fn a_proof_refused_for_memory_before_it_started_is_not_the_callers() {
+        use zkminer_prover_protocol::types::{GpuMemoryShortage, WorkerProofError};
+        let q = HashSet::new();
+        let short = |evicted_bytes| {
+            anyhow::Error::new(GpuMemoryShortage {
+                slot_key: "risc0:cuda:0".into(),
+                foreign_bytes: 19 << 30,
+                sibling_bytes: 0,
+                available_bytes: 12 << 30,
+                needed_bytes: Some(15 << 30),
+                ours_in_the_way: false,
+                total_bytes: 32 << 30,
+                evicted_bytes,
+            })
+        };
+        let refused = prove_failure(&short(0), Some("risc0:cuda:0".into()), &q);
+        assert_eq!(
+            refused,
+            LockFailure::host(PostLockFailureClass::ResourceLimit)
+        );
+        assert!(!refused.caller && refused.slot.is_none());
+        let stopped = prove_failure(&short(4 << 30), Some("risc0:cuda:0".into()), &q);
+        assert!(stopped.caller);
+        assert_eq!(stopped.slot.as_deref(), Some("risc0:cuda:0"));
+        assert_eq!(stopped.class, PostLockFailureClass::ResourceLimit);
+        let crashed = anyhow::Error::new(WorkerProofError {
+            kind: zkminer_prover_protocol::types::ErrorKind::ProofFailed,
+            slot_key: "risc0:cuda:0".into(),
+            message: "boom".into(),
+        });
+        assert_eq!(
+            prove_failure(&crashed, Some("gpu0".into()), &q),
+            LockFailure::on(Some("gpu0".into()), PostLockFailureClass::Gpu, &q)
+        );
     }
 
     fn gpu_failure(slot: &str) -> LockFailure {
