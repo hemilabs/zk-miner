@@ -4819,11 +4819,15 @@ pub async fn run(
             &served_backends(),
             &sizes,
             suite.as_ref(),
+            &zkminer_prover::discovery::DeviceSelection::from_config(&config.prover),
         );
         tracing::info!("What this host can prove (`zkminer doctor` checks it again):");
         let mut attention = Vec::new();
         for (row, line) in rows.iter().zip(super::capability::lines(&rows)) {
-            if row.verdict.is_ready() {
+            // A card the config leaves out is the operator's choice: logged, not raised.
+            if row.verdict.is_ready()
+                || matches!(row.verdict, super::capability::Verdict::Excluded(_))
+            {
                 tracing::info!("  {line}");
             } else {
                 tracing::warn!("  {line}");

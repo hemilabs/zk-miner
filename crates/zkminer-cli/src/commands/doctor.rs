@@ -1018,11 +1018,9 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
         .iter()
         .map(PathBuf::from)
         .collect();
-    let (survey, selection_warnings) = zkminer_prover::dispatcher::check_selected_workers(
-        &explicit,
-        &search,
-        &zkminer_prover::discovery::DeviceSelection::from_config(&config.prover),
-    );
+    let selection = zkminer_prover::discovery::DeviceSelection::from_config(&config.prover);
+    let (survey, selection_warnings) =
+        zkminer_prover::dispatcher::check_selected_workers(&explicit, &search, &selection);
     for warning in &selection_warnings {
         report.say(Level::Warn, "devices", warning);
     }
@@ -1038,6 +1036,7 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
         &super::run::served_backends(),
         &sizes,
         suite.as_ref(),
+        &selection,
     );
     // The Settings toggles `zkminer run` applies at every start (headless too).
     let toggles_path = zkminer_config::devices::DeviceToggles::default_path();
@@ -1056,6 +1055,7 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
             super::capability::Verdict::Risky(w) => (Level::Warn, "proves, at a risk", w),
             super::capability::Verdict::Idle(w) => (Level::Warn, "idle", w),
             super::capability::Verdict::Missing(w) => (Level::Warn, "not available", w),
+            super::capability::Verdict::Excluded(w) => (Level::Info, "excluded", w),
         };
         let what = format!("{} · {}", row.card, row.zkvm);
         if why.is_empty() {
@@ -1120,7 +1120,7 @@ fn mark_turned_off(
     use super::capability::Verdict;
     for row in rows.iter_mut() {
         let off = !row.pairs.is_empty() && row.pairs.iter().any(|(d, b)| toggles.turns_off(d, b));
-        if off && !matches!(row.verdict, Verdict::Missing(_)) {
+        if off && !matches!(row.verdict, Verdict::Missing(_) | Verdict::Excluded(_)) {
             row.verdict = Verdict::Idle(format!(
                 "turned off in {} (the dashboard's Settings): the miner claims nothing for it; \
                  turn it on in Settings, or delete the file to turn everything back on",
