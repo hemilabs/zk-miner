@@ -133,6 +133,43 @@ pub(crate) fn guidance_figures(
     })
 }
 
+/// The locks this home's job journal keeps for the next miner start (`journal`, at `now`, unix
+/// seconds): each may still need its fulfil sent, so a stake made with the miner stopped keeps
+/// their gas as a running miner's does (`approve_and_stake_beside_locks`). A journal that could
+/// not be read is refused (it may hold such locks), unless `force`: then none are counted.
+fn journal_locks_for_stake(
+    journal: &std::result::Result<crate::journal::JobJournal, String>,
+    now: u64,
+    force: bool,
+) -> Result<usize> {
+    let local = super::status::held_locks(journal, now, Some(false));
+    match local.journal_error {
+        None => {
+            if local.live > 0 {
+                println!(
+                    "Held locks:     {} kept in the job journal for the next start: the stake \
+                     keeps the ETH their fulfils need",
+                    local.live
+                );
+            }
+            Ok(local.live)
+        }
+        Some(e) if force => {
+            println!(
+                "WARNING: the job journal could not be read ({e}); --force stakes without keeping \
+                 gas for any lock it holds."
+            );
+            Ok(0)
+        }
+        Some(e) => anyhow::bail!(
+            "the job journal ({}) could not be read ({e}): it may hold locks whose fulfils need the \
+             key's ETH, which a stake could spend. Nothing was sent. Fix or move the file, or run \
+             again with --force to stake without keeping that gas.",
+            crate::journal::JobJournal::default_path().display()
+        ),
+    }
+}
+
 pub async fn run(
     config_path: Option<&Path>,
     amount: String,
@@ -227,6 +264,11 @@ pub async fn run(
 
     // ── D1: cross-process nonce guard (see `signer_guard`) ────────────────────────
     let key_check = signer_guard::ensure_key_is_free(&client, force).await?;
+    // Locks a stopped miner kept in the journal for its next start: their fulfils need the gas.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let held = journal_locks_for_stake(&crate::journal::JobJournal::peek_checked(), now, force)?;
 
     // ── D5: confirm an irreversible commitment ───────────────────────────────────
     // Exit is requestUnstake -> 7-day cooldown -> withdrawUnstaked, not immediate. The only
@@ -252,7 +294,7 @@ pub async fn run(
     // "MAY STILL BE PENDING" wording; only genuinely terminal errors (insufficient balance,
     // a mined revert) are definitive, and those say so themselves.
     client
-        .approve_and_stake(wei)
+        .approve_and_stake_beside_locks(wei, held)
         .await
         .context("stake did not complete")?;
 
@@ -378,5 +420,27 @@ mod tests {
     fn treats_the_amount_as_hemi_not_wei() {
         assert_eq!(parse_hemi("500").unwrap(), 500_000_000_000_000_000_000);
         assert_ne!(parse_hemi("500").unwrap(), 500);
+    }
+
+    /// A stake made with the miner stopped keeps the gas of the locks the journal keeps for the
+    /// next start (those before their cutoff); an unreadable journal is refused unless forced.
+    #[test]
+    fn a_stopped_miners_kept_locks_are_counted_for_the_stake() {
+        use crate::journal::JobJournal;
+        use alloy_primitives::B256;
+        let now = 1_900_000_000;
+        assert_eq!(
+            journal_locks_for_stake(&Ok(JobJournal::default()), now, false).unwrap(),
+            0
+        );
+        let mut j = JobJournal::default();
+        j.record_claim_intent(B256::repeat_byte(1), now + 7_200, None);
+        j.record_claim_intent(B256::repeat_byte(2), now + 60, None);
+        j.record_claim_intent(B256::repeat_byte(3), now - 10, None);
+        assert_eq!(journal_locks_for_stake(&Ok(j), now, false).unwrap(), 2);
+        let unread = Err("denied".to_string());
+        let e = journal_locks_for_stake(&unread, now, false).unwrap_err();
+        assert!(format!("{e}").contains("Nothing was sent"), "{e}");
+        assert_eq!(journal_locks_for_stake(&unread, now, true).unwrap(), 0);
     }
 }
