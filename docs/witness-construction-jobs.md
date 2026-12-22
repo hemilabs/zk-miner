@@ -268,15 +268,17 @@ bundle records each, so the proven run is the simulated one for the same reasons
   the bundle's file and hashes it, and refuses it unless it is the bundle's length and
   `sha256(prefix ‖ W)` (`InputMismatch`).
 - **No deferred proofs:** the stdin carries no proofs, so nothing a guest verifies with
-  `verify_sp1_proof` can come from the prover. **Not yet caught before the claim:** at the pinned
-  SP1 commit the executor treats `VERIFY_SP1_PROOF` and `COMMIT_DEFERRED_PROOFS` as no-ops and
-  reports neither (its syscall counts skip both, and the committed deferred-proofs digest is not
-  returned), so a requester's ELF that calls `verify_sp1_proof` (a non-zero deferred-proofs digest)
-  passes the sandboxed execute and the re-execute before the proof, and its proof then fails after
-  the lock (counted against the caller's post-lock tally). Refusing it as `Unprovable` before the
-  claim needs the fork's executor to return that digest; until then this is a known
-  claim-then-fail case. The guest lints deny it, and hints and unconstrained blocks, in the
-  reference guest only.
+  `verify_sp1_proof` can come from the prover. Such a guest commits a non-zero deferred-proofs digest
+  at halt (`COMMIT_DEFERRED_PROOFS`), which the pinned SP1 executor (hemilabs/sp1
+  `zkminer/executor-caps`) reports on its execution report; the sandboxed execute refuses it as
+  `Unprovable` before any claim, and so do the measure and the re-execute before a proof (the
+  executor treats the verification itself as a no-op, so the run looks clean otherwise). The native
+  executor does not report the digest; the sandboxed execute runs the portable one only. The guest
+  lints deny it, and hints and unconstrained blocks, in the reference guest too.
+- **The cycle cap:** the portable executor stops at the instruction cap (`maxGuestCycles`'s,
+  `sp1_witness_instruction_cap`) as it runs, counting every instruction, unconstrained ones
+  included: a guest that loops on registers, or reads memory rarely, is refused as `CycleLimit` at
+  once, not killed at the sandbox's wall-clock timeout.
 - **Randomness:** an SP1 guest's `sys_rand` is an in-guest PRNG with a fixed seed (sp1-zkvm's
   `PRNG_SEED`), not a host input.
 - **Other host inputs:** none: no environment, arguments or clock reach the guest (the executor has

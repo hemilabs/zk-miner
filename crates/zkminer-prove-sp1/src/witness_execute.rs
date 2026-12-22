@@ -622,6 +622,21 @@ mod execute {
             tracing::error!("the public values are committed under a digest other than SHA-256");
             return Err(Failure::Unprovable);
         }
+        // A guest that verified another SP1 proof (`verify_sp1_proof`) committed a non-zero
+        // deferred-proofs digest: its proof needs those proofs, which a witness job's input never
+        // carries. The executor treats the verification as a no-op, so only the digest tells.
+        // The portable executor (the only one this mode runs) always reports it.
+        match report.deferred_proofs_digest {
+            Some(digest) if digest.iter().any(|w| *w != 0) => {
+                tracing::error!("the guest verifies another SP1 proof (verify_sp1_proof)");
+                return Err(Failure::Unprovable);
+            }
+            Some(_) => {}
+            None => {
+                tracing::error!("this executor does not report the deferred-proofs digest");
+                return Err(Failure::Internal);
+            }
+        }
         let bytes = public_values.to_vec();
         let public_values_len = u32::try_from(bytes.len()).map_err(|_| Failure::Internal)?;
         let public_values_sha256: [u8; 32] = Sha256::digest(&bytes).into();

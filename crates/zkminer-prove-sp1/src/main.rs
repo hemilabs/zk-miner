@@ -4922,6 +4922,7 @@ fn run_execute_sp1(
         run_result.map_err(|e| canonicalize_sp1_execute_error(&e.to_string()))?;
     refuse_unprovable_exit(report.exit_code)?;
     refuse_non_sha256_commitment(&public_values, &committed_digest)?;
+    refuse_deferred_proofs(&report)?;
     // The public values the guest commits here are byte-identical to the journal the
     // later Groth16 proof carries (both are a deterministic function of (ELF, input), and the host's
     // elf_hash gate makes measure-ELF == prove-ELF). The host checks the job's journal binding
@@ -4992,6 +4993,24 @@ const UNPROVABLE_EXIT: &str = "the guest halted with exit code";
 const NOT_SHA256_DIGEST: &str =
     "the guest commits its public values under a digest other than SHA-256";
 
+/// The start of [`refuse_deferred_proofs`]'s refusal.
+const DEFERRED_PROOFS: &str = "the guest verifies another SP1 proof (verify_sp1_proof)";
+
+/// Refuses an execution whose guest verified another SP1 proof (`verify_sp1_proof`): its committed
+/// deferred-proofs digest is not zero, so its proof needs those proofs, which a job's input never
+/// carries; the executor treats the verification as a no-op, so the run itself looks clean. `None`
+/// (an executor that does not keep the digest: the native one) says nothing.
+fn refuse_deferred_proofs(report: &sp1_sdk::ExecutionReport) -> anyhow::Result<()> {
+    if let Some(digest) = report.deferred_proofs_digest {
+        anyhow::ensure!(
+            digest.iter().all(|w| *w == 0),
+            "{DEFERRED_PROOFS}: its proof needs the proofs it verifies, which a job's input does \
+             not carry"
+        );
+    }
+    Ok(())
+}
+
 /// How the prove path reports a failure of `run_proof` (its message, `msg`), from this binary's own
 /// phrases, never a guest's (the executor's errors are a typed enum with no free-form guest field):
 /// - this worker's executor could not be set up: [`ErrorKind::Internal`];
@@ -5012,6 +5031,7 @@ fn prove_error_kind(msg: &str) -> ErrorKind {
     } else if msg.starts_with(NOT_SHA256_COMMITTED)
         || msg.starts_with(UNPROVABLE_EXIT)
         || msg.starts_with(NOT_SHA256_DIGEST)
+        || msg.starts_with(DEFERRED_PROOFS)
     {
         ErrorKind::InvalidInput
     } else if is_gpu_oom(msg) || msg.contains("allocation failed") {
@@ -5084,6 +5104,7 @@ fn execute_before_proof<P: sp1_sdk::blocking::Prover>(
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     refuse_unprovable_exit(report.exit_code)?;
     refuse_non_sha256_commitment(&public_values, &committed_digest)?;
+    refuse_deferred_proofs(&report)?;
     Ok((public_values, report))
 }
 
@@ -5313,6 +5334,7 @@ fn run_witness_proof(
         return Ok(witness_prove::WitnessOutcome::Diverged(d));
     }
     refuse_non_sha256_commitment(&public_values, &committed_digest)?;
+    refuse_deferred_proofs(&report)?;
     let public_values = public_values.to_vec();
 
     let pk = bound_proving_key(prover, pk_cache, elf, program_id)?;
@@ -7875,6 +7897,26 @@ mod pk_cache_tests {
         assert!(!super::proof_commits_sha256(&groth16(
             "not a number".into()
         )));
+    }
+
+    /// A guest that verified another SP1 proof commits a non-zero deferred-proofs digest: refused
+    /// (as the job's input, `InvalidInput`), since no job's input carries the proofs it needs. A
+    /// zero digest, or an executor that does not report one, passes.
+    #[test]
+    fn a_guest_that_verifies_another_proof_is_refused() {
+        let mut report = sp1_sdk::ExecutionReport::default();
+        assert!(super::refuse_deferred_proofs(&report).is_ok());
+        report.deferred_proofs_digest = Some([0; 8]);
+        assert!(super::refuse_deferred_proofs(&report).is_ok());
+        report.deferred_proofs_digest = Some([0, 0, 0, 7, 0, 0, 0, 0]);
+        let e = super::refuse_deferred_proofs(&report)
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with(super::DEFERRED_PROOFS));
+        assert_eq!(
+            super::prove_error_kind(&e),
+            zkminer_prover_protocol::ErrorKind::InvalidInput
+        );
     }
 
     /// A Groth16 proof whose public inputs commit `digest` as their second element.
