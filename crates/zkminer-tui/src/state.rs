@@ -262,6 +262,18 @@ impl Default for RuntimeSettings {
     }
 }
 
+impl RuntimeSettings {
+    /// Whether the operator turned `backend` on benchmark device `device` (`gpu0`) off: the device,
+    /// the backend, or the pair (Settings, kept in `devices.toml`).
+    pub fn pair_turned_off(&self, device: &str, backend: &str) -> bool {
+        self.disabled_devices.contains(device)
+            || self.disabled_backends.contains(backend)
+            || self
+                .disabled_device_backends
+                .contains(&(device.to_string(), backend.to_string()))
+    }
+}
+
 /// UI cursor state for the settings screen.
 #[derive(Debug, Clone, Default)]
 pub struct SettingsUiState {
@@ -695,6 +707,10 @@ pub struct MinerState {
 
     // Hardware
     pub hardware: HardwareInfo,
+    /// The benchmark device ids (`gpu0`, `cpu`) the worker pool has a slot on, after the config's
+    /// device selection (`[prover] devices` / `exclude_devices`); `None` until the pool is known.
+    /// A card the selection left out has no worker, though the saved suite may still hold its rows.
+    pub live_devices: Option<HashSet<String>>,
     pub cpu_stat_snapshot: CpuStatSnapshot,
     pub intel_gpu_energy: std::collections::HashMap<u32, crate::hardware::IntelGpuEnergySnapshot>,
 
@@ -1419,6 +1435,7 @@ impl Default for MinerState {
             benchmark_selected_device: 0,
             benchmark_device_in_progress: None,
             hardware: HardwareInfo::default(),
+            live_devices: None,
             cpu_stat_snapshot: CpuStatSnapshot::default(),
             intel_gpu_energy: std::collections::HashMap::new(),
             current_screen: Screen::Dashboard,

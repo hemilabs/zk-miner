@@ -1934,11 +1934,11 @@ fn normalize_gpu_name(s: &str) -> String {
 }
 
 #[cfg(test)]
-mod gpu_identity_tests {
+pub(crate) mod gpu_identity_tests {
     use super::*;
     use zkminer_prover::benchmark::{BenchmarkSuite, DeviceBenchmark};
 
-    fn gpu(index: u32, name: &str, vendor: GpuVendor, bus: &str) -> GpuInfo {
+    pub(crate) fn gpu(index: u32, name: &str, vendor: GpuVendor, bus: &str) -> GpuInfo {
         GpuInfo {
             index,
             name: name.to_string(),
@@ -1966,7 +1966,7 @@ mod gpu_identity_tests {
         }
     }
 
-    fn row(device_id: &str, label: &str, bus: &str, tp: f64) -> DeviceBenchmark {
+    pub(crate) fn row(device_id: &str, label: &str, bus: &str, tp: f64) -> DeviceBenchmark {
         DeviceBenchmark {
             program_stages: Vec::new(),
             device_id: device_id.to_string(),
@@ -1986,7 +1986,7 @@ mod gpu_identity_tests {
         }
     }
 
-    fn suite(rows: Vec<DeviceBenchmark>) -> BenchmarkSuite {
+    pub(crate) fn suite(rows: Vec<DeviceBenchmark>) -> BenchmarkSuite {
         let mut s = BenchmarkSuite::default();
         s.device_benchmarks = rows;
         s

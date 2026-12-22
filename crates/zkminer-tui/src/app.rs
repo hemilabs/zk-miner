@@ -157,6 +157,16 @@ pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> R
                     let mut s = state.write().await;
                     s.tick_count = s.tick_count.wrapping_add(1);
                     s.block_just_updated = false;
+                    if s.live_devices.is_none() {
+                        if let Some(pool) = zkminer_prover::engine::worker_pool() {
+                            s.live_devices = Some(
+                                pool.registered_backends()
+                                    .iter()
+                                    .map(|k| zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(k))
+                                    .collect(),
+                            );
+                        }
+                    }
                     if let (Some(tracker), Some(pool)) = (
                         s.benchmark_tracker.as_mut(),
                         zkminer_prover::engine::worker_pool(),
@@ -938,25 +948,40 @@ fn report_unusable_benchmark(
 /// this miner started. `show` opens the Benchmark screen for it. Call before the miner can claim:
 /// `startup_benchmark_pending` holds claims back until the cards are free.
 pub async fn start_benchmark_if_incomplete(state: &SharedState, show: bool) {
-    use zkminer_prover::{benchmark, engine};
+    use zkminer_prover::engine;
 
     let targets = engine::worker_pool()
         .map(|p| p.benchmark_targets())
         .unwrap_or_default();
     {
         let mut s = state.write().await;
-        let missing = benchmark::missing_device_benchmarks(s.benchmark_results.as_ref(), &targets);
-        if missing.is_empty() {
-            return;
-        }
+        let missing = match startup_benchmark_plan(&s, &targets) {
+            StartupBenchmark::Complete => return,
+            StartupBenchmark::Held { missing, off } => {
+                let message = format!(
+                    "Benchmark: no saved results for {}, but it is not run at start: a benchmark \
+                     proves on every card, and {} are turned off (Settings, kept in devices.toml). \
+                     Turn them on and press [b] on the Benchmark tab, or press [b] to benchmark \
+                     every card anyway.",
+                    pairs_text(&missing),
+                    pairs_text(&off)
+                );
+                tracing::warn!("{message}");
+                s.add_log_logged(LogLevel::Warn, message);
+                return;
+            }
+            StartupBenchmark::Run(missing) => missing,
+        };
         s.benchmark_running = true;
         s.startup_benchmark_pending = true;
         if show {
             s.return_to_setup_after_benchmark = s.current_screen == Screen::Setup;
             s.current_screen = Screen::Benchmark;
         }
-        let missing: Vec<String> = missing.iter().map(|(d, b)| format!("{d}/{b}")).collect();
-        let message = format!("Benchmarking: no saved results for {}", missing.join(", "));
+        let message = format!(
+            "Benchmarking: no saved results for {}",
+            pairs_text(&missing)
+        );
         tracing::info!("{message}");
         s.add_log_logged(LogLevel::Info, message);
     }
@@ -981,6 +1006,51 @@ pub async fn start_benchmark_if_incomplete(state: &SharedState, show: bool) {
             s.add_log_logged(LogLevel::Success, row);
         }
     });
+}
+
+/// What the startup benchmark does ([`startup_benchmark_plan`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StartupBenchmark {
+    /// Every card that is on has its rows: nothing to run.
+    Complete,
+    /// Run it: these (device, backend) pairs have no rows.
+    Run(Vec<(String, String)>),
+    /// Rows are missing (`missing`, pairs that are on), but the benchmark would also prove on the
+    /// pairs the operator turned off (`off`): not run at start.
+    Held {
+        missing: Vec<(String, String)>,
+        off: Vec<(String, String)>,
+    },
+}
+
+/// The startup benchmark for the pool's `targets` (device, backend), the saved rows and the
+/// operator's toggles in `s`. A pair turned off needs no rows; and since the benchmark proves on
+/// every card the pool has (it takes no list), it does not start by itself while any pair is off:
+/// a card turned off because it shares the desktop, or because it crashed the PC under load, must
+/// not get minutes of full-load proofs at every start.
+fn startup_benchmark_plan(s: &MinerState, targets: &[(String, String)]) -> StartupBenchmark {
+    let (off, on): (Vec<_>, Vec<_>) = targets
+        .iter()
+        .cloned()
+        .partition(|(d, b)| s.runtime_settings.pair_turned_off(d, b));
+    let missing =
+        zkminer_prover::benchmark::missing_device_benchmarks(s.benchmark_results.as_ref(), &on);
+    if missing.is_empty() {
+        StartupBenchmark::Complete
+    } else if off.is_empty() {
+        StartupBenchmark::Run(missing)
+    } else {
+        StartupBenchmark::Held { missing, off }
+    }
+}
+
+/// `gpu0/risc0, gpu1/sp1`.
+fn pairs_text(pairs: &[(String, String)]) -> String {
+    pairs
+        .iter()
+        .map(|(d, b)| format!("{d}/{b}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Convert a SettingsAction into a PostKeyAction.
@@ -2181,6 +2251,52 @@ mod batch5_tests {
         assert!(
             out.contains("earned 20.0 − penalties 10.0 − slashed 0.0"),
             "{out}"
+        );
+    }
+
+    /// The startup benchmark never proves on a card the operator turned off: a pair turned off
+    /// needs no rows, and while any is off the benchmark (which runs on every card) is held.
+    #[test]
+    fn the_startup_benchmark_spares_cards_turned_off() {
+        let pair = |d: &str, b: &str| (d.to_string(), b.to_string());
+        let targets = [
+            pair("gpu0", "risc0"),
+            pair("gpu1", "risc0"),
+            pair("gpu1", "sp1"),
+        ];
+        let mut s = MinerState::default();
+        assert_eq!(
+            startup_benchmark_plan(&s, &targets),
+            StartupBenchmark::Run(targets.to_vec())
+        );
+        // gpu1 off: gpu0's row is still missing, but the run would prove on gpu1 too.
+        s.runtime_settings.disabled_devices.insert("gpu1".into());
+        assert_eq!(
+            startup_benchmark_plan(&s, &targets),
+            StartupBenchmark::Held {
+                missing: vec![pair("gpu0", "risc0")],
+                off: vec![pair("gpu1", "risc0"), pair("gpu1", "sp1")],
+            }
+        );
+        // A backend, or one pair, turned off counts the same.
+        s.runtime_settings.disabled_devices.clear();
+        s.runtime_settings.disabled_backends.insert("sp1".into());
+        assert!(matches!(
+            startup_benchmark_plan(&s, &targets),
+            StartupBenchmark::Held { off, .. } if off == [pair("gpu1", "sp1")]
+        ));
+        s.runtime_settings.disabled_backends.clear();
+        s.runtime_settings
+            .disabled_device_backends
+            .insert(pair("gpu0", "risc0"));
+        assert!(matches!(
+            startup_benchmark_plan(&s, &targets),
+            StartupBenchmark::Held { off, .. } if off == [pair("gpu0", "risc0")]
+        ));
+        // Only the pair turned off lacks rows: nothing to run.
+        assert_eq!(
+            startup_benchmark_plan(&s, &[pair("gpu0", "risc0")]),
+            StartupBenchmark::Complete
         );
     }
 }
