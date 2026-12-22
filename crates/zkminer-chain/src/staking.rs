@@ -272,8 +272,17 @@ impl ChainClient {
         if let Some(block) = approved_at {
             match self.pinned_stake_gas(&request, block).await {
                 Ok(Some(gas)) => request.set_gas_limit(gas),
-                // The pinned estimate could not run: the fill below estimates at the head.
-                Ok(None) => {}
+                // The pinned estimate could not run (the replica is still behind the approve's
+                // block): not estimated at the head, where that replica would refuse the stake for
+                // the allowance it does not see yet, and the approve would be revoked. A fixed
+                // limit instead; what the stake does not use is not charged.
+                Ok(None) => {
+                    tracing::warn!(
+                        "the stake's gas could not be estimated as of the approve's block {block}; \
+                         sending it with a fixed limit of {FALLBACK_STAKE_GAS} gas"
+                    );
+                    request.set_gas_limit(FALLBACK_STAKE_GAS);
+                }
                 Err(e) => {
                     self.abort_nonce(nonce);
                     self.resync_nonce().await.ok();
@@ -733,6 +742,11 @@ impl ChainClient {
 /// between tries: a replica a block or two behind catches up in a few seconds.
 const PINNED_ESTIMATE_TRIES: u32 = 4;
 const PINNED_ESTIMATE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The gas limit a stake right after an approve is sent with when its estimate pinned to the
+/// approve's block could not run: about twice what `stake` takes, and with the approve and a
+/// revoke still inside [`crate::gas::STAKE_FLOW_GAS`], the ETH the pre-flight checked for.
+pub const FALLBACK_STAKE_GAS: u64 = 200_000;
 
 /// Whether an `eth_sendRawTransaction` error means the node refused the transaction, so it was
 /// not taken: a JSON-RPC answer naming a reason a node refuses a transaction for. Anything else
