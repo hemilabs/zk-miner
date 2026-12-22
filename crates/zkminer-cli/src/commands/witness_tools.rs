@@ -618,15 +618,26 @@ pub fn check_binding(c: &CheckInput<'_>) -> BindingReport {
             );
         }
     }
+    // The statement's cap for this layout, the one `compute_binding` uses: the journal cap, less the
+    // 64-byte prefix under the prefix marker.
+    let limit = if prefix {
+        MAX_STATEMENT_BYTES_WITH_PREFIX
+    } else {
+        MAX_JOURNAL_BYTES
+    };
+    if mode == "full" && len > limit {
+        // FULL fixes the whole statement, so every journal of the job is over the cap: the router
+        // refuses every fulfil (JournalTooLarge) and the job can never be settled.
+        ok = false;
+        warnings.push(format!(
+            "a {len}-byte statement is over the {limit}-byte limit for this layout: under FULL every journal \
+             of this job is over the router's journal cap, so no fulfil can ever succeed"
+        ));
+    }
     if mode == "fields" {
         if slots.first().is_some_and(|s| s.offset != 0) || !slots.iter().any(|s| s.offset == 0) {
             warnings.push("no range starts at offset 0: pin the header where no witness can move it (plan §7.2)".into());
         }
-        let limit = if prefix {
-            MAX_STATEMENT_BYTES_WITH_PREFIX
-        } else {
-            MAX_JOURNAL_BYTES
-        };
         if let Some(s) = slots.iter().find(|s| s.end() > limit) {
             ok = false;
             warnings.push(format!(
@@ -1399,6 +1410,34 @@ mod tests {
             words,
             assigned_prover: assigned,
         })
+    }
+
+    /// A FULL binding over a statement past its layout's cap can never be fulfilled: the check fails
+    /// it, at the caps `compute_binding` uses (less the prefix under the prefix marker).
+    #[test]
+    fn a_full_binding_over_the_journal_cap_fails() {
+        let risc0 = parse_proof_system("risc0").unwrap();
+        let mut prefixed = [0u8; 32];
+        prefixed[..4].copy_from_slice(&JOURNAL_PREFIX_MARKER.to_be_bytes());
+        let prefixed = B256::from(prefixed);
+        for (fields, cap) in [
+            (prefixed, MAX_STATEMENT_BYTES_WITH_PREFIX),
+            (B256::ZERO, MAX_JOURNAL_BYTES),
+        ] {
+            for (len, fits) in [(cap, true), (cap + 1, false)] {
+                let statement = vec![7u8; len];
+                let hash = full_hash(risc0, B256::ZERO, &statement);
+                let r = check(fields, Some(hash), &statement, Some(32), &[], Address::ZERO);
+                assert_eq!(r.mode, "full");
+                assert_eq!(r.ok, fits, "{len}: {:?}", r.warnings);
+                assert_eq!(
+                    r.warnings.iter().any(|w| w.contains("journal cap")),
+                    !fits,
+                    "{len}: {:?}",
+                    r.warnings
+                );
+            }
+        }
     }
 
     #[test]

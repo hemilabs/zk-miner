@@ -705,6 +705,9 @@ impl Early {
 /// The log filter: `-v` (debug), `-vv` (debug everywhere), `-vvv` (trace) when given; else
 /// `RUST_LOG` when it is set and parses; else `quiet`. A `RUST_LOG` that does not parse is
 /// returned as a warning to log, and `quiet` is used.
+///
+/// A run's writers keep the miner's own warnings, and its page layers every page, whatever this
+/// filter says (`logging::writer_filter`, `logging::page_filter`).
 fn log_filter(verbose: u8, quiet: &str, rust_log: Option<String>) -> (String, Option<String>) {
     let by_flag = match verbose {
         0 => None,
@@ -727,6 +730,11 @@ fn log_filter(verbose: u8, quiet: &str, rust_log: Option<String>) -> (String, Op
             ),
         },
     }
+}
+
+/// The `RUST_LOG` value [`log_filter`] uses when no `-v` is given: set, not blank, and parsing.
+fn rust_log_in_use(rust_log: Option<String>) -> Option<String> {
+    rust_log.filter(|v| !v.trim().is_empty() && EnvFilter::try_new(v).is_ok())
 }
 
 /// Runs the command; an error it returns is printed as `main -> Result` would print it, but with
@@ -948,21 +956,25 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
         log_filter_warning = rust_log_refused;
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::util::SubscriberInitExt;
+        use tracing_subscriber::Layer as _;
+        // The filter (`RUST_LOG` included) is per writer, with a WARN floor for the miner's own
+        // targets; the page layers have their own, so no filter can stop a page.
         tracing_subscriber::registry()
-            .with(EnvFilter::new(&filter))
             .with(
                 tracing_subscriber::fmt::layer()
                     .with_writer(logging::RedactingMake(non_blocking))
                     .with_target(false)
-                    .with_ansi(false),
+                    .with_ansi(false)
+                    .with_filter(logging::writer_filter(&filter)),
             )
             // PAGE lines (claims stopped, a lock at risk) also reach the dashboard: in this mode the
             // log file is all the operator would otherwise see of them.
-            .with(PageToDashboard)
+            .with(PageToDashboard.with_filter(logging::page_filter()))
             // And to `pages.log` and the event log (review 6 D1), except a mock run's.
             .with(
-                matches!(cli.command, Commands::Run { mock: false, .. })
-                    .then(|| logging::PageSink::new(log_dir.clone())),
+                matches!(cli.command, Commands::Run { mock: false, .. }).then(|| {
+                    logging::PageSink::new(log_dir.clone()).with_filter(logging::page_filter())
+                }),
             )
             .init();
     } else {
@@ -1004,6 +1016,16 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
     }
     if let Some(w) = log_filter_warning {
         tracing::warn!("{w}");
+    }
+    // A run whose filter came from RUST_LOG says so (an inherited one is easy to miss), at WARN so
+    // the miner's own floor keeps the line whatever the filter is.
+    if matches!(cli.command, Commands::Run { .. }) && cli.verbose == 0 {
+        if let Some(v) = rust_log_in_use(std::env::var("RUST_LOG").ok()) {
+            tracing::warn!(
+                "Log filter from RUST_LOG: {v:?} (the miner's own warnings and its PAGE lines are \
+                 kept whatever it says; unset RUST_LOG for the default)"
+            );
+        }
     }
     if no_terminal {
         tracing::warn!(
@@ -1452,6 +1474,11 @@ mod tests {
         let (f, w) = log_filter(0, q, Some("zkminer=nonsense[".into()));
         assert_eq!(f, q);
         assert!(w.unwrap().contains("RUST_LOG"));
+        // The value a run says it uses: only one log_filter would use.
+        assert_eq!(rust_log_in_use(Some("error".into())), Some("error".into()));
+        assert_eq!(rust_log_in_use(Some(" ".into())), None);
+        assert_eq!(rust_log_in_use(Some("zkminer=nonsense[".into())), None);
+        assert_eq!(rust_log_in_use(None), None);
     }
 
     /// A start-up error that embeds the RPC URL (the API key in its path, query or userinfo) is
