@@ -860,8 +860,8 @@ transactions and answers with the transaction or why not, and logs `PAGE: STAKE-
 miner sends it once no fulfil or release of its own is being sent, and stakes on request at most
 the larger of what holds its claims back and the stake for one more job at once (and never more
 than the wallet holds); for more, stop it and run `zkminer stake N`. The dashboard's Wallet tab
-does the same with `[s]` (press twice), offering that amount. Staked HEMI comes back only 7 days
-after an unstake.
+does the same with `[s]`, then `y` within 15 s to confirm, offering that amount. Staked HEMI comes
+back only 7 days after an unstake.
 
 ### How much to stake
 

@@ -4490,7 +4490,19 @@ impl WitnessRuntime {
                 LogLevel::Info,
                 format!("Claiming witness job {}...", short(jid)),
             );
+            // A claim being sent is a lock to come: a stake meanwhile must leave the gas its
+            // fulfil needs (`locks_held` counts claim notes), as for an inline claim.
+            s.set_job_note(
+                jid,
+                zkminer_tui::state::JobNoteKind::Claim,
+                "claiming: sending the claim transaction",
+            );
         }
+        // Cleared on every way out of the claim below; the lock is listed by then if it was won.
+        let claim_note = ClaimNote {
+            state: self.state.clone(),
+            jid,
+        };
         // A Keccak STARK lock counts with the hash locks the claim gates plan sessions for (inline
         // and witness alike), from its claim until its fact is read back or the lock ends: noted
         // above, with its terms.
@@ -4638,7 +4650,9 @@ impl WitnessRuntime {
                 LogLevel::Success,
                 format!("Witness job {} claimed", short(jid)),
             );
+            s.clear_job_note(jid, zkminer_tui::state::JobNoteKind::Claim);
         }
+        drop(claim_note);
         tracing::info!(
             "WITNESS-LOCK {}: claimed at block {lock_block} (deadline {lock_deadline})",
             short(jid)
@@ -7408,6 +7422,26 @@ fn host_abort(r: GovAbort) -> AbortReason {
         GovAbort::Cancelled { .. } => AbortReason::JobCancelled,
         GovAbort::ClaimedByOther { .. } => AbortReason::JobClaimed,
         GovAbort::BidSubmitted { .. } => AbortReason::BidSubmitted,
+    }
+}
+
+/// Clears a witness claim's note (`JobNoteKind::Claim`) when its claim attempt ends, whichever way.
+struct ClaimNote {
+    state: SharedState,
+    jid: B256,
+}
+
+impl Drop for ClaimNote {
+    fn drop(&mut self) {
+        let (state, jid) = (self.state.clone(), self.jid);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                state
+                    .write()
+                    .await
+                    .clear_job_note(jid, zkminer_tui::state::JobNoteKind::Claim);
+            });
+        }
     }
 }
 
