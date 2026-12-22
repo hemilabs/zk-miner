@@ -316,38 +316,65 @@ pub(crate) fn write_response(home: &Path, id: &str, answer: &Result<String, Stak
     }
 }
 
-/// The id of the request whose stake is under way, until it is answered: a stop that ends the
-/// miner before the stake does answers it ([`answer_unfinished`]).
-static ANSWERING: Mutex<Option<String>> = Mutex::new(None);
+/// What a request's stake is said to be asked by (`zkminer_tui::stake::stake_with_client`'s
+/// origin): a stake in flight with another origin (the Wallet tab, the wizard) is not a request's.
+const ORIGIN: &str = "`zkminer stake`";
 
-fn answering() -> std::sync::MutexGuard<'static, Option<String>> {
+/// The ids of the requests taken and not answered yet: a stake under way, or one done whose
+/// read-backs still run. Keyed by id, so no request's task can drop another's answer; a stop that
+/// ends the miner before a stake does answers them ([`answer_unfinished`]).
+static ANSWERING: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+fn answering() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<String>> {
     ANSWERING.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Whether a request's stake is under way or done but not answered yet (its read-backs run after
-/// the stake ends): a stop waits a little for the answer before the miner exits.
+/// the stake ends): a stop waits a little for the answer before the miner exits, and no other
+/// request is taken meanwhile (it would be sized against the stake and balance from before).
 pub(crate) fn answer_pending() -> bool {
-    answering().is_some()
+    !answering().is_empty()
+}
+
+/// Mark `id` as taken and not answered: `false` when one is already (nothing is marked).
+fn begin_answer(id: &str) -> bool {
+    let mut a = answering();
+    if !a.is_empty() {
+        return false;
+    }
+    a.insert(id.to_string());
+    true
+}
+
+/// Unmark `id`: `true` when it was still to be answered (a stop did not answer it already).
+fn end_answer(id: &str) -> bool {
+    answering().remove(id)
 }
 
 /// The miner exits with a stake under way (`action`, from `zkminer_tui::stake`): answer the
-/// request it was for, if any (`unknown:` once something was sent, `refused:` before), so
+/// requests it was for, if any (`unknown:` once something was sent, `refused:` before), so
 /// `zkminer stake` says what to check instead of waiting for a miner that is gone.
 pub(crate) fn answer_unfinished(action: &zkminer_tui::state::StakeActionView) {
     answer_unfinished_in(&zkminer_home(), action);
 }
 
 fn answer_unfinished_in(home: &Path, action: &zkminer_tui::state::StakeActionView) {
-    let Some(id) = answering().take() else {
+    // Another origin's stake (the Wallet tab's) says nothing of a request's, whose stake has ended
+    // and whose own answer follows its read-backs.
+    if action.origin != ORIGIN {
         return;
-    };
+    }
+    let ids = std::mem::take(&mut *answering());
     let answer = match zkminer_tui::stake::outstanding_note(action) {
         Some(note) => StakeError::Unknown(note),
         None => StakeError::Refused(
             "the miner stopped before sending the stake; nothing was sent".into(),
         ),
     };
-    write_response(home, &id, &Err(answer));
+    for id in ids {
+        write_response(home, &id, &Err(answer.clone()));
+    }
 }
 
 /// A stake request left from before this miner started is not this miner's to act on: remove it
@@ -414,11 +441,24 @@ pub(crate) fn spawn_watcher(
                 write_response(&home, &req.id, &Err(StakeError::Refused(why)));
                 continue;
             }
-            // Refused at once when another stake is under way (one at a time), or one sent may
-            // still land: only one that may go ahead is paged.
+            // Refused at once when another stake is under way (one at a time), one sent may still
+            // land, or another request is not answered yet (its read-backs): only one that may go
+            // ahead is paged.
             let busy = state.read().await.stake_busy_reason();
             if let Some(busy) = busy {
                 write_response(&home, &req.id, &Err(StakeError::Refused(busy)));
+                continue;
+            }
+            if !begin_answer(&req.id) {
+                write_response(
+                    &home,
+                    &req.id,
+                    &Err(StakeError::Refused(
+                        "another `zkminer stake` request is still being finished (its stake and \
+                         balance read back): one at a time; nothing was sent"
+                            .into(),
+                    )),
+                );
                 continue;
             }
             tracing::error!(
@@ -429,24 +469,11 @@ pub(crate) fn spawn_watcher(
             );
             let (client, state, home) = (client.clone(), state.clone(), home.clone());
             tokio::spawn(async move {
-                *answering() = Some(req.id.clone());
-                let answer = zkminer_tui::stake::stake_with_client(
-                    &state,
-                    &client,
-                    req.amount,
-                    "`zkminer stake`",
-                )
-                .await;
+                let answer =
+                    zkminer_tui::stake::stake_with_client(&state, &client, req.amount, ORIGIN)
+                        .await;
                 // Unless a stop answered it already (`answer_unfinished`).
-                let ours = {
-                    let mut a = answering();
-                    let ours = a.as_deref() == Some(req.id.as_str());
-                    if ours {
-                        *a = None;
-                    }
-                    ours
-                };
-                if ours {
+                if end_answer(&req.id) {
                     write_response(&home, &req.id, &answer);
                 }
             });
@@ -811,25 +838,28 @@ mod tests {
     #[test]
     fn a_stop_answers_the_request_whose_stake_is_under_way() {
         use zkminer_tui::state::{StakeActionView, StakeStage};
+        let _g = ANSWERING_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        answering().clear();
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let sending = StakeActionView {
             amount: 10 * H,
-            origin: "`zkminer stake`".into(),
+            origin: ORIGIN.into(),
             stage: StakeStage::Sending,
         };
-        *answering() = Some("r-1".into());
+        assert!(begin_answer("r-1"));
         answer_unfinished_in(home, &sending);
         let got = std::fs::read_to_string(response_path_in(home, "r-1")).unwrap();
         assert!(
             got.starts_with("unknown: ") && got.contains("allowance"),
             "{got}"
         );
-        // Answered once: nothing attached now.
+        // Answered once: nothing attached now, and the request's own task writes nothing.
         std::fs::remove_file(response_path_in(home, "r-1")).unwrap();
         answer_unfinished_in(home, &sending);
         assert!(!response_path_in(home, "r-1").exists());
-        *answering() = Some("r-2".into());
+        assert!(!end_answer("r-1"));
+        assert!(begin_answer("r-2"));
         answer_unfinished_in(
             home,
             &StakeActionView {
@@ -842,5 +872,44 @@ mod tests {
             got.starts_with("refused: ") && got.contains("nothing was sent"),
             "{got}"
         );
+        assert!(!answer_pending());
     }
+
+    /// One request at a time, keyed by its id: while one is not answered (its stake, or the
+    /// read-backs after it) no other is taken, so none can drop the first's answer; a stop with
+    /// another origin's stake in flight leaves the request to its own answer.
+    #[test]
+    fn a_request_is_not_answered_for_another() {
+        use zkminer_tui::state::{StakeActionView, StakeStage};
+        let _g = ANSWERING_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        answering().clear();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        assert!(begin_answer("a-1"));
+        assert!(answer_pending());
+        assert!(
+            !begin_answer("b-2"),
+            "a second request while the first is open"
+        );
+        // The Wallet tab's stake in flight at a stop: not the request's.
+        answer_unfinished_in(
+            home,
+            &StakeActionView {
+                amount: H,
+                origin: "the Wallet tab".into(),
+                stage: StakeStage::Sending,
+            },
+        );
+        assert!(!response_path_in(home, "a-1").exists());
+        assert!(answer_pending());
+        // Its own task answers it, and only it.
+        assert!(!end_answer("b-2"));
+        assert!(end_answer("a-1"));
+        assert!(!answer_pending());
+        assert!(begin_answer("b-2"));
+        assert!(end_answer("b-2"));
+    }
+
+    /// The tests above share the process's [`ANSWERING`]: one at a time.
+    static ANSWERING_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 }
