@@ -104,6 +104,8 @@ impl WitnessRuntime {
 
     pub(crate) fn note_proving_timeout(&self, _timeout: Duration) {}
 
+    pub(crate) fn note_inline_sp1_waiting(&self, _waiting: usize) {}
+
     pub(crate) fn note_recovery_pass(&self, _scan_complete: bool, _undecided: Vec<B256>) {}
 
     pub(crate) fn claim_release(self: &Arc<Self>, _job_id: B256) -> ReleaseClaim {
