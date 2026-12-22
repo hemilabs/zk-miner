@@ -429,12 +429,20 @@ fn download(staging: &Path) -> Result<()> {
 fn lock(path: &Path) -> Result<File> {
     #[cfg(unix)]
     use std::os::unix::io::AsRawFd;
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    // Readable by its owner only: `flock` needs no write access, so a lock file another account can
+    // open is one it can hold, stalling every install here (on a Mac every account shares `staff`).
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options
         .open(path)
         .with_context(|| format!("cannot open {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
     #[cfg(unix)]
     loop {
         // SAFETY: flock on a descriptor we own.

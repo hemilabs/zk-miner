@@ -95,7 +95,7 @@ pub fn ensure_installed(report: &mut dyn FnMut(&str, Option<u64>, Option<u64>)) 
     );
     let tmp = home.join("tmp");
     fs::create_dir_all(&tmp).with_context(|| format!("cannot create {}", tmp.display()))?;
-    let lock = File::create(tmp.join(format!(".risc0-groth16-{VERSION}.lock")))?;
+    let lock = open_lock_file(&tmp.join(format!(".risc0-groth16-{VERSION}.lock")))?;
     lock.lock()
         .context("cannot lock the risc0-groth16 install")?;
     if complete(&dir) {
@@ -356,5 +356,30 @@ mod tests {
     fn the_pinned_url_names_the_pinned_hash() {
         assert!(ARCHIVE_URL.ends_with(ARCHIVE_SHA256));
         assert!(!ARCHIVE_URL.contains(char::is_whitespace));
+    }
+}
+
+/// The install lock file, readable by its owner only: `flock` needs no write access, so a lock file
+/// another account can open is one it can hold, and every warm-up here would wait on it (on a Mac,
+/// where every account shares the `staff` group and `~/.risc0` is 0755). An older 0644 one is
+/// narrowed too.
+fn open_lock_file(path: &std::path::Path) -> Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        let file = options
+            .open(path)
+            .with_context(|| format!("cannot open {}", path.display()))?;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        options
+            .open(path)
+            .with_context(|| format!("cannot open {}", path.display()))
     }
 }

@@ -313,7 +313,8 @@ that failed because a GPU pipeline did not compile. Rows printed above it under 
 are incomplete` are the programs that did prove; nothing was saved or used for pricing, so `zkminer
 run` does not price jobs from it. Then:
 
-1. Run `tools/macos-smoke.sh` from the kit folder. It proves and verifies one small proof and ends
+1. Stop `zkminer run` (`zkminer stop`), then run `tools/macos-smoke.sh` from the kit folder; it
+   refuses with exit 10 while a zkminer process runs. It proves and verifies one small proof and ends
    with `RESULT:` and an exit status: 1 means the proof failed (send its log with your report), 4
    that this is a virtual machine's GPU (results there say nothing about a real Mac), 5 that the
    prover refuses this Mac, 7 that the Groth16 component is missing (`./install.sh --with-groth16`),

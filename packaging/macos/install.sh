@@ -412,7 +412,11 @@ if [ $groth16 = 1 ]; then
   else
     tmp=$g16_home/tmp
     mkdir -p "$tmp"
-    exec 9>"$tmp/.risc0-groth16-$(info groth16_version).lock"
+    # Readable by its owner only (as the worker makes it): flock needs no write access, so a lock
+    # file another account on this Mac can open is one it can hold.
+    (umask 077; : >> "$tmp/.risc0-groth16-$(info groth16_version).lock")
+    chmod 600 "$tmp/.risc0-groth16-$(info groth16_version).lock" 2>/dev/null || true
+    exec 9>>"$tmp/.risc0-groth16-$(info groth16_version).lock"
     say "taking the risc0-groth16 install lock (waits while a worker installs it)"
     perl -e 'use Fcntl qw(:flock); open(my $f, ">&=", 9) or die "$!\n"; flock($f, LOCK_EX) or die "$!\n"' \
       || die "cannot lock $tmp/.risc0-groth16-$(info groth16_version).lock"

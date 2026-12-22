@@ -21,8 +21,8 @@
 #                       turned on for that run (ZKMINER_SP1_METAL=1): every SP1 benchmark program
 #                       proved and verified on the GPU. Needs 24 GB of RAM or more, SP1's Groth16
 #                       circuit (install.sh --with-sp1-groth16) and no other heavy GPU work
-#                       meanwhile: refused (exit 10) while a zkminer process of this user runs
-#                       (stop zkminer run first)
+#                       meanwhile. Any proof (RISC Zero or SP1) is refused (exit 10) while a zkminer
+#                       process of this user runs (stop zkminer run first); --no-proof is not
 #   --sp1-worker PATH   the SP1 worker (default: as for --worker, zkminer-prove-sp1); the server it
 #                       runs is ~/.sp1/bin/sp1-gpu-server-metal, which the worker first replaces with
 #                       the sp1-gpu-server-metal beside it when they differ
@@ -132,10 +132,14 @@ fi
 # servers use the same unified memory the SP1 proof needs (two heavy GPU workloads at once on one
 # Mac), so the proof is refused before anything is launched. Names, not command lines: this
 # script's own command line may name the SP1 worker.
-if [ $sp1 = 1 ] && [ $proof = 1 ]; then
+# The RISC Zero proof likewise: a full GPU proof beside a running miner takes the memory and the GPU
+# its claimed jobs are proved with.
+if [ $proof = 1 ]; then
   busy=$(pgrep -l -u "$(id -u)" '^(zkminer|sp1-gpu-server)' 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
   if [ -n "$busy" ]; then
-    echo "macos-smoke.sh: --sp1: zkminer processes of this user are running ($busy): stop zkminer run (or the benchmark) first, the SP1 proof needs the memory they use (exit 10)" >&2
+    what="the proof needs the GPU and the memory they use"
+    [ $sp1 = 1 ] && what="--sp1: the SP1 proof needs the memory they use"
+    echo "macos-smoke.sh: zkminer processes of this user are running ($busy): stop zkminer run (or the benchmark) first; $what; --no-proof checks the launch only (exit 10)" >&2
     exit 10
   fi
 fi

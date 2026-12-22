@@ -666,6 +666,16 @@ fn main() {
     // and the server's install: a declined run starts and touches nothing.
     #[cfg(target_os = "macos")]
     if args.iter().any(|a| a == "--benchmark") {
+        // Never beside a running miner: its server listens on the same socket path, so this run's
+        // client would prove on the miner's server (within the miner worker's memory ceiling), and
+        // the server this run starts would then take the path from the miner's.
+        if miner_lock_is_held() {
+            eprintln!(
+                "BENCHMARK DECLINED: a zkminer (miner or benchmark) holds ~/.zkminer/miner.lock: \
+                 stop it first (`zkminer stop`); this run would share its SP1 server"
+            );
+            std::process::exit(10);
+        }
         match metal_device::benchmark_switch_here() {
             Ok(note) => eprintln!("{note}"),
             Err(why) => {
@@ -804,6 +814,21 @@ fn main() {
         } else {
             1
         });
+    }
+}
+
+/// macOS: whether a zkminer of this user holds `~/.zkminer/miner.lock` (`zkminer run`, or
+/// `zkminer benchmark`, for their whole lives). Probed by trying the lock and letting it go at once,
+/// as `zkminer doctor` does; a lock that cannot be opened is not taken for a running miner.
+#[cfg(target_os = "macos")]
+fn miner_lock_is_held() -> bool {
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    let path = std::path::Path::new(&home).join(".zkminer/miner.lock");
+    match std::fs::OpenOptions::new().write(true).open(&path) {
+        Ok(f) => matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+        Err(_) => false,
     }
 }
 
