@@ -2178,6 +2178,9 @@ mod activity_log_tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mut s = MinerState::default();
         tracing::subscriber::with_default(Capture(seen.clone()), || {
+            // Another test's thread may have registered these callsites with no subscriber while
+            // this one ran (a cached "never"): ask every callsite again under this subscriber.
+            tracing::callsite::rebuild_interest_cache();
             s.add_log(LogLevel::Warn, "a warning");
             s.add_log(LogLevel::Success, "done");
             s.add_log_logged(LogLevel::Error, "logged by the caller");

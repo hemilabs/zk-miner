@@ -1654,7 +1654,9 @@ whether the expected hash matches. It exits non-zero when:
 - the binding is NONE without `--assigned` (or the descriptor's assigned prover);
 - the router would refuse the binding at submit (`InvalidJournalBinding`), a range ends past the
   statement, or the hash does not match;
-- the proof-nonce marker is on a job that is not `sp1.groth16.v1`.
+- the proof-nonce marker is on a job that is not `sp1.groth16.v1`;
+- the binding is FULL and the statement is longer than the journal can be (32,768 bytes, or that less
+  the 64-byte prefix under the journal-prefix marker): no prover could fulfil it.
 
 `binding check --witness W` also reports the guest input's sha256 as a bundle records it
 (`sha256(abi.encode(jobId, prover) ‖ W)` under the journal-prefix marker, give `--job-id` or the

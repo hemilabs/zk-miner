@@ -654,11 +654,25 @@ fn wallet_stake_key(
 /// (and in mock mode, whose proofs are simulated), else ask first. The benchmark needs the cards: a
 /// proof beside it slows both and measures the card wrong.
 fn request_benchmark(state: &mut MinerState) -> PostKeyAction {
+    if benchmark_busy(state) {
+        state.add_log(
+            LogLevel::Warn,
+            "A benchmark is already running or waiting to start: not starting another",
+        );
+        return PostKeyAction::None;
+    }
     if state.mock || state.proofs_in_flight() == 0 {
         return start_benchmark(state);
     }
     state.benchmark_request = Some(BenchmarkRequest::Asking);
     PostKeyAction::None
+}
+
+/// Whether a benchmark runs, waits for the cards, or the startup one is still to come: a second
+/// one beside it would measure the cards against each other, and the first to finish would let
+/// claims resume while the other still measures.
+fn benchmark_busy(state: &MinerState) -> bool {
+    state.benchmark_running || state.startup_benchmark_pending || state.benchmark_request.is_some()
 }
 
 /// Starts the benchmark: from here the brain holds new claims (`MinerState::benchmark_hold`).
@@ -961,6 +975,13 @@ fn settings_action_to_post_key(action: SettingsAction, state: &mut MinerState) -
         }
         SettingsAction::GpuTuningReset { device_id } => PostKeyAction::ResetGpuTuning { device_id },
         SettingsAction::GpuTuningBenchmark { device_id } => {
+            if benchmark_busy(state) || state.benchmark_device_in_progress.is_some() {
+                state.add_log(
+                    LogLevel::Warn,
+                    "A benchmark is already running or waiting to start: not starting another",
+                );
+                return PostKeyAction::None;
+            }
             // `device_id` here is a TUNING id (PCI bus). Benchmark rows are keyed
             // in the prover's namespace, so map across before summing -- comparing
             // them directly made the baseline read a neighbouring card, and made
@@ -1642,6 +1663,36 @@ mod batch4_tests {
         handle_key(&mut s, key(KeyCode::Esc));
         assert_eq!(s.benchmark_request, None);
         assert_eq!(s.benchmark_hold(), None);
+    }
+
+    /// A second benchmark is not started beside one that runs, waits for the cards, or is still
+    /// to come at startup: the first to finish would let claims resume while the other measures.
+    #[test]
+    fn a_second_benchmark_is_refused_while_one_runs_or_waits() {
+        for set in [
+            |s: &mut MinerState| s.benchmark_running = true,
+            |s: &mut MinerState| s.startup_benchmark_pending = true,
+            |s: &mut MinerState| s.benchmark_request = Some(BenchmarkRequest::Asking),
+        ] {
+            let mut s = MinerState::default();
+            set(&mut s);
+            assert!(matches!(request_benchmark(&mut s), PostKeyAction::None));
+            assert!(matches!(
+                settings_action_to_post_key(
+                    SettingsAction::GpuTuningBenchmark {
+                        device_id: "0000:01:00.0".into()
+                    },
+                    &mut s
+                ),
+                PostKeyAction::None
+            ));
+            assert!(s.benchmark_device_in_progress.is_none());
+        }
+        let mut s = MinerState::default();
+        assert!(matches!(
+            request_benchmark(&mut s),
+            PostKeyAction::RunBenchmark
+        ));
     }
 
     /// Mock mode never writes the miner's benchmarks.json; a real run does.
