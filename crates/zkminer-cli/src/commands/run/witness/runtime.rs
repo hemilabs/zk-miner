@@ -5068,6 +5068,9 @@ impl WitnessRuntime {
         // The failure of the last attempt that ran the guest, if one did: a later refusal before
         // the start (another program's memory) does not make it the host's.
         let mut guest_failure: Option<LockFailure> = None;
+        // Whether a proof attempt was refused for GPU memory: a proof started after such a wait
+        // started late, on the host's account.
+        let mut waited_for_gpu_memory = false;
         // Whether the job's row shows the GPU-memory wait (cleared at the next dispatch).
         let mut wait_note_up = false;
         // After a divergence, the re-versioned bundle is proven on the slot that diverged: it is the
@@ -5108,11 +5111,12 @@ impl WitnessRuntime {
                         continue;
                     }
                     // Out of time: the caller's guest only if an attempt of it ran, and never when a
-                    // verifier swap's readyAt (governance) is what ends the budget.
+                    // verifier swap's readyAt (governance) is what ends the budget, or when the lock
+                    // waited for GPU memory (its proof started late on the host's account).
                     l.failure = Some(LockFailure {
                         slot: None,
                         class: PostLockFailureClass::ProveTimeEstimate,
-                        caller: ran && cutoff == l.lock_deadline,
+                        caller: ran && cutoff == l.lock_deadline && !waited_for_gpu_memory,
                     });
                     bail!(
                         "abandoning witness lock {} before its {}: only {} s of proving budget left",
@@ -5224,7 +5228,13 @@ impl WitnessRuntime {
             // Its estimate on each of its slots goes with it to the card line, where it goes first
             // (`with_card_priority`) except ahead of an inline job that would miss its latest start
             // behind it: that is judged by this estimate.
-            let (fits, estimates): (Vec<String>, HashMap<String, Duration>) = {
+            // And each slot's estimate without the plan's margin, which bounds the GPU-memory waits
+            // (`run::gpu_memory_wait`).
+            let (fits, estimates, wait_estimates): (
+                Vec<String>,
+                HashMap<String, Duration>,
+                HashMap<String, Duration>,
+            ) = {
                 let halted = l
                     .record
                     .po2_results
@@ -5242,22 +5252,30 @@ impl WitnessRuntime {
                 let (_, fits) = plan.for_job(cycles, execute_secs, timeout.as_secs(), |need| {
                     budget.is_none_or(|b| need <= b)
                 });
-                let estimates = all
-                    .iter()
-                    .filter_map(|(slot, _)| {
-                        let device =
-                            zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(slot);
-                        let card = plan.cards.iter().find(|c| c.device == device)?;
-                        let secs =
-                            estimate_prove_secs(cycles, &card.plan(plan.margin), execute_secs);
-                        Some((slot.clone(), Duration::from_secs(secs)))
-                    })
-                    .collect();
-                (fits.into_iter().map(|c| c.device).collect(), estimates)
+                let at = |margin: Option<f64>| -> HashMap<String, Duration> {
+                    all.iter()
+                        .filter_map(|(slot, _)| {
+                            let device =
+                                zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(slot);
+                            let card = plan.cards.iter().find(|c| c.device == device)?;
+                            let secs = estimate_prove_secs(
+                                cycles,
+                                &card.plan(margin.unwrap_or(plan.margin)),
+                                execute_secs,
+                            );
+                            Some((slot.clone(), Duration::from_secs(secs)))
+                        })
+                        .collect()
+                };
+                (
+                    fits.into_iter().map(|c| c.device).collect(),
+                    at(None),
+                    at(Some(1.0)),
+                )
             };
-            // The fastest usable card's estimate (a slot it may be proven on now), for the GPU-memory
-            // waits below (the estimates are moved into the proof).
-            let shortest_estimate = estimates
+            // The fastest usable card's estimate (a slot it may be proven on now), without the
+            // plan's margin, for the GPU-memory waits below.
+            let shortest_estimate = wait_estimates
                 .iter()
                 .filter(|(slot, _)| sizes.contains_key(*slot))
                 .map(|(_, d)| *d)
@@ -5365,6 +5383,9 @@ impl WitnessRuntime {
                 }
                 Err(e) => {
                     let msg = zkminer_chain::programs::sanitize_log(&format!("{e:#}"));
+                    // An attempt refunded below (a kill at a stale cutoff, a wait for GPU memory)
+                    // is not the job's failure: it leaves the earlier one as it was.
+                    let earlier_failure = guest_failure.clone();
                     if !refused_before_start(&e) {
                         guest_failure = Some(LockFailure::on(
                             used.clone(),
@@ -5385,6 +5406,7 @@ impl WitnessRuntime {
                                 b >= Duration::from_secs(run::MIN_ATTEMPT_BUDGET_SECS)
                             })
                         {
+                            guest_failure = earlier_failure;
                             attempt = attempt.saturating_sub(1);
                             continue;
                         }
@@ -5402,6 +5424,9 @@ impl WitnessRuntime {
                                 &quarantined,
                             )
                         };
+                        // A lock that waited for GPU memory started its proof late, in the slack
+                        // the wait spent: an overrun then is not the caller's.
+                        f.caller &= !waited_for_gpu_memory;
                         // A verifier swap's readyAt that ended the budget is governance's.
                         f.caller &= self.proving_cutoff(l) == l.lock_deadline;
                         l.failure = Some(f);
@@ -5424,13 +5449,34 @@ impl WitnessRuntime {
                             ))
                             .into());
                         }
-                        let left =
-                            run::deadline_proof_budget(cutoff).map(|b| b.saturating_sub(reserve));
+                        waited_for_gpu_memory = true;
                         // A proof stopped part-way (Windows' eviction) ran the guest: its waits
                         // stay the old cap's, then cost attempts.
                         let estimate = shortest_estimate.filter(|_| shortage.evicted_bytes == 0);
-                        match run::gpu_memory_wait(estimate, left, gpu_waits) {
+                        // While the job's clock is stopped, its window is not running out: wait
+                        // while it is held, and count the credit still coming otherwise, as the
+                        // inline loop does (never against a verifier swap's readyAt).
+                        let clock = if cutoff == l.lock_deadline {
+                            self.client.job_clock_state(psid).await.ok()
+                        } else {
+                            None
+                        };
+                        let (held, coming) = clock_credit(clock.as_ref());
+                        let left = run::deadline_proof_budget(cutoff)
+                            .map(|b| b.saturating_sub(reserve) + coming);
+                        let next = if held && estimate.is_some() {
+                            run::GpuMemoryWait::Wait
+                        } else {
+                            run::gpu_memory_wait(
+                                estimate,
+                                left,
+                                gpu_waits,
+                                shortage.ours_in_the_way,
+                            )
+                        };
+                        match next {
                             run::GpuMemoryWait::Wait => {
+                                guest_failure = earlier_failure;
                                 gpu_waits += 1;
                                 attempt = attempt.saturating_sub(1);
                                 // Once, then about once a minute: the wait can last most of the
@@ -7222,6 +7268,17 @@ fn prove_failure(
     }
 }
 
+/// Whether a job's clock is held (a pause or a Disabled adapter), and the credit still coming to its
+/// window: a full RESUME_GRACE (900 s) while held, the remaining tail of a running grace otherwise.
+/// An unreadable state is neither, as the inline loop reads it.
+fn clock_credit(clock: Option<&zkminer_chain::jobs::JobClockState>) -> (bool, Duration) {
+    match clock {
+        Some(c) if c.hold.is_some() => (true, Duration::from_secs(900)),
+        Some(c) => (false, Duration::from_secs(c.tail)),
+        None => (false, Duration::ZERO),
+    }
+}
+
 /// A proof refused before it started for want of memory, by this host's admission: GPU memory
 /// held elsewhere (not a proof stopped part-way for Windows' eviction), or host RAM the attempt
 /// never reached. Not a refusal the worker reported itself (`WorkerReportedRefusal`): the worker
@@ -7758,6 +7815,72 @@ mod tests {
             prove_failure(&crashed, Some("gpu0".into()), &q, None),
             LockFailure::on(Some("gpu0".into()), PostLockFailureClass::Gpu, &q)
         );
+    }
+
+    /// The witness lock's GPU-memory wait reads the job clock as the inline loop does: held, it
+    /// waits; otherwise the credit still coming (a full grace after a hold, a running grace's tail)
+    /// is counted in the time left.
+    #[test]
+    fn the_gpu_memory_wait_counts_the_job_clock_as_the_inline_loop_does() {
+        use zkminer_chain::jobs::{GovernanceHold, JobClockState};
+        let s = Duration::from_secs;
+        let held = JobClockState {
+            hold: Some(GovernanceHold::Paused),
+            tail: 0,
+        };
+        assert_eq!(clock_credit(Some(&held)), (true, s(900)));
+        let tail = JobClockState {
+            hold: None,
+            tail: 420,
+        };
+        assert_eq!(clock_credit(Some(&tail)), (false, s(420)));
+        assert_eq!(clock_credit(None), (false, s(0)));
+        // A running tail turns a release into a wait: 60 s on the view, 420 s still coming.
+        let left = s(60) + clock_credit(Some(&tail)).1;
+        assert_eq!(
+            run::gpu_memory_wait(Some(s(120)), Some(s(60)), 0, false),
+            run::GpuMemoryWait::ReleaseForTime
+        );
+        assert_eq!(
+            run::gpu_memory_wait(Some(s(120)), Some(left), 0, false),
+            run::GpuMemoryWait::Wait
+        );
+        // The loop itself: the clock is read on a shortage, held waits, the credit is added, and
+        // our own memory in the way is never released for time.
+        let src = include_str!("runtime.rs");
+        let arm = &src[src
+            .find("let (held, coming) = clock_credit(clock.as_ref());")
+            .unwrap()..];
+        let arm = &arm[..arm.find("run::GpuMemoryWait::CapReached => {}").unwrap()];
+        assert!(arm.contains("let next = if held && estimate.is_some() {"));
+        assert!(arm.contains(".map(|b| b.saturating_sub(reserve) + coming);"));
+        assert!(arm.contains("shortage.ours_in_the_way,"));
+    }
+
+    /// An attempt refunded (killed at a stale cutoff that a pause credit moved, or a wait for GPU
+    /// memory) leaves the earlier guest failure as it was: it is not the job's failure, and a later
+    /// refusal before the start must not charge it to the caller. An overrun after a GPU-memory wait
+    /// is not the caller's either.
+    #[test]
+    fn a_refunded_attempt_is_not_kept_as_the_guests_failure() {
+        let src = include_str!("runtime.rs");
+        let start = src
+            .find("let earlier_failure = guest_failure.clone();")
+            .unwrap();
+        let arm = &src[start..];
+        let arm = &arm[..arm
+            .find("} else if let Some(shortage) = e.downcast_ref::<HostMemoryShortage>()")
+            .unwrap()];
+        // Both refunds restore it, before they continue.
+        assert_eq!(arm.matches("guest_failure = earlier_failure;").count(), 2);
+        let refund = arm.find("guest_failure = earlier_failure;").unwrap();
+        assert!(arm[refund..].trim_start().starts_with(
+            "guest_failure = earlier_failure;
+                            attempt = attempt.saturating_sub(1);
+                            continue;"
+        ));
+        assert!(arm.contains("f.caller &= !waited_for_gpu_memory;"));
+        assert!(src.contains("caller: ran && cutoff == l.lock_deadline && !waited_for_gpu_memory,"));
     }
 
     /// A host-RAM refusal before the proof ran is the host's, one after it ran (an OOM kill) the

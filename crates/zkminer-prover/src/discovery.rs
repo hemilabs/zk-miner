@@ -2308,7 +2308,12 @@ pub fn survey_workers(
                     } else {
                         Vec::new()
                     };
-                if cuda_cards.is_empty() {
+                if cuda_cards.is_empty()
+                    && gpu_tag == "generic"
+                    && leaves_out_unpinned_worker(backend, gpu_name_filter().as_deref())
+                {
+                    // See `leaves_out_unpinned_worker`.
+                } else if cuda_cards.is_empty() {
                     found.push(DiscoveredWorker {
                         backend: backend.to_string(),
                         gpu_tag,
@@ -2381,6 +2386,10 @@ pub fn survey_workers(
                         path: path.clone(),
                     });
                 }
+            } else if *gpu_tag == "generic"
+                && leaves_out_unpinned_worker(backend, gpu_name_filter().as_deref())
+            {
+                // See `leaves_out_unpinned_worker`.
             } else if *gpu_tag == "generic" {
                 // Generic binary: single entry, no GPU pinning
                 found.push(DiscoveredWorker {
@@ -2647,6 +2656,25 @@ fn warn_if_index_order_is_not_pci_order(gpus: &[DetectedGpu]) {
 /// and let the SDK set `CUDA_VISIBLE_DEVICES` on its child the way it expects to.
 pub fn drives_cuda_without_visibility_pin(backend: &str) -> bool {
     backend == "sp1"
+}
+
+/// Whether the unpinned generic worker of `backend` is left out, saying why: one that drives CUDA
+/// without the visibility pin (SP1) and serves none of the cards kept, while the operator chose the
+/// cards by name (`filter`, [`GPU_NAME_FILTER_ENV`]). Started unpinned, its SDK takes CUDA device 0,
+/// which is then a card the filter left out (or no card at all), under the id `cpu`, with no card
+/// lock and out of reach of `exclude_devices`.
+fn leaves_out_unpinned_worker(backend: &str, filter: Option<&str>) -> bool {
+    let Some(filter) = filter else {
+        return false;
+    };
+    if !drives_cuda_without_visibility_pin(backend) {
+        return false;
+    }
+    tracing::warn!(
+        "{GPU_NAME_FILTER_ENV}={filter:?} keeps no card the {backend} worker can drive; not starting \
+         it unpinned, where it would take CUDA device 0 whatever the filter says"
+    );
+    true
 }
 
 /// Is this backend known to FAULT on a card of this compute capability, regardless of its size?
@@ -3979,6 +4007,11 @@ mod tests {
         assert!(drives_cuda_without_visibility_pin("sp1"));
         assert!(!drives_cuda_without_visibility_pin("risc0"));
         assert!(!drives_cuda_without_visibility_pin("openvm"));
+        // An unpinned SP1 worker that serves no kept card is left out only while the cards are chosen
+        // by name: it would take CUDA device 0, a card the filter left out.
+        assert!(leaves_out_unpinned_worker("sp1", Some("9070")));
+        assert!(!leaves_out_unpinned_worker("sp1", None));
+        assert!(!leaves_out_unpinned_worker("risc0", Some("9070")));
         // The tag inference is unchanged — the expansion is what differs, so that the SDK can still
         // be handed an unfiltered view of the devices.
         assert_eq!(

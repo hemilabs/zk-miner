@@ -3799,10 +3799,6 @@ fn oom_may_be_recorded(admitted_foreign: Option<u64>, foreign_now: Option<u64>) 
 /// it at once.
 pub const RISC0_SHORT_FOR: Duration = Duration::from_secs(300);
 
-/// The size an SP1 slot's short mark is kept under (`WorkerPool::sp1_card_short`): SP1 has no
-/// segment size, and a mark made for it never meets a risc0 size.
-const SP1_SHORT_PO2: u8 = u8::MAX;
-
 /// Foreign VRAM below this is driver bookkeeping, not an occupant: no claim is held back for it.
 const NOTABLE_FOREIGN_VRAM: u64 = 64 << 20;
 
@@ -6666,22 +6662,11 @@ impl WorkerPool {
         }
     }
 
-    /// Whether an SP1 proof on `key`'s card was refused for VRAM another program alone holds, and
-    /// no check since has found the room (as [`Self::risc0_card_short`] for risc0). Only reads: a
-    /// risc0 slot's mark (kept under its segment size) is not this, and stays.
-    pub fn sp1_card_short(&self, key: &str) -> bool {
-        self.risc0_short
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .is_some_and(|s| s.po2 == SP1_SHORT_PO2)
-    }
-
     /// Reads `key`'s card now, before a job is claimed for it: whether a proof of its backend (a
     /// risc0 one whose smallest size for the card is `risc0_po2`, the floor admission checks) would
     /// be refused for VRAM another program holds. Short only when that memory alone rules the proof
     /// out ([`foreign_alone_defeats`]) and it does not fit with every sibling of ours that
-    /// room-making recycles gone; nothing is marked (a refused proof marks the card). Room enough
+    /// room-making recycles gone; nothing is marked (a refused risc0 proof marks the card). Room enough
     /// clears a mark. `false` when the card cannot be
     /// read or its applications were not, when admission sets no floor (a Windows Intel card, free-
     /// VRAM checks off), or when only our own memory stands in the way. One reading, shared for
@@ -6749,7 +6734,7 @@ impl WorkerPool {
         }
         // Short for this claim only: no mark, which would hold claims back for minutes on one
         // reading (memory of a worker of ours just exited can read as another program's for a
-        // moment). A proof refused at admission marks the card.
+        // moment). A risc0 proof refused at admission marks the card.
         card.foreign() >= NOTABLE_FOREIGN_VRAM && foreign_alone_defeats(&card, need)
     }
 
@@ -13887,13 +13872,7 @@ impl WorkerPool {
     /// workers hold (`idle`, recycled), and what idle measure workers hold (recycled too,
     /// `make_host_room`).
     fn returning_host_memory(&self, reserved: u64, resident: u64, idle: u64) -> u64 {
-        let measures = self.inflight_measures_snapshot();
-        let charged = measures
-            .iter()
-            .fold(0u64, |sum, (_, m)| sum.saturating_add(m.host_bytes));
-        let holding = measures.iter().fold(0u64, |sum, (key, _)| {
-            sum.saturating_add(self.measuring_host_bytes(key).unwrap_or(0))
-        });
+        let (charged, holding) = self.measures_charged_and_holding();
         let idle_measures = self
             .idle_measure_holdings()
             .iter()
@@ -13934,6 +13913,28 @@ impl WorkerPool {
         {
             None
         }
+    }
+
+    /// What the measurements in flight are charged on the ledger (their caps), and what they hold
+    /// now, which a claimed proof gets back by preempting them: a measurement on a worker by that
+    /// worker's reading; work outside the pool (`cancel` set: a sandboxed SP1 witness execute, whose
+    /// tree no pid here names) by its charge, as the preemption planner credits it
+    /// (`preempt_measures_for_host`).
+    fn measures_charged_and_holding(&self) -> (u64, u64) {
+        let measures = self.inflight_measures_snapshot();
+        measures
+            .iter()
+            .fold((0u64, 0u64), |(charged, holding), (key, m)| {
+                let held = if m.cancel.is_some() {
+                    m.host_bytes
+                } else {
+                    self.measuring_host_bytes(key).unwrap_or(0)
+                };
+                (
+                    charged.saturating_add(m.host_bytes),
+                    holding.saturating_add(held),
+                )
+            })
     }
 
     /// What the worker a measurement runs on holds now: a measure worker's, else the prove worker's
@@ -14750,13 +14751,7 @@ impl WorkerPool {
         if !MEASURES_PREEMPTIBLE {
             return false;
         }
-        let measures = self.inflight_measures_snapshot();
-        let charged = measures
-            .iter()
-            .fold(0u64, |sum, (_, m)| sum.saturating_add(m.host_bytes));
-        let holding = measures.iter().fold(0u64, |sum, (key, _)| {
-            sum.saturating_add(self.measuring_host_bytes(key).unwrap_or(0))
-        });
+        let (charged, holding) = self.measures_charged_and_holding();
         fits_with_measures_preempted(
             expected_peak,
             resident,
@@ -16368,9 +16363,10 @@ impl WorkerPool {
             (room_floor, floor)
         };
         // The refusal below the floor (after room was made, or before when another program's memory
-        // alone rules the proof out): typed and free, and the card marked short for claims a while
-        // (`risc0_card_short`, `sp1_card_short`), as each job claimed for it would wait here and,
-        // on a single card, be released.
+        // alone rules the proof out): typed and free, and a risc0 card marked short for risc0 claims
+        // a while (`risc0_card_short`), as each job claimed for it would wait here and, on a single
+        // card, be released. An SP1 card is not marked: its claims read the card fresh
+        // (`card_short_now`) for the same condition.
         // A TYPED error: the caller must not read this as worker ill-health — the card and the
         // worker are both fine — and must not be able to have it forged by guest text. It costs no
         // attempt, so the retry tries another card and then waits; foreign VRAM is often transient.
@@ -16398,13 +16394,6 @@ impl WorkerPool {
                     .filter(|&card| po2 <= card)
                     .unwrap_or(po2);
                 self.note_risc0_card_short(key, needed, mark);
-            } else if backend == zkminer_prover_protocol::BACKEND_SP1
-                && !card.apps_unread
-                && foreign >= NOTABLE_FOREIGN_VRAM
-                && foreign_alone_defeats(card, needed)
-            {
-                // SP1 too, when another program's memory alone is what is short.
-                self.note_risc0_card_short(key, needed, SP1_SHORT_PO2);
             }
             anyhow::Error::new(shortage)
         };
@@ -20588,34 +20577,6 @@ mod tests {
         assert!(pool.risc0_card_short(key, 19));
         pool.recheck_risc0_short(key);
         assert!(!pool.risc0_card_short(key, 19));
-    }
-
-    /// An SP1 card another program's VRAM left too little room on claims no SP1 job until a check
-    /// finds the room, as a risc0 one: its mark is kept under SP1's own size, which no risc0 size
-    /// meets. A check before a claim (`card_short_now`) on a card it cannot read holds nothing
-    /// back and leaves a mark as it is.
-    #[test]
-    fn an_sp1_card_short_of_vram_claims_none_until_a_check_finds_room() {
-        let key = "sp1:rocm:7";
-        let pool = pool_with_keys(&[key]);
-        assert!(!pool.sp1_card_short(key));
-        assert!(!pool.card_short_now(key, None));
-        pool.note_risc0_card_short(key, 10 << 30, SP1_SHORT_PO2);
-        assert!(pool.sp1_card_short(key));
-        assert!(
-            !pool.card_short_now(key, None),
-            "no reading: nothing held back"
-        );
-        assert!(pool.sp1_card_short(key), "and the mark stands");
-        pool.risc0_short.lock().unwrap().get_mut(key).unwrap().until =
-            Instant::now() - Duration::from_secs(1);
-        assert_eq!(pool.risc0_short_due(), vec![key.to_string()]);
-        pool.recheck_risc0_short(key);
-        assert!(!pool.sp1_card_short(key));
-        // A risc0 card's mark is not an SP1 one.
-        pool.note_risc0_card_short("risc0:rocm:6", 8 << 30, 19);
-        assert!(!pool.sp1_card_short("risc0:rocm:6"));
-        assert!(pool.risc0_card_short("risc0:rocm:6", 19));
     }
 
     #[test]
@@ -26097,24 +26058,12 @@ mod spill_and_cap_tests {
         let e = pool.check_vram_budget(key, None, None).unwrap_err();
         assert_eq!(shortage(&e).needed_bytes, Some(floor));
         assert_eq!(pool.test_admitted_foreign(key), None);
-        // An SP1 refusal for another program's memory marks this SP1 slot short for SP1 claims
-        // (`sp1_card_short`), and no card short for risc0.
-        assert!(pool.sp1_card_short(key));
-        assert_eq!(
-            pool.risc0_short
-                .lock()
-                .unwrap()
-                .values()
-                .map(|s| s.po2)
-                .collect::<Vec<_>>(),
-            vec![SP1_SHORT_PO2]
-        );
+        // An SP1 refusal marks no card: SP1 claims read the card fresh (`card_short_now`).
+        assert!(pool.risc0_short.lock().unwrap().is_empty());
 
-        // Admitted again (which clears the mark), then a card that cannot be read: no opinion, and
-        // no stale reading.
+        // Admitted again, then a card that cannot be read: no opinion, and no stale reading.
         pool.test_set_cards(key, vec![Some(card(0, 0))]);
         pool.check_vram_budget(key, None, None).unwrap().unwrap();
-        assert!(!pool.sp1_card_short(key));
         assert_eq!(pool.test_admitted_foreign(key), Some(0));
         pool.test_set_cards(key, vec![None]);
         assert!(pool.check_vram_budget(key, None, None).unwrap().is_none());
@@ -26138,15 +26087,15 @@ mod spill_and_cap_tests {
         let fits = TOTAL_MIB - RESERVED_MIB - floor.div_ceil(MIB);
         pool.test_set_cards(key, vec![Some(card(fits, 0))]);
         assert!(!pool.card_short_now(key, None));
-        assert!(!pool.sp1_card_short(key));
+        assert!(!marked(&pool, key));
         pool.test_set_cards(key, vec![Some(card(fits + 1, 0))]);
         assert!(pool.card_short_now(key, None));
-        assert!(!pool.sp1_card_short(key), "the check alone marks nothing");
-        // A mark a refused proof made goes when a check finds room.
-        pool.note_risc0_card_short(key, floor, SP1_SHORT_PO2);
+        assert!(!marked(&pool, key), "the check alone marks nothing");
+        // A mark goes when a check finds room.
+        pool.note_risc0_card_short(key, floor, 0);
         pool.test_set_cards(key, vec![Some(card(0, 0))]);
         assert!(!pool.card_short_now(key, None));
-        assert!(!pool.sp1_card_short(key));
+        assert!(!marked(&pool, key));
         // Short only with our memory that does not move (a worker pinned to another card holding
         // a context here): nothing marked.
         pool.test_set_cards(
@@ -26157,7 +26106,7 @@ mod spill_and_cap_tests {
             })],
         );
         assert!(!pool.card_short_now(key, None));
-        assert!(!pool.sp1_card_short(key));
+        assert!(!marked(&pool, key));
         // The applications not read: no opinion.
         pool.test_set_cards(
             key,
@@ -26167,7 +26116,44 @@ mod spill_and_cap_tests {
             })],
         );
         assert!(!pool.card_short_now(key, None));
-        assert!(!pool.sp1_card_short(key));
+        assert!(!marked(&pool, key));
+    }
+
+    /// Work outside the pool (a sandboxed SP1 witness execute, `cancel` set) counts on the claim
+    /// side as holding its whole charge, as the preemption planner credits it: a claimed proof would
+    /// stop it and get that memory back. A measurement on a worker counts what its worker holds
+    /// (none here: no worker to read).
+    #[test]
+    fn a_sandboxed_executes_charge_counts_as_coming_back_to_a_claim() {
+        let pool = pool(&["sp1:cuda:0"]);
+        let measure = |cancel: Option<Arc<dyn Fn() + Send + Sync>>| InflightMeasure {
+            pid: Arc::new(AtomicU32::new(0)),
+            pid_starttime: Arc::new(AtomicU64::new(0)),
+            expected_pid: 0,
+            expected_starttime: 0,
+            generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
+            preempt: Arc::new(AtomicBool::new(false)),
+            host_bytes: 16 << 30,
+            cancel,
+        };
+        pool.inflight_measures.lock().unwrap().insert(
+            "witness-execute:sp1:ab".to_string(),
+            measure(Some(Arc::new(|| {}))),
+        );
+        assert_eq!(pool.measures_charged_and_holding(), (16 << 30, 16 << 30));
+        pool.inflight_measures
+            .lock()
+            .unwrap()
+            .insert("sp1:measure:0".to_string(), measure(None));
+        assert_eq!(pool.measures_charged_and_holding(), (32 << 30, 16 << 30));
+        // The claim side's figure gives the charge back with it: reserved 32 GiB, all of it the
+        // two charges, and the sandbox's 16 GiB returns.
+        assert_eq!(pool.returning_host_memory(32 << 30, 0, 0), 16 << 30);
+    }
+
+    /// Whether `key`'s card carries a short mark of any size.
+    fn marked(pool: &WorkerPool, key: &str) -> bool {
+        pool.risc0_short.lock().unwrap().contains_key(key)
     }
 
     /// A risc0 card is checked at the floor the caller names (the job's smallest size there).
@@ -26193,8 +26179,8 @@ mod spill_and_cap_tests {
     }
 
     /// A refusal that only our own memory that cannot move makes (a worker pinned to another card
-    /// holding a context here) is made after room-making, as before, and marks no SP1 card: the
-    /// early refusal before room-making is only for another program's memory alone.
+    /// holding a context here) is made after room-making, as before: the early refusal before
+    /// room-making is only for another program's memory alone. Neither marks an SP1 card.
     #[test]
     fn an_sp1_refusal_our_own_memory_makes_comes_after_room_making_and_marks_nothing() {
         let _env = Hermetic::new(&[]);
@@ -26216,12 +26202,12 @@ mod spill_and_cap_tests {
         );
         let e = pool.check_vram_budget(key, None, None).unwrap_err();
         assert_eq!(shortage(&e).needed_bytes, Some(floor));
-        assert!(!pool.sp1_card_short(key));
-        // Another program's memory alone over the floor: refused, and marked.
+        assert!(!marked(&pool, key));
+        // Another program's memory alone over the floor: refused, and nothing marked.
         pool.test_set_cards(key, vec![Some(card(fits + 1, 0))]);
         let e = pool.check_vram_budget(key, None, None).unwrap_err();
         assert_eq!(shortage(&e).needed_bytes, Some(floor));
-        assert!(pool.sp1_card_short(key));
+        assert!(!marked(&pool, key));
     }
 
     /// The readings given for a card are used in order, and the last one stands.
