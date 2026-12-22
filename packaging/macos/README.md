@@ -81,8 +81,10 @@ over HTTPS, and check the tarball against the release's `SHA256SUMS` before you 
 both files in one folder and run, in that folder:
 
 ```sh
-shasum -a 256 -c --ignore-missing SHA256SUMS   # must print: zkminer-<version>-macos-arm64.tar.gz: OK
+shasum -a 256 -c --ignore-missing SHA256SUMS
 ```
+
+It must print `zkminer-<version>-macos-arm64.tar.gz: OK`.
 
 `--ignore-missing` skips the release's Linux and Windows files, which you did not download; without
 it the check reports them as missing and fails. If it prints `no file was verified`, the tarball is
@@ -95,8 +97,11 @@ about who made the kit.
 ```sh
 tar -xzf zkminer-<version>-macos-arm64.tar.gz
 cd zkminer-<version>-macos-arm64
-./install.sh                 # or: ./install.sh --with-groth16 --warm
+./install.sh
 ```
+
+(or `./install.sh --with-groth16 --warm`, below). Paste commands without the explanations that
+follow them here: zsh, the Mac's shell, does not treat a `#` typed at its prompt as a comment.
 
 `install.sh` does the following:
 
@@ -139,14 +144,18 @@ not install the SP1 prover), `--warm` (prove one small RISC Zero program now), `
 Then, to mine on Hemi testnet (chain 743111, the HemiProve deployment of 2026-11-16):
 
 ```sh
-export PATH="$HOME/.zkminer:$PATH"       # add to ~/.zshrc to keep it
-zkminer init --generate-key             # writes ~/.zkminer/config.toml for testnet and a new key file
-                                        # beside it, prints its address, lists these steps
-zkminer stake 150                       # approve and stake 150 tHEMI (needs the tHEMI and ETH below)
-zkminer status                          # balance, stake, collateral
-zkminer benchmark                       # optional: measures this Mac the way the miner does
+export PATH="$HOME/.zkminer:$PATH"
+zkminer init --generate-key
+zkminer stake 150
+zkminer status
+zkminer benchmark
 zkminer run
 ```
+
+In order: put `zkminer` on the PATH (add that line to `~/.zshrc` to keep it); write
+`~/.zkminer/config.toml` for testnet and a new key file beside it (it prints the key's address and
+lists these steps); approve and stake 150 tHEMI (needs the tHEMI and ETH below); show the balance,
+stake and collateral; measure this Mac the way the miner does (optional); mine.
 
 - **The key.** `init --generate-key` makes a new key in a file only you can read
   (`~/.zkminer/key`) and points the config at it. Without it, `init` leaves the key to

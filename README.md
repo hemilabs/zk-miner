@@ -349,14 +349,20 @@ README. It has no offline GPU pipeline archives (its `metal-aot/` is empty). The
 (its 2.6 GB archive and the unpacked files are on disk together).
 
 ```sh
-shasum -a 256 -c --ignore-missing SHA256SUMS   # the release's SHA256SUMS, beside the tarball: "...: OK"
+shasum -a 256 -c --ignore-missing SHA256SUMS
 tar -xzf zkminer-<version>-macos-arm64.tar.gz
 cd zkminer-<version>-macos-arm64
-./install.sh                    # ~/.zkminer/zkminer and ~/.zkminer/provers/; --help for options
+./install.sh
 export PATH="$HOME/.zkminer:$PATH"
-zkminer init --generate-key     # testnet config and a new key file only you can read; next steps
-zkminer stake 150 && zkminer run # after testnet ETH and tHEMI from the HemiProve team
+zkminer init --generate-key
+zkminer stake 150 && zkminer run
 ```
+
+The check uses the release's `SHA256SUMS`, beside the tarball, and must print `...: OK`.
+`install.sh` installs `~/.zkminer/zkminer` and `~/.zkminer/provers/` (`--help` for options).
+`init --generate-key` writes a testnet config and a new key file only you can read, and prints the
+next steps; stake after testnet ETH and tHEMI arrive from the HemiProve team. (No `# comments` on
+these lines: zsh, the Mac's shell, does not take a `#` typed at its prompt as a comment.)
 
 `zkminer init` is needed once, on the first install (`--with-groth16` or not); it leaves an existing
 config alone, so an update needs none. There is no `zkminer --version`:
@@ -473,13 +479,18 @@ Never set `RISC0_SKIP_BUILD` (the Makefile refuses to run with it).
 ### Build, test, install: `Makefile.mac`
 
 ```bash
-make -f Makefile.mac mac-check            # this Mac and its toolchains, then cargo check
-make -f Makefile.mac mac-build-worker     # target/release/zkminer-prove-risc0-metal and zkminer
-make -f Makefile.mac mac-install-worker   # into ~/.zkminer/provers, then warm the GPU pipelines
-make -f Makefile.mac mac-test-miner       # zk-miner's macOS tests
-make -f Makefile.mac mac-test-risc0       # the fork's Metal conformance suites
+make -f Makefile.mac mac-check
+make -f Makefile.mac mac-build-worker
+make -f Makefile.mac mac-install-worker
+make -f Makefile.mac mac-test-miner
+make -f Makefile.mac mac-test-risc0
 make -f Makefile.mac mac-bench BENCH_ONLY=fibonacci
 ```
+
+In order: this Mac and its toolchains, then `cargo check`; build
+`target/release/zkminer-prove-risc0-metal` and `zkminer`; install them into `~/.zkminer/provers`
+and warm the GPU pipelines; zk-miner's macOS tests; the fork's Metal conformance suites; one
+benchmark program.
 
 | Target | What it runs | Time on a 36 GB M5 Max (warm caches, other work running) |
 |---|---|---|

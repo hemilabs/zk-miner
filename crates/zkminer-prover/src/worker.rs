@@ -617,26 +617,43 @@ fn exit_can_be_a_host_oom(exit: &ExitProbe) -> bool {
 }
 
 /// macOS: whether a worker's exit is a memory death (see `WorkerHandle::died_of_host_oom`). There is
-/// no cgroup counter to ask, and the two ways a Metal worker dies of memory say so themselves:
-/// - its footprint guard ends it with exit status 137 (`FOOTPRINT_EXIT_CODE` in the RISC Zero and
-///   SP1 workers) when its footprint passes the ceiling the dispatcher gave it;
-/// - jetsam, the kernel's memory-pressure killer, ends it with SIGKILL.
+/// no cgroup counter to ask, so the exit itself says it, confirmed by the system's memory pressure
+/// where it could mean something else:
+/// - exit status 137 is the worker's footprint guard (`FOOTPRINT_EXIT_CODE` in the RISC Zero and
+///   SP1 workers), which ends it when its footprint passes the ceiling the dispatcher gave it:
+///   always a memory death;
+/// - SIGKILL is how jetsam, the kernel's memory-pressure killer, ends a process, and
+///   `WORKER_EXIT_SERVER_LOST` is how the SP1 worker exits when jetsam ended its (larger) server;
+///   but a crash the kernel ends with SIGKILL (a code-signing or guard violation), or `kill -9`,
+///   look the same, so these count only while macOS reports memory pressure (`under_pressure`).
 ///
 /// A SIGKILL the dispatcher sent itself (a timeout, a cancel) never reaches this: those are marked
-/// intentional and handled first. One sent by hand reads as a memory death, the safe direction: the
-/// job waits for memory and the Mac's one GPU slot is not counted failed.
+/// intentional and handled first.
 #[cfg(target_os = "macos")]
-fn exit_is_a_macos_memory_death(exit: &ExitProbe) -> bool {
-    matches!(
-        exit,
+fn exit_is_a_macos_memory_death(exit: &ExitProbe, under_pressure: bool) -> bool {
+    match exit {
+        ExitProbe::Exited {
+            signal: None,
+            code: Some(MACOS_FOOTPRINT_EXIT_CODE),
+        } => true,
         ExitProbe::Exited {
             signal: Some(libc::SIGKILL),
             ..
-        } | ExitProbe::Exited {
-            signal: None,
-            code: Some(MACOS_FOOTPRINT_EXIT_CODE),
         }
-    )
+        | ExitProbe::Exited {
+            signal: None,
+            code: Some(zkminer_prover_protocol::types::WORKER_EXIT_SERVER_LOST),
+        } => under_pressure,
+        _ => false,
+    }
+}
+
+/// macOS: whether the system reports memory pressure now (`kern.memorystatus_vm_pressure_level`:
+/// 1 normal, 2 warning, 4 critical), as it does while jetsam is ending processes and for a while
+/// after.
+#[cfg(target_os = "macos")]
+fn macos_memory_under_pressure() -> bool {
+    crate::memory::sysctl_u64("kern.memorystatus_vm_pressure_level").is_some_and(|level| level >= 2)
 }
 
 /// The exit status of a Metal worker's footprint guard (`metal_sizing::FOOTPRINT_EXIT_CODE` in
@@ -2041,9 +2058,10 @@ impl WorkerHandle {
         #[cfg(target_os = "macos")]
         {
             let _ = self.oom_kills_at_spawn; // always None here: no cgroups
-            Some(exit_is_a_macos_memory_death(&probe_exit_nowait(
-                self.child.id(),
-            )))
+            Some(exit_is_a_macos_memory_death(
+                &probe_exit_nowait(self.child.id()),
+                macos_memory_under_pressure(),
+            ))
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -2679,33 +2697,28 @@ mod exit_classification_tests {
         assert!(!exit_can_be_a_host_oom(&ExitProbe::Gone));
     }
 
-    /// macOS: a Metal worker's footprint-guard exit (137) and a jetsam SIGKILL are memory deaths;
-    /// a crash, a decline or a clean exit is not.
+    /// macOS: a Metal worker's footprint-guard exit (137) is a memory death; a SIGKILL or a lost SP1
+    /// server only under memory pressure; a crash, a decline or a clean exit never.
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_memory_deaths_are_the_guard_exit_and_sigkill() {
         let exited = |signal, code| ExitProbe::Exited { signal, code };
-        assert!(exit_is_a_macos_memory_death(&exited(None, Some(137))));
-        assert!(exit_is_a_macos_memory_death(&exited(
-            Some(libc::SIGKILL),
-            None
-        )));
-        assert!(!exit_is_a_macos_memory_death(&exited(None, Some(0))));
-        assert!(!exit_is_a_macos_memory_death(&exited(None, Some(1))));
-        assert!(!exit_is_a_macos_memory_death(&exited(
-            None,
-            Some(zkminer_prover_protocol::types::WORKER_EXIT_DECLINED)
-        )));
-        assert!(!exit_is_a_macos_memory_death(&exited(
-            Some(libc::SIGSEGV),
-            None
-        )));
-        assert!(!exit_is_a_macos_memory_death(&exited(
-            Some(libc::SIGTERM),
-            None
-        )));
-        assert!(!exit_is_a_macos_memory_death(&ExitProbe::Running));
-        assert!(!exit_is_a_macos_memory_death(&ExitProbe::Gone));
+        for pressure in [false, true] {
+            let dead = |e: &ExitProbe| exit_is_a_macos_memory_death(e, pressure);
+            // The footprint guard's exit is one whatever the pressure.
+            assert!(dead(&exited(None, Some(137))));
+            // jetsam's SIGKILL, and the SP1 worker's exit after jetsam ended its server: only
+            // under memory pressure.
+            assert_eq!(dead(&exited(Some(libc::SIGKILL), None)), pressure);
+            assert_eq!(dead(&exited(None, Some(WORKER_EXIT_SERVER_LOST))), pressure);
+            assert!(!dead(&exited(None, Some(0))));
+            assert!(!dead(&exited(None, Some(1))));
+            assert!(!dead(&exited(None, Some(WORKER_EXIT_DECLINED))));
+            assert!(!dead(&exited(Some(libc::SIGSEGV), None)));
+            assert!(!dead(&exited(Some(libc::SIGTERM), None)));
+            assert!(!dead(&ExitProbe::Running));
+            assert!(!dead(&ExitProbe::Gone));
+        }
     }
 
     /// The reader of an EOF can be ahead of the exit, and must not take "running" for an answer. A

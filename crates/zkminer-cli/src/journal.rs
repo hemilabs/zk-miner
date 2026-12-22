@@ -520,13 +520,15 @@ impl JobJournal {
         #[cfg(windows)]
         let written = zkminer_prover::windows_sandbox::write_secret_file(&tmp, content.as_bytes());
         // Flushed before the rename, and the rename after it: a power loss (a laptop's battery) leaves
-        // the old file or the new one, never an empty one. On macOS `sync_all` is `F_FULLFSYNC`.
+        // the old file or the new one, never an empty one. On macOS `sync_all` is `F_FULLFSYNC`, which a
+        // network or FUSE volume may refuse: best effort, so a volume without it never stops a save.
         #[cfg(not(windows))]
         let written = (|| {
             use std::io::Write;
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(content.as_bytes())?;
-            f.sync_all()
+            let _ = f.sync_all();
+            Ok::<(), std::io::Error>(())
         })();
         written.with_context(|| format!("Failed to write journal tmp {}", tmp.display()))?;
         std::fs::rename(&tmp, path)

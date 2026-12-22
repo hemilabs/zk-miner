@@ -269,9 +269,12 @@ write_manifest() {
   {
     say "# Installed by zk-miner's macOS kit install.sh (version $(info version), commit $(info commit | cut -c1-12))."
     say "# ./install.sh --uninstall from this or any later kit removes these files. One path per line."
-    for f in "$prefix/zkminer" "$worker" "$cpu_unit" "$provers/metal-aot" "$sp1_worker" "$sp1_server" "$sp1_bin"; do
-      if [ -e "$f" ]; then say "$f"; fi
+    # Files and links only (and the kit's metal-aot directory): never a directory of the user's own
+    # that happens to have one of these names (an older kit's --uninstall would rm -rf it).
+    for f in "$prefix/zkminer" "$worker" "$cpu_unit" "$sp1_worker" "$sp1_server" "$sp1_bin"; do
+      if [ -f "$f" ] || [ -L "$f" ]; then say "$f"; fi
     done
+    if [ -d "$provers/metal-aot" ]; then say "$provers/metal-aot"; fi
   } > "$tmp"
   mv -f "$tmp" "$(manifest)"
 }

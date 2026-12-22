@@ -663,20 +663,17 @@ fn cloud_sync_roots() -> Vec<(String, std::path::PathBuf)> {
     roots
 }
 
-/// macOS: iCloud Drive (`~/Library/Mobile Documents/com~apple~CloudDocs`), with `~/Desktop` and
-/// `~/Documents` when iCloud syncs them (their folders are then in iCloud Drive), and every File
-/// Provider folder in `~/Library/CloudStorage` (Dropbox, Google Drive, OneDrive and Box put theirs
-/// there, as `GoogleDrive-<account>` and so on).
+/// macOS: iCloud Drive (`~/Library/Mobile Documents/com~apple~CloudDocs`) and every File Provider
+/// folder in `~/Library/CloudStorage` (Dropbox, Google Drive, OneDrive and Box put theirs there, as
+/// `GoogleDrive-<account>` and so on). Not `~/Desktop` and `~/Documents`, which iCloud may sync:
+/// their folders stay in iCloud Drive after the sync is turned off, so they cannot tell.
 #[cfg(target_os = "macos")]
 fn macos_cloud_sync_roots(home: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
     let mut roots = Vec::new();
-    let icloud = home.join("Library/Mobile Documents/com~apple~CloudDocs");
-    for synced in ["Desktop", "Documents"] {
-        if icloud.join(synced).is_dir() {
-            roots.push(("iCloud Drive".to_string(), home.join(synced)));
-        }
-    }
-    roots.push(("iCloud Drive".to_string(), icloud));
+    roots.push((
+        "iCloud Drive".to_string(),
+        home.join("Library/Mobile Documents/com~apple~CloudDocs"),
+    ));
     if let Ok(entries) = std::fs::read_dir(home.join("Library/CloudStorage")) {
         for entry in entries.flatten() {
             let file_name = entry.file_name();
@@ -1229,8 +1226,8 @@ mod tests {
         assert!(cloud_synced_root(&base.join("key"), &bare, false).is_none());
     }
 
-    /// macOS: iCloud Drive, the Desktop and Documents folders iCloud syncs, and the File Provider
-    /// folders in ~/Library/CloudStorage are sync roots; matched without case.
+    /// macOS: iCloud Drive and the File Provider folders in ~/Library/CloudStorage are sync roots,
+    /// matched without case; ~/Desktop is not one.
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_sync_folders_are_found() {
@@ -1246,11 +1243,9 @@ mod tests {
         assert!(found(&icloud.join("key"))
             .unwrap()
             .starts_with("iCloud Drive"));
-        assert!(found(&home.join("desktop").join("key"))
-            .unwrap()
-            .starts_with("iCloud Drive"));
-        // Documents is not synced in this home.
-        assert!(found(&home.join("Documents").join("key")).is_none());
+        // Matched without case (APFS); Desktop is never taken for synced.
+        assert!(found(&home.join("Library/mobile documents/com~apple~clouddocs/k")).is_some());
+        assert!(found(&home.join("Desktop").join("key")).is_none());
         assert!(
             found(&home.join("Library/CloudStorage/GoogleDrive-me@example.com/My Drive/key"))
                 .unwrap()

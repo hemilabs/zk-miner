@@ -1656,9 +1656,10 @@ fn with_rss_self_guard<T>(limit_bytes: Option<u64>, f: impl FnOnce() -> T) -> T 
                 if let Some(rss) = self_execute_bytes(start) {
                     if rss > limit {
                         tracing::error!(
-                            "risc0 execute resident set {} MiB exceeded the {} MiB self-guard — \
-                             aborting the worker to contain the in-process balloon before it OOMs the \
-                             host (ZKMINER_RISC0_EXECUTE_MAX_RSS_BYTES)",
+                            "risc0 execute memory {} MiB (resident, or on macOS the footprint's \
+                             growth) exceeded the {} MiB self-guard — aborting the worker to contain \
+                             the in-process balloon before it OOMs the host \
+                             (ZKMINER_RISC0_EXECUTE_MAX_RSS_BYTES)",
                             rss / (1024 * 1024),
                             limit / (1024 * 1024)
                         );
@@ -4269,9 +4270,6 @@ mod m6_tests {
     }
 }
 
-/// M6 round 1: the footprint guard's decisions (ceiling and orphan exit) and the ceiling's parsing,
-/// plus one end-to-end check that a process over the ceiling really exits with 137. None of these
-/// exist on base 7469b2a (no guard at all), so they fail to compile there.
 /// macOS: the execute self-guard's reading counts memory the process made since the guard started,
 /// whether resident or not, and not what it held before.
 #[cfg(all(test, target_os = "macos"))]
@@ -4289,6 +4287,9 @@ mod execute_guard_reading_tests {
     }
 }
 
+/// M6 round 1: the footprint guard's decisions (ceiling and orphan exit) and the ceiling's parsing,
+/// plus one end-to-end check that a process over the ceiling really exits with 137. None of these
+/// exist on base 7469b2a (no guard at all), so they fail to compile there.
 #[cfg(all(test, target_os = "macos"))]
 mod mac_footprint_tests {
     use super::mac_footprint::{guard_verdict, parse_ceiling, Verdict};
