@@ -537,6 +537,19 @@ mod execute {
         (usage.ru_maxrss.max(0) as u64).saturating_mul(1024)
     }
 
+    /// Ends the execute's runtime. After an error (the cycle cap tripped in the report accumulator,
+    /// say) SP1's minimal executor can still be running the guest on a blocking thread, which
+    /// notices the closed channel only at its next chunk, and a guest spinning on registers closes
+    /// none: dropping the runtime would wait for it until the launcher's timeout. So it is left
+    /// running, and the process answers and exits at once (`serve`'s caller exits).
+    pub(super) fn end_runtime(runtime: tokio::runtime::Runtime, ok: bool) {
+        if ok {
+            drop(runtime);
+        } else {
+            runtime.shutdown_background();
+        }
+    }
+
     /// The instruction cap the executor stops at, for a cap of `max_cycles` in proving-cost units:
     /// the protocol's, which the prove worker's execution before a witness proof uses too.
     pub(super) fn instruction_cap(max_cycles: u64) -> u64 {
@@ -584,7 +597,7 @@ mod execute {
             super::witness_execute_opts(req.memory_limit),
             sp1_prover::worker::SP1ExecutorConfig::default(),
         ));
-        drop(runtime);
+        end_runtime(runtime, run.is_ok());
         let (public_values, committed_digest, report) = match run {
             Ok(out) => out,
             Err(e) if is_cycle_cap(&e) => {
@@ -737,6 +750,31 @@ mod tests {
                 ..defaults
             }
         );
+    }
+
+    /// A failed execute does not wait for a blocking task still running the guest.
+    #[test]
+    fn a_failed_execute_does_not_wait_for_the_guest_still_running() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let spin = stop.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        runtime.spawn_blocking(move || {
+            let _ = started_tx.send(());
+            while !spin.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        started_rx.recv().unwrap();
+        let t = std::time::Instant::now();
+        end_runtime(runtime, false);
+        let took = t.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
     }
 
     #[test]

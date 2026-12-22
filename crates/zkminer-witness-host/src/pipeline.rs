@@ -1281,8 +1281,25 @@ pub fn check_execution_sp1(
     Ok(resp.public_values.clone())
 }
 
-/// How an execute (of `flavour`'s worker) that produced no response is judged.
-fn execute_reason(flavour: ExecFlavour, e: &WitnessExecError) -> SkipReason {
+/// What an SP1 execute's sandbox holds beside the guest's own memory: the gas pass's trace ring
+/// (SP1's default two slots of `GAS_TRACE_CHUNK_THRESHOLD` = 2^27 16-byte values, 2 GiB each, the
+/// options `witness_execute_opts` fixes), the chunk being filled, and the executor and program.
+pub const SP1_EXECUTE_RING_HEADROOM_BYTES: u64 = 7 << 30;
+
+/// Whether an SP1 sandbox's cap (`memory_max`) can hold a guest up to SP1's own limit
+/// (`guest_memory_limit`, the prove workers') beside the trace ring. When it cannot, an OOM kill
+/// may be of a guest the prove worker would accept: this host's limit, not the guest's doing.
+pub fn sp1_sandbox_holds_guest_limit(memory_max: u64, guest_memory_limit: u64) -> bool {
+    memory_max >= guest_memory_limit.saturating_add(SP1_EXECUTE_RING_HEADROOM_BYTES)
+}
+
+/// How an execute (of `flavour`'s worker) that produced no response is judged. `guest_memory_limit`
+/// is an SP1 execute's [`Sp1Execute::guest_memory_limit`].
+fn execute_reason(
+    flavour: ExecFlavour,
+    e: &WitnessExecError,
+    guest_memory_limit: Option<u64>,
+) -> SkipReason {
     use WitnessExecuteFailure as F;
     match e {
         // A risc0 guest's cycles are capped by `maxGuestCycles` and its memory by its address space
@@ -1301,6 +1318,16 @@ fn execute_reason(flavour: ExecFlavour, e: &WitnessExecError) -> SkipReason {
         // not retried as this host's resources. The pipeline gives an SP1 execute the time its cap
         // takes at a conservative rate ([`sp1_execute_timeout`]), and judges a timeout the host's
         // when that time did not fit its bound.
+        // Killed for memory by a cap too small to hold SP1's own limit and the trace ring
+        // (`[witness] sp1_execute_memory_bytes` below the prove workers' limit, its default on a
+        // host of about 32 GB or more): the guest may be one the prove worker accepts, so it is not
+        // the caller's. This host's limit: looked at again only when the host changes.
+        WitnessExecError::OomKilled { memory_max, .. }
+            if guest_memory_limit
+                .is_some_and(|g| !sp1_sandbox_holds_guest_limit(*memory_max, g)) =>
+        {
+            SkipReason::LimitsAboveHostMaxima
+        }
         WitnessExecError::Timeout { .. } | WitnessExecError::OomKilled { .. } => {
             SkipReason::GuestFailed
         }
@@ -1469,6 +1496,7 @@ async fn execute(
         cgroup_name,
         ctx.execute_memory_bytes,
         ExecFlavour::Risc0,
+        None,
         move |sandbox| {
             #[cfg(target_os = "linux")]
             let r = run_witness_execute(
@@ -1512,6 +1540,7 @@ async fn execute_sp1(
         cgroup_name,
         sp1.memory_bytes,
         ExecFlavour::Sp1,
+        Some(sp1.guest_memory_limit),
         move |sandbox| {
             #[cfg(target_os = "linux")]
             let r = run_sp1_witness_execute(
@@ -1560,6 +1589,7 @@ async fn execute_in<T: Send + 'static>(
     cgroup_name: String,
     memory_max: u64,
     flavour: ExecFlavour,
+    guest_memory_limit: Option<u64>,
     run: impl FnOnce(ExecSandbox) -> Result<T, WitnessExecError> + Send + 'static,
 ) -> Result<T, ExecuteFailed> {
     let pids_max = flavour.pids_max();
@@ -1632,7 +1662,11 @@ async fn execute_in<T: Send + 'static>(
         .expect("one branch completed")
         .map_err(|_| Skip::new(SkipReason::HostInternal, S, "the execute thread died"))?;
     result.map_err(|e| ExecuteFailed {
-        skip: Skip::new(execute_reason(flavour, &e), S, execute_detail(&e)),
+        skip: Skip::new(
+            execute_reason(flavour, &e, guest_memory_limit),
+            S,
+            execute_detail(&e),
+        ),
         failure: match &e {
             WitnessExecError::Exit { failure, .. } => *failure,
             _ => None,
@@ -2785,17 +2819,26 @@ mod tests {
             log_tail: String::new(),
         };
         assert_eq!(
-            execute_reason(ExecFlavour::Risc0, &exit(WitnessExecuteFailure::GuestFault)),
+            execute_reason(
+                ExecFlavour::Risc0,
+                &exit(WitnessExecuteFailure::GuestFault),
+                None
+            ),
             SkipReason::GuestFailed
         );
         assert_eq!(
-            execute_reason(ExecFlavour::Risc0, &exit(WitnessExecuteFailure::CycleLimit)),
+            execute_reason(
+                ExecFlavour::Risc0,
+                &exit(WitnessExecuteFailure::CycleLimit),
+                None
+            ),
             SkipReason::GuestCyclesAboveLimit
         );
         assert_eq!(
             execute_reason(
                 ExecFlavour::Risc0,
-                &exit(WitnessExecuteFailure::InputMismatch)
+                &exit(WitnessExecuteFailure::InputMismatch),
+                None
             ),
             SkipReason::HostInternal
         );
@@ -2803,7 +2846,7 @@ mod tests {
         // the host's words (the log tail, which the guest can write, comes after).
         let old = exit(WitnessExecuteFailure::OldRisc0Guest);
         assert_eq!(
-            execute_reason(ExecFlavour::Risc0, &old),
+            execute_reason(ExecFlavour::Risc0, &old, None),
             SkipReason::GuestFailed
         );
         let detail = execute_detail(&old);
@@ -2824,17 +2867,41 @@ mod tests {
         };
         for e in [&oom, &timeout] {
             assert_eq!(
-                execute_reason(ExecFlavour::Risc0, e),
+                execute_reason(ExecFlavour::Risc0, e, None),
                 SkipReason::ProveResources
             );
-            assert_eq!(execute_reason(ExecFlavour::Sp1, e), SkipReason::GuestFailed);
+            // No guest limit known (or a cap that holds it and the ring): the guest's own doing.
+            assert_eq!(
+                execute_reason(ExecFlavour::Sp1, e, None),
+                SkipReason::GuestFailed
+            );
         }
+        // A cap below the guest limit plus the ring (16 GiB under a 24 GiB limit): an OOM kill is
+        // this host's limit, never the caller's; a timeout is still the guest's.
+        let oom16 = WitnessExecError::OomKilled {
+            memory_max: 16 << 30,
+            log_tail: String::new(),
+        };
+        let r = execute_reason(ExecFlavour::Sp1, &oom16, Some(24 << 30));
+        assert_eq!(r, SkipReason::LimitsAboveHostMaxima);
+        assert!(!r.verdict().blames_caller);
+        assert_eq!(
+            execute_reason(ExecFlavour::Sp1, &oom16, Some(9 << 30)),
+            SkipReason::GuestFailed
+        );
+        assert_eq!(
+            execute_reason(ExecFlavour::Sp1, &timeout, Some(24 << 30)),
+            SkipReason::GuestFailed
+        );
+        assert!(sp1_sandbox_holds_guest_limit(31 << 30, 24 << 30));
+        assert!(!sp1_sandbox_holds_guest_limit(30 << 30, 24 << 30));
         let v = SkipReason::GuestFailed.verdict();
         assert!(v.blames_caller);
         assert_eq!(
             execute_reason(
                 ExecFlavour::Sp1,
-                &exit(WitnessExecuteFailure::InputMismatch)
+                &exit(WitnessExecuteFailure::InputMismatch),
+                None
             ),
             SkipReason::HostInternal
         );
@@ -2844,7 +2911,8 @@ mod tests {
                 &WitnessExecError::Signaled {
                     signal: 31,
                     log_tail: String::new()
-                }
+                },
+                None
             ),
             SkipReason::HostInternal
         );
