@@ -397,8 +397,8 @@ pub enum SetupAction {
 
 /// Handle a key press on the setup screen.
 pub fn handle_setup_key(state: &mut MinerState, key: crossterm::event::KeyCode) -> SetupAction {
-    // Staking takes two presses of `s`, the second within the confirmation window
-    // (`crate::stake::second_press`): any other key in between disarms it.
+    // Staking takes `s` (the offer) then `y` (the confirmation, `crate::stake::is_confirm_key`):
+    // any other key in between disarms it.
     let armed = state.setup_status.stake_armed.take();
     match key {
         crossterm::event::KeyCode::Esc => {
@@ -413,8 +413,27 @@ pub fn handle_setup_key(state: &mut MinerState, key: crossterm::event::KeyCode) 
                 SetupAction::None
             }
         }
+        crossterm::event::KeyCode::Char(c) if crate::stake::is_confirm_key(c) => {
+            let Some(at) = armed else {
+                return SetupAction::None;
+            };
+            if !state.setup_status.has_hemi
+                || state.setup_status.has_stake
+                || state.setup_status.pending_action.is_some()
+            {
+                return SetupAction::None;
+            }
+            if !crate::stake::offer_stands(at, std::time::Instant::now()) {
+                state.setup_status.last_error = Some(
+                    "The stake offer lapsed; nothing was sent. Press s to be asked again.".into(),
+                );
+                return SetupAction::None;
+            }
+            state.setup_status.pending_action = Some("Approving + staking HEMI...".to_string());
+            state.setup_status.last_error = None;
+            SetupAction::ApproveAndStake
+        }
         crossterm::event::KeyCode::Char('s') | crossterm::event::KeyCode::Char('S') => {
-            use crate::stake::{second_press, SecondPress};
             if !state.setup_status.has_hemi
                 || state.setup_status.has_stake
                 || state.setup_status.pending_action.is_some()
@@ -422,19 +441,11 @@ pub fn handle_setup_key(state: &mut MinerState, key: crossterm::event::KeyCode) 
                 return SetupAction::None;
             }
             let now = std::time::Instant::now();
-            match armed.map(|at| second_press(at, now)) {
-                Some(SecondPress::InTime) => {
-                    state.setup_status.pending_action =
-                        Some("Approving + staking HEMI...".to_string());
-                    state.setup_status.last_error = None;
-                    return SetupAction::ApproveAndStake;
-                }
-                // A held key's auto-repeat: still armed, its clock started again; nothing sent.
-                Some(SecondPress::TooSoon) => {
-                    state.setup_status.stake_armed = Some(now);
-                    return SetupAction::None;
-                }
-                Some(SecondPress::Expired) | None => {}
+            // An `s` while the offer stands (a held key's auto-repeat, or a second press): the
+            // offer stays, and nothing is sent.
+            if let Some(at) = armed.filter(|at| crate::stake::offer_stands(*at, now)) {
+                state.setup_status.stake_armed = Some(at);
+                return SetupAction::None;
             }
             let Some(amount) = offered_stake(state) else {
                 state.setup_status.stake_offered = None;
@@ -448,8 +459,8 @@ pub fn handle_setup_key(state: &mut MinerState, key: crossterm::event::KeyCode) 
             state.setup_status.stake_armed = Some(now);
             state.setup_status.stake_offered = Some(amount);
             state.setup_status.last_error = Some(format!(
-                "Press s again to approve and stake {} HEMI. Staked HEMI comes back only 7 days \
-                 after an unstake (`zkminer unstake`).",
+                "Press y to approve and stake {} HEMI. Staked HEMI comes back only 7 days after \
+                 an unstake (`zkminer unstake`). Any other key cancels.",
                 fmt_hemi_ceil(amount)
             ));
             SetupAction::None
@@ -504,7 +515,7 @@ mod tests {
     }
 
     /// H21: the wizard offers the stake this rig's GPU slots need (less what is staked), names it on
-    /// the first press, and the second press stakes that same figure; before the miner has worked
+    /// `s`, and `y` stakes that same figure; before the miner has worked
     /// it out, the minimum.
     #[test]
     fn the_wizard_offers_the_stake_for_the_detected_gpus() {
@@ -534,7 +545,7 @@ mod tests {
             shown.contains("2 GPUs: 400.00") && shown.contains("stake 400.00 HEMI"),
             "{shown}"
         );
-        // Two presses: the first names the amount, the second stakes it.
+        // `s` names the amount, `y` stakes it.
         assert!(matches!(
             handle_setup_key(&mut state, KeyCode::Char('s')),
             SetupAction::None
@@ -545,23 +556,41 @@ mod tests {
             .as_deref()
             .is_some_and(|m| m.contains("stake 400.00 HEMI")));
         assert_eq!(state.setup_status.stake_offered, Some(400 * H));
-        // At once (a held key's auto-repeat): nothing sent, still armed.
+        // A held `s` (its auto-repeats, the first after the OS repeat delay): nothing sent, still
+        // armed, at any gap.
+        for gap in [0, 600, 30, 1_000] {
+            backdate(&mut state, std::time::Duration::from_millis(gap));
+            assert!(matches!(
+                handle_setup_key(&mut state, KeyCode::Char('s')),
+                SetupAction::None
+            ));
+            assert!(state.setup_status.stake_armed.is_some());
+        }
         assert!(matches!(
-            handle_setup_key(&mut state, KeyCode::Char('s')),
-            SetupAction::None
-        ));
-        assert!(state.setup_status.stake_armed.is_some());
-        backdate(&mut state, crate::stake::CONFIRM_MIN_GAP);
-        assert!(matches!(
-            handle_setup_key(&mut state, KeyCode::Char('s')),
+            handle_setup_key(&mut state, KeyCode::Char('y')),
             SetupAction::ApproveAndStake
         ));
         assert_eq!(state.setup_status.stake_offered, Some(400 * H));
         // Part of it staked already: only the rest.
         state.stake_info = Some(staked(50 * H));
         assert_eq!(offered_stake(&state), Some(350 * H));
-        // An arm that lapsed asks again instead of sending.
+        // A `y` on an offer that lapsed sends nothing; `s` then asks again.
         state.setup_status.pending_action = None;
+        handle_setup_key(&mut state, KeyCode::Char('s'));
+        backdate(
+            &mut state,
+            crate::stake::CONFIRM_TIMEOUT + std::time::Duration::from_secs(1),
+        );
+        assert!(matches!(
+            handle_setup_key(&mut state, KeyCode::Char('y')),
+            SetupAction::None
+        ));
+        assert!(state.setup_status.stake_armed.is_none());
+        assert!(state
+            .setup_status
+            .last_error
+            .as_deref()
+            .is_some_and(|m| m.contains("lapsed")));
         handle_setup_key(&mut state, KeyCode::Char('s'));
         backdate(
             &mut state,
@@ -573,6 +602,12 @@ mod tests {
         ));
         assert!(state.setup_status.stake_armed.is_some());
         assert_eq!(state.setup_status.stake_offered, Some(350 * H));
+        // `y` with no offer standing sends nothing.
+        state.setup_status.stake_armed = None;
+        assert!(matches!(
+            handle_setup_key(&mut state, KeyCode::Char('y')),
+            SetupAction::None
+        ));
     }
 
     /// Move the wizard's stake arm `by` into the past, as if its first press came that long ago.

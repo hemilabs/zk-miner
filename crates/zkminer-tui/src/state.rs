@@ -97,8 +97,8 @@ pub struct SetupStatus {
     pub last_error: Option<String>,
     /// Currently highlighted step in the wizard (0-indexed).
     pub selected_step: usize,
-    /// When `s` was pressed once: the next `s` stakes, if it comes within the confirmation window
-    /// (`crate::stake::second_press`); any other key disarms it.
+    /// When `s` offered the stake: `y` stakes it while the offer stands
+    /// (`crate::stake::offer_stands`); another `s` keeps it; any other key disarms it.
     pub stake_armed: Option<std::time::Instant>,
     /// The amount (wei) the first `s` offered: what the second one stakes, so the figure confirmed
     /// is the figure sent.
@@ -807,9 +807,8 @@ pub struct MinerState {
     /// A stake of more HEMI under way in this process (`[s]` on the Wallet tab, or `zkminer stake`
     /// beside the miner): one at a time.
     pub stake_action: Option<StakeActionView>,
-    /// `[s]` was pressed once on the Wallet tab offering this amount (wei), at this time: the next
-    /// `[s]` stakes it if it comes within the confirmation window (`crate::stake::second_press`); any
-    /// other key disarms it.
+    /// `[s]` on the Wallet tab offered this amount (wei), at this time: `y` stakes it while the
+    /// offer stands (`crate::stake::offer_stands`); another `s` keeps it; any other key disarms it.
     pub wallet_stake_armed: Option<(u128, std::time::Instant)>,
     /// The Wallet tab's line about staking: the confirmation asked for, or how the last stake ended.
     pub wallet_stake_note: Option<String>,

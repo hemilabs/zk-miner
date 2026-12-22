@@ -33,8 +33,8 @@ fn tab_keys(screen: Screen) -> &'static [(&'static str, &'static str)] {
         Screen::JobDetail => &[("2", "back to the job list")],
         Screen::Wallet => &[(
             "s",
-            "stake the amount shown (press twice; it is sent once no fulfil or release is being \
-             sent; staked HEMI comes back only 7 days after an unstake)",
+            "stake the amount shown (s, then y to confirm; it is sent once no fulfil or release \
+             is being sent; staked HEMI comes back only 7 days after an unstake)",
         )],
         Screen::Benchmark => &[
             ("j/k", "select a GPU"),
@@ -56,7 +56,7 @@ fn tab_keys(screen: Screen) -> &'static [(&'static str, &'static str)] {
         ],
         Screen::Setup => &[
             ("j/k", "step"),
-            ("s", "stake (press twice)"),
+            ("s", "stake (then y to confirm)"),
             ("Esc", "close"),
         ],
     }

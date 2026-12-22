@@ -42,7 +42,7 @@ enum PostKeyAction {
     },
     /// Setup wizard: approve + stake HEMI.
     SetupStake,
-    /// Wallet tab, `[s]` pressed twice: stake this many wei in the miner's process.
+    /// Wallet tab, `[s]` then `y`: stake this many wei in the miner's process.
     WalletStake {
         amount: u128,
     },
@@ -269,8 +269,8 @@ pub fn restore_terminal() {
 const STAKE_CANCELLED: &str = "Stake cancelled; nothing was sent.";
 
 fn handle_key(state: &mut MinerState, key: crossterm::event::KeyEvent) -> PostKeyAction {
-    // A two-press stake (Wallet `[s]`, the wizard's `s`) is disarmed by every key but its own
-    // confirming `s`: each key takes the arm here, before any key handler can return early, and only
+    // A two-press stake (Wallet `[s]`, the wizard's `s`, both confirmed with `y`) is disarmed by
+    // every key but its own `s` and `y`: each key takes the arm here, before any key handler can return early, and only
     // the stake's own handler gives it back (or sends). A key handled anywhere else (`?`, a help
     // close, `A`, the stop prompt's keys) leaves it disarmed, and its note says so.
     let wallet_armed = state.wallet_stake_armed.take();
@@ -436,10 +436,15 @@ fn handle_key_inner(
         };
     }
 
-    // Wallet: `[s]` stakes, pressed twice; any other key in between disarms it.
+    // Wallet: `[s]` offers a stake and `y` sends it; any other key in between disarms it.
     if state.current_screen == Screen::Wallet {
         if matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
             return wallet_stake_key(state, wallet_armed);
+        }
+        if let (KeyCode::Char(c), Some((amount, at))) = (key.code, wallet_armed) {
+            if crate::stake::is_confirm_key(c) {
+                return wallet_confirm_key(state, amount, at);
+            }
         }
         if wallet_armed.is_some() {
             state.wallet_stake_note = Some(STAKE_CANCELLED.into());
@@ -589,30 +594,21 @@ fn handle_key_inner(
     PostKeyAction::None
 }
 
-/// `[s]` on the Wallet tab: the first press offers the stake (`MinerState::stake_suggestion`) and
-/// says what it commits to; the second (`armed`, the amount the first offered) stakes it.
+/// `[s]` on the Wallet tab: offers the stake (`MinerState::stake_suggestion`) and says what it
+/// commits to; `y` then stakes it ([`wallet_confirm_key`]). An `s` while the offer stands (a held
+/// key's auto-repeat, or a second press) keeps it and sends nothing.
 fn wallet_stake_key(
     state: &mut MinerState,
     armed: Option<(u128, std::time::Instant)>,
 ) -> PostKeyAction {
-    use crate::stake::{second_press, SecondPress};
     use zkminer_chain::staking::fmt_hemi_ceil;
     let now = std::time::Instant::now();
     if let Some((amount, at)) = armed {
-        match second_press(at, now) {
-            SecondPress::InTime => {
-                state.wallet_stake_note =
-                    Some(format!("Staking {} HEMI...", fmt_hemi_ceil(amount)));
-                return PostKeyAction::WalletStake { amount };
-            }
-            // A held key's auto-repeat: still armed, its clock started again; nothing sent.
-            SecondPress::TooSoon => {
-                state.wallet_stake_armed = Some((amount, now));
-                return PostKeyAction::None;
-            }
-            // Lapsed: this press asks again.
-            SecondPress::Expired => {}
+        if crate::stake::offer_stands(at, now) {
+            state.wallet_stake_armed = Some((amount, at));
+            return PostKeyAction::None;
         }
+        // Lapsed: this press asks again.
     }
     if let Some(a) = &state.stake_action {
         state.wallet_stake_note = Some(match &a.stage {
@@ -646,12 +642,29 @@ fn wallet_stake_key(
     }
     state.wallet_stake_armed = Some((offer.amount, now));
     state.wallet_stake_note = Some(format!(
-        "Press s again to stake {} HEMI ({}). Staked HEMI comes back only 7 days after an unstake \
+        "Press y to stake {} HEMI ({}). Staked HEMI comes back only 7 days after an unstake \
          (`zkminer unstake`, then `zkminer withdraw`). Any other key cancels.",
         fmt_hemi_ceil(offer.amount),
         offer.why
     ));
     PostKeyAction::None
+}
+
+/// `y` on the Wallet tab while `[s]`'s offer of `amount` (made at `at`) is armed: stake it, unless
+/// the offer has lapsed.
+fn wallet_confirm_key(
+    state: &mut MinerState,
+    amount: u128,
+    at: std::time::Instant,
+) -> PostKeyAction {
+    use zkminer_chain::staking::fmt_hemi_ceil;
+    if !crate::stake::offer_stands(at, std::time::Instant::now()) {
+        state.wallet_stake_note =
+            Some("The stake offer lapsed; nothing was sent. Press s to be asked again.".into());
+        return PostKeyAction::None;
+    }
+    state.wallet_stake_note = Some(format!("Staking {} HEMI...", fmt_hemi_ceil(amount)));
+    PostKeyAction::WalletStake { amount }
 }
 
 /// A benchmark asked for (`[b]`, or a GPU tuning's re-measure): at once when no proof is in flight
@@ -1110,7 +1123,7 @@ async fn setup_stake_async(state: SharedState, chain_client: std::sync::Arc<Opti
     }
 }
 
-/// `[s]` pressed twice on the Wallet tab: stake `amount` through the miner's client, and say how it
+/// `[s]` then `y` on the Wallet tab: stake `amount` through the miner's client, and say how it
 /// went on the tab.
 async fn wallet_stake_async(
     state: SharedState,
@@ -1888,8 +1901,8 @@ mod batch5_tests {
         }
     }
 
-    /// `[s]` asks first, naming the amount and the 7-day exit; the second press stakes that amount;
-    /// any other key in between cancels.
+    /// `[s]` asks first, naming the amount and the 7-day exit; `y` stakes that amount; any other
+    /// key in between cancels.
     #[test]
     fn wallet_s_asks_then_stakes_the_amount_it_named() {
         let mut s = wallet(100 * H);
@@ -1911,10 +1924,15 @@ mod batch5_tests {
             .unwrap()
             .contains("cancelled"));
         handle_key(&mut s, key(KeyCode::Char('s')));
-        backdate_wallet_arm(&mut s, crate::stake::CONFIRM_MIN_GAP);
+        assert!(s.wallet_stake_note.as_deref().unwrap().contains("Press y"));
         assert!(matches!(
-            handle_key(&mut s, key(KeyCode::Char('s'))),
+            handle_key(&mut s, key(KeyCode::Char('y'))),
             PostKeyAction::WalletStake { amount } if amount == 300 * H
+        ));
+        // `y` with no offer standing sends nothing.
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('y'))),
+            PostKeyAction::None
         ));
         // More than the wallet holds is not offered.
         let mut s = wallet(100 * H);
@@ -1935,14 +1953,14 @@ mod batch5_tests {
     }
 
     /// The Wallet tab's `[s]` arm is disarmed by keys handled before the Wallet tab's own (`?`, the
-    /// help close, `A`), so a later `s` asks again; a held `s` (auto-repeat, faster than the minimum
-    /// gap) never sends; and an arm older than the timeout asks again.
+    /// help close, `A`), so a later `s` asks again; a held `s` never sends, however long it is held
+    /// (its auto-repeats come as plain presses, the first after the OS repeat delay); and a `y` on
+    /// an offer older than the timeout sends nothing.
     #[test]
     fn the_wallet_stake_arm_survives_no_other_key_nor_a_held_s() {
         let armed = |s: &mut MinerState| {
             handle_key(s, key(KeyCode::Char('s')));
             assert!(s.wallet_stake_armed.is_some());
-            backdate_wallet_arm(s, crate::stake::CONFIRM_MIN_GAP);
         };
         let mut s = wallet(100 * H);
         // `?` then any key to close the help: both handled before the Wallet tab's keys.
@@ -1954,28 +1972,42 @@ mod batch5_tests {
             .as_deref()
             .unwrap()
             .contains("cancelled"));
-        handle_key(&mut s, key(KeyCode::Char('s')));
+        handle_key(&mut s, key(KeyCode::Char('y')));
         assert!(!s.help_open);
         assert_eq!(s.wallet_stake_armed, None);
         assert!(matches!(
-            handle_key(&mut s, key(KeyCode::Char('s'))),
+            handle_key(&mut s, key(KeyCode::Char('y'))),
             PostKeyAction::None
         ));
-        assert!(
-            s.wallet_stake_armed.is_some(),
-            "a fresh first press asks again"
-        );
-        // A held `s`: repeats within the minimum gap send nothing and keep it armed.
-        let mut s = wallet(100 * H);
-        handle_key(&mut s, key(KeyCode::Char('s')));
-        for _ in 0..20 {
+        armed(&mut s);
+        // A held `s`: repeats at any gap (the first after the OS repeat delay, about 500 ms, then
+        // faster) send nothing and keep the offer.
+        for gap in [600, 30, 30, 1_000, 30] {
+            backdate_wallet_arm(&mut s, Duration::from_millis(gap));
             assert!(matches!(
                 handle_key(&mut s, key(KeyCode::Char('s'))),
                 PostKeyAction::None
             ));
             assert!(s.wallet_stake_armed.is_some());
         }
-        // An arm past the timeout asks again instead of sending.
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('y'))),
+            PostKeyAction::WalletStake { .. }
+        ));
+        // A `y` on an offer past the timeout sends nothing; `s` then asks again.
+        let mut s = wallet(100 * H);
+        armed(&mut s);
+        backdate_wallet_arm(
+            &mut s,
+            crate::stake::CONFIRM_TIMEOUT + Duration::from_secs(1),
+        );
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('y'))),
+            PostKeyAction::None
+        ));
+        assert!(s.wallet_stake_note.as_deref().unwrap().contains("lapsed"));
+        assert_eq!(s.wallet_stake_armed, None);
+        armed(&mut s);
         backdate_wallet_arm(
             &mut s,
             crate::stake::CONFIRM_TIMEOUT + Duration::from_secs(1),
@@ -1984,11 +2016,9 @@ mod batch5_tests {
             handle_key(&mut s, key(KeyCode::Char('s'))),
             PostKeyAction::None
         ));
-        assert!(s
-            .wallet_stake_note
-            .as_deref()
-            .unwrap()
-            .contains("Press s again"));
+        assert!(s.wallet_stake_note.as_deref().unwrap().contains("Press y"));
+        let (_, at) = s.wallet_stake_armed.unwrap();
+        assert!(at.elapsed() < crate::stake::CONFIRM_TIMEOUT, "asked again");
         // A key handled before the Wallet tab's, with a stop under way: disarmed too.
         let mut s = wallet(100 * H);
         s.stop_handled_by_miner = true;
@@ -2031,6 +2061,10 @@ mod batch5_tests {
             s.setup_status.stake_armed.is_some(),
             "a fresh first press asks again"
         );
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('y'))),
+            PostKeyAction::SetupStake
+        ));
     }
 
     /// A stop that begins while the Logs filter is being typed never turns the typed keys into the

@@ -388,35 +388,23 @@ where
     out
 }
 
-/// A two-press stake (the Wallet tab's `[s]`, the setup wizard's `s`): the second press counts only
-/// this long after the first at the earliest (a held key's auto-repeat comes faster, and must not
-/// send a stake)...
-pub const CONFIRM_MIN_GAP: Duration = Duration::from_millis(300);
-/// ...and this long at the latest: a later press asks again.
-pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// What a second press of a two-press stake armed at `armed_at` is, pressed at `now`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SecondPress {
-    /// Within [`CONFIRM_MIN_GAP`]: an auto-repeat, or a bounce. It sends nothing; the arm's clock
-    /// starts again, so a held key never sends.
-    TooSoon,
-    /// The confirmation: send.
-    InTime,
-    /// After [`CONFIRM_TIMEOUT`]: the arm has lapsed, and the press is a first press again.
-    Expired,
+/// A two-press stake (the Wallet tab's `[s]`, the setup wizard's `s`): `s` offers it, and only
+/// [`is_confirm_key`] (`y`) sends it. The confirming key is a different key on purpose: a held key's
+/// auto-repeat reaches the miner as ordinary presses of that key (crossterm tells no repeat from a
+/// press on Windows, nor on Unix terminals without the keyboard enhancement protocol), and its
+/// first repeat comes after the OS repeat delay, so no gap on the clock tells a held `s` from a
+/// second press. A held `s` keeps the offer and sends nothing; a held `y` sends once (the offer is
+/// gone after it).
+pub fn is_confirm_key(c: char) -> bool {
+    matches!(c, 'y' | 'Y')
 }
 
-/// [`SecondPress`] of a press at `now` on an arm made at `armed_at`.
-pub fn second_press(armed_at: Instant, now: Instant) -> SecondPress {
-    let gap = now.saturating_duration_since(armed_at);
-    if gap < CONFIRM_MIN_GAP {
-        SecondPress::TooSoon
-    } else if gap > CONFIRM_TIMEOUT {
-        SecondPress::Expired
-    } else {
-        SecondPress::InTime
-    }
+/// An offer lapses this long after it was made: a later `y` sends nothing, and `s` asks again.
+pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Whether an offer made at `armed_at` still stands at `now` (see [`CONFIRM_TIMEOUT`]).
+pub fn offer_stands(armed_at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(armed_at) <= CONFIRM_TIMEOUT
 }
 
 /// How a stake whose receipt was not seen is looked at again. Staking stays shut until it is seen
@@ -969,21 +957,18 @@ mod tests {
         assert_eq!(s.stake_hold_reason(), None);
     }
 
-    /// A second press counts only between the minimum gap and the timeout.
+    /// An offer stands up to the timeout, and only `y` confirms it.
     #[test]
-    fn a_second_press_counts_only_in_its_window() {
+    fn an_offer_stands_until_its_timeout_and_only_y_confirms() {
         let t0 = Instant::now();
-        assert_eq!(second_press(t0, t0), SecondPress::TooSoon);
-        assert_eq!(
-            second_press(t0, t0 + Duration::from_millis(299)),
-            SecondPress::TooSoon
-        );
-        assert_eq!(second_press(t0, t0 + CONFIRM_MIN_GAP), SecondPress::InTime);
-        assert_eq!(second_press(t0, t0 + CONFIRM_TIMEOUT), SecondPress::InTime);
-        assert_eq!(
-            second_press(t0, t0 + CONFIRM_TIMEOUT + Duration::from_millis(1)),
-            SecondPress::Expired
-        );
+        assert!(offer_stands(t0, t0));
+        assert!(offer_stands(t0, t0 + CONFIRM_TIMEOUT));
+        assert!(!offer_stands(
+            t0,
+            t0 + CONFIRM_TIMEOUT + Duration::from_millis(1)
+        ));
+        assert!(is_confirm_key('y') && is_confirm_key('Y'));
+        assert!(!is_confirm_key('s') && !is_confirm_key('S'));
     }
 
     /// A nonce found taken fails the pending stake only when a later look, some blocks on, still
