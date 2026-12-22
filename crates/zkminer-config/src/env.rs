@@ -110,6 +110,11 @@ pub struct ConfigOverride {
     pub name: &'static str,
     /// The key it overrides, dotted (`prover.refuse_nonactive_programs`).
     pub key: &'static str,
+    /// What a set, non-blank value that is not a yes/no word gives the key: `None` keeps the
+    /// file's or the default value (the [`flag`] rule); `Some(v)` makes it `v`, for a variable
+    /// whose reader does that (`ZKMINER_SP1_METAL`: `Sp1MetalSwitch::resolve` turns SP1 Metal
+    /// off for a value it cannot read, whatever the config says).
+    pub unreadable: Option<bool>,
 }
 
 /// Every environment variable that overrides a config value.
@@ -117,21 +122,49 @@ pub const CONFIG_OVERRIDES: &[ConfigOverride] = &[
     ConfigOverride {
         name: "ZKMINER_REFUSE_NONACTIVE_PROGRAMS",
         key: "prover.refuse_nonactive_programs",
+        unreadable: None,
     },
     ConfigOverride {
         name: "ZKMINER_SP1_METAL",
         key: "prover.sp1_metal",
+        unreadable: Some(false),
     },
 ];
 
-/// The config overrides set to a readable yes/no value in the environment `get` reads, with the
-/// value each gives its key.
+/// A config override in effect ([`active_config_overrides_with`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveConfigOverride {
+    pub over: &'static ConfigOverride,
+    /// The value it gives its key.
+    pub value: bool,
+    /// Whether that value comes from a value that is not a yes/no word
+    /// ([`ConfigOverride::unreadable`]).
+    pub unreadable: bool,
+}
+
+/// The config overrides in effect in the environment `get` reads: each set to a readable yes/no
+/// value, and each whose unreadable value still decides its key ([`ConfigOverride::unreadable`]).
 pub fn active_config_overrides_with(
     get: impl Fn(&str) -> Option<String>,
-) -> Vec<(&'static ConfigOverride, bool)> {
+) -> Vec<ActiveConfigOverride> {
     CONFIG_OVERRIDES
         .iter()
-        .filter_map(|o| Some((o, parse_flag(&get(o.name)?)?)))
+        .filter_map(|o| {
+            let raw = get(o.name)?;
+            match parse_flag(&raw) {
+                Some(value) => Some(ActiveConfigOverride {
+                    over: o,
+                    value,
+                    unreadable: false,
+                }),
+                None if !raw.trim().is_empty() => o.unreadable.map(|value| ActiveConfigOverride {
+                    over: o,
+                    value,
+                    unreadable: true,
+                }),
+                None => None,
+            }
+        })
         .collect()
 }
 
@@ -195,5 +228,38 @@ mod tests {
         );
         let mut seen = std::collections::HashSet::new();
         assert!(DANGEROUS_OVERRIDES.iter().all(|o| seen.insert(o.name)));
+    }
+
+    /// A value that is not a yes/no word keeps the key's value, except for a variable whose reader
+    /// decides on it anyway (ZKMINER_SP1_METAL: off); a blank value is unset.
+    #[test]
+    fn unreadable_overrides_follow_their_readers() {
+        let active = |refuse: &str, metal: &str| {
+            let (refuse, metal) = (refuse.to_string(), metal.to_string());
+            active_config_overrides_with(move |name| match name {
+                "ZKMINER_REFUSE_NONACTIVE_PROGRAMS" => Some(refuse.clone()),
+                "ZKMINER_SP1_METAL" => Some(metal.clone()),
+                _ => None,
+            })
+            .into_iter()
+            .map(|a| (a.over.name, a.value, a.unreadable))
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(active("maybe", "y"), [("ZKMINER_SP1_METAL", false, true)]);
+        assert_eq!(
+            active("yes", "\u{fffd}"),
+            [
+                ("ZKMINER_REFUSE_NONACTIVE_PROGRAMS", true, false),
+                ("ZKMINER_SP1_METAL", false, true)
+            ]
+        );
+        assert_eq!(active("", " "), []);
+        assert_eq!(
+            active("no", "on"),
+            [
+                ("ZKMINER_REFUSE_NONACTIVE_PROGRAMS", false, false),
+                ("ZKMINER_SP1_METAL", true, false)
+            ]
+        );
     }
 }
