@@ -2791,7 +2791,7 @@ mod tests {
     }
     use super::{
         comm_from_stat, is_secret_env_name, live_group_members, parse_stat_state_pgrp,
-        sanitize_worker_line, worker_env,
+        sanitize_worker_line, witness_dirs_env, worker_env,
     };
     use std::path::{Path, PathBuf};
     use std::time::Duration;
