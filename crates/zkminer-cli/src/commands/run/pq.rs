@@ -523,7 +523,7 @@ pub(super) async fn keccak_stark_stage(
     succinct: Vec<u8>,
     groth16_seal: &[u8],
     bound: bool,
-    deadline: Instant,
+    deadline: zkminer_prover::slept::Deadline,
 ) -> Result<(Vec<u8>, StageReport)> {
     let mut report = StageReport::default();
     let claim = claim_digest(image_id, journal);
@@ -569,7 +569,7 @@ pub(super) async fn keccak_stark_stage(
             break r;
         }
         attempts += 1;
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.remaining();
         ensure!(
             remaining > Duration::from_secs(60),
             "too little time left for the Keccak stage"

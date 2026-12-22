@@ -7,6 +7,7 @@ pub mod liveness;
 #[cfg(windows)]
 pub mod logon;
 pub mod proc;
+pub mod sp1_circuit;
 pub mod sp1_shm;
 pub mod suite;
 pub mod sys_rand;

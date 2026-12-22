@@ -2005,6 +2005,14 @@ impl Drop for SpillWatch {
     }
 }
 
+/// Whether SP1's Groth16 circuit is installed where the SP1 worker's SDK looks for it
+/// (`zkminer_prover_protocol::sp1_circuit`). A directory that cannot be located counts as installed:
+/// only a known-missing circuit holds SP1 back.
+fn sp1_circuit_installed() -> bool {
+    zkminer_prover_protocol::sp1_circuit::groth16_dir()
+        .is_none_or(|dir| zkminer_prover_protocol::sp1_circuit::is_complete(&dir))
+}
+
 /// A watchdog's clock: its deadline is the last `touch` plus its timeout. A benchmark touches it as each
 /// step completes (the warm-up, each program, each scoring proof), so `benchmark_timeout` bounds a step
 /// rather than the whole run, which a slow card cannot finish in it (an Arc A770's risc0 suite and
@@ -2056,6 +2064,29 @@ impl ProvingWatchdog {
         )
     }
 
+    /// [`new`](Self::new), and also killing at `deadline` (a job's `abort_at`), counting a sleep of
+    /// the machine since `mark` against it: `timeout` (on `Instant`) keeps catching a wedge, which a
+    /// proof paused by a closed lid is not.
+    fn with_deadline(
+        pid_ref: Arc<AtomicU32>,
+        starttime_ref: Arc<AtomicU64>,
+        timeout: Duration,
+        slot_key: String,
+        intentional_kill: Arc<AtomicBool>,
+        deadline: Option<(Instant, crate::slept::SleepMark)>,
+    ) -> Self {
+        Self::with_clock_logged(
+            pid_ref,
+            starttime_ref,
+            timeout,
+            slot_key,
+            intentional_kill,
+            WatchdogClock::new(),
+            true,
+            deadline,
+        )
+    }
+
     /// [`new`](Self::new) for a deadline the caller reports itself when it is reached (a calibration
     /// run's limit, `CalibrationTooSlow`): the kill is logged at debug, not as a proving timeout.
     fn quiet(
@@ -2073,6 +2104,7 @@ impl ProvingWatchdog {
             intentional_kill,
             WatchdogClock::new(),
             false,
+            None,
         )
     }
 
@@ -2093,6 +2125,7 @@ impl ProvingWatchdog {
             intentional_kill,
             clock,
             true,
+            None,
         )
     }
 
@@ -2107,6 +2140,8 @@ impl ProvingWatchdog {
         intentional_kill: Arc<AtomicBool>,
         clock: WatchdogClock,
         as_timeout: bool,
+        // A job's deadline, and the mark from which a sleep counts against it.
+        deadline: Option<(Instant, crate::slept::SleepMark)>,
     ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_clone = cancel.clone();
@@ -2120,7 +2155,11 @@ impl ProvingWatchdog {
             std::thread::Builder::new()
                 .name(format!("prove-watchdog-{slot_key}"))
                 .spawn(move || {
-                    while Instant::now() < clock.last() + timeout {
+                    // The wedge budget on `Instant` (a proof paused by a sleep is not wedged); the
+                    // job's deadline, if any, counting the sleep (`crate::slept`).
+                    while Instant::now() < clock.last() + timeout
+                        && deadline.is_none_or(|(at, mark)| mark.now_counting_sleep() < at)
+                    {
                         std::thread::sleep(Duration::from_secs(1));
                         if cancel_clone.load(Ordering::Relaxed) {
                             return;
@@ -7798,6 +7837,17 @@ impl WorkerPool {
                 // IMAGE balloon that is the real SIGBUS/OOM driver is bounded HERE. Explicit and
                 // unconditional (SP1's internal default is 24 GiB, which we clamp down on smaller hosts).
                 menv.insert("MEMORY_LIMIT".to_string(), measure_cap.to_string());
+                // macOS (review G-2): the group guard's ceiling is what this measurement may hold, not
+                // the generic per-worker one; `MEMORY_LIMIT` above sees only the guest's pages, not the
+                // host buffers its public-values and hint writes build.
+                #[cfg(target_os = "macos")]
+                menv.insert(
+                    crate::metal_sizing::WORKER_MAX_FOOTPRINT_ENV.to_string(),
+                    crate::memory::sp1_metal_measure_ceiling_bytes(
+                        crate::memory::mem_total_bytes().unwrap_or(u64::MAX),
+                    )
+                    .to_string(),
+                );
                 let mkey = format!("{backend}:measure:{i}");
                 let (handle, pid, starttime, failures, last_failure) =
                     match WorkerHandle::spawn(&backend, &path, &menv) {
@@ -8658,15 +8708,43 @@ impl WorkerPool {
     /// is cut short; risc0's needs its `risc0-groth16` component (5 GB), which a host with only its
     /// GPU driver does not have until the worker's warm-up installs it, and without which every proof
     /// fails. OpenVM needs nothing.
+    ///
+    /// macOS (review I-1): SP1 is warmed only while its Groth16 circuit is still installed. Deleted
+    /// or torn after the warm-up (an operator freeing its 10 GB, a cleanup tool), the SDK would
+    /// download it again inside the next claimed proof, with network on a Mac; so the flag is dropped
+    /// here, no SP1 job is claimed, and the caller's warm-up (`spawn_sp1_warmup`) installs it again
+    /// outside any job.
     pub fn backend_warmed(&self, backend: &str) -> bool {
-        !matches!(
+        self.backend_warmed_with(backend, sp1_circuit_installed)
+    }
+
+    /// [`Self::backend_warmed`] with the circuit check given.
+    fn backend_warmed_with(&self, backend: &str, circuit_installed: impl Fn() -> bool) -> bool {
+        if !matches!(
             backend,
             zkminer_prover_protocol::BACKEND_SP1 | zkminer_prover_protocol::BACKEND_RISC0
-        ) || self
-            .warmed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(backend)
+        ) {
+            return true;
+        }
+        let mut warmed = self.warmed.lock().unwrap_or_else(|e| e.into_inner());
+        if !warmed.contains(backend) {
+            return false;
+        }
+        if cfg!(target_os = "macos")
+            && backend == zkminer_prover_protocol::BACKEND_SP1
+            && !circuit_installed()
+        {
+            warmed.remove(backend);
+            tracing::warn!(
+                "SP1's Groth16 circuit is no longer installed ({}): no SP1 job is claimed until the \
+                 warm-up installs it again",
+                zkminer_prover_protocol::sp1_circuit::groth16_dir()
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_default()
+            );
+            return false;
+        }
+        true
     }
 
     /// Runs `backend`'s one-time setup on one of its workers and records the backend as warmed:
@@ -12851,13 +12929,14 @@ impl WorkerPool {
         self.save_host_peaks();
     }
 
-    /// What every proving worker of ours holds (Windows): `(RAM, commit)`, as their processes report
-    /// it now. For the pressure check: a proof running now hands its memory back when it is done, and
-    /// the claim check already charges it (`memory::queued_claim_fits`), so it is not the host
-    /// struggling. Counting it as pressure braked claims with PSI at 0% and two SP1 proofs running.
-    /// `(0, 0)` elsewhere.
+    /// What every proving worker of ours holds (Windows, macOS): `(RAM, commit)`, as their processes
+    /// report it now. For the pressure check: a proof running now hands its memory back when it is
+    /// done, and the claim check already charges it (`memory::queued_claim_fits`), so it is not the
+    /// host struggling. Counting it as pressure braked claims with PSI at 0% and two SP1 proofs
+    /// running. On a Mac a proof's GPU memory is RAM too (its group footprint; commit `0`): a po2-19
+    /// proof's 10.5 GiB read as pressure on a 16 GB Mac (review A-2). `(0, 0)` elsewhere.
     pub fn busy_prove_holdings(&self) -> (u64, u64) {
-        if !cfg!(windows) {
+        if !cfg!(any(windows, target_os = "macos")) {
             return (0, 0);
         }
         let idle: std::collections::HashSet<String> = self
@@ -13135,11 +13214,14 @@ impl WorkerPool {
     }
 
     /// Host memory the IDLE workers hold, which a proof that needs it recycles them for
-    /// (`make_host_room`): for the pressure check, which must not brake on memory dispatch would
-    /// give back. Windows only, where an idle worker keeps tens of GB committed; 0 elsewhere,
-    /// where an idle worker's resident memory is small and the check stays as it was.
+    /// (`make_host_room`), or, on a Mac's one GPU, proves on: for the pressure check, which must not
+    /// brake on memory dispatch would give back. Windows, where an idle worker keeps tens of GB
+    /// committed, and macOS, where a warm idle RISC Zero Metal worker keeps about 6 GiB of unified
+    /// memory (5.5-6.0 GiB measured on an M5 Max between proofs) that `mem_available_bytes` does not
+    /// count: on a 16 GB Mac that alone could hold the brake on for good, since only a dispatch gives
+    /// it back (review A-2). 0 elsewhere, where an idle worker's resident memory is small.
     pub fn idle_reclaimable_host_bytes(&self) -> u64 {
-        if !cfg!(windows) {
+        if !cfg!(any(windows, target_os = "macos")) {
             return 0;
         }
         self.idle_prove_holdings()
@@ -16673,6 +16755,9 @@ impl WorkerPool {
         // path, non-SP1, or a peak the worker could not tell) leaves the charge unchanged.
         execute_peak_bytes: u64,
     ) -> Result<SlotProof> {
+        // `abort_at` is an `Instant`, which stops while the machine sleeps: from here a sleep (a
+        // laptop's lid closed) counts against it (`crate::slept`).
+        let sleep_mark = crate::slept::SleepMark::now();
         // Resolve the segment size now that the card is known: a job's size on THIS slot, else the
         // caller's `po2`. A job never reaches a slot it has no size for (`prove_min_vram` filters
         // those out); refused here too, for a caller that names the slot itself. A smaller size the
@@ -17195,7 +17280,7 @@ impl WorkerPool {
                 // saturating_duration_since => 0 if the instant already passed, so a
                 // single `< MIN_ABORT_START_BUDGET` check covers both "past the
                 // deadline" and "so little left the proof would be killed instantly".
-                let remaining = abort.saturating_duration_since(Instant::now());
+                let remaining = abort.saturating_duration_since(sleep_mark.now_counting_sleep());
                 if remaining < MIN_ABORT_START_BUDGET {
                     return Err(anyhow::Error::new(
                         zkminer_prover_protocol::types::ProofDeadlineReached {
@@ -17306,12 +17391,13 @@ impl WorkerPool {
         // The watchdog SIGKILLs the worker via PID if the proof exceeds the timeout.
         // On SIGKILL, recv_proof gets EOF and returns an error, releasing the Mutex.
         let _watchdog = watchdog_timeout.map(|t| {
-            ProvingWatchdog::new(
+            ProvingWatchdog::with_deadline(
                 entry.pid.clone(),
                 entry.pid_starttime.clone(),
                 t,
                 key.to_string(),
                 entry.intentional_kill.clone(),
+                abort_at.map(|at| (at, sleep_mark)),
             )
         });
         // Under Windows, a GPU proof whose memory another program's pushes off the card is stopped
@@ -17560,7 +17646,7 @@ impl WorkerPool {
             // wedge fires on the smaller wedge budget, strictly before `abort_at`, and
             // falls through to the normal EOF/died path below.
             if let Some(abort) = abort_at {
-                if Instant::now() >= abort {
+                if sleep_mark.now_counting_sleep() >= abort {
                     return Err(anyhow::Error::new(
                         zkminer_prover_protocol::types::ProofDeadlineReached {
                             detail: format!(
@@ -21686,13 +21772,30 @@ mod tests {
     #[test]
     fn sp1_and_risc0_wait_for_their_warm_up() {
         let pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
-        assert!(!pool.backend_warmed("sp1") && !pool.backend_warmed("risc0"));
-        assert!(pool.backend_warmed("openvm"));
+        let warmed = |b: &str| pool.backend_warmed_with(b, || true);
+        assert!(!warmed("sp1") && !warmed("risc0"));
+        assert!(warmed("openvm"));
         pool.warmed.lock().unwrap().insert("sp1".to_string());
-        assert!(pool.backend_warmed("sp1") && !pool.backend_warmed("risc0"));
+        assert!(warmed("sp1") && !warmed("risc0"));
         pool.warmed.lock().unwrap().insert("risc0".to_string());
-        assert!(pool.backend_warmed("risc0"));
+        assert!(warmed("risc0"));
         assert!(!pool.has_slots("sp1"));
+    }
+
+    /// Review I-1: on a Mac, SP1 stops counting as warmed once its circuit is gone (no SP1 job is
+    /// claimed until the warm-up installs it again); risc0 is not affected. Elsewhere the flag stays.
+    #[test]
+    fn sp1_is_not_warmed_once_its_circuit_is_gone_on_a_mac() {
+        let pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+        pool.warmed.lock().unwrap().insert("sp1".to_string());
+        pool.warmed.lock().unwrap().insert("risc0".to_string());
+        assert!(pool.backend_warmed_with("risc0", || false));
+        let sp1 = pool.backend_warmed_with("sp1", || false);
+        assert_eq!(sp1, !cfg!(target_os = "macos"));
+        assert_eq!(
+            pool.warmed.lock().unwrap().contains("sp1"),
+            !cfg!(target_os = "macos")
+        );
     }
 
     /// `warm_up` tries a slot whose worker declined only after every other slot of the backend.

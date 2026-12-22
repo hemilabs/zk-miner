@@ -9007,13 +9007,24 @@ fn risc0_job_device(backend: &str, cards: &[Risc0Card], device: &str) -> bool {
 /// risc0 installs its `risc0-groth16` component where it is missing (a host with only its GPU driver
 /// has no rzup to install it with). A failure (a network error, the host short of memory just then)
 /// is retried, more patiently each time.
+///
+/// Called again whenever a backend is found not warmed before a claim (`backend_warmed` drops SP1's
+/// flag on a Mac once its circuit is gone): one warm-up thread per backend at a time.
 fn spawn_sp1_warmup() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use zkminer_prover_protocol::{BACKEND_RISC0, BACKEND_SP1};
+    static RUNNING: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
     let Some(pool) = zkminer_prover::engine::worker_pool() else {
         return;
     };
-    for (backend, name) in [(BACKEND_SP1, "SP1"), (BACKEND_RISC0, "risc0")] {
+    for (i, (backend, name)) in [(BACKEND_SP1, "SP1"), (BACKEND_RISC0, "risc0")]
+        .into_iter()
+        .enumerate()
+    {
         if !pool.has_slots(backend) || pool.backend_warmed(backend) {
+            continue;
+        }
+        if RUNNING[i].swap(true, Ordering::AcqRel) {
             continue;
         }
         let spawned = std::thread::Builder::new()
@@ -9024,6 +9035,7 @@ fn spawn_sp1_warmup() {
                     match pool.warm_up(backend, zkminer_prover::dispatcher::WARMUP_TIMEOUT) {
                         Ok(summary) => {
                             tracing::info!("{name} is ready: {summary}");
+                            RUNNING[i].store(false, Ordering::Release);
                             return;
                         }
                         Err(e) => {
@@ -9038,6 +9050,7 @@ fn spawn_sp1_warmup() {
                 }
             });
         if let Err(e) = spawned {
+            RUNNING[i].store(false, Ordering::Release);
             tracing::error!(
                 "could not start {name}'s warm-up ({e}); {name} jobs will not be claimed"
             );
@@ -11497,6 +11510,9 @@ async fn miner_brain(
                                         "Not claiming {backend} jobs until its one-time setup is \
                                          done"
                                     );
+                                    // Its setup may have to run again (SP1's circuit removed on a
+                                    // Mac): a no-op while one runs.
+                                    spawn_sp1_warmup();
                                 }
                                 declines.note(jid, "prover setup still running");
                                 continue;
@@ -16942,7 +16958,8 @@ async fn process_job_lifecycle(
                 budget.as_secs()
             ));
         }
-        let stage_deadline = std::time::Instant::now() + (budget - reserve);
+        // A sleep of the Mac (a closed lid) counts against it: `Instant` alone stops meanwhile.
+        let stage_deadline = zkminer_prover::slept::Deadline::after(budget - reserve);
         {
             let mut s = state.write().await;
             s.set_job_note(
