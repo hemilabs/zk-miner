@@ -110,8 +110,9 @@ impl ChainClient {
         Ok(allowance)
     }
 
-    /// Approve HEMI token spending for the staking contract.
-    pub async fn approve_hemi_token(&self, spender: Address, amount: U256) -> Result<()> {
+    /// Approve HEMI token spending for the staking contract. The block the approve was mined in,
+    /// when its receipt says.
+    pub async fn approve_hemi_token(&self, spender: Address, amount: U256) -> Result<Option<u64>> {
         // Route through the nonce allocator with an EXPLICIT nonce so this shares one
         // nonce sequence with the job txs. Without this, staking goes through alloy's
         // independent NonceFiller and can occupy a nonce the allocator hands to a concurrent
@@ -222,51 +223,120 @@ impl ChainClient {
             "HEMI token approval confirmed: {:?}",
             receipt.transaction_hash
         );
-        Ok(())
+        Ok(receipt.block_number)
     }
 
     /// Stake HEMI tokens for a prover. The stake transaction's hash once it is confirmed.
     pub async fn stake(&self, amount: u128) -> Result<alloy::primitives::TxHash> {
+        self.stake_after(amount, None).await
+    }
+
+    /// [`Self::stake`], with its gas estimate pinned to `approved_at` (the block an approve made
+    /// just before was mined in) when given: a load-balanced RPC's replica that has not reached
+    /// that block would refuse the stake for an allowance it does not see yet.
+    async fn stake_after(
+        &self,
+        amount: u128,
+        approved_at: Option<u64>,
+    ) -> Result<alloy::primitives::TxHash> {
+        use alloy::eips::eip2718::Encodable2718 as _;
+        use alloy::network::TransactionBuilder as _;
+        use alloy::providers::Provider as _;
+        if self.is_watch_only() {
+            anyhow::bail!("a watch-only client signs nothing; the stake was not sent");
+        }
         let staking = IHemiProveStaking::new(self.hemi_prove_staking, &*self.provider);
         let nonce = self.reserve_nonce().await?; // explicit nonce via the shared allocator
                                                  // Both fee fields, with the Hemi floors (a 1-wei tip is accepted but never mined).
         let (tip, max_fee) = self.base_fees().await;
-        let tx = staking
+        let mut request = staking
             .stake(self.address, amount)
+            .from(self.address)
             .nonce(nonce)
             .max_priority_fee_per_gas(tip)
-            .max_fee_per_gas(max_fee);
-        let send_result = {
-            let _guard = self.tx_lock.lock().await;
-            tx.send().await
-        };
-        let pending = match send_result {
-            Ok(p) => {
-                // Retire any stale abort record: the node ACCEPTED this send, so the nonce
-                // is legitimately in use. These paths share the job allocator but cannot
-                // record an abort, so without this a nonce
-                // recycled by a job give-up and then taken by a stake keeps its record, and
-                // the ungated watchdog evicts the live stake with a >=4x self-transfer.
-                self.note_nonce_in_use(nonce);
-                // The fee pair is ours now (explicit), so record it: a later same-nonce
-                // replacement (incl. the watchdog's heal) must lift over it.
-                self.note_broadcast_fee(nonce, tip, max_fee, max_fee);
-                p
+            .max_fee_per_gas(max_fee)
+            .into_transaction_request();
+        // Nothing is broadcast before the signed envelope exists, so a failure up to then
+        // (the gas estimate, signing) is a definite "not sent": abort→resync, see
+        // approve_hemi_token for rationale.
+        let refused_before_send = |e: alloy::transports::TransportError| {
+            let data = e.as_error_resp().and_then(|p| p.as_revert_data());
+            match data {
+                Some(data) => anyhow::Error::new(StakingRefused {
+                    what: "stake",
+                    reason: explain_staking_revert(StakingOp::Stake, &data),
+                }),
+                None => anyhow::Error::new(e).context("Failed to send stake tx"),
             }
-            // abort→resync: see approve_hemi_token for rationale.
-            Err(e) => {
+        };
+        if let Some(block) = approved_at {
+            match self.pinned_stake_gas(&request, block).await {
+                Ok(Some(gas)) => request.set_gas_limit(gas),
+                // The pinned estimate could not run: the fill below estimates at the head.
+                Ok(None) => {}
+                Err(e) => {
+                    self.abort_nonce(nonce);
+                    self.resync_nonce().await.ok();
+                    return Err(refused_before_send(e));
+                }
+            }
+        }
+        // `Ok`: sent. `Err(Ok)`: broadcast, with an error that may have come after the node took
+        // it. `Err(Err)`: not sent.
+        let sent = {
+            let _guard = self.tx_lock.lock().await;
+            match self.provider.fill(request).await {
+                Err(e) => Err(Err(refused_before_send(e))),
+                Ok(filled) => match filled.try_into_envelope() {
+                    Err(e) => Err(Err(anyhow::anyhow!(
+                        "Failed to send stake tx: it could not be signed ({e})"
+                    ))),
+                    Ok(envelope) => {
+                        // The hash is the signed envelope's: known whatever the send answers.
+                        let tx_hash = *envelope.tx_hash();
+                        match self
+                            .provider
+                            .send_raw_transaction(&envelope.encoded_2718())
+                            .await
+                        {
+                            Ok(_) => Ok(tx_hash),
+                            Err(e) if send_error_is_refusal(&e) => Err(Err(anyhow::Error::new(e)
+                                .context(format!(
+                                    "Failed to send stake tx: the node refused it (tx \
+                                     {tx_hash:?}, not sent)"
+                                )))),
+                            Err(e) => Err(Ok((tx_hash, e))),
+                        }
+                    }
+                },
+            }
+        };
+        let tx_hash = match sent {
+            Ok(tx_hash) => tx_hash,
+            // The signed stake may have reached the node (a timeout or a reset after it took the
+            // raw transaction, an answer that it already holds it): treat it as sent. Aborting
+            // the nonce or reporting nothing staked could revoke or re-stake over a live stake.
+            Err(Ok((tx_hash, e))) => {
+                tracing::warn!(
+                    "the stake send did not answer cleanly ({e}); it may have reached the node, \
+                     so it is treated as sent (tx {tx_hash:?})"
+                );
+                tx_hash
+            }
+            Err(Err(e)) => {
                 self.abort_nonce(nonce);
                 self.resync_nonce().await.ok();
-                if let Some(data) = revert_data_of(&e) {
-                    return Err(anyhow::Error::new(StakingRefused {
-                        what: "stake",
-                        reason: explain_staking_revert(StakingOp::Stake, &data),
-                    }));
-                }
-                return Err(e).context("Failed to send stake tx");
+                return Err(e);
             }
         };
-        let tx_hash = *pending.tx_hash();
+        // Retire any stale abort record: the node may hold this send, so the nonce is
+        // legitimately in use. These paths share the job allocator but cannot record an abort,
+        // so without this a nonce recycled by a job give-up and then taken by a stake keeps its
+        // record, and the ungated watchdog evicts the live stake with a >=4x self-transfer.
+        self.note_nonce_in_use(nonce);
+        // The fee pair is ours now (explicit), so record it: a later same-nonce replacement
+        // (incl. the watchdog's heal) must lift over it.
+        self.note_broadcast_fee(nonce, tip, max_fee, max_fee);
         tracing::info!("stake tx sent: {:?}, waiting for receipt...", tx_hash);
         // Poll for the receipt (no heartbeat watcher); None → resync + bail, and
         // deliberately NO abort — see the timeout branch below.
@@ -326,19 +396,50 @@ impl ChainClient {
         Ok(receipt.transaction_hash)
     }
 
-    /// Whether Staking would accept `stake(self, amount)` from this account now: `eth_call` from
-    /// our own address (a call without one comes from the zero address, which `stake` refuses
+    /// The stake's gas estimate as of block `block` (not the head: a replica behind `block` fails
+    /// the read rather than answering from before it), tried a few times. `Ok(None)`: it could
+    /// not run; `Err`: the node ran it and it reverted (the error carries the revert data).
+    async fn pinned_stake_gas(
+        &self,
+        request: &alloy::rpc::types::TransactionRequest,
+        block: u64,
+    ) -> std::result::Result<Option<u64>, alloy::transports::TransportError> {
+        use alloy::providers::Provider as _;
+        for attempt in 0..PINNED_ESTIMATE_TRIES {
+            if attempt > 0 {
+                tokio::time::sleep(PINNED_ESTIMATE_WAIT).await;
+            }
+            match self
+                .provider
+                .estimate_gas(request.clone())
+                .block(alloy::eips::BlockId::number(block))
+                .await
+            {
+                Ok(gas) => return Ok(Some(gas)),
+                Err(e) if e.as_error_resp().and_then(|p| p.as_revert_data()).is_some() => {
+                    return Err(e)
+                }
+                Err(e) => tracing::debug!("stake gas estimate at block {block} failed: {e}"),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether Staking would accept `stake(self, amount)` from this account now (as of block `at`
+    /// when given, the block an approve made just before was mined in: a replica behind it fails
+    /// the call instead of refusing for an allowance it does not see yet): `eth_call` from our own
+    /// address (a call without one comes from the zero address, which `stake` refuses
     /// `Unauthorized` whatever the amount). `Err(StakingRefused)` says why not; nothing is sent.
     /// A call that fails without revert data (the RPC) is not a refusal: `Ok`, and the send's own
     /// gas estimate checks again.
-    pub async fn precheck_stake(&self, amount: u128) -> Result<()> {
+    pub async fn precheck_stake(&self, amount: u128, at: Option<u64>) -> Result<()> {
         let staking = IHemiProveStaking::new(self.hemi_prove_staking, &*self.provider);
-        match staking
-            .stake(self.address, amount)
-            .from(self.address)
-            .call()
-            .await
-        {
+        let call = staking.stake(self.address, amount).from(self.address);
+        let call = match at {
+            Some(block) => call.block(alloy::eips::BlockId::number(block)),
+            None => call,
+        };
+        match call.call().await {
             Ok(_) => Ok(()),
             Err(e) => match revert_data_of(&e) {
                 Some(data) => Err(anyhow::Error::new(StakingRefused {
@@ -357,7 +458,9 @@ impl ChainClient {
     ///
     /// Use this to clean up a dangling approval from a failed approve+stake flow.
     pub async fn revoke_approval(&self, spender: Address) -> Result<()> {
-        self.approve_hemi_token(spender, U256::ZERO).await
+        self.approve_hemi_token(spender, U256::ZERO)
+            .await
+            .map(|_| ())
     }
 
     /// Convenience: approve + stake in a single call.
@@ -429,22 +532,25 @@ impl ChainClient {
         let current_allowance = self
             .get_hemi_allowance(self.address, self.hemi_prove_staking)
             .await?;
-        let did_approve_here = if current_allowance < amount_u256 {
+        let (did_approve_here, approved_at) = if current_allowance < amount_u256 {
             tracing::info!(
                 "Approving {} HEMI for the staking contract...",
                 fmt_hemi_ceil(amount)
             );
-            self.approve_hemi_token(self.hemi_prove_staking, amount_u256)
+            let block = self
+                .approve_hemi_token(self.hemi_prove_staking, amount_u256)
                 .await?;
-            true
+            (true, block)
         } else {
-            false
+            (false, None)
         };
 
         // Ask Staking first, now that the allowance is in place: a refusal is explained and costs
-        // no stake transaction (the revoke below still cleans up an approve made here).
-        let staked = match self.precheck_stake(amount).await {
-            Ok(()) => self.stake(amount).await,
+        // no stake transaction (the revoke below still cleans up an approve made here). Both the
+        // pre-check and the stake's gas estimate read as of the approve's block, so a replica
+        // that has not seen the approve cannot refuse the stake and have the approve revoked.
+        let staked = match self.precheck_stake(amount, approved_at).await {
+            Ok(()) => self.stake_after(amount, approved_at).await,
             Err(refused) => Err(refused),
         };
         match staked {
@@ -621,6 +727,43 @@ impl ChainClient {
             .context("Failed to get prover stake")?;
         Ok(stake.totalStaked)
     }
+}
+
+/// How many times the stake's gas estimate pinned to the approve's block is tried, and the wait
+/// between tries: a replica a block or two behind catches up in a few seconds.
+const PINNED_ESTIMATE_TRIES: u32 = 4;
+const PINNED_ESTIMATE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether an `eth_sendRawTransaction` error means the node refused the transaction, so it was
+/// not taken: a JSON-RPC answer naming a reason a node refuses a transaction for. Anything else
+/// (a timeout, a reset connection, an HTTP error, an answer that the node already holds it or
+/// that the nonce is used, which our own earlier copy may have done) may have come after the
+/// node took it.
+fn send_error_is_refusal(e: &alloy::transports::TransportError) -> bool {
+    let Some(resp) = e.as_error_resp() else {
+        return false;
+    };
+    let m = resp.message.to_ascii_lowercase();
+    if m.contains("already known") || m.contains("known transaction") || m.contains("nonce too low")
+    {
+        return false;
+    }
+    [
+        "insufficient funds",
+        "underpriced",
+        "fee too low",
+        "tip too low",
+        "less than block base fee",
+        "intrinsic gas too low",
+        "exceeds block gas limit",
+        "gas limit reached",
+        "nonce too high",
+        "invalid sender",
+        "invalid chain id",
+        "oversized data",
+    ]
+    .iter()
+    .any(|r| m.contains(r))
 }
 
 /// What [`ChainClient::approve_hemi_token`] and [`ChainClient::stake`] say of a mined revert whose
@@ -967,5 +1110,52 @@ mod stake_gas_tests {
             "{short}"
         );
         assert!(stake_gas_check(us, flow + held, fee, 10_000_000, 2).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::transports::{RpcError, TransportErrorKind};
+
+    fn answered(message: &str) -> alloy::transports::TransportError {
+        RpcError::ErrorResp(alloy_json_rpc::ErrorPayload {
+            code: -32000,
+            message: message.to_string().into(),
+            data: None,
+        })
+    }
+
+    #[test]
+    fn only_a_node_answer_naming_a_refusal_means_the_stake_was_not_taken() {
+        for refused in [
+            "insufficient funds for gas * price + value",
+            "replacement transaction underpriced",
+            "max fee per gas less than block base fee",
+            "intrinsic gas too low",
+            "nonce too high",
+        ] {
+            assert!(send_error_is_refusal(&answered(refused)), "{refused}");
+        }
+        // It may be at the node: an answer that it is held or its nonce used, an unknown answer,
+        // or no answer at all.
+        for maybe in [
+            "already known",
+            "known transaction: 0xab",
+            "nonce too low: next nonce 8, tx nonce 7",
+            "internal error",
+            "request timed out",
+        ] {
+            assert!(!send_error_is_refusal(&answered(maybe)), "{maybe}");
+        }
+        assert!(!send_error_is_refusal(&TransportErrorKind::custom_str(
+            "error sending request: connection reset"
+        )));
+        assert!(!send_error_is_refusal(&RpcError::Transport(
+            TransportErrorKind::HttpError(alloy::transports::HttpError {
+                status: 502,
+                body: "bad gateway".into(),
+            })
+        )));
     }
 }
