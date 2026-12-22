@@ -683,6 +683,26 @@ fn link_or_copy(src: &Path, dst: &Path) {
                     std::fs::copy(entry.path(), &target).unwrap();
                 }
             }
+            // A server's own libraries (its gnark DLL among them), which the worker finds beside
+            // itself as `<server>-lib/`.
+            let lib = n.starts_with("sp1-gpu-server") && n.ends_with("-lib");
+            if lib && entry.path().is_dir() && !target.exists() {
+                copy_dir(&entry.path(), &target);
+            }
+        }
+    }
+}
+
+/// `src`'s files and directories into `dst`, linked where the volume allows.
+#[cfg(windows)]
+fn copy_dir(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).into_iter().flatten().flatten() {
+        let to = dst.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &to);
+        } else if std::fs::hard_link(entry.path(), &to).is_err() {
+            std::fs::copy(entry.path(), &to).unwrap();
         }
     }
 }

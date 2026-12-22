@@ -21,21 +21,31 @@ use anyhow::{anyhow, Context, Result};
 /// Set to `0` to leave `~/.sp1/bin/sp1-gpu-server` alone.
 pub(crate) const INSTALL_ENV: &str = zkminer_prover_protocol::types::SP1_SERVER_INSTALL_ENV;
 
-/// Libraries the server loads from its own directory. On Windows, gnark's Groth16 prover is a DLL
-/// (`sp1gnark.dll`, see hemilabs/sp1's gnark-ffi), where Linux links it into the server statically;
-/// and the MSVC runtime the server links, which a machine with only a GPU driver may not have. A
-/// DLL beside an executable is found before System32's, so the server always gets the runtime it
-/// shipped with. And the SYCL build's own kernels, `sp1_gpu_sycl.dll`: beside it, it is replaced
-/// with the server, never left from an older build to shadow the new one (a DLL beside the
-/// executable wins over one on PATH). Each is installed if the release ships it beside this worker.
+/// Libraries the server loads from its own directory: the MSVC runtime the server links, which a
+/// machine with only a GPU driver may not have (a DLL beside an executable is found before
+/// System32's, so the server always gets the runtime it shipped with), and the SYCL build's own
+/// kernels, `sp1_gpu_sycl.dll`: beside it, it is replaced with the server, never left from an older
+/// build to shadow the new one (a DLL beside the executable wins over one on PATH). Each is
+/// installed if the release ships it beside this worker. Not gnark's Groth16 prover ([`GNARK_DLL`]),
+/// whose build differs per vendor's server.
 #[cfg(windows)]
 const COMPANIONS: &[&str] = &[
-    "sp1gnark.dll",
     "sp1_gpu_sycl.dll",
     "vcruntime140.dll",
     "vcruntime140_1.dll",
     "msvcp140.dll",
 ];
+
+/// gnark's Groth16 prover on Windows (hemilabs/sp1's gnark-ffi, a DLL there; Linux links it into
+/// the server statically), which every build of the server imports. Each vendor's release builds
+/// its own, and every server is installed in the one `~/.sp1/bin`, so a copy there is shared: a host
+/// with both an NVIDIA and an Intel card had each card's worker install its build over the other's
+/// (and the one a running server holds cannot be replaced). The release ships each server's in its
+/// own `<name>-lib/` ([`server_lib_dir`]), first on the PATH the worker gives its server; nothing is
+/// installed beside the server then, and a copy an older release left there, which would be found
+/// first, is removed ([`place_gnark`]).
+#[cfg(windows)]
+const GNARK_DLL: &str = "sp1gnark.dll";
 #[cfg(not(windows))]
 const COMPANIONS: &[&str] = &[];
 
@@ -97,6 +107,8 @@ pub(crate) fn install_bundled_server() {
     }
     // What the server loads from beside itself, shipped beside it in turn.
     if let (Some(from_dir), Some(to_dir)) = (bundled.parent(), target.parent()) {
+        #[cfg(windows)]
+        place_gnark(from_dir, server_lib_dir().as_deref(), to_dir);
         for name in COMPANIONS {
             let from = from_dir.join(name);
             if !from.is_file() {
@@ -108,6 +120,42 @@ pub(crate) fn install_bundled_server() {
                     from.display()
                 );
             }
+        }
+    }
+}
+
+/// Where the server's gnark DLL ([`GNARK_DLL`]) comes from: from its own `lib` directory when that
+/// has one (none is installed beside the server in `sp1_bin`, and one left there is removed, since
+/// it would be found first), else (an older layout, or a release without `<name>-lib/`) the one
+/// shipped in `worker_dir`, installed beside the server as before.
+#[cfg(windows)]
+fn place_gnark(worker_dir: &Path, lib: Option<&Path>, sp1_bin: &Path) {
+    let beside = sp1_bin.join(GNARK_DLL);
+    if lib.is_some_and(|lib| lib.join(GNARK_DLL).is_file()) {
+        match fs::remove_file(&beside) {
+            Ok(()) => tracing::info!(
+                "removed {}: the server loads its own from {}",
+                beside.display(),
+                lib.map(Path::display)
+                    .map(|d| d.to_string())
+                    .unwrap_or_default()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                "cannot remove {} ({e}); while it is there a server loads it before its own \
+                 build's: stop the miner's SP1 servers and start it again",
+                beside.display()
+            ),
+        }
+        return;
+    }
+    let shipped = worker_dir.join(GNARK_DLL);
+    if shipped.is_file() {
+        if let Err(e) = install(&shipped, &beside) {
+            tracing::warn!(
+                "could not install {} beside the server ({e:#})",
+                shipped.display()
+            );
         }
     }
 }
@@ -244,6 +292,39 @@ mod tests {
         assert_eq!(find(true), Some(worker.join("sp1-gpu-server-sycl-lib")));
         // A server managed by hand keeps its own libraries.
         assert_eq!(find(false), Some(sp1_bin.join("sp1-gpu-server-sycl-lib")));
+    }
+
+    /// A server with its own gnark DLL in its `lib` directory gets none beside it in `~/.sp1/bin`,
+    /// and one an older release left there (which Windows would load first) is removed; without
+    /// one there, the shipped DLL is installed beside the server as before.
+    #[cfg(windows)]
+    #[test]
+    fn each_server_loads_its_own_gnark_dll() {
+        let root = TestDir::new();
+        let worker = root.path().join("release");
+        let lib = worker.join("sp1-gpu-server-sycl-lib");
+        let sp1_bin = root.path().join(".sp1/bin");
+        fs::create_dir_all(&lib).unwrap();
+        fs::create_dir_all(&sp1_bin).unwrap();
+        fs::write(worker.join(GNARK_DLL), b"gnark built with the CUDA server").unwrap();
+
+        // An older layout: no lib directory of its own; installed beside the server.
+        place_gnark(&worker, None, &sp1_bin);
+        assert_eq!(
+            fs::read(sp1_bin.join(GNARK_DLL)).unwrap(),
+            b"gnark built with the CUDA server"
+        );
+        // Its own in its lib directory: the one beside the server goes, and none is installed.
+        fs::write(lib.join(GNARK_DLL), b"gnark built with the SYCL server").unwrap();
+        place_gnark(&worker, Some(&lib), &sp1_bin);
+        assert!(!sp1_bin.join(GNARK_DLL).exists());
+        place_gnark(&worker, Some(&lib), &sp1_bin);
+        assert!(!sp1_bin.join(GNARK_DLL).exists());
+        // A lib directory without one is an older layout too.
+        let empty = worker.join("sp1-gpu-server-lib");
+        fs::create_dir_all(&empty).unwrap();
+        place_gnark(&worker, Some(&empty), &sp1_bin);
+        assert!(sp1_bin.join(GNARK_DLL).is_file());
     }
 
     #[test]
