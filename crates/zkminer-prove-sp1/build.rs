@@ -9,7 +9,18 @@ const EMBEDDED_GUESTS: [&str; 7] = [
     "zkop-mix",
 ];
 
+#[path = "src/executor_rev.rs"]
+mod executor_rev;
+
 fn main() {
+    // The hemilabs/sp1 commit of this build's executor, for its build id (`WORKER_VERSION`).
+    let lock = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+    println!("cargo:rerun-if-changed={}", lock.display());
+    let rev = std::fs::read_to_string(&lock)
+        .map(|l| executor_rev::sp1_executor_rev(&l))
+        .unwrap_or_else(|_| "unknown".to_string());
+    println!("cargo:rustc-env=ZKMINER_SP1_EXECUTOR_REV={rev}");
+
     // Windows: shell32.dll and ole32.dll (only `SHGetKnownFolderPath` and the `CoTaskMemFree` of its
     // result, through `dirs`, for `~/.sp1`) are loaded on first use instead of at start. Both load
     // user32 or win32u, whose initialisation fails with win32k system calls disabled, which the

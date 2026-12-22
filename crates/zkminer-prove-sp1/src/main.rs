@@ -392,6 +392,8 @@ use zkminer_prover_protocol::{
 mod bundled_server;
 mod confinement;
 mod executor_build;
+#[cfg(test)]
+mod executor_rev;
 #[cfg(target_os = "macos")]
 mod macos_procs;
 /// Sharing the Apple GPU with the RISC Zero worker (SP1 Metal port ZS11).
@@ -442,7 +444,14 @@ mod windows_tuning;
 mod witness_execute;
 mod witness_prove;
 
-const WORKER_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// This worker's build, as its `Hello` and its `--witness-execute --build` answer name it: the
+/// crate's version and the hemilabs/sp1 commit its executor was built from (`executor_rev`), so a
+/// bundle simulated by one SP1 executor is never taken for another's.
+const WORKER_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+sp1-",
+    env!("ZKMINER_SP1_EXECUTOR_REV")
+);
 
 // SP1 ELFs are embedded via include_bytes! using env vars set by sp1_build::build_program.
 const FIBONACCI_SP1_GUEST_ELF: &[u8] = include_bytes!(env!("SP1_ELF_fibonacci-sp1-guest"));

@@ -303,7 +303,7 @@ mod execute {
     fn build() -> WitnessExecuteBuild {
         WitnessExecuteBuild {
             sdk_version: format!("sp1-sdk {}", sp1_sdk::SP1_CIRCUIT_VERSION),
-            worker_version: env!("CARGO_PKG_VERSION").to_string(),
+            worker_version: crate::WORKER_VERSION.to_string(),
         }
     }
 
