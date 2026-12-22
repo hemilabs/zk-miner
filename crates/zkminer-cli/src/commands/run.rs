@@ -22278,9 +22278,9 @@ mod tests {
     }
 
     /// A held lock refused for GPU memory another program holds waits while the time left covers
-    /// its fastest card's estimate after one more backoff (and at least a minimum attempt): in the
-    /// soak, a lock with 55 minutes left was released after two. With no estimate or no deadline,
-    /// the old cap.
+    /// its fastest card's estimate after one more backoff (and at least a minimum attempt), not a
+    /// fixed two minutes that released a lock with most of its window left. With no estimate or no
+    /// deadline, the old cap.
     #[test]
     fn a_gpu_memory_wait_lasts_while_the_deadline_covers_the_estimated_proof() {
         use GpuMemoryWait::*;

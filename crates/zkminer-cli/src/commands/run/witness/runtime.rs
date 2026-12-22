@@ -8057,10 +8057,9 @@ mod tests {
     }
 
     /// A proof refused before it started because the card's memory was held elsewhere (or host RAM
-    /// the attempt never reached) is this host's: in the soak, an operator's own GPU use made three
-    /// locks' proofs wait out their memory waits, and each counted against the caller, which was then
-    /// no longer admitted. One stopped part-way (Windows' eviction) and a GPU OOM stay the card's,
-    /// counted for the caller.
+    /// the attempt never reached) is this host's: counted against the caller, three such locks in a
+    /// row left a well-behaved caller no longer admitted. One stopped part-way (Windows' eviction) and
+    /// a GPU OOM stay the card's, counted for the caller.
     #[test]
     fn a_proof_refused_for_memory_before_it_started_is_not_the_callers() {
         use zkminer_prover_protocol::types::{GpuMemoryShortage, WorkerProofError};
