@@ -3610,7 +3610,11 @@ impl SizingCap {
             };
         }
         let budget = var(t::HOST_MEM_BUDGET_ENV).and_then(|v| v.trim().parse().ok());
-        let scale = t::sp1_memory_scale(budget, var(t::SP1_NO_AUTOTUNE_ENV).is_some());
+        let scale = t::sp1_memory_scale(
+            budget,
+            var(t::SP1_NO_AUTOTUNE_ENV)
+                .is_some_and(|v| zkminer_prover_protocol::env_flag::parse_flag(&v) == Some(true)),
+        );
         // The card's recorded cap (`sp1_shard_caps`) bounds it the same way the host's tier does:
         // the worker takes the smallest of them and its free-VRAM configuration.
         let card_cap =
@@ -3798,6 +3802,33 @@ fn oom_may_be_recorded(admitted_foreign: Option<u64>, foreign_now: Option<u64>) 
 /// read again (`WorkerPool::risc0_short_due`, `recheck_risc0_short`); a proof admitted there clears
 /// it at once.
 pub const RISC0_SHORT_FOR: Duration = Duration::from_secs(300);
+
+/// How often a slot's GPU-memory refusal is logged at WARN: a lock waiting for memory is refused
+/// every few seconds for as long as its window allows, and the waiting loops log their own wait
+/// about once a minute. The refusals between are at DEBUG.
+const REFUSAL_WARN_EVERY: Duration = Duration::from_secs(60);
+
+/// Whether `key`'s GPU-memory refusal is due a WARN now ([`REFUSAL_WARN_EVERY`]): at most once per
+/// slot in that time.
+fn refusal_warn_due(key: &str) -> bool {
+    static LAST: std::sync::OnceLock<Mutex<HashMap<String, Instant>>> = std::sync::OnceLock::new();
+    let mut last = LAST
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if last
+        .get(key)
+        .is_some_and(|at| now.duration_since(*at) < REFUSAL_WARN_EVERY)
+    {
+        return false;
+    }
+    if last.len() >= 256 {
+        last.clear();
+    }
+    last.insert(key.to_string(), now);
+    true
+}
 
 /// Foreign VRAM below this is driver bookkeeping, not an occupant: no claim is held back for it.
 const NOTABLE_FOREIGN_VRAM: u64 = 64 << 20;
@@ -6667,7 +6698,7 @@ impl WorkerPool {
     /// be refused for VRAM another program holds. Short only when that memory alone rules the proof
     /// out ([`foreign_alone_defeats`]) and it does not fit with every sibling of ours that
     /// room-making recycles gone; nothing is marked (a refused risc0 proof marks the card). Room enough
-    /// clears a mark. `false` when the card cannot be
+    /// clears a mark set for a need no larger than this one. `false` when the card cannot be
     /// read or its applications were not, when admission sets no floor (a Windows Intel card, free-
     /// VRAM checks off), or when only our own memory stands in the way. One reading, shared for
     /// [`CARD_CHECK_TTL`]; it runs `nvidia-smi` (up to seconds): call off the async threads.
@@ -6726,10 +6757,12 @@ impl WorkerPool {
             return false;
         };
         if self.fits_with_ours_moved(&card, key, need) {
-            self.risc0_short
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(key);
+            // Room for this need clears a mark only for a proof as large or smaller: a mark a
+            // larger proof's refusal set stands.
+            let mut short = self.risc0_short.lock().unwrap_or_else(|e| e.into_inner());
+            if short.get(key).is_some_and(|s| need >= s.need) {
+                short.remove(key);
+            }
             return false;
         }
         // Short for this claim only: no mark, which would hold claims back for minutes on one
@@ -15825,7 +15858,15 @@ impl WorkerPool {
             .filter(|key| {
                 let device = Self::benchmark_device_id(key);
                 let backend = key.split(':').next().unwrap_or(key).to_string();
-                disabled_devices.contains(&device)
+                // The unpinned generic SP1 worker (`sp1:generic`, id `cpu`) proves on CUDA
+                // device 0: turning `gpu0` off turns it off too.
+                let tag = key.split(':').nth(1).unwrap_or("generic");
+                let on_gpu0 = crate::discovery::lands_on_cuda_device_0(&backend, tag)
+                    && (disabled_devices.contains("gpu0")
+                        || disabled_device_backends
+                            .contains(&("gpu0".to_string(), backend.clone())));
+                on_gpu0
+                    || disabled_devices.contains(&device)
                     || disabled_device_backends.contains(&(device, backend))
             })
             .cloned()
@@ -16383,7 +16424,11 @@ impl WorkerPool {
                 total_bytes: card.total,
                 evicted_bytes: 0,
             };
-            tracing::warn!("not putting work on {key}: {shortage}");
+            if refusal_warn_due(key) {
+                tracing::warn!("not putting work on {key}: {shortage}");
+            } else {
+                tracing::debug!("not putting work on {key}: {shortage}");
+            }
             if risc0_proof && !card.apps_unread {
                 // Marked at the card's own size, which the claim side asks about
                 // (`risc0_card_short`), when the proof's floor was at or below it: a job's floor is
@@ -16440,7 +16485,11 @@ impl WorkerPool {
                 total_bytes: card.total,
                 evicted_bytes: 0,
             };
-            tracing::warn!("not putting work on {key} yet ({what}): {shortage}");
+            if refusal_warn_due(key) {
+                tracing::warn!("not putting work on {key} yet ({what}): {shortage}");
+            } else {
+                tracing::debug!("not putting work on {key} yet ({what}): {shortage}");
+            }
             anyhow::Error::new(shortage)
         };
 
@@ -23771,6 +23820,27 @@ mod tests {
         assert_eq!(only_sp1, vec!["sp1:cuda:0".to_string()]);
     }
 
+    /// The unpinned `sp1:generic` worker proves on CUDA device 0, so the `gpu0` toggles reach it;
+    /// a generic risc0 worker (the CPU prover) stays on.
+    #[test]
+    fn disabling_gpu0_disables_the_unpinned_sp1_worker() {
+        let pool = pool_with_keys(&["sp1:generic", "risc0:generic"]);
+        let none = std::collections::HashSet::new();
+        let off_gpu0 = std::collections::HashSet::from(["gpu0".to_string()]);
+        assert_eq!(
+            pool.slots_disabled_by(&off_gpu0, &none),
+            vec!["sp1:generic".to_string()]
+        );
+        let off_sp1_gpu0 =
+            std::collections::HashSet::from([("gpu0".to_string(), "sp1".to_string())]);
+        assert_eq!(
+            pool.slots_disabled_by(&std::collections::HashSet::new(), &off_sp1_gpu0),
+            vec!["sp1:generic".to_string()]
+        );
+        let off_gpu1 = std::collections::HashSet::from(["gpu1".to_string()]);
+        assert!(pool.slots_disabled_by(&off_gpu1, &none).is_empty());
+    }
+
     #[test]
     fn proving_gpu_count_dedupes_physical_gpus() {
         // cuda:0, cuda:1, rocm:0 = 3 distinct cards; sp1:cuda:0 dedupes with
@@ -26176,6 +26246,45 @@ mod spill_and_cap_tests {
             !pool.risc0_card_short(key, 19),
             "the check alone marks nothing"
         );
+    }
+
+    /// A slot's GPU-memory refusal is logged at WARN once a minute, not on every retry of a lock
+    /// waiting for memory; each slot on its own.
+    #[test]
+    fn a_slots_gpu_memory_refusal_warns_once_a_minute() {
+        let key = "risc0:cuda:refusal-warn-test";
+        assert!(refusal_warn_due(key));
+        assert!(!refusal_warn_due(key));
+        assert!(refusal_warn_due("risc0:cuda:refusal-warn-test-other"));
+    }
+
+    /// A reading with room for a smaller proof does not clear the mark a larger proof's refusal set:
+    /// the next claim would otherwise be claimed onto the card the larger proof could not start on.
+    /// Room for the marked need (or more) clears it.
+    #[test]
+    fn room_for_a_smaller_proof_leaves_a_larger_proofs_short_mark() {
+        let _env = Hermetic::new(&[]);
+        let key = "risc0:cuda:1";
+        let pool = pool(&[key]);
+        let total = Some(TOTAL_MIB * MIB);
+        let (Some(small), Some(large)) = (
+            crate::discovery::risc0_proof_vram_bytes(19, "cuda", total),
+            crate::discovery::risc0_proof_vram_bytes(20, "cuda", total),
+        ) else {
+            return; // free-VRAM checks off in this environment
+        };
+        assert!(large > small);
+        if large > (TOTAL_MIB - RESERVED_MIB) * MIB {
+            return; // no po2-20 proof on this card size
+        }
+        pool.note_risc0_card_short(key, large, 20);
+        let fits_small = (TOTAL_MIB - RESERVED_MIB).saturating_sub(small.div_ceil(MIB));
+        pool.test_set_cards(key, vec![Some(card(fits_small, 0))]);
+        assert!(!pool.card_short_now(key, Some(19)));
+        assert!(marked(&pool, key), "the po2-20 mark stands");
+        pool.test_set_cards(key, vec![Some(card(0, 0))]);
+        assert!(!pool.card_short_now(key, Some(20)));
+        assert!(!marked(&pool, key), "room for the marked need clears it");
     }
 
     /// A refusal that only our own memory that cannot move makes (a worker pinned to another card

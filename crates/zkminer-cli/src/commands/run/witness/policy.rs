@@ -35,12 +35,14 @@ pub(crate) const UNSERVED_SET_ASIDE: Duration = Duration::from_secs(600);
 pub(crate) const SERVING_OFF_SET_ASIDE: Duration = Duration::from_secs(60);
 
 /// Why no new witness work of `backend` (the job's: `risc0` or `sp1`) may start now, though nothing
-/// is wrong with any job: the miner drives held locks only, the operator paused claiming, or
-/// switched that backend off (`backend_off`). Routing sets a witness job aside for as long as
-/// serving is off then; a task already running re-checks before each step.
+/// is wrong with any job: the miner drives held locks only, the operator paused claiming, a
+/// benchmark holds the cards (`benchmark`: `MinerState::benchmark_hold`, which holds inline claims
+/// too), or the operator switched that backend off (`backend_off`). Routing sets a witness job
+/// aside for as long as serving is off then; a task already running re-checks before each step.
 pub(crate) fn claims_held_reason(
     held_locks_only: bool,
     paused: bool,
+    benchmark: Option<&'static str>,
     backend_off: bool,
     backend: &str,
 ) -> Option<&'static str> {
@@ -48,6 +50,8 @@ pub(crate) fn claims_held_reason(
         Some("the miner drives held locks only")
     } else if paused {
         Some("claiming is paused")
+    } else if let Some(why) = benchmark {
+        Some(why)
     } else if backend_off && backend == zkminer_prover_protocol::BACKEND_SP1 {
         Some("SP1 is switched off")
     } else if backend_off {
@@ -1979,23 +1983,32 @@ mod tests {
             zkminer_prover_protocol::BACKEND_RISC0,
             zkminer_prover_protocol::BACKEND_SP1,
         );
-        assert_eq!(claims_held_reason(false, false, false, risc0), None);
+        assert_eq!(claims_held_reason(false, false, None, false, risc0), None);
         assert_eq!(
-            claims_held_reason(false, false, true, risc0),
+            claims_held_reason(false, false, None, true, risc0),
             Some("risc0 is switched off")
         );
-        assert_eq!(claims_held_reason(false, false, false, sp1), None);
+        assert_eq!(claims_held_reason(false, false, None, false, sp1), None);
         assert_eq!(
-            claims_held_reason(false, false, true, sp1),
+            claims_held_reason(false, false, None, true, sp1),
             Some("SP1 is switched off")
         );
         assert_eq!(
-            claims_held_reason(false, true, true, sp1),
+            claims_held_reason(false, true, None, true, sp1),
             Some("claiming is paused")
         );
         assert_eq!(
-            claims_held_reason(true, false, false, risc0),
+            claims_held_reason(true, false, None, false, risc0),
             Some("the miner drives held locks only")
+        );
+        // A benchmark holds witness claims as it holds inline ones.
+        assert_eq!(
+            claims_held_reason(false, false, Some("a benchmark is running"), false, sp1),
+            Some("a benchmark is running")
+        );
+        assert_eq!(
+            claims_held_reason(false, false, Some("a benchmark is running"), true, risc0),
+            Some("a benchmark is running")
         );
     }
 

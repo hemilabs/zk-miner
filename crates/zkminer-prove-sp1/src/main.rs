@@ -3503,7 +3503,12 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
     fn sp1_memory_scale(host_budget: Option<u64>) -> f64 {
         zkminer_prover_protocol::types::sp1_memory_scale(
             host_budget,
-            std::env::var(zkminer_prover_protocol::types::SP1_NO_AUTOTUNE_ENV).is_ok(),
+            // The flag rules (`env_flag`), as the dispatcher reads it to predict this tier.
+            zkminer_prover_protocol::env_flag::flag(
+                zkminer_prover_protocol::types::SP1_NO_AUTOTUNE_ENV,
+                false,
+            )
+            .0,
         )
     }
 
@@ -5260,7 +5265,8 @@ fn run_witness_proof(
     // Under the simulation's options (`witness_execute_opts`), not this node's: they come from the
     // environment, where an operator's gas-chunking or shard variables would change the metered
     // cost. The guest-memory limit is this worker's `MEMORY_LIMIT` (the dispatcher's
-    // `sp1_prove_worker_memory_limit`), which the simulation was given too.
+    // `sp1_prove_worker_memory_limit`): at least the simulation's (the miner re-simulates a bundle
+    // that records more), so a guest that ran there runs here.
     let opts = witness_execute::witness_execute_opts(
         sp1_core_executor::SP1CoreOpts::default().memory_limit,
     );

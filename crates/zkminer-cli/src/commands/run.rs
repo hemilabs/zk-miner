@@ -208,6 +208,18 @@ pub(crate) fn gpu_memory_wait(
     }
 }
 
+/// Whether [`gpu_memory_wait`] judges by the old cap for these arguments (no estimate or no
+/// deadline bounds the wait, or our own memory is in the way): only such waits are counted toward
+/// [`MAX_GPU_MEMORY_WAITS`], so a long wait bounded by the deadline, or one while the job clock is
+/// held, leaves the cap's waits whole for a refusal of our own memory after it.
+pub(crate) fn gpu_memory_wait_is_capped(
+    estimate: Option<Duration>,
+    left: Option<Duration>,
+    ours_in_the_way: bool,
+) -> bool {
+    estimate.is_none() || left.is_none() || ours_in_the_way
+}
+
 /// The attempt budget of an inline lock now: [`deadline_proof_budget`] less, for a Keccak STARK
 /// job (`pq_reserve_bound`), the reserve its stage and upload need after the proof. What the loop
 /// abandons on and the GPU-memory wait is bounded by: one figure, so the two cannot disagree.
@@ -1471,11 +1483,21 @@ static PQ_ROUTES: std::sync::Mutex<
 /// Whether the Keccak STARK stage's CPU unit last answered its parameters as this build's.
 static PQ_UNIT_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Opt-out: `ZKMINER_DISABLE_KECCAK_STARK=1` claims no Keccak STARK job.
+/// Opt-out: `ZKMINER_DISABLE_KECCAK_STARK=1` (or any yes value `zkminer_config::env::flag`
+/// reads) claims no Keccak STARK job.
 const DISABLE_KECCAK_STARK_ENV: &str = "ZKMINER_DISABLE_KECCAK_STARK";
 
 fn keccak_stark_disabled() -> bool {
-    std::env::var(DISABLE_KECCAK_STARK_ENV).ok().as_deref() == Some("1")
+    // Read once: an unreadable value is warned about once, not on every claim check.
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        keccak_stark_disabled_from(std::env::var(DISABLE_KECCAK_STARK_ENV).ok().as_deref())
+    })
+}
+
+/// [`keccak_stark_disabled`] for a value already read (`None`: unset).
+fn keccak_stark_disabled_from(value: Option<&str>) -> bool {
+    zkminer_config::env::flag_from(DISABLE_KECCAK_STARK_ENV, value, false)
 }
 
 /// The verified route of a Keccak STARK id, if it passed its last check.
@@ -1515,7 +1537,7 @@ async fn reverify_keccak_stark(
             if keccak_stark_disabled() {
                 return Err(anyhow::Error::new(
                     zkminer_chain::deployment::ProofSystemRefused(format!(
-                        "{DISABLE_KECCAK_STARK_ENV}=1"
+                        "{DISABLE_KECCAK_STARK_ENV} is set"
                     )),
                 ));
             }
@@ -15407,6 +15429,8 @@ async fn process_job_lifecycle(
         // remedies and different timescales, and sharing one budget would let a card occupied by a
         // desktop consume the waits a genuine host-RAM dip needs.
         let mut gpu_memory_waits = 0u32;
+        // The waits the old cap counts (`gpu_memory_wait_is_capped`).
+        let mut capped_gpu_memory_waits = 0u32;
         // Free retries after the outage recycle stopped the worker (`free_retry_after_recycle`).
         let mut recycled_retries = 0u32;
         // Set once a proof of this job has started on a worker (its `Started` event), by any
@@ -16043,14 +16067,16 @@ async fn process_job_lifecycle(
                         let estimate = shortest_estimate.filter(|_| shortage.evicted_bytes == 0);
                         // While the job clock is held, its window is not running out: wait. Else the
                         // credit still coming counts, as it does for the loop's own bound.
-                        let next = if clock_held && estimate.is_some() {
+                        let left = inline_attempt_budget(lock_deadline, pq_reserve_bound)
+                            .map(|b| b + clock_coming);
+                        let held_wait = clock_held && estimate.is_some();
+                        let next = if held_wait {
                             GpuMemoryWait::Wait
                         } else {
                             gpu_memory_wait(
                                 estimate,
-                                inline_attempt_budget(lock_deadline, pq_reserve_bound)
-                                    .map(|b| b + clock_coming),
-                                gpu_memory_waits,
+                                left,
+                                capped_gpu_memory_waits,
                                 shortage.ours_in_the_way,
                             )
                         };
@@ -16065,6 +16091,15 @@ async fn process_job_lifecycle(
                         }
                         if next == GpuMemoryWait::Wait {
                             gpu_memory_waits += 1;
+                            if !held_wait
+                                && gpu_memory_wait_is_capped(
+                                    estimate,
+                                    left,
+                                    shortage.ours_in_the_way,
+                                )
+                            {
+                                capped_gpu_memory_waits += 1;
+                            }
                             attempt = attempt.saturating_sub(1);
                             // Once, then about once a minute: the wait can last most of the window.
                             if gpu_memory_waits % 12 == 1 {
@@ -16100,6 +16135,9 @@ async fn process_job_lifecycle(
                             short_id(job_id),
                         );
                         if attempt < MAX_PROVE_ATTEMPTS {
+                            // Backed off still: a refusal that clears in seconds must not take
+                            // the attempts left back to back.
+                            tokio::time::sleep(Duration::from_secs(GPU_MEMORY_BACKOFF_SECS)).await;
                             continue;
                         }
                         return Err(anyhow::anyhow!(
@@ -21376,6 +21414,19 @@ fn undo_commit_admission(jid: B256) {
 mod tests {
     use super::*;
 
+    /// `ZKMINER_DISABLE_KECCAK_STARK` reads like every other yes/no flag: `true`/`yes`/`on` turn
+    /// the opt-out on, `0`/`off` and an unreadable value leave Keccak STARK claims on.
+    #[test]
+    fn the_keccak_stark_opt_out_reads_every_yes_spelling() {
+        for on in ["1", "true", "YES", " on "] {
+            assert!(keccak_stark_disabled_from(Some(on)), "{on}");
+        }
+        for off in ["0", "false", "off", "maybe", ""] {
+            assert!(!keccak_stark_disabled_from(Some(off)), "{off}");
+        }
+        assert!(!keccak_stark_disabled_from(None));
+    }
+
     /// A job dropped after the commit step's segment reservation and collateral admission gives
     /// both back: another job's segments and the program's share are free again.
     #[test]
@@ -22185,6 +22236,15 @@ mod tests {
         // Our own memory in the way (it clears in seconds): never released for time, the old
         // cap's waits instead, however little time is left.
         assert_eq!(gpu_memory_wait(Some(s(49)), Some(s(1)), 0, true), Wait);
+        // Only the cap's own waits count toward it: deadline-bounded ones do not.
+        assert!(!gpu_memory_wait_is_capped(
+            Some(s(49)),
+            Some(s(3300)),
+            false
+        ));
+        assert!(gpu_memory_wait_is_capped(Some(s(49)), Some(s(3300)), true));
+        assert!(gpu_memory_wait_is_capped(None, Some(s(3300)), false));
+        assert!(gpu_memory_wait_is_capped(Some(s(49)), None, false));
         assert_eq!(
             gpu_memory_wait(Some(s(49)), Some(s(3300)), MAX_GPU_MEMORY_WAITS, true),
             CapReached

@@ -2476,6 +2476,16 @@ impl DeviceSelection {
             && !Self::has(&self.exclude_devices, device)
     }
 
+    /// Whether worker `w` is kept. An unpinned generic worker of a backend that drives CUDA
+    /// without the visibility pin (SP1, started when no card it serves was detected) carries the
+    /// id `cpu` but proves on CUDA device 0, so it must pass as both: left out when either is
+    /// excluded, and kept by a `devices` list only when that names both.
+    pub fn keeps_worker(&self, w: &DiscoveredWorker) -> bool {
+        let device = worker_device_id(w);
+        self.keeps(&w.backend, &device)
+            && (!lands_on_cuda_device_0(&w.backend, &w.gpu_tag) || self.keeps(&w.backend, "gpu0"))
+    }
+
     /// Keep the workers this selection allows. Returns what to WARN about: an id or backend that
     /// names nothing found here (a typo selects nothing, silently, otherwise), and a selection
     /// that leaves no worker at all.
@@ -2515,8 +2525,21 @@ impl DeviceSelection {
                 ));
             }
         }
+        for w in workers.iter() {
+            if lands_on_cuda_device_0(&w.backend, &w.gpu_tag)
+                && self.keeps(&w.backend, &worker_device_id(w))
+                && !self.keeps_worker(w)
+            {
+                warnings.push(format!(
+                    "no CUDA card the {} worker can drive was detected, so it would run unpinned \
+                     on CUDA device 0, which [prover] devices / exclude_devices leave out: not \
+                     starting it",
+                    w.backend
+                ));
+            }
+        }
         let before = workers.len();
-        workers.retain(|w| self.keeps(&w.backend, &worker_device_id(w)));
+        workers.retain(|w| self.keeps_worker(w));
         if before > 0 && workers.is_empty() {
             warnings.push(
                 "[prover] devices / exclude_devices / backends leave no prover worker: this host \
@@ -2656,6 +2679,12 @@ fn warn_if_index_order_is_not_pci_order(gpus: &[DetectedGpu]) {
 /// and let the SDK set `CUDA_VISIBLE_DEVICES` on its child the way it expects to.
 pub fn drives_cuda_without_visibility_pin(backend: &str) -> bool {
     backend == "sp1"
+}
+
+/// Whether a worker of `backend` with `gpu_tag` is the unpinned generic one that, driving CUDA
+/// without the visibility pin, lands on CUDA device 0 (`gpu0`) under the id `cpu`.
+pub fn lands_on_cuda_device_0(backend: &str, gpu_tag: &str) -> bool {
+    gpu_tag == "generic" && drives_cuda_without_visibility_pin(backend)
 }
 
 /// Whether the unpinned generic worker of `backend` is left out, saying why: one that drives CUDA
@@ -3288,6 +3317,53 @@ mod tests {
                 "risc0@gpu-metal0"
             ]
         );
+    }
+
+    /// The unpinned generic SP1 worker (no CUDA card detected) carries the id `cpu` but proves on
+    /// CUDA device 0: excluding `gpu0`, or a `devices` list without it, leaves it out, with a WARN.
+    #[test]
+    fn excluding_gpu0_leaves_out_the_unpinned_sp1_worker() {
+        let generic = |backend: &str| DiscoveredWorker {
+            backend: backend.into(),
+            gpu_tag: "generic".into(),
+            device_index: None,
+            pci_bus_id: None,
+            gpu_name: None,
+            compute_cap: None,
+            path: PathBuf::from("w"),
+        };
+        let run = |sel: DeviceSelection| {
+            let mut w = vec![generic("sp1"), generic("risc0")];
+            let warnings = sel.apply(&mut w);
+            (ids(&w), warnings)
+        };
+        let (kept, warnings) = run(DeviceSelection {
+            exclude_devices: vec!["GPU0".into()],
+            ..Default::default()
+        });
+        assert_eq!(kept, ["risc0@cpu"]);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("CUDA device 0") && w.contains("sp1")),
+            "{warnings:?}"
+        );
+        let (kept, _) = run(DeviceSelection {
+            devices: vec!["cpu".into()],
+            ..Default::default()
+        });
+        assert_eq!(kept, ["risc0@cpu"]);
+        let (kept, warnings) = run(DeviceSelection {
+            devices: vec!["cpu".into(), "gpu0".into()],
+            ..Default::default()
+        });
+        assert_eq!(kept, ["sp1@cpu", "risc0@cpu"]);
+        assert!(!warnings.iter().any(|w| w.contains("CUDA device 0")));
+        let (kept, _) = run(DeviceSelection {
+            exclude_devices: vec!["gpu1".into()],
+            ..Default::default()
+        });
+        assert_eq!(kept, ["sp1@cpu", "risc0@cpu"]);
     }
 
     /// A typo selects nothing silently otherwise: an id no worker has and a backend that does not
