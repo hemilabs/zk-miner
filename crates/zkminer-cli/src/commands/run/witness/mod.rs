@@ -73,6 +73,8 @@ pub(super) const UNSERVED_NO_SP1_EXECUTE: &str = "an SP1 witness job, and no SP1
 pub(super) const UNSERVED_PREDICATE: &str =
     "a witness job, and claim_predicate_jobs is off (witness jobs are journal-bound)";
 pub(super) const UNSERVED_RETRY: &str = "a witness job waiting to be looked at again";
+pub(super) const UNSERVED_DECLINED: &str = "a witness job its verdict declines";
+pub(super) const UNSERVED_WATCH_ONLY: &str = "a witness job (watch-only simulates none)";
 pub(super) const UNSERVED_POST_LOCK: &str =
     "a witness job from a caller with too many post-lock failures";
 
@@ -129,7 +131,11 @@ pub(super) fn route(
         None => match known_class(job.info.job_id) {
             Some(Class::Witness) => Route::WitnessUnserved {
                 wait: policy::UNSERVED_SET_ASIDE,
-                why: UNSERVED_SERVING_OFF,
+                why: if super::watch_only() {
+                    UNSERVED_WATCH_ONLY
+                } else {
+                    UNSERVED_SERVING_OFF
+                },
             },
             _ => Route::Inline,
         },

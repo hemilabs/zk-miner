@@ -144,7 +144,8 @@ use super::policy::{
     watchdog_admits, ArtifactBudget, Blame, CardPlan, PinFacts, PinRead, ProgramIdCache, ProvePlan,
     ReservationInputs, Sp1VkeyBudget, Sp1VkeyEnd, POST_LOCK_CALLER_LIMIT, POST_LOCK_CLASSES,
     POST_LOCK_DEVICE_LIMIT, POST_LOCK_TALLY_TTL_SECS, RISC0_CPU_CONSERVATIVE_CPS,
-    SERVING_OFF_SET_ASIDE, UNSERVED_SET_ASIDE, VERDICT_UNTIL_TERMINAL,
+    SERVING_OFF_SET_ASIDE, UNSERVED_SET_ASIDE, VERDICT_HOST_CHANGE_TTL_SECS,
+    VERDICT_UNTIL_TERMINAL,
 };
 use super::{known_class, note_class, Class, Route};
 use crate::journal::WitnessBundleRef;
@@ -2052,7 +2053,16 @@ impl WitnessRuntime {
         {
             // A deferral for want of a card, which has freed since, holds it back no longer.
             if !lock(&self.woken).contains(&jid) {
-                return unserved(verdict_set_aside(until, now), super::UNSERVED_RETRY);
+                // A verdict that lasts (final, until the host changes, until the job is
+                // terminal) declines it; a shorter one is a retry still to come.
+                let why = if until == VERDICT_UNTIL_TERMINAL
+                    || until.saturating_sub(now) > VERDICT_HOST_CHANGE_TTL_SECS
+                {
+                    super::UNSERVED_DECLINED
+                } else {
+                    super::UNSERVED_RETRY
+                };
+                return unserved(verdict_set_aside(until, now), why);
             }
         }
         // A claim of ours may be pending or held (a journal entry, or a pin): recovery's, never
@@ -2345,8 +2355,8 @@ impl WitnessRuntime {
     }
 
     /// Those of `fits` (benchmark device ids, each with the proof's estimate there) whose card has
-    /// room for the proof now, at the card's own size (a risc0 card's; what the inline claim side
-    /// asks about too): not marked short of VRAM by a refused proof or an earlier check
+    /// room for the proof now (a risc0 card at the job's smallest size there, its fallback, as
+    /// admission checks; the inline claim side asks the same): not marked short of VRAM by a refused proof or an earlier check
     /// (`risc0_card_short`, `sp1_card_short`), and not short on a reading taken now
     /// (`card_short_now`: memory another program holds; ours moves). A card that cannot be read
     /// keeps its place.
@@ -2359,8 +2369,10 @@ impl WitnessRuntime {
         let Some(pool) = zkminer_prover::engine::worker_pool() else {
             return fits;
         };
-        // Each slot with its card and, for risc0, the card's own size.
-        let cards: Vec<(String, String, Option<u8>)> = if sp1 {
+        // Each slot with its card and, for risc0, the card's own size (its mark's) and the job's
+        // smallest size there (what admission checks).
+        type SlotCard = (String, String, Option<(u8, u8)>);
+        let cards: Vec<SlotCard> = if sp1 {
             slots
                 .iter()
                 .map(|s| {
@@ -2376,7 +2388,10 @@ impl WitnessRuntime {
                 .await
                 .into_iter()
                 .filter(|c| slots.contains(&c.slot))
-                .map(|c| (c.slot, c.device, Some(c.po2)))
+                .map(|c| {
+                    let floor = run::risc0_card_floor_po2(&c);
+                    (c.slot, c.device, Some((c.po2, floor)))
+                })
                 .collect()
         };
         let all = fits.clone();
@@ -2385,10 +2400,10 @@ impl WitnessRuntime {
                 .filter(|(device, _)| {
                     let on_card: Vec<_> = cards.iter().filter(|(_, d, _)| d == device).collect();
                     on_card.is_empty()
-                        || on_card.iter().any(|(slot, _, card_po2)| match card_po2 {
-                            Some(card_po2) => {
+                        || on_card.iter().any(|(slot, _, sizes)| match sizes {
+                            Some((card_po2, floor)) => {
                                 !pool.risc0_card_short(slot, *card_po2)
-                                    && !pool.card_short_now(slot, Some(*card_po2))
+                                    && !pool.card_short_now(slot, Some(*floor))
                             }
                             None => !pool.sp1_card_short(slot) && !pool.card_short_now(slot, None),
                         })
@@ -5038,8 +5053,14 @@ impl WitnessRuntime {
         let mut diverged = false;
         let mut warned_no_card = false;
         let mut warned_quarantined = false;
-        // Whether a proof attempt of the guest ran on a card (else a release is the host's).
+        // Whether a proof attempt of the guest ran on a card (else a release is the host's): not one
+        // refused before it started (memory, or no time to start).
         let mut ran = false;
+        // The failure of the last attempt that ran the guest, if one did: a later refusal before
+        // the start (another program's memory) does not make it the host's.
+        let mut guest_failure: Option<LockFailure> = None;
+        // Whether the job's row shows the GPU-memory wait (cleared at the next dispatch).
+        let mut wait_note_up = false;
         // After a divergence, the re-versioned bundle is proven on the slot that diverged: it is the
         // one whose execution the new version records.
         let mut only_slot: Option<String> = None;
@@ -5225,8 +5246,13 @@ impl WitnessRuntime {
                     .collect();
                 (fits.into_iter().map(|c| c.device).collect(), estimates)
             };
-            // The fastest card's estimate, for the GPU-memory waits below (moved into the proof).
-            let shortest_estimate = estimates.values().min().copied();
+            // The fastest usable card's estimate (a slot it may be proven on now), for the GPU-memory
+            // waits below (the estimates are moved into the proof).
+            let shortest_estimate = estimates
+                .iter()
+                .filter(|(slot, _)| sizes.contains_key(*slot))
+                .map(|(_, d)| *d)
+                .min();
             // An SP1 proof has no size to restrict its cards by: the cards the quarantine (or the
             // divergence) leaves out are excluded instead.
             let mut excl = excluded.clone();
@@ -5248,6 +5274,12 @@ impl WitnessRuntime {
             // The proof ends as the job's proof system wants it: Groth16, or (a Keccak STARK id) the
             // succinct receipt the Keccak stage re-proves, with its Groth16 wrap for the hybrid.
             let output = run::pq::output_kind(psid);
+            if std::mem::take(&mut wait_note_up) {
+                self.state
+                    .write()
+                    .await
+                    .clear_job_note(jid, zkminer_tui::state::JobNoteKind::Wait);
+            }
             let (res, used) = tokio::task::spawn_blocking(move || {
                 // Handed to the worker with the job, on this thread (the one the dispatch runs on).
                 let _output = zkminer_prover::dispatcher::OutputKindScope::enter(output);
@@ -5283,7 +5315,9 @@ impl WitnessRuntime {
             })
             .await
             .map_err(|e| anyhow!("prove task panicked: {e}"))?;
-            ran = true;
+            ran |= res
+                .as_ref()
+                .map_or_else(|e| !refused_before_start(e), |_| true);
             let on = |class| Some(LockFailure::on(used.clone(), class, &quarantined));
             match res {
                 Ok(WitnessProveOutcome::Proved(p)) => {
@@ -5322,6 +5356,13 @@ impl WitnessRuntime {
                 }
                 Err(e) => {
                     let msg = zkminer_chain::programs::sanitize_log(&format!("{e:#}"));
+                    if !refused_before_start(&e) {
+                        guest_failure = Some(LockFailure::on(
+                            used.clone(),
+                            failure_class(&e),
+                            &quarantined,
+                        ));
+                    }
                     if e.downcast_ref::<ProofDeadlineReached>().is_some() {
                         if run::refresh_lock_deadline(
                             &self.client,
@@ -5357,23 +5398,63 @@ impl WitnessRuntime {
                                 excluded.push(k);
                             }
                         }
+                        // Not through a stop: the lock is kept for the next start (or released by an
+                        // abandon), as one waiting for a card is.
+                        if shutting_down() {
+                            return Err(run::HandBack(format!(
+                                "waiting for GPU memory another program holds ({shortage})"
+                            ))
+                            .into());
+                        }
                         let left =
                             run::deadline_proof_budget(cutoff).map(|b| b.saturating_sub(reserve));
-                        if run::gpu_memory_wait_fits(shortest_estimate, left, gpu_waits) {
-                            gpu_waits += 1;
-                            attempt = attempt.saturating_sub(1);
-                            // Once, then about once a minute: the wait can last most of the window.
-                            if gpu_waits % 12 == 1 {
-                                tracing::warn!(
-                                    "witness lock {} is waiting for GPU memory, not failing: {shortage} \
-                                     Retrying every {}s while the time left covers its estimated proof",
-                                    short(jid),
-                                    run::GPU_MEMORY_BACKOFF_SECS
+                        match run::gpu_memory_wait(shortest_estimate, left, gpu_waits) {
+                            run::GpuMemoryWait::Wait => {
+                                gpu_waits += 1;
+                                attempt = attempt.saturating_sub(1);
+                                // Once, then about once a minute: the wait can last most of the
+                                // window.
+                                if gpu_waits % 12 == 1 {
+                                    tracing::warn!(
+                                        "witness lock {} is waiting for GPU memory, not failing: {shortage} \
+                                         Retrying every {}s while the time left covers its estimated proof",
+                                        short(jid),
+                                        run::GPU_MEMORY_BACKOFF_SECS
+                                    );
+                                }
+                                self.state.write().await.set_job_note(
+                                    jid,
+                                    zkminer_tui::state::JobNoteKind::Wait,
+                                    format!(
+                                        "waiting for GPU memory another program holds, checking \
+                                         again every {}s",
+                                        run::GPU_MEMORY_BACKOFF_SECS
+                                    ),
+                                );
+                                wait_note_up = true;
+                                tokio::time::sleep(Duration::from_secs(
+                                    run::GPU_MEMORY_BACKOFF_SECS,
+                                ))
+                                .await;
+                                continue;
+                            }
+                            run::GpuMemoryWait::ReleaseForTime => {
+                                // The window no longer covers its proof: released now, while the
+                                // release can land. The host's, unless an earlier attempt ran the
+                                // guest and failed.
+                                l.failure = Some(prove_failure(
+                                    &e,
+                                    used.clone(),
+                                    &quarantined,
+                                    guest_failure.take(),
+                                ));
+                                bail!(
+                                    "releasing witness lock {}: another program held the GPU memory its \
+                                     proof needs for as long as its window allowed ({shortage})",
+                                    short(jid)
                                 );
                             }
-                            tokio::time::sleep(Duration::from_secs(run::GPU_MEMORY_BACKOFF_SECS))
-                                .await;
-                            continue;
+                            run::GpuMemoryWait::CapReached => {}
                         }
                     } else if let Some(shortage) = e.downcast_ref::<HostMemoryShortage>() {
                         if !shortage.attempted && host_waits < run::MAX_HOST_MEMORY_WAITS {
@@ -5406,7 +5487,12 @@ impl WitnessRuntime {
                         );
                         continue;
                     }
-                    l.failure = Some(prove_failure(&e, used.clone(), &quarantined));
+                    l.failure = Some(prove_failure(
+                        &e,
+                        used.clone(),
+                        &quarantined,
+                        guest_failure.take(),
+                    ));
                     bail!(
                         "proving witness lock {} failed after {attempt} attempt(s): {msg}",
                         short(jid)
@@ -7099,22 +7185,45 @@ fn sp1_bundle_peak(recorded: Option<u64>, memory_cap: u64) -> u64 {
 /// RAM the attempt never reached; not one stopped part-way for Windows' eviction), which is this
 /// host's: the caller's guest never ran, and a card
 /// that was busy is not a faulty one, so neither tally counts it.
+///
+/// `guest_failure`: the failure of the last earlier attempt that ran the guest, which a refusal
+/// before the start does not forgive: it stands.
 fn prove_failure(
     e: &anyhow::Error,
     used: Option<String>,
     quarantined: &HashSet<String>,
+    guest_failure: Option<LockFailure>,
 ) -> LockFailure {
-    use zkminer_prover_protocol::types::{GpuMemoryShortage, HostMemoryShortage};
-    let refused_before_start = e
-        .downcast_ref::<GpuMemoryShortage>()
-        .is_some_and(|g| g.evicted_bytes == 0)
-        || e.downcast_ref::<HostMemoryShortage>()
-            .is_some_and(|h| !h.attempted);
-    if refused_before_start {
-        LockFailure::host(PostLockFailureClass::ResourceLimit)
+    if refused_for_memory_before_start(e) {
+        guest_failure.unwrap_or(LockFailure::host(PostLockFailureClass::ResourceLimit))
     } else {
         LockFailure::on(used, failure_class(e), quarantined)
     }
+}
+
+/// A proof refused before it started for want of memory, by this host's admission: GPU memory
+/// held elsewhere (not a proof stopped part-way for Windows' eviction), or host RAM the attempt
+/// never reached. Not a refusal the worker reported itself (`WorkerReportedRefusal`): the worker
+/// is the process that runs the guest.
+fn refused_for_memory_before_start(e: &anyhow::Error) -> bool {
+    use zkminer_prover_protocol::types::{
+        GpuMemoryShortage, HostMemoryShortage, WorkerReportedRefusal,
+    };
+    if e.downcast_ref::<WorkerReportedRefusal>().is_some() {
+        return false;
+    }
+    e.downcast_ref::<GpuMemoryShortage>()
+        .is_some_and(|g| g.evicted_bytes == 0)
+        || e.downcast_ref::<HostMemoryShortage>()
+            .is_some_and(|h| !h.attempted)
+}
+
+/// A proof attempt that never ran the guest: refused for memory before it started, or for want
+/// of time to start (the dispatcher's deadline check before any work).
+fn refused_before_start(e: &anyhow::Error) -> bool {
+    refused_for_memory_before_start(e)
+        || e.downcast_ref::<zkminer_prover_protocol::types::ProofDeadlineReached>()
+            .is_some_and(|d| d.before_start)
 }
 
 fn failure_class(e: &anyhow::Error) -> PostLockFailureClass {
@@ -7583,13 +7692,13 @@ mod tests {
                 evicted_bytes,
             })
         };
-        let refused = prove_failure(&short(0), Some("risc0:cuda:0".into()), &q);
+        let refused = prove_failure(&short(0), Some("risc0:cuda:0".into()), &q, None);
         assert_eq!(
             refused,
             LockFailure::host(PostLockFailureClass::ResourceLimit)
         );
         assert!(!refused.caller && refused.slot.is_none());
-        let stopped = prove_failure(&short(4 << 30), Some("risc0:cuda:0".into()), &q);
+        let stopped = prove_failure(&short(4 << 30), Some("risc0:cuda:0".into()), &q, None);
         assert!(stopped.caller);
         assert_eq!(stopped.slot.as_deref(), Some("risc0:cuda:0"));
         assert_eq!(stopped.class, PostLockFailureClass::ResourceLimit);
@@ -7599,9 +7708,55 @@ mod tests {
             message: "boom".into(),
         });
         assert_eq!(
-            prove_failure(&crashed, Some("gpu0".into()), &q),
+            prove_failure(&crashed, Some("gpu0".into()), &q, None),
             LockFailure::on(Some("gpu0".into()), PostLockFailureClass::Gpu, &q)
         );
+    }
+
+    /// A host-RAM refusal before the proof ran is the host's, one after it ran (an OOM kill) the
+    /// card's; one the worker reported itself (SP1 Metal's marker) is not taken as the host's; and
+    /// a refusal before the start does not forgive an earlier attempt that ran the guest and
+    /// failed.
+    #[test]
+    fn a_refusal_before_the_start_forgives_no_earlier_guest_failure() {
+        use zkminer_prover_protocol::types::{
+            HostMemoryKind, HostMemoryShortage, WorkerReportedRefusal,
+        };
+        let q = HashSet::new();
+        let host = |attempted| {
+            anyhow::Error::new(HostMemoryShortage {
+                kind: HostMemoryKind::Ram,
+                attempted,
+                slot_key: "sp1:cuda:0".into(),
+                needed: 30 << 30,
+                reserved: 0,
+                available: 8 << 30,
+            })
+        };
+        let slot = || Some("sp1:cuda:0".to_string());
+        assert_eq!(
+            prove_failure(&host(false), slot(), &q, None),
+            LockFailure::host(PostLockFailureClass::ResourceLimit)
+        );
+        assert!(refused_before_start(&host(false)));
+        let oom = prove_failure(&host(true), slot(), &q, None);
+        assert!(oom.caller);
+        assert_eq!(oom.slot, slot());
+        assert!(!refused_before_start(&host(true)));
+        let reported = host(false).context(WorkerReportedRefusal);
+        assert!(!refused_before_start(&reported));
+        assert!(prove_failure(&reported, slot(), &q, None).caller);
+        let earlier = gpu_failure("sp1:cuda:1");
+        assert_eq!(
+            prove_failure(&host(false), slot(), &q, Some(earlier.clone())),
+            earlier
+        );
+        // A refusal for want of time to start never ran the guest either.
+        let late = anyhow::Error::new(zkminer_prover_protocol::types::ProofDeadlineReached {
+            detail: "x".into(),
+            before_start: true,
+        });
+        assert!(refused_before_start(&late));
     }
 
     fn gpu_failure(slot: &str) -> LockFailure {

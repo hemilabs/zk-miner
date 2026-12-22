@@ -2281,6 +2281,18 @@ pub struct HostMemoryShortage {
     pub available: u64,
 }
 
+/// Context on a `HostMemoryShortage` the WORKER reported (SP1 Metal's refused marker, which the
+/// worker process writes): the wait is free as for any admission refusal, but the worker is the
+/// process that runs the guest, so a release after it is not taken as the host's alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerReportedRefusal;
+
+impl std::fmt::Display for WorkerReportedRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the worker reported it refused the proof while paused for memory")
+    }
+}
+
 /// The memory a `HostMemoryShortage` ran short of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostMemoryKind {

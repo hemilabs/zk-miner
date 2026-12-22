@@ -147,31 +147,93 @@ const HOST_MEMORY_HOPELESS_WAIT: Duration = Duration::from_secs(60);
 const GPU_MEMORY_BACKOFF_SECS: u64 = 5;
 
 /// How many free waits one job may take for held VRAM before it starts costing attempts, when the
-/// job has no estimate or no deadline to bound them by (see [`gpu_memory_wait_fits`]).
+/// job has no estimate or no deadline to bound them by (see [`gpu_memory_wait`]).
 ///
 /// Bounded for the same reason as `MAX_HOST_MEMORY_WAITS`: a refusal that refunds its attempt means
 /// `MAX_PROVE_ATTEMPTS` no longer bounds the loop on its own, so a permanently occupied card must not
 /// be able to hold a claim until its deadline.
 const MAX_GPU_MEMORY_WAITS: u32 = 24;
 
-/// Whether a held lock whose proof was refused for GPU memory held elsewhere may wait once more,
-/// free. With an estimate (the fastest card's: its benchmarked or observed rate over the job's
-/// measured cycles, with the plan's margin) and a deadline budget, it waits while the time left
-/// still covers that estimate after one more backoff and a minimum attempt: a lock with most of
-/// its window left keeps it, as one that cannot finish anyway stops while its release can land.
-/// Without either, the old cap of [`MAX_GPU_MEMORY_WAITS`].
-pub(crate) fn gpu_memory_wait_fits(
+/// What a GPU-memory wait leaves free of the attempt budget besides the proof itself: two backoffs
+/// and the slack a pass takes before its next admission (the lock-deadline refresh and job-clock
+/// RPCs, the card reads), so the pass after the last wait never meets the budget's own abandon
+/// (which judges the job) instead of this wait's release (which is the host's).
+const GPU_MEMORY_WAIT_HEADROOM_SECS: u64 = 2 * GPU_MEMORY_BACKOFF_SECS + 20;
+
+/// What a held lock whose proof was refused for GPU memory held elsewhere does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GpuMemoryWait {
+    /// Wait once more, free (no attempt spent).
+    Wait,
+    /// The time left no longer covers the proof: release now, as the host's failure (nothing of
+    /// the job ran), while the release can still land.
+    ReleaseForTime,
+    /// No estimate or no deadline bounds the waits, and the old cap is reached: the refusal costs
+    /// an attempt from now on.
+    CapReached,
+}
+
+/// Whether a held lock whose proof was refused for GPU memory held elsewhere may wait once more.
+/// With an estimate (the fastest usable card's: its benchmarked or observed rate over the job's
+/// measured cycles, with the plan's margin) and `left`, the attempt budget the loop holds the
+/// proof to (the Keccak STARK reserve already off), it waits while `left` still covers that
+/// estimate (at least a minimum attempt) plus [`GPU_MEMORY_WAIT_HEADROOM_SECS`]; past that the lock
+/// is released. Without either, the old cap of [`MAX_GPU_MEMORY_WAITS`].
+pub(crate) fn gpu_memory_wait(
     estimate: Option<Duration>,
     left: Option<Duration>,
     waits: u32,
-) -> bool {
+) -> GpuMemoryWait {
     match (estimate, left) {
         (Some(estimate), Some(left)) => {
-            left >= estimate.max(Duration::from_secs(MIN_ATTEMPT_BUDGET_SECS))
-                + Duration::from_secs(GPU_MEMORY_BACKOFF_SECS)
+            if left
+                >= estimate.max(Duration::from_secs(MIN_ATTEMPT_BUDGET_SECS))
+                    + Duration::from_secs(GPU_MEMORY_WAIT_HEADROOM_SECS)
+            {
+                GpuMemoryWait::Wait
+            } else {
+                GpuMemoryWait::ReleaseForTime
+            }
         }
-        _ => waits < MAX_GPU_MEMORY_WAITS,
+        _ if waits < MAX_GPU_MEMORY_WAITS => GpuMemoryWait::Wait,
+        _ => GpuMemoryWait::CapReached,
     }
+}
+
+/// The attempt budget of an inline lock now: [`deadline_proof_budget`] less, for a Keccak STARK
+/// job (`pq_reserve_bound`), the reserve its stage and upload need after the proof. What the loop
+/// abandons on and the GPU-memory wait is bounded by: one figure, so the two cannot disagree.
+fn inline_attempt_budget(lock_deadline: u64, pq_reserve_bound: Option<bool>) -> Option<Duration> {
+    deadline_proof_budget(lock_deadline).map(|budget| match pq_reserve_bound {
+        Some(bound) => budget.saturating_sub(Duration::from_secs(pq_gate::prove_reserve_secs(
+            bound,
+            pq_share::running(),
+            pq_gate::cores(),
+        ))),
+        None => budget,
+    })
+}
+
+/// The fastest of `estimates` (slot -> estimated proof) among the slots this attempt's dispatch
+/// may use: not switched off, on a card the job was admitted on (`eligible`, benchmark device ids;
+/// empty: any), and for risc0 one with a size for the job (`sizes`). `None` when none is.
+fn shortest_usable_estimate(
+    estimates: &HashMap<String, Duration>,
+    disabled: &[String],
+    eligible: &[String],
+    sizes: Option<&HashMap<String, Vec<u8>>>,
+) -> Option<Duration> {
+    estimates
+        .iter()
+        .filter(|(slot, _)| !disabled.contains(slot))
+        .filter(|(slot, _)| {
+            eligible.is_empty()
+                || eligible
+                    .contains(&zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(slot))
+        })
+        .filter(|(slot, _)| sizes.is_none_or(|m| m.get(*slot).is_some_and(|l| !l.is_empty())))
+        .map(|(_, d)| *d)
+        .min()
 }
 
 /// How many times one job's proof may be retried free after the outage recycle stopped its worker
@@ -8428,6 +8490,18 @@ fn risc0_job_cards(
 /// device memory, and a card may only prove a job at a size the job measured at. Without it, the only
 /// answer to an outside program's memory was another card, which a single-card rig does not have.
 /// Apple GPUs keep their own sizing (the owner-active tier) and measure as before.
+/// The smallest size a risc0 job runs at on `card`: its fallback a size below (see
+/// [`risc0_job_sizes`]), else its own. The floor its admission checks free VRAM against, and so
+/// the one a check before a claim must ask about.
+fn risc0_card_floor_po2(card: &Risc0Card) -> u8 {
+    let floor = zkminer_prover_protocol::RISC0_JOB_PO2_MIN;
+    if !zkminer_prover::benchmark::is_metal_device_id(&card.device) && card.po2 > floor {
+        card.po2 - 1
+    } else {
+        card.po2
+    }
+}
+
 fn risc0_job_sizes(cards: &[Risc0Card]) -> Vec<u8> {
     let floor = zkminer_prover_protocol::RISC0_JOB_PO2_MIN;
     let mut sizes: Vec<u8> = cards
@@ -8483,36 +8557,41 @@ async fn vram_held_elsewhere_on_every_card(
     let Some(pool) = zkminer_prover::engine::worker_pool() else {
         return false;
     };
-    let slots: Vec<(String, Option<u8>)> = if backend == zkminer_prover_protocol::BACKEND_RISC0 {
-        current_risc0_cards(state, true)
-            .await
-            .into_iter()
-            .map(|c| (c.slot, Some(c.po2)))
-            .collect()
-    } else if backend == zkminer_prover_protocol::BACKEND_SP1 {
-        let disabled = {
-            let st = state.read().await;
-            let rs = &st.runtime_settings;
-            pool.slots_disabled_by(&rs.disabled_devices, &rs.disabled_device_backends)
+    // Each slot with, for risc0, the card's own size (its mark's) and the job's smallest size there
+    // (what admission checks).
+    let slots: Vec<(String, Option<(u8, u8)>)> =
+        if backend == zkminer_prover_protocol::BACKEND_RISC0 {
+            current_risc0_cards(state, true)
+                .await
+                .into_iter()
+                .map(|c| {
+                    let floor = risc0_card_floor_po2(&c);
+                    (c.slot, Some((c.po2, floor)))
+                })
+                .collect()
+        } else if backend == zkminer_prover_protocol::BACKEND_SP1 {
+            let disabled = {
+                let st = state.read().await;
+                let rs = &st.runtime_settings;
+                pool.slots_disabled_by(&rs.disabled_devices, &rs.disabled_device_backends)
+            };
+            pool.slot_keys_for(backend)
+                .into_iter()
+                .filter(|s| !disabled.contains(s))
+                .map(|s| (s, None))
+                .collect()
+        } else {
+            return false;
         };
-        pool.slot_keys_for(backend)
-            .into_iter()
-            .filter(|s| !disabled.contains(s))
-            .map(|s| (s, None))
-            .collect()
-    } else {
-        return false;
-    };
     if slots.is_empty() {
         return false;
     }
     tokio::task::spawn_blocking(move || {
-        slots.iter().all(|(slot, po2)| {
-            let marked = match po2 {
-                Some(po2) => pool.risc0_card_short(slot, *po2),
-                None => pool.sp1_card_short(slot),
-            };
-            marked || pool.card_short_now(slot, *po2)
+        slots.iter().all(|(slot, sizes)| match sizes {
+            Some((card_po2, floor)) => {
+                pool.risc0_card_short(slot, *card_po2) || pool.card_short_now(slot, Some(*floor))
+            }
+            None => pool.sp1_card_short(slot) || pool.card_short_now(slot, None),
         })
     })
     .await
@@ -15293,6 +15372,9 @@ async fn process_job_lifecycle(
         let mut warned_no_card = false;
         // Whether the last look found no card to take it (see the wait below).
         let mut waiting_for_card = false;
+        // Whether a proof of it was refused for GPU memory another program held (see the wait
+        // below): with no proof started, a budget that ran out is the host's.
+        let mut waited_for_gpu_memory = false;
         // Whether an attempt (or a wait for a card or memory) came before this pass.
         let mut retrying = false;
         // Whether the pass before this one was a failed attempt (not a wait or a refund).
@@ -15342,19 +15424,9 @@ async fn process_job_lifecycle(
             // watchdog. Recomputed each attempt because retries consume wall-clock;
             // once the budget runs dry, the next iteration bails here (so a
             // deadline-driven kill never fans out into pointless cross-GPU retries).
-            let abort_at = match deadline_proof_budget(lock_deadline) {
+            let abort_at = match inline_attempt_budget(lock_deadline, pq_reserve_bound) {
                 None => None,
                 Some(budget) => {
-                    let budget = match pq_reserve_bound {
-                        Some(bound) => {
-                            budget.saturating_sub(Duration::from_secs(pq_gate::prove_reserve_secs(
-                                bound,
-                                pq_share::running(),
-                                pq_gate::cores(),
-                            )))
-                        }
-                        None => budget,
-                    };
                     // While the job's clock is stopped (a hold, the resume grace after a lift) its
                     // window is not being consumed, so this budget is not shrinking: never abandon on
                     // it, and do not kill a proof at it. After a lift RESUME_GRACE (15 min) more is
@@ -15378,9 +15450,13 @@ async fn process_job_lifecycle(
                             attempt = attempt.saturating_sub(1);
                             continue;
                         }
-                        // Not when it never ran because no card could take it: that says nothing about
-                        // the guest.
-                        if rode_measurement && !waiting_for_card {
+                        // Not when it never ran because no card could take it, or because another
+                        // program held the card's memory: that says nothing about the guest.
+                        if rode_measurement
+                            && !waiting_for_card
+                            && !(waited_for_gpu_memory
+                                && !proof_started.load(std::sync::atomic::Ordering::SeqCst))
+                        {
                             note_post_claim_divergence(
                                 program_id,
                                 backend,
@@ -15601,8 +15677,14 @@ async fn process_job_lifecycle(
                 !retried_on_benchmark,
             )
             .await;
-            // The fastest card's estimate, for the GPU-memory waits below (moved into the proof).
-            let shortest_estimate = estimates_for_prove.values().min().copied();
+            // The fastest usable card's estimate, for the GPU-memory waits below (the estimates are
+            // moved into the proof).
+            let shortest_estimate = shortest_usable_estimate(
+                &estimates_for_prove,
+                &disabled_slots,
+                &eligible_for_prove,
+                job_sizes.as_ref(),
+            );
             let started_flag = proof_started.clone();
             let counted_start = prove_start.clone();
             // For the out-of-memory arm, which steps a slot down a size (see `po2_caps`).
@@ -15871,11 +15953,31 @@ async fn process_job_lifecycle(
                                 excluded.push(k);
                             }
                         }
-                        if gpu_memory_wait_fits(
+                        waited_for_gpu_memory = true;
+                        // Not through a stop: the lock is kept for the next start (or released by
+                        // an abandon), as a lock waiting for a card is.
+                        if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Err(HandBack(format!(
+                                "waiting for GPU memory another program holds ({shortage})"
+                            ))
+                            .into());
+                        }
+                        let next = gpu_memory_wait(
                             shortest_estimate,
-                            deadline_proof_budget(lock_deadline),
+                            inline_attempt_budget(lock_deadline, pq_reserve_bound),
                             gpu_memory_waits,
-                        ) {
+                        );
+                        if next == GpuMemoryWait::ReleaseForTime {
+                            // Nothing of the job ran, and the window no longer covers its proof:
+                            // released now, the host's (no attempt, no mark on the program or the
+                            // submitter).
+                            return Err(anyhow::anyhow!(
+                                "releasing {}: another program held the GPU memory its proof needs \
+                                 for as long as its window allowed ({shortage})",
+                                short_id(job_id)
+                            ));
+                        }
+                        if next == GpuMemoryWait::Wait {
                             gpu_memory_waits += 1;
                             attempt = attempt.saturating_sub(1);
                             // Once, then about once a minute: the wait can last most of the window.
@@ -21930,43 +22032,87 @@ mod tests {
     /// the old cap.
     #[test]
     fn a_gpu_memory_wait_lasts_while_the_deadline_covers_the_estimated_proof() {
+        use GpuMemoryWait::*;
         let s = Duration::from_secs;
+        let room = GPU_MEMORY_WAIT_HEADROOM_SECS;
         // 55 minutes left, a 49 s proof: waits, the 25th time too.
-        assert!(gpu_memory_wait_fits(Some(s(49)), Some(s(3300)), 24));
-        assert!(gpu_memory_wait_fits(Some(s(49)), Some(s(3300)), 500));
-        // Down to the estimate plus one backoff, then no more.
-        assert!(gpu_memory_wait_fits(
-            Some(s(49)),
-            Some(s(49 + GPU_MEMORY_BACKOFF_SECS)),
-            0
-        ));
-        assert!(!gpu_memory_wait_fits(
-            Some(s(49)),
-            Some(s(48 + GPU_MEMORY_BACKOFF_SECS)),
-            0
-        ));
-        // A tiny estimate still needs a minimum attempt's time.
-        assert!(!gpu_memory_wait_fits(
-            Some(s(1)),
-            Some(s(MIN_ATTEMPT_BUDGET_SECS + GPU_MEMORY_BACKOFF_SECS - 1)),
-            0
-        ));
-        // No estimate, or no deadline: the old cap.
-        assert!(gpu_memory_wait_fits(
-            None,
-            Some(s(3300)),
-            MAX_GPU_MEMORY_WAITS - 1
-        ));
-        assert!(!gpu_memory_wait_fits(
-            None,
-            Some(s(3300)),
-            MAX_GPU_MEMORY_WAITS
-        ));
-        assert!(!gpu_memory_wait_fits(
-            Some(s(49)),
-            None,
-            MAX_GPU_MEMORY_WAITS
-        ));
+        assert_eq!(gpu_memory_wait(Some(s(49)), Some(s(3300)), 24), Wait);
+        assert_eq!(gpu_memory_wait(Some(s(49)), Some(s(3300)), 500), Wait);
+        // Down to the estimate plus the headroom, then released (the host's), never past it.
+        assert_eq!(gpu_memory_wait(Some(s(49)), Some(s(49 + room)), 0), Wait);
+        assert_eq!(
+            gpu_memory_wait(Some(s(49)), Some(s(48 + room)), 0),
+            ReleaseForTime
+        );
+        // A tiny estimate still keeps a minimum attempt's time.
+        assert_eq!(
+            gpu_memory_wait(Some(s(1)), Some(s(MIN_ATTEMPT_BUDGET_SECS + room - 1)), 0),
+            ReleaseForTime
+        );
+        // The headroom covers more than one backoff: the pass after the last wait still has a
+        // minimum attempt's budget, so the loop's own abandon (which judges the job) is not met.
+        assert!(room >= 2 * GPU_MEMORY_BACKOFF_SECS + 10);
+        // No estimate, or no deadline: the old cap, then attempts.
+        assert_eq!(
+            gpu_memory_wait(None, Some(s(3300)), MAX_GPU_MEMORY_WAITS - 1),
+            Wait
+        );
+        assert_eq!(
+            gpu_memory_wait(None, Some(s(3300)), MAX_GPU_MEMORY_WAITS),
+            CapReached
+        );
+        assert_eq!(
+            gpu_memory_wait(Some(s(49)), None, MAX_GPU_MEMORY_WAITS),
+            CapReached
+        );
+    }
+
+    /// The wait is bounded by the fastest card the job can go to on this attempt: not one switched
+    /// off, not admitted, or (risc0) without a size for it.
+    #[test]
+    fn the_gpu_memory_wait_is_bounded_by_a_card_the_job_can_use() {
+        let s = Duration::from_secs;
+        let est: HashMap<String, Duration> = [
+            ("risc0:cuda:0".to_string(), s(10)),
+            ("risc0:cuda:1".to_string(), s(40)),
+            ("risc0:cuda:2".to_string(), s(90)),
+        ]
+        .into();
+        assert_eq!(shortest_usable_estimate(&est, &[], &[], None), Some(s(10)));
+        assert_eq!(
+            shortest_usable_estimate(&est, &["risc0:cuda:0".to_string()], &[], None),
+            Some(s(40))
+        );
+        let sizes: HashMap<String, Vec<u8>> = [
+            ("risc0:cuda:1".to_string(), vec![]),
+            ("risc0:cuda:2".to_string(), vec![20]),
+        ]
+        .into();
+        assert_eq!(
+            shortest_usable_estimate(&est, &[], &[], Some(&sizes)),
+            Some(s(90))
+        );
+        assert_eq!(
+            shortest_usable_estimate(&est, &["risc0:cuda:2".to_string()], &[], Some(&sizes)),
+            None
+        );
+    }
+
+    /// A check before a claim asks about the job's smallest size on a card: its fallback a size
+    /// below, as admission does, not the card's own size.
+    #[test]
+    fn a_check_before_a_claim_asks_about_the_cards_fallback_size() {
+        let card = |device: &str, po2| Risc0Card {
+            slot: "risc0:cuda:0".into(),
+            device: device.into(),
+            po2,
+        };
+        assert_eq!(risc0_card_floor_po2(&card("gpu0", 21)), 20);
+        let min = zkminer_prover_protocol::RISC0_JOB_PO2_MIN;
+        assert_eq!(risc0_card_floor_po2(&card("gpu0", min)), min);
+        assert!(
+            risc0_job_sizes(&[card("gpu0", 21)]).contains(&risc0_card_floor_po2(&card("gpu0", 21)))
+        );
     }
 
     #[test]
