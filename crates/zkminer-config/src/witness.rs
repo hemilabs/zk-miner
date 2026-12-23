@@ -234,6 +234,28 @@ impl std::fmt::Display for WitnessConfigErrors {
 
 impl std::error::Error for WitnessConfigErrors {}
 
+/// Whether one of the directories `a` and `b` is, or is inside, the other: as named (on Windows
+/// ignoring case, as its file systems do) and, where both exist, with links resolved. `validate`
+/// runs as serving starts, so that is checked on the directories then.
+fn dirs_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let fold = |p: &std::path::Path| {
+        if cfg!(windows) {
+            PathBuf::from(p.to_string_lossy().to_lowercase())
+        } else {
+            p.to_path_buf()
+        }
+    };
+    let nested = |a: &std::path::Path, b: &std::path::Path| {
+        let (a, b) = (fold(a), fold(b));
+        a.starts_with(&b) || b.starts_with(&a)
+    };
+    nested(a, b)
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if nested(&a, &b)
+        )
+}
+
 /// Checks the witness sections. Always checks ranges; when `enabled`, also requires everything
 /// witness serving needs (§10.3: a retention store, a broker, an unexpired rate, unit prices).
 /// `now_unix` is the current time in seconds.
@@ -292,7 +314,7 @@ pub fn validate(
         if r.per_caller_bytes > r.quota_bytes {
             e.push("retention.per_caller_bytes above retention.quota_bytes".into());
         }
-        if r.segment_dir.starts_with(&r.dir) || r.dir.starts_with(&r.segment_dir) {
+        if dirs_overlap(&r.segment_dir, &r.dir) {
             e.push("retention.segment_dir must be distinct from retention.dir".into());
         }
     }
@@ -536,6 +558,30 @@ mod tests {
         r.segment_dir = "/srv/retention/segments".into();
         let errs = validate(&w, Some(&r), Some(&b), NOW).unwrap_err();
         assert_eq!(errs.0.len(), 6, "{errs}");
+    }
+
+    /// `segment_dir` and `dir` overlap when one is or is inside the other: as named, ignoring case
+    /// on Windows, and through a link where both exist.
+    #[test]
+    fn overlapping_store_and_segment_dirs_are_found() {
+        use std::path::Path;
+        assert!(dirs_overlap(Path::new("/srv/a"), Path::new("/srv/a/seg")));
+        assert!(dirs_overlap(Path::new("/srv/a/seg"), Path::new("/srv/a")));
+        assert!(!dirs_overlap(Path::new("/srv/a"), Path::new("/srv/ab")));
+        assert_eq!(
+            dirs_overlap(Path::new(r"C:\Store"), Path::new(r"c:\store\seg")),
+            cfg!(windows)
+        );
+        let tmp = std::env::temp_dir().join(format!("zkminer-dirs-overlap-{}", std::process::id()));
+        let store = tmp.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        // Another name of the store's directory: `..` through a sibling.
+        std::fs::create_dir_all(tmp.join("other")).unwrap();
+        let other = tmp.join("other").join("..").join("store");
+        assert!(!store.starts_with(&other) && !other.starts_with(&store));
+        let found = (dirs_overlap(&store, &other), dirs_overlap(&store, &tmp.join("other")));
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(found, (true, false));
     }
 
     #[test]

@@ -4767,6 +4767,21 @@ pub async fn run(
     // proved at a smaller size.
     pool.use_sp1_shard_caps(zkminer_prover::sp1_shard_caps::default_path());
     pool.use_host_peaks(zkminer_prover::host_peaks::default_path());
+    // Windows: the directories the Low workers are pointed at to write (`[retention] segment_dir`,
+    // `SP1_GROTH16_QUEUE_DIR`) must not let them plant what the miner runs
+    // (`windows_sandbox::low_writable_dir_refusal`). Refused now, not at the first worker.
+    #[cfg(windows)]
+    if zkminer_prover::windows_sandbox::low_il_workers() {
+        let queue = std::env::var_os("SP1_GROTH16_QUEUE_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from);
+        let segments = config.retention.as_ref().map(|r| r.segment_dir.clone());
+        for dir in segments.into_iter().chain(queue) {
+            if let Some(why) = zkminer_prover::windows_sandbox::low_writable_dir_refusal(&dir) {
+                anyhow::bail!("{why}");
+            }
+        }
+    }
     // A risc0 worker confines itself before its first guest, to what it is told of now: for witness
     // proofs, the retention store it reads `W` from and the segment directories it writes.
     if let Some(r) = &config.retention {

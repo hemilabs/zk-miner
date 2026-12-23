@@ -1362,7 +1362,9 @@ pub fn low_dirs_tampered() -> Vec<String> {
 /// Directories a worker is pointed at by its environment that it writes (the witness proofs'
 /// segment directory, an operator's SP1 queue directory): made and labelled before every Low
 /// worker, as [`low_dirs`] are (one a Low worker deleted is made again; a link there is refused).
-fn label_env_dirs(env: &[(OsString, OsString)]) -> Result<(), String> {
+/// One that may not be Low-writable ([`low_writable_dir_refusal`]) is refused: no Low worker
+/// starts.
+fn label_env_dirs(env: &[(OsString, OsString)], home: Option<&Path>) -> Result<(), String> {
     let written = [
         zkminer_prover_protocol::types::WITNESS_SEGMENT_DIR_ENV,
         "SP1_GROTH16_QUEUE_DIR",
@@ -1372,9 +1374,116 @@ fn label_env_dirs(env: &[(OsString, OsString)]) -> Result<(), String> {
             continue;
         }
         let dir = PathBuf::from(v);
+        if let Some(why) = low_writable_dir_refusal_in(&dir, home) {
+            return Err(why);
+        }
         label_low_writable(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     Ok(())
+}
+
+/// Why the directory `dir` may not be made Low-writable, with inheritance, for the workers (the
+/// operator's `[retention] segment_dir` or `SP1_GROTH16_QUEUE_DIR`), or `None`: a Low worker could
+/// then plant what the Medium miner runs or trusts. Not this user's home or one above it, nor
+/// `~/.zkminer` (discovery searches `~/.zkminer/provers` first; `~/.zkminer/stake-request`),
+/// `~/.sp1`, `~/.risc0`, the miner's own directory or a `PATH` entry, one inside them or one above
+/// them; but any in the Low directories the miner keeps in the home ([`low_dirs_in_home`]), which
+/// are Low-writable anyway. Compared canonicalized and ignoring case ([`comparable_dir`]). Checked
+/// at start-up (`zkminer run`) and before every Low worker.
+pub fn low_writable_dir_refusal(dir: &Path) -> Option<String> {
+    low_writable_dir_refusal_in(dir, dirs::home_dir().as_deref())
+}
+
+/// [`low_writable_dir_refusal`] with the home `home`.
+fn low_writable_dir_refusal_in(dir: &Path, home: Option<&Path>) -> Option<String> {
+    let mut protected: Vec<(PathBuf, bool)> = Vec::new();
+    let mut exempt: Vec<PathBuf> = Vec::new();
+    if let Some(home) = home {
+        // Inside the home is fine: only the directories below that the miner reads matter.
+        protected.push((home.to_path_buf(), false));
+        protected.extend([".zkminer", ".sp1", ".risc0"].map(|d| (home.join(d), true)));
+        exempt.extend(low_dirs_in_home(home));
+    }
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        protected.push((dir, true));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        protected.extend(
+            std::env::split_paths(&path)
+                .filter(|d| d.is_absolute())
+                .map(|d| (d, true)),
+        );
+    }
+    low_writable_refusal(dir, &protected, &exempt)
+}
+
+/// Why `dir` may not be made Low-writable: it is, or is above, one of `protected`, or is inside one
+/// marked so (`true`), unless it is or is inside one of `exempt`. All compared as
+/// [`comparable_dir`].
+fn low_writable_refusal(
+    dir: &Path,
+    protected: &[(PathBuf, bool)],
+    exempt: &[PathBuf],
+) -> Option<String> {
+    let at = comparable_dir(dir);
+    if exempt
+        .iter()
+        .any(|e| at.starts_with(comparable_dir(e)))
+    {
+        return None;
+    }
+    protected.iter().find_map(|(p, inside)| {
+        let p_at = comparable_dir(p);
+        let why = if p_at == at {
+            "is"
+        } else if p_at.starts_with(&at) {
+            "contains"
+        } else if *inside && at.starts_with(&p_at) {
+            "is inside"
+        } else {
+            return None;
+        };
+        Some(format!(
+            "{} {why} {}, which a Low-integrity worker must not be able to write in: it could \
+             plant what the miner runs. Point it at a directory of its own",
+            dir.display(),
+            p.display()
+        ))
+    })
+}
+
+/// `path` as directories are compared on Windows: absolute, its longest existing ancestor with
+/// links resolved (without the `\\?\` prefix `canonicalize` adds), lowercased.
+pub fn comparable_dir(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut rest = Vec::new();
+    let mut base = path.as_path();
+    let resolved = loop {
+        if let Ok(real) = std::fs::canonicalize(base) {
+            break real;
+        }
+        match (base.parent(), base.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                base = parent;
+            }
+            _ => break base.to_path_buf(),
+        }
+    };
+    let text = resolved.to_string_lossy();
+    let text = if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+    };
+    let mut out = PathBuf::from(text.to_lowercase());
+    for name in rest.iter().rev() {
+        out.push(name.to_string_lossy().to_lowercase());
+    }
+    out
 }
 
 /// A worker process started by [`spawn_worker`]: what the dispatcher uses of a
@@ -1485,8 +1594,12 @@ pub(crate) fn spawn_worker(
                 io::Error::other(why)
             })?;
         }
+        let home = match &test_root {
+            Some(root) => Some(root.join("home")),
+            None => dirs::home_dir(),
+        };
         let dirs = low_dirs(test_root.as_deref())
-            .and_then(|dirs| label_env_dirs(&env).map(|()| dirs))
+            .and_then(|dirs| label_env_dirs(&env, home.as_deref()).map(|()| dirs))
             .map_err(|e| {
                 let why = format!(
                     "the directories a Low-integrity worker writes could not be prepared: {e}"
@@ -3279,6 +3392,66 @@ mod tests {
         assert_eq!(
             worker_directory(Path::new("zkminer-prove-sp1.exe")),
             Some(std::env::current_dir().unwrap())
+        );
+    }
+
+    /// A directory a Low worker is to write may not be, contain or be inside one the miner runs or
+    /// trusts something from (the home: be or contain only), whatever the case or a link in its
+    /// name; the miner's own Low directories in the home may.
+    #[test]
+    fn a_low_writable_dir_stays_clear_of_what_the_miner_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("Home");
+        let tools = tmp.path().join("tools");
+        for dir in [home.join(".zkminer").join("provers"), tools.clone()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let protected = [
+            (home.clone(), false),
+            (home.join(".zkminer"), true),
+            (home.join(".sp1"), true),
+            (tools.clone(), true),
+        ];
+        let exempt = [home.join(".zkminer").join("locks")];
+        let refused = |dir: &Path| low_writable_refusal(dir, &protected, &exempt);
+        let upper = |p: &Path| PathBuf::from(p.to_string_lossy().to_uppercase());
+        for (dir, why) in [
+            (home.clone(), " is "),
+            (upper(&home), " is "),
+            (tmp.path().to_path_buf(), " contains "),
+            (home.join(".zkminer"), " is "),
+            (upper(&home.join(".zkminer").join("provers")), " is inside "),
+            (home.join(".sp1").join("bin"), " is inside "),
+            (tools.join("segments"), " is inside "),
+            (tmp.path().join("other").join("..").join("tools"), " is "),
+        ] {
+            let got = refused(&dir);
+            assert!(
+                got.as_deref().is_some_and(|w| w.contains(why)),
+                "{}: {got:?}",
+                dir.display()
+            );
+        }
+        for dir in [
+            home.join("segments"),
+            home.join(".zkminer").join("locks"),
+            home.join(".zkminer").join("locks").join("x"),
+            tmp.path().join("segments"),
+        ] {
+            assert_eq!(refused(&dir), None, "{}", dir.display());
+        }
+        // The real list: this test's own directory, and the home, are refused; a directory of its
+        // own below the home is not.
+        let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        assert!(low_writable_dir_refusal_in(&exe_dir, Some(&home)).is_some());
+        assert!(low_writable_dir_refusal_in(&home, Some(&home)).is_some());
+        assert_eq!(
+            low_writable_dir_refusal_in(&home.join("segments"), Some(&home)),
+            None
+        );
+        assert_eq!(
+            comparable_dir(&upper(&tools.join("not-yet"))),
+            comparable_dir(&tools).join("not-yet")
         );
     }
 
