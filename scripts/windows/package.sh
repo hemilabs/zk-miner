@@ -53,6 +53,13 @@ test -f "$dir/$server.exe"
 # Its own build of gnark's prover, in its own directory: never one beside it in ~/.sp1/bin, which
 # every vendor's server shares (see bundled_server.rs).
 test -f "$dir/$server-lib/sp1gnark.dll"
+# The CUDA build's GPU Groth16 prover, which the worker points the server at, and the sp1gnark.dll
+# beside it that it loads: without the helper the final wrap runs on gnark's CPU prover, and
+# without the DLL the helper cannot start.
+if [ "$vendor" = nvidia ]; then
+  test -f "$dir/groth16_gpu_helper.exe"
+  test -f "$dir/sp1gnark.dll"
+fi
 test -f "$dir/zkminer-prove-sp1.exe"
 # The CPU worker: the Keccak STARK stage's CPU unit (without it no Keccak STARK job is claimed) and
 # the witness executor.
