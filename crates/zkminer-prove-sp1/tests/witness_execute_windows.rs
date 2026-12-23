@@ -281,8 +281,13 @@ fn li(rd: u32, value: u32) -> [u32; 4] {
 /// A guest that makes each `(syscall, index, word)` ecall and then halts with exit code 0, writing
 /// no public values.
 fn committing_guest(ecalls: &[(u32, u32, u32)]) -> Vec<u8> {
+    guest_after(&[], ecalls)
+}
+
+/// [`committing_guest`] that first runs `code`.
+fn guest_after(code: &[u32], ecalls: &[(u32, u32, u32)]) -> Vec<u8> {
     const ECALL: u32 = 0x0000_0073;
-    let mut code = Vec::new();
+    let mut code = code.to_vec();
     for &(syscall, index, word) in ecalls {
         code.extend(li(5, syscall)); // t0
         code.extend(li(10, index)); // a0
@@ -343,6 +348,19 @@ fn a_guest_whose_commits_no_proof_can_carry_is_unprovable() {
             "{name}: {e}"
         );
     }
+    // Not only commits: a store below 2^16 (`sd x0, 8(x0)`), where the registers live, executes but
+    // no load or store chip proves it.
+    let low_store = Sp1WitnessExecuteRequest {
+        elf: guest_after(&[0x0000_3423], &halt_commits()),
+        max_cycles: Some(1_000_000),
+        ..req.clone()
+    };
+    let e = run("low-store", &w, &low_store).unwrap_err();
+    assert_eq!(
+        exit_failure(&e),
+        Some(WitnessExecuteFailure::Unprovable),
+        "{e}"
+    );
 }
 
 /// The typed failures: an input that is not the request's, both markers at once, an ELF SP1

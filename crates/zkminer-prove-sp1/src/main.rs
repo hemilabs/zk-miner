@@ -4942,7 +4942,7 @@ fn run_execute_sp1(
     refuse_unprovable_exit(report.exit_code)?;
     refuse_non_sha256_commitment(&public_values, &committed_digest)?;
     refuse_deferred_proofs(&report)?;
-    refuse_unprovable_commit(&report)?;
+    refuse_unprovable(&report)?;
     // The public values the guest commits here are byte-identical to the journal the
     // later Groth16 proof carries (both are a deterministic function of (ELF, input), and the host's
     // elf_hash gate makes measure-ELF == prove-ELF). The host checks the job's journal binding
@@ -5031,21 +5031,19 @@ fn refuse_deferred_proofs(report: &sp1_sdk::ExecutionReport) -> anyhow::Result<(
     Ok(())
 }
 
-/// The start of [`refuse_unprovable_commit`]'s refusal.
-const UNPROVABLE_COMMIT: &str =
-    "the guest commits a digest word past the digest or one it already committed";
+/// The start of [`refuse_unprovable`]'s refusal.
+const UNPROVABLE: &str = "the guest does something no proof can carry";
 
-/// Refuses an execution whose guest made a commit no proof can carry: a `COMMIT` or
-/// `COMMIT_DEFERRED_PROOFS` (a raw ecall: the guest's halt commits each word once) past the
-/// digest's eight words, or to a word it had already committed. It executes to the end, and the
-/// committed digests can even look right (a non-zero deferred-proofs word later zeroed), but the
-/// AIR checks every commit against the shard's final digest, so its proof fails. `None` (an
-/// executor that does not track it: the native one) says nothing.
-fn refuse_unprovable_commit(report: &sp1_sdk::ExecutionReport) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        report.unprovable_commit != Some(true),
-        "{UNPROVABLE_COMMIT}: no proof of it can be made"
-    );
+/// Refuses an execution the executor found no proof can carry, though it ran to a clean halt: a
+/// raw ecall or access the AIR rejects (a commit past the digest or repeated, an address below
+/// 2^16, a jump between instructions, a hint over memory in use, a precompile input out of its
+/// field, an untrusted-program ELF, ...; `sp1_core_executor::unprovable` names them). Its proof
+/// would fail after the job was locked. `NotTracked` (an executor that does not check: the native
+/// one) says nothing.
+fn refuse_unprovable(report: &sp1_sdk::ExecutionReport) -> anyhow::Result<()> {
+    if let Some(reason) = report.provability.unprovable_reason() {
+        anyhow::bail!("{UNPROVABLE}: {reason}");
+    }
     Ok(())
 }
 
@@ -5070,7 +5068,7 @@ fn prove_error_kind(msg: &str) -> ErrorKind {
         || msg.starts_with(UNPROVABLE_EXIT)
         || msg.starts_with(NOT_SHA256_DIGEST)
         || msg.starts_with(DEFERRED_PROOFS)
-        || msg.starts_with(UNPROVABLE_COMMIT)
+        || msg.starts_with(UNPROVABLE)
     {
         ErrorKind::InvalidInput
     } else if is_gpu_oom(msg) || msg.contains("allocation failed") {
@@ -5144,7 +5142,7 @@ fn execute_before_proof<P: sp1_sdk::blocking::Prover>(
     refuse_unprovable_exit(report.exit_code)?;
     refuse_non_sha256_commitment(&public_values, &committed_digest)?;
     refuse_deferred_proofs(&report)?;
-    refuse_unprovable_commit(&report)?;
+    refuse_unprovable(&report)?;
     Ok((public_values, report))
 }
 
@@ -5375,7 +5373,7 @@ fn run_witness_proof(
     }
     refuse_non_sha256_commitment(&public_values, &committed_digest)?;
     refuse_deferred_proofs(&report)?;
-    refuse_unprovable_commit(&report)?;
+    refuse_unprovable(&report)?;
     let public_values = public_values.to_vec();
 
     let pk = bound_proving_key(prover, pk_cache, elf, program_id)?;
@@ -7940,19 +7938,20 @@ mod pk_cache_tests {
         )));
     }
 
-    /// A guest that made a commit no proof can carry is refused as the job's input; an executor that
-    /// does not track it, or a run without one, passes.
+    /// A run the executor found no proof can carry is refused as the job's input, naming why; an
+    /// executor that does not check, or a provable run, passes.
     #[test]
-    fn a_guest_with_a_commit_no_proof_can_carry_is_refused() {
+    fn a_guest_no_proof_can_carry_is_refused() {
         let mut report = sp1_sdk::ExecutionReport::default();
-        assert!(super::refuse_unprovable_commit(&report).is_ok());
-        report.unprovable_commit = Some(false);
-        assert!(super::refuse_unprovable_commit(&report).is_ok());
-        report.unprovable_commit = Some(true);
-        let e = super::refuse_unprovable_commit(&report)
-            .unwrap_err()
-            .to_string();
-        assert!(e.starts_with(super::UNPROVABLE_COMMIT));
+        assert!(super::refuse_unprovable(&report).is_ok());
+        report.provability = sp1_sdk::Provability::Provable;
+        assert!(super::refuse_unprovable(&report).is_ok());
+        report.provability = sp1_sdk::Provability::Unprovable("a reason".into());
+        let e = super::refuse_unprovable(&report).unwrap_err().to_string();
+        assert!(
+            e.starts_with(super::UNPROVABLE) && e.ends_with("a reason"),
+            "{e}"
+        );
         assert!(matches!(
             super::prove_error_kind(&e),
             zkminer_prover_protocol::ErrorKind::InvalidInput

@@ -645,17 +645,18 @@ mod execute {
                 return Err(Failure::Internal);
             }
         }
-        // A commit past the digest, or to a word already committed (a raw ecall), executes to the
-        // end, and the digests can even look right (a non-zero deferred-proofs word later zeroed),
-        // but the AIR checks every commit against the shard's final digest: no proof of it exists.
-        match report.unprovable_commit {
-            Some(true) => {
-                tracing::error!("the guest commits a digest word past the digest, or twice");
+        // A run that halts cleanly may still be one no proof can carry (a raw ecall or access the
+        // AIR rejects: a commit past the digest or repeated, an address below 2^16, a jump between
+        // instructions, a hint over memory in use, a precompile input out of its field, ...). The
+        // portable executor (the only one this mode runs) notes the first such thing it saw.
+        match &report.provability {
+            sp1_sdk::Provability::Provable => {}
+            sp1_sdk::Provability::Unprovable(reason) => {
+                tracing::error!("no proof of this run can be made: {reason}");
                 return Err(Failure::Unprovable);
             }
-            Some(false) => {}
-            None => {
-                tracing::error!("this executor does not report its commits");
+            sp1_sdk::Provability::NotTracked => {
+                tracing::error!("this executor does not report whether a run can be proven");
                 return Err(Failure::Internal);
             }
         }
