@@ -3432,10 +3432,11 @@ impl WitnessRuntime {
         m.insert(jid, proof_system_id);
     }
 
-    /// The host-RAM charge of an SP1 simulation: its execute's cap (`[witness]
-    /// sp1_execute_memory_bytes`) on the dispatcher's ledger, preemptible by a claimed proof (which
-    /// aborts the simulation through `token`). `Err` when it does not fit now; `Ok(None)` without a
-    /// worker pool (nothing else is charged there either).
+    /// The host-memory charge of an SP1 simulation: its execute's cap (`[witness]
+    /// sp1_execute_memory_bytes`) on the dispatcher's ledger, in RAM and on Windows in commit (the
+    /// cap its sandbox's job enforces), preemptible by a claimed proof (which aborts the simulation
+    /// through `token`). `Err` when it does not fit now, or a claimed proof is waiting for the
+    /// memory; `Ok(None)` without a worker pool (nothing else is charged there either).
     fn charge_sp1_simulation(
         &self,
         jid: B256,
@@ -3456,8 +3457,9 @@ impl WitnessRuntime {
         .map(Some)
         .ok_or_else(|| {
             format!(
-                "the {bytes}-byte cap of its SP1 execute does not fit in host RAM beside what is \
-                 reserved now ([witness] sp1_execute_memory_bytes)"
+                "the {bytes}-byte cap of its SP1 execute does not fit in host memory beside what \
+                 is reserved now, or a claimed proof is waiting for it ([witness] \
+                 sp1_execute_memory_bytes)"
             )
         })
     }

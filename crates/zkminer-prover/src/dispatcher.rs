@@ -1469,6 +1469,9 @@ struct InflightMeasure {
     preempt: Arc<AtomicBool>,
     /// Host-RAM bytes this measurement reserved against the ledger (0 if it reserved none).
     host_bytes: u64,
+    /// Commit bytes it reserved against the commit ledger (Windows: a sandboxed witness execute,
+    /// whose job caps its commit; 0 for a measurement on a worker, which reserves none).
+    commit_bytes: u64,
     /// How to stop work that runs in no pool worker (a sandboxed witness execute, which the
     /// launcher kills when its simulation is aborted): called by the preemptor instead of a kill
     /// by pid. `None` for a measurement on a worker.
@@ -5840,6 +5843,8 @@ struct MemoryWaiter {
     commit: u64,
     /// Its whole RAM charge, `ram` plus what its worker holds: what the ledger reserves for it.
     peak: u64,
+    /// Its whole commit charge (Windows), `commit` plus what its worker has committed; 0 elsewhere.
+    commit_peak: u64,
 }
 
 impl MemoryWaiter {
@@ -10664,6 +10669,7 @@ impl WorkerPool {
                 generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
                 preempt: preempt.clone(),
                 host_bytes: _measure_mem.as_ref().map(|r| r.bytes()).unwrap_or(0),
+                commit_bytes: 0,
                 cancel: None,
             };
             self.inflight_measures
@@ -10988,6 +10994,7 @@ impl WorkerPool {
                 generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
                 preempt: preempt.clone(),
                 host_bytes: _mem.as_ref().map(|r| r.bytes()).unwrap_or(0),
+                commit_bytes: 0,
                 cancel: None,
             };
             self.inflight_measures
@@ -11542,6 +11549,7 @@ impl WorkerPool {
                 ram: 0,
                 commit: 0,
                 peak: 0,
+                commit_peak: 0,
             }
             .place();
             line.iter()
@@ -11655,10 +11663,10 @@ impl WorkerPool {
         let now = Instant::now();
         let peak = self.host_want(key, po2, execute_peak_bytes);
         let ram = peak.saturating_sub(self.current_host_bytes_for_slot(key).unwrap_or(0));
-        let commit = crate::memory::commit_figures().map_or(0, |c| {
-            self.slot_commit_peak_in(key, po2, c.total)
-                .saturating_sub(self.current_commit_bytes_for_slot(key).unwrap_or(0))
-        });
+        let commit_peak = crate::memory::commit_figures()
+            .map_or(0, |c| self.slot_commit_peak_in(key, po2, c.total));
+        let commit =
+            commit_peak.saturating_sub(self.current_commit_bytes_for_slot(key).unwrap_or(0));
         let order = abort_at.map(|a| {
             slot_estimate(key)
                 .and_then(|takes| a.checked_sub(takes))
@@ -11675,6 +11683,7 @@ impl WorkerPool {
                 w.ram = ram;
                 w.commit = commit;
                 w.peak = peak;
+                w.commit_peak = commit_peak;
             }
             None => line.push(MemoryWaiter {
                 job,
@@ -11684,6 +11693,7 @@ impl WorkerPool {
                 ram,
                 commit,
                 peak,
+                commit_peak,
             }),
         }
     }
@@ -11766,6 +11776,66 @@ impl WorkerPool {
                 needed: want,
                 reserved,
                 available,
+            })
+            .context(zkminer_prover_protocol::types::MemoryKeptForWaiter),
+        )
+    }
+
+    /// `measure_held_for_waiter` for work outside the pool charging `ram` host RAM and (Windows)
+    /// `commit` commit (`reserve_preemptible_host_memory`): it must not start either while a claimed
+    /// proof is waiting in the memory line for the commit it would take, by the same rule over the
+    /// commit figures. Then the typed shortage, of the kind it would hold up, marked
+    /// `MemoryKeptForWaiter`.
+    fn charge_held_for_waiter(&self, key: &str, ram: u64, commit: u64) -> Option<anyhow::Error> {
+        if let Some(kept) = self.measure_held_for_waiter(key, ram) {
+            return Some(kept);
+        }
+        if commit == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        let waiting: Vec<(u64, u64)> = self
+            .memory_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|w| w.order.is_some())
+            .filter(|w| now.saturating_duration_since(w.seen) < MEMORY_WAITER_TTL)
+            .map(|w| (w.commit_peak, w.commit))
+            .collect();
+        if waiting.is_empty() {
+            return None;
+        }
+        let figures = crate::memory::commit_figures()?;
+        let pending = self
+            .commit_ledger
+            .pending_growth(|slot| self.current_commit_bytes_for_slot(slot));
+        let available = figures.available.saturating_sub(pending);
+        let reserved = self.commit_ledger.reserved_bytes();
+        let reserve = crate::memory::DEFAULT_HOST_RESERVE_BYTES;
+        let (peak, _) = waiting.into_iter().find(|&(peak, need)| {
+            measure_holds_up_waiter(
+                commit,
+                peak,
+                need,
+                reserved,
+                available,
+                figures.total,
+                reserve,
+            )
+        })?;
+        tracing::debug!(
+            "{key}: not starting now, a claimed proof is waiting for commit ({:.1} GiB)",
+            peak as f64 / (1u64 << 30) as f64,
+        );
+        Some(
+            anyhow::Error::new(zkminer_prover_protocol::types::HostMemoryShortage {
+                kind: zkminer_prover_protocol::types::HostMemoryKind::Commit,
+                attempted: false,
+                slot_key: key.to_string(),
+                needed: commit,
+                reserved,
+                available: figures.available,
             })
             .context(zkminer_prover_protocol::types::MemoryKeptForWaiter),
         )
@@ -13372,6 +13442,16 @@ impl WorkerPool {
     /// does not fit now beside what is reserved. Registered as a preemptible measurement: a committed
     /// proof that cannot otherwise fit calls `cancel`, which must stop the work and so, once its
     /// sandbox is gone, drop the charge. Proofs and claims admitted while it lives count it.
+    ///
+    /// Windows: the sandbox's job caps the work's COMMIT at `bytes`, and it is charged that much
+    /// commit beside the RAM (`reserve_preemptible_commit`), else it does not start. Without it a
+    /// proof admitted meanwhile saw free commit net only of what the work had committed so far, and
+    /// a guest committing near its cap late took what the proof was admitted on. A committed proof
+    /// refused commit preempts it as one refused RAM does (`preempt_charges_for_commit`).
+    ///
+    /// Nor does it start while a claimed proof waits in the memory line for what it would take
+    /// (`charge_held_for_waiter`), as a measurement does not: else each charge given back could be
+    /// taken by the next simulation before the proof asked again.
     pub fn reserve_preemptible_host_memory(
         &self,
         key: &str,
@@ -13381,7 +13461,28 @@ impl WorkerPool {
         if self.closing.load(Ordering::Acquire) {
             return None;
         }
+        let commit_want = if crate::memory::commit_figures().is_some() {
+            bytes
+        } else {
+            0
+        };
+        if let Some(kept) = self.charge_held_for_waiter(key, bytes, commit_want) {
+            tracing::debug!("{key}: {kept:#}");
+            return None;
+        }
         let reservation = self.reserve_host_memory(bytes, key)?;
+        let (reservation, commit_bytes) = match self.reserve_preemptible_commit(key, bytes) {
+            Ok(Some(commit)) => {
+                let held = commit.bytes();
+                (reservation.pair(commit), held)
+            }
+            Ok(None) => (reservation, 0),
+            Err(()) => {
+                // Nothing ran: no waiter is woken by the RAM given back.
+                reservation.release_quietly();
+                return None;
+            }
+        };
         let info = InflightMeasure {
             pid: Arc::new(AtomicU32::new(0)),
             pid_starttime: Arc::new(AtomicU64::new(0)),
@@ -13390,6 +13491,7 @@ impl WorkerPool {
             generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
             preempt: Arc::new(AtomicBool::new(false)),
             host_bytes: reservation.bytes(),
+            commit_bytes,
             cancel: Some(cancel),
         };
         self.inflight_measures
@@ -13403,6 +13505,36 @@ impl WorkerPool {
             },
             _reservation: reservation,
         })
+    }
+
+    /// Windows: the commit of work outside the pool whose sandbox caps its commit at `bytes`
+    /// (`reserve_preemptible_host_memory`), held on the commit ledger as an admission whose growth
+    /// is tracked: no worker of ours names its process, so all of `bytes` is held back from the
+    /// next admission's live headroom (`MemoryLedger::pending_growth`) for as long as it lives,
+    /// which counts what it has committed already twice, the safe direction. Against what may
+    /// still be committed, page-file growth included: the work allocates no pinned memory, and
+    /// so needs no free commit now. `Ok(None)` where commit is not admitted (not Windows, or
+    /// unreadable: fail open, as `reserve_commit`); `Err` when it does not fit.
+    fn reserve_preemptible_commit(
+        &self,
+        key: &str,
+        bytes: u64,
+    ) -> Result<Option<crate::memory::MemoryReservation<'_>>, ()> {
+        let Some(figures) = crate::memory::commit_figures() else {
+            return Ok(None);
+        };
+        self.commit_ledger
+            .try_reserve_tracked(
+                bytes,
+                0,
+                figures.available,
+                figures.total,
+                crate::memory::DEFAULT_HOST_RESERVE_BYTES,
+                key,
+                |slot| self.current_commit_bytes_for_slot(slot),
+            )
+            .map(Some)
+            .ok_or(())
     }
 
     /// Host memory currently claimed by in-flight proofs, in bytes.
@@ -13592,8 +13724,10 @@ impl WorkerPool {
         if let Some(cancel) = &live.cancel {
             cancel();
             tracing::warn!(
-                "preempted {key} to free host RAM for a claimed proof ({} bytes)",
-                live.host_bytes
+                "preempted {key} to free host memory for a claimed proof ({} bytes of RAM, {} of \
+                 commit)",
+                live.host_bytes,
+                live.commit_bytes
             );
             return true;
         }
@@ -13750,6 +13884,90 @@ impl WorkerPool {
             wait_for_reclaim(key, reclaim_wait_budget(abort_at));
         }
         self.reserve_host_memory(want, key)
+    }
+
+    /// The commit arm of `preempt_measures_for_host` (Windows): a COMMITTED proof on `key` at `po2`
+    /// that `reserve_commit` refused stops the work outside the pool charged commit (a sandboxed
+    /// witness execute, `cancel` set, `commit_bytes`), the fewest biggest-first that make it fit
+    /// (`memory::plan_measure_preemption` over the commit figures), waits for their charges to be
+    /// given back, then asks `reserve_commit` again. Measurements on workers charge no commit and
+    /// are not stopped here. `None` when it cannot help: not Windows, too late to be worth it, no
+    /// such work, or stopping all of it would still not fit (a bonded proof is the blocker).
+    ///
+    /// Each victim's charge is credited to both the reserved and the free term, as its whole
+    /// charge is held back from the free one while it lives (`reserve_preemptible_commit`); what
+    /// it had committed comes back on top, uncredited, so the plan can only under-preempt.
+    fn preempt_charges_for_commit(
+        &self,
+        key: &str,
+        po2: Option<u8>,
+        abort_at: Option<Instant>,
+        ram_want: u64,
+    ) -> Option<crate::memory::MemoryReservation<'_>> {
+        if self.closing.load(Ordering::Acquire) {
+            return None;
+        }
+        if abort_at
+            .is_some_and(|a| too_late_to_make_room(a.saturating_duration_since(Instant::now())))
+        {
+            return None;
+        }
+        let figures = crate::memory::commit_figures()?;
+        let snapshot: Vec<(String, InflightMeasure)> = self
+            .inflight_measures_snapshot()
+            .into_iter()
+            .filter(|(_, m)| m.cancel.is_some() && m.commit_bytes > 0)
+            .collect();
+        if snapshot.is_empty() {
+            return None;
+        }
+        let charges: Vec<(String, u64)> = snapshot
+            .iter()
+            .map(|(k, m)| (k.clone(), m.commit_bytes))
+            .collect();
+        let pending = self
+            .commit_ledger
+            .pending_growth(|slot| self.current_commit_bytes_for_slot(slot));
+        let plan = crate::memory::plan_measure_preemption(
+            self.slot_commit_peak(key, po2),
+            self.current_commit_bytes_for_slot(key).unwrap_or(0),
+            self.commit_ledger.reserved_bytes(),
+            figures.available.saturating_sub(pending),
+            figures.total,
+            crate::memory::DEFAULT_HOST_RESERVE_BYTES,
+            &charges,
+        )?;
+        if plan.is_empty() {
+            // The ledger's room is there: the refusal was the free commit the RAM to come needs,
+            // which stopping this work does not plan for. Ask again; no stop.
+            return self.reserve_commit(key, po2, abort_at, ram_want).ok().flatten();
+        }
+        let mut stopped = Vec::new();
+        for k in &plan {
+            if let Some((_, m)) = snapshot.iter().find(|(sk, _)| sk == k) {
+                if self.preempt_one_measure(k, m) {
+                    stopped.push(k.clone());
+                }
+            }
+        }
+        if stopped.is_empty() {
+            return None;
+        }
+        // Its charge is given back once its sandbox is gone (the registration leaves with it):
+        // wait for that, within the budget that keeps the proof's start floor.
+        let deadline = Instant::now() + reclaim_wait_budget(abort_at);
+        while Instant::now() < deadline {
+            let live = self
+                .inflight_measures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if stopped.iter().all(|k| !live.contains_key(k)) {
+                break;
+            }
+            drop(live);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.reserve_commit(key, po2, abort_at, ram_want).ok().flatten()
     }
 
     /// Has the operator switched off every device this backend could run on?
@@ -13979,6 +14197,17 @@ impl WorkerPool {
                     holding.saturating_add(held),
                 )
             })
+    }
+
+    /// The commit charged to work outside the pool in flight (`reserve_preemptible_commit`), which a
+    /// claimed proof gets back by preempting it. 0 elsewhere than Windows.
+    fn preemptible_commit_charged(&self) -> u64 {
+        self.inflight_measures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|m| m.cancel.is_some())
+            .fold(0u64, |sum, m| sum.saturating_add(m.commit_bytes))
     }
 
     /// What the worker a measurement runs on holds now: a measure worker's, else the prove worker's
@@ -14528,10 +14757,18 @@ impl WorkerPool {
             .saturating_add(crate::memory::pinned_commit_margin(figures.limit));
         // The cheap test first: this runs per candidate job, and the holdings below are a process
         // snapshot per worker.
+        // The commit charged to work outside the pool comes off both terms: a claimed proof
+        // preempts it (`preempt_charges_for_commit`), and its whole charge is held back from the
+        // free term while it lives (`reserve_preemptible_commit`).
+        let preemptible = self.preemptible_commit_charged();
         let pending = self
             .commit_ledger
-            .pending_growth(|slot| self.current_commit_bytes_for_slot(slot));
-        let reserved = self.commit_ledger.reserved_bytes();
+            .pending_growth(|slot| self.current_commit_bytes_for_slot(slot))
+            .saturating_sub(preemptible);
+        let reserved = self
+            .commit_ledger
+            .reserved_bytes()
+            .saturating_sub(preemptible);
         let available = figures.available.saturating_sub(pending);
         if figures.available >= host_need
             && crate::memory::can_admit(want, 0, reserved, available, figures.total, reserve)
@@ -17163,15 +17400,23 @@ impl WorkerPool {
                 }
             }
         };
-        // Windows: and the commit it will take, held with the RAM (`reserve_commit`).
+        // Windows: and the commit it will take, held with the RAM (`reserve_commit`). A committed
+        // proof refused it may preempt sandboxed witness executes charged commit, as the RAM arm
+        // preempts them for RAM (`preempt_charges_for_commit`).
         let _memory_reservation = match self.reserve_commit(key, po2, abort_at, want) {
             Ok(Some(commit)) => _memory_reservation.pair(commit),
             Ok(None) => _memory_reservation,
-            Err(shortage) => {
-                // Nothing ran: no waiter is woken by the RAM given back (`release_quietly`).
-                _memory_reservation.release_quietly();
-                return Err(anyhow::Error::new(shortage));
-            }
+            Err(shortage) => match committed
+                .then(|| self.preempt_charges_for_commit(key, po2, abort_at, want))
+                .flatten()
+            {
+                Some(commit) => _memory_reservation.pair(commit),
+                None => {
+                    // Nothing ran: no waiter is woken by the RAM given back (`release_quietly`).
+                    _memory_reservation.release_quietly();
+                    return Err(anyhow::Error::new(shortage));
+                }
+            },
         };
         // Admitted: out of the memory line.
         self.leave_memory_line();
@@ -25426,6 +25671,7 @@ mod preemption_tests {
                 generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
                 preempt: preempt.clone(),
                 host_bytes,
+                commit_bytes: 0,
                 cancel: None,
             },
             preempt,
@@ -25477,11 +25723,189 @@ mod preemption_tests {
         let snapshot = pool.inflight_measures_snapshot();
         let (key, m) = &snapshot[0];
         assert_eq!(m.host_bytes, 1 << 20);
+        // Windows: its commit too, as much as its sandbox's job allows; none elsewhere.
+        let commit = if crate::memory::commit_figures().is_some() {
+            1 << 20
+        } else {
+            0
+        };
+        assert_eq!(m.commit_bytes, commit);
+        assert_eq!(pool.commit_ledger.reserved_bytes(), commit);
+        assert_eq!(pool.preemptible_commit_charged(), commit);
         assert!(pool.preempt_one_measure(key, m));
         assert!(cancelled.load(Ordering::SeqCst));
         drop(charge);
         assert_eq!(pool.reserved_host_memory(), before);
+        assert_eq!(pool.commit_ledger.reserved_bytes(), 0);
         assert_eq!(pool.test_inflight_measure_count(), 0);
+    }
+
+    /// Windows: a preemptible charge whose commit does not fit beside what is reserved is refused,
+    /// and gives its RAM back.
+    #[test]
+    fn a_preemptible_charge_is_refused_when_its_commit_does_not_fit() {
+        let Some(figures) = crate::memory::commit_figures() else {
+            return;
+        };
+        let pool = empty_pool();
+        let _held = pool
+            .commit_ledger
+            .try_reserve(figures.total, 0, u64::MAX, u64::MAX, 0)
+            .expect("the ledger takes a charge against an unbounded limit");
+        let before = pool.reserved_host_memory();
+        assert!(pool
+            .reserve_preemptible_host_memory("witness-execute:sp1:2", 1 << 20, Arc::new(|| {}))
+            .is_none());
+        assert_eq!(pool.reserved_host_memory(), before);
+        assert_eq!(pool.test_inflight_measure_count(), 0);
+    }
+
+    /// Work outside the pool does not start while a claimed proof waits in the memory line for
+    /// what it would take: its RAM (`measure_held_for_waiter`), or on Windows its commit. A waiter
+    /// with no deadline (not claimed) keeps nothing.
+    #[test]
+    fn a_preemptible_charge_yields_to_a_claimed_proof_waiting_for_commit() {
+        let Some(figures) = crate::memory::commit_figures() else {
+            return;
+        };
+        let pool = empty_pool();
+        let reserve = crate::memory::DEFAULT_HOST_RESERVE_BYTES;
+        // Fits only with nothing else charged, so any charge holds it up. No RAM wanted.
+        let peak = figures.total.saturating_sub(reserve);
+        let now = Instant::now();
+        let waiter = |order: Option<Instant>| MemoryWaiter {
+            job: 9,
+            order,
+            since: now,
+            seen: now,
+            ram: 0,
+            commit: peak,
+            peak: 0,
+            commit_peak: peak,
+        };
+        let want = 1 << 30;
+        *pool.memory_waiters.lock().unwrap() = vec![waiter(None)];
+        assert!(pool
+            .charge_held_for_waiter("witness-execute:sp1:3", want, want)
+            .is_none());
+        *pool.memory_waiters.lock().unwrap() = vec![waiter(Some(now + Duration::from_secs(600)))];
+        let err = pool
+            .charge_held_for_waiter("witness-execute:sp1:3", want, want)
+            .expect("held for the claimed proof's commit");
+        let shortage = err
+            .downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
+            .expect("a typed shortage");
+        assert_eq!(
+            shortage.kind,
+            zkminer_prover_protocol::types::HostMemoryKind::Commit
+        );
+        assert!(err
+            .downcast_ref::<zkminer_prover_protocol::types::MemoryKeptForWaiter>()
+            .is_some());
+        // And so the charge is not taken.
+        assert!(pool
+            .reserve_preemptible_host_memory("witness-execute:sp1:3", want, Arc::new(|| {}))
+            .is_none());
+        assert_eq!(pool.commit_ledger.reserved_bytes(), 0);
+        assert_eq!(pool.test_inflight_measure_count(), 0);
+    }
+
+    /// Windows: a committed proof refused commit stops the work outside the pool charged commit
+    /// (`cancel`) when that makes it fit, waits for its charge to be given back, and is admitted;
+    /// a measurement charged no commit is not stopped for it.
+    #[test]
+    fn a_proof_short_of_commit_preempts_a_sandboxed_execute() {
+        let Some(figures) = crate::memory::commit_figures() else {
+            return;
+        };
+        const GIB: u64 = 1 << 30;
+        let reserve = crate::memory::DEFAULT_HOST_RESERVE_BYTES;
+        let key = "sp1:cuda:0";
+        let pool: &'static WorkerPool = Box::leak(Box::new(empty_pool()));
+        crate::memory::note_learned_peak(
+            pool.learned_commit
+                .lock()
+                .unwrap()
+                .entry(key.to_string())
+                .or_default(),
+            None,
+            GIB,
+        );
+        let want = pool.slot_commit_peak(key, None);
+        let charge = 2 * GIB;
+        // Room on this host for the proof beside the charge and the pinned margin, else no test.
+        let margin = crate::memory::pinned_commit_margin(figures.limit);
+        if figures.free_now < want + charge + margin + reserve
+            || figures.total < want + charge + reserve
+        {
+            return;
+        }
+        // Reserved so that the proof fits only without the charge.
+        let filler = figures.total - reserve - want - charge / 2;
+        let _filler = pool
+            .commit_ledger
+            .try_reserve(filler, 0, u64::MAX, u64::MAX, 0)
+            .expect("the ledger takes a charge against an unbounded limit");
+        // A measurement charged no commit: never stopped here.
+        let (m, measure_flag) = fake_measure(GIB);
+        pool.inflight_measures
+            .lock()
+            .unwrap()
+            .insert("sp1:measure:0".to_string(), m);
+        assert!(pool.preempt_charges_for_commit(key, None, None, 0).is_none());
+        assert!(!measure_flag.load(Ordering::SeqCst));
+        // The sandboxed execute's charge, given back by its launcher once stopped.
+        let held = Arc::new(Mutex::new(pool.commit_ledger.try_reserve_tracked(
+            charge,
+            0,
+            u64::MAX,
+            u64::MAX,
+            0,
+            "witness-execute:sp1:4",
+            |_| None,
+        )));
+        assert!(held.lock().unwrap().is_some());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (h, flag) = (held.clone(), stopped.clone());
+        let cancel: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            h.lock().unwrap().take();
+            flag.store(true, Ordering::SeqCst);
+        });
+        pool.inflight_measures.lock().unwrap().insert(
+            "witness-execute:sp1:4".to_string(),
+            InflightMeasure {
+                pid: Arc::new(AtomicU32::new(0)),
+                pid_starttime: Arc::new(AtomicU64::new(0)),
+                expected_pid: 0,
+                expected_starttime: 0,
+                generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
+                preempt: Arc::new(AtomicBool::new(false)),
+                host_bytes: 0,
+                commit_bytes: charge,
+                cancel: Some(cancel),
+            },
+        );
+        // Refused as it stands.
+        assert!(pool.reserve_commit(key, None, None, 0).is_err());
+        // The launcher's side: the registration leaves once the sandbox is gone.
+        let (gone, launcher) = (stopped.clone(), {
+            let flag = stopped.clone();
+            std::thread::spawn(move || {
+                while !flag.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                pool.inflight_measures
+                    .lock()
+                    .unwrap()
+                    .remove("witness-execute:sp1:4");
+            })
+        });
+        let admitted = pool.preempt_charges_for_commit(key, None, None, 0);
+        launcher.join().unwrap();
+        assert!(gone.load(Ordering::SeqCst), "the sandboxed execute was stopped");
+        assert!(!measure_flag.load(Ordering::SeqCst));
+        let admitted = admitted.expect("admitted once the charge was given back");
+        assert_eq!(admitted.bytes(), want);
     }
 
     /// A measurement's charge has no collateral behind it and a claimed proof preempts it, so it must
@@ -25792,6 +26216,7 @@ mod preemption_tests {
             ram: peak,
             commit: 0,
             peak,
+            commit_peak: 0,
         };
         let want = 1 << 30;
         assert!(pool
@@ -26215,6 +26640,7 @@ mod spill_and_cap_tests {
             generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
             preempt: Arc::new(AtomicBool::new(false)),
             host_bytes: 16 << 30,
+            commit_bytes: 0,
             cancel,
         };
         pool.inflight_measures.lock().unwrap().insert(
@@ -26253,6 +26679,7 @@ mod spill_and_cap_tests {
                     generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
                     preempt: Arc::new(AtomicBool::new(false)),
                     host_bytes: charged,
+                    commit_bytes: 0,
                     cancel: Some(Arc::new(|| {})),
                 },
             );
