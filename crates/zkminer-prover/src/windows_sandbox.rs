@@ -1552,7 +1552,7 @@ fn install_sp1_server(program: &Path, env: &[(OsString, OsString)]) {
     if done.contains(&key) {
         return;
     }
-    let ran = std::process::Command::new(program)
+    let ran = medium_command(program)
         .arg(zkminer_prover_protocol::types::INSTALL_BUNDLED_SERVER_ARG)
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
@@ -1861,6 +1861,20 @@ fn worker_directory(program: &Path) -> Option<PathBuf> {
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .map(Path::to_path_buf)
+}
+
+/// A worker binary the miner runs itself, at its own (Medium) integrity, rather than through
+/// [`spawn`]: its GPU listings for discovery, and the installs before a Low worker
+/// ([`install_sp1_server`], `worker::install_artifacts_at_medium`). A `Command` for `program` made
+/// absolute, in its own directory ([`worker_directory`]) as every worker starts, not the miner's
+/// current one.
+pub(crate) fn medium_command(program: &Path) -> std::process::Command {
+    let program = std::path::absolute(program).unwrap_or_else(|_| program.to_path_buf());
+    let mut cmd = std::process::Command::new(&program);
+    if let Some(dir) = worker_directory(&program) {
+        cmd.current_dir(dir);
+    }
+    cmd
 }
 
 /// [`spawn_worker`] for any program: `args` after it, exactly `env`, at Low integrity if `low`, in
@@ -3265,6 +3279,34 @@ mod tests {
         assert_eq!(
             worker_directory(Path::new("zkminer-prove-sp1.exe")),
             Some(std::env::current_dir().unwrap())
+        );
+    }
+
+    /// What the miner runs of a worker binary at Medium outside `spawn` (discovery's GPU listings,
+    /// the installs before a Low worker) runs in that binary's directory too, by its absolute path.
+    #[test]
+    fn a_medium_worker_command_runs_in_its_own_directory() {
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        assert_ne!(
+            std::env::current_dir().unwrap(),
+            system,
+            "the test proves nothing"
+        );
+        let out = medium_command(&system.join("cmd.exe"))
+            .args(["/c", "cd"])
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.trim().eq_ignore_ascii_case(&system.to_string_lossy()),
+            "{out}"
+        );
+        let relative = medium_command(Path::new("zkminer-prove-sp1.exe"));
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(relative.get_current_dir(), Some(here.as_path()));
+        assert_eq!(
+            Path::new(relative.get_program()),
+            here.join("zkminer-prove-sp1.exe")
         );
     }
 

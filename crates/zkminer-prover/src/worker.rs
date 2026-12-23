@@ -201,7 +201,8 @@ pub(crate) fn install_artifacts_at_medium(
         return Ok("installed already in this run".to_string());
     }
     let env = worker_env(backend, std::env::vars_os(), env_overrides);
-    let mut child = Command::new(path)
+    // In its own directory, as a worker starts (`windows_sandbox::medium_command`).
+    let mut child = crate::windows_sandbox::medium_command(path)
         .arg(zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG)
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))

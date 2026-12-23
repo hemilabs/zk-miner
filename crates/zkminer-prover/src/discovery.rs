@@ -880,6 +880,16 @@ fn apply_level_zero_indices(
     Ok(())
 }
 
+/// A `Command` for a worker binary run to list GPUs: on Windows in the binary's own directory, as a
+/// worker starts (`windows_sandbox::medium_command`), so no DLL in the miner's current directory
+/// is loaded into it.
+fn probe_command(probe: &Path) -> std::process::Command {
+    #[cfg(windows)]
+    return crate::windows_sandbox::medium_command(probe);
+    #[cfg(not(windows))]
+    std::process::Command::new(probe)
+}
+
 /// The risc0 Intel worker, which lists the Level Zero devices (`--list-ze-devices`): a configured
 /// one first, then where discovery looks for workers.
 fn find_ze_probe(
@@ -909,7 +919,7 @@ fn number_intel_gpus_by_level_zero(
         return;
     };
     // The probe must see every device, as a worker does before the host pins it.
-    let mut cmd = std::process::Command::new(&probe);
+    let mut cmd = probe_command(&probe);
     cmd.arg("--list-ze-devices")
         .env_remove("ZE_AFFINITY_MASK")
         .env_remove("ONEAPI_DEVICE_SELECTOR")
@@ -1509,7 +1519,7 @@ fn detect_amd_gpus_windows(
         return Vec::new();
     };
     // The probe must see every device, whatever this process was started with.
-    let mut cmd = std::process::Command::new(&probe);
+    let mut cmd = probe_command(&probe);
     cmd.arg("--list-hip-devices")
         .env_remove("HIP_VISIBLE_DEVICES")
         .env_remove("ROCR_VISIBLE_DEVICES")
