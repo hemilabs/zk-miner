@@ -4946,6 +4946,7 @@ fn run_execute_sp1(
     refuse_unprovable_exit(report.exit_code)?;
     refuse_non_sha256_commitment(&public_values, &committed_digest)?;
     refuse_deferred_proofs(&report)?;
+    refuse_unprovable_commit(&report)?;
     // The public values the guest commits here are byte-identical to the journal the
     // later Groth16 proof carries (both are a deterministic function of (ELF, input), and the host's
     // elf_hash gate makes measure-ELF == prove-ELF). The host checks the job's journal binding
@@ -5034,6 +5035,24 @@ fn refuse_deferred_proofs(report: &sp1_sdk::ExecutionReport) -> anyhow::Result<(
     Ok(())
 }
 
+/// The start of [`refuse_unprovable_commit`]'s refusal.
+const UNPROVABLE_COMMIT: &str =
+    "the guest commits a digest word past the digest or one it already committed";
+
+/// Refuses an execution whose guest made a commit no proof can carry: a `COMMIT` or
+/// `COMMIT_DEFERRED_PROOFS` (a raw ecall: the guest's halt commits each word once) past the
+/// digest's eight words, or to a word it had already committed. It executes to the end, and the
+/// committed digests can even look right (a non-zero deferred-proofs word later zeroed), but the
+/// AIR checks every commit against the shard's final digest, so its proof fails. `None` (an
+/// executor that does not track it: the native one) says nothing.
+fn refuse_unprovable_commit(report: &sp1_sdk::ExecutionReport) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        report.unprovable_commit != Some(true),
+        "{UNPROVABLE_COMMIT}: no proof of it can be made"
+    );
+    Ok(())
+}
+
 /// How the prove path reports a failure of `run_proof` (its message, `msg`), from this binary's own
 /// phrases, never a guest's (the executor's errors are a typed enum with no free-form guest field):
 /// - this worker's executor could not be set up: [`ErrorKind::Internal`];
@@ -5055,6 +5074,7 @@ fn prove_error_kind(msg: &str) -> ErrorKind {
         || msg.starts_with(UNPROVABLE_EXIT)
         || msg.starts_with(NOT_SHA256_DIGEST)
         || msg.starts_with(DEFERRED_PROOFS)
+        || msg.starts_with(UNPROVABLE_COMMIT)
     {
         ErrorKind::InvalidInput
     } else if is_gpu_oom(msg) || msg.contains("allocation failed") {
@@ -5128,6 +5148,7 @@ fn execute_before_proof<P: sp1_sdk::blocking::Prover>(
     refuse_unprovable_exit(report.exit_code)?;
     refuse_non_sha256_commitment(&public_values, &committed_digest)?;
     refuse_deferred_proofs(&report)?;
+    refuse_unprovable_commit(&report)?;
     Ok((public_values, report))
 }
 
@@ -5358,6 +5379,7 @@ fn run_witness_proof(
     }
     refuse_non_sha256_commitment(&public_values, &committed_digest)?;
     refuse_deferred_proofs(&report)?;
+    refuse_unprovable_commit(&report)?;
     let public_values = public_values.to_vec();
 
     let pk = bound_proving_key(prover, pk_cache, elf, program_id)?;
@@ -7920,6 +7942,25 @@ mod pk_cache_tests {
         assert!(!super::proof_commits_sha256(&groth16(
             "not a number".into()
         )));
+    }
+
+    /// A guest that made a commit no proof can carry is refused as the job's input; an executor that
+    /// does not track it, or a run without one, passes.
+    #[test]
+    fn a_guest_with_a_commit_no_proof_can_carry_is_refused() {
+        let mut report = sp1_sdk::ExecutionReport::default();
+        assert!(super::refuse_unprovable_commit(&report).is_ok());
+        report.unprovable_commit = Some(false);
+        assert!(super::refuse_unprovable_commit(&report).is_ok());
+        report.unprovable_commit = Some(true);
+        let e = super::refuse_unprovable_commit(&report)
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with(super::UNPROVABLE_COMMIT));
+        assert!(matches!(
+            super::prove_error_kind(&e),
+            zkminer_prover_protocol::ErrorKind::InvalidInput
+        ));
     }
 
     /// A guest that verified another SP1 proof commits a non-zero deferred-proofs digest: refused

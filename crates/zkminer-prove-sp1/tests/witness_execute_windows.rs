@@ -265,6 +265,86 @@ fn a_guest_that_touches_no_memory_stops_at_its_cap() {
     );
 }
 
+/// `value` into register `rd`, zero-extended (`lui; addiw; slli 32; srli 32`), as a guest passes
+/// a digest word to its commit ecall.
+fn li(rd: u32, value: u32) -> [u32; 4] {
+    let low = value & 0xfff;
+    let upper = (value.wrapping_add(0x800) >> 12) & 0xf_ffff;
+    [
+        (upper << 12) | (rd << 7) | 0x37,
+        (low << 20) | (rd << 15) | (rd << 7) | 0x1b,
+        (32 << 20) | (rd << 15) | (1 << 12) | (rd << 7) | 0x13,
+        (32 << 20) | (rd << 15) | (5 << 12) | (rd << 7) | 0x13,
+    ]
+}
+
+/// A guest that makes each `(syscall, index, word)` ecall and then halts with exit code 0, writing
+/// no public values.
+fn committing_guest(ecalls: &[(u32, u32, u32)]) -> Vec<u8> {
+    const ECALL: u32 = 0x0000_0073;
+    let mut code = Vec::new();
+    for &(syscall, index, word) in ecalls {
+        code.extend(li(5, syscall)); // t0
+        code.extend(li(10, index)); // a0
+        code.extend(li(11, word)); // a1
+        code.push(ECALL);
+    }
+    code.extend(li(5, 0)); // HALT
+    code.extend(li(10, 0));
+    code.push(ECALL);
+    elf_of(&code)
+}
+
+/// The ecalls of an ordinary guest's halt with no public values: each `COMMIT` word of
+/// sha256(""), then each `COMMIT_DEFERRED_PROOFS` word zero.
+fn halt_commits() -> Vec<(u32, u32, u32)> {
+    const COMMIT: u32 = 0x10;
+    const COMMIT_DEFERRED_PROOFS: u32 = 0x1a;
+    let digest = sha256(b"");
+    let mut ecalls: Vec<(u32, u32, u32)> = (0..8u32)
+        .map(|i| {
+            let at = i as usize * 4;
+            let word = u32::from_le_bytes(digest[at..at + 4].try_into().unwrap());
+            (COMMIT, i, word)
+        })
+        .collect();
+    ecalls.extend((0..8u32).map(|i| (COMMIT_DEFERRED_PROOFS, i, 0)));
+    ecalls
+}
+
+/// A guest whose commits no proof can carry (raw ecalls) is refused as unprovable before any
+/// claim: a `COMMIT_DEFERRED_PROOFS` past the digest's eight words, a deferred-proofs word
+/// committed non-zero and then zero, and a public-values word committed wrong and then right.
+/// Before, each executed cleanly with a digest that passed every check, and only its proof failed.
+/// The same halt without them executes, so the refusal is the commits'.
+#[test]
+fn a_guest_whose_commits_no_proof_can_carry_is_unprovable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, req) = job(dir.path(), &[0u8; 4], &[]);
+    let with = |ecalls: Vec<(u32, u32, u32)>| Sp1WitnessExecuteRequest {
+        elf: committing_guest(&ecalls),
+        max_cycles: Some(1_000_000),
+        ..req.clone()
+    };
+    let resp = ok(run("clean-halt", &w, &with(halt_commits())));
+    assert_eq!(resp.exit_code, 0);
+
+    let mut past = halt_commits();
+    past.push((0x1a, 8, 0));
+    let mut zeroed = halt_commits();
+    zeroed.insert(8, (0x1a, 0, 5));
+    let mut rewritten = halt_commits();
+    rewritten.insert(0, (0x10, 0, rewritten[0].2 ^ 1));
+    for (name, ecalls) in [("past", past), ("zeroed", zeroed), ("rewritten", rewritten)] {
+        let e = run(name, &w, &with(ecalls)).unwrap_err();
+        assert_eq!(
+            exit_failure(&e),
+            Some(WitnessExecuteFailure::Unprovable),
+            "{name}: {e}"
+        );
+    }
+}
+
 /// The typed failures: an input that is not the request's, both markers at once, an ELF SP1
 /// refuses, the cost cap, a writable W.
 #[test]

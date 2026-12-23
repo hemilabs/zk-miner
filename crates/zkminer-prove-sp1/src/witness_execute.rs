@@ -645,6 +645,20 @@ mod execute {
                 return Err(Failure::Internal);
             }
         }
+        // A commit past the digest, or to a word already committed (a raw ecall), executes to the
+        // end, and the digests can even look right (a non-zero deferred-proofs word later zeroed),
+        // but the AIR checks every commit against the shard's final digest: no proof of it exists.
+        match report.unprovable_commit {
+            Some(true) => {
+                tracing::error!("the guest commits a digest word past the digest, or twice");
+                return Err(Failure::Unprovable);
+            }
+            Some(false) => {}
+            None => {
+                tracing::error!("this executor does not report its commits");
+                return Err(Failure::Internal);
+            }
+        }
         let bytes = public_values.to_vec();
         let public_values_len = u32::try_from(bytes.len()).map_err(|_| Failure::Internal)?;
         let public_values_sha256: [u8; 32] = Sha256::digest(&bytes).into();
