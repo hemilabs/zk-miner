@@ -16,17 +16,30 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Environment-variable names that must NEVER be passed to a prover worker or the sp1-gpu-server it
-/// forks (they carry the operator's signing secret). Workers prove; they never sign a chain tx.
-/// Matches the default `ZKMINER_PRIVATE_KEY` plus common secret-bearing patterns; an operator using
-/// a non-standard `key_env_var` that matches none of these should add it here.
+/// forks (they carry the operator's signing secret, or another credential of the host's). Workers
+/// prove; they never sign a chain tx, call an API or reach an RPC node. Matches the default
+/// `ZKMINER_PRIVATE_KEY` plus common secret-bearing patterns: secrets, passwords, tokens
+/// (`AWS_SESSION_TOKEN`, `GITHUB_TOKEN`), API and access keys, credentials (files too:
+/// `GOOGLE_APPLICATION_CREDENTIALS`), and RPC URLs, which often carry a provider's key in their
+/// path. Not `_URL` as such: an SDK's download or cache location is a URL too. No variable a worker,
+/// its SDKs or a GPU runtime (CUDA, HIP, oneAPI) reads is named so. An operator using a
+/// non-standard `key_env_var` that matches none of these should add it here.
 fn is_secret_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     upper.contains("PRIVATE_KEY")
-        || upper.contains("SECRET_KEY")
+        || upper.contains("SECRET")
         || upper == "MNEMONIC"
         || upper.ends_with("_MNEMONIC")
         || upper.contains("SEED_PHRASE")
-        || upper == "ZKMINER_KEYSTORE_PASSWORD"
+        || upper.contains("PASSWORD")
+        || upper.contains("PASSWD")
+        || upper.contains("TOKEN")
+        || upper.contains("API_KEY")
+        || upper.contains("APIKEY")
+        || upper.contains("ACCESS_KEY")
+        || upper.contains("CREDENTIAL")
+        || upper == "RPC_URL"
+        || upper.ends_with("_RPC_URL")
 }
 
 /// Sanitize a line of worker stderr before it reaches the operator's terminal or log file.
@@ -2719,6 +2732,73 @@ mod exit_classification_tests {
 
 // Unix-only, as the `/proc` helpers it tests are.
 /// Review 7 LD-2: what a worker prints is counted, not shown, by default.
+/// A worker's environment without the host's secrets, on every platform.
+#[cfg(test)]
+mod secret_env_tests {
+    use super::is_secret_env_name;
+
+    #[test]
+    fn secret_env_names_are_filtered_but_operational_ones_pass() {
+        // Must be stripped from a worker's environment.
+        for s in [
+            "ZKMINER_PRIVATE_KEY",
+            "zkminer_private_key",
+            "PRIVATE_KEY",
+            "ETH_PRIVATE_KEY",
+            "SOME_SECRET_KEY",
+            "MNEMONIC",
+            "WALLET_MNEMONIC",
+            "ZKMINER_KEYSTORE_PASSWORD",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SESSION_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "CLIENT_SECRET",
+            "ALCHEMY_API_KEY",
+            "ETHERSCAN_APIKEY",
+            "PGPASSWORD",
+            "SMTP_PASSWD",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "AZURE_CREDENTIAL_FILE",
+            "RPC_URL",
+            "ETH_RPC_URL",
+            "zkminer_rpc_url",
+        ] {
+            assert!(is_secret_env_name(s), "{s} should be treated as secret");
+        }
+        // Must be preserved — the worker, its SDKs or a GPU runtime reads these.
+        for s in [
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "LD_LIBRARY_PATH",
+            "CUDA_VISIBLE_DEVICES",
+            "CUDA_DEVICE_ORDER",
+            "CUDA_CACHE_PATH",
+            "ZKMINER_CUDA_VRAM_BYTES",
+            "NVCC",
+            "TMPDIR",
+            "HIP_VISIBLE_DEVICES",
+            "ROCR_VISIBLE_DEVICES",
+            "ZE_AFFINITY_MASK",
+            "ONEAPI_DEVICE_SELECTOR",
+            "SYCL_CACHE_DIR",
+            "SP1_GPU_SERVER_NAME",
+            "SP1_GROTH16_QUEUE_DIR",
+            "SP1_WORKER_NUM_CORE_WORKERS",
+            "RISC0_HOME",
+            "RISC0_PROVER",
+            "RUST_LOG",
+            "SystemRoot",
+            "HTTPS_PROXY",
+            "ZKMINER_STAKING_URL",
+        ] {
+            assert!(!is_secret_env_name(s), "{s} must be preserved");
+        }
+    }
+}
+
 /// Windows: a worker's home is the miner's, whatever `HOME` it inherits.
 #[cfg(all(test, windows))]
 mod home_tests {
@@ -2927,36 +3007,6 @@ mod tests {
             .iter()
             .all(|(k, _)| super::REMOTE_PROVER_AND_DEV_ENV.contains(k)));
         assert_eq!(knobs.len(), super::REMOTE_PROVER_AND_DEV_ENV.len());
-    }
-
-    #[test]
-    fn secret_env_names_are_filtered_but_operational_ones_pass() {
-        // Must be stripped from a worker's environment.
-        for s in [
-            "ZKMINER_PRIVATE_KEY",
-            "zkminer_private_key",
-            "PRIVATE_KEY",
-            "ETH_PRIVATE_KEY",
-            "SOME_SECRET_KEY",
-            "MNEMONIC",
-            "WALLET_MNEMONIC",
-            "ZKMINER_KEYSTORE_PASSWORD",
-        ] {
-            assert!(is_secret_env_name(s), "{s} should be treated as secret");
-        }
-        // Must be preserved — the worker needs these.
-        for s in [
-            "PATH",
-            "HOME",
-            "LD_LIBRARY_PATH",
-            "CUDA_VISIBLE_DEVICES",
-            "CUDA_DEVICE_ORDER",
-            "ZKMINER_CUDA_VRAM_BYTES",
-            "NVCC",
-            "TMPDIR",
-        ] {
-            assert!(!is_secret_env_name(s), "{s} must be preserved");
-        }
     }
 
     /// A worker inherits neither a secret nor `DUMP_ELF_OUTPUT` (SP1's native executor aborts on a
