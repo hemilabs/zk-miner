@@ -750,6 +750,29 @@ fn main() {
             std::env::set_var("PATH", path);
         }
     }
+    // And this worker's current directory, which the server inherits and where Windows looks for a
+    // DLL before PATH, is one of the server's own (`bundled_server::server_current_dir`), never the
+    // folder the miner was started from. Nothing here names a file relative to it: the miner passes
+    // absolute paths.
+    #[cfg(windows)]
+    match bundled_server::server_current_dir() {
+        Some(dir) => match std::env::set_current_dir(&dir) {
+            Ok(()) => tracing::debug!("current directory {}", dir.display()),
+            Err(e) => tracing::warn!(
+                "cannot make {} the current directory ({e}): the server may load a DLL from {}",
+                dir.display(),
+                std::env::current_dir()
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_default()
+            ),
+        },
+        None => tracing::warn!(
+            "no directory of the server's to make the current one: the server may load a DLL from {}",
+            std::env::current_dir()
+                .map(|d| d.display().to_string())
+                .unwrap_or_default()
+        ),
+    }
 
     // `--install-artifacts`: what a `Warmup` installs in the user's profile (the server above, the
     // Groth16 circuit artifacts, the stripped circuit), answered as a `Warmup` is, then exit. For the

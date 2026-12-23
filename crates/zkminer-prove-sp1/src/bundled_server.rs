@@ -179,6 +179,37 @@ pub(crate) fn server_lib_dir() -> Option<PathBuf> {
     )
 }
 
+/// Windows: the directory `main` makes this worker's current one before anything starts a server,
+/// which inherits it. A DLL a program imports is looked for in the current directory after System32
+/// and before PATH, so the folder the miner was started from (anyone's downloads, or another
+/// vendor's release with its own [`GNARK_DLL`] at the top) would otherwise supply the server's
+/// `sp1gnark.dll` or a HIP or SYCL runtime DLL before its own `<name>-lib/`. That directory then,
+/// else the installed server's own (searched first anyway), else this worker's.
+#[cfg(windows)]
+pub(crate) fn server_current_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    current_dir_for(
+        server_lib_dir().as_deref(),
+        crate::warmup::server_path().ok().as_deref(),
+        exe.as_deref().and_then(Path::parent),
+    )
+}
+
+/// [`server_current_dir`] for the server's `lib` directory `lib`, the server installed at `server`
+/// and a worker in `worker_dir`: the first of them that is a directory.
+#[cfg(windows)]
+fn current_dir_for(
+    lib: Option<&Path>,
+    server: Option<&Path>,
+    worker_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    lib.into_iter()
+        .chain(server.and_then(Path::parent))
+        .chain(worker_dir)
+        .find(|dir| dir.is_absolute() && dir.is_dir())
+        .map(Path::to_path_buf)
+}
+
 /// [`server_lib_dir`] for a server called `name`, a worker in `worker_dir` and the server installed
 /// at `server`.
 fn lib_dir_for(
@@ -325,6 +356,33 @@ mod tests {
         fs::create_dir_all(&empty).unwrap();
         place_gnark(&worker, Some(&empty), &sp1_bin);
         assert!(sp1_bin.join(GNARK_DLL).is_file());
+    }
+
+    /// The server's current directory is its own `lib` directory, else the installed server's,
+    /// else the worker's; never one that is not there, nor a relative one.
+    #[cfg(windows)]
+    #[test]
+    fn the_server_runs_in_a_directory_of_its_own() {
+        let root = TestDir::new();
+        let worker = root.path().join("release");
+        let lib = worker.join("sp1-gpu-server-sycl-lib");
+        let sp1_bin = root.path().join(".sp1/bin");
+        let server = sp1_bin.join("sp1-gpu-server-sycl.exe");
+        let find = |lib: Option<&Path>| current_dir_for(lib, Some(&server), Some(&worker));
+
+        assert_eq!(find(None), None, "no directory anywhere");
+        fs::create_dir_all(&worker).unwrap();
+        assert_eq!(find(None), Some(worker.clone()));
+        fs::create_dir_all(&sp1_bin).unwrap();
+        assert_eq!(find(None), Some(sp1_bin.clone()));
+        assert_eq!(find(Some(&lib)), Some(sp1_bin.clone()), "a lib not there");
+        fs::create_dir_all(&lib).unwrap();
+        assert_eq!(find(Some(&lib)), Some(lib.clone()));
+        assert_eq!(
+            current_dir_for(Some(Path::new("lib")), None, None),
+            None,
+            "relative"
+        );
     }
 
     #[test]

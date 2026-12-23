@@ -5474,7 +5474,8 @@ impl WitnessRuntime {
             }
             let (s, b) = (store.clone(), l.bundle);
             let input_path = match blocking(move || s.w_path(&b)).await? {
-                Ok(p) => p,
+                // Absolute: a worker's current directory is not the miner's (on Windows, its own).
+                Ok(p) => std::path::absolute(&p).unwrap_or(p),
                 Err(e) => return Err(self.bundle_trouble(jid, l.lock_deadline, &e, false)),
             };
             let first = l
