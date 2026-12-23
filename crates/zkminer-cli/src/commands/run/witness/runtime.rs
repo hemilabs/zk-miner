@@ -1699,12 +1699,6 @@ impl WitnessRuntime {
         self.inline_sp1_waiting.store(waiting, Ordering::Relaxed);
     }
 
-    /// Why one more SP1 witness claim (`jid`'s) must wait, as the inline SP1 gate decides one: the
-    /// SP1 claims made here and not proved yet (inline ones, and witness ones holding a card whose
-    /// proof has not finished, the one proving now included, as the inline gate counts its own), against
-    /// the proofs the host's RAM can stage beside the warm server (`sp1_concurrent_capacity`): two
-    /// claims that each fit the RAM alone, claimed together, would wait for the same memory, and the
-    /// one that does not get it is released with a strike that is the miner's own doing.
     /// Whether no job of `backend` but `jid` is outstanding here: no inline job unfinished on it (or
     /// on a backend not known yet), and no other witness lock of it holding a card. Then a proof of
     /// `jid` lands on a warm worker of `backend` that nothing else is using.
@@ -1728,6 +1722,12 @@ impl WitnessRuntime {
         nothing_outstanding_on(backend, &unfinished, witness)
     }
 
+    /// Why one more SP1 witness claim (`jid`'s) must wait, as the inline SP1 gate decides one: the
+    /// SP1 claims made here and not proved yet (inline ones, and witness ones holding a card whose
+    /// proof has not finished, the one proving now included, as the inline gate counts its own), against
+    /// the proofs the host's RAM can stage beside the warm server (`sp1_concurrent_capacity`): two
+    /// claims that each fit the RAM alone, claimed together, would wait for the same memory, and the
+    /// one that does not get it is released with a strike that is the miner's own doing.
     async fn sp1_claim_held_back(&self, jid: B256) -> Option<String> {
         let room = zkminer_prover::engine::worker_pool()?
             .sp1_concurrent_capacity()
@@ -4171,8 +4171,8 @@ impl WitnessRuntime {
             ));
         }
         // Not onto a card where another program holds the VRAM its proof needs: the lock would wait
-        // for that memory and, with no other card, be released. Read now (and marked, so the cards
-        // are skipped until a check finds the room).
+        // for that memory and, with no other card, be released. Read now; nothing is marked, so the
+        // next check reads the cards again.
         let fits =
             if fits.is_empty() {
                 fits

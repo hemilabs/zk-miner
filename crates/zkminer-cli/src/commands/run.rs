@@ -8653,11 +8653,6 @@ async fn current_risc0_cards(
     risc0_job_cards(&sizes, &disabled, off)
 }
 
-/// Whether every card enabled for `backend`'s claims that the job was admitted on (`eligible`,
-/// benchmark device ids; empty: any) is short of the VRAM its proof needs because another program
-/// holds it, on a reading now (`WorkerPool::card_short_now`, shared for a few seconds; a risc0 card
-/// at the job's smallest size there). Read fresh rather than from a mark, which outlives the other
-/// program by minutes. `false` with no such card (the other gates speak for that) or no pool.
 /// The rate-limit key of the pre-claim VRAM hold-back's INFO line: one per backend and set of
 /// cards the job may prove on (empty: every card).
 fn vram_hold_back_log_key(backend: &str, eligible: &[String]) -> String {
@@ -8667,6 +8662,11 @@ fn vram_hold_back_log_key(backend: &str, eligible: &[String]) -> String {
     format!("claim-vram:{backend}:{}", cards.join(","))
 }
 
+/// Whether every card enabled for `backend`'s claims that the job was admitted on (`eligible`,
+/// benchmark device ids; empty: any) is short of the VRAM its proof needs because another program
+/// holds it, on a reading now (`WorkerPool::card_short_now`, shared for a few seconds; a risc0 card
+/// at the job's smallest size there). Read fresh rather than from a mark, which outlives the other
+/// program by minutes. `false` with no such card (the other gates speak for that) or no pool.
 async fn vram_held_elsewhere_on_every_card(
     state: &zkminer_tui::state::SharedState,
     backend: &str,

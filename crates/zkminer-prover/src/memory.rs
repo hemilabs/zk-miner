@@ -124,8 +124,9 @@ pub const SP1_METAL_MEASURE_CAP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// the enforced cap — never raise it above SP1's own default, the Mac cap, nor past what the host can
 /// actually admit (which would desync the charge from the enforced ceiling).
 pub fn sp1_measure_cap_bytes(total: u64) -> u64 {
-    // An RSS ceiling, so bounded by physical memory: on Windows `total` is the commit limit, which
-    // can be larger and moves as the page file grows, and the three places above must agree.
+    // An RSS ceiling, so bounded by physical memory: a caller's `total` (a test's or a figure that
+    // is not physical RAM, such as a commit limit) never takes it past what this host has, and the
+    // three places above must agree. `mem_total_bytes` is physical RAM on every platform.
     let total = total.min(physical_total_bytes().unwrap_or(u64::MAX));
     sp1_measure_cap_for(
         total,
