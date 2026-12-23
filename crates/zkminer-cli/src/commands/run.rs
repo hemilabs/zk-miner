@@ -58,6 +58,9 @@ pub(crate) mod file_access;
 /// Windows: a refused account's held locks, each released at its keep horizon (review 6 CR6-1).
 #[cfg(windows)]
 mod refused;
+/// Windows: who besides the miner's account can reach the retention store and segment directory.
+#[cfg(any(windows, test))]
+pub(crate) mod store_access;
 
 /// Safety margin (seconds) before lock_deadline beyond which we will not start
 /// or continue work, to leave room for the fulfill tx to land before slashing.

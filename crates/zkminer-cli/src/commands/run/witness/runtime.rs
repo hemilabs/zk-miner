@@ -1190,6 +1190,26 @@ impl WitnessRuntime {
                 );
                 s.spare_jobs(lock(&self.undecided).iter().copied());
                 *lock(&self.store) = Some(Arc::new(s));
+                // Windows: opened whoever else can reach it, so every held lock is still proven;
+                // paged, and new witness jobs refused while others can write it (`start_serving`).
+                #[cfg(windows)]
+                if let Some(r) = &self.retention {
+                    let r = r.clone();
+                    let found = blocking(move || {
+                        run::store_access::check(&[
+                            ("retention store", r.dir.as_path()),
+                            ("segment directory", r.segment_dir.as_path()),
+                        ])
+                    })
+                    .await
+                    .unwrap_or_default();
+                    for f in found {
+                        match f {
+                            Ok(e) => tracing::error!("PAGE: RETENTION-EXPOSED {}", e.text),
+                            Err(why) => tracing::warn!("witness: {why}"),
+                        }
+                    }
+                }
             }
             Ok(Err(e)) => tracing::error!(
                 "PAGE: RETENTION-UNAVAILABLE the retention store cannot be opened ({e}): every witness \
@@ -1280,11 +1300,34 @@ impl WitnessRuntime {
             return self.disable("the retention store is unavailable".into());
         }
         if let Some(r) = &self.retention {
-            if let Err(e) = std::fs::create_dir_all(&r.segment_dir) {
+            // Windows: made this account's alone (`store_access`), as the store's own directories
+            // are on Linux (mode 0700).
+            #[cfg(windows)]
+            let made = zkminer_config::wallet::create_private_dir(&r.segment_dir).map(drop);
+            #[cfg(not(windows))]
+            let made = std::fs::create_dir_all(&r.segment_dir);
+            if let Err(e) = made {
                 return self.disable(format!(
                     "the segment directory {}: {e}",
                     r.segment_dir.display()
                 ));
+            }
+            // Windows: no new witness job while another user of the PC can change the store or
+            // the segment directory (the held locks are still proven from the store).
+            #[cfg(windows)]
+            {
+                let r = r.clone();
+                let found = blocking(move || {
+                    run::store_access::check(&[
+                        ("retention store", r.dir.as_path()),
+                        ("segment directory", r.segment_dir.as_path()),
+                    ])
+                })
+                .await
+                .unwrap_or_default();
+                if let Some(e) = found.into_iter().flatten().find(|e| e.refuse) {
+                    return self.disable(e.text);
+                }
             }
         }
         let bin = |configured: Option<&Path>, name: &str| -> Result<PathBuf, String> {

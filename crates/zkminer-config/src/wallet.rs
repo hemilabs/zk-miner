@@ -811,6 +811,86 @@ fn create_with_sddl(path: &std::path::Path, sddl: &str) -> std::io::Result<std::
     Ok(unsafe { std::fs::File::from_raw_handle(handle) })
 }
 
+/// The DACL [`create_private_dir`] gives a directory, for the user `user` (a string SID): protected
+/// (nothing inherited from above), full access to the user, SYSTEM and Administrators, inherited
+/// by everything made inside it.
+#[cfg(windows)]
+pub fn private_dir_sddl(user: &str) -> String {
+    format!("O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+}
+
+/// Create the directory `path` (its missing parents as plain directories) owned by this user and
+/// with [`private_dir_sddl`]'s protected DACL from its creation, so another user of the PC can
+/// neither read nor change what is made in it, whatever the volume or the parent grants (a volume
+/// root gives Authenticated Users Modify on everything below it). An existing directory is left as
+/// it is: `Ok(false)`. For what the miner keeps outside its profile: the retention store and the
+/// segment directory.
+#[cfg(windows)]
+pub fn create_private_dir(path: &std::path::Path) -> std::io::Result<bool> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: u32,
+        descriptor: *mut c_void,
+        inherit_handle: i32,
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            descriptor: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateDirectoryW(name: *const u16, attributes: *const SecurityAttributes) -> i32;
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+    const SDDL_REVISION_1: u32 = 1;
+    if path.is_dir() {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let sddl: Vec<u16> = private_dir_sddl(&current_user_sid()?)
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut descriptor: *mut c_void = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated SDDL string and an out-pointer; the descriptor is freed below.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let attributes = SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor,
+        inherit_handle: 0,
+    };
+    // SAFETY: a NUL-terminated path and a valid SECURITY_ATTRIBUTES that outlives the call.
+    let made = unsafe { CreateDirectoryW(name.as_ptr(), &attributes) };
+    let error = std::io::Error::last_os_error();
+    // SAFETY: allocated by the conversion above, no longer used.
+    unsafe { LocalFree(descriptor) };
+    if made == 0 {
+        return Err(error);
+    }
+    Ok(true)
+}
+
 /// This process's user SID as a string (`S-1-5-21-…`), from its token. (Also the user the miner's
 /// own process and threads are locked to, in `zkminer_prover::windows_sandbox`.)
 #[cfg(windows)]

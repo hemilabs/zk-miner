@@ -45,7 +45,8 @@
 //! component is opened with `NtCreateFile` relative to its parent's handle and never through a
 //! symlink, junction or other reparse point; `.lock` is held with `LockFileEx`; renames never
 //! replace unless asked; files and directories are flushed with `FlushFileBuffers` where Linux
-//! fsyncs; mode 0444 is the read-only attribute and ACLs are inherited from the root;
+//! fsyncs; mode 0444 is the read-only attribute and ACLs are inherited from the root (which the
+//! miner makes, and checks to be, its account's alone);
 //! `require_dedicated_mount` means the root is its volume's root directory. The mapping and the
 //! remaining differences are documented in `fsutil/win.rs`.
 //!

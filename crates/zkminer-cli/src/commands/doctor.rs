@@ -734,6 +734,43 @@ pub(crate) fn witness_binaries(config: &ZkMinerConfig) -> Vec<PathBuf> {
     .collect()
 }
 
+/// Windows: who besides this account, SYSTEM and Administrators can reach the retention store and
+/// the segment directory (`run::store_access`): one others can write fails (the miner takes no
+/// new witness job while it is so), one others can only read warns.
+#[cfg(windows)]
+fn retention_access_checks(report: &mut Report, config: &ZkMinerConfig) {
+    let Some(r) = &config.retention else {
+        return;
+    };
+    let found = super::run::store_access::check(&[
+        ("retention store", r.dir.as_path()),
+        ("segment directory", r.segment_dir.as_path()),
+    ]);
+    if found.is_empty() && r.dir.exists() {
+        report.say(
+            Level::Pass,
+            "retention",
+            "only this account, SYSTEM and Administrators can reach the retention store and the \
+             segment directory",
+        );
+    }
+    for f in found {
+        match f {
+            Ok(e) if e.refuse => report.say(
+                Level::Fail,
+                "retention",
+                format!("{} (PAGE: WITNESS-DISABLED)", e.text),
+            ),
+            Ok(e) => report.say(
+                Level::Warn,
+                "retention",
+                format!("{} (PAGE: RETENTION-EXPOSED)", e.text),
+            ),
+            Err(why) => report.say(Level::Info, "retention", why),
+        }
+    }
+}
+
 /// Windows: who can replace what the miner runs ([`replaceable_findings`]): this program, the
 /// configuration file `config_file`, the worker binaries configured, those in the directories
 /// searched for them and those on PATH, the witness jobs' binaries ([`witness_binaries`]),
@@ -1616,6 +1653,8 @@ pub async fn run(config_path: Option<&Path>) -> Result<()> {
         host_checks(&mut host_report, &host_config);
         #[cfg(windows)]
         replaceable_checks(&mut host_report, &host_config, &config_file);
+        #[cfg(windows)]
+        retention_access_checks(&mut host_report, &host_config);
         #[cfg(target_os = "linux")]
         linux_replaceable_checks(&mut host_report, &host_config, &config_file);
         #[cfg(windows)]

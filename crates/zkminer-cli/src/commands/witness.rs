@@ -52,6 +52,12 @@ pub fn init_store(
         })?;
     let prover = prover_address(&config)?;
     if !dir.exists() {
+        // Windows: this account's alone from its creation (`run::store_access`); the store's files
+        // inherit the root's ACL.
+        #[cfg(windows)]
+        zkminer_config::wallet::create_private_dir(&dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
+        #[cfg(not(windows))]
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     let require = require_dedicated_mount
@@ -80,6 +86,14 @@ pub fn init_store(
     );
     println!("Put this in the [retention] section of the miner's config:");
     println!("store_uuid = \"{}\"", id.store_uuid);
+    // Windows: a root the miner did not make (a volume's root) keeps its own ACL.
+    #[cfg(windows)]
+    for found in super::run::store_access::check(&[("retention store", dir.as_path())]) {
+        match found {
+            Ok(e) => println!("WARNING: {}", e.text),
+            Err(why) => println!("WARNING: {why}"),
+        }
+    }
     Ok(())
 }
 

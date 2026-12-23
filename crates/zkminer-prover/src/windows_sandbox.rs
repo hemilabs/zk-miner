@@ -1384,7 +1384,11 @@ fn label_env_dirs(env: &[(OsString, OsString)], home: Option<&Path>) -> Result<(
         if let Some(why) = low_writable_dir_refusal_in(&dir, home) {
             return Err(why);
         }
-        label_low_writable(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        // One that is missing is made this user's alone (`wallet::create_private_dir`): outside
+        // the profile (a volume's root, say) it would otherwise inherit what other users may do.
+        zkminer_config::wallet::create_private_dir(&dir)
+            .and_then(|_| label_low_writable(&dir))
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     Ok(())
 }
@@ -1436,10 +1440,7 @@ fn low_writable_refusal(
     exempt: &[PathBuf],
 ) -> Option<String> {
     let at = comparable_dir(dir);
-    if exempt
-        .iter()
-        .any(|e| at.starts_with(comparable_dir(e)))
-    {
+    if exempt.iter().any(|e| at.starts_with(comparable_dir(e))) {
         return None;
     }
     protected.iter().find_map(|(p, inside)| {
@@ -3449,7 +3450,11 @@ mod tests {
         }
         // The real list: this test's own directory, and the home, are refused; a directory of its
         // own below the home is not.
-        let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let exe_dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
         assert!(low_writable_dir_refusal_in(&exe_dir, Some(&home)).is_some());
         assert!(low_writable_dir_refusal_in(&home, Some(&home)).is_some());
         assert_eq!(

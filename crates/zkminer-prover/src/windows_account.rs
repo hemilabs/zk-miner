@@ -568,10 +568,28 @@ const REPLACE_RIGHTS: u32 =
 /// count). Deny ACEs are not weighed: a SID listed here may in fact be denied. `Err` for a
 /// descriptor that cannot be read, `Ok(["S-1-1-0"])` (Everyone) for one with no DACL.
 pub fn dacl_writers(descriptor: &[u8]) -> Result<Vec<String>, &'static str> {
+    dacl_grantees(descriptor, REPLACE_RIGHTS, false)
+}
+
+/// The rights in a file or directory ACE that let its holder read a file's contents (or list a
+/// directory), and the generic rights that include them.
+pub const READ_RIGHTS: u32 = 0x1 | 0x8000_0000 | 0x1000_0000;
+
+/// The SIDs the DACL of `descriptor` (as [`dacl_writers`] reads it) grants any of `rights` on the
+/// object itself or, with `below`, on what is made inside it too (an ACE inherited by files or
+/// subdirectories counts, inherit-only or not): for a directory whose whole tree matters, as the
+/// retention store's. Deny ACEs are not weighed.
+pub fn dacl_grantees(
+    descriptor: &[u8],
+    rights: u32,
+    below: bool,
+) -> Result<Vec<String>, &'static str> {
     const SE_DACL_PRESENT: u16 = 0x4;
     const SE_SELF_RELATIVE: u16 = 0x8000;
     const ACCESS_ALLOWED_ACE: u8 = 0;
     const ACCESS_ALLOWED_CALLBACK_ACE: u8 = 9;
+    const OBJECT_INHERIT_ACE: u8 = 0x1;
+    const CONTAINER_INHERIT_ACE: u8 = 0x2;
     const INHERIT_ONLY_ACE: u8 = 0x8;
     let u16_at = |b: &[u8], at: usize| b.get(at..at + 2).map(|s| u16::from_le_bytes([s[0], s[1]]));
     let u32_at = |b: &[u8], at: usize| {
@@ -589,7 +607,7 @@ pub fn dacl_writers(descriptor: &[u8]) -> Result<Vec<String>, &'static str> {
     let acl = descriptor.get(dacl_at..).ok_or("DACL out of bounds")?;
     let count = u16_at(acl, 4).ok_or("DACL too short")?;
     let mut at = 8;
-    let mut writers: Vec<String> = Vec::new();
+    let mut grantees: Vec<String> = Vec::new();
     for _ in 0..count {
         let kind = *acl.get(at).ok_or("ACE out of bounds")?;
         let flags = *acl.get(at + 1).ok_or("ACE out of bounds")?;
@@ -597,18 +615,20 @@ pub fn dacl_writers(descriptor: &[u8]) -> Result<Vec<String>, &'static str> {
         if size < 8 || at + size > acl.len() {
             return Err("ACE out of bounds");
         }
+        let applies = flags & INHERIT_ONLY_ACE == 0
+            || (below && flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) != 0);
         if matches!(kind, ACCESS_ALLOWED_ACE | ACCESS_ALLOWED_CALLBACK_ACE)
-            && flags & INHERIT_ONLY_ACE == 0
-            && u32_at(acl, at + 4).ok_or("ACE out of bounds")? & REPLACE_RIGHTS != 0
+            && applies
+            && u32_at(acl, at + 4).ok_or("ACE out of bounds")? & rights != 0
         {
             let sid = sid_string(&acl[at + 8..at + size]).ok_or("an ACE with a bad SID")?;
-            if !writers.contains(&sid) {
-                writers.push(sid);
+            if !grantees.contains(&sid) {
+                grantees.push(sid);
             }
         }
         at += size;
     }
-    Ok(writers)
+    Ok(grantees)
 }
 
 /// SYSTEM, Administrators and TrustedInstaller: the principals that may write what the miner runs,
@@ -638,6 +658,39 @@ pub fn principal_name(sid: &str) -> String {
 /// The principals other than [`TRUSTED_WRITERS`] and `own` (the miner's account's SID) that can
 /// replace `path` or put something in it ([`dacl_writers`]).
 pub fn writers_of(path: &Path, own: &str) -> io::Result<Vec<String>> {
+    let descriptor = file_dacl(path)?;
+    let writers = dacl_writers(&descriptor).map_err(io::Error::other)?;
+    Ok(writers
+        .into_iter()
+        .filter(|sid| !TRUSTED_WRITERS.contains(&sid.as_str()) && !sid.eq_ignore_ascii_case(own))
+        .collect())
+}
+
+/// Who besides [`TRUSTED_WRITERS`], `own` and the creator of what is made inside can write and
+/// read the directory tree at `path` ([`dacl_grantees`] with what its files and subdirectories
+/// inherit): (writers, readers). `CREATOR OWNER` and `OWNER RIGHTS` stand for the owner of each
+/// entry, which is whoever made it, so they count only through who may make one.
+pub fn tree_access(path: &Path, own: &str) -> io::Result<(Vec<String>, Vec<String>)> {
+    const CREATOR_OWNER: &str = "S-1-3-0";
+    const OWNER_RIGHTS: &str = "S-1-3-4";
+    let descriptor = file_dacl(path)?;
+    let foreign = |sids: Vec<String>| -> Vec<String> {
+        sids.into_iter()
+            .filter(|sid| {
+                !TRUSTED_WRITERS.contains(&sid.as_str())
+                    && !sid.eq_ignore_ascii_case(own)
+                    && sid != CREATOR_OWNER
+                    && sid != OWNER_RIGHTS
+            })
+            .collect()
+    };
+    let writers = dacl_grantees(&descriptor, REPLACE_RIGHTS, true).map_err(io::Error::other)?;
+    let readers = dacl_grantees(&descriptor, READ_RIGHTS, true).map_err(io::Error::other)?;
+    Ok((foreign(writers), foreign(readers)))
+}
+
+/// The DACL of `path`, as a self-relative security descriptor.
+fn file_dacl(path: &Path) -> io::Result<Vec<u8>> {
     const DACL_SECURITY_INFORMATION: u32 = 0x4;
     let name = wide(path.as_os_str());
     let mut needed = 0u32;
@@ -670,11 +723,7 @@ pub fn writers_of(path: &Path, own: &str) -> io::Result<Vec<String>> {
     }
     // SAFETY: plain bytes of a buffer this function owns.
     let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 8) };
-    let writers = dacl_writers(bytes).map_err(io::Error::other)?;
-    Ok(writers
-        .into_iter()
-        .filter(|sid| !TRUSTED_WRITERS.contains(&sid.as_str()) && !sid.eq_ignore_ascii_case(own))
-        .collect())
+    Ok(bytes.to_vec())
 }
 
 /// A service whose program, or whose NSSM `Application`, is a given executable.
@@ -1173,6 +1222,86 @@ mod tests {
         );
         assert!(dacl_writers(&[1, 0]).is_err());
         assert_eq!(principal_name("S-1-5-11"), "Authenticated Users (S-1-5-11)");
+    }
+
+    /// A tree's grantees count what its files and subdirectories inherit: a volume root's default
+    /// ACL gives Authenticated Users Modify on everything below it (inherit-only on the root), and
+    /// Users read.
+    #[test]
+    fn a_trees_grantees_count_what_is_inherited_below_it() {
+        let volume_root = descriptor(
+            "D:(A;;FA;;;BA)(A;OICIIO;GA;;;BA)(A;;FA;;;SY)(A;OICIIO;GA;;;SY)(A;OICI;0x1200a9;;;BU)\
+             (A;;LC;;;AU)(A;OICIIO;SDGXGWGR;;;AU)(A;OICIIO;GA;;;CO)",
+        );
+        assert_eq!(
+            dacl_grantees(&volume_root, REPLACE_RIGHTS, false).unwrap(),
+            ["S-1-5-32-544", "S-1-5-18", "S-1-5-11"]
+        );
+        assert_eq!(
+            dacl_grantees(&volume_root, REPLACE_RIGHTS, true).unwrap(),
+            ["S-1-5-32-544", "S-1-5-18", "S-1-5-11", "S-1-3-0"]
+        );
+        // Write on everything below only: not a writer of the directory itself, one of its tree.
+        let below_only = descriptor("D:(A;;FA;;;SY)(A;OICIIO;FA;;;AU)");
+        assert_eq!(
+            dacl_grantees(&below_only, REPLACE_RIGHTS, false).unwrap(),
+            ["S-1-5-18"]
+        );
+        assert_eq!(
+            dacl_grantees(&below_only, REPLACE_RIGHTS, true).unwrap(),
+            ["S-1-5-18", "S-1-5-11"]
+        );
+        assert_eq!(
+            dacl_grantees(&volume_root, READ_RIGHTS, true).unwrap(),
+            [
+                "S-1-5-32-544",
+                "S-1-5-18",
+                "S-1-5-32-545",
+                "S-1-5-11",
+                "S-1-3-0"
+            ]
+        );
+        let private = descriptor("D:P(A;OICI;FA;;;S-1-5-21-1-2-3-1001)(A;OICI;FA;;;SY)");
+        assert_eq!(
+            dacl_grantees(&private, READ_RIGHTS | REPLACE_RIGHTS, true).unwrap(),
+            ["S-1-5-21-1-2-3-1001", "S-1-5-18"]
+        );
+    }
+
+    /// A directory made with `create_private_dir` has no one but this user, SYSTEM and
+    /// Administrators on its tree, whatever its parent grants (here a parent that gives
+    /// Authenticated Users Modify on everything below it, as a volume root does); what is made in
+    /// it inherits that; an existing directory is left alone.
+    #[test]
+    fn a_private_directory_has_no_foreign_writers_or_readers() {
+        let own = zkminer_config::wallet::current_user_sid().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let open = base.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        let out = std::process::Command::new("icacls")
+            .arg(&open)
+            .args(["/grant", "*S-1-5-11:(OI)(CI)M"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let (writers, _) = tree_access(&open, &own).unwrap();
+        assert!(writers.contains(&"S-1-5-11".to_string()), "{writers:?}");
+
+        let store = open.join("store").join("root");
+        assert!(zkminer_config::wallet::create_private_dir(&store).unwrap());
+        assert_eq!(tree_access(&store, &own).unwrap(), (vec![], vec![]));
+        std::fs::create_dir(store.join("bundles")).unwrap();
+        std::fs::write(store.join("bundles").join("w.bin"), b"w").unwrap();
+        for inside in [store.join("bundles"), store.join("bundles").join("w.bin")] {
+            assert_eq!(
+                tree_access(&inside, &own).unwrap(),
+                (vec![], vec![]),
+                "{}",
+                inside.display()
+            );
+        }
+        assert!(!zkminer_config::wallet::create_private_dir(&store).unwrap());
+        assert!(!zkminer_config::wallet::create_private_dir(&open).unwrap());
     }
 
     /// The test binary's own directory is under this user's profile or the build directory: its

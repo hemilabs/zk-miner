@@ -48,9 +48,13 @@
 //!   mandatory: nobody else can read or write `.lock` while it is held (nothing does).
 //! - **Random bytes**: `BCryptGenRandom` with the system-preferred RNG.
 //! - **Permissions**: the store's safety never depends on mode bits (they only keep published
-//!   files from being rewritten by accident), so ACLs are inherited from the root's, and the
-//!   operator secures the root directory. `fchmod` to a mode without write bits sets
-//!   `FILE_ATTRIBUTE_READONLY`, the Windows analogue of 0444 for the same purpose.
+//!   files from being rewritten by accident), so ACLs are inherited from the root's. Where Linux
+//!   makes every directory below the root mode 0700, the miner makes a root it creates (`zkminer
+//!   witness init-store`) with a protected DACL granting only its account, SYSTEM and
+//!   Administrators, and checks the root's ACL at every open and in `zkminer doctor` (a volume's
+//!   root gives Authenticated Users Modify on everything below it): `zkminer-cli`'s
+//!   `run::store_access`. `fchmod` to a mode without write bits sets `FILE_ATTRIBUTE_READONLY`,
+//!   the Windows analogue of 0444 for the same purpose.
 //! - **Mount point** (`require_dedicated_mount`): the root must be the root directory of its
 //!   volume (its volume-relative name is `\`). Crossing into another volume below the root needs a
 //!   mount-point reparse point, which the walk refuses, so no `st_dev` comparison is needed.

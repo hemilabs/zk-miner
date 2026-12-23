@@ -1223,7 +1223,15 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
 **Requirements:**
 
 - Windows 10 or 11, x64. The retention store on NTFS or ReFS on a local volume
-  (`zkminer witness init-store`).
+  (`zkminer witness init-store`). Its files inherit the root's ACL, so the root and `[retention]
+  segment_dir` must be the miner's account's alone (with SYSTEM and Administrators): the miner
+  makes them so when it creates them, and a volume's root (`require_dedicated_mount`), whose
+  default ACL gives Authenticated Users Modify on everything below it, needs `icacls <root>
+  /inheritance:r /grant:r <account>:(OI)(CI)F SYSTEM:(OI)(CI)F Administrators:(OI)(CI)F`. At
+  every open and in `zkminer doctor` the miner reads both ACLs: while another principal can write
+  either, no new witness job is taken (`PAGE: WITNESS-DISABLED`; held locks are still proven
+  from the store, which still opens); one that can only read them is paged
+  (`PAGE: RETENTION-EXPOSED`).
 - The four sandboxed binaries beside `zkminer.exe` — `zkminer-witness-builder`,
   `zkminer-witness-broker`, `zkminer-witness-winsandbox-probe` and `zkminer-prove-risc0-cpu` —
   **built with `-C target-feature=+crt-static`**. An AppContainer may read only system DLLs and the
